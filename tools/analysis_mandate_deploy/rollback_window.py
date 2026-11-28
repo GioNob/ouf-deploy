@@ -74,11 +74,14 @@ FROM pg_catalog.pg_control_system();
 """
 
 
-def validate(plan):
-    if not isinstance(plan, dict) or set(plan) != {
+def validate(plan, *, require_bindings=False):
+    if not isinstance(plan, dict) or plan.get("contract") != CONTRACT:
+        raise ValueError("invalid rollback window plan")
+    base_fields = {
         "contract", "installation", "databaseFixtureSha256", "runnerSha256", "predecessor", "candidate",
-        "writer", "containers", "receivers",
-    } or plan["contract"] != CONTRACT:
+    }
+    legacy = set(plan) == base_fields
+    if set(plan) != base_fields | {"writer", "containers", "receivers"} and (require_bindings or not legacy):
         raise ValueError("invalid rollback window plan")
     matches(plan["installation"], r"[!-~]{1,512}", "installation")
     for name in ("databaseFixtureSha256", "runnerSha256"):
@@ -91,6 +94,8 @@ def validate(plan):
             matches(image, "sha256:" + PIN, component)
     if plan["predecessor"] == plan["candidate"]:
         raise ValueError("candidate and predecessor image sets must differ")
+    if legacy:
+        return
     writer = plan["writer"]
     if not isinstance(writer, dict) or set(writer) != {"service", "systemIdentifier", "databaseOid"}:
         raise ValueError("pin the fixture writer")
@@ -332,7 +337,8 @@ def main(argv=None):
             runner = private_path(args.runner)
             if hashlib.sha256(runner.read_bytes()).hexdigest() != plan["runnerSha256"]:
                 raise ValueError("private window runner differs from its approved SHA-256")
-            invoke = Rehearsal(plan, path, runner, args.approval, operation)
+            rehearsal = Rehearsal(plan, path, runner, args.approval, operation)
+            invoke = rehearsal if "writer" in plan else rehearsal.owner
             execute(plan, args.journal, stages, invoke)
         else:
             print("\n".join(stages))

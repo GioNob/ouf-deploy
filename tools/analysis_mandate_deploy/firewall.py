@@ -127,7 +127,7 @@ def main(argv=None):
             if args.plan is None or args.approval is None:
                 raise ValueError("close requires the approved rollback window")
             plan = load(private_path(args.plan))
-            validate(plan)
+            validate(plan, require_bindings=True)
             target = (args.receiver, private_path(args.profile).as_posix(), args.fragment.as_posix(),
                       args.boot_ruleset.as_posix())
             if plan["installation"] != values["installationId"] or not any(

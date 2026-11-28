@@ -1,6 +1,7 @@
 import base64
 import copy
 import hashlib
+from io import StringIO
 from ipaddress import ip_address
 import json
 from pathlib import Path
@@ -403,6 +404,43 @@ class WindowTests(unittest.TestCase):
             journal.write_text(header + stages.removesuffix("predecessor VERIFIED\n"), encoding="ascii")
             with self.assertRaises(ValueError):
                 window.require_completed_rollback(plan, journal)
+
+    def test_original_v1_plan_previews_and_runs_with_its_approved_runner(self):
+        extended = window_plan()
+        plan = {key: extended[key] for key in (
+            "contract", "installation", "databaseFixtureSha256", "runnerSha256", "predecessor", "candidate",
+        )}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            runner = root / "runner"
+            runner.write_bytes(b"private runner")
+            plan["runnerSha256"] = hashlib.sha256(runner.read_bytes()).hexdigest()
+            plan_path, approval_path = write_window(root, plan)
+            argv = ["--plan", str(plan_path)]
+
+            def run_command(command, **kwargs):
+                self.assertEqual(command, [runner, "baseline", plan_path])
+                self.assertEqual(kwargs["timeout"], 100)
+                return SimpleNamespace(returncode=0, stdout=json.dumps(observations(plan, "baseline")).encode())
+
+            with patch.object(window, "private_path", side_effect=lambda path: path), \
+                    patch.object(approval, "private_path", side_effect=lambda path: path), \
+                    patch.object(window, "execute") as execute, patch.object(window.os, "umask"), \
+                    patch.object(window.subprocess, "run", side_effect=run_command) as run, \
+                    patch("sys.stderr"), patch("sys.stdout", new_callable=StringIO) as output:
+                self.assertEqual(window.main(argv), 0)
+                self.assertEqual(output.getvalue().splitlines(), list(window.STAGES))
+                run.assert_not_called()
+
+                argv += ["--runner", str(runner), "--journal", str(root / "journal"), "--execute"]
+                self.assertEqual(window.main(argv), 2)
+                execute.assert_not_called()
+                with patch.object(approval.time, "time", return_value=100):
+                    self.assertEqual(window.main([*argv, "--approval", str(approval_path)]), 0)
+                    execute.assert_called_once()
+                    invoke = execute.call_args.args[-1]
+                    window.require_observations("baseline", invoke("baseline"), plan)
+                run.assert_called_once()
 
     def test_execute_requires_current_approval_for_exact_plan_and_operation(self):
         with tempfile.TemporaryDirectory() as directory:
