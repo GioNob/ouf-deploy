@@ -1,0 +1,125 @@
+"""Persist and read back the D-104 network deny fence on a Linux receiver."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+from .pki import private_path
+from .profile import LINKS, acl, load, resolve, table_name
+
+
+def nft(*args, data=None):
+    run = subprocess.run(["nft", *args], input=data, stdout=subprocess.PIPE,
+                         stderr=subprocess.DEVNULL, check=False, timeout=10)
+    if run.returncode:
+        raise ValueError("nftables rejected the D-104 transaction or read")
+    return run.stdout
+
+
+def match(protocol, field, value):
+    return {"match": {"op": "==", "left": {"payload": {"protocol": protocol, "field": field}},
+                      "right": value}}
+
+
+def check_live(table, link, document):
+    chains = {}
+    rules = {}
+    tables = []
+    for entry in document["nftables"]:
+        if "table" in entry:
+            tables.append(entry["table"])
+        if "chain" in entry:
+            item = entry["chain"]
+            chains[item["name"]] = item
+        if "rule" in entry:
+            rule = entry["rule"]
+            expressions = [{"counter": None} if "counter" in expression else expression
+                           for expression in rule["expr"]]
+            rules.setdefault(rule["chain"], []).append(expressions)
+    hooks = ("input", "forward", "output")
+    if (len(tables) != 1 or tables[0]["name"] != table or tables[0]["family"] != "inet"
+            or set(chains) != {"peers", *hooks} or set(rules) != set(chains)):
+        raise ValueError("unexpected D-104 table structure")
+    drop = [{"counter": None}, {"drop": None}]
+    if rules["peers"] != [drop] or "hook" in chains["peers"]:
+        raise ValueError("the deny fence has an exception")
+    family = "ip" if link.destination.version == 4 else "ip6"
+    target = [match(family, "daddr", str(link.destination)), match("tcp", "dport", link.port)]
+    for hook in hooks:
+        chain = chains[hook]
+        decision = drop if hook == "output" else [{"jump": {"target": "peers"}}]
+        if ((chain.get("type"), chain.get("hook"), chain.get("prio"), chain.get("policy"))
+                != ("filter", hook, -5, "accept") or rules[hook] != [target + decision]):
+            raise ValueError("live D-104 deny rules differ from the plan")
+
+
+def persist(path, data):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
+        temp = Path(out.name)
+        try:
+            out.write(data)
+            out.flush()
+            os.fsync(out.fileno())
+            os.replace(temp, path)
+            directory = os.open(path.parent, os.O_DIRECTORY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+        finally:
+            temp.unlink(missing_ok=True)
+
+
+def fence(operation, name, values, link, path, loader):
+    import fcntl
+
+    path = private_path(path)
+    private_path(path.parent, directory=True)
+    loader = Path(loader)
+    if not loader.is_absolute() or not loader.is_file():
+        raise ValueError("the boot ruleset must be an absolute file")
+    include = f'include "{path}"'
+    if include not in {line.strip() for line in loader.read_text(encoding="utf-8").splitlines()}:
+        raise ValueError("the boot ruleset does not explicitly include the D-104 fragment")
+    table = table_name(name, values["installationId"])
+    closed = acl(name, link, values["installationId"], True).encode("ascii")
+    active = acl(name, link, values["installationId"], False).encode("ascii")
+    with (path.parent / f".{path.name}.lock").open("ab") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        previous = path.read_bytes()
+        if operation == "close":
+            if previous not in (active, closed):
+                raise ValueError("installed fragment differs from the approved D-104 policy")
+            nft("--check", "--file", "-", data=closed)
+            if previous != closed:
+                persist(path, closed)
+            nft("--file", "-", data=closed)
+        if path.read_bytes() != closed:
+            raise ValueError("the boot fragment does not contain the D-104 deny fence")
+        check_live(table, link, json.loads(nft("--json", "list", "table", "inet", table)))
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("operation", choices=("close", "verify"))
+    parser.add_argument("receiver", choices=LINKS)
+    for name in ("profile", "fragment", "boot-ruleset"):
+        parser.add_argument(f"--{name}", required=True, type=Path)
+    args = parser.parse_args(argv)
+    os.umask(0o077)
+    try:
+        values, links = resolve(load(args.profile), os.environ)
+        fence(args.operation, args.receiver, values, links[args.receiver], args.fragment, args.boot_ruleset)
+    except (OSError, ValueError, KeyError, subprocess.TimeoutExpired):
+        print("D104_NETWORK_FENCE_UNVERIFIED", file=sys.stderr)
+        return 2
+    print("D104_NETWORK_FENCED")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
