@@ -94,6 +94,15 @@ def staged_plan(digest):
     return plan
 
 
+def check_staged_window(pins, raw):
+    receipt = R.decode(raw)
+    plan = staged_plan(R.sha(raw))
+    R.require(plan == receipt['plan'], 'R3_D107_MIGRATION_DRIFT')
+    R.require(plan['window'] == P.binding(pins.window, pins.window_sha256), 'QUOTA_WINDOW_STAGING_DRIFT')
+    W.check(pins)
+    return receipt
+
+
 def start_window(authorization, authorization_root):
     """Find the staged window for the signed D-107 forward or immediate return."""
     try:

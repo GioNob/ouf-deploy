@@ -9,6 +9,7 @@ on:
       - docs/OUF_SEMANTIC_PROVIDER_R3_AUTOSTART.md
       - tests/test_r3_runbooks.py
       - tools/semantic_provider_r3/**
+      - tools/semantic_provider_routes/**
       - tools/semantic_lease_kernel_migration/**
       - tests/fixtures/r3-v1-v11-pre-v12-hashes.json
       - docs/OUF_SEMANTIC_PROVIDER_R3_V12.md
@@ -35,6 +36,7 @@ on:
       - scripts/issue-semantic-provider-operation-authorization.py
       - scripts/semantic-provider-*-v2.py
       - tests/test_semantic_provider_r3*.py
+      - tests/test_semantic_provider_quota_d107.py
       - tests/test_frame_observer_v2.py
       - tests/fixtures/r3-v1-document-hashes.json
       - tests/test_semantic_provider_operation*.py
@@ -98,6 +100,10 @@ jobs:
         run: >-
           sudo -n env OUF_R3_UPGRADE_NATIVE=1 /usr/bin/python3 -I -B
           -m unittest discover -s tests -p test_semantic_provider_r3_upgrade.py -v
+      - name: D-107 staged window and D-080 signed return with guarded switch
+        run: >-
+          sudo -n env OUF_D107_R3_NATIVE=1 /usr/bin/python3 -I -B
+          -m unittest discover -s tests -p test_semantic_provider_quota_d107.py -v
       - name: Historical Docker restart-policy behavior evidence (retained under D-045)
         if: ${{ !cancelled() }}
         run: >-

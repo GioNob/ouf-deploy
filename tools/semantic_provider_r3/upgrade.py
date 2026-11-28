@@ -102,12 +102,10 @@ def quota_pair(receipt, previous, selected, version):
     return 'return'
 
 
-def quota_transition(args, files, previous, cfg, version):
+def quota_transition(args, files, receipt, previous, cfg, version):
     from tools.semantic_provider_routes import quota_migration as Q, quota_window as W
 
     W.check(args)
-    receipt = C.document(files[C.QUOTA_INPUT])
-    require(Q.staged_plan(sha(files[C.QUOTA_INPUT])) == receipt['plan'], 'R3_D107_MIGRATION_DRIFT')
     selected = {row['role']: cid for cid, row in cfg['candidates'].items()}
     mode = quota_pair(receipt, previous, selected, version)
     policy = C.document(files['southbound/policy'])
@@ -129,9 +127,13 @@ def observe(args, *, published=False, unit_switched=False, switched=False):
     V.private_directory(root / "authorization")
     I.output_directory(args.output_directory, root, S, absent=not published)
     reader, files, sources, settings = read_inputs(args)
+    receipt = None
     if C.QUOTA_INPUT in files:
-        from tools.semantic_provider_routes import quota_window as W
-        W.check(args)
+        from tools.semantic_provider_routes import quota_migration as Q
+        try:
+            receipt = Q.check_staged_window(args, files[C.QUOTA_INPUT])
+        except Q.R.Held as error:
+            raise A.OperationDenied(str(error)) from None
     _, head = I.authorization(settings, sources, root)
     require(head["decision"] == "OPERATE" and head["sequence"] >= 2, "R3_UPGRADE_SUCCESSOR_OPERATE_REQUIRED")
     version = head["sequence"]
@@ -157,8 +159,8 @@ def observe(args, *, published=False, unit_switched=False, switched=False):
     added = None
     locks = set(stopped)
     if cfg['candidates'] != old_cfg['candidates']:
-        require(C.QUOTA_INPUT in files, 'R3_UPGRADE_CANDIDATES_DRIFT')
-        mode, incoming = quota_transition(args, files, previous, cfg, version)
+        require(receipt is not None, 'R3_UPGRADE_CANDIDATES_DRIFT')
+        mode, incoming = quota_transition(args, files, receipt, previous, cfg, version)
         if mode == 'forward':
             added = root / 'registry' / incoming
             if published:

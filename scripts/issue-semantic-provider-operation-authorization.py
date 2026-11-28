@@ -131,14 +131,15 @@ def observe(args, clock):
         from tools.semantic_provider_r3 import install_common as I
         I.coordinator_state(settings, files, reader)
     if C.QUOTA_INPUT in files:
-        from tools.semantic_provider_routes import quota_migration as Q, quota_window as W
+        from tools.semantic_provider_routes import quota_migration as Q
         from tools.semantic_provider_routes.quota_b1 import accepted_candidate
         from tools.semantic_provider_r3.upgrade import quota_pair
         from tools.semantic_b1_acceptance import acceptance as B1
-        W.check(args)
+        try:
+            receipt = Q.check_staged_window(args, files[C.QUOTA_INPUT])
+        except Q.R.Held as error:
+            raise A.OperationDenied(str(error)) from None
         require(previous is not None, 'R3_D107_PREDECESSOR_DRIFT')
-        receipt = C.document(files[C.QUOTA_INPUT])
-        require(Q.staged_plan(sha(files[C.QUOTA_INPUT])) == receipt['plan'], 'R3_D107_MIGRATION_DRIFT')
         acceptance = B1.decode_manifest(files['acceptance'])
         selected = {role: acceptance['roles'][role]['containerId'] for role in A.ROLES}
         mode = quota_pair(receipt, previous['authorization'], selected, previous['sequence'] + 1)

@@ -13,14 +13,14 @@ import unittest
 from unittest.mock import patch
 from zipfile import ZipFile
 
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
 from tools.semantic_provider_r3 import compose, quota_observer, upgrade
 from tools.semantic_frame_compiler.quota_policy import D107_ROOT
 from tools.semantic_provider_routes import custody as C, publication as P, quota_migration as M
 from tools.semantic_provider_routes import quota_b1 as B, quota_release as Q, quota_window as W, routes as R
 from test_semantic_provider_routes_d052 import api_bytes
-
-
-ROOT = Path(__file__).resolve().parents[1]
 
 
 def fixture_archive(reader):
@@ -159,14 +159,38 @@ class QuotaRelease(unittest.TestCase):
         self.assertEqual(Q.execute('read', root=self.root)['sha256'], R.sha(self.initial))
 
 
-class Migration(unittest.TestCase):
-    def test_b1_r3_authorize_only_the_two_quota_mounts(self):
-        from test_semantic_provider_r3_v25 import fixture
+def r3_inputs():
+    from test_semantic_provider_r3_v25 import fixture
 
-        inputs, _, predecessor = fixture(sealed=True)
+    inputs, _, predecessor = fixture(sealed=True)
+    auth_source = 'tools/semantic_provider_operation/authorization.py'
+    return inputs | {'sources': inputs['sources'] | {auth_source: (ROOT / auth_source).read_bytes()}}, predecessor
+
+
+def relocate_r3_inputs(inputs, install):
+    files = dict(inputs['files'])
+    keys = ('settings', 'migrationPlan', 'coordinator', 'coordinationJournal', 'migrationReceipt',
+            'generationReceipt', 'bootPointer')
+    settings, plan, owner, journal, receipt, generation, pointer = (compose.document(files[key]) for key in keys)
+    settings.update(installRoot=str(install), compositionCeiling=25)
+    plan['paths']['r3']['install_root'] = str(install)
+    plan_sha = R.sha(R.canonical({k: v for k, v in plan.items() if k != 'planSha256'}))
+    plan['planSha256'] = plan_sha
+    owner['binding']['transactionId'] = journal['transactionId'] = plan_sha
+    owner_sha = R.sha(R.canonical(owner))
+    settings['coordinatorBinding']['sha256'] = owner_sha
+    receipt['planSha256'] = generation['migrationPlanSha256'] = plan_sha
+    generation['configurationHash'] = generation['closure']['coordinated-configuration.json'] = owner_sha
+    pointer['receiptHash'] = R.sha(R.canonical(generation))
+    documents = (settings, plan, owner, journal, receipt, generation, pointer)
+    files.update({key: R.canonical(value) for key, value in zip(keys, documents)})
+    return files, settings
+
+
+class Migration(unittest.TestCase):
+    def quota_inputs(self, inputs, predecessor, *, window=None):
         files = inputs['files']
         previous = {key: compose.document(files['southbound/' + key]) for key in B.A.RECIPE_PARTS}
-        adapter = compose.document(files['adapter/policy'])
         old = compose.document(files['acceptance'])
         cids = {role: row['containerId'] for role, row in old['roles'].items()}
         routes, = [row for row in previous['policy']['sources'] if row['target'] == P.TARGET]
@@ -208,9 +232,10 @@ class Migration(unittest.TestCase):
 
         old_payload = compose.document(predecessor['authorization'])
         old_head = R.sha(predecessor['authorization'])
-        plan['predecessor']['r3'] = {'version': 25, 'authorization': {'sha256': old_head}}
+        plan['predecessor']['r3'] = {'version': old_payload['sequence'], 'authorization': {'sha256': old_head}}
+        if window is not None:
+            plan['window'] = window
         receipt = {'status': 'QUOTA_MIGRATION_STAGED', 'plan': plan, 'planSha256': R.sha(R.canonical(plan))}
-        selected = cids | {'southbound': successor}
         settings = compose.document(files['settings']) | {'compositionCeiling': 25}
         returning = files | {'settings': R.canonical(settings), compose.QUOTA_INPUT: R.canonical(receipt)}
         forward = dict(returning)
@@ -239,28 +264,43 @@ class Migration(unittest.TestCase):
         rootfs['roles']['southbound']['containerId'] = successor
         forward['rootfs'] = R.canonical(rootfs)
         forward['acceptance'] = compose.ACCEPT.build_acceptance(**accepted)
+        identity_peer = compose.document(files['identityProviderPeer'])
+        identity_peer['southbound']['containerId'] = successor
+        identity_peer['observationHashes']['southbound'] = '9' * 64
+        forward['identityProviderPeer'] = R.canonical(identity_peer)
         projection = compose.document(files['southbound/routesProjection']) | {
             'source': str(destination), 'sha256': plan['candidateRoutes']['sha256']}
         forward['southbound/routesProjection'] = R.canonical(projection)
+        return forward, returning, receipt, candidate, frame
+
+    def test_b1_r3_authorize_only_the_two_quota_mounts(self):
+        inputs, predecessor = r3_inputs()
+        files = inputs['files']
+        forward, returning, receipt, candidate, _ = self.quota_inputs(inputs, predecessor)
+        old_payload = compose.document(predecessor['authorization'])
+        old_head = R.sha(predecessor['authorization'])
+        cids = receipt['plan']['predecessor']['cids']
+        successor = compose.document(forward['southbound/context'])['containerId']
+        selected = cids | {'southbound': successor}
+        policies = {role: compose.document(files[role + '/policy']) for role in upgrade.A.ROLES}
 
         self.assertEqual(upgrade.quota_pair(receipt, old_payload, selected, 26), 'forward')
-        switched = compose.compose(inputs | {'files': forward}, 26, supersedes=old_head)
+        switched = compose.compose(inputs | {'files': forward}, 26, sequence=26, supersedes=old_head)
         new_payload = compose.document(switched['authorization'])
         self.assertEqual(new_payload['roles']['southbound']['containerId'], successor)
         self.assertEqual(new_payload['acceptanceSha256'], R.sha(forward['acceptance']))
         self.assertEqual(upgrade.quota_pair(receipt, new_payload, cids, 27), 'return')
-        restored = compose.compose(inputs | {'files': returning}, 27, supersedes=R.sha(switched['authorization']))
+        restored = compose.compose(inputs | {'files': returning}, 27, sequence=27,
+                                   supersedes=R.sha(switched['authorization']))
         restored_payload = compose.document(restored['authorization'])
         self.assertEqual(restored_payload['roles']['southbound']['containerId'], cids['southbound'])
         self.assertEqual(restored_payload['acceptanceSha256'], old_payload['acceptanceSha256'])
         policy_path = '/documents/southbound/frame-policy.json'
         self.assertEqual(restored['documents']['versions/27' + policy_path],
                          predecessor['documents']['versions/25' + policy_path])
-        self.assertEqual(compose.quota_selection(receipt, files['acceptance'],
-                         {'adapter': adapter, 'southbound': previous['policy']}, old_payload['roles']), 'return')
+        self.assertEqual(compose.quota_selection(receipt, files['acceptance'], policies, old_payload['roles']), 'return')
         with self.assertRaisesRegex(compose.A.OperationDenied, 'R3_D107_SELECTION_DRIFT'):
-            compose.quota_selection(receipt, files['acceptance'] + b' ',
-                                    {'adapter': adapter, 'southbound': previous['policy']}, old_payload['roles'])
+            compose.quota_selection(receipt, files['acceptance'] + b' ', policies, old_payload['roles'])
         with self.assertRaisesRegex(compose.A.OperationDenied, 'R3_D107_RETURN_DRIFT'):
             upgrade.quota_pair(receipt, new_payload, cids, 28)
 
@@ -288,6 +328,137 @@ class Migration(unittest.TestCase):
         tampered[0]['readOnly'] = False
         with self.assertRaisesRegex(ValueError, 'EXACT_SOURCE_FRAME_INPUTS_REQUIRED'):
             checker(tampered)
+
+    @unittest.skipUnless(os.environ.get('OUF_D107_R3_NATIVE') == '1', 'requires the Linux R3 native job')
+    def test_d080_return_switches_to_the_signed_predecessor(self):
+        from test_semantic_provider_r3_v15 import route_bytes
+        from test_semantic_provider_r3_v27 import Chain, mandates
+        from tools.semantic_provider_r3 import semantic_identity_v25
+
+        self.assertEqual((sys.platform, os.geteuid(), os.getegid()), ('linux', 0, 0))
+        root = Path(self.enterContext(TemporaryDirectory(prefix='ouf-d080-', dir='/var/lib')))
+        install = root / 'install'
+        install.mkdir(mode=0o700)
+        inputs, _ = r3_inputs()
+        files, settings = relocate_r3_inputs(inputs, install)
+        sources = inputs['sources']
+        scope = {k: settings[k] for k in ('installationRef', 'entityRef', 'issuerRef')}
+        chain = Chain(root, scope=scope)
+        chain.directory = chain.directory.rename(install / 'authorization')
+        original = compose.compose({'files': files, 'sources': sources}, 27, sequence=27, supersedes=chain.digest)
+        chain.payload = compose.A.validate(original['authorization'])
+        chain.append()
+        self.assertEqual(chain.digest, R.sha(original['authorization']))
+
+        window = root / 'window.json'
+        window_raw = R.canonical({'schema': 'ouf.semantic-provider-quota-window.v1', 'opensAt': 100, 'closesAt': 200})
+        chain.write(window, window_raw)
+        window_binding = P.binding(window, R.sha(window_raw))
+        staged_root = root / 'migration'
+        staged_root.mkdir(mode=0o700)
+        forward, returning, receipt, _, candidate_frame = self.quota_inputs(
+            {'files': files, 'sources': sources}, original, window=window_binding)
+        staged = R.canonical(receipt)
+        chain.write(staged_root / 'migration.json', staged)
+        cids = receipt['plan']['predecessor']['cids']
+        candidate_cid = candidate_frame['Id']
+        candidate_frame['State'].update(Pid=0)
+        original_frame = deepcopy(candidate_frame)
+        original_frame['Id'] = cids['southbound']
+        original_frame['State']['Status'] = 'exited'
+        original_policy = compose.document(files['southbound/policy'])
+        original_frame['Mounts'] = [{'Source': m['source'], 'Destination': m['target'], 'Type': 'bind',
+                                    'RW': not m['readOnly']} for m in original_policy['manifest']['mounts']]
+        adapter_frame = {'State': dict(original_frame['State'])}
+        frames = {cids['southbound']: original_frame, cids['adapter']: adapter_frame, candidate_cid: candidate_frame}
+
+        accepted = compose.ACCEPT.decode_manifest(forward['acceptance'])
+        b1 = staged_root / 'b1'
+        b1.mkdir(mode=0o700)
+        chain.write(b1 / 'result.json', R.canonical({'schema': 'ouf.semantic-provider-b1-recipes.v1',
+            'status': 'SEMANTIC_PROVIDER_B1_RECIPES_PREPARED', 'recipeRevision': 5, 'migrationSha256': R.sha(staged),
+            'preparationA': accepted['preparationA'], 'recreation': accepted['creation']['recreation'],
+            'roles': {role: accepted['roles'][role] | {'transaction': accepted['creation']['roles'][role]['transactionRef']}
+                      for role in cids}}))
+
+        for directory in original['layout']['directories0700']:
+            (install / directory).mkdir(mode=0o700, parents=True, exist_ok=True)
+        for path, raw in original['documents'].items():
+            chain.write(install / path, raw)
+        for cid in cids.values():
+            chain.write(install / 'registry' / cid / 'operation.lock', b'')
+        wrapper, unit, lock = (root / name for name in ('wrapper', 'supervisor.service', 'guard.lock'))
+        chain.write(lock, b'')
+        old_root = install / 'versions/27'
+        cfg = compose.document((old_root / 'runtime-configuration.json').read_bytes())
+        sup = compose.document((old_root / 'supervisor/configuration.json').read_bytes())
+        I = upgrade.I
+        chain.write(wrapper, I.wrapper_bytes(cfg['pythonPath'], old_root))
+        wrapper.chmod(0o755)
+        chain.write(unit, I.unit_bytes(install, cfg, sup, old_root))
+
+        def head():
+            return upgrade.A.head(mandates, chain.anchor, str(chain.ledger), chain.ssl, str(chain.directory),
+                                  scope['installationRef'], scope['entityRef'], scope['issuerRef'], lambda: chain.now)
+
+        # Simulate external Docker, systemd and coordinator readbacks. The
+        # authorization chain, recipe composition, file custody and CAS are real.
+        def installed(_root, previous_root, auth):
+            raw = (previous_root / 'runtime-configuration.json').read_bytes()
+            self.assertEqual(R.sha(raw), auth['runtimeConfigurationSha256'])
+            runtime = SimpleNamespace(bound_bytes=lambda b: C.read(b['path'], b['sha256']),
+                operation_modules=lambda _: (None, SimpleNamespace(current=lambda *_: None, TERMINAL=set())))
+            return runtime, compose.document(raw), raw
+
+        def publication(_root, result, *, code_root, **_):
+            for path, raw in result['documents'].items():
+                self.assertEqual(I.native_switch().custody(install / path, 0o600)[0], raw)
+            return compose.document((code_root / 'runtime-configuration.json').read_bytes())
+
+        get_properties = f'FragmentPath={unit}\nNeedDaemonReload=no\nDropInPaths=\nLoadState=loaded\n'.encode()
+        with (I.module_scope(), patch.object(Q, 'ROOT', staged_root), patch.object(W.time, 'time', return_value=150),
+              patch.object(I, 'UNIT_PATH', unit), patch.object(I, 'authorization', side_effect=lambda *_: (mandates, head())),
+              patch.object(upgrade, 'installed_runtime', side_effect=installed),
+              patch.object(upgrade.V, 'docker_inspect', side_effect=lambda *args: frames[args[-1]]),
+              patch.object(semantic_identity_v25, 'semantic_kernel'),
+              patch.object(I, 'coordinator_state', return_value={'state': 'QUIESCED'}),
+              patch.object(I, 'systemctl', return_value=get_properties), patch.object(I, 'service_readback'),
+              patch.object(I, 'verify_publication', side_effect=publication), patch.object(I, 'command')):
+            for sequence, selected, inputs in ((28, candidate_cid, forward), (29, cids['southbound'], returning)):
+                with self.subTest(sequence=sequence):
+                    composed = compose.compose({'files': inputs, 'sources': sources}, sequence,
+                                               sequence=sequence, supersedes=chain.digest)
+                    chain.payload = compose.A.validate(composed['authorization'])
+                    chain.append()
+                    self.assertEqual(head()['sha256'], R.sha(composed['authorization']))
+                    args = SimpleNamespace(install_root=str(install), output_directory=str(root / f'upgrade-{sequence}'),
+                        wrapper=str(wrapper), current_wrapper_sha256=R.sha(wrapper.read_bytes()), lock=str(lock),
+                        systemctl='/fixture/systemctl', systemctl_sha256='a' * 64,
+                        docker='/fixture/docker', docker_sha256='b' * 64, docker_socket='unix:///fixture/docker.sock',
+                        window=str(window), window_sha256=window_binding['sha256'])
+                    reader = SimpleNamespace(hashes={}, verify=lambda: None)
+                    with patch.object(upgrade, 'read_inputs', return_value=(reader, inputs, sources, settings)):
+                        alternate = root / 'alternate.json'
+                        chain.write(alternate, window_raw)
+                        with self.assertRaisesRegex(upgrade.A.OperationDenied, 'QUOTA_WINDOW_STAGING_DRIFT'):
+                            upgrade.observe(SimpleNamespace(**(vars(args) | {'window': str(alternate)})))
+                        state, rebuilt = upgrade.observe(args)
+                        proposal = I.digest_plan(state)
+                        args.plan_sha256 = proposal['planSha256']
+                        result = {}
+                        upgrade.apply(args, proposal, rebuilt, result)
+                    self.assertEqual(result['primitiveResult']['status'], 'WRAPPER_SWITCHED')
+                    self.assertEqual(result['authorization']['sha256'], head()['sha256'])
+                    self.assertEqual(head()['authorization']['roles']['southbound']['containerId'], selected)
+                    self.assertIn(f'/versions/{sequence}/'.encode(), wrapper.read_bytes())
+
+        self.assertEqual(head()['authorization']['acceptanceSha256'], R.sha(files['acceptance']))
+        policy_path = 'documents/southbound/frame-policy.json'
+        restored = (install / 'versions/29' / policy_path).read_bytes()
+        self.assertEqual(restored, (old_root / policy_path).read_bytes())
+        self.assertEqual(R.sha(restored), head()['authorization']['roles']['southbound']['framePolicySha256'])
+        M.route_source(compose.document(restored), receipt['plan']['predecessorRoutes']['path'], R.sha(route_bytes()))
+        self.assertEqual({p.name for p in (install / 'registry').iterdir()}, {*cids.values(), candidate_cid})
 
     def test_gateway_artifact_pin_is_independent_of_migration_arguments(self):
         reader = b'return function() return 503 end\n'
@@ -341,6 +512,37 @@ class Migration(unittest.TestCase):
                 self.assertEqual(cli.main(), 1)
                 prepare.assert_not_called()
                 self.assertIn('QUOTA_WINDOW_CLOSED', out.call_args.args[0])
+
+    def test_r3_window_must_match_staged_path_and_digest(self):
+        path = '/private/window.json'
+        window = {'schema': 'ouf.semantic-provider-quota-window.v1', 'opensAt': 100, 'closesAt': 200}
+        raw = R.canonical(window)
+        other = R.canonical(window | {'closesAt': 300})
+        digest = R.sha(raw)
+        plan = {'schema': M.SCHEMA, 'window': P.binding(path, digest)}
+        receipt = {'status': 'QUOTA_MIGRATION_STAGED', 'planSha256': R.sha(R.canonical(plan)), 'plan': plan}
+        staged = R.canonical(receipt)
+
+        def read(path, expected, **_):
+            raw = files[str(path)]
+            self.assertEqual(R.sha(raw), expected)
+            return raw
+
+        alternate = '/private/other.json'
+        files = {str(Q.ROOT / 'migration.json'): staged, path: raw, alternate: raw}
+        with patch.object(C, 'read', side_effect=read), patch.object(W.time, 'time', return_value=150):
+            pins = SimpleNamespace(window=path, window_sha256=digest)
+            self.assertEqual(M.check_staged_window(pins, staged), receipt)
+            pins.window = alternate
+            W.check(pins)
+            with self.assertRaisesRegex(R.Held, 'QUOTA_WINDOW_STAGING_DRIFT'):
+                M.check_staged_window(pins, staged)
+            pins.window = path
+            files[path] = other
+            pins.window_sha256 = R.sha(other)
+            W.check(pins)
+            with self.assertRaisesRegex(R.Held, 'QUOTA_WINDOW_STAGING_DRIFT'):
+                M.check_staged_window(pins, staged)
 
     def test_exact_predecessor_candidate_predecessor(self):
         with TemporaryDirectory() as tmp:
