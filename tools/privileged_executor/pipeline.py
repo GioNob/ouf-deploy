@@ -10,7 +10,8 @@ from ingress import verified
 from mandate import Held, digest, hex64, intent, need
 from queue_inventory import Queue, permit, review_rows
 from runbooks import Books, SUCCESS, stop
-from semantic import Engine, allocated_profile, configuration, never_started, prepare, profile_template, signal_once
+from semantic import (Engine, allocated_profile, backend_endpoint, configuration, dns_owners, installation_dns,
+                      never_started, original_networking, prepare, profile_template, signal_once)
 from semantic_identity_v25 import semantic_observe, semantic_profile
 import store
 import semantic_database as database
@@ -104,12 +105,35 @@ class Cutover:
             self.books.binding(op, source_head + 2)
 
     def prepare_image(self, old, profile, image):
+        options = {"worker_enabled": self.next_release, "dns": installation_dns(self.cfg)}
         if image is None:
-            return prepare(old, profile, worker_enabled=self.next_release)
+            return prepare(old, profile, **options)
         iid = image["ci"]["imageId"]
         inspected = self.engine.call("GET", "images/" + quote(iid, safe="") + "/json")
         need(inspected["Id"] == iid, "IMAGE_REFERENCE_DRIFT")
-        return prepare(old, profile, iid, inspected["Config"], worker_enabled=self.next_release)
+        return prepare(old, profile, iid, inspected["Config"], **options)
+
+    def dns_before_stop(self, row, profile, *, stable, scope=None):
+        proof = dns_owners(self.cfg, profile, installation_dns(self.cfg), scope=scope,
+                           cid=row["Id"], frame=row, stable=stable)
+        return {**proof, "stable": stable}
+
+    def create_successor(self, plan, journal):
+        if "semanticDns" in plan:
+            self.retained(plan)
+            proof = dns_owners(self.cfg, plan["original"], installation_dns(self.cfg),
+                               scope=plan["semanticDns"]["scope"])
+            save(self.path / "semantic-dns-before-create", {"parent": digest(plan), **proof})
+        return journal.effect("create", {"request": digest(plan["request"]), "parent": digest(plan)},
+                              lambda: self.engine.create(self.name, plan["request"], plan["target"]["image"]))
+
+    def dns_after_start(self, plan, cid, profile):
+        if "semanticDns" not in plan:
+            return {}
+        proof = plan["semanticDns"]
+        observed = dns_owners(self.cfg, profile, installation_dns(self.cfg), scope=proof["scope"], cid=cid,
+                              frame=self.engine.inspect(cid), stable=self.forward or proof["originalStable"])
+        return {"semanticDns": observed}
 
     def retained(self, first):
         row = self.engine.inspect(first["old"])
@@ -249,8 +273,7 @@ class Cutover:
                                              "observedBy": self.req["run"]})
         self.publish(plan, replace=self.forward)
         if self.forward:
-            cid = journal.effect("create", {"request": digest(first["request"]), "parent": digest(first)},
-                                 lambda: self.engine.create(self.name, first["request"], first["target"]["image"]))
+            cid = self.create_successor(first, journal)
         return self.launch_stage(plan, cid, sup)
 
     def created_plan(self, version):
@@ -262,6 +285,8 @@ class Cutover:
         if self.forward:
             baseline = {**first["template"], "Name": "/" + self.name, "Image": first["original"]["image"]}
             request, target = self.prepare_image(baseline, first["original"], first.get("successorImage"))
+            if "semanticDns" in first:
+                need(request == first["request"] and target == first["target"], "SUCCESSOR_PLAN_DRIFT")
             if "successorImage" not in first:
                 self.image_binding(request, target)
             self.engine.stopped_gate(cid, self.name, request, target["image"])
@@ -279,6 +304,7 @@ class Cutover:
         rows = self.queue.snapshot()
         permit(rows, self.req["queue"], rows)
         frame = {k: first[k] for k in ("old", "original", "networks", "template", "head", "authority", "installed")}
+        frame.update({k: first[k] for k in ("originalNetworkingConfig", "semanticDns") if k in first})
         if self.forward and "successorImage" in first:
             frame["successorImage"] = first["successorImage"]
         sequence = version + 1 if self.forward else version
@@ -290,8 +316,9 @@ class Cutover:
 
     @staticmethod
     def return_request(first):
+        # In historical plans the forward endpoints were copied unchanged.
         return {**first["template"]["Config"], "HostConfig": first["template"]["HostConfig"],
-                "NetworkingConfig": first["request"]["NetworkingConfig"]}
+                "NetworkingConfig": first.get("originalNetworkingConfig", first["request"]["NetworkingConfig"])}
 
     def close_forward(self):
         # forward-stage is retired last and anchors recovery after partial archival.
@@ -616,7 +643,8 @@ class Cutover:
                 need(predecessor and predecessor["ci"]["imageId"] == profile["image"], "NEXT_RELEASE_BASELINE_DRIFT")
                 need(inventory(spec["predecessorMigrations"]) == inventory(predecessor["migrations"]),
                      "PREDECESSOR_MIGRATIONS_CHANGED")
-            request, target = prepare(old, profile, worker_enabled=self.next_release)
+            binding = installation_dns(self.cfg)
+            request, target = prepare(old, profile, worker_enabled=self.next_release, dns=binding)
             if spec is None:
                 self.image_binding(request, profile)
             self.ready(old["Id"], profile, self.engine.process(old["Id"], profile, "APPLICATION_RUNNING"))
@@ -624,6 +652,13 @@ class Cutover:
             nets = {k: v["NetworkID"] for k, v in old["NetworkSettings"]["Networks"].items()}
             frame = {"old": old["Id"], "request": request, "networks": nets, "original": profile,
                      "probePreflight": probe_preflight, "template": profile_template(old), "target": target, "source": old["Id"], "previous": profile}
+            if binding is not None:
+                _, endpoint = backend_endpoint(old, profile)
+                names = [self.name, *(endpoint.get("Aliases") or []), *(endpoint.get("DNSNames") or [])]
+                stable = binding[0].lower() in {name.lower() for name in names}
+                proof = self.dns_before_stop(old, profile, stable=stable)
+                frame.update(originalNetworkingConfig=original_networking(old),
+                             semanticDns={**proof, "originalStable": stable})
             if self.next_release:
                 frame["retainedName"] = self.retained_name
             need(self.engine.inspect(self.retained_name, True) is None, "RETAINED_NAME_IN_USE")
@@ -646,6 +681,10 @@ class Cutover:
                      "source": source, "previous": allocated_profile(first, source), "target": first["original"]}
             frame["forwardOwner"] = self.pointer("forward")
             frame["request"] = self.return_request(first)
+            if "semanticDns" in first:
+                proof = self.dns_before_stop(self.engine.inspect(source), frame["previous"], stable=True,
+                                             scope=first["semanticDns"]["scope"])
+                frame["semanticDns"] = {**proof, "originalStable": first["semanticDns"]["originalStable"]}
         sequence = version + 1 if self.forward or version != source_head else version
         reconciliation = None
         installed = version
@@ -792,6 +831,11 @@ class Cutover:
                  "STOP_CLAIM_DRIFT")
         else:
             need(not (self.root / direction).exists(), "TRANSACTION_SUPERSEDED")
+        if "semanticDns" in plan:
+            frozen = plan["semanticDns"]
+            current = self.dns_before_stop(self.engine.inspect(plan["source"]), plan["previous"],
+                                           stable=frozen["stable"], scope=frozen["scope"])
+            need({**current, "originalStable": frozen["originalStable"]} == frozen, "SEMANTIC_DNS_CENSUS_DRIFT")
         if self.forward:
             failed = self.archived_failure()
             need(failed == plan.get("archivedFailure"), "ARCHIVED_CID_DRIFT")
@@ -823,8 +867,7 @@ class Cutover:
             lambda: self.engine.detach(plan["source"], (self.retained_name if self.forward else self.cfg["failedName"]),
                                        plan["networks"]))
         if self.forward:
-            cid = self.log.effect("create", {"request": digest(plan["request"]), "parent": digest(plan)},
-                lambda: self.engine.create(self.name, plan["request"], plan["target"]["image"]))
+            cid = self.create_successor(plan, self.log)
         else:
             cid = plan["old"]
         return self.launch_stage(plan, cid, sup)
@@ -852,6 +895,7 @@ class Cutover:
     def issuance_stage(self, plan, cid, target, sup):
         seq, version = plan["sequence"], plan["head"]
         generation = until(lambda: self.engine.process(cid, target, "GATE_WAITING"), 15, "GATE_HELD")
+        dns = self.dns_after_start(plan, cid, target)
         epoch = self.observe(cid, target, sup)
         need(epoch == self.observe(cid, target, sup), "GATED_EPOCH_DRIFT")
         issue = None
@@ -863,7 +907,7 @@ class Cutover:
                  and issue["compositionInputHashes"]["semanticProfile"] == digest(target)
                  and issue["privateKeysRead"] == 0, "ISSUANCE_SCOPE_DRIFT")
         return {"cid": cid, "profile": target, "generation": generation, "epoch": epoch,
-                "issue": issue, "parent": digest(plan)}
+                "issue": issue, "parent": digest(plan), **dns}
 
     def finish(self, plan, stage):
         if "committedFrom" in plan:
@@ -877,6 +921,9 @@ class Cutover:
              (not self.forward or not (self.root / "return").exists()), "TRANSACTION_SUPERSEDED")
         need(self.current_version() == version and self.engine.process(cid, profile, "GATE_WAITING") == generation
              and self.observe(cid, profile, self.supervisor(version)) == stage["epoch"], "SIGNING_EPOCH_DRIFT")
+        if "semanticDns" in stage:
+            need(self.dns_after_start(plan, cid, profile)["semanticDns"] == stage["semanticDns"],
+                 "SEMANTIC_DNS_CENSUS_DRIFT")
         self.closed(self.supervisor(version))
         if stage["issue"]:
             if self.next_release and self.forward:
@@ -958,6 +1005,7 @@ class Cutover:
             self.ready(cid, profile, generation)
             until(lambda: self.check_verified(sup, profile, cid, seq), 60, "FINAL_READBACK_HELD",
                   pause=INGRESS_PAUSE)
+            dns = self.dns_after_start(plan, cid, profile)
         except Exception:
             cleanup = self.books.call("stop", seq)
             need(cleanup["observation"]["authorization"] == start["observation"]["authorization"]
@@ -968,7 +1016,7 @@ class Cutover:
             self.closed(sup)
             raise
         return {"ingress": "VERIFIED", "readiness": "UP", "probe": "C_PROBE_PASSED", "worker": "on" if self.forward or self.next_release else "off",
-                "proofSince": time_floor}
+                "proofSince": time_floor, **dns}
 
     @staticmethod
     def check_verified(sup, profile, cid, seq):

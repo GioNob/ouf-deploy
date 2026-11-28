@@ -88,7 +88,11 @@ jobs:
           exit "$result"
       - name: Exercise Gateway plan, apply, return and rollback on disposable APISIX
         if: ${{ !cancelled() && steps.fixture.outcome == 'success' }}
-        run: sudo env OUF_GATEWAY_RELEASE_NATIVE=1 /usr/bin/python3 -I -B -m unittest discover -s tests -p 'test_gateway_release*.py' -v
+        run: |
+          set -euo pipefail
+          image=$(docker image inspect --format '{{.Id}}' ouf-ci-gate:old)
+          sudo env OUF_GATEWAY_RELEASE_NATIVE=1 OUF_A2_FIXTURE_SOCKET=/var/run/docker.sock OUF_A2_FIXTURE_IMAGE="$image" \
+            /usr/bin/python3 -I -B -m unittest discover -s tests -p 'test_gateway_release*.py' -v
       - name: Check manual dispatch for VPS workflows
         if: ${{ !cancelled() && steps.fixture.outcome == 'success' }}
         run: /usr/bin/python3 -I -B tests/test_vps_workflows_manual_only.py -v

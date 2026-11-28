@@ -11,8 +11,11 @@ from urllib.parse import quote
 
 from gated_creation_plan import ENTRY
 from gated_process_observation import GatedProcessObservation
+from gateway_admin import shared_endpoints
+from semantic_dns_policy import profile_binding
 from semantic_identity_v25 import semantic_configuration
-from mandate import canonical, hex64, need
+from mandate import Held, canonical, hex64, need
+from module_release.docker import Docker
 from module_release.frame import merge_image
 
 WORKER = "OUF_DISCOVERY_WORKER_ENABLED"
@@ -23,7 +26,32 @@ def configuration(request):
     return {k: v for k, v in request.items() if k not in ("HostConfig", "NetworkingConfig")}
 
 
-def prepare(old, profile, successor_image=None, image_config=None, *, worker_enabled=False):
+def installation_dns(cfg):
+    try:
+        return profile_binding(cfg)
+    except ValueError as error:
+        raise Held(str(error)) from None
+
+
+def original_networking(old):
+    return {"EndpointsConfig": {
+        name: {k: copy.deepcopy(ep[k]) for k in ("IPAMConfig", "Aliases", "DriverOpts", "Links")
+               if ep.get(k) is not None}
+        for name, ep in old["NetworkSettings"]["Networks"].items()
+    }}
+
+
+def backend_endpoint(old, profile):
+    matches = [(name, ep) for name, ep in old["NetworkSettings"]["Networks"].items()
+               if ep["NetworkID"] == profile["networkId"]]
+    need(len(matches) == 1, "SEMANTIC_DNS_BACKEND_NETWORK")
+    name, ep = matches[0]
+    need(ep["IPAddress"] == (ep.get("IPAMConfig") or {}).get("IPv4Address") == profile["ipv4"],
+         "SEMANTIC_DNS_BACKEND_IP")
+    return name, ep
+
+
+def prepare(old, profile, successor_image=None, image_config=None, *, worker_enabled=False, dns=None):
     cfg, host = copy.deepcopy(old["Config"]), copy.deepcopy(old["HostConfig"])
     need(old["Image"] == profile["image"] and semantic_configuration(old) == profile["configurationSha256"]
          and old["Name"] == "/" + profile["containerName"], "BASELINE_DRIFT")
@@ -47,15 +75,20 @@ def prepare(old, profile, successor_image=None, image_config=None, *, worker_ena
     cfg.pop("MacAddress", None)
     if cfg["Hostname"] == old["Id"][:12]:
         cfg["Hostname"] = ""
-    endpoints = {}
-    for net, ep in old["NetworkSettings"]["Networks"].items():
+    networking = original_networking(old)
+    endpoints = networking["EndpointsConfig"]
+    for ep in old["NetworkSettings"]["Networks"].values():
         ipam = ep.get("IPAMConfig") or {}
         need(ep["IPAddress"] and ipam.get("IPv4Address") == ep["IPAddress"] and
              (not ep.get("GlobalIPv6Address") or ipam.get("IPv6Address") == ep["GlobalIPv6Address"]),
              "STATIC_ADDRESS_REQUIRED")
-        endpoints[net] = {k: ep[k] for k in ("IPAMConfig", "Aliases", "DriverOpts", "Links")
-                          if ep.get(k) is not None}
         need(not ep.get("GwPriority"), "ENGINE_API_FRAME")
+    if dns is not None:
+        alias, aliases = dns
+        name, ep = backend_endpoint(old, profile)
+        endpoints[name].update(NetworkID=ep["NetworkID"], Aliases=[*aliases, alias])
+        expected["NetworkSettings"]["Networks"][name].update(
+            projected_aliases(ep, endpoints[name], old["Id"], old["Id"], profile["containerName"], cfg["Hostname"]))
     declared = {m["Target"]: (m["Type"], m.get("Source")) for m in host.get("Mounts") or []}
     for binding in host.get("Binds") or []:
         parts = binding.split(":")
@@ -67,7 +100,7 @@ def prepare(old, profile, successor_image=None, image_config=None, *, worker_ena
         src = m["Name"] if m["Type"] == "volume" else m["Source"]
         need(m["Type"] in ("volume", "bind") and declared.get(m["Destination"]) == (m["Type"], src),
              "EXPLICIT_MOUNT_REQUIRED")
-    request = {**cfg, "HostConfig": host, "NetworkingConfig": {"EndpointsConfig": endpoints}}
+    request = {**cfg, "HostConfig": host, "NetworkingConfig": networking}
     return request, {**profile, "configurationSha256": semantic_configuration(expected)}
 
 
@@ -93,7 +126,12 @@ def allocated_profile(plan, cid):
     cfg.pop("MacAddress", None)
     if cfg["Hostname"] == "":
         cfg["Hostname"] = cid[:12]
-    for ep in expected["NetworkSettings"]["Networks"].values():
+    for name, ep in expected["NetworkSettings"]["Networks"].items():
+        requested = plan["request"]["NetworkingConfig"]["EndpointsConfig"][name]
+        if "NetworkID" in requested:
+            need(requested["NetworkID"] == ep["NetworkID"], "SEMANTIC_DNS_BACKEND_NETWORK")
+            ep.update(projected_aliases(ep, requested, plan["old"], cid, plan["target"]["containerName"], cfg["Hostname"]))
+            continue
         if plan["old"][:12] in (ep["Aliases"] or []):
             ep["Aliases"] = sorted(set(ep["Aliases"]) | {cid[:12]})
         if ep["DNSNames"]:
@@ -102,6 +140,52 @@ def allocated_profile(plan, cid):
                 names.discard(plan["old"][:12])
             ep["DNSNames"] = sorted(names | {cid[:12]})
     return {**plan["target"], "configurationSha256": semantic_configuration(expected)}
+
+
+def projected_aliases(original, requested, old, cid, name, hostname):
+    aliases = set(requested["Aliases"])
+    # API 1.44 adds the current short CID to the inspect view of Aliases.
+    if old[:12] in (original.get("Aliases") or []):
+        aliases.add(cid[:12])
+    # DNSNames is omitted in the API 1.44 view. When present, it is generated
+    # from the requested aliases, service name, short CID and configured hostname.
+    dns = original.get("DNSNames")
+    if dns:
+        dns = sorted(set(requested["Aliases"]) | {name, cid[:12]} | ({hostname} if hostname else set()))
+    return {"Aliases": sorted(aliases), "DNSNames": dns}
+
+
+def dns_scope(cfg, profile):
+    engine = Docker(cfg["gateway"])
+    gateway = engine.inspect(cfg["gateway"]["container"])
+    networks = sorted(ep["NetworkID"] for ep in gateway["NetworkSettings"]["Networks"].values() if ep["NetworkID"])
+    need(gateway["State"]["Running"] is True and profile["networkId"] in networks, "SEMANTIC_DNS_APISIX_SCOPE")
+    return engine, {"cid": gateway["Id"], "networks": networks}
+
+
+def dns_owners(cfg, profile, binding, *, scope=None, cid=None, frame=None, stable=True):
+    engine, current = dns_scope(cfg, profile)
+    need(scope is None or current == scope, "SEMANTIC_DNS_APISIX_SCOPE")
+    owners = shared_endpoints(engine, current["cid"])
+    need(dns_scope(cfg, profile)[1] == current, "SEMANTIC_DNS_APISIX_SCOPE")
+    alias, aliases = binding
+    matches = {a.lower(): owners.get(a.lower(), {}) for a in [alias, *aliases]}
+    if cid is None:
+        need(not any(matches.values()), "SEMANTIC_DNS_COLLISION")
+    else:
+        backend = profile["networkId"]
+        backend_endpoint(frame, profile)
+        expected = {ep["NetworkID"]: ep["IPAddress"] for ep in frame["NetworkSettings"]["Networks"].values()}
+        for a, candidates in matches.items():
+            need(set(candidates) <= {cid}, "SEMANTIC_DNS_COLLISION")
+            endpoints = candidates.get(cid, {})
+            if a == alias.lower():
+                desired = {backend: profile["ipv4"]} if stable else {}
+                need(endpoints == desired, "SEMANTIC_DNS_OWNER_DRIFT")
+            else:
+                need(backend in endpoints and all(ip and expected.get(net) == ip for net, ip in endpoints.items()),
+                     "SEMANTIC_DNS_OWNER_DRIFT")
+    return {"scope": current, "owners": matches}
 
 
 def never_started(state):

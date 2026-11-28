@@ -22,6 +22,7 @@ import queue_inventory as queue
 import runbooks
 import semantic
 import store
+from semantic_dns_policy import SEMANTIC_BINDING
 
 
 def frame():
@@ -309,6 +310,115 @@ class Protocol(unittest.TestCase):
         actual["NetworkSettings"]["Networks"]["fixture"]["DNSNames"] = ["app", cid[:12]]
         self.assertEqual(semantic.allocated_profile(plan, cid)["configurationSha256"],
                          semantic.semantic_configuration(actual))
+
+    def test_installation_dns_label_and_compatibility_allowlist(self):
+        values = {SEMANTIC_BINDING: "a" * 63}
+        cfg = dict(socket="socket", semanticBackendAliases=["0123456789ab"],
+                   gateway=dict(container="apisix", dockerSocket="socket", values=values))
+        self.assertIsNone(semantic.installation_dns({"gateway": cfg["gateway"]}))
+        self.assertEqual(semantic.installation_dns(cfg), ("a" * 63, ["0123456789ab"]))
+        for invalid in ("a" * 64, "semantic.local", "semantic.", "-semantic", "semantic_legacy", "127", None):
+            with self.subTest(invalid=invalid), patch.dict(values, {SEMANTIC_BINDING: invalid}):
+                with self.assertRaisesRegex(mandate.Held, "SEMANTIC_DNS_LABEL_REQUIRED"):
+                    semantic.installation_dns(cfg)
+        with patch.dict(cfg, semanticBackendAliases=["a" * 63]):
+            with self.assertRaisesRegex(mandate.Held, "SEMANTIC_DNS_ALIASES_REQUIRED"):
+                semantic.installation_dns(cfg)
+
+    def test_semantic_dns_create_digest_and_exact_return(self):
+        for dns_names_only in (False, True):
+            with self.subTest(dns_names_only=dns_names_only):
+                old = frame()
+                cid = "f" * 64
+                legacy = old["Id"][:12]
+                stable = "semantic-registry"
+                nets = old["NetworkSettings"]["Networks"]
+                backend = nets["fixture"]
+                backend["Aliases"] = ["still-used", "123456789abc", "retired"]
+                if dns_names_only:
+                    backend["DNSNames"] = ["app", legacy, *backend["Aliases"]]
+                else:
+                    backend["Aliases"].append(legacy)
+                nets["backend-looking-name"] = {**backend, "NetworkID": "d" * 64, "Aliases": ["private"], "DNSNames": None}
+                profile = dict(containerName="app", image=old["Image"], network="backend-looking-name",
+                               networkId=backend["NetworkID"], ipv4=backend["IPAddress"],
+                               configurationSha256=semantic.semantic_configuration(old))
+                original = semantic.original_networking(old)
+                aliases = ["still-used", "123456789abc", legacy]
+                request, target = semantic.prepare(old, profile, dns=(stable, aliases))
+                desired = request["NetworkingConfig"]["EndpointsConfig"]
+                self.assertEqual(desired["fixture"]["NetworkID"], backend["NetworkID"])
+                self.assertEqual(desired["fixture"]["Aliases"], [*aliases, stable])
+                self.assertEqual(desired["backend-looking-name"], original["EndpointsConfig"]["backend-looking-name"])
+                plan = dict(old=old["Id"], request=request, target=target, template=semantic.profile_template(old),
+                            originalNetworkingConfig=original)
+                returned = pipeline.Cutover.return_request(plan)["NetworkingConfig"]["EndpointsConfig"]
+                self.assertEqual(returned["fixture"]["Aliases"], backend["Aliases"])
+                self.assertNotIn(stable, returned["fixture"]["Aliases"])
+
+                actual = copy.deepcopy(old)
+                actual["Id"] = cid
+                actual["Config"].update(Env=request["Env"], Hostname=cid[:12])
+                active = actual["NetworkSettings"]["Networks"]["fixture"]
+                active["Aliases"] = [*aliases, stable]
+                if dns_names_only:
+                    active["DNSNames"] = ["app", *aliases, stable, cid[:12]]
+                else:
+                    active["Aliases"].append(cid[:12])
+                allocated = semantic.allocated_profile(plan, cid)
+                self.assertEqual(allocated["configurationSha256"], semantic.semantic_configuration(actual))
+                active["Aliases"].append("unapproved")
+                self.assertNotEqual(allocated["configurationSha256"], semantic.semantic_configuration(actual))
+                active["Aliases"].remove("unapproved")
+                following, _ = semantic.prepare(actual, allocated, worker_enabled=True, dns=(stable, aliases))
+                self.assertEqual(following["NetworkingConfig"]["EndpointsConfig"]["fixture"]["Aliases"], [*aliases, stable])
+
+    def test_semantic_dns_census_checks_every_apisix_network(self):
+        app = frame()
+        app["State"] = {"Running": True}
+        backend = app["NetworkSettings"]["Networks"]["fixture"]
+        backend["IPAddress"] = backend["IPAMConfig"]["IPv4Address"] = "192.0.2.3"
+        backend["Aliases"] = ["legacy"]
+        other = "e" * 64
+        profile = {"networkId": backend["NetworkID"], "ipv4": "192.0.2.3"}
+        gateway = dict(Id="d" * 64, Name="/apisix", State={"Running": True}, NetworkSettings={"Networks": {
+            "backend": {"NetworkID": backend["NetworkID"], "IPAddress": "192.0.2.4"},
+            "other": {"NetworkID": other, "IPAddress": "198.51.100.4"},
+        }})
+        peer_ep = dict(NetworkID=other, IPAddress="198.51.100.5", DNSNames=["SEMANTIC-REGISTRY"])
+        peer = dict(Id="f" * 64, Name="/peer", State={"Running": True}, NetworkSettings={"Networks": {"other": peer_ep}})
+        rows = {row["Id"]: row for row in (app, gateway, peer)}
+        cfg = {"gateway": {"container": "apisix"}}
+        engine = Mock()
+        engine.inspect.side_effect = lambda name: gateway if name == "apisix" else rows[name]
+        engine.api.side_effect = lambda *_: list(rows.values())
+
+        def census(*, scope=None, cid=app["Id"], stable=True):
+            return semantic.dns_owners(cfg, profile, ("semantic-registry", ["legacy"]),
+                                       scope=scope, cid=cid, frame=app, stable=stable)
+
+        with patch.object(semantic, "Docker", return_value=engine):
+            with self.assertRaisesRegex(mandate.Held, "SEMANTIC_DNS_COLLISION"):
+                census(stable=False)
+            peer["State"]["Running"] = False
+            before = census(stable=False)
+            self.assertEqual(before["owners"]["semantic-registry"], {})
+            with self.assertRaisesRegex(mandate.Held, "SEMANTIC_DNS_COLLISION"):
+                census(cid=None)
+            app["State"]["Running"] = False
+            self.assertFalse(any(census(cid=None, scope=before["scope"])["owners"].values()))
+            app["State"]["Running"] = True
+            backend["DNSNames"] = ["semantic-registry"]
+            owners = census(scope=before["scope"])["owners"]
+            self.assertEqual(owners["semantic-registry"], {app["Id"]: {profile["networkId"]: profile["ipv4"]}})
+            with self.assertRaisesRegex(mandate.Held, "SEMANTIC_DNS_COLLISION"):
+                census(cid="b" * 64)
+            with patch.dict(backend, IPAddress="192.0.2.6"):
+                with self.assertRaisesRegex(mandate.Held, "SEMANTIC_DNS_BACKEND_IP"):
+                    census()
+            with patch.dict(app["NetworkSettings"]["Networks"], other=peer_ep):
+                with self.assertRaisesRegex(mandate.Held, "SEMANTIC_DNS_OWNER_DRIFT"):
+                    census()
 
     def test_stop_after_renewal(self):
         observation = dict(configurationSha256="c"*64, authorization={"sequence": 30, "decision": "OPERATE"},
@@ -616,6 +726,15 @@ class RoundTrip(unittest.TestCase):
     def test_next_release_resume_after_create(self):
         self.round_trip(signed=True, migrations=["V13.sql"], next_mode="created")
 
+    def test_first_backend_dns_cutover_and_return(self):
+        self.round_trip(signed=False, backend_dns=True)
+
+    def test_backend_dns_resume_after_create(self):
+        self.round_trip(signed=True, migrations=["V13.sql"], next_mode="created", backend_dns=True)
+
+    def test_backend_dns_resume_interrupted_return(self):
+        self.round_trip(signed=True, migrations=["V13.sql"], next_mode="return-reconnect", backend_dns=True)
+
     def test_next_release_return_before_issue(self):
         self.round_trip(signed=True, migrations=["V13.sql"], next_mode="return")
 
@@ -639,7 +758,8 @@ class RoundTrip(unittest.TestCase):
             with self.subTest(mode=mode):
                 self.round_trip(signed=True, migrations=["V13.sql"], next_mode=mode)
 
-    def round_trip(self, signed, prove=False, migrations=None, interrupted=False, restart=False, next_mode=None, exercise=None):
+    def round_trip(self, signed, prove=False, migrations=None, interrupted=False, restart=False, next_mode=None,
+                   exercise=None, backend_dns=False):
         from contextlib import ExitStack
         from types import SimpleNamespace
         with tempfile.TemporaryDirectory() as d, ExitStack() as patches:
@@ -650,6 +770,11 @@ class RoundTrip(unittest.TestCase):
             patches.enter_context(patch.object(pipeline, "verified", side_effect=lambda *args: nullcontext(None)))
             old = frame()
             old["Config"]["Image"] = "fixture:original"
+            stable = "semantic-registry"
+            if backend_dns:
+                endpoint = old["NetworkSettings"]["Networks"]["fixture"]
+                endpoint["IPAddress"] = endpoint["IPAMConfig"]["IPv4Address"] = "192.0.2.1"
+                endpoint["Aliases"].append(old["Id"][:12])
             original = dict(role="semantic", containerName="app", image=old["Image"],
                 configurationSha256=semantic.semantic_configuration(old), network="fixture",
                 networkId="c"*64, bridge="fixture", direction="semantic-to-southbound",
@@ -658,6 +783,9 @@ class RoundTrip(unittest.TestCase):
             cfg = dict(originalProfile=original, retainedName="saved", failedName="returned", socket="socket", commit="a"*40,
                        leaseJournal=str(root / "lease"), installRoot=str(root), queue={}, roleTables=["one","two"],
                        roleCids=["first","second"])
+            if backend_dns:
+                cfg.update(semanticBackendAliases=["alias", old_id[:12]],
+                           gateway=dict(container="apisix", dockerSocket="socket", values={SEMANTIC_BINDING: stable}))
             if prove:
                 cfg["queue"]["proof"] = {"subject":"fixture"}
             new_image = original["image"]
@@ -695,6 +823,7 @@ class RoundTrip(unittest.TestCase):
             old["State"] = {"Running": True, "Pid": 42, "Status": "running"}
             containers = {old_id: copy.deepcopy(old)}
             process_kinds = {old_id: "APPLICATION_RUNNING"}
+            detached = {}
             def inspect(name, absent=False):
                 if name in cfg["roleCids"]:
                     return {"Id": name, "State": {"Status": "exited" if head.waiting else "running",
@@ -703,6 +832,12 @@ class RoundTrip(unittest.TestCase):
                 self.assertTrue(row or absent)
                 return copy.deepcopy(row)
             engine.inspect.side_effect = inspect
+            if backend_dns:
+                gateway = dict(Id="f"*64, Name="/apisix", State={"Running": True}, NetworkSettings={"Networks": {
+                    "fixture": {"NetworkID": original["networkId"], "IPAddress": "192.0.2.4"}}})
+                dns_engine = patches.enter_context(patch.object(semantic, "Docker")).return_value
+                dns_engine.inspect.side_effect = lambda name: gateway if name in ("apisix", gateway["Id"]) else inspect(name)
+                dns_engine.api.side_effect = lambda *_: list(containers.values())
             engine.call.return_value = {"Id": new_image, "Config": {
                 "Labels": {"org.opencontainers.image.source": "fixture"}, "Env": ["ADDED=yes"]}}
             def create(name, request, image):
@@ -714,15 +849,23 @@ class RoundTrip(unittest.TestCase):
                         config["Env"].append("ADDED=yes")
                 containers[new_id] = {**copy.deepcopy(old), "Id": new_id, "Image": image, "Config": config,
                     "State": {"Running": False, "Pid": 0, "Status": "created", "StartedAt": "0001-01-01T00:00:00Z"}}
+                if backend_dns:
+                    ep = request["NetworkingConfig"]["EndpointsConfig"]["fixture"]
+                    containers[new_id]["NetworkSettings"]["Networks"]["fixture"]["Aliases"] = [*ep["Aliases"], new_id[:12]]
                 return new_id
             def detach(cid, name, networks):
+                detached[cid] = containers[cid]["NetworkSettings"]
                 containers[cid].update(Name="/"+name, NetworkSettings={"Networks": {}},
                     State={"Running": False, "Pid": 0, "Status": "exited"})
                 return cid
             def reconnect(cid, name, endpoints, networks):
                 self.assertIsNone(inspect(name, True))
-                containers[cid].update(Name="/"+name, NetworkSettings=copy.deepcopy(old["NetworkSettings"]))
+                containers[cid].update(Name="/"+name, NetworkSettings=reconnect_frame(cid, endpoints))
                 return cid
+            def reconnect_frame(cid, endpoints):
+                if backend_dns:
+                    self.assertEqual(endpoints, semantic.original_networking({"NetworkSettings": detached[cid]})["EndpointsConfig"])
+                return copy.deepcopy(detached[cid] if backend_dns else old["NetworkSettings"])
             def remove(cid, name, *, created=False):
                 self.assertEqual(containers[cid]["Name"], "/"+name)
                 self.assertFalse(containers[cid]["State"]["Running"])
@@ -743,7 +886,7 @@ class RoundTrip(unittest.TestCase):
                 self.assertFalse(rename)
                 self.assertEqual(set(missing), set(networks))
                 self.assertEqual(containers[cid]["Name"], "/" + name)
-                containers[cid]["NetworkSettings"] = copy.deepcopy(old["NetworkSettings"])
+                containers[cid]["NetworkSettings"] = reconnect_frame(cid, endpoints)
                 return cid
             engine.reconnect_missing.side_effect = reconnect_missing
             engine.remove_stopped.side_effect = remove
@@ -751,6 +894,8 @@ class RoundTrip(unittest.TestCase):
             engine.start_gate.side_effect = start_gate
             def process(cid, profile, kind):
                 mandate.need(containers[cid]["State"]["Running"] and process_kinds[cid] == kind, "PROCESS_KIND_UNPROVEN")
+                if backend_dns:
+                    self.assertEqual(semantic.semantic_configuration(containers[cid]), profile["configurationSha256"])
                 return {"cid": cid, "pid": 42}
             engine.process.side_effect = process
             import hashlib
@@ -921,6 +1066,10 @@ class RoundTrip(unittest.TestCase):
                         c.execute("review-apply")
                     return
                 second = c.execute("review-apply")
+                if backend_dns and run == "101":
+                    proof = c.record("semantic-dns-before-create")
+                    self.assertEqual(proof["parent"], mandate.digest(c.record("plan")))
+                    self.assertFalse(any(proof["owners"].values()))
                 if migrations and direction == "forward":
                     self.assertEqual(second["migrationsSha256"], mandate.digest(migrations))
                     stage = c.record("stage")
@@ -981,6 +1130,11 @@ class RoundTrip(unittest.TestCase):
                 done = c.execute("review-sign")
                 self.assertEqual((done["ingress"], done["readiness"], done["worker"]),
                                  ("VERIFIED", "UP", "on" if direction == "forward" or release_next else "off"))
+                if backend_dns:
+                    owners = c.record("result")["semanticDns"]["owners"]
+                    has_stable = direction == "forward" or c.record("plan")["semanticDns"]["originalStable"]
+                    expected = {cid: {original["networkId"]: original["ipv4"]}} if has_stable else {}
+                    self.assertEqual(owners[stable], expected)
                 c.queue.worker.assert_not_called()
                 with self.assertRaises(FileExistsError):
                     c.execute("review-sign")

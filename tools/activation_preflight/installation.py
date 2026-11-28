@@ -4,6 +4,7 @@ import re
 
 import gateway_bundle
 import gateway_policy
+import semantic_dns_policy
 from mandate import Held
 from module_release import contract
 
@@ -35,6 +36,9 @@ def profile_valid(profile):
             require(contract.valid_semantic_database(profile["semanticDatabase"]))
     with profile_section("gateway"):
         require(gateway_policy.valid_profile(profile["gateway"]))
+    if "semanticBackendAliases" in profile:
+        with profile_section("semanticBackendAliases"):
+            semantic_dns_policy.profile_binding(profile)
     with profile_section("runbooks"):
         validate_runbooks(profile["runbooks"])
 
