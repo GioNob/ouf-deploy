@@ -421,10 +421,10 @@ class RunbookContract(unittest.TestCase):
             self.assertRegex(pins[key], r"\A[0-9a-f]{64}\Z", key)
         self.assertIn("--generation 3", text)
         self.assertIn("--mandate-root /var/lib/ouf-authority-mandates/b1b2", text)
-        if set(pins["C"]) != {"0"}:
-            self.assertGreater(int(pins["ISSUED_AT"]), 1794672600)
-            for key, path in self.FILES.items():
-                self.assertEqual(pins[key], sha((ROOT / path).read_bytes()), path)
+        self.assertGreater(int(pins["ISSUED_AT"]), 1794672600)
+        for key, path in self.FILES.items():
+            raw = subprocess.check_output(["git", "cat-file", "blob", f"{pins['C']}:{path}"], cwd=ROOT)
+            self.assertEqual(pins[key], sha(raw), path)
         result = subprocess.run(["bash", str(ROOT / "ops/vps/acceptance-v51.sh"), "apply", "x" + chr(13)],
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5)
         self.assertEqual(result.returncode, 2)
