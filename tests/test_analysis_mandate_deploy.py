@@ -5,6 +5,7 @@ from io import StringIO
 from ipaddress import ip_address
 import json
 from pathlib import Path
+from subprocess import TimeoutExpired
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -169,7 +170,7 @@ class FirewallTests(unittest.TestCase):
             loader.write_text(f'include "{fragment}"', encoding="utf-8")
             fragment.write_bytes(active)
 
-            def nft(*args, data=None):
+            def nft(*args, data=None, timeout=10):
                 args_seen.append(args)
                 on_disk = closed if args[0] == "--file" else active
                 self.assertEqual(fragment.read_bytes(), on_disk)
@@ -181,7 +182,7 @@ class FirewallTests(unittest.TestCase):
                 firewall, "private_path", side_effect=lambda path, **kwargs: path,
             ), patch.object(firewall, "persist", side_effect=Path.write_bytes), patch.object(firewall, "nft", nft):
                 with self.assertRaisesRegex(ValueError, "simulated live failure"):
-                    firewall.fence("close", "gateway", vals, link, fragment, loader, guard=lambda: None)
+                    firewall.fence("close", "gateway", vals, link, fragment, loader, guard=lambda: 1)
             self.assertEqual(fragment.read_bytes(), closed)
             self.assertEqual([args[0] for args in args_seen], ["--check", "--file"])
 
@@ -237,6 +238,65 @@ class FirewallTests(unittest.TestCase):
                 self.assertEqual(fragment.read_bytes(), on_disk)
                 nft.assert_called_once()
                 self.assertEqual(nft.call_args.args[:2], ("--check", "--file"))
+
+    def test_close_bounds_live_nft_by_the_remaining_window(self):
+        config, env = fixture()
+        vals, links = profile.resolve(config, env)
+        link = links["gateway"]
+        active = profile.acl("gateway", link, vals["installationId"], False).encode()
+        closed = profile.acl("gateway", link, vals["installationId"], True).encode()
+        table = profile.table_name("gateway", vals["installationId"])
+        live = SimpleNamespace(returncode=0, stdout=json.dumps(self.receipt(table, link)).encode())
+        locker = SimpleNamespace(LOCK_EX=1, flock=lambda *_: None)
+        for completed in (False, True):
+            with self.subTest(completed=completed), tempfile.TemporaryDirectory() as directory:
+                fragment = Path(directory) / "allowed.nft"
+                loader = Path(directory) / "boot.nft"
+                loader.write_text(f'include "{fragment}"', encoding="utf-8")
+                fragment.write_bytes(active)
+                success = SimpleNamespace(returncode=0, stdout=b"")
+                result = success if completed else TimeoutExpired(["nft", "--file", "-"], 0.25)
+                with patch.dict(sys.modules, {"fcntl": locker}), patch.object(
+                    firewall, "private_path", side_effect=lambda path, **kwargs: path,
+                ), patch.object(firewall, "persist", side_effect=Path.write_bytes), patch.object(
+                    firewall, "remaining", side_effect=[2, 1, 0.25, ValueError("window expired")],
+                ), patch.object(firewall.subprocess, "run", side_effect=[success, result, live]) as run:
+                    with self.assertRaises(ValueError if completed else TimeoutExpired):
+                        firewall.fence("close", "gateway", vals, link, fragment, loader, guard=firewall.remaining)
+                self.assertEqual(fragment.read_bytes(), closed)
+                self.assertEqual(run.call_count, 2)
+                self.assertEqual(run.call_args.args[0], ["nft", "--file", "-"])
+                self.assertEqual(run.call_args.kwargs["timeout"], 0.25)
+
+    def test_verify_without_approval_leaves_no_new_lock_file(self):
+        config, env = fixture()
+        vals, links = profile.resolve(config, env)
+        link = links["gateway"]
+        installation = vals["installationId"]
+        closed = profile.acl("gateway", link, installation, True).encode()
+        table = profile.table_name("gateway", installation)
+        live = json.dumps(self.receipt(table, link)).encode()
+        locker = SimpleNamespace(LOCK_SH=1, LOCK_EX=2, flock=lambda *_: None)
+        with tempfile.TemporaryDirectory() as directory:
+            fragment = Path(directory) / "allowed.nft"
+            lock = fragment.with_name(".allowed.nft.lock")
+            loader = Path(directory) / "boot.nft"
+            loader.write_text(f'include "{fragment}"', encoding="utf-8")
+            fragment.write_bytes(closed)
+            with patch.dict(sys.modules, {"fcntl": locker}), patch.object(
+                firewall, "private_path", side_effect=lambda path, **kwargs: path,
+            ), patch.object(firewall, "nft", return_value=live) as nft, patch.object(locker, "flock") as flock:
+                firewall.fence("verify", "gateway", vals, link, fragment, loader)
+                self.assertFalse(lock.exists())
+                flock.assert_not_called()
+                lock.touch()
+                firewall.fence("verify", "gateway", vals, link, fragment, loader)
+                self.assertEqual(lock.read_bytes(), b"")
+                flock.assert_called_once()
+                self.assertEqual(flock.call_args.args[1], locker.LOCK_SH)
+            self.assertEqual(fragment.read_bytes(), closed)
+            calls = [call.args for call in nft.call_args_list]
+            self.assertEqual(calls, [("--json", "list", "table", "inet", table)] * 2)
 
 
 class PkiTests(unittest.TestCase):

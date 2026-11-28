@@ -1,6 +1,7 @@
 """Persist and read back the D-104 network deny fence on a Linux receiver."""
 
 import argparse
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
@@ -14,9 +15,12 @@ from .profile import LINKS, acl, load, resolve, table_name
 from .rollback_window import validate
 
 
-def nft(*args, data=None):
+NFT_TIMEOUT = 10
+
+
+def nft(*args, data=None, timeout=NFT_TIMEOUT):
     run = subprocess.run(["nft", *args], input=data, stdout=subprocess.PIPE,
-                         stderr=subprocess.DEVNULL, check=False, timeout=10)
+                         stderr=subprocess.DEVNULL, check=False, timeout=timeout)
     if run.returncode:
         raise ValueError("nftables rejected the D-104 transaction or read")
     return run.stdout
@@ -92,22 +96,32 @@ def fence(operation, name, values, link, path, loader, *, guard=None):
     table = table_name(name, values["installationId"])
     closed = acl(name, link, values["installationId"], True).encode("ascii")
     active = acl(name, link, values["installationId"], False).encode("ascii")
-    with (path.parent / f".{path.name}.lock").open("ab") as lock:
-        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-        previous = path.read_bytes()
+    lock_path = path.parent / f".{path.name}.lock"
+    with ExitStack() as stack:
+        try:
+            lock = stack.enter_context(lock_path.open("ab" if operation == "close" else "rb"))
+        except FileNotFoundError:
+            if operation == "close":
+                raise
+            lock = None
+        if lock is not None:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX if operation == "close" else fcntl.LOCK_SH)
         if operation == "close":
+            previous = path.read_bytes()
             if previous not in (active, closed):
                 raise ValueError("installed fragment differs from the approved D-104 policy")
             guard()
             nft("--check", "--file", "-", data=closed)
-            guard()
             if previous != closed:
-                persist(path, closed)
                 guard()
-            nft("--file", "-", data=closed)
+                persist(path, closed)
+            nft("--file", "-", data=closed, timeout=min(NFT_TIMEOUT, guard()))
+            guard()
         if path.read_bytes() != closed:
             raise ValueError("the boot fragment does not contain the D-104 deny fence")
         check_live(table, link, json.loads(nft("--json", "list", "table", "inet", table)))
+        if lock is None and lock_path.exists():
+            raise ValueError("the D-104 fragment lock appeared during verification")
 
 
 def main(argv=None):
