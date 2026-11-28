@@ -16,7 +16,7 @@ case "$mode" in
 esac
 
 # Claude fills this pin after review and commit (D-001).
-C=2ad113711fa98c60bfb42706e9c968698b0c15d2
+C=cf93d63530522d4d9356cdd059341283849bb66b
 [[ "$C" =~ ^[0-9a-f]{40}$ && "$C" != 0000000000000000000000000000000000000000 ]] \
   || { echo 'runbook non ancora fissato a un commit' >&2; exit 2; }
 P=889c603f0d17cb54060951bcf4c4f9b8c9ebd9e52b392c70209bbb9755d797d9
@@ -56,7 +56,7 @@ delivery() {
   fetch ops/vps/r3-lease-renewal.json c35a9a6a22da6027ce3c07eccf1a4b8e21d4f697399de5e83ecab1f8340f403f
   fetch ops/vps/r3-settings.json 4b1aa5560a23657b92fe0a99915d747d02d272a0b765c5b719921f4007d5c150
   fetch scripts/install-semantic-provider-r3.py d8c49b543bc73f1ea3b85f41d7196fea3ee614b934f1514d8488fcc8edfa0d76
-  fetch scripts/issue-semantic-provider-operation-authorization.py 1fbed75f82d04d4f9c4937ab180d83cb4bfd10f2e015216c195bf4a07898bf3f
+  fetch scripts/issue-semantic-provider-operation-authorization.py 9d91bfd215c1c9b7b4cccdceffcf6711267ad7cd674057d53134071624f079e6
   fetch scripts/migrate-semantic-lease-kernel.py 7143499813c70c936e0c2792b2e19d44a3cd32cac072fd5b82312ae4dd923901
   fetch scripts/operate-semantic-provider-r3.py f1f1dca6447a2c69d4b7d08fe765cb10012da36e9dc07aff7c224a2db0d76926
   fetch scripts/prepare-semantic-provider-b1-rootfs-v3.py 29899e5ee25aa9e772f21fb62fb473706cdf2b8f921034efeccb3b284d350397
@@ -167,12 +167,12 @@ delivery() {
   fetch tools/semantic_provider_r3/runtime_absent_overlay_v19.py 6fe53b0f9c8e37431bb1c1537d47b8eb450a303b5ef31322eda949963ce58826
   fetch tools/semantic_provider_r3/semantic_identity_v25.py e09aef2977390bca817a1fe297ba92b8b987cb9de530ae3d7a9b2da0c33a7231
   fetch tools/semantic_provider_r3/semantic_overlay_v25.py b74b9c854e76e099663a3a1aa7dde76be574b4ab6a1fbfacf5085fd34d82279d
-  fetch tools/semantic_provider_r3/upgrade.py 8c5e484afb43eb60c2aeb91e2a3a7a1b2ec1793358700db74290207a33e72685
+  fetch tools/semantic_provider_r3/upgrade.py 4852c3c7d1bf4a50c7265543c778f3d2dd90105af8140027a1fa7ca93f8958ce
   fetch tools/semantic_provider_r3/volatile_restore.py 00b6672df09758bb7f5b73f60aed0a17ba59780691ca1713d6a73409f15b4481
   fetch tools/semantic_provider_routes/custody.py 2ab7177f21fb5b330473895798c141282cdabc85c245142f96511fa13e848db3
   fetch tools/semantic_provider_routes/publication.py eafd9bae591d1b3715dd0f79c5ca9904a1b761e57eb69989d6db7e3c2f9948ba
   fetch tools/semantic_provider_routes/quota_b1.py 9b52dfd3ae3c38ed70b8765b60100adb6ad111d49e08a72399e5774e31bc7e57
-  fetch tools/semantic_provider_routes/quota_migration.py 979523ca1e986af590cd46f790778753b280fe49b9850c924e0480af95fbf934
+  fetch tools/semantic_provider_routes/quota_migration.py 360a361ed39a4121ccb231070f0b52c4a9a97b05f7a394a0c7e8066783a2f860
   fetch tools/semantic_provider_routes/quota_release.py c5aae31d79350f220029682543d4f4379d70b17cb8b0f4b8a31423d13fa1ce3f
   fetch tools/semantic_provider_routes/quota_window.py cb185f2a78c500a0d6ea90bae0f5fbb8944a4720ac0f5fcf6c6e60d5f97b34fa
   fetch tools/semantic_provider_routes/routes.py 305f2535e2cc547de5f242080247d62a43b4bdb93303bf00a03bb36e87097997
