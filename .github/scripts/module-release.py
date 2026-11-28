@@ -70,6 +70,10 @@ def module_review(summary, module, phase, result, next_phase, plan_migrations):
     if next_phase:
         approval(summary, next_phase, result["digest"], facts)
     print(module, status, file=summary)
+    if status == "HELD":
+        receipt = result["receipt"]
+        print(f"{receipt.get('reason', 'MODULE_RELEASE_HELD')} rollback={receipt['rollback']} cid={receipt['restoredCid']} "
+              f"HTTP={receipt['predecessorReadyHttp']}", file=summary)
     if not next_phase:
         for line in images:
             print(f"- {line}", file=summary)
@@ -95,8 +99,9 @@ def main():
     if not re.fullmatch("[0-9a-f]{64}", stamp):
         raise SystemExit("Risposta esecutore non valida")
     status = result["status"]
-    following = {"plan": {"PLANNED": "apply"}, "apply": {"GATED": "migrate", "READY": None},
-                 "migrate": {"READY": None}, "rollback": {"ROLLED_BACK": None}}
+    following = {"plan": {"PLANNED": "apply"},
+                 "apply": {"GATED": "migrate", "READY": None, "HELD": None, "ROLLED_BACK": None},
+                 "migrate": {"READY": None, "HELD": None, "ROLLED_BACK": None}, "rollback": {"ROLLED_BACK": None}}
     next_phase = following[req["phase"]][status]
     previous = json.loads(e.get("PLAN_MIGRATIONS") or "null")
     with open(e["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
@@ -108,6 +113,8 @@ def main():
             if rows is not None:
                 public = [{k: row[k] for k in ("version", "checksum")} for row in rows]
                 print("migrations=" + json.dumps(public), file=f)
+    if req["phase"] in ("apply", "migrate") and status not in ("READY", "GATED"):
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

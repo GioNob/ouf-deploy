@@ -3,38 +3,22 @@ import json
 from pathlib import Path
 
 from .contract import SHA, digest, matches, require
-from .frame import snapshot
+from .frame import snapshot, verify_terminal
 from .recovery import verify_stop_claim
-from .operation import (Docker, checked_generation, load_predecessor, read as journal_read, ready, reason,
+from .operation import (Docker, checked_generation, close_receipt, load_predecessor, read as journal_read, read_file, ready, reason,
                         record, restore, retained, unlock_module, verify_database, verify_flyway_return,
                         verify_never_started)
 
 
-def completed_return(profile, rt, root, stamp):
+def completed_return(profile, rt, root):
     """Verify the immutable receipt, its journals and the restored service without effects."""
     receipt = journal_read(root, "return-receipt.json")
-    require(receipt.get("status") == "ROLLED_BACK", "OPERATION_IN_PROGRESS_OR_INTERRUPTED")
-    require(receipt.get("planSha256") == stamp, "RETURN_RECEIPT_DRIFT")
     plan = journal_read(root, "plan.json")
-    require(digest(plan) == stamp and plan["profileSha256"] == digest(profile), "RETURN_PLAN_CHANGED")
+    require(plan["profileSha256"] == digest(profile), "RETURN_PLAN_CHANGED")
     old = load_predecessor(profile, rt, root)
-    require(snapshot(old) == plan["oldFrameSha256"] and old["Id"] == plan["oldCid"], "RETURN_BASELINE_CHANGED")
-    successor = None
-    if (root / "created.json").exists():
-        successor = journal_read(root, "created.json")["cid"]
-        require(matches(SHA, successor) and successor != old["Id"] and
-                journal_read(root, "create-intent.json") == {"requestSha256": plan["requestSha256"]},
-                "RECOVERY_CREATE_CHANGED")
-    else:
-        require(not (root / "create-intent.json").exists(), "CREATE_OWNERSHIP_UNCONFIRMED")
-    if (root / "receipt.json").exists():
-        forward = journal_read(root, "receipt.json")
-        require(forward.get("status") == "READY" and forward.get("planSha256") == stamp
-                and successor and forward.get("successorCid") == successor, "RETURN_RECEIPT_DRIFT")
-    require(journal_read(root, "return-intent.json") == {"cid": successor, "planSha256": stamp},
-            "RETURN_INTENT_CHANGED")
-    require(receipt.get("predecessorReadiness") == "UP" and
-            receipt.get("predecessorReadyHttp") in profile["readiness"]["acceptStatus"], "RETURN_RECEIPT_DRIFT")
+    require(snapshot(old) == plan["oldFrameSha256"], "RETURN_BASELINE_CHANGED")
+    verify_terminal(root, "return-receipt", receipt, profile["module"], profile["container"], read_file)
+    successor = journal_read(root, "created.json")["cid"] if (root / "created.json").is_file() else None
     doc = rt.inspect(profile["container"])
     require(doc["Id"] == receipt["restoredCid"] == plan["oldCid"] and doc["State"]["Running"]
             and ready(rt, doc, profile["readiness"]), "RETURN_READINESS_CHANGED")
@@ -51,7 +35,7 @@ def completed_return(profile, rt, root, stamp):
         require(failed is None, "CUSTODY_NAME_OCCUPIED")
     verify_database(profile, rt, old, root)
     verify_flyway_return(profile, rt, old, root)
-    return receipt
+    return receipt, old
 
 
 def interrupted_successor(profile, rt, old, plan, root):
@@ -91,9 +75,8 @@ def run(profile, stamp, runtime=None, *, recover=False, seal=None):
     except FileExistsError:
         owned = recover and (lock / "owner.json").is_file() and journal_read(lock, "owner.json") == {"planSha256": stamp}
         if owned and (root / "return-intent.json").is_file() and (root / "return-receipt.json").is_file():
-            receipt = completed_return(profile, runtime or Docker(profile), root, stamp)
-            if seal:
-                seal(root, "return-receipt")
+            receipt, old = completed_return(profile, runtime or Docker(profile), root)
+            close_receipt(profile, root, "return-receipt", receipt, seal, old)
             unlock_module(lock)
             return receipt
         resuming = (root / "return-intent.json").is_file()
@@ -147,13 +130,11 @@ def run(profile, stamp, runtime=None, *, recover=False, seal=None):
             result.update(status="ROLLED_BACK", restoredCid=old["Id"], predecessorReadiness="UP", predecessorReadyHttp=status)
         except Exception as exc:
             result["reason"] = reason(exc)
-        record(root, "return-receipt.json", result)
-        if seal and result["status"] == "ROLLED_BACK":
-            # Signed under the module lock: a lost process leaves the lock to completed_return.
-            seal(root, "return-receipt")
+        if result["status"] == "ROLLED_BACK":
+            close_receipt(profile, root, "return-receipt", result, seal, old)
         unlock = result["status"] == "ROLLED_BACK"
     except Exception as exc:
-        if seal and result["status"] == "ROLLED_BACK":
+        if result["status"] == "ROLLED_BACK":
             raise
         result["reason"] = reason(exc)
     finally:

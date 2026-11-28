@@ -1,4 +1,5 @@
 """Detached Ed25519 signatures over immutable terminal module receipts."""
+import os
 from pathlib import Path
 import subprocess
 
@@ -35,6 +36,11 @@ def sealer(binding):
     if not binding:
         return None
     return lambda directory, name: attest(binding, directory, issue=True, name=name)
+
+
+def verify(binding, directory, name):
+    if binding or os.path.lexists(directory / (name + ".ed25519")):
+        attest(binding, directory, name=name)
 
 
 def attest(binding, directory, *, issue=False, name="receipt"):

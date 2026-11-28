@@ -593,7 +593,9 @@ class ReleaseTest(unittest.TestCase):
 
     def test_lost_create_response_preserves_both_containers_and_exclusion(self):
         self.rt.fault = "lost_create"
-        result = self.execute()
+        approved = self.planned()
+        result = apply(self.p, approved, self.rt)
+        self.assertFalse((self.root / approved / "receipt.json").exists())
         self.assertEqual((result["rollback"], result["rollbackReason"]), ("HELD", "UNKNOWN_SERVICE_OWNER"))
         self.assertTrue((self.root / (self.p["module"] + ".lock")).is_dir())
         self.assertFalse(any(doc["State"]["Running"] for doc in self.rt.docs.values()))

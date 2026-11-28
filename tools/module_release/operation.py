@@ -11,7 +11,7 @@ from .contract import (CI_COORDINATES, INGESTION_STARTUP_FLAGS, MCP_CI_COORDINAT
                        digest, jar_name, matches, package, require, validate)
 from .docker import Docker
 from .frame import (baseline, check_body, check_created_networks, check_live_networks, endpoint, epoch, merge_image,
-                    provenance_labels, request, snapshot)
+                    provenance_labels, request, snapshot, terminal_kind, verify_terminal)
 
 
 def reason(exc):
@@ -70,7 +70,7 @@ def observe(p, rt, previous_release=None):
         "operation": "module-release", "module": p["module"], "profileSha256": digest(p),
         "oldCid": old["Id"], "oldFrameSha256": snapshot(old), "requestSha256": digest(create_request),
         "oldImage": old["Image"], "ci": {k: p["ci"][k] for k in coordinates}, **artifact,
-        "migrationMode": p["migration"]["mode"], "rollback": "AVAILABLE",
+        "readiness": dict(p["readiness"]), "migrationMode": p["migration"]["mode"], "rollback": "AVAILABLE",
     }
     if previous:
         body["predecessorPlanSha256"] = previous["planSha256"]
@@ -137,8 +137,12 @@ def record(root, name, data):
         tmp.unlink(missing_ok=True)
 
 
+def read_file(path):
+    return json.loads(path.read_bytes())
+
+
 def read(root, name):
-    return json.loads((root / name).read_bytes())
+    return read_file(root / name)
 
 
 def confirm(root, name, data):
@@ -504,14 +508,21 @@ def rollback(p, rt, old, root, result, exc):
             result["reason"] = "DATABASE_CHANGED"
 
 
-def terminal_receipt(result):
-    """READY or a verified automatic compensation: the receipt an attesting owner must sign."""
-    return result.get("status") == "READY" or (result.get("status") == "HELD" and result.get("rollback") == "ROLLED_BACK")
+def close_receipt(profile, root, name, result, seal, old):
+    lock = root.parent / (profile["module"] + ".lock")
+    require(read(lock, "owner.json") == {"planSha256": root.name}, "LOCK_OWNER_UNPROVEN")
+    verify_terminal(root, name, result, profile["module"], profile["container"], read_file,
+                    predecessor=old)
+    confirm(root, name + ".json", result)
+    if seal:
+        seal(root, name)
+    else:
+        require("receiptSigning" not in profile, "MODULE_RECEIPT_SIGNATURE_REQUIRED")
 
 
 def apply(profile: dict, plan_sha256: str, runtime=None, *, defer_migration=False, previous_release=None,
           seal=None) -> dict:
-    """Replan under exclusion; consume once, write a private receipt even on ordinary failure.
+    """Replan under exclusion and publish the receipt only for a terminal outcome.
 
     ``seal(root, name)`` signs a terminal receipt before the module lock is released, so a lost
     process leaves the lock to the recovery path, which signs the same bytes."""
@@ -547,15 +558,16 @@ def apply(profile: dict, plan_sha256: str, runtime=None, *, defer_migration=Fals
             except Exception as exc:
                 result["reason"] = reason(exc)
             gated = result["status"] == "GATED"
-            record(root, "stage.json" if gated else "receipt.json", result)
-            if seal and not gated and terminal_receipt(result):
-                seal(root, "receipt")
-            unlock = not gated and result.get("rollback") != "HELD"
+            if gated:
+                record(root, "stage.json", result)
+            elif terminal_kind("receipt", result):
+                close_receipt(profile, root, "receipt", result, seal, old)
+                unlock = True
         finally:
             if unlock:
                 unlock_module(lock)
     except Exception as exc:
-        if seal and terminal_receipt(result):
+        if terminal_kind("receipt", result):
             raise
         result.update(status="HELD", reason=reason(exc))
     return result
@@ -578,9 +590,8 @@ def migrate(profile, plan_sha256, migration_sha256, runtime=None, *, recover=Fal
             and staged["migrationSha256"] == migration_sha256 == digest(stage)
             and stage["planSha256"] == plan_sha256 and stage["profileSha256"] == digest(profile),
             "MIGRATION_PLAN_CHANGED")
-    if seal:
-        owner = lock / "owner.json"
-        require(owner.is_file() and json.loads(owner.read_bytes()) == {"planSha256": plan_sha256}, "LOCK_OWNER_UNPROVEN")
+    owner = lock / "owner.json"
+    require(owner.is_file() and json.loads(owner.read_bytes()) == {"planSha256": plan_sha256}, "LOCK_OWNER_UNPROVEN")
     rt = runtime or Docker(profile)
     old = load_predecessor(profile, rt, root)
     cid = stage["cid"]
@@ -599,14 +610,7 @@ def migrate(profile, plan_sha256, migration_sha256, runtime=None, *, recover=Fal
         result.update(proof)
     except Exception as exc:
         rollback(profile, rt, old, root, result, exc)
-    if ("flyway" in profile["migration"] and result.get("rollback") == "HELD"
-            and not (root / "rollback-intent.json").exists()):
-        # An uncertain signal may finish while no executor is running. Retain
-        # the reviewed stage for a fresh dispatch to reconcile it read-only.
-        return result
-    record(root, "receipt.json", result)
-    if seal and terminal_receipt(result):
-        seal(root, "receipt")
-    if result.get("rollback") != "HELD":
+    if terminal_kind("receipt", result):
+        close_receipt(profile, root, "receipt", result, seal, old)
         unlock_module(lock)
     return result

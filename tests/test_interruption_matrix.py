@@ -219,6 +219,9 @@ def module_scenario(trace, mode):
             f.assertEqual(doc["Id"], cid)
             f.assertTrue(doc["State"]["Running"])
             f.assertTrue(mcp.operation.ready(f.rt, doc, f.p["readiness"]))
+            for review in f.root.glob("*/*.review"):
+                if review.stem in ("apply", "migrate", "rollback") and not review.with_suffix(".result").is_file():
+                    return "HELD RELEASE_TRANSACTION_OPEN"
             return "RESUMED" if cid == modules.NEW else "RETURNED"
 
         def release(run):
@@ -247,7 +250,9 @@ def module_scenario(trace, mode):
                     f.assertIn(role + "=" + value, str(exc))
                 for path in f.root.glob("*/receipt.json"):
                     if store.read(path).get("rollback") == "ROLLED_BACK":
-                        f.assertFalse((f.root / (f.p["module"] + ".lock")).exists())
+                        if (f.root / (f.p["module"] + ".lock")).exists():
+                            # Receipt bytes alone do not commit the compensation.
+                            return "HELD " + str(exc).split()[0]
                         if "receiptSigning" in f.p:
                             module_receipt.attest(f.p["receiptSigning"], path.parent)
                         return ready(modules.OLD)
@@ -268,15 +273,15 @@ def module_scenario(trace, mode):
             def recover():
                 completed = list(f.root.glob("*/receipt.json"))
                 if completed and not (f.root / (f.p["module"] + ".lock")).exists():
-                    # A fresh plan is read-only after the durable terminal receipt.
+                    # Read the committed outcome. Starting a new release plan would probe a different transaction.
                     def observe_completion():
-                        row = store.read(completed[0])
-                        try:
-                            call("plan", mandate.intent(dict(req, run="2", phase="plan")), "2", 0)
-                        except mandate.Held as exc:
-                            # A validated signed predecessor already running this exact CI image.
-                            if str(exc).split()[0] != "ALREADY_INSTALLED":
-                                raise
+                        import module_operation
+                        import module_receipt
+                        directory = completed[0].parent
+                        owner = module_operation.ModuleRelease(f.cfg if not spring else {"modules": {f.p["module"]: f.p}},
+                                                              f.root, req)
+                        row, _, _ = owner.checked_receipt(directory, "receipt")
+                        module_receipt.verify(f.p.get("receiptSigning"), directory, "receipt")
                         if row["status"] == "READY":
                             return ready(modules.NEW)
                         f.assertEqual(row["rollback"], "ROLLED_BACK")

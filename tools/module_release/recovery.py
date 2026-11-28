@@ -83,21 +83,9 @@ def resume(p, rt, approved, *, seal=None):
               "predecessorCid": old["Id"]}
     # A completed receipt is immutable. Re-attest before releasing a leftover lock.
     if has_receipt:
-        require(op.terminal_receipt(receipt),
+        require(op.terminal_kind("receipt", receipt),
                 "TERMINAL_HELD_REQUIRES_OWNER")
         forward = receipt["status"] == "READY"
-        if seal:
-            successor = op.read(root, "created.json")["cid"] if (root / "created.json").is_file() else None
-            require(receipt.get("operation") == "module-release" and receipt.get("planSha256") == root.name
-                    and receipt.get("predecessorCid") == old["Id"] and receipt.get("successorCid") == successor,
-                    "MODULE_RECEIPT_DRIFT")
-            if forward:
-                require(successor and receipt.get("readiness") == "UP" and
-                        receipt.get("readyHttp") in p["readiness"]["acceptStatus"], "MODULE_RECEIPT_DRIFT")
-            else:
-                require(receipt.get("restoredCid") == old["Id"] and receipt.get("predecessorReadiness") == "UP"
-                        and receipt.get("predecessorReadyHttp") in p["readiness"]["acceptStatus"],
-                        "MODULE_RECEIPT_DRIFT")
         doc = rt.inspect(p["container"])
         cid = receipt["successorCid"] if forward else old["Id"]
         require(doc["Id"] == cid and op.ready(rt, doc, p["readiness"]), "TERMINAL_READINESS_CHANGED")
@@ -115,9 +103,7 @@ def resume(p, rt, approved, *, seal=None):
             verify_compensation_custody(p, rt, receipt)
         op.verify_database(p, rt, old, root, migrated=forward)
         op.verify_flyway_return(p, rt, old, root)
-        if seal:
-            # Completes a signature lost between the receipt and the lock release; never re-signs.
-            seal(root, "receipt")
+        op.close_receipt(p, root, "receipt", receipt, seal, old)
         op.unlock_module(lock)
         return receipt
     verify_stop_claim(rt, old, body, root)
@@ -166,7 +152,7 @@ def resume(p, rt, approved, *, seal=None):
                         "MIGRATION_REVIEW_UNPROVEN")
                 proof = op.release(p, rt, old, cid, root, expected_generation=generation)
                 op.retained(p, rt, old)
-                result.update(status="READY", readiness="UP", **proof)
+                result.update(status="READY", readiness="UP", migrationSha256=digest(stage), **proof)
             else:
                 result.update(status="GATED", migrationSha256=digest(stage))
         else:
@@ -174,8 +160,6 @@ def resume(p, rt, approved, *, seal=None):
         if result["status"] == "GATED":
             op.confirm(root, "stage.json", result)
             return result
-    op.record(root, "receipt.json", result)
-    if seal and op.terminal_receipt(result):
-        seal(root, "receipt")
+    op.close_receipt(p, root, "receipt", result, seal, old)
     op.unlock_module(lock)
     return result

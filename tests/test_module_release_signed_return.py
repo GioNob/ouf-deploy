@@ -5,18 +5,21 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
 from test_module_release import OLD, NEW
 import test_module_release_java as java_tests
 import test_module_release_mcp as mcp_tests
+import test_gateway_release as gateway_tests
 import mandate
 import store
 import module_operation
 import module_receipt
 from module_release import operation, return_operation
 from module_release.contract import Held
+from platform_restart import identity
 
 
 OPENSSL = shutil.which("openssl")
@@ -49,12 +52,30 @@ class SignedReturn(mcp_tests.Release):
         subprocess.run([OPENSSL, "pkey", "-in", str(private), "-pubout", "-outform", "DER", "-out", str(public)],
                        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
+    def reader(self):
+        module = self.p["module"]
+        source = dict(module=module, journalRoot=str(self.root))
+        if "receiptSigning" in self.p:
+            source["receiptSigning"] = dict(publicKey=self.p["receiptSigning"]["publicKey"],
+                openssl=dict(path=OPENSSL, sha256=hashlib.sha256(Path(OPENSSL).read_bytes()).hexdigest()))
+        with patch.object(identity, "custody"):
+            tx = identity.module_history(self.root, self.root, module, self.p)
+            self.rt.release_frame = self.rt.inspect
+            context = {}
+            live = self.rt.inspect(self.p["container"])
+            launch = identity.module_gate(source, self.root, self.p, tx, self.p["container"], live, self.rt, context)
+            self.assertEqual(launch, (live["Config"]["Entrypoint"], live["Config"]["Cmd"]))
+            return context
+
     def signed(self, stamp, name):
         root = self.root / stamp
         receipt, signature = root / (name + ".json"), root / (name + ".ed25519")
         self.assertTrue(signature.is_file(), name)
         self.assertEqual(signature.stat().st_size, 64)
         self.assertTrue(verify_like_platform_reader(self.public, receipt, signature))
+        if not (self.root / "mcp.lock").exists():
+            kind = operation.terminal_kind(name, json.loads(receipt.read_bytes()))
+            self.assertEqual(self.reader()[kind + "Signature"], "verified")
         return receipt.read_bytes()
 
     def ready(self):
@@ -71,24 +92,162 @@ class SignedReturn(mcp_tests.Release):
         self.assertFalse((self.root / "mcp.lock").exists())
         self.assertEqual(self.rt.inspect(self.p["container"])["Id"], OLD)
 
+    def test_completed_gateway_apply_in_common_registry_allows_dispatch_and_boot(self):
+        gateway = gateway_tests.Phases()
+        try:
+            gateway.setUp()
+            gateway.root = self.root
+            run = self.root / gateway_tests.REQ["run"]
+            store.begin_plan(run)
+            req = gateway.plan()
+            store.consume_approval(run, "apply", 1)
+            self.assertEqual(gateway.phase(req)["status"], "APPLIED")
+            self.assertTrue((run / "gateway.apply.review").is_file())
+        finally:
+            gateway.doCleanups()
+        self.ready()
+        self.assertEqual(self.reader()["readySignature"], "verified")
+
+    def test_migration_receipt_recovery_closes_original_migrate_review(self):
+        self.dedicated()
+        stamp = self.planned()["digest"]
+        stage = self.call("apply", stamp)
+        save_result = module_operation.ModuleRelease.result
+
+        def interrupt(run, phase, result):
+            if phase == "migrate":
+                raise KeyboardInterrupt
+            save_result(run, phase, result)
+
+        with patch.object(module_operation.ModuleRelease, "result", staticmethod(interrupt)), \
+                self.assertRaises(KeyboardInterrupt):
+            self.call("migrate", stage["digest"])
+        receipt = store.read(self.root / stamp / "receipt.json")
+        self.assertEqual(receipt["migrationSha256"], stage["digest"])
+        self.assertFalse((self.root / "1/migrate.result").exists())
+        self.assertEqual(self.recover()["status"], "READY")
+        self.assertEqual(store.read(self.root / "1/migrate.result"), receipt)
+        self.assertEqual(store.read(self.root / "2/apply.result"), receipt)
+        self.assertEqual(store.read(self.root / "1/apply.result")["status"], "GATED")
+        self.assertEqual(self.rt.events.count("migrate"), 1)
+
+    def new_plan(self, run):
+        return self.call("plan", mandate.intent(dict(self.req, run=run)), run=run, approved=False)["digest"]
+
+    def compensate_before_create(self, stamp, run, reason="rollback=ROLLED_BACK"):
+        with patch.object(self.rt, "stop", side_effect=Held("STOP_FAILED")), \
+                self.assertRaisesRegex(mandate.Held, reason):
+            self.call("apply", stamp, run=run)
+
+    def test_equivalent_restorations_before_first_ready(self):
+        first = self.new_plan("1")
+        self.compensate_before_create(first, "1")
+        self.p["readiness"]["attempts"] += 1
+        second = self.new_plan("2")
+        self.assertNotEqual(first, second)
+        self.compensate_before_create(second, "2")
+        self.assertFalse((self.root / "mcp.lock").exists())
+        for stamp in (first, second):
+            self.assertEqual(json.loads(self.signed(stamp, "receipt"))["restoredCid"], OLD)
+        self.assertEqual(self.reader()["compensationSignature"], "verified")
+
+    def test_signing_enabled_between_equivalent_compensations(self):
+        binding = self.p.pop("receiptSigning")
+        # Exercise the adverse digest order even with a fresh key and temporary journal.
+        for attempts in range(2, 301):
+            self.p["readiness"]["attempts"] = attempts
+            unsigned = operation.plan(self.p, self.rt)["planSha256"]
+            signed = operation.plan(dict(self.p, receiptSigning=binding), self.rt)["planSha256"]
+            if unsigned < signed:
+                break
+        self.assertLess(unsigned, signed)
+        self.assertEqual(self.new_plan("1"), unsigned)
+        self.compensate_before_create(unsigned, "1")
+        self.assertEqual(self.reader()["compensationSignature"], "absent")
+        self.p["receiptSigning"] = binding
+        self.assertEqual(self.new_plan("2"), signed)
+        self.compensate_before_create(signed, "2")
+        context = self.reader()
+        self.assertEqual((context["planSha256"], context["compensationSignature"]), (signed, "verified"))
+        self.assertFalse((self.root / unsigned / "receipt.ed25519").exists())
+
+    def test_compensation_of_recreated_predecessor_after_ready_retains_lock(self):
+        predecessor = self.rt.inspect(OLD)
+        head = self.ready()
+        recreated = "4" * 64
+        self.rt.docs = {recreated: dict(predecessor, Id=recreated)}
+        second = self.new_plan("2")
+        self.compensate_before_create(second, "2", "MODULE_RETURN_ORDER_UNPROVEN")
+        self.assertEqual(store.read(self.root / second / "receipt.json")["restoredCid"], recreated)
+        self.assertEqual(store.read(self.root / "module-mcp.ready")["planSha256"], head)
+        self.assertEqual(store.read(self.root / "mcp.lock/owner.json"), {"planSha256": second})
+        self.assertFalse((self.root / second / "receipt.ed25519").exists())
+        self.assertFalse((self.root / "2/apply.result").exists())
+        with self.assertRaises(identity.OpenTransaction):
+            self.reader()
+
+    def test_different_restorations_refused_before_second_signature(self):
+        first = self.new_plan("1")
+        self.compensate_before_create(first, "1")
+        self.signed(first, "receipt")
+        self.rt.docs[OLD]["RestartCount"] += 1
+        second = self.new_plan("2")
+        self.compensate_before_create(second, "2", "MODULE_RETURN_ORDER_UNPROVEN")
+        self.assertEqual(store.read(self.root / "mcp.lock/owner.json"), {"planSha256": second})
+        self.assertFalse((self.root / second / "receipt.ed25519").exists())
+        with self.assertRaises(identity.OpenTransaction):
+            self.reader()
+        # Read an independent historical journal as if the old producer had committed both.
+        with tempfile.TemporaryDirectory() as temp, patch.object(identity, "custody"):
+            historical = shutil.copytree(self.root, Path(temp) / "journal")
+            shutil.rmtree(historical / "mcp.lock")
+            store.save(historical / "2/apply.result", store.read(historical / second / "receipt.json"))
+            with self.assertRaisesRegex(identity.Held, "MODULE_RETURN_ORDER_UNPROVEN"):
+                identity.module_history(historical, historical, "mcp", self.p)
+
+    def test_historical_compensation_http_200_after_ready_http_204(self):
+        self.p["readiness"].update(acceptStatus=[200], jsonStatus="UP")
+        first = self.new_plan("1")
+        self.assertEqual(self.new_plan("3"), first)
+        self.compensate_before_create(first, "1")
+        receipt = json.loads(self.signed(first, "receipt"))
+        self.assertEqual(receipt["predecessorReadyHttp"], 200)
+        self.p["readiness"]["acceptStatus"] = [204]
+        del self.p["readiness"]["jsonStatus"]
+        second = self.new_plan("2")
+        self.assertEqual(self.call("apply", second, run="2")["status"], "READY")
+        self.assertEqual(store.read(self.root / first / "plan.json")["readiness"]["acceptStatus"], [200])
+        self.assertEqual(store.read(self.root / second / "plan.json")["readiness"]["acceptStatus"], [204])
+        self.assertEqual(json.loads(self.signed(second, "receipt"))["readyHttp"], 204)
+        self.assertEqual(self.reader()["planSha256"], second)
+        with patch.object(self.rt, "probe", side_effect=AssertionError("live replay")):
+            self.assertEqual(self.call("apply", first, run="3")["receipt"], receipt)
+        # HTTP 204 is valid for the new plan but could never justify the first closure.
+        with self.assertRaisesRegex(Held, "MODULE_COMPENSATION_DRIFT"):
+            operation.verify_terminal(self.root / first, "receipt", dict(receipt, predecessorReadyHttp=204),
+                                      "mcp", self.p["container"], store.read)
+
     def test_reviewed_return_before_ready_is_signed(self):
         run = subprocess.run
         with java_tests.fixture("udp") as (profile, runtime, _, _):
-            binding = profile["receiptSigning"] = self.p["receiptSigning"]
-            stamp = java_tests.operation.plan(profile, runtime)["planSha256"]
-            self.assertEqual(java_tests.operation.apply(profile, stamp, runtime)["status"], "GATED")
-            # The Java fixture handles PostgreSQL subprocesses. Use real OpenSSL for the receipt.
+            profile["receiptSigning"] = self.p["receiptSigning"]
+            self.p, self.root, self.rt = profile, Path(profile["journal"]), runtime
+            self.cfg["modules"] = {"udp": profile}
+            self.req["module"] = "udp"
+            self.req["digest"] = mandate.intent(self.req)
             sql = subprocess.run
+
             def dispatch(argv, **kwargs):
                 return (run if argv[0] == OPENSSL else sql)(argv, **kwargs)
-            with patch.object(subprocess, "run", side_effect=dispatch):
-                returned = java_tests.return_operation.run(profile, stamp, runtime, recover=True,
-                                                            seal=module_receipt.sealer(binding))
-                self.assertEqual(returned["status"], "ROLLED_BACK")
-                root = Path(profile["journal"]) / stamp
-                self.assertTrue(verify_like_platform_reader(self.public, root / "return-receipt.json",
-                                                            root / "return-receipt.ed25519"))
-                self.assertFalse((root / "receipt.json").exists())
+
+            with patch.object(subprocess, "run", side_effect=dispatch), \
+                    patch.object(operation, "Docker", return_value=runtime), \
+                    patch.object(operation.flyway, "inventory", return_value=java_tests.flyway.inventory.return_value):
+                stamp = self.planned()["digest"]
+                self.assertEqual(self.call("apply", stamp)["status"], "GATED")
+                self.assertEqual(self.call("rollback", stamp, run="2")["status"], "ROLLED_BACK")
+                self.assertEqual(self.reader()["returnSignature"], "verified")
+                self.assertFalse((self.root / stamp / "receipt.json").exists())
                 self.assertNotIn("signal:2", runtime.events)
 
     def test_lost_process_before_return_signature_completes_without_rewrite(self):
@@ -143,7 +302,7 @@ class SignedReturn(mcp_tests.Release):
             self.assertEqual(self.call("rollback", stamp, run="3")["status"], "ROLLED_BACK")
         for run in ("2", "3"):
             self.assertEqual(store.read(self.root / run / "rollback.result"), json.loads(published))
-        self.assertEqual(self.rt.events[before:], ["probe:1"])
+        self.assertEqual(self.rt.events[before:], [])
 
     def test_unknown_active_lock_cannot_reconcile_return(self):
         stamp = self.ready()
@@ -174,6 +333,8 @@ class SignedReturn(mcp_tests.Release):
         published = (root / "return-receipt.json").read_bytes()
         self.assertFalse((root / "return-receipt.ed25519").exists())
         self.assertFalse((self.root / "2/rollback.result").exists())
+        with self.assertRaises(identity.OpenTransaction):
+            self.reader()
         before = len(self.rt.events)
         self.assertEqual(self.call("rollback", stamp, run="3")["status"], "ROLLED_BACK")
         self.assertEqual(self.signed(stamp, "return-receipt"), published)
@@ -204,11 +365,13 @@ class SignedReturn(mcp_tests.Release):
             with patch.object(module_operation, "save", side_effect=cut_before_result), \
                     self.assertRaises(KeyboardInterrupt):
                 self.call("rollback", stamp, run="3")
-            self.assertEqual(self.call("rollback", stamp, run="4")["status"], "ROLLED_BACK")
+            self.rt.docs[OLD]["State"]["Running"] = False
+            replay = self.call("rollback", stamp, run="4")
+            self.assertEqual(replay["receipt"], json.loads(published))
         for run in ("2", "3", "4"):
             self.assertEqual(store.read(self.root / run / "rollback.result"), json.loads(published))
         self.assertEqual((root / "return-receipt.json").read_bytes(), published)
-        self.assertEqual(self.rt.events[before:], ["probe:1", "probe:1"])
+        self.assertEqual(self.rt.events[before:], [])
 
     def test_interrupted_replay_cannot_reopen_a_closed_return(self):
         stamp = self.ready()
@@ -220,10 +383,10 @@ class SignedReturn(mcp_tests.Release):
             save(path, value, **kwargs)
         with patch.object(module_operation, "save", side_effect=interrupt_result), self.assertRaises(KeyboardInterrupt):
             self.call("rollback", stamp, run="3")
-        self.assertTrue(store.read(self.root / "3/rollback.review")["returnAlreadyConsumed"])
+        self.assertNotIn("returnAlreadyConsumed", store.read(self.root / "3/rollback.review"))
         self.assertEqual(self.call("rollback", stamp, run="4")["status"], "ROLLED_BACK")
         self.assertEqual(store.read(self.root / "4/rollback.result"), store.read(self.root / "2/rollback.result"))
-        self.assertFalse((self.root / "3/rollback.result").exists())
+        self.assertEqual(store.read(self.root / "3/rollback.result"), store.read(self.root / "2/rollback.result"))
 
     def test_unresolved_create_refuses_signature_and_retains_lock(self):
         stamp = self.ready()
@@ -298,8 +461,8 @@ class SignedReturn(mcp_tests.Release):
         with self.lose_signature_at_unlock(operation, self.root / stamp / "receipt.ed25519"), \
                 self.assertRaisesRegex(mandate.Held, "MODULE_RECEIPT_SIGNATURE_REQUIRED"):
             self.call("apply", stamp)
-        self.assertFalse((self.root / "1/apply.result").exists())
-        self.assertFalse((self.root / "module-mcp.ready").exists())
+        with self.assertRaisesRegex(identity.Held, "MODULE_RECEIPT_SIGNATURE_REQUIRED"):
+            self.reader()
 
     def test_missing_compensation_signature_after_unlock_leaves_phase_open(self):
         stamp = self.planned()["digest"]
@@ -307,23 +470,56 @@ class SignedReturn(mcp_tests.Release):
         with self.lose_signature_at_unlock(operation, self.root / stamp / "receipt.ed25519"), \
                 self.assertRaisesRegex(mandate.Held, "MODULE_RECEIPT_SIGNATURE_REQUIRED"):
             self.call("apply", stamp)
-        self.assertFalse((self.root / "1/apply.result").exists())
+        with self.assertRaisesRegex(identity.Held, "MODULE_RECEIPT_SIGNATURE_REQUIRED"):
+            self.reader()
         self.assertEqual(operation.read(self.root / stamp, "receipt.json")["rollback"], "ROLLED_BACK")
 
     def test_missing_return_signature_after_unlock_leaves_phase_open(self):
+        executor = self.root
+        self.root = executor / "state"
+        self.root.mkdir()
+        self.p["journal"] = str(self.root)
+        self.p["container"] = "sample-0"
+        self.rt.docs[OLD]["Name"] = "/sample-0"
         stamp = self.ready()
         with self.lose_signature_at_unlock(return_operation, self.root / stamp / "return-receipt.ed25519"), \
                 self.assertRaisesRegex(mandate.Held, "MODULE_RECEIPT_SIGNATURE_REQUIRED"):
             self.call("rollback", stamp, run="2")
         self.assertFalse((self.root / "2/rollback.result").exists())
 
-    def test_historical_unsigned_return_is_preserved(self):
+        with self.assertRaisesRegex(identity.Held, "MODULE_RECEIPT_SIGNATURE_REQUIRED"):
+            self.reader()
+
+        import test_platform_restart as restart
+        boot = restart.GatedRestartTests()
+        self.addCleanup(boot.doCleanups)
+        boot.setUp()
+        member = boot.ctrl.members["sample-0"]
+        signer = dict(publicKey=self.p["receiptSigning"]["publicKey"],
+                      openssl=dict(path=OPENSSL, sha256=hashlib.sha256(Path(OPENSSL).read_bytes()).hexdigest()))
+        restart.store_json(executor / "profile.json", self.cfg)
+        member["gate"] = dict(entrypoint=restart.release_frame.ENTRY,
+                              identity=dict(source="module-release", module="mcp", executorRoot=str(executor),
+                                            journalRoot=str(self.root), receiptSigning=signer))
+        boot.engine.rows["sample-0"]["cid"] = OLD
+        boot.engine.cfg = {"dockerSocket": self.p["dockerSocket"]}
+        boot.engine.release_launch = self.rt.inspect
+        with restart.contextlib.redirect_stderr(restart.io.StringIO()), patch.object(restart.identity, "custody"), \
+                patch.object(restart.identity, "release_locks", return_value=restart.contextlib.nullcontext()):
+            report = boot.ctrl.run("boot", "start", boot_id=str(restart.uuid.uuid4()))
+        self.assertEqual((report["status"], report.get("reason")), ("HELD", "MODULE_RECEIPT_SIGNATURE_REQUIRED"))
+        self.assertEqual(boot.engine.trace, [])
+
+    def test_historical_unsigned_return_requires_signature(self):
         stamp = self.ready()
         self.call("rollback", stamp, run="2")
         root = self.root / stamp
         published = (root / "return-receipt.json").read_bytes()
         (root / "return-receipt.ed25519").unlink()
-        self.assertEqual(self.call("rollback", stamp, run="3")["status"], "ROLLED_BACK")
+        with self.assertRaisesRegex(mandate.Held, "MODULE_RECEIPT_SIGNATURE_REQUIRED"):
+            self.call("rollback", stamp, run="3")
+        with self.assertRaisesRegex(identity.Held, "MODULE_RECEIPT_SIGNATURE_REQUIRED"):
+            self.reader()
         self.assertFalse((root / "return-receipt.ed25519").exists())
         self.assertEqual((root / "return-receipt.json").read_bytes(), published)
 
@@ -335,7 +531,7 @@ class SignedReturn(mcp_tests.Release):
         before = list(self.rt.events)
         with self.assertRaisesRegex(mandate.Held, "MODULE_RECEIPT_SIGNATURE_INVALID"):
             self.call("rollback", stamp, run="3")
-        self.assertTrue(store.read(self.root / "3/rollback.review")["returnAlreadyConsumed"])
+        self.assertNotIn("returnAlreadyConsumed", store.read(self.root / "3/rollback.review"))
         self.assertFalse((self.root / "3/rollback.result").exists())
         self.assertEqual((self.root / "2/rollback.result").read_bytes(), recorded)
         self.assertEqual(self.rt.events, before)
@@ -428,6 +624,78 @@ class SignedReturn(mcp_tests.Release):
         self.assertEqual(store.read(self.root / "mcp.lock/owner.json"), {"planSha256": stamp})
         self.assertFalse((directory / "receipt.ed25519").exists())
         self.assertEqual((directory / "receipt.json").read_bytes(), published)
+
+    def test_committed_compensation_replays_without_live_service(self):
+        stamp = self.planned()["digest"]
+        request = dict(self.req, run="2")
+        second = self.call("plan", mandate.intent(request), run="2", approved=False)
+        self.assertEqual(stamp, second["digest"])
+        self.rt.fault = "handler"
+        with self.assertRaisesRegex(mandate.Held, "rollback=ROLLED_BACK"):
+            self.call("apply", stamp)
+        expected = json.loads(self.signed(stamp, "receipt"))
+        with patch.object(self.rt, "inspect", side_effect=AssertionError("live service consulted on replay")):
+            replay = self.call("apply", stamp, run="2")
+        self.assertEqual(replay["receipt"], expected)
+        self.assertEqual(store.read(self.root / "2/apply.result"), expected)
+
+    def test_producer_reader_terminal_equivalence(self):
+        stamp = self.ready()
+        self.assertEqual(self.reader()["readySignature"], "verified")
+        self.call("rollback", stamp, run="2")
+        self.assertEqual(self.reader()["returnSignature"], "verified")
+        result_path = self.root / "2/rollback.result"
+        original = store.read(result_path)
+        result_path.write_text(json.dumps({**original, "restoredCid": NEW}))
+        with self.assertRaisesRegex(mandate.Held, "MODULE_RETURN_DRIFT"):
+            self.call("rollback", stamp, run="3")
+        with self.assertRaisesRegex(identity.Held, "MODULE_RETURN_DRIFT"):
+            self.reader()
+        self.assertEqual(store.read(self.root / stamp / "return-receipt.json"), original)
+
+    def test_unconfirmed_create_cannot_commit_compensation(self):
+        stamp = self.planned()["digest"]
+        with patch.object(self.rt, "create", side_effect=Held("CREATE_FAILED")), self.assertRaisesRegex(
+                mandate.Held, "CREATE_OWNERSHIP_UNCONFIRMED"):
+            self.call("apply", stamp)
+        self.assertFalse((self.root / stamp / "receipt.json").exists())
+        self.assertFalse((self.root / stamp / "receipt.ed25519").exists())
+        self.assertEqual(store.read(self.root / "mcp.lock/owner.json"), {"planSha256": stamp})
+        with self.assertRaises(identity.OpenTransaction):
+            self.reader()
+
+    def test_unconfirmed_create_in_published_compensation_cannot_commit(self):
+        stamp = self.planned()["digest"]
+        with patch.object(self.rt, "stop", side_effect=Held("STOP_FAILED")), \
+                patch.object(module_receipt, "sealer", return_value=Mock(side_effect=KeyboardInterrupt)), \
+                self.assertRaises(KeyboardInterrupt):
+            self.call("apply", stamp)
+        directory = self.root / stamp
+        receipt = (directory / "receipt.json").read_bytes()
+        operation.record(directory, "create-intent.json", {"requestSha256": store.read(directory / "plan.json")["requestSha256"]})
+        with self.assertRaisesRegex(mandate.Held, "CREATE_OWNERSHIP_UNCONFIRMED"):
+            self.recover()
+        self.assertFalse((directory / "receipt.ed25519").exists())
+        self.assertEqual((directory / "receipt.json").read_bytes(), receipt)
+        self.assertEqual(store.read(self.root / "mcp.lock/owner.json"), {"planSha256": stamp})
+        with self.assertRaises(identity.OpenTransaction):
+            self.reader()
+
+    def test_compensated_apply_is_bound_to_phase_result(self):
+        binding = self.p.pop("receiptSigning")
+        stamp = self.planned()["digest"]
+        self.rt.fault = "handler"
+        with self.assertRaisesRegex(mandate.Held, "rollback=ROLLED_BACK"):
+            self.call("apply", stamp)
+        self.assertEqual(self.reader()["compensationSignature"], "absent")
+        self.p["receiptSigning"] = binding
+        with self.assertRaisesRegex(identity.Held, "MODULE_RECEIPT_SIGNATURE_REQUIRED"):
+            self.reader()
+        del self.p["receiptSigning"]
+        self.assertEqual(store.read(self.root / "1/apply.result"), store.read(self.root / stamp / "receipt.json"))
+        (self.root / "1/apply.result").unlink()
+        with self.assertRaisesRegex(identity.Held, "MODULE_COMPENSATION_DRIFT"):
+            self.reader()
 
     def test_wrong_private_key_refuses_before_return(self):
         stamp = self.ready()

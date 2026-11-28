@@ -1,5 +1,5 @@
 """Run the checked-in workflow clients with public executor fixtures, entirely offline."""
-from contextlib import chdir, redirect_stdout
+from contextlib import chdir, nullcontext, redirect_stdout
 from io import StringIO
 import json
 import os
@@ -23,7 +23,7 @@ SUFFIX = "… vedi il riepilogo del job"
 
 
 class Approval(unittest.TestCase):
-    def client(self, workflow, phase, result=None, **env):
+    def client(self, workflow, phase, result=None, *, expected_exit=0, **env):
         spec = yaml.safe_load((ROOT / ".github/workflows" / (workflow + ".yml")).read_text(encoding="utf-8"))
         steps = spec["jobs"][phase]["steps"]
         command = next(step["run"] for step in steps if step.get("id") in ("intent", "call"))
@@ -41,8 +41,11 @@ class Approval(unittest.TestCase):
                 else:
                     args = shlex.split(command)
                     script = next(i for i, arg in enumerate(args) if arg.endswith(".py"))
-                    with patch.object(sys, "argv", args[script:]):
+                    exit_check = self.assertRaises(SystemExit) if expected_exit else nullcontext()
+                    with patch.object(sys, "argv", args[script:]), exit_check as exited:
                         runpy.run_path(args[script], run_name="__main__")
+                    if expected_exit:
+                        self.assertEqual(exited.exception.code, expected_exit)
             if phase == "intent":
                 call.assert_not_called()
             else:
@@ -122,6 +125,25 @@ class Approval(unittest.TestCase):
                     self.assertEqual(self.client(wf, "intent", MODULE=module, RETURN_PLAN="")[0], [])
                     rolled = dict(status="ROLLED_BACK", digest=STAMP)
                     self.assertEqual(self.client(wf, "rollback", rolled, MODULE=module)[0], [])
+
+    def test_module_replay_reports_terminal_restoration_and_fails_job(self):
+        wf = "mcp-module-release"
+        for phase in ("apply", "migrate"):
+            for status in ("HELD", "ROLLED_BACK"):
+                with self.subTest(phase=phase, status=status):
+                    receipt = dict(status=status, planSha256=STAMP, restoredCid="b"*64, predecessorReadyHttp=200)
+                    if status == "HELD":
+                        receipt.update(rollback="ROLLED_BACK", reason="PREDECESSOR_CHANGED")
+                    result = dict(status=status, digest=STAMP, receipt=receipt)
+                    notices, summary, outputs = self.client(wf, phase, result, MODULE="mcp", expected_exit=1)
+                    self.assertEqual(notices, [])
+                    self.assertEqual(outputs, {"digest": STAMP, "status": status})
+                    if status == "HELD":
+                        self.assertIn(f"PREDECESSOR_CHANGED rollback=ROLLED_BACK cid={'b'*64} HTTP=200", summary)
+                    else:
+                        direct = self.client(wf, "rollback", result, MODULE="mcp")[1]
+                        self.assertIn(direct.strip(), summary)
+                    self.assertIn(f"mcp {status}", summary)
 
     def test_module_image_ids_in_approval_and_summary(self):
         images = dict(candidateImageId="sha256:" + "1" * 64, predecessorImageId="sha256:" + "2" * 64)
