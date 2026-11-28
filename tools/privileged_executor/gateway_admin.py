@@ -38,16 +38,28 @@ def upstream_error(code, resource):
     return error
 
 
+def literal_ip(value):
+    try:
+        if ":" in value:
+            if value.startswith("[") and value.endswith("]"):
+                value = value[1:-1]
+            ipaddress.IPv6Address(value)
+        else:
+            # Preserve libc's IPv4 spellings (e.g. 127.1) and the optional final dot.
+            socket.inet_aton(value.removesuffix("."))
+    except (OSError, ValueError):
+        return False
+    return True
+
+
 def dns_host(value, resource):
     if isinstance(value, str):
+        if literal_ip(value):
+            raise upstream_error("GATEWAY_UPSTREAM_LITERAL_IP", resource)
         name = value.removesuffix(".")
         if len(name) <= 253 and all(DNS_LABEL.fullmatch(label) for label in name.split(".")):
-            try:
-                # Also reject IPv4 spellings accepted by libc, e.g. 127.1.
-                socket.inet_aton(name)
-            except OSError:
-                return name.lower()
-    raise upstream_error("GATEWAY_UPSTREAM_LITERAL_IP", resource)
+            return name.lower()
+    raise upstream_error("GATEWAY_UPSTREAM_INVALID_NAME", resource)
 
 
 def shared_endpoints(engine, gateway_cid):
@@ -85,18 +97,21 @@ def node_hosts(resource):
     body = resource["body"]
     upstream = body if resource["kind"] == "upstreams" else body.get("upstream", {})
     if not isinstance(upstream, dict):
-        raise upstream_error("GATEWAY_UPSTREAM_LITERAL_IP", resource)
+        raise upstream_error("GATEWAY_UPSTREAM_INVALID_NAME", resource)
     nodes = upstream.get("nodes", [])
     if isinstance(nodes, dict):
         # APISIX also accepts a map keyed by host:port.
         for address in nodes:
             host, port_separator, _ = address.rpartition(":")
+            # A bare IPv6 key may have no port, so check it before discarding the suffix.
+            if ":" in host and literal_ip(address):
+                raise upstream_error("GATEWAY_UPSTREAM_LITERAL_IP", resource)
             yield dns_host(host if port_separator else address, resource)
     elif isinstance(nodes, list):
         for node in nodes:
             yield dns_host(node.get("host") if isinstance(node, dict) else None, resource)
     else:
-        raise upstream_error("GATEWAY_UPSTREAM_LITERAL_IP", resource)
+        raise upstream_error("GATEWAY_UPSTREAM_INVALID_NAME", resource)
 
 
 def check_upstreams(profile, semantic_profile, identity, resources):
