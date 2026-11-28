@@ -921,6 +921,41 @@ class RoundTrip(unittest.TestCase):
 
         self.round_trip(signed=True, backend_dns=True, exercise=exercise)
 
+    def test_r3_window_expiring_during_start_allows_failure_stop(self):
+        def exercise(fixture):
+            cutover, _, call = fixture.make_cutover("101", "forward", fixture.new, False)
+            planned = cutover.execute("review-plan")
+            cutover.req.update(phase="apply", digest=planned["digest"])
+            staged = cutover.execute("review-apply")
+            cutover.req.update(phase="sign", digest=staged["digest"])
+            cutover.ready.reset_mock()
+
+            def start_then_expire(op, seq, approved=None):
+                result = call(op, seq, approved)
+                if op == "start" and approved:
+                    self.assertFalse(fixture.head.waiting)
+                    fixture.clock.time.return_value = R3_WINDOW["closesAt"]
+                    raise mandate.Held("RUNBOOK_WINDOW_OUTCOME_UNPROVEN")
+                return result
+
+            def cleanup(books, seq, plan, record):
+                self.assertIsNone(books.guard)
+                return fixture.stop(books, seq, plan, record)
+
+            with patch.object(cutover.books.call, "side_effect", start_then_expire), \
+                    patch.object(pipeline, "stop", side_effect=cleanup) as stop:
+                with self.assertRaisesRegex(mandate.Held, "^RUNBOOK_WINDOW_OUTCOME_UNPROVEN$"):
+                    cutover.execute("review-sign")
+            stop.assert_called_once()
+            self.assertTrue(fixture.head.waiting)
+            self.assertTrue((cutover.path / "start.claim").is_file())
+            self.assertFalse((cutover.path / "start.receipt").exists())
+            self.assertTrue((cutover.path / "failure-stop.receipt").is_file())
+            self.assertFalse((cutover.path / "signal.claim").exists())
+            cutover.ready.assert_not_called()
+
+        self.round_trip(signed=True, backend_dns=True, exercise=exercise)
+
     def test_backend_dns_resume_interrupted_return(self):
         self.round_trip(signed=True, migrations=["V13.sql"], next_mode="return-reconnect", backend_dns=True)
 

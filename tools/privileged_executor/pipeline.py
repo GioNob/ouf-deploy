@@ -975,7 +975,7 @@ class Cutover:
             proposal = books.call(op, seq)
             check(proposal)
             if before_apply is not None:
-                before_apply()
+                before_apply(proposal)
             log.effect(op, {"parent": parent, "plan": proposal},
                        lambda: books.call(op, seq, proposal["planSha256"]))
             return proposal
@@ -996,18 +996,28 @@ class Cutover:
         chain = self.authority()
         if not (log.path / "start.claim").exists():
             self.closed(sup)
-        start = applied("start", self.books, lambda row: need(
-            row["observation"]["authorization"]["sequence"] == seq, "START_HEAD_DRIFT"), recheck_dns)
-        if recovering and "start.claim" in plan["checkpoint"] and plan["r3State"] == "WAITING":
-            # The reviewed readback proves that a previously started cohort is now closed.
-            if (log.path / "failure-stop.claim").exists():
-                self.effect_result(log.path, "failure-stop", read(log.path / "failure-stop.claim"))
-            self.closed(sup)
-            start = self.books.call("start", seq)
+        start = pending_start = None
+        failed = False
+
+        def before_start(proposal):
+            nonlocal pending_start
             recheck_dns()
-            self.apply_book("start", seq, start, digest(plan))
-        sent = recovering and (log.path / "signal.claim").exists()
+            pending_start = proposal
+
         try:
+            start = applied("start", self.books, lambda row: need(
+                row["observation"]["authorization"]["sequence"] == seq, "START_HEAD_DRIFT"), before_start)
+            if recovering and "start.claim" in plan["checkpoint"] and plan["r3State"] == "WAITING":
+                # The reviewed readback proves that a previously started cohort is now closed.
+                start = None
+                if (log.path / "failure-stop.claim").exists():
+                    self.effect_result(log.path, "failure-stop", read(log.path / "failure-stop.claim"))
+                self.closed(sup)
+                proposal = self.books.call("start", seq)
+                before_start(proposal)
+                self.apply_book("start", seq, proposal, digest(plan))
+                start = proposal
+            sent = recovering and (log.path / "signal.claim").exists()
             if sent:
                 need(read(log.path / "signal.claim") == generation, "SIGNAL_GENERATION_DRIFT")
                 time_floor = read(log.path / "proof-since")
@@ -1035,18 +1045,27 @@ class Cutover:
                   pause=INGRESS_PAUSE)
             dns = self.dns_after_start(plan, cid, profile)
         except Exception:
-            cleanup = self.books.call("stop", seq)
-            need(cleanup["observation"]["authorization"] == start["observation"]["authorization"]
-                 and cleanup["observation"]["configurationSha256"] == start["observation"]["configurationSha256"],
-                 "FAILURE_STOP_SCOPE_DRIFT")
-            # The scoped compensating stop must be able to close ingress after expiry.
-            cleanup_log, cleanup_books = self.log, self.books
-            if self.window_guard is not None:
-                cleanup_log, cleanup_books = Journal(self.path), Books(self.cfg, self.path)
-            cleanup_log.effect("failure-stop", cleanup, lambda: stop(
-                cleanup_books, seq, cleanup, lambda i, p: save(self.path / f"failure-stop-retry-{i}", p)))
-            self.closed(sup)
+            failed = True
             raise
+        finally:
+            if failed and start is None and pending_start is not None:
+                # Start can open ingress before the runbook returns a receipt.
+                try:
+                    self.closed(sup)
+                except Exception:
+                    start = pending_start
+            if failed and start is not None:
+                cleanup = self.books.call("stop", seq)
+                need(cleanup["observation"]["authorization"] == start["observation"]["authorization"]
+                     and cleanup["observation"]["configurationSha256"] == start["observation"]["configurationSha256"],
+                     "FAILURE_STOP_SCOPE_DRIFT")
+                # The scoped compensating stop must be able to close ingress after expiry.
+                cleanup_log, cleanup_books = self.log, self.books
+                if self.window_guard is not None:
+                    cleanup_log, cleanup_books = Journal(self.path), Books(self.cfg, self.path)
+                cleanup_log.effect("failure-stop", cleanup, lambda: stop(
+                    cleanup_books, seq, cleanup, lambda i, p: save(self.path / f"failure-stop-retry-{i}", p)))
+                self.closed(sup)
         return {"ingress": "VERIFIED", "readiness": "UP", "probe": "C_PROBE_PASSED", "worker": "on" if self.forward or self.next_release else "off",
                 "proofSince": time_floor, **dns}
 
