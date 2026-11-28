@@ -13,6 +13,8 @@
     "partialStart": "R3_PARTIAL_START_DENIED with each POST response collected from send, including during the next gate, and per-CID Docker observation",
     "polling": "The g3 nft inventory and family reads use the remaining poll time. Confirmation requires a complete observation within the window.",
     "issuerSupersession": "Common lock acquired before the exclusive output claim. Contention permits retry of the same plan.",
+    "issuerFirstIssuance": "The coordinator lock precedes output, installation root and authorization directory creation. The same digest can be retried after contention.",
+    "g2LifecycleReplay": "The r3 Linux job selects all five lifecycle replays. D-082 receipt pending for 63k-f.",
     "nativeQualification": "PENDING_LINUX_NETNS",
     "runtimeApply": false
   },

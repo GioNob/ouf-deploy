@@ -10,6 +10,8 @@ La revisione 63k-d conserva la risposta del primo CID e il readback dopo il dini
 
 La revisione 63k-e raccoglie ogni risposta Engine dal rispettivo invio. Nel polling g3 l’inventario nft e le letture `inet` e `bridge` condividono la scadenza della finestra. Il controllo finale rifiuta un’osservazione tardiva anche quando entrambi i CID risultano avviati. [Prove A3-34](../tests/test_semantic_lease_kernel_g3_tick.py)
 
+Con la revisione 63k-f anche la prima emissione prende il lock comune prima di creare l’output, la radice d’installazione o la catena. Dopo una contesa il coordinatore può rilasciare il lock e l’emittente può ripresentare lo stesso digest. Il job Linux `r3` include i cinque replay g2 e la prova nativa di contesa. La ricevuta D-082 su questa revisione è pendente. [Job r3](../.github/workflows/semantic-provider-r3-issuance.yml)
+
 ## Sprint 03/38 · approvazioni dei rilasci
 
 Le prove offline dei sette workflow verificano l’annotazione **Da approvare** e la sezione **Cosa approvi** nel job precedente a ogni review. Per Onboarding, MCP, UDP e Ingestion il task 38b mostra in entrambe le sedi gli ID delle immagini candidata e predecessore prima di approvare `apply` o `migrate`. La prova dell’esecutore copre anche il recupero e il predecessore selezionato dalla ricevuta del rilascio precedente. [Prove dei client](../tests/test_release_approval.py) · [Prove dell’esecutore](../tests/test_module_release.py)

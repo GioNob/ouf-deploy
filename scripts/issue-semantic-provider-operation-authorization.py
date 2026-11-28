@@ -236,7 +236,7 @@ def chain_lock(locks, chain):
 
 
 def publication_lock(root, previous, owner, binding):
-    """Use the common flock after the CID and authorization-directory locks."""
+    """Serialize publication with the coordinator before claiming any output."""
     require(sha(owner) == binding['sha256'], "COORDINATOR_INPUT_DRIFT")
     path = C.document(owner)['commonLockFile']
     if previous and previous['authorization']['lease']['ownerConfigurationSha256'] != binding['sha256']:
@@ -252,7 +252,7 @@ def publication_lock(root, previous, owner, binding):
 
 def execute(args, progress, clock=time.time):
     paths = destinations(args)
-    _, chain, _, _ = paths
+    _, chain, chain_identity, _ = paths
     observation = observe(args, clock)
     plan, _, reader, M, _, _, _, _, settings = observation
     if args.supersede:
@@ -271,8 +271,12 @@ def execute(args, progress, clock=time.time):
             head = authorization_head(args, M, settings, clock)
             require(head == plan["previousHead"], "OPERATION_CHAIN_CHANGED_DURING_ISSUANCE")
             require(gate.observe(chain.parent, head) == plan["supersession"], "PLAN_DIGEST_MISMATCH")
-            binding = settings['coordinatorBinding']
-            locks.enter_context(publication_lock(chain.parent, head, reader.bound(binding), binding))
+        binding = settings['coordinatorBinding']
+        locks.enter_context(publication_lock(chain.parent, plan["previousHead"], reader.bound(binding), binding))
+        if not args.supersede and chain_identity is not None:
+            # A competing first issue must not lock a newly created empty chain
+            # while its creator still holds the common lock.
+            chain_fd = chain_lock(locks, chain)
         require(destinations(args) == paths, "OUTPUT_CUSTODY_CHANGED")
         return publish(args, progress, clock, observation, paths, digest, locks, chain_fd)
 
@@ -310,8 +314,6 @@ def publish(args, progress, clock, observation, paths, digest, locks, chain_fd):
         if chain_fd is None:
             require(not os.listdir(chain), "AUTHORIZATION_ROOT_NOT_EMPTY")
             chain_fd = chain_lock(locks, chain)
-            binding = s['coordinatorBinding']
-            locks.enter_context(publication_lock(chain.parent, None, reader.bound(binding), binding))
 
         def chain_unchanged():
             if args.supersede:

@@ -733,3 +733,7 @@ A3-34 verifica il risultato su disco dopo il diniego sul secondo POST e la scade
 ## 27 novembre 2026 · sprint-03/63k-e · scadenze e replay g2
 
 A3-34 conserva l’esito HTTP 204 o 503 arrivato a 0,1 s quando il secondo gate nega a 1,1 s. Con una finestra di 1 s il polling conferma l’osservazione a 0,99 s e conserva quella a 1,01 s nella diagnosi di timeout. Le fixture dei cinque replay g2 esercitano l’emittente e l’invio HTTP al socket Engine. [Prove temporali](../tests/test_semantic_lease_kernel_g3_tick.py) · [Replay g2](../tests/test_semantic_provider_r3_ceiling_lifecycle.py)
+
+## 27 novembre 2026 · sprint-03/63k-f · prima emissione e CI dei replay g2
+
+Il lock comune precede il claim anche alla prima emissione. La prova portabile verifica il ritentativo con catena assente o già presente. La prova Linux usa il flock del coordinatore e verifica la testa firmata e la ricevuta su disco dopo il rilascio. Il job `r3` seleziona anche i cinque replay g2. La ricevuta Linux D-082 resta da acquisire. [Prove dell’emittente](../tests/test_semantic_provider_operation_issuance.py) · [Workflow r3](../.github/workflows/semantic-provider-r3-issuance.yml)

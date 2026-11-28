@@ -55,6 +55,10 @@ jobs:
         run: /usr/bin/python3 -I -B -m unittest discover -s tests -p test_semantic_provider_r3_compose.py -v
       - name: Composition ceiling with the current emitted validator
         run: /usr/bin/python3 -I -B -m unittest discover -s tests -p test_semantic_provider_r3_ceiling.py -v
+      - name: Replay g2 issuance, stopped upgrade and governed start
+        run: >-
+          sudo -n env OUF_OPERATION_ISSUANCE_NATIVE=1 /usr/bin/python3 -I -B
+          -m unittest discover -s tests -p test_semantic_provider_r3_ceiling_lifecycle.py -v
       - name: D-050 v12 migration bindings and frozen v1-v11 replay
         run: /usr/bin/python3 -I -B -m unittest discover -s tests -p test_semantic_provider_r3_v12.py -v
       - name: Native issuance with ephemeral Ed25519 key, custody and actual CLI
