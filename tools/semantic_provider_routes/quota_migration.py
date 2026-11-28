@@ -2,11 +2,14 @@
 
 import os
 import stat
+from io import BytesIO
+from pathlib import Path
+from zipfile import ZipFile
 
 from tools.semantic_provider_config import observation as O
 from tools.semantic_provider_r3 import read_routes_v15
 
-from . import custody as C, publication as P, quota_release as Q, routes as R
+from . import custody as C, publication as P, quota_release as Q, quota_window as W, routes as R
 
 
 TARGET_DIR = '/run/ouf-semantic-provider/quota'
@@ -15,6 +18,24 @@ CANDIDATE_ROUTES = Q.ROOT / 'candidate-apisix.yaml'
 STATE_SOURCE = Q.ROOT / 'state'
 STATE_TARGET = '/run/ouf-semantic-provider/quota-state'
 SCHEMA = 'ouf.semantic-provider-quota-migration.v1'
+GATEWAY_PIN = Path('/etc/ouf/gateway-release-pins/semantic-provider-quota.json')
+READER_MEMBER = 'tools/lua/limit_semantic_provider.lua'
+
+
+def qualified_reader():
+    # Provisioned by the Gateway release owner, independently of this migration.
+    C.directory(GATEWAY_PIN.parent, private=True)
+    pin = R.decode(C.read(GATEWAY_PIN, limit=4096))
+    R.require(type(pin) is dict and set(pin) == {'schema', 'artifact'}
+              and pin['schema'] == 'ouf.gateway-qualified-quota-artifact.v1', 'QUOTA_GATEWAY_PIN_INVALID')
+    artifact = pin['artifact']
+    R.require(type(artifact) is dict and set(artifact) == {'path', 'sha256'}
+              and type(artifact['sha256']) is str and Q.HEX.fullmatch(artifact['sha256']), 'QUOTA_GATEWAY_PIN_INVALID')
+    raw = C.read(artifact['path'], artifact['sha256'], limit=16777216)
+    with ZipFile(BytesIO(raw)) as archive:
+        entries = [entry for entry in archive.infolist() if entry.filename == READER_MEMBER]
+        R.require(len(entries) == 1 and 0 < entries[0].file_size <= 32768, 'QUOTA_GATEWAY_READER_UNPROVEN')
+        return archive.read(entries[0]), artifact['sha256']
 
 
 def route_delta(original, reader, state_dir):
@@ -76,7 +97,9 @@ def staged_plan(digest):
 def project(pins):
     plan = staged_plan(pins.migration_sha256)
     original = C.read(Q.ROOT / 'predecessor-apisix.yaml', plan['predecessorRoutes']['sha256'], limit=R.MAX_BYTES)
-    reader = C.read(pins.reader, plan['readerSha256'], limit=32768)
+    reader, artifact_sha = qualified_reader()
+    R.require(R.sha(reader) == plan['readerSha256'] and artifact_sha == plan['gatewayArtifactSha256'],
+              'QUOTA_GATEWAY_ARTIFACT_DRIFT')
     return read_routes_v15.observe(pins, project=lambda path, raw: candidate_projection(
         path, raw, original, reader, plan))
 
@@ -97,6 +120,23 @@ def route_source(policy, source, digest):
     R.require(len(rows) == 1 and rows[0]['sha256'] == digest
               and all(rows[0][key] == value for key, value in mount(source, P.TARGET).items()),
               'QUOTA_SIGNED_ROUTES_UNPROVEN')
+
+
+def signed_mounts(policy, plan):
+    route_source(policy, plan['candidateRoutes']['path'], plan['candidateRoutes']['sha256'])
+    mounts = (plan['dataMount'], plan['stateMount'])
+    R.require(all(policy['manifest']['mounts'].count(item) == 1
+                  and policy['sources'].count(item | {'kind': 'directory', 'uid': 0, 'gid': 0, 'mode': 0o755}) == 1
+                  for item in mounts), 'QUOTA_SIGNED_MOUNT_UNPROVEN')
+
+
+def live_mounts(frame, policy):
+    C.stopped(frame)
+    R.require(frame['HostConfig']['RestartPolicy']['Name'] == 'no', 'PROVIDER_AUTO_RESTART_CONFIGURED')
+    expected = sorted((item['source'], item['target'], 'bind', not item['readOnly'])
+                      for item in policy['manifest']['mounts'])
+    R.require(sorted((row['Source'], row['Destination'], row['Type'], row['RW']) for row in frame['Mounts'])
+              == expected, 'QUOTA_LIVE_MOUNT_UNPROVEN')
 
 
 def roles(pins):
@@ -128,13 +168,13 @@ def prepare(pins, *, docker=None):
         auth, policy = signed_policy(pins, observed['r3'], 'southbound')
         route_source(policy, P.SOURCE, pins.routes_sha256)
         original = P.route_source(pins.routes_sha256)
-        reader = C.read(pins.reader, pins.reader_sha256, limit=32768)
+        reader, artifact_sha = qualified_reader()
         candidate, predecessor = route_delta(original, reader, STATE_TARGET)
         initial = Q.encoded(Q.profile(pins.profile, pins.profile_sha256))
         R.require(Q.quota_bytes(initial) == {'count': 200, 'timeWindowSeconds': 60}, 'QUOTA_INITIAL_PROFILE_MISMATCH')
         plan = {'schema': SCHEMA, 'predecessorRoutes': P.binding(P.SOURCE, R.sha(original)),
                 'candidateRoutes': P.binding(CANDIDATE_ROUTES, R.sha(candidate)), 'routes': predecessor,
-                'readerSha256': R.sha(reader), 'initial': Q.describe(initial),
+                'readerSha256': R.sha(reader), 'gatewayArtifactSha256': artifact_sha, 'initial': Q.describe(initial),
                 'profileSha256': pins.profile_sha256, 'stateDirectory': STATE_TARGET,
                 'predecessorAcceptanceSha256': auth['acceptanceSha256'],
                 'predecessorFramePolicySha256': auth['roles']['southbound']['framePolicySha256'],
@@ -144,6 +184,7 @@ def prepare(pins, *, docker=None):
         if pins.action == 'plan':
             return {'status': 'QUOTA_MIGRATION_PLANNED', 'planSha256': digest, 'plan': plan}
         R.require(pins.plan_sha256 == digest, 'QUOTA_MIGRATION_PLAN_DRIFT')
+        W.check(pins)
         Q.ROOT.mkdir(mode=0o700)
         C.sync_dir(Q.ROOT.parent)
         for name, mode in (('data', 0o755), ('releases', 0o700), ('state', 0o755)):
@@ -183,31 +224,17 @@ def activate(pins, *, docker=None):
         previous = plan['predecessor']['cids']
         R.require(cids['adapter'] == previous['adapter'] and cids['southbound'] != previous['southbound'],
                   'QUOTA_SUCCESSOR_IDS_INVALID')
-        R.require(pins.r3_version > plan['predecessor']['r3']['version'], 'QUOTA_MIGRATION_UNPROVEN')
+        predecessor = plan['predecessor']['r3']
+        R.require(pins.r3_version == predecessor['version'] + 1, 'QUOTA_MIGRATION_UNPROVEN')
         observed = O.observe_r3(pins, cids=cids)
         auth, policy = signed_policy(pins, observed, 'southbound')
-        R.require(auth['acceptanceSha256'] == pins.acceptance_sha256, 'QUOTA_ACCEPTANCE_DRIFT')
+        R.require(auth['acceptanceSha256'] == pins.acceptance_sha256
+                  and auth['supersedes'] == predecessor['authorization']['sha256'], 'QUOTA_ACCEPTANCE_DRIFT')
         route_source(policy, CANDIDATE_ROUTES, plan['candidateRoutes']['sha256'])
-        data_mount = mount(Q.ROOT / 'data', TARGET_DIR)
-        state_mount = plan['stateMount']
-        R.require(all(policy['manifest']['mounts'].count(item) == 1 for item in (data_mount, state_mount))
-                  and plan['dataMount'] == data_mount, 'QUOTA_SIGNED_MOUNT_UNPROVEN')
-        for role, cid in cids.items():
-            frame = docker.inspect(cid)
-            C.stopped(frame)
-            R.require(frame['HostConfig']['RestartPolicy']['Name'] == 'no', 'PROVIDER_AUTO_RESTART_CONFIGURED')
-            mounts = (data_mount, state_mount)
-            concerned = [row for row in frame['Mounts'] if any(row['Source'] == item['source']
-                         or row['Destination'] == item['target'] for item in mounts)]
-            expected = sorted((item['source'], item['target'], 'bind', not item['readOnly'])
-                              for item in mounts) if role == 'southbound' else []
-            R.require(sorted((row['Source'], row['Destination'], row['Type'], row['RW'])
-                             for row in concerned) == expected, 'QUOTA_LIVE_MOUNT_UNPROVEN')
-            if role == 'southbound':
-                route_mounts = [row for row in frame['Mounts'] if row['Destination'] == P.TARGET]
-                R.require(len(route_mounts) == 1 and route_mounts[0]['Type'] == 'bind'
-                          and route_mounts[0]['Source'] == str(CANDIDATE_ROUTES)
-                          and route_mounts[0]['RW'] is False, 'QUOTA_LIVE_ROUTE_MOUNT_UNPROVEN')
+        signed_mounts(policy, plan)
+        _, adapter_policy = signed_policy(pins, observed, 'adapter')
+        live_mounts(docker.inspect(cids['adapter']), adapter_policy)
+        live_mounts(docker.inspect(cids['southbound']), policy)
         C.read(CANDIDATE_ROUTES, plan['candidateRoutes']['sha256'], metadata=P.SOURCE_META, limit=R.MAX_BYTES)
         backup = C.read(Q.ROOT / 'predecessor-apisix.yaml', plan['predecessorRoutes']['sha256'], limit=R.MAX_BYTES)
         R.require(P.route_source(plan['predecessorRoutes']['sha256']) == backup
@@ -216,6 +243,7 @@ def activate(pins, *, docker=None):
                   'QUOTA_MIGRATION_READBACK_FAILED')
         result = {'status': 'QUOTA_ACTIVATED', 'initial': plan['initial'], 'cids': cids, 'dataMountTarget': TARGET_DIR,
                   'migrationSha256': pins.migration_sha256, 'r3HeadSha256': pins.r3_head_sha256}
+        W.check(pins)
         C.write_document(Q.ROOT / 'active.json', result)
         return result
 
@@ -227,9 +255,16 @@ def verify_return(pins, *, docker=None):
     with O.fenced(cids), C.locked(Q.ROOT / 'lock'):
         plan = staged_plan(pins.migration_sha256)
         R.require(plan['predecessor']['cids'] == cids, 'QUOTA_PREDECESSOR_CIDS_DRIFT')
+        predecessor = plan['predecessor']['r3']
+        R.require(pins.r3_version == predecessor['version'] + 2, 'QUOTA_RETURN_SEQUENCE_DRIFT')
         digest = plan['predecessorRoutes']['sha256']
         verification = predecessor_observation(docker, pins, cids)
         auth, policy = signed_policy(pins, verification['r3'], 'southbound')
+        intervening = R.decode(C.read(P.AUTHORIZATION / f'{pins.r3_version - 1}.json', auth['supersedes']))
+        R.require(intervening['supersedes'] == predecessor['authorization']['sha256']
+                  and intervening['roles']['adapter']['containerId'] == cids['adapter']
+                  and intervening['roles']['southbound']['containerId'] != cids['southbound'],
+                  'QUOTA_RETURN_SEQUENCE_DRIFT')
         route_source(policy, P.SOURCE, digest)
         R.require(auth['acceptanceSha256'] == pins.acceptance_sha256 == plan['predecessorAcceptanceSha256']
                   and auth['roles']['southbound']['framePolicySha256'] == plan['predecessorFramePolicySha256'],

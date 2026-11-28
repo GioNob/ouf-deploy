@@ -85,6 +85,43 @@ def installed_runtime(root, code_root, payload):
     return runtime, cfg, raw
 
 
+def quota_pair(receipt, previous, selected, version):
+    """Permit one southbound replacement and its immediate D-080 return."""
+    plan = receipt['plan']
+    prior = plan['predecessor']['cids']
+    start = plan['predecessor']['r3']
+    current = {role: row['containerId'] for role, row in previous['roles'].items()}
+    require(current['adapter'] == selected['adapter'] == prior['adapter'] and current != selected,
+            'R3_D107_CANDIDATES_DRIFT')
+    if current == prior:
+        require(version == start['version'] + 1 and sha(canonical(previous)) == start['authorization']['sha256'],
+                'R3_D107_PREDECESSOR_DRIFT')
+        return 'forward'
+    require(selected == prior and version == start['version'] + 2
+            and previous['supersedes'] == start['authorization']['sha256'], 'R3_D107_RETURN_DRIFT')
+    return 'return'
+
+
+def quota_transition(args, files, previous, cfg, version):
+    from tools.semantic_provider_routes import quota_migration as Q, quota_window as W
+
+    W.check(args)
+    receipt = C.document(files[C.QUOTA_INPUT])
+    require(Q.staged_plan(sha(files[C.QUOTA_INPUT])) == receipt['plan'], 'R3_D107_MIGRATION_DRIFT')
+    selected = {row['role']: cid for cid, row in cfg['candidates'].items()}
+    mode = quota_pair(receipt, previous, selected, version)
+    policy = C.document(files['southbound/policy'])
+    if mode == 'forward':
+        from tools.semantic_b1_acceptance.acceptance import decode_manifest
+        from tools.semantic_provider_routes.quota_b1 import accepted_candidate
+        accepted_candidate(decode_manifest(files['acceptance']), sha(files[C.QUOTA_INPUT]))
+    frame = V.docker_inspect(args.docker, args.docker_sha256, args.docker_socket, selected['southbound'])
+    Q.live_mounts(frame, policy)
+    require(frame['Id'] == selected['southbound']
+            and (mode == 'return' or frame['State']['Status'] == 'created'), 'R3_D107_FRAME_DRIFT')
+    return mode, selected['southbound']
+
+
 def observe(args, *, published=False, unit_switched=False, switched=False):
     S = I.native_switch()
     root = V.absolute(args.install_root)
@@ -92,6 +129,9 @@ def observe(args, *, published=False, unit_switched=False, switched=False):
     V.private_directory(root / "authorization")
     I.output_directory(args.output_directory, root, S, absent=not published)
     reader, files, sources, settings = read_inputs(args)
+    if C.QUOTA_INPUT in files:
+        from tools.semantic_provider_routes import quota_window as W
+        W.check(args)
     _, head = I.authorization(settings, sources, root)
     require(head["decision"] == "OPERATE" and head["sequence"] >= 2, "R3_UPGRADE_SUCCESSOR_OPERATE_REQUIRED")
     version = head["sequence"]
@@ -113,8 +153,22 @@ def observe(args, *, published=False, unit_switched=False, switched=False):
     auth = I.payload_match(composed, head, raw)
     runtime, old_cfg, _ = installed_runtime(root, old_root, previous)
     cfg = C.document(composed["documents"][f"versions/{version}/runtime-configuration.json"])
-    require(cfg["candidates"] == old_cfg["candidates"], "R3_UPGRADE_CANDIDATES_DRIFT")
     stopped = stopped_provider(runtime, old_cfg, args)
+    added = None
+    locks = set(stopped)
+    if cfg['candidates'] != old_cfg['candidates']:
+        require(C.QUOTA_INPUT in files, 'R3_UPGRADE_CANDIDATES_DRIFT')
+        mode, incoming = quota_transition(args, files, previous, cfg, version)
+        if mode == 'forward':
+            added = root / 'registry' / incoming
+            if published:
+                I.no_epochs(root, [incoming])
+            else:
+                require(not os.path.lexists(added), 'R3_D107_REGISTRY_ALREADY_EXISTS')
+        else:
+            retained = dict(old_cfg, candidates={incoming: cfg['candidates'][incoming]})
+            stopped.update(stopped_provider(runtime, retained, args))
+            locks.add(incoming)
     coordinator = I.coordinator_state(settings, files, reader)
     old_sup = C.document(runtime.bound_bytes(old_cfg["leaseQuiesce"]["configuration"]))
     new_sup = C.document(composed["documents"][f"versions/{version}/supervisor/configuration.json"])
@@ -141,6 +195,9 @@ def observe(args, *, published=False, unit_switched=False, switched=False):
     reader.verify()
     dirs = [root / p for p in composed["layout"]["directories0700"]
             if p == "versions" or p.startswith(f"versions/{version}/") or p == f"versions/{version}"]
+    if added is not None:
+        dirs.extend((added, added / 'epochs'))
+        composed['documents'][str((added / 'operation.lock').relative_to(root))] = b''
     state = {"schema": SCHEMA, "installRoot": str(root), "outputDirectory": args.output_directory,
         "versionBefore": version - 1, "versionAfter": version, "authorization": auth,
         "previousAuthorizationSha256": sha(previous_raw), "inputHashes": reader.hashes,
@@ -160,6 +217,9 @@ def observe(args, *, published=False, unit_switched=False, switched=False):
         state["wrapperIdentity"] = list(wrapper_identity)
     if not unit_switched:
         state["unitIdentity"] = list(unit_identity)
+    if C.QUOTA_INPUT in files:
+        state['quotaOperationLocks'] = sorted(locks)
+        state['windowSha256'] = args.window_sha256
     return state, composed
 
 
@@ -200,7 +260,7 @@ def apply(args, proposal, composed, report):
     # Same order as runtime/restore: per-CID locks first, then wrapper guard.
     # Keep CID locks through publication, systemd and wrapper CAS; never run a
     # container command, and release the guard before restarting the supervisor.
-    with I.operation_locks(root, proposal["stoppedProvider"]):
+    with I.operation_locks(root, proposal.get('quotaOperationLocks', proposal['stoppedProvider'])):
         with I.guard(args, proposal["lock"]):
             fresh, composed = observe(args)
             require(I.digest_plan(fresh) == proposal, "R3_OBSERVATION_DRIFT")
@@ -221,6 +281,9 @@ def apply(args, proposal, composed, report):
                       "--configuration", str(new_root / "runtime-configuration.json"), "--version"], "R3_DIRECT_SMOKE_FAILED")
             fresh, _ = observe(args, published=True)
             require(comparable(fresh) == comparable(proposal), "R3_OBSERVATION_DRIFT")
+        if 'quotaOperationLocks' in proposal:
+            from tools.semantic_provider_routes import quota_window as W
+            W.check(args)
         report["phase"] = "STOP_SUPERVISOR"
         I.systemctl(args, "stop", I.UNIT)
         I.service_readback(args, "inactive")
@@ -236,6 +299,8 @@ def apply(args, proposal, composed, report):
             os.replace(temporary, I.UNIT_PATH)
             S.sync(I.UNIT_PATH.parent)
         report["phase"] = "START_SUPERVISOR"
+        if 'quotaOperationLocks' in proposal:
+            W.check(args)
         I.systemctl(args, "daemon-reload")
         I.systemctl(args, "start", I.UNIT)
         sup = C.document(composed["documents"][f"versions/{proposal['versionAfter']}/supervisor/configuration.json"])
@@ -275,6 +340,8 @@ def arguments(argv=None):
     mode.add_argument("--plan", action="store_true")
     mode.add_argument("--apply", action="store_true")
     parser.add_argument("--plan-sha256")
+    parser.add_argument('--window')
+    parser.add_argument('--window-sha256')
     for name in ("install-root", "wrapper", "current-wrapper-sha256", "lock", "docker", "docker-sha256",
                  "docker-socket", "systemctl", "systemctl-sha256", "output-directory", "inputs", "inputs-sha256"):
         parser.add_argument("--" + name, required=True)

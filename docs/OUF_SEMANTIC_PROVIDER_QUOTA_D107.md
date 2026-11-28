@@ -19,32 +19,50 @@ Nel profilo d’installazione `profili/esecutore-privilegiato.json`, impostare l
 
 Il file dati contiene i campi `count` e `timeWindowSeconds` interi. I rispettivi intervalli inclusivi sono 1–1000 e 1–3600. Un file assente o invalido è un errore del lettore 69a e blocca le chiamate.
 
+L’owner Gateway consegna l’archivio ZIP qualificato con la voce esatta `tools/lua/limit_semantic_provider.lua` in LF. Registra il percorso assoluto e lo SHA-256 dell’intero archivio in `/etc/ouf/gateway-release-pins/semantic-provider-quota.json`, con directory root:root `0700` e file `0600`. Il controller legge e verifica l’archivio da questo registro. La ricevuta lega lo SHA-256 dell’archivio e quello dei byte del lettore estratto.
+
+```json
+{"schema":"ouf.gateway-qualified-quota-artifact.v1","artifact":{"path":"<archivio assoluto>","sha256":"<sha256 dell’archivio>"}}
+```
+
 ## Finestra presidiata
 
-1. Rilevare la testa R3 effettiva e i digest di wrapper, configurazione e runtime installati. Usare il percorso R3 esistente per fermare la coppia e verificare lease `QUIESCED`, epoche terminali e consumatori del file fermi. Leggere lo SHA-256 della sorgente montata indicata dal frame firmato. Consegnare in custodia root anche `tools/lua/limit_semantic_provider.lua` del commit 69a qualificato, in LF, con il digest approvato.
-2. Eseguire `plan` e confrontare la ricevuta con la testa in esercizio. `plan.routes` mostra la coppia di valori realmente presente per ognuna delle rotte. Il piano espone i digest di entrambi i file APISIX e dei due reader espansi, senza riportare materiale TLS o OIDC. Solo dopo la review eseguire `stage` con lo stesso input e il digest del piano.
+L’operatore approva un documento root:root `0600` con schema `ouf.semantic-provider-quota-window.v1`, `opensAt` e `closesAt` come secondi Unix interi. L’intervallo include l’apertura ed esclude la chiusura. I comandi della migrazione usano il medesimo documento fissato per hash. Se un comando ha effetti parziali alla chiusura, conservarne i file di custodia per la riconciliazione.
+
+1. Rilevare la testa R3 effettiva e i digest di wrapper, configurazione e runtime installati. Usare il percorso R3 esistente per fermare la coppia e verificare lease `QUIESCED`, epoche terminali e consumatori del file fermi. Leggere lo SHA-256 della sorgente montata indicata dal frame firmato.
+2. Eseguire `plan` e confrontare la ricevuta con la testa in esercizio. `routes` mostra la quota effettiva per ciascun metodo e il digest del lettore espanso. Solo dopo la review eseguire `stage` con lo stesso input e il digest del piano. Il piano con tutti i binding è conservato nella ricevuta privata dello staging.
 
 ```bash
 R3=(--r3-version "$VERSION" --r3-head-sha256 "$HEAD_SHA"
     --r3-wrapper-sha256 "$WRAPPER_SHA" --r3-configuration-sha256 "$CONFIG_SHA"
     --r3-runtime-sha256 "$RUNTIME_SHA" --adapter-cid "$PREDECESSOR_ADAPTER_CID"
     --southbound-cid "$PREDECESSOR_SOUTHBOUND_CID")
-IN=(--routes-sha256 "$ROUTES_SHA" --reader "$READER" --reader-sha256 "$READER_SHA"
-    --profile "$PROFILE" --profile-sha256 "$PROFILE_SHA")
-bash "$Q" plan "${R3[@]}" "${IN[@]}"
-bash "$Q" stage "${R3[@]}" "${IN[@]}" --plan-sha256 "$PLAN_SHA"
+W=(--window "$WINDOW_FILE" --window-sha256 "$WINDOW_SHA")
+IN=(--routes-sha256 "$ROUTES_SHA" --profile "$PROFILE" --profile-sha256 "$PROFILE_SHA")
+bash "$Q" plan "${W[@]}" "${R3[@]}" "${IN[@]}"
+bash "$Q" stage "${W[@]}" "${R3[@]}" "${IN[@]}" --plan-sha256 "$PLAN_SHA"
 ```
 
 Il claim è `/etc/ouf/deploy-snapshots/semantic-provider-quota-d107`. Conservare `migration.json`, `predecessor-apisix.yaml` e `candidate-apisix.yaml`. Il file montato dal predecessore resta al suo percorso. Un’interruzione dello staging richiede la riconciliazione del claim esistente.
 
 ### B1, acceptance e R3
 
-**Punto di arresto della consegna.** Il B1 attuale verifica sorgenti file e bind in sola lettura. Il frame observer verifica file regolari. Il southbound richiede due mount di directory e un diverso bind della sorgente APISIX. L’upgrade R3 in `tools/semantic_provider_r3/upgrade.py` esige gli stessi CID e Docker fissa i mount alla creazione. Prima della finestra serve una consegna qualificata per B1, acceptance e R3 che autorizzi e verifichi quei mount e selezioni il successore mantenendo disponibile il predecessore. I launcher storici per D-052 e D-053 non preparano questa transizione.
-
-Una volta disponibili i nuovi artefatti governati, vincolare la ricetta al digest integrale di `candidate-apisix.yaml` e al mount `plan.dataMount` in sola lettura. Legare `plan.stateMount` alla sola directory di stato scrivibile del southbound. La proiezione per R3 usa lo stesso controllo TLS del lettore v15 e accetta i due reader solo quando il file corrisponde esattamente al delta preparato. L’output deve essere salvato in custodia root come `southbound/routesProjection` e vincolato per hash nell’indice di composizione.
+1. Usare l’owner della creazione per preparare un solo southbound `created`, con nome distinto, nuova transazione e lo stesso digest immagine. Conservare il predecessore e l’adapter. Usare il bind APISIX di `plan.candidateRoutes`, `plan.dataMount` in sola lettura e `plan.stateMount` scrivibile, con propagazione privata. Applicare la [regola MAC corrente](OUF_LEARNED_CONTAINER_MAC_INVARIANTS.md#revisione-del-19-novembre-2026) all’input di creazione e ai binding ARP di R3.
+2. Per A2 usare un indice privato con i binding `{path, sha256}` di `acceptance` del predecessore, `template` OCI indipendente e `context` Docker del nuovo southbound. Il template mantiene i campi del predecessore e inserisce i due bind nelle posizioni OCI previste. `a2-plan` e `a2-stage` verificano il CID `created`, i suoi bind e la transazione. Conservano in `$CLAIM/a2` i nuovi riferimenti della coppia e il `candidate.json`, mantenendo la provenienza dell’adapter e del peer già accettati. Acquisire l’evidenza rootfs D-042 per il nuovo southbound e legare quella dell’adapter conservato al nuovo `aSuccessors`.
+3. Aggiungere all’indice B1 `rootfs` e `recreation` come binding del risultato D-042 e di `$CLAIM/a2/candidate.json`. `preparationA` usa `root`, `planSha256` e `files` (`manifest`, `result`, `semanticPeer`, `successors`) dei byte preparati da A2. `b1-plan` e `b1-stage` compilano e rileggono i bind. Il risultato è `$CLAIM/b1/result.json`.
+4. Usare `scripts/issue-semantic-provider-acceptance-v51.py` con `--plan`, poi `--apply --plan-sha256`, gli argomenti v5.1 della nuova generazione, `--recipes-result "$CLAIM/b1/result.json"`, `--recipes-result-sha256 "$RECIPES_SHA"` e `"${W[@]}"`. L’issuer verifica la custodia D-042 e firma l’acceptance senza autorizzare lease o start.
+5. Eseguire `projection` con launch e policy della ricetta B1. Il controllo TLS v15 resta applicato. Il file viene creato in una directory root:root `0700` con modo `0600`. Usare il digest restituito per il binding `southbound/routesProjection` nell’indice R3.
 
 ```bash
-bash "$Q" projection --migration-sha256 "$MIGRATION_SHA" --reader "$READER" \
+A2=("${W[@]}" "${R3[@]}" --migration-sha256 "$MIGRATION_SHA"
+    --inputs "$A2_INPUTS" --inputs-sha256 "$A2_INPUTS_SHA")
+bash "$Q" a2-plan "${A2[@]}"
+bash "$Q" a2-stage "${A2[@]}" --plan-sha256 "$A2_PLAN_SHA"
+B1=("${W[@]}" "${R3[@]}" --migration-sha256 "$MIGRATION_SHA"
+    --inputs "$B1_INPUTS" --inputs-sha256 "$B1_INPUTS_SHA")
+bash "$Q" b1-plan "${B1[@]}"
+bash "$Q" b1-stage "${B1[@]}" --plan-sha256 "$B1_PLAN_SHA"
+bash "$Q" projection "${W[@]}" --migration-sha256 "$MIGRATION_SHA" --output "$PROJECTION" \
   --routes "$CLAIM/candidate-apisix.yaml" --routes-sha256 "$CANDIDATE_ROUTES_SHA" \
   --southbound-launch "$SOUTH_LAUNCH" --southbound-launch-sha256 "$SOUTH_LAUNCH_SHA" \
   --southbound-policy "$SOUTH_POLICY" --southbound-policy-sha256 "$SOUTH_POLICY_SHA" \
@@ -52,19 +70,20 @@ bash "$Q" projection --migration-sha256 "$MIGRATION_SHA" --reader "$READER" \
   --openssl "$OPENSSL" --openssl-sha256 "$OPENSSL_SHA"
 ```
 
-Con il successore già installato e fermo, `activate` confronta la nuova testa R3 firmata con l’acceptance, la policy, il bind Docker, la configurazione candidata e i `200/60` iniziali. `SUCCESSOR_R3` contiene le stesse opzioni di `R3` con i digest e i CID del successore. L’avvio e le sonde POST/GET si eseguono con la procedura R3 presidiata. Provare anche il diniego su file assente o invalido nell’ambiente di qualifica con il reader 69a prima di aprire il traffico.
+6. Preparare l’indice R3 della coppia candidata con le ricette B1, l’acceptance firmata, la proiezione e `quotaMigration` legato a `$CLAIM/migration.json`. Usare gli argomenti del [percorso R3 esistente](OUF_SEMANTIC_PROVIDER_R3_UPGRADE.md#sequenza-operativa) dalla consegna di D-107 e il `compositionCeiling` in uso. Per `scripts/issue-semantic-provider-operation-authorization.py` usare `--supersede` e `"${W[@]}"` sia al plan sia all’apply. L’issuer verifica anche la firma dell’acceptance. Con gli stessi input e la finestra eseguire plan e apply di `scripts/upgrade-semantic-provider-r3.py`. L’upgrade ricompone la chiusura firmata, prepara la registry del nuovo southbound e seleziona la nuova versione con lo switch R3. Il frame observer verifica al create i due bind effettivi e tutti i precedenti digest di file, incluso quello integrale di APISIX.
+7. Con il successore selezionato e fermo, `activate` confronta la testa R3 firmata con l’acceptance, la policy, i bind Docker, i byte candidati e i `200/60` iniziali. `SUCCESSOR_R3` contiene le stesse opzioni di `R3` con i digest e i CID del successore. Eseguire lo start R3 e le sonde POST/GET nella finestra. In qualifica, `QualifiedRoutes` usa un APISIX effimero e i byte forniti tramite `OUF_D107_GATEWAY_ARTIFACT` e `OUF_D107_GATEWAY_ARTIFACT_SHA256`. Provare prima il 503 con file assente o invalido e il passaggio con il file `200/60`.
 
 ```bash
-bash "$Q" activate "${SUCCESSOR_R3[@]}" --migration-sha256 "$MIGRATION_SHA" \
+bash "$Q" activate "${W[@]}" "${SUCCESSOR_R3[@]}" --migration-sha256 "$MIGRATION_SHA" \
   --acceptance-sha256 "$ACCEPTANCE_SHA"
 ```
 
 ### Primo ritorno D-080
 
-Fermare la coppia candidata con il percorso R3 e riconciliare eventuali effetti parziali. Se la nuova testa è già stata firmata, il percorso di ritorno deve pubblicare una nuova sequenza che selezioni il predecessore esatto e la sua acceptance. Prima del riavvio verificare con `verify-return` la ricetta, il bind originale, i byte conservati e la quota storica. Le sonde POST/GET del predecessore usano la coppia per rotta rilevata al piano.
+Fermare la coppia candidata nella finestra con il percorso R3 e riconciliare eventuali effetti parziali. Ricomporre l’indice R3 con i binding originari del predecessore, la sua acceptance firmata e lo stesso `quotaMigration`. Vincolare il journal QUIESCED corrente. Emettere e installare la sequenza immediatamente successiva con gli stessi issuer, upgrade e controlli di finestra. La nuova sequenza seleziona il CID originale e mantiene i journal di entrambi i southbound. Prima dello start, `verify-return` confronta la catena, il bind originale, i byte conservati e l’acceptance. Le sonde POST/GET del predecessore usano la quota per rotta rilevata al piano.
 
 ```bash
-bash "$Q" verify-return "${RETURN_R3[@]}" --migration-sha256 "$MIGRATION_SHA" \
+bash "$Q" verify-return "${W[@]}" "${RETURN_R3[@]}" --migration-sha256 "$MIGRATION_SHA" \
   --acceptance-sha256 "$PREDECESSOR_ACCEPTANCE_SHA"
 ```
 
@@ -79,7 +98,7 @@ bash "$Q" apply --release "$NEW_RELEASE" --current-sha256 "$CURRENT_SHA" \
 bash "$Q" read
 ```
 
-`return` usa lo snapshot della pubblicazione in testa e ripubblica esattamente i byte precedenti. Assegnare una nuova `--release` a ogni modifica o ritorno. Una pubblicazione interrotta che ha spostato la testa ma non ha ricevuta si riconcilia per lo stesso ID. `reconcile` verifica i byte osservati e registra quale dei due lati è presente. Se la sorgente non corrisponde a nessuno dei due, fermarsi e conservare la custodia.
+`return` usa lo snapshot della pubblicazione in testa e ripubblica esattamente i byte precedenti. `apply` e `return` richiedono una `--release` valida e libera anche se la quota risulta invariata. Una pubblicazione interrotta che ha spostato la testa si riconcilia per lo stesso ID. `reconcile` verifica i byte osservati e registra quale dei due lati è presente. Se la sorgente non corrisponde a nessuno dei due, fermarsi e conservare la custodia.
 
 ```bash
 bash "$Q" return --release "$RETURN_RELEASE" --from-release "$CURRENT_RELEASE" \

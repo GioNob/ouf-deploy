@@ -4,8 +4,8 @@ set -euo pipefail
 umask 077
 
 case "${1:-}" in
-  plan|stage|projection|activate|verify-return|read|apply|return|reconcile) ;;
-  *) echo 'uso: semantic-provider-quota-d107.sh plan|stage|projection|activate|verify-return|read|apply|return|reconcile [argomenti]' >&2; exit 2 ;;
+  plan|stage|a2-plan|a2-stage|b1-plan|b1-stage|projection|activate|verify-return|read|apply|return|reconcile) ;;
+  *) echo 'uso: semantic-provider-quota-d107.sh plan|stage|a2-plan|a2-stage|b1-plan|b1-stage|projection|activate|verify-return|read|apply|return|reconcile [argomenti]' >&2; exit 2 ;;
 esac
 
 delivery=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)

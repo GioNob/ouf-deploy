@@ -93,9 +93,12 @@ def result(folder, record, status):
 
 def execute(action, *, root=ROOT, release=None, expected=None, profile_path=None, profile_sha=None,
             returned=None, readback=None):
+    folder = transaction(root, release) if action in ('apply', 'return', 'reconcile') else None
     C.directory(root, private=True)
     C.directory(root / 'releases', private=True)
     with C.locked(root / 'lock'):
+        if action in ('apply', 'return'):
+            require(not os.path.lexists(folder), 'QUOTA_RELEASE_ID_EXISTS')
         # Written only after the governed activation has verified the installed mount and R3 head.
         activation = decode(C.read(root / 'active.json'))
         require(activation.get('status') == 'QUOTA_ACTIVATED', 'QUOTA_MIGRATION_REQUIRED')
@@ -107,21 +110,21 @@ def execute(action, *, root=ROOT, release=None, expected=None, profile_path=None
         if head is None:
             require(describe(live) == activation['initial'], 'QUOTA_INITIAL_DRIFT')
         else:
-            folder, record, before, after = snapshot(root, head)
-            complete = os.path.lexists(folder / 'result.json')
+            current, record, before, after = snapshot(root, head)
+            complete = os.path.lexists(current / 'result.json')
             if action == 'reconcile':
                 require(release == head, 'QUOTA_RELEASE_HEAD_CHANGED')
                 if live == after:
                     C.sync_dir(root / 'data')
-                    C.sync_dir(folder)
-                    return result(folder, record, 'QUOTA_PUBLISHED')
+                    C.sync_dir(current)
+                    return result(current, record, 'QUOTA_PUBLISHED')
                 require(live == before, 'QUOTA_LIVE_DRIFT')
-                receipt = result(folder, record, 'QUOTA_UNCHANGED_AFTER_INTERRUPTION')
+                receipt = result(current, record, 'QUOTA_UNCHANGED_AFTER_INTERRUPTION')
                 publish(head_path, canonical(record['parent']) + b'\n',
-                        folder / ('reconciled-head-' + secrets.token_hex(8)))
+                        current / ('reconciled-head-' + secrets.token_hex(8)))
                 return receipt
             require(complete, 'QUOTA_RECONCILIATION_REQUIRED')
-            require(live == after and decode(C.read(folder / 'result.json')) ==
+            require(live == after and decode(C.read(current / 'result.json')) ==
                     {'status': 'QUOTA_PUBLISHED', **record}, 'QUOTA_LIVE_DRIFT')
         if action == 'read':
             return {'status': 'QUOTA_OBSERVED', 'release': head, **describe(live)}
@@ -134,7 +137,6 @@ def execute(action, *, root=ROOT, release=None, expected=None, profile_path=None
             updated = encoded(profile(profile_path, profile_sha))
         if updated == live:
             return {'status': 'QUOTA_UNCHANGED', 'release': head, **describe(live)}
-        folder = transaction(root, release)
         folder.mkdir(mode=0o700)
         C.sync_dir(folder.parent)
         record = {'release': release, 'parent': head, 'before': describe(live), 'after': describe(updated)}
