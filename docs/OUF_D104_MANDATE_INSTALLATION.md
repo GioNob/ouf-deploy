@@ -75,23 +75,39 @@ Usare un database di qualifica popolato con piani legacy e batch, e la stessa is
 
 ```sh
 python -m tools.analysis_mandate_deploy.firewall close "$D104_RECEIVER" --profile "$D104_PROFILE" \
-  --fragment "$D104_RECEIVER_ACL" --boot-ruleset "$D104_BOOT_RULESET"
+  --fragment "$D104_RECEIVER_ACL" --boot-ruleset "$D104_BOOT_RULESET" \
+  --plan "$D104_WINDOW_PLAN" --approval "$D104_WINDOW_APPROVAL"
 python -m tools.analysis_mandate_deploy.firewall verify "$D104_RECEIVER" --profile "$D104_PROFILE" \
   --fragment "$D104_RECEIVER_ACL" --boot-ruleset "$D104_BOOT_RULESET"
 ```
 
-Il comando `close` sincronizza su disco il frammento chiuso prima di applicarlo al kernel e verifica le tre chain dalla vista JSON di nftables. Se l’applicazione al kernel fallisce, il file resta chiuso. Riconciliare il firewall e il caricatore prima del rollback.
+Il comando `close` richiede il ricevente nel piano approvato e verifica la finestra sotto il lock del frammento prima di ogni scrittura. Sincronizza su disco il frammento chiuso prima di applicarlo al kernel e verifica le tre chain dalla vista JSON di nftables. Se la finestra scade dopo la scrittura del frammento o l’applicazione al kernel fallisce, il file resta chiuso. Riconciliare il firewall e il caricatore prima del rollback. Il comando di sola lettura `verify` è disponibile anche a finestra chiusa.
 
 ## Script della finestra
 
-Preparare un JSON privato con `contract` uguale a `ouf.deploy.analysis-mandate.rollback-window.v1`, `installation`, `databaseFixtureSha256`, `runnerSha256`, `predecessor` e `candidate`. I due oggetti immagine contengono esattamente `mcp`, `gateway` e `authorization` con l’ID effettivo in forma `sha256:` seguito da 64 esadecimali minuscoli. L’hash della fixture identifica il dataset popolato e l’attestazione privata che lo vincola alla stessa istanza per tutta la finestra.
+Preparare un JSON privato con `contract` uguale a `ouf.deploy.analysis-mandate.rollback-window.v1` e i campi seguenti.
 
-Il runner privato e approvato dall’owner riceve due argomenti, fase e percorso del piano. Collega il rilascio governato esistente, le letture della stessa istanza, i controlli delle identità e i comandi di fence. Restituisce un solo oggetto JSON con `stage`, `installation`, `databaseFixtureSha256` e le osservazioni esatte definite in [rollback_window.py](../tools/analysis_mandate_deploy/rollback_window.py) sotto `EXPECTATIONS` e `IMAGE_PHASES`. Le fasi con `images` leggono gli ID dei processi effettivi. Per `close-network` leggere il caricatore di boot e il ruleset vivo. Per `fence-mcp` verificare il writer e i checkpoint. Per `read-fences` ripetere le letture e i dinieghi prima di invocare il ritorno. `rollback` esegue il ritorno governato e `predecessor` lo verifica indipendentemente. Calcolare il pin del runner dopo aver collegato comandi e verifiche reali. Il runner deve fallire su evidenza assente o ambigua.
+| Campo | Valore |
+| --- | --- |
+| `installation`, `databaseFixtureSha256`, `runnerSha256` | ID di installazione, SHA-256 del dataset popolato attestato e SHA-256 dell’eseguibile privato di rilascio e prova applicativa. |
+| `predecessor`, `candidate` | Oggetti con `mcp`, `gateway` e `authorization`. Per ciascuno usare l’ID effettivo in forma `sha256:` seguito da 64 esadecimali minuscoli. |
+| `writer` | Oggetto con `service` del servizio libpq privato e i valori decimali testuali `systemIdentifier` di `pg_control_system()` e `databaseOid` del database di qualifica. Il ruolo di operazione deve poter leggere l’identità e applicare il recinto sul writer. |
+| `containers` | Oggetto con `mcp`, `gateway` e `authorization`. Per ciascuno elencare tutte le repliche soggette alla prova con `context` Docker e `name` del container. |
+| `receivers` | Elenco di tutti i riceventi con `role` (`gateway` o `authorization`), i percorsi assoluti `profile`, `fragment` e `bootRuleset`, e `transport`. Usare `[]` in locale oppure un prefisso argv privato con eseguibile assoluto che inoltra il comando successivo al ricevente. Il ricevente remoto deve avere il modulo, l’ambiente del profilo e le copie private del piano e dell’approvazione ai medesimi percorsi. |
+
+L’owner consegna nella custodia POSIX privata un secondo JSON con `contract` uguale a `ouf.deploy.analysis-mandate.window-approval.v1`, `planSha256` calcolato con `approval.plan_pin` sul JSON del piano, `operation` uguale a `rollback` o `resume`, e `opensAt` e `closesAt` come secondi UTC Unix interi. L’intervallo include l’apertura ed esclude la chiusura. Il controller rilegge l’approvazione e il piano prima di ogni comando. Custodire l’approvazione con l’account operativo autorizzato e usare un’approvazione distinta per la ripresa.
+
+Il controller chiude e rilegge i firewall dichiarati, usa `psql` per applicare e rileggere il recinto MCP e interroga Docker per gli ID delle immagini in esecuzione. Prima di chiamare il ritorno governato rilegge entrambi i recinti e verifica le immagini candidate. Dopo il ritorno verifica recinti, writer e immagini predecessore prima di passare alle prove applicative sul predecessore. Il controllo d’identità del writer precede il SQL del recinto nella stessa connessione.
+
+L’eseguibile privato riceve fase e percorso del piano e collega le procedure già governate del sito. `install-candidate`, `install-candidate-fenced` e `rollback` eseguono le rispettive operazioni e restituiscono `{}` dopo il successo. Nelle fasi applicative restituisce un solo oggetto JSON con le osservazioni di [rollback_window.py](../tools/analysis_mandate_deploy/rollback_window.py) sotto `EXPECTATIONS`. I campi di fase, identità della fixture, immagini e recinti di rete e PostgreSQL sono prodotti dal controller. Nelle fasi con immagini l’eseguibile restituisce anche `runtimeWriters`, indicizzato per `context/name` di ogni MCP, con `systemIdentifier` e `databaseOid` osservati sulla connessione del runtime.
+
+Per il limite legacy l’eseguibile restituisce `legacyDelegationLifetimesSeconds` con le durate effettive `iam` e `gateway`, ottenute dalle deleghe emesse durante la prova. Per `read-fences` e `predecessor` esercita entrambi i claim con il ruolo runtime e restituisce `batchClaimTrials` con `worker` e `legacy` (ciascuno con `analysisId` e `outcome`) e il conteggio `interactiveDispatches` osservato durante i tentativi. Il controller usa queste misure per verificare durata, diniego sullo stesso piano batch e zero fallback. Le prove applicative devono fallire su evidenza assente o ambigua.
 
 ```sh
 python -m tools.analysis_mandate_deploy.rollback_window --plan "$D104_WINDOW_PLAN"
 python -m tools.analysis_mandate_deploy.rollback_window --plan "$D104_WINDOW_PLAN" \
-  --runner "$D104_WINDOW_RUNNER" --journal "$D104_WINDOW_JOURNAL" --execute
+  --runner "$D104_WINDOW_RUNNER" --journal "$D104_WINDOW_JOURNAL" \
+  --approval "$D104_WINDOW_APPROVAL" --execute
 ```
 
 Il primo comando mostra le fasi senza invocare il runner. Il secondo registra ciascuna fase prima di invocarla e dopo aver verificato le osservazioni. Il journal è privato ed esclusivo. In caso di interruzione, usare le procedure di ripresa del rilascio governato e l’ultima fase persistita per riconciliare gli esiti incerti. L’ultima fase verificata richiesta è `predecessor`, con i due fence ancora attivi.
@@ -101,5 +117,5 @@ Eseguire la prova successiva di ripresa nella fixture con la stessa istanza DB e
 ```sh
 python -m tools.analysis_mandate_deploy.rollback_window --plan "$D104_WINDOW_PLAN" \
   --runner "$D104_WINDOW_RUNNER" --journal "$D104_RESUME_JOURNAL" \
-  --resume-from "$D104_WINDOW_JOURNAL" --execute
+  --resume-from "$D104_WINDOW_JOURNAL" --approval "$D104_RESUME_APPROVAL" --execute
 ```

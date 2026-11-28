@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from tools.analysis_mandate_deploy import firewall, pki, profile, rollback_window as window
+from tools.analysis_mandate_deploy import approval, firewall, pki, profile, rollback_window as window
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -180,9 +180,62 @@ class FirewallTests(unittest.TestCase):
                 firewall, "private_path", side_effect=lambda path, **kwargs: path,
             ), patch.object(firewall, "persist", side_effect=Path.write_bytes), patch.object(firewall, "nft", nft):
                 with self.assertRaisesRegex(ValueError, "simulated live failure"):
-                    firewall.fence("close", "gateway", vals, link, fragment, loader)
+                    firewall.fence("close", "gateway", vals, link, fragment, loader, guard=lambda: None)
             self.assertEqual(fragment.read_bytes(), closed)
             self.assertEqual([args[0] for args in args_seen], ["--check", "--file"])
+
+    def test_close_rejects_closed_window_and_verify_stays_read_only(self):
+        config, env = fixture()
+        plan = window_plan()
+        receiver = plan["receivers"][0]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            plan_path, approval_path = write_window(root, plan)
+            profile_path = Path(receiver["profile"])
+            argv = ["gateway", "--profile", str(profile_path), "--fragment", receiver["fragment"],
+                    "--boot-ruleset", receiver["bootRuleset"]]
+            window_args = ["--plan", str(plan_path), "--approval", str(approval_path)]
+
+            def read_profile(path):
+                return config if path == profile_path else profile.load(path)
+
+            with patch.object(firewall, "load", side_effect=read_profile), patch.dict(firewall.os.environ, env), \
+                    patch.object(firewall, "private_path", side_effect=lambda path: path), \
+                    patch.object(approval, "private_path", side_effect=lambda path: path), \
+                    patch.object(approval.time, "time", return_value=200), patch.object(firewall, "fence") as fence, \
+                    patch.object(firewall.os, "umask"), patch("sys.stderr"), patch("sys.stdout"):
+                self.assertEqual(firewall.main(["close", *argv]), 2)
+                self.assertEqual(firewall.main(["close", *argv, *window_args]), 2)
+                fence.assert_not_called()
+                self.assertEqual(firewall.main(["verify", *argv]), 0)
+                self.assertIsNone(fence.call_args.kwargs["guard"])
+                with patch.object(approval.time, "time", return_value=199):
+                    self.assertEqual(firewall.main(["close", *argv, *window_args]), 0)
+                    self.assertTrue(callable(fence.call_args.kwargs["guard"]))
+
+    def test_close_rechecks_window_before_persisting_and_before_live_apply(self):
+        config, env = fixture()
+        vals, links = profile.resolve(config, env)
+        link = links["gateway"]
+        active = profile.acl("gateway", link, vals["installationId"], False).encode()
+        closed = profile.acl("gateway", link, vals["installationId"], True).encode()
+        locker = SimpleNamespace(LOCK_EX=1, flock=lambda *_: None)
+        for checks, on_disk in (([1], active), ([1, 1], closed)):
+            with self.subTest(checks=checks), tempfile.TemporaryDirectory() as directory:
+                fragment = Path(directory) / "allowed.nft"
+                loader = Path(directory) / "boot.nft"
+                loader.write_text(f'include "{fragment}"', encoding="utf-8")
+                fragment.write_bytes(active)
+                with patch.dict(sys.modules, {"fcntl": locker}), patch.object(
+                    firewall, "private_path", side_effect=lambda path, **kwargs: path,
+                ), patch.object(firewall, "nft") as nft, patch.object(
+                    firewall, "persist", side_effect=Path.write_bytes,
+                ), patch.object(firewall, "remaining", side_effect=[*checks, ValueError("window expired")]):
+                    with self.assertRaisesRegex(ValueError, "window expired"):
+                        firewall.fence("close", "gateway", vals, link, fragment, loader, guard=firewall.remaining)
+                self.assertEqual(fragment.read_bytes(), on_disk)
+                nft.assert_called_once()
+                self.assertEqual(nft.call_args.args[:2], ("--check", "--file"))
 
 
 class PkiTests(unittest.TestCase):
@@ -257,10 +310,26 @@ def window_plan():
         return {name: "sha256:" + hashlib.sha256((phase + name).encode()).hexdigest()
                 for name in window.COMPONENTS}
     return {
-        "contract": window.CONTRACT, "installation": "test-window",
+        "contract": window.CONTRACT, "installation": "test-installation",
         "databaseFixtureSha256": "a" * 64, "runnerSha256": "b" * 64,
         "predecessor": images("before"), "candidate": images("after"),
+        "writer": {"service": "fixture", "systemIdentifier": "12345", "databaseOid": "6789"},
+        "containers": {name: [{"context": "fixture", "name": name}] for name in window.COMPONENTS},
+        "receivers": [{"role": role, "transport": [], "profile": "/custody/profile.json",
+                       "fragment": f"/custody/{role}.nft", "bootRuleset": "/custody/boot.nft"}
+                      for role in ("gateway", "authorization")],
     }
+
+
+def write_window(root, plan, **approval_changes):
+    plan_path = root / "plan.json"
+    plan_path.write_text(json.dumps(plan), encoding="utf-8")
+    approval_path = root / "approval.json"
+    approval_path.write_text(json.dumps({
+        "contract": approval.CONTRACT, "planSha256": window.plan_pin(plan), "operation": "rollback",
+        "opensAt": 100, "closesAt": 200, **approval_changes,
+    }), encoding="utf-8")
+    return plan_path, approval_path
 
 
 def observations(plan, stage):
@@ -278,7 +347,7 @@ class WindowTests(unittest.TestCase):
         plan = window_plan()
         stages = []
 
-        def invoke(runner, path, stage, pin):
+        def invoke(stage):
             stages.append(stage)
             result = observations(plan, stage)
             if fail and fail[0] == stage:
@@ -288,9 +357,9 @@ class WindowTests(unittest.TestCase):
         with tempfile.TemporaryFile(mode="w+", encoding="ascii") as journal:
             if fail:
                 with self.assertRaises(ValueError):
-                    window.run_window(journal, plan, None, None, invoke, phases)
+                    window.run_window(journal, plan, invoke, phases)
             else:
-                window.run_window(journal, plan, None, None, invoke, phases)
+                window.run_window(journal, plan, invoke, phases)
             journal.seek(0)
             return stages, journal.read()
 
@@ -334,6 +403,133 @@ class WindowTests(unittest.TestCase):
             journal.write_text(header + stages.removesuffix("predecessor VERIFIED\n"), encoding="ascii")
             with self.assertRaises(ValueError):
                 window.require_completed_rollback(plan, journal)
+
+    def test_execute_requires_current_approval_for_exact_plan_and_operation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            runner = root / "runner"
+            runner.write_bytes(b"private runner")
+            plan = window_plan() | {"runnerSha256": hashlib.sha256(runner.read_bytes()).hexdigest()}
+            plan_path, approval_path = write_window(root, plan)
+            argv = ["--plan", str(plan_path), "--runner", str(runner), "--journal", str(root / "journal")]
+            with patch.object(window, "private_path", side_effect=lambda path: path), \
+                    patch.object(approval, "private_path", side_effect=lambda path: path), \
+                    patch.object(window, "execute") as execute, patch.object(window.os, "umask"), \
+                    patch("sys.stderr"), patch("sys.stdout"):
+                self.assertEqual(window.main(argv), 0)
+                self.assertEqual(window.main([*argv, "--execute"]), 2)
+                argv += ["--execute", "--approval", str(approval_path)]
+                for now, changes in ((99, {}), (200, {}), (100, {"planSha256": "0" * 64}),
+                                     (100, {"operation": "resume"}), (100, {"opensAt": True})):
+                    with self.subTest(now=now, changes=changes), patch.object(approval.time, "time", return_value=now):
+                        write_window(root, plan, **changes)
+                        self.assertEqual(window.main(argv), 2)
+                execute.assert_not_called()
+                write_window(root, plan)
+                with patch.object(approval.time, "time", return_value=100):
+                    self.assertEqual(window.main(argv), 0)
+                execute.assert_called_once()
+
+    def test_rehearsal_commands_fence_before_rollback_and_check_runtime_evidence(self):
+        for failure in (None, "wrong-writer", "wrong-db", "missing-network-fence", "missing-db-fence",
+                        "different-claim-analysis", "fallback", "wrong-image", "legacy-lifetime"):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                runner = root / "runner"
+                runner.write_bytes(b"private owner adapter")
+                plan = window_plan() | {"runnerSha256": hashlib.sha256(runner.read_bytes()).hexdigest()}
+                plan_path, approval_path = write_window(root, plan)
+                rehearsal = window.Rehearsal(plan, plan_path, runner, approval_path, "rollback")
+                state = SimpleNamespace(phase="predecessor", closed=set(), fenced=False, drained=False)
+                owner_stages = []
+
+                def command(argv, *, input, timeout, **kwargs):
+                    self.assertEqual(timeout, 100)
+                    stdout = b""
+                    if argv[0] == "psql":
+                        self.assertIn("service=fixture", argv)
+                        self.assertIn("system_identifier=12345", argv)
+                        self.assertIn("database_oid=6789", argv)
+                        self.assertTrue(input.startswith(window.WRITER_IDENTITY.encode()))
+                        self.assertIn(b"pg_is_in_recovery()", input)
+                        stdout = b"1\n"
+                        if b"CREATE TRIGGER" in input:
+                            self.assertTrue(state.drained)
+                            self.assertEqual(state.closed, {"gateway", "authorization"})
+                            self.assertIn((window.SQL / "fence-mcp.sql").read_text().encode(), input)
+                            if failure == "wrong-db":
+                                return SimpleNamespace(returncode=3, stdout=b"")
+                            state.fenced = failure != "missing-db-fence"
+                            stdout += b"1\n"
+                        if b"FROM pg_catalog.pg_trigger" in input:
+                            stdout += b"t\n" if state.fenced else b"f\n"
+                    elif argv[0] == "docker":
+                        self.assertIn("{{if .State.Running}}{{.Image}}{{end}}", argv)
+                        image = plan[state.phase][argv[-1]]
+                        if failure == "wrong-image" and "rollback" in owner_stages:
+                            image = plan["candidate"][argv[-1]]
+                        stdout = (image + "\n").encode()
+                    elif argv[0] == runner:
+                        stage = argv[1]
+                        owner_stages.append(stage)
+                        if stage == "install-candidate":
+                            state.phase = "candidate"
+                        elif stage == "drain":
+                            state.drained = True
+                        elif stage == "rollback":
+                            self.assertTrue(state.fenced and state.drained)
+                            self.assertEqual(state.closed, {"gateway", "authorization"})
+                            self.assertEqual(owner_stages[-2], "read-fences")
+                            state.phase = "predecessor"
+                        probes = {key: value for key, value in window.EXPECTATIONS.get(stage, {}).items()
+                                  if key not in {"bootNetworkFence", "liveNetworkFence", "mcpWriterFence",
+                                                 "legacyDelegationMaxSeconds"}}
+                        if stage in ("baseline", "candidate", "predecessor"):
+                            probes["legacyDelegationLifetimesSeconds"] = {
+                                "iam": 58, "gateway": 61 if failure == "legacy-lifetime" else 60,
+                            }
+                        if stage in window.IMAGE_PHASES:
+                            probes["runtimeWriters"] = {"fixture/mcp": {
+                                "systemIdentifier": "54321" if failure == "wrong-writer" else "12345",
+                                "databaseOid": "6789",
+                            }}
+                        if stage in {"read-fences", "predecessor"}:
+                            del probes["interactiveFallbacks"], probes["oldWorkerAndLegacyClaimDenied"]
+                            probes["batchClaimTrials"] = {
+                                "worker": {"analysisId": "test-batch", "outcome": "DENIED"},
+                                "legacy": {"analysisId": "other" if failure == "different-claim-analysis"
+                                           else "test-batch", "outcome": "DENIED"},
+                                "interactiveDispatches": 1 if failure == "fallback" else 0,
+                            }
+                        stdout = json.dumps(probes).encode()
+                    else:
+                        self.assertEqual(argv[2], "tools.analysis_mandate_deploy.firewall")
+                        action, role = argv[3:5]
+                        if action == "close":
+                            self.assertEqual(argv[-4:], ["--plan", str(plan_path), "--approval", str(approval_path)])
+                            if failure != "missing-network-fence" or role != "authorization":
+                                state.closed.add(role)
+                        if role in state.closed:
+                            stdout = b"D104_NETWORK_FENCED\n"
+                    return SimpleNamespace(returncode=0, stdout=stdout)
+
+                with patch.object(window.subprocess, "run", side_effect=command), \
+                        patch.object(window, "private_path", side_effect=lambda path: path), \
+                        patch.object(approval, "private_path", side_effect=lambda path: path), \
+                        patch.object(approval.time, "time", return_value=100), \
+                        tempfile.TemporaryFile(mode="w+", encoding="ascii") as journal:
+                    if failure:
+                        with self.assertRaises(ValueError):
+                            window.run_window(journal, plan, rehearsal)
+                    else:
+                        window.run_window(journal, plan, rehearsal)
+                    journal.seek(0)
+                    records = journal.read()
+                if failure in (None, "wrong-image"):
+                    self.assertIn("rollback STARTED", records)
+                else:
+                    self.assertNotIn("rollback STARTED", records)
+                self.assertEqual(records.endswith("predecessor VERIFIED\n"), failure is None)
 
 
 if __name__ == "__main__":

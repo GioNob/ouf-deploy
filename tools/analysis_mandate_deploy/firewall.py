@@ -8,8 +8,10 @@ import subprocess
 import sys
 import tempfile
 
+from .approval import remaining
 from .pki import private_path
 from .profile import LINKS, acl, load, resolve, table_name
+from .rollback_window import validate
 
 
 def nft(*args, data=None):
@@ -74,9 +76,11 @@ def persist(path, data):
             temp.unlink(missing_ok=True)
 
 
-def fence(operation, name, values, link, path, loader):
+def fence(operation, name, values, link, path, loader, *, guard=None):
     import fcntl
 
+    if operation == "close" and guard is None:
+        raise ValueError("closing the network requires an approved window")
     path = private_path(path)
     private_path(path.parent, directory=True)
     loader = Path(loader)
@@ -94,9 +98,12 @@ def fence(operation, name, values, link, path, loader):
         if operation == "close":
             if previous not in (active, closed):
                 raise ValueError("installed fragment differs from the approved D-104 policy")
+            guard()
             nft("--check", "--file", "-", data=closed)
+            guard()
             if previous != closed:
                 persist(path, closed)
+                guard()
             nft("--file", "-", data=closed)
         if path.read_bytes() != closed:
             raise ValueError("the boot fragment does not contain the D-104 deny fence")
@@ -109,11 +116,32 @@ def main(argv=None):
     parser.add_argument("receiver", choices=LINKS)
     for name in ("profile", "fragment", "boot-ruleset"):
         parser.add_argument(f"--{name}", required=True, type=Path)
+    parser.add_argument("--plan", type=Path)
+    parser.add_argument("--approval", type=Path)
     args = parser.parse_args(argv)
     os.umask(0o077)
     try:
         values, links = resolve(load(args.profile), os.environ)
-        fence(args.operation, args.receiver, values, links[args.receiver], args.fragment, args.boot_ruleset)
+        guard = None
+        if args.operation == "close":
+            if args.plan is None or args.approval is None:
+                raise ValueError("close requires the approved rollback window")
+            plan = load(private_path(args.plan))
+            validate(plan)
+            target = (args.receiver, private_path(args.profile).as_posix(), args.fragment.as_posix(),
+                      args.boot_ruleset.as_posix())
+            if plan["installation"] != values["installationId"] or not any(
+                target == tuple(receiver[key] for key in ("role", "profile", "fragment", "bootRuleset"))
+                for receiver in plan["receivers"]
+            ):
+                raise ValueError("receiver is outside the approved rollback plan")
+
+            def guard():
+                return remaining(args.approval, args.plan, plan, "rollback")
+
+            guard()
+        fence(args.operation, args.receiver, values, links[args.receiver], args.fragment, args.boot_ruleset,
+              guard=guard)
     except (OSError, ValueError, KeyError, subprocess.TimeoutExpired):
         print("D104_NETWORK_FENCE_UNVERIFIED", file=sys.stderr)
         return 2
