@@ -1023,7 +1023,7 @@ class Cutover:
                                      60, "GATE_RELEASE_HELD", pause=INGRESS_PAUSE)
                     need(self.authority() == chain, "RELEASE_HEAD_DRIFT")
                     permit(self.queue.snapshot(deadline=deadline), self.req["queue"], plan["queue"])
-                    signal_once(self.engine, log, cid, profile, generation, deadline)
+                    signal_once(self.engine, log, cid, profile, generation, deadline, before_send=recheck_dns)
             until(lambda: self.ready(cid, profile, generation), 120, "READINESS_HELD")
             if self.next_release and not self.forward and stage["issue"] is None:
                 self.source_probe(self.books)

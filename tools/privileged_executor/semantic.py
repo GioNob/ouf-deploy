@@ -345,13 +345,15 @@ class Engine:
                 **observed["generation"]}
 
 
-def signal_once(engine, journal, cid, profile, generation, deadline=None):
+def signal_once(engine, journal, cid, profile, generation, deadline=None, *, before_send=None):
     # Pin the kernel process before the last observation. Recording intent before
     # sending makes an interrupted system call non-repeatable, even on runner loss.
     fd = os.pidfd_open(generation["pid"])
     try:
         need(engine.process(cid, profile, "GATE_WAITING") == generation, "GATE_GENERATION_DRIFT")
         def send():
+            if before_send is not None:
+                before_send()
             need(deadline is None or time.monotonic() < deadline, "INGRESS_WINDOW_EXPIRED")
             signal.pidfd_send_signal(fd, signal.SIGUSR1)
             return {"sent": 1}

@@ -1,6 +1,6 @@
 """Offline protocol replay and opt-in Linux pidfd exercise (no target service)."""
 import copy
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 import json
 import os
 from pathlib import Path
@@ -802,6 +802,36 @@ class RoundTrip(unittest.TestCase):
         self.round_trip(signed=True, migrations=["V13.sql"], next_mode="signed", backend_dns=True,
                         dns_collision_after_sign=True)
 
+    def test_backend_dns_collision_during_ingress_verification_blocks_signal(self):
+        def exercise(fixture):
+            cutover, _, _ = fixture.make_cutover("101", "forward", fixture.new, False)
+            planned = cutover.execute("review-plan")
+            cutover.req.update(phase="apply", digest=planned["digest"])
+            staged = cutover.execute("review-apply")
+            cutover.req.update(phase="sign", digest=staged["digest"])
+
+            endpoint = copy.deepcopy(fixture.containers[fixture.new]["NetworkSettings"]["Networks"]["fixture"])
+            endpoint.update(Aliases=[fixture.cfg["gateway"]["values"][SEMANTIC_BINDING]], IPAddress="192.0.2.5")
+            peer = dict(Id="7"*64, Name="/peer", State={"Running": True},
+                        NetworkSettings={"Networks": {"fixture": endpoint}})
+
+            @contextmanager
+            def verified_with_new_owner(sup, profile, cid, seq):
+                with patch.dict(fixture.containers, {peer["Id"]: peer}):
+                    yield time.monotonic() + 10
+
+            with patch.object(pipeline, "verified", side_effect=verified_with_new_owner), \
+                 patch.object(pipeline, "signal_once", semantic.signal_once), \
+                 patch.object(semantic, "os"), patch.object(semantic, "signal") as sender:
+                with self.assertRaisesRegex(mandate.Held, "SEMANTIC_DNS_COLLISION"):
+                    cutover.execute("review-sign")
+                sender.pidfd_send_signal.assert_not_called()
+            self.assertIn(("start", 28), fixture.counts)
+            self.assertTrue((cutover.path / "failure-stop.receipt").is_file())
+            self.assertEqual(fixture.process_kinds[fixture.new], "GATE_WAITING")
+
+        self.round_trip(signed=True, backend_dns=True, exercise=exercise)
+
     def test_r3_window_expiring_between_effects_blocks_detach_and_create(self):
         def exercise(fixture):
             cutover, _, _ = fixture.make_cutover("101", "forward", fixture.new, False)
@@ -921,8 +951,9 @@ class RoundTrip(unittest.TestCase):
                 store.save(root/"status", {"state":"WAITING"}, replace=True)
                 return {"lastObservation":plan["observation"]}
             patches.enter_context(patch.object(pipeline, "stop", side_effect=stop_book))
-            def signal_gate(engine, log, cid, profile, generation, deadline):
+            def signal_gate(engine, log, cid, profile, generation, deadline, *, before_send):
                 self.assertFalse(head.waiting)
+                before_send()
                 process_kinds[cid] = "APPLICATION_RUNNING"
                 counts.append(("signal",cid))
             patches.enter_context(patch.object(pipeline, "signal_once", side_effect=signal_gate))
@@ -1229,7 +1260,8 @@ class RoundTrip(unittest.TestCase):
                             return call(op, version, approved)
                         c.books.call.side_effect = halt
                     else:
-                        def halt(engine, journal, container, profile, generation, deadline):
+                        def halt(engine, journal, container, profile, generation, deadline, *, before_send):
+                            before_send()
                             store.save(journal.path / "signal.claim", generation)
                             process_kinds[container] = "APPLICATION_RUNNING"
                             counts.append(("signal", container))
