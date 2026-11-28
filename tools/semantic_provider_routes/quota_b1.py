@@ -164,7 +164,13 @@ def execute(pins, *, docker=None):
         R.require(rootfs['rule'] == 'D-042' and rootfs['aSuccessors'] == preparation['files']['successors'],
                   'QUOTA_B1_ROOTFS_DRIFT')
         retained_rootfs = accepted['roles']['adapter']['rootfs']
-        R.require(all(rootfs['roles']['adapter'][key] == value for key, value in retained_rootfs.items()),
+        adapter_rootfs = rootfs['roles']['adapter']
+        # D-042 writes a fresh comparison for both roles, including the retained adapter.
+        comparison = bound(adapter_rootfs['comparison'])
+        R.require(all(adapter_rootfs[key] == retained_rootfs[key]
+                      for key in ('offlineImageReceipt', 'offlineDockerReceipt', 'effectiveSeal'))
+                  and comparison['rule'] == 'D-042' and comparison['role'] == 'adapter'
+                  and all(comparison[key] == adapter_rootfs[key] for key in ('containerId', 'imageId', 'effectiveSeal')),
                   'QUOTA_B1_ADAPTER_ROOTFS_DRIFT')
         roles, artifacts = {}, {}
         for role, cid in (('adapter', cids['adapter']), ('southbound', successor)):

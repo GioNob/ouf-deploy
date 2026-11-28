@@ -94,6 +94,33 @@ def staged_plan(digest):
     return plan
 
 
+def start_window(authorization, authorization_root):
+    """Find the staged window for the signed D-107 forward or immediate return."""
+    try:
+        (Q.ROOT / 'migration.json').lstat()
+    except FileNotFoundError:
+        return None
+    plan = staged_plan(None)
+    predecessor = plan['predecessor']
+    version = predecessor['r3']['version']
+    predecessor_sha = predecessor['r3']['authorization']['sha256']
+    prior = predecessor['cids']
+    sequence = authorization['sequence']
+    selected = {role: row['containerId'] for role, row in authorization['roles'].items()}
+    if selected['adapter'] != prior['adapter']:
+        return None
+    if sequence == version + 1 and selected != prior and authorization['supersedes'] == predecessor_sha:
+        return plan['window']
+    if sequence == version + 2 and selected == prior:
+        intervening = R.decode(C.read(Path(authorization_root) / f'{sequence - 1}.json',
+                                      authorization['supersedes']))
+        if (intervening['supersedes'] == predecessor_sha
+                and intervening['roles']['adapter']['containerId'] == prior['adapter']
+                and intervening['roles']['southbound']['containerId'] != prior['southbound']):
+            return plan['window']
+    return None
+
+
 def project(pins):
     plan = staged_plan(pins.migration_sha256)
     original = C.read(Q.ROOT / 'predecessor-apisix.yaml', plan['predecessorRoutes']['sha256'], limit=R.MAX_BYTES)
@@ -172,7 +199,8 @@ def prepare(pins, *, docker=None):
         candidate, predecessor = route_delta(original, reader, STATE_TARGET)
         initial = Q.encoded(Q.profile(pins.profile, pins.profile_sha256))
         R.require(Q.quota_bytes(initial) == {'count': 200, 'timeWindowSeconds': 60}, 'QUOTA_INITIAL_PROFILE_MISMATCH')
-        plan = {'schema': SCHEMA, 'predecessorRoutes': P.binding(P.SOURCE, R.sha(original)),
+        plan = {'schema': SCHEMA, 'window': P.binding(pins.window, pins.window_sha256),
+                'predecessorRoutes': P.binding(P.SOURCE, R.sha(original)),
                 'candidateRoutes': P.binding(CANDIDATE_ROUTES, R.sha(candidate)), 'routes': predecessor,
                 'readerSha256': R.sha(reader), 'gatewayArtifactSha256': artifact_sha, 'initial': Q.describe(initial),
                 'profileSha256': pins.profile_sha256, 'stateDirectory': STATE_TARGET,
