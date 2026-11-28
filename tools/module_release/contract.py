@@ -551,7 +551,7 @@ def structured_secret(value):
             return any(structured_secret(arg) for arg in value[1:]
                        if isinstance(arg, str) and not re.fullmatch(r"-p[0-9]+|--password", arg))
         return any(isinstance(arg, str) and arg.startswith("--") and private_field(arg[2:])
-                   and isinstance(operand, str) and operand and not operand.startswith("-")
+                   and isinstance(operand, str) and operand
                    for arg, operand in zip(value, value[1:])) or any(structured_secret(arg) for arg in value)
     if not isinstance(value, str):
         return False
@@ -582,7 +582,7 @@ def structured_secret(value):
     for option in _long_option.finditer(raw):
         if private_field(option[1]):
             operand = re.match(r"""['"]?\s+(\S+)""", raw[option.end():])
-            if operand and operand[1] not in ("''", '""') and not operand[1].startswith("-"):
+            if operand and operand[1] not in ("''", '""'):
                 return True
     return (bool(re.search(r"://[^/\s?#]*:[^/\s?#]*@|\boracle:thin:[^/@\s]+/[^@\s]+@", raw, re.I))
             or bool(re.fullmatch(r"-p[^\s=]+", raw)))

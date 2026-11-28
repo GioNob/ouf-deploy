@@ -55,7 +55,7 @@ def run(profile, stamp, runtime=None, *, recover=False):
         require(digest(plan) == stamp and plan["profileSha256"] == profile_binding(profile, plan), "RETURN_PLAN_CHANGED")
         rt = runtime or Docker(profile)
         old = load_predecessor(profile, rt, root)
-        require(snapshot(old) == plan["oldFrameSha256"] and old["Id"] == plan["oldCid"], "RETURN_BASELINE_CHANGED")
+        require(snapshot(old, recorded=True) == plan["oldFrameSha256"] and old["Id"] == plan["oldCid"], "RETURN_BASELINE_CHANGED")
         if interrupted:
             verify_stop_claim(rt, old, plan, root)
             if resuming:
@@ -81,12 +81,12 @@ def run(profile, stamp, runtime=None, *, recover=False):
             require(read("return-intent.json") == claim, "RETURN_INTENT_CHANGED")
             new = rt.inspect(cid) if cid else None
             if new and new["State"]["Running"] and not interrupted:
-                require(snapshot(new) == receipt["successorFrameSha256"], "IMMEDIATE_SUCCESSOR_CHANGED")
+                require(snapshot(new, recorded=True) == receipt["successorFrameSha256"], "IMMEDIATE_SUCCESSOR_CHANGED")
         else:
             if not interrupted:
                 retained(profile, rt, old)
                 new = rt.inspect(profile["container"])
-                require(new["Id"] == cid and snapshot(new) == receipt["successorFrameSha256"],
+                require(new["Id"] == cid and snapshot(new, recorded=True) == receipt["successorFrameSha256"],
                         "IMMEDIATE_SUCCESSOR_CHANGED")
                 unlock = False
                 record(lock, "owner.json", {"planSha256": stamp})

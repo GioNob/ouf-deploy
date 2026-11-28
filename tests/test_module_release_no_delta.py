@@ -1010,6 +1010,49 @@ class NoDeltaParity(unittest.TestCase):
         with patch.dict(labels, client="client --password operand"):
             self.assertEqual(operation.plan(case.p, case.rt)["reason"], "FINGERPRINT_KEY_UNAVAILABLE")
 
+    def test_DEP_58QN2_password_with_leading_dash_binds_request_with_hmac(self):
+        from tools.module_release.fingerprints import mac
+
+        case = fixture.ReleaseTest()
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        p, rt = case.p, case.rt
+        key = Path(p["fingerprintKeyFile"]).read_bytes()
+        labels = rt.docs[fixture.OLD]["Config"]["Labels"]
+        for command in ("wget --password -1234", '["wget","--password","-1234"]'):
+            with self.subTest(command=command), patch.dict(labels, client=command):
+                request = frame.request(rt.inspect(fixture.OLD), p["ci"]["imageId"], frame.provenance_labels(p))
+                result = operation.plan(p, rt)
+                self.assertEqual(result["status"], "PLANNED", result)
+                plan = result["plan"]
+                self.assertNotEqual(plan["requestSha256"], operation.digest(request))
+                expected = mac(key, [p["module"], plan["fingerprintRun"]], "request", request)
+                self.assertEqual(plan["requestSha256"], expected)
+                with patch.dict(p, fingerprintKeyFile=None):
+                    self.assertEqual(operation.plan(p, rt)["reason"], "FINGERPRINT_KEY_UNAVAILABLE")
+
+    def test_DEP_58QN2_return_verifies_frames_from_historical_ready(self):
+        case = mcp.Release()
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        p, rt = case.p, case.rt
+        rt.docs[fixture.OLD]["Config"]["Env"].append("PGPASSWORD=fixture")
+        historical = {k: v for k, v in p.items() if k != "fingerprintKeyFile"}
+        reference = self.reference[0]
+        stamp = reference.plan(historical, rt)["planSha256"]
+        receipt = reference.apply(historical, stamp, rt)
+        self.assertEqual(receipt["status"], "READY", receipt)
+        successor = rt.docs[receipt["successorCid"]]
+        events = list(rt.events)
+        with patch.dict(rt.docs[fixture.OLD]["Config"], Env=["PGPASSWORD=changed"]):
+            self.assertEqual(return_operation.run(p, stamp, rt)["reason"], "RETURN_BASELINE_CHANGED")
+        with patch.dict(successor, RestartCount=successor["RestartCount"] + 1):
+            self.assertEqual(return_operation.run(p, stamp, rt)["reason"], "IMMEDIATE_SUCCESSOR_CHANGED")
+        self.assertEqual(rt.events, events)
+        result = return_operation.run(p, stamp, rt)
+        self.assertEqual(result["status"], "ROLLED_BACK", result)
+        self.assertEqual(result["restoredCid"], fixture.OLD)
+
     def test_DEP_58QL_clean_plan_bytes(self):
         import test_module_release_java as java
         with ExitStack() as stack:
