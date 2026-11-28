@@ -655,6 +655,27 @@ class Protocol(unittest.TestCase):
                 semantic.signal_once(engine, log, "cid", {}, gen)
             send.assert_called_once()
 
+    def test_r3_window_expiring_during_dns_recheck_blocks_signal(self):
+        now = R3_WINDOW["opensAt"]
+
+        def guard():
+            mandate.need(now < R3_WINDOW["closesAt"], "R3_WINDOW_CLOSED")
+
+        def recheck_dns():
+            nonlocal now
+            now = R3_WINDOW["closesAt"]
+
+        with tempfile.TemporaryDirectory() as d, patch.object(store, "sync_dir"), \
+                patch.object(semantic, "os"), patch.object(semantic, "signal") as sender:
+            journal = store.Journal(Path(d), guard=guard)
+            generation = {"pid": 1100}
+            engine = Mock()
+            engine.process.return_value = generation
+            with self.assertRaisesRegex(mandate.Held, "R3_WINDOW_CLOSED"):
+                semantic.signal_once(engine, journal, "cid", {}, generation, before_send=recheck_dns)
+            sender.pidfd_send_signal.assert_not_called()
+            self.assertFalse((journal.path / "signal.receipt").exists())
+
     def test_return_replay_restores_retained_cid(self):
         with tempfile.TemporaryDirectory() as d, patch.object(store, "sync_dir"), \
              patch.object(store, "trusted", side_effect=lambda p, **_: Path(p)):
@@ -697,6 +718,7 @@ class Protocol(unittest.TestCase):
         c.authority = Mock(return_value="chain")
         c.engine, c.books, c.log = Mock(), Mock(), Mock()
         c.log.path = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        c.window_guard = None
         c.next_release = False
         c.engine.process.return_value = {}
         c.observe, c.closed, c.apply_book = Mock(return_value={}), Mock(), Mock()
@@ -858,6 +880,46 @@ class RoundTrip(unittest.TestCase):
             fixture.engine.create.assert_not_called()
 
         self.round_trip(signed=False, backend_dns=True, exercise=exercise)
+
+    def test_r3_window_expiring_after_start_allows_failure_stop(self):
+        def exercise(fixture):
+            cutover, stored, _ = fixture.make_cutover("101", "forward", fixture.new, False)
+            planned = cutover.execute("review-plan")
+            cutover.req.update(phase="apply", digest=planned["digest"])
+            staged = cutover.execute("review-apply")
+            cutover.req.update(phase="sign", digest=staged["digest"])
+
+            def readiness_failure(*args):
+                self.assertFalse(fixture.head.waiting)
+                cutover.books = runbooks.Books(fixture.cfg, cutover.path, guard=cutover.window_guard)
+                fixture.clock.time.return_value = R3_WINDOW["closesAt"]
+                raise mandate.Held("READINESS_HELD")
+
+            def run_stop(command, **kwargs):
+                observation = stored["start"]["observation"]
+                plan = {"status": "PLAN_READY", "lastObservation": observation,
+                        "observation": observation, "planSha256": "e"*64}
+                self.assertEqual(kwargs["env"]["AZIONE"], "stop")
+                if command[2:] == ["apply", plan["planSha256"]]:
+                    fixture.stop(None, 28, plan, None)
+                    plan["status"] = runbooks.SUCCESS["stop"]
+                else:
+                    self.assertEqual(command[2:], ["plan"])
+                return subprocess.CompletedProcess(command, 0, json.dumps(plan).encode())
+
+            with patch.object(cutover.ready, "side_effect", readiness_failure), \
+                    patch.object(pipeline, "until", side_effect=lambda fn, *args, **kwargs: fn()), \
+                    patch.object(pipeline, "stop", runbooks.stop), \
+                    patch.object(runbooks.Books, "binding", return_value=Path("fixture-stop")), \
+                    patch.object(runbooks.Books, "wait_renewal"), \
+                    patch.object(runbooks.subprocess, "run", side_effect=run_stop) as launch:
+                with self.assertRaisesRegex(mandate.Held, "^READINESS_HELD$"):
+                    cutover.execute("review-sign")
+            self.assertEqual(launch.call_count, 2)
+            self.assertTrue(fixture.head.waiting)
+            self.assertTrue((cutover.path / "failure-stop.receipt").is_file())
+
+        self.round_trip(signed=True, backend_dns=True, exercise=exercise)
 
     def test_backend_dns_resume_interrupted_return(self):
         self.round_trip(signed=True, migrations=["V13.sql"], next_mode="return-reconnect", backend_dns=True)

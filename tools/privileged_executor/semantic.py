@@ -354,6 +354,8 @@ def signal_once(engine, journal, cid, profile, generation, deadline=None, *, bef
         def send():
             if before_send is not None:
                 before_send()
+            if journal.guard is not None:
+                journal.guard()
             need(deadline is None or time.monotonic() < deadline, "INGRESS_WINDOW_EXPIRED")
             signal.pidfd_send_signal(fd, signal.SIGUSR1)
             return {"sent": 1}

@@ -1039,8 +1039,12 @@ class Cutover:
             need(cleanup["observation"]["authorization"] == start["observation"]["authorization"]
                  and cleanup["observation"]["configurationSha256"] == start["observation"]["configurationSha256"],
                  "FAILURE_STOP_SCOPE_DRIFT")
-            self.log.effect("failure-stop", cleanup, lambda: stop(self.books, seq, cleanup,
-                            lambda i, p: save(self.path / f"failure-stop-retry-{i}", p)))
+            # The scoped compensating stop must be able to close ingress after expiry.
+            cleanup_log, cleanup_books = self.log, self.books
+            if self.window_guard is not None:
+                cleanup_log, cleanup_books = Journal(self.path), Books(self.cfg, self.path)
+            cleanup_log.effect("failure-stop", cleanup, lambda: stop(
+                cleanup_books, seq, cleanup, lambda i, p: save(self.path / f"failure-stop-retry-{i}", p)))
             self.closed(sup)
             raise
         return {"ingress": "VERIFIED", "readiness": "UP", "probe": "C_PROBE_PASSED", "worker": "on" if self.forward or self.next_release else "off",
