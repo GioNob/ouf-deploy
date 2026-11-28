@@ -29,6 +29,8 @@ def generation(engine, container):
 
 
 DNS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", re.ASCII | re.I)
+IPV4_COMPONENT = r"(?:[0-9]+|0[xX][0-9a-fA-F]+)"
+IPV4_SPELLING = re.compile(rf"{IPV4_COMPONENT}(?:\.{IPV4_COMPONENT}){{0,3}}")
 SEMANTIC_BINDING = "services.bindings.ouf-semantic-registry"
 
 
@@ -45,8 +47,11 @@ def literal_ip(value):
                 value = value[1:-1]
             ipaddress.IPv6Address(value)
         else:
-            # Preserve libc's IPv4 spellings (e.g. 127.1) and the optional final dot.
-            socket.inet_aton(value.removesuffix("."))
+            # Check the entire spelling before letting libc validate legacy IPv4 values.
+            value = value.removesuffix(".")
+            if not IPV4_SPELLING.fullmatch(value):
+                return False
+            socket.inet_aton(value)
     except (OSError, ValueError):
         return False
     return True

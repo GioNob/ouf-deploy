@@ -1015,6 +1015,7 @@ class Phases(unittest.TestCase):
             ),
             "GATEWAY_UPSTREAM_INVALID_NAME": (
                 "bad/name", "bad_name", "bad..name", "", "bad\x00name", "2001:db8::invalid", "a" * 64,
+                "127.1 garbage",
                 "ouf-semantic-fixture-" + "a0123456" * 8, ".".join(["a" * 63] * 3 + ["b" * 62]),
             ),
         }
