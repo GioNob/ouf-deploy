@@ -11,8 +11,8 @@ from urllib.parse import quote
 
 from gated_creation_plan import ENTRY
 from gated_process_observation import GatedProcessObservation
-from gateway_admin import shared_endpoints
-from semantic_dns_policy import profile_binding
+from gateway_admin import connect, shared_endpoints
+from semantic_dns_policy import MAX_ENDPOINT_ALIASES, profile_binding
 from semantic_identity_v25 import semantic_configuration
 from mandate import Held, canonical, hex64, need
 from module_release.docker import Docker
@@ -51,6 +51,34 @@ def backend_endpoint(old, profile):
     return name, ep
 
 
+def check_compatibility(cfg, old, dns):
+    # A generated CID can still be an upstream host. Inspect APISIX before
+    # omitting it, including when Docker omits DNSNames in the 1.44 frame.
+    alias, aliases = dns
+    omitted = {old["Id"][:12], old["Id"]} - {a.lower() for a in [alias, *aliases]}
+    if not omitted:
+        return
+
+    def uses_omitted_host(body):
+        if isinstance(body, list):
+            return any(uses_omitted_host(item) for item in body)
+        if not isinstance(body, dict):
+            return False
+        nodes = body.get("nodes")
+        if isinstance(nodes, dict):
+            hosts = (address.partition(":")[0] for address in nodes)
+        elif isinstance(nodes, list):
+            hosts = (node.get("host", "") for node in nodes if isinstance(node, dict))
+        else:
+            hosts = ()
+        return (any(isinstance(host, str) and host.removesuffix(".").lower() in omitted for host in hosts)
+                or any(uses_omitted_host(value) for value in body.values()))
+
+    with connect(cfg["gateway"]) as (admin, _):
+        for kind in ("routes", "services", "upstreams", "plugin_configs", "global_rules"):
+            need(not uses_omitted_host(admin.list_resources(kind)), "SEMANTIC_DNS_COMPATIBILITY_INCOMPLETE")
+
+
 def prepare(old, profile, successor_image=None, image_config=None, *, worker_enabled=False, dns=None):
     cfg, host = copy.deepcopy(old["Config"]), copy.deepcopy(old["HostConfig"])
     need(old["Image"] == profile["image"] and semantic_configuration(old) == profile["configurationSha256"]
@@ -86,7 +114,13 @@ def prepare(old, profile, successor_image=None, image_config=None, *, worker_ena
     if dns is not None:
         alias, aliases = dns
         name, ep = backend_endpoint(old, profile)
-        endpoints[name].update(NetworkID=ep["NetworkID"], Aliases=[*aliases, alias])
+        requested = [*aliases, alias]
+        retained = {a.lower() for a in requested} | {profile["containerName"].lower(), cfg["Hostname"].lower()}
+        generated = {old["Id"], old["Id"][:12]}
+        observed = {a.lower() for a in [*(ep.get("Aliases") or []), *(ep.get("DNSNames") or [])]}
+        need(observed <= retained | generated, "SEMANTIC_DNS_COMPATIBILITY_INCOMPLETE")
+        need(len(requested) <= MAX_ENDPOINT_ALIASES, "SEMANTIC_DNS_ALIASES_REQUIRED")
+        endpoints[name].update(NetworkID=ep["NetworkID"], Aliases=requested)
         expected["NetworkSettings"]["Networks"][name].update(
             projected_aliases(ep, endpoints[name], old["Id"], old["Id"], profile["containerName"], cfg["Hostname"]))
     declared = {m["Target"]: (m["Type"], m.get("Source")) for m in host.get("Mounts") or []}
@@ -201,14 +235,17 @@ class UnixHTTP(http.client.HTTPConnection):
 
 
 class Engine:
-    def __init__(self, path):
-        self.path = path
+    def __init__(self, path, *, guard=None):
+        self.path, self.guard = path, guard
 
     def call(self, method, resource, body=None, *, absent=False):
         conn = UnixHTTP("localhost", timeout=45)
         conn.host_path = self.path
         try:
-            conn.request(method, "/v1.44/" + resource, None if body is None else canonical(body),
+            payload = None if body is None else canonical(body)
+            if method != "GET" and self.guard is not None:
+                self.guard()
+            conn.request(method, "/v1.44/" + resource, payload,
                          {"Content-Type": "application/json"})
             response = conn.getresponse()
             raw = response.read(2**20+1)

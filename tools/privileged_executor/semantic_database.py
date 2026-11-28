@@ -149,7 +149,7 @@ def proposal(database, rows, scripts):
             "applied": count, "rows": rows, "inventory": digest({n: hashlib.sha256(s).hexdigest() for n, s in scripts.items()})}
 
 
-def apply(root, run, database, plan, rows, scripts, guard):
+def apply(root, run, database, plan, rows, scripts, guard, *, effect_guard=None):
     current = proposal(database, rows, scripts)
     need({**current, "applied": plan["applied"]} == plan and current["applied"] >= plan["applied"],
          "SEMANTIC_MIGRATION_PLAN_DRIFT")
@@ -182,6 +182,8 @@ def apply(root, run, database, plan, rows, scripts, guard):
         need(not attempt.exists(), "MIGRATION_ATTEMPT_REQUIRES_FRESH_REVIEW")
         save(attempt, {"claim": digest(effect), "plan": digest(plan), "run": run})
         try:
+            if effect_guard is not None:
+                effect_guard()
             database.apply_one(before, row, scripts[row["script"]])
             now = database.history()
             need(now == {"databaseOid": plan["databaseOid"], "history": plan["marker"] + rows[:index+1]},

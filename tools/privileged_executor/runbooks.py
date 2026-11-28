@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import stat
 import subprocess
 import time
@@ -66,9 +67,10 @@ def issued_inputs_sha256(path):
 
 
 class Books:
-    def __init__(self, cfg, home):
+    def __init__(self, cfg, home, *, guard=None):
         self.cfg, self.home = cfg, home
         self.probe_source = None
+        self.guard = guard
 
     def binding(self, op, version):
         need(op in SUCCESS and type(version) is int and version >= 27, "UNKNOWN_OPERATION")
@@ -80,6 +82,31 @@ class Books:
              and re.findall(rb"^C=([0-9a-f]{40})$", path.read_bytes(), re.M) == [pin.encode()],
              "RUNBOOK_COMMIT_DRIFT")
         return path
+
+    def invoke(self, path, argv, env, approved):
+        command = ["/bin/bash", str(path), *argv]
+        options = {"cwd": self.home, "env": env, "stdin": subprocess.DEVNULL,
+                   "stdout": subprocess.PIPE, "stderr": subprocess.DEVNULL}
+        if not approved or self.guard is None:
+            return subprocess.run(command, **options, timeout=1200)
+        started = time.monotonic()
+        remaining = self.guard()
+        deadline = started + min(remaining, 1200)
+        # The reviewed shell may perform multiple effects. Stop its process
+        # group at the window boundary and retain the one-shot claim.
+        need(time.monotonic() < deadline, "R3_WINDOW_CLOSED")
+        with subprocess.Popen(command, **options, start_new_session=True) as process:
+            try:
+                out, _ = process.communicate(timeout=max(0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                if remaining <= 1200:
+                    raise Held("RUNBOOK_WINDOW_OUTCOME_UNPROVEN") from None
+                raise
+        return subprocess.CompletedProcess(command, process.returncode, out)
 
     def call(self, op, version, approved=None):
         path = self.binding(op, version)
@@ -96,9 +123,7 @@ class Books:
             env["C_PROBE_STATE"] = str(self.home / f".ouf-c-probe-v{version}-state")
         need(approved is None or hex64(approved), "RUNBOOK_DIGEST")
         argv = ["apply", approved] if approved else ["plan"]
-        result = subprocess.run(["/bin/bash", str(path), *argv], cwd=self.home, env=env,
-                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                stderr=subprocess.DEVNULL, timeout=1200)
+        result = self.invoke(path, argv, env, approved)
         # Legacy wrappers write delivery diagnostics before their final canonical JSON line.
         try:
             row = json.loads(result.stdout.splitlines()[-1])

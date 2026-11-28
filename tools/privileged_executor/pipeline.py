@@ -7,11 +7,12 @@ import time
 from urllib.parse import quote
 
 from ingress import verified
-from mandate import Held, digest, hex64, intent, need
+from mandate import Held, check_r3_window, digest, hex64, intent, need, r3_window
 from queue_inventory import Queue, permit, review_rows
 from runbooks import Books, SUCCESS, stop
-from semantic import (Engine, allocated_profile, backend_endpoint, configuration, dns_owners, installation_dns,
-                      never_started, original_networking, prepare, profile_template, signal_once)
+from semantic import (Engine, allocated_profile, backend_endpoint, check_compatibility, configuration,
+                      dns_owners, installation_dns, never_started, original_networking, prepare,
+                      profile_template, signal_once)
 from semantic_identity_v25 import semantic_observe, semantic_profile
 import store
 import semantic_database as database
@@ -42,13 +43,24 @@ class Cutover:
         self.cfg, self.root, self.req = cfg, root, req
         self.source_get = source_get
         self.path = root / req["run"]
-        self.log = Journal(self.path)
-        self.books = Books(cfg, self.path)
+        self.window = None
+        self.window_guard = self.check_window if "semanticBackendAliases" in cfg and "direction" in req else None
+        self.log = Journal(self.path, guard=self.window_guard)
+        self.books = Books(cfg, self.path, guard=self.window_guard)
         self.queue = Queue(cfg["queue"], cfg["socket"])
-        self.engine = Engine(cfg["socket"])
+        self.engine = Engine(cfg["socket"], guard=self.window_guard)
         self.forward = req.get("direction") == "forward"
         self.next_release = req.get("release") == "next"
         self.name = cfg["originalProfile"]["containerName"]
+
+    def check_window(self):
+        need(self.window is not None, "R3_WINDOW_UNPROVEN")
+        return check_r3_window(self.window)
+
+    def with_window(self, plan):
+        if self.window_guard is None:
+            return plan
+        return {**plan, "r3Window": self.window}
 
     @property
     def source_head(self):
@@ -121,8 +133,9 @@ class Cutover:
     def create_successor(self, plan, journal):
         if "semanticDns" in plan:
             self.retained(plan)
-            proof = dns_owners(self.cfg, plan["original"], installation_dns(self.cfg),
-                               scope=plan["semanticDns"]["scope"])
+            binding = installation_dns(self.cfg)
+            check_compatibility(self.cfg, plan["template"], binding)
+            proof = dns_owners(self.cfg, plan["original"], binding, scope=plan["semanticDns"]["scope"])
             save(self.path / "semantic-dns-before-create", {"parent": digest(plan), **proof})
         return journal.effect("create", {"request": digest(plan["request"]), "parent": digest(plan)},
                               lambda: self.engine.create(self.name, plan["request"], plan["target"]["image"]))
@@ -258,10 +271,10 @@ class Cutover:
     def stage_before_create(self, plan, sup):
         origin = self.root / plan["beforeCreate"]
         first = read(origin / "plan")
-        need(self.before_create(plan["head"], origin) == plan, "PRE_CREATE_PLAN_DRIFT")
+        need(self.with_window(self.before_create(plan["head"], origin)) == plan, "PRE_CREATE_PLAN_DRIFT")
         cid = first["old"]
         claim = {"parent": digest(first), "cid": cid}
-        journal = Journal(origin)
+        journal = Journal(origin, guard=self.window_guard)
         if not (origin / "detach.claim").exists():
             save(origin / "detach.claim", claim)
         if not plan["parked"]:
@@ -503,7 +516,7 @@ class Cutover:
                    and v.get("IPAMConfig") == endpoints[k].get("IPAMConfig") for k, v in networks.items())
 
     def restore_stage(self, plan, sup):
-        need(self.restore_plan(plan["head"]) == plan, "RETURN_RECOVERY_DRIFT")
+        need(self.with_window(self.restore_plan(plan["head"])) == plan, "RETURN_RECOVERY_DRIFT")
         source, cid = plan["source"], plan["old"]
         candidate = plan["candidate"]
         self.publish(plan, replace=True)
@@ -653,6 +666,7 @@ class Cutover:
             frame = {"old": old["Id"], "request": request, "networks": nets, "original": profile,
                      "probePreflight": probe_preflight, "template": profile_template(old), "target": target, "source": old["Id"], "previous": profile}
             if binding is not None:
+                check_compatibility(self.cfg, old, binding)
                 _, endpoint = backend_endpoint(old, profile)
                 names = [self.name, *(endpoint.get("Aliases") or []), *(endpoint.get("DNSNames") or [])]
                 stable = binding[0].lower() in {name.lower() for name in names}
@@ -779,7 +793,7 @@ class Cutover:
 
     def prepare_stage(self, plan):
         if "committedFrom" in plan:
-            need(self.committed_plan() == plan, "SIGNED_PLAN_DRIFT")
+            need(self.with_window(self.committed_plan()) == plan, "SIGNED_PLAN_DRIFT")
             stage = read(self.root / plan["committedFrom"] / "stage")
             return {**stage, "parent": digest(plan), "issue": None}
         version = plan["head"]
@@ -790,7 +804,7 @@ class Cutover:
             need(self.pointer("forward") == plan["forwardOwner"], "TRANSACTION_SUPERSEDED")
         if "resume" in plan:
             current = self.resume_gated(version)
-            need(current == plan, "GATED_PLAN_DRIFT")
+            need(self.with_window(current) == plan, "GATED_PLAN_DRIFT")
             staged = plan["resume"]
             save(self.root / (direction + "-stage"), {"run": self.req["run"]}, replace=True)
             return self.issuance_stage(plan, staged["cid"], staged["target"], self.supervisor(version))
@@ -800,7 +814,7 @@ class Cutover:
         if "beforeCreate" in plan:
             return self.stage_before_create(plan, sup)
         if "createdFrom" in plan:
-            need(self.created_plan(version) == plan, "CREATED_PLAN_DRIFT")
+            need(self.with_window(self.created_plan(version)) == plan, "CREATED_PLAN_DRIFT")
             cid = plan["source"]
             if self.forward:
                 self.log.effect("reuse", {"cid": cid, "origin": plan["createdFrom"], "plan": digest(plan)},
@@ -816,8 +830,11 @@ class Cutover:
         if self.forward:
             need(not (self.root / "return").exists(), "TRANSACTION_SUPERSEDED")
             image = plan.get("successorImage")
-            request, target = self.prepare_image(self.engine.inspect(plan["old"]), plan["original"], image)
+            old = self.engine.inspect(plan["old"])
+            request, target = self.prepare_image(old, plan["original"], image)
             need(request == plan["request"] and target == plan["target"], "SUCCESSOR_PLAN_DRIFT")
+            if "semanticDns" in plan:
+                check_compatibility(self.cfg, old, installation_dns(self.cfg))
             if image is None:
                 self.image_binding(request, target)
         name = (self.retained_name if self.forward else self.cfg["failedName"])
@@ -851,12 +868,13 @@ class Cutover:
             try:
                 self.log.effect("stop", plan["stop"], lambda: stop(self.books, version, plan["stop"], record))
             except Held as error:
-                if str(error) in ("STOP_RETRY_LIMIT", "STOP_REQUIRES_NEW_REVIEW", "RENEWAL_TIMEOUT"):
+                if str(error) in ("STOP_RETRY_LIMIT", "STOP_REQUIRES_NEW_REVIEW", "RENEWAL_TIMEOUT",
+                                  "R3_WINDOW_CLOSED", "R3_WINDOW_DRIFT", "R3_WINDOW_UNPROVEN"):
                     save(self.path / "stop-no-effect", {"plan": digest(plan), "reason": str(error)})
                 raise
         self.closed(sup)
         if plan["reconcileUpgrade"]:
-            book = Books(self.cfg, self.issuing_run(self.owner("forward-stage")))
+            book = Books(self.cfg, self.issuing_run(self.owner("forward-stage")), guard=self.window_guard)
             upgrade = plan["reconcileUpgrade"]
             self.log.effect("reconcile-upgrade", upgrade,
                             lambda: book.call("upgrade", version, upgrade["planSha256"]))
@@ -911,10 +929,11 @@ class Cutover:
 
     def finish(self, plan, stage):
         if "committedFrom" in plan:
-            need(self.committed_plan() == plan, "SIGNED_PLAN_DRIFT")
+            need(self.with_window(self.committed_plan()) == plan, "SIGNED_PLAN_DRIFT")
             original = self.root / plan["committedFrom"]
             frozen = read(original / "stage")
-            return self.finish_issued(plan, frozen, Journal(original), Books(self.cfg, original), recovering=True)
+            return self.finish_issued(plan, frozen, Journal(original, guard=self.window_guard),
+                                      Books(self.cfg, original, guard=self.window_guard), recovering=True)
         version, seq, cid = plan["head"], plan["sequence"], stage["cid"]
         profile, generation = stage["profile"], stage["generation"]
         need(self.owner(self.req["direction"] + "-stage") == self.req["run"] and
@@ -940,7 +959,12 @@ class Cutover:
         profile, generation = stage["profile"], stage["generation"]
         parent = digest(stage)
 
-        def applied(op, books, check):
+        def recheck_dns():
+            if "semanticDns" in plan:
+                need(self.dns_after_start(plan, cid, profile).get("semanticDns") == stage.get("semanticDns"),
+                     "SEMANTIC_DNS_CENSUS_DRIFT")
+
+        def applied(op, books, check, before_apply=None):
             claim = log.path / (op + ".claim")
             if claim.exists():
                 saved = read(claim)
@@ -950,6 +974,8 @@ class Cutover:
                 return saved["plan"]
             proposal = books.call(op, seq)
             check(proposal)
+            if before_apply is not None:
+                before_apply()
             log.effect(op, {"parent": parent, "plan": proposal},
                        lambda: books.call(op, seq, proposal["planSha256"]))
             return proposal
@@ -971,13 +997,14 @@ class Cutover:
         if not (log.path / "start.claim").exists():
             self.closed(sup)
         start = applied("start", self.books, lambda row: need(
-            row["observation"]["authorization"]["sequence"] == seq, "START_HEAD_DRIFT"))
+            row["observation"]["authorization"]["sequence"] == seq, "START_HEAD_DRIFT"), recheck_dns)
         if recovering and "start.claim" in plan["checkpoint"] and plan["r3State"] == "WAITING":
             # The reviewed readback proves that a previously started cohort is now closed.
             if (log.path / "failure-stop.claim").exists():
                 self.effect_result(log.path, "failure-stop", read(log.path / "failure-stop.claim"))
             self.closed(sup)
             start = self.books.call("start", seq)
+            recheck_dns()
             self.apply_book("start", seq, start, digest(plan))
         sent = recovering and (log.path / "signal.claim").exists()
         try:
@@ -985,6 +1012,7 @@ class Cutover:
                 need(read(log.path / "signal.claim") == generation, "SIGNAL_GENERATION_DRIFT")
                 time_floor = read(log.path / "proof-since")
             else:
+                recheck_dns()
                 permit(self.queue.snapshot(), self.req["queue"], plan["queue"])
                 # PostgreSQL on the local Engine shares the host realtime clock.
                 time_floor = time.time_ns() // 1000
@@ -1085,6 +1113,8 @@ class Cutover:
              and self.engine.process(stage["cid"], stage["profile"], "GATE_WAITING") == stage["generation"],
              "MIGRATION_STAGE_DRIFT")
         self.retained(plan)
+        if self.window_guard is not None:
+            self.check_window()
 
     def staged_scripts(self, plan, stage):
         self.migration_guard(plan, stage)
@@ -1144,7 +1174,9 @@ class Cutover:
             save(self.path / (phase + ".review"), {"request": self.req, "review": review})
         if phase == "plan":
             accept()
-            plan = self.initial()
+            if self.window_guard is not None:
+                self.window = r3_window()
+            plan = self.with_window(self.initial())
             save(self.path / "plan", plan)
             response = {"digest": digest(plan), "queueCount": len(plan["queue"]), "queueDigest": digest(plan["queue"]),
                         "queue": review_rows(plan["queue"])}
@@ -1164,6 +1196,9 @@ class Cutover:
         plan = self.record("plan")
         need(plan["intent"] == intent(self.req) and plan["profileSha256"] == digest(self.cfg)
              and self.record("plan.review")["request"]["digest"] == intent(self.req), "PARENT_MANDATE_DRIFT")
+        if self.window_guard is not None and phase != "proof":
+            self.window = plan.get("r3Window")
+            self.check_window()
         if phase == "proof":
             result = self.record("result")
             need(self.forward and result["worker"] == "on" and self.req["digest"] == digest(result)
@@ -1204,7 +1239,8 @@ class Cutover:
             if "databaseMigration" in stage:
                 rows, scripts = self.staged_scripts(plan, stage)
                 database.apply(self.root, self.req["run"], database.Database(self.cfg), stage["databaseMigration"],
-                               rows, scripts, lambda: self.migration_guard(plan, stage))
+                               rows, scripts, lambda: self.migration_guard(plan, stage),
+                               effect_guard=self.window_guard)
                 save(self.path / "migrate.complete", {"migration": migration})
             return {"digest": signing}
         need(phase == "sign" and self.req["digest"] == signing, "APPROVED_ISSUANCE_DRIFT")
