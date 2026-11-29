@@ -1,0 +1,20 @@
+{
+  "oldImage": "sha256:<ID immagine MCP T2 della ricevuta READY>",
+  "ci": {
+    "imageId": "sha256:<ID immagine MCP T2 della ricevuta READY>"
+  },
+  "configDelta": {
+    "env": [
+      {
+        "name": "OUF_ANALYSIS_RUN_ENABLED",
+        "before": "false",
+        "after": "true"
+      },
+      {
+        "name": "OUF_ANALYSIS_RUN_LIMITS",
+        "before": "{\"OwnerDedupQualified\":false,\"InstallationRef\":\"<identita di installazione MCP esistente>\",\"ActivePlans\":\"<limite piani attivi>\",\"InstallationActivePlans\":\"<limite piani attivi per installazione>\",\"ProviderSlots\":\"<slot provider>\",\"ProofSeconds\":\"<secondi durata prova>\",\"WaitSeconds\":\"<secondi attesa>\",\"LifetimeSeconds\":\"<secondi durata piano>\",\"PreviewPageSize\":\"<dimensione pagina anteprima>\",\"Maximum\":{\"Calls\":\"<massimo Calls>\",\"Attempts\":\"<massimo Attempts>\",\"Objects\":\"<massimo Objects>\",\"Bytes\":\"<massimo Bytes>\",\"Millis\":\"<massimo Millis>\"},\"Shared\":{\"TenantQueue\":\"<limite TenantQueue>\",\"SourceQueue\":\"<limite SourceQueue>\",\"TenantSlots\":\"<limite TenantSlots>\",\"SourceSlots\":\"<limite SourceSlots>\",\"DependencySlots\":\"<limite DependencySlots>\",\"TenantPerMinute\":\"<limite TenantPerMinute>\",\"SourcePerMinute\":\"<limite SourcePerMinute>\",\"DependencyPerMinute\":\"<limite DependencyPerMinute>\",\"TenantBytes\":\"<limite TenantBytes>\",\"SourceBytes\":\"<limite SourceBytes>\"},\"RenewalPercent\":\"<percentuale rinnovo>\",\"RenewalSeconds\":\"<secondi rinnovo>\"}",
+        "after": "{\"OwnerDedupQualified\":true,\"InstallationRef\":\"<identita di installazione MCP esistente>\",\"ActivePlans\":\"<limite piani attivi>\",\"InstallationActivePlans\":\"<limite piani attivi per installazione>\",\"ProviderSlots\":\"<slot provider>\",\"ProofSeconds\":\"<secondi durata prova>\",\"WaitSeconds\":\"<secondi attesa>\",\"LifetimeSeconds\":\"<secondi durata piano>\",\"PreviewPageSize\":\"<dimensione pagina anteprima>\",\"Maximum\":{\"Calls\":\"<massimo Calls>\",\"Attempts\":\"<massimo Attempts>\",\"Objects\":\"<massimo Objects>\",\"Bytes\":\"<massimo Bytes>\",\"Millis\":\"<massimo Millis>\"},\"Shared\":{\"TenantQueue\":\"<limite TenantQueue>\",\"SourceQueue\":\"<limite SourceQueue>\",\"TenantSlots\":\"<limite TenantSlots>\",\"SourceSlots\":\"<limite SourceSlots>\",\"DependencySlots\":\"<limite DependencySlots>\",\"TenantPerMinute\":\"<limite TenantPerMinute>\",\"SourcePerMinute\":\"<limite SourcePerMinute>\",\"DependencyPerMinute\":\"<limite DependencyPerMinute>\",\"TenantBytes\":\"<limite TenantBytes>\",\"SourceBytes\":\"<limite SourceBytes>\"},\"RenewalPercent\":\"<percentuale rinnovo>\",\"RenewalSeconds\":\"<secondi rinnovo>\"}"
+      }
+    ]
+  }
+}

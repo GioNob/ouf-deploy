@@ -9,14 +9,15 @@ import re
 import tempfile
 from urllib.parse import urlsplit
 
-from .contract import (SEMANTIC_SCHEMA, VERTICAL_MOCK_SCHEMA, Held, checksum, package, require, valid_repository,
-                       validate_ci, validate_vertical_mock_ci)
+from .contract import (NAME, SEMANTIC_SCHEMA, VERTICAL_MOCK_SCHEMA, Held, checksum, matches, package, require,
+                       valid_repository, validate_ci, validate_vertical_mock_ci)
 from .provenance import select_artifact, verify_tested_tree
 
 
 API_LIMIT = 4 << 20
 CHUNK = 1 << 20
-PINNED_MODULES = ("udp", "ingestion", "vertical-mock")
+GATEWAY_MODULES = ("gateway-authority", "gateway-iam-adapter")
+PINNED_MODULES = ("udp", "ingestion", "vertical-mock", *GATEWAY_MODULES)
 
 
 def _token():
@@ -83,6 +84,14 @@ def transport(profile, run_id, artifact_id, inbox):
     if mock:
         validate_vertical_mock_ci(profile["ci"])
         require("migrationsField" not in profile, "VERTICAL_MOCK_MIGRATION_PROFILE")
+    gateway = profile.get("module") in GATEWAY_MODULES
+    if gateway:
+        spec = profile["ci"]
+        require(spec.get("artifactPrefix") == "gateway-authority-image"
+                and spec.get("workflow") == "ci.yml" and matches(NAME, spec.get("manifestSchema"))
+                and type(spec.get("pullRequest")) is int and spec["pullRequest"] > 0
+                and "publisherFormat" not in spec and "migrationsField" not in profile,
+                "GATEWAY_PUBLISHER_PINS_REQUIRED")
     ci = select(profile["ci"], run_id, artifact_id, github)
     pinned = profile.get("module") in PINNED_MODULES
     if pinned:
@@ -106,7 +115,7 @@ def transport(profile, run_id, artifact_id, inbox):
             with final.open("rb") as existing:
                 require(checksum(existing) == ci["zipSha256"], "EXISTING_TRANSPORT_CHANGED")
     fields = ("repository", "sourceCommit", "sourceTree", "runId", "runAttempt", "artifactId", "zipSha256")
-    if mock or ci.get("publisherFormat") == "acquisition-mcp":
+    if mock or gateway or ci.get("publisherFormat") == "acquisition-mcp":
         fields += ("workflow", "pullRequest")
     if ci.get("publisherFormat") == "acquisition-mcp":
         fields += ("sourceBranch",)
