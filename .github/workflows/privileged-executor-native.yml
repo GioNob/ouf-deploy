@@ -45,6 +45,14 @@ jobs:
   native:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    env:
+      MAVEN_ARGS: >-
+        -Daether.connector.http.retryHandler.count=5
+        -Daether.connector.http.retryHandler.interval=5000
+        -Daether.connector.http.retryHandler.serviceUnavailable=429,503
+        -Daether.transport.http.retryHandler.count=5
+        -Daether.transport.http.retryHandler.interval=5000
+        -Daether.transport.http.retryHandler.serviceUnavailable=429,502,503,504
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -58,6 +66,10 @@ jobs:
           done
       - name: Normalize the hosted runner's own sudoers modes (the installer runs a full visudo -c)
         run: sudo find /etc/sudoers.d -type f -exec chmod 0440 {} + && sudo /usr/sbin/visudo -c
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.m2/repository
+          key: ${{ runner.os }}-${{ runner.arch }}-maven-ingestion-db-preflight-${{ hashFiles('tests/fixtures/ingestion-db-preflight/pom.xml') }}
       - name: Label the disposable hosted Engine and prepare local images
         id: fixture
         run: |

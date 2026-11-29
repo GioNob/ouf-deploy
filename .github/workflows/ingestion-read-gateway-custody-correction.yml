@@ -8,6 +8,14 @@ jobs:
   signed-owner:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    env:
+      MAVEN_ARGS: >-
+        -Daether.connector.http.retryHandler.count=5
+        -Daether.connector.http.retryHandler.interval=5000
+        -Daether.connector.http.retryHandler.serviceUnavailable=429,503
+        -Daether.transport.http.retryHandler.count=5
+        -Daether.transport.http.retryHandler.interval=5000
+        -Daether.transport.http.retryHandler.serviceUnavailable=429,502,503,504
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with: {persist-credentials: false}
@@ -29,6 +37,10 @@ jobs:
           ref: f831d80d41b5b9687116671899c538dd7024d478
           path: .pairwise/gateway
           persist-credentials: false
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.m2/repository
+          key: ${{ runner.os }}-${{ runner.arch }}-maven-owner-role-roundtrip-${{ hashFiles('tests/fixtures/owner-role-roundtrip/pom.xml') }}
       - name: Actual Java owner role constraints
         run: |
           set -euo pipefail

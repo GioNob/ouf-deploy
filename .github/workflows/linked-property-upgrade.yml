@@ -17,6 +17,13 @@ jobs:
         options: >-
           --health-cmd "pg_isready -h 127.0.0.1 -U ci_admin -d ouf_upgrade" --health-interval 5s --health-timeout 5s --health-retries 12
     env:
+      MAVEN_ARGS: >-
+        -Daether.connector.http.retryHandler.count=5
+        -Daether.connector.http.retryHandler.interval=5000
+        -Daether.connector.http.retryHandler.serviceUnavailable=429,503
+        -Daether.transport.http.retryHandler.count=5
+        -Daether.transport.http.retryHandler.interval=5000
+        -Daether.transport.http.retryHandler.serviceUnavailable=429,502,503,504
       OUF_UDP_DB_URL: jdbc:postgresql://127.0.0.1:5432/ouf_upgrade
       OUF_UDP_DB_USER: ouf_udp
       OUF_UDP_DB_PASSWORD: ci-only-password
@@ -31,7 +38,7 @@ jobs:
           path: source
           persist-credentials: false
       - uses: actions/setup-java@v4
-        with: {distribution: temurin, java-version: '21'}
+        with: {distribution: temurin, java-version: '21', cache: maven, cache-dependency-path: source/**/pom.xml}
       - name: Provision isolated application owner without superuser or role administration
         env: {PGPASSWORD: ci-only-admin-password}
         run: |

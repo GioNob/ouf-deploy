@@ -16,6 +16,13 @@ jobs:
         options: >-
           --health-cmd "pg_isready -U ouf -d csv_ing" --health-interval 5s --health-timeout 5s --health-retries 12
     env:
+      MAVEN_ARGS: >-
+        -Daether.connector.http.retryHandler.count=5
+        -Daether.connector.http.retryHandler.interval=5000
+        -Daether.connector.http.retryHandler.serviceUnavailable=429,503
+        -Daether.transport.http.retryHandler.count=5
+        -Daether.transport.http.retryHandler.interval=5000
+        -Daether.transport.http.retryHandler.serviceUnavailable=429,502,503,504
       OUF_CSV_DB_USER: ouf
       OUF_CSV_DB_PASSWORD: ci-only-password
       PGPASSWORD: ci-only-password

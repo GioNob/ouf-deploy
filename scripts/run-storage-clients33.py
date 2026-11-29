@@ -42,11 +42,12 @@ def stage(work,inputs):
   for directory,(_,_,files) in SOURCES.items():
    for file in files+['pom.xml']:
     path='pom.xml' if file=='pom.xml' else 'src/main/java/'+file;archive.add(ROOT/directory/path,arcname=directory+'/'+path,recursive=False)
- mvn=shutil.which('mvn');base=[mvn,'-B','-ntp','-Dmaven.repo.local='+str(work/'repository')]
+ repository=Path(os.environ.get('OUF_CLIENTS33_MAVEN_REPOSITORY', work/'repository')).resolve()
+ mvn=shutil.which('mvn');base=[mvn,'-B','-ntp','-Dmaven.repo.local='+str(repository)]
  for arguments in [['dependency:go-offline'],['test-compile','-DskipTests','dependency:copy-dependencies','-DoutputDirectory='+str(work/'dependencies')],['help:effective-pom','-Doutput='+str(out/'effective-pom.xml')],['dependency:tree','-DoutputFile='+str(out/'dependency-tree.txt')]]:
   with (out/'build.log').open('a') as log:
    subprocess.run(base+arguments,cwd=fixture,stdout=log,stderr=subprocess.STDOUT,check=True,timeout=600)
- write(work/'tools.json',{'mvn':mvn,'javaHome':os.environ['JAVA_HOME'],'uid':os.getuid(),'gid':os.getgid()})
+ write(work/'tools.json',{'mvn':mvn,'javaHome':os.environ['JAVA_HOME'],'uid':os.getuid(),'gid':os.getgid(),'mavenRepository':str(repository)})
 
 def run(work,inputs):
  require(os.environ.get('GITHUB_ACTIONS')=='true','ISOLATED_CI_ONLY')
@@ -73,7 +74,8 @@ def run(work,inputs):
   readiness='import socket,time\nend=time.monotonic()+90\nwhile True:\n try:\n  s=socket.create_connection(("127.0.0.1",18443),1);s.close();break\n except OSError:\n  if time.monotonic()>end:raise\n  time.sleep(1)\n'
   command(net+['python3','-I','-B','-S','-c',readiness],100)
   environment=['JAVA_HOME='+tools['javaHome'],'OUF_SW_ENDPOINT=https://127.0.0.1:18443','JAVA_TOOL_OPTIONS=-Djavax.net.ssl.trustStore='+str(config/'trust.p12')+' -Djavax.net.ssl.trustStorePassword=synthetic-lab-password']
-  args=net+['setpriv','--reuid',str(tools['uid']),'--regid',str(tools['gid']),'--clear-groups','env',*environment,tools['mvn'],'-o','-B','-ntp','-Dmaven.repo.local='+str(work/'repository'),'-Dtest=StorageClients33Test','test']
+  repository=tools.get('mavenRepository',str(work/'repository'))
+  args=net+['setpriv','--reuid',str(tools['uid']),'--regid',str(tools['gid']),'--clear-groups','env',*environment,tools['mvn'],'-o','-B','-ntp','-Dmaven.repo.local='+repository,'-Dtest=StorageClients33Test','test']
   with (out/'native-clients.log').open('w') as log:result=subprocess.run(args,cwd=work/'fixture',stdout=log,stderr=subprocess.STDOUT,timeout=600)
   require(result.returncode==0,'NATIVE_CLIENT_CONTRACT_FAILED')
   report=work/'fixture/target/surefire-reports/TEST-it.comune.trieste.ouf.storage.StorageClients33Test.xml';xml=ET.parse(report).getroot()
