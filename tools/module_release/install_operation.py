@@ -79,6 +79,11 @@ def summary(p):
                           if key in ready}, "tls": "tls" in ready}
 
 
+def public_review(plan):
+    # Keep the journaled plan intact for digest verification and resume.
+    return {key: value for key, value in plan["review"].items() if key != "networks"}
+
+
 def ownership(p, rt, stamp):
     candidate = rt.inspect(p["container"], missing=True)
     require(candidate and matches(SHA, candidate["Id"]) and candidate["Name"] == "/" + p["container"]

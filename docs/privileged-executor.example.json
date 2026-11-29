@@ -291,6 +291,46 @@
           {
             "name": "OUF_ANALYSIS_CONFIG",
             "value": "<file container configurazione JSON authority>"
+          },
+          {
+            "name": "OUF_HOST_ADDRESS",
+            "value": "<IPv4 privata authority>"
+          },
+          {
+            "name": "OUF_HOST_PORT",
+            "value": "<porta HTTPS privata authority come intero>"
+          },
+          {
+            "name": "OUF_HOST_PROCESSES",
+            "value": "<capacity.processes effettivo come intero>"
+          },
+          {
+            "name": "OUF_HOST_THREADS",
+            "value": "<capacity.threadsPerProcess effettivo come intero>"
+          },
+          {
+            "name": "OUF_HOST_CONNECTIONS",
+            "value": "<capacity.instanceConnections effettivo come intero>"
+          },
+          {
+            "name": "OUF_HOST_CERT_FILE",
+            "value": "<file container certificato server listener>"
+          },
+          {
+            "name": "OUF_HOST_KEY_FILE",
+            "value": "<file container chiave server listener>"
+          },
+          {
+            "name": "OUF_HOST_CLIENT_CA_FILE",
+            "value": "<file container CA client listener>"
+          },
+          {
+            "name": "OUF_HOST_IDENTITY_FIELD",
+            "value": "<campo identita del certificato client: subject-cn o san-uri>"
+          },
+          {
+            "name": "OUF_HOST_PROBE_PRINCIPAL",
+            "value": "<identita TLS del certificato sonda authority>"
           }
         ]
       },
@@ -438,6 +478,46 @@
           {
             "name": "OUF_KEYCLOAK_DECISIONS_CONFIG",
             "value": "<file container configurazione JSON iam-adapter>"
+          },
+          {
+            "name": "OUF_HOST_ADDRESS",
+            "value": "<IPv4 privata iam-adapter>"
+          },
+          {
+            "name": "OUF_HOST_PORT",
+            "value": "<porta HTTPS privata iam-adapter come intero>"
+          },
+          {
+            "name": "OUF_HOST_PROCESSES",
+            "value": "<numero processi iam-adapter come intero>"
+          },
+          {
+            "name": "OUF_HOST_THREADS",
+            "value": "<thread per processo iam-adapter come intero>"
+          },
+          {
+            "name": "OUF_HOST_CONNECTIONS",
+            "value": "<connessioni totali iam-adapter come intero divisibile per i processi>"
+          },
+          {
+            "name": "OUF_HOST_CERT_FILE",
+            "value": "<file container certificato server listener>"
+          },
+          {
+            "name": "OUF_HOST_KEY_FILE",
+            "value": "<file container chiave server listener>"
+          },
+          {
+            "name": "OUF_HOST_CLIENT_CA_FILE",
+            "value": "<file container CA client listener>"
+          },
+          {
+            "name": "OUF_HOST_IDENTITY_FIELD",
+            "value": "<campo identita del certificato client: subject-cn o san-uri>"
+          },
+          {
+            "name": "OUF_HOST_PROBE_PRINCIPAL",
+            "value": "<identita TLS del certificato sonda iam-adapter, distinta da gatewayTlsPrincipal>"
           }
         ]
       },

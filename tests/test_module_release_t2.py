@@ -1,11 +1,20 @@
 """T2 examples through offline install, bundle, release and return fixtures."""
-from contextlib import nullcontext
+from contextlib import nullcontext, redirect_stdout
 from copy import deepcopy
+from http.server import BaseHTTPRequestHandler
+from io import StringIO
 import json
 import os
 from pathlib import Path
 import re
+import shutil
+from socketserver import TCPServer
+import ssl
+import subprocess
+import sys
 import tempfile
+from textwrap import dedent
+from threading import Thread
 import unittest
 from unittest.mock import patch
 import zipfile
@@ -13,7 +22,8 @@ import zipfile
 import test_module_release as fixture
 import test_gateway_release as gateway
 from test_mcp_image_swap import bundle as mcp_artifact
-from test_module_install import Engine as InstallEngine
+from test_module_install import Engine as InstallEngine, setup_profile
+from test_module_release_readiness_tls import make_certificates
 from test_module_release_ready_return import DeltaEngine
 from tools.module_release import frame, frame_spec, install_operation, operation, return_operation, transport
 from tools.module_release.contract import package
@@ -34,6 +44,30 @@ def example(name):
 def fixture_path(path):
     label = re.sub(r"[^a-z0-9]+", "-", path.lower()).strip("-")
     return "/t2-fixture/" + label
+
+
+class GatewayEngine(InstallEngine):
+    def api(self, method, endpoint, **kwargs):
+        result = super().api(method, endpoint, **kwargs)
+        if endpoint == "/networks/example-net":
+            result["IPAM"]["Config"] = [{"Subnet": "127.0.0.0/24", "Gateway": "127.0.0.1"}]
+        return result
+
+
+class GatewayReadiness(BaseHTTPRequestHandler):
+    def do_GET(self):
+        cert = self.connection.getpeercert()
+        names = [value for rdn in cert["subject"] for key, value in rdn if key == "commonName"]
+        if self.path != "/health/ready":
+            self.send_response(404)
+        elif names != [self.server.probe_principal]:
+            self.send_response(403)
+        else:
+            self.send_response(204)
+        self.end_headers()
+
+    def log_message(self, *args):
+        pass
 
 
 class McpEngine(DeltaEngine):
@@ -78,27 +112,75 @@ class T2Release(unittest.TestCase):
                     dockerSocket=str(self.root / "docker.sock"), nsenter=str(self.root / "nsenter"),
                     fingerprintKeyFile=str(self.key))
 
-    def gateway_profile(self, module, index):
+    def gateway_profile(self, module, address, port, pem):
         p = example(module)
         shared = json.loads((fixture.ROOT / "docs/privileged-executor.example.json").read_bytes())
         self.assertEqual(shared["modules"][module], p)
         host = module + ".fixture.invalid"
-        ip = f"192.0.2.{index}"
+        ready = p["readiness"]
+        values = {ready["tls"]["address"]: address, ready["port"]: str(port)}
         p.update(self.local_paths(module), container=module, retainedName=module + "-retained",
-                 failedName=module + "-returned", networks={"example-net": {"ipv4": ip, "aliases": [host]}})
-        p["readiness"].update(port=8400 + index, attempts=2)
-        p["readiness"]["tls"].update(address=ip, serverName=host, caFile=str(self.root / "probe-ca"),
-                                     clientCertFile=str(self.root / "probe-cert"),
-                                     clientKeyFile=str(self.root / "probe-key"))
+                 failedName=module + "-returned", networks={"example-net": {"ipv4": address, "aliases": [host]}})
+        ready.update(port=port, attempts=2)
+        ready["tls"].update(address=address, serverName=host, caFile=str(pem / "ca.pem"),
+                            clientCertFile=str(pem / "client.pem"), clientKeyFile=str(pem / "client.key"))
         section = p["install"]
         section.update(groupAdd=["1201"], failedName=module + "-isolated", bindRoots=["/t2-fixture"])
+        certificates = {fixture_path("<file host " + label + ">"): pem / file for label, file in (
+            ("certificato server listener", "server.pem"), ("chiave server listener", "server.key"),
+            ("CA client listener", "ca.pem"))}
         self.materialize_binds(section["binds"])
+        for row in section["binds"]:
+            if row["source"] in certificates:
+                self.files[row["source"]] = certificates[row["source"]].read_bytes()
+                row["sha256"] = fixture.sha(self.files[row["source"]])
         section["tmpfs"][0]["options"] = section["tmpfs"][0]["options"].replace("<dimensione tmpfs>", "8m")
-        section["env"][0]["value"] = fixture_path(section["env"][0]["value"])
+        settings = dict(OUF_HOST_PROCESSES="1", OUF_HOST_THREADS="8", OUF_HOST_CONNECTIONS="8",
+                        OUF_HOST_IDENTITY_FIELD="subject-cn", OUF_HOST_PROBE_PRINCIPAL="client")
+        for row in section["env"]:
+            value = row["value"]
+            if value.startswith("<file container "):
+                row["value"] = fixture_path(value)
+            elif value in values:
+                row["value"] = values[value]
+            else:
+                row["value"] = settings[row["name"]]
         p["ci"].update(repository="fixture/ouf-api-gateway", pullRequest=2, sourceCommit="b" * 40, sourceTree="c" * 40,
                        imageName="fixture-gateway", manifestSchema="ouf.fixture-tested-image.v1",
                        runId=15, runAttempt=1, artifactId=17)
-        return p
+        return p, certificates
+
+    def gateway_probe(self, profile, doc, server, certificates):
+        # Start the fixture listener from the installed frame, including its RO file references.
+        env = dict(entry.split("=", 1) for entry in doc["Config"]["Env"])
+        self.assertEqual((env["OUF_HOST_ADDRESS"], int(env["OUF_HOST_PORT"])), server.server_address)
+        self.assertEqual([int(env["OUF_HOST_" + name]) for name in ("PROCESSES", "THREADS", "CONNECTIONS")], [1, 8, 8])
+        self.assertEqual(env["OUF_HOST_IDENTITY_FIELD"], "subject-cn")
+        server.probe_principal = env["OUF_HOST_PROBE_PRINCIPAL"]
+        mounts = {m["Destination"]: certificates[m["Source"]] for m in doc["Mounts"]
+                  if not m["RW"] and m["Source"] in certificates}
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.minimum_version = ssl.TLSVersion.TLSv1_3
+        context.load_cert_chain(mounts[env["OUF_HOST_CERT_FILE"]], mounts[env["OUF_HOST_KEY_FILE"]])
+        context.load_verify_locations(cafile=mounts[env["OUF_HOST_CLIENT_CA_FILE"]])
+        context.verify_mode = ssl.CERT_REQUIRED
+        server.socket = context.wrap_socket(server.socket, server_side=True)
+        thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
+        thread.start()
+        run = subprocess.run
+
+        def on_loopback(args, **kwargs):
+            self.assertEqual(args[:4], [profile["nsenter"], "--target", str(doc["State"]["Pid"]), "--net"])
+            return run(args[4:], **kwargs)
+
+        try:
+            with patch.object(subprocess, "run", side_effect=on_loopback):
+                status, body = operation.Docker(profile).probe(doc)
+            self.assertEqual((status, body), (204, b""))
+            return status, body
+        finally:
+            server.shutdown()
+            thread.join()
 
     def deliver_gateway(self, profile, raw):
         ci = profile["ci"]
@@ -128,22 +210,29 @@ class T2Release(unittest.TestCase):
         self.assertIn(ci["imageId"], receipt["verifiedImageIds"])
 
     def install_gateways(self):
-        profiles = [self.gateway_profile(module, i) for i, module in enumerate(MODULES, start=3)]
         publisher = self.directory("publisher")
-        image = fixture.artifact(profiles[0], publisher)
-        ci = profiles[0]["ci"]
-        raw = (publisher / (ci["zipSha256"] + ".zip")).read_bytes()
-        profiles[1]["ci"].update(ci)
         engines = []
         inventory = {}
-        for i, profile in enumerate(profiles, start=3):
-            self.deliver_gateway(profile, raw)
-            with patch.object(fixture, "OLD", str(i) * 64):
-                rt = InstallEngine(profile, image)
-                rt.docs = inventory
-                plan = install_operation.plan(profile, rt)
-                self.assertEqual(plan["status"], "PLANNED", plan)
-                receipt = install_operation.apply(profile, plan["planSha256"], rt)
+        for i, module in enumerate(MODULES, start=3):
+            pem = self.directory(module + "-pem")
+            make_certificates(pem, module + ".fixture.invalid")
+            with TCPServer((f"127.0.0.{i}", 0), GatewayReadiness) as server:
+                profile, certificates = self.gateway_profile(module, *server.server_address, pem)
+                if engines:
+                    profile["ci"].update(ci)
+                else:
+                    image = fixture.artifact(profile, publisher)
+                    ci = profile["ci"]
+                    raw = (publisher / (ci["zipSha256"] + ".zip")).read_bytes()
+                self.deliver_gateway(profile, raw)
+                with patch.object(fixture, "OLD", str(i) * 64):
+                    rt = GatewayEngine(profile, image)
+                    rt.docs = inventory
+                    plan = install_operation.plan(profile, rt)
+                    self.assertEqual(plan["status"], "PLANNED", plan)
+                    with patch.object(rt, "probe", side_effect=lambda doc: self.gateway_probe(profile, doc, server, certificates)) as probe:
+                        receipt = install_operation.apply(profile, plan["planSha256"], rt)
+                    probe.assert_called_once()
             self.assertEqual(receipt["status"], "READY", receipt)
             self.assertEqual(receipt["readyHttp"], 204)
             doc = rt.inspect(receipt["cid"])
@@ -274,6 +363,53 @@ class T2Release(unittest.TestCase):
         self.assertFalse(parked["State"]["Running"])
         self.assertEqual(parked["NetworkSettings"]["Networks"], {})
 
+    def test_first_install_review_hides_networks_in_summary_and_notice(self):
+        from module_operation import ModuleInstall
+        from module_release import frame_spec as installed_spec, install_operation as installed_install
+        import store
+
+        profile = setup_profile(str(self.root))
+        binding = profile["networks"]["example-net"]
+        binding["aliases"] = ["private-listener.fixture.invalid"]
+        runtime = InstallEngine(profile, fixture.artifact(profile, self.root))
+        journal = self.directory("executor")
+        path = journal / "1"
+        path.mkdir()
+        module = profile["module"]
+        executor = ModuleInstall({"modules": {module: profile}}, journal,
+                                 {"run": "1", "phase": "plan", "module": module})
+        with patch.object(installed_install, "engine", return_value=runtime), \
+                patch.object(installed_spec, "bind_facts", return_value=({}, {"ino": 42})), patch.object(store, "sync_dir"):
+            public = executor.execute("fixture-review")
+        plan = operation.read(path, "plan")["plan"]
+        self.assertEqual(plan["review"]["networks"], profile["networks"])
+        self.assertEqual(operation.digest(plan), public["digest"])
+        self.assertNotIn("networks", public["installReview"])
+
+        workflow = (fixture.ROOT / ".github/workflows/module-install.yml").read_text(encoding="utf-8")
+        invoke = workflow.split("- &invoke", 1)[1].split("<<'PY'\n", 1)[1].split("\n          PY", 1)[0]
+        # Exercise the workflow with both the current response and an older executor's full review.
+        legacy = {**public, "installReview": plan["review"]}
+        for result in (public, legacy):
+            with self.subTest(legacy=result is legacy):
+                summary, notice = self.root / "summary", StringIO()
+                summary.write_text("", encoding="utf-8")
+                env = dict(GITHUB_RUN_ID="1", GITHUB_RUN_ATTEMPT="1", GITHUB_SHA="a" * 40,
+                           MODULE=profile["module"], PHASE="plan", DIGEST="b" * 64, RESUME_PLAN="",
+                           REVIEW_TOKEN="fixture", GITHUB_STEP_SUMMARY=str(summary), GITHUB_OUTPUT=str(self.root / "output"))
+                response = subprocess.CompletedProcess([], 0, json.dumps(result).encode())
+                scripts = str(fixture.ROOT / ".github/scripts")
+                with patch.dict(os.environ, env), patch.object(sys, "path", [scripts, *sys.path]), \
+                        patch.object(subprocess, "run", return_value=response), redirect_stdout(notice):
+                    exec(dedent(invoke), {})
+                self.assertTrue(notice.getvalue().startswith("::notice "))
+                for rendered in (summary.read_text(encoding="utf-8"), notice.getvalue()):
+                    self.assertIn(public["digest"], rendered)
+                    self.assertIn("DATA_DIR", rendered)
+                    for private in ("networks", "example-net", binding["ipv4"], *binding["aliases"]):
+                        self.assertNotIn(private, rendered)
+
+    @unittest.skipUnless(shutil.which("openssl") and ssl.HAS_TLSv1_3, "requires openssl CLI and Python TLS 1.3")
     def test_install_bundle_release_and_return(self):
         installed = self.install_gateways()
         return_bundle = self.publish_bundle(installed)

@@ -94,7 +94,8 @@ jobs:
               raise SystemExit("INVALID_EXECUTOR_RESPONSE")
           with open(e["GITHUB_STEP_SUMMARY"], "a") as summary:
               if req["phase"] == "plan":
-                  facts = [f"{k} = {json.dumps(v, ensure_ascii=True)}" for k, v in result["installReview"].items()]
+                  facts = [f"{k} = {json.dumps(v, ensure_ascii=True)}"
+                           for k, v in result["installReview"].items() if k != "networks"]
                   approval(summary, "apply", stamp, facts)
               else:
                   print(json.dumps(result["receipt"]), file=summary)
