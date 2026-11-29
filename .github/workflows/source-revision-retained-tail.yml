@@ -14,6 +14,14 @@ jobs:
         ports: ['5432:5432']
         env: {POSTGRES_USER: postgres, POSTGRES_HOST_AUTH_METHOD: trust}
         options: --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 12
+    env:
+      MAVEN_ARGS: >-
+        -Daether.connector.http.retryHandler.count=5
+        -Daether.connector.http.retryHandler.interval=5000
+        -Daether.connector.http.retryHandler.serviceUnavailable=429,503
+        -Daether.transport.http.retryHandler.count=5
+        -Daether.transport.http.retryHandler.interval=5000
+        -Daether.transport.http.retryHandler.serviceUnavailable=429,502,503,504
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with: {persist-credentials: false}
@@ -57,6 +65,10 @@ jobs:
           ref: f249b3dcc58c2a96742092d90fa09fd90b705bd0
           path: .pairwise/mcp
           persist-credentials: false
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.m2/repository
+          key: ${{ runner.os }}-${{ runner.arch }}-maven-owner-role-roundtrip-${{ hashFiles('tests/fixtures/owner-role-roundtrip/pom.xml') }}
       - name: Compile the pinned owner GrantConstraints and Jackson round-trip fixture
         run: |
           set -euo pipefail

@@ -16,6 +16,13 @@ jobs:
           --health-cmd "pg_isready -U ouf_onboarding -d ouf_onboarding"
           --health-interval 5s --health-timeout 5s --health-retries 12
     env:
+      MAVEN_ARGS: >-
+        -Daether.connector.http.retryHandler.count=5
+        -Daether.connector.http.retryHandler.interval=5000
+        -Daether.connector.http.retryHandler.serviceUnavailable=429,503
+        -Daether.transport.http.retryHandler.count=5
+        -Daether.transport.http.retryHandler.interval=5000
+        -Daether.transport.http.retryHandler.serviceUnavailable=429,502,503,504
       OUF_ONB_DB_URL: jdbc:postgresql://127.0.0.1:5432/ouf_onboarding
       OUF_ONB_DB_USER: ouf_onboarding
       OUF_ONB_DB_PASSWORD: ci-only-password
@@ -95,6 +102,14 @@ jobs:
   installed-ingestion-contracts:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    env:
+      MAVEN_ARGS: >-
+        -Daether.connector.http.retryHandler.count=5
+        -Daether.connector.http.retryHandler.interval=5000
+        -Daether.connector.http.retryHandler.serviceUnavailable=429,503
+        -Daether.transport.http.retryHandler.count=5
+        -Daether.transport.http.retryHandler.interval=5000
+        -Daether.transport.http.retryHandler.serviceUnavailable=429,502,503,504
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with: {persist-credentials: false}

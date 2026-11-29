@@ -14,6 +14,14 @@ jobs:
   exact-application-clients:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    env:
+      MAVEN_ARGS: >-
+        -Daether.connector.http.retryHandler.count=5
+        -Daether.connector.http.retryHandler.interval=5000
+        -Daether.connector.http.retryHandler.serviceUnavailable=429,503
+        -Daether.transport.http.retryHandler.count=5
+        -Daether.transport.http.retryHandler.interval=5000
+        -Daether.transport.http.retryHandler.serviceUnavailable=429,502,503,504
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -34,6 +42,8 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
+          cache: maven
+          cache-dependency-path: tests/fixtures/storage-clients33/pom.xml
       - name: Fetch and bind the exact successful generation33 cohort and image
         env:
           GH_TOKEN: ${{ github.token }}
@@ -84,6 +94,7 @@ jobs:
 
       - name: Bind original adapter sources and prepare offline Maven dependencies
         run: |
+          export OUF_CLIENTS33_MAVEN_REPOSITORY="$HOME/.m2/repository"
           python3 -I -B -S scripts/run-storage-clients33.py stage "$RUNNER_TEMP/clients33-lab" "$RUNNER_TEMP/clients33-inputs"
           : > empty.trivyignore-clients33
       - name: Scan the complete resolved fixture dependency jars

@@ -9,6 +9,14 @@ jobs:
   signed-owner:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
+    env:
+      MAVEN_ARGS: >-
+        -Daether.connector.http.retryHandler.count=5
+        -Daether.connector.http.retryHandler.interval=5000
+        -Daether.connector.http.retryHandler.serviceUnavailable=429,503
+        -Daether.transport.http.retryHandler.count=5
+        -Daether.transport.http.retryHandler.interval=5000
+        -Daether.transport.http.retryHandler.serviceUnavailable=429,502,503,504
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with: {persist-credentials: false}
@@ -25,7 +33,7 @@ jobs:
           path: .pairwise/revision
           persist-credentials: false
       - uses: actions/setup-java@v4
-        with: {distribution: temurin, java-version: '21'}
+        with: {distribution: temurin, java-version: '21', cache: maven, cache-dependency-path: tests/fixtures/owner-role-roundtrip/pom.xml}
       - name: Actual Java owner role constraints
         run: |
           set -euo pipefail
