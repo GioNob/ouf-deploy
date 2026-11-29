@@ -281,7 +281,7 @@ class SemanticDatabase(unittest.TestCase):
                     op.finish.assert_called_once()
                     op.retained.assert_called_with(plan)
 
-    def after_expired_commit(self, recover, *, expire_in_staged_scripts=False):
+    def after_expired_commit(self, recover, *, expire_at="before_commit"):
         def exercise(fixture):
             fixture.cfg["semanticDatabase"] = dict(postgresCid="d"*64, socket="/tmp", user="fixture",
                                                    database="fixture", schema="test")
@@ -299,31 +299,48 @@ class SemanticDatabase(unittest.TestCase):
                 **process(cid, *args), "startedAt": fixture.containers[cid]["State"].get("StartedAt")}
 
             def stage(run, direction, cid):
+                store.begin_plan(fixture.root / run)
                 cutover, _, _ = fixture.make_cutover(run, direction, cid, False)
                 plan = cutover.execute("review-plan")
                 cutover.req.update(phase="apply", digest=plan["digest"])
+                store.consume_approval(cutover.path, "apply", 1)
                 return cutover, plan, cutover.execute("review-apply")
 
             forward, _, result = stage("101", "forward", fixture.new)
             self.assertEqual(result["pending"], self.rows[1:])
 
+            def expire():
+                fixture.clock.time.return_value = executor_tests.R3_WINDOW["closesAt"]
+
             def expire_on_last_row(row):
-                if row == self.rows[2]:
-                    fixture.clock.time.return_value = executor_tests.R3_WINDOW["closesAt"]
+                if expire_at == "before_commit" and row == self.rows[2]:
+                    expire()
 
             self.database.before_commit.reset_mock()
             self.database.before_commit.side_effect = expire_on_last_row
             forward.req.update(phase="migrate", digest=result["digest"])
-            staged_scripts = forward.staged_scripts
+            mandate.check_r3_window()
+            store.consume_approval(forward.path, "migrate", 2)
+            migration_guard = forward.migration_guard
+            save = db.save
 
-            def stage_scripts(plan, stage):
+            def check_staged_generation(plan, stage):
                 self.assertEqual(forward.record("migrate.review")["request"], forward.req)
-                if expire_in_staged_scripts:
-                    fixture.clock.time.return_value = executor_tests.R3_WINDOW["closesAt"]
-                return staged_scripts(plan, stage)
+                migration_guard(plan, stage)
+                if expire_at == "staged_scripts":
+                    expire()
 
-            error_type = mandate.Held if expire_in_staged_scripts else db.CommitHeld
-            with patch.object(forward, "staged_scripts", side_effect=stage_scripts), \
+            def save_migration_file(path, value):
+                save(path, value)
+                if expire_at == "before_sql" and path.suffix == ".attempt":
+                    expire()
+
+            if expire_at == "phase_entry":
+                expire()
+            in_database = expire_at in ("before_sql", "before_commit")
+            error_type = db.CommitHeld if in_database else mandate.Held
+            with patch.object(forward, "migration_guard", side_effect=check_staged_generation), \
+                    patch.object(db, "save", side_effect=save_migration_file), \
                     self.assertRaisesRegex(error_type, "^R3_WINDOW_CLOSED$") as error:
                 forward.execute("review-migrate")
             self.assertIn("status=HELD phase=before-commit", error.exception.public_context)
@@ -331,14 +348,16 @@ class SemanticDatabase(unittest.TestCase):
                           error.exception.public_context)
             held = forward.record("migration-commit.held")
             self.assertEqual((held["status"], held["reason"]), ("HELD", "R3_WINDOW_CLOSED"))
-            if expire_in_staged_scripts:
-                self.assertFalse(list(fixture.root.rglob("sql-*.attempt")))
-                self.database.before_commit.assert_not_called()
-            else:
+            self.assertEqual(held["database"], forward.record("stage")["databaseMigration"])
+            if in_database:
                 failure, = fixture.root.rglob("*.failure")
                 self.assertEqual(store.read(failure)["reason"], "R3_WINDOW_CLOSED")
+            else:
+                self.assertFalse(list(fixture.root.rglob("sql-*.attempt")))
             self.assertFalse((forward.path / "migrate.complete").exists())
-            applied = 1 if expire_in_staged_scripts else 2
+            if expire_at != "before_commit":
+                self.database.before_commit.assert_not_called()
+            applied = 2 if expire_at == "before_commit" else 1
             self.assertEqual(self.database.history()["history"], self.rows[:applied])
             self.assertEqual(fixture.process_kinds[fixture.new], "GATE_WAITING")
 
@@ -354,7 +373,7 @@ class SemanticDatabase(unittest.TestCase):
             executor_tests.RoundTrip.round_trip(self, signed=False, backend_dns=True,
                                                 migrations=list(self.scripts)[1:], exercise=exercise)
 
-    def test_expiry_in_staged_scripts_requires_migration_history_in_new_plan(self):
+    def test_expiry_at_each_migrate_window_check_requires_history_in_new_plan(self):
         def recover(fixture, stage):
             recovery, _, _ = fixture.make_cutover("102", "return", fixture.old, False)
             drifted = dict(self.rows[0], checksum=self.rows[0]["checksum"] + 1)
@@ -363,9 +382,15 @@ class SemanticDatabase(unittest.TestCase):
                 recovery.execute("review-plan")
             self.assertFalse((recovery.path / "plan").exists())
             _, plan, _ = stage("103", "return", fixture.old)
-            self.assertEqual(plan["appliedMigrations"], self.rows[:1])
+            self.assertEqual(plan["appliedMigrations"], self.rows[:applied])
 
-        self.after_expired_commit(recover, expire_in_staged_scripts=True)
+        for point, applied in (("phase_entry", 1), ("staged_scripts", 1), ("before_sql", 1), ("before_commit", 2)):
+            with self.subTest(point=point):
+                database = SQLiteDatabase()
+                self.addCleanup(database.conn.close)
+                self.database.conn.backup(database.conn)
+                with patch.object(self, "database", database):
+                    self.after_expired_commit(recover, expire_at=point)
 
     def test_resume_in_new_window_reconciles_committed_prefix(self):
         def recover(fixture, stage):

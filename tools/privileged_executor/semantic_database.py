@@ -21,7 +21,9 @@ def check_commit_window(guard):
     try:
         guard()
     except Held as error:
-        raise CommitHeld(str(error)) from None
+        held = CommitHeld(str(error))
+        held.public_context = getattr(error, "public_context", None)
+        raise held from None
 
 
 def binding(cfg):

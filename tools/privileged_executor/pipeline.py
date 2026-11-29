@@ -54,8 +54,19 @@ class Cutover:
         self.name = cfg["originalProfile"]["containerName"]
 
     def check_window(self):
-        need(self.window is not None, "R3_WINDOW_UNPROVEN")
-        return check_r3_window(self.window)
+        try:
+            need(self.window is not None, "R3_WINDOW_UNPROVEN")
+            return check_r3_window(self.window)
+        except Held as error:
+            if self.req["phase"] == "migrate":
+                hold = self.migration_hold_path()
+                if not hold.exists():
+                    stage = self.record("stage")
+                    save(hold, {"status": "HELD", "reason": str(error),
+                                "database": stage.get("databaseMigration")})
+                error.public_context = ("status=HELD phase=before-commit "
+                                        "operator_action=review_migrations_and_choose_resume_or_return_in_new_R3_window")
+            raise
 
     def with_window(self, plan, *, reviewed=None):
         if self.window_guard is None:
@@ -1163,6 +1174,8 @@ class Cutover:
         if not path.is_file():
             return None
         held = read(path)
+        if held["database"] is None:
+            return None
         applied = database.applied_migrations(database.Database(self.cfg), held["database"])
         return {"hold": digest(held), "applied": applied}
 
@@ -1250,7 +1263,8 @@ class Cutover:
              and self.record("plan.review")["request"]["digest"] == intent(self.req), "PARENT_MANDATE_DRIFT")
         if self.window_guard is not None and phase != "proof":
             self.window = plan.get("r3Window")
-            self.check_window()
+            if phase != "migrate":
+                self.check_window()
         if phase == "proof":
             result = self.record("result")
             need(self.forward and result["worker"] == "on" and self.req["digest"] == digest(result)
@@ -1292,23 +1306,14 @@ class Cutover:
         migration = migration_review(plan, stage)
         if phase == "migrate":
             need(migration and self.req["digest"] == migration, "APPROVED_MIGRATION_DRIFT")
+            # authorize() has consumed the approval, and check_window can journal this stage.
+            if self.window_guard is not None:
+                self.check_window()
             accept()
             if "databaseMigration" in stage:
-                proof = stage["databaseMigration"]
-                try:
-                    rows, scripts = self.staged_scripts(plan, stage)
-                    database.apply(self.root, self.req["run"], database.Database(self.cfg), proof,
-                                   rows, scripts, lambda: self.migration_guard(plan, stage),
-                                   effect_guard=self.window_guard)
-                except Held as error:
-                    if not isinstance(error, database.CommitHeld) and str(error) != "R3_WINDOW_CLOSED":
-                        raise
-                    hold = self.migration_hold_path()
-                    if not hold.exists():
-                        save(hold, {"status": "HELD", "reason": str(error), "database": proof})
-                    error.public_context = ("status=HELD phase=before-commit "
-                                            "operator_action=review_migrations_and_choose_resume_or_return_in_new_R3_window")
-                    raise
+                rows, scripts = self.staged_scripts(plan, stage)
+                database.apply(self.root, self.req["run"], database.Database(self.cfg), stage["databaseMigration"],
+                               rows, scripts, lambda: self.migration_guard(plan, stage), effect_guard=self.window_guard)
                 save(self.path / "migrate.complete", {"migration": migration})
             return {"digest": signing}
         need(phase == "sign" and self.req["digest"] == signing, "APPROVED_ISSUANCE_DRIFT")
