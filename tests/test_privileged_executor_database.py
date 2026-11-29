@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import Mock, patch
 import zipfile
 
+import test_privileged_executor as executor_tests
 from test_privileged_executor import mandate, pipeline, store
 import semantic_database as db
 from module_release import flyway
@@ -29,13 +30,13 @@ class SQLiteDatabase:
         self.conn = sqlite3.connect(":memory:")
         self.conn.execute("CREATE TABLE history(row text)")
         self.writes = 0
+        self.before_commit = Mock()
 
     def history(self):
         return {"databaseOid": "42", "history": [json.loads(r[0]) for r in self.conn.execute(
             "SELECT row FROM history ORDER BY rowid")] or None}
 
-    def apply_one(self, before, row, raw):
-        self.writes += 1
+    def apply_one(self, before, row, raw, *, commit_guard=None):
         with self.conn:
             self.conn.execute("BEGIN")
             assert self.history() == before
@@ -46,6 +47,75 @@ class SQLiteDatabase:
             except sqlite3.DatabaseError:
                 raise mandate.Held("SEMANTIC_DATABASE_MIGRATION_HELD") from None
             self.conn.execute("INSERT INTO history VALUES (?)", (json.dumps(row),))
+            self.before_commit(row)
+            if commit_guard is not None:
+                db.check_commit_window(commit_guard)
+        self.writes += 1
+
+
+class CommitWindow(unittest.TestCase):
+    def exercise(self, *, expires_before_commit):
+        connection = db.Database.__new__(db.Database)
+        connection.args = ["fixture-psql"]
+        process = Mock()
+        process.stdin.fileno.return_value = 10
+        process.stdout.fileno.return_value = 11
+        process.poll.return_value = 0
+        io = Mock()
+        io.select.return_value = [True]
+        events = []
+        closes = executor_tests.R3_WINDOW["closesAt"]
+        now = closes - 1
+
+        def write(fd, data):
+            self.assertEqual(fd, 10)
+            events.append(bytes(data))
+            return len(data)
+
+        def ready(fd, limit):
+            nonlocal now
+            self.assertEqual(fd, 11)
+            events.append("ready")
+            if expires_before_commit:
+                now = closes
+            return b"OUF_MIGRATION_READY\n"[:limit]
+
+        def guard():
+            events.append("guard")
+            mandate.check_r3_window()
+
+        def finish(*, timeout):
+            nonlocal now
+            self.assertGreater(timeout, 0)
+            self.assertEqual(events[-1], b"COMMIT;\n")
+            now = closes
+            return 0
+
+        process.wait.side_effect = finish
+        with patch.object(mandate, "r3_window", return_value=executor_tests.R3_WINDOW), \
+                patch.object(mandate, "time") as clock, \
+                patch.object(db.subprocess, "Popen") as launch, patch.object(db, "DefaultSelector") as selector, \
+                patch.object(db, "os") as pipes:
+            clock.time.side_effect = lambda: now
+            launch.return_value.__enter__.return_value = process
+            selector.return_value.__enter__.return_value = io
+            pipes.write.side_effect = write
+            pipes.read.side_effect = ready
+            if expires_before_commit:
+                with self.assertRaisesRegex(db.CommitHeld, "^R3_WINDOW_CLOSED$"):
+                    connection.guarded_commit("BEGIN;\n", guard)
+            else:
+                connection.guarded_commit("BEGIN;\n", guard)
+        self.assertEqual(events, [b"BEGIN;\nSELECT 'OUF_MIGRATION_READY';\n", "ready", "guard"]
+                         + ([] if expires_before_commit else [b"COMMIT;\n"]))
+        process.stdin.close.assert_called()
+        self.assertEqual(now, closes)
+
+    def test_open_window_allows_commit_to_finish_after_expiry(self):
+        self.exercise(expires_before_commit=False)
+
+    def test_expiry_after_sql_prevents_commit(self):
+        self.exercise(expires_before_commit=True)
 
 
 class SemanticDatabase(unittest.TestCase):
@@ -102,8 +172,8 @@ class SemanticDatabase(unittest.TestCase):
 
     def test_reconcile_committed_row_after_process_loss_in_a_fresh_dispatch(self):
         write = self.database.apply_one
-        def crash(*args):
-            write(*args)
+        def crash(*args, **kwargs):
+            write(*args, **kwargs)
             raise KeyboardInterrupt
         with patch.object(self.database, "apply_one", side_effect=crash), self.assertRaises(KeyboardInterrupt):
             self.apply()
@@ -210,3 +280,98 @@ class SemanticDatabase(unittest.TestCase):
                     op.execute("review")
                     op.finish.assert_called_once()
                     op.retained.assert_called_with(plan)
+
+    def after_expired_commit(self, recover):
+        def exercise(fixture):
+            fixture.cfg["semanticDatabase"] = dict(postgresCid="d"*64, socket="/tmp", user="fixture",
+                                                   database="fixture", schema="test")
+            pipeline.admit.return_value.update(migrations=self.manifest, newMigrations=self.manifest[1:])
+            fixture.engine.call.return_value["Config"]["Env"].append("SPRING_FLYWAY_ENABLED=false")
+            start_gate = fixture.engine.start_gate.side_effect
+            process = fixture.engine.process.side_effect
+
+            def started(cid, *args):
+                start_gate(cid, *args)
+                fixture.containers[cid]["State"]["StartedAt"] = "fixture-epoch"
+
+            fixture.engine.start_gate.side_effect = started
+            fixture.engine.process.side_effect = lambda cid, *args: {
+                **process(cid, *args), "startedAt": fixture.containers[cid]["State"].get("StartedAt")}
+
+            def stage(run, direction, cid):
+                cutover, _, _ = fixture.make_cutover(run, direction, cid, False)
+                plan = cutover.execute("review-plan")
+                cutover.req.update(phase="apply", digest=plan["digest"])
+                return cutover, plan, cutover.execute("review-apply")
+
+            forward, _, result = stage("101", "forward", fixture.new)
+            self.assertEqual(result["pending"], self.rows[1:])
+
+            def expire_on_last_row(row):
+                if row == self.rows[2]:
+                    fixture.clock.time.return_value = executor_tests.R3_WINDOW["closesAt"]
+
+            self.database.before_commit.side_effect = expire_on_last_row
+            forward.req.update(phase="migrate", digest=result["digest"])
+            with self.assertRaisesRegex(db.CommitHeld, "^R3_WINDOW_CLOSED$") as error:
+                forward.execute("review-migrate")
+            self.assertIn("status=HELD phase=before-commit", error.exception.public_context)
+            self.assertIn("operator_action=", error.exception.public_context)
+            held = forward.record("migration-commit.held")
+            self.assertEqual((held["status"], held["reason"]), ("HELD", "R3_WINDOW_CLOSED"))
+            failure, = fixture.root.rglob("*.failure")
+            self.assertEqual(store.read(failure)["reason"], "R3_WINDOW_CLOSED")
+            self.assertFalse((forward.path / "migrate.complete").exists())
+            self.assertEqual(self.database.history()["history"], self.rows[:2])
+            self.assertEqual(fixture.process_kinds[fixture.new], "GATE_WAITING")
+
+            new_window = {**executor_tests.R3_WINDOW, "opensAt": 120, "closesAt": 130}
+            store.save(fixture.root / "window", new_window, replace=True)
+            fixture.clock.time.return_value = new_window["opensAt"]
+            self.database.before_commit.reset_mock(side_effect=True)
+            with self.assertRaisesRegex(mandate.Held, "R3_WINDOW_DRIFT"):
+                forward.execute("review-migrate")
+            recover(fixture, stage)
+
+        with patch.object(db, "Database", return_value=self.database):
+            executor_tests.RoundTrip.round_trip(self, signed=False, backend_dns=True,
+                                                migrations=list(self.scripts)[1:], exercise=exercise)
+
+    def test_resume_in_new_window_reconciles_committed_prefix(self):
+        def recover(fixture, stage):
+            resumed, plan, result = stage("102", "forward", fixture.new)
+            self.assertEqual(plan["appliedMigrations"], self.rows[:2])
+            self.assertEqual(result["pending"], self.rows[2:])
+            resumed.req.update(phase="migrate", digest=result["digest"])
+            # The final commit may complete after close, with a durable receipt.
+            original_apply = self.database.apply_one
+
+            def commit_then_expire(*args, **kwargs):
+                original_apply(*args, **kwargs)
+                fixture.clock.time.return_value = resumed.record("plan")["r3Window"]["closesAt"]
+
+            with patch.object(self.database, "apply_one", side_effect=commit_then_expire):
+                resumed.execute("review-migrate")
+            self.assertTrue((resumed.path / "migrate.complete").exists())
+            self.assertEqual(self.database.history()["history"], self.rows)
+            self.database.before_commit.assert_called_once_with(self.rows[2])
+            self.assertEqual(fixture.process_kinds[fixture.new], "GATE_WAITING")
+
+        self.after_expired_commit(recover)
+
+    def test_return_to_predecessor_reviews_applied_migrations(self):
+        def recover(fixture, stage):
+            returned, plan, result = stage("102", "return", fixture.old)
+            self.assertEqual(plan["appliedMigrations"], self.rows[:2])
+            returned.req.update(phase="sign", digest=result["digest"])
+            with patch.object(self.database, "history", return_value={"databaseOid": "42", "history": self.rows}), \
+                    self.assertRaisesRegex(mandate.Held, "MIGRATION_RECOVERY_HISTORY_DRIFT"):
+                returned.execute("review-sign")
+            self.assertFalse((returned.path / "sign.review").exists())
+            self.assertEqual(returned.execute("review-sign")["readiness"], "UP")
+            self.assertEqual(fixture.engine.inspect("app")["Id"], fixture.old)
+            self.assertEqual(fixture.process_kinds[fixture.old], "APPLICATION_RUNNING")
+            self.assertEqual(self.database.history()["history"], self.rows[:2])
+            self.database.before_commit.assert_not_called()
+
+        self.after_expired_commit(recover)

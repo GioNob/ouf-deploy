@@ -57,10 +57,13 @@ class Cutover:
         need(self.window is not None, "R3_WINDOW_UNPROVEN")
         return check_r3_window(self.window)
 
-    def with_window(self, plan):
+    def with_window(self, plan, *, reviewed=None):
         if self.window_guard is None:
             return plan
-        return {**plan, "r3Window": self.window}
+        plan = {**plan, "r3Window": self.window}
+        if reviewed is not None and "migrationRecovery" in reviewed:
+            plan["migrationRecovery"] = reviewed["migrationRecovery"]
+        return plan
 
     @property
     def source_head(self):
@@ -516,7 +519,7 @@ class Cutover:
                    and v.get("IPAMConfig") == endpoints[k].get("IPAMConfig") for k, v in networks.items())
 
     def restore_stage(self, plan, sup):
-        need(self.with_window(self.restore_plan(plan["head"])) == plan, "RETURN_RECOVERY_DRIFT")
+        need(self.with_window(self.restore_plan(plan["head"]), reviewed=plan) == plan, "RETURN_RECOVERY_DRIFT")
         source, cid = plan["source"], plan["old"]
         candidate = plan["candidate"]
         self.publish(plan, replace=True)
@@ -793,7 +796,7 @@ class Cutover:
 
     def prepare_stage(self, plan):
         if "committedFrom" in plan:
-            need(self.with_window(self.committed_plan()) == plan, "SIGNED_PLAN_DRIFT")
+            need(self.with_window(self.committed_plan(), reviewed=plan) == plan, "SIGNED_PLAN_DRIFT")
             stage = read(self.root / plan["committedFrom"] / "stage")
             return {**stage, "parent": digest(plan), "issue": None}
         version = plan["head"]
@@ -804,7 +807,7 @@ class Cutover:
             need(self.pointer("forward") == plan["forwardOwner"], "TRANSACTION_SUPERSEDED")
         if "resume" in plan:
             current = self.resume_gated(version)
-            need(self.with_window(current) == plan, "GATED_PLAN_DRIFT")
+            need(self.with_window(current, reviewed=plan) == plan, "GATED_PLAN_DRIFT")
             staged = plan["resume"]
             save(self.root / (direction + "-stage"), {"run": self.req["run"]}, replace=True)
             return self.issuance_stage(plan, staged["cid"], staged["target"], self.supervisor(version))
@@ -929,7 +932,7 @@ class Cutover:
 
     def finish(self, plan, stage):
         if "committedFrom" in plan:
-            need(self.with_window(self.committed_plan()) == plan, "SIGNED_PLAN_DRIFT")
+            need(self.with_window(self.committed_plan(), reviewed=plan) == plan, "SIGNED_PLAN_DRIFT")
             original = self.root / plan["committedFrom"]
             frozen = read(original / "stage")
             return self.finish_issued(plan, frozen, Journal(original, guard=self.window_guard),
@@ -1136,17 +1139,36 @@ class Cutover:
              and self.engine.process(stage["cid"], stage["profile"], "GATE_WAITING") == stage["generation"],
              "MIGRATION_STAGE_DRIFT")
         self.retained(plan)
-        if self.window_guard is not None:
-            self.check_window()
 
     def staged_scripts(self, plan, stage):
         self.migration_guard(plan, stage)
+        if self.window_guard is not None:
+            self.check_window()
         doc = self.engine.inspect(stage["cid"])
         need(doc["Id"] == stage["cid"] and doc["State"]["Pid"] == stage["generation"]["pid"]
              and doc["State"]["StartedAt"] == stage["generation"]["startedAt"]
              and doc["Image"] == plan["successorImage"]["ci"]["imageId"]
              and database.route(doc["Config"]) == "governed-sql", "MIGRATION_STAGE_DRIFT")
         return database.reviewed(doc, plan["successorImage"]["migrations"])
+
+    def migration_hold_path(self):
+        # The forward owner survives a fresh gated-stage dispatch and archival.
+        return self.root / self.owner("forward") / "migration-commit.held"
+
+    def migration_recovery(self):
+        if self.window_guard is None or not any((self.root / name).is_file()
+                                               for name in ("forward", "completed-forward")):
+            return None
+        path = self.migration_hold_path()
+        if not path.is_file():
+            return None
+        held = read(path)
+        applied = database.applied_migrations(database.Database(self.cfg), held["database"])
+        return {"hold": digest(held), "applied": applied}
+
+    def verify_migration_recovery(self, plan):
+        if "migrationRecovery" in plan:
+            need(self.migration_recovery() == plan["migrationRecovery"], "MIGRATION_RECOVERY_HISTORY_DRIFT")
 
     def interruption_context(self):
         direction = self.req["direction"]
@@ -1200,9 +1222,16 @@ class Cutover:
             if self.window_guard is not None:
                 self.window = r3_window()
             plan = self.with_window(self.initial())
+            if "resume" in plan or not self.forward:
+                recovery = self.migration_recovery()
+                if recovery is not None:
+                    self.check_window()
+                    plan["migrationRecovery"] = recovery
             save(self.path / "plan", plan)
             response = {"digest": digest(plan), "queueCount": len(plan["queue"]), "queueDigest": digest(plan["queue"]),
                         "queue": review_rows(plan["queue"])}
+            if "migrationRecovery" in plan:
+                response["appliedMigrations"] = plan["migrationRecovery"]["applied"]
             if self.forward and self.next_release:
                 response["returnAfterIssue"] = "available"
                 response["returnSequence"] = plan["head"] + 2
@@ -1236,12 +1265,17 @@ class Cutover:
             if self.next_release and self.forward:
                 self.bind_return(plan["head"])
             need(self.req["digest"] == digest(plan), "APPROVED_PLAN_DRIFT")
+            self.verify_migration_recovery(plan)
             accept()
             stage = self.prepare_stage(plan)
             if (self.forward and "successorImage" in plan and "committedFrom" not in plan
                     and database.route(plan["request"]) == "governed-sql"):
                 rows, scripts = self.staged_scripts(plan, stage)
-                stage["databaseMigration"] = database.proposal(database.Database(self.cfg), rows, scripts)
+                proof = database.proposal(database.Database(self.cfg), rows, scripts)
+                if "migrationRecovery" in plan:
+                    need(rows[:proof["applied"]] == plan["migrationRecovery"]["applied"],
+                         "MIGRATION_RECOVERY_HISTORY_DRIFT")
+                stage["databaseMigration"] = proof
             save(self.path / "stage", stage)
             migration = migration_review(plan, stage)
             if migration:
@@ -1261,12 +1295,23 @@ class Cutover:
             accept()
             if "databaseMigration" in stage:
                 rows, scripts = self.staged_scripts(plan, stage)
-                database.apply(self.root, self.req["run"], database.Database(self.cfg), stage["databaseMigration"],
-                               rows, scripts, lambda: self.migration_guard(plan, stage),
-                               effect_guard=self.window_guard)
+                proof = stage["databaseMigration"]
+                try:
+                    database.apply(self.root, self.req["run"], database.Database(self.cfg), proof,
+                                   rows, scripts, lambda: self.migration_guard(plan, stage),
+                                   effect_guard=self.window_guard)
+                except database.CommitHeld as error:
+                    hold = self.migration_hold_path()
+                    if not hold.exists():
+                        save(hold, {"status": "HELD", "reason": str(error), "database": proof})
+                    error.public_context = ("status=HELD phase=before-commit "
+                                            "operator_action=review_migrations_and_choose_resume_or_return_in_new_R3_window")
+                    raise
                 save(self.path / "migrate.complete", {"migration": migration})
             return {"digest": signing}
         need(phase == "sign" and self.req["digest"] == signing, "APPROVED_ISSUANCE_DRIFT")
+        if not self.forward:
+            self.verify_migration_recovery(plan)
         if migration:
             need((self.path / "migrate.review").is_file() and
                  self.record("migrate.review")["request"] == {**self.req, "phase": "migrate", "digest": migration},

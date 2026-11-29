@@ -1,13 +1,27 @@
 """Governed Semantic SQL migrations. Only inventory identifiers leave the executor."""
 import hashlib
 import json
+import os
 import re
+from selectors import DefaultSelector, EVENT_READ, EVENT_WRITE
 import subprocess
+import time
 
 from mandate import Held, digest, need
 from module_release import flyway
 from module_release.contract import valid_semantic_database
 from store import Journal, read, save
+
+
+class CommitHeld(Held):
+    """The window check denied a COMMIT that was never sent."""
+
+
+def check_commit_window(guard):
+    try:
+        guard()
+    except Held as error:
+        raise CommitHeld(str(error)) from None
 
 
 def binding(cfg):
@@ -108,7 +122,49 @@ class Database:
     def history(self):
         return self.psql(flyway.SQL, observe=True)
 
-    def apply_one(self, before, row, raw):
+    def guarded_commit(self, sql, guard):
+        ready = b"OUF_MIGRATION_READY\n"
+        pending = memoryview((sql + "SELECT 'OUF_MIGRATION_READY';\n").encode())
+        deadline = time.monotonic() + 75
+        denied = "SEMANTIC_DATABASE_MIGRATION_HELD"
+
+        def remaining():
+            return max(0, deadline - time.monotonic())
+
+        try:
+            with subprocess.Popen(self.args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.DEVNULL, bufsize=0) as process, DefaultSelector() as io:
+                try:
+                    os.set_blocking(process.stdin.fileno(), False)
+                    io.register(process.stdin, EVENT_WRITE)
+                    while pending:
+                        need(io.select(remaining()), "SEMANTIC_DATABASE_OUTCOME_UNPROVEN")
+                        pending = pending[os.write(process.stdin.fileno(), pending):]
+                    io.unregister(process.stdin)
+                    io.register(process.stdout, EVENT_READ)
+                    received = b""
+                    while len(received) < len(ready):
+                        need(io.select(remaining()), "SEMANTIC_DATABASE_OUTCOME_UNPROVEN")
+                        chunk = os.read(process.stdout.fileno(), len(ready) - len(received))
+                        received += chunk
+                        need(chunk and ready.startswith(received), denied)
+                    # psql has finished the SQL and still owns the uncommitted transaction.
+                    check_commit_window(guard)
+                    need(os.write(process.stdin.fileno(), b"COMMIT;\n") == len(b"COMMIT;\n"), denied)
+                    process.stdin.close()
+                    need(process.wait(timeout=remaining()) == 0, denied)
+                finally:
+                    # EOF without COMMIT closes the session and rolls back the row.
+                    process.stdin.close()
+                    if process.poll() is None:
+                        try:
+                            process.wait(timeout=2)
+                        except subprocess.TimeoutExpired:
+                            process.kill()
+        except (OSError, subprocess.TimeoutExpired):
+            raise Held("SEMANTIC_DATABASE_OUTCOME_UNPROVEN") from None
+
+    def apply_one(self, before, row, raw, *, commit_guard=None):
         # Recheck the complete approved prefix *under the history-table lock*.
         # SPI executes reviewed bytes as SQL and cannot terminate our transaction.
         # The script never becomes psql input (including backslashes and variables).
@@ -120,7 +176,7 @@ class Database:
         name = row["script"]
         description = name.split("__", 1)[1][:-4].replace("_", " ")
         need(len(description) <= 200 and len(name) <= 1000, "FLYWAY_FILENAME_TOO_LONG")
-        self.psql(f"""BEGIN;
+        sql = f"""BEGIN;
 SET LOCAL lock_timeout='5s';
 SET LOCAL statement_timeout='60s';
 SET LOCAL standard_conforming_strings=on;
@@ -137,7 +193,11 @@ DO $ouf$ DECLARE started timestamptz; BEGIN
  SELECT coalesce(max(installed_rank),0)+1,'{row["version"]}','{description}','SQL','{name}',{row["checksum"]},
         current_user,floor(extract(epoch FROM (clock_timestamp()-started))*1000)::int,true FROM {table};
 END $ouf$;
-COMMIT;""")
+"""
+        if commit_guard is None:
+            self.psql(sql + "COMMIT;")
+        else:
+            self.guarded_commit(sql, commit_guard)
 
 
 def proposal(database, rows, scripts):
@@ -147,6 +207,14 @@ def proposal(database, rows, scripts):
         check_script(scripts[row["script"]])
     return {"binding": digest(database.db), "databaseOid": facts["databaseOid"], "marker": marker,
             "applied": count, "rows": rows, "inventory": digest({n: hashlib.sha256(s).hexdigest() for n, s in scripts.items()})}
+
+
+def applied_migrations(database, plan):
+    facts = database.history()
+    marker, count = prefix(facts, plan["rows"], database.db["schema"])
+    need(digest(database.db) == plan["binding"] and facts["databaseOid"] == plan["databaseOid"]
+         and marker == plan["marker"] and count >= plan["applied"], "SEMANTIC_MIGRATION_PLAN_DRIFT")
+    return plan["rows"][:count]
 
 
 def apply(root, run, database, plan, rows, scripts, guard, *, effect_guard=None):
@@ -183,8 +251,8 @@ def apply(root, run, database, plan, rows, scripts, guard, *, effect_guard=None)
         save(attempt, {"claim": digest(effect), "plan": digest(plan), "run": run})
         try:
             if effect_guard is not None:
-                effect_guard()
-            database.apply_one(before, row, scripts[row["script"]])
+                check_commit_window(effect_guard)
+            database.apply_one(before, row, scripts[row["script"]], commit_guard=effect_guard)
             now = database.history()
             need(now == {"databaseOid": plan["databaseOid"], "history": plan["marker"] + rows[:index+1]},
                  "MIGRATION_EFFECT_UNPROVEN")
