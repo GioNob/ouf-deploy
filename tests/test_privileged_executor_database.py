@@ -281,7 +281,7 @@ class SemanticDatabase(unittest.TestCase):
                     op.finish.assert_called_once()
                     op.retained.assert_called_with(plan)
 
-    def after_expired_commit(self, recover):
+    def after_expired_commit(self, recover, *, expire_in_staged_scripts=False):
         def exercise(fixture):
             fixture.cfg["semanticDatabase"] = dict(postgresCid="d"*64, socket="/tmp", user="fixture",
                                                    database="fixture", schema="test")
@@ -311,18 +311,35 @@ class SemanticDatabase(unittest.TestCase):
                 if row == self.rows[2]:
                     fixture.clock.time.return_value = executor_tests.R3_WINDOW["closesAt"]
 
+            self.database.before_commit.reset_mock()
             self.database.before_commit.side_effect = expire_on_last_row
             forward.req.update(phase="migrate", digest=result["digest"])
-            with self.assertRaisesRegex(db.CommitHeld, "^R3_WINDOW_CLOSED$") as error:
+            staged_scripts = forward.staged_scripts
+
+            def stage_scripts(plan, stage):
+                self.assertEqual(forward.record("migrate.review")["request"], forward.req)
+                if expire_in_staged_scripts:
+                    fixture.clock.time.return_value = executor_tests.R3_WINDOW["closesAt"]
+                return staged_scripts(plan, stage)
+
+            error_type = mandate.Held if expire_in_staged_scripts else db.CommitHeld
+            with patch.object(forward, "staged_scripts", side_effect=stage_scripts), \
+                    self.assertRaisesRegex(error_type, "^R3_WINDOW_CLOSED$") as error:
                 forward.execute("review-migrate")
             self.assertIn("status=HELD phase=before-commit", error.exception.public_context)
-            self.assertIn("operator_action=", error.exception.public_context)
+            self.assertIn("operator_action=review_migrations_and_choose_resume_or_return_in_new_R3_window",
+                          error.exception.public_context)
             held = forward.record("migration-commit.held")
             self.assertEqual((held["status"], held["reason"]), ("HELD", "R3_WINDOW_CLOSED"))
-            failure, = fixture.root.rglob("*.failure")
-            self.assertEqual(store.read(failure)["reason"], "R3_WINDOW_CLOSED")
+            if expire_in_staged_scripts:
+                self.assertFalse(list(fixture.root.rglob("sql-*.attempt")))
+                self.database.before_commit.assert_not_called()
+            else:
+                failure, = fixture.root.rglob("*.failure")
+                self.assertEqual(store.read(failure)["reason"], "R3_WINDOW_CLOSED")
             self.assertFalse((forward.path / "migrate.complete").exists())
-            self.assertEqual(self.database.history()["history"], self.rows[:2])
+            applied = 1 if expire_in_staged_scripts else 2
+            self.assertEqual(self.database.history()["history"], self.rows[:applied])
             self.assertEqual(fixture.process_kinds[fixture.new], "GATE_WAITING")
 
             new_window = {**executor_tests.R3_WINDOW, "opensAt": 120, "closesAt": 130}
@@ -336,6 +353,19 @@ class SemanticDatabase(unittest.TestCase):
         with patch.object(db, "Database", return_value=self.database):
             executor_tests.RoundTrip.round_trip(self, signed=False, backend_dns=True,
                                                 migrations=list(self.scripts)[1:], exercise=exercise)
+
+    def test_expiry_in_staged_scripts_requires_migration_history_in_new_plan(self):
+        def recover(fixture, stage):
+            recovery, _, _ = fixture.make_cutover("102", "return", fixture.old, False)
+            drifted = dict(self.rows[0], checksum=self.rows[0]["checksum"] + 1)
+            with patch.object(self.database, "history", return_value={"databaseOid": "42", "history": [drifted]}), \
+                    self.assertRaisesRegex(mandate.Held, "FLYWAY_HISTORY_NOT_EXACT_PREFIX"):
+                recovery.execute("review-plan")
+            self.assertFalse((recovery.path / "plan").exists())
+            _, plan, _ = stage("103", "return", fixture.old)
+            self.assertEqual(plan["appliedMigrations"], self.rows[:1])
+
+        self.after_expired_commit(recover, expire_in_staged_scripts=True)
 
     def test_resume_in_new_window_reconciles_committed_prefix(self):
         def recover(fixture, stage):

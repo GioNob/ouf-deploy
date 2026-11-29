@@ -1294,13 +1294,15 @@ class Cutover:
             need(migration and self.req["digest"] == migration, "APPROVED_MIGRATION_DRIFT")
             accept()
             if "databaseMigration" in stage:
-                rows, scripts = self.staged_scripts(plan, stage)
                 proof = stage["databaseMigration"]
                 try:
+                    rows, scripts = self.staged_scripts(plan, stage)
                     database.apply(self.root, self.req["run"], database.Database(self.cfg), proof,
                                    rows, scripts, lambda: self.migration_guard(plan, stage),
                                    effect_guard=self.window_guard)
-                except database.CommitHeld as error:
+                except Held as error:
+                    if not isinstance(error, database.CommitHeld) and str(error) != "R3_WINDOW_CLOSED":
+                        raise
                     hold = self.migration_hold_path()
                     if not hold.exists():
                         save(hold, {"status": "HELD", "reason": str(error), "database": proof})
