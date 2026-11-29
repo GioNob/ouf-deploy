@@ -70,6 +70,25 @@ sys.stdout.buffer.write(str(response.status).encode() + b'\\n' + body)
                 validate(p)
 
 
+def make_certificates(root, server_name):
+    def openssl(*args):
+        subprocess.run(["openssl", *args], cwd=root, check=True,
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+
+    key_args = ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes"]
+    for ca in ("ca", "other-ca"):
+        openssl("req", "-x509", *key_args, "-days", "1", "-subj", "/CN=" + ca,
+                "-addext", "basicConstraints=critical,CA:TRUE", "-keyout", ca + ".key", "-out", ca + ".pem")
+    for cert, usage in (("server", "serverAuth"), ("client", "clientAuth")):
+        extensions = "extendedKeyUsage=" + usage + "\n"
+        if cert == "server":
+            extensions += "subjectAltName=DNS:" + server_name + "\n"
+        (root / "extensions").write_text(extensions, encoding="ascii")
+        openssl("req", "-new", *key_args, "-subj", "/CN=" + cert, "-keyout", cert + ".key", "-out", cert + ".csr")
+        openssl("x509", "-req", "-in", cert + ".csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-CAcreateserial",
+                "-days", "1", "-extfile", "extensions", "-out", cert + ".pem")
+
+
 @unittest.skipUnless(shutil.which("openssl") and ssl.HAS_TLSv1_3, "requires openssl CLI and Python TLS 1.3")
 class ReadinessHTTPS(unittest.TestCase):
     @classmethod
@@ -78,22 +97,7 @@ class ReadinessHTTPS(unittest.TestCase):
         cls.addClassCleanup(directory.cleanup)
         cls.root = Path(directory.name)
 
-        def openssl(*args):
-            subprocess.run(["openssl", *args], cwd=cls.root, check=True,
-                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-
-        key_args = ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes"]
-        for ca in ("ca", "other-ca"):
-            openssl("req", "-x509", *key_args, "-days", "1", "-subj", "/CN=" + ca,
-                    "-addext", "basicConstraints=critical,CA:TRUE", "-keyout", ca + ".key", "-out", ca + ".pem")
-        for cert, usage in (("server", "serverAuth"), ("client", "clientAuth")):
-            extensions = "extendedKeyUsage=" + usage + "\n"
-            if cert == "server":
-                extensions += "subjectAltName=DNS:" + SERVER_NAME + "\n"
-            (cls.root / "extensions").write_text(extensions, encoding="ascii")
-            openssl("req", "-new", *key_args, "-subj", "/CN=" + cert, "-keyout", cert + ".key", "-out", cert + ".csr")
-            openssl("x509", "-req", "-in", cert + ".csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-CAcreateserial",
-                    "-days", "1", "-extfile", "extensions", "-out", cert + ".pem")
+        make_certificates(cls.root, SERVER_NAME)
 
     @contextmanager
     def listener(self, *, version=ssl.TLSVersion.TLSv1_3, mtls=False, status=204, body=b""):

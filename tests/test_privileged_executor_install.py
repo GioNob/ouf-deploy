@@ -32,6 +32,9 @@ class Bootstrap(unittest.TestCase):
         key.write_bytes(os.urandom(32))
         self.path = tmp / "private.json"
         cfg = json.loads((ROOT / "docs/privileged-executor.example.json").read_bytes())
+        # The T2 release fixture materializes these optional installation profiles.
+        for name in ("gateway-authority", "gateway-iam-adapter"):
+            del cfg["modules"][name]
         cfg.update(fingerprintKeyFile=str(key), repository="fixture/repo", repositoryId=1, environmentId=2, reviewerIds=[3], commit="a"*40,
                    runner="runner", readinessPort=8080, installRoot=str(tmp), leaseJournal=str(tmp/"lease"),
                    socket=str(tmp/"docker.sock"))

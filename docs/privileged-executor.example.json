@@ -159,6 +159,416 @@
     "values": {"example.binding": "<private installation value>"}
   },
   "modules": {
+    "gateway-authority": {
+      "schema": "ouf.module-release.v1",
+      "module": "gateway-authority",
+      "container": "<nome servizio authority>",
+      "retainedName": "<nome predecessore conservato authority>",
+      "failedName": "<nome candidato ritirato authority>",
+      "networks": {
+        "<rete privata del servizio>": {
+          "ipv4": "<IPv4 privata authority>",
+          "aliases": [
+            "<alias DNS nel certificato authority>"
+          ]
+        }
+      },
+      "install": {
+        "user": "65532:65532",
+        "groupAdd": [
+          "<GID host gruppo store authority>"
+        ],
+        "failedName": "<nome prima installazione isolata authority>",
+        "readonlyRootfs": true,
+        "bindRoots": [
+          "<radice host store authority>",
+          "<radice host file privati authority>"
+        ],
+        "binds": [
+          {
+            "source": "<directory host store authority>",
+            "target": "<directory container store authority>",
+            "mode": "rw"
+          },
+          {
+            "source": "<file host configurazione JSON authority>",
+            "target": "<file container configurazione JSON authority>",
+            "mode": "ro",
+            "sha256": "<SHA-256 file configurazione JSON authority>"
+          },
+          {
+            "source": "<file host certificato server listener>",
+            "target": "<file container certificato server listener>",
+            "mode": "ro",
+            "sha256": "<SHA-256 file certificato server listener>"
+          },
+          {
+            "source": "<file host chiave server listener>",
+            "target": "<file container chiave server listener>",
+            "mode": "ro",
+            "sha256": "<SHA-256 file chiave server listener>"
+          },
+          {
+            "source": "<file host CA client listener>",
+            "target": "<file container CA client listener>",
+            "mode": "ro",
+            "sha256": "<SHA-256 file CA client listener>"
+          },
+          {
+            "source": "<file host manifest immutabile candidato MCP>",
+            "target": "<file container manifest immutabile candidato MCP>",
+            "mode": "ro",
+            "sha256": "<SHA-256 file manifest immutabile candidato MCP>"
+          },
+          {
+            "source": "<file host chiave delega>",
+            "target": "<file container chiave delega>",
+            "mode": "ro",
+            "sha256": "<SHA-256 file chiave delega>"
+          },
+          {
+            "source": "<file host adattatore IAM CA>",
+            "target": "<file container adattatore IAM CA>",
+            "mode": "ro",
+            "sha256": "<SHA-256 file adattatore IAM CA>"
+          },
+          {
+            "source": "<file host adattatore IAM certificato client>",
+            "target": "<file container adattatore IAM certificato client>",
+            "mode": "ro",
+            "sha256": "<SHA-256 file adattatore IAM certificato client>"
+          },
+          {
+            "source": "<file host adattatore IAM chiave client>",
+            "target": "<file container adattatore IAM chiave client>",
+            "mode": "ro",
+            "sha256": "<SHA-256 file adattatore IAM chiave client>"
+          },
+          {
+            "source": "<file host MCP prenotazioni e rinnovo CA>",
+            "target": "<file container MCP prenotazioni e rinnovo CA>",
+            "mode": "ro",
+            "sha256": "<SHA-256 file MCP prenotazioni e rinnovo CA>"
+          },
+          {
+            "source": "<file host MCP prenotazioni e rinnovo certificato client>",
+            "target": "<file container MCP prenotazioni e rinnovo certificato client>",
+            "mode": "ro",
+            "sha256": "<SHA-256 file MCP prenotazioni e rinnovo certificato client>"
+          },
+          {
+            "source": "<file host MCP prenotazioni e rinnovo chiave client>",
+            "target": "<file container MCP prenotazioni e rinnovo chiave client>",
+            "mode": "ro",
+            "sha256": "<SHA-256 file MCP prenotazioni e rinnovo chiave client>"
+          },
+          {
+            "source": "<file host esecuzione governata CA>",
+            "target": "<file container esecuzione governata CA>",
+            "mode": "ro",
+            "sha256": "<SHA-256 file esecuzione governata CA>"
+          },
+          {
+            "source": "<file host esecuzione governata certificato client>",
+            "target": "<file container esecuzione governata certificato client>",
+            "mode": "ro",
+            "sha256": "<SHA-256 file esecuzione governata certificato client>"
+          },
+          {
+            "source": "<file host esecuzione governata chiave client>",
+            "target": "<file container esecuzione governata chiave client>",
+            "mode": "ro",
+            "sha256": "<SHA-256 file esecuzione governata chiave client>"
+          }
+        ],
+        "tmpfs": [
+          {
+            "target": "/tmp",
+            "options": "nosuid,nodev,noexec,size=<dimensione tmpfs>"
+          }
+        ],
+        "env": [
+          {
+            "name": "OUF_ANALYSIS_CONFIG",
+            "value": "<file container configurazione JSON authority>"
+          },
+          {
+            "name": "OUF_HOST_ADDRESS",
+            "value": "<IPv4 privata authority>"
+          },
+          {
+            "name": "OUF_HOST_PORT",
+            "value": "<porta HTTPS privata authority come intero>"
+          },
+          {
+            "name": "OUF_HOST_PROCESSES",
+            "value": "<capacity.processes effettivo come intero>"
+          },
+          {
+            "name": "OUF_HOST_THREADS",
+            "value": "<capacity.threadsPerProcess effettivo come intero>"
+          },
+          {
+            "name": "OUF_HOST_CONNECTIONS",
+            "value": "<capacity.instanceConnections effettivo come intero>"
+          },
+          {
+            "name": "OUF_HOST_CERT_FILE",
+            "value": "<file container certificato server listener>"
+          },
+          {
+            "name": "OUF_HOST_KEY_FILE",
+            "value": "<file container chiave server listener>"
+          },
+          {
+            "name": "OUF_HOST_CLIENT_CA_FILE",
+            "value": "<file container CA client listener>"
+          },
+          {
+            "name": "OUF_HOST_IDENTITY_FIELD",
+            "value": "<campo identita del certificato client: subject-cn o san-uri>"
+          },
+          {
+            "name": "OUF_HOST_PROBE_PRINCIPAL",
+            "value": "<identita TLS del certificato sonda authority>"
+          }
+        ]
+      },
+      "gate": {
+        "executable": "python3.13",
+        "command": [
+          "python",
+          "/app/entrypoint.py",
+          "authority"
+        ]
+      },
+      "migration": {
+        "mode": "none",
+        "rollbackCompatible": false
+      },
+      "readyReturn": true,
+      "readiness": {
+        "path": "/health/ready",
+        "port": "<porta HTTPS privata authority come intero>",
+        "acceptStatus": [
+          204
+        ],
+        "attempts": "<numero tentativi come intero>",
+        "tls": {
+          "address": "<IPv4 privata authority>",
+          "serverName": "<alias DNS nel certificato authority>",
+          "caFile": "<file host CA server authority per la sonda>",
+          "clientCertFile": "<file host certificato client sonda authority>",
+          "clientKeyFile": "<file host chiave client sonda authority>"
+        }
+      },
+      "inbox": "<directory inbox comune dei trasporti>",
+      "journal": "<directory journal privato authority>",
+      "dockerSocket": "<socket Docker host>",
+      "nsenter": "<eseguibile nsenter host>",
+      "ci": {
+        "repository": "<repository publisher Gateway approvato>",
+        "workflow": "ci.yml",
+        "pullRequest": "<numero PR approvata come intero>",
+        "sourceCommit": "<SHA commit sorgente revisionato>",
+        "sourceTree": "<SHA albero sorgente revisionato>",
+        "manifestSchema": "<schema del manifest governato Gateway>",
+        "imageName": "<nome immagine Gateway nel manifest senza tag>",
+        "runId": "<ID run CI come intero>",
+        "runAttempt": "<tentativo CI come intero>",
+        "artifactId": "<ID artefatto come intero>",
+        "zipSha256": "<SHA-256 ZIP artefatto>",
+        "imageId": "sha256:<ID immagine Engine approvato>",
+        "artifactPrefix": "gateway-authority-image"
+      }
+    },
+    "gateway-iam-adapter": {
+      "schema": "ouf.module-release.v1",
+      "module": "gateway-iam-adapter",
+      "container": "<nome servizio iam-adapter>",
+      "retainedName": "<nome predecessore conservato iam-adapter>",
+      "failedName": "<nome candidato ritirato iam-adapter>",
+      "networks": {
+        "<rete privata del servizio>": {
+          "ipv4": "<IPv4 privata iam-adapter>",
+          "aliases": [
+            "<alias DNS nel certificato iam-adapter>"
+          ]
+        }
+      },
+      "install": {
+        "user": "65532:65532",
+        "groupAdd": [
+          "<GID host gruppo store iam-adapter>"
+        ],
+        "failedName": "<nome prima installazione isolata iam-adapter>",
+        "readonlyRootfs": true,
+        "bindRoots": [
+          "<radice host store iam-adapter>",
+          "<radice host file privati iam-adapter>"
+        ],
+        "binds": [
+          {
+            "source": "<directory host store iam-adapter>",
+            "target": "<directory container store iam-adapter>",
+            "mode": "rw"
+          },
+          {
+            "source": "<file host configurazione JSON iam-adapter>",
+            "target": "<file container configurazione JSON iam-adapter>",
+            "mode": "ro",
+            "sha256": "<SHA-256 file configurazione JSON iam-adapter>"
+          },
+          {
+            "source": "<file host certificato server listener>",
+            "target": "<file container certificato server listener>",
+            "mode": "ro",
+            "sha256": "<SHA-256 file certificato server listener>"
+          },
+          {
+            "source": "<file host chiave server listener>",
+            "target": "<file container chiave server listener>",
+            "mode": "ro",
+            "sha256": "<SHA-256 file chiave server listener>"
+          },
+          {
+            "source": "<file host CA client listener>",
+            "target": "<file container CA client listener>",
+            "mode": "ro",
+            "sha256": "<SHA-256 file CA client listener>"
+          },
+          {
+            "source": "<file host profilo IAM 55m>",
+            "target": "<file container profilo IAM 55m>",
+            "mode": "ro",
+            "sha256": "<SHA-256 file profilo IAM 55m>"
+          },
+          {
+            "source": "<file host segreto resource server>",
+            "target": "<file container segreto resource server>",
+            "mode": "ro",
+            "sha256": "<SHA-256 file segreto resource server>"
+          },
+          {
+            "source": "<file host CA Keycloak>",
+            "target": "<file container CA Keycloak>",
+            "mode": "ro",
+            "sha256": "<SHA-256 file CA Keycloak>"
+          },
+          {
+            "source": "<file host certificato client Keycloak opzionale>",
+            "target": "<file container certificato client Keycloak opzionale>",
+            "mode": "ro",
+            "sha256": "<SHA-256 file certificato client Keycloak opzionale>"
+          },
+          {
+            "source": "<file host chiave client Keycloak opzionale>",
+            "target": "<file container chiave client Keycloak opzionale>",
+            "mode": "ro",
+            "sha256": "<SHA-256 file chiave client Keycloak opzionale>"
+          }
+        ],
+        "tmpfs": [
+          {
+            "target": "/tmp",
+            "options": "nosuid,nodev,noexec,size=<dimensione tmpfs>"
+          }
+        ],
+        "env": [
+          {
+            "name": "OUF_KEYCLOAK_DECISIONS_CONFIG",
+            "value": "<file container configurazione JSON iam-adapter>"
+          },
+          {
+            "name": "OUF_HOST_ADDRESS",
+            "value": "<IPv4 privata iam-adapter>"
+          },
+          {
+            "name": "OUF_HOST_PORT",
+            "value": "<porta HTTPS privata iam-adapter come intero>"
+          },
+          {
+            "name": "OUF_HOST_PROCESSES",
+            "value": "<numero processi iam-adapter come intero>"
+          },
+          {
+            "name": "OUF_HOST_THREADS",
+            "value": "<thread per processo iam-adapter come intero>"
+          },
+          {
+            "name": "OUF_HOST_CONNECTIONS",
+            "value": "<connessioni totali iam-adapter come intero divisibile per i processi>"
+          },
+          {
+            "name": "OUF_HOST_CERT_FILE",
+            "value": "<file container certificato server listener>"
+          },
+          {
+            "name": "OUF_HOST_KEY_FILE",
+            "value": "<file container chiave server listener>"
+          },
+          {
+            "name": "OUF_HOST_CLIENT_CA_FILE",
+            "value": "<file container CA client listener>"
+          },
+          {
+            "name": "OUF_HOST_IDENTITY_FIELD",
+            "value": "<campo identita del certificato client: subject-cn o san-uri>"
+          },
+          {
+            "name": "OUF_HOST_PROBE_PRINCIPAL",
+            "value": "<identita TLS del certificato sonda iam-adapter, distinta da gatewayTlsPrincipal>"
+          }
+        ]
+      },
+      "gate": {
+        "executable": "python3.13",
+        "command": [
+          "python",
+          "/app/entrypoint.py",
+          "iam-adapter"
+        ]
+      },
+      "migration": {
+        "mode": "none",
+        "rollbackCompatible": false
+      },
+      "readyReturn": true,
+      "readiness": {
+        "path": "/health/ready",
+        "port": "<porta HTTPS privata iam-adapter come intero>",
+        "acceptStatus": [
+          204
+        ],
+        "attempts": "<numero tentativi come intero>",
+        "tls": {
+          "address": "<IPv4 privata iam-adapter>",
+          "serverName": "<alias DNS nel certificato iam-adapter>",
+          "caFile": "<file host CA server iam-adapter per la sonda>",
+          "clientCertFile": "<file host certificato client sonda iam-adapter>",
+          "clientKeyFile": "<file host chiave client sonda iam-adapter>"
+        }
+      },
+      "inbox": "<directory inbox comune dei trasporti>",
+      "journal": "<directory journal privato iam-adapter>",
+      "dockerSocket": "<socket Docker host>",
+      "nsenter": "<eseguibile nsenter host>",
+      "ci": {
+        "repository": "<repository publisher Gateway approvato>",
+        "workflow": "ci.yml",
+        "pullRequest": "<numero PR approvata come intero>",
+        "sourceCommit": "<SHA commit sorgente revisionato>",
+        "sourceTree": "<SHA albero sorgente revisionato>",
+        "manifestSchema": "<schema del manifest governato Gateway>",
+        "imageName": "<nome immagine Gateway nel manifest senza tag>",
+        "runId": "<ID run CI come intero>",
+        "runAttempt": "<tentativo CI come intero>",
+        "artifactId": "<ID artefatto come intero>",
+        "zipSha256": "<SHA-256 ZIP artefatto>",
+        "imageId": "sha256:<ID immagine Engine approvato>",
+        "artifactPrefix": "gateway-authority-image"
+      }
+    },
     "onboarding": {
       "schema": "ouf.module-release.v1",
       "module": "onboarding",

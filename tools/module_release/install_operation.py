@@ -580,3 +580,8 @@ def public_ci(ci):
     if not structured_secret(ci):
         return ci
     return {k: v for k, v in ci.items() if k in CI_COORDINATES or k == "artifactPrefix"}
+
+
+def public_review(plan):
+    # Keep the journaled plan intact for digest verification and resume.
+    return {key: value for key, value in plan["review"].items() if key != "networks"}

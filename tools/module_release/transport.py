@@ -9,14 +9,14 @@ import re
 import tempfile
 from urllib.parse import urlsplit
 
-from .contract import (SEMANTIC_SCHEMA, VERTICAL_MOCK_SCHEMA, Held, checksum, package, require, valid_repository,
-                       validate_ci, validate_vertical_mock_ci)
-from .provenance import select_artifact, verify_tested_tree
+from .contract import SEMANTIC_SCHEMA, VERTICAL_MOCK_SCHEMA, Held, checksum, package, require, valid_repository, validate_ci
+from .provenance import (LEGACY_MODULES, PINNED_MODULES, PUBLISHER_RECEIPT_MODULES, select_artifact,
+                         validate_transport_publisher, verify_tested_tree)
 
 
 API_LIMIT = 4 << 20
 CHUNK = 1 << 20
-PINNED_MODULES = ("udp", "ingestion", "vertical-mock")
+LEGACY_MODULE_METAVAR = "{" + ",".join(LEGACY_MODULES) + "}"  # Preserve the released CLI help.
 
 
 def _token():
@@ -77,14 +77,14 @@ def select(ci, run_id, artifact_id, api, *, artifact_prefix=None):
 
 
 def transport(profile, run_id, artifact_id, inbox):
-    mock = profile.get("module") == "vertical-mock"
-    if profile["ci"].get("manifestSchema") == VERTICAL_MOCK_SCHEMA:
-        require(mock, "MODULE_PROFILE_MISMATCH")
-    if mock:
-        validate_vertical_mock_ci(profile["ci"])
-        require("migrationsField" not in profile, "VERTICAL_MOCK_MIGRATION_PROFILE")
-    ci = select(profile["ci"], run_id, artifact_id, github)
-    pinned = profile.get("module") in PINNED_MODULES
+    module = profile.get("module")
+    spec = profile["ci"]
+    if spec.get("manifestSchema") == VERTICAL_MOCK_SCHEMA:
+        require(module == "vertical-mock", "MODULE_PROFILE_MISMATCH")
+    if module in PUBLISHER_RECEIPT_MODULES:
+        validate_transport_publisher(profile)
+    ci = select(spec, run_id, artifact_id, github)
+    pinned = module in PINNED_MODULES
     if pinned:
         validate_ci(profile["ci"])
         require(all(ci[k] == profile["ci"][k] for k in ("runId", "runAttempt", "artifactId", "zipSha256")),
@@ -106,7 +106,7 @@ def transport(profile, run_id, artifact_id, inbox):
             with final.open("rb") as existing:
                 require(checksum(existing) == ci["zipSha256"], "EXISTING_TRANSPORT_CHANGED")
     fields = ("repository", "sourceCommit", "sourceTree", "runId", "runAttempt", "artifactId", "zipSha256")
-    if mock or ci.get("publisherFormat") == "acquisition-mcp":
+    if module in PUBLISHER_RECEIPT_MODULES or ci.get("publisherFormat") == "acquisition-mcp":
         fields += ("workflow", "pullRequest")
     if ci.get("publisherFormat") == "acquisition-mcp":
         fields += ("sourceBranch",)
@@ -115,7 +115,7 @@ def transport(profile, run_id, artifact_id, inbox):
 
 def main(argv=None):
     parser = argparse.ArgumentParser()
-    parser.add_argument("--module", choices=PINNED_MODULES)
+    parser.add_argument("--module", choices=PINNED_MODULES, metavar=LEGACY_MODULE_METAVAR)
     parser.add_argument("profile", type=Path)
     parser.add_argument("run_id", type=int)
     parser.add_argument("artifact_id", type=int)

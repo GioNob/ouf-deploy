@@ -1,0 +1,169 @@
+{
+  "envAllowlist": [
+    "OUF_ANALYSIS_WORKLOAD",
+    "OUF_ANALYSIS_STATUS_SECONDS",
+    "OUF_ANALYSIS_RESERVATION_DAYS",
+    "OUF_ANALYSIS_ATTEMPT_DAYS",
+    "OUF_ANALYSIS_SNAPSHOT_DAYS",
+    "OUF_ANALYSIS_READ_DAYS",
+    "OUF_ANALYSIS_RETENTION_BATCH",
+    "OUF_ANALYSIS_RUN_ENABLED",
+    "OUF_ANALYSIS_MANIFEST_FILE",
+    "OUF_ANALYSIS_RUN_LIMITS",
+    "OUF_ANALYSIS_RESERVATION_LISTEN",
+    "OUF_ANALYSIS_RESERVATION_CERT_FILE",
+    "OUF_ANALYSIS_RESERVATION_KEY_FILE",
+    "OUF_ANALYSIS_GATEWAY_CA_FILE",
+    "OUF_ANALYSIS_GATEWAY_CLIENT_URI",
+    "OUF_ANALYSIS_RENEWAL_REVIEW_BASE",
+    "OUF_ANALYSIS_RENEWAL_CHECK_ENDPOINT",
+    "OUF_ANALYSIS_RENEWAL_ISSUER",
+    "OUF_ANALYSIS_RENEWAL_AUDIENCE",
+    "OUF_ANALYSIS_RENEWAL_THS_CLIENT",
+    "OUF_ANALYSIS_RENEWAL_BODY_BYTES",
+    "OUF_ANALYSIS_RENEWAL_PROPOSAL_SECONDS"
+  ],
+  "bindRoots": [
+    "<radice host file privati MCP>"
+  ],
+  "configDelta": {
+    "env": [
+      {
+        "name": "OUF_ANALYSIS_WORKLOAD",
+        "before": null,
+        "after": "<client SERVICE MCP verificato>"
+      },
+      {
+        "name": "OUF_ANALYSIS_STATUS_SECONDS",
+        "before": null,
+        "after": "<secondi stato>"
+      },
+      {
+        "name": "OUF_ANALYSIS_RESERVATION_DAYS",
+        "before": null,
+        "after": "<giorni retention prenotazioni>"
+      },
+      {
+        "name": "OUF_ANALYSIS_ATTEMPT_DAYS",
+        "before": null,
+        "after": "<giorni retention tentativi>"
+      },
+      {
+        "name": "OUF_ANALYSIS_SNAPSHOT_DAYS",
+        "before": null,
+        "after": "<giorni retention snapshot>"
+      },
+      {
+        "name": "OUF_ANALYSIS_READ_DAYS",
+        "before": null,
+        "after": "<giorni retention letture>"
+      },
+      {
+        "name": "OUF_ANALYSIS_RETENTION_BATCH",
+        "before": null,
+        "after": "<righe per tabella nel batch>"
+      },
+      {
+        "name": "OUF_ANALYSIS_RUN_ENABLED",
+        "before": null,
+        "after": "false"
+      },
+      {
+        "name": "OUF_ANALYSIS_MANIFEST_FILE",
+        "before": null,
+        "after": "<file container manifest immutabile candidato MCP>"
+      },
+      {
+        "name": "OUF_ANALYSIS_RUN_LIMITS",
+        "before": null,
+        "after": "{\"OwnerDedupQualified\":false,\"InstallationRef\":\"<identita di installazione MCP esistente>\",\"ActivePlans\":\"<limite piani attivi>\",\"InstallationActivePlans\":\"<limite piani attivi per installazione>\",\"ProviderSlots\":\"<slot provider>\",\"ProofSeconds\":\"<secondi durata prova>\",\"WaitSeconds\":\"<secondi attesa>\",\"LifetimeSeconds\":\"<secondi durata piano>\",\"PreviewPageSize\":\"<dimensione pagina anteprima>\",\"Maximum\":{\"Calls\":\"<massimo Calls>\",\"Attempts\":\"<massimo Attempts>\",\"Objects\":\"<massimo Objects>\",\"Bytes\":\"<massimo Bytes>\",\"Millis\":\"<massimo Millis>\"},\"Shared\":{\"TenantQueue\":\"<limite TenantQueue>\",\"SourceQueue\":\"<limite SourceQueue>\",\"TenantSlots\":\"<limite TenantSlots>\",\"SourceSlots\":\"<limite SourceSlots>\",\"DependencySlots\":\"<limite DependencySlots>\",\"TenantPerMinute\":\"<limite TenantPerMinute>\",\"SourcePerMinute\":\"<limite SourcePerMinute>\",\"DependencyPerMinute\":\"<limite DependencyPerMinute>\",\"TenantBytes\":\"<limite TenantBytes>\",\"SourceBytes\":\"<limite SourceBytes>\"},\"RenewalPercent\":\"<percentuale rinnovo>\",\"RenewalSeconds\":\"<secondi rinnovo>\"}"
+      },
+      {
+        "name": "OUF_ANALYSIS_RESERVATION_LISTEN",
+        "before": null,
+        "after": "<indirizzo:porta privati del listener MCP>"
+      },
+      {
+        "name": "OUF_ANALYSIS_RESERVATION_CERT_FILE",
+        "before": null,
+        "after": "<file container certificato server listener MCP>"
+      },
+      {
+        "name": "OUF_ANALYSIS_RESERVATION_KEY_FILE",
+        "before": null,
+        "after": "<file container chiave server listener MCP>"
+      },
+      {
+        "name": "OUF_ANALYSIS_GATEWAY_CA_FILE",
+        "before": null,
+        "after": "<file container CA client Gateway>"
+      },
+      {
+        "name": "OUF_ANALYSIS_GATEWAY_CLIENT_URI",
+        "before": null,
+        "after": "<URI SAN client Gateway>"
+      },
+      {
+        "name": "OUF_ANALYSIS_RENEWAL_REVIEW_BASE",
+        "before": null,
+        "after": "https://<host THS>/trusted-human/analysis-renewal/"
+      },
+      {
+        "name": "OUF_ANALYSIS_RENEWAL_CHECK_ENDPOINT",
+        "before": null,
+        "after": "https://<host Gateway>/internal/analysis/v1/mandates/renewal-check"
+      },
+      {
+        "name": "OUF_ANALYSIS_RENEWAL_ISSUER",
+        "before": null,
+        "after": "<issuer delega>"
+      },
+      {
+        "name": "OUF_ANALYSIS_RENEWAL_AUDIENCE",
+        "before": null,
+        "after": "<audience delega>"
+      },
+      {
+        "name": "OUF_ANALYSIS_RENEWAL_THS_CLIENT",
+        "before": null,
+        "after": "<client HUMAN THS>"
+      },
+      {
+        "name": "OUF_ANALYSIS_RENEWAL_BODY_BYTES",
+        "before": null,
+        "after": "<byte massimi corpo rinnovo>"
+      },
+      {
+        "name": "OUF_ANALYSIS_RENEWAL_PROPOSAL_SECONDS",
+        "before": null,
+        "after": "<secondi validita proposta rinnovo>"
+      }
+    ],
+    "binds": [
+      {
+        "source": "<file host manifest immutabile candidato MCP>",
+        "target": "<file container manifest immutabile candidato MCP>",
+        "mode": "ro",
+        "sha256": "<SHA-256 file manifest immutabile candidato MCP>"
+      },
+      {
+        "source": "<file host certificato server listener MCP>",
+        "target": "<file container certificato server listener MCP>",
+        "mode": "ro",
+        "sha256": "<SHA-256 file certificato server listener MCP>"
+      },
+      {
+        "source": "<file host chiave server listener MCP>",
+        "target": "<file container chiave server listener MCP>",
+        "mode": "ro",
+        "sha256": "<SHA-256 file chiave server listener MCP>"
+      },
+      {
+        "source": "<file host CA client Gateway>",
+        "target": "<file container CA client Gateway>",
+        "mode": "ro",
+        "sha256": "<SHA-256 file CA client Gateway>"
+      }
+    ]
+  }
+}
