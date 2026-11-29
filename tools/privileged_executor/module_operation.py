@@ -24,8 +24,7 @@ class ModuleInstall:
             result = install.plan(profile, rt, resume=req.get("resumePlan"))
             save(path / "plan", result)
             need(result["status"] == "PLANNED", result.get("reason", "MODULE_INSTALL_PLAN_HELD"))
-            return {"status": "PLANNED", "digest": result["planSha256"],
-                    "installReview": install.public_review(result["plan"])}
+            return dict(status="PLANNED", digest=result["planSha256"], installReview=install.public_review(result["plan"]))
         stamp = req["digest"]
         if phase == "apply":
             approved = read(path / "plan.review")["request"]

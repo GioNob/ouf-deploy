@@ -204,8 +204,12 @@ class T2Release(unittest.TestCase):
             documents.update({prefix + "/git/commits/" + sha: commit for sha, commit in commits.items()})
             return documents[path]
 
-        with patch.object(transport, "github", side_effect=github):
-            receipt = transport.transport(profile, 15, 17, self.inbox)
+        module = profile["module"]
+        path = self.root / (module + "-transport.json")
+        path.write_text(json.dumps(profile), encoding="utf-8")
+        with patch.object(transport, "github", side_effect=github), redirect_stdout(StringIO()) as output:
+            transport.main(["--module", module, str(path), "15", "17", str(self.inbox)])
+        receipt = json.loads(output.getvalue())
         self.assertEqual(receipt["zipSha256"], ci["zipSha256"])
         self.assertIn(ci["imageId"], receipt["verifiedImageIds"])
 
