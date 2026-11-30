@@ -188,6 +188,22 @@ def relocate_r3_inputs(inputs, install):
 
 
 class Migration(unittest.TestCase):
+    def test_ci_southbound_loads_the_retained_route_file_directly(self):
+        from d107_southbound_fixture import APISIX_ROUTES, runtime_mounts
+
+        root = Path(self.enterContext(TemporaryDirectory()))
+        predecessor = root / 'predecessor.yaml'
+        original = api_bytes()
+        predecessor.write_bytes(original)
+        runtime = root / 'runtime'
+        with patch.object(C, 'write_once') as write:
+            mounts = runtime_mounts(runtime, predecessor)
+
+        self.assertIn(M.mount(predecessor, APISIX_ROUTES), mounts)
+        self.assertEqual(predecessor.read_bytes(), original)
+        write.assert_called_once()
+        self.assertEqual(write.call_args.args[0], runtime / 'config.yaml')
+
     def quota_inputs(self, inputs, predecessor, *, window=None):
         files = inputs['files']
         previous = {key: compose.document(files['southbound/' + key]) for key in B.A.RECIPE_PARTS}

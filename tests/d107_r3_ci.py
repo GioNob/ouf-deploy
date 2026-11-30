@@ -1,8 +1,7 @@
 """D-107 alias and quota round trip on one disposable Engine."""
 
-from contextlib import ExitStack, contextmanager, redirect_stdout
+from contextlib import ExitStack, contextmanager
 from copy import deepcopy
-from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -18,9 +17,10 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from d107_qualification_profile import PROFILE, QUOTA, gateway_reader
+from d107_quota_launcher import quota_launcher
 from d107_r3_closure import Closure
-from d107_southbound_fixture import await_probe, request, runtime_mounts
-from test_semantic_provider_quota_d107 import C, M, P, Q, R, W, api_bytes, cli_module
+from d107_southbound_fixture import APISIX_ROUTES, await_probe, fixture_token, request, runtime_mounts
+from test_semantic_provider_quota_d107 import C, M, P, Q, R, W, api_bytes
 from test_semantic_provider_r3_v27 import Chain
 
 
@@ -92,10 +92,22 @@ class RoundTrip(unittest.TestCase):
         self.quota_root = self.root / "quota"
         self.old_routes = self.root / "predecessor.yaml"
         self.new_routes = self.quota_root / "candidate-apisix.yaml"
-        original = R.parse_routes(api_bytes())
+        gateway = self.engine.inspect(self.gateway_cid)
+        address = gateway["NetworkSettings"]["Networks"][self.network]["IPAddress"]
+        with self.container_network(gateway["State"]["Pid"]):
+            issuer, self.token = fixture_token(self, address, self.root)
+        route_marker = 'return function() ngx.header["X-D107-Route-Source"] = "signed-fixture" end'
+        original = R.parse_routes(api_bytes(post_lua=route_marker))
+        del original["ssls"]
         for route in original["routes"]:
             quota = PROFILE["predecessorQuota"]
             route["plugins"]["limit-count"].update(count=quota["count"], time_window=quota["timeWindowSeconds"])
+            route["plugins"]["openid-connect"].update(discovery=issuer + "/.well-known/openid-configuration",
+                                                      issuer=issuer)
+            route["uri"] = "/ready" + route["uri"]
+            upstream = self.original["ipv4"]
+            route["upstream"].update(scheme="http", upstream_host=upstream,
+                                     nodes={f"{upstream}:{PROFILE['semanticPort']}": 1})
         self.predecessor_bytes = R.canonical(original) + b"\n" + R.TRAILER
         C.write_once(self.old_routes, self.predecessor_bytes, P.SOURCE_META)
         profile = self.root / "profile.json"
@@ -123,7 +135,7 @@ class RoundTrip(unittest.TestCase):
         ]
         for module, key, value in substitutions:
             self.resources.enter_context(patch.object(module, key, value))
-        self.cli = cli_module()
+        self.quota_launcher = quota_launcher(self.root / "quota-delivery", substitutions)
 
     def release_gate(self, cid, profile, guard=None):
         observed = self.until(lambda: self.engine.process(cid, profile, "GATE_WAITING"), 8, "D107_GATE")
@@ -227,10 +239,8 @@ class RoundTrip(unittest.TestCase):
         C.write_once(lock / "operation.lock", b"")
         return cid
 
-    def create_southbound(self, routes, upstream, plan=None):
-        raw = routes.read_bytes()
-        self.live_mounts[routes] = runtime_mounts(self.root / (routes.stem + "-runtime"), raw, upstream,
-                                                 candidate=plan is not None)
+    def create_southbound(self, routes, plan=None):
+        self.live_mounts[routes] = runtime_mounts(self.root / (routes.stem + "-runtime"), routes)
         mounts = [M.mount(routes, P.TARGET), *self.live_mounts[routes]]
         if plan is not None:
             mounts.extend((plan["dataMount"], plan["stateMount"]))
@@ -252,7 +262,8 @@ class RoundTrip(unittest.TestCase):
             policy_dir = directory / role
             policy_dir.mkdir(parents=True, mode=0o700)
             entries = [] if role == "adapter" else [M.mount(routes, P.TARGET), *self.live_mounts[routes]]
-            files = [] if role == "adapter" else [entries[0] | {"sha256": R.sha(routes.read_bytes())}]
+            files = [entry | {"sha256": R.sha(routes.read_bytes())}
+                     for entry in entries if entry["target"] in (P.TARGET, APISIX_ROUTES)]
             if role == "southbound" and plan is not None:
                 for mount in (plan["dataMount"], plan["stateMount"]):
                     entries.append(mount)
@@ -299,14 +310,11 @@ class RoundTrip(unittest.TestCase):
         argv = [action]
         for key, value in args.items():
             argv.extend(("--" + key, str(value)))
-        output = StringIO()
         started = time.monotonic()
-        with redirect_stdout(output):
-            code = self.cli.main(argv)
+        command = subprocess.run(["bash", self.quota_launcher, *argv], capture_output=True, timeout=90)
         print(f"D-107 quota-{action} duration_seconds={time.monotonic() - started:.3f}", flush=True)
-        receipt = json.loads(output.getvalue())
-        self.assertEqual(code, 0, receipt.get("reason"))
-        return receipt
+        self.assertEqual(command.returncode, 0, (command.stdout + command.stderr).decode(errors="replace"))
+        return json.loads(command.stdout)
 
     def quota_apply(self):
         self.check_window()
@@ -321,7 +329,7 @@ class RoundTrip(unittest.TestCase):
         plan = R.decode(raw)["plan"]
         self.assertEqual(self.new_routes.read_bytes(),
                          M.route_delta(self.predecessor_bytes, gateway_reader(), M.STATE_TARGET)[0])
-        self.new_southbound = self.create_southbound(self.new_routes, self.stable_host, plan)
+        self.new_southbound = self.create_southbound(self.new_routes, plan)
         self.select_r3(self.new_southbound, self.new_routes, peer=self.new_semantic, plan=plan)
         receipt = self.quota_command("activate", **{"migration-sha256": self.migration_sha,
                                     "acceptance-sha256": self.chain.payload["acceptanceSha256"]})
@@ -353,15 +361,16 @@ class RoundTrip(unittest.TestCase):
         method, = route["methods"]
         path, port = route["uri"], PROFILE["apisixPort"]
         started = time.monotonic()
-        _, body, headers = await_probe(self.host, port, method, path)
+        _, body, headers = await_probe(self.host, port, method, path, token=self.token)
         self.assertEqual(body, b'{"status":"UP"}')
+        self.assertEqual(headers["x-d107-route-source"], "signed-fixture")
         if not candidate:
             self.assertEqual(headers["x-ratelimit-limit"], str(self.old_quota[method]["count"]))
             return
         for ordinal in range(2, QUOTA["count"] + 1):
-            status, _, _ = request(self.host, port, method, path)
+            status, _, _ = request(self.host, port, method, path, token=self.token)
             self.assertEqual(status, 200, f"{method} request {ordinal}")
-        status, _, headers = request(self.host, port, method, path)
+        status, _, headers = request(self.host, port, method, path, token=self.token)
         self.assertLess(time.monotonic() - started, QUOTA["timeWindowSeconds"])
         self.assertEqual(status, 429)
         self.assertIn(int(headers["retry-after"]), range(1, QUOTA["timeWindowSeconds"] + 1))
@@ -373,10 +382,12 @@ class RoundTrip(unittest.TestCase):
         self.assertTrue(observed["State"]["Running"])
         self.assertTrue(C.Docker().inspect(self.adapter)["State"]["Running"])
         self.assertEqual(observed["Id"], cid)
-        self.assertIn((str(routes), P.TARGET, False),
-                      {(row["Source"], row["Destination"], row["RW"]) for row in observed["Mounts"]})
-        raw = self.docker("exec", cid, "cat", P.TARGET)
+        mounts = {(row["Source"], row["Destination"], row["RW"]) for row in observed["Mounts"]}
+        self.assertTrue({(str(routes), target, False) for target in (P.TARGET, APISIX_ROUTES)} <= mounts)
+        raw = self.docker("exec", cid, "cat", APISIX_ROUTES)
         self.assertEqual(raw, routes.read_bytes() if candidate else self.predecessor_bytes)
+        if not candidate and hasattr(self, "migration_sha"):
+            self.assertEqual(raw, (self.quota_root / "predecessor-apisix.yaml").read_bytes())
         with self.container_network(observed["State"]["Pid"]):
             for route in R.parse_routes(raw)["routes"]:
                 self.quota_probe(route, candidate)
@@ -409,7 +420,7 @@ class RoundTrip(unittest.TestCase):
         self.gateway_binding = self.original_gateway_binding = self.gateway_route(self.legacy_host)
         self.old_quota = dict.fromkeys(("POST", "GET"), PROFILE["predecessorQuota"])
         self.adapter = self.create_role(PROFILE["fixtureImage"], [])
-        self.old_southbound = self.create_southbound(self.old_routes, self.legacy_host)
+        self.old_southbound = self.create_southbound(self.old_routes)
         self.select_r3(self.old_southbound, self.old_routes, peer=self.old_semantic)
         self.docker("start", self.adapter, self.old_southbound)
         self.assert_alias(False)
