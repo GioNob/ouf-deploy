@@ -243,6 +243,25 @@ def test_profile_checked(inputs, section, key):
     assert single_issue(inputs, "PROFILE_VALID", "PROFILE_INVALID")["detail"] == section
 
 
+@pytest.mark.parametrize("label,valid", [("ouf-semantic-registry", True), ("a" * 64, False)])
+def test_semantic_dns_binding_validated_in_installation_profile(inputs, label, valid):
+    binding = "services.bindings.ouf-semantic-registry"
+    path = inputs / "profile.json"
+    profile = read(path)
+    profile.update(socket=profile["gateway"]["dockerSocket"], semanticBackendAliases=["0123456789ab"])
+    profile["gateway"]["values"][binding] = label
+    write(path, profile)
+    path = inputs / "bundle.json"
+    bundle = read(path)
+    bundle["placeholders"].append({"name": binding, "type": "string"})
+    bundle["resources"][0]["body"]["upstream"] = {"nodes": [{"host": {"$installation": binding}, "port": 8080}]}
+    write(path, bundle)
+    if valid:
+        assert all(row["status"] == "PASS" for row in report(inputs, strict=True))
+    else:
+        assert single_issue(inputs, "PROFILE_VALID", "PROFILE_INVALID")["detail"] == "semanticBackendAliases"
+
+
 def test_closed_request_and_contained_paths(inputs):
     path = inputs / "request.json"
     req = read(path)

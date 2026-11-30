@@ -62,8 +62,15 @@ class NativeRelease(unittest.TestCase):
                 "SELECT to_regclass('release_fixture.rollback_probe') IS NULL"]).strip(), b"t")
             with self.assertRaisesRegex(Held, "MIGRATION_HELD"):
                 db.apply_one({**before, "databaseOid": "0"}, rows[-1], scripts[rows[-1]["script"]])
+            def closed_window():
+                raise Held("R3_WINDOW_CLOSED")
+
+            first = rows[plan["applied"]]
+            with self.assertRaisesRegex(semantic_db.CommitHeld, "^R3_WINDOW_CLOSED$"):
+                db.apply_one(before, first, scripts[first["script"]], commit_guard=closed_window)
+            self.assertEqual(db.history(), before)
             root = Path(directory)
-            semantic_db.apply(root, "1", db, plan, rows, scripts, lambda: None)
+            semantic_db.apply(root, "1", db, plan, rows, scripts, lambda: None, effect_guard=lambda: None)
             receipts = sorted(root.rglob("*.receipt"))
             self.assertEqual(len(receipts), 2)
             receipt = receipts[0]

@@ -442,7 +442,8 @@ def a2_scenario(trace, mode):
                 with patch.object(runbooks.subprocess, "run", side_effect=launch):
                     return adapter.call(op, seq, approved)
             c.books.call.side_effect = partial(invoke, c.path)
-            def make_book(cfg, path):
+            def make_book(cfg, path, *, guard=None):
+                case.assertIsNone(guard)  # This fixture uses the profile without a guarded R3 window.
                 if path.name == "probe-preflight":
                     preflight = Mock()
                     preflight.call.side_effect = partial(invoke, path, preflight=True)

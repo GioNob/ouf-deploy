@@ -156,8 +156,9 @@
     "adminPath": "<local Admin API base path>",
     "port": 0,
     "keyFile": "<absolute private Admin API key file>",
-    "values": {"example.binding": "<private installation value>"}
+    "values": {"services.bindings.ouf-semantic-registry": "ouf-semantic-registry"}
   },
+  "semanticBackendAliases": [],
   "modules": {
     "onboarding": {
       "schema": "ouf.module-release.v1",
