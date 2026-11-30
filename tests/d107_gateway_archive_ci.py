@@ -13,6 +13,7 @@ from d107_qualification_profile import READER_MEMBER
 
 
 ROOT = Path(__file__).resolve().parents[1]
+COMMIT = "c" * 40
 
 
 class GatewayArchive(unittest.TestCase):
@@ -24,7 +25,7 @@ class GatewayArchive(unittest.TestCase):
             "RUNNER_TEMP": str(self.root), "GITHUB_ENV": str(self.root / "github-env"),
             "PATH": str(self.root) + os.pathsep + os.environ["PATH"],
         }
-        for key in ("ARCHIVE_REPOSITORY", "ARCHIVE_RUN", "ARCHIVE_ARTIFACT", "ARCHIVE_SHA256"):
+        for key in ("ARCHIVE_REPOSITORY", "ARCHIVE_RUN", "ARCHIVE_ARTIFACT", "ARCHIVE_COMMIT", "ARCHIVE_SHA256"):
             self.env.pop(key, None)
 
     def command(self, **pins):
@@ -33,7 +34,7 @@ class GatewayArchive(unittest.TestCase):
 
     def test_missing_or_partial_pins_fail_before_download(self):
         complete = {"ARCHIVE_REPOSITORY": "GioNob/ouf-deploy", "ARCHIVE_RUN": "11",
-                    "ARCHIVE_ARTIFACT": "22", "ARCHIVE_SHA256": "a" * 64}
+                    "ARCHIVE_ARTIFACT": "22", "ARCHIVE_COMMIT": COMMIT, "ARCHIVE_SHA256": "a" * 64}
         for missing in (None, *complete):
             with self.subTest(missing=missing):
                 pins = {} if missing is None else {k: v for k, v in complete.items() if k != missing}
@@ -51,10 +52,10 @@ class GatewayArchive(unittest.TestCase):
         with ZipFile(self.root / "envelope.zip", "w") as envelope:
             envelope.write(original, "qualified.zip")
         gh = self.root / "gh"
-        gh.write_text('''#!/usr/bin/env bash
+        gh.write_text(r'''#!/usr/bin/env bash
 case "$*" in
   'api repos/GioNob/ouf-deploy/actions/runs/11')
-    echo '{"conclusion":"success","head_repository":{"full_name":"GioNob/ouf-deploy"}}' ;;
+    printf '{"conclusion":"success","head_repository":{"full_name":"GioNob/ouf-deploy"},"head_sha":"%s"}\n' "$FIXTURE_COMMIT" ;;
   'api repos/GioNob/ouf-deploy/actions/artifacts/22')
     echo '{"workflow_run":{"id":11},"expired":false}' ;;
   'api repos/GioNob/ouf-deploy/actions/artifacts/22/zip') cat "$RUNNER_TEMP/envelope.zip" ;;
@@ -62,11 +63,17 @@ case "$*" in
 esac
 ''', encoding="utf-8", newline="\n")
         gh.chmod(0o755)
-        pins = {"ARCHIVE_REPOSITORY": "GioNob/ouf-deploy", "ARCHIVE_RUN": "11", "ARCHIVE_ARTIFACT": "22"}
+        self.env["FIXTURE_COMMIT"] = COMMIT
+        pins = {"ARCHIVE_REPOSITORY": "GioNob/ouf-deploy", "ARCHIVE_RUN": "11",
+                "ARCHIVE_ARTIFACT": "22", "ARCHIVE_COMMIT": COMMIT}
+        digest = sha256(original.read_bytes()).hexdigest()
+        result = self.command(**(pins | {"ARCHIVE_COMMIT": "d" * 40}), ARCHIVE_SHA256=digest)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((self.root / "d107-artifact.zip").exists())
+        self.assertFalse((self.root / "github-env").exists())
         result = self.command(**pins, ARCHIVE_SHA256="a" * 64)
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse((self.root / "github-env").exists())
-        digest = sha256(original.read_bytes()).hexdigest()
         result = self.command(**pins, ARCHIVE_SHA256=digest)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((self.root / "d107-gateway.zip").read_bytes(), original.read_bytes())

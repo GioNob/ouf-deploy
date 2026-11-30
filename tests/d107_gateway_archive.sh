@@ -3,8 +3,9 @@ set -euo pipefail
 
 if [[ ! ${ARCHIVE_RUN:-} =~ ^[1-9][0-9]*$ ||
       ! ${ARCHIVE_ARTIFACT:-} =~ ^[1-9][0-9]*$ ||
+      ! ${ARCHIVE_COMMIT:-} =~ ^[a-f0-9]{40}$ ||
       ! ${ARCHIVE_SHA256:-} =~ ^[a-f0-9]{64}$ ]]; then
-  echo '::error::D-107 requires an explicit run, artifact and archive SHA-256.' >&2
+  echo '::error::D-107 requires an explicit run, artifact, commit and archive SHA-256.' >&2
   exit 1
 fi
 case "${ARCHIVE_REPOSITORY:-}" in
@@ -13,8 +14,8 @@ case "${ARCHIVE_REPOSITORY:-}" in
 esac
 
 gh api "repos/$ARCHIVE_REPOSITORY/actions/runs/$ARCHIVE_RUN" |
-  jq -e --arg repo "$ARCHIVE_REPOSITORY" '
-    .conclusion == "success" and .head_repository.full_name == $repo' >/dev/null
+  jq -e --arg repo "$ARCHIVE_REPOSITORY" --arg commit "$ARCHIVE_COMMIT" '
+    .conclusion == "success" and .head_repository.full_name == $repo and .head_sha == $commit' >/dev/null
 gh api "repos/$ARCHIVE_REPOSITORY/actions/artifacts/$ARCHIVE_ARTIFACT" |
   jq -e --arg run "$ARCHIVE_RUN" '
     (.workflow_run.id | tostring) == $run and .expired == false' >/dev/null

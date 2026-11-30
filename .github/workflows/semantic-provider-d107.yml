@@ -26,6 +26,10 @@ on:
         description: Artifact ID in that run
         type: string
         required: true
+      gateway_commit:
+        description: Source commit SHA of the qualified run
+        type: string
+        required: true
       gateway_sha256:
         description: Independently recorded SHA-256 of the qualified ZIP
         type: string
@@ -60,10 +64,11 @@ jobs:
       - name: Prepare the explicitly pinned Gateway ZIP
         env:
           GH_TOKEN: ${{ github.token }}
-          ARCHIVE_REPOSITORY: ${{ inputs.gateway_repository || vars.D107_GATEWAY_REPOSITORY }}
-          ARCHIVE_RUN: ${{ inputs.gateway_run || vars.D107_GATEWAY_RUN }}
-          ARCHIVE_ARTIFACT: ${{ inputs.gateway_artifact || vars.D107_GATEWAY_ARTIFACT }}
-          ARCHIVE_SHA256: ${{ inputs.gateway_sha256 || vars.D107_GATEWAY_SHA256 }}
+          ARCHIVE_REPOSITORY: ${{ github.event_name == 'pull_request' && 'GioNob/ouf-api-gateway' || inputs.gateway_repository }}
+          ARCHIVE_RUN: ${{ github.event_name == 'pull_request' && '46441662066' || inputs.gateway_run }}
+          ARCHIVE_ARTIFACT: ${{ github.event_name == 'pull_request' && '15390117097' || inputs.gateway_artifact }}
+          ARCHIVE_COMMIT: ${{ github.event_name == 'pull_request' && '1c1af7f580f5d2c2c9be1bd080fd5382a12fca50' || inputs.gateway_commit }}
+          ARCHIVE_SHA256: ${{ github.event_name == 'pull_request' && '84be6410089728fba97888cfa6a4a109dfc38f94f48b8fa0e3ce9efc455fa925' || inputs.gateway_sha256 }}
         run: bash tests/d107_gateway_archive.sh
       - name: Pull APISIX from the synthetic profile
         run: docker pull "$(jq -er .apisixImage tests/fixtures/d107-ci-profile.json)"
