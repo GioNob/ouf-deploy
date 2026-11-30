@@ -52,31 +52,57 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Download the explicitly pinned Gateway ZIP
+      - name: Prepare the explicitly pinned Gateway ZIP
         env:
           GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
           ARCHIVE_REPOSITORY: ${{ inputs.gateway_repository || vars.D107_GATEWAY_REPOSITORY }}
           ARCHIVE_RUN: ${{ inputs.gateway_run || vars.D107_GATEWAY_RUN }}
           ARCHIVE_ARTIFACT: ${{ inputs.gateway_artifact || vars.D107_GATEWAY_ARTIFACT }}
           ARCHIVE_SHA256: ${{ inputs.gateway_sha256 || vars.D107_GATEWAY_SHA256 }}
+          # Gateway run 46183058891 qualified this checkout, including its Lua quota reader.
+          GATEWAY_COMMIT: d1a586b5a7b4139dd75cdc649906dd27686d9aea
+          PR_ARCHIVE_SHA256: 6ef04c6f0b6592b502e4372de5bcc8478a928f48d5e7b2019a4304a1b0e2fb4e
         run: |
-          if [[ ! "$ARCHIVE_RUN" =~ ^[1-9][0-9]*$ ||
-                ! "$ARCHIVE_ARTIFACT" =~ ^[1-9][0-9]*$ ||
-                ! "$ARCHIVE_SHA256" =~ ^[a-f0-9]{64}$ ]]; then
-            echo "::error::D-107 requires an explicit run, artifact and archive SHA-256."
-            exit 1
+          if [[ "$EVENT_NAME" == pull_request &&
+                -z "$ARCHIVE_REPOSITORY$ARCHIVE_RUN$ARCHIVE_ARTIFACT$ARCHIVE_SHA256" ]]; then
+            curl --fail --silent --show-error --location \
+              "https://raw.githubusercontent.com/GioNob/ouf-api-gateway/$GATEWAY_COMMIT/tools/lua/limit_semantic_provider.lua" \
+              --output "$RUNNER_TEMP/d107-reader.lua"
+            PYTHONPATH=tests:. python - "$RUNNER_TEMP" <<'PY'
+          from pathlib import Path
+          import sys
+          from zipfile import ZipFile, ZipInfo
+
+          from d107_qualification_profile import READER_MEMBER
+
+          temp = Path(sys.argv[1])
+          # ZipInfo fixes the timestamp and uses ZIP_STORED by default.
+          member = ZipInfo(READER_MEMBER)
+          member.create_system = 3
+          with ZipFile(temp / "d107-artifact.zip", "w") as archive:
+              archive.writestr(member, (temp / "d107-reader.lua").read_bytes())
+          PY
+            ARCHIVE_SHA256="$PR_ARCHIVE_SHA256"
+          else
+            if [[ ! "$ARCHIVE_RUN" =~ ^[1-9][0-9]*$ ||
+                  ! "$ARCHIVE_ARTIFACT" =~ ^[1-9][0-9]*$ ||
+                  ! "$ARCHIVE_SHA256" =~ ^[a-f0-9]{64}$ ]]; then
+              echo "::error::D-107 requires an explicit run, artifact and archive SHA-256."
+              exit 1
+            fi
+            case "$ARCHIVE_REPOSITORY" in
+              GioNob/ouf-api-gateway|GioNob/ouf-deploy) ;;
+              *) echo "::error::D-107 requires a Gateway or Deploy artifact repository."; exit 1 ;;
+            esac
+            gh api "repos/$ARCHIVE_REPOSITORY/actions/runs/$ARCHIVE_RUN" |
+              jq -e --arg repo "$ARCHIVE_REPOSITORY" '
+                .conclusion == "success" and .head_repository.full_name == $repo' >/dev/null
+            gh api "repos/$ARCHIVE_REPOSITORY/actions/artifacts/$ARCHIVE_ARTIFACT" |
+              jq -e --arg run "$ARCHIVE_RUN" '
+                (.workflow_run.id | tostring) == $run and .expired == false' >/dev/null
+            gh api "repos/$ARCHIVE_REPOSITORY/actions/artifacts/$ARCHIVE_ARTIFACT/zip" > "$RUNNER_TEMP/d107-artifact.zip"
           fi
-          case "$ARCHIVE_REPOSITORY" in
-            GioNob/ouf-api-gateway|GioNob/ouf-deploy) ;;
-            *) echo "::error::D-107 requires a Gateway or Deploy artifact repository."; exit 1 ;;
-          esac
-          gh api "repos/$ARCHIVE_REPOSITORY/actions/runs/$ARCHIVE_RUN" |
-            jq -e --arg repo "$ARCHIVE_REPOSITORY" '
-              .conclusion == "success" and .head_repository.full_name == $repo' >/dev/null
-          gh api "repos/$ARCHIVE_REPOSITORY/actions/artifacts/$ARCHIVE_ARTIFACT" |
-            jq -e --arg run "$ARCHIVE_RUN" '
-              (.workflow_run.id | tostring) == $run and .expired == false' >/dev/null
-          gh api "repos/$ARCHIVE_REPOSITORY/actions/artifacts/$ARCHIVE_ARTIFACT/zip" > "$RUNNER_TEMP/d107-artifact.zip"
           PYTHONPATH=tests:. python -m d107_qualification_profile \
             "$RUNNER_TEMP/d107-artifact.zip" "$RUNNER_TEMP/d107-gateway.zip" "$ARCHIVE_SHA256"
           printf 'OUF_D107_GATEWAY_ARTIFACT=%s\n' "$RUNNER_TEMP/d107-gateway.zip" >> "$GITHUB_ENV"
