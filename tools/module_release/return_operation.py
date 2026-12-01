@@ -46,6 +46,8 @@ def run(profile, stamp, runtime=None, *, recover=False):
     except FileExistsError:
         resuming = (root / "return-intent.json").is_file()
         interrupted = "flyway" in profile["migration"] and not (root / "receipt.json").exists()
+        if interrupted and profile["module"] == "onboarding":
+            return dict(result, reason="RETURN_READY_REQUIRED")
         if not (recover and (lock / "owner.json").is_file() and json.loads((lock / "owner.json").read_bytes())
                 == {"planSha256": stamp} and (resuming or interrupted) and not (root / "return-receipt.json").exists()):
             return dict(result, reason="OPERATION_IN_PROGRESS_OR_INTERRUPTED")

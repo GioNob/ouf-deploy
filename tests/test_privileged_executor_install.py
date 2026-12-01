@@ -50,6 +50,7 @@ class Bootstrap(unittest.TestCase):
         for i, net in enumerate(module["networks"].values()):
             net["ipv4"] = f"192.0.2.{i+1}"
         module["ci"].update(runId=1, runAttempt=1, artifactId=1, imageId="sha256:"+"b"*64, zipSha256="c"*64)
+        module["migration"]["flyway"].update(postgresCid="d" * 64, socket="/run/postgresql", database="onboarding")
         mcp = cfg["modules"]["mcp"]
         for key in ("inbox", "journal", "dockerSocket", "nsenter", "oldImage", "networks"):
             mcp[key] = module[key]

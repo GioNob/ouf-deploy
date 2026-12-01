@@ -367,6 +367,89 @@ class ReleaseTest(unittest.TestCase):
             call(2)
         self.assertEqual(self.rt.events.count("signal:2"), 1)
 
+    def test_governed_onboarding_return_after_ready_preserves_flyway(self):
+        import mandate
+        from module_release import flyway
+
+        rt = self.rt
+        executor = json.loads((ROOT / "docs/privileged-executor.example.json").read_bytes())
+        standalone = json.loads((ROOT / "config/module-release/onboarding.example.json").read_bytes())
+        migration = executor["modules"]["onboarding"]["migration"]
+        self.assertEqual(migration, standalone["migration"])
+        migration["rollbackCompatible"] = True
+        self.assertIn("flyway", migration)
+        binding = migration["flyway"]
+        installation = dict(postgresCid="3" * 64, socket="/tmp", database="onboarding")
+        self.assertLessEqual(installation.keys(), binding.keys())
+        binding.update(installation)
+        self.p["migration"] = migration
+        rt.docs[OLD]["Config"]["Env"] += [
+            "OUF_ONB_DB_URL=jdbc:postgresql://pg:5432/onboarding?currentSchema=ouf_onboarding",
+            "OUF_ONB_DB_USER=fixture",
+            "SPRING_CONFIG_ADDITIONAL_LOCATION=file:/fixture/onboarding.yml",
+            'SPRING_APPLICATION_JSON={"ouf":{"onboarding":{"storage":"fixture"}}}',
+        ]
+        old = rt.inspect(OLD)
+        pg = binding["postgresCid"]
+        network = next(iter(rt.nets.values()))
+        rt.docs[pg] = dict(Id=pg, Name="/pg", State={"Running": True}, NetworkSettings={
+            "Networks": {"fixture": {"NetworkID": network["NetworkID"], "IPAddress": "192.0.2.30"}},
+        })
+        rows = [dict(version=str(n), script=f"V{n}__fixture.sql", type="SQL", checksum=n, success=True)
+                for n in (48, 49)]
+        history = rows[:1]
+
+        def read_history(cmd, *, input, **kwargs):
+            self.assertEqual(cmd[-10:], ["-h", "/tmp", "-p", "5432", "-v", "schema=ouf_onboarding",
+                                         "-U", "fixture", "-d", "onboarding"])
+            self.assertIn(b"READ ONLY", input)
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"databaseOid": "42", "history": history}).encode())
+
+        self.enterContext(patch.object(flyway, "inventory", return_value=rows))
+        self.enterContext(patch.object(flyway.subprocess, "run", side_effect=read_history))
+        call, req = self.governed_dispatch()
+        stamp = call(0)["digest"]
+        req.update(phase="apply", digest=stamp)
+        stage = call(1)
+        self.assertEqual(stage["status"], "GATED")
+        journal = self.root / stamp
+        req.update(run="2", phase="rollback", digest=stamp)
+        with self.assertRaisesRegex(mandate.Held, "RETURN_READY_REQUIRED"):
+            call(1)
+        self.assertFalse((journal / "return-intent.json").exists())
+        self.assertTrue(rt.inspect(NEW)["State"]["Running"])
+
+        signal = rt.signal
+
+        def migrate_candidate(cid):
+            self.assertEqual(cid, NEW)
+            signal(cid)
+            history.append(rows[1])
+
+        req.update(run="1", phase="migrate", digest=stage["digest"])
+        with patch.object(rt, "signal", side_effect=migrate_candidate):
+            self.assertEqual(call(2), {"status": "READY", "digest": stamp})
+
+        req.update(run="3", phase="rollback", digest=stamp)
+        with self.assertRaisesRegex(mandate.Held, "EXACT_HUMAN_REVIEW_REQUIRED"):
+            call(0)
+        with patch.dict(rt.docs[OLD], Image="sha256:" + "f" * 64):
+            with self.assertRaisesRegex(mandate.Held, "RETURN_BASELINE_CHANGED"):
+                call(1)
+        self.assertTrue(rt.inspect(NEW)["State"]["Running"])
+        self.assertFalse((journal / "return-intent.json").exists())
+
+        req.update(run="4")
+        self.assertEqual(call(1), {"status": "ROLLED_BACK", "digest": stamp})
+        receipt = json.loads((journal / "return-receipt.json").read_bytes())
+        self.assertEqual(receipt, dict(status="ROLLED_BACK", planSha256=stamp, restoredCid=OLD,
+                                       predecessorReadiness="UP", predecessorReadyHttp=200))
+        restored = rt.inspect(self.p["container"])
+        self.assertEqual((restored["Id"], restored["Image"], restored["Config"]), (OLD, old["Image"], old["Config"]))
+        self.assertFalse(rt.inspect(NEW)["State"]["Running"])
+        self.assertEqual(rt.events.count("create"), 1)
+        self.assertEqual(history, rows)
+
     def test_successive_releases_require_last_signed_completed_candidate(self):
         import mandate
         import module_receipt

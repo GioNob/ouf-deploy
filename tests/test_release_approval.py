@@ -117,11 +117,19 @@ class Approval(unittest.TestCase):
                 self.review(self.client(wf, "apply", stage, MODULE=module), "migrate",
                             "Elenco delle migrazioni non esposto")
                 self.assertEqual(self.client(wf, "apply", dict(status="READY", digest=STAMP), MODULE=module)[0], [])
-                if module != "onboarding":
-                    self.review(self.client(wf, "intent", MODULE=module, RETURN_PLAN=STAMP), "rollback", "Modulo "+module)
-                    self.assertEqual(self.client(wf, "intent", MODULE=module, RETURN_PLAN="")[0], [])
-                    rolled = dict(status="ROLLED_BACK", digest=STAMP)
-                    self.assertEqual(self.client(wf, "rollback", rolled, MODULE=module)[0], [])
+                facts = ["Modulo " + module, "Ritorno al predecessore del piano " + STAMP]
+                if module == "onboarding":
+                    facts.append("Le migrazioni applicate restano in vigore (D-080)")
+                outputs = self.review(self.client(wf, "intent", MODULE=module, RETURN_PLAN=STAMP), "rollback", *facts)
+                self.assertEqual(outputs["digest"], STAMP)
+                self.assertEqual(self.client(wf, "intent", MODULE=module, RETURN_PLAN="")[0], [])
+                rolled = dict(status="ROLLED_BACK", digest=STAMP)
+                self.assertEqual(self.client(wf, "rollback", rolled, MODULE=module)[2], rolled)
+
+    def test_onboarding_rejects_malformed_return_plan(self):
+        for value in (STAMP[:-1], STAMP.upper(), STAMP + "\n"):
+            with self.subTest(value=value), self.assertRaisesRegex(SystemExit, "INVALID_RETURN_PLAN"):
+                self.client("onboarding-module-release", "intent", MODULE="onboarding", RETURN_PLAN=value)
 
     def test_module_image_ids_in_approval_and_summary(self):
         images = dict(candidateImageId="sha256:" + "1" * 64, predecessorImageId="sha256:" + "2" * 64)
