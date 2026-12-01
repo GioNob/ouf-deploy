@@ -58,6 +58,11 @@ jobs:
           done
       - name: Normalize the hosted runner's own sudoers modes (the installer runs a full visudo -c)
         run: sudo find /etc/sudoers.d -type f -exec chmod 0440 {} + && sudo /usr/sbin/visudo -c
+      - name: Cache Maven dependencies for the Flyway fixture
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: ~/.m2/repository
+          key: ${{ runner.os }}-privileged-executor-maven-${{ hashFiles('tests/fixtures/ingestion-db-preflight/pom.xml') }}
       - name: Label the disposable hosted Engine and prepare local images
         id: fixture
         run: |

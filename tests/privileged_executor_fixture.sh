@@ -58,8 +58,20 @@ docker import --change 'ENV PATH=/opt/java/bin:/bin' --change 'ENV A2_IMAGE_DEFA
 mv root/opt/java "$work/http-jre"
 jlink --add-modules java.se,jdk.httpserver,jdk.unsupported,jdk.crypto.ec,jdk.zipfs \
     --no-header-files --no-man-pages --output root/opt/java
-mvn -B -q -f "$fixtures/ingestion-db-preflight/pom.xml" dependency:copy-dependencies \
-    -DincludeScope=runtime -DoutputDirectory="$work/root/app/lib"
+maven_log="$work/maven.log"
+maven_retry=()
+for attempt in 1 2 3; do
+    if mvn -B -q "${maven_retry[@]}" -f "$fixtures/ingestion-db-preflight/pom.xml" dependency:copy-dependencies \
+        -DincludeScope=runtime -DoutputDirectory="$work/root/app/lib" 2>&1 | tee "$maven_log"; then
+        break
+    fi
+    if (( attempt == 3 )) || ! grep -Eiq '(HTTP Status|status code): 429([^0-9]|$)' "$maven_log"; then
+        exit 1
+    fi
+    # Recheck missing releases even if Maven cached the failed transfer.
+    maven_retry=(-U)
+    sleep "$((attempt * 5))"
+done
 javac -cp '.:root/app/lib/*' -d . "$fixtures/module-release-flyway/FlywayFixture.java"
 python3 - <<'PY'
 from pathlib import Path

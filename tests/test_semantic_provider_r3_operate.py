@@ -126,6 +126,63 @@ class PortableTests(unittest.TestCase):
             self.assertEqual(report["status"], "HELD"); self.assertEqual(report["dockerStartRequests"], 0)
             self.assertEqual(report["volatileEntriesRemoved"], 1); docker.assert_not_called()
 
+    def test_d107_start_requires_staged_window_at_plan_and_after_restore(self):
+        from tools.semantic_provider_routes import quota_migration as M, quota_window as W
+        from tools.semantic_provider_routes import routes as R
+
+        before = observation()
+        prior = {r: row['cid'] for r, row in before['candidates'].items()}
+        before['candidates']['southbound']['cid'] = '3' * 64
+        head = {'sequence': 26, 'supersedes': 'e' * 64,
+                'roles': {r: {'containerId': row['cid']} for r, row in before['candidates'].items()}}
+        before['authorization'].update(sequence=26, compositionCeiling=25)
+        before['supervisor']['authorizationSequence'] = 26
+        window_raw = R.canonical({'schema': 'ouf.semantic-provider-quota-window.v1',
+                                  'opensAt': 100, 'closesAt': 200})
+        window = {'path': '/private/window.json', 'sha256': R.sha(window_raw)}
+        staged = {'schema': M.SCHEMA, 'window': window,
+                  'predecessor': {'cids': prior, 'r3': {'version': 25, 'authorization': {'sha256': 'e' * 64}}}}
+        migration = R.canonical({'status': 'QUOTA_MIGRATION_STAGED', 'plan': staged,
+                                 'planSha256': R.sha(R.canonical(staged))})
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / 'migration.json').write_bytes(migration)
+            (root / 'window.json').write_bytes(window_raw)
+            args = arguments(output=str(root / 'out'))
+
+            def read(path, expected=None, **_):
+                raw = (root / Path(path).name).read_bytes()
+                self.assertIn(expected, (None, R.sha(raw)))
+                return raw
+
+            with patch.object(M.Q, 'ROOT', root), patch.object(M.C, 'read', side_effect=read):
+                before['authorization']['quotaWindow'] = M.start_window(head, root)
+                self.assertEqual(before['authorization']['quotaWindow'], window)
+                returned = {'sequence': 27, 'supersedes': R.sha(R.canonical(head)),
+                            'roles': {r: {'containerId': cid} for r, cid in prior.items()}}
+                (root / '26.json').write_bytes(R.canonical(head))
+                self.assertEqual(M.start_window(returned, root), window)
+                self.assertIsNone(M.start_window(head | {'sequence': 28}, root))
+                for now in (99, 200):
+                    with self.subTest(now=now), patch.object(W.time, 'time', return_value=now):
+                        with self.assertRaisesRegex(R.Held, 'QUOTA_WINDOW_CLOSED'):
+                            O.proposal(args, before)
+                with patch.object(W.time, 'time', return_value=100):
+                    plan = O.proposal(args, before)
+                args.plan_sha256 = plan['planSha256']
+                report = {**O.COUNTERS}
+                with (patch.object(W.time, 'time', side_effect=[199, 200]),
+                      patch.object(O, 'observe', return_value=before),
+                      patch.object(O.VR, 'apply') as restore,
+                      patch.object(O.I, 'native_switch', return_value=SimpleNamespace(sync=lambda _: None)),
+                      patch.object(O.I, 'write_once'), patch.object(O, 'docker') as docker):
+                    with self.assertRaisesRegex(R.Held, 'QUOTA_WINDOW_CLOSED'):
+                        O.apply(args, plan, report)
+                restore.assert_called_once()
+                docker.assert_not_called()
+                self.assertEqual(report['dockerStartRequests'], 0)
+
     def test_terminal_history_binds_to_authenticated_original_entry(self):
         from test_semantic_provider_r3_compose import fixture
         initial = O.C.compose(fixture())

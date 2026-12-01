@@ -212,6 +212,11 @@ def observe_cohort(args, deadline, runtime, cfg, raw, wrapper, auth, epochs, sup
     authorization = {k: head[k] for k in ("sha256", "sequence", "decision")}
     if 'compositionCeiling' in head['authorization']:
         authorization['compositionCeiling'] = head['authorization']['compositionCeiling']
+    if getattr(args, 'action', None) == 'start' and version >= 25:
+        from tools.semantic_provider_routes.quota_migration import start_window
+        window = start_window(head['authorization'], cfg['operation']['authorizationRoot'])
+        if window is not None:
+            authorization['quotaWindow'] = window
 
     def remaining():
         if deadline is None:
@@ -371,6 +376,10 @@ def preconditions(args, observation):
     require(args.action != "restart-policy", "R3_RESTART_POLICY_DISABLED_D045")
     rows, sup = observation["candidates"], observation["supervisor"]
     if args.action == "start":
+        window = observation['authorization'].get('quotaWindow')
+        if window is not None:
+            from tools.semantic_provider_routes import quota_window as W
+            W.check(SimpleNamespace(window=window['path'], window_sha256=window['sha256']))
         require(all(rows[r]["docker"]["RestartPolicy"] == "no" for r in ROLES),
                 "R3_RESTART_POLICY_MUST_BE_NO")
         require(VR.cohort_idle(observation), "R3_START_CANDIDATES_NOT_IDLE")
@@ -485,6 +494,8 @@ def apply(args, plan, report):
         # before submitting any request that starts a container.
         current = observe(args, output_exists=True)
         preconditions(args, current)
+        if 'quotaWindow' in authorization or 'quotaWindow' in current['authorization']:
+            require(current['authorization'] == authorization, "R3_PLAN_DIGEST_CHANGED")
         if "epochsToAbandon" in before or "epochsToAbandon" in current:
             require(current == before, "R3_PLAN_DIGEST_CHANGED")
     calls = requests(args, before)
