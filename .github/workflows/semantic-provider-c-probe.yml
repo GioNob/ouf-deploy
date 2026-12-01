@@ -8,6 +8,7 @@ on:
       - scripts/prepare-semantic-provider-installation.py
       - ops/vps/c-probe.sh
       - tests/test_semantic_provider_c.py
+      - tests/fixtures/r3-g3-candidate-source-sha256.json
       - docs/OUF_SEMANTIC_PROVIDER_C_PROBE.md
       - .github/workflows/semantic-provider-c-probe.yml
   workflow_dispatch:
