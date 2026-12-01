@@ -94,7 +94,7 @@ jobs:
           docker info --format '{{.ServerVersion}}'
           docker pull "$(jq -er .fixtureImage tests/fixtures/d107-ci-profile.json)"
           bash .d107-alias/tests/privileged_executor_fixture.sh
-      - name: Measure alias, quota, quota return and alias return
+      - name: Run both launchers and measure alias, quota, quota return and alias return
         run: |
           image=$(docker image inspect --format '{{.Id}}' ouf-ci-gate:old)
           sudo env OUF_A2_FIXTURE_IMAGE="$image" OUF_A2_FIXTURE_SOCKET=/var/run/docker.sock \

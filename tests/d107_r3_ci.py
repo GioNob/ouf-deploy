@@ -1,7 +1,8 @@
 """D-107 alias and quota round trip on one disposable Engine."""
 
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, redirect_stderr
 from copy import deepcopy
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -17,6 +18,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from d107_qualification_profile import PROFILE, QUOTA, gateway_reader
+from d107_alias_launcher import AliasLauncher
 from d107_quota_launcher import quota_launcher
 from d107_r3_closure import Closure
 from d107_southbound_fixture import APISIX_ROUTES, await_probe, fixture_token, request, runtime_mounts
@@ -28,9 +30,9 @@ class RoundTrip(unittest.TestCase):
     def setUp(self):
         self.assertEqual((sys.platform, os.geteuid(), os.getegid()), ("linux", 0, 0))
         gateway_reader()  # Validate custody before touching the disposable Engine.
-        alias_source = Path(os.environ["OUF_D107_ALIAS_SOURCE"]).resolve(strict=True)
-        sys.path[:0] = [str(alias_source / "tests")]
-        from test_privileged_executor_native import NativeGateFixture, Cutover, Journal, until
+        self.alias_source = Path(os.environ["OUF_D107_ALIAS_SOURCE"]).resolve(strict=True)
+        sys.path[:0] = [str(self.alias_source / "tests")]
+        from test_privileged_executor_native import NativeGateFixture, Journal, until
         import mandate
         import semantic
         from test_gateway_release_native import NativeRelease
@@ -39,8 +41,10 @@ class RoundTrip(unittest.TestCase):
 
         self.resources = self.enterContext(ExitStack())
         self.root = Path(self.enterContext(TemporaryDirectory(prefix="ouf-d107-", dir="/var/lib")))
-        self.chain = Chain(self.root)
-        self.bind_key, self.cutover, self.until = SEMANTIC_BINDING, Cutover, until
+        self.install = self.root / "install"
+        self.install.mkdir(mode=0o700)
+        self.chain = Chain(self.root, directory=self.install / "authorization")
+        self.bind_key, self.until = SEMANTIC_BINDING, until
         self.semantic, self.connect, self.Journal = semantic, connect, Journal
         self.open_namespace, self.switch_namespace = open_namespace, switch_namespace
         self.socket = os.environ["OUF_A2_FIXTURE_SOCKET"]
@@ -63,6 +67,8 @@ class RoundTrip(unittest.TestCase):
             "gateway": self.gateway | {"values": {self.bind_key: self.stable_host}},
             "queue": {},
             "retainedName": self.network + "-retained",
+            "failedName": self.network + "-returned",
+            "readinessPort": PROFILE["semanticPort"],
         }
         self.window = self.root / "window.json"
         now = int(time.time())
@@ -83,12 +89,10 @@ class RoundTrip(unittest.TestCase):
         return command.stdout
 
     def fixture_paths(self):
-        install = self.root / "install"
-        install.mkdir(mode=0o700)
+        install = self.install
         (install / "registry").mkdir(mode=0o700)
         guard = self.root / "guard"
         C.write_once(guard, b"")
-        self.install = install
         self.quota_root = self.root / "quota"
         self.old_routes = self.root / "predecessor.yaml"
         self.new_routes = self.quota_root / "candidate-apisix.yaml"
@@ -155,56 +159,26 @@ class RoundTrip(unittest.TestCase):
             admin.write(route, body)
             return route, admin.get(route)
 
-    def alias_runbook(self, direction):
-        cutover = self.cutover(self.alias_cfg, self.root, {"run": "alias-" + direction,
-                                                         "direction": direction, "phase": "apply"})
-        from mandate import r3_window
-        cutover.window = r3_window()
-        return cutover
-
     def alias_forward(self):
-        step = self.alias_runbook("forward")
-        old = self.engine.inspect(self.old_semantic)
-        proof = step.dns_before_stop(old, self.original, stable=False)
-        request, target = step.prepare_image(old, self.original, None)
-        self.alias_plan = {"old": self.old_semantic, "request": request, "target": target,
-                           "original": self.original, "template": self.semantic.profile_template(old),
-                           "originalNetworkingConfig": self.semantic.original_networking(old),
-                           "semanticDns": {"scope": proof["scope"], "originalStable": False}}
-        step.check_window()
-        self.docker("stop", "-t", "2", self.old_southbound, self.adapter)
-        step.engine.detach(self.old_semantic, step.retained_name, self.networks)
-        cid = step.create_successor(self.alias_plan, step.log)
-        self.addCleanup(self.engine.call, "DELETE", f"containers/{cid}?force=1")
-        step.engine.start_gate(cid, step.name, request, target["image"])
-        active = self.semantic.allocated_profile(self.alias_plan, cid)
-        step.dns_after_start(self.alias_plan, cid, active)
-        self.release_gate(cid, active, step.check_window)
-        self.new_semantic, self.new_profile = cid, active
-        step.check_window()
+        stage = self.alias_launcher.run("forward")
+        self.new_semantic, self.new_profile = stage["cid"], stage["profile"]
+        self.check_window()
         self.gateway_binding = self.gateway_route(self.stable_host)
-        self.select_r3(self.old_southbound, self.old_routes, peer=cid)
-        self.check_window()
-        self.docker("start", self.adapter, self.old_southbound)
 
-    def alias_return(self):
-        step = self.alias_runbook("return")
-        step.dns_before_stop(self.engine.inspect(self.new_semantic), self.new_profile, stable=True,
-                             scope=self.alias_plan["semanticDns"]["scope"])
-        request = step.return_request(self.alias_plan)
-        step.check_window()
-        self.docker("stop", "-t", "2", self.old_southbound, self.adapter)
-        step.engine.detach(self.new_semantic, self.network + "-returned", self.networks)
-        step.engine.reconnect(self.old_semantic, step.name, request["NetworkingConfig"]["EndpointsConfig"], self.networks)
-        step.engine.start_gate(self.old_semantic, step.name, request, self.original["image"])
-        step.dns_after_start(self.alias_plan, self.old_semantic, self.original)
-        self.release_gate(self.old_semantic, self.original, step.check_window)
-        step.check_window()
-        self.gateway_binding = self.gateway_route(self.legacy_host)
-        self.assertEqual(self.gateway_binding, self.original_gateway_binding)
-        self.select_r3(self.old_southbound, self.old_routes, peer=self.old_semantic)
-        self.check_window()
-        self.docker("start", self.adapter, self.old_southbound)
+    def assert_alias_return_held(self):
+        pins = self.r3_pins()
+        self.assertEqual(pins["r3-version"], 30)
+        stderr = StringIO()
+        with redirect_stderr(stderr), self.assertRaises(SystemExit) as stopped:
+            self.alias_launcher.run("return", plan_only=True)
+        self.assertEqual(stopped.exception.code, 1)
+        self.assertRegex(stderr.getvalue(), r"^RETURN_HEAD_DRIFT\b")
+        self.assertEqual({path.name for path in (self.alias_launcher.state / "2").iterdir()},
+                         {"approvals", "plan.review"})
+        self.assertEqual(self.r3_pins(), pins)
+        head = self.chain.directory / "30.json"
+        self.assertEqual(R.sha(head.read_bytes()), pins["r3-head-sha256"])
+        print("D-107 alias-return held at R3 30: RETURN_HEAD_DRIFT", flush=True)
 
     def assert_alias(self, stable):
         cid, profile, host = ((self.new_semantic, self.new_profile, self.stable_host) if stable
@@ -249,7 +223,7 @@ class RoundTrip(unittest.TestCase):
     def check_window(self):
         W.check(SimpleNamespace(window=self.window, window_sha256=self.window_sha))
 
-    def select_r3(self, southbound, routes, *, peer, plan=None):
+    def prepare_r3(self, southbound, routes, *, peer, plan=None):
         self.check_window()
         version = self.chain.count + 1
         cids = {"adapter": self.adapter, "southbound": southbound}
@@ -281,9 +255,15 @@ class RoundTrip(unittest.TestCase):
                                            admissionConfigurationSha256=admissions[cid]["sha256"])
         payload["acceptanceSha256"] = R.sha(R.canonical({"policy": policy_paths, "peer": peer}))
         payload["runtimeConfigurationSha256"] = configured["sha256"]
-        self.chain.payload = payload
+        return cids, runtime, configured, wrapper, payload
+
+    def sign_r3(self, selection):
         self.check_window()
+        self.chain.payload = selection[-1]
         self.chain.append()
+
+    def publish_r3(self, selection):
+        cids, runtime, configured, wrapper, _ = selection
 
         def verify_stopped():
             self.check_window()
@@ -296,6 +276,11 @@ class RoundTrip(unittest.TestCase):
             observed = M.O.observe_r3(pins, cids=cids)
         self.assertEqual(observed["authorization"]["sha256"], self.chain.digest)
         self.assertEqual(observed["lease"]["state"], "QUIESCED")
+
+    def select_r3(self, southbound, routes, *, peer, plan=None):
+        selection = self.prepare_r3(southbound, routes, peer=peer, plan=plan)
+        self.sign_r3(selection)
+        self.publish_r3(selection)
 
     def r3_pins(self):
         return {"r3-version": self.chain.count, "r3-head-sha256": self.chain.digest} | self.closure.observed
@@ -411,21 +396,25 @@ class RoundTrip(unittest.TestCase):
         finally:
             print(f"D-107 {name} duration_seconds={time.monotonic() - start:.3f}", flush=True)
 
-    def test_alias_quota_quota_return_alias_return(self):
-        print("D-107 uses real Docker and APISIX and a signed test closure with a fixture supervisor journal",
+    def test_alias_return_rejects_shared_head_after_quota_return(self):
+        print("D-107 uses real Docker and APISIX with a signed test closure", flush=True)
+        print("D-107 simulates GitHub reviews, the systemd supervisor, admission, D-042 and the empty queue",
               flush=True)
-        print("D-107 systemd and the VPS admission/runtime lifecycle are outside this fixture", flush=True)
-        self.networks = {self.network: self.original["networkId"]}
         self.live_mounts = {}
-        self.gateway_binding = self.original_gateway_binding = self.gateway_route(self.legacy_host)
+        self.gateway_binding = self.gateway_route(self.legacy_host)
         self.old_quota = dict.fromkeys(("POST", "GET"), PROFILE["predecessorQuota"])
         self.adapter = self.create_role(PROFILE["fixtureImage"], [])
         self.old_southbound = self.create_southbound(self.old_routes)
         self.select_r3(self.old_southbound, self.old_routes, peer=self.old_semantic)
         self.docker("start", self.adapter, self.old_southbound)
+        southbound = self.engine.inspect(self.old_southbound)["NetworkSettings"]["Networks"][self.network]
+        self.original.update(role="semantic", bridge="br-" + self.original["networkId"][:12],
+                             destination=southbound["IPAddress"], port=PROFILE["apisixPort"],
+                             protocol="tcp", direction="semantic-to-southbound")
+        self.alias_launcher = AliasLauncher(self)
         self.assert_alias(False)
         self.assert_quota(False)
         self.timed_step("alias-forward", self.alias_forward, stable=True, candidate=False)
         self.timed_step("quota-forward", self.quota_apply, stable=True, candidate=True)
         self.timed_step("quota-return", self.quota_return, stable=True, candidate=False)
-        self.timed_step("alias-return", self.alias_return, stable=False, candidate=False)
+        self.timed_step("alias-return", self.assert_alias_return_held, stable=True, candidate=False)
