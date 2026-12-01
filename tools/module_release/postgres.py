@@ -1,4 +1,4 @@
-"""R-033 PostgreSQL observations. Only migration metadata enters the release journal."""
+"""R-033 read-only PostgreSQL checks for release and batch return."""
 import json
 import subprocess
 from urllib.parse import parse_qsl, unquote, urlsplit
@@ -6,8 +6,7 @@ from urllib.parse import parse_qsl, unquote, urlsplit
 from .contract import SHA, digest, matches, require
 
 
-SQL = """BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
-SET LOCAL statement_timeout='5s';
+SQL = """SET LOCAL statement_timeout='5s';
 SET LOCAL timezone='UTC';
 SET LOCAL search_path=pg_catalog;
 WITH relations AS (
@@ -15,6 +14,13 @@ WITH relations AS (
   WHERE n.nspname='ouf_mcp'
 ), shape(item) AS (
   SELECT json_build_array('relation',relname,relkind)::text FROM relations
+  UNION ALL
+  SELECT json_build_array('row_security',relname,relrowsecurity,relforcerowsecurity)::text
+    FROM relations WHERE relrowsecurity OR relforcerowsecurity
+  UNION ALL
+  SELECT json_build_array('policy',tablename,policyname,permissive,cmd,
+    ARRAY(SELECT role_name FROM unnest(roles) AS role_name ORDER BY role_name COLLATE "C"),
+    qual,with_check)::text FROM pg_policies WHERE schemaname='ouf_mcp'
   UNION ALL
   SELECT json_build_array('column',r.relname,a.attname,a.attnum,format_type(a.atttypid,a.atttypmod),
     a.attnotnull,a.attidentity,a.attgenerated,pg_get_expr(d.adbin,d.adrelid))::text
@@ -42,17 +48,57 @@ SELECT json_build_object('databaseOid',(SELECT oid::text FROM pg_database WHERE 
      AND to_regclass('ouf_mcp.profile_analysis_task') IS NOT NULL,
  'schema',(SELECT json_agg(item ORDER BY item COLLATE "C") FROM shape),
  'history',(SELECT json_agg(json_build_array(version,checksum,applied_at) ORDER BY version)
-              FROM ouf_mcp.schema_migration));
-ROLLBACK;"""
+              FROM ouf_mcp.schema_migration)"""
+
+# The batch start transaction inserts columns (and a mandate when enabled).
+# A new decision inserts a receipt before it can enqueue a worker effect.
+# Revoking those INSERTs leaves the existing work claim and completion paths
+# available for draining. The final fence revokes writes on all batch tables.
+BATCH_RETURN_SQL = """
+, 'batchReturn', (
+  WITH targets AS (
+    SELECT c.oid, c.relowner, c.relname IN
+      ('analysis_batch_column','analysis_batch_mandate','analysis_batch_receipt') AS admission
+    FROM relations c
+    WHERE c.relkind='r' AND c.relname IN (
+      'analysis_batch_column','analysis_batch_mandate','analysis_batch_receipt',
+      'analysis_batch_choice','analysis_batch_hold','analysis_batch_offer',
+      'analysis_batch_review_item','analysis_batch_route_pause','analysis_batch_traffic')
+  ), roles AS (
+    SELECT oid, rolsuper, rolcreaterole FROM pg_roles
+    WHERE pg_has_role(session_user,oid,'MEMBER')
+  ), privileges AS (
+    SELECT admission, has_any_column_privilege(r.oid,t.oid,'INSERT') AS inserts,
+      r.rolsuper OR r.rolcreaterole OR r.oid=t.relowner
+      OR has_any_column_privilege(r.oid,t.oid,'UPDATE,REFERENCES')
+      OR has_table_privilege(r.oid,t.oid,'DELETE,TRUNCATE,TRIGGER') AS other_writes
+    FROM targets t CROSS JOIN roles r
+  )
+  SELECT json_build_object(
+    'primary', NOT pg_is_in_recovery() AND current_user=session_user,
+    'admissionsClosed', (SELECT count(*)=9 FROM targets)
+      AND NOT EXISTS (SELECT FROM privileges WHERE admission AND inserts),
+    'writerFenced', (SELECT count(*)=9 FROM targets)
+      AND NOT EXISTS (SELECT FROM privileges WHERE inserts OR other_writes),
+    'drained', NOT EXISTS (SELECT FROM ouf_mcp.analysis_batch_column WHERE state IN ('PENDING','RUNNING'))
+      AND NOT EXISTS (SELECT FROM ouf_mcp.analysis_batch_choice WHERE effect_state='PENDING')
+      AND NOT EXISTS (SELECT FROM ouf_mcp.analysis_batch_mandate
+        WHERE state='PENDING' OR control_fence IS NOT NULL OR control_due IS NOT NULL)
+      AND NOT EXISTS (SELECT FROM pg_locks WHERE database=(SELECT oid FROM pg_database
+        WHERE datname=current_database()) AND relation IN (SELECT oid FROM targets)
+        AND mode IN ('RowShareLock','RowExclusiveLock')))
+)"""
 
 
-def database_target(binding, old, pg):
+def database_target(binding, old, pg, *, batch_return=False):
     require(pg["Id"] == binding["postgresCid"] and pg["State"]["Running"], "POSTGRES_CHANGED")
     values = [v.partition("=")[2] for v in old["Config"]["Env"] if v.partition("=")[0] == binding["urlEnv"]]
     require(len(values) == 1, "DATABASE_BINDING_REQUIRED")
     url = urlsplit(values[0])
     role, name = unquote(url.username or ""), unquote(url.path[1:])
     overrides = {"host", "hostaddr", "port", "user", "password", "dbname", "database", "service", "servicefile"}
+    if batch_return:
+        overrides.update(("options", "role", "session_authorization"))
     require(url.scheme in ("postgres", "postgresql") and not url.fragment and
             all(matches(r"[a-z_][a-z0-9_]{0,62}", v) for v in (role, name)) and
             all(k.lower() not in overrides
@@ -64,19 +110,24 @@ def database_target(binding, old, pg):
     return url, role, name
 
 
-def database_snapshot(engine_socket, binding, old, pg, *, sql=SQL):
-    url, role, name = database_target(binding, old, pg)
+def database_snapshot(engine_socket, binding, old, pg, *, batch_return=False, sql=None):
+    url, role, name = database_target(binding, old, pg, batch_return=batch_return)
     args = ["/usr/bin/docker", "--host", "unix://" + engine_socket, "exec", "-i", pg["Id"], "psql",
             "-XwqAt", "-v", "ON_ERROR_STOP=1", "-h", binding["socket"], "-p", str(url.port or 5432),
             "-U", role, "-d", name]
+    if sql is None:
+        sql = "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;\n"
+        if batch_return:
+            # PostgreSQL rejects reads subject to RLS instead of returning filtered rows.
+            sql += "SET LOCAL row_security=off;\n"
+        sql += SQL + (BATCH_RETURN_SQL if batch_return else "") + ");\nROLLBACK;"
     result = subprocess.run(args, input=sql.encode(), stdout=subprocess.PIPE,
                             stderr=subprocess.DEVNULL, timeout=12)
     require(result.returncode == 0 and len(result.stdout) <= 4 << 20, "DATABASE_READ_FAILED")
     return json.loads(result.stdout)
 
 
-def observe(rt, old):
-    value = rt.database(old)
+def observed_state(value):
     rows = value["history"]
     require(value["tables"] is True and value["databaseOid"] and isinstance(rows, list)
             and all(isinstance(row, list) and len(row) == 3 and type(row[0]) is int and row[0] == i
@@ -86,8 +137,15 @@ def observe(rt, old):
     return {"databaseOid": value["databaseOid"], "history": rows, "schema": sorted(map(digest, value["schema"]))}
 
 
+def observe(rt, old):
+    return observed_state(rt.database(old))
+
+
 def verify(rt, old, baseline, migration, *, migrated=False, additive_routines=()):
-    now = observe(rt, old)
+    verify_state(observe(rt, old), baseline, migration, migrated=migrated, additive_routines=additive_routines)
+
+
+def verify_state(now, baseline, migration, *, migrated, additive_routines=()):
     items = migration["migrations"] if migrated else []
     if additive_routines:
         require(all(item in now["schema"] for item in additive_routines), "DATABASE_CHANGED")

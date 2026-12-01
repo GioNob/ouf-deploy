@@ -184,9 +184,7 @@ def observe(args):
     preparation, a_roles = receipt_a(reader, args, profile)
     recreation_binding = cli_binding(args, "recreation_receipt")
     recreation = reader.document(args.recreation_receipt, args.recreation_receipt_sha256)
-    require(recreation["schema"] == "ouf.semantic-southbound-successor-recreation.v1"
-            and recreation["status"] == "SOUTHBOUND_RECREATED_STOPPED"
-            and recreation["newCid"] == a_roles["southbound"]["containerId"]
+    require(recreation["newCid"] == a_roles["southbound"]["containerId"]
             and recreation["newTransaction"] == args.southbound_transaction, "RECREATION_RECEIPT_MISMATCH")
     rootfs = reader.document(args.rootfs_result, args.rootfs_result_sha256)
     require(rootfs["schema"] == "ouf.semantic-provider-b1-rootfs-evidence.v1"
@@ -197,6 +195,26 @@ def observe(args):
             and recipes["status"] == "SEMANTIC_PROVIDER_B1_RECIPES_PREPARED"
             and recipes["preparationA"] == preparation and recipes["recreation"] == recreation_binding,
             "RECIPES_RESULT_MISMATCH")
+    if recipes.get('recipeRevision') == 5:
+        from tools.semantic_provider_routes.quota_b1 import CANDIDATE_SCHEMA, CANDIDATE_STATUS
+        from tools.semantic_provider_routes import quota_migration as Q, quota_window as W
+        W.check(args)
+        plan = Q.staged_plan(recipes['migrationSha256'])
+        require(recreation['schema'] == CANDIDATE_SCHEMA and recreation['status'] == CANDIDATE_STATUS
+                and recreation['migrationSha256'] == recipes['migrationSha256']
+                and recreation['predecessorCid'] == plan['predecessor']['cids']['southbound']
+                and recipes['rootfs'] == cli_binding(args, 'rootfs_result') and rootfs['rule'] == 'D-042'
+                and recipes['previousAcceptance']['sha256'] == plan['predecessorAcceptanceSha256']
+                and a_roles['adapter']['containerId'] == plan['predecessor']['cids']['adapter']
+                and a_roles['southbound']['containerId'] != plan['predecessor']['cids']['southbound'],
+                'D107_ACCEPTANCE_RECIPE_DRIFT')
+        frame = A.decode(reader.bound(recipes['roles']['southbound']['recipe']['policy']), 8388608)
+        require(recreation['policySha256'] == sha(A.canonical(frame)), 'D107_ACCEPTANCE_RECIPE_DRIFT')
+        Q.signed_mounts(frame, plan)
+    else:
+        require(recreation['schema'] == 'ouf.semantic-southbound-successor-recreation.v1'
+                and recreation['status'] == 'SOUTHBOUND_RECREATED_STOPPED' and not getattr(args, 'window', None),
+                'RECREATION_RECEIPT_MISMATCH')
     roles, expected_roles = {}, {}
     require(set(rootfs["roles"]) == set(recipes["roles"]) == set(B.ROLES), "EXACT_EVIDENCE_ROLES_REQUIRED")
     for role in B.ROLES:
@@ -258,6 +276,9 @@ def observe(args):
         "mandate": {k: mandate[k] for k in ("keyRef", "issuerRef", "notBefore", "expiresAt", "generation")},
         "mandateRoot": args.mandate_root, "ledger": ledger.snapshot(),
         "inputHashes": dict(reader.hashes), "openssl": openssl, "privateKeysRead": 0}
+    if recipes.get('recipeRevision') == 5:
+        plan['quotaMigrationSha256'] = recipes['migrationSha256']
+        plan['windowSha256'] = args.window_sha256
     return plan, raw, expected, mandate, key_binding, reader, M, ledger
 
 
@@ -281,6 +302,9 @@ def execute(args, progress):
     if args.plan:
         return {"status": "PLAN_READY", **plan, "planSha256": digest}
     require(args.plan_sha256 == digest, "PLAN_DIGEST_MISMATCH")
+    if 'quotaMigrationSha256' in plan:
+        from tools.semantic_provider_routes import quota_window as W
+        W.check(args)
     progress["payloadSha256"] = sha(raw)
     require(output(args) == (root, root_identity), "OUTPUT_ROOT_CHANGED")
     parent = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -300,10 +324,14 @@ def execute(args, progress):
                                  expected["entityRef"])
         signer = V.LedgerSigner(M, key, mandate["keyRef"], ledger, verifier,
             {f: expected[f] for f in ("issuerRef", "installationRef", "entityRef")}, progress)
+        if 'quotaMigrationSha256' in plan:
+            W.check(args)
         signature = signer.sign(raw)
         progress["phase"] = "VERIFY_ACCEPTANCE"
         V.verify_acceptance(M, raw, signature, expected=expected, authenticator=verifier)
         reader.verify()
+        if 'quotaMigrationSha256' in plan:
+            W.check(args)
         progress["phase"] = "WRITE_MANIFEST"
         write_once(directory, "manifest.json", raw)
         progress["writtenFiles"].append("manifest.json")
@@ -341,6 +369,8 @@ def arguments(argv=None):
     mode.add_argument("--plan", action="store_true")
     mode.add_argument("--apply", action="store_true")
     parser.add_argument("--plan-sha256")
+    parser.add_argument('--window')
+    parser.add_argument('--window-sha256')
     for field in ("installation-profile", "trust-policy", "authority-profile", "recreation-receipt",
                   "rootfs-result", "recipes-result", "openssl"):
         parser.add_argument("--" + field, required=True)

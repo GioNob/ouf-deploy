@@ -61,6 +61,13 @@ class ManualVpsWorkflows(unittest.TestCase):
                 self.assertNotIn("environment", jobs["plan"])
                 for phase in jobs.keys() - {"intent", "plan"}:
                     self.assertEqual(jobs[phase]["environment"], "ouf-vps-privileged", phase)
+                if name in ("onboarding-module-release", "udp-module-release", "ingestion-module-release"):
+                    self.assertEqual(jobs["plan"]["if"], "inputs.return_plan == ''")
+                    rollback = jobs["rollback"]
+                    self.assertEqual(rollback["needs"], "intent")
+                    self.assertEqual(rollback["if"], "inputs.return_plan != ''")
+                    self.assertEqual(rollback["env"]["PHASE"], "rollback")
+                    self.assertEqual(rollback["runs-on"], jobs["plan"]["runs-on"])
                 if name == "gateway-release":
                     for phase in ("plan", "return"):
                         self.assertEqual(jobs[phase]["needs"], "intent")

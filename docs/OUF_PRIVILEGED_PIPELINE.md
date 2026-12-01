@@ -168,6 +168,29 @@ I test portabili esercitano la macchina delle fasi 27→28→29→30 e il ritorn
 
 Il workflow delle PR esercita il pidfd, il ritorno Docker A2, la coda su PostgreSQL con grant per colonna, il bootstrap e il rilascio di un modulo su una VM GitHub effimera. Le immagini a cancello derivano dal JDK del runner. La prova della coda usa i binari PostgreSQL locali individuati con `pg_config --bindir` in un container con rete disabilitata. [Prove native](../.github/workflows/privileged-executor-native.yml)
 
+## Matrice delle interruzioni di A2 e del rilascio Semantic
+
+Ogni riga segue una transazione dal digest approvato alla prova osservabile dal dispatch successivo. Il ritorno sulla testa 27 riattiva il predecessore senza firmare. Per `release=next` il ritorno precedente alla firma conserva la testa vigente. Dopo la firma, il ritorno usa la sequenza successiva autorizzata.
+
+| Fase, claim → effetto → ricevuta | Dopo il claim | Dopo l’effetto, prima della ricevuta | Dopo la ricevuta |
+|---|---|---|---|
+| Plan · `approvals`, `plan.review` → preflight e ammissione immagine → `plan` | Il nuovo run prepara il proprio piano | L’import additivo usa archivio e identità CI verificati. Il nuovo plan rilegge il predecessore | L’apply consuma la review del digest |
+| Apply · pubblicazione dei puntatori → `stop.claim` → stop R3 → `stop.receipt` | Il run verifica owner, stop approvato e quiescenza | Può acquisire il risultato dell’owner vincolato a digest e stato. Esito incerto → HELD | La testa e il frame del CID delimitano il distacco |
+| Rinnovo · collisione prima dello stop → nuovo piano → `stop-retry-1` o `stop-retry-2` | Ogni retry richiede scope invariato e lease fresco | Il recupero cerca il risultato nella directory del piano registrato | Uno stop comprovato consente di proseguire |
+| Apply · `detach.claim` → stop, scollegamento e rename del predecessore → `detach.receipt` | Ricostruisce CID, reti presenti e nome dal piano originale | Il frame vivo identifica il distacco da completare o già concluso | Con nome libero, quiescenza provata e nessuna claim CREATE può creare il successore |
+| Apply · `create.claim` → CREATE → `create.receipt` | Esito privo di CID comprovato → HELD | Il solo nome del candidato lascia HELD | Un CID mai avviato può essere riusato dopo verifica del frame e dei binding |
+| Apply o return · `start-gate.claim` → start → `start-gate.receipt`, poi `stage` | Il run verifica il CID e le prove di avvii precedenti | Una generazione priva del riscontro necessario resta HELD | Il processo al gate e la generazione vincolano migrate e sign |
+| Migrazione online · claim SQL e tentativo del run → transazione → ricevuta SQL | Il nuovo piano verifica inventario e prefisso Flyway | Storia esatta con riga committata chiude la ricevuta. Per una riga assente serve un nuovo tentativo approvato | La storia completa e il PID 1 applicativo con HTTP 200 UP chiudono l’apply |
+| Sign · `sign.review`, `issue.claim` → firma → `issue.receipt` | Firma incerta → riconciliazione del payload e della testa | La ripresa post-firma di `next` verifica stage, review e payload della sequenza | Il successivo upgrade resta vincolato al profilo firmato |
+| Avvio R3 · claim upgrade/start → runbook → ricevuta | Il nuovo piano distingue operazione pianificata e applicata | Il risultato durevole del runbook deve avere digest e stato previsti | Il rilascio del gate richiede l’ingresso verificato |
+| Rilascio · `signal.claim` → USR1 al PID 1 → `signal.receipt` | Un segnale reclamato esclude il reinvio | Per la ripresa serve il processo applicativo della stessa generazione | Readiness HTTP, sonda e verifica finale di ingresso attestano il servizio |
+| Return · claim detach/reconnect → isolamento del candidato e ricollegamento del predecessore → ricevute | Si confrontano i CID personali con il piano | Su `next` il nuovo piano registra nome e reti mancanti. Una generazione incerta resta HELD | Anche il predecessore passa da gate, segnale, readiness e ingresso |
+| Chiusura · `result` → archivio dei puntatori → `completed-forward` o `last-closed` | Il nuovo dispatch controlla il risultato della direzione | La chiusura riprende dai puntatori e dall’archivio immutabile | Il riscontro finale lega l’archivio alla generazione verificata |
+
+In HELD il contesto pubblico riporta owner, CID e stato Docker osservati per i tre nomi di custodia e la claim più recente disponibile. Per il Gateway il residuo identifica la risorsa APISIX e lo stato della rilettura.
+
+La fonte vincolante per ogni scenario è [interruption_matrix.json](../tests/interruption_matrix.json). Ogni riga riporta percorso relativo, funzione che pubblica, posizione `prima` o `dopo`, esito e, per `HELD`, codice pubblico. L’ordine distingue pubblicazioni ripetute dello stesso percorso. `<plan>` indica un digest di directory e `<uuid>` l’identificatore di un’invocazione runbook. Per aggiornare la matrice, eseguire `python -I -B tests/test_interruption_matrix.py --write`, verificare nel diff ogni variazione di esito e ripetere la discovery unittest. La CI confronta il file versionato con le pubblicazioni osservate sulle fixture. Quando si introduce un ramo condizionale, aggiungere lo scenario che lo percorre e verificare anche il recupero sul nuovo run.
+
 ## Matrice delle interruzioni di moduli e Gateway
 
 Il nuovo dispatch parte da `plan`. L'esecutore serializza i job con il lock host. Ogni job protetto consuma la propria review nel ledger `approvals` prima di poter produrre effetti. Se il processo muore, il riscontro viene pubblicato dal dispatch successivo. Le colonne della matrice descrivono tre momenti distinti. Quando più effetti condividono un intento, la tabella indica quale osservazione permette di distinguerli.
@@ -208,6 +231,18 @@ La rotta da rimuovere viene letta per ID. Se presente, deve sovrapporsi alla sos
 
 Il plan v2 mostra quante rotte sono da rimuovere, la sostitutiva di ciascuna e quali rotte sono già assenti. `apply` ricalcola le righe e verifica il digest approvato. Dopo creazioni e aggiornamenti, esegue `DELETE` per ogni rimozione e ne rilegge l'assenza. `return` e compensazione ricreano le rotte rimosse con il corpo `before` del journal e lo verificano con una rilettura esatta. La ripresa da `PENDING` riconcilia ogni rimozione con l'assenza o con il corpo precedente conservato nello snapshot e mantiene la baseline per il ritorno.
 
+**Ordine di rilascio (D-087).** Installare prima l’esecutore compatibile con v1, v2 e v3. Aggiornare quindi il binding DNS di Semantic nel profilo privato e avviare il plan del primo bundle v3. Il controllo sugli upstream si applica anche ai bundle v1 e v2.
+
+La v3 accetta nello stesso elenco ordinato le sostitutive v2 e le obsolete. Per un’obsoleta sono obbligatori `supersededBy: null`, un motivo pubblico e il `match` completo. Lo schema del bundle, il manifest e le dichiarazioni di ritiro hanno rispettivamente i codici `GATEWAY_BUNDLE_SCHEMA`, `GATEWAY_MANIFEST` e `GATEWAY_RETIRED`. Il digest canonico di `retired` comprende anche motivo e match.
+
+Per ogni obsoleta presente, il GET deve coincidere con tutti gli undici campi dichiarati. Un valore nullo nel match richiede l’assenza della chiave. Il confronto conserva tipi e ordine dei `vars` e verifica tutte le etichette. Una differenza dà `GATEWAY_RETIRE_MISMATCH` con l’ID. Un selettore uguale a quello di una rotta governata corrente o desiderata dà `GATEWAY_RETIRE_SUPERSEDED`. Il confronto considera URI, metodi, host, indirizzi remoti, `vars` e `filter_func`, anche per rotte disattivate.
+
+Il plan annota `routes/<id>: da rimuovere (obsoleta: <reason>)` oppure `routes/<id>: già assente`. Prima del DELETE l’apply confronta l’intero corpo con quello approvato. Ritorno e compensazione controllano che l’ID sia libero prima del PUT e rileggono il corpo ripristinato. Se un altro corpo occupa l’ID, `GATEWAY_RECONCILIATION_REQUIRED` conserva lo stato trovato. La catena degli snapshot permette di tornare al corpo del primo plan anche dopo più riprese.
+
+**Upstream (R-050).** Dopo la sostituzione dei segnaposto, plan e apply verificano gli host degli upstream incorporati e delle risorse `upstreams`, sia nella lista di nodi sia nella mappa `host:porta`. L’esecutore riconosce prima gli IP letterali, con codice `GATEWAY_UPSTREAM_LITERAL_IP` per IPv4 nelle grafie accettate dalla libc, anche con punto finale, e per IPv6 con o senza parentesi quadre. `GATEWAY_UPSTREAM_INVALID_NAME` indica un nome DNS non valido, un host mancante o di tipo errato, un `upstream` incorporato che non è un oggetto, oppure `nodes` con un tipo diverso da lista o mappa. Per i nomi DNS valgono i limiti di 63 caratteri per etichetta e 253 per il nome senza il punto finale facoltativo. Il contesto pubblico dell’errore riporta `resource=<kind>/<id>` per identificare la risorsa (D-058). Per un nome a etichetta singola l’esecutore legge dall’Engine i container in esecuzione sulle reti della generazione APISIX indicata nel profilo. Conta i CID distinti che espongono il nome del container, un alias o un `DNSNames` su un endpoint condiviso. Zero corrispondenze danno `GATEWAY_UPSTREAM_UNRESOLVED`, più CID danno `GATEWAY_UPSTREAM_AMBIGUOUS`.
+
+Per `services.bindings.ouf-semantic-registry`, il proprietario locale deve coincidere con il container attivo individuato da `originalProfile.containerName`. Il suo IPv4 su ciascun endpoint corrispondente deve coincidere con la riserva `IPAMConfig.IPv4Address` della stessa rete. Una discordanza dà `GATEWAY_UPSTREAM_MISMATCH`. Il plan annota i nomi con più etichette come «risoluzione esterna». Le osservazioni Docker e l’annotazione restano fuori dal digest. Il ritorno usa la generazione e lo snapshot approvati senza ripetere la verifica degli upstream.
+
 | Fase, claim → effetto → ricezione | Dopo il claim | Dopo l'effetto, prima della ricevuta | Dopo la ricevuta |
 |---|---|---|---|
 | Plan · prenotazione run → verifica bundle e GET di ogni risorsa → `gateway.plan.review`, `gateway.plan` | Nuovo plan | Ripete le letture, verifica generazione, package e stato rispetto a prima/dopo | Snapshot approvabile con nonce, parent e digest |
@@ -229,6 +264,13 @@ Nel PET del rilascio governato del Gateway (D-081, D-082), `Phases.test_plan_dig
 | Selettori e `vars`, deriva tra plan e apply, conflitto estraneo | `Phases.test_v2_retirement_rejects_disjoint_selectors_and_different_vars`, `Phases.test_v2_apply_rechecks_retirement_before_any_writes`, `Phases.test_v2_keeps_conflict_for_undeclared_legacy_route` |
 | Compensazione e ripresa | `Phases.test_v2_failed_second_delete_compensates_first_delete`, `Phases.test_v2_pending_apply_resumes_after_delete_and_keeps_return_baseline`, `Phases.test_v2_pending_return_redeletes_restored_route_on_recovery` |
 | Rilettura nell'APISIX usa e getta | `NativeRelease.test_v2_delete_and_return_on_apisix` (`OUF_GATEWAY_RELEASE_NATIVE=1`) |
+| Schema v3 e compatibilità del digest v2 | `Contract.test_v3_closed_bundle_manifest_and_retirements`, `Phases.test_v2_plan_digest_matches_original_retirement_contract` |
+| Obsoleta presente o assente, motivo, deriva fuori dal match, ritorno e ID rioccupato | `Phases.test_v3_delete_absent_annotation_and_exact_return` |
+| Undici chiavi del match, selettori governati e conflitto estraneo | `Phases.test_v3_literal_match_each_key_and_absence`, `Phases.test_v3_superseded_live_or_desired_and_undeclared_conflict` |
+| Snapshot, PENDING, intent, DELETE, risposta, GET, ricevuta e risultato | `Phases.test_v3_crash_boundaries_recover_first_snapshot` |
+| Seconda interruzione, ritorno fra due ID e compensazione con ID rioccupato | `Phases.test_v3_second_interruption_and_partial_return`, `Phases.test_v3_compensates_lost_delete_response_and_preserves_occupied_id`, `Phases.test_v3_interrupted_compensation_checks_package_and_generation` |
+| Host materializzati, DNS esterno, proprietà Docker e riserva Semantic | `Phases.test_upstream_literals_and_external_resolution`, `Phases.test_upstream_docker_ownership_and_semantic_reservation`, `Phases.test_upstream_map_form_keeps_addresses_private` |
+| DELETE e ripristino integrale su APISIX usa e getta | `NativeRelease.test_v3_obsolete_delete_and_return_on_apisix` (`OUF_GATEWAY_RELEASE_NATIVE=1`) |
 
 ## Rilascio di UDP e Ingestion
 

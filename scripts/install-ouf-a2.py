@@ -20,6 +20,7 @@ RULE = Path("/etc/sudoers.d/ouf-a2")
 REPO = Path(__file__).resolve().parents[1]
 LIB = ("mandate", "store", "queue_inventory", "runbooks", "semantic", "ingress", "pipeline", "module_operation", "successor_image")
 LIB += ("gateway_policy", "gateway_bundle", "gateway_admin", "gateway_operation", "semantic_database", "module_receipt")
+LIB += ("semantic_dns_policy",)
 MODELS = ("transition_journal", "gated_creation_plan", "gated_process_observation")
 
 
@@ -47,7 +48,9 @@ def inspect(profile):
     required = {"runner", "repository", "repositoryId", "environmentId", "reviewerIds", "branch", "commit",
                 "environment", "installRoot", "leaseJournal", "socket", "roleCids", "roleTables", "originalProfile",
                 "retainedName", "failedName", "readinessPort", "runbooks", "probe", "queue", "modules"}
-    check(required <= set(cfg) and set(cfg) - required <= {"successorImage", "nextSuccessorImage", "gateway", "runnerName", "semanticDatabase", "fingerprintKeyFile"} and all(type(cfg[k]) is int and cfg[k] > 0 for k in ("repositoryId","environmentId"))
+    optional = {"successorImage", "nextSuccessorImage", "gateway", "runnerName", "semanticDatabase",
+                "semanticBackendAliases", "fingerprintKeyFile"}
+    check(required <= set(cfg) <= required | optional and all(type(cfg[k]) is int and cfg[k] > 0 for k in ("repositoryId","environmentId"))
           and type(cfg["readinessPort"]) is int and 0 < cfg["readinessPort"] < 65536, "INSTALL_PROFILE_FIELDS")
     check(re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", cfg["repository"]) and cfg["branch"]
           and all(Path(cfg[k]).is_absolute() for k in ("installRoot","leaseJournal","socket")),
@@ -139,6 +142,10 @@ def inspect(profile):
         gateway = types.ModuleType("gateway_policy")
         exec(compile(files[ROOT / "lib/gateway_policy.py"][0], "gateway_policy.py", "exec"), gateway.__dict__)
         check(gateway.valid_profile(cfg["gateway"]), "GATEWAY_INSTALL_PROFILE")
+    if "semanticBackendAliases" in cfg:
+        dns = types.ModuleType("semantic_dns_policy")
+        exec(compile(files[ROOT / "lib/semantic_dns_policy.py"][0], "semantic_dns_policy.py", "exec"), dns.__dict__)
+        dns.profile_binding(cfg)
     check(isinstance(cfg["modules"], dict) and "onboarding" in cfg["modules"], "MODULE_PROFILE_REQUIRED")
     if any("install" in profile or "configDelta" in profile for profile in cfg["modules"].values()):
         # Resolve relative imports exclusively from the same pinned Git blobs.

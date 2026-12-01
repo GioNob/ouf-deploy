@@ -68,6 +68,8 @@ COMMON_CI_COORDINATES = ("repository", "workflow", "pullRequest", "runId", "runA
                          "sourceCommit", "sourceTree", "imageName", "imageId")
 CI_COORDINATES = COMMON_CI_COORDINATES + ("manifestSchema",)
 MCP_CI_COORDINATES = COMMON_CI_COORDINATES + ("publisherFormat", "artifactPrefix", "sourceBranch", "publisherCommit", "tag")
+# First T2 retention migration, after the 028–029 train.
+MCP_RETENTION_SCHEMA_VERSION = 31
 GATE = ('OUF_APPLICATION_GATE=0; trap "OUF_APPLICATION_GATE=1" USR1; '
         'while [ "$OUF_APPLICATION_GATE" = 0 ]; do sleep 1 & wait "$!"; done; exec "$@"')
 ENTRY = ["/bin/sh", "-c", GATE, "ouf-gated-application"]
@@ -185,12 +187,12 @@ def validate(p):
                 for i, item in enumerate(items, db["version"] + 1)), "INVALID_MIGRATION_LIST")
         require(migration["mode"] == ("dedicated" if items else "none")
                 and (not items or matches(SHA, migration.get("targetSchemaSha256"))), "MIGRATION_MODE_MISMATCH")
-        if p["module"] == "mcp" and db["version"] + len(items) >= 19:
+        if p["module"] == "mcp" and db["version"] + len(items) >= MCP_RETENTION_SCHEMA_VERSION:
             require("retentionAdmin019" in migration, "RETENTION_PROFILE_REQUIRED")
     if "retentionAdmin019" in migration:
         spec = migration["retentionAdmin019"]
         require(p["module"] == "mcp" and ci.get("publisherFormat") == "acquisition-mcp"
-                and db["version"] + len(items) >= 19
+                and db["version"] + len(items) >= MCP_RETENTION_SCHEMA_VERSION
                 and isinstance(spec, dict) and spec.keys() - {"adminUrlEnv", "maintenanceUrlEnv"} == {
                     "functionName", "functionSha256", "sqlSha256", "ownerAclSha256",
                     "adminRole", "maintenanceRole", "maintenanceLogin", "adminPassfile", "maintenancePassfile"}

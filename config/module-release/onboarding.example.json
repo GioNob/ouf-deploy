@@ -28,7 +28,16 @@
   },
   "migration": {
     "mode": "spring-flyway",
-    "rollbackCompatible": false
+    "rollbackCompatible": false,
+    "flyway": {
+      "postgresCid": "<approved PostgreSQL CID>",
+      "socket": "<absolute PostgreSQL socket directory>",
+      "urlEnv": "OUF_ONB_DB_URL",
+      "userEnv": "OUF_ONB_DB_USER",
+      "database": "<database identifier>",
+      "schema": "ouf_onboarding",
+      "effectiveDatasource": "profile-env"
+    }
   },
   "readiness": {
     "path": "/actuator/health/readiness",
@@ -46,9 +55,9 @@
   "ci": {
     "repository": "GioNob/ouf-source-onboarding",
     "workflow": "module-ci.yml",
-    "pullRequest": 81,
-    "sourceCommit": "20e90de2d8e6aee541243de2abba5a235adb1def",
-    "sourceTree": "e110e18db65140c6a4cc6e87f1476036dd0aa798",
+    "pullRequest": 104,
+    "sourceCommit": "1ecfa0a01bb9309dbc5ea75f45662c94b5c69398",
+    "sourceTree": "feec9c2956b120e46bae2a308a82f4b99d7acf6c",
     "manifestSchema": "ouf.onboarding-tested-image.v1",
     "imageName": "ouf-source-onboarding",
     "runId": 0,

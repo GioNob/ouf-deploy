@@ -3,6 +3,8 @@ import hashlib
 import http.client
 import json
 import re
+import time
+from pathlib import Path
 from urllib.parse import quote
 
 
@@ -29,6 +31,39 @@ def hex64(value):
 
 PHASES = ("plan", "apply", "sign", "proof", "migrate")
 WORKFLOW = ".github/workflows/semantic-a2-cutover.yml"
+# The operator publishes this private window once for both D-107 releases.
+R3_WINDOW_PATH = Path("/etc/ouf/r3-release-window.json")
+R3_WINDOW_SCHEMA = "ouf.semantic-provider-quota-window.v1"
+
+
+def r3_window(expected=None):
+    from store import trusted
+
+    def unique_fields(pairs):
+        fields = dict(pairs)
+        need(len(fields) == len(pairs), "R3_WINDOW_UNPROVEN")
+        return fields
+
+    try:
+        with trusted(R3_WINDOW_PATH, private=True).open("rb") as stream:
+            raw = stream.read(4097)
+        need(0 < len(raw) <= 4096, "R3_WINDOW_UNPROVEN")
+        window = json.loads(raw, object_pairs_hook=unique_fields)
+    except (Held, OSError, ValueError, RecursionError):
+        raise Held("R3_WINDOW_UNPROVEN") from None
+    need(type(window) is dict and window.keys() == {"schema", "opensAt", "closesAt"}
+         and window["schema"] == R3_WINDOW_SCHEMA and type(window["opensAt"]) is int
+         and type(window["closesAt"]) is int and 0 < window["opensAt"] < window["closesAt"], "R3_WINDOW_UNPROVEN")
+    window["sha256"] = hashlib.sha256(raw).hexdigest()
+    need(expected is None or expected == window, "R3_WINDOW_DRIFT")
+    return window
+
+
+def check_r3_window(expected=None):
+    window = r3_window(expected)
+    now = time.time()
+    need(window["opensAt"] <= now < window["closesAt"], "R3_WINDOW_CLOSED")
+    return window["closesAt"] - now
 
 
 def module_workflow(module):
@@ -137,6 +172,8 @@ def authorize(req, policy, get, state):
                  and r["user"]["type"] == "User" and r["user"]["id"] in allowed
                  and any(e["id"] == env["id"] and e["name"] == env["name"] for e in r["environments"])]
     index = len(approvals)
+    if "semanticBackendAliases" in policy and "direction" in req and req["phase"] in ("apply", "sign", "migrate"):
+        check_r3_window()
     review = digest({"mandate": req, "environmentId": env["id"], "approvalIndex": index,
                      "reviewerIds": sorted(set(approvals))})
     if installing:

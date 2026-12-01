@@ -1,6 +1,6 @@
 """Offline protocol replay and opt-in Linux pidfd exercise (no target service)."""
 import copy
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 import json
 import os
 from pathlib import Path
@@ -22,6 +22,10 @@ import queue_inventory as queue
 import runbooks
 import semantic
 import store
+from semantic_dns_policy import SEMANTIC_BINDING
+
+
+R3_WINDOW = {"schema": mandate.R3_WINDOW_SCHEMA, "opensAt": 100, "closesAt": 110}
 
 
 def frame():
@@ -64,6 +68,23 @@ class Review(unittest.TestCase):
                 "/branches/protected", "/environments/private"])
         self.effects(review)
         return review
+
+    def test_r3_window_blocks_approval_consumption_at_expiry(self):
+        self.cfg["semanticBackendAliases"] = []
+        window = self.state / "window"
+        store.save(window, R3_WINDOW)
+        self.invoke(self.req)
+        apply = dict(self.req, phase="apply")
+        with patch.object(mandate, "R3_WINDOW_PATH", window), patch.object(mandate, "time") as clock:
+            for now in (99, 110):
+                with self.subTest(now=now):
+                    clock.time.return_value = now
+                    with self.assertRaisesRegex(mandate.Held, "R3_WINDOW_CLOSED"):
+                        self.invoke(apply)
+                    self.assertEqual(store.read(self.state / self.req["run"] / "approvals"), [])
+            clock.time.return_value = 100
+            self.invoke(apply)
+        self.assertEqual(store.read(self.state / self.req["run"] / "approvals"), ["apply"])
 
     def test_next_confirmation_belongs_to_the_reviewed_intent(self):
         req = dict(self.req, release="next", confirmNoReturn=False)
@@ -310,6 +331,161 @@ class Protocol(unittest.TestCase):
         self.assertEqual(semantic.allocated_profile(plan, cid)["configurationSha256"],
                          semantic.semantic_configuration(actual))
 
+    def test_installation_dns_label_and_compatibility_allowlist(self):
+        values = {SEMANTIC_BINDING: "a" * 63}
+        cfg = dict(socket="socket", semanticBackendAliases=["0123456789ab"],
+                   gateway=dict(container="apisix", dockerSocket="socket", values=values))
+        self.assertIsNone(semantic.installation_dns({"gateway": cfg["gateway"]}))
+        self.assertEqual(semantic.installation_dns(cfg), ("a" * 63, ["0123456789ab"]))
+        for invalid in ("a" * 64, "semantic.local", "semantic.", "-semantic", "semantic_legacy", "127", None):
+            with self.subTest(invalid=invalid), patch.dict(values, {SEMANTIC_BINDING: invalid}):
+                with self.assertRaisesRegex(mandate.Held, "SEMANTIC_DNS_LABEL_REQUIRED"):
+                    semantic.installation_dns(cfg)
+        with patch.dict(cfg, semanticBackendAliases=["a" * 63]):
+            with self.assertRaisesRegex(mandate.Held, "SEMANTIC_DNS_ALIASES_REQUIRED"):
+                semantic.installation_dns(cfg)
+
+    def test_semantic_dns_limit_includes_stable_alias(self):
+        aliases = [f"compat-{index}" for index in range(15)]
+        cfg = dict(socket="socket", semanticBackendAliases=aliases,
+                   gateway=dict(container="apisix", dockerSocket="socket", values={SEMANTIC_BINDING: "stable"}))
+        self.assertEqual(semantic.installation_dns(cfg), ("stable", aliases))
+        with patch.dict(cfg, semanticBackendAliases=[*aliases, "compat-extra"]):
+            with self.assertRaisesRegex(mandate.Held, "SEMANTIC_DNS_ALIASES_REQUIRED"):
+                semantic.installation_dns(cfg)
+
+    def test_r3_runbook_is_bounded_by_remaining_window(self):
+        books = runbooks.Books({}, Path("fixture"), guard=lambda: 2)
+        with patch.object(books, "binding", return_value=Path("fixture-runbook")), \
+                patch.object(runbooks.time, "monotonic", return_value=100), \
+                patch.object(runbooks.subprocess, "Popen") as launch, \
+                patch.object(runbooks.signal, "SIGKILL", 9, create=True), \
+                patch.object(runbooks.os, "killpg", create=True) as kill:
+            process = launch.return_value.__enter__.return_value
+            process.pid = 17
+            process.communicate.side_effect = subprocess.TimeoutExpired("fixture", 2)
+            with self.assertRaisesRegex(mandate.Held, "RUNBOOK_WINDOW_OUTCOME_UNPROVEN"):
+                books.call("start", 28, "a"*64)
+        self.assertTrue(launch.call_args.kwargs["start_new_session"])
+        process.communicate.assert_called_once_with(timeout=2)
+        kill.assert_called_once_with(17, 9)
+
+    def test_semantic_dns_rejects_missing_compatibility_aliases(self):
+        old = frame()
+        backend = old["NetworkSettings"]["Networks"]["fixture"]
+        backend["DNSNames"] = ["app", old["Id"][:12], "legacy-dns"]
+        profile = dict(containerName="app", image=old["Image"], networkId=backend["NetworkID"],
+                       ipv4=backend["IPAddress"], configurationSha256=semantic.semantic_configuration(old))
+        for incomplete in (["alias"], ["legacy-dns"]):
+            with self.subTest(incomplete=incomplete), self.assertRaisesRegex(
+                    mandate.Held, "SEMANTIC_DNS_COMPATIBILITY_INCOMPLETE"):
+                semantic.prepare(old, profile, dns=("stable", incomplete))
+        binding = ("stable", ["alias", "legacy-dns"])
+        request, _ = semantic.prepare(old, profile, dns=binding)
+        self.assertEqual(request["NetworkingConfig"]["EndpointsConfig"]["fixture"]["Aliases"], [*binding[1], "stable"])
+        admin = Mock()
+        upstream = {"legacy": {"nodes": [{"host": old["Id"][:12].upper() + "."}]}}
+        admin.list_resources.side_effect = lambda kind: upstream if kind == "upstreams" else {}
+        with patch.object(semantic, "connect", return_value=nullcontext((admin, {}))):
+            with self.assertRaisesRegex(mandate.Held, "SEMANTIC_DNS_COMPATIBILITY_INCOMPLETE"):
+                semantic.check_compatibility({"gateway": {}}, old, binding)
+            semantic.check_compatibility({"gateway": {}}, old, ("stable", [*binding[1], old["Id"][:12]]))
+
+    def test_semantic_dns_create_digest_and_exact_return(self):
+        for dns_names_only in (False, True):
+            with self.subTest(dns_names_only=dns_names_only):
+                old = frame()
+                cid = "f" * 64
+                legacy = old["Id"][:12]
+                stable = "semantic-registry"
+                nets = old["NetworkSettings"]["Networks"]
+                backend = nets["fixture"]
+                backend["Aliases"] = ["still-used", "123456789abc", "compat"]
+                if dns_names_only:
+                    backend["DNSNames"] = ["app", legacy, *backend["Aliases"]]
+                else:
+                    backend["Aliases"].append(legacy)
+                nets["backend-looking-name"] = {**backend, "NetworkID": "d" * 64, "Aliases": ["private"], "DNSNames": None}
+                profile = dict(containerName="app", image=old["Image"], network="backend-looking-name",
+                               networkId=backend["NetworkID"], ipv4=backend["IPAddress"],
+                               configurationSha256=semantic.semantic_configuration(old))
+                original = semantic.original_networking(old)
+                aliases = ["still-used", "123456789abc", "compat", legacy]
+                request, target = semantic.prepare(old, profile, dns=(stable, aliases))
+                desired = request["NetworkingConfig"]["EndpointsConfig"]
+                self.assertEqual(desired["fixture"]["NetworkID"], backend["NetworkID"])
+                self.assertEqual(desired["fixture"]["Aliases"], [*aliases, stable])
+                self.assertEqual(desired["backend-looking-name"], original["EndpointsConfig"]["backend-looking-name"])
+                plan = dict(old=old["Id"], request=request, target=target, template=semantic.profile_template(old),
+                            originalNetworkingConfig=original)
+                returned = pipeline.Cutover.return_request(plan)["NetworkingConfig"]["EndpointsConfig"]
+                self.assertEqual(returned["fixture"]["Aliases"], backend["Aliases"])
+                self.assertNotIn(stable, returned["fixture"]["Aliases"])
+
+                actual = copy.deepcopy(old)
+                actual["Id"] = cid
+                actual["Config"].update(Env=request["Env"], Hostname=cid[:12])
+                active = actual["NetworkSettings"]["Networks"]["fixture"]
+                active["Aliases"] = [*aliases, stable]
+                if dns_names_only:
+                    active["DNSNames"] = ["app", *aliases, stable, cid[:12]]
+                else:
+                    active["Aliases"].append(cid[:12])
+                allocated = semantic.allocated_profile(plan, cid)
+                self.assertEqual(allocated["configurationSha256"], semantic.semantic_configuration(actual))
+                active["Aliases"].append("unapproved")
+                self.assertNotEqual(allocated["configurationSha256"], semantic.semantic_configuration(actual))
+                active["Aliases"].remove("unapproved")
+                following, _ = semantic.prepare(actual, allocated, worker_enabled=True, dns=(stable, aliases))
+                self.assertEqual(following["NetworkingConfig"]["EndpointsConfig"]["fixture"]["Aliases"], [*aliases, stable])
+
+    def test_semantic_dns_census_checks_every_apisix_network(self):
+        app = frame()
+        app["State"] = {"Running": True}
+        backend = app["NetworkSettings"]["Networks"]["fixture"]
+        backend["IPAddress"] = backend["IPAMConfig"]["IPv4Address"] = "192.0.2.3"
+        backend["Aliases"] = ["legacy"]
+        other = "e" * 64
+        profile = {"networkId": backend["NetworkID"], "ipv4": "192.0.2.3"}
+        gateway = dict(Id="d" * 64, Name="/apisix", State={"Running": True}, NetworkSettings={"Networks": {
+            "backend": {"NetworkID": backend["NetworkID"], "IPAddress": "192.0.2.4"},
+            "other": {"NetworkID": other, "IPAddress": "198.51.100.4"},
+        }})
+        peer_ep = dict(NetworkID=other, IPAddress="198.51.100.5", DNSNames=["SEMANTIC-REGISTRY"])
+        peer = dict(Id="f" * 64, Name="/peer", State={"Running": True}, NetworkSettings={"Networks": {"other": peer_ep}})
+        rows = {row["Id"]: row for row in (app, gateway, peer)}
+        cfg = {"gateway": {"container": "apisix"}}
+        engine = Mock()
+        engine.inspect.side_effect = lambda name: gateway if name == "apisix" else rows[name]
+        engine.api.side_effect = lambda *_: list(rows.values())
+
+        def census(*, scope=None, cid=app["Id"], stable=True):
+            return semantic.dns_owners(cfg, profile, ("semantic-registry", ["legacy"]),
+                                       scope=scope, cid=cid, frame=app, stable=stable)
+
+        with patch.object(semantic, "Docker", return_value=engine):
+            with self.assertRaisesRegex(mandate.Held, "SEMANTIC_DNS_COLLISION"):
+                census(stable=False)
+            peer["State"]["Running"] = False
+            before = census(stable=False)
+            self.assertEqual(before["owners"]["semantic-registry"], {})
+            with self.assertRaisesRegex(mandate.Held, "SEMANTIC_DNS_COLLISION"):
+                census(cid=None)
+            app["State"]["Running"] = False
+            self.assertFalse(any(census(cid=None, scope=before["scope"])["owners"].values()))
+            app["State"]["Running"] = True
+            backend["DNSNames"] = ["semantic-registry"]
+            owners = census(scope=before["scope"])["owners"]
+            self.assertEqual(owners["semantic-registry"], {app["Id"]: {profile["networkId"]: profile["ipv4"]}})
+            with self.assertRaisesRegex(mandate.Held, "SEMANTIC_DNS_COLLISION"):
+                census(cid="b" * 64)
+            with patch.dict(backend, IPAddress="192.0.2.6"):
+                with self.assertRaisesRegex(mandate.Held, "SEMANTIC_DNS_BACKEND_IP"):
+                    census()
+            with patch.dict(app["NetworkSettings"]["Networks"], other=peer_ep):
+                with self.assertRaisesRegex(mandate.Held, "SEMANTIC_DNS_OWNER_DRIFT"):
+                    census()
+
     def test_stop_after_renewal(self):
         observation = dict(configurationSha256="c"*64, authorization={"sequence": 30, "decision": "OPERATE"},
                            candidates={"adapter": {"cid": "d"*64, "epoch": {"epoch": 1}}},
@@ -479,6 +655,27 @@ class Protocol(unittest.TestCase):
                 semantic.signal_once(engine, log, "cid", {}, gen)
             send.assert_called_once()
 
+    def test_r3_window_expiring_during_dns_recheck_blocks_signal(self):
+        now = R3_WINDOW["opensAt"]
+
+        def guard():
+            mandate.need(now < R3_WINDOW["closesAt"], "R3_WINDOW_CLOSED")
+
+        def recheck_dns():
+            nonlocal now
+            now = R3_WINDOW["closesAt"]
+
+        with tempfile.TemporaryDirectory() as d, patch.object(store, "sync_dir"), \
+                patch.object(semantic, "os"), patch.object(semantic, "signal") as sender:
+            journal = store.Journal(Path(d), guard=guard)
+            generation = {"pid": 1100}
+            engine = Mock()
+            engine.process.return_value = generation
+            with self.assertRaisesRegex(mandate.Held, "R3_WINDOW_CLOSED"):
+                semantic.signal_once(engine, journal, "cid", {}, generation, before_send=recheck_dns)
+            sender.pidfd_send_signal.assert_not_called()
+            self.assertFalse((journal.path / "signal.receipt").exists())
+
     def test_return_replay_restores_retained_cid(self):
         with tempfile.TemporaryDirectory() as d, patch.object(store, "sync_dir"), \
              patch.object(store, "trusted", side_effect=lambda p, **_: Path(p)):
@@ -521,6 +718,7 @@ class Protocol(unittest.TestCase):
         c.authority = Mock(return_value="chain")
         c.engine, c.books, c.log = Mock(), Mock(), Mock()
         c.log.path = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        c.window_guard = None
         c.next_release = False
         c.engine.process.return_value = {}
         c.observe, c.closed, c.apply_book = Mock(return_value={}), Mock(), Mock()
@@ -610,11 +808,161 @@ class RoundTrip(unittest.TestCase):
     def test_successive_next_from_29_and_signed_return_to_its_predecessor(self):
         self.round_trip(signed=True, migrations=["V13.sql"], next_mode="successive")
 
+    def test_semantic_return_on_38_restores_the_predecessor_from_36(self):
+        self.round_trip(signed=True, migrations=["V25__discovery_candidate_pages.sql",
+                                                 "V26__semantic_review_batch.sql"],
+                        source_sequence=36)
+
     def test_next_release_finishes_partial_pointer_archival(self):
         self.round_trip(signed=True, migrations=["V13.sql"], next_mode="archive")
 
     def test_next_release_resume_after_create(self):
         self.round_trip(signed=True, migrations=["V13.sql"], next_mode="created")
+
+    def test_first_backend_dns_cutover_and_return(self):
+        self.round_trip(signed=False, backend_dns=True)
+
+    def test_backend_dns_resume_after_create(self):
+        self.round_trip(signed=True, migrations=["V13.sql"], next_mode="created", backend_dns=True)
+
+    def test_backend_dns_collision_blocks_ingress_on_resume_after_signature(self):
+        self.round_trip(signed=True, migrations=["V13.sql"], next_mode="signed", backend_dns=True,
+                        dns_collision_after_sign=True)
+
+    def test_backend_dns_collision_during_ingress_verification_blocks_signal(self):
+        def exercise(fixture):
+            cutover, _, _ = fixture.make_cutover("101", "forward", fixture.new, False)
+            planned = cutover.execute("review-plan")
+            cutover.req.update(phase="apply", digest=planned["digest"])
+            staged = cutover.execute("review-apply")
+            cutover.req.update(phase="sign", digest=staged["digest"])
+
+            endpoint = copy.deepcopy(fixture.containers[fixture.new]["NetworkSettings"]["Networks"]["fixture"])
+            endpoint.update(Aliases=[fixture.cfg["gateway"]["values"][SEMANTIC_BINDING]], IPAddress="192.0.2.5")
+            peer = dict(Id="7"*64, Name="/peer", State={"Running": True},
+                        NetworkSettings={"Networks": {"fixture": endpoint}})
+
+            @contextmanager
+            def verified_with_new_owner(sup, profile, cid, seq):
+                with patch.dict(fixture.containers, {peer["Id"]: peer}):
+                    yield time.monotonic() + 10
+
+            with patch.object(pipeline, "verified", side_effect=verified_with_new_owner), \
+                 patch.object(pipeline, "signal_once", semantic.signal_once), \
+                 patch.object(semantic, "os"), patch.object(semantic, "signal") as sender:
+                with self.assertRaisesRegex(mandate.Held, "SEMANTIC_DNS_COLLISION"):
+                    cutover.execute("review-sign")
+                sender.pidfd_send_signal.assert_not_called()
+            self.assertIn(("start", 28), fixture.counts)
+            self.assertTrue((cutover.path / "failure-stop.receipt").is_file())
+            self.assertEqual(fixture.process_kinds[fixture.new], "GATE_WAITING")
+
+        self.round_trip(signed=True, backend_dns=True, exercise=exercise)
+
+    def test_r3_window_expiring_between_effects_blocks_detach_and_create(self):
+        def exercise(fixture):
+            cutover, _, _ = fixture.make_cutover("101", "forward", fixture.new, False)
+            planned = cutover.execute("review-plan")
+            cutover.req.update(phase="apply", digest=planned["digest"])
+            window = cutover.record("plan")["r3Window"]
+            store.save(fixture.root / "window", {**R3_WINDOW, "closesAt": 120}, replace=True)
+            with self.assertRaisesRegex(mandate.Held, "R3_WINDOW_DRIFT"):
+                cutover.execute("review-apply")
+            self.assertFalse((cutover.path / "apply.review").exists())
+            store.save(fixture.root / "window", R3_WINDOW, replace=True)
+
+            def stop_then_expire(*args):
+                result = fixture.stop(*args)
+                fixture.clock.time.return_value = window["closesAt"]
+                return result
+
+            with patch.object(pipeline, "stop", side_effect=stop_then_expire):
+                with self.assertRaisesRegex(mandate.Held, "R3_WINDOW_CLOSED"):
+                    cutover.execute("review-apply")
+            self.assertTrue((cutover.path / "stop.receipt").is_file())
+            self.assertFalse((cutover.path / "detach.claim").exists())
+            fixture.engine.detach.assert_not_called()
+            fixture.engine.create.assert_not_called()
+
+        self.round_trip(signed=False, backend_dns=True, exercise=exercise)
+
+    def test_r3_window_expiring_after_start_allows_failure_stop(self):
+        def exercise(fixture):
+            cutover, stored, _ = fixture.make_cutover("101", "forward", fixture.new, False)
+            planned = cutover.execute("review-plan")
+            cutover.req.update(phase="apply", digest=planned["digest"])
+            staged = cutover.execute("review-apply")
+            cutover.req.update(phase="sign", digest=staged["digest"])
+
+            def readiness_failure(*args):
+                self.assertFalse(fixture.head.waiting)
+                cutover.books = runbooks.Books(fixture.cfg, cutover.path, guard=cutover.window_guard)
+                fixture.clock.time.return_value = R3_WINDOW["closesAt"]
+                raise mandate.Held("READINESS_HELD")
+
+            def run_stop(command, **kwargs):
+                observation = stored["start"]["observation"]
+                plan = {"status": "PLAN_READY", "lastObservation": observation,
+                        "observation": observation, "planSha256": "e"*64}
+                self.assertEqual(kwargs["env"]["AZIONE"], "stop")
+                if command[2:] == ["apply", plan["planSha256"]]:
+                    fixture.stop(None, 28, plan, None)
+                    plan["status"] = runbooks.SUCCESS["stop"]
+                else:
+                    self.assertEqual(command[2:], ["plan"])
+                return subprocess.CompletedProcess(command, 0, json.dumps(plan).encode())
+
+            with patch.object(cutover.ready, "side_effect", readiness_failure), \
+                    patch.object(pipeline, "until", side_effect=lambda fn, *args, **kwargs: fn()), \
+                    patch.object(pipeline, "stop", runbooks.stop), \
+                    patch.object(runbooks.Books, "binding", return_value=Path("fixture-stop")), \
+                    patch.object(runbooks.Books, "wait_renewal"), \
+                    patch.object(runbooks.subprocess, "run", side_effect=run_stop) as launch:
+                with self.assertRaisesRegex(mandate.Held, "^READINESS_HELD$"):
+                    cutover.execute("review-sign")
+            self.assertEqual(launch.call_count, 2)
+            self.assertTrue(fixture.head.waiting)
+            self.assertTrue((cutover.path / "failure-stop.receipt").is_file())
+
+        self.round_trip(signed=True, backend_dns=True, exercise=exercise)
+
+    def test_r3_window_expiring_during_start_allows_failure_stop(self):
+        def exercise(fixture):
+            cutover, _, call = fixture.make_cutover("101", "forward", fixture.new, False)
+            planned = cutover.execute("review-plan")
+            cutover.req.update(phase="apply", digest=planned["digest"])
+            staged = cutover.execute("review-apply")
+            cutover.req.update(phase="sign", digest=staged["digest"])
+            cutover.ready.reset_mock()
+
+            def start_then_expire(op, seq, approved=None):
+                result = call(op, seq, approved)
+                if op == "start" and approved:
+                    self.assertFalse(fixture.head.waiting)
+                    fixture.clock.time.return_value = R3_WINDOW["closesAt"]
+                    raise mandate.Held("RUNBOOK_WINDOW_OUTCOME_UNPROVEN")
+                return result
+
+            def cleanup(books, seq, plan, record):
+                self.assertIsNone(books.guard)
+                return fixture.stop(books, seq, plan, record)
+
+            with patch.object(cutover.books.call, "side_effect", start_then_expire), \
+                    patch.object(pipeline, "stop", side_effect=cleanup) as stop:
+                with self.assertRaisesRegex(mandate.Held, "^RUNBOOK_WINDOW_OUTCOME_UNPROVEN$"):
+                    cutover.execute("review-sign")
+            stop.assert_called_once()
+            self.assertTrue(fixture.head.waiting)
+            self.assertTrue((cutover.path / "start.claim").is_file())
+            self.assertFalse((cutover.path / "start.receipt").exists())
+            self.assertTrue((cutover.path / "failure-stop.receipt").is_file())
+            self.assertFalse((cutover.path / "signal.claim").exists())
+            cutover.ready.assert_not_called()
+
+        self.round_trip(signed=True, backend_dns=True, exercise=exercise)
+
+    def test_backend_dns_resume_interrupted_return(self):
+        self.round_trip(signed=True, migrations=["V13.sql"], next_mode="return-reconnect", backend_dns=True)
 
     def test_next_release_return_before_issue(self):
         self.round_trip(signed=True, migrations=["V13.sql"], next_mode="return")
@@ -639,7 +987,8 @@ class RoundTrip(unittest.TestCase):
             with self.subTest(mode=mode):
                 self.round_trip(signed=True, migrations=["V13.sql"], next_mode=mode)
 
-    def round_trip(self, signed, prove=False, migrations=None, interrupted=False, restart=False, next_mode=None):
+    def round_trip(self, signed, prove=False, migrations=None, interrupted=False, restart=False, next_mode=None,
+                   exercise=None, backend_dns=False, dns_collision_after_sign=False, source_sequence=27):
         from contextlib import ExitStack
         from types import SimpleNamespace
         with tempfile.TemporaryDirectory() as d, ExitStack() as patches:
@@ -650,6 +999,13 @@ class RoundTrip(unittest.TestCase):
             patches.enter_context(patch.object(pipeline, "verified", side_effect=lambda *args: nullcontext(None)))
             old = frame()
             old["Config"]["Image"] = "fixture:original"
+            if source_sequence == 36:
+                old["Config"]["Env"][0] = "OUF_DISCOVERY_WORKER_ENABLED=true"
+            stable = "semantic-registry"
+            if backend_dns:
+                endpoint = old["NetworkSettings"]["Networks"]["fixture"]
+                endpoint["IPAddress"] = endpoint["IPAMConfig"]["IPv4Address"] = "192.0.2.1"
+                endpoint["Aliases"].append(old["Id"][:12])
             original = dict(role="semantic", containerName="app", image=old["Image"],
                 configurationSha256=semantic.semantic_configuration(old), network="fixture",
                 networkId="c"*64, bridge="fixture", direction="semantic-to-southbound",
@@ -658,6 +1014,19 @@ class RoundTrip(unittest.TestCase):
             cfg = dict(originalProfile=original, retainedName="saved", failedName="returned", socket="socket", commit="a"*40,
                        leaseJournal=str(root / "lease"), installRoot=str(root), queue={}, roleTables=["one","two"],
                        roleCids=["first","second"])
+            if backend_dns:
+                cfg.update(semanticBackendAliases=["alias", old_id[:12]],
+                           gateway=dict(container="apisix", dockerSocket="socket", values={SEMANTIC_BINDING: stable}))
+                window = root / "window"
+                store.save(window, R3_WINDOW)
+                patches.enter_context(patch.object(mandate, "R3_WINDOW_PATH", window))
+                clock = patches.enter_context(patch.object(mandate, "time"))
+                clock.time.return_value = 100
+                admin = Mock()
+                admin.list_resources.return_value = {}
+                patches.enter_context(patch.object(semantic, "connect", return_value=nullcontext((admin, {}))))
+            else:
+                clock = None
             if prove:
                 cfg["queue"]["proof"] = {"subject":"fixture"}
             new_image = original["image"]
@@ -667,7 +1036,7 @@ class RoundTrip(unittest.TestCase):
             admission = patches.enter_context(patch.object(pipeline, "admit",
                 return_value={"ci": {"imageId": new_image, "zipSha256": "1"*64},
                               "migrations": ["V12__baseline.sql", *(migrations or [])], "newMigrations": migrations}))
-            head = SimpleNamespace(version=27, profile=original, waiting=False)
+            head = SimpleNamespace(version=source_sequence, profile=original, waiting=False)
             store.save(root / "status", {"state":"ACTIVE"})
             counts = []
             tables = []
@@ -686,8 +1055,9 @@ class RoundTrip(unittest.TestCase):
                 store.save(root/"status", {"state":"WAITING"}, replace=True)
                 return {"lastObservation":plan["observation"]}
             patches.enter_context(patch.object(pipeline, "stop", side_effect=stop_book))
-            def signal_gate(engine, log, cid, profile, generation, deadline):
+            def signal_gate(engine, log, cid, profile, generation, deadline, *, before_send):
                 self.assertFalse(head.waiting)
+                before_send()
                 process_kinds[cid] = "APPLICATION_RUNNING"
                 counts.append(("signal",cid))
             patches.enter_context(patch.object(pipeline, "signal_once", side_effect=signal_gate))
@@ -695,6 +1065,7 @@ class RoundTrip(unittest.TestCase):
             old["State"] = {"Running": True, "Pid": 42, "Status": "running"}
             containers = {old_id: copy.deepcopy(old)}
             process_kinds = {old_id: "APPLICATION_RUNNING"}
+            detached = {}
             def inspect(name, absent=False):
                 if name in cfg["roleCids"]:
                     return {"Id": name, "State": {"Status": "exited" if head.waiting else "running",
@@ -703,6 +1074,12 @@ class RoundTrip(unittest.TestCase):
                 self.assertTrue(row or absent)
                 return copy.deepcopy(row)
             engine.inspect.side_effect = inspect
+            if backend_dns:
+                gateway = dict(Id="f"*64, Name="/apisix", State={"Running": True}, NetworkSettings={"Networks": {
+                    "fixture": {"NetworkID": original["networkId"], "IPAddress": "192.0.2.4"}}})
+                dns_engine = patches.enter_context(patch.object(semantic, "Docker")).return_value
+                dns_engine.inspect.side_effect = lambda name: gateway if name in ("apisix", gateway["Id"]) else inspect(name)
+                dns_engine.api.side_effect = lambda *_: list(containers.values())
             engine.call.return_value = {"Id": new_image, "Config": {
                 "Labels": {"org.opencontainers.image.source": "fixture"}, "Env": ["ADDED=yes"]}}
             def create(name, request, image):
@@ -714,15 +1091,23 @@ class RoundTrip(unittest.TestCase):
                         config["Env"].append("ADDED=yes")
                 containers[new_id] = {**copy.deepcopy(old), "Id": new_id, "Image": image, "Config": config,
                     "State": {"Running": False, "Pid": 0, "Status": "created", "StartedAt": "0001-01-01T00:00:00Z"}}
+                if backend_dns:
+                    ep = request["NetworkingConfig"]["EndpointsConfig"]["fixture"]
+                    containers[new_id]["NetworkSettings"]["Networks"]["fixture"]["Aliases"] = [*ep["Aliases"], new_id[:12]]
                 return new_id
             def detach(cid, name, networks):
+                detached[cid] = containers[cid]["NetworkSettings"]
                 containers[cid].update(Name="/"+name, NetworkSettings={"Networks": {}},
                     State={"Running": False, "Pid": 0, "Status": "exited"})
                 return cid
             def reconnect(cid, name, endpoints, networks):
                 self.assertIsNone(inspect(name, True))
-                containers[cid].update(Name="/"+name, NetworkSettings=copy.deepcopy(old["NetworkSettings"]))
+                containers[cid].update(Name="/"+name, NetworkSettings=reconnect_frame(cid, endpoints))
                 return cid
+            def reconnect_frame(cid, endpoints):
+                if backend_dns:
+                    self.assertEqual(endpoints, semantic.original_networking({"NetworkSettings": detached[cid]})["EndpointsConfig"])
+                return copy.deepcopy(detached[cid] if backend_dns else old["NetworkSettings"])
             def remove(cid, name, *, created=False):
                 self.assertEqual(containers[cid]["Name"], "/"+name)
                 self.assertFalse(containers[cid]["State"]["Running"])
@@ -743,7 +1128,7 @@ class RoundTrip(unittest.TestCase):
                 self.assertFalse(rename)
                 self.assertEqual(set(missing), set(networks))
                 self.assertEqual(containers[cid]["Name"], "/" + name)
-                containers[cid]["NetworkSettings"] = copy.deepcopy(old["NetworkSettings"])
+                containers[cid]["NetworkSettings"] = reconnect_frame(cid, endpoints)
                 return cid
             engine.reconnect_missing.side_effect = reconnect_missing
             engine.remove_stopped.side_effect = remove
@@ -751,11 +1136,13 @@ class RoundTrip(unittest.TestCase):
             engine.start_gate.side_effect = start_gate
             def process(cid, profile, kind):
                 mandate.need(containers[cid]["State"]["Running"] and process_kinds[cid] == kind, "PROCESS_KIND_UNPROVEN")
+                if backend_dns:
+                    self.assertEqual(semantic.semantic_configuration(containers[cid]), profile["configurationSha256"])
                 return {"cid": cid, "pid": 42}
             engine.process.side_effect = process
             import hashlib
             payload_hash = hashlib.sha256(b"payload").hexdigest()
-            def scenario(run, direction, seq, cid, stop_at_gate=False, *, release_next=False, confirm=None):
+            def make_cutover(run, direction, cid, release_next, confirm=None):
                 req = dict(run=run,attempt="1",commit=cfg["commit"],phase="plan",queue="empty",direction=direction)
                 if release_next:
                     req["release"] = "next"
@@ -771,7 +1158,7 @@ class RoundTrip(unittest.TestCase):
                 def probe_preflight(version, cid):
                     books = c.source_probe(c.books)
                     if release_next:
-                        self.assertEqual(books.probe_source, root / {28: "103", 29: "202"}[version])
+                        self.assertEqual(books.probe_source, root / {28: "103", 29: "202", 36: "100"}[version])
                     return "preflight"
                 c.probe_preflight = probe_preflight
                 c.queue.snapshot.return_value = []
@@ -815,6 +1202,11 @@ class RoundTrip(unittest.TestCase):
                     stored[op] = {**value,"planSha256":mandate.digest(value)}
                     return stored[op]
                 c.books.call.side_effect = call
+                return c, stored, call
+
+            def scenario(run, direction, seq, cid, stop_at_gate=False, *, release_next=False, confirm=None):
+                c, stored, call = make_cutover(run, direction, cid, release_next, confirm)
+                req = c.req
                 if interrupted and run == "101":
                     # Capture the old run exactly: no image defaults in its plan or create claim.
                     def legacy_prepare(row, profile, image):
@@ -841,6 +1233,9 @@ class RoundTrip(unittest.TestCase):
                         c.initial()
                     self.assertEqual(counts, before)
                 first = c.execute("review-plan")
+                if backend_dns:
+                    self.assertNotIn("semanticDns", first)
+                    self.assertNotIn("r3Window", first)
                 if release_next and direction == "forward":
                     self.assertEqual(first["returnAfterIssue"], "available")
                     self.assertEqual(first["returnSequence"], seq + 1)
@@ -916,6 +1311,10 @@ class RoundTrip(unittest.TestCase):
                         c.execute("review-apply")
                     return
                 second = c.execute("review-apply")
+                if backend_dns and run == "101":
+                    proof = c.record("semantic-dns-before-create")
+                    self.assertEqual(proof["parent"], mandate.digest(c.record("plan")))
+                    self.assertFalse(any(proof["owners"].values()))
                 if migrations and direction == "forward":
                     self.assertEqual(second["migrationsSha256"], mandate.digest(migrations))
                     stage = c.record("stage")
@@ -940,6 +1339,20 @@ class RoundTrip(unittest.TestCase):
                     c.execute("unbound-review")
                 self.assertFalse((c.path / "issue.claim").exists())
                 req["digest"] = second["digest"]
+                if run == "203" and dns_collision_after_sign:
+                    ep = copy.deepcopy(containers[cid]["NetworkSettings"]["Networks"]["fixture"])
+                    ep.update(Aliases=[stable], IPAddress="192.0.2.5")
+                    peer = dict(Id="7"*64, Name="/peer", State={"Running": True},
+                                NetworkSettings={"Networks": {"fixture": ep}})
+                    with patch.dict(containers, {peer["Id"]: peer}), self.assertRaisesRegex(
+                            mandate.Held, "SEMANTIC_DNS_COLLISION") as error:
+                        c.execute("review-sign")
+                    context = getattr(error.exception, "public_context", "")
+                    self.assertNotIn(peer["Id"], context)
+                    self.assertNotIn(ep["IPAddress"], context)
+                    self.assertNotIn(("start", seq), counts)
+                    self.assertNotIn(("signal", cid), counts)
+                    return
                 if (run == "202" and next_mode in ("signed", "signal", "before-upgrade")) or (run == "210" and next_mode in ("return-signed", "return-signal")):
                     class Interrupted(BaseException):
                         pass
@@ -951,7 +1364,8 @@ class RoundTrip(unittest.TestCase):
                             return call(op, version, approved)
                         c.books.call.side_effect = halt
                     else:
-                        def halt(engine, journal, container, profile, generation, deadline):
+                        def halt(engine, journal, container, profile, generation, deadline, *, before_send):
+                            before_send()
                             store.save(journal.path / "signal.claim", generation)
                             process_kinds[container] = "APPLICATION_RUNNING"
                             counts.append(("signal", container))
@@ -976,6 +1390,12 @@ class RoundTrip(unittest.TestCase):
                 done = c.execute("review-sign")
                 self.assertEqual((done["ingress"], done["readiness"], done["worker"]),
                                  ("VERIFIED", "UP", "on" if direction == "forward" or release_next else "off"))
+                if backend_dns:
+                    self.assertNotIn("semanticDns", done)
+                    owners = c.record("result")["semanticDns"]["owners"]
+                    has_stable = direction == "forward" or c.record("plan")["semanticDns"]["originalStable"]
+                    expected = {cid: {original["networkId"]: original["ipv4"]}} if has_stable else {}
+                    self.assertEqual(owners[stable], expected)
                 c.queue.worker.assert_not_called()
                 with self.assertRaises(FileExistsError):
                     c.execute("review-sign")
@@ -989,20 +1409,62 @@ class RoundTrip(unittest.TestCase):
                             c.execute("review-proof")
                         c.queue.worker.assert_not_called()
                 self.assertEqual(head.version, seq)
+            def configure_next():
+                nonlocal new_id, migrations, new_image
+                line_c = new_id
+                new_id = "e"*64
+                previous = admission.return_value["migrations"]
+                migrations = ["V14__discovery.sql"]
+                new_image = "sha256:" + "9"*64
+                cfg["nextSuccessorImage"] = {"ci": {"imageId": new_image, "zipSha256": "9"*64},
+                                             "predecessorMigrations": previous}
+                admission.return_value = {"ci": cfg["nextSuccessorImage"]["ci"],
+                                          "migrations": previous + migrations, "newMigrations": migrations}
+                engine.call.return_value["Id"] = new_image
+                return line_c, new_id
+
+            if exercise is not None:
+                return exercise(SimpleNamespace(root=root, cfg=cfg, head=head, engine=engine, counts=counts,
+                    containers=containers, process_kinds=process_kinds, old=old_id, new=new_id,
+                    make_cutover=make_cutover, configure_next=configure_next, stop=stop_book, clock=clock))
+
+            if source_sequence == 36:
+                baseline_migrations = ["V24__baseline.sql"]
+                baseline = root / "100"
+                baseline.mkdir()
+                previous_plan = {"successorImage": {"ci": {"imageId": old["Image"]},
+                                                    "migrations": baseline_migrations}}
+                store.save(baseline / "plan", previous_plan)
+                store.save(baseline / "stage", {"cid": old_id, "profile": original})
+                completed = {"head": 36, "pointers": {
+                    "forward": {"run": baseline.name, "plan": mandate.digest(previous_plan)},
+                    "forward-stage": {"run": baseline.name}}}
+                store.save(baseline / "closed-forward", completed)
+                store.save(root / "completed-forward", {"run": baseline.name, "archive": mandate.digest(completed)})
+                cfg["nextSuccessorImage"] = cfg.pop("successorImage")
+                cfg["nextSuccessorImage"]["predecessorMigrations"] = baseline_migrations
+                admission.return_value["migrations"] = baseline_migrations + migrations
+
+                scenario("105", "forward", 37, new_id, release_next=True)
+                self.assertEqual(containers[old_id]["Name"], "/saved-v36")
+                self.assertEqual(containers[new_id]["Image"], new_image)
+                scenario("106", "return", 38, old_id, release_next=True)
+
+                self.assertEqual(head.profile, original)
+                self.assertEqual((containers[old_id]["Name"], containers[old_id]["Image"]), ("/app", old["Image"]))
+                self.assertTrue(containers[old_id]["State"]["Running"])
+                self.assertEqual(containers[new_id]["State"]["Status"], "exited")
+                self.assertEqual(counts, [("stop", 36), ("issue", 37), ("upgrade", 37), ("start", 37),
+                                          ("signal", new_id), ("probe", 37), ("stop", 37), ("issue", 38),
+                                          ("upgrade", 38), ("start", 38), ("signal", old_id), ("probe", 38)])
+                self.assertEqual(store.read(root / "last-closed")["run"], "106")
+                return
+
             scenario("101","forward",28,new_id,stop_at_gate=True)
             if signed:
                 scenario("103","forward",28,new_id)
                 if next_mode:
-                    line_c = new_id
-                    new_id = "e"*64
-                    previous = admission.return_value["migrations"]
-                    migrations = ["V14__discovery.sql"]
-                    new_image = "sha256:" + "9"*64
-                    cfg["nextSuccessorImage"] = {"ci": {"imageId": new_image, "zipSha256": "9"*64},
-                                                 "predecessorMigrations": previous}
-                    admission.return_value = {"ci": cfg["nextSuccessorImage"]["ci"],
-                                              "migrations": previous + migrations, "newMigrations": migrations}
-                    engine.call.return_value["Id"] = new_image
+                    line_c, new_id = configure_next()
                     scenario("200", "forward", 29, new_id, release_next=True, confirm=True)
                     self.assertEqual(store.read(root / "completed-forward")["run"], "103")
                     scenario("201", "forward", 29, new_id, stop_at_gate=True, release_next=True)
@@ -1052,6 +1514,8 @@ class RoundTrip(unittest.TestCase):
                             return
                         if next_mode in ("signed", "signal"):
                             scenario("203", "forward", 29, new_id, release_next=True)
+                            if dns_collision_after_sign:
+                                return
                         scenario("210", "return", 30, line_c, release_next=True)
                         if next_mode in ("return-before-stop", "return-signed", "return-reconnect", "return-signal", "return-gated"):
                             scenario("211", "return", 30, line_c, release_next=True)

@@ -1,5 +1,25 @@
 # Stato corrente OUF
 
+## Sprint 03/60w-c · lettura ACTIVE prima del rilascio Gateway
+
+Il lettore accetta `--issuer`, `--subject` e `--tenant`. Per l'issuer può usare `gateway.values["gateway.issuerUrl"]` e per il tenant `queue.subjectTenants[subject]`. I campi HUMAN mancanti vengono chiesti prima del login. Quando compare la riga con URL e codice, basta confermare nel browser. Il lettore interroga il token endpoint e indica la fase in caso di errore.
+
+Il 26 novembre sono passati 17 dei 18 PET su Windows con Python 3.12.12. Il PET 09 richiede un journal nativo Linux root ed è stato saltato. Le prove offline coprono il polling con `slow_down`, la scadenza, la classificazione degli errori e la ricevuta di successo. Il primo tentativo sul VPS con il lettore precedente aveva restituito `TRANSPORT_ERROR` senza identificare la fase.
+
+Dopo la review 60w-c-b, un retry del token endpoint rispetta l’intervallo di polling corrente, il backoff e `Retry-After`. Con `expires_in=900` il lettore attende fino al secondo 900. Su Windows con Python 3.12.14 sono passati 19 PET su 20. La verifica Linux root del PET 09 resta aperta per accesso negato al daemon Docker.
+
+Il 60w-c-c verifica che `slow_down` aumenti l’intervallo anche oltre 600 secondi. Con `interval=600` ed `expires_in=1900` i poll partono ai secondi 600, 1205 e 1815 e la challenge scade al secondo 1900. Un HTTP 200 con JSON illeggibile dal token endpoint produce `LOGIN_FAILED:token`. Su Windows con Python 3.12.14 sono passati 21 PET su 22. Il PET 09 richiede Linux root e la suite dedicata a `HumanSession` richiede `fcntl`.
+
+Il 60w-c-d rifiuta prima dell’output e del polling una challenge che include il `device_code` in uno dei due URL di verifica, anche in forma percent-encoded. Gli HTTP 200 del token endpoint con corpo illeggibile, JSON non oggetto o oltre 65.536 byte producono `LOGIN_FAILED:token`. Su Windows con Python 3.12.12 sono passati 23 PET su 24. Il PET 09 è stato saltato e la suite dedicata a `HumanSession` si è fermata all’import di `fcntl`. [Report](../report-60w-c-d.md)
+
+Il lettore confronta due letture ACTIVE attorno all’export e restituisce il digest dei byte ricevuti. Ricava l’host da `gateway.values["gateway.publicApiHost"]`. Se la chiave manca, serve `--origin` prima del login. L’owner ha accettato che `HumanSession` custodisca il JWT e il journal temporaneo (entrambi 0600) nella stessa directory 0700, eliminata a fine comando anche se arriva SIGINT durante la pulizia.
+
+La review del 60w attesta 9/9 PET verdi in `python:3.13-slim` come root. Dopo le correzioni del 60w-b sono passati tutti gli 11 PET eseguibili su Windows, inclusi i tre nuovi. Rieseguiti poi in `python:3.13-slim` come root: 12/12 PET verdi, compreso il PET 09. La lettura ACTIVE e i grant HUMAN sul VPS restano da verificare. [Lettore](../scripts/read_installation_active.py) · [Prove PET](../tests/test_installation_active_reader.py)
+
+## D-091 T2 · preparazione del merge
+
+La worktree `ouf-deploy` integra il rollback MCP #135 e le aggiunte T2. Il profilo MCP T2 parte da 029 e la fixture verifica storia e schema fino a 034. Le migrazioni applicative e i pin degli artefatti vanno verificati nei rispettivi repository. [Procedura T2](OUF_MODULE_RELEASE.md#t2-d-091)
+
 ## Sprint 03/55j · retention amministrativa MCP
 
 La fase `mcp-retention-admin-019` usa OID e ruolo applicativo osservati nel catalogo. Il profilo deve fissare `functionSha256` con `digest(sorted(definizioni))`, usando le due definizioni integrali di `pg_get_functiondef` con `search_path=pg_catalog`. Il confronto copre gli overload a quattro e cinque argomenti. I PET offline verificano il blocco prima dell’avvio su catalogo parziale o TTL mancante e la ripresa del worker già creato. La prova nativa (`test_retention_permissions_and_batch_session`) è affidata alla CI `privileged-executor-native`. La review 55j ha ripetuto catalogo, DSN e comandi su PostgreSQL 17 con il binario del task 55i. [PET 55j](../tests/test_module_release_retention_019.py)

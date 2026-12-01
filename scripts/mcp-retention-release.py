@@ -29,7 +29,8 @@ def main():
     review = result.get("retentionReview")
     rows = result.get("databaseReview", {}).get("migrations")
     facts = []
-    if phase != "plan" or review is not None or any(row["version"] >= 19 for row in rows or []):
+    retention_version = common["MCP_RETENTION_SCHEMA_VERSION"]
+    if phase != "plan" or review is not None or any(row["version"] >= retention_version for row in rows or []):
         facts = common["retention_facts"](review)
     if phase != "plan" and (stamp != req["digest"] or review.get("status") != "VERIFIED"
                             or review.get("planSha256") != stamp):

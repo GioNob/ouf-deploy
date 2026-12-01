@@ -33,11 +33,12 @@ class RetentionFixture(unittest.TestCase):
                     maintenanceUrlEnv="FIXTURE_WORKER_DATABASE_URL",
                     adminPassfile=str(f.root / "admin"), maintenancePassfile=str(f.root / "worker"))
         m = f.p["migration"]
-        m["database"]["version"] = 18
-        f.db["history"].extend([[i, "1"*64, "UTC"] for i in range(15, 19)])
+        m["database"]["version"] = 29
+        f.db["history"].extend([i, "1"*64, "UTC"] for i in range(15, 30))
+        added = [f"ordinary {version:03d}" for version in range(30, 35)]
         m.update(retentionAdmin019=spec, mode="dedicated", command=[f.p["gate"]["command"][0], "migrate"],
-                 migrations=[dict(version=19, checksum="e"*64)],
-                 targetSchemaSha256=digest(sorted(map(digest, f.db["schema"] + ["ordinary 019"]))))
+                 migrations=[dict(version=version, checksum=f"{version:064x}") for version in range(30, 35)],
+                 targetSchemaSha256=digest(sorted(map(digest, f.db["schema"] + added))))
         pg = m["database"]["postgresCid"]
         old = f.rt.docs[fixture.OLD]
         old["Config"]["Env"].extend(f"{key}={value}" for key, value in self.batch_config().items())
@@ -54,15 +55,15 @@ class RetentionFixture(unittest.TestCase):
                                    ownerAclSha256=spec["ownerAclSha256"])).encode() + b"\n")))
         def ordinary(cid, command):
             self.assertEqual(command, m["command"])
-            f.db["history"].append([19, "e"*64, "UTC"])
-            f.db["schema"].append("ordinary 019")
+            f.db["history"].extend([row["version"], row["checksum"], "UTC"] for row in m["migrations"])
+            f.db["schema"].extend(added)
         f.rt.migrate = ordinary
         create, start = f.rt.create, f.rt.start
 
         def create_worker(name, request):
             if request["Cmd"][0] not in retention.COMMAND.values():
                 return create(name, request)
-            self.assertEqual(f.db["history"][-1][0], 19)
+            self.assertEqual([row[0] for row in f.db["history"][-5:]], [30, 31, 32, 33, 34])
             self.assertEqual(request["Image"], f.p["ci"]["imageId"])
             cid = ("4" if not self.work else "5")*64
             f.rt.docs[cid] = dict(Id=cid, Name="/" + name, Image=request["Image"], Path=request["Entrypoint"][0],
