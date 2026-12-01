@@ -1,0 +1,120 @@
+name: Semantic provider D-107 qualification
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/semantic-provider-d107.yml'
+      - 'tests/d107_*.py'
+      - 'tests/d107_*.sh'
+      - 'tests/fixtures/d107-ci-profile.json'
+      - 'tests/test_semantic_provider_quota_d107.py'
+      - 'scripts/prepare-semantic-provider-d107-rootfs-input.py'
+      - 'tools/semantic_provider_routes/**'
+      - 'tools/semantic_provider_r3/**'
+      - 'ops/vps/semantic-provider-quota-d107.sh'
+      - 'ops/vps/r3-*v38.sh'
+      - 'ops/vps/r3-quota-transition.sh'
+      - 'ops/vps/r3-runbook-pins-v37-v38.json'
+  workflow_dispatch:
+    inputs:
+      gateway_repository:
+        description: Repository holding the qualified ZIP (Gateway or Deploy custody copy)
+        type: choice
+        options: [GioNob/ouf-api-gateway, GioNob/ouf-deploy]
+        required: true
+      gateway_run:
+        description: Successful run ID holding the qualified ZIP
+        type: string
+        required: true
+      gateway_artifact:
+        description: Artifact ID in that run
+        type: string
+        required: true
+      gateway_commit:
+        description: Source commit SHA of the qualified run
+        type: string
+        required: true
+      gateway_sha256:
+        description: Independently recorded SHA-256 of the qualified ZIP
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  quota-chain:
+    name: D-107 maintenance-window chain with simulated services
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # r3_sealed_inputs reads the reviewed historical blobs.
+      - name: Verify the quota forward and reject mismatched inputs
+        run: sudo /usr/bin/python3 -I -B -m unittest discover -s tests -p d107_quota_chain_ci.py -v
+
+  apisix:
+    name: D-107 quota and native round trip
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Test archive custody and the retained APISIX mount
+        run: >-
+          PYTHONPATH=tests:. python -B -m unittest -v d107_gateway_archive_ci
+          test_semantic_provider_quota_d107.Migration.test_ci_southbound_loads_the_retained_route_file_directly
+      - name: Prepare the explicitly pinned Gateway ZIP
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARCHIVE_REPOSITORY: ${{ github.event_name == 'pull_request' && 'GioNob/ouf-api-gateway' || inputs.gateway_repository }}
+          ARCHIVE_RUN: ${{ github.event_name == 'pull_request' && '46441662066' || inputs.gateway_run }}
+          ARCHIVE_ARTIFACT: ${{ github.event_name == 'pull_request' && '15390117097' || inputs.gateway_artifact }}
+          ARCHIVE_COMMIT: ${{ github.event_name == 'pull_request' && '1c1af7f580f5d2c2c9be1bd080fd5382a12fca50' || inputs.gateway_commit }}
+          ARCHIVE_SHA256: ${{ github.event_name == 'pull_request' && '84be6410089728fba97888cfa6a4a109dfc38f94f48b8fa0e3ce9efc455fa925' || inputs.gateway_sha256 }}
+        run: bash tests/d107_gateway_archive.sh
+      - name: Pull APISIX from the synthetic profile
+        run: docker pull "$(jq -er .apisixImage tests/fixtures/d107-ci-profile.json)"
+      - name: Exercise search and fetch using the verified reader
+        run: PYTHONPATH=tests:. python -m unittest -v d107_apisix_ci.QuotaHTTP
+      - name: Check out the reviewed alias launcher from Deploy PR 216
+        uses: actions/checkout@v4
+        with:
+          ref: d3ab7392b48b1cc093f65d64181bf474dbd4e326
+          path: .d107-alias
+          persist-credentials: false
+      - name: Prepare the disposable Docker Engine and the Semantic gate fixture
+        run: |
+          sudo python3 - <<'PY'
+          import json
+          from pathlib import Path
+          path = Path("/etc/docker/daemon.json")
+          config = json.loads(path.read_bytes()) if path.exists() else {}
+          config.setdefault("labels", []).append("ouf.a2.fixture=true")
+          path.write_text(json.dumps(config))
+          PY
+          sudo systemctl restart docker
+          docker info --format '{{.ServerVersion}}'
+          docker pull "$(jq -er .fixtureImage tests/fixtures/d107-ci-profile.json)"
+          bash .d107-alias/tests/privileged_executor_fixture.sh
+      - name: Run both launchers and measure alias, quota, quota return and alias return
+        run: |
+          image=$(docker image inspect --format '{{.Id}}' ouf-ci-gate:old)
+          sudo env OUF_A2_FIXTURE_IMAGE="$image" OUF_A2_FIXTURE_SOCKET=/var/run/docker.sock \
+            OUF_D107_ALIAS_SOURCE="$GITHUB_WORKSPACE/.d107-alias" \
+            OUF_D107_GATEWAY_ARTIFACT="$OUF_D107_GATEWAY_ARTIFACT" \
+            OUF_D107_GATEWAY_ARTIFACT_SHA256="$OUF_D107_GATEWAY_ARTIFACT_SHA256" \
+            /usr/bin/python3 -I -B -m unittest discover -s tests -p d107_r3_ci.py -v

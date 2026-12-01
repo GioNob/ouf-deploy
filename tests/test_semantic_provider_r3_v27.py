@@ -85,9 +85,9 @@ def fixture(version, *, sealed=False):
 
 
 class Chain:
-    def __init__(self, root, version=27, *, scope=None):
+    def __init__(self, root, version=27, *, scope=None, directory=None):
         self.root = root
-        self.directory = root / 'authorizations'
+        self.directory = root / 'authorizations' if directory is None else directory
         self.directory.mkdir(mode=0o700)
         self.ledger = root / 'ledger'
         self.ledger.mkdir(mode=0o700)

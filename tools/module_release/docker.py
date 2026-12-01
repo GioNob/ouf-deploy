@@ -119,9 +119,10 @@ class Docker:
         require(image["Id"] == image_id, "LOADED_IMAGE_CHANGED")
         return image["Config"]
 
-    def database(self, old):
+    def database(self, old, *, batch_return=False):
         binding = self.p["migration"]["database"]
-        return database_snapshot(self.p["dockerSocket"], binding, old, self.inspect(binding["postgresCid"]))
+        return database_snapshot(self.p["dockerSocket"], binding, old, self.inspect(binding["postgresCid"]),
+                                 batch_return=batch_return)
 
     def stop(self, cid):
         self.api("POST", "/containers/" + cid + "/stop?t=20")

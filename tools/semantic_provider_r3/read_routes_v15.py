@@ -93,7 +93,7 @@ def bound_openssl(path, expected, certificate):
     return dns_sans(process.stdout)
 
 
-def observe(args, read=custody.read, extract=bound_openssl):
+def observe(args, read=custody.read, extract=bound_openssl, *, project=routes.project):
     bindings = []
 
     def verified(path, digest, code, **options):
@@ -120,7 +120,7 @@ def observe(args, read=custody.read, extract=bound_openssl):
     C.require(launch == policy and (args.routes, args.routes_sha256) == (policy['source'], policy['sha256']), E.CONFIG)
     raw = source(policy, routes.MAX_BYTES, E.CONFIG)
     try:
-        projection = routes.project(args.routes, raw)
+        projection = project(args.routes, raw)
     except routes.Held:
         raise C.A.OperationDenied(E.CONFIG) from None
     entry = E.source_entry(recipe('adapter_launch', CERT_READ), certificate=True)
