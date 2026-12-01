@@ -53,7 +53,8 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-          fetch-depth: 0 # Bootstrap tests validate the historical runbook artifacts by commit.
+          # Bootstrap and release parity tests read historical commits.
+          fetch-depth: 0
       - name: Qualify the interruption matrix within the portable suite time budget
         timeout-minutes: 10
         run: |
