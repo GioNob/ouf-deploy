@@ -381,24 +381,109 @@ Per una capability HUMAN `<capability>` del modulo `<modulo>`, concordare con il
    gh workflow run onboarding-module-release.yml -R "$deploy" --ref main
    ```
 
-4. **Predisporre lo scope OAuth nel token.** Il valutatore controlla, nell’ordine: descrittore nel bundle attivo (`CAPABILITY_NOT_DECLARED`), attore ammesso, `requiredScope` presente nel token (`SCOPE_MISSING`), grant applicabile (`NO_APPLICABLE_GRANT`). Il grant da solo non basta: lo scope `<scope>` del descrittore deve arrivare nel token di chi chiama, come scope predefinito del client. Per i tool MCP i client sono quelli dei chatbot (`<client-chatbot>`, uno per ciascun chatbot connesso). Per le schede THS il client è quello della THS. Lo scope è configurazione IAM manuale (D-009): registrarlo nella voce IAM del realm nel registro della configurazione (D-065), con il blocco seguente come cattura e ripristino. Il blocco è idempotente: crea lo scope solo se manca e un’assegnazione già presente non cambia nulla. Si può eseguire in parallelo ai passi 3 e 5.
+4. **Predisporre lo scope OAuth nel token.** Dopo i controlli del descrittore e dell’attore, il valutatore verifica `requiredScope` nel token prima di valutare i grant. Per far arrivare lo scope `<scope>` nel token, assegnarlo come scope predefinito ai soli client approvati per il rilascio. Elencare in `client_approvati` i loro `clientId` esatti, includendo i client dei chatbot o della THS secondo il perimetro approvato. Registrare realm, scope e delta nella voce IAM del registro della configurazione (D-009, D-065).
+
+   Eseguire il blocco in una shell Bash root sul VPS, con una directory di custodia root `0700` già predisposta. Il blocco salva tutti gli scope predefiniti dei soli client elencati in un nuovo file root `0600` prima di qualsiasi modifica IAM. Conservare il percorso mostrato. Se lo scope è già opzionale per uno dei client, fermarsi e sottoporre la promozione a un delta esplicito.
 
    ```bash
-   C=/tmp/kcadm-scope.$$.config
-   KC="sudo docker exec <container-keycloak> /opt/keycloak/bin/kcadm.sh"
-   S='<scope>'; R='<realm>'
-   sudo docker exec -it <container-keycloak> /opt/keycloak/bin/kcadm.sh config credentials      --config $C --server http://localhost:8080 --realm master --user '<admin-keycloak>'
-   sid() { $KC get client-scopes -r $R --config $C --fields id,name --format csv --noquotes      | awk -F, -v n="$1" '$2==n{print $1}'; }
-   cid() { $KC get clients -r $R -q clientId=$1 --fields id --format csv --noquotes --config $C; }
-   [ -n "$(sid $S)" ] || $KC create client-scopes -r $R --config $C -s name=$S      -s protocol=openid-connect -s 'attributes."include.in.token.scope"=true'      -s 'attributes."display.on.consent.screen"=false'
-   for CL in <client-chatbot> ...; do
-     $KC update clients/$(cid $CL)/default-client-scopes/$(sid $S) -r $R --config $C
-     echo "== $CL: $($KC get clients/$(cid $CL)/default-client-scopes -r $R --config $C        --fields name --format csv --noquotes | grep -c "^$S$")"
-   done
-   sudo docker exec <container-keycloak> rm -f $C
+   (
+     set -euo pipefail
+     umask 077
+     test "$EUID" -eq 0
+     azione=apply
+     cattura='' # Per restore, impostare il percorso della cattura originale.
+     custodia='<directory-root-0700>'
+     container='<container-keycloak>'
+     realm='<realm>'
+     scope='<scope>'
+     client_approvati=('<clientId-approvato-1>') # Aggiungere qui gli altri client approvati.
+     test "${#client_approvati[@]}" -gt 0
+
+     sessione=$(docker exec "$container" mktemp -d /tmp/kcadm-scope.XXXXXXXX)
+     trap 'docker exec "$container" rm -f -- "$sessione/config"; docker exec "$container" rmdir -- "$sessione"' EXIT
+     trap 'exit 1' HUP INT TERM
+     kcadm=/opt/keycloak/bin/kcadm.sh
+     docker exec -it "$container" "$kcadm" config credentials --config "$sessione/config" \
+       --server '<url-amministrativa-keycloak>' --realm '<realm-amministrativo>' --user '<utente-amministrativo>'
+     kc() { docker exec "$container" "$kcadm" "$@" -r "$realm" --config "$sessione/config"; }
+
+     leggi_client() {
+       local client id defaults
+       for client in "${client_approvati[@]}"; do
+         id=$(kc get clients -q "clientId=$client" -q exact=true --fields id,clientId |
+           jq -er --arg client "$client" 'map(select(.clientId == $client)) |
+             if length == 1 then .[0].id | select(test("^[A-Za-z0-9_-]+$"))
+             else error("client approvato assente o ambiguo") end') || return 1
+         defaults=$(kc get "clients/$id/default-client-scopes" --fields id,name |
+           jq -ec 'sort_by(.id)') || return 1
+         jq -cn --arg client "$client" --arg id "$id" --argjson defaults "$defaults" \
+           '{clientId:$client,id:$id,defaults:$defaults}' || return 1
+       done | jq -ecs --arg realm "$realm" --arg scope "$scope" '
+         if length == (map(.id) | unique | length) then {realm:$realm,scope:$scope,clients:.}
+         else error("client approvati duplicati") end'
+     }
+     leggi_scope() {
+       kc get client-scopes --fields id,name | jq -er --arg scope "$scope" '
+         map(select(.name == $scope)) |
+         if length == 0 then "" elif length == 1 then .[0].id | select(test("^[A-Za-z0-9_-]+$"))
+         else error("scope ambiguo") end'
+     }
+     ha_scope() {
+       jq -e --arg id "$1" --arg scope "$scope_id" \
+         'any(.clients[] | select(.id == $id) | .defaults[]; .id == $scope)' >/dev/null <<< "$2"
+     }
+
+     corrente=$(leggi_client)
+     ids=$(jq -er '.clients[].id' <<< "$corrente")
+     scope_id=$(leggi_scope)
+     case "$azione" in
+       apply)
+         cattura=$(mktemp -- "$custodia/scope-defaults.XXXXXXXX")
+         printf '%s\n' "$corrente" > "$cattura"
+         printf 'Cattura IAM: %s\n' "$cattura"
+         while IFS= read -r id; do
+           kc get "clients/$id/optional-client-scopes" --fields name |
+             jq -e --arg scope "$scope" '
+               if any(.[]; .name == $scope) then error("scope opzionale: serve un delta approvato")
+               else true end' >/dev/null
+         done <<< "$ids"
+         if [[ -z "$scope_id" ]]; then
+           kc create client-scopes -s "name=$scope" -s protocol=openid-connect \
+             -s 'attributes."include.in.token.scope"=true' -s 'attributes."display.on.consent.screen"=false'
+           scope_id=$(leggi_scope)
+         fi
+         test -n "$scope_id"
+         while IFS= read -r id; do
+           if ! ha_scope "$id" "$corrente"; then
+             kc update "clients/$id/default-client-scopes/$scope_id"
+           fi
+         done <<< "$ids"
+         atteso=$(jq -c --arg id "$scope_id" --arg name "$scope" \
+           '.clients[].defaults |= (. + [{id:$id,name:$name}] | unique_by(.id))' <<< "$corrente")
+         ;;
+       restore)
+         [[ -f "$cattura" && ! -L "$cattura" && $(stat -c '%u:%a' -- "$cattura") == 0:600 ]]
+         atteso=$(jq -ec . "$cattura")
+         proiezione=$(jq -c --arg scope "$scope_id" --argjson prima "$atteso" '
+           .clients |= map(.id as $id |
+             if any($prima.clients[] | select(.id == $id) | .defaults[]; .id == $scope)
+             then . else .defaults |= map(select(.id != $scope)) end)' <<< "$corrente")
+         test "$proiezione" = "$atteso"
+         while IFS= read -r id; do
+           if ha_scope "$id" "$corrente" && ! ha_scope "$id" "$atteso"; then
+             kc delete "clients/$id/default-client-scopes/$scope_id"
+           fi
+         done <<< "$ids"
+         ;;
+       *) exit 2 ;;
+     esac
+     test "$(leggi_client)" = "$atteso"
+   )
    ```
 
-   Esito atteso: `1` per ogni client. I token già emessi non contengono lo scope nuovo: riautenticare la connessione MCP di ogni chatbot (in Claude Code `/mcp`, server, riautenticazione) e, per le schede THS, rifare il login. Se dopo la conferma THS la chiamata risponde `SCOPE_MISSING`, il grant è attivo e manca questo passo.
+   Per ripristinare, rieseguire lo stesso blocco con `azione=restore` e `cattura='<percorso-stampato-dal-blocco-apply>'`, mantenendo realm, scope e lista approvata. Il ramo `restore` confronta la cattura con i client correnti e usa `kc delete` solo per rimuovere le assegnazioni del nuovo scope assenti dalla cattura. La definizione dello scope nel realm resta disponibile. Il confronto finale verifica gli scope predefiniti riletti anche dopo il ripristino.
+
+   Dopo l’assegnazione, riemettere i token via riautenticazione dei chatbot o nuovo login THS, secondo i client coinvolti. Per un diniego seguire la diagnosi in **Errori noti e cosa fare**. [Lettura e assegnazione degli scope](../tools/chatbot_file_cohort/authorization.py)
 5. **Proporre i permessi via MCP.** Nell’ordine, leggere `ROLES` e `CAPABILITIES`.
 
    ```jsonl
@@ -406,7 +491,11 @@ Per una capability HUMAN `<capability>` del modulo `<modulo>`, concordare con il
    {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"authorization.permissions.read","arguments":{"view":"CAPABILITIES"}}}
    ```
 
-   Preparare in custodia il `roleCatalogue` completo (`issuer`, `roles`, `assignments`) a partire da ACTIVE. Aggiungere al ruolo previsto un permesso con `capabilityId` uguale a `<capability>` e `constraints` coerenti con gli attributi forniti dal modulo. Un vincolo su un attributo che la richiesta non porta (per esempio `allowedDataLabels` senza `dataAccessLabel`, `allowedDetailLevels` senza `detailLevel`) rende il permesso inapplicabile: la chiamata risponde `NO_APPLICABLE_GRANT` e la proposta lo segnala come `UNVERIFIABLE`. Prima di copiare i vincoli da un permesso esistente, verificare quali attributi passa davvero il tool. Attenzione anche al caso opposto: con `constraints: null` un `detailLevel` diverso da `PUBLIC_OPERATIONAL` viene escluso (MCP `internal/authorization/cache.go`, `evaluate`). La regola: leggere nel codice del tool la `ResourceContext` che invia (per gli strumenti operativi di Ingestion `internal/kernel/ingestion_read_authorization.go`: `detailLevel=TENANT_OPERATIONAL`, nessuna `dataAccessLabel`) e scrivere i vincoli esattamente su quegli attributi. Per `operations.incident.explain`: `allowedDataLabels: []`, `allowedDetailLevels: ["TENANT_OPERATIONAL"]`. `constraints: null` va bene solo se il tool non invia un `detailLevel` oltre `PUBLIC_OPERATIONAL` e non invia etichette diverse da `OPEN` o `ANONYMOUS`. Per un’assegnazione usare un solo selettore, `subjectId` o `externalRoleRef`, con `validFrom` e `validUntil` espliciti. Preservare tutti i ruoli, permessi e assegnazioni estranei al delta. Un descrittore HUMAN già registrato è utilizzabile per ID nella proposta anche prima che compaia in `CAPABILITIES`.
+   Preparare in custodia il `roleCatalogue` completo (`issuer`, `roles`, `assignments`) a partire da ACTIVE. Aggiungere al ruolo previsto un permesso con `capabilityId` uguale a `<capability>` e vincoli coerenti con la `ResourceContext` inviata dal tool. Un elenco `allowedDataLabels` o `allowedDetailLevels` non vuoto richiede rispettivamente `dataAccessLabel` o `detailLevel` a runtime. Un grant che richiede un attributo assente viene scartato.
+
+   Nella proposta, Onboarding emette l’avviso `UNVERIFIABLE` quando il catalogo degli attributi non ha una voce per la capability e quindi non sa quali attributi fornisca il tool. Se il catalogo conosce la capability e l’attributo richiesto manca, un vincolo nuovo o modificato è una violazione e blocca la proposta con `AUTH_GRANT_CONSTRAINTS_INAPPLICABLE`. Un permesso storico identico con quel vincolo produce l’avviso `INERT_UNCHANGED` (Onboarding, `PermissionConstraintCatalogue.java` e `PermissionProposalService.java`).
+
+   Leggere gli attributi effettivi nel codice prima di riusare i vincoli di un altro permesso. Per gli strumenti operativi di Ingestion, `internal/kernel/ingestion_read_authorization.go` imposta `detailLevel=TENANT_OPERATIONAL` e omette `dataAccessLabel`. Per `operations.incident.explain` usare `allowedDataLabels: []` e `allowedDetailLevels: ["TENANT_OPERATIONAL"]`. Il valutatore MCP richiede un vincolo esplicito per un livello di dettaglio diverso da `PUBLIC_OPERATIONAL` e per etichette diverse da `OPEN` o `ANONYMOUS` (`internal/authorization/cache.go`, `evaluate`). Per un’assegnazione usare un solo selettore, `subjectId` o `externalRoleRef`, con `validFrom` e `validUntil` espliciti. Preservare tutti i ruoli, permessi e assegnazioni estranei al delta. Un descrittore HUMAN già registrato è utilizzabile per ID nella proposta anche prima che compaia in `CAPABILITIES`.
 
    Generare la richiesta dal catalogo completo e inviarla nella sessione MCP amministrativa. Usare una `commandKey` UUID v4 per la proposta e conservarla per il retry equivalente. Omettere `grantId` e `grant`.
 
@@ -428,6 +517,20 @@ Per una capability HUMAN `<capability>` del modulo `<modulo>`, concordare con il
 - Per ogni `<modulo>` fissare la versione `<versione>` e il predecessore effettivi. Acquisire commit e albero, PR, run, tentativo, artefatto, digest dello ZIP originale, ricevuta e digest di trasporto, digest dell’archivio immagine e image ID nello store di destinazione. Custodire anche il profilo privato, il bundle Gateway, lo ZIP interno del lettore quota qualificato e l’immagine del predecessore. Qualificare sulla composizione di sito l’intera catena alias → quota → ritorni, compresi i cambi di generazione e i percorsi governati da `READY` dei moduli inclusi.
 - Prima di ogni apply, rileggere senza modifiche testa, journal, lease, acceptance, frame, CID, image ID, rete e alias consumati, storia Flyway o SQL, binding, generazione e corpi APISIX, quota e policy ACTIVE. L’operatore confronta ACTIVE e la sua proiezione con il profilo effettivo. Verificare i digest e il delta esatto contro gli snapshot. Usare `plan` e le sonde di lettura. Il cancello è verde con baseline e profilo concordanti, provenienza verificata, delta autorizzato, zero conflitti e ritorno già qualificato. Una deriva richiede un nuovo piano e una nuova approvazione.
 - Per le capability già autorizzate da esporre, usare il [preflight di attivazione](ACTIVATION_PREFLIGHT.md) contro le sorgenti fissate, il `bundle.json` effettivo, il profilo e la vista `ROLES` riletta via MCP. Attendere `PASS` per configurazione owner, descrittore nei sorgenti, grant applicabile, Gateway, MCP e profilo. Se il rilascio include un descrittore da attivare con THS, usare il controllo statico durante la preparazione e completare la verifica di grant con ACTIVE aggiornata prima di dichiarare verde l’esposizione della capability.
+
+Prima del dispatch, pubblicare sul VPS gli stessi byte approvati per esecutore e quota. L’esecutore del workflow legge il percorso fisso `/etc/ouf/r3-release-window.json` (`R3_WINDOW_PATH` in [mandate.py](../tools/privileged_executor/mandate.py)). Usare quel file anche come input del controller quota e passargli il digest approvato. Verificare lo SHA-256 prima e dopo la pubblicazione, senza ricodificare il JSON.
+
+```bash
+(
+  set -euo pipefail
+  finestra_approvata='<file-finestra-approvato-in-custodia>'
+  finestra_sha='<sha256-finestra-approvata>'
+  finestra_r3=/etc/ouf/r3-release-window.json
+  printf '%s  %s\n' "$finestra_sha" "$finestra_approvata" | sha256sum --check
+  sudo install -o root -g root -m 0600 -- "$finestra_approvata" "$finestra_r3"
+  printf '%s  %s\n' "$finestra_sha" "$finestra_r3" | sudo sha256sum --check
+)
+```
 
 Dalla radice del commit `ouf-deploy` fissato, con PyYAML qualificato già disponibile, eseguire il preflight con file in custodia. Ogni `--source` associa un nome di modulo a un albero estratto dal commit approvato. Aggiungere una coppia per ogni ulteriore owner richiesto, usando ogni nome una sola volta.
 
@@ -456,7 +559,9 @@ Eseguire i comandi in Bash, sostituendo i segnaposto e seguendo i singoli cancel
 | **7 · MCP** | Attestare `batchOptIn=false` e impostazioni effettive MCP, Gateway e Authorization. Approvare `apply`, poi `migrate` con CID, generazione e digest previsti. Da baseline 026 verificare SQL 027–031 nell’ordine, checksum e digest dello schema di arrivo. Attendere `READY`, HTTP `204` su `/health/ready`, storia e immagine attese, legacy verde, diniego batch e zero nuovi invii. Custodire il digest del plan originale. |
 | **8 · Verifica integrata** | Dal chatbot usare fixture autorizzate. Verificare ripresa con `next`, letture e dinieghi attesi, CSV/XLSX e THS dove previsti, retry con un solo effetto e legacy dopo il diniego batch. Confermare alias, quota, testa R3 e corpi APISIX riletti sullo stato finale. |
 
-Secondo D-100, dopo lo smoke del singolo treno applicativo unire la sua PR con la testa esatta rilasciata e verificare l’albero risultante prima di passare al treno seguente. Il `COMMIT` del cutover richiede una verifica della finestra immediatamente prima di impartirlo (D-108). Un `COMMIT` impartito in tempo può completarsi dopo la scadenza.
+Prima di approvare `apply` del cutover, confrontare `r3Window.sha256` nel plan custodito dall’esecutore con il digest approvato. Il guard di `migrate` rilegge la finestra, la confronta con quella del plan e ne verifica la validità immediatamente prima di inviare ogni `COMMIT` SQL (D-108). Un `COMMIT` inviato in tempo può completarsi dopo la scadenza. [Guard del cutover](../tools/privileged_executor/pipeline.py) · [Controllo prima del COMMIT](../tools/privileged_executor/semantic_database.py)
+
+Secondo D-100, dopo lo smoke del singolo treno applicativo unire la sua PR con la testa esatta rilasciata e verificare l’albero risultante prima di passare al treno seguente.
 
 ```bash
 deploy='<repository-deploy>'
@@ -498,13 +603,13 @@ gh pr merge '<pr-modulo>' -R '<repository-modulo>' --merge \
 
 Lo strumento di creazione governata del solo southbound candidato è in sviluppo. Finché non è rilasciato e qualificato sul Docker di sito, il cancello quota non è eseguibile: fermarsi prima dello stop R3.
 
-Sul VPS usare la consegna approvata. Il fascicolo privato deve contenere il comando CREATE del proprietario, i binding D-042, i riferimenti per la firma e le invocazioni di avanzamento e ritorno provate sulla testa effettiva. I valori e i digest `R3` sono quelli riletti dopo il binding. Tra un `plan` e la relativa azione usare il digest appena approvato.
+Sul VPS usare la consegna approvata. Il fascicolo privato deve contenere il comando CREATE del proprietario, i binding D-042, i riferimenti per la firma e le invocazioni di avanzamento e ritorno provate sulla testa effettiva. I valori e i digest `R3` sono quelli riletti dopo il binding. Tra un `plan` e la relativa azione usare il digest appena approvato. Nei comandi quota che ricevono `W`, usare lo stesso file dell’esecutore e lo SHA-256 approvato. Il controller verifica il digest dei byte letti prima di valutare l’intervallo. [Controllo finestra quota](../tools/semantic_provider_routes/quota_window.py) · [Verifica SHA-256](../tools/semantic_provider_routes/custody.py)
 
 ```bash
 delivery='<radice-consegna-d107>'
 quota="$delivery/ops/vps/semantic-provider-quota-d107.sh"
 operate='<runbook-operate-qualificato>'
-W=(--window '<file-finestra>' --window-sha256 '<sha256-finestra>')
+W=(--window /etc/ouf/r3-release-window.json --window-sha256 '<sha256-finestra-approvata>')
 R3=(--r3-version '<versione>' --r3-head-sha256 '<sha256-testa>'
     --r3-wrapper-sha256 '<sha256-wrapper>' --r3-configuration-sha256 '<sha256-configurazione>'
     --r3-runtime-sha256 '<sha256-runtime>' --adapter-cid '<cid-adapter>'
@@ -572,7 +677,7 @@ L’operatore decide il rientro e chiude gli ingressi previsti. Fermare le prove
 2. **Bundle Gateway applicativo.** Tornare con la ricevuta del passo 5. Approvare `return`, attendere `RETURNED` e verificare snapshot post-quota, journal e rotte.
 3. **Quota.** Fermare il candidato e riconciliare sotto lock. Comporre la sequenza successiva sul journal corrente `QUIESCED` con southbound e acceptance originali. Ripetere `issue` e `upgrade` con gli input di ritorno approvati. Prima dello start eseguire `verify-return` con la nuova testa. Rileggere CID, byte APISIX e quota precedente, poi riprovare POST e GET.
 4. **Binding Gateway e Semantic.** Usare la ricevuta del passo 3 e coordinare il ripristino dei corpi e del binding storico con CID, endpoint e frame precedenti di Semantic. Prima della firma, ripristinare il CID custodito sulla testa originaria. Dopo la firma, riconciliare l’upgrade e firmare la sequenza successiva per il frame del predecessore. Usare il dispatch standard solo se il plan accetta testa e journal effettivi. Verificare DNS, readiness, sonda C e legacy sul predecessore con Flyway conservata prima di riaprire gli ingressi.
-5. **Esecutore.** Dopo i ritorni applicativi, usare `plan` e `apply --plan-sha256` dal checkout del commit precedente con il suo profilo custodito. Verificare `OUF_A2_INSTALLED` e la corrispondenza ref/profilo. Allineare il sorgente via PR dopo la stabilizzazione dell’esercizio.
+5. **Esecutore.** Dopo i ritorni applicativi, riconciliare il profilo con i binding ripristinati e con la testa protetta corrente di `main`. Reinstallare il profilo precedente con il suo vecchio `commit` lascia bloccati i dispatch se `main` è avanzato. Per riabilitarli, impostare `commit` allo SHA della nuova testa e reinstallare dal checkout di quello SHA (sezione 1.2). Se occorre ripristinare anche il codice dell’esecutore, integrare il ritorno via PR e usare lo SHA della testa risultante. Verificare `OUF_A2_INSTALLED` e la corrispondenza fra testa protetta, profilo e nuovo dispatch.
 
 ```bash
 modulo='<modulo>' # onboarding oppure mcp, se il ritorno da READY è qualificato
@@ -592,7 +697,7 @@ gh workflow run semantic-a2-cutover.yml -R "$deploy" --ref main \
   -f release=next -f direction=return -f queue=empty -f worker_proof=false
 ```
 
-In caso di `HELD`, esito `COMMIT` incerto o scadenza, sospendere l’avanzamento. Alla scadenza, se il `COMMIT` deve ancora essere impartito, lasciare la migrazione in `HELD` e avvisare l’operatore. Conservare intenti, journal e snapshot, rileggere Flyway o SQL, CID e testa firmata. L’operatore decide fra ripresa e ritorno. A finestra scaduta serve una nuova finestra autorizzata per entrambe le azioni.
+In caso di `HELD`, esito `COMMIT` incerto o scadenza, sospendere l’avanzamento. Se la finestra scade prima del `COMMIT`, il guard di `migrate` trattiene la migrazione. Avvisare l’operatore, conservare intenti, journal e snapshot, poi rileggere Flyway o SQL, CID e testa firmata. L’operatore decide fra ripresa e ritorno. A finestra scaduta serve una nuova finestra autorizzata per entrambe le azioni.
 
 Nel verbale registrare orari, mandato, decisioni GO/NO-GO e approvazioni per fase. Per ogni passo riportare `<modulo>`, `<versione>`, SHA Deploy e teste dei treni, run, tentativo, digest di piani e artefatti, riferimenti alle ricevute, CID e image ID, versione e impronta delle teste R3, journal e acceptance, storia delle migrazioni e risultati delle sonde. Riportare binding e quota prima e dopo, esiti MCP/THS, `batchOptIn`, stato finale dei cancelli ed eventuali ritorni. Conservare gli snapshot e i dettagli di installazione nel fascicolo riservato e riportarne nel verbale i riferimenti.
 
@@ -604,7 +709,7 @@ I numeri delle migrazioni si assegnano **all'integrazione**, non quando si apre 
 
 ### Commit del profilo dell'esecutore uguale alla testa di `main`
 
-L'esecutore privilegiato accetta un dispatch solo se il commit del dispatch, la testa protetta di `main` e il campo `commit` del profilo installato coincidono. Altrimenti risponde `PROTECTED_REF_DRIFT`. Ogni merge su `main` di questo repository dopo un'installazione blocca quindi tutti i dispatch, finché il profilo non viene aggiornato al nuovo commit e reinstallato (sezione 1.2). Durante una finestra di rilascio non si fa merge su `main` se non è seguito subito dalla reinstallazione. Le PR di sola documentazione si uniscono a fine finestra, insieme alla reinstallazione successiva.
+L’esecutore verifica prima che lo SHA del dispatch coincida con il campo `commit` del profilo installato. Una differenza produce `MANDATE_SCOPE`. Superata la validazione della richiesta e verificato il run, controlla che `main` sia protetto e che la sua testa coincida con lo SHA del dispatch. Una protezione mancante o una testa diversa produce `PROTECTED_REF_DRIFT`. Dopo un merge su `main`, riabilitare i dispatch aggiornando `commit` alla nuova testa protetta e reinstallando (sezione 1.2). Durante una finestra di rilascio, coordinare ogni merge su `main` con la reinstallazione immediata. Unire le PR di sola documentazione a fine finestra e reinstallare sulla testa risultante. [Validazione e autorizzazione del dispatch](../tools/privileged_executor/mandate.py)
 
 ## Errori noti e cosa fare
 
@@ -634,6 +739,30 @@ L'esecutore privilegiato accetta un dispatch solo se il commit del dispatch, la 
   corrente, generazione Gateway e profilo associati allo snapshot. Sospendere
   il ritorno finché la corrispondenza è stata verificata.
 
-- **`SCOPE_MISSING`.** Dopo la conferma THS di un grant: il descrittore è attivo, ma lo scope `requiredScope` non arriva nel token. Eseguire il passo 4 della sezione 3.
-- **`NO_APPLICABLE_GRANT`.** Con il descrittore attivo e lo scope presente: i vincoli del permesso non corrispondono agli attributi della risorsa inviati dal tool. Ricavare i vincoli dalla `ResourceContext` del tool (sezione 3, passo 5).
-- **`PROTECTED_REF_DRIFT`.** Su ogni dispatch: `main` è avanzato dopo l'installazione. Aggiornare `commit` nel profilo e reinstallare (sezione 5).
+
+Per i dinieghi di autorizzazione, rileggere prima su ACTIVE le viste
+`ROLES` e `GRANTS` di `authorization.permissions.read` e la
+`ResourceContext` costruita dal tool. Per `GRANTS` indicare un solo
+selettore fra `subjectId` ed `externalRoleRef` e scorrere le pagine con
+`after` e il `policyRef` della prima risposta. Confrontare assegnazioni,
+soggetto, tenant, validità e attributi con la chiamata effettiva.
+Intervenire su IAM, assegnazioni o vincoli dopo aver identificato la causa.
+
+- **`SCOPE_MISSING`.** Il controllo dello scope precede quello dei grant.
+  Verificare il `requiredScope` nel token del client che ha fatto la chiamata
+  e, se necessario, correggere l’assegnazione approvata e riemettere il token
+  (sezione 3, passo 4). La verifica del grant va fatta separatamente.
+- **`NO_APPLICABLE_GRANT`.** Lo scope è presente, ma il valutatore non trova
+  un grant applicabile. Verificare grant assente, scaduto o non ancora
+  valido, assegnato a un altro soggetto o tenant, oppure vincoli non
+  soddisfatti dalla chiamata. Correggere l’assegnazione o i vincoli secondo
+  la causa accertata (sezione 3, passo 5).
+
+Per i dinieghi dell’esecutore privilegiato:
+
+- **`MANDATE_SCOPE`.** Se lo SHA del dispatch differisce dal `commit` del
+  profilo installato, allineare il profilo alla nuova testa protetta,
+  reinstallare e avviare un nuovo dispatch (sezioni 1.2 e 5).
+- **`PROTECTED_REF_DRIFT`.** Verificare protezione e testa corrente di
+  `main`. Ripristinare la protezione se manca. Se la testa è avanzata,
+  aggiornare `commit` e reinstallare prima del nuovo dispatch (sezione 5).
