@@ -12,7 +12,6 @@ import time
 from tools.semantic_lease_kernel_migration import boot_dispatcher as boot
 from tools.semantic_lease_kernel_migration import g3_contract as g
 from tools.semantic_lease_kernel_migration import g3_journal as journal
-from tools.semantic_lease_kernel_migration.transition_g3 import require_open
 
 
 class Runtime(journal.BootState):
@@ -163,7 +162,7 @@ def submission_gate(coordinator, approved, owner, expected_journal, authenticate
             coordinator.get('bootPointer', '/etc/ouf/coordinated-boot-installation.json'))
     with api.lock(coordinator['commonLockPath']):
         def verify():
-            require_open(path, api)
+            journal.require_open(path, api)
             pointer, receipt = journal.confirmed_selection(api, path)
             api.need(receipt['schema'] == 'ouf.semantic-lease-kernel-generation.v1'
                      and type(receipt['generation']) is int and receipt['generation'] == generation

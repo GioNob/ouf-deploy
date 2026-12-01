@@ -8,21 +8,16 @@ from . import g3_journal
 from . import migration
 
 SCHEMA = 'ouf.semantic-lease-kernel-transition.g3.v1'
+RETURN = 'ouf.semantic-lease-kernel-return.g2.v1'
 DRIFT = 'LEASE_KERNEL_TRANSITION_DRIFT'
+STALE_SEAL = 'LEASE_KERNEL_REVERSE_SEAL_CHANGED'
 
 
-def fence_path(pointer):
-    path = Path(pointer)
-    return path.with_name(path.name + '.migration.json')
+fence_path = g3_journal.fence_path
 
 
 def require_open(pointer, api=boot):
-    path = fence_path(pointer)
-    try:
-        api.private(path)
-    except FileNotFoundError:
-        return
-    api.need(False, 'LEASE_KERNEL_TRANSITION_IN_PROGRESS')
+    return g3_journal.require_open(pointer, api)
 
 
 def durable_file(path, raw, api=boot):
@@ -40,11 +35,21 @@ def durable_file(path, raw, api=boot):
     g3_journal.sync_verified(api, path, raw, DRIFT)
 
 
+def durable_directory(path, api=boot):
+    if not g3_journal.make_directory(api, path):
+        api.sync(path.parent)
+
+
 def generation(owner):
     value = owner['kernel'].get('generation', 1)
     boot.need(type(value) is int and value in (1, 2, 3)
               and owner.get('generation', value) == value, DRIFT)
     return value
+
+
+def role_bindings(head):
+    return {role: (row['containerId'], row['tableName'])
+            for role, row in head['authorization'].get('roles', {}).items()}
 
 
 def check_head(head, owner_hash, owner):
@@ -88,9 +93,18 @@ def after_head(planned, head, target):
               'LEASE_KERNEL_R3_HEAD_NOT_SUCCESSOR')
     check_head(head, target['ownerSha256'], target['owner'])
     boot.need(head['authorization']['lease']['footprint'] == planned['footprint'], DRIFT)
-    roles = lambda payload: {r: (v['containerId'], v['tableName'])
-                             for r, v in payload['authorization'].get('roles', {}).items()}
-    boot.need(roles(head) == roles(prior), DRIFT)
+    boot.need(role_bindings(head) == role_bindings(prior), DRIFT)
+
+
+def successor(plan, head, target):
+    if plan['schema'] == SCHEMA:
+        after_head(plan, head, target)
+        return
+    before = plan['previousHead']
+    boot.need(head['sequence'] == before['sequence'] + 1
+              and head['authorization']['supersedes'] == before['sha256']
+              and role_bindings(head) == role_bindings(before), 'LEASE_KERNEL_R3_HEAD_NOT_SUCCESSOR')
+    check_head(head, target['ownerSha256'], target['owner'])
 
 
 def stage(io, planned, digest):
@@ -100,8 +114,8 @@ def stage(io, planned, digest):
         if not io.claimed(planned):
             boot.need(_plan(io) == planned, DRIFT)
             io.claim(planned)
-        io.verify_fence(planned)
         boot.need(io.head() == planned['source']['head'] and io.pointer() == planned['source']['pointer'], DRIFT)
+        io.verify_fence(planned)
         return io.stage(planned)
 
 
@@ -116,6 +130,8 @@ def switch(io, planned, digest):
         old = planned['source']['pointer']
         current = io.pointer()
         boot.need(current == old or current == io.candidate_pointer(planned), 'BOOT_POINTER_CHANGED')
+        if current == old:
+            io.confirm_retiring_g2(planned)
         io.confirm_head(head)
         new = io.generation_receipt(planned, target, head)
         io.confirm_selection(planned, target, new, head)
@@ -162,3 +178,88 @@ def restore(io, planned, digest):
             io.discard_staged_pair(planned)
             io.mark_restored(planned)
         io.release_fence(planned)
+
+
+def return_plan(io, forward):
+    with io.locks():
+        return _return_plan(io, forward)
+
+
+def _return_plan(io, forward):
+    approved(io, forward, forward['planSha256'])
+    io.return_available()
+    target = io.staged(forward)
+    head = io.head()
+    io.verify_return_history(forward, head, target)
+    pointer = io.pointer()
+    boot.need(pointer in (forward['source']['pointer'], io.candidate_pointer(forward),
+                          io.prior_return_pointer(forward)), 'BOOT_POINTER_CHANGED')
+    io.verify_return_quiescence(forward, target, head)
+    current = io.return_structure()
+    if head['sequence'] > forward['source']['head']['sequence'] + 1:
+        boot.need(current != head['authorization']['lease']['leaseStructureHash'],
+                  'LEASE_KERNEL_REVERSE_SEAL_STILL_CURRENT')
+    return migration.digest_plan({'schema': RETURN, 'previousHead': head, 'expectedPointer': pointer,
+        'forward': forward, 'bindings': io.return_bindings(), 'beforeStructure': current,
+        'startAuthorized': False, 'leaseAuthorized': False})
+
+
+def approve_return(io, plan, digest):
+    migration.validate_plan(plan)
+    forward = plan['forward']
+    approved(io, forward, forward['planSha256'])
+    boot.need(plan['schema'] == RETURN and plan['planSha256'] == digest
+              and plan['bindings'] == io.return_bindings(), DRIFT)
+    return forward
+
+
+def stage_return(io, plan, digest):
+    with io.locks():
+        forward = approve_return(io, plan, digest)
+        boot.need(io.head() == plan['previousHead'] and io.pointer() == plan['expectedPointer'], DRIFT)
+        if not io.return_claimed(plan):
+            boot.need(_return_plan(io, forward) == plan, DRIFT)
+            io.claim_return(plan)
+        io.verify_return_quiescence(forward, io.staged(forward), plan['previousHead'])
+        io.ensure_return_fence(forward, plan)
+        return io.stage_return(plan)
+
+
+def switch_return(io, plan, digest):
+    with io.locks():
+        forward = approve_return(io, plan, digest)
+        io.verify_fence(plan)
+        target = io.staged_return(plan)
+        head = io.head()
+        successor(plan, head, target)
+        io.confirm_head(head)
+        pointer = io.return_pointer(plan)
+        old = plan['expectedPointer']
+        boot.need(io.pointer() in (old, pointer), 'BOOT_POINTER_CHANGED')
+        io.verify_return_quiescence(forward, io.staged(forward), head)
+        io.confirm_return_selection(plan, target, pointer)
+        boot.need(io.head() == head, 'LEASE_KERNEL_R3_HEAD_CHANGED')
+        if io.pointer() == old:
+            if old != pointer:
+                io.cas_pointer(old, pointer)
+        else:
+            boot.need(io.pointer() == pointer, 'BOOT_POINTER_CHANGED')
+        io.confirm_pointer(pointer)
+        return pointer
+
+
+def finalize_return(io, plan, digest):
+    with io.locks():
+        forward = approve_return(io, plan, digest)
+        target, head = io.staged_return(plan), io.head()
+        successor(plan, head, target)
+        pointer = io.return_pointer(plan)
+        boot.need(io.pointer() == pointer, 'BOOT_POINTER_CHANGED')
+        io.confirm_head(head)
+        io.confirm_return_selection(plan, target, pointer)
+        io.verify_upgrade(plan, target, head)
+        if not io.return_finalized(plan, head, pointer):
+            io.verify_fence(plan)
+            io.discard_staged_pair(forward)
+            io.mark_return_finalized(plan, head, pointer)
+        io.release_fence(plan)

@@ -27,6 +27,16 @@ class NativeG3(Native):
         observer = self.options['reconcileObserver']
         B.need(observer.keys() == {'path', 'sha256'}, T.DRIFT)
         B.executable(observer['path'], observer['sha256'])
+        if args.return_directory:
+            self.return_work = B.safe(args.return_directory)
+            self.return_generation = B.safe(args.return_generation_directory)
+            roots = (self.work, self.generation, self.return_work, self.return_generation)
+            B.need(all(not a.is_relative_to(b) for i, a in enumerate(roots)
+                       for j, b in enumerate(roots) if i != j)
+                   and all(not p.is_relative_to(Path(args.install_root))
+                           for p in (self.return_work, self.return_generation)), T.DRIFT)
+            for path in (self.return_work, self.return_generation):
+                B.ancestors(path)
 
     def delivered_sources(self):
         # Retain the former closure byte-for-byte. The g3 boot loader needs
@@ -104,14 +114,7 @@ class NativeG3(Native):
                and receipt['bootProfile'] == self.manifest['bootProfile']
                and pointer['observerFile'] == str(self.dispatcher)
                and pointer['observerHash'] == B.sha(Path(B.__file__).read_bytes()), T.DRIFT)
-        unit_commands = {k: boot_command(self.bound(v), DIRECTIVES[k]) for k, v in self.manifest['units'].items()}
-        B.need(set(unit_commands.values()) == {self.dispatch_command()}, T.DRIFT)
-        loaded = self.loaded()
-        self.verify_commands(loaded, unit_commands)
-        B.need(loaded['guard']['ProtectSystem'] != 'strict'
-               or any(self.generation.is_relative_to(Path(p.lstrip('-')))
-                      for p in loaded['guard']['ReadWritePaths'].split() if p.lstrip('-').startswith('/')),
-               'LEASE_KERNEL_BOOT_GENERATION_NOT_WRITABLE')
+        self.verify_boot_target(self.generation)
         self.verify_original_g2({'source': {'pointer': self.pointer()}})
         destination = M.generation_three(self.owner['kernel'])
         B.need(destination['tableName'] not in {row['tableName'] for row in observation['tables'].values()}
@@ -125,7 +128,20 @@ class NativeG3(Native):
 
         return {'owner': self.owner, 'ownerSha256': expected, 'head': head,
                 'pointer': self.pointer(), 'cids': sorted(row['cid'] for row in observation['candidates'].values()),
-                'nftProfile': read_nft_profile(self.nft['path'], self.nft['sha256'])}
+                'nftProfile': read_nft_profile(self.nft['path'], self.nft['sha256']),
+                'bootId': J.current_boot_id()}
+
+    def verify_boot_target(self, directory):
+        commands = {key: boot_command(self.bound(binding), DIRECTIVES[key])
+                    for key, binding in self.manifest['units'].items()}
+        B.need(set(commands.values()) == {self.dispatch_command()}, T.DRIFT)
+        loaded = self.loaded()
+        self.verify_commands(loaded, commands)
+        guard = loaded['guard']
+        B.need(guard['ProtectSystem'] != 'strict'
+               or any(directory.is_relative_to(Path(path.lstrip('-')))
+                      for path in guard['ReadWritePaths'].split() if path.lstrip('-').startswith('/')),
+               'LEASE_KERNEL_BOOT_GENERATION_NOT_WRITABLE')
 
     def claimed(self, planned):
         try:
@@ -137,7 +153,8 @@ class NativeG3(Native):
         if not os.path.lexists(self.fence) and not self.restored(planned):
             B.need(self.head() == planned['source']['head'] and self.pointer() == planned['source']['pointer'],
                    T.DRIFT)
-            self.verify_original_g2(planned)
+            self.verify_g2_idle(planned)
+            self.verify_installed_stopped(planned['source']['head'], planned['source']['cids'])
             self.write_fence(planned)
         return True
 
@@ -145,10 +162,13 @@ class NativeG3(Native):
         T.durable_file(self.fence, B.canonical(self.fence_value(planned)))
 
     def fence_value(self, planned):
+        if planned['schema'] == T.RETURN:
+            return {'schema': T.RETURN, 'claim': str(self.return_work), 'planSha256': planned['planSha256'],
+                    'forwardPlanSha256': planned['forward']['planSha256']}
         return {'schema': T.SCHEMA, 'claim': str(self.work), 'planSha256': planned['planSha256']}
 
     def claim(self, planned):
-        J.make_directory(B, self.work)
+        T.durable_directory(self.work)
         T.durable_file(self.work / 'plan.json', B.canonical(planned))
         self.write_fence(planned)
 
@@ -161,14 +181,21 @@ class NativeG3(Native):
         return B.sha(raw)
 
     def verify_original_g2(self, planned):
+        row = self.verify_g2_idle(planned)
+        M.quiesced(self.owner, row)
+        M.verify_tables(self.tables(self.owner['kernel']), self.owner['expectedStructureHash'])
+
+    def verify_g2_idle(self, planned):
         pointer, receipt = B.sealed_receipt(self.pointer_path)
         B.need(B.canonical(pointer).decode('ascii') == planned['source']['pointer']
                and receipt['generation'] == 2 and receipt['configurationHash'] == B.digest(self.owner), T.DRIFT)
         self.verify_closure(receipt)
         J.cohort_empty(self.options, B)
         row = B.document(B.private(self.owner['journalFile']))
-        M.quiesced(self.owner, row)
-        M.verify_tables(self.tables(self.owner['kernel']), self.owner['expectedStructureHash'])
+        B.need(row['state'] in ('QUIESCED', 'BLOCKED'), 'LEASE_KERNEL_JOURNAL_DRIFT')
+        M.quiesced(self.owner, {**row, 'state': 'QUIESCED'})
+        self.verify_g2_pair(self.tables(self.owner['kernel']))
+        return row
 
     @staticmethod
     def verify_closure(receipt):
@@ -180,9 +207,9 @@ class NativeG3(Native):
 
     def stage(self, planned):
         J.cohort_empty(self.options, B)
-        J.make_directory(B, self.generation)
+        T.durable_directory(self.generation)
         for relative in ('source', 'source/tools', 'source/scripts', 'receipts', 'seals'):
-            J.make_directory(B, self.generation / relative)
+            T.durable_directory(self.generation / relative)
         sources = self.delivered_sources()
         for name, raw in sorted(sources.items()):
             T.durable_file(self.generation / name, raw)
@@ -207,7 +234,8 @@ class NativeG3(Native):
                  'authorizationDirectory': str(Path(self.args.install_root) / 'authorization'),
                  'operationLockFiles': [str(Path(self.args.install_root) / 'registry' / cid / 'operation.lock')
                                         for cid in planned['source']['cids']],
-                 'sourceHashes': {k[7:]: B.sha(raw) for k, raw in sources.items() if k.startswith('source/')}}
+                 'sourceHashes': {k[7:]: B.sha(raw) for k, raw in sources.items() if k.startswith('source/')
+                                  and k not in ('source/tools/g3_contract.py', 'source/tools/g3_journal.py')}}
         owner.pop('binding')
         owner['binding'] = {'transactionId': planned['planSha256'], 'configurationHash': B.digest(owner),
                             'leaseStructureHash': planned['footprint']}
@@ -263,6 +291,9 @@ class NativeG3(Native):
             self.put(Path(owner['journalFile']), {'schema': G.JOURNAL, 'head': head['sha256'],
                 'owner': owner_hash, 'generation': 3, 'bootId': boot_id,
                 'state': 'QUIESCED', 'leaseAuthorized': False, 'startAuthorized': False})
+            self.put(Path(owner['admissionFile']), {'schema': 'ouf.lease-kernel.admission.g3.v1',
+                'head': head['sha256'], 'owner': owner_hash, 'generation': 3, 'bootId': boot_id,
+                'validUntil': {f'provider_{i}': {} for i, _ in enumerate(owner['kernel']['providerFlows'])}})
             boot_config = {'head': head['sha256'], 'projection': G.PROJECTION,
                            'expectedFootprint': planned['footprint'], 'kernel': owner['kernel'],
                            'lockFile': owner['commonLockFile'], 'nftPath': owner['nftPath']}
@@ -374,9 +405,9 @@ class NativeG3(Native):
         self.put(self.work / 'finalize-intent.json', {'planSha256': planned['planSha256'], 'kernel': old})
         pair = self.tables(old)
         if pair is not None:
-            # A reboot may have rebuilt the old pair while g2 was still
-            # selected. Only the exact original seal permits removal here.
-            M.verify_tables(pair, self.owner['expectedStructureHash'])
+            self.verify_g2_pair(pair)
+            proof = self.work / ('retiring-g2-' + J.current_boot_id() + '.json')
+            B.need(B.document(B.private(proof)) == {'structure': B.digest(B.structure(pair))}, T.DRIFT)
             self.delete(old)
             B.need(self.tables(old) is None, T.DRIFT)
 
@@ -384,3 +415,212 @@ class NativeG3(Native):
         self.put(self.work / 'finalize-receipt.json', {'schema': T.SCHEMA, 'planSha256': planned['planSha256'],
                  'head': head['sha256'], 'pointerSha256': B.sha(pointer.encode('ascii')),
                  'status': 'LEASE_KERNEL_G3_FINALIZED'})
+
+    def verify_g2_pair(self, pair):
+        B.empty(pair)
+        B.need(B.digest(B.stable(pair)) == self.boot['expectedFootprint'],
+               'LEASE_KERNEL_STRUCTURE_DRIFT')
+
+    def confirm_retiring_g2(self, planned):
+        boot_id = J.current_boot_id()
+        row = self.verify_g2_idle(planned)
+        structure = self.return_structure()
+        original = self.owner['expectedStructureHash']
+        B.need(structure == original or
+               (boot_id != planned['source']['bootId'] and row['state'] == 'BLOCKED'),
+               'LEASE_KERNEL_STRUCTURE_DRIFT')
+        self.put(self.work / ('retiring-g2-' + boot_id + '.json'), {'structure': structure})
+
+    def return_structure(self):
+        pair = self.tables(self.owner['kernel'])
+        if pair is None:
+            return None
+        self.verify_g2_pair(pair)
+        return B.digest(B.structure(pair))
+
+    def return_bindings(self):
+        return {'claim': str(self.return_work), 'generation': str(self.return_generation)}
+
+    def return_available(self):
+        B.need(not os.path.lexists(self.return_generation), 'LEASE_KERNEL_APPLY_ALREADY_CLAIMED')
+        self.verify_boot_target(self.return_generation)
+        if os.path.lexists(self.return_work):
+            J.private_directory(B, self.return_work)
+            B.need(all(p.name.startswith('.lease-transition-') for p in self.return_work.iterdir()),
+                   'LEASE_KERNEL_APPLY_ALREADY_CLAIMED')
+
+    def verify_return_history(self, forward, head, target):
+        from tools.semantic_provider_operation import supersede_gate
+
+        chain = Path(self.args.install_root) / 'authorization'
+        history = supersede_gate.chain_bindings(chain, head)
+        start = forward['source']['head']['sequence'] + 1
+        for digest, payload in history.items():
+            if payload['sequence'] == start:
+                T.after_head(forward, {'sequence': start, 'sha256': digest,
+                    'decision': payload['decision'], 'authorization': payload}, target)
+            elif payload['sequence'] > start:
+                B.need(payload['decision'] == 'OPERATE'
+                       and I.A.lease_generation(payload['lease']) == 2, T.DRIFT)
+        B.need(head['sequence'] >= start and T.role_bindings(head) ==
+               T.role_bindings(forward['source']['head']), 'LEASE_KERNEL_REVERSE_SUCCESSOR_REQUIRED')
+
+    def prior_return_pointer(self, forward):
+        pointer, receipt = B.sealed_receipt(self.pointer_path)
+        if receipt.get('reverseOf') == forward['planSha256'] and receipt['generation'] == 2:
+            self.verify_closure(receipt)
+            return B.canonical(pointer).decode('ascii')
+        return None
+
+    def verify_installed_stopped(self, head, cids):
+        from tools.semantic_provider_operation import supersede_gate
+        from tools.semantic_provider_r3 import upgrade
+
+        root = Path(self.args.install_root)
+        active = supersede_gate.active_head(root, head, self.args.wrapper)
+        cfg, runtime, _ = supersede_gate.installed(root, active, self.args.wrapper)
+        B.need(sorted(cfg['candidates']) == cids, T.DRIFT)
+        upgrade.stopped_provider(runtime, cfg, self.args)
+        entries = B.document(B.command(self.nft, ['-j', 'list', 'tables']))['nftables']
+        names = {r['table']['name'] for r in entries if 'table' in r}
+        B.need(not any(name in names for _, name in T.role_bindings(head).values()),
+               'LEASE_KERNEL_EPOCH_TABLES_PRESENT')
+
+    def verify_return_quiescence(self, forward, target, head):
+        self.verify_installed_stopped(head, forward['source']['cids'])
+        J.cohort_empty(target['owner'], B)
+        pair = self.tables(forward['destination'])
+        _, selected = B.sealed_receipt(self.pointer_path)
+        if selected['generation'] == 3:
+            state = J.BootState(selected, B)
+            B.need(G.classify_journal(state.journal, state.boot_id) == G.QUIESCENT
+                   and state.journal['bootId'] == state.boot_id
+                   and state.owner_hash == target['ownerSha256'], T.DRIFT)
+        if pair is not None:
+            B.need(G.policy_footprint(pair, target['owner']['nftProfile']) == forward['footprint'], T.DRIFT)
+            path = self.work / ('instance-' + J.current_boot_id() + '.json')
+            if os.path.lexists(path):
+                B.need(B.document(B.private(path)) ==
+                       {'g2ProjectionSha256': B.digest(B.structure(pair))}, T.DRIFT)
+
+    def return_claimed(self, plan):
+        path = self.return_work / 'plan.json'
+        try:
+            raw = B.private(path)
+        except FileNotFoundError:
+            return False
+        J.sync_verified(B, path, B.canonical(plan), T.DRIFT)
+        return True
+
+    def claim_return(self, plan):
+        T.durable_directory(self.return_work)
+        self.put(self.return_work / 'plan.json', plan)
+
+    def ensure_return_fence(self, forward, plan):
+        desired = B.canonical(self.fence_value(plan))
+        try:
+            old = B.private(self.fence)
+        except FileNotFoundError:
+            self.write_fence(plan)
+        else:
+            if old != desired:
+                token = B.document(old)
+                B.need(token == self.fence_value(forward) or
+                       (token['schema'] == T.RETURN and token['forwardPlanSha256'] == forward['planSha256']
+                        and plan['previousHead']['authorization']['lease']['ownerConfigurationSha256'] ==
+                        B.document(B.private(Path(token['claim']) / 'staged.json'))['ownerSha256']), T.DRIFT)
+                B.cas(self.fence, old, desired)
+        self.verify_fence(plan)
+
+    def stage_return(self, plan):
+        forward = plan['forward']
+        root = self.return_generation
+        T.durable_directory(root)
+        for relative in ('source', 'source/tools', 'source/scripts'):
+            T.durable_directory(root / relative)
+        old_pointer = B.document(forward['source']['pointer'])
+        old = B.document(B.private(old_pointer['receiptFile'], old_pointer['receiptHash']))
+        self.verify_closure(old)
+        closure = dict(old['closure'])
+        for name, digest in sorted(closure.items()):
+            if name.startswith('source/') or name == old['runner']:
+                T.durable_file(root / name, B.private(Path(old['directory']) / name, digest))
+        structure = self.return_structure()
+        intent = self.return_work / 'nft-intent.json'
+        if plan['beforeStructure'] is not None or not os.path.lexists(intent):
+            B.need(structure == plan['beforeStructure'], T.STALE_SEAL)
+        self.put(intent, {'planSha256': plan['planSha256'], 'beforeStructure': plan['beforeStructure']})
+        if structure is None:
+            self.batch(self.compile(self.owner['kernel']))
+            structure = self.return_structure()
+        B.need(structure is not None, T.STALE_SEAL)
+        self.put(self.return_work / 'g2-seal.json', {'structure': structure})
+        journal = str(root / 'coordination-journal.json')
+        owner = {**self.owner, 'journalFile': journal, 'expectedStructureHash': structure}
+        owner.pop('binding')
+        owner['binding'] = {'transactionId': plan['planSha256'], 'configurationHash': B.digest(owner),
+                            'leaseStructureHash': structure}
+        path = root / 'coordinated-configuration.json'
+        owner_hash = self.put(path, owner)
+        self.put(Path(journal), {'schema': 'ouf.semantic-lease-coordination.v1', **owner['binding'],
+            'state': 'QUIESCED', 'leaseAuthorized': False, 'startAuthorized': False,
+            'leaseAddresses': [[] for _ in owner['kernel']['providerFlows']]})
+        boot_config = root / 'boot-configuration.json'
+        boot_hash = self.put(boot_config, self.boot)
+        profile = root / 'boot-profile.json'
+        profile_hash = self.put(profile, {**self.profile, 'coordinatedConfiguration': str(path),
+            'coordinatedConfigurationHash': owner_hash, 'bootConfiguration': str(boot_config),
+            'bootConfigurationHash': boot_hash, 'bootGuardFile': str(root / old['runner'])})
+        receipt_hash = self.put(root / 'generation-receipt.json', {**old, 'directory': str(root),
+            'configurationHash': owner_hash, 'migrationPlanSha256': plan['planSha256'],
+            'reverseOf': forward['planSha256'], 'bootProfileHash': profile_hash,
+            'bootProfile': {'path': str(profile), 'sha256': profile_hash},
+            'closure': {**closure, path.name: owner_hash, boot_config.name: boot_hash,
+                        profile.name: profile_hash}})
+        target = {'schema': T.RETURN, 'planSha256': plan['planSha256'], 'owner': owner,
+                  'ownerPath': str(path), 'ownerSha256': owner_hash, 'receiptSha256': receipt_hash}
+        self.put(self.return_work / 'staged.json', target)
+        return target
+
+    def staged_return(self, plan):
+        path = self.return_work / 'staged.json'
+        raw = B.private(path)
+        J.sync_verified(B, path, raw, T.DRIFT)
+        target = B.document(raw)
+        B.need(target['schema'] == T.RETURN and target['planSha256'] == plan['planSha256']
+               and target['ownerPath'] == str(self.return_generation / 'coordinated-configuration.json')
+               and B.private(target['ownerPath'], target['ownerSha256']) == B.canonical(target['owner']), T.DRIFT)
+        return target
+
+    def return_pointer(self, plan):
+        return B.canonical({**B.document(plan['expectedPointer']),
+            'receiptFile': str(self.return_generation / 'generation-receipt.json'),
+            'receiptHash': self.staged_return(plan)['receiptSha256']}).decode('ascii')
+
+    def confirm_return_selection(self, plan, target, pointer):
+        desc = B.document(pointer)
+        B.need(self.return_structure() == target['owner']['expectedStructureHash'], T.STALE_SEAL)
+        self.verify_boot_target(self.return_generation)
+        path = Path(desc['receiptFile'])
+        raw = B.private(path, target['receiptSha256'])
+        J.sync_verified(B, path, raw, T.DRIFT)
+        receipt = B.document(raw)
+        B.need(receipt['generation'] == 2 and receipt['reverseOf'] == plan['forward']['planSha256']
+               and receipt['configurationHash'] == target['ownerSha256']
+               and receipt['migrationPlanSha256'] == plan['planSha256'], T.DRIFT)
+        self.verify_closure(receipt)
+        M.quiesced(target['owner'], B.document(B.private(target['owner']['journalFile'])))
+
+    def return_result(self, plan, head, pointer):
+        return {'schema': T.RETURN, 'planSha256': plan['planSha256'], 'head': head['sha256'],
+                'pointerSha256': B.sha(pointer.encode('ascii')), 'status': 'LEASE_KERNEL_G2_RETURNED'}
+
+    def return_finalized(self, plan, head, pointer):
+        path = self.return_work / 'finalize-receipt.json'
+        if not os.path.lexists(path):
+            return False
+        J.sync_verified(B, path, B.canonical(self.return_result(plan, head, pointer)), T.DRIFT)
+        return True
+
+    def mark_return_finalized(self, plan, head, pointer):
+        self.put(self.return_work / 'finalize-receipt.json', self.return_result(plan, head, pointer))

@@ -6,10 +6,10 @@
   "document": "docs/OUF_STORAGE_MINIPET.md",
   "status": "F1_PASS_WIDE_COMPONENTS_READY_DISCOVERY_ACTIVATION_PENDING",
   "leaseKernelTask63l": {
-    "status": "PARTIAL_LOCAL_IMPLEMENTATION",
-    "implemented": ["forwardStaging", "signedSuccessorPointerCas", "originalSealRestore", "mixedGenerationUpgradeCheck"],
-    "pending": ["r3Composition", "issuerAndUpgradeReplay", "installedG3Supervisor", "governedReverseNPlus2", "nativeQualification"],
-    "test": "tests/test_semantic_lease_kernel_g3_migration.py",
+    "status": "LOCAL_CANDIDATE_CI_PENDING",
+    "implemented": ["forwardStaging", "signedSuccessorPointerCas", "originalSealRestore", "mixedGenerationGate", "r3Composition", "issuerAndUpgradeReplay", "installedG3Supervisor", "governedReverseNPlus2", "reverseSealChangeRequiresNPlus3"],
+    "pending": ["linuxCIReceipt", "twoRealBootsStep4"],
+    "test": ".github/workflows/semantic-lease-kernel-migration.yml",
     "runtimeApply": false
   },
   "leaseKernelTask63k": {

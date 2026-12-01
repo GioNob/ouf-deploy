@@ -174,7 +174,7 @@ def private_file(path):
 REQUIRED_UID = 0  # tests override
 
 
-def inventory(root):
+def inventory(root, pending_payload=None):
     """Contiguous 1..N with both files per entry; anything else is a denial."""
     info = os.lstat(root)
     require(stat.S_ISDIR(info.st_mode) and info.st_uid == REQUIRED_UID and stat.S_IMODE(info.st_mode) == 0o700,
@@ -186,6 +186,12 @@ def inventory(root):
         match = NAME.fullmatch(name)
         require(match is not None, "FOREIGN_OPERATION_ENTRY")
         numbers.setdefault(int(match.group(1)), set()).add(match.group(2))
+    if pending_payload is not None and numbers:
+        last = max(numbers)
+        if numbers[last] == {'json'}:
+            require(private_file(root / f"{last}.json") == pending_payload
+                    and validate(pending_payload)['sequence'] == last, 'OPERATION_PENDING_PAYLOAD_DRIFT')
+            del numbers[last]
     require(sorted(numbers) == list(range(1, len(numbers) + 1))
             and all(kinds == {"json", "signature.json"} for kinds in numbers.values()),
             "CONTIGUOUS_OPERATION_CHAIN_REQUIRED")
@@ -223,7 +229,7 @@ def verify_entry(mandates, ledger, authenticator, raw, signature_raw, expected):
 
 
 def head(mandates, anchor_binding, ledger_root, openssl_binding, authorization_root, installation, entity, issuer,
-         clock, budget=None):
+         clock, budget=None, *, pending_payload=None):
     """Verify the whole chain and return the effective head.
 
     Result: {"sequence", "sha256", "decision", "authorization"}. Verification is
@@ -243,7 +249,7 @@ def head(mandates, anchor_binding, ledger_root, openssl_binding, authorization_r
     except mandates.MandateDenied:
         raise OperationDenied("OPERATION_LEDGER_UNPROVEN") from None
     root = Path(authorization_root)
-    count = inventory(root)
+    count = inventory(root) if pending_payload is None else inventory(root, pending_payload)
     require(count >= 1, "OPERATION_AUTHORIZATION_ABSENT")
     previous = None
     for number in range(1, count + 1):
@@ -255,7 +261,8 @@ def head(mandates, anchor_binding, ledger_root, openssl_binding, authorization_r
         if number > 1:
             require(value["issuedAt"] >= last_issued, "OPERATION_CHAIN_TIME_REGRESSED")
         previous, last_issued, head_value, head_raw = sha(raw), value["issuedAt"], value, raw
-    require(inventory(root) == count, "OPERATION_CHAIN_CHANGED_DURING_VERIFICATION")
+    require((inventory(root) if pending_payload is None else inventory(root, pending_payload)) == count,
+            "OPERATION_CHAIN_CHANGED_DURING_VERIFICATION")
     try:
         ledger.refresh(clock())
         require(ledger.snapshot() == snapshot, "OPERATION_LEDGER_CHANGED_DURING_VERIFICATION")

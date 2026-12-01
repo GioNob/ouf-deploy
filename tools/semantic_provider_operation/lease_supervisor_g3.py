@@ -7,16 +7,15 @@ import time
 from tools.semantic_lease_kernel_migration import boot_dispatcher as boot
 from tools.semantic_lease_kernel_migration import g3_contract as g
 from tools.semantic_lease_kernel_migration import g3_journal as journal
-from tools.semantic_lease_kernel_migration.transition_g3 import require_open
 from tools.semantic_provider_r3.lease_kernel_g3 import locked
 from . import nft_batch_g3
 
 
-def _verify(state, authenticate, admission, clock):
+def _verify(state, authenticate, admission, clock, deadline=None):
     policy = state.authenticate(authenticate())
     seal = state.local_reference()
     began = clock()
-    pair = state.read_pair()
+    pair = state.read_pair(deadline) if deadline is not None else state.read_pair()
     g.verify_tick(policy, seal, pair, state.membership(admission), int(clock()))
     # Use the beginning of the read for a conservative lower bound on expiry.
     expiry = min((began + entry['elem']['expires'] for doc in pair.values()
@@ -48,26 +47,34 @@ def _block(state, before, reason):
         raise ValueError('G3_DENIAL_EVIDENCE') from write_error
 
 
-def tick(coordinator, authenticate, resolve, compile_refresh, *, api=boot, clock=time.monotonic):
+def tick(coordinator, authenticate, resolve, compile_refresh, *, api=boot, clock=time.monotonic,
+         opening=False, deadline=None, expected=None, project_journal=None):
     """Renew under the common lock or raise a public HELD code. Never reopen.
 
     resolve(owner) reads current DNS evidence in the authenticated epoch scope.
     compile_refresh is the verified compiler for this owner's kernel.
     """
     with locked(coordinator, api) as state:
-        require_open(coordinator['bootPointer'], api)
+        journal.require_open(coordinator['bootPointer'], api)
         state.confirm_journal()
         before = state.raw
-        api.need(state.journal['state'] in ('LEASE_READY', 'LEASE_UPDATING'), 'G3_JOURNAL_DENIED')
+        allowed = ('QUIESCED',) if opening else ('LEASE_READY', 'LEASE_UPDATING')
+        api.need(state.journal['state'] in allowed, 'G3_JOURNAL_DENIED')
         try:
             api.need(journal.optional(api, state.denial_path) is None, 'G3_PRIOR_DENIAL')
-            api.need(state.journal['state'] == 'LEASE_READY', 'G3_INTERRUPTED_RENEWAL')
+            api.need(state.journal['state'] == allowed[0], 'G3_INTERRUPTED_RENEWAL')
             owner = state.owner
             period, margin = owner['tickSeconds'], owner['renewalMarginSeconds']
             g.verify_renewal_margin(margin, period)
-            previous = state.confirmed_admission()
-            admitted = api.document(previous)
-            _verify(state, authenticate, admitted, clock)
+            if opening:
+                previous = api.private(state.admission_path)
+                admitted = state.admission({f'provider_{i}': {} for i, _ in enumerate(owner['kernel']['providerFlows'])})
+            else:
+                previous = state.confirmed_admission()
+                admitted = api.document(previous)
+                if expected is not None:
+                    api.need(project_journal(state) == expected, g.BINDING)
+            _verify(state, authenticate, admitted, clock, deadline)
             resolutions = resolve(owner)
             now = clock()
             plan = compile_refresh(owner['kernel'], resolutions, now,
@@ -78,35 +85,40 @@ def tick(coordinator, authenticate, resolve, compile_refresh, *, api=boot, clock
             fresh = state.admission({f'provider_{i}': dict.fromkeys(r['addresses'], math.floor(r['expiresMonotonic']))
                                      for i, r in enumerate(resolutions)})
             state.membership(fresh)
+            apply_by = min(plan['mustApplyByMonotonic'], deadline) if deadline is not None else plan['mustApplyByMonotonic']
+            api.need(clock() < apply_by, g.TTL)
             state.transition('LEASE_UPDATING')
-            before = api.canonical({**state.journal, 'state': 'LEASE_UPDATING'})
+            before = api.canonical({**state.journal, 'state': 'LEASE_UPDATING', 'leaseAuthorized': True})
             with nft_batch_g3.guarded_batch() as submit:
-                expires = _verify(state, authenticate, admitted, clock)
-                api.need(clock() < min(plan['mustApplyByMonotonic'], expires), g.TTL)
+                expires = _verify(state, authenticate, admitted, clock, deadline)
+                api.need(clock() < min(apply_by, expires), g.TTL)
                 if plan['nftTransaction']:
                     try:
                         submit(state.name, plan['nftTransaction'])
                     except ValueError as exc:
                         if str(exc) == nft_batch_g3.CONFLICT:
                             # Diagnose a replaced instance without resending the batch.
-                            _verify(state, authenticate, admitted, clock)
+                            _verify(state, authenticate, admitted, clock, deadline)
                         raise
-            api.need(clock() < plan['mustApplyByMonotonic'], g.TTL)
-            _verify(state, authenticate, fresh, clock)
+            api.need(clock() < apply_by, g.TTL)
+            _verify(state, authenticate, fresh, clock, deadline)
             encoded = api.canonical(fresh)
             api.cas(state.admission_path, previous, encoded)
             stored = api.private(state.admission_path)
             api.need(stored == encoded, g.BINDING)
             # Disk synchronization can consume the remaining admission window.
             # Verify the committed receipt against a new read immediately before READY.
-            expires = _verify(state, authenticate, api.document(stored), clock)
+            expires = _verify(state, authenticate, api.document(stored), clock, deadline)
             now = clock()
             next_tick = min(now + period, expires - margin)
             api.need(now < next_tick, g.TTL)
             journal.transition_locked(api, owner['journalFile'], before, state.head, state.owner_hash, 'LEASE_READY')
-            before = api.canonical(state.journal)
+            before = api.canonical({**state.journal, 'state': 'LEASE_READY', 'leaseAuthorized': True})
             api.need(clock() < next_tick, g.TTL)
-            return {'state': 'LEASE_READY', 'nextTickMonotonic': next_tick}
+            result = {'state': 'LEASE_READY', 'nextTickMonotonic': next_tick}
+            if deadline is not None:
+                result.update(verifiedMonotonic=now, expiresMonotonic=expires)
+            return result
         except Exception as exc:
             # Keep the original CAS expectation even if a publication failed
             # after rename. A subsequent invocation classifies its actual residue.

@@ -2,7 +2,7 @@
 
 ## Sprint 03/63l · migrazione D-050 g2 → g3
 
-Consegna parziale. Il codice locale prepara g3 accanto a g2, verifica la testa corrente prima del CAS e conserva il ritorno diretto sul sigillo originale finché N resta corrente. Restano aperti la composizione e la ripresa dell'emittente, il collegamento del supervisore installato, la ripresa dell'upgrade e il ritorno governato con N+2. Nessun apply su host. [Contratto D-114](OUF_SEMANTIC_LEASE_KERNEL_G3.md#interfaccia-23-e-qualifica)
+La revisione 63l-c aggiunge composizione, emissione e upgrade R3 con ripresa locale. Il ritorno governato prepara g2 e richiede N+2. Un cambio del sigillo g2 prima del CAS richiede N+3. La qualifica Linux e i due boot del banco restano da eseguire. [Contratto D-114](OUF_SEMANTIC_LEASE_KERNEL_G3.md#interfaccia-23-e-qualifica)
 
 ## Sprint 03/63k · tick e start del lease g3
 

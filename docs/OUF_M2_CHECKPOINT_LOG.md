@@ -771,3 +771,7 @@ I cinque conflitti sono risolti nella worktree. Il confronto con `origin/main` d
 ## 1 dicembre 2026 · sprint-03/63l · transizione D-114
 
 Il candidato locale aggiunge staging g3, CAS subordinato alla testa autenticata e restore diretto sul sigillo g2. Le prove portabili iniettano interruzioni nella pubblicazione della generazione e nel restore. La composizione g3 e il ciclo inverso N+2 restano da completare. [Report 63l](../report-63l.md)
+
+## 1 dicembre 2026 · sprint-03/63l-c · ritorno D-080
+
+La revisione locale collega composizione, issuer, supervisore e upgrade R3 alla transizione D-114. Il ritorno g2 mantiene la successione della catena e controlla il sigillo al CAS inverso. La CI include i tagli delle pubblicazioni e il ciclo portabile di esercizio, stop e riapertura con N+2. [Report 63l-c](../report-63l-c.md)

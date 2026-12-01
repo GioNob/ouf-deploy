@@ -1,7 +1,12 @@
 {
-  "scripts/issue-semantic-provider-operation-authorization.py": "26857cc0496827005b77b2085576c7b2441cac8da734b5d4c9741ba16cfb6d36",
-  "tools/semantic_provider_operation/authorization.py": "abd464ff04d1bf7eabe7a15fc1fa16248ec311aef8ae7b14540bb1706e6f83d1",
-  "tools/semantic_provider_r3/operate.py": "25998aa23182519f05499a5b17f29d9051d2cd3ac9d0866e642153ee00e83079",
-  "tools/semantic_provider_r3/upgrade.py": "8c79929ce0707d140aa9bc956e75f1bcb46ff127cf4b14ca343bacd2eaa4b8c0",
+  "scripts/issue-semantic-provider-operation-authorization.py": "aa00582ddafe9ef695a08090c86b531c68ef79f97dc3436416518e4c0feb8f64",
+  "tools/semantic_lease_kernel_migration/cli.py": "e9233b1a5f8ab56aef36c785232e44dc72286f64fc5ba855f6725fb80cd282bf",
+  "tools/semantic_lease_kernel_migration/migration.py": "d0f350d5fac17dfc06cf29b7b20f3ec33b2883c6a9bb1fae337bbc992f13552c",
+  "tools/semantic_provider_operation/authorization.py": "e3926ee8b67eff94ba4797ab47cc3e575ec56a49041bf3fccd612e371ce6092f",
+  "tools/semantic_provider_operation/supersede_gate.py": "ec0958844e917394958fa0115f4a162b825229dec5f144ab98380fdab751a864",
+  "tools/semantic_provider_r3/compose.py": "4afbaabfe256b728ed70a5ee137b329df58723f6c06e8baf58983ad116ded2ef",
+  "tools/semantic_provider_r3/ingress_memo_overlay_v27.py": "15b53383ec921b2a2d6d4bd45ede5b4228da5be034d17fc98e45360a97240c0b",
+  "tools/semantic_provider_r3/operate.py": "e9a491edbee7e54366545a370134a7bdfb893135f50933bc7d3d8ddfe5226ad4",
+  "tools/semantic_provider_r3/upgrade.py": "c25223a4662da8878c8c12b698fb8a1e0e95c61dd5e02a5a61dba9a35c6278e3",
   "tools/semantic_provider_routes/quota_b1.py": "e5f911cbec2aa69fd1aaa0168a15b3faf734f852cbff726a5e68df9d6343cec4"
 }
