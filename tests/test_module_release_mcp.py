@@ -295,23 +295,8 @@ class Release(unittest.TestCase):
         self.assertFalse(any(action.startswith("signal:") or action == "migrate" for action in self.rt.events))
         self.assertEqual(self.call("migrate", stage["digest"])["status"], "READY")
         self.assertLess(self.rt.events.index("migrate"), self.rt.events.index("signal:2"))
-        migrated = copy.deepcopy(self.db)
-        self.assertEqual(self.call("rollback", plan["digest"], run="2")["status"], "ROLLED_BACK")
-        self.assertEqual(self.rt.inspect(self.p["container"])["Id"], OLD)
-        receipt = operation.read(self.root / plan["digest"], "return-receipt.json")
-        self.assertEqual(receipt["predecessorReadyHttp"], 204)
-        self.assertEqual(self.db, migrated)
-        self.assertEqual(self.rt.events.count("migrate"), 1)
-        self.assertFalse((self.root / "mcp.lock").exists())
-
-    def test_return_after_migration_refuses_unreviewed_history_before_stop(self):
-        self.dedicated()
-        stamp = self.planned()["digest"]
-        stage = self.call("apply", stamp)
-        self.assertEqual(self.call("migrate", stage["digest"])["status"], "READY")
-        self.db["history"][-1][1] = "e" * 64
         with self.assertRaisesRegex(mandate.Held, "DATABASE_CHANGED"):
-            self.call("rollback", stamp, run="2")
+            self.call("rollback", plan["digest"], run="2")
         self.assertNotIn("stop:2", self.rt.events)
         self.assertNotIn("signal:1", self.rt.events)
         self.assertTrue((self.root / "mcp.lock").is_dir())

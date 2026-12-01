@@ -279,7 +279,7 @@ def finish_migration(p, rt, old, cid, root, checked, expected_generation):
     record(root, "migration-complete.json", success)
 
 
-def release(p, rt, old, cid, root, restoring=False, expected_generation=None, *, database_migrated=False):
+def release(p, rt, old, cid, root, restoring=False, expected_generation=None):
     signal_file = "restore-signal.json" if restoring else "release-signal.json"
     signalled = (root / signal_file).exists()
     check = checked_generation if signalled else waiting_gate
@@ -291,7 +291,7 @@ def release(p, rt, old, cid, root, restoring=False, expected_generation=None, *,
         finish_migration(p, rt, old, cid, root, checked, expected_generation)
     if not restoring:
         retained(p, rt, old)
-    verify_database(p, rt, old, root, migrated=dedicated or database_migrated)
+    verify_database(p, rt, old, root, migrated=dedicated)
     signal_claim = {"cid": cid, "epoch": epoch(checked())}
     spring = not restoring and p["migration"]["mode"] == "spring-flyway"
     if signalled:
@@ -331,7 +331,7 @@ def release(p, rt, old, cid, root, restoring=False, expected_generation=None, *,
                     flyway.verify(rt, checked(), read(root, "flyway-plan.json"))
                 except Exception as exc:
                     raise Held("FLYWAY_OUTCOME_UNCONFIRMED/" + reason(exc)) from None
-            verify_database(p, rt, old, root, migrated=dedicated or database_migrated)
+            verify_database(p, rt, old, root, migrated=not restoring)
             if restoring:
                 verify_flyway_return(p, rt, old, root)
             return {"successorFrameSha256": snapshot(checked()), "readyHttp": status}
@@ -341,7 +341,7 @@ def release(p, rt, old, cid, root, restoring=False, expected_generation=None, *,
     raise Held("PREDECESSOR_READINESS_NOT_UP" if restoring else "READINESS_NOT_UP")
 
 
-def restore(p, rt, old, new, root, *, database_migrated=False):
+def restore(p, rt, old, new, root):
     networks = old["NetworkSettings"]["Networks"]
     cid = old["Id"]
     doc = rt.inspect(cid)
@@ -349,7 +349,7 @@ def restore(p, rt, old, new, root, *, database_migrated=False):
     require(doc["Id"] == cid and doc["Name"] in (old["Name"], "/" + p["retainedName"])
             and (doc["State"]["StartedAt"] == old["State"]["StartedAt"] or
                  (root / "restore-start.json").exists()), "RESTORE_IDENTITY_CHANGED")
-    verify_database(p, rt, old, root, migrated=database_migrated)
+    verify_database(p, rt, old, root)
     verify_flyway_return(p, rt, old, root)
     attached = doc["NetworkSettings"]["Networks"]
     require(set(attached) <= set(networks) and all(ep.get("NetworkID") in ("", networks[name]["NetworkID"])
@@ -370,7 +370,7 @@ def restore(p, rt, old, new, root, *, database_migrated=False):
             require(read(root, "restore-start.json") == {"cid": cid} and
                     (root / "restore-generation.json").is_file() and read(root, "restore-generation.json") == {"generation": snapshot(doc)},
                     "RESTORE_GENERATION_UNCONFIRMED")
-            return release(p, rt, old, cid, root, restoring=True, database_migrated=database_migrated)["readyHttp"]
+            return release(p, rt, old, cid, root, restoring=True)["readyHttp"]
         require(epoch(doc) == epoch(old) and snapshot(doc) == snapshot(old), "OLD_SERVICE_CHANGED")
         status = ready_status(rt, doc, p["readiness"])
         require(status, "OLD_SERVICE_CHANGED")
@@ -390,7 +390,7 @@ def restore(p, rt, old, new, root, *, database_migrated=False):
     confirm(root, "restore-start.json", {"cid": cid})
     rt.start(cid)
     record(root, "restore-generation.json", {"generation": snapshot(rt.inspect(cid))})
-    return release(p, rt, old, cid, root, restoring=True, database_migrated=database_migrated)["readyHttp"]
+    return release(p, rt, old, cid, root, restoring=True)["readyHttp"]
 
 
 def verify_never_started(p, rt, old, doc, root):

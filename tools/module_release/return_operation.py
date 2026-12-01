@@ -41,13 +41,11 @@ def run(profile, stamp, runtime=None, *, recover=False):
 
     result = {"planSha256": stamp, "status": "HELD"}
     resuming = interrupted = False
-    database_migrated = False
     try:
         lock.mkdir(mode=0o700)
     except FileExistsError:
         resuming = (root / "return-intent.json").is_file()
-        interrupted = (profile["module"] != "onboarding" and "flyway" in profile["migration"]
-                       and not (root / "receipt.json").exists())
+        interrupted = "flyway" in profile["migration"] and not (root / "receipt.json").exists()
         if not (recover and (lock / "owner.json").is_file() and json.loads((lock / "owner.json").read_bytes())
                 == {"planSha256": stamp} and (resuming or interrupted) and not (root / "return-receipt.json").exists()):
             return dict(result, reason="OPERATION_IN_PROGRESS_OR_INTERRUPTED")
@@ -75,11 +73,6 @@ def run(profile, stamp, runtime=None, *, recover=False):
                     and receipt["predecessorCid"] == old["Id"]
                     and (resuming or not (root / "return-intent.json").exists()), "RETURN_ALREADY_CONSUMED_OR_UNAVAILABLE")
             cid = receipt["successorCid"]
-            database_migrated = "database" in profile["migration"] and plan["migrationMode"] == "dedicated"
-            if database_migrated:
-                require((root / "migration-complete.json").is_file() and
-                        read("migration-complete.json") == {"cid": cid, "status": "SUCCEEDED"},
-                        "MIGRATION_OUTCOME_UNCONFIRMED")
         if "database" in profile["migration"]:
             require(digest(read("database.private.json")) == plan["databaseSha256"], "RETURN_BASELINE_CHANGED")
         claim = {"cid": cid, "planSha256": stamp}
@@ -99,7 +92,7 @@ def run(profile, stamp, runtime=None, *, recover=False):
                 record(lock, "owner.json", {"planSha256": stamp})
             record(root, "return-intent.json", claim)
         try:
-            status = restore(profile, rt, old, cid, root, database_migrated=database_migrated)
+            status = restore(profile, rt, old, cid, root)
             result.update(status="ROLLED_BACK", restoredCid=old["Id"], predecessorReadiness="UP", predecessorReadyHttp=status)
         except Exception as exc:
             result["reason"] = reason(exc)
