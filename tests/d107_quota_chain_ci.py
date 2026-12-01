@@ -210,9 +210,11 @@ class QuotaChain(unittest.TestCase):
         self.assertEqual({role: row['containerId'] for role, row in head['authorization']['roles'].items()}, cids)
         self.assertEqual({k: getattr(pins, k) for k in self.r3_binding(head['sequence'])}, self.r3_binding(head['sequence']))
         self.assertTrue(all(not self.docker.inspect(cid)['State']['Running'] for cid in cids.values()))
+        owner = compose.document(self.files['coordinator'])
+        lease = P.checked_lease(self.files['coordinationJournal'], owner['binding'])
         return {'version': head['sequence'], 'authorization': {k: head[k] for k in ('sha256', 'sequence', 'decision')},
                 'configurationSha256': pins.r3_configuration_sha256, 'wrapperSha256': pins.r3_wrapper_sha256,
-                'runtimeSha256': pins.r3_runtime_sha256, 'lease': {'state': 'QUIESCED'}}
+                'runtimeSha256': pins.r3_runtime_sha256, 'lease': lease}
 
     def prepare_predecessor(self):
         old = compose.document(self.files['acceptance'])
@@ -648,6 +650,9 @@ def main(argv):
                              acceptance_sha256=self.old_acceptance['sha256'])
         self.assertEqual(receipt['status'], 'QUOTA_PREDECESSOR_VERIFIED')
         self.assertEqual(receipt['predecessorRoutesSha256'], self.routes['sha256'])
+        journal_sha = R.sha(self.files['coordinationJournal'])
+        proof = R.decode(C.read(self.claim / f'verified-return-{journal_sha}.json'))
+        self.assertEqual(proof['journalSha256'], journal_sha)
 
 
 class RunbookPins(unittest.TestCase):
