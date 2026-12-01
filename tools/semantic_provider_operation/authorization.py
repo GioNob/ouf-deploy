@@ -33,6 +33,8 @@ FIELDS = {"schema", "installationRef", "entityRef", "issuerRef", "sequence", "su
 ROLE_FIELDS = {"containerId", "imageManifestDigest", "framePolicySha256", "admissionConfigurationSha256",
                "rootfsSealSha256", "transportSha256", "tableName"}
 LEASE_FIELDS = {"ownerConfigurationSha256", "leaseStructureHash", "dnsProfileSha256"}
+LEASE_G3_FIELDS = LEASE_FIELDS | {"generation", "projection", "footprint"}
+LEASE_G3_PROJECTION = "ouf.lease-kernel.structure.g3.v1"
 HEADER_FIELDS = {"schema", "algorithm", "keyRef", "role", "issuerRef", "installationRef", "entityRef", "payloadHash"}
 HEX64 = re.compile(r"[0-9a-f]{64}")
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
@@ -95,6 +97,18 @@ def composition_version(sequence, fields):
     return ceiling
 
 
+def lease_generation(lease):
+    # Historical entries are retained byte for byte in the authorization chain.
+    if type(lease) is dict and lease.keys() == LEASE_G3_FIELDS:
+        require(type(lease["generation"]) is int and lease["generation"] == 3
+                and lease["projection"] == LEASE_G3_PROJECTION
+                and lease["leaseStructureHash"] == lease["footprint"],
+                "EXACT_OPERATION_LEASE_REQUIRED")
+        return 3
+    require(type(lease) is dict and lease.keys() == LEASE_FIELDS, "EXACT_OPERATION_LEASE_REQUIRED")
+    return 2
+
+
 def validate(raw):
     """Closed schema of one authorization payload (exact canonical bytes)."""
     value = decode(raw)
@@ -123,8 +137,9 @@ def validate(raw):
     require(len({e["containerId"] for e in roles.values()}) == 2
             and len({e["tableName"] for e in roles.values()}) == 2, "DISTINCT_OPERATION_ROLES_REQUIRED")
     lease = value["lease"]
-    require(type(lease) is dict and set(lease) == LEASE_FIELDS
-            and all(type(lease[k]) is str and HEX64.fullmatch(lease[k]) for k in LEASE_FIELDS),
+    generation = lease_generation(lease)
+    require(all(type(lease[k]) is str and HEX64.fullmatch(lease[k])
+                for k in LEASE_FIELDS | ({"footprint"} if generation == 3 else set())),
             "EXACT_OPERATION_LEASE_REQUIRED")
     return value
 

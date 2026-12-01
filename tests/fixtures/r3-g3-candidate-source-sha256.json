@@ -1,5 +1,7 @@
 {
   "scripts/issue-semantic-provider-operation-authorization.py": "26857cc0496827005b77b2085576c7b2441cac8da734b5d4c9741ba16cfb6d36",
-  "tools/semantic_provider_r3/operate.py": "c3a41f0b2c62b028e9fdb854577571f1c31042ab73f51648dd33188266320cba",
+  "tools/semantic_provider_operation/authorization.py": "abd464ff04d1bf7eabe7a15fc1fa16248ec311aef8ae7b14540bb1706e6f83d1",
+  "tools/semantic_provider_r3/operate.py": "25998aa23182519f05499a5b17f29d9051d2cd3ac9d0866e642153ee00e83079",
+  "tools/semantic_provider_r3/upgrade.py": "8c79929ce0707d140aa9bc956e75f1bcb46ff127cf4b14ca343bacd2eaa4b8c0",
   "tools/semantic_provider_routes/quota_b1.py": "e5f911cbec2aa69fd1aaa0168a15b3faf734f852cbff726a5e68df9d6343cec4"
 }

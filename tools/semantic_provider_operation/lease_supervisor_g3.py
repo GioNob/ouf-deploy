@@ -7,6 +7,7 @@ import time
 from tools.semantic_lease_kernel_migration import boot_dispatcher as boot
 from tools.semantic_lease_kernel_migration import g3_contract as g
 from tools.semantic_lease_kernel_migration import g3_journal as journal
+from tools.semantic_lease_kernel_migration.transition_g3 import require_open
 from tools.semantic_provider_r3.lease_kernel_g3 import locked
 from . import nft_batch_g3
 
@@ -54,6 +55,7 @@ def tick(coordinator, authenticate, resolve, compile_refresh, *, api=boot, clock
     compile_refresh is the verified compiler for this owner's kernel.
     """
     with locked(coordinator, api) as state:
+        require_open(coordinator['bootPointer'], api)
         state.confirm_journal()
         before = state.raw
         api.need(state.journal['state'] in ('LEASE_READY', 'LEASE_UPDATING'), 'G3_JOURNAL_DENIED')

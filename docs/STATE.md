@@ -1,5 +1,9 @@
 # Stato corrente OUF
 
+## Sprint 03/63l · migrazione D-050 g2 → g3
+
+Consegna parziale. Il codice locale prepara g3 accanto a g2, verifica la testa corrente prima del CAS e conserva il ritorno diretto sul sigillo originale finché N resta corrente. Restano aperti la composizione e la ripresa dell'emittente, il collegamento del supervisore installato, la ripresa dell'upgrade e il ritorno governato con N+2. Nessun apply su host. [Contratto D-114](OUF_SEMANTIC_LEASE_KERNEL_G3.md#interfaccia-23-e-qualifica)
+
 ## Sprint 03/63k · tick e start del lease g3
 
 Il passo 2b aggiunge il rinnovo sotto lock e il controllo del sigillo in `operate`. Le prove portabili coprono entrambi i formati nft, le interruzioni e il diniego prima di Docker. La prova del rinnovo con nft reale è predisposta nella CI Linux. La composizione del passo 3 deve ancora collegare i consumatori alla testa e al supervisore installati. [Contratto e prove PET](OUF_SEMANTIC_LEASE_KERNEL_G3.md#tick-e-start-governato--passo-2b)

@@ -177,7 +177,18 @@ L’emittente usa il flock del dispatcher incluso nella consegna v37.
 
 ## Interfaccia 2→3 e qualifica
 
-D-080 conserva il formato g2, i byte della closure e il confronto esatto g2. Il passo 3 aggiungerà a D-050 la transizione esplicita da g2 quiescente, a coorte ferma: plan approvato, staging separato di owner/journal/profilo/ricevuta g3, verifica e switch con CAS, emissione della testa N+1, upgrade e finalize. Prima della firma il predecessore esatto deve poter riprendere o fare restore; dopo `supersedes` serve ripresa governata o testa successiva autorizzata. Questo contratto non seleziona una generazione.
+D-114 stabilisce l'ordine della transizione a coorte ferma. Il puntatore seleziona g2 durante lo staging e durante un'emissione parziale. Il CAS ammette g3 soltanto con N+1 autenticata come testa corrente e `supersedes` pari al digest di N. Migrazione e issuer condividono i lock dei CID, della directory delle autorizzazioni e del coordinatore. Con quei lock il migratore conferma payload e firma, verifica il profilo e la ricevuta g3 durevole e rilegge testa e puntatore prima del CAS.
+
+| Intervallo | Esito del guard e delle operazioni |
+|---|---|
+| Prima dello staging | Guard g2 e limite R-058. La migrazione richiede coorte ferma, epoche terminali e due set di tabelle vuote nel senso dei rispettivi contratti. |
+| Staging, compreso payload senza firma | Il guard segue g2. Una ricostruzione g2 al reboot porta il journal a `BLOCKED/false/false`. Start e rinnovo richiedono il completamento o il ritorno. |
+| N+1 corrente, prima del CAS | Il guard segue ancora g2. La combinazione testa g3 con selezione g2 dà diniego. Il migratore può completare i binding usando la stessa N+1. |
+| Dopo il CAS | Il guard segue g3. Nel boot di selezione verifica `initialSeal`. Su un nuovo boot conforme verifica o ricostruisce la coppia vuota, registra `BLOCKED/false/false` e lascia proseguire Docker. Riconciliazione, upgrade e finalize precedono lo start governato. |
+
+D-080 ammette il restore diretto solo con N corrente, closure g2 valida, journal quiescente e sigillo originale, compresi gli handle. Un'emissione parziale richiede la riconciliazione di claim e catena prima di scegliere il ritorno. Da N+1 corrente, anche prima del CAS, il ritorno richiede N+2 che succede a N+1 e autorizza il binding g2 verificato. Se la coppia g2 viene ricreata, N+2 deve vincolare il nuovo sigillo.
+
+Il candidato 63l contiene staging, CAS, restore diretto e verifica dei binding di upgrade. La composizione della testa N+1, la ripresa dell'issuer, il collegamento del supervisore installato e la migrazione inversa con N+2 restano aperti. Le fixture distinguono il ritorno sul sigillo g2 originale dal caso che richiede N+2. [Procedura e limiti del candidato](OUF_SEMANTIC_LEASE_KERNEL_MIGRATION.md#transizione-23-d-114)
 
 | PET D-082 · linea A3 | Osservazione decisiva |
 |---|---|

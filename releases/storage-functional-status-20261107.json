@@ -5,6 +5,13 @@
   "ownerDirection": "MAKE_SEAWEEDFS_WORK_THEN_REPEATABLE_E2E_INDUSTRIALIZE_LATER",
   "document": "docs/OUF_STORAGE_MINIPET.md",
   "status": "F1_PASS_WIDE_COMPONENTS_READY_DISCOVERY_ACTIVATION_PENDING",
+  "leaseKernelTask63l": {
+    "status": "PARTIAL_LOCAL_IMPLEMENTATION",
+    "implemented": ["forwardStaging", "signedSuccessorPointerCas", "originalSealRestore", "mixedGenerationUpgradeCheck"],
+    "pending": ["r3Composition", "issuerAndUpgradeReplay", "installedG3Supervisor", "governedReverseNPlus2", "nativeQualification"],
+    "test": "tests/test_semantic_lease_kernel_g3_migration.py",
+    "runtimeApply": false
+  },
   "leaseKernelTask63k": {
     "qualification": "DN-A-3 common lock for signed head, seal, generation and governed Engine submission. Durable boot pointer, current signed head and nft instance checked before each POST.",
     "test": "tests/test_semantic_lease_kernel_g3_tick.py",

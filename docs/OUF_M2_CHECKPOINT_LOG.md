@@ -767,3 +767,7 @@ Il PET 23 verifica il rifiuto della challenge prima di qualsiasi messaggio o pol
 ## 1 dicembre 2026 · sprint-03/63k · allineamento al lotto #239
 
 I cinque conflitti sono risolti nella worktree. Il confronto con `origin/main` d? osservazione, piano e digest g2 identici sia a coorte quiescente sia nel recupero post-boot. La prova della finestra D-107 verifica zero POST se scade dopo il ripristino dei volatili. Le prove portabili g3 conservano il diniego parziale e il controllo del sigillo. Il replay g2 su Windows passa per ceiling v24, ceiling v26 e successore senza ceiling. Le teste 30 e 31 vanno in timeout durante la verifica delle firme. La diagnosi locale con budget esteso e riuso delle verifiche identiche nella fixture passa 5/5. Resta aperta la prova Linux con nft reale.
+
+## 1 dicembre 2026 · sprint-03/63l · transizione D-114
+
+Il candidato locale aggiunge staging g3, CAS subordinato alla testa autenticata e restore diretto sul sigillo g2. Le prove portabili iniettano interruzioni nella pubblicazione della generazione e nel restore. La composizione g3 e il ciclo inverso N+2 restano da completare. [Report 63l](../report-63l.md)

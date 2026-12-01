@@ -12,6 +12,7 @@ import time
 from tools.semantic_lease_kernel_migration import boot_dispatcher as boot
 from tools.semantic_lease_kernel_migration import g3_contract as g
 from tools.semantic_lease_kernel_migration import g3_journal as journal
+from tools.semantic_lease_kernel_migration.transition_g3 import require_open
 
 
 class Runtime(journal.BootState):
@@ -35,7 +36,7 @@ class Runtime(journal.BootState):
         lease = head['authorization']['lease']
         self.api.need(head['decision'] == 'OPERATE' and head['sha256'] == self.head
                       and lease['ownerConfigurationSha256'] == self.owner_hash
-                      and lease['projection'] == g.PROJECTION and lease['footprint'] == self.footprint,
+                      and lease.get('projection') == g.PROJECTION and lease.get('footprint') == self.footprint,
                       g.BINDING)
         return dict(head=self.head, owner=self.owner_hash, generation=3, bootId=self.boot_id,
                     footprint=self.footprint, nftProfile=self.profile)
@@ -162,6 +163,7 @@ def submission_gate(coordinator, approved, owner, expected_journal, authenticate
             coordinator.get('bootPointer', '/etc/ouf/coordinated-boot-installation.json'))
     with api.lock(coordinator['commonLockPath']):
         def verify():
+            require_open(path, api)
             pointer, receipt = journal.confirmed_selection(api, path)
             api.need(receipt['schema'] == 'ouf.semantic-lease-kernel-generation.v1'
                      and type(receipt['generation']) is int and receipt['generation'] == generation
@@ -174,6 +176,8 @@ def submission_gate(coordinator, approved, owner, expected_journal, authenticate
                 api.need(inspect_locked(state, owner, expected_journal, head, time.monotonic) == approved,
                          g.BINDING)
             else:
+                api.need('projection' not in head['authorization']['lease']
+                         if 'authorization' in head else True, 'R3_LEASE_KERNEL_GENERATION_DRIFT')
                 path_journal = Path(owner['journalFile'])
                 raw = api.private(path_journal)
                 api.need(generation == 2 and owner['commonLockFile'] == coordinator['commonLockPath']

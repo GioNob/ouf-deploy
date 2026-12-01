@@ -361,6 +361,8 @@ def lease_kernel_state(owner, journal, tables, read, *, coordinator=None, head=N
             raise A.OperationDenied(code) from exc
     if coordinator is not None:
         require(all(journal.get(k) == v for k, v in owner['binding'].items()), 'R3_COORDINATOR_BINDING_DRIFT')
+    if head is not None:
+        require(A.lease_generation(head['authorization']['lease']) == 2, 'R3_LEASE_KERNEL_GENERATION_DRIFT')
     name = kernel['tableName']
     require(type(kernel.get('generation')) is int and kernel['generation'] == 2
             and kernel.get('providerFlowMatch') == 'ORIGINAL_TUPLE' and name.endswith('_g2'),

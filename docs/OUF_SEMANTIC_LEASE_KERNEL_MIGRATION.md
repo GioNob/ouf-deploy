@@ -296,3 +296,27 @@ delle sorgenti nell'adapter e test nativi/portabili. La sola riga nella tabella
 delle politiche non consegna un nuovo passo. Conservare i byte di compilatori,
 runner e dispatcher pubblicati. Una variante incompatibile del dispatcher
 richiede una nuova conversione governata, senza sovrascrivere il file v1.
+
+## Transizione 2→3 · D-114
+
+Il candidato 63l riusa il dispatcher selezionato e il manifesto di installazione
+g2. Il percorso `--to-generation 3` aggiunge `--g3-profile` e
+`--g3-profile-sha256`. Il profilo privato lega `cohortCgroups` ai due ruoli,
+`tickSeconds`, `renewalMarginSeconds`, `applyBudgetSeconds` e
+`reconcileObserver` come binding percorso/digest. I percorsi di selezione e
+custodia provengono dal manifesto e dalle directory della migrazione.
+
+Il plan usa un netns separato per l'impronta indipendente. L'apply approvato
+con `--plan-sha256` conserva il piano e l'inibizione di start e rinnovo,
+crea la coppia vuota g3 accanto a quella g2 e pubblica il candidato owner.
+`--switch` con lo stesso digest richiede N+1 corrente, completa il journal
+iniziale, il profilo di boot e la ricevuta, poi verifica i binding sotto
+lock prima del CAS. La ripresa riusa i byte pubblicati. `--restore` verifica
+N e i dati g2 originali prima di rimuovere la coppia candidata e chiudere
+l'inibizione. `--finalize` richiede l'upgrade osservato e il lease quiescente.
+
+Con N+1 corrente il restore diretto restituisce
+`LEASE_KERNEL_REVERSE_SUCCESSOR_REQUIRED`. La migrazione inversa con N+2
+e le riprese native dell'issuer e dell'upgrade sono ancora da implementare.
+Il codice e le prove portabili di questa revisione sono parziali. La
+procedura operativa completa resta in qualifica.

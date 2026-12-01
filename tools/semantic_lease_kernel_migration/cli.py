@@ -13,13 +13,15 @@ from .native import Native, native_template
 def arguments(argv):
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
-    for name in ('plan', 'apply', 'restore', 'finalize'):
+    for name in ('plan', 'apply', 'restore', 'finalize', 'switch'):
         mode.add_argument('--' + name, action='store_true')
     parser.add_argument('--operation', choices=('migrate', 'finalize'), default='migrate')
     parser.add_argument('--plan-sha256')
     parser.add_argument('--migration-plan-sha256')
     parser.add_argument('--migration-directory')
     parser.add_argument('--to-generation', type=int, default=2)
+    parser.add_argument('--g3-profile')
+    parser.add_argument('--g3-profile-sha256')
     for name in ('inputs', 'inputs-sha256', 'install-root', 'wrapper', 'wrapper-sha256', 'lock',
                  'docker', 'docker-sha256', 'docker-socket', 'systemctl', 'systemctl-sha256',
                  'nft', 'nft-sha256', 'generation-directory', 'output-directory'):
@@ -30,6 +32,10 @@ def arguments(argv):
     B.need(not (args.restore or args.finalize or args.operation == 'finalize') or args.migration_directory is not None,
            'MIGRATION_DIRECTORY_REQUIRED')
     B.need(args.operation == 'migrate' or args.plan or args.finalize, 'INVALID_OPERATION')
+    B.need(args.to_generation == 3 if args.switch else args.to_generation in (2, 3),
+           'LEASE_KERNEL_GENERATION_NOT_SUPPORTED')
+    B.need((args.to_generation == 3) == bool(args.g3_profile and args.g3_profile_sha256)
+           and bool(args.g3_profile) == bool(args.g3_profile_sha256), 'G3_PROFILE_REQUIRED')
     for name, value in vars(args).items():
         if name.endswith('sha256') and value is not None:
             B.need(I.V.hashed(value), 'INVALID_DIGEST_ARGUMENT')
@@ -50,6 +56,15 @@ def main(argv=None):
         args = arguments(argv)
         report['doNotRerunApply'] = args.restore or args.finalize or (args.apply and Path(args.output_directory).exists())
         with I.module_scope():
+            if args.to_generation == 3:
+                from .transition_g3 import SCHEMA
+
+                report.update(schema=SCHEMA, doNotRerunApply=False)
+                if args.plan_sha256 is not None:
+                    report['planSha256'] = args.plan_sha256
+                report.update(g3_operation(args))
+                print(B.canonical(report).decode('ascii'), flush=True)
+                return 0
             io = Native(args)
             if args.restore or args.finalize or args.operation == 'finalize':
                 migration = io.load('plan.json')
@@ -96,6 +111,31 @@ def main(argv=None):
                 report['diagnosisSaved'] = False
     print(B.canonical(report).decode('ascii'), flush=True)
     return int(report['status'] == 'HELD')
+
+
+def g3_operation(args):
+    from . import transition_g3 as T
+    from .native_g3 import NativeG3
+
+    io = NativeG3(args)
+    if args.plan:
+        B.need(args.operation == 'migrate', 'INVALID_OPERATION')
+        return {**T.plan(io), 'status': 'PLAN_READY'}
+    if args.apply:
+        try:
+            plan = B.document(B.private(io.work / 'plan.json'))
+        except FileNotFoundError:
+            plan = T.plan(io)
+        return {**T.stage(io, plan, args.plan_sha256), 'status': 'LEASE_KERNEL_G3_STAGED'}
+    plan = B.document(B.private(io.work / 'plan.json'))
+    if args.switch:
+        pointer = T.switch(io, plan, args.plan_sha256)
+        return {'status': 'LEASE_KERNEL_G3_SELECTED', 'pointerSha256': B.sha(pointer.encode('ascii'))}
+    if args.finalize:
+        T.finalize(io, plan, args.plan_sha256)
+        return {'status': 'LEASE_KERNEL_G3_FINALIZED'}
+    T.restore(io, plan, args.plan_sha256)
+    return {'status': 'LEASE_KERNEL_G2_RESTORED'}
 
 
 def OPAQUE_CODE(value):

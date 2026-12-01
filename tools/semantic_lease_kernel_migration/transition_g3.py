@@ -1,0 +1,164 @@
+"""D-114 transaction ordering, independent of the host and signing key."""
+from pathlib import Path
+from uuid import uuid4
+
+from . import boot_dispatcher as boot
+from . import g3_contract as g3
+from . import g3_journal
+from . import migration
+
+SCHEMA = 'ouf.semantic-lease-kernel-transition.g3.v1'
+DRIFT = 'LEASE_KERNEL_TRANSITION_DRIFT'
+
+
+def fence_path(pointer):
+    path = Path(pointer)
+    return path.with_name(path.name + '.migration.json')
+
+
+def require_open(pointer, api=boot):
+    path = fence_path(pointer)
+    try:
+        api.private(path)
+    except FileNotFoundError:
+        return
+    api.need(False, 'LEASE_KERNEL_TRANSITION_IN_PROGRESS')
+
+
+def durable_file(path, raw, api=boot):
+    """Publish complete bytes and finish a previous rename's missed fsync."""
+    from .boot_runner_v3 import _rename_exclusive
+
+    try:
+        existing = api.private(path)
+    except FileNotFoundError:
+        temporary = path.with_name('.lease-transition-' + uuid4().hex)
+        api.write_once(temporary, raw)
+        _rename_exclusive(temporary, path)
+    else:
+        api.need(existing == raw, DRIFT)
+    g3_journal.sync_verified(api, path, raw, DRIFT)
+
+
+def generation(owner):
+    value = owner['kernel'].get('generation', 1)
+    boot.need(type(value) is int and value in (1, 2, 3)
+              and owner.get('generation', value) == value, DRIFT)
+    return value
+
+
+def check_head(head, owner_hash, owner):
+    from tools.semantic_provider_operation import authorization
+
+    lease = head['authorization']['lease']
+    number = generation(owner)
+    boot.need(head['decision'] == 'OPERATE' and lease['ownerConfigurationSha256'] == owner_hash
+              and authorization.lease_generation(lease) == (3 if number == 3 else 2)
+              and lease['leaseStructureHash'] == owner['expectedStructureHash'],
+              'LEASE_KERNEL_R3_HEAD_KERNEL_MISMATCH')
+
+
+def plan(io):
+    """Observe and derive under the same locks used by all writers."""
+    with io.locks():
+        return _plan(io)
+
+
+def _plan(io):
+    source = io.source()
+    boot.need(generation(source['owner']) == 2, DRIFT)
+    check_head(source['head'], source['ownerSha256'], source['owner'])
+    kernel = migration.generation_three(source['owner']['kernel'])
+    template = io.template(kernel)
+    footprint = g3.policy_footprint(template, source['nftProfile'])
+    return migration.digest_plan({'schema': SCHEMA, 'source': source,
+        'destination': kernel, 'footprint': footprint, 'bindings': io.bindings(),
+        'startAuthorized': False, 'leaseAuthorized': False})
+
+
+def approved(io, planned, digest):
+    migration.validate_plan(planned)
+    boot.need(planned['schema'] == SCHEMA and planned['planSha256'] == digest
+              and planned['bindings'] == io.bindings(), DRIFT)
+
+
+def after_head(planned, head, target):
+    prior = planned['source']['head']
+    boot.need(head['sequence'] == prior['sequence'] + 1 and head['authorization']['supersedes'] == prior['sha256'],
+              'LEASE_KERNEL_R3_HEAD_NOT_SUCCESSOR')
+    check_head(head, target['ownerSha256'], target['owner'])
+    boot.need(head['authorization']['lease']['footprint'] == planned['footprint'], DRIFT)
+    roles = lambda payload: {r: (v['containerId'], v['tableName'])
+                             for r, v in payload['authorization'].get('roles', {}).items()}
+    boot.need(roles(head) == roles(prior), DRIFT)
+
+
+def stage(io, planned, digest):
+    """Reserve the start/renewal fence and prepare the unsigned target."""
+    with io.locks():
+        approved(io, planned, digest)
+        if not io.claimed(planned):
+            boot.need(_plan(io) == planned, DRIFT)
+            io.claim(planned)
+        io.verify_fence(planned)
+        boot.need(io.head() == planned['source']['head'] and io.pointer() == planned['source']['pointer'], DRIFT)
+        return io.stage(planned)
+
+
+def switch(io, planned, digest):
+    """Select only a durable generation authorized by the current signed head."""
+    with io.locks():
+        approved(io, planned, digest)
+        io.verify_fence(planned)
+        target = io.staged(planned)
+        head = io.head()
+        after_head(planned, head, target)
+        old = planned['source']['pointer']
+        current = io.pointer()
+        boot.need(current == old or current == io.candidate_pointer(planned), 'BOOT_POINTER_CHANGED')
+        io.confirm_head(head)
+        new = io.generation_receipt(planned, target, head)
+        io.confirm_selection(planned, target, new, head)
+        # Confirm under the same locks as the issuer, immediately before CAS.
+        boot.need(io.head() == head, 'LEASE_KERNEL_R3_HEAD_CHANGED')
+        current = io.pointer()
+        if current == old:
+            io.cas_pointer(old, new)
+        else:
+            boot.need(current == new, 'BOOT_POINTER_CHANGED')
+        io.confirm_pointer(new)
+        return new
+
+
+def finalize(io, planned, digest):
+    """The retired pair may be deleted only after a coherent R3 upgrade."""
+    with io.locks():
+        approved(io, planned, digest)
+        target = io.staged(planned)
+        head = io.head()
+        after_head(planned, head, target)
+        io.confirm_head(head)
+        pointer = io.pointer()
+        io.confirm_selection(planned, target, pointer, head)
+        io.confirm_pointer(pointer)
+        io.verify_upgrade(planned, target, head)
+        if not io.finalized(planned):
+            io.verify_fence(planned)
+            io.retire(planned)
+            io.mark_finalized(planned, head, pointer)
+        io.release_fence(planned)
+
+
+def restore(io, planned, digest):
+    """D-080 early return. A partial head is an error from the authenticated reader."""
+    with io.locks():
+        approved(io, planned, digest)
+        boot.need(io.head() == planned['source']['head'], 'LEASE_KERNEL_REVERSE_SUCCESSOR_REQUIRED')
+        boot.need(io.pointer() == planned['source']['pointer'], 'BOOT_POINTER_CHANGED')
+        io.verify_original_g2(planned)
+        if not io.restored(planned):
+            boot.need(io.claimed(planned), DRIFT)
+            io.verify_fence(planned)
+            io.discard_staged_pair(planned)
+            io.mark_restored(planned)
+        io.release_fence(planned)

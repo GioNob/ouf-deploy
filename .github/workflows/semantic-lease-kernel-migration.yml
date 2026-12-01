@@ -5,6 +5,9 @@ on:
       - tools/semantic_lease_kernel_migration/**
       - scripts/migrate-semantic-lease-kernel.py
       - tests/*semantic_lease_kernel_migration*.py
+      - tests/test_semantic_lease_kernel_g3_migration.py
+      - tools/semantic_provider_r3/upgrade.py
+      - tools/semantic_provider_operation/authorization.py
       - tools/semantic_cohort_admission/cohort-draft/tools/materialize_southbound_kernel*.py
       - tools/semantic_lease_recovery/materialize_southbound_lease_refresh_v2.py
       - .github/workflows/semantic-lease-kernel-migration.yml
@@ -21,6 +24,7 @@ jobs:
         run: |
           /usr/bin/python3 -I -B -m unittest discover -s tests -p test_semantic_lease_kernel_migration.py -v
           /usr/bin/python3 -I -B -m unittest discover -s tests -p test_semantic_lease_kernel_v2.py -v
+          /usr/bin/python3 -I -B -m unittest discover -s tests -p test_semantic_lease_kernel_g3_migration.py -v
       - name: Explicit native root gate and dependencies
         run: |
           test "$(sudo -n id -u)" = 0

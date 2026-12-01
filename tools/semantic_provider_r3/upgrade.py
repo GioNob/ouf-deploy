@@ -85,6 +85,33 @@ def installed_runtime(root, code_root, payload):
     return runtime, cfg, raw
 
 
+def verify_lease_generation(head, owner_raw, coordinator):
+    """Verify the successor and selected boot generation as one binding."""
+    from tools.semantic_lease_kernel_migration import boot_dispatcher as boot
+    from tools.semantic_lease_kernel_migration import transition_g3 as transition
+
+    owner = C.document(owner_raw)
+    generation = transition.generation(owner)
+    signed_generation = A.lease_generation(head['authorization']['lease'])
+    if generation != 3 and signed_generation != 3 and 'bootPointer' not in coordinator:
+        return
+    transition.check_head(head, sha(owner_raw), owner)
+    code = 'R3_UPGRADE_LEASE_GENERATION_MISMATCH'
+    require(coordinator['ownerConfiguration']['sha256'] == sha(owner_raw)
+            and 'bootPointer' in coordinator, code)
+    _, receipt = boot.sealed_receipt(coordinator['bootPointer'])
+    require(receipt['generation'] == generation and receipt['configurationHash'] == sha(owner_raw), code)
+    if generation != 3:
+        return
+    profile = C.document(boot.private(receipt['bootProfile']['path'], receipt['bootProfile']['sha256']))
+    binding = {'path': profile['coordinatedConfiguration'], 'sha256': profile['coordinatedConfigurationHash']}
+    require(coordinator['ownerConfiguration'] == binding, code)
+    configured = C.document(boot.private(profile['bootConfiguration'], profile['bootConfigurationHash']))
+    require(configured['head'] == head['sha256']
+            and configured['expectedFootprint'] == head['authorization']['lease']['footprint']
+            and configured['projection'] == head['authorization']['lease']['projection'], code)
+
+
 def quota_pair(receipt, previous, selected, version):
     """Permit one southbound replacement and its immediate D-080 return."""
     plan = receipt['plan']
@@ -174,6 +201,7 @@ def observe(args, *, published=False, unit_switched=False, switched=False):
     coordinator = I.coordinator_state(settings, files, reader)
     old_sup = C.document(runtime.bound_bytes(old_cfg["leaseQuiesce"]["configuration"]))
     new_sup = C.document(composed["documents"][f"versions/{version}/supervisor/configuration.json"])
+    verify_lease_generation(head, files['coordinator'], new_sup['coordinator'])
     shared_state(version, old_sup, new_sup, files, previous)
     old_wrapper = I.wrapper_bytes(old_cfg["pythonPath"], old_root)
     proposed = I.wrapper_bytes(cfg["pythonPath"], new_root)
