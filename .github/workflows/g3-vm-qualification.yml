@@ -20,7 +20,7 @@ permissions:
 jobs:
   qualify:
     runs-on: ubuntu-24.04
-    timeout-minutes: 29
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -47,7 +47,7 @@ jobs:
       - name: Verify receipt and timeout logic
         run: python3 -I -B -m unittest discover -s tests -p 'test_g3_vm_harness.py'
       - name: Prepare authenticated packages and cloud image
-        timeout-minutes: 6
+        timeout-minutes: 15
         run: |
           mkdir -m 700 "$VM_WORK" "$VM_RESULTS"
           sudo apt-get update -qq

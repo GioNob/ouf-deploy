@@ -358,7 +358,7 @@ def direct_start_denials():
 
 
 def ordinary_readiness():
-    script = """+/busybox httpd -f -p 127.0.0.1:8080 -h /www &
+    script = """/busybox httpd -f -p 127.0.0.1:8080 -h /www &
 for attempt in 1 2 3; do
     /busybox wget -qO- http://127.0.0.1:8080/ && exit 0
     /busybox sleep 1
