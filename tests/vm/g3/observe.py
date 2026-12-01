@@ -11,6 +11,8 @@ FAMILIES = ("inet", "bridge")
 ROLES = ("adapter", "southbound")
 GUARD = "g3-vm-guard.service"
 SUPERVISOR = "g3-vm-supervisor.service"
+# systemd creates this directory for the supervisor instance of the current boot.
+STATUS = Path("/run/g3-vm-supervisor/state")
 BOOT_OK = "LEASE_KERNEL_BOOT=EMPTY START_AUTHORIZED=false LEASE_AUTHORIZED=false"
 
 
@@ -75,7 +77,7 @@ def snapshot():
     return {"bootId": boot, "journal": load(ROOT / "journal"), "nft": nft_state(),
             "docker": docker, "guard": unit(GUARD), "supervisor": unit(SUPERVISOR),
             "invocations": {"guard": invocations(GUARD), "docker": invocations("docker.service")},
-            "supervisorState": (ROOT / "supervisor-state").read_text(),
+            "supervisorState": STATUS.read_text(),
             "cohort": cohort() if docker["ActiveState"] == "active" else {},
             "authority": (ROOT / "head-current").read_text().strip(),
             "digests": {name: sha(path) for name, path in {

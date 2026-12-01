@@ -8,7 +8,7 @@ import sys
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from observe import (BOOT_OK, FAMILIES, GUARD, ROLES, ROOT, SUPERVISOR, TABLE, boot_id,
+from observe import (BOOT_OK, FAMILIES, GUARD, ROLES, ROOT, STATUS, SUPERVISOR, TABLE, boot_id,
                      cohort, command, load, snapshot, versions)
 
 sys.path.insert(0, str(ROOT / "source"))
@@ -20,7 +20,6 @@ from tools.semantic_provider_r3 import lease_kernel_g3 as runtime
 POINTER = ROOT / "pointer"
 JOURNAL = ROOT / "journal"
 AUTHORITY = ROOT / "head-current"
-STATUS = ROOT / "supervisor-state"
 ADDRESS = "198.51.100.10"
 IMAGE = "g3-vm-fixture:local"
 
@@ -172,7 +171,6 @@ def stage(cgroups):
     put(POINTER, {"schema": "ouf.semantic-coordinated-boot-pointer.v1",
                   "receiptFile": str(ROOT / "generation"), "receiptHash": put(ROOT / "generation", generation),
                   "observerFile": str(dispatcher), "observerHash": api.sha(dispatcher.read_bytes())})
-    api.write_once(STATUS, b"WAITING")
 
 
 def install_units():
@@ -188,7 +186,9 @@ def install_units():
                                         f"[Service]\nExecStartPre={guard}\n")
     (directory / SUPERVISOR).write_text(
         f"[Unit]\nDescription=G3 VM fixture supervisor\nRequires=docker.service\nAfter=docker.service\n"
-        f"[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/bin/true\n"
+        f"[Service]\nType=oneshot\nRemainAfterExit=yes\n"
+        f"RuntimeDirectory={STATUS.parent.name}\nRuntimeDirectoryMode=0700\n"
+        f"ExecStart=/usr/bin/python3 -I -B {ROOT}/scenario.py supervisor-start\n"
         f"ExecStop=/usr/bin/python3 -I -B {ROOT}/scenario.py shutdown\n"
         f"[Install]\nWantedBy=multi-user.target\n")
     command("systemctl", "daemon-reload")
@@ -213,14 +213,21 @@ def install_refresh_import():
     sys.modules["tools.materialize_southbound_kernel_v2"] = materializer()
 
 
-def observe_reconcile(state):
+def observe_reconcile(state, evidence):
+    # Mirror the reconcile contract for diagnostics only. The real gate compares independently.
+    expected = {"head": state.head, "owner": state.owner_hash, "generation": 3, "decision": "OPERATE",
+                "projection": g.PROJECTION, "footprint": state.footprint, "bootId": state.boot_id,
+                "cohortStopped": True, "epochsTerminal": True, "supervisor": "WAITING"}
+    live = {}
+    evidence.append({"expected": expected, "live": live})
     current = head()
-    j.cohort_empty(state.owner, api)
     lease = current["authorization"]["lease"]
-    return {"head": current["sha256"], "owner": lease["ownerConfigurationSha256"], "generation": 3,
-            "decision": current["decision"], "projection": lease["projection"], "footprint": lease["footprint"],
-            "bootId": boot_id(), "cohortStopped": True, "epochsTerminal": True,
-            "supervisor": api.private(STATUS).decode("ascii")}
+    live.update(head=current["sha256"], owner=lease["ownerConfigurationSha256"], generation=3,
+                decision=current["decision"], projection=lease["projection"], footprint=lease["footprint"],
+                bootId=boot_id(), supervisor=api.private(STATUS).decode("ascii"))
+    j.cohort_empty(state.owner, api)
+    live.update(cohortStopped=True, epochsTerminal=True)
+    return live
 
 
 def start(coordinator, owner):
@@ -401,50 +408,60 @@ def replacement(coordinator):
     return ok, {"before": before, "policyFootprint": footprint, "denial": denial, "batchCalls": batch.call_count}
 
 
-def post(case):
+def post(case, receipt):
+    checks = receipt["checks"]
+    details = receipt["details"]
+    evidence = details["reconcileObservations"] = []
+
+    def observe(state):
+        return observe_reconcile(state, evidence)
+
     boot = snapshot()
+    receipt["bootObservation"] = boot
     pre_receipt = load(Path("pre.json"))
     previous = pre_receipt["observation"]
     coordinator, owner = load_context()
     archive = ROOT / "receipts" / boot["bootId"]
     claim, guard = load(archive / "claim.json"), load(archive / "guard.json")
     prior = load(archive / "previous.json")
+    details.update(claim=claim, guard=guard, previousJournal=prior)
     archived = boot["digests"]["previous"]
     with runtime.locked(coordinator, api) as state:
         state.guard(state.read_pair())
     if case == "active-reboot":
         marker = load(ROOT / "shutdown.json")
+        details["shutdown"] = marker
         prior_ok = (stop_matches(marker, previous, archived)
                     and closed(prior, "QUIESCED", previous["bootId"]))
     else:
         prior_ok = (archived == previous["digests"]["journal"] and prior == previous["journal"]
                     and boot["digests"]["shutdown"] is None)
-    residue = (prior_ok and boot["bootId"] != previous["bootId"] and claim["mode"] == "rebuild"
-               and claim["previousSha256"] == archived and guard["instance"]["bootId"] == boot["bootId"]
-               and closed(boot["journal"], "BLOCKED", boot["bootId"]) and empty(boot)
-               and boot["digests"]["pointer"] == previous["digests"]["pointer"]
-               and boot["digests"]["generation"] == previous["digests"]["generation"])
+    checks["A3-VM-G3-RESIDUE"] = (
+        prior_ok and boot["bootId"] != previous["bootId"] and claim["mode"] == "rebuild"
+        and claim["previousSha256"] == archived and guard["instance"]["bootId"] == boot["bootId"]
+        and closed(boot["journal"], "BLOCKED", boot["bootId"]) and empty(boot)
+        and boot["digests"]["pointer"] == previous["digests"]["pointer"]
+        and boot["digests"]["generation"] == previous["digests"]["generation"])
     api.need(boot["docker"]["ActiveState"] == "active", "VM_DOCKER_NOT_ACTIVE")
     service = ordinary_readiness()
-    docker_ok = (service == "ready" and boot["docker"]["ActiveState"] == "active"
-                 and int(boot["docker"]["ExecMainStartTimestampMonotonic"]) > 0
-                 and boot["guard"]["Result"] == "success" and boot["guard"]["ActiveState"] == "active"
-                 and boot["invocations"] == {"guard": 1, "docker": 1})
-    gates = direct_start_denials()
-    gate_reason = denied(lambda: runtime.observe(owner, load(JOURNAL), coordinator, head()))
-    cohort_closed = (stopped(boot) and {r: row["id"] for r, row in boot["cohort"].items()} ==
-                     {r: row["id"] for r, row in previous["cohort"].items()}
-                     and accepted_denials(gates) and stopped(snapshot()) and gate_reason == "G3_JOURNAL_DENIED")
-    details = {"claim": claim, "guard": guard, "previousJournal": prior, "bootObservation": boot,
-               "directStart": gates, "governedGate": gate_reason, "ordinaryContainer": service}
-    if case == "active-reboot":
-        details["shutdown"] = marker
+    details["ordinaryContainer"] = service
+    checks["A3-VM-G3-DOCKER"] = (
+        service == "ready" and boot["docker"]["ActiveState"] == "active"
+        and int(boot["docker"]["ExecMainStartTimestampMonotonic"]) > 0
+        and boot["guard"]["Result"] == "success" and boot["guard"]["ActiveState"] == "active"
+        and boot["invocations"] == {"guard": 1, "docker": 1})
+    gates = details["directStart"] = direct_start_denials()
+    gate_reason = details["governedGate"] = denied(lambda: runtime.observe(owner, load(JOURNAL), coordinator, head()))
+    checks["A3-VM-G3-CLOSED"] = (
+        stopped(boot) and {r: row["id"] for r, row in boot["cohort"].items()} ==
+        {r: row["id"] for r, row in previous["cohort"].items()}
+        and accepted_denials(gates) and stopped(snapshot()) and gate_reason == "G3_JOURNAL_DENIED")
     if case == "revoked-head":
-        planned = g3_reconcile.plan(POINTER, observe_reconcile)
+        planned = g3_reconcile.plan(POINTER, observe)
         original = head()
         with api.directory_lock(ROOT / "issuer"), api.lock(ROOT / "common.lock"):
             successor = publish_head(original["authorization"]["lease"], "STOP", original["sha256"])
-        error = denied(lambda: g3_reconcile.apply(POINTER, planned["planSha256"], observe_reconcile))
+        error = denied(lambda: g3_reconcile.apply(POINTER, planned["planSha256"], observe))
         current = head()
         after = snapshot()
         case_ok = (successor != original["sha256"] and current["supersedes"] == original["sha256"]
@@ -461,8 +478,8 @@ def post(case):
                                     "--self-sha256", api.sha((ROOT / "dispatcher").read_bytes()))
             replay_ok = replay_output == BOOT_OK and before == snapshot()
             details["replayUnchanged"] = replay_ok
-        planned = g3_reconcile.plan(POINTER, observe_reconcile)
-        reconciled = g3_reconcile.apply(POINTER, planned["planSha256"], observe_reconcile)
+        planned = g3_reconcile.plan(POINTER, observe)
+        reconciled = g3_reconcile.apply(POINTER, planned["planSha256"], observe)
         quiescent = snapshot()
         install_refresh_import()
         started = start(coordinator, owner)
@@ -477,12 +494,8 @@ def post(case):
             denied_replacement, details["replacement"] = replacement(coordinator)
             case_ok = case_ok and denied_replacement
             after = snapshot()
-    return after, details, {
-        "A3-VM-G3-RESIDUE": residue,
-        "A3-VM-G3-DOCKER": docker_ok,
-        "A3-VM-G3-CLOSED": cohort_closed,
-        "A3-VM-G3-CASE": case_ok,
-    }
+    receipt["observation"] = after
+    checks["A3-VM-G3-CASE"] = case_ok
 
 
 def main():
@@ -493,18 +506,36 @@ def main():
         except ValueError as exc:
             sys.exit(str(exc))
         return
+    if phase == "supervisor-start":
+        api.write_once(STATUS, b"WAITING")
+        return
     if phase == "shutdown":
         if api.private(STATUS) == b"ACTIVE" and load(JOURNAL)["state"] == "LEASE_READY":
             stop(load_context()[0], "shutdown.json")
         return
     case = sys.argv[2]
-    action = {"pre": pre, "post": post}[phase]
-    observed, details, checks = action(case)
-    receipt = {"scenario": f"g3/{case}", "phase": phase, "bootId": observed["bootId"],
-               "versions": versions(), "observation": observed, "details": details, "checks": checks}
     if phase == "post":
-        receipt["bootObservation"] = details.pop("bootObservation")
-    print(json.dumps(receipt))
+        receipt = {"scenario": f"g3/{case}", "phase": phase, "details": {},
+                   "checks": dict.fromkeys(("A3-VM-G3-RESIDUE", "A3-VM-G3-DOCKER",
+                                            "A3-VM-G3-CLOSED", "A3-VM-G3-CASE"), False)}
+        try:
+            receipt["bootId"] = boot_id()
+            receipt["versions"] = versions()
+            post(case, receipt)
+        except Exception as exc:
+            receipt["error"] = {"type": type(exc).__name__, "message": str(exc)}
+            try:
+                receipt["observation"] = snapshot()
+            except Exception as read_error:
+                exc.add_note(f"Could not sample post state: {read_error}")
+            raise
+        finally:
+            print(json.dumps(receipt))
+        return
+    api.need(phase == "pre", "VM_UNKNOWN_PHASE")
+    observed, details, checks = pre(case)
+    print(json.dumps({"scenario": f"g3/{case}", "phase": phase, "bootId": observed["bootId"],
+                      "versions": versions(), "observation": observed, "details": details, "checks": checks}))
 
 
 if __name__ == "__main__":

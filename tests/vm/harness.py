@@ -146,11 +146,22 @@ def scenario_run(scenario, work, results):
                                              capture_output=True, timeout=90).stdout)
                 (results / "ssh-state.json").write_text(json.dumps(state, indent=2) + "\n")
 
-        def phase(name, expected_boot):
-            run(*ssh, f"cd scenario && sudo bash {name}.sh {case}", timeout=140)
+        def save_receipt(name):
             path = results / f"{name}.json"
             path.write_bytes(run(*ssh, f"cd scenario && sudo cat {name}.json",
                                  capture_output=True, timeout=15).stdout)
+            return path
+
+        def phase(name, expected_boot):
+            try:
+                run(*ssh, f"cd scenario && sudo bash {name}.sh {case}", timeout=140)
+            except subprocess.SubprocessError as exc:
+                try:
+                    save_receipt(name)
+                except (OSError, subprocess.SubprocessError) as read_error:
+                    exc.add_note(f"Could not retrieve {name}.json: {read_error}")
+                raise
+            path = save_receipt(name)
             record = receipt(path, name, scenario, spec)
             if record["bootId"] != expected_boot:
                 raise ValueError(f"{name}: guest receipt differs from SSH boot observation")
@@ -173,7 +184,14 @@ def scenario_run(scenario, work, results):
         observations["post"] = second
         boot_path.write_text(json.dumps(observations) + "\n")
         observe("boot")
-        phase("post", second)
+        try:
+            phase("post", second)
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            try:
+                observe("post")
+            except (OSError, ValueError, subprocess.SubprocessError) as read_error:
+                exc.add_note(f"Could not read post state over SSH: {read_error}")
+            raise
         observe("post")
 
 

@@ -1,17 +1,19 @@
 """Portable protocol tests for the hosted VM lab. No network or hypervisor."""
 import hashlib
 import json
-from contextlib import redirect_stdout
+from contextlib import nullcontext, redirect_stdout
 from io import StringIO
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 VM = Path(__file__).resolve().parent / "vm"
 sys.path.insert(0, str(VM))
-from harness import stage_suite, wait_boot
+from harness import scenario_run, stage_suite, wait_boot
 from receipts import contract, evaluate, receipt, report
 
 FIRST = "2989822c-c8a2-4dff-889d-985eeff83c2e"
@@ -126,6 +128,77 @@ class BootWaitTests(unittest.TestCase):
 
 
 class G3ScenarioTests(unittest.TestCase):
+    def test_failed_post_preserves_guest_receipt_and_ssh_observation(self):
+        scenario = "g3/lease-ready-reset"
+        _, spec = contract(scenario)
+        pre = {"phase": "pre", "scenario": scenario, "bootId": FIRST,
+               "versions": dict.fromkeys(("kernel", "systemd", "docker", "nft", "python"), "1.0"),
+               "checks": dict.fromkeys(spec["pre"], True), "observation": {"bootId": FIRST}}
+        post = {"error": {"message": "G3_RECONCILE_OBSERVATION"}}
+        snapshots = [{"bootId": FIRST}, {"bootId": SECOND}, {"bootId": SECOND, "supervisorState": "ACTIVE"}]
+        probes = iter(snapshots)
+        failure = subprocess.CalledProcessError(1, "post.sh")
+
+        def ssh(*args, **kwargs):
+            command = args[-1]
+            if "sudo bash post.sh" in command:
+                raise failure
+            data = None
+            if "sudo cat pre.json" in command:
+                data = pre
+            elif "sudo cat post.json" in command:
+                data = post
+            elif "sudo bash probe.sh" in command:
+                data = next(probes)
+            return SimpleNamespace(stdout=json.dumps(data).encode())
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            with (patch("harness.guest", return_value=nullcontext((Mock(), 5))),
+                  patch("harness.wait_boot", side_effect=[FIRST, SECOND]),
+                  patch("harness.hard_reset"), patch("harness.run", side_effect=ssh)):
+                with self.assertRaises(subprocess.CalledProcessError) as raised:
+                    scenario_run(scenario, root, root)
+            self.assertIs(raised.exception, failure)
+            self.assertEqual(json.loads((root / "post.json").read_bytes()), post)
+            self.assertEqual(json.loads((root / "ssh-state.json").read_bytes()),
+                             dict(zip(("pre", "boot", "post"), snapshots, strict=True)))
+
+    def test_reconcile_mismatch_is_written_to_failed_post_receipt(self):
+        with patch.object(sys, "path", [str(VM / "g3"), str(VM.parents[1]), *sys.path]):
+            import scenario as vm_scenario
+
+        state = SimpleNamespace(api=vm_scenario.api, journal={"bootId": SECOND}, boot_id=SECOND,
+                                owner={"renewalMarginSeconds": 7, "tickSeconds": 5},
+                                head="head", owner_hash="owner", footprint="footprint")
+        current = {"sha256": state.head, "decision": "OPERATE", "authorization": {"lease": {
+            "ownerConfigurationSha256": state.owner_hash, "projection": vm_scenario.g.PROJECTION,
+            "footprint": state.footprint}}}
+        after = {"bootId": SECOND, "supervisorState": "ACTIVE"}
+
+        def reconcile_after_reset(case, record):
+            evidence = record["details"]["reconcileObservations"] = []
+            vm_scenario.g3_reconcile._inspect(state, lambda state: vm_scenario.observe_reconcile(state, evidence))
+
+        output = StringIO()
+        with (patch.object(sys, "argv", ["scenario.py", "post", "lease-ready-reset"]),
+              patch.object(vm_scenario, "boot_id", return_value=SECOND),
+              patch.object(vm_scenario, "versions", return_value={}),
+              patch.object(vm_scenario, "post", side_effect=reconcile_after_reset),
+              patch.object(vm_scenario, "snapshot", return_value=after),
+              patch.object(vm_scenario, "head", return_value=current),
+              patch.object(vm_scenario.api, "private", return_value=b"ACTIVE"),
+              patch.object(vm_scenario.j, "cohort_empty"), redirect_stdout(output)):
+            with self.assertRaisesRegex(ValueError, "^G3_RECONCILE_OBSERVATION$"):
+                vm_scenario.main()
+        post = json.loads(output.getvalue())
+        self.assertEqual(post["error"]["message"], "G3_RECONCILE_OBSERVATION")
+        self.assertFalse(post["checks"]["A3-VM-G3-CASE"])
+        self.assertEqual(post["observation"], after)
+        comparison, = post["details"]["reconcileObservations"]
+        self.assertEqual(comparison["expected"]["supervisor"], "WAITING")
+        self.assertEqual(comparison["live"], dict(comparison["expected"], supervisor="ACTIVE"))
+
     def test_matrix_has_every_ready_case_only(self):
         workflow = VM.parents[1] / ".github/workflows/g3-vm-qualification.yml"
         matrix = [line.strip().removeprefix("- ") for line in workflow.read_text().splitlines()
