@@ -80,9 +80,7 @@ Impostare `commit` allo SHA completo del `main` di `ouf-deploy` dopo il merge.
 Aggiornare `modules.<modulo>` con gli stessi pin, l'immagine in esercizio, il
 comando, le reti e gli alias funzionali, la readiness, l'inbox e il journal
 dell'installazione. Per una migrazione fissare il database, lo stato iniziale
-e le modifiche previste secondo il profilo del modulo. Impostare
-`migration.rollbackCompatible` a `true` dopo aver verificato la compatibilità
-del predecessore con gli effetti di avvio e con lo schema risultante.
+e le modifiche previste secondo il profilo del modulo.
 [Contratto dei profili](OUF_MODULE_RELEASE.md)
 
 Onboarding legge l'esempio versionato per il trasporto. Per gli altri moduli
@@ -95,6 +93,27 @@ aggiornare anche il JSON di trasporto leggibile dal runner, con i soli blocchi
 
 Verificare che `MODULE_RELEASE_INBOX` corrisponda all'`inbox` del modulo.
 Per MCP, riportare nel profilo privato lo stesso `ci.transportSha256` dei pin.
+
+#### Qualifica D-080 prima di abilitare il ritorno
+
+1. Preparare un PostgreSQL popolato con dati rappresentativi e la storia di
+   partenza del rilascio, in un ambiente di qualifica. Usare l'immagine esatta
+   del predecessore e quella del candidato, con la configurazione reale di
+   esercizio dei due, inclusi gli argomenti di avvio e i binding effettivi.
+2. Avviare il candidato, applicare le migrazioni previste e verificare una
+   scrittura tramite il normale percorso applicativo. Registrare storia e
+   schema risultanti.
+3. Riavviare il predecessore sullo stesso PostgreSQL, con lo schema risultante
+   e i dati scritti dal candidato. Verificare che superi le letture di quei dati,
+   le nuove scritture e i retry con l'esito applicativo atteso.
+4. Custodire la prova documentata con i due image ID, i riferimenti alla
+   configurazione effettiva, la storia e lo schema prima e dopo, e gli esiti
+   delle operazioni. Con il profilo di qualifica, ripetere il rilascio da una
+   copia della stessa baseline fino a `READY` ed eseguire anche il ritorno
+   governato del passo 1.5 sullo schema risultante, con le approvazioni e la
+   ricevuta `ROLLED_BACK`.
+   Nel profilo destinato al rilascio impostare `migration.rollbackCompatible`
+   a `true` solo dopo il completamento di entrambe le prove.
 
 #### Copia, verifica SHA-256 e reinstallazione
 
@@ -187,7 +206,7 @@ vuoto `return_plan` dove previsto.
 | --- | --- | --- |
 | `udp` | `udp-module-release.yml` | `return_plan` facoltativo |
 | `ingestion` | `ingestion-module-release.yml` | `return_plan` facoltativo |
-| `onboarding` | `onboarding-module-release.yml` | Nessuno |
+| `onboarding` | `onboarding-module-release.yml` | `return_plan` facoltativo |
 | `mcp` | `mcp-module-release.yml` | `return_plan` facoltativo |
 
 ```bash
@@ -221,13 +240,25 @@ sudo docker inspect --type container --format '{{.Id}} {{.Image}} {{.State.Runni
 
 ### 1.5 Tornare al predecessore
 
-Per UDP, Ingestion o MCP usare lo stesso workflow dedicato in un nuovo run,
-passando il digest del **plan originale** in `return_plan`. Per MCP scegliere
-il plan del rilascio arrivato a `READY`. Prima del ritorno verificare che
-baseline, stato del database e predecessore soddisfino il contratto del modulo.
+Per un rilascio arrivato a `READY` usare lo stesso workflow dedicato in un
+nuovo run, passando il digest del **plan originale** in `return_plan`.
+Prima del ritorno verificare stato del database, predecessore e qualifica D-080.
+
+- **MCP.** Per un rilascio con migrazioni, qualificare prima del rilascio questo
+  dispatch sullo schema post-migrazione. Verificare la coda esatta per versione
+  e checksum, la storia preesistente, `targetSchemaSha256` e il ripristino del
+  predecessore con HTTP 204. L'esecutore verifica lo stato risultante prima di
+  fermare il candidato e alla readiness del predecessore. Se il database
+  diverge, il ritorno si ferma con `HELD / DATABASE_CHANGED`. Con `mode: none`
+  il riferimento resta la fotografia iniziale.
+- **Onboarding.** Prima del rilascio compilare il binding `migration.flyway`
+  del profilo privato con `postgresCid`, `socket`, `database`, `schema`,
+  `urlEnv` e `userEnv` corrispondenti al datasource effettivo. Qualificare il
+  dispatch da `READY` con la storia Flyway risultante e verificare HTTP 200
+  con `status: UP` sul predecessore. [Workflow Onboarding](../.github/workflows/onboarding-module-release.yml)
 
 ```bash
-modulo='<udp-ingestion-o-mcp>'
+modulo='<udp-ingestion-onboarding-o-mcp>'
 plan_originale='<sha256-plan-modulo>'
 gh workflow run "${modulo}-module-release.yml" -R "$deploy" --ref main \
   -f return_plan="$plan_originale"
@@ -237,13 +268,6 @@ Approvare il job `rollback`. Attendere `ROLLED_BACK` e verificare CID e image
 ID del predecessore, readiness, compatibilità con lo schema effettivo e sonda
 applicativa. Il ritorno riguarda la generazione in esercizio. Trattare eventuali
 interventi sui dati con la procedura del database.
-
-Per Onboarding il workflow disponibile espone il rilascio senza input e prevede
-la compensazione in caso di errore. Verificare `ROLLED_BACK`, `restoredCid` e
-`predecessorReadiness` nella ricevuta quando la compensazione riesce. Per un
-ritorno volontario da `READY`, acquisire prima del rilascio il percorso
-governato e qualificato dal responsabile del modulo, valido per lo schema
-effettivo. [Workflow Onboarding](../.github/workflows/onboarding-module-release.yml)
 
 ## 2. Rilasciare un bundle Gateway
 

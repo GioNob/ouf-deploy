@@ -117,11 +117,23 @@ class Approval(unittest.TestCase):
                 self.review(self.client(wf, "apply", stage, MODULE=module), "migrate",
                             "Elenco delle migrazioni non esposto")
                 self.assertEqual(self.client(wf, "apply", dict(status="READY", digest=STAMP), MODULE=module)[0], [])
-                if module != "onboarding":
-                    self.review(self.client(wf, "intent", MODULE=module, RETURN_PLAN=STAMP), "rollback", "Modulo "+module)
-                    self.assertEqual(self.client(wf, "intent", MODULE=module, RETURN_PLAN="")[0], [])
-                    rolled = dict(status="ROLLED_BACK", digest=STAMP)
-                    self.assertEqual(self.client(wf, "rollback", rolled, MODULE=module)[0], [])
+                self.review(self.client(wf, "intent", MODULE=module, RETURN_PLAN=STAMP), "rollback", "Modulo "+module)
+                self.assertEqual(self.client(wf, "intent", MODULE=module, RETURN_PLAN="")[0], [])
+                rolled = dict(status="ROLLED_BACK", digest=STAMP)
+                self.assertEqual(self.client(wf, "rollback", rolled, MODULE=module)[0], [])
+
+    def test_onboarding_dispatch_separates_release_and_reviewed_return(self):
+        wf = "onboarding-module-release"
+        spec = yaml.safe_load((ROOT / ".github/workflows" / (wf + ".yml")).read_text(encoding="utf-8"))
+        self.assertFalse(spec[True]["workflow_dispatch"]["inputs"]["return_plan"]["required"])
+        jobs = spec["jobs"]
+        self.assertEqual(jobs["plan"]["if"], "inputs.return_plan == ''")
+        rollback = jobs["rollback"]
+        self.assertEqual(rollback["if"], "inputs.return_plan != ''")
+        self.assertEqual(rollback["environment"], "ouf-vps-privileged")
+        self.assertEqual(rollback["env"], {"PHASE": "rollback", "DIGEST": "${{ needs.intent.outputs.digest }}"})
+        with self.assertRaisesRegex(SystemExit, "INVALID_RETURN_PLAN"):
+            self.client(wf, "intent", MODULE="onboarding", RETURN_PLAN="wrong")
 
     def test_module_image_ids_in_approval_and_summary(self):
         images = dict(candidateImageId="sha256:" + "1" * 64, predecessorImageId="sha256:" + "2" * 64)

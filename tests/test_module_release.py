@@ -367,6 +367,48 @@ class ReleaseTest(unittest.TestCase):
             call(2)
         self.assertEqual(self.rt.events.count("signal:2"), 1)
 
+    def test_onboarding_ready_return_requires_review_and_preserves_flyway_history(self):
+        import mandate
+        from module_release import flyway
+
+        self.p["migration"]["flyway"] = dict(postgresCid="3" * 64, socket="/tmp", database="onboarding",
+                                             schema="ouf_onboarding", urlEnv="APP_URL", userEnv="APP_USER")
+        rows = [dict(version=str(n), script=f"V{n}__fixture.sql", type="SQL", checksum=n, success=True)
+                for n in (48, 49)]
+        history = {"peer": "3" * 64, "db": "42", "history": rows[:1]}
+        self.enterContext(patch.object(flyway, "inventory", return_value=rows))
+        self.enterContext(patch.object(flyway, "observe", return_value=history))
+        call, req = self.governed_dispatch()
+        stamp = call(0)["digest"]
+        req.update(phase="apply", digest=stamp)
+        stage = call(1)
+        self.assertEqual(stage["status"], "GATED")
+        req.update(run="2", phase="rollback")
+        with self.assertRaisesRegex(mandate.Held, "OPERATION_IN_PROGRESS_OR_INTERRUPTED"):
+            call(1)
+        self.assertNotIn("stop:2", self.rt.events)
+
+        signal = self.rt.signal
+
+        def launch(cid):
+            signal(cid)
+            history["history"].append(rows[1])
+
+        req.update(run="1", phase="migrate", digest=stage["digest"])
+        with patch.object(self.rt, "signal", side_effect=launch):
+            self.assertEqual(call(2)["status"], "READY")
+        req.update(run="3", phase="rollback", digest=stamp)
+        with self.assertRaisesRegex(mandate.Held, "EXACT_HUMAN_REVIEW_REQUIRED"):
+            call(0)
+        self.assertNotIn("stop:2", self.rt.events)
+        self.assertEqual(call(1), {"status": "ROLLED_BACK", "digest": stamp})
+        restored = self.rt.inspect(self.p["container"])
+        self.assertEqual((restored["Id"], restored["Image"]), (OLD, self.p["oldImage"]))
+        receipt = json.loads((self.root / stamp / "return-receipt.json").read_bytes())
+        self.assertEqual((receipt["restoredCid"], receipt["predecessorReadiness"], receipt["predecessorReadyHttp"]),
+                         (OLD, "UP", 200))
+        self.assertEqual(history["history"], rows)
+
     def test_successive_releases_require_last_signed_completed_candidate(self):
         import mandate
         import module_receipt
@@ -620,6 +662,18 @@ class ReleaseTest(unittest.TestCase):
         self.assertEqual(plan(self.p, self.rt)["rollback"], "BLOCKED")
         self.assertEqual(apply(self.p, approved, self.rt)["rollback"], "BLOCKED")
         self.assertEqual(self.rt.events, ["probe:1"])
+
+    def test_procedure_requires_documented_d080_before_enabling_rollback(self):
+        procedure = (ROOT / "docs/PROCEDURE_RILASCIO.md").read_text(encoding="utf-8")
+        qualification = procedure.split("#### Qualifica D-080", 1)[1].split("\n#### ", 1)[0]
+        qualification = " ".join(qualification.split())
+        requirements = ["PostgreSQL popolato", "l'immagine esatta del predecessore", "configurazione reale",
+                        "Avviare il candidato", "applicare le migrazioni", "una scrittura",
+                        "Riavviare il predecessore sullo stesso PostgreSQL", "letture", "nuove scritture", "retry",
+                        "prova documentata", "eseguire anche il ritorno governato", "`ROLLED_BACK`",
+                        "`migration.rollbackCompatible` a `true` solo dopo"]
+        positions = [qualification.index(requirement) for requirement in requirements]
+        self.assertEqual(positions, sorted(positions))
 
     def test_interrupted_or_consumed_attempt_held(self):
         approved = self.planned()
