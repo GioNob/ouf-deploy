@@ -15,6 +15,8 @@ from . import quota_migration as M, quota_release as Q, quota_window as W, route
 
 
 RUNTIME = 'ouf-semantic-admitted-v2'
+DOCKER_CONFIG = 'd107-create-docker-config'
+RESERVED_OUTPUT = ('a2', 'b1', 'data', 'releases', 'state', DOCKER_CONFIG)
 NAME = re.compile(r'[a-zA-Z0-9][a-zA-Z0-9_.-]+')
 ADDRESS_CONFLICT = re.compile(
     r'address(?: [0-9a-f:.]+)? (?:is )?already (?:in use|allocated|assigned)'
@@ -37,13 +39,13 @@ class CandidateHeld(R.Held):
 
 
 class Docker:
-    """Use the pinned CLI for inspect/rm and the local Engine create API for the full request."""
+    """Use the pinned CLI for inventory/inspect/rm and Engine for the full create request."""
 
     def __init__(self, pins):
         self.pins = pins
         self.path = C.absolute(pins.docker_socket.removeprefix('unix://'))
         self.socket = 'unix://' + str(self.path)
-        self.config = Q.ROOT / 'd107-create-docker-config'
+        self.config = Q.ROOT / DOCKER_CONFIG
 
     def check(self):
         C.executable(self.pins.docker, self.pins.docker_sha256)
@@ -59,6 +61,13 @@ class Docker:
         R.require(len(result.stdout) <= 2097152 and len(result.stderr) <= 2097152,
                   'D107_CREATE_DOCKER_RESPONSE_TOO_LARGE')
         return result
+
+    def ids(self):
+        result = self.command('ls', '--all', '--no-trunc', '--format', '{{.ID}}')
+        rows = result.stdout.decode('ascii').splitlines()
+        R.require(result.returncode == 0 and all(C.CID.fullmatch(cid) for cid in rows)
+                  and len(rows) == len(set(rows)), 'D107_CREATE_INVENTORY_UNPROVEN')
+        return rows
 
     def inspect(self, reference, *, absent=False):
         result = self.command('inspect', reference)
@@ -81,18 +90,18 @@ class Docker:
                          R.canonical(request), {'Content-Type': 'application/json'})
             with conn.getresponse() as response:
                 status, raw = response.status, response.read(65537)
+                R.require(response.length in (None, 0), 'D107_CREATE_OUTCOME_UNPROVEN')
         finally:
             conn.close()
         R.require(len(raw) <= 65536, 'D107_CREATE_OUTCOME_UNPROVEN')
-        try:
-            result = R.decode(raw)
-        except R.Held:
-            raise R.Held('D107_CREATE_OUTCOME_UNPROVEN') from None
+        result = R.decode(raw)
+        R.require(type(result) is dict, 'D107_CREATE_OUTCOME_UNPROVEN')
         if status != 201:
             message = result.get('message', '')
-            R.require(not ADDRESS_CONFLICT.search(message), 'D107_CREATE_ADDRESS_CONFLICT')
-            raise R.Held('D107_CREATE_DOCKER_REJECTED')
-        return result['Id']
+            R.require(type(message) is not str or not ADDRESS_CONFLICT.search(message),
+                      'D107_CREATE_ADDRESS_CONFLICT')
+            raise R.Held('D107_CREATE_OUTCOME_UNPROVEN')
+        return result.get('Id')
 
     def remove(self, cid):
         R.require(C.CID.fullmatch(cid), 'D107_CREATE_CID_UNPROVEN')
@@ -191,6 +200,23 @@ def create_request(frame, previous, migration, profile, pins):
     return config | {'HostConfig': host, 'NetworkingConfig': {'EndpointsConfig': endpoints_for(profile, frame)}}
 
 
+def check_inventory(docker, pins, migration):
+    claim_in_use = False
+    # The staged route source identifies this claim even across names and transactions.
+    route_source = migration['candidateRoutes']['path']
+    for cid in docker.ids():
+        frame = docker.inspect(cid)
+        R.require(frame['Id'] == cid, 'D107_CREATE_INVENTORY_UNPROVEN')
+        labels = (frame.get('Config') or {}).get('Labels') or {}
+        if B.OWNER_LABEL in labels:
+            transaction = labels[B.OWNER_LABEL]
+            R.require(transaction.lower() != pins.transaction.lower(), 'D107_CREATE_TRANSACTION_EXISTS')
+            if any(mount['Source'] == route_source and mount['Destination'] == P.TARGET
+                   for mount in (frame.get('Mounts') or ())):
+                claim_in_use = True
+    R.require(not claim_in_use, 'D107_CREATE_CLAIM_IN_USE')
+
+
 def plan_for(pins, docker, migration, cids):
     W.check(pins)
     R.require(migration['window'] == P.binding(pins.window, pins.window_sha256), 'QUOTA_WINDOW_STAGING_DRIFT')
@@ -212,6 +238,7 @@ def plan_for(pins, docker, migration, cids):
     old, = (row for row in successors['containers'] if row['containerId'] == prior['containerId'])
     R.require('/' + pins.name != old['name'] and docker.inspect(pins.name, absent=True) is None,
               'D107_CREATE_NAME_EXISTS')
+    check_inventory(docker, pins, migration)
     frame = docker.inspect(prior['containerId'])
     R.require(frame['Image'] == old['image'] == prior['imageId'], 'D107_CREATE_IMAGE_DRIFT')
     profile = B.bound(accepted['profile'])['roles']['southbound']
@@ -274,10 +301,57 @@ def verify_created(frame, request, prior, previous, template, migration, pins, c
     return context
 
 
+def matches_attempt(frame, pins):
+    return (frame['Name'] == '/' + pins.name
+            and (frame['Config']['Labels'] or {}).get(B.OWNER_LABEL) == pins.transaction)
+
+
+def create_candidate(docker, pins, request, excluded):
+    reason = 'D107_CREATE_OUTCOME_UNPROVEN'
+    try:
+        cid = docker.create(pins.name, request)
+        if type(cid) is str and C.CID.fullmatch(cid) and cid not in excluded:
+            return cid
+        reason = 'D107_CREATE_CID_UNPROVEN'
+    except (*ERRORS, KeyboardInterrupt) as error:
+        if isinstance(error, R.Held) and error.args == ('D107_CREATE_ADDRESS_CONFLICT',):
+            reason = error.args[0]
+    try:
+        frame = docker.inspect(pins.name, absent=True)
+        if frame is not None:
+            cid = frame['Id']
+            R.require(matches_attempt(frame, pins) and C.CID.fullmatch(cid) and cid not in excluded,
+                      'D107_CREATE_OUTCOME_UNPROVEN')
+            return cid
+    except (*ERRORS, KeyboardInterrupt):
+        raise R.Held('D107_CREATE_OUTCOME_UNPROVEN') from None
+    raise R.Held(reason)
+
+
+def compensate(docker, pins, cid, image):
+    try:
+        frame = docker.inspect(cid)
+        C.stopped(frame)
+        state = frame['State']
+        R.require(frame['Id'] == cid and matches_attempt(frame, pins) and frame['Image'] == image
+                  and state['Status'] == 'created' and type(frame['RestartCount']) is int
+                  and frame['RestartCount'] == 0
+                  and re.fullmatch(r'0001-01-01T00:00:00(?:[.]0+)?Z', state['StartedAt']),
+                  'D107_CREATE_CLEANUP_IDENTITY_UNPROVEN')
+    except (*ERRORS, KeyboardInterrupt) as error:
+        raise CandidateHeld('D107_CREATE_CLEANUP_IDENTITY_UNPROVEN', cid) from error
+    try:
+        docker.remove(cid)
+    except (*ERRORS, KeyboardInterrupt) as error:
+        raise CandidateHeld('D107_CREATE_CLEANUP_FAILED', cid) from error
+
+
 def execute(pins, *, docker=None):
     B.A.transaction(pins.transaction, 'D107_CREATE_TRANSACTION_INVALID')
     R.require(NAME.fullmatch(pins.name) and not C.CID.fullmatch(pins.name.lower()), 'D107_CREATE_NAME_INVALID')
     folder = pins.output_directory
+    R.require(folder != Q.ROOT and not {folder, *folder.parents}.intersection(
+        Q.ROOT / name for name in RESERVED_OUTPUT), 'D107_CREATE_OUTPUT_RESERVED')
     C.directory(folder.parent)
     W.check(pins)
     docker = Docker(pins) if docker is None else docker
@@ -293,26 +367,23 @@ def execute(pins, *, docker=None):
             return {'status': 'D107_CREATE_PLANNED', 'planSha256': digest, 'plan': summary}
         R.require(digest == pins.plan_sha256, 'D107_CREATE_PLAN_DRIFT')
         W.check(pins)
+        folder.mkdir(mode=0o700)
+        C.directory(folder, private=True)
+        C.sync_dir(folder.parent)
+        C.write_document(folder / 'attempt.json', {
+            'name': pins.name, 'transaction': pins.transaction, 'planSha256': digest})
+        W.check(pins)
+        cid = create_candidate(docker, pins, request, (*cids.values(), peer_cid))
         try:
-            cid = docker.create(pins.name, request)
-        except R.Held:
-            raise
-        except (*ERRORS, KeyboardInterrupt):
-            raise R.Held('D107_CREATE_OUTCOME_UNPROVEN') from None
-        R.require(type(cid) is str and C.CID.fullmatch(cid) and cid not in (*cids.values(), peer_cid),
-                  'D107_CREATE_CID_UNPROVEN')
+            C.write_document(folder / 'cid.json', {'newCid': cid, 'planSha256': digest})
+        except (*ERRORS, KeyboardInterrupt) as error:
+            raise CandidateHeld('D107_CREATE_PUBLICATION_FAILED', cid) from error
         try:
             context = verify_created(docker.inspect(cid), request, prior, previous, template, migration, pins, cid)
         except (*ERRORS, KeyboardInterrupt) as error:
-            try:
-                docker.remove(cid)
-            except ERRORS as cleanup:
-                raise CandidateHeld('D107_CREATE_CLEANUP_FAILED', cid) from cleanup
+            compensate(docker, pins, cid, prior['imageId'])
             raise R.Held('D107_CREATE_READBACK_FAILED') from error
         try:
-            folder.mkdir(mode=0o700)
-            C.directory(folder, private=True)
-            C.sync_dir(folder.parent)
             bindings = {}
             for name, document in (('template', template), ('context', context)):
                 raw = R.canonical(document) + b'\n'

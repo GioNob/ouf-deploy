@@ -204,6 +204,46 @@ class D107Create(unittest.TestCase):
         self.create.assert_not_called()
         self.assert_no_changes()
 
+    def test_reject_transaction_on_an_unrelated_container(self):
+        self.ready_to_apply()
+        frame = deepcopy(self.before[self.cids['southbound']])
+        frame.update(Id='7' * 64, Name='/unrelated')
+        frame['Config']['Labels'][B.OWNER_LABEL] = self.pins.transaction.upper()
+        self.docker.frames[frame['Id']] = frame
+        for plan in (True, False):
+            self.pins.plan = plan
+            with self.assertRaisesRegex(R.Held, 'D107_CREATE_TRANSACTION_EXISTS'):
+                self.execute()
+        self.create.assert_not_called()
+        self.assertFalse(self.pins.output_directory.exists())
+
+    def test_reject_second_apply_on_the_same_claim(self):
+        first = self.pins
+        second = SimpleNamespace(**(vars(first) | {'name': 'other', 'output_directory': self.root / 'other'}))
+        third = SimpleNamespace(**(vars(second) | {'transaction': 'e' * 32}))
+        for pins in (first, second, third):
+            self.pins = pins
+            self.ready_to_apply()
+        self.pins = first
+        self.execute()
+        for pins, reason in ((second, 'D107_CREATE_TRANSACTION_EXISTS'), (third, 'D107_CREATE_CLAIM_IN_USE')):
+            self.pins = pins
+            with self.assertRaisesRegex(R.Held, reason):
+                self.execute()
+            self.assertFalse(pins.output_directory.exists())
+        self.create.assert_called_once()
+        self.remove.assert_not_called()
+
+    def test_reject_reserved_output_paths_at_plan(self):
+        for name in ('a2', 'b1', 'data', 'releases', 'state', 'd107-create-docker-config'):
+            reserved = CLAIM / name
+            for path in (reserved, reserved / 'nested' / 'output'):
+                with self.subTest(path=path):
+                    self.pins.output_directory = path
+                    with self.assertRaisesRegex(R.Held, 'D107_CREATE_OUTPUT_RESERVED'):
+                        self.execute()
+        self.create.assert_not_called()
+
     def test_reject_closed_window_at_apply(self):
         self.ready_to_apply()
         self.clock.return_value = 200
@@ -241,46 +281,148 @@ class D107Create(unittest.TestCase):
         self.create.assert_called_once()
         self.remove.assert_called_once_with('9' * 64)
         self.assertEqual(self.docker.frames, self.before)
-        self.assertFalse(self.pins.output_directory.exists())
+        self.assertEqual(self.journal('cid.json')['newCid'], '9' * 64)
+        self.assertFalse((self.pins.output_directory / 'result.json').exists())
+
+    def test_compensation_requires_matching_identity_and_never_started_state(self):
+        mutations = (
+            ('id', lambda frame: frame.update(Id='7' * 64)),
+            ('name', lambda frame: frame.update(Name='/unrelated')),
+            ('label', lambda frame: frame['Config']['Labels'].update({B.OWNER_LABEL: 'a' * 32})),
+            ('image', lambda frame: frame.update(Image='sha256:' + '0' * 64)),
+            ('state', lambda frame: frame['State'].update(Status='exited')),
+            ('started', lambda frame: frame['State'].update(StartedAt='2026-11-15T00:00:00Z')),
+        )
+        for name, mutate in mutations:
+            with self.subTest(field=name):
+                self.pins.plan = True
+                self.pins.output_directory = self.root / name
+                self.ready_to_apply()
+
+                def create_drift(name, request):
+                    cid = self.fake_create(name, request)
+                    frame = self.docker.frames[cid]
+                    frame['Mounts'][-1]['RW'] = False
+                    mutate(frame)
+                    return cid
+
+                self.create.side_effect = create_drift
+                with self.assertRaisesRegex(D.CandidateHeld, 'D107_CREATE_CLEANUP_IDENTITY_UNPROVEN') as held:
+                    self.execute()
+                self.assertEqual(held.exception.cid, '9' * 64)
+                self.assertEqual(self.journal('cid.json')['newCid'], held.exception.cid)
+                self.remove.assert_not_called()
+                self.docker.frames = deepcopy(self.before)
+                self.docker.created.clear()
 
     def test_create_response_cannot_authorize_removing_a_retained_cid(self):
-        self.ready_to_apply()
         for cid in (*self.cids.values(), PEER):
             with self.subTest(cid=cid):
+                self.pins.plan = True
+                self.pins.output_directory = self.root / cid[:12]
+                self.ready_to_apply()
                 self.create.return_value = cid
                 with self.assertRaisesRegex(R.Held, 'D107_CREATE_CID_UNPROVEN'):
                     self.execute()
-                self.assert_no_changes()
+                self.assertEqual(self.docker.frames, self.before)
+                self.remove.assert_not_called()
+                self.assertFalse((self.pins.output_directory / 'cid.json').exists())
 
-    def test_address_conflict_is_a_single_rejected_create_without_cleanup(self):
-        self.ready_to_apply()
+    def connect(self):
         transport = D.Docker.__new__(D.Docker)
         transport.path = '/fixture/docker.sock'
         transport.check = Mock()
         self.create.side_effect = transport.create
-        with patch.object(D, 'UnixHTTP') as connection:
-            response = connection.return_value.getresponse.return_value.__enter__.return_value
-            response.status = 409
-            response.read.return_value = b'{"message":"Address already in use"}'
-            with self.assertRaisesRegex(R.Held, 'D107_CREATE_ADDRESS_CONFLICT'):
+        connection = self.enterContext(patch.object(D, 'UnixHTTP')).return_value
+        response = connection.getresponse.return_value.__enter__.return_value
+        response.length = 0
+        return connection, response
+
+    def journal(self, name):
+        return R.decode((self.pins.output_directory / name).read_bytes())
+
+    def recover_uncertain_post(self, *, status, raw=None, error=None, remaining=0):
+        plan = self.ready_to_apply()
+        connection, response = self.connect()
+
+        def accepted(_method, _path, _body, _headers):
+            self.assertEqual(self.journal('attempt.json'), {'name': self.pins.name,
+                             'transaction': self.pins.transaction, 'planSha256': plan['planSha256']})
+            self.fake_create(self.pins.name, self.create.call_args.args[1])
+
+        connection.request.side_effect = accepted
+        response.status, response.length = status, remaining
+        response.read.return_value = raw
+        response.read.side_effect = error
+        result = self.execute()
+        self.assertEqual(result['status'], 'D107_SOUTHBOUND_CREATED')
+        self.assertEqual(self.journal('cid.json')['newCid'], result['newCid'])
+        self.assertEqual(self.journal('result.json'), result)
+        connection.request.assert_called_once()
+        self.remove.assert_not_called()
+
+    def test_recovers_create_after_timeout(self):
+        self.recover_uncertain_post(status=201, error=TimeoutError())
+
+    def test_recovers_create_after_truncated_response(self):
+        self.recover_uncertain_post(status=201, raw=b'{"Id":"999', remaining=65)
+
+    def test_recovers_create_after_unexpected_status(self):
+        self.recover_uncertain_post(status=500, raw=b'{"message":"unavailable"}')
+
+    def test_journal_failure_prevents_post(self):
+        self.ready_to_apply()
+        with patch.object(C, 'write_document', side_effect=OSError):
+            with self.assertRaises(OSError):
                 self.execute()
+        self.create.assert_not_called()
+        self.assertEqual(self.docker.frames, self.before)
+
+    def test_unreconciled_create_is_held_with_attempt_preserved(self):
+        self.ready_to_apply()
+        connection, _ = self.connect()
+        connection.getresponse.side_effect = TimeoutError
+        with self.assertRaisesRegex(R.Held, 'D107_CREATE_OUTCOME_UNPROVEN'):
+            self.execute()
+        self.assertEqual(self.journal('attempt.json')['planSha256'], self.pins.plan_sha256)
+        self.assertFalse((self.pins.output_directory / 'cid.json').exists())
+        connection.request.assert_called_once()
+        self.remove.assert_not_called()
+
+    def test_address_conflict_is_a_single_rejected_create_without_cleanup(self):
+        self.ready_to_apply()
+        connection, response = self.connect()
+        response.status = 409
+        response.read.return_value = b'{"message":"Address already in use"}'
+        with self.assertRaisesRegex(R.Held, 'D107_CREATE_ADDRESS_CONFLICT'):
+            self.execute()
         self.create.assert_called_once()
-        connection.return_value.request.assert_called_once()
-        method, path, body, _ = connection.return_value.request.call_args.args
+        connection.request.assert_called_once()
+        method, path, body, _ = connection.request.call_args.args
         self.assertEqual((method, path), ('POST', '/v1.44/containers/create?name=candidate'))
         endpoints = R.decode(body)['NetworkingConfig']['EndpointsConfig']
         self.assertEqual({n: (r['IPAMConfig']['IPv4Address'], r['Aliases']) for n, r in endpoints.items()},
                          {n: (r['ipv4'], r['aliases']) for n, r in self.networks.items()})
-        self.assert_no_changes()
+        self.assertEqual(self.docker.frames, self.before)
+        self.assertEqual(self.journal('attempt.json')['planSha256'], self.pins.plan_sha256)
+        self.remove.assert_not_called()
 
     def test_publication_failure_reports_the_verified_candidate(self):
         self.ready_to_apply()
-        with patch.object(C, 'write_document', side_effect=OSError):
+        write_document = C.write_document
+
+        def fail_result(path, document):
+            if path.name == 'result.json':
+                raise OSError
+            write_document(path, document)
+
+        with patch.object(C, 'write_document', side_effect=fail_result):
             with self.assertRaisesRegex(D.CandidateHeld, 'D107_CREATE_PUBLICATION_FAILED') as held:
                 self.execute()
         self.create.assert_called_once()
         self.remove.assert_not_called()
         self.assertEqual(held.exception.cid, '9' * 64)
+        self.assertEqual(self.journal('cid.json')['newCid'], held.exception.cid)
         self.assertEqual(self.docker.frames[held.exception.cid]['State']['Status'], 'created')
         self.assertFalse((self.pins.output_directory / 'result.json').exists())
 
