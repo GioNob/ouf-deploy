@@ -1,12 +1,64 @@
 """Reviewed return to the retained predecessor of a READY or interrupted release."""
 import json
 from pathlib import Path
+import time
 
+from . import postgres
 from .contract import SHA, digest, matches, require
 from .frame import snapshot
 from .recovery import verify_stop_claim
 from .operation import (Docker, checked_generation, load_predecessor, read as journal_read, reason,
                         record, restore, retained, unlock_module, verify_flyway_return, verify_never_started)
+
+# Image ID qualified in the MCP D-080 predecessor-return workflow.
+MCP_123_IMAGE = "sha256:c6ef9f9e168653d37165a1472209050733af123180315489fd7f700e08c4e2ad"
+BATCH_RETURN_WAIT_SECONDS = 300
+
+
+def is_batch_return(profile):
+    migration = profile["migration"]
+    return (profile["module"] == "mcp" and profile["ci"].get("pullRequest") == 135
+            and migration["mode"] == "dedicated" and migration.get("database", {}).get("version") == 26
+            and [item["version"] for item in migration["migrations"]] == list(range(27, 32)))
+
+
+def batch_return_guard(profile, rt, old, cid, root, plan, receipt):
+    migration = profile["migration"]
+    require(plan["oldImage"] == old["Image"] == MCP_123_IMAGE, "MCP_123_PREDECESSOR_REQUIRED")
+    require(migration["rollbackCompatible"] is True and migration["database"]["urlEnv"] == "MCP_DATABASE_URL"
+            and profile["readiness"]["acceptStatus"] == [204]
+            and plan["migrations"] == migration["migrations"]
+            and plan["targetSchemaSha256"] == migration["targetSchemaSha256"], "MCP_BATCH_RETURN_PLAN_CHANGED")
+    stage = journal_read(root, "migration-plan.json")
+    require(stage["migration"] == migration and stage["cid"] == cid and stage["planSha256"] == root.name
+            and stage["profileSha256"] == plan["profileSha256"]
+            and stage["predecessorFrame"] == plan["oldFrameSha256"]
+            and receipt["migrationSha256"] == digest(stage)
+            and journal_read(root, "migration-review-consumed.json") == {"digest": digest(stage)}
+            and journal_read(root, "migration-complete.json") == {"cid": cid, "status": "SUCCEEDED"},
+            "MCP_BATCH_MIGRATION_UNPROVEN")
+    baseline = journal_read(root, "database.private.json")
+
+    def observe():
+        value = rt.database(old, batch_return=True)
+        postgres.verify_state(postgres.observed_state(value), baseline, migration, migrated=True)
+        status = value["batchReturn"]
+        require(status["primary"] is True, "MCP_BATCH_WRITER_UNPROVEN")
+        require(status["admissionsClosed"] is True, "MCP_BATCH_ADMISSIONS_OPEN")
+        return status
+
+    def check(*, wait=False):
+        deadline = time.monotonic() + (BATCH_RETURN_WAIT_SECONDS if wait else 0)
+        while True:
+            status = observe()
+            if status["drained"] is True and status["writerFenced"] is True:
+                return
+            if time.monotonic() >= deadline:
+                require(status["drained"] is True, "MCP_BATCH_QUEUE_NOT_DRAINED")
+                require(False, "MCP_BATCH_WRITER_FENCE_MISSING")
+            rt.pause()
+
+    return check
 
 
 def interrupted_successor(profile, rt, old, plan, root):
@@ -79,6 +131,9 @@ def run(profile, stamp, runtime=None, *, recover=False):
             require(digest(read("database.private.json")) == plan["databaseSha256"], "RETURN_BASELINE_CHANGED")
         claim = {"cid": cid, "planSha256": stamp}
         verify_flyway_return(profile, rt, old, root)
+        batch_guard = None
+        if not interrupted and is_batch_return(profile):
+            batch_guard = batch_return_guard(profile, rt, old, cid, root, plan, receipt)
         if resuming:
             require(read("return-intent.json") == claim, "RETURN_INTENT_CHANGED")
             new = rt.inspect(cid) if cid else None
@@ -90,15 +145,25 @@ def run(profile, stamp, runtime=None, *, recover=False):
                 new = rt.inspect(profile["container"])
                 require(new["Id"] == cid and snapshot(new) == receipt["successorFrameSha256"],
                         "IMMEDIATE_SUCCESSOR_CHANGED")
+                if batch_guard:
+                    batch_guard(wait=True)
+                    retained(profile, rt, old)
+                    new = rt.inspect(profile["container"])
+                    require(new["Id"] == cid and snapshot(new) == receipt["successorFrameSha256"],
+                            "IMMEDIATE_SUCCESSOR_CHANGED")
                 unlock = False
                 record(lock, "owner.json", {"planSha256": stamp})
             record(root, "return-intent.json", claim)
         try:
-            status = restore(profile, rt, old, cid, root)
+            status = restore(profile, rt, old, cid, root, database_guard=batch_guard)
             result.update(status="ROLLED_BACK", restoredCid=old["Id"], predecessorReadiness="UP", predecessorReadyHttp=status)
+            if batch_guard:
+                result.update(predecessorImageId=old["Image"], targetSchemaSha256=plan["targetSchemaSha256"],
+                              batchAdmissionsClosed=True, batchQueueDrained=True, batchWriterFenced=True)
         except Exception as exc:
             result["reason"] = reason(exc)
-        record(root, "return-receipt.json", result)
+        if not batch_guard or result["status"] == "ROLLED_BACK":
+            record(root, "return-receipt.json", result)
         unlock = result["status"] == "ROLLED_BACK"
     except Exception as exc:
         result["reason"] = reason(exc)

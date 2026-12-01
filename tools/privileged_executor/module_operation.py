@@ -121,7 +121,13 @@ class ModuleRelease:
             result = return_operation.run(self.profile, req["digest"], self.runtime, recover=True)
             save(path / "rollback.result", result)
             need(result["status"] == "ROLLED_BACK", result.get("reason", "MODULE_RETURN_HELD"))
-            return {"digest": req["digest"], "status": result["status"]}
+            response = {"digest": req["digest"], "status": result["status"]}
+            if req["module"] == "mcp" and result.get("batchWriterFenced") is True:
+                response["returnReceipt"] = {key: result[key] for key in
+                    ("restoredCid", "predecessorImageId", "predecessorReadyHttp", "targetSchemaSha256",
+                     "batchAdmissionsClosed", "batchQueueDrained", "batchWriterFenced")}
+                response["returnReceipt"]["receiptSha256"] = digest(result)
+            return response
         if phase == "plan":
             save(path / "plan.review", {"request": req, "review": review})
             lock = Path(self.profile["journal"]) / (req["module"] + ".lock")
