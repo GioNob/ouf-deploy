@@ -34,7 +34,7 @@ def image_facts(result):
 def mcp_return_receipt(summary, receipt):
     fields = (("restoredCid", "CID ripristinato", r"[0-9a-f]{64}"),
               ("predecessorImageId", "ID immagine predecessore", r"sha256:[0-9a-f]{64}"),
-              ("targetSchemaSha256", "SHA-256 schema post-031", r"[0-9a-f]{64}"),
+              ("targetSchemaSha256", "SHA-256 schema post-027", r"[0-9a-f]{64}"),
               ("receiptSha256", "SHA-256 ricevuta", r"[0-9a-f]{64}"))
     checks = ("batchAdmissionsClosed", "batchQueueDrained", "batchWriterFenced")
     if (not isinstance(receipt, dict) or type(receipt.get("predecessorReadyHttp")) is not int
