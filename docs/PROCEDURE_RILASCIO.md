@@ -206,7 +206,7 @@ vuoto `return_plan` dove previsto.
 | --- | --- | --- |
 | `udp` | `udp-module-release.yml` | `return_plan` facoltativo |
 | `ingestion` | `ingestion-module-release.yml` | `return_plan` facoltativo |
-| `onboarding` | `onboarding-module-release.yml` | `return_plan` facoltativo |
+| `onboarding` | `onboarding-module-release.yml` | `return_plan` facoltativo (disponibile con il task 82d) |
 | `mcp` | `mcp-module-release.yml` | `return_plan` facoltativo |
 
 ```bash
