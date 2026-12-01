@@ -156,8 +156,9 @@
     "adminPath": "<local Admin API base path>",
     "port": 0,
     "keyFile": "<absolute private Admin API key file>",
-    "values": {"example.binding": "<private installation value>"}
+    "values": {"services.bindings.ouf-semantic-registry": "ouf-semantic-registry"}
   },
+  "semanticBackendAliases": [],
   "modules": {
     "onboarding": {
       "schema": "ouf.module-release.v1",
@@ -189,7 +190,16 @@
       },
       "migration": {
         "mode": "spring-flyway",
-        "rollbackCompatible": false
+        "rollbackCompatible": false,
+        "flyway": {
+          "postgresCid": "<approved PostgreSQL CID>",
+          "socket": "<absolute PostgreSQL socket directory>",
+          "urlEnv": "OUF_ONB_DB_URL",
+          "userEnv": "OUF_ONB_DB_USER",
+          "database": "<database identifier>",
+          "schema": "ouf_onboarding",
+          "effectiveDatasource": "profile-env"
+        }
       },
       "readiness": {
         "path": "/actuator/health/readiness",

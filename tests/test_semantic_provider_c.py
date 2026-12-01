@@ -376,8 +376,9 @@ class Contracts(unittest.TestCase):
         import hashlib
         import re
         script = (ROOT / "ops/vps/c-probe.sh").read_text()
-        pin = re.search(r"(?m)^C=([0-9a-f]{40})$", script)[1]
-        self.assertNotEqual(pin, "0" * 40)
+        commit = re.search(r"(?m)^C=([0-9a-f]{40})$", script)
+        self.assertIsNotNone(commit)
+        self.assertNotEqual(commit[1], "0" * 40)
         self.assertIn("&& $C != 0000000000000000000000000000000000000000", script)
         rows = re.findall(r"^  fetch (\S+) ([0-9a-f]{64})$", script, re.M)
         self.assertGreater(len(rows), 3)
@@ -385,7 +386,7 @@ class Contracts(unittest.TestCase):
         self.assertLessEqual(candidates.keys(), dict(rows).keys())
         with tempfile.TemporaryDirectory() as temp:
             for path, expected in rows:
-                raw = subprocess.check_output(["git", "cat-file", "blob", f"{pin}:{path}"], cwd=ROOT)
+                raw = subprocess.check_output(["git", "cat-file", "blob", f"{commit[1]}:{path}"], cwd=ROOT)
                 self.assertEqual(hashlib.sha256(raw).hexdigest(), expected, path)
                 # The two evolving host tools have separate candidate pins until release.
                 current = (ROOT / path).read_bytes().replace(b"\r\n", b"\n")
@@ -393,14 +394,20 @@ class Contracts(unittest.TestCase):
                 target = Path(temp) / path
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(raw)
-            command = [sys.executable, "-I", "-B", str(Path(temp) / "scripts/probe-semantic-provider-c.py"), "--help"]
-            for version in ("pinned", "candidate"):
+            probe = "probe-semantic-provider-c.py"
+            for version, entrypoints in (
+                ("pinned", (probe, "issue-semantic-provider-operation-authorization.py")),
+                ("candidate", (probe,)),
+            ):
                 if version == "candidate":
                     for path in candidates:
                         (Path(temp) / path).write_bytes((ROOT / path).read_bytes().replace(b"\r\n", b"\n"))
-                with self.subTest(version=version):
-                    run = subprocess.run(command, capture_output=True, timeout=20)
-                    self.assertEqual(run.returncode, 0, run.stderr.decode())
+                for entrypoint in entrypoints:
+                    with self.subTest(version=version, entrypoint=entrypoint):
+                        run = subprocess.run(
+                            [sys.executable, "-I", "-B", str(Path(temp) / "scripts" / entrypoint), "--help"],
+                            capture_output=True, timeout=20)
+                        self.assertEqual(run.returncode, 0, run.stderr.decode())
 
     def test_container_dns_does_not_use_host_resolver(self):
         class DnsSocket:

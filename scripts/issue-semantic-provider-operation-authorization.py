@@ -131,6 +131,36 @@ def observe(args, clock):
     if 'migrationReceipt' in files:
         from tools.semantic_provider_r3 import install_common as I
         I.coordinator_state(settings, files, reader)
+    if C.QUOTA_INPUT in files:
+        from tools.semantic_provider_routes import quota_migration as Q
+        from tools.semantic_provider_routes.quota_b1 import accepted_candidate
+        from tools.semantic_provider_r3.upgrade import quota_pair
+        from tools.semantic_b1_acceptance import acceptance as B1
+        try:
+            receipt = Q.check_staged_window(args, files[C.QUOTA_INPUT])
+        except Q.R.Held as error:
+            raise A.OperationDenied(str(error)) from None
+        require(previous is not None, 'R3_D107_PREDECESSOR_DRIFT')
+        acceptance = B1.decode_manifest(files['acceptance'])
+        selected = {role: acceptance['roles'][role]['containerId'] for role in A.ROLES}
+        mode = quota_pair(receipt, previous['authorization'], selected, previous['sequence'] + 1)
+        acceptance_sha = sha(files['acceptance'])
+        if mode == 'forward':
+            accepted_candidate(acceptance, sha(files[C.QUOTA_INPUT]))
+            parent = Path(bundle['files']['acceptance']['path']).parent
+            signature_path = parent / (acceptance_sha + '.ARTIFACT_ACCEPTANCE.json')
+            signature = Q.C.read(signature_path, limit=16384)
+            reader.read(signature_path, sha(signature), 16384)
+            require(verifier.verify_b1b2_detached(files['acceptance'], signature, 'ARTIFACT_ACCEPTANCE',
+                    settings['issuerRef'], settings['installationRef'], settings['entityRef']) is True,
+                    'R3_D107_ACCEPTANCE_SIGNATURE_UNPROVEN')
+        else:
+            # The authenticated successor links to the original OPERATE payload.
+            # The retained acceptance must still match that exact binding.
+            origin = receipt['plan']['predecessor']['r3']
+            path = Path(args.install_root) / 'authorization' / f"{origin['version']}.json"
+            original = A.validate(reader.read(path, previous['authorization']['supersedes']))
+            require(original['acceptanceSha256'] == acceptance_sha, 'R3_D107_ACCEPTANCE_DRIFT')
     composed = compose_next({"files": files, "sources": sources}, previous, args.issued_at)
     payload = A.validate(composed["authorization"])
     sequence = payload["sequence"]
@@ -145,6 +175,8 @@ def observe(args, clock):
         "compositionInputHashes": composed["inputHashes"], "ledger": ledger.snapshot(),
         "keyRef": key_ref, "privateKeysRead": 0,
         "outputDirectory": args.output_directory, "previousHead": previous}
+    if C.QUOTA_INPUT in files:
+        plan['windowSha256'] = args.window_sha256
     return plan, composed, reader, M, ledger, verifier, profile["keyBindings"]["installer"], key_ref, settings
 
 
@@ -284,6 +316,9 @@ def execute(args, progress, clock=time.time):
 def publish(args, progress, clock, observation, paths, digest, locks, chain_fd):
     plan, composed, reader, M, ledger, _, key, key_ref, s = observation
     out, chain, identity, install_identity = paths
+    if 'windowSha256' in plan:
+        from tools.semantic_provider_routes import quota_window as W
+        W.check(args)
     # Exclusive output directory is the durable claim. Every later failure is partial.
     os.mkdir(out, 0o700)
     progress.update(phase="CLAIMED", doNotRerunApply=True)
@@ -346,6 +381,8 @@ def publish(args, progress, clock, observation, paths, digest, locks, chain_fd):
             frame.chmod(0o600)
             pub = native(verifier, ["pkey", "-in", str(private), "-pubout", "-outform", "DER"], 44)
             require(pub == AUTH.DER_PREFIX + bytes.fromhex(current["publicKey"]), "SIGNING_KEY_PUBLIC_MANDATE_DRIFT")
+            if 'windowSha256' in plan:
+                W.check(args)
             progress.update(phase="SIGNING", signingAttempted=True, signaturesIssued=None)
             signature = native(verifier, ["pkeyutl", "-sign", "-rawin", "-inkey", str(private), "-in", str(frame)], 64)
             progress.update(phase="SIGNATURE_RETURNED", signaturesIssued=1)
@@ -357,6 +394,8 @@ def publish(args, progress, clock, observation, paths, digest, locks, chain_fd):
         A.verify_entry(M, ledger, verifier, raw, envelope, (s["installationRef"], s["entityRef"], s["issuerRef"]))
         reader.verify()
         chain_unchanged()
+        if 'windowSha256' in plan:
+            W.check(args)
         require(AUTH.attributes(os.fstat(chain_fd)) == directory(chain), "AUTHORIZATION_ROOT_CHANGED")
         number = plan["payload"]["sequence"]
         write_once(chain_fd, f"{number}.json", raw)
@@ -388,6 +427,8 @@ def arguments(argv=None):
     mode.add_argument("--plan", action="store_true")
     mode.add_argument("--apply", action="store_true")
     parser.add_argument("--plan-sha256")
+    parser.add_argument('--window')
+    parser.add_argument('--window-sha256')
     parser.add_argument("--supersede", action="store_true")
     for field in ("inputs", "authority-profile"):
         parser.add_argument("--" + field, required=True)

@@ -15,11 +15,11 @@ case "$mode" in
 esac
 
 # Claude fills these pins after review and commit (D-001).
-C=c25dca54a6a991f5e9f8812f544692952a67c0ce
+C=549d2ca0673308fc3fe27dbaa9f3ffd5806bcff4
 ISSUED_AT=1794691492
 [[ "$C" =~ ^[0-9a-f]{40}$ && "$C" != 0000000000000000000000000000000000000000 && "$ISSUED_AT" -gt 0 ]] \
   || { echo 'runbook non ancora fissato a un commit' >&2; exit 2; }
-I=bd65872a40edb7c53acb123ed314c9d30c97b1f568c81133d7576534f60af542
+I=3eca8a5bd3a4cdf2b348c4acb864508ccc0ef8f85a77dd096004552a88e7c3ad
 VI=d019d4558c529add5fb3a7b052df3d8b92843167d6093f966b0b9b02265a3cd4
 V0=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
 BA=5179cf466af5e823a75caf68d3e3f772c3e3cc44d5f57f875e848ba02cd25708

@@ -737,3 +737,33 @@ A3-34 conserva l’esito HTTP 204 o 503 arrivato a 0,1 s quando il secondo gate 
 ## 27 novembre 2026 · sprint-03/63k-f · prima emissione e CI dei replay g2
 
 Il lock comune precede il claim anche alla prima emissione. La prova portabile verifica il ritentativo con catena assente o già presente. La prova Linux usa il flock del coordinatore e verifica la testa firmata e la ricevuta su disco dopo il rilascio. Il job `r3` seleziona anche i cinque replay g2. La ricevuta Linux D-082 resta da acquisire. [Prove dell’emittente](../tests/test_semantic_provider_operation_issuance.py) · [Workflow r3](../.github/workflows/semantic-provider-r3-issuance.yml)
+
+## 25 novembre 2026 · sprint-03/60w · DN-L3-4, scelta B
+
+La review del 60w attesta 9/9 PET verdi in `python:3.13-slim` come root. Le prove verificano l’ordine ACTIVE, export, ACTIVE, il digest dell’export e lo scarto della ricevuta in caso di conflitto o cambio di ETag. L’owner ha accettato il journal temporaneo di `HumanSession` accanto al JWT. Entrambi hanno modo 0600 nella stessa directory 0700, eliminata a fine comando. [Lettore](../scripts/read_installation_active.py) · [PET](../tests/test_installation_active_reader.py)
+
+## 25 novembre 2026 · sprint-03/60w-b · correzioni della review del lettore ACTIVE
+
+Il PET 08 verifica la chiave letterale del bundle. I nuovi PET 10–12 coprono il profilo senza host, SIGINT durante la rimozione del JWT e le risposte HTTP 200 malformate con bearer sentinella. Sono passati tutti gli 11 PET eseguibili su Windows con Python 3.12.14. Il PET 09 è stato saltato perché richiede Linux root. La suite aggiornata conta 12 PET. [Prove PET](../tests/test_installation_active_reader.py)
+
+Esecuzione successiva in `python:3.13-slim` come root: 12/12 PET verdi, compreso il PET 09 con il vero `HumanSession`.
+
+## 26 novembre 2026 · sprint-03/60w-c · polling automatico e diagnosi del lettore ACTIVE
+
+Il lettore mostra URL e codice sul terminale e prosegue dopo la conferma nel browser. Nel PET 16, con intervallo di 7 secondi, il token endpoint riceve i poll a 7, 14 e 26 secondi dopo `authorization_pending` e `slow_down`. Il PET 17 verifica anche la scadenza prima del primo poll e durante il rallentamento. Su Windows con Python 3.12.12 sono passati 17 PET, con il solo PET 09 saltato perché richiede Linux root. Le risposte HTTP provengono da fixture in memoria. [Prove del lettore](../tests/test_installation_active_reader.py)
+
+## 26 novembre 2026 · sprint-03/60w-c-b · retry e scadenza del device flow
+
+Con il clock simulato, i PET 19–20 hanno riprodotto il retry al secondo 24 e l’ultimo poll al secondo 590 per una challenge valida 900 secondi. Dopo la correzione, HTTP 429 e 503 portano il retry al secondo 31, oppure al 39 con `Retry-After: 20`. La challenge in attesa scade al secondo 900 dopo l’ultimo poll al secondo 890. Su Windows sono passati 19 PET. Docker ha negato l’accesso al daemon prima dell’avvio del container richiesto per il PET 09.
+
+## 26 novembre 2026 · sprint-03/60w-c-c · intervallo crescente e JSON del token endpoint
+
+Il PET 21 ha riprodotto i poll ai secondi 600, 1200 e 1800. Dopo la correzione partono ai secondi 600, 1205 e 1815 e la challenge scade al secondo 1900. Il PET 22 verifica `LOGIN_FAILED:token` per HTTP 200 con JSON illeggibile e `LOGIN_FAILED:poll` per la stessa risposta con HTTP 400. Su Windows sono passati 21 PET e il PET 09 è stato saltato. La suite dedicata a `HumanSession` si è fermata all’import di `fcntl`. [Report](../report-60w-c-c.md)
+
+## 26 novembre 2026 · sprint-03/60w-c-d · URL di verifica e corpi del token endpoint
+
+Il PET 23 verifica il rifiuto della challenge prima di qualsiasi messaggio o poll quando la sentinella compare in uno dei due URL di verifica. Il PET 24 verifica `LOGIN_FAILED:token` per HTTP 200 con JSON non oggetto, byte non decodificabili, errore durante la lettura o corpo di 65.537 byte. Su Windows sono passati 23 PET e il PET 09 è stato saltato. La suite dedicata a `HumanSession` si è fermata all’import di `fcntl`. [Report](../report-60w-c-d.md)
+
+## 1 dicembre 2026 · sprint-03/63k · allineamento al lotto #239
+
+I cinque conflitti sono risolti nella worktree. Il confronto con `origin/main` d? osservazione, piano e digest g2 identici sia a coorte quiescente sia nel recupero post-boot. La prova della finestra D-107 verifica zero POST se scade dopo il ripristino dei volatili. Le prove portabili g3 conservano il diniego parziale e il controllo del sigillo. Il replay g2 su Windows passa per ceiling v24, ceiling v26 e successore senza ceiling. Le teste 30 e 31 vanno in timeout durante la verifica delle firme. La diagnosi locale con budget esteso e riuso delle verifiche identiche nella fixture passa 5/5. Resta aperta la prova Linux con nft reale.

@@ -1,5 +1,5 @@
 """Runtime evidence and governed Engine submission for the qualified G3 transition."""
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import http.client
 import os
 from pathlib import Path
@@ -118,10 +118,11 @@ class Runtime(journal.BootState):
 
 
 @contextmanager
-def locked(coordinator, api):
+def locked(coordinator, api, *, lock_held=False):
     # The authenticated supervisor configuration supplies the common lock and
     # the path of the mutable selection, never a boot-specific head digest.
-    with api.lock(coordinator['commonLockPath']):
+    # Previous-boot recovery already holds this lock across the cohort read.
+    with nullcontext() if lock_held else api.lock(coordinator['commonLockPath']):
         pointer, receipt = journal.confirmed_selection(api, coordinator['bootPointer'])
         state = Runtime(receipt, coordinator, api)
         state.selection_hash = api.digest(pointer)
@@ -147,8 +148,9 @@ def inspect_locked(state, owner, expected_journal, head, clock, deadline=None):
             'sealSha256': api.digest(seal)}
 
 
-def observe(owner, expected_journal, coordinator, head, *, api=boot, clock=time.monotonic, deadline=None):
-    with locked(coordinator, api) as state:
+def observe(owner, expected_journal, coordinator, head, *, api=boot, clock=time.monotonic, deadline=None,
+            lock_held=False):
+    with locked(coordinator, api, lock_held=lock_held) as state:
         return inspect_locked(state, owner, expected_journal, head, clock, deadline)
 
 

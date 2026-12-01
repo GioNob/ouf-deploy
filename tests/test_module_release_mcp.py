@@ -91,6 +91,119 @@ class Release(unittest.TestCase):
             self.db["history"].append([15, "f"*64, "UTC"])
         self.rt.migrate = migrate
 
+    def batch_ready(self, predecessor_image=return_operation.MCP_123_IMAGE):
+        self.p["ci"]["pullRequest"] = 135
+        self.make_artifact()
+        self.p["oldImage"] = self.rt.docs[OLD]["Image"] = predecessor_image
+        self.db["history"].extend([i, "1"*64, "UTC"] for i in range(15, 23))
+        migration = self.p["migration"]
+        migration["database"]["version"] = 22
+        added = ["batch schema " + str(i) for i in range(23, 28)]
+        migration.update(mode="dedicated", command=["/usr/local/bin/ouf-mcp", "migrate"],
+                         migrations=[dict(version=i, checksum=f"{i:064x}") for i in range(23, 28)],
+                         targetSchemaSha256=digest(sorted(map(digest, self.db["schema"] + added))))
+        def migrate(cid, command):
+            self.assertEqual(cid, NEW)
+            self.assertEqual(command, migration["command"])
+            self.db["schema"].extend(added)
+            self.db["history"].extend([row["version"], row["checksum"], "UTC"] for row in migration["migrations"])
+
+        self.rt.migrate = migrate
+        stamp = self.planned()["digest"]
+        stage = self.call("apply", stamp)
+        self.assertEqual(self.call("migrate", stage["digest"])["status"], "READY")
+        self.batch = dict(primary=True, admissionsClosed=True, drained=True, writerFenced=True)
+        self.batch_reads = []
+
+        def database(old, *, batch_return=False):
+            value = copy.deepcopy(self.db)
+            if batch_return:
+                self.batch_reads.append(tuple(self.rt.events))
+                value["batchReturn"] = dict(self.batch)
+            return value
+
+        self.rt.database = database
+        return stamp
+
+    def test_return_post_027_waits_for_drain_and_restores_exact_123(self):
+        stamp = self.batch_ready()
+        state = copy.deepcopy(self.db)
+        self.batch.update(drained=False, writerFenced=False)
+
+        def drain():
+            self.assertNotIn("stop:2", self.rt.events)
+            self.assertNotIn("gate:1", self.rt.events)
+            self.batch.update(drained=True, writerFenced=True)
+
+        with patch.object(self.rt, "pause", side_effect=drain) as pause:
+            response = self.call("rollback", stamp, run="2")
+        pause.assert_called_once()
+        receipt = operation.read(self.root / stamp, "return-receipt.json")
+        self.assertEqual(response["status"], "ROLLED_BACK")
+        self.assertEqual((receipt["restoredCid"], receipt["predecessorImageId"], receipt["predecessorReadyHttp"]),
+                         (OLD, return_operation.MCP_123_IMAGE, 204))
+        self.assertEqual(receipt["targetSchemaSha256"], self.p["migration"]["targetSchemaSha256"])
+        self.assertEqual(response["returnReceipt"]["receiptSha256"], digest(receipt))
+        self.assertEqual(self.rt.inspect(self.p["container"])["Id"], OLD)
+        self.assertEqual(self.db, state)
+        self.assertTrue(any("stop:2" in events and "gate:1" not in events for events in self.batch_reads))
+        self.assertIn("probe:1", self.batch_reads[-1])
+
+    def test_return_post_027_refuses_missing_writer_fence_and_allows_new_review(self):
+        stamp = self.batch_ready()
+        self.batch["writerFenced"] = False
+        with patch.object(return_operation, "BATCH_RETURN_WAIT_SECONDS", 0):
+            with self.assertRaisesRegex(mandate.Held, "MCP_BATCH_WRITER_FENCE_MISSING"):
+                self.call("rollback", stamp, run="2")
+        self.assertNotIn("stop:2", self.rt.events)
+        self.assertFalse((self.root / stamp / "return-intent.json").exists())
+        self.assertFalse((self.root / "mcp.lock").exists())
+        self.batch["writerFenced"] = True
+        self.assertEqual(self.call("rollback", stamp, run="3")["status"], "ROLLED_BACK")
+
+    def test_return_post_027_refuses_open_admission_and_schema_drift(self):
+        stamp = self.batch_ready()
+        self.batch["admissionsClosed"] = False
+        with self.assertRaisesRegex(mandate.Held, "MCP_BATCH_ADMISSIONS_OPEN"):
+            self.call("rollback", stamp, run="2")
+        self.batch["admissionsClosed"] = True
+        self.db["schema"].append("unreviewed drift")
+        with self.assertRaisesRegex(mandate.Held, "DATABASE_CHANGED"):
+            self.call("rollback", stamp, run="3")
+        self.assertNotIn("stop:2", self.rt.events)
+
+    def test_return_refuses_gap_before_old_batch_versions(self):
+        stamp = self.batch_ready()
+        for row, version in zip(self.db["history"][22:], range(27, 32), strict=True):
+            row[0] = version
+        with self.assertRaisesRegex(mandate.Held, "DATABASE_CHANGED"):
+            self.call("rollback", stamp, run="2")
+        self.assertTrue(self.batch_reads)
+        self.assertNotIn("stop:2", self.rt.events)
+        self.assertFalse((self.root / stamp / "return-intent.json").exists())
+
+    def test_return_post_027_refuses_a_different_retained_image(self):
+        stamp = self.batch_ready(predecessor_image="sha256:" + "a"*64)
+        with self.assertRaisesRegex(mandate.Held, "MCP_123_PREDECESSOR_REQUIRED"):
+            self.call("rollback", stamp, run="2")
+        self.assertNotIn("stop:2", self.rt.events)
+
+    def test_return_post_027_rechecks_fence_after_candidate_stop(self):
+        stamp = self.batch_ready()
+        stop = self.rt.stop
+        def lose_fence(cid):
+            stop(cid)
+            self.batch["writerFenced"] = False
+
+        with patch.object(self.rt, "stop", side_effect=lose_fence):
+            with self.assertRaisesRegex(mandate.Held, "MCP_BATCH_WRITER_FENCE_MISSING"):
+                self.call("rollback", stamp, run="2")
+        self.assertIn("stop:2", self.rt.events)
+        self.assertNotIn("gate:1", self.rt.events)
+        self.batch["writerFenced"] = True
+        self.assertEqual(self.call("rollback", stamp, run="3")["status"], "ROLLED_BACK")
+        self.assertEqual(self.rt.events.count("stop:2"), 1)
+
     def recover(self, run="2"):
         request = dict(self.req, run=run, phase="plan")
         plan = self.call("plan", mandate.intent(request), approved=False, run=run)
