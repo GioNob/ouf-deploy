@@ -11,6 +11,7 @@ import importlib.util
 import os
 from pathlib import Path
 import sys
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
 HERE = Path(__file__).resolve().parent
@@ -167,7 +168,10 @@ def execute(args, docker):
     with M.O.fenced(prior['cids']), C.locked(Q.ROOT / 'lock'):
         C.directory(Q.ROOT, private=True)
         R.require(M.O.observe_r3(pins, cids=prior['cids']) == r3, 'QUOTA_ROOTFS_HEAD_DRIFT')
-        plan = observe(args, docker, migration, output)
+        # Stopped export checks the config's ancestors before the output exists.
+        with TemporaryDirectory(prefix='docker-config.', dir=Q.ROOT) as config_dir:
+            docker.config = Path(config_dir) / 'config'
+            plan = observe(args, docker, migration, output)
         digest = R.sha(R.canonical(plan))
         if args.plan:
             return {'status': 'QUOTA_ROOTFS_INPUT_PLANNED', 'planSha256': digest}
@@ -200,7 +204,6 @@ def main(argv=None):
         R.require(sys.platform == 'linux' and os.geteuid() == os.getegid() == 0
                   and sys.flags.isolated and sys.dont_write_bytecode, 'ISOLATED_ROOT_REQUIRED')
         os.umask(0o077)
-        # Use the same absent, private config leaf as v3.
         args.docker_socket = None  # Populated from the verified engine before any Docker read.
         args.output_root, args.output_name = Q.ROOT, 'rootfs-input'
         docker = D.Docker(args)

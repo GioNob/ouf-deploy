@@ -450,10 +450,23 @@ class QuotaChain(unittest.TestCase):
         adapter = self.docker.frames[self.cids['adapter']]
         with patch.dict(adapter['Config']['Labels'], {B.OWNER_LABEL: self.new_tx}), self.assertRaisesRegex(R.Held, 'QUOTA_ADAPTER_NOT_RETAINED'):
             producer.execute(args, self.docker)
-        self.assertFalse((self.claim / 'rootfs-input').exists())
-        plan = producer.execute(args, self.docker)
-        args.plan, args.apply, args.plan_sha256 = False, True, plan['planSha256']
-        prepared = producer.execute(args, self.docker)['result']
+
+        output = self.claim / 'rootfs-input'
+        self.docker.config = output / 'docker-config'  # Initial path from the Docker constructor.
+
+        def compare_input(args, docker, *rest):
+            D.ancestors(docker.config)  # Same path validation as the stopped export.
+            C.directory(docker.config.parent, private=True)
+            self.assertFalse(os.path.lexists(docker.config))
+            self.assertFalse(os.path.lexists(output))
+            return self.comparison(args, docker, *rest)
+
+        with patch.object(D, 'compare_role', side_effect=compare_input):
+            plan = producer.execute(args, self.docker)
+            self.assertFalse(self.docker.config.parent.exists())
+            args.plan, args.apply, args.plan_sha256 = False, True, plan['planSha256']
+            prepared = producer.execute(args, self.docker)['result']
+            self.assertFalse(self.docker.config.parent.exists())
         self.assertEqual(self.old_rootfs, self.binding(self.old_rootfs['path']))
         args.previous_result, args.previous_result_sha256 = Path(prepared['path']), prepared['sha256']
         plan = D.observe(args, self.docker)
@@ -601,6 +614,23 @@ def main(argv):
         self.assertEqual(receipt['status'], 'QUOTA_ACTIVATED')
         self.assertEqual(receipt['cids'], self.cids | {'southbound': self.new_cid})
         self.assertEqual(self.docker.inspect(self.new_cid)['State']['Status'], 'created')
+
+
+class RunbookPins(unittest.TestCase):
+    def test_v38_pins_resolve_reviewed_git_blobs(self):
+        pins = json.loads((ROOT / 'ops/vps/r3-runbook-pins-v37-v38.json').read_bytes())
+        for op in ('issue', 'upgrade'):
+            with self.subTest(op=op):
+                pin = pins[f'{op}-38']
+                path = f'ops/vps/r3-{op}-v38.sh'
+                raw = subprocess.run(
+                    ['git', 'cat-file', 'blob', f"{pin['artifactCommit']}:{path}"],
+                    cwd=ROOT, env=os.environ | {'GIT_NO_REPLACE_OBJECTS': '1'},
+                    capture_output=True, check=True, timeout=10,
+                ).stdout
+                self.assertEqual(R.sha(raw), pin['sha256'])
+                self.assertEqual([line for line in raw.split(b'\n') if line.startswith(b'C=')],
+                                 [f"C={pin['sourceCommit']}".encode()])
 
 
 if __name__ == '__main__':
