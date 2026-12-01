@@ -372,7 +372,6 @@ class ReleaseTest(unittest.TestCase):
         from module_release import flyway
 
         rt = self.rt
-        old = rt.inspect(OLD)
         executor = json.loads((ROOT / "docs/privileged-executor.example.json").read_bytes())
         standalone = json.loads((ROOT / "config/module-release/onboarding.example.json").read_bytes())
         migration = executor["modules"]["onboarding"]["migration"]
@@ -384,11 +383,30 @@ class ReleaseTest(unittest.TestCase):
         self.assertLessEqual(installation.keys(), binding.keys())
         binding.update(installation)
         self.p["migration"] = migration
+        rt.docs[OLD]["Config"]["Env"] += [
+            "OUF_ONB_DB_URL=jdbc:postgresql://pg:5432/onboarding?currentSchema=ouf_onboarding",
+            "OUF_ONB_DB_USER=fixture",
+            "SPRING_CONFIG_ADDITIONAL_LOCATION=file:/fixture/onboarding.yml",
+            'SPRING_APPLICATION_JSON={"ouf":{"onboarding":{"storage":"fixture"}}}',
+        ]
+        old = rt.inspect(OLD)
+        pg = binding["postgresCid"]
+        network = next(iter(rt.nets.values()))
+        rt.docs[pg] = dict(Id=pg, Name="/pg", State={"Running": True}, NetworkSettings={
+            "Networks": {"fixture": {"NetworkID": network["NetworkID"], "IPAddress": "192.0.2.30"}},
+        })
         rows = [dict(version=str(n), script=f"V{n}__fixture.sql", type="SQL", checksum=n, success=True)
                 for n in (48, 49)]
-        history = {"peer": "3"*64, "db": "42", "history": rows[:1]}
+        history = rows[:1]
+
+        def read_history(cmd, *, input, **kwargs):
+            self.assertEqual(cmd[-10:], ["-h", "/tmp", "-p", "5432", "-v", "schema=ouf_onboarding",
+                                         "-U", "fixture", "-d", "onboarding"])
+            self.assertIn(b"READ ONLY", input)
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"databaseOid": "42", "history": history}).encode())
+
         self.enterContext(patch.object(flyway, "inventory", return_value=rows))
-        self.enterContext(patch.object(flyway, "observe", return_value=history))
+        self.enterContext(patch.object(flyway.subprocess, "run", side_effect=read_history))
         call, req = self.governed_dispatch()
         stamp = call(0)["digest"]
         req.update(phase="apply", digest=stamp)
@@ -406,7 +424,7 @@ class ReleaseTest(unittest.TestCase):
         def migrate_candidate(cid):
             self.assertEqual(cid, NEW)
             signal(cid)
-            history["history"].append(rows[1])
+            history.append(rows[1])
 
         req.update(run="1", phase="migrate", digest=stage["digest"])
         with patch.object(rt, "signal", side_effect=migrate_candidate):
@@ -430,7 +448,7 @@ class ReleaseTest(unittest.TestCase):
         self.assertEqual((restored["Id"], restored["Image"], restored["Config"]), (OLD, old["Image"], old["Config"]))
         self.assertFalse(rt.inspect(NEW)["State"]["Running"])
         self.assertEqual(rt.events.count("create"), 1)
-        self.assertEqual(history["history"], rows)
+        self.assertEqual(history, rows)
 
     def test_successive_releases_require_last_signed_completed_candidate(self):
         import mandate

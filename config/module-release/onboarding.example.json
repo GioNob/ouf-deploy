@@ -35,7 +35,8 @@
       "urlEnv": "OUF_ONB_DB_URL",
       "userEnv": "OUF_ONB_DB_USER",
       "database": "<database identifier>",
-      "schema": "ouf_onboarding"
+      "schema": "ouf_onboarding",
+      "effectiveDatasource": "profile-env"
     }
   },
   "readiness": {
