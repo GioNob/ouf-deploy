@@ -199,17 +199,18 @@ class RoundTrip(unittest.TestCase):
         NativeRelease.setUp(self)
         self.gateway = self.profile
         self.gateway_cid = self.cid
-        self.engine, self.old_row, self.original, _ = self.start_semantic(self, worker_enabled=False)
+        self.stable_host = PROFILE["semanticAlias"]
+        self.engine, self.old_row, self.original, _ = self.start_semantic(
+            self, worker_enabled=True, aliases=(self.stable_host,), extra_env=("SPRING_FLYWAY_ENABLED=false",),
+        )
         self.old_semantic = self.old_row["Id"]
         self.network = self.original["network"]
         self.docker("network", "connect", self.original["networkId"], self.gateway_cid)
         self.addCleanup(self.docker, "network", "disconnect", self.original["networkId"], self.gateway_cid)
-        self.legacy_host = self.old_semantic[:12]
-        self.stable_host = PROFILE["semanticAlias"]
         self.alias_cfg = {
             "socket": self.socket,
             "originalProfile": self.original,
-            "semanticBackendAliases": [self.network, self.legacy_host],
+            "semanticBackendAliases": [self.network],
             "gateway": self.gateway | {"values": {self.bind_key: self.stable_host}},
             "queue": {},
             "retainedName": self.network + "-retained",
@@ -306,14 +307,22 @@ class RoundTrip(unittest.TestCase):
             return route, admin.get(route)
 
     def alias_forward(self):
+        from store import read
+
         stage = self.alias_launcher.run("forward")
         self.new_semantic, self.new_profile = stage["cid"], stage["profile"]
-        self.check_window()
-        self.gateway_binding = self.gateway_route(self.stable_host)
+        self.assertNotEqual(self.new_semantic, self.old_semantic)
+        self.assertEqual(self.new_profile["image"], self.alias_cfg["nextSuccessorImage"]["ci"]["imageId"])
+        self.assertEqual((self.chain.count, stage["issue"]["previousHead"]["sequence"]), (37, 36))
+        archive = read(self.alias_launcher.state / "1" / "closed-forward")
+        self.assertEqual(archive["head"], 37)
+        self.database_history = self.database.history()
+        self.assertEqual(self.database_history["history"], self.migration_rows)
 
-    def commit_fixture_migrations(self):
+    def prepare_fixture_database(self):
+        import pipeline
         from privileged_postgres_fixture import postgres_fixture
-        from semantic_database import Database, apply, flyway, proposal
+        import semantic_database as database
 
         name = self.network + "-postgres"
         setup = self.enterContext(postgres_fixture(["/usr/bin/docker", "--host", "unix://" + self.socket], name))
@@ -323,17 +332,40 @@ class RoundTrip(unittest.TestCase):
                 installed_rank integer PRIMARY KEY, version text, description text, type text, script text,
                 checksum integer, installed_by text, execution_time integer, success boolean);
             """, check=True)
-        self.database = Database({"socket": self.socket, "semanticDatabase": {
+        self.alias_cfg["semanticDatabase"] = {
             "postgresCid": self.engine.inspect(name)["Id"], "socket": "/tmp", "user": "fixture",
-            "database": "postgres", "schema": "ouf_sem"}})
-        scripts = {"V25__fixture_pages.sql": b"CREATE TABLE d107_fixture (value integer);",
+            "database": "postgres", "schema": "ouf_sem"}
+        self.database = database.Database(self.alias_cfg)
+        scripts = {"V24__fixture_baseline.sql": b"CREATE TABLE d107_baseline (value integer);",
+                   "V25__fixture_pages.sql": b"CREATE TABLE d107_fixture (value integer);",
                    "V26__fixture_review.sql": b"INSERT INTO d107_fixture VALUES (26);"}
-        rows = [{"version": version, "script": name, "checksum": flyway.flyway_checksum(raw),
-                 "type": "SQL", "success": True} for version, (name, raw) in zip(("25", "26"), scripts.items())]
-        plan = proposal(self.database, rows, scripts)
-        apply(self.root, "1", self.database, plan, rows, scripts, self.check_window, effect_guard=self.check_window)
-        self.database_history = self.database.history()
-        self.assertEqual(self.database_history["history"], rows)
+        self.migration_rows = [
+            {"version": version, "script": script, "checksum": database.flyway.flyway_checksum(raw),
+             "type": "SQL", "success": True} for version, (script, raw) in zip(("24", "25", "26"), scripts.items())]
+        self.migration_manifest = [{"name": script, "sha256": R.sha(raw)} for script, raw in scripts.items()]
+        baseline = self.migration_rows[:1]
+        baseline_scripts = {baseline[0]["script"]: scripts[baseline[0]["script"]]}
+        plan = database.proposal(self.database, baseline, baseline_scripts)
+        database.apply(self.root, "100", self.database, plan, baseline, baseline_scripts,
+                       self.check_window, effect_guard=self.check_window)
+
+        # Use the distinct image already built by the disposable Engine setup.
+        image_id = self.engine.call("GET", "images/ouf-ci-gate:a2-successor/json")["Id"]
+        ci = {"imageId": image_id, "zipSha256": "a" * 64, "repository": "fixture/ouf-semantic-registry"}
+        spec = {"ci": ci, "predecessorMigrations": self.migration_manifest[:1]}
+        self.alias_cfg["nextSuccessorImage"] = spec
+
+        def admit_fixture(cfg, journal, source_get):
+            self.assertEqual(cfg["successorImage"], spec)
+            return {"ci": ci, "migrations": self.migration_manifest, "newMigrations": self.migration_manifest[1:]}
+
+        def reviewed_fixture(doc, manifest):
+            self.assertEqual(doc["Image"], image_id)
+            self.assertEqual(manifest, self.migration_manifest)
+            return self.migration_rows, scripts
+
+        self.resources.enter_context(patch.object(pipeline, "admit", admit_fixture))
+        self.resources.enter_context(patch.object(database, "reviewed", reviewed_fixture))
 
     def assert_alias_return_held(self):
         pins = self.r3_pins()
@@ -351,37 +383,38 @@ class RoundTrip(unittest.TestCase):
         self.alias_launcher.return_run = "3"
 
     def alias_return(self):
-        with self.connect(self.gateway) as (admin, generation):
-            self.assertEqual(generation, self.gateway_generation)
-            route, body = self.previous_binding
-            self.assertEqual(admin.get(route), self.gateway_binding[1])
-            admin.write(route, body)
-            self.assertEqual(admin.get(route), body)
-        self.gateway_binding = self.previous_binding
+        from store import read
+
         self.docker("stop", "-t", "2", self.old_southbound, self.adapter)
         self.alias_launcher.set_active(False)
         self.verify_quota_return()
+        restored_head = self.chain.digest
         stage = self.alias_launcher.run("return")
-        self.assertEqual((stage["cid"], self.chain.count), (self.old_semantic, 31))
-        self.assertEqual(stage["issue"]["previousHead"]["sequence"], 30)
-        self.assertEqual(self.semantic.profile_template(self.engine.inspect(self.old_semantic)),
-                         self.semantic.profile_template(self.old_row))
+        self.assertEqual((stage["cid"], stage["profile"], self.chain.count), (self.old_semantic, self.original, 40))
+        self.assertEqual(stage["issue"]["previousHead"], {"sequence": 39, "sha256": restored_head})
+        journal = self.alias_launcher.state / self.alias_launcher.return_run
+        plan = read(journal / "plan")
+        self.assertEqual((plan["head"], plan["sequence"], plan["quotaReturn"]["head"]), (39, 40, restored_head))
+        self.assertEqual(read(journal / "closed-transaction")["failedCid"], self.new_semantic)
+        restored = self.engine.inspect(self.old_semantic)
+        self.assertEqual(self.semantic.profile_template(restored), self.semantic.profile_template(self.old_row))
+        self.assertIn("OUF_DISCOVERY_WORKER_ENABLED=true", restored["Config"]["Env"])
         self.assertEqual(self.database.history(), self.database_history)
         self.assertEqual(self.database.psql("SELECT json_agg(value) FROM ouf_sem.d107_fixture;", observe=True), [26])
 
-    def assert_alias(self, stable):
-        cid, profile, host = ((self.new_semantic, self.new_profile, self.stable_host) if stable
-                              else (self.old_semantic, self.original, self.legacy_host))
+    def assert_alias(self, *, successor):
+        cid, profile = ((self.new_semantic, self.new_profile) if successor else (self.old_semantic, self.original))
         frame = self.engine.inspect(cid)
         proof = self.semantic.dns_owners(self.alias_cfg, profile, self.semantic.installation_dns(self.alias_cfg),
-                                        cid=cid, frame=frame, stable=stable)
+                                        cid=cid, frame=frame)
         self.assertEqual(proof["scope"]["cid"], self.gateway_cid)
         self.assertTrue(frame["State"]["Running"])
-        addresses = self.docker("exec", self.gateway_cid, "getent", "ahostsv4", host).splitlines()
+        addresses = self.docker("exec", self.gateway_cid, "getent", "ahostsv4", self.stable_host).splitlines()
         self.assertTrue({row.split()[0] for row in addresses} == {profile["ipv4"].encode()},
                         "the APISIX DNS lookup did not resolve the selected Semantic endpoint")
         route, expected = self.gateway_binding
-        with self.connect(self.gateway) as (admin, _):
+        with self.connect(self.gateway) as (admin, generation):
+            self.assertEqual(generation, self.gateway_generation)
             self.assertEqual(admin.get(route), expected)
             _, body, _ = await_probe(self.host, PROFILE["apisixPort"], "GET", expected["uri"])
             self.assertEqual(body, b'{"status":"UP"}')
@@ -585,38 +618,43 @@ class RoundTrip(unittest.TestCase):
             if hasattr(self, "new_southbound"):
                 self.assertFalse(C.Docker().inspect(self.new_southbound)["State"]["Running"])
 
-    def timed_step(self, name, apply, *, stable, candidate):
+    def timed_step(self, name, apply, *, head, successor, candidate):
         start = time.monotonic()
         try:
             apply()
-            self.assert_alias(stable)
+            self.assertEqual(self.chain.count, head)
+            self.assert_alias(successor=successor)
             self.assert_quota(candidate)
         finally:
             print(f"D-107 {name} duration_seconds={time.monotonic() - start:.3f}", flush=True)
 
-    def test_semantic_return_on_shared_head_after_verified_quota_return(self):
+    def test_d080_next_release_returns_semantic_on_r3_head_40(self):
         print("D-107 uses real Docker and APISIX with a signed test closure", flush=True)
         print("D-107 simulates GitHub reviews, the systemd supervisor, admission, D-042 and the empty queue",
               flush=True)
+        print("D-080 uses fixture SQL inventory and commits both migrations in PostgreSQL before signing", flush=True)
         self.live_mounts = {}
-        self.gateway_binding = self.previous_binding = self.gateway_route(self.legacy_host)
+        self.gateway_binding = self.gateway_route(self.stable_host)
         with self.connect(self.gateway) as (_, generation):
             self.gateway_generation = generation
         self.old_quota = dict.fromkeys(("POST", "GET"), PROFILE["predecessorQuota"])
         self.adapter = self.create_role(PROFILE["fixtureImage"], [])
         self.old_southbound = self.create_southbound(self.old_routes)
+        while self.chain.count < 35:
+            self.chain.append()
         self.select_r3(self.old_southbound, self.old_routes, peer=self.old_semantic)
+        self.assertEqual(self.chain.count, 36)
         self.docker("start", self.adapter, self.old_southbound)
         southbound = self.engine.inspect(self.old_southbound)["NetworkSettings"]["Networks"][self.network]
         self.original.update(role="semantic", bridge="br-" + self.original["networkId"][:12],
                              destination=southbound["IPAddress"], port=PROFILE["apisixPort"],
                              protocol="tcp", direction="semantic-to-southbound")
+        self.prepare_fixture_database()
         self.alias_launcher = AliasLauncher(self)
-        self.assert_alias(False)
+        self.assert_alias(successor=False)
         self.assert_quota(False)
-        self.timed_step("alias-forward", self.alias_forward, stable=True, candidate=False)
-        self.commit_fixture_migrations()
-        self.timed_step("quota-forward", self.quota_apply, stable=True, candidate=True)
+        self.timed_step("alias-forward", self.alias_forward, head=37, successor=True, candidate=False)
+        self.timed_step("quota-forward", self.quota_apply, head=38, successor=True, candidate=True)
         self.assert_alias_return_held()
-        self.timed_step("quota-return", self.quota_return, stable=True, candidate=False)
-        self.timed_step("alias-return", self.alias_return, stable=False, candidate=False)
+        self.timed_step("quota-return", self.quota_return, head=39, successor=True, candidate=False)
+        self.timed_step("alias-return", self.alias_return, head=40, successor=False, candidate=False)

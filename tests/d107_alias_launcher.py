@@ -45,7 +45,7 @@ class AliasLauncher:
         self.books = {}
         self.operate_outputs = {}
         runbooks = {}
-        for version in (27, 28, 29, 30, 31):
+        for version in range(36, 41):
             bindings = [("start", "r3-operate.sh"), ("stop", "r3-operate.sh"), ("probe", "c-probe.sh"),
                         ("issue", f"r3-issue-v{version}.sh"), ("upgrade", f"r3-upgrade-v{version}.sh")]
             for op, filename in bindings:
@@ -68,8 +68,24 @@ class AliasLauncher:
                 "C_INSTALLATION_PROFILE", "C_INSTALLATION_PROFILE_SHA256"), "fixture"),
         }
         C.write_once(self.root / "profile.json", R.canonical(self.profile))
-        self.supervisor(27, case.original)
+        self.seed_completed_forward()
+        self.supervisor(36, case.original)
         self.set_active(True)
+
+    def seed_completed_forward(self):
+        from mandate import digest
+        from store import save
+
+        baseline = self.state / "100"
+        baseline.mkdir(mode=0o700)
+        plan = {"successorImage": {"ci": {"imageId": self.case.original["image"]},
+                                  "migrations": self.case.migration_manifest[:1]}}
+        archive = {"head": 36, "pointers": {"forward": {"run": baseline.name, "plan": digest(plan)},
+                                            "forward-stage": {"run": baseline.name}}}
+        save(baseline / "plan", plan)
+        save(baseline / "stage", {"cid": self.case.old_semantic, "profile": self.case.original})
+        save(baseline / "closed-forward", archive)
+        save(self.state / "completed-forward", {"run": baseline.name, "archive": digest(archive)})
 
     def supervisor(self, version, profile):
         path = self.install / "versions" / str(version) / "supervisor" / "configuration.json"
@@ -234,8 +250,10 @@ class AliasLauncher:
 
         case = self.case
         run = "1" if direction == "forward" else self.return_run
-        req = {"commit": self.commit, "run": run, "attempt": "1", "direction": direction, "queue": "empty"}
+        req = {"commit": self.commit, "run": run, "attempt": "1", "direction": direction, "queue": "empty",
+               "release": "next"}
         digest = mandate.intent(req)
+        phases = ("plan", "apply", "migrate", "sign") if direction == "forward" else ("plan", "apply", "sign")
 
         class FixtureHealth(HTTPConnection):
             def request(self, method, url, *args, **kwargs):
@@ -278,13 +296,15 @@ class AliasLauncher:
                 for module, name, value in overrides:
                     host.enter_context(patch.object(module, name, value))
                 host.enter_context(patch.dict(operate.I.ENV, DOCKER_API_VERSION="1.44"))
-                for index, phase in enumerate(("plan", "apply", "sign")):
+                for index, phase in enumerate(phases):
                     request = req | {"phase": phase, "digest": digest}
                     receipt = self.invoke(request, self.github(request, index))
                     digest = receipt["digest"]
                     os.chdir(cwd)
                     if plan_only:
                         return receipt
+                    if phase == "apply" and direction == "forward":
+                        case.assertEqual(receipt["pending"], case.migration_rows[1:])
         finally:
             os.chdir(cwd)
             os.umask(umask)
@@ -293,9 +313,10 @@ class AliasLauncher:
             if created.exists():
                 case.addCleanup(case.engine.call, "DELETE", f"containers/{read(created)['result']}?force=1")
         case.assertEqual((receipt["ingress"], receipt["readiness"], receipt["worker"]),
-                         ("VERIFIED", "UP", "on" if direction == "forward" else "off"))
+                         ("VERIFIED", "UP", "on"))
         journal = self.state / run
-        case.assertEqual(read(journal / "approvals"), ["apply", "sign"])
+        case.assertEqual(read(journal / "approvals"), list(phases[1:]))
+        case.assertTrue(all(read(journal / f"{phase}.review")["request"]["release"] == "next" for phase in phases))
         ops = ("stop", "start") if read(journal / "plan")["stop"] else ("start",)
         for op in ops:
             result = read(journal / (op + ".receipt"))["result"]
