@@ -6,8 +6,7 @@ from urllib.parse import parse_qsl, unquote, urlsplit
 from .contract import SHA, digest, matches, require
 
 
-SQL = """BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
-SET LOCAL statement_timeout='5s';
+SQL = """SET LOCAL statement_timeout='5s';
 SET LOCAL timezone='UTC';
 SET LOCAL search_path=pg_catalog;
 WITH relations AS (
@@ -15,6 +14,13 @@ WITH relations AS (
   WHERE n.nspname='ouf_mcp'
 ), shape(item) AS (
   SELECT json_build_array('relation',relname,relkind)::text FROM relations
+  UNION ALL
+  SELECT json_build_array('row_security',relname,relrowsecurity,relforcerowsecurity)::text
+    FROM relations WHERE relrowsecurity OR relforcerowsecurity
+  UNION ALL
+  SELECT json_build_array('policy',tablename,policyname,permissive,cmd,
+    ARRAY(SELECT role_name FROM unnest(roles) AS role_name ORDER BY role_name COLLATE "C"),
+    qual,with_check)::text FROM pg_policies WHERE schemaname='ouf_mcp'
   UNION ALL
   SELECT json_build_array('column',r.relname,a.attname,a.attnum,format_type(a.atttypid,a.atttypmod),
     a.attnotnull,a.attidentity,a.attgenerated,pg_get_expr(d.adbin,d.adrelid))::text
@@ -104,7 +110,11 @@ def database_snapshot(engine_socket, binding, old, pg, *, batch_return=False):
     args = ["/usr/bin/docker", "--host", "unix://" + engine_socket, "exec", "-i", pg["Id"], "psql",
             "-XwqAt", "-v", "ON_ERROR_STOP=1", "-h", binding["socket"], "-p", str(url.port or 5432),
             "-U", role, "-d", name]
-    sql = SQL + (BATCH_RETURN_SQL if batch_return else "") + ");\nROLLBACK;"
+    sql = "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;\n"
+    if batch_return:
+        # PostgreSQL rejects reads subject to RLS instead of returning filtered rows.
+        sql += "SET LOCAL row_security=off;\n"
+    sql += SQL + (BATCH_RETURN_SQL if batch_return else "") + ");\nROLLBACK;"
     result = subprocess.run(args, input=sql.encode(), stdout=subprocess.PIPE,
                             stderr=subprocess.DEVNULL, timeout=12)
     require(result.returncode == 0 and len(result.stdout) <= 4 << 20, "DATABASE_READ_FAILED")

@@ -140,6 +140,20 @@ class Approval(unittest.TestCase):
                         for label in labels:
                             self.assertIn(label, run[1])
 
+    def test_mcp_batch_return_preserves_human_status_read_until_drained(self):
+        run = self.client("mcp-module-release", "intent", MODULE="mcp", RETURN_PLAN=STAMP)
+        facts = (
+            "chiudere gli ingressi batch sul Gateway che ammettono nuovo lavoro",
+            "source.analysis.plan con mode=BATCH_V1 e source.analysis.decide",
+            "Durante il drenaggio, mantenere disponibile sul Gateway source.analysis.read con view=STATUS",
+            "Rinnovare la delega HUMAN ripetendo la lettura prima della scadenza",
+            "A coda drenata, chiudere anche la lettura di stato batch sul Gateway",
+        )
+        self.review(run, "rollback", *facts)
+        for notice_or_summary in (run[0][0], run[1]):
+            positions = [notice_or_summary.index(fact) for fact in facts]
+            self.assertEqual(positions, sorted(positions))
+
     def test_mcp_batch_return_approval_and_receipt(self):
         wf = "mcp-module-release"
         self.review(self.client(wf, "intent", MODULE="mcp", RETURN_PLAN=STAMP), "rollback",

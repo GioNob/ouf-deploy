@@ -137,6 +137,30 @@ class NativeMCP(unittest.TestCase):
             before = observe(dict(admissionsClosed=False, writerFenced=False, drained=False))
             sql("REVOKE INSERT (state) ON ouf_mcp.analysis_batch_column FROM writer")
             observe(dict(admissionsClosed=True, writerFenced=False, drained=False))
+            with self.subTest("RLS cannot hide pending work or schema changes"):
+                sql("""CREATE POLICY hide_pending ON ouf_mcp.analysis_batch_column
+                    FOR SELECT USING (state <> 'PENDING');""")
+                with_policy = postgres.observe(rt, old)
+                sql("ALTER TABLE ouf_mcp.analysis_batch_column ENABLE ROW LEVEL SECURITY")
+                enabled = postgres.observe(rt, old)
+                visible = subprocess.check_output([*setup, "-At"], input=b"""
+                    SET ROLE app;
+                    SELECT count(*) FROM ouf_mcp.analysis_batch_column WHERE state='PENDING';
+                """)
+                self.assertEqual(visible.strip(), b"0")
+                with self.assertRaisesRegex(Held, "DATABASE_READ_FAILED"):
+                    rt.database(old, batch_return=True)
+                sql("ALTER POLICY hide_pending ON ouf_mcp.analysis_batch_column USING (true)")
+                changed = postgres.observe(rt, old)
+                sql("ALTER TABLE ouf_mcp.analysis_batch_column FORCE ROW LEVEL SECURITY")
+                forced = postgres.observe(rt, old)
+                self.assertNotEqual(before, with_policy)
+                self.assertNotEqual(with_policy, enabled)
+                self.assertNotEqual(enabled, changed)
+                self.assertNotEqual(changed, forced)
+            sql("""ALTER TABLE ouf_mcp.analysis_batch_column NO FORCE ROW LEVEL SECURITY;
+                ALTER TABLE ouf_mcp.analysis_batch_column DISABLE ROW LEVEL SECURITY;
+                DROP POLICY hide_pending ON ouf_mcp.analysis_batch_column;""")
             sql("UPDATE ouf_mcp.analysis_batch_column SET state='CLOSED'")
             observe(dict(admissionsClosed=True, writerFenced=False, drained=True))
             sql("REVOKE UPDATE (state) ON ouf_mcp.analysis_batch_column FROM writer")
