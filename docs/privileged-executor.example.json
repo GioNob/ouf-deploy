@@ -190,7 +190,15 @@
       },
       "migration": {
         "mode": "spring-flyway",
-        "rollbackCompatible": false
+        "rollbackCompatible": false,
+        "flyway": {
+          "postgresCid": "<approved PostgreSQL CID>",
+          "socket": "<absolute PostgreSQL socket directory>",
+          "urlEnv": "OUF_ONB_DB_URL",
+          "userEnv": "OUF_ONB_DB_USER",
+          "database": "<database identifier>",
+          "schema": "ouf_onboarding"
+        }
       },
       "readiness": {
         "path": "/actuator/health/readiness",

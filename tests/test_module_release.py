@@ -373,8 +373,17 @@ class ReleaseTest(unittest.TestCase):
 
         rt = self.rt
         old = rt.inspect(OLD)
-        self.p["migration"]["flyway"] = dict(postgresCid="3"*64, socket="/tmp", database="onboarding",
-                                             schema="ouf_onboarding", urlEnv="OUF_ONB_DB_URL", userEnv="OUF_ONB_DB_USER")
+        executor = json.loads((ROOT / "docs/privileged-executor.example.json").read_bytes())
+        standalone = json.loads((ROOT / "config/module-release/onboarding.example.json").read_bytes())
+        migration = executor["modules"]["onboarding"]["migration"]
+        self.assertEqual(migration, standalone["migration"])
+        migration["rollbackCompatible"] = True
+        self.assertIn("flyway", migration)
+        binding = migration["flyway"]
+        installation = dict(postgresCid="3" * 64, socket="/tmp", database="onboarding")
+        self.assertLessEqual(installation.keys(), binding.keys())
+        binding.update(installation)
+        self.p["migration"] = migration
         rows = [dict(version=str(n), script=f"V{n}__fixture.sql", type="SQL", checksum=n, success=True)
                 for n in (48, 49)]
         history = {"peer": "3"*64, "db": "42", "history": rows[:1]}
