@@ -3,8 +3,16 @@
 # Runbook R3 (task-43): emissione dell'autorizzazione 38 (supersedes 37) per la versione 38 della chiusura.
 # Uso:  bash r3-issue-v38.sh plan               (sola lettura, nessuna chiave)
 #       bash r3-issue-v38.sh apply <planSha256> (firma con la chiave installer, pubblica 38.json/38.signature.json)
+# Quota D-107: come root dalla consegna verificata, bash r3-issue-v38.sh quota --plan|--apply [argomenti issuer].
 set -euo pipefail
 umask 077
+
+if [[ ${1:-} == quota ]]; then
+  [[ $EUID == 0 ]] || { echo 'quota: root richiesto' >&2; exit 2; }
+  quota_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+  shift
+  exec /bin/bash "$quota_dir/r3-quota-transition.sh" issue "$@"
+fi
 
 mode=$(printf %s "${1:-}" | tr -d "[:space:]")
 hash=$(printf %s "${2:-}" | tr -d "[:space:]")
