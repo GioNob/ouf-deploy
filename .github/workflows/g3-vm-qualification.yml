@@ -1,0 +1,55 @@
+name: G3 VM qualification
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/g3-vm-qualification.yml'
+      - 'tests/vm/**'
+      - 'tests/test_g3_vm_harness.py'
+      - 'docs/OUF_G3_VM_QUALIFICATION.md'
+
+permissions:
+  contents: read
+
+jobs:
+  qualify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 29
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [r058/a, r058/b, r058/c]
+    env:
+      SCENARIO: ${{ matrix.scenario }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Select ephemeral directories
+        run: |
+          echo "VM_WORK=$RUNNER_TEMP/g3-vm" >> "$GITHUB_ENV"
+          echo "VM_RESULTS=$RUNNER_TEMP/receipts" >> "$GITHUB_ENV"
+      - name: Verify receipt and timeout logic
+        run: python3 -I -B -m unittest discover -s tests -p 'test_g3_vm_harness.py'
+      - name: Prepare authenticated packages and cloud image
+        timeout-minutes: 6
+        run: |
+          mkdir -m 700 "$VM_WORK" "$VM_RESULTS"
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils genisoimage debian-keyring acl
+          if [[ -c /dev/kvm ]]; then sudo setfacl -m "u:$(id -un):rw" /dev/kvm; fi
+          bash tests/vm/fetch-image.sh
+      - name: Exercise two guest boots
+        timeout-minutes: 20
+        run: bash tests/vm/run-scenario.sh "$SCENARIO"
+      - name: Report checks
+        if: always()
+        run: python3 tests/vm/receipts.py "$SCENARIO" "$VM_RESULTS" >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: g3-vm-${{ strategy.job-index }}
+          path: ${{ runner.temp }}/receipts/
+          if-no-files-found: error
