@@ -2,7 +2,7 @@
 
 from contextlib import ExitStack, contextmanager, redirect_stdout
 from copy import copy
-from http.client import HTTPConnection, HTTPException
+from http.client import HTTPConnection
 from io import BytesIO, StringIO
 import json
 import os
@@ -255,9 +255,10 @@ class AliasLauncher:
                 with case.container_network(gateway["State"]["Pid"]):
                     super().connect()
 
-        # Scope the fixture connection to the launcher and keep its retry exception types.
-        fixture_http = SimpleNamespace(client=SimpleNamespace(
-            HTTPConnection=FixtureHealth, HTTPException=HTTPException))
+        # Replace only the connection factory in the launcher's HTTP namespace.
+        fixture_http = SimpleNamespace(**vars(pipeline.http))
+        fixture_http.client = SimpleNamespace(**vars(pipeline.http.client))
+        fixture_http.client.HTTPConnection = FixtureHealth
 
         def renew(books, *, required=True):
             case.assertEqual(read(self.lease), {"state": "LEASE_READY", "leaseAuthorized": True})
