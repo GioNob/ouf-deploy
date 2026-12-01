@@ -47,7 +47,20 @@ Il claim è `/etc/ouf/deploy-snapshots/semantic-provider-quota-d107`. Conservare
 
 ### B1, acceptance e R3
 
-1. Usare l’owner della creazione per preparare un solo southbound `created`, con nome distinto, nuova transazione e lo stesso digest immagine. Conservare il predecessore e l’adapter. Usare il bind APISIX di `plan.candidateRoutes`, `plan.dataMount` in sola lettura e `plan.stateMount` scrivibile, con propagazione privata. Applicare la [regola MAC corrente](OUF_LEARNED_CONTAINER_MAC_INVARIANTS.md#revisione-del-19-novembre-2026) all’input di creazione e ai binding ARP di R3.
+1. Usare `scripts/create-semantic-provider-d107-southbound.py` come root, prima con `--plan`, poi con `--apply --plan-sha256` dopo la review. L’owner sceglie il nome distinto e la transazione di 32 cifre esadecimali. Il controller crea un solo southbound `created` con lo stesso digest immagine del predecessore e le reti, gli IP e gli alias del suo profilo accettato. Usa i bind di `plan.candidateRoutes`, `plan.dataMount` in sola lettura e `plan.stateMount` scrivibile con propagazione privata. Docker assegna le MAC secondo la [regola corrente](OUF_LEARNED_CONTAINER_MAC_INVARIANTS.md#revisione-del-19-novembre-2026).
+
+   ```bash
+   CREATE=(scripts/create-semantic-provider-d107-southbound.py "${W[@]}"
+           --migration-sha256 "$MIGRATION_SHA"
+           --acceptance "$PREDECESSOR_ACCEPTANCE" --acceptance-sha256 "$PREDECESSOR_ACCEPTANCE_SHA"
+           --name "$CANDIDATE_NAME" --transaction "$CANDIDATE_TRANSACTION"
+           --docker "$DOCKER" --docker-sha256 "$DOCKER_SHA" --docker-socket "$DOCKER_SOCKET"
+           --output-directory "$CREATE_OUTPUT")
+   python3 -I -B "${CREATE[@]}" --plan
+   python3 -I -B "${CREATE[@]}" --apply --plan-sha256 "$CREATE_PLAN_SHA"
+   ```
+
+   Usare il socket locale in forma `unix:///…` e una directory di output nuova sotto un genitore protetto. `result.json` contiene i binding `template` e `context` da copiare nell’indice A2. Se Docker rifiuta l’IP perché già assegnato al predecessore fermo, l’esito è `D107_CREATE_ADDRESS_CONFLICT`. Il caso è coperto in simulazione. La coesistenza dei due container con gli stessi IP richiede una prova sul Docker reale. Se la pubblicazione o la rimozione di compensazione fallisce, l’esito `HELD` riporta il CID da riconciliare prima di ogni nuovo tentativo.
 2. Per A2 usare un indice privato con i binding `{path, sha256}` di `acceptance` del predecessore, `template` OCI indipendente e `context` Docker del nuovo southbound. Il template mantiene i campi del predecessore e inserisce i due bind nelle posizioni OCI previste. `a2-plan` e `a2-stage` verificano il CID `created`, i suoi bind e la transazione. Conservano in `$CLAIM/a2` i nuovi riferimenti della coppia e il `candidate.json`, mantenendo la provenienza dell’adapter e del peer già accettati. Acquisire l’evidenza rootfs D-042 per il nuovo southbound e legare quella dell’adapter conservato al nuovo `aSuccessors`.
 3. Aggiungere all’indice B1 `rootfs` e `recreation` come binding del risultato D-042 e di `$CLAIM/a2/candidate.json`. `preparationA` usa `root`, `planSha256` e `files` (`manifest`, `result`, `semanticPeer`, `successors`) dei byte preparati da A2. `b1-plan` e `b1-stage` compilano e rileggono i bind. Il risultato è `$CLAIM/b1/result.json`.
 4. Usare `scripts/issue-semantic-provider-acceptance-v51.py` con `--plan`, poi `--apply --plan-sha256`, gli argomenti v5.1 della nuova generazione, `--recipes-result "$CLAIM/b1/result.json"`, `--recipes-result-sha256 "$RECIPES_SHA"` e `"${W[@]}"`. L’issuer verifica la custodia D-042 e firma l’acceptance senza autorizzare lease o start.
