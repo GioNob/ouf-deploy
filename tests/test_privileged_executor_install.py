@@ -390,7 +390,16 @@ class Bootstrap(unittest.TestCase):
         inst = self.inst
         self.install_fixture()
         if not self.native:
-            self.enterContext(patch.object(os, "geteuid", return_value=0, create=True))
+            class InstallerOS:
+                # Only the installer requires simulated root. The key belongs to the real test user.
+                @staticmethod
+                def geteuid():
+                    return 0
+
+                def __getattr__(self, name):
+                    return getattr(os, name)
+
+            self.enterContext(patch.object(inst, "os", InstallerOS()))
             self.enterContext(patch.object(inst, "sys", types.SimpleNamespace(
                 flags=types.SimpleNamespace(isolated=True), path=sys.path, modules=sys.modules)))
         if os.name == "nt":
