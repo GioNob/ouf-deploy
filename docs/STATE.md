@@ -4,6 +4,8 @@
 
 La revisione 63l-d rende durevole l’inibizione prima del piano, prepara i temporanei dell’emittente fuori dalla catena e applica il batch nft di ritiro con rilettura. Se il sigillo g2 cambia prima della firma, un nuovo piano riparte dalla testa N+1 e N+2 firma il sigillo corrente. Dopo la firma di N+2, un cambio prima del CAS richiede N+3. Le prove di ritorno dai tagli di upgrade rileggono anche lo stato con unità N+1 e wrapper N. La qualifica Linux e i due boot del banco restano da eseguire. [Contratto D-114](OUF_SEMANTIC_LEASE_KERNEL_G3.md#interfaccia-23-e-qualifica)
 
+Le quattro correzioni del triage CI della PR 242 sono nella worktree. L’issuer risolve il wrapper al momento della verifica, il replay R3 riproduce l’assenza del file di inibizione, `migration` usa la storia Git completa e la fixture D-107 include il valore predefinito di `lease_transition`. Le ricevute dei job interessati sono pendenti.
+
 ## Sprint 03/63k · tick e start del lease g3
 
 Il passo 2b aggiunge il rinnovo sotto lock e il controllo del sigillo in `operate`. Le prove portabili coprono entrambi i formati nft, le interruzioni e il diniego prima di Docker. La prova del rinnovo con nft reale è predisposta nella CI Linux. La composizione del passo 3 deve ancora collegare i consumatori alla testa e al supervisore installati. [Contratto e prove PET](OUF_SEMANTIC_LEASE_KERNEL_G3.md#tick-e-start-governato--passo-2b)

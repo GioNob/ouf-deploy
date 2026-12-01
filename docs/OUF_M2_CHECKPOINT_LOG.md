@@ -775,3 +775,7 @@ Il candidato locale aggiunge staging g3, CAS subordinato alla testa autenticata 
 ## 1 dicembre 2026 · sprint-03/63l-c · ritorno D-080
 
 La revisione locale collega composizione, issuer, supervisore e upgrade R3 alla transizione D-114. Il ritorno g2 mantiene la successione della catena e controlla il sigillo al CAS inverso. La CI include i tagli delle pubblicazioni e il ciclo portabile di esercizio, stop e riapertura con N+2. [Report 63l-c](../report-63l-c.md)
+
+## 2 dicembre 2026 · sprint-03/63l · triage CI della PR 242
+
+Il candidato locale ripristina la risoluzione del wrapper durante il controllo di configurazione che precede la lettura delle epoche. Le fixture modellano il file di inibizione assente e il valore predefinito D-107 di `lease_transition`. Il workflow della migrazione richiede la storia completa per leggere gli input sigillati. Su Windows passano i cinque replay R3, le 94 prove g3, la lettura del blob storico e il confronto degli argomenti D-107 con i parser. La qualifica dei job Linux resta pendente.

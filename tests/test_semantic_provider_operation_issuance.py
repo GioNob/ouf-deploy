@@ -216,6 +216,18 @@ class PortableTests(unittest.TestCase):
             receipts["1"] = {"operation": "delete"}
             self.assertEqual(gate.observe(root, head)[adapter]["1"]["cleanupReceipt"], receipts["1"])
 
+    def test_gate_uses_current_wrapper_for_custody_and_key_exclusion(self):
+        root = fixtures.PurePosixPath("/installation")
+        wrapper = fixtures.PurePosixPath("/fixture/wrapper")
+        with patch.object(gate, "WRAPPER", wrapper), patch.object(gate.I, "native_switch") as switch:
+            custody = switch.return_value.custody
+            custody.side_effect = FileNotFoundError
+            with self.assertRaisesRegex(A.OperationDenied, gate.CONFIGURATION):
+                gate.observe(root, {"decision": "OPERATE"})
+            custody.assert_called_once_with(wrapper, 0o755)
+            with self.assertRaisesRegex(A.OperationDenied, "PRIVATE_KEY_AS_PUBLIC_INPUT_FORBIDDEN"):
+                gate.exclude_keys(root, [wrapper])
+
 
 @unittest.skipUnless(NATIVE, "set OUF_OPERATION_ISSUANCE_NATIVE=1 under Linux root:root")
 class NativeTests(operation.Fixture):

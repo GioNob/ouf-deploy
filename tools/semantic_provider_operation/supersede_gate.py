@@ -14,17 +14,18 @@ CLEANUP = "ISSUE_SUPERSEDE_PREPARED_CLEANUP_PENDING"
 LOCK = "ISSUE_SUPERSEDE_OPERATION_LOCK_UNPROVEN"
 
 
-def exclude_keys(root, private_paths, wrapper=WRAPPER):
+def exclude_keys(root, private_paths, wrapper=None):
+    wrapper = WRAPPER if wrapper is None else wrapper
     require(all(root != key and root not in key.parents and key not in root.parents
                 and wrapper != key and key not in wrapper.parents for key in private_paths),
             "PRIVATE_KEY_AS_PUBLIC_INPUT_FORBIDDEN")
 
 
-def installed(root, head, wrapper_path=WRAPPER):
+def installed(root, head, wrapper_path=None):
     """Select the active wrapper's configuration and authenticate it before loading code."""
     try:
         custody = I.native_switch().custody
-        wrapper, _ = custody(wrapper_path, 0o755)
+        wrapper, _ = custody(WRAPPER if wrapper_path is None else wrapper_path, 0o755)
         code_root = I.wrapper_code_root(root, wrapper)
         expected = root if head["sequence"] == 1 else root / "versions" / str(head["sequence"])
         require(code_root == expected, CONFIGURATION)

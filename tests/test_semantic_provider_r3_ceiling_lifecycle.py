@@ -419,7 +419,10 @@ class Replay(unittest.TestCase):
         signature = f'{self.sequence}.signature.json'
         disk[str(root / 'authorization' / signature)] = (self.chain.directory / signature).read_bytes()
         def private(path, expected=None):
-            raw, _ = custody(PurePosixPath(Path(path).as_posix()), 0o600)
+            try:
+                raw, _ = custody(PurePosixPath(Path(path).as_posix()), 0o600)
+            except KeyError:
+                raise FileNotFoundError(path) from None
             if expected is not None:
                 self.assertEqual(C.sha(raw), expected)
             return raw
