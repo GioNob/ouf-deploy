@@ -808,6 +808,11 @@ class RoundTrip(unittest.TestCase):
     def test_successive_next_from_29_and_signed_return_to_its_predecessor(self):
         self.round_trip(signed=True, migrations=["V13.sql"], next_mode="successive")
 
+    def test_semantic_return_on_38_restores_the_predecessor_from_36(self):
+        self.round_trip(signed=True, migrations=["V25__discovery_candidate_pages.sql",
+                                                 "V26__semantic_review_batch.sql"],
+                        source_sequence=36)
+
     def test_next_release_finishes_partial_pointer_archival(self):
         self.round_trip(signed=True, migrations=["V13.sql"], next_mode="archive")
 
@@ -983,7 +988,7 @@ class RoundTrip(unittest.TestCase):
                 self.round_trip(signed=True, migrations=["V13.sql"], next_mode=mode)
 
     def round_trip(self, signed, prove=False, migrations=None, interrupted=False, restart=False, next_mode=None,
-                   exercise=None, backend_dns=False, dns_collision_after_sign=False):
+                   exercise=None, backend_dns=False, dns_collision_after_sign=False, source_sequence=27):
         from contextlib import ExitStack
         from types import SimpleNamespace
         with tempfile.TemporaryDirectory() as d, ExitStack() as patches:
@@ -994,6 +999,8 @@ class RoundTrip(unittest.TestCase):
             patches.enter_context(patch.object(pipeline, "verified", side_effect=lambda *args: nullcontext(None)))
             old = frame()
             old["Config"]["Image"] = "fixture:original"
+            if source_sequence == 36:
+                old["Config"]["Env"][0] = "OUF_DISCOVERY_WORKER_ENABLED=true"
             stable = "semantic-registry"
             if backend_dns:
                 endpoint = old["NetworkSettings"]["Networks"]["fixture"]
@@ -1029,7 +1036,7 @@ class RoundTrip(unittest.TestCase):
             admission = patches.enter_context(patch.object(pipeline, "admit",
                 return_value={"ci": {"imageId": new_image, "zipSha256": "1"*64},
                               "migrations": ["V12__baseline.sql", *(migrations or [])], "newMigrations": migrations}))
-            head = SimpleNamespace(version=27, profile=original, waiting=False)
+            head = SimpleNamespace(version=source_sequence, profile=original, waiting=False)
             store.save(root / "status", {"state":"ACTIVE"})
             counts = []
             tables = []
@@ -1151,7 +1158,7 @@ class RoundTrip(unittest.TestCase):
                 def probe_preflight(version, cid):
                     books = c.source_probe(c.books)
                     if release_next:
-                        self.assertEqual(books.probe_source, root / {28: "103", 29: "202"}[version])
+                        self.assertEqual(books.probe_source, root / {28: "103", 29: "202", 36: "100"}[version])
                     return "preflight"
                 c.probe_preflight = probe_preflight
                 c.queue.snapshot.return_value = []
@@ -1420,6 +1427,38 @@ class RoundTrip(unittest.TestCase):
                 return exercise(SimpleNamespace(root=root, cfg=cfg, head=head, engine=engine, counts=counts,
                     containers=containers, process_kinds=process_kinds, old=old_id, new=new_id,
                     make_cutover=make_cutover, configure_next=configure_next, stop=stop_book, clock=clock))
+
+            if source_sequence == 36:
+                baseline_migrations = ["V24__baseline.sql"]
+                baseline = root / "100"
+                baseline.mkdir()
+                previous_plan = {"successorImage": {"ci": {"imageId": old["Image"]},
+                                                    "migrations": baseline_migrations}}
+                store.save(baseline / "plan", previous_plan)
+                store.save(baseline / "stage", {"cid": old_id, "profile": original})
+                completed = {"head": 36, "pointers": {
+                    "forward": {"run": baseline.name, "plan": mandate.digest(previous_plan)},
+                    "forward-stage": {"run": baseline.name}}}
+                store.save(baseline / "closed-forward", completed)
+                store.save(root / "completed-forward", {"run": baseline.name, "archive": mandate.digest(completed)})
+                cfg["nextSuccessorImage"] = cfg.pop("successorImage")
+                cfg["nextSuccessorImage"]["predecessorMigrations"] = baseline_migrations
+                admission.return_value["migrations"] = baseline_migrations + migrations
+
+                scenario("105", "forward", 37, new_id, release_next=True)
+                self.assertEqual(containers[old_id]["Name"], "/saved-v36")
+                self.assertEqual(containers[new_id]["Image"], new_image)
+                scenario("106", "return", 38, old_id, release_next=True)
+
+                self.assertEqual(head.profile, original)
+                self.assertEqual((containers[old_id]["Name"], containers[old_id]["Image"]), ("/app", old["Image"]))
+                self.assertTrue(containers[old_id]["State"]["Running"])
+                self.assertEqual(containers[new_id]["State"]["Status"], "exited")
+                self.assertEqual(counts, [("stop", 36), ("issue", 37), ("upgrade", 37), ("start", 37),
+                                          ("signal", new_id), ("probe", 37), ("stop", 37), ("issue", 38),
+                                          ("upgrade", 38), ("start", 38), ("signal", old_id), ("probe", 38)])
+                self.assertEqual(store.read(root / "last-closed")["run"], "106")
+                return
 
             scenario("101","forward",28,new_id,stop_at_gate=True)
             if signed:
