@@ -1,5 +1,5 @@
 """Fail-closed release profiles and the isolated 58q library."""
-from contextlib import ExitStack, contextmanager, chdir, nullcontext, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, contextmanager, chdir, redirect_stderr, redirect_stdout
 from functools import partial
 import base64
 import hashlib
@@ -931,12 +931,7 @@ class InstalledDeltaTest(unittest.TestCase):
         self.old_journal.mkdir()
         self.receipt = self.old_journal / "receipt"
         self.receipt.write_bytes(b"retained receipt")
-        if not case.native:
-            self.enterContext(patch.object(os, "geteuid", return_value=0, create=True))
-            self.enterContext(patch.object(case.inst, "sys", SimpleNamespace(
-                flags=SimpleNamespace(isolated=True), path=sys.path, modules=sys.modules)))
-        if os.name == "nt":
-            self.enterContext(patch.object(case.inst, "installation_lock", nullcontext))
+        case.prepare_installer_cli()
 
     def cli(self, mode, *args):
         out, err = io.StringIO(), io.StringIO()

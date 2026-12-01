@@ -386,9 +386,8 @@ class Bootstrap(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "PROTECTED_INSTALL_STATE"):
             inst.manifest(self.files)
 
-    def test_apply_rechecks_digest_under_lock(self):
+    def prepare_installer_cli(self):
         inst = self.inst
-        self.install_fixture()
         if not self.native:
             class InstallerOS:
                 # Only the installer requires simulated root. The key belongs to the real test user.
@@ -404,6 +403,11 @@ class Bootstrap(unittest.TestCase):
                 flags=types.SimpleNamespace(isolated=True), path=sys.path, modules=sys.modules)))
         if os.name == "nt":
             self.enterContext(patch.object(inst, "installation_lock", nullcontext))
+
+    def test_apply_rechecks_digest_under_lock(self):
+        inst = self.inst
+        self.install_fixture()
+        self.prepare_installer_cli()
         def cli(mode, *args):
             output = io.StringIO()
             with patch.object(sys, "argv", ["install", mode, str(self.path), *args]), redirect_stdout(output):
