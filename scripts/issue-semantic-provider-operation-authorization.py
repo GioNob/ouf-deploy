@@ -396,8 +396,10 @@ def execute_transition(args, progress, clock):
             lease_transition.verify_staging(change, files, issuing=True, payload_pending=payload_pending)
             reader.verify()
             T.durable_file(signature_path, envelope)
-            T.durable_file(payload_path, raw)
-            T.durable_file(published_signature, envelope)
+            # Inventory is strict even during recovery. Stage outside the chain,
+            # on its installation filesystem, before each exclusive rename.
+            T.durable_file(payload_path, raw, temporary_directory=chain.parent)
+            T.durable_file(published_signature, envelope, temporary_directory=chain.parent)
         J.sync_verified(boot, payload_path, raw, 'OPERATION_READBACK_DRIFT')
         J.sync_verified(boot, published_signature, boot.private(signature_path), 'OPERATION_READBACK_DRIFT')
         head = authorization_head(args, M, settings, clock)

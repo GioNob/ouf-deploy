@@ -323,7 +323,8 @@ def transition_observation(args, claim=None):
         require(not Path(relative).is_absolute() and '..' not in Path(relative).parts, L.DRIFT)
         boot.private(Path(receipt['directory']) / relative, expected)
     if claim is None or os.path.lexists(T.fence_path(pointer_path)):
-        require(boot.document(boot.private(T.fence_path(pointer_path))) == L.fence(change), L.DRIFT)
+        token = boot.document(boot.private(T.fence_path(pointer_path)))
+        require(T.matches_fence(token, change['plan']), L.DRIFT)
     row = boot.document(boot.private(owner['journalFile']))
     if T.generation(owner) == 3:
         from tools.semantic_lease_kernel_migration import g3_contract as G

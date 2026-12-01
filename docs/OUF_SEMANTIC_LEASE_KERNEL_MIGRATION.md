@@ -307,8 +307,10 @@ g2. Il percorso `--to-generation 3` aggiunge `--g3-profile` e
 custodia provengono dal manifesto e dalle directory della migrazione.
 
 Il plan usa un netns separato per l'impronta indipendente. L'apply approvato
-con `--plan-sha256` conserva il piano e l'inibizione di start e rinnovo,
-crea la coppia vuota g3 accanto a quella g2 e pubblica il candidato owner.
+con `--plan-sha256` pubblica prima l'inibizione di start e rinnovo con una
+copia del piano approvato. Poi pubblica `plan.json`, crea la coppia vuota g3
+accanto a quella g2 e pubblica il candidato owner. Se il processo si ferma
+prima di `plan.json`, apply e restore recuperano il piano dall'inibizione.
 `--switch` con lo stesso digest richiede N+1 corrente, completa il journal
 iniziale, il profilo di boot e la ricevuta, poi verifica i binding sotto
 lock prima del CAS. La ripresa riusa i byte pubblicati. `--restore` verifica
@@ -330,8 +332,10 @@ il digest della testa autenticata.
 1. Usare l'issuer R3 con `--supersede --lease-transition --plan`. Conservare
    il digest e applicare con `--apply --plan-sha256`, con i medesimi input.
    L'issuer rende durevoli il claim e la firma preparata prima di pubblicare
-   payload e firma in catena. Dopo un'interruzione ripresentare lo stesso
-   comando di apply. Solo l'issuer, sotto lock, può autenticare il
+   payload e firma in catena. Prepara i temporanei nella radice di
+   installazione, fuori dalla directory delle autorizzazioni. Dopo
+   un'interruzione ripresentare lo stesso comando di apply. Solo l'issuer,
+   sotto lock, può autenticare il
    predecessore di un payload parziale che coincide con il claim.
 2. Eseguire `--switch` della migrazione con il digest della migrazione. Il
    CAS confronta il puntatore, la testa corrente e la ricevuta durevole.
@@ -368,8 +372,11 @@ l'inibizione. Il wrapper R3 può essere ancora sulla versione N quando la
 testa N+1 è corrente. L'upgrade del ritorno verifica i collegamenti della
 catena e la closure effettivamente installata.
 
-Il CAS inverso rilegge entrambi i listati g2. Se il reboot cambia il
-sigillo dopo N+2, il CAS risponde `LEASE_KERNEL_REVERSE_SEAL_CHANGED`.
+L'emittente e il CAS inverso rileggono entrambi i listati g2. Se il reboot
+cambia il sigillo prima della firma di N+2, l'emittente rifiuta il tentativo.
+Preparare un nuovo piano in directory distinte. La testa resta N+1 e N+2
+firma il sigillo corrente. Se il sigillo cambia dopo N+2, il CAS risponde
+`LEASE_KERNEL_REVERSE_SEAL_CHANGED`.
 Preparare un nuovo plan di ritorno in directory distinte. N+3 deve
 succedere a N+2 e firmare il sigillo corrente. I file e il binding di N+2
 rimangono nella catena.

@@ -71,7 +71,8 @@ class Fixture(NativeG3):
                    'state': 'QUIESCED', 'leaseAuthorized': False, 'startAuthorized': False,
                    'leaseAddresses': [[] for _ in self.owner['kernel']['providerFlows']]}
         self.api.write_once(self.old / 'journal.json', B.canonical(journal))
-        receipt = {'generation': 2, 'directory': str(self.old), 'runner': 'boot-runner-v2.py',
+        receipt = {'schema': 'ouf.semantic-lease-kernel-generation.v1', 'generation': 2,
+                   'predecessorTableName': source[:-3], 'directory': str(self.old), 'runner': 'boot-runner-v2.py',
                    'closure': {'boot-runner-v2.py': B.sha(runner_bytes)},
                    'configurationHash': B.digest(self.owner)}
         self.api.write_once(self.old / 'receipt.json', B.canonical(receipt))
@@ -97,8 +98,8 @@ class Fixture(NativeG3):
         replace = B.cas
         load_journal = runner._journal_module
 
-        def publish(path, raw):
-            durable(path, raw, self.api)
+        def publish(path, raw, **options):
+            durable(path, raw, self.api, **options)
             self.after(Path(path).name)
 
         def cas(path, before, after):
@@ -140,7 +141,7 @@ class Fixture(NativeG3):
                 } | {'boot-runner-v3.py': (directory / 'boot_runner_v3.py').read_bytes()}
 
     def bindings(self):
-        return {'sourceHashes': {k: B.sha(v) for k, v in self.delivered_sources().items()}}
+        return {'claim': str(self.work), 'sourceHashes': {k: B.sha(v) for k, v in self.delivered_sources().items()}}
 
     def source(self):
         B.need(self.api.held == ['writer'], T.DRIFT)
@@ -153,16 +154,18 @@ class Fixture(NativeG3):
     def compile(self, kernel):
         return kernel['tableName']
 
-    def batch(self, name):
-        self.pairs[name] = tables(name)
-        self.after('nft-create')
+    def batch(self, raw):
+        if raw.startswith('delete table '):
+            name = raw.split()[3]
+            B.need(raw == f'delete table inet {name}\ndelete table bridge {name}\n', T.DRIFT)
+            del self.pairs[name]
+            self.after('nft-delete')
+        else:
+            self.pairs[raw] = tables(raw)
+            self.after('nft-create')
 
     def tables(self, kernel):
         return self.pairs.get(kernel['tableName'])
-
-    def delete(self, kernel):
-        del self.pairs[kernel['tableName']]
-        self.after('nft-delete')
 
     def head(self):
         B.need(self.api.held == ['writer'], T.DRIFT)
@@ -359,6 +362,52 @@ class Migration(unittest.TestCase):
                 T.restore(io, plan, digest)
                 self.assertEqual(set(io.pairs), {'lease_g2'})
 
+    def test_first_durable_publication_blocks_g2_before_plan(self):
+        from tools.semantic_lease_kernel_migration.cli import g3_operation
+        from tools.semantic_provider_r3.lease_kernel_g3 import submission_gate
+
+        for recover in ('apply', 'restore'):
+            with self.subTest(recover=recover), self.fixture() as io:
+                plan = T.plan(io)
+                digest = plan['planSha256']
+                after = io.after
+
+                def stop_at_first_publication(name):
+                    if io.cut == 'first-publication' and name in ('plan.json', io.fence.name):
+                        io.cut = name
+                    after(name)
+
+                io.after = stop_at_first_publication
+                io.api.tables = lambda _, name: io.pairs.get(name)
+                coordinator = {'bootPointer': str(io.pointer_path), 'commonLockPath': io.owner['commonLockFile'],
+                               'ownerConfiguration': {'sha256': B.digest(io.owner)}}
+                approved = {'generation': 2, 'structureHash': io.owner['expectedStructureHash']}
+                journal = B.document(B.private(io.owner['journalFile']))
+
+                def verify_start():
+                    with submission_gate(coordinator, approved, io.owner, journal, lambda _: io.previous,
+                                         api=io.api) as verify:
+                        verify()
+
+                verify_start()
+                io.cut = 'first-publication'
+                with self.assertRaises(Cut):
+                    T.stage(io, plan, digest)
+                with self.assertRaisesRegex(ValueError, 'TRANSITION_IN_PROGRESS'):
+                    verify_start()
+                self.assertEqual(io.effects, [io.fence.name])
+                self.assertFalse(io.work.exists())
+                self.assertEqual(io.pointer(), io.original_pointer)
+                args = SimpleNamespace(operation='migrate', plan=False, apply=recover == 'apply',
+                                       restore=recover == 'restore', finalize=False, switch=False, plan_sha256=digest)
+                with patch('tools.semantic_lease_kernel_migration.native_g3.NativeG3', return_value=io):
+                    g3_operation(args)
+                    if args.apply:
+                        args.apply, args.restore = False, True
+                        g3_operation(args)
+                self.assertEqual(set(io.pairs), {'lease_g2'})
+                verify_start()
+
     def test_return_without_resuming_stage_and_resume_interrupted_return(self):
         for stage_cut, return_cut in (('plan.json', 'restore-receipt.json'), ('nft-create', 'nft-delete')):
             with self.subTest(stage_cut=stage_cut, return_cut=return_cut), self.fixture() as io:
@@ -538,6 +587,48 @@ class Migration(unittest.TestCase):
             io.upgraded = True
             T.finalize_return(io, third, third['planSha256'])
             self.assertEqual(B.sealed_receipt(io.pointer_path)[1]['generation'], 2)
+
+    def test_unsigned_return_replans_on_the_same_g3_head_after_seal_changes(self):
+        from tools.semantic_provider_r3 import lease_transition as issuer
+
+        with self.fixture() as io:
+            forward, stage = self.staged(io)
+            io.sign(stage, forward)
+            selected = T.switch(io, forward, forward['planSha256'])
+            reverse = T.return_plan(io, forward)
+            target = T.stage_return(io, reverse, reverse['planSha256'])
+            prior = io.current
+            claim = io.return_work
+            old_stage = (claim / 'staged.json').read_bytes()
+
+            def verify_for_signature(plan, target):
+                change = {'plan': plan, 'stage': target, 'claim': str(io.return_work),
+                          'forward': forward, 'pointer': str(io.pointer_path)}
+                files = {issuer.PLAN: B.canonical(plan), issuer.STAGE: B.canonical(target),
+                         'coordinator': B.canonical(target['owner'])}
+                issuer.verify_staging(change, files, issuing=True)
+
+            io.boot_id = NOW
+            io.pairs['lease_g2']['inet']['nftables'][1]['table']['handle'] += 500
+            with self.assertRaisesRegex(A.OperationDenied, T.STALE_SEAL):
+                verify_for_signature(reverse, target)
+            self.assertEqual(io.current, prior)
+            self.assertEqual(io.pointer(), selected)
+
+            io.return_work = io.root / 'replanned-claim'
+            io.return_generation = io.root / 'replanned-target'
+            following = T.return_plan(io, forward)
+            self.assertEqual(following['previousHead'], prior)
+            candidate = T.stage_return(io, following, following['planSha256'])
+            verify_for_signature(following, candidate)
+            io.sign_return(candidate)
+            self.assertEqual(io.current['sequence'], prior['sequence'] + 1)
+            self.assertEqual(io.current['authorization']['lease']['leaseStructureHash'], io.return_structure())
+            self.assertEqual((claim / 'staged.json').read_bytes(), old_stage)
+            T.switch_return(io, following, following['planSha256'])
+            io.upgraded = True
+            T.finalize_return(io, following, following['planSha256'])
+            T.require_open(io.pointer_path)
 
 
 if __name__ == '__main__':

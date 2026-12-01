@@ -148,9 +148,14 @@ def g3_operation(args):
         try:
             plan = B.document(B.private(io.work / 'plan.json'))
         except FileNotFoundError:
-            plan = T.plan(io)
+            plan = io.held_plan(T.SCHEMA) if os.path.lexists(io.fence) else T.plan(io)
         return {**T.stage(io, plan, args.plan_sha256), 'status': 'LEASE_KERNEL_G3_STAGED'}
-    plan = B.document(B.private(io.work / 'plan.json'))
+    try:
+        plan = B.document(B.private(io.work / 'plan.json'))
+    except FileNotFoundError:
+        if not args.restore:
+            raise
+        plan = io.held_plan(T.SCHEMA)
     if args.switch:
         pointer = T.switch(io, plan, args.plan_sha256)
         return {'status': 'LEASE_KERNEL_G3_SELECTED', 'pointerSha256': B.sha(pointer.encode('ascii'))}

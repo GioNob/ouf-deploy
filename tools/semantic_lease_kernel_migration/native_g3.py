@@ -147,33 +147,48 @@ class NativeG3(Native):
         try:
             existing = B.private(self.work / 'plan.json')
         except FileNotFoundError:
-            return False
+            if not os.path.lexists(self.fence):
+                return False
+            self.verify_fence(planned)
+            self.verify_claim_source(planned)
+            self.claim(planned)
+            return True
         B.need(existing == B.canonical(planned), T.DRIFT)
         J.sync_verified(B, self.work / 'plan.json', existing, T.DRIFT)
         if not os.path.lexists(self.fence) and not self.restored(planned):
-            B.need(self.head() == planned['source']['head'] and self.pointer() == planned['source']['pointer'],
-                   T.DRIFT)
-            self.verify_g2_idle(planned)
-            self.verify_installed_stopped(planned['source']['head'], planned['source']['cids'])
+            self.verify_claim_source(planned)
             self.write_fence(planned)
         return True
 
-    def write_fence(self, planned):
-        T.durable_file(self.fence, B.canonical(self.fence_value(planned)))
+    def verify_claim_source(self, planned):
+        source = planned['source']
+        B.need(self.head() == source['head'] and self.pointer() == source['pointer'], T.DRIFT)
+        self.verify_g2_idle(planned)
+        self.verify_installed_stopped(source['head'], source['cids'])
 
-    def fence_value(self, planned):
-        if planned['schema'] == T.RETURN:
-            return {'schema': T.RETURN, 'claim': str(self.return_work), 'planSha256': planned['planSha256'],
-                    'forwardPlanSha256': planned['forward']['planSha256']}
-        return {'schema': T.SCHEMA, 'claim': str(self.work), 'planSha256': planned['planSha256']}
+    def write_fence(self, planned):
+        if os.path.lexists(self.fence):
+            self.verify_fence(planned)
+        else:
+            T.durable_file(self.fence, B.canonical(T.fence_record(planned)))
+
+    def held_plan(self, schema):
+        token = B.document(B.private(self.fence))
+        plan = token.get('plan')
+        B.need(plan is not None and plan['schema'] == schema and token == T.fence_record(plan), T.DRIFT)
+        M.validate_plan(plan)
+        return plan
 
     def claim(self, planned):
+        self.write_fence(planned)
         T.durable_directory(self.work)
         T.durable_file(self.work / 'plan.json', B.canonical(planned))
-        self.write_fence(planned)
 
     def verify_fence(self, planned):
-        J.sync_verified(B, self.fence, B.canonical(self.fence_value(planned)), T.DRIFT)
+        raw = B.private(self.fence)
+        value = B.document(raw)
+        B.need(T.matches_fence(value, planned) and B.canonical(value) == raw, T.DRIFT)
+        J.sync_verified(B, self.fence, raw, T.DRIFT)
 
     def put(self, path, value):
         raw = B.canonical(value)
@@ -365,7 +380,7 @@ class NativeG3(Native):
                    {'planSha256': planned['planSha256'], 'kernel': kernel}
                    and G.policy_footprint(pair, planned['source']['nftProfile']) == planned['footprint'], T.DRIFT)
             self.record_instance(pair)
-            self.delete(kernel)
+            self.batch(self.delete(kernel))
             B.need(self.tables(kernel) is None, T.DRIFT)
 
     def mark_restored(self, planned):
@@ -408,7 +423,7 @@ class NativeG3(Native):
             self.verify_g2_pair(pair)
             proof = self.work / ('retiring-g2-' + J.current_boot_id() + '.json')
             B.need(B.document(B.private(proof)) == {'structure': B.digest(B.structure(pair))}, T.DRIFT)
-            self.delete(old)
+            self.batch(self.delete(old))
             B.need(self.tables(old) is None, T.DRIFT)
 
     def mark_finalized(self, planned, head, pointer):
@@ -517,20 +532,44 @@ class NativeG3(Native):
         self.put(self.return_work / 'plan.json', plan)
 
     def ensure_return_fence(self, forward, plan):
-        desired = B.canonical(self.fence_value(plan))
         try:
             old = B.private(self.fence)
         except FileNotFoundError:
             self.write_fence(plan)
         else:
-            if old != desired:
-                token = B.document(old)
-                B.need(token == self.fence_value(forward) or
-                       (token['schema'] == T.RETURN and token['forwardPlanSha256'] == forward['planSha256']
-                        and plan['previousHead']['authorization']['lease']['ownerConfigurationSha256'] ==
-                        B.document(B.private(Path(token['claim']) / 'staged.json'))['ownerSha256']), T.DRIFT)
-                B.cas(self.fence, old, desired)
+            token = B.document(old)
+            if not T.matches_fence(token, plan):
+                if not T.matches_fence(token, forward):
+                    self.verify_previous_return(token, forward, plan)
+                B.cas(self.fence, old, B.canonical(T.fence_record(plan)))
         self.verify_fence(plan)
+
+    def verify_previous_return(self, token, forward, plan):
+        B.need(token['schema'] == T.RETURN and token['forwardPlanSha256'] == forward['planSha256'], T.DRIFT)
+        claim = B.safe(token['claim'])
+        try:
+            previous = B.document(B.private(claim / 'plan.json'))
+        except FileNotFoundError:
+            previous = token['plan']
+        M.validate_plan(previous)
+        B.need(previous['schema'] == T.RETURN and previous['forward'] == forward
+               and T.matches_fence(token, previous), T.DRIFT)
+        try:
+            target = B.document(B.private(claim / 'staged.json'))
+        except FileNotFoundError:
+            target = None
+        if target is not None:
+            owner_path = Path(previous['bindings']['generation']) / 'coordinated-configuration.json'
+            B.need(target['schema'] == T.RETURN and target['planSha256'] == previous['planSha256']
+                   and target['ownerPath'] == str(owner_path)
+                   and B.private(owner_path, target['ownerSha256']) == B.canonical(target['owner']), T.DRIFT)
+        head = plan['previousHead']
+        if head == previous['previousHead']:
+            seal = previous['beforeStructure'] if target is None else target['owner']['expectedStructureHash']
+            B.need(plan['beforeStructure'] != seal, T.DRIFT)
+        else:
+            B.need(target is not None, T.DRIFT)
+            T.successor(previous, head, target)
 
     def stage_return(self, plan):
         forward = plan['forward']

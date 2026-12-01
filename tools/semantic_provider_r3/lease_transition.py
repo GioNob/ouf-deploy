@@ -75,14 +75,6 @@ def from_files(files, document):
                     A.sha(files['coordinator']))
 
 
-def fence(transition):
-    plan = transition['plan']
-    value = {'schema': plan['schema'], 'claim': transition['claim'], 'planSha256': plan['planSha256']}
-    if plan['schema'] == T.RETURN:
-        value['forwardPlanSha256'] = transition['forward']['planSha256']
-    return value
-
-
 def verify_staging(transition, files, *, issuing=False, payload_pending=False):
     """Read immutable stage bytes and, before issuance, the exact held fence."""
     plan, stage = transition['plan'], transition['stage']
@@ -93,7 +85,7 @@ def verify_staging(transition, files, *, issuing=False, payload_pending=False):
     if not issuing:
         return
     pointer = transition['pointer']
-    A.require(boot.document(boot.private(T.fence_path(pointer))) == fence(transition), DRIFT)
+    A.require(T.matches_fence(boot.document(boot.private(T.fence_path(pointer))), plan), DRIFT)
     expected = plan['expectedPointer'] if plan['schema'] == T.RETURN else plan['source']['pointer']
     A.require(boot.private(pointer) == expected.encode('ascii'), 'BOOT_POINTER_CHANGED')
     if plan['schema'] == T.RETURN and not payload_pending:

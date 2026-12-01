@@ -20,19 +20,36 @@ def require_open(pointer, api=boot):
     return g3_journal.require_open(pointer, api)
 
 
-def durable_file(path, raw, api=boot):
+def fence_token(plan):
+    token = {'schema': plan['schema'], 'claim': plan['bindings']['claim'], 'planSha256': plan['planSha256']}
+    if plan['schema'] == RETURN:
+        token['forwardPlanSha256'] = plan['forward']['planSha256']
+    return token
+
+
+def fence_record(plan):
+    return {**fence_token(plan), 'plan': plan}
+
+
+def matches_fence(value, plan):
+    return value == fence_token(plan) or value == fence_record(plan)
+
+
+def durable_file(path, raw, api=boot, *, temporary_directory=None):
     """Publish complete bytes and finish a previous rename's missed fsync."""
     from .boot_runner_v3 import _rename_exclusive
 
     try:
         existing = api.private(path)
     except FileNotFoundError:
-        temporary = path.with_name('.lease-transition-' + uuid4().hex)
+        temporary = (temporary_directory or path.parent) / ('.lease-transition-' + uuid4().hex)
         api.write_once(temporary, raw)
         _rename_exclusive(temporary, path)
     else:
         api.need(existing == raw, DRIFT)
     g3_journal.sync_verified(api, path, raw, DRIFT)
+    if temporary_directory is not None:
+        api.sync(temporary_directory)
 
 
 def durable_directory(path, api=boot):
@@ -217,11 +234,13 @@ def stage_return(io, plan, digest):
     with io.locks():
         forward = approve_return(io, plan, digest)
         boot.need(io.head() == plan['previousHead'] and io.pointer() == plan['expectedPointer'], DRIFT)
-        if not io.return_claimed(plan):
+        claimed = io.return_claimed(plan)
+        if not claimed:
             boot.need(_return_plan(io, forward) == plan, DRIFT)
-            io.claim_return(plan)
         io.verify_return_quiescence(forward, io.staged(forward), plan['previousHead'])
         io.ensure_return_fence(forward, plan)
+        if not claimed:
+            io.claim_return(plan)
         return io.stage_return(plan)
 
 
