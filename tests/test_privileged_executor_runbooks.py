@@ -49,6 +49,24 @@ class RunbookPaths(unittest.TestCase):
                 previous = (BOOKS / f"r3-{op}-v37.sh").read_text(encoding="utf-8")
                 expected = re.sub(r"\bv37\b|\b37\b", lambda match: match[0][:-2] + "38", previous)
                 expected = expected.replace("supersedes 36", "supersedes 37")
+                # Keep the whole-file comparison, including the exact quota-only prologue.
+                setup = "set -euo pipefail\numask 077\n\n"
+                header, body = expected.split(setup, 1)
+                controller_args = "issuer" if op == "issue" else "upgrade"
+                quota_usage = (
+                    f"# Quota D-107: come root dalla consegna verificata, bash r3-{op}-v38.sh "
+                    f"quota --plan|--apply [argomenti {controller_args}].\n"
+                )
+                quota_dispatch = f'''\
+if [[ ${{1:-}} == quota ]]; then
+  [[ $EUID == 0 ]] || {{ echo 'quota: root richiesto' >&2; exit 2; }}
+  quota_dir=$(cd -- "$(dirname -- "${{BASH_SOURCE[0]}}")" && pwd -P)
+  shift
+  exec /bin/bash "$quota_dir/r3-quota-transition.sh" {op} "$@"
+fi
+
+'''
+                expected = header + quota_usage + setup + quota_dispatch + body
                 current = (BOOKS / f"r3-{op}-v38.sh").read_bytes()
                 self.assertEqual(current.replace(b"\r\n", b"\n"), expected.encode("utf-8"))
 

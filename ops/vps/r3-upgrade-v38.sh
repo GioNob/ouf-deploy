@@ -3,8 +3,16 @@
 # Runbook R3 (task-43): aggiornamento governato alla versione 38 (provider fermo, nessun container avviato).
 # Prerequisito: r3-issue-v38.sh apply eseguito (autorizzazione 38 OPERATE).
 # Uso:  bash r3-upgrade-v38.sh plan | apply <planSha256>
+# Quota D-107: come root dalla consegna verificata, bash r3-upgrade-v38.sh quota --plan|--apply [argomenti upgrade].
 set -euo pipefail
 umask 077
+
+if [[ ${1:-} == quota ]]; then
+  [[ $EUID == 0 ]] || { echo 'quota: root richiesto' >&2; exit 2; }
+  quota_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+  shift
+  exec /bin/bash "$quota_dir/r3-quota-transition.sh" upgrade "$@"
+fi
 
 mode=$(printf %s "${1:-}" | tr -d "[:space:]")
 hash=$(printf %s "${2:-}" | tr -d "[:space:]")

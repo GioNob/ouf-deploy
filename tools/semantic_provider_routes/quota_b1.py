@@ -85,7 +85,18 @@ def observe_candidate(frame, policy, predecessor, cid, migration_sha256):
             'policySha256': R.sha(R.canonical(policy))}
 
 
-def prepare_a2(pins, accepted, candidate, frame, folder):
+def retained_adapter(frame, row, policy, transaction):
+    M.live_mounts(frame, policy)
+    R.require(frame['Id'] == row['containerId'] and frame['Image'] == row['imageId']
+              and frame['Config']['Labels'][OWNER_LABEL] == transaction
+              and frame['HostConfig']['Runtime'] == 'ouf-semantic-admitted-v2'
+              and frame['State']['Status'] == 'exited'
+              and re.fullmatch(r'\d{4}-\d\d-\d\dT.+Z', frame['State']['StartedAt'])
+              and not frame['State']['StartedAt'].startswith('0001-01-01T'),
+              'QUOTA_ADAPTER_NOT_RETAINED')
+
+
+def prepare_a2(pins, accepted, candidate, frame, folder, acceptance, adapter_policy, south_policy):
     previous = accepted['preparationA']['files']
     successors = bound(previous['successors'])
     peer = bound(previous['semanticPeer'])
@@ -100,10 +111,13 @@ def prepare_a2(pins, accepted, candidate, frame, folder):
              'status': 'created', 'runtime': frame['HostConfig']['Runtime'], 'transaction': candidate['newTransaction']}
     successors = {'containers': [adapter, south], 'transactions': {r['containerId']: r['transaction'] for r in (adapter, south)},
                   'southboundCertificate': successors['southboundCertificate'], 'lineage': candidate}
-    payloads = {'successors.json': successors, 'semantic-peer.json': peer, 'candidate.json': candidate}
+    payloads = {'successors.json': successors, 'semantic-peer.json': peer, 'candidate.json': candidate,
+                'southbound-policy.json': south_policy, 'southbound-oci.json': south_policy['expectedOci'],
+                'adapter-oci.json': adapter_policy['expectedOci']}
     raw = {name: R.canonical(doc) + b'\n' for name, doc in payloads.items()}
     manifest = {'schema': 'ouf.semantic-provider-preparation-a.manifest.v1', 'directory': {'path': str(folder)},
                 'successors': successors, 'semanticPeer': peer, 'previousPreparation': accepted['preparationA'],
+                'previousAcceptance': acceptance,
                 'filesCreated': [P.binding(folder / name, R.sha(data)) for name, data in raw.items()]}
     digest = R.sha(R.canonical(manifest))
     if pins.action == 'a2-plan':
@@ -119,7 +133,12 @@ def prepare_a2(pins, accepted, candidate, frame, folder):
     C.write_document(folder / 'result.json', wrapper | {
         'status': 'SEMANTIC_PROVIDER_PREPARATION_A_STAGED', 'replayAllowed': False})
     return {'status': 'SEMANTIC_PROVIDER_PREPARATION_A_STAGED', 'planSha256': digest,
-            'successorsSha256': R.sha(raw['successors.json']), 'candidateSha256': R.sha(raw['candidate.json'])}
+            'successorsSha256': R.sha(raw['successors.json']), 'candidateSha256': R.sha(raw['candidate.json']),
+            'rootfsInputs': {
+                'adapter': {'policy': accepted['roles']['adapter']['recipe']['policy'],
+                            'oci': P.binding(folder / 'adapter-oci.json', R.sha(raw['adapter-oci.json']))},
+                'southbound': {'policy': P.binding(folder / 'southbound-policy.json', R.sha(raw['southbound-policy.json'])),
+                               'oci': P.binding(folder / 'southbound-oci.json', R.sha(raw['southbound-oci.json']))}}}
 
 
 def execute(pins, *, docker=None):
@@ -129,6 +148,7 @@ def execute(pins, *, docker=None):
     folder = Q.ROOT / ('a2' if a2 else 'b1')
     with M.O.fenced(cids), C.locked(Q.ROOT / 'lock'):
         plan = M.staged_plan(pins.migration_sha256)
+        R.require(plan['window'] == P.binding(pins.window, pins.window_sha256), 'QUOTA_WINDOW_STAGING_DRIFT')
         R.require(cids == plan['predecessor']['cids'], 'QUOTA_PREDECESSOR_CIDS_DRIFT')
         observed = M.predecessor_observation(docker, pins, cids)
         R.require(observed['r3'] == plan['predecessor']['r3'], 'QUOTA_B1_HEAD_DRIFT')
@@ -152,7 +172,10 @@ def execute(pins, *, docker=None):
         C.read(M.CANDIDATE_ROUTES, plan['candidateRoutes']['sha256'], metadata=P.SOURCE_META, limit=R.MAX_BYTES)
         if a2:
             R.require(not os.path.lexists(folder), 'QUOTA_A2_ALREADY_PREPARED')
-            return prepare_a2(pins, accepted, candidate, south_frame, folder)
+            adapter = accepted['roles']['adapter']
+            R.require(adapter['containerId'] == cids['adapter'], 'QUOTA_ADAPTER_NOT_RETAINED')
+            return prepare_a2(pins, accepted, candidate, south_frame, folder, index['acceptance'],
+                              bound(adapter['recipe']['policy']), revised['policy'])
         creation = bound(index['recreation'])
         a2_root = Q.ROOT / 'a2'
         R.require(index['recreation']['path'] == str(a2_root / 'candidate.json') and creation == candidate,
