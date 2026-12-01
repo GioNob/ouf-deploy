@@ -17,7 +17,7 @@ import java.nio.charset.StandardCharsets;
 
 public class Fixture {
     public static void main(String[] args) throws Exception {
-        var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 8080), 0);
+        var server = HttpServer.create(new InetSocketAddress("0.0.0.0", 8080), 0);
         server.createContext("/ready", exchange -> {
             byte[] body = "{\"status\":\"UP\"}".getBytes(StandardCharsets.UTF_8);
             exchange.sendResponseHeaders(200, body.length);

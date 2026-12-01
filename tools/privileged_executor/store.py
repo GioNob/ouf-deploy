@@ -85,8 +85,8 @@ def consume_approval(directory, phase, index):
 
 
 class Journal:
-    def __init__(self, directory):
-        self.path = directory
+    def __init__(self, directory, *, guard=None):
+        self.path, self.guard = directory, guard
         directory.mkdir(mode=0o700, exist_ok=True)
         sync_dir(directory.parent)
 
@@ -100,8 +100,12 @@ class Journal:
             need(read(claim) == plan and row["planSha256"] == stamp, "RECEIPT_PLAN_DRIFT")
             return row["result"]
         need(not claim.exists(), "EFFECT_OUTCOME_REQUIRES_RECONCILIATION")
+        if self.guard is not None:
+            self.guard()
         save(claim, plan)
         try:
+            if self.guard is not None:
+                self.guard()
             result = action()
         except Exception as error:
             save(self.path / (name + ".failure"), {"planSha256": stamp,

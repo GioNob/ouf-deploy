@@ -223,7 +223,11 @@ class Admin:
         return value
 
     def list_routes(self):
-        status, data = self._request("GET", f"{self.base}/routes")
+        return self.list_resources("routes")
+
+    def list_resources(self, kind):
+        need(kind in KINDS, "GATEWAY_RESOURCE_PATH")
+        status, data = self._request("GET", f"{self.base}/{kind}")
         if status != 200:
             raise AdminRequestError(status)
         code = "GATEWAY_ADMIN_RESOURCE"
@@ -233,20 +237,20 @@ class Admin:
             raise Held(code) from None
         need(type(doc) is dict and type(doc.get("list")) is list and type(doc.get("total")) is int
              and doc["total"] == len(doc["list"]), code)
-        routes = {}
+        resources = {}
         for entry in doc["list"]:
             need(type(entry) is dict and isinstance(entry.get("key"), str) and type(entry.get("value")) is dict,
                  code)
             collection, _, ident = entry["key"].rpartition("/")
             # The key includes the store prefix, which may differ between installations.
-            need(collection.startswith("/") and collection.endswith("/routes")
+            need(collection.startswith("/") and collection.endswith("/" + kind)
                  and matches(ID, ident) and ident not in (".", "..")
-                 and ident not in routes, code)
+                 and ident not in resources, code)
             value = entry["value"]
             value_id = value.get("id", ident)
             need(type(value_id) in (str, int) and str(value_id) == ident, code)
-            routes[ident] = value
-        return routes
+            resources[ident] = value
+        return resources
 
     def get(self, row):
         return self.request("GET", row)

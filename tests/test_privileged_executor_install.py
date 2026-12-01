@@ -122,12 +122,25 @@ class Bootstrap(unittest.TestCase):
                     del cfg["successorImage"]
                 if not gateway:
                     del cfg["gateway"]
+                    del cfg["semanticBackendAliases"]
                 if not mcp:
                     del cfg["modules"]["mcp"]
                     del cfg["modules"]["udp"]
                     del cfg["modules"]["ingestion"]
                 self.path.write_text(json.dumps(cfg))
                 self.assertIn(self.inst.ENTRY, self.inst.inspect(self.path))
+
+    def test_semantic_dns_profile_requires_label_and_shared_engine(self):
+        cfg = json.loads(self.path.read_bytes())
+        cfg["gateway"]["dockerSocket"] += "-other"
+        self.path.write_text(json.dumps(cfg))
+        with self.assertRaisesRegex(ValueError, "SEMANTIC_DNS_ENGINE_DRIFT"):
+            self.inst.inspect(self.path)
+        cfg["gateway"]["dockerSocket"] = cfg["socket"]
+        cfg["gateway"]["values"]["services.bindings.ouf-semantic-registry"] = "invalid.example"
+        self.path.write_text(json.dumps(cfg))
+        with self.assertRaisesRegex(ValueError, "SEMANTIC_DNS_LABEL_REQUIRED"):
+            self.inst.inspect(self.path)
 
     def test_next_image_uses_the_same_ci_contract(self):
         cfg = json.loads(self.path.read_bytes())
