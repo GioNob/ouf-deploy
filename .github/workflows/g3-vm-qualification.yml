@@ -8,6 +8,11 @@ on:
       - 'tests/vm/**'
       - 'tests/test_g3_vm_harness.py'
       - 'docs/OUF_G3_VM_QUALIFICATION.md'
+      - 'tools/semantic_lease_kernel_migration/**'
+      - 'tools/semantic_provider_r3/lease_kernel_g3.py'
+      - 'tools/semantic_provider_operation/*g3.py'
+      - 'tools/semantic_cohort_admission/cohort-draft/tools/materialize_southbound_kernel*.py'
+      - 'tools/semantic_lease_recovery/materialize_southbound_lease_refresh_v2.py'
 
 permissions:
   contents: read
@@ -19,7 +24,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scenario: [r058/a, r058/b, r058/c]
+        scenario:
+          - r058/a
+          - r058/b
+          - r058/c
+          - g3/governed-stop
+          - g3/active-reboot
+          - g3/lease-ready-reset
+          - g3/double-invocation
+          - g3/revoked-head
+          - g3/same-boot-replacement
     env:
       SCENARIO: ${{ matrix.scenario }}
     steps:

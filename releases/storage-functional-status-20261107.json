@@ -5,6 +5,13 @@
   "ownerDirection": "MAKE_SEAWEEDFS_WORK_THEN_REPEATABLE_E2E_INDUSTRIALIZE_LATER",
   "document": "docs/OUF_STORAGE_MINIPET.md",
   "status": "F1_PASS_WIDE_COMPONENTS_READY_DISCOVERY_ACTIVATION_PENDING",
+  "leaseKernelTask63n": {
+    "qualification": "Six g3 VM cases on hosted runners with the sealed dispatcher, real systemd, Docker and nft, and independent SSH reads before and after the second-boot actions.",
+    "guide": "docs/OUF_G3_VM_QUALIFICATION.md",
+    "pendingCase": "g3/nft-before-pointer-cas requires 63l",
+    "nativeQualification": "PENDING_HOSTED_VM",
+    "runtimeApply": false
+  },
   "leaseKernelTask63k": {
     "qualification": "DN-A-3 common lock for signed head, seal, generation and governed Engine submission. Durable boot pointer, current signed head and nft instance checked before each POST.",
     "test": "tests/test_semantic_lease_kernel_g3_tick.py",

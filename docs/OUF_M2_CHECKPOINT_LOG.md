@@ -767,3 +767,7 @@ Il PET 23 verifica il rifiuto della challenge prima di qualsiasi messaggio o pol
 ## 1 dicembre 2026 · sprint-03/63k · allineamento al lotto #239
 
 I cinque conflitti sono risolti nella worktree. Il confronto con `origin/main` d? osservazione, piano e digest g2 identici sia a coorte quiescente sia nel recupero post-boot. La prova della finestra D-107 verifica zero POST se scade dopo il ripristino dei volatili. Le prove portabili g3 conservano il diniego parziale e il controllo del sigillo. Il replay g2 su Windows passa per ceiling v24, ceiling v26 e successore senza ceiling. Le teste 30 e 31 vanno in timeout durante la verifica delle firme. La diagnosi locale con budget esteso e riuso delle verifiche identiche nella fixture passa 5/5. Resta aperta la prova Linux con nft reale.
+
+## 1 dicembre 2026 · sprint-03/63n · scenari g3 nel banco VM
+
+La matrice ospitata include i tre casi R-058 e sei casi g3. Il banco confronta ricevute e letture SSH del primo boot, dell’inizio del secondo boot e dell’esito post. Le suite locali del banco, del kernel g3 e dei workflow VPS passano. Il primo giro VM dei nuovi casi è pendente. Il taglio nft prima del CAS del puntatore attende il 63l. [Guida](OUF_G3_VM_QUALIFICATION.md#scenari-del-kernel-g3) · [Report](../report-63n.md)

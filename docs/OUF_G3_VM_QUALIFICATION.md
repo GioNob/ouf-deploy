@@ -1,4 +1,4 @@
-# Banco VM per R-058
+# Banco VM per R-058 e kernel g3
 
 Il passo 4 di D-096 misura l'effetto di un guard di boot sul vero daemon Docker. Ogni caso riceve un runner GitHub ospitato, una VM Debian 13 e un overlay dedicato. Pre e post condividono disco e chiave host SSH. Il confronto riguarda i due boot dello stesso caso. D-097 rinvia reboot e kernel del VPS fino alla qualifica della generazione completa.
 
@@ -20,7 +20,7 @@ APT verifica firme degli indici e hash dei pacchetti sia sul runner sia nel gues
 
 L'entry point è `bash tests/vm/run-scenario.sh r058/b`. Il workflow prepara due directory temporanee vuote, `VM_WORK` per i file della VM e `VM_RESULTS` per l'artefatto, e invoca prima `bash tests/vm/fetch-image.sh`. Il guest riceve 2 vCPU e 2 GiB.
 
-**Primo giro CI.** Stima per caso di 5–12 minuti con KVM e 12–25 con TCG, da verificare sul runner assegnato. Il job accede a KVM quando il device è disponibile. Ogni attesa SSH usa un termine monotono di 150 secondi con KVM o 330 con TCG, condiviso dai tentativi di connessione. Il budget è di 6 minuti per la preparazione, 20 per lo scenario e 29 per l'intero job. I tre casi possono procedere contemporaneamente. La matrice mantiene anche il caso pulito su TCG.
+**Primo giro CI.** Stima per caso di 5–12 minuti con KVM e 12–25 con TCG, da verificare sul runner assegnato. Il job accede a KVM quando il device è disponibile. Ogni attesa SSH usa un termine monotono di 150 secondi con KVM o 330 con TCG, condiviso dai tentativi di connessione. Il budget è di 6 minuti per la preparazione, 20 per lo scenario e 29 per l'intero job. I casi possono procedere contemporaneamente. La matrice mantiene anche il caso pulito su TCG.
 
 ## Ricevute e controlli PET del banco
 
@@ -40,21 +40,45 @@ L'entry point è `bash tests/vm/run-scenario.sh r058/b`. Il workflow prepara due
 
 Per D-082 registrare nella matrice ID, caso, fase, data UTC, commit, link al run e artefatto. I risultati portabili riguardano parsing, esito e scadenze. I controlli A3/A4 del banco richiedono le ricevute CI. La prova operativa A4 segue il runbook del reboot presidiato.
 
-## Aggancio per il task successivo
+## Scenari del kernel g3
 
-Dopo i passi 2 e 3 aggiungere una suite sotto `tests/vm/` con `scenario.json` (mappa caso → `clean` o `reset` e controlli richiesti per fase), `pre.sh` e `post.sh`. Aggiungere i casi alla matrice. Gli script ricevono il nome del caso, lavorano nella directory della suite copiata nel guest e scrivono il JSON di fase con il formato documentato sopra.
+I sei casi abilitati eseguono il dispatcher sigillato, il runner v3, la riconciliazione plan/apply e il tick g3 del ramo. Il servizio guard e `ExecStartPre` di Docker chiamano lo stesso dispatcher. Il disco conserva la stessa selezione fra i boot. Le due chiamate systemd devono riuscire entrambe e la ricevuta del guard deve legare il nuovo boot alla copia esatta del journal precedente.
 
-Preparare la closure di test nella suite. Nel pre verificare i digest contro il riferimento della generazione, installare dispatcher e runner v3 sigillati, guard e drop-in reali (incluso `ExecStartPre`) e il supervisore finto. Predisporre testa, owner, journal, coorte e politica esclusivamente di test. Salvare i binding e lo stato pre necessari al confronto. Il banco riusa la stessa copia dopo il reboot.
+Il setup pubblica una generazione 3 già selezionata con `initialSeal` sul primo boot reale. Una fixture fornisce la testa e la successione per digest, gli adattatori di apertura e stop, le epoche di test e le risoluzioni DNS. La verifica della firma di produzione e il lifecycle R3 installato appartengono alla qualifica dell’integrazione 63l. L’immagine locale dei container nasce da BusyBox statico installato via APT. Docker crea due CID con restart policy `no` e rete `none`. Il runtime OCI dei due CID invoca il gate g3 di test prima di `runc create`. Il guard osserva i loro cgroup reali. Un terzo container con il runtime ordinario verifica la readiness via HTTP sulla propria loopback.
 
-| Caso futuro del parere 63h, risposta 4 | Verifica da portare nel guest |
+| Caso | Prima del reboot | Dopo il reboot, prima degli effetti di ripresa | Asserzione specifica |
+|---|---|---|---|
+| `g3/governed-stop` | Avvio, lease popolato, stop governato dalla fixture. `QUIESCING/false/false` precede stop e svuotamento. `QUIESCED/false/false` lega sigillo e set vuoti. | Reboot pulito. Archivio del journal quiescente, coppia ricostruita vuota e gate chiuso. | Stessi CID, stessa testa e sigillo per il boot nuovo dopo riconciliazione. Start e tick riescono. |
+| `g3/active-reboot` | Supervisore della fixture `ACTIVE`, entrambi i CID in esecuzione e journal `LEASE_READY`. | Reboot pulito. `ExecStop` del supervisore chiude il lease prima dello stop di Docker. L’archivio deve coincidere con il journal finale della ricevuta di shutdown. | Docker e container ordinario disponibili. Riconciliazione, start e tick sulla stessa testa. |
+| `g3/lease-ready-reset` | Entrambi i CID in esecuzione, membri a scadenza nelle due famiglie e `LEASE_READY/true/false`. | Reset QMP. L’archivio è il journal attivo originale. Nessuno shutdown ha chiuso il lease. Docker parte con `BLOCKED/false/false` e set vuoti. | I due start diretti sono negati. Riconciliazione, start e tick sulla stessa testa. |
+| `g3/double-invocation` | Generazione g3 quiescente. | Reboot pulito. systemd esegue il guard unit e il precomando Docker. Entrambi attestano l’esito chiuso. | Una rilettura tramite lo stesso dispatcher preserva journal, claim, ricevuta e handle. Poi riconciliazione, start e tick. |
+| `g3/revoked-head` | Testa di test OPERATE e selezione g3 quiescente. | Reboot pulito. Si prepara il plan di riconciliazione e si pubblica una testa di test STOP con `supersedes` uguale al digest OPERATE. | L’apply del plan e il gate rifiutano la riapertura. La selezione, i journal, le tabelle e le ricevute rimangono verificabili. |
+| `g3/same-boot-replacement` | Generazione g3 quiescente. | Reboot pulito, ricostruzione e riconciliazione. Si apre il lease e un tick popola la coppia. | Nello stesso secondo boot si ricrea la coppia con la stessa politica e handle nuovi. Il tick rifiuta con `G3_SEAL_DRIFT` prima del batch di rinnovo, conserva sigillo e ammissione e registra `BLOCKED`. |
+
+Per ogni caso il runner salva `ssh-state.json` con tre letture su connessioni SSH distinte. `pre` precede il reboot, `boot` precede ogni azione post e `post` segue l’azione post. Il lettore interroga kernel, systemd, Docker e file durevoli senza leggere i JSON delle fasi. `A3-VM-SSH-STATE` confronta tutte e tre le letture con le ricevute e le vincola ai due UUID osservati via SSH. Memorizza indirizzi ammessi e handle nft. Il tick applica anche i limiti di scadenza ai valori correnti.
+
+| ID g3 | Verifica |
 |---|---|
-| Stop governato | Stato quiescente, ricostruzione della coppia nft vuota, R3 chiuso |
-| Reboot pulito da `ACTIVE` | Chiusura del supervisore e lettura del journal durevole al boot |
-| Reset da `LEASE_READY` | Residuo del boot precedente, Docker disponibile e R3 bloccato |
-| Doppia invocazione | Guard e precomando Docker convergono |
-| Caduta fra nft e CAS | Interruzione al punto controllato e ripresa coerente |
-| Replay | Diniego della ricevuta di altro boot e del residuo attivo con ID corrente |
-| Lock occupato | Diniego con conservazione dell'evidenza |
-| Testa revocata | Rifiuto della riapertura e conservazione della lineage |
+| A3-VM-G3-BASELINE | Prima selezione quiescente, set vuoti e due invocazioni systemd |
+| A3-VM-G3-PRECONDITION | Stato pre richiesto dal caso |
+| A3-VM-G3-RESIDUE | Archivio esatto, claim di ricostruzione, coppia vuota, journal chiuso e selezione coerente |
+| A3-VM-G3-DOCKER | Guard e precomando riusciti, daemon e container ordinario disponibili |
+| A3-VM-G3-CLOSED | Stessi CID fermi, start diretto e gate governato negati mentre il journal è BLOCKED |
+| A3-VM-G3-CASE | Esito specifico del caso, compresa la riconciliazione quando ammessa |
+| A3-VM-SSH-STATE | Tre osservazioni indipendenti e confronto con le ricevute |
 
-Coprire anche coppia parziale e sostituzione identica con handle nuovi nello stesso boot, rilevata prima del rinnovo. Nel positivo osservare readiness di un servizio ordinario, entrambi i CID R3 chiusi anche allo start diretto, poi riconciliazione e start governato sulla stessa testa con rinnovo del lease.
+### Aggancio al 63l per il taglio nft → CAS
+
+`g3/nft-before-pointer-cas` ha fasi e modalità QMP dichiarate. La chiave `pending` in `scenario.json` blocca l’avvio manuale e il caso è escluso anche dalla matrice. `migration-63l.sh` è il punto di innesto. Al merge del 63l aggiungere a `sources.txt` i file esatti della migrazione e collegare le fasi al percorso plan/apply reale.
+
+1. Nel pre partire da g2 quiescente con N corrente. Applicare il plan approvato. Con N+1 durevole e autenticata con `supersedes = hash(N)`, fermare il processo dopo l’ultimo readback qualificante della coppia nft candidata e la verifica dei binding durevoli, immediatamente prima del CAS che sostituisce i byte del puntatore g2. Usare il punto di interruzione del writer 63l sotto i lock della migrazione. Far terminare la fase dopo avere letto e conservato i digest di puntatore g2, ricevuta g3, claim e testa N+1 e il diniego di start/rinnovo. Il runner esegue il reset QMP a quel punto.
+2. Sul secondo boot osservare g2 selezionata, guard g2 ed esito Docker, stato chiuso e rifiuto della combinazione testa g3 con kernel g2. Riprendere lo stesso claim e digest attraverso il 63l. Rileggere N+1, riqualificare i binding del boot e completare lo stesso CAS senza emettere un’altra testa. Verificare anche la combinazione kernel g3 con testa g2, poi completare upgrade e finalize. Dopo N+1 il ritorno segue D-080 con N+2.
+3. Estendere il lettore SSH alla selezione e alle due coppie, confrontare archivi, journal e ricevute delle due generazioni. Togliere `pending` e aggiungere la riga in matrice quando pre e post chiamano il writer reale.
+
+## Test locali senza guest
+
+```sh
+python3 -I -B -m unittest discover -s tests -p 'test_g3_vm_harness.py'
+```
+
+La suite controlla il protocollo, il manifesto delle sorgenti, la matrice e il confronto con le letture SSH. I risultati con Docker, systemd e nft reali si registrano dopo il giro ospitato.

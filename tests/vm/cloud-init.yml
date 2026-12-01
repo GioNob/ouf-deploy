@@ -13,3 +13,4 @@ packages:
   - docker.io
   - nftables
   - python3
+  - busybox-static

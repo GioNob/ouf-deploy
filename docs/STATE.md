@@ -1,5 +1,9 @@
 # Stato corrente OUF
 
+## Sprint 03/63n · scenari g3 nel banco VM
+
+Il banco ospitato ora include stop governato nella fixture, reboot pulito da ACTIVE, reset da LEASE_READY, doppia invocazione, testa revocata e sostituzione identica nello stesso boot. Le fasi esercitano dispatcher, riconciliazione e tick g3 del ramo e confrontano le ricevute con tre letture SSH. Il primo giro VM di questi casi è pendente. Il taglio nft prima del CAS del puntatore ha un innesto dedicato e attende il 63l. [Guida del banco](OUF_G3_VM_QUALIFICATION.md#scenari-del-kernel-g3)
+
 ## Sprint 03/63k · tick e start del lease g3
 
 Il passo 2b aggiunge il rinnovo sotto lock e il controllo del sigillo in `operate`. Le prove portabili coprono entrambi i formati nft, le interruzioni e il diniego prima di Docker. La prova del rinnovo con nft reale è predisposta nella CI Linux. La composizione del passo 3 deve ancora collegare i consumatori alla testa e al supervisore installati. [Contratto e prove PET](OUF_SEMANTIC_LEASE_KERNEL_G3.md#tick-e-start-governato--passo-2b)

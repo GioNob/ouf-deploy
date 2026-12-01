@@ -1,0 +1,11 @@
+tools/semantic_lease_kernel_migration/boot_dispatcher.py
+tools/semantic_lease_kernel_migration/boot_runner_v3.py
+tools/semantic_lease_kernel_migration/g3_contract.py
+tools/semantic_lease_kernel_migration/g3_journal.py
+tools/semantic_lease_kernel_migration/g3_reconcile.py
+tools/semantic_provider_r3/lease_kernel_g3.py
+tools/semantic_provider_operation/lease_supervisor_g3.py
+tools/semantic_provider_operation/nft_batch_g3.py
+tools/semantic_cohort_admission/cohort-draft/tools/materialize_southbound_kernel.py
+tools/semantic_cohort_admission/cohort-draft/tools/materialize_southbound_kernel_v2.py
+tools/semantic_lease_recovery/materialize_southbound_lease_refresh_v2.py

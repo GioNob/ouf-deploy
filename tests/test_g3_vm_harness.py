@@ -1,4 +1,5 @@
 """Portable protocol tests for the hosted VM lab. No network or hypervisor."""
+import hashlib
 import json
 from contextlib import redirect_stdout
 from io import StringIO
@@ -10,7 +11,7 @@ from unittest.mock import Mock
 
 VM = Path(__file__).resolve().parent / "vm"
 sys.path.insert(0, str(VM))
-from harness import wait_boot
+from harness import stage_suite, wait_boot
 from receipts import contract, evaluate, receipt, report
 
 FIRST = "2989822c-c8a2-4dff-889d-985eeff83c2e"
@@ -122,6 +123,60 @@ class BootWaitTests(unittest.TestCase):
         with self.assertRaises(TimeoutError):
             self.wait(lambda _: FIRST, 3)
         self.assertEqual(self.now, 103)
+
+
+class G3ScenarioTests(unittest.TestCase):
+    def test_matrix_has_every_ready_case_only(self):
+        workflow = VM.parents[1] / ".github/workflows/g3-vm-qualification.yml"
+        matrix = [line.strip().removeprefix("- ") for line in workflow.read_text().splitlines()
+                  if line.strip().startswith(("- r058/", "- g3/"))]
+        ready = set()
+        for suite in ("r058", "g3"):
+            spec = json.loads((VM / suite / "scenario.json").read_text())
+            for case in spec["cases"]:
+                name = f"{suite}/{case}"
+                if case in spec.get("pending", {}):
+                    with self.assertRaisesRegex(ValueError, "requires 63l"):
+                        contract(name)
+                else:
+                    contract(name)
+                    ready.add(name)
+        self.assertCountEqual(matrix, ready)
+
+    def test_manifest_includes_real_sources_and_phase_scripts(self):
+        suite, _ = contract("g3/active-reboot")
+        with tempfile.TemporaryDirectory() as temp:
+            dest = Path(temp) / "scenario"
+            manifest = dict(line.split("  ", 1)[::-1] for line in stage_suite(suite, dest).splitlines())
+            for phase in ("pre", "post", "probe"):
+                self.assertIn(f"{phase}.sh", manifest)
+            for name in (suite / "sources.txt").read_text().splitlines():
+                raw = (VM.parents[1] / name).read_bytes()
+                self.assertEqual((dest / "source" / name).read_bytes(), raw)
+                self.assertEqual(manifest[f"source/{name}"], hashlib.sha256(raw).hexdigest())
+
+    def test_ssh_reads_before_post_effects_and_after_them(self):
+        _, spec = contract("g3/revoked-head")
+        snapshots = {"pre": {"bootId": FIRST, "journal": "QUIESCED"},
+                     "boot": {"bootId": SECOND, "journal": "BLOCKED", "leaseAuthorized": False},
+                     "post": {"bootId": SECOND, "journal": "BLOCKED", "decision": "STOP"}}
+        pre = {"phase": "pre", "bootId": FIRST, "checks": dict.fromkeys(spec["pre"], True),
+               "observation": snapshots["pre"]}
+        post = {"phase": "post", "bootId": SECOND, "checks": dict.fromkeys(spec["post"], True),
+                "bootObservation": snapshots["boot"], "observation": snapshots["post"]}
+        boots = {"pre": FIRST, "post": SECOND}
+        self.assertTrue(evaluate(pre, post, boots, snapshots, observe=True)["passed"])
+        for key in snapshots:
+            with self.subTest(phase=key):
+                drift = dict(snapshots, **{key: {"bootId": SECOND, "journal": "LEASE_READY"}})
+                result = evaluate(pre, post, boots, drift, observe=True)
+                self.assertFalse(result["checks"]["A3-VM-SSH-STATE"])
+        wrong_boot = dict(snapshots, boot=dict(snapshots["boot"], bootId=FIRST))
+        self.assertFalse(evaluate(pre, dict(post, bootObservation=wrong_boot["boot"]),
+                                  boots, wrong_boot, observe=True)["passed"])
+        wrong_type = dict(snapshots, boot=dict(snapshots["boot"], leaseAuthorized=0))
+        self.assertFalse(evaluate(pre, post, boots, wrong_type, observe=True)["passed"])
+        self.assertFalse(evaluate(pre, post, boots, None, observe=True)["passed"])
 
 
 if __name__ == "__main__":

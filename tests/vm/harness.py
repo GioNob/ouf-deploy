@@ -4,9 +4,11 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import socket
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import time
 
 ROOT = Path(__file__).resolve().parent
@@ -88,6 +90,23 @@ def hard_reset(work):
                     raise RuntimeError(f"QMP {command} failed: {message}")
 
 
+def stage_suite(suite, destination):
+    shutil.copytree(suite, destination, ignore=shutil.ignore_patterns("__pycache__"))
+    sources = suite / "sources.txt"
+    if sources.is_file():
+        repo = ROOT.parents[1]
+        for line in sources.read_text().splitlines():
+            path = Path(line)
+            if not line or path.is_absolute() or ".." in path.parts or path.anchor:
+                raise ValueError(f"invalid scenario source: {line!r}")
+            target = destination / "source" / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(repo / path, target)
+    files = sorted(p for p in destination.rglob("*") if p.is_file())
+    return "".join(f"{hashlib.sha256(p.read_bytes()).hexdigest()}  "
+                   f"{p.relative_to(destination).as_posix()}\n" for p in files)
+
+
 def scenario_run(scenario, work, results):
     suite, spec = contract(scenario)
     case = scenario.split("/")[1]
@@ -111,14 +130,21 @@ def scenario_run(scenario, work, results):
         boot_path = results / "ssh-boots.json"
         boot_path.write_text(json.dumps(observations) + "\n")
         run(*ssh, "sudo cloud-init status --wait --long", timeout=540)
-        # tar preserves a future closure's directory layout. Hash each file relative to the suite.
-        files = sorted(p for p in suite.rglob("*") if p.is_file())
-        manifest = "".join(f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.relative_to(suite).as_posix()}\n"
-                           for p in files)
-        data = run("tar", "-C", suite, "-cf", "-", ".", capture_output=True).stdout
+        with TemporaryDirectory(dir=work) as staged:
+            payload = Path(staged) / "scenario"
+            manifest = stage_suite(suite, payload)
+            data = run("tar", "-C", payload, "-cf", "-", ".", capture_output=True).stdout
         run(*ssh, "mkdir scenario && cd scenario && tar -xf -", input=data, timeout=60)
         run(*ssh, "cd scenario && sha256sum --strict -c -", input=manifest.encode(), timeout=30)
         (results / "scenario.sha256").write_text(manifest)
+
+        state = {}
+
+        def observe(name):
+            if spec.get("observe"):
+                state[name] = json.loads(run(*ssh, "cd scenario && sudo bash probe.sh",
+                                             capture_output=True, timeout=90).stdout)
+                (results / "ssh-state.json").write_text(json.dumps(state, indent=2) + "\n")
 
         def phase(name, expected_boot):
             run(*ssh, f"cd scenario && sudo bash {name}.sh {case}", timeout=140)
@@ -131,6 +157,9 @@ def scenario_run(scenario, work, results):
             return record
 
         pre = phase("pre", first)
+        observe("pre")
+        if spec.get("observe") and pre.get("observation") != state["pre"]:
+            raise ValueError("pre: guest receipt differs from SSH state observation")
         if not all(pre["checks"].values()):
             raise RuntimeError("failed preconditions, see pre.json")
         mode = spec["cases"][case]
@@ -143,7 +172,9 @@ def scenario_run(scenario, work, results):
         second = wait_boot(probe, first, boot_timeout)
         observations["post"] = second
         boot_path.write_text(json.dumps(observations) + "\n")
+        observe("boot")
         phase("post", second)
+        observe("post")
 
 
 if __name__ == "__main__":
