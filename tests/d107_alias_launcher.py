@@ -1,7 +1,6 @@
 """Bind the reviewed A2 entrypoint to the D-107 disposable host."""
 
 from contextlib import ExitStack, contextmanager, redirect_stdout
-from copy import copy
 from http.client import HTTPConnection
 from io import BytesIO, StringIO
 import json
@@ -42,23 +41,22 @@ class AliasLauncher:
         self.books = {}
         self.operate_outputs = {}
         runbooks = {}
-        for version in (27, 28, 29):
-            for op, filename in (("start", "r3-operate.sh"), ("stop", "r3-operate.sh"), ("probe", "c-probe.sh"),
-                                 ("issue", f"r3-issue-v{version}.sh"), ("upgrade", f"r3-upgrade-v{version}.sh")):
+        # The pinned launcher needs start-30 to recognize the quota return head.
+        for version in (27, 28, 29, 30):
+            bindings = [("start", "r3-operate.sh")]
+            if version < 30:
+                bindings.extend([
+                    ("stop", "r3-operate.sh"), ("probe", "c-probe.sh"),
+                    ("issue", f"r3-issue-v{version}.sh"), ("upgrade", f"r3-upgrade-v{version}.sh"),
+                ])
+            for op, filename in bindings:
                 path = self.root / f"{op}-{version}"
                 raw = (case.alias_source / "ops/vps" / filename).read_bytes()
                 pin, = re.findall(rb"^C=([0-9a-f]{40})$", raw, re.M)
                 C.write_once(path, raw)
                 runbooks[path.name] = {"path": str(path), "sha256": R.sha(raw), "sourceCommit": pin.decode()}
                 self.books[path] = (op, version)
-        self.install = self.root / "install"
-        self.install.mkdir(mode=0o700)
-        # The alias executor has its own installed authority view. Quota uses the
-        # original 77a chain and its consecutive apply and return selections.
-        self.authorizations = self.install / "authorization"
-        self.authorizations.mkdir(mode=0o700)
-        for path in case.chain.directory.iterdir():
-            C.write_once(self.authorizations / path.name, path.read_bytes())
+        self.install = case.install
         self.lease = self.root / "supervisor-lease.json"
         self.status = self.root / "supervisor-status.json"
         self.profile = case.alias_cfg | {
@@ -71,9 +69,6 @@ class AliasLauncher:
                 "C_INSTALLATION_PROFILE", "C_INSTALLATION_PROFILE_SHA256"), "fixture"),
         }
         C.write_once(self.root / "profile.json", R.canonical(self.profile))
-        # Use the same signer and immutable baseline, with separate future heads.
-        self.authority = copy(case.chain)
-        self.authority.directory = self.authorizations
         self.supervisor(27, case.original)
         self.set_active(True)
 
@@ -100,7 +95,7 @@ class AliasLauncher:
         from pipeline import semantic_observe
         from store import read
         case = self.case
-        case.assertEqual(self.authority.count, version)
+        case.assertEqual(case.chain.count, version)
         case.assertTrue(sup["semanticIngress"]["profile"] == profile, "installed alias profile drift")
         case.assertEqual(read(self.status)["state"], "ACTIVE")
         case.assertTrue(read(self.lease)["leaseAuthorized"])
@@ -130,11 +125,11 @@ class AliasLauncher:
         return {"candidates": candidates, "tables": {role: row | {"inet": active, "bridge": active}
                  for role, row in self.tables.items()}, "lease": {
                      "state": "LEASE_READY" if active else "QUIESCED", "leaseAuthorized": active},
-                "authorization": {"sequence": self.authority.count, "sha256": self.authority.digest,
+                "authorization": {"sequence": case.chain.count, "sha256": case.chain.digest,
                                   "decision": "OPERATE"},
                 "configurationSha256": case.closure.observed["r3-configuration-sha256"],
                 "supervisor": {"state": "ACTIVE" if active else "WAITING",
-                    "authorizationSequence": self.authority.count,
+                    "authorizationSequence": case.chain.count,
                     "unit": {"ActiveState": "active", "SubState": "running"},
                     "epochs": {role: len(generations) for role, generations in self.epochs.items()}}}
 
@@ -145,10 +140,11 @@ class AliasLauncher:
 
         op, version = self.books[path]
         case = self.case
+        chain = case.chain
         case.check_window()
         if op in ("start", "stop"):
             case.assertEqual(env["AZIONE"], op)
-            case.assertEqual(version, self.authority.count)
+            case.assertEqual(version, chain.count)
             key = books.home, op, version
             # Each plan gets its own output. Apply uses the path sealed by that plan.
             if not approved:
@@ -171,7 +167,7 @@ class AliasLauncher:
         elif op == "issue":
             if not approved:
                 plan = read(books.home / "plan")
-                case.assertEqual(version, self.authority.count + 1)
+                case.assertEqual(version, chain.count + 1)
                 if plan["old"] == plan["source"]:
                     cid = read(books.home / "create.receipt")["result"]
                     profile = case.semantic.allocated_profile(plan, cid)
@@ -179,9 +175,8 @@ class AliasLauncher:
                     cid, profile = plan["old"], plan["original"]
                 self.selection = case.prepare_r3(case.old_southbound, case.old_routes, peer=cid)
                 self.target = profile
-                self.authority.payload = self.selection[-1]
-                head = self.authority.digest
-                payload = dict(self.authority.payload, sequence=version, decision="OPERATE", supersedes=head)
+                head = chain.digest
+                payload = dict(self.selection[-1], sequence=version, decision="OPERATE", supersedes=head)
                 self.issue = {"previousHead": {"sequence": version - 1, "sha256": head}, "payload": payload,
                               "payloadSha256": R.sha(R.canonical(payload)), "privateKeysRead": 0,
                               "compositionInputHashes": {"semanticProfile": digest(profile)}}
@@ -190,14 +185,11 @@ class AliasLauncher:
             if approved:
                 case.assertEqual(approved, row["planSha256"])
                 case.sign_r3(self.selection)
-                self.authority.append()
-                case.assertEqual(self.authority.digest, row["payloadSha256"])
-                if version == 28:
-                    case.assertEqual(self.authority.digest, case.chain.digest)
+                case.assertEqual(chain.digest, row["payloadSha256"])
                 row.update(sequence=version, signaturesIssued=1, decision="OPERATE")
         elif op == "upgrade":
             row = {"versionBefore": version - 1, "versionAfter": version,
-                   "authorization": {"sha256": self.authority.digest},
+                   "authorization": {"sha256": chain.digest},
                    "compositionInputHashes": self.issue["compositionInputHashes"]}
             row["planSha256"] = digest(row)
             if approved:
@@ -233,7 +225,7 @@ class AliasLauncher:
                                     "environments": [self.environment]}] * approvals,
         }.__getitem__
 
-    def run(self, direction):
+    def run(self, direction, *, plan_only=False):
         import mandate
         import pipeline
         import runbooks
@@ -290,6 +282,8 @@ class AliasLauncher:
                     receipt = self.invoke(request, self.github(request, index))
                     digest = receipt["digest"]
                     os.chdir(cwd)
+                    if plan_only:
+                        return receipt
         finally:
             os.chdir(cwd)
             os.umask(umask)

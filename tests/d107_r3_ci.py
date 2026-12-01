@@ -1,7 +1,8 @@
 """D-107 alias and quota round trip on one disposable Engine."""
 
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, redirect_stderr
 from copy import deepcopy
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -40,7 +41,9 @@ class RoundTrip(unittest.TestCase):
 
         self.resources = self.enterContext(ExitStack())
         self.root = Path(self.enterContext(TemporaryDirectory(prefix="ouf-d107-", dir="/var/lib")))
-        self.chain = Chain(self.root)
+        self.install = self.root / "install"
+        self.install.mkdir(mode=0o700)
+        self.chain = Chain(self.root, directory=self.install / "authorization")
         self.bind_key, self.until = SEMANTIC_BINDING, until
         self.semantic, self.connect, self.Journal = semantic, connect, Journal
         self.open_namespace, self.switch_namespace = open_namespace, switch_namespace
@@ -86,12 +89,10 @@ class RoundTrip(unittest.TestCase):
         return command.stdout
 
     def fixture_paths(self):
-        install = self.root / "install"
-        install.mkdir(mode=0o700)
+        install = self.install
         (install / "registry").mkdir(mode=0o700)
         guard = self.root / "guard"
         C.write_once(guard, b"")
-        self.install = install
         self.quota_root = self.root / "quota"
         self.old_routes = self.root / "predecessor.yaml"
         self.new_routes = self.quota_root / "candidate-apisix.yaml"
@@ -164,13 +165,20 @@ class RoundTrip(unittest.TestCase):
         self.check_window()
         self.gateway_binding = self.gateway_route(self.stable_host)
 
-    def alias_return(self):
-        stage = self.alias_launcher.run("return")
-        self.assertEqual(stage["cid"], self.old_semantic)
-        self.assertTrue(stage["profile"] == self.original, "alias return profile drift")
-        self.check_window()
-        self.gateway_binding = self.gateway_route(self.legacy_host)
-        self.assertEqual(self.gateway_binding, self.original_gateway_binding)
+    def assert_alias_return_held(self):
+        pins = self.r3_pins()
+        self.assertEqual(pins["r3-version"], 30)
+        stderr = StringIO()
+        with redirect_stderr(stderr), self.assertRaises(SystemExit) as stopped:
+            self.alias_launcher.run("return", plan_only=True)
+        self.assertEqual(stopped.exception.code, 1)
+        self.assertRegex(stderr.getvalue(), r"^RETURN_HEAD_DRIFT\b")
+        self.assertEqual({path.name for path in (self.alias_launcher.state / "2").iterdir()},
+                         {"approvals", "plan.review"})
+        self.assertEqual(self.r3_pins(), pins)
+        head = self.chain.directory / "30.json"
+        self.assertEqual(R.sha(head.read_bytes()), pins["r3-head-sha256"])
+        print("D-107 alias-return held at R3 30: RETURN_HEAD_DRIFT", flush=True)
 
     def assert_alias(self, stable):
         cid, profile, host = ((self.new_semantic, self.new_profile, self.stable_host) if stable
@@ -388,13 +396,12 @@ class RoundTrip(unittest.TestCase):
         finally:
             print(f"D-107 {name} duration_seconds={time.monotonic() - start:.3f}", flush=True)
 
-    def test_alias_quota_quota_return_alias_return(self):
+    def test_alias_return_rejects_shared_head_after_quota_return(self):
         print("D-107 uses real Docker and APISIX with a signed test closure", flush=True)
         print("D-107 simulates GitHub reviews, the systemd supervisor, admission, D-042 and the empty queue",
               flush=True)
-        print("D-107 alias and quota use separate authority views of the same disposable R3 host", flush=True)
         self.live_mounts = {}
-        self.gateway_binding = self.original_gateway_binding = self.gateway_route(self.legacy_host)
+        self.gateway_binding = self.gateway_route(self.legacy_host)
         self.old_quota = dict.fromkeys(("POST", "GET"), PROFILE["predecessorQuota"])
         self.adapter = self.create_role(PROFILE["fixtureImage"], [])
         self.old_southbound = self.create_southbound(self.old_routes)
@@ -410,4 +417,4 @@ class RoundTrip(unittest.TestCase):
         self.timed_step("alias-forward", self.alias_forward, stable=True, candidate=False)
         self.timed_step("quota-forward", self.quota_apply, stable=True, candidate=True)
         self.timed_step("quota-return", self.quota_return, stable=True, candidate=False)
-        self.timed_step("alias-return", self.alias_return, stable=False, candidate=False)
+        self.timed_step("alias-return", self.assert_alias_return_held, stable=True, candidate=False)
