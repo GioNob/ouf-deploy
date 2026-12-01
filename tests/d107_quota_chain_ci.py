@@ -28,6 +28,7 @@ from tools.semantic_frame_compiler import quota_policy
 from tools.semantic_provider_operation import supersede_gate
 from tools.semantic_provider_r3 import compose, operate, quota_observer, semantic_identity_v25, upgrade
 from tools.semantic_provider_routes import custody as C, publication as P, quota_b1 as B
+from tools.semantic_provider_routes import quota_create
 from tools.semantic_provider_routes import quota_migration as M, quota_release as Q, quota_window as W, routes as R
 
 producer = F.load('scripts/prepare-semantic-provider-d107-rootfs-input.py', 'd107_rootfs_input')
@@ -39,18 +40,40 @@ I = upgrade.I
 class Docker:
     def __init__(self):
         self.frames = {}
+        self.created = []
 
-    def create(self, cid, image, name, transaction, policy, *, running=False):
+    def seed(self, cid, image, name, transaction, policy, *, running=False):
         assert cid not in self.frames
         self.frames[cid] = {'Id': cid, 'Name': name, 'Image': image, 'RestartCount': 0,
             'Config': {'Labels': {B.OWNER_LABEL: transaction}},
-            'HostConfig': {'Runtime': 'ouf-semantic-admitted-v2', 'RestartPolicy': {'Name': 'no'}},
+            'HostConfig': {'Runtime': 'ouf-semantic-admitted-v2', 'RestartPolicy': {'Name': 'no'}, 'Binds': None,
+                'Mounts': [{'Type': 'bind', 'Source': m['source'], 'Target': m['target'], 'ReadOnly': m['readOnly'],
+                            'BindOptions': {'Propagation': 'rprivate'}} for m in policy['manifest']['mounts']]},
             'State': {'Status': 'running' if running else 'created', 'Running': running,
                 'Pid': 101 if running else 0, 'StartedAt': '2026-11-15T00:00:00Z' if running else '0001-01-01T00:00:00Z',
                 'FinishedAt': '0001-01-01T00:00:00Z', 'ExitCode': 0, 'Error': '', 'OOMKilled': False,
                 'Paused': False, 'Restarting': False, 'Dead': False},
             'Mounts': [{'Source': m['source'], 'Destination': m['target'], 'RW': not m['readOnly'], 'Type': 'bind'}
                        for m in policy['manifest']['mounts']]}
+
+    def create(self, name, request):
+        cid = '9' * 64
+        assert not self.created and cid not in self.frames
+        host = deepcopy(request['HostConfig'])
+        config = {k: v for k, v in request.items() if k not in ('HostConfig', 'NetworkingConfig')}
+        endpoints = deepcopy(request['NetworkingConfig']['EndpointsConfig'])
+        mounts = [{'source': m['Source'], 'target': m['Target'], 'readOnly': m['ReadOnly']} for m in host['Mounts']]
+        self.seed(cid, config['Image'], '/' + name, config['Labels'][B.OWNER_LABEL], {'manifest': {'mounts': mounts}})
+        frame = self.frames[cid]
+        frame.update(Config=config | {'Hostname': cid[:12]}, HostConfig=host,
+                     NetworkSettings={'Networks': endpoints, 'SandboxKey': ''})
+        for mount in host['Mounts']:
+            if not mount['ReadOnly']:
+                del mount['ReadOnly']
+        for mount in frame['Mounts']:
+            mount['Propagation'] = 'rprivate'
+        self.created.append(cid)
+        return cid
 
     def stop(self, _args, verb, _time, _seconds, cid):
         assert verb == 'stop' and self.frames[cid]['State']['Running']
@@ -60,7 +83,9 @@ class Docker:
     def ids(self):
         return sorted(self.frames)
 
-    def inspect(self, cid):
+    def inspect(self, cid, *, absent=False):
+        if absent:
+            return next((deepcopy(frame) for frame in self.frames.values() if frame['Name'] == '/' + cid), None)
         return deepcopy(self.frames[cid])
 
     def read(self, verb, *args):
@@ -264,6 +289,12 @@ class QuotaChain(unittest.TestCase):
             for item in docs['launch']['sources']:
                 if item['target'] == target:
                     item.update(source=binding['path'], sha256=binding['sha256'])
+            if role == 'southbound':
+                mounts = docs['template']['expectedOci']['mounts']
+                tmpfs = docs['launch']['manifest'].get('tmpfs', {})
+                mounts[:] = [m for m in mounts if m['type'] != 'bind' and m['destination'] not in tmpfs] + sorted(
+                    (m for m in mounts if m['type'] == 'bind' or m['destination'] in tmpfs),
+                    key=lambda m: (m['destination'].count('/'), m['destination']))
             docs['context']['rootfsPath'] = '/var/lib/docker/rootfs/overlayfs/' + cid
             docs['policy'] = compose.compile_policy(**docs)
             for part, doc in docs.items():
@@ -271,7 +302,18 @@ class QuotaChain(unittest.TestCase):
                 old['roles'][role]['recipe'][part] = self.put(path + '.json', doc)
                 self.files[path] = C.read(self.root / (path + '.json'))
             tx = old['creation']['roles'][role]['transactionRef']
-            self.docker.create(cid, old['roles'][role]['imageId'], '/' + role, tx, docs['policy'], running=True)
+            self.docker.seed(cid, old['roles'][role]['imageId'], '/' + role, tx, docs['policy'], running=True)
+            if role == 'southbound':
+                frame = self.docker.frames[cid]
+                startup, manifest = (docs['launch'][key] for key in ('startup', 'manifest'))
+                frame['Config'].update(Hostname=cid[:12], User=manifest['user'], WorkingDir=startup['cwd'],
+                    Entrypoint=startup['args'][:1], Cmd=startup['args'][1:],
+                    Env=[row for row in startup['env'] if not row.startswith('HOSTNAME=')])
+                frame['HostConfig'].update(NetworkMode='backend', ReadonlyRootfs=manifest['readOnlyRoot'],
+                    Memory=manifest['memoryBytes'], MemorySwap=manifest['memoryBytes'], PidsLimit=manifest['pidsLimit'],
+                    Tmpfs=manifest.get('tmpfs'), CapDrop=['ALL'], SecurityOpt=['no-new-privileges:true'])
+                frame['NetworkSettings'] = {'Networks': {'backend': {
+                    'IPAMConfig': {'IPv4Address': '192.0.2.14'}, 'Aliases': ['southbound.fixture.invalid']}}}
             retained = old['roles'][role]['rootfs']
             retained.update({key: self.put(role + '/' + key + '.json', {'fixture': role, 'field': key})
                              for key in ('offlineImageReceipt', 'offlineDockerReceipt', 'comparison')})
@@ -281,7 +323,8 @@ class QuotaChain(unittest.TestCase):
         self.files['rootfs'] = C.read(self.old_rootfs['path'])
         profile = compose.document(self.files['installationProfile'])
         profile.update(paths={'authorityProfile': self.authority['path']}, roles={
-            role: {'containerName': role, 'networks': {'backend': {'aliases': [role + '.fixture.invalid']}}}
+            role: {'containerName': role, 'networks': {'backend': {'aliases': [role + '.fixture.invalid'],
+                                                                 'ipv4': '192.0.2.14' if role == 'southbound' else '192.0.2.15'}}}
             for role in D.ROLES})
         self.profile = profile
         old['profile'] = self.put('profile.json', profile)
@@ -369,20 +412,26 @@ class QuotaChain(unittest.TestCase):
         planned = self.quota('plan', **args)
         self.assertEqual(self.quota('stage', **args, plan_sha256=planned['planSha256'])['status'], 'QUOTA_MIGRATION_STAGED')
         self.migration = self.binding(self.claim / 'migration.json')
-        migration = M.staged_plan(self.migration['sha256'])
-        previous = {part: compose.document(self.files['southbound/' + part]) for part in B.A.RECIPE_PARTS}
-        self.new_cid, self.new_tx = '9' * 64, 'f' * 32
-        context = previous['context'] | {'containerId': self.new_cid, 'rootfsPath': '/var/lib/docker/rootfs/overlayfs/' + self.new_cid}
-        template = deepcopy(previous['template'])
-        mounts = template['expectedOci']['mounts']
-        next(m for m in mounts if m['destination'] == P.TARGET)['source'] = migration['candidateRoutes']['path']
-        for mount in (migration['dataMount'], migration['stateMount']):
-            mounts.append({'type': 'bind', 'source': mount['source'], 'destination': mount['target'],
-                           'options': ['rbind', 'rprivate'] + (['rro'] if mount['readOnly'] else [])})
-        policy = B.revise(previous, template, context, migration)['policy']
-        self.docker.create(self.new_cid, self.old['roles']['southbound']['imageId'], '/southbound-quota', self.new_tx, policy)
-        self.a2_index = {'acceptance': self.old_acceptance, 'context': self.put('context.json', context),
-                         'template': self.put('template.json', template)}
+        controller = F.load('scripts/create-semantic-provider-d107-southbound.py', 'd107_create')
+        create = self.window_args | {'migration_sha256': self.migration['sha256'], 'name': 'southbound-quota',
+            'transaction': 'f' * 32, 'acceptance': self.old_acceptance['path'],
+            'acceptance_sha256': self.old_acceptance['sha256'], 'docker': '/fixture/docker',
+            'docker_sha256': 'a' * 64, 'docker_socket': 'unix:///fixture/docker.sock',
+            'output_directory': self.root / 'create'}
+        options = [item for key, value in create.items() for item in ('--' + key.replace('_', '-'), str(value))]
+        kwargs = {'docker': self.docker}
+        before = deepcopy(self.docker.frames)
+        args = controller.arguments(['--plan', *options])
+        args.output_directory = Path(args.output_directory)
+        proposal = quota_create.execute(args, **kwargs)
+        self.assertEqual(self.docker.frames, before)
+        args = controller.arguments(['--apply', '--plan-sha256', proposal['planSha256'], *options])
+        args.output_directory = Path(args.output_directory)
+        result = quota_create.execute(args, **kwargs)
+        self.new_cid, self.new_tx = result['newCid'], result['transaction']
+        self.assertEqual(self.docker.created, [self.new_cid])
+        self.assertEqual({cid: self.docker.inspect(cid) for cid in before}, before)
+        self.a2_index = {'acceptance': self.old_acceptance, **{k: result[k] for k in ('context', 'template')}}
         self.a2 = self.stage('a2', self.a2_index)
 
     def stage(self, action, index):
