@@ -542,12 +542,12 @@ class Cutover:
         active = read(self.root / owner / "plan")
         origin = self.root / active.get("returnFrom", owner)
         first = read(origin / "plan")
-        need(self.pointer("return") == {"run": owner, "plan": digest(active)}
-             and version == first["head"] and ("quotaReturn" in first or version in (self.source_head, self.source_head + 1))
+        need(self.pointer("return") == {"run": owner, "plan": digest(active)}, "RETURN_STAGE_DRIFT")
+        self.verify_composed_return(first)
+        need(version == first["head"] and ("quotaReturn" in first or version in (self.source_head, self.source_head + 1))
              and first["sequence"] == (version if version == self.source_head else version + 1)
              and self.authority() == first["authority"] and first["profileSha256"] == digest(self.cfg),
              "RETURN_STAGE_DRIFT")
-        self.verify_composed_return(first)
         self.closed(self.supervisor(version))
         forward = self.original()
         cid = first["old"]

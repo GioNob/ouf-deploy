@@ -127,6 +127,19 @@ class ReturnHeadGuard(unittest.TestCase):
         self.write(self.auth / "31.signature.json", {})
         self.assert_held()
 
+    def test_interrupted_return_rejects_advanced_head_before_start_gate(self):
+        run = self.root / "2"
+        run.mkdir()
+        plan = {"quotaReturn": self.cutover.composed_return(self.first, 30),
+                "head": 30, "sequence": 31, "authority": self.cutover.authority(),
+                "profileSha256": self.pipeline.digest(self.cutover.cfg)}
+        self.write(run / "plan", plan)
+        self.write(self.root / "return", {"run": run.name, "plan": self.pipeline.digest(plan)})
+        self.assertFalse((run / "start-gate.receipt").exists())
+        self.write(self.auth / "31.json", {"sequence": 31, "supersedes": self.returned})
+        self.write(self.auth / "31.signature.json", {})
+        self.assert_held()
+
     def test_quota_switch_without_return(self):
         for path in self.auth.glob("30.*"):
             path.unlink()
