@@ -2,7 +2,7 @@
 
 from contextlib import ExitStack, contextmanager, redirect_stdout
 from copy import copy
-from http.client import HTTPConnection
+from http.client import HTTPConnection, HTTPException
 from io import BytesIO, StringIO
 import json
 import os
@@ -13,6 +13,7 @@ import sys
 import time
 from types import SimpleNamespace
 from unittest.mock import patch
+from uuid import uuid4
 
 from tools.semantic_provider_r3 import operate
 from tools.semantic_provider_routes import custody as C, routes as R
@@ -39,6 +40,7 @@ class AliasLauncher:
         self.tables = {role: {"tableName": "d107_" + role} for role in self.cids}
         self.epochs = {role: [] for role in self.cids}
         self.books = {}
+        self.operate_outputs = {}
         runbooks = {}
         for version in (27, 28, 29):
             for op, filename in (("start", "r3-operate.sh"), ("stop", "r3-operate.sh"), ("probe", "c-probe.sh"),
@@ -147,8 +149,12 @@ class AliasLauncher:
         if op in ("start", "stop"):
             case.assertEqual(env["AZIONE"], op)
             case.assertEqual(version, self.authority.count)
+            key = books.home, op, version
+            # Each plan gets its own output. Apply uses the path sealed by that plan.
+            if not approved:
+                self.operate_outputs[key] = books.home / f"{op}-r3-{uuid4().hex}"
             args = SimpleNamespace(action=op, role=None, install_root=str(self.install),
-                output_directory=str(books.home / (op + "-r3")), timeout_seconds=55,
+                output_directory=str(self.operate_outputs[key]), timeout_seconds=55,
                 wrapper=str(case.closure.wrapper), wrapper_sha256=case.closure.observed["r3-wrapper-sha256"],
                 docker=C.DOCKER, docker_sha256=C.DOCKER_SHA, docker_socket=C.DOCKER_SOCKET,
                 systemctl="fixture", systemctl_sha256=None, nft="fixture", nft_sha256=None,
@@ -249,6 +255,10 @@ class AliasLauncher:
                 with case.container_network(gateway["State"]["Pid"]):
                     super().connect()
 
+        # Scope the fixture connection to the launcher and keep its retry exception types.
+        fixture_http = SimpleNamespace(client=SimpleNamespace(
+            HTTPConnection=FixtureHealth, HTTPException=HTTPException))
+
         def renew(books, *, required=True):
             case.assertEqual(read(self.lease), {"state": "LEASE_READY", "leaseAuthorized": True})
 
@@ -263,7 +273,7 @@ class AliasLauncher:
         try:
             with ExitStack() as host:
                 overrides = (
-                    (pipeline, "http", SimpleNamespace(client=SimpleNamespace(HTTPConnection=FixtureHealth))),
+                    (pipeline, "http", fixture_http),
                     (pipeline, "verified", self.verified), (pipeline.Queue, "snapshot", lambda *_a, **_kw: []),
                     (runbooks, "issued_probe_inputs", lambda *_a: {"C_R3_INPUTS": "fixture"}),
                     (runbooks.Books, "invoke", invoke), (runbooks.Books, "wait_renewal", renew),
