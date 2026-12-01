@@ -1,0 +1,19 @@
+{
+  "apisixImage": "apache/apisix:3.18.0-debian",
+  "fixtureImage": "busybox:1.37.0",
+  "apisixWorker": "apisix",
+  "loopbackName": "localhost",
+  "semanticAlias": "semantic-d107",
+  "semanticPort": 8080,
+  "apisixPort": 9080,
+  "windowSeconds": 900,
+  "quotaWorkerUid": 636,
+  "quotaWorkerGid": 636,
+  "predecessorQuota": {"count": 20, "timeWindowSeconds": 60},
+  "gateway": {
+    "values": {
+      "gateway.rateLimits.semanticProvider.count": 200,
+      "gateway.rateLimits.semanticProvider.timeWindowSeconds": 60
+    }
+  }
+}
