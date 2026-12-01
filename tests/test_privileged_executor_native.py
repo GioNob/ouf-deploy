@@ -22,7 +22,7 @@ from store import Journal
 
 
 class NativeGateFixture(unittest.TestCase):
-    def start_baseline(self, *, worker_enabled):
+    def start_baseline(self, *, worker_enabled, aliases=(), extra_env=()):
         self.assertEqual(os.geteuid(), 0)
         engine = Engine(os.environ["OUF_A2_FIXTURE_SOCKET"])
         self.assertIn("ouf.a2.fixture=true", engine.call("GET", "info")["Labels"])
@@ -41,10 +41,11 @@ class NativeGateFixture(unittest.TestCase):
         ip = str(subnet.network_address + 3)
         request = dict(Image=image, User="10001:10001", Entrypoint=ENTRY,
                        Cmd=["java","-XX:MaxRAMPercentage=75","-jar","/app/application.jar"],
-                       Env=["OUF_SCHEMA_GOV_ENABLED=true", "OUF_DISCOVERY_WORKER_ENABLED=" + str(worker_enabled).lower()],
+                       Env=["OUF_SCHEMA_GOV_ENABLED=true", "OUF_DISCOVERY_WORKER_ENABLED=" + str(worker_enabled).lower(),
+                            *extra_env],
                        HostConfig=dict(NetworkMode=name, CapDrop=["ALL"], SecurityOpt=["no-new-privileges:true"],
                                        RestartPolicy={"Name":"no","MaximumRetryCount":0}),
-                       NetworkingConfig={"EndpointsConfig":{name:{"Aliases":[name],"IPAMConfig":{"IPv4Address":ip}}}})
+                       NetworkingConfig={"EndpointsConfig":{name:{"Aliases":[name, *aliases],"IPAMConfig":{"IPv4Address":ip}}}})
         old = engine.create(name, request, image)
         self.addCleanup(engine.call, "DELETE", f"containers/{old}?force=1")
         engine.call("POST", f"containers/{old}/start")

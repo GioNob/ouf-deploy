@@ -258,6 +258,7 @@ def activate(pins, *, docker=None):
     with O.fenced(cids), C.locked(Q.ROOT / 'lock'):
         C.directory(Q.ROOT, private=True)
         plan = staged_plan(pins.migration_sha256)
+        R.require(plan['window'] == P.binding(pins.window, pins.window_sha256), 'QUOTA_WINDOW_STAGING_DRIFT')
         previous = plan['predecessor']['cids']
         R.require(cids['adapter'] == previous['adapter'] and cids['southbound'] != previous['southbound'],
                   'QUOTA_SUCCESSOR_IDS_INVALID')
@@ -291,6 +292,7 @@ def verify_return(pins, *, docker=None):
     cids = roles(pins)
     with O.fenced(cids), C.locked(Q.ROOT / 'lock'):
         plan = staged_plan(pins.migration_sha256)
+        R.require(plan['window'] == P.binding(pins.window, pins.window_sha256), 'QUOTA_WINDOW_STAGING_DRIFT')
         R.require(plan['predecessor']['cids'] == cids, 'QUOTA_PREDECESSOR_CIDS_DRIFT')
         predecessor = plan['predecessor']['r3']
         R.require(pins.r3_version == predecessor['version'] + 2, 'QUOTA_RETURN_SEQUENCE_DRIFT')
@@ -308,6 +310,19 @@ def verify_return(pins, *, docker=None):
                   'QUOTA_PREDECESSOR_AUTHORIZATION_DRIFT')
         backup = C.read(Q.ROOT / 'predecessor-apisix.yaml', digest, limit=R.MAX_BYTES)
         R.require(P.route_source(digest) == backup, 'QUOTA_PREDECESSOR_BYTES_CHANGED')
+        # A later quiescence after the smoke probes can be verified independently.
+        observed = verification['r3']
+        journal = observed['lease']['sha256']
+        proof = {'status': 'QUOTA_PREDECESSOR_VERIFIED', 'windowSha256': pins.window_sha256,
+                 'migrationSha256': pins.migration_sha256, 'predecessorHeadSha256': intervening['supersedes'],
+                 'candidateHeadSha256': auth['supersedes'], 'r3HeadSha256': pins.r3_head_sha256,
+                 'acceptanceSha256': auth['acceptanceSha256'], 'cids': cids, 'journalSha256': journal}
+        path = Q.ROOT / f'verified-return-{journal}.json'
+        W.check(pins)
+        if os.path.lexists(path):
+            R.require(C.read(path) == R.canonical(proof) + b'\n', 'QUOTA_RETURN_RECEIPT_DRIFT')
+        else:
+            C.write_document(path, proof)
         return {'status': 'QUOTA_PREDECESSOR_VERIFIED', 'predecessorRoutesSha256': digest,
                 'routes': [{key: row[key] for key in ('id', 'uri', 'method', 'quota')} for row in plan['routes']],
                 'r3HeadSha256': pins.r3_head_sha256}

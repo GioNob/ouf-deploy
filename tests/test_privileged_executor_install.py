@@ -160,18 +160,29 @@ class Bootstrap(unittest.TestCase):
         filenames = {"start": "r3-operate", "stop": "r3-operate", "probe": "c-probe"}
         artifact = "d" * 40
         pins = json.loads((ROOT / "ops/vps/r3-runbook-pins-v37-v38.json").read_bytes())
-        for version in range(30, 39):
+        for version in range(30, 41):
             for op in ("start", "stop", "issue", "upgrade", "probe"):
                 role = f"{op}-{version}"
                 name = filenames.get(op, f"r3-{op}-v{version}")
                 path = f"ops/vps/{name}.sh"
-                raw = (ROOT / path).read_text(encoding="utf8").encode()
-                # The binding's sourceCommit is the runbook's own delivery pin, as the installer checks
-                # (scripts/install-ouf-a2.py, RUNBOOK_PIN_DRIFT). Runbooks are re-pinned independently.
+                if 37 <= version <= 38:
+                    pin = pins.pop(role)
+                    # These roles install the reviewed artifact, even after the shared runbook advances.
+                    raw = subprocess.run(
+                        ["git", "-C", str(ROOT), "show", f"{pin['artifactCommit']}:{path}"],
+                        check=True, capture_output=True,
+                    ).stdout
+                else:
+                    raw = (ROOT / path).read_text(encoding="utf8").encode()
+                if version >= 39 and op in ("issue", "upgrade"):
+                    self.assertIn(f"STATE=$HOME/.ouf-r3-v{version}-state\n".encode(), raw)
+                    output = "issuance" if op == "issue" else "upgrade"
+                    self.assertIn(f'--output-directory "$S/semantic-provider-r3-{output}-v{version}"'.encode(), raw)
+                    if op == "issue":
+                        self.assertIn(f'"$INSTALL/authorization/{version}.json"'.encode(), raw)
                 source, = re.findall(r"^C=([0-9a-f]{40})$", raw.decode(), re.M)
                 sha256 = hashlib.sha256(raw).hexdigest()
-                if version >= 37:
-                    pin = pins.pop(role)
+                if 37 <= version <= 38:
                     self.assertEqual((pin["sourceCommit"], pin["sha256"]), (source, sha256))
                 else:
                     pin = dict(artifactCommit=artifact, sourceCommit=source, sha256=sha256)
@@ -195,7 +206,7 @@ class Bootstrap(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "RUNBOOK_PIN_DRIFT"):
             self.inst.inspect(self.path)
         cfg["runbooks"]["probe-31"]["sha256"] = installed["probe-31"]["sha256"]
-        for missing in ("probe-31", "issue-30", "issue-38", "probe-38"):
+        for missing in ("probe-31", "issue-30", "issue-38", "probe-38", "upgrade-39", "issue-40"):
             books = {role: pin for role, pin in cfg["runbooks"].items() if role != missing}
             self.path.write_text(json.dumps(dict(cfg, runbooks=books)))
             with self.assertRaisesRegex(ValueError, "RUNBOOK_SET_REQUIRED"):
