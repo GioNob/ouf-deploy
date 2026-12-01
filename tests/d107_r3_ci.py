@@ -14,7 +14,7 @@ from tempfile import TemporaryDirectory
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from d107_qualification_profile import PROFILE, QUOTA, gateway_reader
@@ -26,12 +26,158 @@ from test_semantic_provider_quota_d107 import C, M, P, Q, R, W, api_bytes
 from test_semantic_provider_r3_v27 import Chain
 
 
+class ReturnHeadGuard(unittest.TestCase):
+    """Exercise the plan guard with private evidence fixtures and no Engine calls."""
+
+    def setUp(self):
+        tools = Path(__file__).resolve().parents[1] / "tools"
+        paths = [str(tools / part) for part in
+                 ("privileged_executor", "semantic_provider_r3", "semantic_application_cutover", "")]
+        self.enterContext(patch.object(sys, "path", [*paths, *sys.path]))
+        import pipeline
+        import store
+
+        self.pipeline = pipeline
+        self.root = Path(self.enterContext(TemporaryDirectory()))
+        self.auth = self.root / "authorization"
+        self.auth.mkdir()
+        for n in range(1, 31):
+            self.write(self.auth / f"{n}.json", {})
+            self.write(self.auth / f"{n}.signature.json", {})
+        self.enterContext(patch.object(store, "trusted", lambda path, **_: path))
+        self.enterContext(patch.object(pipeline, "trusted", store.trusted))
+        self.enterContext(patch.object(pipeline, "D107_QUOTA_ROOT", self.root))
+        self.roles = {role: {"containerId": str(n) * 64, "framePolicySha256": str(n + 2) * 64}
+                      for n, role in enumerate(("adapter", "southbound"), 1)}
+        self.acceptance = "a" * 64
+        self.migration = "b" * 64
+        window = {"sha256": "c" * 64}
+        self.first = {"head": 27, "sequence": 28, "r3Window": window}
+        forward = self.root / "1"
+        forward.mkdir()
+        self.write(forward / "plan", self.first)
+        archive = {"head": 28, "pointers": {"forward": {"run": "1", "plan": pipeline.digest(self.first)},
+                                             "forward-stage": {"run": "1"}}}
+        self.write(forward / "closed-forward", archive)
+        self.write(self.root / "completed-forward", {"run": "1", "archive": pipeline.digest(archive)})
+        self.journal = self.root / "lease.json"
+        self.lease = {"state": "QUIESCED", "leaseAuthorized": False, "startAuthorized": False}
+        self.write(self.journal, self.lease)
+        cutover = pipeline.Cutover.__new__(pipeline.Cutover)
+        cutover.cfg = {"installRoot": str(self.root), "leaseJournal": str(self.journal),
+                       "roleCids": [row["containerId"] for row in self.roles.values()], "runbooks": {}}
+        cutover.root, cutover.window = self.root, window
+        cutover.forward, cutover.next_release, cutover.window_guard = False, False, Mock()
+        cutover.req = {"direction": "return"}
+        cutover.books, cutover.engine = Mock(), Mock()
+        cutover.closed = Mock()
+        cutover.supervisor = Mock(return_value={"coordinator": {"journalPath": str(self.journal)}})
+        self.cutover = cutover
+        self.evidence()
+
+    @staticmethod
+    def write(path, document):
+        raw = R.canonical(document)
+        path.write_bytes(raw)
+        return R.sha(raw)
+
+    def evidence(self, *, candidate=None, window=None, acceptance=None):
+        auth = {"sequence": 28, "decision": "OPERATE", "roles": self.roles,
+                "acceptanceSha256": self.acceptance, "runtimeConfigurationSha256": "d" * 64}
+        source = self.write(self.auth / "28.json", auth)
+        stage = {"issue": {"payload": auth, "payloadSha256": source, "planSha256": "e" * 64}}
+        self.write(self.root / "1" / "stage", stage)
+        self.write(self.root / "1" / "sign.review", {"request": {"digest": stage["issue"]["planSha256"]}})
+        self.write(self.root / "1" / "issue.claim", {"parent": self.pipeline.digest(stage),
+                                                     "plan": stage["issue"]["planSha256"]})
+        if candidate is None:
+            candidate = {**self.roles, "southbound": self.roles["southbound"] | {"containerId": "5" * 64}}
+        switched = self.write(self.auth / "29.json", auth | {"sequence": 29, "supersedes": source,
+                              "roles": candidate, "acceptanceSha256": "f" * 64})
+        returned = self.write(self.auth / "30.json", auth | {"sequence": 30, "supersedes": switched,
+                              "acceptanceSha256": acceptance or self.acceptance})
+        self.write(self.root / "active.json", {"status": "QUOTA_ACTIVATED", "migrationSha256": self.migration,
+                   "r3HeadSha256": switched, "cids": {role: row["containerId"] for role, row in candidate.items()}})
+        journal = R.sha(self.journal.read_bytes())
+        self.proof = self.root / f"verified-return-{journal}.json"
+        self.write(self.proof, {"status": "QUOTA_PREDECESSOR_VERIFIED", "migrationSha256": self.migration,
+                   "windowSha256": window or self.cutover.window["sha256"], "acceptanceSha256": self.acceptance,
+                   "predecessorHeadSha256": source, "candidateHeadSha256": switched, "r3HeadSha256": returned,
+                   "cids": {role: row["containerId"] for role, row in self.roles.items()}, "journalSha256": journal})
+        self.returned = returned
+
+    def assert_held(self):
+        with self.assertRaisesRegex(self.pipeline.Held, "^RETURN_HEAD_DRIFT$"):
+            self.cutover.initial()
+        self.assertEqual(self.cutover.books.mock_calls, [])
+        self.cutover.engine.inspect.assert_not_called()
+
+    def test_exact_receipt_binds_return_head_and_journal(self):
+        bound = self.cutover.composed_return(self.first, 30)
+        self.assertEqual(bound["head"], self.returned)
+        self.assertEqual(bound["receipt"], R.sha(self.proof.read_bytes()))
+        self.cutover.closed.assert_called_once()
+
+    def test_non_quota_transition(self):
+        self.evidence(candidate=self.roles)
+        self.assert_held()
+
+    def test_extra_transition_after_verified_return(self):
+        self.write(self.auth / "31.json", {"sequence": 31, "supersedes": self.returned})
+        self.write(self.auth / "31.signature.json", {})
+        self.assert_held()
+
+    def test_interrupted_return_rejects_advanced_head_before_start_gate(self):
+        run = self.root / "2"
+        run.mkdir()
+        plan = {"quotaReturn": self.cutover.composed_return(self.first, 30),
+                "head": 30, "sequence": 31, "authority": self.cutover.authority(),
+                "profileSha256": self.pipeline.digest(self.cutover.cfg)}
+        self.write(run / "plan", plan)
+        self.write(self.root / "return", {"run": run.name, "plan": self.pipeline.digest(plan)})
+        self.assertFalse((run / "start-gate.receipt").exists())
+        self.write(self.auth / "31.json", {"sequence": 31, "supersedes": self.returned})
+        self.write(self.auth / "31.signature.json", {})
+        self.assert_held()
+
+    def test_quota_switch_without_return(self):
+        for path in self.auth.glob("30.*"):
+            path.unlink()
+        self.assert_held()
+
+    def test_different_window(self):
+        self.evidence(window="1" * 64)
+        self.assert_held()
+
+    def test_different_acceptance(self):
+        self.evidence(acceptance="2" * 64)
+        self.assert_held()
+
+    def test_missing_return_verification(self):
+        self.proof.unlink()
+        self.assert_held()
+
+    def test_journal_drift(self):
+        self.write(self.journal, self.lease | {"startAuthorized": True})
+        self.assert_held()
+
+    def test_receipt_is_rechecked_before_apply_and_sign(self):
+        bound = self.cutover.composed_return(self.first, 30)
+        plan = {"quotaReturn": bound, "head": 30, "authority": self.cutover.authority(), "sequence": 31}
+        self.proof.unlink()
+        with self.assertRaisesRegex(self.pipeline.Held, "^RETURN_HEAD_DRIFT$"):
+            self.cutover.prepare_stage(plan)
+        with self.assertRaisesRegex(self.pipeline.Held, "^RETURN_HEAD_DRIFT$"):
+            self.cutover.finish(plan, {"cid": "6" * 64})
+        self.assertEqual(self.cutover.books.mock_calls, [])
+        self.assertEqual(self.cutover.engine.mock_calls, [])
+
+
 class RoundTrip(unittest.TestCase):
     def setUp(self):
         self.assertEqual((sys.platform, os.geteuid(), os.getegid()), ("linux", 0, 0))
         gateway_reader()  # Validate custody before touching the disposable Engine.
         self.alias_source = Path(os.environ["OUF_D107_ALIAS_SOURCE"]).resolve(strict=True)
-        sys.path[:0] = [str(self.alias_source / "tests")]
         from test_privileged_executor_native import NativeGateFixture, Journal, until
         import mandate
         import semantic
@@ -53,17 +199,18 @@ class RoundTrip(unittest.TestCase):
         NativeRelease.setUp(self)
         self.gateway = self.profile
         self.gateway_cid = self.cid
-        self.engine, self.old_row, self.original, _ = self.start_semantic(self, worker_enabled=False)
+        self.stable_host = PROFILE["semanticAlias"]
+        self.engine, self.old_row, self.original, _ = self.start_semantic(
+            self, worker_enabled=True, aliases=(self.stable_host,), extra_env=("SPRING_FLYWAY_ENABLED=false",),
+        )
         self.old_semantic = self.old_row["Id"]
         self.network = self.original["network"]
         self.docker("network", "connect", self.original["networkId"], self.gateway_cid)
         self.addCleanup(self.docker, "network", "disconnect", self.original["networkId"], self.gateway_cid)
-        self.legacy_host = self.old_semantic[:12]
-        self.stable_host = PROFILE["semanticAlias"]
         self.alias_cfg = {
             "socket": self.socket,
             "originalProfile": self.original,
-            "semanticBackendAliases": [self.network, self.legacy_host],
+            "semanticBackendAliases": [self.network],
             "gateway": self.gateway | {"values": {self.bind_key: self.stable_host}},
             "queue": {},
             "retainedName": self.network + "-retained",
@@ -160,39 +307,114 @@ class RoundTrip(unittest.TestCase):
             return route, admin.get(route)
 
     def alias_forward(self):
+        from store import read
+
         stage = self.alias_launcher.run("forward")
         self.new_semantic, self.new_profile = stage["cid"], stage["profile"]
-        self.check_window()
-        self.gateway_binding = self.gateway_route(self.stable_host)
+        self.assertNotEqual(self.new_semantic, self.old_semantic)
+        self.assertEqual(self.new_profile["image"], self.alias_cfg["nextSuccessorImage"]["ci"]["imageId"])
+        self.assertEqual((self.chain.count, stage["issue"]["previousHead"]["sequence"]), (37, 36))
+        archive = read(self.alias_launcher.state / "1" / "closed-forward")
+        self.assertEqual(archive["head"], 37)
+        self.database_history = self.database.history()
+        self.assertEqual(self.database_history["history"], self.migration_rows)
+
+    def prepare_fixture_database(self):
+        import pipeline
+        from privileged_postgres_fixture import postgres_fixture
+        import semantic_database as database
+
+        name = self.network + "-postgres"
+        setup = self.enterContext(postgres_fixture(["/usr/bin/docker", "--host", "unix://" + self.socket], name))
+        subprocess.run(setup, input=b"""
+            CREATE SCHEMA ouf_sem;
+            CREATE TABLE ouf_sem.flyway_schema_history (
+                installed_rank integer PRIMARY KEY, version text, description text, type text, script text,
+                checksum integer, installed_by text, execution_time integer, success boolean);
+            """, check=True)
+        self.alias_cfg["semanticDatabase"] = {
+            "postgresCid": self.engine.inspect(name)["Id"], "socket": "/tmp", "user": "fixture",
+            "database": "postgres", "schema": "ouf_sem"}
+        self.database = database.Database(self.alias_cfg)
+        scripts = {"V24__fixture_baseline.sql": b"CREATE TABLE d107_baseline (value integer);",
+                   "V25__fixture_pages.sql": b"CREATE TABLE d107_fixture (value integer);",
+                   "V26__fixture_review.sql": b"INSERT INTO d107_fixture VALUES (26);"}
+        self.migration_rows = [
+            {"version": version, "script": script, "checksum": database.flyway.flyway_checksum(raw),
+             "type": "SQL", "success": True} for version, (script, raw) in zip(("24", "25", "26"), scripts.items())]
+        self.migration_manifest = [{"name": script, "sha256": R.sha(raw)} for script, raw in scripts.items()]
+        baseline = self.migration_rows[:1]
+        baseline_scripts = {baseline[0]["script"]: scripts[baseline[0]["script"]]}
+        plan = database.proposal(self.database, baseline, baseline_scripts)
+        database.apply(self.root, "100", self.database, plan, baseline, baseline_scripts,
+                       self.check_window, effect_guard=self.check_window)
+
+        # Use the distinct image already built by the disposable Engine setup.
+        image_id = self.engine.call("GET", "images/ouf-ci-gate:a2-successor/json")["Id"]
+        ci = {"imageId": image_id, "zipSha256": "a" * 64, "repository": "fixture/ouf-semantic-registry"}
+        spec = {"ci": ci, "predecessorMigrations": self.migration_manifest[:1]}
+        self.alias_cfg["nextSuccessorImage"] = spec
+
+        def admit_fixture(cfg, journal, source_get):
+            self.assertEqual(cfg["successorImage"], spec)
+            return {"ci": ci, "migrations": self.migration_manifest, "newMigrations": self.migration_manifest[1:]}
+
+        def reviewed_fixture(doc, manifest):
+            self.assertEqual(doc["Image"], image_id)
+            self.assertEqual(manifest, self.migration_manifest)
+            return self.migration_rows, scripts
+
+        self.resources.enter_context(patch.object(pipeline, "admit", admit_fixture))
+        self.resources.enter_context(patch.object(database, "reviewed", reviewed_fixture))
 
     def assert_alias_return_held(self):
         pins = self.r3_pins()
-        self.assertEqual(pins["r3-version"], 30)
         stderr = StringIO()
         with redirect_stderr(stderr), self.assertRaises(SystemExit) as stopped:
             self.alias_launcher.run("return", plan_only=True)
         self.assertEqual(stopped.exception.code, 1)
         self.assertRegex(stderr.getvalue(), r"^RETURN_HEAD_DRIFT\b")
-        self.assertEqual({path.name for path in (self.alias_launcher.state / "2").iterdir()},
+        self.assertEqual({path.name for path in (self.alias_launcher.state / self.alias_launcher.return_run).iterdir()},
                          {"approvals", "plan.review"})
         self.assertEqual(self.r3_pins(), pins)
-        head = self.chain.directory / "30.json"
+        head = self.chain.directory / f"{pins['r3-version']}.json"
         self.assertEqual(R.sha(head.read_bytes()), pins["r3-head-sha256"])
-        print("D-107 alias-return held at R3 30: RETURN_HEAD_DRIFT", flush=True)
+        # A fresh dispatch after the completed quota return has its own run ID.
+        self.alias_launcher.return_run = "3"
 
-    def assert_alias(self, stable):
-        cid, profile, host = ((self.new_semantic, self.new_profile, self.stable_host) if stable
-                              else (self.old_semantic, self.original, self.legacy_host))
+    def alias_return(self):
+        from store import read
+
+        self.docker("stop", "-t", "2", self.old_southbound, self.adapter)
+        self.alias_launcher.set_active(False)
+        self.verify_quota_return()
+        restored_head = self.chain.digest
+        stage = self.alias_launcher.run("return")
+        self.assertEqual((stage["cid"], stage["profile"], self.chain.count), (self.old_semantic, self.original, 40))
+        self.assertEqual(stage["issue"]["previousHead"], {"sequence": 39, "sha256": restored_head})
+        journal = self.alias_launcher.state / self.alias_launcher.return_run
+        plan = read(journal / "plan")
+        self.assertEqual((plan["head"], plan["sequence"], plan["quotaReturn"]["head"]), (39, 40, restored_head))
+        self.assertEqual(read(journal / "closed-transaction")["failedCid"], self.new_semantic)
+        restored = self.engine.inspect(self.old_semantic)
+        self.assertEqual(self.semantic.profile_template(restored), self.semantic.profile_template(self.old_row))
+        self.assertIn("OUF_DISCOVERY_WORKER_ENABLED=true", restored["Config"]["Env"])
+        self.assertEqual(self.database.history(), self.database_history)
+        self.assertEqual(self.database.psql("SELECT json_agg(value) FROM ouf_sem.d107_fixture;", observe=True), [26])
+
+    def assert_alias(self, *, successor):
+        cid, profile = ((self.new_semantic, self.new_profile) if successor else (self.old_semantic, self.original))
         frame = self.engine.inspect(cid)
         proof = self.semantic.dns_owners(self.alias_cfg, profile, self.semantic.installation_dns(self.alias_cfg),
-                                        cid=cid, frame=frame, stable=stable)
+                                        cid=cid, frame=frame)
         self.assertEqual(proof["scope"]["cid"], self.gateway_cid)
         self.assertTrue(frame["State"]["Running"])
-        addresses = self.docker("exec", self.gateway_cid, "getent", "ahostsv4", host).splitlines()
+        addresses = self.docker("exec", self.gateway_cid, "getent", "ahostsv4", self.stable_host).splitlines()
         self.assertTrue({row.split()[0] for row in addresses} == {profile["ipv4"].encode()},
                         "the APISIX DNS lookup did not resolve the selected Semantic endpoint")
         route, expected = self.gateway_binding
-        with self.connect(self.gateway) as (admin, _):
+        with self.connect(self.gateway) as (admin, generation):
+            self.assertEqual(generation, self.gateway_generation)
             self.assertEqual(admin.get(route), expected)
             _, body, _ = await_probe(self.host, PROFILE["apisixPort"], "GET", expected["uri"])
             self.assertEqual(body, b'{"status":"UP"}')
@@ -281,6 +503,8 @@ class RoundTrip(unittest.TestCase):
         selection = self.prepare_r3(southbound, routes, peer=peer, plan=plan)
         self.sign_r3(selection)
         self.publish_r3(selection)
+        if hasattr(self, "alias_launcher") and southbound == self.old_southbound:
+            self.alias_launcher.supervisor(self.chain.count, self.new_profile)
 
     def r3_pins(self):
         return {"r3-version": self.chain.count, "r3-head-sha256": self.chain.digest} | self.closure.observed
@@ -304,6 +528,7 @@ class RoundTrip(unittest.TestCase):
     def quota_apply(self):
         self.check_window()
         self.docker("stop", "-t", "2", self.old_southbound, self.adapter)
+        self.alias_launcher.set_active(False)
         pins = {"profile": self.test_profile, "profile-sha256": R.sha(self.test_profile.read_bytes()),
                 "routes-sha256": R.sha(self.predecessor_bytes)}
         proposed = self.quota_command("plan", **pins)
@@ -321,17 +546,23 @@ class RoundTrip(unittest.TestCase):
         self.assertEqual((receipt["status"], receipt["initial"]["quota"]), ("QUOTA_ACTIVATED", QUOTA))
         self.check_window()
         self.docker("start", self.adapter, self.new_southbound)
+        self.alias_launcher.set_active(True)
 
     def quota_return(self):
         self.check_window()
         self.docker("stop", "-t", "2", self.new_southbound, self.adapter)
+        self.alias_launcher.set_active(False)
         self.select_r3(self.old_southbound, self.old_routes, peer=self.new_semantic)
+        self.verify_quota_return()
+        self.check_window()
+        self.docker("start", self.adapter, self.old_southbound)
+        self.alias_launcher.set_active(True)
+
+    def verify_quota_return(self):
         receipt = self.quota_command("verify-return", **{"migration-sha256": self.migration_sha,
                                     "acceptance-sha256": self.chain.payload["acceptanceSha256"]})
         self.assertEqual(receipt["status"], "QUOTA_PREDECESSOR_VERIFIED")
         self.assertEqual({row["method"]: row["quota"] for row in receipt["routes"]}, self.old_quota)
-        self.check_window()
-        self.docker("start", self.adapter, self.old_southbound)
 
     @contextmanager
     def container_network(self, pid):
@@ -387,34 +618,43 @@ class RoundTrip(unittest.TestCase):
             if hasattr(self, "new_southbound"):
                 self.assertFalse(C.Docker().inspect(self.new_southbound)["State"]["Running"])
 
-    def timed_step(self, name, apply, *, stable, candidate):
+    def timed_step(self, name, apply, *, head, successor, candidate):
         start = time.monotonic()
         try:
             apply()
-            self.assert_alias(stable)
+            self.assertEqual(self.chain.count, head)
+            self.assert_alias(successor=successor)
             self.assert_quota(candidate)
         finally:
             print(f"D-107 {name} duration_seconds={time.monotonic() - start:.3f}", flush=True)
 
-    def test_alias_return_rejects_shared_head_after_quota_return(self):
+    def test_d080_next_release_returns_semantic_on_r3_head_40(self):
         print("D-107 uses real Docker and APISIX with a signed test closure", flush=True)
         print("D-107 simulates GitHub reviews, the systemd supervisor, admission, D-042 and the empty queue",
               flush=True)
+        print("D-080 uses fixture SQL inventory and commits both migrations in PostgreSQL before signing", flush=True)
         self.live_mounts = {}
-        self.gateway_binding = self.gateway_route(self.legacy_host)
+        self.gateway_binding = self.gateway_route(self.stable_host)
+        with self.connect(self.gateway) as (_, generation):
+            self.gateway_generation = generation
         self.old_quota = dict.fromkeys(("POST", "GET"), PROFILE["predecessorQuota"])
         self.adapter = self.create_role(PROFILE["fixtureImage"], [])
         self.old_southbound = self.create_southbound(self.old_routes)
+        while self.chain.count < 35:
+            self.chain.append()
         self.select_r3(self.old_southbound, self.old_routes, peer=self.old_semantic)
+        self.assertEqual(self.chain.count, 36)
         self.docker("start", self.adapter, self.old_southbound)
         southbound = self.engine.inspect(self.old_southbound)["NetworkSettings"]["Networks"][self.network]
         self.original.update(role="semantic", bridge="br-" + self.original["networkId"][:12],
                              destination=southbound["IPAddress"], port=PROFILE["apisixPort"],
                              protocol="tcp", direction="semantic-to-southbound")
+        self.prepare_fixture_database()
         self.alias_launcher = AliasLauncher(self)
-        self.assert_alias(False)
+        self.assert_alias(successor=False)
         self.assert_quota(False)
-        self.timed_step("alias-forward", self.alias_forward, stable=True, candidate=False)
-        self.timed_step("quota-forward", self.quota_apply, stable=True, candidate=True)
-        self.timed_step("quota-return", self.quota_return, stable=True, candidate=False)
-        self.timed_step("alias-return", self.assert_alias_return_held, stable=True, candidate=False)
+        self.timed_step("alias-forward", self.alias_forward, head=37, successor=True, candidate=False)
+        self.timed_step("quota-forward", self.quota_apply, head=38, successor=True, candidate=True)
+        self.assert_alias_return_held()
+        self.timed_step("quota-return", self.quota_return, head=39, successor=True, candidate=False)
+        self.timed_step("alias-return", self.alias_return, head=40, successor=False, candidate=False)
