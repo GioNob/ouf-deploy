@@ -165,13 +165,18 @@ class Bootstrap(unittest.TestCase):
                 role = f"{op}-{version}"
                 name = filenames.get(op, f"r3-{op}-v{version}")
                 path = f"ops/vps/{name}.sh"
-                raw = (ROOT / path).read_text(encoding="utf8").encode()
-                # The binding's sourceCommit is the runbook's own delivery pin, as the installer checks
-                # (scripts/install-ouf-a2.py, RUNBOOK_PIN_DRIFT). Runbooks are re-pinned independently.
+                if version >= 37:
+                    pin = pins.pop(role)
+                    # These roles install the reviewed artifact, even after the shared runbook advances.
+                    raw = subprocess.run(
+                        ["git", "-C", str(ROOT), "show", f"{pin['artifactCommit']}:{path}"],
+                        check=True, capture_output=True,
+                    ).stdout
+                else:
+                    raw = (ROOT / path).read_text(encoding="utf8").encode()
                 source, = re.findall(r"^C=([0-9a-f]{40})$", raw.decode(), re.M)
                 sha256 = hashlib.sha256(raw).hexdigest()
                 if version >= 37:
-                    pin = pins.pop(role)
                     self.assertEqual((pin["sourceCommit"], pin["sha256"]), (source, sha256))
                 else:
                     pin = dict(artifactCommit=artifact, sourceCommit=source, sha256=sha256)

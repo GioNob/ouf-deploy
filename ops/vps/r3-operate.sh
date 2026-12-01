@@ -18,7 +18,7 @@ case "$mode" in
 esac
 
 # Claude fills this pin after review and commit (D-001).
-C=cf93d63530522d4d9356cdd059341283849bb66b
+C=d7c20ec324fc1291a828846bc920923210185785
 [[ "$C" =~ ^[0-9a-f]{40}$ && "$C" != 0000000000000000000000000000000000000000 ]] \
   || { echo 'runbook non ancora fissato a un commit' >&2; exit 2; }
 P=889c603f0d17cb54060951bcf4c4f9b8c9ebd9e52b392c70209bbb9755d797d9
@@ -173,7 +173,7 @@ delivery() {
   fetch tools/semantic_provider_routes/custody.py 2ab7177f21fb5b330473895798c141282cdabc85c245142f96511fa13e848db3
   fetch tools/semantic_provider_routes/publication.py eafd9bae591d1b3715dd0f79c5ca9904a1b761e57eb69989d6db7e3c2f9948ba
   fetch tools/semantic_provider_routes/quota_b1.py 9b52dfd3ae3c38ed70b8765b60100adb6ad111d49e08a72399e5774e31bc7e57
-  fetch tools/semantic_provider_routes/quota_migration.py 360a361ed39a4121ccb231070f0b52c4a9a97b05f7a394a0c7e8066783a2f860
+  fetch tools/semantic_provider_routes/quota_migration.py fc6df241d1025f22c559cfcc0427fb1abfbb77c10e0855e7d588f1c531c54a26
   fetch tools/semantic_provider_routes/quota_release.py c5aae31d79350f220029682543d4f4379d70b17cb8b0f4b8a31423d13fa1ce3f
   fetch tools/semantic_provider_routes/quota_window.py cb185f2a78c500a0d6ea90bae0f5fbb8944a4720ac0f5fcf6c6e60d5f97b34fa
   fetch tools/semantic_provider_routes/routes.py 305f2535e2cc547de5f242080247d62a43b4bdb93303bf00a03bb36e87097997
