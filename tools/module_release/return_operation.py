@@ -18,8 +18,8 @@ BATCH_RETURN_WAIT_SECONDS = 300
 def is_batch_return(profile):
     migration = profile["migration"]
     return (profile["module"] == "mcp" and profile["ci"].get("pullRequest") == 135
-            and migration["mode"] == "dedicated" and migration.get("database", {}).get("version") == 26
-            and [item["version"] for item in migration["migrations"]] == list(range(27, 32)))
+            and migration["mode"] == "dedicated" and migration.get("database", {}).get("version") == 22
+            and [item["version"] for item in migration["migrations"]] == list(range(23, 28)))
 
 
 def batch_return_guard(profile, rt, old, cid, root, plan, receipt):

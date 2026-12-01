@@ -88,7 +88,7 @@ class NativeMCP(unittest.TestCase):
             with self.assertRaisesRegex(Held, "DATABASE_CHANGED"):
                 postgres.verify(rt, old, baseline, migration, migrated=True)
 
-    def test_post_031_writer_acl_distinguishes_admission_drain_and_fence(self):
+    def test_post_027_writer_acl_distinguishes_admission_drain_and_fence(self):
         profile = json.loads((ROOT / "tests/fixtures/module-release/mcp.example.json").read_bytes())
         profile["dockerSocket"] = os.environ["OUF_A2_FIXTURE_SOCKET"]
         rt = Docker(profile)
@@ -111,7 +111,7 @@ class NativeMCP(unittest.TestCase):
                 CREATE TABLE ouf_mcp.profile_analysis(id integer primary key);
                 CREATE TABLE ouf_mcp.profile_analysis_task(id integer);
                 CREATE TABLE ouf_mcp.schema_migration(version integer, checksum text, applied_at timestamptz);
-                INSERT INTO ouf_mcp.schema_migration SELECT i, repeat('a',64),now() FROM generate_series(1,31) i;
+                INSERT INTO ouf_mcp.schema_migration SELECT i, repeat('a',64),now() FROM generate_series(1,27) i;
                 CREATE TABLE ouf_mcp.analysis_batch_column(state text);
                 CREATE TABLE ouf_mcp.analysis_batch_choice(effect_state text);
                 CREATE TABLE ouf_mcp.analysis_batch_mandate(state text, control_fence uuid, control_due timestamptz);
@@ -130,7 +130,7 @@ class NativeMCP(unittest.TestCase):
                 INSERT INTO ouf_mcp.analysis_batch_column VALUES ('PENDING');""")
             def observe(expected):
                 value = rt.database(old, batch_return=True)
-                self.assertEqual(value["history"][-1][0], 31)
+                self.assertEqual(value["history"][-1][0], 27)
                 self.assertEqual(value["batchReturn"], dict(primary=True, **expected))
                 return postgres.observed_state(value)
 

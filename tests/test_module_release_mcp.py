@@ -95,12 +95,12 @@ class Release(unittest.TestCase):
         self.p["ci"]["pullRequest"] = 135
         self.make_artifact()
         self.p["oldImage"] = self.rt.docs[OLD]["Image"] = predecessor_image
-        self.db["history"].extend([i, "1"*64, "UTC"] for i in range(15, 27))
+        self.db["history"].extend([i, "1"*64, "UTC"] for i in range(15, 23))
         migration = self.p["migration"]
-        migration["database"]["version"] = 26
-        added = ["batch schema " + str(i) for i in range(27, 32)]
+        migration["database"]["version"] = 22
+        added = ["batch schema " + str(i) for i in range(23, 28)]
         migration.update(mode="dedicated", command=["/usr/local/bin/ouf-mcp", "migrate"],
-                         migrations=[dict(version=i, checksum=f"{i:064x}") for i in range(27, 32)],
+                         migrations=[dict(version=i, checksum=f"{i:064x}") for i in range(23, 28)],
                          targetSchemaSha256=digest(sorted(map(digest, self.db["schema"] + added))))
         def migrate(cid, command):
             self.assertEqual(cid, NEW)
@@ -125,7 +125,7 @@ class Release(unittest.TestCase):
         self.rt.database = database
         return stamp
 
-    def test_return_post_031_waits_for_drain_and_restores_exact_123(self):
+    def test_return_post_027_waits_for_drain_and_restores_exact_123(self):
         stamp = self.batch_ready()
         state = copy.deepcopy(self.db)
         self.batch.update(drained=False, writerFenced=False)
@@ -149,7 +149,7 @@ class Release(unittest.TestCase):
         self.assertTrue(any("stop:2" in events and "gate:1" not in events for events in self.batch_reads))
         self.assertIn("probe:1", self.batch_reads[-1])
 
-    def test_return_post_031_refuses_missing_writer_fence_and_allows_new_review(self):
+    def test_return_post_027_refuses_missing_writer_fence_and_allows_new_review(self):
         stamp = self.batch_ready()
         self.batch["writerFenced"] = False
         with patch.object(return_operation, "BATCH_RETURN_WAIT_SECONDS", 0):
@@ -161,7 +161,7 @@ class Release(unittest.TestCase):
         self.batch["writerFenced"] = True
         self.assertEqual(self.call("rollback", stamp, run="3")["status"], "ROLLED_BACK")
 
-    def test_return_post_031_refuses_open_admission_and_schema_drift(self):
+    def test_return_post_027_refuses_open_admission_and_schema_drift(self):
         stamp = self.batch_ready()
         self.batch["admissionsClosed"] = False
         with self.assertRaisesRegex(mandate.Held, "MCP_BATCH_ADMISSIONS_OPEN"):
@@ -172,13 +172,23 @@ class Release(unittest.TestCase):
             self.call("rollback", stamp, run="3")
         self.assertNotIn("stop:2", self.rt.events)
 
-    def test_return_post_031_refuses_a_different_retained_image(self):
+    def test_return_refuses_gap_before_old_batch_versions(self):
+        stamp = self.batch_ready()
+        for row, version in zip(self.db["history"][22:], range(27, 32), strict=True):
+            row[0] = version
+        with self.assertRaisesRegex(mandate.Held, "DATABASE_CHANGED"):
+            self.call("rollback", stamp, run="2")
+        self.assertTrue(self.batch_reads)
+        self.assertNotIn("stop:2", self.rt.events)
+        self.assertFalse((self.root / stamp / "return-intent.json").exists())
+
+    def test_return_post_027_refuses_a_different_retained_image(self):
         stamp = self.batch_ready(predecessor_image="sha256:" + "a"*64)
         with self.assertRaisesRegex(mandate.Held, "MCP_123_PREDECESSOR_REQUIRED"):
             self.call("rollback", stamp, run="2")
         self.assertNotIn("stop:2", self.rt.events)
 
-    def test_return_post_031_rechecks_fence_after_candidate_stop(self):
+    def test_return_post_027_rechecks_fence_after_candidate_stop(self):
         stamp = self.batch_ready()
         stop = self.rt.stop
         def lose_fence(cid):
