@@ -172,9 +172,6 @@ class Bootstrap(unittest.TestCase):
                 if version >= 37:
                     pin = pins.pop(role)
                     self.assertEqual((pin["sourceCommit"], pin["sha256"]), (source, sha256))
-                    if role in ("issue-38", "upgrade-38"):
-                        self.assertEqual(pin["artifactCommit"], "<artifact commit>")
-                        pin["artifactCommit"] = artifact
                 else:
                     pin = dict(artifactCommit=artifact, sourceCommit=source, sha256=sha256)
                 self.artifacts[f"{pin['artifactCommit']}:{path}"] = raw
