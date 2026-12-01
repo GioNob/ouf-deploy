@@ -1,4 +1,4 @@
-"""D-107 forward chain with simulated Docker, rootfs views and systemd."""
+"""D-107 forward and D-080 return with simulated Docker, rootfs views and systemd."""
 
 from contextlib import contextmanager
 from copy import deepcopy
@@ -348,6 +348,8 @@ class QuotaChain(unittest.TestCase):
             return B.execute(pins, docker=self.docker)
         if action == 'projection':
             return cli.private_projection(pins)
+        if action == 'verify-return':
+            return M.verify_return(pins, docker=self.docker)
         return M.activate(pins, docker=self.docker)
 
     def create_and_stage(self):
@@ -534,27 +536,45 @@ arguments = upgrade.arguments if {controller!r}.startswith('upgrade') else runpy
     {str(ROOT / 'scripts' / (controller + '.py'))!r})['arguments']
 
 def main(argv):
-    args = arguments(argv)
-    print(json.dumps({{k: vars(args)[k] for k in ('window', 'window_sha256', 'inputs', 'inputs_sha256')}}))
+    print(json.dumps(vars(arguments(argv))))
     return 0
 """.encode())
         return delivery
 
-    def verify_wrapper(self, mode, delivery, args):
+    def wrapper_arguments(self, mode, delivery, args):
         values = {k: v for k, v in vars(args).items() if v is not None and type(v) is not bool}
-        command = ['bash', str(delivery / 'ops/vps' / f'r3-{mode}-v38.sh'), 'quota', '--plan']
+        command = ['bash', str(delivery / 'ops/vps' / f'r3-{mode}-v38.sh'), 'quota',
+                   '--plan' if args.plan else '--apply']
         for key, value in values.items():
-            command.append('--' + key.replace('_', '-'))
-            command.extend(map(str, value) if isinstance(value, list) else [str(value)])
-        accepted = subprocess.run(command, capture_output=True, timeout=20, check=True)
-        self.assertEqual(json.loads(accepted.stdout), {k: values[k] for k in ('window', 'window_sha256', 'inputs', 'inputs_sha256')})
-        other = self.root / 'other-window.json'
-        command[command.index('--window') + 1] = str(other)
-        denied = subprocess.run(command, capture_output=True, timeout=20, check=False)
-        self.assertEqual(denied.returncode, 1)
-        self.assertEqual(json.loads(denied.stdout)['reason'], 'QUOTA_WINDOW_STAGING_DRIFT')
+            option = '--' + key.replace('_', '-')
+            if key == 'private_key_path':
+                for path in value:
+                    command.extend((option, path))
+            else:
+                command.append(option)
+                command.extend(map(str, value) if isinstance(value, list) else [str(value)])
+        accepted = subprocess.run(command, capture_output=True, timeout=20, check=False)
+        self.assertEqual(accepted.returncode, 0, (accepted.stdout + accepted.stderr).decode(errors='replace'))
+        parsed = json.loads(accepted.stdout)
+        self.assertEqual(parsed, vars(args))
+        if args.plan:
+            command[command.index('--window') + 1] = str(self.root / 'other-window.json')
+            denied = subprocess.run(command, capture_output=True, timeout=20, check=False)
+            self.assertEqual(denied.returncode, 1)
+            self.assertEqual(json.loads(denied.stdout)['reason'], 'QUOTA_WINDOW_STAGING_DRIFT')
+        # Keep the controller execution in the process with the simulated services.
+        return SimpleNamespace(**parsed)
 
-    def issue_and_upgrade(self, rootfs, accepted):
+    def r3_index(self, name, bindings):
+        files = bindings | {'quotaMigration': self.migration, 'coordinator': self.settings['coordinatorBinding']}
+        for key, raw in self.files.items():
+            if key not in files:
+                files[key] = self.put(f'{name}/files/{key}', raw)
+        sources = {key: self.put(f'{name}/sources/{key}', raw) for key, raw in self.sources.items()}
+        return self.put(f'{name}/index.json', {'schema': 'ouf.semantic-provider-r3-inputs.v1',
+                                              'files': files, 'sources': sources})
+
+    def candidate_index(self, rootfs, accepted):
         manifest = compose.ACCEPT.decode_manifest(C.read(accepted['path'], accepted['sha256']))
         self.assertEqual(manifest['roles']['southbound']['containerId'], self.new_cid)
         south, adapter = (manifest['roles'][role]['recipe'] for role in ('southbound', 'adapter'))
@@ -566,54 +586,68 @@ def main(argv):
                    **{key + suffix: v[field] for key, v in options.items() for suffix, field in (('', 'path'), ('_sha256', 'sha256'))})
         paths = {f'{role}/{part}': b for role, row in manifest['roles'].items() for part, b in row['recipe'].items()}
         paths |= {'acceptance': accepted, 'rootfs': rootfs, 'installationProfile': manifest['profile'],
-                  'quotaMigration': self.migration, 'southbound/routesProjection': self.binding(projection),
-                  'coordinator': self.settings['coordinatorBinding']}
+                  'southbound/routesProjection': self.binding(projection)}
         for key, field in (('a2Manifest', 'manifest'), ('successors', 'successors'), ('semanticPeer', 'semanticPeer')):
             paths[key] = manifest['preparationA']['files'][field]
         peer = compose.document(self.files['identityProviderPeer'])
         peer['southbound']['containerId'] = self.new_cid
         paths['identityProviderPeer'] = self.put('new-idp-peer.json', peer)
-        for key, raw in self.files.items():
-            if key not in paths:
-                paths[key] = self.put('r3-files/' + key, raw)
-        index = self.put('r3-index.json', {'schema': 'ouf.semantic-provider-r3-inputs.v1', 'files': paths,
-            'sources': {key: self.put('r3-source/' + key, raw) for key, raw in self.sources.items()}})
+        return self.r3_index('forward', paths)
+
+    def issue_and_upgrade(self, delivery, index):
+        previous = self.head()
+        output = Path(index['path']).parent
         common = dict(**self.window_args, inputs=index['path'], inputs_sha256=index['sha256'], install_root=str(self.install),
                       issued_at=self.chain.now, table_name=[f'{k}={v}' for k, v in self.settings['tableNames'].items()])
         args = SimpleNamespace(**common, plan=True, apply=False, supersede=True, plan_sha256=None,
                                authority_profile=self.authority['path'], authority_profile_sha256=self.authority['sha256'],
-                               output_directory=str(self.root / 'issue'), private_key_path=[str(self.chain.key)])
-        delivery = self.wrapper_delivery()
-        self.verify_wrapper('issue', delivery, args)
-        result = issuer.execute(args, issuer.progress_initial(), clock=lambda: self.chain.now)
+                               output_directory=str(output / 'issue'), private_key_path=[str(self.chain.key)])
+        clock = lambda: self.chain.now
+        result = issuer.execute(self.wrapper_arguments('issue', delivery, args), issuer.progress_initial(), clock=clock)
+        self.assertEqual(result['payload']['supersedes'], previous['sha256'])
         args.plan, args.apply, args.plan_sha256 = False, True, result['planSha256']
-        result = issuer.execute(args, issuer.progress_initial(), clock=lambda: self.chain.now)
-        self.assertEqual(result['sequence'], self.chain.count + 1)
-        args = SimpleNamespace(**common, wrapper=str(self.wrapper), current_wrapper_sha256=self.binding(self.wrapper)['sha256'],
-            lock=str(self.guard), output_directory=str(self.root / 'upgrade'), docker='/fixture/docker', docker_sha256='a' * 64,
+        result = issuer.execute(self.wrapper_arguments('issue', delivery, args), issuer.progress_initial(), clock=clock)
+        self.assertEqual(result['sequence'], previous['sequence'] + 1)
+        args = SimpleNamespace(**common, plan=True, apply=False, plan_sha256=None, wrapper=str(self.wrapper),
+            current_wrapper_sha256=self.binding(self.wrapper)['sha256'], lock=str(self.guard),
+            output_directory=str(output / 'upgrade'), docker='/fixture/docker', docker_sha256='a' * 64,
             docker_socket='unix:///fixture/docker.sock', systemctl='/fixture/systemctl', systemctl_sha256='b' * 64)
-        self.verify_wrapper('upgrade', delivery, args)
-        state, composed = upgrade.observe(args)
+        state, composed = upgrade.observe(self.wrapper_arguments('upgrade', delivery, args))
         proposal = I.digest_plan(state)
-        args.plan_sha256 = proposal['planSha256']
+        args.plan, args.apply, args.plan_sha256 = False, True, proposal['planSha256']
         report = {}
-        upgrade.apply(args, proposal, composed, report)
+        upgrade.apply(self.wrapper_arguments('upgrade', delivery, args), proposal, composed, report)
         self.assertEqual(report['status'], 'SEMANTIC_PROVIDER_R3_UPGRADED_WAITING')
         self.assertEqual(report['authorization']['sha256'], result['payloadSha256'])
         return report['versionAfter']
 
-    def test_quota_forward(self):
+    def test_quota_forward_and_d080_return_through_v38(self):
         self.stop()
         self.create_and_stage()
         rootfs = self.rootfs()
         accepted = self.accept(rootfs)
-        sequence = self.issue_and_upgrade(rootfs, accepted)
+        delivery = self.wrapper_delivery()
+        index = self.candidate_index(rootfs, accepted)
+        sequence = self.issue_and_upgrade(delivery, index)
         receipt = self.quota('activate', **self.r3_binding(sequence), adapter_cid=self.cids['adapter'],
                              southbound_cid=self.new_cid, migration_sha256=self.migration['sha256'],
                              acceptance_sha256=accepted['sha256'])
         self.assertEqual(receipt['status'], 'QUOTA_ACTIVATED')
         self.assertEqual(receipt['cids'], self.cids | {'southbound': self.new_cid})
         self.assertEqual(self.docker.inspect(self.new_cid)['State']['Status'], 'created')
+
+        profile = self.put('profile-return.json', self.files['installationProfile'])
+        Path(profile['path']).replace(self.old['profile']['path'])
+        index = self.r3_index('return', {'acceptance': self.old_acceptance, 'rootfs': self.old_rootfs,
+                                         'installationProfile': self.old['profile']})
+        returned = self.issue_and_upgrade(delivery, index)
+        self.assertEqual(returned, self.prior_pins['r3_version'] + 2)
+        self.assertIn(f'/versions/{returned}/'.encode(), self.wrapper.read_bytes())
+        receipt = self.quota('verify-return', **self.r3_binding(returned), adapter_cid=self.cids['adapter'],
+                             southbound_cid=self.cids['southbound'], migration_sha256=self.migration['sha256'],
+                             acceptance_sha256=self.old_acceptance['sha256'])
+        self.assertEqual(receipt['status'], 'QUOTA_PREDECESSOR_VERIFIED')
+        self.assertEqual(receipt['predecessorRoutesSha256'], self.routes['sha256'])
 
 
 class RunbookPins(unittest.TestCase):
