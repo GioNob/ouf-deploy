@@ -16,7 +16,6 @@ from . import quota_migration as M, quota_release as Q, quota_window as W, route
 
 RUNTIME = 'ouf-semantic-admitted-v2'
 DOCKER_CONFIG = 'd107-create-docker-config'
-RESERVED_OUTPUT = ('a2', 'b1', 'data', 'releases', 'state', DOCKER_CONFIG)
 NAME = re.compile(r'[a-zA-Z0-9][a-zA-Z0-9_.-]+')
 ADDRESS_CONFLICT = re.compile(
     r'address(?: [0-9a-f:.]+)? (?:is )?already (?:in use|allocated|assigned)'
@@ -350,8 +349,9 @@ def execute(pins, *, docker=None):
     B.A.transaction(pins.transaction, 'D107_CREATE_TRANSACTION_INVALID')
     R.require(NAME.fullmatch(pins.name) and not C.CID.fullmatch(pins.name.lower()), 'D107_CREATE_NAME_INVALID')
     folder = pins.output_directory
-    R.require(folder != Q.ROOT and not {folder, *folder.parents}.intersection(
-        Q.ROOT / name for name in RESERVED_OUTPUT), 'D107_CREATE_OUTPUT_RESERVED')
+    R.require(not any(f.is_relative_to(r) for f in (folder, folder.resolve())
+                      for r in (Q.ROOT, Q.ROOT.resolve())),
+              'D107_CREATE_OUTPUT_RESERVED')
     C.directory(folder.parent)
     W.check(pins)
     docker = Docker(pins) if docker is None else docker

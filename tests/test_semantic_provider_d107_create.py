@@ -234,14 +234,27 @@ class D107Create(unittest.TestCase):
         self.create.assert_called_once()
         self.remove.assert_not_called()
 
-    def test_reject_reserved_output_paths_at_plan(self):
-        for name in ('a2', 'b1', 'data', 'releases', 'state', 'd107-create-docker-config'):
-            reserved = CLAIM / name
-            for path in (reserved, reserved / 'nested' / 'output'):
-                with self.subTest(path=path):
-                    self.pins.output_directory = path
-                    with self.assertRaisesRegex(R.Held, 'D107_CREATE_OUTPUT_RESERVED'):
-                        self.execute()
+    def test_reject_output_inside_claim_at_plan(self):
+        for path in (CLAIM, CLAIM / 'active.json', CLAIM / 'nuova', CLAIM / 'data', CLAIM / 'data' / 'nested'):
+            with self.subTest(path=path):
+                self.pins.output_directory = path
+                with self.assertRaisesRegex(R.Held, 'D107_CREATE_OUTPUT_RESERVED'):
+                    self.execute()
+        self.create.assert_not_called()
+
+    def test_reject_output_through_symlink_to_claim_at_plan(self):
+        claim = self.root.resolve() / 'claim'
+        claim.mkdir()
+        link = self.root / 'linked-claim'
+        try:
+            link.symlink_to(claim, target_is_directory=True)
+        except OSError as error:
+            if getattr(error, 'winerror', None) == 1314:
+                self.skipTest('Windows symbolic link privilege unavailable')
+            raise
+        self.pins.output_directory = link / 'nuova'
+        with patch.object(Q, 'ROOT', claim), self.assertRaisesRegex(R.Held, 'D107_CREATE_OUTPUT_RESERVED'):
+            self.execute()
         self.create.assert_not_called()
 
     def test_reject_closed_window_at_apply(self):
