@@ -9,8 +9,16 @@ on:
       - 'tests/test_g3_vm_harness.py'
       - 'docs/OUF_G3_VM_QUALIFICATION.md'
       - 'tools/semantic_lease_kernel_migration/**'
+      - 'tools/semantic_provider_r3/compose.py'
+      - 'tools/semantic_provider_r3/install_common.py'
       - 'tools/semantic_provider_r3/lease_kernel_g3.py'
+      - 'tools/semantic_provider_r3/lease_transition_runtime.py'
+      - 'tools/semantic_provider_r3/operate.py'
+      - 'tools/semantic_provider_r3/upgrade.py'
+      - 'tools/semantic_provider_r3/volatile_restore.py'
       - 'tools/semantic_provider_operation/*g3.py'
+      - 'tools/semantic_provider_operation/authorization.py'
+      - 'tools/semantic_authority_mandates/mandates.py'
       - 'tools/semantic_cohort_admission/cohort-draft/tools/materialize_southbound_kernel*.py'
       - 'tools/semantic_lease_recovery/materialize_southbound_lease_refresh_v2.py'
 
@@ -32,6 +40,7 @@ jobs:
           - g3/active-reboot
           - g3/lease-ready-reset
           - g3/double-invocation
+          - g3/nft-before-pointer-cas
           - g3/revoked-head
           - g3/same-boot-replacement
     env:

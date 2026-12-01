@@ -6,10 +6,17 @@
   "document": "docs/OUF_STORAGE_MINIPET.md",
   "status": "F1_PASS_WIDE_COMPONENTS_READY_DISCOVERY_ACTIVATION_PENDING",
   "leaseKernelTask63n": {
-    "qualification": "Six g3 VM cases on hosted runners with the sealed dispatcher, real systemd, Docker and nft, and independent SSH reads before and after the second-boot actions.",
+    "qualification": "Seven g3 VM cases on hosted runners with the sealed dispatcher, real systemd, Docker and nft, and independent SSH reads before and after the second-boot actions.",
     "guide": "docs/OUF_G3_VM_QUALIFICATION.md",
-    "pendingCase": "g3/nft-before-pointer-cas requires 63l",
+    "migrationCase": "g3/nft-before-pointer-cas uses the 63l writer and a signed VM head to resume the same CAS after QMP reset",
     "nativeQualification": "PENDING_HOSTED_VM",
+    "runtimeApply": false
+  },
+  "leaseKernelTask63l": {
+    "status": "LOCAL_CANDIDATE_CI_PENDING",
+    "implemented": ["forwardStaging", "signedSuccessorPointerCas", "originalSealRestore", "mixedGenerationGate", "r3Composition", "issuerAndUpgradeReplay", "installedG3Supervisor", "governedReverseNPlus2", "reverseSealChangeRequiresNPlus3"],
+    "pending": ["linuxCIReceipt", "twoRealBootsStep4"],
+    "test": ".github/workflows/semantic-lease-kernel-migration.yml",
     "runtimeApply": false
   },
   "leaseKernelTask63k": {

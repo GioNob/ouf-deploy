@@ -352,6 +352,8 @@ def lease_kernel_state(owner, journal, tables, read, *, coordinator=None, head=N
         from . import lease_kernel_g3
         require(type(owner.get('generation')) is int and owner['generation'] == 3
                 and coordinator is not None and head is not None, 'G3_BINDING')
+        # Preflight rejects a legacy signed lease before reading the g3 instance.
+        require('projection' in head['authorization']['lease'], 'R3_LEASE_KERNEL_GENERATION_DRIFT')
         if closed_required:
             require(journal['state'] == 'QUIESCED', 'R3_PREVIOUS_BOOT_EPOCH_LEASE')
         try:
@@ -361,6 +363,13 @@ def lease_kernel_state(owner, journal, tables, read, *, coordinator=None, head=N
             raise A.OperationDenied(code) from exc
     if coordinator is not None:
         require(all(journal.get(k) == v for k, v in owner['binding'].items()), 'R3_COORDINATOR_BINDING_DRIFT')
+    if head is not None:
+        require(A.lease_generation(head['authorization']['lease']) == 2, 'R3_LEASE_KERNEL_GENERATION_DRIFT')
+    if coordinator is not None and 'bootPointer' in coordinator:
+        from tools.semantic_lease_kernel_migration import boot_dispatcher as boot
+        _, receipt = boot.sealed_receipt(coordinator['bootPointer'])
+        require(receipt['generation'] == 2 and receipt['configurationHash'] ==
+                coordinator['ownerConfiguration']['sha256'], 'R3_LEASE_KERNEL_GENERATION_DRIFT')
     name = kernel['tableName']
     require(type(kernel.get('generation')) is int and kernel['generation'] == 2
             and kernel.get('providerFlowMatch') == 'ORIGINAL_TUPLE' and name.endswith('_g2'),

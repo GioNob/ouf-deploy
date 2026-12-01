@@ -4,7 +4,17 @@ on:
     paths:
       - tools/semantic_lease_kernel_migration/**
       - scripts/migrate-semantic-lease-kernel.py
+      - scripts/issue-semantic-provider-operation-authorization.py
       - tests/*semantic_lease_kernel_migration*.py
+      - tests/test_*g3*.py
+      - tools/semantic_provider_r3/lease_transition*.py
+      - tools/semantic_provider_r3/lease_kernel_g3.py
+      - tools/semantic_provider_r3/compose.py
+      - tools/semantic_provider_r3/operate.py
+      - tools/semantic_provider_r3/upgrade.py
+      - tools/semantic_provider_operation/authorization.py
+      - tools/semantic_provider_operation/lease_supervisor_g3.py
+      - tools/semantic_provider_operation/supersede_gate.py
       - tools/semantic_cohort_admission/cohort-draft/tools/materialize_southbound_kernel*.py
       - tools/semantic_lease_recovery/materialize_southbound_lease_refresh_v2.py
       - .github/workflows/semantic-lease-kernel-migration.yml
@@ -21,6 +31,11 @@ jobs:
         run: |
           /usr/bin/python3 -I -B -m unittest discover -s tests -p test_semantic_lease_kernel_migration.py -v
           /usr/bin/python3 -I -B -m unittest discover -s tests -p test_semantic_lease_kernel_v2.py -v
+          /usr/bin/python3 -I -B -m unittest discover -s tests -p 'test_*g3*.py' -v
+          /usr/bin/python3 -I -B -m unittest discover -s tests -p test_semantic_provider_r3_operate.py -v
+          /usr/bin/python3 -I -B -m unittest discover -s tests -p test_semantic_provider_quota_d107.py -v
+          /usr/bin/python3 -I -B -m unittest discover -s tests -p test_semantic_provider_r3_upgrade.py -v
+          /usr/bin/python3 -I -B -m unittest discover -s tests -p test_semantic_provider_operation_issuance.py -v
       - name: Explicit native root gate and dependencies
         run: |
           test "$(sudo -n id -u)" = 0

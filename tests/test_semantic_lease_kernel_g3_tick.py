@@ -681,7 +681,9 @@ class Tick(unittest.TestCase):
 
     def held_start(self, args):
         args.apply, args.plan = True, False
+        flags = SimpleNamespace(isolated=True, dont_write_bytecode=True)
         with patch.object(O, 'arguments', return_value=args), patch.object(O.sys, 'platform', 'linux'), \
+                patch.object(O.sys, 'flags', flags), \
                 patch.object(O.os, 'umask'), patch.object(O.os, 'geteuid', return_value=0, create=True), \
                 patch.object(O.os, 'getegid', return_value=0, create=True), redirect_stdout(io.StringIO()) as stdout:
             self.assertEqual(O.main([]), 1)

@@ -129,7 +129,7 @@ class BootWaitTests(unittest.TestCase):
 
 class G3ScenarioTests(unittest.TestCase):
     def test_failed_post_preserves_guest_receipt_and_ssh_observation(self):
-        scenario = "g3/lease-ready-reset"
+        scenario = "g3/nft-before-pointer-cas"
         _, spec = contract(scenario)
         pre = {"phase": "pre", "scenario": scenario, "bootId": FIRST,
                "versions": dict.fromkeys(("kernel", "systemd", "docker", "nft", "python"), "1.0"),
@@ -156,9 +156,10 @@ class G3ScenarioTests(unittest.TestCase):
             root = Path(temp)
             with (patch("harness.guest", return_value=nullcontext((Mock(), 5))),
                   patch("harness.wait_boot", side_effect=[FIRST, SECOND]),
-                  patch("harness.hard_reset"), patch("harness.run", side_effect=ssh)):
+                  patch("harness.hard_reset") as reset, patch("harness.run", side_effect=ssh)):
                 with self.assertRaises(subprocess.CalledProcessError) as raised:
                     scenario_run(scenario, root, root)
+                reset.assert_called_once_with(root)
             self.assertIs(raised.exception, failure)
             self.assertEqual(json.loads((root / "post.json").read_bytes()), post)
             self.assertEqual(json.loads((root / "ssh-state.json").read_bytes()),
@@ -217,16 +218,32 @@ class G3ScenarioTests(unittest.TestCase):
         self.assertCountEqual(matrix, ready)
 
     def test_manifest_includes_real_sources_and_phase_scripts(self):
-        suite, _ = contract("g3/active-reboot")
+        suite, spec = contract("g3/nft-before-pointer-cas")
+        self.assertEqual(spec["cases"]["nft-before-pointer-cas"], "reset")
         with tempfile.TemporaryDirectory() as temp:
             dest = Path(temp) / "scenario"
             manifest = dict(line.split("  ", 1)[::-1] for line in stage_suite(suite, dest).splitlines())
-            for phase in ("pre", "post", "probe"):
-                self.assertIn(f"{phase}.sh", manifest)
+            for name in ("pre.sh", "post.sh", "probe.sh", "migration-63l.sh", "migration_63l.py"):
+                self.assertIn(name, manifest)
             for name in (suite / "sources.txt").read_text().splitlines():
                 raw = (VM.parents[1] / name).read_bytes()
                 self.assertEqual((dest / "source" / name).read_bytes(), raw)
                 self.assertEqual(manifest[f"source/{name}"], hashlib.sha256(raw).hexdigest())
+            # Use only the staged source tree, as the guest has no checkout.
+            subprocess.run([sys.executable, "-I", "-B", "-c", """
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import observe
+observe.ROOT = Path(sys.argv[1])
+from migration_63l import BeforePointerCAS, InterruptedMigration
+try:
+    InterruptedMigration.cas_pointer(None, "g2", "g3")
+except BeforePointerCAS as cut:
+    assert cut.args == ("g2", "g3")
+else:
+    raise AssertionError("CAS cut not triggered")
+""", str(dest)], check=True, timeout=30)
 
     def test_ssh_reads_before_post_effects_and_after_them(self):
         _, spec = contract("g3/revoked-head")

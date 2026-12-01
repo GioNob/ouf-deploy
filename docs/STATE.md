@@ -2,7 +2,11 @@
 
 ## Sprint 03/63n · scenari g3 nel banco VM
 
-Il banco ospitato ora include stop governato nella fixture, reboot pulito da ACTIVE, reset da LEASE_READY, doppia invocazione, testa revocata e sostituzione identica nello stesso boot. Le fasi esercitano dispatcher, riconciliazione e tick g3 del ramo e confrontano le ricevute con tre letture SSH. Il primo giro VM di questi casi è pendente. Il taglio nft prima del CAS del puntatore ha un innesto dedicato e attende il 63l. [Guida del banco](OUF_G3_VM_QUALIFICATION.md#scenari-del-kernel-g3)
+Il banco ospitato include stop governato nella fixture, reboot pulito da ACTIVE, reset da LEASE_READY, doppia invocazione, testa revocata, sostituzione identica nello stesso boot e caduta fra nft e CAS. In quest’ultimo caso il reset precede il CAS del 63l, il secondo boot usa g2 e la ripresa seleziona g3 con la stessa testa autenticata. L’harness locale passa. La prova VM resta pendente. [Guida del banco](OUF_G3_VM_QUALIFICATION.md#caduta-fra-nft-e-cas-del-puntatore)
+
+## Sprint 03/63l · migrazione D-050 g2 → g3
+
+La revisione 63l-d rende durevole l’inibizione prima del piano, prepara i temporanei dell’emittente fuori dalla catena e applica il batch nft di ritiro con rilettura. Se il sigillo g2 cambia prima della firma, un nuovo piano riparte dalla testa N+1 e N+2 firma il sigillo corrente. Dopo la firma di N+2, un cambio prima del CAS richiede N+3. Le prove di ritorno dai tagli di upgrade rileggono anche lo stato con unità N+1 e wrapper N. La qualifica Linux e i due boot del banco restano da eseguire. [Contratto D-114](OUF_SEMANTIC_LEASE_KERNEL_G3.md#interfaccia-23-e-qualifica)
 
 ## Sprint 03/63k · tick e start del lease g3
 

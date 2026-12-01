@@ -177,7 +177,18 @@ L’emittente usa il flock del dispatcher incluso nella consegna v37.
 
 ## Interfaccia 2→3 e qualifica
 
-D-080 conserva il formato g2, i byte della closure e il confronto esatto g2. Il passo 3 aggiungerà a D-050 la transizione esplicita da g2 quiescente, a coorte ferma: plan approvato, staging separato di owner/journal/profilo/ricevuta g3, verifica e switch con CAS, emissione della testa N+1, upgrade e finalize. Prima della firma il predecessore esatto deve poter riprendere o fare restore; dopo `supersedes` serve ripresa governata o testa successiva autorizzata. Questo contratto non seleziona una generazione.
+D-114 stabilisce l'ordine della transizione a coorte ferma. Il puntatore seleziona g2 durante lo staging e durante un'emissione parziale. Il CAS ammette g3 soltanto con N+1 autenticata come testa corrente e `supersedes` pari al digest di N. Migrazione e issuer condividono i lock dei CID, della directory delle autorizzazioni e del coordinatore. Con quei lock il migratore conferma payload e firma, verifica il profilo e la ricevuta g3 durevole e rilegge testa e puntatore prima del CAS.
+
+| Intervallo | Esito del guard e delle operazioni |
+|---|---|
+| Prima dello staging | Guard g2 e limite R-058. La migrazione richiede coorte ferma, epoche terminali e due set di tabelle vuote nel senso dei rispettivi contratti. |
+| Staging, compreso payload senza firma | Il guard segue g2. Una ricostruzione g2 al reboot porta il journal a `BLOCKED/false/false`. Start e rinnovo richiedono il completamento o il ritorno. |
+| N+1 corrente, prima del CAS | Il guard segue ancora g2. La combinazione testa g3 con selezione g2 dà diniego. Il migratore può completare i binding usando la stessa N+1. |
+| Dopo il CAS | Il guard segue g3. Nel boot di selezione verifica `initialSeal`. Su un nuovo boot conforme verifica o ricostruisce la coppia vuota, registra `BLOCKED/false/false` e lascia proseguire Docker. Riconciliazione, upgrade e finalize precedono lo start governato. |
+
+D-080 ammette il restore diretto solo con N corrente, closure g2 valida, journal quiescente e sigillo originale, compresi gli handle. Un'emissione parziale richiede la riconciliazione di claim e catena prima di scegliere il ritorno. Da N+1 corrente, anche prima del CAS, il ritorno richiede N+2 che succede a N+1 e autorizza il binding g2 verificato. Se la coppia g2 viene ricreata, N+2 deve vincolare il nuovo sigillo.
+
+La composizione sigilla il supervisore e il driver per la generazione selezionata. L'issuer riprende la pubblicazione con lo stesso claim. Upgrade e gate verificano insieme testa, owner e puntatore. Il ritorno usa la stessa procedura con una testa g2 successiva. Un sigillo cambiato tra N+2 e CAS dà `LEASE_KERNEL_REVERSE_SEAL_CHANGED` e richiede N+3. [Procedura D-114](OUF_SEMANTIC_LEASE_KERNEL_MIGRATION.md)
 
 | PET D-082 · linea A3 | Osservazione decisiva |
 |---|---|
@@ -201,7 +212,9 @@ D-080 conserva il formato g2, i byte della closure e il confronto esatto g2. Il 
 | `Tick.test_a3_33` | Plan g2 seguito da osservazione g3. Anche il supervisore g2 rilegge il puntatore sotto lock e riconosce lo switch. |
 | `Tick.test_a3_34` | Successione della testa o sostituzione degli handle prima del primo o del secondo POST. Contesa con emittente, riconciliatore e migrazione. Taglio prima del sync di payload e firma. |
 | `Tick.test_a3_35` | Taglio dopo il rename del puntatore, in una directory distinta dal journal. Un secondo errore di sync impedisce start e tick. |
+| `Migration.test_d080_*` | Apertura g2 sul sigillo originale, poi ciclo separato g3 con lease attivo, stop, N+2 e nuova apertura g2 sui dati del ritorno. |
+| `Migration.test_return_*` e `Publication.test_*` | Interruzioni dell'issuer, dell'upgrade e del ritorno. Cambio di boot e diniego del CAS inverso di N+2 sul sigillo cambiato. |
 
 Per 63j-e le suite portabili su Windows hanno superato 31 prove di boot e riconciliazione g3, 14 di contratto g3, 28 di kernel e migrazione g2, 12 di R3 v12 e 24 di operate. In 63k-b la fixture usa il CAS del dispatcher, file e directory reali. Sui sistemi POSIX esegue `fsync` sul descrittore della directory. Su Windows usa `FlushFileBuffers` su un handle della directory. Il batch nft reale è coperto dalla prova in netns.
 
-Il passo 2b dispone delle prove portabili. Restano la conferma nativa del rinnovo nella netns, la transizione del passo 3 e la qualifica del passo 4 con due boot reali, systemd e Docker.
+Le prove del passo 3 simulano il cambio di boot e usano fixture per nft e per l'orchestrazione dei servizi. Il passo 4 verifica il comportamento con due boot reali, systemd e Docker.

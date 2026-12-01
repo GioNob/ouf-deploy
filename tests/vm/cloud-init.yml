@@ -14,3 +14,5 @@ packages:
   - nftables
   - python3
   - busybox-static
+  - openssl
+  - util-linux

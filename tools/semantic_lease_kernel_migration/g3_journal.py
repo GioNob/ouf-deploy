@@ -40,6 +40,19 @@ def optional(api, path):
         return None
 
 
+def fence_path(pointer):
+    path = Path(pointer)
+    return path.with_name(path.name + '.migration.json')
+
+
+def require_open(pointer, api):
+    try:
+        api.private(fence_path(pointer))
+    except FileNotFoundError:
+        return
+    api.need(False, 'LEASE_KERNEL_TRANSITION_IN_PROGRESS')
+
+
 def sync_verified(api, path, expected, reason):
     """Finish a possibly interrupted exclusive write under the common lock."""
     flags = os.O_RDWR if os.name == 'nt' else os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
@@ -84,7 +97,7 @@ def transition_locked(api, path, before, head, owner, target):
     active = journal['state'] in ('LEASE_READY', 'LEASE_UPDATING', 'QUIESCING')
     valid_active = active and journal['leaseAuthorized'] is (journal['state'] != 'QUIESCING')
     api.need(classification == g.QUIESCENT or valid_active, 'G3_TRANSITION_DENIED')
-    edges = {'BLOCKED': ('QUIESCED',), 'QUIESCED': ('LEASE_READY', 'BLOCKED'),
+    edges = {'BLOCKED': ('QUIESCED',), 'QUIESCED': ('LEASE_READY', 'LEASE_UPDATING', 'BLOCKED'),
              'LEASE_READY': ('LEASE_UPDATING', 'QUIESCING', 'BLOCKED'),
              'LEASE_UPDATING': ('LEASE_READY', 'QUIESCING', 'BLOCKED'),
              'QUIESCING': ('QUIESCED', 'BLOCKED')}

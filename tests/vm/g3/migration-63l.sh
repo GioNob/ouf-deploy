@@ -1,9 +1,18 @@
 #!/usr/bin/env bash
 set -euo pipefail
-# Replace these phase entry points when the 63l transaction is available.
+test "$(hostname)" = vmtest
 case "$1" in
-    pre) echo '63l required: cut after staged nft readback and immediately before the pointer CAS' >&2 ;;
-    post) echo '63l required: inspect g2 boot, resume the same approved CAS, then upgrade and finalize' >&2 ;;
+    pre)
+        install -d -m 0700 /var/lib/g3-vm
+        cp -R -- source /var/lib/g3-vm/
+        install -m 0600 observe.py scenario.py migration_63l.py /var/lib/g3-vm/
+        install -m 0700 runtime.sh /var/lib/g3-vm/
+        python3 -I -B /var/lib/g3-vm/migration_63l.py pre > pre.json
+        sync
+        ;;
+    post)
+        status=$(systemctl is-system-running --wait) || test "$status" = degraded
+        python3 -I -B /var/lib/g3-vm/migration_63l.py post > post.json
+        ;;
     *) exit 2 ;;
 esac
-exit 1

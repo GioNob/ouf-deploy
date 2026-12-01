@@ -14,17 +14,17 @@ CLEANUP = "ISSUE_SUPERSEDE_PREPARED_CLEANUP_PENDING"
 LOCK = "ISSUE_SUPERSEDE_OPERATION_LOCK_UNPROVEN"
 
 
-def exclude_keys(root, private_paths):
+def exclude_keys(root, private_paths, wrapper=WRAPPER):
     require(all(root != key and root not in key.parents and key not in root.parents
-                and WRAPPER != key and key not in WRAPPER.parents for key in private_paths),
+                and wrapper != key and key not in wrapper.parents for key in private_paths),
             "PRIVATE_KEY_AS_PUBLIC_INPUT_FORBIDDEN")
 
 
-def installed(root, head):
+def installed(root, head, wrapper_path=WRAPPER):
     """Select the active wrapper's configuration and authenticate it before loading code."""
     try:
         custody = I.native_switch().custody
-        wrapper, _ = custody(WRAPPER, 0o755)
+        wrapper, _ = custody(wrapper_path, 0o755)
         code_root = I.wrapper_code_root(root, wrapper)
         expected = root if head["sequence"] == 1 else root / "versions" / str(head["sequence"])
         require(code_root == expected, CONFIGURATION)
@@ -82,9 +82,25 @@ def chain_bindings(chain, head):
     return bindings
 
 
-def observe(root, head):
+def active_head(root, head, wrapper_path):
+    """Find the installed ancestor when a transition head precedes its upgrade."""
+    wrapper, _ = I.native_switch().custody(wrapper_path, 0o755)
+    code = I.wrapper_code_root(root, wrapper)
+    sequence = 1 if code == root else int(code.name)
+    for digest, payload in chain_bindings(root / 'authorization', head).items():
+        if payload['sequence'] == sequence:
+            require(payload['decision'] == 'OPERATE', CONFIGURATION)
+            return {'sequence': sequence, 'sha256': digest, 'decision': payload['decision'],
+                    'authorization': payload}
+    raise A.OperationDenied(CONFIGURATION)
+
+
+def observe(root, head, *, wrapper_path=None):
     require(head["decision"] == "OPERATE", "SUPERSEDE_REQUIRES_OPERATE_HEAD")
-    cfg, runtime, epochs = installed(root, head)
+    if wrapper_path is None:
+        cfg, runtime, epochs = installed(root, head)
+    else:
+        cfg, runtime, epochs = installed(root, active_head(root, head, wrapper_path), wrapper_path)
     registry = Path(cfg["registryRoot"])
     bindings = chain_bindings(root / "authorization", head)
     candidates = {}

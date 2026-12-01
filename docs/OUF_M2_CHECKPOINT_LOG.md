@@ -771,3 +771,15 @@ I cinque conflitti sono risolti nella worktree. Il confronto con `origin/main` d
 ## 1 dicembre 2026 · sprint-03/63n · scenari g3 nel banco VM
 
 La matrice ospitata include i tre casi R-058 e sei casi g3. Il banco confronta ricevute e letture SSH del primo boot, dell’inizio del secondo boot e dell’esito post. Le suite locali del banco, del kernel g3 e dei workflow VPS passano. Il primo giro VM dei nuovi casi è pendente. Il taglio nft prima del CAS del puntatore attende il 63l. [Guida](OUF_G3_VM_QUALIFICATION.md#scenari-del-kernel-g3) · [Report](../report-63n.md)
+
+## 1 dicembre 2026 · sprint-03/63l · transizione D-114
+
+Il candidato locale aggiunge staging g3, CAS subordinato alla testa autenticata e restore diretto sul sigillo g2. Le prove portabili iniettano interruzioni nella pubblicazione della generazione e nel restore. La composizione g3 e il ciclo inverso N+2 restano da completare. [Report 63l](../report-63l.md)
+
+## 1 dicembre 2026 · sprint-03/63l-c · ritorno D-080
+
+La revisione locale collega composizione, issuer, supervisore e upgrade R3 alla transizione D-114. Il ritorno g2 mantiene la successione della catena e controlla il sigillo al CAS inverso. La CI include i tagli delle pubblicazioni e il ciclo portabile di esercizio, stop e riapertura con N+2. [Report 63l-c](../report-63l-c.md)
+
+## 2 dicembre 2026 · sprint-03/63n-b · caduta fra nft e CAS
+
+La matrice include il reset QMP prima del CAS del 63l. Le ricevute confrontano il puntatore g2 al secondo boot e il CAS completato con lo stesso claim, digest e N+1 firmata. I test portabili dell’harness passano. Le ricevute dei due boot della VM restano da acquisire. [Guida](OUF_G3_VM_QUALIFICATION.md#caduta-fra-nft-e-cas-del-puntatore)

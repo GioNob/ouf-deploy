@@ -8,7 +8,7 @@ import sys
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from observe import (BOOT_OK, FAMILIES, GUARD, ROLES, ROOT, STATUS, SUPERVISOR, TABLE, boot_id,
+from observe import (BOOT_OK, FAMILIES, GUARD, R3, ROLES, ROOT, STATUS, SUPERVISOR, TABLE, boot_id,
                      cohort, command, load, snapshot, versions)
 
 sys.path.insert(0, str(ROOT / "source"))
@@ -106,6 +106,16 @@ def create_cohort():
                    else f"/sys/fs/cgroup/docker/{cid}") for role, cid in cids.items()}
 
 
+def fixture_kernel(table):
+    return {"generation": 2, "providerFlowMatch": "ORIGINAL_TUPLE", "tableName": table,
+            "guardedInterfaces": ["vm_g3_egress"], "existingInterfaces": ["vm_g3_shared"],
+            "staticFlows": [{"purpose": "DNS", "source": "10.64.0.2", "destination": "10.64.0.53",
+                             "protocol": protocol, "port": 53} for protocol in ("tcp", "udp")],
+            "providerFlows": [{"endpointRef": "provider", "endpoint": "https://provider.invalid:444/path",
+                               "source": "10.64.0.2", "addresses": [ADDRESS], "leaseSeconds": 120,
+                               "resolutionEvidenceRef": "fresh", "allowedPrivateAddresses": [ADDRESS]}]}
+
+
 def stage(cgroups):
     for name in ("receipts", "seals", "issuer"):
         (ROOT / name).mkdir(mode=0o700)
@@ -129,13 +139,7 @@ def stage(cgroups):
 
     binary = Path(shutil.which("nft")).resolve(strict=True)
     nft = {"path": str(binary), "sha256": api.sha(binary.read_bytes())}
-    kernel = {"generation": 2, "providerFlowMatch": "ORIGINAL_TUPLE", "tableName": TABLE,
-              "guardedInterfaces": ["vm_g3_egress"], "existingInterfaces": ["vm_g3_shared"],
-              "staticFlows": [{"purpose": "DNS", "source": "10.64.0.2", "destination": "10.64.0.53",
-                               "protocol": protocol, "port": 53} for protocol in ("tcp", "udp")],
-              "providerFlows": [{"endpointRef": "provider", "endpoint": "https://provider.invalid:444/path",
-                                 "source": "10.64.0.2", "addresses": [ADDRESS], "leaseSeconds": 120,
-                                 "resolutionEvidenceRef": "fresh", "allowedPrivateAddresses": [ADDRESS]}]}
+    kernel = fixture_kernel(TABLE)
     api.need(api.tables(nft, TABLE) is None, "VM_TABLE_COLLISION")
     api.command(nft, ["-f", "-"], rules(kernel).encode("ascii"))
     pair = api.tables(nft, TABLE)
@@ -173,10 +177,14 @@ def stage(cgroups):
                   "observerFile": str(dispatcher), "observerHash": api.sha(dispatcher.read_bytes())})
 
 
-def install_units():
-    directory = Path("/etc/systemd/system")
+def guard_command():
     guard = f"/usr/bin/python3 -I -B {ROOT}/dispatcher --pointer {POINTER} --self-sha256 "
-    guard += api.sha((ROOT / "dispatcher").read_bytes())
+    return guard + api.sha((ROOT / "dispatcher").read_bytes())
+
+
+def install_units(*, migration=False):
+    directory = Path("/etc/systemd/system")
+    guard = guard_command()
     (directory / GUARD).write_text(
         f"[Unit]\nDescription=G3 VM boot guard\nBefore=docker.service\n"
         f"[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart={guard}\n")
@@ -184,12 +192,15 @@ def install_units():
     dropin.mkdir(exist_ok=True)
     (dropin / "g3-vm.conf").write_text(f"[Unit]\nRequires={GUARD}\nAfter={GUARD}\n"
                                         f"[Service]\nExecStartPre={guard}\n")
+    supervisor = f"/usr/bin/python3 -I -B {ROOT}/scenario.py"
+    lifecycle = (f"Type=simple\nExecStartPre={supervisor} supervisor-start\nExecStart=/usr/bin/sleep infinity\n"
+                 if migration else f"Type=oneshot\nRemainAfterExit=yes\nExecStart={supervisor} supervisor-start\n"
+                 f"ExecStop={supervisor} shutdown\n")
     (directory / SUPERVISOR).write_text(
         f"[Unit]\nDescription=G3 VM fixture supervisor\nRequires=docker.service\nAfter=docker.service\n"
-        f"[Service]\nType=oneshot\nRemainAfterExit=yes\n"
+        f"[Service]\n"
         f"RuntimeDirectory={STATUS.parent.name}\nRuntimeDirectoryMode=0700\n"
-        f"ExecStart=/usr/bin/python3 -I -B {ROOT}/scenario.py supervisor-start\n"
-        f"ExecStop=/usr/bin/python3 -I -B {ROOT}/scenario.py shutdown\n"
+        f"{lifecycle}"
         f"[Install]\nWantedBy=multi-user.target\n")
     command("systemctl", "daemon-reload")
     command("systemctl", "enable", "docker.service", SUPERVISOR)
@@ -253,6 +264,14 @@ def start(coordinator, owner):
 
 
 def admit():
+    if R3.is_dir():
+        from migration_63l import Migration
+
+        try:
+            Migration().start_gate()
+        except (ValueError, RuntimeError) as exc:
+            raise ValueError(f"VM_G3_ADMISSION_CLOSED {exc}") from exc
+        return
     coordinator, owner = load_context()
     journal = load(JOURNAL)
     api.need(journal["state"] == "LEASE_READY", "VM_G3_ADMISSION_CLOSED")
