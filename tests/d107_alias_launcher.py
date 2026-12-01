@@ -18,6 +18,9 @@ from tools.semantic_provider_r3 import operate
 from tools.semantic_provider_routes import custody as C, routes as R
 
 
+REPO = Path(__file__).resolve().parents[1]
+
+
 class AliasLauncher:
     def __init__(self, case):
         self.case = case
@@ -26,13 +29,14 @@ class AliasLauncher:
         self.state = self.root / "state"
         self.state.mkdir(mode=0o700)
         C.write_once(self.root / "lock", b"")
-        entry = case.alias_source / "scripts/ouf-a2-executor"
+        entry = REPO / "scripts/ouf-a2-executor"
         source = entry.read_text(encoding="utf-8")
         binding = 'ROOT = Path("/opt/ouf-a2")'
         case.assertEqual(source.count(binding), 1)
         self.entry = compile(source.replace(binding, f"ROOT = Path({str(self.root)!r})"), str(entry), "exec")
         self.commit = (case.alias_source / ".git/HEAD").read_text(encoding="ascii").strip()
         case.assertRegex(self.commit, r"^[0-9a-f]{40}$")
+        self.return_run = "2"
         self.environment = {"name": "d107-fixture", "id": 1}
         self.runner = "d107-fixture"
         self.cids = {"adapter": case.adapter, "southbound": case.old_southbound}
@@ -41,23 +45,18 @@ class AliasLauncher:
         self.books = {}
         self.operate_outputs = {}
         runbooks = {}
-        # The pinned launcher needs start-30 to recognize the quota return head.
-        for version in (27, 28, 29, 30):
-            bindings = [("start", "r3-operate.sh")]
-            if version < 30:
-                bindings.extend([
-                    ("stop", "r3-operate.sh"), ("probe", "c-probe.sh"),
-                    ("issue", f"r3-issue-v{version}.sh"), ("upgrade", f"r3-upgrade-v{version}.sh"),
-                ])
+        for version in (27, 28, 29, 30, 31):
+            bindings = [("start", "r3-operate.sh"), ("stop", "r3-operate.sh"), ("probe", "c-probe.sh"),
+                        ("issue", f"r3-issue-v{version}.sh"), ("upgrade", f"r3-upgrade-v{version}.sh")]
             for op, filename in bindings:
                 path = self.root / f"{op}-{version}"
-                raw = (case.alias_source / "ops/vps" / filename).read_bytes()
+                raw = (REPO / "ops/vps" / filename).read_bytes()
                 pin, = re.findall(rb"^C=([0-9a-f]{40})$", raw, re.M)
                 C.write_once(path, raw)
                 runbooks[path.name] = {"path": str(path), "sha256": R.sha(raw), "sourceCommit": pin.decode()}
                 self.books[path] = (op, version)
         self.install = case.install
-        self.lease = self.root / "supervisor-lease.json"
+        self.lease = case.closure.journal
         self.status = self.root / "supervisor-status.json"
         self.profile = case.alias_cfg | {
             "commit": self.commit, "repository": "fixture/deploy", "repositoryId": 1,
@@ -85,9 +84,10 @@ class AliasLauncher:
         self.active_profile = profile
 
     def set_active(self, active):
-        from store import save
+        from store import read, save
         save(self.status, {"state": "ACTIVE" if active else "WAITING"}, replace=True)
-        save(self.lease, {"state": "LEASE_READY" if active else "QUIESCED", "leaseAuthorized": active}, replace=True)
+        save(self.lease, read(self.lease) | {"state": "LEASE_READY" if active else "QUIESCED",
+                                          "leaseAuthorized": active, "startAuthorized": active}, replace=True)
 
     @contextmanager
     def verified(self, sup, profile, cid, version):
@@ -233,7 +233,7 @@ class AliasLauncher:
         from store import read
 
         case = self.case
-        run = "1" if direction == "forward" else "2"
+        run = "1" if direction == "forward" else self.return_run
         req = {"commit": self.commit, "run": run, "attempt": "1", "direction": direction, "queue": "empty"}
         digest = mandate.intent(req)
 
@@ -253,7 +253,8 @@ class AliasLauncher:
         fixture_http.client.HTTPConnection = FixtureHealth
 
         def renew(books, *, required=True):
-            case.assertEqual(read(self.lease), {"state": "LEASE_READY", "leaseAuthorized": True})
+            lease = read(self.lease)
+            case.assertEqual((lease["state"], lease["leaseAuthorized"]), ("LEASE_READY", True))
 
         def invoke(books, *args):
             return self.invoke_book(books, *args)
@@ -266,7 +267,7 @@ class AliasLauncher:
         try:
             with ExitStack() as host:
                 overrides = (
-                    (pipeline, "http", fixture_http),
+                    (pipeline, "http", fixture_http), (pipeline, "D107_QUOTA_ROOT", case.quota_root),
                     (pipeline, "verified", self.verified), (pipeline.Queue, "snapshot", lambda *_a, **_kw: []),
                     (runbooks, "issued_probe_inputs", lambda *_a: {"C_R3_INPUTS": "fixture"}),
                     (runbooks.Books, "invoke", invoke), (runbooks.Books, "wait_renewal", renew),
@@ -295,7 +296,8 @@ class AliasLauncher:
                          ("VERIFIED", "UP", "on" if direction == "forward" else "off"))
         journal = self.state / run
         case.assertEqual(read(journal / "approvals"), ["apply", "sign"])
-        for op in ("stop", "start"):
+        ops = ("stop", "start") if read(journal / "plan")["stop"] else ("start",)
+        for op in ops:
             result = read(journal / (op + ".receipt"))["result"]
             case.assertEqual(result["docker" + op.title() + "Requests"], len(self.cids))
         return read(journal / "stage")

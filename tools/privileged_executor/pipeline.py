@@ -2,6 +2,7 @@
 from contextlib import ExitStack
 import http.client
 import hashlib
+import json
 from pathlib import Path
 import time
 from urllib.parse import quote
@@ -21,6 +22,7 @@ from successor_image import admit, inventory, live_manifest, migration_review
 
 
 INGRESS_PAUSE = 2.0
+D107_QUOTA_ROOT = Path("/etc/ouf/deploy-snapshots/semantic-provider-quota-d107")
 
 
 def until(fn, seconds, code, pause=.25):
@@ -126,9 +128,9 @@ class Cutover:
         plan = read(self.root / run / "plan")
         return self.root / plan.get("committedFrom", run)
 
-    def bind_return(self, source_head):
+    def bind_return(self, sequence):
         for op in SUCCESS:
-            self.books.binding(op, source_head + 2)
+            self.books.binding(op, sequence)
 
     def prepare_image(self, old, profile, image):
         options = {"worker_enabled": self.next_release, "dns": installation_dns(self.cfg)}
@@ -432,24 +434,90 @@ class Cutover:
              and not row["NetworkSettings"]["Networks"], "ARCHIVED_CID_DRIFT")
         return row["Id"]
 
-    def current_version(self):
+    def authorization_version(self):
         directory = Path(self.cfg["installRoot"]) / "authorization"
         names = {p.name for p in directory.iterdir()}
         n = len(names) // 2
-        need(n >= 27 and f"start-{n}" in self.cfg["runbooks"] and names == {f"{i}.{suffix}" for i in range(1, n+1)
+        need(n >= 27 and names == {f"{i}.{suffix}" for i in range(1, n+1)
              for suffix in ("json", "signature.json")}, "HEAD_RECONCILIATION_REQUIRED")
         return n
+
+    def current_version(self):
+        version = self.authorization_version()
+        need(f"start-{version}" in self.cfg["runbooks"], "HEAD_RECONCILIATION_REQUIRED")
+        return version
 
     def authority(self):
         directory = Path(self.cfg["installRoot"]) / "authorization"
         return digest({p.name: hashlib.sha256(trusted(p, private=True).read_bytes()).hexdigest()
                        for p in directory.iterdir()})
 
+    def composed_return(self, first, version):
+        """Bind the only extra path to the completed, verified D-107 round trip."""
+        code = "RETURN_HEAD_DRIFT"
+        cutover = first["head"] + 1
+        need(version == cutover + 2 and self.window_guard is not None, code)
+        try:
+            archive = self.completed_forward()
+            need(archive["head"] == cutover and archive["pointers"]["forward"]["plan"] == digest(first)
+                 and first["r3Window"] == self.window, code)
+            origin = self.issuing_run(archive["pointers"]["forward-stage"]["run"])
+            issued = self.approved_issue(origin, read(origin / "stage"), cutover)
+            directory = Path(self.cfg["installRoot"]) / "authorization"
+            raw = [trusted(directory / f"{n}.json", private=True).read_bytes() for n in range(cutover, version + 1)]
+            hashes = [hashlib.sha256(entry).hexdigest() for entry in raw]
+            original, candidate, restored = map(json.loads, raw)
+            need(hashes[0] == issued["payloadSha256"] and candidate["supersedes"] == hashes[0]
+                 and restored["supersedes"] == hashes[1]
+                 and all(row["sequence"] == n and row["decision"] == "OPERATE"
+                         for n, row in enumerate((original, candidate, restored), cutover)), code)
+            cids = {role: row["containerId"] for role, row in original["roles"].items()}
+            switched = {role: row["containerId"] for role, row in candidate["roles"].items()}
+            need(set(cids) == set(switched) == {"adapter", "southbound"}
+                 and set(cids.values()) == set(self.cfg["roleCids"])
+                 and cids["adapter"] == switched["adapter"] and cids["southbound"] != switched["southbound"]
+                 and set(restored["roles"]) == set(cids)
+                 and all(restored["roles"][role][field] == original["roles"][role][field] for role in cids
+                         for field in ("containerId", "framePolicySha256"))
+                 and restored["acceptanceSha256"] == original["acceptanceSha256"], code)
+            sup = self.supervisor(version)
+            journal_path = Path(self.cfg["leaseJournal"])
+            need(sup["coordinator"]["journalPath"] == str(journal_path), code)
+            journal = trusted(journal_path, private=True).read_bytes()
+            state = json.loads(journal)
+            need(state["state"] == "QUIESCED" and state["leaseAuthorized"] is False
+                 and state["startAuthorized"] is False, code)
+            journal_sha = hashlib.sha256(journal).hexdigest()
+            proof = read(D107_QUOTA_ROOT / f"verified-return-{journal_sha}.json")
+            active = read(D107_QUOTA_ROOT / "active.json")
+            migration = active["migrationSha256"]
+            need(hex64(migration) and active["status"] == "QUOTA_ACTIVATED"
+                 and active["r3HeadSha256"] == hashes[1] and active["cids"] == switched
+                 and proof == {"status": "QUOTA_PREDECESSOR_VERIFIED", "windowSha256": self.window["sha256"],
+                               "migrationSha256": migration, "predecessorHeadSha256": hashes[0],
+                               "candidateHeadSha256": hashes[1], "r3HeadSha256": hashes[2],
+                               "acceptanceSha256": original["acceptanceSha256"], "cids": cids,
+                               "journalSha256": journal_sha}, code)
+            self.closed(sup)
+            return {"receipt": digest(proof), "head": hashes[2], "configuration": restored["runtimeConfigurationSha256"]}
+        except (Held, OSError, KeyError, TypeError, ValueError, RecursionError):
+            raise Held(code) from None
+
+    def verify_composed_return(self, plan):
+        if "quotaReturn" in plan:
+            try:
+                need(not self.forward and plan["head"] == self.authorization_version()
+                     and plan["authority"] == self.authority()
+                     and plan["quotaReturn"] == self.composed_return(self.original(), plan["head"]), "RETURN_HEAD_DRIFT")
+            except (Held, OSError):
+                raise Held("RETURN_HEAD_DRIFT") from None
+
     def resume_gated(self, version):
         direction = self.req["direction"]
         origin = self.root / self.owner(direction)
         original = read(origin / "plan")
         previous = self.root / self.owner(direction + "-stage")
+        self.verify_composed_return(original)
         need(original["profileSha256"] == digest(self.cfg) and original["head"] == version
              and not (self.forward and (self.root / "return").exists())
              and (origin / "start-gate.receipt").exists() and not (previous / "start.claim").exists(),
@@ -475,10 +543,11 @@ class Cutover:
         origin = self.root / active.get("returnFrom", owner)
         first = read(origin / "plan")
         need(self.pointer("return") == {"run": owner, "plan": digest(active)}
-             and version == first["head"] and version in (self.source_head, self.source_head + 1)
+             and version == first["head"] and ("quotaReturn" in first or version in (self.source_head, self.source_head + 1))
              and first["sequence"] == (version if version == self.source_head else version + 1)
              and self.authority() == first["authority"] and first["profileSha256"] == digest(self.cfg),
              "RETURN_STAGE_DRIFT")
+        self.verify_composed_return(first)
         self.closed(self.supervisor(version))
         forward = self.original()
         cid = first["old"]
@@ -564,6 +633,10 @@ class Cutover:
         version = self.current_version()
         issued = stage["issue"] is not None
         before = self.source_head + int(not self.forward and issued)
+        if "quotaReturn" in first:
+            need(not self.forward and issued and first["head"] == self.source_head + 3
+                 and stage["issue"]["payload"]["supersedes"] == first["quotaReturn"]["head"], "COMMITTED_STAGE_DRIFT")
+            before = first["head"]
         need(version == first["sequence"] == before + int(issued) and first["head"] == before
              and first["profileSha256"] == digest(self.cfg) and stage["parent"] == digest(first),
              "COMMITTED_STAGE_DRIFT")
@@ -625,12 +698,20 @@ class Cutover:
     def initial(self):
         self.close_return()
         self.close_forward()
-        version = self.current_version()
+        try:
+            version = self.current_version()
+        except Held:
+            # Diagnose an advanced return head even when there is no runbook for it.
+            if self.forward:
+                raise
+            version = self.authorization_version()
+            if version <= self.source_head + 1:
+                raise
         direction = self.req["direction"]
         need(not self.forward or not (self.root / "return").exists(), "TRANSACTION_SUPERSEDED")
         source_head = self.source_head
-        if self.next_release and (self.forward or version > source_head):
-            self.bind_return(source_head)
+        if self.next_release and (self.forward or version == source_head + 1):
+            self.bind_return(source_head + 2)
         if (self.root / "forward").exists():
             need(self.original()["head"] == source_head, "ACTIVE_RELEASE_MISMATCH")
         prior = None
@@ -639,13 +720,15 @@ class Cutover:
             if (not self.next_release and not self.forward and version == source_head
                     and not (self.root / prior / "start-gate.receipt").is_file()):
                 return self.restore_plan(version)
-            if self.next_release:
+            previous = {} if self.forward else read(self.root / prior / "plan")
+            if self.next_release or "quotaReturn" in previous:
                 if self.forward and version == source_head + 1:
                     return self.committed_plan()
                 if not self.forward and not self.stop_unattempted(prior):
                     if not (self.root / prior / "start-gate.receipt").exists():
                         return self.restore_plan(version)
-                    if version == source_head + 2 or (self.root / self.owner("return-stage") / "start.claim").exists():
+                    issued = previous["sequence"] if "quotaReturn" in previous else source_head + 2
+                    if version == issued or (self.root / self.owner("return-stage") / "start.claim").exists():
                         return self.committed_plan()
             if not (self.root / prior / "stop-no-effect").is_file() and not self.stop_unattempted(prior):
                 if self.forward and not (self.root / prior / "start-gate.receipt").exists():
@@ -699,7 +782,10 @@ class Cutover:
             need((self.root / "forward").is_file() or (self.root / "completed-forward").is_file(), "ACTIVE_FORWARD_REQUIRED")
             first = self.original()
             need(first["head"] == source_head, "ACTIVE_RELEASE_MISMATCH")
-            need(version in (source_head, source_head + 1), "RETURN_HEAD_DRIFT")
+            quota_return = None
+            if version not in (source_head, source_head + 1):
+                quota_return = self.composed_return(first, version)
+                self.bind_return(version + 1)
             need(self.engine.inspect(self.cfg["failedName"], True) is None, "RETURN_NAME_IN_USE")
             if not (self.root / self.owner("forward") / "start-gate.receipt").exists():
                 return self.created_plan(version)
@@ -708,6 +794,8 @@ class Cutover:
             frame = {**{k: first[k] for k in ("request", "networks", "old", "original")},
                      "source": source, "previous": allocated_profile(first, source), "target": first["original"]}
             frame["forwardOwner"] = self.pointer("forward")
+            if quota_return is not None:
+                frame["quotaReturn"] = quota_return
             frame["request"] = self.return_request(first)
             if "semanticDns" in first:
                 proof = self.dns_before_stop(self.engine.inspect(source), frame["previous"], stable=True,
@@ -735,6 +823,7 @@ class Cutover:
              and sup["semanticIngress"]["commands"]["socket"] == self.cfg["socket"], "INSTALLATION_BINDING")
         kind = "start" if read(sup["statusPath"])["state"] == "WAITING" else "stop"
         need(not self.forward or kind == "stop", "FORWARD_REQUIRES_ACTIVE")
+        need("quotaReturn" not in frame or kind == "start", "RETURN_HEAD_DRIFT")
         # The waiting candidate can differ from the signed source profile before issuance.
         staged_source = not self.forward and installed == source_head and kind == "start"
         if staged_source:
@@ -744,8 +833,17 @@ class Cutover:
                  and (reconciliation is not None or self.authority() == first["authority"]), "STOP_RECEIPT_REQUIRED")
             r3 = None
         else:
-            r3 = self.books.call(kind, version)
+            try:
+                r3 = self.books.call(kind, version)
+            except Held as error:
+                if "quotaReturn" in frame and str(error) in ("RUNBOOK_HELD", "R3_HEAD_DRIFT"):
+                    raise Held("RETURN_HEAD_DRIFT") from None
+                raise
             observation = r3["observation"]
+            if "quotaReturn" in frame:
+                # The read-only start proposal authenticates the installed signed chain.
+                need(observation["authorization"]["sha256"] == frame["quotaReturn"]["head"]
+                     and observation["configurationSha256"] == frame["quotaReturn"]["configuration"], "RETURN_HEAD_DRIFT")
             need(r3["installRoot"] == self.cfg["installRoot"] and
                  set(self.cfg["roleCids"]) == {v["cid"] for v in observation["candidates"].values()} and
                  set(self.cfg["roleTables"]) == {v["tableName"] for v in observation["tables"].values()},
@@ -811,6 +909,7 @@ class Cutover:
             stage = read(self.root / plan["committedFrom"] / "stage")
             return {**stage, "parent": digest(plan), "issue": None}
         version = plan["head"]
+        self.verify_composed_return(plan)
         need(version == self.current_version() and plan["authority"] == self.authority()
              and plan["profileSha256"] == digest(self.cfg), "PLAN_DRIFT")
         direction = self.req["direction"]
@@ -938,6 +1037,8 @@ class Cutover:
                  and issue["payload"]["supersedes"] == issue["previousHead"]["sha256"]
                  and issue["compositionInputHashes"]["semanticProfile"] == digest(target)
                  and issue["privateKeysRead"] == 0, "ISSUANCE_SCOPE_DRIFT")
+            if "quotaReturn" in plan:
+                need(issue["previousHead"]["sha256"] == plan["quotaReturn"]["head"], "RETURN_HEAD_DRIFT")
         return {"cid": cid, "profile": target, "generation": generation, "epoch": epoch,
                 "issue": issue, "parent": digest(plan), **dns}
 
@@ -949,6 +1050,7 @@ class Cutover:
             return self.finish_issued(plan, frozen, Journal(original, guard=self.window_guard),
                                       Books(self.cfg, original, guard=self.window_guard), recovering=True)
         version, seq, cid = plan["head"], plan["sequence"], stage["cid"]
+        self.verify_composed_return(plan)
         profile, generation = stage["profile"], stage["generation"]
         need(self.owner(self.req["direction"] + "-stage") == self.req["run"] and
              (not self.forward or not (self.root / "return").exists()), "TRANSACTION_SUPERSEDED")
@@ -960,7 +1062,7 @@ class Cutover:
         self.closed(self.supervisor(version))
         if stage["issue"]:
             if self.next_release and self.forward:
-                self.bind_return(version)
+                self.bind_return(version + 2)
             # The existing issuer revalidates its frozen input bundle, mandate and head under lock.
             stamp = stage["issue"]["planSha256"]
             signed = self.log.effect("issue", {"plan": stamp, "parent": digest(stage)},
@@ -1277,7 +1379,7 @@ class Cutover:
             return {"digest": digest(proof), "proof": proof["state"]}
         if phase == "apply":
             if self.next_release and self.forward:
-                self.bind_return(plan["head"])
+                self.bind_return(plan["head"] + 2)
             need(self.req["digest"] == digest(plan), "APPROVED_PLAN_DRIFT")
             self.verify_migration_recovery(plan)
             accept()

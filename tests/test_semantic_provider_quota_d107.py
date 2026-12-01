@@ -601,23 +601,32 @@ class Migration(unittest.TestCase):
         cids = {'adapter': '1' * 64, 'southbound': '2' * 64}
         plan = {'schema': M.SCHEMA, 'predecessorRoutes': P.binding(P.SOURCE, digest), 'routes': routes,
                 'predecessor': {'cids': cids, 'r3': {'version': 37, 'authorization': {'sha256': 'e' * 64}}},
+                'window': P.binding('/fixture/window', 'f' * 64),
                 'predecessorAcceptanceSha256': 'a' * 64, 'predecessorFramePolicySha256': 'd' * 64}
         receipt = {'status': 'QUOTA_MIGRATION_STAGED', 'planSha256': R.sha(R.canonical(plan)), 'plan': plan}
-        observed = {'r3': {'authorization': {'sha256': 'b' * 64}}}
+        observed = {'r3': {'authorization': {'sha256': 'b' * 64}, 'lease': {'sha256': '9' * 64}}}
         policy = {'sources': [M.mount(P.SOURCE, P.TARGET) | {'sha256': digest}]}
         intervening = {'supersedes': 'e' * 64, 'roles': {'adapter': {'containerId': cids['adapter']},
                        'southbound': {'containerId': '3' * 64}}}
         auth = {'acceptanceSha256': 'a' * 64, 'supersedes': R.sha(R.canonical(intervening)),
                 'roles': {'southbound': {'framePolicySha256': 'd' * 64}}}
         pins = SimpleNamespace(migration_sha256='c' * 64, acceptance_sha256='a' * 64, r3_head_sha256='b' * 64, r3_version=39,
-                               adapter_cid=cids['adapter'], southbound_cid=cids['southbound'])
+                               adapter_cid=cids['adapter'], southbound_cid=cids['southbound'],
+                               window='/fixture/window', window_sha256='f' * 64)
         with (patch.object(M.O, 'fenced', return_value=nullcontext()),
               patch.object(C, 'locked', return_value=nullcontext()),
               patch.object(C, 'read', side_effect=[R.canonical(receipt), R.canonical(intervening), original]),
               patch.object(P, 'route_source', return_value=original),
               patch.object(M, 'predecessor_observation', return_value=observed),
-              patch.object(M, 'signed_policy', return_value=(auth, policy))):
+              patch.object(M, 'signed_policy', return_value=(auth, policy)),
+              patch.object(W, 'check'), patch.object(M.os.path, 'lexists', return_value=False),
+              patch.object(C, 'write_document') as publish):
             result = M.verify_return(pins, docker=object())
+            publish.assert_called_once_with(Q.ROOT / ('verified-return-' + '9' * 64 + '.json'), {
+                'status': 'QUOTA_PREDECESSOR_VERIFIED', 'windowSha256': pins.window_sha256,
+                'migrationSha256': pins.migration_sha256, 'predecessorHeadSha256': intervening['supersedes'],
+                'candidateHeadSha256': auth['supersedes'], 'r3HeadSha256': pins.r3_head_sha256,
+                'acceptanceSha256': pins.acceptance_sha256, 'cids': cids, 'journalSha256': '9' * 64})
         self.assertEqual(result['routes'], routes)
         self.assertEqual(result['predecessorRoutesSha256'], digest)
 
