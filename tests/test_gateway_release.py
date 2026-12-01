@@ -988,7 +988,7 @@ class Phases(unittest.TestCase):
     def test_upstream_map_form_keeps_addresses_private(self):
         endpoint = ("routes", "endpoint")
         self.admin.data[endpoint] = {"upstream": {"nodes": {"old.fixture.test:8080": 1}}}
-        for address in ("192.0.2.7:8080", "[2001:db8::1]:8080"):
+        for address in ("192.0.2.7:8080", "[2001:db8::1]:8080", "2001:db8::1", "[::1]"):
             self.select([row(*endpoint, {"upstream": {"nodes": {address: 1}}})], declarations=[])
             with self.assertRaisesRegex(mandate.Held, "^GATEWAY_UPSTREAM_LITERAL_IP$"):
                 self.phase(REQ)
@@ -1008,17 +1008,52 @@ class Phases(unittest.TestCase):
         self.package.return_value = pair[0], bundle.verify(pair[1], pair[0], self.cfg["gateway"]["values"])
 
     def test_upstream_literals_and_external_resolution(self):
+        cases = {
+            "GATEWAY_UPSTREAM_LITERAL_IP": (
+                "192.0.2.7", "127.1", "192.0.2.7.", "0177.0.0.1", "0x7f000001", "2130706433",
+                "::1", "[2001:db8::1]", "::ffff:192.0.2.7",
+            ),
+            "GATEWAY_UPSTREAM_INVALID_NAME": (
+                "bad/name", "bad_name", "bad..name", "", "bad\x00name", "2001:db8::invalid", "a" * 64,
+                "127.1 garbage",
+                "ouf-semantic-fixture-" + "a0123456" * 8, ".".join(["a" * 63] * 3 + ["b" * 62]),
+            ),
+        }
+
+        def assert_rejected(kind, code):
+            with self.assertRaisesRegex(mandate.Held, f"^{code}$") as error:
+                self.phase(REQ)
+            self.assertEqual(error.exception.public_context, f"owner=gateway residual=no-head resource={kind}/endpoint")
+            self.assertEqual(store.read(self.root / REQ["run"] / "gateway.plan.held"),
+                             dict(status="HELD", owner="gateway", residual="no-head", reason=code))
+
         with patch.object(gateway_admin, "Docker") as engine:
-            for host in ("192.0.2.7", "::1", "[2001:db8::1]", "127.1", "192.0.2.7.", "bad/name", "bad..name"):
-                for kind in ("routes", "services", "upstreams"):
-                    self.select_upstream(host, kind=kind)
-                    with self.subTest(host=host, kind=kind), self.assertRaisesRegex(
-                            mandate.Held, "^GATEWAY_UPSTREAM_LITERAL_IP$") as error:
-                        self.phase(REQ)
-                    self.assertEqual(error.exception.public_context, f"owner=gateway residual=no-head resource={kind}/endpoint")
+            for kind in ("routes", "services", "upstreams"):
+                for code, hosts in cases.items():
+                    for host in hosts:
+                        with self.subTest(kind=kind, form="list", host=host):
+                            self.select_upstream(host, kind=kind)
+                            assert_rejected(kind, code)
+                        with self.subTest(kind=kind, form="map", host=host):
+                            upstream = {"nodes": {f"{host}:8080": 1}}
+                            body = upstream if kind == "upstreams" else {"upstream": upstream}
+                            self.select([row(kind, "endpoint", body)], declarations=[])
+                            assert_rejected(kind, code)
+
+                invalid_upstreams = [{"nodes": None}, {"nodes": [{}]}, {"nodes": [{"host": 42}]}, {"nodes": [42]}]
+                if kind != "upstreams":
+                    invalid_upstreams.append(None)
+                for upstream in invalid_upstreams:
+                    with self.subTest(kind=kind, upstream=upstream):
+                        body = upstream if kind == "upstreams" else {"upstream": upstream}
+                        self.select([row(kind, "endpoint", body)], declarations=[])
+                        assert_rejected(kind, "GATEWAY_UPSTREAM_INVALID_NAME")
+
+            self.assertFalse((self.root / REQ["run"] / "gateway.plan").exists())
             self.select_upstream("service.fixture.test")
             plan = self.phase(REQ)
             self.assertTrue(plan["changes"][0]["externalResolution"])
+            self.assertNotIn("service.fixture.test", json.dumps(plan))
             summary = self.root / "summary"
             invoke_client(plan, summary, self.root / "output")
             self.assertIn("routes/endpoint: nuova (risoluzione esterna)", summary.read_text(encoding="utf-8"))
@@ -1036,8 +1071,9 @@ class Phases(unittest.TestCase):
 
         self.cfg["gateway"]["container"] = "fixture-apisix"
         self.cfg["originalProfile"] = {"containerName": "fixture-registry"}
+        max_label = "a" * 63
         gateway = peer("gw", "fixture-apisix", "bridge-a", "192.0.2.10")
-        active = peer("active", "fixture-registry", "bridge-a", "192.0.2.11", aliases=["blue"], dns=["dns-blue"])
+        active = peer("active", "fixture-registry", "bridge-a", "192.0.2.11", aliases=["blue", max_label], dns=["dns-blue"])
         other = peer("other", "other", "bridge-b", "198.51.100.12", aliases=["blue", "private-only"])
         stopped = peer("stopped", "inactive", "bridge-a", "192.0.2.13", aliases=["blue"], running=False)
         # A name on two shared endpoints of one CID still has one owner.
@@ -1059,7 +1095,7 @@ class Phases(unittest.TestCase):
             self.select_upstream(host)
             with self.subTest(host=host), self.assertRaisesRegex(mandate.Held, "^GATEWAY_UPSTREAM_" + code + "$"):
                 self.phase(REQ)
-        for i, host in enumerate(("fixture-registry", "BLUE", "dns-blue")):
+        for i, host in enumerate(("fixture-registry", "BLUE", "dns-blue", max_label)):
             self.select_upstream(host)
             self.assertEqual(self.phase(self.new_plan_request(str(80 + i)))["status"], "PLANNED")
         self.select_upstream("blue")
