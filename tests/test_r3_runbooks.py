@@ -31,6 +31,12 @@ CLOSURE = {
     "tools/semantic_b1_acceptance/__init__.py", "tools/semantic_b1_acceptance/acceptance.py",
     "tools/semantic_b1b2_authority/__init__.py", "tools/semantic_b1b2_authority/authority.py",
     "tools/semantic_frame_compiler/compile_creation_frame_policy.py",
+    # D-107 host-side quota migration and observer build dependencies.
+    "tools/semantic_frame_compiler/build_frame_observer_v2.py", "tools/semantic_frame_compiler/quota_policy.py",
+    "tools/semantic_provider_config/observation.py", "tools/semantic_provider_r3/quota_observer.py",
+    "tools/semantic_provider_routes/publication.py",
+    "tools/semantic_provider_routes/quota_b1.py", "tools/semantic_provider_routes/quota_migration.py",
+    "tools/semantic_provider_routes/quota_release.py", "tools/semantic_provider_routes/quota_window.py",
     "tools/semantic_provider_admission_v2/__init__.py", "tools/semantic_provider_admission_v2/broker_v2.py",
     "tools/semantic_provider_admission_v2/consumption_v2.py", "tools/semantic_provider_admission_v2/driver_v7.py",
     "tools/semantic_provider_admission_v2/evidence_v2.py", "tools/semantic_provider_admission_v2/preparer_v2.py",

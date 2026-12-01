@@ -2,7 +2,7 @@
 set -euo pipefail
 umask 077
 
-C=be3728225594e234fc7dcb8b715815833ca0884b
+C=2ad113711fa98c60bfb42706e9c968698b0c15d2
 [[ $C =~ ^[0-9a-f]{40}$ && $C != 0000000000000000000000000000000000000000 ]] \
   || { echo 'runbook non ancora fissato a un commit' >&2; exit 2; }
 P=889c603f0d17cb54060951bcf4c4f9b8c9ebd9e52b392c70209bbb9755d797d9
@@ -35,7 +35,7 @@ fetch() {
 }
 fetch scripts/semantic-provider-config.py adf43ebaadc65d27e13629c4ed07e35e013ce6427af606c7f2de38bf2c5e228c
 fetch tools/semantic_provider_config/contract.py 056a97bd7d9f4e506c9200f232fa95a44b766ee7fa628444bb3816018b676e15
-fetch tools/semantic_provider_config/observation.py 62d7db7c72ca0c21906a5f8d44470245f533e18604d41519ee891e7bd31bd681
+fetch tools/semantic_provider_config/observation.py 0b129bcca5803547158285a3cc312b3f17abb794e3269f747841a3ac5a53bbbc
 fetch tools/semantic_provider_config/publication.py dd982c8417ce2b754a7203c64f780ba92ade51c96f4817b8127d62a918c084e2
 fetch tools/semantic_provider_config/b1_v4.py 47bef0c41a407b6b35e2e4267e9897d923db48c1e68dbd9232d3589b1f88d1bc
 fetch tools/semantic_provider_routes/routes.py 305f2535e2cc547de5f242080247d62a43b4bdb93303bf00a03bb36e87097997

@@ -14,6 +14,7 @@ from tools.semantic_provider_operation import authorization as A
 from tools.semantic_provider_admission_v2 import broker_v2 as B, evidence_v2 as E
 from tools.semantic_provider_admission_v2.l2_binding import L2_LIVE_MAC, live_interface
 from tools.semantic_frame_compiler.compile_creation_frame_policy import compile_policy
+from tools.semantic_frame_compiler.quota_policy import compile_quota_policy, directory_sources
 from tools.semantic_b1_acceptance import acceptance as ACCEPT
 
 ROLES = A.ROLES
@@ -118,6 +119,7 @@ DATA_INPUTS_V22 = set(DATA_INPUTS_V21)  # New version of the leaseRenewal docume
 DATA_INPUTS_V23 = set(DATA_INPUTS_V22)
 DATA_INPUTS_V24 = set(DATA_INPUTS_V23)
 DATA_INPUTS_V25 = DATA_INPUTS_V24 | {'semanticProfile'}
+QUOTA_INPUT = 'quotaMigration'
 SETTINGS = {"installRoot", "issuedAt", "installationRef", "entityRef", "issuerRef", "anchorBinding",
             "mandateRoot", "opensslBinding", "coordinatorBinding", "tableNames", "runtimeBinding",
             "runtimeRootParent", "rootfsLimits", "supervisorLimits"}
@@ -136,7 +138,33 @@ def input_set(files, sources):
             (set(files) == DATA_INPUTS_V16 and set(sources) == SOURCE_INPUTS_V16) or
             (set(files) == DATA_INPUTS_V17 and set(sources) == SOURCE_INPUTS_V17) or
             (set(files) == DATA_INPUTS_V18 and set(sources) == SOURCE_INPUTS_V18) or
-            (set(files) == DATA_INPUTS_V25 and set(sources) == SOURCE_INPUTS_V25))
+            (set(files) in (DATA_INPUTS_V25, DATA_INPUTS_V25 | {QUOTA_INPUT}) and set(sources) == SOURCE_INPUTS_V25))
+
+
+def quota_selection(receipt, accepted, policies, rows):
+    """Select an exact D-107 recipe or the retained D-080 predecessor."""
+    from tools.semantic_provider_routes import quota_migration as Q
+
+    code = 'R3_D107_SELECTION_DRIFT'
+    plan = receipt['plan']
+    require(receipt['status'] == 'QUOTA_MIGRATION_STAGED' and plan['schema'] == Q.SCHEMA
+            and receipt['planSha256'] == sha(canonical(plan)), code)
+    selected = {role: rows[role]['containerId'] for role in ROLES}
+    prior = plan['predecessor']['cids']
+    require(selected['adapter'] == prior['adapter'] and not directory_sources(policies['adapter']['sources']), code)
+    south = policies['southbound']
+    try:
+        if selected == prior:
+            Q.route_source(south, plan['predecessorRoutes']['path'], plan['predecessorRoutes']['sha256'])
+            require(not directory_sources(south['sources'])
+                    and sha(canonical(south)) == plan['predecessorFramePolicySha256']
+                    and sha(accepted) == plan['predecessorAcceptanceSha256'], code)
+            return 'return'
+        Q.signed_mounts(south, plan)
+        require(len(directory_sources(south['sources'])) == 2, code)
+        return 'forward'
+    except Q.R.Held:
+        require(False, code)
 
 
 def migration_bindings(files):
@@ -349,7 +377,9 @@ def compose(inputs, version=1, *, sequence=None, supersedes=None):
     else:
         selected_map = SOURCE_MAP_V11 if version >= 11 else SOURCE_MAP_V6 if version >= 6 else SOURCE_MAP
         selected_inputs, selected_data = frozenset(selected_map.values()), DATA_INPUTS
-    require(set(files) == selected_data and (set(sources) == selected_inputs
+    quota = QUOTA_INPUT in files
+    require((set(files) == selected_data or version >= 25 and set(files) == selected_data | {QUOTA_INPUT})
+            and (set(sources) == selected_inputs
             or version <= 3 and set(sources) == SOURCE_INPUTS - {L2_SOURCE})
             and all(type(v) is bytes and 0 < len(v) <= 131072 for v in sources.values()),
             "EXACT_R3_INPUT_SET_REQUIRED")
@@ -458,6 +488,9 @@ def compose(inputs, version=1, *, sequence=None, supersedes=None):
         if version >= 27:
             from .ingress_memo_overlay_v27 import sources_v27
             emitted = sources_v27(emitted, selected_map)
+        if quota and directory_sources(data['southbound/policy']['sources']):
+            from .quota_observer import build
+            emitted = {**emitted, OBSERVER_V2: build(emitted[OBSERVER_V2])}
         emitted, hashes = seal_v18(sources, emitted, source_map, RECOVERY, sha)
     else:
         hashes = {target: sha(emitted[original]) for target, original in source_map.items()}
@@ -495,7 +528,9 @@ def compose(inputs, version=1, *, sequence=None, supersedes=None):
     rows, policies, templates = {}, {}, {}
     for role in ROLES:
         recipe = {k: data[role + "/" + k] for k in ACCEPT.RECIPE_PARTS}
-        policy = compile_policy(recipe["template"], recipe["launch"], recipe["context"])
+        compiler = (compile_quota_policy if quota and role == 'southbound'
+                    and directory_sources(recipe['launch']['sources']) else compile_policy)
+        policy = compiler(recipe["template"], recipe["launch"], recipe["context"])
         require(policy == recipe["policy"], "RECIPE_RECOMPILATION_DRIFT")
         matches = [row for row in data["successors"]["containers"] if row["containerId"] == recipe["context"]["containerId"]]
         require(len(matches) == 1, "EXACT_A2_ROLE_REQUIRED")
@@ -511,6 +546,9 @@ def compose(inputs, version=1, *, sequence=None, supersedes=None):
                     for k in ACCEPT.RECIPE_PARTS), "ACCEPTED_RECIPE_DRIFT")
         rows[role], policies[role] = row, policy
         templates[role] = copy.deepcopy(data[role + "/historicalTemplate"])
+    require(quota or not any(directory_sources(p['sources']) for p in policies.values()), 'R3_D107_MIGRATION_REQUIRED')
+    if quota:
+        quota_selection(data[QUOTA_INPUT], files['acceptance'], policies, rows)
     old_cids = {r: templates[r]["candidate"]["containerId"] for r in ROLES}
     require(len(set(old_cids.values()) | {rows[r]["containerId"] for r in ROLES}) == 4,
             "FRESH_DISTINCT_SUCCESSORS_REQUIRED")

@@ -43,6 +43,15 @@ class RunbookPaths(unittest.TestCase):
             if not hasattr(os, flag):
                 self.enterContext(patch.object(os, flag, 0, create=True))
 
+    def test_v38_uses_the_v37_checks_and_signature(self):
+        for op in ("issue", "upgrade"):
+            with self.subTest(op=op):
+                previous = (BOOKS / f"r3-{op}-v37.sh").read_text(encoding="utf-8")
+                expected = re.sub(r"\bv37\b|\b37\b", lambda match: match[0][:-2] + "38", previous)
+                expected = expected.replace("supersedes 36", "supersedes 37")
+                current = (BOOKS / f"r3-{op}-v38.sh").read_bytes()
+                self.assertEqual(current.replace(b"\r\n", b"\n"), expected.encode("utf-8"))
+
     def test_round_trip_state_and_work_paths(self):
         forward, rollback = [pipeline.Cutover(self.config, self.root, {"direction": direction, "run": run})
                              for direction, run in (("forward", "101"), ("return", "102"))]
@@ -55,6 +64,8 @@ class RunbookPaths(unittest.TestCase):
         launch = self.enterContext(patch.object(runbooks.subprocess, "run"))
         next_return = pipeline.Cutover(self.config, self.root, {"direction": "return", "release": "next", "run": "103"})
         return31 = pipeline.Cutover(self.config, self.root, {"direction": "return", "release": "next", "run": "104"})
+        forward37 = pipeline.Cutover(self.config, self.root, {"direction": "forward", "release": "next", "run": "105"})
+        return38 = pipeline.Cutover(self.config, self.root, {"direction": "return", "release": "next", "run": "106"})
         for book, op, version in [(forward, "probe", 27), (forward, "stop", 27), (forward, "issue", 28),
                                   (forward, "upgrade", 28), (forward, "start", 28), (forward, "probe", 28),
                                   (rollback, "stop", 28), (rollback, "issue", 29), (rollback, "upgrade", 29),
@@ -62,7 +73,11 @@ class RunbookPaths(unittest.TestCase):
                                   (next_return, "stop", 29), (next_return, "issue", 30), (next_return, "upgrade", 30),
                                   (next_return, "start", 30), (next_return, "probe", 30),
                                   (return31, "stop", 30), (return31, "issue", 31), (return31, "upgrade", 31),
-                                  (return31, "start", 31), (return31, "probe", 31)]:
+                                  (return31, "start", 31), (return31, "probe", 31),
+                                  (forward37, "stop", 36), (forward37, "issue", 37), (forward37, "upgrade", 37),
+                                  (forward37, "start", 37), (forward37, "probe", 37),
+                                  (return38, "stop", 37), (return38, "issue", 38), (return38, "upgrade", 38),
+                                  (return38, "start", 38), (return38, "probe", 38)]:
             with self.subTest(op=op, version=version):
                 name = {"probe": "c-probe", "stop": "r3-operate", "start": "r3-operate"}.get(op, f"r3-{op}-v{version}")
                 binding.return_value = BOOKS / (name + ".sh")
