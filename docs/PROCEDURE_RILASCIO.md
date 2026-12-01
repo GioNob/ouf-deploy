@@ -383,7 +383,7 @@ Per una capability HUMAN `<capability>` del modulo `<modulo>`, concordare con il
 
 4. **Predisporre lo scope OAuth nel token.** Dopo i controlli del descrittore e dell’attore, il valutatore verifica `requiredScope` nel token prima di valutare i grant. Per far arrivare lo scope `<scope>` nel token, assegnarlo come scope predefinito ai soli client approvati per il rilascio. Elencare in `client_approvati` i loro `clientId` esatti, includendo i client dei chatbot o della THS secondo il perimetro approvato. Registrare realm, scope e delta nella voce IAM del registro della configurazione (D-009, D-065).
 
-   Eseguire il blocco in una shell Bash root sul VPS, con una directory di custodia root `0700` già predisposta. Il blocco salva tutti gli scope predefiniti dei soli client elencati in un nuovo file root `0600` prima di qualsiasi modifica IAM. Conservare il percorso mostrato. Se lo scope è già opzionale per uno dei client, fermarsi e sottoporre la promozione a un delta esplicito.
+   Eseguire il blocco in una shell Bash root sul VPS, con una directory di custodia root `0700` già predisposta e sotto esclusione operativa per le scritture sulle coppie client/scope interessate. Il blocco salva tutti gli scope predefiniti dei soli client elencati in un nuovo file root `0600` prima di qualsiasi modifica IAM. Nello stesso file registra ogni assegnazione aggiunta con successo, dopo averne verificato l’assenza subito prima della scrittura. Conservare il percorso mostrato. Se lo scope è già opzionale per uno dei client, fermarsi e sottoporre la promozione a un delta esplicito.
 
    ```bash
    (
@@ -400,7 +400,10 @@ Per una capability HUMAN `<capability>` del modulo `<modulo>`, concordare con il
      test "${#client_approvati[@]}" -gt 0
 
      sessione=$(docker exec "$container" mktemp -d /tmp/kcadm-scope.XXXXXXXX)
-     trap 'docker exec "$container" rm -f -- "$sessione/config"; docker exec "$container" rmdir -- "$sessione"' EXIT
+     aggiornamento=''
+     trap 'if [[ -n "$aggiornamento" ]]; then rm -f -- "$aggiornamento"; fi
+       docker exec "$container" rm -f -- "$sessione/config"
+       docker exec "$container" rmdir -- "$sessione"' EXIT
      trap 'exit 1' HUP INT TERM
      kcadm=/opt/keycloak/bin/kcadm.sh
      docker exec -it "$container" "$kcadm" config credentials --config "$sessione/config" \
@@ -423,10 +426,16 @@ Per una capability HUMAN `<capability>` del modulo `<modulo>`, concordare con il
          else error("client approvati duplicati") end'
      }
      leggi_scope() {
-       kc get client-scopes --fields id,name | jq -er --arg scope "$scope" '
+       kc get client-scopes --fields id,name,protocol,attributes | jq -er --arg scope "$scope" '
          map(select(.name == $scope)) |
-         if length == 0 then "" elif length == 1 then .[0].id | select(test("^[A-Za-z0-9_-]+$"))
-         else error("scope ambiguo") end'
+         if length == 0 then ""
+         elif length != 1 then error("scope ambiguo")
+         else .[0] |
+           if .protocol == "openid-connect" and .attributes["include.in.token.scope"] == "true"
+           then .id | select(test("^[A-Za-z0-9_-]+$"))
+           else error("scope \($scope) incompatibile: richiesti protocol=openid-connect e include.in.token.scope=true")
+           end
+         end'
      }
      ha_scope() {
        jq -e --arg id "$1" --arg scope "$scope_id" \
@@ -439,7 +448,7 @@ Per una capability HUMAN `<capability>` del modulo `<modulo>`, concordare con il
      case "$azione" in
        apply)
          cattura=$(mktemp -- "$custodia/scope-defaults.XXXXXXXX")
-         printf '%s\n' "$corrente" > "$cattura"
+         jq -c '. + {scopeId:null,aggiunti:[]}' <<< "$corrente" > "$cattura"
          printf 'Cattura IAM: %s\n' "$cattura"
          while IFS= read -r id; do
            kc get "clients/$id/optional-client-scopes" --fields name |
@@ -454,26 +463,41 @@ Per una capability HUMAN `<capability>` del modulo `<modulo>`, concordare con il
          fi
          test -n "$scope_id"
          while IFS= read -r id; do
-           if ! ha_scope "$id" "$corrente"; then
-             kc update "clients/$id/default-client-scopes/$scope_id"
-           fi
+           if ha_scope "$id" "$corrente"; then continue; fi
+           presente=$(kc get "clients/$id/default-client-scopes" --fields id |
+             jq -er --arg scope "$scope_id" 'any(.[]; .id == $scope) | tostring')
+           if [[ "$presente" == true ]]; then continue; fi
+           aggiornamento=$(mktemp -- "$cattura.XXXXXXXX")
+           jq -c --arg id "$id" --arg scope "$scope_id" \
+             '.scopeId = $scope | .aggiunti += [$id]' "$cattura" > "$aggiornamento"
+           kc update "clients/$id/default-client-scopes/$scope_id"
+           mv -fT -- "$aggiornamento" "$cattura"
+           aggiornamento=''
          done <<< "$ids"
          atteso=$(jq -c --arg id "$scope_id" --arg name "$scope" \
            '.clients[].defaults |= (. + [{id:$id,name:$name}] | unique_by(.id))' <<< "$corrente")
          ;;
        restore)
          [[ -f "$cattura" && ! -L "$cattura" && $(stat -c '%u:%a' -- "$cattura") == 0:600 ]]
-         atteso=$(jq -ec . "$cattura")
-         proiezione=$(jq -c --arg scope "$scope_id" --argjson prima "$atteso" '
+         registro=$(jq -ec --arg scope "$scope_id" --argjson corrente "$corrente" '
+           def identita: {realm,scope,clients:[.clients[] | {clientId,id}]};
+           if identita != ($corrente | identita) then error("realm, scope o client diversi dalla cattura")
+           elif (.aggiunti | type) != "array" then error("elenco delle assegnazioni aggiunte assente")
+           elif (.aggiunti | length) > 0 and ($scope == "" or .scopeId != $scope)
+           then error("ID dello scope diverso dal registro")
+           elif (.aggiunti - [.clients[] | select(all(.defaults[]; .id != $scope)) | .id]) != []
+           then error("assegnazioni registrate incompatibili con la cattura")
+           else . end' "$cattura")
+         atteso=$(jq -c --arg scope "$scope_id" --argjson registro "$registro" '
            .clients |= map(.id as $id |
-             if any($prima.clients[] | select(.id == $id) | .defaults[]; .id == $scope)
-             then . else .defaults |= map(select(.id != $scope)) end)' <<< "$corrente")
-         test "$proiezione" = "$atteso"
+             if ($registro.aggiunti | index($id)) != null
+             then .defaults |= map(select(.id != $scope)) else . end)' <<< "$corrente")
+         ids_aggiunti=$(jq -r '.aggiunti[]' <<< "$registro")
          while IFS= read -r id; do
-           if ha_scope "$id" "$corrente" && ! ha_scope "$id" "$atteso"; then
+           if [[ -n "$id" ]] && ha_scope "$id" "$corrente"; then
              kc delete "clients/$id/default-client-scopes/$scope_id"
            fi
-         done <<< "$ids"
+         done <<< "$ids_aggiunti"
          ;;
        *) exit 2 ;;
      esac
@@ -481,7 +505,7 @@ Per una capability HUMAN `<capability>` del modulo `<modulo>`, concordare con il
    )
    ```
 
-   Per ripristinare, rieseguire lo stesso blocco con `azione=restore` e `cattura='<percorso-stampato-dal-blocco-apply>'`, mantenendo realm, scope e lista approvata. Il ramo `restore` confronta la cattura con i client correnti e usa `kc delete` solo per rimuovere le assegnazioni del nuovo scope assenti dalla cattura. La definizione dello scope nel realm resta disponibile. Il confronto finale verifica gli scope predefiniti riletti anche dopo il ripristino.
+   Per ripristinare, rieseguire lo stesso blocco con `azione=restore` e `cattura='<percorso-stampato-dal-blocco-apply>'`, mantenendo realm, scope e lista approvata. Il ramo `restore` verifica le identità e rimuove solo le assegnazioni ancora presenti che `apply` ha registrato in `aggiunti`. La definizione dello scope nel realm resta disponibile. Il confronto finale parte dagli scope predefiniti riletti prima del ripristino e verifica il solo delta registrato. Keycloak identifica un’assegnazione con la coppia client/scope. Se una coppia registrata è stata rimossa e riassegnata, o se una scrittura ha avuto esito incerto, riconciliare l’evento nel registro IAM prima di usare `restore`.
 
    Dopo l’assegnazione, riemettere i token via riautenticazione dei chatbot o nuovo login THS, secondo i client coinvolti. Per un diniego seguire la diagnosi in **Errori noti e cosa fare**. [Lettura e assegnazione degli scope](../tools/chatbot_file_cohort/authorization.py)
 5. **Proporre i permessi via MCP.** Nell’ordine, leggere `ROLES` e `CAPABILITIES`.
