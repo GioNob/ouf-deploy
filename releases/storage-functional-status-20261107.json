@@ -20,12 +20,12 @@
     "runtimeApply": false
   },
   "leaseKernelG3WindowDriver": {
-    "status": "REVIEW_63S_C_FIXED_VM_PENDING",
+    "status": "POST_CAS_REBOOT_HELD_R2_VM_PENDING",
     "documentation": "docs/OUF_G3_WINDOW_DRIVER.md",
     "workflow": ".github/workflows/g3-vm-qualification.yml",
-    "nativeScenarios": ["g3/window-native-stage", "g3/window-native-signed"],
-    "nativeScenarioLimit": "D-050 stage, issuer boundary fixture and D-080 receipt reconciliation across reset",
-    "nativePathsPending": ["real issuer CLI", "forward through smoke", "R2 with N+2", "reboot after CAS"],
+    "nativeScenarios": ["g3/window-native-stage", "g3/window-native-signed", "g3/window-reboot-post-cas"],
+    "nativeScenarioLimit": "R2 uses fixture readback for the BusyBox cohort and a local HTTPS MCP endpoint",
+    "nativePathsPending": ["guest receipts for both N+2 returns", "forward through smoke"],
     "runtimeApply": false
   },
   "leaseKernelG3Batch": {

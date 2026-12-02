@@ -52,6 +52,15 @@ con esito incerto e firma preparata assente richiede riconciliazione. Per
 start e stop il driver verifica anche l'esito positivo del processo e il
 digest del suo stdout.
 
+Dopo un reboot fra CAS avanti e upgrade, `status` mostra
+`HELD / FORWARD_POST_CAS_REBOOT`. `return plan` e `return apply` verificano
+sotto i lock D-050 la testa N+1, selezione e ricevuta g3, wrapper N,
+fence, CID fermi, epoche terminali e guard del boot corrente con coppia g3
+vuota conforme. Con queste prove `status` propone solo R2. Il piano inverso
+lega quel guard, firma N+2 sul sigillo g2 rilevato e lo rilegge prima del CAS.
+Un sigillo cambiato dopo la firma richiede N+3. Il finalize rilascia il fence
+dopo la verifica dell'upgrade.
+
 La custodia si trova nella directory root:root `0700` `g3-<digest finestra>`,
 accanto alla ricevuta o sotto `stateParent`. Conservare la custodia e la
 consegna per tutta la vita della selezione g3. `smoke` lega la testa, il

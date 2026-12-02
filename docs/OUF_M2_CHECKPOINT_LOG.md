@@ -893,3 +893,10 @@ e il guard con filesystem protetto dispone di un?area temporanea privata.
 Il caso firmato usa il claim dell?issuer consegnato e il percorso inverso
 fino al finalize N+2. La qualifica nel guest, start/smoke inverso e la
 ripresa dopo CAS avanti restano pendenti. [Banco VM](OUF_G3_VM_QUALIFICATION.md#driver-dalla-consegna-sigillata-fino-allo-staging-d-050)
+
+## 2 dicembre 2026 · sprint-03/63s-e · R2 dopo reset fra CAS e upgrade
+
+Il driver ferma il ramo avanti in `HELD` e qualifica R2 sotto i lock D-050.
+Il piano inverso lega il guard del nuovo boot. Il banco aggiunge il reset
+dopo CAS e completa start e smoke N+2 anche nel caso firmato del 63s-d.
+Le ricevute guest restano pendenti. [Banco VM](OUF_G3_VM_QUALIFICATION.md#driver-dalla-consegna-sigillata-fino-allo-staging-d-050)

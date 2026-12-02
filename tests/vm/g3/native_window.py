@@ -8,6 +8,7 @@ from pathlib import Path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from threading import Thread
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -18,12 +19,13 @@ from live_observer import KEY_REF, SCOPE, install_runtime, put, sign
 from scenario import ADDRESS, create_cohort, install_boot_guard, ordinary_readiness, start_units
 from signing import generate_key
 from window_inputs import rebind
+from window_start import smoke_endpoint
 
 from tools.semantic_authority_mandates import mandates
 from tools.semantic_g3_window import observations
 from tools.semantic_g3_window import cli, driver as D
 from tools.semantic_g3_window.controllers import Commands, RUN_DELIVERY, delivery_file
-from tools.semantic_g3_window.host import ISSUED
+from tools.semantic_g3_window.host import ISSUED, KNOWN
 from tools.semantic_lease_kernel_migration import native, transition_g3 as transition
 from tools.semantic_provider_operation import authorization
 from tools.semantic_provider_r3 import compose, install_common
@@ -31,6 +33,7 @@ from tools.semantic_provider_r3 import compose, install_common
 
 CASE = "g3/window-native-stage"
 SIGNED_CASE = "g3/window-native-signed"
+REBOOT_CAS_CASE = "g3/window-reboot-post-cas"
 SOURCE = ROOT / "source"
 INSTALL = Path("/etc/ouf/deploy-snapshots/semantic-provider-r3-install-v1")
 WRAPPER = Path("/usr/local/sbin/ouf-semantic-admitted-v2")
@@ -45,6 +48,7 @@ WINDOW = ROOT / "window.json"
 SOCKET = "unix:///var/run/docker.sock"
 STEPS = ("preflight", "delivery", "site", "site-approval", "nft-review", "stop", "stage")
 KEY = ROOT / "key.pem"
+SMOKE_ADDR = ("127.0.0.1", 8443)
 
 
 def emit_file(path, raw):
@@ -173,7 +177,7 @@ def install_window(cfg, python, cids):
     segment = base64.urlsafe_b64encode(api.canonical(claims)).rstrip(b"=")
     credential = ROOT / "fixture-token"
     api.write_once(credential, b"e30." + segment + b".fixture")
-    smoke = put(ROOT / "smoke.json", {"origin": "https://127.0.0.1", "issuer": "vm",
+    smoke = put(ROOT / "smoke.json", {"origin": f"https://{SMOKE_ADDR[0]}:{SMOKE_ADDR[1]}", "issuer": "vm",
         "subject": "vm", "tenant": "vm", "credentialFile": str(credential)})
     for name in ("r3_common.py", "r3-status.py", "r3-supervisor-journal.py"):
         emit_file(READERS / name, (SOURCE / "ops/vps/readers" / name).read_bytes())
@@ -204,28 +208,34 @@ def status(state, epochs=None):
         "activationsLastHour": int(state == "ACTIVE"), "updatedAt": int(time.time())})
 
 
-def epoch_rows(rows):
+def epoch_rows(rows, sequence, number):
     from tools.semantic_runtime_v52 import semantic_provider_docker_runtime_v52 as runtime
 
-    cfg_path = installed_code() / "runtime-configuration.json"
+    code = INSTALL if sequence == 1 else INSTALL / "versions" / str(sequence)
+    cfg_path = code / "runtime-configuration.json"
     cfg = load(cfg_path)
     _, epochs = runtime.operation_modules(cfg)
     for row in rows.values():
         slot = REGISTRY / row["id"]
-        folder = slot / "epochs/1"
+        folder = slot / "epochs" / str(number)
         folder.mkdir(mode=0o700)
         digest = put(folder / "adapter.json", {"schema": epochs.JOURNAL_SCHEMA, "state": "STARTED",
-            "containerId": row["id"], "epoch": 1, "bootId": boot_id(), "authorizationSha256": sha(CHAIN / f"{baseline_sequence()}.json"),
+            "containerId": row["id"], "epoch": number, "bootId": boot_id(),
+            "authorizationSha256": sha(CHAIN / f"{sequence}.json"),
             "configurationHash": sha(cfg_path), "runtimeRoot": None,
             "bundleHash": None, "driverHash": None, "openedAt": int(time.time()), "failure": None,
             "generation": {"pid": row["pid"], "startTicks": epochs.start_ticks(row["pid"])}})
-        put(slot / "current", {"epoch": 1, "journalSha256": digest["sha256"]})
+        current = {"epoch": number, "journalSha256": digest["sha256"]}
+        if number == 1:
+            put(slot / "current", current)
+        else:
+            D.atomic(slot / "current", current)
 
 
 def populate(owner):
     command("docker", "start", *load(ROOT / "cids.json").values())
     rows = cohort()
-    epoch_rows(rows)
+    epoch_rows(rows, baseline_sequence(), 1)
     kernel = owner["kernel"]
     table = kernel["tableName"]
     members = [[ADDRESS] for _ in kernel["providerFlows"]]
@@ -274,14 +284,20 @@ def supervise():
         time.sleep(.15)
 
 
-def driver(*args, held=None, window=WINDOW):
+def driver(*args, held=None, status_held=False, window=WINDOW, fixture_start=False, cert=None):
     pin = (ROOT / "delivery-pin").read_text().strip()
     script = ROOT / "delivered" / pin / "scripts/g3-window.py"
-    result = subprocess.run([sys.executable, "-I", "-B", script, "--window", window, *args],
-                            capture_output=True, timeout=60)
+    command_line = [sys.executable, "-I", "-B"]
+    if fixture_start:
+        command_line += [ROOT / "window_start.py", "driver"]
+    env = None if cert is None else {**os.environ, "SSL_CERT_FILE": str(cert)}
+    result = subprocess.run([*command_line, script, "--window", window, *args],
+                            capture_output=True, env=env, timeout=115 if cert else 90)
     row = api.document(result.stdout)
     expected = result.returncode == 0 and row["status"] != "HELD" if held is None else (
         result.returncode == 1 and row == {"status": "HELD", "missing": held})
+    if status_held:
+        expected = result.returncode == 1 and row["status"] == "HELD"
     api.need(expected, f"VM_DRIVER_{args}: {row.get('missing')}")
     return row
 
@@ -424,13 +440,106 @@ def after_signed_reboot(digest, old_boot):
         expect_held("RETURN_PREVIOUS_D050_UNPROVEN", host.return_context, prior, live)
 
 
-def run_step(step, expected):
-    plan = driver("plan", step)
-    result = driver("apply", step, "--plan-sha256", plan["planSha256"])
+def run_step(step, expected, **options):
+    plan = driver("plan", step, **options)
+    result = driver("apply", step, "--plan-sha256", plan["planSha256"], **options)
     api.need(result["status"] == expected, f"VM_{step.upper()}_RESULT")
     api.need(driver("apply", step, "--plan-sha256", plan["planSha256"])["status"] == "ALREADY_RECORDED",
              f"VM_{step.upper()}_REPLAY")
     return result["result"]
+
+
+def fixture_start_readback(number):
+    # The disposable runc cohort does not have the OUF runtime adapter. As in
+    # the baseline fixture, publish its observed process epochs and lease.
+    deadline = time.monotonic() + 50
+    while True:
+        rows = cohort()
+        if all(row["running"] and row["pid"] > 1 for row in rows.values()):
+            break
+        api.need(time.monotonic() < deadline, "VM_GOVERNED_START_TIMEOUT")
+        time.sleep(.15)
+    _, receipt, owner = observations.selected(POINTER)
+    journal = Path(owner["journalFile"])
+    payload = load(CHAIN / f"{number}.json")
+    with api.lock(owner["commonLockFile"]):
+        state = load(journal)
+        api.need(receipt["generation"] == 2 and state["state"] == "QUIESCED"
+                 and not transition.fence_path(POINTER).exists(), "VM_START_FINALIZE_REQUIRED")
+        epoch_rows(rows, number, 2)
+        kernel = owner["kernel"]
+        batch = "".join(f"add table {family} {r['tableName']}\n"
+                        for family in ("inet", "bridge") for r in payload["roles"].values())
+        batch += "".join(f"add element {family} {kernel['tableName']} provider_{i} "
+                         f"{{ {ADDRESS} timeout {flow['leaseSeconds']}s }}\n"
+                         for family in ("inet", "bridge") for i, flow in enumerate(kernel["providerFlows"]))
+        api.command(binary("nft"), ["-f", "-",], batch.encode())
+        D.atomic(journal, {**state, "state": "LEASE_READY", "leaseAuthorized": True,
+                           "leaseAddresses": [[ADDRESS] for _ in kernel["providerFlows"]]})
+        D.atomic(STATUS, {**load(STATUS), "state": "ACTIVE", "reason": "VM_COHORT_ACTIVE",
+                          "epochs": dict.fromkeys(rows, 2), "activationsLastHour": 1,
+                          "authorizationSequence": number, "semanticEpoch": api.digest(rows)})
+
+
+def start_and_smoke(number, head, pointer):
+    # Keep the verified unit installed. Pause its guest-only monitor while the
+    # busybox fixture supplies the readback owned by the real adapter on a VPS.
+    _, _, owner = observations.selected(POINTER)
+    with install_common.operation_locks(INSTALL, sorted(load(ROOT / "cids.json").values())), \
+            api.lock(owner["commonLockFile"]):
+        pid = int(command("systemctl", "show", SUPERVISOR, "--property=MainPID", "--value"))
+        api.need(pid > 1, "VM_SUPERVISOR_PID")
+        os.kill(pid, signal.SIGSTOP)
+    errors = []
+
+    def publish():
+        try:
+            fixture_start_readback(number)
+        except Exception as error:
+            errors.append(error)
+
+    worker = Thread(target=publish, daemon=True)
+    worker.start()
+    try:
+        start = run_step("start", "SEMANTIC_PROVIDER_R3_STARTED", fixture_start=True)
+    finally:
+        worker.join(timeout=55)
+    api.need(not worker.is_alive() and not errors, "VM_START_FIXTURE_READBACK")
+    native = load(Path(start["native"]["path"]))
+    api.need(native["dockerStartRequests"] == 2 and start["head"] == head
+             and start["sequence"] == number and start["epochs"] == dict.fromkeys(("adapter", "southbound"), 2),
+             "VM_N_PLUS_TWO_GOVERNED_START")
+    pin = (ROOT / "delivery-pin").read_text().strip()
+    checkout = ROOT / "delivery-checkout"
+    known = {label: json.loads(command("git", "-C", checkout, "show", f"{pin}:{path}"))
+             for label, path in KNOWN.items()}
+    semantic, = [row for row in known["semantic"]["calls"] if row["tool"] == "semantic.get"]
+
+    def check_live():
+        api.need(sha(CHAIN / f"{number}.json") == head and sha(POINTER) == pointer
+                 and all(row["running"] for row in cohort().values())
+                 and install_common.wrapper_code_root(INSTALL, WRAPPER.read_bytes()) ==
+                 INSTALL / "versions" / str(number), "VM_SMOKE_N_PLUS_TWO_LIVE")
+
+    cert, key = ROOT / "smoke-cert.pem", ROOT / "smoke-key.pem"
+    command("openssl", "req", "-x509", "-newkey", "ed25519", "-nodes", "-days", "1",
+            "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1",
+            "-keyout", key, "-out", cert)
+    token = (ROOT / "fixture-token").read_text().strip()
+    with smoke_endpoint(SMOKE_ADDR, cert, key, token, semantic, known["objects"]["theaters"], check_live) as calls:
+        smoke = run_step("smoke", "APPLICATION_PASS", cert=cert)
+        api.need(calls == ["ouf.system.status", "semantic.get", "urban.object.search"], "VM_SMOKE_CALLS")
+    complete = driver("status")
+    api.need(complete["status"] == "COMPLETE" and complete["live"]["head"] == head
+             and complete["live"]["pointer"] == pointer and complete["live"]["generation"] == 2
+             and complete["live"]["running"] and complete["live"]["fence"] is None,
+             "VM_N_PLUS_TWO_FUNCTIONAL")
+    app = load(Path(smoke["application"]["path"]))
+    evidence = {"head": head, "sequence": number, "bootId": app["bootId"],
+                "start": start["status"], "dockerStartRequests": native["dockerStartRequests"],
+                "epochs": start["epochs"], "smoke": app["status"], "mcp": app["mcp"],
+                "semanticRevision": app["semanticRevision"], "objectCount": app["objectCount"]}
+    return start, smoke, evidence
 
 
 def complete_return():
@@ -438,7 +547,10 @@ def complete_return():
     stage = run_step("stage", "LEASE_KERNEL_G2_RETURN_STAGED")
     issue = run_step("issue", ISSUED)
     cas = run_step("cas", "LEASE_KERNEL_G2_RETURN_SELECTED")
+    fence = sha(transition.fence_path(POINTER))
+    api.need(fence is not None, "VM_FENCE_AFTER_REVERSE_CAS")
     upgrade = run_step("upgrade", "SEMANTIC_PROVIDER_R3_UPGRADED_WAITING")
+    api.need(sha(transition.fence_path(POINTER)) == fence, "VM_FENCE_AFTER_UPGRADE")
     final = run_step("finalize", "LEASE_KERNEL_G2_RETURNED")
     after = snapshot()
     number = baseline_sequence() + 2
@@ -446,6 +558,7 @@ def complete_return():
     payload = load(CHAIN / f"{number}.json")
     state = driver("status")
     live = state["live"]
+    _, receipt, owner = observations.selected(POINTER)
     api.need(set(after["chain"]) == set(before["chain"]) | new_files and
              all(after["chain"][name] == digest for name, digest in before["chain"].items())
              and payload["supersedes"] == before["chain"][f"{number - 1}.json"]
@@ -453,6 +566,9 @@ def complete_return():
              and live["sequence"] == number and live["generation"] == live["signedGeneration"] == 2
              and live["pointer"] == final["pointer"] == cas["pointer"] == after["pointer"]
              and authorization.lease_generation(payload["lease"]) == 2
+             and payload["lease"]["ownerConfigurationSha256"] == live["owner"] == receipt["configurationHash"]
+             and payload["lease"]["leaseStructureHash"] == owner["expectedStructureHash"]
+             == api.digest(api.structure(api.tables(binary("nft"), G2)))
              and live["wrapper"] == upgrade["live"]["wrapper"]
              and install_common.wrapper_code_root(INSTALL, WRAPPER.read_bytes()) == INSTALL / "versions" / str(number)
              and state["next"] == "start" and after["fence"] is None
@@ -460,15 +576,23 @@ def complete_return():
              and after["journal"]["state"] == "QUIESCED" and not after["journal"]["leaseAuthorized"]
              and not after["journal"]["startAuthorized"]
              and empty(after["nftPairs"][G2]) and after["nftPairs"][G3] == {}, "VM_N_PLUS_TWO_SELECTION")
-    return {step: result["receipt"] for step, result in
-            (("stage", stage), ("issue", issue), ("cas", cas), ("upgrade", upgrade), ("finalize", final))}
+    start, smoke, evidence = start_and_smoke(number, live["head"], live["pointer"])
+    receipts = {step: result["receipt"] for step, result in
+                (("stage", stage), ("issue", issue), ("cas", cas), ("upgrade", upgrade), ("finalize", final),
+                 ("start", start), ("smoke", smoke))}
+    return {"receipts": receipts, "functional": evidence}
 
 
 def snapshot():
     pointer, receipt, owner = observations.selected(POINTER)
     fence = transition.fence_path(POINTER)
     staged = sha(Path(load(fence)["claim"]) / "staged.json") if fence.is_file() else None
+    cids = load(ROOT / "cids.json")
+    epochs = {role: {str(p.relative_to(REGISTRY / cid)): sha(p)
+                     for p in (REGISTRY / cid).rglob("*.json")}
+              for role, cid in cids.items()}
     return {"bootId": boot_id(), "selected": receipt["generation"], "pointer": api.digest(pointer), "staged": staged,
+            "receipt": pointer["receiptHash"], "wrapper": sha(WRAPPER), "epochs": epochs,
             "chain": {p.name: sha(p) for p in sorted(CHAIN.iterdir())}, "fence": sha(fence),
             "cohort": cohort(), "nftPairs": nft_states(G2, G3), "journal": load(Path(owner["journalFile"])),
             "docker": unit("docker.service"), "guard": unit(GUARD), "supervisor": unit(SUPERVISOR),
@@ -529,7 +653,17 @@ def pre(record):
                   and observed["journal"]["state"] == "QUIESCED" and observed["supervisorState"] == "WAITING"
                   and all(row["pid"] == 0 for row in observed["cohort"].values())
                   and empty(observed["nftPairs"][G2]) and empty(observed["nftPairs"][G3]))
-    details["issueApproval"] = before_reboot(record["scenario"] == SIGNED_CASE)
+    if record["scenario"] == REBOOT_CAS_CASE:
+        issue = run_step("issue", ISSUED)
+        cas = run_step("cas", "LEASE_KERNEL_G3_SELECTED")
+        details["casApproval"] = cas["approval"]
+        state = driver("status")
+        api.need(state["next"] == "upgrade" and state["live"]["head"] == cas["head"] == issue["head"]
+                 and state["live"]["sequence"] == baseline_sequence() + 1 and state["live"]["generation"] == 3
+                 and state["live"]["wrapper"] == baseline["wrapper"] and state["live"]["fence"]
+                 and state["live"]["stopped"], "VM_CUT_AFTER_CAS_BEFORE_UPGRADE")
+    else:
+        details["issueApproval"] = before_reboot(record["scenario"] == SIGNED_CASE)
     record["observation"] = snapshot()
 
 
@@ -537,10 +671,17 @@ def post(record):
     previous = api.document(sys.stdin.buffer.read())
     before = previous["observation"]
     boot = record["bootObservation"] = snapshot()
+    after_cas = record["scenario"] == REBOOT_CAS_CASE
+    expected_journal = {**before["journal"], "state": "BLOCKED"}
+    if after_cas:
+        expected_journal["bootId"] = boot["bootId"]
     require_check(record, POST[0], boot["bootId"] != before["bootId"]
-                  and boot["selected"] == 2 and all(boot[k] == before[k] for k in ("pointer", "chain", "fence", "staged"))
-                  and boot["journal"] == {**before["journal"], "state": "BLOCKED"}
-                  and empty(boot["nftPairs"][G2]) and boot["nftPairs"][G3] == {})
+                  and boot["selected"] == before["selected"] == (3 if after_cas else 2)
+                  and all(boot[k] == before[k] for k in
+                          ("pointer", "receipt", "chain", "fence", "staged", "wrapper", "epochs"))
+                  and boot["journal"] == expected_journal
+                  and empty(boot["nftPairs"][G3 if after_cas else G2])
+                  and boot["nftPairs"][G2 if after_cas else G3] == {})
     record["details"]["ordinaryReadiness"] = ordinary_readiness()
     require_check(record, POST[1], boot["invocations"] == {"guard": 1, "docker": 1}
                   and all(boot[k]["ActiveState"] == "active" for k in ("guard", "docker", "supervisor"))
@@ -548,12 +689,30 @@ def post(record):
     require_check(record, POST[2], boot["cohort"] == before["cohort"]
                   and all(row["pid"] == 0 for row in boot["cohort"].values())
                   and not boot["journal"]["leaseAuthorized"] and not boot["journal"]["startAuthorized"])
-    if record["scenario"] == SIGNED_CASE:
-        after_signed_reboot(previous["details"]["issueApproval"], before["bootId"])
+    if record["scenario"] in (SIGNED_CASE, REBOOT_CAS_CASE):
+        if after_cas:
+            custody = next(ROOT.glob("g3-*/state.json")).parent
+            tree = lambda: {str(p.relative_to(custody)): sha(p) for p in custody.rglob("*") if p.is_file()}
+            retained = tree()
+            state = driver("status", status_held=True)
+            api.need(state["next"] == "return" and state["return"] == "cas-reboot"
+                     and state["missing"] == "FORWARD_POST_CAS_REBOOT", "VM_REBOOT_R2_ONLY")
+            denial = driver("plan", "upgrade", held="FORWARD_POST_CAS_REBOOT")
+            retry = driver("apply", "cas", "--plan-sha256", previous["details"]["casApproval"],
+                           held="FORWARD_POST_CAS_REBOOT")
+            api.need(snapshot() == boot and tree() == retained, "VM_REBOOT_FORWARD_SIDE_EFFECT")
+            route = driver("return", "plan")
+            selected = driver("return", "apply", "--plan-sha256", route["planSha256"])
+            api.need(selected["status"] == "R2_SELECTED" and selected["result"]["guard"]["bootId"] == boot["bootId"],
+                     "VM_REBOOT_R2_GUARD")
+            record["details"]["forwardHeld"] = {"upgrade": denial, "cas": retry}
+            record["details"]["return"] = selected["result"]["receipt"]
+        else:
+            after_signed_reboot(previous["details"]["issueApproval"], before["bootId"])
         api.need(snapshot() == boot and driver("status")["next"] == "stage", "VM_SIGNED_REPLAY_CHANGED_HOST")
         record["details"]["reverse"] = complete_return()
         record["observation"] = snapshot()
-        require_check(record, POST[3], driver("status")["next"] == "start")
+        require_check(record, POST[3], driver("status")["status"] == "COMPLETE")
         return
     state = driver("status")
     record["details"]["next"] = state["next"]

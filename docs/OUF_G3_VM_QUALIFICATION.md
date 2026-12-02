@@ -125,18 +125,23 @@ Il driver recupera firma e risultato senza invocare di nuovo l?issuer. Un
 secondo SIGKILL lascia la ricevuta durevole fuori dall?indice e il reset QMP
 verifica la ripresa con il digest originale.
 
-Dopo il reset, R2 usa lo staging inverso, l?issuer, il CAS, l?upgrade e il
-finalize della consegna. Il caso verifica una sola nuova coppia di file
-firmati per N+2, la selezione g2, il wrapper aggiornato, gli stessi CID
-fermi e la rimozione del fence. Il punto finale della prova ? il finalize.
-Start e smoke richiedono un profilo D-042 e una coorte
-ammissibile allo start con il runtime R3.
+Dopo il reset, R2 usa staging inverso, issuer, CAS, upgrade e finalize
+della consegna. Il caso verifica una sola nuova coppia di file firmati
+per N+2, il sigillo g2, il wrapper aggiornato, gli stessi CID fermi e
+la rimozione del fence al finalize.
 
-Resta aperta la ripresa di un reset fra CAS avanti e upgrade. Il guard
-ricostruisce g3 e pubblica il journal BLOCKED. L?upgrade richiede QUIESCED
-mentre l?osservatore di riconciliazione richiede il wrapper gi? allineato
-alla testa e il fence assente. I casi a fixture continuano a coprire i
-tagli e i rami della tabella.
+`g3/window-reboot-post-cas` invia il reset QMP dopo il CAS g3 e prima
+dell'upgrade. Sul secondo boot verifica N+1, puntatore g3, wrapper N,
+fence e CID fermi, con guard `BLOCKED/false/false`. Il retry avanti
+restituisce `HELD` e lascia invariati host e custodia. Il piano R2 lega
+il guard nuovo e percorre la stessa sequenza inversa.
+
+Entrambi i casi richiedono due POST dell'operatore R3 all'Engine e
+`APPLICATION_PASS` dopo il finalize su N+2. Il guest usa BusyBox con
+fixture per ripristino volatile, peer Semantic e pubblicazione di epoche
+e lease. Lo smoke usa il client consegnato e un endpoint MCP HTTPS locale
+che verifica lo stato live su N+2 a ogni chiamata. Le ricevute a due boot
+restano da raccogliere.
 
 ## Test locali senza guest
 

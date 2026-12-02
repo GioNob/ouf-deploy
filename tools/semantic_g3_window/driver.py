@@ -42,6 +42,14 @@ def next_step(state):
     return next((step for step in sequence if step not in done and step not in leg["skip"]), None)
 
 
+def post_cas_reboot(state, live):
+    done = state["done"]
+    baseline = done.get("preflight", {}).get("live", {})
+    return (state["leg"]["kind"] == "forward" and "issue" in done and "upgrade" not in done
+            and baseline.get("bootId") not in (None, live.get("bootId"))
+            and ("cas" in done or live.get("generation") == 3))
+
+
 def return_kind(state, live):
     """D-080 uses the authenticated head, independently of the pointer generation."""
     leg, done = state["leg"], state["done"]
@@ -53,6 +61,8 @@ def return_kind(state, live):
         if live["bootId"] != leg["bootId"] and live["head"] == leg["head"]:
             return "new-boot"
         return None
+    if post_cas_reboot(state, live):
+        return "cas-reboot" if live["head"] == done["issue"]["head"] else None
     if "issue" in done and live["head"] == done["issue"]["head"]:
         return "signed"
     if "stop" in done and live["head"] == done["stop"]["head"] and live["stopped"]:
@@ -157,6 +167,12 @@ class Driver:
             self.window.remaining(before_open=True)
             live = self.backend.live(self.state, plan if self.approved() else None)
             result["live"] = live
+            if post_cas_reboot(self.state, live):
+                result.update(status="HELD", missing="FORWARD_POST_CAS_REBOOT", next=None)
+                result["return"] = None
+                self.backend.return_context(self.state, live)
+                result["next"], result["return"] = "return", "cas-reboot"
+                return result
             result["return"] = return_kind(self.state, live)
             if plan and self.approved():
                 recovery = self.recover(plan, folder, live)
@@ -178,6 +194,7 @@ class Driver:
         return bool(self.state["selected"] and self.state["selected"]["approved"])
 
     def eligible(self, step, live):
+        require(step == "return" or not post_cas_reboot(self.state, live), "FORWARD_POST_CAS_REBOOT")
         if step == "return":
             require(return_kind(self.state, live) is not None, "D080_RETURN_UNPROVEN")
         else:
@@ -187,6 +204,10 @@ class Driver:
         self.window.remaining(before_open=step == "preflight")
         old, folder = self.selected()
         live = self.backend.live(self.state, old if self.approved() else None)
+        returning = None
+        if post_cas_reboot(self.state, live):
+            self.eligible(step, live)
+            returning = self.backend.return_context(self.state, live)
         if old and self.approved():
             recovery = self.recover(old, folder, live)
             if recovery.kind != "replan":
@@ -200,7 +221,7 @@ class Driver:
         folder = self.root / ("attempt-" + uuid4().hex)
         folder.mkdir(mode=0o700)
         B.sync(self.root)
-        body = self.backend.prepare(self.state, step, folder, live)
+        body = returning if returning is not None else self.backend.prepare(self.state, step, folder, live)
         self.window.remaining(before_open=step == "preflight")
         plan = {"step": step, "leg": self.state["leg"]["id"], "windowSha256": self.seal,
                 "before": live, "controller": body}
@@ -223,6 +244,11 @@ class Driver:
         for leg in completed:
             for name, receipt in leg["done"].items():
                 if name == step and receipt["approval"] == digest:
+                    if leg is self.state and name == "cas" and self.state["leg"]["kind"] == "forward" \
+                            and "upgrade" not in self.state["done"]:
+                        self.window.remaining()
+                        require(not post_cas_reboot(self.state, self.backend.live(self.state)),
+                                "FORWARD_POST_CAS_REBOOT")
                     return {"status": "ALREADY_RECORDED", "result": receipt, "next": next_step(self.state)}
         self.window.remaining(before_open=step == "preflight")
         plan, folder = self.selected()
@@ -232,6 +258,8 @@ class Driver:
         self.eligible(step, live)
         if not self.approved():
             require(plan["before"] == live, "LIVE_CHANGED_REPLAN")
+            if post_cas_reboot(self.state, live):
+                require(plan["controller"] == self.backend.return_context(self.state, live), "RETURN_CONTEXT_CHANGED")
             self.state["selected"]["approved"] = True
             self.save()
         recovery = self.recover(plan, folder, live)

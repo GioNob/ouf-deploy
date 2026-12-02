@@ -66,6 +66,7 @@ jobs:
           - g3/compose-site
           - g3/window-native-stage
           - g3/window-native-signed
+          - g3/window-reboot-post-cas
           - g3/window-forward
           - g3/window-r1
           - g3/window-r2

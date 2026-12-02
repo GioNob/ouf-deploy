@@ -10,8 +10,11 @@ inibizione. Il 63s-c recepisce la review Astra e associa sequenza ed epoche
 alla ricevuta di baseline approvata. Il 63s-d corregge il predecessore usato
 nei retry a fixture, il digest dell?epoca e la preparazione del guard VM.
 Il caso firmato chiama l?issuer consegnato e verifica il taglio al claim,
-la ripresa dopo reset e il ritorno fino al finalize N+2. Restano la prova
-nel guest, start e smoke di N+2 e la ripresa dopo il CAS avanti.
+la ripresa dopo reset e il ritorno fino al finalize N+2. Il 63s-e ferma
+in `HELD` il ramo avanti dopo un reset fra CAS e upgrade. Propone R2
+dopo la verifica sotto lock del guard e delle evidenze della transizione.
+I due casi VM di ritorno includono start governato e smoke HTTPS su N+2
+con fixture guest. La qualifica a due boot resta pendente.
 [Guida operatore](OUF_G3_WINDOW_DRIVER.md) · [Banco VM](OUF_G3_VM_QUALIFICATION.md#driver-dalla-consegna-sigillata-fino-allo-staging-d-050)
 
 ## Sprint 03/88-c · provenienza del trasporto dopo il merge

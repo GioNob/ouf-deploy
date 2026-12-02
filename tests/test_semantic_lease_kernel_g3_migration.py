@@ -486,6 +486,50 @@ class Migration(unittest.TestCase):
             self.assertEqual((row['bootId'], row['state'], row['leaseAuthorized'], row['startAuthorized']),
                              (NOW, 'BLOCKED', False, False))
 
+    def test_return_binds_the_reboot_guard_until_stage_and_fences_until_finalize(self):
+        with self.fixture() as io:
+            forward, target = self.staged(io)
+            io.sign(target, forward)
+            selected = T.switch(io, forward, forward['planSha256'])
+            io.boot_id = NOW
+            _, receipt = B.sealed_receipt(io.pointer_path)
+            with io.locks():
+                runner.run(receipt, B)
+            baseline = {'bootId': OLD, 'head': io.previous['sha256']}
+            live = {'bootId': NOW, 'head': io.current['sha256'], 'pointer': B.sha(selected.encode('ascii')),
+                    'owner': target['ownerSha256'], 'roles': {}}
+            with patch.object(io, 'verify_inputs'), patch.object(io, 'verify_installed_stopped',
+                    return_value=io.previous), patch.object(io, 'verify_return_quiescence',
+                    wraps=NativeG3.verify_return_quiescence.__get__(io)):
+                with io.locks():
+                    guard = io.verify_reboot_return(forward, live, baseline)
+                io.args.return_reboot_guard_sha256 = B.digest(guard)
+                reverse = T.return_plan(io, forward)
+                digest = reverse['planSha256']
+                self.assertEqual(reverse['bindings']['rebootGuardSha256'], B.digest(guard))
+                fence = io.fence.read_bytes()
+                io.fence.unlink()
+                with self.assertRaises(FileNotFoundError):
+                    T.stage_return(io, reverse, digest)
+                self.assertFalse(io.return_work.exists())
+                io.fence.write_bytes(fence)
+                journal = Path(target['owner']['journalFile'])
+                blocked = journal.read_bytes()
+                journal.write_bytes(B.canonical({**B.document(blocked), 'state': 'QUIESCED'}))
+                with self.assertRaisesRegex(ValueError, 'RETURN_REBOOT_GUARD_CHANGED'):
+                    T.stage_return(io, reverse, digest)
+                self.assertFalse(io.return_work.exists())
+                journal.write_bytes(blocked)
+                candidate = T.stage_return(io, reverse, digest)
+                io.sign_return(candidate)
+                T.switch_return(io, reverse, digest)
+                with self.assertRaisesRegex(ValueError, 'LEASE_KERNEL_R3_UPGRADE_REQUIRED'):
+                    T.finalize_return(io, reverse, digest)
+                self.assertTrue(io.fence.exists())
+                io.upgraded = True
+                T.finalize_return(io, reverse, digest)
+                self.assertFalse(io.fence.exists())
+
     def test_rebuilt_g2_refuses_early_restore(self):
         with self.fixture() as io:
             plan, stage = self.staged(io)

@@ -9,13 +9,14 @@ import sys
 import tempfile
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from tools.semantic_g3_window import driver as D
 from tools.semantic_g3_window.controllers import (RUN_DELIVERY, delivery_file, exit_record, plan_body, responses)
 from tools.semantic_g3_window.host import Host, ISSUED, OPERATED, T
+from tools.semantic_lease_kernel_migration.native_g3 import NativeG3
 
 
 class SimulatedCut(BaseException):
@@ -122,6 +123,146 @@ class Custody(unittest.TestCase):
 
     def driver(self):
         return D.Driver(self.root, "seal", self.window, self.backend)
+
+    def reboot_window(self, recorded=True):
+        driver = self.driver()
+        driver.state["done"] = {step: {} for step in D.FORWARD[:8]}
+        driver.state["done"]["preflight"] = {"live": {"bootId": "a"}}
+        driver.state["done"]["stop"] = {"head": "N"}
+        driver.state["done"]["issue"] = {"head": "N+1"}
+        if recorded:
+            driver.state["done"]["cas"] = {"approval": "a" * 64}
+        self.backend.frames.update(bootId="b", head="N+1", generation=3, stopped=True)
+        driver.save()
+        return driver
+
+    def test_post_cas_reboot_denies_forward_before_claim_or_reconciliation(self):
+        for recorded in (True, False):
+            with self.subTest(recorded=recorded):
+                driver = self.reboot_window(recorded)
+                step = "upgrade" if recorded else "cas"
+                plan = {"step": step, "leg": "forward", "windowSha256": "seal",
+                        "before": {**self.backend.frames, "bootId": "a"}, "controller": {}}
+                path = self.root / ("attempt-" + step) / "plan.json"
+                path.parent.mkdir()
+                D.atomic(path, plan)
+                driver.state["selected"] = {"plan": D.reference(path), "approved": True}
+                driver.save()
+                guard = {"status": "R2_SELECTED"}
+                before = driver.index.read_bytes()
+                with patch.object(self.backend, "return_context", return_value=guard, create=True), \
+                        patch.object(self.backend, "recover") as recover:
+                    status = driver.status()
+                    self.assertEqual((status["status"], status["next"], status["return"]),
+                                     ("HELD", "return", "cas-reboot"))
+                    for action, args in ((driver.plan, (step,)), (driver.apply, (step, D.reference(path)["sha256"]))):
+                        with self.assertRaisesRegex(D.Held, "FORWARD_POST_CAS_REBOOT"):
+                            action(*args)
+                    if recorded:
+                        with self.assertRaisesRegex(D.Held, "FORWARD_POST_CAS_REBOOT"):
+                            driver.apply("cas", "a" * 64)
+                    recover.assert_not_called()
+                self.assertEqual(driver.index.read_bytes(), before)
+                self.assertEqual(self.backend.calls, [])
+
+    def test_reboot_return_guard_is_rechecked_before_plan_and_apply(self):
+        driver = self.reboot_window()
+        with patch.object(self.backend, "return_context", create=True) as guard:
+            guard.side_effect = D.Held("RETURN_REBOOT_GUARD_CHANGED")
+            self.assertIsNone(driver.status()["return"])
+            with self.assertRaisesRegex(D.Held, "RETURN_REBOOT_GUARD_CHANGED"):
+                driver.plan("return")
+            self.assertEqual(list(self.root.glob("attempt-*")), [])
+            guard.side_effect = None
+            guard.return_value = {"status": "R2_SELECTED", "guard": {"bootId": "b"}}
+            plan = driver.plan("return")
+            index = driver.index.read_bytes()
+            guard.return_value = {"status": "R2_SELECTED", "guard": {"bootId": "c"}}
+            with self.assertRaisesRegex(D.Held, "RETURN_CONTEXT_CHANGED"):
+                driver.apply("return", plan["planSha256"])
+            self.assertEqual(driver.index.read_bytes(), index)
+            self.assertEqual(self.backend.calls, [])
+        self.backend.frames["head"] = "N"
+        self.assertIsNone(D.return_kind(driver.state, self.backend.frames))
+        with self.assertRaisesRegex(D.Held, "D080_RETURN_UNPROVEN"):
+            driver.plan("return")
+
+    def test_native_reboot_guard_rejects_boot_journal_and_pair_drift(self):
+        io = NativeG3.__new__(NativeG3)
+        forward = {"source": {"bootId": "a"}, "footprint": "policy"}
+        target = {"ownerSha256": "owner"}
+        journal = {"bootId": "b", "state": "BLOCKED", "leaseAuthorized": False, "startAuthorized": False}
+        state = Mock(boot_id="b", journal=dict(journal), owner_hash="owner", head="N+1", footprint="policy",
+                     raw=D.B.canonical(journal), owner={"journalFile": "journal"})
+        state.tables.return_value = {"inet": [], "bridge": []}
+        state.guard.return_value = {"instance": "sealed"}
+        state.previous.return_value = b'{"bootId":"a","state":"QUIESCED"}'
+        with patch("tools.semantic_lease_kernel_migration.native_g3.J.BootState", return_value=state), \
+                patch("tools.semantic_lease_kernel_migration.native_g3.G.classify_journal", return_value=T.g3.QUIESCENT), \
+                patch.object(D.B, "private", return_value=state.raw):
+            self.assertEqual(io.reboot_guard(forward, {}, target, "b", "N+1")["guardSha256"],
+                             D.B.digest(state.guard.return_value))
+            for key, value in (("bootId", "a"), ("state", "QUIESCED"), ("leaseAuthorized", True),
+                               ("startAuthorized", True)):
+                with self.subTest(journal=key), patch.object(state, "journal", {**journal, key: value}):
+                    with self.assertRaisesRegex(ValueError, "RETURN_REBOOT_GUARD_CHANGED"):
+                        io.reboot_guard(forward, {}, target, "b", "N+1")
+            for key, value in (("head", "N"), ("owner_hash", "other"), ("footprint", "other")):
+                with self.subTest(guard=key), patch.object(state, key, value):
+                    with self.assertRaisesRegex(ValueError, "RETURN_REBOOT_GUARD_CHANGED"):
+                        io.reboot_guard(forward, {}, target, "b", "N+1")
+            state.tables.return_value = None
+            with self.assertRaisesRegex(ValueError, "RETURN_REBOOT_G3_PAIR_MISSING"):
+                io.reboot_guard(forward, {}, target, "b", "N+1")
+            state.tables.return_value = {"inet": [], "bridge": []}
+            state.guard.side_effect = ValueError("G3_SEAL_DRIFT")
+            with self.assertRaisesRegex(ValueError, "G3_SEAL_DRIFT"):
+                io.reboot_guard(forward, {}, target, "b", "N+1")
+
+    def test_return_requires_cas_plan_fence_wrapper_and_cohort_bindings(self):
+        host = Host.__new__(Host)
+        forward = {"schema": T.SCHEMA, "planSha256": "g3-plan", "bindings": {"claim": "forward"}}
+        roles = {"adapter": {"cid": "A"}, "southbound": {"cid": "S"}}
+        baseline = {"bootId": "a", "head": "N", "sequence": 1, "wrapper": "N-wrapper", "roles": roles}
+        live = {**baseline, "bootId": "b", "head": "N+1", "sequence": 2, "stopped": True,
+                "generation": 3, "signedGeneration": 3, "pointer": "g3", "selectionPlan": "g3-plan",
+                "fence": T.fence_token(forward)}
+        receipt = self.root / "cas.json"
+        D.atomic(receipt, {"status": "LEASE_KERNEL_G3_SELECTED", "pointerSha256": "g3", "planSha256": "g3-plan"})
+        state = {"leg": {"kind": "forward", "id": "forward"}, "done": {
+            "preflight": {"live": baseline}, "issue": {"head": "N+1"},
+            "cas": {"head": "N+1", "pointer": "g3", "native": D.reference(receipt)}}}
+        with patch.object(host, "stage_plan", return_value=forward), \
+                patch.object(host, "migration_args", return_value=[]), \
+                patch("tools.semantic_g3_window.host.migration_arguments"), \
+                patch("tools.semantic_g3_window.host.NativeG3") as constructor:
+            io = constructor.return_value
+            io.locks.return_value = nullcontext()
+            io.verify_reboot_return.return_value = {"bootId": "b"}
+            self.assertEqual(host.verify_reboot_return(state, live), {"bootId": "b"})
+            io.verify_reboot_return.assert_called_once_with(forward, live, baseline)
+            for key, value in (("stopped", False), ("generation", 2), ("signedGeneration", 2),
+                               ("roles", {**roles, "adapter": {"cid": "different"}}), ("wrapper", "N+1-wrapper"),
+                               ("sequence", 3), ("selectionPlan", "different"), ("fence", None),
+                               ("fence", {**live["fence"], "planSha256": "different"})):
+                with self.subTest(live=key), self.assertRaisesRegex(D.Held, "REBOOT_RETURN_BINDING_CHANGED"):
+                    host.verify_reboot_return(state, {**live, key: value})
+            with self.assertRaisesRegex(D.Held, "REBOOT_RETURN_CAS_RECEIPT_CHANGED"):
+                host.verify_reboot_return(state, {**live, "pointer": "other"})
+            del state["done"]["cas"]
+            state["selected"] = None
+            with self.assertRaisesRegex(D.Held, "REBOOT_RETURN_CAS_APPROVAL_REQUIRED"):
+                host.verify_reboot_return(state, live)
+            plan = self.root / "cas-plan.json"
+            D.atomic(plan, {"leg": "forward", "step": "cas", "before": {**baseline, "head": "N+1"},
+                            "controller": {"migration": forward}})
+            state["selected"] = {"approved": True, "plan": D.reference(plan)}
+            self.assertEqual(host.verify_reboot_return(state, live), {"bootId": "b"})
+            D.atomic(plan, {"leg": "forward", "step": "cas", "before": live,
+                            "controller": {"migration": forward}})
+            state["selected"]["plan"] = D.reference(plan)
+            with self.assertRaisesRegex(D.Held, "REBOOT_RETURN_CAS_APPROVAL_CHANGED"):
+                host.verify_reboot_return(state, live)
 
     def test_wrong_digest_and_plan_drift_cannot_enter_controller(self):
         driver = self.driver()

@@ -454,7 +454,13 @@ class NativeG3(Native):
         return B.digest(B.structure(pair))
 
     def return_bindings(self):
-        return {'claim': str(self.return_work), 'generation': str(self.return_generation)}
+        guard = getattr(self.args, 'return_reboot_guard_sha256', None)
+        return {'claim': str(self.return_work), 'generation': str(self.return_generation),
+                **({'rebootGuardSha256': guard} if guard is not None else {})}
+
+    def verify_return_entry_fence(self, forward, pending):
+        token = B.document(B.private(self.fence))
+        self.verify_fence(pending if pending is not None and T.matches_fence(token, pending) else forward)
 
     def return_available(self):
         B.need(not os.path.lexists(self.return_generation), 'LEASE_KERNEL_APPLY_ALREADY_CLAIMED')
@@ -494,15 +500,63 @@ class NativeG3(Native):
         root = Path(self.args.install_root)
         active = supersede_gate.active_head(root, head, self.args.wrapper)
         cfg, runtime, _ = supersede_gate.installed(root, active, self.args.wrapper)
+        runtime.verify_files(cfg)
         B.need(sorted(cfg['candidates']) == cids, T.DRIFT)
         upgrade.stopped_provider(runtime, cfg, self.args)
         entries = B.document(B.command(self.nft, ['-j', 'list', 'tables']))['nftables']
         names = {r['table']['name'] for r in entries if 'table' in r}
         B.need(not any(name in names for _, name in T.role_bindings(head).values()),
                'LEASE_KERNEL_EPOCH_TABLES_PRESENT')
+        return active
+
+    def verify_reboot_return(self, forward, expected, baseline):
+        """Read the selected post-CAS guard under the D-050 locks."""
+        T.approved(self, forward, forward['planSha256'])
+        self.verify_inputs()
+        source = forward['source']
+        B.need((source['bootId'], source['head']['sha256']) == (baseline['bootId'], baseline['head'])
+               and source['cids'] == sorted(row['cid'] for row in expected['roles'].values())
+               and B.document(B.private(self.work / 'plan.json')) == forward, T.DRIFT)
+        self.verify_fence(forward)
+        target = self.staged(forward)
+        head = self.head()
+        T.after_head(forward, head, target)
+        B.need(head['sha256'] == expected['head'], 'LEASE_KERNEL_R3_HEAD_CHANGED')
+        ptr, receipt = B.sealed_receipt(self.pointer_path)
+        current = self.pointer()
+        B.need(current == self.candidate_pointer(forward)
+               and B.sha(current.encode('ascii')) == expected['pointer']
+               and ptr['receiptFile'] == str(self.generation / 'generation-receipt.json')
+               and receipt['directory'] == str(self.generation)
+               and receipt['generation'] == 3 and receipt['migrationPlanSha256'] == forward['planSha256']
+               and receipt['configurationHash'] == target['ownerSha256'] == expected['owner']
+               and target['owner']['commonLockFile'] == self.owner['commonLockFile']
+               and all(receipt['closure'].get(name) == digest
+                       for name, digest in forward['bindings']['sourceHashes'].items()), T.DRIFT)
+        self.verify_closure(receipt)
+        active = self.verify_installed_stopped(head, source['cids'])
+        B.need(active == source['head'], 'R3_WRAPPER_DRIFT')
+        J.cohort_empty(target['owner'], B)
+        return self.reboot_guard(forward, receipt, target, expected['bootId'], head['sha256'])
+
+    def reboot_guard(self, forward, receipt, target, boot_id, signed_head):
+        state = J.BootState(receipt, B)
+        B.need(state.boot_id == state.journal['bootId'] == boot_id != forward['source']['bootId']
+               and state.journal['state'] == 'BLOCKED'
+               and state.journal['leaseAuthorized'] is False and state.journal['startAuthorized'] is False
+               and state.owner_hash == target['ownerSha256'] and state.head == signed_head
+               and state.footprint == forward['footprint'], 'RETURN_REBOOT_GUARD_CHANGED')
+        pair = state.tables()
+        B.need(pair is not None, 'RETURN_REBOOT_G3_PAIR_MISSING')
+        guard = state.guard(pair)
+        prior = B.document(state.previous())
+        B.need(prior['bootId'] == forward['source']['bootId'] and prior['state'] == 'QUIESCED'
+               and G.classify_journal(prior, prior['bootId']) == G.QUIESCENT
+               and B.private(state.owner['journalFile']) == state.raw, 'RETURN_REBOOT_GUARD_CHANGED')
+        return {'bootId': boot_id, 'journalSha256': B.sha(state.raw), 'guardSha256': B.digest(guard)}
 
     def verify_return_quiescence(self, forward, target, head):
-        self.verify_installed_stopped(head, forward['source']['cids'])
+        active = self.verify_installed_stopped(head, forward['source']['cids'])
         J.cohort_empty(target['owner'], B)
         pair = self.tables(forward['destination'])
         _, selected = B.sealed_receipt(self.pointer_path)
@@ -510,7 +564,22 @@ class NativeG3(Native):
             state = J.BootState(selected, B)
             B.need(G.classify_journal(state.journal, state.boot_id) == G.QUIESCENT
                    and state.journal['bootId'] == state.boot_id
-                   and state.owner_hash == target['ownerSha256'], T.DRIFT)
+                   and state.owner_hash == target['ownerSha256'] and pair is not None, T.DRIFT)
+            guard = getattr(self.args, 'return_reboot_guard_sha256', None)
+            if guard is not None:
+                B.need(active == forward['source']['head'] and self.pointer() == self.candidate_pointer(forward)
+                       and selected['migrationPlanSha256'] == forward['planSha256']
+                       and selected['configurationHash'] == target['ownerSha256'], T.DRIFT)
+                self.verify_closure(selected)
+                if head['sequence'] == forward['source']['head']['sequence'] + 1:
+                    observed = self.reboot_guard(forward, selected, target, state.boot_id, head['sha256'])
+                    B.need(B.digest(observed) == guard, 'RETURN_REBOOT_GUARD_CHANGED')
+                else:
+                    # The inverse CAS must also be able to report a stale g2 seal
+                    # after a second reset, using the now-current g3 guard.
+                    B.need(state.journal['state'] == 'BLOCKED'
+                           and state.head == head['authorization']['supersedes'], 'RETURN_REBOOT_GUARD_CHANGED')
+                    state.guard(pair)
         if pair is not None:
             B.need(G.policy_footprint(pair, target['owner']['nftProfile']) == forward['footprint'], T.DRIFT)
             path = self.work / ('instance-' + J.current_boot_id() + '.json')

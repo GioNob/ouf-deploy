@@ -7,7 +7,9 @@ import time
 from uuid import uuid4
 
 from tools.semantic_lease_kernel_migration import boot_dispatcher as B, g3_journal as J, transition_g3 as T
+from tools.semantic_lease_kernel_migration.cli import arguments as migration_arguments
 from tools.semantic_lease_kernel_migration.native import UNITS
+from tools.semantic_lease_kernel_migration.native_g3 import NativeG3
 from tools.semantic_lease_kernel_migration.site_composer import file_hash
 from tools.semantic_provider_r3 import install_common as I
 
@@ -261,6 +263,8 @@ class Host:
         if leg["kind"] == "reverse":
             args += options(operation="return", return_directory=self.root / ("d050-" + leg["id"]),
                             return_generation_directory=parent / ("g2-" + key + "-" + leg["id"]))
+            if "rebootGuardSha256" in leg:
+                args += options(return_reboot_guard_sha256=leg["rebootGuardSha256"])
         return args
 
     def operate_args(self, state, step, live, work):
@@ -492,6 +496,9 @@ class Host:
 
     def can_leave(self, state, pending, folder, live, recovery):
         route = return_kind(state, live)
+        if route == "cas-reboot":
+            # Driver.plan has already qualified the live return under D-050 locks.
+            return pending["step"] in ("cas", "upgrade")
         if route in ("original", "new-boot") and pending["step"] in ("stage", "issue"):
             self.unsigned(state, live, pending, folder)
             return True
@@ -503,6 +510,36 @@ class Host:
             if live["stopped"] and pending["step"] in ("cas", "upgrade", "finalize"):
                 return pending["step"] != "finalize" or recovery.kind == "ready"
         return False
+
+    def verify_reboot_return(self, state, live):
+        baseline = state["done"]["preflight"]["live"]
+        forward = self.stage_plan(state)
+        issue = state["done"]["issue"]
+        require(live["stopped"] and live["generation"] == live["signedGeneration"] == 3
+                and O.cids(live) == O.cids(baseline)
+                and live["wrapper"] == baseline["wrapper"] and live["sequence"] == baseline["sequence"] + 1
+                and live["selectionPlan"] == forward["planSha256"]
+                and live["fence"] is not None and T.matches_fence(live["fence"], forward),
+                "REBOOT_RETURN_BINDING_CHANGED")
+        cas = state["done"].get("cas")
+        if cas is not None:
+            receipt = read(cas["native"])
+            require(cas["head"] == issue["head"] == live["head"]
+                    and cas["pointer"] == receipt["pointerSha256"] == live["pointer"]
+                    and receipt["status"] == MIGRATED["cas"][0]
+                    and receipt["planSha256"] == forward["planSha256"], "REBOOT_RETURN_CAS_RECEIPT_CHANGED")
+        else:
+            selection = next(self.approved_plans(state, "cas"), None)
+            require(selection is not None, "REBOOT_RETURN_CAS_APPROVAL_REQUIRED")
+            pending = read(selection["plan"])
+            require(pending["controller"]["migration"] == forward
+                    and pending["before"]["bootId"] == baseline["bootId"]
+                    and pending["before"]["head"] == issue["head"]
+                    and pending["before"]["wrapper"] == baseline["wrapper"], "REBOOT_RETURN_CAS_APPROVAL_CHANGED")
+        args = migration_arguments([*self.migration_args(state, baseline["wrapper"]), "--plan"])
+        io = NativeG3(args)
+        with I.module_scope(), io.locks():
+            return io.verify_reboot_return(forward, live, baseline)
 
     def return_context(self, state, live):
         route = return_kind(state, live)
@@ -534,6 +571,7 @@ class Host:
         if route == "new-boot":
             self.unsigned(state, live)
             self.verify_rollover(state, live)
+        guard = self.verify_reboot_return(state, live) if route == "cas-reboot" else None
         require(live["stopped"] or live["running"] and live["generation"] == 3 and live["fence"] is None,
                 "RETURN_COHORT_UNPROVEN")
         identifier = f'return-{live["sequence"]}-{live["head"][:12]}-{live["bootId"]}'
@@ -546,7 +584,9 @@ class Host:
         require(source and read(source["native"])["payloadSha256"] == live["head"],
                 "RETURN_AUTHENTICATED_ISSUE_RECEIPT_REQUIRED")
         return {"status": "R3_REPLANNED" if route == "next-successor" else "R2_SELECTED",
+                **({"guard": guard} if guard is not None else {}),
                 "leg": {"kind": "reverse", "id": identifier, "head": live["head"], "bootId": live["bootId"],
+                        **({"rebootGuardSha256": B.digest(guard)} if guard is not None else {}),
                         "skip": ["stop"] if live["stopped"] else [], "cause": route,
                         "predecessor": prior["id"], "source": source["native"],
                         "denial": evidence["native"] if evidence else None}}
