@@ -57,7 +57,7 @@ GRANT EXECUTE ON FUNCTION {signature} TO maintenance_fixture;""")
             db.update(postgresCid=pg["Id"], socket="/tmp")
             spec = dict(functionName="purge_analysis_run_history", adminRole="fixture", maintenanceRole="maintenance_fixture",
                         maintenanceLogin="worker_fixture", maintenancePassfile="/fixture/passfile")
-            profile["migration"]["retentionAdmin019"] = spec
+            profile["migration"]["retentionAdmin032"] = spec
             doc = {"Config": {"Env": ["MCP_DATABASE_URL=postgresql://app_fixture@" + name + "/postgres"]},
                    "NetworkSettings": pg["NetworkSettings"], "Id": pg["Id"], "Image": profile["ci"]["imageId"]}
             doc["Config"]["Env"].extend(["OUF_ANALYSIS_WORKLOAD=fixture", "OUF_ANALYSIS_STATUS_SECONDS=3600",

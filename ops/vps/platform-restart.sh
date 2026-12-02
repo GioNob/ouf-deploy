@@ -3,7 +3,7 @@
 set -euo pipefail
 umask 077
 # Claude fills the same delivery pin as the install runbook (D-001).
-C=66e49380f98f0d91d7ba23246c3d85837f6e7c37
+C=821c6477d7817a6f3e2b7257f1bd45ab41fdc0a4
 [[ $C =~ ^[0-9a-f]{40}$ && $C != 0000000000000000000000000000000000000000 ]] ||
   { echo 'Pin della consegna mancante' >&2; exit 2; }
 mode=${1:-}

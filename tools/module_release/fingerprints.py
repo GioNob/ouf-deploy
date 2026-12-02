@@ -47,7 +47,7 @@ def secret_sources(policy):
             section = module.get(area, {})
             if isinstance(section, dict):
                 paths.update(Path(b["source"]) for b in section.get("binds", []) if b.get("mode") in ("ro", "dirRo"))
-        roles = module.get("migration", {}).get("retentionAdmin019", {})
+        roles = module.get("migration", {}).get("retentionAdmin032", {})
         paths.update(Path(roles[k]) for k in ("adminPassfile", "maintenancePassfile") if k in roles)
     return paths
 

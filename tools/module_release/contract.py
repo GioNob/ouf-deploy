@@ -188,9 +188,9 @@ def validate(p):
         require(migration["mode"] == ("dedicated" if items else "none")
                 and (not items or matches(SHA, migration.get("targetSchemaSha256"))), "MIGRATION_MODE_MISMATCH")
         if p["module"] == "mcp" and db["version"] + len(items) >= MCP_RETENTION_SCHEMA_VERSION:
-            require("retentionAdmin019" in migration, "RETENTION_PROFILE_REQUIRED")
-    if "retentionAdmin019" in migration:
-        spec = migration["retentionAdmin019"]
+            require("retentionAdmin032" in migration, "RETENTION_PROFILE_REQUIRED")
+    if "retentionAdmin032" in migration:
+        spec = migration["retentionAdmin032"]
         require(p["module"] == "mcp" and ci.get("publisherFormat") == "acquisition-mcp"
                 and db["version"] + len(items) >= MCP_RETENTION_SCHEMA_VERSION
                 and isinstance(spec, dict) and spec.keys() - {"adminUrlEnv", "maintenanceUrlEnv"} == {
