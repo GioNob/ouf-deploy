@@ -83,9 +83,9 @@ def validate(req, policy):
     elif req.get("operation") == "module-install":
         from module_release.install_contract import valid_request
         need(valid_request(req, policy, common), "MODULE_INSTALL_REQUEST_SCOPE")
-    elif req.get("operation") == "semantic-database-migration":
-        need(set(req) == common | {"operation"} and req["phase"] in ("plan", "apply")
-             and "semanticDatabase" in policy, "SEMANTIC_DATABASE_REQUEST_SCOPE")
+    elif req.get("operation") in ("semantic-database-migration", "source-api-quota"):
+        profile, code = DATABASE_REQUESTS[req["operation"]]
+        need(set(req) == common | {"operation"} and req["phase"] in ("plan", "apply") and profile in policy, code)
     elif req.get("operation") == "gateway-release":
         from gateway_policy import valid_request
         need("gateway" in policy and valid_request(req, common), "GATEWAY_REQUEST_SCOPE")
@@ -144,7 +144,7 @@ def authorize(req, policy, get, state):
     if installing:
         workflow = ".github/workflows/module-install.yml"
     if req.get("operation") in (
-        "gateway-release", "semantic-database-migration", "vertical-mock-admin"
+        "gateway-release", "vertical-mock-admin", *DATABASE_REQUESTS
     ):
         workflow = f".github/workflows/{req['operation']}.yml"
     need(str(run["id"]) == req["run"] and run["run_attempt"] == 1
@@ -208,7 +208,7 @@ def consume_module_approval(req, policy, state, index, review, consume):
     phase = req["phase"]
     if (req.get("operation") != "module-release" or phase not in ("apply", "migrate") or
             not reviewed(policy["modules"][req["module"]])):
-        return consume(directory, phase, index)
+        return consume_direct_approval(req, directory, index, consume)
     from store import read, save
     proposal = read(directory / "plan")
     parent = proposal["planSha256"]
@@ -246,7 +246,7 @@ def cutover_request_fields(req, common):
 
 def authorize_protected_ref(req, policy, get, state):
     branch = get("/branches/" + quote(policy["branch"], safe=""))
-    need(branch["protected"] is True and branch["commit"]["sha"] == req["commit"], "PROTECTED_REF_DRIFT")
+    need(protected_ref(req, policy, get, branch), "PROTECTED_REF_DRIFT")
     if req.get("operation") != "vertical-mock-admin":
         return None
     need(get("")["default_branch"] == policy["branch"], "PROTECTED_REF_DRIFT")
@@ -257,3 +257,23 @@ def authorize_protected_ref(req, policy, get, state):
 
     begin_plan(state / req["run"])
     return digest({"mandate": req, "approval": "none"})
+
+
+DATABASE_REQUESTS = {
+    "semantic-database-migration": ("semanticDatabase", "SEMANTIC_DATABASE_REQUEST_SCOPE"),
+    "source-api-quota": ("sourceApiQuota", "SOURCE_API_QUOTA_REQUEST_SCOPE"),
+}
+
+
+def protected_ref(req, policy, get, branch):
+    return (branch["protected"] is True and branch["commit"]["sha"] == req["commit"]
+            and (req.get("operation") != "source-api-quota" or get("")["default_branch"] == policy["branch"]))
+
+
+def consume_direct_approval(req, directory, index, consume):
+    if req.get("operation") == "source-api-quota":
+        from store import read
+        need(index == 1, "EXACT_HUMAN_REVIEW_REQUIRED")
+        plan = directory / "plan"
+        need(plan.is_file() and digest(read(plan)) == req["digest"], "APPROVED_PLAN_DRIFT")
+    return consume(directory, req["phase"], index)
