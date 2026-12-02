@@ -19,6 +19,12 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def load_tests(loader, tests, _pattern):
+    # The existing executor CI discovers test_privileged_executor*.py.
+    tests.addTests(loader.discover(str(ROOT / "tests"), pattern="test_source_api_quota.py"))
+    return tests
+
+
 class Bootstrap(unittest.TestCase):
     def setUp(self):
         stack = self.enterContext(ExitStack())
@@ -47,6 +53,8 @@ class Bootstrap(unittest.TestCase):
             runId=3, runAttempt=1, artifactId=4, pullRequest=2, zipSha256="a"*64, imageId="sha256:"+"b"*64)
         c.update(container="pg", role="reader", database="semantic", socket="/run/postgresql")
         cfg["semanticDatabase"].update(postgresCid="d"*64, socket=c["socket"])
+        cfg["sourceApiQuota"].update(postgresCid="d"*64, socket=c["socket"], database="test_database",
+                                     adminUser="test_admin", ownerRole="test_owner", adapterRole="test_adapter")
         module = cfg["modules"]["onboarding"]
         cfg["gateway"].update(host="127.0.0.1", port=9180, adminPath="/apisix/admin", keyFile=str(tmp/"key"),
                               dockerSocket=cfg["socket"], container="fixture")
@@ -131,6 +139,8 @@ class Bootstrap(unittest.TestCase):
                          {env["OUF_MOCK_DATA_DIR"]: "rw", env["OUF_MOCK_DOMAIN_FILE"]: "ro",
                           env["OUF_MOCK_READ_TOKEN_FILE"]: "ro", env["OUF_MOCK_ADMIN_TOKEN_FILE"]: "ro"})
         lib = inst.ROOT / "lib"
+        script = "source-api-rate-quota.sql"
+        self.assertEqual(files[lib / script], ((ROOT / "tools/privileged_executor" / script).read_bytes(), 0o600))
         for file, (data, _) in files.items():
             if file.is_relative_to(lib):
                 file.parent.mkdir(exist_ok=True, parents=True)
@@ -138,8 +148,19 @@ class Bootstrap(unittest.TestCase):
         probe = ("import sys;sys.path.insert(0,sys.argv[1]);"
                  "from successor_image import admit;from module_release.mcp_artifact import verify;"
                  "from pipeline import Cutover;from module_operation import ModuleRelease;"
-                 "from module_release.operation import migrate;from gateway_operation import GatewayRelease")
+                 "from module_release.operation import migrate;from gateway_operation import GatewayRelease;"
+                 "from source_api_quota import execute")
         subprocess.run([sys.executable, "-I", "-B", "-c", probe, str(lib)], check=True)
+
+    def test_quota_profile_is_optional_and_closed(self):
+        cfg = json.loads(self.path.read_bytes())
+        valid = cfg.pop("sourceApiQuota")
+        self.path.write_text(json.dumps(cfg))
+        self.assertNotIn("sourceApiQuota", json.loads(self.inst.inspect(self.path)[self.inst.ROOT / "profile.json"][0]))
+        cfg["sourceApiQuota"] = {**valid, "sql": "unexpected"}
+        self.path.write_text(json.dumps(cfg))
+        with self.assertRaisesRegex(ValueError, "SOURCE_API_QUOTA_PROFILE_REQUIRED"):
+            self.inst.inspect(self.path)
 
     def test_optional_sections_are_independent(self):
         original = self.path.read_bytes()

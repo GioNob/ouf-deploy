@@ -190,6 +190,8 @@ gh workflow run gateway-source-api-module-release.yml --repo GioNob/ouf-deploy -
   -f return_plan="$SOURCE_API_RELEASE_PLAN"
 ```
 
+Per predisporre la quota condivisa prima dell'apply, seguire [l'operazione governata `source-api-quota`](OUF_SOURCE_API_QUOTA.md).
+
 ### JSON privato dell'adattatore
 
 Montare questo JSON come file RO fissato per SHA-256 e usare la stessa destinazione assoluta in `OUF_SOURCE_API_CONFIGURATION`. La sezione illustrativa `admission` del profilo di esempio va trasferita in questo JSON privato. Sostituire i segnaposto con i valori approvati e usare interi JSON per i parametri numerici. Usare percorsi assoluti interni al container. `activePublicationsFile` è un file dentro la directory condivisa, così il mount vede le sostituzioni atomiche. Per la modalità conversazione, predisporre anche il JSON della configurazione conversazione come file RO fissato e impostare `OUF_SOURCE_API_CONVERSATION_CONFIGURATION` alla sua destinazione assoluta.

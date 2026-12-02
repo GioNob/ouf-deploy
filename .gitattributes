@@ -1,3 +1,4 @@
 ops/vps/r3-g3-delivery.sh text eol=lf
 ops/vps/r3-g3-delivery.py text eol=lf
 ops/vps/r3-g3-delivery.sources text eol=lf
+tools/privileged_executor/source-api-rate-quota.sql text eol=lf

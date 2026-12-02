@@ -20,7 +20,7 @@ RULE = Path("/etc/sudoers.d/ouf-a2")
 REPO = Path(__file__).resolve().parents[1]
 LIB = ("mandate", "store", "queue_inventory", "runbooks", "semantic", "ingress", "pipeline", "module_operation", "successor_image")
 LIB += ("gateway_policy", "gateway_bundle", "gateway_admin", "gateway_operation", "semantic_database", "module_receipt")
-LIB += ("semantic_dns_policy",)
+LIB += ("semantic_dns_policy", "source_api_quota")
 MODELS = ("transition_journal", "gated_creation_plan", "gated_process_observation")
 
 
@@ -49,7 +49,7 @@ def inspect(profile):
                 "environment", "installRoot", "leaseJournal", "socket", "roleCids", "roleTables", "originalProfile",
                 "retainedName", "failedName", "readinessPort", "runbooks", "probe", "queue", "modules"}
     optional = {"successorImage", "nextSuccessorImage", "gateway", "runnerName", "semanticDatabase",
-                "semanticBackendAliases", "fingerprintKeyFile"}
+                "semanticBackendAliases", "fingerprintKeyFile", "sourceApiQuota"}
     check(required <= set(cfg) <= required | optional and all(type(cfg[k]) is int and cfg[k] > 0 for k in ("repositoryId","environmentId"))
           and type(cfg["readinessPort"]) is int and 0 < cfg["readinessPort"] < 65536, "INSTALL_PROFILE_FIELDS")
     check(re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", cfg["repository"]) and cfg["branch"]
@@ -120,8 +120,8 @@ def inspect(profile):
     for module, directory in [(n, "privileged_executor") for n in LIB] + [
             (n, "semantic_application_cutover") for n in MODELS] + [("semantic_identity_v25", "semantic_provider_r3")]:
         files[ROOT / "lib" / (module + ".py")] = (blob(f"tools/{directory}/{module}.py"), 0o600)
-    sql = "discovery-queue.sql"
-    files[ROOT / "lib" / sql] = (blob("tools/privileged_executor/" + sql), 0o600)
+    for sql in ("discovery-queue.sql", "source-api-rate-quota.sql"):
+        files[ROOT / "lib" / sql] = (blob("tools/privileged_executor/" + sql), 0o600)
     package = ROOT / "lib/module_release"
     for module in ("__init__", "contract", "docker", "flyway", "frame", "mcp_artifact", "operation",
                    "postgres", "provenance", "recovery", "retention", "return_operation", "transport",
@@ -130,8 +130,8 @@ def inspect(profile):
     # Use the same validated commit bytes that the installed executor will import.
     contract = types.ModuleType("release_contract")
     exec(compile(files[package / "contract.py"][0], "contract.py", "exec"), contract.__dict__)
-    if "semanticDatabase" in cfg:
-        check(contract.valid_semantic_database(cfg["semanticDatabase"]), "SEMANTIC_DATABASE_PROFILE_REQUIRED")
+    check("semanticDatabase" not in cfg or contract.valid_semantic_database(cfg["semanticDatabase"]), "SEMANTIC_DATABASE_PROFILE_REQUIRED")
+    check("sourceApiQuota" not in cfg or contract.valid_source_api_quota(cfg["sourceApiQuota"]), "SOURCE_API_QUOTA_PROFILE_REQUIRED")
     for spec in (cfg[k] for k in ("successorImage", "nextSuccessorImage") if k in cfg):
         check(set(spec) == {"ci", "inbox", "migrationsField", "predecessorMigrations"}
               and set(spec["ci"]) == set(contract.CI_COORDINATES)

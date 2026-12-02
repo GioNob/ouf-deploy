@@ -21,7 +21,7 @@ from store import read, trusted
 from pipeline import Cutover
 from module_operation import ModuleInstall, ModuleRelease
 from gateway_operation import GatewayRelease
-
+from source_api_quota import execute as quota
 
 def dispatch(req, cfg, state, get, source_get=None, *, token=None):
     review = authorize(req, cfg, get, state)
@@ -33,7 +33,7 @@ def dispatch(req, cfg, state, get, source_get=None, *, token=None):
         return ModuleRelease(cfg, state, req).execute(review)
     if req.get("operation") == "gateway-release":
         return GatewayRelease(cfg, state, req).execute(review, token)
-    return Cutover(cfg, state, req, source_get).execute(review)
+    return quota(cfg, state, req, review) if req.get("operation") == "source-api-quota" else Cutover(cfg, state, req, source_get).execute(review)
 
 
 def main():
