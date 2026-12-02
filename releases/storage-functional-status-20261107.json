@@ -16,6 +16,11 @@
     },
     "localQualification": "PASS_PORTABLE",
     "nativeQualification": "PENDING_HOSTED_VM",
+    "review63oB": {
+      "checkout": "Full index and tracked content verification at the pin; assume-unchanged and skip-worktree rejected",
+      "repoPath": "Symlink checks on each component before resolving --repo",
+      "block02": "Documented JSON manifest reader verifies the approved pin and delivered file digests"
+    },
     "vmCase": "g3/nft-before-pointer-cas",
     "runtimeApply": false
   },

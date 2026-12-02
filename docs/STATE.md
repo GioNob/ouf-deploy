@@ -4,6 +4,8 @@
 
 Il wrapper prepara dai blob LF del pin un albero root:root con manifesto e binding per il fascicolo. Le prove locali coprono i rifiuti, il sigillo dello strumento e la chiusura isolata delle CLI. Il caso VM del CAS include ora la consegna nativa e il controllo della ripetizione. Restano la prova del guest e la consegna operativa. [Contratto](OUF_SEMANTIC_LEASE_KERNEL_G3.md#consegna-del-sorgente-al-pin--63o)
 
+La revisione 63o-b verifica l'intero indice e i contenuti tracciati al pin, rifiuta i flag di esclusione Git e controlla ogni componente di `--repo` prima di risolverlo. Il frammento del blocco 02 nel contratto legge il manifesto JSON e verifica i digest della consegna. [Prove](../tests/test_r3_g3_delivery.py)
+
 ## Sprint 03/63n · scenari g3 nel banco VM
 
 Lo stop governato e il reboot da ACTIVE verificano la chiusura prodotta dal supervisore R3 e l’archiviazione del runner g3. Il caso di revoca passa dal gate di invio all’Engine con journal riconciliato e attende `OPERATION_NOT_OPERATE` con zero POST. Nel taglio fra nft e CAS, la persistenza dei file della migrazione dipende dalle sincronizzazioni del writer 63l. L’harness locale passa. La qualifica VM di questa revisione è pendente. [Guida del banco](OUF_G3_VM_QUALIFICATION.md#scenari-del-kernel-g3) · [Report 63n-d](../report-63n-d.md)

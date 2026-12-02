@@ -57,8 +57,35 @@ def check_checkout(repo, pin):
     require(Path(top).resolve() == repo, "R3_G3_DELIVERY_CHECKOUT_ROOT")
     require(git(repo, "rev-parse", "--verify", "HEAD").strip() == pin.encode("ascii"),
             "R3_G3_DELIVERY_PIN")
+    entries = git(repo, "ls-files", "-v", "--stage", "-z").split(b"\0")[:-1]
+    require(all(entry.startswith(b"H ") for entry in entries), "R3_G3_DELIVERY_DIRTY")
+    require(not git(repo, "diff-index", "--cached", "--raw", "-z", "--ignore-submodules=none", pin, "--"),
+            "R3_G3_DELIVERY_DIRTY")
     require(not git(repo, "status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=none"),
             "R3_G3_DELIVERY_DIRTY")
+    return entries
+
+
+def check_worktree(repo, entries):
+    # Git status can trust cached metadata or normalize the worktree through filters.
+    for entry in entries:
+        fields, name = entry.split(b"\t", 1)
+        _, mode, oid, _ = fields.split()
+        path = repo / os.fsdecode(name)
+        require(path.parent.resolve(strict=True) == path.parent, "R3_G3_DELIVERY_DIRTY")
+        info = path.lstat()
+        if mode == b"120000":
+            require(stat.S_ISLNK(info.st_mode), "R3_G3_DELIVERY_DIRTY")
+            target = os.fsencode(os.readlink(path))
+            digest = hashlib.sha1(f"blob {len(target)}\0".encode("ascii") + target)
+        else:
+            require(mode in (b"100644", b"100755") and stat.S_ISREG(info.st_mode), "R3_G3_DELIVERY_DIRTY")
+            if os.name == "posix":
+                require(bool(info.st_mode & stat.S_IXUSR) == (mode == b"100755"), "R3_G3_DELIVERY_DIRTY")
+            digest = hashlib.sha1(f"blob {info.st_size}\0".encode("ascii"))
+            with path.open("rb") as file:
+                hashlib.file_digest(file, lambda: digest)
+        require(digest.hexdigest().encode("ascii") == oid, "R3_G3_DELIVERY_DIRTY")
 
 
 def commit_sources(repo, pin, paths):
@@ -86,7 +113,7 @@ def commit_sources(repo, pin, paths):
 
 
 def pinned_sources(repo, pin, paths):
-    check_checkout(repo, pin)
+    entries = check_checkout(repo, pin)
     sources = commit_sources(repo, pin, paths)
     for name, raw in sources.items():
         checkout = repo / name
@@ -95,6 +122,7 @@ def pinned_sources(repo, pin, paths):
         local = checkout.read_bytes()
         require(lf(local), "R3_G3_DELIVERY_NON_LF_CHECKOUT")
         require(local == raw, "R3_G3_DELIVERY_SOURCE_DRIFT")
+    check_worktree(repo, entries)
     check_checkout(repo, pin)
     return sources
 
@@ -111,6 +139,13 @@ def manifest(pin, sources):
     return canonical({"schema": SCHEMA, "commit": pin, "files": [
         {"path": name, "sha256": sha256(raw)} for name, raw in sorted(sources.items())
     ]})
+
+
+def checkout_root(path):
+    path = Path.cwd() / path
+    for component in (*reversed(path.parents), path):
+        require(stat.S_ISDIR(component.lstat().st_mode), "R3_G3_DELIVERY_CHECKOUT_ROOT")
+    return path.resolve(strict=True)
 
 
 def protected_directory(path):
@@ -200,7 +235,7 @@ def main(argv=None):
         require(os.name == "posix" and os.geteuid() == 0, "R3_G3_DELIVERY_ROOT_REQUIRED")
         os.umask(0o077)
         protected_directory(args.destination)
-        repo = args.repo.resolve(strict=True)
+        repo = checkout_root(args.repo)
         require(repo not in (args.destination, *args.destination.parents),
                 "R3_G3_DELIVERY_DESTINATION_INSIDE_CHECKOUT")
         files = pinned_sources(repo, args.commit, source_paths())

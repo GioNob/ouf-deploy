@@ -1,12 +1,16 @@
 """The VPS source delivery uses the approved commit and has an isolated closure."""
 import hashlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
+import shutil
+import stat
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -18,6 +22,9 @@ D = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(D)
 SOURCE = "scripts/example.py"
 BODY = b"print('hello')\n"
+OUTSIDE = "notes.txt"
+OUTSIDE_BODY = b"reference\n"
+BASH = shutil.which("bash")
 ENTRIES = (
     "issue-semantic-provider-operation-authorization",
     "upgrade-semantic-provider-r3", "operate-semantic-provider-r3", "probe-semantic-provider-c",
@@ -39,8 +46,10 @@ class FixtureGit(unittest.TestCase):
     def fixture(self, raw=BODY, mode="100644"):
         self.git("fast-import", "--quiet", data=(
             b"blob\nmark :1\ndata %d\n" % len(raw) + raw + b"\n"
+            b"blob\nmark :2\ndata %d\n" % len(OUTSIDE_BODY) + OUTSIDE_BODY + b"\n"
             b"commit refs/heads/delivery-fixture\ncommitter Fixture <fixture@example.invalid> 1 +0000\n"
-            b"data 7\nfixture\nM " + mode.encode("ascii") + b" :1 " + SOURCE.encode("ascii") + b"\ndone\n"))
+            b"data 7\nfixture\nM " + mode.encode("ascii") + b" :1 " + SOURCE.encode("ascii") + b"\n"
+            b"M 100644 :2 " + OUTSIDE.encode("ascii") + b"\ndone\n"))
         self.git("checkout", "--quiet", "delivery-fixture")
         return self.git("rev-parse", "HEAD").decode("ascii").strip()
 
@@ -53,19 +62,97 @@ class FixtureGit(unittest.TestCase):
 
     def test_tracked_and_untracked_changes_are_rejected(self):
         pin = self.fixture()
-        path = self.repo / SOURCE
-        path.write_bytes(BODY + b"# modified\n")
+        path = self.repo / OUTSIDE
+        path.write_bytes(OUTSIDE_BODY + b"modified\n")
         with self.assertRaisesRegex(ValueError, "R3_G3_DELIVERY_DIRTY"):
             D.pinned_sources(self.repo, pin, [SOURCE])
-        path.write_bytes(BODY)
+        path.write_bytes(OUTSIDE_BODY)
         (self.repo / "untracked.txt").touch()
         with self.assertRaisesRegex(ValueError, "R3_G3_DELIVERY_DIRTY"):
             D.pinned_sources(self.repo, pin, [SOURCE])
         (self.repo / "untracked.txt").unlink()
         new_object = self.git("hash-object", "-w", "--stdin", data=b"# staged\n").decode("ascii").strip()
-        self.git("update-index", "--cacheinfo", f"100644,{new_object},{SOURCE}")
+        self.git("update-index", "--cacheinfo", f"100644,{new_object},{OUTSIDE}")
         with self.assertRaisesRegex(ValueError, "R3_G3_DELIVERY_DIRTY"):
             D.pinned_sources(self.repo, pin, [SOURCE])
+
+    def test_hidden_index_flags_outside_manifest_are_rejected_even_without_edits(self):
+        pin = self.fixture()
+        path = self.repo / OUTSIDE
+        for flag, tag in (("assume-unchanged", b"h"), ("skip-worktree", b"S")):
+            self.git("update-index", f"--{flag}", OUTSIDE)
+            for content in (OUTSIDE_BODY, b"concealed\n"):
+                with self.subTest(flag=flag, content=content):
+                    path.write_bytes(content)
+                    indexed = tag + b" " + OUTSIDE.encode("ascii") + b"\n"
+                    self.assertEqual(self.git("ls-files", "-v", "--", OUTSIDE), indexed)
+                    self.assertFalse(self.git("status", "--porcelain"))
+                    with self.assertRaisesRegex(ValueError, "R3_G3_DELIVERY_DIRTY"):
+                        D.pinned_sources(self.repo, pin, [SOURCE])
+                    self.assertEqual(self.git("ls-files", "-v", "--", OUTSIDE), indexed)
+            path.write_bytes(OUTSIDE_BODY)
+            self.git("update-index", f"--no-{flag}", OUTSIDE)
+        self.assertEqual(D.pinned_sources(self.repo, pin, [SOURCE]), {SOURCE: BODY})
+
+    def test_status_clean_worktree_bytes_outside_manifest_are_checked(self):
+        self.git("config", "core.autocrlf", "true")
+        (self.repo / ".git/info/attributes").write_bytes(b"scripts/example.py text eol=lf\n")
+        pin = self.fixture()
+        self.assertIn(b"\r\n", (self.repo / OUTSIDE).read_bytes())
+        self.assertFalse(self.git("status", "--porcelain"))
+        with self.assertRaisesRegex(ValueError, "R3_G3_DELIVERY_DIRTY"):
+            D.pinned_sources(self.repo, pin, [SOURCE])
+
+    @unittest.skipUnless(os.name == "posix", "Git executable bit requires POSIX modes")
+    def test_status_clean_worktree_mode_outside_manifest_is_checked(self):
+        pin = self.fixture()
+        path = self.repo / OUTSIDE
+        self.git("config", "core.filemode", "false")
+        path.chmod(0o755)
+        self.assertFalse(self.git("status", "--porcelain"))
+        with self.assertRaisesRegex(ValueError, "R3_G3_DELIVERY_DIRTY"):
+            D.pinned_sources(self.repo, pin, [SOURCE])
+
+    def test_repo_path_rejects_symlink_root_and_ancestors(self):
+        links = Path(self.enterContext(TemporaryDirectory())).resolve()
+        root_link = links / "root"
+        parent_link = links / "parent"
+        try:
+            root_link.symlink_to(self.repo, target_is_directory=True)
+            parent_link.symlink_to(self.repo.parent, target_is_directory=True)
+        except OSError as exc:
+            if os.name == "nt" and exc.winerror == 1314:
+                self.skipTest("Windows process cannot create symbolic links")
+            raise
+        self.assertEqual(D.checkout_root(self.repo), self.repo)
+        nested_link = parent_link / self.repo.name
+        for path in (root_link, nested_link, nested_link / ".." / self.repo.name):
+            with self.subTest(path=path):
+                self.assertEqual(path.resolve(strict=True), self.repo)
+                with self.assertRaisesRegex(ValueError, "R3_G3_DELIVERY_CHECKOUT_ROOT"):
+                    D.checkout_root(path)
+
+    def test_cli_rejects_repo_symlink_components_before_resolving(self):
+        nested = self.repo / "checkout"
+        nested.mkdir()
+        lstat = Path.lstat
+        root_os = SimpleNamespace(name="posix", geteuid=lambda: 0, umask=lambda mode: None)
+        for component in (self.repo, nested):
+            def mark_link(path):
+                return SimpleNamespace(st_mode=stat.S_IFLNK) if path == component else lstat(path)
+
+            with (
+                self.subTest(component=component),
+                patch.object(Path, "lstat", mark_link),
+                patch.object(Path, "resolve", side_effect=AssertionError("premature resolution")),
+                patch.object(D, "os", root_os),
+                patch.object(D, "protected_directory"),
+                patch("sys.stderr", new_callable=io.StringIO) as stderr,
+                self.assertRaises(SystemExit) as failure,
+            ):
+                D.main(["--repo", str(nested), "--commit", "f" * 40, "--destination", str(self.repo)])
+            self.assertEqual(failure.exception.code, 1)
+            self.assertEqual(stderr.getvalue(), "R3_G3_DELIVERY_CHECKOUT_ROOT\n")
 
     def test_clean_crlf_checkout_is_still_rejected(self):
         self.git("config", "core.autocrlf", "true")
@@ -99,6 +186,52 @@ class DeliveryContract(unittest.TestCase):
             {"path": "scripts/a.py", "sha256": hashlib.sha256(BODY).hexdigest()},
             {"path": "tools/z.py", "sha256": hashlib.sha256(b"").hexdigest()},
         ]})
+
+    @unittest.skipUnless(BASH, "Documented block requires Bash")
+    def test_documented_block_02_reads_json_and_rejects_drift(self):
+        contract = (ROOT / "docs/OUF_SEMANTIC_LEASE_KERNEL_G3.md").read_text(encoding="utf-8")
+        section = contract.split("### Blocco 02 · Verifica della consegna", 1)[1]
+        snippet = section.split("```bash\n", 1)[1].split("\n```", 1)[0]
+        status = json.loads((ROOT / "releases/storage-functional-status-20261107.json").read_bytes())
+        pin = status["leaseKernelTask63o"]["sourcePin"]
+        scratch = Path(self.enterContext(TemporaryDirectory())).resolve()
+        tree = scratch / pin
+        source = tree / SOURCE
+        source.parent.mkdir(parents=True)
+        source.write_bytes(BODY)
+        manifest = tree / D.MANIFEST
+        raw = D.manifest(pin, {SOURCE: BODY})
+        manifest.write_bytes(raw)
+        binding_fixture = r"""
+b() {
+  [[ "$1" == "$M" && "$2" == .deliveryManifest ]] || return 1
+  local digest
+  digest=$(sha256sum < "$D/delivery-manifest.json") || return 1
+  [[ "${digest%% *}" == "$APPROVED_SHA256" ]] || return 1
+  printf '%s\n' "$D/delivery-manifest.json"
+}
+"""
+        env = {**os.environ, "D": tree.as_posix(), "M": "site.json", "PY": Path(sys.executable).as_posix()}
+
+        def verify(approved):
+            return subprocess.run([BASH, "--noprofile", "--norc", "-s"],
+                                  input=(binding_fixture + snippet + "\n").encode("utf-8"),
+                                  env={**env, "APPROVED_SHA256": D.sha256(approved)},
+                                  capture_output=True, timeout=15)
+
+        result = verify(raw)
+        self.assertEqual(result.returncode, 0, (result.stderr + result.stdout).decode(errors="replace"))
+        source.write_bytes(b"drift\n")
+        result = verify(raw)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"Digest di consegna inatteso", result.stderr)
+        source.write_bytes(BODY)
+        wrong_commit = D.manifest("f" * 40, {SOURCE: BODY})
+        manifest.write_bytes(wrong_commit)
+        self.assertNotEqual(verify(raw).returncode, 0)
+        result = verify(wrong_commit)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"schema o pin inatteso", result.stderr)
 
     def test_reviewed_delivery_tools_match_the_seal(self):
         sealed = json.loads((ROOT / "tests/fixtures/r3-g3-delivery-tool-sha256.json").read_bytes())

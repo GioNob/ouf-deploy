@@ -800,3 +800,7 @@ Il 63n-d (`cde9a384`) propaga `OPERATION_NOT_OPERATE` dal gate Engine. Il suo bl
 ## 2 dicembre 2026 ? sprint-03/63o ? consegna del sorgente g3 al pin
 
 Il wrapper pubblica i blob LF in una directory root:root per commit e restituisce il binding del manifesto JSON. Al pin `adcd9d31` il calcolo locale copre 142 file. Passano otto test portabili di consegna e diciotto dell'harness. Il test di pubblicazione root e il nuovo passaggio nel caso VM del CAS richiedono Linux. Il blocco 02 ricava la lista per `sha256sum` dal manifesto dopo aver verificato il binding. [Contratto](OUF_SEMANTIC_LEASE_KERNEL_G3.md#consegna-del-sorgente-al-pin--63o)
+
+## 2 dicembre 2026 · sprint-03/63o-b · correzioni della review
+
+Il wrapper verifica l'indice e i contenuti di tutti i file tracciati al pin, rifiuta `assume-unchanged` e `skip-worktree` e controlla i componenti di `--repo` prima di risolvere il percorso. Il blocco 02 nel contratto verifica i file con il lettore JSON dopo il controllo del binding. [Contratto](OUF_SEMANTIC_LEASE_KERNEL_G3.md#blocco-02--verifica-della-consegna) · [Prove](../tests/test_r3_g3_delivery.py)
