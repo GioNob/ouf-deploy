@@ -91,7 +91,7 @@ def observe(p, rt, previous_release=None):
                     migrations=migration["migrations"], migrationsSha256=digest(migration["migrations"]))
         if migration["migrations"]:
             body["targetSchemaSha256"] = migration["targetSchemaSha256"]
-        if "retentionAdmin019" in migration:
+        if "retentionAdmin032" in migration:
             from . import retention
             reference, _ = retention.catalog(rt, old)
             body[retention.ADMIN] = retention.binding(p, reference)

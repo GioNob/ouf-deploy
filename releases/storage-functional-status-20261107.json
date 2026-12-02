@@ -132,6 +132,12 @@
   "d091T2DeployIntegration": {
     "mcpPredecessorVersion": 29,
     "mcpMigrationVersions": [30, 31, 32, 33, 34],
+    "mcpRetentionAdmin": {
+      "phase": "mcp-retention-admin-032",
+      "command": "migrate-analysis-retention-032",
+      "receipt": "retention-admin-032.json",
+      "batchRequires": "VERIFIED"
+    },
     "semanticMigrationVersion": 27,
     "onboardingFirstReservedT2Version": 56,
     "scope": "Deploy working tree and synthetic fixture. Application migrations and candidate artifact pins require verification in their repositories.",
@@ -139,7 +145,7 @@
   },
   "retentionAdminTask55j": {
     "qualification": "Offline release and approval tests cover both overloads, worker configuration, restart and verified command output.",
-    "test": "tests/test_module_release_retention_019.py",
+    "test": "tests/test_module_release_retention_032.py",
     "runtimeApply": false
   },
   "releaseApprovalTask38": {

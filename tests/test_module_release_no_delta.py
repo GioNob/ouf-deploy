@@ -716,47 +716,37 @@ class NoDeltaParity(unittest.TestCase):
         self.read_fault_matrix(("private-none", "private-dedicated", "private-spring-flyway", "executor-private-dedicated"))
 
     def test_DEP_58QM_09_retention_catalog_read_fault(self):
-        from test_module_release_retention_019 import RetentionFixture
-        errors = []
-        for executor in (self.reference_executor, module_operation):
-            with ExitStack() as stack:
-                fixture_case = RetentionFixture()
-                fixture_case.setUp()
-                stack.callback(fixture_case.doCleanups)
-                case = fixture_case.release
-                self.assertNotIn("configDelta", case.p)
-                case.p.pop("fingerprintKeyFile")
-                if executor is self.reference_executor:
-                    stack.enter_context(patch.dict(case.dispatch.__globals__, ModuleRelease=executor.ModuleRelease))
-                    stack.enter_context(patch.object(executor.operation, "Docker", return_value=case.rt))
-                    stack.enter_context(patch.object(executor.retention.postgres, "database_snapshot", fixture_case.catalog_read))
-                    stack.enter_context(patch.object(self.reference_store, "trusted", lambda path, **kw: Path(path)))
-                    stack.enter_context(patch.object(self.reference_store, "sync_dir"))
-                witness = fixture_case.root / "retention-catalog.json"
-                original = Path.read_bytes
-                hits = []
-                def fail_catalog(path):
-                    if path == witness:
-                        hits.append(path)
-                        raise OSError("injected")
-                    return original(path)
-                outcomes = []
-                for phase, run in ((executor.retention.ADMIN, "2"), (executor.retention.BATCH, "3")):
-                    if phase == executor.retention.BATCH:
-                        fixture_case.call(executor.retention.ADMIN, run=run)
-                    with patch.object(Path, "read_bytes", fail_catalog), self.assertRaisesRegex(
-                            executor.Held, r"RELEASE_IO_OR_INPUT_ERROR/OSError@") as held:
-                        fixture_case.call(phase, run=run)
-                    self.assertEqual(hits, [witness])
-                    hits.clear()
-                    self.assertEqual(len(fixture_case.work), 1)
-                    self.assertFalse((fixture_case.root / "retention-batch.json").exists())
-                    outcomes.append(str(held.exception))
-                fixture_case.call(executor.retention.ADMIN, run="4")
-                fixture_case.call(executor.retention.BATCH, run="4")
-                self.assertEqual(len(fixture_case.work), 2)
-                errors.append(outcomes)
-        self.assertEqual(errors[1], [f"{error} claim=release-signal.json" for error in errors[0]])
+        from test_module_release_retention_032 import RetentionFixture
+        retention = module_operation.retention
+        fixture_case = RetentionFixture()
+        self.addCleanup(fixture_case.doCleanups)
+        fixture_case.setUp()
+        case = fixture_case.release
+        self.assertNotIn("configDelta", case.p)
+        case.p.pop("fingerprintKeyFile")
+        witness = fixture_case.root / "retention-catalog.json"
+        original = Path.read_bytes
+        hits = []
+
+        def fail_catalog(path):
+            if path == witness:
+                hits.append(path)
+                raise OSError("injected")
+            return original(path)
+
+        for phase, run in ((retention.ADMIN, "2"), (retention.BATCH, "3")):
+            if phase == retention.BATCH:
+                fixture_case.call(retention.ADMIN, run=run)
+            with patch.object(Path, "read_bytes", fail_catalog), self.assertRaisesRegex(
+                    module_operation.Held, r"RELEASE_IO_OR_INPUT_ERROR/OSError@.* claim=release-signal.json"):
+                fixture_case.call(phase, run=run)
+            self.assertEqual(hits, [witness])
+            hits.clear()
+            self.assertEqual(len(fixture_case.work), 1)
+            self.assertFalse((fixture_case.root / "retention-batch.json").exists())
+        fixture_case.call(retention.ADMIN, run="4")
+        fixture_case.call(retention.BATCH, run="4")
+        self.assertEqual(len(fixture_case.work), 2)
         print("I/O matrix: 2 injected reads (retention-catalog.json, admin and batch)", flush=True)
 
     def read_fault_matrix(self, modes):
@@ -860,6 +850,9 @@ class NoDeltaParity(unittest.TestCase):
                             def visit(kind, name):
                                 # Names containing content digests differ between temporary installations.
                                 name = re.sub(r"[a-f0-9]{64}", "digest", str(name))
+                                # Each release uses its own versioned administrative journal name.
+                                if mode.startswith("executor-") and name == executor.retention.ADMIN + ".start.json":
+                                    name = "mcp-retention-admin.start.json"
                                 events.append((phase, kind, name))
                                 if len(events) == fault:
                                     raise OSError("injected")
@@ -913,7 +906,7 @@ class NoDeltaParity(unittest.TestCase):
                                                 release = executor.ModuleRelease(case.cfg, case.root, case.req)
                                                 release.previous_release()
                                             # The previous READY release can own a completed retention worker.
-                                            for worker in ("mcp-retention-admin-019", "analysis-retention-once"):
+                                            for worker in executor.retention.COMMAND:
                                                 (parent / stamp / (worker + ".start.json")).write_text(json.dumps({"cid": "d" * 64}))
                                             phase = "return"
                                             result = case.call("rollback", stamp, run="2")
@@ -980,7 +973,8 @@ class NoDeltaParity(unittest.TestCase):
                             if spring:
                                 self.assertIn(("os.open", "app.jar"), opens)
                             if mode.startswith("executor-"):
-                                for worker in ("mcp-retention-admin-019", "analysis-retention-once"):
+                                for worker in executor.retention.COMMAND:
+                                    worker = "mcp-retention-admin" if worker == executor.retention.ADMIN else worker
                                     self.assertIn(("return", "read_bytes", worker + ".start.json"), trace)
                             if "signed" in mode:
                                 signing = "migrate" if mode.endswith("dedicated") else "apply"

@@ -27,6 +27,7 @@ class RetentionFixture(unittest.TestCase):
         self.rows = []
         self.work = []
         self.crash = None
+        self.admin_exit = 0
         spec = dict(functionName="purge_analysis_run_history", functionSha256=digest(["function 4", "function 5"]),
                     sqlSha256="a"*64, ownerAclSha256="b"*64, adminRole="admin_fixture",
                     maintenanceRole="maintenance_fixture", maintenanceLogin="worker_fixture",
@@ -36,7 +37,7 @@ class RetentionFixture(unittest.TestCase):
         m["database"]["version"] = 29
         f.db["history"].extend([i, "1"*64, "UTC"] for i in range(15, 30))
         added = [f"ordinary {version:03d}" for version in range(30, 35)]
-        m.update(retentionAdmin019=spec, mode="dedicated", command=[f.p["gate"]["command"][0], "migrate"],
+        m.update(retentionAdmin032=spec, mode="dedicated", command=[f.p["gate"]["command"][0], "migrate"],
                  migrations=[dict(version=version, checksum=f"{version:064x}") for version in range(30, 35)],
                  targetSchemaSha256=digest(sorted(map(digest, f.db["schema"] + added))))
         pg = m["database"]["postgresCid"]
@@ -79,10 +80,12 @@ class RetentionFixture(unittest.TestCase):
             doc = f.rt.docs[cid]
             self.assertEqual(doc["State"]["Status"], "created")
             cmd, = doc["Args"]
-            if cmd == retention.COMMAND[retention.ADMIN]:
+            admin = cmd == retention.COMMAND[retention.ADMIN]
+            exit_code = self.admin_exit if admin else 0
+            if admin and exit_code == 0:
                 self.rows[:] = copy.deepcopy(self.overloads)
                 f.db["schema"].extend(row["schemaItem"] for row in self.rows)
-            doc["State"].update(Status="exited", ExitCode=0, OOMKilled=False, Error="")
+            doc["State"].update(Status="exited", ExitCode=exit_code, OOMKilled=False, Error="")
             if self.crash == cmd:
                 raise KeyboardInterrupt
         f.rt.create, f.rt.start = create_worker, start_worker
@@ -147,7 +150,7 @@ class Retention(RetentionFixture):
             self.call(retention.ADMIN, approved=False)
         self.assertFalse(self.work)
         self.assertEqual(self.call(retention.ADMIN)["retentionReview"], self.expected)
-        self.assertEqual(operation.read(self.root, "retention-admin-019.json"), self.expected)
+        self.assertEqual(operation.read(self.root, "retention-admin-032.json"), self.expected)
         for field, value in (("permitted", False), ("definition", "changed"), ("acl", "different ACL")):
             with self.subTest(field=field), patch.dict(self.rows[0], {field: value}), self.assertRaisesRegex(
                     mandate.Held, "RETENTION_(FUNCTION_OR_ACL|CATALOG)_DRIFT"):
@@ -164,7 +167,7 @@ class Retention(RetentionFixture):
                 self.call(retention.ADMIN, run=str(10 + len(self.release.approvals)))
             self.assertFalse(self.work)
             self.assertFalse((self.root / retention.RECEIPT).exists())
-        spec = self.release.p["migration"]["retentionAdmin019"]
+        spec = self.release.p["migration"]["retentionAdmin032"]
         self.assertCountEqual(retention.verified_routines(spec, [five, four]),
                               [digest(row["schemaItem"]) for row in self.overloads])
 
@@ -173,7 +176,7 @@ class Retention(RetentionFixture):
         self.call(retention.ADMIN)
         self.assertEqual(self.call(retention.BATCH)["status"], "SUCCEEDED")
         admin, batch = self.work
-        self.assertEqual([admin["Cmd"], batch["Cmd"]], [["migrate-analysis-retention-019"], ["analysis-retention-once"]])
+        self.assertEqual([admin["Cmd"], batch["Cmd"]], [["migrate-analysis-retention-032"], ["analysis-retention-once"]])
         variable, _, value = batch["Env"][0].partition("=")
         self.assertEqual(variable, "FIXTURE_WORKER_DATABASE_URL")
         url = urlsplit(value)
@@ -198,7 +201,7 @@ class Retention(RetentionFixture):
             self.call(retention.BATCH, run="2")
         self.assertFalse(self.work)
         self.call(retention.ADMIN)
-        (self.root / "retention-admin-019.json").unlink()
+        (self.root / "retention-admin-032.json").unlink()
         with self.assertRaisesRegex(mandate.Held, "RETENTION_RECEIPT_DRIFT"):
             self.call(retention.BATCH)
         self.assertEqual(len(self.work), 1)
@@ -207,20 +210,37 @@ class Retention(RetentionFixture):
         ready = operation.read(self.root, "receipt.json")
         retention.run(self.release.p, self.release.rt, self.source, retention.BATCH, ready)
 
+    def test_unverified_admin_blocks_batch(self):
+        self.admin_exit = 1
+        self.logs.return_value.stdout = json.dumps({
+            "status": "UNVERIFIED", "sqlSha256": self.expected["sqlSha256"],
+            "ownerAclSha256": None, "counts": None,
+        }).encode() + b"\n"
+        with self.assertRaisesRegex(mandate.Held, "RETENTION_COMMAND_FAILED"):
+            self.call(retention.ADMIN)
+        claim = operation.read(self.root, retention.ADMIN + ".worker.json")
+        with self.assertRaisesRegex(mandate.Held, "RETENTION_COMMAND_FAILED"):
+            self.call(retention.ADMIN, run="2")
+        self.assertEqual(operation.read(self.root, retention.ADMIN + ".worker.json"), claim)
+        self.assertFalse((self.root / retention.RECEIPT).exists())
+        with self.assertRaisesRegex(Held, "RETENTION_RECEIPT_DRIFT"):
+            self.run_batch()
+        self.assertEqual(len(self.work), 1)
+
     def test_dep_55j_04_drift_or_ambiguous_output(self):
         """DEP-55J-04 — check every receipt field, malformed results and live DB drift."""
         good = self.logs.return_value.stdout
         without_status = json.loads(good)
         del without_status["status"]
-        for run, bad in enumerate((good + good, json.dumps(without_status).encode(), good.replace(b'VERIFIED', b'HELD'),
+        for run, bad in enumerate((good + good, json.dumps(without_status).encode(), good.replace(b'VERIFIED', b'UNVERIFIED'),
                                    good.replace(b'a'*64, b'f'*64)), 10):
             self.logs.return_value.stdout = bad
             with self.assertRaises(mandate.Held):
                 self.call(retention.ADMIN, run=str(run))
-            self.assertFalse((self.root / "retention-admin-019.json").exists())
+            self.assertFalse((self.root / "retention-admin-032.json").exists())
         self.logs.return_value.stdout = good
         self.call(retention.ADMIN, run="5")
-        file = self.root / "retention-admin-019.json"
+        file = self.root / "retention-admin-032.json"
         for field in self.expected:
             with self.subTest(field=field):
                 file.write_text(json.dumps({**self.expected, field: "different"}))
@@ -248,7 +268,7 @@ class Retention(RetentionFixture):
         self.crash = retention.COMMAND[retention.ADMIN]
         with self.assertRaises(KeyboardInterrupt):
             self.call(retention.ADMIN)
-        self.assertFalse((self.root / "retention-admin-019.json").exists())
+        self.assertFalse((self.root / "retention-admin-032.json").exists())
         self.assertEqual(self.call(retention.ADMIN, run="2")["status"], "VERIFIED")
         self.crash = retention.BATCH
         with self.assertRaises(KeyboardInterrupt):
@@ -287,3 +307,11 @@ class Retention(RetentionFixture):
                 for changed in ({"Status": "running"}, {"StartedAt": "2026-11-24T00:00:00Z"}):
                     with patch.dict(state, changed), self.assertRaisesRegex(mandate.Held, "RETENTION_WORKER_IN_FLIGHT"):
                         handler.execute_phase("review")
+
+        start = self.root / (retention.ADMIN + ".start.json")
+        start.rename(start.with_name("mcp-retention-admin-019.start.json"))
+        with patch.dict(state, Status="running"):
+            for phase in ("apply", "migrate", "rollback"):
+                handler = ModuleRelease(f.cfg, f.root, dict(f.req, phase=phase, digest="0"*64))
+                with self.subTest(legacy_phase=phase), self.assertRaisesRegex(mandate.Held, "RETENTION_WORKER_IN_FLIGHT"):
+                    handler.execute_phase("review")
