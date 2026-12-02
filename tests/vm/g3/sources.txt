@@ -1,3 +1,4 @@
+scripts/compose-semantic-lease-kernel-g3.py
 tools/semantic_lease_kernel_migration/boot_dispatcher.py
 tools/semantic_lease_kernel_migration/boot_runner_v2.py
 tools/semantic_lease_kernel_migration/boot_runner_v3.py
@@ -8,6 +9,7 @@ tools/semantic_lease_kernel_migration/g3_reconcile.py
 tools/semantic_lease_kernel_migration/migration.py
 tools/semantic_lease_kernel_migration/native.py
 tools/semantic_lease_kernel_migration/native_g3.py
+tools/semantic_lease_kernel_migration/site_composer.py
 tools/semantic_lease_kernel_migration/transition_g3.py
 tools/semantic_provider_r3/compose.py
 tools/semantic_provider_r3/install_common.py

@@ -6,7 +6,8 @@
     "double-invocation": "clean",
     "nft-before-pointer-cas": "reset",
     "revoked-head": "clean",
-    "same-boot-replacement": "clean"
+    "same-boot-replacement": "clean",
+    "compose-site": "clean"
   },
   "observe": true,
   "pre": ["A3-VM-G3-BASELINE", "A3-VM-G3-PRECONDITION"],

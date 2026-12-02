@@ -1,5 +1,12 @@
 # Stato corrente OUF
 
+## Sprint 03/63q · composizione degli input g3
+
+Il composer raccoglie in lettura i binding installati g2/R3 prima dello
+stop e pubblica `site.json`, `g3-profile.json` e l'impronta da approvare.
+La qualifica del nuovo caso `g3/compose-site` nel guest e la prova sui
+binding effettivi restano pendenti. [Comando e contratto](OUF_SEMANTIC_LEASE_KERNEL_MIGRATION.md#comporre-gli-input-privati-della-finestra)
+
 ## Sprint 03/63n · scenari g3 nel banco VM
 
 Lo stop governato e il reboot da ACTIVE verificano la chiusura prodotta dal supervisore R3 e l’archiviazione del runner g3. Il caso di revoca passa dal gate di invio all’Engine con journal riconciliato e attende `OPERATION_NOT_OPERATE` con zero POST. Nel taglio fra nft e CAS, la persistenza dei file della migrazione dipende dalle sincronizzazioni del writer 63l. L’harness locale passa. La qualifica VM di questa revisione è pendente. [Guida del banco](OUF_G3_VM_QUALIFICATION.md#scenari-del-kernel-g3) · [Report 63n-d](../report-63n-d.md)

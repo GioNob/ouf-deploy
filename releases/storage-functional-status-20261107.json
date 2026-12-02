@@ -5,6 +5,13 @@
   "ownerDirection": "MAKE_SEAWEEDFS_WORK_THEN_REPEATABLE_E2E_INDUSTRIALIZE_LATER",
   "document": "docs/OUF_STORAGE_MINIPET.md",
   "status": "F1_PASS_WIDE_COMPONENTS_READY_DISCOVERY_ACTIVATION_PENDING",
+  "leaseKernelTask63q": {
+    "composer": "scripts/compose-semantic-lease-kernel-g3.py",
+    "outputs": ["site.json", "g3-profile.json"],
+    "vmCase": "g3/compose-site",
+    "nativeQualification": "PENDING_HOSTED_VM",
+    "runtimeApply": false
+  },
   "leaseKernelTask63n": {
     "qualification": "Seven g3 VM cases on hosted runners with the sealed dispatcher, real systemd, Docker and nft, and independent SSH reads before and after the second-boot actions.",
     "guide": "docs/OUF_G3_VM_QUALIFICATION.md",

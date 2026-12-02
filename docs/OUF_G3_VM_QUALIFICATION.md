@@ -42,6 +42,16 @@ Per D-082 registrare nella matrice ID, caso, fase, data UTC, commit, link al run
 
 ## Scenari del kernel g3
 
+`g3/compose-site` verifica il composer 63q prima del normale percorso di
+reboot g3. Usa una testa g2 firmata con una chiave effimera, un guard caricato
+da systemd e due CID Docker vivi su cgroup v2. Confronta le foglie con
+`/proc`, verifica le modalità dei due JSON e l'impronta mostrata
+all'operatore, poi duplica il claim e verifica il diniego senza output.
+I PID restano invariati durante la composizione. Si avvia con
+`bash tests/vm/run-scenario.sh g3/compose-site`.
+I test portabili del composer sono in
+`tests/test_semantic_lease_kernel_g3_site_composer.py`.
+
 I sette casi eseguono il dispatcher sigillato. Il servizio guard e `ExecStartPre` di Docker chiamano lo stesso dispatcher e devono riuscire entrambi. Sei casi partono con g3 già selezionata e conservano la selezione fra i boot. Il caso del CAS parte con g2 e cambia la selezione durante la ripresa nel secondo boot.
 
 Nei sei casi con g3 già selezionata, la fixture pubblica `initialSeal` sul primo boot e fornisce testa e successione per digest, epoche di test e risoluzioni DNS. Il servizio R3 pubblica lo stato persistente. Il tick g3 apre il lease e il coordinatore R3 lo chiude. L’immagine locale dei container nasce da BusyBox statico installato via APT. Docker crea due CID con restart policy `no` e rete `none`. Il runtime OCI dei due CID invoca il gate prima di `runc create`. Il guard osserva i loro cgroup reali. Un terzo container con il runtime ordinario verifica la readiness via HTTP sulla propria loopback.
