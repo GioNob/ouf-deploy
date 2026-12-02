@@ -39,7 +39,7 @@ class SemanticTransport(unittest.TestCase):
         pr = dict(number=49, merged=True, merged_at="2026-11-20T09:45:00Z",
                   head=dict(sha=HEAD, ref="reviewed", repo=repo), base=dict(repo=repo))
         self.api = {f"/actions/runs/{RUN}": self.run, f"/actions/artifacts/{ARTIFACT}": self.item,
-                    "/pulls/49": pr, f"/commits/{HEAD}/pulls": [pr],
+                    "/pulls/49": pr, "/pulls?state=all&head=GioNob:reviewed&per_page=100": [pr],
                     "/git/commits/" + TESTED: self.merge, "/git/commits/" + HEAD: self.source}
         self.make_zip()
         self.enterContext(patch.object(transport, "github", side_effect=self.github))

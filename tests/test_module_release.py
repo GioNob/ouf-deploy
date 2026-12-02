@@ -743,13 +743,13 @@ class TransportProvenanceTest(unittest.TestCase):
                         head_branch=self.ci["sourceBranch"], created_at="2026-12-02T09:30:00Z", pull_requests=[])
         self.run_path = f"repos/{repository}/actions/runs/15"
         self.pr_path = f"repos/{repository}/pulls/42"
-        self.associated_path = f"repos/{repository}/commits/{sha}/pulls"
-        self.associated = [self.pr]
+        self.branch_pulls_path = f"repos/{repository}/pulls?state=all&head=owner:release%2Freviewed&per_page=100"
+        self.branch_pulls = [self.pr]
         self.artifact_path = f"repos/{repository}/actions/artifacts/17"
         artifact = dict(id=17, expired=False, workflow_run=dict(id=15, head_sha=sha),
                         name="source-onboarding-governed-image-15", digest="sha256:" + "b" * 64)
         self.api = Mock(side_effect={self.run_path: self.run, self.pr_path: self.pr,
-                                    self.associated_path: self.associated,
+                                    self.branch_pulls_path: self.branch_pulls,
                                     self.artifact_path: artifact}.__getitem__)
 
     def read_paths(self):
@@ -768,12 +768,9 @@ class TransportProvenanceTest(unittest.TestCase):
         self.assertEqual(self.read_paths(), [self.run_path])
 
     def test_empty_list_accepts_unique_merged_pr_with_reviewed_head(self):
-        head = self.pr["head"]
-        self.associated.extend([dict(number=43, head=dict(head, sha="c" * 40)),
-                                dict(number=44, head=dict(head, repo={"full_name": "fork/module"}))])
         self.run["created_at"] = "2026-12-02T11:00:00+01:00"
         self.assertEqual(select(self.ci, 15, 17, self.api)["zipSha256"], "b" * 64)
-        self.assertEqual(self.read_paths(), [self.run_path, self.pr_path, self.associated_path, self.artifact_path])
+        self.assertEqual(self.read_paths(), [self.run_path, self.pr_path, self.branch_pulls_path, self.artifact_path])
 
     def test_listed_other_pr_disallows_fallback(self):
         self.run["pull_requests"] = [dict(self.pr, number=43)]
@@ -802,16 +799,36 @@ class TransportProvenanceTest(unittest.TestCase):
                     select(self.ci, 15, 17, self.api)
                 self.assertEqual(self.read_paths(), [self.run_path, self.pr_path])
 
-    def test_source_commit_must_have_exactly_the_expected_pr_for_its_head(self):
-        for associated in ([], [dict(self.pr, number=43)],
-                           [self.pr, dict(self.pr, number=43, state="open")],
-                           [self.pr, dict(self.pr, number=43, state="closed")]):
-            self.associated[:] = associated
+    def test_branch_must_have_exactly_the_expected_pr_and_head(self):
+        head = self.pr["head"]
+        for candidates in ([], [dict(self.pr, number=43)],
+                           [dict(self.pr, head=dict(head, sha="c" * 40))],
+                           [dict(self.pr, head=dict(head, repo={"full_name": "fork/module"}))]):
+            self.branch_pulls[:] = candidates
             self.api.reset_mock()
-            with self.subTest(associated=associated):
+            with self.subTest(candidates=candidates):
                 with self.assertRaisesRegex(Held, "^SUCCESSFUL_APPROVED_PR_RUN_REQUIRED$"):
                     select(self.ci, 15, 17, self.api)
-                self.assertEqual(self.read_paths(), [self.run_path, self.pr_path, self.associated_path])
+                self.assertEqual(self.read_paths(), [self.run_path, self.pr_path, self.branch_pulls_path])
+
+    def test_previous_pr_closed_without_merge_on_same_branch_and_sha_is_rejected(self):
+        self.branch_pulls.append(dict(self.pr, number=41, state="closed", merged=False, merged_at=None))
+        commit_pulls_path = f"repos/{self.ci['repository']}/commits/{self.ci['sourceCommit']}/pulls"
+        read = self.api.side_effect
+        self.api.side_effect = lambda path: [self.pr] if path == commit_pulls_path else read(path)
+        with self.assertRaisesRegex(Held, "^SUCCESSFUL_APPROVED_PR_RUN_REQUIRED$"):
+            select(self.ci, 15, 17, self.api)
+        self.assertEqual(self.read_paths(), [self.run_path, self.pr_path, self.branch_pulls_path])
+
+    def test_second_pr_on_same_branch_is_rejected_even_with_different_sha(self):
+        head = dict(self.pr["head"], sha="c" * 40)
+        for state, merged in (("open", False), ("closed", False), ("closed", True)):
+            self.branch_pulls[:] = [self.pr, dict(self.pr, number=43, state=state, merged=merged, head=head)]
+            self.api.reset_mock()
+            with self.subTest(state=state, merged=merged):
+                with self.assertRaisesRegex(Held, "^SUCCESSFUL_APPROVED_PR_RUN_REQUIRED$"):
+                    select(self.ci, 15, 17, self.api)
+                self.assertEqual(self.read_paths(), [self.run_path, self.pr_path, self.branch_pulls_path])
 
     def test_unproven_pr_is_rejected_before_artifact_read(self):
         for obj, change in (

@@ -273,12 +273,13 @@ class JavaRelease(unittest.TestCase):
                 archive = Path(p["inbox"]) / (ci["zipSha256"] + ".zip")
                 inbox = archive.parent / "transport"
                 inbox.mkdir()
+                owner = ci["repository"].split("/", 1)[0]
                 def api(path, output=None):
                     if output:
                         output.write(archive.read_bytes())
                     elif path.endswith(f"/pulls/{ci['pullRequest']}"):
                         return pr
-                    elif path.endswith(f"/commits/{ci['sourceCommit']}/pulls"):
+                    elif path.endswith(f"/pulls?state=all&head={owner}:reviewed&per_page=100"):
                         return [pr]
                     elif "/commits/" in path:
                         return dict(sha=path.rsplit("/",1)[1], tree={"sha":ci["sourceTree"]},

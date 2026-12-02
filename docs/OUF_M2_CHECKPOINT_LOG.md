@@ -804,3 +804,7 @@ Il selettore convalida la PR unita con una lettura vincolata al repository quand
 ## 2 dicembre 2026 · sprint-03/88-b · legame tra run e PR nel fallback
 
 La correzione della review Astra limita il fallback alla lista vuota e richiede il ramo della PR, una run creata entro il merge e l’associazione univoca tra SHA della testa e PR nel repository. La regressione respinge una run della PR 43 per il rilascio della 42, oltre ai casi di ramo diverso, run successiva al merge e seconda PR con la stessa testa. Le prove offline registrano 183 passaggi e 18 prove native saltate. [Test](../tests/test_module_release.py)
+
+## 2 dicembre 2026 · sprint-03/88-c · univocità del ramo nel fallback
+
+Il fallback elenca tutte le PR del ramo e richiede una sola corrispondenza con la PR attesa. Le regressioni respingono il riuso del ramo da una PR precedente chiusa senza merge sullo stesso SHA, una seconda PR anche con SHA diverso e le risposte paginate in entrambi i lettori. Passano 199 test offline e 24 prove native sono saltate. Nella suite dei moduli il timestamp gzip della fixture MCP è stato fissato in memoria dopo due errori intermittenti nel confronto degli archivi. [Test del selettore](../tests/test_module_release.py) · [Test dei lettori](../tests/test_module_release_transport_http.py)

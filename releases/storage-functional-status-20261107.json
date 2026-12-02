@@ -7,14 +7,16 @@
   "status": "F1_PASS_WIDE_COMPONENTS_READY_DISCOVERY_ACTIVATION_PENDING",
   "releaseProvenanceTask88": {
     "status": "LOCAL_TESTS_PASS",
-    "revision": "88-b",
+    "revision": "88-c",
     "selector": "tools/module_release/provenance.py",
     "test": "tests/test_module_release.py",
-    "moduleTestsPassed": 89,
+    "moduleTestsPassed": 93,
     "moduleNativeTestsSkipped": 12,
+    "moduleTestFixture": "MCP gzip timestamp fixed in memory during the passing run",
     "gatewayTestsPassed": 66,
     "gatewayNativeTestsSkipped": 6,
-    "semanticTestsPassed": 28,
+    "semanticTestsPassed": 40,
+    "semanticNativeTestsSkipped": 6,
     "runtimeApply": false
   },
   "leaseKernelTask63n": {

@@ -449,7 +449,7 @@ class Contract(unittest.TestCase):
             responses = {"/actions/runs/11": dict(run, **update), "/actions/artifacts/12": dict(item, **change)}
             if merged is not None:
                 responses["/pulls/7"] = dict(pr, merged=merged)
-                responses[f"/commits/{CI['sourceCommit']}/pulls"] = [responses["/pulls/7"]]
+                responses["/pulls?state=all&head=fixture:reviewed&per_page=100"] = [responses["/pulls/7"]]
             api = Mock(side_effect=responses.__getitem__)
             with patch.object(bundle, "github_reader", return_value=api) as reader, \
                     patch.object(bundle, "download", return_value=raw) as download:

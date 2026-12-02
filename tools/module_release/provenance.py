@@ -1,5 +1,6 @@
 """Verify publisher coordinates using a reader bound to the approved repository."""
 from datetime import datetime
+from urllib.parse import quote
 
 from .contract import SEMANTIC_SCHEMA, SHA, matches, require
 
@@ -18,7 +19,7 @@ def _approved_pr(run, ci, get, *, tested_head):
     if listed:
         return any(pr["number"] == number and _matches_pr_head(pr, ci) for pr in listed)
 
-    # GitHub can return an empty PR list after merge. Bind the run to the unique PR with this head.
+    # GitHub can return an empty PR list after merge. Require a branch used by only one PR.
     repo = ci["repository"]
     source = ci["sourceCommit"]
     pr = get(f"/pulls/{number}")
@@ -38,15 +39,14 @@ def _approved_pr(run, ci, get, *, tested_head):
     if created.tzinfo is None or merged.tzinfo is None or created > merged:
         return False
 
-    associated = get(f"/commits/{source}/pulls")
-    if not isinstance(associated, list):
+    owner = repo.split("/", 1)[0]
+    candidates = get(f"/pulls?state=all&head={owner}:{quote(branch, safe='')}&per_page=100")
+    if not isinstance(candidates, list) or len(candidates) != 1:
         return False
-    matching = []
-    for candidate in associated:
-        head = candidate.get("head") or {}
-        if head.get("sha") == source and (head.get("repo") or {}).get("full_name") == repo:
-            matching.append(candidate.get("number"))
-    return matching == [number]
+    candidate = candidates[0]
+    head = candidate.get("head") or {}
+    return (candidate.get("number") == number and head.get("sha") == source
+            and (head.get("repo") or {}).get("full_name") == repo)
 
 
 def select_artifact(ci, run_id, artifact_id, get, *, artifact_prefix):
