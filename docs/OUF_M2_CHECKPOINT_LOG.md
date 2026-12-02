@@ -796,3 +796,15 @@ Il banco legge la quiescenza del supervisore R3 e l’archivio del runner g3. Il
 Il 63k-merge (`971db8ce`) ha integrato i controlli D-107 e g2/g3 nell’emittente e in `operate.py`. Il 63l-b (`1131b495`) ha introdotto lo staging e la verifica della generazione in `cli.py`, `migration.py`, `authorization.py`, `operate.py` e `upgrade.py`. Il 63l-c (`4457efbb`) ha aggiunto la composizione e la ripresa della transizione nell’emittente, in `cli.py`, `authorization.py`, `supersede_gate.py`, `compose.py`, `ingress_memo_overlay_v27.py`, `operate.py` e `upgrade.py`. Il 63l-d (`65dcaa74`) ha corretto i temporanei di firma, l’inibizione prima del piano e la verifica dell’upgrade nell’emittente, in `cli.py` e in `upgrade.py`. Il triage 63l (`18aef1af`) ha corretto la risoluzione del wrapper in `supersede_gate.py`.
 
 Il 63n-d (`cde9a384`) propaga `OPERATION_NOT_OPERATE` dal gate Engine. Il suo blob LF di `operate.py` ha SHA-256 `4c9df2bc…`, mentre il sigillo rimandava al blob 63l-c (`e9a491ed…`). Aggiornata questa voce del manifest candidato. Il confronto dei 141 percorsi delle due consegne e del manifest ha confermato gli altri digest applicabili e i pin storici. Entrambi i test mirati passano sui blob LF di Git. [Manifest candidato](../tests/fixtures/r3-g3-candidate-source-sha256.json)
+
+## 2 dicembre 2026 · sprint-03/88 · provenienza del trasporto dopo il merge
+
+Il selettore convalida la PR unita con una lettura vincolata al repository quando la run CI omette il numero atteso. Le prove offline coprono l’associazione diretta, il recupero della PR unita, il diniego su pin diversi o provenienza non valida e il vincolo al commit testato per Java e Semantic. La suite dei moduli registra 81 test passati e 12 prove native saltate. [Test](../tests/test_module_release.py)
+
+## 2 dicembre 2026 · sprint-03/88-b · legame tra run e PR nel fallback
+
+La correzione della review Astra limita il fallback alla lista vuota e richiede il ramo della PR, una run creata entro il merge e l’associazione univoca tra SHA della testa e PR nel repository. La regressione respinge una run della PR 43 per il rilascio della 42, oltre ai casi di ramo diverso, run successiva al merge e seconda PR con la stessa testa. Le prove offline registrano 183 passaggi e 18 prove native saltate. [Test](../tests/test_module_release.py)
+
+## 2 dicembre 2026 · sprint-03/88-c · univocità del ramo nel fallback
+
+Il fallback elenca tutte le PR del ramo e richiede una sola corrispondenza con la PR attesa. Le regressioni respingono il riuso del ramo da una PR precedente chiusa senza merge sullo stesso SHA, una seconda PR anche con SHA diverso e le risposte paginate in entrambi i lettori. Passano 199 test offline e 24 prove native sono saltate. Nella suite dei moduli il timestamp gzip della fixture MCP è stato fissato in memoria dopo due errori intermittenti nel confronto degli archivi. [Test del selettore](../tests/test_module_release.py) · [Test dei lettori](../tests/test_module_release_transport_http.py)

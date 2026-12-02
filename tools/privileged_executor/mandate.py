@@ -120,6 +120,8 @@ def github_reader(repo, token):
             response = conn.getresponse()
             data = response.read(2**20 + 1)
             need(response.status == 200 and len(data) <= 2**20, "GITHUB_READ_UNPROVEN")
+            if endpoint.startswith("/pulls?") or (endpoint.startswith("/commits/") and endpoint.endswith("/pulls")):
+                need('rel="next"' not in (response.getheader("Link") or ""), "GITHUB_READ_UNPROVEN")
             return json.loads(data)
         finally:
             conn.close()

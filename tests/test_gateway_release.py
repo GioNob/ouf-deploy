@@ -433,18 +433,27 @@ class Contract(unittest.TestCase):
         repo = {"full_name": CI["repository"]}
         run = dict(id=11, status="completed", conclusion="success", event="pull_request",
                    path=".github/workflows/publisher.yml", head_sha=CI["sourceCommit"], repository=repo,
+                   head_branch="reviewed", created_at="2026-12-02T09:30:00Z",
                    head_repository=repo, pull_requests=[{"number": 7, "head": {"sha": CI["sourceCommit"]}}], run_attempt=1)
         item = dict(id=12, expired=False, workflow_run={"id": 11, "head_sha": CI["sourceCommit"]},
                     name="gateway-release-bundle-11", digest="sha256:" + ci["zipSha256"])
+        pr = dict(number=7, head=dict(sha=CI["sourceCommit"], ref="reviewed", repo=repo),
+                  base=dict(repo=repo), merged_at="2026-12-02T10:00:00Z")
         source = dict(repository=CI["repository"], workflow=CI["workflow"])
         profile = dict(source=source, values={"binding": SECRET})
-        for update, change in (({}, {}), ({"event": "push"}, {}), ({"pull_requests": []}, {}),
-                               ({"head_sha": "f"*40}, {}), ({}, {"expired": True}), ({}, {"id": 99}),
-                               ({}, {"name": "source-onboarding-governed-image-11"})):
-            api = Mock(side_effect=[dict(run, **update), dict(item, **change)])
+        for update, change, merged, accepted in (
+                ({}, {}, None, True), ({"pull_requests": []}, {}, True, True),
+                ({"pull_requests": []}, {}, False, False), ({"event": "push"}, {}, None, False),
+                ({"head_sha": "f"*40}, {}, None, False), ({}, {"expired": True}, None, False),
+                ({}, {"id": 99}, None, False), ({}, {"name": "source-onboarding-governed-image-11"}, None, False)):
+            responses = {"/actions/runs/11": dict(run, **update), "/actions/artifacts/12": dict(item, **change)}
+            if merged is not None:
+                responses["/pulls/7"] = dict(pr, merged=merged)
+                responses["/pulls?state=all&head=fixture:reviewed&per_page=100"] = [responses["/pulls/7"]]
+            api = Mock(side_effect=responses.__getitem__)
             with patch.object(bundle, "github_reader", return_value=api) as reader, \
                     patch.object(bundle, "download", return_value=raw) as download:
-                if update or change:
+                if not accepted:
                     with self.assertRaisesRegex(mandate.Held, "CI_PROVENANCE"):
                         bundle.package(profile, REQ, SECRET)
                     download.assert_not_called()
