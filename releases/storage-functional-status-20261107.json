@@ -19,6 +19,12 @@
     "semanticNativeTestsSkipped": 6,
     "runtimeApply": false
   },
+  "leaseKernelG3WindowDriver": {
+    "status": "LOCAL_CANDIDATE_VM_PENDING",
+    "documentation": "docs/OUF_G3_WINDOW_DRIVER.md",
+    "workflow": ".github/workflows/g3-vm-qualification.yml",
+    "runtimeApply": false
+  },
   "leaseKernelG3Batch": {
     "tasks": ["63o", "63p", "63q", "63r"],
     "g3Scenarios": 9,

@@ -13,6 +13,10 @@ on:
       - 'scripts/observe-semantic-lease-kernel-g3.py'
       - 'tests/test_semantic_lease_kernel_g3_site_composer.py'
       - 'docs/OUF_G3_VM_QUALIFICATION.md'
+      - 'docs/OUF_G3_WINDOW_DRIVER.md'
+      - 'scripts/g3-window.py'
+      - 'tools/semantic_g3_window/**'
+      - 'tests/test_g3_window_driver.py'
       - 'scripts/compose-semantic-lease-kernel-g3.py'
       - 'tools/semantic_lease_kernel_migration/**'
       - 'tools/semantic_provider_c/probe.py'
@@ -60,6 +64,27 @@ jobs:
           - g3/live-observer
           - g3/same-boot-replacement
           - g3/compose-site
+          - g3/window-forward
+          - g3/window-r1
+          - g3/window-r2
+          - g3/window-r2-active
+          - g3/window-r3
+          - g3/window-reboot
+          - g3/window-reboot-signed
+          - g3/window-double
+          - g3/window-expiry
+          - g3/window-inhibited
+          - g3/window-cut-before-issue-claim
+          - g3/window-cut-after-issue-claim
+          - g3/window-cut-before-sign
+          - g3/window-cut-after-sign
+          - g3/window-cut-before-cas
+          - g3/window-cut-after-cas
+          - g3/window-cut-before-issue-receipt
+          - g3/window-cut-after-issue-receipt
+          - g3/window-cut-after-start-receipt
+          - g3/window-cut-before-driver-receipt
+          - g3/window-cut-after-driver-receipt
     env:
       SCENARIO: ${{ matrix.scenario }}
       APT_PACKAGES: qemu-system-x86 qemu-utils cloud-image-utils genisoimage debian-keyring acl
@@ -81,6 +106,7 @@ jobs:
       - name: Verify offline harness, delivery, observer and composer
         run: |
           python3 -I -B -m unittest discover -s tests -p 'test_g3_vm_harness.py'
+          python3 -I -B -m unittest discover -s tests -p 'test_g3_window_driver.py'
           python3 -I -B -m unittest discover -s tests -p 'test_r3_g3_delivery.py'
           sudo python3 -I -B -m unittest discover -s tests -p 'test_semantic_lease_kernel_g3_observer.py'
           python3 -I -B -m unittest discover -s tests -p 'test_semantic_lease_kernel_g3_site_composer.py'

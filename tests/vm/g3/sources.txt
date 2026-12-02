@@ -1,3 +1,11 @@
+scripts/g3-window.py
+tools/semantic_g3_window/__init__.py
+tools/semantic_g3_window/cli.py
+tools/semantic_g3_window/controllers.py
+tools/semantic_g3_window/driver.py
+tools/semantic_g3_window/host.py
+tools/semantic_g3_window/observations.py
+tools/semantic_g3_window/smoke.py
 ops/vps/r3-g3-delivery.sh
 ops/vps/r3-g3-delivery.py
 ops/vps/r3-g3-delivery.sources

@@ -1,5 +1,14 @@
 # Stato corrente OUF
 
+## Sprint 03/63s · driver finestra g3
+
+Il candidato locale orchestra i controller D-050 e R3 con piano approvato,
+indice atomico e riconciliazione di claim e ricevute. La tabella usa la testa
+autenticata come confine D-080. La matrice VM include avanti, R1–R3, tagli di
+processo, reboot, invocazione doppia, scadenza e inibizione. Restano la prova
+nel guest e la qualifica integrata dei controller sul pin approvato.
+[Guida operatore](OUF_G3_WINDOW_DRIVER.md)
+
 ## Sprint 03/88-c · provenienza del trasporto dopo il merge
 
 Il selettore condiviso da moduli, Gateway e ammissione Semantic applica il fallback solo se `run.pull_requests` è vuota. Richiede la PR unita nel repository approvato, lo stesso ramo della run e la creazione della run entro il merge. L’elenco `state=all` per il ramo deve contenere soltanto la PR attesa, con numero, SHA e repository di testa corrispondenti. Entrambi i lettori rifiutano una risposta con altre pagine. Per Java e Semantic si applicano i controlli sul commit e sull’albero testati. Passano 93 test dei moduli con il timestamp gzip fissato in memoria nella fixture MCP, 66 di Gateway e 40 di Semantic. Saltate 24 prove native. La verifica in esercizio resta pendente. [Selettore](../tools/module_release/provenance.py) · [Test](../tests/test_module_release.py)
