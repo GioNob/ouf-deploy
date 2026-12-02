@@ -6,6 +6,7 @@
     "double-invocation": "clean",
     "nft-before-pointer-cas": "reset",
     "revoked-head": "clean",
+    "live-observer": "clean",
     "same-boot-replacement": "clean"
   },
   "observe": true,

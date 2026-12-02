@@ -4,6 +4,7 @@ import json
 from contextlib import nullcontext, redirect_stdout
 from io import StringIO
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tempfile
@@ -18,6 +19,95 @@ from receipts import contract, evaluate, receipt, report
 
 FIRST = "2989822c-c8a2-4dff-889d-985eeff83c2e"
 SECOND = "ec1cc147-9a25-4ccb-b947-6267a98d243c"
+
+
+class PlanTraceTests(unittest.TestCase):
+    def setUp(self):
+        sys.path.insert(0, str(VM / 'g3'))
+        self.addCleanup(sys.path.pop, 0)
+        import plan_trace
+        self.trace = plan_trace
+
+        self.socket = '/var/run/docker.sock'
+        self.cids = ('a' * 64, 'b' * 64)
+        self.openssl = '/usr/bin/openssl'
+        self.socket_stats = {self.socket: self.socket_stat(7, 42)}
+        self.enterContext(patch.object(plan_trace, 'stat', side_effect=self.stat_path, create=True))
+        allowed = [self.connect(self.socket, 111),
+                   '101 write(4<UNIX-STREAM:[111->222]>, "HEAD /_ping HTTP/1.1\\r\\n", 21) = 21']
+        for cid in self.cids * 2:
+            allowed.extend((f'102 write(4<UNIX-STREAM:[111->222]>, "GET /v1.47/containers/{cid}/json HTTP/1.1\\r\\n", 121 <unfinished ...>',
+                            '102 <... write resumed>) = 121'))
+        for suffix in ('aaaaaaaa', 'bbbbbbbb'):
+            directory = f'/tmp/ouf-mandate-verification-{suffix}'
+            allowed.append(f'100 mkdir("{directory}", 0700) = 0')
+            for name in ('public.der', 'signature.bin', 'frame.bin'):
+                path = f'{directory}/{name}'
+                allowed.extend((f'100 openat(AT_FDCWD, "{path}", O_WRONLY|O_CREAT|O_CLOEXEC, 0600) = 3<{path}>',
+                                f'100 unlinkat(9<{directory}>, "{name}", 0) = 0'))
+            allowed.append(f'100 rmdir("{directory}") = 0')
+        allowed.extend(('100 openat(AT_FDCWD, "/tmp", O_RDWR|O_TMPFILE, 0600) = 3</tmp/#1>(deleted)',
+                        f'103 execve("{self.openssl}", ["openssl", "version"], []) = 0',
+                        '103 clone(child_stack=0x1, flags=CLONE_VM|CLONE_THREAD) = 105',
+                        '105 write(1</tmp/#1>(deleted), "OpenSSL version", 15) = 15'))
+
+        self.allowed = allowed
+
+    @staticmethod
+    def socket_stat(device, inode):
+        return SimpleNamespace(st_mode=stat.S_IFSOCK, st_dev=device, st_ino=inode)
+
+    def stat_path(self, path):
+        if path not in self.socket_stats:
+            raise FileNotFoundError(path)
+        return self.socket_stats[path]
+
+    @staticmethod
+    def connect(path, inode):
+        return f'101 connect(4<UNIX-STREAM:[{inode}]>, {{sa_family=AF_UNIX, sun_path="{path}"}}, 110) = 0'
+
+    def summarize(self, *extra):
+        return self.trace.effects([*self.allowed, *extra], self.socket, self.cids, {self.openssl})
+
+    def test_unchanged_snapshot_is_insufficient_when_engine_or_temp_effects_drift(self):
+        read_only, summarize = self.trace.read_only, self.summarize
+        self.assertTrue(read_only(True, summarize()))
+        self.assertFalse(read_only(False, summarize()))
+        self.assertFalse(read_only(True, self.trace.effects([], self.socket, self.cids, {self.openssl})))
+        posted = summarize(f'102 write(4<UNIX-STREAM:[111->222]>, "POST /containers/{self.cids[0]}/start HTTP/1.1\\r\\n", 99) = 99')
+        self.assertEqual(posted['dockerOtherWrites'], 1)
+        self.assertFalse(read_only(True, posted))
+        spooled = summarize('100 openat(AT_FDCWD, "/tmp", O_RDWR|O_TMPFILE, 0600) = 3</tmp/#2>(deleted)',
+                            '104 execve("/usr/bin/python3", ["python3"], []) = 0',
+                            '104 write(1</tmp/#2>(deleted), "{}", 2) = 2')
+        self.assertGreater(spooled['unexpectedFileEffects'], 0)
+        self.assertFalse(read_only(True, spooled))
+
+    def test_docker_requests_through_socket_alias_are_counted(self):
+        alias = '/run/docker.sock'
+        self.socket_stats[alias] = self.socket_stat(7, 42)
+        cid = self.cids[0]
+        for request, count, expected in (
+            (f'GET /v1.47/containers/{cid}/json', 'dockerInspectGets', 5),
+            (f'POST /containers/{cid}/start', 'dockerOtherWrites', 1),
+        ):
+            with self.subTest(request=request):
+                summary = self.summarize(
+                    self.connect(alias, 333),
+                    f'102 write(4<UNIX-STREAM:[333->444]>, "{request} HTTP/1.1\\r\\n", 99) = 99',
+                )
+                self.assertEqual(summary[count], expected)
+                self.assertFalse(self.trace.read_only(True, summary))
+
+    def test_different_socket_is_ignored_even_if_one_identity_field_matches(self):
+        other = '/tmp/docker.sock'
+        for device, inode in ((7, 43), (8, 42)):
+            with self.subTest(device=device, inode=inode):
+                self.socket_stats[other] = self.socket_stat(device, inode)
+                summary = self.summarize(self.connect(other, 333),
+                                         '102 write(4<UNIX-STREAM:[333->444]>, "POST /example HTTP/1.1\\r\\n", 99) = 99')
+                self.assertEqual(summary['dockerOtherWrites'], 0)
+                self.assertTrue(self.trace.read_only(True, summary))
 
 
 class ReceiptTests(unittest.TestCase):
@@ -288,7 +378,8 @@ class G3ScenarioTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             dest = Path(temp) / "scenario"
             manifest = dict(line.split("  ", 1)[::-1] for line in stage_suite(suite, dest).splitlines())
-            for name in ("pre.sh", "post.sh", "probe.sh", "migration-63l.sh", "migration_63l.py"):
+            for name in ("pre.sh", "post.sh", "probe.sh", "migration-63l.sh", "migration_63l.py",
+                         "live_observer.py", "plan_trace.py"):
                 self.assertIn(name, manifest)
             for name in (suite / "sources.txt").read_text().splitlines():
                 raw = (VM.parents[1] / name).read_bytes()
@@ -296,13 +387,20 @@ class G3ScenarioTests(unittest.TestCase):
                 self.assertEqual(manifest[f"source/{name}"], hashlib.sha256(raw).hexdigest())
             # Use only the staged source tree, as the guest has no checkout.
             subprocess.run([sys.executable, "-I", "-B", "-c", """
-import sys
+import sys, types
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
 import observe
 observe.ROOT = Path(sys.argv[1])
 from migration_63l import BeforePointerCAS, InterruptedMigration
 from scenario import load_supervisor
+from live_observer import head
+from tools.semantic_lease_kernel_migration import g3_observer
+from tools.semantic_provider_r3 import install_common
+assert callable(head) and callable(g3_observer.main)
+if sys.platform == "win32":
+    sys.modules["fcntl"] = types.ModuleType("fcntl")
+assert callable(install_common.native_switch().custody)
 module = load_supervisor(observe.ROOT / "source")
 assert callable(module.Service.run)
 try:

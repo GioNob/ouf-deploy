@@ -16,4 +16,5 @@ packages:
   - git
   - busybox-static
   - openssl
+  - strace
   - util-linux

@@ -99,12 +99,30 @@ Al replay il guard rilegge i byte del journal sotto il lock comune e sincronizza
 | `bootId` | Boot corrente |
 | `cohortStopped`, `epochsTerminal`, `supervisor` | Letture correnti dei due ruoli e del supervisore, valori richiesti `true`, `true`, `WAITING` |
 
-La CLI usa lo stesso contratto. L'owner indica in `reconcileObserver` il percorso e lo SHA-256 di un eseguibile di sola lettura. La chiamata `observe <head>` restituisce il JSON su stdout. Il passo di composizione deve collegare questo ingresso ai lettori autenticati dell'installazione. Gli argomenti operativi sono i seguenti, con `<riconciliazione-g3>` per il launcher del modulo installato.
+La CLI usa lo stesso contratto. L'owner indica in `reconcileObserver` il percorso e lo SHA-256 di un eseguibile di sola lettura. Il riconciliatore esegue una copia verificata e sigillata in un `memfd` Linux e legge fino a 4096 byte da una pipe entro 90 secondi. La chiamata `observe <head>` restituisce un singolo oggetto JSON su stdout. In caso di diniego stdout è vuoto e l'uscita è 1. Il riconciliatore passa al figlio i descrittori dei lock già acquisiti. Il lettore verifica in `/proc/self/fdinfo` il flock esclusivo sugli stessi inode. In invocazione diretta acquisisce gli stessi lock. Se guard e lock comune sono distinti, il guard precede il lock comune e la CLI riceve `--guard-lock <lock-guard>`. L'ordine resta operazioni R3, directory delle autorizzazioni, guard e lock comune del tick. Gli argomenti operativi sono i seguenti, con `<riconciliazione-g3>` per il launcher del modulo installato.
 
 ```sh
 <riconciliazione-g3> --pointer <puntatore> plan
 <riconciliazione-g3> --pointer <puntatore> apply <planSha256>
 ```
+
+Il launcher privato invoca l'entry point della consegna root al pin e inoltra `observe <head>`.
+
+```sh
+#!/bin/sh
+exec <python> -I -B <consegna>/scripts/observe-semantic-lease-kernel-g3.py \
+  --configuration <configurazione-privata> --configuration-sha256 <sha256> "$@"
+```
+
+La configurazione JSON root:root `0600` contiene esattamente i campi seguenti. Il pin del launcher entra nel profilo privato g3. Il manifesto della consegna copre l'entry point e le sue dipendenze.
+
+| Campi | Binding |
+|---|---|
+| `pointer`, `guardLock`, `installRoot`, `wrapper` | Percorsi assoluti del puntatore, del guard e dell'installazione R3 attiva. `guardLock` è obbligatorio anche quando coincide con il lock comune. |
+| `anchorBinding`, `opensslBinding`, `mandateRoot`, `installationRef`, `entityRef`, `issuerRef` | Trust anchor e OpenSSL fissati come dal contratto R3, ledger dei mandati e scope verificati indipendentemente dalla testa |
+| `docker`, `dockerSocket`, `systemctl`, `supervisorUnit` | Binding `{path, sha256}` per i due eseguibili, socket Unix assoluto e nome dell'unità systemd |
+
+Il lettore autentica indice, continuità, firme e mandato della testa, poi verifica che la configurazione installata dal wrapper e l'owner selezionato siano legati a quella testa. Richiede i due CID fermi con policy di restart `no`, verificati tramite `docker inspect` con timeout, e l'inventario terminale delle epoche per entrambi i CID. Nella gerarchia cgroup v2 host verifica che le foglie firmate siano vuote o assenti e rifiuta mount sovrapposti alle foglie o al loro percorso. Uno stato `WAITING` è valido con sequenza corrente, aggiornamento recente nello stesso avvio del processo e `MainPID` e invocazione systemd stabili. Il processo deve usare l'entry point e la configurazione del supervisore vincolati dalla testa. Il riconciliatore verifica separatamente la ricevuta del guard e la coppia nft.
 
 Il plan verifica il binding del journal bloccato, il digest della copia precedente, il claim, la ricevuta del guard, i set vuoti, la politica firmata e gli handle. Restituisce il piano canonico e il suo SHA-256 in sola lettura. L'apply ripete i controlli, confronta il digest e riserva `<bootId>/reconcile/`. Scrive in esclusiva `plan.json`, poi `seal-intent.json`, poi il sigillo in `sealDirectory/<bootId>.json`. Esegue il CAS a `QUIESCED/false/false`, verifica il digest dei byte pubblicati e scrive `receipt.json` in esclusiva. Le scritture e la directory vengono sincronizzate. La ricevuta lega piano, boot, sigillo e journal conclusivo.
 

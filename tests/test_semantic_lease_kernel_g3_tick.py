@@ -711,7 +711,8 @@ class Tick(unittest.TestCase):
                                 s.root, s.head, B.canonical(s.owner), s.coordinator['ownerConfiguration']):
                             self.fail('issuer entered during POST')
                         with self.assertRaises(OSError):
-                            R.apply(s.coordinator['bootPointer'], 'unused', api=s.api)
+                            R.apply(s.coordinator['bootPointer'], 'unused',
+                                    observe=lambda _: self.fail('observer entered during POST'), api=s.api)
                         change()
                     client.request.side_effect = send
                     client.getresponse.return_value.__enter__.return_value.status = 204 if effect == 'head' else 503

@@ -39,7 +39,8 @@ def put(path, obj):
 
 def compiler_inputs():
     root = ROOT / "source/tools/semantic_cohort_admission/cohort-draft"
-    hashes = {f"tools/{p.name}": api.sha(p.read_bytes()) for p in (root / "tools").glob("*.py")}
+    paths = ("tools/materialize_southbound_kernel.py", "tools/materialize_southbound_kernel_v2.py")
+    hashes = {name: api.sha((root / name).read_bytes()) for name in paths}
     return root, hashes
 
 
@@ -65,6 +66,10 @@ def load_context():
 
 
 def head():
+    if (ROOT / "live-observer.json").is_file():
+        import live_observer
+
+        return live_observer.head()
     selected = api.private(AUTHORITY).decode("ascii")
     api.need(re.fullmatch("[0-9a-f]{64}", selected), g.BINDING)
     record = api.document(api.private(ROOT / "issuer" / selected, selected))
@@ -127,7 +132,7 @@ def fixture_kernel(table):
                                "resolutionEvidenceRef": "fresh", "allowedPrivateAddresses": [ADDRESS]}]}
 
 
-def stage(cgroups):
+def stage(cgroups, *, live=False):
     for name in ("receipts", "seals", "issuer", G3_STATUS.parent.name):
         (ROOT / name).mkdir(mode=0o700)
     for name in ("adapter.lock", "southbound.lock", "common.lock"):
@@ -164,9 +169,17 @@ def stage(cgroups):
              "operationLockFiles": [str(ROOT / f"{r}.lock") for r in ROLES],
              "predecessorTableName": "ouf_g3_vm_g2", "admissionFile": str(ROOT / "admission"),
              "applyBudgetSeconds": 12}
-    owner_hash = put(ROOT / "owner", owner)
-    current = publish_head({"ownerConfigurationSha256": owner_hash, "projection": g.PROJECTION,
-                            "footprint": footprint}, "OPERATE", None)
+    if live:
+        import live_observer
+
+        cids = load(ROOT / "cids.json")
+        config, anchor, owner = live_observer.stage(owner, cids)
+        current, owner_hash = live_observer.publish(config, anchor, owner, footprint, cids)
+        api.write_once(AUTHORITY, current.encode("ascii"))
+    else:
+        owner_hash = put(ROOT / "owner", owner)
+        current = publish_head({"ownerConfigurationSha256": owner_hash, "projection": g.PROJECTION,
+                                "footprint": footprint}, "OPERATE", None)
     boot = boot_id()
     boot_config = {"kernel": kernel, "nftPath": nft["path"], "lockFile": owner["commonLockFile"],
                    "head": current, "expectedFootprint": footprint, "projection": g.PROJECTION}
@@ -193,7 +206,7 @@ def guard_command():
     return guard + api.sha((ROOT / "dispatcher").read_bytes())
 
 
-def install_units(*, migration=False):
+def install_units(*, migration=False, live=False):
     directory = Path("/etc/systemd/system")
     guard = guard_command()
     (directory / GUARD).write_text(
@@ -204,9 +217,17 @@ def install_units(*, migration=False):
     (dropin / "g3-vm.conf").write_text(f"[Unit]\nRequires={GUARD}\nAfter={GUARD}\n"
                                         f"[Service]\nExecStartPre={guard}\n")
     supervisor = f"/usr/bin/python3 -I -B {ROOT}/scenario.py"
+    args = "supervise"
+    if live:
+        import live_observer
+
+        pin = live_observer.bind(live_observer.SUP_CONFIG)
+        python = live_observer.binary("python3")["path"]
+        supervisor = f"{python} -I -B {ROOT}/scenario.py"
+        args = f"--configuration {pin['path']} --configuration-sha256 {pin['sha256']}"
     lifecycle = (f"Type=simple\nExecStartPre={supervisor} migration-supervisor-start\n"
                  f"ExecStart=/usr/bin/sleep infinity\n" if migration else
-                 f"Type=notify\nTimeoutStartSec=30\nTimeoutStopSec=30\nExecStart={supervisor} supervise\n")
+                 f"Type=notify\nTimeoutStartSec=30\nTimeoutStopSec=30\nExecStart={supervisor} {args}\n")
     (directory / SUPERVISOR).write_text(
         f"[Unit]\nDescription=G3 VM fixture supervisor\nRequires=docker.service\nAfter=docker.service\n"
         f"[Service]\n"
@@ -303,6 +324,7 @@ def load_supervisor(source):
 def supervise():
     module = load_supervisor(ROOT / "source")
     config, owner = load_context()
+    live = (ROOT / "live-observer.json").is_file()
 
     class ClosedScope(Exception):
         pass
@@ -316,7 +338,14 @@ def supervise():
             pass
 
         def scope_guard(self):
+            if live:
+                current = head()
+                self.sequence = current["sequence"]
+                if current["decision"] != "OPERATE":
+                    self.reason = "OPERATION_STOP"
+                    raise ClosedScope
             if not all(row["running"] for row in cohort().values()):
+                self.reason = "EPOCH_NOT_LIVE"
                 raise ClosedScope
             return boot_id()
 
@@ -461,19 +490,26 @@ def stop_matches(marker, pre, result_sha):
 
 def pre(case):
     command("systemctl", "mask", "--now", "nftables.service")
-    stage(create_cohort())
-    install_units()
+    live = case == "live-observer"
+    stage(create_cohort(), live=live)
+    install_units(live=live)
     install_refresh_import()
     coordinator, owner = load_context()
     baseline = snapshot()
     details = {}
-    if case in ("governed-stop", "active-reboot", "lease-ready-reset"):
+    if case in ("governed-stop", "active-reboot", "lease-ready-reset", "live-observer"):
         details["start"] = start(coordinator, owner)
         details["activeObservation"] = snapshot()
-    if case == "governed-stop":
+    if case in ("governed-stop", "live-observer"):
+        if live:
+            import live_observer
+
+            active = live_observer.active_generations(details["activeObservation"]["cohort"])
         details["operateStop"] = governed_stop()
         stop_receipt = ROOT / "stop.json"
         details["stop"] = load(stop_receipt) if stop_receipt.is_file() else {}
+        if live:
+            live_observer.terminal_records(active)
     after = snapshot()
     ready = case in ("lease-ready-reset", "active-reboot")
     case_ok = (running(after) and populated(after) and after["journal"]["state"] == "LEASE_READY"
@@ -481,7 +517,7 @@ def pre(case):
                and after["journal"]["startAuthorized"] is False) if ready else (
                    stopped(after) and empty(after) and closed(after["journal"], "QUIESCED", boot_id())
                    and after["supervisorState"] == "WAITING")
-    if case == "governed-stop":
+    if case in ("governed-stop", "live-observer"):
         active = details["activeObservation"]
         case_ok = (case_ok and running(active) and populated(active)
                    and details["operateStop"]["status"] == operate.SUCCESS["stop"]
@@ -645,7 +681,12 @@ def post(case, receipt):
         stopped(boot) and {r: row["id"] for r, row in boot["cohort"].items()} ==
         {r: row["id"] for r, row in previous["cohort"].items()}
         and accepted_denials(gates) and stopped(snapshot()) and gate_reason == "G3_JOURNAL_DENIED")
-    if case == "revoked-head":
+    if case == "live-observer":
+        import live_observer
+
+        case_ok, after, observer = live_observer.exercise(boot)
+        details["liveObserver"] = observer
+    elif case == "revoked-head":
         planned = g3_reconcile.plan(POINTER, observe)
         original = head()
         reconciled = g3_reconcile.apply(POINTER, planned["planSha256"], observe)
@@ -700,6 +741,11 @@ def main():
         api.write_once(STATUS, b"WAITING")
         return
     if phase == "supervise":
+        sys.exit(supervise())
+    if phase == "--configuration":
+        path, flag, digest = sys.argv[2:]
+        api.need(flag == "--configuration-sha256", "VM_OBSERVER_SUPERVISOR_CONFIG")
+        api.private(path, digest)
         sys.exit(supervise())
     case = sys.argv[2]
     if phase == "post":

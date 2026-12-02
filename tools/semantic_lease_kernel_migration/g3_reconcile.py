@@ -5,6 +5,7 @@ import os
 
 from . import boot_dispatcher as boot
 from . import g3_journal as journal
+from . import g3_observer_locks as observer_locks
 
 
 def _inspect(state, observe):
@@ -17,8 +18,7 @@ def _inspect(state, observe):
                 'supervisor': 'WAITING'}
     # observe() authenticates the current head and independently observes both
     # roles under the operation, issuer and common locks. Never read a cached flag.
-    live = (observe(state) if observe is not None else
-            api.document(api.command(state.owner['reconcileObserver'], ['observe', state.head])))
+    live = observe(state)
     api.need(api.canonical(live) == api.canonical(expected), 'G3_RECONCILE_OBSERVATION')
     tables = state.tables()
     guard = state.guard(tables)
@@ -51,20 +51,21 @@ def _inspect(state, observe):
     return plan, guard['instance']
 
 
-def _execute(pointer, observe, requested, api):
+def _execute(pointer, observe, requested, api, guard_lock):
     selection = api.sealed_receipt(pointer)
     receipt = selection[1]
     ref = receipt['bootProfile']
     profile = api.document(api.private(ref['path'], ref['sha256']))
     owner = api.document(api.private(profile['coordinatedConfiguration'], profile['coordinatedConfigurationHash']))
     with ExitStack() as locks:
-        # Same lock order as D-050: operations, issuer, common guard.
-        paths = owner['operationLockFiles']
-        api.need(isinstance(paths, list) and len(paths) == 2 and len(set(paths)) == 2, 'G3_BINDING')
-        for path in sorted(paths):
-            locks.enter_context(api.lock(path))
-        locks.enter_context(api.directory_lock(owner['authorizationDirectory']))
-        locks.enter_context(api.lock(owner['commonLockFile']))
+        # Same lock order as D-050: operations, issuer, guard, then common if distinct.
+        entries = observer_locks.layout(owner, guard_lock)
+        if observe is None:
+            fds = locks.enter_context(observer_locks.held(entries))
+            observe = lambda state: observer_locks.invoke(state.owner['reconcileObserver'], state.head, fds)
+        else:
+            for path, directory in entries:
+                locks.enter_context((api.directory_lock if directory else api.lock)(path))
         api.need(selection == journal.confirmed_selection(api, pointer), 'BOOT_POINTER_CHANGED')
         state = journal.BootState(receipt, api)
         plan, seal = _inspect(state, observe)
@@ -95,24 +96,27 @@ def _execute(pointer, observe, requested, api):
         return done
 
 
-def plan(pointer, observe=None, api=boot):
-    return _execute(pointer, observe, None, api)
+def plan(pointer, observe=None, api=boot, *, guard_lock=None):
+    return _execute(pointer, observe, None, api, guard_lock)
 
 
-def apply(pointer, plan_sha256, observe=None, api=boot):
+def apply(pointer, plan_sha256, observe=None, api=boot, *, guard_lock=None):
     api.need(isinstance(plan_sha256, str), 'G3_PLAN_DRIFT')
-    return _execute(pointer, observe, plan_sha256, api)
+    return _execute(pointer, observe, plan_sha256, api, guard_lock)
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--pointer', required=True)
+    parser.add_argument('--guard-lock')
     sub = parser.add_subparsers(dest='action', required=True)
     sub.add_parser('plan')
     sub.add_parser('apply').add_argument('planSha256')
     args = parser.parse_args(argv)
     try:
-        result = plan(args.pointer) if args.action == 'plan' else apply(args.pointer, args.planSha256)
+        options = {'guard_lock': args.guard_lock}
+        result = (plan(args.pointer, **options) if args.action == 'plan' else
+                  apply(args.pointer, args.planSha256, **options))
     except (OSError, ValueError, KeyError, TypeError) as exc:
         # Private file names and external command data stay off stdout.
         code = str(exc) if isinstance(exc, ValueError) and str(exc).isidentifier() else 'G3_EVIDENCE'
