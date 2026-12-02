@@ -118,29 +118,25 @@ Eseguire il caso da un commit che include il manifesto aggiornato.
 | Reset QMP e post | Il guard ricostruisce la sola g2 con set vuoti e journal `BLOCKED`. Il banco verifica la conservazione del fence e di `staged.json`, gli stessi CID fermi e Docker disponibile. Un nuovo piano di emissione avanti riceve `FORWARD_BOOT_CHANGED`. |
 
 `g3/window-native-signed` riusa lo stesso avvio. Il driver prepara il piano
-di emissione con il profilo a ruoli, ripianifica dopo un diniego pre-claim e
-si ferma davanti a un claim con firma incerta. Il controller di emissione
-ha risposte di fixture e la chiave Ed25519 effimera produce un successore
-autenticato. Dopo aver scritto la ricevuta `issue`, il banco interrompe il
-driver prima del salvataggio dell'indice. Dopo il reset, la CLI consegnata
-registra `issue` con il digest originale e apre R2 senza rileggere la chiave.
-Entrambi i casi verificano baseline, custodia del launcher, diniego dello
-stop e vincolo di restore. Il caso con firma verifica anche il rollover con
-directory o fence D-050 del tentativo precedente.
+di emissione con la fixture di composizione v25 vincolata ai CID della VM e
+un?autorit? Ed25519 effimera. Il banco arresta il driver con SIGKILL appena
+l?issuer consegnato rende durevole il claim. L?issuer termina la pubblicazione.
+Il driver recupera firma e risultato senza invocare di nuovo l?issuer. Un
+secondo SIGKILL lascia la ricevuta durevole fuori dall?indice e il reset QMP
+verifica la ripresa con il digest originale.
 
-La fixture riusa le chiavi Ed25519 del banco, il bootstrap di g2, i reader R3 e
-la coorte BusyBox. Il supervisore della fixture registra epoche e quiescenza
-osservando i CID reali. I binding minimi del composer coprono il caso fino
-allo staging. Il resto della sequenza richiede una baseline R3 composta,
-con autorità di emissione e ricevute D-042 compatibili con lo start nativo.
+Dopo il reset, R2 usa lo staging inverso, l?issuer, il CAS, l?upgrade e il
+finalize della consegna. Il caso verifica una sola nuova coppia di file
+firmati per N+2, la selezione g2, il wrapper aggiornato, gli stessi CID
+fermi e la rimozione del fence. Il punto finale della prova ? il finalize.
+Start e smoke richiedono un profilo D-042 e una coorte
+ammissibile allo start con il runtime R3.
 
-Restano da integrare la CLI reale di emissione, il percorso avanti fino allo
-smoke, R2 con N+2 e reboot fra CAS e upgrade. Per l'ultimo
-caso il guard pubblica `BLOCKED` nel nuovo boot e il gate del driver prima
-dell'upgrade richiede `QUIESCED` con l'UUID del primo boot. L'osservatore
-di riconciliazione richiede il runtime già allineato
-alla testa e il fence assente. I casi `g3/window-*` del 63s continuano a coprire
-le transizioni con controller di fixture.
+Resta aperta la ripresa di un reset fra CAS avanti e upgrade. Il guard
+ricostruisce g3 e pubblica il journal BLOCKED. L?upgrade richiede QUIESCED
+mentre l?osservatore di riconciliazione richiede il wrapper gi? allineato
+alla testa e il fence assente. I casi a fixture continuano a coprire i
+tagli e i rami della tabella.
 
 ## Test locali senza guest
 

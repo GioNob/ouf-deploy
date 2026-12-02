@@ -7,10 +7,11 @@ indice atomico e riconciliazione di claim e ricevute. La tabella usa la testa
 autenticata come confine D-080. I casi 63s con controller di fixture coprono
 avanti, R1–R3, tagli di processo, reboot, invocazione doppia, scadenza e
 inibizione. Il 63s-c recepisce la review Astra e associa sequenza ed epoche
-alla ricevuta di baseline approvata. Il banco include lo staging D-050 con
-reset prima della firma e il nuovo reset dopo la ricevuta `issue`, prima
-dell'indice. Restano le prove nel guest, la qualifica con la CLI reale di
-emissione, lo smoke avanti, l'inverso N+2 e il reboot dopo CAS.
+alla ricevuta di baseline approvata. Il 63s-d corregge il predecessore usato
+nei retry a fixture, il digest dell?epoca e la preparazione del guard VM.
+Il caso firmato chiama l?issuer consegnato e verifica il taglio al claim,
+la ripresa dopo reset e il ritorno fino al finalize N+2. Restano la prova
+nel guest, start e smoke di N+2 e la ripresa dopo il CAS avanti.
 [Guida operatore](OUF_G3_WINDOW_DRIVER.md) · [Banco VM](OUF_G3_VM_QUALIFICATION.md#driver-dalla-consegna-sigillata-fino-allo-staging-d-050)
 
 ## Sprint 03/88-c · provenienza del trasporto dopo il merge

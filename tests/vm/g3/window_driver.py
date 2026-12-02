@@ -115,8 +115,9 @@ class Fixture:
         if step == "issue":
             cut("before-sign")
             # Chain publication is idempotent on the approved predecessor.
-            number = before["head"] + 1
-            if raw["head"] == before["head"]:
+            predecessor = plan["before"]["head"]
+            number = predecessor + 1
+            if raw["head"] == predecessor:
                 ledger["emissions"].append(number)
                 raw["head"] = number
                 D.atomic(fields("effects"), ledger)

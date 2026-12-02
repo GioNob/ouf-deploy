@@ -56,7 +56,7 @@ def runtime_documents(owner, owner_path, sequence):
     return {sup_path: sup, R3 / f"runtime-{sequence}.json": cfg}
 
 
-def setup_g2_boot(directory, pointer, *, complete=False):
+def setup_g2_boot(directory, pointer, *, complete=False, kernel=None, dns=None, retained=None):
     directory.mkdir(mode=0o700, parents=True)
     (directory / "source").mkdir(mode=0o700)
     (directory / "source/tools").mkdir(mode=0o700)
@@ -72,9 +72,20 @@ def setup_g2_boot(directory, pointer, *, complete=False):
         raw = (ROOT / "source/tools/semantic_lease_recovery" / Path(name).name).read_bytes()
         api.write_once(directory / "source" / name, raw)
         hashes[name] = api.sha(raw)
+    if retained is not None:
+        for path in sorted(retained.rglob("*.py")):
+            name = path.relative_to(retained).as_posix()
+            raw = path.read_bytes()
+            if name in hashes:
+                api.need(hashes[name] == api.sha(raw), "VM_RETAINED_G2_SOURCE_CHANGED")
+                continue
+            target = directory / "source" / name
+            target.parent.mkdir(mode=0o700, exist_ok=True)
+            api.write_once(target, raw)
+            hashes[name] = api.sha(raw)
 
     nft = binary("nft")
-    kernel = fixture_kernel(G2)
+    kernel = fixture_kernel(G2) if kernel is None else kernel
     api.need(api.tables(nft, G2) is None, "VM_TABLE_COLLISION")
     rules = api.compiler(directory / "source", hashes).materialize(kernel, empty_provider_sets=True)["nftRules"]
     api.command(nft, ["-f", "-"], rules.encode("ascii"))
@@ -88,13 +99,14 @@ def setup_g2_boot(directory, pointer, *, complete=False):
              "commonLockFile": str(ROOT / "common.lock"), "journalFile": str(journal_path),
              "expectedStructureHash": structure, "sourceHashes": hashes}
     if complete:
-        owner.update(schema="ouf.semantic-coordinated-owner-runtime.v1", dns={"resolvers": ["127.0.0.1"]},
+        owner.update(schema="ouf.semantic-coordinated-owner-runtime.v1",
+                     dns={"resolvers": ["127.0.0.1"]} if dns is None else dns,
                      readBudgetSeconds=1, pollSeconds=5)
     owner["binding"] = {"transactionId": "1" * 64, "configurationHash": api.digest(owner),
                         "leaseStructureHash": structure}
     put(owner_path, owner)
     put(journal_path, {"schema": "ouf.semantic-lease-coordination.v1", **owner["binding"],
-                              "state": "QUIESCED", "leaseAddresses": [[]],
+                              "state": "QUIESCED", "leaseAddresses": [[] for _ in kernel["providerFlows"]],
                               "leaseAuthorized": False, "startAuthorized": False})
     compiler_binding = bind(directory / "source/tools/materialize_southbound_kernel_v2.py")
     boot = {"kernel": kernel, "lockFile": owner["commonLockFile"], "nftPath": nft["path"],

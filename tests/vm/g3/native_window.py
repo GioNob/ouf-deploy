@@ -3,25 +3,26 @@ import base64
 from contextlib import contextmanager
 import json
 import os
+import signal
 from pathlib import Path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import time
-from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from observe import G2, G3, ROOT, boot_id, cohort, command, invocations, load, nft_states, sha, unit, versions
 from migration_63l import POST, PRE, api, binary, bind, empty, require_check, setup_g2_boot
 from delivery_check import exercise_delivery
 from live_observer import KEY_REF, SCOPE, install_runtime, put, sign
-from scenario import ADDRESS, create_cohort, ordinary_readiness
+from scenario import ADDRESS, create_cohort, install_boot_guard, ordinary_readiness, start_units
 from signing import generate_key
+from window_inputs import rebind
 
 from tools.semantic_authority_mandates import mandates
 from tools.semantic_g3_window import observations
 from tools.semantic_g3_window import cli, driver as D
-from tools.semantic_g3_window.controllers import Commands, RUN_DELIVERY, delivery_file, plan_body
+from tools.semantic_g3_window.controllers import Commands, RUN_DELIVERY, delivery_file
 from tools.semantic_g3_window.host import ISSUED
 from tools.semantic_lease_kernel_migration import native, transition_g3 as transition
 from tools.semantic_provider_operation import authorization
@@ -39,7 +40,7 @@ REGISTRY = INSTALL / "registry"
 POINTER = Path(native.POINTER)
 GUARD = Path(native.UNITS["guard"]).name
 SUPERVISOR = install_common.UNIT
-STATUS = ROOT / "supervisor-status.json"
+STATUS = INSTALL / "supervisor/state/status.json"
 WINDOW = ROOT / "window.json"
 SOCKET = "unix:///var/run/docker.sock"
 STEPS = ("preflight", "delivery", "site", "site-approval", "nft-review", "stop", "stage")
@@ -51,11 +52,21 @@ def emit_file(path, raw):
     api.write_once(path, raw)
 
 
+def baseline_sequence():
+    # 25 is the first R3 composition that supports D-114.
+    return 24 if (ROOT / "window-inputs").is_dir() else 1
+
+
+def installed_code():
+    number = baseline_sequence()
+    return INSTALL if number == 1 else INSTALL / "versions" / str(number)
+
+
 def install_g2_r3(owner, owner_path, cids):
     openssl = {**binary("openssl"), "version": command("openssl", "version").split()[1]}
     python = binary("python3")
     placeholder = put(ROOT / "fixture.json", {"fixture": True})
-    for path in (CHAIN, REGISTRY, ROOT / "ledger"):
+    for path in (CHAIN, REGISTRY, ROOT / "ledger", STATUS.parent / "recovery"):
         path.mkdir(mode=0o700, parents=True)
     for cid in cids.values():
         slot = REGISTRY / cid
@@ -65,8 +76,15 @@ def install_g2_r3(owner, owner_path, cids):
     with TemporaryDirectory(dir=ROOT) as temp:
         key, public = generate_key(Path(temp), openssl)
         emit_file(KEY, key.read_bytes())
-        authority = put(ROOT / "authority.json", {"keyBindings": {"installer": bind(KEY),
-                         "approver": {"path": str(ROOT / "approval.pem"), "sha256": placeholder["sha256"]}}})
+        approval_key, _ = generate_key(Path(temp), openssl, name="approval.pem")
+        emit_file(ROOT / "approval.pem", approval_key.read_bytes())
+        authority = put(ROOT / "authority.json", {
+            "schema": "ouf.semantic-existing-installation-authority-bindings.v1",
+            "policyBinding": placeholder,
+            "authorities": {k: SCOPE[k] for k in ("installationRef", "entityRef")} |
+                           dict.fromkeys(("intentIssuerRef", "approvalIssuerRef"), SCOPE["issuerRef"]),
+            "keyRefs": {"installer": KEY_REF},
+            "keyBindings": {"installer": bind(KEY), "approver": bind(ROOT / "approval.pem")}})
         anchor = put(ROOT / "anchor.json", {"schema": mandates.B1B2_ANCHOR_SCHEMA,
                      **{k: SCOPE[k] for k in ("installationRef", "entityRef")},
                      "basePolicy": placeholder, "authorityProfile": authority,
@@ -75,22 +93,37 @@ def install_g2_r3(owner, owner_path, cids):
                                "notBefore": now - 60, "expiresAt": now + 1800}]})
         config = {**SCOPE, "anchorBinding": anchor, "mandateRoot": str(ROOT / "ledger"),
                   "opensslBinding": openssl}
-        sup = put(INSTALL / "supervisor.json", {"registryRoot": str(REGISTRY), "authorizationRoot": str(CHAIN),
-                  "statusPath": str(STATUS), "coordinator": {"ownerConfiguration": bind(owner_path),
-                  "journalPath": owner["journalFile"], "commonLockPath": owner["commonLockFile"]}})
-        entry = bind(ROOT / "native_window.py")
-        cfg = install_runtime(config, INSTALL, WRAPPER, cids, placeholder, sup, entry)
+        code = installed_code()
+        supervisor_dir = code / "supervisor"
+        supervisor_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        sup = put(supervisor_dir / "configuration.json", {"registryRoot": str(REGISTRY),
+                  "authorizationRoot": str(CHAIN), "statusPath": str(STATUS),
+                  "recoveryJournalRoot": str(STATUS.parent / "recovery"),
+                  "coordinator": {"ownerConfiguration": bind(owner_path), "journalPath": owner["journalFile"],
+                                  "commonLockPath": owner["commonLockFile"],
+                                  "nftBinding": {"path": owner["nftPath"], "sha256": owner["nftSha256"]}}})
+        if baseline_sequence() > 1:
+            parents = {role: load(ROOT / "window-inputs" / role / "context")["bundleParent"] for role in cids}
+        else:
+            parents = None
+        entry = code / "source/scripts/semantic-provider-lease-supervisor-v2.py"
+        emit_file(entry, (f"import runpy, sys\nsys.argv = [{str(ROOT / 'native_window.py')!r}, 'supervise']\n"
+                          "runpy.run_path(sys.argv[0], run_name='__main__')\n").encode())
+        cfg = install_runtime(config, INSTALL, WRAPPER, cids, placeholder, sup, bind(entry),
+                              code_root=code, bundle_parents=parents)
         digest = placeholder["sha256"]
         roles = {role: dict.fromkeys(("framePolicySha256", "admissionConfigurationSha256",
                                       "rootfsSealSha256", "transportSha256"), digest)
                  | {"containerId": cid, "imageManifestDigest": "sha256:" + digest,
                     "tableName": "vm_epoch_" + role} for role, cid in cids.items()}
-        payload = {"schema": authorization.SCHEMA, **SCOPE, "sequence": 1, "issuedAt": now,
-                   "decision": "OPERATE", "supersedes": None, "runtimeConfigurationSha256": cfg["sha256"],
-                   "acceptanceSha256": digest, "roles": roles,
-                   "lease": {"ownerConfigurationSha256": bind(owner_path)["sha256"], "dnsProfileSha256": digest,
-                             "leaseStructureHash": owner["expectedStructureHash"]}}
-        sign({"opensslBinding": openssl}, key, payload, CHAIN)
+        previous = None
+        for number in range(1, baseline_sequence() + 1):
+            payload = {"schema": authorization.SCHEMA, **SCOPE, "sequence": number, "issuedAt": now,
+                       "decision": "OPERATE", "supersedes": previous, "runtimeConfigurationSha256": cfg["sha256"],
+                       "acceptanceSha256": digest, "roles": roles,
+                       "lease": {"ownerConfigurationSha256": bind(owner_path)["sha256"], "dnsProfileSha256": digest,
+                                 "leaseStructureHash": owner["expectedStructureHash"]}}
+            previous = sign({"opensslBinding": openssl}, key, payload, CHAIN)
     return cfg, python
 
 
@@ -99,15 +132,32 @@ def install_window(cfg, python, cids):
     claim = ROOT / "claims"
     claim.mkdir(mode=0o700)
     config = load(Path(cfg["path"]))
-    scope = put(ROOT / "settings.json", {"anchorBinding": config["operation"]["anchorBinding"]})
-    fixture = bind(ROOT / "fixture.json")
-    files = dict.fromkeys(compose.DATA_INPUTS_V25, fixture)
-    files["settings"] = scope
+    number = baseline_sequence()
+    if number == 1:
+        scope = put(ROOT / "settings.json", {"anchorBinding": config["operation"]["anchorBinding"]})
+        fixture = bind(ROOT / "fixture.json")
+        files = dict.fromkeys(compose.DATA_INPUTS_V25, fixture)
+        files["settings"] = scope
+        sources = dict.fromkeys(compose.SOURCE_INPUTS_V25, fixture)
+    else:
+        directory = ROOT / "window-inputs"
+        raw = {name: (directory / name).read_bytes() for name in compose.DATA_INPUTS_V25}
+        settings = {k: config["operation"][k] for k in (*SCOPE, "anchorBinding", "mandateRoot")}
+        settings.update(opensslBinding=config["opensslBinding"],
+                        runtimeBinding={"path": config["runtimePath"], "sha256": config["runtimeSha256"]})
+        commands = {name: binary(name) for name in ("ip", "mount", "nft", "nsenter", "umount", "unshare")}
+        files = {}
+        for name, value in rebind(raw, cids, settings, commands, python, docker).items():
+            path = ROOT / "r3-inputs" / name
+            emit_file(path, value)
+            files[name] = bind(path)
+        delivered = ROOT / "delivered" / (ROOT / "delivery-pin").read_text().strip()
+        sources = {path: bind(delivered / path) for path in compose.SOURCE_INPUTS_V25}
     index = put(ROOT / "inputs.json", {"schema": "ouf.semantic-provider-r3-inputs.v1",
-                "files": files, "sources": dict.fromkeys(compose.SOURCE_INPUTS_V25, fixture)})
-    put(claim / "upgrade-claim.json", {"schema": "ouf.semantic-provider-r3-upgrade.v1", "versionAfter": 1,
-        "authorization": bind(CHAIN / "1.json"), "installRoot": str(INSTALL), "configurationSha256": cfg["sha256"],
-        "docker": {**docker, "socket": SOCKET}, "systemctl": systemctl,
+                "files": files, "sources": sources})
+    put(claim / "upgrade-claim.json", {"schema": "ouf.semantic-provider-r3-upgrade.v1", "versionAfter": number,
+        "authorization": bind(CHAIN / f"{number}.json"), "installRoot": str(INSTALL),
+        "configurationSha256": cfg["sha256"], "docker": {**docker, "socket": SOCKET}, "systemctl": systemctl,
         "inputHashes": {index["path"]: index["sha256"]}})
     put(ROOT / "sources.json", {"fixture": True})
     volatile = put(ROOT / "volatile.json", {"schema": "ouf.semantic-provider-b1-rootfs-evidence.v1",
@@ -130,7 +180,7 @@ def install_window(cfg, python, cids):
     put(WINDOW, {"opensAt": now - 1, "closesAt": now + 1200, "checkout": str(ROOT / "delivery-checkout"),
         "commit": (ROOT / "delivery-pin").read_text().strip(), "python": python,
         "claimRoots": [str(claim)], "autostartConfig": autostart, "smoke": smoke,
-        "baseline": put(ROOT / "baseline.json", {"sequence": 1, "epochs": dict.fromkeys(cids, 1)}),
+        "baseline": put(ROOT / "baseline.json", {"sequence": number, "epochs": dict.fromkeys(cids, 1)}),
         "tickSeconds": 5, "renewalMarginSeconds": 7, "applyBudgetSeconds": 12,
         "paths": {"guardLock": str(ROOT / "common.lock"), "readers": str(READERS)}})
 
@@ -138,24 +188,18 @@ def install_window(cfg, python, cids):
 def install_units(python):
     dispatcher = ROOT / "dispatcher"
     guard = f"{python['path']} -I -B {dispatcher} --pointer {POINTER} --self-sha256 {sha(dispatcher)}"
-    emit_file(Path(native.UNITS["guard"]), (
-        f"[Unit]\nBefore=docker.service\n[Service]\nType=oneshot\nRemainAfterExit=yes\n"
-        f"ProtectSystem=strict\nReadWritePaths={ROOT}\nExecStart={guard}\n").encode())
-    emit_file(Path(native.UNITS["docker"]), (
-        f"[Unit]\nRequires={GUARD}\nAfter={GUARD}\n[Service]\nExecStartPre={guard}\n").encode())
-    emit_file(install_common.UNIT_PATH, (
-        f"[Unit]\nRequires=docker.service\nAfter=docker.service\n[Service]\n"
-        f"ExecStart={python['path']} -I -B {ROOT}/native_window.py supervise\n"
-        "[Install]\nWantedBy=multi-user.target\n").encode())
-    command("systemctl", "daemon-reload")
-    command("systemctl", "enable", "docker.service", SUPERVISOR)
-    command("systemctl", "restart", "docker.service")
-    command("systemctl", "start", SUPERVISOR)
+    install_boot_guard(Path(native.UNITS["guard"]), Path(native.UNITS["docker"]), guard,
+                       sandbox=f"ProtectSystem=strict\nPrivateTmp=yes\nReadWritePaths={ROOT}\n")
+    code = installed_code()
+    cfg = load(code / "runtime-configuration.json")
+    sup = load(code / "supervisor/configuration.json")
+    emit_file(install_common.UNIT_PATH, install_common.unit_bytes(INSTALL, cfg, sup, code))
+    start_units(SUPERVISOR)
 
 
 def status(state, epochs=None):
     D.atomic(STATUS, {"schema": "ouf.semantic-provider-lease-supervisor-status.v1",
-        "state": state, "reason": "VM_COHORT_" + state, "authorizationSequence": 1,
+        "state": state, "reason": "VM_COHORT_" + state, "authorizationSequence": baseline_sequence(),
         "epochs": epochs or dict.fromkeys(("adapter", "southbound")),
         "activationsLastHour": int(state == "ACTIVE"), "updatedAt": int(time.time())})
 
@@ -163,27 +207,30 @@ def status(state, epochs=None):
 def epoch_rows(rows):
     from tools.semantic_runtime_v52 import semantic_provider_docker_runtime_v52 as runtime
 
-    cfg = load(INSTALL / "runtime-configuration.json")
+    cfg_path = installed_code() / "runtime-configuration.json"
+    cfg = load(cfg_path)
     _, epochs = runtime.operation_modules(cfg)
     for row in rows.values():
         slot = REGISTRY / row["id"]
         folder = slot / "epochs/1"
         folder.mkdir(mode=0o700)
         digest = put(folder / "adapter.json", {"schema": epochs.JOURNAL_SCHEMA, "state": "STARTED",
-            "containerId": row["id"], "epoch": 1, "bootId": boot_id(), "authorizationSha256": sha(CHAIN / "1.json"),
-            "configurationHash": sha(INSTALL / "runtime-configuration.json"), "runtimeRoot": None,
+            "containerId": row["id"], "epoch": 1, "bootId": boot_id(), "authorizationSha256": sha(CHAIN / f"{baseline_sequence()}.json"),
+            "configurationHash": sha(cfg_path), "runtimeRoot": None,
             "bundleHash": None, "driverHash": None, "openedAt": int(time.time()), "failure": None,
             "generation": {"pid": row["pid"], "startTicks": epochs.start_ticks(row["pid"])}})
-        put(slot / "current", {"epoch": 1, "journalSha256": digest})
+        put(slot / "current", {"epoch": 1, "journalSha256": digest["sha256"]})
 
 
 def populate(owner):
     command("docker", "start", *load(ROOT / "cids.json").values())
     rows = cohort()
     epoch_rows(rows)
-    table = owner["kernel"]["tableName"]
-    batch = "".join(f"add element {family} {table} provider_0 {{ {ADDRESS} timeout 120s }}\n"
-                    for family in ("inet", "bridge"))
+    kernel = owner["kernel"]
+    table = kernel["tableName"]
+    members = [[ADDRESS] for _ in kernel["providerFlows"]]
+    batch = "".join(f"add element {family} {table} provider_{i} {{ {ADDRESS} timeout {flow['leaseSeconds']}s }}\n"
+                    for family in ("inet", "bridge") for i, flow in enumerate(kernel["providerFlows"]))
     journal = Path(owner["journalFile"])
     with api.lock(owner["commonLockFile"]):
         api.command(binary("nft"), ["-f", "-"], batch.encode())
@@ -197,6 +244,8 @@ def supervise():
     # The disposable runtime fixture supplies epoch and quiescence readback.
     # The Docker stop requests come from the sealed operate controller.
     _, _, owner = observations.selected(POINTER)
+    kernel = owner["kernel"]
+    table = kernel["tableName"]
     journal = Path(owner["journalFile"])
     status("WAITING")
     (ROOT / "supervisor-ready").touch()
@@ -214,12 +263,13 @@ def supervise():
                     api.cas(current, api.private(current),
                             api.canonical({"epoch": 1, "journalSha256": api.sha(terminal)}))
                 with api.lock(owner["commonLockFile"]):
-                    rules = "".join(f"flush set {family} {G2} provider_0\n" for family in ("inet", "bridge"))
+                    rules = "".join(f"flush set {family} {table} provider_{i}\n"
+                                    for family in ("inet", "bridge") for i in range(len(kernel["providerFlows"])))
                     api.command(binary("nft"), ["-f", "-"], rules.encode())
-                    api.empty(api.tables(binary("nft"), G2))
+                    api.empty(api.tables(binary("nft"), table))
                     raw = api.private(journal)
                     api.cas(journal, raw, api.canonical({**api.document(raw), "state": "QUIESCED",
-                                                        "leaseAddresses": [[]], "leaseAuthorized": False}))
+                                                        "leaseAddresses": [[] for _ in kernel["providerFlows"]], "leaseAuthorized": False}))
                     status("WAITING")
         time.sleep(.15)
 
@@ -258,7 +308,9 @@ def native_driver():
 
 
 def delivery_and_baseline_checks():
-    for sequence, epoch, denial in ((2, 1, "BASELINE_SEQUENCE_CHANGED"), (1, 2, "BASELINE_EPOCH_CHANGED")):
+    number = baseline_sequence()
+    for sequence, epoch, denial in ((number + 1, 1, "BASELINE_SEQUENCE_CHANGED"),
+                                    (number, 2, "BASELINE_EPOCH_CHANGED")):
         approved = put(ROOT / f"baseline-denied-{sequence}.json", {"sequence": sequence,
                         "epochs": dict.fromkeys(("adapter", "southbound"), epoch)})
         path = ROOT / f"window-denied-{sequence}.json"
@@ -299,22 +351,12 @@ def stop_denial_check():
             api.sync(folder)
 
 
-def publish_issuer_fixture(host, state, pending, folder):
-    claim = plan_body("issue", pending["controller"]["proposal"])
-    payload = claim["payload"]
-    number = payload["sequence"]
-    work = folder / "work"
-    with TemporaryDirectory(dir=ROOT) as temp:
-        output = Path(temp)
-        # Use the same ephemeral key and authentic chain reader as the baseline.
-        sign(host.config(state), KEY, payload, output)
-        sig = (output / f"{number}.signature.json").read_bytes()
-        api.write_once(work / "prepared-signature.json", sig)
-        api.write_once(CHAIN / f"{number}.json", (output / f"{number}.json").read_bytes())
-        api.write_once(CHAIN / f"{number}.signature.json", sig)
-    put(work / "result.json", {"schema": claim["schema"], "status": ISSUED,
-        "planSha256": api.digest(claim), "sequence": number, "payloadSha256": claim["payloadSha256"],
-        "authorizationRoot": str(CHAIN), "decision": "OPERATE"})
+def interrupt_issue(digest, boundary):
+    pin = (ROOT / "delivery-pin").read_text().strip()
+    script = ROOT / "delivered" / pin / "scripts/g3-window.py"
+    result = subprocess.run([sys.executable, "-I", "-B", ROOT / "issuer_cut.py", boundary, ROOT,
+                             script, WINDOW, digest], timeout=60)
+    api.need(result.returncode == -signal.SIGKILL, "VM_ISSUER_CUT_MISSED")
 
 
 def before_reboot(signed):
@@ -323,56 +365,41 @@ def before_reboot(signed):
         live = host.live(state)
         api.need(host.return_context(state, live)["leg"]["skip"] == [], "VM_RESTORE_REQUIRED")
         expect_held("RESTORE_RECEIPT_REQUIRED", host.return_context, state, {**live, "fence": None})
-        if not signed:
-            return None
+    if not signed:
+        return None
 
-        def issue_cli(state, kind, args, *, capture=None, allow_held=False):
-            api.need(kind == "issue", "VM_UNEXPECTED_CONTROLLER")
-            paths = [args[i + 1] for i, arg in enumerate(args) if arg == "--private-key-path"]
-            api.need(paths == [str(ROOT / "approval.pem"), str(KEY)], "VM_KEY_EXCLUSIONS")
-            work = Path(args[args.index("--output-directory") + 1])
-            if "--plan" in args:
-                staged = host.stage_plan(state)
-                previous = staged["source"]["head"]
-                index = load(Path(args[args.index("--inputs") + 1]))
-                owner = index["files"]["coordinator"]
-                payload = previous["authorization"] | {"sequence": previous["sequence"] + 1,
-                    "issuedAt": int(args[args.index("--issued-at") + 1]), "supersedes": previous["sha256"],
-                    "lease": previous["authorization"]["lease"] | {"generation": 3,
-                        "projection": authorization.LEASE_G3_PROJECTION, "footprint": staged["footprint"],
-                        "leaseStructureHash": staged["footprint"], "ownerConfigurationSha256": owner["sha256"]}}
-                body = {"schema": "vm.issuer-fixture/v1", "previousHead": previous, "outputDirectory": str(work),
-                        "payload": payload, "payloadSha256": api.digest(payload)}
-                return api.canonical({"status": "PLAN_READY", "planSha256": api.digest(body), **body})
-            work.mkdir(mode=0o700)
-            api.sync(work.parent)
-            if len(window_driver.state.get("superseded", [])) == 0:
-                row = {"status": "HELD", "reason": "PLAN_DIGEST_MISMATCH"}
-            else:
-                pending, _ = window_driver.selected()
-                put(work / "issue-claim.json", plan_body("issue", pending["controller"]["proposal"]))
-                row = {"status": "HELD", "reason": "VM_SIGNER_INTERRUPTED"}
-            api.write_once(capture, api.canonical(row) + b"\n")
-            return api.canonical(row)
-
-        with patch.object(host, "cli", side_effect=issue_cli):
-            first = window_driver.plan("issue")
-            expect_held("PLAN_DIGEST_MISMATCH", window_driver.apply, "issue", first["planSha256"])
-            api.need(window_driver.status()["pending"] == "replan", "VM_ISSUE_PRECLAIM")
-            second = window_driver.plan("issue")
-            digest = second["planSha256"]
-            api.need(digest != first["planSha256"], "VM_ISSUE_REPLAN")
-            expect_held("ISSUE_SIGNING_OUTCOME_UNCERTAIN", window_driver.apply, "issue", digest)
-            api.need(window_driver.status()["missing"] == "ISSUE_SIGNING_OUTCOME_UNCERTAIN", "VM_UNCERTAIN_SIGNATURE")
-            pending, folder = window_driver.selected()
-
-        publish_issuer_fixture(host, state, pending, folder)
-        with patch.object(window_driver, "save", side_effect=D.Held("VM_INDEX_CUT")), \
-                patch.object(host, "cli", side_effect=AssertionError("VM_ISSUER_REPLAY")):
-            expect_held("VM_INDEX_CUT", window_driver.apply, "issue", digest)
-        api.need((folder / "receipt.json").is_file() and "issue" not in load(window_driver.index)["done"],
-                 "VM_CUT_AFTER_ISSUE_RECEIPT")
-        return digest
+    plan = driver("plan", "issue")
+    digest = plan["planSha256"]
+    folder = Path(plan["path"]).parent
+    work = folder / "work"
+    before = {p.name: sha(p) for p in sorted(CHAIN.iterdir())}
+    interrupt_issue(digest, "claim")
+    cut = load(ROOT / "issuer-claim-cut.json")
+    api.need(cut == {"claim": bind(work / "issue-claim.json"), "chain": before}, "VM_ISSUER_CUT_CLAIM")
+    # The detached real issuer still owns the driver flock until publication ends.
+    deadline = time.monotonic() + 30
+    while True:
+        try:
+            with cli.custody(ROOT):
+                break
+        except D.Held as error:
+            api.need(str(error) == "WINDOW_INVOCATION_BUSY" and time.monotonic() < deadline,
+                     "VM_ISSUER_CUT_TIMEOUT")
+            time.sleep(.1)
+    after = {p.name: sha(p) for p in sorted(CHAIN.iterdir())}
+    number = baseline_sequence() + 1
+    api.need(set(after) - set(before) == {f"{number}.json", f"{number}.signature.json"}
+             and all(after[name] == value for name, value in before.items()), "VM_ISSUER_EMISSION_COUNT")
+    api.need(load(work / "result.json")["status"] == ISSUED and
+             (work / "prepared-signature.json").read_bytes() == (CHAIN / f"{number}.signature.json").read_bytes(),
+             "VM_ISSUER_PUBLICATION")
+    captures = list(folder.glob("call-*.json"))
+    interrupt_issue(digest, "index")
+    api.need((folder / "receipt.json").is_file() and "issue" not in load(folder.parent / "state.json")["done"],
+             "VM_CUT_AFTER_ISSUE_RECEIPT")
+    api.need(list(folder.glob("call-*.json")) == captures
+             and {p.name: sha(p) for p in sorted(CHAIN.iterdir())} == after, "VM_ISSUER_REPLAY")
+    return digest
 
 
 def after_signed_reboot(digest, old_boot):
@@ -397,6 +424,46 @@ def after_signed_reboot(digest, old_boot):
         expect_held("RETURN_PREVIOUS_D050_UNPROVEN", host.return_context, prior, live)
 
 
+def run_step(step, expected):
+    plan = driver("plan", step)
+    result = driver("apply", step, "--plan-sha256", plan["planSha256"])
+    api.need(result["status"] == expected, f"VM_{step.upper()}_RESULT")
+    api.need(driver("apply", step, "--plan-sha256", plan["planSha256"])["status"] == "ALREADY_RECORDED",
+             f"VM_{step.upper()}_REPLAY")
+    return result["result"]
+
+
+def complete_return():
+    before = snapshot()
+    stage = run_step("stage", "LEASE_KERNEL_G2_RETURN_STAGED")
+    issue = run_step("issue", ISSUED)
+    cas = run_step("cas", "LEASE_KERNEL_G2_RETURN_SELECTED")
+    upgrade = run_step("upgrade", "SEMANTIC_PROVIDER_R3_UPGRADED_WAITING")
+    final = run_step("finalize", "LEASE_KERNEL_G2_RETURNED")
+    after = snapshot()
+    number = baseline_sequence() + 2
+    new_files = {f"{number}.json", f"{number}.signature.json"}
+    payload = load(CHAIN / f"{number}.json")
+    state = driver("status")
+    live = state["live"]
+    api.need(set(after["chain"]) == set(before["chain"]) | new_files and
+             all(after["chain"][name] == digest for name, digest in before["chain"].items())
+             and payload["supersedes"] == before["chain"][f"{number - 1}.json"]
+             and issue["head"] == cas["head"] == final["head"] == live["head"] == after["chain"][f"{number}.json"]
+             and live["sequence"] == number and live["generation"] == live["signedGeneration"] == 2
+             and live["pointer"] == final["pointer"] == cas["pointer"] == after["pointer"]
+             and authorization.lease_generation(payload["lease"]) == 2
+             and live["wrapper"] == upgrade["live"]["wrapper"]
+             and install_common.wrapper_code_root(INSTALL, WRAPPER.read_bytes()) == INSTALL / "versions" / str(number)
+             and state["next"] == "start" and after["fence"] is None
+             and after["cohort"] == before["cohort"] and after["supervisorState"] == "WAITING"
+             and after["journal"]["state"] == "QUIESCED" and not after["journal"]["leaseAuthorized"]
+             and not after["journal"]["startAuthorized"]
+             and empty(after["nftPairs"][G2]) and after["nftPairs"][G3] == {}, "VM_N_PLUS_TWO_SELECTION")
+    return {step: result["receipt"] for step, result in
+            (("stage", stage), ("issue", issue), ("cas", cas), ("upgrade", upgrade), ("finalize", final))}
+
+
 def snapshot():
     pointer, receipt, owner = observations.selected(POINTER)
     fence = transition.fence_path(POINTER)
@@ -415,7 +482,14 @@ def pre(record):
     command("systemctl", "mask", "--now", "nftables.service")
     cgroups = create_cohort(runtime_name="runc")
     POINTER.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    owner, path, _ = setup_g2_boot(ROOT / "generations/g2", POINTER, complete=True)
+    kernel = dns = retained = None
+    if baseline_sequence() > 1:
+        original = load(ROOT / "window-inputs/coordinator")
+        kernel = {**original["kernel"], "tableName": G2}
+        dns = {**original["dns"], "resolvers": ["127.0.0.1"]}
+        retained = ROOT / "window-g2-sources"
+    owner, path, _ = setup_g2_boot(ROOT / "generations/g2", POINTER, complete=True,
+                                  kernel=kernel, dns=dns, retained=retained)
     cids = load(ROOT / "cids.json")
     cfg, python = install_g2_r3(owner, path, cids)
     install_window(cfg, python, cids)
@@ -476,8 +550,10 @@ def post(record):
                   and not boot["journal"]["leaseAuthorized"] and not boot["journal"]["startAuthorized"])
     if record["scenario"] == SIGNED_CASE:
         after_signed_reboot(previous["details"]["issueApproval"], before["bootId"])
+        api.need(snapshot() == boot and driver("status")["next"] == "stage", "VM_SIGNED_REPLAY_CHANGED_HOST")
+        record["details"]["reverse"] = complete_return()
         record["observation"] = snapshot()
-        require_check(record, POST[3], record["observation"] == boot and driver("status")["next"] == "stage")
+        require_check(record, POST[3], driver("status")["next"] == "start")
         return
     state = driver("status")
     record["details"]["next"] = state["next"]

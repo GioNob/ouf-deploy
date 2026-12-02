@@ -105,7 +105,7 @@ def stage_delivery_checkout(destination):
     (destination / "delivery-pin").write_bytes(pin)
 
 
-def stage_suite(suite, destination, *, deliver_g3=False):
+def stage_suite(suite, destination, *, deliver_g3=False, window_inputs=False):
     shutil.copytree(suite, destination, ignore=shutil.ignore_patterns("__pycache__"))
     sources = suite / "sources.txt"
     if sources.is_file():
@@ -119,6 +119,20 @@ def stage_suite(suite, destination, *, deliver_g3=False):
             shutil.copyfile(repo / path, target)
     if deliver_g3:
         stage_delivery_checkout(destination)
+    if window_inputs:
+        sys.path[:0] = [str(ROOT.parents[1]), str(ROOT.parent)]
+        try:
+            from test_semantic_provider_r3_v12 import fixture as retained_g2
+            from test_semantic_provider_r3_v25 import fixture as r3_inputs
+            inputs, _, _ = r3_inputs()
+            _, _, retained_sources, _ = retained_g2()
+        finally:
+            del sys.path[:2]
+        for folder, files in (("window-inputs", inputs["files"]), ("window-g2-sources", retained_sources)):
+            for name, raw in files.items():
+                path = destination / folder / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(raw)
     files = sorted(p for p in destination.rglob("*") if p.is_file())
     return "".join(f"{hashlib.sha256(p.read_bytes()).hexdigest()}  "
                    f"{p.relative_to(destination).as_posix()}\n" for p in files)
@@ -149,7 +163,8 @@ def scenario_run(scenario, work, results):
         run(*ssh, "sudo cloud-init status --wait --long", timeout=540)
         with TemporaryDirectory(dir=work) as staged:
             payload = Path(staged) / "scenario"
-            manifest = stage_suite(suite, payload, deliver_g3=scenario in DELIVERY_CASES)
+            manifest = stage_suite(suite, payload, deliver_g3=scenario in DELIVERY_CASES,
+                                   window_inputs=scenario == "g3/window-native-signed")
             data = run("tar", "-C", payload, "-cf", "-", ".", capture_output=True).stdout
         run(*ssh, "mkdir scenario && cd scenario && tar -xf -", input=data, timeout=60)
         run(*ssh, "cd scenario && sha256sum --strict -c -", input=manifest.encode(), timeout=30)

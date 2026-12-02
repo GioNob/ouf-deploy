@@ -35,6 +35,7 @@ tools/semantic_provider_r3/compose.py
 tools/semantic_provider_r3/install_common.py
 tools/semantic_provider_r3/lease_kernel_g3.py
 tools/semantic_provider_r3/lease_renewal_overlay_v18.py
+tools/semantic_provider_r3/lease_transition.py
 tools/semantic_provider_r3/lease_transition_overlay.py
 tools/semantic_provider_r3/lease_transition_runtime.py
 tools/semantic_provider_r3/operate.py

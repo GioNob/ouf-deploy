@@ -884,3 +884,12 @@ il diniego precede il claim. La ripresa D-080 registra `issue` dopo un cambio
 di boot con claim, firma e testa verificati. Il banco aggiunge i controlli
 su restore, rollover, custodia del launcher e firma incerta. La prova in
 guest è pendente. [Test offline](../tests/test_g3_window_driver.py)
+
+## 2 dicembre 2026 ? sprint-03/63s-d ? ripresa del driver nel banco g3
+
+Il retry a fixture usa il predecessore del piano originale. L?epoca VM
+registra journalSha256 come stringa, la chiusura include lease_transition
+e il guard con filesystem protetto dispone di un?area temporanea privata.
+Il caso firmato usa il claim dell?issuer consegnato e il percorso inverso
+fino al finalize N+2. La qualifica nel guest, start/smoke inverso e la
+ripresa dopo CAS avanti restano pendenti. [Banco VM](OUF_G3_VM_QUALIFICATION.md#driver-dalla-consegna-sigillata-fino-allo-staging-d-050)

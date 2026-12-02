@@ -80,13 +80,16 @@ def sign(config, key, payload, destination, *, key_ref=KEY_REF):
     return header['payloadHash']
 
 
-def install_runtime(config, install, wrapper_path, cids, placeholder, supervisor, entry):
+def install_runtime(config, install, wrapper_path, cids, placeholder, supervisor, entry,
+                    *, code_root=None, bundle_parents=None):
+    code_root = install if code_root is None else code_root
+    bundle_parents = dict.fromkeys(cids, str(install)) if bundle_parents is None else bundle_parents
     refs = ('semantic_provider_operation/authorization.py', 'semantic_provider_operation/epochs.py',
             'semantic_authority_mandates/mandates.py', i.C.RUNTIME.removeprefix('tools/'))
     installed = []
     for ref in refs:
         relative = Path('tools') / ref
-        path = install / 'source' / relative
+        path = code_root / 'source' / relative
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         api.write_once(path, (SOURCE / relative).read_bytes())
         installed.append(bind(path))
@@ -94,7 +97,7 @@ def install_runtime(config, install, wrapper_path, cids, placeholder, supervisor
     python, runc = binary('python3'), binary('runc')
     chain = install / 'authorization'
     operation = {k: config[k] for k in (*SCOPE, 'mandateRoot', 'anchorBinding')}
-    runtime_config = put(install / 'runtime-configuration.json', {
+    runtime_config = put(code_root / 'runtime-configuration.json', {
         'schema': 'ouf.semantic-docker-runtime-adapter.v5.2', 'sourceHash': runtime['sha256'],
         'pythonPath': python['path'], 'pythonSha256': python['sha256'],
         'runtimePath': runc['path'], 'runtimeSha256': runc['sha256'],
@@ -102,12 +105,12 @@ def install_runtime(config, install, wrapper_path, cids, placeholder, supervisor
         'opensslBinding': config['opensslBinding'], 'limits': {'maxEpochsPerHour': 6},
         'authorizationModule': auth, 'epochsModule': epochs,
         'operation': {**operation, 'authorizationRoot': str(chain), 'mandatesModule': mandates_module},
-        'candidates': {cid: {'role': role, 'bundleParents': [str(install)]} for role, cid in cids.items()},
+        'candidates': {cid: {'role': role, 'bundleParents': [bundle_parents[role]]} for role, cid in cids.items()},
         'admissionConfigurations': dict.fromkeys(cids.values(), placeholder),
         'admissionPath': placeholder['path'], 'admissionSha256': placeholder['sha256'],
         'driverPath': placeholder['path'], 'driverSha256': placeholder['sha256'],
         'leaseQuiesce': {'entrypoint': entry, 'configuration': supervisor}})
-    api.write_once(wrapper_path, i.wrapper_bytes(python['path'], install))
+    api.write_once(wrapper_path, i.wrapper_bytes(python['path'], code_root))
     wrapper_path.chmod(0o755)
     return runtime_config
 
