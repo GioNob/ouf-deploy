@@ -716,7 +716,7 @@ Il task 38b completa il checkpoint 38 per i quattro moduli. Le prove offline con
 
 ## 24 novembre 2026 · sprint-03/55j · secondo passaggio
 
-Le fixture provano il DSN con spazio codificato `%20`, il blocco di un catalogo con overload inatteso prima del worker amministrativo e il rifiuto del batch con TTL incompleto. Un’interruzione tra registrazione e avvio riprende lo stesso CID. Entrambi i comandi richiedono una riga JSON con `status=VERIFIED`. Il client è verificato sui percorsi di rilascio e ripresa manuale. [PET](../tests/test_module_release_retention_019.py) · [Prove del workflow](../tests/test_release_approval.py)
+Le fixture provano il DSN con spazio codificato `%20`, il blocco di un catalogo con overload inatteso prima del worker amministrativo e il rifiuto del batch con TTL incompleto. Un’interruzione tra registrazione e avvio riprende lo stesso CID. Entrambi i comandi richiedono una riga JSON con `status=VERIFIED`. Il client è verificato sui percorsi di rilascio e ripresa manuale. [PET](../tests/test_module_release_retention_032.py) · [Prove del workflow](../tests/test_release_approval.py)
 ## 25 novembre 2026 · sprint-03/63k · rinnovo del lease g3
 
 Nelle fixture portabili il tick rileva la ricreazione di una tabella nello stesso boot e chiude il journal prima del rinnovo. La perdita del sigillo dopo il plan impedisce entrambe le richieste di start. La prova in netns è collegata al workflow Linux. [Contratto e prove A3](OUF_SEMANTIC_LEASE_KERNEL_G3.md)
@@ -866,3 +866,13 @@ Ripristinate le quattro voci del registro e l'unione degli scenari. La consegna 
 ## 2 dicembre 2026 · lotto g3 · scrivibilità del guard con ProtectSystem=strict
 
 Il job VM `143360350923` si ferma all'asserzione sulla deriva del comando Docker. La regressione locale riproduce `SAFE_ABSOLUTE_PATH_REQUIRED` nel controllo precedente, quando il validatore dei percorsi di boot riceve `/` come prefisso protetto. Il composer confronta ora i prefissi di mount e il test copre la deroga su un discendente, il rifiuto di `ReadWritePaths=/` e il diniego `LOADED_BOOT_COMMAND_DRIFT` per `ExecStartPre=/usr/bin/true`. La nuova esecuzione nel guest è pendente. [Test](../tests/test_semantic_lease_kernel_g3_site_composer.py)
+
+## 2 dicembre 2026 · D-091 T2 · retention MCP B-1
+
+Il ramo MCP T2 conferma il sottocomando `migrate-analysis-retention-032`. Deploy usa la fase `mcp-retention-admin-032` e la ricevuta `retention-admin-032.json`. La prova offline con uscita non zero e `UNVERIFIED` conserva il worker nel journal e blocca il batch. Passano 78 test offline tra retention, client di approvazione, configurazione, T2 e guasti di lettura. La matrice dei guasti dell’esecutore copre 437 letture iniettate. [Procedura T2](OUF_MODULE_RELEASE.md#t2-d-091)
+
+## 2 dicembre 2026 · D-091 T2 · correzioni review B-1-b
+
+Ripristinato il caso `HELD` accanto a `UNVERIFIED`. La prova di parità inietta il guasto di lettura del catalogo nella fase amministrativa e nel batch, confronta i diagnostici con l’esecutore di riferimento e verifica la ripresa. Il controllo dei worker per `apply`, `migrate` e `rollback` usa le fasi correnti 032 e batch. Le evidenze locali di preparazione T2 non attestano worker 019 registrati in esercizio. [Test di parità](../tests/test_module_release_no_delta.py) · [Test retention](../tests/test_module_release_retention_032.py)
+
+Passano offline 117 test di retention, parità, configurazione, T2 e approvazione. Una prova richiede `flock` su Linux ed è saltata su Windows. La verifica del catalogo copre quattro letture iniettate fra i due esecutori.

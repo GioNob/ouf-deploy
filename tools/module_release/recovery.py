@@ -44,8 +44,8 @@ def proposal(p, rt):
                 "journal": journal, "frames": frames}
     if "candidateReview" in body:
         proposal["candidateReview"] = body["candidateReview"]
-    if "mcp-retention-admin-019" in body:
-        proposal["mcp-retention-admin-019"] = body["mcp-retention-admin-019"]
+    if "mcp-retention-admin-032" in body:
+        proposal["mcp-retention-admin-032"] = body["mcp-retention-admin-032"]
     return op.reviewed.recovery_review(p, root, body, proposal, old) if op.reviewed.enabled(p) else proposal
 
 

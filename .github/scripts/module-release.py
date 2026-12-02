@@ -11,7 +11,7 @@ from release_review import approval, delta_lines
 
 
 MIGRATION_FIELDS = ("version", "script", "type", "checksum", "success")
-RETENTION_ADMIN = "mcp-retention-admin-019"
+RETENTION_ADMIN = "mcp-retention-admin-032"
 MCP_RETENTION_SCHEMA_VERSION = 31
 
 
@@ -21,7 +21,7 @@ def retention_facts(review):
         pattern = r"sha256:[0-9a-f]{64}" if key == "imageDigest" else r"[0-9a-f]{64}"
         value = review.get(key) if isinstance(review, dict) else None
         if not isinstance(value, str) or not re.fullmatch(pattern, value):
-            raise SystemExit("Revisione retention 019 mancante o non valida")
+            raise SystemExit("Revisione retention 032 mancante o non valida")
         lines.append(f"{key} = {value}")
     return lines
 
@@ -76,7 +76,7 @@ def module_review(summary, module, phase, result, next_phase, plan_migrations):
     images = image_facts(result) if phase in ("plan", "apply") else []
     facts = [f"Modulo {module} · stato {status}", *images, *(delta_lines(result) if phase == "plan" else ())]
     if next_phase == RETENTION_ADMIN:
-        facts.append("Installazione o verifica delle due funzioni di retention 019, del proprietario e dei permessi.")
+        facts.append("Installazione o verifica delle due funzioni di retention 032 e del proprietario. Revoca e verifica di DELETE e TRUNCATE per il ruolo applicativo.")
         facts.extend(retention_facts(result["retentionReview"]))
     algorithm = "HMAC-SHA-256" if result.get("candidateReview", {}).get("commandMac") == "hmac-sha256" else "SHA-256"
     for key, role in (("predecessorCmdSha256", "predecessore"), ("candidateCmdSha256", "candidato")):

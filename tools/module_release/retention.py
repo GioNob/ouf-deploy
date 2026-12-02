@@ -7,10 +7,10 @@ from urllib.parse import parse_qsl, quote, urlencode
 from . import operation as op, postgres
 from .contract import SHA, Held, digest, matches, require
 
-ADMIN = "mcp-retention-admin-019"
+ADMIN = "mcp-retention-admin-032"
 BATCH = "analysis-retention-once"
-COMMAND = {ADMIN: "migrate-analysis-retention-019", BATCH: BATCH}
-RECEIPT = "retention-admin-019.json"
+COMMAND = {ADMIN: "migrate-analysis-retention-032", BATCH: BATCH}
+RECEIPT = "retention-admin-032.json"
 BATCH_ENV = (
     "OUF_ANALYSIS_WORKLOAD", "OUF_ANALYSIS_STATUS_SECONDS", "OUF_ANALYSIS_RESERVATION_DAYS",
     "OUF_ANALYSIS_ATTEMPT_DAYS", "OUF_ANALYSIS_SNAPSHOT_DAYS", "OUF_ANALYSIS_READ_DAYS",
@@ -20,7 +20,7 @@ BATCH_ENV = (
 
 def catalog(rt, doc):
     migration = rt.p["migration"]
-    spec, db = migration["retentionAdmin019"], migration["database"]
+    spec, db = migration["retentionAdmin032"], migration["database"]
     pg = rt.inspect(db["postgresCid"])
     url, app, name = postgres.database_target(db, doc, pg)
     require(app not in (spec["adminRole"], spec["maintenanceRole"], spec["maintenanceLogin"], "ouf_mcp_retention_owner")
@@ -64,7 +64,7 @@ ROLLBACK;"""
 
 
 def binding(p, database_ref):
-    spec = p["migration"]["retentionAdmin019"]
+    spec = p["migration"]["retentionAdmin032"]
     return {"imageDigest": p["ci"]["imageId"], "databaseRef": database_ref,
             "sqlSha256": spec["sqlSha256"], "ownerAclSha256": spec["ownerAclSha256"]}
 
@@ -79,7 +79,7 @@ def verified_routines(spec, rows):
 
 def worker_request(rt, doc, phase, facts):
     migration = rt.p["migration"]
-    db, spec = migration["database"], migration["retentionAdmin019"]
+    db, spec = migration["database"], migration["retentionAdmin032"]
     url, _, _ = postgres.database_target(db, doc, rt.inspect(db["postgresCid"]))
     prefix = "admin" if phase == ADMIN else "maintenance"
     # The reviewed image consumes the role-specific password through libpq's
@@ -191,7 +191,7 @@ def run(p, rt, source, phase, ready):
     require(doc["Id"] == ready["successorCid"] and doc["Image"] == plan["ci"]["imageId"]
             and op.prior_snapshot(p, doc, ready) == ready["successorFrameSha256"] and op.ready(rt, doc, p["readiness"]),
             "RETENTION_CANDIDATE_DRIFT")
-    spec = p["migration"]["retentionAdmin019"]
+    spec = p["migration"]["retentionAdmin032"]
     expected = {"planSha256": source, **plan[ADMIN], "status": "VERIFIED"}
     baseline = op.database_baseline(lambda: op.read(root, "database.private.json"))
     require(digest(baseline) == plan["databaseSha256"], "DATABASE_BASELINE_CHANGED")
