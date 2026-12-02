@@ -316,3 +316,14 @@ class Workflow(unittest.TestCase):
     def test_public_profile_has_only_a_placeholder_for_admin(self):
         profile = json.loads((ROOT / "config/module-release/vertical-mock.example.json").read_bytes())
         self.assertEqual(profile["admin"], {"tokenFile": "<absolute private admin token file>"})
+
+
+class NumericBearerReceipt(unittest.TestCase):
+    def test_numeric_bearer_echoed_in_any_field_is_dropped(self):
+        token = "12345678901234567890123456789012"
+        body = {"schemaVersion": "v2", "nextSince": int(token), "rows": [],
+                "fieldsSha256": "a" * 64, "previousSchemaVersion": "v1"}
+        result = admin.receipt("schema", {"collection": "edicole"}, 200, body, token)
+        self.assertNotIn(token, json.dumps(result))
+        self.assertNotIn("nextSince", result)
+        self.assertEqual(result["expectedRowCount"], 0)

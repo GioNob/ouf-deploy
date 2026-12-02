@@ -242,6 +242,9 @@ def receipt(command, payload, status, body, token):
         result["expectedRowCount"] = len(body["rows"])
     if type(body.get("nextSince")) is int and body["nextSince"] >= 0:
         result["nextSince"] = body["nextSince"]
+    # Final guard on the serialized form: no field, numeric ones included, may carry the bearer.
+    for key in [k for k in result if k != "command" and token in json.dumps(result[k])]:
+        del result[key]
     return result
 
 
