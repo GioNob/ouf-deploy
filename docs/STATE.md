@@ -59,6 +59,14 @@ dall'upgrade. Restano le ricevute guest e la prova del lifecycle e del
 readback reale nella finestra VPS stop → R1.
 [Banco VM](OUF_G3_VM_QUALIFICATION.md#ciclo-di-vita-ammesso-e-ritorno-r1)
 
+Il 63s-m corregge il publisher della fixture R2 dopo il timeout dei due
+start N+2 nella run manuale 46926310147 (34/36). Epoche e lease sono
+pubblicati dopo le due risposte Docker 204, a lock di ammissione
+rilasciato, e verificati dal poll nativo prima dello smoke. Il banco
+applica un budget driver inferiore al watchdog del guest e alla fase R2.
+Verifiche offline eseguite. Restano le ricevute VM e la prova VPS del
+lifecycle reale. [Banco VM](OUF_G3_VM_QUALIFICATION.md#driver-dalla-consegna-sigillata-fino-allo-staging-d-050)
+
 ## Sprint 03/88-c · provenienza del trasporto dopo il merge
 
 Il selettore condiviso da moduli, Gateway e ammissione Semantic applica il fallback solo se `run.pull_requests` è vuota. Richiede la PR unita nel repository approvato, lo stesso ramo della run e la creazione della run entro il merge. L’elenco `state=all` per il ramo deve contenere soltanto la PR attesa, con numero, SHA e repository di testa corrispondenti. Entrambi i lettori rifiutano una risposta con altre pagine. Per Java e Semantic si applicano i controlli sul commit e sull’albero testati. Passano 93 test dei moduli con il timestamp gzip fissato in memoria nella fixture MCP, 66 di Gateway e 40 di Semantic. Saltate 24 prove native. La verifica in esercizio resta pendente. [Selettore](../tools/module_release/provenance.py) · [Test](../tests/test_module_release.py)

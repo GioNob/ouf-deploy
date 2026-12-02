@@ -9,7 +9,6 @@ from pathlib import Path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
-from threading import Thread
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -20,7 +19,7 @@ from live_observer import KEY_REF, SCOPE, install_runtime, put, sign
 from scenario import ADDRESS, create_cohort, install_boot_guard, ordinary_readiness, start_units
 from signing import generate_key
 from window_inputs import rebind
-from window_start import smoke_endpoint
+from window_start import DRIVER_BUDGET_SECONDS, smoke_endpoint
 
 from tools.semantic_authority_mandates import mandates
 from tools.semantic_g3_window import observations
@@ -51,6 +50,7 @@ RUNTIME = "ouf-semantic-admitted-v2"
 STEPS = ("preflight", "delivery", "site", "site-approval", "nft-review", "stop", "stage")
 KEY = ROOT / "key.pem"
 SMOKE_ADDR = ("127.0.0.1", 8443)
+DRIVER_TIMEOUT_SECONDS = DRIVER_BUDGET_SECONDS + 15
 
 
 def emit_file(path, raw):
@@ -344,15 +344,13 @@ def supervise():
         time.sleep(.15)
 
 
-def driver(*args, held=None, status_held=False, window=WINDOW, fixture_start=False, cert=None):
+def driver(*args, held=None, status_held=False, window=WINDOW, cert=None):
     pin = (ROOT / "delivery-pin").read_text().strip()
     script = ROOT / "delivered" / pin / "scripts/g3-window.py"
-    command_line = [sys.executable, "-I", "-B"]
-    if fixture_start:
-        command_line += [ROOT / "window_start.py", "driver"]
+    command_line = [sys.executable, "-I", "-B", ROOT / "window_start.py", "driver"]
     env = None if cert is None else {**os.environ, "SSL_CERT_FILE": str(cert)}
     result = subprocess.run([*command_line, script, "--window", window, *args],
-                            capture_output=True, env=env, timeout=115 if cert else 90)
+                            capture_output=True, env=env, timeout=DRIVER_TIMEOUT_SECONDS)
     row = api.document(result.stdout)
     expected = result.returncode == 0 and row["status"] != "HELD" if held is None else (
         result.returncode == 1 and row == {"status": "HELD", "missing": held})
@@ -524,22 +522,30 @@ def run_step(step, expected, **options):
     return result["result"]
 
 
-def fixture_start_readback(number):
-    # Publish the process epochs and lease for the disposable runc cohort.
-    deadline = time.monotonic() + 50
-    while True:
-        rows = cohort()
-        if all(row["running"] and row["pid"] > 1 for row in rows.values()):
-            break
-        api.need(time.monotonic() < deadline, "VM_GOVERNED_START_TIMEOUT")
-        time.sleep(.15)
+def fixture_start_readback(before):
+    number = before["authorization"]["sequence"]
+    candidates = before["candidates"]
+    rows = cohort()
+    api.need(number == baseline_sequence() + 2 and rows.keys() == candidates.keys()
+             and all(row["id"] == candidates[role]["cid"] and row["running"]
+                     and row["status"] == "running" and row["pid"] > 1 and row["restart"] == "no"
+                     and candidates[role]["epoch"]["epoch"] == 1
+                     and candidates[role]["epoch"]["state"] == "DELETED"
+                     for role, row in rows.items()), "VM_GOVERNED_START_COHORT")
     _, receipt, owner = observations.selected(POINTER)
     journal = Path(owner["journalFile"])
-    payload = load(CHAIN / f"{number}.json")
-    with api.lock(owner["commonLockFile"]):
-        state = load(journal)
-        api.need(receipt["generation"] == 2 and state["state"] == "QUIESCED"
+    payload = api.document(api.private(CHAIN / f"{number}.json", before["authorization"]["sha256"]))
+    with install_common.operation_locks(INSTALL, sorted(row["id"] for row in rows.values())), \
+            api.lock(owner["commonLockFile"]):
+        state = api.private(journal)
+        decoded = api.document(state)
+        supervisor = load(STATUS)
+        api.need(receipt["generation"] == before["leaseKernel"]["generation"] == 2
+                 and decoded["state"] == "QUIESCED" and decoded["leaseAuthorized"] is False
                  and not transition.fence_path(POINTER).exists(), "VM_START_FINALIZE_REQUIRED")
+        api.need(supervisor["state"] == "WAITING" and supervisor["reason"] == "EPOCH_NOT_LIVE"
+                 and supervisor["authorizationSequence"] == number
+                 and supervisor["epochs"] == dict.fromkeys(rows), "VM_START_SUPERVISOR_WAITING")
         epoch_rows(rows, number, 2)
         kernel = owner["kernel"]
         batch = "".join(f"add table {family} {r['tableName']}\n"
@@ -548,37 +554,15 @@ def fixture_start_readback(number):
                          f"{{ {ADDRESS} timeout {flow['leaseSeconds']}s }}\n"
                          for family in ("inet", "bridge") for i, flow in enumerate(kernel["providerFlows"]))
         api.command(binary("nft"), ["-f", "-",], batch.encode())
-        D.atomic(journal, {**state, "state": "LEASE_READY", "leaseAuthorized": True,
-                           "leaseAddresses": [[ADDRESS] for _ in kernel["providerFlows"]]})
-        D.atomic(STATUS, {**load(STATUS), "state": "ACTIVE", "reason": "VM_COHORT_ACTIVE",
+        api.cas(journal, state, api.canonical({**decoded, "state": "LEASE_READY", "leaseAuthorized": True,
+                                              "leaseAddresses": [[ADDRESS] for _ in kernel["providerFlows"]]}))
+        D.atomic(STATUS, {**supervisor, "state": "ACTIVE", "reason": "VM_COHORT_ACTIVE",
                           "epochs": dict.fromkeys(rows, 2), "activationsLastHour": 1,
-                          "authorizationSequence": number, "semanticEpoch": api.digest(rows)})
+                          "semanticEpoch": api.digest(rows), "updatedAt": int(time.time())})
 
 
 def start_and_smoke(number, head, pointer):
-    # Keep the verified unit installed while the BusyBox fixture supplies the
-    # epoch and lease readback owned by the real lifecycle on the VPS.
-    _, _, owner = observations.selected(POINTER)
-    with install_common.operation_locks(INSTALL, sorted(load(ROOT / "cids.json").values())), \
-            api.lock(owner["commonLockFile"]):
-        pid = int(command("systemctl", "show", SUPERVISOR, "--property=MainPID", "--value"))
-        api.need(pid > 1, "VM_SUPERVISOR_PID")
-        os.kill(pid, signal.SIGSTOP)
-    errors = []
-
-    def publish():
-        try:
-            fixture_start_readback(number)
-        except Exception as error:
-            errors.append(error)
-
-    worker = Thread(target=publish, daemon=True)
-    worker.start()
-    try:
-        start = run_step("start", "SEMANTIC_PROVIDER_R3_STARTED", fixture_start=True)
-    finally:
-        worker.join(timeout=55)
-    api.need(not worker.is_alive() and not errors, "VM_START_FIXTURE_READBACK")
+    start = run_step("start", "SEMANTIC_PROVIDER_R3_STARTED")
     native = load(Path(start["native"]["path"]))
     api.need(native["dockerStartRequests"] == 2 and start["head"] == head
              and start["sequence"] == number and start["epochs"] == dict.fromkeys(("adapter", "southbound"), 2),
@@ -818,6 +802,12 @@ if __name__ == "__main__":
         supervise_return(*sys.argv[2:])
     elif phase == "stop-epochs":
         publish_stop_epochs()
+    elif phase == "start-readback":
+        try:
+            fixture_start_readback(api.document(sys.stdin.buffer.read()))
+        except Exception as error:
+            print(D.reason(error))
+            raise SystemExit(1)
     elif phase == "observe":
         print(json.dumps(snapshot()))
     else:

@@ -584,6 +584,69 @@ class G3ScenarioTests(unittest.TestCase):
                     with self.assertRaisesRegex(vm.install_common.A.OperationDenied, "R3_SUPERVISOR_READBACK_TIMEOUT"):
                         vm.install_common.service_readback(None, "active", json.loads(raw), 24, retained_history=True)
 
+    def test_return_start_fixture_publishes_before_validated_readback(self):
+        import window_start as vm
+        from test_semantic_provider_r3_operate import O, arguments, observation, successful
+
+        args = arguments(timeout_seconds=vm.START_TIMEOUT_SECONDS, plan_sha256="b" * 64)
+        before = observation()
+        for row in before["candidates"].values():
+            row["epoch"] = {"epoch": 1, "state": "DELETED", "live": False}
+        before["authorization"]["sequence"] = 26
+        before["leaseKernel"] = {"generation": 2}
+        after = successful("start", before)
+        after["authorization"] = before["authorization"]
+        after["supervisor"].update(authorizationSequence=26, semanticEpoch="a" * 64)
+
+        ready = {"dockerStartRequests": 2, "requestErrors": []}
+        report = ready.copy()
+        publish = Mock()
+
+        def readback(*_, **__):
+            self.assertEqual(O.arguments(sys.argv[1:]).timeout_seconds, vm.START_TIMEOUT_SECONDS)
+            O.poll(args, before, report)
+
+        order = Mock()
+        order.attach_mock(publish, "publish")
+        order.observe.return_value = after
+        with (patch.object(O, "observe", order.observe),
+              patch.object(vm.runpy, "run_path", side_effect=readback),
+              patch.object(sys, "argv", [])):
+            bindings = [part for key, value in vars(args).items()
+                        if value is not None and key != "timeout_seconds"
+                        for part in ("--" + key.replace("_", "-"), str(value))]
+            vm.operate("operate.py", ["--apply", *bindings], publish)
+            self.assertEqual(report["lastObservation"], after)
+        publish.assert_called_once_with(before)
+        self.assertEqual([call[0] for call in order.mock_calls], ["publish", "observe"])
+
+        for error in ({"requestErrors": [{"reason": "R3_DOCKER_REQUEST_FAILED"}]},
+                      {"deniedRequest": {"reason": "G3_BINDING"}}):
+            with self.subTest(error=error):
+                report = {**ready, **error}
+                publish.reset_mock()
+                with (patch.object(O, "poll") as poll, patch.object(sys, "argv", []),
+                      patch.object(vm.runpy, "run_path", side_effect=lambda *a, **k: O.poll(args, before, report))):
+                    vm.operate("operate.py", ["--action", "start"], publish)
+                publish.assert_not_called()
+                poll.assert_called_once_with(args, before, report)
+
+    def test_native_driver_uses_an_internal_budget_below_guest_watchdog(self):
+        import native_window as vm
+        import window_start as start
+
+        def entry(*_, **__):
+            self.assertLess(vm.cli.STOP_APPLY_SECONDS, vm.DRIVER_TIMEOUT_SECONDS)
+            for requested, expected in ((None, start.DRIVER_BUDGET_SECONDS),
+                                        (vm.cli.STOP_APPLY_SECONDS, vm.cli.STOP_APPLY_SECONDS)):
+                now = int(vm.time.time())
+                window = vm.cli.Window({"opensAt": now - 1, "closesAt": now + 1200}, budget_seconds=requested)
+                self.assertAlmostEqual(window.remaining(), expected, delta=1)
+                self.assertLess(expected, vm.DRIVER_TIMEOUT_SECONDS)
+
+        with patch.object(start.runpy, "run_path", side_effect=entry), patch.object(sys, "argv", []):
+            start.driver("g3-window.py", ["apply", "start"])
+
     def test_manifest_includes_real_sources_and_phase_scripts(self):
         suite, spec = contract("g3/nft-before-pointer-cas")
         self.assertEqual(spec["cases"]["nft-before-pointer-cas"], "reset")

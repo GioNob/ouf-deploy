@@ -82,6 +82,21 @@
       "fixtureCorrection": "The upgraded guest unit publishes WAITING/EPOCH_NOT_LIVE for N+2 with zero renewals.",
       "realLifecycleQualification": "VPS stop then R1"
     },
+    "nativeStartReadbackTask63sM": {
+      "status": "OFFLINE_TESTS_PASS_VM_PENDING",
+      "baseline": "14ed16ae",
+      "manualVmRun": 46926310147,
+      "passedScenarios": 34,
+      "totalScenarios": 36,
+      "failedScenarios": ["g3/window-native-signed", "g3/window-reboot-post-cas"],
+      "failure": "Guest watchdog expired during N+2 apply start after 90 seconds, before the native readback result and smoke.",
+      "fixtureCorrection": "Publish STARTED epochs and the ACTIVE lease after both Docker 204 responses and release of the submission lock, then run native readback.",
+      "startEngineAndReadbackTimeoutSecondsEach": 35,
+      "driverBudgetSeconds": 100,
+      "guestWatchdogSeconds": 115,
+      "r2PhaseTimeoutSeconds": 300,
+      "realLifecycleQualification": "VPS stop then R1 pending"
+    },
     "nativePathsPending": ["guest receipts for both N+2 returns", "forward through smoke", "VPS stop then R1 with admitted runtime and live supervisor"],
     "runtimeApply": false
   },

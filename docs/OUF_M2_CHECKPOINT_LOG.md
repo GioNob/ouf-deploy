@@ -977,3 +977,14 @@ L'unità aggiornata nel guest ora pubblica il readback di fixture per N+2.
 Le ricevute guest restano pendenti. Il lifecycle e il readback del
 supervisore reale rientrano nella finestra VPS stop → R1.
 [Banco VM](OUF_G3_VM_QUALIFICATION.md#ciclo-di-vita-ammesso-e-ritorno-r1)
+
+## 2 dicembre 2026 · sprint-03/63s-m · readback dello start N+2
+
+La run manuale 46926310147 su `14ed16ae` passa 34 casi su 36. Entrambi
+i ritorni R2 arrivano a `apply start` e il watchdog scade a 90 s prima
+dello smoke. Il publisher R2 ora scrive le evidenze dopo le due risposte
+Docker 204 e a lock di ammissione rilasciato. Il poll originale applica
+i controlli R3. I limiti sono 100 s per il driver, 115 s per il watchdog
+guest e 300 s per la fase R2. Le verifiche offline passano. Restano la
+riesecuzione VM e la qualifica VPS del lifecycle reale.
+[Fixture](../tests/vm/g3/window_start.py) · [Banco VM](OUF_G3_VM_QUALIFICATION.md)

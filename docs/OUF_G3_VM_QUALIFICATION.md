@@ -143,14 +143,27 @@ e lease. Lo smoke usa il client consegnato e un endpoint MCP HTTPS locale
 che verifica lo stato live su N+2 a ogni chiamata. Le ricevute a due boot
 restano da raccogliere.
 
+Nella run manuale 46926310147 su `14ed16ae`, 34 casi su 36 passano.
+Entrambi i ritorni R2 raggiungono `apply start` dopo il finalize e il
+watchdog del guest interrompe il driver a 90 s, prima dello smoke. Il
+publisher asincrono poteva concorrere con il lock di ammissione e teneva
+le proprie eccezioni fino all'uscita del driver. Il log termina prima del
+readback nativo e lascia indeterminato l'esito delle singole richieste.
+La fixture ora pubblica le due epoche `STARTED`, lo stato `ACTIVE` e
+il lease dopo due risposte Docker 204 e dopo il rilascio del lock. Il poll
+nativo verifica le evidenze pubblicate. `operate` registra nella ricevuta
+gli eventuali errori di pubblicazione. Ogni deadline Engine/readback
+dello start di fixture è di 35 s. Il banco limita il driver a 100 s
+(80 s per lo stop), poi applica un watchdog a 115 s. La fase R2 ha 300 s.
+
 Il banco nativo 63s registra runc sotto il nome di R3 e usa un cohort
 BusyBox con rete `none`. Lo stop chiude le epoche con un writer del banco
 e la quiescenza iniziale è pubblicata da un supervisore di fixture.
 Al ritorno R2 il supervisore di fixture avviato dall'unità aggiornata
 pubblica il readback `WAITING/EPOCH_NOT_LIVE` per N+2, con epoche assenti
 e zero rinnovi. L'upgrade verifica l'unità systemd e il file di stato con
-lo stesso controllo usato sul VPS. Il readback del supervisore reale
-rientra nella prova VPS stop → R1.
+lo stesso controllo usato sul VPS. Il ciclo start e il readback del
+supervisore reale rientrano nella prova VPS stop → R1, ancora pendente.
 Il generatore dell'unità apre già in scrittura lo stato del supervisore,
 il parent del journal e il common lock sotto `ProtectSystem=full`.
 Per la qualifica con lifecycle reale occorrono anche il wrapper ammesso
