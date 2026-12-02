@@ -40,6 +40,14 @@
       "operateStopTimeoutSeconds": 40,
       "fixtureCorrection": "The runtime fixture publishes terminal epochs after Docker exit. The supervisor retains ProtectSystem=full and publishes quiescence in its writable paths."
     },
+    "fixtureStatusTask63sH": {
+      "status": "FIXED_LOCALLY_VM_PENDING",
+      "failedCiRevision": "e6aee45c",
+      "failure": "WINDOW_EVIDENCE_TYPEERROR",
+      "cause": "The fixture Window wrapper rejected the CLI budget_seconds keyword before reading the receipt.",
+      "firstStatusSimulation": {"status": "READY", "next": "preflight", "exitCode": 0},
+      "simulationScope": "Fixture-generated window.json through the CLI with Linux-only primitives mocked"
+    },
     "nativePathsPending": ["guest receipts for both N+2 returns", "forward through smoke"],
     "runtimeApply": false
   },

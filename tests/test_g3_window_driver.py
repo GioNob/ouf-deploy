@@ -98,6 +98,25 @@ class Transitions(unittest.TestCase):
         self.assertEqual(D.return_kind(state, live), "next-successor")
 
 
+class WindowReceipt(unittest.TestCase):
+    def test_rejects_malformed_receipt_types_before_using_clock(self):
+        valid = {"opensAt": 99, "closesAt": 200}
+        for value, reason in (
+            ([], "WINDOW_DOCUMENT"),
+            ({"closesAt": 200}, "WINDOW_TIMES"),
+            ({**valid, "opensAt": True}, "WINDOW_TIMES"),
+            ({**valid, "closesAt": "200"}, "WINDOW_TIMES"),
+            ({**valid, "closesAt": 200.0}, "WINDOW_TIMES"),
+            ({**valid, "stateParent": []}, "WINDOW_STATE_PARENT"),
+            ({**valid, "stateParent": None}, "WINDOW_STATE_PARENT"),
+        ):
+            with self.subTest(value=value):
+                clock = Mock()
+                with self.assertRaisesRegex(D.Held, f"^{reason}$"):
+                    D.Window(value, clock, clock)
+                clock.assert_not_called()
+
+
 class Custody(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()

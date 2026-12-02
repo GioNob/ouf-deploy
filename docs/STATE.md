@@ -25,6 +25,10 @@ da un'unità con `/etc` in sola lettura. Il 63s-g sposta quelle scritture nel
 processo di fixture del runtime e lascia al supervisore la quiescenza. Il
 driver limita `apply stop` a 80 secondi o alla chiusura della finestra, se
 precedente. Verifiche offline eseguite, ricevute guest ancora pendenti.
+Il 63s-h allinea il wrapper del banco al parametro `budget_seconds` della
+CLI e valida i tipi della ricevuta prima di calcolare le scadenze. Il
+primo `status` simulato sulla `window.json` del banco restituisce `READY`
+con `next=preflight`. La riesecuzione dei casi nel guest resta pendente.
 [Guida operatore](OUF_G3_WINDOW_DRIVER.md) · [Banco VM](OUF_G3_VM_QUALIFICATION.md#driver-dalla-consegna-sigillata-fino-allo-staging-d-050)
 
 ## Sprint 03/88-c · provenienza del trasporto dopo il merge

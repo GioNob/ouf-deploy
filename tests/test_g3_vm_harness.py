@@ -217,6 +217,59 @@ class BootWaitTests(unittest.TestCase):
         self.assertEqual(self.now, 103)
 
 
+class WindowEntryTests(unittest.TestCase):
+    def setUp(self):
+        source = VM.parents[1]
+        self.enterContext(patch.object(sys, "path", [str(VM / "g3"), str(source), *sys.path]))
+        self.enterContext(patch.object(sys, "argv", sys.argv[:]))
+        import window_driver as vm
+
+        self.vm = vm
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.multiple(vm, ROOT=self.root, SOURCE=source, WINDOW=self.root / "window.json"))
+
+    def test_fixture_window_wrapper_forwards_stop_budget(self):
+        vm = self.vm
+        receipt = {"opensAt": 99, "closesAt": 200}
+        budget = vm.cli.STOP_APPLY_SECONDS
+
+        def check_window(*args, **kwargs):
+            vm.cli.Window(receipt, budget_seconds=budget)
+
+        with patch.object(vm.runpy, "run_path", side_effect=check_window), \
+                patch.object(vm.D, "Window", wraps=vm.D.Window) as constructor:
+            vm.entry(["apply", "stop"])
+        constructor.assert_called_once_with(receipt, budget_seconds=budget)
+
+    def test_first_status_reads_window_generated_by_fixture(self):
+        vm = self.vm
+        boot = SimpleNamespace(platform="linux", flags=SimpleNamespace(isolated=True, dont_write_bytecode=True))
+
+        def private(path, expected=None):
+            raw = Path(path).read_bytes()
+            if expected is not None:
+                self.assertEqual(vm.D.B.sha(raw), expected)
+            return raw
+
+        stdout = StringIO()
+        with patch.object(vm.D.B, "write_once", side_effect=lambda path, raw: path.write_bytes(raw)), \
+                patch.object(vm.D.B, "sync"), patch.object(vm.D.B, "safe", side_effect=Path), \
+                patch.object(vm.D.B, "private", side_effect=private), patch.object(vm.cli, "sys", boot), \
+                patch.object(vm.os, "geteuid", return_value=0, create=True), \
+                patch.object(vm.os, "getegid", return_value=0, create=True), patch.object(vm.os, "umask"), \
+                patch.object(vm.cli, "custody", return_value=nullcontext(0)), \
+                patch.object(vm.cli, "alarm", return_value=nullcontext()), \
+                patch.object(vm.J, "current_boot_id", return_value=FIRST), redirect_stdout(stdout):
+            vm.prepare_fixture("window-forward")
+            with self.assertRaises(SystemExit) as result:
+                vm.entry(["status"])
+        status = json.loads(stdout.getvalue())
+        self.assertEqual(result.exception.code, 0, status)
+        self.assertEqual((status["status"], status["next"]), ("READY", "preflight"))
+        self.assertEqual(status["live"]["bootId"], FIRST)
+        self.assertFalse(any(self.root.glob("g3-*")))
+
+
 class G3ScenarioTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

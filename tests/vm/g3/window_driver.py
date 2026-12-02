@@ -174,11 +174,12 @@ def entry(args):
         if path.name == "receipt.json":
             cut("after-driver-receipt")
 
-    def window(value):
+    def window(value, *, budget_seconds=None):
         if args[:2] == ["apply", "smoke"] and load(fields("case"))["name"] == "window-expiry":
-            offset = value["closesAt"] - time.time() - 3
-            return D.Window(value, clock=lambda: time.time() + offset)
-        return D.Window(value)
+            started = time.time()
+            return D.Window(value, clock=lambda: value["closesAt"] - 3 + (time.time() - started),
+                            budget_seconds=budget_seconds)
+        return D.Window(value, budget_seconds=budget_seconds)
 
     with patch.object(cli, "Host", Fixture), patch.object(cli, "Window", window), patch.object(D, "atomic", atomic):
         sys.argv = [str(SOURCE / "scripts/g3-window.py"), "--window", str(WINDOW), *args]
@@ -238,13 +239,17 @@ def observation():
     return {"bootId": J.current_boot_id(), "live": load(fields("live")), "effects": load(fields("effects"))}
 
 
-def pre(case):
+def prepare_fixture(case):
     D.atomic(fields("case"), {"name": case})
     now = int(time.time())
     D.atomic(WINDOW, {"opensAt": now - 1, "closesAt": now + 600})
     D.atomic(fields("live"), {"head": 1, "pointer": 1, "generation": 2, "runtime": 1, "stopped": False,
                              "inhibited": False, "lease": True, "smoke": None})
     D.atomic(fields("effects"), {"emissions": [], "starts": [], "stops": 0, "swaps": []})
+
+
+def pre(case):
+    prepare_fixture(case)
     if case == "window-r1":
         until("issue")
         assert do("return")["status"] == "ORIGINAL"

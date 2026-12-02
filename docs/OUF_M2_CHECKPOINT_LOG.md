@@ -923,3 +923,14 @@ Il sigillo candidato include la CLI del ritorno R2 e il binding del binario
 Python risolto. Il diniego `BROKER_LIVE_CREATED_STATE_DRIFT` è quello
 atteso per la prima epoca nel test di coorte. La prova VM resta pendente.
 [Fixture](../tests/vm/g3/native_window.py) · [Sigilli](../tests/fixtures/r3-g3-candidate-source-sha256.json)
+
+## 2 dicembre 2026 · sprint-03/63s-h · primo status del banco
+
+Su `e6aee45c` il wrapper del banco rifiuta `budget_seconds` prima di
+leggere la ricevuta e la CLI restituisce `WINDOW_EVIDENCE_TYPEERROR`.
+Il wrapper inoltra ora il budget. Il driver valida l'oggetto JSON, i
+timestamp interi e il tipo dell'eventuale `stateParent`. I test riproducono
+il TypeError e il diniego prima della correzione. Con la `window.json`
+generata dal banco, il primo `status` simulato restituisce `READY` con
+`next=preflight` e codice 0. La prova nel guest resta pendente.
+[Test del banco](../tests/test_g3_vm_harness.py) · [Test del driver](../tests/test_g3_window_driver.py)

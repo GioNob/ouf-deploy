@@ -73,13 +73,15 @@ def return_kind(state, live):
 
 class Window:
     def __init__(self, value, clock=time.time, monotonic=time.monotonic, *, budget_seconds=None):
+        require(isinstance(value, dict), "WINDOW_DOCUMENT")
+        self.opens = value.get("opensAt")
+        self.closes = value.get("closesAt")
+        require(type(self.opens) is int and type(self.closes) is int and 0 <= self.opens < self.closes,
+                "WINDOW_TIMES")
+        require("stateParent" not in value or isinstance(value["stateParent"], str), "WINDOW_STATE_PARENT")
         self.value = value
         self.clock = clock
         self.monotonic = monotonic
-        self.opens = value["opensAt"]
-        self.closes = value["closesAt"]
-        require(type(self.opens) is int and type(self.closes) is int and 0 <= self.opens < self.closes,
-                "WINDOW_TIMES")
         started = monotonic()
         self.deadline = started + (self.closes - clock())
         self.apply_deadline = None if budget_seconds is None else started + budget_seconds
