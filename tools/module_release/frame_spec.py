@@ -78,10 +78,7 @@ def bind_shape(entry, roots, profile):
         check(disjoint(source, [PurePosixPath(Path(value).as_posix())]), "BIND_SOURCE_DENIED")
     check(entry["mode"] in ("ro", "rw", "dirRo") and ("sha256" not in entry or
           entry["mode"] == "ro" and matches(SHA, entry["sha256"])), "INVALID_BIND_MODE")
-    mount = {"Type": "bind", "Source": str(source), "Target": str(target), "ReadOnly": entry["mode"] != "rw"}
-    if entry["mode"] == "dirRo":
-        mount["BindOptions"] = {"NonRecursive": True}
-    return mount
+    return bind_mount(entry, source, target)
 
 
 def bind_facts(entry, roots, *, profile, writable_uid=None, writable_groups=()):
@@ -103,12 +100,7 @@ def bind_facts(entry, roots, *, profile, writable_uid=None, writable_groups=()):
             check(info.st_uid == 0 and not info.st_mode & 0o022, "BIND_PARENT_CUSTODY")
         fd = opened(parts[-1], os.O_RDONLY | os.O_NONBLOCK, fd)
         info = os.fstat(fd)
-        owners = {0} if mount["ReadOnly"] or writable_uid is None else {0, writable_uid}
-        if entry["mode"] == "dirRo":
-            # The first-install service UID may own the shared directory leaf.
-            # Its root-owned ancestors still protect the mount source pathname.
-            check(writable_uid is not None and stat.S_ISDIR(info.st_mode), "BIND_SHARED_RO_DIRECTORY_REQUIRED")
-            owners.add(writable_uid)
+        owners = bind_owners(entry, mount, info, writable_uid)
         shared = not mount["ReadOnly"] and info.st_gid in writable_groups
         check(info.st_uid in owners and not info.st_mode & (0o002 if shared else 0o022)
               and (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)), "BIND_SOURCE_CUSTODY")
@@ -263,3 +255,20 @@ def build_create(spec, image_facts, plan_sha256) -> dict:
     from .contract import validate_profile_options
     validate_profile_options(spec, check=check)
     return _build_create(spec, image_facts, plan_sha256)
+
+
+def bind_mount(entry, source, target):
+    mount = {"Type": "bind", "Source": str(source), "Target": str(target), "ReadOnly": entry["mode"] != "rw"}
+    if entry["mode"] == "dirRo":
+        mount["BindOptions"] = {"NonRecursive": True}
+    return mount
+
+
+def bind_owners(entry, mount, info, writable_uid):
+    owners = {0} if mount["ReadOnly"] or writable_uid is None else {0, writable_uid}
+    if entry["mode"] == "dirRo":
+        # The first-install service UID may own the shared directory leaf.
+        # Its root-owned ancestors still protect the mount source pathname.
+        check(writable_uid is not None and stat.S_ISDIR(info.st_mode), "BIND_SHARED_RO_DIRECTORY_REQUIRED")
+        owners.add(writable_uid)
+    return owners
