@@ -813,7 +813,7 @@ class InvalidDeltaTest(unittest.TestCase):
         def cli(kind, phase):
             profile = first if kind == "module-install" else p
             if phase in retention.COMMAND:
-                profile = dict(p, migration=dict(p["migration"], retentionAdmin019={}))
+                profile = dict(p, migration=dict(p["migration"], retentionAdmin032={}))
             output, _, _ = executor_with_busy_lock(fixture.ROOT, mandate, profile, operation_name=kind, phase=phase)
             self.assertEqual(output, (1, "", reason + "\n"))
 

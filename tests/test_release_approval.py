@@ -135,7 +135,7 @@ class Approval(unittest.TestCase):
                 self.client("onboarding-module-release", "intent", MODULE="onboarding", RETURN_PLAN=value)
 
     def test_mcp_retention_client_and_approval_paths(self):
-        wf, admin, batch = "mcp-module-release", "mcp-retention-admin-019", "analysis-retention-once"
+        wf, admin, batch = "mcp-module-release", "mcp-retention-admin-032", "analysis-retention-once"
         env = dict(MODULE="mcp")
         facts = [f"{key} = {value}" for key, value in RETENTION.items()]
         plan = dict(status="PLANNED", digest=STAMP, retentionReview=RETENTION,
@@ -146,14 +146,14 @@ class Approval(unittest.TestCase):
         self.assertEqual(self.client(wf, "plan", train_plan, **env)[2]["retention"], "false")
         for phase in ("apply", "migrate"):
             ready = dict(status="READY", digest=STAMP, retentionReview=RETENTION)
-            self.review(self.client(wf, phase, ready, **env), admin, *facts)
-        self.review(self.client(wf, "intent", RETURN_PLAN="", RETENTION_PLAN=STAMP, **env), admin, STAMP)
+            self.review(self.client(wf, phase, ready, **env), admin, "DELETE e TRUNCATE", *facts)
+        self.review(self.client(wf, "intent", RETURN_PLAN="", RETENTION_PLAN=STAMP, **env), admin, STAMP, "DELETE e TRUNCATE")
         receipt = dict(**RETENTION, status="VERIFIED", planSha256=STAMP)
         response = dict(digest=STAMP, status="VERIFIED", retentionReview=receipt)
         self.review(self.client(wf, admin, response, **env), batch, "Un solo batch di retention", *facts)
         done = dict(response, status="SUCCEEDED")
         self.assertEqual(self.client(wf, batch, done, **env)[2], {"digest": STAMP, "status": "SUCCEEDED"})
-        for phase, result in (("plan", dict(plan, retentionReview=None)), (admin, dict(response, status="READY")),
+        for phase, result in (("plan", dict(plan, retentionReview=None)), (admin, dict(response, status="UNVERIFIED")),
                               (admin, dict(response, retentionReview=dict(receipt, planSha256="f"*64))),
                               (batch, dict(done, retentionReview=dict(receipt, status="HELD")))):
             with self.subTest(phase=phase), self.assertRaises(SystemExit):
