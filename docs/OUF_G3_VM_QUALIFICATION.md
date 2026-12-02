@@ -72,6 +72,8 @@ Per ogni caso il runner salva `ssh-state.json` con tre letture su connessioni SS
 
 `bash tests/vm/run-scenario.sh g3/nft-before-pointer-cas` usa le fasi in `migration-63l.sh` e il manifesto delle sorgenti del banco. Il runner usa lo stesso disco nei due boot e verifica che gli UUID kernel letti via SSH siano distinti.
 
+Prima del caso, l'host prepara un clone locale superficiale del commit del runner e vincola copia e pin al manifesto di trasporto. Nel guest il wrapper 63o pubblica la consegna root per quel commit. La fase pre ripete la consegna, confronta file e digest con i blob Git, verifica i permessi e carica le CLI dal solo albero consegnato. Il digest del manifesto compare in `pre.json` sotto `details.sourceDelivery`.
+
 1. Il writer 63l pianifica e prepara g3 da una g2 quiescente. Il banco verifica il rifiuto del CAS mentre N è corrente. Poi pubblica N+1 con una chiave Ed25519 effimera, rilegge la catena con l’autenticatore di produzione e verifica `supersedes = hash(N)`. Dopo il readback nft, la verifica della ricevuta durevole e la rilettura di N+1 sotto lock, l’adattatore interrompe `cas_pointer` prima della scrittura. Start e rinnovo sono inibiti. Il runner salva la ricevuta pre sull’host e invia il reset QMP. Le sincronizzazioni del writer garantiscono la persistenza dei file della migrazione. I file iniziali della fixture sono sincronizzati prima del plan.
 2. Nel secondo boot il lettore SSH osserva il puntatore g2 invariato e la sola coppia g2 ricostruita vuota. Il banco verifica journal `BLOCKED/false/false`, due invocazioni riuscite del guard, readiness Docker e rifiuto di testa g3 con kernel g2. Il writer rilegge N+1, riqualifica le tabelle nel nuovo boot e pubblica il puntatore candidato con lo stesso digest previsto prima del reset. La catena, incluse entrambe le firme, è identica. Una seconda chiamata a switch conferma l’idempotenza.
 3. Con g3 selezionata, il banco verifica il diniego di testa g2 con kernel g3 e l’archiviazione esatta del journal g3 del primo boot. Applica la riconciliazione, verifica il binding di upgrade con il controllo R3 e lo pubblica nella fixture. Il finalize del 63l rimuove la coppia g2 e rilascia l’inibizione. Il supervisore della fixture resta in attesa con gli stessi CID fermi.
@@ -82,6 +84,7 @@ Il caso usa nft, systemd, Docker, il dispatcher, i runner g2 e g3, i lock e il w
 
 ```sh
 python3 -I -B -m unittest discover -s tests -p 'test_g3_vm_harness.py'
+python3 -I -B -m unittest discover -s tests -p 'test_r3_g3_delivery.py'
 ```
 
 La suite controlla il protocollo, il manifesto delle sorgenti, la matrice e il confronto con le letture SSH. I risultati con Docker, systemd e nft reali si registrano dopo il giro ospitato.

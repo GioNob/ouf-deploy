@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from delivery_check import exercise_delivery
 from observe import (CLAIM, G2, G3, GUARD, NEXT, OLD, R3, ROLES, ROOT, STATUS, SUPERVISOR,
                      boot_id, cohort, command, load, snapshot, unit, versions)
 from scenario import (POINTER, accepted_denials, api, closed, compiler_inputs, create_cohort,
@@ -332,6 +333,7 @@ def persist_fixture(key_directory):
 
 
 def pre(receipt):
+    receipt["details"]["sourceDelivery"] = exercise_delivery(ROOT)
     command("systemctl", "mask", "--now", "nftables.service")
     cgroups = create_cohort()
     with TemporaryDirectory(dir=ROOT) as temp:
