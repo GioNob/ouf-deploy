@@ -184,6 +184,34 @@ class Custody(unittest.TestCase):
         driver.state["selected"] = {"plan": ref, "approved": False}
         return ref["sha256"]
 
+    def test_g3_status_after_reboot_with_stage_recorded(self):
+        driver, backend = self.stopped_window("g3")
+        driver.apply("stage", driver.plan("stage")["planSha256"])
+        self.assertEqual(driver.status()["return"], "original")
+        backend.frames["bootId"] = "b"
+
+        status = D.Driver(driver.root, driver.seal, driver.window, backend).status()
+        self.assertEqual((status["status"], status["next"], status["return"]), ("READY", "issue", None))
+        self.assertNotIn("missing", status)
+        self.assertEqual(status["evidence"]["stage"]["live"]["bootId"], "a")
+        self.assertEqual(status["live"]["bootId"], "b")
+
+    def test_qualification_status_holds_after_stop_boot_changes(self):
+        for r1_selected in (False, True):
+            with self.subTest(r1_selected=r1_selected):
+                driver, backend = self.stopped_window(D.QUALIFICATION)
+                stop = driver.state["done"]["stop"]
+                if r1_selected:
+                    driver.apply("return", driver.plan("return")["planSha256"])
+                backend.frames["bootId"] = "b"
+
+                status = driver.status()
+                self.assertEqual((status["status"], status["missing"], status["next"], status["return"]),
+                                 ("HELD", "R1_STOP_BOOT_CHANGED", None, None))
+                evidence = status["history"][0]["done"] if r1_selected else status["evidence"]
+                self.assertEqual(evidence["stop"], stop)
+                self.assertEqual(status["live"]["bootId"], "b")
+
     def test_qualification_rejects_each_forbidden_step_even_with_matching_digest(self):
         driver, backend = self.stopped_window(D.QUALIFICATION)
         status = driver.status()
@@ -280,7 +308,11 @@ class Custody(unittest.TestCase):
                             with self.assertRaisesRegex(D.Held, f"^{expected}$"):
                                 driver.apply(step, digest)
                             recover.assert_not_called()
-                        self.assertEqual(driver.status()["missing"], expected)
+                        status = driver.status()
+                        if mode == D.QUALIFICATION:
+                            self.assertEqual((status["status"], status["missing"]), ("HELD", expected))
+                        else:
+                            self.assertEqual(status["status"], "READY")
                         self.assertEqual(backend.calls, before)
 
     def test_recorded_r1_start_apply_checks_the_original_boot(self):

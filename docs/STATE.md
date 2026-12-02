@@ -82,6 +82,12 @@ dello stop prima della selezione e dello start. Il caso
 Restano la ricevuta guest e la prova VPS con runtime e supervisore reali.
 [Guida operatore](OUF_G3_WINDOW_DRIVER.md#prova-di-qualifica-stopr1)
 
+Nella run 46934790657, `g3/window-native-stage` si ferma dopo il reboot con
+`R1_STOP_BOOT_CHANGED` in `status`. Il 63s-p omette R1 quando il boot è
+cambiato e mantiene `next=issue` con staging registrato. La qualifica
+`qualification-stop-r1` restituisce `HELD` con le evidenze dello stop.
+Le regressioni offline passano. La riesecuzione nel guest è pendente.
+
 ## Sprint 03/88-c · provenienza del trasporto dopo il merge
 
 Il selettore condiviso da moduli, Gateway e ammissione Semantic applica il fallback solo se `run.pull_requests` è vuota. Richiede la PR unita nel repository approvato, lo stesso ramo della run e la creazione della run entro il merge. L’elenco `state=all` per il ramo deve contenere soltanto la PR attesa, con numero, SHA e repository di testa corrispondenti. Entrambi i lettori rifiutano una risposta con altre pagine. Per Java e Semantic si applicano i controlli sul commit e sull’albero testati. Passano 93 test dei moduli con il timestamp gzip fissato in memoria nella fixture MCP, 66 di Gateway e 40 di Semantic. Saltate 24 prove native. La verifica in esercizio resta pendente. [Selettore](../tools/module_release/provenance.py) · [Test](../tests/test_module_release.py)

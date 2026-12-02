@@ -121,6 +121,17 @@
       "linuxTestsSkipped": 1,
       "runtimeApply": false
     },
+    "r1StatusScopeTask63sP": {
+      "status": "OFFLINE_TESTS_PASS_VM_PENDING",
+      "baseline": "ba12eb36",
+      "vmRun": 46934790657,
+      "failedScenario": "g3/window-native-stage",
+      "failure": "R1_STOP_BOOT_CHANGED in status",
+      "offlineG3Status": {"status": "READY", "next": "issue", "return": null},
+      "offlineQualificationStatus": {"status": "HELD", "missing": "R1_STOP_BOOT_CHANGED"},
+      "testsPassed": 68,
+      "linuxTestsSkipped": 1
+    },
     "nativePathsPending": ["guest receipts for both N+2 finalizes", "forward through smoke", "VPS stop then R1 with admitted runtime and live supervisor", "admitted live lifecycle scenario"],
     "runtimeApply": false
   },

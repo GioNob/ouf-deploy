@@ -1010,3 +1010,13 @@ attraverso la CLI con rifiuto di `plan stage` e completamento sulla stessa
 N/g2. Un test di custodia Linux è saltato su Windows. Restano l'esecuzione
 nel guest e la prova VPS.
 [Guida operatore](OUF_G3_WINDOW_DRIVER.md#prova-di-qualifica-stopr1)
+
+## 2 dicembre 2026 · sprint-03/63s-p · perimetro della riconvalida R1
+
+La run 46934790657 su `ba12eb36` ferma `g3/window-native-stage` dopo il
+reboot con `R1_STOP_BOOT_CHANGED` in `status`. In modalità `g3`, `status`
+usa il boot registrato per omettere R1 e mostra `READY` con `next=issue`
+dopo lo staging. La selezione R1 e il relativo start rileggono lo stop e
+il piano. In qualifica il cambio di boot produce `HELD` con evidenze prima
+della selezione e prima dello start. Passano 68 test offline, con un test
+di custodia Linux saltato. La riesecuzione nel guest è pendente.

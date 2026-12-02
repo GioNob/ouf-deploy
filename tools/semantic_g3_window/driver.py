@@ -212,9 +212,14 @@ class Driver:
             live = self.backend.live(self.state, plan if self.approved() else None)
             result["live"] = live
             route = return_kind(self.state, live)
-            self.check_return(route, live)
-            if result["next"] == "start" and self.state["leg"]["kind"] == "original":
-                self.verify_stop(live)
+            if self.window.mode == QUALIFICATION:
+                self.check_return(route, live)
+                if result["next"] == "start" and self.state["leg"]["kind"] == "original":
+                    self.verify_stop(live)
+            elif route == "original":
+                stop_live = self.state["done"]["stop"].get("live")
+                if not isinstance(stop_live, dict) or stop_live.get("bootId") != live["bootId"]:
+                    route = None
             completed = self.completed_upgrade_on_reboot(plan, folder, live)
             if completed is not None:
                 result.update(pending="done", pendingEvidence=completed.receipt, **{"return": None})
