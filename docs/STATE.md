@@ -14,7 +14,12 @@ la ripresa dopo reset e il ritorno fino al finalize N+2. Il 63s-e ferma
 in `HELD` il ramo avanti dopo un reset fra CAS e upgrade. Propone R2
 dopo la verifica sotto lock del guard e delle evidenze della transizione.
 I due casi VM di ritorno includono start governato e smoke HTTPS su N+2
-con fixture guest. La qualifica a due boot resta pendente.
+con fixture guest.
+Il 63s-f corregge il `R3_DOCKER_RUNTIME_DRIFT` osservato nella PR 251.
+La fixture registra il runtime del guest con il nome richiesto da R3.
+Prima dell'apply di stop, il banco confronta binario, hash e socket del piano
+con le ricevute compose/osservatore e i CID, PID e runtime con la baseline.
+La qualifica a due boot della correzione resta pendente.
 [Guida operatore](OUF_G3_WINDOW_DRIVER.md) · [Banco VM](OUF_G3_VM_QUALIFICATION.md#driver-dalla-consegna-sigillata-fino-allo-staging-d-050)
 
 ## Sprint 03/88-c · provenienza del trasporto dopo il merge

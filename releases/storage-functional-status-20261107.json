@@ -25,6 +25,13 @@
     "workflow": ".github/workflows/g3-vm-qualification.yml",
     "nativeScenarios": ["g3/window-native-stage", "g3/window-native-signed", "g3/window-reboot-post-cas"],
     "nativeScenarioLimit": "R2 uses fixture readback for the BusyBox cohort and a local HTTPS MCP endpoint",
+    "nativeDockerBindingTask63sF": {
+      "status": "FIXED_LOCALLY_VM_PENDING",
+      "failedCiRevision": "dd3f03ad",
+      "failure": "R3_DOCKER_RUNTIME_DRIFT",
+      "guestRuntime": "ouf-semantic-admitted-v2",
+      "verification": "The stop plan must match the compose and observer Docker CLI path, hash and socket, and the baseline CIDs, PIDs and runtime"
+    },
     "nativePathsPending": ["guest receipts for both N+2 returns", "forward through smoke"],
     "runtimeApply": false
   },

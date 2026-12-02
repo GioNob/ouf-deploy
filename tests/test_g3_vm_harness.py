@@ -416,6 +416,35 @@ class G3ScenarioTests(unittest.TestCase):
                     self.assertEqual("cProbe" in details, case == "governed-stop")
                     self.assertTrue(all(checks.values()))
 
+    def test_cohort_registers_the_same_runtime_and_docker_binding_used_for_create(self):
+        vm = self.scenario_module
+        runtime = "ouf-semantic-admitted-v2"
+        docker = ("/usr/bin/docker", "--host", "unix:///var/run/docker.sock")
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            daemon = root / "docker" / "daemon.json"
+            busybox = root / "busybox"
+            busybox.write_bytes(b"fixture")
+            cids = {"adapter": "a" * 64, "southbound": "b" * 64}
+            with (patch.multiple(vm, ROOT=root, Path=Mock(return_value=daemon), put=Mock(),
+                                 command=Mock(side_effect=[None, *cids.values(), "systemd"])),
+                  patch.object(vm.shutil, "which", return_value=str(busybox)),
+                  patch.object(vm.subprocess, "check_output", return_value=b"image"),
+                  patch.object(vm.subprocess, "run") as imported):
+                cgroups = vm.create_cohort(runtime_name=runtime, runtime_path="/usr/bin/runc", docker=docker)
+                self.assertEqual(json.loads(daemon.read_bytes()), {"runtimes": {runtime: {"path": "/usr/bin/runc"}}})
+                restart, *creates, info = [call.args for call in vm.command.call_args_list]
+                self.assertEqual(restart, ("systemctl", "restart", "docker.service"))
+                for args in creates:
+                    self.assertEqual(args[:4], (*docker, "create"))
+                    self.assertEqual(args[args.index("--runtime") + 1], runtime)
+                self.assertEqual(info, (*docker, "info", "--format", "{{.CgroupDriver}}"))
+                imported.assert_called_once_with([*docker, "import", "-", vm.IMAGE], input=b"image",
+                                                 stdout=subprocess.DEVNULL, check=True, timeout=30)
+                vm.put.assert_called_once_with(root / "cids.json", cids)
+                self.assertEqual(cgroups, {role: f"/sys/fs/cgroup/system.slice/docker-{cid}.scope"
+                                           for role, cid in cids.items()})
+
     def test_manifest_includes_real_sources_and_phase_scripts(self):
         suite, spec = contract("g3/nft-before-pointer-cas")
         self.assertEqual(spec["cases"]["nft-before-pointer-cas"], "reset")

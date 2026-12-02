@@ -900,3 +900,12 @@ Il driver ferma il ramo avanti in `HELD` e qualifica R2 sotto i lock D-050.
 Il piano inverso lega il guard del nuovo boot. Il banco aggiunge il reset
 dopo CAS e completa start e smoke N+2 anche nel caso firmato del 63s-d.
 Le ricevute guest restano pendenti. [Banco VM](OUF_G3_VM_QUALIFICATION.md#driver-dalla-consegna-sigillata-fino-allo-staging-d-050)
+
+## 2 dicembre 2026 · sprint-03/63s-f · binding Docker dello stop nativo
+
+I job della PR 251 su `dd3f03ad` si fermano al plan di stop con
+`R3_DOCKER_RUNTIME_DRIFT`. Docker aveva registrato i CID con runtime
+`runc`. Il banco registra ora il binario runc del guest come
+`ouf-semantic-admitted-v2` e verifica il binding Docker delle ricevute e
+del piano contro la preparazione e la baseline del guest. La nuova
+esecuzione VM resta pendente. [Fixture e controllo](../tests/vm/g3/native_window.py)

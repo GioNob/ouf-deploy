@@ -46,6 +46,7 @@ SUPERVISOR = install_common.UNIT
 STATUS = INSTALL / "supervisor/state/status.json"
 WINDOW = ROOT / "window.json"
 SOCKET = "unix:///var/run/docker.sock"
+RUNTIME = "ouf-semantic-admitted-v2"
 STEPS = ("preflight", "delivery", "site", "site-approval", "nft-review", "stop", "stage")
 KEY = ROOT / "key.pem"
 SMOKE_ADDR = ("127.0.0.1", 8443)
@@ -131,8 +132,8 @@ def install_g2_r3(owner, owner_path, cids):
     return cfg, python
 
 
-def install_window(cfg, python, cids):
-    docker, systemctl = binary("docker"), binary("systemctl")
+def install_window(cfg, python, cids, docker):
+    systemctl = binary("systemctl")
     claim = ROOT / "claims"
     claim.mkdir(mode=0o700)
     config = load(Path(cfg["path"]))
@@ -232,8 +233,8 @@ def epoch_rows(rows, sequence, number):
             D.atomic(slot / "current", current)
 
 
-def populate(owner):
-    command("docker", "start", *load(ROOT / "cids.json").values())
+def populate(owner, docker):
+    command(*docker, "start", *load(ROOT / "cids.json").values())
     rows = cohort()
     epoch_rows(rows, baseline_sequence(), 1)
     kernel = owner["kernel"]
@@ -367,6 +368,21 @@ def stop_denial_check():
             api.sync(folder)
 
 
+def check_stop_binding(site_result, plan, docker, observed):
+    site = D.read(site_result["site"])
+    observer = D.read(site_result["observer"])
+    args = plan["bindings"]
+    api.need(all(row["docker"] == docker and row["dockerSocket"] == SOCKET for row in (site, observer))
+             and (args["docker"], args["docker_sha256"], args["docker_socket"]) ==
+             (docker["path"], docker["sha256"], SOCKET), "VM_STOP_DOCKER_BINDING")
+    candidates = plan["observation"]["candidates"]
+    api.need(set(candidates) == set(observed) and all(
+        (row["cid"], row["docker"]["Pid"], row["docker"]["Runtime"]) ==
+        (observed[role]["id"], observed[role]["pid"], RUNTIME) and observed[role]["runtime"] == RUNTIME
+        for role, row in candidates.items()), "VM_STOP_DOCKER_OBSERVATION")
+    return {**docker, "socket": SOCKET, "runtime": RUNTIME}
+
+
 def interrupt_issue(digest, boundary):
     pin = (ROOT / "delivery-pin").read_text().strip()
     script = ROOT / "delivered" / pin / "scripts/g3-window.py"
@@ -450,8 +466,7 @@ def run_step(step, expected, **options):
 
 
 def fixture_start_readback(number):
-    # The disposable runc cohort does not have the OUF runtime adapter. As in
-    # the baseline fixture, publish its observed process epochs and lease.
+    # Publish the process epochs and lease for the disposable runc cohort.
     deadline = time.monotonic() + 50
     while True:
         rows = cohort()
@@ -604,7 +619,11 @@ def pre(record):
     details = record["details"]
     details["sourceDelivery"] = exercise_delivery(ROOT)
     command("systemctl", "mask", "--now", "nftables.service")
-    cgroups = create_cohort(runtime_name="runc")
+    docker = binary("docker")
+    docker_cli = (docker["path"], "--host", SOCKET)
+    # Register guest runc under the admitted name. Epoch and lease readback
+    # comes from the guest fixture while the sealed operate checks the real CIDs.
+    cgroups = create_cohort(runtime_name=RUNTIME, runtime_path=binary("runc")["path"], docker=docker_cli)
     POINTER.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     kernel = dns = retained = None
     if baseline_sequence() > 1:
@@ -616,13 +635,13 @@ def pre(record):
                                   kernel=kernel, dns=dns, retained=retained)
     cids = load(ROOT / "cids.json")
     cfg, python = install_g2_r3(owner, path, cids)
-    install_window(cfg, python, cids)
+    install_window(cfg, python, cids, docker)
     install_units(python)
     deadline = time.monotonic() + 10
     while not (ROOT / "supervisor-ready").exists():
         api.need(time.monotonic() < deadline, "VM_SUPERVISOR_NOT_READY")
         time.sleep(.1)
-    populate(owner)
+    populate(owner, docker_cli)
     delivery_and_baseline_checks()
     baseline = details["baseline"] = snapshot()
     require_check(record, PRE[0], baseline["selected"] == 2 and baseline["journal"]["leaseAuthorized"]
@@ -635,6 +654,9 @@ def pre(record):
         if step == "nft-review":
             listings = plan["plan"]["controller"]["listings"]
             api.need(all(ADDRESS in json.dumps(pair) for pair in listings.values()), "VM_NFT_REVIEW_ADDRESS")
+        if step == "stop":
+            details["dockerBinding"] = check_stop_binding(results["site"], plan["plan"]["controller"]["proposal"],
+                                                          docker, baseline["cohort"])
         results[step] = driver("apply", step, "--plan-sha256", plan["planSha256"])["result"]
         if step == "stop":
             stop_denial_check()
