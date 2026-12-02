@@ -1,4 +1,6 @@
 tools/semantic_lease_kernel_migration/boot_dispatcher.py
+scripts/probe-semantic-provider-c.py
+tests/test_semantic_b1_acceptance.py
 tools/semantic_lease_kernel_migration/boot_runner_v2.py
 tools/semantic_lease_kernel_migration/boot_runner_v3.py
 tools/semantic_lease_kernel_migration/g3_contract.py

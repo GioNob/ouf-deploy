@@ -37,12 +37,13 @@ Per g3 usare l'entry point Python della consegna completa A4 e `--inputs`
 esplicito. Partire dall'indice della testa corrente e aggiungere
 `files.coordinationJournal` con percorso e SHA-256 dei byte correnti
 `LEASE_READY`. La sonda confronta `files.coordinator` e il percorso del
-journal con i binding del supervisore installato. Sotto il lock comune
-verifica l'assenza di una migrazione aperta, la selezione g3, l'owner e il
-journal con la testa autenticata e l'ID del boot corrente. Plan, apply e
-readback rileggono testa e runtime. Dopo un reboot riaprire il lease e
-preparare un nuovo indice e un nuovo plan. Il plan lega selezione, boot e
-digest del journal. [Blocchi A4 g3](OUF_PLATFORM_REBOOT.md#a4-g3--sonda-c)
+journal con i binding del supervisore installato. Verifica selezione, testa,
+boot, sigillo locale, ricevuta di ammissione e membri vivi della coppia nft.
+Le riletture di identità dei file rilevano anche un tick che ripubblica gli
+stessi byte del journal. La sonda lascia al writer il lock comune.
+Plan, apply e readback rileggono testa e runtime. Il plan lega selezione,
+boot, journal e sigillo. Dopo un reboot riaprire il lease e preparare un
+nuovo indice e un nuovo plan. [Blocchi A4 g3](OUF_PLATFORM_REBOOT.md#a4-g3--sonda-c)
 
 Nelle composizioni anteriori a v25 il peer `semanticPeer` è riconciliato con `preparationA` del manifest di
 accettazione, il cui hash deve coincidere con l'autorizzazione R3 corrente.
@@ -67,6 +68,7 @@ transport R3 installato. Il codice non contiene CID, IP, porte o alias del VPS.
 ## Plan e apply
 
 `--plan` ricontrolla l'identità e chiama l'osservatore R3 in sola lettura.
+L'inventario Docker usa gli `inspect` con timeout del percorso R3.
 Richiede entrambi i ruoli STARTED/live/running, supervisore ACTIVE con epoche e
 autorizzazione coerenti, lease LEASE_READY autorizzata e entrambe le tabelle
 inet/bridge per ruolo presenti. In caso contrario: HELD e zero richieste di
@@ -81,6 +83,9 @@ identità, osservazione R3, destinazione e limiti.
 
 Solo un processo figlio esegue `os.setns` sul descriptor del netns verificato.
 Il padre resta nel namespace originale. Nel figlio i core dump sono disabilitati.
+Il figlio verifica g3 nel namespace host dopo il claim, poi rilegge la
+selezione e il journal prima degli effetti della sonda, anche dopo l'ingresso
+nel namespace Semantic e prima dell'invio HTTP.
 Le risoluzioni A sono interrogazioni UDP dirette al primo nameserver di
 `/proc/<pid>/root/etc/resolv.conf`, senza resolver dell'host, search domain o
 fallback. Risposte troncate/malformate falliscono senza retry. La risoluzione

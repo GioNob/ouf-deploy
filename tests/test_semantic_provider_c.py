@@ -23,8 +23,11 @@ from unittest.mock import patch, Mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from test_semantic_b1_acceptance import fixture as acceptance_fixture
+from test_semantic_lease_kernel_g3_boot import NOW
+from test_semantic_lease_kernel_g3_tick import Scenario as LeaseScenario
 from tools.semantic_lease_kernel_migration import boot_dispatcher as boot, g3_contract as g3, g3_journal as J
 from tools.semantic_provider_c import probe as C
+from tools.semantic_provider_r3.lease_kernel_g3 import Runtime as LeaseRuntime
 
 SECRET = "synthetic-secret-C-DO-NOT-RECORD"
 
@@ -187,7 +190,7 @@ class LocalTls(unittest.TestCase):
                     # Test-only stand-in for the host system trust store.
                     self.token_context = ssl.create_default_context(cadata=ca.decode())
         self.secret_reader = Mock(return_value=SECRET.encode())
-        with patch.object(C, "Budget", lambda deadline: original_budget(deadline, clock, clock.sleep)):
+        with patch.object(C, "Budget", lambda deadline, **kw: original_budget(deadline, clock, clock.sleep, **kw)):
             return C.suite(config or self.input, self.ca, clock() + 900,
                            self.secret_reader, LocalTransport, wall=wall)
 
@@ -400,7 +403,7 @@ class Contracts(unittest.TestCase):
             index["files"]["coordinationJournal"] = {"path": "/fixture/g3/journal", "sha256": "e" * 64}
             peer, _, _ = C.installed(args, observed, reader)
             self.assertEqual((peer["leaseKernel"], peer["footprint"]), (kernel, "current"))
-            prove.assert_called_once_with(coordinator, index["files"], head)
+            prove.assert_called_once_with(coordinator, index["files"], head, deadline=None)
             runtime.load_configuration.assert_called_with(Path("/fixture/versions/38/runtime-configuration.json"))
             self.assertEqual(runtime.authorization_head.call_count, 4)
             reader.bound.return_value = old
@@ -410,71 +413,122 @@ class Contracts(unittest.TestCase):
             with self.assertRaisesRegex(Exception, "C_R3_G3_EXPLICIT_INPUTS_REQUIRED"):
                 C.installed(args, observed, reader)
 
+    def g3_scenario(self):
+        live_boot = self.enterContext(patch.object(J, "current_boot_id", return_value=NOW))
+        self.enterContext(patch.object(J, "private_directory", lambda api, p: api.need(p.is_dir(), g3.BINDING)))
+        temp = self.enterContext(tempfile.TemporaryDirectory(dir=ROOT))
+        scenario = LeaseScenario(Path(temp), "1.1.3")
+        scenario.ready()
+        self.enterContext(patch.object(boot, "private", side_effect=scenario.api.private))
+        lock = self.enterContext(patch.object(boot, "lock", side_effect=AssertionError("C contends with tick")))
+        self.enterContext(patch.object(C.time, "monotonic", return_value=100.0))
+        writer_read = LeaseRuntime.read_pair
+        pair = Mock(side_effect=lambda _: scenario.api.current)
+        self.enterContext(patch.object(LeaseRuntime, "read_pair", lambda state, deadline=None:
+            pair(deadline) if state.api is boot else writer_read(state, deadline)))
+        files = {"coordinator": scenario.coordinator["ownerConfiguration"], "coordinationJournal": {
+            "path": scenario.coordinator["journalPath"], "sha256": C.sha(scenario.api.private(scenario.root / "journal"))}}
+        return scenario, files, live_boot, pair, lock
+
     def test_g3_journal_is_bound_to_the_selected_head_and_current_boot(self):
-        first = "00000000-0000-4000-8000-000000000001"
-        second = "00000000-0000-4000-8000-000000000002"
-        head = {"decision": "OPERATE", "sha256": "a" * 64}
-        owner = {"generation": 3, "kernel": {"tableName": "fixture_g3"}, "commonLockFile": "/fixture/lock",
-                 "journalFile": "/fixture/journal", "nftPath": "/fixture/nft", "nftSha256": "b" * 64, "nftProfile": {},
-                 "receiptDirectory": "/fixture/receipts", "sealDirectory": "/fixture/seals",
-                 "admissionFile": "/fixture/admission", "predecessorTableName": "fixture_g2"}
-        documents = {}
+        s, files, live_boot, _, lock = self.g3_scenario()
+        prove = lambda: C.g3_journal(s.coordinator, files, s.head)
+        self.assertEqual(prove()["bootId"], NOW)
+        lock.assert_not_called()
+        with self.assertRaisesRegex(ValueError, "G3_BINDING"):
+            C.g3_journal(s.coordinator, files, {**s.head, "sha256": "f" * 64})
+        live_boot.return_value = "00000000-0000-4000-8000-000000000003"
+        with self.assertRaisesRegex(ValueError, "G3_JOURNAL_DENIED"):
+            prove()
+        live_boot.return_value = NOW
+        bound = files["coordinationJournal"]
+        files["coordinationJournal"] = {**bound, "path": str(s.root / "copy")}
+        with self.assertRaisesRegex(Exception, "C_R3_JOURNAL_BINDING_DRIFT"):
+            prove()
+        files["coordinationJournal"] = {**bound, "sha256": "e" * 64}
+        with self.assertRaisesRegex(Exception, "C_R3_JOURNAL_HASH_DRIFT"):
+            prove()
+        files["coordinationJournal"] = bound
+        journal = s.root / "journal"
+        journal.write_bytes(journal.read_bytes() + b"\n")
+        with self.assertRaisesRegex(C.I.A.OperationDenied, "C_R3_JOURNAL_HASH_DRIFT"):
+            prove()
+        raw = boot.canonical({**s.journal(), "startAuthorized": True})
+        journal.write_bytes(raw)
+        files["coordinationJournal"] = {**bound, "sha256": C.sha(raw)}
+        with self.assertRaisesRegex(ValueError, "G3_JOURNAL_DENIED"):
+            prove()
+        journal.unlink()
+        with self.assertRaises(FileNotFoundError):
+            prove()
 
-        def bind(path, value):
-            documents[path] = boot.canonical(value)
-            return {"path": path, "sha256": C.sha(documents[path])}
+    def test_g3_tick_can_publish_during_probe_and_probe_rechecks_identical_journal_bytes(self):
+        s, files, _, pair, lock = self.g3_scenario()
+        original_journal = (s.root / "journal").read_bytes()
+        original_read = pair.side_effect
 
-        def read(path, expected=None):
-            raw = documents.get(str(path))
-            if raw is None:
-                raise FileNotFoundError()
-            self.assertTrue(expected is None or expected == C.sha(raw))
-            return raw
+        def renew_during_read(deadline):
+            # The next lease publication has the same journal bytes, with a different inode.
+            self.assertEqual(s.tick()["state"], "LEASE_READY")
+            self.assertEqual((s.root / "journal").read_bytes(), original_journal)
+            pair.side_effect = original_read
+            return s.api.current
 
-        owner_ref = bind("/fixture/owner", owner)
-        footprint = "c" * 64
-        head["authorization"] = {"lease": {"ownerConfigurationSha256": owner_ref["sha256"],
-                                           "footprint": footprint, "projection": g3.PROJECTION}}
-        boot_ref = bind("/fixture/boot", {"kernel": owner["kernel"], "nftPath": owner["nftPath"],
-            "lockFile": owner["commonLockFile"], "projection": g3.PROJECTION, "head": head["sha256"],
-            "expectedFootprint": footprint})
-        profile_ref = bind("/fixture/profile", {"coordinatedConfiguration": owner_ref["path"],
-            "coordinatedConfigurationHash": owner_ref["sha256"], "bootConfiguration": boot_ref["path"],
-            "bootConfigurationHash": boot_ref["sha256"]})
-        receipt = {"schema": "ouf.semantic-lease-kernel-generation.v1", "generation": 3, "bootProfile": profile_ref,
-                   "configurationHash": owner_ref["sha256"], "predecessorTableName": owner["predecessorTableName"]}
-        coordinator = {"bootPointer": "/fixture/pointer", "ownerConfiguration": owner_ref,
-                       "journalPath": owner["journalFile"], "commonLockPath": owner["commonLockFile"]}
-        row = {"schema": g3.JOURNAL, "generation": 3, "head": head["sha256"], "owner": owner_ref["sha256"],
-               "bootId": first, "state": "LEASE_READY", "leaseAuthorized": True, "startAuthorized": False}
-        path = owner["journalFile"]
-        files = {"coordinator": owner_ref, "coordinationJournal": bind(path, row)}
-        with patch.object(boot, "private", side_effect=read), patch.object(boot, "lock", return_value=closing_context()), \
-                patch.object(boot, "sealed_receipt", return_value=({}, receipt)), \
-                patch.object(J, "private_directory"), patch.object(J, "current_boot_id", return_value=first) as live:
-            self.assertEqual(C.g3_journal(coordinator, files, head)["bootId"], first)
-            with self.assertRaisesRegex(ValueError, "G3_BINDING"):
-                C.g3_journal(coordinator, files, {**head, "sha256": "f" * 64})
-            live.return_value = second
-            with self.assertRaisesRegex(ValueError, "G3_JOURNAL_DENIED"):
-                C.g3_journal(coordinator, files, head)
-            row["bootId"] = second
-            new_ref = bind(path, row)
-            with self.assertRaisesRegex(Exception, "C_R3_JOURNAL_HASH_DRIFT"):
-                C.g3_journal(coordinator, files, head)
-            files["coordinationJournal"] = new_ref
-            self.assertEqual(C.g3_journal(coordinator, files, head)["bootId"], second)
-            with self.assertRaisesRegex(Exception, "C_R3_JOURNAL_BINDING_DRIFT"):
-                C.g3_journal(coordinator, {**files, "coordinationJournal": {**new_ref, "path": "/fixture/copy"}}, head)
-            documents[path] += b"\n"
-            with self.assertRaisesRegex(Exception, "C_R3_JOURNAL_HASH_DRIFT"):
-                C.g3_journal(coordinator, files, head)
-            files["coordinationJournal"] = bind(path, {**row, "startAuthorized": True})
-            with self.assertRaisesRegex(ValueError, "G3_JOURNAL_DENIED"):
-                C.g3_journal(coordinator, files, head)
-            del documents[path]
-            with self.assertRaises(FileNotFoundError):
-                C.g3_journal(coordinator, files, head)
+        pair.side_effect = renew_during_read
+        self.assertEqual(C.g3_journal(s.coordinator, files, s.head)["bootId"], NOW)
+        self.assertEqual(pair.call_count, 2)
+        self.assertEqual(s.batch_count, 1)
+        lock.assert_not_called()
+
+    def test_g3_rejects_bad_seal_admission_and_live_nft_members(self):
+        s, files, _, pair, _ = self.g3_scenario()
+        prove = lambda: C.g3_journal(s.coordinator, files, s.head)
+        self.assertEqual(prove()["sealSha256"], C.sha(s.seal.read_bytes()))
+
+        for path, code in ((s.seal, g3.SEAL_DRIFT), (s.root / "admission", g3.BINDING)):
+            with self.subTest(path=path):
+                original = path.read_bytes()
+                value = boot.document(original)
+                value["bootId"] = "00000000-0000-4000-8000-000000000003"
+                path.write_bytes(boot.canonical(value))
+                with self.assertRaisesRegex(Exception, code):
+                    prove()
+                path.write_bytes(original)
+
+        for drift, code in (("handle", g3.SEAL_DRIFT), ("member", g3.MEMBERS), ("expiry", g3.TTL)):
+            with self.subTest(drift=drift):
+                modified = copy.deepcopy(s.api.current)
+                entry = next(r["set"] for r in modified["bridge"]["nftables"] if "set" in r)
+                if drift == "handle":
+                    entry["handle"] += 1
+                elif drift == "member":
+                    entry["elem"] = []
+                else:
+                    entry["elem"][0]["elem"]["expires"] = 0
+                pair.side_effect = lambda _: modified
+                with self.assertRaisesRegex(ValueError, code):
+                    prove()
+
+    def test_child_denies_lease_closed_during_namespace_entry_before_suite(self):
+        s, files, _, _, _ = self.g3_scenario()
+        kernel = C.g3_journal(s.coordinator, files, s.head)
+        proof = {"namespaceInode": 42}
+        probe_state = {"semantic": {"generation": proof, "bootId": NOW}, "leaseKernel": kernel, "r3": r3()}
+        journal = s.root / "journal"
+        args = object()
+
+        def close_lease(*_):
+            journal.write_bytes(boot.canonical({**s.journal(), "state": "QUIESCING", "leaseAuthorized": False}))
+
+        host_proof = {"leaseKernel": kernel, "leaseContext": (s.coordinator, files, s.head)}
+        with (patch.object(C, "installed", return_value=(host_proof, (), {})) as installed,
+              patch.object(C, "check_process"),
+              patch.object(C, "os", SimpleNamespace(setns=close_lease, stat=lambda _: SimpleNamespace(st_ino=42))),
+              patch.object(C, "suite") as run):
+            with self.assertRaisesRegex(C.I.A.OperationDenied, "G3_JOURNAL_DENIED"):
+                C.probe_in_namespace(args, probe_state, b"ca", 110, 9)
+            installed.assert_called_once()
+            run.assert_not_called()
 
     def test_endpoints_are_derived_from_profile_and_bound_transport(self):
         env = state()["configuration"]
@@ -624,6 +678,56 @@ class Contracts(unittest.TestCase):
             read.assert_called_once_with(123, "/etc/resolv.conf", 65536)
         self.assertEqual(observed["configuration"], item["configuration"])
 
+    def test_final_r3_readback_checks_the_g3_selection(self):
+        item = state()
+        row = {"Config": {"Env": [f"OUF_SCHEMA_GOV_{k}={v}" for k, v in item["configuration"].items()]}}
+        reader = Mock(hashes={})
+        reader.read.side_effect = [b"profile", b"ca"]
+        peer = {"containerId": "a" * 64, "generation": {"pid": 123}, "bootId": NOW}
+        kernel = {"generation": 3, "bootId": NOW, "selectionSha256": "a" * 64}
+        context = ({"bootPointer": "pointer"}, {}, {})
+        installed = {"spec": {}, "leaseKernel": kernel, "leaseContext": context, "epochHash": "c" * 64}
+        args = SimpleNamespace(installation_profile="profile", installation_profile_sha256="a" * 64,
+                               southbound_ca="ca", southbound_ca_sha256="b" * 64)
+        reads = Mock()
+        reads.attach_mock(Mock(return_value=r3()), "r3")
+        reads.attach_mock(Mock(return_value={**kernel, "selectionSha256": "b" * 64}), "g3")
+        with (patch.object(C, "r3_settled", reads.r3), patch.object(C, "g3_journal", reads.g3),
+              patch.object(C.I, "Reader", return_value=reader),
+              patch.object(C, "installed", return_value=(installed, (), {"transport": []})),
+              patch.object(C, "current_semantic", return_value=(peer, row)),
+              patch.object(C.I.C, "document", return_value={}), patch.object(C, "targets", return_value={}),
+              patch.object(C.ssl, "create_default_context"), patch.object(C, "pem_certificates", return_value="pem"),
+              patch.object(C, "proc_read", return_value=b"nameserver 127.0.0.11\n")):
+            with self.assertRaisesRegex(C.I.A.OperationDenied, "C_R3_G3_PUBLICATION_CHANGED"):
+                C.observation(args)
+        self.assertEqual([entry[0] for entry in reads.mock_calls], ["r3", "r3", "g3"])
+        reads.g3.assert_called_once_with(*context, deadline=None)
+
+    def test_a4_index_writer_checks_receipt_directory_before_writing(self):
+        import stat
+
+        guide = (ROOT / "docs/OUF_PLATFORM_REBOOT.md").read_text(encoding="utf-8")
+        block = guide.split("## A4 g3", 1)[1].split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+        receipts = ROOT / "unsafe-parent" / "receipts"
+        safe = {"st_mode": stat.S_IFDIR | 0o700, "st_uid": 0, "st_gid": 0}
+        for path, defect, reason in (
+            (receipts, {"st_gid": 10}, "G3_PRIVATE_DIRECTORY"),
+            (receipts, {"st_mode": stat.S_IFDIR | 0o750}, "G3_PRIVATE_DIRECTORY"),
+            (receipts.parent, {"st_uid": 10}, "ROOT_ANCESTOR_REQUIRED"),
+            (receipts.parent, {"st_mode": stat.S_IFDIR | 0o770}, "ROOT_ANCESTOR_REQUIRED"),
+            (receipts.parent, {"st_mode": stat.S_IFLNK | 0o700}, "ROOT_ANCESTOR_REQUIRED"),
+        ):
+            with (self.subTest(defect=defect), patch.object(boot, "safe", side_effect=Path),
+                  patch.object(Path, "lstat", lambda p: SimpleNamespace(**(safe | (defect if p == path else {})))),
+                  patch.object(sys, "argv", ["-", str(ROOT), "index", "digest", str(receipts), "output"]),
+                  patch.object(sys, "path", sys.path.copy()),
+                  patch.object(boot, "private") as read, patch.object(boot, "write_once") as write):
+                with self.assertRaisesRegex(ValueError, reason):
+                    exec(block, {})
+                read.assert_not_called()
+                write.assert_not_called()
+
     def test_configuration_does_not_copy_unrelated_secrets(self):
         env = state()["configuration"]
         row = {"Config": {"Env": ["OUF_SCHEMA_GOV_" + k + "=" + v for k, v in env.items()] + ["PASSWORD=" + SECRET]}}
@@ -653,6 +757,19 @@ class Contracts(unittest.TestCase):
         clock.now += 901
         with self.assertRaisesRegex(Exception, "C_TOTAL_TIMEOUT"):
             budget.remaining()
+
+    def test_lease_denial_after_connect_sends_no_http(self):
+        check = Mock(side_effect=[None, C.I.A.OperationDenied("G3_JOURNAL_DENIED")])
+        budget = C.Budget(time.monotonic() + 10, before_request=check)
+        with patch.object(C.ssl, "create_default_context"), patch.object(C, "pem_certificates"):
+            transport = C.Transport("127.0.0.11", b"ca", budget)
+        with (patch.object(transport, "connect", return_value=Mock()),
+              patch.object(C.http.client, "HTTPConnection") as http, patch.object(C.threading, "Timer")):
+            with self.assertRaisesRegex(C.I.A.OperationDenied, "G3_JOURNAL_DENIED"):
+                transport.request("127.0.0.1", 443, "south.test", "GET", "/fetch", southbound=True)
+            http.return_value.request.assert_not_called()
+        self.assertEqual(check.call_count, 2)
+        self.assertEqual(budget.southbound_http, 0)
 
     def test_results_reject_permissive_negatives_and_missing_cases(self):
         for case in C.CASES:

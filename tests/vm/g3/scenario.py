@@ -20,7 +20,6 @@ from observe import (BOOT_OK, FAMILIES, G3_STATUS, GUARD, R3, ROLES, ROOT, STATU
 sys.path.insert(0, str(ROOT / "source"))
 from tools.semantic_lease_kernel_migration import boot_dispatcher as api
 from tools.semantic_lease_kernel_migration import g3_contract as g, g3_journal as j, g3_reconcile
-from tools.semantic_provider_c import probe as c_probe
 from tools.semantic_provider_operation import authorization, lease_supervisor_g3
 from tools.semantic_provider_r3 import lease_transition_overlay, lease_transition_runtime, operate
 from tools.semantic_provider_r3 import lease_kernel_g3 as runtime
@@ -74,12 +73,17 @@ def head():
     return {"sha256": selected, **record}
 
 
-def publish_head(lease, decision, supersedes):
+def publish_head(lease, decision, supersedes, c_bindings=None):
     config = api.private(ROOT / "cids.json")
     roles = {role: {"containerId": cid, "admissionConfigurationSha256": lease["ownerConfigurationSha256"]}
              for role, cid in api.document(config).items()}
     body = {"authorization": {"lease": lease, "runtimeConfigurationSha256": api.sha(config), "roles": roles},
             "decision": decision, "supersedes": supersedes}
+    if c_bindings is not None:
+        body["sequence"] = 27
+        body["authorization"]["lease"] = {**lease, "generation": 3}
+        body["authorization"]["acceptanceSha256"] = c_bindings["acceptance"]["sha256"]
+        roles["southbound"]["transportSha256"] = c_bindings["transport"]["sha256"]
     digest = api.digest(body)
     put(ROOT / "issuer" / digest, body)
     if supersedes is None:
@@ -128,7 +132,7 @@ def fixture_kernel(table):
                                "resolutionEvidenceRef": "fresh", "allowedPrivateAddresses": [ADDRESS]}]}
 
 
-def stage(cgroups):
+def stage(cgroups, c_bindings=None):
     for name in ("receipts", "seals", "issuer", G3_STATUS.parent.name):
         (ROOT / name).mkdir(mode=0o700)
     for name in ("adapter.lock", "southbound.lock", "common.lock"):
@@ -167,7 +171,7 @@ def stage(cgroups):
              "applyBudgetSeconds": 12}
     owner_hash = put(ROOT / "owner", owner)
     current = publish_head({"ownerConfigurationSha256": owner_hash, "projection": g.PROJECTION,
-                            "footprint": footprint}, "OPERATE", None)
+                            "footprint": footprint}, "OPERATE", None, c_bindings)
     boot = boot_id()
     boot_config = {"kernel": kernel, "nftPath": nft["path"], "lockFile": owner["commonLockFile"],
                    "head": current, "expectedFootprint": footprint, "projection": g.PROJECTION}
@@ -460,15 +464,14 @@ def stop_matches(marker, pre, result_sha):
             and all(marker["afterNft"][f]["handles"] == pre["nft"][f]["handles"] for f in FAMILIES))
 
 
-def c_probe_inputs(coordinator):
-    return {"coordinator": coordinator["ownerConfiguration"],
-            "coordinationJournal": {"path": coordinator["journalPath"],
-                                    "sha256": api.sha(api.private(coordinator["journalPath"]))}}
-
-
 def pre(case):
     command("systemctl", "mask", "--now", "nftables.service")
-    stage(create_cohort())
+    cgroups = create_cohort()
+    if case == "governed-stop":
+        from c_probe_fixture import stage_assets
+        stage(cgroups, stage_assets())
+    else:
+        stage(cgroups)
     install_units()
     install_refresh_import()
     coordinator, owner = load_context()
@@ -478,9 +481,8 @@ def pre(case):
         details["start"] = start(coordinator, owner)
         details["activeObservation"] = snapshot()
     if case == "governed-stop":
-        inputs = c_probe_inputs(coordinator)
-        details["cProbeInputs"] = inputs
-        details["cProbe"] = c_probe.g3_journal(coordinator, inputs, head())
+        from c_probe_fixture import run_phase
+        details["cProbe"] = run_phase(coordinator, "pre")
         details["operateStop"] = governed_stop()
         stop_receipt = ROOT / "stop.json"
         details["stop"] = load(stop_receipt) if stop_receipt.is_file() else {}
@@ -494,8 +496,9 @@ def pre(case):
     if case == "governed-stop":
         active = details["activeObservation"]
         case_ok = (case_ok and running(active) and populated(active)
-                   and details["cProbe"]["bootId"] == active["bootId"]
-                   and details["cProbe"]["journalSha256"] == active["digests"]["journal"]
+                   and details["cProbe"]["passed"]
+                   and details["cProbe"]["kernel"]["bootId"] == active["bootId"]
+                   and details["cProbe"]["kernel"]["journalSha256"] == active["digests"]["journal"]
                    and details["operateStop"]["status"] == operate.SUCCESS["stop"]
                    and details["operateStop"]["dockerStopRequests"] == len(ROLES)
                    and stop_matches(details["stop"], active, after["digests"]["journal"])
@@ -693,14 +696,14 @@ def post(case, receipt):
                    and after["authority"] == previous["authority"])
         details.update(reconciled=reconciled, quiescent=quiescent, renewed=after)
         if case == "governed-stop":
-            before_c = pre_receipt["details"]
-            stale = denied(lambda: c_probe.g3_journal(coordinator, before_c["cProbeInputs"], head()))
-            current = c_probe.g3_journal(coordinator, c_probe_inputs(coordinator), head())
-            details.update(cProbeStale=stale, cProbe=current)
-            case_ok = (case_ok and stale == "C_R3_JOURNAL_HASH_DRIFT"
-                       and current["bootId"] == boot["bootId"] != before_c["cProbe"]["bootId"]
-                       and current["selectionSha256"] == before_c["cProbe"]["selectionSha256"]
-                       and current["journalSha256"] == after["digests"]["journal"])
+            from c_probe_fixture import run_phase
+            previous_c = pre_receipt["details"]["cProbe"]
+            current = details["cProbe"] = run_phase(coordinator, "post", previous_c)
+            kernel = current["kernel"]
+            case_ok = (case_ok and current["passed"]
+                       and kernel["bootId"] == boot["bootId"] != previous_c["kernel"]["bootId"]
+                       and kernel["selectionSha256"] == previous_c["kernel"]["selectionSha256"]
+                       and kernel["journalSha256"] == after["digests"]["journal"])
         if case == "same-boot-replacement":
             denied_replacement, details["replacement"] = replacement(coordinator)
             case_ok = case_ok and denied_replacement

@@ -2,7 +2,7 @@
 
 ## Sprint 03/63r · sonda C per A4 su g3
 
-La sonda prende un indice esplicito dalla testa corrente e verifica l'acceptance firmata, il runtime installato e il journal attivo della generazione selezionata. Dopo il reboot serve un indice con il digest del nuovo journal e un nuovo plan. Il caso VM `g3/governed-stop` contiene la verifica dei due boot. Restano aperte la ricevuta VM per questa revisione e la qualifica A4 sul VPS. [Blocchi A4 g3](OUF_PLATFORM_REBOOT.md#a4-g3--sonda-c)
+La revisione 63r-b verifica il lease g3 senza acquisire il lock comune. Controlla sigillo, ammissione e membri nft, poi rilegge la selezione prima degli effetti nel figlio. Il caso VM `g3/governed-stop` invoca plan e apply della CLI sui due boot e verifica il diniego dell'indice e del piano precedenti. Restano aperte la ricevuta VM e la qualifica A4 sul VPS. [Blocchi A4 g3](OUF_PLATFORM_REBOOT.md#a4-g3--sonda-c)
 
 ## Sprint 03/63n · scenari g3 nel banco VM
 

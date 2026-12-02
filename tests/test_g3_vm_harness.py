@@ -286,7 +286,8 @@ class G3ScenarioTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             dest = Path(temp) / "scenario"
             manifest = dict(line.split("  ", 1)[::-1] for line in stage_suite(suite, dest).splitlines())
-            for name in ("pre.sh", "post.sh", "probe.sh", "migration-63l.sh", "migration_63l.py"):
+            for name in ("pre.sh", "post.sh", "probe.sh", "migration-63l.sh", "migration_63l.py",
+                         "c_probe_fixture.py", "source/scripts/probe-semantic-provider-c.py"):
                 self.assertIn(name, manifest)
             for name in (suite / "sources.txt").read_text().splitlines():
                 raw = (VM.parents[1] / name).read_bytes()
@@ -301,6 +302,8 @@ import observe
 observe.ROOT = Path(sys.argv[1])
 from migration_63l import BeforePointerCAS, InterruptedMigration
 from scenario import load_supervisor
+from c_probe_fixture import ENTRYPOINT
+assert ENTRYPOINT.is_file()
 module = load_supervisor(observe.ROOT / "source")
 assert callable(module.Service.run)
 try:

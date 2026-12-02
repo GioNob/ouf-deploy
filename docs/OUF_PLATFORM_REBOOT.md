@@ -234,46 +234,54 @@ bundle approvato. Usare gli stessi binding per plan e apply.
 set -euo pipefail
 umask 077
 set -C
-C_PROBE_INDEX=$C_RECEIPTS/c-inputs.json
-"$C_PYTHON" -I -B - "$C_DELIVERY" "$C_HEAD_INDEX" "$C_HEAD_INDEX_SHA256" "$C_PROBE_INDEX" <<'PY'
+C_OUT=$C_SNAPSHOTS/semantic-provider-c-probe-$(date -u +%Y%m%dT%H%M%SZ)
+"$C_PYTHON" -I -B - "$C_DELIVERY" "$C_HEAD_INDEX" "$C_HEAD_INDEX_SHA256" "$C_RECEIPTS" "$C_OUT" <<'PY'
 import sys
-from pathlib import Path
 
-source, index_path, index_digest, output = sys.argv[1:]
+source, index_path, index_digest, receipts, output = sys.argv[1:]
 sys.path.insert(0, source)
 from tools.semantic_lease_kernel_migration import boot_dispatcher as B, g3_journal as J
 from tools.semantic_provider_r3 import compose as C
 
+receipts = B.safe(receipts)
+J.private_directory(B, receipts)
 index = C.document(B.private(index_path, index_digest))
 files = index["files"]
 ref = files["coordinator"]
 owner = B.document(B.private(ref["path"], ref["sha256"]))
 path = owner["journalFile"]
-with B.lock(owner["commonLockFile"]):
-    raw = B.private(path)
-    journal = B.document(raw)
-    B.need(journal["generation"] == 3 and journal["owner"] == ref["sha256"]
-           and journal["bootId"] == J.current_boot_id()
-           and journal["state"] == "LEASE_READY" and journal["leaseAuthorized"] is True,
-           "A4_C_CURRENT_JOURNAL_REQUIRED")
-    files["coordinationJournal"] = {"path": path, "sha256": B.sha(raw)}
-with Path(output).open("xb") as stream:
-    stream.write(C.canonical(index))
+raw = B.private(path)
+journal = B.document(raw)
+B.need(journal["generation"] == 3 and journal["owner"] == ref["sha256"]
+       and journal["bootId"] == J.current_boot_id() and journal["state"] == "LEASE_READY"
+       and journal["leaseAuthorized"] is True and journal["startAuthorized"] is False,
+       "A4_C_CURRENT_JOURNAL_REQUIRED")
+files["coordinationJournal"] = {"path": path, "sha256": B.sha(raw)}
+payload = C.canonical(index)
+B.write_once(receipts / "c-inputs.json", payload)
+B.write_once(receipts / "c-inputs.sha256", (B.sha(payload) + "\n").encode("ascii"))
+B.write_once(receipts / "c-output", (output + "\n").encode("ascii"))
 PY
-C_DIGEST=$(sha256sum < "$C_PROBE_INDEX")
-C_DIGEST=${C_DIGEST%% *}
-C_OUT=$C_SNAPSHOTS/semantic-provider-c-probe-$(date -u +%Y%m%dT%H%M%SZ)
-printf '%s\n' "$C_DIGEST" > "$C_RECEIPTS/c-inputs.sha256"
-printf '%s\n' "$C_OUT" > "$C_RECEIPTS/c-output"
 ```
 
 Il fascicolo conserva l'indice di transizione e l'indice della sonda in due
-file. In caso di lock occupato, riprendere la preparazione a lease stabile.
+file. La directory della rilevazione deve esistere con proprietà `root:root`
+e modo `0700`. Ogni antenato deve essere una directory posseduta da root,
+senza symlink né scrittura per gruppo o altri. Se il rinnovo è in corso,
+riprendere la preparazione a lease stabile.
 Per preflight e post-reboot usare directory di rilevazione distinte. Dopo
 il reboot il guard e la riconciliazione devono aver qualificato il boot
 corrente e lo start deve aver riaperto il lease prima di preparare l'indice.
 
 ```bash
+c_receipt_directory() {
+  "$C_PYTHON" -I -B - "$C_DELIVERY" "$C_RECEIPTS" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+from tools.semantic_lease_kernel_migration import boot_dispatcher as B, g3_journal as J
+J.private_directory(B, B.safe(sys.argv[2]))
+PY
+}
 c_probe() {
   local i=$C_RECEIPTS/c-inputs.json
   "$C_PYTHON" -I -B "$C_DELIVERY/scripts/probe-semantic-provider-c.py" \
@@ -282,6 +290,7 @@ c_probe() {
     --installation-profile-sha256 "$(jq -er '.files.installationProfile.sha256' "$i")" \
     --output-directory "$(cat "$C_RECEIPTS/c-output")" "$@"
 }
+c_receipt_directory
 c_probe --plan > "$C_RECEIPTS/c-plan.json"
 jq -e '.status == "PLAN_READY" and .observation.leaseKernel.generation == 3' \
   "$C_RECEIPTS/c-plan.json" >/dev/null
@@ -292,6 +301,7 @@ con testa e boot della ricevuta A4. Dopo l'approvazione del digest del plan
 post-reboot, nella stessa finestra:
 
 ```bash
+c_receipt_directory
 c_probe --apply --plan-sha256 "$(jq -er '.planSha256' "$C_RECEIPTS/c-plan.json")" \
   > "$C_RECEIPTS/c-apply.json"
 jq -e '.status == "C_PROBE_PASSED"' "$C_RECEIPTS/c-apply.json" >/dev/null

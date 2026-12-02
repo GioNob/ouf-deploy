@@ -800,3 +800,7 @@ Il 63n-d (`cde9a384`) propaga `OPERATION_NOT_OPERATE` dal gate Engine. Il suo bl
 ## 2 dicembre 2026 · sprint-03/63r · input espliciti C per A4
 
 Il candidato lega l'indice C all'acceptance della testa autenticata e il journal al runtime, alla selezione e al boot correnti. Il banco `g3/governed-stop` confronta il binding del journal prima e dopo il reboot. La prova VM a due boot e la finestra A4 sono pendenti. [Blocchi A4 g3](OUF_PLATFORM_REBOOT.md#a4-g3--sonda-c)
+
+## 2 dicembre 2026 · sprint-03/63r-b · correzioni della review C
+
+La sonda verifica sigillo, ammissione e membri vivi senza acquisire il lock comune. Al cambio di pubblicazione ripete il campione e il figlio rilegge il lease prima di iniziare. Il runbook A4 verifica la custodia della directory delle ricevute. `g3/governed-stop` esegue la CLI plan/apply sui due boot e controlla i dinieghi di indice e piano precedenti. La qualifica VM e A4 resta pendente. [Contratto sonda C](OUF_SEMANTIC_PROVIDER_C_PROBE.md)
