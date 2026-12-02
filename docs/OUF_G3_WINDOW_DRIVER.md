@@ -57,17 +57,26 @@ Il piano di `operate` lega un timeout di 40 secondi per la richiesta Docker e
 per la successiva attesa del readback. Alla scadenza, leggere `status` e le
 evidenze conservate prima di procedere.
 
-Dopo un reboot fra CAS avanti e upgrade, `status` mostra
-`HELD / FORWARD_POST_CAS_REBOOT`. `return plan` e `return apply` verificano
-sotto i lock D-050 la testa N+1, selezione e ricevuta g3, wrapper N,
-fence, CID fermi, epoche terminali e guard del boot corrente con coppia g3
-vuota conforme. Con queste prove `status` propone solo R2. Il piano inverso
-lega quel guard, firma N+2 sul sigillo g2 rilevato e lo rilegge prima del CAS.
-Un sigillo cambiato dopo la firma richiede N+3. Il finalize rilascia il fence
-dopo la verifica dell'upgrade.
+Dopo un reboot sul CAS avanti, il driver verifica prima se l'upgrade N+1
+ha già pubblicato il risultato nativo. Se claim, risultato, binding
+installati e guard verificano, `status` mostra `pending: done` e
+`apply upgrade` registra il risultato con il digest già approvato. Le
+precondizioni del finalize si verificano al relativo plan.
+
+Se il wrapper è ancora N, `status` mostra `HELD / FORWARD_POST_CAS_REBOOT`.
+`return plan` e `return apply` verificano sotto i lock D-050 la testa N+1,
+selezione e ricevuta g3, wrapper N, fence, CID fermi, epoca terminale di
+ciascun CID dalla ricevuta di stop e guard del boot corrente con coppia g3
+vuota conforme. Con queste prove `status` propone R2. Il piano inverso
+lega quel guard e le epoche, firma N+2 sul sigillo g2 rilevato e lo rilegge
+prima del CAS. Un ulteriore reboot su g3 prima della firma di N+2 lascia R2
+in `HELD / RETURN_REBOOT_GUARD_REQUALIFICATION_REQUIRED`. Un sigillo
+cambiato dopo la firma richiede N+3. Il finalize rilascia il fence dopo la
+verifica dell'upgrade.
 
 La custodia si trova nella directory root:root `0700` `g3-<digest finestra>`,
-accanto alla ricevuta o sotto `stateParent`. Conservare la custodia e la
+accanto alla ricevuta o sotto `stateParent`. Solo `plan` può inizializzarla.
+Conservare la custodia e la
 consegna per tutta la vita della selezione g3. `smoke` lega la testa, il
 puntatore, le epoche, il supervisore e il lease allo start. Per g3 verifica
 anche la ripubblicazione dell'ammissione su un tick successivo. Il driver

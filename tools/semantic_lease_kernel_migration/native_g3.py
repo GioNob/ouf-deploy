@@ -493,7 +493,7 @@ class NativeG3(Native):
             return B.canonical(pointer).decode('ascii')
         return None
 
-    def verify_installed_stopped(self, head, cids):
+    def verify_installed_stopped(self, head, cids, *, expected_epochs=None):
         from tools.semantic_provider_operation import supersede_gate
         from tools.semantic_provider_r3 import upgrade
 
@@ -502,14 +502,21 @@ class NativeG3(Native):
         cfg, runtime, _ = supersede_gate.installed(root, active, self.args.wrapper)
         runtime.verify_files(cfg)
         B.need(sorted(cfg['candidates']) == cids, T.DRIFT)
-        upgrade.stopped_provider(runtime, cfg, self.args)
+        stopped = upgrade.stopped_provider(runtime, cfg, self.args, expected_epochs=expected_epochs)
         entries = B.document(B.command(self.nft, ['-j', 'list', 'tables']))['nftables']
         names = {r['table']['name'] for r in entries if 'table' in r}
         B.need(not any(name in names for _, name in T.role_bindings(head).values()),
                'LEASE_KERNEL_EPOCH_TABLES_PRESENT')
-        return active
+        return active, stopped
 
-    def verify_reboot_return(self, forward, expected, baseline):
+    def reboot_return_evidence(self, forward, receipt, target, boot_id, signed_head, stopped):
+        from tools.semantic_provider_r3 import upgrade
+
+        guard = self.reboot_guard(forward, receipt, target, boot_id, signed_head)
+        return {**guard, 'stoppedEpochs': {cid: upgrade.terminal_epoch(row['current'])
+                                          for cid, row in stopped.items()}}
+
+    def verify_reboot_return(self, forward, expected, baseline, stopped_epochs, *, upgraded=False):
         """Read the selected post-CAS guard under the D-050 locks."""
         T.approved(self, forward, forward['planSha256'])
         self.verify_inputs()
@@ -534,10 +541,10 @@ class NativeG3(Native):
                and all(receipt['closure'].get(name) == digest
                        for name, digest in forward['bindings']['sourceHashes'].items()), T.DRIFT)
         self.verify_closure(receipt)
-        active = self.verify_installed_stopped(head, source['cids'])
-        B.need(active == source['head'], 'R3_WRAPPER_DRIFT')
+        active, stopped = self.verify_installed_stopped(head, source['cids'], expected_epochs=stopped_epochs)
+        B.need(active == (head if upgraded else source['head']), 'R3_WRAPPER_DRIFT')
         J.cohort_empty(target['owner'], B)
-        return self.reboot_guard(forward, receipt, target, expected['bootId'], head['sha256'])
+        return self.reboot_return_evidence(forward, receipt, target, expected['bootId'], head['sha256'], stopped)
 
     def reboot_guard(self, forward, receipt, target, boot_id, signed_head):
         state = J.BootState(receipt, B)
@@ -556,7 +563,7 @@ class NativeG3(Native):
         return {'bootId': boot_id, 'journalSha256': B.sha(state.raw), 'guardSha256': B.digest(guard)}
 
     def verify_return_quiescence(self, forward, target, head):
-        active = self.verify_installed_stopped(head, forward['source']['cids'])
+        active, stopped = self.verify_installed_stopped(head, forward['source']['cids'])
         J.cohort_empty(target['owner'], B)
         pair = self.tables(forward['destination'])
         _, selected = B.sealed_receipt(self.pointer_path)
@@ -572,7 +579,8 @@ class NativeG3(Native):
                        and selected['configurationHash'] == target['ownerSha256'], T.DRIFT)
                 self.verify_closure(selected)
                 if head['sequence'] == forward['source']['head']['sequence'] + 1:
-                    observed = self.reboot_guard(forward, selected, target, state.boot_id, head['sha256'])
+                    observed = self.reboot_return_evidence(
+                        forward, selected, target, state.boot_id, head['sha256'], stopped)
                     B.need(B.digest(observed) == guard, 'RETURN_REBOOT_GUARD_CHANGED')
                 else:
                     # The inverse CAS must also be able to report a stale g2 seal

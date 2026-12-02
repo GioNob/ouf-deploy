@@ -16,7 +16,7 @@ from tools.semantic_provider_r3 import install_common as I
 from . import observations as O
 from .controllers import (DELIVERY_LAUNCHER, RUN_DELIVERY, SCRIPTS, binding_args, compose_transition,
                           exit_record, options, pinned_tool, plan_body, responses, verify_delivery)
-from .driver import Recovery, atomic, atomic_bytes, read, reference, require, return_kind
+from .driver import RETURN_REBOOT_GUARD, Recovery, atomic, atomic_bytes, read, reference, require, return_kind
 from .smoke import Application
 
 
@@ -514,13 +514,43 @@ class Host:
                 return pending["step"] != "finalize" or recovery.kind == "ready"
         return False
 
-    def verify_reboot_return(self, state, live):
+    def stop_receipt_epochs(self, state, live):
+        stop = next((entry["done"]["stop"] for entry in [state, *reversed(state["history"])]
+                     if "stop" in entry["done"]), None)
+        require(stop is not None, "REBOOT_RETURN_STOP_RECEIPT_REQUIRED")
+        native_stop = read(stop["native"])
+        observed = native_stop["lastObservation"]
+        candidates = observed["candidates"]
+        require(native_stop["status"] == OPERATED["stop"] and native_stop["action"] == "stop"
+                and observed["authorization"]["sha256"] == stop["head"]
+                and {role: row["cid"] for role, row in candidates.items()} == O.cids(live)
+                and {role: row["epoch"]["epoch"] for role, row in candidates.items()} == stop["epochs"],
+                "REBOOT_RETURN_STOP_RECEIPT_CHANGED")
+        stopped_epochs = {row["cid"]: {key: row["epoch"][key] for key in ("epoch", "state", "bootId", "failure")}
+                          for row in candidates.values()}
+        require(all(row["epoch"] > 0 and row["state"] in ("DELETED", "FAILED", "ABANDONED")
+                    and row["bootId"] == stop["live"]["bootId"] for row in stopped_epochs.values()),
+                "REBOOT_RETURN_STOP_RECEIPT_CHANGED")
+        return stopped_epochs
+
+    def verify_return_stopped(self, state, live):
+        stopped = self.stop_receipt_epochs(state, live)
+        args = migration_arguments([*self.migration_args(state, live["wrapper"]), "--plan"])
+        io = NativeG3(args)
+        with I.module_scope(), io.locks():
+            head = io.head()
+            require(head["sha256"] == live["head"] and J.current_boot_id() == live["bootId"]
+                    and B.sha(io.pointer().encode("ascii")) == live["pointer"], "RETURN_STOP_BINDING_CHANGED")
+            io.verify_installed_stopped(head, sorted(stopped), expected_epochs=stopped)
+
+    def verify_reboot_return(self, state, live, *, upgraded=False):
         baseline = state["done"]["preflight"]["live"]
         forward = self.stage_plan(state)
         issue = state["done"]["issue"]
         require(live["stopped"] and live["generation"] == live["signedGeneration"] == 3
                 and O.cids(live) == O.cids(baseline)
-                and live["wrapper"] == baseline["wrapper"] and live["sequence"] == baseline["sequence"] + 1
+                and (upgraded or live["wrapper"] == baseline["wrapper"])
+                and live["sequence"] == baseline["sequence"] + 1
                 and live["selectionPlan"] == forward["planSha256"]
                 and live["fence"] is not None and T.matches_fence(live["fence"], forward),
                 "REBOOT_RETURN_BINDING_CHANGED")
@@ -539,10 +569,11 @@ class Host:
                     and pending["before"]["bootId"] == baseline["bootId"]
                     and pending["before"]["head"] == issue["head"]
                     and pending["before"]["wrapper"] == baseline["wrapper"], "REBOOT_RETURN_CAS_APPROVAL_CHANGED")
-        args = migration_arguments([*self.migration_args(state, baseline["wrapper"]), "--plan"])
+        stopped_epochs = self.stop_receipt_epochs(state, live)
+        args = migration_arguments([*self.migration_args(state, live["wrapper"]), "--plan"])
         io = NativeG3(args)
         with I.module_scope(), io.locks():
-            return io.verify_reboot_return(forward, live, baseline)
+            return io.verify_reboot_return(forward, live, baseline, stopped_epochs, upgraded=upgraded)
 
     def return_context(self, state, live):
         route = return_kind(state, live)
@@ -572,11 +603,14 @@ class Host:
                 "kind": "original", "id": "original", "head": live["head"], "bootId": live["bootId"],
                 "skip": [] if restore_plan else ["restore"], "restorePlan": restore_plan}}
         if route == "new-boot":
+            require(live["generation"] != 3, RETURN_REBOOT_GUARD)
             self.unsigned(state, live)
             self.verify_rollover(state, live)
         guard = self.verify_reboot_return(state, live) if route == "cas-reboot" else None
         require(live["stopped"] or live["running"] and live["generation"] == 3 and live["fence"] is None,
                 "RETURN_COHORT_UNPROVEN")
+        if guard is None and live["stopped"]:
+            self.verify_return_stopped(state, live)
         identifier = f'return-{live["sequence"]}-{live["head"][:12]}-{live["bootId"]}'
         require(identifier != prior["id"], "RETURN_CONTEXT_REUSED")
         evidence = state["done"].get("cas") if route == "next-successor" else None
@@ -659,7 +693,11 @@ class Host:
             expected = body["wrapperProposed"]["sha256"]
             require(live["head"] == auth["sha256"] and live["pointer"] == before["pointer"]
                     and live["wrapper"] in (before["wrapper"], expected), "UPGRADE_LIVE_BINDING")
-            self.gate(state, step, live)
+            forward_reboot = state["leg"]["kind"] == "forward" and before["bootId"] != live["bootId"]
+            if forward_reboot:
+                require(result is not None, "UPGRADE_DURABLE_RESULT_REQUIRED_AFTER_REBOOT")
+            else:
+                self.gate(state, step, live)
             if result is None:
                 if claim is None:
                     require(live == before and not os.path.lexists(self.install / "versions" / str(body["versionAfter"]))
@@ -672,6 +710,15 @@ class Host:
                     and result["configurationSha256"] == body["configurationSha256"], "UPGRADE_RESULT_BINDING")
             B.private(self.install / "versions" / str(body["versionAfter"]) / "runtime-configuration.json",
                       result["configurationSha256"])
+            if forward_reboot:
+                require(result["phase"] == "COMPLETE" and result["switchOutcome"] == "REPLACED"
+                        and body["bootId"] == before["bootId"]
+                        and body["wrapperBefore"]["sha256"] == before["wrapper"]
+                        and body["selectionSha256"] == live["pointer"], "UPGRADE_RESULT_BINDING")
+                unit = body["unit"]
+                raw, _ = I.native_switch().custody(I.UNIT_PATH, 0o600)
+                require(unit["path"] == str(I.UNIT_PATH) and B.sha(raw) == unit["sha256"]
+                        and raw == unit["text"].encode("ascii"), "UPGRADE_UNIT_BINDING")
         else:
             require(result["status"] == OPERATED[step] and result["action"] == step
                     and (live["running"] if step == "start" else live["stopped"])
@@ -704,6 +751,9 @@ class Host:
         if step == "issue":
             J.sync_verified(B, native, B.canonical(result), "ISSUE_RESULT_BINDING")
             verdict["transition"] = controller["transition"]
+        if step == "upgrade" and forward_reboot:
+            self.verify_reboot_return(state, live, upgraded=True)
+            J.sync_verified(B, native, B.canonical(result), "UPGRADE_RESULT_BINDING")
         return Recovery("done", verdict)
 
     def accept(self, state, plan, folder, result):
@@ -858,6 +908,16 @@ class Host:
                         and all(saved[key] == live[key] for key in bindings), "SAVED_ISSUE_BINDING_CHANGED")
             else:
                 require(saved == live, "SAVED_RESULT_LIVE_BINDING_CHANGED")
+        elif step == "upgrade" and state["leg"]["kind"] == "forward" and plan["before"]["bootId"] != live["bootId"]:
+            recovered = self.recover_effect(state, plan, folder, live)
+            fields = ("status", "native", "head", "sequence")
+            require(recovered.kind == "done" and all(recovered.receipt[key] == result[key] for key in fields),
+                    "SAVED_CONTROLLER_RESULT_UNPROVEN")
+            saved = result["live"]
+            bindings = ("head", "sequence", "pointer", "wrapper", "owner", "generation",
+                        "signedGeneration", "selectionPlan", "fence")
+            require(saved["stopped"] and O.cids(saved) == O.cids(live)
+                    and all(saved[key] == live[key] for key in bindings), "SAVED_UPGRADE_BINDING_CHANGED")
         elif step in ("upgrade", "smoke"):
             require(result["live"] == live, "SAVED_RESULT_LIVE_BINDING_CHANGED")
         elif step in MIGRATED:

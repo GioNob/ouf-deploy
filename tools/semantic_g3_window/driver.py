@@ -14,6 +14,7 @@ FORWARD = ("preflight", "delivery", "site", "site-approval", "nft-review", "stop
 ORIGINAL = ("restore", "start", "smoke")
 REVERSE = ("stop", "stage", "issue", "cas", "upgrade", "finalize", "start", "smoke")
 DEADLINE_RECONCILE = "WINDOW_DEADLINE_RECONCILE_CUSTODY"
+RETURN_REBOOT_GUARD = "RETURN_REBOOT_GUARD_REQUALIFICATION_REQUIRED"
 
 
 class Held(ValueError):
@@ -69,6 +70,10 @@ def return_kind(state, live):
     if "stop" in done and live["head"] == done["stop"]["head"] and live["stopped"]:
         return "original"
     return None
+
+
+def unqualified_return_reboot(state, live):
+    return live.get("generation") == 3 and return_kind(state, live) == "new-boot"
 
 
 class Window:
@@ -164,6 +169,14 @@ class Driver:
         except (ValueError, OSError, KeyError, RuntimeError) as error:
             return Recovery("held", reason=reason(error))
 
+    def completed_upgrade_on_reboot(self, plan, folder, live):
+        if (post_cas_reboot(self.state, live) and self.approved() and plan["step"] == "upgrade"
+                and plan["before"].get("wrapper") != live.get("wrapper")):
+            recovery = self.recover(plan, folder, live)
+            if recovery.kind == "done":
+                return recovery
+        return None
+
     def status(self):
         plan, folder = self.selected()
         result = {"status": "READY", "leg": self.state["leg"], "next": next_step(self.state),
@@ -176,6 +189,13 @@ class Driver:
             self.window.remaining(before_open=True)
             live = self.backend.live(self.state, plan if self.approved() else None)
             result["live"] = live
+            completed = self.completed_upgrade_on_reboot(plan, folder, live)
+            if completed is not None:
+                result.update(pending="done", pendingEvidence=completed.receipt, **{"return": None})
+                return result
+            if unqualified_return_reboot(self.state, live):
+                result.update(status="HELD", missing=RETURN_REBOOT_GUARD, next=None, **{"return": None})
+                return result
             if post_cas_reboot(self.state, live):
                 result.update(status="HELD", missing="FORWARD_POST_CAS_REBOOT", next=None)
                 result["return"] = None
@@ -203,6 +223,7 @@ class Driver:
         return bool(self.state["selected"] and self.state["selected"]["approved"])
 
     def eligible(self, step, live):
+        require(not unqualified_return_reboot(self.state, live), RETURN_REBOOT_GUARD)
         require(step == "return" or not post_cas_reboot(self.state, live), "FORWARD_POST_CAS_REBOOT")
         if step == "return":
             require(return_kind(self.state, live) is not None, "D080_RETURN_UNPROVEN")
@@ -213,6 +234,10 @@ class Driver:
         self.window.remaining(before_open=step == "preflight")
         old, folder = self.selected()
         live = self.backend.live(self.state, old if self.approved() else None)
+        require(not unqualified_return_reboot(self.state, live), RETURN_REBOOT_GUARD)
+        if self.completed_upgrade_on_reboot(old, folder, live) is not None:
+            require(step == "upgrade", "APPROVED_STEP_PENDING")
+            return self.show(old, folder)
         returning = None
         if post_cas_reboot(self.state, live):
             self.eligible(step, live)
@@ -256,22 +281,28 @@ class Driver:
                     if leg is self.state and name == "cas" and self.state["leg"]["kind"] == "forward" \
                             and "upgrade" not in self.state["done"]:
                         self.window.remaining()
-                        require(not post_cas_reboot(self.state, self.backend.live(self.state)),
-                                "FORWARD_POST_CAS_REBOOT")
+                        live = self.backend.live(self.state)
+                        if post_cas_reboot(self.state, live):
+                            plan, folder = self.selected()
+                            require(self.completed_upgrade_on_reboot(plan, folder, live) is not None,
+                                    "FORWARD_POST_CAS_REBOOT")
                     return {"status": "ALREADY_RECORDED", "result": receipt, "next": next_step(self.state)}
         self.window.remaining(before_open=step == "preflight")
         plan, folder = self.selected()
         require(plan and plan["step"] == step
                 and self.state["selected"]["plan"]["sha256"] == digest, "SELECTED_PLAN_DIGEST_REQUIRED")
         live = self.backend.live(self.state, plan if self.approved() else None)
-        self.eligible(step, live)
+        recovery = self.completed_upgrade_on_reboot(plan, folder, live)
+        if recovery is None:
+            self.eligible(step, live)
         if not self.approved():
             require(plan["before"] == live, "LIVE_CHANGED_REPLAN")
             if post_cas_reboot(self.state, live):
                 require(plan["controller"] == self.backend.return_context(self.state, live), "RETURN_CONTEXT_CHANGED")
             self.state["selected"]["approved"] = True
             self.save()
-        recovery = self.recover(plan, folder, live)
+        if recovery is None:
+            recovery = self.recover(plan, folder, live)
         require(recovery.kind in ("ready", "done"), recovery.reason or "REPLAN_REQUIRED")
         result = (recovery.receipt if recovery.kind == "done"
                   else self.backend.execute(self.state, plan, folder, live))

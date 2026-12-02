@@ -143,6 +143,18 @@ e lease. Lo smoke usa il client consegnato e un endpoint MCP HTTPS locale
 che verifica lo stato live su N+2 a ogni chiamata. Le ricevute a due boot
 restano da raccogliere.
 
+Il banco nativo 63s registra runc sotto il nome di R3 e usa un cohort
+BusyBox con rete `none`. Lo stop chiude le epoche con un writer del banco
+e la quiescenza iniziale è pubblicata da un supervisore di fixture.
+Il generatore dell'unità apre già in scrittura lo stato del supervisore,
+il parent del journal e il common lock sotto `ProtectSystem=full`.
+Per la qualifica con lifecycle reale occorrono anche il wrapper ammesso
+come runtime Docker, bundle OCI e rootfs conformi ai sigilli, broker e
+driver operativi, reti e peer previsti dal profilo v25. Il banco usa invece
+fixture anche per il ripristino volatile e il peer Semantic allo start.
+La sola modifica dei mount systemd non attiverebbe questi percorsi.
+[Scenari](../tests/vm/g3/native_window.py) · [Unità](../tools/semantic_provider_r3/install_common.py)
+
 ## Test locali senza guest
 
 ```sh

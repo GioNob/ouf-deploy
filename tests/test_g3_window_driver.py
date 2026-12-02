@@ -1,6 +1,7 @@
 """Transition-table and custody tests without runtime services."""
-from contextlib import nullcontext
+from contextlib import nullcontext, redirect_stdout
 from copy import deepcopy
+from io import StringIO
 import os
 from pathlib import Path
 import stat
@@ -15,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from tools.semantic_g3_window import cli, driver as D
 from tools.semantic_g3_window.controllers import (RUN_DELIVERY, delivery_file, exit_record, plan_body, responses)
-from tools.semantic_g3_window.host import Host, ISSUED, OPERATED, T
+from tools.semantic_g3_window.host import Host, I, ISSUED, OPERATED, T, UPGRADED
 from tools.semantic_lease_kernel_migration.native_g3 import NativeG3
 
 
@@ -248,8 +249,15 @@ class Custody(unittest.TestCase):
                 "fence": T.fence_token(forward)}
         receipt = self.root / "cas.json"
         D.atomic(receipt, {"status": "LEASE_KERNEL_G3_SELECTED", "pointerSha256": "g3", "planSha256": "g3-plan"})
-        state = {"leg": {"kind": "forward", "id": "forward"}, "done": {
+        stop_path = self.root / "stop.json"
+        terminal = {"epoch": 7, "state": "DELETED", "bootId": "a", "failure": None}
+        stop_result = {"status": OPERATED["stop"], "action": "stop", "lastObservation": {
+            "authorization": {"sha256": "N"},
+            "candidates": {role: {**row, "epoch": {**terminal, "live": False}} for role, row in roles.items()}}}
+        D.atomic(stop_path, stop_result)
+        state = {"leg": {"kind": "forward", "id": "forward"}, "history": [], "done": {
             "preflight": {"live": baseline}, "issue": {"head": "N+1"},
+            "stop": {"native": D.reference(stop_path), "epochs": dict.fromkeys(roles, 7), "head": "N", "live": baseline},
             "cas": {"head": "N+1", "pointer": "g3", "native": D.reference(receipt)}}}
         with patch.object(host, "stage_plan", return_value=forward), \
                 patch.object(host, "migration_args", return_value=[]), \
@@ -259,7 +267,11 @@ class Custody(unittest.TestCase):
             io.locks.return_value = nullcontext()
             io.verify_reboot_return.return_value = {"bootId": "b"}
             self.assertEqual(host.verify_reboot_return(state, live), {"bootId": "b"})
-            io.verify_reboot_return.assert_called_once_with(forward, live, baseline)
+            io.verify_reboot_return.assert_called_once_with(
+                forward, live, baseline, dict.fromkeys(("A", "S"), terminal), upgraded=False)
+            with patch.dict(state["done"]["stop"], epochs={"adapter": 7, "southbound": 6}):
+                with self.assertRaisesRegex(D.Held, "REBOOT_RETURN_STOP_RECEIPT_CHANGED"):
+                    host.verify_reboot_return(state, live)
             for key, value in (("stopped", False), ("generation", 2), ("signedGeneration", 2),
                                ("roles", {**roles, "adapter": {"cid": "different"}}), ("wrapper", "N+1-wrapper"),
                                ("sequence", 3), ("selectionPlan", "different"), ("fence", None),
@@ -282,6 +294,27 @@ class Custody(unittest.TestCase):
             state["selected"]["plan"] = D.reference(plan)
             with self.assertRaisesRegex(D.Held, "REBOOT_RETURN_CAS_APPROVAL_CHANGED"):
                 host.verify_reboot_return(state, live)
+
+    def test_apply_without_plan_does_not_initialize_cli_custody(self):
+        boot = SimpleNamespace(platform="linux", flags=SimpleNamespace(isolated=True, dont_write_bytecode=True))
+        window_path = self.root / "window.json"
+        D.atomic(window_path, self.window.value)
+        with patch.object(cli, "sys", boot), patch.object(D.B, "safe", side_effect=Path), \
+                patch.object(cli.os, "geteuid", return_value=0, create=True), \
+                patch.object(cli.os, "getegid", return_value=0, create=True), patch.object(cli.os, "umask"), \
+                patch.object(cli, "Window", return_value=self.window), \
+                patch.object(cli, "custody", return_value=nullcontext(0)), \
+                patch.object(cli, "alarm", return_value=nullcontext()), patch.object(cli, "Host") as host, \
+                patch.object(cli.J, "make_directory", side_effect=lambda _, path: path.mkdir()) as mkdir:
+            for now, expected in ((100, "SELECTED_PLAN_DIGEST_REQUIRED"), (200, "WINDOW_CLOSED")):
+                self.clock.now = now
+                with self.subTest(now=now), redirect_stdout(StringIO()) as stdout:
+                    self.assertEqual(cli.main(["--window", str(window_path), "apply", "stop",
+                                               "--plan-sha256", "a" * 64]), 1)
+                    self.assertEqual(D.B.document(stdout.getvalue().encode()), {"status": "HELD", "missing": expected})
+                self.assertEqual(list(self.root.iterdir()), [window_path])
+            mkdir.assert_not_called()
+            host.assert_not_called()
 
     def test_wrong_digest_and_plan_drift_cannot_enter_controller(self):
         driver = self.driver()
@@ -470,6 +503,72 @@ class Custody(unittest.TestCase):
                 self.assertEqual(driver.state["done"]["issue"]["head"], signed["head"])
                 self.assertEqual(driver.status()["return"], "signed")
 
+    def test_completed_upgrade_before_index_reconciles_across_reboot(self):
+        host = Host.__new__(Host)
+        host.install = self.root / "install"
+        folder = self.root / "attempt-upgrade"
+        work = folder / "work"
+        work.mkdir(parents=True)
+        roles = {"adapter": {"cid": "A"}, "southbound": {"cid": "S"}}
+        before = {"head": "N+1", "sequence": 2, "generation": 3, "signedGeneration": 3,
+                  "bootId": "a", "leaseState": "QUIESCED", "wrapper": "N-wrapper", "pointer": "g3",
+                  "owner": "owner", "selectionPlan": "stage", "fence": {}, "stopped": True, "roles": roles}
+        after = {**before, "wrapper": "N+1-wrapper"}
+        reboot = {**after, "bootId": "b", "leaseState": "BLOCKED"}
+        configuration = host.install / "versions" / "2" / "runtime-configuration.json"
+        configuration.parent.mkdir(parents=True)
+        D.atomic(configuration, {"fixture": True})
+        unit = b"[Service]\n"
+        unit_binding = {"path": str(I.UNIT_PATH), "sha256": D.B.sha(unit), "text": unit.decode("ascii")}
+        claim = {"schema": "ouf.semantic-provider-r3-upgrade.v1", "outputDirectory": str(work),
+                 "authorization": {"sha256": before["head"]}, "versionBefore": 1, "versionAfter": 2,
+                 "bootId": "a", "wrapperBefore": {"sha256": before["wrapper"]},
+                 "wrapperProposed": {"sha256": after["wrapper"]}, "selectionSha256": before["pointer"],
+                 "configurationSha256": D.reference(configuration)["sha256"], "unit": unit_binding}
+        claim["planSha256"] = D.B.digest(claim)
+        native_plan = folder / "native-plan.json"
+        D.atomic(native_plan, claim)
+        D.atomic(work / "upgrade-claim.json", claim)
+        result = {key: claim[key] for key in ("schema", "authorization", "versionBefore", "versionAfter",
+                                            "configurationSha256", "planSha256")}
+        result.update(status=UPGRADED, phase="COMPLETE", switchOutcome="REPLACED", wrapperAfter=after["wrapper"])
+        native_result = work / "result.json"
+        plan = {"step": "upgrade", "leg": "forward", "windowSha256": "seal", "before": before,
+                "controller": {"proposal": {"status": "PLAN_READY", **claim}, "nativePlan": D.reference(native_plan)}}
+        D.atomic(folder / "plan.json", plan)
+        selected = D.reference(folder / "plan.json")
+        driver = D.Driver(self.root, "seal", self.window, host)
+        driver.state["done"] = {step: {} for step in D.FORWARD[:D.FORWARD.index("upgrade")]}
+        driver.state["done"]["preflight"] = {"live": {"bootId": "a"}}
+        driver.state["done"]["issue"] = {"head": "N+1"}
+        driver.state["selected"] = {"plan": selected, "approved": True}
+        driver.save()
+        with patch.object(host, "live", return_value=reboot), patch.object(host, "execute") as execute, \
+                patch.object(host, "gate") as gate, patch.object(host, "verify_reboot_return") as guard, \
+                patch.object(host, "return_context", side_effect=D.Held("REBOOT_RETURN_BINDING_CHANGED")), \
+                patch.object(I, "native_switch", return_value=SimpleNamespace(custody=lambda *_: (unit, None))), \
+                patch.object(cli.J, "private_directory"), patch.object(cli.J, "sync_verified"):
+            self.assertEqual(driver.status()["status"], "HELD")
+            D.atomic(native_result, {**result, "planSha256": "wrong"})
+            self.assertEqual(driver.status()["status"], "HELD")
+            D.atomic(native_result, result)
+            for saved in (False, True):
+                if saved:
+                    old = host.recover_effect(driver.state, plan, folder, after)
+                    D.atomic(folder / "receipt.json", {"planSha256": selected["sha256"], "result": old.receipt})
+                    gate.reset_mock()
+                with self.subTest(saved=saved):
+                    status = driver.status()
+                    self.assertEqual((status["status"], status.get("pending"), status["next"]),
+                                     ("READY", "done", "upgrade"))
+            self.assertEqual(driver.plan("upgrade")["planSha256"], selected["sha256"])
+            self.assertEqual(driver.apply("upgrade", selected["sha256"])["next"], "finalize")
+            guard.assert_called_with(driver.state, reboot, upgraded=True)
+            execute.assert_not_called()
+            gate.assert_not_called()
+        reloaded = D.Driver(self.root, "seal", self.window, host)
+        self.assertEqual(reloaded.state["done"]["upgrade"]["native"], D.reference(native_result))
+
     def test_issue_inputs_use_role_indexed_key_paths_on_both_legs(self):
         host = Host.__new__(Host)
         host.install = self.root
@@ -530,13 +629,15 @@ class Custody(unittest.TestCase):
     def test_new_boot_requires_previous_d050_and_fence_provenance(self):
         host = Host.__new__(Host)
         host.root = host.chain = self.root
+        stopped = self.enterContext(patch.object(host, "verify_return_stopped"))
         signed = self.root / "signed.json"
         D.atomic(signed, {"payloadSha256": "N"})
         state = {"leg": {"kind": "reverse", "id": "return-1", "head": "N", "bootId": "a"}, "done": {},
                  "history": [{"done": {"issue": {"head": "N", "native": D.reference(signed)}}}]}
-        before = {"head": "N", "sequence": 4, "fence": None, "bootId": "b", "stopped": True}
+        before = {"head": "N", "sequence": 4, "fence": None, "bootId": "b", "stopped": True, "generation": 2}
         claim = self.root / "d050-return-1"
         self.assertEqual(host.return_context(state, before)["status"], "R2_SELECTED")
+        stopped.assert_called_once_with(state, before)
         with self.assertRaisesRegex(D.Held, "RETURN_PREVIOUS_D050_UNPROVEN"):
             host.return_context(state, {**before, "fence": {"claim": str(claim)}})
         claim.mkdir()
@@ -551,6 +652,25 @@ class Custody(unittest.TestCase):
             with self.assertRaisesRegex(D.Held, "RETURN_PREVIOUS_FENCE_CHANGED"):
                 host.return_context(state, {**before, "fence": {**fence, "planSha256": "other"}})
             self.assertEqual(host.return_context(state, {**before, "fence": fence})["status"], "R2_SELECTED")
+
+    def test_second_g3_boot_requires_a_new_qualified_guard_before_rollover(self):
+        driver = self.driver()
+        driver.state["leg"] = {"kind": "reverse", "id": "return-1", "head": "N+1", "bootId": "b",
+                               "rebootGuardSha256": "a" * 64, "skip": ["stop"]}
+        driver.save()
+        before = driver.index.read_bytes()
+        self.backend.frames.update(bootId="c", head="N+1", generation=3, stopped=True)
+        status = driver.status()
+        self.assertEqual((status["status"], status.get("missing"), status["return"], status["next"]),
+                         ("HELD", D.RETURN_REBOOT_GUARD, None, None))
+        for step in ("return", "stage"):
+            with self.assertRaisesRegex(D.Held, D.RETURN_REBOOT_GUARD):
+                driver.plan(step)
+        host = Host.__new__(Host)
+        with self.assertRaisesRegex(D.Held, D.RETURN_REBOOT_GUARD):
+            host.return_context(driver.state, self.backend.frames)
+        self.assertEqual(driver.index.read_bytes(), before)
+        self.assertEqual(list(self.root.glob("attempt-*")), [])
 
     def test_preflight_binds_approved_sequence_and_epochs(self):
         host = Host.__new__(Host)

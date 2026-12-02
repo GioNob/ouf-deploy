@@ -498,11 +498,13 @@ class Migration(unittest.TestCase):
             baseline = {'bootId': OLD, 'head': io.previous['sha256']}
             live = {'bootId': NOW, 'head': io.current['sha256'], 'pointer': B.sha(selected.encode('ascii')),
                     'owner': target['ownerSha256'], 'roles': {}}
+            epoch = {'epoch': 1, 'state': 'DELETED', 'bootId': OLD, 'failure': None}
+            stopped = {'cid': {'current': epoch}}
             with patch.object(io, 'verify_inputs'), patch.object(io, 'verify_installed_stopped',
-                    return_value=io.previous), patch.object(io, 'verify_return_quiescence',
+                    return_value=(io.previous, stopped)), patch.object(io, 'verify_return_quiescence',
                     wraps=NativeG3.verify_return_quiescence.__get__(io)):
                 with io.locks():
-                    guard = io.verify_reboot_return(forward, live, baseline)
+                    guard = io.verify_reboot_return(forward, live, baseline, {'cid': epoch})
                 io.args.return_reboot_guard_sha256 = B.digest(guard)
                 reverse = T.return_plan(io, forward)
                 digest = reverse['planSha256']
@@ -520,6 +522,11 @@ class Migration(unittest.TestCase):
                     T.stage_return(io, reverse, digest)
                 self.assertFalse(io.return_work.exists())
                 journal.write_bytes(blocked)
+                stopped['cid'] = {'current': {**epoch, 'epoch': 2}}
+                with self.assertRaisesRegex(ValueError, 'RETURN_REBOOT_GUARD_CHANGED'):
+                    T.stage_return(io, reverse, digest)
+                self.assertFalse(io.return_work.exists())
+                stopped['cid'] = {'current': epoch}
                 candidate = T.stage_return(io, reverse, digest)
                 io.sign_return(candidate)
                 T.switch_return(io, reverse, digest)

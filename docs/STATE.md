@@ -35,6 +35,13 @@ con fixture v25 richiedono `provider_0` e `provider_1` vuoti in entrambe
 le famiglie. Il banco ricava i set attesi dal kernel g2 iniziale e usa lo
 stesso vincolo dopo reboot e ritorno. La regressione offline passa. Le
 ricevute dei due casi nel guest restano pendenti.
+Il 63s-j confronta sotto lock le epoche terminali dei CID con la ricevuta
+di stop. Un secondo boot su g3 con R2 selezionato e N+2 ancora da firmare
+resta `HELD` in attesa di qualificare il nuovo guard. Al reboot il driver
+riconosce un upgrade già pubblicato e permette di registrarlo dall'approvazione
+esistente. Solo `plan` può creare la directory di custodia. La qualifica
+di runtime e supervisore reali resta aperta. Il banco usa runc con il nome
+del runtime R3 e pubblica il readback tramite fixture.
 [Guida operatore](OUF_G3_WINDOW_DRIVER.md) · [Banco VM](OUF_G3_VM_QUALIFICATION.md#driver-dalla-consegna-sigillata-fino-allo-staging-d-050)
 
 ## Sprint 03/88-c · provenienza del trasporto dopo il merge

@@ -11,6 +11,7 @@ A, C, V = I.A, I.C, I.V
 require, canonical, sha = I.require, I.canonical, I.sha
 SCHEMA = "ouf.semantic-provider-r3-upgrade.v1"
 STOPPED = "R3_UPGRADE_REQUIRES_STOPPED_PROVIDER"
+STOP_EPOCH = "R3_STOP_RECEIPT_EPOCH_CHANGED"
 
 
 def version_root(root, version):
@@ -18,11 +19,18 @@ def version_root(root, version):
     return root if version == 1 else root / "versions" / str(version)
 
 
-def stopped_provider(runtime, cfg, args):
+def terminal_epoch(row):
+    require(row is not None, STOP_EPOCH)
+    return {key: row[key] for key in ("epoch", "state", "bootId", "failure")}
+
+
+def stopped_provider(runtime, cfg, args, *, expected_epochs=None):
     """Use the installed epoch reader, including all retained historical journals."""
     S = I.native_switch()
     _, epochs = runtime.operation_modules(cfg)
     observations = {}
+    if expected_epochs is not None:
+        require(expected_epochs.keys() == cfg["candidates"].keys(), STOP_EPOCH)
     for cid in sorted(cfg["candidates"]):
         base = Path(cfg["registryRoot"]) / cid
         V.private_directory(base)
@@ -38,6 +46,8 @@ def stopped_provider(runtime, cfg, args):
             require(row["state"] in epochs.TERMINAL, STOPPED)
             history[folder.name] = sha(raw)
         require(current is not None or not history, STOPPED)
+        if expected_epochs is not None:
+            require(terminal_epoch(current) == expected_epochs[cid] and str(current["epoch"]) in history, STOP_EPOCH)
         # Only Docker State is read; no Config/NetworkSettings comparison and no
         # lifecycle request. Previously started, now exited CIDs are admissible.
         frame = V.docker_inspect(args.docker, args.docker_sha256, args.docker_socket, cid)

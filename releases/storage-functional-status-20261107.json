@@ -20,11 +20,11 @@
     "runtimeApply": false
   },
   "leaseKernelG3WindowDriver": {
-    "status": "POST_CAS_REBOOT_HELD_R2_VM_PENDING",
+    "status": "FINAL_REVIEW_DRIVER_FIXED_OFFLINE_REAL_LIFECYCLE_VM_PENDING",
     "documentation": "docs/OUF_G3_WINDOW_DRIVER.md",
     "workflow": ".github/workflows/g3-vm-qualification.yml",
     "nativeScenarios": ["g3/window-native-stage", "g3/window-native-signed", "g3/window-reboot-post-cas"],
-    "nativeScenarioLimit": "R2 uses fixture readback for the BusyBox cohort and a local HTTPS MCP endpoint",
+    "nativeScenarioLimit": "Docker runs BusyBox through plain runc. Fixture writers publish terminal epochs and quiescence. N+2 start uses a paused supervisor and fixture lease readback. HTTPS smoke targets a local MCP fixture.",
     "nativeDockerBindingTask63sF": {
       "status": "FIXED_LOCALLY_VM_PENDING",
       "failedCiRevision": "dd3f03ad",
@@ -55,6 +55,14 @@
       "failedScenarios": ["g3/window-native-signed", "g3/window-reboot-post-cas"],
       "cause": "The 63l single-flow predicate rejected the second empty provider set in the v25 fixture before issue.",
       "verification": "The offline regression requires exactly the configured empty provider sets in both families and rejects missing or extra sets, a missing family and residual addresses."
+    },
+    "finalReviewTask63sJ": {
+      "status": "DRIVER_REGRESSIONS_PASS_OFFLINE_VM_NOT_RUN",
+      "r2": "A stopped return must match the stop receipt's terminal epoch for each CID under the D-050 locks.",
+      "secondBoot": "A pending unsigned R2 on g3 remains HELD until the new boot guard can be qualified.",
+      "completedUpgrade": "The existing approval can record the native result after reboot once the claim, publication, selection and guard verify.",
+      "custody": "Apply without a selected plan cannot create the custody directory.",
+      "vmBlocker": "This Windows session has no available QEMU guest tooling or provisioned Debian guest. The current guest fixture would also need real OCI admission, broker, driver and peer inputs for the admitted runtime and live supervisor."
     },
     "nativePathsPending": ["guest receipts for both N+2 returns", "forward through smoke"],
     "runtimeApply": false

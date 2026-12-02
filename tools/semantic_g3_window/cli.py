@@ -84,19 +84,24 @@ def main(argv=None):
         parent = B.safe(window.value.get("stateParent", str(path.parent)))
         with custody(parent) as fd:
             root = parent / ("g3-" + seal)
-            if args.command != "status" or os.path.lexists(root):
-                J.make_directory(B, root)
-            backend = None
+            exists = os.path.lexists(root)
+            if exists:
+                J.private_directory(B, root)
             try:
                 left = window.remaining(before_open=True)
             except ValueError:
-                driver = Driver(root, seal, window, backend)
+                driver = Driver(root, seal, window, None)
                 require(args.command in ("status", "apply"), "WINDOW_CLOSED")
                 result = (driver.status() if args.command == "status"
                           else driver.apply(args.step, args.plan_sha256))
             else:
                 with alarm(left):
-                    backend = Host(window, {"path": str(path), "sha256": seal}, root, Commands(window, fd))
+                    if args.command == "plan" and not exists:
+                        window.remaining(before_open=args.step == "preflight")
+                        J.make_directory(B, root)
+                    backend = None
+                    if args.command != "apply" or exists:
+                        backend = Host(window, {"path": str(path), "sha256": seal}, root, Commands(window, fd))
                     driver = Driver(root, seal, window, backend)
                     if args.command == "status":
                         result = driver.status()

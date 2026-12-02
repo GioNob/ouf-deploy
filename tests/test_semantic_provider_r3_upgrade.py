@@ -134,6 +134,43 @@ class PortableTests(unittest.TestCase):
                 U.apply(SimpleNamespace(plan_sha256="0"*64), {"planSha256": "1"*64}, {}, {})
             mkdir.assert_not_called()
 
+    def test_return_requires_the_recorded_terminal_epoch_for_each_cid(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            cids = ("a" * 64, "b" * 64)
+            cfg = {"registryRoot": str(root), "candidates": dict.fromkeys(cids)}
+            expected = dict.fromkeys(cids, {"epoch": 7, "state": "DELETED", "bootId": "boot", "failure": None})
+            current = {cid: {**expected[cid], "containerId": cid} for cid in cids}
+            epochs = SimpleNamespace(TERMINAL=F.O.TERMINAL, current=lambda _, cid: current[cid],
+                                     validate_journal=lambda raw, *_: C.document(raw))
+            runtime = SimpleNamespace(operation_modules=lambda _: (None, epochs))
+            switch = SimpleNamespace(custody=lambda path, _: (path.read_bytes(), None))
+            args = SimpleNamespace(docker="/docker", docker_sha256="b" * 64, docker_socket="unix:///docker.sock")
+            frame = {"State": {"Status": "exited", "Running": False, "Pid": 0}}
+            with patch.object(U.V, "private_directory"), patch.object(I, "native_switch", return_value=switch), \
+                    patch.object(U.V, "docker_inspect", return_value=frame):
+                for cid in cids:
+                    (root / cid / "epochs").mkdir(parents=True)
+                self.assertRaisesRegex(A.OperationDenied, U.STOP_EPOCH, U.stopped_provider,
+                                       runtime, cfg, args, expected_epochs=expected)
+                for cid, row in current.items():
+                    folder = root / cid / "epochs" / "7"
+                    folder.mkdir()
+                    (folder / "adapter.json").write_bytes(C.canonical(row))
+                self.assertEqual(set(U.stopped_provider(runtime, cfg, args, expected_epochs=expected)), set(cids))
+                for cid in cids:
+                    journal = root / cid / "epochs" / "7" / "adapter.json"
+                    raw = journal.read_bytes()
+                    journal.unlink()
+                    journal.parent.rmdir()
+                    with patch.dict(current, {cid: None}), self.assertRaisesRegex(A.OperationDenied, U.STOP_EPOCH):
+                        U.stopped_provider(runtime, cfg, args, expected_epochs=expected)
+                    journal.parent.mkdir()
+                    journal.write_bytes(raw)
+                    with patch.dict(current, {cid: {**current[cid], "state": "ABANDONED"}}), \
+                            self.assertRaisesRegex(A.OperationDenied, U.STOP_EPOCH):
+                        U.stopped_provider(runtime, cfg, args, expected_epochs=expected)
+
     def test_versioned_loader_authenticates_before_compiling(self):
         S = SimpleNamespace(custody=lambda *_: (b"{}", ()))
         with patch.object(I, "native_switch", return_value=S), patch.object(U.V, "private_directory"), \

@@ -945,3 +945,14 @@ dei set dal kernel g2 iniziale, verifica entrambe le famiglie allo staging,
 al reboot e al ritorno e registra nel journal iniziale gli indirizzi di
 entrambi i flussi. La regressione offline passa. La verifica in VM resta
 pendente. [Fixture](../tests/vm/g3/native_window.py) · [Test](../tests/test_g3_vm_harness.py)
+
+## 2 dicembre 2026 · sprint-03/63s-j · review finale del driver
+
+R2 riscontra l'epoca terminale di ciascun CID dalla ricevuta di stop
+sotto i lock D-050. Sul secondo boot g3, un R2 ancora senza N+2 resta
+`HELD`. Se unit, wrapper N+1 e risultato nativo sono già pubblicati,
+il driver verifica guard e ricevuta e registra l'upgrade con il digest
+già approvato. `apply` senza piano lascia assente la directory di
+custodia. Le regressioni offline coprono i quattro casi. La qualifica
+nel guest resta aperta per il lifecycle R3 reale.
+[Driver](../tests/test_g3_window_driver.py) · [Epoche](../tests/test_semantic_provider_r3_upgrade.py) · [Banco VM](OUF_G3_VM_QUALIFICATION.md)
