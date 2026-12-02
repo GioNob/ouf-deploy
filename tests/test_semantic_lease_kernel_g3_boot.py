@@ -615,11 +615,22 @@ class Boot(unittest.TestCase):
 
     def test_a3_17_pinned_observer_under_locks(self):
         self.boot()
-        def command(binding, args):
+
+        @contextmanager
+        def held(entries):
+            with ExitStack() as stack:
+                for path, directory in entries:
+                    stack.enter_context((self.api.directory_lock if directory else self.api.lock)(path))
+                yield (3, 4, 5, 6)
+
+        def invoke(binding, head, fds):
             self.assertEqual(binding, {'path': '/fixture/observer', 'sha256': 'd' * 64})
-            self.assertEqual(args, ['observe', HEAD])
-            return B.canonical(self.observe(None))
-        self.patch(self.api, 'command', command)
+            self.assertEqual(head, HEAD)
+            self.assertEqual(fds, (3, 4, 5, 6))
+            return self.observe(None)
+
+        self.patch(R.observer_locks, 'held', held)
+        self.patch(R.observer_locks, 'invoke', invoke)
         planned = R.plan(self.pointer, api=self.api)
         R.apply(self.pointer, planned['planSha256'], api=self.api)
         self.assert_state('QUIESCED')

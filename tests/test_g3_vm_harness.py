@@ -286,7 +286,7 @@ class G3ScenarioTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             dest = Path(temp) / "scenario"
             manifest = dict(line.split("  ", 1)[::-1] for line in stage_suite(suite, dest).splitlines())
-            for name in ("pre.sh", "post.sh", "probe.sh", "migration-63l.sh", "migration_63l.py"):
+            for name in ("pre.sh", "post.sh", "probe.sh", "migration-63l.sh", "migration_63l.py", "live_observer.py"):
                 self.assertIn(name, manifest)
             for name in (suite / "sources.txt").read_text().splitlines():
                 raw = (VM.parents[1] / name).read_bytes()
@@ -294,13 +294,20 @@ class G3ScenarioTests(unittest.TestCase):
                 self.assertEqual(manifest[f"source/{name}"], hashlib.sha256(raw).hexdigest())
             # Use only the staged source tree, as the guest has no checkout.
             subprocess.run([sys.executable, "-I", "-B", "-c", """
-import sys
+import sys, types
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
 import observe
 observe.ROOT = Path(sys.argv[1])
 from migration_63l import BeforePointerCAS, InterruptedMigration
 from scenario import load_supervisor
+from live_observer import head
+from tools.semantic_lease_kernel_migration import g3_observer
+from tools.semantic_provider_r3 import install_common
+assert callable(head) and callable(g3_observer.main)
+if sys.platform == "win32":
+    sys.modules["fcntl"] = types.ModuleType("fcntl")
+assert callable(install_common.native_switch().custody)
 module = load_supervisor(observe.ROOT / "source")
 assert callable(module.Service.run)
 try:

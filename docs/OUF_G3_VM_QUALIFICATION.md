@@ -42,9 +42,9 @@ Per D-082 registrare nella matrice ID, caso, fase, data UTC, commit, link al run
 
 ## Scenari del kernel g3
 
-I sette casi eseguono il dispatcher sigillato. Il servizio guard e `ExecStartPre` di Docker chiamano lo stesso dispatcher e devono riuscire entrambi. Sei casi partono con g3 già selezionata e conservano la selezione fra i boot. Il caso del CAS parte con g2 e cambia la selezione durante la ripresa nel secondo boot.
+Gli otto casi eseguono il dispatcher sigillato. Il servizio guard e `ExecStartPre` di Docker chiamano lo stesso dispatcher e devono riuscire entrambi. Sette casi partono con g3 già selezionata e conservano la selezione fra i boot. Il caso del CAS parte con g2 e cambia la selezione durante la ripresa nel secondo boot.
 
-Nei sei casi con g3 già selezionata, la fixture pubblica `initialSeal` sul primo boot e fornisce testa e successione per digest, epoche di test e risoluzioni DNS. Il servizio R3 pubblica lo stato persistente. Il tick g3 apre il lease e il coordinatore R3 lo chiude. L’immagine locale dei container nasce da BusyBox statico installato via APT. Docker crea due CID con restart policy `no` e rete `none`. Il runtime OCI dei due CID invoca il gate prima di `runc create`. Il guard osserva i loro cgroup reali. Un terzo container con il runtime ordinario verifica la readiness via HTTP sulla propria loopback.
+Nei casi con g3 già selezionata, la fixture pubblica `initialSeal` sul primo boot e fornisce epoche di test e risoluzioni DNS. `g3/live-observer` usa una catena firmata. Gli altri casi usano testa e successione per digest. Il servizio R3 pubblica lo stato persistente. Il tick g3 apre il lease e il coordinatore R3 lo chiude. L’immagine locale dei container nasce da BusyBox statico installato via APT. Docker crea due CID con restart policy `no` e rete `none`. Il runtime OCI dei due CID invoca il gate prima di `runc create`. Il guard osserva i loro cgroup reali. Un terzo container con il runtime ordinario verifica la readiness via HTTP sulla propria loopback.
 
 | Caso | Prima del reboot | Dopo il reboot, prima degli effetti di ripresa | Asserzione specifica |
 |---|---|---|---|
@@ -54,6 +54,7 @@ Nei sei casi con g3 già selezionata, la fixture pubblica `initialSeal` sul prim
 | `g3/double-invocation` | Generazione g3 quiescente. | Reboot pulito. systemd esegue il guard unit e il precomando Docker. Entrambi attestano l’esito chiuso. | Una rilettura tramite lo stesso dispatcher preserva journal, claim, ricevuta e handle. Poi riconciliazione, start e tick. |
 | `g3/nft-before-pointer-cas` | g2 quiescente, N+1 firmata e autenticata, coppia candidata g3 vuota e ricevuta durevole. Il writer si interrompe all’ingresso del CAS. | Reset QMP. Il dispatcher ricostruisce solo g2, con journal `BLOCKED/false/false`. Docker parte e la coorte resta ferma. | Lo stesso plan e la stessa testa completano il CAS. Riconciliazione, binding R3 della fixture e finalize ritirano la coppia g2. |
 | `g3/revoked-head` | Testa di test OPERATE e selezione g3 quiescente. | Reboot pulito e riconciliazione. Con journal `QUIESCED` si qualifica il contesto di invio, poi si pubblica la testa STOP successiva. | Il gate di `operate` rilegge STOP e restituisce `OPERATION_NOT_OPERATE` con zero POST. CID fermi, journal, tabelle e ricevute coincidono con l’osservazione prima della revoca. |
+| `g3/live-observer` | Firma Ed25519 effimera, avvio dei due CID, riscontro delle foglie vive e stop governato. La fixture conserva le epoche terminali dei PID osservati. | Reboot pulito e supervisore `WAITING`. Lancia l'osservatore direttamente e da `g3_reconcile` con i lock ereditati. | Confronta il JSON con testa, owner, impronta e boot attesi, verifica il plan in sola lettura e l'apply. Pubblica lo STOP firmato e verifica il diniego `OPERATION_NOT_OPERATE` con stdout vuoto e stato osservato invariato a parte la testa. |
 | `g3/same-boot-replacement` | Generazione g3 quiescente. | Reboot pulito, ricostruzione e riconciliazione. Si apre il lease e un tick popola la coppia. | Nello stesso secondo boot si ricrea la coppia con la stessa politica e handle nuovi. Il tick rifiuta con `G3_SEAL_DRIFT` prima del batch di rinnovo, conserva sigillo e ammissione e registra `BLOCKED`. |
 
 Per ogni caso il runner salva `ssh-state.json` con tre letture su connessioni SSH distinte. `pre` precede il reboot, `boot` precede ogni azione post e `post` segue l’azione post. Il lettore interroga kernel, systemd, Docker e file durevoli senza leggere i JSON delle fasi. `A3-VM-SSH-STATE` confronta tutte e tre le letture con le ricevute e le vincola ai due UUID osservati via SSH. Memorizza indirizzi ammessi e handle nft. Il tick applica anche i limiti di scadenza ai valori correnti.
@@ -82,6 +83,7 @@ Il caso usa nft, systemd, Docker, il dispatcher, i runner g2 e g3, i lock e il w
 
 ```sh
 python3 -I -B -m unittest discover -s tests -p 'test_g3_vm_harness.py'
+python3 -I -B -m unittest discover -s tests -p 'test_semantic_lease_kernel_g3_observer.py'
 ```
 
-La suite controlla il protocollo, il manifesto delle sorgenti, la matrice e il confronto con le letture SSH. I risultati con Docker, systemd e nft reali si registrano dopo il giro ospitato.
+Le suite controllano il protocollo, il manifesto delle sorgenti, la matrice, le letture SSH e i dinieghi dell'osservatore. Il test di passaggio dei descrittori flock richiede Linux con UID root. I risultati con Docker, systemd e nft reali si registrano dopo il giro ospitato.

@@ -1,0 +1,212 @@
+"""Disposable signed R3 inputs for the live observer on the VM."""
+from pathlib import Path
+import shlex
+import shutil
+import subprocess
+import time
+from tempfile import TemporaryDirectory
+
+from observe import G3_STATUS, ROOT, ROLES, SUPERVISOR, boot_id, command, load, snapshot
+from tools.semantic_authority_mandates import mandates
+from tools.semantic_lease_kernel_migration import boot_dispatcher as api, g3_contract as g, g3_reconcile
+from tools.semantic_lease_kernel_migration import g3_observer_locks as locks
+from tools.semantic_provider_operation import authorization as a
+from tools.semantic_provider_r3 import install_common as i
+
+INSTALL = ROOT / 'live-r3'
+CHAIN = INSTALL / 'authorization'
+REGISTRY = INSTALL / 'registry'
+CONFIG = ROOT / 'live-observer.json'
+LAUNCHER = ROOT / 'live-observer'
+SUP_CONFIG = INSTALL / 'supervisor.json'
+SOURCE = ROOT / 'source'
+SCOPE = {'installationRef': 'vm-installation', 'entityRef': 'vm-entity', 'issuerRef': 'vm-issuer'}
+KEY_REF = 'vm-ephemeral-key'
+
+
+def put(path, doc):
+    api.write_once(path, api.canonical(doc))
+    return bind(path)
+
+
+def bind(path):
+    return {'path': str(path), 'sha256': api.sha(path.read_bytes())}
+
+
+def binary(name):
+    return bind(Path(shutil.which(name)).resolve(strict=True))
+
+
+def stage(owner, cids):
+    for path in (INSTALL, CHAIN, REGISTRY, INSTALL / 'ledger', INSTALL / 'runtime', ROOT / 'revocation'):
+        path.mkdir(mode=0o700)
+    for cid in cids.values():
+        slot = REGISTRY / cid
+        slot.mkdir(mode=0o700)
+        api.write_once(slot / 'operation.lock', b'')
+        (slot / 'epochs').mkdir(mode=0o700)
+    ssl = {**binary('openssl'), 'version': command('openssl', 'version').split()[1]}
+    anchor = INSTALL / 'anchor.json'
+    guard = owner['commonLockFile']
+    config = {'pointer': str(ROOT / 'pointer'), 'guardLock': str(guard), 'installRoot': str(INSTALL),
+              'wrapper': str(ROOT / 'live-wrapper'), 'opensslBinding': ssl, **SCOPE,
+              'mandateRoot': str(INSTALL / 'ledger'), 'docker': binary('docker'),
+              'dockerSocket': 'unix:///var/run/docker.sock', 'systemctl': binary('systemctl'),
+              'supervisorUnit': SUPERVISOR}
+    return config, anchor, {**owner, 'authorizationDirectory': str(CHAIN),
+                            'operationLockFiles': [str(REGISTRY / cid / 'operation.lock') for cid in cids.values()]}
+
+
+def wrapper(path, argv):
+    api.write_once(path, ('#!/bin/sh\nexec ' + shlex.join(argv) + ' "$@"\n').encode('ascii'))
+    path.chmod(0o755)
+
+
+def sign(config, key, payload, destination):
+    sequence = payload['sequence']
+    raw = a.canonical(payload)
+    header = {'schema': a.SIGNATURE_SCHEMA, 'algorithm': 'Ed25519', 'role': a.ROLE, 'keyRef': KEY_REF,
+              **SCOPE, 'payloadHash': api.sha(raw)}
+    frame = key.with_name(f'frame-{sequence}')
+    api.write_once(frame, a.signing_bytes(raw, header))
+    signature = api.command(config['opensslBinding'], ['pkeyutl', '-sign', '-rawin', '-inkey', str(key),
+                                                        '-in', str(frame)])
+    api.write_once(destination / f'{sequence}.json', raw)
+    put(destination / f'{sequence}.signature.json', {**header, 'signature': signature.hex()})
+    return header['payloadHash']
+
+
+def publish(config, anchor, owner, footprint, cids):
+    # The observer launcher must be pinned in the owner before the head signs it.
+    # Its trust anchor is built from a VM-only key before the launcher is installed.
+    python = binary('python3')
+    with TemporaryDirectory(dir=ROOT) as temp:
+        key = Path(temp) / 'key.pem'
+        command('openssl', 'genpkey', '-algorithm', 'Ed25519', '-out', key)
+        der = api.command(config['opensslBinding'], ['pkey', '-in', str(key), '-pubout', '-outform', 'DER'])
+        api.need(der.startswith(mandates.DER_PREFIX) and len(der) == len(mandates.DER_PREFIX) + 32, 'VM_ED25519')
+        now = int(time.time())
+        placeholder = put(INSTALL / 'fixture.json', {'fixture': True})
+        config['anchorBinding'] = put(anchor, {'schema': mandates.B1B2_ANCHOR_SCHEMA,
+            'installationRef': SCOPE['installationRef'], 'entityRef': SCOPE['entityRef'],
+            'basePolicy': placeholder, 'authorityProfile': placeholder,
+            'keys': [{'keyRef': KEY_REF, 'issuerRef': SCOPE['issuerRef'], 'roles': [a.ROLE],
+                      'publicKey': der[len(mandates.DER_PREFIX):].hex(), 'state': 'ACTIVE',
+                      'notBefore': now - 60, 'expiresAt': now + 3600}]})
+        config_ref = put(CONFIG, config)
+        wrapper(LAUNCHER, [python['path'], '-I', '-B',
+                           str(SOURCE / 'scripts/observe-semantic-lease-kernel-g3.py'),
+                           '--configuration', config_ref['path'], '--configuration-sha256', config_ref['sha256']])
+        owner.update(reconcileObserver=bind(LAUNCHER))
+        owner_ref = put(ROOT / 'owner', owner)
+        entry = bind(ROOT / 'scenario.py')
+        scope = {k: config[k] for k in (*SCOPE, 'mandateRoot', 'anchorBinding')}
+        operation = {**scope, 'authorizationRoot': str(CHAIN)}
+        sup = put(SUP_CONFIG, {**operation, 'opensslBinding': config['opensslBinding'],
+            'registryRoot': str(REGISTRY), 'statusPath': str(G3_STATUS), 'limits': {'heartbeatSeconds': 1},
+            'coordinator': {'ownerConfiguration': owner_ref, 'bootPointer': config['pointer'],
+                            'commonLockPath': owner['commonLockFile'], 'journalPath': owner['journalFile'],
+                            'dnsProfile': placeholder}})
+        refs = ('semantic_provider_operation/authorization.py', 'semantic_provider_operation/epochs.py',
+                'semantic_authority_mandates/mandates.py', i.C.RUNTIME.removeprefix('tools/'))
+        installed = []
+        for ref in refs:
+            source = Path('tools') / ref
+            path = INSTALL / 'source' / source
+            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            api.write_once(path, (SOURCE / source).read_bytes())
+            installed.append(bind(path))
+        auth, epochs, mandates_module, runtime = installed
+        runc = binary('runc')
+        runtime_config = put(INSTALL / 'runtime-configuration.json', {
+            'schema': 'ouf.semantic-docker-runtime-adapter.v5.2', 'sourceHash': runtime['sha256'],
+            'pythonPath': python['path'], 'pythonSha256': python['sha256'],
+            'runtimePath': runc['path'], 'runtimeSha256': runc['sha256'],
+            'registryRoot': str(REGISTRY), 'runtimeStateRoot': str(INSTALL / 'runtime'),
+            'opensslBinding': config['opensslBinding'], 'limits': {'maxEpochsPerHour': 6},
+            'authorizationModule': auth, 'epochsModule': epochs,
+            'operation': {**operation, 'mandatesModule': mandates_module},
+            'candidates': {cid: {'role': role, 'bundleParents': [str(INSTALL)]} for role, cid in cids.items()},
+            'admissionConfigurations': dict.fromkeys(cids.values(), placeholder),
+            'admissionPath': placeholder['path'], 'admissionSha256': placeholder['sha256'],
+            'driverPath': placeholder['path'], 'driverSha256': placeholder['sha256'],
+            'leaseQuiesce': {'entrypoint': entry, 'configuration': sup}})
+        active = Path(config['wrapper'])
+        api.write_once(active, i.wrapper_bytes(python['path'], INSTALL))
+        active.chmod(0o755)
+        role_bindings = {role: {**dict.fromkeys(('framePolicySha256', 'admissionConfigurationSha256',
+                         'rootfsSealSha256', 'transportSha256'), placeholder['sha256']), 'containerId': cid,
+                         'tableName': 'vm_' + role, 'imageManifestDigest': 'sha256:' + placeholder['sha256']}
+                         for role, cid in cids.items()}
+        lease = {'ownerConfigurationSha256': owner_ref['sha256'], 'dnsProfileSha256': placeholder['sha256'],
+                 'leaseStructureHash': footprint, 'generation': 3, 'projection': g.PROJECTION, 'footprint': footprint}
+        payload = {'schema': a.SCHEMA, **SCOPE, 'sequence': 1, 'issuedAt': now, 'decision': 'OPERATE',
+                   'supersedes': None, 'runtimeConfigurationSha256': runtime_config['sha256'],
+                   'acceptanceSha256': placeholder['sha256'], 'roles': role_bindings, 'lease': lease}
+        head = sign(config, key, payload, CHAIN)
+        sign(config, key, {**payload, 'sequence': 2, 'decision': 'STOP', 'supersedes': head}, ROOT / 'revocation')
+    return head, owner_ref['sha256']
+
+
+def head():
+    config = load(CONFIG)
+    return a.head(mandates, config['anchorBinding'], config['mandateRoot'], config['opensslBinding'],
+                  CHAIN, *SCOPE.values(), time.time)
+
+
+def active_generations(cohort):
+    from tools.semantic_runtime_v52 import semantic_provider_docker_runtime_v52 as adapter
+
+    _, epochs = adapter.operation_modules(load(INSTALL / 'runtime-configuration.json'))
+    return {role: {'pid': row['pid'], 'startTicks': epochs.start_ticks(row['pid'])} for role, row in cohort.items()}
+
+
+def terminal_records(active):
+    # The fixture runtime uses the real runc lifecycle. Record the PID generation
+    # sampled on start and publish the terminal journal only after Docker stopped.
+    current = load(CHAIN / '1.json')
+    digest = bind(CHAIN / '1.json')['sha256']
+    after = snapshot()
+    for role, row in after['cohort'].items():
+        api.need(not row['running'] and row['pid'] == 0 and row['status'] == 'exited', 'VM_OBSERVER_DOCKER_STOP')
+        slot = REGISTRY / row['id']
+        epoch = slot / 'epochs/1'
+        epoch.mkdir(mode=0o700)
+        raw = put(epoch / 'adapter.json', {'schema': 'ouf.semantic-docker-runtime-journal.v2',
+            'containerId': row['id'], 'epoch': 1, 'bootId': boot_id(), 'authorizationSha256': digest,
+            'configurationHash': current['runtimeConfigurationSha256'], 'state': 'DELETED', 'runtimeRoot': None,
+            'bundleHash': None, 'driverHash': None, 'generation': active[role],
+            'openedAt': int(time.time()), 'failure': None})
+        put(slot / 'current', {'epoch': 1, 'journalSha256': raw['sha256']})
+
+
+def exercise(boot):
+    expected = {'head': boot['authority'], 'owner': boot['journal']['owner'], 'generation': 3, 'decision': 'OPERATE',
+                'projection': g.PROJECTION, 'footprint': load(ROOT / 'boot')['expectedFootprint'],
+                'bootId': boot['bootId'], 'cohortStopped': True, 'epochsTerminal': True, 'supervisor': 'WAITING'}
+    owner = load(ROOT / 'owner')
+    pointer = ROOT / 'pointer'
+    guard = Path(load(CONFIG)['guardLock'])
+    before = snapshot()
+    cmd = [str(LAUNCHER), 'observe', expected['head']]
+    live = api.document(subprocess.check_output(cmd, timeout=90))
+    planned = g3_reconcile.plan(pointer, guard_lock=guard)
+    plan_read_only = snapshot() == before
+    receipt = g3_reconcile.apply(pointer, planned['planSha256'], guard_lock=guard)
+    reconciled = snapshot()
+    with locks.held(locks.layout(owner, guard)):
+        for suffix in ('json', 'signature.json'):
+            name = '2.' + suffix
+            api.write_once(CHAIN / name, api.private(ROOT / 'revocation' / name))
+        successor = bind(CHAIN / '2.json')['sha256']
+        api.cas(ROOT / 'head-current', expected['head'].encode('ascii'), successor.encode('ascii'))
+    revoked = subprocess.run(cmd, capture_output=True, timeout=90)
+    after = snapshot()
+    no_effect = after == {**reconciled, 'authority': successor}
+    ok = (expected == live == planned['plan']['observation'] and plan_read_only
+          and reconciled['journal']['state'] == 'QUIESCED' and reconciled['digests']['seal'] == receipt['sealSha256']
+          and revoked.returncode == 1 and revoked.stdout == b'' and revoked.stderr == b'HELD OPERATION_NOT_OPERATE\n'
+          and no_effect)
+    return ok, after, {'expected': expected, 'live': live, 'reconcilePlan': planned, 'reconciled': receipt,
+                       'planReadOnly': plan_read_only, 'successor': successor, 'revocationDenied':
+                       revoked.stderr.decode('ascii').strip(), 'revocationUnchanged': no_effect}

@@ -1,5 +1,9 @@
 # Stato corrente OUF
 
+## Sprint 03/63p · osservatore live g3
+
+Il candidato locale autentica la testa R3 e osserva i due CID, le foglie cgroup v2, le epoche terminali e il supervisore sotto i lock di D-050. Il banco include lo scenario `g3/live-observer` con avvio, reboot, riconciliazione e revoca firmata. Restano la qualifica Linux del caso e il pin della consegna operativa. [Contratto](OUF_SEMANTIC_LEASE_KERNEL_G3.md#riconciliazione) · [Banco VM](OUF_G3_VM_QUALIFICATION.md#scenari-del-kernel-g3)
+
 ## Sprint 03/63n · scenari g3 nel banco VM
 
 Lo stop governato e il reboot da ACTIVE verificano la chiusura prodotta dal supervisore R3 e l’archiviazione del runner g3. Il caso di revoca passa dal gate di invio all’Engine con journal riconciliato e attende `OPERATION_NOT_OPERATE` con zero POST. Nel taglio fra nft e CAS, la persistenza dei file della migrazione dipende dalle sincronizzazioni del writer 63l. L’harness locale passa. La qualifica VM di questa revisione è pendente. [Guida del banco](OUF_G3_VM_QUALIFICATION.md#scenari-del-kernel-g3) · [Report 63n-d](../report-63n-d.md)

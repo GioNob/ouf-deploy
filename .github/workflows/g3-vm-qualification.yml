@@ -7,6 +7,8 @@ on:
       - '.github/workflows/g3-vm-qualification.yml'
       - 'tests/vm/**'
       - 'tests/test_g3_vm_harness.py'
+      - 'tests/test_semantic_lease_kernel_g3_observer.py'
+      - 'scripts/observe-semantic-lease-kernel-g3.py'
       - 'docs/OUF_G3_VM_QUALIFICATION.md'
       - 'tools/semantic_lease_kernel_migration/**'
       - 'tools/semantic_provider_r3/compose.py'
@@ -22,6 +24,7 @@ on:
       - 'tools/semantic_provider_operation/authorization.py'
       - 'tools/semantic_provider_operation/epochs.py'
       - 'tools/semantic_provider_operation/lease_supervisor_v2.py'
+      - 'tools/semantic_provider_operation/supersede_gate.py'
       - 'tools/semantic_provider_routes/routes.py'
       - 'tools/semantic_runtime_v52/semantic_provider_docker_runtime_v52.py'
       - 'tools/semantic_authority_mandates/mandates.py'
@@ -48,6 +51,7 @@ jobs:
           - g3/double-invocation
           - g3/nft-before-pointer-cas
           - g3/revoked-head
+          - g3/live-observer
           - g3/same-boot-replacement
     env:
       SCENARIO: ${{ matrix.scenario }}
@@ -68,7 +72,9 @@ jobs:
           echo "image=g3-vm-qcow2-$image_sha512" >> "$GITHUB_OUTPUT"
           echo "packages=g3-vm-deb-${ImageOS}-${ImageVersion}-$packages_sha256" >> "$GITHUB_OUTPUT"
       - name: Verify receipt and timeout logic
-        run: python3 -I -B -m unittest discover -s tests -p 'test_g3_vm_harness.py'
+        run: |
+          python3 -I -B -m unittest discover -s tests -p 'test_g3_vm_harness.py'
+          sudo python3 -I -B -m unittest discover -s tests -p 'test_semantic_lease_kernel_g3_observer.py'
       - name: Restore cloud image cache
         id: cloud_image
         uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684
