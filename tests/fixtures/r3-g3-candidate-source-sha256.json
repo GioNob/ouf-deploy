@@ -6,7 +6,7 @@
   "tools/semantic_provider_operation/supersede_gate.py": "0da55cc177185871f32556d3d40b9794f7e29492d94c19a2818ac7e6aff69a10",
   "tools/semantic_provider_r3/compose.py": "4afbaabfe256b728ed70a5ee137b329df58723f6c06e8baf58983ad116ded2ef",
   "tools/semantic_provider_r3/ingress_memo_overlay_v27.py": "15b53383ec921b2a2d6d4bd45ede5b4228da5be034d17fc98e45360a97240c0b",
-  "tools/semantic_provider_r3/operate.py": "e9a491edbee7e54366545a370134a7bdfb893135f50933bc7d3d8ddfe5226ad4",
+  "tools/semantic_provider_r3/operate.py": "4c9df2bcc8d9bf1d14834ad88526a491177199b719c602a5ad801020033ab409",
   "tools/semantic_provider_r3/upgrade.py": "e3fdc19168d22d78a64571d9f3607a87dbd859195b6610367eff13718d058503",
   "tools/semantic_provider_routes/quota_b1.py": "e5f911cbec2aa69fd1aaa0168a15b3faf734f852cbff726a5e68df9d6343cec4"
 }

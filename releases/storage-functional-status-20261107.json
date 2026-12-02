@@ -11,6 +11,12 @@
     "migrationCase": "g3/nft-before-pointer-cas resumes the same CAS and signed VM head after QMP reset with writer-owned durability",
     "scenarioReview": "R3 stop and supervisor quiescence, g3 boot recovery, and OPERATION_NOT_OPERATE at the Engine submission gate",
     "reviewReport": "report-63n-d.md",
+    "candidateSourceSeal": {
+      "path": "tools/semantic_provider_r3/operate.py",
+      "sourceCommit": "cde9a384d53cd1779ca7663481fcc1d48930828e",
+      "sha256": "4c9df2bcc8d9bf1d14834ad88526a491177199b719c602a5ad801020033ab409",
+      "qualification": "R3 and C probe seal tests passed locally on Git LF blobs"
+    },
     "nativeQualification": "PENDING_HOSTED_VM",
     "runtimeApply": false
   },

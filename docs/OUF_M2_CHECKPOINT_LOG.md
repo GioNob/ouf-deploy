@@ -790,3 +790,9 @@ Il candidato locale ripristina la risoluzione del wrapper durante il controllo d
 ## 2 dicembre 2026 · sprint-03/63n-d · regressioni del banco VM
 
 Il banco legge la quiescenza del supervisore R3 e l’archivio del runner g3. Il gate Engine rilegge la testa STOP con journal QUIESCED e deve negare ogni POST. Il reset QMP del 63l usa la ricevuta pre conservata sull’host e la persistenza dei file del writer. Passano 18 test locali dell’harness. Il giro VM di questa revisione è pendente. [Report 63n-d](../report-63n-d.md)
+
+## 2 dicembre 2026 · sprint-03/63n-e · sigilli R3 e sonda C
+
+Il 63k-merge (`971db8ce`) ha integrato i controlli D-107 e g2/g3 nell’emittente e in `operate.py`. Il 63l-b (`1131b495`) ha introdotto lo staging e la verifica della generazione in `cli.py`, `migration.py`, `authorization.py`, `operate.py` e `upgrade.py`. Il 63l-c (`4457efbb`) ha aggiunto la composizione e la ripresa della transizione nell’emittente, in `cli.py`, `authorization.py`, `supersede_gate.py`, `compose.py`, `ingress_memo_overlay_v27.py`, `operate.py` e `upgrade.py`. Il 63l-d (`65dcaa74`) ha corretto i temporanei di firma, l’inibizione prima del piano e la verifica dell’upgrade nell’emittente, in `cli.py` e in `upgrade.py`. Il triage 63l (`18aef1af`) ha corretto la risoluzione del wrapper in `supersede_gate.py`.
+
+Il 63n-d (`cde9a384`) propaga `OPERATION_NOT_OPERATE` dal gate Engine. Il suo blob LF di `operate.py` ha SHA-256 `4c9df2bc…`, mentre il sigillo rimandava al blob 63l-c (`e9a491ed…`). Aggiornata questa voce del manifest candidato. Il confronto dei 141 percorsi delle due consegne e del manifest ha confermato gli altri digest applicabili e i pin storici. Entrambi i test mirati passano sui blob LF di Git. [Manifest candidato](../tests/fixtures/r3-g3-candidate-source-sha256.json)

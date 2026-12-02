@@ -4,6 +4,8 @@
 
 Lo stop governato e il reboot da ACTIVE verificano la chiusura prodotta dal supervisore R3 e l’archiviazione del runner g3. Il caso di revoca passa dal gate di invio all’Engine con journal riconciliato e attende `OPERATION_NOT_OPERATE` con zero POST. Nel taglio fra nft e CAS, la persistenza dei file della migrazione dipende dalle sincronizzazioni del writer 63l. L’harness locale passa. La qualifica VM di questa revisione è pendente. [Guida del banco](OUF_G3_VM_QUALIFICATION.md#scenari-del-kernel-g3) · [Report 63n-d](../report-63n-d.md)
 
+Il 63n-e aggiorna il sigillo candidato di `operate.py` al blob LF di `cde9a384`, che espone `OPERATION_NOT_OPERATE` al gate Engine. Passano entrambi i test di sigillo R3 e sonda C sui blob Git.
+
 ## Sprint 03/63l · migrazione D-050 g2 → g3
 
 La revisione 63l-d rende durevole l’inibizione prima del piano, prepara i temporanei dell’emittente fuori dalla catena e applica il batch nft di ritiro con rilettura. Se il sigillo g2 cambia prima della firma, un nuovo piano riparte dalla testa N+1 e N+2 firma il sigillo corrente. Dopo la firma di N+2, un cambio prima del CAS richiede N+3. Le prove di ritorno dai tagli di upgrade rileggono anche lo stato con unità N+1 e wrapper N. La qualifica Linux e i due boot del banco restano da eseguire. [Contratto D-114](OUF_SEMANTIC_LEASE_KERNEL_G3.md#interfaccia-23-e-qualifica)
