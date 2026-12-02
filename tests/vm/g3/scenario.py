@@ -466,7 +466,7 @@ def pre(case):
     if case == "compose-site":
         from compose_site import run as compose_site
 
-        details["composeSite"] = compose_site(ROOT / "compose-site", ROOT / "source", IMAGE)
+        details["composeSite"] = compose_site(Path("/etc/g3-vm-compose-site"), ROOT / "source", IMAGE)
     stage(cgroups)
     install_units()
     install_refresh_import()

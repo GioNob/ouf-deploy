@@ -1,11 +1,11 @@
 """Read installed g2 bindings and publish only the private g3 review inputs."""
 import argparse
 from contextlib import contextmanager, ExitStack
+import ctypes
 import hashlib
 import os
 from pathlib import Path
 import re
-import secrets
 import stat
 import subprocess
 import sys
@@ -22,6 +22,12 @@ GUARD = "ouf-semantic-boot-guard.service"
 CGROUP = Path("/sys/fs/cgroup")
 PROC = Path("/proc")
 ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"}
+PROTECT_SYSTEM_PATHS = {
+    "no": "",
+    "yes": "/usr /boot /efi",
+    "full": "/usr /boot /efi /etc",
+    "strict": "/",
+}
 
 
 def binding(path, digest):
@@ -280,11 +286,15 @@ def generation_scope(systemctl, parent, python, dispatcher, pointer):
                and not any(values[p] for p in ("MountImages", "ExtensionImages", "ExtensionDirectories"))
                and not any(hierarchy.is_relative_to(path) or path.is_relative_to(hierarchy) for path in targets),
                "G2_HOST_CGROUP_HIERARCHY_HIDDEN")
-        B.need((key == "docker" and values["ProtectSystem"] != "strict" or covered(parent, values["ReadWritePaths"]))
+        protected = PROTECT_SYSTEM_PATHS.get(values["ProtectSystem"])
+        # ExecStartPre inherits Docker's mount restrictions. ReadWritePaths can
+        # exempt a subtree from ProtectSystem, but cannot make its backing mount writable.
+        B.need(protected is not None
+               and (covered(parent, values["ReadWritePaths"]) or key == "docker" and not covered(parent, protected))
                and not covered(parent, values["ReadOnlyPaths"])
                and not any(parent.is_relative_to(path) for path in targets)
                and (values["ProtectHome"] == "no" or not covered(parent, "/home /root /run/user"))
-               and os.access(parent, os.W_OK), "G2_GENERATION_PARENT_NOT_WRITABLE")
+               and not (os.statvfs(parent).f_flag & os.ST_RDONLY), "G2_GENERATION_PARENT_NOT_WRITABLE")
         scope[key] = values
     return scope
 
@@ -446,24 +456,30 @@ def output_directory(path):
         os.close(fd)
 
 
+def link_from_descriptor(source_fd, directory_fd, name):
+    linkat = ctypes.CDLL(None, use_errno=True).linkat
+    linkat.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_int)
+    linkat.restype = ctypes.c_int
+    at_empty_path = 0x1000  # Linux ABI: use source_fd itself as the link source.
+    if linkat(source_fd, b"", directory_fd, os.fsencode(name), at_empty_path) != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), name)
+
+
 def publish(path, directory_fd, files):
     published = []
     try:
         for name, raw in files:
             confirm_output(path, directory_fd)
-            temporary = ".compose-" + secrets.token_hex(16)
-            fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory_fd)
-            try:
-                with os.fdopen(fd, "wb") as stage:
-                    os.fchmod(stage.fileno(), 0o600)
-                    stage.write(raw)
-                    stage.flush()
-                    os.fsync(stage.fileno())
-                    info = os.fstat(stage.fileno())
-                    os.link(temporary, name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd, follow_symlinks=False)
-                    published.append((name, info))
-            finally:
-                os.unlink(temporary, dir_fd=directory_fd)
+            fd = os.open(".", os.O_WRONLY | os.O_TMPFILE, 0o600, dir_fd=directory_fd)
+            with os.fdopen(fd, "wb") as stage:
+                os.fchmod(fd, 0o600)
+                stage.write(raw)
+                stage.flush()
+                os.fsync(fd)
+                info = os.fstat(fd)
+                link_from_descriptor(fd, directory_fd, name)
+                published.append((name, info))
             os.fsync(directory_fd)
         confirm_output(path, directory_fd)
     except Exception:

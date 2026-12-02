@@ -107,6 +107,9 @@ def trace_writes(prefix):
                     r"\bO_(?:WRONLY|CREAT|TRUNC|APPEND|TMPFILE)\b", args)):
                 paths = re.findall(r'(?:\d+<(/[^>]+)>,\s*)?"([^"]*)"', args)
                 api.need(paths, "VM_UNPARSED_WRITE")
+                if call == "linkat" and ", AT_EMPTY_PATH)" in args:
+                    api.need(len(paths) == 2 and paths[0][1] == "", "VM_UNPARSED_WRITE")
+                    paths = paths[1:]  # Only the destination gains a directory entry.
                 for directory, name in paths[:2] if call in ("rename", "renameat", "renameat2", "link", "linkat") else paths[:1]:
                     path = Path(directory) / name
                     api.need(path.is_absolute() and ".." not in path.parts, "VM_UNPARSED_WRITE_PATH")
@@ -281,16 +284,19 @@ def pin_races(root):
 
     destination, displaced = root / "pin-output", root / "displaced-output"
     destination.mkdir(mode=0o700)
-    original_link = os.link
+    original_link = composer.link_from_descriptor
 
-    def replace_before_link(*args, **kwargs):
+    def replace_before_link(source_fd, directory_fd, name):
         if not displaced.exists():
             destination.rename(displaced)
             destination.mkdir(mode=0o700)
-        original_link(*args, **kwargs)
+        api.need(not list(displaced.iterdir()) and os.fstat(source_fd).st_nlink == 0,
+                 "VM_OUTPUT_NAMED_STAGE")
+        original_link(source_fd, directory_fd, name)
         api.need(not list(destination.iterdir()), "VM_OUTPUT_SWAP_WROTE_REPLACEMENT")
 
-    with composer.output_directory(destination) as fd, patch.object(composer.os, "link", side_effect=replace_before_link):
+    with composer.output_directory(destination) as fd, \
+            patch.object(composer, "link_from_descriptor", side_effect=replace_before_link):
         try:
             composer.publish(destination, fd, (("g3-profile.json", b"{}"), ("site.json", b"{}")))
         except ValueError as error:
@@ -357,7 +363,11 @@ def run(root, source, image):
             DOCKER_DROPIN.write_text(docker_unit + "InaccessiblePaths=/sys/fs/cgroup\n", encoding="ascii")
             command("systemctl", "daemon-reload")
             held("G2_HOST_CGROUP_HIERARCHY_HIDDEN")
-            DOCKER_DROPIN.write_text(docker_unit, encoding="ascii")
+            full_protection = docker_unit + "ProtectSystem=full\nReadWritePaths=\n"
+            DOCKER_DROPIN.write_text(full_protection, encoding="ascii")
+            command("systemctl", "daemon-reload")
+            held("G2_GENERATION_PARENT_NOT_WRITABLE")
+            DOCKER_DROPIN.write_text(full_protection + f"ReadWritePaths={root / 'generations'}\n", encoding="ascii")
             command("systemctl", "daemon-reload")
             api.need(not requests, "VM_HELD_COMPOSE_REACHED_ENGINE")
             success, writes = compose_trace(args, output, "composed")

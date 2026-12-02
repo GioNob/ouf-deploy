@@ -1,4 +1,5 @@
 import contextlib
+import ctypes
 from io import StringIO
 import os
 from pathlib import Path, PurePosixPath
@@ -203,7 +204,7 @@ class SiteComposer(unittest.TestCase):
             self.assertEqual(held, [])
 
     def test_generation_parent_requires_loaded_command_and_writable_scope(self):
-        parent = PurePosixPath("/fixture/generations")
+        parent = PurePosixPath("/etc/ouf/lease-kernel-generations")
         python, dispatcher = ref("/fixture/python"), ref("/fixture/dispatcher")
         pointer = "/fixture/pointer.json"
         argv = f"{python['path']} -I -B {dispatcher['path']} --pointer {pointer} --self-sha256 {DIGEST}"
@@ -217,9 +218,11 @@ class SiteComposer(unittest.TestCase):
         guard = props | {"ExecStart": command}
         docker = props | {"ProtectSystem": "no", "ReadWritePaths": "", "ExecStartPre": command}
         with patch.object(S.B, "safe", PurePosixPath), patch.object(S, "CGROUP", PurePosixPath("/sys/fs/cgroup")), \
-                patch.object(S.os, "access", return_value=True), patch.object(
+                patch.object(S.os, "access", return_value=True) as host_access, \
+                patch.object(S.os, "statvfs", create=True) as statvfs, \
+                patch.object(S.os, "ST_RDONLY", 1, create=True), patch.object(
             S, "covered", side_effect=lambda path, entries: any(
-                path.is_relative_to(PurePosixPath(entry)) for entry in entries.split())
+                path.is_relative_to(PurePosixPath(entry.removeprefix("-"))) for entry in entries.split())
         ), patch.object(S, "execute") as execute:
             for unit, change, reason in (
                 ("guard", {}, None),
@@ -230,12 +233,20 @@ class SiteComposer(unittest.TestCase):
                 ("docker", {"ExecStartPre": command.replace("ignore_errors=no", "ignore_errors=yes")},
                  "LOADED_BOOT_COMMAND_DRIFT"),
                 ("docker", {"ProtectControlGroups": "yes"}, None),
+                ("docker", {"ProtectSystem": "yes"}, None),
+                ("docker", {"ProtectSystem": "full"}, "G2_GENERATION_PARENT_NOT_WRITABLE"),
+                ("docker", {"ProtectSystem": "full", "ReadWritePaths": str(parent)}, None),
+                ("docker", {"ProtectSystem": "full", "ReadWritePaths": str(parent / "child")},
+                 "G2_GENERATION_PARENT_NOT_WRITABLE"),
+                ("docker", {"ProtectSystem": "full", "ReadWritePaths": "-/etc/ouf"}, None),
+                ("docker", {"ProtectSystem": "strict"}, "G2_GENERATION_PARENT_NOT_WRITABLE"),
                 ("docker", {"ProtectControlGroups": "private"}, "G2_HOST_CGROUP_HIERARCHY_HIDDEN"),
                 ("guard", {"InaccessiblePaths": "/sys/fs/cgroup/system.slice"}, "G2_HOST_CGROUP_HIERARCHY_HIDDEN"),
                 ("docker", {"TemporaryFileSystem": "/sys:ro"}, "G2_HOST_CGROUP_HIERARCHY_HIDDEN"),
                 ("docker", {"BindReadOnlyPaths": "/alternate:/sys/fs/cgroup:rbind"}, "G2_HOST_CGROUP_HIERARCHY_HIDDEN"),
             ):
                 scope = {"guard": guard, "docker": docker}
+                statvfs.return_value = SimpleNamespace(f_flag=0)
                 scope[unit] = scope[unit] | change
                 execute.side_effect = ["\n".join(f"{key}={value}" for key, value in row.items()) for row in scope.values()]
                 with self.subTest(unit=unit, change=change):
@@ -244,6 +255,12 @@ class SiteComposer(unittest.TestCase):
                     else:
                         with self.assertRaisesRegex(ValueError, reason):
                             S.generation_scope({}, parent, python, dispatcher, pointer)
+            statvfs.return_value = SimpleNamespace(f_flag=1)
+            execute.side_effect = ["\n".join(f"{key}={value}" for key, value in row.items())
+                                   for row in (guard, docker)]
+            with self.assertRaisesRegex(ValueError, "G2_GENERATION_PARENT_NOT_WRITABLE"):
+                S.generation_scope({}, parent, python, dispatcher, pointer)
+            host_access.assert_not_called()
 
     def test_execute_uses_verified_descriptor_and_timeout(self):
         stream = Mock()
@@ -261,25 +278,24 @@ class SiteComposer(unittest.TestCase):
     def test_publication_links_and_cleans_up_only_through_the_pinned_directory(self):
         output = Path("output")
         stream = Mock()
-        stream.fileno.return_value = 93
         stats = Mock()
         with patch.object(S, "confirm_output", side_effect=[None, ValueError("COMPOSE_OUTPUT_DIRECTORY_CHANGED")]), \
-                patch.object(S.secrets, "token_hex", return_value="stage"), \
                 patch.object(S.os, "O_NOFOLLOW", 0, create=True), \
+                patch.object(S.os, "O_TMPFILE", 0o20200000, create=True), \
                 patch.object(S.os, "open", return_value=93) as opened, \
                 patch.object(S.os, "fdopen", return_value=contextlib.nullcontext(stream)), \
                 patch.object(S.os, "fchmod", create=True), patch.object(S.os, "fsync"), \
                 patch.object(S.os, "fstat", return_value=stats), \
                 patch.object(S.os, "stat", return_value=stats), patch.object(S.os.path, "samestat", return_value=True), \
-                patch.object(S.os, "link") as link, patch.object(S.os, "unlink") as unlink:
+                patch.object(S.os, "link") as named_link, patch.object(S.os, "unlink") as unlink, \
+                patch.object(ctypes, "CDLL") as libc:
+            libc.return_value.linkat.return_value = 0
             with self.assertRaisesRegex(ValueError, "COMPOSE_OUTPUT_DIRECTORY_CHANGED"):
                 S.publish(output, 81, (("g3-profile.json", b"{}"), ("site.json", b"{}")))
-            self.assertEqual(opened.call_args.args[0], ".compose-stage")
-            self.assertEqual(opened.call_args.kwargs, {"dir_fd": 81})
-            link.assert_called_once_with(".compose-stage", "g3-profile.json", src_dir_fd=81, dst_dir_fd=81,
-                                         follow_symlinks=False)
-            self.assertEqual([(call.args[0], call.kwargs) for call in unlink.call_args_list],
-                             [(".compose-stage", {"dir_fd": 81}), ("g3-profile.json", {"dir_fd": 81})])
+            named_link.assert_not_called()
+            opened.assert_called_once_with(".", os.O_WRONLY | os.O_TMPFILE, 0o600, dir_fd=81)
+            libc.return_value.linkat.assert_called_once_with(93, b"", 81, b"g3-profile.json", 0x1000)
+            unlink.assert_called_once_with("g3-profile.json", dir_fd=81)
 
     def test_cli_summarizes_the_exact_fingerprint_after_composition(self):
         output = Path("test-output")
