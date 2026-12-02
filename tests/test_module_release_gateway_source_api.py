@@ -29,6 +29,9 @@ class SourceApiInstall(unittest.TestCase):
         example = ROOT / f"config/module-release/{MODULE}.example.json"
         raw = example.read_text(encoding="utf-8")
         profile = json.loads(raw)
+        self.assertEqual(profile.pop("admission")["workloads"], {
+            "INGESTION": "<client workload Ingestion>", "ONBOARDING": "<client workload Onboarding>",
+        })
         self.assertNotIn("oldImage", profile)
         self.assertEqual(profile["module"], MODULE)
         self.assertEqual(profile["migration"], {"mode": "none", "rollbackCompatible": False})
@@ -128,12 +131,41 @@ class SourceApiInstall(unittest.TestCase):
         self.assertTrue(doc["HostConfig"]["ReadonlyRootfs"])
         self.assertEqual(doc["HostConfig"]["Tmpfs"], {"/tmp": "nosuid,nodev,noexec,size=8m"})
         self.assertEqual([m["RW"] for m in doc["Mounts"]], [False] * 9 + [True])
+        mounts = {m["Target"]: m for m in doc["HostConfig"]["Mounts"]}
+        for bind in self.p["install"]["binds"]:
+            with self.subTest(target=bind["target"], mode=bind["mode"]):
+                expected = {"Type": "bind", "Source": bind["source"], "Target": bind["target"],
+                            "ReadOnly": bind["mode"] != "rw"}
+                if bind["mode"] == "dirRo":
+                    expected["BindOptions"] = {"NonRecursive": True}
+                self.assertEqual(mounts[bind["target"]], expected)
         self.assertEqual(sum("sha256" in m for m in self.p["install"]["binds"]), 6)
         reviewed_binds = plan["plan"]["review"]["binds"]
         self.assertEqual(sum("hmacSha256" in m for m in reviewed_binds), 6)
         self.assertFalse(any("sha256" in m for m in reviewed_binds))
         self.assertTrue(plan["plan"]["review"]["tls"])
         self.assertEqual(plan["plan"]["review"]["readiness"]["acceptStatus"], [204])
+
+    def test_create_without_dir_ro_option_is_held_before_start(self):
+        self.deliver(MODULE)
+        rt = Engine(self.p, self.blob)
+        create = rt.create
+        target = next(b["target"] for b in self.p["install"]["binds"] if b["mode"] == "dirRo")
+
+        def create_without_non_recursive(name, request):
+            cid = create(name, request)
+            observed = next(m for m in rt.docs[cid]["HostConfig"]["Mounts"] if m["Target"] == target)
+            self.assertEqual(observed.pop("BindOptions"), {"NonRecursive": True})
+            return cid
+
+        with patch.object(frame_spec, "bind_facts", return_value=({}, {"ino": 42})), \
+                patch.object(rt, "create", side_effect=create_without_non_recursive):
+            plan = install_operation.plan(self.p, rt)
+            self.assertEqual(plan["status"], "PLANNED", plan)
+            row = install_operation.apply(self.p, plan["planSha256"], rt)
+        self.assertEqual(row, {"status": "HELD", "reason": "INSTALL_HOST_MOUNTS_CHANGED"})
+        self.assertEqual(rt.events, ["load", "create"])
+        self.assertFalse((Path(self.p["journal"]) / plan["planSha256"] / "receipt.json").exists())
 
     def test_transport_rejects_non_gateway_artifact_and_unpinned_zip(self):
         for change, code in (
@@ -167,7 +199,8 @@ class SharedDirectoryCustody(unittest.TestCase):
 
     def test_same_uid_directory_is_bound_read_only_and_pinned_by_identity(self):
         mount, facts = self.custody()
-        self.assertEqual(mount, {"Type": "bind", "Source": self.bind["source"], "Target": "/shared", "ReadOnly": True})
+        self.assertEqual(mount, {"Type": "bind", "Source": self.bind["source"], "Target": "/shared", "ReadOnly": True,
+                                 "BindOptions": {"NonRecursive": True}})
         self.assertEqual(facts, {"dev": 11, "ino": 12, "uid": 1101, "gid": 1101, "mode": stat.S_IFDIR | 0o700})
 
     def test_shared_directory_requires_custody_and_directory_type(self):

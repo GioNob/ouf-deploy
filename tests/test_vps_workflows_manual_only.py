@@ -76,6 +76,15 @@ class ManualVpsWorkflows(unittest.TestCase):
                         self.assertEqual(jobs[phase]["env"]["PHASE"], phase)
                     self.assertEqual(jobs["apply"]["needs"], "plan")
 
+    def test_gateway_source_api_release_and_transport_require_protected_default_branch(self):
+        for name, job in (("gateway-source-api-module-release", "intent"),
+                          ("java-module-artifact-transport", "transport")):
+            with self.subTest(workflow=name):
+                workflow = yaml.safe_load((WORKFLOWS / (name + ".yml")).read_bytes())
+                self.assertEqual(workflow["jobs"][job]["if"],
+                                 "github.ref_type == 'branch' && github.ref_protected && github.run_attempt == '1'"
+                                 " && github.ref_name == github.event.repository.default_branch")
+
     def test_gateway_source_api_transport_dispatch(self):
         workflow = yaml.safe_load((WORKFLOWS / "java-module-artifact-transport.yml").read_bytes())
         self.assertEqual(event_names(workflow), ["workflow_dispatch"])

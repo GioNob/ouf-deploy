@@ -78,7 +78,10 @@ def bind_shape(entry, roots, profile):
         check(disjoint(source, [PurePosixPath(Path(value).as_posix())]), "BIND_SOURCE_DENIED")
     check(entry["mode"] in ("ro", "rw", "dirRo") and ("sha256" not in entry or
           entry["mode"] == "ro" and matches(SHA, entry["sha256"])), "INVALID_BIND_MODE")
-    return {"Type": "bind", "Source": str(source), "Target": str(target), "ReadOnly": entry["mode"] != "rw"}
+    mount = {"Type": "bind", "Source": str(source), "Target": str(target), "ReadOnly": entry["mode"] != "rw"}
+    if entry["mode"] == "dirRo":
+        mount["BindOptions"] = {"NonRecursive": True}
+    return mount
 
 
 def bind_facts(entry, roots, *, profile, writable_uid=None, writable_groups=()):

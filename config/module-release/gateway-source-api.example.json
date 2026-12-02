@@ -4,6 +4,12 @@
   "container": "<nome container adattatore>",
   "retainedName": "<nome predecessore conservato>",
   "failedName": "<nome candidato di rilascio ritirato>",
+  "admission": {
+    "workloads": {
+      "INGESTION": "<client workload Ingestion>",
+      "ONBOARDING": "<client workload Onboarding>"
+    }
+  },
   "networks": {
     "<rete privata del servizio>": {
       "ipv4": "<IPv4 privata adattatore>",

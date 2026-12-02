@@ -192,7 +192,7 @@ gh workflow run gateway-source-api-module-release.yml --repo GioNob/ouf-deploy -
 
 ### JSON privato dell'adattatore
 
-Montare questo JSON come file RO fissato per SHA-256 e usare la stessa destinazione assoluta in `OUF_SOURCE_API_CONFIGURATION`. I valori descrittivi sono segnaposto. Usare i tipi effettivi del publisher per l'ammissione, inclusa la struttura di `workloads`, e interi JSON per i parametri numerici. Usare percorsi assoluti interni al container. `activePublicationsFile` è un file dentro la directory condivisa, così il mount vede le sostituzioni atomiche. Per la modalità conversazione, predisporre anche il JSON della configurazione conversazione come file RO fissato e impostare `OUF_SOURCE_API_CONVERSATION_CONFIGURATION` alla sua destinazione assoluta.
+Montare questo JSON come file RO fissato per SHA-256 e usare la stessa destinazione assoluta in `OUF_SOURCE_API_CONFIGURATION`. La sezione illustrativa `admission` del profilo di esempio va trasferita in questo JSON privato. Sostituire i segnaposto con i valori approvati e usare interi JSON per i parametri numerici. Usare percorsi assoluti interni al container. `activePublicationsFile` è un file dentro la directory condivisa, così il mount vede le sostituzioni atomiche. Per la modalità conversazione, predisporre anche il JSON della configurazione conversazione come file RO fissato e impostare `OUF_SOURCE_API_CONVERSATION_CONFIGURATION` alla sua destinazione assoluta.
 
 ```json
 {
@@ -206,7 +206,10 @@ Montare questo JSON come file RO fissato per SHA-256 e usare la stessa destinazi
     "issuer": "<issuer approvato>",
     "audience": "<audience dell’adattatore>",
     "scope": "<scope di ammissione dell’adattatore>",
-    "workloads": "<binding dei workload approvati nel formato Gateway>"
+    "workloads": {
+      "INGESTION": "<client workload Ingestion>",
+      "ONBOARDING": "<client workload Onboarding>"
+    }
   },
   "receiptKeyFile": "<file container chiave HMAC delle ricevute>",
   "registryFile": "<file container registro dei binding>",
@@ -228,7 +231,7 @@ Montare questo JSON come file RO fissato per SHA-256 e usare la stessa destinazi
 | Directory prova di pubblicazione attiva | `dirRo` alla directory contenente `activePublicationsFile` | RW alla directory contenente `active-publications.output-file`. Usare lo stesso nome file sui due lati. |
 | File registro dei binding | RO fissato, `registryFile` | Stesso file host in RO fissato, `active-publications.registry-file`. Onboarding legge solo `revision`. |
 
-Le directory condivise hanno come owner l'UID Onboarding e antenati di root senza scrittura di gruppo o di altri. Usare directory in radici dichiarate, senza link simbolici nei percorsi di mount. `dirRo` abilita la custodia della directory con lo stesso UID dell'adattatore e crea un bind Docker RO. Il plan lega identità e permessi della radice del bind. Onboarding può aggiornare i file al suo interno, secondo il contratto del publisher. Il trust store delle fonti usa la normale custodia RO di root. Sostituire un registro fissato per contenuto richiede nuovi pin e la riconciliazione di entrambi i mount.
+Le directory condivise hanno come owner l'UID Onboarding e antenati di root senza scrittura di gruppo o di altri. Usare directory in radici dichiarate, senza link simbolici nei percorsi di mount. `dirRo` abilita la custodia della directory con lo stesso UID dell'adattatore e crea un bind Docker RO che esclude i sottomount (`BindOptions.NonRecursive`). Il plan lega identità e permessi della radice del bind. Onboarding può aggiornare i file al suo interno, secondo il contratto del publisher. Il trust store delle fonti usa la normale custodia RO di root. Sostituire un registro fissato per contenuto richiede nuovi pin e la riconciliazione di entrambi i mount.
 
 `configDelta` ammette aggiunte di file RO fissati per contenuto e modifiche ENV ammesse dal profilo. Il rilascio ordinario eredita i bind RW dal predecessore. Se mancano le directory RW, predisporre un nuovo frame Onboarding con un profilo di creazione aggiornato, attraverso il percorso governato dell'owner, prima di applicare il delta M6. `module-install` richiede un nome di servizio libero. La sezione `install` di un profilo di rilascio ordinario non modifica il frame del predecessore. L'esempio Onboarding resta quello del rilascio con predecessore. Per le installazioni dove i due RW sono già presenti, il delta revisionato può aggiungere il registro RO, il file token RO se assente e la configurazione Spring, con preimmagine osservata e allowlist.
 
