@@ -33,6 +33,9 @@
     ],
     "attempts": 30
   },
+  "admin": {
+    "tokenFile": "<absolute private admin token file>"
+  },
   "inbox": "<absolute transport inbox>",
   "journal": "<absolute private journal directory>",
   "dockerSocket": "<absolute Docker socket>",
