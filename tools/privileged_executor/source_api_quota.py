@@ -112,7 +112,7 @@ SELECT jsonb_build_object(
         WHERE a.attrelid=tab.oid AND a.attnum>0) = jsonb_build_array(
           jsonb_build_array(1,'binding_key','text',true,NULL,'','',false,true,'pg_catalog."default"'::regcollation::oid),
           jsonb_build_array(2,'calls','timestamp with time zone[]',true,
-            '''{}''::timestamp with time zone[]','','',false,true,0)),
+            '''{}''::timestamp with time zone[]','','',false,true,0::oid)),
       'primaryKey',pk.conname='binding_rate_pkey' AND pk.convalidated AND NOT pk.condeferrable
         AND pg_get_constraintdef(pk.oid)='PRIMARY KEY (binding_key)'
         AND (SELECT pg_get_indexdef(i.indexrelid)=
