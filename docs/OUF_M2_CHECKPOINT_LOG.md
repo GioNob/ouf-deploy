@@ -1020,3 +1020,12 @@ dopo lo staging. La selezione R1 e il relativo start rileggono lo stop e
 il piano. In qualifica il cambio di boot produce `HELD` con evidenze prima
 della selezione e prima dello start. Passano 68 test offline, con un test
 di custodia Linux saltato. La riesecuzione nel guest è pendente.
+
+## 2 dicembre 2026 · sprint-03/63s-q · cambio di boot prima della selezione R1
+
+Con `stopped=false` dopo il reboot, la regressione su `1971fb0b` osserva
+`READY` con `next=return`. Il driver aggiornato verifica lo stop anche
+quando la rotta è assente e risponde `HELD R1_STOP_BOOT_CHANGED` con la
+ricevuta dello stop e il frame live. La verifica aggiuntiva riguarda
+`qualification-stop-r1`. Passano 197 test G3 offline, con 10 skip su
+Windows. [Regressione](../tests/test_g3_window_driver.py)

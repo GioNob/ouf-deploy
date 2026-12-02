@@ -212,6 +212,19 @@ class Custody(unittest.TestCase):
                 self.assertEqual(evidence["stop"], stop)
                 self.assertEqual(status["live"]["bootId"], "b")
 
+    def test_qualification_status_holds_after_reboot_clears_stop_before_r1(self):
+        driver, backend = self.stopped_window(D.QUALIFICATION)
+        stop = driver.state["done"]["stop"]
+        backend.frames.update(bootId="b", stopped=False)
+        self.assertIsNone(D.return_kind(driver.state, backend.frames))
+
+        status = driver.status()
+
+        self.assertEqual((status["status"], status.get("missing"), status["next"], status["return"]),
+                         ("HELD", "R1_STOP_BOOT_CHANGED", None, None))
+        self.assertEqual(status["evidence"]["stop"], stop)
+        self.assertEqual(status["live"], backend.frames)
+
     def test_qualification_rejects_each_forbidden_step_even_with_matching_digest(self):
         driver, backend = self.stopped_window(D.QUALIFICATION)
         status = driver.status()

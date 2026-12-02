@@ -132,6 +132,17 @@
       "testsPassed": 68,
       "linuxTestsSkipped": 1
     },
+    "r1StatusBootTask63sQ": {
+      "status": "OFFLINE_TESTS_PASS_VM_PENDING",
+      "baseline": "1971fb0b",
+      "mode": "qualification-stop-r1",
+      "precondition": "Boot changed after stop and before R1 selection, with stopped=false and no return route.",
+      "offlineQualificationStatus": {"status": "HELD", "missing": "R1_STOP_BOOT_CHANGED", "next": null, "return": null},
+      "evidence": ["recorded stop receipt", "live frame"],
+      "regression": "tests/test_g3_window_driver.py",
+      "testsPassed": 197,
+      "testsSkippedOnWindows": 10
+    },
     "nativePathsPending": ["guest receipts for both N+2 finalizes", "forward through smoke", "VPS stop then R1 with admitted runtime and live supervisor", "admitted live lifecycle scenario"],
     "runtimeApply": false
   },

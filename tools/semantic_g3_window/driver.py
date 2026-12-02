@@ -214,7 +214,7 @@ class Driver:
             route = return_kind(self.state, live)
             if self.window.mode == QUALIFICATION:
                 self.check_return(route, live)
-                if result["next"] == "start" and self.state["leg"]["kind"] == "original":
+                if route is None and result["next"] in ("return", "start"):
                     self.verify_stop(live)
             elif route == "original":
                 stop_live = self.state["done"]["stop"].get("live")

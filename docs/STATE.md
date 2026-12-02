@@ -86,7 +86,11 @@ Nella run 46934790657, `g3/window-native-stage` si ferma dopo il reboot con
 `R1_STOP_BOOT_CHANGED` in `status`. Il 63s-p omette R1 quando il boot è
 cambiato e mantiene `next=issue` con staging registrato. La qualifica
 `qualification-stop-r1` restituisce `HELD` con le evidenze dello stop.
-Le regressioni offline passano. La riesecuzione nel guest è pendente.
+Il 63s-q estende la verifica al reboot prima della selezione R1 quando
+`stopped=false` e la rotta di ritorno è assente. `status` restituisce
+`HELD R1_STOP_BOOT_CHANGED` con la ricevuta dello stop e il frame live.
+Passano 197 test G3 offline, con 10 skip su Windows. La riesecuzione nel
+guest è pendente.
 
 ## Sprint 03/88-c · provenienza del trasporto dopo il merge
 
