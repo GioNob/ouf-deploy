@@ -15,4 +15,5 @@ packages:
   - python3
   - busybox-static
   - openssl
+  - strace
   - util-linux

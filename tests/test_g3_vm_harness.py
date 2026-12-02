@@ -20,6 +20,49 @@ FIRST = "2989822c-c8a2-4dff-889d-985eeff83c2e"
 SECOND = "ec1cc147-9a25-4ccb-b947-6267a98d243c"
 
 
+class PlanTraceTests(unittest.TestCase):
+    def test_unchanged_snapshot_is_insufficient_when_engine_or_temp_effects_drift(self):
+        sys.path.insert(0, str(VM / 'g3'))
+        self.addCleanup(sys.path.pop, 0)
+        from plan_trace import effects, read_only
+
+        socket = '/var/run/docker.sock'
+        cids = ('a' * 64, 'b' * 64)
+        openssl = '/usr/bin/openssl'
+        allowed = [f'101 connect(4<UNIX-STREAM:[111]>, {{sa_family=AF_UNIX, sun_path="{socket}"}}, 110) = 0',
+                   '101 write(4<UNIX-STREAM:[111->222]>, "HEAD /_ping HTTP/1.1\\r\\n", 21) = 21']
+        for cid in cids * 2:
+            allowed.extend((f'102 write(4<UNIX-STREAM:[111->222]>, "GET /v1.47/containers/{cid}/json HTTP/1.1\\r\\n", 121 <unfinished ...>',
+                            '102 <... write resumed>) = 121'))
+        for suffix in ('aaaaaaaa', 'bbbbbbbb'):
+            directory = f'/tmp/ouf-mandate-verification-{suffix}'
+            allowed.append(f'100 mkdir("{directory}", 0700) = 0')
+            for name in ('public.der', 'signature.bin', 'frame.bin'):
+                path = f'{directory}/{name}'
+                allowed.extend((f'100 openat(AT_FDCWD, "{path}", O_WRONLY|O_CREAT|O_CLOEXEC, 0600) = 3<{path}>',
+                                f'100 unlinkat(9<{directory}>, "{name}", 0) = 0'))
+            allowed.append(f'100 rmdir("{directory}") = 0')
+        allowed.extend(('100 openat(AT_FDCWD, "/tmp", O_RDWR|O_TMPFILE, 0600) = 3</tmp/#1>(deleted)',
+                        f'103 execve("{openssl}", ["openssl", "version"], []) = 0',
+                        '103 clone(child_stack=0x1, flags=CLONE_VM|CLONE_THREAD) = 105',
+                        '105 write(1</tmp/#1>(deleted), "OpenSSL version", 15) = 15'))
+
+        def summarize(extra=()):
+            return effects([*allowed, *extra], socket, cids, {openssl})
+
+        self.assertTrue(read_only(True, summarize()))
+        self.assertFalse(read_only(False, summarize()))
+        self.assertFalse(read_only(True, effects([], socket, cids, {openssl})))
+        posted = summarize((f'102 write(4<UNIX-STREAM:[111->222]>, "POST /containers/{cids[0]}/start HTTP/1.1\\r\\n", 99) = 99',))
+        self.assertEqual(posted['dockerOtherWrites'], 1)
+        self.assertFalse(read_only(True, posted))
+        spooled = summarize(('100 openat(AT_FDCWD, "/tmp", O_RDWR|O_TMPFILE, 0600) = 3</tmp/#2>(deleted)',
+                             '104 execve("/usr/bin/python3", ["python3"], []) = 0',
+                             '104 write(1</tmp/#2>(deleted), "{}", 2) = 2'))
+        self.assertGreater(spooled['unexpectedFileEffects'], 0)
+        self.assertFalse(read_only(True, spooled))
+
+
 class ReceiptTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -286,7 +329,8 @@ class G3ScenarioTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             dest = Path(temp) / "scenario"
             manifest = dict(line.split("  ", 1)[::-1] for line in stage_suite(suite, dest).splitlines())
-            for name in ("pre.sh", "post.sh", "probe.sh", "migration-63l.sh", "migration_63l.py", "live_observer.py"):
+            for name in ("pre.sh", "post.sh", "probe.sh", "migration-63l.sh", "migration_63l.py",
+                         "live_observer.py", "plan_trace.py"):
                 self.assertIn(name, manifest)
             for name in (suite / "sources.txt").read_text().splitlines():
                 raw = (VM.parents[1] / name).read_bytes()

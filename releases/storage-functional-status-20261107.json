@@ -9,6 +9,7 @@
     "status": "LOCAL_CANDIDATE_VM_PENDING",
     "observer": "scripts/observe-semantic-lease-kernel-g3.py",
     "scenario": "g3/live-observer",
+    "review": "63p-b requires an explicit guard, rejects shadowed cgroups, executes a sealed launcher with pipe output and traces plan effects in the VM",
     "runtimeApply": false
   },
   "leaseKernelTask63n": {

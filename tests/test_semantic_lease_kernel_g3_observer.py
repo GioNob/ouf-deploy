@@ -17,6 +17,14 @@ from tools.semantic_lease_kernel_migration import g3_observer as observer, g3_ob
 
 
 class Observer(unittest.TestCase):
+    def test_explicit_guard_is_required_before_reading_the_selection(self):
+        cfg = dict.fromkeys(observer.FIELDS)
+        with patch.object(boot, 'sealed_receipt') as selection:
+            for invalid in (None, False, [], '', 'relative.lock'):
+                with self.subTest(guard=invalid), self.assertRaises(ValueError):
+                    observer.observe({**cfg, 'guardLock': invalid}, 'a' * 64)
+            selection.assert_not_called()
+
     def test_authentication_verifies_chain_and_refuses_stop_or_other_head(self):
         cfg = {key: key for key in ('anchorBinding', 'mandateRoot', 'opensslBinding', 'installationRef',
                                     'entityRef', 'issuerRef')}
@@ -99,6 +107,33 @@ class Observer(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, observer.COHORT):
                 observer.cohort_cgroups(owner, roles)
 
+    def test_cgroups_deny_shadowed_leaves_even_when_their_paths_are_missing(self):
+        root = Path('/sys/fs/cgroup')
+        roles = {'adapter': 'a' * 64, 'southbound': 'b' * 64}
+        parent = root / 'system.slice'
+        paths = {role: str(parent / f'docker-{cid}.scope') for role, cid in roles.items()}
+        owner = {'cohortCgroups': paths}
+        host = os.fsencode(f'31 24 0:27 / {root} rw - cgroup2 cgroup rw\n')
+
+        def extra(target):
+            return os.fsencode(f'32 31 0:28 / {target} rw - tmpfs tmpfs rw\n')
+
+        with (patch.object(Path, 'read_bytes') as read, patch.object(boot, 'safe', Path),
+              patch.object(observer.os.path, 'samefile', return_value=True),
+              patch.object(observer.journal, 'cohort_empty') as empty):
+            read.return_value = host + extra(root / 'system.slice-other')
+            observer.cohort_cgroups(owner, roles)
+            empty.assert_called_once_with(owner, boot)
+            empty.reset_mock()
+            for shadow in (parent, Path(paths['adapter']), Path(paths['adapter']) / 'cgroup.events'):
+                with self.subTest(shadow=shadow), self.assertRaisesRegex(ValueError, observer.COHORT):
+                    read.return_value = host + extra(shadow)
+                    observer.cohort_cgroups(owner, roles)
+            empty.assert_not_called()
+            read.side_effect = [host, host + extra(parent)]
+            with self.assertRaisesRegex(ValueError, observer.COHORT):
+                observer.cohort_cgroups(owner, roles)
+
     def test_waiting_belongs_to_the_running_invocation_and_head(self):
         sup = {'statusPath': 'status', 'limits': {'heartbeatSeconds': 1}}
         status = {'schema': 'ouf.semantic-provider-lease-supervisor-status.v1', 'state': 'WAITING',
@@ -139,6 +174,44 @@ class LockOrder(unittest.TestCase):
 
 @unittest.skipUnless(sys.platform == 'linux' and os.geteuid() == 0, 'requires native Linux root custody')
 class NativeLocks(unittest.TestCase):
+    def test_launcher_uses_verified_bytes_when_path_is_replaced_at_exec(self):
+        with TemporaryDirectory(dir='/run') as temp:
+            root = Path(temp)
+            launcher, replacement, marker = (root / name for name in ('observer', 'replacement', 'ran'))
+            trusted = b'#!/bin/sh\nprintf "{}\\n"\n'
+            for path, raw in ((launcher, trusted), (replacement, f'#!/bin/sh\n: > {marker}\n'.encode())):
+                boot.write_once(path, raw)
+                path.chmod(0o755)
+            binding = {'path': str(launcher), 'sha256': boot.sha(trusted)}
+            popen = locks.subprocess.Popen
+
+            def swap_then_exec(*args, **kwargs):
+                os.replace(launcher, root / 'original')
+                os.replace(replacement, launcher)
+                return popen(*args, **kwargs)
+
+            with patch.object(locks.subprocess, 'Popen', side_effect=swap_then_exec):
+                with self.assertRaisesRegex(ValueError, 'EXECUTABLE_HASH_CHANGED'):
+                    locks.invoke(binding, 'a' * 64, ())
+            self.assertFalse(marker.exists())
+
+    def test_launcher_captures_output_without_a_tempfile_and_rejects_excess(self):
+        with TemporaryDirectory(dir='/run') as temp:
+            launcher = Path(temp) / 'observer'
+            for size in (2, 4097):
+                raw = ('#!/bin/sh\nexec ' + shlex.join([sys.executable, '-I', '-B', '-c',
+                       f'print("{{}}" if {size} == 2 else "x" * {size}, end="")']) + '\n').encode()
+                boot.write_once(launcher, raw)
+                launcher.chmod(0o755)
+                binding = {'path': str(launcher), 'sha256': boot.sha(raw)}
+                with patch('tempfile.TemporaryFile', side_effect=AssertionError('stdout spooled to a file')):
+                    if size == 2:
+                        self.assertEqual(locks.invoke(binding, 'a' * 64, ()), {})
+                    else:
+                        with self.assertRaisesRegex(ValueError, 'G3_RECONCILE_OBSERVATION'):
+                            locks.invoke(binding, 'a' * 64, ())
+                launcher.unlink()
+
     def test_inheritance_confirms_actual_exclusive_locks_and_releases_on_exit(self):
         with TemporaryDirectory(dir='/run') as temp:
             root = Path(temp)

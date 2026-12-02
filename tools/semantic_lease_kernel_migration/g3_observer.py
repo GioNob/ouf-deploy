@@ -36,17 +36,25 @@ def authenticate(config, chain, requested):
 
 def cohort_cgroups(owner, roles):
     hierarchy = Path('/sys/fs/cgroup')
-    mounts = Path('/proc/self/mountinfo').read_bytes().splitlines()
-    mountpoint = os.fsencode(hierarchy)
-    matches = [(left.split()[3], right.split()[0]) for left, right in
-               (line.split(b' - ', 1) for line in mounts) if left.split()[4] == mountpoint]
-    boot.need(matches == [(b'/', b'cgroup2')]
+    mountinfo = Path('/proc/self/mountinfo')
+    before = mountinfo.read_bytes()
+    mounts = {}
+    for line in before.splitlines():
+        left, right = line.split(b' - ', 1)
+        root, target = left.split()[3:5]
+        # mountinfo escapes whitespace and backslashes as octal sequences.
+        target = re.sub(rb'\\(011|012|040|134)', lambda match: bytes([int(match[1], 8)]), target)
+        mounts.setdefault(Path(os.fsdecode(target)), []).append((root, right.split()[0]))
+    boot.need(mounts.get(hierarchy) == [(b'/', b'cgroup2')]
               and os.path.samefile('/proc/self/ns/cgroup', '/proc/1/ns/cgroup'), COHORT)
     paths = owner['cohortCgroups']
     boot.need(paths.keys() == roles.keys(), COHORT)
     for role, cid in roles.items():
         leaf = boot.safe(paths[role])
-        boot.need(leaf.is_relative_to(hierarchy) and leaf.name in (cid, f'docker-{cid}.scope'), COHORT)
+        boot.need(leaf.is_relative_to(hierarchy) and leaf.name in (cid, f'docker-{cid}.scope')
+                  and not any(target != hierarchy and target.is_relative_to(hierarchy)
+                              and (leaf.is_relative_to(target) or target.is_relative_to(leaf))
+                              for target in mounts), COHORT)
         # A missing leaf (or per-driver parent) is valid after reboot. A link
         # or any other non-directory at an existing component is ambiguous.
         path = hierarchy
@@ -54,6 +62,7 @@ def cohort_cgroups(owner, roles):
             path /= component
             boot.need(not path.is_symlink() and (path.is_dir() or not os.path.lexists(path)), COHORT)
     journal.cohort_empty(owner, boot)
+    boot.need(mountinfo.read_bytes() == before, COHORT)
 
 
 def docker_stopped(config, roles):
@@ -152,14 +161,16 @@ def waiting(sup, sequence, observed, started_us):
 
 
 def observe(config, requested, inherited=None):
-    boot.need(config.keys() == FIELDS and re.fullmatch(r'[0-9a-f]{64}', requested), SCOPE)
+    boot.need(config.keys() == FIELDS and re.fullmatch(r'[0-9a-f]{64}', requested)
+              and type(config['guardLock']) is str, SCOPE)
+    guard = boot.safe(config['guardLock'])
     path = config['pointer']
     selection = boot.sealed_receipt(path)
     ref = selection[1]['bootProfile']
     profile = bound(ref)
     owner_ref = {'path': profile['coordinatedConfiguration'], 'sha256': profile['coordinatedConfigurationHash']}
     owner = bound(owner_ref)
-    with locks.held(locks.layout(owner, config['guardLock']), inherited):
+    with locks.held(locks.layout(owner, guard), inherited):
         boot.need(boot.sealed_receipt(path) == selection, 'BOOT_POINTER_CHANGED')
         journal.require_open(path, boot)
         root = boot.safe(config['installRoot'])

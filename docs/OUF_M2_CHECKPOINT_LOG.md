@@ -800,3 +800,7 @@ Il 63n-d (`cde9a384`) propaga `OPERATION_NOT_OPERATE` dal gate Engine. Il suo bl
 ## 2 dicembre 2026 · sprint-03/63p · osservatore live g3
 
 Il lettore collega la testa firmata, la selezione g3 e il runtime installato a Docker, cgroup v2, epoche e supervisore. La riconciliazione passa al processo figlio i descrittori dei lock già acquisiti. Lo scenario `g3/live-observer` verifica il JSON atteso e il diniego dopo la pubblicazione di STOP. La qualifica Linux del caso e la consegna operativa restano pendenti. [Contratto](OUF_SEMANTIC_LEASE_KERNEL_G3.md#riconciliazione)
+
+## 2 dicembre 2026 · sprint-03/63p-b · correzioni della review
+
+L'osservatore richiede il guard esplicito e rifiuta mount che possono nascondere le foglie cgroup. Il riconciliatore esegue i byte verificati e sigillati in memoria, con stdout su pipe. Il banco verifica il guard distinto sotto contesa e traccia gli effetti del plan. Le GET Docker con timeout e i temporanei del verificatore installato seguono il contratto esistente. Resta la prova nel guest Linux. [Banco VM](OUF_G3_VM_QUALIFICATION.md#scenari-del-kernel-g3)

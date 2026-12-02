@@ -3,10 +3,12 @@ from pathlib import Path
 import shlex
 import shutil
 import subprocess
+import sys
 import time
 from tempfile import TemporaryDirectory
 
 from observe import G3_STATUS, ROOT, ROLES, SUPERVISOR, boot_id, command, load, snapshot
+import plan_trace
 from tools.semantic_authority_mandates import mandates
 from tools.semantic_lease_kernel_migration import boot_dispatcher as api, g3_contract as g, g3_reconcile
 from tools.semantic_lease_kernel_migration import g3_observer_locks as locks
@@ -47,7 +49,8 @@ def stage(owner, cids):
         (slot / 'epochs').mkdir(mode=0o700)
     ssl = {**binary('openssl'), 'version': command('openssl', 'version').split()[1]}
     anchor = INSTALL / 'anchor.json'
-    guard = owner['commonLockFile']
+    guard = ROOT / 'reconcile-guard.lock'
+    api.write_once(guard, b'')
     config = {'pointer': str(ROOT / 'pointer'), 'guardLock': str(guard), 'installRoot': str(INSTALL),
               'wrapper': str(ROOT / 'live-wrapper'), 'opensslBinding': ssl, **SCOPE,
               'mandateRoot': str(INSTALL / 'ledger'), 'docker': binary('docker'),
@@ -180,6 +183,22 @@ def terminal_records(active):
         put(slot / 'current', {'epoch': 1, 'journalSha256': raw['sha256']})
 
 
+def traced_plan(owner, pointer, guard, cids):
+    config = load(CONFIG)
+    readers = {config[k]['path'] for k in ('opensslBinding', 'docker', 'systemctl')} | {owner['nftPath']}
+    cli = ('import sys; sys.path.insert(0, sys.argv.pop(1)); '
+           'from tools.semantic_lease_kernel_migration.g3_reconcile import main; raise SystemExit(main())')
+    with TemporaryDirectory(dir=ROOT) as temp:
+        trace = Path(temp) / 'plan.trace'
+        raw = subprocess.check_output(['strace', '-f', '-qq', '-yy', '-s', '256', '-o', str(trace),
+                                       '-e', f'trace={plan_trace.TRACE}', '--', sys.executable, '-I', '-B',
+                                       '-c', cli, str(SOURCE), '--pointer', str(pointer), '--guard-lock',
+                                       str(guard), 'plan'], timeout=120)
+        with trace.open(encoding='ascii') as lines:
+            effects = plan_trace.effects(lines, config['dockerSocket'].removeprefix('unix://'), cids, readers)
+    return api.document(raw), effects
+
+
 def exercise(boot):
     expected = {'head': boot['authority'], 'owner': boot['journal']['owner'], 'generation': 3, 'decision': 'OPERATE',
                 'projection': g.PROJECTION, 'footprint': load(ROOT / 'boot')['expectedFootprint'],
@@ -189,9 +208,14 @@ def exercise(boot):
     guard = Path(load(CONFIG)['guardLock'])
     before = snapshot()
     cmd = [str(LAUNCHER), 'observe', expected['head']]
+    with api.lock(guard):
+        contended = subprocess.run(cmd, capture_output=True, timeout=90)
+    guard_required = (contended.returncode == 1 and contended.stdout == b''
+                      and contended.stderr == b'HELD G3_OBSERVER_EVIDENCE_UNPROVEN\n')
     live = api.document(subprocess.check_output(cmd, timeout=90))
-    planned = g3_reconcile.plan(pointer, guard_lock=guard)
-    plan_read_only = snapshot() == before
+    planned, effects = traced_plan(owner, pointer, guard, [row['id'] for row in before['cohort'].values()])
+    plan_state_unchanged = snapshot() == before
+    plan_read_only = plan_trace.read_only(plan_state_unchanged, effects)
     receipt = g3_reconcile.apply(pointer, planned['planSha256'], guard_lock=guard)
     reconciled = snapshot()
     with locks.held(locks.layout(owner, guard)):
@@ -203,10 +227,12 @@ def exercise(boot):
     revoked = subprocess.run(cmd, capture_output=True, timeout=90)
     after = snapshot()
     no_effect = after == {**reconciled, 'authority': successor}
-    ok = (expected == live == planned['plan']['observation'] and plan_read_only
+    ok = (expected == live == planned['plan']['observation'] and plan_read_only and guard_required
           and reconciled['journal']['state'] == 'QUIESCED' and reconciled['digests']['seal'] == receipt['sealSha256']
           and revoked.returncode == 1 and revoked.stdout == b'' and revoked.stderr == b'HELD OPERATION_NOT_OPERATE\n'
           and no_effect)
     return ok, after, {'expected': expected, 'live': live, 'reconcilePlan': planned, 'reconciled': receipt,
-                       'planReadOnly': plan_read_only, 'successor': successor, 'revocationDenied':
+                       'planReadOnly': plan_read_only, 'planStateUnchanged': plan_state_unchanged,
+                       'planEffects': effects, 'distinctGuardRequired': guard_required,
+                       'successor': successor, 'revocationDenied':
                        revoked.stderr.decode('ascii').strip(), 'revocationUnchanged': no_effect}
