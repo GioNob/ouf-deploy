@@ -155,6 +155,69 @@ fixture anche per il ripristino volatile e il peer Semantic allo start.
 La sola modifica dei mount systemd non attiverebbe questi percorsi.
 [Scenari](../tests/vm/g3/native_window.py) · [Unità](../tools/semantic_provider_r3/install_common.py)
 
+### Ciclo di vita ammesso e ritorno R1
+
+`g3/window-live-lifecycle` apre la finestra su una coorte g2 attiva in un
+guest Debian dedicato. Il driver consegnato esegue preflight, consegna,
+composizione e approvazioni, poi misura solo `apply stop` con un limite
+di 80 secondi. Il banco richiede due richieste stop, `DELETED` nei due
+journal del runtime, `CLEANED` nei due journal del broker, entrambi i CID
+fermi e `WAITING` del supervisore con journal `QUIESCED` e set provider
+vuoti per entrambe le famiglie nft.
+
+Una lettura SSH indipendente precede il ritorno. R1 opera nello stesso
+boot su N e sulla stessa selezione g2, prima di ogni staging D-050. Il
+driver deve inviare due richieste start. Gli stessi CID devono pubblicare
+due nuove epoche `STARTED` e il supervisore deve tornare `ACTIVE` con
+lease autorizzato. Il client consegnato interroga una fixture MCP HTTPS
+locale con verifica del certificato. La fixture controlla lo stato live
+prima di ogni risposta. La ricevuta richiede `APPLICATION_PASS` e
+`COMPLETE`. Il banco verifica il percorso del runtime registrato in
+Docker, il comando effettivo del supervisore e la stessa invocazione
+systemd lungo tutto il ciclo. [Scenario](../tests/vm/g3/live_lifecycle.py)
+
+**Prerequisito aperto.** Manca una base qcow2 commissionata con il percorso
+di ammissione completo. I dati v25 di `window-native-signed` forniscono
+profili di composizione con CID ribindati a BusyBox. Servono invece i bundle
+OCI effettivi dell’Engine per quei CID, le policy di creazione e i sigilli
+rootfs corrispondenti. D-047 verifica anche la prova D-042, la vista offline
+del rootfs e lo snapshot overlay al percorso
+`<DockerRootDir>/rootfs/overlayfs/<CID>`. Il guest Debian standard installa
+`docker.io` e il suo profilo attuale usa un adattatore per D-047. La base
+per questo caso deve avere un Engine e uno store qualificati per quel
+layout. Servono inoltre broker v2, driver v7, due reti/endpoint di ruolo
+coerenti con la policy, peer IdP/Semantic e risolutore del lease nella VM.
+Il servizio usa l’unità generata da R3 con `ProtectSystem=full` e le
+eccezioni `ReadWritePaths` di stato, journal e lock. Il guard mantiene le
+proprie eccezioni secondo i controlli del composer. Il collaudo di questo
+assieme nel guest resta aperto. [D-047](../tools/semantic_provider_r3/volatile_restore.py)
+
+La base deve avviarsi con i pacchetti già disponibili, accettare il seed
+NoCloud del banco e portare la coorte ad `ACTIVE` nel boot corrente tramite
+i controller nativi. Deve esporre `/var/lib/g3-live-fixture/inputs.json`
+root:root `0600` con i riferimenti `{path,sha256}` di `baseline` e
+`autostartConfig`, più `claimRoots` contenente le radici dei claim del
+composer. `baseline` fissa sequenza ed epoche iniziali.
+Usare autorità, credenziali e peer effimeri dedicati alla VM.
+
+Sul runner Linux, con QEMU, cloud-localds e OpenSSH già disponibili e due
+directory nuove per lavoro e ricevute, eseguire il caso da un checkout del
+pin che include il driver.
+
+```sh
+VM_WORK=/path/to/work VM_RESULTS=/path/to/receipts \
+VM_LIFECYCLE_IMAGE=/path/to/fixture.qcow2 VM_LIFECYCLE_IMAGE_SHA256=SHA256_ATTESO \
+bash tests/vm/run-scenario.sh g3/window-live-lifecycle
+```
+
+Il runner verifica l’hash della base standalone, usa un overlay effimero,
+avvia QEMU con rete esterna isolata e forwarding SSH e omette l’installazione
+APT dal seed. La matrice espone il caso con `workflow_dispatch` e
+`live_lifecycle=true` su un runner con etichetta `g3-live-offline`.
+L’immagine e il digest provengono dalle due variabili di repository con
+gli stessi nomi. Senza la base il caso è bloccato prima di avviare QEMU.
+Il NO-GO allo stop sul VPS resta aperto.
+
 ## Test locali senza guest
 
 ```sh

@@ -64,7 +64,16 @@
       "custody": "Apply without a selected plan cannot create the custody directory.",
       "vmBlocker": "This Windows session has no available QEMU guest tooling or provisioned Debian guest. The current guest fixture would also need real OCI admission, broker, driver and peer inputs for the admitted runtime and live supervisor."
     },
-    "nativePathsPending": ["guest receipts for both N+2 returns", "forward through smoke"],
+    "liveLifecycleTask63sK": {
+      "status": "GUEST_FIXTURE_REQUIRED",
+      "scenario": "g3/window-live-lifecycle",
+      "route": "R1 on the same g2 boot and signed head",
+      "applyStopBudgetSeconds": 80,
+      "guestFixtureRequired": "Standalone pinned Debian qcow2 with native R3 active, matching OCI and rootfs acceptance, D-042/D-047 evidence, broker and driver, and local peers.",
+      "vmExecuted": false,
+      "vpsStop": "NO_GO"
+    },
+    "nativePathsPending": ["guest receipts for both N+2 returns", "forward through smoke", "admitted runtime and live supervisor R1"],
     "runtimeApply": false
   },
   "leaseKernelG3Batch": {

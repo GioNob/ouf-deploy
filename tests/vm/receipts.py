@@ -12,7 +12,7 @@ def contract(scenario):
     suite, case = scenario.split("/")
     directory = Path(__file__).resolve().parent / suite
     spec = json.loads((directory / "scenario.json").read_text())
-    if spec["cases"].get(case) not in ("clean", "reset"):
+    if spec["cases"].get(case) not in ("clean", "reset", "same-boot"):
         raise ValueError("unknown case or reboot mode")
     if case in spec.get("pending", {}):
         raise ValueError(f"{scenario}: requires {spec['pending'][case]}")
@@ -43,9 +43,9 @@ def receipt(path, phase, scenario, spec):
     return data
 
 
-def evaluate(pre, post, ssh_boots, ssh_state=None, *, observe=False):
+def evaluate(pre, post, ssh_boots, ssh_state=None, *, observe=False, same_boot=False):
     checks = {f"{p['phase']}/{k}": v for p in (pre, post) for k, v in p["checks"].items()}
-    checks["A4-VM-BOOT"] = pre["bootId"] != post["bootId"]
+    checks["A4-VM-BOOT"] = (pre["bootId"] == post["bootId"]) == same_boot
     checks["A4-VM-SSH"] = ssh_boots == {"pre": pre["bootId"], "post": post["bootId"]}
     if observe:
         expected = {"pre": pre.get("observation"), "boot": post.get("bootObservation"),
@@ -81,7 +81,8 @@ def report(scenario, directory):
             checks.update({f"{phase}/{k}": v for k, v in record["checks"].items()})
         ssh_boots = json.loads((directory / "ssh-boots.json").read_text())
         ssh_state = json.loads((directory / "ssh-state.json").read_text()) if observe else None
-        result.update(evaluate(records["pre"], records["post"], ssh_boots, ssh_state, observe=observe))
+        result.update(evaluate(records["pre"], records["post"], ssh_boots, ssh_state, observe=observe,
+                               same_boot=result["reboot"] == "same-boot"))
     except (ValueError, OSError) as exc:
         result["error"] = str(exc)
         result["checks"] = checks

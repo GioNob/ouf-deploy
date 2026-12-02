@@ -7,6 +7,13 @@ test "$(hostname)" = vmtest
 install -d -m 0700 /var/lib/g3-vm
 cp -R -- source /var/lib/g3-vm/
 case "$1" in
+    window-live-lifecycle)
+        cp -R -- delivery-checkout /var/lib/g3-vm/
+        install -m 0600 live_lifecycle.py delivery_check.py delivery-pin observe.py window_start.py /var/lib/g3-vm/
+        python3 -I -B /var/lib/g3-vm/live_lifecycle.py pre > pre.json
+        sync
+        exit
+        ;;
     window-native-stage|window-native-signed|window-reboot-post-cas)
         cp -R -- delivery-checkout /var/lib/g3-vm/
         install -m 0600 native_window.py migration_63l.py delivery_check.py delivery-pin \

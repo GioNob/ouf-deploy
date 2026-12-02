@@ -14,7 +14,7 @@ from unittest.mock import Mock, patch
 
 VM = Path(__file__).resolve().parent / "vm"
 sys.path.insert(0, str(VM))
-from harness import scenario_run, stage_suite, wait_boot
+from harness import offline_base, scenario_run, stage_suite, wait_boot
 from receipts import contract, evaluate, receipt, report
 
 FIRST = "2989822c-c8a2-4dff-889d-985eeff83c2e"
@@ -563,7 +563,7 @@ class G3ScenarioTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             dest = Path(temp) / "scenario"
             manifest = dict(line.split("  ", 1)[::-1] for line in stage_suite(suite, dest).splitlines())
-            for name in ("pre.sh", "post.sh", "probe.sh", "migration-63l.sh", "migration_63l.py",
+            for name in ("pre.sh", "post.sh", "probe.sh", "migration-63l.sh", "migration_63l.py", "live_lifecycle.py",
                          "native_window.py", "window_start.py", "signing.py", "source/ops/vps/readers/r3-status.py",
                          "delivery_check.py", "live_observer.py", "plan_trace.py", "compose_site.py",
                          "c_probe_fixture.py", "source/scripts/probe-semantic-provider-c.py"):
@@ -581,6 +581,7 @@ import observe
 observe.ROOT = Path(sys.argv[1])
 from migration_63l import BeforePointerCAS, InterruptedMigration
 from native_window import CASE, REBOOT_CAS_CASE, SIGNED_CASE, STEPS
+from live_lifecycle import lifecycle_state, retain
 from scenario import load_supervisor
 from live_observer import head
 from tools.semantic_lease_kernel_migration import g3_observer, site_composer
@@ -596,6 +597,32 @@ else:
     from compose_site import run as compose
     assert callable(compose)
 assert callable(install_common.native_switch().custody)
+assert len(install_common.installed_runtime_hashes()) == 3
+rows = dict.fromkeys(("adapter", "southbound"), dict(
+    cid="cid", epoch=1, epochBoot="boot", epochHead="head", running=False, state="exited",
+    epochLive=False, epochState="DELETED", brokerState="CLEANED", pid=0, epochPid=100))
+stopped = dict(bootId="boot", head="head", generation=2, sequence=24, pointer="pointer",
+               wrapper="wrapper", fence=False, supervisor={"InvocationID": "unit"}, roles=rows,
+               status={"state": "WAITING", "authorizationSequence": 24},
+               journal={"state": "QUIESCED", "leaseAuthorized": False},
+               providerSets={"inet": {"provider_0": []}, "bridge": {"provider_0": []}},
+               roleTables={"adapter": [], "southbound": []})
+assert lifecycle_state(stopped, active=False)
+for failed in ({"epochState": "FAILED"}, {"brokerState": "PROTECTED"}, {"epochBoot": "old"}):
+    observed = dict(stopped, roles=dict(rows, southbound=dict(rows["southbound"], **failed)))
+    assert not lifecycle_state(observed, active=False)
+assert not retain(stopped, dict(stopped, supervisor={"InvocationID": "restart"}), advance=0)
+running_rows = {role: dict(row, epoch=2, running=True, state="running", epochLive=True,
+                           epochState="STARTED", brokerState="PROTECTED", pid=100)
+                for role, row in rows.items()}
+started = dict(stopped, roles=running_rows,
+               status={"state": "ACTIVE", "authorizationSequence": 24, "epochs": dict.fromkeys(rows, 2),
+                       "semanticEpoch": "peer"},
+               journal={"state": "LEASE_READY", "leaseAuthorized": True},
+               providerSets={"inet": {"provider_0": ["192.0.2.1"]}, "bridge": {"provider_0": ["192.0.2.1"]}},
+               roleTables=dict.fromkeys(rows, ["bridge", "inet"]))
+assert lifecycle_state(started, active=True) and retain(stopped, started, advance=1)
+assert not retain(stopped, dict(started, roles=dict(running_rows, adapter=rows["adapter"])), advance=1)
 from c_probe_fixture import ENTRYPOINT
 assert ENTRYPOINT.is_file()
 module = load_supervisor(observe.ROOT / "source")
@@ -607,6 +634,37 @@ except BeforePointerCAS as cut:
 else:
     raise AssertionError("CAS cut not triggered")
 """, str(dest)], check=True, timeout=30)
+
+    def test_same_boot_receipt_does_not_inherit_the_reboot_pass(self):
+        pre = {"phase": "pre", "bootId": FIRST, "checks": {"stop": True}}
+        post = {"phase": "post", "bootId": FIRST, "checks": {"start": True}}
+        boots = {"pre": FIRST, "post": FIRST}
+        self.assertTrue(evaluate(pre, post, boots, same_boot=True)["passed"])
+        self.assertFalse(evaluate(pre, post, boots)["passed"])
+        self.assertFalse(evaluate(pre, {**post, "bootId": SECOND}, {**boots, "post": SECOND},
+                                  same_boot=True)["passed"])
+
+    def test_offline_lifecycle_requires_a_pinned_standalone_image(self):
+        import os
+
+        with patch.dict(os.environ, {}, clear=True), patch("harness.run") as qemu:
+            with self.assertRaisesRegex(ValueError, "VM_LIVE_FIXTURE_REQUIRED"):
+                offline_base()
+            qemu.assert_not_called()
+        with tempfile.TemporaryDirectory() as temp:
+            image = Path(temp) / "fixture.qcow2"
+            image.write_bytes(b"fixture")
+            digest = hashlib.sha256(image.read_bytes()).hexdigest()
+            with patch.dict(os.environ, VM_LIFECYCLE_IMAGE=str(image), VM_LIFECYCLE_IMAGE_SHA256=digest), \
+                    patch("harness.run") as qemu:
+                qemu.return_value.stdout = b'{"format":"qcow2","backing-filename":"base.qcow2"}'
+                with self.assertRaisesRegex(ValueError, "VM_LIVE_FIXTURE_IMAGE_MUST_BE_STANDALONE_QCOW2"):
+                    offline_base()
+                qemu.return_value.stdout = b'{"format":"qcow2"}'
+                self.assertEqual(offline_base(), (image.resolve(), digest))
+                image.write_bytes(b"changed")
+                with self.assertRaisesRegex(ValueError, "VM_LIVE_FIXTURE_IMAGE_HASH"):
+                    offline_base()
 
     def test_ssh_reads_before_post_effects_and_after_them(self):
         _, spec = contract("g3/revoked-head")

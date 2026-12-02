@@ -956,3 +956,13 @@ già approvato. `apply` senza piano lascia assente la directory di
 custodia. Le regressioni offline coprono i quattro casi. La qualifica
 nel guest resta aperta per il lifecycle R3 reale.
 [Driver](../tests/test_g3_window_driver.py) · [Epoche](../tests/test_semantic_provider_r3_upgrade.py) · [Banco VM](OUF_G3_VM_QUALIFICATION.md)
+
+## 2 dicembre 2026 · sprint-03/63s-k · scenario lifecycle ammesso
+
+Il nuovo caso usa il driver consegnato per stop entro 80 s, ritorno R1 e
+smoke HTTPS. Verifica sui due CID le epoche del runtime e lo stato del
+broker, e rilegge quiescenza e riattivazione dalla stessa invocazione del
+supervisore v2. La matrice lo espone su un runner dedicato. Resta da
+commissionare la base Debian con ammissione OCI/rootfs D-042/D-047 e peer
+locali. La prova in VM resta aperta.
+[Banco live](OUF_G3_VM_QUALIFICATION.md#ciclo-di-vita-ammesso-e-ritorno-r1)

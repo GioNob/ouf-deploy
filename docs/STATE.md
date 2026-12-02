@@ -44,6 +44,14 @@ di runtime e supervisore reali resta aperta. Il banco usa runc con il nome
 del runtime R3 e pubblica il readback tramite fixture.
 [Guida operatore](OUF_G3_WINDOW_DRIVER.md) · [Banco VM](OUF_G3_VM_QUALIFICATION.md#driver-dalla-consegna-sigillata-fino-allo-staging-d-050)
 
+Il 63s-k aggiunge il caso `g3/window-live-lifecycle`. Il driver esegue
+stop e ritorno R1 nello stesso boot. Il banco legge le epoche del runtime,
+la chiusura del broker e il lease del supervisore effettivo. Il caso resta
+in attesa di una base Debian con ammissione OCI/rootfs D-042/D-047, peer
+locali e baseline g2 attiva. In questa sessione QEMU è assente e WSL è
+inaccessibile. Il NO-GO allo stop resta aperto.
+[Banco live](OUF_G3_VM_QUALIFICATION.md#ciclo-di-vita-ammesso-e-ritorno-r1)
+
 ## Sprint 03/88-c · provenienza del trasporto dopo il merge
 
 Il selettore condiviso da moduli, Gateway e ammissione Semantic applica il fallback solo se `run.pull_requests` è vuota. Richiede la PR unita nel repository approvato, lo stesso ramo della run e la creazione della run entro il merge. L’elenco `state=all` per il ramo deve contenere soltanto la PR attesa, con numero, SHA e repository di testa corrispondenti. Entrambi i lettori rifiutano una risposta con altre pagine. Per Java e Semantic si applicano i controlli sul commit e sull’albero testati. Passano 93 test dei moduli con il timestamp gzip fissato in memoria nella fixture MCP, 66 di Gateway e 40 di Semantic. Saltate 24 prove native. La verifica in esercizio resta pendente. [Selettore](../tools/module_release/provenance.py) · [Test](../tests/test_module_release.py)

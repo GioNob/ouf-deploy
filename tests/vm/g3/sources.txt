@@ -33,6 +33,7 @@ tools/semantic_lease_kernel_migration/site_composer.py
 tools/semantic_lease_kernel_migration/transition_g3.py
 tools/semantic_provider_c/probe.py
 tools/semantic_provider_r3/compose.py
+tools/semantic_provider_r3/driver_denial_overlay_v16.py
 tools/semantic_provider_r3/install_common.py
 tools/semantic_provider_r3/lease_kernel_g3.py
 tools/semantic_provider_r3/lease_renewal_overlay_v18.py
@@ -40,6 +41,7 @@ tools/semantic_provider_r3/lease_transition.py
 tools/semantic_provider_r3/lease_transition_overlay.py
 tools/semantic_provider_r3/lease_transition_runtime.py
 tools/semantic_provider_r3/operate.py
+tools/semantic_provider_r3/runtime_absent_overlay_v19.py
 tools/semantic_provider_r3/upgrade.py
 tools/semantic_provider_r3/volatile_restore.py
 tools/semantic_provider_operation/authorization.py
