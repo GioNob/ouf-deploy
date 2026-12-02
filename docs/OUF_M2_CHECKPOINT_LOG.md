@@ -786,3 +786,7 @@ La matrice include il reset QMP prima del CAS del 63l. Le ricevute confrontano i
 ## 2 dicembre 2026 · sprint-03/63l · triage CI della PR 242
 
 Il candidato locale ripristina la risoluzione del wrapper durante il controllo di configurazione che precede la lettura delle epoche. Le fixture modellano il file di inibizione assente e il valore predefinito D-107 di `lease_transition`. Il workflow della migrazione richiede la storia completa per leggere gli input sigillati. Su Windows passano i cinque replay R3, le 94 prove g3, la lettura del blob storico e il confronto degli argomenti D-107 con i parser. La qualifica dei job Linux resta pendente.
+
+## 2 dicembre 2026 · sprint-03/63n-d · regressioni del banco VM
+
+Il banco legge la quiescenza del supervisore R3 e l’archivio del runner g3. Il gate Engine rilegge la testa STOP con journal QUIESCED e deve negare ogni POST. Il reset QMP del 63l usa la ricevuta pre conservata sull’host e la persistenza dei file del writer. Passano 18 test locali dell’harness. Il giro VM di questa revisione è pendente. [Report 63n-d](../report-63n-d.md)

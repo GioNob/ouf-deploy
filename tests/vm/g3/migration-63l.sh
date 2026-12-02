@@ -8,7 +8,6 @@ case "$1" in
         install -m 0600 observe.py scenario.py migration_63l.py /var/lib/g3-vm/
         install -m 0700 runtime.sh /var/lib/g3-vm/
         python3 -I -B /var/lib/g3-vm/migration_63l.py pre > pre.json
-        sync
         ;;
     post)
         status=$(systemctl is-system-running --wait) || test "$status" = degraded

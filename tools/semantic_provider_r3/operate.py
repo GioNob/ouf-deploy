@@ -578,8 +578,10 @@ def submit_governed(args, before, latest, context, calls, counter, report):
                     if 'quotaWindow' in latest['authorization']:
                         preconditions(args, latest)
                 except Exception as exc:
-                    code = (str(exc) if isinstance(exc, (A.OperationDenied, QuotaHeld, ValueError))
-                            and CODE.fullmatch(str(exc)) else 'G3_EVIDENCE')
+                    code = 'G3_EVIDENCE'
+                    if (isinstance(exc, (A.OperationDenied, QuotaHeld, ValueError))
+                            and CODE.fullmatch(str(exc))) or I.public(exc) == 'OPERATION_NOT_OPERATE':
+                        code = str(exc)
                     if not report[counter]:
                         if isinstance(exc, QuotaHeld):
                             raise

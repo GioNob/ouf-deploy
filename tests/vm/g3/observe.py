@@ -13,8 +13,8 @@ FAMILIES = ("inet", "bridge")
 ROLES = ("adapter", "southbound")
 GUARD = "g3-vm-guard.service"
 SUPERVISOR = "g3-vm-supervisor.service"
-# systemd creates this directory for the supervisor instance of the current boot.
 STATUS = Path("/run/g3-vm-supervisor/state")
+G3_STATUS = ROOT / "supervisor-state/status.json"
 BOOT_OK = "LEASE_KERNEL_BOOT=EMPTY START_AUTHORIZED=false LEASE_AUTHORIZED=false"
 
 
@@ -74,11 +74,17 @@ def cohort():
             for role, row in zip(ROLES, rows, strict=True)}
 
 
+def supervisor_state():
+    if R3.is_dir():
+        return STATUS.read_text() if STATUS.is_file() else None
+    return load(G3_STATUS)["state"] if G3_STATUS.is_file() else None
+
+
 def runtime_state():
     docker = unit("docker.service")
     return {"docker": docker, "guard": unit(GUARD), "supervisor": unit(SUPERVISOR),
             "invocations": {"guard": invocations(GUARD), "docker": invocations("docker.service")},
-            "supervisorState": STATUS.read_text() if STATUS.is_file() else None,
+            "supervisorState": supervisor_state(),
             "cohort": cohort() if docker["ActiveState"] == "active" else {}}
 
 

@@ -1,6 +1,7 @@
 """D-114 on the VM, with an ephemeral issuer and a disposable R3 binding."""
 from contextlib import contextmanager, ExitStack
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -309,6 +310,27 @@ def require_check(receipt, name, test):
     api.need(test, name)
 
 
+def persist_fixture(key_directory):
+    # Make the guest inputs durable before the 63l writer creates any claim.
+    # The candidate and its journal never pass through this function.
+    for directory, _, names in os.walk(ROOT, topdown=False):
+        if Path(directory) == key_directory:
+            continue
+        for name in names:
+            with (Path(directory) / name).open("rb") as stream:
+                os.fsync(stream.fileno())
+        api.sync(directory)
+    api.sync(ROOT.parent)
+    units = Path("/etc/systemd/system")
+    for path in (units / GUARD, units / SUPERVISOR, units / "docker.service.d/g3-vm.conf",
+                 Path("/etc/docker/daemon.json"), Path("post.sh"), Path("migration-63l.sh"), Path("probe.sh")):
+        with path.open("rb") as stream:
+            os.fsync(stream.fileno())
+        api.sync(path.parent)
+    api.sync(units / "multi-user.target.wants")
+    api.sync(Path.cwd().parent)
+
+
 def pre(receipt):
     command("systemctl", "mask", "--now", "nftables.service")
     cgroups = create_cohort()
@@ -326,6 +348,7 @@ def pre(receipt):
         require_check(receipt, PRE[0], baseline["selected"] == 2 and healthy(baseline) and stopped(baseline)
                       and baseline["g2Journal"]["state"] == "QUIESCED" and empty(baseline["nftPairs"][G2])
                       and not baseline["nftPairs"][G3])
+        persist_fixture(key.parent)
         plan = t.plan(io)
         digest = plan["planSha256"]
         staged = t.stage(io, plan, digest)
@@ -357,7 +380,7 @@ def pre(receipt):
 
 
 def post(receipt):
-    original = load(Path("pre.json"))
+    original = api.document(sys.stdin.buffer.read())
     before = original["observation"]
     boot = receipt["bootObservation"] = snapshot()
     details = receipt["details"]

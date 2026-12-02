@@ -56,6 +56,11 @@ def before_main(out, path, source):
     require(len(out[path]) <= 131072, 'R3_LEASE_TRANSITION_SOURCE_TOO_LARGE')
 
 
+def supervisor_boot_quiescence(edit):
+    edit('            require(row["state"] == "QUIESCED" and row["leaseAuthorized"] is False',
+         '            require(row["state"] in ("QUIESCED", "BLOCKED") and row["leaseAuthorized"] is False')
+
+
 def sources_for_transition(emitted, source_map, transition, is_g3, bundle_hash):
     from . import compose as C
 
@@ -99,8 +104,7 @@ def load_lease_transition(source_root):
              '        adapter_class = transition_runtime.adapter_type(loaded["continuous_supervisor"].RenewingLeaseAdapter,\n'
              '            guards, loaded["bounded_recovery"].Permanent, loaded["bounded_recovery"].fingerprint)\n'
              '        adapter = adapter_class(coordinator, loaded["dns"],')
-        edit('            require(row["state"] == "QUIESCED" and row["leaseAuthorized"] is False',
-             '            require(row["state"] in ("QUIESCED", "BLOCKED") and row["leaseAuthorized"] is False')
+        supervisor_boot_quiescence(edit)
         continuous, _ = _editor(out, source_map['tools/semantic_lease_recovery/continuous_supervisor.py'])
         window = "            wait = min(self.heartbeat, schedule['waitSeconds'])"
         continuous(window, "            wait = min(self.heartbeat, schedule['waitSeconds'],\n"

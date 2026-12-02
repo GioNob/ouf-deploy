@@ -128,6 +128,14 @@ class BootWaitTests(unittest.TestCase):
 
 
 class G3ScenarioTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        path = patch.object(sys, "path", [str(VM / "g3"), str(VM.parents[1]), *sys.path])
+        path.start()
+        cls.addClassCleanup(path.stop)
+        import scenario
+        cls.scenario_module = scenario
+
     def test_failed_post_preserves_guest_receipt_and_ssh_observation(self):
         scenario = "g3/nft-before-pointer-cas"
         _, spec = contract(scenario)
@@ -142,6 +150,7 @@ class G3ScenarioTests(unittest.TestCase):
         def ssh(*args, **kwargs):
             command = args[-1]
             if "sudo bash post.sh" in command:
+                self.assertEqual(json.loads(kwargs["input"]), pre)
                 raise failure
             data = None
             if "sudo cat pre.json" in command:
@@ -166,8 +175,7 @@ class G3ScenarioTests(unittest.TestCase):
                              dict(zip(("pre", "boot", "post"), snapshots, strict=True)))
 
     def test_reconcile_mismatch_is_written_to_failed_post_receipt(self):
-        with patch.object(sys, "path", [str(VM / "g3"), str(VM.parents[1]), *sys.path]):
-            import scenario as vm_scenario
+        vm_scenario = self.scenario_module
 
         state = SimpleNamespace(api=vm_scenario.api, journal={"bootId": SECOND}, boot_id=SECOND,
                                 owner={"renewalMarginSeconds": 7, "tickSeconds": 5},
@@ -188,7 +196,7 @@ class G3ScenarioTests(unittest.TestCase):
               patch.object(vm_scenario, "post", side_effect=reconcile_after_reset),
               patch.object(vm_scenario, "snapshot", return_value=after),
               patch.object(vm_scenario, "head", return_value=current),
-              patch.object(vm_scenario.api, "private", return_value=b"ACTIVE"),
+              patch.object(vm_scenario, "supervisor_state", return_value="ACTIVE"),
               patch.object(vm_scenario.j, "cohort_empty"), redirect_stdout(output)):
             with self.assertRaisesRegex(ValueError, "^G3_RECONCILE_OBSERVATION$"):
                 vm_scenario.main()
@@ -199,6 +207,61 @@ class G3ScenarioTests(unittest.TestCase):
         comparison, = post["details"]["reconcileObservations"]
         self.assertEqual(comparison["expected"]["supervisor"], "WAITING")
         self.assertEqual(comparison["live"], dict(comparison["expected"], supervisor="ACTIVE"))
+
+    def test_quiescence_evidence_requires_the_closing_journal_and_nft_readback(self):
+        FAMILIES, stop_matches = self.scenario_module.FAMILIES, self.scenario_module.stop_matches
+        journal = {"bootId": FIRST, "state": "LEASE_READY", "leaseAuthorized": True, "startAuthorized": False}
+        nft = {family: {"handles": [1], "members": {"provider_0": ["198.51.100.10"]}} for family in FAMILIES}
+        pre = {"bootId": FIRST, "journal": journal, "digests": {"journal": "active"}, "nft": nft}
+        marker = {"bootId": FIRST, "from": "active", "closing": dict(journal, state="QUIESCING", leaseAuthorized=False),
+                  "after": "quiesced", "beforeNft": nft,
+                  "afterNft": {f: dict(nft[f], members={"provider_0": []}) for f in FAMILIES}}
+        self.assertTrue(stop_matches(marker, pre, "quiesced"))
+        for field, drift in (("closing", journal), ("afterNft", nft), ("after", "active")):
+            with self.subTest(field=field):
+                self.assertFalse(stop_matches(dict(marker, **{field: drift}), pre, "quiesced"))
+
+    def test_real_supervisor_publishes_waiting_from_boot_block(self):
+        supervisor = self.scenario_module.load_supervisor(VM.parents[1])
+        coordinator = SimpleNamespace(hold_lock=nullcontext, quiesce=Mock(), sets=lambda: [[]],
+                                      journal=lambda: {"state": "BLOCKED", "leaseAuthorized": False,
+                                                       "startAuthorized": False})
+
+        class ClosedScope(Exception):
+            pass
+
+        guards = SimpleNamespace(Permanent=ClosedScope, sequence=1, epochs=dict.fromkeys(supervisor.ROLES),
+                                 custody_guard=Mock(), scope_guard=Mock(side_effect=ClosedScope))
+        stop = Mock()
+        stop.is_set.side_effect = [False, True]
+        writer = Mock()
+        service = supervisor.Service({"statusPath": "status", "limits": {"heartbeatSeconds": 1}},
+                                     coordinator, guards, Mock(), SimpleNamespace(count=lambda _: 0),
+                                     stop=stop, writer=writer)
+        self.assertEqual(service.run(), 0)
+        self.assertEqual([call.args[1]["state"] for call in writer.call_args_list], ["WAITING", "STOPPED"])
+
+    def test_engine_gate_surfaces_revocation_before_post(self):
+        operate = self.scenario_module.operate
+
+        class Denied(RuntimeError):
+            pass
+
+        approved = {"configurationSha256": "cfg", "authorization": {"decision": "OPERATE"},
+                    "leaseKernel": {"generation": 3}, "lease": {"state": "QUIESCED"},
+                    "candidates": {r: {"cid": r} for r in operate.ROLES}}
+        args = SimpleNamespace(action="start", timeout_seconds=1)
+        calls = operate.requests(args, approved)
+        clients = {r: Mock() for r in operate.ROLES}
+        report = dict(operate.COUNTERS)
+        with (patch("scenario.runtime.submission_gate",
+                    return_value=nullcontext(Mock(side_effect=Denied("OPERATION_NOT_OPERATE")))),
+              patch("scenario.runtime.connect_request", side_effect=lambda _, cid, __: (clients[cid], cid))):
+            with self.assertRaisesRegex(operate.A.OperationDenied, "^OPERATION_NOT_OPERATE$"):
+                operate.submit_governed(args, approved, approved, (), calls, "dockerStartRequests", report)
+        self.assertEqual(report["dockerStartRequests"], 0)
+        for client in clients.values():
+            client.request.assert_not_called()
 
     def test_matrix_has_every_ready_case_only(self):
         workflow = VM.parents[1] / ".github/workflows/g3-vm-qualification.yml"
@@ -237,6 +300,9 @@ sys.path.insert(0, sys.argv[1])
 import observe
 observe.ROOT = Path(sys.argv[1])
 from migration_63l import BeforePointerCAS, InterruptedMigration
+from scenario import load_supervisor
+module = load_supervisor(observe.ROOT / "source")
+assert callable(module.Service.run)
 try:
     InterruptedMigration.cas_pointer(None, "g2", "g3")
 except BeforePointerCAS as cut:

@@ -2,7 +2,7 @@
 
 ## Sprint 03/63n · scenari g3 nel banco VM
 
-Il banco ospitato include stop governato nella fixture, reboot pulito da ACTIVE, reset da LEASE_READY, doppia invocazione, testa revocata, sostituzione identica nello stesso boot e caduta fra nft e CAS. In quest’ultimo caso il reset precede il CAS del 63l, il secondo boot usa g2 e la ripresa seleziona g3 con la stessa testa autenticata. L’harness locale passa. La prova VM resta pendente. [Guida del banco](OUF_G3_VM_QUALIFICATION.md#caduta-fra-nft-e-cas-del-puntatore)
+Lo stop governato e il reboot da ACTIVE verificano la chiusura prodotta dal supervisore R3 e l’archiviazione del runner g3. Il caso di revoca passa dal gate di invio all’Engine con journal riconciliato e attende `OPERATION_NOT_OPERATE` con zero POST. Nel taglio fra nft e CAS, la persistenza dei file della migrazione dipende dalle sincronizzazioni del writer 63l. L’harness locale passa. La qualifica VM di questa revisione è pendente. [Guida del banco](OUF_G3_VM_QUALIFICATION.md#scenari-del-kernel-g3) · [Report 63n-d](../report-63n-d.md)
 
 ## Sprint 03/63l · migrazione D-050 g2 → g3
 

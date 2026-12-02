@@ -8,7 +8,9 @@
   "leaseKernelTask63n": {
     "qualification": "Seven g3 VM cases on hosted runners with the sealed dispatcher, real systemd, Docker and nft, and independent SSH reads before and after the second-boot actions.",
     "guide": "docs/OUF_G3_VM_QUALIFICATION.md",
-    "migrationCase": "g3/nft-before-pointer-cas uses the 63l writer and a signed VM head to resume the same CAS after QMP reset",
+    "migrationCase": "g3/nft-before-pointer-cas resumes the same CAS and signed VM head after QMP reset with writer-owned durability",
+    "scenarioReview": "R3 stop and supervisor quiescence, g3 boot recovery, and OPERATION_NOT_OPERATE at the Engine submission gate",
+    "reviewReport": "report-63n-d.md",
     "nativeQualification": "PENDING_HOSTED_VM",
     "runtimeApply": false
   },

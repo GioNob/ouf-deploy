@@ -1,20 +1,27 @@
 """Disposable systemd/Docker adapter for the real g3 boot and runtime APIs."""
+from contextlib import contextmanager
 import json
+import os
 from pathlib import Path
 import re
 import shutil
+import signal
+import socket
 import subprocess
 import sys
 import time
+from types import SimpleNamespace
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from observe import (BOOT_OK, FAMILIES, GUARD, R3, ROLES, ROOT, STATUS, SUPERVISOR, TABLE, boot_id,
-                     cohort, command, load, snapshot, versions)
+from observe import (BOOT_OK, FAMILIES, G3_STATUS, GUARD, R3, ROLES, ROOT, STATUS, SUPERVISOR, TABLE, boot_id,
+                     cohort, command, load, nft_states, snapshot, supervisor_state, versions)
 
 sys.path.insert(0, str(ROOT / "source"))
 from tools.semantic_lease_kernel_migration import boot_dispatcher as api
 from tools.semantic_lease_kernel_migration import g3_contract as g, g3_journal as j, g3_reconcile
-from tools.semantic_provider_operation import lease_supervisor_g3
+from tools.semantic_provider_operation import authorization, lease_supervisor_g3
+from tools.semantic_provider_r3 import lease_transition_overlay, lease_transition_runtime, operate
 from tools.semantic_provider_r3 import lease_kernel_g3 as runtime
 
 POINTER = ROOT / "pointer"
@@ -67,7 +74,11 @@ def head():
 
 
 def publish_head(lease, decision, supersedes):
-    body = {"authorization": {"lease": lease}, "decision": decision, "supersedes": supersedes}
+    config = api.private(ROOT / "cids.json")
+    roles = {role: {"containerId": cid, "admissionConfigurationSha256": lease["ownerConfigurationSha256"]}
+             for role, cid in api.document(config).items()}
+    body = {"authorization": {"lease": lease, "runtimeConfigurationSha256": api.sha(config), "roles": roles},
+            "decision": decision, "supersedes": supersedes}
     digest = api.digest(body)
     put(ROOT / "issuer" / digest, body)
     if supersedes is None:
@@ -117,7 +128,7 @@ def fixture_kernel(table):
 
 
 def stage(cgroups):
-    for name in ("receipts", "seals", "issuer"):
+    for name in ("receipts", "seals", "issuer", G3_STATUS.parent.name):
         (ROOT / name).mkdir(mode=0o700)
     for name in ("adapter.lock", "southbound.lock", "common.lock"):
         api.write_once(ROOT / name, b"")
@@ -193,9 +204,9 @@ def install_units(*, migration=False):
     (dropin / "g3-vm.conf").write_text(f"[Unit]\nRequires={GUARD}\nAfter={GUARD}\n"
                                         f"[Service]\nExecStartPre={guard}\n")
     supervisor = f"/usr/bin/python3 -I -B {ROOT}/scenario.py"
-    lifecycle = (f"Type=simple\nExecStartPre={supervisor} supervisor-start\nExecStart=/usr/bin/sleep infinity\n"
-                 if migration else f"Type=oneshot\nRemainAfterExit=yes\nExecStart={supervisor} supervisor-start\n"
-                 f"ExecStop={supervisor} shutdown\n")
+    lifecycle = (f"Type=simple\nExecStartPre={supervisor} migration-supervisor-start\n"
+                 f"ExecStart=/usr/bin/sleep infinity\n" if migration else
+                 f"Type=notify\nTimeoutStartSec=30\nTimeoutStopSec=30\nExecStart={supervisor} supervise\n")
     (directory / SUPERVISOR).write_text(
         f"[Unit]\nDescription=G3 VM fixture supervisor\nRequires=docker.service\nAfter=docker.service\n"
         f"[Service]\n"
@@ -208,7 +219,7 @@ def install_units(*, migration=False):
     command("systemctl", "start", SUPERVISOR)
 
 
-def renew(coordinator):
+def renew(coordinator, *, opening=False):
     from tools.semantic_lease_recovery import materialize_southbound_lease_refresh_v2 as refresh
 
     def resolve(owner):
@@ -217,7 +228,7 @@ def renew(coordinator):
                  "observedMonotonic": now, "expiresMonotonic": now + 240, "historicalEvidenceOnly": False}
                 for flow in owner["kernel"]["providerFlows"]]
 
-    return lease_supervisor_g3.tick(coordinator, head, resolve, refresh.compile_refresh)
+    return lease_supervisor_g3.tick(coordinator, head, resolve, refresh.compile_refresh, opening=opening)
 
 
 def install_refresh_import():
@@ -235,31 +246,28 @@ def observe_reconcile(state, evidence):
     lease = current["authorization"]["lease"]
     live.update(head=current["sha256"], owner=lease["ownerConfigurationSha256"], generation=3,
                 decision=current["decision"], projection=lease["projection"], footprint=lease["footprint"],
-                bootId=boot_id(), supervisor=api.private(STATUS).decode("ascii"))
+                bootId=boot_id(), supervisor=supervisor_state())
     j.cohort_empty(state.owner, api)
     live.update(cohortStopped=True, epochsTerminal=True)
     return live
 
 
 def start(coordinator, owner):
-    # The VM opening adapter creates the first admission; subsequent renewals use 63k.
+    # Give the first opening its empty admission input. The tick owns both
+    # transitions and all subsequent publications, including on the next boot.
     runtime.observe(owner, load(JOURNAL), coordinator, head())
     with runtime.locked(coordinator, api) as state:
-        state.authenticate(head())
-        state.verify(state.local_reference(), state.read_pair())
-        previous = j.optional(api, state.admission_path)
-        admission = api.canonical(state.admission({"provider_0": {}}))
-        if previous is None:
-            api.write_once(state.admission_path, admission)
-        else:
-            api.cas(state.admission_path, previous, admission)
-        state.transition("LEASE_READY")
-    report = renew(coordinator)
+        if j.optional(api, state.admission_path) is None:
+            put(state.admission_path, state.admission({"provider_0": {}}))
+    report = renew(coordinator, opening=True)
     command("docker", "start", *(load(ROOT / "cids.json")[r] for r in ROLES))
     for role, row in cohort().items():
         scope = Path(f"/proc/{row['pid']}/cgroup").read_text().split("0::", 1)[1].strip()
         api.need(Path("/sys/fs/cgroup" + scope) == Path(owner["cohortCgroups"][role]), "VM_CGROUP_DRIFT")
-    api.cas(STATUS, b"WAITING", b"ACTIVE")
+    deadline = time.monotonic() + 10
+    while supervisor_state() != "ACTIVE":
+        api.need(time.monotonic() < deadline, "VM_SUPERVISOR_NOT_ACTIVE")
+        time.sleep(.1)
     return report["state"]
 
 
@@ -278,24 +286,134 @@ def admit():
     runtime.observe(owner, journal, coordinator, head())
 
 
-def stop(coordinator, receipt_name):
-    with runtime.locked(coordinator, api) as state:
-        api.need(state.journal["state"] == "LEASE_READY", "VM_G3_STOP_NOT_READY")
-        seal = state.local_reference()
-        pair = state.read_pair()
-        g.verify_tick(state.authenticate(head()), seal, pair,
-                      state.membership(api.document(state.confirmed_admission())), int(time.monotonic()))
-        state.transition("QUIESCING")
-        closed = api.private(JOURNAL)
-        command("docker", "stop", "--time", "2", *(load(ROOT / "cids.json")[r] for r in ROLES))
-        flush = "".join(f"flush set {f} {state.name} provider_0\n" for f in FAMILIES)
-        api.command(state.nft, ["-f", "-"], flush.encode("ascii"))
-        j.cohort_empty(state.owner, api)
-        state.verify(seal, state.read_pair())
-        j.transition_locked(api, JOURNAL, closed, state.head, state.owner_hash, "QUIESCED")
-        api.cas(STATUS, b"ACTIVE", b"WAITING")
-        put(ROOT / receipt_name, {"from": api.sha(state.raw), "closing": api.document(closed),
-                                  "after": api.sha(api.private(JOURNAL)), "bootId": boot_id()})
+def load_supervisor(source):
+    # Apply the same boot-quiescence edit as the composed R3 service.
+    path = source / "tools/semantic_provider_operation/lease_supervisor_v2.py"
+    sources = {path: path.read_bytes()}
+    edit, _ = lease_transition_overlay._editor(sources, path)
+    lease_transition_overlay.supervisor_boot_quiescence(edit)
+    with patch.dict(sys.modules, {"authorization": authorization}):
+        from tools.semantic_provider_operation import epochs
+        with patch.dict(sys.modules, {"epochs": epochs}):
+            module = SimpleNamespace(__name__="vm_supervisor", __file__=str(path))
+            exec(compile(sources[path], str(path), "exec"), vars(module))
+    return module
+
+
+def supervise():
+    module = load_supervisor(ROOT / "source")
+    config, owner = load_context()
+
+    class ClosedScope(Exception):
+        pass
+
+    class Guards:
+        Permanent = ClosedScope
+        sequence = 1
+        epochs = dict.fromkeys(ROLES)
+
+        def custody_guard(self):
+            pass
+
+        def scope_guard(self):
+            if not all(row["running"] for row in cohort().values()):
+                raise ClosedScope
+            return boot_id()
+
+    class Scope:
+        renewals = 0
+
+        def serve(self, stop, observe):
+            observe({"state": "ACTIVE", "reason": None})
+            while not stop.wait(.1) and not all(not row["running"] for row in cohort().values()):
+                pass
+
+    class ObservedCoordinator(lease_transition_runtime.Coordinator):
+        def quiesce(self):
+            raw = api.private(JOURNAL)
+            if api.document(raw)["state"] != "LEASE_READY":
+                return super().quiesce()
+            trace = {"bootId": boot_id(), "from": api.sha(raw)}
+            batch = lease_supervisor_g3.nft_batch_g3.guarded_batch
+
+            @contextmanager
+            def observed_batch():
+                with batch() as submit:
+                    def observe(table, transaction):
+                        trace["closing"] = load(JOURNAL)
+                        trace["beforeNft"] = nft_states(TABLE)[TABLE]
+                        submit(table, transaction)
+                    yield observe
+
+            with patch.object(lease_supervisor_g3.nft_batch_g3, "guarded_batch", observed_batch):
+                super().quiesce()
+            trace.update(after=api.sha(api.private(JOURNAL)), afterNft=nft_states(TABLE)[TABLE])
+            put(ROOT / ("shutdown.json" if service.stop.is_set() else "stop.json"), trace)
+
+    coordinator = ObservedCoordinator(config, SimpleNamespace(
+        configuration=owner["kernel"], backend=SimpleNamespace(active_deadline=None)),
+        lambda: api.lock(config["commonLockPath"]))
+    notify = os.environ["NOTIFY_SOCKET"]
+    if notify.startswith("@"):
+        notify = "\0" + notify[1:]
+
+    notified = False
+
+    def write_status(path, status):
+        nonlocal notified
+        module.atomic(path, status)
+        if not notified and status["state"] == "WAITING":
+            with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sender:
+                sender.sendto(b"READY=1", notify)
+            notified = True
+
+    service = module.Service({"statusPath": str(G3_STATUS), "limits": {"heartbeatSeconds": 1}},
+                             coordinator, Guards(), lambda _: Scope(), writer=write_status)
+    signal.signal(signal.SIGTERM, service.terminate)
+    return service.run()
+
+
+def operate_args(action):
+    docker = Path(shutil.which("docker")).resolve(strict=True)
+    return SimpleNamespace(action=action, role=None, timeout_seconds=45,
+                           docker_socket="unix:///var/run/docker.sock",
+                           docker=str(docker), docker_sha256=api.sha(docker.read_bytes()),
+                           output_directory=str(ROOT / "operate-stop"), install_root=str(ROOT),
+                           wrapper=None, wrapper_sha256=None, systemctl=None, systemctl_sha256=None,
+                           nft=None, nft_sha256=None)
+
+
+def operation_observation():
+    # Only the VM frame and epoch inventory are adapted. Lifecycle and Engine
+    # requests go through operate, and all lease fields come from the live files.
+    observed = snapshot()
+    return {"configurationSha256": observed["digests"]["generation"],
+            "authorization": {"sha256": observed["authority"], "sequence": 1, "decision": "OPERATE"},
+            "lease": {key: observed["journal"][key] for key in ("state", "leaseAuthorized")},
+            "supervisor": {"state": observed["supervisorState"], "unit": observed["supervisor"],
+                           "authorizationSequence": 1},
+            "tables": {},
+            "candidates": {role: {"cid": row["id"], "docker": {
+                "Status": row["status"], "Running": row["running"], "Pid": row["pid"],
+                "RestartPolicy": row["restart"]},
+                "epoch": {"state": "STARTED" if row["running"] else "DELETED", "live": row["running"]}}
+                for role, row in observed["cohort"].items()}}
+
+
+def governed_stop():
+    args = operate_args("stop")
+    plan = operate.proposal(args, operation_observation())
+    args.plan_sha256 = plan["planSha256"]
+    report = {"status": "HELD", **operate.COUNTERS}
+    with (patch.object(operate, "observe", side_effect=lambda *a, **k: operation_observation()),
+          patch.object(operate.I, "native_switch", return_value=api)):
+        try:
+            operate.apply(args, plan, report)
+        except Exception as exc:
+            report.update(operate.error_fields(exc))
+        if report.get("outputCreated"):
+            put(Path(args.output_directory) / "result.json", report)
+    return report
 
 
 def denied(fn):
@@ -334,9 +452,11 @@ def populated(snap):
 
 
 def stop_matches(marker, pre, result_sha):
-    return (marker["bootId"] == pre["bootId"] and marker["from"] == pre["digests"]["journal"]
-            and closed(marker["closing"], "QUIESCING", pre["bootId"])
-            and marker["after"] == result_sha)
+    return (marker.get("bootId") == pre["bootId"] and marker.get("from") == pre["digests"]["journal"]
+            and marker.get("closing") == {**pre["journal"], "state": "QUIESCING", "leaseAuthorized": False}
+            and marker.get("after") == result_sha
+            and marker.get("beforeNft") == pre["nft"] and empty({"nft": marker.get("afterNft", {})})
+            and all(marker["afterNft"][f]["handles"] == pre["nft"][f]["handles"] for f in FAMILIES))
 
 
 def pre(case):
@@ -351,8 +471,9 @@ def pre(case):
         details["start"] = start(coordinator, owner)
         details["activeObservation"] = snapshot()
     if case == "governed-stop":
-        stop(coordinator, "stop.json")
-        details["stop"] = load(ROOT / "stop.json")
+        details["operateStop"] = governed_stop()
+        stop_receipt = ROOT / "stop.json"
+        details["stop"] = load(stop_receipt) if stop_receipt.is_file() else {}
     after = snapshot()
     ready = case in ("lease-ready-reset", "active-reboot")
     case_ok = (running(after) and populated(after) and after["journal"]["state"] == "LEASE_READY"
@@ -363,6 +484,8 @@ def pre(case):
     if case == "governed-stop":
         active = details["activeObservation"]
         case_ok = (case_ok and running(active) and populated(active)
+                   and details["operateStop"]["status"] == operate.SUCCESS["stop"]
+                   and details["operateStop"]["dockerStopRequests"] == len(ROLES)
                    and stop_matches(details["stop"], active, after["digests"]["journal"])
                    and after["nft"] == baseline["nft"] and after["digests"]["seal"] == baseline["digests"]["seal"])
     return after, details, {
@@ -400,8 +523,6 @@ def accepted_denials(denials):
 
 
 def replacement(coordinator):
-    from unittest.mock import patch
-
     # Preserve the readback from the successful renewal for comparison.
     before = snapshot()
     with runtime.locked(coordinator, api) as state:
@@ -427,6 +548,52 @@ def replacement(coordinator):
     return ok, {"before": before, "policyFootprint": footprint, "denial": denial, "batchCalls": batch.call_count}
 
 
+def revoked_submission(coordinator, owner, original):
+    from tools.semantic_runtime_v52 import semantic_provider_docker_runtime_v52 as adapter
+
+    approved = operation_observation()
+    journal = load(JOURNAL)
+    args = operate_args("start")
+    operate.preconditions(args, approved)
+    approved["leaseKernel"] = runtime.observe(owner, journal, coordinator, original)
+    calls = operate.requests(args, approved)
+    reads = []
+    raw = api.private(ROOT / "cids.json")
+    cids = api.document(raw)
+    mandates = ROOT / "mandates.py"
+    api.write_once(mandates, (ROOT / "source/tools/semantic_authority_mandates/mandates.py").read_bytes())
+    cfg = {"operation": {"mandatesModule": {"path": str(mandates), "sha256": api.sha(api.private(mandates))},
+                         **dict.fromkeys(("anchorBinding", "mandateRoot", "authorizationRoot",
+                                          "installationRef", "entityRef", "issuerRef"))},
+           "opensslBinding": None, "candidates": {cid: {"role": role} for role, cid in cids.items()},
+           "admissionConfigurations": {cid: {"sha256": coordinator["ownerConfiguration"]["sha256"]}
+                                       for cid in cids.values()}}
+
+    def read_head(*_):
+        current = head()
+        reads.append(current["sha256"])
+        return current
+
+    def authenticate(_):
+        return adapter.authorization_head(cfg, raw, cids[ROLES[0]], SimpleNamespace(head=read_head))
+
+    context = (coordinator, approved["leaseKernel"], owner, journal, authenticate)
+    with runtime.submission_gate(*context) as verify:
+        verify()
+    before = snapshot()
+    with api.directory_lock(ROOT / "issuer"), api.lock(ROOT / "common.lock"):
+        successor = publish_head(original["authorization"]["lease"], "STOP", original["sha256"])
+    report = dict(operate.COUNTERS)
+    try:
+        errors = operate.submit_governed(args, approved, approved, context, calls, "dockerStartRequests", report)
+    except operate.A.OperationDenied as exc:
+        report.update(operate.error_fields(exc))
+    else:
+        report["requestErrors"] = errors
+    after = snapshot()
+    return {"before": before, "after": after, "headReads": reads, "successor": successor, "report": report}
+
+
 def post(case, receipt):
     checks = receipt["checks"]
     details = receipt["details"]
@@ -448,10 +615,12 @@ def post(case, receipt):
     with runtime.locked(coordinator, api) as state:
         state.guard(state.read_pair())
     if case == "active-reboot":
-        marker = load(ROOT / "shutdown.json")
+        shutdown = ROOT / "shutdown.json"
+        marker = load(shutdown) if shutdown.is_file() else {}
         details["shutdown"] = marker
         prior_ok = (stop_matches(marker, previous, archived)
-                    and closed(prior, "QUIESCED", previous["bootId"]))
+                    and closed(prior, "QUIESCED", previous["bootId"])
+                    and prior == {**marker["closing"], "state": "QUIESCED"})
     else:
         prior_ok = (archived == previous["digests"]["journal"] and prior == previous["journal"]
                     and boot["digests"]["shutdown"] is None)
@@ -459,6 +628,7 @@ def post(case, receipt):
         prior_ok and boot["bootId"] != previous["bootId"] and claim["mode"] == "rebuild"
         and claim["previousSha256"] == archived and guard["instance"]["bootId"] == boot["bootId"]
         and closed(boot["journal"], "BLOCKED", boot["bootId"]) and empty(boot)
+        and boot["supervisorState"] == "WAITING"
         and boot["digests"]["pointer"] == previous["digests"]["pointer"]
         and boot["digests"]["generation"] == previous["digests"]["generation"])
     api.need(boot["docker"]["ActiveState"] == "active", "VM_DOCKER_NOT_ACTIVE")
@@ -478,17 +648,18 @@ def post(case, receipt):
     if case == "revoked-head":
         planned = g3_reconcile.plan(POINTER, observe)
         original = head()
-        with api.directory_lock(ROOT / "issuer"), api.lock(ROOT / "common.lock"):
-            successor = publish_head(original["authorization"]["lease"], "STOP", original["sha256"])
-        error = denied(lambda: g3_reconcile.apply(POINTER, planned["planSha256"], observe))
+        reconciled = g3_reconcile.apply(POINTER, planned["planSha256"], observe)
+        submission = revoked_submission(coordinator, owner, original)
+        before, after = submission["before"], submission["after"]
         current = head()
-        after = snapshot()
-        case_ok = (successor != original["sha256"] and current["supersedes"] == original["sha256"]
-                   and current["decision"] == "STOP" and error == "G3_RECONCILE_OBSERVATION"
-                   and denied(lambda: runtime.observe(owner, load(JOURNAL), coordinator, current)) == g.BINDING
-                   and accepted_denials(direct_start_denials()) and stopped(after)
-                   and after["digests"] == boot["digests"] and after["nft"] == boot["nft"])
-        details.update(revokedHead=current, reconcileDenial=error)
+        case_ok = (current["sha256"] == submission["successor"] != original["sha256"]
+                   and current["supersedes"] == original["sha256"] and current["decision"] == "STOP"
+                   and submission["headReads"] == [original["sha256"], current["sha256"]]
+                   and submission["report"].get("reason") == "OPERATION_NOT_OPERATE"
+                   and submission["report"]["dockerStartRequests"] == 0
+                   and closed(before["journal"], "QUIESCED", boot["bootId"]) and empty(before)
+                   and stopped(before) and after == {**before, "authority": current["sha256"]})
+        details.update(reconciled=reconciled, revokedHead=current, submission=submission)
     else:
         replay_ok = True
         if case == "double-invocation":
@@ -525,13 +696,11 @@ def main():
         except ValueError as exc:
             sys.exit(str(exc))
         return
-    if phase == "supervisor-start":
+    if phase == "migration-supervisor-start":
         api.write_once(STATUS, b"WAITING")
         return
-    if phase == "shutdown":
-        if api.private(STATUS) == b"ACTIVE" and load(JOURNAL)["state"] == "LEASE_READY":
-            stop(load_context()[0], "shutdown.json")
-        return
+    if phase == "supervise":
+        sys.exit(supervise())
     case = sys.argv[2]
     if phase == "post":
         receipt = {"scenario": f"g3/{case}", "phase": phase, "details": {},

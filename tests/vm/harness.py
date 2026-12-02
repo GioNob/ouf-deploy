@@ -153,8 +153,13 @@ def scenario_run(scenario, work, results):
             return path
 
         def phase(name, expected_boot):
+            kwargs = {}
+            if name == "post" and scenario == "g3/nft-before-pointer-cas":
+                # The host already has the pre-reset observation. Its guest copy
+                # need not be made durable on the disk under test.
+                kwargs["input"] = (results / "pre.json").read_bytes()
             try:
-                run(*ssh, f"cd scenario && sudo bash {name}.sh {case}", timeout=140)
+                run(*ssh, f"cd scenario && sudo bash {name}.sh {case}", timeout=140, **kwargs)
             except subprocess.SubprocessError as exc:
                 try:
                     save_receipt(name)
