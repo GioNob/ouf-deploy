@@ -494,7 +494,7 @@ def pre(case):
                    and stop_matches(details["stop"], active, after["digests"]["journal"])
                    and after["nft"] == baseline["nft"] and after["digests"]["seal"] == baseline["digests"]["seal"])
     if case == "compose-site":
-        case_ok = case_ok and details["composeSite"]
+        case_ok = case_ok and details["composeSite"]["passed"]
     return after, details, {
         "A3-VM-G3-BASELINE": Path("/proc/1/comm").read_text().strip() == "systemd"
         and empty(baseline) and stopped(baseline)
@@ -692,7 +692,7 @@ def post(case, receipt):
             case_ok = case_ok and denied_replacement
             after = snapshot()
         if case == "compose-site":
-            case_ok = case_ok and pre_receipt["details"]["composeSite"] is True
+            case_ok = case_ok and pre_receipt["details"]["composeSite"]["passed"] is True
     receipt["observation"] = after
     checks["A3-VM-G3-CASE"] = case_ok
 

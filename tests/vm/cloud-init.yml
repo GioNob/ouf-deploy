@@ -16,3 +16,4 @@ packages:
   - busybox-static
   - openssl
   - util-linux
+  - strace

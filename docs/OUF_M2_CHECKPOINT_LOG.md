@@ -800,3 +800,7 @@ Il 63n-d (`cde9a384`) propaga `OPERATION_NOT_OPERATE` dal gate Engine. Il suo bl
 ## 2 dicembre 2026 · sprint-03/63q · composizione input g3
 
 Il composer verifica testa, claim, indice, selezione di boot, input volatile e foglie cgroup v2 prima di pubblicare i due JSON privati. Passano 8 test mirati del composer e 18 del banco locale. Il caso guest `g3/compose-site` e la prova sui binding VPS restano pendenti. [Comando e contratto](OUF_SEMANTIC_LEASE_KERNEL_MIGRATION.md#comporre-gli-input-privati-della-finestra)
+
+## 2 dicembre 2026 · sprint-03/63q-b · correzioni dalla review
+
+Il composer mantiene i lock non bloccanti CID, autorizzazioni e coordinatore fino alla pubblicazione. Esegue i binari verificati dai descrittori e pubblica nella directory già aperta. Verifica la closure g2, i comandi systemd caricati e la visibilità del cgroup host. Il caso `g3/compose-site` conta le richieste Engine e verifica scritture, contese e sostituzioni. Passano 100 test g3 e 18 del banco locale. La qualifica nel guest resta pendente. [Scenario VM](OUF_G3_VM_QUALIFICATION.md#scenari-del-kernel-g3)

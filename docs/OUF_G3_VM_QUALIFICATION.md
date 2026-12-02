@@ -43,11 +43,13 @@ Per D-082 registrare nella matrice ID, caso, fase, data UTC, commit, link al run
 ## Scenari del kernel g3
 
 `g3/compose-site` verifica il composer 63q prima del normale percorso di
-reboot g3. Usa una testa g2 firmata con una chiave effimera, un guard caricato
-da systemd e due CID Docker vivi su cgroup v2. Confronta le foglie con
-`/proc`, verifica le modalità dei due JSON e l'impronta mostrata
-all'operatore, poi duplica il claim e verifica il diniego senza output.
-I PID restano invariati durante la composizione. Si avvia con
+reboot g3. Usa una testa g2 firmata con una chiave effimera, una closure g2
+completa, i due ingressi systemd e due CID Docker vivi su cgroup v2. Confronta
+le foglie con `/proc`, verifica i due JSON e l'impronta mostrata all'operatore.
+Prova i dinieghi per claim duplicato, closure incompleta, contesa dei lock,+drift di `ExecStartPre` e gerarchia cgroup nascosta. Un proxy Unix conta le
+richieste al vero Engine e `strace` verifica i percorsi scritti dal composer,
+compresi i temporanei previsti dalla verifica delle firme. Le prove di
+sostituzione controllano il binario e la directory già aperti. Si avvia con
 `bash tests/vm/run-scenario.sh g3/compose-site`.
 I test portabili del composer sono in
 `tests/test_semantic_lease_kernel_g3_site_composer.py`.

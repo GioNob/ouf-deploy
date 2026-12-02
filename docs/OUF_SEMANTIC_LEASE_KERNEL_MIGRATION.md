@@ -330,8 +330,11 @@ Il composer usa il wrapper installato e la configurazione R3 vincolata
 dalla testa per individuare Python. Riconcilia Docker e systemctl tra
 claim e configurazione di autostart, da cui legge anche il binding del
 risultato volatile e la sua directory sorgente. Il puntatore coordinato
-lega la ricevuta g2 e l'owner firmato. Il genitore della generazione
-selezionata deve rientrare nel `ReadWritePaths` del guard caricato.
+lega l'owner firmato e la ricevuta g2 con la closure completa. Il composer
+verifica i comandi caricati di guard e `ExecStartPre` Docker, la visibilità
+della gerarchia cgroup host e il `ReadWritePaths` del guard. Le letture
+`docker inspect` usano il socket vincolato e un timeout. Il composer esegue
+i binari verificati dai rispettivi descrittori.
 `--help` elenca gli override dei percorsi installati e di `unshare`.
 
 Il manifest di consegna 63o e l'osservatore 63p entrano come binding di
@@ -341,8 +344,12 @@ file prima dell'apertura della finestra. Il blocco 02 conserva la verifica
 del contenuto della consegna e la rilettura live. A4 usa una finestra e input
 propri.
 
-Il composer pubblica due JSON canonici root:root `0600` senza sovrascrivere
-i nomi. `site.json` è pubblicato per ultimo e lega l'hash del profilo.
+Il composer prende in modo non bloccante i lock dei CID in ordine, il lock
+della directory delle autorizzazioni e il lock del coordinatore. Conferma
+testa e selezione sotto lock e li mantiene fino alla pubblicazione. Pubblica
+due JSON canonici root:root `0600` tramite il descrittore della directory
+verificata, senza sovrascrivere i nomi. `site.json` è pubblicato per ultimo
+e lega l'hash del profilo.
 Custodire il riepilogo su stdout e approvare l'impronta SHA-256 dei byte
 esatti di `site.json` dopo la review. Un'interruzione può lasciare il solo
 profilo completo. Conservare quella directory e ripetere in una nuova.

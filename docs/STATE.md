@@ -4,8 +4,10 @@
 
 Il composer raccoglie in lettura i binding installati g2/R3 prima dello
 stop e pubblica `site.json`, `g3-profile.json` e l'impronta da approvare.
-La qualifica del nuovo caso `g3/compose-site` nel guest e la prova sui
-binding effettivi restano pendenti. [Comando e contratto](OUF_SEMANTIC_LEASE_KERNEL_MIGRATION.md#comporre-gli-input-privati-della-finestra)
+La revisione 63q-b tiene i lock CID, autorizzazioni e coordinatore fino alla
+pubblicazione, verifica la closure g2 e controlla i due ingressi systemd.
+La qualifica del caso `g3/compose-site` nel guest e la prova sui binding
+effettivi restano pendenti. [Comando e contratto](OUF_SEMANTIC_LEASE_KERNEL_MIGRATION.md#comporre-gli-input-privati-della-finestra)
 
 ## Sprint 03/63n · scenari g3 nel banco VM
 

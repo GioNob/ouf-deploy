@@ -9,6 +9,7 @@
     "composer": "scripts/compose-semantic-lease-kernel-g3.py",
     "outputs": ["site.json", "g3-profile.json"],
     "vmCase": "g3/compose-site",
+    "reviewRevision": "63q-b",
     "nativeQualification": "PENDING_HOSTED_VM",
     "runtimeApply": false
   },

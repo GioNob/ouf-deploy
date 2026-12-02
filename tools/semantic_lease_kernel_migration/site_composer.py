@@ -1,13 +1,14 @@
 """Read installed g2 bindings and publish only the private g3 review inputs."""
 import argparse
+from contextlib import contextmanager, ExitStack
 import hashlib
 import os
 from pathlib import Path
 import re
+import secrets
 import stat
 import subprocess
 import sys
-import tempfile
 import time
 
 from tools.semantic_provider_operation import authorization as A
@@ -33,8 +34,9 @@ def identity(info):
             info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
-def file_hash(path, *, executable=False):
-    """Hash a root-owned regular file without following its final component."""
+@contextmanager
+def verified_file(path, *, executable=False, expected=None, limit=33_554_432):
+    """Keep the verified inode open for the entire read or invocation."""
     path = B.safe(path)
     B.ancestors(path)
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -43,11 +45,19 @@ def file_hash(path, *, executable=False):
         B.need(stat.S_ISREG(before.st_mode) and before.st_uid == before.st_gid == 0
                and before.st_nlink == 1 and not before.st_mode & 0o022
                and (not executable or before.st_mode & 0o111)
-               and 0 < before.st_size <= 33_554_432, "BOUND_FILE_CUSTODY_REQUIRED")
+               and 0 < before.st_size <= limit, "BOUND_FILE_CUSTODY_REQUIRED")
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        B.need(expected is None or digest == expected, "BOUND_FILE_HASH_CHANGED")
         B.need(identity(before) == identity(os.fstat(stream.fileno())) == identity(path.lstat()),
                "BOUND_FILE_CHANGED")
-    return digest
+        yield stream, digest
+        B.need(identity(before) == identity(os.fstat(stream.fileno())) == identity(path.lstat()),
+               "BOUND_FILE_CHANGED")
+
+
+def file_hash(path, *, executable=False):
+    with verified_file(path, executable=executable) as (_, digest):
+        return digest
 
 
 class Reads:
@@ -83,16 +93,39 @@ def directory(path):
     return path
 
 
-def head(reads, install_root, wrapper):
-    chain = install_root / "authorization"
+def head_candidate(reads, chain):
     sequence = A.inventory(chain)
     B.need(sequence > 0, "R3_HEAD_ABSENT")
     ref, raw = reads.private(chain / f"{sequence}.json")
     payload = A.validate(raw)
     B.need(payload["sequence"] == sequence and payload["decision"] == "OPERATE", "R3_OPERATE_HEAD_REQUIRED")
-    wrapper_ref = reads.file(wrapper, executable=True)
-    wrapper_raw = wrapper.read_bytes()
-    B.need(B.sha(wrapper_raw) == wrapper_ref["sha256"], "R3_WRAPPER_CHANGED")
+    return ref, payload
+
+
+def authenticate_head(mandates, op, openssl, chain):
+    with verified_file(openssl["path"], executable=True, expected=openssl["sha256"],
+                       limit=64_000_000) as (binary, _):
+        # The installed verifier retains its temp files, subprocess calls and budget.
+        # Its children can reach the pinned executable via the composer's fd table.
+        class PinnedAuthenticator(mandates.MandateAuthenticator):
+            def executable(self):
+                self.budget.check()
+                return f"/proc/{os.getpid()}/fd/{binary.fileno()}"
+
+        mandates.MandateAuthenticator = PinnedAuthenticator
+        return A.head(mandates, op["anchorBinding"], op["mandateRoot"], openssl, chain,
+                      op["installationRef"], op["entityRef"], op["issuerRef"], time.time)
+
+
+def head(reads, install_root, wrapper):
+    chain = install_root / "authorization"
+    ref, payload = head_candidate(reads, chain)
+    sequence = payload["sequence"]
+    with verified_file(wrapper, executable=True) as (stream, digest):
+        reads.record(wrapper, digest, "executable", None)
+        stream.seek(0)
+        wrapper_raw = stream.read()
+        B.need(B.sha(wrapper_raw) == digest, "R3_WRAPPER_CHANGED")
     code = R3.wrapper_code_root(install_root, wrapper_raw)
     B.need(code == (install_root if sequence == 1 else install_root / "versions" / str(sequence)),
            "R3_WRAPPER_HEAD_MISMATCH")
@@ -104,8 +137,7 @@ def head(reads, install_root, wrapper):
     module = op["mandatesModule"]
     _, mandates_raw = reads.private(module["path"], module["sha256"])
     mandates = R3.compiled(mandates_raw, module["path"], "g3_site_mandates", module["sha256"])
-    result = A.head(mandates, op["anchorBinding"], op["mandateRoot"], cfg["opensslBinding"],
-                    chain, op["installationRef"], op["entityRef"], op["issuerRef"], time.time)
+    result = authenticate_head(mandates, op, cfg["opensslBinding"], chain)
     B.need(result["sha256"] == ref["sha256"] and result["sequence"] == sequence, "R3_HEAD_CHANGED")
     return ref, payload, cfg
 
@@ -159,7 +191,7 @@ def boot(reads, path, payload):
     receipt = B.document(raw)
     generation = directory(receipt["directory"])
     B.need(receipt["schema"] == "ouf.semantic-lease-kernel-generation.v1" and receipt["generation"] == 2
-           and Path(receipt_ref["path"]).parent == generation, "G2_BOOT_RECEIPT_REQUIRED")
+           and B.safe(receipt_ref["path"]).parent == generation, "G2_BOOT_RECEIPT_REQUIRED")
     profile_ref, raw = reads.private(receipt["bootProfile"]["path"], receipt["bootProfile"]["sha256"])
     profile = B.document(raw)
     owner_ref, raw = reads.private(profile["coordinatedConfiguration"], profile["coordinatedConfigurationHash"])
@@ -168,31 +200,93 @@ def boot(reads, path, payload):
     B.need(owner["kernel"]["generation"] == A.lease_generation(lease) == 2
            and owner_ref["sha256"] == receipt["configurationHash"] == lease["ownerConfigurationSha256"]
            and owner["expectedStructureHash"] == lease["leaseStructureHash"], "G2_BOOT_HEAD_MISMATCH")
+    verify_boot_closure(reads, generation, receipt, profile_ref, profile, owner_ref, owner)
     return {"bootPointer": pointer_ref, "bootReceipt": receipt_ref, "bootProfile": profile_ref,
-            "bootOwner": owner_ref, "bootDispatcher": dispatcher}, directory(generation.parent)
+            "bootOwner": owner_ref, "bootDispatcher": dispatcher}, directory(generation.parent), B.safe(owner["commonLockFile"])
+
+
+def verify_boot_closure(reads, generation, receipt, profile_ref, profile, owner_ref, owner):
+    runner = "boot-runner-v2.py"
+    compiler = "tools/materialize_southbound_kernel_v2.py"
+    sources, closure = owner.get("sourceHashes"), receipt.get("closure")
+    B.need(isinstance(closure, dict) and isinstance(sources, dict) and receipt.get("runner") == runner
+           and profile["bootGuardFile"] == str(generation / runner)
+           and receipt.get("bootProfileHash") == profile_ref["sha256"]
+           and profile["sourceHashes"] == sources
+           and {"tools/materialize_southbound_kernel.py", compiler,
+                "tools/materialize_southbound_lease_refresh_v2.py"} <= sources.keys(), "G2_BOOT_CLOSURE_REQUIRED")
+    boot_ref = binding(profile["bootConfiguration"], profile["bootConfigurationHash"])
+    required = {"boot-profile.json": profile_ref, "coordinated-configuration.json": owner_ref,
+                "boot-configuration.json": boot_ref,
+                runner: binding(generation / runner, profile["bootGuardHash"])}
+    expected = {name: ref["sha256"] for name, ref in required.items()}
+    expected.update({"source/" + name: digest for name, digest in sources.items()})
+    B.need(closure == expected and all(ref["path"] == str(generation / name) for name, ref in required.items()),
+           "G2_BOOT_CLOSURE_REQUIRED")
+    for name, digest in sorted(closure.items()):
+        path = generation / name
+        B.need(not Path(name).is_absolute() and ".." not in Path(name).parts
+               and str(path.relative_to(generation)) == name, "CLOSURE_PATH_INVALID")
+        reads.private(path, digest)
+    for folder in ("source", "source/tools", "source/scripts"):
+        B.need(not os.path.lexists(generation / folder / "__init__.py"), "UNSEALED_INITIALIZER")
+    _, raw = reads.private(boot_ref["path"], boot_ref["sha256"])
+    cfg = B.document(raw)
+    B.need(cfg["kernel"] == owner["kernel"] and cfg["lockFile"] == owner["commonLockFile"]
+           and cfg["nftPath"] == owner["nftPath"] and cfg["compilerHash"] == sources[compiler]
+           and cfg["compilerFile"] == str(generation / "source" / compiler), "BOOT_OWNER_SCOPE_DRIFT")
 
 
 def execute(ref, args):
-    return subprocess.check_output([ref["path"], *args], stdin=subprocess.DEVNULL,
-                                   stderr=subprocess.DEVNULL, env=ENV, timeout=15).decode("ascii")
+    with verified_file(ref["path"], executable=True, expected=ref["sha256"]) as (binary, _):
+        fd = binary.fileno()
+        return subprocess.check_output([ref["path"], *args], executable=f"/proc/self/fd/{fd}", pass_fds=(fd,),
+                                       stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                       env=ENV, timeout=15).decode("ascii")
+
+
+def mount_targets(values):
+    for entry in values["InaccessiblePaths"].split():
+        yield B.safe(entry.removeprefix("-"))
+    for entry in values["TemporaryFileSystem"].split():
+        yield B.safe(entry.split(":", 1)[0].removeprefix("-"))
+    for key in ("BindPaths", "BindReadOnlyPaths"):
+        for entry in values[key].split():
+            source, *destination = entry.removeprefix("-").split(":")
+            yield B.safe(destination[0] if destination else source)
 
 
 def generation_scope(systemctl, parent, python, dispatcher, pointer):
-    props = ("LoadState", "NeedDaemonReload", "ExecStart", "ProtectSystem", "ReadWritePaths",
-             "ReadOnlyPaths", "InaccessiblePaths", "RootDirectory", "RootImage", "ProtectHome")
-    raw = execute(systemctl, ["show", GUARD, "--all", *("--property=" + p for p in props)])
-    rows = raw.splitlines()
-    values = dict(row.split("=", 1) for row in rows)
-    B.need(len(rows) == len(props) and set(values) == set(props) and values["LoadState"] == "loaded"
-           and values["NeedDaemonReload"] == "no" and not values["RootDirectory"]
-           and not values["RootImage"], "G2_BOOT_GUARD_NOT_SETTLED")
+    props = ("LoadState", "NeedDaemonReload", "ProtectSystem", "ReadWritePaths", "ReadOnlyPaths",
+             "InaccessiblePaths", "RootDirectory", "RootImage", "ProtectHome", "User", "Group",
+             "PrivateUsers", "ProtectControlGroups", "TemporaryFileSystem", "BindPaths", "BindReadOnlyPaths",
+             "MountImages", "ExtensionImages", "ExtensionDirectories")
     expected = f"{python['path']} -I -B {dispatcher['path']} --pointer {pointer} --self-sha256 {dispatcher['sha256']}"
-    Native.verify_commands({"guard": values}, {"guard": expected})
-    B.need(covered(parent, values["ReadWritePaths"])
-           and not any(covered(parent, values[key]) for key in ("ReadOnlyPaths", "InaccessiblePaths"))
-           and (values["ProtectHome"] == "no" or not covered(parent, "/home /root /run/user"))
-           and os.access(parent, os.W_OK), "G2_GENERATION_PARENT_NOT_WRITABLE")
-    return values
+    scope = {}
+    for key, unit, directive in (("guard", GUARD, "ExecStart"), ("docker", "docker.service", "ExecStartPre")):
+        names = (*props, directive)
+        rows = execute(systemctl, ["show", unit, "--all", *("--property=" + p for p in names)]).splitlines()
+        values = dict(row.split("=", 1) for row in rows)
+        B.need(len(rows) == len(names) and set(values) == set(names) and values["LoadState"] == "loaded"
+               and values["NeedDaemonReload"] == "no" and not values["RootDirectory"] and not values["RootImage"]
+               and values["User"] in ("", "root") and values["Group"] in ("", "root")
+               and values["PrivateUsers"] == "no", "G2_BOOT_GUARD_NOT_SETTLED")
+        Native.verify_commands({key: values}, {key: expected})
+        mandatory = re.findall(r"\{\s*path=(\S+)\s+;\s*argv\[\]=(.*?)\s*;\s*ignore_errors=no\s*;", values[directive])
+        B.need((python["path"], expected) in mandatory, "LOADED_BOOT_COMMAND_DRIFT")
+        hierarchy = B.safe(CGROUP)
+        targets = tuple(mount_targets(values))
+        B.need(values["ProtectControlGroups"] in ("no", "yes")
+               and not any(values[p] for p in ("MountImages", "ExtensionImages", "ExtensionDirectories"))
+               and not any(hierarchy.is_relative_to(path) or path.is_relative_to(hierarchy) for path in targets),
+               "G2_HOST_CGROUP_HIERARCHY_HIDDEN")
+        B.need((key == "docker" and values["ProtectSystem"] != "strict" or covered(parent, values["ReadWritePaths"]))
+               and not covered(parent, values["ReadOnlyPaths"])
+               and not any(parent.is_relative_to(path) for path in targets)
+               and (values["ProtectHome"] == "no" or not covered(parent, "/home /root /run/user"))
+               and os.access(parent, os.W_OK), "G2_GENERATION_PARENT_NOT_WRITABLE")
+        scope[key] = values
+    return scope
 
 
 def volatile(reads, config_path, install_root, claim, cids):
@@ -257,23 +351,53 @@ def policy(args, reads):
     return window, profile
 
 
-def compose(args, output):
+def cohort(payload):
+    cids = {role: row["containerId"] for role, row in payload["roles"].items()}
+    B.need(set(cids) == set(ROLES) and len(set(cids.values())) == len(ROLES)
+           and all(HEX.fullmatch(cid) for cid in cids.values()), "R3_COHORT_INVALID")
+    return cids
+
+
+@contextmanager
+def source_locks(install, cids, common):
+    with ExitStack() as stack:
+        try:
+            for cid in sorted(cids.values()):
+                # The runtime takes an exclusive flock on these same CID inodes.
+                stack.enter_context(B.lock(install / "registry" / cid / "operation.lock"))
+            stack.enter_context(B.directory_lock(install / "authorization"))
+            stack.enter_context(B.lock(common))
+        except BlockingIOError:
+            raise ValueError("COMPOSE_SOURCE_BUSY") from None
+        yield
+
+
+def compose(args, output, output_fd):
+    install = directory(args.install_root)
+    pointer = B.safe(args.boot_pointer)
     reads = Reads()
+    head_ref, payload = head_candidate(reads, install / "authorization")
+    boot_refs, _, common = boot(reads, pointer, payload)
+    cids = cohort(payload)
+    with source_locks(install, cids, common):
+        B.need(head_candidate(reads, install / "authorization")[0] == head_ref
+               and reads.private(pointer)[0] == boot_refs["bootPointer"], "COMPOSE_SOURCE_CHANGED")
+        site, profile = collect(args, output, reads, install, pointer, cids)
+        publish(output, output_fd, (("g3-profile.json", profile), ("site.json", B.canonical(site))))
+    return site, profile
+
+
+def collect(args, output, reads, install, pointer, cids):
     window, profile = policy(args, reads)
     manifest = reads.file(*args.delivery_manifest)
     delivery = directory(args.delivery)
     observer = reads.file(*args.reconcile_observer, executable=True)
-    install = directory(args.install_root)
-    pointer = B.safe(args.boot_pointer)
     wrapper = B.safe(args.wrapper)
     head_ref, payload, cfg = head(reads, install, wrapper)
     paths = claim_paths(args.claim_root)
     claim_ref, index, claim = select_claim(reads, paths, install, payload["sequence"], head_ref["sha256"])
     B.need(claim["configurationSha256"] == payload["runtimeConfigurationSha256"], "R3_CLAIM_CONFIGURATION_MISMATCH")
-    boot_refs, parent = boot(reads, pointer, payload)
-    cids = {role: row["containerId"] for role, row in payload["roles"].items()}
-    B.need(set(cids) == set(ROLES) and len(set(cids.values())) == len(ROLES)
-           and all(HEX.fullmatch(cid) for cid in cids.values()), "R3_COHORT_INVALID")
+    boot_refs, parent, _ = boot(reads, pointer, payload)
     restore = volatile(reads, args.autostart_config, install, claim, cids)
     tools = {name: reads.file(claim[name]["path"], claim[name]["sha256"], executable=True)
              for name in ("docker", "systemctl")}
@@ -300,19 +424,57 @@ def compose(args, output):
     return site, profile_raw
 
 
-def publish(path, raw):
-    # Install each complete file without replacing an earlier result.
-    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".compose-", delete=False) as stage:
-        temporary = Path(stage.name)
-        try:
-            os.fchmod(stage.fileno(), 0o600)
-            stage.write(raw)
-            stage.flush()
-            os.fsync(stage.fileno())
-            os.link(temporary, path, follow_symlinks=False)
-        finally:
-            temporary.unlink()
-    B.sync(path.parent)
+def confirm_output(path, fd):
+    B.ancestors(path)
+    info = os.fstat(fd)
+    B.need(stat.S_ISDIR(info.st_mode) and info.st_uid == info.st_gid == 0
+           and stat.S_IMODE(info.st_mode) == 0o700 and os.path.samestat(info, path.lstat()),
+           "COMPOSE_OUTPUT_DIRECTORY_CHANGED")
+
+
+@contextmanager
+def output_directory(path):
+    B.ancestors(path)
+    before = path.lstat()
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        B.need(os.path.samestat(before, os.fstat(fd)), "COMPOSE_OUTPUT_DIRECTORY_CHANGED")
+        confirm_output(path, fd)
+        B.need(not {"site.json", "g3-profile.json"}.intersection(os.listdir(fd)), "COMPOSE_OUTPUT_EXISTS")
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def publish(path, directory_fd, files):
+    published = []
+    try:
+        for name, raw in files:
+            confirm_output(path, directory_fd)
+            temporary = ".compose-" + secrets.token_hex(16)
+            fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory_fd)
+            try:
+                with os.fdopen(fd, "wb") as stage:
+                    os.fchmod(stage.fileno(), 0o600)
+                    stage.write(raw)
+                    stage.flush()
+                    os.fsync(stage.fileno())
+                    info = os.fstat(stage.fileno())
+                    os.link(temporary, name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd, follow_symlinks=False)
+                    published.append((name, info))
+            finally:
+                os.unlink(temporary, dir_fd=directory_fd)
+            os.fsync(directory_fd)
+        confirm_output(path, directory_fd)
+    except Exception:
+        for name, info in reversed(published):
+            try:
+                if os.path.samestat(info, os.stat(name, dir_fd=directory_fd, follow_symlinks=False)):
+                    os.unlink(name, dir_fd=directory_fd)
+            except FileNotFoundError:
+                pass
+        os.fsync(directory_fd)
+        raise
 
 
 def arguments(argv):
@@ -340,13 +502,9 @@ def main(argv=None):
     try:
         B.need(sys.platform == "linux" and os.geteuid() == os.getegid() == 0, "LINUX_ROOT_REQUIRED")
         output = B.safe(args.output_directory)
-        J.private_directory(B, output)
         site_path, profile_path = output / "site.json", output / "g3-profile.json"
-        B.need(not any(os.path.lexists(p) for p in (site_path, profile_path)), "COMPOSE_OUTPUT_EXISTS")
-        site, profile = compose(args, output)
-        raw = B.canonical(site)
-        publish(profile_path, profile)
-        publish(site_path, raw)
+        with output_directory(output) as fd:
+            site, profile = compose(args, output, fd)
     except Exception as error:
         # Report contract codes without leaking private paths or subprocess output.
         reason = str(error) if isinstance(error, (ValueError, A.OperationDenied)) and re.fullmatch(
@@ -366,5 +524,5 @@ def main(argv=None):
     observer = options["reconcileObserver"]
     print(f"  reconcileObserver {observer['path']} SHA-256 {observer['sha256']}")
     print(f"Profilo {profile_path} SHA-256 {site['g3Profile']['sha256']}")
-    print(f"Impronta da approvare SHA-256 di {site_path} {B.sha(raw)}")
+    print(f"Impronta da approvare SHA-256 di {site_path} {B.sha(B.canonical(site))}")
     return 0

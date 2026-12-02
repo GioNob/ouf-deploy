@@ -110,6 +110,98 @@ class SiteComposer(unittest.TestCase):
                         patch.object(S.B, "safe", PurePosixPath), self.assertRaisesRegex(ValueError, reason):
                     S.live_cgroups({}, "local", cids, proc=proc, hierarchy=hierarchy)
 
+    def test_boot_requires_complete_closure_and_rehashes_all_members(self):
+        root = PurePosixPath("/fixture/g2")
+        pointer, receipt_path, dispatcher = "/fixture/pointer", str(root / "receipt.json"), "/fixture/dispatcher"
+        owner_ref, profile_ref = ref(root / "coordinated-configuration.json"), ref(root / "boot-profile.json")
+        runner, compiler = "boot-runner-v2.py", "tools/materialize_southbound_kernel_v2.py"
+        sources = dict.fromkeys(("tools/materialize_southbound_kernel.py", compiler,
+                                 "tools/materialize_southbound_lease_refresh_v2.py"), DIGEST)
+        owner = {"kernel": {"generation": 2}, "commonLockFile": "/fixture/common.lock", "nftPath": "/bin/nft",
+                 "sourceHashes": sources, "expectedStructureHash": DIGEST}
+        profile = {"coordinatedConfiguration": owner_ref["path"], "coordinatedConfigurationHash": DIGEST,
+                   "bootGuardFile": str(root / runner), "bootGuardHash": DIGEST, "sourceHashes": sources,
+                   "bootConfiguration": str(root / "boot-configuration.json"), "bootConfigurationHash": DIGEST}
+        boot = {"kernel": owner["kernel"], "lockFile": owner["commonLockFile"], "nftPath": owner["nftPath"],
+                "compilerFile": str(root / "source" / compiler), "compilerHash": DIGEST}
+        selected = {"schema": "ouf.semantic-coordinated-boot-pointer.v1", "observerFile": dispatcher,
+                    "observerHash": DIGEST, "receiptFile": receipt_path, "receiptHash": DIGEST}
+        receipt = {"schema": "ouf.semantic-lease-kernel-generation.v1", "generation": 2, "directory": str(root),
+                   "runner": runner, "bootProfile": profile_ref, "bootProfileHash": DIGEST, "configurationHash": DIGEST}
+        payload = {"lease": {"ownerConfigurationSha256": DIGEST, "leaseStructureHash": DIGEST,
+                             "dnsProfileSha256": DIGEST}}
+        closure = dict.fromkeys((runner, "coordinated-configuration.json", "boot-configuration.json", "boot-profile.json",
+                                 *("source/" + name for name in sources)), DIGEST)
+
+        def private(path, digest=None):
+            data = {pointer: selected, receipt_path: receipt, profile_ref["path"]: profile,
+                    owner_ref["path"]: owner, profile["bootConfiguration"]: boot}
+            if str(path) == changed:
+                raise ValueError("SEALED_FILE_CHANGED")
+            if str(path) == dispatcher:
+                digest = S.B.sha(Path(S.B.__file__).read_bytes())
+            return ref(path, digest or DIGEST), S.B.canonical(data.get(str(path), {}))
+
+        changed = None
+        reads = Mock()
+        reads.private.side_effect = private
+        with patch.object(S.B, "safe", PurePosixPath), patch.object(S, "directory", PurePosixPath), \
+                patch.object(S.J, "require_open"), patch.object(S.os.path, "lexists", return_value=False):
+            with self.assertRaisesRegex(ValueError, "G2_BOOT_CLOSURE_REQUIRED"):
+                S.boot(reads, pointer, payload)
+            receipt["closure"] = {key: value for key, value in closure.items() if key != runner}
+            with self.assertRaisesRegex(ValueError, "G2_BOOT_CLOSURE_REQUIRED"):
+                S.boot(reads, pointer, payload)
+            receipt["closure"] = closure
+            S.boot(reads, pointer, payload)
+            changed = str(root / "source" / compiler)
+            with self.assertRaisesRegex(ValueError, "SEALED_FILE_CHANGED"):
+                S.boot(reads, pointer, payload)
+
+    def test_composition_keeps_ordered_locks_through_both_publications(self):
+        install, pointer, common, output = map(PurePosixPath, ("/install", "/pointer", "/lock", "/output"))
+        args = SimpleNamespace(install_root=install, boot_pointer=pointer)
+        cids = {"adapter": "b" * 64, "southbound": "a" * 64}
+        payload = {"roles": {role: {"containerId": cid} for role, cid in cids.items()}}
+        order = [install / "registry" / cid / "operation.lock" for cid in sorted(cids.values())]
+        order += [install / "authorization", common]
+        held = []
+        blocked = None
+
+        @contextlib.contextmanager
+        def lock(path):
+            if path == blocked:
+                raise BlockingIOError
+            held.append(path)
+            try:
+                yield
+            finally:
+                self.assertEqual(held.pop(), path)
+
+        def publish(path, fd, files):
+            self.assertEqual((path, fd), (output, 81))
+            self.assertEqual(held, order)
+            self.assertEqual(files, (("g3-profile.json", b"{}"), ("site.json", b"{}")))
+
+        pointer_ref = ref(pointer)
+        with patch.object(S, "directory", PurePosixPath), patch.object(S.B, "safe", PurePosixPath), \
+                patch.object(S, "head_candidate", return_value=(ref("/head"), payload)), \
+                patch.object(S, "boot", return_value=({"bootPointer": pointer_ref}, output, common)), \
+                patch.object(S.Reads, "private", return_value=(pointer_ref, b"{}")), \
+                patch.object(S.B, "lock", side_effect=lock), patch.object(S.B, "directory_lock", side_effect=lock), \
+                patch.object(S, "collect", return_value=({}, b"{}")) as collect, \
+                patch.object(S, "publish", side_effect=publish) as publication:
+            for blocked in order:
+                with self.subTest(blocked=blocked), self.assertRaisesRegex(ValueError, "COMPOSE_SOURCE_BUSY"):
+                    S.compose(args, output, 81)
+                self.assertEqual(held, [])
+            collect.assert_not_called()
+            publication.assert_not_called()
+            blocked = None
+            self.assertEqual(S.compose(args, output, 81), ({}, b"{}"))
+            publication.assert_called_once()
+            self.assertEqual(held, [])
+
     def test_generation_parent_requires_loaded_command_and_writable_scope(self):
         parent = PurePosixPath("/fixture/generations")
         python, dispatcher = ref("/fixture/python"), ref("/fixture/dispatcher")
@@ -118,24 +210,78 @@ class SiteComposer(unittest.TestCase):
         props = {"LoadState": "loaded", "NeedDaemonReload": "no", "ProtectSystem": "strict",
                  "ReadWritePaths": str(parent), "ReadOnlyPaths": "", "InaccessiblePaths": "",
                  "RootDirectory": "", "RootImage": "", "ProtectHome": "no",
-                 "ExecStart": "{ path=/fixture/python ; argv[]=" + argv + " ; ignore_errors=no ; }"}
-        with patch.object(S.os, "access", return_value=True), patch.object(
+                 "User": "", "Group": "", "PrivateUsers": "no", "ProtectControlGroups": "no",
+                 "TemporaryFileSystem": "", "BindPaths": "", "BindReadOnlyPaths": "", "MountImages": "",
+                 "ExtensionImages": "", "ExtensionDirectories": ""}
+        command = "{ path=/fixture/python ; argv[]=" + argv + " ; ignore_errors=no ; }"
+        guard = props | {"ExecStart": command}
+        docker = props | {"ProtectSystem": "no", "ReadWritePaths": "", "ExecStartPre": command}
+        with patch.object(S.B, "safe", PurePosixPath), patch.object(S, "CGROUP", PurePosixPath("/sys/fs/cgroup")), \
+                patch.object(S.os, "access", return_value=True), patch.object(
             S, "covered", side_effect=lambda path, entries: any(
                 path.is_relative_to(PurePosixPath(entry)) for entry in entries.split())
         ), patch.object(S, "execute") as execute:
-            for change, reason in (({}, None), ({"NeedDaemonReload": "yes"}, "G2_BOOT_GUARD_NOT_SETTLED"),
-                                   ({"ExecStart": "{ argv[]=other ; }"}, "LOADED_BOOT_COMMAND_DRIFT"),
-                                   ({"ReadWritePaths": ""}, "G2_GENERATION_PARENT_NOT_WRITABLE")):
-                data = props | change
-                execute.return_value = "\n".join(f"{key}={value}" for key, value in data.items())
-                with self.subTest(change=change):
+            for unit, change, reason in (
+                ("guard", {}, None),
+                ("guard", {"NeedDaemonReload": "yes"}, "G2_BOOT_GUARD_NOT_SETTLED"),
+                ("guard", {"ExecStart": "{ argv[]=other ; }"}, "LOADED_BOOT_COMMAND_DRIFT"),
+                ("guard", {"ReadWritePaths": ""}, "G2_GENERATION_PARENT_NOT_WRITABLE"),
+                ("docker", {"ExecStartPre": ""}, "LOADED_BOOT_COMMAND_DRIFT"),
+                ("docker", {"ExecStartPre": command.replace("ignore_errors=no", "ignore_errors=yes")},
+                 "LOADED_BOOT_COMMAND_DRIFT"),
+                ("docker", {"ProtectControlGroups": "yes"}, None),
+                ("docker", {"ProtectControlGroups": "private"}, "G2_HOST_CGROUP_HIERARCHY_HIDDEN"),
+                ("guard", {"InaccessiblePaths": "/sys/fs/cgroup/system.slice"}, "G2_HOST_CGROUP_HIERARCHY_HIDDEN"),
+                ("docker", {"TemporaryFileSystem": "/sys:ro"}, "G2_HOST_CGROUP_HIERARCHY_HIDDEN"),
+                ("docker", {"BindReadOnlyPaths": "/alternate:/sys/fs/cgroup:rbind"}, "G2_HOST_CGROUP_HIERARCHY_HIDDEN"),
+            ):
+                scope = {"guard": guard, "docker": docker}
+                scope[unit] = scope[unit] | change
+                execute.side_effect = ["\n".join(f"{key}={value}" for key, value in row.items()) for row in scope.values()]
+                with self.subTest(unit=unit, change=change):
                     if reason is None:
-                        self.assertEqual(S.generation_scope({}, parent, python, dispatcher, pointer), data)
+                        self.assertEqual(S.generation_scope({}, parent, python, dispatcher, pointer), scope)
                     else:
                         with self.assertRaisesRegex(ValueError, reason):
                             S.generation_scope({}, parent, python, dispatcher, pointer)
 
-    def test_cli_writes_profile_before_site_and_summarizes_the_exact_fingerprint(self):
+    def test_execute_uses_verified_descriptor_and_timeout(self):
+        stream = Mock()
+        stream.fileno.return_value = 81
+        binary = ref("/fixture/docker")
+        with patch.object(S, "verified_file", return_value=contextlib.nullcontext((stream, DIGEST))) as verify, \
+                patch.object(S.subprocess, "check_output", return_value=b"ok") as execute:
+            self.assertEqual(S.execute(binary, ["inspect"]), "ok")
+            verify.assert_called_once_with(binary["path"], executable=True, expected=DIGEST)
+            self.assertEqual(execute.call_args.args, ([binary["path"], "inspect"],))
+            self.assertEqual(execute.call_args.kwargs.get("executable"), "/proc/self/fd/81")
+            self.assertEqual(execute.call_args.kwargs.get("pass_fds"), (81,))
+            self.assertEqual(execute.call_args.kwargs["timeout"], 15)
+
+    def test_publication_links_and_cleans_up_only_through_the_pinned_directory(self):
+        output = Path("output")
+        stream = Mock()
+        stream.fileno.return_value = 93
+        stats = Mock()
+        with patch.object(S, "confirm_output", side_effect=[None, ValueError("COMPOSE_OUTPUT_DIRECTORY_CHANGED")]), \
+                patch.object(S.secrets, "token_hex", return_value="stage"), \
+                patch.object(S.os, "O_NOFOLLOW", 0, create=True), \
+                patch.object(S.os, "open", return_value=93) as opened, \
+                patch.object(S.os, "fdopen", return_value=contextlib.nullcontext(stream)), \
+                patch.object(S.os, "fchmod", create=True), patch.object(S.os, "fsync"), \
+                patch.object(S.os, "fstat", return_value=stats), \
+                patch.object(S.os, "stat", return_value=stats), patch.object(S.os.path, "samestat", return_value=True), \
+                patch.object(S.os, "link") as link, patch.object(S.os, "unlink") as unlink:
+            with self.assertRaisesRegex(ValueError, "COMPOSE_OUTPUT_DIRECTORY_CHANGED"):
+                S.publish(output, 81, (("g3-profile.json", b"{}"), ("site.json", b"{}")))
+            self.assertEqual(opened.call_args.args[0], ".compose-stage")
+            self.assertEqual(opened.call_args.kwargs, {"dir_fd": 81})
+            link.assert_called_once_with(".compose-stage", "g3-profile.json", src_dir_fd=81, dst_dir_fd=81,
+                                         follow_symlinks=False)
+            self.assertEqual([(call.args[0], call.kwargs) for call in unlink.call_args_list],
+                             [(".compose-stage", {"dir_fd": 81}), ("g3-profile.json", {"dir_fd": 81})])
+
+    def test_cli_summarizes_the_exact_fingerprint_after_composition(self):
         output = Path("test-output")
         profile = S.B.canonical({"cohortCgroups": {"adapter": "/adapter", "southbound": "/southbound"},
                                  "reconcileObserver": ref("/fixture/observer")})
@@ -149,18 +295,15 @@ class SiteComposer(unittest.TestCase):
         stdout, stderr = StringIO(), StringIO()
         with patch.object(S.sys, "platform", "linux"), patch.object(S.os, "geteuid", lambda: 0, create=True), \
                 patch.object(S.os, "getegid", lambda: 0, create=True), patch.object(S.B, "safe", return_value=output), \
-                patch.object(S.J, "private_directory"), patch.object(S, "arguments", return_value=args), \
-                patch.object(os.path, "lexists", return_value=False), patch.object(S, "publish") as publish, \
+                patch.object(S, "output_directory", return_value=contextlib.nullcontext(81)), \
+                patch.object(S, "arguments", return_value=args), \
                 patch.object(S, "compose", return_value=(site, profile)) as compose, \
                 contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
             self.assertEqual(S.main(), 0)
-            self.assertEqual([call.args for call in publish.call_args_list],
-                             [(output / "g3-profile.json", profile), (output / "site.json", S.B.canonical(site))])
+            compose.assert_called_once_with(args, output, 81)
             self.assertIn(S.B.sha(S.B.canonical(site)), stdout.getvalue())
-            publish.reset_mock()
             compose.side_effect = ValueError("R3_HEAD_CLAIM_NOT_UNIQUE")
             self.assertEqual(S.main(), 1)
-            publish.assert_not_called()
             self.assertEqual(stderr.getvalue(), "HELD R3_HEAD_CLAIM_NOT_UNIQUE\n")
 
 
