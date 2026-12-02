@@ -52,6 +52,11 @@ con esito incerto e firma preparata assente richiede riconciliazione. Per
 start e stop il driver verifica anche l'esito positivo del processo e il
 digest del suo stdout.
 
+`apply stop` ha un limite di 80 secondi, ridotto se la finestra chiude prima.
+Il piano di `operate` lega un timeout di 40 secondi per la richiesta Docker e
+per la successiva attesa del readback. Alla scadenza, leggere `status` e le
+evidenze conservate prima di procedere.
+
 Dopo un reboot fra CAS avanti e upgrade, `status` mostra
 `HELD / FORWARD_POST_CAS_REBOOT`. `return plan` e `return apply` verificano
 sotto i lock D-050 la testa N+1, selezione e ricevuta g3, wrapper N,

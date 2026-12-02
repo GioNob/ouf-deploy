@@ -10,8 +10,11 @@ import sys
 from tools.semantic_lease_kernel_migration import boot_dispatcher as B, g3_journal as J
 
 from .controllers import Commands
-from .driver import Driver, Window, reason, require
+from .driver import DEADLINE_RECONCILE, Driver, Window, reason, require
 from .host import Host
+
+
+STOP_APPLY_SECONDS = 80
 
 
 class Deadline(BaseException):
@@ -75,7 +78,8 @@ def main(argv=None):
         path = B.safe(args.window)
         raw = B.private(path)
         seal = B.sha(raw)
-        window = Window(B.document(raw))
+        budget = STOP_APPLY_SECONDS if args.command == "apply" and args.step == "stop" else None
+        window = Window(B.document(raw), budget_seconds=budget)
         window.verify_seal = lambda: B.private(path, seal)
         parent = B.safe(window.value.get("stateParent", str(path.parent)))
         with custody(parent) as fd:
@@ -101,7 +105,7 @@ def main(argv=None):
                     else:
                         result = driver.apply(args.step, args.plan_sha256)
     except (Deadline, subprocess.TimeoutExpired):
-        result = {"status": "HELD", "missing": "WINDOW_DEADLINE_RECONCILE_CUSTODY"}
+        result = {"status": "HELD", "missing": DEADLINE_RECONCILE}
     except (OSError, ValueError, KeyError, TypeError, RuntimeError) as error:
         result = {"status": "HELD", "missing": reason(error)}
     print(B.canonical(result).decode("ascii"), flush=True)

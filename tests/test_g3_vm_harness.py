@@ -445,6 +445,39 @@ class G3ScenarioTests(unittest.TestCase):
                 self.assertEqual(cgroups, {role: f"/sys/fs/cgroup/system.slice/docker-{cid}.scope"
                                            for role, cid in cids.items()})
 
+    def test_native_stop_epochs_are_published_after_both_docker_exits(self):
+        import native_window as vm
+
+        cids = {"adapter": "a" * 64, "southbound": "b" * 64}
+        running = {role: {"id": cid, "status": "running", "pid": 10} for role, cid in cids.items()}
+        exited = {role: {"id": cid, "status": "exited", "pid": 0} for role, cid in cids.items()}
+        samples = Mock(side_effect=[running, {**running, "adapter": exited["adapter"]}, exited])
+        with tempfile.TemporaryDirectory() as temp:
+            registry = Path(temp)
+            for cid in cids.values():
+                path = registry / cid / "epochs/1/adapter.json"
+                path.parent.mkdir(parents=True)
+                raw = vm.api.canonical({"state": "STARTED", "epoch": 1, "containerId": cid})
+                path.write_bytes(raw)
+                (registry / cid / "current").write_bytes(vm.api.canonical({"epoch": 1, "journalSha256": vm.api.sha(raw)}))
+
+            def cas(path, before, after):
+                self.assertEqual(samples.call_count, 3)
+                self.assertEqual(path.read_bytes(), before)
+                path.write_bytes(after)
+
+            with (patch.object(vm, "REGISTRY", registry), patch.object(vm, "cohort", samples),
+                  patch.object(vm.time, "sleep"), patch.object(vm.api, "private", Path.read_bytes),
+                  patch.object(vm.api, "cas", side_effect=cas),
+                  patch.object(vm.install_common, "operation_locks", return_value=nullcontext()) as locks):
+                vm.publish_stop_epochs()
+            locks.assert_called_once_with(vm.INSTALL, list(cids.values()))
+            for cid in cids.values():
+                raw = (registry / cid / "epochs/1/adapter.json").read_bytes()
+                self.assertEqual(json.loads(raw), {"state": "DELETED", "epoch": 1, "containerId": cid})
+                self.assertEqual(json.loads((registry / cid / "current").read_bytes()),
+                                 {"epoch": 1, "journalSha256": vm.api.sha(raw)})
+
     def test_manifest_includes_real_sources_and_phase_scripts(self):
         suite, spec = contract("g3/nft-before-pointer-cas")
         self.assertEqual(spec["cases"]["nft-before-pointer-cas"], "reset")

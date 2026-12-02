@@ -13,6 +13,7 @@ FORWARD = ("preflight", "delivery", "site", "site-approval", "nft-review", "stop
            "issue", "cas", "upgrade", "finalize", "start", "smoke")
 ORIGINAL = ("restore", "start", "smoke")
 REVERSE = ("stop", "stage", "issue", "cas", "upgrade", "finalize", "start", "smoke")
+DEADLINE_RECONCILE = "WINDOW_DEADLINE_RECONCILE_CUSTODY"
 
 
 class Held(ValueError):
@@ -71,7 +72,7 @@ def return_kind(state, live):
 
 
 class Window:
-    def __init__(self, value, clock=time.time, monotonic=time.monotonic):
+    def __init__(self, value, clock=time.time, monotonic=time.monotonic, *, budget_seconds=None):
         self.value = value
         self.clock = clock
         self.monotonic = monotonic
@@ -79,14 +80,20 @@ class Window:
         self.closes = value["closesAt"]
         require(type(self.opens) is int and type(self.closes) is int and 0 <= self.opens < self.closes,
                 "WINDOW_TIMES")
-        self.deadline = monotonic() + (self.closes - clock())
+        started = monotonic()
+        self.deadline = started + (self.closes - clock())
+        self.apply_deadline = None if budget_seconds is None else started + budget_seconds
         self.verify_seal = lambda: None
 
     def remaining(self, *, before_open=False):
         self.verify_seal()
         now = self.clock()
-        left = min(self.closes - now, self.deadline - self.monotonic())
+        monotonic_now = self.monotonic()
+        left = min(self.closes - now, self.deadline - monotonic_now)
         require(left > 0 and (before_open or self.opens <= now), "WINDOW_CLOSED")
+        if self.apply_deadline is not None:
+            left = min(left, self.apply_deadline - monotonic_now)
+            require(left > 0, DEADLINE_RECONCILE)
         return left
 
 

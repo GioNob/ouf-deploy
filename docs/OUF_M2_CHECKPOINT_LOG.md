@@ -909,3 +909,17 @@ I job della PR 251 su `dd3f03ad` si fermano al plan di stop con
 `ouf-semantic-admitted-v2` e verifica il binding Docker delle ricevute e
 del piano contro la preparazione e la baseline del guest. La nuova
 esecuzione VM resta pendente. [Fixture e controllo](../tests/vm/g3/native_window.py)
+
+## 2 dicembre 2026 · sprint-03/63s-g · timeout dello stop e sigillo candidato
+
+I tre scenari nativi della PR 251 passano il plan su `7c67d02f` e scadono
+dopo 90 secondi in apply. La fixture scriveva le epoche terminali sotto
+`/etc` dal supervisore con `ProtectSystem=full`, impedendo anche la
+successiva quiescenza. Il processo di fixture del runtime pubblica le
+epoche dopo aver osservato i due CID usciti. Il supervisore pubblica la
+quiescenza e `operate` verifica entrambi gli esiti. `apply stop` ha un
+limite di 80 secondi e conserva le evidenze per la riconciliazione.
+Il sigillo candidato include la CLI del ritorno R2 e il binding del binario
+Python risolto. Il diniego `BROKER_LIVE_CREATED_STATE_DRIFT` è quello
+atteso per la prima epoca nel test di coorte. La prova VM resta pendente.
+[Fixture](../tests/vm/g3/native_window.py) · [Sigilli](../tests/fixtures/r3-g3-candidate-source-sha256.json)

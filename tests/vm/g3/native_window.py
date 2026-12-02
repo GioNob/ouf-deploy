@@ -251,9 +251,44 @@ def populate(owner, docker):
         status("ACTIVE", dict.fromkeys(rows, 1))
 
 
+def publish_stop_epochs():
+    # Guest runc supplies the Docker exit. The fixture emulates the runtime's
+    # registry writes outside the supervisor's read-only /etc mount.
+    while True:
+        rows = cohort()
+        if all(row["status"] == "exited" and row["pid"] == 0 for row in rows.values()):
+            with install_common.operation_locks(INSTALL, [row["id"] for row in rows.values()]):
+                for row in rows.values():
+                    slot = REGISTRY / row["id"]
+                    path = slot / "epochs/1/adapter.json"
+                    raw = api.private(path)
+                    current = slot / "current"
+                    pointer = api.private(current)
+                    epoch = api.document(raw)
+                    api.need(epoch["state"] == "STARTED" and
+                             api.document(pointer) == {"epoch": 1, "journalSha256": api.sha(raw)},
+                             "VM_STOP_EPOCH_DRIFT")
+                    terminal = api.canonical({**epoch, "state": "DELETED"})
+                    api.cas(path, raw, terminal)
+                    api.cas(current, pointer, api.canonical({"epoch": 1, "journalSha256": api.sha(terminal)}))
+            return
+        time.sleep(.15)
+
+
+def apply_stop(digest):
+    with subprocess.Popen([sys.executable, "-I", "-B", __file__, "stop-epochs"],
+                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL) as publisher:
+        try:
+            result = driver("apply", "stop", "--plan-sha256", digest)
+            api.need(publisher.wait(timeout=5) == 0, "VM_STOP_EPOCH_PUBLICATION")
+            return result
+        finally:
+            if publisher.poll() is None:
+                publisher.kill()
+
+
 def supervise():
-    # The disposable runtime fixture supplies epoch and quiescence readback.
-    # The Docker stop requests come from the sealed operate controller.
+    # The supervisor fixture only publishes quiescence, as in the real unit.
     _, _, owner = observations.selected(POINTER)
     kernel = owner["kernel"]
     table = kernel["tableName"]
@@ -264,15 +299,6 @@ def supervise():
         if load(journal)["state"] == "LEASE_READY":
             rows = cohort()
             if all(row["status"] == "exited" and row["pid"] == 0 for row in rows.values()):
-                for row in rows.values():
-                    slot = REGISTRY / row["id"]
-                    path = slot / "epochs/1/adapter.json"
-                    raw = api.private(path)
-                    terminal = api.canonical({**api.document(raw), "state": "DELETED"})
-                    api.cas(path, raw, terminal)
-                    current = slot / "current"
-                    api.cas(current, api.private(current),
-                            api.canonical({"epoch": 1, "journalSha256": api.sha(terminal)}))
                 with api.lock(owner["commonLockFile"]):
                     rules = "".join(f"flush set {family} {table} provider_{i}\n"
                                     for family in ("inet", "bridge") for i in range(len(kernel["providerFlows"])))
@@ -657,9 +683,10 @@ def pre(record):
         if step == "stop":
             details["dockerBinding"] = check_stop_binding(results["site"], plan["plan"]["controller"]["proposal"],
                                                           docker, baseline["cohort"])
-        results[step] = driver("apply", step, "--plan-sha256", plan["planSha256"])["result"]
-        if step == "stop":
+            results[step] = apply_stop(plan["planSha256"])["result"]
             stop_denial_check()
+        else:
+            results[step] = driver("apply", step, "--plan-sha256", plan["planSha256"])["result"]
     delivered = load(Path(results["delivery"]["delivery"]["path"]))
     manifest = details["sourceDelivery"]
     api.need(delivered["deliveryManifest"]["sha256"] == manifest["manifestSha256"], "VM_ARTIFACT_MISMATCH")
@@ -749,6 +776,8 @@ if __name__ == "__main__":
     phase = sys.argv[1]
     if phase == "supervise":
         supervise()
+    elif phase == "stop-epochs":
+        publish_stop_epochs()
     elif phase == "observe":
         print(json.dumps(snapshot()))
     else:

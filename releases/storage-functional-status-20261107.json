@@ -32,6 +32,14 @@
       "guestRuntime": "ouf-semantic-admitted-v2",
       "verification": "The stop plan must match the compose and observer Docker CLI path, hash and socket, and the baseline CIDs, PIDs and runtime"
     },
+    "nativeStopTask63sG": {
+      "status": "FIXED_LOCALLY_VM_PENDING",
+      "failedCiRevision": "7c67d02f",
+      "ciApplyTimeoutSeconds": 90,
+      "applyStopBudgetSeconds": 80,
+      "operateStopTimeoutSeconds": 40,
+      "fixtureCorrection": "The runtime fixture publishes terminal epochs after Docker exit. The supervisor retains ProtectSystem=full and publishes quiescence in its writable paths."
+    },
     "nativePathsPending": ["guest receipts for both N+2 returns", "forward through smoke"],
     "runtimeApply": false
   },

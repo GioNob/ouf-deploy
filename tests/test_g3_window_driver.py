@@ -13,7 +13,7 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from tools.semantic_g3_window import driver as D
+from tools.semantic_g3_window import cli, driver as D
 from tools.semantic_g3_window.controllers import (RUN_DELIVERY, delivery_file, exit_record, plan_body, responses)
 from tools.semantic_g3_window.host import Host, ISSUED, OPERATED, T
 from tools.semantic_lease_kernel_migration.native_g3 import NativeG3
@@ -314,6 +314,27 @@ class Custody(unittest.TestCase):
         with self.assertRaisesRegex(D.Held, "WINDOW_CLOSED"):
             driver.apply("smoke", digest)
         self.assertNotIn("smoke", self.driver().state["done"])
+        self.assertEqual(list(self.root.glob("attempt-*/receipt.json")), [])
+
+    def test_stop_budget_limits_effect_and_receipt_even_while_window_is_open(self):
+        monotonic = FakeClock()
+        budget = cli.STOP_APPLY_SECONDS
+        self.window = D.Window({"opensAt": 99, "closesAt": 200}, self.clock, monotonic,
+                               budget_seconds=budget)
+        driver = self.driver()
+        driver.state["done"] = {step: {} for step in D.FORWARD[:D.FORWARD.index("stop")]}
+        driver.save()
+        digest = driver.plan("stop")["planSha256"]
+        self.assertEqual(self.window.remaining(), budget)
+        self.clock.now = 180
+        self.assertEqual(self.window.remaining(), 20)
+        self.clock.now = 100
+        self.backend.on_effect = lambda _: setattr(monotonic, "now", 100 + budget)
+        with self.assertRaisesRegex(D.Held, D.DEADLINE_RECONCILE):
+            driver.apply("stop", digest)
+        self.assertEqual(self.backend.calls, ["stop"])
+        self.assertTrue(self.driver().approved())
+        self.assertNotIn("stop", self.driver().state["done"])
         self.assertEqual(list(self.root.glob("attempt-*/receipt.json")), [])
 
     def test_operate_result_requires_success_and_rejects_denial(self):

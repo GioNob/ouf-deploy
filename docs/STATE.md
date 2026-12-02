@@ -20,6 +20,11 @@ La fixture registra il runtime del guest con il nome richiesto da R3.
 Prima dell'apply di stop, il banco confronta binario, hash e socket del piano
 con le ricevute compose/osservatore e i CID, PID e runtime con la baseline.
 La qualifica a due boot della correzione resta pendente.
+Su `7c67d02f` il plan di stop passa. La fixture cercava di chiudere le epoche
+da un'unità con `/etc` in sola lettura. Il 63s-g sposta quelle scritture nel
+processo di fixture del runtime e lascia al supervisore la quiescenza. Il
+driver limita `apply stop` a 80 secondi o alla chiusura della finestra, se
+precedente. Verifiche offline eseguite, ricevute guest ancora pendenti.
 [Guida operatore](OUF_G3_WINDOW_DRIVER.md) · [Banco VM](OUF_G3_VM_QUALIFICATION.md#driver-dalla-consegna-sigillata-fino-allo-staging-d-050)
 
 ## Sprint 03/88-c · provenienza del trasporto dopo il merge

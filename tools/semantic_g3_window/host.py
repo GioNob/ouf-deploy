@@ -270,6 +270,9 @@ class Host:
     def operate_args(self, state, step, live, work):
         _, site, common, network = self.bindings(state)
         args = [*common, *network, *options(action=step, wrapper_sha256=live["wrapper"], output_directory=work)]
+        if step == "stop":
+            # Cover Docker's 30-second stop grace period and give poll its own deadline.
+            args += options(timeout_seconds=40)
         if step == "start":
             args += [*binding_args(volatile_rootfs_result=site["volatileResult"]),
                      *options(volatile_source=site["volatileSource"])]
