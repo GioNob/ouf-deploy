@@ -138,7 +138,8 @@ class Bootstrap(unittest.TestCase):
         probe = ("import sys;sys.path.insert(0,sys.argv[1]);"
                  "from successor_image import admit;from module_release.mcp_artifact import verify;"
                  "from pipeline import Cutover;from module_operation import ModuleRelease;"
-                 "from module_release.operation import migrate;from gateway_operation import GatewayRelease")
+                 "from module_release.operation import migrate;from gateway_operation import GatewayRelease;"
+                 "from vertical_mock_admin import VerticalMockAdmin")
         subprocess.run([sys.executable, "-I", "-B", "-c", probe, str(lib)], check=True)
 
     def test_optional_sections_are_independent(self):

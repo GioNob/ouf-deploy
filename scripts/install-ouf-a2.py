@@ -20,7 +20,7 @@ RULE = Path("/etc/sudoers.d/ouf-a2")
 REPO = Path(__file__).resolve().parents[1]
 LIB = ("mandate", "store", "queue_inventory", "runbooks", "semantic", "ingress", "pipeline", "module_operation", "successor_image")
 LIB += ("gateway_policy", "gateway_bundle", "gateway_admin", "gateway_operation", "semantic_database", "module_receipt")
-LIB += ("semantic_dns_policy",)
+LIB += ("semantic_dns_policy", "vertical_mock_admin")
 MODELS = ("transition_journal", "gated_creation_plan", "gated_process_observation")
 
 

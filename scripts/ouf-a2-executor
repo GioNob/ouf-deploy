@@ -21,12 +21,15 @@ from store import read, trusted
 from pipeline import Cutover
 from module_operation import ModuleInstall, ModuleRelease
 from gateway_operation import GatewayRelease
+from vertical_mock_admin import VerticalMockAdmin
 
 
 def dispatch(req, cfg, state, get, source_get=None, *, token=None):
     review = authorize(req, cfg, get, state)
     if req.get("operation") == "module-install":
         return ModuleInstall(cfg, state, req).execute(review)
+    if req.get("operation") == "vertical-mock-admin":
+        return VerticalMockAdmin(cfg, req).execute(review)
     if req.get("operation") == "semantic-database-migration":
         return Cutover(cfg, state, req).database_operation(review)
     if req.get("operation") == "module-release":

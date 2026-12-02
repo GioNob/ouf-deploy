@@ -83,6 +83,9 @@ def validate(req, policy):
     elif req.get("operation") == "module-install":
         from module_release.install_contract import valid_request
         need(valid_request(req, policy, common), "MODULE_INSTALL_REQUEST_SCOPE")
+    elif req.get("operation") == "vertical-mock-admin":
+        from vertical_mock_admin import validate_request
+        validate_request(req, common)
     elif req.get("operation") == "semantic-database-migration":
         need(set(req) == common | {"operation"} and req["phase"] in ("plan", "apply")
              and "semanticDatabase" in policy, "SEMANTIC_DATABASE_REQUEST_SCOPE")
@@ -141,8 +144,11 @@ def authorize(req, policy, get, state):
     run = get(path)
     workflow = (module_workflow(req["module"]) if req.get("operation") == "module-release" else WORKFLOW)
     installing = req.get("operation") == "module-install"
+    mock_admin = req.get("operation") == "vertical-mock-admin"
     if installing:
         workflow = ".github/workflows/module-install.yml"
+    if mock_admin:
+        workflow = ".github/workflows/vertical-mock-admin.yml"
     if req.get("operation") == "gateway-release":
         workflow = ".github/workflows/gateway-release.yml"
     if req.get("operation") == "semantic-database-migration":
@@ -160,6 +166,11 @@ def authorize(req, policy, get, state):
          "RUN_NOT_AUTHORIZED")
     branch = get("/branches/" + quote(policy["branch"], safe=""))
     need(branch["protected"] is True and branch["commit"]["sha"] == req["commit"], "PROTECTED_REF_DRIFT")
+    if mock_admin:
+        need(get("")["default_branch"] == policy["branch"], "PROTECTED_REF_DRIFT")
+        if req["phase"] == "status":
+            begin_plan(state / req["run"])
+            return digest({"mandate": req, "approval": "none"})
     env = get("/environments/" + quote(policy["environment"], safe=""))
     rules = [r for r in env["protection_rules"] if r["type"] == "required_reviewers"]
     need(env["id"] == policy["environmentId"] and env["name"] == policy["environment"]
