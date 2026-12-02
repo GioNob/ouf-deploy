@@ -77,6 +77,19 @@ Per il 58q, la voce di custodia prevista è `deploy.module-release.config-delta@
 | `deploy.module-install.journal@1` | Vista coerente cifrata di piano, intenti, CID, generazione, claim USR1 e isolamento | Ripristinare insieme allo stato per run, verificare nome e label prima della ripresa |
 | `deploy.module-install.store@1` | Prima dell’apply acquisire con il proprietario applicativo le directory RW, owner, ACL e copia consistente del DB condiviso, inclusi WAL e SHM quando presenti | Ripristinare con i writer coordinati, verificare consistenza e accessi del servizio, del collector e delle sonde |
 
+## Adattatore southbound Gateway (D-115)
+
+Collegare queste voci alla distinta privata di `modules.gateway-source-api`, al profilo Onboarding e alle ricevute di installazione, quota e bundle. Proteggere i pin privati con il meccanismo HMAC del rilascio. [Procedura M5–M6](OUF_MODULE_RELEASE.md#adattatore-southbound-gateway-d-115-m5m6)
+
+| Archivio D-065 | Custode e segreti | Cattura | Ripristino e prova |
+|---|---|---|---|
+| `gateway-source-api.state@1` | Owner Gateway. Segreti sì ai fini della custodia, per classificazione prudenziale dello stato applicativo. | Catturare una vista consistente dello store RW con il writer coordinato, owner, permessi e versione dell'immagine. | Ripristinare prima dell'avvio sul bind RW e con l'UID:GID previsto. Verificare compatibilità della versione, lettura dello stato e readiness. |
+| `gateway-source-api.registry@1` | Owner del registro binding. Segreti no. Configurazione privata con riferimenti. | Conservare i byte approvati, digest e `revision`, con il riferimento ai due profili. | Ripristinare lo stesso file nei due bind RO fissati, prima della produzione della prova. Verificare digest e revisioni osservate. |
+| `gateway-source-api.receipt-key@1` | Custode dei segreti Gateway. Segreti sì. Chiave HMAC delle ricevute. | Conservare chiave, versione e permessi nel deposito cifrato, associati alle ricevute che la usano. | Ripristinare dal deposito prima dell'avvio. Verificare sola lettura, pin privato e verifica di una ricevuta con la chiave attesa. |
+| `gateway-source-api.rate-database@1` | Owner PostgreSQL e custode dei segreti. Segreti sì per il conninfo. | Custodire conninfo e permessi in deposito cifrato. Registrare separatamente revisione SQL, owner, grant e prova quota. | Ripristinare schema e grant con il mandato database approvato e poi il file RO fissato. Verificare l'accesso del ruolo dell'adattatore e la quota condivisa. |
+| `gateway-source-api.credentials@1` | Owner Onboarding e custode dei segreti delle fonti. Segreti sì. | Catturare in forma cifrata e consistente i file per riferimento, le versioni, i permessi e l'UID:GID condiviso. | Ricostituire la directory prima dei consumer, RW per Onboarding e RO per l'adattatore. Verificare la risoluzione di un riferimento con i permessi attesi. |
+| `gateway-source-api.active-publications@1` | Owner Onboarding. Segreti no. Prova con lease, metadati privati. | Conservare il profilo produttore, installazione, revisione del registro, cadenza e una prova privata osservata per audit. | Ripristinare la directory e lasciare che Onboarding emetta una prova nuova. Verificare revisione, installazione, rinnovo entro 10 secondi e validità del lease. |
+
 ## Verticale mockup
 
 Per `modules["vertical-mock"]` valgono le tre voci di rilascio ordinario. La tabella specifica la custodia del verticale. I tre archivi applicativi hanno voci proprie nel [registro host](../tools/privileged_executor/host-register.json).

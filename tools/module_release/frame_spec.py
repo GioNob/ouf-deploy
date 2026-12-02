@@ -76,9 +76,9 @@ def bind_shape(entry, roots, profile):
               and (Path(value).is_absolute() or PurePosixPath(value).is_absolute())
               and ".." not in Path(value).parts, "BIND_POLICY_REQUIRED")
         check(disjoint(source, [PurePosixPath(Path(value).as_posix())]), "BIND_SOURCE_DENIED")
-    check(entry["mode"] in ("ro", "rw") and ("sha256" not in entry or
+    check(entry["mode"] in ("ro", "rw", "dirRo") and ("sha256" not in entry or
           entry["mode"] == "ro" and matches(SHA, entry["sha256"])), "INVALID_BIND_MODE")
-    return {"Type": "bind", "Source": str(source), "Target": str(target), "ReadOnly": entry["mode"] == "ro"}
+    return {"Type": "bind", "Source": str(source), "Target": str(target), "ReadOnly": entry["mode"] != "rw"}
 
 
 def bind_facts(entry, roots, *, profile, writable_uid=None, writable_groups=()):
@@ -101,6 +101,11 @@ def bind_facts(entry, roots, *, profile, writable_uid=None, writable_groups=()):
         fd = opened(parts[-1], os.O_RDONLY | os.O_NONBLOCK, fd)
         info = os.fstat(fd)
         owners = {0} if mount["ReadOnly"] or writable_uid is None else {0, writable_uid}
+        if entry["mode"] == "dirRo":
+            # The first-install service UID may own the shared directory leaf.
+            # Its root-owned ancestors still protect the mount source pathname.
+            check(writable_uid is not None and stat.S_ISDIR(info.st_mode), "BIND_SHARED_RO_DIRECTORY_REQUIRED")
+            owners.add(writable_uid)
         shared = not mount["ReadOnly"] and info.st_gid in writable_groups
         check(info.st_uid in owners and not info.st_mode & (0o002 if shared else 0o022)
               and (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)), "BIND_SOURCE_CUSTODY")

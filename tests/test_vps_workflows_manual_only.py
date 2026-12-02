@@ -53,7 +53,8 @@ class ManualVpsWorkflows(unittest.TestCase):
     def test_release_plan_runs_on_vps_and_only_mutations_use_environment(self):
         for name in ("onboarding-module-release", "mcp-module-release", "udp-module-release",
                      "ingestion-module-release", "vertical-mock-module-release",
-                     "gateway-authority-module-release", "gateway-iam-adapter-module-release", "gateway-release",
+                     "gateway-authority-module-release", "gateway-iam-adapter-module-release",
+                     "gateway-source-api-module-release", "gateway-release",
                      "semantic-a2-cutover", "semantic-database-migration"):
             with self.subTest(workflow=name):
                 jobs = yaml.safe_load((WORKFLOWS / (name + ".yml")).read_bytes())["jobs"]
@@ -74,6 +75,20 @@ class ManualVpsWorkflows(unittest.TestCase):
                         self.assertEqual(jobs[phase]["if"], f"needs.intent.outputs.phase == '{phase}'")
                         self.assertEqual(jobs[phase]["env"]["PHASE"], phase)
                     self.assertEqual(jobs["apply"]["needs"], "plan")
+
+    def test_gateway_source_api_transport_dispatch(self):
+        workflow = yaml.safe_load((WORKFLOWS / "java-module-artifact-transport.yml").read_bytes())
+        self.assertEqual(event_names(workflow), ["workflow_dispatch"])
+        events = workflow.get("on", workflow.get(True))
+        module = events["workflow_dispatch"]["inputs"]["module"]
+        self.assertIn("gateway-source-api", module["options"])
+        job = workflow["jobs"]["transport"]
+        self.assertEqual(job["environment"], "ouf-vps-privileged")
+        step = next(s for s in job["steps"] if "run" in s)
+        self.assertEqual(step["env"]["GATEWAY_SOURCE_API_PROFILE"],
+                         "${{ vars.GATEWAY_SOURCE_API_RELEASE_TRANSPORT_PROFILE }}")
+        self.assertEqual(step["env"]["INBOX"], "${{ vars.MODULE_RELEASE_INBOX }}")
+        self.assertIn('gateway-source-api) PROFILE="$GATEWAY_SOURCE_API_PROFILE" ;;', step["run"])
 
     def test_repository_workflows(self):
         files = sorted([*WORKFLOWS.glob("*.yml"), *WORKFLOWS.glob("*.yaml")])

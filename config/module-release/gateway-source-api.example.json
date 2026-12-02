@@ -1,0 +1,140 @@
+{
+  "schema": "ouf.module-release.v1",
+  "module": "gateway-source-api",
+  "container": "<nome container adattatore>",
+  "retainedName": "<nome predecessore conservato>",
+  "failedName": "<nome candidato di rilascio ritirato>",
+  "networks": {
+    "<rete privata del servizio>": {
+      "ipv4": "<IPv4 privata adattatore>",
+      "aliases": [
+        "<alias DNS privato nel certificato listener>"
+      ]
+    }
+  },
+  "install": {
+    "user": "<UID:GID condivisi con l’owner Onboarding>",
+    "failedName": "<nome prima installazione isolata>",
+    "readonlyRootfs": true,
+    "bindRoots": [
+      "<radice host file privati>",
+      "<radice host directory condivise>",
+      "<radice host store adattatore>"
+    ],
+    "binds": [
+      {
+        "source": "<file host configurazione JSON adattatore>",
+        "target": "<file container configurazione JSON adattatore>",
+        "mode": "ro",
+        "sha256": "<SHA-256 file configurazione JSON adattatore>"
+      },
+      {
+        "source": "<file host registro dei binding>",
+        "target": "<file container registro dei binding>",
+        "mode": "ro",
+        "sha256": "<SHA-256 file registro dei binding>"
+      },
+      {
+        "source": "<file host chiave HMAC delle ricevute>",
+        "target": "<file container chiave HMAC delle ricevute>",
+        "mode": "ro",
+        "sha256": "<SHA-256 file chiave HMAC delle ricevute>"
+      },
+      {
+        "source": "<file host conninfo PostgreSQL della quota>",
+        "target": "<file container conninfo PostgreSQL della quota>",
+        "mode": "ro",
+        "sha256": "<SHA-256 file conninfo PostgreSQL della quota>"
+      },
+      {
+        "source": "<file host certificato TLS del listener>",
+        "target": "<file container certificato TLS del listener>",
+        "mode": "ro",
+        "sha256": "<SHA-256 file certificato TLS del listener>"
+      },
+      {
+        "source": "<file host chiave TLS del listener>",
+        "target": "<file container chiave TLS del listener>",
+        "mode": "ro",
+        "sha256": "<SHA-256 file chiave TLS del listener>"
+      },
+      {
+        "source": "<directory host custodia credenziali>",
+        "target": "<directory container custodia credenziali>",
+        "mode": "dirRo"
+      },
+      {
+        "source": "<directory host trust store delle fonti>",
+        "target": "<directory container trust store delle fonti>",
+        "mode": "ro"
+      },
+      {
+        "source": "<directory host prova di pubblicazione attiva>",
+        "target": "<directory container prova di pubblicazione attiva>",
+        "mode": "dirRo"
+      },
+      {
+        "source": "<directory host stato adattatore>",
+        "target": "<directory container stato adattatore>",
+        "mode": "rw"
+      }
+    ],
+    "tmpfs": [
+      {
+        "target": "/tmp",
+        "options": "nosuid,nodev,noexec,size=<dimensione tmpfs>"
+      }
+    ],
+    "env": [
+      {
+        "name": "OUF_SOURCE_API_CONFIGURATION",
+        "value": "<file container configurazione JSON adattatore>"
+      }
+    ]
+  },
+  "gate": {
+    "executable": "python3.13",
+    "command": [
+      "python",
+      "/app/entrypoint.py",
+      "source-api-adapter"
+    ]
+  },
+  "migration": {
+    "mode": "none",
+    "rollbackCompatible": false
+  },
+  "readyReturn": true,
+  "readiness": {
+    "path": "/health/ready",
+    "port": "<porta HTTPS privata adattatore come intero>",
+    "acceptStatus": [
+      204
+    ],
+    "attempts": "<numero tentativi come intero>",
+    "tls": {
+      "address": "<IPv4 privata adattatore>",
+      "serverName": "<alias DNS privato nel certificato listener>",
+      "caFile": "<file host CA server per la sonda>"
+    }
+  },
+  "inbox": "<directory inbox comune dei trasporti>",
+  "journal": "<directory journal privato adattatore>",
+  "dockerSocket": "<socket Docker host>",
+  "nsenter": "<eseguibile nsenter host>",
+  "ci": {
+    "repository": "<repository publisher Gateway approvato>",
+    "workflow": "ci.yml",
+    "pullRequest": "<numero PR approvata come intero>",
+    "sourceCommit": "<SHA commit sorgente revisionato>",
+    "sourceTree": "<SHA albero sorgente revisionato>",
+    "manifestSchema": "<schema del manifest governato Gateway>",
+    "imageName": "<nome immagine Gateway nel manifest senza tag>",
+    "runId": "<ID run CI come intero>",
+    "runAttempt": "<tentativo CI come intero>",
+    "artifactId": "<ID artefatto come intero>",
+    "zipSha256": "<SHA-256 ZIP artefatto>",
+    "imageId": "sha256:<ID immagine Engine approvato>",
+    "artifactPrefix": "gateway-authority-image"
+  }
+}
