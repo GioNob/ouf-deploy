@@ -247,7 +247,7 @@ def populate(owner, docker):
         api.command(binary("nft"), ["-f", "-"], batch.encode())
         raw = api.private(journal)
         api.cas(journal, raw, api.canonical({**api.document(raw), "state": "LEASE_READY",
-                                            "leaseAddresses": [[ADDRESS]], "leaseAuthorized": True}))
+                                            "leaseAddresses": members, "leaseAuthorized": True}))
         status("ACTIVE", dict.fromkeys(rows, 1))
 
 
@@ -583,7 +583,7 @@ def start_and_smoke(number, head, pointer):
     return start, smoke, evidence
 
 
-def complete_return():
+def complete_return(flow_count):
     before = snapshot()
     stage = run_step("stage", "LEASE_KERNEL_G2_RETURN_STAGED")
     issue = run_step("issue", ISSUED)
@@ -616,7 +616,8 @@ def complete_return():
              and after["cohort"] == before["cohort"] and after["supervisorState"] == "WAITING"
              and after["journal"]["state"] == "QUIESCED" and not after["journal"]["leaseAuthorized"]
              and not after["journal"]["startAuthorized"]
-             and empty(after["nftPairs"][G2]) and after["nftPairs"][G3] == {}, "VM_N_PLUS_TWO_SELECTION")
+             and empty(after["nftPairs"][G2], provider_flow_count=flow_count)
+             and after["nftPairs"][G3] == {}, "VM_N_PLUS_TWO_SELECTION")
     start, smoke, evidence = start_and_smoke(number, live["head"], live["pointer"])
     receipts = {step: result["receipt"] for step, result in
                 (("stage", stage), ("issue", issue), ("cas", cas), ("upgrade", upgrade), ("finalize", final),
@@ -659,6 +660,8 @@ def pre(record):
         retained = ROOT / "window-g2-sources"
     owner, path, _ = setup_g2_boot(ROOT / "generations/g2", POINTER, complete=True,
                                   kernel=kernel, dns=dns, retained=retained)
+    # D-050 changes the table generation and preserves the provider flows.
+    flow_count = details["providerFlowCount"] = len(owner["kernel"]["providerFlows"])
     cids = load(ROOT / "cids.json")
     cfg, python = install_g2_r3(owner, path, cids)
     install_window(cfg, python, cids, docker)
@@ -701,7 +704,8 @@ def pre(record):
                   and observed["chain"] == baseline["chain"] and observed["pointer"] == baseline["pointer"]
                   and observed["journal"]["state"] == "QUIESCED" and observed["supervisorState"] == "WAITING"
                   and all(row["pid"] == 0 for row in observed["cohort"].values())
-                  and empty(observed["nftPairs"][G2]) and empty(observed["nftPairs"][G3]))
+                  and all(empty(observed["nftPairs"][table], provider_flow_count=flow_count)
+                          for table in (G2, G3)))
     if record["scenario"] == REBOOT_CAS_CASE:
         issue = run_step("issue", ISSUED)
         cas = run_step("cas", "LEASE_KERNEL_G3_SELECTED")
@@ -719,6 +723,7 @@ def pre(record):
 def post(record):
     previous = api.document(sys.stdin.buffer.read())
     before = previous["observation"]
+    flow_count = previous["details"]["providerFlowCount"]
     boot = record["bootObservation"] = snapshot()
     after_cas = record["scenario"] == REBOOT_CAS_CASE
     expected_journal = {**before["journal"], "state": "BLOCKED"}
@@ -729,7 +734,7 @@ def post(record):
                   and all(boot[k] == before[k] for k in
                           ("pointer", "receipt", "chain", "fence", "staged", "wrapper", "epochs"))
                   and boot["journal"] == expected_journal
-                  and empty(boot["nftPairs"][G3 if after_cas else G2])
+                  and empty(boot["nftPairs"][G3 if after_cas else G2], provider_flow_count=flow_count)
                   and boot["nftPairs"][G2 if after_cas else G3] == {})
     record["details"]["ordinaryReadiness"] = ordinary_readiness()
     require_check(record, POST[1], boot["invocations"] == {"guard": 1, "docker": 1}
@@ -759,7 +764,7 @@ def post(record):
         else:
             after_signed_reboot(previous["details"]["issueApproval"], before["bootId"])
         api.need(snapshot() == boot and driver("status")["next"] == "stage", "VM_SIGNED_REPLAY_CHANGED_HOST")
-        record["details"]["reverse"] = complete_return()
+        record["details"]["reverse"] = complete_return(flow_count)
         record["observation"] = snapshot()
         require_check(record, POST[3], driver("status")["status"] == "COMPLETE")
         return

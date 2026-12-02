@@ -48,6 +48,14 @@
       "firstStatusSimulation": {"status": "READY", "next": "preflight", "exitCode": 0},
       "simulationScope": "Fixture-generated window.json through the CLI with Linux-only primitives mocked"
     },
+    "nativeNftPreconditionTask63sI": {
+      "status": "FIXED_LOCALLY_VM_PENDING",
+      "failedCiRevision": "df37cf9a",
+      "failure": "A3-VM-G3-PRECONDITION",
+      "failedScenarios": ["g3/window-native-signed", "g3/window-reboot-post-cas"],
+      "cause": "The 63l single-flow predicate rejected the second empty provider set in the v25 fixture before issue.",
+      "verification": "The offline regression requires exactly the configured empty provider sets in both families and rejects missing or extra sets, a missing family and residual addresses."
+    },
     "nativePathsPending": ["guest receipts for both N+2 returns", "forward through smoke"],
     "runtimeApply": false
   },

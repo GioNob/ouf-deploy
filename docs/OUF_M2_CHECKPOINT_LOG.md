@@ -934,3 +934,14 @@ il TypeError e il diniego prima della correzione. Con la `window.json`
 generata dal banco, il primo `status` simulato restituisce `READY` con
 `next=preflight` e codice 0. La prova nel guest resta pendente.
 [Test del banco](../tests/test_g3_vm_harness.py) · [Test del driver](../tests/test_g3_window_driver.py)
+
+## 2 dicembre 2026 · sprint-03/63s-i · set nft dopo lo staging nativo
+
+Su `df37cf9a` i casi `window-native-signed` e `window-reboot-post-cas`
+falliscono `A3-VM-G3-PRECONDITION` prima dell'emissione. Lo staging nativo
+e il 63l usano una fixture a un flusso. Il profilo v25 dei due casi prepara
+due set provider per famiglia, entrambi vuoti. Il banco ora ricava il numero
+dei set dal kernel g2 iniziale, verifica entrambe le famiglie allo staging,
+al reboot e al ritorno e registra nel journal iniziale gli indirizzi di
+entrambi i flussi. La regressione offline passa. La verifica in VM resta
+pendente. [Fixture](../tests/vm/g3/native_window.py) · [Test](../tests/test_g3_vm_harness.py)

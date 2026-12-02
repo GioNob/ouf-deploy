@@ -29,6 +29,12 @@ Il 63s-h allinea il wrapper del banco al parametro `budget_seconds` della
 CLI e valida i tipi della ricevuta prima di calcolare le scadenze. Il
 primo `status` simulato sulla `window.json` del banco restituisce `READY`
 con `next=preflight`. La riesecuzione dei casi nel guest resta pendente.
+Su `df37cf9a` passano 49 casi su 51, incluso lo staging nativo.
+Il 63s-i corregge il controllo nft del banco dopo lo staging. I due casi
+con fixture v25 richiedono `provider_0` e `provider_1` vuoti in entrambe
+le famiglie. Il banco ricava i set attesi dal kernel g2 iniziale e usa lo
+stesso vincolo dopo reboot e ritorno. La regressione offline passa. Le
+ricevute dei due casi nel guest restano pendenti.
 [Guida operatore](OUF_G3_WINDOW_DRIVER.md) · [Banco VM](OUF_G3_VM_QUALIFICATION.md#driver-dalla-consegna-sigillata-fino-allo-staging-d-050)
 
 ## Sprint 03/88-c · provenienza del trasporto dopo il merge

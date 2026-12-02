@@ -498,6 +498,32 @@ class G3ScenarioTests(unittest.TestCase):
                 self.assertEqual(cgroups, {role: f"/sys/fs/cgroup/system.slice/docker-{cid}.scope"
                                            for role, cid in cids.items()})
 
+    def test_native_window_requires_all_provider_sets_empty_in_both_families(self):
+        from migration_63l import empty
+        from test_semantic_provider_r3_v25 import fixture
+
+        inputs, _, _ = fixture()
+        kernel = json.loads(inputs["files"]["coordinator"])["kernel"]
+        flow_count = len(kernel["providerFlows"])
+        self.assertEqual(flow_count, 2)
+
+        stage = {family: {"members": {"provider_0": []}} for family in ("inet", "bridge")}
+        functional = {family: {"members": {"provider_0": [], "provider_1": []}}
+                      for family in ("inet", "bridge")}
+        self.assertTrue(empty(stage))
+        self.assertFalse(empty(functional))
+        self.assertTrue(empty(functional, provider_flow_count=flow_count))
+        for label, drift in (
+            ("missing family", {"inet": functional["inet"]}),
+            ("missing set", {**functional, "bridge": stage["bridge"]}),
+            ("extra set", {**functional, "bridge": {"members": {"provider_0": [], "provider_1": [],
+                                                               "provider_2": []}}}),
+            ("residual address", {**functional, "bridge": {"members": {"provider_0": [],
+                                                                       "provider_1": ["198.51.100.10"]}}}),
+        ):
+            with self.subTest(drift=label):
+                self.assertFalse(empty(drift, provider_flow_count=flow_count))
+
     def test_native_stop_epochs_are_published_after_both_docker_exits(self):
         import native_window as vm
 

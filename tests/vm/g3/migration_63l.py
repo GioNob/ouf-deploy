@@ -328,9 +328,10 @@ def denial(call):
     return None
 
 
-def empty(pair):
+def empty(pair, *, provider_flow_count=1):
+    expected = {f"provider_{i}": [] for i in range(provider_flow_count)}
     return set(pair) == {"inet", "bridge"} and all(
-        table["members"] == {"provider_0": []} for table in pair.values())
+        table["members"] == expected for table in pair.values())
 
 
 def healthy(observed):
