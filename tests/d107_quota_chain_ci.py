@@ -180,6 +180,7 @@ class QuotaChain(unittest.TestCase):
         plan, owner, journal, receipt, generation, pointer = (compose.document(self.files[key]) for key in keys)
         directory = self.root / 'lease-generation'
         plan['paths']['generationDirectory'] = generation['directory'] = str(directory)
+        plan['context']['owner']['commonLockFile'] = owner['commonLockFile'] = str(self.guard)
         plan_sha = R.sha(compose.canonical({key: value for key, value in plan.items() if key != 'planSha256'}))
         plan['planSha256'] = receipt['planSha256'] = generation['migrationPlanSha256'] = plan_sha
         owner['journalFile'] = str(directory / 'coordination-journal.json')
