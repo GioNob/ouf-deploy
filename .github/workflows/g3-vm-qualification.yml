@@ -64,6 +64,7 @@ jobs:
           - g3/live-observer
           - g3/same-boot-replacement
           - g3/compose-site
+          - g3/window-native-stage
           - g3/window-forward
           - g3/window-r1
           - g3/window-r2

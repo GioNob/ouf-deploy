@@ -42,7 +42,7 @@ Per D-082 registrare nella matrice ID, caso, fase, data UTC, commit, link al run
 
 ## Scenari del kernel g3
 
-I nove casi eseguono il dispatcher sigillato. Il servizio guard e `ExecStartPre` di Docker chiamano lo stesso dispatcher e devono riuscire entrambi. Otto casi conservano la selezione g3 fra i boot. Il caso del CAS parte con g2 e cambia la selezione durante la ripresa nel secondo boot.
+I nove casi di base eseguono il dispatcher sigillato. Il servizio guard e `ExecStartPre` di Docker chiamano lo stesso dispatcher e devono riuscire entrambi. Otto casi conservano la selezione g3 fra i boot. Il caso del CAS parte con g2 e cambia la selezione durante la ripresa nel secondo boot.
 
 `g3/compose-site` verifica il composer 63q prima del normale percorso di
 reboot g3. Usa una testa g2 firmata con una chiave effimera, una closure g2
@@ -105,10 +105,37 @@ Prima del caso, l'host prepara un clone locale superficiale del commit del runne
 
 Il caso usa nft, systemd, Docker, il dispatcher, i runner g2 e g3, i lock e il writer 63l reali. La chiave, l’anchor e i binding R3 appartengono alla VM. La pubblicazione del runtime della fixture esercita il controllo offerto dall’upgrade e la verifica richiesta da finalize. La composizione, l’emittente CLI e la sostituzione di unit e wrapper R3 restano coperti dalle prove 63l. Dopo N+1 il ritorno segue D-080 con N+2.
 
+### Driver dalla consegna sigillata fino allo staging D-050
+
+`g3/window-native-stage` usa il clone locale del pin già previsto dal banco.
+Il wrapper 63o consegna il driver e i controller. Il driver ripete la consegna
+del pin nella propria custodia e il banco confronta i digest dei due manifesti.
+Eseguire il caso da un commit che include il manifesto aggiornato.
+
+| Fase | Verifica |
+|---|---|
+| Pre | Il driver esegue preflight, consegna, composer nativo, approvazioni del sito e di nft, stop R3 e staging D-050. I listati contengono l'indirizzo di test nelle due famiglie, lo stop registra due richieste Docker e il profilo lega le foglie cgroup dei due CID. Dopo lo staging il fence e la coppia candidata sono presenti, mentre testa e puntatore conservano i digest iniziali. |
+| Reset QMP e post | Il guard ricostruisce la sola g2 con set vuoti e journal `BLOCKED`. Il banco verifica la conservazione del fence e di `staged.json`, gli stessi CID fermi e Docker disponibile. Un nuovo piano di emissione avanti riceve `FORWARD_BOOT_CHANGED`. |
+
+La fixture riusa le chiavi Ed25519 del banco, il bootstrap di g2, i reader R3 e
+la coorte BusyBox. Il supervisore della fixture registra epoche e quiescenza
+osservando i CID reali. I binding minimi del composer coprono il caso fino
+allo staging. Il resto della sequenza richiede una baseline R3 composta,
+con autorità di emissione e ricevute D-042 compatibili con lo start nativo.
+
+Restano da integrare emissione e percorso avanti fino allo smoke, R2 con N+2,
+`SIGKILL` dopo il claim dell'issuer e reboot fra CAS e upgrade. Per l'ultimo
+caso il guard pubblica `BLOCKED` nel nuovo boot e il gate del driver prima
+dell'upgrade richiede `QUIESCED` con l'UUID del primo boot. L'osservatore
+di riconciliazione richiede il runtime già allineato
+alla testa e il fence assente. I casi `g3/window-*` del 63s continuano a coprire
+le transizioni con controller di fixture.
+
 ## Test locali senza guest
 
 ```sh
 python3 -I -B -m unittest discover -s tests -p 'test_g3_vm_harness.py'
+python3 -I -B -m unittest discover -s tests -p 'test_g3_window_driver.py'
 python3 -I -B -m unittest discover -s tests -p 'test_r3_g3_delivery.py'
 python3 -I -B -m unittest discover -s tests -p 'test_semantic_lease_kernel_g3_observer.py'
 python3 -I -B -m unittest discover -s tests -p 'test_semantic_lease_kernel_g3_site_composer.py'

@@ -98,7 +98,7 @@ def publish_head(lease, decision, supersedes, c_bindings=None):
     return digest
 
 
-def create_cohort():
+def create_cohort(*, runtime_name="vm-g3"):
     # Build the image solely from the APT-authenticated guest binary.
     daemon = Path("/etc/docker/daemon.json")
     daemon.parent.mkdir(exist_ok=True)
@@ -118,7 +118,7 @@ def create_cohort():
     subprocess.run(["docker", "import", "-", IMAGE], input=image, stdout=subprocess.DEVNULL,
                    check=True, timeout=30)
     cids = {r: command("docker", "create", "--pull", "never", "--name", f"g3-vm-{r}", "--network", "none",
-                       "--restart", "no", "--runtime", "vm-g3", IMAGE, "/busybox", "sleep", "3600")
+                       "--restart", "no", "--runtime", runtime_name, IMAGE, "/busybox", "sleep", "3600")
             for r in ROLES}
     put(ROOT / "cids.json", cids)
     driver = command("docker", "info", "--format", "{{.CgroupDriver}}")

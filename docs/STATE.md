@@ -4,10 +4,13 @@
 
 Il candidato locale orchestra i controller D-050 e R3 con piano approvato,
 indice atomico e riconciliazione di claim e ricevute. La tabella usa la testa
-autenticata come confine D-080. La matrice VM include avanti, R1–R3, tagli di
-processo, reboot, invocazione doppia, scadenza e inibizione. Restano la prova
-nel guest e la qualifica integrata dei controller sul pin approvato.
-[Guida operatore](OUF_G3_WINDOW_DRIVER.md)
+autenticata come confine D-080. I casi 63s con controller di fixture coprono
+avanti, R1–R3, tagli di processo, reboot, invocazione doppia, scadenza e
+inibizione. Il 63s-b aggiunge la consegna del driver al pin e il caso
+`g3/window-native-stage`, fino allo staging D-050 con reset prima della firma.
+Restano l'esecuzione nel guest e l'integrazione dello smoke avanti, di R2,
+del taglio dopo il claim di emissione e del reboot dopo CAS.
+[Guida operatore](OUF_G3_WINDOW_DRIVER.md) · [Banco VM](OUF_G3_VM_QUALIFICATION.md#driver-dalla-consegna-sigillata-fino-allo-staging-d-050)
 
 ## Sprint 03/88-c · provenienza del trasporto dopo il merge
 

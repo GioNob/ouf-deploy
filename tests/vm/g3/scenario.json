@@ -9,6 +9,7 @@
     "live-observer": "clean",
     "same-boot-replacement": "clean",
     "compose-site": "clean",
+    "window-native-stage": "reset",
     "window-forward": "clean",
     "window-r1": "clean",
     "window-r2": "clean",

@@ -1,7 +1,7 @@
 # Finestra g3 · guida operatore
 
 Prima di aprire la finestra, predisporre il comando fisso `g3` per eseguire
-`python3 -I -B …/scripts/g3-window.py` dall'artefatto revisionato. Usare il pin
+`python3 -I -B …/scripts/g3-window.py` dalla consegna 63o revisionata. Usare il pin
 qualificato del driver e il checkout locale pulito approvato per la consegna 63o.
 Presidiare la finestra e riservarla alla coorte. Confermare il mandato Ed25519
 `OPERATE` per avanti e ritorno e i grant HUMAN per le letture MCP.

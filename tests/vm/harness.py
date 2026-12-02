@@ -16,6 +16,9 @@ sys.path.insert(0, str(ROOT))
 from receipts import boot_id, contract, receipt
 
 
+DELIVERY_CASES = {"g3/nft-before-pointer-cas", "g3/window-native-stage"}
+
+
 def wait_boot(probe, previous, timeout, clock=time.monotonic, sleep=time.sleep):
     deadline = clock() + timeout
     while (remaining := deadline - clock()) > 0:
@@ -146,7 +149,7 @@ def scenario_run(scenario, work, results):
         run(*ssh, "sudo cloud-init status --wait --long", timeout=540)
         with TemporaryDirectory(dir=work) as staged:
             payload = Path(staged) / "scenario"
-            manifest = stage_suite(suite, payload, deliver_g3=scenario == "g3/nft-before-pointer-cas")
+            manifest = stage_suite(suite, payload, deliver_g3=scenario in DELIVERY_CASES)
             data = run("tar", "-C", payload, "-cf", "-", ".", capture_output=True).stdout
         run(*ssh, "mkdir scenario && cd scenario && tar -xf -", input=data, timeout=60)
         run(*ssh, "cd scenario && sha256sum --strict -c -", input=manifest.encode(), timeout=30)
@@ -168,7 +171,7 @@ def scenario_run(scenario, work, results):
 
         def phase(name, expected_boot):
             kwargs = {}
-            if name == "post" and scenario == "g3/nft-before-pointer-cas":
+            if name == "post" and scenario in DELIVERY_CASES:
                 # The host already has the pre-reset observation. Its guest copy
                 # need not be made durable on the disk under test.
                 kwargs["input"] = (results / "pre.json").read_bytes()

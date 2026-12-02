@@ -867,3 +867,11 @@ Il job VM `143360350923` si ferma all'asserzione sulla deriva del comando Docker
 Candidato locale 63s con piani approvati, ricevute atomiche e ritorni D-080.
 Matrice VM aggiornata. Prove native sul pin e finestra operativa pendenti.
 [Guida operatore](OUF_G3_WINDOW_DRIVER.md)
+
+## 2 dicembre 2026 · sprint-03/63s-b · driver e staging nativo nel banco
+
+Il manifesto 63o include il driver. Il caso `g3/window-native-stage` usa il
+pin del banco per preparare consegna, composer, approvazione nft, stop R3 e
+staging D-050, con reset prima dell'emissione. Resta da eseguire il caso nel
+guest e integrare l'emissione, lo smoke, R2 e i due tagli richiesti.
+[Banco VM](OUF_G3_VM_QUALIFICATION.md#driver-dalla-consegna-sigillata-fino-allo-staging-d-050)

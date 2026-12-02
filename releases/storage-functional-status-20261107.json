@@ -20,9 +20,12 @@
     "runtimeApply": false
   },
   "leaseKernelG3WindowDriver": {
-    "status": "LOCAL_CANDIDATE_VM_PENDING",
+    "status": "NATIVE_STAGE_SCENARIO_ADDED_VM_PENDING",
     "documentation": "docs/OUF_G3_WINDOW_DRIVER.md",
     "workflow": ".github/workflows/g3-vm-qualification.yml",
+    "nativeScenario": "g3/window-native-stage",
+    "nativeScenarioLimit": "D-050 stage and reset before issuer claim",
+    "nativePathsPending": ["forward through smoke", "R2 with N+2", "issuer claim SIGKILL", "reboot after CAS"],
     "runtimeApply": false
   },
   "leaseKernelG3Batch": {

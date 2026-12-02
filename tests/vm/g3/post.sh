@@ -5,6 +5,7 @@ case "$1" in
 esac
 status=$(systemctl is-system-running --wait) || test "$status" = degraded
 case "$1" in
+    window-native-stage) exec python3 -I -B /var/lib/g3-vm/native_window.py post > post.json ;;
     window-*) exec python3 -I -B /var/lib/g3-vm/window_driver.py post "$1" > post.json ;;
 esac
 python3 -I -B /var/lib/g3-vm/scenario.py post "$1" > post.json
