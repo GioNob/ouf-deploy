@@ -4,6 +4,26 @@ from datetime import datetime
 from .contract import SEMANTIC_SCHEMA, SHA, matches, require
 
 
+def _matches_pr_head(pr, ci):
+    head = pr.get("head") or {}
+    return head.get("sha") == ci["sourceCommit"] and (
+        "sourceBranch" not in ci or head.get("ref") == ci["sourceBranch"])
+
+
+def _approved_pr(run, ci, get):
+    number = ci["pullRequest"]
+    listed = [pr for pr in run.get("pull_requests", []) if pr["number"] == number]
+    if listed:
+        return any(_matches_pr_head(pr, ci) for pr in listed)
+
+    # GitHub can omit the PR from the run after merge.
+    pr = get(f"/pulls/{number}")
+    return (pr.get("number") == number and pr.get("merged") is True
+            and _matches_pr_head(pr, ci)
+            and all(((pr.get(side) or {}).get("repo") or {}).get("full_name") == ci["repository"]
+                    for side in ("head", "base")))
+
+
 def select_artifact(ci, run_id, artifact_id, get, *, artifact_prefix):
     repo = ci["repository"]
     run = get(f"/actions/runs/{run_id}")
@@ -18,10 +38,8 @@ def select_artifact(ci, run_id, artifact_id, get, *, artifact_prefix):
             and run["event"] == "pull_request" and run["path"] == ".github/workflows/" + ci["workflow"]
             and (head in heads or (tested_head and matches(r"[a-f0-9]{40}", head)))
             and run["repository"]["full_name"] == repo
-            and run["head_repository"]["full_name"] == repo and any(
-                pr["number"] == ci["pullRequest"] and pr["head"]["sha"] == ci["sourceCommit"]
-                and ("sourceBranch" not in ci or pr["head"]["ref"] == ci["sourceBranch"])
-                for pr in run["pull_requests"]), "SUCCESSFUL_APPROVED_PR_RUN_REQUIRED")
+            and run["head_repository"]["full_name"] == repo
+            and _approved_pr(run, ci, get), "SUCCESSFUL_APPROVED_PR_RUN_REQUIRED")
     artifact = get(f"/actions/artifacts/{artifact_id}")
     require(artifact["id"] == artifact_id and artifact["expired"] is False
             and artifact["workflow_run"]["id"] == run_id and artifact["workflow_run"]["head_sha"] == run["head_sha"]

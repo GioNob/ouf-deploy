@@ -727,3 +727,69 @@ class ReleaseTest(unittest.TestCase):
         obj["workflow_run"]["id"] = 14
         with self.assertRaisesRegex(Held, "CI_ARTIFACT_CHANGED"):
             select(ci, 15, 17, api)
+
+
+class TransportProvenanceTest(unittest.TestCase):
+    def setUp(self):
+        repository = "owner/module"
+        repo = {"full_name": repository}
+        sha = "a" * 40
+        self.ci = dict(repository=repository, pullRequest=42, sourceCommit=sha,
+                       sourceBranch="release/reviewed", workflow="module-ci.yml")
+        self.pr = dict(number=42, merged=True, head=dict(sha=sha, ref="release/reviewed", repo=repo),
+                       base=dict(repo=repo))
+        self.run = dict(id=15, event="pull_request", status="completed", conclusion="success", run_attempt=1,
+                        repository=repo, head_repository=repo, head_sha=sha, path=".github/workflows/module-ci.yml",
+                        pull_requests=[])
+        self.run_path = f"repos/{repository}/actions/runs/15"
+        self.pr_path = f"repos/{repository}/pulls/42"
+        self.artifact_path = f"repos/{repository}/actions/artifacts/17"
+        artifact = dict(id=17, expired=False, workflow_run=dict(id=15, head_sha=sha),
+                        name="source-onboarding-governed-image-15", digest="sha256:" + "b" * 64)
+        self.api = Mock(side_effect={self.run_path: self.run, self.pr_path: self.pr,
+                                    self.artifact_path: artifact}.__getitem__)
+
+    def read_paths(self):
+        return [call.args[0] for call in self.api.call_args_list]
+
+    def test_listed_pr_needs_no_lookup_and_keeps_head_binding(self):
+        listed = {"number": 42, "head": {"sha": self.ci["sourceCommit"], "ref": self.ci["sourceBranch"]}}
+        self.run["pull_requests"] = [listed]
+        self.assertEqual(select(self.ci, 15, 17, self.api)["zipSha256"], "b" * 64)
+        self.assertEqual(self.read_paths(), [self.run_path, self.artifact_path])
+
+        self.api.reset_mock()
+        listed["head"]["ref"] = "other-branch"
+        with self.assertRaisesRegex(Held, "^SUCCESSFUL_APPROVED_PR_RUN_REQUIRED$"):
+            select(self.ci, 15, 17, self.api)
+        self.assertEqual(self.read_paths(), [self.run_path])
+
+    def test_merged_pr_with_reviewed_head_is_accepted_when_number_is_absent(self):
+        for listed in ([], [dict(self.pr, number=43)]):
+            with self.subTest(listed=listed):
+                self.run["pull_requests"] = listed
+                self.api.reset_mock()
+                self.assertEqual(select(self.ci, 15, 17, self.api)["zipSha256"], "b" * 64)
+                self.assertEqual(self.read_paths(), [self.run_path, self.pr_path, self.artifact_path])
+
+    def test_unproven_pr_is_rejected_before_artifact_read(self):
+        for obj, change in (
+                (self.pr, {"state": "closed", "merged": False}),
+                (self.pr, {"merged": 1}),
+                (self.pr, {"number": 43}),
+                (self.pr["head"], {"sha": "c" * 40}),
+                (self.pr["head"], {"ref": "other-branch"}),
+                (self.pr["head"], {"repo": {"full_name": "fork/module"}}),
+                (self.pr["head"], {"repo": None}),
+                (self.pr["base"], {"repo": {"full_name": "other/module"}})):
+            self.api.reset_mock()
+            with self.subTest(change=change), patch.dict(obj, change):
+                with self.assertRaisesRegex(Held, "^SUCCESSFUL_APPROVED_PR_RUN_REQUIRED$"):
+                    select(self.ci, 15, 17, self.api)
+                self.assertEqual(self.read_paths(), [self.run_path, self.pr_path])
+
+    def test_unrelated_run_head_is_rejected_before_pr_lookup(self):
+        self.run["head_sha"] = "c" * 40
+        with self.assertRaisesRegex(Held, "^SUCCESSFUL_APPROVED_PR_RUN_REQUIRED$"):
+            select(self.ci, 15, 17, self.api)
+        self.assertEqual(self.read_paths(), [self.run_path])

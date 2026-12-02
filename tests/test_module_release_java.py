@@ -265,7 +265,9 @@ class JavaRelease(unittest.TestCase):
                 repo = {"full_name":ci["repository"]}
                 run = dict(id=15, event="pull_request", status="completed", conclusion="success", run_attempt=1,
                            repository=repo, head_repository=repo, head_sha="d"*40, path=".github/workflows/ci.yml",
-                           pull_requests=[{"number":2, "head":{"sha":ci["sourceCommit"]}}])
+                           pull_requests=[])
+                pr = dict(number=ci["pullRequest"], merged=True, head=dict(sha=ci["sourceCommit"], repo=repo),
+                          base=dict(repo=repo))
                 obj = dict(id=17, expired=False, workflow_run={"id":15, "head_sha":"d"*40},
                            name=ci["artifactPrefix"]+"-15", digest="sha256:"+ci["zipSha256"])
                 archive = Path(p["inbox"]) / (ci["zipSha256"] + ".zip")
@@ -274,6 +276,8 @@ class JavaRelease(unittest.TestCase):
                 def api(path, output=None):
                     if output:
                         output.write(archive.read_bytes())
+                    elif path.endswith(f"/pulls/{ci['pullRequest']}"):
+                        return pr
                     elif "/commits/" in path:
                         return dict(sha=path.rsplit("/",1)[1], tree={"sha":ci["sourceTree"]},
                                     parents=[{"sha":ci["sourceCommit"]}])

@@ -1,5 +1,9 @@
 # Stato corrente OUF
 
+## Sprint 03/88 · provenienza del trasporto dopo il merge
+
+Se la run CI omette la PR attesa, il selettore condiviso dai trasporti dei moduli, da Gateway e dall’ammissione Semantic legge la PR dal repository approvato. Accetta solo una PR unita nello stesso repository con numero, SHA e ramo, quando previsto, corrispondenti ai pin. La suite locale dei moduli registra 81 test passati e 12 prove native saltate. La verifica in esercizio resta pendente. [Selettore](../tools/module_release/provenance.py) · [Test](../tests/test_module_release.py)
+
 ## Sprint 03/63n · scenari g3 nel banco VM
 
 Lo stop governato e il reboot da ACTIVE verificano la chiusura prodotta dal supervisore R3 e l’archiviazione del runner g3. Il caso di revoca passa dal gate di invio all’Engine con journal riconciliato e attende `OPERATION_NOT_OPERATE` con zero POST. Nel taglio fra nft e CAS, la persistenza dei file della migrazione dipende dalle sincronizzazioni del writer 63l. L’harness locale passa. La qualifica VM di questa revisione è pendente. [Guida del banco](OUF_G3_VM_QUALIFICATION.md#scenari-del-kernel-g3) · [Report 63n-d](../report-63n-d.md)

@@ -35,8 +35,9 @@ class SemanticTransport(unittest.TestCase):
                          created_at="2026-11-20T10:01:00Z", name=f"semantic-registry-governed-image-{RUN}")
         self.merge = dict(sha=TESTED, tree={"sha": TREE}, parents=[{"sha": "c"*40}, {"sha": HEAD}])
         self.source = dict(sha=HEAD, tree={"sha": TREE})
+        pr = dict(number=49, merged=True, head=dict(sha=HEAD, repo=repo), base=dict(repo=repo))
         self.api = {f"/actions/runs/{RUN}": self.run, f"/actions/artifacts/{ARTIFACT}": self.item,
-                    "/git/commits/" + TESTED: self.merge, "/git/commits/" + HEAD: self.source}
+                    "/pulls/49": pr, "/git/commits/" + TESTED: self.merge, "/git/commits/" + HEAD: self.source}
         self.make_zip()
         self.enterContext(patch.object(transport, "github", side_effect=self.github))
 
@@ -69,7 +70,8 @@ class SemanticTransport(unittest.TestCase):
         self.assertEqual(receipt["migrations"], MIGRATIONS)
         self.assertEqual(receipt["zipSha256"] + ".zip", self.zip.name)
         self.assertEqual((self.inbox / self.zip.name).read_bytes(), self.zip.read_bytes())
-        # GitHub can report the tested merge as the run head. Redelivery is idempotent.
+        # GitHub can report the tested merge as the run head and omit the merged PR.
+        self.run["pull_requests"] = []
         self.run["head_sha"] = self.item["workflow_run"]["head_sha"] = TESTED
         self.assertEqual(self.deliver(), receipt)
         self.assertEqual(list(self.inbox.iterdir()), [self.inbox / self.zip.name])
@@ -98,6 +100,7 @@ class SemanticTransport(unittest.TestCase):
             with self.subTest(error=error), patch.dict(obj, changes), self.assertRaisesRegex(Held, error):
                 self.deliver()
             self.assertEqual(list(self.inbox.iterdir()), [])
+        self.run["pull_requests"] = []
         self.run["head_sha"] = self.item["workflow_run"]["head_sha"] = "e"*40
         with self.assertRaisesRegex(Held, "TESTED_RUN_CHANGED"):
             self.deliver()
