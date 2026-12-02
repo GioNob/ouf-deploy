@@ -380,6 +380,7 @@ class G3ScenarioTests(unittest.TestCase):
             manifest = dict(line.split("  ", 1)[::-1] for line in stage_suite(suite, dest).splitlines())
             for name in ("pre.sh", "post.sh", "probe.sh", "migration-63l.sh", "migration_63l.py",
                          "live_observer.py", "plan_trace.py"):
+                         "c_probe_fixture.py", "source/scripts/probe-semantic-provider-c.py"):
                 self.assertIn(name, manifest)
             for name in (suite / "sources.txt").read_text().splitlines():
                 raw = (VM.parents[1] / name).read_bytes()
@@ -401,6 +402,8 @@ assert callable(head) and callable(g3_observer.main)
 if sys.platform == "win32":
     sys.modules["fcntl"] = types.ModuleType("fcntl")
 assert callable(install_common.native_switch().custody)
+from c_probe_fixture import ENTRYPOINT
+assert ENTRYPOINT.is_file()
 module = load_supervisor(observe.ROOT / "source")
 assert callable(module.Service.run)
 try:

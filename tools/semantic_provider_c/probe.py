@@ -1,6 +1,6 @@
 """D-049. No lifecycle, policy, lease or nft mutations; no response bodies in evidence."""
 import base64
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 import errno
 import http.client
 import ipaddress
@@ -80,7 +80,100 @@ def accepted_inputs(args, head, reader):
     return index, I.C.ACCEPT.decode_manifest(accepted_raw)
 
 
-def installed(args, observation, reader):
+def publication(path):
+    info = Path(path).lstat()
+    return (info.st_dev, info.st_ino, info.st_ctime_ns, info.st_mtime_ns, info.st_size)
+
+
+def g3_seal(state):
+    """Read the same initial or reconciled reference as the writer, without syncing it."""
+    from tools.semantic_lease_kernel_migration import g3_contract as g, g3_journal as J
+
+    api = state.api
+    raw = J.optional(api, state.seal_path)
+    require(raw is not None, g.SEAL_DRIFT)
+    if not os.path.lexists(state.directory):
+        name = state.receipt.get("initialSeal")
+        require(name and state.receipt["closure"].get(name) == sha(raw), g.SEAL_DRIFT)
+    else:
+        claim, guard = state.guard_records()
+        require((claim["mode"] == "rebuild" and claim["instance"] is None)
+                or (claim["mode"] == "present" and canonical(claim["instance"]) == raw), g.SEAL_DRIFT)
+        require(canonical(guard["instance"]) == raw, g.SEAL_DRIFT)
+        directory = state.directory / "reconcile"
+        J.private_directory(api, directory)
+        plan = api.document(api.private(directory / "plan.json"))
+        closed = {**state.journal, "state": "QUIESCED", "leaseAuthorized": False}
+        require(plan["guardSha256"] == api.digest(guard) and plan["afterSha256"] == api.digest(closed)
+                and plan["sealSha256"] == sha(raw)
+                and api.private(directory / "seal-intent.json") == canonical(state.intent(plan))
+                and api.private(directory / "receipt.json") == canonical(state.completion(plan)), g.BINDING)
+    return api.document(raw)
+
+
+def g3_open(coordinator, kernel):
+    """Check the host publications from either network namespace before a probe effect."""
+    from tools.semantic_lease_kernel_migration import boot_dispatcher as boot, g3_journal as J
+
+    path = coordinator["bootPointer"]
+    J.require_open(path, boot)
+    require(boot.digest(boot.document(boot.private(path))) == kernel["selectionSha256"], "BOOT_POINTER_CHANGED")
+    ref = coordinator["ownerConfiguration"]
+    owner = boot.document(boot.private(ref["path"], ref["sha256"]))
+    denial = Path(owner["receiptDirectory"]) / (kernel["bootId"] + ".tick-denied.json")
+    require(J.optional(boot, denial) is None, "G3_JOURNAL_DENIED")
+    raw = boot.private(coordinator["journalPath"])
+    require(sha(raw) == kernel["journalSha256"] and J.current_boot_id() == kernel["bootId"],
+            "G3_JOURNAL_DENIED")
+
+
+def g3_journal(coordinator, files, head, *, deadline=None):
+    """Verify one stable publication without contending with the tick's LOCK_NB."""
+    from tools.semantic_lease_kernel_migration import boot_dispatcher as boot, g3_journal as J
+    from tools.semantic_lease_kernel_migration.g3_contract import verify_tick
+    from tools.semantic_provider_r3 import lease_kernel_g3
+
+    bound = files["coordinationJournal"]
+    require(type(bound) is dict and set(bound) == {"path", "sha256"}
+            and I.V.hashed(bound["sha256"]), "C_R3_INPUTS_UNPROVEN")
+    require(files["coordinator"] == coordinator["ownerConfiguration"]
+            and bound["path"] == coordinator["journalPath"], "C_R3_JOURNAL_BINDING_DRIFT")
+    path = coordinator["bootPointer"]
+    journal_path = Path(bound["path"])
+    deadline = deadline if deadline is not None else time.monotonic() + 30
+    for attempt in range(SETTLE_ATTEMPTS):
+        stamp = publication(journal_path)
+        updating = False
+        try:
+            J.require_open(path, boot)
+            pointer_stamp = publication(path)
+            pointer, receipt = boot.sealed_receipt(path)
+            state = lease_kernel_g3.Runtime(receipt, coordinator, boot)
+            policy = state.authenticate(head)
+            updating = state.journal["state"] == "LEASE_UPDATING"
+            require(state.journal["state"] == "LEASE_READY"
+                    and J.optional(boot, state.denial_path) is None, "G3_JOURNAL_DENIED")
+            require(sha(state.raw) == bound["sha256"], "C_R3_JOURNAL_HASH_DRIFT")
+            seal_stamp, admission_stamp = map(publication, (state.seal_path, state.admission_path))
+            seal = g3_seal(state)
+            admission = state.membership(boot.document(boot.private(state.admission_path)))
+            verify_tick(policy, seal, state.read_pair(deadline), admission, int(time.monotonic()))
+            kernel = {"generation": 3, "bootId": state.boot_id, "selectionSha256": boot.digest(pointer),
+                      "journalSha256": bound["sha256"], "sealSha256": boot.digest(seal)}
+            g3_open(coordinator, kernel)
+            require(seal_stamp == publication(state.seal_path)
+                    and admission_stamp == publication(state.admission_path)
+                    and pointer_stamp == publication(path)
+                    and stamp == publication(journal_path), "C_R3_G3_PUBLICATION_CHANGED")
+            return kernel
+        except (OSError, ValueError, I.A.OperationDenied):
+            if attempt + 1 == SETTLE_ATTEMPTS or (not updating and stamp == publication(journal_path)):
+                raise
+            require(time.monotonic() + .1 < deadline, "C_TOTAL_TIMEOUT")
+            time.sleep(.1)
+
+
+def installed(args, observation, reader, *, deadline=None):
     """Same installed runtime loader as operate; link A2 peer to accepted R3 bytes."""
     S = I.native_switch()
     root = I.V.absolute(args.install_root)
@@ -97,19 +190,26 @@ def installed(args, observation, reader):
     require(sha(raw) == observation["configurationSha256"], "C_R3_BINDING_DRIFT")
     auth, epochs = runtime.operation_modules(cfg)
     heads = [runtime.authorization_head(cfg, raw, cid, auth) for cid in sorted(cfg["candidates"])]
-    require(heads[0] == heads[1] and {k: heads[0][k] for k in ("sha256", "sequence", "decision")}
-            == observation["authorization"], "C_R3_BINDING_DRIFT")
-    index, accepted = accepted_inputs(args, heads[0], reader)
+    head = heads[0]
+    authorization = {k: head[k] for k in ("sha256", "sequence", "decision")}
+    if "compositionCeiling" in head["authorization"]:
+        authorization["compositionCeiling"] = head["authorization"]["compositionCeiling"]
+    require(head == heads[1] and authorization == observation["authorization"], "C_R3_BINDING_DRIFT")
+    g3 = head["authorization"]["lease"].get("generation") == 3
+    require(not g3 or args.inputs is not None, "C_R3_G3_EXPLICIT_INPUTS_REQUIRED")
+    index, accepted = accepted_inputs(args, head, reader)
     # Installed, hash-bound preparer supplies the IP executable, not host PATH.
     cid = observation["candidates"]["southbound"]["cid"]
     broker = I.C.document(runtime.bound_bytes(cfg["admissionConfigurations"][cid]))
     template = I.C.document(runtime.bound_bytes(broker["preparerTemplate"]))
     ip_binding = (template["commands"]["ip"], template["commandHashes"]["ip"])
     transport = I.C.document(runtime.bound_bytes(broker["transportBinding"]))
-    if heads[0]['sequence'] >= 25:
-        require(sha(I.C.canonical(transport)) == heads[0]['authorization']['roles']['southbound']['transportSha256'],
+    if I.C.composition_version(head["sequence"], head["authorization"]) >= 25:
+        require(sha(I.C.canonical(transport)) == head['authorization']['roles']['southbound']['transportSha256'],
                 'C_R3_BINDING_DRIFT')
         sup = I.C.document(runtime.bound_bytes(cfg['leaseQuiesce']['configuration']))
+        lease_context = (sup["coordinator"], index["files"], head)
+        kernel = g3_journal(*lease_context, deadline=deadline) if g3 else None
         spec = sup['semanticIngress']
         flows = [f for f in transport['transport'] if f['peerIngress']['kind'] == 'SEMANTIC_PROFILE']
         require(len(flows) == 1 and flows[0]['peerIngress']['declaration'] == spec['profile']
@@ -117,11 +217,17 @@ def installed(args, observation, reader):
         epoch = observation['candidates']['southbound']['epoch']['epoch']
         folder = Path(cfg['registryRoot']) / cid / 'epochs' / str(epoch)
         journal = epochs.current(cfg['registryRoot'], cid)
-        require(journal['authorizationSha256'] == heads[0]['sha256'] and journal['state'] == 'STARTED'
+        require(journal['authorizationSha256'] == head['sha256'] and journal['state'] == 'STARTED'
                 and journal['epoch'] == epoch, 'C_R3_PEER_UNPROVEN')
+        if kernel:
+            require(journal["bootId"] == kernel["bootId"], "C_R3_JOURNAL_BINDING_DRIFT")
         driver = I.C.document(reader.read(str(folder / 'driver.json'), journal['driverHash']))
-        return {'spec': spec, 'nft': sup['coordinator']['nftBinding'], 'epochHash': observation['supervisor']['semanticEpoch'],
-                'footprint': driver['profile']['expectedFootprint']}, ip_binding, transport
+        peer = {'spec': spec, 'nft': sup['coordinator']['nftBinding'], 'epochHash': observation['supervisor']['semanticEpoch'],
+                'footprint': driver['profile']['expectedFootprint']}
+        if kernel:
+            peer["leaseKernel"] = kernel
+            peer["leaseContext"] = lease_context
+        return peer, ip_binding, transport
     documents = {}
     for name, field in (("semanticPeer", "semanticPeer"), ("a2Manifest", "manifest")):
         bound = index["files"][name]
@@ -136,11 +242,23 @@ def installed(args, observation, reader):
 
 def current_semantic(context):
     from tools.semantic_provider_r3.semantic_identity_v25 import (
-        SemanticGate, semantic_command, semantic_digest, semantic_observe)
+        SemanticGate, semantic_digest, semantic_executable, semantic_observe)
+    from tools.semantic_provider_r3.lease_kernel_g3 import read_output
+
+    def read_nft(argv):
+        binding = context['nft']
+        semantic_executable(binding)
+        try:
+            code, raw = read_output([binding['path'], *argv], deadline=time.monotonic() + 5,
+                                    limit=1_048_576, env=I.ENV)
+        finally:
+            semantic_executable(binding)
+        require(code == 0, 'R3_SEMANTIC_COMMAND_UNPROVEN')
+        return raw
+
     spec = context['spec']
     observe = lambda: semantic_observe(spec['profile'], spec['commands'])
-    gate = SemanticGate(spec['table'], spec['profile'],
-                        lambda argv: semantic_command(context['nft'], argv), None)
+    gate = SemanticGate(spec['table'], spec['profile'], read_nft, None)
     first, _ = observe()
     addr = [spec['profile']['ipv4']]
     require(semantic_digest(first) == context['epochHash'] and
@@ -320,7 +438,7 @@ def observation(args, *, output_exists=False, deadline=None):
     r3 = r3_settled(args, output_exists=output_exists, deadline=deadline)
     preconditions(r3)
     reader = I.Reader()
-    peer, ip_binding, transport = installed(args, r3, reader)
+    peer, ip_binding, transport = installed(args, r3, reader, deadline=deadline)
     stable = peer if 'spec' in peer else None
     if stable:
         peer, row = current_semantic(stable)
@@ -347,11 +465,18 @@ def observation(args, *, output_exists=False, deadline=None):
         again, row = current_semantic(stable)
         require(again == peer, 'C_SEMANTIC_IDENTITY_DRIFT')
         state['semantic']['epochSha256'] = stable['epochHash']
+        if "leaseKernel" in stable:
+            kernel = stable["leaseKernel"]
+            require(peer["bootId"] == kernel["bootId"], "C_R3_JOURNAL_BINDING_DRIFT")
+            state["leaseKernel"] = kernel
     else:
         row = semantic(args, peer, ip_binding)
     require(configuration(row) == env, "C_SEMANTIC_CONFIGURATION_DRIFT")
     again = r3_settled(args, output_exists=output_exists, deadline=deadline)
     require(r3_stable(again) == state["r3"], "C_R3_OBSERVATION_DRIFT")
+    if "leaseKernel" in state:
+        require(g3_journal(*stable["leaseContext"], deadline=deadline) == state["leaseKernel"],
+                "C_R3_G3_PUBLICATION_CHANGED")
     return state, ca
 
 
@@ -363,8 +488,10 @@ def proposal(args, state):
 
 
 class Budget:
-    def __init__(self, deadline, clock=time.monotonic, sleep=time.sleep):
+    def __init__(self, deadline, clock=time.monotonic, sleep=time.sleep, before_request=None, before_send=None):
         self.deadline, self.clock, self.sleep = deadline, clock, sleep
+        self.before_request = before_request
+        self.before_send = before_send
         self.last = None
         self.southbound_http = 0
 
@@ -382,10 +509,20 @@ class Budget:
     def begin(self, southbound=False):
         if self.last is not None:
             self.wait(max(0, self.last + 1 - self.clock()))
+        if self.before_request is not None:
+            self.before_request()
         self.remaining()
         if southbound:
             require(self.southbound_http < MAX_HTTP, "C_SOUTHBOUND_REQUEST_LIMIT")
             self.southbound_http += 1
+
+    def check_send(self, deadline):
+        if self.before_send is not None:
+            self.before_send(deadline)
+        if self.before_request is not None:
+            self.before_request()
+        if self.before_send is not None:
+            require(self.clock() < deadline, "C_REQUEST_TIMEOUT")
 
     def finish(self):
         self.last = self.clock()
@@ -492,6 +629,7 @@ class Transport:
         data = b""
         status = None
         connected = False
+        gate_failure = None
         timed_out = threading.Event()
         try:
             # connect() and socket use one absolute deadline, including trickling bodies.
@@ -513,6 +651,11 @@ class Transport:
                            "Content-Type": content_type}
                 if token is not None:
                     headers["Authorization"] = "Bearer " + token
+                try:
+                    self.budget.check_send(deadline)
+                except Exception as error:
+                    gate_failure = error
+                    raise
                 conn.sock.settimeout(max(.001, deadline - time.monotonic()))
                 conn.request(method, path, body=body, headers=headers)
                 conn.sock.settimeout(max(.001, deadline - time.monotonic()))
@@ -546,6 +689,10 @@ class Transport:
             if "timer" in locals():
                 timer.cancel()
             self.budget.finish()
+        if gate_failure is not None:
+            if southbound:
+                self.budget.southbound_http -= 1
+            raise gate_failure
         if timed_out.is_set():
             outcome = "TIMEOUT"
         return {**metadata(status, outcome=outcome, body=data, duration=time.monotonic() - start),
@@ -617,8 +764,9 @@ def first_uri(raw, prefixes=None):
     return inside[0], len(rows)
 
 
-def suite(state, ca, deadline, secret_reader=proc_read, transport_factory=Transport, wall=time.time, identity_check=None):
-    budget = Budget(deadline)
+def suite(state, ca, deadline, secret_reader=proc_read, transport_factory=Transport, wall=time.time,
+          identity_check=None, before_send=None):
+    budget = Budget(deadline, before_request=identity_check, before_send=before_send)
     target, env = state["targets"], state["configuration"]
     transport = transport_factory(state["resolver"]["nameserver"], ca, budget)
     results = {"cases": {}, "secretsRead": 0, "southboundHttpRequests": 0}
@@ -627,7 +775,9 @@ def suite(state, ca, deadline, secret_reader=proc_read, transport_factory=Transp
     try:
         check()
         require(transport.addresses(target["southboundHost"]) == [target["southboundAddress"]], "C_SOUTHBOUND_DNS_DRIFT")
+        check()
         results["tlsPreflight"] = transport.tls(target)
+        check()
         token_ips = transport.addresses(target["tokenHost"])
         if not target["tokenTls"]:
             require(all(any(ipaddress.ip_address(ip) in ipaddress.ip_network(net) for net in target["backendSubnets"])
@@ -715,7 +865,46 @@ def check_process(proof, boot):
         raise I.A.OperationDenied(code) from None
 
 
-def child_probe(state, ca, deadline):
+def child_lease_check(args, state, deadline):
+    if "leaseKernel" not in state:
+        return None
+    installed_peer, _, _ = installed(args, state["r3"], I.Reader(), deadline=deadline)
+    kernel = state["leaseKernel"]
+    require(installed_peer.get("leaseKernel") == kernel, "C_R3_G3_PUBLICATION_CHANGED")
+    return installed_peer["leaseContext"]
+
+
+def probe_in_namespace(args, state, ca, deadline, netfd):
+    proof, boot_id = state["semantic"]["generation"], state["semantic"]["bootId"]
+    # Live nft is observed in the host namespace, after the claim and fork.
+    check_process(proof, boot_id)
+    lease = child_lease_check(args, state, deadline)
+    kernel = state.get("leaseKernel")
+
+    def check():
+        check_process(proof, boot_id)
+        if lease is not None:
+            g3_open(lease[0], kernel)
+
+    with nullcontext() if lease is None else open("/proc/thread-self/ns/net", "rb") as host:
+        def verify_before_send(request_deadline):
+            # The connected socket stays in the Semantic namespace. Only the
+            # calling thread returns to the host for the live nft read.
+            os.setns(host.fileno(), 0)
+            try:
+                require(g3_journal(*lease, deadline=request_deadline) == kernel,
+                        "C_R3_G3_PUBLICATION_CHANGED")
+            finally:
+                os.setns(netfd, 0)
+
+        os.setns(netfd, 0)
+        require(os.stat("/proc/self/ns/net").st_ino == proof["namespaceInode"], "C_SEMANTIC_IDENTITY_DRIFT")
+        check()
+        return suite(state, ca, deadline, identity_check=check,
+                     before_send=verify_before_send if lease is not None else None)
+
+
+def child_probe(state, ca, deadline, *, args=None):
     """Fork once. Only the child enters the pinned netns and reads the secret."""
     pid = state["semantic"]["generation"]["pid"]
     netfd = os.open(f"/proc/{pid}/ns/net", os.O_RDONLY | os.O_CLOEXEC)
@@ -742,11 +931,7 @@ def child_probe(state, ca, deadline):
                 raise I.A.OperationDenied("C_TOTAL_TIMEOUT")
             signal.signal(signal.SIGALRM, expired)
             signal.setitimer(signal.ITIMER_REAL, max(.001, deadline - time.monotonic()))
-            check = lambda: check_process(proof, state["semantic"]["bootId"])
-            check()
-            os.setns(netfd, 0)
-            require(os.stat("/proc/self/ns/net").st_ino == proof["namespaceInode"], "C_SEMANTIC_IDENTITY_DRIFT")
-            result = suite(state, ca, deadline, identity_check=check)
+            result = probe_in_namespace(args, state, ca, deadline, netfd)
         except Exception as error:
             result = {"held": True, "reason": I.public(error), "secretsRead": 0,
                       "southboundHttpRequests": 0, "cases": {}, "failedCases": list(CASES)}
@@ -785,7 +970,7 @@ def child_probe(state, ca, deadline):
 
 
 def apply(args, plan, report, observe=None, run=None, deadline=None):
-    observe, run = observe or observation, run or child_probe
+    observe = observe or observation
     deadline = deadline or time.monotonic() + TOTAL_SECONDS
     require(args.plan_sha256 == plan["planSha256"], "C_PLAN_DIGEST_CHANGED")
     before, ca = observe(args, deadline=deadline)
@@ -797,7 +982,10 @@ def apply(args, plan, report, observe=None, run=None, deadline=None):
     I.write_once(output / "probe-claim.json", canonical(plan), report)
     report["before"] = before
     try:
-        report.update(run(before, ca, deadline - 60))  # reserve readback within the same 15 minutes
+        # Reserve readback within the same 15 minutes.
+        result = (child_probe(before, ca, deadline - 60, args=args) if run is None
+                  else run(before, ca, deadline - 60))
+        report.update(result)
     except Exception as error:
         report.update(reason=I.public(error), failedCases=list(CASES))
     try:

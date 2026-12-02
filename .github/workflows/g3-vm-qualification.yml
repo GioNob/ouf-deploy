@@ -13,6 +13,8 @@ on:
       - 'scripts/observe-semantic-lease-kernel-g3.py'
       - 'docs/OUF_G3_VM_QUALIFICATION.md'
       - 'tools/semantic_lease_kernel_migration/**'
+      - 'tools/semantic_provider_c/probe.py'
+      - 'scripts/probe-semantic-provider-c.py'
       - 'tools/semantic_provider_r3/compose.py'
       - 'tools/semantic_provider_r3/install_common.py'
       - 'tools/semantic_provider_r3/lease_kernel_g3.py'
