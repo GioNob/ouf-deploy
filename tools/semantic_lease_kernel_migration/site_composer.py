@@ -287,10 +287,13 @@ def generation_scope(systemctl, parent, python, dispatcher, pointer):
                and not any(hierarchy.is_relative_to(path) or path.is_relative_to(hierarchy) for path in targets),
                "G2_HOST_CGROUP_HIERARCHY_HIDDEN")
         protected = PROTECT_SYSTEM_PATHS.get(values["ProtectSystem"])
-        # ExecStartPre inherits Docker's mount restrictions. ReadWritePaths can
-        # exempt a subtree from ProtectSystem, but cannot make its backing mount writable.
-        B.need(protected is not None
-               and (covered(parent, values["ReadWritePaths"]) or key == "docker" and not covered(parent, protected))
+        B.need(protected is not None, "G2_GENERATION_PARENT_NOT_WRITABLE")
+        protected_parent = next((B.safe(path) for path in protected.split() if covered(parent, path)), None)
+        # A ProtectSystem mount takes precedence over ReadWritePaths at the same path.
+        writable = any(covered(parent, entry)
+                       and (protected_parent is None or protected_parent in B.safe(entry.removeprefix("-")).parents)
+                       for entry in values["ReadWritePaths"].split())
+        B.need((writable or key == "docker" and protected_parent is None)
                and not covered(parent, values["ReadOnlyPaths"])
                and not any(parent.is_relative_to(path) for path in targets)
                and (values["ProtectHome"] == "no" or not covered(parent, "/home /root /run/user"))

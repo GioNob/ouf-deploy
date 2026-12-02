@@ -804,3 +804,7 @@ Il composer verifica testa, claim, indice, selezione di boot, input volatile e f
 ## 2 dicembre 2026 · sprint-03/63q-b · correzioni dalla review
 
 Il composer mantiene i lock non bloccanti CID, autorizzazioni e coordinatore fino alla pubblicazione. Esegue i binari verificati dai descrittori e pubblica nella directory già aperta. Verifica la closure g2, i comandi systemd caricati e la visibilità del cgroup host. Il caso `g3/compose-site` conta le richieste Engine e verifica scritture, contese e sostituzioni. Passano 100 test g3 e 18 del banco locale. La qualifica nel guest resta pendente. [Scenario VM](OUF_G3_VM_QUALIFICATION.md#scenari-del-kernel-g3)
+
+## 2 dicembre 2026 · sprint-03/63q-d · prefisso scrivibile systemd
+
+Con `ProtectSystem=full`, il composer rifiuta `ReadWritePaths=/etc` e accetta `/etc/ouf` per la directory di generazione sottostante. Passano i 12 test locali del composer. La qualifica nel guest resta pendente.
