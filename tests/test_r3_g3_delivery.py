@@ -26,7 +26,8 @@ OUTSIDE = "notes.txt"
 OUTSIDE_BODY = b"reference\n"
 BASH = shutil.which("bash")
 ENTRIES = (
-    "issue-semantic-provider-operation-authorization",
+    "compose-semantic-lease-kernel-g3", "issue-semantic-provider-operation-authorization",
+    "observe-semantic-lease-kernel-g3",
     "upgrade-semantic-provider-r3", "operate-semantic-provider-r3", "probe-semantic-provider-c",
     "reboot-receipt",
 )
@@ -284,13 +285,16 @@ runpy.run_module("tools.semantic_lease_kernel_migration.g3_reconcile", run_name=
 """, "--help")
             python("-c", """
 from pathlib import Path
-import sys
+import sys, types
 sys.path.insert(0, ".")
-from tools.semantic_provider_r3 import compose, volatile_restore
+from tools.semantic_provider_r3 import compose, install_common, volatile_restore
 from tools.semantic_lease_kernel_migration.native_g3 import NativeG3
 paths = compose.transition_inputs(compose.DATA_INPUTS_V25)[1]
 assert all(Path(p).is_file() for p in paths)
 assert callable(volatile_restore.historical().V1.main)
+if sys.platform == "win32":
+    sys.modules["fcntl"] = types.ModuleType("fcntl")
+assert callable(install_common.native_switch().custody)
 assert NativeG3
 """)
 

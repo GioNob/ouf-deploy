@@ -195,7 +195,7 @@ L’emittente usa il flock del dispatcher incluso nella consegna v37.
 
 ## Consegna del sorgente al pin · 63o
 
-Prima dello stop, eseguire come root il [wrapper di consegna](../ops/vps/r3-g3-delivery.sh) dalla copia approvata dello strumento. Verificare anche il suo helper Python e l'elenco dei sorgenti contro il [sigillo dei tre file](../tests/fixtures/r3-g3-delivery-tool-sha256.json). Il pin completo approvato dall'operatore identifica il checkout **sorgente**. Per la finestra del fascicolo è `adcd9d3122f61b1de490a065e54b75b4016e2aea`. Il percorso del wrapper può appartenere a una revisione distinta.
+Prima dello stop, eseguire come root il [wrapper di consegna](../ops/vps/r3-g3-delivery.sh) dalla copia approvata dello strumento. Verificare anche il suo helper Python e l'elenco dei sorgenti contro il [sigillo dei tre file](../tests/fixtures/r3-g3-delivery-tool-sha256.json) della stessa revisione. Il pin completo approvato dall'operatore identifica il checkout **sorgente**. La ricevuta 63o da 142 file abbina il pin `adcd9d3122f61b1de490a065e54b75b4016e2aea` allo strumento della revisione `d409a277`. L'elenco del lotto g3 richiede il pin approvato che contiene anche observer e composer.
 
 ```bash
 set -euo pipefail
@@ -206,7 +206,7 @@ OUF_PYTHON="$PY" bash "$DELIVERY_WRAPPER" \
 
 `PY` è il Python assoluto verificato dal custode. Usare un checkout locale fidato, accessibile a root e raggiunto senza symlink in alcun componente di `--repo`. L'indice e tutti i file tracciati del checkout devono corrispondere al pin, byte per byte per i contenuti. Il wrapper rifiuta i flag `assume-unchanged` e `skip-worktree` e richiede terminatori LF per i file dell'[elenco](../ops/vps/r3-g3-delivery.sources). `DELIVERY_PARENT` deve essere una directory esistente fuori dal checkout, su un percorso assoluto senza symlink e con antenati root:root scrivibili solo da root.
 
-La consegna legge i blob locali e pubblica atomicamente `$DELIVERY_PARENT/$PIN`, con directory root:root `0700` e file root:root `0600`. L'elenco copre D-050 g2→g3 e ritorno, issue e upgrade con `--lease-transition`, finalize tramite la CLI di migrazione, operate, il modulo `g3_reconcile` e le CLI A4 del fascicolo. Profili, autorità, osservatore live e binding installati vengono forniti dai rispettivi custodi.
+La consegna legge i blob locali e pubblica atomicamente `$DELIVERY_PARENT/$PIN`, con directory root:root `0700` e file root:root `0600`. L'elenco del lotto copre D-050 g2→g3 e ritorno, issue e upgrade con `--lease-transition`, finalize tramite la CLI di migrazione, operate, il modulo `g3_reconcile`, observer, composer e le CLI A4 del fascicolo. Profili, autorità, launcher privato dell'osservatore e binding installati vengono forniti dai rispettivi custodi.
 
 `delivery-manifest.json` contiene `schema: "ouf.r3-g3-delivery/v1"`, `commit` e `files`, ordinati per percorso relativo. L'output JSON del wrapper fornisce `delivery` e `deliveryManifest` con `path` assoluto e `sha256` dei byte del manifesto. Approvare il digest e usare questi due campi nell'indice privato del blocco 01. Una ripetizione verifica file, albero e permessi e restituisce lo stesso binding. Una divergenza nella directory esistente blocca la consegna e conserva l'albero per l'esame.
 

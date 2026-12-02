@@ -372,6 +372,50 @@ class G3ScenarioTests(unittest.TestCase):
                     ready.add(name)
         self.assertCountEqual(matrix, ready)
 
+    def test_feature_scenarios_prepare_the_cohort_once(self):
+        vm = self.scenario_module
+        cgroups, bindings, coordinator, owner = object(), object(), object(), object()
+        observed = {"bootId": FIRST, "journal": {}, "cohort": {}, "nft": {},
+                    "digests": {"journal": "journal", "seal": "seal"},
+                    "supervisor": {"ActiveState": "active"}, "supervisorState": "WAITING",
+                    "invocations": {"guard": 1, "docker": 1}}
+        stop = {"status": vm.operate.SUCCESS["stop"], "dockerStopRequests": len(vm.ROLES)}
+        probe = {"passed": True, "kernel": {"bootId": FIRST, "journalSha256": "journal"}}
+        proc = Mock()
+        proc.read_text.return_value = "systemd\n"
+        with tempfile.TemporaryDirectory() as temp:
+            for case, detail in (("governed-stop", "cProbe"), ("live-observer", "operateStop"),
+                                 ("compose-site", "composeSite")):
+                with self.subTest(case=case):
+                    flows = Mock()
+                    flows.create_cohort.return_value = cgroups
+                    flows.load_context.return_value = (coordinator, owner)
+                    flows.snapshot.return_value = observed
+                    flows.governed_stop.return_value = stop
+                    flows.c_probe.stage_assets.return_value = bindings
+                    flows.c_probe.run_phase.return_value = probe
+                    flows.composer.run.return_value = {"passed": True}
+                    live = case == "live-observer"
+                    with (patch.dict(sys.modules, c_probe_fixture=flows.c_probe,
+                                     live_observer=flows.observer, compose_site=flows.composer),
+                          patch.multiple(vm, ROOT=Path(temp), Path=Mock(return_value=proc),
+                                         command=flows.command, create_cohort=flows.create_cohort,
+                                         stage=flows.stage, install_units=flows.install_units,
+                                         install_refresh_import=flows.install_refresh_import,
+                                         load_context=flows.load_context, snapshot=flows.snapshot,
+                                         start=flows.start, governed_stop=flows.governed_stop,
+                                         boot_id=lambda: FIRST, running=lambda _: True, populated=lambda _: True,
+                                         stopped=lambda _: True, empty=lambda _: True, closed=lambda *_: True,
+                                         stop_matches=lambda *_: True)):
+                        _, details, checks = vm.pre(case)
+                    flows.create_cohort.assert_called_once_with()
+                    flows.stage.assert_called_once_with(cgroups, live=live,
+                                                        c_bindings=bindings if case == "governed-stop" else None)
+                    flows.install_units.assert_called_once_with(live=live)
+                    self.assertIn(detail, details)
+                    self.assertEqual("cProbe" in details, case == "governed-stop")
+                    self.assertTrue(all(checks.values()))
+
     def test_manifest_includes_real_sources_and_phase_scripts(self):
         suite, spec = contract("g3/nft-before-pointer-cas")
         self.assertEqual(spec["cases"]["nft-before-pointer-cas"], "reset")
@@ -379,7 +423,7 @@ class G3ScenarioTests(unittest.TestCase):
             dest = Path(temp) / "scenario"
             manifest = dict(line.split("  ", 1)[::-1] for line in stage_suite(suite, dest).splitlines())
             for name in ("pre.sh", "post.sh", "probe.sh", "migration-63l.sh", "migration_63l.py",
-                         "live_observer.py", "plan_trace.py"):
+                         "delivery_check.py", "live_observer.py", "plan_trace.py", "compose_site.py",
                          "c_probe_fixture.py", "source/scripts/probe-semantic-provider-c.py"):
                 self.assertIn(name, manifest)
             for name in (suite / "sources.txt").read_text().splitlines():
@@ -396,11 +440,15 @@ observe.ROOT = Path(sys.argv[1])
 from migration_63l import BeforePointerCAS, InterruptedMigration
 from scenario import load_supervisor
 from live_observer import head
-from tools.semantic_lease_kernel_migration import g3_observer
+from tools.semantic_lease_kernel_migration import g3_observer, site_composer
 from tools.semantic_provider_r3 import install_common
 assert callable(head) and callable(g3_observer.main)
+assert callable(site_composer.main)
 if sys.platform == "win32":
     sys.modules["fcntl"] = types.ModuleType("fcntl")
+else:
+    from compose_site import run as compose
+    assert callable(compose)
 assert callable(install_common.native_switch().custody)
 from c_probe_fixture import ENTRYPOINT
 assert ENTRYPOINT.is_file()

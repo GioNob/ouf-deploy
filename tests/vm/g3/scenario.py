@@ -137,8 +137,7 @@ def fixture_kernel(table):
                                "resolutionEvidenceRef": "fresh", "allowedPrivateAddresses": [ADDRESS]}]}
 
 
-def stage(cgroups, *, live=False):
-def stage(cgroups, c_bindings=None):
+def stage(cgroups, *, live=False, c_bindings=None):
     for name in ("receipts", "seals", "issuer", G3_STATUS.parent.name):
         (ROOT / name).mkdir(mode=0o700)
     for name in ("adapter.lock", "southbound.lock", "common.lock"):
@@ -185,10 +184,7 @@ def stage(cgroups, c_bindings=None):
     else:
         owner_hash = put(ROOT / "owner", owner)
         current = publish_head({"ownerConfigurationSha256": owner_hash, "projection": g.PROJECTION,
-                                "footprint": footprint}, "OPERATE", None)
-    owner_hash = put(ROOT / "owner", owner)
-    current = publish_head({"ownerConfigurationSha256": owner_hash, "projection": g.PROJECTION,
-                            "footprint": footprint}, "OPERATE", None, c_bindings)
+                                "footprint": footprint}, "OPERATE", None, c_bindings)
     boot = boot_id()
     boot_config = {"kernel": kernel, "nftPath": nft["path"], "lockFile": owner["commonLockFile"],
                    "head": current, "expectedFootprint": footprint, "projection": g.PROJECTION}
@@ -500,38 +496,34 @@ def stop_matches(marker, pre, result_sha):
 def pre(case):
     command("systemctl", "mask", "--now", "nftables.service")
     live = case == "live-observer"
-    stage(create_cohort(), live=live)
-    install_units(live=live)
-    cgroups = create_cohort()
-    if case == "governed-stop":
-        from c_probe_fixture import stage_assets
-        stage(cgroups, stage_assets())
-    else:
-        stage(cgroups)
     cgroups = create_cohort()
     details = {}
+    c_bindings = None
+    if case == "governed-stop":
+        from c_probe_fixture import stage_assets
+
+        c_bindings = stage_assets()
     if case == "compose-site":
         from compose_site import run as compose_site
 
         details["composeSite"] = compose_site(Path("/etc/g3-vm-compose-site"), ROOT / "source", IMAGE)
-    stage(cgroups)
-    install_units()
+    stage(cgroups, live=live, c_bindings=c_bindings)
+    install_units(live=live)
     install_refresh_import()
     coordinator, owner = load_context()
     baseline = snapshot()
-    details = {}
     if case in ("governed-stop", "active-reboot", "lease-ready-reset", "live-observer"):
-    if case in ("governed-stop", "active-reboot", "lease-ready-reset"):
         details["start"] = start(coordinator, owner)
         details["activeObservation"] = snapshot()
+    if case == "governed-stop":
+        from c_probe_fixture import run_phase
+
+        details["cProbe"] = run_phase(coordinator, "pre")
     if case in ("governed-stop", "live-observer"):
         if live:
             import live_observer
 
             active = live_observer.active_generations(details["activeObservation"]["cohort"])
-    if case == "governed-stop":
-        from c_probe_fixture import run_phase
-        details["cProbe"] = run_phase(coordinator, "pre")
         details["operateStop"] = governed_stop()
         stop_receipt = ROOT / "stop.json"
         details["stop"] = load(stop_receipt) if stop_receipt.is_file() else {}
@@ -547,13 +539,15 @@ def pre(case):
     if case in ("governed-stop", "live-observer"):
         active = details["activeObservation"]
         case_ok = (case_ok and running(active) and populated(active)
-                   and details["cProbe"]["passed"]
-                   and details["cProbe"]["kernel"]["bootId"] == active["bootId"]
-                   and details["cProbe"]["kernel"]["journalSha256"] == active["digests"]["journal"]
                    and details["operateStop"]["status"] == operate.SUCCESS["stop"]
                    and details["operateStop"]["dockerStopRequests"] == len(ROLES)
                    and stop_matches(details["stop"], active, after["digests"]["journal"])
                    and after["nft"] == baseline["nft"] and after["digests"]["seal"] == baseline["digests"]["seal"])
+        if case == "governed-stop":
+            probe = details["cProbe"]
+            case_ok = (case_ok and probe["passed"]
+                       and probe["kernel"]["bootId"] == active["bootId"]
+                       and probe["kernel"]["journalSha256"] == active["digests"]["journal"])
     if case == "compose-site":
         case_ok = case_ok and details["composeSite"]["passed"]
     return after, details, {

@@ -52,7 +52,8 @@ def exercise_delivery(root):
         blob = subprocess.check_output(["git", "-C", repo, "cat-file", "blob", f"{pin}:{row['path']}"],
                                        timeout=5)
         assert file.read_bytes() == blob and hashlib.sha256(blob).hexdigest() == row["sha256"]
-    for entry in ("migrate-semantic-lease-kernel", "issue-semantic-provider-operation-authorization",
+    for entry in ("compose-semantic-lease-kernel-g3", "migrate-semantic-lease-kernel",
+                  "observe-semantic-lease-kernel-g3", "issue-semantic-provider-operation-authorization",
                   "upgrade-semantic-provider-r3", "operate-semantic-provider-r3",
                   "probe-semantic-provider-c", "reboot-receipt"):
         subprocess.run([sys.executable, "-I", "-B", tree / f"scripts/{entry}.py", "--help"],

@@ -42,20 +42,21 @@ Per D-082 registrare nella matrice ID, caso, fase, data UTC, commit, link al run
 
 ## Scenari del kernel g3
 
-Gli otto casi eseguono il dispatcher sigillato. Il servizio guard e `ExecStartPre` di Docker chiamano lo stesso dispatcher e devono riuscire entrambi. Sette casi partono con g3 già selezionata e conservano la selezione fra i boot. Il caso del CAS parte con g2 e cambia la selezione durante la ripresa nel secondo boot.
+I nove casi eseguono il dispatcher sigillato. Il servizio guard e `ExecStartPre` di Docker chiamano lo stesso dispatcher e devono riuscire entrambi. Otto casi conservano la selezione g3 fra i boot. Il caso del CAS parte con g2 e cambia la selezione durante la ripresa nel secondo boot.
+
 `g3/compose-site` verifica il composer 63q prima del normale percorso di
 reboot g3. Usa una testa g2 firmata con una chiave effimera, una closure g2
 completa, i due ingressi systemd e due CID Docker vivi su cgroup v2. Confronta
 le foglie con `/proc`, verifica i due JSON e l'impronta mostrata all'operatore.
-Prova i dinieghi per claim duplicato, closure incompleta, contesa dei lock,+drift di `ExecStartPre` e gerarchia cgroup nascosta. Un proxy Unix conta le
+Prova i dinieghi per claim duplicato, closure incompleta, contesa dei lock,
+drift di `ExecStartPre`, gerarchia cgroup nascosta e directory di generazione
+protetta. Un proxy Unix conta le
 richieste al vero Engine e `strace` verifica i percorsi scritti dal composer,
 compresi i temporanei previsti dalla verifica delle firme. Le prove di
 sostituzione controllano il binario e la directory già aperti. Si avvia con
 `bash tests/vm/run-scenario.sh g3/compose-site`.
 I test portabili del composer sono in
 `tests/test_semantic_lease_kernel_g3_site_composer.py`.
-
-I sette casi eseguono il dispatcher sigillato. Il servizio guard e `ExecStartPre` di Docker chiamano lo stesso dispatcher e devono riuscire entrambi. Sei casi partono con g3 già selezionata e conservano la selezione fra i boot. Il caso del CAS parte con g2 e cambia la selezione durante la ripresa nel secondo boot.
 
 Nei casi con g3 già selezionata, la fixture pubblica `initialSeal` sul primo boot e fornisce epoche di test e risoluzioni DNS. `g3/live-observer` usa una catena firmata. Gli altri casi usano testa e successione per digest. Il servizio R3 pubblica lo stato persistente. Il tick g3 apre il lease e il coordinatore R3 lo chiude. L’immagine locale dei container nasce da BusyBox statico installato via APT. Docker crea due CID con restart policy `no` e rete `none`. Il runtime OCI dei due CID invoca il gate prima di `runc create`. Il guard osserva i loro cgroup reali. Un terzo container con il runtime ordinario verifica la readiness via HTTP sulla propria loopback.
 
@@ -69,6 +70,7 @@ Nei casi con g3 già selezionata, la fixture pubblica `initialSeal` sul primo bo
 | `g3/revoked-head` | Testa di test OPERATE e selezione g3 quiescente. | Reboot pulito e riconciliazione. Con journal `QUIESCED` si qualifica il contesto di invio, poi si pubblica la testa STOP successiva. | Il gate di `operate` rilegge STOP e restituisce `OPERATION_NOT_OPERATE` con zero POST. CID fermi, journal, tabelle e ricevute coincidono con l’osservazione prima della revoca. |
 | `g3/live-observer` | Firma Ed25519 effimera, avvio dei due CID, riscontro delle foglie vive e stop governato. La fixture conserva le epoche terminali dei PID osservati. | Reboot pulito e supervisore `WAITING`. Verifica il diniego con il guard distinto occupato, poi lancia l'osservatore direttamente e da `g3_reconcile` con i lock ereditati. | Confronta il JSON con testa, owner, impronta e boot attesi, verifica gli effetti del plan e l'apply. Pubblica lo STOP firmato e verifica il diniego `OPERATION_NOT_OPERATE` con stdout vuoto e stato osservato invariato a parte la testa. |
 | `g3/same-boot-replacement` | Generazione g3 quiescente. | Reboot pulito, ricostruzione e riconciliazione. Si apre il lease e un tick popola la coppia. | Nello stesso secondo boot si ricrea la coppia con la stessa politica e handle nuovi. Il tick rifiuta con `G3_SEAL_DRIFT` prima del batch di rinnovo, conserva sigillo e ammissione e registra `BLOCKED`. |
+| `g3/compose-site` | Verifica del composer su una fixture g2 firmata, poi selezione g3 quiescente. | Reboot pulito con g3 selezionata, ricostruzione a set vuoti e supervisore `WAITING`. | Riconciliazione, start e tick sulla stessa testa. La ricevuta post verifica l'esito del composer registrato in pre. |
 
 Nel caso `g3/live-observer`, `strace` segue il processo del `plan` e i figli. La ricevuta include i conteggi delle due GET `inspect` per CID, delle richieste di metadati Docker e delle aperture temporanee dei lettori già installati. Il controllo richiede snapshot uguali, nessun'altra richiesta all'Engine e nessuna scrittura di file fuori dalle operazioni temporanee attese, comprese quelle del verificatore di firma. La traccia grezza resta effimera nel guest.
 
@@ -109,6 +111,7 @@ Il caso usa nft, systemd, Docker, il dispatcher, i runner g2 e g3, i lock e il w
 python3 -I -B -m unittest discover -s tests -p 'test_g3_vm_harness.py'
 python3 -I -B -m unittest discover -s tests -p 'test_r3_g3_delivery.py'
 python3 -I -B -m unittest discover -s tests -p 'test_semantic_lease_kernel_g3_observer.py'
+python3 -I -B -m unittest discover -s tests -p 'test_semantic_lease_kernel_g3_site_composer.py'
 ```
 
 Le suite controllano il protocollo, il manifesto delle sorgenti, la matrice, le letture SSH e i dinieghi dell'osservatore. Il test di passaggio dei descrittori flock richiede Linux con UID root. I risultati con Docker, systemd e nft reali si registrano dopo il giro ospitato.

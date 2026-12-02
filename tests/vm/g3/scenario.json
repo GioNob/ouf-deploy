@@ -7,7 +7,6 @@
     "nft-before-pointer-cas": "reset",
     "revoked-head": "clean",
     "live-observer": "clean",
-    "same-boot-replacement": "clean"
     "same-boot-replacement": "clean",
     "compose-site": "clean"
   },

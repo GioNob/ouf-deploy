@@ -78,14 +78,11 @@ jobs:
           packages_sha256=$(printf '%s\n' "$APT_PACKAGES" | sha256sum | cut -d ' ' -f1)
           echo "image=g3-vm-qcow2-$image_sha512" >> "$GITHUB_OUTPUT"
           echo "packages=g3-vm-deb-${ImageOS}-${ImageVersion}-$packages_sha256" >> "$GITHUB_OUTPUT"
-      - name: Verify receipt and timeout logic
+      - name: Verify offline harness, delivery, observer and composer
         run: |
           python3 -I -B -m unittest discover -s tests -p 'test_g3_vm_harness.py'
           python3 -I -B -m unittest discover -s tests -p 'test_r3_g3_delivery.py'
           sudo python3 -I -B -m unittest discover -s tests -p 'test_semantic_lease_kernel_g3_observer.py'
-      - name: Verify receipt, timeout and composer logic
-        run: |
-          python3 -I -B -m unittest discover -s tests -p 'test_g3_vm_harness.py'
           python3 -I -B -m unittest discover -s tests -p 'test_semantic_lease_kernel_g3_site_composer.py'
       - name: Restore cloud image cache
         id: cloud_image

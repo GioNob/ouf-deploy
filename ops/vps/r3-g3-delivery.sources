@@ -1,5 +1,7 @@
+scripts/compose-semantic-lease-kernel-g3.py
 scripts/issue-semantic-provider-operation-authorization.py
 scripts/migrate-semantic-lease-kernel.py
+scripts/observe-semantic-lease-kernel-g3.py
 scripts/operate-semantic-provider-r3.py
 scripts/prepare-semantic-provider-b1-rootfs-v3.py
 scripts/prepare-semantic-provider-b1-rootfs.py
@@ -51,10 +53,13 @@ tools/semantic_lease_kernel_migration/cli.py
 tools/semantic_lease_kernel_migration/g3_contract.py
 tools/semantic_lease_kernel_migration/g3_install_profile.py
 tools/semantic_lease_kernel_migration/g3_journal.py
+tools/semantic_lease_kernel_migration/g3_observer.py
+tools/semantic_lease_kernel_migration/g3_observer_locks.py
 tools/semantic_lease_kernel_migration/g3_reconcile.py
 tools/semantic_lease_kernel_migration/migration.py
 tools/semantic_lease_kernel_migration/native.py
 tools/semantic_lease_kernel_migration/native_g3.py
+tools/semantic_lease_kernel_migration/site_composer.py
 tools/semantic_lease_kernel_migration/transition_g3.py
 tools/semantic_lease_recovery/activation_core.py
 tools/semantic_lease_recovery/activation_core_v2.py
@@ -140,3 +145,7 @@ tools/semantic_runtime_v52/semantic_provider_docker_runtime_v52.py
 tools/semantic_stopped_rootfs/rootfs_difference_report.py
 tools/semantic_stopped_rootfs/rootfs_image_equivalence.py
 tools/semantic_stopped_rootfs/stopped_rootfs_comparison.py
+tools/semantic_transaction_profiles/assemble_provider_profiles.py
+tools/semantic_transaction_profiles/authenticate_provider_transaction.py
+tools/semantic_transaction_profiles/guarded_runtime_switch.py
+tools/semantic_transaction_profiles/publish_provider_transaction.py

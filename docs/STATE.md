@@ -4,6 +4,35 @@
 
 Il selettore condiviso da moduli, Gateway e ammissione Semantic applica il fallback solo se `run.pull_requests` è vuota. Richiede la PR unita nel repository approvato, lo stesso ramo della run e la creazione della run entro il merge. L’elenco `state=all` per il ramo deve contenere soltanto la PR attesa, con numero, SHA e repository di testa corrispondenti. Entrambi i lettori rifiutano una risposta con altre pagine. Per Java e Semantic si applicano i controlli sul commit e sull’albero testati. Passano 93 test dei moduli con il timestamp gzip fissato in memoria nella fixture MCP, 66 di Gateway e 40 di Semantic. Saltate 24 prove native. La verifica in esercizio resta pendente. [Selettore](../tools/module_release/provenance.py) · [Test](../tests/test_module_release.py)
 
+## Sprint 03 · integrazione del lotto g3
+
+Il lotto riunisce consegna, osservatore live, composer e sonda C. La matrice contiene nove scenari g3 e tre r058. La chiusura VPS verificata offline comprende 151 sorgenti, incluse le dipendenze caricate a runtime. Restano la qualifica nel guest a due boot e le prove VPS. [Banco VM](OUF_G3_VM_QUALIFICATION.md#scenari-del-kernel-g3)
+
+## Sprint 03/63o · consegna del sorgente g3 al pin
+
+Il wrapper prepara dai blob LF del pin un albero root:root con manifesto e binding per il fascicolo. Le prove locali coprono i rifiuti, il sigillo dello strumento e la chiusura isolata delle CLI. Il caso VM del CAS include ora la consegna nativa e il controllo della ripetizione. Restano la prova del guest e la consegna operativa. [Contratto](OUF_SEMANTIC_LEASE_KERNEL_G3.md#consegna-del-sorgente-al-pin--63o)
+
+La revisione 63o-b verifica l'intero indice e i contenuti tracciati al pin, rifiuta i flag di esclusione Git e controlla ogni componente di `--repo` prima di risolverlo. Il frammento del blocco 02 nel contratto legge il manifesto JSON e verifica i digest della consegna. [Prove](../tests/test_r3_g3_delivery.py)
+
+## Sprint 03/63p · osservatore live g3
+
+Il candidato locale autentica la testa R3 e osserva i due CID, le foglie cgroup v2, le epoche terminali e il supervisore sotto i lock di D-050. La revisione 63p-b richiede un guard esplicito, rifiuta mount sovrapposti alle foglie ed esegue il launcher dai byte sigillati in memoria con stdout su pipe. Il banco traccia richieste Docker e scritture transitorie del plan oltre al confronto dello stato. Con 63p-c riconosce le richieste via alias del socket Docker tramite `st_dev` e `st_ino`. Restano la qualifica Linux del caso `g3/live-observer` e il pin della consegna operativa. [Contratto](OUF_SEMANTIC_LEASE_KERNEL_G3.md#riconciliazione) · [Banco VM](OUF_G3_VM_QUALIFICATION.md#scenari-del-kernel-g3)
+
+## Sprint 03/63q · composizione degli input g3
+
+Il composer raccoglie in lettura i binding installati g2/R3 prima dello
+stop e pubblica `site.json`, `g3-profile.json` e l'impronta da approvare.
+La revisione 63q-b tiene i lock CID, autorizzazioni e coordinatore fino alla
+pubblicazione, verifica la closure g2 e controlla i due ingressi systemd.
+La revisione 63q-d richiede un `ReadWritePaths` strettamente più specifico
+della directory coperta da `ProtectSystem`. Passano i 12 test locali del composer.
+La qualifica del caso `g3/compose-site` nel guest e la prova sui binding
+effettivi restano pendenti. [Comando e contratto](OUF_SEMANTIC_LEASE_KERNEL_MIGRATION.md#comporre-gli-input-privati-della-finestra)
+
+## Sprint 03/63r · sonda C per A4 su g3
+
+La revisione 63r-c ricontrolla sigillo, ammissione e membri nft nel namespace host prima di ogni invio HTTP, anche dopo l'attesa di N4. La sonda legge i listati nft via pipe con limite e timeout, senza acquisire il lock comune. Il caso VM `g3/governed-stop` invoca plan e apply della CLI sui due boot e verifica il diniego dell'indice e del piano precedenti. Restano aperte la ricevuta VM e la qualifica A4 sul VPS. [Blocchi A4 g3](OUF_PLATFORM_REBOOT.md#a4-g3--sonda-c)
+
 ## Sprint 03/63n · scenari g3 nel banco VM
 
 Lo stop governato e il reboot da ACTIVE verificano la chiusura prodotta dal supervisore R3 e l’archiviazione del runner g3. Il caso di revoca passa dal gate di invio all’Engine con journal riconciliato e attende `OPERATION_NOT_OPERATE` con zero POST. Nel taglio fra nft e CAS, la persistenza dei file della migrazione dipende dalle sincronizzazioni del writer 63l. L’harness locale passa. La qualifica VM di questa revisione è pendente. [Guida del banco](OUF_G3_VM_QUALIFICATION.md#scenari-del-kernel-g3) · [Report 63n-d](../report-63n-d.md)
