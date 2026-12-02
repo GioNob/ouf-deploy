@@ -56,16 +56,16 @@
   "ci": {
     "repository": "GioNob/ouf-ingestion-runtime",
     "workflow": "module-ci.yml",
-    "pullRequest": 66,
-    "sourceCommit": "3913e2187c609d55571f71e9fbe8df1b5a2eb3e1",
-    "sourceTree": "16032793f2bfc364b76b379c516570c1f5b1ed03",
+    "pullRequest": 69,
+    "sourceCommit": "816f18a5b1f88d650822b20ccaf38f10cc0ea8a3",
+    "sourceTree": "87879112cb5959ae3be1bf44ee8e0c53b6defd2a",
     "manifestSchema": "ouf.ingestion-tested-image.v1",
     "imageName": "ouf-ingestion",
-    "runId": 46388317156,
+    "runId": 46744639172,
     "runAttempt": 1,
-    "artifactId": 15361429033,
-    "zipSha256": "3b0226fda892b57c425d7f9d0a9ea13d70790d2a169877b06047c7abb9575d14",
-    "imageId": "sha256:af206bdaaf83138d6fde9f949a002abb3b6304616590384f6cdeef621e491aab",
+    "artifactId": 15539029114,
+    "zipSha256": "c95d67c2d39bd5a80caa6b4674a9a0d5f375d0f984852ea89cbefbf7532ce012",
+    "imageId": "sha256:5de754ad4c473084b1efa6f4a6c0191592e2bdcfb04a0ee0063bd74037667161",
     "artifactPrefix": "ingestion-governed-image"
   }
 }
