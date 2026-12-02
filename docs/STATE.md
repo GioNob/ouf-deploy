@@ -25,9 +25,12 @@ stop e pubblica `site.json`, `g3-profile.json` e l'impronta da approvare.
 La revisione 63q-b tiene i lock CID, autorizzazioni e coordinatore fino alla
 pubblicazione, verifica la closure g2 e controlla i due ingressi systemd.
 La revisione 63q-d richiede un `ReadWritePaths` strettamente più specifico
-della directory coperta da `ProtectSystem`. Passano i 12 test locali del composer.
-La qualifica del caso `g3/compose-site` nel guest e la prova sui binding
-effettivi restano pendenti. [Comando e contratto](OUF_SEMANTIC_LEASE_KERNEL_MIGRATION.md#comporre-gli-input-privati-della-finestra)
+della directory coperta da `ProtectSystem`. Il job VM `143360350923` ha
+fallito in `g3/compose-site`. La regressione locale riproduce il rifiuto di `/`
+con `ProtectSystem=strict` prima del controllo del comando Docker. La correzione
+tratta `/` come prefisso di mount e mantiene il requisito del discendente
+stretto. Restano la nuova prova nel guest e la verifica dei binding effettivi.
+[Comando e contratto](OUF_SEMANTIC_LEASE_KERNEL_MIGRATION.md#comporre-gli-input-privati-della-finestra) · [Test](../tests/test_semantic_lease_kernel_g3_site_composer.py)
 
 ## Sprint 03/63r · sonda C per A4 su g3
 

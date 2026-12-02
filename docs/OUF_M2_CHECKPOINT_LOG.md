@@ -856,3 +856,7 @@ Il figlio rilegge nft nel namespace host entro il termine della richiesta. Le re
 ## 2 dicembre 2026 · integrazione del lotto g3
 
 Ripristinate le quattro voci del registro e l'unione degli scenari. La consegna isolata carica le CLI dei quattro task e le dipendenze R3 dai 151 sorgenti sigillati. L'harness offline verifica la matrice di 12 casi e una sola preparazione della coorte per scenario. La qualifica Linux a due boot resta pendente. [Banco VM](OUF_G3_VM_QUALIFICATION.md#scenari-del-kernel-g3)
+
+## 2 dicembre 2026 · lotto g3 · scrivibilità del guard con ProtectSystem=strict
+
+Il job VM `143360350923` si ferma all'asserzione sulla deriva del comando Docker. La regressione locale riproduce `SAFE_ABSOLUTE_PATH_REQUIRED` nel controllo precedente, quando il validatore dei percorsi di boot riceve `/` come prefisso protetto. Il composer confronta ora i prefissi di mount e il test copre la deroga su un discendente, il rifiuto di `ReadWritePaths=/` e il diniego `LOADED_BOOT_COMMAND_DRIFT` per `ExecStartPre=/usr/bin/true`. La nuova esecuzione nel guest è pendente. [Test](../tests/test_semantic_lease_kernel_g3_site_composer.py)

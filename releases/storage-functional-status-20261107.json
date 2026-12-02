@@ -59,6 +59,8 @@
     "outputs": ["site.json", "g3-profile.json"],
     "vmCase": "g3/compose-site",
     "reviewRevision": "63q-d",
+    "vmFailureJob": "143360350923",
+    "localRegression": "ProtectSystem=strict passed / to the boot path validator and raised SAFE_ABSOLUTE_PATH_REQUIRED before checking Docker ExecStartPre. Mount scope comparisons now handle / and still require a strict descendant to grant write access.",
     "nativeQualification": "PENDING_HOSTED_VM",
     "runtimeApply": false
   },

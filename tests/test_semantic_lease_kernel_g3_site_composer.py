@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from tools.semantic_lease_kernel_migration import native
 from tools.semantic_lease_kernel_migration import site_composer as S
 
 DIGEST = "b" * 64
@@ -215,21 +216,23 @@ class SiteComposer(unittest.TestCase):
                  "TemporaryFileSystem": "", "BindPaths": "", "BindReadOnlyPaths": "", "MountImages": "",
                  "ExtensionImages": "", "ExtensionDirectories": ""}
         command = "{ path=/fixture/python ; argv[]=" + argv + " ; ignore_errors=no ; }"
+        drifted = "{ path=/usr/bin/true ; argv[]=/usr/bin/true ; ignore_errors=no ; }"
         guard = props | {"ExecStart": command}
         docker = props | {"ProtectSystem": "no", "ReadWritePaths": "", "ExecStartPre": command}
-        with patch.object(S.B, "safe", PurePosixPath), patch.object(S, "CGROUP", PurePosixPath("/sys/fs/cgroup")), \
+        with patch.object(S.B, "Path", PurePosixPath), patch.object(S, "Path", PurePosixPath), \
+                patch.object(native, "Path", PurePosixPath), \
+                patch.object(S, "CGROUP", PurePosixPath("/sys/fs/cgroup")), \
                 patch.object(S.os, "access", return_value=True) as host_access, \
                 patch.object(S.os, "statvfs", create=True) as statvfs, \
-                patch.object(S.os, "ST_RDONLY", 1, create=True), patch.object(
-            S, "covered", side_effect=lambda path, entries: any(
-                path.is_relative_to(PurePosixPath(entry.removeprefix("-"))) for entry in entries.split())
-        ), patch.object(S, "execute") as execute:
+                patch.object(S.os, "ST_RDONLY", 1, create=True), patch.object(S, "execute") as execute:
             for unit, change, reason in (
                 ("guard", {}, None),
                 ("guard", {"NeedDaemonReload": "yes"}, "G2_BOOT_GUARD_NOT_SETTLED"),
                 ("guard", {"ExecStart": "{ argv[]=other ; }"}, "LOADED_BOOT_COMMAND_DRIFT"),
                 ("guard", {"ReadWritePaths": ""}, "G2_GENERATION_PARENT_NOT_WRITABLE"),
+                ("guard", {"ReadWritePaths": "/"}, "G2_GENERATION_PARENT_NOT_WRITABLE"),
                 ("docker", {"ExecStartPre": ""}, "LOADED_BOOT_COMMAND_DRIFT"),
+                ("docker", {"ExecStartPre": drifted}, "LOADED_BOOT_COMMAND_DRIFT"),
                 ("docker", {"ExecStartPre": command.replace("ignore_errors=no", "ignore_errors=yes")},
                  "LOADED_BOOT_COMMAND_DRIFT"),
                 ("docker", {"ProtectControlGroups": "yes"}, None),
