@@ -10,18 +10,43 @@ def _matches_pr_head(pr, ci):
         "sourceBranch" not in ci or head.get("ref") == ci["sourceBranch"])
 
 
-def _approved_pr(run, ci, get):
+def _approved_pr(run, ci, get, *, tested_head):
     number = ci["pullRequest"]
-    listed = [pr for pr in run.get("pull_requests", []) if pr["number"] == number]
+    listed = run.get("pull_requests")
+    if not isinstance(listed, list):
+        return False
     if listed:
-        return any(_matches_pr_head(pr, ci) for pr in listed)
+        return any(pr["number"] == number and _matches_pr_head(pr, ci) for pr in listed)
 
-    # GitHub can omit the PR from the run after merge.
+    # GitHub can return an empty PR list after merge. Bind the run to the unique PR with this head.
+    repo = ci["repository"]
+    source = ci["sourceCommit"]
     pr = get(f"/pulls/{number}")
-    return (pr.get("number") == number and pr.get("merged") is True
+    if not (pr.get("number") == number and pr.get("merged") is True
             and _matches_pr_head(pr, ci)
-            and all(((pr.get(side) or {}).get("repo") or {}).get("full_name") == ci["repository"]
-                    for side in ("head", "base")))
+            and all(((pr.get(side) or {}).get("repo") or {}).get("full_name") == repo
+                    for side in ("head", "base"))):
+        return False
+    branch = pr["head"].get("ref")
+    if not branch or run.get("head_branch") != branch or (not tested_head and run["head_sha"] != source):
+        return False
+    try:
+        created = datetime.fromisoformat(run.get("created_at", "").replace("Z", "+00:00"))
+        merged = datetime.fromisoformat(pr.get("merged_at", "").replace("Z", "+00:00"))
+    except (AttributeError, ValueError):
+        return False
+    if created.tzinfo is None or merged.tzinfo is None or created > merged:
+        return False
+
+    associated = get(f"/commits/{source}/pulls")
+    if not isinstance(associated, list):
+        return False
+    matching = []
+    for candidate in associated:
+        head = candidate.get("head") or {}
+        if head.get("sha") == source and (head.get("repo") or {}).get("full_name") == repo:
+            matching.append(candidate.get("number"))
+    return matching == [number]
 
 
 def select_artifact(ci, run_id, artifact_id, get, *, artifact_prefix):
@@ -39,7 +64,7 @@ def select_artifact(ci, run_id, artifact_id, get, *, artifact_prefix):
             and (head in heads or (tested_head and matches(r"[a-f0-9]{40}", head)))
             and run["repository"]["full_name"] == repo
             and run["head_repository"]["full_name"] == repo
-            and _approved_pr(run, ci, get), "SUCCESSFUL_APPROVED_PR_RUN_REQUIRED")
+            and _approved_pr(run, ci, get, tested_head=tested_head), "SUCCESSFUL_APPROVED_PR_RUN_REQUIRED")
     artifact = get(f"/actions/artifacts/{artifact_id}")
     require(artifact["id"] == artifact_id and artifact["expired"] is False
             and artifact["workflow_run"]["id"] == run_id and artifact["workflow_run"]["head_sha"] == run["head_sha"]

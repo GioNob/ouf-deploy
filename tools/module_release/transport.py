@@ -40,6 +40,8 @@ def github(path, output=None):
             require(response.status == 200, "TRANSPORT_GITHUB_API")
             raw = response.read(API_LIMIT + 1)
             require(len(raw) <= API_LIMIT, "TRANSPORT_GITHUB_API")
+            if "/commits/" in path and path.endswith("/pulls"):
+                require('rel="next"' not in (response.getheader("Link") or ""), "TRANSPORT_GITHUB_API")
             return json.loads(raw)
         require(response.status == 302, "TRANSPORT_DOWNLOAD")
         location = urlsplit(response.getheader("Location") or "")

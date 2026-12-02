@@ -433,10 +433,12 @@ class Contract(unittest.TestCase):
         repo = {"full_name": CI["repository"]}
         run = dict(id=11, status="completed", conclusion="success", event="pull_request",
                    path=".github/workflows/publisher.yml", head_sha=CI["sourceCommit"], repository=repo,
+                   head_branch="reviewed", created_at="2026-12-02T09:30:00Z",
                    head_repository=repo, pull_requests=[{"number": 7, "head": {"sha": CI["sourceCommit"]}}], run_attempt=1)
         item = dict(id=12, expired=False, workflow_run={"id": 11, "head_sha": CI["sourceCommit"]},
                     name="gateway-release-bundle-11", digest="sha256:" + ci["zipSha256"])
-        pr = dict(number=7, head=dict(sha=CI["sourceCommit"], repo=repo), base=dict(repo=repo))
+        pr = dict(number=7, head=dict(sha=CI["sourceCommit"], ref="reviewed", repo=repo),
+                  base=dict(repo=repo), merged_at="2026-12-02T10:00:00Z")
         source = dict(repository=CI["repository"], workflow=CI["workflow"])
         profile = dict(source=source, values={"binding": SECRET})
         for update, change, merged, accepted in (
@@ -447,6 +449,7 @@ class Contract(unittest.TestCase):
             responses = {"/actions/runs/11": dict(run, **update), "/actions/artifacts/12": dict(item, **change)}
             if merged is not None:
                 responses["/pulls/7"] = dict(pr, merged=merged)
+                responses[f"/commits/{CI['sourceCommit']}/pulls"] = [responses["/pulls/7"]]
             api = Mock(side_effect=responses.__getitem__)
             with patch.object(bundle, "github_reader", return_value=api) as reader, \
                     patch.object(bundle, "download", return_value=raw) as download:

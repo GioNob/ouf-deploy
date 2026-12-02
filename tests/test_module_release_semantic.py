@@ -29,15 +29,18 @@ class SemanticTransport(unittest.TestCase):
         repo = {"full_name": REPO}
         self.run = dict(id=RUN, status="completed", conclusion="success", event="pull_request",
                         path=".github/workflows/module-ci.yml", run_attempt=2, run_started_at="2026-11-20T10:00:00Z",
+                        head_branch="reviewed", created_at="2026-11-20T09:30:00Z",
                         repository=repo, head_repository=repo, head_sha=HEAD,
                         pull_requests=[{"number": 49, "head": {"sha": HEAD}}])
         self.item = dict(id=ARTIFACT, expired=False, workflow_run=dict(id=RUN, head_sha=HEAD),
                          created_at="2026-11-20T10:01:00Z", name=f"semantic-registry-governed-image-{RUN}")
         self.merge = dict(sha=TESTED, tree={"sha": TREE}, parents=[{"sha": "c"*40}, {"sha": HEAD}])
         self.source = dict(sha=HEAD, tree={"sha": TREE})
-        pr = dict(number=49, merged=True, head=dict(sha=HEAD, repo=repo), base=dict(repo=repo))
+        pr = dict(number=49, merged=True, merged_at="2026-11-20T09:45:00Z",
+                  head=dict(sha=HEAD, ref="reviewed", repo=repo), base=dict(repo=repo))
         self.api = {f"/actions/runs/{RUN}": self.run, f"/actions/artifacts/{ARTIFACT}": self.item,
-                    "/pulls/49": pr, "/git/commits/" + TESTED: self.merge, "/git/commits/" + HEAD: self.source}
+                    "/pulls/49": pr, f"/commits/{HEAD}/pulls": [pr],
+                    "/git/commits/" + TESTED: self.merge, "/git/commits/" + HEAD: self.source}
         self.make_zip()
         self.enterContext(patch.object(transport, "github", side_effect=self.github))
 
@@ -103,6 +106,13 @@ class SemanticTransport(unittest.TestCase):
         self.run["pull_requests"] = []
         self.run["head_sha"] = self.item["workflow_run"]["head_sha"] = "e"*40
         with self.assertRaisesRegex(Held, "TESTED_RUN_CHANGED"):
+            self.deliver()
+        self.assertEqual(list(self.inbox.iterdir()), [])
+
+    def test_tested_merge_fallback_requires_the_pr_branch(self):
+        self.run.update(pull_requests=[], head_sha=TESTED, head_branch="other-branch")
+        self.item["workflow_run"]["head_sha"] = TESTED
+        with self.assertRaisesRegex(Held, "SUCCESSFUL_APPROVED_PR_RUN_REQUIRED"):
             self.deliver()
         self.assertEqual(list(self.inbox.iterdir()), [])
 

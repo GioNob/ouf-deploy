@@ -800,3 +800,7 @@ Il 63n-d (`cde9a384`) propaga `OPERATION_NOT_OPERATE` dal gate Engine. Il suo bl
 ## 2 dicembre 2026 · sprint-03/88 · provenienza del trasporto dopo il merge
 
 Il selettore convalida la PR unita con una lettura vincolata al repository quando la run CI omette il numero atteso. Le prove offline coprono l’associazione diretta, il recupero della PR unita, il diniego su pin diversi o provenienza non valida e il vincolo al commit testato per Java e Semantic. La suite dei moduli registra 81 test passati e 12 prove native saltate. [Test](../tests/test_module_release.py)
+
+## 2 dicembre 2026 · sprint-03/88-b · legame tra run e PR nel fallback
+
+La correzione della review Astra limita il fallback alla lista vuota e richiede il ramo della PR, una run creata entro il merge e l’associazione univoca tra SHA della testa e PR nel repository. La regressione respinge una run della PR 43 per il rilascio della 42, oltre ai casi di ramo diverso, run successiva al merge e seconda PR con la stessa testa. Le prove offline registrano 183 passaggi e 18 prove native saltate. [Test](../tests/test_module_release.py)

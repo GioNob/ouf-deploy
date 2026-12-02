@@ -7,10 +7,14 @@
   "status": "F1_PASS_WIDE_COMPONENTS_READY_DISCOVERY_ACTIVATION_PENDING",
   "releaseProvenanceTask88": {
     "status": "LOCAL_TESTS_PASS",
+    "revision": "88-b",
     "selector": "tools/module_release/provenance.py",
     "test": "tests/test_module_release.py",
-    "moduleTestsPassed": 81,
+    "moduleTestsPassed": 89,
     "moduleNativeTestsSkipped": 12,
+    "gatewayTestsPassed": 66,
+    "gatewayNativeTestsSkipped": 6,
+    "semanticTestsPassed": 28,
     "runtimeApply": false
   },
   "leaseKernelTask63n": {

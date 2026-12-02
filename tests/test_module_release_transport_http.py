@@ -6,16 +6,18 @@ import unittest
 from unittest.mock import patch
 
 import test_module_release  # noqa: F401  (sets sys.path like the other suites)
+import mandate
 from module_release import transport
 from module_release.contract import Held
 
 
 class Response:
-    def __init__(self, status, body=b"", location=None):
-        self.status, self._body, self._location = status, io.BytesIO(body), location
+    def __init__(self, status, body=b"", location=None, link=None):
+        self.status, self._body = status, io.BytesIO(body)
+        self._headers = {"Location": location, "Link": link}
 
     def getheader(self, name):
-        return self._location if name == "Location" else None
+        return self._headers.get(name)
 
     def read(self, n=-1):
         return self._body.read(n)
@@ -62,6 +64,17 @@ class TransportHttp(unittest.TestCase):
         host, _, path, headers = conns.calls[1]
         self.assertEqual((host, path), ("blob.example.test", "/a.zip?sig=x"))
         self.assertNotIn("Authorization", headers)
+
+    def test_commit_pr_readers_reject_incomplete_results(self):
+        endpoint = f"/commits/{'a' * 40}/pulls"
+        link = f'<https://api.github.com/repos/o/r{endpoint}?page=2>; rel="next"'
+        for get, error in ((lambda: transport.github("repos/o/r" + endpoint), Held),
+                           (lambda: mandate.github_reader("o/r", "test-token")(endpoint), mandate.Held)):
+            conns = Connections([Response(200, b'[{"number":42}]', link=link)])
+            with self.subTest(error=error), patch.object(transport.http.client, "HTTPSConnection", conns):
+                with self.assertRaises(error):
+                    get()
+                self.assertEqual(len(conns.calls), 1)
 
     def test_rejects_plain_http_redirect_bad_path_and_missing_token(self):
         conns = Connections([Response(302, location="http://blob.example.test/a.zip")])
