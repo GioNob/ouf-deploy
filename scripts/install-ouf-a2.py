@@ -22,7 +22,7 @@ LIB = ("mandate", "store", "queue_inventory", "runbooks", "semantic", "ingress",
 LIB += ("gateway_policy", "gateway_bundle", "gateway_admin", "gateway_operation", "semantic_database", "module_receipt")
 LIB += ("semantic_dns_policy", "source_api_quota")
 MODELS = ("transition_journal", "gated_creation_plan", "gated_process_observation")
-
+QUOTA_DB_FIELDS = {"postgresCid": "postgresCid", "socket": "socket", "user": "adminUser", "database": "database", "schema": "ownerRole"}
 
 def check(ok, code):
     if not ok:
@@ -122,19 +122,15 @@ def inspect(profile):
         files[ROOT / "lib" / (module + ".py")] = (blob(f"tools/{directory}/{module}.py"), 0o600)
     for sql in ("discovery-queue.sql", "source-api-rate-quota.sql"):
         files[ROOT / "lib" / sql] = (blob("tools/privileged_executor/" + sql), 0o600)
-    package = ROOT / "lib/module_release"
-    for module in ("__init__", "contract", "docker", "flyway", "frame", "mcp_artifact", "operation",
-                   "postgres", "provenance", "recovery", "retention", "return_operation", "transport",
-                   "frame_spec", "install_contract", "install_operation", "persistent_paths", "profile_options", "config_delta", "reviewed", "public_output", "fingerprints"):
-        files[package / (module + ".py")] = (blob(f"tools/module_release/{module}.py"), 0o600)
-    # Use the same validated commit bytes that the installed executor will import.
-    contract = types.ModuleType("release_contract")
-    exec(compile(files[package / "contract.py"][0], "contract.py", "exec"), contract.__dict__)
+    package = ROOT / "lib" / "module_release"
+    release_modules = ("__init__ contract docker flyway frame mcp_artifact operation postgres provenance recovery retention return_operation "
+                       "transport frame_spec install_contract install_operation persistent_paths profile_options config_delta reviewed public_output fingerprints")
+    files.update({package / f"{name}.py": (blob(f"tools/module_release/{name}.py"), 0o600) for name in release_modules.split()})
+    contract = types.ModuleType("release_contract")  # Use the same validated commit bytes as the executor.
+    exec(compile(files[package / "contract.py"][0], "contract.py", "exec"), vars(contract))
     check("semanticDatabase" not in cfg or contract.valid_semantic_database(cfg["semanticDatabase"]), "SEMANTIC_DATABASE_PROFILE_REQUIRED")
-    quota = cfg.get("sourceApiQuota")
-    check("sourceApiQuota" not in cfg or (isinstance(quota, dict) and quota.keys() == {"postgresCid", "socket", "adminUser", "database", "ownerRole", "adapterRole"}
-          and contract.valid_semantic_database({"postgresCid": quota["postgresCid"], "socket": quota["socket"], "user": quota["adminUser"],
-                                                "database": quota["database"], "schema": quota["ownerRole"]})
+    check("sourceApiQuota" not in cfg or (isinstance(quota := cfg["sourceApiQuota"], dict) and quota.keys() == {*QUOTA_DB_FIELDS.values(), "adapterRole"}
+          and contract.valid_semantic_database({key: quota[field] for key, field in QUOTA_DB_FIELDS.items()})
           and contract.matches(r"[a-z_][a-z0-9_]{0,62}", quota["adapterRole"])), "SOURCE_API_QUOTA_PROFILE_REQUIRED")
     for spec in (cfg[k] for k in ("successorImage", "nextSuccessorImage") if k in cfg):
         check(set(spec) == {"ci", "inbox", "migrationsField", "predecessorMigrations"}
