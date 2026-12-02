@@ -15,6 +15,7 @@ from unittest.mock import patch
 ROOT = Path("/var/lib/g3-vm")
 SOURCE = ROOT / "source"
 WINDOW = ROOT / "window.json"
+QUALIFICATION_CASE = "window-qualification-r1"
 sys.path.insert(0, str(SOURCE))
 
 from tools.semantic_g3_window import cli, driver as D
@@ -242,7 +243,8 @@ def observation():
 def prepare_fixture(case):
     D.atomic(fields("case"), {"name": case})
     now = int(time.time())
-    D.atomic(WINDOW, {"opensAt": now - 1, "closesAt": now + 600})
+    mode = D.QUALIFICATION if case == QUALIFICATION_CASE else "g3"
+    D.atomic(WINDOW, {"mode": mode, "opensAt": now - 1, "closesAt": now + 600})
     D.atomic(fields("live"), {"head": 1, "pointer": 1, "generation": 2, "runtime": 1, "stopped": False,
                              "inhibited": False, "lease": True, "smoke": None})
     D.atomic(fields("effects"), {"emissions": [], "starts": [], "stops": 0, "swaps": []})
@@ -250,6 +252,21 @@ def prepare_fixture(case):
 
 def pre(case):
     prepare_fixture(case)
+    if case == QUALIFICATION_CASE:
+        baseline = until("stop")
+        assert baseline["mode"] == "qualification-stop-r1"
+        stopped = do("stop")
+        assert stopped["next"] == "return" and stopped["result"]["live"]["stopped"]
+        denied = run("plan", "stage", expected=1)
+        assert denied == {"status": "HELD", "missing": "QUALIFICATION_STEP_NOT_ALLOWED"}
+        selected = do("return")
+        assert selected["status"] == "ORIGINAL" and selected["next"] == "start"
+        started = do("start")
+        assert started["result"]["live"]["bootId"] == stopped["result"]["live"]["bootId"] == baseline["live"]["bootId"]
+        assert do("smoke")["status"] == "APPLICATION_PASS" and run("status")["status"] == "COMPLETE"
+        outcome = final(1, 2, [], [1])
+        assert outcome["stops"] == 1 and outcome["swaps"] == []
+        return {**outcome, "mode": baseline["mode"], "stageDenial": denied["missing"]}
     if case == "window-r1":
         until("issue")
         assert do("return")["status"] == "ORIGINAL"

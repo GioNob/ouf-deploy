@@ -9,10 +9,15 @@ from uuid import uuid4
 from tools.semantic_lease_kernel_migration import boot_dispatcher as B
 
 
-FORWARD = ("preflight", "delivery", "site", "site-approval", "nft-review", "stop", "stage",
-           "issue", "cas", "upgrade", "finalize", "start", "smoke")
+PREPARATION = ("preflight", "delivery", "site", "site-approval", "nft-review", "stop")
+FORWARD = (*PREPARATION, "stage", "issue", "cas", "upgrade", "finalize", "start", "smoke")
 ORIGINAL = ("restore", "start", "smoke")
 REVERSE = ("stop", "stage", "issue", "cas", "upgrade", "finalize", "start", "smoke")
+QUALIFICATION = "qualification-stop-r1"
+QUALIFICATION_STEP = "QUALIFICATION_STEP_NOT_ALLOWED"
+QUALIFICATION_RETURN = "QUALIFICATION_RETURN_NOT_R1"
+QUALIFICATION_FORWARD = (*PREPARATION, "return")
+QUALIFICATION_ORIGINAL = ("start", "smoke")
 DEADLINE_RECONCILE = "WINDOW_DEADLINE_RECONCILE_CUSTODY"
 RETURN_REBOOT_GUARD = "RETURN_REBOOT_GUARD_REQUALIFICATION_REQUIRED"
 
@@ -35,9 +40,12 @@ class Recovery:
     reason: str | None = None
 
 
-def next_step(state):
+def next_step(state, mode="g3"):
     leg = state["leg"]
     done = state["done"]
+    if mode == QUALIFICATION:
+        sequence = {"forward": QUALIFICATION_FORWARD, "original": QUALIFICATION_ORIGINAL}.get(leg["kind"], ())
+        return next((step for step in sequence if step not in done), None)
     if done.get("cas", {}).get("status") == "REVERSE_SEAL_CHANGED":
         return "return"
     sequence = {"forward": FORWARD, "original": ORIGINAL, "reverse": REVERSE}[leg["kind"]]
@@ -83,6 +91,8 @@ class Window:
         self.closes = value.get("closesAt")
         require(type(self.opens) is int and type(self.closes) is int and 0 <= self.opens < self.closes,
                 "WINDOW_TIMES")
+        self.mode = value.get("mode")
+        require(self.mode in ("g3", QUALIFICATION), "WINDOW_MODE")
         require("stateParent" not in value or isinstance(value["stateParent"], str), "WINDOW_STATE_PARENT")
         self.value = value
         self.clock = clock
@@ -91,6 +101,10 @@ class Window:
         self.deadline = started + (self.closes - clock())
         self.apply_deadline = None if budget_seconds is None else started + budget_seconds
         self.verify_seal = lambda: None
+
+    def check_step(self, step):
+        require(self.mode != QUALIFICATION or step in (*QUALIFICATION_FORWARD, *QUALIFICATION_ORIGINAL),
+                QUALIFICATION_STEP)
 
     def remaining(self, *, before_open=False):
         self.verify_seal()
@@ -145,6 +159,14 @@ class Driver:
     def save(self, *, before_commit=None):
         atomic(self.index, self.state, before_commit=before_commit)
 
+    def next_step(self):
+        return next_step(self.state, self.window.mode)
+
+    def check_step(self, step):
+        self.window.check_step(step)
+        if self.window.mode == QUALIFICATION and step in QUALIFICATION_ORIGINAL:
+            require(self.state["leg"]["kind"] == "original", QUALIFICATION_STEP)
+
     def selected(self):
         selection = self.state["selected"]
         if selection is None:
@@ -178,17 +200,21 @@ class Driver:
         return None
 
     def status(self):
-        plan, folder = self.selected()
-        result = {"status": "READY", "leg": self.state["leg"], "next": next_step(self.state),
+        result = {"status": "READY", "mode": self.window.mode, "leg": self.state["leg"], "next": self.next_step(),
                   "evidence": self.state["done"], "history": self.state["history"]}
-        if plan:
-            result["selected"] = self.state["selected"]
         if self.state.get("superseded"):
             result["superseded"] = self.state["superseded"]
         try:
+            plan, folder = self.selected()
+            if plan:
+                result["selected"] = self.state["selected"]
             self.window.remaining(before_open=True)
             live = self.backend.live(self.state, plan if self.approved() else None)
             result["live"] = live
+            route = return_kind(self.state, live)
+            self.check_return(route, live)
+            if result["next"] == "start" and self.state["leg"]["kind"] == "original":
+                self.verify_stop(live)
             completed = self.completed_upgrade_on_reboot(plan, folder, live)
             if completed is not None:
                 result.update(pending="done", pendingEvidence=completed.receipt, **{"return": None})
@@ -202,7 +228,7 @@ class Driver:
                 self.backend.return_context(self.state, live)
                 result["next"], result["return"] = "return", "cas-reboot"
                 return result
-            result["return"] = return_kind(self.state, live)
+            result["return"] = route
             if plan and self.approved():
                 recovery = self.recover(plan, folder, live)
                 result["pending"] = recovery.kind
@@ -217,10 +243,65 @@ class Driver:
                     result["missing"] = "SMOKE_LIVE_BINDING_CHANGED"
         except (ValueError, OSError, KeyError, RuntimeError) as error:
             result.update(status="HELD", missing=reason(error))
+            if result["missing"].startswith(("R1_STOP_", "QUALIFICATION_")):
+                result.update(next=None, **{"return": None})
         return result
 
     def approved(self):
         return bool(self.state["selected"] and self.state["selected"]["approved"])
+
+    def verify_stop(self, live):
+        # R1 always returns to the original forward stop, including after restore.
+        forward = (self.state["history"] or [self.state])[0]
+        stop = forward["done"].get("stop", {})
+        ref = stop.get("receipt")
+        require(ref and forward["leg"]["kind"] == "forward", "R1_STOP_RECEIPT_REQUIRED")
+        try:
+            path = Path(ref["path"])
+            require(path.name == "receipt.json" and path.parent.parent == self.root
+                    and re.fullmatch(r"[a-f0-9]{64}", ref["sha256"]), "R1_STOP_RECEIPT_CHANGED")
+            receipt = read(ref)
+        except FileNotFoundError as error:
+            raise Held("R1_STOP_RECEIPT_REQUIRED") from error
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            raise Held("R1_STOP_RECEIPT_CHANGED") from error
+
+        digest = stop.get("approval")
+        require(isinstance(digest, str) and re.fullmatch(r"[a-f0-9]{64}", digest)
+                and isinstance(receipt, dict) and receipt.get("planSha256") == digest, "R1_STOP_PLAN_CHANGED")
+        try:
+            plan = read({"path": str(path.with_name("plan.json")), "sha256": digest})
+        except (OSError, ValueError) as error:
+            raise Held("R1_STOP_PLAN_CHANGED") from error
+        require(isinstance(plan, dict) and plan.get("step") == "stop" and plan.get("windowSha256") == self.seal
+                and plan.get("leg") == forward["leg"]["id"], "R1_STOP_PLAN_CHANGED")
+        result = receipt.get("result")
+        require(isinstance(result, dict) and stop == {**result, "approval": digest, "receipt": ref},
+                "R1_STOP_RECEIPT_CHANGED")
+        result_live, before = result.get("live"), plan.get("before")
+        boot = result_live.get("bootId") if isinstance(result_live, dict) else None
+        require(isinstance(boot, str) and boot and isinstance(before, dict)
+                and boot == live.get("bootId") == before.get("bootId"),
+                "R1_STOP_BOOT_CHANGED")
+        if "native" in result:
+            try:
+                native = read(result["native"])
+            except FileNotFoundError as error:
+                raise Held("R1_STOP_RECEIPT_REQUIRED") from error
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                raise Held("R1_STOP_RECEIPT_CHANGED") from error
+            require(native["planSha256"] == plan["controller"]["proposal"]["planSha256"], "R1_STOP_PLAN_CHANGED")
+
+    def check_return(self, route, live):
+        require(self.window.mode != QUALIFICATION or route in (None, "original"), QUALIFICATION_RETURN)
+        if route == "original":
+            self.verify_stop(live)
+
+    def check_r1(self, step, live):
+        if step == "return":
+            self.check_return(return_kind(self.state, live), live)
+        if step == "start" and self.state["leg"]["kind"] == "original":
+            self.verify_stop(live)
 
     def eligible(self, step, live):
         require(not unqualified_return_reboot(self.state, live), RETURN_REBOOT_GUARD)
@@ -228,12 +309,14 @@ class Driver:
         if step == "return":
             require(return_kind(self.state, live) is not None, "D080_RETURN_UNPROVEN")
         else:
-            require(step == next_step(self.state), "STEP_OUT_OF_ORDER")
+            require(step == self.next_step(), "STEP_OUT_OF_ORDER")
 
     def plan(self, step):
+        self.check_step(step)
         self.window.remaining(before_open=step == "preflight")
         old, folder = self.selected()
         live = self.backend.live(self.state, old if self.approved() else None)
+        self.check_r1(step, live)
         require(not unqualified_return_reboot(self.state, live), RETURN_REBOOT_GUARD)
         if self.completed_upgrade_on_reboot(old, folder, live) is not None:
             require(step == "upgrade", "APPROVED_STEP_PENDING")
@@ -256,6 +339,8 @@ class Driver:
         folder.mkdir(mode=0o700)
         B.sync(self.root)
         body = returning if returning is not None else self.backend.prepare(self.state, step, folder, live)
+        if step == "return" and self.window.mode == QUALIFICATION:
+            require(body["leg"]["kind"] == "original" and "restore" in body["leg"]["skip"], QUALIFICATION_RETURN)
         self.window.remaining(before_open=step == "preflight")
         plan = {"step": step, "leg": self.state["leg"]["id"], "windowSha256": self.seal,
                 "before": live, "controller": body}
@@ -272,6 +357,7 @@ class Driver:
                 "path": str(folder / "plan.json"), "plan": plan}
 
     def apply(self, step, digest):
+        self.check_step(step)
         require(re.fullmatch(r"[a-f0-9]{64}", digest), "PLAN_DIGEST_REQUIRED")
         # A duplicate never reaches a controller, including after a later step.
         completed = [*self.state["history"], self.state]
@@ -286,12 +372,21 @@ class Driver:
                             plan, folder = self.selected()
                             require(self.completed_upgrade_on_reboot(plan, folder, live) is not None,
                                     "FORWARD_POST_CAS_REBOOT")
-                    return {"status": "ALREADY_RECORDED", "result": receipt, "next": next_step(self.state)}
+                    if name == "return" and self.window.mode == QUALIFICATION:
+                        require(receipt["leg"]["kind"] == "original", QUALIFICATION_RETURN)
+                    if name == "start" and leg["leg"]["kind"] == "original":
+                        self.window.remaining()
+                        self.verify_stop(self.backend.live(self.state))
+                    return {"status": "ALREADY_RECORDED", "result": receipt, "next": self.next_step()}
         self.window.remaining(before_open=step == "preflight")
         plan, folder = self.selected()
         require(plan and plan["step"] == step
                 and self.state["selected"]["plan"]["sha256"] == digest, "SELECTED_PLAN_DIGEST_REQUIRED")
         live = self.backend.live(self.state, plan if self.approved() else None)
+        self.check_r1(step, live)
+        if step == "return" and self.window.mode == QUALIFICATION:
+            context = plan["controller"]["leg"]
+            require(context["kind"] == "original" and "restore" in context["skip"], QUALIFICATION_RETURN)
         recovery = self.completed_upgrade_on_reboot(plan, folder, live)
         if recovery is None:
             self.eligible(step, live)
@@ -322,7 +417,7 @@ class Driver:
             self.state["done"][step] = record
         self.state["selected"] = None
         self.save(before_commit=lambda: self.window.remaining(before_open=step == "preflight"))
-        return {"status": result["status"], "result": record, "next": next_step(self.state)}
+        return {"status": result["status"], "result": record, "next": self.next_step()}
 
 
 def reason(error):

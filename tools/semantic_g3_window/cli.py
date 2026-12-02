@@ -81,6 +81,8 @@ def main(argv=None):
         budget = STOP_APPLY_SECONDS if args.command == "apply" and args.step == "stop" else None
         window = Window(B.document(raw), budget_seconds=budget)
         window.verify_seal = lambda: B.private(path, seal)
+        if args.command != "status":
+            window.check_step(args.step)
         parent = B.safe(window.value.get("stateParent", str(path.parent)))
         with custody(parent) as fd:
             root = parent / ("g3-" + seal)

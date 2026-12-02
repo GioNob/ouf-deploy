@@ -13,6 +13,7 @@
     "window-native-signed": "reset",
     "window-reboot-post-cas": "reset",
     "window-live-lifecycle": "same-boot",
+    "window-qualification-r1": "same-boot",
     "window-forward": "clean",
     "window-r1": "clean",
     "window-r2": "clean",

@@ -999,3 +999,14 @@ La regressione offline verifica due POST accettati dall'Engine di
 fixture e lo stesso timeout entro budget. Restano le nuove ricevute VM
 e le prove di lifecycle con runtime ammesso.
 [Banco VM](OUF_G3_VM_QUALIFICATION.md)
+
+## 2 dicembre 2026 · sprint-03/63s-o · modalità di qualifica stop→R1
+
+Il driver lega `qualification-stop-r1` al digest della finestra. Plan e
+apply rifiutano i passi di migrazione e i ritorni R2/R3. La selezione R1 e
+lo start rileggono lo stop e il suo piano e richiedono lo stesso boot anche
+in modalità `g3`. Passano 66 test offline, incluso il caso di fixture
+attraverso la CLI con rifiuto di `plan stage` e completamento sulla stessa
+N/g2. Un test di custodia Linux è saltato su Windows. Restano l'esecuzione
+nel guest e la prova VPS.
+[Guida operatore](OUF_G3_WINDOW_DRIVER.md#prova-di-qualifica-stopr1)

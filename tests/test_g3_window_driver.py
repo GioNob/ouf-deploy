@@ -43,6 +43,9 @@ class Backend:
         return deepcopy(self.frames)
 
     def prepare(self, state, step, folder, live):
+        if step == "return":
+            return {"status": "R1_SELECTED", "leg": {"kind": "original", "id": "original", "skip": ["restore"],
+                                                      "head": live["head"], "bootId": live["bootId"]}}
         return {"action": step}
 
     def recover(self, state, plan, folder, live):
@@ -52,8 +55,11 @@ class Backend:
         return False
 
     def execute(self, state, plan, folder, live):
-        self.calls.append(plan["step"])
-        self.on_effect(plan["step"])
+        step = plan["step"]
+        self.calls.append(step)
+        self.on_effect(step)
+        if step == "return":
+            return plan["controller"]
         return {"status": "OK", "head": live["head"], "live": live}
 
     def verify_saved(self, state, plan, folder, result, live):
@@ -101,13 +107,17 @@ class Transitions(unittest.TestCase):
 
 class WindowReceipt(unittest.TestCase):
     def test_rejects_malformed_receipt_types_before_using_clock(self):
-        valid = {"opensAt": 99, "closesAt": 200}
+        valid = {"mode": "g3", "opensAt": 99, "closesAt": 200}
         for value, reason in (
             ([], "WINDOW_DOCUMENT"),
             ({"closesAt": 200}, "WINDOW_TIMES"),
             ({**valid, "opensAt": True}, "WINDOW_TIMES"),
             ({**valid, "closesAt": "200"}, "WINDOW_TIMES"),
             ({**valid, "closesAt": 200.0}, "WINDOW_TIMES"),
+            ({"opensAt": 99, "closesAt": 200}, "WINDOW_MODE"),
+            ({**valid, "mode": "qualification"}, "WINDOW_MODE"),
+            ({**valid, "mode": []}, "WINDOW_MODE"),
+            ({**valid, "mode": True}, "WINDOW_MODE"),
             ({**valid, "stateParent": []}, "WINDOW_STATE_PARENT"),
             ({**valid, "stateParent": None}, "WINDOW_STATE_PARENT"),
         ):
@@ -125,7 +135,7 @@ class Custody(unittest.TestCase):
         self.root = Path(tmp.name)
         self.backend = Backend()
         self.clock = FakeClock()
-        self.window = D.Window({"opensAt": 99, "closesAt": 200}, self.clock, self.clock)
+        self.window = D.Window({"mode": "g3", "opensAt": 99, "closesAt": 200}, self.clock, self.clock)
         for name, effect in {
             "private": lambda path, expected=None: self.read(path, expected),
             "sync": lambda path: None,
@@ -138,11 +148,151 @@ class Custody(unittest.TestCase):
     def read(self, path, expected):
         value = Path(path).read_bytes()
         if expected is not None:
-            self.assertEqual(expected, D.B.sha(value))
+            D.require(expected == D.B.sha(value), "SEALED_FILE_CHANGED")
         return value
 
     def driver(self):
         return D.Driver(self.root, "seal", self.window, self.backend)
+
+    def stopped_window(self, mode):
+        window = D.Window({**self.window.value, "mode": mode}, self.clock, self.clock)
+        root = Path(tempfile.mkdtemp(dir=self.root))
+        backend = Backend()
+        driver = D.Driver(root, D.B.digest(window.value), window, backend)
+        driver.state["done"] = {step: {} for step in D.PREPARATION[:-1]}
+        driver.state["done"]["preflight"] = {"live": backend.live(driver.state)}
+
+        def accept(state, plan, folder, result):
+            path = folder / "native.json"
+            D.atomic(path, {"planSha256": plan["controller"]["proposal"]["planSha256"]})
+            return {**result, "native": D.reference(path), "live": {**result["live"], "stopped": True}}
+
+        with patch.object(backend, "prepare", return_value={"proposal": {"planSha256": "b" * 64}}), \
+                patch.object(backend, "accept", side_effect=accept):
+            planned = driver.plan("stop")
+            driver.apply("stop", planned["planSha256"])
+        backend.frames["stopped"] = True
+        return driver, backend
+
+    def select_step(self, driver, step, controller=None):
+        folder = Path(tempfile.mkdtemp(dir=driver.root))
+        plan = {"step": step, "leg": driver.state["leg"]["id"], "windowSha256": driver.seal,
+                "before": driver.backend.live(driver.state), "controller": controller or {}}
+        path = folder / "plan.json"
+        D.atomic(path, plan)
+        ref = D.reference(path)
+        driver.state["selected"] = {"plan": ref, "approved": False}
+        return ref["sha256"]
+
+    def test_qualification_rejects_each_forbidden_step_even_with_matching_digest(self):
+        driver, backend = self.stopped_window(D.QUALIFICATION)
+        status = driver.status()
+        self.assertEqual((status["mode"], status["next"], status["return"]),
+                         (D.QUALIFICATION, "return", "original"))
+        for step in ("stage", "issue", "cas", "upgrade", "finalize", "restore", "start", "smoke", "unknown"):
+            with self.subTest(step=step):
+                digest = self.select_step(driver, step)
+                with patch.object(backend, "live") as live:
+                    with self.assertRaisesRegex(D.Held, f"^{D.QUALIFICATION_STEP}$"):
+                        driver.plan(step)
+                    with self.assertRaisesRegex(D.Held, f"^{D.QUALIFICATION_STEP}$"):
+                        driver.apply(step, digest)
+                    live.assert_not_called()
+        self.assertEqual(backend.calls, ["stop"])
+
+    def test_qualification_rejects_r2_and_r3_routes_even_with_matching_digest(self):
+        for route in ("signed", "cas-reboot", "new-boot", "next-successor"):
+            with self.subTest(route=route):
+                driver, backend = self.stopped_window(D.QUALIFICATION)
+                backend.frames["head"] = "N+1"
+                if route in ("signed", "cas-reboot"):
+                    driver.state["done"]["issue"] = {"head": "N+1"}
+                    if route == "cas-reboot":
+                        backend.frames.update(bootId="b", generation=3)
+                else:
+                    driver.state["leg"].update(kind="reverse", head="N+1", bootId="a")
+                    if route == "new-boot":
+                        backend.frames["bootId"] = "b"
+                    else:
+                        driver.state["done"].update(issue={"head": "N+1"}, cas={"status": "REVERSE_SEAL_CHANGED"})
+                self.assertEqual(D.return_kind(driver.state, backend.frames), route)
+                digest = self.select_step(driver, "return", {"leg": {"kind": "reverse", "skip": ["stop"]}})
+                with self.assertRaisesRegex(D.Held, f"^{D.QUALIFICATION_RETURN}$"):
+                    driver.plan("return")
+                with self.assertRaisesRegex(D.Held, f"^{D.QUALIFICATION_RETURN}$"):
+                    driver.apply("return", digest)
+                self.assertEqual(backend.calls, ["stop"])
+
+    def test_qualification_rejects_r1_with_pending_restore(self):
+        driver, backend = self.stopped_window(D.QUALIFICATION)
+        context = {"status": "R1_SELECTED", "leg": {"kind": "original", "skip": []}}
+        with patch.object(backend, "prepare", return_value=context):
+            with self.assertRaisesRegex(D.Held, f"^{D.QUALIFICATION_RETURN}$"):
+                driver.plan("return")
+        digest = self.select_step(driver, "return", context)
+        with self.assertRaisesRegex(D.Held, f"^{D.QUALIFICATION_RETURN}$"):
+            driver.apply("return", digest)
+        self.assertEqual(backend.calls, ["stop"])
+
+    def test_r1_revalidates_stop_before_plan_and_apply_in_both_modes(self):
+        for mode in ("g3", D.QUALIFICATION):
+            for step in ("return", "start"):
+                for fault, code in (("missing", "RECEIPT_REQUIRED"), ("digest", "RECEIPT_CHANGED"),
+                                    ("receipt plan", "PLAN_CHANGED"), ("plan file", "PLAN_CHANGED"),
+                                    ("native file", "RECEIPT_REQUIRED"), ("native digest", "RECEIPT_CHANGED"),
+                                    ("record boot", "BOOT_CHANGED"), ("live boot", "BOOT_CHANGED")):
+                    with self.subTest(mode=mode, step=step, fault=fault):
+                        driver, backend = self.stopped_window(mode)
+                        forward = driver.state["done"]
+                        stop = forward["stop"]
+                        if step == "start":
+                            digest = driver.plan("return")["planSha256"]
+                            self.assertEqual(driver.apply("return", digest)["next"], "start")
+                        digest = driver.plan(step)["planSha256"]
+                        path = Path(stop["receipt"]["path"])
+                        receipt = D.read(stop["receipt"])
+                        if fault == "missing":
+                            path.unlink()
+                        elif fault == "digest":
+                            D.atomic(path, {**receipt, "extra": True})
+                        elif fault == "receipt plan":
+                            D.atomic(path, {**receipt, "planSha256": "a" * 64})
+                            stop["receipt"] = D.reference(path)
+                        elif fault == "plan file":
+                            path.with_name("plan.json").unlink()
+                        elif fault == "native file":
+                            Path(stop["native"]["path"]).unlink()
+                        elif fault == "native digest":
+                            D.atomic(Path(stop["native"]["path"]), {"planSha256": "c" * 64})
+                        elif fault == "record boot":
+                            del receipt["result"]["live"]["bootId"]
+                            D.atomic(path, receipt)
+                            stop.update(live=receipt["result"]["live"], receipt=D.reference(path))
+                        else:
+                            backend.frames["bootId"] = "b"
+                        # The approved-plan shortcut and apply's recovery must both hold.
+                        driver.state["selected"]["approved"] = True
+                        before = list(backend.calls)
+                        expected = "R1_STOP_" + code
+                        with patch.object(backend, "recover") as recover:
+                            with self.assertRaisesRegex(D.Held, f"^{expected}$"):
+                                driver.plan(step)
+                            with self.assertRaisesRegex(D.Held, f"^{expected}$"):
+                                driver.apply(step, digest)
+                            recover.assert_not_called()
+                        self.assertEqual(driver.status()["missing"], expected)
+                        self.assertEqual(backend.calls, before)
+
+    def test_recorded_r1_start_apply_checks_the_original_boot(self):
+        driver, backend = self.stopped_window(D.QUALIFICATION)
+        driver.apply("return", driver.plan("return")["planSha256"])
+        digest = driver.plan("start")["planSha256"]
+        driver.apply("start", digest)
+        self.assertEqual(driver.apply("start", digest)["status"], "ALREADY_RECORDED")
+        backend.frames["bootId"] = "b"
+        with self.assertRaisesRegex(D.Held, "^R1_STOP_BOOT_CHANGED$"):
+            driver.apply("start", digest)
+        self.assertEqual(backend.calls, ["stop", "return", "start"])
 
     def reboot_window(self, recorded=True):
         driver = self.driver()
@@ -371,7 +521,7 @@ class Custody(unittest.TestCase):
     def test_stop_budget_limits_effect_and_receipt_even_while_window_is_open(self):
         monotonic = FakeClock()
         budget = cli.STOP_APPLY_SECONDS
-        self.window = D.Window({"opensAt": 99, "closesAt": 200}, self.clock, monotonic,
+        self.window = D.Window({"mode": "g3", "opensAt": 99, "closesAt": 200}, self.clock, monotonic,
                                budget_seconds=budget)
         driver = self.driver()
         driver.state["done"] = {step: {} for step in D.FORWARD[:D.FORWARD.index("stop")]}

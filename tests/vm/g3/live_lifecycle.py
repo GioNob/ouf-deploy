@@ -226,7 +226,7 @@ def prepare_window():
     python_path = Path(sys.executable).resolve()
     python = {"path": str(python_path), "sha256": file_hash(python_path, executable=True)}
     _, _, owner = observations.selected(POINTER)
-    put(WINDOW, {**inputs, "opensAt": now - 1, "closesAt": now + 1200, "python": python,
+    put(WINDOW, {**inputs, "mode": "qualification-stop-r1", "opensAt": now - 1, "closesAt": now + 1200, "python": python,
                  "checkout": str(ROOT / "delivery-checkout"), "commit": (ROOT / "delivery-pin").read_text().strip(),
                  "smoke": smoke, "tickSeconds": 5, "renewalMarginSeconds": 7,
                  "applyBudgetSeconds": 12, "paths": {"guardLock": owner["commonLockFile"], "readers": str(readers)}})

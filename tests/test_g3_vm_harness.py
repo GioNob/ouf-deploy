@@ -1,7 +1,7 @@
 """Portable protocol tests for the hosted VM lab. No network or hypervisor."""
 import hashlib
 import json
-from contextlib import nullcontext, redirect_stdout
+from contextlib import contextmanager, nullcontext, redirect_stdout
 from io import StringIO
 from pathlib import Path
 import stat
@@ -230,7 +230,7 @@ class WindowEntryTests(unittest.TestCase):
 
     def test_fixture_window_wrapper_forwards_stop_budget(self):
         vm = self.vm
-        receipt = {"opensAt": 99, "closesAt": 200}
+        receipt = {"mode": "g3", "opensAt": 99, "closesAt": 200}
         budget = vm.cli.STOP_APPLY_SECONDS
 
         def check_window(*args, **kwargs):
@@ -241,7 +241,8 @@ class WindowEntryTests(unittest.TestCase):
             vm.entry(["apply", "stop"])
         constructor.assert_called_once_with(receipt, budget_seconds=budget)
 
-    def test_first_status_reads_window_generated_by_fixture(self):
+    @contextmanager
+    def offline_fixture(self):
         vm = self.vm
         boot = SimpleNamespace(platform="linux", flags=SimpleNamespace(isolated=True, dont_write_bytecode=True))
 
@@ -251,7 +252,6 @@ class WindowEntryTests(unittest.TestCase):
                 self.assertEqual(vm.D.B.sha(raw), expected)
             return raw
 
-        stdout = StringIO()
         with patch.object(vm.D.B, "write_once", side_effect=lambda path, raw: path.write_bytes(raw)), \
                 patch.object(vm.D.B, "sync"), patch.object(vm.D.B, "safe", side_effect=Path), \
                 patch.object(vm.D.B, "private", side_effect=private), patch.object(vm.cli, "sys", boot), \
@@ -259,15 +259,45 @@ class WindowEntryTests(unittest.TestCase):
                 patch.object(vm.os, "getegid", return_value=0, create=True), patch.object(vm.os, "umask"), \
                 patch.object(vm.cli, "custody", return_value=nullcontext(0)), \
                 patch.object(vm.cli, "alarm", return_value=nullcontext()), \
-                patch.object(vm.J, "current_boot_id", return_value=FIRST), redirect_stdout(stdout):
-            vm.prepare_fixture("window-forward")
-            with self.assertRaises(SystemExit) as result:
-                vm.entry(["status"])
+                patch.object(vm.J, "make_directory", side_effect=lambda _, path: path.mkdir()), \
+                patch.object(vm.J, "private_directory"), patch.object(vm.J, "current_boot_id", return_value=FIRST):
+            yield
+
+    def fixture_call(self, *args, expected=0):
+        stdout = StringIO()
+        with redirect_stdout(stdout), self.assertRaises(SystemExit) as result:
+            self.vm.entry(list(args))
         status = json.loads(stdout.getvalue())
-        self.assertEqual(result.exception.code, 0, status)
-        self.assertEqual((status["status"], status["next"]), ("READY", "preflight"))
+        self.assertEqual(result.exception.code, expected, status)
+        return status
+
+    def test_first_status_reads_window_generated_by_fixture(self):
+        vm = self.vm
+        with self.offline_fixture():
+            vm.prepare_fixture("window-forward")
+            status = self.fixture_call("status")
+        self.assertEqual((status["status"], status["next"], status["mode"]), ("READY", "preflight", "g3"))
         self.assertEqual(status["live"]["bootId"], FIRST)
         self.assertFalse(any(self.root.glob("g3-*")))
+
+    def test_same_boot_stop_r1_qualification_fixture_through_cli(self):
+        vm = self.vm
+        with self.offline_fixture(), patch.object(vm, "run", side_effect=self.fixture_call):
+            result = vm.pre(vm.QUALIFICATION_CASE)
+        self.assertEqual((result["stops"], result["starts"], result["emissions"], result["swaps"]), (1, [1], [], []))
+        self.assertEqual(result["stageDenial"], "QUALIFICATION_STEP_NOT_ALLOWED")
+
+    def test_mode_is_bound_to_custody_and_plan_digest(self):
+        vm = self.vm
+        with self.offline_fixture():
+            vm.prepare_fixture("window-forward")
+            previous = self.fixture_call("plan", "preflight")
+            vm.D.atomic(vm.WINDOW, {**vm.load(vm.WINDOW), "mode": vm.D.QUALIFICATION})
+            blocked = self.fixture_call("apply", "preflight", "--plan-sha256", previous["planSha256"], expected=1)
+            current = self.fixture_call("plan", "preflight")
+        self.assertEqual(blocked["missing"], "SELECTED_PLAN_DIGEST_REQUIRED")
+        self.assertNotEqual(previous["plan"]["windowSha256"], current["plan"]["windowSha256"])
+        self.assertNotEqual(previous["planSha256"], current["planSha256"])
 
 
 class G3ScenarioTests(unittest.TestCase):
@@ -594,7 +624,7 @@ class G3ScenarioTests(unittest.TestCase):
 
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         window_path = root / "window.json"
-        window_path.write_bytes(D.B.canonical({"opensAt": 99, "closesAt": 1300}))
+        window_path.write_bytes(D.B.canonical({"mode": "g3", "opensAt": 99, "closesAt": 1300}))
         seal = D.B.sha(window_path.read_bytes())
         custody = root / ("g3-" + seal)
         folder = custody / "attempt-start"
@@ -701,7 +731,7 @@ class G3ScenarioTests(unittest.TestCase):
             return raw
 
         host.cli = Mock(side_effect=controller)
-        window = D.Window({"opensAt": 99, "closesAt": 1300}, lambda: 100, monotonic,
+        window = D.Window({"mode": "g3", "opensAt": 99, "closesAt": 1300}, lambda: 100, monotonic,
                           budget_seconds=vm.DRIVER_BUDGET_SECONDS)
         host.window = window
         driver = D.Driver(custody, seal, window, host)
@@ -751,7 +781,7 @@ class G3ScenarioTests(unittest.TestCase):
             for requested, expected in ((None, start.DRIVER_BUDGET_SECONDS),
                                         (vm.cli.STOP_APPLY_SECONDS, vm.cli.STOP_APPLY_SECONDS)):
                 now = int(vm.time.time())
-                window = vm.cli.Window({"opensAt": now - 1, "closesAt": now + 1200}, budget_seconds=requested)
+                window = vm.cli.Window({"mode": "g3", "opensAt": now - 1, "closesAt": now + 1200}, budget_seconds=requested)
                 self.assertAlmostEqual(window.remaining(), expected, delta=1)
                 self.assertLess(expected, vm.DRIVER_TIMEOUT_SECONDS)
 

@@ -170,6 +170,15 @@ fixture anche per il ripristino volatile e il peer Semantic allo start.
 La sola modifica dei mount systemd non attiverebbe questi percorsi.
 [Scenari](../tests/vm/g3/native_window.py) · [Unità](../tools/semantic_provider_r3/install_common.py)
 
+Il caso `g3/window-qualification-r1` usa i controller di fixture. Nello stesso
+boot esegue stop, verifica il rifiuto di `plan stage`, seleziona R1 e completa
+start e smoke sulla stessa N/g2. Verifica uno stop, uno start e zero emissioni
+o cambi del puntatore. Il caso figura nella matrice ospitata.
+
+```bash
+bash tests/vm/run-scenario.sh g3/window-qualification-r1
+```
+
 ### Ciclo di vita ammesso e ritorno R1
 
 `g3/window-live-lifecycle` apre la finestra su una coorte g2 attiva in un

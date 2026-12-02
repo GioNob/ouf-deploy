@@ -74,6 +74,14 @@ entro budget dopo due richieste start. Restano le ricevute dei casi
 aggiornati, la prova VPS stop → R1 e il ciclo di vita reale.
 [Banco VM](OUF_G3_VM_QUALIFICATION.md#driver-dalla-consegna-sigillata-fino-allo-staging-d-050)
 
+Il 63s-o rende esplicita la modalità `qualification-stop-r1` nella ricevuta
+sigillata. La finestra ammette stop, selezione R1, start e smoke dopo la
+preparazione. In entrambe le modalità R1 verifica ricevuta, piano e boot
+dello stop prima della selezione e dello start. Il caso
+`g3/window-qualification-r1` passa attraverso la CLI di fixture in locale.
+Restano la ricevuta guest e la prova VPS con runtime e supervisore reali.
+[Guida operatore](OUF_G3_WINDOW_DRIVER.md#prova-di-qualifica-stopr1)
+
 ## Sprint 03/88-c · provenienza del trasporto dopo il merge
 
 Il selettore condiviso da moduli, Gateway e ammissione Semantic applica il fallback solo se `run.pull_requests` è vuota. Richiede la PR unita nel repository approvato, lo stesso ramo della run e la creazione della run entro il merge. L’elenco `state=all` per il ramo deve contenere soltanto la PR attesa, con numero, SHA e repository di testa corrispondenti. Entrambi i lettori rifiutano una risposta con altre pagine. Per Java e Semantic si applicano i controlli sul commit e sull’albero testati. Passano 93 test dei moduli con il timestamp gzip fissato in memoria nella fixture MCP, 66 di Gateway e 40 di Semantic. Saltate 24 prove native. La verifica in esercizio resta pendente. [Selettore](../tools/module_release/provenance.py) · [Test](../tests/test_module_release.py)

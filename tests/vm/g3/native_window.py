@@ -203,7 +203,7 @@ def install_window(cfg, python, cids, docker):
         "subject": "vm", "tenant": "vm", "credentialFile": str(credential)})
     for name in ("r3_common.py", "r3-status.py", "r3-supervisor-journal.py"):
         emit_file(READERS / name, (SOURCE / "ops/vps/readers" / name).read_bytes())
-    put(WINDOW, {"opensAt": now - 1, "closesAt": now + 1200, "checkout": str(ROOT / "delivery-checkout"),
+    put(WINDOW, {"mode": "g3", "opensAt": now - 1, "closesAt": now + 1200, "checkout": str(ROOT / "delivery-checkout"),
         "commit": (ROOT / "delivery-pin").read_text().strip(), "python": python,
         "claimRoots": [str(claim)], "autostartConfig": autostart, "smoke": smoke,
         "baseline": put(ROOT / "baseline.json", {"sequence": number, "epochs": dict.fromkeys(cids, 1)}),

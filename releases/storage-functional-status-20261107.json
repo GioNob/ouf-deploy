@@ -109,6 +109,18 @@
       "offlineStartAssertion": "HELD R3_READBACK_TIMEOUT within the driver budget after exactly two fixture Engine POSTs, with no lifecycle effect beyond the requests.",
       "realLifecycleQualification": "VPS stop then R1 using the same operate start, and the admitted live lifecycle scenario, both pending"
     },
+    "stopR1QualificationTask63sO": {
+      "status": "OFFLINE_TESTS_PASS_VM_AND_VPS_PENDING",
+      "baseline": "07cc41c2",
+      "mode": "qualification-stop-r1",
+      "fixtureScenario": "g3/window-qualification-r1",
+      "fixtureStatus": "OFFLINE_CLI_PASS",
+      "fixtureStageDenial": "QUALIFICATION_STEP_NOT_ALLOWED",
+      "r1StopBinding": ["receipt digest", "approved plan", "same boot"],
+      "testsPassed": 66,
+      "linuxTestsSkipped": 1,
+      "runtimeApply": false
+    },
     "nativePathsPending": ["guest receipts for both N+2 finalizes", "forward through smoke", "VPS stop then R1 with admitted runtime and live supervisor", "admitted live lifecycle scenario"],
     "runtimeApply": false
   },

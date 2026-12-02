@@ -69,6 +69,7 @@ jobs:
           - g3/window-reboot-post-cas
           - g3/window-forward
           - g3/window-r1
+          - g3/window-qualification-r1
           - g3/window-r2
           - g3/window-r2-active
           - g3/window-r3
