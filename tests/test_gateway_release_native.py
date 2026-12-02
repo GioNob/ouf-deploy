@@ -13,6 +13,11 @@ from unittest.mock import Mock, patch
 
 from test_gateway_release import LEGACY_VARS, MARKER, REQ, ROOT, SECRET, artifact, bundle, mandate, operation, obsolete, retirement, row, verify
 from gateway_admin import Admin, AdminRequestError, connect
+from test_privileged_executor_native import NativeGateFixture
+from pipeline import Cutover, until
+import semantic
+from semantic_dns_policy import SEMANTIC_BINDING
+from store import Journal
 
 
 PUBLISHER = dict(repository="GioNob/ouf-api-gateway", workflow="ci.yml", pullRequest=93,
@@ -196,6 +201,114 @@ class NativeRelease(unittest.TestCase):
         self.baseline = wait_for_writable_route(self.profile, self.route)
         with connect(self.profile) as (admin, _):
             self.foreign = seed_route(admin, self.outside)
+
+    def test_semantic_stable_dns_through_cutover_and_return(self):
+        engine, original_row, original, _ = NativeGateFixture.start_baseline(self, worker_enabled=False)
+        old, name, ip = original_row["Id"], original["containerName"], original["ipv4"]
+        network = original["networkId"]
+        networks = {name: network}
+        image = original["image"]
+        stable, legacy = "ouf-semantic-registry", old[:12]
+        cfg = {"gateway": {**self.profile, "values": {SEMANTIC_BINDING: stable}},
+               "socket": self.profile["dockerSocket"], "semanticBackendAliases": [name, legacy]}
+        binding = semantic.installation_dns(cfg)
+        docker("network", "connect", network, self.cid)
+        self.addCleanup(docker, "network", "disconnect", network, self.cid)
+
+        def release(cid, profile):
+            generation = until(lambda: engine.process(cid, profile, "GATE_WAITING"), 8, "GATE")
+            journal = Journal(self.state / f"signal-{cid}-{time.monotonic_ns()}")
+            semantic.signal_once(engine, journal, cid, profile, generation)
+            self.assertEqual(until(lambda: engine.process(cid, profile, "APPLICATION_RUNNING"), 12, "JAVA"), generation)
+
+        def write_route(route, host):
+            with connect(self.profile) as (admin, _):
+                admin.write(route, {"uri": "/" + route["id"], "status": 1,
+                            "plugins": {"proxy-rewrite": {"uri": "/ready"}},
+                            "upstream": {"type": "roundrobin", "nodes": {host + ":8080": 1}}})
+                return admin.get(route)
+
+        def probe(route, host, body):
+            addrs = docker("exec", self.cid, "getent", "ahostsv4", host)
+            self.assertEqual({line.split()[0] for line in addrs.splitlines()}, {ip})
+            with connect(self.profile) as (admin, _):
+                def request():
+                    conn = HTTPConnection("127.0.0.1", 9080, timeout=3)
+                    try:
+                        conn.request("GET", "/" + route["id"])
+                        response = conn.getresponse()
+                        result = response.read()
+                        mandate.need(response.status == 200, "APISIX_SEMANTIC_FIXTURE_NOT_READY")
+                        return result
+                    finally:
+                        conn.close()
+                self.assertEqual(until(request, 20, "APISIX_SEMANTIC_FIXTURE"), b'{"status":"UP"}')
+                self.assertEqual(admin.get(route), body)
+
+        def prepare(source, profile, *, worker_enabled):
+            source_row = engine.inspect(source)
+            request, target = semantic.prepare(source_row, profile, worker_enabled=worker_enabled, dns=binding)
+            return dict(old=source, request=request, target=target, template=semantic.profile_template(source_row),
+                        originalNetworkingConfig=semantic.original_networking(source_row))
+
+        def owners(cid, profile, *, stable_present=True):
+            return semantic.dns_owners(cfg, profile, binding, scope=scope, cid=cid,
+                                       frame=engine.inspect(cid) if cid else None, stable=stable_present)
+
+        def create(plan):
+            owners(None, original)
+            req = plan["request"]
+            cid = engine.create(name, req, image)
+            self.addCleanup(engine.call, "DELETE", f"containers/{cid}?force=1")
+            # A fresh executor recovers the reviewed, never-started CREATE by CID.
+            recovered = semantic.Engine(cfg["socket"])
+            self.assertTrue(semantic.never_started(recovered.stopped_gate(cid, name, req, image)["State"]))
+            recovered.start_gate(cid, name, req, image)
+            profile = semantic.allocated_profile(plan, cid)
+            owners(cid, profile)
+            release(cid, profile)
+            return cid, profile
+
+        def restore(cid, plan, profile):
+            req = Cutover.return_request(plan)
+            owners(None, profile)
+            engine.reconnect(cid, name, req["NetworkingConfig"]["EndpointsConfig"], networks)
+            engine.start_gate(cid, name, req, image)
+            release(cid, profile)
+
+        release(old, original)
+        scope = semantic.dns_scope(cfg, original)[1]
+        self.assertEqual(owners(old, original, stable_present=False)["owners"][stable], {})
+        legacy_route = row("routes", "semantic-legacy-fixture", {})
+        legacy_body = write_route(legacy_route, legacy)
+        probe(legacy_route, legacy, legacy_body)
+
+        first = prepare(old, original, worker_enabled=False)
+        engine.detach(old, name + "-original", networks)
+        first_cid, _ = create(first)
+        probe(legacy_route, legacy, legacy_body)
+        engine.detach(first_cid, name + "-first-attempt", networks)
+        restore(old, first, original)
+        owners(old, original, stable_present=False)
+        probe(legacy_route, legacy, legacy_body)
+
+        # Recreate from the same frozen declaration with a fresh daemon CID.
+        engine.detach(old, name + "-original", networks)
+        active, active_profile = create(first)
+        self.assertNotEqual(active, first_cid)
+        route = row("routes", "semantic-stable-fixture", {})
+        installed = write_route(route, stable)
+        probe(route, stable, installed)
+
+        second = prepare(active, active_profile, worker_enabled=True)
+        self.assertEqual(second["request"]["NetworkingConfig"]["EndpointsConfig"][name]["Aliases"], [name, legacy, stable])
+        engine.detach(active, name + "-active", networks)
+        next_cid, _ = create(second)
+        probe(route, stable, installed)
+        engine.detach(next_cid, name + "-second", networks)
+        restore(active, second, active_profile)
+        owners(active, active_profile)
+        probe(route, stable, installed)
 
     def phase(self, req):
         runner = operation.GatewayRelease({"gateway": self.profile}, self.state, req)

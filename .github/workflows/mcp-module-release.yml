@@ -39,9 +39,14 @@ jobs:
               if not re.fullmatch("[0-9a-f]{64}", digest):
                   raise SystemExit("INVALID_RETURN_PLAN")
               phase = "rollback"
-          with open(e["GITHUB_STEP_SUMMARY"], "a") as f:
+          with open(e["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
               if phase == "rollback":
                   facts = [f"Modulo {e['MODULE']}", f"Ritorno al predecessore del piano {digest}"]
+                  facts.append("Per #135 → #123, chiudere gli ingressi batch sul Gateway che ammettono nuovo lavoro, inclusi source.analysis.plan con mode=BATCH_V1 e source.analysis.decide.")
+                  facts.append("Il DBA revoca sul writer gli INSERT effettivi del ruolo MCP su analysis_batch_column, analysis_batch_mandate e analysis_batch_receipt.")
+                  facts.append("Durante il drenaggio, mantenere disponibile sul Gateway source.analysis.read con view=STATUS per le analisi esistenti. Rinnovare la delega HUMAN ripetendo la lettura prima della scadenza, finché ci sono effetti pendenti.")
+                  facts.append("A coda drenata, chiudere anche la lettura di stato batch sul Gateway. Le tabelle analysis_batch_* devono avere un owner indipendente e concedere al ruolo MCP sola lettura, anche via ruoli e grant di colonna.")
+                  facts.append("Mantenere ingressi chiusi e fence durante il ritorno. Il job attende coda vuota e fence per 5 minuti prima del cambio.")
                   print("**Cosa approvi con il job rollback**", "", *facts, "", sep=chr(10), file=f)
                   print("::notice title=Da approvare: rollback::" + "%0A".join(facts))
               print(f"Job `{phase} {digest}`", file=f)

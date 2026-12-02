@@ -14,6 +14,7 @@ from tools.semantic_provider_operation import authorization as A
 from tools.semantic_provider_admission_v2 import broker_v2 as B, evidence_v2 as E
 from tools.semantic_provider_admission_v2.l2_binding import L2_LIVE_MAC, live_interface
 from tools.semantic_frame_compiler.compile_creation_frame_policy import compile_policy
+from tools.semantic_frame_compiler.quota_policy import compile_quota_policy, directory_sources
 from tools.semantic_b1_acceptance import acceptance as ACCEPT
 
 ROLES = A.ROLES
@@ -105,7 +106,8 @@ L2_SOURCE = "tools/semantic_provider_admission_v2/l2_binding.py"
 DATA_INPUTS = {"settings", "coordinator", "coordinationJournal", "a2Manifest", "successors", "semanticPeer",
                "rootfs", "acceptance"} | {r + "/" + p for r in ROLES for p in
                                             ("historicalTemplate", "template", "launch", "context", "policy")}
-DATA_INPUTS_V12 = DATA_INPUTS | {'migrationReceipt', 'migrationPlan', 'generationReceipt', 'bootPointer'}
+MIGRATION_INPUTS = {'migrationReceipt', 'migrationPlan', 'generationReceipt', 'bootPointer'}
+DATA_INPUTS_V12 = DATA_INPUTS | MIGRATION_INPUTS
 DATA_INPUTS_V13 = DATA_INPUTS_V12 | {'identityProviderPeer'}
 DATA_INPUTS_V15 = DATA_INPUTS_V13 | {'southbound/routesProjection'}
 DATA_INPUTS_V16 = DATA_INPUTS_V15 | {'adapter/configProjection', 'installationProfile'}
@@ -118,6 +120,7 @@ DATA_INPUTS_V22 = set(DATA_INPUTS_V21)  # New version of the leaseRenewal docume
 DATA_INPUTS_V23 = set(DATA_INPUTS_V22)
 DATA_INPUTS_V24 = set(DATA_INPUTS_V23)
 DATA_INPUTS_V25 = DATA_INPUTS_V24 | {'semanticProfile'}
+QUOTA_INPUT = 'quotaMigration'
 SETTINGS = {"installRoot", "issuedAt", "installationRef", "entityRef", "issuerRef", "anchorBinding",
             "mandateRoot", "opensslBinding", "coordinatorBinding", "tableNames", "runtimeBinding",
             "runtimeRootParent", "rootfsLimits", "supervisorLimits"}
@@ -128,6 +131,9 @@ composition_version = A.composition_version
 
 def input_set(files, sources):
     """Recognize manifest shapes. compose() enforces the selected composition."""
+    if 'leaseTransitionPlan' in files:
+        data, closure = transition_inputs(DATA_INPUTS_V25)
+        return set(files) in (data, data | {QUOTA_INPUT}) and set(sources) == closure
     return ((set(files) == DATA_INPUTS and set(sources) in
              (SOURCE_INPUTS, SOURCE_INPUTS_V6, SOURCE_INPUTS_V11)) or
             (set(files) == DATA_INPUTS_V12 and set(sources) == SOURCE_INPUTS_V12) or
@@ -136,7 +142,40 @@ def input_set(files, sources):
             (set(files) == DATA_INPUTS_V16 and set(sources) == SOURCE_INPUTS_V16) or
             (set(files) == DATA_INPUTS_V17 and set(sources) == SOURCE_INPUTS_V17) or
             (set(files) == DATA_INPUTS_V18 and set(sources) == SOURCE_INPUTS_V18) or
-            (set(files) == DATA_INPUTS_V25 and set(sources) == SOURCE_INPUTS_V25))
+            (set(files) in (DATA_INPUTS_V25, DATA_INPUTS_V25 | {QUOTA_INPUT}) and set(sources) == SOURCE_INPUTS_V25))
+
+
+def transition_inputs(data):
+    from . import lease_transition as transition
+    from .lease_transition_overlay import INPUTS
+
+    return (data - MIGRATION_INPUTS - {'coordinationJournal'}) | transition.INPUTS, SOURCE_INPUTS_V25 | INPUTS
+
+
+def quota_selection(receipt, accepted, policies, rows):
+    """Select an exact D-107 recipe or the retained D-080 predecessor."""
+    from tools.semantic_provider_routes import quota_migration as Q
+
+    code = 'R3_D107_SELECTION_DRIFT'
+    plan = receipt['plan']
+    require(receipt['status'] == 'QUOTA_MIGRATION_STAGED' and plan['schema'] == Q.SCHEMA
+            and receipt['planSha256'] == sha(canonical(plan)), code)
+    selected = {role: rows[role]['containerId'] for role in ROLES}
+    prior = plan['predecessor']['cids']
+    require(selected['adapter'] == prior['adapter'] and not directory_sources(policies['adapter']['sources']), code)
+    south = policies['southbound']
+    try:
+        if selected == prior:
+            Q.route_source(south, plan['predecessorRoutes']['path'], plan['predecessorRoutes']['sha256'])
+            require(not directory_sources(south['sources'])
+                    and sha(canonical(south)) == plan['predecessorFramePolicySha256']
+                    and sha(accepted) == plan['predecessorAcceptanceSha256'], code)
+            return 'return'
+        Q.signed_mounts(south, plan)
+        require(len(directory_sources(south['sources'])) == 2, code)
+        return 'forward'
+    except Q.R.Held:
+        require(False, code)
 
 
 def migration_bindings(files):
@@ -349,7 +388,13 @@ def compose(inputs, version=1, *, sequence=None, supersedes=None):
     else:
         selected_map = SOURCE_MAP_V11 if version >= 11 else SOURCE_MAP_V6 if version >= 6 else SOURCE_MAP
         selected_inputs, selected_data = frozenset(selected_map.values()), DATA_INPUTS
-    require(set(files) == selected_data and (set(sources) == selected_inputs
+    quota = QUOTA_INPUT in files
+    transitioning = 'leaseTransitionPlan' in files
+    if transitioning:
+        require(version >= 25, 'R3_LEASE_TRANSITION_COMPOSITION_REQUIRED')
+        selected_data, selected_inputs = transition_inputs(selected_data)
+    require((set(files) == selected_data or version >= 25 and set(files) == selected_data | {QUOTA_INPUT})
+            and (set(sources) == selected_inputs
             or version <= 3 and set(sources) == SOURCE_INPUTS - {L2_SOURCE})
             and all(type(v) is bytes and 0 < len(v) <= 131072 for v in sources.values()),
             "EXACT_R3_INPUT_SET_REQUIRED")
@@ -373,7 +418,17 @@ def compose(inputs, version=1, *, sequence=None, supersedes=None):
             and len(set(s["tableNames"].values())) == 2
             and all(type(t) is str and A.TABLE.fullmatch(t) and t not in ("ouf_v2_adapter", "ouf_v2_southbound")
                     for t in s["tableNames"].values()), "FRESH_DISTINCT_TABLE_NAMES_REQUIRED")
-    owner, journal = data["coordinator"], data["coordinationJournal"]
+    owner = data["coordinator"]
+    transition = None
+    if transitioning:
+        from . import lease_transition
+
+        transition = lease_transition.describe(data, sha(files['coordinator']))
+        require(sequence == transition['previous']['sequence'] + 1
+                and supersedes == transition['previous']['sha256'], 'R3_LEASE_KERNEL_MIGRATION_HEAD_DRIFT')
+        reserve = 2 if owner.get('generation') == 3 else 0
+        require(sequence <= A.MAX_CHAIN - reserve, 'OPERATION_CHAIN_UNBOUNDED')
+    is_g3 = transitioning and owner.get('generation') == 3
     if version >= 15:
         egress = contract_module(sources[EGRESS_V15], 'egress_v15')
         routes = contract_module(sources[ROUTES_SOURCE], 'routes_v15')
@@ -386,15 +441,23 @@ def compose(inputs, version=1, *, sequence=None, supersedes=None):
     if version >= 16:
         require(sha(files['coordinator']) == s['coordinatorBinding']['sha256'], 'SUCCESSOR_COORDINATOR_UNPROVEN')
         adapter = contract_module(sources[ADAPTER_V16], 'adapter_v16')
-        adapter.check(data, files, contract_module(sources[ADAPTER_CONTRACT], 'adapter_contract_v16'))
-    if version >= 12:
+        # D-114 keeps the ORIGINAL_TUPLE flow policy verified by v16.
+        adapter_data = data
+        if is_g3:
+            peer_kernel = {**owner['kernel'], 'generation': 2}
+            adapter_data = {**data, 'coordinator': {**owner, 'kernel': peer_kernel}}
+        adapter.check(adapter_data, files, contract_module(sources[ADAPTER_CONTRACT], 'adapter_contract_v16'))
+    if version >= 12 and not transitioning:
         migration_bindings(files)
     require(sha(files["coordinator"]) == s["coordinatorBinding"]["sha256"]
-            and owner["binding"]["leaseStructureHash"] == owner["expectedStructureHash"]
-            and all(journal[k] == owner["binding"][k] for k in
+            and owner["binding"]["leaseStructureHash"] == owner["expectedStructureHash"],
+            "SUCCESSOR_COORDINATOR_UNPROVEN")
+    if not transitioning:
+        journal = data["coordinationJournal"]
+        require(all(journal[k] == owner["binding"][k] for k in
                     ("transactionId", "configurationHash", "leaseStructureHash"))
-            and journal["state"] == "QUIESCED" and journal["leaseAuthorized"] is False
-            and journal["startAuthorized"] is False, "SUCCESSOR_COORDINATOR_UNPROVEN")
+                and journal["state"] == "QUIESCED" and journal["leaseAuthorized"] is False
+                and journal["startAuthorized"] is False, "SUCCESSOR_COORDINATOR_UNPROVEN")
     require(set(owner["binding"]) == {"transactionId", "configurationHash", "leaseStructureHash"}
             and all(type(v) is str and A.HEX64.fullmatch(v) for v in owner["binding"].values()),
             "EXACT_COORDINATION_BINDING_REQUIRED")
@@ -458,12 +521,23 @@ def compose(inputs, version=1, *, sequence=None, supersedes=None):
         if version >= 27:
             from .ingress_memo_overlay_v27 import sources_v27
             emitted = sources_v27(emitted, selected_map)
+        if quota and directory_sources(data['southbound/policy']['sources']):
+            from .quota_observer import build
+            emitted = {**emitted, OBSERVER_V2: build(emitted[OBSERVER_V2])}
+        if transitioning:
+            from .lease_transition_overlay import BUNDLE, sealed_loader, sources_for_transition
+            bundle = sealed_loader(sources)
+            require(len(bundle) <= 131072, 'R3_LEASE_TRANSITION_SOURCE_TOO_LARGE')
+            emitted = sources_for_transition(emitted, source_map, transition, is_g3, sha(bundle))
         emitted, hashes = seal_v18(sources, emitted, source_map, RECOVERY, sha)
     else:
         hashes = {target: sha(emitted[original]) for target, original in source_map.items()}
     if version >= 12:
         contract_module(emitted[KERNEL_V2], 'kernel_g2').materialize(owner['kernel'], empty_provider_sets=True)
     docs = {"source/" + target: emitted[original] for target, original in source_map.items()}
+    if transitioning:
+        docs['source/' + BUNDLE] = bundle
+        hashes[BUNDLE] = sha(bundle)
 
     def put(path, value):
         docs[path] = canonical(value)
@@ -495,7 +569,9 @@ def compose(inputs, version=1, *, sequence=None, supersedes=None):
     rows, policies, templates = {}, {}, {}
     for role in ROLES:
         recipe = {k: data[role + "/" + k] for k in ACCEPT.RECIPE_PARTS}
-        policy = compile_policy(recipe["template"], recipe["launch"], recipe["context"])
+        compiler = (compile_quota_policy if quota and role == 'southbound'
+                    and directory_sources(recipe['launch']['sources']) else compile_policy)
+        policy = compiler(recipe["template"], recipe["launch"], recipe["context"])
         require(policy == recipe["policy"], "RECIPE_RECOMPILATION_DRIFT")
         matches = [row for row in data["successors"]["containers"] if row["containerId"] == recipe["context"]["containerId"]]
         require(len(matches) == 1, "EXACT_A2_ROLE_REQUIRED")
@@ -511,6 +587,9 @@ def compose(inputs, version=1, *, sequence=None, supersedes=None):
                     for k in ACCEPT.RECIPE_PARTS), "ACCEPTED_RECIPE_DRIFT")
         rows[role], policies[role] = row, policy
         templates[role] = copy.deepcopy(data[role + "/historicalTemplate"])
+    require(quota or not any(directory_sources(p['sources']) for p in policies.values()), 'R3_D107_MIGRATION_REQUIRED')
+    if quota:
+        quota_selection(data[QUOTA_INPUT], files['acceptance'], policies, rows)
     old_cids = {r: templates[r]["candidate"]["containerId"] for r in ROLES}
     require(len(set(old_cids.values()) | {rows[r]["containerId"] for r in ROLES}) == 4,
             "FRESH_DISTINCT_SUCCESSORS_REQUIRED")
@@ -662,6 +741,8 @@ def compose(inputs, version=1, *, sequence=None, supersedes=None):
                 'docker': idp['dockerBinding'], 'socket': idp['dockerSocket'],
                 **{k: {'path': template['commands'][k], 'sha256': template['commandHashes'][k]}
                    for k in ('ip', 'nsenter')}}}
+    if transitioning:
+        supervisor['coordinator']['bootPointer'] = transition['pointer']
     sup = put("supervisor/configuration.json", supervisor)
     contract_module(emitted[selected_map[SUPERVISOR]], "supervisor").validate(docs["supervisor/configuration.json"])
     runtime = {"schema": "ouf.semantic-docker-runtime-adapter.v5.2", "sourceHash": hashes[RUNTIME],
@@ -682,13 +763,20 @@ def compose(inputs, version=1, *, sequence=None, supersedes=None):
     module = contract_module(sources[RUNTIME], "runtime")
     module.read = lambda path: docs["runtime-configuration.json"]
     module.load_configuration(PurePosixPath(rt["path"]))
+    lease = {"ownerConfigurationSha256": sha(files["coordinator"]),
+             "leaseStructureHash": owner["binding"]["leaseStructureHash"], "dnsProfileSha256": dns["sha256"]}
+    if is_g3:
+        lease.update(generation=3, projection=A.LEASE_G3_PROJECTION, footprint=owner['expectedStructureHash'])
+    if transitioning:
+        from tools.semantic_lease_kernel_migration.transition_g3 import role_bindings
+        require(role_bindings({'authorization': {'roles': operation_roles}}) ==
+                role_bindings(transition['previous']), 'R3_LEASE_TRANSITION_ROLE_DRIFT')
     payload = canonical({"schema": A.SCHEMA, **scope, **ceiling_field, "sequence": sequence, "supersedes": supersedes,
         "issuedAt": s["issuedAt"], "decision": "OPERATE", "runtimeConfigurationSha256": rt["sha256"],
         "acceptanceSha256": sha(files["acceptance"]), "roles": operation_roles,
-        "lease": {"ownerConfigurationSha256": sha(files["coordinator"]),
-                  "leaseStructureHash": owner["binding"]["leaseStructureHash"], "dnsProfileSha256": dns["sha256"]}})
+        "lease": lease})
     A.validate(payload)
-    if ceiling_field:
+    if ceiling_field or transitioning:
         # A stale source manifest could otherwise sign a successor that its
         # installed supervisor and runtime will both reject.
         auth = contract_module(docs["source/tools/semantic_provider_operation/authorization.py"], "authorization")

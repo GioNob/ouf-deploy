@@ -29,6 +29,8 @@ def generation(engine, container):
 
 
 DNS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", re.ASCII | re.I)
+IPV4_COMPONENT = r"(?:[0-9]+|0[xX][0-9a-fA-F]+)"
+IPV4_SPELLING = re.compile(rf"{IPV4_COMPONENT}(?:\.{IPV4_COMPONENT}){{0,3}}")
 SEMANTIC_BINDING = "services.bindings.ouf-semantic-registry"
 
 
@@ -38,16 +40,31 @@ def upstream_error(code, resource):
     return error
 
 
+def literal_ip(value):
+    try:
+        if ":" in value:
+            if value.startswith("[") and value.endswith("]"):
+                value = value[1:-1]
+            ipaddress.IPv6Address(value)
+        else:
+            # Check the entire spelling before letting libc validate legacy IPv4 values.
+            value = value.removesuffix(".")
+            if not IPV4_SPELLING.fullmatch(value):
+                return False
+            socket.inet_aton(value)
+    except (OSError, ValueError):
+        return False
+    return True
+
+
 def dns_host(value, resource):
     if isinstance(value, str):
+        if literal_ip(value):
+            raise upstream_error("GATEWAY_UPSTREAM_LITERAL_IP", resource)
         name = value.removesuffix(".")
         if len(name) <= 253 and all(DNS_LABEL.fullmatch(label) for label in name.split(".")):
-            try:
-                # Also reject IPv4 spellings accepted by libc, e.g. 127.1.
-                socket.inet_aton(name)
-            except OSError:
-                return name.lower()
-    raise upstream_error("GATEWAY_UPSTREAM_LITERAL_IP", resource)
+            return name.lower()
+    raise upstream_error("GATEWAY_UPSTREAM_INVALID_NAME", resource)
 
 
 def shared_endpoints(engine, gateway_cid):
@@ -85,18 +102,21 @@ def node_hosts(resource):
     body = resource["body"]
     upstream = body if resource["kind"] == "upstreams" else body.get("upstream", {})
     if not isinstance(upstream, dict):
-        raise upstream_error("GATEWAY_UPSTREAM_LITERAL_IP", resource)
+        raise upstream_error("GATEWAY_UPSTREAM_INVALID_NAME", resource)
     nodes = upstream.get("nodes", [])
     if isinstance(nodes, dict):
         # APISIX also accepts a map keyed by host:port.
         for address in nodes:
             host, port_separator, _ = address.rpartition(":")
+            # A bare IPv6 key may have no port, so check it before discarding the suffix.
+            if ":" in host and literal_ip(address):
+                raise upstream_error("GATEWAY_UPSTREAM_LITERAL_IP", resource)
             yield dns_host(host if port_separator else address, resource)
     elif isinstance(nodes, list):
         for node in nodes:
             yield dns_host(node.get("host") if isinstance(node, dict) else None, resource)
     else:
-        raise upstream_error("GATEWAY_UPSTREAM_LITERAL_IP", resource)
+        raise upstream_error("GATEWAY_UPSTREAM_INVALID_NAME", resource)
 
 
 def check_upstreams(profile, semantic_profile, identity, resources):
@@ -203,7 +223,11 @@ class Admin:
         return value
 
     def list_routes(self):
-        status, data = self._request("GET", f"{self.base}/routes")
+        return self.list_resources("routes")
+
+    def list_resources(self, kind):
+        need(kind in KINDS, "GATEWAY_RESOURCE_PATH")
+        status, data = self._request("GET", f"{self.base}/{kind}")
         if status != 200:
             raise AdminRequestError(status)
         code = "GATEWAY_ADMIN_RESOURCE"
@@ -213,20 +237,20 @@ class Admin:
             raise Held(code) from None
         need(type(doc) is dict and type(doc.get("list")) is list and type(doc.get("total")) is int
              and doc["total"] == len(doc["list"]), code)
-        routes = {}
+        resources = {}
         for entry in doc["list"]:
             need(type(entry) is dict and isinstance(entry.get("key"), str) and type(entry.get("value")) is dict,
                  code)
             collection, _, ident = entry["key"].rpartition("/")
             # The key includes the store prefix, which may differ between installations.
-            need(collection.startswith("/") and collection.endswith("/routes")
+            need(collection.startswith("/") and collection.endswith("/" + kind)
                  and matches(ID, ident) and ident not in (".", "..")
-                 and ident not in routes, code)
+                 and ident not in resources, code)
             value = entry["value"]
             value_id = value.get("id", ident)
             need(type(value_id) in (str, int) and str(value_id) == ident, code)
-            routes[ident] = value
-        return routes
+            resources[ident] = value
+        return resources
 
     def get(self, row):
         return self.request("GET", row)

@@ -4,6 +4,7 @@ OUF_ACCEPTANCE_V51_NATIVE=1 refuses to skip without Linux root:root.
 Disposable fixture keys only. No VPS, network or real installation inputs.
 """
 import copy
+from contextlib import nullcontext
 import hashlib
 import importlib.util
 import os
@@ -13,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -191,6 +193,172 @@ class Native(unittest.TestCase):
         self.assertTrue(authenticator.verify_b1b2_detached(raw, signature, "ARTIFACT_ACCEPTANCE", "fixture-issuer",
                                                           "fixture-installation", "fixture-entity"))
 
+    def test_d107_issues_acceptance_from_staged_b1_and_fresh_d042_comparison(self):
+        from test_prepare_semantic_provider_b1_rootfs_v3 import C as d042
+        from test_semantic_provider_r3_v25 import fixture
+        from tools.semantic_frame_compiler.quota_policy import D107_ROOT
+        from tools.semantic_provider_r3 import compose
+        from tools.semantic_provider_routes import custody as C, publication as P, quota_b1 as Q
+        from tools.semantic_provider_routes import quota_migration as migration, quota_release as release, routes as R
+
+        inputs, _, _ = fixture(sealed=True)
+        policy = {}
+        for row, role in zip(self.f.successors['containers'], B.ROLES):
+            row['runtime'] = 'ouf-semantic-admitted-v2'
+            recipe = {part: compose.document(inputs['files'][role + '/' + part])
+                      for part in ('template', 'launch', 'context')}
+            recipe['context']['containerId'] = self.f.cid[role]
+            recipe['context']['rootfsPath'] = '/var/lib/docker/rootfs/overlayfs/' + self.f.cid[role]
+            recipe['policy'] = policy[role] = compose.compile_policy(**recipe)
+            self.f.recipes['roles'][role]['recipe'] = {
+                part: self.f.put(self.root / 'recipes' / role / (part + '.json'), value)
+                for part, value in recipe.items()}
+        a2 = self.f.root / 'a2'
+        self.f.put(a2 / 'successors.json', self.f.successors)
+        receipt = A.decode(self.f.files[str(a2 / 'result.json')])
+        receipt['manifest']['successors'] = self.f.successors
+        receipt['manifest']['filesCreated'] = [self.f.bind(a2 / name)
+                                               for name in ('successors.json', 'semantic-peer.json')]
+        self.f.put(a2 / 'result.json', receipt)
+        self.f.put(a2 / 'manifest.json', {k: receipt[k] for k in ('manifest', 'planSha256')})
+        self.args.a2_successors_sha256 = self.f.bind(a2 / 'successors.json')['sha256']
+        preparation = self.f.preparation
+        preparation['files'] = {key: self.f.bind(a2 / name) for key, name in m.A_FILES.items()}
+        self.f.rootfs['aSuccessors'] = preparation['files']['successors']
+        self.f.update('rootfs_result', self.f.rootfs)
+        self.f.update('recipes_result', self.f.recipes)
+        self.materialize()
+        old_result = self.apply()
+        old = B.decode_manifest(Path(old_result['manifest']['path']).read_bytes())
+
+        claim = self.root / 'quota'
+        claim.mkdir(mode=0o700)
+        for name in ('data', 'state'):
+            (claim / name).mkdir(mode=0o700)
+            (claim / name).chmod(0o755)
+        C.write_once(claim / 'lock', b'')
+        C.write_once(claim / 'candidate-apisix.yaml', b'candidate routes', P.SOURCE_META)
+        window = claim / 'window.json'
+        C.write_document(window, {'schema': 'ouf.semantic-provider-quota-window.v1',
+                                  'opensAt': self.f.now - 60, 'closesAt': self.f.now + 3600})
+        pins = SimpleNamespace(adapter_cid=self.f.cid['adapter'], southbound_cid=self.f.cid['southbound'],
+                               window=str(window), window_sha256=sha(window.read_bytes()))
+        previous = {key: compose.document(Path(item['path']).read_bytes())
+                    for key, item in old['roles']['southbound']['recipe'].items()}
+        routes, = [row for row in previous['policy']['sources'] if row['target'] == P.TARGET]
+        staged = {'schema': migration.SCHEMA, 'predecessor': {'cids': self.f.cid, 'r3': {}},
+                  'window': P.binding(window, pins.window_sha256),
+                  'predecessorAcceptanceSha256': old_result['manifest']['sha256'],
+                  'predecessorRoutes': P.binding(routes['source'], routes['sha256']),
+                  'candidateRoutes': P.binding(D107_ROOT + '/candidate-apisix.yaml', sha(b'candidate routes')),
+                  'dataMount': migration.mount(D107_ROOT + '/data', migration.TARGET_DIR),
+                  'stateMount': migration.mount(D107_ROOT + '/state', migration.STATE_TARGET) | {'readOnly': False}}
+        C.write_document(claim / 'migration.json', {'status': 'QUOTA_MIGRATION_STAGED', 'plan': staged,
+                                                   'planSha256': sha(R.canonical(staged))})
+        pins.migration_sha256 = sha((claim / 'migration.json').read_bytes())
+        successor = '9' * 64
+        transaction = 'f' * 32
+        context = previous['context'] | {'containerId': successor,
+                                        'rootfsPath': '/var/lib/docker/rootfs/overlayfs/' + successor}
+        template = copy.deepcopy(previous['template'])
+        mounts = template['expectedOci']['mounts']
+        next(row for row in mounts if row['destination'] == P.TARGET)['source'] = staged['candidateRoutes']['path']
+        for bind in (staged['dataMount'], staged['stateMount']):
+            mounts.append({'destination': bind['target'], 'source': bind['source'], 'type': 'bind',
+                           'options': ['rbind', 'rprivate'] + (['rro'] if bind['readOnly'] else [])})
+        for name, document in (('context', context), ('template', template)):
+            C.write_document(claim / (name + '.json'), document)
+        index = {'acceptance': old_result['manifest'],
+                 **{k: P.binding(claim / (k + '.json'), sha((claim / (k + '.json')).read_bytes()))
+                    for k in ('context', 'template')}}
+        revised = Q.revise(previous, template, context, staged)
+        frames = {}
+        for role, cid, frame_policy in (('adapter', pins.adapter_cid, policy['adapter']),
+                                        ('southbound', successor, revised['policy'])):
+            frames[cid] = {'Id': cid, 'Name': '/' + role + '-quota', 'Image': self.f.image[role], 'RestartCount': 0,
+                           'State': {'Status': 'created', 'Running': False, 'Pid': 0,
+                                     'Paused': False, 'Restarting': False,
+                                     'StartedAt': '0001-01-01T00:00:00Z'},
+                           'Config': {'Labels': {Q.OWNER_LABEL: transaction}},
+                           'HostConfig': {'Runtime': 'ouf-semantic-admitted-v2', 'RestartPolicy': {'Name': 'no'}},
+                           'Mounts': [{'Source': row['source'], 'Destination': row['target'], 'Type': 'bind',
+                                       'RW': not row['readOnly']} for row in frame_policy['manifest']['mounts']]}
+        docker = SimpleNamespace(inspect=frames.__getitem__)
+
+        def stage(action, index):
+            path = claim / (action + '-inputs.json')
+            C.write_document(path, index)
+            pins.inputs, pins.inputs_sha256 = str(path), sha(path.read_bytes())
+            pins.action = action + '-plan'
+            pins.plan_sha256 = Q.execute(pins, docker=docker)['planSha256']
+            pins.action = action + '-stage'
+            return Q.execute(pins, docker=docker)
+
+        with (patch.object(release, 'ROOT', claim),
+              patch.object(migration, 'CANDIDATE_ROUTES', claim / 'candidate-apisix.yaml'),
+              patch.object(migration, 'STATE_SOURCE', claim / 'state'),
+              patch.object(migration.O, 'fenced', side_effect=lambda _: nullcontext()),
+              patch.object(migration, 'predecessor_observation', return_value={'r3': {}}),
+              patch.object(migration, 'signed_policy', return_value=(None, previous['policy']))):
+            a2_result = stage('a2', index)
+            a2 = claim / 'a2'
+            prep = {'root': str(a2), 'planSha256': a2_result['planSha256'],
+                    'files': {k: P.binding(a2 / name, sha((a2 / name).read_bytes())) for k, name in m.A_FILES.items()}}
+            roles = copy.deepcopy(self.f.rootfs['roles'])
+            roles['southbound']['containerId'] = successor
+            states = {row['containerId']: {'Status': 'created', 'Pid': 0, 'Running': False,
+                                            'Paused': False, 'Restarting': False, 'Dead': False}
+                      for row in roles.values()}
+            for role, row in roles.items():
+                seal = row['effectiveSeal']
+                row['comparison'] = d042.corrected_comparison({
+                    'role': role, 'rule': 'D-042', 'containerId': row['containerId'],
+                    'imageId': row['imageId'], 'ancestors': [],
+                    'effectiveSeal': seal, 'expectedSeal': seal, 'expectedUpperSeal': seal})
+            rootfs_dir = claim / 'd042'
+            rootfs_plan = {'output': str(rootfs_dir), 'roles': roles, 'aSuccessors': prep['files']['successors'],
+                           'source': {'manifestSha256': 'a' * 64}, 'engine': {},
+                           'previousResult': m.cli_binding(self.args, 'rootfs_result'),
+                           'containerStatesSha256': sha(d042.canonical(states)),
+                           'candidateSha256': {r: sha(d042.canonical(frames[row['containerId']]))
+                                               for r, row in roles.items()}}
+            rootfs_args = SimpleNamespace(plan_sha256=sha(d042.canonical(rootfs_plan)))
+            for role, row in roles.items():
+                setattr(rootfs_args, role + '_container_id', row['containerId'])
+                setattr(rootfs_args, role + '_image_id', row['imageId'])
+                for part in ('config_digest', 'archive', 'archive_sha256'):
+                    setattr(rootfs_args, role + '_' + part, None)
+            rootfs_docker = SimpleNamespace(states=lambda: states, selected=lambda spec: frames[spec['container_id']])
+            with patch.object(d042, 'observe', return_value=rootfs_plan):
+                result = d042.apply_plan(rootfs_args, rootfs_docker, rootfs_plan, {})
+            comparison = result['roles']['adapter']['comparison']
+            self.assertNotEqual(comparison, old['roles']['adapter']['rootfs']['comparison'])
+            rootfs_path = rootfs_dir / 'result.json'
+            recreation = a2 / 'candidate.json'
+            index |= {'preparationA': prep, 'rootfs': P.binding(rootfs_path, sha(rootfs_path.read_bytes())),
+                      'recreation': P.binding(recreation, sha(recreation.read_bytes()))}
+            stage('b1', index)
+            profile = copy.deepcopy(self.f.profile)
+            profile['roles']['southbound']['containerName'] = 'southbound-quota'
+            C.write_document(claim / 'profile.json', profile)
+            recipes = claim / 'b1' / 'result.json'
+            for field, path in (('installation_profile', claim / 'profile.json'), ('recreation_receipt', recreation),
+                                ('rootfs_result', rootfs_path), ('recipes_result', recipes)):
+                setattr(self.args, field, str(path))
+                setattr(self.args, field + '_sha256', sha(path.read_bytes()))
+            self.args.a2_root, self.args.a2_plan_sha256 = str(a2), prep['planSha256']
+            self.args.a2_successors_sha256 = a2_result['successorsSha256']
+            self.args.southbound_transaction = transaction
+            self.args.window, self.args.window_sha256 = pins.window, pins.window_sha256
+            self.args.generation, self.args.output_name = old['generation'] + 1, 'issuance-d107'
+            self.progress['writtenFiles'] = []
+            issued = self.apply()
+            accepted = B.decode_manifest(Path(issued['manifest']['path']).read_bytes())
+            self.assertEqual(issued['status'], 'SEMANTIC_PROVIDER_ACCEPTANCE_V51_ISSUED')
+            self.assertEqual(accepted['roles']['adapter']['rootfs']['comparison'], comparison)
+            self.assertEqual(accepted['roles']['southbound']['containerId'], successor)
+            Q.accepted_candidate(accepted, pins.migration_sha256)
+
     def test_expired_generation_zero_renewed_by_the_ledger_still_signs(self):
         now = int(time.time())
         self.update_policy({"notBefore": now - 7200, "expiresAt": now - 3600})
@@ -253,10 +421,10 @@ class RunbookContract(unittest.TestCase):
             self.assertRegex(pins[key], r"\A[0-9a-f]{64}\Z", key)
         self.assertIn("--generation 3", text)
         self.assertIn("--mandate-root /var/lib/ouf-authority-mandates/b1b2", text)
-        if set(pins["C"]) != {"0"}:
-            self.assertGreater(int(pins["ISSUED_AT"]), 1794672600)
-            for key, path in self.FILES.items():
-                self.assertEqual(pins[key], sha((ROOT / path).read_bytes()), path)
+        self.assertGreater(int(pins["ISSUED_AT"]), 1794672600)
+        for key, path in self.FILES.items():
+            raw = subprocess.check_output(["git", "cat-file", "blob", f"{pins['C']}:{path}"], cwd=ROOT)
+            self.assertEqual(pins[key], sha(raw), path)
         result = subprocess.run(["bash", str(ROOT / "ops/vps/acceptance-v51.sh"), "apply", "x" + chr(13)],
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5)
         self.assertEqual(result.returncode, 2)

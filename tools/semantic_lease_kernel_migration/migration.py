@@ -53,6 +53,16 @@ def idle(observation):
            'LEASE_KERNEL_EPOCH_TABLES_PRESENT')
 
 
+def generation_three(kernel):
+    """Derive a distinct pair while preserving the g2 flow policy."""
+    B.need(type(kernel.get('generation')) is int and kernel['generation'] == 2
+           and kernel.get('providerFlowMatch') == 'ORIGINAL_TUPLE'
+           and kernel['tableName'].endswith('_g2'), 'LEASE_KERNEL_GENERATION_NOT_SUPPORTED')
+    table = kernel['tableName'] + '_g3'
+    B.need(len(table) <= 32, 'LEASE_KERNEL_TABLE_NAME_TOO_LONG')
+    return {**copy.deepcopy(kernel), 'generation': 3, 'tableName': table}
+
+
 def quiesced(owner, journal):
     B.need(journal.get('state') == 'QUIESCED' and journal.get('leaseAuthorized') is False
            and journal.get('startAuthorized') is False

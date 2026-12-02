@@ -120,11 +120,19 @@ class Approval(unittest.TestCase):
                 self.review(self.client(wf, "apply", stage, MODULE=module), "migrate",
                             "Elenco delle migrazioni non esposto")
                 self.assertEqual(self.client(wf, "apply", dict(status="READY", digest=STAMP), MODULE=module)[0], [])
-                if module != "onboarding":
-                    self.review(self.client(wf, "intent", MODULE=module, RETURN_PLAN=STAMP), "rollback", "Modulo "+module)
-                    self.assertEqual(self.client(wf, "intent", MODULE=module, RETURN_PLAN="")[0], [])
-                    rolled = dict(status="ROLLED_BACK", digest=STAMP)
-                    self.assertEqual(self.client(wf, "rollback", rolled, MODULE=module)[0], [])
+                facts = ["Modulo " + module, "Ritorno al predecessore del piano " + STAMP]
+                if module == "onboarding":
+                    facts.append("Le migrazioni applicate restano in vigore (D-080)")
+                outputs = self.review(self.client(wf, "intent", MODULE=module, RETURN_PLAN=STAMP), "rollback", *facts)
+                self.assertEqual(outputs["digest"], STAMP)
+                self.assertEqual(self.client(wf, "intent", MODULE=module, RETURN_PLAN="")[0], [])
+                rolled = dict(status="ROLLED_BACK", digest=STAMP)
+                self.assertEqual(self.client(wf, "rollback", rolled, MODULE=module)[2], rolled)
+
+    def test_onboarding_rejects_malformed_return_plan(self):
+        for value in (STAMP[:-1], STAMP.upper(), STAMP + "\n"):
+            with self.subTest(value=value), self.assertRaisesRegex(SystemExit, "INVALID_RETURN_PLAN"):
+                self.client("onboarding-module-release", "intent", MODULE="onboarding", RETURN_PLAN=value)
 
     def test_module_replay_reports_terminal_restoration_and_fails_job(self):
         wf = "mcp-module-release"
@@ -161,6 +169,37 @@ class Approval(unittest.TestCase):
                         self.assertEqual(run[0], [])
                         for label in labels:
                             self.assertIn(label, run[1])
+
+    def test_mcp_batch_return_preserves_human_status_read_until_drained(self):
+        run = self.client("mcp-module-release", "intent", MODULE="mcp", RETURN_PLAN=STAMP)
+        facts = (
+            "chiudere gli ingressi batch sul Gateway che ammettono nuovo lavoro",
+            "source.analysis.plan con mode=BATCH_V1 e source.analysis.decide",
+            "Durante il drenaggio, mantenere disponibile sul Gateway source.analysis.read con view=STATUS",
+            "Rinnovare la delega HUMAN ripetendo la lettura prima della scadenza",
+            "A coda drenata, chiudere anche la lettura di stato batch sul Gateway",
+        )
+        self.review(run, "rollback", *facts)
+        for notice_or_summary in (run[0][0], run[1]):
+            positions = [notice_or_summary.index(fact) for fact in facts]
+            self.assertEqual(positions, sorted(positions))
+
+    def test_mcp_batch_return_approval_and_receipt(self):
+        wf = "mcp-module-release"
+        self.review(self.client(wf, "intent", MODULE="mcp", RETURN_PLAN=STAMP), "rollback",
+                    "ingressi batch sul Gateway", "INSERT effettivi", "coda vuota e fence")
+        proof = dict(restoredCid="1"*64, predecessorImageId="sha256:" + "2"*64, predecessorReadyHttp=204,
+                     targetSchemaSha256="3"*64, receiptSha256="4"*64, batchAdmissionsClosed=True,
+                     batchQueueDrained=True, batchWriterFenced=True, private=SECRET)
+        result = dict(status="ROLLED_BACK", digest=STAMP, returnReceipt=proof)
+        _, summary, output = self.client(wf, "rollback", result, MODULE="mcp")
+        self.assertEqual(output["status"], "ROLLED_BACK")
+        for expected in (proof["restoredCid"], proof["predecessorImageId"], proof["targetSchemaSha256"],
+                         proof["receiptSha256"], "Readiness HTTP 204"):
+            self.assertIn(expected, summary)
+        proof["batchWriterFenced"] = False
+        with self.assertRaisesRegex(SystemExit, "Ricevuta ritorno MCP non valida"):
+            self.client(wf, "rollback", result, MODULE="mcp")
 
     def test_module_image_ids_reject_malformed_or_incomplete_pair(self):
         valid = "sha256:" + "a" * 64

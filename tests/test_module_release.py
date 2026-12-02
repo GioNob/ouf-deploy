@@ -367,6 +367,90 @@ class ReleaseTest(unittest.TestCase):
             call(2)
         self.assertEqual(self.rt.events.count("signal:2"), 1)
 
+    def test_governed_onboarding_return_after_ready_preserves_flyway(self):
+        import mandate
+        from module_release import flyway
+
+        rt = self.rt
+        executor = json.loads((ROOT / "docs/privileged-executor.example.json").read_bytes())
+        standalone = json.loads((ROOT / "config/module-release/onboarding.example.json").read_bytes())
+        migration = executor["modules"]["onboarding"]["migration"]
+        self.assertEqual(migration, standalone["migration"])
+        migration["rollbackCompatible"] = True
+        self.assertIn("flyway", migration)
+        binding = migration["flyway"]
+        installation = dict(postgresCid="3" * 64, socket="/tmp", database="onboarding")
+        self.assertLessEqual(installation.keys(), binding.keys())
+        binding.update(installation)
+        self.p["migration"] = migration
+        rt.docs[OLD]["Config"]["Env"] += [
+            "OUF_ONB_DB_URL=jdbc:postgresql://pg:5432/onboarding?currentSchema=ouf_onboarding",
+            "OUF_ONB_DB_USER=fixture",
+            "SPRING_CONFIG_ADDITIONAL_LOCATION=file:/fixture/onboarding.yml",
+            'SPRING_APPLICATION_JSON={"ouf":{"onboarding":{"storage":"fixture"}}}',
+        ]
+        old = rt.inspect(OLD)
+        pg = binding["postgresCid"]
+        network = next(iter(rt.nets.values()))
+        rt.docs[pg] = dict(Id=pg, Name="/pg", State={"Running": True}, NetworkSettings={
+            "Networks": {"fixture": {"NetworkID": network["NetworkID"], "IPAddress": "192.0.2.30"}},
+        })
+        rows = [dict(version=str(n), script=f"V{n}__fixture.sql", type="SQL", checksum=n, success=True)
+                for n in (48, 49)]
+        history = rows[:1]
+
+        def read_history(cmd, *, input, **kwargs):
+            self.assertEqual(cmd[-10:], ["-h", "/tmp", "-p", "5432", "-v", "schema=ouf_onboarding",
+                                         "-U", "fixture", "-d", "onboarding"])
+            self.assertIn(b"READ ONLY", input)
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"databaseOid": "42", "history": history}).encode())
+
+        self.enterContext(patch.object(flyway, "inventory", return_value=rows))
+        self.enterContext(patch.object(flyway.subprocess, "run", side_effect=read_history))
+        call, req = self.governed_dispatch()
+        stamp = call(0)["digest"]
+        req.update(phase="apply", digest=stamp)
+        stage = call(1)
+        self.assertEqual(stage["status"], "GATED")
+        journal = self.root / stamp
+        req.update(run="2", phase="rollback", digest=stamp)
+        with self.assertRaisesRegex(mandate.Held, "RETURN_READY_REQUIRED"):
+            call(1)
+        self.assertFalse((journal / "return-intent.json").exists())
+        self.assertTrue(rt.inspect(NEW)["State"]["Running"])
+
+        signal = rt.signal
+
+        def migrate_candidate(cid):
+            self.assertEqual(cid, NEW)
+            signal(cid)
+            history.append(rows[1])
+
+        req.update(run="1", phase="migrate", digest=stage["digest"])
+        with patch.object(rt, "signal", side_effect=migrate_candidate):
+            self.assertEqual(call(2), {"status": "READY", "digest": stamp})
+
+        req.update(run="3", phase="rollback", digest=stamp)
+        with self.assertRaisesRegex(mandate.Held, "EXACT_HUMAN_REVIEW_REQUIRED"):
+            call(0)
+        with patch.dict(rt.docs[OLD], Image="sha256:" + "f" * 64):
+            with self.assertRaisesRegex(mandate.Held, "RETURN_BASELINE_CHANGED"):
+                call(1)
+        self.assertTrue(rt.inspect(NEW)["State"]["Running"])
+        self.assertFalse((journal / "return-intent.json").exists())
+
+        req.update(run="4")
+        returned = call(1)
+        receipt = json.loads((journal / "return-receipt.json").read_bytes())
+        self.assertEqual(returned, {"status": "ROLLED_BACK", "digest": stamp, "receipt": receipt})
+        self.assertEqual(receipt, dict(status="ROLLED_BACK", planSha256=stamp, restoredCid=OLD,
+                                       predecessorReadiness="UP", predecessorReadyHttp=200))
+        restored = rt.inspect(self.p["container"])
+        self.assertEqual((restored["Id"], restored["Image"], restored["Config"]), (OLD, old["Image"], old["Config"]))
+        self.assertFalse(rt.inspect(NEW)["State"]["Running"])
+        self.assertEqual(rt.events.count("create"), 1)
+        self.assertEqual(history, rows)
+
     def test_successive_releases_require_last_signed_completed_candidate(self):
         import mandate
         import module_receipt
@@ -646,3 +730,134 @@ class ReleaseTest(unittest.TestCase):
         obj["workflow_run"]["id"] = 14
         with self.assertRaisesRegex(Held, "CI_ARTIFACT_CHANGED"):
             select(ci, 15, 17, api)
+
+
+class TransportProvenanceTest(unittest.TestCase):
+    def setUp(self):
+        repository = "owner/module"
+        repo = {"full_name": repository}
+        sha = "a" * 40
+        self.ci = dict(repository=repository, pullRequest=42, sourceCommit=sha,
+                       sourceBranch="release/reviewed", workflow="module-ci.yml")
+        self.pr = dict(number=42, merged=True, head=dict(sha=sha, ref="release/reviewed", repo=repo),
+                       base=dict(repo=repo), merged_at="2026-12-02T10:00:00Z")
+        self.run = dict(id=15, event="pull_request", status="completed", conclusion="success", run_attempt=1,
+                        repository=repo, head_repository=repo, head_sha=sha, path=".github/workflows/module-ci.yml",
+                        head_branch=self.ci["sourceBranch"], created_at="2026-12-02T09:30:00Z", pull_requests=[])
+        self.run_path = f"repos/{repository}/actions/runs/15"
+        self.pr_path = f"repos/{repository}/pulls/42"
+        self.branch_pulls_path = f"repos/{repository}/pulls?state=all&head=owner:release%2Freviewed&per_page=100"
+        self.branch_pulls = [self.pr]
+        self.artifact_path = f"repos/{repository}/actions/artifacts/17"
+        artifact = dict(id=17, expired=False, workflow_run=dict(id=15, head_sha=sha),
+                        name="source-onboarding-governed-image-15", digest="sha256:" + "b" * 64)
+        self.api = Mock(side_effect={self.run_path: self.run, self.pr_path: self.pr,
+                                    self.branch_pulls_path: self.branch_pulls,
+                                    self.artifact_path: artifact}.__getitem__)
+
+    def read_paths(self):
+        return [call.args[0] for call in self.api.call_args_list]
+
+    def test_listed_pr_needs_no_lookup_and_keeps_head_binding(self):
+        listed = {"number": 42, "head": {"sha": self.ci["sourceCommit"], "ref": self.ci["sourceBranch"]}}
+        self.run["pull_requests"] = [listed]
+        self.assertEqual(select(self.ci, 15, 17, self.api)["zipSha256"], "b" * 64)
+        self.assertEqual(self.read_paths(), [self.run_path, self.artifact_path])
+
+        self.api.reset_mock()
+        listed["head"]["ref"] = "other-branch"
+        with self.assertRaisesRegex(Held, "^SUCCESSFUL_APPROVED_PR_RUN_REQUIRED$"):
+            select(self.ci, 15, 17, self.api)
+        self.assertEqual(self.read_paths(), [self.run_path])
+
+    def test_empty_list_accepts_unique_merged_pr_with_reviewed_head(self):
+        self.run["created_at"] = "2026-12-02T11:00:00+01:00"
+        self.assertEqual(select(self.ci, 15, 17, self.api)["zipSha256"], "b" * 64)
+        self.assertEqual(self.read_paths(), [self.run_path, self.pr_path, self.branch_pulls_path, self.artifact_path])
+
+    def test_listed_other_pr_disallows_fallback(self):
+        self.run["pull_requests"] = [dict(self.pr, number=43)]
+        with self.assertRaisesRegex(Held, "^SUCCESSFUL_APPROVED_PR_RUN_REQUIRED$"):
+            select(self.ci, 15, 17, self.api)
+        self.assertEqual(self.read_paths(), [self.run_path])
+
+    def test_missing_pr_list_disallows_fallback(self):
+        del self.run["pull_requests"]
+        with self.assertRaisesRegex(Held, "^SUCCESSFUL_APPROVED_PR_RUN_REQUIRED$"):
+            select(self.ci, 15, 17, self.api)
+        self.assertEqual(self.read_paths(), [self.run_path])
+
+    def test_run_branch_must_match_pr_even_without_pinned_branch(self):
+        del self.ci["sourceBranch"]
+        self.run["head_branch"] = "other-branch"
+        with self.assertRaisesRegex(Held, "^SUCCESSFUL_APPROVED_PR_RUN_REQUIRED$"):
+            select(self.ci, 15, 17, self.api)
+        self.assertEqual(self.read_paths(), [self.run_path, self.pr_path])
+
+    def test_run_must_be_created_by_merge_time(self):
+        for created in ("2026-12-02T10:00:01Z", "2026-12-02T09:30:00", None):
+            self.api.reset_mock()
+            with self.subTest(created=created), patch.dict(self.run, created_at=created):
+                with self.assertRaisesRegex(Held, "^SUCCESSFUL_APPROVED_PR_RUN_REQUIRED$"):
+                    select(self.ci, 15, 17, self.api)
+                self.assertEqual(self.read_paths(), [self.run_path, self.pr_path])
+
+    def test_branch_must_have_exactly_the_expected_pr_and_head(self):
+        head = self.pr["head"]
+        for candidates in ([], [dict(self.pr, number=43)],
+                           [dict(self.pr, head=dict(head, sha="c" * 40))],
+                           [dict(self.pr, head=dict(head, repo={"full_name": "fork/module"}))]):
+            self.branch_pulls[:] = candidates
+            self.api.reset_mock()
+            with self.subTest(candidates=candidates):
+                with self.assertRaisesRegex(Held, "^SUCCESSFUL_APPROVED_PR_RUN_REQUIRED$"):
+                    select(self.ci, 15, 17, self.api)
+                self.assertEqual(self.read_paths(), [self.run_path, self.pr_path, self.branch_pulls_path])
+
+    def test_previous_pr_closed_without_merge_on_same_branch_and_sha_is_rejected(self):
+        self.branch_pulls.append(dict(self.pr, number=41, state="closed", merged=False, merged_at=None))
+        commit_pulls_path = f"repos/{self.ci['repository']}/commits/{self.ci['sourceCommit']}/pulls"
+        read = self.api.side_effect
+        self.api.side_effect = lambda path: [self.pr] if path == commit_pulls_path else read(path)
+        with self.assertRaisesRegex(Held, "^SUCCESSFUL_APPROVED_PR_RUN_REQUIRED$"):
+            select(self.ci, 15, 17, self.api)
+        self.assertEqual(self.read_paths(), [self.run_path, self.pr_path, self.branch_pulls_path])
+
+    def test_second_pr_on_same_branch_is_rejected_even_with_different_sha(self):
+        head = dict(self.pr["head"], sha="c" * 40)
+        for state, merged in (("open", False), ("closed", False), ("closed", True)):
+            self.branch_pulls[:] = [self.pr, dict(self.pr, number=43, state=state, merged=merged, head=head)]
+            self.api.reset_mock()
+            with self.subTest(state=state, merged=merged):
+                with self.assertRaisesRegex(Held, "^SUCCESSFUL_APPROVED_PR_RUN_REQUIRED$"):
+                    select(self.ci, 15, 17, self.api)
+                self.assertEqual(self.read_paths(), [self.run_path, self.pr_path, self.branch_pulls_path])
+
+    def test_unproven_pr_is_rejected_before_artifact_read(self):
+        for obj, change in (
+                (self.pr, {"state": "closed", "merged": False}),
+                (self.pr, {"merged": 1}),
+                (self.pr, {"number": 43}),
+                (self.pr["head"], {"sha": "c" * 40}),
+                (self.pr["head"], {"ref": "other-branch"}),
+                (self.pr["head"], {"repo": {"full_name": "fork/module"}}),
+                (self.pr["head"], {"repo": None}),
+                (self.pr["base"], {"repo": {"full_name": "other/module"}})):
+            self.api.reset_mock()
+            with self.subTest(change=change), patch.dict(obj, change):
+                with self.assertRaisesRegex(Held, "^SUCCESSFUL_APPROVED_PR_RUN_REQUIRED$"):
+                    select(self.ci, 15, 17, self.api)
+                self.assertEqual(self.read_paths(), [self.run_path, self.pr_path])
+
+    def test_unrelated_run_head_is_rejected_before_pr_lookup(self):
+        self.run["head_sha"] = "c" * 40
+        with self.assertRaisesRegex(Held, "^SUCCESSFUL_APPROVED_PR_RUN_REQUIRED$"):
+            select(self.ci, 15, 17, self.api)
+        self.assertEqual(self.read_paths(), [self.run_path])
+
+    def test_mcp_publisher_commit_does_not_replace_pr_head_in_fallback(self):
+        self.ci.update(publisherFormat="acquisition-mcp", publisherCommit="c" * 40)
+        self.run["head_sha"] = self.ci["publisherCommit"]
+        with self.assertRaisesRegex(Held, "^SUCCESSFUL_APPROVED_PR_RUN_REQUIRED$"):
+            select(self.ci, 15, 17, self.api, artifact_prefix="unused")
+        self.assertEqual(self.read_paths(), [self.run_path, self.pr_path])

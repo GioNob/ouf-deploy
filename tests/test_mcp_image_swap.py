@@ -43,7 +43,7 @@ def bundle(path, broken_sums=False):
             item = tarfile.TarInfo(name)
             item.size = len(body)
             tar.addfile(item, io.BytesIO(body))
-    archive = gzip.compress(data.getvalue())
+    archive = gzip.compress(data.getvalue(), mtime=0)
     commit = 'f' * 40
     files = {'image.tar.gz': archive, 'image-id.txt': cfg['digest'].encode(), 'source-commit.txt': commit.encode(),
              'capabilities.json': b'{}', 'image-config.json': json.dumps([{'Id': cfg['digest'], 'Config': DEFAULTS}]).encode()}

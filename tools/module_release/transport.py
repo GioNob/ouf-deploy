@@ -28,8 +28,13 @@ def github(path, output=None):
 
     The bearer goes only to api.github.com; the short-lived download URL is fetched without it.
     """
-    require(re.fullmatch(r"repos/[\w.-]+/[\w.-]+/[\w./-]+", path) is not None and ".." not in path,
+    api_path, has_query, query = path.partition("?")
+    require(re.fullmatch(r"repos/[\w.-]+/[\w.-]+/[\w./-]+", api_path) is not None and ".." not in api_path,
             "TRANSPORT_API_PATH")
+    if has_query:
+        require(output is None and re.fullmatch(r"repos/[\w.-]+/[\w.-]+/pulls", api_path)
+                and re.fullmatch(r"state=all&head=[\w.-]+:(?:[A-Za-z0-9._~-]|%[0-9A-F]{2})+&per_page=100", query),
+                "TRANSPORT_API_PATH")
     headers = {"Authorization": "Bearer " + _token(), "User-Agent": "ouf-module-release-transport",
                "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
     conn = http.client.HTTPSConnection("api.github.com", timeout=60)
@@ -40,6 +45,8 @@ def github(path, output=None):
             require(response.status == 200, "TRANSPORT_GITHUB_API")
             raw = response.read(API_LIMIT + 1)
             require(len(raw) <= API_LIMIT, "TRANSPORT_GITHUB_API")
+            if has_query or ("/commits/" in path and path.endswith("/pulls")):
+                require('rel="next"' not in (response.getheader("Link") or ""), "TRANSPORT_GITHUB_API")
             return json.loads(raw)
         require(response.status == 302, "TRANSPORT_DOWNLOAD")
         location = urlsplit(response.getheader("Location") or "")

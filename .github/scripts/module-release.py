@@ -31,6 +31,23 @@ def image_facts(result):
     return lines
 
 
+def mcp_return_receipt(summary, receipt):
+    fields = (("restoredCid", "CID ripristinato", r"[0-9a-f]{64}"),
+              ("predecessorImageId", "ID immagine predecessore", r"sha256:[0-9a-f]{64}"),
+              ("targetSchemaSha256", "SHA-256 schema post-027", r"[0-9a-f]{64}"),
+              ("receiptSha256", "SHA-256 ricevuta", r"[0-9a-f]{64}"))
+    checks = ("batchAdmissionsClosed", "batchQueueDrained", "batchWriterFenced")
+    if (not isinstance(receipt, dict) or type(receipt.get("predecessorReadyHttp")) is not int
+            or receipt["predecessorReadyHttp"] != 204 or not all(receipt.get(key) is True for key in checks)
+            or not all(isinstance(receipt.get(key), str) and re.fullmatch(pattern, receipt[key])
+                       for key, _, pattern in fields)):
+        raise SystemExit("Ricevuta ritorno MCP non valida")
+    for key, label, _ in fields:
+        print(f"- {label} {receipt[key]}", file=summary)
+    print("- Avvii batch chiusi, coda drenata e fence sul writer verificato", file=summary)
+    print("- Readiness HTTP 204", file=summary)
+
+
 def module_review(summary, module, phase, result, next_phase, plan_migrations):
     status = result["status"]
     candidate = public_fields(result.get("candidateReview", {}),
@@ -74,6 +91,8 @@ def module_review(summary, module, phase, result, next_phase, plan_migrations):
         receipt = result["receipt"]
         print(f"{receipt.get('reason', 'MODULE_RELEASE_HELD')} rollback={receipt['rollback']} cid={receipt['restoredCid']} "
               f"HTTP={receipt['predecessorReadyHttp']}", file=summary)
+    if module == "mcp" and phase == "rollback" and "returnReceipt" in result:
+        mcp_return_receipt(summary, result["returnReceipt"])
     if not next_phase:
         for line in images:
             print(f"- {line}", file=summary)

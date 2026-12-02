@@ -11,16 +11,18 @@ RUNTIME_PINS = ('r3_wrapper_sha256', 'r3_runtime_sha256', 'r3_configuration_sha2
 
 
 @contextmanager
-def fenced():
+def fenced(cids=None):
+    cids = P.CIDS if cids is None else cids
     with ExitStack() as stack:
-        for cid in sorted(P.CIDS.values()):
+        for cid in sorted(cids.values()):
             stack.enter_context(C.locked(P.INSTALL / 'registry' / cid / 'operation.lock'))
         stack.enter_context(C.locked(P.GUARD))
         stack.enter_context(C.locked(P.AUTHORIZATION, is_directory=True))
         yield
 
 
-def observe_r3(pins):
+def observe_r3(pins, *, cids=None):
+    cids = P.CIDS if cids is None else cids
     version = pins.r3_version
     require(type(version) is int and version >= 1, 'R3_INSTALLATION_VERSION_INVALID')
     code = P.INSTALL if version == 1 else P.INSTALL / 'versions' / str(version)
@@ -43,7 +45,7 @@ def observe_r3(pins):
     settings = decode(C.read(P.ROOT / 'ops/vps/r3-settings.json', P.SETTINGS_SHA))
     require(cfg['registryRoot'] == str(P.INSTALL / 'registry')
             and op['authorizationRoot'] == str(P.AUTHORIZATION)
-            and {item['role']: cid for cid, item in cfg['candidates'].items()} == P.CIDS
+            and {item['role']: cid for cid, item in cfg['candidates'].items()} == cids
             and cfg['opensslBinding'] == settings['opensslBinding']
             and all(op[key] == settings[key] for key in ('anchorBinding', 'mandateRoot', 'installationRef',
                                                          'issuerRef', 'entityRef')), 'R3_CONFIGURATION_UNPROVEN')
@@ -51,12 +53,12 @@ def observe_r3(pins):
     # and mandate modules. verify_files checks these before loading any of them.
     runtime.verify_files(cfg)
     authorization, epochs = runtime.operation_modules(cfg)
-    heads = [runtime.authorization_head(cfg, cfg_raw, cid, authorization) for cid in sorted(P.CIDS.values())]
+    heads = [runtime.authorization_head(cfg, cfg_raw, cid, authorization) for cid in sorted(cids.values())]
     head = heads[0]
     require(head == heads[1] and head['decision'] == 'OPERATE' and head['sequence'] == version
             and head['sha256'] == pins.r3_head_sha256, 'R3_OPERATE_HEAD_UNPROVEN')
     historical = {}
-    for role, cid in P.CIDS.items():
+    for role, cid in cids.items():
         current = epochs.current(cfg['registryRoot'], cid)
         require(current is None or current['state'] in epochs.TERMINAL, 'R3_EPOCH_NOT_TERMINAL')
         historical[role] = sha(canonical(current))

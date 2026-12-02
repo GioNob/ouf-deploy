@@ -1,0 +1,52 @@
+{
+  "issue-37": {
+    "artifactCommit": "4144413728f82f832a635f04db5d1424f3d337d2",
+    "sourceCommit": "c58515e8d4567742fc9dad988b4871966ce49563",
+    "sha256": "393c9cea5adaed80feab4c53faefff9e1549490c19b7670d667bcb9b86f7f554"
+  },
+  "upgrade-37": {
+    "artifactCommit": "4144413728f82f832a635f04db5d1424f3d337d2",
+    "sourceCommit": "c58515e8d4567742fc9dad988b4871966ce49563",
+    "sha256": "faf5fb5ce1ebbeb240ffc9884c3bfadce36ddb23628bc4aa73d59ab43a00e733"
+  },
+  "start-37": {
+    "artifactCommit": "fd0210348387bc57f80bc25774482b599c4674d2",
+    "sourceCommit": "cf93d63530522d4d9356cdd059341283849bb66b",
+    "sha256": "3627550054cee9e6f28299e0c5408f718b6fda551b9cd401b1f6741400a79127"
+  },
+  "stop-37": {
+    "artifactCommit": "fd0210348387bc57f80bc25774482b599c4674d2",
+    "sourceCommit": "cf93d63530522d4d9356cdd059341283849bb66b",
+    "sha256": "3627550054cee9e6f28299e0c5408f718b6fda551b9cd401b1f6741400a79127"
+  },
+  "probe-37": {
+    "artifactCommit": "fd0210348387bc57f80bc25774482b599c4674d2",
+    "sourceCommit": "cf93d63530522d4d9356cdd059341283849bb66b",
+    "sha256": "e4f152f448f7ed10d457af909188b4174e732da177cfc6dd7cdd4c85d8610d32"
+  },
+  "issue-38": {
+    "artifactCommit": "b5e5647fbd5c758962e256a414813ca405a69644",
+    "sourceCommit": "c58515e8d4567742fc9dad988b4871966ce49563",
+    "sha256": "ad826e7a29e26eef66c1eaf556a62e08d8884d61b4c6167880b0f18577644913"
+  },
+  "upgrade-38": {
+    "artifactCommit": "b5e5647fbd5c758962e256a414813ca405a69644",
+    "sourceCommit": "c58515e8d4567742fc9dad988b4871966ce49563",
+    "sha256": "08ce4f65193d52f9e4b4621f5d996aaa45ebfecfaf22a032070cc3bf547b1750"
+  },
+  "start-38": {
+    "artifactCommit": "fd0210348387bc57f80bc25774482b599c4674d2",
+    "sourceCommit": "cf93d63530522d4d9356cdd059341283849bb66b",
+    "sha256": "3627550054cee9e6f28299e0c5408f718b6fda551b9cd401b1f6741400a79127"
+  },
+  "stop-38": {
+    "artifactCommit": "fd0210348387bc57f80bc25774482b599c4674d2",
+    "sourceCommit": "cf93d63530522d4d9356cdd059341283849bb66b",
+    "sha256": "3627550054cee9e6f28299e0c5408f718b6fda551b9cd401b1f6741400a79127"
+  },
+  "probe-38": {
+    "artifactCommit": "fd0210348387bc57f80bc25774482b599c4674d2",
+    "sourceCommit": "cf93d63530522d4d9356cdd059341283849bb66b",
+    "sha256": "e4f152f448f7ed10d457af909188b4174e732da177cfc6dd7cdd4c85d8610d32"
+  }
+}

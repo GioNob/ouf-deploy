@@ -56,16 +56,16 @@
   "ci": {
     "repository": "GioNob/ouf-ingestion-runtime",
     "workflow": "module-ci.yml",
-    "pullRequest": 56,
-    "sourceCommit": "c91d215202dcfb15ba6688bad912f1e37fb91d0a",
-    "sourceTree": "0f815abdb41a6d96ab77beef68b9988d69586d07",
+    "pullRequest": 68,
+    "sourceCommit": "3de702f7649e6d30eab569f45108b45df04669b4",
+    "sourceTree": "47a011018ebcb8ded94cab40596a3cfd8815e9a9",
     "manifestSchema": "ouf.ingestion-tested-image.v1",
     "imageName": "ouf-ingestion",
-    "runId": 45081139778,
+    "runId": 46778803068,
     "runAttempt": 1,
-    "artifactId": 14778050143,
-    "zipSha256": "5a57d5c6c004bc0055e1beac2f486b4a7b08bb30317c24131f995a7687dad0d1",
-    "imageId": "sha256:74b45fdaa20640436c8df144815826f7f2129f8d50d3277a9d161357f15e49e1",
+    "artifactId": 15556641586,
+    "zipSha256": "64b8b831a4fce68b5212a7773b9cdbc70ef13c3f36ebd14dcec9278baacf5c87",
+    "imageId": "sha256:71f407547073274cff67c5e4362786df18e8db456190a4412165575bf07e11bf",
     "artifactPrefix": "ingestion-governed-image"
   }
 }

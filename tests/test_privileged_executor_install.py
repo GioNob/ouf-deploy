@@ -50,6 +50,7 @@ class Bootstrap(unittest.TestCase):
         for i, net in enumerate(module["networks"].values()):
             net["ipv4"] = f"192.0.2.{i+1}"
         module["ci"].update(runId=1, runAttempt=1, artifactId=1, imageId="sha256:"+"b"*64, zipSha256="c"*64)
+        module["migration"]["flyway"].update(postgresCid="d" * 64, socket="/run/postgresql", database="onboarding")
         mcp = cfg["modules"]["mcp"]
         for key in ("inbox", "journal", "dockerSocket", "nsenter", "oldImage", "networks"):
             mcp[key] = module[key]
@@ -122,12 +123,25 @@ class Bootstrap(unittest.TestCase):
                     del cfg["successorImage"]
                 if not gateway:
                     del cfg["gateway"]
+                    del cfg["semanticBackendAliases"]
                 if not mcp:
                     del cfg["modules"]["mcp"]
                     del cfg["modules"]["udp"]
                     del cfg["modules"]["ingestion"]
                 self.path.write_text(json.dumps(cfg))
                 self.assertIn(self.inst.ENTRY, self.inst.inspect(self.path))
+
+    def test_semantic_dns_profile_requires_label_and_shared_engine(self):
+        cfg = json.loads(self.path.read_bytes())
+        cfg["gateway"]["dockerSocket"] += "-other"
+        self.path.write_text(json.dumps(cfg))
+        with self.assertRaisesRegex(ValueError, "SEMANTIC_DNS_ENGINE_DRIFT"):
+            self.inst.inspect(self.path)
+        cfg["gateway"]["dockerSocket"] = cfg["socket"]
+        cfg["gateway"]["values"]["services.bindings.ouf-semantic-registry"] = "invalid.example"
+        self.path.write_text(json.dumps(cfg))
+        with self.assertRaisesRegex(ValueError, "SEMANTIC_DNS_LABEL_REQUIRED"):
+            self.inst.inspect(self.path)
 
     def test_next_image_uses_the_same_ci_contract(self):
         cfg = json.loads(self.path.read_bytes())
@@ -145,17 +159,35 @@ class Bootstrap(unittest.TestCase):
         cfg = json.loads(self.path.read_bytes())
         filenames = {"start": "r3-operate", "stop": "r3-operate", "probe": "c-probe"}
         artifact = "d" * 40
-        for version in (30, 31, 32, 33, 34, 35, 36, 37):
+        pins = json.loads((ROOT / "ops/vps/r3-runbook-pins-v37-v38.json").read_bytes())
+        for version in range(30, 41):
             for op in ("start", "stop", "issue", "upgrade", "probe"):
+                role = f"{op}-{version}"
                 name = filenames.get(op, f"r3-{op}-v{version}")
                 path = f"ops/vps/{name}.sh"
-                raw = (ROOT / path).read_text(encoding="utf8").encode()
-                # The binding's sourceCommit is the runbook's own delivery pin, as the installer checks
-                # (scripts/install-ouf-a2.py, RUNBOOK_PIN_DRIFT). Runbooks are re-pinned independently.
+                if 37 <= version <= 38:
+                    pin = pins.pop(role)
+                    # These roles install the reviewed artifact, even after the shared runbook advances.
+                    raw = subprocess.run(
+                        ["git", "-C", str(ROOT), "show", f"{pin['artifactCommit']}:{path}"],
+                        check=True, capture_output=True,
+                    ).stdout
+                else:
+                    raw = (ROOT / path).read_text(encoding="utf8").encode()
+                if version >= 39 and op in ("issue", "upgrade"):
+                    self.assertIn(f"STATE=$HOME/.ouf-r3-v{version}-state\n".encode(), raw)
+                    output = "issuance" if op == "issue" else "upgrade"
+                    self.assertIn(f'--output-directory "$S/semantic-provider-r3-{output}-v{version}"'.encode(), raw)
+                    if op == "issue":
+                        self.assertIn(f'"$INSTALL/authorization/{version}.json"'.encode(), raw)
                 source, = re.findall(r"^C=([0-9a-f]{40})$", raw.decode(), re.M)
-                self.artifacts[f"{artifact}:{path}"] = raw
-                cfg["runbooks"][f"{op}-{version}"] = dict(artifactCommit=artifact, sourceCommit=source,
-                                                          sha256=hashlib.sha256(raw).hexdigest())
+                sha256 = hashlib.sha256(raw).hexdigest()
+                if 37 <= version <= 38:
+                    self.assertEqual((pin["sourceCommit"], pin["sha256"]), (source, sha256))
+                else:
+                    pin = dict(artifactCommit=artifact, sourceCommit=source, sha256=sha256)
+                self.artifacts[f"{pin['artifactCommit']}:{path}"] = raw
+                cfg["runbooks"][role] = pin
             self.path.write_text(json.dumps(cfg))
             if version == 30:
                 self.install_fixture()
@@ -168,11 +200,13 @@ class Bootstrap(unittest.TestCase):
                 path = self.inst.ROOT / "books" / role
                 self.assertEqual(Path(installed[role]["path"]), path)
                 self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), binding["sha256"])
+        self.assertEqual(pins, {})
         cfg["runbooks"]["probe-31"]["sha256"] = "0" * 64
         self.path.write_text(json.dumps(cfg))
         with self.assertRaisesRegex(ValueError, "RUNBOOK_PIN_DRIFT"):
             self.inst.inspect(self.path)
-        for missing in ("probe-31", "issue-30"):
+        cfg["runbooks"]["probe-31"]["sha256"] = installed["probe-31"]["sha256"]
+        for missing in ("probe-31", "issue-30", "issue-38", "probe-38", "upgrade-39", "issue-40"):
             books = {role: pin for role, pin in cfg["runbooks"].items() if role != missing}
             self.path.write_text(json.dumps(dict(cfg, runbooks=books)))
             with self.assertRaisesRegex(ValueError, "RUNBOOK_SET_REQUIRED"):

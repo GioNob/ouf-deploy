@@ -49,6 +49,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
+          fetch-depth: 0 # Bootstrap tests validate the historical runbook artifacts by commit.
       - name: Qualify the interruption matrix within the portable suite time budget
         timeout-minutes: 10
         run: |
@@ -58,6 +59,11 @@ jobs:
           done
       - name: Normalize the hosted runner's own sudoers modes (the installer runs a full visudo -c)
         run: sudo find /etc/sudoers.d -type f -exec chmod 0440 {} + && sudo /usr/sbin/visudo -c
+      - name: Cache Maven dependencies for the Flyway fixture
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: ~/.m2/repository
+          key: ${{ runner.os }}-privileged-executor-maven-${{ hashFiles('tests/fixtures/ingestion-db-preflight/pom.xml') }}
       - name: Label the disposable hosted Engine and prepare local images
         id: fixture
         run: |
@@ -88,7 +94,11 @@ jobs:
           exit "$result"
       - name: Exercise Gateway plan, apply, return and rollback on disposable APISIX
         if: ${{ !cancelled() && steps.fixture.outcome == 'success' }}
-        run: sudo env OUF_GATEWAY_RELEASE_NATIVE=1 /usr/bin/python3 -I -B -m unittest discover -s tests -p 'test_gateway_release*.py' -v
+        run: |
+          set -euo pipefail
+          image=$(docker image inspect --format '{{.Id}}' ouf-ci-gate:old)
+          sudo env OUF_GATEWAY_RELEASE_NATIVE=1 OUF_A2_FIXTURE_SOCKET=/var/run/docker.sock OUF_A2_FIXTURE_IMAGE="$image" \
+            /usr/bin/python3 -I -B -m unittest discover -s tests -p 'test_gateway_release*.py' -v
       - name: Check manual dispatch for VPS workflows
         if: ${{ !cancelled() && steps.fixture.outcome == 'success' }}
         run: /usr/bin/python3 -I -B tests/test_vps_workflows_manual_only.py -v

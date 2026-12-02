@@ -17,6 +17,12 @@ def cutover(summary, request, result, next_phase, previous):
     if result.get("returnAfterIssue") == "available":
         details.append(f"Ritorno al CID predecessore dopo la firma con emissione {result['returnSequence']}")
     details.extend(f"{label}: {result[key]}" for key, label in IMAGE.items() if key in result)
+    if "appliedMigrations" in result:
+        details.append(f"Migrazioni applicate verificate: {len(result['appliedMigrations'])}")
+        for row in result["appliedMigrations"]:
+            details.append(f"{row['script']} · CRC32 Flyway {row['checksum']}")
+        if request["direction"] == "return":
+            details.append("Verificare la compatibilità dello schema con il predecessore prima di approvare il ritorno")
     for row in result.get("pending", []):
         details.append(f"{row['script']} · CRC32 Flyway {row['checksum']}")
     if "ingress" in result:

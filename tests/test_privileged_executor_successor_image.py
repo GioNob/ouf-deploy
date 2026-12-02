@@ -33,8 +33,10 @@ class SemanticArtifact(unittest.TestCase):
         self.obj = dict(id=19, name="semantic-registry-governed-image-42", expired=False,
                         workflow_run={"id": 42, "head_sha": ci["sourceCommit"]}, digest="sha256:" + ci["zipSha256"])
         self.tree = dict(sha=TESTED, tree={"sha": ci["sourceTree"]}, parents=[{"sha": ci["sourceCommit"]}])
+        pr = dict(number=ci["pullRequest"], merged=False, head=dict(sha=ci["sourceCommit"], repo=repo),
+                  base=dict(repo=repo))
         self.get = {"/actions/runs/42": self.run, "/actions/artifacts/19": self.obj,
-                    "/git/commits/" + TESTED: self.tree}.__getitem__
+                    f"/pulls/{ci['pullRequest']}": pr, "/git/commits/" + TESTED: self.tree}.__getitem__
         def engine(method, path, **kw):
             if method == "POST":
                 self.assertEqual(path, "/images/load?quiet=1")

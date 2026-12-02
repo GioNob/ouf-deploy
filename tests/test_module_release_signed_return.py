@@ -92,6 +92,27 @@ class SignedReturn(mcp_tests.Release):
         self.assertFalse((self.root / "mcp.lock").exists())
         self.assertEqual(self.rt.inspect(self.p["container"])["Id"], OLD)
 
+    def test_batch_return_recovers_signature_with_migrated_schema_and_writer_fence(self):
+        stamp = self.batch_ready()
+        root = self.root / stamp
+        with patch.object(module_receipt, "sealer", return_value=Mock(side_effect=KeyboardInterrupt)), \
+                self.assertRaises(KeyboardInterrupt):
+            self.call("rollback", stamp, run="2")
+        published = (root / "return-receipt.json").read_bytes()
+        self.batch["writerFenced"] = False
+        with self.assertRaisesRegex(mandate.Held, "MCP_BATCH_WRITER_FENCE_MISSING"):
+            self.call("rollback", stamp, run="3")
+        self.assertFalse((root / "return-receipt.ed25519").exists())
+        self.assertEqual(store.read(self.root / "mcp.lock/owner.json"), {"planSha256": stamp})
+
+        self.batch["writerFenced"] = True
+        result = self.call("rollback", stamp, run="4")
+        self.assertEqual(result["receipt"], json.loads(published))
+        self.assertEqual(result["returnReceipt"]["receiptSha256"], operation.digest(result["receipt"]))
+        self.assertEqual(self.signed(stamp, "return-receipt"), published)
+        self.assertFalse((self.root / "mcp.lock").exists())
+        self.assertEqual(self.rt.events.count("stop:2"), 1)
+
     def test_completed_gateway_apply_in_common_registry_allows_dispatch_and_boot(self):
         gateway = gateway_tests.Phases()
         try:

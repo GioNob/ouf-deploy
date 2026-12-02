@@ -85,7 +85,7 @@ class PortableTests(unittest.TestCase):
         head = {"sha256": "a" * 64}
         cids = {"b" * 64: {}, "c" * 64: {}}
         snapshot = {"previousHead": head}
-        paths = (root.parent / "new-output", chain, None, None)
+        paths = (root.parent / "new-output", chain, (1,), (2,))
         locks = []
 
         @contextmanager
@@ -125,6 +125,65 @@ class PortableTests(unittest.TestCase):
         self.assertEqual(locks, [])
         self.assertEqual(progress, issue.progress_initial())
 
+    def test_execute_retries_same_plan_after_start_releases_common_lock(self):
+        self.check_contention_retry(supersede=True, chain_exists=True)
+
+    def test_first_issuance_retries_same_plan_after_common_lock_contention(self):
+        for exists in (False, True):
+            with self.subTest(chain_exists=exists):
+                self.check_contention_retry(supersede=False, chain_exists=exists)
+
+    def check_contention_retry(self, *, supersede, chain_exists):
+        chain = fixtures.PurePosixPath("/installation/authorization")
+        paths = (fixtures.PurePosixPath("/new-output"), chain, (1,) if chain_exists else None, (2,))
+        plan = {"previousHead": {"sha256": "a" * 64} if supersede else None}
+        before_common = ["cids", "chain"] if supersede else []
+        at_claim = [*before_common, "common"]
+        if not supersede and chain_exists:
+            at_claim.append("chain")
+        args = SimpleNamespace(supersede=supersede, plan=True)
+        binding = {"path": "/owner", "sha256": "b" * 64}
+        reader = SimpleNamespace(bound=lambda ref: b"owner")
+        observation = (plan, None, reader, None, None, None, None, None, {"coordinatorBinding": binding})
+        held = []
+        busy = True
+
+        @contextmanager
+        def lock(name):
+            held.append(name)
+            try:
+                yield
+            finally:
+                self.assertEqual(held.pop(), name)
+
+        def common(root, previous, owner, ref):
+            self.assertEqual((held, root, previous, owner, ref),
+                             (before_common, chain.parent, plan["previousHead"], b"owner", binding))
+            if busy:
+                raise BlockingIOError()
+            return lock("common")
+
+        def publish(*_):
+            self.assertEqual(held, at_claim)
+            return "issued"
+
+        progress = issue.progress_initial()
+        with patch.object(issue, "destinations", return_value=paths), patch.object(issue, "observe", return_value=observation), \
+                patch.object(gate, "observe", return_value={}), patch.object(gate, "operation_locks", side_effect=lambda *_: lock("cids")), \
+                patch.object(issue, "chain_lock", side_effect=lambda stack, _: stack.enter_context(lock("chain"))), \
+                patch.object(issue, "authorization_head", return_value=plan["previousHead"]), \
+                patch.object(issue, "publication_lock", side_effect=common), patch.object(issue, "publish", side_effect=publish) as claim:
+            proposal = issue.execute(args, progress)
+            args.plan, args.plan_sha256 = False, proposal["planSha256"]
+            with self.assertRaises(BlockingIOError):
+                issue.execute(args, progress)
+            claim.assert_not_called()
+            self.assertEqual((held, progress), ([], issue.progress_initial()))
+            busy = False
+            self.assertEqual(issue.execute(args, progress), "issued")
+            claim.assert_called_once()
+        self.assertEqual(held, [])
+
     def test_gate_checks_both_cids_and_retained_prepared_failures(self):
         composed = C.compose(fixtures.fixture())
         raw = composed["authorization"]
@@ -157,6 +216,18 @@ class PortableTests(unittest.TestCase):
             receipts["1"] = {"operation": "delete"}
             self.assertEqual(gate.observe(root, head)[adapter]["1"]["cleanupReceipt"], receipts["1"])
 
+    def test_gate_uses_current_wrapper_for_custody_and_key_exclusion(self):
+        root = fixtures.PurePosixPath("/installation")
+        wrapper = fixtures.PurePosixPath("/fixture/wrapper")
+        with patch.object(gate, "WRAPPER", wrapper), patch.object(gate.I, "native_switch") as switch:
+            custody = switch.return_value.custody
+            custody.side_effect = FileNotFoundError
+            with self.assertRaisesRegex(A.OperationDenied, gate.CONFIGURATION):
+                gate.observe(root, {"decision": "OPERATE"})
+            custody.assert_called_once_with(wrapper, 0o755)
+            with self.assertRaisesRegex(A.OperationDenied, "PRIVATE_KEY_AS_PUBLIC_INPUT_FORBIDDEN"):
+                gate.exclude_keys(root, [wrapper])
+
 
 @unittest.skipUnless(NATIVE, "set OUF_OPERATION_ISSUANCE_NATIVE=1 under Linux root:root")
 class NativeTests(operation.Fixture):
@@ -177,6 +248,11 @@ class NativeTests(operation.Fixture):
         settings.update(installationRef="inst", entityRef="ent", issuerRef="installer", installRoot=str(self.install),
             issuedAt=self.now, anchorBinding=self.anchor, mandateRoot=str(self.ledger_root), opensslBinding=self.ssl)
         self.owner = self.root / "owner.json"
+        self.common_lock = self.root / "common.lock"
+        self.write(self.common_lock, b"")
+        owner = C.document(self.inputs["files"]["coordinator"])
+        owner["commonLockFile"] = str(self.common_lock)
+        self.inputs["files"]["coordinator"] = A.canonical(owner)
         self.write(self.owner, self.inputs["files"]["coordinator"])
         settings["coordinatorBinding"] = {"path": str(self.owner), "sha256": A.sha(self.owner.read_bytes())}
         # Bind the real fixture anchor to this public authority profile.
@@ -323,6 +399,13 @@ class NativeTests(operation.Fixture):
         for role in C.ROLES:
             self.epoch(role, "DELETED", prepared=True)
         plan = self.execute(supersede=True)
+        progress = issue.progress_initial()
+        retained = {p.name: p.read_bytes() for p in self.chain.iterdir()}
+        with issue.boot.lock(self.common_lock), self.assertRaises(BlockingIOError):
+            self.execute("--apply", plan["planSha256"], progress, supersede=True)
+        self.assertEqual(progress, issue.progress_initial())
+        self.assertFalse(self.output.exists())
+        self.assertEqual({p.name: p.read_bytes() for p in self.chain.iterdir()}, retained)
         read_head = A.head
         readback = []
 
@@ -330,7 +413,7 @@ class NativeTests(operation.Fixture):
             head = read_head(*args, **kwargs)
             if head["sequence"] == 2:
                 locks = [self.install / "registry" / cid / "operation.lock" for cid in self.cids.values()]
-                for path in [*locks, self.chain]:
+                for path in [*locks, self.chain, self.common_lock]:
                     fd = os.open(path, os.O_RDONLY)
                     try:
                         with self.assertRaises(BlockingIOError):
@@ -341,8 +424,9 @@ class NativeTests(operation.Fixture):
             return head
 
         with patch.object(A, "head", side_effect=verify_locks_at_readback):
-            result = self.execute("--apply", plan["planSha256"], supersede=True)
+            result = self.execute("--apply", plan["planSha256"], progress, supersede=True)
         self.assertEqual((result["sequence"], readback), (2, [result["payloadSha256"]]))
+        self.assertEqual(json.loads((self.output / "result.json").read_bytes()), result)
 
     def test_epoch_pointer_and_authorization_bindings_fail_closed(self):
         self.installed_first()
@@ -470,6 +554,22 @@ class NativeTests(operation.Fixture):
         self.execute("--apply", plan["planSha256"])
         self.assertEqual(self.head()["sequence"], 1)
         self.assertEqual(self.install.stat().st_mode & 0o777, 0o700)
+
+    def test_first_issuance_retries_same_digest_after_coordinator_releases_flock(self):
+        self.install.rmdir()
+        with issue.boot.lock(self.common_lock):
+            plan = self.execute()
+            progress = issue.progress_initial()
+            with self.assertRaises(BlockingIOError):
+                self.execute("--apply", plan["planSha256"], progress)
+            self.assertEqual(progress, issue.progress_initial())
+            self.assertFalse(self.output.exists())
+            self.assertFalse(self.install.exists())
+        result = self.execute("--apply", plan["planSha256"], progress)
+        self.assertEqual((result["planSha256"], result["sequence"], result["signaturesIssued"]),
+                         (plan["planSha256"], 1, 1))
+        self.assertEqual(self.head()["sha256"], plan["payloadSha256"])
+        self.assertEqual(json.loads((self.output / "result.json").read_bytes()), result)
 
     def test_b1b2_domain_signature_rejected_by_head(self):
         plan = self.execute()
