@@ -5,6 +5,53 @@
   "ownerDirection": "MAKE_SEAWEEDFS_WORK_THEN_REPEATABLE_E2E_INDUSTRIALIZE_LATER",
   "document": "docs/OUF_STORAGE_MINIPET.md",
   "status": "F1_PASS_WIDE_COMPONENTS_READY_DISCOVERY_ACTIVATION_PENDING",
+  "leaseKernelTask63n": {
+    "qualification": "Seven g3 VM cases on hosted runners with the sealed dispatcher, real systemd, Docker and nft, and independent SSH reads before and after the second-boot actions.",
+    "guide": "docs/OUF_G3_VM_QUALIFICATION.md",
+    "migrationCase": "g3/nft-before-pointer-cas resumes the same CAS and signed VM head after QMP reset with writer-owned durability",
+    "scenarioReview": "R3 stop and supervisor quiescence, g3 boot recovery, and OPERATION_NOT_OPERATE at the Engine submission gate",
+    "reviewReport": "report-63n-d.md",
+    "candidateSourceSeal": {
+      "path": "tools/semantic_provider_r3/operate.py",
+      "sourceCommit": "cde9a384d53cd1779ca7663481fcc1d48930828e",
+      "sha256": "4c9df2bcc8d9bf1d14834ad88526a491177199b719c602a5ad801020033ab409",
+      "qualification": "R3 and C probe seal tests passed locally on Git LF blobs"
+    },
+    "nativeQualification": "PENDING_HOSTED_VM",
+    "runtimeApply": false
+  },
+  "leaseKernelTask63l": {
+    "status": "LOCAL_CANDIDATE_CI_PENDING",
+    "implemented": ["forwardStaging", "signedSuccessorPointerCas", "originalSealRestore", "mixedGenerationGate", "r3Composition", "issuerAndUpgradeReplay", "installedG3Supervisor", "governedReverseNPlus2", "reverseSealChangeRequiresNPlus3"],
+    "pending": ["linuxCIReceipt", "twoRealBootsStep4"],
+    "test": ".github/workflows/semantic-lease-kernel-migration.yml",
+    "ciTriagePr242": {
+      "status": "LOCAL_FIXES_CI_PENDING",
+      "jobs": ["install", "r3-integration", "r3", "migration", "quota-chain"]
+    },
+    "runtimeApply": false
+  },
+  "leaseKernelTask63k": {
+    "qualification": "DN-A-3 common lock for signed head, seal, generation and governed Engine submission. Durable boot pointer, current signed head and nft instance checked before each POST.",
+    "test": "tests/test_semantic_lease_kernel_g3_tick.py",
+    "nativePet": "A3-29",
+    "admissionPets": ["A3-33", "A3-34", "A3-35"],
+    "partialStart": "R3_PARTIAL_START_DENIED with each POST response collected from send, including during the next gate, and per-CID Docker observation",
+    "polling": "The g3 nft inventory and family reads use the remaining poll time. Confirmation requires a complete observation within the window.",
+    "issuerSupersession": "Common lock acquired before the exclusive output claim. Contention permits retry of the same plan.",
+    "issuerFirstIssuance": "The coordinator lock precedes output, installation root and authorization directory creation. The same digest can be retried after contention.",
+    "g2LifecycleReplay": "The r3 Linux job selects all five lifecycle replays. D-082 receipt pending for 63k-f.",
+    "nativeQualification": "PENDING_LINUX_NETNS",
+    "runtimeApply": false
+  },
+  "leaseKernelTask63kMerge": {
+    "mainCommit": "e532740bf8f806075569f0698c2c1976a370d9ba",
+    "g2PlanComparison": "Identical observation, plan and digest in the quiesced and previous-boot fixtures.",
+    "quotaWindow": "No POST when the approved window closes after volatile restore.",
+    "windowsG2Replays": "3/5 with the original verification limits. Heads 30 and 31 timed out. Diagnostic run passed 5/5 with a fixture-only clock adjustment and reuse of identical Ed25519 verifications.",
+    "nativeQualification": "PENDING_LINUX_NETNS",
+    "runtimeApply": false
+  },
   "installationActiveReader60w": {
     "qualification60wcd": "Windows Python 3.12.12: 23 of 24 offline PETs passed. PET 23 rejects a challenge before terminal output or token polling when either verification URL contains the device code. PET 24 verifies LOGIN_FAILED:token for HTTP 200 with a non-object, unreadable, or oversized body. Native Linux root PET 09 was skipped. The standalone HumanSession suite failed to import fcntl.",
     "qualification60wcc": "Windows Python 3.12.14: 21 of 22 offline PETs passed. PET 21 verifies polls at 600, 1205 and 1815 seconds and expiry at 1900. PET 22 verifies LOGIN_FAILED:token for an unreadable HTTP 200 from the token endpoint. Native Linux root PET 09 was skipped on Windows. The standalone HumanSession suite failed to import fcntl.",

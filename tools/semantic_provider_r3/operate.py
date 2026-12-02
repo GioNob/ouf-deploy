@@ -134,7 +134,7 @@ def broker_denials(runtime, registry, cid, current):
     return found
 
 
-def observe(args, *, output_exists=False, deadline=None, locked_cids=()):
+def observe(args, *, output_exists=False, deadline=None, locked_cids=(), for_submission=False):
     """Read only. Compile the installed, hash-verified v5.2 and use its loaders."""
     S = I.native_switch()
     root = V.absolute(args.install_root)
@@ -176,7 +176,8 @@ def observe(args, *, output_exists=False, deadline=None, locked_cids=()):
                     locks.enter_context(I.guard(SimpleNamespace(lock=lock), V.guard_lock(S, lock)))
                     recovery = True
                     break
-        return observe_cohort(args, deadline, runtime, cfg, raw, wrapper, auth, epochs, sup, boot, recovery)
+        return observe_cohort(args, deadline, runtime, cfg, raw, wrapper, auth, epochs, sup, boot, recovery,
+                              for_submission=for_submission)
 
 
 def prove_previous_epoch(runtime, cfg, raw, head, cid, role, row, frame):
@@ -199,7 +200,7 @@ def prove_previous_epoch(runtime, cfg, raw, head, cid, role, row, frame):
     return {"epoch": row["epoch"], "abandonedJournalSha256": sha(canonical({**row, "state": "ABANDONED"}))}
 
 
-def observe_cohort(args, deadline, runtime, cfg, raw, wrapper, auth, epochs, sup, boot, recovery):
+def observe_cohort(args, deadline, runtime, cfg, raw, wrapper, auth, epochs, sup, boot, recovery, *, for_submission):
     S = I.native_switch()
     heads = [runtime.authorization_head(cfg, raw, cid, auth) for cid in sorted(cfg["candidates"])]
     require(heads[0] == heads[1], "R3_AUTHORIZATION_CHANGED_DURING_OBSERVATION")
@@ -299,12 +300,13 @@ def observe_cohort(args, deadline, runtime, cfg, raw, wrapper, auth, epochs, sup
     kernel_state = {}
     if starting and version >= 12:
         owner = C.document(runtime.bound_bytes(sup['coordinator']['ownerConfiguration']))
-        require(owner['nftPath'] == args.nft and owner['nftSha256'] == args.nft_sha256
-                and all(journal.get(k) == v for k, v in owner['binding'].items()),
+        require(owner['nftPath'] == args.nft and owner['nftSha256'] == args.nft_sha256,
                 'R3_COORDINATOR_BINDING_DRIFT')
         kernel_state['leaseKernel'] = lease_kernel_state(owner, journal, tables,
             lambda family, name: decode(command(args.nft, args.nft_sha256,
-                ['-j', 'list', 'table', family, name], remaining())), closed_required=bool(abandon))
+                ['-j', 'list', 'table', family, name], remaining())),
+            coordinator=sup['coordinator'], head=head, deadline=deadline,
+            closed_required=bool(abandon), lock_held=recovery)
     present = {}
     for role in ROLES:
         name = head["authorization"]["roles"][role]["tableName"]
@@ -318,16 +320,56 @@ def observe_cohort(args, deadline, runtime, cfg, raw, wrapper, auth, epochs, sup
                 "R3_PREVIOUS_BOOT_EPOCH_INGRESS")
     runtime.verify_files(cfg)
     require(S.custody(args.wrapper, 0o755)[0] == wrapper, "R3_WRAPPER_DRIFT")
-    for cid in sorted(cfg["candidates"]):
-        require(runtime.authorization_head(cfg, raw, cid, auth) == head,
-                "R3_AUTHORIZATION_CHANGED_DURING_OBSERVATION")
-    return {"configurationSha256": sha(raw), "authorization": authorization,
-            "candidates": candidates, "supervisor": supervisor, "lease": lease, "tables": present, **kernel_state}
+    def authenticate():
+        for cid in sorted(cfg["candidates"]):
+            require(runtime.authorization_head(cfg, raw, cid, auth) == head,
+                    "R3_AUTHORIZATION_CHANGED_DURING_OBSERVATION")
+        return head
+    authenticate()
+    snapshot = {"configurationSha256": sha(raw), "authorization": authorization,
+                "candidates": candidates, "supervisor": supervisor, "lease": lease, "tables": present, **kernel_state}
+    if for_submission:
+        require('leaseKernel' in snapshot, 'R3_LEASE_KERNEL_GENERATION_DRIFT')
+        def authenticate_submission(api):
+            from tools.semantic_lease_kernel_migration import g3_journal
+            # An interrupted issuer may have left a complete, visible signature.
+            chain = Path(cfg['operation']['authorizationRoot'])
+            for suffix in ('json', 'signature.json'):
+                path = chain / f"{head['sequence']}.{suffix}"
+                g3_journal.sync_verified(api, path, api.private(path), 'G3_AUTHORIZATION_CHANGED')
+            return authenticate()
+        return snapshot, (sup['coordinator'], snapshot['leaseKernel'], owner, journal, authenticate_submission)
+    return snapshot
 
 
-def lease_kernel_state(owner, journal, tables, read, *, closed_required=False):
+def lease_kernel_state(owner, journal, tables, read, *, coordinator=None, head=None, deadline=None,
+                       closed_required=False, lock_held=False):
     """Start gate only: no nft writes, seal adoption or migration effects."""
     kernel = owner['kernel']
+    generation = owner.get('generation', kernel.get('generation'))
+    require(type(generation) is int and generation in (2, 3), 'R3_LEASE_KERNEL_GENERATION_DRIFT')
+    if generation == 3:
+        from . import lease_kernel_g3
+        require(type(owner.get('generation')) is int and owner['generation'] == 3
+                and coordinator is not None and head is not None, 'G3_BINDING')
+        # Preflight rejects a legacy signed lease before reading the g3 instance.
+        require('projection' in head['authorization']['lease'], 'R3_LEASE_KERNEL_GENERATION_DRIFT')
+        if closed_required:
+            require(journal['state'] == 'QUIESCED', 'R3_PREVIOUS_BOOT_EPOCH_LEASE')
+        try:
+            return lease_kernel_g3.observe(owner, journal, coordinator, head, deadline=deadline, lock_held=lock_held)
+        except (OSError, KeyError, ValueError, TypeError) as exc:
+            code = str(exc) if isinstance(exc, ValueError) and CODE.fullmatch(str(exc)) else 'G3_EVIDENCE'
+            raise A.OperationDenied(code) from exc
+    if coordinator is not None:
+        require(all(journal.get(k) == v for k, v in owner['binding'].items()), 'R3_COORDINATOR_BINDING_DRIFT')
+    if head is not None:
+        require(A.lease_generation(head['authorization']['lease']) == 2, 'R3_LEASE_KERNEL_GENERATION_DRIFT')
+    if coordinator is not None and 'bootPointer' in coordinator:
+        from tools.semantic_lease_kernel_migration import boot_dispatcher as boot
+        _, receipt = boot.sealed_receipt(coordinator['bootPointer'])
+        require(receipt['generation'] == 2 and receipt['configurationHash'] ==
+                coordinator['ownerConfiguration']['sha256'], 'R3_LEASE_KERNEL_GENERATION_DRIFT')
     name = kernel['tableName']
     require(type(kernel.get('generation')) is int and kernel['generation'] == 2
             and kernel.get('providerFlowMatch') == 'ORIGINAL_TUPLE' and name.endswith('_g2'),
@@ -411,6 +453,8 @@ def proposal(args, observation):
 def reached(args, before, after):
     if any(before[k] != after[k] for k in ("configurationSha256", "authorization")):
         return False
+    if before.get('leaseKernel', {}).get('generation') == 3 and before['leaseKernel'] != after.get('leaseKernel'):
+        return False
     if any(before["candidates"][r]["cid"] != after["candidates"][r]["cid"] for r in ROLES):
         return False
     rows = after["candidates"]
@@ -458,19 +502,107 @@ def requests(args, before):
             if args.action != "stop" or rows[role]["docker"]["Running"]]
 
 
+def inspect_partial_start(args, before, report, deadline):
+    # Even if the signed head or the kernel evidence now denies a full observation,
+    # Docker can still report what happened to the CIDs in the approved plan.
+    partial = report.setdefault("partialObservation", {})
+    for role in ROLES:
+        cid = before["candidates"][role]["cid"]
+        row = partial.setdefault(role, {"cid": cid, "postAttempted": role != report["deniedRequest"]["role"]})
+        try:
+            remaining = deadline - time.monotonic()
+            require(remaining > 0, "R3_READBACK_TIMEOUT")
+            row["docker"] = docker_fields(docker(args, "inspect", cid, timeout=min(30, remaining)), cid)
+            row.pop("observationError", None)
+        except Exception as error:
+            row["observationError"] = error_fields(error)
+    return (all("observationError" not in row for row in partial.values())
+            and any(row["postAttempted"] and row["docker"]["Status"] in {"running", "restarting"}
+                    for row in partial.values()))
+
+
 def poll(args, before, report):
     deadline = time.monotonic() + args.timeout_seconds
+    denied = report.get("deniedRequest")
+    bounded = denied or before.get('leaseKernel', {}).get('generation') == 3
     while True:
+        partial_started = (denied and inspect_partial_start(args, before, report, deadline)
+                           and time.monotonic() <= deadline)
         try:
             latest = observe(args, output_exists=True, deadline=deadline)
             report["lastObservation"] = latest
             report.pop("observationError", None)
-            if reached(args, before, latest):
+            if reached(args, before, latest) and (not bounded or time.monotonic() <= deadline):
                 return
         except Exception as error:
             report["observationError"] = error_fields(error)
-        require(time.monotonic() < deadline, "R3_READBACK_TIMEOUT")
+        if partial_started:
+            return
+        if time.monotonic() >= deadline:
+            if denied:
+                report["partialReadbackTimeout"] = True
+                return
+            raise A.OperationDenied("R3_READBACK_TIMEOUT")
         time.sleep(min(.2, max(0, deadline - time.monotonic())))
+
+
+def read_start_response(client, deadline):
+    remaining = deadline - time.monotonic()
+    require(remaining > 0, 'R3_DOCKER_REQUEST_TIMEOUT')
+    client.sock.response_deadline = deadline
+    client.sock.settimeout(remaining)
+    with client.getresponse() as response:
+        require(time.monotonic() < deadline, 'R3_DOCKER_REQUEST_TIMEOUT')
+        require(response.status == 204, 'R3_DOCKER_REQUEST_FAILED')
+
+
+def submit_governed(args, before, latest, context, calls, counter, report):
+    from . import lease_kernel_g3
+    from tools.semantic_provider_routes.routes import Held as QuotaHeld
+
+    errors = []
+    pending = []
+    require(latest['leaseKernel']['generation'] == before['leaseKernel']['generation'],
+            'R3_LEASE_KERNEL_GENERATION_DRIFT')
+    with ExitStack() as connections, ThreadPoolExecutor(max_workers=len(calls)) as readers:
+        with lease_kernel_g3.submission_gate(*context) as verify:
+            require(all(latest.get(k) == before[k] for k in
+                        ('configurationSha256', 'authorization', 'leaseKernel', 'lease'))
+                    and requests(args, latest) == calls, 'G3_BINDING')
+            clients = [(role, *lease_kernel_g3.connect_request(args, argv[-1], connections))
+                       for role, argv in calls]
+            for role, client, resource in clients:
+                # No socket bytes or attempted-POST count until admission succeeds.
+                try:
+                    verify()
+                    if 'quotaWindow' in latest['authorization']:
+                        preconditions(args, latest)
+                except Exception as exc:
+                    code = 'G3_EVIDENCE'
+                    if (isinstance(exc, (A.OperationDenied, QuotaHeld, ValueError))
+                            and CODE.fullmatch(str(exc))) or I.public(exc) == 'OPERATION_NOT_OPERATE':
+                        code = str(exc)
+                    if not report[counter]:
+                        if isinstance(exc, QuotaHeld):
+                            raise
+                        raise A.OperationDenied(code) from exc
+                    report["deniedRequest"] = {"role": role, "reason": code}
+                    break
+                report[counter] += 1
+                deadline = time.monotonic() + args.timeout_seconds
+                try:
+                    client.request('POST', resource, body=b'')
+                    pending.append((role, readers.submit(read_start_response, client, deadline)))
+                except Exception as error:
+                    errors.append({'role': role, **error_fields(error)})
+        for role, response in pending:
+            try:
+                response.result()
+            except TimeoutError:
+                errors.append({'role': role, 'reason': 'R3_DOCKER_REQUEST_TIMEOUT'})
+            except Exception as error:
+                errors.append({'role': role, **error_fields(error)})
+    return errors
 
 
 def apply(args, plan, report):
@@ -489,10 +621,14 @@ def apply(args, plan, report):
                  lambda: observe(args, output_exists=True,
                                  locked_cids=[v["cid"] for v in before["candidates"].values()]))
     authorization = before['authorization']
+    context = None
     if args.action in {'start', 'restart-one'} and C.composition_version(authorization['sequence'], authorization) >= 12:
         # Volatile restore can take time: recheck the v12 gate immediately
         # before submitting any request that starts a container.
-        current = observe(args, output_exists=True)
+        if 'leaseKernel' in before:
+            current, context = observe(args, output_exists=True, for_submission=True)
+        else:
+            current = observe(args, output_exists=True)
         preconditions(args, current)
         if 'quotaWindow' in authorization or 'quotaWindow' in current['authorization']:
             require(current['authorization'] == authorization, "R3_PLAN_DIGEST_CHANGED")
@@ -511,7 +647,9 @@ def apply(args, plan, report):
 
     # Submit BOTH starts before waiting: cohort-ready needs the sibling's runc create.
     errors = []
-    if args.action in {"start", "stop"}:
+    if context is not None:
+        errors = submit_governed(args, before, current, context, calls, counter, report)
+    elif args.action in {"start", "stop"}:
         with ThreadPoolExecutor(max_workers=2) as pool:
             futures = []
             for role, argv in calls:
@@ -531,6 +669,7 @@ def apply(args, plan, report):
                 errors.append({"role": role, **error})
     report["requestErrors"] = errors
     poll(args, before, report)
+    require("deniedRequest" not in report, "R3_PARTIAL_START_DENIED")
     require(not errors, "R3_DOCKER_REQUEST_FAILED")
     report.update(status=SUCCESS[args.action])
 

@@ -106,7 +106,11 @@ def sources_v27(sources, mapping):
             authenticator.verify(*args)
         else:
             memo.verify(mandates, authenticator, slot, *args)''')
-    edit(AUTH, 'clock, budget=None):', 'clock, budget=None, *, memo=None):')
+    if b'pending_payload=None):' in out[mapping[AUTH]]:
+        edit(AUTH, 'clock, budget=None, *, pending_payload=None):',
+             'clock, budget=None, *, pending_payload=None, memo=None):')
+    else:
+        edit(AUTH, 'clock, budget=None):', 'clock, budget=None, *, memo=None):')
     edit(AUTH, '    previous = None', '''    if memo is not None:
         for n in tuple(memo.slots):
             if n > count:

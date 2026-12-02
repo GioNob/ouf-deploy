@@ -1,0 +1,339 @@
+"""Portable protocol tests for the hosted VM lab. No network or hypervisor."""
+import hashlib
+import json
+from contextlib import nullcontext, redirect_stdout
+from io import StringIO
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+VM = Path(__file__).resolve().parent / "vm"
+sys.path.insert(0, str(VM))
+from harness import scenario_run, stage_suite, wait_boot
+from receipts import contract, evaluate, receipt, report
+
+FIRST = "2989822c-c8a2-4dff-889d-985eeff83c2e"
+SECOND = "ec1cc147-9a25-4ccb-b947-6267a98d243c"
+
+
+class ReceiptTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.scenario = "r058/b"
+        _, self.spec = contract(self.scenario)
+        self.write("ssh-boots", {"pre": FIRST, "post": SECOND})
+        for phase, boot in (("pre", FIRST), ("post", SECOND)):
+            self.write(phase, {
+                "scenario": self.scenario, "phase": phase, "bootId": boot,
+                "checks": dict.fromkeys(self.spec[phase], True),
+                "versions": dict.fromkeys(("kernel", "systemd", "docker", "nft", "python"), "1.0"),
+            })
+
+    def write(self, name, obj):
+        (self.root / (name + ".json")).write_text(json.dumps(obj))
+
+    def post(self):
+        return receipt(self.root / "post.json", "post", self.scenario, self.spec)
+
+    def result(self):
+        records = [receipt(self.root / f"{p}.json", p, self.scenario, self.spec) for p in ("pre", "post")]
+        return evaluate(*records, json.loads((self.root / "ssh-boots.json").read_text()))
+
+    def test_complete_pair(self):
+        self.assertTrue(self.result()["passed"])
+        self.assertEqual(self.result()["preBootId"], FIRST)
+        self.assertEqual(self.result()["postBootId"], SECOND)
+
+    def test_equal_boots(self):
+        self.write("post", dict(self.post(), bootId=FIRST))
+        self.write("ssh-boots", {"pre": FIRST, "post": FIRST})
+        self.assertFalse(self.result()["checks"]["A4-VM-BOOT"])
+        self.assertFalse(self.result()["passed"])
+
+    def test_mismatched_ssh(self):
+        self.write("ssh-boots", {"pre": SECOND, "post": FIRST})
+        self.assertFalse(self.result()["passed"])
+
+    def test_one_failed_check(self):
+        post = self.post()
+        post["checks"]["A3-VM-JOB"] = False
+        self.write("post", post)
+        self.assertFalse(self.result()["passed"])
+
+    def test_missing_fields_or_wrong_types(self):
+        valid = self.post()
+        for key, bad in (("checks", {}), ("checks", dict(valid["checks"], **{"A3-VM-JOB": 1})),
+                         ("versions", {"kernel": "1"}), ("bootId", "invalid"),
+                         ("bootId", None), ("phase", "pre"), ("scenario", "r058/c")):
+            with self.subTest(key=key, value=bad):
+                self.write("post", dict(valid, **{key: bad}))
+                with self.assertRaises(ValueError):
+                    self.result()
+
+    def test_truncated_or_missing_receipt(self):
+        path = self.root / "post.json"
+        path.write_text("{")
+        with self.assertRaises(ValueError):
+            self.result()
+        path.unlink()
+        with self.assertRaises(FileNotFoundError):
+            self.result()
+
+    def test_partial_summary_keeps_pre_checks(self):
+        (self.root / "post.json").unlink()
+        table = StringIO()
+        with redirect_stdout(table):
+            self.assertFalse(report(self.scenario, self.root))
+        result = json.loads((self.root / "result.json").read_text())
+        self.assertFalse(result["passed"])
+        self.assertTrue(result["checks"]["pre/A3-VM-STATE"])
+        self.assertIsNone(result["checks"]["post/A3-VM-JOB"])
+        self.assertIn("MANCANTE", table.getvalue())
+
+
+class BootWaitTests(unittest.TestCase):
+    def setUp(self):
+        self.now = 100
+
+    def advance(self, seconds):
+        self.now += seconds
+
+    def wait(self, probe, timeout):
+        return wait_boot(probe, FIRST, timeout, clock=lambda: self.now, sleep=self.advance)
+
+    def test_old_ssh_connection_is_not_a_new_boot(self):
+        probe = Mock(side_effect=[FIRST, None, SECOND])
+        self.assertEqual(self.wait(probe, 20), SECOND)
+        self.assertEqual(self.now, 104)
+
+    def test_probe_and_sleep_share_deadline(self):
+        def stalled(remaining):
+            self.advance(remaining)
+            return SECOND
+
+        with self.assertRaises(TimeoutError):
+            self.wait(stalled, 5)
+        self.assertEqual(self.now, 105)
+
+    def test_same_boot_times_out(self):
+        with self.assertRaises(TimeoutError):
+            self.wait(lambda _: FIRST, 3)
+        self.assertEqual(self.now, 103)
+
+
+class G3ScenarioTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        path = patch.object(sys, "path", [str(VM / "g3"), str(VM.parents[1]), *sys.path])
+        path.start()
+        cls.addClassCleanup(path.stop)
+        import scenario
+        cls.scenario_module = scenario
+
+    def test_failed_post_preserves_guest_receipt_and_ssh_observation(self):
+        scenario = "g3/nft-before-pointer-cas"
+        _, spec = contract(scenario)
+        pre = {"phase": "pre", "scenario": scenario, "bootId": FIRST,
+               "versions": dict.fromkeys(("kernel", "systemd", "docker", "nft", "python"), "1.0"),
+               "checks": dict.fromkeys(spec["pre"], True), "observation": {"bootId": FIRST}}
+        post = {"error": {"message": "G3_RECONCILE_OBSERVATION"}}
+        snapshots = [{"bootId": FIRST}, {"bootId": SECOND}, {"bootId": SECOND, "supervisorState": "ACTIVE"}]
+        probes = iter(snapshots)
+        failure = subprocess.CalledProcessError(1, "post.sh")
+
+        def ssh(*args, **kwargs):
+            command = args[-1]
+            if "sudo bash post.sh" in command:
+                self.assertEqual(json.loads(kwargs["input"]), pre)
+                raise failure
+            data = None
+            if "sudo cat pre.json" in command:
+                data = pre
+            elif "sudo cat post.json" in command:
+                data = post
+            elif "sudo bash probe.sh" in command:
+                data = next(probes)
+            return SimpleNamespace(stdout=json.dumps(data).encode())
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            with (patch("harness.guest", return_value=nullcontext((Mock(), 5))),
+                  patch("harness.wait_boot", side_effect=[FIRST, SECOND]),
+                  patch("harness.hard_reset") as reset, patch("harness.run", side_effect=ssh)):
+                with self.assertRaises(subprocess.CalledProcessError) as raised:
+                    scenario_run(scenario, root, root)
+                reset.assert_called_once_with(root)
+            self.assertIs(raised.exception, failure)
+            self.assertEqual(json.loads((root / "post.json").read_bytes()), post)
+            self.assertEqual(json.loads((root / "ssh-state.json").read_bytes()),
+                             dict(zip(("pre", "boot", "post"), snapshots, strict=True)))
+
+    def test_reconcile_mismatch_is_written_to_failed_post_receipt(self):
+        vm_scenario = self.scenario_module
+
+        state = SimpleNamespace(api=vm_scenario.api, journal={"bootId": SECOND}, boot_id=SECOND,
+                                owner={"renewalMarginSeconds": 7, "tickSeconds": 5},
+                                head="head", owner_hash="owner", footprint="footprint")
+        current = {"sha256": state.head, "decision": "OPERATE", "authorization": {"lease": {
+            "ownerConfigurationSha256": state.owner_hash, "projection": vm_scenario.g.PROJECTION,
+            "footprint": state.footprint}}}
+        after = {"bootId": SECOND, "supervisorState": "ACTIVE"}
+
+        def reconcile_after_reset(case, record):
+            evidence = record["details"]["reconcileObservations"] = []
+            vm_scenario.g3_reconcile._inspect(state, lambda state: vm_scenario.observe_reconcile(state, evidence))
+
+        output = StringIO()
+        with (patch.object(sys, "argv", ["scenario.py", "post", "lease-ready-reset"]),
+              patch.object(vm_scenario, "boot_id", return_value=SECOND),
+              patch.object(vm_scenario, "versions", return_value={}),
+              patch.object(vm_scenario, "post", side_effect=reconcile_after_reset),
+              patch.object(vm_scenario, "snapshot", return_value=after),
+              patch.object(vm_scenario, "head", return_value=current),
+              patch.object(vm_scenario, "supervisor_state", return_value="ACTIVE"),
+              patch.object(vm_scenario.j, "cohort_empty"), redirect_stdout(output)):
+            with self.assertRaisesRegex(ValueError, "^G3_RECONCILE_OBSERVATION$"):
+                vm_scenario.main()
+        post = json.loads(output.getvalue())
+        self.assertEqual(post["error"]["message"], "G3_RECONCILE_OBSERVATION")
+        self.assertFalse(post["checks"]["A3-VM-G3-CASE"])
+        self.assertEqual(post["observation"], after)
+        comparison, = post["details"]["reconcileObservations"]
+        self.assertEqual(comparison["expected"]["supervisor"], "WAITING")
+        self.assertEqual(comparison["live"], dict(comparison["expected"], supervisor="ACTIVE"))
+
+    def test_quiescence_evidence_requires_the_closing_journal_and_nft_readback(self):
+        FAMILIES, stop_matches = self.scenario_module.FAMILIES, self.scenario_module.stop_matches
+        journal = {"bootId": FIRST, "state": "LEASE_READY", "leaseAuthorized": True, "startAuthorized": False}
+        nft = {family: {"handles": [1], "members": {"provider_0": ["198.51.100.10"]}} for family in FAMILIES}
+        pre = {"bootId": FIRST, "journal": journal, "digests": {"journal": "active"}, "nft": nft}
+        marker = {"bootId": FIRST, "from": "active", "closing": dict(journal, state="QUIESCING", leaseAuthorized=False),
+                  "after": "quiesced", "beforeNft": nft,
+                  "afterNft": {f: dict(nft[f], members={"provider_0": []}) for f in FAMILIES}}
+        self.assertTrue(stop_matches(marker, pre, "quiesced"))
+        for field, drift in (("closing", journal), ("afterNft", nft), ("after", "active")):
+            with self.subTest(field=field):
+                self.assertFalse(stop_matches(dict(marker, **{field: drift}), pre, "quiesced"))
+
+    def test_real_supervisor_publishes_waiting_from_boot_block(self):
+        supervisor = self.scenario_module.load_supervisor(VM.parents[1])
+        coordinator = SimpleNamespace(hold_lock=nullcontext, quiesce=Mock(), sets=lambda: [[]],
+                                      journal=lambda: {"state": "BLOCKED", "leaseAuthorized": False,
+                                                       "startAuthorized": False})
+
+        class ClosedScope(Exception):
+            pass
+
+        guards = SimpleNamespace(Permanent=ClosedScope, sequence=1, epochs=dict.fromkeys(supervisor.ROLES),
+                                 custody_guard=Mock(), scope_guard=Mock(side_effect=ClosedScope))
+        stop = Mock()
+        stop.is_set.side_effect = [False, True]
+        writer = Mock()
+        service = supervisor.Service({"statusPath": "status", "limits": {"heartbeatSeconds": 1}},
+                                     coordinator, guards, Mock(), SimpleNamespace(count=lambda _: 0),
+                                     stop=stop, writer=writer)
+        self.assertEqual(service.run(), 0)
+        self.assertEqual([call.args[1]["state"] for call in writer.call_args_list], ["WAITING", "STOPPED"])
+
+    def test_engine_gate_surfaces_revocation_before_post(self):
+        operate = self.scenario_module.operate
+
+        class Denied(RuntimeError):
+            pass
+
+        approved = {"configurationSha256": "cfg", "authorization": {"decision": "OPERATE"},
+                    "leaseKernel": {"generation": 3}, "lease": {"state": "QUIESCED"},
+                    "candidates": {r: {"cid": r} for r in operate.ROLES}}
+        args = SimpleNamespace(action="start", timeout_seconds=1)
+        calls = operate.requests(args, approved)
+        clients = {r: Mock() for r in operate.ROLES}
+        report = dict(operate.COUNTERS)
+        with (patch("scenario.runtime.submission_gate",
+                    return_value=nullcontext(Mock(side_effect=Denied("OPERATION_NOT_OPERATE")))),
+              patch("scenario.runtime.connect_request", side_effect=lambda _, cid, __: (clients[cid], cid))):
+            with self.assertRaisesRegex(operate.A.OperationDenied, "^OPERATION_NOT_OPERATE$"):
+                operate.submit_governed(args, approved, approved, (), calls, "dockerStartRequests", report)
+        self.assertEqual(report["dockerStartRequests"], 0)
+        for client in clients.values():
+            client.request.assert_not_called()
+
+    def test_matrix_has_every_ready_case_only(self):
+        workflow = VM.parents[1] / ".github/workflows/g3-vm-qualification.yml"
+        matrix = [line.strip().removeprefix("- ") for line in workflow.read_text().splitlines()
+                  if line.strip().startswith(("- r058/", "- g3/"))]
+        ready = set()
+        for suite in ("r058", "g3"):
+            spec = json.loads((VM / suite / "scenario.json").read_text())
+            for case in spec["cases"]:
+                name = f"{suite}/{case}"
+                if case in spec.get("pending", {}):
+                    with self.assertRaisesRegex(ValueError, "requires 63l"):
+                        contract(name)
+                else:
+                    contract(name)
+                    ready.add(name)
+        self.assertCountEqual(matrix, ready)
+
+    def test_manifest_includes_real_sources_and_phase_scripts(self):
+        suite, spec = contract("g3/nft-before-pointer-cas")
+        self.assertEqual(spec["cases"]["nft-before-pointer-cas"], "reset")
+        with tempfile.TemporaryDirectory() as temp:
+            dest = Path(temp) / "scenario"
+            manifest = dict(line.split("  ", 1)[::-1] for line in stage_suite(suite, dest).splitlines())
+            for name in ("pre.sh", "post.sh", "probe.sh", "migration-63l.sh", "migration_63l.py"):
+                self.assertIn(name, manifest)
+            for name in (suite / "sources.txt").read_text().splitlines():
+                raw = (VM.parents[1] / name).read_bytes()
+                self.assertEqual((dest / "source" / name).read_bytes(), raw)
+                self.assertEqual(manifest[f"source/{name}"], hashlib.sha256(raw).hexdigest())
+            # Use only the staged source tree, as the guest has no checkout.
+            subprocess.run([sys.executable, "-I", "-B", "-c", """
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import observe
+observe.ROOT = Path(sys.argv[1])
+from migration_63l import BeforePointerCAS, InterruptedMigration
+from scenario import load_supervisor
+module = load_supervisor(observe.ROOT / "source")
+assert callable(module.Service.run)
+try:
+    InterruptedMigration.cas_pointer(None, "g2", "g3")
+except BeforePointerCAS as cut:
+    assert cut.args == ("g2", "g3")
+else:
+    raise AssertionError("CAS cut not triggered")
+""", str(dest)], check=True, timeout=30)
+
+    def test_ssh_reads_before_post_effects_and_after_them(self):
+        _, spec = contract("g3/revoked-head")
+        snapshots = {"pre": {"bootId": FIRST, "journal": "QUIESCED"},
+                     "boot": {"bootId": SECOND, "journal": "BLOCKED", "leaseAuthorized": False},
+                     "post": {"bootId": SECOND, "journal": "BLOCKED", "decision": "STOP"}}
+        pre = {"phase": "pre", "bootId": FIRST, "checks": dict.fromkeys(spec["pre"], True),
+               "observation": snapshots["pre"]}
+        post = {"phase": "post", "bootId": SECOND, "checks": dict.fromkeys(spec["post"], True),
+                "bootObservation": snapshots["boot"], "observation": snapshots["post"]}
+        boots = {"pre": FIRST, "post": SECOND}
+        self.assertTrue(evaluate(pre, post, boots, snapshots, observe=True)["passed"])
+        for key in snapshots:
+            with self.subTest(phase=key):
+                drift = dict(snapshots, **{key: {"bootId": SECOND, "journal": "LEASE_READY"}})
+                result = evaluate(pre, post, boots, drift, observe=True)
+                self.assertFalse(result["checks"]["A3-VM-SSH-STATE"])
+        wrong_boot = dict(snapshots, boot=dict(snapshots["boot"], bootId=FIRST))
+        self.assertFalse(evaluate(pre, dict(post, bootObservation=wrong_boot["boot"]),
+                                  boots, wrong_boot, observe=True)["passed"])
+        wrong_type = dict(snapshots, boot=dict(snapshots["boot"], leaseAuthorized=0))
+        self.assertFalse(evaluate(pre, post, boots, wrong_type, observe=True)["passed"])
+        self.assertFalse(evaluate(pre, post, boots, None, observe=True)["passed"])
+
+
+if __name__ == "__main__":
+    unittest.main()

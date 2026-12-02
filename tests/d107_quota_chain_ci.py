@@ -180,6 +180,7 @@ class QuotaChain(unittest.TestCase):
         plan, owner, journal, receipt, generation, pointer = (compose.document(self.files[key]) for key in keys)
         directory = self.root / 'lease-generation'
         plan['paths']['generationDirectory'] = generation['directory'] = str(directory)
+        plan['context']['owner']['commonLockFile'] = owner['commonLockFile'] = str(self.guard)
         plan_sha = R.sha(compose.canonical({key: value for key, value in plan.items() if key != 'planSha256'}))
         plan['planSha256'] = receipt['planSha256'] = generation['migrationPlanSha256'] = plan_sha
         owner['journalFile'] = str(directory / 'coordination-journal.json')
@@ -649,7 +650,8 @@ def main(argv):
         previous = self.head()
         output = Path(index['path']).parent
         common = dict(**self.window_args, inputs=index['path'], inputs_sha256=index['sha256'], install_root=str(self.install),
-                      issued_at=self.chain.now, table_name=[f'{k}={v}' for k, v in self.settings['tableNames'].items()])
+                      issued_at=self.chain.now, lease_transition=False,
+                      table_name=[f'{k}={v}' for k, v in self.settings['tableNames'].items()])
         args = SimpleNamespace(**common, plan=True, apply=False, supersede=True, plan_sha256=None,
                                authority_profile=self.authority['path'], authority_profile_sha256=self.authority['sha256'],
                                output_directory=str(output / 'issue'), private_key_path=[str(self.chain.key)])

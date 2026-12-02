@@ -378,21 +378,38 @@ class Contracts(unittest.TestCase):
         script = (ROOT / "ops/vps/c-probe.sh").read_text()
         commit = re.search(r"(?m)^C=([0-9a-f]{40})$", script)
         self.assertIsNotNone(commit)
+        self.assertNotEqual(commit[1], "0" * 40)
         self.assertIn("&& $C != 0000000000000000000000000000000000000000", script)
         rows = re.findall(r"^  fetch (\S+) ([0-9a-f]{64})$", script, re.M)
         self.assertGreater(len(rows), 3)
+        candidates = json.loads((ROOT / "tests/fixtures/r3-g3-candidate-source-sha256.json").read_bytes())
+        r3_release = (ROOT / 'ops/vps/r3-install.sh').read_text(encoding='utf-8')
+        r3_sources = set(re.findall(r"^  fetch (\S+) [0-9a-f]{64}$", r3_release, re.M))
+        self.assertLessEqual(candidates.keys(), set(dict(rows)) | r3_sources)
         with tempfile.TemporaryDirectory() as temp:
             for path, expected in rows:
                 raw = subprocess.check_output(["git", "cat-file", "blob", f"{commit[1]}:{path}"], cwd=ROOT)
                 self.assertEqual(hashlib.sha256(raw).hexdigest(), expected, path)
+                # The two evolving host tools have separate candidate pins until release.
+                current = (ROOT / path).read_bytes().replace(b"\r\n", b"\n")
+                self.assertEqual(hashlib.sha256(current).hexdigest(), candidates.get(path, expected), path)
                 target = Path(temp) / path
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(raw)
-            for script in ("probe-semantic-provider-c.py", "issue-semantic-provider-operation-authorization.py"):
-                with self.subTest(entrypoint=script):
-                    run = subprocess.run([sys.executable, "-I", "-B", str(Path(temp) / "scripts" / script), "--help"],
-                                         capture_output=True, timeout=20)
-                    self.assertEqual(run.returncode, 0, run.stderr.decode())
+            probe = "probe-semantic-provider-c.py"
+            for version, entrypoints in (
+                ("pinned", (probe, "issue-semantic-provider-operation-authorization.py")),
+                ("candidate", (probe,)),
+            ):
+                if version == "candidate":
+                    for path in candidates.keys() & dict(rows).keys():
+                        (Path(temp) / path).write_bytes((ROOT / path).read_bytes().replace(b"\r\n", b"\n"))
+                for entrypoint in entrypoints:
+                    with self.subTest(version=version, entrypoint=entrypoint):
+                        run = subprocess.run(
+                            [sys.executable, "-I", "-B", str(Path(temp) / "scripts" / entrypoint), "--help"],
+                            capture_output=True, timeout=20)
+                        self.assertEqual(run.returncode, 0, run.stderr.decode())
 
     def test_container_dns_does_not_use_host_resolver(self):
         class DnsSocket:

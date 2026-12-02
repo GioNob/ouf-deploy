@@ -1,5 +1,31 @@
 # Stato corrente OUF
 
+## Sprint 03/63n · scenari g3 nel banco VM
+
+Lo stop governato e il reboot da ACTIVE verificano la chiusura prodotta dal supervisore R3 e l’archiviazione del runner g3. Il caso di revoca passa dal gate di invio all’Engine con journal riconciliato e attende `OPERATION_NOT_OPERATE` con zero POST. Nel taglio fra nft e CAS, la persistenza dei file della migrazione dipende dalle sincronizzazioni del writer 63l. L’harness locale passa. La qualifica VM di questa revisione è pendente. [Guida del banco](OUF_G3_VM_QUALIFICATION.md#scenari-del-kernel-g3) · [Report 63n-d](../report-63n-d.md)
+
+Il 63n-e aggiorna il sigillo candidato di `operate.py` al blob LF di `cde9a384`, che espone `OPERATION_NOT_OPERATE` al gate Engine. Passano entrambi i test di sigillo R3 e sonda C sui blob Git.
+
+## Sprint 03/63l · migrazione D-050 g2 → g3
+
+La revisione 63l-d rende durevole l’inibizione prima del piano, prepara i temporanei dell’emittente fuori dalla catena e applica il batch nft di ritiro con rilettura. Se il sigillo g2 cambia prima della firma, un nuovo piano riparte dalla testa N+1 e N+2 firma il sigillo corrente. Dopo la firma di N+2, un cambio prima del CAS richiede N+3. Le prove di ritorno dai tagli di upgrade rileggono anche lo stato con unità N+1 e wrapper N. La qualifica Linux e i due boot del banco restano da eseguire. [Contratto D-114](OUF_SEMANTIC_LEASE_KERNEL_G3.md#interfaccia-23-e-qualifica)
+
+Le quattro correzioni del triage CI della PR 242 sono nella worktree. L’issuer risolve il wrapper al momento della verifica, il replay R3 riproduce l’assenza del file di inibizione, `migration` usa la storia Git completa e la fixture D-107 include il valore predefinito di `lease_transition`. Le ricevute dei job interessati sono pendenti.
+
+## Sprint 03/63k · tick e start del lease g3
+
+Il passo 2b aggiunge il rinnovo sotto lock e il controllo del sigillo in `operate`. Le prove portabili coprono entrambi i formati nft, le interruzioni e il diniego prima di Docker. La prova del rinnovo con nft reale è predisposta nella CI Linux. La composizione del passo 3 deve ancora collegare i consumatori alla testa e al supervisore installati. [Contratto e prove PET](OUF_SEMANTIC_LEASE_KERNEL_G3.md#tick-e-start-governato--passo-2b)
+
+La revisione 63k-c applica la DN-A-3. Emittente della testa, riconciliatore del sigillo, migrazione e invio Docker condividono il lock del coordinatore. Prima di ciascun POST il gate conferma il puntatore su disco, la testa firmata e l’istanza nft. La ricevuta CI per A3-29 e la chiusura D-082 sono pendenti.
+
+La revisione 63k-d conserva la risposta del primo CID e il readback dopo il diniego sul secondo. Ogni POST usa la propria scadenza dall’invio. In successione la contesa sul lock comune precede il claim, così il medesimo plan resta utilizzabile al rilascio del lock. [Contratto operate](OUF_SEMANTIC_PROVIDER_R3_OPERATE.md#azioni-e-traguardi)
+
+La revisione 63k-e raccoglie ogni risposta Engine dal rispettivo invio. Nel polling g3 l’inventario nft e le letture `inet` e `bridge` condividono la scadenza della finestra. Il controllo finale rifiuta un’osservazione tardiva anche quando entrambi i CID risultano avviati. [Prove A3-34](../tests/test_semantic_lease_kernel_g3_tick.py)
+
+Con la revisione 63k-f anche la prima emissione prende il lock comune prima di creare l’output, la radice d’installazione o la catena. Dopo una contesa il coordinatore può rilasciare il lock e l’emittente può ripresentare lo stesso digest. Il job Linux `r3` include i cinque replay g2 e la prova nativa di contesa. La ricevuta D-082 su questa revisione è pendente. [Job r3](../.github/workflows/semantic-provider-r3-issuance.yml)
+
+L’allineamento del 1º dicembre con il lotto #239 mantiene la finestra D-107 e i controlli di recupero di `main`. Nelle fixture g2, osservazione e piano compreso il digest coincidono con `origin/main`, anche per le epoche del boot precedente. Il lock del 63k protegge la verifica prima di ogni POST. I replay g2 con OpenSSL Windows passano 3/5 con i limiti originali. Le teste 30 e 31 superano il tempo di verifica. Tutti e cinque passano nella diagnosi con budget esteso e riuso delle verifiche identiche nella sola fixture. La qualifica Linux resta aperta.
+
 ## Sprint 03/60w-c · lettura ACTIVE prima del rilascio Gateway
 
 Il lettore accetta `--issuer`, `--subject` e `--tenant`. Per l'issuer può usare `gateway.values["gateway.issuerUrl"]` e per il tenant `queue.subjectTenants[subject]`. I campi HUMAN mancanti vengono chiesti prima del login. Quando compare la riga con URL e codice, basta confermare nel browser. Il lettore interroga il token endpoint e indica la fase in caso di errore.

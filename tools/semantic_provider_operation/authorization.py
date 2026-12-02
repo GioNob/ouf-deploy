@@ -33,6 +33,8 @@ FIELDS = {"schema", "installationRef", "entityRef", "issuerRef", "sequence", "su
 ROLE_FIELDS = {"containerId", "imageManifestDigest", "framePolicySha256", "admissionConfigurationSha256",
                "rootfsSealSha256", "transportSha256", "tableName"}
 LEASE_FIELDS = {"ownerConfigurationSha256", "leaseStructureHash", "dnsProfileSha256"}
+LEASE_G3_FIELDS = LEASE_FIELDS | {"generation", "projection", "footprint"}
+LEASE_G3_PROJECTION = "ouf.lease-kernel.structure.g3.v1"
 HEADER_FIELDS = {"schema", "algorithm", "keyRef", "role", "issuerRef", "installationRef", "entityRef", "payloadHash"}
 HEX64 = re.compile(r"[0-9a-f]{64}")
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
@@ -95,6 +97,18 @@ def composition_version(sequence, fields):
     return ceiling
 
 
+def lease_generation(lease):
+    # Historical entries are retained byte for byte in the authorization chain.
+    if type(lease) is dict and lease.keys() == LEASE_G3_FIELDS:
+        require(type(lease["generation"]) is int and lease["generation"] == 3
+                and lease["projection"] == LEASE_G3_PROJECTION
+                and lease["leaseStructureHash"] == lease["footprint"],
+                "EXACT_OPERATION_LEASE_REQUIRED")
+        return 3
+    require(type(lease) is dict and lease.keys() == LEASE_FIELDS, "EXACT_OPERATION_LEASE_REQUIRED")
+    return 2
+
+
 def validate(raw):
     """Closed schema of one authorization payload (exact canonical bytes)."""
     value = decode(raw)
@@ -123,8 +137,9 @@ def validate(raw):
     require(len({e["containerId"] for e in roles.values()}) == 2
             and len({e["tableName"] for e in roles.values()}) == 2, "DISTINCT_OPERATION_ROLES_REQUIRED")
     lease = value["lease"]
-    require(type(lease) is dict and set(lease) == LEASE_FIELDS
-            and all(type(lease[k]) is str and HEX64.fullmatch(lease[k]) for k in LEASE_FIELDS),
+    generation = lease_generation(lease)
+    require(all(type(lease[k]) is str and HEX64.fullmatch(lease[k])
+                for k in LEASE_FIELDS | ({"footprint"} if generation == 3 else set())),
             "EXACT_OPERATION_LEASE_REQUIRED")
     return value
 
@@ -159,7 +174,7 @@ def private_file(path):
 REQUIRED_UID = 0  # tests override
 
 
-def inventory(root):
+def inventory(root, pending_payload=None):
     """Contiguous 1..N with both files per entry; anything else is a denial."""
     info = os.lstat(root)
     require(stat.S_ISDIR(info.st_mode) and info.st_uid == REQUIRED_UID and stat.S_IMODE(info.st_mode) == 0o700,
@@ -171,6 +186,12 @@ def inventory(root):
         match = NAME.fullmatch(name)
         require(match is not None, "FOREIGN_OPERATION_ENTRY")
         numbers.setdefault(int(match.group(1)), set()).add(match.group(2))
+    if pending_payload is not None and numbers:
+        last = max(numbers)
+        if numbers[last] == {'json'}:
+            require(private_file(root / f"{last}.json") == pending_payload
+                    and validate(pending_payload)['sequence'] == last, 'OPERATION_PENDING_PAYLOAD_DRIFT')
+            del numbers[last]
     require(sorted(numbers) == list(range(1, len(numbers) + 1))
             and all(kinds == {"json", "signature.json"} for kinds in numbers.values()),
             "CONTIGUOUS_OPERATION_CHAIN_REQUIRED")
@@ -208,7 +229,7 @@ def verify_entry(mandates, ledger, authenticator, raw, signature_raw, expected):
 
 
 def head(mandates, anchor_binding, ledger_root, openssl_binding, authorization_root, installation, entity, issuer,
-         clock, budget=None):
+         clock, budget=None, *, pending_payload=None):
     """Verify the whole chain and return the effective head.
 
     Result: {"sequence", "sha256", "decision", "authorization"}. Verification is
@@ -228,7 +249,7 @@ def head(mandates, anchor_binding, ledger_root, openssl_binding, authorization_r
     except mandates.MandateDenied:
         raise OperationDenied("OPERATION_LEDGER_UNPROVEN") from None
     root = Path(authorization_root)
-    count = inventory(root)
+    count = inventory(root) if pending_payload is None else inventory(root, pending_payload)
     require(count >= 1, "OPERATION_AUTHORIZATION_ABSENT")
     previous = None
     for number in range(1, count + 1):
@@ -240,7 +261,8 @@ def head(mandates, anchor_binding, ledger_root, openssl_binding, authorization_r
         if number > 1:
             require(value["issuedAt"] >= last_issued, "OPERATION_CHAIN_TIME_REGRESSED")
         previous, last_issued, head_value, head_raw = sha(raw), value["issuedAt"], value, raw
-    require(inventory(root) == count, "OPERATION_CHAIN_CHANGED_DURING_VERIFICATION")
+    require((inventory(root) if pending_payload is None else inventory(root, pending_payload)) == count,
+            "OPERATION_CHAIN_CHANGED_DURING_VERIFICATION")
     try:
         ledger.refresh(clock())
         require(ledger.snapshot() == snapshot, "OPERATION_LEDGER_CHANGED_DURING_VERIFICATION")

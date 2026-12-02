@@ -1,0 +1,87 @@
+# Banco VM per R-058 e kernel g3
+
+Il passo 4 di D-096 misura l'effetto di un guard di boot sul vero daemon Docker. Ogni caso riceve un runner GitHub ospitato, una VM Debian 13 e un overlay dedicato. Pre e post condividono disco e chiave host SSH. Il confronto riguarda i due boot dello stesso caso. D-097 rinvia reboot e kernel del VPS fino alla qualifica della generazione completa.
+
+| Caso | Stato durevole | Evento richiesto dall'host | Evidenza attesa nel secondo boot |
+|---|---|---|---|
+| `r058/a` | `quiescent`, ID del primo boot | Reboot pulito con systemd | Guard riuscito, Docker attivo |
+| `r058/b` | `active`, ID del primo boot | Reset QEMU | Guard fallito, Docker mai avviato, job con risultato `dependency` |
+| `r058/c` | `active`, ID del primo boot | Reset QEMU | Il modello riconosce il residuo, scrive `blocked` con ID corrente e Docker parte |
+
+Il guard è una fixture shell. Il drop-in di `docker.service` carica `Requires=` e `After=`. Il pre avvia guard e daemon da quiescente, prepara lo stato del caso, crea una tabella nft di prova, salva la ricevuta e sincronizza il disco. Il post attende la fine della transazione systemd e legge il journal del boot corrente. La scomparsa della tabella volatile attesta l'uso del kernel guest. I valori numerici degli handle possono ripetersi fra boot.
+
+## Avvio, provenienza e durata
+
+Avviare **G3 VM qualification** manualmente oppure con una PR che modifica i percorsi del banco. La matrice esegue i casi su runner indipendenti. Un caso fallito lascia proseguire gli altri.
+
+Il job scarica l'immagine Debian 13 generic di una **cartella datata** del [canale ufficiale Debian trixie](https://cloud.debian.org/images/cloud/trixie/), fissata in `tests/vm/fetch-image.sh` insieme al suo SHA-512 (oggi `20261130-2678`). Il kernel generic offre i moduli necessari a Docker e nft. Debian pubblica per le immagini cloud solo `SHA512SUMS` via HTTPS, senza firma OpenPGP (verificato nel primo giro CI): per questo il banco non usa `latest` né `gpgv`, ma confronta l'immagine scaricata, solo via HTTPS anche sui redirect, con lo SHA-512 revisionato nel repository, prima di creare l'overlay. Digest diverso interrompe la preparazione. Per aggiornare l'immagine si sceglie una nuova cartella datata e si copia nello script lo SHA-512 del file dal suo `SHA512SUMS`, con una PR revisionata (decisione D-114).
+
+APT verifica firme degli indici e hash dei pacchetti sia sul runner sia nel guest. Le Actions sono fissate a commit completi. Il runner calcola il manifesto SHA-256 degli script e il guest lo verifica dopo la copia. Cloud-init configura l'utente temporaneo `vmtest` con la chiave pubblica generata nel job. SSH usa una porta loopback e conserva la chiave host tra le fasi. La chiave privata, il seed e il disco restano sul runner effimero.
+
+L'entry point è `bash tests/vm/run-scenario.sh r058/b`. Il workflow prepara due directory temporanee vuote, `VM_WORK` per i file della VM e `VM_RESULTS` per l'artefatto, e invoca prima `bash tests/vm/fetch-image.sh`. Il guest riceve 2 vCPU e 2 GiB.
+
+**Primo giro CI.** Stima per caso di 5–12 minuti con KVM e 12–25 con TCG, da verificare sul runner assegnato. Il job accede a KVM quando il device è disponibile. Ogni attesa SSH usa un termine monotono di 150 secondi con KVM o 330 con TCG, condiviso dai tentativi di connessione. Il budget è di 6 minuti per la preparazione, 20 per lo scenario e 29 per l'intero job. I casi possono procedere contemporaneamente. La matrice mantiene anche il caso pulito su TCG.
+
+## Ricevute e controlli PET del banco
+
+`pre.json` e `post.json` riportano caso, fase, boot ID, versioni di kernel, systemd, daemon Docker, nft e Python, osservazioni e controlli booleani. `ssh-boots.json` contiene le letture indipendenti dell'host. `vm.json` registra commit, run, istante UTC, immagine, QEMU, acceleratore e durata della VM. `result.json` e la tabella del job riportano gli esiti. Un errore di preparazione o timeout conserva le prove già disponibili. Una fase mancante fa fallire il caso.
+
+| ID | Linea | Verifica |
+|---|---|---|
+| A3-VM-ENV | A3 | Debian trixie con systemd PID 1 |
+| A3-VM-NFT | A3 | Tabella kernel presente nel pre e assente nel post |
+| A3-VM-UNITS | A3 | Dipendenze caricate dal manager systemd |
+| A3-VM-STATE | A3 | Stato durevole e boot ID dello scrittore |
+| A3-VM-GUARD | A3 | Stato e risultato del guard |
+| A3-VM-DOCKER | A3 | Stato daemon e timestamp di avvio di ExecMain |
+| A3-VM-JOB | A3 | Risultato del job Docker nel journal di PID 1 |
+| A4-VM-BOOT | A4, banco CI | Due UUID kernel canonici distinti per caso |
+| A4-VM-SSH | A4, banco CI | Corrispondenza fra ricevute e letture SSH |
+
+Per D-082 registrare nella matrice ID, caso, fase, data UTC, commit, link al run e artefatto. I risultati portabili riguardano parsing, esito e scadenze. I controlli A3/A4 del banco richiedono le ricevute CI. La prova operativa A4 segue il runbook del reboot presidiato.
+
+## Scenari del kernel g3
+
+I sette casi eseguono il dispatcher sigillato. Il servizio guard e `ExecStartPre` di Docker chiamano lo stesso dispatcher e devono riuscire entrambi. Sei casi partono con g3 già selezionata e conservano la selezione fra i boot. Il caso del CAS parte con g2 e cambia la selezione durante la ripresa nel secondo boot.
+
+Nei sei casi con g3 già selezionata, la fixture pubblica `initialSeal` sul primo boot e fornisce testa e successione per digest, epoche di test e risoluzioni DNS. Il servizio R3 pubblica lo stato persistente. Il tick g3 apre il lease e il coordinatore R3 lo chiude. L’immagine locale dei container nasce da BusyBox statico installato via APT. Docker crea due CID con restart policy `no` e rete `none`. Il runtime OCI dei due CID invoca il gate prima di `runc create`. Il guard osserva i loro cgroup reali. Un terzo container con il runtime ordinario verifica la readiness via HTTP sulla propria loopback.
+
+| Caso | Prima del reboot | Dopo il reboot, prima degli effetti di ripresa | Asserzione specifica |
+|---|---|---|---|
+| `g3/governed-stop` | `operate` invia i due stop. Il supervisore pubblica `QUIESCING/false/false` prima del batch nft e `QUIESCED/false/false` dopo la rilettura dei set vuoti. | Reboot pulito. Archivio del journal quiescente, coppia ricostruita vuota e supervisore `WAITING`. | Ricevuta di `operate`, transizione e coppia nft lette dal vivo, stessi CID. Riconciliazione, start e tick sulla stessa testa. |
+| `g3/active-reboot` | Supervisore R3 `ACTIVE`, entrambi i CID in esecuzione e journal `LEASE_READY`. | Reboot pulito. SIGTERM al supervisore prima dello stop di Docker. Il runner archivia il journal finale della quiescenza e il supervisore riparte in `WAITING`. | Docker e container ordinario disponibili. Riconciliazione, start e tick sulla stessa testa. |
+| `g3/lease-ready-reset` | Entrambi i CID in esecuzione, membri a scadenza nelle due famiglie e `LEASE_READY/true/false`. | Reset QMP. L’archivio è il journal attivo originale. Nessuno shutdown ha chiuso il lease. Docker parte con `BLOCKED/false/false` e set vuoti. | I due start diretti sono negati. Riconciliazione, start e tick sulla stessa testa. |
+| `g3/double-invocation` | Generazione g3 quiescente. | Reboot pulito. systemd esegue il guard unit e il precomando Docker. Entrambi attestano l’esito chiuso. | Una rilettura tramite lo stesso dispatcher preserva journal, claim, ricevuta e handle. Poi riconciliazione, start e tick. |
+| `g3/nft-before-pointer-cas` | g2 quiescente, N+1 firmata e autenticata, coppia candidata g3 vuota e ricevuta durevole. Il writer si interrompe all’ingresso del CAS. | Reset QMP. Il dispatcher ricostruisce solo g2, con journal `BLOCKED/false/false`. Docker parte e la coorte resta ferma. | Lo stesso plan e la stessa testa completano il CAS. Riconciliazione, binding R3 della fixture e finalize ritirano la coppia g2. |
+| `g3/revoked-head` | Testa di test OPERATE e selezione g3 quiescente. | Reboot pulito e riconciliazione. Con journal `QUIESCED` si qualifica il contesto di invio, poi si pubblica la testa STOP successiva. | Il gate di `operate` rilegge STOP e restituisce `OPERATION_NOT_OPERATE` con zero POST. CID fermi, journal, tabelle e ricevute coincidono con l’osservazione prima della revoca. |
+| `g3/same-boot-replacement` | Generazione g3 quiescente. | Reboot pulito, ricostruzione e riconciliazione. Si apre il lease e un tick popola la coppia. | Nello stesso secondo boot si ricrea la coppia con la stessa politica e handle nuovi. Il tick rifiuta con `G3_SEAL_DRIFT` prima del batch di rinnovo, conserva sigillo e ammissione e registra `BLOCKED`. |
+
+Per ogni caso il runner salva `ssh-state.json` con tre letture su connessioni SSH distinte. `pre` precede il reboot, `boot` precede ogni azione post e `post` segue l’azione post. Il lettore interroga kernel, systemd, Docker e file durevoli senza leggere i JSON delle fasi. `A3-VM-SSH-STATE` confronta tutte e tre le letture con le ricevute e le vincola ai due UUID osservati via SSH. Memorizza indirizzi ammessi e handle nft. Il tick applica anche i limiti di scadenza ai valori correnti.
+
+| ID g3 | Verifica |
+|---|---|
+| A3-VM-G3-BASELINE | Prima selezione quiescente, set vuoti e due invocazioni systemd |
+| A3-VM-G3-PRECONDITION | Stato pre richiesto dal caso |
+| A3-VM-G3-RESIDUE | Archivio esatto, claim di ricostruzione, coppia vuota, journal chiuso e selezione coerente |
+| A3-VM-G3-DOCKER | Guard e precomando riusciti, daemon e container ordinario disponibili |
+| A3-VM-G3-CLOSED | Stessi CID fermi, start diretto e gate governato negati mentre il journal è BLOCKED |
+| A3-VM-G3-CASE | Esito specifico del caso, compresa la riconciliazione quando ammessa |
+| A3-VM-SSH-STATE | Tre osservazioni indipendenti e confronto con le ricevute |
+
+### Caduta fra nft e CAS del puntatore
+
+`bash tests/vm/run-scenario.sh g3/nft-before-pointer-cas` usa le fasi in `migration-63l.sh` e il manifesto delle sorgenti del banco. Il runner usa lo stesso disco nei due boot e verifica che gli UUID kernel letti via SSH siano distinti.
+
+1. Il writer 63l pianifica e prepara g3 da una g2 quiescente. Il banco verifica il rifiuto del CAS mentre N è corrente. Poi pubblica N+1 con una chiave Ed25519 effimera, rilegge la catena con l’autenticatore di produzione e verifica `supersedes = hash(N)`. Dopo il readback nft, la verifica della ricevuta durevole e la rilettura di N+1 sotto lock, l’adattatore interrompe `cas_pointer` prima della scrittura. Start e rinnovo sono inibiti. Il runner salva la ricevuta pre sull’host e invia il reset QMP. Le sincronizzazioni del writer garantiscono la persistenza dei file della migrazione. I file iniziali della fixture sono sincronizzati prima del plan.
+2. Nel secondo boot il lettore SSH osserva il puntatore g2 invariato e la sola coppia g2 ricostruita vuota. Il banco verifica journal `BLOCKED/false/false`, due invocazioni riuscite del guard, readiness Docker e rifiuto di testa g3 con kernel g2. Il writer rilegge N+1, riqualifica le tabelle nel nuovo boot e pubblica il puntatore candidato con lo stesso digest previsto prima del reset. La catena, incluse entrambe le firme, è identica. Una seconda chiamata a switch conferma l’idempotenza.
+3. Con g3 selezionata, il banco verifica il diniego di testa g2 con kernel g3 e l’archiviazione esatta del journal g3 del primo boot. Applica la riconciliazione, verifica il binding di upgrade con il controllo R3 e lo pubblica nella fixture. Il finalize del 63l rimuove la coppia g2 e rilascia l’inibizione. Il supervisore della fixture resta in attesa con gli stessi CID fermi.
+
+Il caso usa nft, systemd, Docker, il dispatcher, i runner g2 e g3, i lock e il writer 63l reali. La chiave, l’anchor e i binding R3 appartengono alla VM. La pubblicazione del runtime della fixture esercita il controllo offerto dall’upgrade e la verifica richiesta da finalize. La composizione, l’emittente CLI e la sostituzione di unit e wrapper R3 restano coperti dalle prove 63l. Dopo N+1 il ritorno segue D-080 con N+2.
+
+## Test locali senza guest
+
+```sh
+python3 -I -B -m unittest discover -s tests -p 'test_g3_vm_harness.py'
+```
+
+La suite controlla il protocollo, il manifesto delle sorgenti, la matrice e il confronto con le letture SSH. I risultati con Docker, systemd e nft reali si registrano dopo il giro ospitato.
