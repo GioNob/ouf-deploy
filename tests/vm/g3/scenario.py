@@ -20,6 +20,7 @@ from observe import (BOOT_OK, FAMILIES, G3_STATUS, GUARD, R3, ROLES, ROOT, STATU
 sys.path.insert(0, str(ROOT / "source"))
 from tools.semantic_lease_kernel_migration import boot_dispatcher as api
 from tools.semantic_lease_kernel_migration import g3_contract as g, g3_journal as j, g3_reconcile
+from tools.semantic_provider_c import probe as c_probe
 from tools.semantic_provider_operation import authorization, lease_supervisor_g3
 from tools.semantic_provider_r3 import lease_transition_overlay, lease_transition_runtime, operate
 from tools.semantic_provider_r3 import lease_kernel_g3 as runtime
@@ -459,6 +460,12 @@ def stop_matches(marker, pre, result_sha):
             and all(marker["afterNft"][f]["handles"] == pre["nft"][f]["handles"] for f in FAMILIES))
 
 
+def c_probe_inputs(coordinator):
+    return {"coordinator": coordinator["ownerConfiguration"],
+            "coordinationJournal": {"path": coordinator["journalPath"],
+                                    "sha256": api.sha(api.private(coordinator["journalPath"]))}}
+
+
 def pre(case):
     command("systemctl", "mask", "--now", "nftables.service")
     stage(create_cohort())
@@ -471,6 +478,9 @@ def pre(case):
         details["start"] = start(coordinator, owner)
         details["activeObservation"] = snapshot()
     if case == "governed-stop":
+        inputs = c_probe_inputs(coordinator)
+        details["cProbeInputs"] = inputs
+        details["cProbe"] = c_probe.g3_journal(coordinator, inputs, head())
         details["operateStop"] = governed_stop()
         stop_receipt = ROOT / "stop.json"
         details["stop"] = load(stop_receipt) if stop_receipt.is_file() else {}
@@ -484,6 +494,8 @@ def pre(case):
     if case == "governed-stop":
         active = details["activeObservation"]
         case_ok = (case_ok and running(active) and populated(active)
+                   and details["cProbe"]["bootId"] == active["bootId"]
+                   and details["cProbe"]["journalSha256"] == active["digests"]["journal"]
                    and details["operateStop"]["status"] == operate.SUCCESS["stop"]
                    and details["operateStop"]["dockerStopRequests"] == len(ROLES)
                    and stop_matches(details["stop"], active, after["digests"]["journal"])
@@ -680,6 +692,15 @@ def post(case, receipt):
                    and after["journal"]["head"] == boot["journal"]["head"] == previous["journal"]["head"]
                    and after["authority"] == previous["authority"])
         details.update(reconciled=reconciled, quiescent=quiescent, renewed=after)
+        if case == "governed-stop":
+            before_c = pre_receipt["details"]
+            stale = denied(lambda: c_probe.g3_journal(coordinator, before_c["cProbeInputs"], head()))
+            current = c_probe.g3_journal(coordinator, c_probe_inputs(coordinator), head())
+            details.update(cProbeStale=stale, cProbe=current)
+            case_ok = (case_ok and stale == "C_R3_JOURNAL_HASH_DRIFT"
+                       and current["bootId"] == boot["bootId"] != before_c["cProbe"]["bootId"]
+                       and current["selectionSha256"] == before_c["cProbe"]["selectionSha256"]
+                       and current["journalSha256"] == after["digests"]["journal"])
         if case == "same-boot-replacement":
             denied_replacement, details["replacement"] = replacement(coordinator)
             case_ok = case_ok and denied_replacement

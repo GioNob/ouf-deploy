@@ -1,5 +1,9 @@
 # Stato corrente OUF
 
+## Sprint 03/63r · sonda C per A4 su g3
+
+La sonda prende un indice esplicito dalla testa corrente e verifica l'acceptance firmata, il runtime installato e il journal attivo della generazione selezionata. Dopo il reboot serve un indice con il digest del nuovo journal e un nuovo plan. Il caso VM `g3/governed-stop` contiene la verifica dei due boot. Restano aperte la ricevuta VM per questa revisione e la qualifica A4 sul VPS. [Blocchi A4 g3](OUF_PLATFORM_REBOOT.md#a4-g3--sonda-c)
+
 ## Sprint 03/63n · scenari g3 nel banco VM
 
 Lo stop governato e il reboot da ACTIVE verificano la chiusura prodotta dal supervisore R3 e l’archiviazione del runner g3. Il caso di revoca passa dal gate di invio all’Engine con journal riconciliato e attende `OPERATION_NOT_OPERATE` con zero POST. Nel taglio fra nft e CAS, la persistenza dei file della migrazione dipende dalle sincronizzazioni del writer 63l. L’harness locale passa. La qualifica VM di questa revisione è pendente. [Guida del banco](OUF_G3_VM_QUALIFICATION.md#scenari-del-kernel-g3) · [Report 63n-d](../report-63n-d.md)

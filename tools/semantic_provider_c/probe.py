@@ -80,6 +80,35 @@ def accepted_inputs(args, head, reader):
     return index, I.C.ACCEPT.decode_manifest(accepted_raw)
 
 
+def g3_journal(coordinator, files, head):
+    """Prove the explicit journal against the installed owner and selected boot."""
+    from tools.semantic_lease_kernel_migration import boot_dispatcher as boot, g3_journal as J
+    from tools.semantic_provider_r3 import lease_kernel_g3
+
+    bound = files["coordinationJournal"]
+    require(type(bound) is dict and set(bound) == {"path", "sha256"}
+            and I.V.hashed(bound["sha256"]), "C_R3_INPUTS_UNPROVEN")
+    require(files["coordinator"] == coordinator["ownerConfiguration"]
+            and bound["path"] == coordinator["journalPath"], "C_R3_JOURNAL_BINDING_DRIFT")
+    for attempt in range(SETTLE_ATTEMPTS):
+        try:
+            with boot.lock(coordinator["commonLockPath"]):
+                path = coordinator["bootPointer"]
+                J.require_open(path, boot)
+                pointer, receipt = boot.sealed_receipt(path)
+                state = lease_kernel_g3.Runtime(receipt, coordinator, boot)
+                state.authenticate(head)
+                require(state.journal["state"] == "LEASE_READY"
+                        and J.optional(boot, state.denial_path) is None, "G3_JOURNAL_DENIED")
+                require(sha(state.raw) == bound["sha256"], "C_R3_JOURNAL_HASH_DRIFT")
+                return {"generation": 3, "bootId": state.boot_id, "selectionSha256": boot.sha(boot.canonical(pointer)),
+                        "journalSha256": bound["sha256"]}
+        except BlockingIOError:
+            if attempt + 1 < SETTLE_ATTEMPTS:
+                time.sleep(SETTLE_PAUSE_SECONDS)
+    raise I.A.OperationDenied("C_R3_COORDINATOR_LOCK_BUSY")
+
+
 def installed(args, observation, reader):
     """Same installed runtime loader as operate; link A2 peer to accepted R3 bytes."""
     S = I.native_switch()
@@ -97,19 +126,25 @@ def installed(args, observation, reader):
     require(sha(raw) == observation["configurationSha256"], "C_R3_BINDING_DRIFT")
     auth, epochs = runtime.operation_modules(cfg)
     heads = [runtime.authorization_head(cfg, raw, cid, auth) for cid in sorted(cfg["candidates"])]
-    require(heads[0] == heads[1] and {k: heads[0][k] for k in ("sha256", "sequence", "decision")}
-            == observation["authorization"], "C_R3_BINDING_DRIFT")
-    index, accepted = accepted_inputs(args, heads[0], reader)
+    head = heads[0]
+    authorization = {k: head[k] for k in ("sha256", "sequence", "decision")}
+    if "compositionCeiling" in head["authorization"]:
+        authorization["compositionCeiling"] = head["authorization"]["compositionCeiling"]
+    require(head == heads[1] and authorization == observation["authorization"], "C_R3_BINDING_DRIFT")
+    g3 = head["authorization"]["lease"].get("generation") == 3
+    require(not g3 or args.inputs is not None, "C_R3_G3_EXPLICIT_INPUTS_REQUIRED")
+    index, accepted = accepted_inputs(args, head, reader)
     # Installed, hash-bound preparer supplies the IP executable, not host PATH.
     cid = observation["candidates"]["southbound"]["cid"]
     broker = I.C.document(runtime.bound_bytes(cfg["admissionConfigurations"][cid]))
     template = I.C.document(runtime.bound_bytes(broker["preparerTemplate"]))
     ip_binding = (template["commands"]["ip"], template["commandHashes"]["ip"])
     transport = I.C.document(runtime.bound_bytes(broker["transportBinding"]))
-    if heads[0]['sequence'] >= 25:
-        require(sha(I.C.canonical(transport)) == heads[0]['authorization']['roles']['southbound']['transportSha256'],
+    if I.C.composition_version(head["sequence"], head["authorization"]) >= 25:
+        require(sha(I.C.canonical(transport)) == head['authorization']['roles']['southbound']['transportSha256'],
                 'C_R3_BINDING_DRIFT')
         sup = I.C.document(runtime.bound_bytes(cfg['leaseQuiesce']['configuration']))
+        kernel = g3_journal(sup["coordinator"], index["files"], head) if g3 else None
         spec = sup['semanticIngress']
         flows = [f for f in transport['transport'] if f['peerIngress']['kind'] == 'SEMANTIC_PROFILE']
         require(len(flows) == 1 and flows[0]['peerIngress']['declaration'] == spec['profile']
@@ -117,11 +152,16 @@ def installed(args, observation, reader):
         epoch = observation['candidates']['southbound']['epoch']['epoch']
         folder = Path(cfg['registryRoot']) / cid / 'epochs' / str(epoch)
         journal = epochs.current(cfg['registryRoot'], cid)
-        require(journal['authorizationSha256'] == heads[0]['sha256'] and journal['state'] == 'STARTED'
+        require(journal['authorizationSha256'] == head['sha256'] and journal['state'] == 'STARTED'
                 and journal['epoch'] == epoch, 'C_R3_PEER_UNPROVEN')
+        if kernel:
+            require(journal["bootId"] == kernel["bootId"], "C_R3_JOURNAL_BINDING_DRIFT")
         driver = I.C.document(reader.read(str(folder / 'driver.json'), journal['driverHash']))
-        return {'spec': spec, 'nft': sup['coordinator']['nftBinding'], 'epochHash': observation['supervisor']['semanticEpoch'],
-                'footprint': driver['profile']['expectedFootprint']}, ip_binding, transport
+        peer = {'spec': spec, 'nft': sup['coordinator']['nftBinding'], 'epochHash': observation['supervisor']['semanticEpoch'],
+                'footprint': driver['profile']['expectedFootprint']}
+        if kernel:
+            peer["leaseKernel"] = kernel
+        return peer, ip_binding, transport
     documents = {}
     for name, field in (("semanticPeer", "semanticPeer"), ("a2Manifest", "manifest")):
         bound = index["files"][name]
@@ -347,6 +387,10 @@ def observation(args, *, output_exists=False, deadline=None):
         again, row = current_semantic(stable)
         require(again == peer, 'C_SEMANTIC_IDENTITY_DRIFT')
         state['semantic']['epochSha256'] = stable['epochHash']
+        if "leaseKernel" in stable:
+            kernel = stable["leaseKernel"]
+            require(peer["bootId"] == kernel["bootId"], "C_R3_JOURNAL_BINDING_DRIFT")
+            state["leaseKernel"] = kernel
     else:
         row = semantic(args, peer, ip_binding)
     require(configuration(row) == env, "C_SEMANTIC_CONFIGURATION_DRIFT")

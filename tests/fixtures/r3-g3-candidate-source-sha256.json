@@ -2,6 +2,7 @@
   "scripts/issue-semantic-provider-operation-authorization.py": "2652ea7f1599b3f1732a604bf96544d3ab36efd1815727a7edd276bee00696da",
   "tools/semantic_lease_kernel_migration/cli.py": "011e3e7c49d1b9abf2f3703cc009b738ae2e9bad7124644ddf1dcdb75761b62c",
   "tools/semantic_lease_kernel_migration/migration.py": "d0f350d5fac17dfc06cf29b7b20f3ec33b2883c6a9bb1fae337bbc992f13552c",
+  "tools/semantic_provider_c/probe.py": "22cddfa4f7cd99ed046f72452fba25c684036d552a6c08ef2c9552a30d54ce96",
   "tools/semantic_provider_operation/authorization.py": "e3926ee8b67eff94ba4797ab47cc3e575ec56a49041bf3fccd612e371ce6092f",
   "tools/semantic_provider_operation/supersede_gate.py": "0da55cc177185871f32556d3d40b9794f7e29492d94c19a2818ac7e6aff69a10",
   "tools/semantic_provider_r3/compose.py": "4afbaabfe256b728ed70a5ee137b329df58723f6c06e8baf58983ad116ded2ef",

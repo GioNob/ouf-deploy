@@ -33,7 +33,18 @@ il puntatore (solo percorso, privo di segreti) insieme alla consegna e alle
 evidenze. Al ripristino verifica percorso, proprietà root e impronte della
 consegna con il piano conservato. Un apply consumato resta storico.
 
-Il peer `semanticPeer` è riconciliato con `preparationA` del manifest di
+Per g3 usare l'entry point Python della consegna completa A4 e `--inputs`
+esplicito. Partire dall'indice della testa corrente e aggiungere
+`files.coordinationJournal` con percorso e SHA-256 dei byte correnti
+`LEASE_READY`. La sonda confronta `files.coordinator` e il percorso del
+journal con i binding del supervisore installato. Sotto il lock comune
+verifica l'assenza di una migrazione aperta, la selezione g3, l'owner e il
+journal con la testa autenticata e l'ID del boot corrente. Plan, apply e
+readback rileggono testa e runtime. Dopo un reboot riaprire il lease e
+preparare un nuovo indice e un nuovo plan. Il plan lega selezione, boot e
+digest del journal. [Blocchi A4 g3](OUF_PLATFORM_REBOOT.md#a4-g3--sonda-c)
+
+Nelle composizioni anteriori a v25 il peer `semanticPeer` è riconciliato con `preparationA` del manifest di
 accettazione, il cui hash deve coincidere con l'autorizzazione R3 corrente.
 Il manifest A2 deve contenere lo stesso peer. Il runtime installato, i suoi
 loader e il preparer da cui proviene il binding del comando `ip` sono verificati
@@ -41,6 +52,8 @@ come in `operate.observe`. Si riusa `verify_peer` del preparatore del profilo P:
 PID, startTicks, device/inode del netns, boot ID, endpoint Docker e collegamento
 veth reciproco al bridge devono coincidere. CID, immagine e StartedAt vengono
 ricontrollati. Drift: `HELD`, `C_SEMANTIC_IDENTITY_DRIFT`.
+Da v25 la sonda usa la dichiarazione Semantic e il transport del runtime
+installato, il driver dell'epoca viva e il binding del supervisore.
 
 Le sole variabili copiate da inspect sono le sette `OUF_SCHEMA_GOV_`:
 `GATEWAY_BASE_URL`, `SEARCH_PATH`, `FETCH_PATH`, `TOKEN_ENDPOINT`, `CLIENT_ID`,

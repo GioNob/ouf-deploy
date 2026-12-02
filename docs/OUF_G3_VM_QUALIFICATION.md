@@ -48,7 +48,7 @@ Nei sei casi con g3 già selezionata, la fixture pubblica `initialSeal` sul prim
 
 | Caso | Prima del reboot | Dopo il reboot, prima degli effetti di ripresa | Asserzione specifica |
 |---|---|---|---|
-| `g3/governed-stop` | `operate` invia i due stop. Il supervisore pubblica `QUIESCING/false/false` prima del batch nft e `QUIESCED/false/false` dopo la rilettura dei set vuoti. | Reboot pulito. Archivio del journal quiescente, coppia ricostruita vuota e supervisore `WAITING`. | Ricevuta di `operate`, transizione e coppia nft lette dal vivo, stessi CID. Riconciliazione, start e tick sulla stessa testa. |
+| `g3/governed-stop` | Il lettore C qualifica il journal attivo. `operate` invia i due stop. Il supervisore pubblica `QUIESCING/false/false` prima del batch nft e `QUIESCED/false/false` dopo la rilettura dei set vuoti. | Reboot pulito. Archivio del journal quiescente, coppia ricostruita vuota e supervisore `WAITING`. | Riconciliazione, start e tick sulla stessa testa e sugli stessi CID. Il lettore C rifiuta il digest pre-reboot e accetta il journal del nuovo boot. |
 | `g3/active-reboot` | Supervisore R3 `ACTIVE`, entrambi i CID in esecuzione e journal `LEASE_READY`. | Reboot pulito. SIGTERM al supervisore prima dello stop di Docker. Il runner archivia il journal finale della quiescenza e il supervisore riparte in `WAITING`. | Docker e container ordinario disponibili. Riconciliazione, start e tick sulla stessa testa. |
 | `g3/lease-ready-reset` | Entrambi i CID in esecuzione, membri a scadenza nelle due famiglie e `LEASE_READY/true/false`. | Reset QMP. L’archivio è il journal attivo originale. Nessuno shutdown ha chiuso il lease. Docker parte con `BLOCKED/false/false` e set vuoti. | I due start diretti sono negati. Riconciliazione, start e tick sulla stessa testa. |
 | `g3/double-invocation` | Generazione g3 quiescente. | Reboot pulito. systemd esegue il guard unit e il precomando Docker. Entrambi attestano l’esito chiuso. | Una rilettura tramite lo stesso dispatcher preserva journal, claim, ricevuta e handle. Poi riconciliazione, start e tick. |
@@ -67,6 +67,11 @@ Per ogni caso il runner salva `ssh-state.json` con tre letture su connessioni SS
 | A3-VM-G3-CLOSED | Stessi CID fermi, start diretto e gate governato negati mentre il journal è BLOCKED |
 | A3-VM-G3-CASE | Esito specifico del caso, compresa la riconciliazione quando ammessa |
 | A3-VM-SSH-STATE | Tre osservazioni indipendenti e confronto con le ricevute |
+
+Il caso `governed-stop` esercita il lettore C del journal con custodia, lock e
+selezione reali della VM. Le prove unitarie C verificano la nuova acceptance
+e il journal assente o manomesso. TLS/JWT e l'accettazione applicativa restano
+nella finestra A4. [Blocchi A4 g3](OUF_PLATFORM_REBOOT.md#a4-g3--sonda-c)
 
 ### Caduta fra nft e CAS del puntatore
 

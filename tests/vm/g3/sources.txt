@@ -9,6 +9,7 @@ tools/semantic_lease_kernel_migration/migration.py
 tools/semantic_lease_kernel_migration/native.py
 tools/semantic_lease_kernel_migration/native_g3.py
 tools/semantic_lease_kernel_migration/transition_g3.py
+tools/semantic_provider_c/probe.py
 tools/semantic_provider_r3/compose.py
 tools/semantic_provider_r3/install_common.py
 tools/semantic_provider_r3/lease_kernel_g3.py
