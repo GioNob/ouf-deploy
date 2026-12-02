@@ -369,7 +369,8 @@ class ReleaseTest(unittest.TestCase):
 
     def test_governed_onboarding_return_after_ready_preserves_flyway(self):
         import mandate
-        from module_release import flyway
+        import module_operation
+        from module_release import flyway, return_operation
 
         rt = self.rt
         executor = json.loads((ROOT / "docs/privileged-executor.example.json").read_bytes())
@@ -440,8 +441,35 @@ class ReleaseTest(unittest.TestCase):
         self.assertFalse((journal / "return-intent.json").exists())
 
         req.update(run="4")
+        with patch.object(module_operation.ModuleRelease, "seal", side_effect=KeyboardInterrupt), \
+                self.assertRaises(KeyboardInterrupt):
+            call(1)
+        return_receipt = journal / "return-receipt.json"
+        published = return_receipt.read_bytes()
+        ready_receipt = journal / "receipt.json"
+        ready = ready_receipt.read_bytes()
+        ready_receipt.unlink()
+        lock_owner = self.root / "onboarding.lock" / "owner.json"
+        events = list(rt.events)
+        seal = Mock()
+        self.assertEqual(return_operation.run(self.p, stamp, rt, recover=True, seal=seal),
+                         {"status": "HELD", "planSha256": stamp, "reason": "RETURN_READY_REQUIRED"})
+        seal.assert_not_called()
+        req.update(run="5")
+        with patch.object(module_operation.ModuleRelease, "seal") as seal:
+            with self.assertRaisesRegex(mandate.Held, "RETURN_READY_REQUIRED"):
+                call(1)
+            seal.assert_not_called()
+        self.assertEqual(json.loads(lock_owner.read_bytes()), {"planSha256": stamp})
+        self.assertEqual(return_receipt.read_bytes(), published)
+        self.assertFalse((self.root / "5" / "rollback.result").exists())
+        self.assertEqual(rt.events, events)
+
+        ready_receipt.write_bytes(ready)
+        req.update(run="6")
         returned = call(1)
-        receipt = json.loads((journal / "return-receipt.json").read_bytes())
+        self.assertEqual(return_receipt.read_bytes(), published)
+        receipt = json.loads(published)
         self.assertEqual(returned, {"status": "ROLLED_BACK", "digest": stamp, "receipt": receipt})
         self.assertEqual(receipt, dict(status="ROLLED_BACK", planSha256=stamp, restoredCid=OLD,
                                        predecessorReadiness="UP", predecessorReadyHttp=200))
@@ -450,6 +478,12 @@ class ReleaseTest(unittest.TestCase):
         self.assertFalse(rt.inspect(NEW)["State"]["Running"])
         self.assertEqual(rt.events.count("create"), 1)
         self.assertEqual(history, rows)
+
+        req.update(run="7")
+        ready_receipt.write_bytes(b"null")
+        with self.assertRaisesRegex(mandate.Held, "RETURN_READY_REQUIRED"):
+            call(1)
+        self.assertFalse((self.root / "7" / "rollback.result").exists())
 
     def test_successive_releases_require_last_signed_completed_candidate(self):
         import mandate

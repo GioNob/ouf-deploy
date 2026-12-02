@@ -127,6 +127,14 @@ def run(profile, stamp, runtime=None, *, recover=False, seal=None):
         return json.loads((root / name).read_bytes())
 
     result = {"planSha256": stamp, "status": "HELD"}
+    if profile["module"] == "onboarding":
+        try:
+            forward = journal_read(root, "receipt.json")
+        except (OSError, ValueError):
+            forward = None
+        if not isinstance(forward, dict) or forward.get("status") != "READY":
+            return dict(result, reason="RETURN_READY_REQUIRED")
+
     resuming = interrupted = False
     try:
         lock.mkdir(mode=0o700)
@@ -138,9 +146,8 @@ def run(profile, stamp, runtime=None, *, recover=False, seal=None):
             unlock_module(lock)
             return receipt
         resuming = (root / "return-intent.json").is_file()
-        interrupted = "flyway" in profile["migration"] and not (root / "receipt.json").exists()
-        if interrupted and profile["module"] == "onboarding":
-            return dict(result, reason="RETURN_READY_REQUIRED")
+        interrupted = (profile["module"] != "onboarding" and "flyway" in profile["migration"]
+                       and not (root / "receipt.json").exists())
         if not (owned and (resuming or interrupted) and not (root / "return-receipt.json").exists()):
             return dict(result, reason="OPERATION_IN_PROGRESS_OR_INTERRUPTED")
     unlock = not (resuming or interrupted)

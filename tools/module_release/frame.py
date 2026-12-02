@@ -310,8 +310,11 @@ def verify_terminal(root, name, receipt, module, container, read, *, reviews=Non
     require(kind, "RELEASE_TRANSACTION_OPEN")
     forward = root / "receipt.json"
     ready = receipt if kind == "ready" else None
-    if kind == "return" and forward.exists():
-        ready = read(forward)
+    if kind == "return":
+        if forward.exists():
+            ready = read(forward)
+        require(module != "onboarding" or (isinstance(ready, dict) and ready.get("status") == "READY"),
+                "RETURN_READY_REQUIRED")
     if ready is not None:
         require(terminal_kind("receipt", ready) == "ready" and ready.get("planSha256") == source
                 and ready.get("operation") == "module-release" and ready.get("predecessorCid") == old

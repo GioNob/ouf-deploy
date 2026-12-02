@@ -860,3 +860,7 @@ Ripristinate le quattro voci del registro e l'unione degli scenari. La consegna 
 ## 2 dicembre 2026 · lotto g3 · scrivibilità del guard con ProtectSystem=strict
 
 Il job VM `143360350923` si ferma all'asserzione sulla deriva del comando Docker. La regressione locale riproduce `SAFE_ABSOLUTE_PATH_REQUIRED` nel controllo precedente, quando il validatore dei percorsi di boot riceve `/` come prefisso protetto. Il composer confronta ora i prefissi di mount e il test copre la deroga su un discendente, il rifiuto di `ReadWritePaths=/` e il diniego `LOADED_BOOT_COMMAND_DRIFT` per `ExecStartPre=/usr/bin/true`. La nuova esecuzione nel guest è pendente. [Test](../tests/test_semantic_lease_kernel_g3_site_composer.py)
+
+## 2 dicembre 2026 · sprint-03/63i-r2 · ritorno Onboarding
+
+La regressione riproduce `ROLLED_BACK` su `11736c2a` con il journal interrotto e la ricevuta `READY` assente. Il controllo anticipato rifiuta la ripresa prima della firma, conserva il lock e permette di completare il ritorno quando la fixture ripristina `READY`. La verifica della ricevuta terminale richiede a sua volta `READY` anche durante la rilettura. [Test](../tests/test_module_release.py)
