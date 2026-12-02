@@ -584,52 +584,163 @@ class G3ScenarioTests(unittest.TestCase):
                     with self.assertRaisesRegex(vm.install_common.A.OperationDenied, "R3_SUPERVISOR_READBACK_TIMEOUT"):
                         vm.install_common.service_readback(None, "active", json.loads(raw), 24, retained_history=True)
 
-    def test_return_start_fixture_publishes_before_validated_readback(self):
+    def test_apply_start_fixture_times_out_without_runtime_readback(self):
         import window_start as vm
-        from test_semantic_provider_r3_operate import O, arguments, observation, successful
+        from copy import deepcopy
+        from test_semantic_provider_r3_operate import O, arguments, observation
+        from tools.semantic_g3_window import cli, driver as D
+        from tools.semantic_g3_window.controllers import options, plan_body
+        from tools.semantic_provider_r3 import lease_kernel_g3
 
-        args = arguments(timeout_seconds=vm.START_TIMEOUT_SECONDS, plan_sha256="b" * 64)
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        window_path = root / "window.json"
+        window_path.write_bytes(D.B.canonical({"opensAt": 99, "closesAt": 1300}))
+        seal = D.B.sha(window_path.read_bytes())
+        custody = root / ("g3-" + seal)
+        folder = custody / "attempt-start"
+        folder.mkdir(parents=True)
+        work = folder / "work"
         before = observation()
+        before["authorization"]["sequence"] = before["supervisor"]["authorizationSequence"] = 26
+        before["leaseKernel"] = {"generation": 2}
         for row in before["candidates"].values():
             row["epoch"] = {"epoch": 1, "state": "DELETED", "live": False}
-        before["authorization"]["sequence"] = 26
-        before["leaseKernel"] = {"generation": 2}
-        after = successful("start", before)
-        after["authorization"] = before["authorization"]
-        after["supervisor"].update(authorizationSequence=26, semanticEpoch="a" * 64)
+            row["docker"]["Status"] = "exited"
+        # The Engine accepted both POSTs. runc leaves terminal epochs and no lease.
+        after = deepcopy(before)
+        for pid, row in enumerate(after["candidates"].values(), 100):
+            row["docker"].update(Status="running", Running=True, Pid=pid)
+        restore = root / "volatile.json"
+        restore.write_bytes(D.B.canonical({"roles": {
+            role: {"containerId": row["cid"]} for role, row in before["candidates"].items()}}))
+        args = arguments(output=str(work), volatile_rootfs_result=str(restore),
+                         volatile_rootfs_result_sha256=D.B.sha(restore.read_bytes()))
+        bindings = options(**{key: value for key, value in vars(args).items()
+                              if value is not None and key != "timeout_seconds"})
+        elapsed = 0
 
-        ready = {"dockerStartRequests": 2, "requestErrors": []}
-        report = ready.copy()
-        publish = Mock()
+        def monotonic():
+            nonlocal elapsed
+            elapsed += .01
+            self.assertLess(elapsed, vm.DRIVER_BUDGET_SECONDS)
+            return elapsed
 
-        def readback(*_, **__):
-            self.assertEqual(O.arguments(sys.argv[1:]).timeout_seconds, vm.START_TIMEOUT_SECONDS)
-            O.poll(args, before, report)
+        def sleep(seconds):
+            nonlocal elapsed
+            elapsed += seconds
 
-        order = Mock()
-        order.attach_mock(publish, "publish")
-        order.observe.return_value = after
-        with (patch.object(O, "observe", order.observe),
-              patch.object(vm.runpy, "run_path", side_effect=readback),
-              patch.object(sys, "argv", [])):
-            bindings = [part for key, value in vars(args).items()
-                        if value is not None and key != "timeout_seconds"
-                        for part in ("--" + key.replace("_", "-"), str(value))]
-            vm.operate("operate.py", ["--apply", *bindings], publish)
-            self.assertEqual(report["lastObservation"], after)
-        publish.assert_called_once_with(before)
-        self.assertEqual([call[0] for call in order.mock_calls], ["publish", "observe"])
+        posts = []
 
-        for error in ({"requestErrors": [{"reason": "R3_DOCKER_REQUEST_FAILED"}]},
-                      {"deniedRequest": {"reason": "G3_BINDING"}}):
-            with self.subTest(error=error):
-                report = {**ready, **error}
-                publish.reset_mock()
-                with (patch.object(O, "poll") as poll, patch.object(sys, "argv", []),
-                      patch.object(vm.runpy, "run_path", side_effect=lambda *a, **k: O.poll(args, before, report))):
-                    vm.operate("operate.py", ["--action", "start"], publish)
-                publish.assert_not_called()
-                poll.assert_called_once_with(args, before, report)
+        def connect(_args, cid, _stack):
+            client = Mock()
+            client.request.side_effect = lambda method, resource, *, body: posts.append((method, resource, body))
+            client.getresponse.return_value = nullcontext(SimpleNamespace(status=204))
+            return client, f"/containers/{cid}/start"
+
+        def observe(_args, *, for_submission=False, **_kwargs):
+            if for_submission:
+                return before, ()
+            return after if posts else before
+
+        def private(path, expected=None):
+            raw = Path(path).read_bytes()
+            if expected is not None:
+                self.assertEqual(D.B.sha(raw), expected)
+            return raw
+
+        platform = SimpleNamespace(platform="linux", flags=SimpleNamespace(isolated=True, dont_write_bytecode=True))
+        self.enterContext(patch.multiple(D.B, private=private, safe=Path, sync=Mock(),
+                                         write_once=lambda path, raw: Path(path).write_bytes(raw)))
+        self.enterContext(patch.object(cli.J, "private_directory"))
+        self.enterContext(patch.object(cli, "sys", platform))
+        self.enterContext(patch.object(O, "sys", platform))
+        self.enterContext(patch.object(O.os, "geteuid", return_value=0, create=True))
+        self.enterContext(patch.object(O.os, "getegid", return_value=0, create=True))
+        self.enterContext(patch.object(O.os, "umask"))
+        self.enterContext(patch.object(O, "time", SimpleNamespace(monotonic=monotonic, sleep=sleep)))
+        self.enterContext(patch.object(O, "observe", side_effect=observe))
+        self.enterContext(patch.object(O.I, "module_scope", side_effect=nullcontext))
+        self.enterContext(patch.object(O.I, "native_switch", return_value=D.B))
+        self.enterContext(patch.object(O.I, "write_once",
+                                       side_effect=lambda path, raw, _report: D.B.write_once(path, raw)))
+        self.enterContext(patch.object(lease_kernel_g3, "submission_gate", return_value=nullcontext(Mock())))
+        self.enterContext(patch.object(lease_kernel_g3, "connect_request", side_effect=connect))
+        self.enterContext(patch.object(cli, "custody", return_value=nullcontext(0)))
+        self.enterContext(patch.object(cli, "alarm", return_value=nullcontext()))
+        self.enterContext(patch.object(sys, "argv", []))
+
+        def run_entry(script, **_kwargs):
+            entry = O.main if script == vm.OPERATE else cli.main
+            raise SystemExit(entry(sys.argv[1:]))
+
+        self.enterContext(patch.object(vm.runpy, "run_path", side_effect=run_entry))
+
+        def native(*argv):
+            out = StringIO()
+            with redirect_stdout(out), self.assertRaises(SystemExit) as result:
+                vm.operate(vm.OPERATE, list(argv))
+            return result.exception.code, out.getvalue().encode("ascii")
+
+        code, raw = native(*bindings, "--plan")
+        self.assertEqual(code, 0, raw)
+        proposal = json.loads(raw)
+        native_plan = folder / "controller-plan.json"
+        D.atomic(native_plan, plan_body("operate", proposal))
+        live = {"bootId": FIRST, "head": before["authorization"]["sha256"], "generation": 2}
+        host = cli.Host.__new__(cli.Host)
+        host.live = Mock(return_value=live)
+        host.gate = Mock()
+        host.operate_args = Mock(return_value=bindings)
+
+        def controller(_state, kind, argv, *, capture, allow_held):
+            self.assertEqual(kind, "operate")
+            self.assertTrue(allow_held)
+            code, raw = native(*argv)
+            self.assertEqual(code, 1, raw)
+            capture.write_bytes(raw)
+            return raw
+
+        host.cli = Mock(side_effect=controller)
+        window = D.Window({"opensAt": 99, "closesAt": 1300}, lambda: 100, monotonic,
+                          budget_seconds=vm.DRIVER_BUDGET_SECONDS)
+        host.window = window
+        driver = D.Driver(custody, seal, window, host)
+        driver.state["leg"] = {"kind": "reverse", "id": "r2", "skip": ["stop"], "bootId": FIRST}
+        done = dict.fromkeys(D.REVERSE[1:D.REVERSE.index("start")], {})
+        driver.state["done"] = done
+        plan_path = folder / "plan.json"
+        D.atomic(plan_path, {"step": "start", "leg": "r2", "before": live, "windowSha256": seal,
+                             "controller": {"proposal": proposal, "nativePlan": D.reference(native_plan)}})
+        selected = D.reference(plan_path)
+        driver.state["selected"] = {"plan": selected, "approved": False}
+        driver.save()
+        self.assertEqual(driver.status()["next"], "start")
+
+        def fixture_window(value, *, budget_seconds):
+            host.window = D.Window(value, lambda: 100, monotonic, budget_seconds=budget_seconds)
+            return host.window
+
+        out = StringIO()
+        with (patch.object(cli, "Window", side_effect=fixture_window), patch.object(cli, "Host", return_value=host),
+              redirect_stdout(out), self.assertRaises(SystemExit) as result):
+            vm.driver("g3-window.py", ["--window", str(window_path), "apply", "start",
+                                      "--plan-sha256", selected["sha256"]])
+        self.assertEqual(result.exception.code, 1)
+        self.assertEqual(json.loads(out.getvalue()), {"status": "HELD", "missing": "R3_READBACK_TIMEOUT"})
+        self.assertGreaterEqual(elapsed, vm.START_TIMEOUT_SECONDS)
+        self.assertLess(elapsed, vm.DRIVER_BUDGET_SECONDS)
+        self.assertEqual(posts, [("POST", f"/containers/{before['candidates'][role]['cid']}/start", b"")
+                                 for role in O.ROLES])
+        host.cli.assert_called_once()
+        native_result = json.loads((work / "result.json").read_bytes())
+        self.assertEqual((native_result["status"], native_result["reason"]), ("HELD", "R3_READBACK_TIMEOUT"))
+        self.assertEqual({key: native_result[key] for key in O.COUNTERS},
+                         {**O.COUNTERS, "dockerStartRequests": 2})
+        self.assertEqual(native_result["requestErrors"], [])
+        self.assertEqual(native_result["lastObservation"], after)
+        self.assertEqual({p.name for p in work.iterdir()}, {"operate-claim.json", "result.json"})
+        self.assertFalse((folder / "receipt.json").exists())
+        self.assertEqual(json.loads(driver.index.read_bytes())["done"], done)
 
     def test_native_driver_uses_an_internal_budget_below_guest_watchdog(self):
         import native_window as vm

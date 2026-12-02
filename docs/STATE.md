@@ -13,8 +13,7 @@ Il caso firmato chiama l?issuer consegnato e verifica il taglio al claim,
 la ripresa dopo reset e il ritorno fino al finalize N+2. Il 63s-e ferma
 in `HELD` il ramo avanti dopo un reset fra CAS e upgrade. Propone R2
 dopo la verifica sotto lock del guard e delle evidenze della transizione.
-I due casi VM di ritorno includono start governato e smoke HTTPS su N+2
-con fixture guest.
+I due casi VM di ritorno coprono la selezione di N+2 e il finalize.
 Il 63s-f corregge il `R3_DOCKER_RUNTIME_DRIFT` osservato nella PR 251.
 La fixture registra il runtime del guest con il nome richiesto da R3.
 Prima dell'apply di stop, il banco confronta binario, hash e socket del piano
@@ -66,6 +65,14 @@ rilasciato, e verificati dal poll nativo prima dello smoke. Il banco
 applica un budget driver inferiore al watchdog del guest e alla fase R2.
 Verifiche offline eseguite. Restano le ricevute VM e la prova VPS del
 lifecycle reale. [Banco VM](OUF_G3_VM_QUALIFICATION.md#driver-dalla-consegna-sigillata-fino-allo-staging-d-050)
+
+Nella run 46931281173 su `93767791` passano 34 casi su 36. I due R2
+escono da `apply start` con `HELD R3_READBACK_TIMEOUT`. Il 63s-n
+chiude i casi di fixture al finalize N+2 con testa autenticata, g2
+selezionata e CID fermi. La regressione separata verifica il timeout
+entro budget dopo due richieste start. Restano le ricevute dei casi
+aggiornati, la prova VPS stop → R1 e il ciclo di vita reale.
+[Banco VM](OUF_G3_VM_QUALIFICATION.md#driver-dalla-consegna-sigillata-fino-allo-staging-d-050)
 
 ## Sprint 03/88-c · provenienza del trasporto dopo il merge
 

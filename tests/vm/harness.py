@@ -16,9 +16,9 @@ sys.path.insert(0, str(ROOT))
 from receipts import boot_id, contract, receipt
 
 
-FUNCTIONAL_RETURN_CASES = {"g3/window-native-signed", "g3/window-reboot-post-cas"}
+R2_FINALIZE_CASES = {"g3/window-native-signed", "g3/window-reboot-post-cas"}
 LIVE_LIFECYCLE = "g3/window-live-lifecycle"
-DELIVERY_CASES = {"g3/nft-before-pointer-cas", "g3/window-native-stage", LIVE_LIFECYCLE} | FUNCTIONAL_RETURN_CASES
+DELIVERY_CASES = {"g3/nft-before-pointer-cas", "g3/window-native-stage", LIVE_LIFECYCLE} | R2_FINALIZE_CASES
 
 
 def wait_boot(probe, previous, timeout, clock=time.monotonic, sleep=time.sleep):
@@ -192,7 +192,7 @@ def scenario_run(scenario, work, results):
         with TemporaryDirectory(dir=work) as staged:
             payload = Path(staged) / "scenario"
             manifest = stage_suite(suite, payload, deliver_g3=scenario in DELIVERY_CASES,
-                                   window_inputs=scenario in FUNCTIONAL_RETURN_CASES)
+                                   window_inputs=scenario in R2_FINALIZE_CASES)
             data = run("tar", "-C", payload, "-cf", "-", ".", capture_output=True).stdout
         run(*ssh, "mkdir scenario && cd scenario && tar -xf -", input=data, timeout=60)
         run(*ssh, "cd scenario && sha256sum --strict -c -", input=manifest.encode(), timeout=30)
@@ -219,7 +219,7 @@ def scenario_run(scenario, work, results):
                 # need not be made durable on the disk under test.
                 kwargs["input"] = (results / "pre.json").read_bytes()
             try:
-                timeout = 300 if scenario in FUNCTIONAL_RETURN_CASES | {LIVE_LIFECYCLE} else 140
+                timeout = 300 if scenario in R2_FINALIZE_CASES | {LIVE_LIFECYCLE} else 140
                 run(*ssh, f"cd scenario && sudo bash {name}.sh {case}", timeout=timeout, **kwargs)
             except subprocess.SubprocessError as exc:
                 try:

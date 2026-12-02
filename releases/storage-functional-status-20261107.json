@@ -24,7 +24,7 @@
     "documentation": "docs/OUF_G3_WINDOW_DRIVER.md",
     "workflow": ".github/workflows/g3-vm-qualification.yml",
     "nativeScenarios": ["g3/window-native-stage", "g3/window-native-signed", "g3/window-reboot-post-cas"],
-    "nativeScenarioLimit": "Docker runs BusyBox through plain runc. Fixture writers publish terminal epochs, quiescence, the N+2 upgrade supervisor status and the start lease readback. HTTPS smoke targets a local MCP fixture.",
+    "nativeScenarioLimit": "Docker runs BusyBox through plain runc. Fixture writers publish terminal epochs, quiescence and the N+2 upgrade supervisor status. The R2 cases end at finalize and report start as the next step.",
     "nativeDockerBindingTask63sF": {
       "status": "FIXED_LOCALLY_VM_PENDING",
       "failedCiRevision": "dd3f03ad",
@@ -97,7 +97,19 @@
       "r2PhaseTimeoutSeconds": 300,
       "realLifecycleQualification": "VPS stop then R1 pending"
     },
-    "nativePathsPending": ["guest receipts for both N+2 returns", "forward through smoke", "VPS stop then R1 with admitted runtime and live supervisor"],
+    "nativeReturnFinalizeTask63sN": {
+      "status": "OFFLINE_TESTS_PASS_VM_PENDING",
+      "baseline": "93767791",
+      "manualVmRun": 46931281173,
+      "passedScenarios": 34,
+      "totalScenarios": 36,
+      "failedScenarios": ["g3/window-native-signed", "g3/window-reboot-post-cas"],
+      "failure": "R3_READBACK_TIMEOUT",
+      "fixtureEndpoint": "N+2 finalize, authenticated g2 head, g2 pointer and wrapper, fence absent, same stopped CIDs, zero start claims, READY next=start",
+      "offlineStartAssertion": "HELD R3_READBACK_TIMEOUT within the driver budget after exactly two fixture Engine POSTs, with no lifecycle effect beyond the requests.",
+      "realLifecycleQualification": "VPS stop then R1 using the same operate start, and the admitted live lifecycle scenario, both pending"
+    },
+    "nativePathsPending": ["guest receipts for both N+2 finalizes", "forward through smoke", "VPS stop then R1 with admitted runtime and live supervisor", "admitted live lifecycle scenario"],
     "runtimeApply": false
   },
   "leaseKernelG3Batch": {

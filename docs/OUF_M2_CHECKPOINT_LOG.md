@@ -988,3 +988,14 @@ i controlli R3. I limiti sono 100 s per il driver, 115 s per il watchdog
 guest e 300 s per la fase R2. Le verifiche offline passano. Restano la
 riesecuzione VM e la qualifica VPS del lifecycle reale.
 [Fixture](../tests/vm/g3/window_start.py) · [Banco VM](OUF_G3_VM_QUALIFICATION.md)
+
+## 2 dicembre 2026 · sprint-03/63s-n · finalize R2 nel banco di fixture
+
+La run 46931281173 su `93767791` passa 34 casi su 36. I due R2
+terminano lo start con `HELD R3_READBACK_TIMEOUT`. Il banco aggiornato
+conclude i due casi al finalize N+2, verifica g2, fence rimosso e CID
+fermi, e richiede `READY` con `next=start` e zero claim di start.
+La regressione offline verifica due POST accettati dall'Engine di
+fixture e lo stesso timeout entro budget. Restano le nuove ricevute VM
+e le prove di lifecycle con runtime ammesso.
+[Banco VM](OUF_G3_VM_QUALIFICATION.md)

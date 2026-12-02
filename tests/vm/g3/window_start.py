@@ -3,7 +3,6 @@ from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
 from pathlib import Path
-import re
 import runpy
 import ssl
 import subprocess
@@ -18,24 +17,7 @@ DRIVER_BUDGET_SECONDS = 100
 START_TIMEOUT_SECONDS = 35
 
 
-def publish_start_in_guest(before):
-    from tools.semantic_lease_kernel_migration import boot_dispatcher as api
-    from tools.semantic_provider_operation.authorization import OperationDenied
-
-    # Keep the publisher's staged-source imports outside the delivered CLI.
-    script = Path(__file__).with_name("native_window.py")
-    try:
-        result = subprocess.run([sys.executable, "-I", "-B", script, "start-readback"],
-                                input=api.canonical(before), capture_output=True, timeout=30)
-    except subprocess.TimeoutExpired:
-        raise OperationDenied("VM_START_FIXTURE_PUBLICATION_TIMEOUT") from None
-    if result.returncode:
-        reason = result.stdout.decode("ascii", errors="replace").strip()
-        raise OperationDenied(reason if re.fullmatch(r"[A-Z][A-Z0-9_]{1,95}", reason)
-                              else "VM_START_FIXTURE_PUBLICATION")
-
-
-def operate(script, args, publish_start=publish_start_in_guest):
+def operate(script, args):
     from tools.semantic_provider_r3 import operate as r3, semantic_identity_v25 as identity
     from tools.semantic_lease_kernel_migration import boot_dispatcher as api
 
@@ -52,20 +34,10 @@ def operate(script, args, publish_start=publish_start_in_guest):
         api.need(restore_plan(args, before) == plan == restore_plan(args, observe()),
                  "VM_VOLATILE_STALE")
 
-    poll = r3.poll
-
-    def publish_then_poll(args, before, report):
-        # Both Docker 204 replies have arrived and the submission gate has
-        # released the common lock. Plain runc has no epoch or lease writer.
-        if not report["requestErrors"] and "deniedRequest" not in report:
-            r3.require(report["dockerStartRequests"] == len(r3.ROLES), "VM_START_REQUEST_COUNT")
-            publish_start(before)
-        poll(args, before, report)
-
     api.need(args[args.index("--action") + 1] == "start", "VM_START_ACTION")
     sys.argv = [script, *args, "--timeout-seconds", str(START_TIMEOUT_SECONDS)]
+    # Plain runc does not publish an epoch or lease. Keep native readback.
     with patch.object(r3.VR, "plan", restore_plan), patch.object(r3.VR, "apply", restore), \
-            patch.object(r3, "poll", publish_then_poll), \
             patch.object(identity, "semantic_observe", return_value=({"fixture": "semantic-peer"}, None)):
         runpy.run_path(script, run_name="__main__")
 

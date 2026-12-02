@@ -126,9 +126,7 @@ secondo SIGKILL lascia la ricevuta durevole fuori dall?indice e il reset QMP
 verifica la ripresa con il digest originale.
 
 Dopo il reset, R2 usa staging inverso, issuer, CAS, upgrade e finalize
-della consegna. Il caso verifica una sola nuova coppia di file firmati
-per N+2, il sigillo g2, il wrapper aggiornato, gli stessi CID fermi e
-la rimozione del fence al finalize.
+della consegna.
 
 `g3/window-reboot-post-cas` invia il reset QMP dopo il CAS g3 e prima
 dell'upgrade. Sul secondo boot verifica N+1, puntatore g3, wrapper N,
@@ -136,25 +134,20 @@ fence e CID fermi, con guard `BLOCKED/false/false`. Il retry avanti
 restituisce `HELD` e lascia invariati host e custodia. Il piano R2 lega
 il guard nuovo e percorre la stessa sequenza inversa.
 
-Entrambi i casi richiedono due POST dell'operatore R3 all'Engine e
-`APPLICATION_PASS` dopo il finalize su N+2. Il guest usa BusyBox con
-fixture per ripristino volatile, peer Semantic e pubblicazione di epoche
-e lease. Lo smoke usa il client consegnato e un endpoint MCP HTTPS locale
-che verifica lo stato live su N+2 a ogni chiamata. Le ricevute a due boot
-restano da raccogliere.
+Entrambi i casi terminano al finalize. Il banco verifica che N+2 sia
+l'unica nuova testa, firmata, autenticata e corrente, che il puntatore e
+il wrapper selezionino g2, che il fence sia rimosso e che gli stessi CID
+siano fermi. La custodia deve essere priva di claim di start e il
+`status` del driver deve restituire `READY` con `next=start`.
 
-Nella run manuale 46926310147 su `14ed16ae`, 34 casi su 36 passano.
-Entrambi i ritorni R2 raggiungono `apply start` dopo il finalize e il
-watchdog del guest interrompe il driver a 90 s, prima dello smoke. Il
-publisher asincrono poteva concorrere con il lock di ammissione e teneva
-le proprie eccezioni fino all'uscita del driver. Il log termina prima del
-readback nativo e lascia indeterminato l'esito delle singole richieste.
-La fixture ora pubblica le due epoche `STARTED`, lo stato `ACTIVE` e
-il lease dopo due risposte Docker 204 e dopo il rilascio del lock. Il poll
-nativo verifica le evidenze pubblicate. `operate` registra nella ricevuta
-gli eventuali errori di pubblicazione. Ogni deadline Engine/readback
-dello start di fixture è di 35 s. Il banco limita il driver a 100 s
-(80 s per lo stop), poi applica un watchdog a 115 s. La fase R2 ha 300 s.
+La run 46931281173 su `93767791` ha passato 34 casi su 36. Nei due R2
+il driver è uscito da `apply start` con `HELD R3_READBACK_TIMEOUT`.
+Una regressione offline separata esercita lo stesso `apply start` con
+due POST all'Engine di fixture, entrambi accettati con HTTP 204, e senza
+nuove epoche o lease. Verifica il motivo `R3_READBACK_TIMEOUT` entro il
+budget driver di 100 s, i contatori delle due sole richieste e l'assenza
+di una ricevuta di successo. Il readback ha un limite di 35 s. Le nuove
+ricevute VM a due boot restano pendenti.
 
 Il banco nativo 63s registra runc sotto il nome di R3 e usa un cohort
 BusyBox con rete `none`. Lo stop chiude le epoche con un writer del banco
@@ -162,8 +155,12 @@ e la quiescenza iniziale è pubblicata da un supervisore di fixture.
 Al ritorno R2 il supervisore di fixture avviato dall'unità aggiornata
 pubblica il readback `WAITING/EPOCH_NOT_LIVE` per N+2, con epoche assenti
 e zero rinnovi. L'upgrade verifica l'unità systemd e il file di stato con
-lo stesso controllo usato sul VPS. Il ciclo start e il readback del
-supervisore reale rientrano nella prova VPS stop → R1, ancora pendente.
+lo stesso controllo usato sul VPS.
+La qualifica dello start reale e dello smoke dopo N+2 combina il finalize
+R2 con la prova VPS stop → R1, che esercita lo stesso `operate start`,
+e il [ciclo di vita reale](#ciclo-di-vita-ammesso-e-ritorno-r1), che
+verifica nuove epoche, lease attivo e smoke applicativo. La prova VPS
+opera sulla testa N e il caso live resta da eseguire su una base ammessa.
 Il generatore dell'unità apre già in scrittura lo stato del supervisore,
 il parent del journal e il common lock sotto `ProtectSystem=full`.
 Per la qualifica con lifecycle reale occorrono anche il wrapper ammesso
