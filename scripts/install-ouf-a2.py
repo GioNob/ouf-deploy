@@ -132,7 +132,7 @@ def inspect(profile):
     exec(compile(files[package / "contract.py"][0], "contract.py", "exec"), contract.__dict__)
     check("semanticDatabase" not in cfg or contract.valid_semantic_database(cfg["semanticDatabase"]), "SEMANTIC_DATABASE_PROFILE_REQUIRED")
     quota = cfg.get("sourceApiQuota")
-    check(quota is None or (isinstance(quota, dict) and quota.keys() == {"postgresCid", "socket", "adminUser", "database", "ownerRole", "adapterRole"}
+    check("sourceApiQuota" not in cfg or (isinstance(quota, dict) and quota.keys() == {"postgresCid", "socket", "adminUser", "database", "ownerRole", "adapterRole"}
           and contract.valid_semantic_database({"postgresCid": quota["postgresCid"], "socket": quota["socket"], "user": quota["adminUser"],
                                                 "database": quota["database"], "schema": quota["ownerRole"]})
           and contract.matches(r"[a-z_][a-z0-9_]{0,62}", quota["adapterRole"])), "SOURCE_API_QUOTA_PROFILE_REQUIRED")
