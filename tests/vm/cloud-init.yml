@@ -13,6 +13,7 @@ packages:
   - docker.io
   - nftables
   - python3
+  - git
   - busybox-static
   - openssl
   - util-linux

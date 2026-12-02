@@ -5,6 +5,20 @@
   "ownerDirection": "MAKE_SEAWEEDFS_WORK_THEN_REPEATABLE_E2E_INDUSTRIALIZE_LATER",
   "document": "docs/OUF_STORAGE_MINIPET.md",
   "status": "F1_PASS_WIDE_COMPONENTS_READY_DISCOVERY_ACTIVATION_PENDING",
+  "leaseKernelTask63o": {
+    "sourcePin": "adcd9d3122f61b1de490a065e54b75b4016e2aea",
+    "wrapper": "ops/vps/r3-g3-delivery.sh",
+    "deliverySchema": "ouf.r3-g3-delivery/v1",
+    "expectedManifest": {
+      "files": 142,
+      "sha256": "d33c61a8e0abd3772a706eb0b8539834464c5fe1191992d2502f116386293928",
+      "basis": "Computed offline from the Git LF blobs at sourcePin"
+    },
+    "localQualification": "PASS_PORTABLE",
+    "nativeQualification": "PENDING_HOSTED_VM",
+    "vmCase": "g3/nft-before-pointer-cas",
+    "runtimeApply": false
+  },
   "leaseKernelTask63n": {
     "qualification": "Seven g3 VM cases on hosted runners with the sealed dispatcher, real systemd, Docker and nft, and independent SSH reads before and after the second-boot actions.",
     "guide": "docs/OUF_G3_VM_QUALIFICATION.md",

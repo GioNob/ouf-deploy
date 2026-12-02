@@ -165,9 +165,11 @@ class G3ScenarioTests(unittest.TestCase):
             root = Path(temp)
             with (patch("harness.guest", return_value=nullcontext((Mock(), 5))),
                   patch("harness.wait_boot", side_effect=[FIRST, SECOND]),
+                  patch("harness.stage_delivery_checkout") as stage_checkout,
                   patch("harness.hard_reset") as reset, patch("harness.run", side_effect=ssh)):
                 with self.assertRaises(subprocess.CalledProcessError) as raised:
                     scenario_run(scenario, root, root)
+                stage_checkout.assert_called_once()
                 reset.assert_called_once_with(root)
             self.assertIs(raised.exception, failure)
             self.assertEqual(json.loads((root / "post.json").read_bytes()), post)

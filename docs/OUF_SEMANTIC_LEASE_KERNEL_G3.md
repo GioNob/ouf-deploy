@@ -175,6 +175,43 @@ La consegna della DN-A-3 comprende anche il nuovo digest dell’emittente
 `scripts/issue-semantic-provider-operation-authorization.py` e il riconciliatore aggiornato.
 L’emittente usa il flock del dispatcher incluso nella consegna v37.
 
+## Consegna del sorgente al pin · 63o
+
+Prima dello stop, eseguire come root il [wrapper di consegna](../ops/vps/r3-g3-delivery.sh) dalla copia approvata dello strumento. Verificare anche il suo helper Python e l'elenco dei sorgenti contro il [sigillo dei tre file](../tests/fixtures/r3-g3-delivery-tool-sha256.json). Il pin completo approvato dall'operatore identifica il checkout **sorgente**. Per la finestra del fascicolo è `adcd9d3122f61b1de490a065e54b75b4016e2aea`. Il percorso del wrapper può appartenere a una revisione distinta.
+
+```bash
+set -euo pipefail
+umask 077
+OUF_PYTHON="$PY" bash "$DELIVERY_WRAPPER" \
+  --repo "$SOURCE_CHECKOUT" --commit "$PIN" --destination "$DELIVERY_PARENT"
+```
+
+`PY` è il Python assoluto verificato dal custode. Usare un checkout locale fidato, accessibile a root, con `HEAD` al pin e file già in LF. `DELIVERY_PARENT` deve essere una directory esistente fuori dal checkout, su un percorso assoluto senza symlink e con antenati root:root scrivibili solo da root. Il wrapper verifica lo stato Git e confronta ogni file dell'[elenco](../ops/vps/r3-g3-delivery.sources) con il suo blob al pin, anche quando Git considera pulito un checkout con terminatori convertiti.
+
+La consegna legge i blob locali e pubblica atomicamente `$DELIVERY_PARENT/$PIN`, con directory root:root `0700` e file root:root `0600`. L'elenco copre D-050 g2→g3 e ritorno, issue e upgrade con `--lease-transition`, finalize tramite la CLI di migrazione, operate, il modulo `g3_reconcile` e le CLI A4 del fascicolo. Profili, autorità, osservatore live e binding installati vengono forniti dai rispettivi custodi.
+
+`delivery-manifest.json` contiene `schema: "ouf.r3-g3-delivery/v1"`, `commit` e `files`, ordinati per percorso relativo. L'output JSON del wrapper fornisce `delivery` e `deliveryManifest` con `path` assoluto e `sha256` dei byte del manifesto. Approvare il digest e usare questi due campi nell'indice privato del blocco 01. Una ripetizione verifica file, albero e permessi e restituisce lo stesso binding. Una divergenza nella directory esistente blocca la consegna e conserva l'albero per l'esame.
+
+Nel blocco 02, dopo aver verificato il binding con `b`, ricavare dal JSON l'elenco da passare a `sha256sum`. Usare lo stesso `PIN` approvato e la radice `D` del blocco 01.
+
+```bash
+set -o pipefail
+manifest=$(b "$M" .deliveryManifest)
+[[ "$manifest" == "$D/delivery-manifest.json" && "${D##*/}" == "$PIN" ]]
+jq -er --arg pin "$PIN" '
+  select(.schema == "ouf.r3-g3-delivery/v1" and .commit == $pin)
+  | .files
+  | select(type == "array" and length > 0)
+  | select(map(.path) == (map(.path) | sort | unique))
+  | select(all(.[];
+      (.path | test("^(scripts|tools)/([A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+[.]py$"))
+      and (.sha256 | test("^[a-f0-9]{64}$"))))
+  | .[] | "\(.sha256)  \(.path)"
+' "$manifest" | (cd "$D" && sha256sum --check --strict --status)
+```
+
+Il caso VM `g3/nft-before-pointer-cas` invoca la consegna come root prima dello staging. Verifica ripetizione, custodia, digest e avvio isolato delle CLI. [Banco VM](OUF_G3_VM_QUALIFICATION.md#caduta-fra-nft-e-cas-del-puntatore)
+
 ## Interfaccia 2→3 e qualifica
 
 D-114 stabilisce l'ordine della transizione a coorte ferma. Il puntatore seleziona g2 durante lo staging e durante un'emissione parziale. Il CAS ammette g3 soltanto con N+1 autenticata come testa corrente e `supersedes` pari al digest di N. Migrazione e issuer condividono i lock dei CID, della directory delle autorizzazioni e del coordinatore. Con quei lock il migratore conferma payload e firma, verifica il profilo e la ricevuta g3 durevole e rilegge testa e puntatore prima del CAS.

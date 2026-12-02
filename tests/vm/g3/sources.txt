@@ -1,3 +1,6 @@
+ops/vps/r3-g3-delivery.sh
+ops/vps/r3-g3-delivery.py
+ops/vps/r3-g3-delivery.sources
 tools/semantic_lease_kernel_migration/boot_dispatcher.py
 tools/semantic_lease_kernel_migration/boot_runner_v2.py
 tools/semantic_lease_kernel_migration/boot_runner_v3.py

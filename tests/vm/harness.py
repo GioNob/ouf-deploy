@@ -90,7 +90,19 @@ def hard_reset(work):
                     raise RuntimeError(f"QMP {command} failed: {message}")
 
 
-def stage_suite(suite, destination):
+def stage_delivery_checkout(destination):
+    repo = ROOT.parents[1]
+    checkout = destination / "delivery-checkout"
+    pin = run("git", "-C", repo, "rev-parse", "HEAD", capture_output=True).stdout
+    run("git", "clone", "--no-local", "--depth=1", "--no-tags", "--no-checkout", repo, checkout,
+        env={**os.environ, "GIT_ALLOW_PROTOCOL": "file", "GIT_NO_LAZY_FETCH": "1"}, timeout=90)
+    if run("git", "-C", checkout, "rev-parse", "HEAD", capture_output=True).stdout != pin:
+        raise ValueError("delivery checkout differs from the runner commit")
+    run("git", "-C", checkout, "config", "--remove-section", "remote.origin")
+    (destination / "delivery-pin").write_bytes(pin)
+
+
+def stage_suite(suite, destination, *, deliver_g3=False):
     shutil.copytree(suite, destination, ignore=shutil.ignore_patterns("__pycache__"))
     sources = suite / "sources.txt"
     if sources.is_file():
@@ -102,6 +114,8 @@ def stage_suite(suite, destination):
             target = destination / "source" / path
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(repo / path, target)
+    if deliver_g3:
+        stage_delivery_checkout(destination)
     files = sorted(p for p in destination.rglob("*") if p.is_file())
     return "".join(f"{hashlib.sha256(p.read_bytes()).hexdigest()}  "
                    f"{p.relative_to(destination).as_posix()}\n" for p in files)
@@ -132,7 +146,7 @@ def scenario_run(scenario, work, results):
         run(*ssh, "sudo cloud-init status --wait --long", timeout=540)
         with TemporaryDirectory(dir=work) as staged:
             payload = Path(staged) / "scenario"
-            manifest = stage_suite(suite, payload)
+            manifest = stage_suite(suite, payload, deliver_g3=scenario == "g3/nft-before-pointer-cas")
             data = run("tar", "-C", payload, "-cf", "-", ".", capture_output=True).stdout
         run(*ssh, "mkdir scenario && cd scenario && tar -xf -", input=data, timeout=60)
         run(*ssh, "cd scenario && sha256sum --strict -c -", input=manifest.encode(), timeout=30)
