@@ -17,6 +17,10 @@
     "implemented": ["forwardStaging", "signedSuccessorPointerCas", "originalSealRestore", "mixedGenerationGate", "r3Composition", "issuerAndUpgradeReplay", "installedG3Supervisor", "governedReverseNPlus2", "reverseSealChangeRequiresNPlus3"],
     "pending": ["linuxCIReceipt", "twoRealBootsStep4"],
     "test": ".github/workflows/semantic-lease-kernel-migration.yml",
+    "ciTriagePr242": {
+      "status": "LOCAL_FIXES_CI_PENDING",
+      "jobs": ["install", "r3-integration", "r3", "migration", "quota-chain"]
+    },
     "runtimeApply": false
   },
   "leaseKernelTask63k": {

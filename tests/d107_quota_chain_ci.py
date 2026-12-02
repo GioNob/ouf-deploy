@@ -650,7 +650,8 @@ def main(argv):
         previous = self.head()
         output = Path(index['path']).parent
         common = dict(**self.window_args, inputs=index['path'], inputs_sha256=index['sha256'], install_root=str(self.install),
-                      issued_at=self.chain.now, table_name=[f'{k}={v}' for k, v in self.settings['tableNames'].items()])
+                      issued_at=self.chain.now, lease_transition=False,
+                      table_name=[f'{k}={v}' for k, v in self.settings['tableNames'].items()])
         args = SimpleNamespace(**common, plan=True, apply=False, supersede=True, plan_sha256=None,
                                authority_profile=self.authority['path'], authority_profile_sha256=self.authority['sha256'],
                                output_directory=str(output / 'issue'), private_key_path=[str(self.chain.key)])

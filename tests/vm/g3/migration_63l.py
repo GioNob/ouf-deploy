@@ -209,8 +209,9 @@ class Migration(NativeG3):
                 "supervisor": {"state": STATUS.read_text(), "authorizationSequence": sequence,
                                "unit": unit(SUPERVISOR)},
                 "lease": {field: journal[field] for field in ("state", "leaseAuthorized")},
-                "tables": {role: {family: (family, binding["tableName"]) in names
-                                  for family in ("inet", "bridge")}
+                "tables": {role: {"tableName": binding["tableName"],
+                                  **{family: (family, binding["tableName"]) in names
+                                     for family in ("inet", "bridge")}}
                            for role, binding in head["authorization"]["roles"].items()}}
 
     def table_names(self):
