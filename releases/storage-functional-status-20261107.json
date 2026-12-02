@@ -20,11 +20,11 @@
     "runtimeApply": false
   },
   "leaseKernelG3WindowDriver": {
-    "status": "FINAL_REVIEW_DRIVER_FIXED_OFFLINE_REAL_LIFECYCLE_VM_PENDING",
+    "status": "HOSTED_VM_AND_VPS_VALIDATION_PENDING",
     "documentation": "docs/OUF_G3_WINDOW_DRIVER.md",
     "workflow": ".github/workflows/g3-vm-qualification.yml",
     "nativeScenarios": ["g3/window-native-stage", "g3/window-native-signed", "g3/window-reboot-post-cas"],
-    "nativeScenarioLimit": "Docker runs BusyBox through plain runc. Fixture writers publish terminal epochs and quiescence. N+2 start uses a paused supervisor and fixture lease readback. HTTPS smoke targets a local MCP fixture.",
+    "nativeScenarioLimit": "Docker runs BusyBox through plain runc. Fixture writers publish terminal epochs, quiescence, the N+2 upgrade supervisor status and the start lease readback. HTTPS smoke targets a local MCP fixture.",
     "nativeDockerBindingTask63sF": {
       "status": "FIXED_LOCALLY_VM_PENDING",
       "failedCiRevision": "dd3f03ad",
@@ -65,7 +65,7 @@
       "vmBlocker": "This Windows session has no available QEMU guest tooling or provisioned Debian guest. The current guest fixture would also need real OCI admission, broker, driver and peer inputs for the admitted runtime and live supervisor."
     },
     "liveLifecycleTask63sK": {
-      "status": "GUEST_FIXTURE_REQUIRED",
+      "status": "LOCAL_VM_ONLY_NO_CI_RUNNER",
       "scenario": "g3/window-live-lifecycle",
       "route": "R1 on the same g2 boot and signed head",
       "applyStopBudgetSeconds": 80,
@@ -73,7 +73,16 @@
       "vmExecuted": false,
       "vpsStop": "NO_GO"
     },
-    "nativePathsPending": ["guest receipts for both N+2 returns", "forward through smoke", "admitted runtime and live supervisor R1"],
+    "nativeReadbackTask63sL": {
+      "status": "FIXED_LOCALLY_VM_PENDING",
+      "failedCiRevision": "2c06bb72",
+      "failedCiHead": "a51fb0e2",
+      "failure": "R3_SUPERVISOR_READBACK_TIMEOUT",
+      "failedScenarios": ["g3/window-native-signed", "g3/window-reboot-post-cas"],
+      "fixtureCorrection": "The upgraded guest unit publishes WAITING/EPOCH_NOT_LIVE for N+2 with zero renewals.",
+      "realLifecycleQualification": "VPS stop then R1"
+    },
+    "nativePathsPending": ["guest receipts for both N+2 returns", "forward through smoke", "VPS stop then R1 with admitted runtime and live supervisor"],
     "runtimeApply": false
   },
   "leaseKernelG3Batch": {

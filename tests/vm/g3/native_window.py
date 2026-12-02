@@ -3,6 +3,7 @@ import base64
 from contextlib import contextmanager
 import json
 import os
+from shlex import quote
 import signal
 from pathlib import Path
 import subprocess
@@ -65,6 +66,25 @@ def baseline_sequence():
 def installed_code():
     number = baseline_sequence()
     return INSTALL if number == 1 else INSTALL / "versions" / str(number)
+
+
+def return_supervisor_python(python, number):
+    # Keep the generated unit and the sealed commands. Only its N+2 supervisor
+    # entry point needs a fixture because the disposable cohort runs plain runc.
+    code = INSTALL / "versions" / str(number)
+    entry = code / "source/scripts/semantic-provider-lease-supervisor-v2.py"
+    launcher = ROOT / "fixture-python3"
+    interpreter = quote(python["path"])
+    emit_file(launcher, (
+        "#!/bin/sh\n"
+        f'if [ "$#" -eq 7 ] && [ "$1 $2" = "-I -B" ] && [ "$3" = {quote(str(entry))} ] &&\n'
+        '   [ "$4" = "--configuration" ] && [ "$6" = "--configuration-sha256" ]; then\n'
+        f'    exec {interpreter} -I -B {quote(__file__)} return-supervisor "$5" "$7"\n'
+        "fi\n"
+        f'exec {interpreter} "$@"\n'
+    ).encode())
+    launcher.chmod(0o755)
+    return bind(launcher)
 
 
 def install_g2_r3(owner, owner_path, cids):
@@ -152,7 +172,8 @@ def install_window(cfg, python, cids, docker):
                         runtimeBinding={"path": config["runtimePath"], "sha256": config["runtimeSha256"]})
         commands = {name: binary(name) for name in ("ip", "mount", "nft", "nsenter", "umount", "unshare")}
         files = {}
-        for name, value in rebind(raw, cids, settings, commands, python, docker).items():
+        return_python = return_supervisor_python(python, number + 2)
+        for name, value in rebind(raw, cids, settings, commands, return_python, docker).items():
             path = ROOT / "r3-inputs" / name
             emit_file(path, value)
             files[name] = bind(path)
@@ -202,11 +223,23 @@ def install_units(python):
     start_units(SUPERVISOR)
 
 
-def status(state, epochs=None):
+def status(state, epochs=None, *, sequence=None, reason=None):
     D.atomic(STATUS, {"schema": "ouf.semantic-provider-lease-supervisor-status.v1",
-        "state": state, "reason": "VM_COHORT_" + state, "authorizationSequence": baseline_sequence(),
+        "state": state, "reason": reason if reason is not None else "VM_COHORT_" + state,
+        "authorizationSequence": sequence if sequence is not None else baseline_sequence(),
         "epochs": epochs or dict.fromkeys(("adapter", "southbound")),
-        "activationsLastHour": int(state == "ACTIVE"), "updatedAt": int(time.time())})
+        "activationsLastHour": int(state == "ACTIVE"), "renewals": 0, "updatedAt": int(time.time())})
+
+
+def supervise_return(configuration, digest):
+    number = baseline_sequence() + 2
+    path = INSTALL / "versions" / str(number) / "supervisor/configuration.json"
+    api.need(Path(configuration) == path, "VM_RETURN_SUPERVISOR_CONFIGURATION")
+    api.need(api.document(api.private(path, digest))["statusPath"] == str(STATUS),
+             "VM_RETURN_SUPERVISOR_STATUS_PATH")
+    status("WAITING", sequence=number, reason="EPOCH_NOT_LIVE")
+    while True:
+        signal.pause()
 
 
 def epoch_rows(rows, sequence, number):
@@ -523,8 +556,8 @@ def fixture_start_readback(number):
 
 
 def start_and_smoke(number, head, pointer):
-    # Keep the verified unit installed. Pause its guest-only monitor while the
-    # busybox fixture supplies the readback owned by the real adapter on a VPS.
+    # Keep the verified unit installed while the BusyBox fixture supplies the
+    # epoch and lease readback owned by the real lifecycle on the VPS.
     _, _, owner = observations.selected(POINTER)
     with install_common.operation_locks(INSTALL, sorted(load(ROOT / "cids.json").values())), \
             api.lock(owner["commonLockFile"]):
@@ -781,6 +814,8 @@ if __name__ == "__main__":
     phase = sys.argv[1]
     if phase == "supervise":
         supervise()
+    elif phase == "return-supervisor":
+        supervise_return(*sys.argv[2:])
     elif phase == "stop-epochs":
         publish_stop_epochs()
     elif phase == "observe":

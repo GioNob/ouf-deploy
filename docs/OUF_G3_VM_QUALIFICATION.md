@@ -146,6 +146,11 @@ restano da raccogliere.
 Il banco nativo 63s registra runc sotto il nome di R3 e usa un cohort
 BusyBox con rete `none`. Lo stop chiude le epoche con un writer del banco
 e la quiescenza iniziale è pubblicata da un supervisore di fixture.
+Al ritorno R2 il supervisore di fixture avviato dall'unità aggiornata
+pubblica il readback `WAITING/EPOCH_NOT_LIVE` per N+2, con epoche assenti
+e zero rinnovi. L'upgrade verifica l'unità systemd e il file di stato con
+lo stesso controllo usato sul VPS. Il readback del supervisore reale
+rientra nella prova VPS stop → R1.
 Il generatore dell'unità apre già in scrittura lo stato del supervisore,
 il parent del journal e il common lock sotto `ProtectSystem=full`.
 Per la qualifica con lifecycle reale occorrono anche il wrapper ammesso
@@ -212,10 +217,10 @@ bash tests/vm/run-scenario.sh g3/window-live-lifecycle
 
 Il runner verifica l’hash della base standalone, usa un overlay effimero,
 avvia QEMU con rete esterna isolata e forwarding SSH e omette l’installazione
-APT dal seed. La matrice espone il caso con `workflow_dispatch` e
-`live_lifecycle=true` su un runner con etichetta `g3-live-offline`.
-L’immagine e il digest provengono dalle due variabili di repository con
-gli stessi nomi. Senza la base il caso è bloccato prima di avviare QEMU.
+APT dal seed. Lo scenario rimane eseguibile localmente e fuori dalla CI,
+dove manca un runner con la base ammessa. Senza la base il caso è
+bloccato prima di avviare QEMU. La prova sostitutiva per il lifecycle e
+il readback del supervisore reale è la finestra VPS stop → R1.
 Il NO-GO allo stop sul VPS resta aperto.
 
 ## Test locali senza guest

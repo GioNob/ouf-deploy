@@ -14,7 +14,7 @@ from unittest.mock import Mock, patch
 
 VM = Path(__file__).resolve().parent / "vm"
 sys.path.insert(0, str(VM))
-from harness import offline_base, scenario_run, stage_suite, wait_boot
+from harness import LIVE_LIFECYCLE, offline_base, scenario_run, stage_suite, wait_boot
 from receipts import contract, evaluate, receipt, report
 
 FIRST = "2989822c-c8a2-4dff-889d-985eeff83c2e"
@@ -408,7 +408,7 @@ class G3ScenarioTests(unittest.TestCase):
         for client in clients.values():
             client.request.assert_not_called()
 
-    def test_matrix_has_every_ready_case_only(self):
+    def test_matrix_has_every_hosted_case_only(self):
         workflow = VM.parents[1] / ".github/workflows/g3-vm-qualification.yml"
         matrix = [line.strip().removeprefix("- ") for line in workflow.read_text().splitlines()
                   if line.strip().startswith(("- r058/", "- g3/"))]
@@ -423,7 +423,8 @@ class G3ScenarioTests(unittest.TestCase):
                 else:
                     contract(name)
                     ready.add(name)
-        self.assertCountEqual(matrix, ready)
+        self.assertIn(LIVE_LIFECYCLE, ready)
+        self.assertCountEqual(matrix, ready - {LIVE_LIFECYCLE})
 
     def test_feature_scenarios_prepare_the_cohort_once(self):
         vm = self.scenario_module
@@ -556,6 +557,32 @@ class G3ScenarioTests(unittest.TestCase):
                 self.assertEqual(json.loads(raw), {"state": "DELETED", "epoch": 1, "containerId": cid})
                 self.assertEqual(json.loads((registry / cid / "current").read_bytes()),
                                  {"epoch": 1, "journalSha256": vm.api.sha(raw)})
+
+    def test_return_supervisor_fixture_satisfies_native_upgrade_readback(self):
+        import native_window as vm
+
+        with tempfile.TemporaryDirectory() as temp:
+            install = Path(temp)
+            status_path = install / "status.json"
+            config = install / "versions/26/supervisor/configuration.json"
+            raw = vm.api.canonical({"statusPath": str(status_path)})
+            custody = Mock(side_effect=lambda path, mode: (path.read_bytes(), None))
+            properties = (f"ActiveState=active\nSubState=running\nFragmentPath={vm.install_common.UNIT_PATH}\n"
+                          "NeedDaemonReload=no\nDropInPaths=\n").encode("ascii")
+            with (patch.object(vm, "INSTALL", install), patch.object(vm, "STATUS", status_path),
+                  patch.object(vm, "baseline_sequence", return_value=24),
+                  patch.object(vm.api, "private", return_value=raw) as verified,
+                  patch.object(vm.D, "atomic", side_effect=lambda path, value: path.write_bytes(vm.api.canonical(value))),
+                  patch.object(vm.signal, "pause", create=True, side_effect=InterruptedError),
+                  patch.object(vm.install_common, "systemctl", return_value=properties),
+                  patch.object(vm.install_common, "native_switch", return_value=SimpleNamespace(custody=custody))):
+                with self.assertRaises(InterruptedError):
+                    vm.supervise_return(config, vm.api.sha(raw))
+                verified.assert_called_once_with(config, vm.api.sha(raw))
+                vm.install_common.service_readback(None, "active", json.loads(raw), 26, retained_history=True)
+                with patch.object(vm.install_common.time, "monotonic", side_effect=[0, 30]):
+                    with self.assertRaisesRegex(vm.install_common.A.OperationDenied, "R3_SUPERVISOR_READBACK_TIMEOUT"):
+                        vm.install_common.service_readback(None, "active", json.loads(raw), 24, retained_history=True)
 
     def test_manifest_includes_real_sources_and_phase_scripts(self):
         suite, spec = contract("g3/nft-before-pointer-cas")

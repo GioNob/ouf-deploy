@@ -2,11 +2,6 @@ name: G3 VM qualification
 
 on:
   workflow_dispatch:
-    inputs:
-      live_lifecycle:
-        description: Run the admitted lifecycle using the offline fixture runner
-        type: boolean
-        default: false
   pull_request:
     paths:
       - '.github/workflows/g3-vm-qualification.yml'
@@ -51,7 +46,7 @@ permissions:
 
 jobs:
   qualify:
-    runs-on: ${{ matrix.scenario == 'g3/window-live-lifecycle' && fromJSON('["self-hosted","linux","x64","g3-live-offline"]') || fromJSON('["ubuntu-24.04"]') }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 40
     strategy:
       fail-fast: false
@@ -72,7 +67,6 @@ jobs:
           - g3/window-native-stage
           - g3/window-native-signed
           - g3/window-reboot-post-cas
-          - g3/window-live-lifecycle
           - g3/window-forward
           - g3/window-r1
           - g3/window-r2
@@ -94,7 +88,6 @@ jobs:
           - g3/window-cut-after-start-receipt
           - g3/window-cut-before-driver-receipt
           - g3/window-cut-after-driver-receipt
-        exclude: ${{ inputs.live_lifecycle && fromJSON('[]') || fromJSON('[{"scenario":"g3/window-live-lifecycle"}]') }}
     env:
       SCENARIO: ${{ matrix.scenario }}
       APT_PACKAGES: qemu-system-x86 qemu-utils cloud-image-utils genisoimage debian-keyring acl
@@ -109,7 +102,6 @@ jobs:
           echo "VM_WORK=$RUNNER_TEMP/g3-vm" >> "$GITHUB_ENV"
           echo "VM_RESULTS=$RUNNER_TEMP/receipts" >> "$GITHUB_ENV"
       - name: Select hosted cache keys
-        if: matrix.scenario != 'g3/window-live-lifecycle'
         id: cache_keys
         shell: bash
         run: |
@@ -125,21 +117,18 @@ jobs:
           sudo python3 -I -B -m unittest discover -s tests -p 'test_semantic_lease_kernel_g3_observer.py'
           python3 -I -B -m unittest discover -s tests -p 'test_semantic_lease_kernel_g3_site_composer.py'
       - name: Restore cloud image cache
-        if: matrix.scenario != 'g3/window-live-lifecycle'
         id: cloud_image
         uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684
         with:
           path: ${{ env.VM_WORK }}/debian-13-generic-amd64.qcow2
           key: ${{ steps.cache_keys.outputs.image }}
       - name: Restore Ubuntu package cache
-        if: matrix.scenario != 'g3/window-live-lifecycle'
         id: ubuntu_packages
         uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684
         with:
           path: ${{ env.VM_WORK }}/apt-cache/*.deb
           key: ${{ steps.cache_keys.outputs.packages }}
       - name: Prepare authenticated packages and cloud image
-        if: matrix.scenario != 'g3/window-live-lifecycle'
         timeout-minutes: 20
         shell: bash
         run: |
@@ -169,22 +158,19 @@ jobs:
           if [[ -c /dev/kvm ]]; then sudo setfacl -m "u:$(id -un):rw" /dev/kvm; fi
           bash tests/vm/fetch-image.sh
       - name: Save verified cloud image cache
-        if: matrix.scenario != 'g3/window-live-lifecycle' && steps.cloud_image.outputs.cache-hit != 'true'
+        if: steps.cloud_image.outputs.cache-hit != 'true'
         uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684
         with:
           path: ${{ env.VM_WORK }}/debian-13-generic-amd64.qcow2
           key: ${{ steps.cache_keys.outputs.image }}
       - name: Save Ubuntu package cache
-        if: matrix.scenario != 'g3/window-live-lifecycle' && steps.ubuntu_packages.outputs.cache-hit != 'true'
+        if: steps.ubuntu_packages.outputs.cache-hit != 'true'
         uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684
         with:
           path: ${{ env.VM_WORK }}/apt-cache/*.deb
           key: ${{ steps.cache_keys.outputs.packages }}
       - name: Exercise guest scenario
         timeout-minutes: 20
-        env:
-          VM_LIFECYCLE_IMAGE: ${{ vars.VM_LIFECYCLE_IMAGE }}
-          VM_LIFECYCLE_IMAGE_SHA256: ${{ vars.VM_LIFECYCLE_IMAGE_SHA256 }}
         run: bash tests/vm/run-scenario.sh "$SCENARIO"
       - name: Report checks
         if: always()

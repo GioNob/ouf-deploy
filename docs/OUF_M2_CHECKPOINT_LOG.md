@@ -966,3 +966,14 @@ supervisore v2. La matrice lo espone su un runner dedicato. Resta da
 commissionare la base Debian con ammissione OCI/rootfs D-042/D-047 e peer
 locali. La prova in VM resta aperta.
 [Banco live](OUF_G3_VM_QUALIFICATION.md#ciclo-di-vita-ammesso-e-ritorno-r1)
+
+## 2 dicembre 2026 · sprint-03/63s-l · matrice ospitata e readback N+2
+
+Il workflow torna a usare solo `ubuntu-24.04`. Il caso lifecycle resta
+locale, senza runner in CI. Sul merge CI `2c06bb72` della PR 251, con
+testa `a51fb0e2`, entrambi i ritorni R2 hanno raggiunto l'upgrade e
+fallito con `R3_SUPERVISOR_READBACK_TIMEOUT`. Il fix parte da `ca2022e8`.
+L'unità aggiornata nel guest ora pubblica il readback di fixture per N+2.
+Le ricevute guest restano pendenti. Il lifecycle e il readback del
+supervisore reale rientrano nella finestra VPS stop → R1.
+[Banco VM](OUF_G3_VM_QUALIFICATION.md#ciclo-di-vita-ammesso-e-ritorno-r1)
