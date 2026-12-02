@@ -1,6 +1,6 @@
 """D-049. No lifecycle, policy, lease or nft mutations; no response bodies in evidence."""
 import base64
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 import errno
 import http.client
 import ipaddress
@@ -242,11 +242,23 @@ def installed(args, observation, reader, *, deadline=None):
 
 def current_semantic(context):
     from tools.semantic_provider_r3.semantic_identity_v25 import (
-        SemanticGate, semantic_command, semantic_digest, semantic_observe)
+        SemanticGate, semantic_digest, semantic_executable, semantic_observe)
+    from tools.semantic_provider_r3.lease_kernel_g3 import read_output
+
+    def read_nft(argv):
+        binding = context['nft']
+        semantic_executable(binding)
+        try:
+            code, raw = read_output([binding['path'], *argv], deadline=time.monotonic() + 5,
+                                    limit=1_048_576, env=I.ENV)
+        finally:
+            semantic_executable(binding)
+        require(code == 0, 'R3_SEMANTIC_COMMAND_UNPROVEN')
+        return raw
+
     spec = context['spec']
     observe = lambda: semantic_observe(spec['profile'], spec['commands'])
-    gate = SemanticGate(spec['table'], spec['profile'],
-                        lambda argv: semantic_command(context['nft'], argv), None)
+    gate = SemanticGate(spec['table'], spec['profile'], read_nft, None)
     first, _ = observe()
     addr = [spec['profile']['ipv4']]
     require(semantic_digest(first) == context['epochHash'] and
@@ -476,9 +488,10 @@ def proposal(args, state):
 
 
 class Budget:
-    def __init__(self, deadline, clock=time.monotonic, sleep=time.sleep, before_request=None):
+    def __init__(self, deadline, clock=time.monotonic, sleep=time.sleep, before_request=None, before_send=None):
         self.deadline, self.clock, self.sleep = deadline, clock, sleep
         self.before_request = before_request
+        self.before_send = before_send
         self.last = None
         self.southbound_http = 0
 
@@ -502,6 +515,14 @@ class Budget:
         if southbound:
             require(self.southbound_http < MAX_HTTP, "C_SOUTHBOUND_REQUEST_LIMIT")
             self.southbound_http += 1
+
+    def check_send(self, deadline):
+        if self.before_send is not None:
+            self.before_send(deadline)
+        if self.before_request is not None:
+            self.before_request()
+        if self.before_send is not None:
+            require(self.clock() < deadline, "C_REQUEST_TIMEOUT")
 
     def finish(self):
         self.last = self.clock()
@@ -630,12 +651,11 @@ class Transport:
                            "Content-Type": content_type}
                 if token is not None:
                     headers["Authorization"] = "Bearer " + token
-                if self.budget.before_request is not None:
-                    try:
-                        self.budget.before_request()
-                    except Exception as error:
-                        gate_failure = error
-                        raise
+                try:
+                    self.budget.check_send(deadline)
+                except Exception as error:
+                    gate_failure = error
+                    raise
                 conn.sock.settimeout(max(.001, deadline - time.monotonic()))
                 conn.request(method, path, body=body, headers=headers)
                 conn.sock.settimeout(max(.001, deadline - time.monotonic()))
@@ -744,8 +764,9 @@ def first_uri(raw, prefixes=None):
     return inside[0], len(rows)
 
 
-def suite(state, ca, deadline, secret_reader=proc_read, transport_factory=Transport, wall=time.time, identity_check=None):
-    budget = Budget(deadline, before_request=identity_check)
+def suite(state, ca, deadline, secret_reader=proc_read, transport_factory=Transport, wall=time.time,
+          identity_check=None, before_send=None):
+    budget = Budget(deadline, before_request=identity_check, before_send=before_send)
     target, env = state["targets"], state["configuration"]
     transport = transport_factory(state["resolver"]["nameserver"], ca, budget)
     results = {"cases": {}, "secretsRead": 0, "southboundHttpRequests": 0}
@@ -850,7 +871,7 @@ def child_lease_check(args, state, deadline):
     installed_peer, _, _ = installed(args, state["r3"], I.Reader(), deadline=deadline)
     kernel = state["leaseKernel"]
     require(installed_peer.get("leaseKernel") == kernel, "C_R3_G3_PUBLICATION_CHANGED")
-    return installed_peer["leaseContext"][0], kernel
+    return installed_peer["leaseContext"]
 
 
 def probe_in_namespace(args, state, ca, deadline, netfd):
@@ -858,16 +879,29 @@ def probe_in_namespace(args, state, ca, deadline, netfd):
     # Live nft is observed in the host namespace, after the claim and fork.
     check_process(proof, boot_id)
     lease = child_lease_check(args, state, deadline)
+    kernel = state.get("leaseKernel")
 
     def check():
         check_process(proof, boot_id)
         if lease is not None:
-            g3_open(*lease)
+            g3_open(lease[0], kernel)
 
-    os.setns(netfd, 0)
-    require(os.stat("/proc/self/ns/net").st_ino == proof["namespaceInode"], "C_SEMANTIC_IDENTITY_DRIFT")
-    check()
-    return suite(state, ca, deadline, identity_check=check)
+    with nullcontext() if lease is None else open("/proc/thread-self/ns/net", "rb") as host:
+        def verify_before_send(request_deadline):
+            # The connected socket stays in the Semantic namespace. Only the
+            # calling thread returns to the host for the live nft read.
+            os.setns(host.fileno(), 0)
+            try:
+                require(g3_journal(*lease, deadline=request_deadline) == kernel,
+                        "C_R3_G3_PUBLICATION_CHANGED")
+            finally:
+                os.setns(netfd, 0)
+
+        os.setns(netfd, 0)
+        require(os.stat("/proc/self/ns/net").st_ino == proof["namespaceInode"], "C_SEMANTIC_IDENTITY_DRIFT")
+        check()
+        return suite(state, ca, deadline, identity_check=check,
+                     before_send=verify_before_send if lease is not None else None)
 
 
 def child_probe(state, ca, deadline, *, args=None):

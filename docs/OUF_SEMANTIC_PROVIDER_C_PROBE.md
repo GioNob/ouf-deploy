@@ -69,6 +69,7 @@ transport R3 installato. Il codice non contiene CID, IP, porte o alias del VPS.
 
 `--plan` ricontrolla l'identità e chiama l'osservatore R3 in sola lettura.
 L'inventario Docker usa gli `inspect` con timeout del percorso R3.
+I listati nft passano per una pipe con limite di output e timeout.
 Richiede entrambi i ruoli STARTED/live/running, supervisore ACTIVE con epoche e
 autorizzazione coerenti, lease LEASE_READY autorizzata e entrambe le tabelle
 inet/bridge per ruolo presenti. In caso contrario: HELD e zero richieste di
@@ -83,9 +84,11 @@ identità, osservazione R3, destinazione e limiti.
 
 Solo un processo figlio esegue `os.setns` sul descriptor del netns verificato.
 Il padre resta nel namespace originale. Nel figlio i core dump sono disabilitati.
-Il figlio verifica g3 nel namespace host dopo il claim, poi rilegge la
-selezione e il journal prima degli effetti della sonda, anche dopo l'ingresso
-nel namespace Semantic e prima dell'invio HTTP.
+Il figlio verifica g3 nel namespace host dopo il claim e rilegge la selezione
+e il journal prima degli effetti della sonda. Subito prima di ogni invio HTTP
+torna nel namespace host per verificare sigillo, ammissione e membri nft vivi,
+poi rientra nel namespace Semantic. Il controllo si applica anche a N4 dopo
+l'attesa di scadenza del token.
 Le risoluzioni A sono interrogazioni UDP dirette al primo nameserver di
 `/proc/<pid>/root/etc/resolv.conf`, senza resolver dell'host, search domain o
 fallback. Risposte troncate/malformate falliscono senza retry. La risoluzione

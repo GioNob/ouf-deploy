@@ -123,6 +123,8 @@ def fixture_entrypoint():
 
         def request(self, address, port, host, method, path, body=b"", token=None, *, southbound=False, sni, **_):
             self.budget.begin(southbound)
+            self.budget.check_send(time.monotonic() + self.budget.remaining())
+            api.need(os.stat("/proc/self/ns/net").st_ino == ns.st_ino, "VM_C_PROBE_NETNS")
             if host == "token.test":
                 raw = api.canonical({"access_token": self.token, "token_type": "Bearer", "expires_in": 900,
                                      "scope": ENV["WORKLOAD_SCOPE"]})

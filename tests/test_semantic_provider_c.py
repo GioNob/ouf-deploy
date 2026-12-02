@@ -1,12 +1,13 @@
 """Offline D-049 tests: synthetic credentials and loopback TLS only."""
 import base64
-from contextlib import redirect_stdout
+from contextlib import nullcontext, redirect_stdout
 import copy
 import http.server
 import io
 import json
 import os
 from pathlib import Path
+import selectors
 import shutil
 import socket
 import ssl
@@ -18,7 +19,7 @@ import threading
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch, Mock
+from unittest.mock import patch, Mock, mock_open
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -27,6 +28,7 @@ from test_semantic_lease_kernel_g3_boot import NOW
 from test_semantic_lease_kernel_g3_tick import Scenario as LeaseScenario
 from tools.semantic_lease_kernel_migration import boot_dispatcher as boot, g3_contract as g3, g3_journal as J
 from tools.semantic_provider_c import probe as C
+from tools.semantic_provider_r3 import lease_kernel_g3 as K, semantic_identity_v25 as S
 from tools.semantic_provider_r3.lease_kernel_g3 import Runtime as LeaseRuntime
 
 SECRET = "synthetic-secret-C-DO-NOT-RECORD"
@@ -523,12 +525,175 @@ class Contracts(unittest.TestCase):
         host_proof = {"leaseKernel": kernel, "leaseContext": (s.coordinator, files, s.head)}
         with (patch.object(C, "installed", return_value=(host_proof, (), {})) as installed,
               patch.object(C, "check_process"),
+              patch.object(C, "open", mock_open(), create=True),
               patch.object(C, "os", SimpleNamespace(setns=close_lease, stat=lambda _: SimpleNamespace(st_ino=42))),
               patch.object(C, "suite") as run):
             with self.assertRaisesRegex(C.I.A.OperationDenied, "G3_JOURNAL_DENIED"):
                 C.probe_in_namespace(args, probe_state, b"ca", 110, 9)
             installed.assert_called_once()
             run.assert_not_called()
+
+    def test_n4_does_not_send_when_live_g3_members_expire_during_wait_or_connect(self):
+        s, files, _, pair, lock = self.g3_scenario()
+        context = (s.coordinator, files, s.head)
+        kernel = C.g3_journal(*context)
+        publication_paths = (Path(s.coordinator["bootPointer"]), s.root / "journal", s.root / "admission")
+        publications = [path.read_bytes() for path in publication_paths]
+        probe_state = state()
+        probe_state["semantic"].update(bootId=NOW)
+        probe_state["semantic"]["generation"]["namespaceInode"] = 42
+        probe_state["leaseKernel"] = kernel
+        host_proof = {"leaseKernel": kernel, "leaseContext": context}
+        expired = copy.deepcopy(s.api.current)
+        for table in expired.values():
+            for entry in table["nftables"]:
+                if "set" in entry:
+                    entry["set"].pop("elem", None)
+        token = json.dumps({"access_token": jwt(1100), "token_type": "Bearer", "expires_in": 100}).encode()
+        rows = b'{"results":{"bindings":[{"resource":{"type":"uri","value":"https://example.test/item/1"}}]}}'
+        host, semantic = 7, 9
+        open_ns = mock_open()
+        open_ns.return_value.fileno.return_value = host
+        for when in ("wait", "connect", "still-live"):
+            with self.subTest(when=when):
+                ns, live, wall = host, s.api.current, 1000
+
+                def setns(fd, _):
+                    nonlocal ns
+                    ns = fd
+
+                def read_pair(_):
+                    self.assertEqual(ns, host)
+                    return live
+
+                def wait(_budget, _seconds):
+                    nonlocal live, wall
+                    self.assertEqual(ns, semantic)
+                    if when == "wait":
+                        live = expired
+                    wall = 1105
+
+                def connect(*_):
+                    nonlocal live
+                    self.assertEqual(ns, semantic)
+                    if when == "connect":
+                        live = expired
+                    return Mock()
+
+                def installed(*_, **kwargs):
+                    self.assertEqual(C.g3_journal(*context, deadline=kwargs["deadline"]), kernel)
+                    return host_proof, (), {}
+
+                def transport_factory(nameserver, ca, budget):
+                    transport = C.Transport(nameserver, ca, budget)
+                    transport.connect = connect
+                    transport.addresses = Mock(return_value=["127.0.0.1"])
+                    transport.tls = Mock(return_value=C.metadata(outcome="TLS_VERIFIED"))
+                    earlier = iter(((200, token), (200, rows), (200, b""), (401, b""), (401, b""),
+                                    (401, b""), (404, b""), (403, b""), (400, b"")))
+                    request = transport.request
+
+                    def send(*args, **kwargs):
+                        if wall == 1105:
+                            return request(*args, **kwargs)
+                        status, body = next(earlier)
+                        return C.metadata(status), body
+
+                    transport.request = send
+                    return transport
+
+                run_suite = C.suite
+                budget_init = C.Budget.__init__
+                pair.side_effect = read_pair
+                with (patch.object(C, "installed", side_effect=installed), patch.object(C, "check_process"),
+                      patch.object(C, "open", open_ns, create=True),
+                      patch.object(C, "os", SimpleNamespace(path=os.path, setns=setns,
+                                                           stat=lambda _: SimpleNamespace(st_ino=42))),
+                      patch.object(C.Budget, "__init__", lambda budget, deadline, **kw:
+                                   budget_init(budget, deadline, clock=C.time.monotonic, **kw)),
+                      patch.object(C.Budget, "wait", wait),
+                      patch.object(C.ssl, "create_default_context"), patch.object(C, "pem_certificates"),
+                      patch.object(C.http.client, "HTTPConnection") as http, patch.object(C.threading, "Timer"),
+                      patch.object(C.I, "public", wraps=C.I.public) as public,
+                      patch.object(C, "suite", side_effect=lambda *a, **kw: run_suite(
+                          *a, **kw, wall=lambda: wall, secret_reader=lambda *_: SECRET.encode(),
+                          transport_factory=transport_factory))):
+                    http.return_value.request.side_effect = lambda *a, **kw: self.assertEqual(ns, semantic)
+                    http.return_value.getresponse.return_value = SimpleNamespace(status=401, fp=None, length=0,
+                                                                                 read1=lambda _: b"")
+                    result = C.probe_in_namespace(object(), probe_state, b"ca", 110, semantic)
+                if when == "still-live":
+                    self.assertTrue(result["cases"]["N4"]["passed"], result)
+                    http.return_value.request.assert_called_once()
+                else:
+                    self.assertEqual(result["cases"]["N4"]["outcome"], "NOT_RUN", result)
+                    self.assertEqual(str(public.call_args.args[0]), g3.MEMBERS)
+                    self.assertEqual(result["southboundHttpRequests"], 0)
+                    http.return_value.request.assert_not_called()
+                self.assertEqual(ns, semantic)
+                self.assertEqual([path.read_bytes() for path in publication_paths], publications)
+        lock.assert_not_called()
+
+    def test_g3_nft_read_never_spools_to_disk(self):
+        s, _, _, _, _ = self.g3_scenario()
+        _, receipt = boot.sealed_receipt(s.coordinator["bootPointer"])
+        runtime = LeaseRuntime(receipt, s.coordinator, boot)
+        spawn = subprocess.Popen
+
+        def emit(argv, **kwargs):
+            child = spawn([sys.executable, "-I", "-B", "-c", 'print("{\\"nftables\\":[]}")'], **kwargs)
+            child.wait(timeout=5)
+            return child
+
+        # Windows selectors cannot register pipes. The child has already exited.
+        select_pipe = patch.object(selectors, "DefaultSelector") if os.name == "nt" else nullcontext()
+        with (patch.object(boot, "executable", return_value=s.owner["nftPath"]) as executable,
+              patch.object(tempfile, "TemporaryFile", side_effect=AssertionError("nft output spooled to disk")),
+              patch.object(subprocess, "Popen", side_effect=emit) as popen,
+              select_pipe as selector,
+              patch.object(C.R.V, "executable_hash", return_value=s.owner["nftPath"])):
+            if selector is not None:
+                selector.return_value.__enter__.return_value.select.return_value = [True]
+            self.assertEqual(runtime.read_nft(110, "tables"), {"nftables": []})
+            self.assertEqual(C.R.decode(C.R.command(s.owner["nftPath"], "a" * 64, ["-j", "list", "tables"], 10)),
+                             {"nftables": []})
+            observed = {"binding": {"hostIfindex": 4}}
+            row = {}
+            context = {"spec": {"table": "test_nft", "commands": {}, "profile": {"ipv4": "192.0.2.1"}},
+                       "nft": runtime.nft, "footprint": "test", "epochHash": S.semantic_digest(observed)}
+
+            def gate(_table, _profile, read, _observe):
+                self.assertEqual(boot.document(read(["-j", "-n", "list", "table", "inet", "test_nft"])),
+                                 {"nftables": []})
+                return Mock(read=Mock(return_value=([4], ["192.0.2.1"], ["192.0.2.1"])))
+
+            with (patch.object(S, "semantic_executable"), patch.object(S, "SemanticGate", side_effect=gate),
+                  patch.object(S, "semantic_observe", return_value=(observed, row))):
+                self.assertEqual(C.current_semantic(context), (observed, row))
+        self.assertEqual([call.kwargs["stdout"] for call in popen.call_args_list], [subprocess.PIPE] * 3)
+        self.assertEqual(executable.call_count, 2)
+
+    def test_nft_pipe_stops_and_reaps_on_limit_or_timeout(self):
+        argv = ["/nft", "-j", "list", "tables"]
+        for ready in (True, False):
+            with (self.subTest(ready=ready),
+                  patch.object(K.subprocess, "Popen") as popen,
+                  patch.object(K.selectors, "DefaultSelector") as selector,
+                  patch.object(K.os, "read", return_value=b"x" * 5) as read):
+                child = popen.return_value
+                child.poll.return_value = None
+                selector.return_value.__enter__.return_value.select.return_value = [True] if ready else []
+                opts = {"deadline": time.monotonic() + 10, "limit": 4, "env": {}}
+                if ready:
+                    self.assertEqual(K.read_output(argv, **opts), (None, b"x" * 5))
+                    read.assert_called_once_with(child.stdout.fileno(), 5)
+                else:
+                    with self.assertRaises(subprocess.TimeoutExpired):
+                        K.read_output(argv, **opts)
+                    read.assert_not_called()
+                child.stdout.close.assert_called_once()
+                child.kill.assert_called_once()
+                child.wait.assert_called_once()
 
     def test_endpoints_are_derived_from_profile_and_bound_transport(self):
         env = state()["configuration"]

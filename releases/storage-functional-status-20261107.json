@@ -7,7 +7,7 @@
   "status": "F1_PASS_WIDE_COMPONENTS_READY_DISCOVERY_ACTIVATION_PENDING",
   "leaseKernelTask63r": {
     "status": "LOCAL_CANDIDATE_VM_AND_A4_PENDING",
-    "contract": "Explicit probe inputs bind the current signed acceptance, boot selection, journal and seal. Read-only validation covers live nft membership and admission without acquiring the tick lock.",
+    "contract": "Explicit probe inputs bind the current signed acceptance, boot selection, journal and seal. The child checks live nft membership and admission in the host namespace before each HTTP send without acquiring the tick lock. nft listings use bounded pipes.",
     "guide": "docs/OUF_PLATFORM_REBOOT.md#a4-g3--sonda-c",
     "vmCase": "g3/governed-stop",
     "vmCoverage": "C CLI plan and apply on both boots with live nft and network namespace, synthetic R3 and application bindings, including stale index and plan denials",

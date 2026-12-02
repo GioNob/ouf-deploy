@@ -804,3 +804,7 @@ Il candidato lega l'indice C all'acceptance della testa autenticata e il journal
 ## 2 dicembre 2026 · sprint-03/63r-b · correzioni della review C
 
 La sonda verifica sigillo, ammissione e membri vivi senza acquisire il lock comune. Al cambio di pubblicazione ripete il campione e il figlio rilegge il lease prima di iniziare. Il runbook A4 verifica la custodia della directory delle ricevute. `g3/governed-stop` esegue la CLI plan/apply sui due boot e controlla i dinieghi di indice e piano precedenti. La qualifica VM e A4 resta pendente. [Contratto sonda C](OUF_SEMANTIC_PROVIDER_C_PROBE.md)
+
+## 2 dicembre 2026 · sprint-03/63r-c · verifica prima dell'invio HTTP
+
+Il figlio rilegge nft nel namespace host entro il termine della richiesta. Le regressioni riproducono la scadenza dei membri durante l'attesa di N4 e durante la connessione, con le pubblicazioni g3 ferme e zero invii N4. I listati nft sono letti via pipe con limite e timeout. La prova VM resta pendente. [Contratto sonda C](OUF_SEMANTIC_PROVIDER_C_PROBE.md)

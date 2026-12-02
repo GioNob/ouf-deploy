@@ -2,7 +2,7 @@
 
 ## Sprint 03/63r · sonda C per A4 su g3
 
-La revisione 63r-b verifica il lease g3 senza acquisire il lock comune. Controlla sigillo, ammissione e membri nft, poi rilegge la selezione prima degli effetti nel figlio. Il caso VM `g3/governed-stop` invoca plan e apply della CLI sui due boot e verifica il diniego dell'indice e del piano precedenti. Restano aperte la ricevuta VM e la qualifica A4 sul VPS. [Blocchi A4 g3](OUF_PLATFORM_REBOOT.md#a4-g3--sonda-c)
+La revisione 63r-c ricontrolla sigillo, ammissione e membri nft nel namespace host prima di ogni invio HTTP, anche dopo l'attesa di N4. La sonda legge i listati nft via pipe con limite e timeout, senza acquisire il lock comune. Il caso VM `g3/governed-stop` invoca plan e apply della CLI sui due boot e verifica il diniego dell'indice e del piano precedenti. Restano aperte la ricevuta VM e la qualifica A4 sul VPS. [Blocchi A4 g3](OUF_PLATFORM_REBOOT.md#a4-g3--sonda-c)
 
 ## Sprint 03/63n · scenari g3 nel banco VM
 
