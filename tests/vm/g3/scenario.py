@@ -508,12 +508,20 @@ def pre(case):
         stage(cgroups, stage_assets())
     else:
         stage(cgroups)
+    cgroups = create_cohort()
+    details = {}
+    if case == "compose-site":
+        from compose_site import run as compose_site
+
+        details["composeSite"] = compose_site(Path("/etc/g3-vm-compose-site"), ROOT / "source", IMAGE)
+    stage(cgroups)
     install_units()
     install_refresh_import()
     coordinator, owner = load_context()
     baseline = snapshot()
     details = {}
     if case in ("governed-stop", "active-reboot", "lease-ready-reset", "live-observer"):
+    if case in ("governed-stop", "active-reboot", "lease-ready-reset"):
         details["start"] = start(coordinator, owner)
         details["activeObservation"] = snapshot()
     if case in ("governed-stop", "live-observer"):
@@ -546,6 +554,8 @@ def pre(case):
                    and details["operateStop"]["dockerStopRequests"] == len(ROLES)
                    and stop_matches(details["stop"], active, after["digests"]["journal"])
                    and after["nft"] == baseline["nft"] and after["digests"]["seal"] == baseline["digests"]["seal"])
+    if case == "compose-site":
+        case_ok = case_ok and details["composeSite"]["passed"]
     return after, details, {
         "A3-VM-G3-BASELINE": Path("/proc/1/comm").read_text().strip() == "systemd"
         and empty(baseline) and stopped(baseline)
@@ -756,6 +766,8 @@ def post(case, receipt):
             denied_replacement, details["replacement"] = replacement(coordinator)
             case_ok = case_ok and denied_replacement
             after = snapshot()
+        if case == "compose-site":
+            case_ok = case_ok and pre_receipt["details"]["composeSite"]["passed"] is True
     receipt["observation"] = after
     checks["A3-VM-G3-CASE"] = case_ok
 

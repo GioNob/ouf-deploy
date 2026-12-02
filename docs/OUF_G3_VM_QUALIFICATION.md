@@ -43,6 +43,19 @@ Per D-082 registrare nella matrice ID, caso, fase, data UTC, commit, link al run
 ## Scenari del kernel g3
 
 Gli otto casi eseguono il dispatcher sigillato. Il servizio guard e `ExecStartPre` di Docker chiamano lo stesso dispatcher e devono riuscire entrambi. Sette casi partono con g3 già selezionata e conservano la selezione fra i boot. Il caso del CAS parte con g2 e cambia la selezione durante la ripresa nel secondo boot.
+`g3/compose-site` verifica il composer 63q prima del normale percorso di
+reboot g3. Usa una testa g2 firmata con una chiave effimera, una closure g2
+completa, i due ingressi systemd e due CID Docker vivi su cgroup v2. Confronta
+le foglie con `/proc`, verifica i due JSON e l'impronta mostrata all'operatore.
+Prova i dinieghi per claim duplicato, closure incompleta, contesa dei lock,+drift di `ExecStartPre` e gerarchia cgroup nascosta. Un proxy Unix conta le
+richieste al vero Engine e `strace` verifica i percorsi scritti dal composer,
+compresi i temporanei previsti dalla verifica delle firme. Le prove di
+sostituzione controllano il binario e la directory già aperti. Si avvia con
+`bash tests/vm/run-scenario.sh g3/compose-site`.
+I test portabili del composer sono in
+`tests/test_semantic_lease_kernel_g3_site_composer.py`.
+
+I sette casi eseguono il dispatcher sigillato. Il servizio guard e `ExecStartPre` di Docker chiamano lo stesso dispatcher e devono riuscire entrambi. Sei casi partono con g3 già selezionata e conservano la selezione fra i boot. Il caso del CAS parte con g2 e cambia la selezione durante la ripresa nel secondo boot.
 
 Nei casi con g3 già selezionata, la fixture pubblica `initialSeal` sul primo boot e fornisce epoche di test e risoluzioni DNS. `g3/live-observer` usa una catena firmata. Gli altri casi usano testa e successione per digest. Il servizio R3 pubblica lo stato persistente. Il tick g3 apre il lease e il coordinatore R3 lo chiude. L’immagine locale dei container nasce da BusyBox statico installato via APT. Docker crea due CID con restart policy `no` e rete `none`. Il runtime OCI dei due CID invoca il gate prima di `runc create`. Il guard osserva i loro cgroup reali. Un terzo container con il runtime ordinario verifica la readiness via HTTP sulla propria loopback.
 

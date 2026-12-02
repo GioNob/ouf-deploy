@@ -2,6 +2,7 @@ ops/vps/r3-g3-delivery.sh
 ops/vps/r3-g3-delivery.py
 ops/vps/r3-g3-delivery.sources
 scripts/observe-semantic-lease-kernel-g3.py
+scripts/compose-semantic-lease-kernel-g3.py
 tools/semantic_lease_kernel_migration/boot_dispatcher.py
 scripts/probe-semantic-provider-c.py
 tests/test_semantic_b1_acceptance.py
@@ -16,6 +17,7 @@ tools/semantic_lease_kernel_migration/g3_reconcile.py
 tools/semantic_lease_kernel_migration/migration.py
 tools/semantic_lease_kernel_migration/native.py
 tools/semantic_lease_kernel_migration/native_g3.py
+tools/semantic_lease_kernel_migration/site_composer.py
 tools/semantic_lease_kernel_migration/transition_g3.py
 tools/semantic_provider_c/probe.py
 tools/semantic_provider_r3/compose.py

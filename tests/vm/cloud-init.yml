@@ -18,3 +18,4 @@ packages:
   - openssl
   - strace
   - util-linux
+  - strace
