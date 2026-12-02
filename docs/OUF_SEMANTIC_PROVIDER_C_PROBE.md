@@ -33,7 +33,19 @@ il puntatore (solo percorso, privo di segreti) insieme alla consegna e alle
 evidenze. Al ripristino verifica percorso, proprietà root e impronte della
 consegna con il piano conservato. Un apply consumato resta storico.
 
-Il peer `semanticPeer` è riconciliato con `preparationA` del manifest di
+Per g3 usare l'entry point Python della consegna completa A4 e `--inputs`
+esplicito. Partire dall'indice della testa corrente e aggiungere
+`files.coordinationJournal` con percorso e SHA-256 dei byte correnti
+`LEASE_READY`. La sonda confronta `files.coordinator` e il percorso del
+journal con i binding del supervisore installato. Verifica selezione, testa,
+boot, sigillo locale, ricevuta di ammissione e membri vivi della coppia nft.
+Le riletture di identità dei file rilevano anche un tick che ripubblica gli
+stessi byte del journal. La sonda lascia al writer il lock comune.
+Plan, apply e readback rileggono testa e runtime. Il plan lega selezione,
+boot, journal e sigillo. Dopo un reboot riaprire il lease e preparare un
+nuovo indice e un nuovo plan. [Blocchi A4 g3](OUF_PLATFORM_REBOOT.md#a4-g3--sonda-c)
+
+Nelle composizioni anteriori a v25 il peer `semanticPeer` è riconciliato con `preparationA` del manifest di
 accettazione, il cui hash deve coincidere con l'autorizzazione R3 corrente.
 Il manifest A2 deve contenere lo stesso peer. Il runtime installato, i suoi
 loader e il preparer da cui proviene il binding del comando `ip` sono verificati
@@ -41,6 +53,8 @@ come in `operate.observe`. Si riusa `verify_peer` del preparatore del profilo P:
 PID, startTicks, device/inode del netns, boot ID, endpoint Docker e collegamento
 veth reciproco al bridge devono coincidere. CID, immagine e StartedAt vengono
 ricontrollati. Drift: `HELD`, `C_SEMANTIC_IDENTITY_DRIFT`.
+Da v25 la sonda usa la dichiarazione Semantic e il transport del runtime
+installato, il driver dell'epoca viva e il binding del supervisore.
 
 Le sole variabili copiate da inspect sono le sette `OUF_SCHEMA_GOV_`:
 `GATEWAY_BASE_URL`, `SEARCH_PATH`, `FETCH_PATH`, `TOKEN_ENDPOINT`, `CLIENT_ID`,
@@ -54,6 +68,8 @@ transport R3 installato. Il codice non contiene CID, IP, porte o alias del VPS.
 ## Plan e apply
 
 `--plan` ricontrolla l'identità e chiama l'osservatore R3 in sola lettura.
+L'inventario Docker usa gli `inspect` con timeout del percorso R3.
+I listati nft passano per una pipe con limite di output e timeout.
 Richiede entrambi i ruoli STARTED/live/running, supervisore ACTIVE con epoche e
 autorizzazione coerenti, lease LEASE_READY autorizzata e entrambe le tabelle
 inet/bridge per ruolo presenti. In caso contrario: HELD e zero richieste di
@@ -68,6 +84,11 @@ identità, osservazione R3, destinazione e limiti.
 
 Solo un processo figlio esegue `os.setns` sul descriptor del netns verificato.
 Il padre resta nel namespace originale. Nel figlio i core dump sono disabilitati.
+Il figlio verifica g3 nel namespace host dopo il claim e rilegge la selezione
+e il journal prima degli effetti della sonda. Subito prima di ogni invio HTTP
+torna nel namespace host per verificare sigillo, ammissione e membri nft vivi,
+poi rientra nel namespace Semantic. Il controllo si applica anche a N4 dopo
+l'attesa di scadenza del token.
 Le risoluzioni A sono interrogazioni UDP dirette al primo nameserver di
 `/proc/<pid>/root/etc/resolv.conf`, senza resolver dell'host, search domain o
 fallback. Risposte troncate/malformate falliscono senza retry. La risoluzione

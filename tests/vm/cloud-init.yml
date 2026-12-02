@@ -1,0 +1,20 @@
+#cloud-config
+users:
+  - name: vmtest
+    lock_passwd: true
+    shell: /bin/bash
+    sudo: 'ALL=(ALL) NOPASSWD:ALL'
+    ssh_authorized_keys:
+      - '@PUBLIC_KEY@'
+ssh_pwauth: false
+disable_root: true
+package_update: true
+packages:
+  - docker.io
+  - nftables
+  - python3
+  - git
+  - busybox-static
+  - openssl
+  - strace
+  - util-linux

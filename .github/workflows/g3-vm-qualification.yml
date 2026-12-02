@@ -1,0 +1,152 @@
+name: G3 VM qualification
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/g3-vm-qualification.yml'
+      - 'tests/vm/**'
+      - 'tests/test_g3_vm_harness.py'
+      - 'tests/test_r3_g3_delivery.py'
+      - 'ops/vps/r3-g3-delivery.*'
+      - 'tests/test_semantic_lease_kernel_g3_observer.py'
+      - 'scripts/observe-semantic-lease-kernel-g3.py'
+      - 'tests/test_semantic_lease_kernel_g3_site_composer.py'
+      - 'docs/OUF_G3_VM_QUALIFICATION.md'
+      - 'scripts/compose-semantic-lease-kernel-g3.py'
+      - 'tools/semantic_lease_kernel_migration/**'
+      - 'tools/semantic_provider_c/probe.py'
+      - 'scripts/probe-semantic-provider-c.py'
+      - 'tools/semantic_provider_r3/compose.py'
+      - 'tools/semantic_provider_r3/install_common.py'
+      - 'tools/semantic_provider_r3/lease_kernel_g3.py'
+      - 'tools/semantic_provider_r3/lease_renewal_overlay_v18.py'
+      - 'tools/semantic_provider_r3/lease_transition_overlay.py'
+      - 'tools/semantic_provider_r3/lease_transition_runtime.py'
+      - 'tools/semantic_provider_r3/operate.py'
+      - 'tools/semantic_provider_r3/upgrade.py'
+      - 'tools/semantic_provider_r3/volatile_restore.py'
+      - 'tools/semantic_provider_operation/*g3.py'
+      - 'tools/semantic_provider_operation/authorization.py'
+      - 'tools/semantic_provider_operation/epochs.py'
+      - 'tools/semantic_provider_operation/lease_supervisor_v2.py'
+      - 'tools/semantic_provider_operation/supersede_gate.py'
+      - 'tools/semantic_provider_routes/routes.py'
+      - 'tools/semantic_runtime_v52/semantic_provider_docker_runtime_v52.py'
+      - 'tools/semantic_authority_mandates/mandates.py'
+      - 'tools/semantic_cohort_admission/cohort-draft/tools/materialize_southbound_kernel*.py'
+      - 'tools/semantic_lease_recovery/materialize_southbound_lease_refresh_v2.py'
+
+permissions:
+  contents: read
+
+jobs:
+  qualify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario:
+          - r058/a
+          - r058/b
+          - r058/c
+          - g3/governed-stop
+          - g3/active-reboot
+          - g3/lease-ready-reset
+          - g3/double-invocation
+          - g3/nft-before-pointer-cas
+          - g3/revoked-head
+          - g3/live-observer
+          - g3/same-boot-replacement
+          - g3/compose-site
+    env:
+      SCENARIO: ${{ matrix.scenario }}
+      APT_PACKAGES: qemu-system-x86 qemu-utils cloud-image-utils genisoimage debian-keyring acl
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Select ephemeral directories
+        id: cache_keys
+        shell: bash
+        run: |
+          mkdir -m 700 "$RUNNER_TEMP/g3-vm" "$RUNNER_TEMP/receipts"
+          echo "VM_WORK=$RUNNER_TEMP/g3-vm" >> "$GITHUB_ENV"
+          echo "VM_RESULTS=$RUNNER_TEMP/receipts" >> "$GITHUB_ENV"
+          image_sha512=$(bash tests/vm/fetch-image.sh --sha512)
+          packages_sha256=$(printf '%s\n' "$APT_PACKAGES" | sha256sum | cut -d ' ' -f1)
+          echo "image=g3-vm-qcow2-$image_sha512" >> "$GITHUB_OUTPUT"
+          echo "packages=g3-vm-deb-${ImageOS}-${ImageVersion}-$packages_sha256" >> "$GITHUB_OUTPUT"
+      - name: Verify offline harness, delivery, observer and composer
+        run: |
+          python3 -I -B -m unittest discover -s tests -p 'test_g3_vm_harness.py'
+          python3 -I -B -m unittest discover -s tests -p 'test_r3_g3_delivery.py'
+          sudo python3 -I -B -m unittest discover -s tests -p 'test_semantic_lease_kernel_g3_observer.py'
+          python3 -I -B -m unittest discover -s tests -p 'test_semantic_lease_kernel_g3_site_composer.py'
+      - name: Restore cloud image cache
+        id: cloud_image
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: ${{ env.VM_WORK }}/debian-13-generic-amd64.qcow2
+          key: ${{ steps.cache_keys.outputs.image }}
+      - name: Restore Ubuntu package cache
+        id: ubuntu_packages
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: ${{ env.VM_WORK }}/apt-cache/*.deb
+          key: ${{ steps.cache_keys.outputs.packages }}
+      - name: Prepare authenticated packages and cloud image
+        timeout-minutes: 20
+        shell: bash
+        run: |
+          apt_cache="$VM_WORK/apt-cache"
+          apt_archives=/var/cache/apt/g3-vm-archives
+          mkdir -p "$apt_cache"
+          sudo install -d -m 755 "$apt_archives"
+          read -r -a packages <<< "$APT_PACKAGES"
+          apt=(sudo apt-get -o Acquire::Retries=2)
+          install_options=(-o Dir::Cache::archives="$apt_archives" -y --no-install-recommends)
+          "${apt[@]}" -o APT::Update::Error-Mode=any update -qq
+
+          # APT can reuse an archive by size alone. Check restored bytes against the signed indexes first.
+          "${apt[@]}" "${install_options[@]}" -o Acquire::ForceHash=sha256 --print-uris \
+            install "${packages[@]}" > "$VM_WORK/apt-uris"
+          while read -r _ name _ hash; do
+            cached="$apt_cache/$name"
+            if [[ "$hash" =~ ^SHA256:[[:xdigit:]]{64}$ && -f "$cached" && ! -L "$cached" ]] &&
+              printf '%s  %s\n' "${hash#SHA256:}" "$cached" | sha256sum --check --status; then
+              sudo install -m 644 -- "$cached" "$apt_archives/$name"
+            fi
+          done < "$VM_WORK/apt-uris"
+
+          "${apt[@]}" "${install_options[@]}" install "${packages[@]}"
+          find "$apt_archives" -maxdepth 1 -type f -name '*.deb' \
+            -exec cp --remove-destination -t "$apt_cache" -- {} +
+          if [[ -c /dev/kvm ]]; then sudo setfacl -m "u:$(id -un):rw" /dev/kvm; fi
+          bash tests/vm/fetch-image.sh
+      - name: Save verified cloud image cache
+        if: steps.cloud_image.outputs.cache-hit != 'true'
+        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: ${{ env.VM_WORK }}/debian-13-generic-amd64.qcow2
+          key: ${{ steps.cache_keys.outputs.image }}
+      - name: Save Ubuntu package cache
+        if: steps.ubuntu_packages.outputs.cache-hit != 'true'
+        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: ${{ env.VM_WORK }}/apt-cache/*.deb
+          key: ${{ steps.cache_keys.outputs.packages }}
+      - name: Exercise two guest boots
+        timeout-minutes: 20
+        run: bash tests/vm/run-scenario.sh "$SCENARIO"
+      - name: Report checks
+        if: always()
+        run: python3 tests/vm/receipts.py "$SCENARIO" "$VM_RESULTS" >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: g3-vm-${{ strategy.job-index }}
+          path: ${{ runner.temp }}/receipts/
+          if-no-files-found: error

@@ -296,3 +296,141 @@ delle sorgenti nell'adapter e test nativi/portabili. La sola riga nella tabella
 delle politiche non consegna un nuovo passo. Conservare i byte di compilatori,
 runner e dispatcher pubblicati. Una variante incompatibile del dispatcher
 richiede una nuova conversione governata, senza sovrascrivere il file v1.
+
+## Transizione 2→3 · D-114
+
+Il candidato 63l riusa il dispatcher selezionato e il manifesto di installazione
+g2. Il percorso `--to-generation 3` aggiunge `--g3-profile` e
+`--g3-profile-sha256`. Il profilo privato lega `cohortCgroups` ai due ruoli,
+`tickSeconds`, `renewalMarginSeconds`, `applyBudgetSeconds` e
+`reconcileObserver` come binding percorso/digest. I percorsi di selezione e
+custodia provengono dal manifesto e dalle directory della migrazione.
+
+#### Comporre gli input privati della finestra
+
+Prima dello stop, da Linux come root, eseguire il composer dalla consegna
+qualificata. Usare una directory `$ST` esistente, root:root `0700`, senza
+`site.json` o `g3-profile.json`. Indicare le radici di ricerca dei claim
+installati con `--claim-root`, ripetibile. La scansione è ricorsiva, salta i
+link alle directory e richiede un solo claim per sequenza e digest della
+testa autenticata, con un solo indice chiamato `inputs.json`.
+
+```bash
+"$PYTHON" -I -B "$SOURCE/scripts/compose-semantic-lease-kernel-g3.py" \
+  --output-directory "$ST" --claim-root "$CLAIMS" \
+  --delivery "$DELIVERY" --delivery-manifest "$MANIFEST" "$MANIFEST_SHA256" \
+  --reconcile-observer "$OBSERVER" "$OBSERVER_SHA256" \
+  --window "$WINDOW_RECEIPT" "$WINDOW_SHA256" \
+  --opens-at "$OPENS_AT" --closes-at "$CLOSES_AT" \
+  --tick-seconds "$TICK" --renewal-margin-seconds "$MARGIN" \
+  --apply-budget-seconds "$APPLY_BUDGET"
+```
+
+Il composer usa il wrapper installato e la configurazione R3 vincolata
+dalla testa per individuare Python. Riconcilia Docker e systemctl tra
+claim e configurazione di autostart, da cui legge anche il binding del
+risultato volatile e la sua directory sorgente. Il puntatore coordinato
+lega l'owner firmato e la ricevuta g2 con la closure completa. Il composer
+verifica i comandi caricati di guard e `ExecStartPre` Docker, la visibilità
+della gerarchia cgroup host e il `ReadWritePaths` del guard. Le letture
+`docker inspect` usano il socket vincolato e un timeout. Il composer esegue
+i binari verificati dai rispettivi descrittori.
+`--help` elenca gli override dei percorsi installati e di `unshare`.
+
+Il manifest di consegna 63o e l'osservatore 63p entrano come binding di
+byte. L'osservatore deve risultare eseguibile. Il composer verifica la
+ricevuta operatore contro i due orari Unix UTC espliciti e può preparare i
+file prima dell'apertura della finestra. Il blocco 02 conserva la verifica
+del contenuto della consegna e la rilettura live. A4 usa una finestra e input
+propri.
+
+Il composer prende in modo non bloccante i lock dei CID in ordine, il lock
+della directory delle autorizzazioni e il lock del coordinatore. Conferma
+testa e selezione sotto lock e li mantiene fino alla pubblicazione. Pubblica
+due JSON canonici root:root `0600` tramite il descrittore della directory
+verificata, senza sovrascrivere i nomi. `site.json` è pubblicato per ultimo
+e lega l'hash del profilo.
+Custodire il riepilogo su stdout e approvare l'impronta SHA-256 dei byte
+esatti di `site.json` dopo la review. Un'interruzione può lasciare il solo
+profilo completo. Conservare quella directory e ripetere in una nuova.
+
+Il plan usa un netns separato per l'impronta indipendente. L'apply approvato
+con `--plan-sha256` pubblica prima l'inibizione di start e rinnovo con una
+copia del piano approvato. Poi pubblica `plan.json`, crea la coppia vuota g3
+accanto a quella g2 e pubblica il candidato owner. Se il processo si ferma
+prima di `plan.json`, apply e restore recuperano il piano dall'inibizione.
+`--switch` con lo stesso digest richiede N+1 corrente, completa il journal
+iniziale, il profilo di boot e la ricevuta, poi verifica i binding sotto
+lock prima del CAS. La ripresa riusa i byte pubblicati. `--restore` verifica
+N e i dati g2 originali prima di rimuovere la coppia candidata e chiudere
+l'inibizione. `--finalize` richiede l'upgrade osservato e il lease quiescente.
+
+### Emissione e upgrade R3
+
+Per la composizione R3 dalla versione 25, il manifest sostituisce
+`migrationPlan`, `migrationReceipt`, `generationReceipt`, `bootPointer` e
+`coordinationJournal` con `leaseTransitionPlan` e `leaseTransitionStage`.
+Questi due input sono i byte di `plan.json` e `staged.json` nel claim della
+direzione scelta. `coordinator` e `settings.coordinatorBinding` indicano
+l'owner candidato. `compose.transition_inputs` restituisce l'insieme dei file
+e il set di sorgenti richiesti. La testa firma la proiezione e l'impronta g3
+indipendenti. La ricevuta di boot si completa dopo la firma perché include
+il digest della testa autenticata.
+
+1. Usare l'issuer R3 con `--supersede --lease-transition --plan`. Conservare
+   il digest e applicare con `--apply --plan-sha256`, con i medesimi input.
+   L'issuer rende durevoli il claim e la firma preparata prima di pubblicare
+   payload e firma in catena. Prepara i temporanei nella radice di
+   installazione, fuori dalla directory delle autorizzazioni. Dopo
+   un'interruzione ripresentare lo stesso comando di apply. Solo l'issuer,
+   sotto lock, può autenticare il
+   predecessore di un payload parziale che coincide con il claim.
+2. Eseguire `--switch` della migrazione con il digest della migrazione. Il
+   CAS confronta il puntatore, la testa corrente e la ricevuta durevole.
+3. Eseguire l'upgrade R3 con `--lease-transition --plan`, quindi
+   `--apply --plan-sha256` con il digest dell'upgrade. Un apply ripetuto
+   conferma i documenti pubblicati e distingue unità e wrapper già
+   sostituiti. I controlli richiedono la generazione firmata selezionata e
+   la coorte ferma in entrambe le direzioni.
+4. Se il guard ha pubblicato `BLOCKED`, ottenere la riconciliazione g3 di
+   questo boot. Eseguire `--finalize` della migrazione con il suo digest.
+   Usare in `--wrapper-sha256` il digest `wrapperAfter` della ricevuta di upgrade.
+   Lo start governato segue il completamento. Il supervisore g3 usa la
+   politica firmata, il sigillo locale e le scadenze DNS assolute. Il
+   supervisore g2 del ritorno usa il journal e la verifica g2.
+
+### Ritorno D-080
+
+Con N corrente, `--restore` richiede l'originale g2 quiescente, compresi
+closure e handle del sigillo. In presenza di un payload parziale riprendere
+prima l'emissione. Da N+1 corrente `--restore` restituisce
+`LEASE_KERNEL_REVERSE_SUCCESSOR_REQUIRED`, anche se il primo CAS è ancora
+pendente.
+
+Fermare R3 se il candidato è in esercizio. Usare il manifesto e le directory
+della transizione 2→3 con `--to-generation 3 --operation return` e fornire
+`--return-directory` e `--return-generation-directory` per il nuovo claim
+e la closure g2. `--plan` verifica la coorte e osserva il sigillo. L'apply
+con il digest prepara g2 e ricrea la coppia vuota se serve, riusando il
+compilatore custodito. La directory della closure g2 deve rientrare nei
+percorsi scrivibili dal guard di boot. N+2 succede a N+1 e firma l'owner e il sigillo esatto
+g2. Seguire emissione, `--switch`, upgrade e `--finalize` per il ritorno.
+Finalize conserva le chiusure, ritira la coppia candidata e rimuove
+l'inibizione. Il wrapper R3 può essere ancora sulla versione N quando la
+testa N+1 è corrente. L'upgrade del ritorno verifica i collegamenti della
+catena e la closure effettivamente installata.
+
+L'emittente e il CAS inverso rileggono entrambi i listati g2. Se il reboot
+cambia il sigillo prima della firma di N+2, l'emittente rifiuta il tentativo.
+Preparare un nuovo piano in directory distinte. La testa resta N+1 e N+2
+firma il sigillo corrente. Se il sigillo cambia dopo N+2, il CAS risponde
+`LEASE_KERNEL_REVERSE_SEAL_CHANGED`.
+Preparare un nuovo plan di ritorno in directory distinte. N+3 deve
+succedere a N+2 e firmare il sigillo corrente. I file e il binding di N+2
+rimangono nella catena.
+
+Le prove portabili iniettano interruzioni su payload, firma, pubblicazione
+versionata, sostituzione di unità e wrapper, CAS e finalize. Il ciclo
+D-080 usa le stesse fixture nft e i file lasciati dalla transizione. Le
+prove di rete e sistema del passo 4 richiedono il banco Linux con Docker,
+systemd e due boot reali.

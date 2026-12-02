@@ -1,0 +1,18 @@
+{
+  "cases": {
+    "governed-stop": "clean",
+    "active-reboot": "clean",
+    "lease-ready-reset": "reset",
+    "double-invocation": "clean",
+    "nft-before-pointer-cas": "reset",
+    "revoked-head": "clean",
+    "live-observer": "clean",
+    "same-boot-replacement": "clean",
+    "compose-site": "clean"
+  },
+  "observe": true,
+  "pre": ["A3-VM-G3-BASELINE", "A3-VM-G3-PRECONDITION"],
+  "post": [
+    "A3-VM-G3-RESIDUE", "A3-VM-G3-DOCKER", "A3-VM-G3-CLOSED", "A3-VM-G3-CASE"
+  ]
+}

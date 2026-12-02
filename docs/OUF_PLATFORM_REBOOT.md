@@ -24,6 +24,9 @@ nuova coppia di ricevute, per il kernel approvato (D-061 punto 2, D-094).
 - Verificare Python ≥ 3.11, `jq`, accesso dell'utente ordinario a Docker, systemd,
   dpkg e al filesystem delle ricevute. Provare il solo comando R3 ammesso con
   `sudo -n`, interprete e lettore fissati. [Lettori R3](OUF_R3_READERS.md)
+- Per g3 qualificare anche il plan della sonda C sul boot iniziale, con la
+  consegna completa al pin A4 e un indice esplicito preparato come sotto.
+  Conservare il risultato con il baseline. [Sonda C g3](#a4-g3--sonda-c)
 
 Se un prerequisito obbligatorio manca, rinviare il reboot. Le ricevute e gli output
 dei lifecycle sono in custodia privata dell'operatore (D-065). Il lettore scrive
@@ -207,6 +210,107 @@ r3() { AZIONE="$1" bash "$R3" "$2" "${@:3}"; }
     stessa custodia. Su errore aprire la diagnosi applicativa e trattenere il
     passaggio al kernel nuovo. Registrare insieme esito MCP, confronto e
     ricevute dei quattro apply.
+
+### A4 g3 · sonda C
+
+Dopo il confronto `PASS` e lo start governato, attendere supervisore `ACTIVE`,
+epoche vive e lease `LEASE_READY`. Preparare un indice privato per questo
+boot partendo dall'indice di emissione/upgrade della **testa corrente**.
+Per N+1 D-114 usare l'indice dell'upgrade avanti, per esempio
+`r3-forward.json` nel fascicolo. La relativa acceptance deve avere il
+digest firmato da N+1. La sonda lo verifica attraverso i loader installati.
+
+Nel blocco seguente valorizzare `C_DELIVERY` con la radice della consegna
+verificata, `C_PYTHON` con il suo interprete Python ≥ 3.12, `C_HEAD_INDEX`
+e `C_HEAD_INDEX_SHA256` con il binding dall'upgrade, `C_RECEIPTS` con la
+directory privata di questa rilevazione e `C_SNAPSHOTS` con la radice
+deploy-snapshots ammessa dalla sonda. Predisporre l'array Bash `C_RUNTIME`
+con `--install-root`, wrapper corrente, Docker e socket, systemctl e
+nft, con i rispettivi digest. Aggiungere `--southbound-ca` e il digest del
+bundle approvato. Usare gli stessi binding per plan e apply.
+[Argomenti della sonda](OUF_SEMANTIC_PROVIDER_C_PROBE.md#input-e-custodia)
+
+```bash
+set -euo pipefail
+umask 077
+set -C
+C_OUT=$C_SNAPSHOTS/semantic-provider-c-probe-$(date -u +%Y%m%dT%H%M%SZ)
+"$C_PYTHON" -I -B - "$C_DELIVERY" "$C_HEAD_INDEX" "$C_HEAD_INDEX_SHA256" "$C_RECEIPTS" "$C_OUT" <<'PY'
+import sys
+
+source, index_path, index_digest, receipts, output = sys.argv[1:]
+sys.path.insert(0, source)
+from tools.semantic_lease_kernel_migration import boot_dispatcher as B, g3_journal as J
+from tools.semantic_provider_r3 import compose as C
+
+receipts = B.safe(receipts)
+J.private_directory(B, receipts)
+index = C.document(B.private(index_path, index_digest))
+files = index["files"]
+ref = files["coordinator"]
+owner = B.document(B.private(ref["path"], ref["sha256"]))
+path = owner["journalFile"]
+raw = B.private(path)
+journal = B.document(raw)
+B.need(journal["generation"] == 3 and journal["owner"] == ref["sha256"]
+       and journal["bootId"] == J.current_boot_id() and journal["state"] == "LEASE_READY"
+       and journal["leaseAuthorized"] is True and journal["startAuthorized"] is False,
+       "A4_C_CURRENT_JOURNAL_REQUIRED")
+files["coordinationJournal"] = {"path": path, "sha256": B.sha(raw)}
+payload = C.canonical(index)
+B.write_once(receipts / "c-inputs.json", payload)
+B.write_once(receipts / "c-inputs.sha256", (B.sha(payload) + "\n").encode("ascii"))
+B.write_once(receipts / "c-output", (output + "\n").encode("ascii"))
+PY
+```
+
+Il fascicolo conserva l'indice di transizione e l'indice della sonda in due
+file. La directory della rilevazione deve esistere con proprietà `root:root`
+e modo `0700`. Ogni antenato deve essere una directory posseduta da root,
+senza symlink né scrittura per gruppo o altri. Se il rinnovo è in corso,
+riprendere la preparazione a lease stabile.
+Per preflight e post-reboot usare directory di rilevazione distinte. Dopo
+il reboot il guard e la riconciliazione devono aver qualificato il boot
+corrente e lo start deve aver riaperto il lease prima di preparare l'indice.
+
+```bash
+c_receipt_directory() {
+  "$C_PYTHON" -I -B - "$C_DELIVERY" "$C_RECEIPTS" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+from tools.semantic_lease_kernel_migration import boot_dispatcher as B, g3_journal as J
+J.private_directory(B, B.safe(sys.argv[2]))
+PY
+}
+c_probe() {
+  local i=$C_RECEIPTS/c-inputs.json
+  "$C_PYTHON" -I -B "$C_DELIVERY/scripts/probe-semantic-provider-c.py" \
+    "${C_RUNTIME[@]}" --inputs "$i" --inputs-sha256 "$(cat "$C_RECEIPTS/c-inputs.sha256")" \
+    --installation-profile "$(jq -er '.files.installationProfile.path' "$i")" \
+    --installation-profile-sha256 "$(jq -er '.files.installationProfile.sha256' "$i")" \
+    --output-directory "$(cat "$C_RECEIPTS/c-output")" "$@"
+}
+c_receipt_directory
+c_probe --plan > "$C_RECEIPTS/c-plan.json"
+jq -e '.status == "PLAN_READY" and .observation.leaseKernel.generation == 3' \
+  "$C_RECEIPTS/c-plan.json" >/dev/null
+```
+
+Confrontare `.observation.r3.authorization` e `.observation.leaseKernel.bootId`
+con testa e boot della ricevuta A4. Dopo l'approvazione del digest del plan
+post-reboot, nella stessa finestra:
+
+```bash
+c_receipt_directory
+c_probe --apply --plan-sha256 "$(jq -er '.planSha256' "$C_RECEIPTS/c-plan.json")" \
+  > "$C_RECEIPTS/c-apply.json"
+jq -e '.status == "C_PROBE_PASSED"' "$C_RECEIPTS/c-apply.json" >/dev/null
+```
+
+Per l'accettazione A4 g3 conservare anche `C_PROBE_PASSED`,
+`ouf.system.status` `HEALTHY`, una lettura semantica ammessa e una ricerca
+oggetti. Su `HELD` conservare l'esito e verificare il motivo contro testa,
+runtime, selezione, journal e boot correnti prima di un nuovo plan.
 
 ## Seconda finestra, kernel nuovo
 

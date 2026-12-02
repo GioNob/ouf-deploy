@@ -1,4 +1,5 @@
 """Governed, stopped-provider R3 upgrade; no signing or container mutations."""
+from contextlib import ExitStack, contextmanager
 import os
 from pathlib import Path
 import re
@@ -85,6 +86,34 @@ def installed_runtime(root, code_root, payload):
     return runtime, cfg, raw
 
 
+def verify_lease_generation(head, owner_raw, coordinator):
+    """Verify the successor and selected boot generation as one binding."""
+    from tools.semantic_lease_kernel_migration import boot_dispatcher as boot
+    from tools.semantic_lease_kernel_migration import transition_g3 as transition
+
+    owner = C.document(owner_raw)
+    generation = transition.generation(owner)
+    signed_generation = A.lease_generation(head['authorization']['lease'])
+    if generation != 3 and signed_generation != 3 and 'bootPointer' not in coordinator:
+        return
+    transition.check_head(head, sha(owner_raw), owner)
+    code = 'R3_UPGRADE_LEASE_GENERATION_MISMATCH'
+    require(coordinator['ownerConfiguration']['sha256'] == sha(owner_raw)
+            and 'bootPointer' in coordinator, code)
+    _, receipt = boot.sealed_receipt(coordinator['bootPointer'])
+    require(type(receipt['generation']) is int and receipt['generation'] == generation
+            and receipt['configurationHash'] == sha(owner_raw), code)
+    if generation != 3:
+        return
+    profile = C.document(boot.private(receipt['bootProfile']['path'], receipt['bootProfile']['sha256']))
+    binding = {'path': profile['coordinatedConfiguration'], 'sha256': profile['coordinatedConfigurationHash']}
+    require(coordinator['ownerConfiguration'] == binding, code)
+    configured = C.document(boot.private(profile['bootConfiguration'], profile['bootConfigurationHash']))
+    require(configured['head'] == head['sha256']
+            and configured['expectedFootprint'] == head['authorization']['lease']['footprint']
+            and configured['projection'] == head['authorization']['lease']['projection'], code)
+
+
 def quota_pair(receipt, previous, selected, version):
     """Permit one southbound replacement and its immediate D-080 return."""
     plan = receipt['plan']
@@ -127,6 +156,7 @@ def observe(args, *, published=False, unit_switched=False, switched=False):
     V.private_directory(root / "authorization")
     I.output_directory(args.output_directory, root, S, absent=not published)
     reader, files, sources, settings = read_inputs(args)
+    require('leaseTransitionPlan' not in files, 'R3_LEASE_TRANSITION_OPTION_REQUIRED')
     receipt = None
     if C.QUOTA_INPUT in files:
         from tools.semantic_provider_routes import quota_migration as Q
@@ -174,6 +204,7 @@ def observe(args, *, published=False, unit_switched=False, switched=False):
     coordinator = I.coordinator_state(settings, files, reader)
     old_sup = C.document(runtime.bound_bytes(old_cfg["leaseQuiesce"]["configuration"]))
     new_sup = C.document(composed["documents"][f"versions/{version}/supervisor/configuration.json"])
+    verify_lease_generation(head, files['coordinator'], new_sup['coordinator'])
     shared_state(version, old_sup, new_sup, files, previous)
     old_wrapper = I.wrapper_bytes(old_cfg["pythonPath"], old_root)
     proposed = I.wrapper_bytes(cfg["pythonPath"], new_root)
@@ -252,6 +283,246 @@ def shared_state(version, old, new, files, previous):
 
 def comparable(state):
     return {k: v for k, v in state.items() if k not in {"planSha256", "wrapperIdentity", "unitIdentity"}}
+
+
+def transition_observation(args, claim=None):
+    from tools.semantic_lease_kernel_migration import boot_dispatcher as boot, g3_journal as J, migration, transition_g3 as T
+    from tools.semantic_provider_operation import supersede_gate as gate
+    from . import lease_transition as L
+
+    S = I.native_switch()
+    root = V.absolute(args.install_root)
+    V.private_directory(root)
+    output = I.output_directory(args.output_directory, root, S, absent=args.plan)
+    reader, files, sources, settings = read_inputs(args)
+    change = L.from_files(files, C.document)
+    require(args.wrapper == change['wrapper'] and args.lock == change['forward']['bindings']['r3']['lock'],
+            L.DRIFT)
+    L.verify_staging(change, files)
+    _, head = I.authorization(settings, sources, root)
+    number = head['sequence']
+    raw = S.custody(root / 'authorization' / f'{number}.json', 0o600)[0]
+    target = change['stage']
+    T.successor(change['plan'], head, target)
+    require(C.composition_version(number, settings) == C.composition_version(number, head['authorization']),
+            'R3_AUTHORIZATION_PAYLOAD_MISMATCH')
+    composed = C.compose({'files': files, 'sources': sources}, number, sequence=number,
+                         supersedes=change['previous']['sha256'])
+    auth = I.payload_match(composed, head, raw)
+    new_root = version_root(root, number)
+    prefix = f'versions/{number}/'
+    cfg = C.document(composed['documents'][prefix + 'runtime-configuration.json'])
+    sup = C.document(composed['documents'][prefix + 'supervisor/configuration.json'])
+    coordinator = sup['coordinator']
+    verify_lease_generation(head, files['coordinator'], coordinator)
+    owner = target['owner']
+    pointer_path = coordinator['bootPointer']
+    pointer, receipt = boot.sealed_receipt(pointer_path)
+    require(receipt['migrationPlanSha256'] == change['plan']['planSha256'], L.DRIFT)
+    for relative, expected in receipt['closure'].items():
+        require(not Path(relative).is_absolute() and '..' not in Path(relative).parts, L.DRIFT)
+        boot.private(Path(receipt['directory']) / relative, expected)
+    if claim is None or os.path.lexists(T.fence_path(pointer_path)):
+        token = boot.document(boot.private(T.fence_path(pointer_path)))
+        require(T.matches_fence(token, change['plan']), L.DRIFT)
+    row = boot.document(boot.private(owner['journalFile']))
+    if T.generation(owner) == 3:
+        from tools.semantic_lease_kernel_migration import g3_contract as G
+        state = J.BootState(receipt, boot)
+        require(G.classify_journal(row, state.boot_id) == G.QUIESCENT
+                and row['bootId'] == state.boot_id and G.policy_footprint(state.tables(), state.profile) ==
+                state.footprint, 'R3_COORDINATOR_NOT_QUIESCED')
+    else:
+        pair = boot.tables(coordinator['nftBinding'], owner['kernel']['tableName'])
+        require(pair is not None, T.STALE_SEAL)
+        boot.empty(pair)
+        require(I.lease_structure_hash(pair) == owner['expectedStructureHash'], T.STALE_SEAL)
+        migration.quiesced(owner, row)
+    chain = gate.chain_bindings(root / 'authorization', head)
+    by_sequence = {payload['sequence']: payload for payload in chain.values()}
+    if claim is None:
+        active = gate.active_head(root, head, Path(args.wrapper))
+        old_version = active['sequence']
+    else:
+        old_version = claim['versionBefore']
+    earliest = change['forward']['source']['head']['sequence']
+    require(earliest <= old_version < number
+            and (change['plan']['schema'] == T.RETURN or old_version == number - 1), L.DRIFT)
+    previous = by_sequence[old_version]
+    old_root = version_root(root, old_version)
+    runtime, old_cfg, _ = installed_runtime(root, old_root, previous)
+    old_sup = C.document(runtime.bound_bytes(old_cfg['leaseQuiesce']['configuration']))
+    require(old_cfg['candidates'] == cfg['candidates'] and old_sup['statusPath'] == sup['statusPath']
+            and old_sup['recoveryJournalRoot'] == sup['recoveryJournalRoot']
+            and old_sup['coordinator']['commonLockPath'] == owner['commonLockFile']
+            and old_sup['coordinator']['nftBinding'] == coordinator['nftBinding'], L.DRIFT)
+    stopped = stopped_provider(runtime, old_cfg, args)
+    old_wrapper = I.wrapper_bytes(old_cfg['pythonPath'], old_root)
+    proposed = I.wrapper_bytes(cfg['pythonPath'], new_root)
+    wrapper = S.custody(args.wrapper, 0o755)
+    require(sha(old_wrapper) == args.current_wrapper_sha256
+            and wrapper[0] in ((old_wrapper,) if claim is None else (old_wrapper, proposed)), 'R3_WRAPPER_DRIFT')
+    if claim is not None and wrapper[0] == old_wrapper:
+        require(list(wrapper[1]) == claim['wrapperIdentity'], 'R3_WRAPPER_IDENTITY_DRIFT')
+    unit_raw, unit_identity = S.custody(I.UNIT_PATH, 0o600)
+    old_unit = I.unit_bytes(root, old_cfg, old_sup, old_root)
+    unit = I.unit_bytes(root, cfg, sup, new_root)
+    if claim is not None:
+        old_unit = claim['unitBefore']['text'].encode('ascii')
+    elif unit_raw != old_unit and change['plan']['schema'] == T.RETURN:
+        # A previous upgrade can have published the unit before switching wrapper.
+        for sequence in range(old_version + 1, number):
+            folder = version_root(root, sequence)
+            if not os.path.lexists(folder / 'runtime-configuration.json'):
+                continue
+            candidate, candidate_cfg, _ = installed_runtime(root, folder, by_sequence[sequence])
+            candidate_sup = C.document(candidate.bound_bytes(candidate_cfg['leaseQuiesce']['configuration']))
+            if unit_raw == I.unit_bytes(root, candidate_cfg, candidate_sup, folder):
+                old_unit = unit_raw
+                break
+    require(unit_raw in ((old_unit,) if claim is None else (old_unit, unit)), 'R3_UNIT_DRIFT')
+    props = dict(line.split('=', 1) for line in I.systemctl(args, 'show', I.UNIT, '--property=FragmentPath',
+        '--property=LoadState', '--property=DropInPaths', '--property=NeedDaemonReload').decode('ascii').splitlines())
+    require(props.get('FragmentPath') == str(I.UNIT_PATH) and props.get('LoadState') == 'loaded'
+            and props.get('DropInPaths') == '' and props.get('NeedDaemonReload') in ('no', 'yes'), 'R3_UNIT_DRIFT')
+    if claim is None:
+        require(not os.path.lexists(new_root), 'R3_UPGRADE_VERSION_ALREADY_EXISTS')
+    lock = V.guard_lock(S, args.lock)
+    boot_id = J.current_boot_id()
+    if claim is not None:
+        require(claim['lock']['path'] == lock['path'] and
+                (boot_id != claim['bootId'] or lock == claim['lock']), 'R3_BORROWED_GUARD_DRIFT')
+        lock, boot_id = claim['lock'], claim['bootId']
+    reader.verify()
+    dirs = sorted(root / p for p in composed['layout']['directories0700']
+                  if p == 'versions' or p == f'versions/{number}' or p.startswith(prefix))
+    state = {'schema': SCHEMA, 'installRoot': str(root), 'outputDirectory': str(output), 'versionBefore': old_version,
+        'versionAfter': number, 'authorization': auth, 'inputHashes': reader.hashes,
+        'leaseTransitionPlanSha256': change['plan']['planSha256'], 'bootPointer': pointer_path,
+        'selectionSha256': boot.digest(pointer), 'commonLock': owner['commonLockFile'], 'lock': lock, 'bootId': boot_id,
+        'stoppedProvider': stopped, 'configurationSha256': head['authorization']['runtimeConfigurationSha256'],
+        'wrapperBefore': {'path': args.wrapper, 'sha256': sha(old_wrapper)},
+        'wrapperBeforeText': old_wrapper.decode('ascii'),
+        'wrapperProposed': {'text': proposed.decode('ascii'), 'sha256': sha(proposed)},
+        'wrapperIdentity': claim['wrapperIdentity'] if claim is not None else list(wrapper[1]),
+        'unitBefore': {'text': old_unit.decode('ascii'), 'sha256': sha(old_unit)},
+        'unitIdentity': claim['unitIdentity'] if claim is not None else list(unit_identity),
+        'unit': {'path': str(I.UNIT_PATH), 'mode': '0600', 'text': unit.decode('ascii'), 'sha256': sha(unit)},
+        'docker': {'path': args.docker, 'sha256': args.docker_sha256, 'socket': args.docker_socket},
+        'systemctl': {'path': args.systemctl, 'sha256': args.systemctl_sha256},
+        'writes': {'directories': [str(p) for p in dirs], 'files': composed['hashes']}, **I.COUNTERS}
+    return state, composed
+
+
+@contextmanager
+def transition_lock(args, claim, boot):
+    from tools.semantic_lease_kernel_migration.g3_journal import current_boot_id
+
+    with ExitStack() as locks:
+        lock = claim['lock']
+        if current_boot_id() != claim['bootId']:
+            lock = V.guard_lock(I.native_switch(), lock['path'])
+        locks.enter_context(I.guard(args, lock))
+        first, second = Path(args.lock), Path(claim['commonLock'])
+        if not os.path.samestat(first.lstat(), second.lstat()):
+            locks.enter_context(boot.lock(second))
+        yield
+
+
+def replace_transition_file(S, boot, T, path, mode, old, identity, new, digest):
+    current = S.custody(path, mode)
+    if current[0] == new:
+        boot.sync(path.parent)
+        return
+    require(current == (old, tuple(identity)), 'R3_UPGRADE_PUBLICATION_DRIFT')
+    temp = path.with_name('.ouf-lease-upgrade-' + digest + '-' + path.name)
+    if not os.path.lexists(temp) or mode == 0o600:
+        T.durable_file(temp, new)
+    else:
+        try:
+            S.custody(temp, mode)
+        except Exception:
+            T.durable_file(temp, new)
+    if mode != 0o600:
+        os.chmod(temp, mode)
+        fd = os.open(temp, os.O_RDWR | os.O_NOFOLLOW)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    require(S.custody(temp, mode)[0] == new and S.custody(path, mode) == current,
+            'R3_UPGRADE_PUBLICATION_DRIFT')
+    os.replace(temp, path)
+    boot.sync(path.parent)
+    require(S.custody(path, mode)[0] == new, 'R3_UPGRADE_PUBLICATION_DRIFT')
+
+
+def transition_upgrade(args, proposal, report):
+    from tools.semantic_lease_kernel_migration import boot_dispatcher as boot, g3_journal as J, transition_g3 as T
+
+    digest = proposal['planSha256']
+    require(args.plan_sha256 == digest, 'R3_PLAN_DIGEST_CHANGED')
+    root, output = Path(args.install_root), Path(args.output_directory)
+    claim_path = output / 'upgrade-claim.json'
+    new_root = version_root(root, proposal['versionAfter'])
+    S = I.native_switch()
+
+    def recheck(*, claimed=True):
+        state, composed = transition_observation(args, proposal if claimed else None)
+        require(I.digest_plan(state) == proposal, 'R3_OBSERVATION_DRIFT')
+        return composed
+
+    with I.operation_locks(root, proposal['stoppedProvider']), boot.directory_lock(root / 'authorization'):
+        with transition_lock(args, proposal, boot):
+            claimed = os.path.lexists(claim_path)
+            if claimed:
+                J.sync_verified(boot, claim_path, canonical(proposal), 'R3_PLAN_DIGEST_CHANGED')
+            composed = recheck(claimed=claimed)
+            T.durable_directory(output)
+            T.durable_file(claim_path, canonical(proposal))
+            report.update(phase='PUBLISH', planSha256=digest, outputCreated=True)
+            for name in sorted(proposal['writes']['directories'], key=lambda p: (p.count('/'), p)):
+                T.durable_directory(Path(name))
+            for relative, raw in sorted(composed['documents'].items()):
+                T.durable_file(root / relative, raw)
+            cfg = I.verify_publication(root, composed, code_root=new_root, require_no_epochs=False)
+            I.command(cfg['pythonPath'], cfg['pythonSha256'],
+                      ['-I', '-B', str(new_root / 'source' / C.RUNTIME), '--configuration',
+                       str(new_root / 'runtime-configuration.json'), '--version'], 'R3_DIRECT_SMOKE_FAILED')
+
+        old_unit = proposal['unitBefore']['text'].encode('ascii')
+        unit = proposal['unit']['text'].encode('ascii')
+        if S.custody(I.UNIT_PATH, 0o600)[0] != unit:
+            report['phase'] = 'STOP_SUPERVISOR'
+            I.systemctl(args, 'daemon-reload')
+            I.systemctl(args, 'stop', I.UNIT)
+            I.service_readback(args, 'inactive')
+        with transition_lock(args, proposal, boot):
+            recheck()
+            replace_transition_file(S, boot, T, I.UNIT_PATH, 0o600, old_unit, proposal['unitIdentity'], unit, digest)
+
+        report['phase'] = 'START_SUPERVISOR'
+        I.systemctl(args, 'daemon-reload')
+        I.systemctl(args, 'start', I.UNIT)
+        sup = C.document(composed['documents'][f"versions/{proposal['versionAfter']}/supervisor/configuration.json"])
+        I.service_readback(args, 'active', sup, proposal['versionAfter'], retained_history=True)
+        with transition_lock(args, proposal, boot):
+            recheck()
+            wrapper = Path(args.wrapper)
+            after = proposal['wrapperProposed']['text'].encode('ascii')
+            old = proposal['wrapperBeforeText'].encode('ascii')
+            require(sha(old) == args.current_wrapper_sha256, 'R3_CURRENT_WRAPPER_BINDING_DRIFT')
+            report.update(phase='SWITCH', switchOutcome='UNPROVEN')
+            replace_transition_file(S, boot, T, wrapper, 0o755, old, proposal['wrapperIdentity'], after, digest)
+            report['switchOutcome'] = 'REPLACED'
+            I.command(args.wrapper, sha(after), ['--version'], 'R3_WRAPPER_SMOKE_FAILED')
+            recheck()
+            report.update(status='SEMANTIC_PROVIDER_R3_UPGRADED_WAITING', phase='COMPLETE',
+                          switchOutcome='REPLACED', versionBefore=proposal['versionBefore'],
+                          versionAfter=proposal['versionAfter'], authorization=proposal['authorization'],
+                          wrapperAfter=sha(after), configurationSha256=proposal['configurationSha256'])
+            result = {k: v for k, v in report.items() if k != 'outputCreated'}
+            T.durable_file(output / 'result.json', canonical(result))
 
 
 def apply(args, proposal, composed, report):
@@ -342,6 +613,7 @@ def arguments(argv=None):
     mode.add_argument("--plan", action="store_true")
     mode.add_argument("--apply", action="store_true")
     parser.add_argument("--plan-sha256")
+    parser.add_argument('--lease-transition', action='store_true')
     parser.add_argument('--window')
     parser.add_argument('--window-sha256')
     for name in ("install-root", "wrapper", "current-wrapper-sha256", "lock", "docker", "docker-sha256",
@@ -365,15 +637,30 @@ def main(argv=None):
         require(sys.platform == "linux" and os.geteuid() == os.getegid() == 0, "ROOT_CUSTODY_REQUIRED")
         require(sys.flags.isolated and sys.flags.dont_write_bytecode, "ISOLATED_PYTHON_REQUIRED")
         os.umask(0o077)
-        if args.apply and os.path.lexists(args.output_directory):
+        if args.apply and not getattr(args, 'lease_transition', False) and os.path.lexists(args.output_directory):
             report["doNotRerunApply"] = True
         with I.module_scope():
-            state, composed = observe(args)
-            proposal = I.digest_plan(state)
-            if args.plan:
-                report.update(proposal, status="PLAN_READY")
+            if getattr(args, 'lease_transition', False):
+                from tools.semantic_lease_kernel_migration import boot_dispatcher as boot
+                claim = Path(args.output_directory) / 'upgrade-claim.json'
+                if args.apply and os.path.lexists(claim):
+                    proposal = boot.document(boot.private(claim))
+                    require(I.digest_plan({k: v for k, v in proposal.items() if k != 'planSha256'}) == proposal,
+                            'R3_PLAN_DIGEST_CHANGED')
+                else:
+                    state, _ = transition_observation(args)
+                    proposal = I.digest_plan(state)
+                if args.plan:
+                    report.update(proposal, status='PLAN_READY')
+                else:
+                    transition_upgrade(args, proposal, report)
             else:
-                apply(args, proposal, composed, report)
+                state, composed = observe(args)
+                proposal = I.digest_plan(state)
+                if args.plan:
+                    report.update(proposal, status="PLAN_READY")
+                else:
+                    apply(args, proposal, composed, report)
     except Exception as error:
         # Same public error, errno, primitive and partial-result discipline as
         # install_common; never expose exception messages or command output.
@@ -387,7 +674,7 @@ def main(argv=None):
                                    "renameAttempted", "errorType") if k in primitive}
             report["switchOutcome"] = primitive.get("switchOutcome", report["switchOutcome"])
             report["doNotRerunApply"] |= bool(primitive.get("doNotRerunApply"))
-        if report.get("outputCreated") and args is not None:
+        if report.get("outputCreated") and args is not None and not getattr(args, 'lease_transition', False):
             try:
                 I.write_once(Path(args.output_directory) / "result.json", canonical(report), report)
             except Exception:

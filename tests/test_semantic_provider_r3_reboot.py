@@ -7,12 +7,13 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 sys.path[:0] = [str(Path(__file__).resolve().parents[1]), str(Path(__file__).resolve().parent)]
 import test_semantic_provider_r3_operate as F
 import test_semantic_provider_r3_v12 as V12
 import test_runtime_v52_epochs as E
+from tools.semantic_provider_r3 import lease_kernel_g3 as K
 
 O = F.O
 
@@ -65,6 +66,29 @@ class PreviousBoot(unittest.TestCase):
     def plan(self):
         return O.proposal(self.args, O.observe(self.args))
 
+    @contextmanager
+    def engine(self):
+        requests = Mock()
+        def connect(_args, cid, _connections):
+            self.assertEqual(self.locks, ["lease"])
+            resource = f"/v1.44/containers/{cid}/start"
+            client = MagicMock()
+            client.request = requests
+            client.getresponse.return_value.__enter__.return_value.status = 204
+            return client, resource
+
+        @contextmanager
+        def gate(*_):
+            self.assertEqual(self.locks, [])
+            self.locks.append("lease")
+            try:
+                yield lambda: self.assertEqual(self.locks, ["lease"])
+            finally:
+                self.assertEqual(self.locks.pop(), "lease")
+
+        with patch.object(K, "submission_gate", gate), patch.object(K, "connect_request", connect):
+            yield requests
+
     def read_started_cohort(self):
         # Simulate the runtime's publications and Docker inspect. Observe must
         # fetch the immediately preceding journal and verify its authority.
@@ -116,13 +140,13 @@ class PreviousBoot(unittest.TestCase):
                 self.assertFalse(O.reached(self.args, before, different))
         report = {"status": "HELD", **O.COUNTERS}
         self.args.plan_sha256 = plan["planSha256"]
-        effects = []
-        with patch.object(O, "observe", side_effect=[before, before, after]), patch.object(O.VR, "apply"), \
+        with patch.object(O, "observe", side_effect=[before, (before, ()), after]), patch.object(O.VR, "apply"), \
                 patch.object(O.I.native_switch(), "sync", create=True), patch.object(O.I, "write_once"), \
-                patch.object(O, "docker", side_effect=lambda args, verb, cid: effects.append((verb, cid))):
+                self.engine() as requests:
             O.apply(self.args, plan, report)
         self.assertEqual(report["status"], O.SUCCESS["start"])
-        self.assertCountEqual(effects, [("start", cid) for cid in self.records])
+        self.assertCountEqual([c.args for c in requests.call_args_list],
+                              [("POST", f"/v1.44/containers/{cid}/start") for cid in self.records])
 
     def test_epoch_proof_denials(self):
         for field, bad, code in (("containerId", "0"*64, "COHORT"), ("configurationHash", "0"*64, "CONFIGURATION"),
@@ -182,15 +206,15 @@ class PreviousBoot(unittest.TestCase):
             claim = Path(self.args.output_directory) / "operate-claim.json"
             def save(path, raw, _):
                 path.write_bytes(raw)
-            docker = Mock()
-            with patch.object(O, "observe", return_value=before), patch.object(O.I, "write_once", side_effect=save), \
-                    patch.object(O.I.native_switch(), "sync", create=True), patch.object(O, "docker", docker), \
+            with patch.object(O, "observe", side_effect=[before, (before, ())]), \
+                    patch.object(O.I, "write_once", side_effect=save), \
+                    patch.object(O.I.native_switch(), "sync", create=True), self.engine() as requests, \
                     patch.object(O.VR, "apply", side_effect=None if after_start else InterruptedError()), \
                     patch.object(O, "poll", side_effect=InterruptedError()), self.assertRaises(InterruptedError):
                 O.apply(self.args, plan, report)
             self.assertEqual(json.loads(claim.read_bytes()), plan)
             self.assertTrue(report["doNotRerunApply"])
-            self.assertEqual(docker.call_count, 2 if after_start else 0)
+            self.assertEqual(requests.call_count, 2 if after_start else 0)
             self.assertTrue(all(row["state"] == "STARTED" for row in self.records.values()))
             self.args.output_directory += "-new"
             if after_start:

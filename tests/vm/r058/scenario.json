@@ -1,0 +1,5 @@
+{
+  "cases": {"a": "clean", "b": "reset", "c": "reset"},
+  "pre": ["A3-VM-ENV", "A3-VM-NFT", "A3-VM-UNITS", "A3-VM-STATE", "A3-VM-DOCKER", "A3-VM-GUARD"],
+  "post": ["A3-VM-ENV", "A3-VM-NFT", "A3-VM-UNITS", "A3-VM-STATE", "A3-VM-DOCKER", "A3-VM-GUARD", "A3-VM-JOB"]
+}

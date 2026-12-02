@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from tools.semantic_provider_r3 import compose as C
 from tools.semantic_provider_operation import authorization as A
+from tools.semantic_lease_kernel_migration import boot_dispatcher as boot
 from tools.semantic_b1b2_authority import authority as AUTH
 from tools.semantic_acceptance_v51.issuance import load_mandates
 
@@ -75,8 +76,9 @@ def authority_now(M, ledger, key_ref, issuer, clock):
     return current
 
 
-def observe(args, clock):
+def observe(args, clock, *, transition_claim=None):
     reader = Reader(args.private_key_path)
+    prepared = transition_claim is not None and os.path.lexists(Path(args.output_directory) / 'prepared-signature.json')
     # All key paths are excluded before even the authority profile is opened.
     profile_raw = reader.read(args.authority_profile, args.authority_profile_sha256)
     profile = C.document(profile_raw)
@@ -113,9 +115,13 @@ def observe(args, clock):
     M = load_mandates(sources[C.MANDATES], sha(sources[C.MANDATES]), C.MANDATES)
     ledger = M.MandateLedger(anchor, settings["mandateRoot"], scope["installationRef"], scope["entityRef"], clock)
     key_ref = profile["keyRefs"]["installer"]
-    current = authority_now(M, ledger, key_ref, scope["issuerRef"], clock)
+    if prepared:
+        ledger.refresh(clock())
+    else:
+        current = authority_now(M, ledger, key_ref, scope["issuerRef"], clock)
     issued = mandate(M, ledger, key_ref, scope["issuerRef"], args.issued_at)
-    require(issued["publicKey"] == current["publicKey"], "INSTALLER_PUBLIC_KEY_DRIFT")
+    if not prepared:
+        require(issued["publicKey"] == current["publicKey"], "INSTALLER_PUBLIC_KEY_DRIFT")
     verifier = M.MandateAuthenticator(anchor, settings["mandateRoot"], settings["opensslBinding"], clock)
     ssl = settings["opensslBinding"]
     reader.read(ssl["path"], ssl["sha256"], 64000000)
@@ -123,14 +129,31 @@ def observe(args, clock):
     match = re.match(rb"OpenSSL ([0-9]+[.][0-9]+[.][0-9]+[a-z]?)\b", version)
     require(match is not None and match[1].decode() == ssl["version"], "DETACHED_OPENSSL_VERSION_UNPROVEN")
     previous = None
-    if args.supersede:
+    transitioning = getattr(args, 'lease_transition', False)
+    if transitioning:
+        from tools.semantic_provider_r3 import lease_transition
+        require(args.supersede and lease_transition.INPUTS <= set(files), lease_transition.DRIFT)
+        change = lease_transition.from_files(files, C.document)
+        gate_wrapper = AUTH.absolute(change['wrapper'])
+        from tools.semantic_provider_operation import supersede_gate as gate
+        gate.exclude_keys(AUTH.absolute(args.install_root), reader.private_paths, gate_wrapper)
+        previous = change['previous']
+        pending = canonical(transition_claim['payload']) if transition_claim is not None else None
+        effective = authorization_head(args, M, settings, clock, pending_payload=pending)
+        require(effective == previous or (transition_claim is not None
+                and effective['sha256'] == transition_claim['payloadSha256']),
+                "OPERATION_CHAIN_CHANGED_DURING_ISSUANCE")
+        lease_transition.verify_staging(change, files)
+    else:
+        require('leaseTransitionPlan' not in files, 'R3_LEASE_TRANSITION_OPTION_REQUIRED')
+    if args.supersede and not transitioning:
         from tools.semantic_provider_operation import supersede_gate as gate
         gate.exclude_keys(AUTH.absolute(args.install_root), reader.private_paths)
         previous = authorization_head(args, M, settings, clock)
     if 'migrationReceipt' in files:
         from tools.semantic_provider_r3 import install_common as I
         I.coordinator_state(settings, files, reader)
-    if C.QUOTA_INPUT in files:
+    if C.QUOTA_INPUT in files and not transitioning:
         from tools.semantic_provider_routes import quota_migration as Q
         from tools.semantic_provider_routes.quota_b1 import accepted_candidate
         from tools.semantic_provider_r3.upgrade import quota_pair
@@ -171,12 +194,16 @@ def observe(args, clock):
     plan = {"schema": SCHEMA, "payload": payload,
         "payloadSha256": sha(composed["authorization"]), "documentHashes": composed["hashes"],
         "layout": composed["layout"], "audit": composed["audit"], "inputHashes": reader.hashes.copy(),
-        "compositionInputHashes": composed["inputHashes"], "ledger": ledger.snapshot(),
+        "compositionInputHashes": composed["inputHashes"],
+        "ledger": transition_claim['ledger'] if prepared else ledger.snapshot(),
         "keyRef": key_ref, "privateKeysRead": 0,
         "outputDirectory": args.output_directory, "previousHead": previous}
-    if C.QUOTA_INPUT in files:
+    if C.QUOTA_INPUT in files and not transitioning:
         plan['windowSha256'] = args.window_sha256
-    return plan, composed, reader, M, ledger, verifier, profile["keyBindings"]["installer"], key_ref, settings
+    result = plan, composed, reader, M, ledger, verifier, profile["keyBindings"]["installer"], key_ref, settings
+    if not transitioning:
+        return result
+    return result, change, files
 
 
 def compose_next(inputs, previous, issued_at):
@@ -218,15 +245,16 @@ def directory(path, absent=False):
     return AUTH.attributes(info)
 
 
-def authorization_head(args, M, settings, clock):
+def authorization_head(args, M, settings, clock, *, pending_payload=None):
+    kwargs = {} if pending_payload is None else {'pending_payload': pending_payload}
     return A.head(M, settings["anchorBinding"], settings["mandateRoot"], settings["opensslBinding"],
                   str(AUTH.absolute(args.install_root) / "authorization"), settings["installationRef"],
-                  settings["entityRef"], settings["issuerRef"], clock)
+                  settings["entityRef"], settings["issuerRef"], clock, **kwargs)
 
 
-def destinations(args):
+def destinations(args, *, resumable=False):
     out = AUTH.absolute(args.output_directory)
-    require(directory(out, absent=True) is None, "OUTPUT_ALREADY_EXISTS")
+    require(directory(out, absent=True) is None or resumable, "OUTPUT_ALREADY_EXISTS")
     install = AUTH.absolute(args.install_root)
     install_identity = directory(install, absent=True)
     chain = install / "authorization"
@@ -266,11 +294,28 @@ def chain_lock(locks, chain):
     return fd
 
 
+def publication_lock(root, previous, owner, binding):
+    """Serialize publication with the coordinator before claiming any output."""
+    require(sha(owner) == binding['sha256'], "COORDINATOR_INPUT_DRIFT")
+    path = C.document(owner)['commonLockFile']
+    if previous and previous['authorization']['lease']['ownerConfigurationSha256'] != binding['sha256']:
+        from tools.semantic_provider_operation import supersede_gate as gate
+        cfg, runtime, _ = gate.installed(root, previous)
+        sup = C.document(runtime.bound_bytes(cfg['leaseQuiesce']['configuration']))
+        prior = sup['coordinator']
+        require(prior['ownerConfiguration']['sha256'] ==
+                previous['authorization']['lease']['ownerConfigurationSha256']
+                and prior['commonLockPath'] == path, "COORDINATOR_LOCK_CHANGED")
+    return boot.lock(path)
+
+
 def execute(args, progress, clock=time.time):
+    if getattr(args, 'lease_transition', False):
+        return execute_transition(args, progress, clock)
     paths = destinations(args)
-    _, chain, _, _ = paths
+    _, chain, chain_identity, _ = paths
     observation = observe(args, clock)
-    plan, _, _, M, _, _, _, _, settings = observation
+    plan, _, reader, M, _, _, _, _, settings = observation
     if args.supersede:
         from tools.semantic_provider_operation import supersede_gate as gate
         plan["supersession"] = gate.observe(chain.parent, plan["previousHead"])
@@ -287,8 +332,81 @@ def execute(args, progress, clock=time.time):
             head = authorization_head(args, M, settings, clock)
             require(head == plan["previousHead"], "OPERATION_CHAIN_CHANGED_DURING_ISSUANCE")
             require(gate.observe(chain.parent, head) == plan["supersession"], "PLAN_DIGEST_MISMATCH")
+        binding = settings['coordinatorBinding']
+        locks.enter_context(publication_lock(chain.parent, plan["previousHead"], reader.bound(binding), binding))
+        if not args.supersede and chain_identity is not None:
+            # A competing first issue must not lock a newly created empty chain
+            # while its creator still holds the common lock.
+            chain_fd = chain_lock(locks, chain)
         require(destinations(args) == paths, "OUTPUT_CUSTODY_CHANGED")
         return publish(args, progress, clock, observation, paths, digest, locks, chain_fd)
+
+
+def execute_transition(args, progress, clock):
+    from tools.semantic_lease_kernel_migration import g3_journal as J, transition_g3 as T
+    from tools.semantic_provider_operation import supersede_gate as gate
+    from tools.semantic_provider_r3 import lease_transition
+
+    out, chain, _, _ = destinations(args, resumable=args.apply)
+    claim_path = out / 'issue-claim.json'
+    claim = C.document(boot.private(claim_path)) if os.path.lexists(claim_path) else None
+    if claim is not None:
+        require(sha(canonical(claim)) == args.plan_sha256, 'PLAN_DIGEST_MISMATCH')
+    observation, change, files = observe(args, clock, transition_claim=claim)
+    plan, composed, reader, M, ledger, verifier, _, _, settings = observation
+    predecessor = plan['previousHead']
+    raw = composed['authorization']
+    wrapper = Path(change['wrapper'])
+    cids = {row['containerId'] for row in predecessor['authorization']['roles'].values()}
+    number = plan['payload']['sequence']
+    payload_path = chain / f'{number}.json'
+    published_signature = chain / f'{number}.signature.json'
+    with ExitStack() as locks:
+        locks.enter_context(gate.operation_locks(chain.parent, cids))
+        chain_lock(locks, chain)
+        locks.enter_context(boot.lock(change['stage']['owner']['commonLockFile']))
+        current = authorization_head(args, M, settings, clock,
+                                     pending_payload=raw if claim is not None else None)
+        already_issued = current['sha256'] == sha(raw)
+        payload_pending = not already_issued and os.path.lexists(payload_path)
+        if not already_issued:
+            require(current == predecessor, 'OPERATION_CHAIN_CHANGED_DURING_ISSUANCE')
+            lease_transition.verify_staging(change, files, issuing=True, payload_pending=payload_pending)
+            plan['supersession'] = gate.observe(chain.parent, predecessor, wrapper_path=wrapper)
+            reader.verify()
+        else:
+            require(claim is not None, 'OPERATION_CHAIN_CHANGED_DURING_ISSUANCE')
+            plan['supersession'] = claim['supersession']
+        digest = sha(canonical(plan))
+        if args.plan:
+            return {'status': 'PLAN_READY', **plan, 'planSha256': digest}
+        require(digest == args.plan_sha256 and (claim is None or claim == plan), 'PLAN_DIGEST_MISMATCH')
+        T.durable_directory(out)
+        T.durable_file(claim_path, canonical(plan))
+        progress.update(phase='CLAIMED', doNotRerunApply=False)
+        signature_path = out / 'prepared-signature.json'
+        if not already_issued:
+            envelope = J.optional(boot, signature_path)
+            if envelope is None:
+                require(not payload_pending, 'OPERATION_PENDING_SIGNATURE_UNPROVEN')
+                # The chain sees no write until the complete envelope is durable.
+                envelope = sign(args, progress, clock, observation, out)
+            A.verify_entry(M, ledger, verifier, raw, envelope,
+                           (settings['installationRef'], settings['entityRef'], settings['issuerRef']))
+            lease_transition.verify_staging(change, files, issuing=True, payload_pending=payload_pending)
+            reader.verify()
+            T.durable_file(signature_path, envelope)
+            # Inventory is strict even during recovery. Stage outside the chain,
+            # on its installation filesystem, before each exclusive rename.
+            T.durable_file(payload_path, raw, temporary_directory=chain.parent)
+            T.durable_file(published_signature, envelope, temporary_directory=chain.parent)
+        J.sync_verified(boot, payload_path, raw, 'OPERATION_READBACK_DRIFT')
+        J.sync_verified(boot, published_signature, boot.private(signature_path), 'OPERATION_READBACK_DRIFT')
+        head = authorization_head(args, M, settings, clock)
+        require(head['sha256'] == sha(raw), 'OPERATION_READBACK_DRIFT')
+        result = issued_result(digest, raw, number, chain, rerunnable=True)
+        T.durable_file(out / 'result.json', canonical(result))
+        return result
 
 
 def publish(args, progress, clock, observation, paths, digest, locks, chain_fd):
@@ -327,6 +445,7 @@ def publish(args, progress, clock, observation, paths, digest, locks, chain_fd):
         if chain_fd is None:
             require(not os.listdir(chain), "AUTHORIZATION_ROOT_NOT_EMPTY")
             chain_fd = chain_lock(locks, chain)
+
         def chain_unchanged():
             if args.supersede:
                 require(authorization_head(args, M, s, clock) == plan["previousHead"],
@@ -335,40 +454,8 @@ def publish(args, progress, clock, observation, paths, digest, locks, chain_fd):
                 require(not os.listdir(chain_fd), "AUTHORIZATION_ROOT_NOT_EMPTY")
         chain_unchanged()
         reader.verify()
-        # A fresh verifier gives issuance its own bounded verification budget.
-        verifier = M.MandateAuthenticator(s["anchorBinding"], s["mandateRoot"], s["opensslBinding"], clock)
-        current = authority_now(M, ledger, key_ref, s["issuerRef"], clock)
-        snapshot = ledger.snapshot()
-        mandate(M, ledger, key_ref, s["issuerRef"], args.issued_at)
-        require(snapshot == plan["ledger"], "SIGNING_LEDGER_CHANGED")
-        # As in task-29a: the key is never copied. OpenSSL reads the original
-        # custody path; its hash is checked before and after signing.
-        progress["phase"] = "READ_INSTALLER_KEY"
-        private = Path(key["path"])
-        require(sha(AUTH.public_bytes(private, 4096)) == key["sha256"], "EXISTING_SIGNING_KEY_DRIFT")
-        progress["privateKeysRead"] = 1
         raw = composed["authorization"]
-        scope = {k: s[k] for k in ("issuerRef", "installationRef", "entityRef")}
-        header = {"schema": A.SIGNATURE_SCHEMA, "algorithm": "Ed25519", "keyRef": key_ref,
-                  "role": A.ROLE, **scope, "payloadHash": sha(raw)}
-        with tempfile.TemporaryDirectory(prefix="ouf-operation-signing-", dir=out) as temp:
-            os.chmod(temp, 0o700)
-            frame = Path(temp) / "frame.bin"
-            frame.write_bytes(A.signing_bytes(raw, header))
-            frame.chmod(0o600)
-            pub = native(verifier, ["pkey", "-in", str(private), "-pubout", "-outform", "DER"], 44)
-            require(pub == AUTH.DER_PREFIX + bytes.fromhex(current["publicKey"]), "SIGNING_KEY_PUBLIC_MANDATE_DRIFT")
-            if 'windowSha256' in plan:
-                W.check(args)
-            progress.update(phase="SIGNING", signingAttempted=True, signaturesIssued=None)
-            signature = native(verifier, ["pkeyutl", "-sign", "-rawin", "-inkey", str(private), "-in", str(frame)], 64)
-            progress.update(phase="SIGNATURE_RETURNED", signaturesIssued=1)
-        require(sha(AUTH.public_bytes(private, 4096)) == key["sha256"], "SIGNING_KEY_CHANGED_DURING_ISSUANCE")
-        require(len(signature) == 64, "EXACT_ED25519_SIGNATURE_REQUIRED")
-        envelope = canonical({**header, "signature": signature.hex()})
-        require(authority_now(M, ledger, key_ref, s["issuerRef"], clock) == current and ledger.snapshot() == snapshot,
-                "SIGNING_MANDATE_CHANGED_OR_EXPIRED")
-        A.verify_entry(M, ledger, verifier, raw, envelope, (s["installationRef"], s["entityRef"], s["issuerRef"]))
+        envelope = sign(args, progress, clock, observation, out)
         reader.verify()
         chain_unchanged()
         if 'windowSha256' in plan:
@@ -384,15 +471,56 @@ def publish(args, progress, clock, observation, paths, digest, locks, chain_fd):
                       s["installationRef"], s["entityRef"], s["issuerRef"], clock)
         require((head["sequence"], head["decision"], head["sha256"]) == (number, "OPERATE", sha(raw)),
                 "OPERATION_READBACK_DRIFT")
-        result = {"schema": SCHEMA, "status": "SEMANTIC_PROVIDER_OPERATION_AUTHORIZATION_ISSUED",
-            "planSha256": digest, "payloadSha256": sha(raw), "sequence": number, "decision": "OPERATE",
-            "authorizationRoot": str(chain), "privateKeysRead": 1, "signaturesIssued": 1,
-            "doNotRerunApply": True, "installationDocumentsPublished": 0, "runtimeActions": 0}
+        result = issued_result(digest, raw, number, chain)
         write_once(output_fd, "result.json", canonical(result))
         progress["phase"] = "COMPLETE"
         return result
     finally:
         os.close(output_fd)
+
+
+def issued_result(digest, raw, number, chain, *, rerunnable=False):
+    return {"schema": SCHEMA, "status": "SEMANTIC_PROVIDER_OPERATION_AUTHORIZATION_ISSUED",
+        "planSha256": digest, "payloadSha256": sha(raw), "sequence": number, "decision": "OPERATE",
+        "authorizationRoot": str(chain), "privateKeysRead": 1, "signaturesIssued": 1,
+        "doNotRerunApply": not rerunnable, "installationDocumentsPublished": 0, "runtimeActions": 0}
+
+
+def sign(args, progress, clock, observation, out):
+    plan, composed, _, M, ledger, _, key, key_ref, s = observation
+    verifier = M.MandateAuthenticator(s["anchorBinding"], s["mandateRoot"], s["opensslBinding"], clock)
+    current = authority_now(M, ledger, key_ref, s["issuerRef"], clock)
+    snapshot = ledger.snapshot()
+    mandate(M, ledger, key_ref, s["issuerRef"], args.issued_at)
+    require(snapshot == plan["ledger"], "SIGNING_LEDGER_CHANGED")
+    private = Path(key["path"])
+    progress["phase"] = "READ_INSTALLER_KEY"
+    require(sha(AUTH.public_bytes(private, 4096)) == key["sha256"], "EXISTING_SIGNING_KEY_DRIFT")
+    progress["privateKeysRead"] = 1
+    raw = composed["authorization"]
+    scope = {k: s[k] for k in ("issuerRef", "installationRef", "entityRef")}
+    header = {"schema": A.SIGNATURE_SCHEMA, "algorithm": "Ed25519", "keyRef": key_ref,
+              "role": A.ROLE, **scope, "payloadHash": sha(raw)}
+    with tempfile.TemporaryDirectory(prefix="ouf-operation-signing-", dir=out) as temp:
+        os.chmod(temp, 0o700)
+        frame = Path(temp) / "frame.bin"
+        frame.write_bytes(A.signing_bytes(raw, header))
+        frame.chmod(0o600)
+        pub = native(verifier, ["pkey", "-in", str(private), "-pubout", "-outform", "DER"], 44)
+        require(pub == AUTH.DER_PREFIX + bytes.fromhex(current["publicKey"]), "SIGNING_KEY_PUBLIC_MANDATE_DRIFT")
+        if 'windowSha256' in plan:
+            from tools.semantic_provider_routes import quota_window as W
+            W.check(args)
+        progress.update(phase="SIGNING", signingAttempted=True, signaturesIssued=None)
+        signature = native(verifier, ["pkeyutl", "-sign", "-rawin", "-inkey", str(private), "-in", str(frame)], 64)
+        progress.update(phase="SIGNATURE_RETURNED", signaturesIssued=1)
+    require(sha(AUTH.public_bytes(private, 4096)) == key["sha256"], "SIGNING_KEY_CHANGED_DURING_ISSUANCE")
+    require(len(signature) == 64, "EXACT_ED25519_SIGNATURE_REQUIRED")
+    envelope = canonical({**header, "signature": signature.hex()})
+    require(authority_now(M, ledger, key_ref, s["issuerRef"], clock) == current and ledger.snapshot() == snapshot,
+            "SIGNING_MANDATE_CHANGED_OR_EXPIRED")
+    A.verify_entry(M, ledger, verifier, raw, envelope, (s["installationRef"], s["entityRef"], s["issuerRef"]))
+    return envelope
 
 
 def arguments(argv=None):
@@ -407,6 +535,7 @@ def arguments(argv=None):
     parser.add_argument('--window')
     parser.add_argument('--window-sha256')
     parser.add_argument("--supersede", action="store_true")
+    parser.add_argument("--lease-transition", action="store_true")
     for field in ("inputs", "authority-profile"):
         parser.add_argument("--" + field, required=True)
         parser.add_argument("--" + field + "-sha256", required=True)
@@ -424,6 +553,8 @@ def arguments(argv=None):
 def public(error):
     if isinstance(error, (A.OperationDenied, AUTH.AuthorityDenied)) and re.fullmatch(r"[A-Z][A-Z0-9_]{0,127}", str(error)):
         return str(error)
+    if type(error) is ValueError and str(error) in ('LEASE_KERNEL_REVERSE_SEAL_CHANGED', 'LEASE_KERNEL_TRANSITION_DRIFT'):
+        return str(error)
     return "INPUT_OR_IO_UNPROVEN"
 
 
@@ -438,7 +569,8 @@ def main(argv=None):
         print(canonical(result).decode(), flush=True)
         return 0
     except (Exception, KeyboardInterrupt) as error:
-        print(canonical({"schema": SCHEMA, "status": "PARTIAL" if progress["doNotRerunApply"] else "HELD",
+        status = "PARTIAL" if progress["doNotRerunApply"] or progress["phase"] != "PREFLIGHT" else "HELD"
+        print(canonical({"schema": SCHEMA, "status": status,
             "reason": public(error), **progress, "automaticRollback": False}).decode(), flush=True)
         return 1
 

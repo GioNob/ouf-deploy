@@ -214,11 +214,16 @@ def _verify_seal(seal, binding, projection, handles):
     _require(digest(seal) == digest(_seal(binding, projection, handles)), SEAL_DRIFT)
 
 
-def verify_boot(seal, current_boot_id, head, owner, tables, nft_profile, footprint):
+def verify_instance(seal, current_boot_id, head, owner, tables, nft_profile, footprint, *, empty=False):
     binding = _binding(head, owner, 3, current_boot_id)
-    projection, handles, _ = _project(tables, nft_profile, live=True, empty=True)
+    projection, handles, members = _project(tables, nft_profile, live=True, empty=empty)
     _require(digest(projection) == footprint, POLICY_DRIFT)
     _verify_seal(seal, binding, projection, handles)
+    return members
+
+
+def verify_boot(seal, current_boot_id, head, owner, tables, nft_profile, footprint):
+    verify_instance(seal, current_boot_id, head, owner, tables, nft_profile, footprint, empty=True)
 
 
 def verify_renewal_margin(margin_seconds, tick_seconds):
