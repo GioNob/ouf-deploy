@@ -42,19 +42,37 @@ Per D-082 registrare nella matrice ID, caso, fase, data UTC, commit, link al run
 
 ## Scenari del kernel g3
 
-I sette casi eseguono il dispatcher sigillato. Il servizio guard e `ExecStartPre` di Docker chiamano lo stesso dispatcher e devono riuscire entrambi. Sei casi partono con g3 già selezionata e conservano la selezione fra i boot. Il caso del CAS parte con g2 e cambia la selezione durante la ripresa nel secondo boot.
+I nove casi eseguono il dispatcher sigillato. Il servizio guard e `ExecStartPre` di Docker chiamano lo stesso dispatcher e devono riuscire entrambi. Otto casi conservano la selezione g3 fra i boot. Il caso del CAS parte con g2 e cambia la selezione durante la ripresa nel secondo boot.
 
-Nei sei casi con g3 già selezionata, la fixture pubblica `initialSeal` sul primo boot e fornisce testa e successione per digest, epoche di test e risoluzioni DNS. Il servizio R3 pubblica lo stato persistente. Il tick g3 apre il lease e il coordinatore R3 lo chiude. L’immagine locale dei container nasce da BusyBox statico installato via APT. Docker crea due CID con restart policy `no` e rete `none`. Il runtime OCI dei due CID invoca il gate prima di `runc create`. Il guard osserva i loro cgroup reali. Un terzo container con il runtime ordinario verifica la readiness via HTTP sulla propria loopback.
+`g3/compose-site` verifica il composer 63q prima del normale percorso di
+reboot g3. Usa una testa g2 firmata con una chiave effimera, una closure g2
+completa, i due ingressi systemd e due CID Docker vivi su cgroup v2. Confronta
+le foglie con `/proc`, verifica i due JSON e l'impronta mostrata all'operatore.
+Prova i dinieghi per claim duplicato, closure incompleta, contesa dei lock,
+drift di `ExecStartPre`, gerarchia cgroup nascosta e directory di generazione
+protetta. Un proxy Unix conta le
+richieste al vero Engine e `strace` verifica i percorsi scritti dal composer,
+compresi i temporanei previsti dalla verifica delle firme. Le prove di
+sostituzione controllano il binario e la directory già aperti. Si avvia con
+`bash tests/vm/run-scenario.sh g3/compose-site`.
+I test portabili del composer sono in
+`tests/test_semantic_lease_kernel_g3_site_composer.py`.
+
+Nei casi con g3 già selezionata, la fixture pubblica `initialSeal` sul primo boot e fornisce epoche di test e risoluzioni DNS. `g3/live-observer` usa una catena firmata. Gli altri casi usano testa e successione per digest. Il servizio R3 pubblica lo stato persistente. Il tick g3 apre il lease e il coordinatore R3 lo chiude. L’immagine locale dei container nasce da BusyBox statico installato via APT. Docker crea due CID con restart policy `no` e rete `none`. Il runtime OCI dei due CID invoca il gate prima di `runc create`. Il guard osserva i loro cgroup reali. Un terzo container con il runtime ordinario verifica la readiness via HTTP sulla propria loopback.
 
 | Caso | Prima del reboot | Dopo il reboot, prima degli effetti di ripresa | Asserzione specifica |
 |---|---|---|---|
-| `g3/governed-stop` | `operate` invia i due stop. Il supervisore pubblica `QUIESCING/false/false` prima del batch nft e `QUIESCED/false/false` dopo la rilettura dei set vuoti. | Reboot pulito. Archivio del journal quiescente, coppia ricostruita vuota e supervisore `WAITING`. | Ricevuta di `operate`, transizione e coppia nft lette dal vivo, stessi CID. Riconciliazione, start e tick sulla stessa testa. |
+| `g3/governed-stop` | La CLI C esegue plan con il lock comune occupato e apply sul lease attivo. `operate` invia i due stop. Il supervisore pubblica `QUIESCING/false/false` prima del batch nft e `QUIESCED/false/false` dopo la rilettura dei set vuoti. | Reboot pulito. Archivio del journal quiescente, coppia ricostruita vuota e supervisore `WAITING`. | Riconciliazione, start e tick sulla stessa testa e sugli stessi CID. La CLI C rifiuta indice e digest pre-reboot, poi esegue plan e apply con gli input del nuovo boot. |
 | `g3/active-reboot` | Supervisore R3 `ACTIVE`, entrambi i CID in esecuzione e journal `LEASE_READY`. | Reboot pulito. SIGTERM al supervisore prima dello stop di Docker. Il runner archivia il journal finale della quiescenza e il supervisore riparte in `WAITING`. | Docker e container ordinario disponibili. Riconciliazione, start e tick sulla stessa testa. |
 | `g3/lease-ready-reset` | Entrambi i CID in esecuzione, membri a scadenza nelle due famiglie e `LEASE_READY/true/false`. | Reset QMP. L’archivio è il journal attivo originale. Nessuno shutdown ha chiuso il lease. Docker parte con `BLOCKED/false/false` e set vuoti. | I due start diretti sono negati. Riconciliazione, start e tick sulla stessa testa. |
 | `g3/double-invocation` | Generazione g3 quiescente. | Reboot pulito. systemd esegue il guard unit e il precomando Docker. Entrambi attestano l’esito chiuso. | Una rilettura tramite lo stesso dispatcher preserva journal, claim, ricevuta e handle. Poi riconciliazione, start e tick. |
 | `g3/nft-before-pointer-cas` | g2 quiescente, N+1 firmata e autenticata, coppia candidata g3 vuota e ricevuta durevole. Il writer si interrompe all’ingresso del CAS. | Reset QMP. Il dispatcher ricostruisce solo g2, con journal `BLOCKED/false/false`. Docker parte e la coorte resta ferma. | Lo stesso plan e la stessa testa completano il CAS. Riconciliazione, binding R3 della fixture e finalize ritirano la coppia g2. |
 | `g3/revoked-head` | Testa di test OPERATE e selezione g3 quiescente. | Reboot pulito e riconciliazione. Con journal `QUIESCED` si qualifica il contesto di invio, poi si pubblica la testa STOP successiva. | Il gate di `operate` rilegge STOP e restituisce `OPERATION_NOT_OPERATE` con zero POST. CID fermi, journal, tabelle e ricevute coincidono con l’osservazione prima della revoca. |
+| `g3/live-observer` | Firma Ed25519 effimera, avvio dei due CID, riscontro delle foglie vive e stop governato. La fixture conserva le epoche terminali dei PID osservati. | Reboot pulito e supervisore `WAITING`. Verifica il diniego con il guard distinto occupato, poi lancia l'osservatore direttamente e da `g3_reconcile` con i lock ereditati. | Confronta il JSON con testa, owner, impronta e boot attesi, verifica gli effetti del plan e l'apply. Pubblica lo STOP firmato e verifica il diniego `OPERATION_NOT_OPERATE` con stdout vuoto e stato osservato invariato a parte la testa. |
 | `g3/same-boot-replacement` | Generazione g3 quiescente. | Reboot pulito, ricostruzione e riconciliazione. Si apre il lease e un tick popola la coppia. | Nello stesso secondo boot si ricrea la coppia con la stessa politica e handle nuovi. Il tick rifiuta con `G3_SEAL_DRIFT` prima del batch di rinnovo, conserva sigillo e ammissione e registra `BLOCKED`. |
+| `g3/compose-site` | Verifica del composer su una fixture g2 firmata, poi selezione g3 quiescente. | Reboot pulito con g3 selezionata, ricostruzione a set vuoti e supervisore `WAITING`. | Riconciliazione, start e tick sulla stessa testa. La ricevuta post verifica l'esito del composer registrato in pre. |
+
+Nel caso `g3/live-observer`, `strace` segue il processo del `plan` e i figli. La ricevuta include i conteggi delle due GET `inspect` per CID, delle richieste di metadati Docker e delle aperture temporanee dei lettori già installati. Il controllo richiede snapshot uguali, nessun'altra richiesta all'Engine e nessuna scrittura di file fuori dalle operazioni temporanee attese, comprese quelle del verificatore di firma. La traccia grezza resta effimera nel guest.
 
 Per ogni caso il runner salva `ssh-state.json` con tre letture su connessioni SSH distinte. `pre` precede il reboot, `boot` precede ogni azione post e `post` segue l’azione post. Il lettore interroga kernel, systemd, Docker e file durevoli senza leggere i JSON delle fasi. `A3-VM-SSH-STATE` confronta tutte e tre le letture con le ricevute e le vincola ai due UUID osservati via SSH. Memorizza indirizzi ammessi e handle nft. Il tick applica anche i limiti di scadenza ai valori correnti.
 
@@ -68,9 +86,18 @@ Per ogni caso il runner salva `ssh-state.json` con tre letture su connessioni SS
 | A3-VM-G3-CASE | Esito specifico del caso, compresa la riconciliazione quando ammessa |
 | A3-VM-SSH-STATE | Tre osservazioni indipendenti e confronto con le ricevute |
 
+Il caso `governed-stop` avvia l'entry point della CLI C come sottoprocesso.
+Verifica claim e risultato su disco, selezione, journal e nft reali, e il
+passaggio del figlio nel namespace di un CID della fixture. L'adattatore
+fornisce l'inventario R3 del banco, il peer e le risposte applicative sintetiche.
+TLS/JWT con i servizi effettivi restano nella finestra A4.
+[Blocchi A4 g3](OUF_PLATFORM_REBOOT.md#a4-g3--sonda-c)
+
 ### Caduta fra nft e CAS del puntatore
 
 `bash tests/vm/run-scenario.sh g3/nft-before-pointer-cas` usa le fasi in `migration-63l.sh` e il manifesto delle sorgenti del banco. Il runner usa lo stesso disco nei due boot e verifica che gli UUID kernel letti via SSH siano distinti.
+
+Prima del caso, l'host prepara un clone locale superficiale del commit del runner e vincola copia e pin al manifesto di trasporto. Nel guest il wrapper 63o pubblica la consegna root per quel commit. La fase pre ripete la consegna, confronta file e digest con i blob Git, verifica i permessi e carica le CLI dal solo albero consegnato. Il digest del manifesto compare in `pre.json` sotto `details.sourceDelivery`.
 
 1. Il writer 63l pianifica e prepara g3 da una g2 quiescente. Il banco verifica il rifiuto del CAS mentre N è corrente. Poi pubblica N+1 con una chiave Ed25519 effimera, rilegge la catena con l’autenticatore di produzione e verifica `supersedes = hash(N)`. Dopo il readback nft, la verifica della ricevuta durevole e la rilettura di N+1 sotto lock, l’adattatore interrompe `cas_pointer` prima della scrittura. Start e rinnovo sono inibiti. Il runner salva la ricevuta pre sull’host e invia il reset QMP. Le sincronizzazioni del writer garantiscono la persistenza dei file della migrazione. I file iniziali della fixture sono sincronizzati prima del plan.
 2. Nel secondo boot il lettore SSH osserva il puntatore g2 invariato e la sola coppia g2 ricostruita vuota. Il banco verifica journal `BLOCKED/false/false`, due invocazioni riuscite del guard, readiness Docker e rifiuto di testa g3 con kernel g2. Il writer rilegge N+1, riqualifica le tabelle nel nuovo boot e pubblica il puntatore candidato con lo stesso digest previsto prima del reset. La catena, incluse entrambe le firme, è identica. Una seconda chiamata a switch conferma l’idempotenza.
@@ -82,6 +109,9 @@ Il caso usa nft, systemd, Docker, il dispatcher, i runner g2 e g3, i lock e il w
 
 ```sh
 python3 -I -B -m unittest discover -s tests -p 'test_g3_vm_harness.py'
+python3 -I -B -m unittest discover -s tests -p 'test_r3_g3_delivery.py'
+python3 -I -B -m unittest discover -s tests -p 'test_semantic_lease_kernel_g3_observer.py'
+python3 -I -B -m unittest discover -s tests -p 'test_semantic_lease_kernel_g3_site_composer.py'
 ```
 
-La suite controlla il protocollo, il manifesto delle sorgenti, la matrice e il confronto con le letture SSH. I risultati con Docker, systemd e nft reali si registrano dopo il giro ospitato.
+Le suite controllano il protocollo, il manifesto delle sorgenti, la matrice, le letture SSH e i dinieghi dell'osservatore. Il test di passaggio dei descrittori flock richiede Linux con UID root. I risultati con Docker, systemd e nft reali si registrano dopo il giro ospitato.

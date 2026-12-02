@@ -476,7 +476,7 @@ class Tick(unittest.TestCase):
             s.runtime = runtime
             observe = K.observe
             gate = K.submission_gate
-            def nft(argv, *, stdout, **kwargs):
+            def nft(argv, **kwargs):
                 self.assertEqual(s.api.held, ['common.lock'])
                 name = s.owner['kernel']['tableName']
                 if argv[1:] == ['-j', 'list', 'tables']:
@@ -484,11 +484,10 @@ class Tick(unittest.TestCase):
                 else:
                     self.assertEqual(argv[1:], ['-j', 'list', 'table', argv[4], name])
                     doc = s.api.current[argv[4]]
-                stdout.write(B.canonical(doc))
-                return SimpleNamespace(returncode=0)
+                return 0, B.canonical(doc)
             with patch.object(K, 'observe', side_effect=lambda *args, **kw: observe(*args, api=s.api, **kw)), \
                     patch.object(s.api, 'executable', side_effect=lambda path, digest: path, create=True), \
-                    patch.object(K, 'subprocess', SimpleNamespace(run=nft, DEVNULL=K.subprocess.DEVNULL)), \
+                    patch.object(K, 'read_output', nft), \
                     patch.object(K, 'submission_gate', side_effect=lambda *a: gate(*a, api=s.api)), \
                     patch.object(O.I, 'write_once', side_effect=lambda p, raw, report: Fake.write_once(s.api, p, raw)):
                 plan = O.proposal(args, O.observe(args))
@@ -711,7 +710,8 @@ class Tick(unittest.TestCase):
                                 s.root, s.head, B.canonical(s.owner), s.coordinator['ownerConfiguration']):
                             self.fail('issuer entered during POST')
                         with self.assertRaises(OSError):
-                            R.apply(s.coordinator['bootPointer'], 'unused', api=s.api)
+                            R.apply(s.coordinator['bootPointer'], 'unused',
+                                    observe=lambda _: self.fail('observer entered during POST'), api=s.api)
                         change()
                     client.request.side_effect = send
                     client.getresponse.return_value.__enter__.return_value.status = 204 if effect == 'head' else 503
@@ -875,13 +875,13 @@ class Tick(unittest.TestCase):
                 now[0] += seconds
             clock = SimpleNamespace(monotonic=lambda: now[0], sleep=advance)
             reads = []
-            run = K.subprocess.run
+            read = K.read_output
             def nft(argv, **kwargs):
-                reads.append((argv[3:], kwargs['timeout']))
+                reads.append((argv[3:], kwargs['deadline'] - now[0]))
                 advance(.25)
-                return run(argv, **kwargs)
+                return read(argv, **kwargs)
             with patch.object(O, 'time', clock), patch.object(K, 'time', clock), \
-                    patch.object(K.subprocess, 'run', nft):
+                    patch.object(K, 'read_output', nft):
                 latest = O.observe(args, output_exists=True, deadline=1.)
             name = s.owner['kernel']['tableName']
             self.assertEqual(reads, [(['tables'], 1.), (['table', 'inet', name], .75),

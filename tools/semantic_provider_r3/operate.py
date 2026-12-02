@@ -46,14 +46,21 @@ def command(path, digest, argv, timeout):
     """Never inherit stdin/environment or expose command output in an error."""
     binary = V.executable_hash(path, digest)
     try:
-        with tempfile.TemporaryFile() as output:
-            result = subprocess.run([binary, *argv], stdin=subprocess.DEVNULL,
-                                    stdout=output, stderr=subprocess.DEVNULL,
-                                    env=I.ENV, timeout=timeout)
-            output.seek(0)
-            raw = output.read(131073)
+        arguments = [binary, *argv]
+        if arguments[1:3] == ["-j", "list"]:
+            from .lease_kernel_g3 import read_output
+            code, raw = read_output(arguments, deadline=time.monotonic() + timeout,
+                                    limit=131072, env=I.ENV)
+        else:
+            with tempfile.TemporaryFile() as output:
+                result = subprocess.run(arguments, stdin=subprocess.DEVNULL,
+                                        stdout=output, stderr=subprocess.DEVNULL,
+                                        env=I.ENV, timeout=timeout)
+                output.seek(0)
+                raw = output.read(131073)
+            code = result.returncode
         require(len(raw) <= 131072, "R3_COMMAND_OUTPUT_UNBOUNDED")
-        require(result.returncode == 0, "R3_COMMAND_FAILED")
+        require(code == 0, "R3_COMMAND_FAILED")
         return raw
     finally:
         V.executable_hash(path, digest)

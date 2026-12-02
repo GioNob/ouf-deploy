@@ -4,14 +4,41 @@ import http.client
 import os
 from pathlib import Path
 import re
+import selectors
 import socket
 import subprocess
-import tempfile
 import time
 
 from tools.semantic_lease_kernel_migration import boot_dispatcher as boot
 from tools.semantic_lease_kernel_migration import g3_contract as g
 from tools.semantic_lease_kernel_migration import g3_journal as journal
+
+
+def read_output(argv, *, deadline, limit, env):
+    """Capture a command through a pipe, stopping at the first excess byte."""
+    timeout = deadline - time.monotonic()
+    if timeout <= 0:
+        raise subprocess.TimeoutExpired(argv, timeout)
+    process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                               stderr=subprocess.DEVNULL, env=env)
+    raw = bytearray()
+    try:
+        with selectors.DefaultSelector() as selector:
+            selector.register(process.stdout, selectors.EVENT_READ)
+            while len(raw) <= limit:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not selector.select(remaining):
+                    raise subprocess.TimeoutExpired(argv, timeout)
+                chunk = os.read(process.stdout.fileno(), min(65_536, limit + 1 - len(raw)))
+                if not chunk:
+                    return process.wait(timeout=max(0, deadline - time.monotonic())), bytes(raw)
+                raw.extend(chunk)
+        return None, bytes(raw)
+    finally:
+        process.stdout.close()
+        if process.poll() is None:
+            process.kill()
+            process.wait()
 
 
 class Runtime(journal.BootState):
@@ -84,15 +111,11 @@ class Runtime(journal.BootState):
     def read_nft(self, deadline, *argv):
         binary = self.api.executable(self.nft['path'], self.nft['sha256'])
         try:
-            with tempfile.TemporaryFile() as output:
-                remaining = deadline - time.monotonic()
-                self.api.need(remaining > 0, 'R3_READBACK_TIMEOUT')
-                result = subprocess.run([binary, '-j', 'list', *argv], stdin=subprocess.DEVNULL,
-                                        stdout=output, stderr=subprocess.DEVNULL, timeout=min(30, remaining),
-                                        env={'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LC_ALL': 'C'})
-                output.seek(0)
-                raw = output.read(8_388_609)
-            self.api.need(result.returncode == 0 and len(raw) <= 8_388_608, 'BOUNDED_COMMAND_FAILED')
+            now = time.monotonic()
+            self.api.need(deadline > now, 'R3_READBACK_TIMEOUT')
+            code, raw = read_output([binary, '-j', 'list', *argv], deadline=min(deadline, now + 30),
+                                    limit=8_388_608, env={'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LC_ALL': 'C'})
+            self.api.need(code == 0, 'BOUNDED_COMMAND_FAILED')
             return self.api.document(raw)
         finally:
             self.api.executable(self.nft['path'], self.nft['sha256'])

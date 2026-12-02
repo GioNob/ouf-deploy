@@ -19,6 +19,59 @@
     "semanticNativeTestsSkipped": 6,
     "runtimeApply": false
   },
+  "leaseKernelG3Batch": {
+    "tasks": ["63o", "63p", "63q", "63r"],
+    "g3Scenarios": 9,
+    "r058Scenarios": 3,
+    "deliverySources": 151,
+    "nativeQualification": "PENDING_HOSTED_VM",
+    "runtimeApply": false
+  },
+  "leaseKernelTask63o": {
+    "sourcePin": "adcd9d3122f61b1de490a065e54b75b4016e2aea",
+    "wrapper": "ops/vps/r3-g3-delivery.sh",
+    "deliverySchema": "ouf.r3-g3-delivery/v1",
+    "expectedManifest": {
+      "files": 142,
+      "sha256": "d33c61a8e0abd3772a706eb0b8539834464c5fe1191992d2502f116386293928",
+      "basis": "Computed offline from the Git LF blobs at sourcePin"
+    },
+    "localQualification": "PASS_PORTABLE",
+    "nativeQualification": "PENDING_HOSTED_VM",
+    "review63oB": {
+      "checkout": "Full index and tracked content verification at the pin; assume-unchanged and skip-worktree rejected",
+      "repoPath": "Symlink checks on each component before resolving --repo",
+      "block02": "Documented JSON manifest reader verifies the approved pin and delivered file digests"
+    },
+    "vmCase": "g3/nft-before-pointer-cas",
+    "runtimeApply": false
+  },
+  "leaseKernelTask63p": {
+    "status": "LOCAL_CANDIDATE_VM_PENDING",
+    "observer": "scripts/observe-semantic-lease-kernel-g3.py",
+    "scenario": "g3/live-observer",
+    "review": "63p-b requires an explicit guard, rejects shadowed cgroups, executes a sealed launcher with pipe output and traces plan effects in the VM",
+    "dockerSocketTrace": "63p-c counts requests through aliases by the socket's resolved st_dev and st_ino. Portable regressions cover extra inspect GETs and mutating requests.",
+    "runtimeApply": false
+  },
+  "leaseKernelTask63q": {
+    "composer": "scripts/compose-semantic-lease-kernel-g3.py",
+    "outputs": ["site.json", "g3-profile.json"],
+    "vmCase": "g3/compose-site",
+    "reviewRevision": "63q-d",
+    "vmFailureJob": "143360350923",
+    "localRegression": "ProtectSystem=strict passed / to the boot path validator and raised SAFE_ABSOLUTE_PATH_REQUIRED before checking Docker ExecStartPre. Mount scope comparisons now handle / and still require a strict descendant to grant write access.",
+    "nativeQualification": "PENDING_HOSTED_VM",
+    "runtimeApply": false
+  },
+  "leaseKernelTask63r": {
+    "status": "LOCAL_CANDIDATE_VM_AND_A4_PENDING",
+    "contract": "Explicit probe inputs bind the current signed acceptance, boot selection, journal and seal. The child checks live nft membership and admission in the host namespace before each HTTP send without acquiring the tick lock. nft listings use bounded pipes.",
+    "guide": "docs/OUF_PLATFORM_REBOOT.md#a4-g3--sonda-c",
+    "vmCase": "g3/governed-stop",
+    "vmCoverage": "C CLI plan and apply on both boots with live nft and network namespace, synthetic R3 and application bindings, including stale index and plan denials",
+    "runtimeApply": false
+  },
   "leaseKernelTask63n": {
     "qualification": "Seven g3 VM cases on hosted runners with the sealed dispatcher, real systemd, Docker and nft, and independent SSH reads before and after the second-boot actions.",
     "guide": "docs/OUF_G3_VM_QUALIFICATION.md",

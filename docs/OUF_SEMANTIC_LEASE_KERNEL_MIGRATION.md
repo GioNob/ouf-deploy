@@ -306,6 +306,54 @@ g2. Il percorso `--to-generation 3` aggiunge `--g3-profile` e
 `reconcileObserver` come binding percorso/digest. I percorsi di selezione e
 custodia provengono dal manifesto e dalle directory della migrazione.
 
+#### Comporre gli input privati della finestra
+
+Prima dello stop, da Linux come root, eseguire il composer dalla consegna
+qualificata. Usare una directory `$ST` esistente, root:root `0700`, senza
+`site.json` o `g3-profile.json`. Indicare le radici di ricerca dei claim
+installati con `--claim-root`, ripetibile. La scansione è ricorsiva, salta i
+link alle directory e richiede un solo claim per sequenza e digest della
+testa autenticata, con un solo indice chiamato `inputs.json`.
+
+```bash
+"$PYTHON" -I -B "$SOURCE/scripts/compose-semantic-lease-kernel-g3.py" \
+  --output-directory "$ST" --claim-root "$CLAIMS" \
+  --delivery "$DELIVERY" --delivery-manifest "$MANIFEST" "$MANIFEST_SHA256" \
+  --reconcile-observer "$OBSERVER" "$OBSERVER_SHA256" \
+  --window "$WINDOW_RECEIPT" "$WINDOW_SHA256" \
+  --opens-at "$OPENS_AT" --closes-at "$CLOSES_AT" \
+  --tick-seconds "$TICK" --renewal-margin-seconds "$MARGIN" \
+  --apply-budget-seconds "$APPLY_BUDGET"
+```
+
+Il composer usa il wrapper installato e la configurazione R3 vincolata
+dalla testa per individuare Python. Riconcilia Docker e systemctl tra
+claim e configurazione di autostart, da cui legge anche il binding del
+risultato volatile e la sua directory sorgente. Il puntatore coordinato
+lega l'owner firmato e la ricevuta g2 con la closure completa. Il composer
+verifica i comandi caricati di guard e `ExecStartPre` Docker, la visibilità
+della gerarchia cgroup host e il `ReadWritePaths` del guard. Le letture
+`docker inspect` usano il socket vincolato e un timeout. Il composer esegue
+i binari verificati dai rispettivi descrittori.
+`--help` elenca gli override dei percorsi installati e di `unshare`.
+
+Il manifest di consegna 63o e l'osservatore 63p entrano come binding di
+byte. L'osservatore deve risultare eseguibile. Il composer verifica la
+ricevuta operatore contro i due orari Unix UTC espliciti e può preparare i
+file prima dell'apertura della finestra. Il blocco 02 conserva la verifica
+del contenuto della consegna e la rilettura live. A4 usa una finestra e input
+propri.
+
+Il composer prende in modo non bloccante i lock dei CID in ordine, il lock
+della directory delle autorizzazioni e il lock del coordinatore. Conferma
+testa e selezione sotto lock e li mantiene fino alla pubblicazione. Pubblica
+due JSON canonici root:root `0600` tramite il descrittore della directory
+verificata, senza sovrascrivere i nomi. `site.json` è pubblicato per ultimo
+e lega l'hash del profilo.
+Custodire il riepilogo su stdout e approvare l'impronta SHA-256 dei byte
+esatti di `site.json` dopo la review. Un'interruzione può lasciare il solo
+profilo completo. Conservare quella directory e ripetere in una nuova.
+
 Il plan usa un netns separato per l'impronta indipendente. L'apply approvato
 con `--plan-sha256` pubblica prima l'inibizione di start e rinnovo con una
 copia del piano approvato. Poi pubblica `plan.json`, crea la coppia vuota g3

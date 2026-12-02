@@ -808,3 +808,55 @@ La correzione della review Astra limita il fallback alla lista vuota e richiede 
 ## 2 dicembre 2026 · sprint-03/88-c · univocità del ramo nel fallback
 
 Il fallback elenca tutte le PR del ramo e richiede una sola corrispondenza con la PR attesa. Le regressioni respingono il riuso del ramo da una PR precedente chiusa senza merge sullo stesso SHA, una seconda PR anche con SHA diverso e le risposte paginate in entrambi i lettori. Passano 199 test offline e 24 prove native sono saltate. Nella suite dei moduli il timestamp gzip della fixture MCP è stato fissato in memoria dopo due errori intermittenti nel confronto degli archivi. [Test del selettore](../tests/test_module_release.py) · [Test dei lettori](../tests/test_module_release_transport_http.py)
+
+## 2 dicembre 2026 ? sprint-03/63o ? consegna del sorgente g3 al pin
+
+Il wrapper pubblica i blob LF in una directory root:root per commit e restituisce il binding del manifesto JSON. Al pin `adcd9d31` il calcolo locale copre 142 file. Passano otto test portabili di consegna e diciotto dell'harness. Il test di pubblicazione root e il nuovo passaggio nel caso VM del CAS richiedono Linux. Il blocco 02 ricava la lista per `sha256sum` dal manifesto dopo aver verificato il binding. [Contratto](OUF_SEMANTIC_LEASE_KERNEL_G3.md#consegna-del-sorgente-al-pin--63o)
+
+## 2 dicembre 2026 · sprint-03/63o-b · correzioni della review
+
+Il wrapper verifica l'indice e i contenuti di tutti i file tracciati al pin, rifiuta `assume-unchanged` e `skip-worktree` e controlla i componenti di `--repo` prima di risolvere il percorso. Il blocco 02 nel contratto verifica i file con il lettore JSON dopo il controllo del binding. [Contratto](OUF_SEMANTIC_LEASE_KERNEL_G3.md#blocco-02--verifica-della-consegna) · [Prove](../tests/test_r3_g3_delivery.py)
+
+## 2 dicembre 2026 · sprint-03/63p · osservatore live g3
+
+Il lettore collega la testa firmata, la selezione g3 e il runtime installato a Docker, cgroup v2, epoche e supervisore. La riconciliazione passa al processo figlio i descrittori dei lock già acquisiti. Lo scenario `g3/live-observer` verifica il JSON atteso e il diniego dopo la pubblicazione di STOP. La qualifica Linux del caso e la consegna operativa restano pendenti. [Contratto](OUF_SEMANTIC_LEASE_KERNEL_G3.md#riconciliazione)
+
+## 2 dicembre 2026 · sprint-03/63p-b · correzioni della review
+
+L'osservatore richiede il guard esplicito e rifiuta mount che possono nascondere le foglie cgroup. Il riconciliatore esegue i byte verificati e sigillati in memoria, con stdout su pipe. Il banco verifica il guard distinto sotto contesa e traccia gli effetti del plan. Le GET Docker con timeout e i temporanei del verificatore installato seguono il contratto esistente. Resta la prova nel guest Linux. [Banco VM](OUF_G3_VM_QUALIFICATION.md#scenari-del-kernel-g3)
+
+## 2 dicembre 2026 · sprint-03/63p-c · alias del socket Docker
+
+Il tracciatore confronta `st_dev` e `st_ino` dei socket risolti. La regressione locale conta la GET aggiuntiva e il POST via alias Docker e fa fallire `planReadOnly` in entrambi i casi. La qualifica nel guest Linux resta pendente. [Banco VM](OUF_G3_VM_QUALIFICATION.md#scenari-del-kernel-g3)
+
+## 2 dicembre 2026 · sprint-03/63q · composizione input g3
+
+Il composer verifica testa, claim, indice, selezione di boot, input volatile e foglie cgroup v2 prima di pubblicare i due JSON privati. Passano 8 test mirati del composer e 18 del banco locale. Il caso guest `g3/compose-site` e la prova sui binding VPS restano pendenti. [Comando e contratto](OUF_SEMANTIC_LEASE_KERNEL_MIGRATION.md#comporre-gli-input-privati-della-finestra)
+
+## 2 dicembre 2026 · sprint-03/63q-b · correzioni dalla review
+
+Il composer mantiene i lock non bloccanti CID, autorizzazioni e coordinatore fino alla pubblicazione. Esegue i binari verificati dai descrittori e pubblica nella directory già aperta. Verifica la closure g2, i comandi systemd caricati e la visibilità del cgroup host. Il caso `g3/compose-site` conta le richieste Engine e verifica scritture, contese e sostituzioni. Passano 100 test g3 e 18 del banco locale. La qualifica nel guest resta pendente. [Scenario VM](OUF_G3_VM_QUALIFICATION.md#scenari-del-kernel-g3)
+
+## 2 dicembre 2026 · sprint-03/63q-d · prefisso scrivibile systemd
+
+Con `ProtectSystem=full`, il composer rifiuta `ReadWritePaths=/etc` e accetta `/etc/ouf` per la directory di generazione sottostante. Passano i 12 test locali del composer. La qualifica nel guest resta pendente.
+
+## 2 dicembre 2026 · sprint-03/63r · input espliciti C per A4
+
+Il candidato lega l'indice C all'acceptance della testa autenticata e il journal al runtime, alla selezione e al boot correnti. Il banco `g3/governed-stop` confronta il binding del journal prima e dopo il reboot. La prova VM a due boot e la finestra A4 sono pendenti. [Blocchi A4 g3](OUF_PLATFORM_REBOOT.md#a4-g3--sonda-c)
+
+## 2 dicembre 2026 · sprint-03/63r-b · correzioni della review C
+
+La sonda verifica sigillo, ammissione e membri vivi senza acquisire il lock comune. Al cambio di pubblicazione ripete il campione e il figlio rilegge il lease prima di iniziare. Il runbook A4 verifica la custodia della directory delle ricevute. `g3/governed-stop` esegue la CLI plan/apply sui due boot e controlla i dinieghi di indice e piano precedenti. La qualifica VM e A4 resta pendente. [Contratto sonda C](OUF_SEMANTIC_PROVIDER_C_PROBE.md)
+
+## 2 dicembre 2026 · sprint-03/63r-c · verifica prima dell'invio HTTP
+
+Il figlio rilegge nft nel namespace host entro il termine della richiesta. Le regressioni riproducono la scadenza dei membri durante l'attesa di N4 e durante la connessione, con le pubblicazioni g3 ferme e zero invii N4. I listati nft sono letti via pipe con limite e timeout. La prova VM resta pendente. [Contratto sonda C](OUF_SEMANTIC_PROVIDER_C_PROBE.md)
+
+## 2 dicembre 2026 · integrazione del lotto g3
+
+Ripristinate le quattro voci del registro e l'unione degli scenari. La consegna isolata carica le CLI dei quattro task e le dipendenze R3 dai 151 sorgenti sigillati. L'harness offline verifica la matrice di 12 casi e una sola preparazione della coorte per scenario. La qualifica Linux a due boot resta pendente. [Banco VM](OUF_G3_VM_QUALIFICATION.md#scenari-del-kernel-g3)
+
+## 2 dicembre 2026 · lotto g3 · scrivibilità del guard con ProtectSystem=strict
+
+Il job VM `143360350923` si ferma all'asserzione sulla deriva del comando Docker. La regressione locale riproduce `SAFE_ABSOLUTE_PATH_REQUIRED` nel controllo precedente, quando il validatore dei percorsi di boot riceve `/` come prefisso protetto. Il composer confronta ora i prefissi di mount e il test copre la deroga su un discendente, il rifiuto di `ReadWritePaths=/` e il diniego `LOADED_BOOT_COMMAND_DRIFT` per `ExecStartPre=/usr/bin/true`. La nuova esecuzione nel guest è pendente. [Test](../tests/test_semantic_lease_kernel_g3_site_composer.py)
