@@ -291,7 +291,7 @@ class Workflow(unittest.TestCase):
         self.assertEqual(workflow["concurrency"]["group"], "ouf-vps-privileged-operations")
         self.assertEqual(jobs["intent"]["runs-on"], "ubuntu-24.04")
         module_install = yaml.safe_load((ROOT / ".github/workflows/module-install.yml").read_bytes())
-        self.assertEqual(jobs["intent"]["if"], module_install["jobs"]["intent"]["if"])
+        self.assertEqual(jobs["intent"]["if"], "github.ref_type == 'branch' && " + module_install["jobs"]["intent"]["if"])
         self.assertEqual(jobs["status"]["if"], "inputs.command == 'status'")
         self.assertEqual(jobs["apply"]["if"], "inputs.command != 'status'")
         for phase in ("status", "apply"):
