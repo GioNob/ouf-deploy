@@ -59,9 +59,12 @@ class VerticalMockRelease(unittest.TestCase):
             self.payload = {name: archive.read(name) for name in archive.namelist()}
         self.manifest = json.loads(self.payload["manifest.json"])
         repo = {"full_name": self.ci["repository"]}
+        head = dict(sha=self.ci["sourceCommit"], ref="vertical-mock", repo=repo)
+        self.pr = dict(number=2, head=head, base=dict(repo=repo), merged=True, merged_at="2026-12-02T10:00:00Z")
         self.run = dict(id=15, status="completed", conclusion="success", event="pull_request",
                         path=".github/workflows/module-ci.yml", run_attempt=1, repository=repo, head_repository=repo,
-                        head_sha=TESTED, pull_requests=[{"number": 2, "head": {"sha": self.ci["sourceCommit"]}}])
+                        head_sha=TESTED, head_branch=head["ref"], created_at="2026-12-02T09:30:00Z",
+                        pull_requests=[dict(number=2, head=head)])
         self.item = dict(id=17, expired=False, workflow_run={"id": 15, "head_sha": TESTED},
                          name="vertical-mock-governed-image-15", digest="sha256:" + self.ci["zipSha256"])
         self.merge = dict(sha=TESTED, tree={"sha": self.ci["sourceTree"]}, parents=[{"sha": self.ci["sourceCommit"]}])
@@ -75,6 +78,8 @@ class VerticalMockRelease(unittest.TestCase):
             output.write((self.root / (self.ci["zipSha256"] + ".zip")).read_bytes())
             return
         return {prefix + "/actions/runs/15": self.run, prefix + "/actions/artifacts/17": self.item,
+                prefix + "/pulls/2": self.pr,
+                prefix + "/pulls?state=all&head=fixture:vertical-mock&per_page=100": [self.pr],
                 prefix + "/git/commits/" + TESTED: self.merge,
                 prefix + "/git/commits/" + self.ci["sourceCommit"]: self.source}[path]
 
@@ -102,7 +107,8 @@ class VerticalMockRelease(unittest.TestCase):
 
     def test_transport_to_ready_inherits_data_bind(self):
         receipt = self.deliver()
-        self.assertEqual(receipt, self.deliver())
+        with patch.dict(self.run, pull_requests=[]):
+            self.assertEqual(receipt, self.deliver())
         self.assertEqual((self.inbox / (receipt["zipSha256"] + ".zip")).read_bytes(), self.original)
         self.assertIn(self.ci["imageId"], receipt["verifiedImageIds"])
         self.assertEqual(receipt["publisherImageId"], self.manifest["imageId"])
@@ -246,7 +252,8 @@ class VerticalMockRelease(unittest.TestCase):
         for record, change, code in (
                 (self.run, {"conclusion": "failure"}, "SUCCESSFUL_APPROVED_PR_RUN_REQUIRED"),
                 (self.run, {"event": "push"}, "SUCCESSFUL_APPROVED_PR_RUN_REQUIRED"),
-                (self.run, {"pull_requests": []}, "SUCCESSFUL_APPROVED_PR_RUN_REQUIRED"),
+                (self.run, {"pull_requests": [], "head_branch": "unreviewed"},
+                 "SUCCESSFUL_APPROVED_PR_RUN_REQUIRED"),
                 (self.item, {"name": "vertical-mock-governed-image-16"}, "CI_ARTIFACT_CHANGED"),
                 (self.item, {"digest": "sha256:" + "0"*64}, "TRANSPORT_PIN_CHANGED"),
                 (self.ci, {"runAttempt": 2}, "TRANSPORT_PIN_CHANGED"),

@@ -32,9 +32,11 @@ from tools.module_release import frame, operation, recovery, return_operation
 
 # Tip of origin/release/d091-t2-deploy at DN-L1-5. Keep the oracle fixed after merge.
 REFERENCE = "6ae7001aee5a845b774f3a6b9d82174aa202ba45"
-# The T2 integration includes main's interrupted-restore and last-claim handling.
-# Its fault paths and source locations have their own fixed oracle.
-INTEGRATED_REFERENCE = "66e49380f98f0d91d7ba23246c3d85837f6e7c37"
+# Keep the interrupted-restore and last-claim fault matrix pinned to its original oracle.
+FAULT_REFERENCE = "66e49380f98f0d91d7ba23246c3d85837f6e7c37"
+# The integrated main parent defines the T2 delta. The merge pins its source locations.
+INTEGRATED_REFERENCE = "81c2e261c7c88e2a358920a98514f3ab614d3905"
+T2_SOURCE_REFERENCE = "119a2f31d390f37b37bfa25629ce0ba57ec9ccf4"
 
 
 def installer_plan(root, profile, fail_read=0):
@@ -173,7 +175,7 @@ class NoDeltaParity(unittest.TestCase):
         cls.reference_executor = reference.executor
         cls.reference_mandate = reference.mandate
         cls.reference = reference.modules
-        cls.integrated = cls.load_reference(INTEGRATED_REFERENCE, "dep58lf_integrated")
+        cls.integrated = cls.load_reference(FAULT_REFERENCE, "dep58lf_integrated")
 
     @classmethod
     def load_reference(cls, revision, namespace):
@@ -625,18 +627,19 @@ class NoDeltaParity(unittest.TestCase):
                            any(isinstance(name, ast.Name) and name.id == "__name__" for name in ast.walk(node.test))
                            for node in ast.walk(ast.parse(source)))
 
-        # New files have no existing source locations to protect.
-        # REFERENCE is the behavioral oracle. Guard source locations from the
-        # integrated tree, which also contains unrelated main changes under tools/.
-        paths = git("diff", "--no-renames", "--diff-filter=MDT", "--name-only", "-z", INTEGRATED_REFERENCE,
-                    "--", "tools/", "scripts/", ".github/scripts/")
-        for path in os.fsdecode(paths).split("\0"):
-            if not path:
-                continue
+        # Guard merged T2 source locations, including T2 files added since main.
+        # Also check later edits to files that already existed at the merge.
+        scope = ("--", "tools/", "scripts/", ".github/scripts/")
+        names = ("diff", "--no-renames", "--name-only", "-z")
+        t2_paths = git(*names, "--diff-filter=AMT", INTEGRATED_REFERENCE, T2_SOURCE_REFERENCE, *scope)
+        self.assertTrue(t2_paths)
+        later_paths = git(*names, "--diff-filter=MDT", T2_SOURCE_REFERENCE, *scope)
+        paths = set(os.fsdecode(t2_paths + later_paths).split("\0")) - {""}
+        for path in sorted(paths):
             with self.subTest(path=path):
-                original = git("show", f"{INTEGRATED_REFERENCE}:{path}")
+                original = git("show", f"{T2_SOURCE_REFERENCE}:{path}")
                 diff = git("diff", "--no-renames", "--no-color", "--no-ext-diff", "--no-textconv",
-                           "--unified=0", INTEGRATED_REFERENCE, "--", path)
+                           "--unified=0", T2_SOURCE_REFERENCE, "--", path)
                 self.assertNotIn(b"Binary files ", diff)
                 for hunk in re.finditer(rb"^@@ -(\d+)(?:,(\d+))? \+\d+(?:,(\d+))? @@", diff, re.M):
                     old, removed, added = (int(n or 1) for n in hunk.groups())
