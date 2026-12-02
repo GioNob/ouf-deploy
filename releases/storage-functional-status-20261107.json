@@ -10,6 +10,7 @@
     "observer": "scripts/observe-semantic-lease-kernel-g3.py",
     "scenario": "g3/live-observer",
     "review": "63p-b requires an explicit guard, rejects shadowed cgroups, executes a sealed launcher with pipe output and traces plan effects in the VM",
+    "dockerSocketTrace": "63p-c counts requests through aliases by the socket's resolved st_dev and st_ino. Portable regressions cover extra inspect GETs and mutating requests.",
     "runtimeApply": false
   },
   "leaseKernelTask63n": {

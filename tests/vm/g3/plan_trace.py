@@ -1,6 +1,8 @@
 """Summarize effects from strace on the VM plan and its descendants."""
 from collections import Counter
+from os import stat
 import re
+from stat import S_ISSOCK
 
 
 WRITES = {'write', 'writev', 'pwrite64', 'pwritev', 'pwritev2', 'sendto', 'sendmsg', 'sendmmsg'}
@@ -12,6 +14,7 @@ FILE_CHANGES = {'creat', 'mkdir', 'mkdirat', 'rmdir', 'unlink', 'unlinkat', 'ren
 TRACE = ','.join(('%file', 'connect', 'clone', 'clone3', *sorted(WRITES)))
 QUOTED = re.compile(r'"([^"\\]*)"')
 UNIX_FD = re.compile(r'^\d+<UNIX-STREAM:\[(\d+)')
+UNIX_PATH = re.compile(r'\bsun_path="([^"\\]+)"')
 MODE = re.compile(r'\bO_(?:WRONLY|RDWR|CREAT|TRUNC|TMPFILE)\b')
 TEMP_DIR = r'/tmp/ouf-mandate-verification-[a-z0-9_]{8}'
 MANDATE_FILE = re.compile(TEMP_DIR + r'/(public\.der|signature\.bin|frame\.bin)')
@@ -42,7 +45,20 @@ def fd_path(text):
     return match[1].removesuffix(' (deleted)') if match else None
 
 
+def socket_identity(path):
+    try:
+        info = stat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    if S_ISSOCK(info.st_mode):
+        return info.st_dev, info.st_ino
+    return None
+
+
 def effects(lines, socket_path, cids, legacy_readers):
+    engine_identity = socket_identity(socket_path)
+    if engine_identity is None:
+        raise ValueError('VM_PLAN_DOCKER_SOCKET_UNPROVEN')
     engine_sockets = set()
     programs, thread_parents = {}, {}
     spool_writers, probes = [], set()
@@ -53,8 +69,14 @@ def effects(lines, socket_path, cids, legacy_readers):
         elif name in {'clone', 'clone3'} and 'CLONE_THREAD' in args:
             if match := re.search(r' = ([1-9][0-9]*)$', args):
                 thread_parents[match[1]] = pid
-        elif name == 'connect' and f'sun_path="{socket_path}"' in args:
-            engine_sockets.add(UNIX_FD.match(args)[1])
+        elif name == 'connect':
+            path = UNIX_PATH.search(args)
+            if path and socket_identity(path[1]) == engine_identity:
+                fd = UNIX_FD.match(args)
+                if fd is None:
+                    raise ValueError('VM_PLAN_TRACE_INCOMPLETE')
+                # Later writes carry the client socket inode in the fd annotation.
+                engine_sockets.add(fd[1])
         elif name in WRITES:
             if match := UNIX_FD.match(args):
                 engine_writes.append((match[1], name, args))

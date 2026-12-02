@@ -2,7 +2,7 @@
 
 ## Sprint 03/63p · osservatore live g3
 
-Il candidato locale autentica la testa R3 e osserva i due CID, le foglie cgroup v2, le epoche terminali e il supervisore sotto i lock di D-050. La revisione 63p-b richiede un guard esplicito, rifiuta mount sovrapposti alle foglie ed esegue il launcher dai byte sigillati in memoria con stdout su pipe. Il banco traccia richieste Docker e scritture transitorie del plan oltre al confronto dello stato. Restano la qualifica Linux del caso `g3/live-observer` e il pin della consegna operativa. [Contratto](OUF_SEMANTIC_LEASE_KERNEL_G3.md#riconciliazione) · [Banco VM](OUF_G3_VM_QUALIFICATION.md#scenari-del-kernel-g3)
+Il candidato locale autentica la testa R3 e osserva i due CID, le foglie cgroup v2, le epoche terminali e il supervisore sotto i lock di D-050. La revisione 63p-b richiede un guard esplicito, rifiuta mount sovrapposti alle foglie ed esegue il launcher dai byte sigillati in memoria con stdout su pipe. Il banco traccia richieste Docker e scritture transitorie del plan oltre al confronto dello stato. Con 63p-c riconosce le richieste via alias del socket Docker tramite `st_dev` e `st_ino`. Restano la qualifica Linux del caso `g3/live-observer` e il pin della consegna operativa. [Contratto](OUF_SEMANTIC_LEASE_KERNEL_G3.md#riconciliazione) · [Banco VM](OUF_G3_VM_QUALIFICATION.md#scenari-del-kernel-g3)
 
 ## Sprint 03/63n · scenari g3 nel banco VM
 

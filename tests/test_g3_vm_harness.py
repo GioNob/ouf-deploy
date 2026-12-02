@@ -4,6 +4,7 @@ import json
 from contextlib import nullcontext, redirect_stdout
 from io import StringIO
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tempfile
@@ -21,17 +22,20 @@ SECOND = "ec1cc147-9a25-4ccb-b947-6267a98d243c"
 
 
 class PlanTraceTests(unittest.TestCase):
-    def test_unchanged_snapshot_is_insufficient_when_engine_or_temp_effects_drift(self):
+    def setUp(self):
         sys.path.insert(0, str(VM / 'g3'))
         self.addCleanup(sys.path.pop, 0)
-        from plan_trace import effects, read_only
+        import plan_trace
+        self.trace = plan_trace
 
-        socket = '/var/run/docker.sock'
-        cids = ('a' * 64, 'b' * 64)
-        openssl = '/usr/bin/openssl'
-        allowed = [f'101 connect(4<UNIX-STREAM:[111]>, {{sa_family=AF_UNIX, sun_path="{socket}"}}, 110) = 0',
+        self.socket = '/var/run/docker.sock'
+        self.cids = ('a' * 64, 'b' * 64)
+        self.openssl = '/usr/bin/openssl'
+        self.socket_stats = {self.socket: self.socket_stat(7, 42)}
+        self.enterContext(patch.object(plan_trace, 'stat', side_effect=self.stat_path, create=True))
+        allowed = [self.connect(self.socket, 111),
                    '101 write(4<UNIX-STREAM:[111->222]>, "HEAD /_ping HTTP/1.1\\r\\n", 21) = 21']
-        for cid in cids * 2:
+        for cid in self.cids * 2:
             allowed.extend((f'102 write(4<UNIX-STREAM:[111->222]>, "GET /v1.47/containers/{cid}/json HTTP/1.1\\r\\n", 121 <unfinished ...>',
                             '102 <... write resumed>) = 121'))
         for suffix in ('aaaaaaaa', 'bbbbbbbb'):
@@ -43,24 +47,67 @@ class PlanTraceTests(unittest.TestCase):
                                 f'100 unlinkat(9<{directory}>, "{name}", 0) = 0'))
             allowed.append(f'100 rmdir("{directory}") = 0')
         allowed.extend(('100 openat(AT_FDCWD, "/tmp", O_RDWR|O_TMPFILE, 0600) = 3</tmp/#1>(deleted)',
-                        f'103 execve("{openssl}", ["openssl", "version"], []) = 0',
+                        f'103 execve("{self.openssl}", ["openssl", "version"], []) = 0',
                         '103 clone(child_stack=0x1, flags=CLONE_VM|CLONE_THREAD) = 105',
                         '105 write(1</tmp/#1>(deleted), "OpenSSL version", 15) = 15'))
 
-        def summarize(extra=()):
-            return effects([*allowed, *extra], socket, cids, {openssl})
+        self.allowed = allowed
 
+    @staticmethod
+    def socket_stat(device, inode):
+        return SimpleNamespace(st_mode=stat.S_IFSOCK, st_dev=device, st_ino=inode)
+
+    def stat_path(self, path):
+        if path not in self.socket_stats:
+            raise FileNotFoundError(path)
+        return self.socket_stats[path]
+
+    @staticmethod
+    def connect(path, inode):
+        return f'101 connect(4<UNIX-STREAM:[{inode}]>, {{sa_family=AF_UNIX, sun_path="{path}"}}, 110) = 0'
+
+    def summarize(self, *extra):
+        return self.trace.effects([*self.allowed, *extra], self.socket, self.cids, {self.openssl})
+
+    def test_unchanged_snapshot_is_insufficient_when_engine_or_temp_effects_drift(self):
+        read_only, summarize = self.trace.read_only, self.summarize
         self.assertTrue(read_only(True, summarize()))
         self.assertFalse(read_only(False, summarize()))
-        self.assertFalse(read_only(True, effects([], socket, cids, {openssl})))
-        posted = summarize((f'102 write(4<UNIX-STREAM:[111->222]>, "POST /containers/{cids[0]}/start HTTP/1.1\\r\\n", 99) = 99',))
+        self.assertFalse(read_only(True, self.trace.effects([], self.socket, self.cids, {self.openssl})))
+        posted = summarize(f'102 write(4<UNIX-STREAM:[111->222]>, "POST /containers/{self.cids[0]}/start HTTP/1.1\\r\\n", 99) = 99')
         self.assertEqual(posted['dockerOtherWrites'], 1)
         self.assertFalse(read_only(True, posted))
-        spooled = summarize(('100 openat(AT_FDCWD, "/tmp", O_RDWR|O_TMPFILE, 0600) = 3</tmp/#2>(deleted)',
-                             '104 execve("/usr/bin/python3", ["python3"], []) = 0',
-                             '104 write(1</tmp/#2>(deleted), "{}", 2) = 2'))
+        spooled = summarize('100 openat(AT_FDCWD, "/tmp", O_RDWR|O_TMPFILE, 0600) = 3</tmp/#2>(deleted)',
+                            '104 execve("/usr/bin/python3", ["python3"], []) = 0',
+                            '104 write(1</tmp/#2>(deleted), "{}", 2) = 2')
         self.assertGreater(spooled['unexpectedFileEffects'], 0)
         self.assertFalse(read_only(True, spooled))
+
+    def test_docker_requests_through_socket_alias_are_counted(self):
+        alias = '/run/docker.sock'
+        self.socket_stats[alias] = self.socket_stat(7, 42)
+        cid = self.cids[0]
+        for request, count, expected in (
+            (f'GET /v1.47/containers/{cid}/json', 'dockerInspectGets', 5),
+            (f'POST /containers/{cid}/start', 'dockerOtherWrites', 1),
+        ):
+            with self.subTest(request=request):
+                summary = self.summarize(
+                    self.connect(alias, 333),
+                    f'102 write(4<UNIX-STREAM:[333->444]>, "{request} HTTP/1.1\\r\\n", 99) = 99',
+                )
+                self.assertEqual(summary[count], expected)
+                self.assertFalse(self.trace.read_only(True, summary))
+
+    def test_different_socket_is_ignored_even_if_one_identity_field_matches(self):
+        other = '/tmp/docker.sock'
+        for device, inode in ((7, 43), (8, 42)):
+            with self.subTest(device=device, inode=inode):
+                self.socket_stats[other] = self.socket_stat(device, inode)
+                summary = self.summarize(self.connect(other, 333),
+                                         '102 write(4<UNIX-STREAM:[333->444]>, "POST /example HTTP/1.1\\r\\n", 99) = 99')
+                self.assertEqual(summary['dockerOtherWrites'], 0)
+                self.assertTrue(self.trace.read_only(True, summary))
 
 
 class ReceiptTests(unittest.TestCase):

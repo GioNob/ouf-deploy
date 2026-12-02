@@ -804,3 +804,7 @@ Il lettore collega la testa firmata, la selezione g3 e il runtime installato a D
 ## 2 dicembre 2026 · sprint-03/63p-b · correzioni della review
 
 L'osservatore richiede il guard esplicito e rifiuta mount che possono nascondere le foglie cgroup. Il riconciliatore esegue i byte verificati e sigillati in memoria, con stdout su pipe. Il banco verifica il guard distinto sotto contesa e traccia gli effetti del plan. Le GET Docker con timeout e i temporanei del verificatore installato seguono il contratto esistente. Resta la prova nel guest Linux. [Banco VM](OUF_G3_VM_QUALIFICATION.md#scenari-del-kernel-g3)
+
+## 2 dicembre 2026 · sprint-03/63p-c · alias del socket Docker
+
+Il tracciatore confronta `st_dev` e `st_ino` dei socket risolti. La regressione locale conta la GET aggiuntiva e il POST via alias Docker e fa fallire `planReadOnly` in entrambi i casi. La qualifica nel guest Linux resta pendente. [Banco VM](OUF_G3_VM_QUALIFICATION.md#scenari-del-kernel-g3)
