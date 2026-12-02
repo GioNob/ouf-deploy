@@ -85,7 +85,7 @@ class SourceApiQuota(Fixture):
                 self.assertNotIn("CREATE SCHEMA", sql)
                 result = self.facts
             else:
-                self.assertTrue(list(self.state.glob("source-api-quota-*/install-*.claim")))
+                self.assertTrue(list(self.state.glob("source-api-quota/install-*.claim")))
                 self.assertIn(quota.sql_json(self.facts), sql)
                 if self.install_outcome == "CREATE":
                     self.facts = fixture_facts(installed=True)
@@ -151,7 +151,7 @@ class SourceApiQuota(Fixture):
         self.assertEqual(set(result), {"status", "digest", "scriptSha256", "definitionSha256",
                                       "adminUser", "ownerRole", "adapterRole"})
         self.assertEqual(result["digest"], report["digest"])
-        self.assertEqual(list(self.state.glob("source-api-quota-*/install-*.receipt"))[0].name, "install-1.receipt")
+        self.assertEqual(list(self.state.glob("source-api-quota/install-*.receipt"))[0].name, "install-1.receipt")
         write = self.transactions[-1]
         with self.subTest("DDL and verification ordering"):
             markers = ("pg_advisory_xact_lock", r"\if :same", 'SET LOCAL ROLE :"owner";',
@@ -188,7 +188,7 @@ class SourceApiQuota(Fixture):
         self.install_outcome = "PLAN_DRIFT"
         with self.assertRaisesRegex(mandate.Held, "PLAN_DRIFT"):
             self.apply(2, report)
-        self.assertTrue(list(self.state.glob("source-api-quota-*/install-2.rollback")))
+        self.assertTrue(list(self.state.glob("source-api-quota/install-2.rollback")))
         self.assertEqual(self.plan(3)["status"], "CREATE")
 
     def test_lost_confirmation_reconciles_matching_claim(self):
@@ -196,10 +196,10 @@ class SourceApiQuota(Fixture):
         self.install_outcome = "LOST"
         with self.assertRaisesRegex(mandate.Held, "OUTCOME_UNPROVEN"):
             self.apply(1, report)
-        self.assertFalse(list(self.state.glob("source-api-quota-*/*.receipt")))
+        self.assertFalse(list(self.state.glob("source-api-quota/*.receipt")))
         next_plan = self.plan(2)
         self.assertEqual(next_plan["status"], "UNCHANGED")
-        saved = store.read(list(self.state.glob("source-api-quota-*/install-1.receipt"))[0])
+        saved = store.read(list(self.state.glob("source-api-quota/install-1.receipt"))[0])
         self.assertEqual(saved["reconcilesClaim"], "install-1.claim")
         self.assertEqual(saved["result"]["digest"], report["digest"])
         self.assertEqual(saved["result"]["status"], "UNCHANGED")
@@ -301,6 +301,10 @@ class PostgresIntegration(Fixture):
             instance.args = args + instance.args[-8:]
 
         self.enterContext(patch.object(quota.Database, "__init__", local_init))
+        sql(f'GRANT pg_read_all_data TO "{adapter}" WITH INHERIT FALSE;')
+        held = self.plan(4)
+        self.assertEqual((held["status"], held["reason"]), ("HELD", "SOURCE_API_QUOTA_ADAPTER_MEMBERSHIP_FORBIDDEN"))
+        sql(f'REVOKE pg_read_all_data FROM "{adapter}";')
         sql(f'ALTER DEFAULT PRIVILEGES FOR ROLE "{owner}" GRANT SELECT ON TABLES TO "{adapter}";')
         plan = self.plan(1)
         self.assertEqual(plan["status"], "CREATE")

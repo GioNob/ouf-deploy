@@ -609,12 +609,3 @@ def private_profile(profile):
             or any(private_field(row["name"]) for row in delta.get("env", []))
             or any("sha256" in row for row in install.get("binds", []))
             or any(private_field(row["name"]) for row in install.get("env", [])))
-
-
-def valid_source_api_quota(db):
-    return (isinstance(db, dict)
-            and db.keys() == {"postgresCid", "socket", "adminUser", "database", "ownerRole", "adapterRole"}
-            and valid_semantic_database({"postgresCid": db["postgresCid"], "socket": db["socket"],
-                                         "user": db["adminUser"], "database": db["database"],
-                                         "schema": db["ownerRole"]})
-            and matches(r"[a-z_][a-z0-9_]{0,62}", db["adapterRole"]))

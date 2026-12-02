@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 
 from mandate import Held, canonical, digest, intent, need
-from module_release.contract import valid_source_api_quota
+from module_release.contract import matches, valid_semantic_database
 from semantic_database import Database as SemanticDatabase
 from store import Journal, read, save, trusted
 
@@ -15,6 +15,16 @@ from store import Journal, read, save, trusted
 SCRIPT_SHA256 = "31a0e4806ac808fd2916f5e124e36e8cb5ec83f9fe1fcbc01e8f308a9f4a9275"
 SCRIPT = Path(__file__).with_name("source-api-rate-quota.sql")
 PREFIX = "SOURCE_API_QUOTA_"
+QUOTA_KEYS = {"postgresCid", "socket", "adminUser", "database", "ownerRole", "adapterRole"}
+
+
+def valid_source_api_quota(db):
+    # Kept out of module_release.contract, whose blob is pinned by the platform restart launcher.
+    return (isinstance(db, dict) and db.keys() == QUOTA_KEYS
+            and valid_semantic_database({"postgresCid": db["postgresCid"], "socket": db["socket"],
+                                         "user": db["adminUser"], "database": db["database"],
+                                         "schema": db["ownerRole"]})
+            and matches(r"[a-z_][a-z0-9_]{0,62}", db["adapterRole"]))
 
 
 def script_body(raw):
@@ -96,8 +106,8 @@ SELECT jsonb_build_object(
     'ownerCreate',(SELECT has_database_privilege(owner.oid,db.oid,'CREATE') FROM owner CROSS JOIN db),
     'ownerMembership',NOT EXISTS (SELECT FROM members JOIN owner ON origin=owner.oid
       JOIN privileged ON target=privileged.oid),
-    'adapterMembership',NOT EXISTS (SELECT FROM members JOIN adapter ON origin=adapter.oid
-      WHERE target IN (SELECT oid FROM owner UNION ALL SELECT oid FROM privileged))),
+    -- Any assumable role (also predefined roles without attributes, e.g. pg_read_all_data) could reach the table.
+    'adapterMembership',NOT EXISTS (SELECT FROM members JOIN adapter ON origin=adapter.oid)),
   'schema', (SELECT jsonb_build_object(
     'schemaOid',ns.oid, 'tableOid',tab.oid, 'functionOid',fn.oid, 'indexOid',pk.conindid,
     'definitionSha256',encode(sha256(convert_to(rtrim(pg_get_functiondef(fn.oid),E'\\n'),'UTF8')),'hex'),
@@ -243,6 +253,8 @@ class Database(SemanticDatabase):
 SELECT facts={sql_json(before)} AS same FROM ({OBSERVE}) AS observed \\gset
 \\if :same
 SET LOCAL ROLE :"owner";
+-- Fails on a schema created by a session outside the advisory lock: no IF NOT EXISTS collision.
+CREATE SCHEMA "ouf_source_api";
 {body}
 {DDL}
 SELECT (facts->'identity'={sql_json(before["identity"])}
@@ -315,7 +327,8 @@ def execute(cfg, root, req, review):
         database = Database(cfg, profile)
         facts = database.observe()
         binding = digest([cfg["socket"], profile])
-        journal = Journal(root / ("source-api-quota-" + digest(profile["database"])))
+        # One journal per installation: a renamed database or profile cannot hide a pending claim.
+        journal = Journal(root / "source-api-quota")
         recovered = reconcile(journal, facts, profile, binding, definition)
         status = classify(facts, definition)
         need(status != "DRIFT", PREFIX + "SCHEMA_DRIFT")
