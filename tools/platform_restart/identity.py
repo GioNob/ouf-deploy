@@ -8,10 +8,14 @@ import stat
 import subprocess
 
 if __package__ == "platform_restart":  # Installed archive or staged operator entry point.
-    from module_release.frame import provenance_labels, request, snapshot
+    from module_release.contract import Held as ReleaseHeld
+    from module_release.frame import (OpenHistory, provenance_labels, release_reviews, request, snapshot,
+                                      terminal_baseline, terminal_history, terminal_kind)
 else:
-    from ..module_release.frame import provenance_labels, request, snapshot
-from .profile import HEX, Held, canonical, custody, require, sha, unique, validate_command
+    from ..module_release.contract import Held as ReleaseHeld
+    from ..module_release.frame import (OpenHistory, provenance_labels, release_reviews, request, snapshot,
+                                       terminal_baseline, terminal_history, terminal_kind)
+from .profile import Held, canonical, custody, require, sha, unique, validate_command
 
 RUN = re.compile(r"[1-9][0-9]{0,19}")
 SPKI = bytes.fromhex("302a300506032b6570032100")
@@ -61,13 +65,13 @@ def read_head(path):
     return head
 
 
-def verify_signature(binding, receipt, returning, context):
+def verify_signature(binding, receipt, kind, context):
     signature = receipt.with_suffix(".ed25519")
     present = os.path.lexists(signature)
-    field = "returnSignature" if returning else "readySignature"
+    field = kind + "Signature"
     context[field] = "unverified" if present else "absent"
     if not present:
-        require(returning or not binding, "MODULE_RECEIPT_SIGNATURE_REQUIRED")
+        require(not binding, "MODULE_RECEIPT_SIGNATURE_REQUIRED")
         return
     require(binding, "MODULE_RECEIPT_SIGNER_REQUIRED")
     public, openssl = (Path(binding[key]["path"]) for key in ("publicKey", "openssl"))
@@ -87,127 +91,31 @@ def verify_signature(binding, receipt, returning, context):
     context[field] = "verified"
 
 
-def module_history(state, journal, module):
-    """Identify effectful dispatches, including a rollback with no published READY pointer."""
+def module_history(state, journal, module, profile=None):
     if os.path.lexists(journal / (module + ".lock")):
         raise OpenTransaction("module-lock")
-    transactions = {}
-    for directory in journal.iterdir():
-        if not HEX.fullmatch(directory.name):
-            continue
-        if not (directory / "plan.json").is_file():
-            raise OpenTransaction("unpublished-plan")
-        plan = read(directory / "plan.json")
-        if plan["module"] != module:
-            continue
-        returned = os.path.lexists(directory / "return-intent.json")
-        if not returned and os.path.lexists(directory / "return-receipt.json"):
-            raise Held("MODULE_RETURN_DRIFT")
-        terminal = directory / ("return-receipt.json" if returned else "receipt.json")
-        if not terminal.is_file() or read(terminal).get("status") != ("ROLLED_BACK" if returned else "READY"):
-            raise OpenTransaction(terminal.name)
-        require(digest(plan) == directory.name and plan["operation"] == "module-release",
-                "MODULE_RECEIPT_DRIFT")
-        transactions[directory.name] = (plan, terminal)
-    returns = set()
-    represented = set()
-    primary_runs = {}
-    partial_apply = set()
-    for run in state.iterdir():
-        if not RUN.fullmatch(run.name):
-            continue
-        approvals = read(run / "approvals") if (run / "approvals").exists() else []
-        origin = run / "plan.review"
-        request = read(origin)["request"] if origin.exists() else {}
-        for claimed in approvals:
-            if claimed in ("apply", "rollback", "migrate") and not (run / (claimed + ".review")).exists():
-                if not request or request.get("module") == module:
-                    raise OpenTransaction(claimed + ".approval")
-        for phase in ("apply", "rollback"):
-            path = run / (phase + ".review")
-            if not os.path.lexists(path):
-                continue
-            review = read(path)
-            req = review["request"]
-            if req.get("operation") != "module-release" or req["module"] != module:
-                continue
-            require(req["run"] == run.name and req["phase"] == phase and HEX.fullmatch(review["review"])
-                    and phase in read(run / "approvals"), "MODULE_APPROVAL_DRIFT")
-            source = req["digest"]
-            if phase == "apply":
-                proposal = read(run / "plan")
-                require(source == proposal["planSha256"] == digest(proposal["plan"]), "MODULE_APPROVAL_DRIFT")
-                if "sourcePlan" not in proposal["plan"]:
-                    primary_runs.setdefault(source, set()).add(run.name)
-                source = proposal["plan"].get("sourcePlan", source)
-                if not (run / "apply.result").is_file():
-                    partial_apply.add(source)
-            if source not in transactions:
-                raise OpenTransaction(phase + ".review")
-            represented.add(source)
-            if phase == "rollback":
-                if transactions[source][1].name != "return-receipt.json" or not (run / "rollback.result").is_file():
-                    raise OpenTransaction("rollback.review")
-                require(read(run / "rollback.result") == read(transactions[source][1]), "MODULE_RETURN_DRIFT")
-                returns.add(source)
-    for source in partial_apply:
-        # A return may close the original interrupted apply. A second primary
-        # dispatch for that digest with no result is a separate outstanding intent.
-        if len(primary_runs.get(source, ())) != 1:
-            raise OpenTransaction("apply.review")
-    require(represented == transactions.keys() and represented, "MODULE_RELEASE_HISTORY_UNPROVEN")
-    for source, (_, terminal) in transactions.items():
-        require((source in returns) == (terminal.name == "return-receipt.json"), "MODULE_RETURN_DRIFT")
-
-    # A GitHub run ID orders dispatch creation, not the executor's effects. Only the
-    # READY pointer orders forward completions. A return before READY has no pointer:
-    # attach it by its baseline CID to the terminal state of that pointer.
-    pointer = state / ("module-" + module + ".ready")
-    if os.path.lexists(pointer):
-        source = read_head(pointer)["planSha256"]
-        require(source in transactions, "MODULE_RELEASE_HEAD_DRIFT")
-        plan, terminal = transactions[source]
-        result = read(terminal)
-        active = result["restoredCid"] if source in returns else result["successorCid"]
-        if any(s != source and s not in returns and candidate["oldCid"] == active
-               for s, (candidate, _) in transactions.items()):
-            raise OpenTransaction("ready-pointer")
-        interrupted = [s for s in returns if s != source and transactions[s][0]["oldCid"] == active
-                       and not (journal / s / "receipt.json").exists()]
-        if not interrupted:
-            return plan, terminal
-        require(source not in returns, "MODULE_RETURN_ORDER_UNPROVEN")
-    else:
-        if any(s not in returns or (journal / s / "receipt.json").exists() for s in transactions):
-            raise OpenTransaction("ready-pointer")
-        interrupted = list(returns)
-    require(len(interrupted) == 1, "MODULE_RETURN_ORDER_UNPROVEN")
-    return transactions[interrupted[0]]
+    try:
+        reviews = release_reviews(state, module, read)
+        return terminal_history(state, journal, module, profile["container"] if profile else None, read, reviews,
+                                signing_required=bool(profile and profile.get("receiptSigning")))
+    except OpenHistory as exc:
+        raise OpenTransaction(exc.residue) from None
+    except ReleaseHeld as exc:
+        if str(exc) == "RELEASE_TRANSACTION_OPEN":
+            raise OpenTransaction("approval") from None
+        raise Held(str(exc)) from None
 
 
 def ready_head(state, module, source, plan, receipt):
-    # Same pointer, proposal, reviews and result bindings as ModuleRelease.previous_release (B7).
     tip = read(state / ("module-" + module + ".ready"))
-    phase = tip["phase"]
-    require(RUN.fullmatch(tip["run"]) and phase in ("apply", "migrate") and tip["planSha256"] == source,
+    require(RUN.fullmatch(tip["run"]) and tip["phase"] in ("apply", "migrate") and tip["planSha256"] == source,
             "MODULE_RECEIPT_DRIFT")
-    run = state / tip["run"]
-    require(receipt == read(run / (phase + ".result")) and receipt["operation"] == "module-release"
-            and receipt["readiness"] == "UP" and receipt["predecessorCid"] == plan["oldCid"]
-            and HEX.fullmatch(receipt["successorFrameSha256"]), "MODULE_RECEIPT_DRIFT")
-    req = read(run / "apply.review")["request"]
-    proposal = read(run / "plan")
-    require(req["module"] == module and req["operation"] == "module-release" and req["run"] == run.name
-            and req["phase"] == "apply" and req["digest"] == proposal["planSha256"] == digest(proposal["plan"])
-            and proposal["plan"].get("sourcePlan", req["digest"]) == source, "MODULE_APPROVAL_DRIFT")
-    if phase == "migrate":
-        review = read(run / "migrate.review")
-        staged = read(run / "apply.result")
-        require("migrate" in read(run / "approvals") and HEX.fullmatch(review["review"])
-                and staged["status"] == "GATED" and staged["planSha256"] == source
-                and staged["migrationSha256"] == receipt["migrationSha256"]
-                and review["request"] == {**req, "phase": phase, "digest": staged["migrationSha256"]},
+    try:
+        reviews = release_reviews(state, module, read).get(source, [])
+        require(any(run.name == tip["run"] and phase == tip["phase"] for run, phase, _ in reviews),
                 "MODULE_APPROVAL_DRIFT")
+    except ReleaseHeld as exc:
+        raise Held(str(exc)) from None
 
 
 def module_gate(identity, state, profile, transaction, name, live, docker, context):
@@ -216,35 +124,28 @@ def module_gate(identity, state, profile, transaction, name, live, docker, conte
     require(Path(profile["journal"]) == journal and profile["container"] == name, "MODULE_PROFILE_DRIFT")
     plan, path = transaction
     source = path.parent.name
-    returning = path.name == "return-receipt.json"
+    receipt = read(path)
+    kind = terminal_kind(path.stem, receipt)
+    returning = kind != "ready"
     context.update(planSha256=source, terminal=path.name)
     binding = identity.get("receiptSigning")
     require((binding or {}).get("publicKey") == profile.get("receiptSigning", {}).get("publicKey"),
             "SIGNATURE_BINDING_CHANGED")
-    verify_signature(binding, path, returning, context)
-    receipt = read(path)
-    require(receipt["planSha256"] == source, "MODULE_RECEIPT_DRIFT")
+    verify_signature(binding, path, kind, context)
     baseline = read(path.parent / "baseline.private.json")
-    require(baseline["Id"] == plan["oldCid"] and baseline["Name"] == "/" + name, "MODULE_BASELINE_DRIFT")
+    require(baseline["Name"] == "/" + name, "MODULE_BASELINE_DRIFT")
     if returning:
-        created = path.parent / "created.json"
-        candidate = read(created)["cid"] if created.exists() else None
-        require(not (path.parent / "create-intent.json").exists() or candidate, "MODULE_RETURN_DRIFT")
-        require(receipt["restoredCid"] == baseline["Id"] and receipt["predecessorReadiness"] == "UP"
-                and read(path.parent / "return-intent.json") == {"cid": candidate, "planSha256": source},
-                "MODULE_RETURN_DRIFT")
         cid, image = baseline["Id"], plan["oldImage"]
     else:
         ready_head(state, module, source, plan, receipt)
         cid, image = receipt["successorCid"], plan["ci"]["imageId"]
     require(cid == live["Id"], "RELEASE_CID_MISMATCH")
     require(image == live["Image"], "RELEASE_IMAGE_MISMATCH")
-    if "Config" not in baseline:
-        old = docker.release_frame(baseline["Id"])
-        require(old["Id"] == baseline["Id"], "MODULE_BASELINE_DRIFT")
-        baseline = {**old, **baseline}
-    require(baseline["Image"] == plan["oldImage"] and snapshot(baseline) == plan["oldFrameSha256"],
-            "MODULE_BASELINE_DRIFT")
+    predecessor = None if "Config" in baseline else docker.release_frame(baseline["Id"])
+    try:
+        baseline = terminal_baseline(plan, baseline, name, predecessor)
+    except ReleaseHeld as exc:
+        raise Held(str(exc)) from None
     if returning:
         return baseline["Config"]["Entrypoint"], baseline["Config"]["Cmd"]
 
@@ -253,9 +154,7 @@ def module_gate(identity, state, profile, transaction, name, live, docker, conte
     candidate = profile["candidate"] if "candidateReview" in plan else None
     approved = request(baseline, image, provenance_labels({**profile, "ci": plan["ci"]}),
                        candidate=candidate, image_defaults=docker.image_defaults(image) if candidate else None)
-    require(digest(approved) == plan["requestSha256"]
-            and read(path.parent / "create-intent.json") == {"requestSha256": plan["requestSha256"]}
-            and read(path.parent / "created.json") == {"cid": cid}, "MODULE_CREATE_DRIFT")
+    require(digest(approved) == plan["requestSha256"], "MODULE_CREATE_DRIFT")
     if "candidateReview" in plan:
         review = plan["candidateReview"]
         require(review["predecessorCmdSha256"] == digest(baseline["Config"]["Cmd"])
@@ -317,7 +216,8 @@ def resolve(gate, name, row, docker, context):
         if module:
             journal = Path(identity["journalRoot"])
             custody(journal, stat.S_ISDIR)
-            transaction = module_history(state, journal, identity["module"])
+            profile = read(root / "profile.json")["modules"][identity["module"]]
+            transaction = module_history(state, journal, identity["module"], profile)
         else:
             for marker in ("forward", "return", "forward-stage", "return-stage"):
                 if os.path.lexists(state / marker):
@@ -326,12 +226,11 @@ def resolve(gate, name, row, docker, context):
         require(row is not None, "MISSING_CONTAINER")
         live = docker.release_launch(row["cid"])
         require(live["Name"] == "/" + name and live["Id"] == row["cid"], "RELEASE_CID_MISMATCH")
-        policy = read(root / "profile.json")
         if module:
-            profile = policy["modules"][identity["module"]]
             require(profile["dockerSocket"] == docker.cfg["dockerSocket"], "MODULE_PROFILE_DRIFT")
             entry, cmd = module_gate(identity, state, profile, transaction, name, live, docker, context)
         else:
+            policy = read(root / "profile.json")
             require(policy["socket"] == docker.cfg["dockerSocket"] and policy["originalProfile"]["containerName"] == name,
                     "SEMANTIC_PROFILE_DRIFT")
             require(cid == live["Id"], "RELEASE_CID_MISMATCH")

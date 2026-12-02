@@ -1,8 +1,10 @@
 """Installed module release phases, serialized by the common root entrypoint."""
+import os
 from pathlib import Path
 
 from module_release import operation, recovery, return_operation
 from module_release.contract import Held as ReleaseHeld, require
+from module_release.frame import compatible_phase, release_reviews, terminal_history, terminal_kind, verify_terminal
 import module_receipt
 from mandate import Held, digest, hex64, intent, need
 from store import Journal, read, save
@@ -39,28 +41,11 @@ class ModuleRelease:
         directory = Path(self.profile["journal"]) / source
         require(not (directory / "return-intent.json").exists(), "MODULE_RECEIPT_RETURNED")
         module_receipt.attest(self.profile.get("receiptSigning"), directory)
-        receipt = read(directory / "receipt.json")
+        receipt, kind, reviews = self.checked_receipt(directory, "receipt")
         plan = read(directory / "plan.json")
-        require(plan["module"] == module and plan["operation"] == receipt["operation"] == "module-release"
-                and digest(plan) == source == receipt["planSha256"] and receipt == read(run / (phase + ".result"))
-                and receipt["status"] == "READY" and receipt["readiness"] == "UP"
-                and receipt["predecessorCid"] == plan["oldCid"], "MODULE_RECEIPT_DRIFT")
-        proposal = read(run / "plan")
-        stamp = digest(proposal["plan"])
-        review = read(run / "apply.review")
-        req = review["request"]
-        phases = read(run / "approvals")
-        require(req["operation"] == "module-release" and req["module"] == module and req["run"] == run_id
-                and req["phase"] == "apply" and hex64(review["review"]) and "apply" in phases
-                and req["digest"] == proposal["planSha256"] == stamp
-                and proposal["plan"].get("sourcePlan", stamp) == source, "MODULE_APPROVAL_DRIFT")
-        if phase == "migrate":
-            migration = read(run / "migrate.review")
-            stage = read(run / "apply.result")
-            require("migrate" in phases and hex64(migration["review"]) and stage["status"] == "GATED"
-                    and stage["planSha256"] == source and stage["migrationSha256"] == receipt["migrationSha256"]
-                    and migration["request"] == {**req, "phase": phase, "digest": stage["migrationSha256"]},
-                    "MODULE_APPROVAL_DRIFT")
+        require(kind == "ready", "MODULE_RECEIPT_DRIFT")
+        require(any(path == run and approved_phase == phase for path, approved_phase, _ in reviews),
+                "MODULE_APPROVAL_DRIFT")
         return {"planSha256": source, "imageId": plan["ci"]["imageId"], "successorCid": receipt["successorCid"],
                 "successorFrameSha256": receipt["successorFrameSha256"]}
 
@@ -113,15 +98,86 @@ class ModuleRelease:
                                 if isinstance(row, dict) else f"{role}={row}" for role, row in live.items())
             raise Held(f"{code} owner={self.req['module']} residual={residual} claim={claim}") from None
 
+    def checked_receipt(self, directory, name, *, producing=False):
+        receipt = read(directory / (name + ".json"))
+        module = self.req["module"]
+        history = release_reviews(self.path.parent, module, read)
+        reviews = history.get(directory.name, [])
+        current = (self.path, self.req["phase"]) if producing else None
+        kind = verify_terminal(directory, name, receipt, self.req["module"], self.profile["container"], read,
+                               reviews=reviews, producing=current)
+        if producing and kind != "ready":
+            restoration = directory / (name + ".json")
+            binding = self.profile.get("receiptSigning")
+            _, selected = terminal_history(self.path.parent, directory.parent, module, self.profile["container"],
+                                           read, history, producing=current, restoration=restoration,
+                                           signing_required=bool(binding))
+            if selected != restoration:
+                module_receipt.verify(binding, selected.parent, selected.stem)
+        return receipt, kind, reviews
+
+    def seal(self, directory, name):
+        receipt, kind, _ = self.checked_receipt(directory, name, producing=True)
+        signer = module_receipt.sealer(self.profile.get("receiptSigning"))
+        if signer:
+            signer(directory, name)
+        else:
+            module_receipt.verify(self.profile.get("receiptSigning"), directory, name)
+        if kind != "return":
+            # Publish the phase binding and READY index before the atomic commit.
+            self.result(self.path, self.req["phase"], receipt)
+            if kind == "ready":
+                save(self.path.parent / ("module-" + self.req["module"] + ".ready"),
+                     {"run": self.req["run"], "phase": self.req["phase"], "planSha256": directory.name}, replace=True)
+
+    @staticmethod
+    def result(run, phase, receipt):
+        path = run / (phase + ".result")
+        if path.exists():
+            saved = read(path)
+            require(saved == receipt or saved.get("status") == "HELD", "MODULE_RECEIPT_DRIFT")
+        else:
+            save(path, receipt)
+
+    def committed(self, directory):
+        lock = directory.parent / (self.req["module"] + ".lock")
+        if not os.path.lexists(lock):
+            return True
+        owner = lock / "owner.json"
+        if not owner.is_file():
+            return False
+        stamp = read(owner).get("planSha256")
+        return hex64(stamp) and stamp != directory.name
+
+    def replay(self, directory, name):
+        result, kind, reviews = self.checked_receipt(directory, name)
+        module_receipt.verify(self.profile.get("receiptSigning"), directory, name)
+        for run, phase, req in reviews:
+            if (run / (phase + ".result")).exists():
+                continue
+            if compatible_phase(directory, kind, result, phase, req, read):
+                self.result(run, phase, result)
+        return result
+
     def execute_phase(self, review):
         req, path = self.req, self.path
         phase = req["phase"]
+        binding = self.profile.get("receiptSigning")
+        seal = self.seal
         if phase == "rollback":
+            directory = Path(self.profile["journal"]) / req["digest"]
             save(path / "rollback.review", {"request": req, "review": review})
-            result = return_operation.run(self.profile, req["digest"], self.runtime, recover=True)
-            save(path / "rollback.result", result)
-            need(result["status"] == "ROLLED_BACK", result.get("reason", "MODULE_RETURN_HELD"))
-            response = {"digest": req["digest"], "status": result["status"]}
+            release_reviews(path.parent, req["module"], read)
+            if not ((directory / "return-receipt.json").is_file() and self.committed(directory)):
+                if binding:
+                    module_receipt.signing_key(binding)
+                if (directory / "receipt.json").is_file() and self.committed(directory):
+                    self.checked_receipt(directory, "receipt")
+                    module_receipt.verify(binding, directory, "receipt")
+                result = return_operation.run(self.profile, req["digest"], self.runtime, recover=True, seal=seal)
+                need(result["status"] == "ROLLED_BACK", result.get("reason", "MODULE_RETURN_HELD"))
+            result = self.replay(directory, "return-receipt")
+            response = {"digest": req["digest"], "status": result["status"], "receipt": result}
             if req["module"] == "mcp" and result.get("batchWriterFenced") is True:
                 response["returnReceipt"] = {key: result[key] for key in
                     ("restoredCid", "predecessorImageId", "predecessorReadyHttp", "targetSchemaSha256",
@@ -152,20 +208,13 @@ class ModuleRelease:
         proposal = read(path / "plan")
         stamp = proposal["planSha256"]
         need(intent(req) == approved["digest"] == intent(approved)
-             and stamp == digest(proposal["plan"]) and proposal["plan"]["profileSha256"] == digest(self.profile),
+             and stamp == digest(proposal["plan"]),
              "MODULE_PARENT_DRIFT")
         image_ids = {}
         if phase == "apply":
             need(req["digest"] == stamp, "APPROVED_PLAN_DRIFT")
             image_ids = self.image_ids(proposal["plan"])
             save(path / "apply.review", {"request": req, "review": review})
-            if "receiptSigning" in self.profile:
-                module_receipt.signing_key(self.profile["receiptSigning"])
-            if "sourcePlan" in proposal["plan"]:
-                result = recovery.resume(self.profile, self.runtime, proposal["plan"])
-            else:
-                result = operation.apply(self.profile, stamp, self.runtime, defer_migration=True,
-                                         previous_release=self.previous_release)
         else:
             stage = read(path / "apply.result")
             source = proposal["plan"].get("sourcePlan", stamp)
@@ -173,14 +222,28 @@ class ModuleRelease:
                  and stage["planSha256"] == source and req["digest"] == stage["migrationSha256"],
                  "APPROVED_MIGRATION_DRIFT")
             save(path / "migrate.review", {"request": req, "review": review})
-            if "receiptSigning" in self.profile:
-                module_receipt.signing_key(self.profile["receiptSigning"])
-            try:
-                result = operation.migrate(self.profile, source, req["digest"], self.runtime,
-                                           recover="sourcePlan" in proposal["plan"])
-            except ReleaseHeld as error:
-                result = {"status": "HELD", "reason": str(error)}
-        save(path / (phase + ".result"), result)
+        source = proposal["plan"].get("sourcePlan", stamp)
+        directory = Path(self.profile["journal"]) / source
+        release_reviews(path.parent, req["module"], read)
+        name = "return-receipt" if (directory / "return-intent.json").exists() else "receipt"
+        if self.committed(directory) and (directory / (name + ".json")).is_file():
+            result = self.replay(directory, name)
+            return {"digest": source, "status": result["status"], "receipt": result, **image_ids}
+        need(proposal["plan"]["profileSha256"] == digest(self.profile), "MODULE_PARENT_DRIFT")
+        if binding:
+            module_receipt.signing_key(binding)
+        if phase == "migrate":
+            result = operation.migrate(self.profile, source, req["digest"], self.runtime,
+                                       recover="sourcePlan" in proposal["plan"], seal=seal)
+        elif "sourcePlan" in proposal["plan"]:
+            result = recovery.resume(self.profile, self.runtime, proposal["plan"], seal=seal)
+        else:
+            result = operation.apply(self.profile, stamp, self.runtime, defer_migration=True,
+                                     previous_release=self.previous_release, seal=seal)
+        if terminal_kind("receipt", result):
+            result = self.replay(directory, "receipt")
+        else:
+            save(path / (phase + ".result"), result)
         if result["status"] not in ("READY", "GATED"):
             cause = result.get("reason", "MODULE_RELEASE_HELD")
             if result.get("rollback") == "ROLLED_BACK":
@@ -198,8 +261,4 @@ class ModuleRelease:
         need(source == proposal["plan"].get("sourcePlan", stamp) and hex64(source), "MODULE_RECEIPT_DRIFT")
         directory = Path(self.profile["journal"]) / source
         need(read(directory / "receipt.json") == result, "MODULE_RECEIPT_DRIFT")
-        save(path.parent / ("module-" + req["module"] + ".ready"),
-             {"run": req["run"], "phase": phase, "planSha256": source}, replace=True)
-        if "receiptSigning" in self.profile:
-            module_receipt.attest(self.profile["receiptSigning"], directory, issue=True)
         return {"status": result["status"], "digest": source, **image_ids}

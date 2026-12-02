@@ -755,19 +755,25 @@ class ReleaseJournal:
         self.root = root
         self.state = root / "state"
         self.state.mkdir()
-        run = self.state / "1"
-        run.mkdir()
         journal = root / "journal"
         journal.mkdir()
         (root / "lock").touch()
         self.binding = dict(source="module-release", module="example", executorRoot=str(root), journalRoot=str(journal))
-        profile = dict(container=old["Name"][1:], dockerSocket=socket_path, journal=str(journal))
+        profile = dict(container=old["Name"][1:], dockerSocket=socket_path, journal=str(journal),
+                       readiness=dict(acceptStatus=[200]))
         if candidate:
             profile["candidate"] = candidate
         if signing:
             signer = self.binding["receiptSigning"] = signing_fixture(root)
             profile["receiptSigning"] = dict(publicKey=signer["publicKey"], privateKey=str(root / "fixture-key"))
         store_json(root / "profile.json", {"modules": {"example": profile}})
+        self.begin("1", old, new, create_request, candidate)
+        if ready:
+            self.publish_ready(new)
+
+    def begin(self, run_id, old, new, create_request, candidate=None):
+        run = self.run = self.state / run_id
+        run.mkdir()
         plan = dict(module="example", operation="module-release", oldCid=old["Id"], oldImage=old["Image"],
                     oldFrameSha256=identity.snapshot(old), ci=dict(imageId=create_request["Image"]),
                     requestSha256=identity.digest(create_request))
@@ -775,7 +781,7 @@ class ReleaseJournal:
             plan["candidateReview"] = dict(predecessorCmdSha256=identity.digest(old["Config"]["Cmd"]),
                                            candidateCmdSha256=identity.digest(create_request["Cmd"]))
         self.source = identity.digest(plan)
-        self.tx = journal / self.source
+        self.tx = Path(self.binding["journalRoot"]) / self.source
         self.tx.mkdir()
         self.old, self.new = old, new
         store_json(self.tx / "create-intent.json", dict(requestSha256=plan["requestSha256"]))
@@ -786,12 +792,10 @@ class ReleaseJournal:
         store_json(run / "approvals", ["apply"])
         store_json(run / "plan", dict(plan=plan, planSha256=self.source))
         store_json(run / "apply.review", self.review("apply", run.name))
-        if ready:
-            self.publish_ready(new)
 
     def publish_ready(self, new):
-        run = self.state / "1"
-        terminal = dict(operation="module-release", readiness="UP", status="READY", planSha256=self.source,
+        run = self.run
+        terminal = dict(operation="module-release", readyHttp=200, readiness="UP", status="READY", planSha256=self.source,
                         successorCid=new["Id"], predecessorCid=self.old["Id"], successorFrameSha256=identity.snapshot(new))
         store_json(self.tx / "receipt.json", terminal)
         store_json(run / "apply.result", terminal)
@@ -811,7 +815,9 @@ class ReleaseJournal:
             (self.tx / "receipt.json").unlink()
             (self.tx / "receipt.ed25519").unlink(missing_ok=True)
             (self.state / "module-example.ready").unlink()
-            store_json(self.state / "1/apply.result", dict(status="GATED", planSha256=self.source))
+            stage = dict(status="GATED", planSha256=self.source)
+            store_json(self.state / "1/apply.result", stage)
+            store_json(self.tx / "stage.json", stage)
         run = self.state / "2"
         run.mkdir()
         store_json(run / "approvals", ["rollback"])
@@ -962,16 +968,134 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(self.start()["reason"], "RELEASE_ENTRYPOINT_MISMATCH")
         self.assertEqual(self.engine.trace, [])
 
+    def unsigned_profile(self):
+        self.journal.binding.pop("receiptSigning")
+        path = self.journal.root / "profile.json"
+        profile = json.loads(path.read_bytes())
+        profile["modules"]["example"].pop("receiptSigning")
+        store_json(path, profile)
+
     def test_unsigned_ready_held(self):
         (self.journal.tx / "receipt.ed25519").unlink()
         self.assertEqual(self.start()["reason"], "MODULE_RECEIPT_SIGNATURE_REQUIRED")
         self.assertEqual(self.engine.changes, [])
+
+    def test_historical_plan_without_readiness_uses_attested_up_and_http_2xx(self):
+        journal = self.journal
+        self.assertNotIn("readiness", json.loads((journal.tx / "plan.json").read_bytes()))
+        path = journal.root / "profile.json"
+        profile = json.loads(path.read_bytes())
+        profile["modules"]["example"]["readiness"]["acceptStatus"] = [204]
+        store_json(path, profile)
+        self.assertEqual(self.ctrl.run("plan", "start")["status"], "PLAN_READY")
+        receipt = json.loads((journal.tx / "receipt.json").read_bytes())
+        self.assertEqual(receipt["readyHttp"], 200)
+        for changes in ({"readyHttp": 500}, {"readiness": "DOWN"}):
+            with self.subTest(changes=changes):
+                store_json(journal.tx / "receipt.json", {**receipt, **changes})
+                store_json(journal.run / "apply.result", {**receipt, **changes})
+                self.assertEqual(self.ctrl.run("plan", "start")["reason"], "MODULE_RECEIPT_DRIFT")
 
     def test_signed_return(self):
         self.returned(signed=True)
         result = self.start()
         self.assertEqual(result["status"], "SUCCEEDED", result)
         self.assertEqual(result["plan"]["steps"][0]["release"]["returnSignature"], "verified")
+
+    def test_replay_and_legacy_probe_failure_preserve_terminal_return(self):
+        self.returned(signed=True)
+        journal = self.journal
+        replay = journal.state / "3"
+        replay.mkdir()
+        store_json(replay / "approvals", ["rollback"])
+        review = journal.review("rollback", replay.name)
+        for signed in (True, False):
+            if not signed:
+                (journal.tx / "return-receipt.ed25519").unlink()
+                self.unsigned_profile()
+            for reason in (None, "RETURN_ALREADY_CONSUMED_OR_UNAVAILABLE", "RETURN_READINESS_CHANGED"):
+                with self.subTest(signed=signed, reason=reason):
+                    if reason is None:
+                        (replay / "rollback.result").unlink(missing_ok=True)
+                    else:
+                        store_json(replay / "rollback.result", dict(status="HELD", planSha256=journal.source,
+                                                                    reason=reason))
+                    entry = review if reason == "RETURN_READINESS_CHANGED" else dict(review, returnAlreadyConsumed=True)
+                    store_json(replay / "rollback.review", entry)
+                    _, terminal = identity.module_history(journal.state, journal.tx.parent, "example")
+                    self.assertEqual(terminal, journal.tx / "return-receipt.json")
+                    plan = self.ctrl.run("plan", "start")
+                    self.assertEqual(plan["status"], "PLAN_READY", plan)
+                    signature = plan["plan"]["steps"][0]["release"]["returnSignature"]
+                    self.assertEqual(signature, "verified" if signed else "absent")
+        # A purported completion must still agree with the module's receipt.
+        store_json(replay / "rollback.result", dict(status="ROLLED_BACK", planSha256=journal.source))
+        self.assertEqual(self.start()["reason"], "MODULE_RETURN_DRIFT")
+
+    def test_return_requires_a_rollback_approval(self):
+        self.returned(signed=True)
+        (self.journal.state / "2/rollback.review").unlink()
+        store_json(self.journal.state / "2/approvals", [])
+        self.assertEqual(self.start()["reason"], "MODULE_RETURN_DRIFT")
+        self.assertEqual(self.engine.trace, [])
+
+    def test_compensation_with_later_held_uses_signed_receipt_and_baseline(self):
+        self.returned(interrupted=True)
+        journal = self.journal
+        returned = json.loads((journal.tx / "return-receipt.json").read_bytes())
+        compensation = dict(returned, status="HELD", rollback="ROLLED_BACK", operation="module-release",
+                            predecessorCid=self.old["Id"], successorCid=self.new["Id"])
+        (journal.tx / "return-receipt.json").unlink()
+        (journal.tx / "return-intent.json").unlink()
+        store_json(journal.tx / "rollback-intent.json", {"cid": self.old["Id"]})
+        store_json(journal.tx / "receipt.json", compensation)
+        store_json(journal.state / "1/apply.result", compensation)
+        journal.sign("receipt.json")
+        store_json(journal.state / "2/rollback.result", dict(status="HELD", planSha256=journal.source,
+                                                             reason="RETURN_ALREADY_CONSUMED_OR_UNAVAILABLE"))
+        result = self.start()
+        self.assertEqual(result["status"], "SUCCEEDED", result)
+        info = result["plan"]["steps"][0]["release"]
+        self.assertEqual((info["terminal"], info["compensationSignature"], info["cid"]),
+                         ("receipt.json", "verified", self.old["Id"]))
+        (journal.tx / "receipt.ed25519").unlink()
+        self.assertEqual(self.start()["reason"], "MODULE_RECEIPT_SIGNATURE_REQUIRED")
+
+    def test_unsigned_migrate_compensation_after_ready(self):
+        self.unsigned_profile()
+        journal = self.journal
+        req = release_frame.request(self.new, "sha256:" + "3" * 64)
+        candidate = dict(Id="d" * 64)
+        journal.begin("2", self.new, candidate, req)
+        stage = dict(status="GATED", planSha256=journal.source, migrationSha256="e" * 64)
+        store_json(journal.tx / "stage.json", stage)
+        store_json(journal.run / "apply.result", stage)
+        store_json(journal.run / "approvals", ["apply", "migrate"])
+        review = journal.review("migrate", "2")
+        review["request"]["digest"] = stage["migrationSha256"]
+        store_json(journal.run / "migrate.review", review)
+        receipt = dict(stage, status="HELD", rollback="ROLLED_BACK", operation="module-release",
+                       predecessorCid=self.new["Id"], restoredCid=self.new["Id"], successorCid=candidate["Id"],
+                       predecessorReadyHttp=200, predecessorReadiness="UP")
+        store_json(journal.tx / "rollback-intent.json", {"cid": self.new["Id"]})
+        store_json(journal.tx / "receipt.json", receipt)
+        store_json(journal.run / "migrate.result", receipt)
+        result = self.ctrl.run("plan", "start")
+        self.assertEqual(result["status"], "PLAN_READY", result)
+        context = result["plan"]["steps"][0]["release"]
+        self.assertEqual((context["cid"], context["planSha256"], context["compensationSignature"]),
+                         (self.new["Id"], journal.source, "absent"))
+        review["request"]["digest"] = "0" * 64
+        store_json(journal.run / "migrate.review", review)
+        self.assertEqual(self.start()["reason"], "MODULE_APPROVAL_DRIFT")
+
+    def test_held_compensation_remains_open(self):
+        journal = self.journal
+        result = dict(operation="module-release", status="HELD", rollback="HELD", planSha256=journal.source)
+        store_json(journal.tx / "receipt.json", result)
+        store_json(journal.state / "1/apply.result", result)
+        self.assertEqual(self.start()["reason"], "RELEASE_TRANSACTION_OPEN")
+        self.assertEqual(self.engine.trace, [])
 
     def test_altered_signed_return_held(self):
         self.returned(signed=True)
@@ -981,6 +1105,7 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(self.engine.trace, [])
 
     def test_unsigned_interrupted_return_starts(self):
+        self.unsigned_profile()
         self.returned(interrupted=True)
         result = self.start()
         self.assertEqual(result["status"], "SUCCEEDED", result)
@@ -988,11 +1113,13 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn(("USR1", "sample-0"), self.engine.trace)
 
     def test_unsigned_return_wrong_restored_cid(self):
+        self.unsigned_profile()
         self.returned(restored="e" * 64)
         self.assertEqual(self.start()["reason"], "MODULE_RETURN_DRIFT")
         self.assertEqual(self.engine.trace, [])
 
     def test_unsigned_return_changed_command(self):
+        self.unsigned_profile()
         self.returned()
         self.live = copy.deepcopy(self.old)
         self.live["Config"]["Cmd"].append("different")
@@ -1022,14 +1149,15 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(self.engine.changes, [])
 
     def test_later_apply_claim_cannot_reuse_terminal_source(self):
-        self.returned()
+        self.returned(signed=True)
         run = self.journal.state / "3"
         run.mkdir()
         (run / "plan").write_bytes((self.journal.state / "1/plan").read_bytes())
         store_json(run / "approvals", ["apply"])
-        store_json(run / "apply.review", self.journal.review("apply", run.name))
+        store_json(run / "plan.review", self.journal.review("plan", run.name))
         self.assertEqual(self.start()["reason"], "RELEASE_TRANSACTION_OPEN")
-        self.assertEqual(self.engine.trace, [])
+        store_json(run / "apply.review", self.journal.review("apply", run.name))
+        self.assertEqual(self.start()["status"], "SUCCEEDED")
 
     def test_open_module_lock_overrides_signed_terminal(self):
         (self.journal.tx.parent / "example.lock").mkdir()
@@ -1060,7 +1188,7 @@ class ReleaseTests(unittest.TestCase):
         plan, path = identity.module_history(producer.root, producer.root, "onboarding")
         record = identity.read(path)
         identity.ready_head(producer.root, "onboarding", path.parent.name, plan, record)
-        identity.verify_signature(signer, path, False, {})
+        identity.verify_signature(signer, path, "ready", {})
         self.assertEqual((tip["planSha256"], tip["successorCid"], tip["imageId"]),
                          (path.parent.name, record["successorCid"], plan["ci"]["imageId"]))
         review_file = producer.root / "1" / "migrate.review"

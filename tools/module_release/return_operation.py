@@ -5,10 +5,44 @@ import time
 
 from . import postgres
 from .contract import SHA, digest, matches, require
-from .frame import snapshot
+from .frame import snapshot, verify_terminal
 from .recovery import verify_stop_claim
-from .operation import (Docker, checked_generation, load_predecessor, read as journal_read, reason,
-                        record, restore, retained, unlock_module, verify_flyway_return, verify_never_started)
+from .operation import (Docker, checked_generation, close_receipt, load_predecessor, read as journal_read, read_file, ready, reason,
+                        record, restore, retained, unlock_module, verify_database, verify_flyway_return,
+                        verify_never_started)
+
+
+def completed_return(profile, rt, root):
+    """Verify the immutable receipt, its journals and the restored service without effects."""
+    receipt = journal_read(root, "return-receipt.json")
+    plan = journal_read(root, "plan.json")
+    require(plan["profileSha256"] == digest(profile), "RETURN_PLAN_CHANGED")
+    old = load_predecessor(profile, rt, root)
+    require(snapshot(old) == plan["oldFrameSha256"], "RETURN_BASELINE_CHANGED")
+    verify_terminal(root, "return-receipt", receipt, profile["module"], profile["container"], read_file)
+    successor = journal_read(root, "created.json")["cid"] if (root / "created.json").is_file() else None
+    doc = rt.inspect(profile["container"])
+    require(doc["Id"] == receipt["restoredCid"] == plan["oldCid"] and doc["State"]["Running"]
+            and ready(rt, doc, profile["readiness"]), "RETURN_READINESS_CHANGED")
+    if (root / "restore-start.json").is_file():
+        require(journal_read(root, "restore-generation.json") == {"generation": snapshot(doc)},
+                "TERMINAL_GENERATION_CHANGED")
+    else:
+        require(snapshot(doc) == plan["oldFrameSha256"], "TERMINAL_GENERATION_CHANGED")
+    failed = rt.inspect(profile["failedName"], missing=True)
+    if successor:
+        require(failed and failed["Id"] == successor and not failed["State"]["Running"] and
+                not failed["NetworkSettings"]["Networks"], "PARK_UNCONFIRMED")
+    else:
+        require(failed is None, "CUSTODY_NAME_OCCUPIED")
+    if is_batch_return(profile):
+        forward = journal_read(root, "receipt.json")
+        batch_return_guard(profile, rt, old, successor, root, plan, forward)()
+    else:
+        verify_database(profile, rt, old, root)
+    verify_flyway_return(profile, rt, old, root)
+    return receipt, old
+
 
 # Image ID qualified in the MCP D-080 predecessor-return workflow.
 MCP_123_IMAGE = "sha256:c6ef9f9e168653d37165a1472209050733af123180315489fd7f700e08c4e2ad"
@@ -38,6 +72,7 @@ def batch_return_guard(profile, rt, old, cid, root, plan, receipt):
             and journal_read(root, "migration-complete.json") == {"cid": cid, "status": "SUCCEEDED"},
             "MCP_BATCH_MIGRATION_UNPROVEN")
     baseline = journal_read(root, "database.private.json")
+    require(digest(baseline) == plan["databaseSha256"], "RETURN_BASELINE_CHANGED")
 
     def observe():
         value = rt.database(old, batch_return=True)
@@ -81,7 +116,7 @@ def interrupted_successor(profile, rt, old, plan, root):
     return cid
 
 
-def run(profile, stamp, runtime=None, *, recover=False):
+def run(profile, stamp, runtime=None, *, recover=False, seal=None):
     require(matches(SHA, stamp) and ("database" in profile["migration"] or "flyway" in profile["migration"]),
             "INVALID_RETURN_PLAN")
     parent = Path(profile["journal"])
@@ -92,16 +127,28 @@ def run(profile, stamp, runtime=None, *, recover=False):
         return json.loads((root / name).read_bytes())
 
     result = {"planSha256": stamp, "status": "HELD"}
+    if profile["module"] == "onboarding":
+        try:
+            forward = journal_read(root, "receipt.json")
+        except (OSError, ValueError):
+            forward = None
+        if not isinstance(forward, dict) or forward.get("status") != "READY":
+            return dict(result, reason="RETURN_READY_REQUIRED")
+
     resuming = interrupted = False
     try:
         lock.mkdir(mode=0o700)
     except FileExistsError:
+        owned = recover and (lock / "owner.json").is_file() and journal_read(lock, "owner.json") == {"planSha256": stamp}
+        if owned and (root / "return-intent.json").is_file() and (root / "return-receipt.json").is_file():
+            receipt, old = completed_return(profile, runtime or Docker(profile), root)
+            close_receipt(profile, root, "return-receipt", receipt, seal, old)
+            unlock_module(lock)
+            return receipt
         resuming = (root / "return-intent.json").is_file()
-        interrupted = "flyway" in profile["migration"] and not (root / "receipt.json").exists()
-        if interrupted and profile["module"] == "onboarding":
-            return dict(result, reason="RETURN_READY_REQUIRED")
-        if not (recover and (lock / "owner.json").is_file() and json.loads((lock / "owner.json").read_bytes())
-                == {"planSha256": stamp} and (resuming or interrupted) and not (root / "return-receipt.json").exists()):
+        interrupted = (profile["module"] != "onboarding" and "flyway" in profile["migration"]
+                       and not (root / "receipt.json").exists())
+        if not (owned and (resuming or interrupted) and not (root / "return-receipt.json").exists()):
             return dict(result, reason="OPERATION_IN_PROGRESS_OR_INTERRUPTED")
     unlock = not (resuming or interrupted)
     try:
@@ -162,10 +209,12 @@ def run(profile, stamp, runtime=None, *, recover=False):
                               batchAdmissionsClosed=True, batchQueueDrained=True, batchWriterFenced=True)
         except Exception as exc:
             result["reason"] = reason(exc)
-        if not batch_guard or result["status"] == "ROLLED_BACK":
-            record(root, "return-receipt.json", result)
+        if result["status"] == "ROLLED_BACK":
+            close_receipt(profile, root, "return-receipt", result, seal, old)
         unlock = result["status"] == "ROLLED_BACK"
     except Exception as exc:
+        if result["status"] == "ROLLED_BACK":
+            raise
         result["reason"] = reason(exc)
     finally:
         if unlock:

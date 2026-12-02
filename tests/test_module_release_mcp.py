@@ -14,6 +14,7 @@ import mandate
 import store
 from module_release import operation, postgres, return_operation, transport
 from module_release.contract import Held, digest, package
+from platform_restart import identity
 
 
 class Release(unittest.TestCase):
@@ -61,7 +62,7 @@ class Release(unittest.TestCase):
         self.req.update(run=run, phase=phase, digest=stamp)
         cfg = self.cfg
         job = dict(id=int(run), run_attempt=1, event="workflow_dispatch", status="in_progress",
-                   path=mandate.module_workflow("mcp"), head_branch=cfg["branch"], head_sha=cfg["commit"],
+                   path=mandate.module_workflow(self.req["module"]), head_branch=cfg["branch"], head_sha=cfg["commit"],
                    repository={"id": 10}, head_repository={"id": 10})
         user = {"type": "User", "id": 30}
         env = dict(id=20, name="test", protection_rules=[dict(type="required_reviewers",
@@ -343,8 +344,10 @@ class Release(unittest.TestCase):
         self.assertEqual(self.call("rollback", stamp, run="2")["status"], "ROLLED_BACK")
         self.assertEqual(self.rt.inspect(self.p["container"])["Id"], OLD)
         self.assertEqual(self.rt.events.count("signal:1"), 1)
-        with self.assertRaisesRegex(mandate.Held, "RETURN_ALREADY_CONSUMED"):
-            self.call("rollback", stamp, run="3")
+        before = list(self.rt.events)
+        self.assertEqual(self.call("rollback", stamp, run="3")["status"], "ROLLED_BACK")
+        self.assertEqual(store.read(self.root / "3/rollback.result"), store.read(self.root / "2/rollback.result"))
+        self.assertEqual(self.rt.events, before)
 
     def test_apply_with_wrong_digest_consumes_review_before_effect(self):
         self.planned()
@@ -374,7 +377,12 @@ class Release(unittest.TestCase):
                          ["gate:1", "signal:1", "probe:1", "probe:1"])
         root = self.root / stamp
         self.assertEqual(json.loads((root / "restore-signal.json").read_bytes())["cid"], OLD)
-        return json.loads((root / "receipt.json").read_bytes())
+        result = store.read(self.root / "1/apply.result")
+        if result["rollback"] == "ROLLED_BACK":
+            self.assertEqual(result, store.read(root / "receipt.json"))
+        else:
+            self.assertFalse((root / "receipt.json").exists())
+        return result
 
     def test_apply_return_waits_for_predecessor_204(self):
         receipt = self.exercise_apply_return([503, 204], "GATE_NOT_PROVEN")
@@ -426,6 +434,35 @@ class Release(unittest.TestCase):
         self.assertNotIn("signal:2", self.rt.events)
         self.assertEqual(self.rt.events[self.rt.events.index("gate:1"):], ["gate:1", "signal:1", "probe:1"])
 
+    def test_unsigned_return_receipt_with_owned_lock_completes_once(self):
+        stamp = self.planned()["digest"]
+        self.call("apply", stamp)
+        with patch.object(return_operation, "unlock_module", side_effect=KeyboardInterrupt), \
+                self.assertRaises(KeyboardInterrupt):
+            self.call("rollback", stamp, run="2")
+        root = self.root / stamp
+        published = (root / "return-receipt.json").read_bytes()
+        with patch.object(self.rt, "probe", return_value=(503, b"")), \
+                self.assertRaisesRegex(mandate.Held, "RETURN_READINESS_CHANGED"):
+            self.call("rollback", stamp, run="3")
+        held = self.root / "3/rollback.held"
+        evidence = held.read_bytes()
+        self.assertEqual(json.loads(evidence)["reason"], "RETURN_READINESS_CHANGED")
+        self.assertFalse((self.root / "3/rollback.result").exists())
+        self.assertEqual(store.read(self.root / "mcp.lock/owner.json"), {"planSha256": stamp})
+        before = len(self.rt.events)
+        self.assertEqual(self.call("rollback", stamp, run="4")["status"], "ROLLED_BACK")
+        self.assertEqual(held.read_bytes(), evidence)
+        self.assertEqual((root / "return-receipt.json").read_bytes(), published)
+        for run in ("2", "3", "4"):
+            self.assertEqual(store.read(self.root / run / "rollback.result"), json.loads(published))
+        self.assertFalse(list(root.glob("*.ed25519")))
+        self.assertFalse((self.root / "mcp.lock").exists())
+        self.assertEqual(self.rt.events[before:], ["probe:1"])
+        with patch.object(identity, "custody"):
+            _, terminal = identity.module_history(self.root, self.root, "mcp")
+        self.assertEqual(terminal, root / "return-receipt.json")
+
     def test_rollback_refuses_restarted_successor_before_stop(self):
         stamp = self.planned()["digest"]
         self.call("apply", stamp)
@@ -433,6 +470,20 @@ class Release(unittest.TestCase):
         with self.assertRaisesRegex(mandate.Held, "IMMEDIATE_SUCCESSOR_CHANGED"):
             self.call("rollback", stamp, run="2")
         self.assertNotIn("stop:2", self.rt.events)
+
+    def test_rollback_ledger_without_owner_requires_an_attributable_review(self):
+        stamp = self.planned()["digest"]
+        self.call("apply", stamp)
+        self.call("rollback", stamp, run="2")
+        (self.root / "2/rollback.review").unlink()
+        with patch.object(identity, "custody"), self.assertRaisesRegex(identity.Held, "MODULE_RETURN_DRIFT"):
+            identity.module_history(self.root, self.root, "mcp", self.p)
+        before = list(self.rt.events)
+        for run in ("3", "4"):
+            result = self.call("rollback", stamp, run=run)
+            self.assertEqual(result["receipt"], store.read(self.root / stamp / "return-receipt.json"))
+            self.assertEqual(store.read(self.root / run / "rollback.result"), result["receipt"])
+        self.assertEqual(self.rt.events, before)
 
     def test_wrong_post_schema_holds_at_gate_before_either_signal(self):
         self.dedicated()

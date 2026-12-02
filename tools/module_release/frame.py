@@ -1,9 +1,10 @@
 """Translate Docker inspect into a create request and check the realized configuration."""
 
 from copy import deepcopy
+import os
 import re
 
-from .contract import ENTRY, SHA, candidate_command, digest, matches, require
+from .contract import ENTRY, SHA, Held, candidate_command, digest, matches, require
 
 
 def merge_image(cfg, image):
@@ -199,3 +200,249 @@ def snapshot(old):
         ep.pop("MacAddress", None)
     return digest([old["Name"], old["Image"], configuration(old), old["HostConfig"], old["Mounts"],
                    old["Path"], old["Args"], nets, epoch(old)])
+
+
+def terminal_kind(name, receipt):
+    if name == "return-receipt" and receipt.get("status") == "ROLLED_BACK":
+        return "return"
+    if name == "receipt":
+        if receipt.get("status") == "READY":
+            return "ready"
+        if receipt.get("status") == "HELD" and receipt.get("rollback") == "ROLLED_BACK":
+            return "compensation"
+    return None
+
+
+def release_reviews(state, module, read):
+    """Index authorizations by source plan. A result is optional evidence of its phase."""
+    reviews = {}
+    for run in state.iterdir():
+        if not re.fullmatch(r"[1-9][0-9]{0,19}", run.name) or not run.is_dir():
+            continue
+        owned = {}
+        for phase in ("plan", "apply", "migrate", "rollback"):
+            path = run / (phase + ".review")
+            if not path.exists():
+                continue
+            review = read(path)
+            req = review["request"]
+            if req.get("operation") == "module-release" and req.get("module") == module:
+                owned[phase] = review
+        if not owned:
+            continue
+        ledger = run / "approvals"
+        phases = read(ledger) if ledger.is_file() else []
+        require(all(phase in owned for phase in phases if phase in ("apply", "migrate", "rollback")),
+                "RELEASE_TRANSACTION_OPEN")
+        for phase, review in owned.items():
+            if phase == "plan":
+                continue
+            req = review["request"]
+            require(phase in phases and req["phase"] == phase and req["run"] == run.name
+                    and matches(SHA, review["review"]), "MODULE_APPROVAL_DRIFT")
+            source = req["digest"]
+            if phase != "rollback":
+                proposal = read(run / "plan")
+                stamp = proposal["planSha256"]
+                require(stamp == digest(proposal["plan"]), "MODULE_APPROVAL_DRIFT")
+                source = proposal["plan"].get("sourcePlan", stamp)
+                if phase == "apply":
+                    require(req["digest"] == stamp, "MODULE_APPROVAL_DRIFT")
+                else:
+                    staged = read(run / "apply.result")
+                    parent = read(run / "apply.review")["request"]
+                    require("apply" in phases and parent["digest"] == stamp and staged["status"] == "GATED"
+                            and staged["planSha256"] == source and matches(SHA, staged["migrationSha256"])
+                            and req == {**parent, "phase": phase, "digest": staged["migrationSha256"]},
+                            "MODULE_APPROVAL_DRIFT")
+            require(matches(SHA, source), "MODULE_APPROVAL_DRIFT")
+            reviews.setdefault(source, []).append((run, phase, req))
+    return reviews
+
+
+def terminal_baseline(plan, saved, container, predecessor=None):
+    require(saved["Id"] == plan["oldCid"] and saved["Name"] == "/" + container, "MODULE_BASELINE_DRIFT")
+    if predecessor is not None:
+        require(predecessor["Id"] == saved["Id"], "MODULE_BASELINE_DRIFT")
+        saved = {**predecessor, **saved}
+    if "Config" in saved:
+        require(saved["Image"] == plan["oldImage"] and snapshot(saved) == plan["oldFrameSha256"],
+                "MODULE_BASELINE_DRIFT")
+    return saved
+
+
+def compatible_phase(root, kind, receipt, phase, req, read):
+    # release_reviews already bound each apply (including recovery) to this source plan.
+    if phase == "apply":
+        return True
+    if phase == "rollback":
+        return kind == "return" and req["digest"] == root.name
+    migration = receipt.get("migrationSha256")
+    if migration is None:
+        # Return receipts and older recovery receipts carry the source plan only.
+        stage = root / "stage.json"
+        migration = read(stage).get("migrationSha256") if stage.is_file() else None
+    return phase == "migrate" and req["digest"] == migration
+
+
+def verify_terminal(root, name, receipt, module, container, read, *, reviews=None, producing=None,
+                    predecessor=None):
+    """Check durable facts, with the caller's journal custody policy and optional dispatch evidence."""
+    source = root.name
+    plan = read(root / "plan.json")
+    require(plan["module"] == module and plan["operation"] == "module-release" and digest(plan) == source
+            and receipt.get("planSha256") == source, "MODULE_RECEIPT_DRIFT")
+    # Older plans bound the profile by hash only. All supported profiles required HTTP 2xx.
+    accept_status = plan["readiness"]["acceptStatus"] if "readiness" in plan else range(200, 300)
+    old = plan["oldCid"]
+    require(matches(SHA, old), "MODULE_BASELINE_DRIFT")
+    terminal_baseline(plan, read(root / "baseline.private.json"), container, predecessor)
+    created = root / "created.json"
+    intent = root / "create-intent.json"
+    require(not intent.exists() or created.is_file(), "CREATE_OWNERSHIP_UNCONFIRMED")
+    cid = None
+    if created.exists():
+        creation = read(created)
+        cid = creation["cid"]
+        require(matches(SHA, cid) and cid != old and creation == {"cid": cid} and intent.is_file()
+                and read(intent) == {"requestSha256": plan["requestSha256"]}, "MODULE_CREATE_DRIFT")
+    kind = terminal_kind(name, receipt)
+    require(kind, "RELEASE_TRANSACTION_OPEN")
+    forward = root / "receipt.json"
+    ready = receipt if kind == "ready" else None
+    if kind == "return":
+        if forward.exists():
+            ready = read(forward)
+        require(module != "onboarding" or (isinstance(ready, dict) and ready.get("status") == "READY"),
+                "RETURN_READY_REQUIRED")
+    if ready is not None:
+        require(terminal_kind("receipt", ready) == "ready" and ready.get("planSha256") == source
+                and ready.get("operation") == "module-release" and ready.get("predecessorCid") == old
+                and cid and ready.get("successorCid") == cid and ready.get("readiness") == "UP"
+                and matches(SHA, ready.get("successorFrameSha256"))
+                and type(ready.get("readyHttp")) is int and ready["readyHttp"] in accept_status
+                and not (root / "rollback-intent.json").exists(), "MODULE_RECEIPT_DRIFT")
+    if kind != "return":
+        require(receipt.get("operation") == "module-release" and receipt.get("predecessorCid") == old
+                and receipt.get("successorCid") == cid, "MODULE_RECEIPT_DRIFT")
+        require(not any((root / filename).exists() for filename in ("return-intent.json", "return-receipt.json")),
+                "MODULE_RETURN_DRIFT")
+    if kind != "ready":
+        reason = "MODULE_RETURN_DRIFT" if kind == "return" else "MODULE_COMPENSATION_DRIFT"
+        require(receipt.get("restoredCid") == old and receipt.get("predecessorReadiness") == "UP"
+                and type(receipt.get("predecessorReadyHttp")) is int
+                and receipt["predecessorReadyHttp"] in accept_status, reason)
+        if kind == "return":
+            require(read(root / "return-intent.json") == {"cid": cid, "planSha256": source}, reason)
+        else:
+            require(read(root / "rollback-intent.json") == {"cid": old}, reason)
+
+    if reviews is not None:
+        phases = set()
+        compensation_bound = False
+        for run, phase, req in reviews:
+            phases.add(phase)
+            path = run / (phase + ".result")
+            result = read(path) if path.is_file() else None
+            if producing == (run, phase) and result is None:
+                result = receipt
+            if result is None:
+                continue
+            if result == receipt and phase in ("apply", "migrate"):
+                require(compatible_phase(root, kind, receipt, phase, req, read), "MODULE_APPROVAL_DRIFT")
+                compensation_bound = True
+            if result.get("status") == "HELD":
+                continue
+            if phase == "apply" and result.get("status") == "GATED":
+                require((root / "stage.json").is_file() and result == read(root / "stage.json"),
+                        "MODULE_APPROVAL_DRIFT")
+            elif phase == "rollback":
+                require(kind == "return" and result == receipt, "MODULE_RETURN_DRIFT")
+            elif result != receipt:
+                require(kind == "return" and forward.is_file() and result == read(forward), "MODULE_RECEIPT_DRIFT")
+        require("apply" in phases, "MODULE_RELEASE_HISTORY_UNPROVEN")
+        require(kind != "return" or "rollback" in phases, "MODULE_RETURN_DRIFT")
+        require(kind != "compensation" or compensation_bound, "MODULE_COMPENSATION_DRIFT")
+    return kind
+
+
+class OpenHistory(Held):
+    def __init__(self, residue):
+        super().__init__("RELEASE_TRANSACTION_OPEN")
+        self.residue = residue
+
+
+def terminal_history(state, journal, module, container, read, reviews, *, producing=None,
+                     restoration=None, signing_required=False):
+    """Resolve the journal under the dispatch lock, including a prospective terminal closure."""
+    transactions = {}
+    restored = set()
+    before_ready = set()
+    for directory in journal.iterdir():
+        if not matches(SHA, directory.name):
+            continue
+        if not (directory / "plan.json").is_file():
+            raise OpenHistory("unpublished-plan")
+        plan = read(directory / "plan.json")
+        if plan["module"] != module:
+            continue
+        returned = os.path.lexists(directory / "return-intent.json")
+        if not returned and os.path.lexists(directory / "return-receipt.json"):
+            raise Held("MODULE_RETURN_DRIFT")
+        terminal = directory / ("return-receipt.json" if returned else "receipt.json")
+        if not terminal.is_file():
+            raise OpenHistory(terminal.name)
+        receipt = read(terminal)
+        kind = terminal_kind(terminal.stem, receipt)
+        if not kind:
+            raise OpenHistory(terminal.name)
+        if kind != "ready":
+            restored.add(directory.name)
+            if kind == "compensation" or not (directory / "receipt.json").exists():
+                before_ready.add(directory.name)
+        name = container or read(directory / "baseline.private.json")["Name"].removeprefix("/")
+        verify_terminal(directory, terminal.stem, receipt, module, name, read,
+                        reviews=reviews.get(directory.name, []), producing=producing)
+        transactions[directory.name] = (plan, terminal)
+    require(transactions, "MODULE_RELEASE_HISTORY_UNPROVEN")
+
+    # A GitHub run ID orders dispatch creation, not the executor's effects. Only the
+    # READY pointer orders forward completions. A return before READY has no pointer:
+    # attach it by its baseline CID to the terminal state of that pointer.
+    pointer = state / ("module-" + module + ".ready")
+    if os.path.lexists(pointer):
+        head = read(pointer)
+        if head.get("status") == "PENDING" or head.get("state") == "PENDING":
+            raise OpenHistory(pointer.name)
+        source = head["planSha256"]
+        require(source in transactions, "MODULE_RELEASE_HEAD_DRIFT")
+        plan, terminal = transactions[source]
+        result = read(terminal)
+        require(source not in before_ready, "MODULE_RELEASE_HEAD_DRIFT")
+        active = result["restoredCid"] if source in restored else result["successorCid"]
+        if any(s != source and s not in restored and candidate["oldCid"] == active
+               for s, (candidate, _) in transactions.items()):
+            raise OpenHistory("ready-pointer")
+        interrupted = [s for s in before_ready if transactions[s][0]["oldCid"] == active]
+        if source in restored:
+            interrupted.append(source)
+        if restoration is not None:
+            require(restoration.parent.name in interrupted, "MODULE_RETURN_ORDER_UNPROVEN")
+        if not interrupted:
+            return plan, terminal
+    else:
+        if before_ready != transactions.keys():
+            raise OpenHistory("ready-pointer")
+        interrupted = list(before_ready)
+    identities = {(plan["oldCid"], plan["oldImage"], plan["oldFrameSha256"])
+                  for plan, _ in (transactions[s] for s in interrupted)}
+    require(len(identities) == 1, "MODULE_RETURN_ORDER_UNPROVEN")
+    # Only rank signatures when boot requires one. The current restoration will be
+    # signed under the same lock before the producer commits it.
+    def evidence_order(source):
+        terminal = transactions[source][1]
+        missing = (signing_required and terminal != restoration
+                   and not os.path.lexists(terminal.with_suffix(".ed25519")))
+        return missing, source
+
+    return transactions[min(interrupted, key=evidence_order)]

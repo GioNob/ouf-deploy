@@ -184,7 +184,7 @@ def module_scenario(trace, mode):
             req = f.req
             def call(phase, stamp, run, count):
                 return f.call(phase, stamp, run=run, approved=count > 0)
-        if mode == "none":
+        if mode in ("none", "error", "return"):
             # Exercise the detached receipt publication with a deterministic signing boundary.
             import module_receipt
             f.enterContext(patch.object(store, "trusted", side_effect=lambda path, **kw: Path(path)))
@@ -193,15 +193,18 @@ def module_scenario(trace, mode):
             f.p["receiptSigning"] = dict(publicKey=dict(path=str(public), sha256=hashlib.sha256(public.read_bytes()).hexdigest()),
                                          privateKey=str(f.root / "fixture.key"))
             f.enterContext(patch.object(module_receipt, "trusted", side_effect=lambda path, **kw: Path(path)))
-            signatures = []
             def openssl(argv, **kwargs):
                 if "pkey" in argv:
                     return Mock(returncode=0, stdout=public.read_bytes())
                 body = Path(argv[argv.index("-in") + 1]).read_bytes()
                 signature = hashlib.sha512(body).digest()
                 if "-sign" in argv:
-                    signatures.append(signature)
-                    f.assertEqual(signatures.count(signature), 1)
+                    # Ed25519 is deterministic: re-signing the same bytes after a lost process is not
+                    # a second effect. Overwriting an existing signature would be (task-63i).
+                    received = Path(argv[argv.index("-in") + 1])
+                    f.assertFalse(received.with_name(received.stem + ".ed25519").exists())
+                    f.assertEqual(store.read(f.root / (f.p["module"] + ".lock") / "owner.json"),
+                                  {"planSha256": received.parent.name})
                     return Mock(returncode=0, stdout=signature)
                 verified = Path(argv[argv.index("-sigfile") + 1]).read_bytes() == signature
                 return Mock(returncode=int(not verified))
@@ -216,6 +219,9 @@ def module_scenario(trace, mode):
             f.assertEqual(doc["Id"], cid)
             f.assertTrue(doc["State"]["Running"])
             f.assertTrue(mcp.operation.ready(f.rt, doc, f.p["readiness"]))
+            for review in f.root.glob("*/*.review"):
+                if review.stem in ("apply", "migrate", "rollback") and not review.with_suffix(".result").is_file():
+                    return "HELD RELEASE_TRANSACTION_OPEN"
             return "RESUMED" if cid == modules.NEW else "RETURNED"
 
         def release(run):
@@ -242,9 +248,14 @@ def module_scenario(trace, mode):
                     doc = f.rt.inspect(f.p[role], missing=True)
                     value = doc["State"]["Status"] + "(" + doc["Id"] if doc else "absent"
                     f.assertIn(role + "=" + value, str(exc))
-                receipts = [store.read(path) for path in f.root.glob("*/receipt.json")]
-                if any(r.get("rollback") == "ROLLED_BACK" for r in receipts):
-                    return ready(modules.OLD)
+                for path in f.root.glob("*/receipt.json"):
+                    if store.read(path).get("rollback") == "ROLLED_BACK":
+                        if (f.root / (f.p["module"] + ".lock")).exists():
+                            # Receipt bytes alone do not commit the compensation.
+                            return "HELD " + str(exc).split()[0]
+                        if "receiptSigning" in f.p:
+                            module_receipt.attest(f.p["receiptSigning"], path.parent)
+                        return ready(modules.OLD)
                 return "HELD " + str(exc).split()[0]
 
         if mode == "return":
@@ -253,21 +264,24 @@ def module_scenario(trace, mode):
             def rollback(run):
                 result = f.call("rollback", stamp, run=run)
                 f.assertEqual(result["status"], "ROLLED_BACK")
+                receipt = store.read(f.root / stamp / "return-receipt.json")
+                for review in f.root.glob("*/rollback.review"):
+                    f.assertEqual(store.read(review.with_name("rollback.result")), receipt)
                 return ready(modules.OLD)
             trace.transaction(f.root, lambda: rollback("2"), lambda: classify(lambda: rollback("3")))
         else:
             def recover():
                 completed = list(f.root.glob("*/receipt.json"))
                 if completed and not (f.root / (f.p["module"] + ".lock")).exists():
-                    # A fresh plan is read-only after the durable terminal receipt.
+                    # Read the committed outcome. Starting a new release plan would probe a different transaction.
                     def observe_completion():
-                        row = store.read(completed[0])
-                        try:
-                            call("plan", mandate.intent(dict(req, run="2", phase="plan")), "2", 0)
-                        except mandate.Held as exc:
-                            # A validated signed predecessor already running this exact CI image.
-                            if str(exc).split()[0] != "ALREADY_INSTALLED":
-                                raise
+                        import module_operation
+                        import module_receipt
+                        directory = completed[0].parent
+                        owner = module_operation.ModuleRelease(f.cfg if not spring else {"modules": {f.p["module"]: f.p}},
+                                                              f.root, req)
+                        row, _, _ = owner.checked_receipt(directory, "receipt")
+                        module_receipt.verify(f.p.get("receiptSigning"), directory, "receipt")
                         if row["status"] == "READY":
                             return ready(modules.NEW)
                         f.assertEqual(row["rollback"], "ROLLED_BACK")

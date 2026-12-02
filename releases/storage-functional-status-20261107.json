@@ -5,6 +5,17 @@
   "ownerDirection": "MAKE_SEAWEEDFS_WORK_THEN_REPEATABLE_E2E_INDUSTRIALIZE_LATER",
   "document": "docs/OUF_STORAGE_MINIPET.md",
   "status": "F1_PASS_WIDE_COMPONENTS_READY_DISCOVERY_ACTIVATION_PENDING",
+  "onboardingReturnTask63i": {
+    "revision": "63i-r2",
+    "status": "LOCAL_TESTS_PASS",
+    "missingReadyReason": "RETURN_READY_REQUIRED",
+    "test": "tests/test_module_release.py",
+    "moduleTestsPassed": 133,
+    "moduleTestsSkipped": 12,
+    "privilegedExecutorTestsPassed": 103,
+    "privilegedExecutorTestsSkipped": 6,
+    "runtimeApply": false
+  },
   "releaseProvenanceTask88": {
     "status": "LOCAL_TESTS_PASS",
     "revision": "88-c",
