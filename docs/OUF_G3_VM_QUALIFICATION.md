@@ -117,14 +117,25 @@ Eseguire il caso da un commit che include il manifesto aggiornato.
 | Pre | Il driver esegue preflight, consegna, composer nativo, approvazioni del sito e di nft, stop R3 e staging D-050. I listati contengono l'indirizzo di test nelle due famiglie, lo stop registra due richieste Docker e il profilo lega le foglie cgroup dei due CID. Dopo lo staging il fence e la coppia candidata sono presenti, mentre testa e puntatore conservano i digest iniziali. |
 | Reset QMP e post | Il guard ricostruisce la sola g2 con set vuoti e journal `BLOCKED`. Il banco verifica la conservazione del fence e di `staged.json`, gli stessi CID fermi e Docker disponibile. Un nuovo piano di emissione avanti riceve `FORWARD_BOOT_CHANGED`. |
 
+`g3/window-native-signed` riusa lo stesso avvio. Il driver prepara il piano
+di emissione con il profilo a ruoli, ripianifica dopo un diniego pre-claim e
+si ferma davanti a un claim con firma incerta. Il controller di emissione
+ha risposte di fixture e la chiave Ed25519 effimera produce un successore
+autenticato. Dopo aver scritto la ricevuta `issue`, il banco interrompe il
+driver prima del salvataggio dell'indice. Dopo il reset, la CLI consegnata
+registra `issue` con il digest originale e apre R2 senza rileggere la chiave.
+Entrambi i casi verificano baseline, custodia del launcher, diniego dello
+stop e vincolo di restore. Il caso con firma verifica anche il rollover con
+directory o fence D-050 del tentativo precedente.
+
 La fixture riusa le chiavi Ed25519 del banco, il bootstrap di g2, i reader R3 e
 la coorte BusyBox. Il supervisore della fixture registra epoche e quiescenza
 osservando i CID reali. I binding minimi del composer coprono il caso fino
 allo staging. Il resto della sequenza richiede una baseline R3 composta,
 con autorità di emissione e ricevute D-042 compatibili con lo start nativo.
 
-Restano da integrare emissione e percorso avanti fino allo smoke, R2 con N+2,
-`SIGKILL` dopo il claim dell'issuer e reboot fra CAS e upgrade. Per l'ultimo
+Restano da integrare la CLI reale di emissione, il percorso avanti fino allo
+smoke, R2 con N+2 e reboot fra CAS e upgrade. Per l'ultimo
 caso il guard pubblica `BLOCKED` nel nuovo boot e il gate del driver prima
 dell'upgrade richiede `QUIESCED` con l'UUID del primo boot. L'osservatore
 di riconciliazione richiede il runtime già allineato

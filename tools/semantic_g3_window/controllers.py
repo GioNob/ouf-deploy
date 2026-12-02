@@ -1,8 +1,10 @@
 """Adapters for the pinned g3 CLI contracts."""
+from contextlib import contextmanager
 import os
 from pathlib import Path
 import re
 import signal
+import stat
 import subprocess
 from tempfile import TemporaryFile
 
@@ -34,7 +36,7 @@ class Commands:
     def __init__(self, window, lock_fd):
         self.window, self.lock_fd = window, lock_fd
 
-    def run(self, argv, *, capture=None, allow_held=False, before_open=False):
+    def run(self, argv, *, capture=None, allow_held=False, before_open=False, pass_fds=()):
         left = self.window.remaining(before_open=before_open)
         # timeout owns the deadline even if the driver dies before wait() returns.
         args = ["/usr/bin/timeout", "--signal=KILL", f"{left:.6f}", *map(str, argv)]
@@ -45,7 +47,7 @@ class Commands:
             if capture is not None:
                 B.sync(capture.parent)
             with subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.DEVNULL,
-                                  env=env, start_new_session=True, pass_fds=(self.lock_fd,)) as process:
+                                  env=env, start_new_session=True, pass_fds=(self.lock_fd, *pass_fds)) as process:
                 try:
                     code = process.wait(timeout=self.window.remaining(before_open=before_open))
                 except BaseException:
@@ -65,7 +67,13 @@ class Commands:
             require(value["status"] == "HELD", "CONTROLLER_EXIT_UNPROVEN")
         else:
             require(code == 0, "CONTROLLER_EXIT_UNPROVEN")
+        if capture is not None:
+            atomic(exit_record(capture), {"code": code, "stdoutSha256": B.sha(raw)})
         return raw
+
+
+def exit_record(path):
+    return path.with_suffix(".exit")
 
 
 def responses(folder):
@@ -116,16 +124,45 @@ def verify_delivery(receipt, pin, parent):
     return tree
 
 
+DELIVERY_LAUNCHER = "ops/vps/r3-g3-delivery.py"
+# Keep the script's original __file__ for its sibling sources manifest.
+RUN_DELIVERY = ("import os, sys; "
+                "fd = int(sys.argv.pop(1)); path = sys.argv.pop(1); sys.argv[0] = path; "
+                "exec(compile(os.fdopen(fd, 'rb').read(), path, 'exec'), "
+                "{'__file__': path, '__name__': '__main__'})")
+
+
+@contextmanager
+def delivery_file(path, digest):
+    B.ancestors(path)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        info = os.fstat(fd)
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == info.st_gid == 0
+                and not info.st_mode & 0o022 and info.st_nlink == 1
+                and info.st_size <= 8_388_608, "DELIVERY_TOOL_CUSTODY")
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            raw = stream.read(8_388_609)
+        after = os.fstat(fd)
+        require(info.st_mtime_ns == after.st_mtime_ns and info.st_ctime_ns == after.st_ctime_ns
+                and len(raw) == info.st_size and B.sha(raw) == digest, "DELIVERY_TOOL_SEAL")
+        os.lseek(fd, 0, os.SEEK_SET)
+        yield fd
+    finally:
+        os.close(fd)
+
+
+@contextmanager
 def pinned_tool(commands, checkout, pin):
     def blob(name):
         return commands.run(["git", "--no-replace-objects", "-C", checkout, "show", f"{pin}:{name}"],
                             before_open=True)
     seal = B.document(blob("tests/fixtures/r3-g3-delivery-tool-sha256.json"))
-    for name in ("ops/vps/r3-g3-delivery.py", "ops/vps/r3-g3-delivery.sh", "ops/vps/r3-g3-delivery.sources"):
-        path = checkout / name
-        B.ancestors(path)
-        require(not path.is_symlink() and B.sha(path.read_bytes()) == seal[name], "DELIVERY_TOOL_SEAL")
-    return blob
+    for name in ("ops/vps/r3-g3-delivery.sh", "ops/vps/r3-g3-delivery.sources"):
+        with delivery_file(checkout / name, seal[name]):
+            pass
+    with delivery_file(checkout / DELIVERY_LAUNCHER, seal[DELIVERY_LAUNCHER]) as fd:
+        yield blob, fd
 
 
 def compose_transition(source, site, directory, body, issued_at):

@@ -16,7 +16,7 @@ sys.path.insert(0, str(ROOT))
 from receipts import boot_id, contract, receipt
 
 
-DELIVERY_CASES = {"g3/nft-before-pointer-cas", "g3/window-native-stage"}
+DELIVERY_CASES = {"g3/nft-before-pointer-cas", "g3/window-native-stage", "g3/window-native-signed"}
 
 
 def wait_boot(probe, previous, timeout, clock=time.monotonic, sleep=time.sleep):

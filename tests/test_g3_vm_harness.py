@@ -439,13 +439,14 @@ sys.path.insert(0, sys.argv[1])
 import observe
 observe.ROOT = Path(sys.argv[1])
 from migration_63l import BeforePointerCAS, InterruptedMigration
-from native_window import CASE, STEPS
+from native_window import CASE, SIGNED_CASE, STEPS
 from scenario import load_supervisor
 from live_observer import head
 from tools.semantic_lease_kernel_migration import g3_observer, site_composer
 from tools.semantic_provider_r3 import install_common
 assert callable(head) and callable(g3_observer.main)
 assert CASE == "g3/window-native-stage" and STEPS[-3:] == ("nft-review", "stop", "stage")
+assert SIGNED_CASE == "g3/window-native-signed"
 assert callable(site_composer.main)
 if sys.platform == "win32":
     sys.modules["fcntl"] = types.ModuleType("fcntl")

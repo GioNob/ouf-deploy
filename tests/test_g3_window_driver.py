@@ -1,16 +1,21 @@
 """Transition-table and custody tests without runtime services."""
+from contextlib import nullcontext
 from copy import deepcopy
+import os
 from pathlib import Path
+import stat
+import subprocess
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from tools.semantic_g3_window import driver as D
-from tools.semantic_g3_window.controllers import plan_body, responses
-from tools.semantic_g3_window.host import Host, OPERATED
+from tools.semantic_g3_window.controllers import (RUN_DELIVERY, delivery_file, exit_record, plan_body, responses)
+from tools.semantic_g3_window.host import Host, ISSUED, OPERATED, T
 
 
 class SimulatedCut(BaseException):
@@ -49,7 +54,7 @@ class Backend:
         self.on_effect(plan["step"])
         return {"status": "OK", "head": live["head"], "live": live}
 
-    def verify_saved(self, state, plan, result, live):
+    def verify_saved(self, state, plan, folder, result, live):
         D.require(result["live"] == live, "SAVED_EVIDENCE_CHANGED")
         return D.Recovery("done", result)
 
@@ -170,77 +175,267 @@ class Custody(unittest.TestCase):
         self.assertNotIn("smoke", self.driver().state["done"])
         self.assertEqual(list(self.root.glob("attempt-*/receipt.json")), [])
 
-    def test_operate_result_compares_decoded_json_with_trailing_lf(self):
+    def test_operate_result_requires_success_and_rejects_denial(self):
+        for action in OPERATED:
+            with self.subTest(action=action):
+                self.operate_outcomes(action, self.root / action)
+
+    def operate_outcomes(self, action, folder):
         h = Host.__new__(Host)
         stamp = "b" * 64
-        work = self.root / "work"
-        work.mkdir()
-        (work / "result.json").write_bytes(b"")
+        work = folder / "work"
+        work.mkdir(parents=True)
         live = {"head": stamp, "sequence": 3, "pointer": stamp, "bootId": "a",
-                "running": True, "roles": {role: {"cid": role} for role in ("adapter", "southbound")}}
-        body = {"schema": "operation-fixture", "action": "start", "outputDirectory": str(work),
+                "running": action == "start", "stopped": action == "stop",
+                "roles": {role: {"cid": role} for role in ("adapter", "southbound")}}
+        body = {"schema": "operation-fixture", "action": action, "outputDirectory": str(work),
                 "observation": {"authorization": {"sha256": stamp}, "candidates": {
                     role: {"cid": role, "epoch": {"epoch": 1}} for role in live["roles"]}}}
         proposal = {"status": "PLAN_READY", "planSha256": D.B.digest(body), **body}
         claim = plan_body("operate", proposal)
-        native = self.root / "controller-plan.json"
+        native = folder / "controller-plan.json"
         native.write_bytes(D.B.canonical(claim))
-        result = {"schema": body["schema"], "status": OPERATED["start"], "action": "start",
+        result = {"schema": body["schema"], "status": OPERATED[action], "action": action,
                   "lastObservation": deepcopy(body["observation"]), "planSha256": claim["planSha256"]}
         for role in live["roles"]:
-            result["lastObservation"]["candidates"][role]["epoch"]["epoch"] = 2
+            result["lastObservation"]["candidates"][role]["epoch"]["epoch"] = 1 + int(action == "start")
         (work / "result.json").write_bytes(D.B.canonical(result))
-        (self.root / "call-ok.json").write_bytes(D.B.canonical(result) + b"\n")
-        (self.root / "call-partial.json").write_bytes(b"{")
-        self.assertEqual(list(responses(self.root))[0][1], result)
-        plan = {"step": "start", "before": live,
+        capture = folder / "call-ok.json"
+        capture.write_bytes(D.B.canonical(result) + b"\n")
+        (folder / "call-partial.json").write_bytes(b"{")
+        self.assertEqual(list(responses(folder))[0][1], result)
+        plan = {"step": action, "before": live,
                 "controller": {"proposal": proposal, "nativePlan": D.reference(native)}}
         with patch("tools.semantic_g3_window.host.J.private_directory"), patch.object(h, "technical"):
             (work / "operate-claim.json").write_bytes(D.B.canonical(claim))
-            self.assertEqual(h.recover_effect({}, plan, self.root, live).kind, "done")
-            (self.root / "call-ok.json").write_bytes(D.B.canonical({**result, "extra": 1}) + b"\n")
+            with self.assertRaisesRegex(D.Held, "OPERATE_CONTROLLER_EXIT_UNPROVEN"):
+                h.recover_effect({}, plan, folder, live)
+            D.atomic(exit_record(capture), {"code": 1, "stdoutSha256": D.B.sha(capture.read_bytes())})
+            with self.assertRaisesRegex(D.Held, "OPERATE_CONTROLLER_EXIT_UNPROVEN"):
+                h.recover_effect({}, plan, folder, live)
+            D.atomic(exit_record(capture), {"code": 0, "stdoutSha256": D.B.sha(capture.read_bytes())})
+            self.assertEqual(h.recover_effect({}, plan, folder, live).kind, "done")
+            denial = folder / "call-denial.json"
+            denial.write_bytes(D.B.canonical({"status": "HELD", "reason": "OPERATION_IO_UNPROVEN"}) + b"\n")
+            with self.assertRaisesRegex(D.Held, "OPERATION_IO_UNPROVEN"):
+                h.recover_effect({}, plan, folder, live)
+            denial.unlink()
+            capture.write_bytes(D.B.canonical({**result, "extra": 1}) + b"\n")
             with self.assertRaisesRegex(D.Held, "OPERATE_STDOUT_DRIFT"):
-                h.recover_effect({}, plan, self.root, live)
+                h.recover_effect({}, plan, folder, live)
 
-
-
-    def test_signed_head_recovery_uses_original_issue_claim(self):
+    def issue_plan(self):
         h = Host.__new__(Host)
         h.chain = self.root / "authorization"
         h.chain.mkdir()
-        work = self.root / "work"
-        work.mkdir()
-        before = {"head": "N", "sequence": 1, "pointer": "g2", "bootId": "a"}
+        folder = self.root / "attempt-issued"
+        work = folder / "work"
+        work.mkdir(parents=True)
+        before = {"head": "N", "sequence": 1, "pointer": "g2", "bootId": "a", "wrapper": "old",
+                  "owner": "g2", "generation": 2, "signedGeneration": 2, "selectionPlan": None,
+                  "fence": {"plan": "stage"}, "roles": {"adapter": {"cid": "adapter"}},
+                  "stopped": True, "leaseState": "QUIESCED", "leaseAuthorized": False, "startAuthorized": False}
         payload = {"sequence": 2, "supersedes": "N", "decision": "OPERATE"}
-        signed = {"head": D.B.digest(payload), "sequence": 2, "pointer": "g2", "bootId": "b"}
+        signed = {**before, "head": D.B.digest(payload), "sequence": 2, "signedGeneration": 3}
         claim = {"schema": "issue-fixture", "outputDirectory": str(work), "payload": payload,
                  "payloadSha256": signed["head"]}
         proposal = {"status": "PLAN_READY", **claim, "planSha256": D.B.digest(claim)}
-        plan_path = self.root / "controller-plan.json"
-        plan_path.write_bytes(D.B.canonical(claim))
-        plan = {"step": "issue", "before": before, "controller": {
+        plan_path = folder / "controller-plan.json"
+        D.atomic(plan_path, claim)
+        plan = {"step": "issue", "before": before, "windowSha256": "seal", "leg": "forward", "controller": {
             "proposal": proposal, "nativePlan": D.reference(plan_path), "transition": {"fixture": True}}}
-        with patch("tools.semantic_g3_window.host.J.private_directory"):
-            self.assertEqual(h.recover_effect({}, plan, self.root, before).kind, "ready")
+        return h, folder, before, signed, plan, claim
+
+    def test_uncertain_signature_holds_after_scratch_cleanup(self):
+        h, folder, before, _, plan, claim = self.issue_plan()
+        work = folder / "work"
+        with patch("tools.semantic_g3_window.host.J.private_directory"), patch.object(h, "gate"):
+            self.assertEqual(h.recover_effect({}, plan, folder, before).kind, "ready")
             (work / "issue-claim.json").write_bytes(D.B.canonical(claim))
-            self.assertEqual(h.recover_effect({}, plan, self.root, before).kind, "ready")
-            (work / "ouf-operation-signing-cut").mkdir()
             with self.assertRaisesRegex(D.Held, "ISSUE_SIGNING_OUTCOME_UNCERTAIN"):
-                h.recover_effect({}, plan, self.root, before)
-            (work / "ouf-operation-signing-cut").rmdir()
+                h.recover_effect({}, plan, folder, before)
             (work / "prepared-signature.json").write_bytes(b"fixture-envelope")
-            (h.chain / "2.json").write_bytes(D.B.canonical(payload))
+            with patch("tools.semantic_g3_window.host.J.sync_verified") as sync:
+                self.assertEqual(h.recover_effect({}, plan, folder, before).kind, "ready")
+                sync.assert_called_once()
+
+    def test_saved_issue_reconciles_after_reboot_and_records_done(self):
+        h, folder, before, signed, plan, claim = self.issue_plan()
+        work = folder / "work"
+        with patch("tools.semantic_g3_window.host.J.private_directory"), \
+                patch("tools.semantic_g3_window.host.J.sync_verified"):
+            D.atomic(work / "issue-claim.json", claim)
+            (work / "prepared-signature.json").write_bytes(b"fixture-envelope")
+            (h.chain / "2.json").write_bytes(D.B.canonical(claim["payload"]))
             (h.chain / "2.signature.json").write_bytes(b"fixture-envelope")
-            # live() must already have authenticated the complete chain.
-            self.assertEqual(h.recover_effect({}, plan, self.root, signed).kind, "ready")
-            result = {"status": "SEMANTIC_PROVIDER_OPERATION_AUTHORIZATION_ISSUED",
-                      "schema": claim["schema"], "decision": "OPERATE", "sequence": 2,
-                      "authorizationRoot": str(h.chain), "payloadSha256": signed["head"],
-                      "planSha256": proposal["planSha256"]}
-            (work / "result.json").write_bytes(D.B.canonical(result))
-            recovered = h.recover_effect({}, plan, self.root, signed)
-            self.assertEqual(recovered.kind, "done")
-            self.assertEqual(recovered.receipt["head"], signed["head"])
+            D.atomic(work / "result.json", {"status": ISSUED, "schema": claim["schema"], "decision": "OPERATE",
+                "sequence": 2, "authorizationRoot": str(h.chain), "payloadSha256": signed["head"],
+                "planSha256": D.B.digest(claim)})
+            recovered = h.recover_effect({}, plan, folder, signed)
+            D.atomic(folder / "plan.json", plan)
+            selected = D.reference(folder / "plan.json")
+            driver = D.Driver(self.root, "seal", self.window, h)
+            driver.state["done"] = {step: {} for step in D.FORWARD[:D.FORWARD.index("issue")]}
+            driver.state["done"]["stop"]["head"] = before["head"]
+            driver.state["selected"] = {"plan": selected, "approved": True}
+            driver.save()
+            D.atomic(folder / "receipt.json", {"planSha256": selected["sha256"], "result": recovered.receipt})
+            reboot = {**signed, "bootId": "b", "leaseState": "BLOCKED"}
+            with patch.object(h, "live", return_value=reboot), patch.object(h, "execute") as execute:
+                self.assertEqual(driver.status()["pending"], "done")
+                driver.apply("issue", selected["sha256"])
+                execute.assert_not_called()
+                driver = D.Driver(self.root, "seal", self.window, h)
+                self.assertEqual(driver.state["done"]["issue"]["head"], signed["head"])
+                self.assertEqual(driver.status()["return"], "signed")
+
+    def test_issue_inputs_use_role_indexed_key_paths_on_both_legs(self):
+        host = Host.__new__(Host)
+        host.install = self.root
+        authority, inputs = self.root / "authority.json", self.root / "inputs.json"
+        D.atomic(authority, {"keyBindings": {"installer": {"path": "/keys/install"},
+                                            "approver": {"path": "/keys/approve"}}})
+        D.atomic(inputs, {})
+        head = {"authorization": {"roles": {role: {"tableName": role} for role in ("adapter", "southbound")}}}
+        with patch.object(host, "bindings", return_value=({"authority": D.reference(authority)}, None, [], [])):
+            for stage in ({"source": {"head": head}}, {"previousHead": head}):
+                with patch.object(host, "stage_plan", return_value=stage):
+                    args = host.change_args({}, "issue", {"inputs": D.reference(inputs), "issuedAt": 1}, {}, self.root)
+                    paths = [args[i + 1] for i, arg in enumerate(args) if arg == "--private-key-path"]
+                    self.assertEqual(paths, ["/keys/approve", "/keys/install"])
+
+    def test_digest_denial_replans_in_existing_unclaimed_directory(self):
+        host = Host.__new__(Host)
+        host.install = self.root
+        for step, reason in (("issue", "PLAN_DIGEST_MISMATCH"), ("upgrade", "R3_PLAN_DIGEST_CHANGED")):
+            with self.subTest(step=step):
+                folder = self.root / step
+                work = folder / "work"
+                work.mkdir(parents=True)
+                body = {"outputDirectory": str(work)}
+                if step == "upgrade":
+                    body["planSha256"] = D.B.digest(body)
+                proposal = {"status": "PLAN_READY", "planSha256": D.B.digest(body), **body}
+                D.atomic(folder / "controller-plan.json", body)
+                before = {}
+                plan = {"step": step, "before": before, "controller": {"proposal": proposal,
+                        "nativePlan": D.reference(folder / "controller-plan.json")}}
+                D.atomic(folder / "call-denied.json", {"status": "HELD", "reason": reason})
+                (folder / "call-denied.json").write_bytes((folder / "call-denied.json").read_bytes() + b"\n")
+                with patch("tools.semantic_g3_window.host.J.private_directory"):
+                    self.assertEqual(host.recover_effect({}, plan, folder, before).kind, "replan")
+
+    def test_original_requires_restore_evidence_when_staging_was_recorded(self):
+        host = Host.__new__(Host)
+        host.root = host.chain = self.root
+        original = {"head": "N", "pointer": "g2", "generation": 2, "wrapper": "w", "sequence": 37,
+                    "bootId": "a", "stopped": True, "fence": None}
+        work = self.root / "d050-forward"
+        work.mkdir()
+        stage = {"schema": T.SCHEMA, "planSha256": "stage", "bindings": {
+            "claim": str(work), "generation": str(self.root / "g3")}}
+        stage_path = self.root / "stage.json"
+        D.atomic(stage_path, stage)
+        state = {"leg": {"kind": "forward", "id": "forward"}, "done": {"stop": {"head": "N"},
+            "preflight": {"live": original}, "stage": {"controllerPlan": D.reference(stage_path)}}}
+        with self.assertRaisesRegex(D.Held, "RESTORE_RECEIPT_REQUIRED"):
+            host.return_context(state, original)
+        active = {**original, "fence": T.fence_token(stage)}
+        self.assertEqual(host.return_context(state, active)["leg"]["skip"], [])
+        D.atomic(work / "restore-receipt.json", {"schema": T.SCHEMA, "planSha256": "stage",
+                                                 "status": "LEASE_KERNEL_G2_RESTORED"})
+        self.assertEqual(host.return_context(state, original)["leg"]["skip"], [])
+
+    def test_new_boot_requires_previous_d050_and_fence_provenance(self):
+        host = Host.__new__(Host)
+        host.root = host.chain = self.root
+        signed = self.root / "signed.json"
+        D.atomic(signed, {"payloadSha256": "N"})
+        state = {"leg": {"kind": "reverse", "id": "return-1", "head": "N", "bootId": "a"}, "done": {},
+                 "history": [{"done": {"issue": {"head": "N", "native": D.reference(signed)}}}]}
+        before = {"head": "N", "sequence": 4, "fence": None, "bootId": "b", "stopped": True}
+        claim = self.root / "d050-return-1"
+        self.assertEqual(host.return_context(state, before)["status"], "R2_SELECTED")
+        with self.assertRaisesRegex(D.Held, "RETURN_PREVIOUS_D050_UNPROVEN"):
+            host.return_context(state, {**before, "fence": {"claim": str(claim)}})
+        claim.mkdir()
+        with self.assertRaisesRegex(D.Held, "RETURN_PREVIOUS_D050_UNPROVEN"):
+            host.return_context(state, before)
+        plan = {"schema": T.RETURN, "previousHead": {"sha256": "N", "sequence": 4}, "planSha256": "return",
+                "bindings": {"claim": str(claim)}, "forward": {"planSha256": "forward"}}
+        D.atomic(claim / "plan.json", plan)
+        state["done"]["stage"] = {"controllerPlan": D.reference(claim / "plan.json")}
+        with patch("tools.semantic_g3_window.host.J.private_directory"):
+            fence = T.fence_token(plan)
+            with self.assertRaisesRegex(D.Held, "RETURN_PREVIOUS_FENCE_CHANGED"):
+                host.return_context(state, {**before, "fence": {**fence, "planSha256": "other"}})
+            self.assertEqual(host.return_context(state, {**before, "fence": fence})["status"], "R2_SELECTED")
+
+    def test_preflight_binds_approved_sequence_and_epochs(self):
+        host = Host.__new__(Host)
+        path = self.root / "baseline.json"
+        expected = dict.fromkeys(("adapter", "southbound"), 40)
+        D.atomic(path, {"sequence": 37, "epochs": expected})
+        host.value = {"baseline": D.reference(path)}
+        live = {"sequence": 36, "generation": 2, "signedGeneration": 2, "running": True, "fence": None,
+                "leaseAuthorized": True}
+        with self.assertRaisesRegex(D.Held, "BASELINE_SEQUENCE_CHANGED"):
+            host.preflight({}, self.root, live)
+        live["sequence"] = 37
+        host.commands, host.checkout, host.pointer, host.pin = None, self.root, self.root / "pointer", "abc"
+        with patch("tools.semantic_g3_window.host.O.require_open"), \
+                patch("tools.semantic_g3_window.host.pinned_tool", return_value=nullcontext((lambda _: b"{}", 0))), \
+                patch.object(host, "application"), patch.object(D.B, "executable"), \
+                patch.object(host, "config", return_value={"systemctl": {"path": "test", "sha256": "seal"}}), \
+                patch.object(host, "read_command", side_effect=[b"abc\n", b"NeedDaemonReload=no\n" * 3]), \
+                patch.object(host, "technical", return_value={**expected, "adapter": 39}), \
+                self.assertRaisesRegex(D.Held, "BASELINE_EPOCH_CHANGED"):
+            host.preflight({}, self.root, live)
+
+    def test_delivery_launcher_rejects_non_root_or_writable_files(self):
+        path = self.root / "deliver.py"
+        path.write_bytes(b"pass\n")
+        digest = D.B.sha(path.read_bytes())
+        for owner, group, mode in ((1000, 0, 0o644), (0, 1000, 0o644), (0, 0, 0o664), (0, 0, 0o646)):
+            with self.subTest(owner=owner, group=group, mode=oct(mode)):
+                info = SimpleNamespace(st_mode=stat.S_IFREG | mode, st_uid=owner, st_gid=group,
+                                       st_size=5, st_nlink=1, st_mtime_ns=1, st_ctime_ns=1)
+                with patch.object(D.B, "ancestors"), patch.object(os, "fstat", return_value=info), \
+                        patch.object(os, "O_NOFOLLOW", getattr(os, "O_NOFOLLOW", 0), create=True), \
+                        patch.object(os, "O_NONBLOCK", getattr(os, "O_NONBLOCK", 0), create=True), \
+                        self.assertRaisesRegex(D.Held, "DELIVERY_TOOL_CUSTODY"):
+                    with delivery_file(path, digest):
+                        self.fail("unsafe launcher verified")
+
+    def test_delivery_host_passes_the_verified_descriptor_to_the_child(self):
+        host = Host.__new__(Host)
+        host.root, host.checkout, host.pin, host.python = self.root, self.root, "a" * 40, sys.executable
+        calls = []
+
+        def run(argv, **kwargs):
+            calls.append((argv, kwargs))
+            return b"{}"
+
+        host.commands = SimpleNamespace(run=run)
+        with patch("tools.semantic_g3_window.host.pinned_tool", return_value=nullcontext((None, 42))), \
+                patch("tools.semantic_g3_window.host.J.make_directory"), \
+                patch("tools.semantic_g3_window.host.verify_delivery"):
+            host.execute({}, {"step": "delivery", "controller": {}}, self.root, {})
+        [(argv, options)] = calls
+        self.assertEqual(argv[:6], [host.python, "-I", "-B", "-c", RUN_DELIVERY, 42])
+        self.assertEqual(options, {"pass_fds": (42,)})
+
+    @unittest.skipUnless(sys.platform == "linux" and os.geteuid() == 0, "Linux root descriptor custody")
+    def test_delivery_executes_the_verified_descriptor_after_path_replacement(self):
+        path = self.root / "deliver.py"
+        path.write_text("print(__file__)\n")
+        with patch.object(D.B, "ancestors"), delivery_file(path, D.B.sha(path.read_bytes())) as fd:
+            replacement = self.root / "replacement"
+            replacement.write_text("raise SystemExit(99)\n")
+            replacement.replace(path)
+            stdout = subprocess.check_output([sys.executable, "-I", "-B", "-c", RUN_DELIVERY, str(fd), path],
+                                             pass_fds=(fd,), timeout=5)
+            self.assertEqual(os.fsdecode(stdout).strip(), str(path))
 
     def test_expected_inverse_cas_denial_remains_bound_to_claim(self):
         from tools.semantic_lease_kernel_migration import transition_g3 as T

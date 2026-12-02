@@ -141,7 +141,7 @@ class Driver:
             if receipt is None:
                 return self.backend.recover(self.state, plan, folder, live)
             require(receipt["planSha256"] == self.state["selected"]["plan"]["sha256"], "DRIVER_RECEIPT_PLAN")
-            return self.backend.verify_saved(self.state, plan, receipt["result"], live)
+            return self.backend.verify_saved(self.state, plan, folder, receipt["result"], live)
         except (ValueError, OSError, KeyError, RuntimeError) as error:
             return Recovery("held", reason=reason(error))
 

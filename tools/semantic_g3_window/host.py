@@ -12,8 +12,8 @@ from tools.semantic_lease_kernel_migration.site_composer import file_hash
 from tools.semantic_provider_r3 import install_common as I
 
 from . import observations as O
-from .controllers import (SCRIPTS, binding_args, compose_transition, options, pinned_tool,
-                          plan_body, responses, verify_delivery)
+from .controllers import (DELIVERY_LAUNCHER, RUN_DELIVERY, SCRIPTS, binding_args, compose_transition,
+                          exit_record, options, pinned_tool, plan_body, responses, verify_delivery)
 from .driver import Recovery, atomic, atomic_bytes, read, reference, require, return_kind
 from .smoke import Application
 
@@ -144,18 +144,28 @@ class Host:
     def application(self, refs):
         return Application(self.window, read(self.value["smoke"]), read(refs["semantic"]), read(refs["objects"]))
 
+    def approved_baseline(self, live, epochs=None):
+        approved = read(self.value["baseline"])
+        require(type(approved["sequence"]) is int and live["sequence"] == approved["sequence"],
+                "BASELINE_SEQUENCE_CHANGED")
+        expected = approved["epochs"]
+        require(isinstance(expected, dict) and set(expected) == O.ROLES
+                and all(type(n) is int and n > 0 for n in expected.values())
+                and (epochs is None or epochs == expected), "BASELINE_EPOCH_CHANGED")
+
     def preflight(self, state, folder, live):
         require(live["generation"] == live["signedGeneration"] == 2 and live["running"] and live["fence"] is None
                 and live["leaseAuthorized"] is True, "PREFLIGHT_G2_ACTIVE_REQUIRED")
+        self.approved_baseline(live)
         O.require_open(self.pointer)
-        blob = pinned_tool(self.commands, self.checkout, self.pin)
-        checkout_head = self.read_command(["git", "--no-replace-objects", "-C", self.checkout, "rev-parse", "HEAD"])
-        require(checkout_head.decode("ascii").strip() == self.pin, "DELIVERY_CHECKOUT_PIN")
         refs = {}
-        for label, name in KNOWN.items():
-            path = folder / (label + ".json")
-            atomic(path, B.document(blob(name)))
-            refs[label] = reference(path)
+        with pinned_tool(self.commands, self.checkout, self.pin) as (blob, _):
+            checkout_head = self.read_command(["git", "--no-replace-objects", "-C", self.checkout, "rev-parse", "HEAD"])
+            require(checkout_head.decode("ascii").strip() == self.pin, "DELIVERY_CHECKOUT_PIN")
+            for label, name in KNOWN.items():
+                path = folder / (label + ".json")
+                atomic(path, B.document(blob(name)))
+                refs[label] = reference(path)
         self.application(refs)
         config = self.config(state)
         systemctl = B.executable(config["systemctl"]["path"], config["systemctl"]["sha256"])
@@ -163,6 +173,7 @@ class Host:
                                  I.UNIT, "--all", "-p", "NeedDaemonReload"])
         require(raw.splitlines().count(b"NeedDaemonReload=no") == 3, "PREFLIGHT_SYSTEMD_RELOAD")
         epochs = self.technical(state, live, folder)
+        self.approved_baseline(live, epochs)
         return {"known": refs, "epochs": epochs, "sample": reference(folder / "status.jsonl")}
 
     def compose_site(self, state, folder, live):
@@ -273,7 +284,7 @@ class Host:
             authority = read(src["authority"])
             return [*args, "--supersede", *options(install_root=self.install),
                     *binding_args(authority_profile=src["authority"]),
-                    *(item for key in sorted({v["path"] for v in authority["keyBindings"]})
+                    *(item for key in sorted({v["path"] for v in authority["keyBindings"].values()})
                       for item in ("--private-key-path", key))]
         return [*args, *common, *options(lock=self.guard, current_wrapper_sha256=live["wrapper"])]
 
@@ -291,6 +302,7 @@ class Host:
             require(state["done"]["site-approval"]["site"] == state["done"]["site"]["site"],
                     "SITE_APPROVAL_REQUIRED")
         if step == "stop" and leg["kind"] == "forward":
+            self.approved_baseline(live, initial["epochs"])
             approval = find(state, "nft-review")
             reviewed = read(approval["review"])
             require(set(reviewed["listings"]) == {"inet", "bridge"} and approval["approval"]
@@ -336,7 +348,8 @@ class Host:
         if step == "preflight":
             return self.preflight(state, folder, live)
         if step == "delivery":
-            pinned_tool(self.commands, self.checkout, self.pin)
+            with pinned_tool(self.commands, self.checkout, self.pin):
+                pass
             return {"commit": self.pin}
         if step == "site":
             return {"delivery": find(state, "delivery")["delivery"]}
@@ -430,14 +443,52 @@ class Host:
         number = live["sequence"] + 1
         require(not any(os.path.lexists(self.chain / name) for name in
                         (f"{number}.json", f"{number}.signature.json")), "SUCCESSOR_PUBLICATION_UNCERTAIN")
-        if pending and pending["step"] == "issue":
-            proposal = pending["controller"]["proposal"]
-            work = folder / "work"
-            if os.path.lexists(work):
-                J.private_directory(B, work)
-                require({p.name for p in work.iterdir()} <= {"issue-claim.json"}, "PREPARED_SIGNATURE_UNCERTAIN")
-                claim = optional(work / "issue-claim.json")
-                require(claim is None or claim == plan_body("issue", proposal), "ISSUE_CLAIM_DRIFT")
+        if pending is None:
+            for selection in self.approved_plans(state, "issue"):
+                path = Path(selection["plan"]["path"])
+                self.unsigned(state, live, read(selection["plan"]), path.parent)
+            return
+        work = folder / "work"
+        if pending["step"] == "issue" and os.path.lexists(work):
+            claim = self.check_claim("issue", plan_body("issue", pending["controller"]["proposal"]), work)
+            require(claim is None, "ISSUE_SIGNING_OUTCOME_UNCERTAIN")
+
+    def approved_plans(self, state, step):
+        for selection in [state.get("selected"), *reversed(state.get("superseded", []))]:
+            if selection and selection["approved"]:
+                plan = read(selection["plan"])
+                if plan["step"] == step and plan["leg"] == state["leg"]["id"]:
+                    yield selection
+
+    def previous_stage(self, state):
+        staged = find(state, "stage")
+        if staged:
+            return staged["controllerPlan"]
+        selection = next(self.approved_plans(state, "stage"), None)
+        return read(selection["plan"])["controller"]["nativePlan"] if selection else None
+
+    def verify_rollover(self, state, live):
+        claim = self.root / ("d050-" + state["leg"]["id"])
+        fence = live["fence"]
+        attached = fence is not None and fence["claim"] == str(claim)
+        ref = self.previous_stage(state)
+        if ref is None:
+            require(not os.path.lexists(claim) and not attached, "RETURN_PREVIOUS_D050_UNPROVEN")
+            return
+        plan = read(ref)
+        previous = plan["previousHead"]
+        require(plan["schema"] == T.RETURN and plan["bindings"]["claim"] == str(claim)
+                and (previous["sha256"], previous["sequence"]) == (live["head"], live["sequence"]),
+                "RETURN_PREVIOUS_D050_UNPROVEN")
+        if attached:
+            require(T.matches_fence(fence, plan), "RETURN_PREVIOUS_FENCE_CHANGED")
+        if os.path.lexists(claim):
+            J.private_directory(B, claim)
+            stored = optional(claim / "plan.json")
+            require(stored in (None, plan) and (attached or
+                    stored is None and not any(claim.iterdir())), "RETURN_PREVIOUS_D050_UNPROVEN")
+        require(not find(state, "stage") or attached and optional(claim / "plan.json") == plan,
+                "RETURN_PREVIOUS_D050_UNPROVEN")
 
     def can_leave(self, state, pending, folder, live, recovery):
         route = return_kind(state, live)
@@ -462,23 +513,27 @@ class Host:
             original = find(state, "preflight")["live"]
             require(live["generation"] == 2 and live["pointer"] == original["pointer"]
                     and live["wrapper"] == original["wrapper"], "R1_ORIGINAL_SELECTION_REQUIRED")
-            restore_plan = None
-            if live["fence"] is not None:
-                staged = find(state, "stage")
-                if staged:
-                    restore_plan = staged["controllerPlan"]
+            restore_plan = self.previous_stage(state)
+            if restore_plan:
+                plan = read(restore_plan)
+                work = Path(plan["bindings"]["claim"])
+                if live["fence"] is not None:
+                    require(T.matches_fence(live["fence"], plan), "RESTORE_FENCE_CHANGED")
+                elif find(state, "stage") or os.path.lexists(work) or os.path.lexists(plan["bindings"]["generation"]):
+                    receipt = optional(work / "restore-receipt.json")
+                    require(receipt == {"schema": T.SCHEMA, "planSha256": plan["planSha256"],
+                                        "status": MIGRATED["restore"][0]}, "RESTORE_RECEIPT_REQUIRED")
                 else:
-                    selection = state["selected"]
-                    require(selection and selection["approved"], "RESTORE_APPROVED_STAGE_REQUIRED")
-                    old = read(selection["plan"])
-                    require(old["step"] == "stage", "RESTORE_APPROVED_STAGE_REQUIRED")
-                    restore_plan = old["controller"]["nativePlan"]
-                require(T.matches_fence(live["fence"], read(restore_plan)), "RESTORE_FENCE_CHANGED")
+                    restore_plan = None
+            else:
+                require(live["fence"] is None and not os.path.lexists(self.root / "d050-forward"),
+                        "RESTORE_APPROVED_STAGE_REQUIRED")
             return {"status": "R1_SELECTED", "leg": {
                 "kind": "original", "id": "original", "head": live["head"], "bootId": live["bootId"],
                 "skip": [] if restore_plan else ["restore"], "restorePlan": restore_plan}}
         if route == "new-boot":
             self.unsigned(state, live)
+            self.verify_rollover(state, live)
         require(live["stopped"] or live["running"] and live["generation"] == 3 and live["fence"] is None,
                 "RETURN_COHORT_UNPROVEN")
         identifier = f'return-{live["sequence"]}-{live["head"][:12]}-{live["bootId"]}'
@@ -516,14 +571,16 @@ class Host:
         work = folder / "work"
         require(read(controller["nativePlan"]) == body and Path(body["outputDirectory"]) == work,
                 "CONTROLLER_PLAN_CUSTODY")
-        if not os.path.lexists(work):
-            if live != before or any(row.get("reason") in
-                                    ("PLAN_DIGEST_MISMATCH", "R3_PLAN_DIGEST_CHANGED")
-                                    for _, row in responses(folder)):
+        has_work = os.path.lexists(work)
+        claim = self.check_claim(step, body, work) if has_work else None
+        if claim is None:
+            drift = any(row.get("status") == "HELD" and row.get("reason") in
+                        ("PLAN_DIGEST_MISMATCH", "R3_PLAN_DIGEST_CHANGED") for _, row in responses(folder))
+            if (not has_work and live != before) or (live == before and drift):
                 return Recovery("replan", reason="CONTROLLER_PLAN_CHANGED_BEFORE_CLAIM")
-            self.gate(state, step, live)
-            return Recovery("ready")
-        claim = self.check_claim(step, body, work)
+            if not has_work:
+                self.gate(state, step, live)
+                return Recovery("ready")
         native = work / "result.json"
         result = optional(native)
         if result is None and step in OPERATED:
@@ -533,20 +590,23 @@ class Host:
         if step == "issue":
             payload, expected = body["payload"], body["payloadSha256"]
             number = payload["sequence"]
+            signature = work / "prepared-signature.json"
             if live["head"] == expected:
                 require(claim and live["sequence"] == number
                         and B.private(self.chain / f"{number}.json", expected) == B.canonical(payload)
                         and B.private(self.chain / f"{number}.signature.json") ==
-                        B.private(work / "prepared-signature.json"), "ISSUE_SIGNED_HEAD_UNPROVEN")
+                        B.private(signature), "ISSUE_SIGNED_HEAD_UNPROVEN")
             else:
                 require(live["head"] == before["head"] and live["pointer"] == before["pointer"]
                         and result is None, "ISSUE_HEAD_CHANGED")
-                if live["bootId"] != before["bootId"]:
-                    return Recovery("held", reason="ISSUE_PUBLICATION_REQUIRED_AFTER_REBOOT")
+                if claim is None:
+                    require(live == before, "ISSUE_PRECLAIM_LIVE_DRIFT")
+                    self.gate(state, step, live)
             if result is None:
-                require(not any(work.glob("ouf-operation-signing-*")), "ISSUE_SIGNING_OUTCOME_UNCERTAIN")
-                if claim is None and live != before:
-                    return Recovery("held", reason="ISSUE_PRECLAIM_LIVE_DRIFT")
+                if claim is not None:
+                    # The signer removes scratch material before publishing its envelope.
+                    require(os.path.lexists(signature), "ISSUE_SIGNING_OUTCOME_UNCERTAIN")
+                    J.sync_verified(B, signature, B.private(signature), "ISSUE_PREPARED_SIGNATURE_CHANGED")
                 return Recovery("ready")
             require(result["status"] == ISSUED and result["sequence"] == number and result["payloadSha256"] == expected
                     and result["decision"] == "OPERATE" and result["authorizationRoot"] == str(self.chain)
@@ -582,15 +642,24 @@ class Host:
                 was, now = old["candidates"][role]["epoch"], row["epoch"]
                 require(now["epoch"] == ((was["epoch"] if was else 0) + int(step == "start")),
                         "OPERATE_RESULT_EPOCH")
-            for _, stdout in responses(folder):
-                if stdout.get("status") == OPERATED[step]:
-                    require(stdout == result, "OPERATE_STDOUT_DRIFT")
+            success = False
+            for path, stdout in responses(folder):
+                require(stdout.get("status") != "HELD", stdout.get("reason", "OPERATE_CONTROLLER_HELD"))
+                require(stdout == result, "OPERATE_STDOUT_DRIFT")
+                outcome = optional(exit_record(path))
+                if outcome is not None:
+                    require(outcome == {"code": 0, "stdoutSha256": B.sha(B.private(path))}
+                            and type(outcome["code"]) is int,
+                            "OPERATE_CONTROLLER_EXIT_UNPROVEN")
+                    success = True
+            require(success, "OPERATE_CONTROLLER_EXIT_UNPROVEN")
             self.technical(state, live, None, result)
         require(claim and result["schema"] == body["schema"]
                 and result["planSha256"] == controller["proposal"]["planSha256"], "CONTROLLER_RESULT_PLAN")
         verdict = {"status": result["status"], "native": reference(native), "head": live["head"],
                    "sequence": live["sequence"], "live": live}
         if step == "issue":
+            J.sync_verified(B, native, B.canonical(result), "ISSUE_RESULT_BINDING")
             verdict["transition"] = controller["transition"]
         return Recovery("done", verdict)
 
@@ -604,6 +673,9 @@ class Host:
                 J.sync_verified(B, self.pointer, pointer, "BOOT_POINTER_CHANGED")
                 if step != "cas":
                     J.require_open(self.pointer, B)
+                    native = result["native"]
+                    J.sync_verified(B, Path(native["path"]), B.private(native["path"], native["sha256"]),
+                                    "D050_COMPLETION_CHANGED")
                 B.sync(self.pointer.parent)
         if step not in OPERATED:
             return result
@@ -683,7 +755,7 @@ class Host:
             path = claim / ("restore-receipt.json" if step == "restore" else "finalize-receipt.json")
             result = optional(path)
             if result is not None and fence is None:
-                require(result["planSha256"] == digest and result["status"] == status
+                require(result["schema"] == body["schema"] and result["planSha256"] == digest and result["status"] == status
                         and live["stopped"] and live["pointer"] == before["pointer"]
                         and live["head"] == before["head"], "D050_COMPLETION_CHANGED")
                 if step == "finalize":
@@ -727,12 +799,24 @@ class Host:
         self.gate(state, step, live)
         return Recovery("ready")
 
-    def verify_saved(self, state, plan, result, live):
+    def verify_saved(self, state, plan, folder, result, live):
         step = plan["step"]
-        if step in OPERATED or step in ("issue", "upgrade", "smoke"):
+        if step == "issue" or step in OPERATED:
+            recovered = self.recover_effect(state, plan, folder, live)
+            fields = ("status", "native", "head", "sequence") + (("transition",) if step == "issue" else ())
+            require(recovered.kind == "done" and all(recovered.receipt[key] == result[key] for key in fields),
+                    "SAVED_CONTROLLER_RESULT_UNPROVEN")
+            saved = result["live"]
+            if step == "issue" and saved["bootId"] != live["bootId"]:
+                bindings = ("head", "sequence", "pointer", "wrapper", "owner", "generation",
+                            "signedGeneration", "selectionPlan", "fence")
+                require(saved["stopped"] and live["stopped"] and live["leaseAuthorized"] is False
+                        and not live["startAuthorized"] and O.cids(saved) == O.cids(live)
+                        and all(saved[key] == live[key] for key in bindings), "SAVED_ISSUE_BINDING_CHANGED")
+            else:
+                require(saved == live, "SAVED_RESULT_LIVE_BINDING_CHANGED")
+        elif step in ("upgrade", "smoke"):
             require(result["live"] == live, "SAVED_RESULT_LIVE_BINDING_CHANGED")
-            if step in OPERATED:
-                self.technical(state, live, None, read(result["native"]))
         elif step in MIGRATED:
             require(result.get("head", plan["before"]["head"]) == live["head"]
                     and result.get("pointer", plan["before"]["pointer"]) == live["pointer"]
@@ -743,6 +827,8 @@ class Host:
                     else live["fence"] is not None and T.matches_fence(live["fence"], body), "D050_RECEIPT_FENCE")
         else:
             require(plan["before"] == live, "SAVED_RESULT_LIVE_BINDING_CHANGED")
+        if step == "return":
+            require(result == self.return_context(state, live), "RETURN_CONTEXT_CHANGED")
         for field in ("native", "delivery", "site", "review", "application", "renewal", "sample"):
             if field in result:
                 binding = result[field]
@@ -754,15 +840,17 @@ class Host:
         if step == "preflight":
             for ref in [*controller["known"].values(), controller["sample"]]:
                 B.private(ref["path"], ref["sha256"])
+            self.approved_baseline(live, self.technical(state, live, None))
             self.application(controller["known"])
             return {"status": "PREFLIGHT_PASS", "live": live, **controller}
         if step == "delivery":
-            pinned_tool(self.commands, self.checkout, self.pin)
             parent = self.root / "delivery"
-            J.make_directory(B, parent)
-            deliver = self.checkout / "ops/vps/r3-g3-delivery.py"
-            raw = self.commands.run([self.python, "-I", "-B", deliver,
-                                     *options(repo=self.checkout, commit=self.pin, destination=parent)])
+            with pinned_tool(self.commands, self.checkout, self.pin) as (_, fd):
+                J.make_directory(B, parent)
+                raw = self.commands.run([self.python, "-I", "-B", "-c", RUN_DELIVERY,
+                                         fd, self.checkout / DELIVERY_LAUNCHER,
+                                         *options(repo=self.checkout, commit=self.pin, destination=parent)],
+                                        pass_fds=(fd,))
             receipt = B.document(raw)
             verify_delivery(receipt, self.pin, parent)
             path = folder / "delivery.json"
@@ -783,6 +871,7 @@ class Host:
             atomic(path, controller)
             return {"status": "NFT_APPROVAL_6_RECORDED", "review": reference(path)}
         if step == "return":
+            require(controller == self.return_context(state, live), "RETURN_CONTEXT_CHANGED")
             return controller
         if step == "smoke":
             return self.smoke(state, folder, live)
@@ -804,6 +893,8 @@ class Host:
             mode, digest = "apply", controller["proposal"]["planSha256"]
         reply = B.document(self.cli(state, kind, [*args, "--" + mode, "--plan-sha256", digest],
                                     capture=capture, allow_held=True))
+        if step in OPERATED:
+            require(reply["status"] != "HELD", reply.get("reason", "OPERATE_CONTROLLER_HELD"))
         after = self.live(state, plan)
         recovery = self.recover(state, plan, folder, after)
         if recovery.kind == "done":

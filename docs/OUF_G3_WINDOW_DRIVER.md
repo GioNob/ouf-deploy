@@ -10,10 +10,15 @@ La ricevuta privata `/root/ouf-g3-window.json` è root:root `0600`. La
 predisposizione fornisce `opensAt` e `closesAt` in secondi Unix,
 `tickSeconds`, `renewalMarginSeconds`, `applyBudgetSeconds`, `checkout`,
 `commit`, `claimRoots` e i riferimenti `{path,sha256}` per `python`,
-`autostartConfig` e `smoke`. Il profilo smoke privato lega origine HTTPS,
+`autostartConfig`, `smoke` e `baseline`. Il profilo smoke privato lega origine HTTPS,
 issuer, soggetto, tenant e percorso della credenziale HUMAN. `paths` e
 `stateParent` consentono di predisporre i percorsi locali. Tutti questi dati
 si preparano fuori dal repository.
+
+La ricevuta `baseline` fissa la sequenza autorizzata e le epoche dei due ruoli.
+Per il fascicolo v5 contiene `{"sequence":37,"epochs":{"adapter":40,"southbound":40}}`.
+Il driver confronta questi valori con la testa autenticata e i reader nel
+preflight e li vincola al piano di stop.
 
 ```text
 g3 status
@@ -32,7 +37,7 @@ prima di registrare l'approvazione n. 6.
 | Ramo | Sequenza |
 | --- | --- |
 | Avanti | `preflight → delivery → site → site-approval → nft-review → stop → stage → issue → cas → upgrade → finalize → start → smoke` |
-| R1 | Con N autenticata, `return` seleziona `restore → start → smoke`. `restore` si salta se il fence dello staging è assente. |
+| R1 | Con N autenticata, `return` seleziona `restore → start → smoke`. L'assenza di effetti D-050 consente di iniziare da `start`. Se lo staging è registrato e il fence è assente, serve la ricevuta `restore` legata al piano D-050. |
 | R2 | Da N+1 autenticata, anche con puntatore g2, `return` apre il tentativo inverso. `stop` si esegue se g3 è in esercizio. Seguono `stage → issue → cas → upgrade → finalize → start → smoke`. |
 | R3 | Il CAS inverso può registrare `REVERSE_SEAL_CHANGED`. `return` apre un nuovo tentativo dalla testa già emessa. Si riparte da `stage` ed `issue` emette N+3. |
 
@@ -42,7 +47,10 @@ claim originale quando il controller lo consente. `pending: replan` richiede
 un nuovo piano. `HELD` mostra in `missing` la prova necessaria. Dopo un reboot
 del ritorno con il solo predecessore, `return` può aprire il contesto del boot
 corrente. Se il successore è già pubblicato, riprendere `issue` con il digest
-originale prima di proseguire.
+originale e registrare l'emissione prima del ritorno D-080. Un claim di firma
+con esito incerto e firma preparata assente richiede riconciliazione. Per
+start e stop il driver verifica anche l'esito positivo del processo e il
+digest del suo stdout.
 
 La custodia si trova nella directory root:root `0700` `g3-<digest finestra>`,
 accanto alla ricevuta o sotto `stateParent`. Conservare la custodia e la

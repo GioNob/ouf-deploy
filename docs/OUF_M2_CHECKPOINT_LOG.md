@@ -875,3 +875,12 @@ pin del banco per preparare consegna, composer, approvazione nft, stop R3 e
 staging D-050, con reset prima dell'emissione. Resta da eseguire il caso nel
 guest e integrare l'emissione, lo smoke, R2 e i due tagli richiesti.
 [Banco VM](OUF_G3_VM_QUALIFICATION.md#driver-dalla-consegna-sigillata-fino-allo-staging-d-050)
+
+## 2 dicembre 2026 · sprint-03/63s-c · review Astra sul driver g3
+
+Il driver lega la baseline alla ricevuta approvata, verifica le ricevute
+start/stop con l'esito del controller e ammette la ripianificazione quando
+il diniego precede il claim. La ripresa D-080 registra `issue` dopo un cambio
+di boot con claim, firma e testa verificati. Il banco aggiunge i controlli
+su restore, rollover, custodia del launcher e firma incerta. La prova in
+guest è pendente. [Test offline](../tests/test_g3_window_driver.py)

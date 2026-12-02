@@ -72,7 +72,7 @@ class Fixture:
         step, before = plan["step"], plan["before"]
         claim, result = folder / "claim.json", folder / "native.json"
         if result.exists():
-            return self.verify_saved(state, plan, load(result), live)
+            return self.verify_saved(state, plan, folder, load(result), live)
         if step == "start":
             D.require(not live["inhibited"], "LEASE_KERNEL_TRANSITION_IN_PROGRESS")
         if not claim.exists():
@@ -84,7 +84,7 @@ class Fixture:
             return D.Recovery("ready")
         return D.Recovery("held", reason="FIXTURE_DURABLE_RESULT_REQUIRED")
 
-    def verify_saved(self, state, plan, result, live):
+    def verify_saved(self, state, plan, folder, result, live):
         D.require(result["live"] == live, "FIXTURE_RECEIPT_DRIFT")
         return D.Recovery("done", result)
 
