@@ -870,3 +870,9 @@ Il job VM `143360350923` si ferma all'asserzione sulla deriva del comando Docker
 ## 2 dicembre 2026 · D-091 T2 · retention MCP B-1
 
 Il ramo MCP T2 conferma il sottocomando `migrate-analysis-retention-032`. Deploy usa la fase `mcp-retention-admin-032` e la ricevuta `retention-admin-032.json`. La prova offline con uscita non zero e `UNVERIFIED` conserva il worker nel journal e blocca il batch. Passano 78 test offline tra retention, client di approvazione, configurazione, T2 e guasti di lettura. La matrice dei guasti dell’esecutore copre 437 letture iniettate. [Procedura T2](OUF_MODULE_RELEASE.md#t2-d-091)
+
+## 2 dicembre 2026 · D-091 T2 · correzioni review B-1-b
+
+Ripristinato il caso `HELD` accanto a `UNVERIFIED`. La prova di parità inietta il guasto di lettura del catalogo nella fase amministrativa e nel batch, confronta i diagnostici con l’esecutore di riferimento e verifica la ripresa. Il controllo dei worker per `apply`, `migrate` e `rollback` usa le fasi correnti 032 e batch. Le evidenze locali di preparazione T2 non attestano worker 019 registrati in esercizio. [Test di parità](../tests/test_module_release_no_delta.py) · [Test retention](../tests/test_module_release_retention_032.py)
+
+Passano offline 117 test di retention, parità, configurazione, T2 e approvazione. Una prova richiede `flock` su Linux ed è saltata su Windows. La verifica del catalogo copre quattro letture iniettate fra i due esecutori.

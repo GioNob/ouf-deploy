@@ -169,8 +169,7 @@ class ModuleRelease:
             if tip.is_file():
                 source = read(tip)["planSha256"]
                 need(hex64(source), "MODULE_RECEIPT_DRIFT")
-                # Guard journaled workers from releases that used the earlier phase name.
-                for worker_phase in (*retention.COMMAND, "mcp-retention-admin-019"):
+                for worker_phase in retention.COMMAND:
                     start = Path(self.profile["journal"]) / source / (worker_phase + ".start.json")
                     if start.is_file():
                         cid = read(start)["cid"]

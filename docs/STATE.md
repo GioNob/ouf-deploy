@@ -84,6 +84,8 @@ La worktree `ouf-deploy` integra il rollback MCP #135 e le aggiunte T2. Il profi
 
 Per B-1 la fase `mcp-retention-admin-032` invoca `migrate-analysis-retention-032`, verificato nel ramo locale MCP T2. Il batch richiede la ricevuta amministrativa `VERIFIED`. Un esito `UNVERIFIED` richiede la verifica dei privilegi con il DBA prima di proseguire.
 
+La correzione B-1-b ripristina i casi `HELD` e di parità dei guasti di lettura. `apply`, `migrate` e `rollback` controllano i journal delle fasi di retention correnti. Le evidenze locali collocano il 019 nel ramo T2 precedente e la fase amministrativa resta da eseguire per il rilascio T2. [Registro funzionale](../releases/storage-functional-status-20261107.json)
+
 ## Sprint 03/55j · retention amministrativa MCP
 
 La fase amministrativa usa OID e ruolo applicativo osservati nel catalogo. Il profilo deve fissare `functionSha256` con `digest(sorted(definizioni))`, usando le due definizioni integrali di `pg_get_functiondef` con `search_path=pg_catalog`. Il confronto copre gli overload a quattro e cinque argomenti. I PET offline verificano il blocco prima dell’avvio su catalogo parziale o TTL mancante e la ripresa del worker già creato. La prova nativa (`test_retention_permissions_and_batch_session`) è affidata alla CI `privileged-executor-native`. La review 55j ha ripetuto catalogo, DSN e comandi su PostgreSQL 17 con il binario del task 55i. [PET 55j](../tests/test_module_release_retention_032.py)

@@ -18,10 +18,12 @@ BATCH_CONFIG = dict(OUF_ANALYSIS_WORKLOAD="fixture", OUF_ANALYSIS_STATUS_SECONDS
 
 
 class RetentionFixture(unittest.TestCase):
-    def setUp(self):
-        f = self.release = fixture.Release()
-        self.addCleanup(f.doCleanups)
-        f.setUp()
+    def setUp(self, *, release=None, retention_module=retention):
+        if release is None:
+            release = fixture.Release()
+            self.addCleanup(release.doCleanups)
+            release.setUp()
+        f = self.release = release
         self.overloads = [dict(arity=n, definition=f"function {n}", schemaItem=f"fixture routine {n}",
                                permitted=True, acl="fixture ACL") for n in (4, 5)]
         self.rows = []
@@ -37,7 +39,8 @@ class RetentionFixture(unittest.TestCase):
         m["database"]["version"] = 29
         f.db["history"].extend([i, "1"*64, "UTC"] for i in range(15, 30))
         added = [f"ordinary {version:03d}" for version in range(30, 35)]
-        m.update(retentionAdmin032=spec, mode="dedicated", command=[f.p["gate"]["command"][0], "migrate"],
+        m["retentionAdmin" + retention_module.ADMIN.rsplit("-", 1)[-1]] = spec
+        m.update(mode="dedicated", command=[f.p["gate"]["command"][0], "migrate"],
                  migrations=[dict(version=version, checksum=f"{version:064x}") for version in range(30, 35)],
                  targetSchemaSha256=digest(sorted(map(digest, f.db["schema"] + added))))
         pg = m["database"]["postgresCid"]
@@ -49,9 +52,9 @@ class RetentionFixture(unittest.TestCase):
         f.rt.docs[pg] = dict(Id=pg, Name="/pg_fixture", State=dict(Running=True),
                              NetworkSettings=copy.deepcopy(old["NetworkSettings"]))
         # Each privileged SQL read returns only the catalog of the fixture database.
-        self.catalog_read = self.enterContext(patch.object(retention.postgres, "database_snapshot",
+        self.enterContext(patch.object(retention_module.postgres, "database_snapshot",
             side_effect=lambda *a, **kw: dict(application="app_fixture", oid="42", functions=copy.deepcopy(self.rows))))
-        self.logs = self.enterContext(patch.object(retention.subprocess, "run", return_value=Mock(returncode=0,
+        self.logs = self.enterContext(patch.object(retention_module.subprocess, "run", return_value=Mock(returncode=0,
             stdout=json.dumps(dict(status="VERIFIED", sqlSha256=spec["sqlSha256"],
                                    ownerAclSha256=spec["ownerAclSha256"])).encode() + b"\n")))
         def ordinary(cid, command):
@@ -62,7 +65,7 @@ class RetentionFixture(unittest.TestCase):
         create, start = f.rt.create, f.rt.start
 
         def create_worker(name, request):
-            if request["Cmd"][0] not in retention.COMMAND.values():
+            if request["Cmd"][0] not in retention_module.COMMAND.values():
                 return create(name, request)
             self.assertEqual([row[0] for row in f.db["history"][-5:]], [30, 31, 32, 33, 34])
             self.assertEqual(request["Image"], f.p["ci"]["imageId"])
@@ -80,7 +83,7 @@ class RetentionFixture(unittest.TestCase):
             doc = f.rt.docs[cid]
             self.assertEqual(doc["State"]["Status"], "created")
             cmd, = doc["Args"]
-            admin = cmd == retention.COMMAND[retention.ADMIN]
+            admin = cmd == retention_module.COMMAND[retention_module.ADMIN]
             exit_code = self.admin_exit if admin else 0
             if admin and exit_code == 0:
                 self.rows[:] = copy.deepcopy(self.overloads)
@@ -232,7 +235,8 @@ class Retention(RetentionFixture):
         good = self.logs.return_value.stdout
         without_status = json.loads(good)
         del without_status["status"]
-        for run, bad in enumerate((good + good, json.dumps(without_status).encode(), good.replace(b'VERIFIED', b'UNVERIFIED'),
+        for run, bad in enumerate((good + good, json.dumps(without_status).encode(),
+                                   good.replace(b'VERIFIED', b'HELD'), good.replace(b'VERIFIED', b'UNVERIFIED'),
                                    good.replace(b'a'*64, b'f'*64)), 10):
             self.logs.return_value.stdout = bad
             with self.assertRaises(mandate.Held):
@@ -307,11 +311,3 @@ class Retention(RetentionFixture):
                 for changed in ({"Status": "running"}, {"StartedAt": "2026-11-24T00:00:00Z"}):
                     with patch.dict(state, changed), self.assertRaisesRegex(mandate.Held, "RETENTION_WORKER_IN_FLIGHT"):
                         handler.execute_phase("review")
-
-        start = self.root / (retention.ADMIN + ".start.json")
-        start.rename(start.with_name("mcp-retention-admin-019.start.json"))
-        with patch.dict(state, Status="running"):
-            for phase in ("apply", "migrate", "rollback"):
-                handler = ModuleRelease(f.cfg, f.root, dict(f.req, phase=phase, digest="0"*64))
-                with self.subTest(legacy_phase=phase), self.assertRaisesRegex(mandate.Held, "RETENTION_WORKER_IN_FLIGHT"):
-                    handler.execute_phase("review")

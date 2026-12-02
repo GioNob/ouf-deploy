@@ -717,37 +717,52 @@ class NoDeltaParity(unittest.TestCase):
 
     def test_DEP_58QM_09_retention_catalog_read_fault(self):
         from test_module_release_retention_032 import RetentionFixture
-        retention = module_operation.retention
-        fixture_case = RetentionFixture()
-        self.addCleanup(fixture_case.doCleanups)
-        fixture_case.setUp()
-        case = fixture_case.release
-        self.assertNotIn("configDelta", case.p)
-        case.p.pop("fingerprintKeyFile")
-        witness = fixture_case.root / "retention-catalog.json"
-        original = Path.read_bytes
-        hits = []
+        errors = []
+        for executor in (self.reference_executor, module_operation):
+            with ExitStack() as stack:
+                case = mcp.Release()
+                stack.callback(case.doCleanups)
+                case.setUp()
+                self.assertNotIn("configDelta", case.p)
+                case.p.pop("fingerprintKeyFile")
+                if executor is self.reference_executor:
+                    stack.enter_context(patch.dict(case.dispatch.__globals__, ModuleRelease=executor.ModuleRelease,
+                                                   authorize=self.reference_mandate.authorize))
+                    stack.enter_context(patch.object(executor.operation, "Docker", return_value=case.rt))
+                    stack.enter_context(patch.object(self.reference_store, "trusted", lambda path, **kw: Path(path)))
+                    stack.enter_context(patch.object(self.reference_store, "sync_dir"))
+                retention = executor.retention
+                fixture_case = RetentionFixture()
+                stack.callback(fixture_case.doCleanups)
+                fixture_case.setUp(release=case, retention_module=retention)
+                witness = fixture_case.root / "retention-catalog.json"
+                original = Path.read_bytes
+                hits = []
 
-        def fail_catalog(path):
-            if path == witness:
-                hits.append(path)
-                raise OSError("injected")
-            return original(path)
+                def fail_catalog(path):
+                    if path == witness:
+                        hits.append(path)
+                        raise OSError("injected")
+                    return original(path)
 
-        for phase, run in ((retention.ADMIN, "2"), (retention.BATCH, "3")):
-            if phase == retention.BATCH:
-                fixture_case.call(retention.ADMIN, run=run)
-            with patch.object(Path, "read_bytes", fail_catalog), self.assertRaisesRegex(
-                    module_operation.Held, r"RELEASE_IO_OR_INPUT_ERROR/OSError@.* claim=release-signal.json"):
-                fixture_case.call(phase, run=run)
-            self.assertEqual(hits, [witness])
-            hits.clear()
-            self.assertEqual(len(fixture_case.work), 1)
-            self.assertFalse((fixture_case.root / "retention-batch.json").exists())
-        fixture_case.call(retention.ADMIN, run="4")
-        fixture_case.call(retention.BATCH, run="4")
-        self.assertEqual(len(fixture_case.work), 2)
-        print("I/O matrix: 2 injected reads (retention-catalog.json, admin and batch)", flush=True)
+                outcomes = []
+                for phase, run in ((retention.ADMIN, "2"), (retention.BATCH, "3")):
+                    if phase == retention.BATCH:
+                        fixture_case.call(retention.ADMIN, run=run)
+                    with patch.object(Path, "read_bytes", fail_catalog), self.assertRaisesRegex(
+                            executor.Held, r"RELEASE_IO_OR_INPUT_ERROR/OSError@") as held:
+                        fixture_case.call(phase, run=run)
+                    self.assertEqual(hits, [witness])
+                    hits.clear()
+                    self.assertEqual(len(fixture_case.work), 1)
+                    self.assertFalse((fixture_case.root / "retention-batch.json").exists())
+                    outcomes.append(str(held.exception))
+                fixture_case.call(retention.ADMIN, run="4")
+                fixture_case.call(retention.BATCH, run="4")
+                self.assertEqual(len(fixture_case.work), 2)
+                errors.append(outcomes)
+        self.assertEqual(errors[1], [f"{error} claim=release-signal.json" for error in errors[0]])
+        print("I/O matrix: 4 injected reads (retention-catalog.json, admin and batch, both executors)", flush=True)
 
     def read_fault_matrix(self, modes):
         reference = self.integrated

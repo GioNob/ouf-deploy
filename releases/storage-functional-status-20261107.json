@@ -136,7 +136,14 @@
       "phase": "mcp-retention-admin-032",
       "command": "migrate-analysis-retention-032",
       "receipt": "retention-admin-032.json",
-      "batchRequires": "VERIFIED"
+      "batchRequires": "VERIFIED",
+      "reviewB1b": {
+        "rejectedAdminOutputStatuses": ["HELD", "UNVERIFIED"],
+        "faultParityReference": "6ae7001aee5a845b774f3a6b9d82174aa202ba45",
+        "workerJournalPhases": ["mcp-retention-admin-032", "analysis-retention-once"],
+        "offlineTestsPassed": 117,
+        "linuxFlockTestsSkippedOnWindows": 1
+      }
     },
     "semanticMigrationVersion": 27,
     "onboardingFirstReservedT2Version": 56,
