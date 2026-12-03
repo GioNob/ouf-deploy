@@ -1,5 +1,23 @@
 # Stato corrente OUF
 
+## Sprint 03/task-89 · stop parziale Semantic T2
+
+Per il run 47090705786 l'owner ha riportato `RENEWAL_TIMEOUT` allo stop compensativo. Sulla testa 38 l'adapter è rimasto vivo all'epoca 41, con southbound fallito e lease `QUIESCED/false`. Il candidato locale aggiunge il dispatch manuale `direction=compensate` con review protetta e ricevuta richiesta dal ritorno. Il cutover resta `HELD` in attesa di installazione, letture correnti e riconciliazione in esercizio. [Procedura di ritorno](PROCEDURE_RILASCIO.md#semantic-t2--riconciliare-lo-stop-parziale-prima-del-ritorno)
+
+Il task-89-b ripristina la parità T2 dei quattro moduli Python interessati. Passano il controllo degli hunk, la verifica della riga pubblica `mandate.py:81` e gli otto casi di compensazione. [Test di parità](../tests/test_module_release_no_delta.py) · [Test di compensazione](../tests/test_privileged_executor_compensation.py)
+
+Il task-89-c richiede il supervisore `active/running` con journal `WAITING` per riconciliare la coppia ferma. Plan e apply del ritorno rileggono e confrontano le epoche dei due CID con la ricevuta. Una collisione di digest prima dello stop consente un nuovo piano approvato quando il journal prova zero richieste Docker. La riconciliazione in esercizio resta pendente. [Regressioni di compensazione](../tests/test_privileged_executor_compensation.py)
+
+Il task-89-d ripristina i nomi `Cutover.execute_phase` e `Cutover.execute_phase.<locals>.accept` registrati nel journal. La preparazione del piano passa a un helper in coda, preservando le posizioni T2. La matrice offline passa con 17 test superati e il caso con Engine isolato saltato. [Matrice revisionata](../tests/interruption_matrix.json)
+
+Nel run 47128840894 il plan di compensazione si è fermato con `PARTIAL_STOP_COHORT_DRIFT` sulle tabelle `inet` e `bridge` southbound presenti a CID fermo. Il task-89-e richiede una nuova lettura R3 che le leghi alla preparazione dell’epoca 41 sotto la testa 38, alla struttura registrata e al lease senza membri. L’apply ferma l’adapter e, se la coppia southbound è ancora presente, usa il rollback del proprietario preexec prima della nuova verifica di chiusura. Per la prova in esercizio occorre ripubblicare `stop-38` con il candidato fissato alla revisione reviewata. [Operatore R3](../tools/semantic_provider_r3/operate.py) · [Pin attuale](../ops/vps/r3-runbook-pins-v37-v38.json)
+
+Il task-89-f richiede il file `broker-denial-prepare.json` con `COMMON_LOCK_TIMEOUT` per il CID southbound dell’epoca 41. Il plan con residui richiede anche entrambe le tabelle dell’adapter vivo. È disponibile una bozza offline del book con il pin sorgente disabilitato. La consegna richiede il commit sorgente approvato, la rigenerazione del book e l’aggiornamento del solo ruolo `stop-38` nel profilo A2. [Controllo R3](../tools/semantic_provider_r3/operate.py) · [Installatore A2](../scripts/install-ouf-a2.py)
+
+Il plan di `stop-38` su `c80ae973` si è fermato con `R3_INPUT_OR_IO_UNPROVEN` nel ramo che legge `nft -j list tables`. La distinta di 138 blob ometteva `lease_kernel_g3.py`, importato dentro `operate.command`.
+
+Il candidato locale fissa i quattro wrapper a `f45eb19d`. Il generatore segue gli import con AST dai punti d'ingresso e dagli input letti per percorso. La distinta comune contiene 151 blob e quella autostart ne contiene 153, con verifica separata dell'unità systemd. La consegna isolata raggiunge il lettore nft con una risposta simulata. Per `stop-38` restano la pubblicazione del book, l'aggiornamento del profilo A2 e la nuova prova in esercizio. [Generatore](../scripts/gen_r3_runbook_delivery.py) · [Registro funzionale](../releases/storage-functional-status-20261107.json)
+
 ## Sprint 03 · parità T2 dopo il merge del driver g3
 
 `DEP-58LO-03` usa il merge `4686a068` come riferimento per i cinque file

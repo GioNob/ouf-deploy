@@ -1095,3 +1095,40 @@ la proprietà del file. Il diniego è compatibile con un mount `noexec` su
 mantiene la prova dell'`exec` dal descrittore e il controllo del cambio
 d'identità. Su Windows passano 28 test tra observer e composer con 5 prove
 native saltate. Riesecuzione Linux pendente.
+## 3 dicembre 2026 · task-89 · stop R3 parziale
+
+Il candidato locale vincola il dispatch di compensazione al `failure-stop.claim` del run 47090705786, alla testa 38 e ai due CID dell'epoca 41. L'apply approvato ferma il solo adapter se ancora vivo. La ricevuta richiede la coppia ferma e la quiescenza verificata. La riconciliazione in esercizio resta pendente. [Procedura di ritorno](PROCEDURE_RILASCIO.md#semantic-t2--riconciliare-lo-stop-parziale-prima-del-ritorno)
+
+## 3 dicembre 2026 · task-89-b · parità T2 della compensazione
+
+Gli helper in coda ai quattro moduli Python mantengono le sostituzioni a righe pari nei punti di aggancio. Passano `DEP_58LO_03` sugli hunk, `DEP_58QB_06` sulla riga pubblica di errore e gli otto casi di compensazione. [Test di parità](../tests/test_module_release_no_delta.py) · [Test di compensazione](../tests/test_privileged_executor_compensation.py)
+
+## 3 dicembre 2026 · task-89-c · correzioni della review Astra
+
+Le 15 prove offline di compensazione includono il supervisore inattivo con journal `WAITING`, il cambio di epoca di ciascun CID fra riconciliazione, plan e apply del ritorno e il nuovo piano dopo una collisione con zero richieste Docker. Il candidato conserva il claim superato e blocca nuovi stop per i claim con esito incerto. [Test di compensazione](../tests/test_privileged_executor_compensation.py)
+
+## 3 dicembre 2026 · task-89-d · nomi nel journal di interruzione
+
+Il candidato locale ripristina `execute_phase` e la closure `accept` nel metodo originale. La matrice revisionata passa per 17 test, inclusi i sette casi A2 segnalati dal job native. Il caso con Engine isolato richiede l'attivazione esplicita della fixture. [Test della matrice](../tests/test_interruption_matrix.py)
+
+Su Windows passano anche 41 test di parità T2 e 130 test dell'esecutore, inclusa la compensazione. Le due suite saltano rispettivamente un test e sette test. [Test di parità](../tests/test_module_release_no_delta.py) · [Test di compensazione](../tests/test_privileged_executor_compensation.py)
+
+## 3 dicembre 2026 · task-89-e · tabelle residue del southbound
+
+Nel run 47128840894 il plan ha rilevato entrambe le tabelle southbound con CID `exited`, epoca 41 `FAILED` e lease `QUIESCED/false`. Il candidato lega il residuo alla preparazione autenticata sotto la testa 38 e alla coppia di tabelle registrata, senza membri. `operate` attende la chiusura dell’adapter, verifica di nuovo il residuo sotto i lock R3 e usa il rollback del proprietario preexec. Il `RECONCILED` richiede entrambe le coppie assenti. Restano il pin di consegna di `stop-38` e la prova in esercizio. [Candidato R3](../tools/semantic_provider_r3/operate.py) · [Prove](../tests/test_semantic_provider_r3_operate.py)
+
+## 3 dicembre 2026 · task-89-f · stato ammesso per lo stop con residui
+
+Il candidato locale qualifica il guasto solo con il diniego `prepare` per `COMMON_LOCK_TIMEOUT` del southbound all’epoca 41 e richiede le tabelle `inet` e `bridge` dell’adapter ancora vivo. Le regressioni esercitano il lettore delle ricevute e le coppie di tabelle mancanti. La rigenerazione offline di prova ha verificato 138 sorgenti e la sintassi Bash. Il book definitivo dipende dal commit sorgente approvato. [Controllo R3](../tools/semantic_provider_r3/operate.py) · [Regressioni](../tests/test_semantic_provider_r3_operate.py)
+
+## 3 dicembre 2026 · distinta dei wrapper R3 su c80ae973
+
+I wrapper `r3-issue-v40.sh` e `r3-upgrade-v40.sh` condividono il pin e i 138 digest verificati del book `stop-38`. Il book copiato conserva il suo SHA-256. Passano `test_r3_runbooks.py` (5 test), `test_vps_workflows_manual_only.py` (8 test) e `bash -n` sui tre wrapper. Il profilo A2 attende il binding di `stop-38`. [Test dei wrapper](../tests/test_r3_runbooks.py)
+
+## 3 dicembre 2026 · distinta dell'autostart R3 su c80ae973
+
+Ricalcolati 11 digest dell'installer a partire dai blob Git di `c80ae973`. La distinta copre 140 file e l'unità systemd ha una verifica separata. Il book `stop-38` conserva lo SHA-256 `699d9cfb…`. [Test dell'autostart](../tests/test_semantic_provider_r3_autostart.py)
+
+## 3 dicembre 2026 · chiusura degli import g3 nei wrapper R3
+
+Il plan `stop-38` su `c80ae973` si è fermato nel ramo nft di `operate.command` per un import g3 assente dalla consegna. Il candidato su `f45eb19d` aggiunge 13 blob alla distinta comune, ricavata dagli import dei sorgenti fissati. La verifica offline trova l'omissione nella distinta precedente e raggiunge `read_output` con nft simulato nella consegna nuova. Passano 74 test delle tre suite R3, con un caso netns riservato a Linux, gli otto test dei workflow manuali e `bash -n` sui quattro wrapper. [Generatore](../scripts/gen_r3_runbook_delivery.py) · [Test dei wrapper](../tests/test_r3_runbooks.py)

@@ -120,7 +120,7 @@ def terminal_binding(runtime, cfg, head, row):
 
 
 def broker_denials(runtime, registry, cid, current):
-    """Untrusted diagnostic files never alter the lifecycle outcome."""
+    """Read broker denial receipts with matching file, CID, epoch and mode."""
     found = []
     if current is None:
         return found
@@ -141,8 +141,8 @@ def broker_denials(runtime, registry, cid, current):
     return found
 
 
-def observe(args, *, output_exists=False, deadline=None, locked_cids=(), for_submission=False):
-    """Read only. Compile the installed, hash-verified v5.2 and use its loaders."""
+def observe(args, *, output_exists=False, deadline=None, locked_cids=(), for_submission=False, stop_cleanup=None):
+    """Use the installed, verified readers. Only a claimed stop can request rollback."""
     S = I.native_switch()
     root = V.absolute(args.install_root)
     V.private_directory(root)
@@ -183,8 +183,8 @@ def observe(args, *, output_exists=False, deadline=None, locked_cids=(), for_sub
                     locks.enter_context(I.guard(SimpleNamespace(lock=lock), V.guard_lock(S, lock)))
                     recovery = True
                     break
-        return observe_cohort(args, deadline, runtime, cfg, raw, wrapper, auth, epochs, sup, boot, recovery,
-                              for_submission=for_submission)
+        return observe_operation(args, deadline, runtime, cfg, raw, wrapper, auth, epochs, sup, boot, recovery,
+                                 for_submission, stop_cleanup, locks, root, cids)
 
 
 def prove_previous_epoch(runtime, cfg, raw, head, cid, role, row, frame):
@@ -207,7 +207,7 @@ def prove_previous_epoch(runtime, cfg, raw, head, cid, role, row, frame):
     return {"epoch": row["epoch"], "abandonedJournalSha256": sha(canonical({**row, "state": "ABANDONED"}))}
 
 
-def observe_cohort(args, deadline, runtime, cfg, raw, wrapper, auth, epochs, sup, boot, recovery, *, for_submission):
+def observe_cohort(args, deadline, runtime, cfg, raw, wrapper, auth, epochs, sup, boot, recovery, *, for_submission, stop_cleanup=None):
     S = I.native_switch()
     heads = [runtime.authorization_head(cfg, raw, cid, auth) for cid in sorted(cfg["candidates"])]
     require(heads[0] == heads[1], "R3_AUTHORIZATION_CHANGED_DURING_OBSERVATION")
@@ -332,9 +332,9 @@ def observe_cohort(args, deadline, runtime, cfg, raw, wrapper, auth, epochs, sup
             require(runtime.authorization_head(cfg, raw, cid, auth) == head,
                     "R3_AUTHORIZATION_CHANGED_DURING_OBSERVATION")
         return head
-    authenticate()
-    snapshot = {"configurationSha256": sha(raw), "authorization": authorization,
-                "candidates": candidates, "supervisor": supervisor, "lease": lease, "tables": present, **kernel_state}
+    snapshot = {"authorization": authorization, "configurationSha256": sha(raw), "candidates": candidates,
+                "tables": present, "supervisor": supervisor, "lease": lease, **kernel_state}
+    observe_stop_residue(args, runtime, cfg, head, epochs, sup, boot, snapshot, authenticate, stop_cleanup)
     if for_submission:
         require('leaseKernel' in snapshot, 'R3_LEASE_KERNEL_GENERATION_DRIFT')
         def authenticate_submission(api):
@@ -457,7 +457,7 @@ def proposal(args, observation):
     return I.digest_plan(state)
 
 
-def reached(args, before, after):
+def reached(args, before, after, *, before_cleanup=False):
     if any(before[k] != after[k] for k in ("configurationSha256", "authorization")):
         return False
     if before.get('leaseKernel', {}).get('generation') == 3 and before['leaseKernel'] != after.get('leaseKernel'):
@@ -470,7 +470,7 @@ def reached(args, before, after):
                     and v["docker"]["Pid"] == 0 and v["epoch"] is not None
                     and v["epoch"]["state"] in TERMINAL for v in rows.values())
                 and service_active(after) and after["supervisor"]["state"] == "WAITING" and quiesced(after)
-                and all(not t[f] for t in after["tables"].values() for f in ("inet", "bridge")))
+                and stop_tables_reached(after["tables"], before_cleanup))
     if args.action == "restart-policy":
         return False
     if not all(running(v) for v in rows.values()):
@@ -528,8 +528,8 @@ def inspect_partial_start(args, before, report, deadline):
                     for row in partial.values()))
 
 
-def poll(args, before, report):
-    deadline = time.monotonic() + args.timeout_seconds
+def poll(args, before, report, *, before_cleanup=False, deadline=None):
+    deadline = time.monotonic() + args.timeout_seconds if deadline is None else deadline
     denied = report.get("deniedRequest")
     bounded = denied or before.get('leaseKernel', {}).get('generation') == 3
     while True:
@@ -539,7 +539,7 @@ def poll(args, before, report):
             latest = observe(args, output_exists=True, deadline=deadline)
             report["lastObservation"] = latest
             report.pop("observationError", None)
-            if reached(args, before, latest) and (not bounded or time.monotonic() <= deadline):
+            if reached(args, before, latest, before_cleanup=before_cleanup) and (not bounded or time.monotonic() <= deadline):
                 return
         except Exception as error:
             report["observationError"] = error_fields(error)
@@ -675,7 +675,7 @@ def apply(args, plan, report):
             if error:
                 errors.append({"role": role, **error})
     report["requestErrors"] = errors
-    poll(args, before, report)
+    finish_lifecycle_readback(args, before, report, errors)
     require("deniedRequest" not in report, "R3_PARTIAL_START_DENIED")
     require(not errors, "R3_DOCKER_REQUEST_FAILED")
     report.update(status=SUCCESS[args.action])
@@ -733,3 +733,228 @@ def main(argv=None):
             report.update(status="HELD", diagnosisSaved=False, **error_fields(error))
     print(canonical(report).decode("ascii"), flush=True)
     return int(report["status"] == "HELD")
+
+
+def observe_operation(args, deadline, runtime, cfg, raw, wrapper, auth, epochs, sup, boot, recovery,
+                      for_submission, stop_cleanup, locks, root, cids):
+    if stop_cleanup is not None:
+        from tools.semantic_lease_kernel_migration import boot_dispatcher
+        require(args.action == "stop" and not for_submission, "R3_FAILED_ROLE_CLEANUP_SCOPE")
+        locks.enter_context(I.operation_locks(root, cids))
+        locks.enter_context(boot_dispatcher.directory_lock(root / "authorization"))
+    return observe_cohort(args, deadline, runtime, cfg, raw, wrapper, auth, epochs, sup, boot, recovery,
+                          for_submission=for_submission, stop_cleanup=stop_cleanup)
+
+
+def exited(row, states):
+    docker, epoch = row["docker"], row["epoch"]
+    return (docker["Status"] == "exited" and docker["Running"] is False and docker["Pid"] == 0
+            and epoch is not None and epoch["state"] in states and epoch["live"] is False)
+
+
+def observe_stop_residue(args, runtime, cfg, head, epochs, sup, boot, snapshot, authenticate, approved):
+    authenticate()
+    if getattr(args, "action", None) != "stop" or head["sequence"] != 38:
+        require(approved is None, "R3_FAILED_ROLE_CLEANUP_SCOPE")
+        return
+    rows, tables = snapshot["candidates"], snapshot["tables"]
+    adapter, failed = rows["adapter"], rows["southbound"]
+    present = tuple(tables["southbound"][family] for family in ("inet", "bridge"))
+    incident = (exited(failed, {"FAILED"}) and adapter["epoch"] is not None
+                and adapter["epoch"]["epoch"] == failed["epoch"]["epoch"] == 41
+                and adapter["epoch"]["bootId"] == failed["epoch"]["bootId"] == boot)
+    if approved is None:
+        if not (incident and any(present) and running(adapter)):
+            return
+        require(all(tables["adapter"][family] is True for family in ("inet", "bridge")),
+                "R3_FAILED_ROLE_CLEANUP_SCOPE")
+    else:
+        old = approved["candidates"]["adapter"]
+        require(all(snapshot[k] == approved[k] for k in ("authorization", "configurationSha256"))
+                and failed == approved["candidates"]["southbound"]
+                and exited(adapter, TERMINAL) and adapter["cid"] == old["cid"]
+                and all(adapter["epoch"][k] == old["epoch"][k] for k in ("epoch", "bootId"))
+                and adapter["docker"]["StartedAt"] == old["docker"]["StartedAt"]
+                and not any(tables["adapter"][family] for family in ("inet", "bridge")),
+                "R3_FAILED_ROLE_STOP_READBACK_DRIFT")
+        if not any(present):
+            return  # The runtime has already removed both families.
+    cid = failed["cid"]
+    require(incident and failed["epoch"]["failure"] == "TWO_PHASE_BROKER_DENIED"
+            and any(denial.get("containerId") == cid and denial.get("epoch") == 41
+                    and denial.get("mode") == "prepare" and denial.get("reason") == "COMMON_LOCK_TIMEOUT"
+                    for denial in failed["denials"])
+            and present == (True, True) and service_active(snapshot) and quiesced(snapshot)
+            and snapshot["supervisor"]["state"] == "WAITING"
+            and snapshot["supervisor"]["reason"] == "EPOCH_NOT_LIVE",
+            "R3_FAILED_ROLE_CLEANUP_SCOPE")
+    epoch = epochs.current(cfg["registryRoot"], cid)
+    require(epoch is not None and all(epoch[k] == failed["epoch"][k] for k in ("epoch", "bootId", "state", "failure"))
+            and epoch["authorizationSha256"] == head["sha256"]
+            and epoch["configurationHash"] == snapshot["configurationSha256"], "R3_FAILED_ROLE_EPOCH_DRIFT")
+    approved_proof = None if approved is None else approved["failedRoleTables"]
+    with I.module_scope():
+        proof, rollback = failed_role_gate(runtime, cfg, head, sup, cid, epoch, args, approved_proof)
+        if approved_proof is not None:
+            authenticate()
+            # The preexec owner reacquires the common lock and verifies quiescence,
+            # generation and exact tables before performing the existing rollback.
+            rollback()
+        snapshot["failedRoleTables"] = proof
+
+
+def failed_role_host_names(profile):
+    # Preexec has already verified the one-to-one linkage with the host attachments.
+    return {str(link["hostIfindex"]): attachment["interface"]
+            for link, attachment in zip(profile["namespaceLinks"], profile["policy"]["attachments"], strict=True)}
+
+
+def normalize_failed_role_ifindexes(backend, profile, tables):
+    """Recover nft's name rendering for the failed role's vanished host ports."""
+    from copy import deepcopy
+
+    host_names = failed_role_host_names(profile)
+    normalized = deepcopy(tables)
+    replaced = False
+    for table in normalized.values():
+        for row in table["nftables"]:
+            for expr in row.get("rule", {}).get("expr", ()):
+                match = expr.get("match")
+                if not isinstance(match, dict) or match.get("left") not in (
+                        {"meta": {"key": "iif"}}, {"meta": {"key": "oif"}}):
+                    continue
+                right = match.get("right")
+                if type(right) is str and not re.fullmatch(r"[+-]?[0-9]+", right):
+                    continue
+                require(type(right) in (int, str) and str(right) in host_names, "R3_FAILED_ROLE_TABLES_DRIFT")
+                match["right"] = host_names[str(right)]
+                replaced = True
+    if not replaced:
+        return tables
+    require_failed_role_interfaces_absent(backend, host_names)
+    return normalized
+
+
+def require_failed_role_interfaces_absent(backend, host_names):
+    # A successful host listing proves absence by both name and index,
+    # including a port whose name or index has been reused.
+    drift = "R3_FAILED_ROLE_TABLES_DRIFT"
+    try:
+        live = decode(backend.run("ip", ["-j", "link", "show"]))
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+        raise A.OperationDenied(drift) from None
+    require(type(live) is list and live and all(
+        type(link) is dict and type(link.get("ifindex")) is int and link["ifindex"] > 0
+        and type(link.get("ifname")) is str and link["ifname"] for link in live), drift)
+    require(all(str(link["ifindex"]) not in host_names and link["ifname"] not in host_names.values()
+                for link in live), drift)
+
+
+def verify_failed_role_tables(backend, profile, record, *, require_absence=False):
+    drift = "R3_FAILED_ROLE_TABLES_DRIFT"
+
+    def exact(tables):
+        return (backend.footprint(tables) == profile["expectedFootprint"]
+                and backend.structure_hash(tables) == record["sharedStructureHash"])
+
+    tables = backend.tables()
+    require(tables is not None, drift)
+    normalization_required = not exact(tables)
+    if normalization_required:
+        require(exact(normalize_failed_role_ifindexes(backend, profile, tables)), drift)
+    elif require_absence:
+        require_failed_role_interfaces_absent(backend, failed_role_host_names(profile))
+    require(all(not row.get("set", {}).get("elem", []) and "element" not in row
+                for table in tables.values() for row in table["nftables"]), "R3_FAILED_ROLE_TABLE_MEMBERS")
+    return normalization_required
+
+
+def failed_role_gate(runtime, cfg, head, sup, cid, epoch, args, approved_proof):
+    driver, stable = runtime.driver_validator(cfg, cid)
+    worker_type = sys.modules[driver.__package__ + ".preparer_v2"].Worker
+    folder = Path(cfg["registryRoot"]) / cid / "epochs" / str(epoch["epoch"])
+    worker = worker_type(folder / "preparer.json")
+    worker.stable()
+    admission = worker.record()
+    raw = runtime.read(folder / "driver.json")
+    grant, driver_hash = driver.validate(raw), sha(raw)
+    signed = head["authorization"]["roles"]["southbound"]
+    binding = {"authorizationSha256": head["sha256"], "epoch": epoch["epoch"], "containerId": cid,
+               "configurationHash": signed["admissionConfigurationSha256"]}
+    coordinator = sup["coordinator"]
+    require(signed["containerId"] == cid and worker.cfg == stable
+            and worker.request["configurationBinding"] == cfg["admissionConfigurations"][cid]
+            and all(worker.request["binding"][k] == v for k, v in binding.items())
+            and epoch["driverHash"] in (None, driver_hash) and admission["driverHash"] == driver_hash
+            and admission["state"] in {"PREPARED", "PROTECTED", "FAILED"}
+            and grant["operationBinding"] == binding and grant["evidenceBinding"] == worker.request["evidenceBinding"]
+            and all(grant[k] == stable[k] for k in ("sourceRoot", "sourceHashes"))
+            and grant["profile"]["policy"]["tableName"] == signed["tableName"]
+            and grant["profile"]["bundleHash"] == epoch["bundleHash"]
+            and grant["runtimeBinding"]["root"] == epoch["runtimeRoot"]
+            and all(grant[k] == worker.template[k] for k in ("kernel", "dns", "coordinationBinding", "budgetSeconds"))
+            and grant["preexecJournal"] == str(folder / "preexec.json")
+            and grant["lockFile"] == coordinator["commonLockPath"] == worker.template["lockFile"]
+            and grant["coordinationJournal"] == coordinator["journalPath"] == worker.template["coordinationJournal"]
+            and worker.command("nft") == coordinator["nftBinding"] == {"path": args.nft, "sha256": args.nft_sha256}
+            and grant["commands"]["nft"] == args.nft, "R3_FAILED_ROLE_FRAME_DRIFT")
+    gate, backend = driver.components(grant)
+    with gate.coord.hold_lock():
+        gate.quiesced()
+        record = gate.record()
+        generation = admission["containerGeneration"]
+        require(record["state"] in {"INSTALLING", "PROTECTED", "REMOVING"}
+                and V.hashed(record["sharedStructureHash"])
+                and record["transactionId"] == admission["transactionId"] and generation is not None
+                and record["containerGeneration"] in (None, generation)
+                and backend.generation_alive(generation) is False, "R3_FAILED_ROLE_GENERATION_DRIFT")
+        normalization_required = verify_failed_role_tables(backend, grant["profile"], record)
+        proof = {"role": "southbound", "driverSha256": driver_hash,
+                 "structureSha256": record["sharedStructureHash"],
+                 "preexecRecordSha256": sha(canonical(record)),
+                 "normalizationRequired": (normalization_required if approved_proof is None
+                                           else approved_proof["normalizationRequired"])}
+        require(approved_proof is None or proof == approved_proof, "R3_FAILED_ROLE_TABLES_DRIFT")
+
+    def rollback():
+        worker.stable()
+        require(runtime.read(folder / "driver.json") == raw, "R3_FAILED_ROLE_FRAME_DRIFT")
+        current, current_backend = driver.components(grant)
+        publish = current.publish
+        verified = False
+
+        def verify_rollback(value, check_bindings):
+            nonlocal verified
+            require(check_bindings is False and value == record, "R3_FAILED_ROLE_TABLES_DRIFT")
+            require(current_backend.generation_alive(generation) is False, "R3_FAILED_ROLE_GENERATION_DRIFT")
+            verify_failed_role_tables(current_backend, grant["profile"], value,
+                                      require_absence=normalization_required or proof["normalizationRequired"])
+            verified = True
+
+        def publish_rollback(old, new):
+            # The sealed owner can finalize an already absent pair without calling
+            # verified. This path requires the approved record and a present pair.
+            require(verified, "R3_FAILED_ROLE_TABLES_DRIFT")
+            publish(old, new)
+
+        # Keep the sealed owner's lock, journal transitions and removal readback.
+        current.verified = verify_rollback
+        current.publish = publish_rollback
+        current.operate("rollback")
+
+    return proof, rollback
+
+
+def finish_lifecycle_readback(args, before, report, errors):
+    if "failedRoleTables" in before and not errors:
+        deadline = time.monotonic() + args.timeout_seconds
+        poll(args, before, report, before_cleanup=True, deadline=deadline)
+        observe(args, output_exists=True, stop_cleanup=before, deadline=deadline)
+        poll(args, before, report, deadline=deadline)
+    else:
+        poll(args, before, report)
+
+
+def stop_tables_reached(tables, before_cleanup):
+    return all(not table[family] for role, table in tables.items()
+               if not before_cleanup or role != "southbound" for family in ("inet", "bridge"))

@@ -5,6 +5,50 @@
   "ownerDirection": "MAKE_SEAWEEDFS_WORK_THEN_REPEATABLE_E2E_INDUSTRIALIZE_LATER",
   "document": "docs/OUF_STORAGE_MINIPET.md",
   "status": "F1_PASS_WIDE_COMPONENTS_READY_DISCOVERY_ACTIVATION_PENDING",
+  "semanticPartialStopTask89": {
+    "status": "LOCAL_CANDIDATE_RUNTIME_RECONCILIATION_PENDING",
+    "failureRun": "47090705786",
+    "compensationHeldRun": "47128840894",
+    "compensationHeldReason": "PARTIAL_STOP_COHORT_DRIFT",
+    "head": 38,
+    "epoch": 41,
+    "receipt": "failure-stop.reconciliation",
+    "t2SourceParity": "LOCAL_PASS",
+    "compensationTestsPassed": 18,
+    "astraReviewFixes": "LOCAL_PASS",
+    "failedRoleTablesTask89e": {"role": "southbound", "families": ["inet", "bridge"], "stop38RepinPending": true},
+    "failedRoleTablesTask89f": {
+      "brokerDenialFile": "broker-denial-prepare.json",
+      "brokerDenialReason": "COMMON_LOCK_TIMEOUT",
+      "adapterLiveTableFamilies": ["inet", "bridge"],
+      "stop38PreviewSha256": "f57d3c82f04ea95f274a484d82623ba343d8066b1080e1ec24963eb03ef3dc0c",
+      "stop38RepinPending": false,
+      "stop38Book": {
+        "sourceCommit": "c80ae9739fe4ae1b93f5ea44802bc9b7f2fd8305",
+        "sha256": "699d9cfb69d56d2aa11ca47d11d2d1056161830ca68b375d034ad3d4930a4709",
+        "deliveryBlobsVerified": 138,
+        "a2ProfileUpdatePending": true
+      },
+      "autostartDelivery": {
+        "sourceCommit": "c80ae9739fe4ae1b93f5ea44802bc9b7f2fd8305",
+        "deliveryBlobsVerified": 140,
+        "unitSha256": "7b114350ef52115ed465a5d89d0ff9d91aadf665ec6e206d5549afe37369dca2",
+        "installationPinPending": true
+      }
+    },
+    "g3BookClosure": {
+      "status": "LOCAL_VERIFIED_VPS_PENDING",
+      "previousPlanReason": "R3_INPUT_OR_IO_UNPROVEN",
+      "sourceCommit": "f45eb19daed3bf2ca650e46c9f6c65b79bbbc960",
+      "operateSha256": "8a30626ead7e3574f13a478b4bcd098b5a1bd4d74c648e0c30eee1694045e471",
+      "commonDeliveryBlobsVerified": 151,
+      "autostartDeliveryBlobsVerified": 153,
+      "filesAdded": 13,
+      "a2ProfileUpdatePending": true
+    },
+    "interruptionMatrix": {"status": "LOCAL_PASS", "passed": 17, "skipped": 1},
+    "runtimeApply": false
+  },
   "releaseProvenanceTask88": {
     "status": "LOCAL_TESTS_PASS",
     "revision": "88-c",

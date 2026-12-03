@@ -725,6 +725,24 @@ In caso di `HELD`, esito `COMMIT` incerto o scadenza, sospendere l’avanzamento
 
 Nel verbale registrare orari, mandato, decisioni GO/NO-GO e approvazioni per fase. Per ogni passo riportare `<modulo>`, `<versione>`, SHA Deploy e teste dei treni, run, tentativo, digest di piani e artefatti, riferimenti alle ricevute, CID e image ID, versione e impronta delle teste R3, journal e acceptance, storia delle migrazioni e risultati delle sonde. Riportare binding e quota prima e dopo, esiti MCP/THS, `batchOptIn`, stato finale dei cancelli ed eventuali ritorni. Conservare gli snapshot e i dettagli di installazione nel fascicolo riservato e riportarne nel verbale i riferimenti.
 
+### Semantic T2 · riconciliare lo stop parziale prima del ritorno
+
+Per il run `47090705786` mantenere il cutover in `HELD` finché lo stop R3 è riconciliato. Rileggere `r3-status.py`, `r3-epoch-diag.py 38 41` e `r3-supervisor-journal.py`. Correlare gli orari di avvio, diniego e stop con i riscontri disponibili sul lock comune. `COMMON_LOCK_TIMEOUT` lascia indeterminato chi lo deteneva. Confrontare `issue`, `upgrade`, `start` e `failure-stop` in `/opt/ouf-a2/state/47090705786`, inclusi claim, failure, ricevute e risultati `book-*`. `failure-stop.claim` precede la richiesta Docker. Verificare che `failure-stop.failure` leghi il suo digest a `RENEWAL_TIMEOUT` e acquisire con `sha256sum` l'impronta del file `failure-stop.claim` originale.
+
+Con il workflow e l'esecutore aggiornati allo stesso `main` protetto e una finestra R3 autorizzata valida, avviare un nuovo dispatch manuale. La finestra osservata durante l'incidente (`43c650af…`) scadeva alle 14:52. Dopo la scadenza usare una nuova finestra autorizzata.
+
+```bash
+gh workflow run semantic-a2-cutover.yml -R "$deploy" --ref main \
+  -f release=next -f direction=compensate -f queue=empty -f worker_proof=false \
+  -f failure_run=47090705786 -f failure_claim_sha256='<sha256-di-failure-stop.claim>'
+```
+
+In **Cosa approvi** confrontare il run, l'hash del claim, la testa `OPERATE` 38, l'epoca 41 e i CID completi con i lettori. Approvare il solo job `apply <digest>` su `ouf-vps-privileged` se il piano mostra lo stop del solo adapter vivo con lease `QUIESCED/false`, oppure la sola verifica se entrambi i ruoli sono già fermi. Se il journal prova che il digest è cambiato prima dello stop con zero richieste Docker, usare un nuovo dispatch con piano e approvazione nuovi. Un claim con esito incerto blocca un altro stop. Un nuovo dispatch può comunque registrare la riconciliazione se trova la coppia già ferma e supera i controlli.
+
+Attendere `RECONCILED` e ripetere i lettori. Verificare entrambi i CID `exited`, PID 0, tabelle nft di ruolo assenti, servizio supervisore `ActiveState=active` e `SubState=running`, journal `WAITING` e lease `QUIESCED/false`. Custodire `failure-stop.reconciliation` nel run originale insieme ai claim e alle ricevute. Mantenere lock e lease sotto i rispettivi owner ed evitare replay, lifecycle manuale o downgrade Flyway V27.
+
+Dopo la verifica, per il ritorno Semantic del passo 4 confermare la testa 38, il CID custodito `655c63f8…`, la coda vuota e la qualifica D-080 di #75 sul DB popolato con V27 conservata. Verificare la validità della finestra autorizzata e l'allineamento di `main` con il profilo installato. Usare il dispatch `direction=return` indicato sopra. Plan e apply confrontano le epoche correnti di entrambi i CID con quelle della ricevuta. Approvare il piano che riconcilia l'upgrade 38 se necessario e vincola `OPERATE` 39 al frame di #75. Verificare CID, DNS, readiness e sonda C sul predecessore prima di riaprire gli ingressi.
+
 ## 5. Regole permanenti
 
 ### Numerazione delle migrazioni

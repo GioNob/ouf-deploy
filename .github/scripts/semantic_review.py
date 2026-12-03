@@ -13,7 +13,7 @@ QUEUE_FIELDS = ("ref", "state", "recoveryState", "attempts", "claimGeneration", 
 
 def cutover(summary, request, result, next_phase, previous):
     context = {key: result.get(key, previous.get(key)) for key in IMAGE if key in result or key in previous}
-    details = []
+    details = compensation_details(result)
     if result.get("returnAfterIssue") == "available":
         details.append(f"Ritorno al CID predecessore dopo la firma con emissione {result['returnSequence']}")
     details.extend(f"{label}: {result[key]}" for key, label in IMAGE.items() if key in result)
@@ -32,7 +32,7 @@ def cutover(summary, request, result, next_phase, previous):
         for row in result["queue"]:
             details.append(json.dumps({k: row[k] for k in QUEUE_FIELDS if k in row}, sort_keys=True))
     if next_phase:
-        facts = [f"Cutover Semantic · direzione {request['direction']} · coda {request['queue']}"]
+        facts = cutover_facts(request, result)
         facts.extend(f"{label}: {context[key]}" for key, label in IMAGE.items() if key in context and key not in result)
         approval(summary, next_phase, result["digest"], facts + details)
     for line in details:
@@ -43,3 +43,32 @@ def cutover(summary, request, result, next_phase, previous):
     elif "proof" in result:
         print("Prova chatbot", result["proof"], file=summary)
     return context
+
+
+def compensation_details(result):
+    details = []
+    if "compensation" in result:
+        scope = result["compensation"]
+        details.extend([f"Run originale {scope['run']}", f"SHA-256 di failure-stop.claim {scope['claimSha256']}",
+                        f"Testa OPERATE {scope['head']} · epoca {scope['epoch']}"])
+        details.extend(f"CID {role} {cid}" for role, cid in sorted(scope["cids"].items()))
+        if scope["stopRoles"]:
+            details.append(f"Lo stop R3 del solo {scope['stopRoles'][0]} preserva il lease QUIESCED/false")
+        else:
+            details.append("Verifica della coppia ferma e registrazione della ricevuta")
+        if result.get("status") == "RECONCILED":
+            details.append(f"Ricevuta RECONCILED · SHA-256 {result['digest']}")
+    return details + failed_role_details(result)
+
+
+def cutover_facts(request, result):
+    if "compensation" in result:
+        return ["Compensazione dello stop parziale R3 del cutover Semantic T2"]
+    return [f"Cutover Semantic · direzione {request['direction']} · coda {request['queue']}"]
+
+
+def failed_role_details(result):
+    proof = result.get("compensation", {}).get("failedRoleTables")
+    if proof is None:
+        return []
+    return [f"Rollback R3 delle tabelle inet e bridge del ruolo {proof['role']} · SHA-256 struttura {proof['structureSha256']}"]

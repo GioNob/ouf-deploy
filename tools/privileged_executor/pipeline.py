@@ -8,9 +8,9 @@ import time
 from urllib.parse import quote
 
 from ingress import verified
-from mandate import Held, check_r3_window, digest, hex64, intent, need, r3_window
+from mandate import PARTIAL_STOP_RUN, Held, check_r3_window, digest, hex64, intent, need, r3_window, requires_r3_window
 from queue_inventory import Queue, permit, review_rows
-from runbooks import Books, SUCCESS, stop
+from runbooks import Books, SUCCESS, stop, stop_digest_changed, stop_quiesced
 from semantic import (Engine, allocated_profile, backend_endpoint, check_compatibility, configuration,
                       dns_owners, installation_dns, never_started, original_networking, prepare,
                       profile_template, signal_once)
@@ -46,7 +46,7 @@ class Cutover:
         self.source_get = source_get
         self.path = root / req["run"]
         self.window = None
-        self.window_guard = self.check_window if "semanticBackendAliases" in cfg and "direction" in req else None
+        self.window_guard = self.check_window if requires_r3_window(req, cfg) else None
         self.log = Journal(self.path, guard=self.window_guard)
         self.books = Books(cfg, self.path, guard=self.window_guard)
         self.queue = Queue(cfg["queue"], cfg["socket"])
@@ -517,7 +517,7 @@ class Cutover:
         origin = self.root / self.owner(direction)
         original = read(origin / "plan")
         previous = self.root / self.owner(direction + "-stage")
-        self.verify_composed_return(original)
+        self.verify_return_recovery(original, version)
         need(original["profileSha256"] == digest(self.cfg) and original["head"] == version
              and not (self.forward and (self.root / "return").exists())
              and (origin / "start-gate.receipt").exists() and not (previous / "start.claim").exists(),
@@ -543,7 +543,7 @@ class Cutover:
         origin = self.root / active.get("returnFrom", owner)
         first = read(origin / "plan")
         need(self.pointer("return") == {"run": owner, "plan": digest(active)}, "RETURN_STAGE_DRIFT")
-        self.verify_composed_return(first)
+        self.verify_return_recovery(first, version)
         need(version == first["head"] and ("quotaReturn" in first or version in (self.source_head, self.source_head + 1))
              and first["sequence"] == (version if version == self.source_head else version + 1)
              and self.authority() == first["authority"] and first["profileSha256"] == digest(self.cfg),
@@ -821,7 +821,7 @@ class Cutover:
         sup = self.supervisor(installed)
         need(sup["coordinator"]["journalPath"] == self.cfg["leaseJournal"]
              and sup["semanticIngress"]["commands"]["socket"] == self.cfg["socket"], "INSTALLATION_BINDING")
-        kind = "start" if read(sup["statusPath"])["state"] == "WAITING" else "stop"
+        kind, reconciled = self.initial_r3_action(sup, version)
         need(not self.forward or kind == "stop", "FORWARD_REQUIRES_ACTIVE")
         need("quotaReturn" not in frame or kind == "start", "RETURN_HEAD_DRIFT")
         # The waiting candidate can differ from the signed source profile before issuance.
@@ -859,7 +859,7 @@ class Cutover:
             self.books.binding(op, sequence)
         rows = self.queue.snapshot()
         need(self.req["queue"] != "empty" or not rows, "QUEUE_NOT_EMPTY")
-        return {**frame, "prior": prior, "intent": intent(self.req), "profileSha256": digest(self.cfg), "head": version,
+        return {**frame, **reconciled, "prior": prior, "intent": intent(self.req), "profileSha256": digest(self.cfg), "head": version,
                 "sequence": sequence, "installed": installed, "reconcileUpgrade": reconciliation,
                 "authority": self.authority(), "stop": r3 if kind == "stop" else None, "queue": rows,
                 "sourceEpoch": self.observe(frame["source"], frame["previous"], sup)}
@@ -921,7 +921,7 @@ class Cutover:
             staged = plan["resume"]
             save(self.root / (direction + "-stage"), {"run": self.req["run"]}, replace=True)
             return self.issuance_stage(plan, staged["cid"], staged["target"], self.supervisor(version))
-        sup = self.supervisor(plan["installed"])
+        sup = self.stage_supervisor(plan, version)
         if "returnFrom" in plan:
             return self.restore_stage(plan, sup)
         if "beforeCreate" in plan:
@@ -1332,11 +1332,11 @@ class Cutover:
         phase = self.req["phase"]
         def accept():
             save(self.path / (phase + ".review"), {"request": self.req, "review": review})
-        if phase == "plan":
-            accept()
-            if self.window_guard is not None:
-                self.window = r3_window()
-            plan = self.with_window(self.initial())
+        # The interruption journal records execute_phase and accept by qualified name.
+        if self.req["direction"] == "compensate":
+            return self.compensate_partial_stop(review)
+        elif phase == "plan":
+            plan = self.prepare_cutover_plan(accept)
             if "resume" in plan or not self.forward:
                 recovery = self.migration_recovery()
                 if recovery is not None:
@@ -1441,3 +1441,248 @@ class Cutover:
             self.close_return()
         return {"digest": digest(result), "ingress": result["ingress"], "readiness": result["readiness"],
                 "worker": result["worker"]}
+
+    def prepare_cutover_plan(self, accept):
+        accept()
+        if self.window_guard is not None:
+            self.window = r3_window()
+        return self.with_window(self.initial())
+
+    def initial_r3_action(self, sup, version):
+        reconciled = self.partial_stop_return(version)
+        kind = "start" if read(sup["statusPath"])["state"] == "WAITING" else "stop"
+        return kind, reconciled
+
+    def stage_supervisor(self, plan, version):
+        sup = self.supervisor(plan["installed"])
+        if "returnFrom" not in plan:
+            self.verify_partial_stop_return(plan, version)
+        return sup
+
+    def verify_return_recovery(self, plan, version):
+        self.verify_composed_return(plan)
+        self.verify_partial_stop_return(plan, version)
+
+    def verify_partial_stop_return(self, plan, version):
+        if self.req["direction"] == "return":
+            need(self.partial_stop_return(version).get("failureStopReconciliation") ==
+                 plan.get("failureStopReconciliation"), "PARTIAL_STOP_RECONCILIATION_DRIFT")
+
+    def partial_stop_origin(self):
+        path = self.root / PARTIAL_STOP_RUN
+        if not (self.root / "forward-stage").is_file():
+            return None
+        active = self.owner("forward-stage")
+        if active == path.name or ((path / "plan").is_file() and read(path / "plan").get("committedFrom") == active):
+            return path
+        return None
+
+    def partial_stop_claim(self, origin):
+        path = origin / "failure-stop.claim"
+        need(path.is_file(), "PARTIAL_STOP_CLAIM_DRIFT")
+        raw = store.trusted(path, private=True).read_bytes()
+        claim, stamp = json.loads(raw), hashlib.sha256(raw).hexdigest()
+        review = read(origin / "sign.review")["request"]
+        need(not (origin / "failure-stop.receipt").exists() and not (origin / "result").exists()
+             and review["run"] == origin.name and review["phase"] == "sign"
+             and review["direction"] == "forward" and review.get("release") == "next"
+             and read(origin / "plan")["sequence"] == PARTIAL_STOP_HEAD
+             and read(origin / "failure-stop.failure") == {"planSha256": stamp, "reason": "RENEWAL_TIMEOUT"}
+             and claim["action"] == "stop" and claim["installRoot"] == self.cfg["installRoot"],
+             "PARTIAL_STOP_CLAIM_DRIFT")
+        return claim, stamp
+
+    def partial_stop_state(self, observation, original, *, historical=False):
+        candidates, tables = observation["candidates"], observation["tables"]
+        roles = {"adapter", "southbound"}
+        authority = observation["authorization"]
+        need(authority == original["authorization"] and authority["sequence"] == PARTIAL_STOP_HEAD
+             and authority["decision"] == "OPERATE"
+             and observation["configurationSha256"] == original["configurationSha256"]
+             and set(candidates) == set(tables) == roles
+             and {row["cid"] for row in candidates.values()} == set(self.cfg["roleCids"])
+             and {row["tableName"] for row in tables.values()} == set(self.cfg["roleTables"])
+             and all(row["tableName"] == original["tables"][role]["tableName"] for role, row in tables.items()),
+             "PARTIAL_STOP_R3_SCOPE_DRIFT")
+        sup = observation["supervisor"]
+        need(sup["state"] == "WAITING" and observation["lease"] == PARTIAL_STOP_CLOSED,
+             "PARTIAL_STOP_LEASE_DRIFT")
+        live = []
+        for role, row in candidates.items():
+            dock, epoch = row["docker"], row["epoch"]
+            prior = original["candidates"][role]
+            need(row["cid"] == prior["cid"] and hex64(row["cid"]) and epoch is not None
+                 and epoch["epoch"] == PARTIAL_STOP_EPOCH and epoch["bootId"] == prior["epoch"]["bootId"],
+                 "PARTIAL_STOP_EPOCH_DRIFT")
+            if dock["Running"] is True and dock["Status"] == "running" and dock["Pid"] > 1:
+                need(role == "adapter" and epoch["state"] == "STARTED" and epoch["live"] is True
+                     and all(dock[key] == prior["docker"][key] for key in ("Pid", "StartedAt"))
+                     and sup["reason"] == "EPOCH_NOT_LIVE", "PARTIAL_STOP_COHORT_DRIFT")
+                live.append(role)
+            else:
+                terminal = {"FAILED"} if role == "southbound" else {"DELETED", "FAILED", "ABANDONED"}
+                need(dock["Running"] is False and dock["Status"] == "exited" and dock["Pid"] == 0
+                     and epoch["state"] in terminal and epoch["live"] is False
+                     and (role != "southbound" or epoch == prior["epoch"])
+                     and self.partial_stop_role_tables(role, observation, prior, historical),
+                     "PARTIAL_STOP_COHORT_DRIFT")
+        if not live:
+            unit = sup.get("unit", {})
+            need(unit.get("ActiveState") == "active" and unit.get("SubState") == "running",
+                 "PARTIAL_STOP_SUPERVISOR_NOT_RUNNING")
+        return live
+
+    def partial_stop_return(self, version):
+        if self.req["direction"] != "return" or version != PARTIAL_STOP_HEAD:
+            return {}
+        origin = self.partial_stop_origin()
+        if origin is None or (origin / "failure-stop.receipt").is_file():
+            return {}
+        path = origin / "failure-stop.reconciliation"
+        need(path.is_file(), "PARTIAL_STOP_RECONCILIATION_REQUIRED")
+        claim, stamp = self.partial_stop_claim(origin)
+        receipt = read(path)
+        scope = receipt["scope"]
+        need(receipt["status"] == "RECONCILED" and scope["run"] == origin.name
+             and scope["claimSha256"] == stamp and scope["head"] == version
+             and receipt["authority"] == self.authority()
+             and not self.partial_stop_state(receipt["observation"], claim["observation"]),
+             "PARTIAL_STOP_RECONCILIATION_DRIFT")
+        self.closed(self.supervisor(version))
+        self.verify_partial_stop_epochs(version, receipt["observation"], claim["observation"])
+        return {"failureStopReconciliation": digest(receipt)}
+
+    def compensate_partial_stop(self, review):
+        req, path = self.req, self.path
+        phase = req["phase"]
+        origin = self.partial_stop_origin()
+        need(origin is not None and origin.name == req["failureRun"] and not (self.root / "return").exists()
+             and not (origin / "failure-stop.reconciliation").exists(), "PARTIAL_STOP_TRANSACTION_DRIFT")
+        claim, stamp = self.partial_stop_claim(origin)
+        need(stamp == req["claimSha256"] and self.current_version() == PARTIAL_STOP_HEAD,
+             "PARTIAL_STOP_CLAIM_DRIFT")
+        original = claim["observation"]
+        need(self.partial_stop_state(original, original, historical=True) == ["adapter"], "PARTIAL_STOP_CLAIM_DRIFT")
+        sup = self.supervisor(PARTIAL_STOP_HEAD)
+        need(sup["coordinator"]["journalPath"] == self.cfg["leaseJournal"]
+             and sup["semanticIngress"]["commands"]["socket"] == self.cfg["socket"], "INSTALLATION_BINDING")
+        authority = self.authority()
+        review_record = {"request": req, "review": review}
+        if phase == "plan":
+            self.window = r3_window()
+            book = self.books.call("stop", PARTIAL_STOP_HEAD, observe_stopped=True)
+            observation = book["lastObservation"]
+            roles = self.partial_stop_state(observation, original)
+            need(bool(roles) == (book["status"] == "PLAN_READY"), "PARTIAL_STOP_PROPOSAL_DRIFT")
+            if roles:
+                need(book["observation"] == observation
+                     and book["action"] == "stop" and book["installRoot"] == self.cfg["installRoot"],
+                     "PARTIAL_STOP_PROPOSAL_DRIFT")
+            else:
+                self.closed(sup)
+            self.check_window()
+            scope = {"run": origin.name, "claimSha256": stamp, "head": PARTIAL_STOP_HEAD,
+                     "epoch": PARTIAL_STOP_EPOCH, "stopRoles": roles,
+                     **self.partial_stop_scope(roles, observation)}
+            plan = self.with_window({"intent": intent(req), "profileSha256": digest(self.cfg),
+                                     "authority": authority, "scope": scope, "book": book})
+            if roles:
+                plan["stopEffect"] = self.partial_stop_effect_slot(origin)
+            save(path / "plan.review", review_record)
+            save(path / "plan", plan)
+            return {"digest": digest(plan), "compensation": scope}
+
+        need(phase == "apply", "PARTIAL_STOP_REQUEST_SCOPE")
+        plan = self.record("plan")
+        need(req["digest"] == digest(plan) and plan["intent"] == intent(req)
+             and plan["profileSha256"] == digest(self.cfg) and plan["authority"] == authority
+             and self.record("plan.review")["request"] == dict(req, phase="plan", digest=intent(req)),
+             "APPROVED_PLAN_DRIFT")
+        self.window = plan["r3Window"]
+        self.check_window()
+        save(path / "apply.review", review_record)
+        scope, book = plan["scope"], plan["book"]
+        if scope["stopRoles"]:
+            name = self.partial_stop_effect_slot(origin)
+            need(plan.get("stopEffect", PARTIAL_STOP_EFFECT) == name, "PARTIAL_STOP_COMPENSATION_CLAIM_DRIFT")
+            lease = read(Path(self.cfg["leaseJournal"]))
+            need(lease["state"] == PARTIAL_STOP_CLOSED["state"] and lease["leaseAuthorized"] is False,
+                 "PARTIAL_STOP_LEASE_DRIFT")
+            effect = Journal(origin, guard=self.window_guard)
+            result = effect.effect(name, {"run": req["run"], "planSha256": req["digest"]},
+                                   lambda: stop_quiesced(self.books, PARTIAL_STOP_HEAD, book))
+            need(result["dockerStopRequests"] == 1, "PARTIAL_STOP_EFFECT_DRIFT")
+        else:
+            result = self.books.call("stop", PARTIAL_STOP_HEAD, observe_stopped=True)
+            need(result["status"] == "HELD", "PARTIAL_STOP_NOOP_DRIFT")
+        observed = result["lastObservation"]
+        need(not self.partial_stop_state(observed, original) and self.authority() == authority,
+             "PARTIAL_STOP_READBACK_DRIFT")
+        if not scope["stopRoles"]:
+            need(observed == book["lastObservation"], "PARTIAL_STOP_NOOP_DRIFT")
+        self.closed(sup)
+        receipt = {"status": "RECONCILED", "run": req["run"], "planSha256": req["digest"], "scope": scope,
+                   "authority": authority, "observation": observed, "review": review}
+        save(origin / "failure-stop.reconciliation", receipt)
+        return {"digest": digest(receipt), "compensation": scope, "status": receipt["status"]}
+
+    def verify_partial_stop_epochs(self, version, reconciled, original):
+        current = self.books.call("stop", version, observe_stopped=True)
+        need(current["status"] == "HELD" and not self.partial_stop_state(current["lastObservation"], original),
+             "PARTIAL_STOP_RECONCILIATION_DRIFT")
+        candidates = current["lastObservation"]["candidates"]
+        need(all(candidates[role]["epoch"] == row["epoch"] for role, row in reconciled["candidates"].items()),
+             "PARTIAL_STOP_EPOCH_DRIFT")
+
+    def partial_stop_effect_slot(self, origin):
+        # Each successor preserves the previous claim and is bound into its own approved plan.
+        name = PARTIAL_STOP_EFFECT
+        while (path := origin / (name + ".claim")).exists():
+            claim = read(path)
+            need(self.partial_stop_no_effect(origin, name, claim), "PARTIAL_STOP_OUTCOME_REQUIRES_RECONCILIATION")
+            name = PARTIAL_STOP_EFFECT + "-" + digest(claim)
+        return name
+
+    def partial_stop_no_effect(self, origin, name, claim):
+        directory = self.root / claim["run"]
+        if (origin / (name + ".receipt")).exists() or not (directory / "plan").is_file():
+            return False
+        plan = read(directory / "plan")
+        if digest(plan) != claim["planSha256"] or plan.get("stopEffect", PARTIAL_STOP_EFFECT) != name:
+            return False
+        invocations = (read(path) for path in directory.glob("book-*"))
+        applies = [row for row in invocations if row["mode"] == "apply"]
+        if len(applies) != 1:
+            return False
+        row, = applies
+        return (row["operation"] == "stop" and row["version"] == PARTIAL_STOP_HEAD
+                and row["approved"] == plan["book"]["planSha256"] and row["result"].get("action") == "stop"
+                and stop_digest_changed(row["returncode"], row["result"]))
+
+    def partial_stop_role_tables(self, role, observation, prior, historical):
+        table = observation["tables"][role]
+        if table["inet"] is False and table["bridge"] is False:
+            return True
+        adapter = observation["candidates"]["adapter"]["docker"]
+        failed = observation["candidates"][role]
+        if not (role == "southbound" and table["inet"] is True and table["bridge"] is True
+                and adapter["Running"] is True and failed["epoch"].get("failure") == "TWO_PHASE_BROKER_DENIED"
+                and failed["docker"]["StartedAt"] == prior["docker"]["StartedAt"]):
+            return False
+        # Historical claims recorded table presence only.
+        proof = observation.get("failedRoleTables")
+        hashes = ("driverSha256", "structureSha256", "preexecRecordSha256")
+        return historical or (type(proof) is dict and proof.keys() == {"role", "normalizationRequired", *hashes}
+                              and proof["role"] == role and type(proof["normalizationRequired"]) is bool
+                              and all(hex64(proof[key]) for key in hashes))
+
+    def partial_stop_scope(self, roles, observation):
+        scope = {"cids": {role: row["cid"] for role, row in observation["candidates"].items()}}
+        if roles and "failedRoleTables" in observation:
+            scope["failedRoleTables"] = observation["failedRoleTables"]
+        return scope
+
+
+PARTIAL_STOP_HEAD, PARTIAL_STOP_EPOCH = 38, 41
+PARTIAL_STOP_CLOSED = {"state": "QUIESCED", "leaseAuthorized": False}
+PARTIAL_STOP_EFFECT = "failure-stop-compensation"
