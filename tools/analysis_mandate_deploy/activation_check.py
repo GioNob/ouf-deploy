@@ -4,7 +4,8 @@ import argparse
 from pathlib import Path
 import sys
 
-from .profile import load, validate_references
+from .profile import CONTRACT, NAMES, load, mcp
+from .signing import validate_references
 
 
 RUN_ENV = "OUF_ANALYSIS_RUN_ENABLED"
@@ -25,19 +26,28 @@ def mcp_disabled(document):
     return [entry for entry in env if entry.partition("=")[0] == RUN_ENV] == [RUN_ENV + "=false"]
 
 
-def check_file(path, label, check, failure):
+def mcp_batch_env_absent(document):
+    """Check the environment of an inspect document accepted by mcp_disabled."""
+    env = document[0]["Config"]["Env"]
+    batch_names = mcp({}, enabled=False).keys()
+    return not any(entry.partition("=")[0] in batch_names for entry in env)
+
+
+def check_file(path, label, *checks):
     try:
         document = load(path)
     except (OSError, ValueError, RecursionError):
         print(f"{label} INPUT_JSON_INVALID", file=sys.stderr)
         return False
-    try:
-        if check(document):
-            return True
-    except ValueError:
-        pass
-    print(f"{label} {failure}", file=sys.stderr)
-    return False
+    for check, failure in checks:
+        try:
+            if check(document):
+                continue
+        except ValueError:
+            pass
+        print(f"{label} {failure}", file=sys.stderr)
+        return False
+    return True
 
 
 def main(argv=None):
@@ -45,15 +55,21 @@ def main(argv=None):
     parser.add_argument("--authority-config", type=Path, action="append", required=True)
     parser.add_argument("--mcp-inspect", type=Path, action="append", required=True)
     parser.add_argument("--profile", type=Path, required=True)
+    parser.add_argument("--require-mcp-batch-env-absent", action="store_true",
+                        help="require the nine batch ENV names to be absent on all MCP replicas")
     args = parser.parse_args(argv)
 
-    valid = check_file(args.profile, "profile", validate_references, "D104_REFERENCE_PROFILE_INVALID")
-    for files, label, check, failure in (
-        (args.authority_config, "authority-config", authority_disabled, "AUTHORITY_DISPATCH_NOT_DISABLED"),
-        (args.mcp_inspect, "mcp-inspect", mcp_disabled, "MCP_RUN_NOT_DISABLED"),
+    profile_check = (lambda document: validate_references(document, CONTRACT, NAMES), "D104_REFERENCE_PROFILE_INVALID")
+    valid = check_file(args.profile, "profile", profile_check)
+    mcp_checks = [(mcp_disabled, "MCP_RUN_NOT_DISABLED")]
+    if args.require_mcp_batch_env_absent:
+        mcp_checks.append((mcp_batch_env_absent, "MCP_BATCH_ENV_PRESENT"))
+    for files, label, checks in (
+        (args.authority_config, "authority-config", [(authority_disabled, "AUTHORITY_DISPATCH_NOT_DISABLED")]),
+        (args.mcp_inspect, "mcp-inspect", mcp_checks),
     ):
         for index, path in enumerate(files, start=1):
-            if not check_file(path, f"{label}[{index}]", check, failure):
+            if not check_file(path, f"{label}[{index}]", *checks):
                 valid = False
     if not valid:
         return 2

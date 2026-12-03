@@ -26,7 +26,7 @@ python -m tools.analysis_mandate_deploy.profile --profile "$D104_PROFILE" mcp --
 python -m tools.analysis_mandate_deploy.profile --profile "$D104_PROFILE" authorization --output "$D104_AUTH_CONFIG"
 ```
 
-Usare una directory POSIX di custodia privata esterna al repository. Il JSON MCP è una mappa di variabili per l’avviatore. Con opt-in disabilitato le nove variabili MCP vengono emesse vuote, così l’overlay cancella configurazioni precedenti. Il validatore verifica forma, completezza e separazione dei riferimenti risolti. Il preflight nella finestra verifica i file montati, le catene, i pin effettivi e i peer osservati.
+Usare una directory POSIX di custodia privata esterna al repository. Il JSON MCP è una mappa di variabili per l’avviatore. Con opt-in disabilitato emette nove valori vuoti per cancellare eventuali configurazioni precedenti. Per la **prima attivazione** lasciare assenti dal frame MCP spento tutte le nove ENV `MCP_ANALYSIS_BATCH_*` elencate al passo 5. Tenere l’overlay vuoto fuori dalla configurazione MCP fino all’attivazione. Verificare l’assenza in ogni `docker inspect` raccolto al passo 5. Un valore vuoto già presente richiede una transizione governata fuori dal perimetro di questo rilascio. Fermarsi in quel caso. Il validatore verifica forma, completezza e separazione dei riferimenti risolti. Il preflight nella finestra verifica i file montati, le catene, i pin effettivi e i peer osservati.
 
 ## Emissione e rotazione
 
@@ -81,12 +81,22 @@ Inserire ciascun frammento privato nel ruleset caricato al boot con una direttiv
 
    Lo SQLite locale `store` è facoltativo e l’esempio lo omette. Se serve l’audit locale, configurare `store` nel JSON privato secondo il contratto del publisher, predisporre il DB operativo e montarne la directory in RW con permessi per l’UID:GID del servizio e per i file SQLite ausiliari. Approvare anche quel bind nel plan. L’audit autorevole del mandato risiede sul writer Authorization.
 
-   Impostare `DEPLOY_REF` al branch predefinito protetto del deploy, `IMAGE_RUN` e `IMAGE_ARTIFACT` agli ID CI revisionati. Nell’environment `ouf-vps-privileged`, `GATEWAY_ANALYSIS_BATCH_RELEASE_TRANSPORT_PROFILE` indica il profilo di trasporto e `MODULE_RELEASE_INBOX` l’inbox condivisa. Approvare il job `transport` e conservare ricevuta e ZIP per digest. Confrontare i pin CI e l’ID immagine con il profilo A2. Aprire sul ricevente Authorization il solo collegamento dal Gateway necessario alla readiness, applicando il frammento `authorization-acl` con il caricatore governato del sito sia nel ruleset persistente sia nel kernel. Lasciare chiuso MCP→Gateway. La prova d’orologio usa il canale `rights` già predisposto.
+   Impostare `DEPLOY_REF` al branch predefinito protetto del deploy, `IMAGE_RUN` e `IMAGE_ARTIFACT` agli ID CI revisionati. Nell’environment `ouf-vps-privileged`, `GATEWAY_ANALYSIS_BATCH_RELEASE_TRANSPORT_PROFILE` indica il profilo di trasporto e `MODULE_RELEASE_INBOX` l’inbox condivisa. Approvare il job `transport` e conservare ricevuta e ZIP per digest. Confrontare i pin CI e l’ID immagine con il profilo A2.
 
    ```bash
    gh workflow run java-module-artifact-transport.yml --repo GioNob/ouf-deploy --ref "$DEPLOY_REF" \
      -f module=gateway-analysis-batch -f source_run="$IMAGE_RUN" -f source_artifact="$IMAGE_ARTIFACT"
+   ```
 
+   Con `batchOptIn=false`, generare il frammento di readiness. Verificarlo con `nft --check` e installarlo sul ricevente Authorization con il caricatore governato del sito, nel ruleset di boot e nel kernel. Il frammento ammette i soli peer Gateway approvati. Lasciare chiuso MCP→Gateway. La prova d’orologio usa il canale `rights` già predisposto.
+
+   ```bash
+   python -m tools.analysis_mandate_deploy.readiness_acl --profile "$D104_PROFILE" --output "$D104_AUTH_READINESS_ACL"
+   ```
+
+   Avviare quindi l’installazione.
+
+   ```bash
    gh workflow run module-install.yml --repo GioNob/ouf-deploy --ref "$DEPLOY_REF" \
      -f module=gateway-analysis-batch
    ```
@@ -107,22 +117,27 @@ Inserire ciascun frammento privato nel ruleset caricato al boot con una direttiv
      -f module=gateway-analysis-batch -f return_plan="$D104_INSTALL_PLAN"
    ```
 
-   Alla prima installazione il listener non ha un predecessore. Verificare `ROLLED_BACK` sul CID della ricevuta `READY`, fermo, scollegato e conservato in `install.failedName`, con il nome del servizio libero. Il controller `rollback_window.py` verifica il ripristino di tre immagini predecessore e si applica ai rilasci successivi. Nella finestra approvata di ripresa conservare il CID ritirato, riservare un nuovo `install.failedName` libero e ripetere `module-install` con un nuovo plan. Riaprire soltanto Gateway→Authorization per la readiness, con MCP→Gateway ancora chiuso. Dopo il nuovo `READY`, riconciliare lo stato e le revoche sul writer, applicare `unfence-mcp.sql` sul writer MCP verificato e rileggere il gate delle nuove analisi. Mantenere bloccati gli avvii fino al passo di attivazione.
+   Alla prima installazione il listener non ha un predecessore. Verificare `ROLLED_BACK` sul CID della ricevuta `READY`, fermo, scollegato e conservato in `install.failedName`, con il nome del servizio libero. Il controller `rollback_window.py` verifica il ripristino di tre immagini predecessore e si applica ai rilasci successivi. Nella finestra approvata di ripresa conservare il CID ritirato e riservare un nuovo `install.failedName` libero. Generare con `readiness_acl` come al passo 3, usando un nuovo file di uscita privato. Verificare il frammento e installarlo con lo stesso caricatore nel ruleset di boot e nel kernel. Con MCP→Gateway ancora chiuso, ripetere `module-install` con un nuovo plan.
+
+   Dopo il nuovo `READY`, riconciliare lo stato e le revoche sul writer. Reinstallare il frammento `authorization-fence` del passo 2 nel ruleset di boot e nel kernel. Usare `firewall verify` come sotto su entrambi i riceventi, Gateway e Authorization. Solo dopo l’esito positivo di entrambe le verifiche applicare `unfence-mcp.sql` sul writer MCP verificato e rileggere il gate delle nuove analisi. Mantenere bloccati gli avvii fino al passo di attivazione.
 
 5. **Attivazione governata.** Raccogliere una copia del JSON effettivamente montato da ogni autorità D-091 e un `docker inspect` senza filtro per ogni singola replica MCP, comprese quelle fuori bilanciatore destinate a servire. Usare file privati e un argomento per ogni cattura. L’esempio mostra due repliche per ruolo.
 
    ```bash
    python -m tools.analysis_mandate_deploy.activation_check --profile "$D104_PROFILE" \
      --authority-config "$D091_AUTHORITY_JSON_1" --authority-config "$D091_AUTHORITY_JSON_2" \
-     --mcp-inspect "$MCP_INSPECT_JSON_1" --mcp-inspect "$MCP_INSPECT_JSON_2"
+     --mcp-inspect "$MCP_INSPECT_JSON_1" --mcp-inspect "$MCP_INSPECT_JSON_2" \
+     --require-mcp-batch-env-absent
    ```
 
-   Prima di impostare `batchOptIn=true` richiedere codice 0 e `D104_ACTIVATION_PRECHECK_OK`, rilettura positiva del gate SQL sul writer e ritorno D-080 documentato. Un flag mancante blocca l’attivazione. Ricompilare i profili MCP e Authorization con l’opt-in attivo. Inserire le nove ENV MCP nell’`envAllowlist` della policy privata e applicarle tramite `configDelta`, con ogni `before` dal frame effettivo e ogni `after` dal JSON compilato. Usare bind RO approvati con SHA-256 per i file.
+   Prima di impostare `batchOptIn=true` richiedere codice 0 e `D104_ACTIVATION_PRECHECK_OK`, rilettura positiva del gate SQL sul writer e ritorno D-080 documentato. Un flag mancante blocca l’attivazione. Dalle stesse catture `docker inspect` verificare l’assenza di ognuna delle nove ENV nel frame MCP spento. Fermarsi se una ENV è già presente, anche con valore vuoto. Quel frame richiede una transizione governata fuori dal perimetro del rilascio. Ricompilare i profili MCP e Authorization con l’opt-in attivo. Inserire le nove ENV MCP nell’`envAllowlist` della policy privata e applicarle tramite `configDelta`. Usare `before: null` solo per assenza osservata e prendere ogni `after` dal JSON compilato. Usare bind RO approvati con SHA-256 per i file.
 
    - `MCP_ANALYSIS_BATCH_GATEWAY_ENDPOINT`, `MCP_ANALYSIS_BATCH_GATEWAY_CA_FILE`, `MCP_ANALYSIS_BATCH_WORKLOAD_CERT_FILE`, `MCP_ANALYSIS_BATCH_WORKLOAD_KEY_FILE`
    - `MCP_ANALYSIS_BATCH_STATE_LISTEN`, `MCP_ANALYSIS_BATCH_STATE_CA_FILE`, `MCP_ANALYSIS_BATCH_STATE_CERT_FILE`, `MCP_ANALYSIS_BATCH_STATE_KEY_FILE`, `MCP_ANALYSIS_BATCH_STATE_GATEWAY_CERT_SHA256`
 
-   Applicare al servlet privato i binding e le proprietà `ouf.authorization.analysis-mandate.*` e `server.*` emesse da `profile authorization`. Verificare il datasource del writer Authorization, mTLS e pin. Materializzare la consegna della prova di avvio sul percorso MCP autenticato, con la chiave APISIX coordinata. Raccogliere catture fresche dopo gli apply e ripetere il precheck dei due flag D-091 prima di aprire **per ultimo MCP→Gateway**. Pubblicare il frammento `gateway-acl` nel ruleset di boot e nel kernel col caricatore del sito. Verificare accesso dalle identità attese e diniego da MCP verso Authorization, dagli altri workload e dagli ingressi pubblici. Provare il diniego con catena valida e foglia diversa sulla rete ammessa. Mantenere le deleghe interattive legacy entro 60 secondi.
+   Applicare al servlet privato i binding e le proprietà `ouf.authorization.analysis-mandate.*` e `server.*` emesse da `profile authorization`. Verificare il datasource del writer Authorization, mTLS e pin. Materializzare la consegna della prova di avvio sul percorso MCP autenticato, con la chiave APISIX coordinata. Raccogliere catture fresche dopo gli apply e ripetere il precheck dei due flag D-091 omettendo `--require-mcp-batch-env-absent`, perché le ENV sono ora configurate.
+
+   Con `batchOptIn=true`, generare `profile ... authorization-acl` come nella sezione ACL, verificare il frammento e installarlo sul ricevente Authorization nel ruleset di boot e nel kernel con il caricatore del sito. Verificare il collegamento Gateway→Authorization. Aprire **per ultimo MCP→Gateway** pubblicando il frammento `gateway-acl` nel ruleset di boot e nel kernel. Verificare accesso dalle identità attese e diniego da MCP verso Authorization, dagli altri workload e dagli ingressi pubblici. Provare il diniego con catena valida e foglia diversa sulla rete ammessa. Mantenere le deleghe interattive legacy entro 60 secondi.
 
 6. **Accettazione D-116.** Richiedere `source.analysis.plan` con `mode=BATCH_V1` e prova HUMAN per una nuova analisi. Verificare un mandato per una sola analisi. Il replay di `issue` con la stessa chiave e analisi conserva l’esito e il mandato esistente anche a stato terminale. La stessa chiave con un’altra analisi è respinta. Sul writer Authorization conservare la prova di emissione, ammissione e stato terminale. Esercitare revoca e scadenza in prove distinte, anche da una seconda replica se presente. Dopo ciascun evento verificare sul writer **zero nuove ammissioni e zero nuove letture di risultati**. `/read` dello **stato** del mandato resta disponibile per riconciliazione. Le GET pubbliche già accettate da Semantic possono terminare (D-104). Con failover o ripristino riaprire solo dopo aver verificato sul writer le revoche confermate e riconciliato le tombstone.
 

@@ -13,7 +13,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from tools.analysis_mandate_deploy import activation_check, approval, firewall, pki, profile, rollback_window as window
+from tools.analysis_mandate_deploy import activation_check, approval, firewall, pki, profile, readiness_acl
+from tools.analysis_mandate_deploy import rollback_window as window
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -164,6 +165,35 @@ class ProfileTests(unittest.TestCase):
                 self.assertIn(f"ip daddr {destination} tcp dport {link.port} counter drop", mode)
                 self.assertNotIn("flush ruleset", mode)
 
+    def test_readiness_opens_only_authorization_with_batch_opt_in_off(self):
+        self.assertIs(self.config["batchOptIn"], False)
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        reference = root / "profile.json"
+        reference.write_text(json.dumps(self.config), encoding="utf-8")
+        ready = root / "readiness.nft"
+        auth = root / "authorization.nft"
+        gateway = root / "gateway.nft"
+        args = ["--profile", str(reference)]
+        self.addCleanup(profile.os.umask, profile.os.umask(0o077))
+        # Exercise the private writer while substituting the POSIX custody check.
+        with patch.dict(readiness_acl.os.environ, self.env), patch.object(pki, "private_path", return_value=root):
+            self.assertEqual(readiness_acl.main([*args, "--output", str(ready)]), 0)
+            for name, output in (("authorization", auth), ("gateway", gateway)):
+                self.assertEqual(profile.main([*args, name + "-acl", "--output", str(output)]), 0)
+
+        installed = self.env[self.config["references"]["installationId"]]
+        auth_table = profile.table_name("authorization", installed)
+        gateway_table = profile.table_name("gateway", installed)
+        admission = f'    iifname "edge-b" ip saddr {{ {addr(2)} }} return\n'
+        ready_rules = ready.read_text(encoding="utf-8")
+        self.assertIn(admission, ready_rules)
+        self.assertIn(f"table inet {auth_table} {{", ready_rules)
+        self.assertNotIn(gateway_table, ready_rules)
+        self.assertEqual(ready_rules.replace(admission, ""), auth.read_text(encoding="utf-8"))
+        gateway_rules = gateway.read_text(encoding="utf-8")
+        self.assertIn(f"table inet {gateway_table} {{", gateway_rules)
+        self.assertNotIn("saddr", gateway_rules)
+
 
 class ActivationCheckTests(unittest.TestCase):
     def setUp(self):
@@ -195,6 +225,20 @@ class ActivationCheckTests(unittest.TestCase):
                 args = self.inputs(authority=[self.authority] * 2, mcp=[self.mcp] * 2,
                                    reference=self.reference | {"batchOptIn": enabled})
                 self.assertEqual(self.check(args), (0, ["D104_ACTIVATION_PRECHECK_OK"], []))
+
+    def test_first_activation_requires_every_batch_env_absent_on_every_replica(self):
+        option = "--require-mcp-batch-env-absent"
+        args = self.inputs(authority=[self.authority], mcp=[self.mcp] * 2)
+        self.assertEqual(self.check([*args, option]), (0, ["D104_ACTIVATION_PRECHECK_OK"], []))
+        for name in profile.mcp({}, enabled=False):
+            with self.subTest(name=name):
+                env = [*self.mcp[0]["Config"]["Env"], name + "="]
+                args = self.inputs(authority=[self.authority], mcp=[self.mcp, [{"Config": {"Env": env}}]])
+                self.assertEqual(self.check([*args, option]), (2, [], ["mcp-inspect[2] MCP_BATCH_ENV_PRESENT"]))
+        env = [*self.mcp[0]["Config"]["Env"], profile.MCP_PREFIX + "GATEWAY_ENDPOINT=redact-me"]
+        args = self.inputs(authority=[self.authority], mcp=[[{"Config": {"Env": env}}]])
+        self.assertEqual(self.check([*args, option]), (2, [], ["mcp-inspect[1] MCP_BATCH_ENV_PRESENT"]))
+        self.assertEqual(self.check(args), (0, ["D104_ACTIVATION_PRECHECK_OK"], []))
 
     def test_every_authority_must_have_explicit_boolean_false(self):
         for bad in ({}, {"dispatchEnabled": True}, {"dispatchEnabled": "false"},
