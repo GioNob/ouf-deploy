@@ -5,7 +5,7 @@
 set -euo pipefail
 umask 077
 # Claude fills this pin after review and commit (D-001).
-C=dd93ab2da0051cac4eb767a1e32d240b7785a142
+C=c2308fa44e4b0eb4fc2017ca9d2b7ae9635c43e6
 [[ "$C" =~ ^[0-9a-f]{40}$ && "$C" != 0000000000000000000000000000000000000000 ]] \
   || { echo 'runbook non ancora fissato a un commit' >&2; exit 2; }
 SOURCE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)
@@ -153,7 +153,7 @@ MANIFEST = {
     'tools/semantic_provider_r3/lease_transition.py': '5d7668c7b5b96b7d176dfd3f30cf1cd1916a2f3015e142c6802e033ba0368dcc',
     'tools/semantic_provider_r3/lease_transition_overlay.py': 'ff9e500b67dd4c6cb2c45b3ba10d2e030c0a19eb86932351d152e07a6cd12da9',
     'tools/semantic_provider_r3/lease_transition_runtime.py': 'eb736dda46c0ebb1cbaf4daf7723f3ddb9d637fe17734b85fb081ba3dc45d0b7',
-    'tools/semantic_provider_r3/operate.py': '297ad8db923a0fa9b3760250f344bf269cb3d8253354e4c7951638946d2685ae',
+    'tools/semantic_provider_r3/operate.py': '83394c43957955b86cfe3fd4aa9e55c6cc12b23aef82b4cc177048d1c5cf26b5',
     'tools/semantic_provider_r3/quota_observer.py': 'bd18286416c6574f5dbb5812351ce5eeb530d3eee64b2220effe2ee3cbee1552',
     'tools/semantic_provider_r3/read_adapter_v16.py': '66b1dd83d4543e4454036489ff64433d16a9a30bb63127b4310431271064de77',
     'tools/semantic_provider_r3/read_identity_provider_v13.py': '7aa1a9067f59d1fb15341d6567bd88af8eac4bbd0b027df6751235190297d4e7',
