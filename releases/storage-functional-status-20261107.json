@@ -28,6 +28,12 @@
         "sha256": "699d9cfb69d56d2aa11ca47d11d2d1056161830ca68b375d034ad3d4930a4709",
         "deliveryBlobsVerified": 138,
         "a2ProfileUpdatePending": true
+      },
+      "autostartDelivery": {
+        "sourceCommit": "c80ae9739fe4ae1b93f5ea44802bc9b7f2fd8305",
+        "deliveryBlobsVerified": 140,
+        "unitSha256": "7b114350ef52115ed465a5d89d0ff9d91aadf665ec6e206d5549afe37369dca2",
+        "installationPinPending": true
       }
     },
     "interruptionMatrix": {"status": "LOCAL_PASS", "passed": 17, "skipped": 1},

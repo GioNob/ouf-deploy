@@ -1082,3 +1082,7 @@ Il candidato locale qualifica il guasto solo con il diniego `prepare` per `COMMO
 ## 3 dicembre 2026 · distinta dei wrapper R3 su c80ae973
 
 I wrapper `r3-issue-v40.sh` e `r3-upgrade-v40.sh` condividono il pin e i 138 digest verificati del book `stop-38`. Il book copiato conserva il suo SHA-256. Passano `test_r3_runbooks.py` (5 test), `test_vps_workflows_manual_only.py` (8 test) e `bash -n` sui tre wrapper. Il profilo A2 attende il binding di `stop-38`. [Test dei wrapper](../tests/test_r3_runbooks.py)
+
+## 3 dicembre 2026 · distinta dell'autostart R3 su c80ae973
+
+Ricalcolati 11 digest dell'installer a partire dai blob Git di `c80ae973`. La distinta copre 140 file e l'unità systemd ha una verifica separata. Il book `stop-38` conserva lo SHA-256 `699d9cfb…`. [Test dell'autostart](../tests/test_semantic_provider_r3_autostart.py)

@@ -16,6 +16,8 @@ Il task-89-f richiede il file `broker-denial-prepare.json` con `COMMON_LOCK_TIME
 
 Il book `stop-38` e i wrapper issue/upgrade v40 hanno la stessa distinta di 138 blob verificati su `c80ae973`. Passano le due suite locali e `bash -n` sui tre wrapper. Per `stop-38` restano l'aggiornamento del profilo A2 e la prova in esercizio. [Test dei wrapper](../tests/test_r3_runbooks.py) · [Registro funzionale](../releases/storage-functional-status-20261107.json)
 
+La distinta offline dell'installer autostart estende i 138 blob di `r3-operate.sh` su `c80ae973` con driver ed entrypoint. Anche l'unità systemd è stata verificata sullo stesso commit. Il pin operativo resta a zero fino alla review D-001. [Test dell'autostart](../tests/test_semantic_provider_r3_autostart.py)
+
 ## Sprint 03 · parità T2 dopo il merge del driver g3
 
 `DEP-58LO-03` usa il merge `4686a068` come riferimento per i cinque file
