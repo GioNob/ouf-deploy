@@ -1492,7 +1492,7 @@ class Cutover:
              "PARTIAL_STOP_CLAIM_DRIFT")
         return claim, stamp
 
-    def partial_stop_state(self, observation, original):
+    def partial_stop_state(self, observation, original, *, historical=False):
         candidates, tables = observation["candidates"], observation["tables"]
         roles = {"adapter", "southbound"}
         authority = observation["authorization"]
@@ -1524,7 +1524,7 @@ class Cutover:
                 need(dock["Running"] is False and dock["Status"] == "exited" and dock["Pid"] == 0
                      and epoch["state"] in terminal and epoch["live"] is False
                      and (role != "southbound" or epoch == prior["epoch"])
-                     and not any(tables[role][family] for family in ("inet", "bridge")),
+                     and self.partial_stop_role_tables(role, observation, prior, historical),
                      "PARTIAL_STOP_COHORT_DRIFT")
         if not live:
             unit = sup.get("unit", {})
@@ -1562,7 +1562,7 @@ class Cutover:
         need(stamp == req["claimSha256"] and self.current_version() == PARTIAL_STOP_HEAD,
              "PARTIAL_STOP_CLAIM_DRIFT")
         original = claim["observation"]
-        need(self.partial_stop_state(original, original) == ["adapter"], "PARTIAL_STOP_CLAIM_DRIFT")
+        need(self.partial_stop_state(original, original, historical=True) == ["adapter"], "PARTIAL_STOP_CLAIM_DRIFT")
         sup = self.supervisor(PARTIAL_STOP_HEAD)
         need(sup["coordinator"]["journalPath"] == self.cfg["leaseJournal"]
              and sup["semanticIngress"]["commands"]["socket"] == self.cfg["socket"], "INSTALLATION_BINDING")
@@ -1583,7 +1583,7 @@ class Cutover:
             self.check_window()
             scope = {"run": origin.name, "claimSha256": stamp, "head": PARTIAL_STOP_HEAD,
                      "epoch": PARTIAL_STOP_EPOCH, "stopRoles": roles,
-                     "cids": {role: row["cid"] for role, row in observation["candidates"].items()}}
+                     **self.partial_stop_scope(roles, observation)}
             plan = self.with_window({"intent": intent(req), "profileSha256": digest(self.cfg),
                                      "authority": authority, "scope": scope, "book": book})
             if roles:
@@ -1658,6 +1658,29 @@ class Cutover:
         return (row["operation"] == "stop" and row["version"] == PARTIAL_STOP_HEAD
                 and row["approved"] == plan["book"]["planSha256"] and row["result"].get("action") == "stop"
                 and stop_digest_changed(row["returncode"], row["result"]))
+
+    def partial_stop_role_tables(self, role, observation, prior, historical):
+        table = observation["tables"][role]
+        if table["inet"] is False and table["bridge"] is False:
+            return True
+        adapter = observation["candidates"]["adapter"]["docker"]
+        failed = observation["candidates"][role]
+        if not (role == "southbound" and table["inet"] is True and table["bridge"] is True
+                and adapter["Running"] is True and failed["epoch"].get("failure") == "TWO_PHASE_BROKER_DENIED"
+                and failed["docker"]["StartedAt"] == prior["docker"]["StartedAt"]):
+            return False
+        # The old claim recorded presence only. Only a fresh R3 plan can authorize cleanup.
+        if historical:
+            return True
+        proof = observation.get("failedRoleTables", {})
+        return (type(proof) is dict and set(proof) == {"role", "driverSha256", "structureSha256"} and proof["role"] == role
+                and all(hex64(proof[key]) for key in ("driverSha256", "structureSha256")))
+
+    def partial_stop_scope(self, roles, observation):
+        scope = {"cids": {role: row["cid"] for role, row in observation["candidates"].items()}}
+        if roles and "failedRoleTables" in observation:
+            scope["failedRoleTables"] = observation["failedRoleTables"]
+        return scope
 
 
 PARTIAL_STOP_HEAD, PARTIAL_STOP_EPOCH = 38, 41

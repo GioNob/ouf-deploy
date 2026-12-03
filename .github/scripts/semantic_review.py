@@ -58,10 +58,17 @@ def compensation_details(result):
             details.append("Verifica della coppia ferma e registrazione della ricevuta")
         if result.get("status") == "RECONCILED":
             details.append(f"Ricevuta RECONCILED · SHA-256 {result['digest']}")
-    return details
+    return details + failed_role_details(result)
 
 
 def cutover_facts(request, result):
     if "compensation" in result:
         return ["Compensazione dello stop parziale R3 del cutover Semantic T2"]
     return [f"Cutover Semantic · direzione {request['direction']} · coda {request['queue']}"]
+
+
+def failed_role_details(result):
+    proof = result.get("compensation", {}).get("failedRoleTables")
+    if proof is None:
+        return []
+    return [f"Rollback R3 delle tabelle inet e bridge del ruolo {proof['role']} · SHA-256 struttura {proof['structureSha256']}"]

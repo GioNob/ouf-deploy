@@ -8,12 +8,22 @@
   "semanticPartialStopTask89": {
     "status": "LOCAL_CANDIDATE_RUNTIME_RECONCILIATION_PENDING",
     "failureRun": "47090705786",
+    "compensationHeldRun": "47128840894",
+    "compensationHeldReason": "PARTIAL_STOP_COHORT_DRIFT",
     "head": 38,
     "epoch": 41,
     "receipt": "failure-stop.reconciliation",
     "t2SourceParity": "LOCAL_PASS",
-    "compensationTestsPassed": 15,
+    "compensationTestsPassed": 18,
     "astraReviewFixes": "LOCAL_PASS",
+    "failedRoleTablesTask89e": {"role": "southbound", "families": ["inet", "bridge"], "stop38RepinPending": true},
+    "failedRoleTablesTask89f": {
+      "brokerDenialFile": "broker-denial-prepare.json",
+      "brokerDenialReason": "COMMON_LOCK_TIMEOUT",
+      "adapterLiveTableFamilies": ["inet", "bridge"],
+      "stop38PreviewSha256": "f57d3c82f04ea95f274a484d82623ba343d8066b1080e1ec24963eb03ef3dc0c",
+      "stop38RepinPending": true
+    },
     "interruptionMatrix": {"status": "LOCAL_PASS", "passed": 17, "skipped": 1},
     "runtimeApply": false
   },
