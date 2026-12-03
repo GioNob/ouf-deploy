@@ -220,8 +220,10 @@ class NativeLocks(unittest.TestCase):
             self.assertFalse(marker.exists())
 
     def test_driver_launcher_ignores_python_path_replacement_at_exec(self):
-        with TemporaryDirectory(dir='/run') as temp:
+        # /run can be mounted noexec, which rejects Python before the exec handoff.
+        with TemporaryDirectory(dir='/root') as temp:
             root = Path(temp)
+            self.assertFalse(os.statvfs(root).f_flag & os.ST_NOEXEC, 'Python fixture requires an executable mount')
             launcher, python, replacement, result = (root / name for name in ('observer', 'python', 'replacement', 'result'))
             shutil.copyfile(Path(sys.executable).resolve(), python)
             python.chmod(0o755)

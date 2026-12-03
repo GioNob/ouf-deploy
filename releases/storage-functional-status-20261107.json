@@ -170,6 +170,15 @@
       "regression": "tests/test_g3_vm_harness.py",
       "runtimeApply": false
     },
+    "observerLinuxFixtureTask63sRD": {
+      "status": "WINDOWS_TESTS_PASS_NATIVE_LINUX_PENDING",
+      "reviewedRevision": "af29fe30",
+      "observedLinuxDenial": "BOUND_FILE_CUSTODY_REQUIRED",
+      "regression": "tests/test_semantic_lease_kernel_g3_observer.py",
+      "testsPassedOnWindows": 28,
+      "testsSkippedOnWindows": 5,
+      "runtimeApply": false
+    },
     "t2SourceParity": {
       "check": "DEP-58LO-03",
       "status": "REFERENCE_CORRECTED_LOCALLY",

@@ -1085,3 +1085,13 @@ risulta inatteso anche dopo la sostituzione del file o dopo un precedente
 `exec` ammesso nello stesso processo. La regressione offline riproduce
 il falso positivo su `a65c6ec5` e passa con la correzione. La qualifica
 nel guest resta pendente.
+
+## Sprint 03/63s-r-d · fixture Linux dell'observer
+
+Il job `r058/c` su `af29fe30` si ferma nella suite dell'observer con
+`BOUND_FILE_CUSTODY_REQUIRED` dopo che l'hash iniziale ha già verificato
+la proprietà del file. Il diniego è compatibile con un mount `noexec` su
+`/run`. La fixture ora usa `/root` e verifica il flag del mount. Il test
+mantiene la prova dell'`exec` dal descrittore e il controllo del cambio
+d'identità. Su Windows passano 28 test tra observer e composer con 5 prove
+native saltate. Riesecuzione Linux pendente.
