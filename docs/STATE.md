@@ -170,6 +170,18 @@ Il lettore confronta due letture ACTIVE attorno all’export e restituisce il di
 
 La review del 60w attesta 9/9 PET verdi in `python:3.13-slim` come root. Dopo le correzioni del 60w-b sono passati tutti gli 11 PET eseguibili su Windows, inclusi i tre nuovi. Rieseguiti poi in `python:3.13-slim` come root: 12/12 PET verdi, compreso il PET 09. La lettura ACTIVE e i grant HUMAN sul VPS restano da verificare. [Lettore](../scripts/read_installation_active.py) · [Prove PET](../tests/test_installation_active_reader.py)
 
+## D-091 T2 · preparazione del merge
+
+La worktree `ouf-deploy` integra il rollback MCP #135 e le aggiunte T2. Il profilo MCP T2 parte da 029 e la fixture verifica storia e schema fino a 034. Le migrazioni applicative e i pin degli artefatti vanno verificati nei rispettivi repository. [Procedura T2](OUF_MODULE_RELEASE.md#t2-d-091)
+
+Per B-1 la fase `mcp-retention-admin-032` invoca `migrate-analysis-retention-032`, verificato nel ramo locale MCP T2. Il batch richiede la ricevuta amministrativa `VERIFIED`. Un esito `UNVERIFIED` richiede la verifica dei privilegi con il DBA prima di proseguire.
+
+La correzione B-1-b ripristina i casi `HELD` e di parità dei guasti di lettura. `apply`, `migrate` e `rollback` controllano i journal delle fasi di retention correnti. Le evidenze locali collocano il 019 nel ramo T2 precedente e la fase amministrativa resta da eseguire per il rilascio T2. [Registro funzionale](../releases/storage-functional-status-20261107.json)
+
+## Sprint 03/55j · retention amministrativa MCP
+
+La fase amministrativa usa OID e ruolo applicativo osservati nel catalogo. Il profilo deve fissare `functionSha256` con `digest(sorted(definizioni))`, usando le due definizioni integrali di `pg_get_functiondef` con `search_path=pg_catalog`. Il confronto copre gli overload a quattro e cinque argomenti. I PET offline verificano il blocco prima dell’avvio su catalogo parziale o TTL mancante e la ripresa del worker già creato. La prova nativa (`test_retention_permissions_and_batch_session`) è affidata alla CI `privileged-executor-native`. La review 55j ha ripetuto catalogo, DSN e comandi su PostgreSQL 17 con il binario del task 55i. [PET 55j](../tests/test_module_release_retention_032.py)
+
 ## Sprint 03/38 · approvazioni dei rilasci
 
 Le prove offline dei sette workflow verificano l’annotazione **Da approvare** e la sezione **Cosa approvi** nel job precedente a ogni review. Per Onboarding, MCP, UDP e Ingestion il task 38b mostra in entrambe le sedi gli ID delle immagini candidata e predecessore prima di approvare `apply` o `migrate`. La prova dell’esecutore copre anche il recupero e il predecessore selezionato dalla ricevuta del rilascio precedente. [Prove dei client](../tests/test_release_approval.py) · [Prove dell’esecutore](../tests/test_module_release.py)

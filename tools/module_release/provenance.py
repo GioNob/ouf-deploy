@@ -2,7 +2,7 @@
 from datetime import datetime
 from urllib.parse import quote
 
-from .contract import SEMANTIC_SCHEMA, SHA, matches, require
+from .contract import NAME, SEMANTIC_SCHEMA, SHA, matches, require, validate_vertical_mock_ci
 
 
 def _matches_pr_head(pr, ci):
@@ -94,3 +94,22 @@ def verify_tested_tree(ci, receipt, get):
         source = get("/git/commits/" + ci["sourceCommit"]) if tested != ci["sourceCommit"] else commit
         require(source["sha"] == ci["sourceCommit"] and source["tree"]["sha"] == ci["sourceTree"],
                 "SOURCE_TREE_CHANGED")
+
+
+LEGACY_MODULES = ("udp", "ingestion", "vertical-mock")
+GATEWAY_MODULES = ("gateway-authority", "gateway-iam-adapter", "gateway-source-api")
+PINNED_MODULES = (*LEGACY_MODULES, *GATEWAY_MODULES)
+PUBLISHER_RECEIPT_MODULES = ("vertical-mock", *GATEWAY_MODULES)
+
+
+def validate_transport_publisher(profile):
+    spec = profile["ci"]
+    if profile.get("module") == "vertical-mock":
+        validate_vertical_mock_ci(spec)
+        require("migrationsField" not in profile, "VERTICAL_MOCK_MIGRATION_PROFILE")
+    else:
+        require(spec.get("artifactPrefix") == "gateway-authority-image"
+                and spec.get("workflow") == "ci.yml" and matches(NAME, spec.get("manifestSchema"))
+                and type(spec.get("pullRequest")) is int and spec["pullRequest"] > 0
+                and "publisherFormat" not in spec and "migrationsField" not in profile,
+                "GATEWAY_PUBLISHER_PINS_REQUIRED")

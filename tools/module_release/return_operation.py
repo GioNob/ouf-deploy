@@ -7,7 +7,7 @@ from . import postgres
 from .contract import SHA, digest, matches, require
 from .frame import snapshot
 from .recovery import verify_stop_claim
-from .operation import (Docker, checked_generation, load_predecessor, read as journal_read, reason,
+from .operation import (Docker, checked_generation, database_baseline, load_predecessor, read as journal_read, reason,
                         record, restore, retained, unlock_module, verify_flyway_return, verify_never_started)
 
 # Image ID qualified in the MCP D-080 predecessor-return workflow.
@@ -30,14 +30,15 @@ def batch_return_guard(profile, rt, old, cid, root, plan, receipt):
             and plan["migrations"] == migration["migrations"]
             and plan["targetSchemaSha256"] == migration["targetSchemaSha256"], "MCP_BATCH_RETURN_PLAN_CHANGED")
     stage = journal_read(root, "migration-plan.json")
+    migration_stamp = migration_binding(stage)
     require(stage["migration"] == migration and stage["cid"] == cid and stage["planSha256"] == root.name
             and stage["profileSha256"] == plan["profileSha256"]
             and stage["predecessorFrame"] == plan["oldFrameSha256"]
-            and receipt["migrationSha256"] == digest(stage)
-            and journal_read(root, "migration-review-consumed.json") == {"digest": digest(stage)}
+            and receipt["migrationSha256"] == migration_stamp
+            and journal_read(root, "migration-review-consumed.json") == {"digest": migration_stamp}
             and journal_read(root, "migration-complete.json") == {"cid": cid, "status": "SUCCEEDED"},
             "MCP_BATCH_MIGRATION_UNPROVEN")
-    baseline = journal_read(root, "database.private.json")
+    baseline = database_baseline(lambda: journal_read(root, "database.private.json"))
 
     def observe():
         value = rt.database(old, batch_return=True)
@@ -82,7 +83,7 @@ def interrupted_successor(profile, rt, old, plan, root):
 
 
 def run(profile, stamp, runtime=None, *, recover=False):
-    require(matches(SHA, stamp) and ("database" in profile["migration"] or "flyway" in profile["migration"]),
+    require(matches(SHA, stamp) and {"database", "flyway"}.intersection(profile["migration"]),
             "INVALID_RETURN_PLAN")
     parent = Path(profile["journal"])
     root = parent / stamp
@@ -106,10 +107,10 @@ def run(profile, stamp, runtime=None, *, recover=False):
     unlock = not (resuming or interrupted)
     try:
         plan = read("plan.json")
-        require(digest(plan) == stamp and plan["profileSha256"] == digest(profile), "RETURN_PLAN_CHANGED")
+        require(digest(plan) == stamp and plan["profileSha256"] == profile_binding(profile, plan), "RETURN_PLAN_CHANGED")
         rt = runtime or Docker(profile)
         old = load_predecessor(profile, rt, root)
-        require(snapshot(old) == plan["oldFrameSha256"] and old["Id"] == plan["oldCid"], "RETURN_BASELINE_CHANGED")
+        require(snapshot(old, recorded=True) == plan["oldFrameSha256"] and old["Id"] == plan["oldCid"], "RETURN_BASELINE_CHANGED")
         if interrupted:
             verify_stop_claim(rt, old, plan, root)
             if resuming:
@@ -128,7 +129,7 @@ def run(profile, stamp, runtime=None, *, recover=False):
                     and (resuming or not (root / "return-intent.json").exists()), "RETURN_ALREADY_CONSUMED_OR_UNAVAILABLE")
             cid = receipt["successorCid"]
         if "database" in profile["migration"]:
-            require(digest(read("database.private.json")) == plan["databaseSha256"], "RETURN_BASELINE_CHANGED")
+            require(digest(database_baseline(lambda: read("database.private.json"))) == plan["databaseSha256"], "RETURN_BASELINE_CHANGED")
         claim = {"cid": cid, "planSha256": stamp}
         verify_flyway_return(profile, rt, old, root)
         batch_guard = None
@@ -138,12 +139,12 @@ def run(profile, stamp, runtime=None, *, recover=False):
             require(read("return-intent.json") == claim, "RETURN_INTENT_CHANGED")
             new = rt.inspect(cid) if cid else None
             if new and new["State"]["Running"] and not interrupted:
-                require(snapshot(new) == receipt["successorFrameSha256"], "IMMEDIATE_SUCCESSOR_CHANGED")
+                require(snapshot(new, recorded=True) == receipt["successorFrameSha256"], "IMMEDIATE_SUCCESSOR_CHANGED")
         else:
             if not interrupted:
                 retained(profile, rt, old)
                 new = rt.inspect(profile["container"])
-                require(new["Id"] == cid and snapshot(new) == receipt["successorFrameSha256"],
+                require(new["Id"] == cid and snapshot(new, recorded=True) == receipt["successorFrameSha256"],
                         "IMMEDIATE_SUCCESSOR_CHANGED")
                 if batch_guard:
                     batch_guard(wait=True)
@@ -171,3 +172,20 @@ def run(profile, stamp, runtime=None, *, recover=False):
         if unlock:
             unlock_module(lock)
     return result
+
+
+from .contract import validate_profile_options
+
+_run = run
+
+
+def run(profile, stamp, runtime=None, *, recover=False):
+    validate_profile_options(profile)
+    from . import reviewed
+    if reviewed.enabled(profile):
+        return reviewed.return_run(profile, stamp, runtime)
+    return _run(profile, stamp, runtime, recover=recover)
+
+
+from .public_output import migration_binding, profile_binding, release_output
+run = release_output(run)

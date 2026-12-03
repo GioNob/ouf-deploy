@@ -256,6 +256,32 @@
     "qualification": "60w review: 9/9 offline PETs passed as root in python:3.13-slim. After 60w-b corrections: 11 passed on Windows, then 12/12 passed as root in python:3.13-slim (PET 09 included). Live ACTIVE revision and HUMAN read/export grants unverified.",
     "journalDecision": "Owner accepted the temporary recovery journal and JWT, both mode 0600 in the same 0700 directory. The reader removes the directory before reporting and ignores SIGINT during removal."
   },
+  "d091T2DeployIntegration": {
+    "mcpPredecessorVersion": 29,
+    "mcpMigrationVersions": [30, 31, 32, 33, 34],
+    "mcpRetentionAdmin": {
+      "phase": "mcp-retention-admin-032",
+      "command": "migrate-analysis-retention-032",
+      "receipt": "retention-admin-032.json",
+      "batchRequires": "VERIFIED",
+      "reviewB1b": {
+        "rejectedAdminOutputStatuses": ["HELD", "UNVERIFIED"],
+        "faultParityReference": "6ae7001aee5a845b774f3a6b9d82174aa202ba45",
+        "workerJournalPhases": ["mcp-retention-admin-032", "analysis-retention-once"],
+        "offlineTestsPassed": 117,
+        "linuxFlockTestsSkippedOnWindows": 1
+      }
+    },
+    "semanticMigrationVersion": 27,
+    "onboardingFirstReservedT2Version": 56,
+    "scope": "Deploy working tree and synthetic fixture. Application migrations and candidate artifact pins require verification in their repositories.",
+    "runtimeApply": false
+  },
+  "retentionAdminTask55j": {
+    "qualification": "Offline release and approval tests cover both overloads, worker configuration, restart and verified command output.",
+    "test": "tests/test_module_release_retention_032.py",
+    "runtimeApply": false
+  },
   "releaseApprovalTask38": {
     "qualification": "Offline workflow clients for all seven release workflows and their conditional approval gates. Module plan and apply responses expose both image IDs from the approved release plan, including recovery and receipt-selected predecessors.",
     "test": "tests/test_release_approval.py",

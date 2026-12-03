@@ -45,8 +45,62 @@ Le voci D-065 descrivono i tipi di archivio di competenza deploy. La distinta pr
 
 Il profilo `modules.mcp` aggiunge eseguibile, argv, readiness 204, pin del trasporto, CID PostgreSQL, socket locale, variabile di binding del servizio, versione iniziale, lista e impronta delle migrazioni e schema finale per la modalità dedicata. L'environment protetto custodisce il riferimento `MCP_RELEASE_TRANSPORT_PROFILE`. Conservare la ricevuta con lo ZIP e i due journal con la fotografia SQL iniziale. In prova di recupero verificare il rifiuto del ritorno a storia o schema difforme prima dello stop del candidato. [Voce D-065 deploy.module-release.mcp@1](../tools/privileged_executor/host-register.json)
 
+Per R-059 la lista chiusa degli argv `dedicated` contiene una sola voce per `mcp`, `["/usr/local/bin/ouf-mcp","migrate"]`. Per gli altri moduli è vuota. Il custode registra in `migration.database.urlEnv` il nome della variabile del candidato. Per ampliare la lista serve una modifica di codice con review. Gli argv fuori lista sono l'unica eccezione di parità del 58q-i rispetto a `6ae7001a`. Dopo il ripristino, il custode esegue la fase `plan` governata con l'esecutore aggiornato. Il controllo del profilo installato precede il piano e segnala `MIGRATION_COMMAND_NOT_ALLOWED` senza esporre il comando o richiedere la lettura del segreto.
+
 ## Esecutore privilegiato condiviso
 
 La voce `deploy.a2.successor-image@1` copre lo ZIP Semantic selezionato, entrambi gli image ID, gli inventari Flyway e la review sul CID al cancello. La restituzione del CID originario presuppone la compatibilità dello schema applicato con l’immagine conservata, qualificata nel task-24c. [Custodia e prova di ripristino](../tools/privileged_executor/host-register.json)
 
 Le voci `deploy.a2.executor@2`, `deploy.a2.profile@2` e `deploy.a2.journal@2` registrano sorgenti, custode, cattura, ordine di ripristino e prova. Ripristinare insieme il journal del run e quello del modulo per riconciliare la terza approvazione con il CID al cancello. La configurazione dell’inventario contiene container, socket locale, ruolo, database e mappa IAM. La ricevuta della prova chatbot segue la ricevuta del cutover. [Registro host](../tools/privileged_executor/host-register.json)
+
+
+## Configurazione IAM T2
+
+| Tipo di archivio | Componente responsabile e segreti | Cattura | Ripristino | Prova |
+|---|---|---|---|---|
+| `deploy.iam-profile.t2@1` | IAM dell’installazione e custode della pipeline, con Gateway per i binding di autorità e owner di Gateway, MCP, DB e Semantic per i pool. Configurazione privata con soli riferimenti ai segreti e alla CA. Il materiale di autenticazione resta in custodia separata. | Acquisire profilo parametrizzato e risolto, binding Gateway revisionati, snapshot completo in lettura, inventario estraneo, plan e digest. Dopo apply acquisire nuova osservazione, misure di saturazione 55g, tracce di qualifica 55h e ricevuta verificata. Conservare data e revisione del rilascio. | Ricostituire prima trust e riferimenti privati. Confrontare identità e preimmagini con la cattura approvata. L’umano applica tramite pipeline il diff inverso verso lo snapshot originario e verifica la nuova lettura e i digest degli elementi estranei. | IAM-55M-04 verifica il ritorno offline. IAM-55M-01/02 qualificano isolamento e revoca sull’IAM effettivo. IAM-55M-03 qualifica il gate. Collegare PET-semantic-306 e PET-authorization-126 alla revisione in esame. |
+
+Il formato di cattura, il punto di aggancio T2 e i comandi in sola lettura sono nella [guida IAM T2](IAM_PROFILE_T2.md).
+
+## Delta di configurazione di module-release (D-065)
+
+Il custode registra nel profilo privato il delta ENV, bind RO e alias, le allowlist e gli hash dei file. Il piano conserva il digest del delta e il frame del predecessore. Una review di rollback ripristina il CID conservato con la configurazione originaria. Per il ritorno semplice senza delta il custode imposta `readyReturn: true`.
+
+Per il 58q, la voce di custodia prevista è `deploy.module-release.config-delta@1`. Il custode dell'esecutore conserva il profilo privato, i digest e i permessi dei file RO. Il produttore conserva i contenuti approvati e i segreti. La prova di ripristino prevista confronta i file con i digest approvati e verifica bind, ENV, reti e readiness sul CID originale.
+
+## Prima installazione dei moduli
+
+| Voce D-065 | Cattura privata del custode | Ripristino e verifica |
+|---|---|---|
+| `deploy.module-install.profile@1` | Sezione install, campi comuni e pin CI, commit A2, owner e permessi | Ripristinare dopo il bootstrap, validare radici, UID, reti e ZIP per digest |
+| `deploy.module-install.receipt@1` | Ricevuta READY, puntatore `.installed`, review e risultato del run | Riconciliare digest, CID, image ID e frame con il journal e l’eventuale ritorno |
+| `deploy.module-install.journal@1` | Vista coerente cifrata di piano, intenti, CID, generazione, claim USR1 e isolamento | Ripristinare insieme allo stato per run, verificare nome e label prima della ripresa |
+| `deploy.module-install.store@1` | Prima dell’apply acquisire con il proprietario applicativo le directory RW, owner, ACL e copia consistente del DB condiviso, inclusi WAL e SHM quando presenti | Ripristinare con i writer coordinati, verificare consistenza e accessi del servizio, del collector e delle sonde |
+
+## Adattatore southbound Gateway (D-115)
+
+Collegare queste voci alla distinta privata di `modules.gateway-source-api`, al profilo Onboarding e alle ricevute di installazione, quota e bundle. Proteggere i pin privati con il meccanismo HMAC del rilascio. [Procedura M5–M6](OUF_MODULE_RELEASE.md#adattatore-southbound-gateway-d-115-m5m6)
+
+| Archivio D-065 | Custode e segreti | Cattura | Ripristino e prova |
+|---|---|---|---|
+| `gateway-source-api.state@1` | Owner Gateway. Segreti sì ai fini della custodia, per classificazione prudenziale dello stato applicativo. | Catturare una vista consistente dello store RW con il writer coordinato, owner, permessi e versione dell'immagine. | Ripristinare prima dell'avvio sul bind RW e con l'UID:GID previsto. Verificare compatibilità della versione, lettura dello stato e readiness. |
+| `gateway-source-api.registry@1` | Owner del registro binding. Segreti no. Configurazione privata con riferimenti. | Conservare i byte approvati, digest e `revision`, con il riferimento ai due profili. | Ripristinare lo stesso file nei due bind RO fissati, prima della produzione della prova. Verificare digest e revisioni osservate. |
+| `gateway-source-api.receipt-key@1` | Custode dei segreti Gateway. Segreti sì. Chiave HMAC delle ricevute. | Conservare chiave, versione e permessi nel deposito cifrato, associati alle ricevute che la usano. | Ripristinare dal deposito prima dell'avvio. Verificare sola lettura, pin privato e verifica di una ricevuta con la chiave attesa. |
+| `gateway-source-api.rate-database@1` | Owner PostgreSQL e custode dei segreti. Segreti sì per il conninfo. | Custodire conninfo e permessi in deposito cifrato. Registrare separatamente revisione SQL, owner, grant e prova quota. | Ripristinare schema e grant con il mandato database approvato e poi il file RO fissato. Verificare l'accesso del ruolo dell'adattatore e la quota condivisa. |
+| `gateway-source-api.quota-profile@1` | Configurazione JSON privata A2 `sourceApiQuota`. Owner A2 e PostgreSQL. Segreti no. | Conservare CID completo, directory del socket PostgreSQL, database e nomi dei tre ruoli con commit dell'esecutore e ricevuta di piano. | Ricostituire il binding al target ripristinato, reinstallare il profilo tramite il bootstrap governato e verificare il piano sul branch protetto. |
+| `gateway-source-api.quota-sql@1` | Oggetti PostgreSQL `ouf_source_api`. Owner PostgreSQL. Segreti no. | Schema, tabella `binding_rate` con PK su `binding_key`, funzione `charge(text, integer)`, owner, ACL e SHA-256 dello script e della definizione. Conservare separatamente il journal. Le righe di quota sono stato transitorio. | Predisporre i ruoli e ripristinare lo schema con [l'operazione governata](OUF_SOURCE_API_QUOTA.md), oppure verificare `UNCHANGED` dopo il ripristino PostgreSQL. Verificare i grant prima di riattivare il traffico. |
+| `gateway-source-api.credentials@1` | Owner Onboarding e custode dei segreti delle fonti. Segreti sì. | Catturare in forma cifrata e consistente i file per riferimento, le versioni, i permessi e l'UID:GID condiviso. | Ricostituire la directory prima dei consumer, RW per Onboarding e RO per l'adattatore. Verificare la risoluzione di un riferimento con i permessi attesi. |
+| `gateway-source-api.active-publications@1` | Owner Onboarding. Segreti no. Prova con lease, metadati privati. | Conservare il profilo produttore, installazione, revisione del registro, cadenza e una prova privata osservata per audit. | Ripristinare la directory e lasciare che Onboarding emetta una prova nuova. Verificare revisione, installazione, rinnovo entro 10 secondi e validità del lease. |
+
+## Verticale mockup
+
+Per `modules["vertical-mock"]` valgono le tre voci di rilascio ordinario. La tabella specifica la custodia del verticale. I tre archivi applicativi hanno voci proprie nel [registro host](../tools/privileged_executor/host-register.json).
+
+| Archivio D-065 | Custode e classe | Cattura | Ordine di ripristino e prova |
+|---|---|---|---|
+| `deploy.module-release.profile@2` | Custode root, configurazione privata | Conservare profilo di creazione del 61e e profilo ordinario, impronte, permessi, versione esecutore e riferimenti di environment `VERTICAL_MOCK_RELEASE_TRANSPORT_PROFILE` e `MODULE_RELEASE_INBOX`. | Dopo il bootstrap ripristinare profili, inbox e reviewer. Validare binding e digest. |
+| `deploy.module-release.artifact@1` | Custode del trasporto, immagine e metadati CI | Conservare lo ZIP originale e la ricevuta con pin, commit testato e identità Docker/OCI. | Dopo il profilo ripristinare lo ZIP per digest nell’inbox e verificarlo con il lettore del plan. |
+| `deploy.module-release.journal@2` | Custode root, journal privato potenzialmente segreto | Cifrare journal, lock, inspect, ricevuta del primo CID con image ID e 204 (61e), piani e ricevute dei successori. | Dopo profilo e ZIP ripristinare lo stato in quiescenza. Riconciliare CID e digest prima dell’apply e verificare il rifiuto del replay. |
+| `vertical-mock.data@1` | Custode dell’installazione, dati di prova con chiave HMAC segreta | A scrittore fermo cifrare journal, schemi, epoca e chiave con i permessi. Per dati rigenerabili registrare la scelta di omettere la cattura. | Prima dell’avvio ripristinare il bind RW. Verificare la rilettura di una posizione conservata oppure, dopo reset, `410 CURSOR_EXPIRED` e `POSITION_LOST` lato consumatore. |
+| `vertical-mock.tokens@1` | Custode dei segreti, due bearer distinti | Conservare i due file e i permessi nel deposito segreto dell’installazione. | Prima dell’avvio ripristinare i bind RO. Provare rotazione con riavvio, accessi distinti e lettura tramite `credentialRef`. |
+| `vertical-mock.domain@1` | Custode dell’installazione, configurazione senza segreti | Versionare il file di dominio, la revisione approvata e il digest. | Ripristinare il bind RO prima dell’avvio. Verificare digest, collezioni e schemi su journal nuovo. Su un journal esistente verificare anche il dominio effettivamente registrato. |
