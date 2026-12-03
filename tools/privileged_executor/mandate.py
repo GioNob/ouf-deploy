@@ -31,6 +31,7 @@ def hex64(value):
 
 PHASES = ("plan", "apply", "sign", "proof", "migrate")
 WORKFLOW = ".github/workflows/semantic-a2-cutover.yml"
+PARTIAL_STOP_RUN = "47090705786"
 # The operator publishes this private window once for both D-107 releases.
 R3_WINDOW_PATH = Path("/etc/ouf/r3-release-window.json")
 R3_WINDOW_SCHEMA = "ouf.semantic-provider-quota-window.v1"
@@ -97,7 +98,7 @@ def validate(req, policy):
             fields = cutover_request_fields(req, common)
             need(set(req) == fields
                  and req["phase"] in PHASES
-                 and req["direction"] in ("forward", "return") and req["queue"] in ("empty", "inventory")
+                 and req["direction"] in ("forward", "return", "compensate") and req["queue"] in ("empty", "inventory")
                  and (req["phase"] not in ("proof", "migrate") or req["direction"] == "forward"), "REQUEST_FIELDS")
     need(req["attempt"] == "1"
          and re.fullmatch("[1-9][0-9]{0,19}", req["run"])
@@ -174,7 +175,8 @@ def authorize(req, policy, get, state):
                  and r["user"]["type"] == "User" and r["user"]["id"] in allowed
                  and any(e["id"] == env["id"] and e["name"] == env["name"] for e in r["environments"])]
     index = len(approvals)
-    if "semanticBackendAliases" in policy and "direction" in req and req["phase"] in ("apply", "sign", "migrate"):
+    if req["phase"] in ("apply", "sign", "migrate") and (req.get("direction") == "compensate" or
+            "semanticBackendAliases" in policy and "direction" in req):
         check_r3_window()
     review = digest({"mandate": req, "environmentId": env["id"], "approvalIndex": index,
                      "reviewerIds": sorted(set(approvals))})
@@ -236,6 +238,12 @@ def consume_module_approval(req, policy, state, index, review, consume):
 
 def cutover_request_fields(req, common):
     fields = common | {"direction", "queue"}
+    if req.get("direction") == "compensate":
+        need(req.get("release") == "next" and req["queue"] == "empty"
+             and req.get("failureRun") == PARTIAL_STOP_RUN and req["run"] != PARTIAL_STOP_RUN
+             and hex64(req.get("claimSha256")) and req["phase"] in ("plan", "apply"),
+             "PARTIAL_STOP_REQUEST_SCOPE")
+        return fields | {"release", "failureRun", "claimSha256"}
     if req.get("release") == "next":
         fields.add("release")
         if "confirmNoReturn" in req:

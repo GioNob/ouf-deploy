@@ -1052,3 +1052,7 @@ cinque file del driver. I cinque blob prima della PR #251 coincidono con
 quelli del riferimento T2 `119a2f31`. Il controllo usa il blob del merge
 per ciascuno di quei cinque file e applica la stessa regola anche a un
 ripristino integrale alla versione T2. [Test di parità](../tests/test_module_release_no_delta.py)
+
+## 3 dicembre 2026 · task-89 · stop R3 parziale
+
+Il candidato locale vincola il dispatch di compensazione al `failure-stop.claim` del run 47090705786, alla testa 38 e ai due CID dell'epoca 41. L'apply approvato ferma il solo adapter se ancora vivo. La ricevuta richiede la coppia ferma e la quiescenza verificata. La riconciliazione in esercizio resta pendente. [Procedura di ritorno](PROCEDURE_RILASCIO.md#semantic-t2--riconciliare-lo-stop-parziale-prima-del-ritorno)

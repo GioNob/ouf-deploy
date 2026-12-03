@@ -108,7 +108,8 @@ class Books:
                 raise
         return subprocess.CompletedProcess(command, process.returncode, out)
 
-    def call(self, op, version, approved=None):
+    def call(self, op, version, approved=None, *, observe_stopped=False):
+        need(not observe_stopped or (op == "stop" and approved is None), "STOP_OBSERVATION_SCOPE")
         path = self.binding(op, version)
         env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": str(self.home), "LC_ALL": "C"}
         if op in ("start", "stop"):
@@ -143,6 +144,11 @@ class Books:
                 and row.get("privateKeysRead") == row.get("signaturesIssued") == 0 and row.get("writtenFiles") == []):
             save(self.home / "issue-no-effect", {"plan": approved, "result": row})
             raise Held("ISSUANCE_REQUIRES_NEW_REVIEW")
+        if (observe_stopped and result.returncode == 1 and row.get("status") == "HELD"
+                and row.get("reason") == "R3_STOP_NO_RUNNING_CANDIDATE" and row.get("action") == "stop"
+                and row.get("dockerStopRequests") == 0 and row.get("doNotRerunApply") is False):
+            # operate has authenticated lastObservation before its stop precondition refused the plan.
+            return row
         need(result.returncode == 0 and row.get("status") == (SUCCESS[op] if approved else "PLAN_READY")
              and hex64(row["planSha256"]) and (not approved or row["planSha256"] == approved),
              "RUNBOOK_HELD")
@@ -156,6 +162,15 @@ class Books:
             need(row["sequence"] == version and row["signaturesIssued"] == 1
                  and row["decision"] == "OPERATE", "SIGNATURE_READBACK")
         return row
+
+    def stop_quiesced(self, version, proposal):
+        need(proposal["observation"]["lease"] == {"state": "QUIESCED", "leaseAuthorized": False},
+             "PARTIAL_STOP_LEASE_DRIFT")
+        try:
+            # The pinned operate apply re-observes the exact digest before submitting Docker stop.
+            return self.call("stop", version, proposal["planSha256"])
+        except RenewalCollision:
+            raise Held("STOP_REQUIRES_NEW_REVIEW") from None
 
     def wait_renewal(self, *, required=True):
         path = trusted(self.cfg["leaseJournal"], private=True)
