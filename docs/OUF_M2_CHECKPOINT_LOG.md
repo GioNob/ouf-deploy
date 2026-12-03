@@ -1075,3 +1075,13 @@ e l'inode osservati da `strace`. Le regressioni offline verificano il
 limite condiviso e il rifiuto di `argv[0]` contraffatto. Le prove Linux
 della modifica in-place e della sostituzione di Python, insieme alla
 qualifica nel guest, restano pendenti.
+
+## Sprint 03/63s-r-c · identità dell'eseguibile nella traccia
+
+Il banco trattiene i descrittori dei lettori ammessi durante la prova.
+Le scritture sullo spool richiedono un'identità associata all'`exec` dalle
+evidenze del descrittore. Un `exec` su percorso privo di tale evidenza
+risulta inatteso anche dopo la sostituzione del file o dopo un precedente
+`exec` ammesso nello stesso processo. La regressione offline riproduce
+il falso positivo su `a65c6ec5` e passa con la correzione. La qualifica
+nel guest resta pendente.

@@ -31,8 +31,8 @@ class PlanTraceTests(unittest.TestCase):
         self.socket = '/var/run/docker.sock'
         self.cids = ('a' * 64, 'b' * 64)
         self.openssl = '/usr/bin/openssl'
-        self.socket_stats = {self.socket: self.socket_stat(7, 42),
-                             self.openssl: SimpleNamespace(st_mode=stat.S_IFREG | 0o755, st_dev=7, st_ino=21)}
+        self.readers = {(7, 21)}
+        self.socket_stats = {self.socket: self.socket_stat(7, 42)}
         self.enterContext(patch.object(plan_trace, 'stat', side_effect=self.stat_path, create=True))
         self.enterContext(patch.object(plan_trace.os, 'makedev', side_effect=lambda major, minor: major * 256 + minor,
                                        create=True))
@@ -50,7 +50,9 @@ class PlanTraceTests(unittest.TestCase):
                                 f'100 unlinkat(9<{directory}>, "{name}", 0) = 0'))
             allowed.append(f'100 rmdir("{directory}") = 0')
         allowed.extend(('100 openat(AT_FDCWD, "/tmp", O_RDWR|O_TMPFILE, 0600) = 3</tmp/#1>(deleted)',
-                        f'103 execve("{self.openssl}", ["openssl", "version"], []) = 0',
+                        '100 newfstatat(8</actual>, "", {st_dev=makedev(0, 7), st_ino=21, '
+                        'st_mode=S_IFREG|0755}, AT_EMPTY_PATH) = 0',
+                        '103 execve("/proc/100/fd/8", ["openssl", "version"], []) = 0',
                         '103 clone(child_stack=0x1, flags=CLONE_VM|CLONE_THREAD) = 105',
                         '105 write(1</tmp/#1>(deleted), "OpenSSL version", 15) = 15'))
 
@@ -70,13 +72,13 @@ class PlanTraceTests(unittest.TestCase):
         return f'101 connect(4<UNIX-STREAM:[{inode}]>, {{sa_family=AF_UNIX, sun_path="{path}"}}, 110) = 0'
 
     def summarize(self, *extra):
-        return self.trace.effects([*self.allowed, *extra], self.socket, self.cids, {self.openssl})
+        return self.trace.effects([*self.allowed, *extra], self.socket, self.cids, self.readers)
 
     def test_unchanged_snapshot_is_insufficient_when_engine_or_temp_effects_drift(self):
         read_only, summarize = self.trace.read_only, self.summarize
         self.assertTrue(read_only(True, summarize()))
         self.assertFalse(read_only(False, summarize()))
-        self.assertFalse(read_only(True, self.trace.effects([], self.socket, self.cids, {self.openssl})))
+        self.assertFalse(read_only(True, self.trace.effects([], self.socket, self.cids, self.readers)))
         posted = summarize(f'102 write(4<UNIX-STREAM:[111->222]>, "POST /containers/{self.cids[0]}/start HTTP/1.1\\r\\n", 99) = 99')
         self.assertEqual(posted['dockerOtherWrites'], 1)
         self.assertFalse(read_only(True, posted))
@@ -87,7 +89,8 @@ class PlanTraceTests(unittest.TestCase):
         self.assertFalse(read_only(True, spooled))
 
     def test_descriptor_exec_uses_stat_identity_and_ignores_argv_zero(self):
-        exec_prefix = f'103 execve("{self.openssl}", ["openssl",'
+        prior_stat = '100 newfstatat(8</actual>,'
+        exec_prefix = '103 execve("/proc/100/fd/8", ["openssl",'
         for owner, target, argv_zero, dev, ino, intervening, allowed in (
             (100, '/proc/100/fd/8', 'different-name', 7, 21, [], True),
             (103, '/proc/self/fd/8', 'different-name', 7, 21, [], True),
@@ -103,11 +106,13 @@ class PlanTraceTests(unittest.TestCase):
                             'st_mode=S_IFREG|0755}, AT_EMPTY_PATH) = 0')
                 lines = []
                 for line in self.allowed:
+                    if line.startswith(prior_stat):
+                        continue
                     if line.startswith(exec_prefix):
                         lines.extend((observed, *intervening, line.replace(exec_prefix, descriptor)))
                     else:
                         lines.append(line)
-                result = self.trace.effects(lines, self.socket, self.cids, {self.openssl})
+                result = self.trace.effects(lines, self.socket, self.cids, self.readers)
                 self.assertEqual(self.trace.read_only(True, result), allowed)
 
     def test_anonymous_snapshot_writes_require_a_traced_memfd(self):
@@ -115,6 +120,19 @@ class PlanTraceTests(unittest.TestCase):
         written = '103 write(6</memfd:ouf-g3-executable>(deleted), "bytes", 5) = 5'
         self.assertTrue(self.trace.read_only(True, self.summarize(created, written)))
         self.assertFalse(self.trace.read_only(True, self.summarize(written)))
+
+    def test_path_exec_cannot_borrow_identity_from_post_trace_stat(self):
+        # The approved inode can be back at this pathname after a different
+        # executable has used it. The trace has no identity for that exec.
+        for pid in (103, 106):
+            with self.subTest(pid=pid):
+                result = self.summarize(
+                    '100 openat(AT_FDCWD, "/tmp", O_RDWR|O_TMPFILE, 0600) = 3</tmp/#2>(deleted)',
+                    f'{pid} execve("{self.openssl}", ["openssl"], []) = 0',
+                    f'{pid} write(1</tmp/#2>(deleted), "bad", 3) = 3',
+                )
+                self.assertEqual(result['unexpectedFileEffects'], 2)
+                self.assertFalse(self.trace.read_only(True, result))
 
     def test_allowed_reader_does_not_authorize_another_writer_to_the_same_spool(self):
         result = self.summarize('106 execve("/proc/self/fd/8", ["/usr/bin/openssl"], []) = 0',

@@ -194,7 +194,7 @@ def traced_plan(owner, pointer, guard, cids):
     readers = {config[k]['path'] for k in ('opensslBinding', 'docker', 'systemctl')} | {owner['nftPath']}
     cli = ('import sys; sys.path.insert(0, sys.argv.pop(1)); '
            'from tools.semantic_lease_kernel_migration.g3_reconcile import main; raise SystemExit(main())')
-    with TemporaryDirectory(dir=ROOT) as temp:
+    with TemporaryDirectory(dir=ROOT) as temp, plan_trace.pinned_reader_identities(readers) as approved:
         trace = Path(temp) / 'plan.trace'
         raw = subprocess.check_output(['strace', '-f', '-qq', '-yy', '-s', '256', '-o', str(trace),
                                        '-e', f'trace={plan_trace.TRACE}', '-e', 'abbrev=!fstat,newfstatat',
@@ -202,7 +202,7 @@ def traced_plan(owner, pointer, guard, cids):
                                        '-c', cli, str(SOURCE), '--pointer', str(pointer), '--guard-lock',
                                        str(guard), 'plan'], timeout=120)
         with trace.open(encoding='ascii') as lines:
-            effects = plan_trace.effects(lines, config['dockerSocket'].removeprefix('unix://'), cids, readers)
+            effects = plan_trace.effects(lines, config['dockerSocket'].removeprefix('unix://'), cids, approved)
     return api.document(raw), effects
 
 

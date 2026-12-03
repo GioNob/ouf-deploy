@@ -162,6 +162,14 @@
       "traceIdentity": ["st_dev", "st_ino"],
       "runtimeApply": false
     },
+    "traceExecIdentityTask63sRC": {
+      "status": "OFFLINE_TESTS_PASS_VM_PENDING",
+      "reviewedRevision": "a65c6ec5",
+      "traceIdentity": "Observed executable descriptor device and inode",
+      "unprovenSpoolWrites": "UNEXPECTED",
+      "regression": "tests/test_g3_vm_harness.py",
+      "runtimeApply": false
+    },
     "t2SourceParity": {
       "check": "DEP-58LO-03",
       "status": "REFERENCE_CORRECTED_LOCALLY",

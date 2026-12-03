@@ -1,5 +1,6 @@
 """Summarize effects from strace on the VM plan and its descendants."""
 from collections import Counter
+from contextlib import ExitStack, contextmanager
 import os
 from os import stat
 import re
@@ -62,16 +63,21 @@ def socket_identity(path):
     return None
 
 
-def reader_identities(paths):
-    identities = {}
-    for path in paths:
-        info = stat(path)
-        if S_ISREG(info.st_mode):
-            identities[path] = info.st_dev, info.st_ino
-    return identities
+@contextmanager
+def pinned_reader_identities(paths):
+    # Keep the approved inodes alive for the duration of the trace.
+    with ExitStack() as stack:
+        identities = set()
+        for path in paths:
+            fd = os.open(path, os.O_PATH | os.O_CLOEXEC)
+            stack.callback(os.close, fd)
+            info = os.fstat(fd)
+            if S_ISREG(info.st_mode):
+                identities.add((info.st_dev, info.st_ino))
+        yield identities
 
 
-def executable_identity(pid, name, args, descriptors, readers):
+def executable_identity(pid, name, args, descriptors):
     if name == 'execveat':
         match = EXEC_AT.match(args)
         return descriptors.get((pid, int(match[1]))) if match else None
@@ -79,7 +85,8 @@ def executable_identity(pid, name, args, descriptors, readers):
     if path and (match := DESCRIPTOR_EXEC.fullmatch(path[1])):
         owner, fd = match.groups()
         return descriptors.get((pid if owner == 'self' else owner, int(fd)))
-    return readers.get(path[1]) if path else None
+    # A successful pathname exec in strace carries no device or inode.
+    return None
 
 
 def discard_fds(owner, first, last, descriptors, anonymous):
@@ -89,13 +96,11 @@ def discard_fds(owner, first, last, descriptors, anonymous):
                 del records[key]
 
 
-def effects(lines, socket_path, cids, legacy_readers):
+def effects(lines, socket_path, cids, approved_identities):
     engine_identity = socket_identity(socket_path)
     if engine_identity is None:
         raise ValueError('VM_PLAN_DOCKER_SOCKET_UNPROVEN')
     engine_sockets = set()
-    readers = reader_identities(legacy_readers)
-    approved_identities = set(readers.values())
     programs, thread_parents = {}, {}
     descriptors, anonymous, fd_owners = {}, {}, {}
     reader_spools, probes = set(), set()
@@ -103,7 +108,7 @@ def effects(lines, socket_path, cids, legacy_readers):
     for pid, name, args in calls(lines):
         owner = fd_owners.get(pid, pid)
         if name in {'execve', 'execveat'} and args.endswith(' = 0'):
-            programs[pid] = executable_identity(owner, name, args, descriptors, readers)
+            programs[pid] = executable_identity(owner, name, args, descriptors)
             # Exec can close descriptors marked CLOEXEC. New evidence is required.
             if owner == pid:
                 discard_fds(owner, 0, float('inf'), descriptors, anonymous)
