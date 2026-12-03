@@ -8,6 +8,12 @@ import sys
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+try:
+    import gen_r3_runbook_delivery as generation
+finally:
+    sys.path.remove(str(ROOT / "scripts"))
+
 RUNBOOK_DIR = ROOT / "ops/vps"
 LEGACY_RUNBOOKS = (
     *(RUNBOOK_DIR / f"r3-{action}.sh" for action in ("issue", "install", "restore")),
@@ -20,9 +26,9 @@ PIN = re.compile(r"^C=([0-9a-f]{40})$", re.M)
 VERSIONED_TOOLS = {"tools/semantic_provider_r3/" + name for name in
                    ("compose.py", "install_common.py", "operate.py")}
 VERSIONED_TOOLS.add("tools/semantic_provider_routes/quota_b1.py")
-# Import closure of the issuer/installer/restore entrypoints (traced with the real interpreter,
+# Historical delivery of the issuer/installer/restore entrypoints (traced with the real interpreter,
 # task-41c review) plus the 29b switch boundary reused unchanged by install_common.native_switch.
-CLOSURE = {
+LEGACY_CLOSURE = {
     "scripts/issue-semantic-provider-operation-authorization.py",
     "scripts/install-semantic-provider-r3.py", "scripts/restore-semantic-provider-r3.py",
     "ops/vps/r3-settings.json",
@@ -104,15 +110,7 @@ def blob(rev, path):
     return subprocess.run(["git", "-C", str(ROOT), "show", f"{rev}:{path}"], capture_output=True, check=True).stdout
 
 
-def latest_runbook(action):
-    versioned = re.compile(rf"r3-{action}-v([0-9]+)\.sh")
-    return max(
-        (int(match[1]), path) for path in RUNBOOK_DIR.glob(f"r3-{action}-v*.sh")
-        if (match := versioned.fullmatch(path.name))
-    )[1]
-
-
-CURRENT_RUNBOOKS = (RUNBOOK_DIR / "r3-operate.sh", latest_runbook("issue"), latest_runbook("upgrade"))
+CURRENT_RUNBOOKS = generation.current_books()
 RUNBOOK_GROUPS = (CURRENT_RUNBOOKS, LEGACY_RUNBOOKS)
 
 
@@ -128,22 +126,40 @@ class R3Runbooks(unittest.TestCase):
                 with self.subTest(reference=reference.name, wrapper=other.name):
                     self.assertEqual(self.deliveries[reference], self.deliveries[other])
 
-    def test_delivery_is_exact_closure(self):
+    def test_legacy_delivery_matches_its_historical_contract(self):
         sys.path.insert(0, str(ROOT))
         try:
             from tools.semantic_provider_r3 import compose as C
         finally:
             sys.path.remove(str(ROOT))
-        expected = (CLOSURE | set(C.SOURCE_INPUTS) | set(C.SOURCE_INPUTS_V6) | set(C.SOURCE_INPUTS_V11)
+        expected = (LEGACY_CLOSURE | set(C.SOURCE_INPUTS) | set(C.SOURCE_INPUTS_V6) | set(C.SOURCE_INPUTS_V11)
                     | set(C.SOURCE_INPUTS_V12) | set(C.SOURCE_INPUTS_V13)
                     | set(C.SOURCE_INPUTS_V15) | set(C.SOURCE_INPUTS_V16)
                     | set(C.SOURCE_INPUTS_V17) | set(C.SOURCE_INPUTS_V18) | set(C.SOURCE_INPUTS_V19)
                     | set(C.SOURCE_INPUTS_V20) | set(C.SOURCE_INPUTS_V21) | set(C.SOURCE_INPUTS_V22)
                     | set(C.SOURCE_INPUTS_V23) | set(C.SOURCE_INPUTS_V24) | set(C.SOURCE_INPUTS_V25))
-        for group in RUNBOOK_GROUPS:
-            reference = group[0]
-            with self.subTest(reference=reference.name):
-                self.assertEqual({path for path, _ in self.deliveries[reference]}, expected)
+        self.assertEqual({path for path, _ in self.deliveries[LEGACY_RUNBOOKS[0]]}, expected)
+
+    def test_current_delivery_contains_imports_of_every_pinned_python_file(self):
+        for wrapper in CURRENT_RUNBOOKS:
+            commit = PIN.search(self.texts[wrapper])[1]
+            delivered = set(dict(self.deliveries[wrapper]))
+            with self.subTest(wrapper=wrapper.name), generation.git_sources(commit) as sources:
+                graph = generation.ImportClosure(sources)
+                for path in sorted(p for p in delivered if p.endswith(".py")):
+                    with self.subTest(importer=path):
+                        self.assertEqual(graph.dependencies(path) - delivered, set())
+
+    def test_current_delivery_matches_generated_union(self):
+        texts = {path.name: self.texts[path] for path in CURRENT_RUNBOOKS}
+        installer = RUNBOOK_DIR / generation.AUTOSTART
+        texts[installer.name] = installer.read_text(encoding="utf-8")
+        commit = PIN.search(self.texts[CURRENT_RUNBOOKS[0]])[1]
+        with generation.git_sources(commit) as sources:
+            rendered = generation.render(sources, texts)
+        for name, text in rendered.items():
+            with self.subTest(wrapper=name):
+                self.assertEqual(texts[name], text)
 
     def test_sealed_hashes_are_lf_blobs_at_head(self):
         candidates = json.loads((ROOT / "tests/fixtures/r3-g3-candidate-source-sha256.json").read_bytes())

@@ -36,6 +36,16 @@
         "installationPinPending": true
       }
     },
+    "g3BookClosure": {
+      "status": "LOCAL_VERIFIED_VPS_PENDING",
+      "previousPlanReason": "R3_INPUT_OR_IO_UNPROVEN",
+      "sourceCommit": "f45eb19daed3bf2ca650e46c9f6c65b79bbbc960",
+      "operateSha256": "8a30626ead7e3574f13a478b4bcd098b5a1bd4d74c648e0c30eee1694045e471",
+      "commonDeliveryBlobsVerified": 151,
+      "autostartDeliveryBlobsVerified": 153,
+      "filesAdded": 13,
+      "a2ProfileUpdatePending": true
+    },
     "interruptionMatrix": {"status": "LOCAL_PASS", "passed": 17, "skipped": 1},
     "runtimeApply": false
   },

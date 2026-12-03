@@ -18,7 +18,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tools.semantic_provider_r3 import autostart as A
-from test_r3_runbooks import PIN, blob
+from test_r3_runbooks import PIN, blob, generation
 
 ROOT = Path(__file__).resolve().parents[1]
 BOOT = "11111111-2222-3333-4444-555555555555"
@@ -26,12 +26,9 @@ BOOT = "11111111-2222-3333-4444-555555555555"
 
 @cache
 def delivery_blob(path):
-    """The sealed autostart extends the delivery selected by its operate runbook."""
-    operate = (ROOT / "ops/vps/r3-operate.sh").read_text()
-    revision = PIN.search(operate).group(1)
-    if revision == "0" * 40:
-        return (ROOT / path).read_bytes().replace(b'\r\n', b'\n')
-    return blob(revision, path)
+    """Return the blob from the autostart installer's own pinned revision."""
+    installer = (ROOT / "ops/vps/r3-autostart-install.sh").read_text(encoding="utf-8")
+    return blob(PIN.search(installer)[1], path)
 
 
 def configuration(output="/etc/ouf/deploy-snapshots"):
@@ -337,8 +334,15 @@ class ConfigAndDeliveryTests(unittest.TestCase):
                   if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name)
                   and node.targets[0].id in {"MANIFEST", "UNIT_SHA"}}
         manifest = values["MANIFEST"]
-        self.assertEqual(set(manifest), set(expected) | {"tools/semantic_provider_r3/autostart.py",
-                                                       "scripts/autostart-semantic-provider-r3.py"})
+        commit = PIN.search(text)[1]
+        self.assertEqual(commit, PIN.search(operate)[1])
+        self.assertNotEqual(commit, "0" * 40)
+        with generation.git_sources(commit) as sources:
+            graph = generation.ImportClosure(sources)
+            self.assertEqual(set(manifest), graph.close(set(expected) | {generation.AUTOSTART_ENTRY}))
+            for path in sorted(p for p in manifest if p.endswith(".py")):
+                with self.subTest(importer=path):
+                    self.assertEqual(graph.dependencies(path) - manifest.keys(), set())
         for path, digest in manifest.items():
             raw = delivery_blob(path)
             self.assertEqual(hashlib.sha256(raw).hexdigest(), digest, path)
@@ -346,7 +350,6 @@ class ConfigAndDeliveryTests(unittest.TestCase):
                 self.assertEqual(expected[path], digest)
         unit = delivery_blob("ops/vps/systemd/ouf-semantic-r3-autostart.service")
         self.assertEqual(values["UNIT_SHA"], hashlib.sha256(unit).hexdigest())
-        self.assertRegex(text, r"(?m)^C=0{40}$")
         self.assertIn("require(REQUESTED == digest", text)
         self.assertIn("(['daemon-reload'], ['enable', UNIT.name])", text)
         self.assertNotRegex(text, r"systemctl[^\n]*(?:\bstart\b|--now)")
@@ -385,7 +388,8 @@ class InstallerTests(unittest.TestCase):
         tree = ast.parse(python)
         tree.body = tree.body[:-1]  # omit the CLI try/except; call install explicitly
         self.ns = {}
-        with patch.object(sys, "argv", ["installer", "1" * 40, str(ROOT), "plan", ""]):
+        revision = PIN.search(text)[1]
+        with patch.object(sys, "argv", ["installer", revision, str(ROOT), "plan", ""]):
             exec(compile(tree, "r3-autostart-install", "exec"), self.ns)
         source = self.base / "checkout"
         source.mkdir()
@@ -405,7 +409,7 @@ class InstallerTests(unittest.TestCase):
         def command(args):
             if args[0] == "/usr/bin/git":
                 if args[-1] == "HEAD":
-                    return ("1" * 40).encode()
+                    return revision.encode()
                 return self.payload[args[-1].split(":", 1)[1]]
             self.calls.append(args)
             return b""

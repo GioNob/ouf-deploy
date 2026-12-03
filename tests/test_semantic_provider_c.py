@@ -731,9 +731,11 @@ class Contracts(unittest.TestCase):
         rows = re.findall(r"^  fetch (\S+) ([0-9a-f]{64})$", script, re.M)
         self.assertGreater(len(rows), 3)
         candidates = json.loads((ROOT / "tests/fixtures/r3-g3-candidate-source-sha256.json").read_bytes())
-        r3_release = (ROOT / 'ops/vps/r3-install.sh').read_text(encoding='utf-8')
-        r3_sources = set(re.findall(r"^  fetch (\S+) [0-9a-f]{64}$", r3_release, re.M))
-        self.assertLessEqual(candidates.keys(), set(dict(rows)) | r3_sources)
+        r3_release = (ROOT / 'ops/vps/r3-operate.sh').read_text(encoding='utf-8')
+        r3_sources = dict(re.findall(r"^  fetch (\S+) ([0-9a-f]{64})$", r3_release, re.M))
+        self.assertLessEqual(candidates.keys(), dict(rows).keys() | r3_sources.keys())
+        for path in candidates.keys() & r3_sources.keys():
+            self.assertEqual(candidates[path], r3_sources[path], path)
         with tempfile.TemporaryDirectory() as temp:
             for path, expected in rows:
                 raw = subprocess.check_output(["git", "cat-file", "blob", f"{commit[1]}:{path}"], cwd=ROOT)
