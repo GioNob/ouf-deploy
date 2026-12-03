@@ -8,13 +8,14 @@ from pathlib import Path
 import re
 import shutil
 import socket
-from socketserver import StreamRequestHandler, UnixStreamServer
+from socketserver import StreamRequestHandler
 import stat
 import subprocess
 from threading import Thread
 import time
 from unittest.mock import patch
 
+from plan_trace import Descriptors, FD_CHANGES, fd_path
 from tools.semantic_authority_mandates import mandates
 from tools.semantic_lease_kernel_migration import boot_dispatcher as api
 from tools.semantic_lease_kernel_migration import site_composer as composer
@@ -47,6 +48,8 @@ def binary(name):
 
 @contextmanager
 def engine_probe(path, cids):
+    from socketserver import UnixStreamServer
+
     requests = []
     inspect = re.compile(r"/v[0-9]+\.[0-9]+/containers/(" + "|".join(cids) + r")/json")
 
@@ -95,14 +98,21 @@ FD_MUTATIONS = set("write writev pwrite64 pwritev pwritev2 fchmod fchown ftrunca
 def trace_writes(prefix):
     """Read traced path and descriptor mutations, including unlinked temporary files."""
     for trace in prefix.parent.glob(prefix.name + ".*"):
+        descriptors = Descriptors()
         for line in trace.read_text(encoding="utf-8").splitlines():
             call, _, args = line.partition("(")
+            if call in FD_CHANGES or call == "memfd_create":
+                descriptors.record_change(call, args)
+            elif call in ("execve", "execveat") and args.endswith(" = 0"):
+                descriptors = Descriptors()
             if call == "connect":
                 api.need(not re.search(r'sun_path="(?:/var)?/run/docker\.sock"', args), "VM_ENGINE_PROBE_BYPASSED")
             if call in FD_MUTATIONS:
-                target = re.match(r"\d+<(/[^>]+)>", args)
-                if target and target[1] != "/dev/null":
-                    yield Path(target[1].removesuffix(" (deleted)"))
+                path = fd_path(args)
+                # The composer writes the snapshots and sets their mode before sealing them.
+                snapshot_setup = call == "write" or (call == "fchmod" and args.endswith(", 0500) = 0"))
+                if path and path != "/dev/null" and not (snapshot_setup and descriptors.is_snapshot(args, path)):
+                    yield Path(path)
             if call in FILE_MUTATIONS or (call in ("open", "openat", "openat2") and re.search(
                     r"\bO_(?:WRONLY|CREAT|TRUNC|APPEND|TMPFILE)\b", args)):
                 paths = re.findall(r'(?:\d+<(/[^>]+)>,\s*)?"([^"]*)"', args)
@@ -321,7 +331,7 @@ def run(root, source, image):
         pids = inspect(docker, cids)
         scratch = root / "mandate-tmp"
         scratch.mkdir(mode=0o700)
-        trace_calls = ",".join(["%file", "connect", *sorted(FD_MUTATIONS)])
+        trace_calls = ",".join(["%file", "connect", "memfd_create", *sorted(FD_MUTATIONS | FD_CHANGES)])
 
         def compose_trace(invoke, destination, label):
             trace = root / (label + ".trace")
@@ -329,8 +339,10 @@ def run(root, source, image):
             result = subprocess.run([*command, *invoke, "--output-directory", destination], capture_output=True,
                                     env={**os.environ, "TMPDIR": str(scratch)}, timeout=30)
             writes = set(trace_writes(trace))
-            api.need(not list(scratch.iterdir()) and all(path.is_relative_to(destination) or path.is_relative_to(scratch)
-                                                        for path in writes), "VM_COMPOSE_WRITE_SCOPE")
+            outside = sorted(path for path in writes if not (path.is_relative_to(destination)
+                                                             or path.is_relative_to(scratch)))
+            remaining = sorted(scratch.iterdir())
+            api.need(not remaining and not outside, f"VM_COMPOSE_WRITE_SCOPE outside={outside} remaining={remaining}")
             return result, writes
 
         def held(reason, invoke=args):

@@ -3,7 +3,6 @@ import os
 from pathlib import Path
 import runpy
 import signal
-import subprocess
 import sys
 from unittest.mock import patch
 
@@ -35,14 +34,16 @@ def issuer(root, pid, script, args):
 
 
 def driver_at_claim(root, script):
-    launch = subprocess.Popen
+    from tools.semantic_g3_window.controllers import Commands
 
-    def trace_launch(argv, *args, **kwargs):
-        if len(argv) > 7 and Path(argv[6]).name == ISSUER and "--apply" in argv:
-            argv = [*argv[:6], __file__, "issuer", root, str(os.getpid()), *argv[6:]]
-        return launch(argv, *args, **kwargs)
+    run_bound = Commands.run_bound
 
-    with patch.object(subprocess, "Popen", side_effect=trace_launch):
+    def trace_launch(commands, ref, argv, **kwargs):
+        if len(argv) > 3 and argv[:2] == ["-I", "-B"] and Path(argv[2]).name == ISSUER and "--apply" in argv[3:]:
+            argv = [*argv[:2], __file__, "issuer", root, str(os.getpid()), *argv[2:]]
+        return run_bound(commands, ref, argv, **kwargs)
+
+    with patch.object(Commands, "run_bound", trace_launch):
         runpy.run_path(script, run_name="__main__")
 
 

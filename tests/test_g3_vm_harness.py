@@ -3,7 +3,7 @@ import hashlib
 import json
 from contextlib import contextmanager, nullcontext, redirect_stdout
 from io import StringIO
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import stat
 import subprocess
 import sys
@@ -121,6 +121,51 @@ class PlanTraceTests(unittest.TestCase):
         self.assertTrue(self.trace.read_only(True, self.summarize(created, written)))
         self.assertFalse(self.trace.read_only(True, self.summarize(written)))
 
+    def test_stat_uses_the_returned_structure_even_with_a_lookalike_fd_path(self):
+        for name, prefix, suffix in (('fstat', '', ''), ('newfstatat', '"", ', ', AT_EMPTY_PATH')):
+            for path_inode, stat_inode in ((21, 22), (22, 21)):
+                with self.subTest(name=name, path_inode=path_inode, stat_inode=stat_inode):
+                    result = self.summarize(
+                        '100 openat(AT_FDCWD, "/tmp", O_RDWR|O_TMPFILE, 0600) = 3</tmp/#2>(deleted)',
+                        f'106 {name}(8</tmp/st_dev=makedev(0, 7), st_ino={path_inode}>, {prefix}'
+                        f'{{st_dev=makedev(0, 7), st_ino={stat_inode}, st_mode=S_IFREG|0755}}{suffix}) = 0',
+                        '106 execve("/proc/self/fd/8", ["reader"], []) = 0',
+                        '106 write(1</tmp/#2>(deleted), "extra", 5) = 5',
+                    )
+                    self.assertEqual(self.trace.read_only(True, result), stat_inode == 21)
+
+    def test_unshare_copies_the_descriptor_table_and_isolates_later_changes(self):
+        for unshare, target, allowed in (
+            ('CLONE_FILES) = 0', '/proc/self/fd/8', False),
+            ('CLONE_FILES) = 0', '/proc/110/fd/8', True),
+            ('CLONE_FILES) = -1 EPERM (Operation not permitted)', '/proc/self/fd/8', True),
+            ('CLONE_FILES|CLONE_FS) = 0', '/proc/111/fd/8', False),
+        ):
+            with self.subTest(unshare=unshare, target=target):
+                result = self.summarize(
+                    '100 openat(AT_FDCWD, "/tmp", O_RDWR|O_TMPFILE, 0600) = 3</tmp/#2>(deleted)',
+                    '110 fstat(8</old>, {st_dev=makedev(0, 7), st_ino=22, st_mode=S_IFREG|0755}) = 0',
+                    '110 clone(child_stack=NULL, flags=CLONE_FILES|SIGCHLD) = 111',
+                    f'111 unshare({unshare}',
+                    '110 close(8</old>) = 0',
+                    '110 fstat(8</approved>, {st_dev=makedev(0, 7), st_ino=21, st_mode=S_IFREG|0755}) = 0',
+                    f'111 execve("{target}", ["reader"], []) = 0',
+                    '111 write(1</tmp/#2>(deleted), "extra", 5) = 5',
+                )
+                self.assertEqual(self.trace.read_only(True, result), allowed)
+
+    def test_unshare_keeps_the_identity_already_seen_in_the_shared_table(self):
+        result = self.summarize(
+            '100 openat(AT_FDCWD, "/tmp", O_RDWR|O_TMPFILE, 0600) = 3</tmp/#2>(deleted)',
+            '110 fstat(8</approved>, {st_dev=makedev(0, 7), st_ino=21, st_mode=S_IFREG|0755}) = 0',
+            '110 clone(child_stack=NULL, flags=CLONE_FILES|SIGCHLD) = 111',
+            '111 unshare(CLONE_FILES) = 0',
+            '110 close(8</approved>) = 0',
+            '111 execveat(8</approved>, "", ["reader"], [], AT_EMPTY_PATH) = 0',
+            '111 write(1</tmp/#2>(deleted), "extra", 5) = 5',
+        )
+        self.assertTrue(self.trace.read_only(True, result))
+
     def test_path_exec_cannot_borrow_identity_from_post_trace_stat(self):
         # The approved inode can be back at this pathname after a different
         # executable has used it. The trace has no identity for that exec.
@@ -164,6 +209,123 @@ class PlanTraceTests(unittest.TestCase):
                                          '102 write(4<UNIX-STREAM:[333->444]>, "POST /example HTTP/1.1\\r\\n", 99) = 99')
                 self.assertEqual(summary['dockerOtherWrites'], 0)
                 self.assertTrue(self.trace.read_only(True, summary))
+
+
+class ComposeTraceTests(unittest.TestCase):
+    def test_only_mutations_of_traced_snapshots_are_exempt(self):
+        self.enterContext(patch.object(sys, 'path', [str(VM / 'g3'), str(VM.parents[1]), *sys.path]))
+        import compose_site
+
+        self.enterContext(patch.object(compose_site, 'Path', PurePosixPath))
+        trace_writes = compose_site.trace_writes
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        trace = root / 'compose.trace'
+        launcher = '/memfd:ouf-g3-observer'
+        executable = '/memfd:ouf-g3-executable'
+        trace.with_suffix('.trace.100').write_text(
+            f'memfd_create("ouf-g3-observer", MFD_CLOEXEC|MFD_ALLOW_SEALING) = 4<{launcher}>(deleted)\n'
+            f'write(4<{launcher}>(deleted), "bytes", 5) = 5\n'
+            f'fchmod(4<{launcher}>(deleted), 0500) = 0\n'
+            f'memfd_create("ouf-g3-executable", MFD_CLOEXEC|MFD_ALLOW_SEALING) = 6<{executable}>(deleted)\n'
+            f'write(6<{executable}>(deleted), "bytes", 5) = 5\n'
+            f'fchmod(6<{executable}>(deleted), 0500) = 0\n'
+            'openat(AT_FDCWD, "/scratch", O_RDWR|O_TMPFILE, 0600) = 8</scratch/#123>(deleted)\n'
+            'write(8</scratch/#123>(deleted), "OpenSSL version", 15) = 15\n'
+            'write(1</outside/unexpected>, "bytes", 5) = 5\n', encoding='ascii')
+        self.assertCountEqual(trace_writes(trace), map(PurePosixPath, ('/scratch', '/scratch/#123', '/outside/unexpected')))
+
+        trace.with_suffix('.trace.101').write_text(
+            f'write(6<{executable}>(deleted), "bytes", 5) = 5\n'
+            f'memfd_create("ouf-g3-observer", MFD_ALLOW_SEALING) = 4<{launcher}>(deleted)\n'
+            f'close(4<{launcher}>(deleted)) = 0\n'
+            f'write(4<{launcher}>(deleted), "bytes", 5) = 5\n', encoding='ascii')
+        self.assertCountEqual(trace_writes(trace), map(PurePosixPath, (
+            '/scratch', '/scratch/#123', '/outside/unexpected', executable, launcher)))
+
+
+class NativeLaunchTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.object(sys, 'path', [str(VM / 'g3'), str(VM.parents[1]), *sys.path]))
+        self.enterContext(patch.object(sys, 'argv', []))
+
+    def test_native_test_hooks_preserve_the_verified_python_launch(self):
+        import issuer_cut
+        import window_start
+        from tools.semantic_g3_window.controllers import Commands
+
+        commands = Commands(None, 42)
+        ref = {'path': '/usr/bin/python3', 'sha256': 'a' * 64}
+        binary = Mock(**{'fileno.return_value': 81})
+        self.enterContext(patch('tools.semantic_g3_window.controllers.verified_executable',
+                                return_value=nullcontext((binary, ref['sha256']))))
+        run = self.enterContext(patch.object(commands, 'run', return_value=b'{}'))
+        root = '/vm'
+        script = '/delivery/scripts/g3-window.py'
+        for fixture, entry, name, apply, unchanged, prefix in (
+            (issuer_cut, lambda: issuer_cut.driver_at_claim(root, script), issuer_cut.ISSUER,
+             ['--apply'], ['--plan'], ['issuer', root, '100']),
+            (window_start, lambda: window_start.driver(script, ['apply', 'start']), window_start.OPERATE,
+             ['--plan', '--action', 'start'], ['--apply', '--action', 'stop'], ['operate']),
+        ):
+            target = Path('/delivery/scripts') / name
+            wrapper = fixture.__file__
+
+            def execute(*_, **__):
+                for flags in (apply, unchanged):
+                    commands.run_bound(ref, ['-I', '-B', target, *flags], pass_fds=(14,), allow_held=True)
+
+            with self.subTest(script=name), patch.object(fixture.runpy, 'run_path', side_effect=execute), \
+                    patch.object(issuer_cut.os, 'getpid', return_value=100):
+                run.reset_mock()
+                entry()
+                wrapped, original = run.call_args_list
+                for call, expected in ((wrapped, [wrapper, *prefix, target, *apply]),
+                                       (original, [target, *unchanged])):
+                    argv, = call.args
+                    self.assertEqual(argv[:2], ['/bin/bash', '-c'])
+                    self.assertEqual(argv[3:], [ref['path'], '/proc/self/fd/81', '-I', '-B', *expected])
+                    self.assertEqual(call.kwargs, {'pass_fds': (14, 81), 'allow_held': True})
+
+    def test_guest_observer_retains_version_checks_and_executes_openssl_by_descriptor(self):
+        import live_observer
+        from tools.semantic_lease_kernel_migration import g3_observer
+
+        config = {'path': '/vm/observer.json', 'sha256': 'a' * 64}
+        openssl = {'path': '/usr/bin/openssl', 'sha256': 'b' * 64, 'version': '3.0.1'}
+        verifier = live_observer.mandates.MandateAuthenticator
+        binary_open = False
+
+        @contextmanager
+        def verify_binary(*args, **kwargs):
+            nonlocal binary_open
+            binary_open = True
+            try:
+                yield SimpleNamespace(fileno=lambda: 12), openssl['sha256']
+            finally:
+                binary_open = False
+
+        def observe(args):
+            self.assertTrue(binary_open)
+            self.assertEqual(args, ['--configuration', config['path'], '--configuration-sha256',
+                                    config['sha256'], 'observe', 'head'])
+            fixture = live_observer.mandates.MandateAuthenticator
+            self.assertEqual(fixture.__new__(fixture).executable(), '/proc/100/fd/12')
+            return 0
+
+        _, _, _, entry, *args = live_observer.pinned_observer_args(config)
+        raw = live_observer.api.canonical({'opensslBinding': openssl})
+        with (patch.object(sys, 'argv', ['-c', *args, 'observe', 'head']),
+              patch.object(live_observer.api, 'private', return_value=raw) as custody,
+              patch.object(live_observer, 'verified_executable', side_effect=verify_binary) as verified,
+              patch.object(live_observer.os, 'getpid', return_value=100),
+              patch.object(verifier, 'executable', return_value=openssl['path']) as legacy,
+              patch.object(g3_observer, 'main', side_effect=observe), self.assertRaises(SystemExit) as result):
+            exec(entry, {})
+        self.assertEqual(result.exception.code, 0)
+        self.assertIs(live_observer.mandates.MandateAuthenticator, verifier)
+        custody.assert_called_once_with(config['path'], config['sha256'])
+        verified.assert_called_once_with(openssl, limit=64_000_000, snapshot=False)
+        legacy.assert_called_once_with()
 
 
 class ReceiptTests(unittest.TestCase):

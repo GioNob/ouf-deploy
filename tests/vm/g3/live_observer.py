@@ -1,10 +1,12 @@
 """Disposable signed R3 inputs for the live observer on the VM."""
+import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
 import time
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 from observe import G3_STATUS, ROOT, ROLES, SUPERVISOR, boot_id, command, load, snapshot
 import plan_trace
@@ -12,7 +14,7 @@ from signing import generate_key
 from tools.semantic_authority_mandates import mandates
 from tools.semantic_lease_kernel_migration import boot_dispatcher as api, g3_contract as g, g3_reconcile
 from tools.semantic_lease_kernel_migration import g3_observer_locks as locks
-from tools.semantic_lease_kernel_migration.site_composer import observer_script
+from tools.semantic_lease_kernel_migration.site_composer import observer_script, verified_executable
 from tools.semantic_provider_operation import authorization as a
 from tools.semantic_provider_r3 import install_common as i
 
@@ -64,6 +66,29 @@ def stage(owner, cids):
 def observer_args(config):
     return ['-I', '-B', str(SOURCE / 'scripts/observe-semantic-lease-kernel-g3.py'),
             '--configuration', config['path'], '--configuration-sha256', config['sha256']]
+
+
+def pinned_observer_args(config):
+    entry = ('import sys; sys.path[:0] = sys.argv[1:3]; '
+             'from live_observer import observe_with_pinned_openssl; '
+             'raise SystemExit(observe_with_pinned_openssl(*sys.argv[3:]))')
+    return ['-I', '-B', '-c', entry, str(ROOT), str(SOURCE), config['path'], config['sha256']]
+
+
+def observe_with_pinned_openssl(config_path, config_digest, *args):
+    from tools.semantic_lease_kernel_migration import g3_observer
+
+    config = api.document(api.private(config_path, config_digest))
+    # Keep the real verifier and its budget checks. The legacy version probe
+    # needs a procfd exec so the trace can identify the writer of its spool.
+    with verified_executable(config['opensslBinding'], limit=64_000_000, snapshot=False) as (binary, _):
+        class FixtureAuthenticator(mandates.MandateAuthenticator):
+            def executable(self):
+                super().executable()
+                return f'/proc/{os.getpid()}/fd/{binary.fileno()}'
+
+        with patch.object(mandates, 'MandateAuthenticator', FixtureAuthenticator):
+            return g3_observer.main(['--configuration', config_path, '--configuration-sha256', config_digest, *args])
 
 
 def sign(config, key, payload, destination, *, key_ref=KEY_REF):
@@ -130,7 +155,7 @@ def publish(config, anchor, owner, footprint, cids):
                       'publicKey': public.hex(), 'state': 'ACTIVE',
                       'notBefore': now - 60, 'expiresAt': now + 3600}]})
         config_ref = put(CONFIG, config)
-        api.write_once(LAUNCHER, observer_script(python, observer_args(config_ref)))
+        api.write_once(LAUNCHER, observer_script(python, pinned_observer_args(config_ref)))
         LAUNCHER.chmod(0o755)
         owner.update(reconcileObserver=bind(LAUNCHER))
         owner_ref = put(ROOT / 'owner', owner)

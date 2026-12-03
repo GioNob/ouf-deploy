@@ -461,7 +461,7 @@ def interrupt_issue(digest, boundary):
     script = ROOT / "delivered" / pin / "scripts/g3-window.py"
     result = subprocess.run([sys.executable, "-I", "-B", ROOT / "issuer_cut.py", boundary, ROOT,
                              script, WINDOW, digest], timeout=60)
-    api.need(result.returncode == -signal.SIGKILL, "VM_ISSUER_CUT_MISSED")
+    api.need(result.returncode == -signal.SIGKILL, f"VM_ISSUER_CUT_MISSED {boundary} returncode={result.returncode}")
 
 
 def before_reboot(signed):

@@ -5,7 +5,6 @@ import os
 from pathlib import Path
 import runpy
 import ssl
-import subprocess
 import sys
 from threading import Thread
 from unittest.mock import patch
@@ -44,22 +43,23 @@ def operate(script, args):
 
 def driver(script, args):
     from tools.semantic_g3_window import cli
+    from tools.semantic_g3_window.controllers import Commands
 
-    launch = subprocess.Popen
+    run_bound = Commands.run_bound
     window = cli.Window
 
     def bounded_window(value, *, budget_seconds=None):
         budget = DRIVER_BUDGET_SECONDS if budget_seconds is None else min(DRIVER_BUDGET_SECONDS, budget_seconds)
         return window(value, budget_seconds=budget)
 
-    def invoke(argv, *args, **kwargs):
-        if len(argv) > 7 and Path(argv[6]).name == OPERATE and "--action" in argv \
+    def invoke(commands, ref, argv, **kwargs):
+        if len(argv) > 3 and argv[:2] == ["-I", "-B"] and Path(argv[2]).name == OPERATE and "--action" in argv \
                 and argv[argv.index("--action") + 1] == "start":
-            argv = [*argv[:6], __file__, "operate", *argv[6:]]
-        return launch(argv, *args, **kwargs)
+            argv = [*argv[:2], __file__, "operate", *argv[2:]]
+        return run_bound(commands, ref, argv, **kwargs)
 
     sys.argv = [script, *args]
-    with patch.object(cli, "Window", bounded_window), patch.object(subprocess, "Popen", side_effect=invoke):
+    with patch.object(cli, "Window", bounded_window), patch.object(Commands, "run_bound", invoke):
         runpy.run_path(script, run_name="__main__")
 
 

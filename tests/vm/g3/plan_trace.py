@@ -14,12 +14,19 @@ FILE_CHANGES = {'creat', 'mkdir', 'mkdirat', 'rmdir', 'unlink', 'unlinkat', 'ren
                 'chown', 'lchown', 'fchownat', 'truncate', 'mknod', 'mknodat', 'utime', 'utimes',
                 'futimesat', 'utimensat', 'setxattr', 'lsetxattr', 'removexattr', 'lremovexattr'}
 FD_CHANGES = {'close', 'close_range', 'dup2', 'dup3'}
-TRACE = ','.join(('%file', 'fstat', 'memfd_create', 'connect', 'clone', 'clone3', 'exit', 'exit_group',
+TRACE = ','.join(('%file', 'fstat', 'memfd_create', 'connect', 'clone', 'clone3', 'fork', 'vfork',
+                  'unshare', 'exit', 'exit_group',
                   *sorted(FD_CHANGES | WRITES)))
 QUOTED = re.compile(r'"([^"\\]*)"')
 DESCRIPTOR_EXEC = re.compile(r'/proc/(self|[1-9][0-9]*)/fd/([0-9]+)')
-EXEC_AT = re.compile(r'^(\d+)(?:<[^>]+>[^,]*)?, "", .*\bAT_EMPTY_PATH\) = 0$')
-FD_STAT = re.compile(r'\bst_dev=makedev\((\w+), (\w+)\), st_ino=(\d+)\b')
+FD_ARGUMENT = r'(\d+)(?:<.*>(?:\(deleted\))?)?'
+EXEC_AT = re.compile(FD_ARGUMENT + r', "", .*\bAT_EMPTY_PATH\) = 0$')
+STAT_STRUCT = r'\{st_dev=makedev\((\w+), (\w+)\), st_ino=(\d+), st_mode=[^{}]+\}'
+FD_STAT = {
+    'fstat': re.compile(FD_ARGUMENT + r', ' + STAT_STRUCT + r'\) = 0'),
+    'newfstatat': re.compile(FD_ARGUMENT + r', "", ' + STAT_STRUCT + r', AT_EMPTY_PATH\) = 0'),
+}
+FD_RANGE = re.compile(r'^(\d+), (\d+|~0U), ([A-Z0-9_|]+)\) = 0$')
 ANONYMOUS_EXECUTABLES = {'ouf-g3-observer', 'ouf-g3-executable'}
 UNIX_FD = re.compile(r'^\d+<UNIX-STREAM:\[(\d+)')
 UNIX_PATH = re.compile(r'\bsun_path="([^"\\]+)"')
@@ -77,23 +84,54 @@ def pinned_reader_identities(paths):
         yield identities
 
 
-def executable_identity(pid, name, args, descriptors):
+def executable_identity(pid, name, args, tables):
     if name == 'execveat':
         match = EXEC_AT.match(args)
-        return descriptors.get((pid, int(match[1]))) if match else None
+        return tables[pid].identities.get(int(match[1])) if match else None
     path = QUOTED.match(args)
     if path and (match := DESCRIPTOR_EXEC.fullmatch(path[1])):
         owner, fd = match.groups()
-        return descriptors.get((pid if owner == 'self' else owner, int(fd)))
+        table = tables.get(pid if owner == 'self' else owner)
+        return table.identities.get(int(fd)) if table is not None else None
     # A successful pathname exec in strace carries no device or inode.
     return None
 
 
-def discard_fds(owner, first, last, descriptors, anonymous):
-    for records in (descriptors, anonymous):
-        for key in list(records):
-            if key[0] == owner and first <= key[1] <= last:
-                del records[key]
+class Descriptors:
+    def __init__(self):
+        self.identities = {}
+        self.snapshots = {}
+
+    def copy(self):
+        result = Descriptors()
+        result.identities = self.identities.copy()
+        result.snapshots = self.snapshots.copy()
+        return result
+
+    def discard(self, first, last):
+        for records in (self.identities, self.snapshots):
+            for fd in list(records):
+                if first <= fd <= last:
+                    del records[fd]
+
+    def record_change(self, name, args):
+        if name == 'memfd_create':
+            label = QUOTED.match(args)
+            result = args.rsplit(' = ', 1)[-1]
+            if label and label[1] in ANONYMOUS_EXECUTABLES and fd_path(result) == '/memfd:' + label[1]:
+                self.snapshots[int(result.split('<', 1)[0])] = fd_path(result)
+        elif name == 'close_range':
+            if (match := FD_RANGE.fullmatch(args)) and 'CLOSE_RANGE_CLOEXEC' not in match[3].split('|'):
+                first, last, _ = match.groups()
+                self.discard(int(first), int(last) if last.isdigit() else float('inf'))
+        elif name in FD_CHANGES:
+            target = args if name == 'close' else args.rsplit(' = ', 1)[-1]
+            if match := re.match(r'\d+', target):
+                fd = int(match[0])
+                self.discard(fd, fd)
+
+    def is_snapshot(self, args, path):
+        return self.snapshots.get(int(args.split('<', 1)[0])) == path
 
 
 def effects(lines, socket_path, cids, approved_identities):
@@ -101,52 +139,40 @@ def effects(lines, socket_path, cids, approved_identities):
     if engine_identity is None:
         raise ValueError('VM_PLAN_DOCKER_SOCKET_UNPROVEN')
     engine_sockets = set()
-    programs, thread_parents = {}, {}
-    descriptors, anonymous, fd_owners = {}, {}, {}
+    programs, tables = {}, {}
     reader_spools, probes = set(), set()
     engine_writes, writable_opens, file_changes, file_writes = [], [], [], []
     for pid, name, args in calls(lines):
-        owner = fd_owners.get(pid, pid)
+        descriptors = tables.get(pid)
+        if descriptors is None:
+            descriptors = tables[pid] = Descriptors()
         if name in {'execve', 'execveat'} and args.endswith(' = 0'):
-            programs[pid] = executable_identity(owner, name, args, descriptors)
-            # Exec can close descriptors marked CLOEXEC. New evidence is required.
-            if owner == pid:
-                discard_fds(owner, 0, float('inf'), descriptors, anonymous)
-            fd_owners.pop(pid, None)
-            thread_parents.pop(pid, None)
-        elif name in {'clone', 'clone3'}:
+            programs[pid] = executable_identity(pid, name, args, tables)
+            # Exec detaches the table and can close descriptors marked CLOEXEC.
+            tables[pid] = Descriptors()
+        elif name in {'clone', 'clone3', 'fork', 'vfork'}:
             if match := re.search(r' = ([1-9][0-9]*)$', args):
-                if 'CLONE_THREAD' in args:
-                    thread_parents[match[1]] = pid
-                if 'CLONE_FILES' in args:
-                    fd_owners[match[1]] = owner
+                child = match[1]
+                # With vfork the child may already have executed before the parent resumes.
+                if child not in tables:
+                    tables[child] = descriptors if 'CLONE_FILES' in args else descriptors.copy()
+                    if 'CLONE_THREAD' in args:
+                        programs[child] = programs.get(pid)
+        elif name == 'unshare' and args.endswith(') = 0'):
+            if 'CLONE_FILES' in args.removesuffix(') = 0').split('|'):
+                tables[pid] = descriptors.copy()
         elif name in {'exit', 'exit_group'}:
-            if owner == pid:
-                discard_fds(owner, 0, float('inf'), descriptors, anonymous)
             programs.pop(pid, None)
-            fd_owners.pop(pid, None)
-            thread_parents.pop(pid, None)
-        elif name == 'fstat' or (name == 'newfstatat' and re.match(r'^\d+[^,]*, "", .*AT_EMPTY_PATH', args)):
-            fd = re.match(r'^\d+', args)
-            if fd and args.endswith(' = 0') and (match := FD_STAT.search(args)):
-                major, minor, inode = match.groups()
-                descriptors[owner, int(fd[0])] = (os.makedev(int(major, 0), int(minor, 0)), int(inode))
-        elif name in FD_CHANGES:
-            numbers = re.match(r'^(\d+)(?:<[^>]*>[^,)]*)?(?:,\s*(\d+|~0U))?', args)
-            if numbers:
-                first, second = numbers.groups()
-                if name == 'close':
-                    discard_fds(owner, int(first), int(first), descriptors, anonymous)
-                elif name == 'close_range' and second:
-                    discard_fds(owner, int(first), int(second) if second.isdigit() else float('inf'),
-                                descriptors, anonymous)
-                elif second:
-                    discard_fds(owner, int(second), int(second), descriptors, anonymous)
-        elif name == 'memfd_create':
-            label = QUOTED.match(args)
-            result = args.rsplit(' = ', 1)[-1]
-            if label and label[1] in ANONYMOUS_EXECUTABLES and fd_path(result) == '/memfd:' + label[1]:
-                anonymous[owner, int(result.split('<', 1)[0])] = fd_path(result)
+            tables.pop(pid, None)
+        elif name in FD_STAT:
+            if match := FD_STAT[name].fullmatch(args):
+                fd, major, minor, inode = match.groups()
+                descriptors.identities[int(fd)] = (os.makedev(int(major, 0), int(minor, 0)), int(inode))
+        elif name in FD_CHANGES or name == 'memfd_create':
+            if name == 'close_range' and (match := FD_RANGE.fullmatch(args)) \
+                    and 'CLOSE_RANGE_UNSHARE' in match[3].split('|'):
+                descriptors = tables[pid] = descriptors.copy()
+            descriptors.record_change(name, args)
         elif name == 'connect':
             path = UNIX_PATH.search(args)
             if path and socket_identity(path[1]) == engine_identity:
@@ -159,15 +185,11 @@ def effects(lines, socket_path, cids, approved_identities):
             if match := UNIX_FD.match(args):
                 engine_writes.append((match[1], name, args))
             elif path := fd_path(args):
-                fd = int(args.split('<', 1)[0])
-                if anonymous.get((owner, fd)) == path:
+                if descriptors.is_snapshot(args, path):
                     continue
                 legacy_spool = False
                 if path.startswith('/tmp/#') and args.startswith('1<'):
-                    writer = pid
-                    while writer in thread_parents:
-                        writer = thread_parents[writer]
-                    if programs.get(writer) in approved_identities:
+                    if programs.get(pid) in approved_identities:
                         reader_spools.add(path)
                         legacy_spool = True
                 file_writes.append((path, legacy_spool))
