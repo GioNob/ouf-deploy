@@ -1,5 +1,5 @@
 """R3 lifecycle contracts; optional Linux/root real-wrapper integration."""
-from contextlib import nullcontext, redirect_stdout
+from contextlib import contextmanager, nullcontext, redirect_stdout
 import copy
 import io
 import json
@@ -117,7 +117,10 @@ class FailedRoleStop(unittest.TestCase):
                              lockFile="/guard", coordinationJournal="/lease")
         nft = {"path": self.args.nft, "sha256": self.args.nft_sha256}
         self.sup = {"coordinator": dict(commonLockPath="/guard", journalPath="/lease", nftBinding=nft)}
-        self.profile = dict(policy={"tableName": "ouf_r3_southbound"}, bundleHash=self.epoch["bundleHash"],
+        self.profile = dict(policy={"tableName": "ouf_r3_southbound",
+                                   "attachments": [{"ifindex": 749, "interface": "veth-test"}]},
+                            namespaceLinks=[{"interface": "eth0", "ifindex": 2, "hostIfindex": 749}],
+                            bundleHash=self.epoch["bundleHash"],
                             expectedFootprint="f" * 64)
         grant = {**stable, **self.template, "operationBinding": binding, "evidenceBinding": {},
                  "profile": self.profile, "runtimeBinding": {"root": "/runc"},
@@ -140,7 +143,7 @@ class FailedRoleStop(unittest.TestCase):
         self.gate.coord = SimpleNamespace(hold_lock=nullcontext, owner=SimpleNamespace(configuration={}),
             journal=lambda: self.current["lease"], sets=lambda: ())
         self.gate.record = lambda: record.copy()
-        self.gate.publish = Mock(side_effect=lambda old, new: record.update(new))
+        self.publish = self.gate.publish = Mock(side_effect=lambda old, new: record.update(new))
         self.gate.backend = self.backend = Mock()
         self.backend.generation_alive.return_value = False
         self.backend.footprint.return_value = self.profile["expectedFootprint"]
@@ -168,6 +171,150 @@ class FailedRoleStop(unittest.TestCase):
         O.observe_stop_residue(args, self.runtime, self.cfg, self.head, self.epochs, self.sup,
                               "boot", snapshot, lambda: self.head, stop_cleanup)
         return snapshot
+
+    def numeric_ifindexes(self):
+        matches = [{"match": {"left": {"meta": {"key": key}}, "op": "==", "right": "veth-test"}}
+                   for key in ("iif", "oif")]
+        self.kernel_tables["bridge"]["nftables"].append({"rule": {"chain": "guard_forward", "expr": matches}})
+        named = copy.deepcopy(self.kernel_tables)
+        self.backend.footprint.side_effect = lambda value: self.profile["expectedFootprint"] if value == named else "0" * 64
+        matches[0]["match"]["right"] = "749"
+        matches[1]["match"]["right"] = 749
+        self.backend.run.return_value = '[{"ifindex":1,"ifname":"lo"}]'
+        return [expr["match"] for expr in matches]
+
+    def approved_stop(self):
+        before = self.observe(self.args)
+        stopped = successful("stop", self.current)
+        for key in ("tables", "candidates"):
+            self.current[key]["adapter"] = stopped[key]["adapter"]
+        return before
+
+    def approved_stop_with_numeric_ifindexes(self):
+        self.numeric_ifindexes()
+        return self.approved_stop()
+
+    def cleanup_with_second_lock(self, before, on_enter):
+        acquisitions = 0
+
+        @contextmanager
+        def lock():
+            nonlocal acquisitions
+            acquisitions += 1
+            if acquisitions == 2:
+                on_enter()
+            yield
+
+        with patch.object(self.gate.coord, "hold_lock", lock):
+            return self.observe(self.args, stop_cleanup=before)
+
+    def test_normalizes_missing_ifindexes_during_plan_and_owner_rollback(self):
+        before = self.approved_stop_with_numeric_ifindexes()
+        self.assertIs(before["failedRoleTables"]["normalizationRequired"], True)
+        self.assertEqual(self.kernel_tables["bridge"]["nftables"][-1]["rule"]["expr"][0]["match"]["right"], "749")
+        observed = self.observe(self.args, stop_cleanup=before)
+        self.assertEqual(observed["failedRoleTables"], before["failedRoleTables"])
+        self.assertEqual(self.backend.run.call_count, 3)
+        self.backend.run.assert_called_with("ip", ["-j", "link", "show"])
+        self.backend.remove.assert_called_once_with()
+        self.assertEqual(self.gate.record()["state"], "ROLLED_BACK")
+
+    def test_numeric_ifindexes_do_not_explain_other_table_drift(self):
+        self.numeric_ifindexes()[0]["op"] = "!="
+        with self.assertRaisesRegex(O.A.OperationDenied, "R3_FAILED_ROLE_TABLES_DRIFT"):
+            self.observe(self.args)
+        self.backend.remove.assert_not_called()
+
+    def test_unregistered_ifindex_is_held(self):
+        self.numeric_ifindexes()[0]["right"] = "750"
+        with self.assertRaisesRegex(O.A.OperationDenied, "R3_FAILED_ROLE_TABLES_DRIFT"):
+            self.observe(self.args)
+        self.backend.run.assert_not_called()
+        self.backend.remove.assert_not_called()
+
+    def test_live_registered_name_or_index_is_held(self):
+        self.numeric_ifindexes()
+        for link in ({"ifindex": 900, "ifname": "veth-test"}, {"ifindex": 749, "ifname": "veth-other"}):
+            with self.subTest(link=link):
+                self.backend.run.return_value = json.dumps([link])
+                with self.assertRaisesRegex(O.A.OperationDenied, "R3_FAILED_ROLE_TABLES_DRIFT"):
+                    self.observe(self.args)
+        self.backend.remove.assert_not_called()
+
+    def test_unproven_interface_listing_is_held(self):
+        self.numeric_ifindexes()
+        self.backend.run.side_effect = RuntimeError("NATIVE_OPERATION_UNPROVEN")
+        with self.assertRaisesRegex(O.A.OperationDenied, "R3_FAILED_ROLE_TABLES_DRIFT"):
+            self.observe(self.args)
+        self.backend.remove.assert_not_called()
+
+    def test_rollback_rechecks_ifindex_absence_before_removal(self):
+        before = self.approved_stop_with_numeric_ifindexes()
+        self.backend.run.side_effect = [self.backend.run.return_value, '[{"ifindex":749,"ifname":"veth-test"}]']
+        with self.assertRaisesRegex(O.A.OperationDenied, "R3_FAILED_ROLE_TABLES_DRIFT"):
+            self.observe(self.args, stop_cleanup=before)
+        self.backend.remove.assert_not_called()
+        self.assertEqual(self.gate.record()["state"], "PROTECTED")
+
+    def test_rollback_checks_approved_absence_even_when_nft_renders_names_again(self):
+        matches = self.numeric_ifindexes()
+        before = self.approved_stop()
+
+        def reuse_host_interface():
+            for match in matches:
+                match["right"] = "veth-test"
+            self.backend.run.return_value = '[{"ifindex":749,"ifname":"veth-test"}]'
+
+        with self.assertRaisesRegex(O.A.OperationDenied, "R3_FAILED_ROLE_TABLES_DRIFT"):
+            self.cleanup_with_second_lock(before, reuse_host_interface)
+        self.assertEqual(self.backend.run.call_count, 3)
+        self.publish.assert_not_called()
+        self.backend.remove.assert_not_called()
+
+    def test_rollback_accepts_name_rendering_if_interfaces_remain_absent(self):
+        matches = self.numeric_ifindexes()
+        before = self.approved_stop()
+        for match in matches:
+            match["right"] = "veth-test"
+
+        observed = self.observe(self.args, stop_cleanup=before)
+        self.assertEqual(observed["failedRoleTables"], before["failedRoleTables"])
+        self.assertEqual(self.backend.run.call_count, 2)
+        self.backend.remove.assert_called_once_with()
+
+    def test_rollback_holds_if_both_tables_vanish_between_locks(self):
+        before = self.approved_stop()
+
+        def lose_table_pair():
+            self.kernel_tables = None
+
+        with self.assertRaisesRegex(O.A.OperationDenied, "R3_FAILED_ROLE_TABLES_DRIFT"):
+            self.cleanup_with_second_lock(before, lose_table_pair)
+        self.publish.assert_not_called()
+        self.backend.remove.assert_not_called()
+        self.assertEqual(self.gate.record()["state"], "PROTECTED")
+
+    def test_rollback_rejects_record_drift_between_locks(self):
+        before = self.approved_stop()
+        changed = dict(self.gate.record(), state="REMOVING")
+
+        def change_record():
+            self.gate.record = lambda: changed.copy()
+
+        with self.assertRaisesRegex(O.A.OperationDenied, "R3_FAILED_ROLE_TABLES_DRIFT"):
+            self.cleanup_with_second_lock(before, change_record)
+        self.publish.assert_not_called()
+        self.backend.remove.assert_not_called()
+
+    def test_rollback_rejects_record_drift_since_approval(self):
+        before = self.approved_stop()
+        changed = dict(self.gate.record(), state="REMOVING")
+        self.gate.record = lambda: changed.copy()
+
+        with self.assertRaisesRegex(O.A.OperationDenied, "R3_FAILED_ROLE_TABLES_DRIFT"):
+            self.observe(self.args, stop_cleanup=before)
+        self.publish.assert_not_called()
+        self.backend.remove.assert_not_called()
 
     def test_apply_stops_only_adapter_then_rolls_back_southbound_with_its_owner(self):
         before = self.observe(self.args)
@@ -1026,8 +1173,8 @@ class DockerRestartPolicyTests(unittest.TestCase):
 
 
 def load_tests(loader, tests, pattern):
-    return unittest.TestSuite([loader.loadTestsFromTestCase(PortableTests), loader.loadTestsFromTestCase(NativeTests),
-                              loader.loadTestsFromTestCase(DockerRestartPolicyTests)])
+    return unittest.TestSuite(loader.loadTestsFromTestCase(case) for case in (
+        FailedRoleStop, PortableTests, NativeTests, DockerRestartPolicyTests))
 
 
 if __name__ == '__main__':

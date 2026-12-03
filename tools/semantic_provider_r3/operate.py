@@ -792,10 +792,10 @@ def observe_stop_residue(args, runtime, cfg, head, epochs, sup, boot, snapshot, 
     require(epoch is not None and all(epoch[k] == failed["epoch"][k] for k in ("epoch", "bootId", "state", "failure"))
             and epoch["authorizationSha256"] == head["sha256"]
             and epoch["configurationHash"] == snapshot["configurationSha256"], "R3_FAILED_ROLE_EPOCH_DRIFT")
+    approved_proof = None if approved is None else approved["failedRoleTables"]
     with I.module_scope():
-        proof, rollback = failed_role_gate(runtime, cfg, head, sup, cid, epoch, args)
-        if approved is not None:
-            require(proof == approved["failedRoleTables"], "R3_FAILED_ROLE_TABLES_DRIFT")
+        proof, rollback = failed_role_gate(runtime, cfg, head, sup, cid, epoch, args, approved_proof)
+        if approved_proof is not None:
             authenticate()
             # The preexec owner reacquires the common lock and verifies quiescence,
             # generation and exact tables before performing the existing rollback.
@@ -803,7 +803,73 @@ def observe_stop_residue(args, runtime, cfg, head, epochs, sup, boot, snapshot, 
         snapshot["failedRoleTables"] = proof
 
 
-def failed_role_gate(runtime, cfg, head, sup, cid, epoch, args):
+def failed_role_host_names(profile):
+    # Preexec has already verified the one-to-one linkage with the host attachments.
+    return {str(link["hostIfindex"]): attachment["interface"]
+            for link, attachment in zip(profile["namespaceLinks"], profile["policy"]["attachments"], strict=True)}
+
+
+def normalize_failed_role_ifindexes(backend, profile, tables):
+    """Recover nft's name rendering for the failed role's vanished host ports."""
+    from copy import deepcopy
+
+    host_names = failed_role_host_names(profile)
+    normalized = deepcopy(tables)
+    replaced = False
+    for table in normalized.values():
+        for row in table["nftables"]:
+            for expr in row.get("rule", {}).get("expr", ()):
+                match = expr.get("match")
+                if not isinstance(match, dict) or match.get("left") not in (
+                        {"meta": {"key": "iif"}}, {"meta": {"key": "oif"}}):
+                    continue
+                right = match.get("right")
+                if type(right) is str and not re.fullmatch(r"[+-]?[0-9]+", right):
+                    continue
+                require(type(right) in (int, str) and str(right) in host_names, "R3_FAILED_ROLE_TABLES_DRIFT")
+                match["right"] = host_names[str(right)]
+                replaced = True
+    if not replaced:
+        return tables
+    require_failed_role_interfaces_absent(backend, host_names)
+    return normalized
+
+
+def require_failed_role_interfaces_absent(backend, host_names):
+    # A successful host listing proves absence by both name and index,
+    # including a port whose name or index has been reused.
+    drift = "R3_FAILED_ROLE_TABLES_DRIFT"
+    try:
+        live = decode(backend.run("ip", ["-j", "link", "show"]))
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+        raise A.OperationDenied(drift) from None
+    require(type(live) is list and live and all(
+        type(link) is dict and type(link.get("ifindex")) is int and link["ifindex"] > 0
+        and type(link.get("ifname")) is str and link["ifname"] for link in live), drift)
+    require(all(str(link["ifindex"]) not in host_names and link["ifname"] not in host_names.values()
+                for link in live), drift)
+
+
+def verify_failed_role_tables(backend, profile, record, *, require_absence=False):
+    drift = "R3_FAILED_ROLE_TABLES_DRIFT"
+
+    def exact(tables):
+        return (backend.footprint(tables) == profile["expectedFootprint"]
+                and backend.structure_hash(tables) == record["sharedStructureHash"])
+
+    tables = backend.tables()
+    require(tables is not None, drift)
+    normalization_required = not exact(tables)
+    if normalization_required:
+        require(exact(normalize_failed_role_ifindexes(backend, profile, tables)), drift)
+    elif require_absence:
+        require_failed_role_interfaces_absent(backend, failed_role_host_names(profile))
+    require(all(not row.get("set", {}).get("elem", []) and "element" not in row
+                for table in tables.values() for row in table["nftables"]), "R3_FAILED_ROLE_TABLE_MEMBERS")
+    return normalization_required
+
+
+def failed_role_gate(runtime, cfg, head, sup, cid, epoch, args, approved_proof):
     driver, stable = runtime.driver_validator(cfg, cid)
     worker_type = sys.modules[driver.__package__ + ".preparer_v2"].Worker
     folder = Path(cfg["registryRoot"]) / cid / "epochs" / str(epoch["epoch"])
@@ -842,21 +908,41 @@ def failed_role_gate(runtime, cfg, head, sup, cid, epoch, args):
                 and record["transactionId"] == admission["transactionId"] and generation is not None
                 and record["containerGeneration"] in (None, generation)
                 and backend.generation_alive(generation) is False, "R3_FAILED_ROLE_GENERATION_DRIFT")
-        tables = backend.tables()
-        require(tables is not None and backend.footprint(tables) == grant["profile"]["expectedFootprint"]
-                and backend.structure_hash(tables) == record["sharedStructureHash"], "R3_FAILED_ROLE_TABLES_DRIFT")
-        require(all(not row.get("set", {}).get("elem", []) and "element" not in row
-                    for table in tables.values() for row in table["nftables"]), "R3_FAILED_ROLE_TABLE_MEMBERS")
+        normalization_required = verify_failed_role_tables(backend, grant["profile"], record)
+        proof = {"role": "southbound", "driverSha256": driver_hash,
+                 "structureSha256": record["sharedStructureHash"],
+                 "preexecRecordSha256": sha(canonical(record)),
+                 "normalizationRequired": (normalization_required if approved_proof is None
+                                           else approved_proof["normalizationRequired"])}
+        require(approved_proof is None or proof == approved_proof, "R3_FAILED_ROLE_TABLES_DRIFT")
 
     def rollback():
         worker.stable()
         require(runtime.read(folder / "driver.json") == raw, "R3_FAILED_ROLE_FRAME_DRIFT")
-        current, _ = driver.components(grant)
-        require(current.record() == record, "R3_FAILED_ROLE_TABLES_DRIFT")
+        current, current_backend = driver.components(grant)
+        publish = current.publish
+        verified = False
+
+        def verify_rollback(value, check_bindings):
+            nonlocal verified
+            require(check_bindings is False and value == record, "R3_FAILED_ROLE_TABLES_DRIFT")
+            require(current_backend.generation_alive(generation) is False, "R3_FAILED_ROLE_GENERATION_DRIFT")
+            verify_failed_role_tables(current_backend, grant["profile"], value,
+                                      require_absence=normalization_required or proof["normalizationRequired"])
+            verified = True
+
+        def publish_rollback(old, new):
+            # The sealed owner can finalize an already absent pair without calling
+            # verified. This path requires the approved record and a present pair.
+            require(verified, "R3_FAILED_ROLE_TABLES_DRIFT")
+            publish(old, new)
+
+        # Keep the sealed owner's lock, journal transitions and removal readback.
+        current.verified = verify_rollback
+        current.publish = publish_rollback
         current.operate("rollback")
 
-    return {"role": "southbound", "driverSha256": driver_hash,
-            "structureSha256": record["sharedStructureHash"]}, rollback
+    return proof, rollback
 
 
 def finish_lifecycle_readback(args, before, report, errors):
