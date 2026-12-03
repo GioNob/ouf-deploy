@@ -143,6 +143,16 @@
       "testsPassed": 197,
       "testsSkippedOnWindows": 10
     },
+    "largeExecutableTask63sR": {
+      "status": "OFFLINE_TESTS_PASS_VM_PENDING",
+      "baseline": "523b8da8",
+      "vpsDockerBytes": 47253935,
+      "executableLimitBytes": 268435456,
+      "offlineCoverage": ["VPS-sized file", "custody and size denials", "hash mismatch", "descriptor execution", "T2 source parity"],
+      "vmScenario": "g3/window-native-stage",
+      "vmQualification": "PENDING",
+      "runtimeApply": false
+    },
     "t2SourceParity": {
       "check": "DEP-58LO-03",
       "status": "REFERENCE_CORRECTED_LOCALLY",

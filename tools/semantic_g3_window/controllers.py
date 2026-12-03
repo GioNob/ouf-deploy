@@ -9,6 +9,7 @@ import subprocess
 from tempfile import TemporaryFile
 
 from tools.semantic_lease_kernel_migration import boot_dispatcher as B, g3_journal as J, migration as M
+from tools.semantic_lease_kernel_migration.site_composer import verified_executable
 from tools.semantic_provider_r3 import compose as C
 
 from .driver import atomic, read, reference, require
@@ -35,6 +36,14 @@ def binding_args(**refs):
 class Commands:
     def __init__(self, window, lock_fd):
         self.window, self.lock_fd = window, lock_fd
+
+    def run_bound(self, ref, argv, *, pass_fds=(), **kwargs):
+        with verified_executable(ref) as (binary, _):
+            fd = binary.fileno()
+            # Keep argv[0] for Python and still let timeout supervise the command.
+            command = ["/bin/bash", "-c", 'exec -a "$0" "$1" "${@:2}"',
+                       ref["path"], f"/proc/self/fd/{fd}", *argv]
+            return self.run(command, pass_fds=(*pass_fds, fd), **kwargs)
 
     def run(self, argv, *, capture=None, allow_held=False, before_open=False, pass_fds=()):
         left = self.window.remaining(before_open=before_open)

@@ -1052,3 +1052,14 @@ cinque file del driver. I cinque blob prima della PR #251 coincidono con
 quelli del riferimento T2 `119a2f31`. Il controllo usa il blob del merge
 per ciascuno di quei cinque file e applica la stessa regola anche a un
 ripristino integrale alla versione T2. [Test di parità](../tests/test_module_release_no_delta.py)
+
+## Sprint 03/63s-r · eseguibili grandi nel driver g3
+
+La dimensione di Docker rilevata sul VPS superava il limite di 32 MiB del
+kernel di lease. Le verifiche del driver, del composer e dell'observer usano
+il verificatore del composer, con SHA-256 a blocchi e limite di 256 MiB
+per gli eseguibili. Il kernel sigillato è preservato. Il caso
+`g3/window-native-stage` prepara il client Docker del guest con almeno
+47.253.935 byte e registra la dimensione. Passano le verifiche offline di
+custodia, invocazione, parità T2 e sigilli di consegna. L'esecuzione VM
+è pendente.

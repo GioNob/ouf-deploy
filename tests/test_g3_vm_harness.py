@@ -83,6 +83,12 @@ class PlanTraceTests(unittest.TestCase):
         self.assertGreater(spooled['unexpectedFileEffects'], 0)
         self.assertFalse(read_only(True, spooled))
 
+    def test_descriptor_exec_preserves_the_reader_spool_classification(self):
+        exec_prefix = f'103 execve("{self.openssl}", ["openssl",'
+        descriptor = f'103 execve("/proc/self/fd/8", ["{self.openssl}",'
+        lines = [line.replace(exec_prefix, descriptor) for line in self.allowed]
+        self.assertTrue(self.trace.read_only(True, self.trace.effects(lines, self.socket, self.cids, {self.openssl})))
+
     def test_docker_requests_through_socket_alias_are_counted(self):
         alias = '/run/docker.sock'
         self.socket_stats[alias] = self.socket_stat(7, 42)

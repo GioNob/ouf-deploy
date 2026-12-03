@@ -4,11 +4,12 @@ from contextlib import contextmanager
 import json
 import os
 from shlex import quote
+import shutil
 import signal
 from pathlib import Path
 import subprocess
 import sys
-from tempfile import TemporaryDirectory
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -56,6 +57,26 @@ DRIVER_TIMEOUT_SECONDS = DRIVER_BUDGET_SECONDS + 15
 def emit_file(path, raw):
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     api.write_once(path, raw)
+
+
+def large_docker():
+    """Pad the Docker CLI in this disposable guest while keeping the real Engine client."""
+    path = Path("/usr/bin/docker")
+    size = 47_253_935
+    if path.stat().st_size < size:
+        with NamedTemporaryFile(dir=path.parent, prefix=".g3-docker-", delete=False) as copy:
+            replacement = Path(copy.name)
+            try:
+                with path.open("rb") as source:
+                    shutil.copyfileobj(source, copy)
+                copy.truncate(size)
+                os.fchmod(copy.fileno(), 0o755)
+                copy.close()
+                os.replace(replacement, path)
+            finally:
+                replacement.unlink(missing_ok=True)
+    api.need(path.stat().st_size >= size, "VM_LARGE_DOCKER_REQUIRED")
+    return path.stat().st_size
 
 
 def baseline_sequence():
@@ -584,6 +605,8 @@ def pre(record):
     details = record["details"]
     details["sourceDelivery"] = exercise_delivery(ROOT)
     command("systemctl", "mask", "--now", "nftables.service")
+    if record["scenario"] == CASE:
+        details["dockerExecutableBytes"] = large_docker()
     docker = binary("docker")
     docker_cli = (docker["path"], "--host", SOCKET)
     # Register guest runc under the admitted name. Epoch and lease readback

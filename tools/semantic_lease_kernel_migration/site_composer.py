@@ -41,7 +41,7 @@ def identity(info):
 
 
 @contextmanager
-def verified_file(path, *, executable=False, expected=None, limit=33_554_432):
+def verified_file(path, *, executable=False, expected=None, limit=None):
     """Keep the verified inode open for the entire read or invocation."""
     path = B.safe(path)
     B.ancestors(path)
@@ -51,8 +51,8 @@ def verified_file(path, *, executable=False, expected=None, limit=33_554_432):
         B.need(stat.S_ISREG(before.st_mode) and before.st_uid == before.st_gid == 0
                and before.st_nlink == 1 and not before.st_mode & 0o022
                and (not executable or before.st_mode & 0o111)
-               and 0 < before.st_size <= limit, "BOUND_FILE_CUSTODY_REQUIRED")
-        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+               and 0 < before.st_size <= file_size_limit(executable, limit), "BOUND_FILE_CUSTODY_REQUIRED")
+        digest = bounded_hash(stream, before.st_size)
         B.need(expected is None or digest == expected, "BOUND_FILE_HASH_CHANGED")
         B.need(identity(before) == identity(os.fstat(stream.fileno())) == identity(path.lstat()),
                "BOUND_FILE_CHANGED")
@@ -127,7 +127,7 @@ def head(reads, install_root, wrapper):
     chain = install_root / "authorization"
     ref, payload = head_candidate(reads, chain)
     sequence = payload["sequence"]
-    with verified_file(wrapper, executable=True) as (stream, digest):
+    with verified_file(wrapper, executable=True, limit=MAX_FILE_BYTES) as (stream, digest):
         reads.record(wrapper, digest, "executable", None)
         stream.seek(0)
         wrapper_raw = stream.read()
@@ -546,3 +546,45 @@ def main(argv=None):
     print(f"Profilo {profile_path} SHA-256 {site['g3Profile']['sha256']}")
     print(f"Impronta da approvare SHA-256 di {site_path} {B.sha(B.canonical(site))}")
     return 0
+
+
+MAX_FILE_BYTES = 32 * 1024 * 1024
+MAX_EXECUTABLE_BYTES = 256 * 1024 * 1024
+HASH_CHUNK_BYTES = 1024 * 1024
+
+
+def file_size_limit(executable, limit):
+    if limit is not None:
+        return limit
+    return MAX_EXECUTABLE_BYTES if executable else MAX_FILE_BYTES
+
+
+def bounded_hash(stream, size):
+    digest = hashlib.sha256()
+    remaining = size + 1
+    while remaining and (chunk := stream.read(min(HASH_CHUNK_BYTES, remaining))):
+        digest.update(chunk)
+        remaining -= len(chunk)
+    B.need(remaining == 1, "BOUND_FILE_CHANGED")
+    return digest.hexdigest()
+
+
+def verified_executable(ref):
+    expected = ref["sha256"]
+    B.need(type(expected) is str, "BOUND_FILE_HASH_CHANGED")
+    return verified_file(ref["path"], executable=True, expected=expected)
+
+
+def execute_bounded(ref, args, *, timeout=30, limit=8_388_608):
+    """Run a bound observer command and collect at most limit + 1 bytes."""
+    from tempfile import TemporaryFile
+
+    with verified_executable(ref) as (binary, _), TemporaryFile() as output:
+        fd = binary.fileno()
+        result = subprocess.run([ref["path"], *args], executable=f"/proc/self/fd/{fd}", pass_fds=(fd,),
+                                stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.DEVNULL,
+                                timeout=timeout, env=ENV)
+        output.seek(0)
+        raw = output.read(limit + 1)
+    B.need(result.returncode == 0 and len(raw) <= limit, "BOUNDED_COMMAND_FAILED")
+    return raw

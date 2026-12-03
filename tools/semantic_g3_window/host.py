@@ -10,7 +10,7 @@ from tools.semantic_lease_kernel_migration import boot_dispatcher as B, g3_journ
 from tools.semantic_lease_kernel_migration.cli import arguments as migration_arguments
 from tools.semantic_lease_kernel_migration.native import UNITS
 from tools.semantic_lease_kernel_migration.native_g3 import NativeG3
-from tools.semantic_lease_kernel_migration.site_composer import file_hash
+from tools.semantic_lease_kernel_migration.site_composer import file_hash, verified_executable
 from tools.semantic_provider_r3 import install_common as I
 
 from . import observations as O
@@ -68,7 +68,8 @@ class Host:
         require(re.fullmatch(r"[a-f0-9]{40}", self.pin), "DELIVERY_PIN_INVALID")
         self.autostart = read(self.value["autostartConfig"])
         self.python_ref = self.value["python"]
-        self.python = B.executable(self.python_ref["path"], self.python_ref["sha256"])
+        with verified_executable(self.python_ref):
+            self.python = self.python_ref["path"]
         roots = self.value["claimRoots"]
         require(isinstance(roots, list) and roots and len(set(roots)) == len(roots), "WINDOW_CLAIM_ROOTS")
         self.claim_roots = [str(B.safe(p)) for p in roots]
@@ -106,7 +107,7 @@ class Host:
             if claim is not None:
                 require(claim == plan_body("issue", proposal), "ISSUE_CLAIM_DRIFT")
                 raw = B.canonical(claim["payload"])
-        live = O.live(self.pointer, self.wrapper, config, self.chain, self.read_command, raw)
+        live = O.live(self.pointer, self.wrapper, config, self.chain, self.read_bound, raw)
         baseline = find(state, "preflight", forward=True)
         if baseline:
             require(O.cids(live) == O.cids(baseline["live"]), "BASELINE_CID_CHANGED")
@@ -115,10 +116,14 @@ class Host:
     def read_command(self, argv):
         return self.commands.run(argv, before_open=True)
 
+    def read_bound(self, ref, argv):
+        return self.commands.run_bound(ref, argv, before_open=True)
+
     def cli(self, state, kind, args, **kwargs):
         delivered = find(state, "delivery", forward=True)
         source = verify_delivery(read(delivered["delivery"]), self.pin, self.root / "delivery")
-        return self.commands.run([self.python, "-I", "-B", source / "scripts" / SCRIPTS[kind], *args], **kwargs)
+        return self.commands.run_bound(self.python_ref, ["-I", "-B", source / "scripts" / SCRIPTS[kind], *args],
+                                       **kwargs)
 
     def technical(self, state, live, output, previous=None):
         config = self.config(state)
@@ -127,14 +132,14 @@ class Host:
                 "R3_READER_DAEMON_DRIFT")
         for name in ("r3_common.py", "r3-status.py", "r3-supervisor-journal.py"):
             file_hash(self.readers / name)
-        raw = self.read_command([self.python, "-I", "-B", self.readers / "r3-status.py"])
+        raw = self.read_bound(self.python_ref, ["-I", "-B", self.readers / "r3-status.py"])
         rows = [B.document(line) for line in raw.splitlines()]
         epochs = O.technical(rows, live, previous)
         if output is not None:
             B.write_once(output / "status.jsonl", raw)
         if output is not None and previous is not None:
             B.write_once(output / "supervisor.txt",
-                         self.read_command([self.python, "-I", "-B", self.readers / "r3-supervisor-journal.py"]))
+                         self.read_bound(self.python_ref, ["-I", "-B", self.readers / "r3-supervisor-journal.py"]))
         require(self.live(state) == live, "R3_TECHNICAL_SAMPLE_DRIFT")
         return epochs
 
@@ -170,9 +175,8 @@ class Host:
                 refs[label] = reference(path)
         self.application(refs)
         config = self.config(state)
-        systemctl = B.executable(config["systemctl"]["path"], config["systemctl"]["sha256"])
-        raw = self.read_command([systemctl, "show", "docker.service", Path(UNITS["guard"]).name,
-                                 I.UNIT, "--all", "-p", "NeedDaemonReload"])
+        raw = self.read_bound(config["systemctl"], ["show", "docker.service", Path(UNITS["guard"]).name,
+                                                   I.UNIT, "--all", "-p", "NeedDaemonReload"])
         require(raw.splitlines().count(b"NeedDaemonReload=no") == 3, "PREFLIGHT_SYSTEMD_RELOAD")
         epochs = self.technical(state, live, folder)
         self.approved_baseline(live, epochs)
@@ -244,7 +248,8 @@ class Host:
         read(site["g3Profile"])
         read(site_result["d050Inputs"])
         for ref in (site["docker"], site["systemctl"], site_result["nft"]):
-            B.executable(ref["path"], ref["sha256"])
+            with verified_executable(ref):
+                pass
         common = [*options(install_root=self.install, wrapper=self.wrapper, docker_socket=site["dockerSocket"]),
                   *binding_args(docker=site["docker"], systemctl=site["systemctl"])]
         network = binding_args(nft=site_result["nft"])
@@ -370,7 +375,7 @@ class Host:
             return {"site": ref, "document": site, "profile": profile}
         if step == "nft-review":
             return {"site": state["done"]["site-approval"]["site"],
-                    **O.sample_nft(self.pointer, find(state, "site"), self.read_command)}
+                    **O.sample_nft(self.pointer, find(state, "site"), self.read_bound)}
         if step == "return":
             return self.return_context(state, live)
         if step == "smoke":
@@ -950,10 +955,9 @@ class Host:
             parent = self.root / "delivery"
             with pinned_tool(self.commands, self.checkout, self.pin) as (_, fd):
                 J.make_directory(B, parent)
-                raw = self.commands.run([self.python, "-I", "-B", "-c", RUN_DELIVERY,
-                                         fd, self.checkout / DELIVERY_LAUNCHER,
-                                         *options(repo=self.checkout, commit=self.pin, destination=parent)],
-                                        pass_fds=(fd,))
+                argv = ["-I", "-B", "-c", RUN_DELIVERY, fd, self.checkout / DELIVERY_LAUNCHER,
+                        *options(repo=self.checkout, commit=self.pin, destination=parent)]
+                raw = self.commands.run_bound(self.python_ref, argv, pass_fds=(fd,))
             receipt = B.document(raw)
             verify_delivery(receipt, self.pin, parent)
             path = folder / "delivery.json"

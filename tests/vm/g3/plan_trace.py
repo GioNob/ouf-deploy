@@ -13,6 +13,7 @@ FILE_CHANGES = {'creat', 'mkdir', 'mkdirat', 'rmdir', 'unlink', 'unlinkat', 'ren
                 'futimesat', 'utimensat', 'setxattr', 'lsetxattr', 'removexattr', 'lremovexattr'}
 TRACE = ','.join(('%file', 'connect', 'clone', 'clone3', *sorted(WRITES)))
 QUOTED = re.compile(r'"([^"\\]*)"')
+DESCRIPTOR_EXEC = re.compile(r'^"/proc/self/fd/\d+", \["([^"\\]*)"')
 UNIX_FD = re.compile(r'^\d+<UNIX-STREAM:\[(\d+)')
 UNIX_PATH = re.compile(r'\bsun_path="([^"\\]+)"')
 MODE = re.compile(r'\bO_(?:WRONLY|RDWR|CREAT|TRUNC|TMPFILE)\b')
@@ -65,7 +66,9 @@ def effects(lines, socket_path, cids, legacy_readers):
     engine_writes, writable_opens, file_changes, file_writes = [], [], [], []
     for pid, name, args in calls(lines):
         if name == 'execve' and args.endswith(' = 0'):
-            programs[pid] = QUOTED.match(args)[1]
+            descriptor = DESCRIPTOR_EXEC.match(args)
+            # Descriptor-pinned readers still supply their bound path as argv[0].
+            programs[pid] = (descriptor or QUOTED.match(args))[1]
         elif name in {'clone', 'clone3'} and 'CLONE_THREAD' in args:
             if match := re.search(r' = ([1-9][0-9]*)$', args):
                 thread_parents[match[1]] = pid

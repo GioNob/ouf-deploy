@@ -44,13 +44,14 @@ class Observer(unittest.TestCase):
         stop = dict(Status='exited', Pid=0, Running=False, Paused=False, Restarting=False, Dead=False)
         rows = [dict(Id=cid, State=stop.copy(), RestartCount=0, RestartPolicy='no') for cid in roles.values()]
         cfg = {'dockerSocket': 'unix:///run/sample.sock', 'docker': {'path': 'docker', 'sha256': 'c' * 64}}
-        with (patch.object(boot, 'safe', Path), patch.object(boot, 'ancestors'),
-              patch.object(observer.operate, 'command') as read):
+        with patch.object(boot, 'safe', Path), patch.object(observer, 'execute_bounded') as read:
             def result():
                 read.return_value = b'\n'.join(boot.canonical(row) for row in rows)
                 return observer.docker_stopped(cfg, roles)
 
             self.assertEqual([row[0] for row in result()], list(roles.values()))
+            self.assertEqual(read.call_args.args[0], cfg['docker'])
+            self.assertEqual(read.call_args.kwargs, {'timeout': 10, 'limit': 131_072})
             rows[1]['State']['Pid'] = False
             with self.assertRaisesRegex(ValueError, observer.COHORT):
                 result()
