@@ -1,0 +1,458 @@
+"""The R-069 compensation uses the normal Cutover plan/apply and committed return."""
+from contextlib import contextmanager, nullcontext
+import copy
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import time
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from test_privileged_executor import mandate, pipeline, store
+import test_runtime_v52_epochs as v52
+
+netns = pipeline.netns
+BOOT = "6dc087ac-7c29-4abb-a51b-843816291c64"
+
+
+class FailedStartRecovery(unittest.TestCase):
+    def setUp(self):
+        self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.root, self.install = self.home / "state", self.home / "r3"
+        self.root.mkdir()
+        self.cids = {"adapter": "a" * 64, "southbound": "b" * 64}
+        self.tables = {role: "ouf_r3_" + role for role in self.cids}
+        self.sup = {"statusPath": str(self.home / "status"), "coordinator": {
+            "journalPath": str(self.home / "lease"), "commonLockPath": str(self.home / "common-lock"),
+            "nftBinding": {"path": "/sbin/nft", "sha256": "a" * 64}},
+            "semanticIngress": {"table": self.tables["adapter"], "profile": {"semantic": "original"}}}
+        self.cfg = {"installRoot": str(self.install), "socket": "/docker.sock",
+                    "originalProfile": {"containerName": "semantic"}, "roleCids": list(self.cids.values()),
+                    "roleTables": list(self.tables.values()), "leaseJournal": self.sup["coordinator"]["journalPath"],
+                    "queue": {}, "commit": "f" * 40, "semanticBackendAliases": []}
+        self.enterContext(patch.object(store, "trusted", side_effect=lambda path, **_: Path(path)))
+        self.enterContext(patch.object(store, "sync_dir"))
+        self.enterContext(patch.object(pipeline, "trusted", side_effect=lambda path, **_: Path(path)))
+        self.enterContext(patch.object(netns, "trusted", side_effect=lambda path, **_: Path(path)))
+        self.enterContext(patch.object(netns, "private_bytes", side_effect=lambda path: Path(path).read_bytes()))
+        self.enterContext(patch.object(netns, "locked", side_effect=self.locked))
+        self.enterContext(patch.object(netns, "runtime_absent"))
+        self.alive = self.enterContext(patch.object(netns, "generation_dead", return_value=True))
+        self.enterContext(patch.object(netns, "semantic_executable"))
+        self.enterContext(patch.object(netns, "semantic_command", side_effect=self.command))
+        self.enterContext(patch("semantic_identity_v25.semantic_command", side_effect=self.nft))
+        self.enterContext(patch.object(pipeline, "r3_window", return_value={"window": "approved"}))
+        self.enterContext(patch.object(pipeline, "check_r3_window", return_value=300))
+
+        self.boot = self.home / "boot"
+        self.boot.write_text(BOOT, encoding="ascii")
+        self.enterContext(patch.object(netns, "BOOT", self.boot))
+        self.mountinfo = self.home / "mountinfo"
+        self.enterContext(patch.object(netns, "MOUNTINFO", self.mountinfo))
+        self.enterContext(patch.object(os, "major", lambda _: 0, create=True))
+        self.enterContext(patch.object(os, "minor", lambda _: 4, create=True))
+        self.old = self.root / mandate.PARTIAL_STOP_RUN
+        self.origin = self.root / mandate.FAILED_START_RUN
+        self.comp = self.root / netns.ROLLBACK_RUN
+        self.out = self.home / "start-book"
+        self.folders = {role: self.install / "registry" / cid / "epochs" / str(netns.EPOCHS[role])
+                        for role, cid in self.cids.items()}
+        self.folder = self.folders["southbound"]
+        self.folder.mkdir(parents=True)
+        self.namespace = self.folder / "netns"
+        self.namespace.touch()
+        self.inode = 4026533431
+        self.mount = {"namespaceInode": self.inode, "namespaceDevice": 4, "mountId": 614}
+        native_lstat = Path.lstat
+
+        def lstat(path, *args, **kwargs):
+            if path == self.namespace:
+                return SimpleNamespace(st_mode=0o100400, st_ino=self.inode, st_dev=4)
+            return native_lstat(path, *args, **kwargs)
+
+        self.enterContext(patch.object(Path, "lstat", lstat))
+        self.mount_fixture()
+        self.unmounts = []
+        self.held_locks = False
+        self.fail_umount = False
+        self.table_present = False
+        self.service_running = True
+        self.docker = {"State": {"Status": "exited", "Pid": 0, "Running": False},
+                       "HostConfig": {"Runtime": "ouf-semantic-admitted-v2", "RestartPolicy": {"Name": "no"}}}
+        self.put(Path(self.sup["coordinator"]["journalPath"]), {"state": "QUIESCED", "leaseAuthorized": False,
+                                                                 "startAuthorized": False})
+        self.put(Path(self.sup["statusPath"]), {"state": "WAITING"})
+        self.seed()
+
+    @staticmethod
+    def put(path, row):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        store.save(path, row, replace=path.exists())
+        return mandate.digest(row)
+
+    @contextmanager
+    def locked(self, *_):
+        self.assertFalse(self.held_locks)
+        self.held_locks = True
+        try:
+            yield self.install
+        finally:
+            self.held_locks = False
+
+    def mount_fixture(self, *, fs="nsfs", inode=None):
+        target = os.fsencode(self.namespace).replace(b"\\", rb"\134").replace(b" ", rb"\040")
+        self.mountinfo.write_bytes(b"614 30 0:4 net:[%d] %s rw shared:471 - %s nsfs rw\n" %
+                                   (self.inode if inode is None else inode, target, fs.encode()))
+
+    def command(self, binding, argv, **_):
+        self.assertTrue(self.held_locks)
+        if argv[0] == "show":
+            return b"ActiveState=active\nSubState=running\n" if self.service_running else b"ActiveState=inactive\n"
+        self.assertEqual(binding["path"], "/usr/bin/umount")
+        self.assertEqual(argv, ["--internal-only", "--no-mtab", "--", str(self.namespace)])
+        self.unmounts.append(argv[-1])
+        if not self.fail_umount:
+            self.mountinfo.write_bytes(b"")
+
+    def nft(self, *_):
+        return json.dumps({"nftables": [{"table": {"name": self.tables["southbound"]}}] if self.table_present else []})
+
+    def observation(self, version, auth, cfg, epochs, *, live=False):
+        candidates = {}
+        for role, number in epochs.items():
+            state = "STARTED" if live and role == "adapter" else "DELETED" if number == 40 else "FAILED"
+            candidates[role] = {"cid": self.cids[role], "epoch": {"epoch": number, "bootId": BOOT, "state": state,
+                                "live": state == "STARTED", "failure": netns.FAILED if state == "FAILED" else None},
+                                "docker": {"Running": state == "STARTED", "Status": "running" if state == "STARTED"
+                                           else "exited", "Pid": 21 if state == "STARTED" else 0, "StartedAt": "time"}}
+        return {"authorization": {"sequence": version, "decision": "OPERATE", "sha256": auth},
+                "configurationSha256": cfg, "candidates": candidates, "lease": pipeline.PARTIAL_STOP_CLOSED,
+                "tables": {role: {"tableName": name, "inet": False, "bridge": False}
+                           for role, name in self.tables.items()},
+                "supervisor": {"state": "WAITING", "reason": "EPOCH_NOT_LIVE",
+                               "unit": {"ActiveState": "active", "SubState": "running"}}}
+
+    def seed(self):
+        runtime = {"root": str(Path("/run/docker/runtime-runc/moby")), "path": "/usr/sbin/runc", "sha256": "e" * 64}
+        template = {"commands": {"umount": "/usr/bin/umount"}, "commandHashes": {"umount": "e" * 64},
+                    "lockFile": self.sup["coordinator"]["commonLockPath"],
+                    "coordinationJournal": self.sup["coordinator"]["journalPath"]}
+
+        def write_binding(path, value):
+            return {"path": str(path), "sha256": self.put(path, value)}
+
+        binding = write_binding(self.install / "stable.json", {"containerId": self.cids["southbound"],
+            "registryRoot": str(self.install / "registry"),
+            "preparerTemplate": write_binding(self.install / "template.json", template)})
+        role_bindings = {role: {"containerId": cid, "tableName": self.tables[role],
+                                "admissionConfigurationSha256": binding["sha256"]} for role, cid in self.cids.items()}
+        version = self.install / "versions" / "39"
+        cfg38 = "3" * 64
+        cfg39 = self.put(version / "runtime-configuration.json", {"registryRoot": str(self.install / "registry"),
+             "candidates": {cid: {"role": role} for role, cid in self.cids.items()},
+             "runtimePath": runtime["path"], "runtimeSha256": runtime["sha256"],
+             "leaseQuiesce": {"configuration": write_binding(version / "supervisor" / "configuration.json", self.sup)}})
+        heads = {n: self.put(self.install / "authorization" / f"{n}.json",
+                            {"sequence": n, "decision": "OPERATE", "roles": role_bindings,
+                             "runtimeConfigurationSha256": cfg}) for n, cfg in ((38, cfg38), (39, cfg39))}
+        self.journals = {}
+        for role, folder in self.folders.items():
+            n = 38 if role == "southbound" else 39
+            epoch = netns.EPOCHS[role]
+            row = {"schema": "ouf.semantic-docker-runtime-journal.v3", "containerId": self.cids[role], "epoch": epoch,
+                   "bootId": BOOT, "state": "FAILED", "failure": netns.FAILED, "generation": None, "driverHash": None,
+                   "authorizationSha256": heads[n], "configurationHash": cfg38 if n == 38 else cfg39,
+                   "runtimeRoot": runtime["root"], "bundleHash": "b" * 64}
+            self.journals[role] = row
+            self.write_epoch(role, row)
+            mode, reason = netns.DENIALS[role]
+            self.put(folder / f"broker-denial-{mode}.json", {"schema": "ouf.semantic-deployment-broker-denial.v1",
+                      "containerId": self.cids[role], "epoch": epoch, "mode": mode, "reason": reason})
+        self.put(self.folders["adapter"] / "runtime-cleanup.json", {"schema": "ouf.semantic-docker-runtime-cleanup.v1",
+                 "operation": "delete", "epoch": 42, "at": 200, "runcStatusBefore": "created"})
+
+        scope = {"authorizationSha256": heads[38], "containerId": self.cids["southbound"], "epoch": 41,
+                 "configurationHash": binding["sha256"]}
+        tx = mandate.digest({k: scope[k] for k in ("containerId", "epoch", "authorizationSha256")})
+        profile = {"containerId": self.cids["southbound"], "namespacePath": str(self.namespace),
+                   "namespaceInode": self.inode, "transactionId": tx, "bundleHash": "b" * 64,
+                   "policy": {"tableName": self.tables["southbound"]}}
+        driver_hash = self.put(self.folder / "driver.json", {"schema": "ouf.semantic-preexec-driver.v7",
+            "profile": profile, "operationBinding": scope, "preexecJournal": str(self.folder / "preexec.json"),
+            "lockFile": template["lockFile"], "coordinationJournal": template["coordinationJournal"],
+            "runtimeBinding": runtime})
+        request_hash = self.put(self.folder / "preparer.json", {"configurationBinding": binding, "epoch": 41,
+            "epochRoot": str(self.folder), "binding": scope, "runtimeRoot": runtime["root"], "template": template})
+        self.put(self.folder / "admission.json", {"schema": "ouf.semantic-admission-journal.v1", "state": "PROTECTED",
+            "driverHash": driver_hash, "configurationHash": request_hash, "namespaceOwned": True,
+            "namespaceInode": self.inode, "transactionId": tx,
+            "containerGeneration": {"pid": 1229354, "startTicks": 398410924, "namespaceInode": self.inode}})
+        preexec = {"schema": "ouf.semantic-preexec-journal.v1", "state": "ROLLED_BACK", "transactionId": tx,
+                   "sharedStructureHash": "b" * 64, "configurationHash": mandate.digest(profile),
+                   "containerGeneration": None}
+        self.put(self.folder / "preexec.json", preexec)
+        proof = {"role": "southbound", "driverSha256": driver_hash, "structureSha256": preexec["sharedStructureHash"],
+                 "preexecRecordSha256": mandate.digest({**preexec, "state": "PROTECTED"}), "normalizationRequired": True}
+        before = self.observation(38, heads[38], cfg38, dict.fromkeys(self.cids, 41), live=True)
+        stopped = copy.deepcopy(before)
+        stopped["candidates"]["adapter"]["epoch"].update(state="DELETED", live=False)
+        stopped["candidates"]["adapter"]["docker"].update(Pid=0, Running=False, Status="exited")
+        stop_claim = {"action": "stop", "installRoot": str(self.install), "observation": before}
+        self.put(self.root / "forward-stage", {"run": self.old.name})
+        self.put(self.old / "plan", {"sequence": 38})
+        self.put(self.old / "sign.review", {"request": {"run": self.old.name, "phase": "sign", "direction": "forward",
+                                                       "release": "next"}})
+        stop_stamp = self.put(self.old / "failure-stop.claim", stop_claim)
+        self.put(self.old / "failure-stop.failure", {"planSha256": stop_stamp, "reason": "RENEWAL_TIMEOUT"})
+        scope = {"run": self.old.name, "claimSha256": stop_stamp, "head": 38, "epoch": 41,
+                 "stopRoles": ["adapter"], "cids": self.cids, "failedRoleTables": proof}
+        stop_book = {"planSha256": "e" * 64, "observation": {**before, "failedRoleTables": proof}}
+        stop_plan = self.put(self.comp / "plan", {"scope": scope, "book": stop_book})
+        self.put(self.comp / "apply.review", {"request": {"digest": stop_plan}, "review": "stop"})
+        rollback = self.put(self.old / "failure-stop.reconciliation", {"run": self.comp.name, "planSha256": stop_plan,
+                    "scope": scope, "status": "RECONCILED", "review": "stop", "observation": stopped})
+        effect = {"run": self.comp.name, "planSha256": stop_plan}
+        self.put(self.old / "failure-stop-compensation.claim", effect)
+        self.put(self.old / "failure-stop-compensation.receipt", {"planSha256": mandate.digest(effect),
+                 "result": {"status": pipeline.SUCCESS["stop"], "planSha256": stop_book["planSha256"],
+                            "dockerStopRequests": 1, "lastObservation": stopped}})
+
+        self.cid = "d" * 64
+        first = {"old": self.cid, "head": 38, "sequence": 39, "failureStopReconciliation": rollback, "queue": [],
+                 "profileSha256": mandate.digest({**self.cfg, "commit": "c" * 40})}
+        parent = self.put(self.origin / "plan", first)
+        self.put(self.root / "return", {"run": self.origin.name, "plan": parent})
+        self.put(self.root / "return-stage", {"run": self.origin.name})
+        reconnect = {"parent": parent, "old": self.cid}
+        self.put(self.origin / "reconnect.claim", reconnect)
+        self.put(self.origin / "reconnect.receipt", {"planSha256": mandate.digest(reconnect), "result": self.cid})
+        self.gated = {"kind": "GATE_WAITING"}
+        stage = {"parent": parent, "cid": self.cid, "profile": self.sup["semanticIngress"]["profile"],
+                 "issue": {"payloadSha256": heads[39], "payload": {"sequence": 39}, "planSha256": "2" * 64},
+                 "epoch": {"containerId": self.cid}, "generation": self.gated}
+        stamp = self.put(self.origin / "stage", stage)
+        issue = {"parent": stamp, "plan": stage["issue"]["planSha256"]}
+        self.put(self.origin / "issue.claim", issue)
+        self.put(self.origin / "sign.review", {"request": {"run": self.origin.name, "phase": "sign",
+                 "direction": "return", "release": "next", "commit": "c" * 40, "digest": issue["plan"]}})
+        upgrade = {"parent": stamp, "plan": {"planSha256": "5" * 64}}
+        self.put(self.origin / "upgrade.claim", upgrade)
+        self.put(self.origin / "upgrade.receipt", {"planSha256": mandate.digest(upgrade), "result": {
+                 "versionBefore": 38, "versionAfter": 39, "authorization": {"sha256": heads[39]}}})
+        initial = self.observation(39, heads[39], cfg39, dict.fromkeys(self.cids, 41))
+        last = self.observation(39, heads[39], cfg39, netns.EPOCHS)
+        self.claim = {"parent": stamp, "plan": {"planSha256": "9" * 64, "action": "start",
+                      "observation": initial, "installRoot": str(self.install), "outputDirectory": str(self.out),
+                      "bindings": {"systemctl": "/usr/bin/systemctl", "systemctl_sha256": "d" * 64}}}
+        self.stamp = self.put(self.origin / "start.claim", self.claim)
+        self.put(self.origin / "start.failure", {"planSha256": self.stamp, "reason": "RUNBOOK_HELD"})
+        failed = {"status": "HELD", "action": "start", "planSha256": self.claim["plan"]["planSha256"],
+                  "dockerStartRequests": 2, "reason": "R3_READBACK_TIMEOUT", "doNotRerunApply": True,
+                  "requestErrors": [{"role": role, "reason": "R3_COMMAND_FAILED"} for role in self.cids],
+                  "lastObservation": last}
+        self.put(self.out / "result.json", failed)
+        self.put(self.origin / "book-start", {"operation": "start", "version": 39, "mode": "apply", "returncode": 1,
+                                             "approved": failed["planSha256"], "result": failed})
+
+    def write_epoch(self, role, row):
+        folder = self.folders[role]
+        stamp = self.put(folder / "adapter.json", row)
+        self.put(folder.parent.parent / "current", {"epoch": netns.EPOCHS[role], "journalSha256": stamp})
+
+    def cutover(self, *, phase="plan", stamp=None, direction="compensate"):
+        req = {"run": "123" if direction == "compensate" else "124", "phase": phase, "direction": direction,
+               "release": "next", "queue": "empty", "commit": self.cfg["commit"], "attempt": "1"}
+        if direction == "compensate":
+            req.update(failureRun=self.origin.name, claimSha256=self.stamp)
+        req["digest"] = stamp or mandate.intent(req)
+        mandate.validate(req, self.cfg)
+        cut = pipeline.Cutover(self.cfg, self.root, req)
+        self.enterContext(patch.object(cut, "current_version", return_value=39))
+        self.enterContext(patch.object(cut, "original", return_value={"head": 37, "old": self.cid}))
+        self.enterContext(patch.object(cut, "observe", return_value={"containerId": self.cid}))
+        self.enterContext(patch.object(cut.queue, "snapshot", return_value=[]))
+        self.enterContext(patch.object(cut.engine, "process", return_value=self.gated))
+        self.enterContext(patch.object(cut.engine, "inspect", side_effect=lambda cid: {"Id": cid, **self.docker}))
+        return cut
+
+    def plan(self):
+        return self.cutover().execute_phase("plan")
+
+    def apply(self, plan):
+        return self.cutover(phase="apply", stamp=plan["digest"]).execute_phase("apply")
+
+    def runtime_check(self):
+        runtime = v52.PortableContracts().runtime()
+        broker = v52.grant_fixture.d.broker
+        with patch.object(runtime, "read", side_effect=lambda path: Path(path).read_bytes()), \
+                patch.object(runtime, "driver_validator", return_value=(SimpleNamespace(broker=broker), {})), \
+                patch.object(broker, "open", side_effect=lambda *args: self.mountinfo.open("rb"), create=True):
+            runtime.failed_namespace_cleanup({}, self.cids["southbound"], Path("/run/docker/runtime-runc/moby"),
+                                             self.folder, self.journals["southbound"])
+
+    def test_plan_apply_runtime_and_committed_return(self):
+        with self.assertRaisesRegex(RuntimeError, "FAILED_EPOCH_NAMESPACE_REQUIRES_RECOVERY"):
+            self.runtime_check()
+        returning = self.cutover(direction="return")
+        with self.assertRaisesRegex(mandate.Held, "FAILED_START_RECONCILIATION_REQUIRED"):
+            returning.committed_plan()
+        frozen = {p: p.read_bytes() for p in (self.origin / "start.claim", self.folder / "preexec.json",
+                  self.folder / "admission.json", self.folder / "driver.json", self.folder / "adapter.json")}
+        plan = self.plan()
+        self.assertEqual(plan["compensation"]["namespaceCleanup"]["mount"], self.mount)
+        self.assertEqual(self.unmounts, [])
+        self.assertFalse((self.folder / netns.RECEIPT).exists())
+        result = self.apply(plan)
+        self.assertEqual(result["status"], "RECONCILED")
+        self.assertEqual(self.unmounts, [str(self.namespace)])
+        self.assertTrue(self.namespace.is_file())
+        self.runtime_check()
+        self.assertEqual({p: p.read_bytes() for p in frozen}, frozen)
+        committed = returning.committed_plan()
+        self.assertEqual(committed["sequence"], 39)
+        self.assertEqual(committed["checkpoint"]["start.reconciliation"], result["digest"])
+        self.assertEqual(committed["profileSha256"], mandate.digest(self.cfg))
+        returning.window = {"window": "approved"}
+        invoked = []
+
+        def runbook(op, version, approved=None):
+            self.assertEqual(version, 39)
+            invoked.append((op, approved))
+            observation = {"authorization": {"sequence": 39}, "semantic": {"containerId": self.cid}}
+            return {"observation": observation, "planSha256": "9" * 64}
+
+        reviewed = returning.with_window(committed)
+        with patch.object(returning.books, "call", side_effect=runbook), patch.object(returning, "ready"), \
+                patch.object(returning, "check_verified", return_value=True), \
+                patch.object(pipeline, "verified", return_value=nullcontext(None)), \
+                patch.object(pipeline, "signal_once") as signal:
+            stage = returning.prepare_stage(reviewed)
+            self.assertIsNone(stage["issue"])
+            result = returning.finish(reviewed, stage)
+        self.assertEqual(result["readiness"], "UP")
+        self.assertEqual(invoked, [("start", None), ("start", "9" * 64), ("probe", None), ("probe", "9" * 64)])
+        self.assertTrue((returning.path / "start.claim").is_file())
+        self.assertEqual(returning.books.probe_source, self.origin)
+        signal.assert_called_once()
+        with self.assertRaisesRegex(mandate.Held, "FAILED_START_RECONCILIATION_REQUIRED"):
+            returning.committed_plan()
+
+    def test_different_mount_id_requires_new_plan(self):
+        plan = self.plan()
+        self.mountinfo.write_bytes(self.mountinfo.read_bytes().replace(b"614 ", b"615 ", 1))
+        with self.assertRaisesRegex(mandate.Held, "FAILED_START_RECOVERY_PLAN_DRIFT"):
+            self.apply(plan)
+        self.assertEqual(self.unmounts, [])
+
+    def test_apply_refuses_live_or_divergent_state(self):
+        plan = self.plan()
+        self.docker["State"]["Pid"] = 42
+        with self.assertRaises(mandate.Held):
+            self.apply(plan)
+        self.assertEqual(self.unmounts, [])
+
+    def test_plan_rejects_mount_inode_and_filesystem_drift(self):
+        for inode, fs in ((self.inode + 1, "nsfs"), (self.inode, "ext4")):
+            with self.subTest(inode=inode, fs=fs):
+                self.mount_fixture(inode=inode, fs=fs)
+                with self.assertRaisesRegex(mandate.Held, "R3_NETNS_MOUNT_DRIFT"):
+                    self.plan()
+        self.assertEqual(self.unmounts, [])
+
+    def test_plan_rejects_boot_and_live_generation(self):
+        self.boot.write_text("00000000-0000-0000-0000-000000000001", encoding="ascii")
+        with self.assertRaisesRegex(mandate.Held, "R3_NETNS_CID_BOOT_EPOCH_DRIFT"):
+            self.plan()
+        self.boot.write_text(BOOT, encoding="ascii")
+        self.alive.return_value = False
+        with self.assertRaisesRegex(mandate.Held, "R3_NETNS_GENERATION_LIVE"):
+            self.plan()
+
+    def test_closed_tables_and_supervisor_required_on_return(self):
+        self.apply(self.plan())
+        returning = self.cutover(direction="return")
+        self.table_present = True
+        with self.assertRaisesRegex(mandate.Held, "ROLE_TABLES_PRESENT"):
+            returning.committed_plan()
+        self.table_present = False
+        self.service_running = False
+        with self.assertRaisesRegex(mandate.Held, "R3_NETNS_COHORT_NOT_CLOSED"):
+            returning.committed_plan()
+
+    def test_apply_refuses_divergent_receipt_and_epoch(self):
+        plan = self.plan()
+        receipt = self.folder / netns.RECEIPT
+        self.put(receipt, netns.cleanup_record({**self.mount, "mountId": 999}, 200))
+        with self.assertRaisesRegex(mandate.Held, "R3_NETNS_CLEANUP_PRECONDITION"):
+            self.apply(plan)
+        receipt.unlink()
+        self.write_epoch("southbound", {**self.journals["southbound"], "state": "DELETED"})
+        with self.assertRaisesRegex(mandate.Held, "R3_NETNS_EPOCH_DRIFT"):
+            self.apply(plan)
+        self.assertEqual(self.unmounts, [])
+
+    def test_uncertain_unmount_cannot_be_retried_or_reconciled(self):
+        plan = self.plan()
+        self.fail_umount = True
+        with self.assertRaisesRegex(mandate.Held, "R3_NETNS_UNMOUNT_UNPROVEN"):
+            self.apply(plan)
+        with self.assertRaisesRegex(mandate.Held, "FAILED_START_RECOVERY_ALREADY_CLAIMED"):
+            self.apply(plan)
+        returning = self.cutover(direction="return")
+        with self.assertRaisesRegex(mandate.Held, "FAILED_START_RECONCILIATION_REQUIRED"):
+            returning.committed_plan()
+        self.assertFalse((self.folder / netns.RECEIPT).exists())
+        self.assertEqual(self.unmounts, [str(self.namespace)])
+
+
+
+class NativeNamespaceRecovery(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "linux" and os.getenv("OUF_R3_NETNS_NATIVE") == "1",
+                         "isolated Linux mount and network namespaces opt-in")
+    def test_native_unmount_accepted_by_v52(self):
+        subprocess.run(["unshare", "--mount", "--net", "--propagation", "private",
+                        sys.executable, "-B", "-c",
+                        "from test_privileged_executor_start_recovery import native_namespace; native_namespace()"],
+                       env={**os.environ, "PYTHONPATH": str(Path(__file__).parent)}, check=True, timeout=30)
+
+
+def native_namespace():
+    if os.geteuid() != 0:
+        raise RuntimeError("native nsfs qualification requires root")
+    mount = Path(shutil.which("mount")).resolve()
+    umount = Path(shutil.which("umount")).resolve()
+    with tempfile.TemporaryDirectory(dir="/root") as tmp:
+        folder = Path(tmp) / "41"
+        folder.mkdir(mode=0o700)
+        namespace = folder / "netns"
+        namespace.touch(mode=0o600)
+        runtime = v52.PortableContracts().runtime()
+        inode = Path("/proc/self/ns/net").stat().st_ino
+        runtime_root = Path("/run/docker/runtime-runc/moby")
+        admission = {"schema": "ouf.semantic-admission-journal.v1", "state": "PROTECTED",
+                     "driverHash": "d" * 64, "configurationHash": "c" * 64, "namespaceOwned": True,
+                     "namespaceInode": inode, "transactionId": "a" * 64,
+                     "containerGeneration": {"pid": 42, "startTicks": 1, "namespaceInode": inode}}
+        store.save(folder / "admission.json", admission)
+        store.save(folder / "driver.json", {})
+        store.save(folder / "preexec.json", {"state": "ROLLED_BACK"})
+        operation_lock = folder / "operation.lock"
+        operation_lock.touch(mode=0o600)
+        record = {"state": "FAILED", "driverHash": None, "runtimeRoot": str(runtime_root), "epoch": 41}
+        subprocess.run([str(mount), "--bind", "/proc/self/ns/net", str(namespace)], check=True)
+        try:
+            proof = netns.mount_proof(namespace, inode)
+            binding = {"path": str(umount), "sha256": netns.hash_bytes(umount.read_bytes())}
+            broker = v52.grant_fixture.d.broker
+            with netns.lock(operation_lock, empty=True):
+                netns.unmount(namespace, {"umount": binding, "mount": proof}, time.monotonic() + 10)
+            with patch.object(runtime, "driver_validator", return_value=(SimpleNamespace(broker=broker), {})):
+                runtime.failed_namespace_cleanup({}, "b" * 64, runtime_root, folder, record)
+        finally:
+            if netns.mount_proof(namespace, inode) is not None:
+                subprocess.run([str(umount), str(namespace)], check=True)
