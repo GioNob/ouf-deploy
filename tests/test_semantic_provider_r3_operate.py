@@ -96,12 +96,16 @@ class FailedRoleStop(unittest.TestCase):
         failed = self.current["candidates"]["southbound"]
         failed["epoch"].update(state="FAILED", live=False, failure="TWO_PHASE_BROKER_DENIED")
         failed["docker"].update(Status="exited", Running=False, Pid=0)
-        failed["denials"] = [{"epoch": 41, "mode": "prepare", "reason": "COMMON_LOCK_TIMEOUT"}]
         self.cid = failed["cid"]
         stable = {"sourceRoot": "/source", "sourceHashes": {}}
         admitted = {"sha256": "a" * 64}
         self.cfg = {"registryRoot": str(root), "admissionConfigurations": {self.cid: admitted}}
         folder = root / self.cid / "epochs" / "41"
+        folder.mkdir(parents=True)
+        self.denial_path = folder / "broker-denial-prepare.json"
+        self.denial = dict(schema=O.C.B.DENIAL_SCHEMA, containerId=self.cid, epoch=41,
+                           mode="prepare", reason="COMMON_LOCK_TIMEOUT", at=1, cohort=None)
+        self.denial_path.write_bytes(O.canonical(self.denial))
         self.head = {**self.current["authorization"], "authorization": {"roles": {"southbound": {
             "containerId": self.cid, "tableName": "ouf_r3_southbound", "admissionConfigurationSha256": admitted["sha256"]}}}}
         binding = dict(authorizationSha256=self.head["sha256"], configurationHash=admitted["sha256"],
@@ -147,7 +151,9 @@ class FailedRoleStop(unittest.TestCase):
         self.backend.remove.side_effect = self.remove_tables
         driver = SimpleNamespace(__package__="fixture_r3", validate=lambda _: grant,
                                  components=lambda _: (self.gate, self.backend))
-        self.runtime = SimpleNamespace(read=lambda _: raw, driver_validator=lambda *_: (driver, stable))
+        self.runtime = SimpleNamespace(
+            read=lambda path: raw if path == folder / "driver.json" else path.read_bytes(),
+            driver_validator=lambda *_: (driver, stable))
         self.epochs = SimpleNamespace(current=lambda *_: self.epoch)
 
     def remove_tables(self):
@@ -157,6 +163,8 @@ class FailedRoleStop(unittest.TestCase):
 
     def observe(self, args, *, stop_cleanup=None, **_):
         snapshot = copy.deepcopy(self.current)
+        snapshot["candidates"]["southbound"]["denials"] = O.broker_denials(
+            self.runtime, self.cfg["registryRoot"], self.cid, 41)
         O.observe_stop_residue(args, self.runtime, self.cfg, self.head, self.epochs, self.sup,
                               "boot", snapshot, lambda: self.head, stop_cleanup)
         return snapshot
@@ -205,6 +213,36 @@ class FailedRoleStop(unittest.TestCase):
         with self.assertRaisesRegex(O.A.OperationDenied, "R3_FAILED_ROLE_CLEANUP_SCOPE"):
             self.observe(self.args)
         self.backend.remove.assert_not_called()
+
+    def test_requires_exact_prepare_denial_before_stop(self):
+        self.denial_path.unlink()
+        historical = self.denial_path.parents[1] / "40" / self.denial_path.name
+        historical.parent.mkdir()
+        historical.write_bytes(O.canonical(dict(self.denial, epoch=40)))
+        with patch.object(O, "failed_role_gate") as gate:
+            with self.assertRaisesRegex(O.A.OperationDenied, "R3_FAILED_ROLE_CLEANUP_SCOPE"):
+                self.observe(self.args)
+            for drift in ({"reason": "UNEXPECTED"}, {"mode": "cleanup"}, {"epoch": 40},
+                          {"containerId": "1" * 64}):
+                with self.subTest(drift=drift):
+                    self.denial_path.write_bytes(O.canonical({**self.denial, **drift}))
+                    with self.assertRaisesRegex(O.A.OperationDenied, "R3_FAILED_ROLE_CLEANUP_SCOPE"):
+                        self.observe(self.args)
+            wrong_name = self.denial_path.with_name("broker-denial-cleanup.json")
+            self.denial_path.unlink()
+            wrong_name.write_bytes(O.canonical(self.denial))
+            with self.assertRaisesRegex(O.A.OperationDenied, "R3_FAILED_ROLE_CLEANUP_SCOPE"):
+                self.observe(self.args)
+            gate.assert_not_called()
+
+    def test_requires_both_live_adapter_tables_before_stop(self):
+        with patch.object(O, "failed_role_gate") as gate:
+            for inet, bridge in ((False, True), (True, False), (False, False)):
+                with self.subTest(inet=inet, bridge=bridge):
+                    self.current["tables"]["adapter"].update(inet=inet, bridge=bridge)
+                    with self.assertRaisesRegex(O.A.OperationDenied, "R3_FAILED_ROLE_CLEANUP_SCOPE"):
+                        self.observe(self.args)
+            gate.assert_not_called()
 
     def test_rechecks_approved_residue_after_adapter_stop(self):
         before = self.observe(self.args)

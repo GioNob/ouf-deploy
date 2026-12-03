@@ -120,7 +120,7 @@ def terminal_binding(runtime, cfg, head, row):
 
 
 def broker_denials(runtime, registry, cid, current):
-    """Untrusted diagnostic files never alter the lifecycle outcome."""
+    """Read broker denial receipts with matching file, CID, epoch and mode."""
     found = []
     if current is None:
         return found
@@ -762,11 +762,13 @@ def observe_stop_residue(args, runtime, cfg, head, epochs, sup, boot, snapshot, 
     present = tuple(tables["southbound"][family] for family in ("inet", "bridge"))
     incident = (exited(failed, {"FAILED"}) and adapter["epoch"] is not None
                 and adapter["epoch"]["epoch"] == failed["epoch"]["epoch"] == 41
-                and adapter["epoch"]["bootId"] == failed["epoch"]["bootId"] == boot
-                and failed["epoch"]["failure"] == "TWO_PHASE_BROKER_DENIED")
-    if approved is None and not (incident and any(present) and running(adapter)):
-        return
-    if approved is not None:
+                and adapter["epoch"]["bootId"] == failed["epoch"]["bootId"] == boot)
+    if approved is None:
+        if not (incident and any(present) and running(adapter)):
+            return
+        require(all(tables["adapter"][family] is True for family in ("inet", "bridge")),
+                "R3_FAILED_ROLE_CLEANUP_SCOPE")
+    else:
         old = approved["candidates"]["adapter"]
         require(all(snapshot[k] == approved[k] for k in ("authorization", "configurationSha256"))
                 and failed == approved["candidates"]["southbound"]
@@ -777,11 +779,15 @@ def observe_stop_residue(args, runtime, cfg, head, epochs, sup, boot, snapshot, 
                 "R3_FAILED_ROLE_STOP_READBACK_DRIFT")
         if not any(present):
             return  # The runtime has already removed both families.
-    require(incident and present == (True, True) and service_active(snapshot) and quiesced(snapshot)
+    cid = failed["cid"]
+    require(incident and failed["epoch"]["failure"] == "TWO_PHASE_BROKER_DENIED"
+            and any(denial.get("containerId") == cid and denial.get("epoch") == 41
+                    and denial.get("mode") == "prepare" and denial.get("reason") == "COMMON_LOCK_TIMEOUT"
+                    for denial in failed["denials"])
+            and present == (True, True) and service_active(snapshot) and quiesced(snapshot)
             and snapshot["supervisor"]["state"] == "WAITING"
             and snapshot["supervisor"]["reason"] == "EPOCH_NOT_LIVE",
             "R3_FAILED_ROLE_CLEANUP_SCOPE")
-    cid = failed["cid"]
     epoch = epochs.current(cfg["registryRoot"], cid)
     require(epoch is not None and all(epoch[k] == failed["epoch"][k] for k in ("epoch", "bootId", "state", "failure"))
             and epoch["authorizationSha256"] == head["sha256"]

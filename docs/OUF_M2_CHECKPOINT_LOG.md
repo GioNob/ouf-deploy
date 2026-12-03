@@ -1074,3 +1074,7 @@ Su Windows passano anche 41 test di parità T2 e 130 test dell'esecutore, inclus
 ## 3 dicembre 2026 · task-89-e · tabelle residue del southbound
 
 Nel run 47128840894 il plan ha rilevato entrambe le tabelle southbound con CID `exited`, epoca 41 `FAILED` e lease `QUIESCED/false`. Il candidato lega il residuo alla preparazione autenticata sotto la testa 38 e alla coppia di tabelle registrata, senza membri. `operate` attende la chiusura dell’adapter, verifica di nuovo il residuo sotto i lock R3 e usa il rollback del proprietario preexec. Il `RECONCILED` richiede entrambe le coppie assenti. Restano il pin di consegna di `stop-38` e la prova in esercizio. [Candidato R3](../tools/semantic_provider_r3/operate.py) · [Prove](../tests/test_semantic_provider_r3_operate.py)
+
+## 3 dicembre 2026 · task-89-f · stato ammesso per lo stop con residui
+
+Il candidato locale qualifica il guasto solo con il diniego `prepare` per `COMMON_LOCK_TIMEOUT` del southbound all’epoca 41 e richiede le tabelle `inet` e `bridge` dell’adapter ancora vivo. Le regressioni esercitano il lettore delle ricevute e le coppie di tabelle mancanti. La rigenerazione offline di prova ha verificato 138 sorgenti e la sintassi Bash. Il book definitivo dipende dal commit sorgente approvato. [Controllo R3](../tools/semantic_provider_r3/operate.py) · [Regressioni](../tests/test_semantic_provider_r3_operate.py)
