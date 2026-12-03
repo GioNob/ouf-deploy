@@ -1669,12 +1669,12 @@ class Cutover:
                 and adapter["Running"] is True and failed["epoch"].get("failure") == "TWO_PHASE_BROKER_DENIED"
                 and failed["docker"]["StartedAt"] == prior["docker"]["StartedAt"]):
             return False
-        # The old claim recorded presence only. Only a fresh R3 plan can authorize cleanup.
-        if historical:
-            return True
-        proof = observation.get("failedRoleTables", {})
-        return (type(proof) is dict and set(proof) == {"role", "driverSha256", "structureSha256"} and proof["role"] == role
-                and all(hex64(proof[key]) for key in ("driverSha256", "structureSha256")))
+        # Historical claims recorded table presence only.
+        proof = observation.get("failedRoleTables")
+        hashes = ("driverSha256", "structureSha256", "preexecRecordSha256")
+        return historical or (type(proof) is dict and proof.keys() == {"role", "normalizationRequired", *hashes}
+                              and proof["role"] == role and type(proof["normalizationRequired"]) is bool
+                              and all(hex64(proof[key]) for key in hashes))
 
     def partial_stop_scope(self, roles, observation):
         scope = {"cids": {role: row["cid"] for role, row in observation["candidates"].items()}}

@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from test_privileged_executor import mandate, pipeline, runbooks, store
+import test_semantic_provider_r3_operate as r3
 
 
 class PartialStop(unittest.TestCase):
@@ -55,7 +56,7 @@ class PartialStop(unittest.TestCase):
         self.collision_requests = 0
         self.clear_residue = True
         self.enterContext(patch.object(runbooks.Books, "binding", return_value=Path("stop-38")))
-        self.enterContext(patch.object(runbooks.Books, "invoke", side_effect=self.invoke_book))
+        self.book_invoke = self.enterContext(patch.object(runbooks.Books, "invoke", side_effect=self.invoke_book))
         self.wait_renewal = self.enterContext(patch.object(runbooks.Books, "wait_renewal"))
 
     def set_role(self, role, state):
@@ -147,19 +148,57 @@ class PartialStop(unittest.TestCase):
         store.save(self.origin / "failure-stop.failure", {"planSha256": self.stamp, "reason": "RENEWAL_TIMEOUT"},
                    replace=True)
         self.current["failedRoleTables"] = {"role": "southbound", "driverSha256": "d" * 64,
-                                            "structureSha256": "e" * 64}
+                                            "structureSha256": "e" * 64, "preexecRecordSha256": "f" * 64,
+                                            "normalizationRequired": False}
 
-    def test_observed_failed_role_tables_are_admitted_and_both_pairs_must_disappear(self):
+    def test_runbook_proof_is_preserved_through_approval_and_reconciliation(self):
+        operator = r3.FailedRoleStop()
+        self.addCleanup(operator.doCleanups)
+        operator.setUp()
+        before = operator.approved_stop_with_numeric_ifindexes()
+        proof = before["failedRoleTables"]
         self.failed_tables()
-        plan = self.cutover().execute_phase("plan review")
+        self.current["failedRoleTables"] = proof
+        planning = self.cutover()
+        plan = planning.execute_phase("plan review")
+        approved_book = store.read(planning.path / "plan")["book"]
+        self.assertEqual(approved_book["observation"]["failedRoleTables"], proof)
         self.assertEqual(plan["compensation"]["stopRoles"], ["adapter"])
-        self.assertEqual(plan["compensation"]["failedRoleTables"], self.current["failedRoleTables"])
+        self.assertEqual(plan["compensation"]["failedRoleTables"], proof)
         self.assertEqual(self.submissions, [])
         result = self.cutover(phase="apply", digest=plan["digest"]).execute_phase("apply review")
+        _, argv, _, approved = self.book_invoke.call_args.args
+        self.assertEqual(argv, ["apply", approved_book["planSha256"]])
+        approved_observation = {**before, "failedRoleTables": self.planned[approved]["failedRoleTables"]}
+        observed = operator.observe(operator.args, stop_cleanup=approved_observation)
+        self.assertEqual(observed["failedRoleTables"], proof)
+        operator.backend.remove.assert_called_once_with()
         self.assertEqual(result["status"], "RECONCILED")
+        receipt = store.read(self.origin / "failure-stop.reconciliation")
+        self.assertEqual(receipt["scope"]["failedRoleTables"], proof)
         self.assertEqual(self.submissions, [self.cids["adapter"]])
         self.assertTrue(all(not t[f] for t in self.current["tables"].values() for f in ("inet", "bridge")))
         self.wait_renewal.assert_not_called()
+
+    def test_legacy_three_field_proof_is_held(self):
+        self.failed_tables()
+        proof = self.current["failedRoleTables"]
+        del proof["preexecRecordSha256"], proof["normalizationRequired"]
+        with self.assertRaisesRegex(mandate.Held, "PARTIAL_STOP_COHORT_DRIFT"):
+            self.cutover().execute_phase("plan review")
+        self.assertEqual(self.submissions, [])
+
+    def test_wrong_failed_role_proof_fields_are_held(self):
+        self.failed_tables()
+        proof = self.current["failedRoleTables"]
+        for field, value in (("role", "adapter"), ("driverSha256", 1), ("structureSha256", "e" * 63),
+                             ("preexecRecordSha256", "z" * 64), ("preexecRecordSha256", None),
+                             ("normalizationRequired", 0), ("normalizationRequired", "false"), ("extra", True)):
+            with self.subTest(field=field, value=value):
+                self.current["failedRoleTables"] = {**proof, field: value}
+                with self.assertRaisesRegex(mandate.Held, "PARTIAL_STOP_COHORT_DRIFT"):
+                    self.cutover().execute_phase("plan review")
+        self.assertEqual(self.submissions, [])
 
     def test_failed_role_presence_without_r3_proof_is_held(self):
         self.failed_tables()
