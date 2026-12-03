@@ -30,6 +30,30 @@ sys.stdout.buffer.write(str(response.status).encode() + b'\\n' + body)
 """
 
 
+TLS_PROBE = """
+import http.client, json, socket, ssl, sys
+
+tls = json.load(sys.stdin)
+context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+context.minimum_version = ssl.TLSVersion.TLSv1_3
+context.load_verify_locations(cafile=tls['caFile'])
+if 'clientCertFile' in tls:
+    context.load_cert_chain(tls['clientCertFile'], tls['clientKeyFile'], password=b'')
+
+port = int(sys.argv[1])
+conn = http.client.HTTPSConnection(tls['serverName'], port, timeout=2, context=context)
+with socket.create_connection((tls['address'], port), timeout=2) as raw:
+    with context.wrap_socket(raw, server_hostname=conn.host) as secured:
+        conn.sock = secured
+        conn.request('GET', sys.argv[2])
+        response = conn.getresponse()
+        body = response.read(65537)
+        if len(body) > 65536:
+            sys.exit(1)
+        sys.stdout.buffer.write(str(response.status).encode() + b'\\n' + body)
+"""
+
+
 def gate_shell_matches(proc):
     """Compare the live executable inode to /bin/sh in this process's root."""
     # Pin each component before inspecting it. An absolute link restarts at
@@ -144,7 +168,7 @@ class Docker:
 
     def process(self, doc, gated):
         command = self.p["gate"]["command"]
-        if "candidate" in self.p and doc["Image"] == self.p["ci"]["imageId"]:
+        if "candidate" in self.p and (self.is_candidate(doc) if "configDelta" in self.p else doc["Image"] == self.p["ci"]["imageId"]):
             command = candidate_command(command, self.p["candidate"])
         pid = doc["State"]["Pid"]
         if not doc["State"]["Running"] or pid <= 0:
@@ -184,10 +208,17 @@ class Docker:
 
     def probe(self, doc):
         r = self.p["readiness"]
+        program = PROBE
+        options = {}
+        if "tls" in r:
+            program = TLS_PROBE
+            # --net preserves the executor's mount namespace. Only host paths
+            # and peer coordinates cross stdin; OpenSSL opens the files locally.
+            options["input"] = json.dumps(r["tls"]).encode("ascii")
         args = [self.p["nsenter"], "--target", str(doc["State"]["Pid"]), "--net", sys.executable,
-                "-I", "-S", "-B", "-c", PROBE, str(r["port"]), r["path"]]
+                "-I", "-S", "-B", "-c", program, str(r["port"]), r["path"]]
         try:
-            run = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=4)
+            run = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=4, **options)
         except subprocess.TimeoutExpired:
             return None, b""
         if run.returncode:
@@ -197,3 +228,34 @@ class Docker:
 
     def pause(self):
         time.sleep(1)
+
+    def is_candidate(self, doc):
+        return doc["Id"] == getattr(self, "candidate_cid", None)
+
+    def verify_mounted_bind(self, doc, bind):
+        from .contract import checksum
+        from .frame_spec import path
+        parts = path(bind["target"]).parts[1:]
+        require(parts and doc["State"]["Running"] and doc["State"]["Pid"] > 0, "BIND_CUSTODY_UNPROVEN")
+        root = Path("/proc", str(doc["State"]["Pid"]), "root")
+        # Pin the process root and walk below it without following links back
+        # into the executor's namespace. Read the file behind the actual mount.
+        try:
+            with ExitStack() as stack:
+                directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+                stack.callback(os.close, directory)
+                for part in parts[:-1]:
+                    directory = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+                    stack.callback(os.close, directory)
+                fd = os.open(parts[-1], os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=directory)
+                with os.fdopen(fd, "rb") as mounted:
+                    before = os.fstat(fd)
+                    require(stat.S_ISREG(before.st_mode), "BIND_CUSTODY_UNPROVEN")
+                    require(checksum(mounted) == bind["sha256"] and before.st_ctime_ns == os.fstat(fd).st_ctime_ns,
+                            "BIND_DIGEST_CHANGED")
+        except OSError:
+            raise Held("BIND_CUSTODY_UNPROVEN") from None
+
+    def owned_containers(self, label, value):
+        filters = quote(json.dumps({"label": [label + "=" + value]}), safe="")
+        return {item["Id"] for item in self.api("GET", "/containers/json?all=1&filters=" + filters)}

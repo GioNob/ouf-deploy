@@ -22,6 +22,13 @@ MAC = '02:42:ac:44:01:07'
 DEFAULTS = {'User': '10005:10005', 'WorkingDir': '/app', 'Entrypoint': swap.APP[:1], 'Cmd': swap.APP[1:]}
 
 
+def fixed(name):
+    # Constant timestamp and mode: the bundle bytes must not depend on the clock.
+    item = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
+    item.external_attr = 0o600 << 16
+    return item
+
+
 def bundle(path, broken_sums=False):
     entries = {}
 
@@ -49,8 +56,8 @@ def bundle(path, broken_sums=False):
              'capabilities.json': b'{}', 'image-config.json': json.dumps([{'Id': cfg['digest'], 'Config': DEFAULTS}]).encode()}
     with zipfile.ZipFile(path, 'w') as z:
         for name, body in files.items():
-            z.writestr(name, body)
-        z.writestr('SHA256SUMS', '' if broken_sums else ''.join(
+            z.writestr(fixed(name), body)
+        z.writestr(fixed('SHA256SUMS'), '' if broken_sums else ''.join(
             swap.sha(body) + '  ' + name + '\n' for name, body in files.items()))
     return {'runId': 100, 'artifactId': 101, 'sourceCommit': commit, 'publisherCommit': commit,
             'sourceTree': 'a' * 40, 'publisherTree': 'a' * 40, 'zipSha256': swap.sha(path.read_bytes()),

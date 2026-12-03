@@ -19,6 +19,9 @@ on:
       - 'tests/interruption_sweep.py'
       - 'tests/interruption_matrix.json'
       - 'tests/test_module_release*.py'
+      - 'tests/test_module_install*.py'
+      - 'docs/module-install.example.json'
+      - '.github/workflows/module-install.yml'
       - 'tests/test_gateway_release*.py'
       - 'tests/fixtures/gateway-release-bundle-44815101705.zip'
       - 'tools/chatbot_file_cohort/assets/apisix/*.lua'
@@ -31,6 +34,7 @@ on:
       - '.github/workflows/semantic-database-migration.yml'
       - '.github/workflows/onboarding-module-release.yml'
       - '.github/workflows/mcp-module-release.yml'
+      - '.github/workflows/vertical-mock-module-release.yml'
       - '.github/workflows/udp-module-release.yml'
       - '.github/workflows/ingestion-module-release.yml'
       - '.github/workflows/java-module-artifact-transport.yml'
@@ -49,7 +53,8 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-          fetch-depth: 0 # Bootstrap tests validate the historical runbook artifacts by commit.
+          # Bootstrap and release parity tests read historical commits.
+          fetch-depth: 0
       - name: Qualify the interruption matrix within the portable suite time budget
         timeout-minutes: 10
         run: |
@@ -84,8 +89,8 @@ jobs:
           set -euo pipefail
           image=$(docker image inspect --format '{{.Id}}' ouf-ci-gate:old)
           result=0
-          for suite in 'test_privileged_executor*.py' 'test_module_release*.py'; do
-            sudo env OUF_A2_NATIVE=1 OUF_A2_NATIVE_ENGINE=1 OUF_MODULE_RELEASE_NATIVE=1 \
+          for suite in 'test_privileged_executor*.py' 'test_module_release*.py' 'test_module_install_native.py'; do
+            sudo env CI="$CI" OUF_A2_NATIVE=1 OUF_A2_NATIVE_ENGINE=1 OUF_MODULE_RELEASE_NATIVE=1 \
               OUF_A2_FIXTURE_SOCKET=/var/run/docker.sock OUF_A2_FIXTURE_IMAGE="$image" \
               /usr/bin/python3 -I -B -m unittest discover -s tests -p "$suite" -v || result=1
           done

@@ -750,7 +750,8 @@ def sign(path, binding, private):
 
 class ReleaseJournal:
     """Private emitter of producer-format terminal fixtures, also used against a real Engine."""
-    def __init__(self, root, old, new, socket_path, create_request, *, candidate=None, signing=True, ready=True):
+    def __init__(self, root, old, new, socket_path, create_request, *, candidate=None, signing=True, ready=True,
+                 reviewed=False):
         root.mkdir()
         self.root = root
         self.state = root / "state"
@@ -767,16 +768,18 @@ class ReleaseJournal:
             signer = self.binding["receiptSigning"] = signing_fixture(root)
             profile["receiptSigning"] = dict(publicKey=signer["publicKey"], privateKey=str(root / "fixture-key"))
         store_json(root / "profile.json", {"modules": {"example": profile}})
-        self.begin("1", old, new, create_request, candidate)
+        self.begin("1", old, new, create_request, candidate, reviewed=reviewed)
         if ready:
             self.publish_ready(new)
 
-    def begin(self, run_id, old, new, create_request, candidate=None):
+    def begin(self, run_id, old, new, create_request, candidate=None, *, reviewed=False):
         run = self.run = self.state / run_id
         run.mkdir()
         plan = dict(module="example", operation="module-release", oldCid=old["Id"], oldImage=old["Image"],
                     oldFrameSha256=identity.snapshot(old), ci=dict(imageId=create_request["Image"]),
                     requestSha256=identity.digest(create_request))
+        if reviewed:
+            plan["createPlanLabel"] = "ouf.release.plan"
         if candidate:
             plan["candidateReview"] = dict(predecessorCmdSha256=identity.digest(old["Config"]["Cmd"]),
                                            candidateCmdSha256=identity.digest(create_request["Cmd"]))
@@ -1001,6 +1004,18 @@ class ReleaseTests(unittest.TestCase):
         result = self.start()
         self.assertEqual(result["status"], "SUCCEEDED", result)
         self.assertEqual(result["plan"]["steps"][0]["release"]["returnSignature"], "verified")
+        (self.journal.tx / "return-receipt.ed25519").unlink()
+        self.assertEqual(self.ctrl.run("plan", "start")["reason"], "MODULE_RECEIPT_SIGNATURE_REQUIRED")
+
+    def test_t2_reviewed_return_with_unsigned_return_receipt(self):
+        request = release_frame.request(self.old, self.new["Image"])
+        self.journal = ReleaseJournal(self.journal.root.with_name("executor-t2"), self.old, self.new,
+                                      self.ctrl.cfg["dockerSocket"], request, reviewed=True)
+        self.member["gate"]["identity"] = self.journal.binding
+        self.returned()
+        result = self.start()
+        self.assertEqual(result["status"], "SUCCEEDED", result)
+        self.assertEqual(result["plan"]["steps"][0]["release"]["returnSignature"], "absent")
 
     def test_replay_and_legacy_probe_failure_preserve_terminal_return(self):
         self.returned(signed=True)

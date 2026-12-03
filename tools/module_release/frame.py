@@ -1,10 +1,9 @@
 """Translate Docker inspect into a create request and check the realized configuration."""
 
 from copy import deepcopy
-import os
 import re
 
-from .contract import ENTRY, SHA, Held, candidate_command, digest, matches, require
+from .contract import ENTRY, SHA, candidate_command, digest, matches, require
 
 
 def merge_image(cfg, image):
@@ -193,13 +192,30 @@ def check_live_networks(old, doc):
         require(digest(actual) == digest(expected), "ENDPOINT_DELTA")
 
 
-def snapshot(old):
+def snapshot(old, *, recorded=False):
     nets = deepcopy(old["NetworkSettings"])
     nets.pop("MacAddress", None)
     for ep in nets["Networks"].values():
         ep.pop("MacAddress", None)
-    return digest([old["Name"], old["Image"], configuration(old), old["HostConfig"], old["Mounts"],
+    return bind_frame(old, recorded, [old["Name"], old["Image"], configuration(old), old["HostConfig"], old["Mounts"],
                    old["Path"], old["Args"], nets, epoch(old)])
+
+
+from .public_output import binding, observed_binding as frame_binding
+
+
+def bind_frame(doc, recorded, values):
+    # A stored frame uses the algorithm selected by its authenticated source plan.
+    return binding("frame", values) if recorded else frame_binding("frame", doc, values)
+
+
+import os
+
+from .contract import Held
+from .public_output import scope, use_plan
+
+
+REVIEWED_PLAN_LABEL = "ouf.release.plan"
 
 
 def terminal_kind(name, receipt):
@@ -260,14 +276,17 @@ def release_reviews(state, module, read):
     return reviews
 
 
-def terminal_baseline(plan, saved, container, predecessor=None):
+def terminal_baseline(plan, saved, container, predecessor=None, *, profile=None):
     require(saved["Id"] == plan["oldCid"] and saved["Name"] == "/" + container, "MODULE_BASELINE_DRIFT")
     if predecessor is not None:
         require(predecessor["Id"] == saved["Id"], "MODULE_BASELINE_DRIFT")
         saved = {**predecessor, **saved}
     if "Config" in saved:
-        require(saved["Image"] == plan["oldImage"] and snapshot(saved) == plan["oldFrameSha256"],
-                "MODULE_BASELINE_DRIFT")
+        require(saved["Image"] == plan["oldImage"], "MODULE_BASELINE_DRIFT")
+        require(profile is not None or "fingerprintRun" not in plan, "FINGERPRINT_CONTEXT_REQUIRED")
+        with scope(dict(profile) if profile is not None else {}):
+            use_plan(plan)
+            require(snapshot(saved, recorded=True) == plan["oldFrameSha256"], "MODULE_BASELINE_DRIFT")
     return saved
 
 
@@ -286,7 +305,7 @@ def compatible_phase(root, kind, receipt, phase, req, read):
 
 
 def verify_terminal(root, name, receipt, module, container, read, *, reviews=None, producing=None,
-                    predecessor=None):
+                    predecessor=None, profile=None):
     """Check durable facts, with the caller's journal custody policy and optional dispatch evidence."""
     source = root.name
     plan = read(root / "plan.json")
@@ -296,7 +315,7 @@ def verify_terminal(root, name, receipt, module, container, read, *, reviews=Non
     accept_status = plan["readiness"]["acceptStatus"] if "readiness" in plan else range(200, 300)
     old = plan["oldCid"]
     require(matches(SHA, old), "MODULE_BASELINE_DRIFT")
-    terminal_baseline(plan, read(root / "baseline.private.json"), container, predecessor)
+    terminal_baseline(plan, read(root / "baseline.private.json"), container, predecessor, profile=profile)
     created = root / "created.json"
     intent = root / "create-intent.json"
     require(not intent.exists() or created.is_file(), "CREATE_OWNERSHIP_UNCONFIRMED")
@@ -313,8 +332,9 @@ def verify_terminal(root, name, receipt, module, container, read, *, reviews=Non
     if kind == "return":
         if forward.exists():
             ready = read(forward)
-        require(module != "onboarding" or (isinstance(ready, dict) and ready.get("status") == "READY"),
-                "RETURN_READY_REQUIRED")
+        # The reviewed T2 path can restore an interrupted release before READY.
+        if module == "onboarding" and plan.get("createPlanLabel") != REVIEWED_PLAN_LABEL:
+            require(isinstance(ready, dict) and ready.get("status") == "READY", "RETURN_READY_REQUIRED")
     if ready is not None:
         require(terminal_kind("receipt", ready) == "ready" and ready.get("planSha256") == source
                 and ready.get("operation") == "module-release" and ready.get("predecessorCid") == old

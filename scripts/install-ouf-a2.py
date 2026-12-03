@@ -20,9 +20,9 @@ RULE = Path("/etc/sudoers.d/ouf-a2")
 REPO = Path(__file__).resolve().parents[1]
 LIB = ("mandate", "store", "queue_inventory", "runbooks", "semantic", "ingress", "pipeline", "module_operation", "successor_image")
 LIB += ("gateway_policy", "gateway_bundle", "gateway_admin", "gateway_operation", "semantic_database", "module_receipt")
-LIB += ("semantic_dns_policy",)
+LIB += ("semantic_dns_policy", "vertical_mock_admin", "source_api_quota")
 MODELS = ("transition_journal", "gated_creation_plan", "gated_process_observation")
-
+QUOTA_DB_FIELDS = {"postgresCid": "postgresCid", "socket": "socket", "user": "adminUser", "database": "database", "schema": "ownerRole"}
 
 def check(ok, code):
     if not ok:
@@ -44,11 +44,12 @@ def inspect(profile):
     safe(profile)
     check(profile.is_file() and not profile.stat().st_mode & 0o077, "PRIVATE_PROFILE_REQUIRED")
     raw = profile.read_bytes()
-    cfg = json.loads(raw)
+    cfg = json.loads(raw); check(not (isinstance(cfg, dict) and isinstance(cfg.get("modules"), dict) and any(isinstance(p, dict) and "configDelta" in p and not (isinstance(p["configDelta"], dict) and p["configDelta"]) for p in cfg["modules"].values())), "INVALID_DELTA")
     required = {"runner", "repository", "repositoryId", "environmentId", "reviewerIds", "branch", "commit",
                 "environment", "installRoot", "leaseJournal", "socket", "roleCids", "roleTables", "originalProfile",
                 "retainedName", "failedName", "readinessPort", "runbooks", "probe", "queue", "modules"}
-    optional = {"successorImage", "nextSuccessorImage", "gateway", "runnerName", "semanticDatabase", "semanticBackendAliases"}
+    optional = {"successorImage", "nextSuccessorImage", "gateway", "runnerName", "semanticDatabase",
+                "semanticBackendAliases", "fingerprintKeyFile", "sourceApiQuota"}
     check(required <= set(cfg) <= required | optional and all(type(cfg[k]) is int and cfg[k] > 0 for k in ("repositoryId","environmentId"))
           and type(cfg["readinessPort"]) is int and 0 < cfg["readinessPort"] < 65536, "INSTALL_PROFILE_FIELDS")
     check(re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", cfg["repository"]) and cfg["branch"]
@@ -119,17 +120,18 @@ def inspect(profile):
     for module, directory in [(n, "privileged_executor") for n in LIB] + [
             (n, "semantic_application_cutover") for n in MODELS] + [("semantic_identity_v25", "semantic_provider_r3")]:
         files[ROOT / "lib" / (module + ".py")] = (blob(f"tools/{directory}/{module}.py"), 0o600)
-    sql = "discovery-queue.sql"
-    files[ROOT / "lib" / sql] = (blob("tools/privileged_executor/" + sql), 0o600)
-    package = ROOT / "lib/module_release"
-    for module in ("__init__", "contract", "docker", "flyway", "frame", "mcp_artifact", "operation",
-                   "postgres", "provenance", "recovery", "return_operation", "transport"):
-        files[package / (module + ".py")] = (blob(f"tools/module_release/{module}.py"), 0o600)
-    # Use the same validated commit bytes that the installed executor will import.
-    contract = types.ModuleType("release_contract")
-    exec(compile(files[package / "contract.py"][0], "contract.py", "exec"), contract.__dict__)
-    if "semanticDatabase" in cfg:
-        check(contract.valid_semantic_database(cfg["semanticDatabase"]), "SEMANTIC_DATABASE_PROFILE_REQUIRED")
+    for sql in ("discovery-queue.sql", "source-api-rate-quota.sql"):
+        files[ROOT / "lib" / sql] = (blob("tools/privileged_executor/" + sql), 0o600)
+    package = ROOT / "lib" / "module_release"
+    release_modules = ("__init__ contract docker flyway frame mcp_artifact operation postgres provenance recovery retention return_operation "
+                       "transport frame_spec install_contract install_operation persistent_paths profile_options config_delta reviewed public_output fingerprints")
+    files.update({package / f"{name}.py": (blob(f"tools/module_release/{name}.py"), 0o600) for name in release_modules.split()})
+    contract = types.ModuleType("release_contract")  # Use the same validated commit bytes as the executor.
+    exec(compile(files[package / "contract.py"][0], "contract.py", "exec"), vars(contract))
+    check("semanticDatabase" not in cfg or contract.valid_semantic_database(cfg["semanticDatabase"]), "SEMANTIC_DATABASE_PROFILE_REQUIRED")
+    check("sourceApiQuota" not in cfg or (isinstance(quota := cfg["sourceApiQuota"], dict) and quota.keys() == {*QUOTA_DB_FIELDS.values(), "adapterRole"}
+          and contract.valid_semantic_database({key: quota[field] for key, field in QUOTA_DB_FIELDS.items()})
+          and contract.matches(r"[a-z_][a-z0-9_]{0,62}", quota["adapterRole"])), "SOURCE_API_QUOTA_PROFILE_REQUIRED")
     for spec in (cfg[k] for k in ("successorImage", "nextSuccessorImage") if k in cfg):
         check(set(spec) == {"ci", "inbox", "migrationsField", "predecessorMigrations"}
               and set(spec["ci"]) == set(contract.CI_COORDINATES)
@@ -145,9 +147,28 @@ def inspect(profile):
         exec(compile(files[ROOT / "lib/semantic_dns_policy.py"][0], "semantic_dns_policy.py", "exec"), dns.__dict__)
         dns.profile_binding(cfg)
     check(isinstance(cfg["modules"], dict) and "onboarding" in cfg["modules"], "MODULE_PROFILE_REQUIRED")
+    if any("install" in profile or "configDelta" in profile for profile in cfg["modules"].values()):
+        # Resolve relative imports exclusively from the same pinned Git blobs.
+        with tempfile.TemporaryDirectory() as tmp:
+            grammar = Path(tmp) / "a2_install_validation"
+            grammar.mkdir()
+            for unit in ("__init__", "contract", "frame_spec", "install_contract", "profile_options"):
+                (grammar / (unit + ".py")).write_bytes(files[package / (unit + ".py")][0])
+            sys.path.insert(0, tmp)
+            try:
+                from a2_install_validation import install_contract, profile_options
+                for module_profile in cfg["modules"].values():
+                    if "configDelta" in module_profile: profile_options.validate_profile_options(module_profile, check=check)
+                    if "install" in module_profile: install_contract.validate(module_profile)
+            finally:
+                sys.path.remove(tmp)
+                for key in tuple(sys.modules):
+                    if key.split(".")[0] == grammar.name:
+                        del sys.modules[key]
     for name, module_profile in cfg["modules"].items():
-        contract.validate(module_profile)
-        check(module_profile["module"] == name, "MODULE_ID_DRIFT")
+        if "install" not in module_profile or "oldImage" in module_profile:
+            contract.validate(module_profile)
+        check(module_profile["module"] == name and "fingerprintKeyFile" not in module_profile, "MODULE_ID_DRIFT")
         journal = Path(module_profile["journal"])
         safe(journal.parent)
         check(journal != Path(module_profile["inbox"]) and not journal.is_relative_to(Path(module_profile["inbox"])),
@@ -205,16 +226,16 @@ def manifest(files):
     profile = ROOT / "profile.json"
     new_journals = journals(files[profile][0])
     protected = {ROOT / "state"} | new_journals
-    if existing(profile):
-        protected.update(journals(profile.read_bytes()))
-    for directory in new_journals:
-        if not directory.exists():
-            check(not any(p in directory.parents for p in protected), "PROTECTED_INSTALL_STATE")
-    spec = {}
+    previous = profile.read_bytes() if existing(profile) else None
+    protected.update(journals(previous) if previous is not None else ())
+    check(all(d.exists() or not any(p in d.parents for p in protected) for d in new_journals), "PROTECTED_INSTALL_STATE")
+    helper = types.ModuleType("release_fingerprints")
+    exec(files[ROOT / "lib/module_release/fingerprints.py"][0], helper.__dict__)
+    spec, bind = {}, helper.manifest_binding(ROOT, files, fingerprint, protected, previous)
     for path in sorted(paths):
         check(not any(path.is_relative_to(p) for p in protected), "PROTECTED_INSTALL_STATE")
-        before = fingerprint(path.read_bytes(), stat.S_IMODE(path.stat().st_mode)) if existing(path) else None
-        after = fingerprint(*files[path]) if path in files else None
+        before = bind(path, path.read_bytes(), stat.S_IMODE(path.stat().st_mode)) if existing(path) else None
+        after = bind(path, *files[path]) if path in files else None
         if before is None and after is None:
             continue
         if before == after:

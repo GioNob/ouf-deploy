@@ -16,6 +16,13 @@
     "privilegedExecutorTestsSkipped": 6,
     "runtimeApply": false
   },
+  "onboardingReturnIntegration63iR3": {
+    "status": "WORKTREE_MERGE_RESOLUTION_NO_DELTA_PARITY_OPEN",
+    "mainCommit": "293cbd53f4de6c3168d6a5e6688cc0df95d845aa",
+    "deliveryPin": "821c6477d7817a6f3e2b7257f1bd45ab41fdc0a4",
+    "deliveryDivergence": ["tools/platform_restart/identity.py", "tools/module_release/frame.py"],
+    "runtimeApply": false
+  },
   "releaseProvenanceTask88": {
     "status": "LOCAL_TESTS_PASS",
     "revision": "88-c",
@@ -139,6 +146,32 @@
     "qualification60wc": "17 offline PETs passed on Windows with Python 3.12.12. Native Linux root journal PET 09 skipped. Device polling, slow_down, expiry, input precedence, phase-specific failures and the success receipt exercised with in-memory HTTP fixtures. The updated reader has only been tested offline.",
     "qualification": "60w review: 9/9 offline PETs passed as root in python:3.13-slim. After 60w-b corrections: 11 passed on Windows, then 12/12 passed as root in python:3.13-slim (PET 09 included). Live ACTIVE revision and HUMAN read/export grants unverified.",
     "journalDecision": "Owner accepted the temporary recovery journal and JWT, both mode 0600 in the same 0700 directory. The reader removes the directory before reporting and ignores SIGINT during removal."
+  },
+  "d091T2DeployIntegration": {
+    "mcpPredecessorVersion": 29,
+    "mcpMigrationVersions": [30, 31, 32, 33, 34],
+    "mcpRetentionAdmin": {
+      "phase": "mcp-retention-admin-032",
+      "command": "migrate-analysis-retention-032",
+      "receipt": "retention-admin-032.json",
+      "batchRequires": "VERIFIED",
+      "reviewB1b": {
+        "rejectedAdminOutputStatuses": ["HELD", "UNVERIFIED"],
+        "faultParityReference": "6ae7001aee5a845b774f3a6b9d82174aa202ba45",
+        "workerJournalPhases": ["mcp-retention-admin-032", "analysis-retention-once"],
+        "offlineTestsPassed": 117,
+        "linuxFlockTestsSkippedOnWindows": 1
+      }
+    },
+    "semanticMigrationVersion": 27,
+    "onboardingFirstReservedT2Version": 56,
+    "scope": "Deploy working tree and synthetic fixture. Application migrations and candidate artifact pins require verification in their repositories.",
+    "runtimeApply": false
+  },
+  "retentionAdminTask55j": {
+    "qualification": "Offline release and approval tests cover both overloads, worker configuration, restart and verified command output.",
+    "test": "tests/test_module_release_retention_032.py",
+    "runtimeApply": false
   },
   "releaseApprovalTask38": {
     "qualification": "Offline workflow clients for all seven release workflows and their conditional approval gates. Module plan and apply responses expose both image IDs from the approved release plan, including recovery and receipt-selected predecessors.",

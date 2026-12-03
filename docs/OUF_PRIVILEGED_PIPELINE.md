@@ -324,7 +324,7 @@ Per abilitare il predecessore da ricevuta, il profilo privato del modulo accetta
 }
 ```
 
-Con `receiptSigning`, l’esecutore firma i byte di `receipt.json` in `receipt.ed25519` sia per `READY` sia per la compensazione automatica (`HELD` con `rollback=ROLLED_BACK`). Per un ritorno approvato da `READY` o da un rilascio interrotto, firma `return-receipt.json` in `return-receipt.ed25519`. Pubblica e verifica la firma sotto il lock del modulo, subito dopo la ricevuta. Prima di registrare il risultato terminale della fase, verifica la firma e la corrispondenza fra ricevuta e risultato.
+Nel percorso 63i, con `receiptSigning`, l’esecutore firma i byte di `receipt.json` in `receipt.ed25519` sia per `READY` sia per la compensazione automatica (`HELD` con `rollback=ROLLED_BACK`). Per un ritorno approvato firma `return-receipt.json` in `return-receipt.ed25519`. Onboarding richiede `READY` prima di iniziare o riprendere il ritorno. Pubblica e verifica la firma sotto il lock del modulo, subito dopo la ricevuta. Prima di registrare il risultato terminale della fase, verifica la firma e la corrispondenza fra ricevuta e risultato.
 
 Se il processo si interrompe con la ricevuta già pubblicata e il lock ancora intestato al piano, il nuovo dispatch verifica il journal e lo stato vivo. Completa la firma mancante sui byte originali o verifica quella presente, poi rilascia il lock. Lo sblocco rinomina atomicamente la directory con il suo owner prima di ripulirla. Un arresto durante la pulizia può lasciare una directory inattiva nel journal. Per il ritorno approvato si usa un nuovo dispatch di rollback, per il rilascio una nuova review di recupero.
 
@@ -335,3 +335,11 @@ La risposta al replay contiene la ricevuta verificata nel campo `receipt`. Il di
 Il recupero tramite apply completa anche il risultato di una review migrate per lo stesso piano e digest di migrazione. La verifica storica usa la policy di readiness registrata nel piano. I piani precedenti conservano solo il digest del profilo. Per questi valgono le evidenze verificabili del contratto originario, ossia readiness attestata `UP` e HTTP 2xx. Il client Actions pubblica l’esito del replay nel riepilogo e fallisce i job apply e migrate che hanno ripristinato il predecessore.
 
 A completamento `READY`, l’esecutore conserva run, fase e digest in `module-<modulo>.ready`. Il plan successivo risale dalla ricevuta al piano approvato e al suo `ci.imageId`. Verifica firma, review consumata, completamento della fase, CID e frame vivo. L’apply ripete il controllo sotto lock. Un ritorno avviato, una firma assente o una ricevuta diversa fermano questo percorso. Il percorso da `oldImage` resta disponibile anche per le installazioni con ricevute storiche prive di firma. Ogni candidato richiede i propri pin CI e nomi di custodia disponibili.
+
+Il percorso revisionato T2 recupera anche un rilascio interrotto prima di `READY` secondo il proprio contratto. Se `READY` è già acquisito, il ritorno può ripubblicare la ricevuta di rilascio, la firma e il puntatore recuperando il run approvato. Il riavvio verifica la firma sulla ricevuta di ritorno T2 quando è presente.
+
+## Mandato di prima installazione
+
+Il bootstrap A2 installa anche `module_release/frame_spec.py`, `install_contract.py` e `install_operation.py`. La validazione usa i blob del commit approvato. L’entrypoint `ouf-a2` riceve su stdin la richiesta `ouf.module-install.v1` e verifica modulo abilitato, workflow `module-install.yml`, run e digest. Il plan è automatico. Apply e rollback consumano la review dell’environment protetto sotto il lock comune. Il replay verifica la stessa richiesta e la stessa review.
+
+Aggiornare clone root e profilo alla revisione integrata, esaminare il plan del bootstrap e applicare il digest approvato come descritto in «Installazione e aggiornamento in sito». Il trasporto dello ZIP precede il dispatch. [Prima installazione](OUF_MODULE_RELEASE.md#prima-installazione-module-install)

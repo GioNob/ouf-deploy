@@ -63,10 +63,13 @@ NAME = r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,100}"
 SHA = r"[0-9a-f]{64}"
 IMAGE = "sha256:" + SHA
 SEMANTIC_SCHEMA = "ouf.semantic-tested-image.v1"
+VERTICAL_MOCK_SCHEMA = "ouf.vertical-mock-tested-image.v1"
 COMMON_CI_COORDINATES = ("repository", "workflow", "pullRequest", "runId", "runAttempt", "artifactId", "zipSha256",
                          "sourceCommit", "sourceTree", "imageName", "imageId")
 CI_COORDINATES = COMMON_CI_COORDINATES + ("manifestSchema",)
 MCP_CI_COORDINATES = COMMON_CI_COORDINATES + ("publisherFormat", "artifactPrefix", "sourceBranch", "publisherCommit", "tag")
+# First T2 retention migration, after the 028–029 train.
+MCP_RETENTION_SCHEMA_VERSION = 31
 GATE = ('OUF_APPLICATION_GATE=0; trap "OUF_APPLICATION_GATE=1" USR1; '
         'while [ "$OUF_APPLICATION_GATE" = 0 ]; do sleep 1 & wait "$!"; done; exec "$@"')
 ENTRY = ["/bin/sh", "-c", GATE, "ouf-gated-application"]
@@ -110,6 +113,18 @@ def validate(p):
             and 0 < ready["port"] < 65536 and 0 < ready["attempts"] <= 300
             and ready["acceptStatus"] and all(type(s) is int and 200 <= s < 300 for s in ready["acceptStatus"])
             and ("jsonStatus" not in ready or isinstance(ready["jsonStatus"], str)), "INVALID_READINESS")
+    if "tls" in ready:
+        tls = ready["tls"]
+        required = {"address", "serverName", "caFile"}
+        client = {"clientCertFile", "clientKeyFile"}
+        require(isinstance(tls, dict) and set(tls) in (required, required | client), "INVALID_READINESS_TLS")
+        label = r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?"
+        require(isinstance(tls["address"], str)
+                and any(tls["address"] == net["ipv4"] for net in p["networks"].values())
+                and matches(rf"{label}(?:\.{label})*", tls["serverName"]) and len(tls["serverName"]) <= 253
+                and all(isinstance(tls[k], str) and "\0" not in tls[k] and Path(tls[k]).is_absolute()
+                        and ".." not in Path(tls[k]).parts for k in tls.keys() & ({"caFile"} | client)),
+                "INVALID_READINESS_TLS")
     migration = p["migration"]
     if "candidate" in p:
         candidate = p["candidate"]
@@ -129,6 +144,12 @@ def validate(p):
     require(("command" in migration) == (migration["mode"] == "dedicated")
             and ("command" not in migration or argv(migration["command"])), "INVALID_MIGRATION_COMMAND")
     ci = p["ci"]
+    if p["module"] == "vertical-mock":
+        validate_vertical_mock_ci(ci)
+        require(isinstance(p.get("persistentPathEnv"), list) and "OUF_MOCK_DATA_DIR" in p["persistentPathEnv"],
+                "PERSISTENT_PATH_PROFILE_REQUIRED")
+        require(migration["mode"] == "none" and set(migration) == {"mode", "rollbackCompatible"},
+                "VERTICAL_MOCK_MIGRATION_PROFILE")
     validate_ci(ci)
     if "flyway" in migration or p["module"] in ("udp", "ingestion"):
         db = migration.get("flyway", {})
@@ -166,6 +187,26 @@ def validate(p):
                 for i, item in enumerate(items, db["version"] + 1)), "INVALID_MIGRATION_LIST")
         require(migration["mode"] == ("dedicated" if items else "none")
                 and (not items or matches(SHA, migration.get("targetSchemaSha256"))), "MIGRATION_MODE_MISMATCH")
+        if p["module"] == "mcp" and db["version"] + len(items) >= MCP_RETENTION_SCHEMA_VERSION:
+            require("retentionAdmin032" in migration, "RETENTION_PROFILE_REQUIRED")
+    if "retentionAdmin032" in migration:
+        spec = migration["retentionAdmin032"]
+        require(p["module"] == "mcp" and ci.get("publisherFormat") == "acquisition-mcp"
+                and db["version"] + len(items) >= MCP_RETENTION_SCHEMA_VERSION
+                and isinstance(spec, dict) and spec.keys() - {"adminUrlEnv", "maintenanceUrlEnv"} == {
+                    "functionName", "functionSha256", "sqlSha256", "ownerAclSha256",
+                    "adminRole", "maintenanceRole", "maintenanceLogin", "adminPassfile", "maintenancePassfile"}
+                and all(matches(SHA, spec[k]) for k in ("sqlSha256", "ownerAclSha256", "functionSha256"))
+                and spec["functionName"] == "purge_analysis_run_history"
+                and all(matches(r"[a-z_][a-z0-9_]{0,62}", spec[k])
+                        for k in ("functionName", "adminRole", "maintenanceRole", "maintenanceLogin"))
+                and spec["maintenanceLogin"] not in (spec["adminRole"], "ouf_mcp_retention_owner")
+                and all(matches(r"[A-Z_][A-Z_0-9]*", spec[key]) and spec[key] != "PGPASSFILE"
+                        for key in ("adminUrlEnv", "maintenanceUrlEnv") if key in spec)
+                and len({spec["adminRole"], spec["maintenanceRole"], "ouf_mcp_retention_owner"}) == 3
+                and all(Path(spec[k]).is_absolute() and ".." not in Path(spec[k]).parts
+                        for k in ("adminPassfile", "maintenancePassfile"))
+                and spec["adminPassfile"] != spec["maintenancePassfile"], "INVALID_RETENTION_PROFILE")
 
 
 def jar_name(command):
@@ -175,11 +216,25 @@ def jar_name(command):
     return tail[0].split("/")[-1]
 
 
+def valid_repository(value):
+    return matches(NAME + "/" + NAME, value) and ".." not in value
+
+
 def validate_ci(ci):
-    require(matches(NAME + "/" + NAME, ci["repository"]) and matches(NAME, ci["imageName"])
+    require(valid_repository(ci.get("repository")) and matches(NAME, ci["imageName"])
             and matches(r"[0-9a-f]{40}", ci["sourceCommit"]) and matches(r"[0-9a-f]{40}", ci["sourceTree"])
             and all(type(ci[k]) is int and ci[k] > 0 for k in ("runId", "runAttempt", "artifactId"))
             and matches(SHA, ci["zipSha256"]) and matches(IMAGE, ci["imageId"]), "CI_PINS_REQUIRED")
+
+
+def validate_vertical_mock_ci(ci):
+    require(isinstance(ci, dict) and set(CI_COORDINATES).issubset(ci)
+            and valid_repository(ci["repository"])
+            and ci["workflow"] == "module-ci.yml"
+            and ci.get("artifactPrefix") == "vertical-mock-governed-image"
+            and ci["manifestSchema"] == VERTICAL_MOCK_SCHEMA and ci["imageName"] == "ouf-vertical-mock"
+            and type(ci["pullRequest"]) is int and ci["pullRequest"] > 0 and "publisherFormat" not in ci,
+            "VERTICAL_MOCK_PUBLISHER_PINS_REQUIRED")
 
 
 def image_metadata(archive, verify_blobs):
@@ -257,6 +312,31 @@ def verify_labels(labels, repository, tested, *, optional):
             "IMAGE_LABELS_CHANGED")
 
 
+def vertical_mock_manifest(raw):
+    # The v1 manifest is a flat object. Preserve key multiplicity when decoding.
+    def unique_fields(pairs):
+        fields = dict(pairs)
+        require(len(fields) == len(pairs), "VERTICAL_MOCK_MANIFEST_FIELDS")
+        return fields
+
+    try:
+        manifest = json.loads(raw, object_pairs_hook=unique_fields)
+    except (UnicodeError, ValueError):
+        raise Held("VERTICAL_MOCK_MANIFEST_FIELDS") from None
+    flags = {"targetApplyAuthorized", "humanBudgetGranted", "releaseAcceptance"}
+    fields = {"schema", "repository", "reviewedSourceCommit", "testedCommit", "testedTree",
+              "workflowRunId", "workflowRunAttempt", "imageTag", "imageRevisionLabel", "imageId",
+              "archiveName", "archiveSha256", "archiveBytes", "qualifiedInCiOnly", "contract", "journalFormat"}
+    require(isinstance(manifest, dict) and set(manifest) == fields | flags, "VERTICAL_MOCK_MANIFEST_FIELDS")
+    require(manifest["schema"] == VERTICAL_MOCK_SCHEMA and manifest["contract"] == "ouf.vertical-mock.v1"
+            and manifest["journalFormat"] == "ouf.vertical-mock-journal.v1"
+            and manifest["qualifiedInCiOnly"] is True and all(manifest[k] is False for k in flags),
+            "VERTICAL_MOCK_MANIFEST_CONTRACT")
+    require(matches(r"[0-9a-f]{40}", manifest["testedCommit"]) and type(manifest["archiveBytes"]) is int,
+            "CI_PROVENANCE_CHANGED")
+    return manifest
+
+
 def package(p, target=None, *, transport=False, migrations_field=None, image_defaults=None):
     """Hash the exact open ZIP and inner payload. Only copy verified bytes to private custody."""
     ci = p["ci"]
@@ -269,13 +349,15 @@ def package(p, target=None, *, transport=False, migrations_field=None, image_def
         with zipfile.ZipFile(stream) as z:
             if ci.get("publisherFormat") == "acquisition-mcp":
                 from .mcp_artifact import verify
-                receipt = verify(z, ci, target, transport)
+                receipt = verify(z, ci, target, transport, image_defaults=image_defaults)
                 require(os.fstat(stream.fileno()).st_ctime_ns == info.st_ctime_ns, "ARTIFACT_CHANGED_DURING_READ")
                 return receipt
             require(sorted(z.namelist()) == ["SHA256SUMS", "image.tar.gz", "manifest.json"]
                     and z.getinfo("manifest.json").file_size <= 65536
                     and z.getinfo("SHA256SUMS").file_size <= 256, "ARTIFACT_LAYOUT")
-            manifest = json.loads(z.read("manifest.json"))
+            raw_manifest = z.read("manifest.json")
+            manifest = (vertical_mock_manifest(raw_manifest) if ci["manifestSchema"] == VERTICAL_MOCK_SCHEMA
+                        else json.loads(raw_manifest))
             tested = manifest["testedCommit"]
             tag = ci["imageName"] + ":" + tested
             expected = {
@@ -309,3 +391,221 @@ def package(p, target=None, *, transport=False, migrations_field=None, image_def
                 require(isinstance(manifest.get(migrations_field), list), "MIGRATION_INVENTORY_REQUIRED")
                 facts["migrations"] = manifest[migrations_field]
             return facts
+
+
+_validate = validate
+_package = package
+
+
+# Credential-bearing productions accepted by the supported clients. Keep this
+# in the standalone contract: the installer loads this exact Git blob.
+from urllib.parse import unquote
+
+
+_delta_literal = re.compile(
+    r"://[^/?#@\s]*:[^/?#@\s]+@|(?i:oracle:thin:)[^/@\s]+/[^@\s]+@"
+    r"|(?:^|[=\s?&;'\"])(?i:password|sslpassword|PGPASSWORD|FLYWAY_PASSWORD|(?:-D)?flyway\.password)\s*=\s*[^\s&;]+"
+    r"|(?:^|[\s'\"])-{1,2}(?:password|secret|token)=[^\s]+"
+    r"|(?:^|[\s'\"])-p[^\s=]+")
+_value_flags = {"--password", "--secret", "--token"}
+
+
+def delta_literal(text):
+    return bool(_delta_literal.search(text))
+
+
+def credential_words(words):
+    for i, word in enumerate(words):
+        if not isinstance(word, str):
+            continue
+        if delta_literal(word):
+            return True
+        if word in _value_flags and i + 1 < len(words):
+            value = words[i + 1]
+            if isinstance(value, str) and value and not value.startswith("-"):
+                if not (word == "--password" and isinstance(words[0], str) and words[0].rsplit("/", 1)[-1] == "psql"):
+                    return True
+    return False
+
+
+_credential_parts = frozenset("PASSWORD PASSWD PWD SECRET TOKEN APIKEY ACCOUNTKEY PRIVATEKEY "
+                              "CREDENTIAL CREDENTIALS SAS SIGNATURE CONNECTIONSTRING DSN".split())
+_credential_pairs = {("API", "KEY"), ("ACCOUNT", "KEY"), ("PRIVATE", "KEY"), ("CONNECTION", "STRING")}
+# These clients have established names which do not follow the component convention.
+_client_credentials = {"PGPASSWORD", "SSLPASSWORD", "SNMP_COMMUNITY", "REDISCLI_AUTH", "DOCKER_AUTH_CONFIG"}
+_literal = re.compile(r"://[^/\s?#]*:[^/\s?#]*@|\b(?:basic|bearer)\s+\S+|-----BEGIN [^\n]*PRIVATE KEY|"
+                      r"\boracle:thin:[^@\s]+/[^@\s]+@", re.I)
+_assignment = re.compile(r"(?<![\w.-])(--?)?([\w.][\w.-]*)\s*=")
+_long_option = re.compile(r"""(?:^|[\s'"])--([a-zA-Z][\w.-]*)(?=$|[\s='"])""")
+
+
+def credential_name(name):
+    if not isinstance(name, str):
+        return False
+    words = re.sub(r"([A-Z])([A-Z][a-z])", r"\1_\2", name)
+    words = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", words)
+    parts = re.split(r"[_.-]+", words.upper())
+    return parts[-1] != "FILE" and (name.upper() in _client_credentials or parts[-1] == "KEY"
+            or bool(_credential_parts.intersection(parts))
+            or any(pair in _credential_pairs for pair in zip(parts, parts[1:])))
+
+
+def json_properties(pairs):
+    # Keep duplicate keys so a later property cannot hide an earlier credential.
+    return [{key: value} for key, value in pairs]
+
+
+def env_reference(key, value):
+    return (isinstance(key, str) and key.endswith("Env") and isinstance(value, str)
+            and re.fullmatch(r"[A-Z_][A-Z0-9_]*", value) is not None)
+
+
+def inline_secret(value):
+    """Recognize credential-bearing fields, argv and nested JSON in release inputs."""
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if env_reference(key, item):
+                continue
+            if credential_name(key) or inline_secret(key) or inline_secret(item):
+                return True
+        return False
+    if isinstance(value, list):
+        for flag, operand in zip(value, value[1:]):
+            if (isinstance(flag, str) and flag.startswith("--") and flag != "--password"
+                    and credential_name(flag[2:])
+                    and isinstance(operand, str) and operand and not operand.startswith("-")):
+                return True
+        return credential_words(value) or any(inline_secret(item) for item in value)
+    if not isinstance(value, str):
+        return False
+    raw = value.strip()
+    decoded = unquote(raw)
+    if _literal.search(decoded) or delta_literal(decoded):
+        return True
+    if any(credential_name(m[1]) and raw[m.end():].strip().lstrip("= ")
+           and not (m[1] == "password" and raw[m.end():].startswith(" ")
+                    and re.match(r"^(?:[^\s]*/)?psql(?:\s|$)", raw))
+           for m in _long_option.finditer(raw)):
+        return True
+    if raw.startswith("--"):
+        _, equals, argument = raw.partition("=")
+        if equals and inline_secret(argument):
+            return True
+    for field in _assignment.finditer(decoded):
+        if credential_name(field[2]) or field[2].lower() == "sig":
+            return True
+    for representation in dict.fromkeys((raw, decoded)):
+        if representation.startswith(("{", "[", '"')):
+            try:
+                parsed = json.loads(representation, object_pairs_hook=json_properties)
+            except ValueError:
+                continue  # Non-JSON inputs, including IPv6 addresses, follow the usual field validation.
+            if inline_secret(parsed):
+                return True
+    return False
+
+
+DEDICATED_MIGRATION_COMMANDS = {"mcp": (["/usr/local/bin/ouf-mcp", "migrate"],)}
+
+
+def validate_migration_command(profile, *, check=require):
+    migration = profile.get("migration")
+    if isinstance(migration, dict) and migration.get("mode") == "dedicated":
+        module = profile.get("module")
+        check(isinstance(module, str) and migration.get("command") in DEDICATED_MIGRATION_COMMANDS.get(module, ()),
+              "MIGRATION_COMMAND_NOT_ALLOWED")
+
+
+def validate_profile_options(profile, *, check=require):
+    if __package__:
+        try:
+            from .profile_options import validate_profile_options as admit
+        except ImportError:
+            pass
+        else:
+            return admit(profile, check=check)
+    # The installer also executes this module directly from its verified Git blob.
+    if isinstance(profile, dict):
+        check("configDelta" not in profile or isinstance(profile["configDelta"], dict) and profile["configDelta"], "INVALID_DELTA")
+        validate_migration_command(profile, check=check)
+
+
+def validate(p):
+    validate_profile_options(p)
+    return _validate(p)
+
+
+def package(p, target=None, *, transport=False, migrations_field=None, image_defaults=None):
+    validate_profile_options(p)
+    return _package(p, target, transport=transport, migrations_field=migrations_field, image_defaults=image_defaults)
+
+
+def structured_secret(value):
+    """Recognise declared credential fields and client argument/assignment grammars."""
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if private_field(key) or structured_secret(item):
+                return True
+        return False
+    if isinstance(value, list):
+        if value and isinstance(value[0], str) and value[0].rsplit("/", 1)[-1] == "psql":
+            # -p is the PostgreSQL port and --password requests a prompt.
+            return any(structured_secret(arg) for arg in value[1:]
+                       if isinstance(arg, str) and not re.fullmatch(r"-p[0-9]+|--password", arg))
+        return any(isinstance(arg, str) and arg.startswith("--") and private_field(arg[2:])
+                   and isinstance(operand, str) and operand
+                   for arg, operand in zip(value, value[1:])) or any(structured_secret(arg) for arg in value)
+    if not isinstance(value, str):
+        return False
+    raw = unquote(value.strip())
+    if raw.startswith(("{", "[", '"')):
+        try:
+            return structured_secret(json.loads(raw, object_pairs_hook=json_properties))
+        except ValueError:
+            # A bracketed IPv6 endpoint is a separate, public input grammar.
+            endpoint = re.fullmatch(r"\[([^\]]+)\](?::[0-9]+)?", raw)
+            try:
+                return endpoint is None or not isinstance(ipaddress.ip_address(endpoint[1]), ipaddress.IPv6Address)
+            except ValueError:
+                return True
+    if re.match(r"^(?:[^ ]*/)?psql\s", raw):
+        import shlex
+        try:
+            return structured_secret(shlex.split(raw))
+        except ValueError:
+            return True
+    # These productions have named credential slots, regardless of their values.
+    for match in _assignment.finditer(raw):
+        argument = raw[match.end():].lstrip()
+        if private_field(match[2]) or match[2].lower() == "sig":
+            return True
+        if argument.startswith(("{", "[", '"')) and structured_secret(argument):
+            return True
+    for option in _long_option.finditer(raw):
+        if private_field(option[1]):
+            operand = re.match(r"""['"]?\s+(\S+)""", raw[option.end():])
+            if operand and operand[1] not in ("''", '""'):
+                return True
+    return (bool(re.search(r"://[^/\s?#]*:[^/\s?#]*@|\boracle:thin:[^/@\s]+/[^@\s]+@", raw, re.I))
+            or bool(re.fullmatch(r"-p[^\s=]+", raw)))
+
+
+def private_field(name):
+    return (credential_name(name) or name.upper().endswith("_FILE")
+            or name.lower() in ("authorization", "proxy-authorization"))
+
+
+def private_profile(profile):
+    # A reference to a key file or to an ENV name does not contain its bytes.
+    inputs = {k: v for k, v in profile.items() if k not in
+              ("receiptSigning", "fingerprintKeyFile", "install", "configDelta")}
+    install = profile.get("install", {})
+    delta = profile.get("configDelta", {})
+    if not isinstance(delta, dict) or not isinstance(install, dict):
+        return True
+    # A pin in an operator-supplied mount has no CI provenance.
+    return (structured_secret(inputs) or structured_secret(install) or structured_secret(delta)
+            or bool(delta.get("binds"))
+            or any(private_field(row["name"]) for row in delta.get("env", []))
+            or any("sha256" in row for row in install.get("binds", []))
+            or any(private_field(row["name"]) for row in install.get("env", [])))

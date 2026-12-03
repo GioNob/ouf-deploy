@@ -9,11 +9,11 @@ import subprocess
 
 if __package__ == "platform_restart":  # Installed archive or staged operator entry point.
     from module_release.contract import Held as ReleaseHeld
-    from module_release.frame import (OpenHistory, provenance_labels, release_reviews, request, snapshot,
+    from module_release.frame import (REVIEWED_PLAN_LABEL, OpenHistory, provenance_labels, release_reviews, request, snapshot,
                                       terminal_baseline, terminal_history, terminal_kind)
 else:
     from ..module_release.contract import Held as ReleaseHeld
-    from ..module_release.frame import (OpenHistory, provenance_labels, release_reviews, request, snapshot,
+    from ..module_release.frame import (REVIEWED_PLAN_LABEL, OpenHistory, provenance_labels, release_reviews, request, snapshot,
                                        terminal_baseline, terminal_history, terminal_kind)
 from .profile import Held, canonical, custody, require, sha, unique, validate_command
 
@@ -65,13 +65,13 @@ def read_head(path):
     return head
 
 
-def verify_signature(binding, receipt, kind, context):
+def verify_signature(binding, receipt, kind, context, *, required=True):
     signature = receipt.with_suffix(".ed25519")
     present = os.path.lexists(signature)
     field = kind + "Signature"
     context[field] = "unverified" if present else "absent"
     if not present:
-        require(not binding, "MODULE_RECEIPT_SIGNATURE_REQUIRED")
+        require(not binding or not required, "MODULE_RECEIPT_SIGNATURE_REQUIRED")
         return
     require(binding, "MODULE_RECEIPT_SIGNER_REQUIRED")
     public, openssl = (Path(binding[key]["path"]) for key in ("publicKey", "openssl"))
@@ -131,7 +131,9 @@ def module_gate(identity, state, profile, transaction, name, live, docker, conte
     binding = identity.get("receiptSigning")
     require((binding or {}).get("publicKey") == profile.get("receiptSigning", {}).get("publicKey"),
             "SIGNATURE_BINDING_CHANGED")
-    verify_signature(binding, path, kind, context)
+    # T2's reviewed path publishes a signed READY and can produce an unsigned return.
+    reviewed_return = kind == "return" and plan.get("createPlanLabel") == REVIEWED_PLAN_LABEL
+    verify_signature(binding, path, kind, context, required=not reviewed_return)
     baseline = read(path.parent / "baseline.private.json")
     require(baseline["Name"] == "/" + name, "MODULE_BASELINE_DRIFT")
     if returning:
