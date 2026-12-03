@@ -214,17 +214,33 @@ def terminal_records(active):
         put(slot / 'current', {'epoch': 1, 'journalSha256': raw['sha256']})
 
 
+def plan_with_pinned_nft(path, digest):
+    # Reconciliation also uses the legacy stdout spool for its three nft reads.
+    # Retain boot.command and both of its executable checks around every read.
+    with verified_executable({'path': path, 'sha256': digest}, snapshot=False) as (binary, _):
+        original = api.executable
+        procfd = f'/proc/{os.getpid()}/fd/{binary.fileno()}'
+
+        def executable(candidate, expected):
+            checked = original(candidate, expected)
+            return procfd if (checked, expected) == (path, digest) else checked
+
+        with patch.object(api, 'executable', executable):
+            return g3_reconcile.main()
+
+
 def traced_plan(owner, pointer, guard, cids):
     config = load(CONFIG)
     readers = {config[k]['path'] for k in ('opensslBinding', 'docker', 'systemctl')} | {owner['nftPath']}
-    cli = ('import sys; sys.path.insert(0, sys.argv.pop(1)); '
-           'from tools.semantic_lease_kernel_migration.g3_reconcile import main; raise SystemExit(main())')
+    cli = ('import sys; sys.path[:0] = sys.argv[1:3]; nft = sys.argv[3:5]; del sys.argv[1:5]; '
+           'from live_observer import plan_with_pinned_nft; raise SystemExit(plan_with_pinned_nft(*nft))')
     with TemporaryDirectory(dir=ROOT) as temp, plan_trace.pinned_reader_identities(readers) as approved:
         trace = Path(temp) / 'plan.trace'
         raw = subprocess.check_output(['strace', '-f', '-qq', '-yy', '-s', '256', '-o', str(trace),
                                        '-e', f'trace={plan_trace.TRACE}', '-e', 'abbrev=!fstat,newfstatat',
                                        '--', sys.executable, '-I', '-B',
-                                       '-c', cli, str(SOURCE), '--pointer', str(pointer), '--guard-lock',
+                                       '-c', cli, str(ROOT), str(SOURCE), owner['nftPath'], owner['nftSha256'],
+                                       '--pointer', str(pointer), '--guard-lock',
                                        str(guard), 'plan'], timeout=120)
         with trace.open(encoding='ascii') as lines:
             effects = plan_trace.effects(lines, config['dockerSocket'].removeprefix('unix://'), cids, approved)

@@ -98,6 +98,8 @@ class PlanTraceTests(unittest.TestCase):
             (100, '/proc/100/fd/8', self.openssl, 8, 21, [], False),
             (100, '/proc/100/fd/8', self.openssl, 7, 21, ['100 close(8</actual>) = 0'], False),
             (100, '/proc/100/fd/8', self.openssl, 7, 21, ['100 dup2(3</other>, 8</actual>) = 8</other>'], False),
+            (100, '/proc/100/fd/8', self.openssl, 7, 21,
+             ['100 dup2(3</other<nested>>, 8</actual>) = 8</other<nested>>'], False),
             (100, '/proc/100/fd/9', self.openssl, 7, 21, [], False),
         ):
             with self.subTest(target=target, argv_zero=argv_zero, dev=dev, ino=ino, intervening=intervening):
@@ -166,6 +168,40 @@ class PlanTraceTests(unittest.TestCase):
         )
         self.assertTrue(self.trace.read_only(True, result))
 
+    def test_child_replaces_shared_descriptor_before_clone_returns(self):
+        for inode, replacement, accepted in (
+            (21, '111 dup2(3</other>, 8</approved>) = 8</other>', False),
+            (22, '111 fstat(8</approved>, {st_dev=makedev(0, 7), st_ino=21, st_mode=S_IFREG|0755}) = 0', True),
+        ):
+            with self.subTest(replacement=replacement):
+                result = self.summarize(
+                    '100 openat(AT_FDCWD, "/tmp", O_RDWR|O_TMPFILE, 0600) = 3</tmp/#2>(deleted)',
+                    f'110 fstat(8</original>, {{st_dev=makedev(0, 7), st_ino={inode}, st_mode=S_IFREG|0755}}) = 0',
+                    '110 clone(child_stack=NULL, flags=CLONE_FILES|SIGCHLD <unfinished ...>',
+                    replacement,
+                    '110 <... clone resumed>) = 111',
+                    '110 execve("/proc/self/fd/8", ["reader"], []) = 0',
+                    '110 write(1</tmp/#2>(deleted), "extra", 5) = 5',
+                )
+                self.assertEqual(self.trace.read_only(True, result), accepted)
+
+    def test_nft_stdout_spools_require_the_pinned_executable(self):
+        readers = self.readers | {(7, 42)}
+        for target, unexpected in (('/usr/sbin/nft', 9), ('/proc/100/fd/10', 0)):
+            with self.subTest(target=target):
+                lines = [*self.allowed,
+                         '100 newfstatat(10</usr/sbin/nft>, "", {st_dev=makedev(0, 0x7), st_ino=42, '
+                         'st_mode=S_IFREG|0755, st_nlink=1}, AT_EMPTY_PATH) = 0']
+                for pid, argv, chunks in ((201, '"tables"', 1), (202, '"table", "inet", "g3"', 2),
+                                          (203, '"table", "bridge", "g3"', 3)):
+                    spool = f'/tmp/#{pid}'
+                    lines.extend((f'100 openat(AT_FDCWD, "/tmp", O_RDWR|O_TMPFILE, 0600) = 3<{spool}>(deleted)',
+                                  f'{pid} execve("{target}", ["nft", "-j", "list", {argv}], []) = 0'))
+                    lines.extend([f'{pid} write(1<{spool}>(deleted), "json", 4) = 4'] * chunks)
+                result = self.trace.effects(lines, self.socket, self.cids, readers)
+                self.assertEqual(result['unexpectedFileEffects'], unexpected)
+                self.assertEqual(self.trace.read_only(True, result), unexpected == 0)
+
     def test_path_exec_cannot_borrow_identity_from_post_trace_stat(self):
         # The approved inode can be back at this pathname after a different
         # executable has used it. The trace has no identity for that exec.
@@ -222,25 +258,55 @@ class ComposeTraceTests(unittest.TestCase):
         trace = root / 'compose.trace'
         launcher = '/memfd:ouf-g3-observer'
         executable = '/memfd:ouf-g3-executable'
-        trace.with_suffix('.trace.100').write_text(
-            f'memfd_create("ouf-g3-observer", MFD_CLOEXEC|MFD_ALLOW_SEALING) = 4<{launcher}>(deleted)\n'
-            f'write(4<{launcher}>(deleted), "bytes", 5) = 5\n'
-            f'fchmod(4<{launcher}>(deleted), 0500) = 0\n'
-            f'memfd_create("ouf-g3-executable", MFD_CLOEXEC|MFD_ALLOW_SEALING) = 6<{executable}>(deleted)\n'
-            f'write(6<{executable}>(deleted), "bytes", 5) = 5\n'
-            f'fchmod(6<{executable}>(deleted), 0500) = 0\n'
-            'openat(AT_FDCWD, "/scratch", O_RDWR|O_TMPFILE, 0600) = 8</scratch/#123>(deleted)\n'
-            'write(8</scratch/#123>(deleted), "OpenSSL version", 15) = 15\n'
-            'write(1</outside/unexpected>, "bytes", 5) = 5\n', encoding='ascii')
+        trace.write_text(
+            f'100 memfd_create("ouf-g3-observer", MFD_CLOEXEC|MFD_ALLOW_SEALING) = 4<{launcher}>(deleted)\n'
+            f'100 write(4<{launcher}>(deleted), "bytes", 5) = 5\n'
+            f'100 fchmod(4<{launcher}>(deleted), 0500) = 0\n'
+            f'100 memfd_create("ouf-g3-executable", MFD_CLOEXEC|MFD_ALLOW_SEALING) = 6<{executable}>(deleted)\n'
+            f'100 write(6<{executable}>(deleted), "bytes", 5) = 5\n'
+            f'100 fchmod(6<{executable}>(deleted), 0500) = 0\n'
+            '100 openat(AT_FDCWD, "/scratch", O_RDWR|O_TMPFILE, 0600) = 8</scratch/#123>(deleted)\n'
+            '100 write(8</scratch/#123>(deleted), "OpenSSL version", 15) = 15\n'
+            '100 write(1</outside/unexpected>, "bytes", 5) = 5\n', encoding='ascii')
         self.assertCountEqual(trace_writes(trace), map(PurePosixPath, ('/scratch', '/scratch/#123', '/outside/unexpected')))
 
-        trace.with_suffix('.trace.101').write_text(
-            f'write(6<{executable}>(deleted), "bytes", 5) = 5\n'
-            f'memfd_create("ouf-g3-observer", MFD_ALLOW_SEALING) = 4<{launcher}>(deleted)\n'
-            f'close(4<{launcher}>(deleted)) = 0\n'
-            f'write(4<{launcher}>(deleted), "bytes", 5) = 5\n', encoding='ascii')
+        with trace.open('a', encoding='ascii') as stream:
+            stream.write(f'101 write(6<{executable}>(deleted), "bytes", 5) = 5\n'
+                         f'101 memfd_create("ouf-g3-observer", MFD_ALLOW_SEALING) = 4<{launcher}>(deleted)\n'
+                         f'101 close(4<{launcher}>(deleted)) = 0\n'
+                         f'101 write(4<{launcher}>(deleted), "bytes", 5) = 5\n')
         self.assertCountEqual(trace_writes(trace), map(PurePosixPath, (
             '/scratch', '/scratch/#123', '/outside/unexpected', executable, launcher)))
+
+    def test_shared_memfd_exemption_is_invalidated_by_another_task(self):
+        self.enterContext(patch.object(sys, 'path', [str(VM / 'g3'), str(VM.parents[1]), *sys.path]))
+        import compose_site
+
+        self.enterContext(patch.object(compose_site, 'Path', PurePosixPath))
+        trace = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'compose.trace'
+        executable = '/memfd:ouf-g3-executable'
+        for split, replaced, expected in (
+            ('', f'101 write(6<{executable}>(deleted), "setup", 5) = 5\n', []),
+            ('', f'101 dup3(8, 6<{executable}>(deleted), O_CLOEXEC) = 6<{executable}>(deleted)\n', [executable]),
+            ('', f'101 close(6<{executable}>(deleted)) = 0\n', [executable]),
+            ('', '101 memfd_create("other", MFD_ALLOW_SEALING) = 6</memfd:other>(deleted)\n', [executable]),
+            ('', f'101 fcntl(8, F_DUPFD_CLOEXEC, 6) = 6<{executable}>(deleted)\n', [executable]),
+            ('', f'101 openat(AT_FDCWD, "/proc/self/fd/8", O_RDONLY) = 6<{executable}>(deleted)\n', [executable]),
+            ('', '101 close_range(6, ~0U, 0) = 0\n', [executable]),
+            ('', '101 close_range(6, ~0U, CLOSE_RANGE_CLOEXEC) = 0\n', []),
+            ('', '101 dup3(8, 6, O_CLOEXEC) = -1 EBADF (Bad file descriptor)\n', []),
+            ('101 unshare(CLONE_FILES) = 0\n', f'101 close(6<{executable}>(deleted)) = 0\n', []),
+            ('101 close_range(7, ~0U, CLOSE_RANGE_UNSHARE) = 0\n',
+             f'101 close(6<{executable}>(deleted)) = 0\n', []),
+        ):
+            with self.subTest(split=split, replaced=replaced):
+                trace.write_text(
+                    f'100 memfd_create("ouf-g3-executable", MFD_ALLOW_SEALING) = 6<{executable}>(deleted)\n'
+                    '100 clone(child_stack=NULL, flags=CLONE_FILES|SIGCHLD <unfinished ...>\n'
+                    f'{split}{replaced}'
+                    '100 <... clone resumed>) = 101\n'
+                    f'100 write(6<{executable}>(deleted), "later", 5) = 5\n', encoding='ascii')
+                self.assertEqual(list(compose_site.trace_writes(trace)), list(map(PurePosixPath, expected)))
 
 
 class NativeLaunchTests(unittest.TestCase):
@@ -326,6 +392,39 @@ class NativeLaunchTests(unittest.TestCase):
         custody.assert_called_once_with(config['path'], config['sha256'])
         verified.assert_called_once_with(openssl, limit=64_000_000, snapshot=False)
         legacy.assert_called_once_with()
+
+    def test_traced_reconcile_pins_legacy_nft_without_changing_the_reader_checks(self):
+        import live_observer
+
+        path, digest = '/usr/sbin/nft', 'a' * 64
+        binary = Mock(**{'fileno.return_value': 12})
+        legacy = live_observer.api
+        listing = legacy.canonical({'nftables': [{'table': {'family': f, 'name': 'g3'}} for f in ('inet', 'bridge')]})
+
+        def run(argv, *, stdout, **kwargs):
+            self.assertEqual(argv[:3], ['/proc/100/fd/12', '-j', 'list'])
+            self.assertEqual(kwargs['timeout'], 30)
+            self.assertEqual(kwargs['stdin'], subprocess.DEVNULL)
+            stdout.write(listing)
+            return SimpleNamespace(returncode=0)
+
+        def reconcile():
+            self.assertEqual(set(legacy.tables({'path': path, 'sha256': digest}, 'g3')), {'inet', 'bridge'})
+            self.assertEqual(legacy.executable('/usr/bin/other', digest), '/usr/bin/other')
+            return 0
+
+        with (patch.object(legacy, 'executable', side_effect=lambda path, _: path) as check,
+              patch.object(legacy.subprocess, 'run', side_effect=run) as executed,
+              patch.object(live_observer.os, 'getpid', return_value=100),
+              patch.object(live_observer, 'verified_executable', return_value=nullcontext((binary, digest))) as verified,
+              patch.object(live_observer.g3_reconcile, 'main', side_effect=reconcile)):
+            self.assertEqual(live_observer.plan_with_pinned_nft(path, digest), 0)
+            self.assertIs(legacy.executable, check)
+        verified.assert_called_once_with({'path': path, 'sha256': digest}, snapshot=False)
+        self.assertEqual(check.call_args_list, [unittest.mock.call(path, digest)] * 6
+                         + [unittest.mock.call('/usr/bin/other', digest)])
+        self.assertEqual([call.args[0][3:] for call in executed.call_args_list],
+                         [['tables'], ['table', 'inet', 'g3'], ['table', 'bridge', 'g3']])
 
 
 class ReceiptTests(unittest.TestCase):

@@ -13,13 +13,18 @@ FILE_CHANGES = {'creat', 'mkdir', 'mkdirat', 'rmdir', 'unlink', 'unlinkat', 'ren
                 'renameat2', 'link', 'linkat', 'symlink', 'symlinkat', 'chmod', 'fchmodat', 'fchmodat2',
                 'chown', 'lchown', 'fchownat', 'truncate', 'mknod', 'mknodat', 'utime', 'utimes',
                 'futimesat', 'utimensat', 'setxattr', 'lsetxattr', 'removexattr', 'lremovexattr'}
-FD_CHANGES = {'close', 'close_range', 'dup2', 'dup3'}
-TRACE = ','.join(('%file', 'fstat', 'memfd_create', 'connect', 'clone', 'clone3', 'fork', 'vfork',
-                  'unshare', 'exit', 'exit_group',
+FORKS = {'clone', 'clone3', 'fork', 'vfork'}
+PROCESS_CHANGES = FORKS | {'unshare', 'exit', 'exit_group'}
+FD_INSTALLS = OPEN | {'creat', 'dup', 'dup2', 'dup3', 'memfd_create'}
+FD_CHANGES = FD_INSTALLS | {'close', 'close_range', 'fcntl'}
+TRACE = ','.join(('%file', 'fstat', 'connect', *sorted(PROCESS_CHANGES),
                   *sorted(FD_CHANGES | WRITES)))
 QUOTED = re.compile(r'"([^"\\]*)"')
 DESCRIPTOR_EXEC = re.compile(r'/proc/(self|[1-9][0-9]*)/fd/([0-9]+)')
 FD_ARGUMENT = r'(\d+)(?:<.*>(?:\(deleted\))?)?'
+FD_RESULT = re.compile(r'\) = (\d+)(?:<(?:[^<>]|<[^<>]*>)*>(?:\(deleted\))?)?$')
+FD_DUP = re.compile(FD_ARGUMENT + r', F_DUPFD(?:_CLOEXEC)?,')
+CHILD_PID = re.compile(r' = ([1-9][0-9]*)$')
 EXEC_AT = re.compile(FD_ARGUMENT + r', "", .*\bAT_EMPTY_PATH\) = 0$')
 STAT_STRUCT = r'\{st_dev=makedev\((\w+), (\w+)\), st_ino=(\d+), st_mode=[^{}]+\}'
 FD_STAT = {
@@ -38,21 +43,35 @@ TEMP_PROBE = re.compile(r'/tmp/[a-z0-9_]{8}')
 
 def calls(lines):
     pending = {}
+    ordered = []
     for line in lines:
         match = re.fullmatch(r'(\d+)\s+(.*)', line.rstrip())
         if match is None:
             raise ValueError('VM_PLAN_TRACE_INCOMPLETE')
         pid, call = match.groups()
+        start = None
         if call.endswith(' <unfinished ...>'):
-            pending[pid] = call.removesuffix(' <unfinished ...>')
+            name = call.partition('(')[0]
+            if name in FORKS:
+                start = len(ordered)
+                ordered.append(None)
+            pending[pid] = call.removesuffix(' <unfinished ...>'), start
             continue
         if call.startswith('<... '):
-            call = pending.pop(pid) + call.split(' resumed>', 1)[1]
+            prefix, start = pending.pop(pid)
+            call = prefix + call.split(' resumed>', 1)[1]
         name, sep, args = call.partition('(')
         if sep:
-            yield pid, name, args
+            event = pid, name, args
+            if start is not None and 'CLONE_FILES' in args and CHILD_PID.search(args):
+                # The child can use the shared table while the clone is still
+                # unfinished in strace. Replay the link before either task's changes.
+                ordered[start] = event
+            else:
+                ordered.append(event)
     if pending:
         raise ValueError('VM_PLAN_TRACE_INCOMPLETE')
+    yield from (event for event in ordered if event is not None)
 
 
 def fd_path(text):
@@ -87,12 +106,11 @@ def pinned_reader_identities(paths):
 def executable_identity(pid, name, args, tables):
     if name == 'execveat':
         match = EXEC_AT.match(args)
-        return tables[pid].identities.get(int(match[1])) if match else None
+        return tables.identity(pid, int(match[1])) if match else None
     path = QUOTED.match(args)
     if path and (match := DESCRIPTOR_EXEC.fullmatch(path[1])):
         owner, fd = match.groups()
-        table = tables.get(pid if owner == 'self' else owner)
-        return table.identities.get(int(fd)) if table is not None else None
+        return tables.identity(pid if owner == 'self' else owner, int(fd))
     # A successful pathname exec in strace carries no device or inode.
     return None
 
@@ -115,23 +133,65 @@ class Descriptors:
                     del records[fd]
 
     def record_change(self, name, args):
-        if name == 'memfd_create':
-            label = QUOTED.match(args)
-            result = args.rsplit(' = ', 1)[-1]
-            if label and label[1] in ANONYMOUS_EXECUTABLES and fd_path(result) == '/memfd:' + label[1]:
-                self.snapshots[int(result.split('<', 1)[0])] = fd_path(result)
+        if name in FD_STAT:
+            if match := FD_STAT[name].fullmatch(args):
+                fd, major, minor, inode = match.groups()
+                self.identities[int(fd)] = (os.makedev(int(major, 0), int(minor, 0)), int(inode))
         elif name == 'close_range':
             if (match := FD_RANGE.fullmatch(args)) and 'CLOSE_RANGE_CLOEXEC' not in match[3].split('|'):
                 first, last, _ = match.groups()
                 self.discard(int(first), int(last) if last.isdigit() else float('inf'))
-        elif name in FD_CHANGES:
-            target = args if name == 'close' else args.rsplit(' = ', 1)[-1]
-            if match := re.match(r'\d+', target):
+        elif name == 'close':
+            if match := re.match(r'\d+', args):
                 fd = int(match[0])
                 self.discard(fd, fd)
+        elif name in FD_INSTALLS or (name == 'fcntl' and FD_DUP.match(args)):
+            if match := FD_RESULT.search(args):
+                fd = int(match[1])
+                self.discard(fd, fd)
+                if name == 'memfd_create' and (label := QUOTED.match(args)) and label[1] in ANONYMOUS_EXECUTABLES:
+                    path = fd_path(args[match.start(1):])
+                    if path == '/memfd:' + label[1]:
+                        self.snapshots[fd] = path
 
     def is_snapshot(self, args, path):
         return self.snapshots.get(int(args.split('<', 1)[0])) == path
+
+
+class DescriptorTables:
+    def __init__(self):
+        self.tables = {}
+
+    def for_pid(self, pid):
+        if pid not in self.tables:
+            self.tables[pid] = Descriptors()
+        return self.tables[pid]
+
+    def identity(self, pid, fd):
+        table = self.tables.get(pid)
+        return table.identities.get(fd) if table is not None else None
+
+    def record_change(self, pid, name, args):
+        table = self.for_pid(pid)
+        if name in FORKS:
+            if match := CHILD_PID.search(args):
+                child = match[1]
+                if 'CLONE_FILES' in args:
+                    self.tables[child] = table
+                elif child not in self.tables:
+                    self.tables[child] = table.copy()
+        elif name in {'execve', 'execveat'} and args.endswith(' = 0'):
+            # Exec detaches the table and can close descriptors marked CLOEXEC.
+            self.tables[pid] = Descriptors()
+        elif name in {'exit', 'exit_group'}:
+            self.tables.pop(pid)
+        else:
+            if (name == 'unshare' and args.endswith(') = 0')
+                    and 'CLONE_FILES' in args.removesuffix(') = 0').split('|')) or (
+                    name == 'close_range' and (match := FD_RANGE.fullmatch(args))
+                    and 'CLOSE_RANGE_UNSHARE' in match[3].split('|')):
+                table = self.tables[pid] = table.copy()
+            table.record_change(name, args)
 
 
 def effects(lines, socket_path, cids, approved_identities):
@@ -139,40 +199,17 @@ def effects(lines, socket_path, cids, approved_identities):
     if engine_identity is None:
         raise ValueError('VM_PLAN_DOCKER_SOCKET_UNPROVEN')
     engine_sockets = set()
-    programs, tables = {}, {}
+    programs, tables = {}, DescriptorTables()
     reader_spools, probes = set(), set()
     engine_writes, writable_opens, file_changes, file_writes = [], [], [], []
     for pid, name, args in calls(lines):
-        descriptors = tables.get(pid)
-        if descriptors is None:
-            descriptors = tables[pid] = Descriptors()
         if name in {'execve', 'execveat'} and args.endswith(' = 0'):
             programs[pid] = executable_identity(pid, name, args, tables)
-            # Exec detaches the table and can close descriptors marked CLOEXEC.
-            tables[pid] = Descriptors()
-        elif name in {'clone', 'clone3', 'fork', 'vfork'}:
-            if match := re.search(r' = ([1-9][0-9]*)$', args):
-                child = match[1]
-                # With vfork the child may already have executed before the parent resumes.
-                if child not in tables:
-                    tables[child] = descriptors if 'CLONE_FILES' in args else descriptors.copy()
-                    if 'CLONE_THREAD' in args:
-                        programs[child] = programs.get(pid)
-        elif name == 'unshare' and args.endswith(') = 0'):
-            if 'CLONE_FILES' in args.removesuffix(') = 0').split('|'):
-                tables[pid] = descriptors.copy()
+        elif name in FORKS and 'CLONE_THREAD' in args:
+            if match := CHILD_PID.search(args):
+                programs[match[1]] = programs.get(pid)
         elif name in {'exit', 'exit_group'}:
             programs.pop(pid, None)
-            tables.pop(pid, None)
-        elif name in FD_STAT:
-            if match := FD_STAT[name].fullmatch(args):
-                fd, major, minor, inode = match.groups()
-                descriptors.identities[int(fd)] = (os.makedev(int(major, 0), int(minor, 0)), int(inode))
-        elif name in FD_CHANGES or name == 'memfd_create':
-            if name == 'close_range' and (match := FD_RANGE.fullmatch(args)) \
-                    and 'CLOSE_RANGE_UNSHARE' in match[3].split('|'):
-                descriptors = tables[pid] = descriptors.copy()
-            descriptors.record_change(name, args)
         elif name == 'connect':
             path = UNIX_PATH.search(args)
             if path and socket_identity(path[1]) == engine_identity:
@@ -185,7 +222,7 @@ def effects(lines, socket_path, cids, approved_identities):
             if match := UNIX_FD.match(args):
                 engine_writes.append((match[1], name, args))
             elif path := fd_path(args):
-                if descriptors.is_snapshot(args, path):
+                if tables.for_pid(pid).is_snapshot(args, path):
                     continue
                 legacy_spool = False
                 if path.startswith('/tmp/#') and args.startswith('1<'):
@@ -199,6 +236,7 @@ def effects(lines, socket_path, cids, approved_identities):
             writable_opens.append((args, fd_path(args.rsplit(' = ', 1)[-1])))
         elif name in FILE_CHANGES:
             file_changes.append((name, args))
+        tables.record_change(pid, name, args)
 
     inspected = Counter()
     metadata = other_engine = 0
