@@ -5,7 +5,7 @@
 set -euo pipefail
 umask 077
 # Claude fills this pin after review and commit (D-001).
-C=0000000000000000000000000000000000000000
+C=f45eb19daed3bf2ca650e46c9f6c65b79bbbc960
 [[ "$C" =~ ^[0-9a-f]{40}$ && "$C" != 0000000000000000000000000000000000000000 ]] \
   || { echo 'runbook non ancora fissato a un commit' >&2; exit 2; }
 SOURCE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)
@@ -52,6 +52,7 @@ MANIFEST = {
     'scripts/upgrade-semantic-provider-r3.py': 'd36753cd23b2c993a43e2b6b04062304b575567a13267a1d3247602df5b11639',
     'tools/semantic_acceptance_v51/__init__.py': 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
     'tools/semantic_acceptance_v51/issuance.py': 'd019d4558c529add5fb3a7b052df3d8b92843167d6093f966b0b9b02265a3cd4',
+    'tools/semantic_authority_mandates/__init__.py': 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
     'tools/semantic_authority_mandates/mandates.py': '86e70b8cc043c6b5b44b186601d098e71c46130039fe9d35d3c1529adfc09a79',
     'tools/semantic_b1_acceptance/__init__.py': 'b1cddc8e0de31b27e96120f5a55079f238ac683eddd31eb602d23a80a8f6880d',
     'tools/semantic_b1_acceptance/acceptance.py': '5179cf466af5e823a75caf68d3e3f772c3e3cc44d5f57f875e848ba02cd25708',
@@ -83,9 +84,15 @@ MANIFEST = {
     'tools/semantic_lease_kernel_migration/__init__.py': 'f28e340dc4cbae36c07010190190d5a8479e5fef730965ba1c2b33dd36ad2496',
     'tools/semantic_lease_kernel_migration/boot_dispatcher.py': '6524076bbfeb54546df2ccb2e5b1d3ac051b919c8f75200b70dde1d958a9aa9b',
     'tools/semantic_lease_kernel_migration/boot_runner_v2.py': 'e6f968e939842fcf71c6b1632886eeb377df9b1ce57f390293b4bb34c1afe713',
+    'tools/semantic_lease_kernel_migration/boot_runner_v3.py': '5c85eccfcd5ab5a178c641dbdb8f04a563b22cf5b1c361fc79703fb5797f12c2',
     'tools/semantic_lease_kernel_migration/cli.py': 'a0a2c2c688d63a000a982998515c5c9f4d350917f5e6a92de9e36adff857c365',
+    'tools/semantic_lease_kernel_migration/g3_contract.py': 'b6ccd002b0b03802f5c878d29e0021da20dc4bd6bb9539c0a547e15e9e543790',
+    'tools/semantic_lease_kernel_migration/g3_install_profile.py': '690cd219beed3112f678e918e16a93241c91edf96b1427a57523b149cf10abb8',
+    'tools/semantic_lease_kernel_migration/g3_journal.py': '274288d23cdf7fc1030616bdc6263ce15919dfd1ead98fee18e8208b5355cd75',
     'tools/semantic_lease_kernel_migration/migration.py': 'd0f350d5fac17dfc06cf29b7b20f3ec33b2883c6a9bb1fae337bbc992f13552c',
     'tools/semantic_lease_kernel_migration/native.py': '51a1efa7c39582028199e5fa036c02d73c003617433fbe347cb4be768b0e3a10',
+    'tools/semantic_lease_kernel_migration/native_g3.py': '92fe5d352e98cdb63210a090b3586c4203f9d571ae6ba9871217642399cda97f',
+    'tools/semantic_lease_kernel_migration/transition_g3.py': '67bda04451563fe7153a5463967ae0800d118059786d17ad81a911e0eb30fece',
     'tools/semantic_lease_recovery/activation_core.py': '06d14a340db6d35a795115fd921f901e1cd0de74c06174562107270b08fc7c2a',
     'tools/semantic_lease_recovery/activation_core_v2.py': 'c8c7a6841b1427f677349a889e6cb4502ce5bb5a28f6a5b65d5e72fbc2ae1aeb',
     'tools/semantic_lease_recovery/adaptive_supervisor.py': '08a354cfbea6a31ed1ea21dd80ddab0d0f983e3a0143a6f656124cf843d5635c',
@@ -119,7 +126,9 @@ MANIFEST = {
     'tools/semantic_provider_operation/authorization.py': 'e3926ee8b67eff94ba4797ab47cc3e575ec56a49041bf3fccd612e371ce6092f',
     'tools/semantic_provider_operation/epochs.py': 'b5188406c935079b35f2a81ba670df9578d6ef97a5d7308cbb9cf502a72635bb',
     'tools/semantic_provider_operation/lease_supervisor.py': '71e477e4acaa6a3b49e9d1ff58752d045538426cd415f2edccfd3987a0b7d966',
+    'tools/semantic_provider_operation/lease_supervisor_g3.py': '2acaefc1f2ddb6d7a384843d3ae78044038ecefd96bd073bb3b7a7199b988795',
     'tools/semantic_provider_operation/lease_supervisor_v2.py': '06f7fb2744a1ac3d4b94ef20aa04801e9625f9ca920dfe8fcd421e11456d0de4',
+    'tools/semantic_provider_operation/nft_batch_g3.py': 'cdd49d6d92ccfe1f484f6487b546eb1ba9d0d571ca947c06f7cf8f5b1eba089a',
     'tools/semantic_provider_operation/supersede_gate.py': '0da55cc177185871f32556d3d40b9794f7e29492d94c19a2818ac7e6aff69a10',
     'tools/semantic_provider_r3/__init__.py': '44f7a91396fbd53e601cc981747063d61ac3c8733fd69595808694d9250a61e6',
     'tools/semantic_provider_r3/adapter_v16.py': '1af794ea243bfa1d2caa8cfa702017bd5a378c49d27e6c753f52ab4f1890825a',
@@ -136,10 +145,14 @@ MANIFEST = {
     'tools/semantic_provider_r3/identity_provider_v13.py': '3bdcf7688ffac5c485abfc5893a3f6a3ff5777aab136138ee7488e3a2bd747bf',
     'tools/semantic_provider_r3/ingress_memo_overlay_v27.py': '15b53383ec921b2a2d6d4bd45ede5b4228da5be034d17fc98e45360a97240c0b',
     'tools/semantic_provider_r3/install_common.py': '7f06c92bb6d824fec2bdf952aa6a71ff597b545dacd76db44b30ea1086927597',
+    'tools/semantic_provider_r3/lease_kernel_g3.py': 'd4a36b18879e32dfdf92e60d1550c125e067c214f73d42a5db3e7f1884eee48b',
     'tools/semantic_provider_r3/lease_observability_overlay_v18.py': 'f75e72ff00d395aa6f7370760e58cbb6fd75089091db6cae5149b98f8a11e33c',
     'tools/semantic_provider_r3/lease_renewal_overlay_v18.py': 'dd2c600df369f8dc6c595d3e65ff739abeced198a3cf3f547aaaadf27f19889a',
     'tools/semantic_provider_r3/lease_renewal_v18.py': 'c6fefa170903a92bcb706a061c91a3bfd5af560b51447f08dd0ac3135a5a7ecd',
     'tools/semantic_provider_r3/lease_timing_overlay_v21.py': 'b57c519a4f0785771c22f054bf85d846bab0057b9a0150b5537baecbcf21f583',
+    'tools/semantic_provider_r3/lease_transition.py': '5d7668c7b5b96b7d176dfd3f30cf1cd1916a2f3015e142c6802e033ba0368dcc',
+    'tools/semantic_provider_r3/lease_transition_overlay.py': 'ff9e500b67dd4c6cb2c45b3ba10d2e030c0a19eb86932351d152e07a6cd12da9',
+    'tools/semantic_provider_r3/lease_transition_runtime.py': 'eb736dda46c0ebb1cbaf4daf7723f3ddb9d637fe17734b85fb081ba3dc45d0b7',
     'tools/semantic_provider_r3/operate.py': '79aff2dc3fd22eb9c0131422a3a022bce4152c58fcd80fdeb9a5befbf038828a',
     'tools/semantic_provider_r3/quota_observer.py': 'bd18286416c6574f5dbb5812351ce5eeb530d3eee64b2220effe2ee3cbee1552',
     'tools/semantic_provider_r3/read_adapter_v16.py': '66b1dd83d4543e4454036489ff64433d16a9a30bb63127b4310431271064de77',

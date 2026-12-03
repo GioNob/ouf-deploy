@@ -14,9 +14,9 @@ Nel run 47128840894 il plan di compensazione si è fermato con `PARTIAL_STOP_COH
 
 Il task-89-f richiede il file `broker-denial-prepare.json` con `COMMON_LOCK_TIMEOUT` per il CID southbound dell’epoca 41. Il plan con residui richiede anche entrambe le tabelle dell’adapter vivo. È disponibile una bozza offline del book con il pin sorgente disabilitato. La consegna richiede il commit sorgente approvato, la rigenerazione del book e l’aggiornamento del solo ruolo `stop-38` nel profilo A2. [Controllo R3](../tools/semantic_provider_r3/operate.py) · [Installatore A2](../scripts/install-ouf-a2.py)
 
-Il book `stop-38` e i wrapper issue/upgrade v40 hanno la stessa distinta di 138 blob verificati su `c80ae973`. Passano le due suite locali e `bash -n` sui tre wrapper. Per `stop-38` restano l'aggiornamento del profilo A2 e la prova in esercizio. [Test dei wrapper](../tests/test_r3_runbooks.py) · [Registro funzionale](../releases/storage-functional-status-20261107.json)
+Il plan di `stop-38` su `c80ae973` si è fermato con `R3_INPUT_OR_IO_UNPROVEN` nel ramo che legge `nft -j list tables`. La distinta di 138 blob ometteva `lease_kernel_g3.py`, importato dentro `operate.command`.
 
-La distinta offline dell'installer autostart estende i 138 blob di `r3-operate.sh` su `c80ae973` con driver ed entrypoint. Anche l'unità systemd è stata verificata sullo stesso commit. Il pin operativo resta a zero fino alla review D-001. [Test dell'autostart](../tests/test_semantic_provider_r3_autostart.py)
+Il candidato locale fissa i quattro wrapper a `f45eb19d`. Il generatore segue gli import con AST dai punti d'ingresso e dagli input letti per percorso. La distinta comune contiene 151 blob e quella autostart ne contiene 153, con verifica separata dell'unità systemd. La consegna isolata raggiunge il lettore nft con una risposta simulata. Per `stop-38` restano la pubblicazione del book, l'aggiornamento del profilo A2 e la nuova prova in esercizio. [Generatore](../scripts/gen_r3_runbook_delivery.py) · [Registro funzionale](../releases/storage-functional-status-20261107.json)
 
 ## Sprint 03 · parità T2 dopo il merge del driver g3
 
