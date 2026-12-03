@@ -108,8 +108,8 @@ class Books:
                 raise
         return subprocess.CompletedProcess(command, process.returncode, out)
 
-    def call(self, op, version, approved=None):
-        path = self.binding(op, version)
+    def call(self, op, version, approved=None, *, observe_stopped=False):
+        path = stop_observation_binding(self, op, version, approved, observe_stopped)
         env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": str(self.home), "LC_ALL": "C"}
         if op in ("start", "stop"):
             env["AZIONE"] = op
@@ -133,9 +133,9 @@ class Books:
                     "returncode": result.returncode, "stdoutSha256": hashlib.sha256(result.stdout).hexdigest(),
                     "result": row}
         save(self.home / ("book-" + uuid.uuid4().hex), evidence)
-        if (op == "stop" and approved and result.returncode == 1 and row.get("status") == "HELD"
-                and row.get("reason") == "R3_PLAN_DIGEST_CHANGED" and row.get("doNotRerunApply") is False
-                and not row.get("outputCreated") and row["dockerStopRequests"] == 0):
+        # Persist the invocation above before treating its collision as no effect.
+        if (op == "stop" and approved
+                and stop_digest_changed(result.returncode, row)):
             raise RenewalCollision()
         if (op == "issue" and approved and result.returncode == 1 and row.get("status") == "HELD"
                 and row.get("reason") == "PLAN_DIGEST_MISMATCH" and row.get("phase") == "PREFLIGHT"
@@ -143,10 +143,10 @@ class Books:
                 and row.get("privateKeysRead") == row.get("signaturesIssued") == 0 and row.get("writtenFiles") == []):
             save(self.home / "issue-no-effect", {"plan": approved, "result": row})
             raise Held("ISSUANCE_REQUIRES_NEW_REVIEW")
-        need(result.returncode == 0 and row.get("status") == (SUCCESS[op] if approved else "PLAN_READY")
-             and hex64(row["planSha256"]) and (not approved or row["planSha256"] == approved),
-             "RUNBOOK_HELD")
-        if op in ("stop", "start"):
+        need((result.returncode == 0 and row.get("status") == (SUCCESS[op] if approved else "PLAN_READY")
+              and hex64(row["planSha256"]) and (not approved or row["planSha256"] == approved))
+             or stopped_observation(observe_stopped, result.returncode, row), "RUNBOOK_HELD")
+        if op in ("stop", "start") and result.returncode == 0:
             obs = row["lastObservation"]
             need(obs["authorization"]["sequence"] == version and obs["authorization"]["decision"] == "OPERATE",
                  "R3_HEAD_DRIFT")
@@ -210,3 +210,32 @@ def stop(books, version, approved, record):
             return books.call("stop", version, current["planSha256"])
         except RenewalCollision:
             need(attempt < 2, "STOP_RETRY_LIMIT")
+
+
+def stop_observation_binding(books, op, version, approved, observe_stopped):
+    need(not observe_stopped or (op == "stop" and approved is None), "STOP_OBSERVATION_SCOPE")
+    return books.binding(op, version)
+
+
+def stopped_observation(observe_stopped, returncode, row):
+    # operate authenticates lastObservation before its stop precondition refuses the plan.
+    return (observe_stopped and returncode == 1 and row.get("status") == "HELD"
+            and row.get("reason") == "R3_STOP_NO_RUNNING_CANDIDATE" and row.get("action") == "stop"
+            and row.get("dockerStopRequests") == 0 and row.get("doNotRerunApply") is False)
+
+
+def stop_quiesced(books, version, proposal):
+    need(proposal["observation"]["lease"] == {"state": "QUIESCED", "leaseAuthorized": False},
+         "PARTIAL_STOP_LEASE_DRIFT")
+    try:
+        # The pinned operate apply re-observes the exact digest before submitting Docker stop.
+        return books.call("stop", version, proposal["planSha256"])
+    except RenewalCollision:
+        raise Held("STOP_REQUIRES_NEW_REVIEW") from None
+
+
+def stop_digest_changed(returncode, row):
+    requests = row.get("dockerStopRequests")
+    return (returncode == 1 and row.get("status") == "HELD"
+            and row.get("reason") == "R3_PLAN_DIGEST_CHANGED" and row.get("doNotRerunApply") is False
+            and row.get("outputCreated", False) is False and type(requests) is int and requests == 0)

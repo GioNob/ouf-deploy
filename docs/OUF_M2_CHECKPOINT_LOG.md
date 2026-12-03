@@ -1052,3 +1052,21 @@ cinque file del driver. I cinque blob prima della PR #251 coincidono con
 quelli del riferimento T2 `119a2f31`. Il controllo usa il blob del merge
 per ciascuno di quei cinque file e applica la stessa regola anche a un
 ripristino integrale alla versione T2. [Test di parità](../tests/test_module_release_no_delta.py)
+
+## 3 dicembre 2026 · task-89 · stop R3 parziale
+
+Il candidato locale vincola il dispatch di compensazione al `failure-stop.claim` del run 47090705786, alla testa 38 e ai due CID dell'epoca 41. L'apply approvato ferma il solo adapter se ancora vivo. La ricevuta richiede la coppia ferma e la quiescenza verificata. La riconciliazione in esercizio resta pendente. [Procedura di ritorno](PROCEDURE_RILASCIO.md#semantic-t2--riconciliare-lo-stop-parziale-prima-del-ritorno)
+
+## 3 dicembre 2026 · task-89-b · parità T2 della compensazione
+
+Gli helper in coda ai quattro moduli Python mantengono le sostituzioni a righe pari nei punti di aggancio. Passano `DEP_58LO_03` sugli hunk, `DEP_58QB_06` sulla riga pubblica di errore e gli otto casi di compensazione. [Test di parità](../tests/test_module_release_no_delta.py) · [Test di compensazione](../tests/test_privileged_executor_compensation.py)
+
+## 3 dicembre 2026 · task-89-c · correzioni della review Astra
+
+Le 15 prove offline di compensazione includono il supervisore inattivo con journal `WAITING`, il cambio di epoca di ciascun CID fra riconciliazione, plan e apply del ritorno e il nuovo piano dopo una collisione con zero richieste Docker. Il candidato conserva il claim superato e blocca nuovi stop per i claim con esito incerto. [Test di compensazione](../tests/test_privileged_executor_compensation.py)
+
+## 3 dicembre 2026 · task-89-d · nomi nel journal di interruzione
+
+Il candidato locale ripristina `execute_phase` e la closure `accept` nel metodo originale. La matrice revisionata passa per 17 test, inclusi i sette casi A2 segnalati dal job native. Il caso con Engine isolato richiede l'attivazione esplicita della fixture. [Test della matrice](../tests/test_interruption_matrix.py)
+
+Su Windows passano anche 41 test di parità T2 e 130 test dell'esecutore, inclusa la compensazione. Le due suite saltano rispettivamente un test e sette test. [Test di parità](../tests/test_module_release_no_delta.py) · [Test di compensazione](../tests/test_privileged_executor_compensation.py)

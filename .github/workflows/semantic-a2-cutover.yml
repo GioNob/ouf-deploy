@@ -13,13 +13,19 @@ on:
         default: false
       direction:
         type: choice
-        options: [forward, return]
+        options: [forward, return, compensate]
         required: true
       queue:
         description: "Coda da verificare nel plan e autorizzare all'apply"
         type: choice
         options: [empty, inventory]
         required: true
+      failure_run:
+        description: "Run originale per la compensazione R3"
+        type: string
+      failure_claim_sha256:
+        description: "SHA-256 di failure-stop.claim per la compensazione R3"
+        type: string
 
 permissions: {}
 concurrency:
@@ -31,6 +37,8 @@ env:
   DIRECTION: ${{ inputs.direction }}
   QUEUE: ${{ inputs.queue }}
   WORKER_PROOF: ${{ inputs.worker_proof }}
+  FAILURE_RUN: ${{ inputs.failure_run }}
+  FAILURE_CLAIM_SHA256: ${{ inputs.failure_claim_sha256 }}
 
 jobs:
   intent:
@@ -44,13 +52,21 @@ jobs:
         shell: bash
         run: |
           /usr/bin/python3 -I - <<'PY'
-          import hashlib, json, os
+          import hashlib, json, os, re
           e = os.environ
           scope = dict(run=e["GITHUB_RUN_ID"], attempt=e["GITHUB_RUN_ATTEMPT"], commit=e["GITHUB_SHA"],
                        direction=e["DIRECTION"], queue=e["QUEUE"])
           if e["RELEASE"] == "next":
               scope["release"] = "next"
-          if scope["direction"] not in ("forward", "return") or scope["queue"] not in ("empty", "inventory"):
+          failure_run = e.get("FAILURE_RUN", "")
+          claim_hash = e.get("FAILURE_CLAIM_SHA256", "")
+          if scope["direction"] == "compensate":
+              if (scope.get("release") != "next" or scope["queue"] != "empty" or e["WORKER_PROOF"] == "true"
+                      or failure_run != "47090705786" or not re.fullmatch("[0-9a-f]{64}", claim_hash)):
+                  raise SystemExit("Mandato di compensazione R3 non valido")
+              scope.update(failureRun=failure_run, claimSha256=claim_hash)
+          elif (scope["direction"] not in ("forward", "return") or scope["queue"] not in ("empty", "inventory")
+                or failure_run or claim_hash):
               raise SystemExit("Mandato sconosciuto")
           digest = hashlib.sha256(json.dumps(scope, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
           with open(e["GITHUB_STEP_SUMMARY"], "a") as f:
@@ -90,6 +106,8 @@ jobs:
                      direction=e["DIRECTION"], queue=e["QUEUE"], phase=e["PHASE"], digest=e["DIGEST"])
           if e["RELEASE"] == "next":
               req["release"] = "next"
+          if req["direction"] == "compensate":
+              req.update(failureRun=e["FAILURE_RUN"], claimSha256=e["FAILURE_CLAIM_SHA256"])
           wire = json.dumps({"request": req, "token": e.pop("REVIEW_TOKEN")}).encode()
           out = subprocess.run(["/usr/bin/sudo", "-n", "--", "/usr/local/sbin/ouf-a2"],
                                input=wire, stdout=subprocess.PIPE, check=True)
@@ -99,6 +117,8 @@ jobs:
               raise SystemExit("Risposta esecutore non valida")
           migration = "migrationCount" in result
           next_phase = {"plan": "apply", "apply": "migrate" if migration else "sign", "migrate": "sign"}.get(req["phase"])
+          if req["direction"] == "compensate" and req["phase"] == "apply":
+              next_phase = None
           if req["phase"] == "sign" and req["direction"] == "forward" and e["WORKER_PROOF"] == "true":
               next_phase = "proof"
           review = runpy.run_path(".github/scripts/semantic_review.py")
@@ -133,7 +153,7 @@ jobs:
   migrate:
     name: migrate ${{ needs.apply.outputs.digest }}
     needs: apply
-    if: needs.apply.outputs.migration == 'true'
+    if: inputs.direction != 'compensate' && needs.apply.outputs.migration == 'true'
     runs-on: *vps
     environment: ouf-vps-privileged
     permissions: {contents: read, actions: read, deployments: read}
@@ -152,7 +172,7 @@ jobs:
     name: sign ${{ needs.migrate.outputs.digest || needs.apply.outputs.digest }}
     needs: [apply, migrate]
     if: >-
-      ${{ !cancelled() && needs.apply.result == 'success' &&
+      ${{ !cancelled() && inputs.direction != 'compensate' && needs.apply.result == 'success' &&
       ((needs.apply.outputs.migration == 'false' && needs.migrate.result == 'skipped') ||
        (needs.apply.outputs.migration == 'true' && needs.migrate.result == 'success')) }}
     runs-on: *vps

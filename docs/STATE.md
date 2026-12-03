@@ -1,5 +1,15 @@
 # Stato corrente OUF
 
+## Sprint 03/task-89 · stop parziale Semantic T2
+
+Per il run 47090705786 l'owner ha riportato `RENEWAL_TIMEOUT` allo stop compensativo. Sulla testa 38 l'adapter è rimasto vivo all'epoca 41, con southbound fallito e lease `QUIESCED/false`. Il candidato locale aggiunge il dispatch manuale `direction=compensate` con review protetta e ricevuta richiesta dal ritorno. Il cutover resta `HELD` in attesa di installazione, letture correnti e riconciliazione in esercizio. [Procedura di ritorno](PROCEDURE_RILASCIO.md#semantic-t2--riconciliare-lo-stop-parziale-prima-del-ritorno)
+
+Il task-89-b ripristina la parità T2 dei quattro moduli Python interessati. Passano il controllo degli hunk, la verifica della riga pubblica `mandate.py:81` e gli otto casi di compensazione. [Test di parità](../tests/test_module_release_no_delta.py) · [Test di compensazione](../tests/test_privileged_executor_compensation.py)
+
+Il task-89-c richiede il supervisore `active/running` con journal `WAITING` per riconciliare la coppia ferma. Plan e apply del ritorno rileggono e confrontano le epoche dei due CID con la ricevuta. Una collisione di digest prima dello stop consente un nuovo piano approvato quando il journal prova zero richieste Docker. La riconciliazione in esercizio resta pendente. [Regressioni di compensazione](../tests/test_privileged_executor_compensation.py)
+
+Il task-89-d ripristina i nomi `Cutover.execute_phase` e `Cutover.execute_phase.<locals>.accept` registrati nel journal. La preparazione del piano passa a un helper in coda, preservando le posizioni T2. La matrice offline passa con 17 test superati e il caso con Engine isolato saltato. [Matrice revisionata](../tests/interruption_matrix.json)
+
 ## Sprint 03 · parità T2 dopo il merge del driver g3
 
 `DEP-58LO-03` usa il merge `4686a068` come riferimento per i cinque file
