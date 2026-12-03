@@ -1,5 +1,5 @@
 """R3 lifecycle contracts; optional Linux/root real-wrapper integration."""
-from contextlib import redirect_stdout
+from contextlib import nullcontext, redirect_stdout
 import copy
 import io
 import json
@@ -13,9 +13,10 @@ import tarfile
 import threading
 import time
 import re
+import runpy
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -80,6 +81,178 @@ def successful(action, before):
         after["supervisor"].update(state="WAITING", reason="EPOCH_NOT_LIVE")
         after["lease"].update(state="QUIESCED", leaseAuthorized=False)
     return after
+
+
+class FailedRoleStop(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.args = arguments("stop", str(root / "result"))
+        self.current = observation(True)
+        self.current["authorization"]["sequence"] = 38
+        self.current["lease"].update(state="QUIESCED", leaseAuthorized=False)
+        self.current["supervisor"].update(state="WAITING", reason="EPOCH_NOT_LIVE")
+        for row in self.current["candidates"].values():
+            row["epoch"]["epoch"] = 41
+        failed = self.current["candidates"]["southbound"]
+        failed["epoch"].update(state="FAILED", live=False, failure="TWO_PHASE_BROKER_DENIED")
+        failed["docker"].update(Status="exited", Running=False, Pid=0)
+        self.cid = failed["cid"]
+        stable = {"sourceRoot": "/source", "sourceHashes": {}}
+        admitted = {"sha256": "a" * 64}
+        self.cfg = {"registryRoot": str(root), "admissionConfigurations": {self.cid: admitted}}
+        folder = root / self.cid / "epochs" / "41"
+        folder.mkdir(parents=True)
+        self.denial_path = folder / "broker-denial-prepare.json"
+        self.denial = dict(schema=O.C.B.DENIAL_SCHEMA, containerId=self.cid, epoch=41,
+                           mode="prepare", reason="COMMON_LOCK_TIMEOUT", at=1, cohort=None)
+        self.denial_path.write_bytes(O.canonical(self.denial))
+        self.head = {**self.current["authorization"], "authorization": {"roles": {"southbound": {
+            "containerId": self.cid, "tableName": "ouf_r3_southbound", "admissionConfigurationSha256": admitted["sha256"]}}}}
+        binding = dict(authorizationSha256=self.head["sha256"], configurationHash=admitted["sha256"],
+                       epoch=41, containerId=self.cid)
+        self.epoch = dict(failed["epoch"], authorizationSha256=self.head["sha256"], driverHash=None,
+                          configurationHash=self.current["configurationSha256"], bundleHash="b" * 64,
+                          runtimeRoot="/runc")
+        self.template = dict(kernel={}, dns={}, coordinationBinding={}, budgetSeconds=5,
+                             lockFile="/guard", coordinationJournal="/lease")
+        nft = {"path": self.args.nft, "sha256": self.args.nft_sha256}
+        self.sup = {"coordinator": dict(commonLockPath="/guard", journalPath="/lease", nftBinding=nft)}
+        self.profile = dict(policy={"tableName": "ouf_r3_southbound"}, bundleHash=self.epoch["bundleHash"],
+                            expectedFootprint="f" * 64)
+        grant = {**stable, **self.template, "operationBinding": binding, "evidenceBinding": {},
+                 "profile": self.profile, "runtimeBinding": {"root": "/runc"},
+                 "preexecJournal": str(folder / "preexec.json"), "commands": {"nft": self.args.nft}}
+        raw = O.canonical(grant)
+        generation = {"pid": 101, "startTicks": 25, "namespaceInode": 90}
+        record = dict(state="PROTECTED", transactionId="txn", sharedStructureHash="e" * 64,
+                      containerGeneration=None)
+        worker = SimpleNamespace(stable=Mock(), cfg=stable, command=lambda _: nft, template=self.template,
+            request=dict(binding=binding, configurationBinding=admitted, evidenceBinding={}),
+            record=lambda: dict(record, state="FAILED", driverHash=O.sha(raw), containerGeneration=generation))
+        module = SimpleNamespace(Worker=lambda _: worker)
+        self.enterContext(patch.dict(sys.modules, {"fixture_r3.preparer_v2": module}))
+        path = O.I.ROOT / "tools/semantic_cohort_admission/cohort-draft/tools/semantic_provider_preexec.py"
+        compiler = SimpleNamespace(materialize=None, validate_global_guard=Mock())
+        with patch.dict(sys.modules, {"tools.materialize_semantic_shared_faces": compiler}):
+            preexec = runpy.run_path(str(path))["Preexec"]
+        self.gate = preexec.__new__(preexec)
+        self.gate.profile = self.profile
+        self.gate.coord = SimpleNamespace(hold_lock=nullcontext, owner=SimpleNamespace(configuration={}),
+            journal=lambda: self.current["lease"], sets=lambda: ())
+        self.gate.record = lambda: record.copy()
+        self.gate.publish = Mock(side_effect=lambda old, new: record.update(new))
+        self.gate.backend = self.backend = Mock()
+        self.backend.generation_alive.return_value = False
+        self.backend.footprint.return_value = self.profile["expectedFootprint"]
+        self.backend.structure_hash.return_value = record["sharedStructureHash"]
+        self.kernel_tables = {f: {"nftables": [{"table": {"family": f, "name": "ouf_r3_southbound"}}]}
+                              for f in ("inet", "bridge")}
+        self.backend.tables.side_effect = lambda: self.kernel_tables
+        self.backend.remove.side_effect = self.remove_tables
+        driver = SimpleNamespace(__package__="fixture_r3", validate=lambda _: grant,
+                                 components=lambda _: (self.gate, self.backend))
+        self.runtime = SimpleNamespace(
+            read=lambda path: raw if path == folder / "driver.json" else path.read_bytes(),
+            driver_validator=lambda *_: (driver, stable))
+        self.epochs = SimpleNamespace(current=lambda *_: self.epoch)
+
+    def remove_tables(self):
+        self.assertEqual(self.gate.record()["state"], "REMOVING")
+        self.current["tables"]["southbound"].update(inet=False, bridge=False)
+        self.kernel_tables = None
+
+    def observe(self, args, *, stop_cleanup=None, **_):
+        snapshot = copy.deepcopy(self.current)
+        snapshot["candidates"]["southbound"]["denials"] = O.broker_denials(
+            self.runtime, self.cfg["registryRoot"], self.cid, 41)
+        O.observe_stop_residue(args, self.runtime, self.cfg, self.head, self.epochs, self.sup,
+                              "boot", snapshot, lambda: self.head, stop_cleanup)
+        return snapshot
+
+    def test_apply_stops_only_adapter_then_rolls_back_southbound_with_its_owner(self):
+        before = self.observe(self.args)
+        self.assertEqual(before["failedRoleTables"]["role"], "southbound")
+        self.backend.remove.assert_not_called()
+        plan = O.proposal(self.args, before)
+        self.args.plan_sha256 = plan["planSha256"]
+        report = {**O.COUNTERS}
+
+        def stop_adapter(*_):
+            self.backend.remove.assert_not_called()
+            stopped = successful("stop", self.current)
+            for key in ("tables", "candidates"):
+                self.current[key]["adapter"] = stopped[key]["adapter"]
+            self.current["tables"]["adapter"]["bridge"] = True
+
+        def read(*args, **kwargs):
+            snapshot = self.observe(*args, **kwargs)
+            if snapshot["candidates"]["adapter"]["docker"]["Pid"] == 0:
+                self.current["tables"]["adapter"]["bridge"] = False
+            return snapshot
+
+        with patch.object(O, "observe", side_effect=read), patch.object(O, "docker", side_effect=stop_adapter) as docker, \
+                patch.object(O.I, "native_switch", return_value=SimpleNamespace(sync=lambda _: None)), patch.object(O.I, "write_once"):
+            O.apply(self.args, plan, report)
+        docker.assert_called_once_with(self.args, "stop", "--time", "30", "1" * 64)
+        self.backend.remove.assert_called_once_with()
+        self.assertEqual(self.gate.record()["state"], "ROLLED_BACK")
+        self.assertEqual(report["status"], O.SUCCESS["stop"])
+        self.assertEqual(report["dockerStopRequests"], 1)
+        self.assertEqual(report["lastObservation"]["candidates"]["southbound"], before["candidates"]["southbound"])
+        self.assertNotIn("failedRoleTables", report["lastObservation"])
+
+    def test_nonempty_foreign_or_partial_tables_are_held_before_stop(self):
+        self.kernel_tables["bridge"]["nftables"].append({"set": {"name": "provider_0", "elem": ["192.0.2.1"]}})
+        with self.assertRaisesRegex(O.A.OperationDenied, "R3_FAILED_ROLE_TABLE_MEMBERS"):
+            self.observe(self.args)
+        self.kernel_tables["bridge"]["nftables"].pop()
+        with patch.object(self.backend.footprint, "return_value", "0" * 64):
+            with self.assertRaisesRegex(O.A.OperationDenied, "R3_FAILED_ROLE_TABLES_DRIFT"):
+                self.observe(self.args)
+        self.current["tables"]["southbound"]["bridge"] = False
+        with self.assertRaisesRegex(O.A.OperationDenied, "R3_FAILED_ROLE_CLEANUP_SCOPE"):
+            self.observe(self.args)
+        self.backend.remove.assert_not_called()
+
+    def test_requires_exact_prepare_denial_before_stop(self):
+        self.denial_path.unlink()
+        historical = self.denial_path.parents[1] / "40" / self.denial_path.name
+        historical.parent.mkdir()
+        historical.write_bytes(O.canonical(dict(self.denial, epoch=40)))
+        with patch.object(O, "failed_role_gate") as gate:
+            with self.assertRaisesRegex(O.A.OperationDenied, "R3_FAILED_ROLE_CLEANUP_SCOPE"):
+                self.observe(self.args)
+            for drift in ({"reason": "UNEXPECTED"}, {"mode": "cleanup"}, {"epoch": 40},
+                          {"containerId": "1" * 64}):
+                with self.subTest(drift=drift):
+                    self.denial_path.write_bytes(O.canonical({**self.denial, **drift}))
+                    with self.assertRaisesRegex(O.A.OperationDenied, "R3_FAILED_ROLE_CLEANUP_SCOPE"):
+                        self.observe(self.args)
+            wrong_name = self.denial_path.with_name("broker-denial-cleanup.json")
+            self.denial_path.unlink()
+            wrong_name.write_bytes(O.canonical(self.denial))
+            with self.assertRaisesRegex(O.A.OperationDenied, "R3_FAILED_ROLE_CLEANUP_SCOPE"):
+                self.observe(self.args)
+            gate.assert_not_called()
+
+    def test_requires_both_live_adapter_tables_before_stop(self):
+        with patch.object(O, "failed_role_gate") as gate:
+            for inet, bridge in ((False, True), (True, False), (False, False)):
+                with self.subTest(inet=inet, bridge=bridge):
+                    self.current["tables"]["adapter"].update(inet=inet, bridge=bridge)
+                    with self.assertRaisesRegex(O.A.OperationDenied, "R3_FAILED_ROLE_CLEANUP_SCOPE"):
+                        self.observe(self.args)
+            gate.assert_not_called()
+
+    def test_rechecks_approved_residue_after_adapter_stop(self):
+        before = self.observe(self.args)
+        stopped = successful("stop", self.current)
+        for key in ("tables", "candidates"):
+            self.current[key]["adapter"] = stopped[key]["adapter"]
+        before["failedRoleTables"]["structureSha256"] = "0" * 64
+        with self.assertRaisesRegex(O.A.OperationDenied, "R3_FAILED_ROLE_TABLES_DRIFT"):
+            self.observe(self.args, stop_cleanup=before)
+        self.backend.remove.assert_not_called()
 
 
 class PortableTests(unittest.TestCase):

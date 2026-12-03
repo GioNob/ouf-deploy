@@ -16,11 +16,48 @@
     "privilegedExecutorTestsSkipped": 6,
     "runtimeApply": false
   },
+  "onboardingReturnIntegration63iR4": {
+    "mergeHead": "c80ae9739fe4ae1b93f5ea44802bc9b7f2fd8305",
+    "status": "LOCAL_TESTS_PASS_PLATFORM_RESTART_REPIN_PENDING",
+    "t2SourceParityTest": "DEP_58LO_03",
+    "noDelta": {"passedIncludingHunkRerun": 41, "skipped": 1, "injectedReads": 1497},
+    "interruptionMatrix": {"passed": 17, "skipped": 1},
+    "privilegedExecutor": {"passed": 133, "skipped": 7},
+    "releaseApproval": {"passed": 15},
+    "moduleRelease": {"passedIncludingCredentialsRerun": 277, "skipped": 17},
+    "platformRestart": {"passed": 59, "skipped": 2, "deliveryPinFailures": 1},
+    "terminalReadOracle": "1c4e0401247c919e404892000fb9b0fc73eea634",
+    "deliveryPin": "821c6477d7817a6f3e2b7257f1bd45ab41fdc0a4",
+    "deliveryDivergence": ["tools/platform_restart/identity.py", "tools/module_release/frame.py"],
+    "runtimeApply": false
+  },
   "onboardingReturnIntegration63iR3": {
     "status": "WORKTREE_MERGE_RESOLUTION_NO_DELTA_PARITY_OPEN",
     "mainCommit": "293cbd53f4de6c3168d6a5e6688cc0df95d845aa",
     "deliveryPin": "821c6477d7817a6f3e2b7257f1bd45ab41fdc0a4",
     "deliveryDivergence": ["tools/platform_restart/identity.py", "tools/module_release/frame.py"],
+    "runtimeApply": false
+  },
+  "semanticPartialStopTask89": {
+    "status": "LOCAL_CANDIDATE_RUNTIME_RECONCILIATION_PENDING",
+    "failureRun": "47090705786",
+    "compensationHeldRun": "47128840894",
+    "compensationHeldReason": "PARTIAL_STOP_COHORT_DRIFT",
+    "head": 38,
+    "epoch": 41,
+    "receipt": "failure-stop.reconciliation",
+    "t2SourceParity": "LOCAL_PASS",
+    "compensationTestsPassed": 18,
+    "astraReviewFixes": "LOCAL_PASS",
+    "failedRoleTablesTask89e": {"role": "southbound", "families": ["inet", "bridge"], "stop38RepinPending": true},
+    "failedRoleTablesTask89f": {
+      "brokerDenialFile": "broker-denial-prepare.json",
+      "brokerDenialReason": "COMMON_LOCK_TIMEOUT",
+      "adapterLiveTableFamilies": ["inet", "bridge"],
+      "stop38PreviewSha256": "f57d3c82f04ea95f274a484d82623ba343d8066b1080e1ec24963eb03ef3dc0c",
+      "stop38RepinPending": true
+    },
+    "interruptionMatrix": {"status": "LOCAL_PASS", "passed": 17, "skipped": 1},
     "runtimeApply": false
   },
   "releaseProvenanceTask88": {
@@ -35,6 +72,140 @@
     "gatewayNativeTestsSkipped": 6,
     "semanticTestsPassed": 40,
     "semanticNativeTestsSkipped": 6,
+    "runtimeApply": false
+  },
+  "leaseKernelG3WindowDriver": {
+    "status": "HOSTED_VM_AND_VPS_VALIDATION_PENDING",
+    "documentation": "docs/OUF_G3_WINDOW_DRIVER.md",
+    "workflow": ".github/workflows/g3-vm-qualification.yml",
+    "nativeScenarios": ["g3/window-native-stage", "g3/window-native-signed", "g3/window-reboot-post-cas"],
+    "nativeScenarioLimit": "Docker runs BusyBox through plain runc. Fixture writers publish terminal epochs, quiescence and the N+2 upgrade supervisor status. The R2 cases end at finalize and report start as the next step.",
+    "nativeDockerBindingTask63sF": {
+      "status": "FIXED_LOCALLY_VM_PENDING",
+      "failedCiRevision": "dd3f03ad",
+      "failure": "R3_DOCKER_RUNTIME_DRIFT",
+      "guestRuntime": "ouf-semantic-admitted-v2",
+      "verification": "The stop plan must match the compose and observer Docker CLI path, hash and socket, and the baseline CIDs, PIDs and runtime"
+    },
+    "nativeStopTask63sG": {
+      "status": "FIXED_LOCALLY_VM_PENDING",
+      "failedCiRevision": "7c67d02f",
+      "ciApplyTimeoutSeconds": 90,
+      "applyStopBudgetSeconds": 80,
+      "operateStopTimeoutSeconds": 40,
+      "fixtureCorrection": "The runtime fixture publishes terminal epochs after Docker exit. The supervisor retains ProtectSystem=full and publishes quiescence in its writable paths."
+    },
+    "fixtureStatusTask63sH": {
+      "status": "FIXED_LOCALLY_VM_PENDING",
+      "failedCiRevision": "e6aee45c",
+      "failure": "WINDOW_EVIDENCE_TYPEERROR",
+      "cause": "The fixture Window wrapper rejected the CLI budget_seconds keyword before reading the receipt.",
+      "firstStatusSimulation": {"status": "READY", "next": "preflight", "exitCode": 0},
+      "simulationScope": "Fixture-generated window.json through the CLI with Linux-only primitives mocked"
+    },
+    "nativeNftPreconditionTask63sI": {
+      "status": "FIXED_LOCALLY_VM_PENDING",
+      "failedCiRevision": "df37cf9a",
+      "failure": "A3-VM-G3-PRECONDITION",
+      "failedScenarios": ["g3/window-native-signed", "g3/window-reboot-post-cas"],
+      "cause": "The 63l single-flow predicate rejected the second empty provider set in the v25 fixture before issue.",
+      "verification": "The offline regression requires exactly the configured empty provider sets in both families and rejects missing or extra sets, a missing family and residual addresses."
+    },
+    "finalReviewTask63sJ": {
+      "status": "DRIVER_REGRESSIONS_PASS_OFFLINE_VM_NOT_RUN",
+      "r2": "A stopped return must match the stop receipt's terminal epoch for each CID under the D-050 locks.",
+      "secondBoot": "A pending unsigned R2 on g3 remains HELD until the new boot guard can be qualified.",
+      "completedUpgrade": "The existing approval can record the native result after reboot once the claim, publication, selection and guard verify.",
+      "custody": "Apply without a selected plan cannot create the custody directory.",
+      "vmBlocker": "This Windows session has no available QEMU guest tooling or provisioned Debian guest. The current guest fixture would also need real OCI admission, broker, driver and peer inputs for the admitted runtime and live supervisor."
+    },
+    "liveLifecycleTask63sK": {
+      "status": "LOCAL_VM_ONLY_NO_CI_RUNNER",
+      "scenario": "g3/window-live-lifecycle",
+      "route": "R1 on the same g2 boot and signed head",
+      "applyStopBudgetSeconds": 80,
+      "guestFixtureRequired": "Standalone pinned Debian qcow2 with native R3 active, matching OCI and rootfs acceptance, D-042/D-047 evidence, broker and driver, and local peers.",
+      "vmExecuted": false,
+      "vpsStop": "NO_GO"
+    },
+    "nativeReadbackTask63sL": {
+      "status": "FIXED_LOCALLY_VM_PENDING",
+      "failedCiRevision": "2c06bb72",
+      "failedCiHead": "a51fb0e2",
+      "failure": "R3_SUPERVISOR_READBACK_TIMEOUT",
+      "failedScenarios": ["g3/window-native-signed", "g3/window-reboot-post-cas"],
+      "fixtureCorrection": "The upgraded guest unit publishes WAITING/EPOCH_NOT_LIVE for N+2 with zero renewals.",
+      "realLifecycleQualification": "VPS stop then R1"
+    },
+    "nativeStartReadbackTask63sM": {
+      "status": "OFFLINE_TESTS_PASS_VM_PENDING",
+      "baseline": "14ed16ae",
+      "manualVmRun": 46926310147,
+      "passedScenarios": 34,
+      "totalScenarios": 36,
+      "failedScenarios": ["g3/window-native-signed", "g3/window-reboot-post-cas"],
+      "failure": "Guest watchdog expired during N+2 apply start after 90 seconds, before the native readback result and smoke.",
+      "fixtureCorrection": "Publish STARTED epochs and the ACTIVE lease after both Docker 204 responses and release of the submission lock, then run native readback.",
+      "startEngineAndReadbackTimeoutSecondsEach": 35,
+      "driverBudgetSeconds": 100,
+      "guestWatchdogSeconds": 115,
+      "r2PhaseTimeoutSeconds": 300,
+      "realLifecycleQualification": "VPS stop then R1 pending"
+    },
+    "nativeReturnFinalizeTask63sN": {
+      "status": "OFFLINE_TESTS_PASS_VM_PENDING",
+      "baseline": "93767791",
+      "manualVmRun": 46931281173,
+      "passedScenarios": 34,
+      "totalScenarios": 36,
+      "failedScenarios": ["g3/window-native-signed", "g3/window-reboot-post-cas"],
+      "failure": "R3_READBACK_TIMEOUT",
+      "fixtureEndpoint": "N+2 finalize, authenticated g2 head, g2 pointer and wrapper, fence absent, same stopped CIDs, zero start claims, READY next=start",
+      "offlineStartAssertion": "HELD R3_READBACK_TIMEOUT within the driver budget after exactly two fixture Engine POSTs, with no lifecycle effect beyond the requests.",
+      "realLifecycleQualification": "VPS stop then R1 using the same operate start, and the admitted live lifecycle scenario, both pending"
+    },
+    "stopR1QualificationTask63sO": {
+      "status": "OFFLINE_TESTS_PASS_VM_AND_VPS_PENDING",
+      "baseline": "07cc41c2",
+      "mode": "qualification-stop-r1",
+      "fixtureScenario": "g3/window-qualification-r1",
+      "fixtureStatus": "OFFLINE_CLI_PASS",
+      "fixtureStageDenial": "QUALIFICATION_STEP_NOT_ALLOWED",
+      "r1StopBinding": ["receipt digest", "approved plan", "same boot"],
+      "testsPassed": 66,
+      "linuxTestsSkipped": 1,
+      "runtimeApply": false
+    },
+    "r1StatusScopeTask63sP": {
+      "status": "OFFLINE_TESTS_PASS_VM_PENDING",
+      "baseline": "ba12eb36",
+      "vmRun": 46934790657,
+      "failedScenario": "g3/window-native-stage",
+      "failure": "R1_STOP_BOOT_CHANGED in status",
+      "offlineG3Status": {"status": "READY", "next": "issue", "return": null},
+      "offlineQualificationStatus": {"status": "HELD", "missing": "R1_STOP_BOOT_CHANGED"},
+      "testsPassed": 68,
+      "linuxTestsSkipped": 1
+    },
+    "r1StatusBootTask63sQ": {
+      "status": "OFFLINE_TESTS_PASS_VM_PENDING",
+      "baseline": "1971fb0b",
+      "mode": "qualification-stop-r1",
+      "precondition": "Boot changed after stop and before R1 selection, with stopped=false and no return route.",
+      "offlineQualificationStatus": {"status": "HELD", "missing": "R1_STOP_BOOT_CHANGED", "next": null, "return": null},
+      "evidence": ["recorded stop receipt", "live frame"],
+      "regression": "tests/test_g3_window_driver.py",
+      "testsPassed": 197,
+      "testsSkippedOnWindows": 10
+    },
+    "t2SourceParity": {
+      "check": "DEP-58LO-03",
+      "status": "REFERENCE_CORRECTED_LOCALLY",
+      "driverSourceBaseline": "4686a06828915b99b38640927be4fc52e18aaf19",
+      "driverSourceFiles": 5,
+      "reviewedPullRequest": 251
+    },
+    "nativePathsPending": ["guest receipts for both N+2 finalizes", "forward through smoke", "VPS stop then R1 with admitted runtime and live supervisor", "admitted live lifecycle scenario"],
     "runtimeApply": false
   },
   "leaseKernelG3Batch": {

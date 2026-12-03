@@ -47,3 +47,30 @@ def delta_lines(result):
             for pattern in patterns) for line in lines):
         raise SystemExit("Righe di approvazione del delta non valide")
     return lines
+
+
+
+def module_status(summary, module, status, receipt):
+    print(module, status, file=summary)
+    if status == "HELD":
+        print(
+            f"{receipt.get('reason', 'MODULE_RELEASE_HELD')} rollback={receipt['rollback']} "
+            f"cid={receipt['restoredCid']} HTTP={receipt['predecessorReadyHttp']}",
+            file=summary,
+        )
+
+
+def module_phase(phase, status):
+    terminal = dict(READY=None, HELD=None, ROLLED_BACK=None)
+    following = {
+        "plan": {"PLANNED": "apply"},
+        "apply": {"GATED": "migrate", **terminal},
+        "migrate": terminal,
+        "rollback": {"ROLLED_BACK": None},
+    }
+    return following[phase][status]
+
+
+def require_module_success(phase, status):
+    if phase in ("apply", "migrate") and status not in ("READY", "GATED"):
+        raise SystemExit(1)

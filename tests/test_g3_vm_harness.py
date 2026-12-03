@@ -1,7 +1,7 @@
 """Portable protocol tests for the hosted VM lab. No network or hypervisor."""
 import hashlib
 import json
-from contextlib import nullcontext, redirect_stdout
+from contextlib import contextmanager, nullcontext, redirect_stdout
 from io import StringIO
 from pathlib import Path
 import stat
@@ -14,7 +14,7 @@ from unittest.mock import Mock, patch
 
 VM = Path(__file__).resolve().parent / "vm"
 sys.path.insert(0, str(VM))
-from harness import scenario_run, stage_suite, wait_boot
+from harness import LIVE_LIFECYCLE, offline_base, scenario_run, stage_suite, wait_boot
 from receipts import contract, evaluate, receipt, report
 
 FIRST = "2989822c-c8a2-4dff-889d-985eeff83c2e"
@@ -217,6 +217,89 @@ class BootWaitTests(unittest.TestCase):
         self.assertEqual(self.now, 103)
 
 
+class WindowEntryTests(unittest.TestCase):
+    def setUp(self):
+        source = VM.parents[1]
+        self.enterContext(patch.object(sys, "path", [str(VM / "g3"), str(source), *sys.path]))
+        self.enterContext(patch.object(sys, "argv", sys.argv[:]))
+        import window_driver as vm
+
+        self.vm = vm
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.multiple(vm, ROOT=self.root, SOURCE=source, WINDOW=self.root / "window.json"))
+
+    def test_fixture_window_wrapper_forwards_stop_budget(self):
+        vm = self.vm
+        receipt = {"mode": "g3", "opensAt": 99, "closesAt": 200}
+        budget = vm.cli.STOP_APPLY_SECONDS
+
+        def check_window(*args, **kwargs):
+            vm.cli.Window(receipt, budget_seconds=budget)
+
+        with patch.object(vm.runpy, "run_path", side_effect=check_window), \
+                patch.object(vm.D, "Window", wraps=vm.D.Window) as constructor:
+            vm.entry(["apply", "stop"])
+        constructor.assert_called_once_with(receipt, budget_seconds=budget)
+
+    @contextmanager
+    def offline_fixture(self):
+        vm = self.vm
+        boot = SimpleNamespace(platform="linux", flags=SimpleNamespace(isolated=True, dont_write_bytecode=True))
+
+        def private(path, expected=None):
+            raw = Path(path).read_bytes()
+            if expected is not None:
+                self.assertEqual(vm.D.B.sha(raw), expected)
+            return raw
+
+        with patch.object(vm.D.B, "write_once", side_effect=lambda path, raw: path.write_bytes(raw)), \
+                patch.object(vm.D.B, "sync"), patch.object(vm.D.B, "safe", side_effect=Path), \
+                patch.object(vm.D.B, "private", side_effect=private), patch.object(vm.cli, "sys", boot), \
+                patch.object(vm.os, "geteuid", return_value=0, create=True), \
+                patch.object(vm.os, "getegid", return_value=0, create=True), patch.object(vm.os, "umask"), \
+                patch.object(vm.cli, "custody", return_value=nullcontext(0)), \
+                patch.object(vm.cli, "alarm", return_value=nullcontext()), \
+                patch.object(vm.J, "make_directory", side_effect=lambda _, path: path.mkdir()), \
+                patch.object(vm.J, "private_directory"), patch.object(vm.J, "current_boot_id", return_value=FIRST):
+            yield
+
+    def fixture_call(self, *args, expected=0):
+        stdout = StringIO()
+        with redirect_stdout(stdout), self.assertRaises(SystemExit) as result:
+            self.vm.entry(list(args))
+        status = json.loads(stdout.getvalue())
+        self.assertEqual(result.exception.code, expected, status)
+        return status
+
+    def test_first_status_reads_window_generated_by_fixture(self):
+        vm = self.vm
+        with self.offline_fixture():
+            vm.prepare_fixture("window-forward")
+            status = self.fixture_call("status")
+        self.assertEqual((status["status"], status["next"], status["mode"]), ("READY", "preflight", "g3"))
+        self.assertEqual(status["live"]["bootId"], FIRST)
+        self.assertFalse(any(self.root.glob("g3-*")))
+
+    def test_same_boot_stop_r1_qualification_fixture_through_cli(self):
+        vm = self.vm
+        with self.offline_fixture(), patch.object(vm, "run", side_effect=self.fixture_call):
+            result = vm.pre(vm.QUALIFICATION_CASE)
+        self.assertEqual((result["stops"], result["starts"], result["emissions"], result["swaps"]), (1, [1], [], []))
+        self.assertEqual(result["stageDenial"], "QUALIFICATION_STEP_NOT_ALLOWED")
+
+    def test_mode_is_bound_to_custody_and_plan_digest(self):
+        vm = self.vm
+        with self.offline_fixture():
+            vm.prepare_fixture("window-forward")
+            previous = self.fixture_call("plan", "preflight")
+            vm.D.atomic(vm.WINDOW, {**vm.load(vm.WINDOW), "mode": vm.D.QUALIFICATION})
+            blocked = self.fixture_call("apply", "preflight", "--plan-sha256", previous["planSha256"], expected=1)
+            current = self.fixture_call("plan", "preflight")
+        self.assertEqual(blocked["missing"], "SELECTED_PLAN_DIGEST_REQUIRED")
+        self.assertNotEqual(previous["plan"]["windowSha256"], current["plan"]["windowSha256"])
+        self.assertNotEqual(previous["planSha256"], current["planSha256"])
+
+
 class G3ScenarioTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -355,7 +438,7 @@ class G3ScenarioTests(unittest.TestCase):
         for client in clients.values():
             client.request.assert_not_called()
 
-    def test_matrix_has_every_ready_case_only(self):
+    def test_matrix_has_every_hosted_case_only(self):
         workflow = VM.parents[1] / ".github/workflows/g3-vm-qualification.yml"
         matrix = [line.strip().removeprefix("- ") for line in workflow.read_text().splitlines()
                   if line.strip().startswith(("- r058/", "- g3/"))]
@@ -370,7 +453,8 @@ class G3ScenarioTests(unittest.TestCase):
                 else:
                     contract(name)
                     ready.add(name)
-        self.assertCountEqual(matrix, ready)
+        self.assertIn(LIVE_LIFECYCLE, ready)
+        self.assertCountEqual(matrix, ready - {LIVE_LIFECYCLE})
 
     def test_feature_scenarios_prepare_the_cohort_once(self):
         vm = self.scenario_module
@@ -416,13 +500,302 @@ class G3ScenarioTests(unittest.TestCase):
                     self.assertEqual("cProbe" in details, case == "governed-stop")
                     self.assertTrue(all(checks.values()))
 
+    def test_cohort_registers_the_same_runtime_and_docker_binding_used_for_create(self):
+        vm = self.scenario_module
+        runtime = "ouf-semantic-admitted-v2"
+        docker = ("/usr/bin/docker", "--host", "unix:///var/run/docker.sock")
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            daemon = root / "docker" / "daemon.json"
+            busybox = root / "busybox"
+            busybox.write_bytes(b"fixture")
+            cids = {"adapter": "a" * 64, "southbound": "b" * 64}
+            with (patch.multiple(vm, ROOT=root, Path=Mock(return_value=daemon), put=Mock(),
+                                 command=Mock(side_effect=[None, *cids.values(), "systemd"])),
+                  patch.object(vm.shutil, "which", return_value=str(busybox)),
+                  patch.object(vm.subprocess, "check_output", return_value=b"image"),
+                  patch.object(vm.subprocess, "run") as imported):
+                cgroups = vm.create_cohort(runtime_name=runtime, runtime_path="/usr/bin/runc", docker=docker)
+                self.assertEqual(json.loads(daemon.read_bytes()), {"runtimes": {runtime: {"path": "/usr/bin/runc"}}})
+                restart, *creates, info = [call.args for call in vm.command.call_args_list]
+                self.assertEqual(restart, ("systemctl", "restart", "docker.service"))
+                for args in creates:
+                    self.assertEqual(args[:4], (*docker, "create"))
+                    self.assertEqual(args[args.index("--runtime") + 1], runtime)
+                self.assertEqual(info, (*docker, "info", "--format", "{{.CgroupDriver}}"))
+                imported.assert_called_once_with([*docker, "import", "-", vm.IMAGE], input=b"image",
+                                                 stdout=subprocess.DEVNULL, check=True, timeout=30)
+                vm.put.assert_called_once_with(root / "cids.json", cids)
+                self.assertEqual(cgroups, {role: f"/sys/fs/cgroup/system.slice/docker-{cid}.scope"
+                                           for role, cid in cids.items()})
+
+    def test_native_window_requires_all_provider_sets_empty_in_both_families(self):
+        from migration_63l import empty
+        from test_semantic_provider_r3_v25 import fixture
+
+        inputs, _, _ = fixture()
+        kernel = json.loads(inputs["files"]["coordinator"])["kernel"]
+        flow_count = len(kernel["providerFlows"])
+        self.assertEqual(flow_count, 2)
+
+        stage = {family: {"members": {"provider_0": []}} for family in ("inet", "bridge")}
+        functional = {family: {"members": {"provider_0": [], "provider_1": []}}
+                      for family in ("inet", "bridge")}
+        self.assertTrue(empty(stage))
+        self.assertFalse(empty(functional))
+        self.assertTrue(empty(functional, provider_flow_count=flow_count))
+        for label, drift in (
+            ("missing family", {"inet": functional["inet"]}),
+            ("missing set", {**functional, "bridge": stage["bridge"]}),
+            ("extra set", {**functional, "bridge": {"members": {"provider_0": [], "provider_1": [],
+                                                               "provider_2": []}}}),
+            ("residual address", {**functional, "bridge": {"members": {"provider_0": [],
+                                                                       "provider_1": ["198.51.100.10"]}}}),
+        ):
+            with self.subTest(drift=label):
+                self.assertFalse(empty(drift, provider_flow_count=flow_count))
+
+    def test_native_stop_epochs_are_published_after_both_docker_exits(self):
+        import native_window as vm
+
+        cids = {"adapter": "a" * 64, "southbound": "b" * 64}
+        running = {role: {"id": cid, "status": "running", "pid": 10} for role, cid in cids.items()}
+        exited = {role: {"id": cid, "status": "exited", "pid": 0} for role, cid in cids.items()}
+        samples = Mock(side_effect=[running, {**running, "adapter": exited["adapter"]}, exited])
+        with tempfile.TemporaryDirectory() as temp:
+            registry = Path(temp)
+            for cid in cids.values():
+                path = registry / cid / "epochs/1/adapter.json"
+                path.parent.mkdir(parents=True)
+                raw = vm.api.canonical({"state": "STARTED", "epoch": 1, "containerId": cid})
+                path.write_bytes(raw)
+                (registry / cid / "current").write_bytes(vm.api.canonical({"epoch": 1, "journalSha256": vm.api.sha(raw)}))
+
+            def cas(path, before, after):
+                self.assertEqual(samples.call_count, 3)
+                self.assertEqual(path.read_bytes(), before)
+                path.write_bytes(after)
+
+            with (patch.object(vm, "REGISTRY", registry), patch.object(vm, "cohort", samples),
+                  patch.object(vm.time, "sleep"), patch.object(vm.api, "private", Path.read_bytes),
+                  patch.object(vm.api, "cas", side_effect=cas),
+                  patch.object(vm.install_common, "operation_locks", return_value=nullcontext()) as locks):
+                vm.publish_stop_epochs()
+            locks.assert_called_once_with(vm.INSTALL, list(cids.values()))
+            for cid in cids.values():
+                raw = (registry / cid / "epochs/1/adapter.json").read_bytes()
+                self.assertEqual(json.loads(raw), {"state": "DELETED", "epoch": 1, "containerId": cid})
+                self.assertEqual(json.loads((registry / cid / "current").read_bytes()),
+                                 {"epoch": 1, "journalSha256": vm.api.sha(raw)})
+
+    def test_return_supervisor_fixture_satisfies_native_upgrade_readback(self):
+        import native_window as vm
+
+        with tempfile.TemporaryDirectory() as temp:
+            install = Path(temp)
+            status_path = install / "status.json"
+            config = install / "versions/26/supervisor/configuration.json"
+            raw = vm.api.canonical({"statusPath": str(status_path)})
+            custody = Mock(side_effect=lambda path, mode: (path.read_bytes(), None))
+            properties = (f"ActiveState=active\nSubState=running\nFragmentPath={vm.install_common.UNIT_PATH}\n"
+                          "NeedDaemonReload=no\nDropInPaths=\n").encode("ascii")
+            with (patch.object(vm, "INSTALL", install), patch.object(vm, "STATUS", status_path),
+                  patch.object(vm, "baseline_sequence", return_value=24),
+                  patch.object(vm.api, "private", return_value=raw) as verified,
+                  patch.object(vm.D, "atomic", side_effect=lambda path, value: path.write_bytes(vm.api.canonical(value))),
+                  patch.object(vm.signal, "pause", create=True, side_effect=InterruptedError),
+                  patch.object(vm.install_common, "systemctl", return_value=properties),
+                  patch.object(vm.install_common, "native_switch", return_value=SimpleNamespace(custody=custody))):
+                with self.assertRaises(InterruptedError):
+                    vm.supervise_return(config, vm.api.sha(raw))
+                verified.assert_called_once_with(config, vm.api.sha(raw))
+                vm.install_common.service_readback(None, "active", json.loads(raw), 26, retained_history=True)
+                with patch.object(vm.install_common.time, "monotonic", side_effect=[0, 30]):
+                    with self.assertRaisesRegex(vm.install_common.A.OperationDenied, "R3_SUPERVISOR_READBACK_TIMEOUT"):
+                        vm.install_common.service_readback(None, "active", json.loads(raw), 24, retained_history=True)
+
+    def test_apply_start_fixture_times_out_without_runtime_readback(self):
+        import window_start as vm
+        from copy import deepcopy
+        from test_semantic_provider_r3_operate import O, arguments, observation
+        from tools.semantic_g3_window import cli, driver as D
+        from tools.semantic_g3_window.controllers import options, plan_body
+        from tools.semantic_provider_r3 import lease_kernel_g3
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        window_path = root / "window.json"
+        window_path.write_bytes(D.B.canonical({"mode": "g3", "opensAt": 99, "closesAt": 1300}))
+        seal = D.B.sha(window_path.read_bytes())
+        custody = root / ("g3-" + seal)
+        folder = custody / "attempt-start"
+        folder.mkdir(parents=True)
+        work = folder / "work"
+        before = observation()
+        before["authorization"]["sequence"] = before["supervisor"]["authorizationSequence"] = 26
+        before["leaseKernel"] = {"generation": 2}
+        for row in before["candidates"].values():
+            row["epoch"] = {"epoch": 1, "state": "DELETED", "live": False}
+            row["docker"]["Status"] = "exited"
+        # The Engine accepted both POSTs. runc leaves terminal epochs and no lease.
+        after = deepcopy(before)
+        for pid, row in enumerate(after["candidates"].values(), 100):
+            row["docker"].update(Status="running", Running=True, Pid=pid)
+        restore = root / "volatile.json"
+        restore.write_bytes(D.B.canonical({"roles": {
+            role: {"containerId": row["cid"]} for role, row in before["candidates"].items()}}))
+        args = arguments(output=str(work), volatile_rootfs_result=str(restore),
+                         volatile_rootfs_result_sha256=D.B.sha(restore.read_bytes()))
+        bindings = options(**{key: value for key, value in vars(args).items()
+                              if value is not None and key != "timeout_seconds"})
+        elapsed = 0
+
+        def monotonic():
+            nonlocal elapsed
+            elapsed += .01
+            self.assertLess(elapsed, vm.DRIVER_BUDGET_SECONDS)
+            return elapsed
+
+        def sleep(seconds):
+            nonlocal elapsed
+            elapsed += seconds
+
+        posts = []
+
+        def connect(_args, cid, _stack):
+            client = Mock()
+            client.request.side_effect = lambda method, resource, *, body: posts.append((method, resource, body))
+            client.getresponse.return_value = nullcontext(SimpleNamespace(status=204))
+            return client, f"/containers/{cid}/start"
+
+        def observe(_args, *, for_submission=False, **_kwargs):
+            if for_submission:
+                return before, ()
+            return after if posts else before
+
+        def private(path, expected=None):
+            raw = Path(path).read_bytes()
+            if expected is not None:
+                self.assertEqual(D.B.sha(raw), expected)
+            return raw
+
+        platform = SimpleNamespace(platform="linux", flags=SimpleNamespace(isolated=True, dont_write_bytecode=True))
+        self.enterContext(patch.multiple(D.B, private=private, safe=Path, sync=Mock(),
+                                         write_once=lambda path, raw: Path(path).write_bytes(raw)))
+        self.enterContext(patch.object(cli.J, "private_directory"))
+        self.enterContext(patch.object(cli, "sys", platform))
+        self.enterContext(patch.object(O, "sys", platform))
+        self.enterContext(patch.object(O.os, "geteuid", return_value=0, create=True))
+        self.enterContext(patch.object(O.os, "getegid", return_value=0, create=True))
+        self.enterContext(patch.object(O.os, "umask"))
+        self.enterContext(patch.object(O, "time", SimpleNamespace(monotonic=monotonic, sleep=sleep)))
+        self.enterContext(patch.object(O, "observe", side_effect=observe))
+        self.enterContext(patch.object(O.I, "module_scope", side_effect=nullcontext))
+        self.enterContext(patch.object(O.I, "native_switch", return_value=D.B))
+        self.enterContext(patch.object(O.I, "write_once",
+                                       side_effect=lambda path, raw, _report: D.B.write_once(path, raw)))
+        self.enterContext(patch.object(lease_kernel_g3, "submission_gate", return_value=nullcontext(Mock())))
+        self.enterContext(patch.object(lease_kernel_g3, "connect_request", side_effect=connect))
+        self.enterContext(patch.object(cli, "custody", return_value=nullcontext(0)))
+        self.enterContext(patch.object(cli, "alarm", return_value=nullcontext()))
+        self.enterContext(patch.object(sys, "argv", []))
+
+        def run_entry(script, **_kwargs):
+            entry = O.main if script == vm.OPERATE else cli.main
+            raise SystemExit(entry(sys.argv[1:]))
+
+        self.enterContext(patch.object(vm.runpy, "run_path", side_effect=run_entry))
+
+        def native(*argv):
+            out = StringIO()
+            with redirect_stdout(out), self.assertRaises(SystemExit) as result:
+                vm.operate(vm.OPERATE, list(argv))
+            return result.exception.code, out.getvalue().encode("ascii")
+
+        code, raw = native(*bindings, "--plan")
+        self.assertEqual(code, 0, raw)
+        proposal = json.loads(raw)
+        native_plan = folder / "controller-plan.json"
+        D.atomic(native_plan, plan_body("operate", proposal))
+        live = {"bootId": FIRST, "head": before["authorization"]["sha256"], "generation": 2}
+        host = cli.Host.__new__(cli.Host)
+        host.live = Mock(return_value=live)
+        host.gate = Mock()
+        host.operate_args = Mock(return_value=bindings)
+
+        def controller(_state, kind, argv, *, capture, allow_held):
+            self.assertEqual(kind, "operate")
+            self.assertTrue(allow_held)
+            code, raw = native(*argv)
+            self.assertEqual(code, 1, raw)
+            capture.write_bytes(raw)
+            return raw
+
+        host.cli = Mock(side_effect=controller)
+        window = D.Window({"mode": "g3", "opensAt": 99, "closesAt": 1300}, lambda: 100, monotonic,
+                          budget_seconds=vm.DRIVER_BUDGET_SECONDS)
+        host.window = window
+        driver = D.Driver(custody, seal, window, host)
+        driver.state["leg"] = {"kind": "reverse", "id": "r2", "skip": ["stop"], "bootId": FIRST}
+        done = dict.fromkeys(D.REVERSE[1:D.REVERSE.index("start")], {})
+        driver.state["done"] = done
+        plan_path = folder / "plan.json"
+        D.atomic(plan_path, {"step": "start", "leg": "r2", "before": live, "windowSha256": seal,
+                             "controller": {"proposal": proposal, "nativePlan": D.reference(native_plan)}})
+        selected = D.reference(plan_path)
+        driver.state["selected"] = {"plan": selected, "approved": False}
+        driver.save()
+        self.assertEqual(driver.status()["next"], "start")
+
+        def fixture_window(value, *, budget_seconds):
+            host.window = D.Window(value, lambda: 100, monotonic, budget_seconds=budget_seconds)
+            return host.window
+
+        out = StringIO()
+        with (patch.object(cli, "Window", side_effect=fixture_window), patch.object(cli, "Host", return_value=host),
+              redirect_stdout(out), self.assertRaises(SystemExit) as result):
+            vm.driver("g3-window.py", ["--window", str(window_path), "apply", "start",
+                                      "--plan-sha256", selected["sha256"]])
+        self.assertEqual(result.exception.code, 1)
+        self.assertEqual(json.loads(out.getvalue()), {"status": "HELD", "missing": "R3_READBACK_TIMEOUT"})
+        self.assertGreaterEqual(elapsed, vm.START_TIMEOUT_SECONDS)
+        self.assertLess(elapsed, vm.DRIVER_BUDGET_SECONDS)
+        self.assertEqual(posts, [("POST", f"/containers/{before['candidates'][role]['cid']}/start", b"")
+                                 for role in O.ROLES])
+        host.cli.assert_called_once()
+        native_result = json.loads((work / "result.json").read_bytes())
+        self.assertEqual((native_result["status"], native_result["reason"]), ("HELD", "R3_READBACK_TIMEOUT"))
+        self.assertEqual({key: native_result[key] for key in O.COUNTERS},
+                         {**O.COUNTERS, "dockerStartRequests": 2})
+        self.assertEqual(native_result["requestErrors"], [])
+        self.assertEqual(native_result["lastObservation"], after)
+        self.assertEqual({p.name for p in work.iterdir()}, {"operate-claim.json", "result.json"})
+        self.assertFalse((folder / "receipt.json").exists())
+        self.assertEqual(json.loads(driver.index.read_bytes())["done"], done)
+
+    def test_native_driver_uses_an_internal_budget_below_guest_watchdog(self):
+        import native_window as vm
+        import window_start as start
+
+        def entry(*_, **__):
+            self.assertLess(vm.cli.STOP_APPLY_SECONDS, vm.DRIVER_TIMEOUT_SECONDS)
+            for requested, expected in ((None, start.DRIVER_BUDGET_SECONDS),
+                                        (vm.cli.STOP_APPLY_SECONDS, vm.cli.STOP_APPLY_SECONDS)):
+                now = int(vm.time.time())
+                window = vm.cli.Window({"mode": "g3", "opensAt": now - 1, "closesAt": now + 1200}, budget_seconds=requested)
+                self.assertAlmostEqual(window.remaining(), expected, delta=1)
+                self.assertLess(expected, vm.DRIVER_TIMEOUT_SECONDS)
+
+        with patch.object(start.runpy, "run_path", side_effect=entry), patch.object(sys, "argv", []):
+            start.driver("g3-window.py", ["apply", "start"])
+
     def test_manifest_includes_real_sources_and_phase_scripts(self):
         suite, spec = contract("g3/nft-before-pointer-cas")
         self.assertEqual(spec["cases"]["nft-before-pointer-cas"], "reset")
         with tempfile.TemporaryDirectory() as temp:
             dest = Path(temp) / "scenario"
             manifest = dict(line.split("  ", 1)[::-1] for line in stage_suite(suite, dest).splitlines())
-            for name in ("pre.sh", "post.sh", "probe.sh", "migration-63l.sh", "migration_63l.py",
+            for name in ("pre.sh", "post.sh", "probe.sh", "migration-63l.sh", "migration_63l.py", "live_lifecycle.py",
+                         "native_window.py", "window_start.py", "signing.py", "source/ops/vps/readers/r3-status.py",
                          "delivery_check.py", "live_observer.py", "plan_trace.py", "compose_site.py",
                          "c_probe_fixture.py", "source/scripts/probe-semantic-provider-c.py"):
                 self.assertIn(name, manifest)
@@ -438,11 +811,16 @@ sys.path.insert(0, sys.argv[1])
 import observe
 observe.ROOT = Path(sys.argv[1])
 from migration_63l import BeforePointerCAS, InterruptedMigration
+from native_window import CASE, REBOOT_CAS_CASE, SIGNED_CASE, STEPS
+from live_lifecycle import lifecycle_state, retain
 from scenario import load_supervisor
 from live_observer import head
 from tools.semantic_lease_kernel_migration import g3_observer, site_composer
 from tools.semantic_provider_r3 import install_common
 assert callable(head) and callable(g3_observer.main)
+assert CASE == "g3/window-native-stage" and STEPS[-3:] == ("nft-review", "stop", "stage")
+assert SIGNED_CASE == "g3/window-native-signed"
+assert REBOOT_CAS_CASE == "g3/window-reboot-post-cas"
 assert callable(site_composer.main)
 if sys.platform == "win32":
     sys.modules["fcntl"] = types.ModuleType("fcntl")
@@ -450,6 +828,32 @@ else:
     from compose_site import run as compose
     assert callable(compose)
 assert callable(install_common.native_switch().custody)
+assert len(install_common.installed_runtime_hashes()) == 3
+rows = dict.fromkeys(("adapter", "southbound"), dict(
+    cid="cid", epoch=1, epochBoot="boot", epochHead="head", running=False, state="exited",
+    epochLive=False, epochState="DELETED", brokerState="CLEANED", pid=0, epochPid=100))
+stopped = dict(bootId="boot", head="head", generation=2, sequence=24, pointer="pointer",
+               wrapper="wrapper", fence=False, supervisor={"InvocationID": "unit"}, roles=rows,
+               status={"state": "WAITING", "authorizationSequence": 24},
+               journal={"state": "QUIESCED", "leaseAuthorized": False},
+               providerSets={"inet": {"provider_0": []}, "bridge": {"provider_0": []}},
+               roleTables={"adapter": [], "southbound": []})
+assert lifecycle_state(stopped, active=False)
+for failed in ({"epochState": "FAILED"}, {"brokerState": "PROTECTED"}, {"epochBoot": "old"}):
+    observed = dict(stopped, roles=dict(rows, southbound=dict(rows["southbound"], **failed)))
+    assert not lifecycle_state(observed, active=False)
+assert not retain(stopped, dict(stopped, supervisor={"InvocationID": "restart"}), advance=0)
+running_rows = {role: dict(row, epoch=2, running=True, state="running", epochLive=True,
+                           epochState="STARTED", brokerState="PROTECTED", pid=100)
+                for role, row in rows.items()}
+started = dict(stopped, roles=running_rows,
+               status={"state": "ACTIVE", "authorizationSequence": 24, "epochs": dict.fromkeys(rows, 2),
+                       "semanticEpoch": "peer"},
+               journal={"state": "LEASE_READY", "leaseAuthorized": True},
+               providerSets={"inet": {"provider_0": ["192.0.2.1"]}, "bridge": {"provider_0": ["192.0.2.1"]}},
+               roleTables=dict.fromkeys(rows, ["bridge", "inet"]))
+assert lifecycle_state(started, active=True) and retain(stopped, started, advance=1)
+assert not retain(stopped, dict(started, roles=dict(running_rows, adapter=rows["adapter"])), advance=1)
 from c_probe_fixture import ENTRYPOINT
 assert ENTRYPOINT.is_file()
 module = load_supervisor(observe.ROOT / "source")
@@ -461,6 +865,37 @@ except BeforePointerCAS as cut:
 else:
     raise AssertionError("CAS cut not triggered")
 """, str(dest)], check=True, timeout=30)
+
+    def test_same_boot_receipt_does_not_inherit_the_reboot_pass(self):
+        pre = {"phase": "pre", "bootId": FIRST, "checks": {"stop": True}}
+        post = {"phase": "post", "bootId": FIRST, "checks": {"start": True}}
+        boots = {"pre": FIRST, "post": FIRST}
+        self.assertTrue(evaluate(pre, post, boots, same_boot=True)["passed"])
+        self.assertFalse(evaluate(pre, post, boots)["passed"])
+        self.assertFalse(evaluate(pre, {**post, "bootId": SECOND}, {**boots, "post": SECOND},
+                                  same_boot=True)["passed"])
+
+    def test_offline_lifecycle_requires_a_pinned_standalone_image(self):
+        import os
+
+        with patch.dict(os.environ, {}, clear=True), patch("harness.run") as qemu:
+            with self.assertRaisesRegex(ValueError, "VM_LIVE_FIXTURE_REQUIRED"):
+                offline_base()
+            qemu.assert_not_called()
+        with tempfile.TemporaryDirectory() as temp:
+            image = Path(temp) / "fixture.qcow2"
+            image.write_bytes(b"fixture")
+            digest = hashlib.sha256(image.read_bytes()).hexdigest()
+            with patch.dict(os.environ, VM_LIFECYCLE_IMAGE=str(image), VM_LIFECYCLE_IMAGE_SHA256=digest), \
+                    patch("harness.run") as qemu:
+                qemu.return_value.stdout = b'{"format":"qcow2","backing-filename":"base.qcow2"}'
+                with self.assertRaisesRegex(ValueError, "VM_LIVE_FIXTURE_IMAGE_MUST_BE_STANDALONE_QCOW2"):
+                    offline_base()
+                qemu.return_value.stdout = b'{"format":"qcow2"}'
+                self.assertEqual(offline_base(), (image.resolve(), digest))
+                image.write_bytes(b"changed")
+                with self.assertRaisesRegex(ValueError, "VM_LIVE_FIXTURE_IMAGE_HASH"):
+                    offline_base()
 
     def test_ssh_reads_before_post_effects_and_after_them(self):
         _, spec = contract("g3/revoked-head")

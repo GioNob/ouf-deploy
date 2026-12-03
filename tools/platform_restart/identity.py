@@ -8,13 +8,9 @@ import stat
 import subprocess
 
 if __package__ == "platform_restart":  # Installed archive or staged operator entry point.
-    from module_release.contract import Held as ReleaseHeld
-    from module_release.frame import (REVIEWED_PLAN_LABEL, OpenHistory, provenance_labels, release_reviews, request, snapshot,
-                                      terminal_baseline, terminal_history, terminal_kind)
+    from module_release.frame import provenance_labels, request, snapshot
 else:
-    from ..module_release.contract import Held as ReleaseHeld
-    from ..module_release.frame import (REVIEWED_PLAN_LABEL, OpenHistory, provenance_labels, release_reviews, request, snapshot,
-                                       terminal_baseline, terminal_history, terminal_kind)
+    from ..module_release.frame import provenance_labels, request, snapshot
 from .profile import Held, canonical, custody, require, sha, unique, validate_command
 
 RUN = re.compile(r"[1-9][0-9]{0,19}")
@@ -92,76 +88,179 @@ def verify_signature(binding, receipt, kind, context, *, required=True):
 
 
 def module_history(state, journal, module, profile=None):
-    if os.path.lexists(journal / (module + ".lock")):
-        raise OpenTransaction("module-lock")
+    """Select the receipt that owns the live module under the boot locks.
+
+    A retained module lock means the producer may still have work to do
+    after publishing the terminal JSON. Only consider history once that
+    lock has been detached.
+    """
+    if os.path.lexists(journal / f"{module}.lock"):
+        raise OpenTransaction(residue="module-lock")
+    container = profile["container"] if profile else None
+    signing_required = bool(profile and profile.get("receiptSigning"))
     try:
+        # Use the same durable review and receipt rules as the producer,
+        # with the boot reader enforcing custody on every journal read.
         reviews = release_reviews(state, module, read)
-        return terminal_history(state, journal, module, profile["container"] if profile else None, read, reviews,
-                                signing_required=bool(profile and profile.get("receiptSigning")))
-    except OpenHistory as exc:
-        raise OpenTransaction(exc.residue) from None
-    except ReleaseHeld as exc:
-        if str(exc) == "RELEASE_TRANSACTION_OPEN":
+        return terminal_history(
+            state,
+            journal,
+            module,
+            container,
+            read,
+            reviews,
+            signing_required=signing_required,
+        )
+    except OpenHistory as error:
+        raise OpenTransaction(error.residue) from None
+    except ReleaseHeld as error:
+        if str(error) == "RELEASE_TRANSACTION_OPEN":
             raise OpenTransaction("approval") from None
-        raise Held(str(exc)) from None
+        raise Held(str(error)) from None
 
 
-def ready_head(state, module, source, plan, receipt):
-    tip = read(state / ("module-" + module + ".ready"))
-    require(RUN.fullmatch(tip["run"]) and tip["phase"] in ("apply", "migrate") and tip["planSha256"] == source,
-            "MODULE_RECEIPT_DRIFT")
+def ready_head(state, module, source, plan, receipt) -> None:
+    """Check that the READY pointer selects an approved publishing phase."""
+    pointer = read(state / f"module-{module}.ready")
+    run_id = pointer["run"]
+    phase = pointer["phase"]
+    require(
+        RUN.fullmatch(run_id)
+        and phase in ("apply", "migrate")
+        and pointer["planSha256"] == source,
+        "MODULE_RECEIPT_DRIFT",
+    )
     try:
-        reviews = release_reviews(state, module, read).get(source, [])
-        require(any(run.name == tip["run"] and phase == tip["phase"] for run, phase, _ in reviews),
-                "MODULE_APPROVAL_DRIFT")
-    except ReleaseHeld as exc:
-        raise Held(str(exc)) from None
+        review_index = release_reviews(state, module, read)
+        selected_reviews = review_index.get(source, [])
+        require(
+            any(run.name == run_id and approved_phase == phase
+                for run, approved_phase, _ in selected_reviews),
+            "MODULE_APPROVAL_DRIFT",
+        )
+    except ReleaseHeld as error:
+        raise Held(str(error)) from None
 
 
-def module_gate(identity, state, profile, transaction, name, live, docker, context):
-    module = identity["module"]
-    journal = Path(identity["journalRoot"])
-    require(Path(profile["journal"]) == journal and profile["container"] == name, "MODULE_PROFILE_DRIFT")
-    plan, path = transaction
-    source = path.parent.name
-    receipt = read(path)
-    kind = terminal_kind(path.stem, receipt)
-    returning = kind != "ready"
-    context.update(planSha256=source, terminal=path.name)
-    binding = identity.get("receiptSigning")
-    require((binding or {}).get("publicKey") == profile.get("receiptSigning", {}).get("publicKey"),
-            "SIGNATURE_BINDING_CHANGED")
-    # T2's reviewed path publishes a signed READY and can produce an unsigned return.
-    reviewed_return = kind == "return" and plan.get("createPlanLabel") == REVIEWED_PLAN_LABEL
-    verify_signature(binding, path, kind, context, required=not reviewed_return)
-    baseline = read(path.parent / "baseline.private.json")
-    require(baseline["Name"] == "/" + name, "MODULE_BASELINE_DRIFT")
-    if returning:
-        cid, image = baseline["Id"], plan["oldImage"]
-    else:
-        ready_head(state, module, source, plan, receipt)
-        cid, image = receipt["successorCid"], plan["ci"]["imageId"]
-    require(cid == live["Id"], "RELEASE_CID_MISMATCH")
-    require(image == live["Image"], "RELEASE_IMAGE_MISMATCH")
-    predecessor = None if "Config" in baseline else docker.release_frame(baseline["Id"])
+def module_signature(identity, profile, plan, path, kind, context):
+    """Require the configured signer for the selected terminal evidence."""
+    signer = identity.get("receiptSigning")
+    configured_key = profile.get("receiptSigning", {}).get("publicKey")
+    require(
+        (signer or {}).get("publicKey") == configured_key,
+        "SIGNATURE_BINDING_CHANGED",
+    )
+    # A return from the reviewed T2 producer may predate signed returns.
+    # An existing detached signature is still verified in that case.
+    legacy_return = (
+        kind == "return"
+        and plan.get("createPlanLabel") == REVIEWED_PLAN_LABEL
+    )
+    verify_signature(
+        signer,
+        path,
+        kind,
+        context,
+        required=not legacy_return,
+    )
+
+
+def module_launch(plan, baseline, profile, image, docker):
+    """Rebuild the approved CREATE request without persisting private inputs."""
+    reviewed = "candidateReview" in plan
+    candidate = profile["candidate"] if reviewed else None
+    labels = provenance_labels({**profile, "ci": plan["ci"]})
+    defaults = docker.image_defaults(image) if candidate else None
+    approved = request(
+        baseline,
+        image,
+        labels,
+        candidate=candidate,
+        image_defaults=defaults,
+    )
+    require(
+        digest(approved) == plan["requestSha256"],
+        "MODULE_CREATE_DRIFT",
+    )
+    if reviewed:
+        commands = plan["candidateReview"]
+        require(
+            commands["predecessorCmdSha256"] == digest(baseline["Config"]["Cmd"])
+            and commands["candidateCmdSha256"] == digest(approved["Cmd"]),
+            "RELEASE_COMMAND_MISMATCH",
+        )
+    entry, command = approved["Entrypoint"], approved["Cmd"]
+    return entry, command
+
+
+def module_gate(identity, state, profile, selected, name, live, docker, context):
+    """Bind the selected terminal receipt to the launch command."""
+    require(
+        Path(profile["journal"]) == Path(identity["journalRoot"])
+        and profile["container"] == name,
+        "MODULE_PROFILE_DRIFT",
+    )
+    plan, terminal = selected
+    source = terminal.parent.name
+    receipt = read(terminal)
+    kind = terminal_kind(terminal.stem, receipt)
+    context.update(planSha256=source, terminal=terminal.name)
+    module_signature(identity, profile, plan, terminal, kind, context)
+
+    saved = read(terminal.parent / "baseline.private.json")
+    require(saved["Name"] == f"/{name}", "MODULE_BASELINE_DRIFT")
+    if kind == "ready":
+        ready_head(state, identity["module"], source, plan, receipt)
+        expected_cid = receipt["successorCid"]
+        expected_image = plan["ci"]["imageId"]
+    elif kind != "ready":
+        expected_cid = saved["Id"]
+        expected_image = plan["oldImage"]
+    require(expected_cid == live["Id"], "RELEASE_CID_MISMATCH")
+    require(expected_image == live["Image"], "RELEASE_IMAGE_MISMATCH")
+
+    # Historical records can omit the private launch configuration.
+    # In that case bind the saved facts to the retained predecessor.
+    predecessor = None
+    if "Config" not in saved:
+        predecessor = docker.release_frame(saved["Id"])
     try:
-        baseline = terminal_baseline(plan, baseline, name, predecessor)
-    except ReleaseHeld as exc:
-        raise Held(str(exc)) from None
-    if returning:
-        return baseline["Config"]["Entrypoint"], baseline["Config"]["Cmd"]
+        baseline = terminal_baseline(
+            plan,
+            saved,
+            name,
+            predecessor,
+        )
+    except ReleaseHeld as error:
+        raise Held(str(error)) from None
+    if kind != "ready":
+        config = baseline["Config"]
+        return config["Entrypoint"], config["Cmd"]
+    return module_launch(plan, baseline, profile, expected_image, docker)
 
-    # execute() journals the digest, not the private CREATE body. Rebuild that
-    # body with the producer's builder and the CI coordinates of this release.
-    candidate = profile["candidate"] if "candidateReview" in plan else None
-    approved = request(baseline, image, provenance_labels({**profile, "ci": plan["ci"]}),
-                       candidate=candidate, image_defaults=docker.image_defaults(image) if candidate else None)
-    require(digest(approved) == plan["requestSha256"], "MODULE_CREATE_DRIFT")
-    if "candidateReview" in plan:
-        review = plan["candidateReview"]
-        require(review["predecessorCmdSha256"] == digest(baseline["Config"]["Cmd"])
-                and review["candidateCmdSha256"] == digest(approved["Cmd"]), "RELEASE_COMMAND_MISMATCH")
-    return approved["Entrypoint"], approved["Cmd"]
+
+def module_transaction(root, state, journal, module):
+    """Read the profile and select its history under the same boot locks."""
+    profile = read(root / "profile.json")["modules"][module]
+    return profile, module_history(state, journal, module, profile)
+
+
+if __package__ == "platform_restart":
+    from module_release.contract import Held as ReleaseHeld
+    from module_release.frame import (
+        REVIEWED_PLAN_LABEL,
+        OpenHistory,
+        release_reviews, terminal_baseline,
+        terminal_history, terminal_kind,
+    )
+else:
+    from ..module_release.contract import Held as ReleaseHeld
+    from ..module_release.frame import (
+        REVIEWED_PLAN_LABEL,
+        OpenHistory,
+        release_reviews, terminal_baseline,
+        terminal_history, terminal_kind,
+    )
 
 
 def semantic_gate(state, name, context):
@@ -218,8 +317,7 @@ def resolve(gate, name, row, docker, context):
         if module:
             journal = Path(identity["journalRoot"])
             custody(journal, stat.S_ISDIR)
-            profile = read(root / "profile.json")["modules"][identity["module"]]
-            transaction = module_history(state, journal, identity["module"], profile)
+            transaction = module_transaction(root, state, journal, identity["module"])
         else:
             for marker in ("forward", "return", "forward-stage", "return-stage"):
                 if os.path.lexists(state / marker):
@@ -228,11 +326,12 @@ def resolve(gate, name, row, docker, context):
         require(row is not None, "MISSING_CONTAINER")
         live = docker.release_launch(row["cid"])
         require(live["Name"] == "/" + name and live["Id"] == row["cid"], "RELEASE_CID_MISMATCH")
+        policy = transaction[0] if module else read(root / "profile.json")
         if module:
+            profile, transaction = policy, transaction[1]
             require(profile["dockerSocket"] == docker.cfg["dockerSocket"], "MODULE_PROFILE_DRIFT")
             entry, cmd = module_gate(identity, state, profile, transaction, name, live, docker, context)
         else:
-            policy = read(root / "profile.json")
             require(policy["socket"] == docker.cfg["dockerSocket"] and policy["originalProfile"]["containerName"] == name,
                     "SEMANTIC_PROFILE_DRIFT")
             require(cid == live["Id"], "RELEASE_CID_MISMATCH")

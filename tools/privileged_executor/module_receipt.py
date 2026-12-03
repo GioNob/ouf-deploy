@@ -1,5 +1,4 @@
 """Detached Ed25519 signatures over immutable terminal module receipts."""
-import os
 from pathlib import Path
 import subprocess
 
@@ -28,6 +27,26 @@ def signing_key(binding):
     return private
 
 
+def attest(binding, directory, *, issue=False, name="receipt"):
+    public = terminal_signer(binding, name)
+    receipt = trusted(directory / (name + ".json"), private=True)
+    sigfile = directory / (name + ".ed25519")
+    command = [str(trusted(Path(OPENSSL))), "pkeyutl", "-rawin", "-in", str(receipt)]
+    options = dict(stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+    if issue and not sigfile.exists():
+        private = signing_key(binding)
+        res = subprocess.run([*command, "-sign", "-inkey", str(private)], stdout=subprocess.PIPE, **options)
+        require(res.returncode == 0 and len(res.stdout) == 64, "MODULE_RECEIPT_SIGN_FAILED")
+        save_bytes(sigfile, res.stdout)
+    check_signature_file(sigfile)
+    res = subprocess.run([*command, "-verify", "-pubin", "-keyform", "DER", "-inkey", str(public),
+                          "-sigfile", str(sigfile)], stdout=subprocess.DEVNULL, **options)
+    require(res.returncode == 0, "MODULE_RECEIPT_SIGNATURE_INVALID")
+
+
+import os
+
+
 TERMINAL = ("receipt", "return-receipt")
 
 
@@ -43,21 +62,11 @@ def verify(binding, directory, name):
         attest(binding, directory, name=name)
 
 
-def attest(binding, directory, *, issue=False, name="receipt"):
-    # READY and automatic compensation sign receipt.json; a reviewed return signs return-receipt.json.
+def terminal_signer(binding, name):
     require(name in TERMINAL, "MODULE_RECEIPT_NAME")
-    public = public_key(binding)
-    receipt = trusted(directory / (name + ".json"), private=True)
-    sigfile = directory / (name + ".ed25519")
-    command = [str(trusted(Path(OPENSSL))), "pkeyutl", "-rawin", "-in", str(receipt)]
-    options = dict(stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
-    if issue and not sigfile.exists():
-        private = signing_key(binding)
-        res = subprocess.run([*command, "-sign", "-inkey", str(private)], stdout=subprocess.PIPE, **options)
-        require(res.returncode == 0 and len(res.stdout) == 64, "MODULE_RECEIPT_SIGN_FAILED")
-        save_bytes(sigfile, res.stdout)
-    require(sigfile.is_file(), "MODULE_RECEIPT_SIGNATURE_REQUIRED")
-    require(trusted(sigfile, private=True).stat().st_size == 64, "MODULE_RECEIPT_SIGNATURE_INVALID")
-    res = subprocess.run([*command, "-verify", "-pubin", "-keyform", "DER", "-inkey", str(public),
-                          "-sigfile", str(sigfile)], stdout=subprocess.DEVNULL, **options)
-    require(res.returncode == 0, "MODULE_RECEIPT_SIGNATURE_INVALID")
+    return public_key(binding)
+
+
+def check_signature_file(path):
+    require(path.is_file(), "MODULE_RECEIPT_SIGNATURE_REQUIRED")
+    require(trusted(path, private=True).stat().st_size == 64, "MODULE_RECEIPT_SIGNATURE_INVALID")

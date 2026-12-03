@@ -13,6 +13,10 @@ on:
       - 'scripts/observe-semantic-lease-kernel-g3.py'
       - 'tests/test_semantic_lease_kernel_g3_site_composer.py'
       - 'docs/OUF_G3_VM_QUALIFICATION.md'
+      - 'docs/OUF_G3_WINDOW_DRIVER.md'
+      - 'scripts/g3-window.py'
+      - 'tools/semantic_g3_window/**'
+      - 'tests/test_g3_window_driver.py'
       - 'scripts/compose-semantic-lease-kernel-g3.py'
       - 'tools/semantic_lease_kernel_migration/**'
       - 'tools/semantic_provider_c/probe.py'
@@ -60,6 +64,31 @@ jobs:
           - g3/live-observer
           - g3/same-boot-replacement
           - g3/compose-site
+          - g3/window-native-stage
+          - g3/window-native-signed
+          - g3/window-reboot-post-cas
+          - g3/window-forward
+          - g3/window-r1
+          - g3/window-qualification-r1
+          - g3/window-r2
+          - g3/window-r2-active
+          - g3/window-r3
+          - g3/window-reboot
+          - g3/window-reboot-signed
+          - g3/window-double
+          - g3/window-expiry
+          - g3/window-inhibited
+          - g3/window-cut-before-issue-claim
+          - g3/window-cut-after-issue-claim
+          - g3/window-cut-before-sign
+          - g3/window-cut-after-sign
+          - g3/window-cut-before-cas
+          - g3/window-cut-after-cas
+          - g3/window-cut-before-issue-receipt
+          - g3/window-cut-after-issue-receipt
+          - g3/window-cut-after-start-receipt
+          - g3/window-cut-before-driver-receipt
+          - g3/window-cut-after-driver-receipt
     env:
       SCENARIO: ${{ matrix.scenario }}
       APT_PACKAGES: qemu-system-x86 qemu-utils cloud-image-utils genisoimage debian-keyring acl
@@ -68,12 +97,15 @@ jobs:
         with:
           persist-credentials: false
       - name: Select ephemeral directories
-        id: cache_keys
         shell: bash
         run: |
           mkdir -m 700 "$RUNNER_TEMP/g3-vm" "$RUNNER_TEMP/receipts"
           echo "VM_WORK=$RUNNER_TEMP/g3-vm" >> "$GITHUB_ENV"
           echo "VM_RESULTS=$RUNNER_TEMP/receipts" >> "$GITHUB_ENV"
+      - name: Select hosted cache keys
+        id: cache_keys
+        shell: bash
+        run: |
           image_sha512=$(bash tests/vm/fetch-image.sh --sha512)
           packages_sha256=$(printf '%s\n' "$APT_PACKAGES" | sha256sum | cut -d ' ' -f1)
           echo "image=g3-vm-qcow2-$image_sha512" >> "$GITHUB_OUTPUT"
@@ -81,6 +113,7 @@ jobs:
       - name: Verify offline harness, delivery, observer and composer
         run: |
           python3 -I -B -m unittest discover -s tests -p 'test_g3_vm_harness.py'
+          python3 -I -B -m unittest discover -s tests -p 'test_g3_window_driver.py'
           python3 -I -B -m unittest discover -s tests -p 'test_r3_g3_delivery.py'
           sudo python3 -I -B -m unittest discover -s tests -p 'test_semantic_lease_kernel_g3_observer.py'
           python3 -I -B -m unittest discover -s tests -p 'test_semantic_lease_kernel_g3_site_composer.py'
@@ -137,7 +170,7 @@ jobs:
         with:
           path: ${{ env.VM_WORK }}/apt-cache/*.deb
           key: ${{ steps.cache_keys.outputs.packages }}
-      - name: Exercise two guest boots
+      - name: Exercise guest scenario
         timeout-minutes: 20
         run: bash tests/vm/run-scenario.sh "$SCENARIO"
       - name: Report checks

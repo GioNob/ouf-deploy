@@ -95,6 +95,22 @@ class Review(unittest.TestCase):
         with self.assertRaisesRegex(mandate.Held, "RETURN_CONFIRMATION_FIELD"):
             mandate.validate(dict(req, confirmNoReturn="true"), self.cfg)
 
+    def test_compensation_requires_protected_apply_and_has_no_sign_phase(self):
+        req = dict(self.req, release="next", direction="compensate", failureRun=mandate.PARTIAL_STOP_RUN,
+                   claimSha256="a" * 64)
+        req["digest"] = mandate.intent(req)
+        self.invoke(req)
+        for fields in [{"phase": "sign"}, {"failureRun": "123"}, {"queue": "inventory"}]:
+            with self.assertRaisesRegex(mandate.Held, "PARTIAL_STOP_REQUEST_SCOPE"):
+                mandate.validate({**req, **fields}, self.cfg)
+        apply = dict(req, phase="apply", digest="b" * 64)
+        with patch.object(mandate, "check_r3_window"):
+            with patch.object(self, "reviews", []):
+                with self.assertRaisesRegex(mandate.Held, "EXACT_HUMAN_REVIEW_REQUIRED"):
+                    self.invoke(apply)
+            self.invoke(apply)
+        self.assertEqual(store.read(self.state / req["run"] / "approvals"), ["apply"])
+
     def test_database_migration_workflow_and_single_approval(self):
         self.cfg["semanticDatabase"] = {}
         req = {k: v for k, v in self.req.items() if k not in ("direction", "queue")}
@@ -737,15 +753,16 @@ class Protocol(unittest.TestCase):
 
     def test_workflow_intent_matches_protocol(self):
         import yaml
-        wf = yaml.safe_load((ROOT / mandate.WORKFLOW).read_text())
+        wf = yaml.safe_load((ROOT / mandate.WORKFLOW).read_text(encoding="utf-8"))
         jobs = wf["jobs"]
         self.assertIs(wf[True]["workflow_dispatch"]["inputs"]["worker_proof"]["default"], False)
         self.assertEqual(jobs["proof"]["needs"], "sign")
         self.assertEqual(jobs["proof"]["if"], "${{ !cancelled() && needs.sign.result == 'success' && "
                          "inputs.worker_proof && inputs.direction == 'forward' }}")
         self.assertEqual(jobs["migrate"]["needs"], "apply")
-        self.assertEqual(jobs["migrate"]["if"], "needs.apply.outputs.migration == 'true'")
+        self.assertEqual(jobs["migrate"]["if"], "inputs.direction != 'compensate' && needs.apply.outputs.migration == 'true'")
         self.assertEqual(jobs["sign"]["needs"], ["apply", "migrate"])
+        self.assertIn("inputs.direction != 'compensate'", jobs["sign"]["if"])
         for phase in mandate.PHASES:
             job = jobs[phase]
             if phase == "plan":
@@ -773,6 +790,12 @@ class Protocol(unittest.TestCase):
             req["release"] = "next"
             self.assertIn(mandate.intent(req), Path(d, "summary").read_text())
             self.assertEqual(jobs["apply"]["needs"], "plan")
+            with patch.dict(os.environ, {**env, "RELEASE": "next", "DIRECTION": "compensate",
+                                         "WORKER_PROOF": "false", "FAILURE_RUN": mandate.PARTIAL_STOP_RUN,
+                                         "FAILURE_CLAIM_SHA256": "a" * 64}):
+                exec(compile(code, "intent", "exec"), {})
+            req.update(direction="compensate", failureRun=mandate.PARTIAL_STOP_RUN, claimSha256="a" * 64)
+            self.assertIn(mandate.intent(req), Path(d, "summary").read_text())
 
 
 class RoundTrip(unittest.TestCase):

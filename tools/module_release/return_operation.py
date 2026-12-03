@@ -7,42 +7,8 @@ from . import postgres
 from .contract import SHA, digest, matches, require
 from .frame import snapshot, verify_terminal
 from .recovery import verify_stop_claim
-from .operation import (Docker, checked_generation, close_receipt, database_baseline, load_predecessor, read as journal_read, read_file, ready, reason,
-                        record, restore, retained, unlock_module, verify_database, verify_flyway_return,
-                        verify_never_started)
-
-
-def completed_return(profile, rt, root):
-    """Verify the immutable receipt, its journals and the restored service without effects."""
-    receipt = journal_read(root, "return-receipt.json")
-    plan = journal_read(root, "plan.json")
-    require(plan["profileSha256"] == profile_binding(profile, plan), "RETURN_PLAN_CHANGED")
-    old = load_predecessor(profile, rt, root)
-    require(snapshot(old, recorded=True) == plan["oldFrameSha256"], "RETURN_BASELINE_CHANGED")
-    verify_terminal(root, "return-receipt", receipt, profile["module"], profile["container"], read_file, predecessor=old, profile=profile)
-    successor = journal_read(root, "created.json")["cid"] if (root / "created.json").is_file() else None
-    doc = rt.inspect(profile["container"])
-    require(doc["Id"] == receipt["restoredCid"] == plan["oldCid"] and doc["State"]["Running"]
-            and ready(rt, doc, profile["readiness"]), "RETURN_READINESS_CHANGED")
-    if (root / "restore-start.json").is_file():
-        require(journal_read(root, "restore-generation.json") == {"generation": snapshot(doc)},
-                "TERMINAL_GENERATION_CHANGED")
-    else:
-        require(snapshot(doc, recorded=True) == plan["oldFrameSha256"], "TERMINAL_GENERATION_CHANGED")
-    failed = rt.inspect(profile["failedName"], missing=True)
-    if successor:
-        require(failed and failed["Id"] == successor and not failed["State"]["Running"] and
-                not failed["NetworkSettings"]["Networks"], "PARK_UNCONFIRMED")
-    else:
-        require(failed is None, "CUSTODY_NAME_OCCUPIED")
-    if is_batch_return(profile):
-        forward = journal_read(root, "receipt.json")
-        batch_return_guard(profile, rt, old, successor, root, plan, forward)()
-    else:
-        verify_database(profile, rt, old, root)
-    verify_flyway_return(profile, rt, old, root)
-    return receipt, old
-
+from .operation import (Docker, checked_generation, database_baseline, load_predecessor, read as journal_read, reason,
+                        record, restore, retained, unlock_module, verify_flyway_return, verify_never_started)
 
 # Image ID qualified in the MCP D-080 predecessor-return workflow.
 MCP_123_IMAGE = "sha256:c6ef9f9e168653d37165a1472209050733af123180315489fd7f700e08c4e2ad"
@@ -74,7 +40,6 @@ def batch_return_guard(profile, rt, old, cid, root, plan, receipt):
             "MCP_BATCH_MIGRATION_UNPROVEN")
     baseline = database_baseline(lambda: journal_read(root, "database.private.json"))
     require(digest(baseline) == plan["databaseSha256"], "RETURN_BASELINE_CHANGED")
-
     def observe():
         value = rt.database(old, batch_return=True)
         postgres.verify_state(postgres.observed_state(value), baseline, migration, migrated=True)
@@ -126,30 +91,18 @@ def run(profile, stamp, runtime=None, *, recover=False, seal=None):
 
     def read(name):
         return json.loads((root / name).read_bytes())
-
-    result = {"planSha256": stamp, "status": "HELD"}
-    if profile["module"] == "onboarding":
-        try:
-            forward = journal_read(root, "receipt.json")
-        except (OSError, ValueError):
-            forward = None
-        if not isinstance(forward, dict) or forward.get("status") != "READY":
-            return dict(result, reason="RETURN_READY_REQUIRED")
-
-    resuming = interrupted = False
+    result = return_start(profile, root, stamp)
+    if "reason" in result:
+        return result
     try:
-        lock.mkdir(mode=0o700)
+        resuming, interrupted = claim_return_lock(lock)
     except FileExistsError:
-        owned = recover and (lock / "owner.json").is_file() and journal_read(lock, "owner.json") == {"planSha256": stamp}
-        if owned and (root / "return-intent.json").is_file() and (root / "return-receipt.json").is_file():
-            receipt, old = completed_return(profile, runtime or Docker(profile), root)
-            close_receipt(profile, root, "return-receipt", receipt, seal, old)
-            unlock_module(lock)
-            return receipt
-        resuming = (root / "return-intent.json").is_file()
-        interrupted = (profile["module"] != "onboarding" and "flyway" in profile["migration"]
-                       and not (root / "receipt.json").exists())
-        if not (owned and (resuming or interrupted) and not (root / "return-receipt.json").exists()):
+        resuming, interrupted, owned = return_recovery(profile, root, lock, stamp, recover)
+        terminal = root / "return-receipt.json"
+        if owned and resuming and terminal.is_file():
+            # Re-attest the existing receipt and finish the interrupted commit.
+            return finish_completed_return(profile, runtime, root, lock, seal)
+        if terminal.exists() or not (owned and (resuming or interrupted)):
             return dict(result, reason="OPERATION_IN_PROGRESS_OR_INTERRUPTED")
     unlock = not (resuming or interrupted)
     try:
@@ -214,9 +167,7 @@ def run(profile, stamp, runtime=None, *, recover=False, seal=None):
             close_receipt(profile, root, "return-receipt", result, seal, old)
         unlock = result["status"] == "ROLLED_BACK"
     except Exception as exc:
-        if result["status"] == "ROLLED_BACK":
-            raise
-        result["reason"] = reason(exc)
+        hold_return(result, exc)
     finally:
         if unlock:
             unlock_module(lock)
@@ -238,3 +189,81 @@ def run(profile, stamp, runtime=None, *, recover=False, seal=None):
 
 from .public_output import migration_binding, profile_binding, release_output
 run = release_output(run)
+
+
+from .operation import close_receipt, read_file, ready, verify_database
+
+
+def completed_return(profile, rt, root):
+    """Verify the immutable receipt, its journals and the restored service without effects."""
+    receipt = journal_read(root, "return-receipt.json")
+    plan = journal_read(root, "plan.json")
+    require(plan["profileSha256"] == profile_binding(profile, plan), "RETURN_PLAN_CHANGED")
+    old = load_predecessor(profile, rt, root)
+    require(snapshot(old, recorded=True) == plan["oldFrameSha256"], "RETURN_BASELINE_CHANGED")
+    verify_terminal(root, "return-receipt", receipt, profile["module"], profile["container"], read_file, predecessor=old, profile=profile)
+    successor = journal_read(root, "created.json")["cid"] if (root / "created.json").is_file() else None
+    doc = rt.inspect(profile["container"])
+    require(doc["Id"] == receipt["restoredCid"] == plan["oldCid"] and doc["State"]["Running"]
+            and ready(rt, doc, profile["readiness"]), "RETURN_READINESS_CHANGED")
+    if (root / "restore-start.json").is_file():
+        require(journal_read(root, "restore-generation.json") == {"generation": snapshot(doc)},
+                "TERMINAL_GENERATION_CHANGED")
+    else:
+        require(snapshot(doc, recorded=True) == plan["oldFrameSha256"], "TERMINAL_GENERATION_CHANGED")
+    failed = rt.inspect(profile["failedName"], missing=True)
+    if successor:
+        require(failed and failed["Id"] == successor and not failed["State"]["Running"] and
+                not failed["NetworkSettings"]["Networks"], "PARK_UNCONFIRMED")
+    else:
+        require(failed is None, "CUSTODY_NAME_OCCUPIED")
+    if is_batch_return(profile):
+        forward = journal_read(root, "receipt.json")
+        batch_return_guard(profile, rt, old, successor, root, plan, forward)()
+    else:
+        verify_database(profile, rt, old, root)
+    verify_flyway_return(profile, rt, old, root)
+    return receipt, old
+
+
+def return_ready(profile, root):
+    if profile["module"] != "onboarding":
+        return True
+    try:
+        receipt = journal_read(root, "receipt.json")
+    except (OSError, ValueError):
+        return False
+    return isinstance(receipt, dict) and receipt.get("status") == "READY"
+
+
+def return_recovery(profile, root, lock, stamp, recover):
+    owned = recover and (lock / "owner.json").is_file() and journal_read(lock, "owner.json") == {"planSha256": stamp}
+    resuming = (root / "return-intent.json").is_file()
+    interrupted = (profile["module"] != "onboarding" and "flyway" in profile["migration"]
+                   and not (root / "receipt.json").exists())
+    return resuming, interrupted, owned
+
+
+def finish_completed_return(profile, runtime, root, lock, seal):
+    receipt, old = completed_return(profile, runtime or Docker(profile), root)
+    close_receipt(profile, root, "return-receipt", receipt, seal, old)
+    unlock_module(lock)
+    return receipt
+
+
+def hold_return(result, exc):
+    if result["status"] == "ROLLED_BACK":
+        raise exc
+    result["reason"] = reason(exc)
+
+
+def claim_return_lock(lock):
+    lock.mkdir(mode=0o700)
+    return False, False
+
+
+def return_start(profile, root, stamp):
+    result = {"planSha256": stamp, "status": "HELD"}
+    if not return_ready(profile, root):
+        result["reason"] = "RETURN_READY_REQUIRED"
+    return result

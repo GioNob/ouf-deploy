@@ -16,6 +16,11 @@ sys.path.insert(0, str(ROOT))
 from receipts import boot_id, contract, receipt
 
 
+R2_FINALIZE_CASES = {"g3/window-native-signed", "g3/window-reboot-post-cas"}
+LIVE_LIFECYCLE = "g3/window-live-lifecycle"
+DELIVERY_CASES = {"g3/nft-before-pointer-cas", "g3/window-native-stage", LIVE_LIFECYCLE} | R2_FINALIZE_CASES
+
+
 def wait_boot(probe, previous, timeout, clock=time.monotonic, sleep=time.sleep):
     deadline = clock() + timeout
     while (remaining := deadline - clock()) > 0:
@@ -30,25 +35,49 @@ def run(*args, **kwargs):
     return subprocess.run(args, check=True, **kwargs)
 
 
+def offline_base():
+    path = os.environ.get("VM_LIFECYCLE_IMAGE")
+    expected = os.environ.get("VM_LIFECYCLE_IMAGE_SHA256")
+    if not path or not expected:
+        raise ValueError("VM_LIVE_FIXTURE_REQUIRED: set VM_LIFECYCLE_IMAGE and VM_LIFECYCLE_IMAGE_SHA256")
+    image = Path(path).resolve(strict=True)
+    with image.open("rb") as stream:
+        actual = hashlib.file_digest(stream, "sha256").hexdigest()
+    if actual != expected:
+        raise ValueError("VM_LIVE_FIXTURE_IMAGE_HASH")
+    info = json.loads(run("qemu-img", "info", "--output=json", image, capture_output=True, timeout=30).stdout)
+    if (info["format"] != "qcow2" or "backing-filename" in info
+            or "data-file" in info.get("format-specific", {}).get("data", {})):
+        raise ValueError("VM_LIVE_FIXTURE_IMAGE_MUST_BE_STANDALONE_QCOW2")
+    return image, actual
+
+
 @contextmanager
-def guest(work, results):
+def guest(work, results, *, offline=None):
     key = work / "identity"
     run("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "g3-vm", "-f", key)
     config = (ROOT / "cloud-init.yml").read_text()
+    if offline is not None:
+        # The offline base contains its own Engine and guest packages.
+        config = config.split("package_update:", 1)[0]
     (work / "user-data").write_text(config.replace("@PUBLIC_KEY@", Path(str(key) + ".pub").read_text().strip()))
     (work / "meta-data").write_text("instance-id: g3-vm\nlocal-hostname: vmtest\n")
     run("cloud-localds", "seed.img", "user-data", "meta-data", cwd=work)
+    base = ("debian-13-generic-amd64.qcow2", "10G") if offline is None else (offline[0],)
     run("qemu-img", "create", "-q", "-f", "qcow2", "-F", "qcow2", "-b",
-        "debian-13-generic-amd64.qcow2", "guest.qcow2", "10G", cwd=work)
+        base[0], "guest.qcow2", *base[1:], cwd=work)
     kvm = os.access("/dev/kvm", os.R_OK | os.W_OK)
     accel = "kvm" if kvm else "tcg"
     boot_timeout = 150 if kvm else 330
     provenance = {"accelerator": accel, "bootTimeoutSeconds": boot_timeout,
                   "qemu": run("qemu-system-x86_64", "--version", capture_output=True,
                               text=True).stdout.splitlines()[0],
-                  "imageSha512": (work / "image.sha512").read_text().split()[0],
                   "revision": os.environ.get("GITHUB_SHA"), "runId": os.environ.get("GITHUB_RUN_ID"),
                   "startedUtc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+    if offline is None:
+        provenance["imageSha512"] = (work / "image.sha512").read_text().split()[0]
+    else:
+        provenance["fixtureImageSha256"] = offline[1]
     vm_receipt = results / "vm.json"
     vm_receipt.write_text(json.dumps(provenance, indent=2) + "\n")
     start = time.monotonic()
@@ -59,7 +88,8 @@ def guest(work, results):
             "-serial", "file:serial.log",
             "-drive", "file=guest.qcow2,if=virtio,format=qcow2",
             "-drive", "file=seed.img,if=virtio,format=raw,readonly=on",
-            "-nic", "user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:2222-:22"]
+            "-nic", ("user,model=virtio-net-pci," + ("restrict=on," if offline else "")
+                     + "hostfwd=tcp:127.0.0.1:2222-:22")]
     with subprocess.Popen(args, cwd=work) as vm:
         try:
             yield vm, boot_timeout
@@ -102,7 +132,7 @@ def stage_delivery_checkout(destination):
     (destination / "delivery-pin").write_bytes(pin)
 
 
-def stage_suite(suite, destination, *, deliver_g3=False):
+def stage_suite(suite, destination, *, deliver_g3=False, window_inputs=False):
     shutil.copytree(suite, destination, ignore=shutil.ignore_patterns("__pycache__"))
     sources = suite / "sources.txt"
     if sources.is_file():
@@ -116,6 +146,20 @@ def stage_suite(suite, destination, *, deliver_g3=False):
             shutil.copyfile(repo / path, target)
     if deliver_g3:
         stage_delivery_checkout(destination)
+    if window_inputs:
+        sys.path[:0] = [str(ROOT.parents[1]), str(ROOT.parent)]
+        try:
+            from test_semantic_provider_r3_v12 import fixture as retained_g2
+            from test_semantic_provider_r3_v25 import fixture as r3_inputs
+            inputs, _, _ = r3_inputs()
+            _, _, retained_sources, _ = retained_g2()
+        finally:
+            del sys.path[:2]
+        for folder, files in (("window-inputs", inputs["files"]), ("window-g2-sources", retained_sources)):
+            for name, raw in files.items():
+                path = destination / folder / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(raw)
     files = sorted(p for p in destination.rglob("*") if p.is_file())
     return "".join(f"{hashlib.sha256(p.read_bytes()).hexdigest()}  "
                    f"{p.relative_to(destination).as_posix()}\n" for p in files)
@@ -128,7 +172,8 @@ def scenario_run(scenario, work, results):
            "-o", "BatchMode=yes", "-o", "ConnectTimeout=4", "-o", "IdentitiesOnly=yes",
            "-o", "StrictHostKeyChecking=accept-new", "-o", f"UserKnownHostsFile={work}/known_hosts",
            "vmtest@127.0.0.1"]
-    with guest(work, results) as (vm, boot_timeout):
+    kwargs = {"offline": offline_base()} if scenario == LIVE_LIFECYCLE else {}
+    with guest(work, results, **kwargs) as (vm, boot_timeout):
         def probe(limit):
             if vm.poll() is not None:
                 raise RuntimeError(f"QEMU exited with status {vm.returncode}")
@@ -146,7 +191,8 @@ def scenario_run(scenario, work, results):
         run(*ssh, "sudo cloud-init status --wait --long", timeout=540)
         with TemporaryDirectory(dir=work) as staged:
             payload = Path(staged) / "scenario"
-            manifest = stage_suite(suite, payload, deliver_g3=scenario == "g3/nft-before-pointer-cas")
+            manifest = stage_suite(suite, payload, deliver_g3=scenario in DELIVERY_CASES,
+                                   window_inputs=scenario in R2_FINALIZE_CASES)
             data = run("tar", "-C", payload, "-cf", "-", ".", capture_output=True).stdout
         run(*ssh, "mkdir scenario && cd scenario && tar -xf -", input=data, timeout=60)
         run(*ssh, "cd scenario && sha256sum --strict -c -", input=manifest.encode(), timeout=30)
@@ -168,12 +214,13 @@ def scenario_run(scenario, work, results):
 
         def phase(name, expected_boot):
             kwargs = {}
-            if name == "post" and scenario == "g3/nft-before-pointer-cas":
+            if name == "post" and scenario in DELIVERY_CASES:
                 # The host already has the pre-reset observation. Its guest copy
                 # need not be made durable on the disk under test.
                 kwargs["input"] = (results / "pre.json").read_bytes()
             try:
-                run(*ssh, f"cd scenario && sudo bash {name}.sh {case}", timeout=140, **kwargs)
+                timeout = 300 if scenario in R2_FINALIZE_CASES | {LIVE_LIFECYCLE} else 140
+                run(*ssh, f"cd scenario && sudo bash {name}.sh {case}", timeout=timeout, **kwargs)
             except subprocess.SubprocessError as exc:
                 try:
                     save_receipt(name)
@@ -193,13 +240,18 @@ def scenario_run(scenario, work, results):
         if not all(pre["checks"].values()):
             raise RuntimeError("failed preconditions, see pre.json")
         mode = spec["cases"][case]
-        if mode == "reset":
+        if mode == "same-boot":
+            second = wait_boot(probe, None, boot_timeout)
+            if second != first:
+                raise RuntimeError("guest rebooted during a same-boot scenario")
+        elif mode == "reset":
             hard_reset(work)
         else:
             reply = subprocess.run([*ssh, "sudo systemctl --no-block reboot"], timeout=30)
             if reply.returncode not in (0, 255):
                 raise RuntimeError(f"guest reboot command exited {reply.returncode}")
-        second = wait_boot(probe, first, boot_timeout)
+        if mode != "same-boot":
+            second = wait_boot(probe, first, boot_timeout)
         observations["post"] = second
         boot_path.write_text(json.dumps(observations) + "\n")
         observe("boot")

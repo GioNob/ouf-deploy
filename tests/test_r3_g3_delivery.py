@@ -26,7 +26,7 @@ OUTSIDE = "notes.txt"
 OUTSIDE_BODY = b"reference\n"
 BASH = shutil.which("bash")
 ENTRIES = (
-    "compose-semantic-lease-kernel-g3", "issue-semantic-provider-operation-authorization",
+    "compose-semantic-lease-kernel-g3", "g3-window", "issue-semantic-provider-operation-authorization",
     "observe-semantic-lease-kernel-g3",
     "upgrade-semantic-provider-r3", "operate-semantic-provider-r3", "probe-semantic-provider-c",
     "reboot-receipt",

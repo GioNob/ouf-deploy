@@ -154,13 +154,7 @@ def confirm(root, name, data):
 
 
 def unlock_module(lock):
-    from uuid import uuid4
-
-    # Detach the whole directory before cleanup. A process loss leaves either
-    # the original owner at the active path or an inactive, private directory.
-    retired = lock.with_name(f".{lock.name}.released-{uuid4().hex}")
-    lock.rename(retired)
-    sync_dir(lock.parent)
+    retired = retire_module_lock(lock)
     (retired / "owner.json").unlink(missing_ok=True)
     retired.rmdir()
 
@@ -529,24 +523,8 @@ def rollback(p, rt, old, root, result, exc):
             result["reason"] = "DATABASE_CHANGED"
 
 
-def close_receipt(profile, root, name, result, seal, old):
-    lock = root.parent / (profile["module"] + ".lock")
-    require(read(lock, "owner.json") == {"planSha256": root.name}, "LOCK_OWNER_UNPROVEN")
-    verify_terminal(root, name, result, profile["module"], profile["container"], read_file,
-                    predecessor=old, profile=profile)
-    confirm(root, name + ".json", result)
-    if seal:
-        seal(root, name)
-    else:
-        require("receiptSigning" not in profile, "MODULE_RECEIPT_SIGNATURE_REQUIRED")
-
-
-def apply(profile: dict, plan_sha256: str, runtime=None, *, defer_migration=False, previous_release=None,
-          seal=None) -> dict:
-    """Replan under exclusion and publish the receipt only for a terminal outcome.
-
-    ``seal(root, name)`` signs a terminal receipt before the module lock is released, so a lost
-    process leaves the lock to the recovery path, which signs the same bytes."""
+def apply(profile: dict, plan_sha256: str, runtime=None, *, defer_migration=False, previous_release=None, seal=None) -> dict:
+    """Replan under exclusion and seal a terminal receipt before releasing the module lock."""
     result = {"operation": "module-release", "status": "HELD"}
     try:
         require(matches(SHA, plan_sha256), "PLAN_DIGEST_REQUIRED")
@@ -578,19 +556,14 @@ def apply(profile: dict, plan_sha256: str, runtime=None, *, defer_migration=Fals
                 execute(profile, rt, body, old, root, result, defer_migration)
             except Exception as exc:
                 result["reason"] = reason(exc)
-            gated = result["status"] == "GATED"
-            if gated:
+            if result["status"] == "GATED":
                 record(root, "stage.json", result)
-            elif terminal_kind("receipt", result):
-                close_receipt(profile, root, "receipt", result, seal, old)
-                unlock = True
+            unlock = finalize_apply(profile, root, result, seal, old)
         finally:
             if unlock:
                 unlock_module(lock)
     except Exception as exc:
-        if terminal_kind("receipt", result):
-            raise
-        result.update(status="HELD", reason=reason(exc))
+        hold_apply(result, exc)
     return result
 
 
@@ -605,17 +578,13 @@ def migrate(profile, plan_sha256, migration_sha256, runtime=None, *, recover=Fal
     def read(name):
         return json.loads((root / name).read_bytes())
 
-    reviewed_profile = reviewed.enabled(profile)
-    stage = reviewed.forward_stage(profile, root, plan_sha256) if reviewed_profile else read("migration-plan.json")
+    stage = reviewed.forward_stage(profile, root, plan_sha256) if reviewed.enabled(profile) else read("migration-plan.json")
     staged = read("stage.json")
     require(lock.is_dir() and not (root / "receipt.json").exists() and staged["status"] == "GATED"
             and staged["migrationSha256"] == migration_sha256 == public_output.migration_binding(stage)
             and stage["planSha256"] == plan_sha256 and stage["profileSha256"] == public_output.binding("profile", profile),
             "MIGRATION_PLAN_CHANGED")
-    if not reviewed_profile:
-        owner = lock / "owner.json"
-        require(owner.is_file() and json.loads(owner.read_bytes()) == {"planSha256": plan_sha256}, "LOCK_OWNER_UNPROVEN")
-    rt = runtime or Docker(profile)
+    rt = migration_runtime(profile, plan_sha256, lock, runtime)
     old = load_predecessor(profile, rt, root)
     cid = stage["cid"]
     require(cid == staged["successorCid"] and snapshot(old) == stage["predecessorFrame"], "STAGED_FRAME_CHANGED")
@@ -638,13 +607,9 @@ def migrate(profile, plan_sha256, migration_sha256, runtime=None, *, recover=Fal
         # An uncertain signal may finish while no executor is running. Retain
         # the reviewed stage for a fresh dispatch to reconcile it read-only.
         return result
-    if reviewed_profile:
-        reviewed.publish_result(rt, root, result)
-        if result.get("rollback") != "HELD":
-            reviewed.unlock(lock, plan_sha256)
-    elif terminal_kind("receipt", result):
-        close_receipt(profile, root, "receipt", result, seal, old)
-        unlock_module(lock)
+    reviewed_profile = reviewed.enabled(profile)
+    if reviewed_profile or terminal_kind("receipt", result):
+        publish_migration(profile, rt, lock, root, result, seal, old, reviewed_profile)
     return result
 
 
@@ -663,8 +628,7 @@ def plan(profile: dict, runtime=None, *, previous_release=None) -> dict:
     return _plan(profile, runtime, previous_release=previous_release)
 
 
-def apply(profile: dict, plan_sha256: str, runtime=None, *, defer_migration=False, previous_release=None,
-          seal=None) -> dict:
+def apply(profile: dict, plan_sha256: str, runtime=None, *, defer_migration=False, previous_release=None, seal=None) -> dict:
     try:
         validate_profile_options(profile)
     except Held as exc:
@@ -703,3 +667,55 @@ def prior_snapshot(profile, doc, previous):
 
 def read_file(path):
     return json.loads(path.read_bytes())
+
+
+def close_receipt(profile, root, name, result, seal, old):
+    lock = root.parent / (profile["module"] + ".lock")
+    require(read(lock, "owner.json") == {"planSha256": root.name}, "LOCK_OWNER_UNPROVEN")
+    verify_terminal(root, name, result, profile["module"], profile["container"], read_file,
+                    predecessor=old, profile=profile)
+    confirm(root, name + ".json", result)
+    if seal:
+        seal(root, name)
+    else:
+        require("receiptSigning" not in profile, "MODULE_RECEIPT_SIGNATURE_REQUIRED")
+
+
+def retire_module_lock(lock):
+    from uuid import uuid4
+
+    # Detach the directory atomically while it still contains the owner.
+    retired = lock.with_name(f".{lock.name}.released-{uuid4().hex}")
+    lock.rename(retired)
+    sync_dir(lock.parent)
+    return retired
+
+
+def finalize_apply(profile, root, result, seal, old):
+    if terminal_kind("receipt", result):
+        close_receipt(profile, root, "receipt", result, seal, old)
+        return True
+    return False
+
+
+def hold_apply(result, exc):
+    if terminal_kind("receipt", result):
+        raise exc
+    result.update(status="HELD", reason=reason(exc))
+
+
+def migration_runtime(profile, stamp, lock, runtime):
+    if not reviewed.enabled(profile):
+        owner = lock / "owner.json"
+        require(owner.is_file() and read_file(owner) == {"planSha256": stamp}, "LOCK_OWNER_UNPROVEN")
+    return runtime or Docker(profile)
+
+
+def publish_migration(profile, rt, lock, root, result, seal, old, reviewed_profile):
+    if reviewed_profile:
+        reviewed.publish_result(rt, root, result)
+        if result.get("rollback") != "HELD":
+            reviewed.unlock(lock, root.name)
+    else:
+        close_receipt(profile, root, "receipt", result, seal, old)
+        unlock_module(lock)

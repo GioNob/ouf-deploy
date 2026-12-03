@@ -1,5 +1,13 @@
 # Stato corrente OUF
 
+## Sprint 03/63i-r4 ? parit? T2 e ritorno firmato
+
+La worktree conserva le voci 63i, 63s e 89 del merge di main `c80ae973`. Gli agganci del 63i preservano le posizioni T2 e i nomi dei writer del journal. Il ritorno Onboarding richiede READY prima della ripresa e della firma. Il test locale `DEP_58LO_03` passa. [Registro funzionale](../releases/storage-functional-status-20261107.json)
+
+La suite `no_delta` verifica 1.497 letture con guasti iniettati. L'esecuzione partita durante il riallineamento ha riportato un solo fallimento sul conteggio degli hunk di `return_operation.py`. Il controllo isolato sulla worktree finale passa. Su Windows passano la matrice delle interruzioni (17 test, uno skip), `privileged_executor*` (133 test, sette skip) e `release_approval` (15 test). La suite `module_release*` passa 277 test con 17 skip, contando la riesecuzione della prova sulle credenziali con il PyYAML locale. In `platform_restart*` passano 59 test con due skip e un fallimento sul pin.
+
+Il pin `821c6477` dei due lanciatori platform-restart richiede un aggiornamento dopo il commit revisionato. Il confronto dei file consegnati rileva due differenze, `tools/platform_restart/identity.py` e `tools/module_release/frame.py`. [Lanciatori](../ops/vps/platform-restart-install.sh)
+
 ## Sprint 03/63i-r3 · riallineamento T2
 
 La worktree conserva il controllo READY di Onboarding, la firma e la rilettura terminale del 63i insieme al percorso revisionato, alla retention 032 e alla linea V del T2. La suite `no_delta` rileva differenze con l’oracolo T2 sui byte dei piani, sulla pubblicazione degli esiti HELD e sulle letture di journal richieste dal 63i. I lanciatori mantengono il pin di main. La consegna integrata differisce in `tools/platform_restart/identity.py` e `tools/module_release/frame.py`. Il coordinatore aggiorna il pin al commit di merge. [Registro funzionale](../releases/storage-functional-status-20261107.json)
@@ -7,6 +15,119 @@ La worktree conserva il controllo READY di Onboarding, la firma e la rilettura t
 ## Sprint 03/63i-r2 · ritorno Onboarding
 
 La ricevuta `READY` del rilascio è richiesta per iniziare o riprendere il ritorno Onboarding e per rileggere il risultato terminale. La regressione locale riproduce l’interruzione dopo la scrittura della ricevuta di ritorno e verifica `RETURN_READY_REQUIRED`, lock conservato e firma non invocata quando manca `READY`. Su Windows passano 133 prove di `module_release` e 103 di `privileged_executor`, con 12 e 6 prove saltate. [Prova](../tests/test_module_release.py)
+
+## Sprint 03/task-89 · stop parziale Semantic T2
+
+Per il run 47090705786 l'owner ha riportato `RENEWAL_TIMEOUT` allo stop compensativo. Sulla testa 38 l'adapter è rimasto vivo all'epoca 41, con southbound fallito e lease `QUIESCED/false`. Il candidato locale aggiunge il dispatch manuale `direction=compensate` con review protetta e ricevuta richiesta dal ritorno. Il cutover resta `HELD` in attesa di installazione, letture correnti e riconciliazione in esercizio. [Procedura di ritorno](PROCEDURE_RILASCIO.md#semantic-t2--riconciliare-lo-stop-parziale-prima-del-ritorno)
+
+Il task-89-b ripristina la parità T2 dei quattro moduli Python interessati. Passano il controllo degli hunk, la verifica della riga pubblica `mandate.py:81` e gli otto casi di compensazione. [Test di parità](../tests/test_module_release_no_delta.py) · [Test di compensazione](../tests/test_privileged_executor_compensation.py)
+
+Il task-89-c richiede il supervisore `active/running` con journal `WAITING` per riconciliare la coppia ferma. Plan e apply del ritorno rileggono e confrontano le epoche dei due CID con la ricevuta. Una collisione di digest prima dello stop consente un nuovo piano approvato quando il journal prova zero richieste Docker. La riconciliazione in esercizio resta pendente. [Regressioni di compensazione](../tests/test_privileged_executor_compensation.py)
+
+Il task-89-d ripristina i nomi `Cutover.execute_phase` e `Cutover.execute_phase.<locals>.accept` registrati nel journal. La preparazione del piano passa a un helper in coda, preservando le posizioni T2. La matrice offline passa con 17 test superati e il caso con Engine isolato saltato. [Matrice revisionata](../tests/interruption_matrix.json)
+
+Nel run 47128840894 il plan di compensazione si è fermato con `PARTIAL_STOP_COHORT_DRIFT` sulle tabelle `inet` e `bridge` southbound presenti a CID fermo. Il task-89-e richiede una nuova lettura R3 che le leghi alla preparazione dell’epoca 41 sotto la testa 38, alla struttura registrata e al lease senza membri. L’apply ferma l’adapter e, se la coppia southbound è ancora presente, usa il rollback del proprietario preexec prima della nuova verifica di chiusura. Per la prova in esercizio occorre ripubblicare `stop-38` con il candidato fissato alla revisione reviewata. [Operatore R3](../tools/semantic_provider_r3/operate.py) · [Pin attuale](../ops/vps/r3-runbook-pins-v37-v38.json)
+
+Il task-89-f richiede il file `broker-denial-prepare.json` con `COMMON_LOCK_TIMEOUT` per il CID southbound dell’epoca 41. Il plan con residui richiede anche entrambe le tabelle dell’adapter vivo. È disponibile una bozza offline del book con il pin sorgente disabilitato. La consegna richiede il commit sorgente approvato, la rigenerazione del book e l’aggiornamento del solo ruolo `stop-38` nel profilo A2. [Controllo R3](../tools/semantic_provider_r3/operate.py) · [Installatore A2](../scripts/install-ouf-a2.py)
+
+## Sprint 03 · parità T2 dopo il merge del driver g3
+
+`DEP-58LO-03` usa il merge `4686a068` come riferimento per i cinque file
+modificati dalla PR #251. Il controllo continua a verificare gli hunk di
+quei file anche se tornano alla versione T2. [Test di parità](../tests/test_module_release_no_delta.py)
+
+## Sprint 03/63s · driver finestra g3
+
+Il candidato locale orchestra i controller D-050 e R3 con piano approvato,
+indice atomico e riconciliazione di claim e ricevute. La tabella usa la testa
+autenticata come confine D-080. I casi 63s con controller di fixture coprono
+avanti, R1–R3, tagli di processo, reboot, invocazione doppia, scadenza e
+inibizione. Il 63s-c recepisce la review Astra e associa sequenza ed epoche
+alla ricevuta di baseline approvata. Il 63s-d corregge il predecessore usato
+nei retry a fixture, il digest dell?epoca e la preparazione del guard VM.
+Il caso firmato chiama l?issuer consegnato e verifica il taglio al claim,
+la ripresa dopo reset e il ritorno fino al finalize N+2. Il 63s-e ferma
+in `HELD` il ramo avanti dopo un reset fra CAS e upgrade. Propone R2
+dopo la verifica sotto lock del guard e delle evidenze della transizione.
+I due casi VM di ritorno coprono la selezione di N+2 e il finalize.
+Il 63s-f corregge il `R3_DOCKER_RUNTIME_DRIFT` osservato nella PR 251.
+La fixture registra il runtime del guest con il nome richiesto da R3.
+Prima dell'apply di stop, il banco confronta binario, hash e socket del piano
+con le ricevute compose/osservatore e i CID, PID e runtime con la baseline.
+La qualifica a due boot della correzione resta pendente.
+Su `7c67d02f` il plan di stop passa. La fixture cercava di chiudere le epoche
+da un'unità con `/etc` in sola lettura. Il 63s-g sposta quelle scritture nel
+processo di fixture del runtime e lascia al supervisore la quiescenza. Il
+driver limita `apply stop` a 80 secondi o alla chiusura della finestra, se
+precedente. Verifiche offline eseguite, ricevute guest ancora pendenti.
+Il 63s-h allinea il wrapper del banco al parametro `budget_seconds` della
+CLI e valida i tipi della ricevuta prima di calcolare le scadenze. Il
+primo `status` simulato sulla `window.json` del banco restituisce `READY`
+con `next=preflight`. La riesecuzione dei casi nel guest resta pendente.
+Su `df37cf9a` passano 49 casi su 51, incluso lo staging nativo.
+Il 63s-i corregge il controllo nft del banco dopo lo staging. I due casi
+con fixture v25 richiedono `provider_0` e `provider_1` vuoti in entrambe
+le famiglie. Il banco ricava i set attesi dal kernel g2 iniziale e usa lo
+stesso vincolo dopo reboot e ritorno. La regressione offline passa. Le
+ricevute dei due casi nel guest restano pendenti.
+Il 63s-j confronta sotto lock le epoche terminali dei CID con la ricevuta
+di stop. Un secondo boot su g3 con R2 selezionato e N+2 ancora da firmare
+resta `HELD` in attesa di qualificare il nuovo guard. Al reboot il driver
+riconosce un upgrade già pubblicato e permette di registrarlo dall'approvazione
+esistente. Solo `plan` può creare la directory di custodia. La qualifica
+di runtime e supervisore reali resta aperta. Il banco usa runc con il nome
+del runtime R3 e pubblica il readback tramite fixture.
+[Guida operatore](OUF_G3_WINDOW_DRIVER.md) · [Banco VM](OUF_G3_VM_QUALIFICATION.md#driver-dalla-consegna-sigillata-fino-allo-staging-d-050)
+
+Il 63s-k aggiunge il caso `g3/window-live-lifecycle`. Il driver esegue
+stop e ritorno R1 nello stesso boot. Il banco legge le epoche del runtime,
+la chiusura del broker e il lease del supervisore effettivo. Il caso resta
+in attesa di una base Debian con ammissione OCI/rootfs D-042/D-047, peer
+locali e baseline g2 attiva. In questa sessione QEMU è assente e WSL è
+inaccessibile. Il NO-GO allo stop resta aperto.
+[Banco live](OUF_G3_VM_QUALIFICATION.md#ciclo-di-vita-ammesso-e-ritorno-r1)
+
+Il 63s-l rimuove il caso live dalla matrice ospitata per assenza di un
+runner con base ammessa. Il caso locale resta disponibile. Nei due
+ritorni R2 il supervisore di fixture pubblica il readback N+2 atteso
+dall'upgrade. Restano le ricevute guest e la prova del lifecycle e del
+readback reale nella finestra VPS stop → R1.
+[Banco VM](OUF_G3_VM_QUALIFICATION.md#ciclo-di-vita-ammesso-e-ritorno-r1)
+
+Il 63s-m corregge il publisher della fixture R2 dopo il timeout dei due
+start N+2 nella run manuale 46926310147 (34/36). Epoche e lease sono
+pubblicati dopo le due risposte Docker 204, a lock di ammissione
+rilasciato, e verificati dal poll nativo prima dello smoke. Il banco
+applica un budget driver inferiore al watchdog del guest e alla fase R2.
+Verifiche offline eseguite. Restano le ricevute VM e la prova VPS del
+lifecycle reale. [Banco VM](OUF_G3_VM_QUALIFICATION.md#driver-dalla-consegna-sigillata-fino-allo-staging-d-050)
+
+Nella run 46931281173 su `93767791` passano 34 casi su 36. I due R2
+escono da `apply start` con `HELD R3_READBACK_TIMEOUT`. Il 63s-n
+chiude i casi di fixture al finalize N+2 con testa autenticata, g2
+selezionata e CID fermi. La regressione separata verifica il timeout
+entro budget dopo due richieste start. Restano le ricevute dei casi
+aggiornati, la prova VPS stop → R1 e il ciclo di vita reale.
+[Banco VM](OUF_G3_VM_QUALIFICATION.md#driver-dalla-consegna-sigillata-fino-allo-staging-d-050)
+
+Il 63s-o rende esplicita la modalità `qualification-stop-r1` nella ricevuta
+sigillata. La finestra ammette stop, selezione R1, start e smoke dopo la
+preparazione. In entrambe le modalità R1 verifica ricevuta, piano e boot
+dello stop prima della selezione e dello start. Il caso
+`g3/window-qualification-r1` passa attraverso la CLI di fixture in locale.
+Restano la ricevuta guest e la prova VPS con runtime e supervisore reali.
+[Guida operatore](OUF_G3_WINDOW_DRIVER.md#prova-di-qualifica-stopr1)
+
+Nella run 46934790657, `g3/window-native-stage` si ferma dopo il reboot con
+`R1_STOP_BOOT_CHANGED` in `status`. Il 63s-p omette R1 quando il boot è
+cambiato e mantiene `next=issue` con staging registrato. La qualifica
+`qualification-stop-r1` restituisce `HELD` con le evidenze dello stop.
+Il 63s-q estende la verifica al reboot prima della selezione R1 quando
+`stopped=false` e la rotta di ritorno è assente. `status` restituisce
+`HELD R1_STOP_BOOT_CHANGED` con la ricevuta dello stop e il frame live.
+Passano 197 test G3 offline, con 10 skip su Windows. La riesecuzione nel
+guest è pendente.
+
 
 ## Sprint 03/88-c · provenienza del trasporto dopo il merge
 

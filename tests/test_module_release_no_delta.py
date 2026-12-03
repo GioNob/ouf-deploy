@@ -32,11 +32,21 @@ from tools.module_release import frame, operation, recovery, return_operation
 
 # Tip of origin/release/d091-t2-deploy at DN-L1-5. Keep the oracle fixed after merge.
 REFERENCE = "6ae7001aee5a845b774f3a6b9d82174aa202ba45"
-# Keep the interrupted-restore and last-claim fault matrix pinned to its original oracle.
-FAULT_REFERENCE = "66e49380f98f0d91d7ba23246c3d85837f6e7c37"
+# task-63i intentionally adds reads to verify terminal custody and approvals.
+TERMINAL_REFERENCE = "1c4e0401247c919e404892000fb9b0fc73eea634"
 # The integrated main parent defines the T2 delta. The merge pins its source locations.
 INTEGRATED_REFERENCE = "81c2e261c7c88e2a358920a98514f3ab614d3905"
 T2_SOURCE_REFERENCE = "119a2f31d390f37b37bfa25629ce0ba57ec9ccf4"
+# PR #251 (63s) approved in-place changes to these g3 controllers after T2.
+# Use their merged blobs as the line baseline for subsequent edits.
+G3_DRIVER_SOURCE_REFERENCE = "4686a06828915b99b38640927be4fc52e18aaf19"
+G3_DRIVER_SOURCE_PATHS = frozenset({
+    "tools/semantic_lease_kernel_migration/cli.py",
+    "tools/semantic_lease_kernel_migration/native.py",
+    "tools/semantic_lease_kernel_migration/native_g3.py",
+    "tools/semantic_lease_kernel_migration/transition_g3.py",
+    "tools/semantic_provider_r3/upgrade.py",
+})
 
 
 def installer_plan(root, profile, fail_read=0):
@@ -175,7 +185,7 @@ class NoDeltaParity(unittest.TestCase):
         cls.reference_executor = reference.executor
         cls.reference_mandate = reference.mandate
         cls.reference = reference.modules
-        cls.integrated = cls.load_reference(FAULT_REFERENCE, "dep58lf_integrated")
+        cls.terminal = cls.load_reference(TERMINAL_REFERENCE, "dep58lf_terminal")
 
     @classmethod
     def load_reference(cls, revision, namespace):
@@ -207,8 +217,10 @@ class NoDeltaParity(unittest.TestCase):
         executor = namespace + ".tools.privileged_executor"
         reference_mandate = importlib.import_module(executor + ".mandate")
         # The installed executor uses absolute imports from its private lib directory.
+        reference_frame = importlib.import_module(reference_package.__name__ + ".frame")
         with patch.dict(sys.modules, {"module_release": reference_package, "module_release.contract": contract,
-                                      "module_release.retention": retention, "mandate": reference_mandate}):
+                                      "module_release.retention": retention,
+                                      "module_release.frame": reference_frame, "mandate": reference_mandate}):
             reference_store = importlib.import_module(executor + ".store")
             with patch.dict(sys.modules, {"store": reference_store}):
                 reference_receipt = importlib.import_module(executor + ".module_receipt")
@@ -257,7 +269,11 @@ class NoDeltaParity(unittest.TestCase):
         else:
             returned = ret.run(p, stamp, rt)
         root = Path(p["journal"]) / stamp
-        self.assertEqual(op.read(root, "return-receipt.json"), returned)
+        path = root / "return-receipt.json"
+        if returned["status"] == "HELD" and modules[0] is operation:
+            self.assertFalse(path.exists())
+        else:
+            self.assertEqual(op.read(root, path.name), returned)
         self.assertEqual(op.read(root, "receipt.json"), result)
         if p["migration"]["mode"] == "dedicated":
             self.assertEqual((returned["status"], returned["reason"]), ("HELD", "DATABASE_CHANGED"))
@@ -286,7 +302,7 @@ class NoDeltaParity(unittest.TestCase):
         finally:
             shutil.rmtree(journal)
 
-    def compare(self, mode, interrupted=False, exercise=None, *, rollback_diagnostic=None):
+    def compare(self, mode, interrupted=False, exercise=None, *, terminal=False):
         case = mcp.Release()
         self.addCleanup(case.doCleanups)
         case.setUp()
@@ -295,24 +311,51 @@ class NoDeltaParity(unittest.TestCase):
         blob, baseline_db = case.rt.blob, case.db
         self.assertNotIn("configDelta", case.p)
         results = []
-        for modules in (self.reference, (operation, recovery, return_operation)):
+        reference = self.terminal.modules if terminal else self.reference
+        for modules in (reference, (operation, recovery, return_operation)):
             case.db = copy.deepcopy(baseline_db)
             case.rt = fixture.Engine(case.p, blob)
             case.rt.database = lambda old: copy.deepcopy(case.db)
             if mode == "dedicated":
                 case.dedicated()
             self.assertEqual(case.p["migration"]["mode"], mode)
-            results.append(self.run_release(modules, case, interrupted, exercise))
+            with ExitStack() as stack:
+                if modules is self.reference and not terminal:
+                    stack.enter_context(self.add_readiness_to_reference(modules[0]))
+                results.append(self.run_release(modules, case, interrupted, exercise))
         expected, actual = results
-        if rollback_diagnostic:
-            path = Path(expected["planSha256"].decode()) / "receipt.json"
-            receipt = expected["journal"][path]
-            old, new = (b'"rollbackReason":' + json.dumps(reason).encode() for reason in rollback_diagnostic)
-            self.assertEqual(receipt.count(old), 1)
-            expected["journal"][path] = receipt.replace(old, new)
+        if mode == "dedicated" and exercise is None:
+            path = Path(expected["planSha256"].decode()) / "return-receipt.json"
+            held = json.loads(expected["journal"].pop(path))
+            self.assertEqual((held["status"], held["reason"]), ("HELD", "DATABASE_CHANGED"))
         for key in expected:
             with self.subTest(field=key):
                 self.assertEqual(expected[key], actual[key])
+
+    @staticmethod
+    def readiness_plan(plan, readiness):
+        # The 63i digest covers this one additional field. Preserve the byte
+        # comparison of every historical field and all derived journal digests.
+        expected = {}
+        for field, value in plan.items():
+            if field == "migrationMode":
+                expected["readiness"] = dict(readiness)
+            expected[field] = value
+        return expected
+
+    def add_readiness_to_reference(self, op):
+        observe = op.observe
+
+        def observe_with_readiness(profile, *args, **kwargs):
+            plan, predecessor = observe(profile, *args, **kwargs)
+            return self.readiness_plan(plan, profile["readiness"]), predecessor
+
+        return patch.object(op, "observe", observe_with_readiness)
+
+    def expected_plan(self, proposal, profile):
+        self.assertEqual(proposal["status"], "PLANNED")
+        plan = self.readiness_plan(proposal["plan"], profile["readiness"])
+        return dict(proposal, plan=plan, planSha256=operation.digest(plan))
 
     def test_DEP_58Q_10_legacy_flyway_bytes(self):
         self.compare_legacy_flyway_bytes()
@@ -328,7 +371,10 @@ class NoDeltaParity(unittest.TestCase):
                 journal.mkdir()
                 rt = Trace(copy.deepcopy(initial), op.Docker(p))
                 fw = importlib.import_module(op.__package__ + ".flyway")
-                with patch.object(fw, "inventory", return_value=rows):
+                with ExitStack() as stack:
+                    stack.enter_context(patch.object(fw, "inventory", return_value=rows))
+                    if op is not operation:
+                        stack.enter_context(self.add_readiness_to_reference(op))
                     plan = op.plan(p, rt)
                     stage = op.apply(p, plan["planSha256"], rt)
                     send = rt.engine.signal
@@ -405,6 +451,8 @@ class NoDeltaParity(unittest.TestCase):
             op, _, ret = modules
             rt = Trace(copy.deepcopy(case.rt), op.Docker(case.p))
             planned = op.plan(case.p, rt)
+            if op is not operation:
+                planned = self.expected_plan(planned, case.p)
             stamp = planned["planSha256"]
             with self.assertRaisesRegex(op.Held, "^INVALID_RETURN_PLAN$") as held:
                 ret.run(case.p, stamp, rt)
@@ -635,11 +683,14 @@ class NoDeltaParity(unittest.TestCase):
         self.assertTrue(t2_paths)
         later_paths = git(*names, "--diff-filter=MDT", T2_SOURCE_REFERENCE, *scope)
         paths = set(os.fsdecode(t2_paths + later_paths).split("\0")) - {""}
+        # A driver file reverted byte-for-byte to T2 still needs the g3 check.
+        paths.update(G3_DRIVER_SOURCE_PATHS)
         for path in sorted(paths):
             with self.subTest(path=path):
-                original = git("show", f"{T2_SOURCE_REFERENCE}:{path}")
+                reference = G3_DRIVER_SOURCE_REFERENCE if path in G3_DRIVER_SOURCE_PATHS else T2_SOURCE_REFERENCE
+                original = git("show", f"{reference}:{path}")
                 diff = git("diff", "--no-renames", "--no-color", "--no-ext-diff", "--no-textconv",
-                           "--unified=0", T2_SOURCE_REFERENCE, "--", path)
+                           "--unified=0", reference, "--", path)
                 self.assertNotIn(b"Binary files ", diff)
                 for hunk in re.finditer(rb"^@@ -(\d+)(?:,(\d+))? \+\d+(?:,(\d+))? @@", diff, re.M):
                     old, removed, added = (int(n or 1) for n in hunk.groups())
@@ -765,7 +816,7 @@ class NoDeltaParity(unittest.TestCase):
         print("I/O matrix: 4 injected reads (retention-catalog.json, admin and batch, both executors)", flush=True)
 
     def read_fault_matrix(self, modes):
-        reference = self.integrated
+        reference = self.terminal
         total = 0
         for mode in modes:
             spring = mode.endswith("spring-flyway")
@@ -966,7 +1017,10 @@ class NoDeltaParity(unittest.TestCase):
                                     result = {"status": "raised", "reason": op.reason(exc)}
                             finally:
                                 shutil.rmtree(parent)
-                            return events, {k: result[k] for k in ("status", "reason", "rollbackReason") if k in result}
+                            # Exact public lines for established errors are tested separately.
+                            # Here the compared read identifies the statement even when 63i moved it.
+                            return events, {key: re.sub(r"(?<=\.py):[0-9]+(?= |$)", "", result[key])
+                                            for key in ("status", "reason", "rollbackReason") if key in result}
 
                         trace, outcome = replay(None)
                         if "private" in mode:
@@ -1048,7 +1102,7 @@ class NoDeltaParity(unittest.TestCase):
             with self.subTest(flag=flag), patch.dict(labels, client=flag):
                 expected = self.reference[0].plan(case.p, case.rt)
                 self.assertEqual(expected["status"], "PLANNED", expected)
-                self.assertEqual(operation.plan(case.p, case.rt), expected)
+                self.assertEqual(operation.plan(case.p, case.rt), self.expected_plan(expected, case.p))
         with patch.dict(labels, client="client --password operand"):
             self.assertEqual(operation.plan(case.p, case.rt)["reason"], "FINGERPRINT_KEY_UNAVAILABLE")
 
@@ -1115,7 +1169,7 @@ class NoDeltaParity(unittest.TestCase):
                 expected = self.reference[0].plan(reference_input, rt)
                 self.assertEqual(expected["status"], "PLANNED", expected)
                 with patch.object(operation.public_output, "read_key", side_effect=AssertionError("unneeded key")):
-                    self.assertEqual(operation.plan(profile, rt), expected)
+                    self.assertEqual(operation.plan(profile, rt), self.expected_plan(expected, profile))
 
     def test_DEP_58QL_16_clean_manifest_matches_reference(self):
         case = installer_fixture.Bootstrap()
@@ -1149,7 +1203,7 @@ class NoDeltaParity(unittest.TestCase):
                     with patch.object(case.rt, "client", adapter):
                         outputs.append(op.plan(case.p, case.rt))
                 self.assertEqual(outputs[0]["status"], "PLANNED")
-                self.assertEqual(outputs[0], outputs[1])
+                self.assertEqual(self.expected_plan(outputs[0], case.p), outputs[1])
         print(f"Credentials: {len(names)} no-delta control names and psql --password mcp match {REFERENCE[:8]}", flush=True)
 
     def test_DEP_58QE_05_mcp_return_plan_io_location(self):
@@ -1181,10 +1235,13 @@ class NoDeltaParity(unittest.TestCase):
             if path == Path(case.p["journal"]) / stamp / "plan.json":
                 raise OSError("fixture")
             return read(path)
-        with patch.object(Path, "read_bytes", fail_plan), self.assertRaisesRegex(mandate.Held, re.escape(integrated)):
+        # The executor re-attests the forward receipt before the return calls Docker.
+        before = list(case.rt.events)
+        with patch.object(Path, "read_bytes", fail_plan), self.assertRaisesRegex(
+                mandate.Held, r"RELEASE_IO_OR_INPUT_ERROR/OSError@store\.py:[0-9]+"):
             case.call("rollback", stamp, run="2")
-        self.assertEqual(json.loads((case.root / "2" / "rollback.result").read_bytes()),
-                         {"status": "HELD", "planSha256": stamp, "reason": integrated})
+        self.assertFalse((case.root / "2" / "rollback.result").exists())
+        self.assertEqual(case.rt.events, before)
 
     def test_DEP_58QI_01_allowed_migration_bytes_and_digest(self):
         argv = ["/usr/local/bin/ouf-mcp", "migrate"]
@@ -1221,16 +1278,16 @@ class NoDeltaParity(unittest.TestCase):
                     raise OSError("synthetic publication failure")
                 link(source, dest)
 
-            with patch.object(op.os, "link", publish):
-                result = op.apply(case.p, stamp, rt)
-            self.assertEqual((result["status"], result["rollback"], result["restoredCid"]),
-                             ("HELD", "ROLLED_BACK", fixture.OLD))
-            self.assertEqual(result["reason"], "RELEASE_IO_OR_INPUT_ERROR/OSError@operation.py:139")
-            self.assertEqual(op.read(Path(case.p["journal"]) / stamp, "receipt.json"), result)
+            with patch.object(op.os, "link", publish), self.assertRaisesRegex(
+                    op.Held, "^CREATE_OWNERSHIP_UNCONFIRMED$"):
+                op.apply(case.p, stamp, rt)
+            root = Path(case.p["journal"])
+            self.assertFalse((root / stamp / "receipt.json").exists())
+            self.assertEqual(op.read(root / "mcp.lock", "owner.json"), {"planSha256": stamp})
 
         for mode in ("none", "dedicated"):
             with self.subTest(mode=mode):
-                self.compare(mode, exercise=exercise)
+                self.compare(mode, exercise=exercise, terminal=True)
 
     def test_DEP_58LI_05_interrupted_start_and_failed_resume(self):
         def exercise(op, rec, case, rt, stamp):
@@ -1272,15 +1329,22 @@ class NoDeltaParity(unittest.TestCase):
                 result = op.apply(case.p, stamp, rt)
             self.assertEqual((result["status"], result["reason"], result["rollback"]),
                              ("HELD", "READINESS_NOT_UP", "HELD"))
-            self.assertEqual(op.read(Path(case.p["journal"]) / stamp, "receipt.json"), result)
-            with self.assertRaisesRegex(op.Held, "^TERMINAL_HELD_REQUIRES_OWNER$"):
-                rec.resume(case.p, rt, rec.proposal(case.p, rt))
+            root = Path(case.p["journal"])
+            self.assertFalse((root / stamp / "receipt.json").exists())
+            self.assertEqual(op.read(root / "mcp.lock", "owner.json"), {"planSha256": stamp})
+            plan = rec.proposal(case.p, rt)
+            if started:
+                with self.assertRaisesRegex(op.Held, "^RESTORE_GENERATION_UNCONFIRMED$"):
+                    rec.resume(case.p, rt, plan)
+                self.assertFalse((root / stamp / "receipt.json").exists())
+            else:
+                recovered = rec.resume(case.p, rt, plan)
+                self.assertEqual((recovered["rollback"], recovered["restoredCid"]), ("ROLLED_BACK", fixture.OLD))
+                self.assertEqual(op.read(root / stamp, "receipt.json"), recovered)
 
         for started in (False, True):
             with self.subTest(started=started):
-                self.compare("none", exercise=exercise, rollback_diagnostic=(
-                    "RELEASE_IO_OR_INPUT_ERROR/OSError@operation.py:392",
-                    "RELEASE_IO_OR_INPUT_ERROR/OSError@operation.py:411"))
+                self.compare("none", exercise=exercise, terminal=True)
 
 
 class WithoutDelta(unittest.TestCase):

@@ -17,6 +17,7 @@ from observe import (CLAIM, G2, G3, GUARD, NEXT, OLD, R3, ROLES, ROOT, STATUS, S
 from scenario import (POINTER, accepted_denials, api, closed, compiler_inputs, create_cohort,
                       direct_start_denials, fixture_kernel, g, g3_reconcile, guard_command,
                       install_units, j, ordinary_readiness, put, stopped)
+from signing import generate_key
 
 from tools.semantic_authority_mandates import mandates
 from tools.semantic_lease_kernel_migration import migration as m, transition_g3 as t
@@ -55,60 +56,94 @@ def runtime_documents(owner, owner_path, sequence):
     return {sup_path: sup, R3 / f"runtime-{sequence}.json": cfg}
 
 
+def setup_g2_boot(directory, pointer, *, complete=False, kernel=None, dns=None, retained=None):
+    directory.mkdir(mode=0o700, parents=True)
+    (directory / "source").mkdir(mode=0o700)
+    (directory / "source/tools").mkdir(mode=0o700)
+    api.write_once(ROOT / "common.lock", b"")
+    source = ROOT / "source/tools/semantic_lease_kernel_migration"
+    api.write_once(ROOT / "dispatcher", (source / "boot_dispatcher.py").read_bytes())
+    api.write_once(directory / "boot-runner-v2.py", (source / "boot_runner_v2.py").read_bytes())
+    compiler, hashes = compiler_inputs()
+    for name in hashes:
+        api.write_once(directory / "source" / name, (compiler / name).read_bytes())
+    if complete:
+        name = "tools/materialize_southbound_lease_refresh_v2.py"
+        raw = (ROOT / "source/tools/semantic_lease_recovery" / Path(name).name).read_bytes()
+        api.write_once(directory / "source" / name, raw)
+        hashes[name] = api.sha(raw)
+    if retained is not None:
+        for path in sorted(retained.rglob("*.py")):
+            name = path.relative_to(retained).as_posix()
+            raw = path.read_bytes()
+            if name in hashes:
+                api.need(hashes[name] == api.sha(raw), "VM_RETAINED_G2_SOURCE_CHANGED")
+                continue
+            target = directory / "source" / name
+            target.parent.mkdir(mode=0o700, exist_ok=True)
+            api.write_once(target, raw)
+            hashes[name] = api.sha(raw)
+
+    nft = binary("nft")
+    kernel = fixture_kernel(G2) if kernel is None else kernel
+    api.need(api.tables(nft, G2) is None, "VM_TABLE_COLLISION")
+    rules = api.compiler(directory / "source", hashes).materialize(kernel, empty_provider_sets=True)["nftRules"]
+    api.command(nft, ["-f", "-"], rules.encode("ascii"))
+    pair = api.tables(nft, G2)
+    structure = api.digest(api.structure(pair))
+    owner_path = directory / ("coordinated-configuration.json" if complete else "owner.json")
+    boot_path = directory / ("boot-configuration.json" if complete else "boot.json")
+    profile_path = directory / ("boot-profile.json" if complete else "profile.json")
+    journal_path = directory / ("coordination-journal.json" if complete else "journal.json")
+    owner = {"kernel": kernel, "nftPath": nft["path"], "nftSha256": nft["sha256"],
+             "commonLockFile": str(ROOT / "common.lock"), "journalFile": str(journal_path),
+             "expectedStructureHash": structure, "sourceHashes": hashes}
+    if complete:
+        owner.update(schema="ouf.semantic-coordinated-owner-runtime.v1",
+                     dns={"resolvers": ["127.0.0.1"]} if dns is None else dns,
+                     readBudgetSeconds=1, pollSeconds=5)
+    owner["binding"] = {"transactionId": "1" * 64, "configurationHash": api.digest(owner),
+                        "leaseStructureHash": structure}
+    put(owner_path, owner)
+    put(journal_path, {"schema": "ouf.semantic-lease-coordination.v1", **owner["binding"],
+                              "state": "QUIESCED", "leaseAddresses": [[] for _ in kernel["providerFlows"]],
+                              "leaseAuthorized": False, "startAuthorized": False})
+    compiler_binding = bind(directory / "source/tools/materialize_southbound_kernel_v2.py")
+    boot = {"kernel": kernel, "lockFile": owner["commonLockFile"], "nftPath": nft["path"],
+            "expectedFootprint": api.digest(api.stable(pair)), "compilerFile": compiler_binding["path"],
+            "compilerHash": compiler_binding["sha256"]}
+    put(boot_path, boot)
+    runner = bind(directory / "boot-runner-v2.py")
+    put(profile_path, {"coordinatedConfiguration": str(owner_path),
+                              "coordinatedConfigurationHash": api.digest(owner),
+                              "bootConfiguration": str(boot_path), "bootConfigurationHash": api.digest(boot),
+                              "sourceHashes": hashes if complete else {},
+                              "bootGuardFile": runner["path"], "bootGuardHash": runner["sha256"]})
+    profile = bind(profile_path)
+    receipt = {"schema": "ouf.semantic-lease-kernel-generation.v1", "generation": 2, "directory": str(directory),
+               "runner": "boot-runner-v2.py", "bootProfile": profile, "configurationHash": api.digest(owner),
+               "predecessorTableName": G2.removesuffix("_g2"),
+               "closure": {"boot-runner-v2.py": runner["sha256"],
+                           **{f"source/{name}": digest for name, digest in hashes.items()}}}
+    if complete:
+        receipt["bootProfileHash"] = profile["sha256"]
+        receipt["closure"].update({p.name: bind(p)["sha256"] for p in (owner_path, boot_path, profile_path)})
+    receipt_path = directory / "generation.json"
+    put(receipt_path, receipt)
+    put(pointer, {"schema": "ouf.semantic-coordinated-boot-pointer.v1", "receiptFile": str(receipt_path),
+                  "receiptHash": api.digest(receipt), "observerFile": str(ROOT / "dispatcher"),
+                  "observerHash": bind(ROOT / "dispatcher")["sha256"]})
+    return owner, owner_path, profile
+
+
 def setup_g2(cgroups, public_key, openssl):
-    for path in (OLD, OLD / "source", OLD / "source/tools", R3, R3 / "authorization",
-                 R3 / "ledger", R3 / "registry"):
+    for path in (R3, R3 / "authorization", R3 / "ledger", R3 / "registry"):
         path.mkdir(mode=0o700)
     for cid in load(ROOT / "cids.json").values():
         slot = R3 / "registry" / cid
         slot.mkdir(mode=0o700)
         api.write_once(slot / "operation.lock", b"")
-    api.write_once(ROOT / "common.lock", b"")
-    source = ROOT / "source/tools/semantic_lease_kernel_migration"
-    api.write_once(ROOT / "dispatcher", (source / "boot_dispatcher.py").read_bytes())
-    api.write_once(OLD / "boot-runner-v2.py", (source / "boot_runner_v2.py").read_bytes())
-    compiler, hashes = compiler_inputs()
-    for name in hashes:
-        api.write_once(OLD / "source" / name, (compiler / name).read_bytes())
-
-    nft = binary("nft")
-    kernel = fixture_kernel(G2)
-    api.need(api.tables(nft, G2) is None, "VM_TABLE_COLLISION")
-    rules = api.compiler(OLD / "source", hashes).materialize(kernel, empty_provider_sets=True)["nftRules"]
-    api.command(nft, ["-f", "-"], rules.encode("ascii"))
-    pair = api.tables(nft, G2)
-    structure = api.digest(api.structure(pair))
-    owner_path = OLD / "owner.json"
-    owner = {"kernel": kernel, "nftPath": nft["path"], "nftSha256": nft["sha256"],
-             "commonLockFile": str(ROOT / "common.lock"), "journalFile": str(OLD / "journal.json"),
-             "expectedStructureHash": structure, "sourceHashes": hashes}
-    owner["binding"] = {"transactionId": "1" * 64, "configurationHash": api.digest(owner),
-                        "leaseStructureHash": structure}
-    put(owner_path, owner)
-    put(OLD / "journal.json", {"schema": "ouf.semantic-lease-coordination.v1", **owner["binding"],
-                              "state": "QUIESCED", "leaseAddresses": [[]],
-                              "leaseAuthorized": False, "startAuthorized": False})
-    compiler_binding = bind(OLD / "source/tools/materialize_southbound_kernel_v2.py")
-    boot = {"kernel": kernel, "lockFile": owner["commonLockFile"], "nftPath": nft["path"],
-            "expectedFootprint": api.digest(api.stable(pair)), "compilerFile": compiler_binding["path"],
-            "compilerHash": compiler_binding["sha256"]}
-    put(OLD / "boot.json", boot)
-    runner = bind(OLD / "boot-runner-v2.py")
-    put(OLD / "profile.json", {"coordinatedConfiguration": str(owner_path),
-                              "coordinatedConfigurationHash": api.digest(owner),
-                              "bootConfiguration": str(OLD / "boot.json"), "bootConfigurationHash": api.digest(boot),
-                              "sourceHashes": {}, "bootGuardFile": runner["path"], "bootGuardHash": runner["sha256"]})
-    profile = bind(OLD / "profile.json")
-    receipt = {"schema": "ouf.semantic-lease-kernel-generation.v1", "generation": 2, "directory": str(OLD),
-               "runner": "boot-runner-v2.py", "bootProfile": profile, "configurationHash": api.digest(owner),
-               "predecessorTableName": G2.removesuffix("_g2"),
-               "closure": {"boot-runner-v2.py": runner["sha256"],
-                           **{f"source/{name}": digest for name, digest in hashes.items()}}}
-    receipt_path = OLD / "generation.json"
-    put(receipt_path, receipt)
-    put(POINTER, {"schema": "ouf.semantic-coordinated-boot-pointer.v1", "receiptFile": str(receipt_path),
-                  "receiptHash": api.digest(receipt), "observerFile": str(ROOT / "dispatcher"),
-                  "observerHash": bind(ROOT / "dispatcher")["sha256"]})
+    owner, owner_path, profile = setup_g2_boot(OLD, POINTER)
     put(ROOT / "g2-inputs.json", {"owner": bind(owner_path), "bootProfile": profile, "pointer": bind(POINTER),
                                  "executables": {"python": binary("python3"), "unshare": binary("unshare")}})
     put(ROOT / "g3-options.json", {"cohortCgroups": cgroups, "tickSeconds": 5, "renewalMarginSeconds": 7,
@@ -293,9 +328,10 @@ def denial(call):
     return None
 
 
-def empty(pair):
+def empty(pair, *, provider_flow_count=1):
+    expected = {f"provider_{i}": [] for i in range(provider_flow_count)}
     return set(pair) == {"inet", "bridge"} and all(
-        table["members"] == {"provider_0": []} for table in pair.values())
+        table["members"] == expected for table in pair.values())
 
 
 def healthy(observed):
@@ -337,12 +373,10 @@ def pre(receipt):
     command("systemctl", "mask", "--now", "nftables.service")
     cgroups = create_cohort()
     with TemporaryDirectory(dir=ROOT) as temp:
-        key = Path(temp) / "key.pem"
-        command("openssl", "genpkey", "-algorithm", "Ed25519", "-out", key)
-        der = subprocess.check_output(["openssl", "pkey", "-in", key, "-pubout", "-outform", "DER"], timeout=10)
-        api.need(der.startswith(mandates.DER_PREFIX) and len(der) == len(mandates.DER_PREFIX) + 32, "VM_ED25519")
         pin = binary("openssl")
-        setup_g2(cgroups, der[len(mandates.DER_PREFIX):], {**pin, "version": command("openssl", "version").split()[1]})
+        openssl = {**pin, "version": command("openssl", "version").split()[1]}
+        key, public = generate_key(Path(temp), openssl)
+        setup_g2(cgroups, public, openssl)
         io = InterruptedMigration()
         prior = io.publish(key, io.owner, OLD / "owner.json", 1)
         install_units(migration=True)

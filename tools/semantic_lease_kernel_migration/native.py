@@ -70,7 +70,9 @@ class Native:
         for binding in self.manifest['executables'].values():
             B.executable(binding['path'], binding['sha256'])
         B.need(set(self.manifest['executables']) == {'python', 'unshare'}, 'EXACT_EXECUTABLE_BINDINGS_REQUIRED')
-        B.need(self.manifest['executables']['python']['path'] == sys.executable, 'PINNED_PYTHON_REQUIRED')
+        # The window can be entered through python3, a symlink to the sealed executable.
+        B.need(Path(self.manifest['executables']['python']['path']) == Path(sys.executable).resolve(strict=True),
+               'PINNED_PYTHON_REQUIRED')
         for path in (self.work, self.generation, self.dispatcher):
             B.ancestors(path)
         B.need(self.work != self.generation and not self.work.is_relative_to(self.generation)

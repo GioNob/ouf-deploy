@@ -7,7 +7,7 @@ import subprocess
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from release_review import approval, delta_lines
+from release_review import approval, delta_lines, module_phase, module_status, require_module_success
 
 
 MIGRATION_FIELDS = ("version", "script", "type", "checksum", "success")
@@ -102,11 +102,7 @@ def module_review(summary, module, phase, result, next_phase, plan_migrations):
         facts.append("Elenco delle migrazioni non esposto dall’esecutore")
     if next_phase:
         approval(summary, next_phase, result["digest"], facts)
-    print(module, status, file=summary)
-    if status == "HELD":
-        receipt = result["receipt"]
-        print(f"{receipt.get('reason', 'MODULE_RELEASE_HELD')} rollback={receipt['rollback']} cid={receipt['restoredCid']} "
-              f"HTTP={receipt['predecessorReadyHttp']}", file=summary)
+    module_status(summary, module, status, result.get("receipt"))
     if module == "mcp" and phase == "rollback" and "returnReceipt" in result:
         mcp_return_receipt(summary, result["returnReceipt"])
     if not next_phase:
@@ -134,13 +130,12 @@ def main():
     if not re.fullmatch("[0-9a-f]{64}", stamp):
         raise SystemExit("Risposta esecutore non valida")
     status = result["status"]
-    following = {"plan": {"PLANNED": "apply"},
-                 "apply": {"GATED": "migrate", "READY": None, "HELD": None, "ROLLED_BACK": None},
-                 "migrate": {"READY": None, "HELD": None, "ROLLED_BACK": None}, "rollback": {"ROLLED_BACK": None}}
-    next_phase = following[req["phase"]][status]
+    phase = req["phase"]
+    next_phase = module_phase(phase, status)
+    previous = json.loads(e.get("PLAN_MIGRATIONS") or "null")
     if req["module"] == "mcp" and req["phase"] in ("apply", "migrate") and status == "READY" and "retentionReview" in result:
         next_phase = RETENTION_ADMIN
-    previous = json.loads(e.get("PLAN_MIGRATIONS") or "null")
+    # Publish both outputs before propagating a terminal denial.
     with open(e["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
         module_review(f, e["MODULE"], req["phase"], result, next_phase, previous)
     with open(e["GITHUB_OUTPUT"], "a") as f:
@@ -150,9 +145,7 @@ def main():
             if rows is not None:
                 public = [{k: row[k] for k in ("version", "checksum")} for row in rows]
                 print("migrations=" + json.dumps(public), file=f)
-    if req["phase"] in ("apply", "migrate") and status not in ("READY", "GATED"):
-        raise SystemExit(1)
-
+    require_module_success(phase, status)
 
 if __name__ == "__main__":
     main()

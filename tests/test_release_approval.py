@@ -279,6 +279,21 @@ class Approval(unittest.TestCase):
         result = dict(digest=STAMP, lastVersion=21, head=29, readiness="UP")
         self.assertEqual(self.client(wf, "apply", result, OPERATION=wf)[0], [])
 
+    def test_partial_stop_review_ends_at_apply(self):
+        wf = "semantic-a2-cutover"
+        env = dict(RELEASE="next", DIRECTION="compensate", QUEUE="empty", WORKER_PROOF="false",
+                   FAILURE_RUN="47090705786", FAILURE_CLAIM_SHA256="f" * 64)
+        cids = dict(adapter="1" * 64, southbound="2" * 64)
+        scope = dict(run=env["FAILURE_RUN"], claimSha256=env["FAILURE_CLAIM_SHA256"], head=38,
+                     epoch=41, cids=cids, stopRoles=["adapter"])
+        plan = dict(digest=STAMP, compensation=scope)
+        self.review(self.client(wf, "plan", plan, **env), "apply", scope["run"], scope["claimSha256"],
+                    *cids.values(), "OPERATE 38", "epoca 41", "stop R3 del solo adapter")
+        notices, summary, outputs = self.client(wf, "apply", dict(plan, status="RECONCILED"), **env)
+        self.assertEqual(notices, [])
+        self.assertEqual(outputs["migration"], "false")
+        self.assertIn("Ricevuta RECONCILED", summary)
+
     def test_clients_bound_notice_and_keep_full_summary(self):
         # CR/LF cannot appear in a validated Gateway field path. The JSON key
         # itself can contain percent and double colon, even in a valid plan.

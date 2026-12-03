@@ -58,26 +58,11 @@ def verify_stop_claim(rt, old, body, root):
                 not (root / "create-intent.json").exists(), "PRE_STOP_DRIFT")
 
 
-def verify_compensation_custody(p, rt, receipt):
-    failed = rt.inspect(p["failedName"], missing=True)
-    require(not failed or failed["Id"] == receipt.get("successorCid"), "FAILED_NAME_OCCUPIED")
-    if "successorCid" in receipt:
-        require(failed and not failed["State"]["Running"] and
-                not failed["NetworkSettings"]["Networks"], "PARK_UNCONFIRMED")
-
-
 def resume(p, rt, approved, *, seal=None):
     """The executor has compared the approved recovery plan under its exclusive lock."""
-    observed = proposal(p, rt)
-    parent = Path(p["journal"])
-    root = parent / observed["sourcePlan"]
-    has_receipt = "receipt.json" in observed["journal"]
-    receipt = op.read(root, "receipt.json") if has_receipt else None
-    if observed != approved:
-        if receipt and receipt.get("rollback") == "ROLLED_BACK":
-            # Diagnose an occupant that arrived between the recovery review and apply.
-            verify_compensation_custody(p, rt, receipt)
-        raise Held("RECOVERY_PLAN_CHANGED")
+    root, has_receipt, receipt = recovery_source(p, rt, approved)
+    parent = root.parent
+    # Keep the module lock until the reviewed source is closed.
     lock = parent / (p["module"] + ".lock")
     body = op.read(root, "plan.json")
     old = op.load_predecessor(p, rt, root)
@@ -85,8 +70,9 @@ def resume(p, rt, approved, *, seal=None):
               "predecessorCid": old["Id"]}
     # A completed receipt is immutable. Re-attest before releasing a leftover lock.
     if has_receipt:
-        require(op.terminal_kind("receipt", receipt),
-                "TERMINAL_HELD_REQUIRES_OWNER")
+        require(
+            op.terminal_kind("receipt", receipt),
+            "TERMINAL_HELD_REQUIRES_OWNER")
         forward = receipt["status"] == "READY"
         doc = rt.inspect(p["container"])
         cid = receipt["successorCid"] if forward else old["Id"]
@@ -102,11 +88,13 @@ def resume(p, rt, approved, *, seal=None):
                         "TERMINAL_GENERATION_CHANGED")
             else:
                 require(snapshot(doc) == body["oldFrameSha256"], "TERMINAL_GENERATION_CHANGED")
+            # Compensation must still own the failed name. A foreign
+            # occupant or a successor with surviving networks prevents
+            # closure even if the predecessor is serving requests.
             verify_compensation_custody(p, rt, receipt)
         op.verify_database(p, rt, old, root, migrated=forward)
         op.verify_flyway_return(p, rt, old, root)
-        op.close_receipt(p, root, "receipt", receipt, seal, old)
-        op.unlock_module(lock)
+        complete_resume(p, root, receipt, seal, old, lock)
         return receipt
     verify_stop_claim(rt, old, body, root)
     created = (root / "created.json").exists()
@@ -149,15 +137,14 @@ def resume(p, rt, approved, *, seal=None):
                 require(all(proof[k] == v for k, v in body["flywayBaseline"].items()), "FLYWAY_BASELINE_CHANGED")
                 expected["flywayReview"] = proof
             require(stage == expected, "MIGRATION_PLAN_CHANGED")
-            migration_stamp = op.public_output.migration_binding(stage)
             if (root / "release-signal.json").exists():
-                require(op.read(root, "migration-review-consumed.json") == {"digest": migration_stamp},
+                require(op.read(root, "migration-review-consumed.json") == {"digest": op.public_output.migration_binding(stage)},
                         "MIGRATION_REVIEW_UNPROVEN")
                 proof = op.release(p, rt, old, cid, root, expected_generation=generation)
                 op.retained(p, rt, old)
-                result.update(status="READY", readiness="UP", migrationSha256=migration_stamp, **proof)
+                result.update(status="READY", readiness="UP", migrationSha256=op.public_output.migration_binding(stage), **proof)
             else:
-                result.update(status="GATED", migrationSha256=migration_stamp)
+                result.update(status="GATED", migrationSha256=op.public_output.migration_binding(stage))
         else:
             op.finish_apply(p, rt, body, old, cid, root, result, defer_migration=True)
         if result["status"] == "GATED":
@@ -190,3 +177,29 @@ def resume(p, rt, approved, *, seal=None):
 
 proposal = op.public_output.release_output(proposal)
 resume = op.public_output.release_output(resume)
+
+
+def verify_compensation_custody(p, rt, receipt):
+    failed = rt.inspect(p["failedName"], missing=True)
+    require(not failed or failed["Id"] == receipt.get("successorCid"), "FAILED_NAME_OCCUPIED")
+    if "successorCid" in receipt:
+        require(failed and not failed["State"]["Running"] and
+                not failed["NetworkSettings"]["Networks"], "PARK_UNCONFIRMED")
+
+
+def recovery_source(p, rt, approved):
+    observed = proposal(p, rt)
+    root = Path(p["journal"]) / observed["sourcePlan"]
+    has_receipt = "receipt.json" in observed["journal"]
+    receipt = op.read(root, "receipt.json") if has_receipt else None
+    if observed != approved:
+        if receipt and receipt.get("rollback") == "ROLLED_BACK":
+            # Diagnose an occupant that arrived between the recovery review and apply.
+            verify_compensation_custody(p, rt, receipt)
+        raise Held("RECOVERY_PLAN_CHANGED")
+    return root, has_receipt, receipt
+
+
+def complete_resume(profile, root, receipt, seal, old, lock):
+    op.close_receipt(profile, root, "receipt", receipt, seal, old)
+    op.unlock_module(lock)
