@@ -83,22 +83,22 @@ def validate(req, policy):
     elif req.get("operation") == "module-install":
         from module_release.install_contract import valid_request
         need(valid_request(req, policy, common), "MODULE_INSTALL_REQUEST_SCOPE")
-    elif req.get("operation") == "semantic-database-migration":
-        need(set(req) == common | {"operation"} and req["phase"] in ("plan", "apply")
-             and "semanticDatabase" in policy, "SEMANTIC_DATABASE_REQUEST_SCOPE")
+    elif req.get("operation") in ("semantic-database-migration", "source-api-quota"):
+        profile, code = DATABASE_REQUESTS[req["operation"]]
+        need(set(req) == common | {"operation"} and req["phase"] in ("plan", "apply") and profile in policy, code)
     elif req.get("operation") == "gateway-release":
         from gateway_policy import valid_request
         need("gateway" in policy and valid_request(req, common), "GATEWAY_REQUEST_SCOPE")
     else:
-        fields = common | {"direction", "queue"}
-        if req.get("release") == "next":
-            fields.add("release")
-            if "confirmNoReturn" in req:
-                fields.add("confirmNoReturn")
-                need(type(req["confirmNoReturn"]) is bool, "RETURN_CONFIRMATION_FIELD")
-        need(set(req) == fields and req["phase"] in PHASES
-             and req["direction"] in ("forward", "return") and req["queue"] in ("empty", "inventory")
-             and (req["phase"] not in ("proof", "migrate") or req["direction"] == "forward"), "REQUEST_FIELDS")
+        if req.get("operation") == "vertical-mock-admin":
+            from vertical_mock_admin import validate_request
+            validate_request(req, common)
+        else:
+            fields = cutover_request_fields(req, common)
+            need(set(req) == fields
+                 and req["phase"] in PHASES
+                 and req["direction"] in ("forward", "return") and req["queue"] in ("empty", "inventory")
+                 and (req["phase"] not in ("proof", "migrate") or req["direction"] == "forward"), "REQUEST_FIELDS")
     need(req["attempt"] == "1"
          and re.fullmatch("[1-9][0-9]{0,19}", req["run"])
          and re.fullmatch("[0-9a-f]{40}", req["commit"]) and req["commit"] == policy["commit"]
@@ -143,10 +143,10 @@ def authorize(req, policy, get, state):
     installing = req.get("operation") == "module-install"
     if installing:
         workflow = ".github/workflows/module-install.yml"
-    if req.get("operation") == "gateway-release":
-        workflow = ".github/workflows/gateway-release.yml"
-    if req.get("operation") == "semantic-database-migration":
-        workflow = ".github/workflows/semantic-database-migration.yml"
+    if req.get("operation") in (
+        "gateway-release", "vertical-mock-admin", *DATABASE_REQUESTS
+    ):
+        workflow = f".github/workflows/{req['operation']}.yml"
     need(str(run["id"]) == req["run"] and run["run_attempt"] == 1
          and run["event"] == "workflow_dispatch" and run["status"] in ("in_progress", "queued")
          and run["path"] == workflow and run["head_sha"] == req["commit"]
@@ -158,8 +158,8 @@ def authorize(req, policy, get, state):
     need(any(job.get("status") == "in_progress" and job.get("runner_name") == runner
              and job.get("name") == req["phase"] + " " + req["digest"] for job in jobs),
          "RUN_NOT_AUTHORIZED")
-    branch = get("/branches/" + quote(policy["branch"], safe=""))
-    need(branch["protected"] is True and branch["commit"]["sha"] == req["commit"], "PROTECTED_REF_DRIFT")
+    if (status_review := authorize_protected_ref(req, policy, get, state)) is not None:
+        return status_review
     env = get("/environments/" + quote(policy["environment"], safe=""))
     rules = [r for r in env["protection_rules"] if r["type"] == "required_reviewers"]
     need(env["id"] == policy["environmentId"] and env["name"] == policy["environment"]
@@ -208,7 +208,7 @@ def consume_module_approval(req, policy, state, index, review, consume):
     phase = req["phase"]
     if (req.get("operation") != "module-release" or phase not in ("apply", "migrate") or
             not reviewed(policy["modules"][req["module"]])):
-        return consume(directory, phase, index)
+        return consume_direct_approval(req, directory, index, consume)
     from store import read, save
     proposal = read(directory / "plan")
     parent = proposal["planSha256"]
@@ -232,3 +232,48 @@ def consume_module_approval(req, policy, state, index, review, consume):
     else:
         save(target, claim)
     consume(directory, req["phase"], index)
+
+
+def cutover_request_fields(req, common):
+    fields = common | {"direction", "queue"}
+    if req.get("release") == "next":
+        fields.add("release")
+        if "confirmNoReturn" in req:
+            fields.add("confirmNoReturn")
+            need(type(req["confirmNoReturn"]) is bool, "RETURN_CONFIRMATION_FIELD")
+    return fields
+
+
+def authorize_protected_ref(req, policy, get, state):
+    branch = get("/branches/" + quote(policy["branch"], safe=""))
+    need(protected_ref(req, policy, get, branch), "PROTECTED_REF_DRIFT")
+    if req.get("operation") != "vertical-mock-admin":
+        return None
+    need(get("")["default_branch"] == policy["branch"], "PROTECTED_REF_DRIFT")
+    if req["phase"] != "status":
+        return None
+
+    from store import begin_plan
+
+    begin_plan(state / req["run"])
+    return digest({"mandate": req, "approval": "none"})
+
+
+DATABASE_REQUESTS = {
+    "semantic-database-migration": ("semanticDatabase", "SEMANTIC_DATABASE_REQUEST_SCOPE"),
+    "source-api-quota": ("sourceApiQuota", "SOURCE_API_QUOTA_REQUEST_SCOPE"),
+}
+
+
+def protected_ref(req, policy, get, branch):
+    return (branch["protected"] is True and branch["commit"]["sha"] == req["commit"]
+            and (req.get("operation") != "source-api-quota" or get("")["default_branch"] == policy["branch"]))
+
+
+def consume_direct_approval(req, directory, index, consume):
+    if req.get("operation") == "source-api-quota":
+        from store import read
+        need(index == 1, "EXACT_HUMAN_REVIEW_REQUIRED")
+        plan = directory / "plan"
+        need(plan.is_file() and digest(read(plan)) == req["digest"], "APPROVED_PLAN_DRIFT")
+    return consume(directory, req["phase"], index)

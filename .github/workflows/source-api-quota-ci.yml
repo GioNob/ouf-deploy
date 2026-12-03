@@ -1,0 +1,38 @@
+name: Source API quota PostgreSQL tests
+on:
+  pull_request:
+    paths:
+      - 'tools/privileged_executor/source_api_quota.py'
+      - 'tools/privileged_executor/source-api-rate-quota.sql'
+      - 'tools/privileged_executor/semantic_database.py'
+      - 'tools/privileged_executor/mandate.py'
+      - 'tools/privileged_executor/store.py'
+      - 'tests/test_source_api_quota.py'
+      - '.github/workflows/source-api-quota.yml'
+      - '.github/workflows/source-api-quota-ci.yml'
+permissions:
+  contents: read
+jobs:
+  postgres:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 2s --health-timeout 5s --health-retries 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Unit and PostgreSQL integration tests of the quota operation
+        env:
+          OUF_SOURCE_API_QUOTA_TEST_DSN: postgresql://postgres@127.0.0.1:5432/postgres
+        run: |
+          set -euo pipefail
+          command -v psql
+          /usr/bin/python3 -I -B -m unittest discover -s tests -p test_source_api_quota.py -v

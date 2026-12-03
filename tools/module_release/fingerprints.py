@@ -46,7 +46,7 @@ def secret_sources(policy):
         for area in ("configDelta", "install"):
             section = module.get(area, {})
             if isinstance(section, dict):
-                paths.update(Path(b["source"]) for b in section.get("binds", []) if b.get("mode") == "ro")
+                paths.update(Path(b["source"]) for b in section.get("binds", []) if b.get("mode") in ("ro", "dirRo"))
         roles = module.get("migration", {}).get("retentionAdmin032", {})
         paths.update(Path(roles[k]) for k in ("adminPassfile", "maintenancePassfile") if k in roles)
     return paths

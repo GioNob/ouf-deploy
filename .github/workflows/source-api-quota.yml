@@ -1,0 +1,103 @@
+name: Source API PostgreSQL quota
+on: workflow_dispatch
+permissions: {}
+concurrency:
+  group: ouf-vps-privileged-operations
+  cancel-in-progress: false
+
+env:
+  OPERATION: source-api-quota
+jobs:
+  intent:
+    if: github.ref_type == 'branch' && github.ref_protected && github.run_attempt == '1' && github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      digest: ${{ steps.intent.outputs.digest }}
+    steps:
+      - id: intent
+        shell: bash
+        run: |
+          /usr/bin/python3 -I - <<'PY'
+          import hashlib, json, os
+          e = os.environ
+          scope = dict(run=e["GITHUB_RUN_ID"], attempt=e["GITHUB_RUN_ATTEMPT"], commit=e["GITHUB_SHA"], operation=e["OPERATION"])
+          stamp = hashlib.sha256(json.dumps(scope, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+          with open(e["GITHUB_OUTPUT"], "a") as f:
+              print("digest=" + stamp, file=f)
+          PY
+
+  plan:
+    name: plan ${{ needs.intent.outputs.digest }}
+    needs: intent
+    runs-on: &vps [self-hosted, Linux, X64, ouf-vps-test]
+    permissions: {contents: read, actions: read, deployments: read}
+    timeout-minutes: 5
+    env:
+      PHASE: plan
+      DIGEST: ${{ needs.intent.outputs.digest }}
+    outputs:
+      digest: ${{ steps.call.outputs.digest }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - &invoke
+        id: call
+        env:
+          REVIEW_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          /usr/bin/python3 -I - <<'PY'
+          import json, os, re, runpy, subprocess
+          e = os.environ
+          req = dict(run=e["GITHUB_RUN_ID"], attempt=e["GITHUB_RUN_ATTEMPT"], commit=e["GITHUB_SHA"],
+                     operation=e["OPERATION"], phase=e["PHASE"], digest=e["DIGEST"])
+          wire = json.dumps({"request": req, "token": e.pop("REVIEW_TOKEN")}).encode()
+          out = subprocess.run(["/usr/bin/sudo", "-n", "--", "/usr/local/sbin/ouf-a2"],
+                               input=wire, capture_output=True)
+          with open(e["GITHUB_STEP_SUMMARY"], "a") as summary:
+              if out.returncode:
+                  error = out.stderr.decode("ascii", "replace").strip()
+                  code = error if re.fullmatch(r"[A-Z][A-Z_]{1,79}", error) else "EXECUTOR_HELD"
+                  print(f"HELD · {code} · digest della richiesta {req['digest']}", file=summary)
+                  raise SystemExit(code)
+              result = json.loads(out.stdout)
+              stamp = result["digest"]
+              status = result["status"]
+              if not re.fullmatch("[0-9a-f]{64}", stamp) or status not in ("CREATE", "UNCHANGED", "DRIFT", "HELD"):
+                  raise SystemExit("Risposta esecutore non valida")
+              facts = [f"Esito {status}", f"SHA-256 script {result['scriptSha256']}",
+                       f"Ruoli `{result['adminUser']}` (connessione), `{result['ownerRole']}` (owner), `{result['adapterRole']}` (adattatore)"]
+              if result["definitionSha256"]:
+                  facts.append(f"SHA-256 definizione charge {result['definitionSha256']}")
+              if req["phase"] == "plan":
+                  facts.append(f"Database `{result['database']}`")
+              if status in ("DRIFT", "HELD"):
+                  facts.append(f"Motivo {result['reason']}")
+              print(f"Digest {stamp}", file=summary)
+              print(file=summary)
+              for fact in facts:
+                  print(f"- {fact}", file=summary)
+              print(file=summary)
+              if status in ("DRIFT", "HELD"):
+                  raise SystemExit(status)
+              if req["phase"] == "plan":
+                  runpy.run_path(".github/scripts/release_review.py")["approval"](summary, "apply", stamp, facts)
+          with open(e["GITHUB_OUTPUT"], "a") as f:
+              print("digest=" + stamp, file=f)
+          PY
+
+  apply:
+    name: apply ${{ needs.plan.outputs.digest }}
+    needs: plan
+    runs-on: *vps
+    environment: ouf-vps-privileged
+    permissions: {contents: read, actions: read, deployments: read}
+    timeout-minutes: 5
+    env:
+      PHASE: apply
+      DIGEST: ${{ needs.plan.outputs.digest }}
+    steps:
+      - *invoke

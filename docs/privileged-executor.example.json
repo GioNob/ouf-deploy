@@ -61,6 +61,14 @@
     "database": "ouf_semantic",
     "schema": "ouf_sem"
   },
+  "sourceApiQuota": {
+    "postgresCid": "<full PostgreSQL CID>",
+    "socket": "</absolute PostgreSQL socket directory>",
+    "adminUser": "<local PostgreSQL connection role>",
+    "database": "<quota database>",
+    "ownerRole": "<quota owner role>",
+    "adapterRole": "<quota adapter role>"
+  },
   "failedName": "<semantic returned>",
   "readinessPort": 0,
   "runbooks": {
@@ -762,6 +770,7 @@
         ],
         "attempts": 30
       },
+      "admin": {"tokenFile": "<absolute private admin token file>"},
       "inbox": "<absolute transport inbox>",
       "journal": "<absolute private journal directory>",
       "dockerSocket": "<absolute Docker socket>",
