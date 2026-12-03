@@ -1044,3 +1044,11 @@ Il ramo MCP T2 conferma il sottocomando `migrate-analysis-retention-032`. Deploy
 Ripristinato il caso `HELD` accanto a `UNVERIFIED`. La prova di parità inietta il guasto di lettura del catalogo nella fase amministrativa e nel batch, confronta i diagnostici con l’esecutore di riferimento e verifica la ripresa. Il controllo dei worker per `apply`, `migrate` e `rollback` usa le fasi correnti 032 e batch. Le evidenze locali di preparazione T2 non attestano worker 019 registrati in esercizio. [Test di parità](../tests/test_module_release_no_delta.py) · [Test retention](../tests/test_module_release_retention_032.py)
 
 Passano offline 117 test di retention, parità, configurazione, T2 e approvazione. Una prova richiede `flock` su Linux ed è saltata su Windows. La verifica del catalogo copre quattro letture iniettate fra i due esecutori.
+
+## 3 dicembre 2026 · parità T2 e driver g3
+
+Il job `native` sul merge `4686a068` segnala hunk di lunghezza diversa in
+cinque file del driver. I cinque blob prima della PR #251 coincidono con
+quelli del riferimento T2 `119a2f31`. Il controllo usa il blob del merge
+per ciascuno di quei cinque file e applica la stessa regola anche a un
+ripristino integrale alla versione T2. [Test di parità](../tests/test_module_release_no_delta.py)

@@ -37,6 +37,16 @@ FAULT_REFERENCE = "66e49380f98f0d91d7ba23246c3d85837f6e7c37"
 # The integrated main parent defines the T2 delta. The merge pins its source locations.
 INTEGRATED_REFERENCE = "81c2e261c7c88e2a358920a98514f3ab614d3905"
 T2_SOURCE_REFERENCE = "119a2f31d390f37b37bfa25629ce0ba57ec9ccf4"
+# PR #251 (63s) approved in-place changes to these g3 controllers after T2.
+# Use their merged blobs as the line baseline for subsequent edits.
+G3_DRIVER_SOURCE_REFERENCE = "4686a06828915b99b38640927be4fc52e18aaf19"
+G3_DRIVER_SOURCE_PATHS = frozenset({
+    "tools/semantic_lease_kernel_migration/cli.py",
+    "tools/semantic_lease_kernel_migration/native.py",
+    "tools/semantic_lease_kernel_migration/native_g3.py",
+    "tools/semantic_lease_kernel_migration/transition_g3.py",
+    "tools/semantic_provider_r3/upgrade.py",
+})
 
 
 def installer_plan(root, profile, fail_read=0):
@@ -635,11 +645,14 @@ class NoDeltaParity(unittest.TestCase):
         self.assertTrue(t2_paths)
         later_paths = git(*names, "--diff-filter=MDT", T2_SOURCE_REFERENCE, *scope)
         paths = set(os.fsdecode(t2_paths + later_paths).split("\0")) - {""}
+        # A driver file reverted byte-for-byte to T2 still needs the g3 check.
+        paths.update(G3_DRIVER_SOURCE_PATHS)
         for path in sorted(paths):
             with self.subTest(path=path):
-                original = git("show", f"{T2_SOURCE_REFERENCE}:{path}")
+                reference = G3_DRIVER_SOURCE_REFERENCE if path in G3_DRIVER_SOURCE_PATHS else T2_SOURCE_REFERENCE
+                original = git("show", f"{reference}:{path}")
                 diff = git("diff", "--no-renames", "--no-color", "--no-ext-diff", "--no-textconv",
-                           "--unified=0", T2_SOURCE_REFERENCE, "--", path)
+                           "--unified=0", reference, "--", path)
                 self.assertNotIn(b"Binary files ", diff)
                 for hunk in re.finditer(rb"^@@ -(\d+)(?:,(\d+))? \+\d+(?:,(\d+))? @@", diff, re.M):
                     old, removed, added = (int(n or 1) for n in hunk.groups())

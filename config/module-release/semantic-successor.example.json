@@ -2,9 +2,9 @@
   "ci": {
     "repository": "GioNob/ouf-semantic-registry",
     "workflow": "module-ci.yml",
-    "pullRequest": 75,
-    "sourceCommit": "ffa81696d91c917e8d81a4762888cc4da3ae8196",
-    "sourceTree": "3cf60ff5440e6927eeee9869cbe76f1469e2e823",
+    "pullRequest": 68,
+    "sourceCommit": "5b1bffd902e00dcfb07d4bc23228283c305634c0",
+    "sourceTree": "97bb770a17ae0f519445874a1262fac69c5615f7",
     "imageName": "ouf-semantic-registry",
     "manifestSchema": "ouf.semantic-tested-image.v1",
     "artifactPrefix": "semantic-registry-governed-image"
