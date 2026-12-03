@@ -12,7 +12,8 @@
     "epoch": 41,
     "receipt": "failure-stop.reconciliation",
     "t2SourceParity": "LOCAL_PASS",
-    "compensationTestsPassed": 8,
+    "compensationTestsPassed": 15,
+    "astraReviewFixes": "LOCAL_PASS",
     "runtimeApply": false
   },
   "releaseProvenanceTask88": {

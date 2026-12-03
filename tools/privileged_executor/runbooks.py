@@ -133,9 +133,9 @@ class Books:
                     "returncode": result.returncode, "stdoutSha256": hashlib.sha256(result.stdout).hexdigest(),
                     "result": row}
         save(self.home / ("book-" + uuid.uuid4().hex), evidence)
-        if (op == "stop" and approved and result.returncode == 1 and row.get("status") == "HELD"
-                and row.get("reason") == "R3_PLAN_DIGEST_CHANGED" and row.get("doNotRerunApply") is False
-                and not row.get("outputCreated") and row["dockerStopRequests"] == 0):
+        # Persist the invocation above before treating its collision as no effect.
+        if (op == "stop" and approved
+                and stop_digest_changed(result.returncode, row)):
             raise RenewalCollision()
         if (op == "issue" and approved and result.returncode == 1 and row.get("status") == "HELD"
                 and row.get("reason") == "PLAN_DIGEST_MISMATCH" and row.get("phase") == "PREFLIGHT"
@@ -232,3 +232,10 @@ def stop_quiesced(books, version, proposal):
         return books.call("stop", version, proposal["planSha256"])
     except RenewalCollision:
         raise Held("STOP_REQUIRES_NEW_REVIEW") from None
+
+
+def stop_digest_changed(returncode, row):
+    requests = row.get("dockerStopRequests")
+    return (returncode == 1 and row.get("status") == "HELD"
+            and row.get("reason") == "R3_PLAN_DIGEST_CHANGED" and row.get("doNotRerunApply") is False
+            and row.get("outputCreated", False) is False and type(requests) is int and requests == 0)

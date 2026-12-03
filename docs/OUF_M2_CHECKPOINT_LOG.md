@@ -1060,3 +1060,7 @@ Il candidato locale vincola il dispatch di compensazione al `failure-stop.claim`
 ## 3 dicembre 2026 · task-89-b · parità T2 della compensazione
 
 Gli helper in coda ai quattro moduli Python mantengono le sostituzioni a righe pari nei punti di aggancio. Passano `DEP_58LO_03` sugli hunk, `DEP_58QB_06` sulla riga pubblica di errore e gli otto casi di compensazione. [Test di parità](../tests/test_module_release_no_delta.py) · [Test di compensazione](../tests/test_privileged_executor_compensation.py)
+
+## 3 dicembre 2026 · task-89-c · correzioni della review Astra
+
+Le 15 prove offline di compensazione includono il supervisore inattivo con journal `WAITING`, il cambio di epoca di ciascun CID fra riconciliazione, plan e apply del ritorno e il nuovo piano dopo una collisione con zero richieste Docker. Il candidato conserva il claim superato e blocca nuovi stop per i claim con esito incerto. [Test di compensazione](../tests/test_privileged_executor_compensation.py)
