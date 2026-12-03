@@ -117,7 +117,10 @@ class FailedRoleStop(unittest.TestCase):
                              lockFile="/guard", coordinationJournal="/lease")
         nft = {"path": self.args.nft, "sha256": self.args.nft_sha256}
         self.sup = {"coordinator": dict(commonLockPath="/guard", journalPath="/lease", nftBinding=nft)}
-        self.profile = dict(policy={"tableName": "ouf_r3_southbound"}, bundleHash=self.epoch["bundleHash"],
+        self.profile = dict(policy={"tableName": "ouf_r3_southbound",
+                                   "attachments": [{"ifindex": 749, "interface": "veth-test"}]},
+                            namespaceLinks=[{"interface": "eth0", "ifindex": 2, "hostIfindex": 749}],
+                            bundleHash=self.epoch["bundleHash"],
                             expectedFootprint="f" * 64)
         grant = {**stable, **self.template, "operationBinding": binding, "evidenceBinding": {},
                  "profile": self.profile, "runtimeBinding": {"root": "/runc"},
@@ -168,6 +171,72 @@ class FailedRoleStop(unittest.TestCase):
         O.observe_stop_residue(args, self.runtime, self.cfg, self.head, self.epochs, self.sup,
                               "boot", snapshot, lambda: self.head, stop_cleanup)
         return snapshot
+
+    def numeric_ifindexes(self):
+        matches = [{"match": {"left": {"meta": {"key": key}}, "op": "==", "right": "veth-test"}}
+                   for key in ("iif", "oif")]
+        self.kernel_tables["bridge"]["nftables"].append({"rule": {"chain": "guard_forward", "expr": matches}})
+        named = copy.deepcopy(self.kernel_tables)
+        self.backend.footprint.side_effect = lambda value: self.profile["expectedFootprint"] if value == named else "0" * 64
+        matches[0]["match"]["right"] = "749"
+        matches[1]["match"]["right"] = 749
+        self.backend.run.return_value = '[{"ifindex":1,"ifname":"lo"}]'
+        return [expr["match"] for expr in matches]
+
+    def approved_stop_with_numeric_ifindexes(self):
+        self.numeric_ifindexes()
+        before = self.observe(self.args)
+        stopped = successful("stop", self.current)
+        for key in ("tables", "candidates"):
+            self.current[key]["adapter"] = stopped[key]["adapter"]
+        return before
+
+    def test_normalizes_missing_ifindexes_during_plan_and_owner_rollback(self):
+        before = self.approved_stop_with_numeric_ifindexes()
+        self.assertEqual(self.kernel_tables["bridge"]["nftables"][-1]["rule"]["expr"][0]["match"]["right"], "749")
+        observed = self.observe(self.args, stop_cleanup=before)
+        self.assertEqual(observed["failedRoleTables"], before["failedRoleTables"])
+        self.assertEqual(self.backend.run.call_count, 3)
+        self.backend.run.assert_called_with("ip", ["-j", "link", "show"])
+        self.backend.remove.assert_called_once_with()
+        self.assertEqual(self.gate.record()["state"], "ROLLED_BACK")
+
+    def test_numeric_ifindexes_do_not_explain_other_table_drift(self):
+        self.numeric_ifindexes()[0]["op"] = "!="
+        with self.assertRaisesRegex(O.A.OperationDenied, "R3_FAILED_ROLE_TABLES_DRIFT"):
+            self.observe(self.args)
+        self.backend.remove.assert_not_called()
+
+    def test_unregistered_ifindex_is_held(self):
+        self.numeric_ifindexes()[0]["right"] = "750"
+        with self.assertRaisesRegex(O.A.OperationDenied, "R3_FAILED_ROLE_TABLES_DRIFT"):
+            self.observe(self.args)
+        self.backend.run.assert_not_called()
+        self.backend.remove.assert_not_called()
+
+    def test_live_registered_name_or_index_is_held(self):
+        self.numeric_ifindexes()
+        for link in ({"ifindex": 900, "ifname": "veth-test"}, {"ifindex": 749, "ifname": "veth-other"}):
+            with self.subTest(link=link):
+                self.backend.run.return_value = json.dumps([link])
+                with self.assertRaisesRegex(O.A.OperationDenied, "R3_FAILED_ROLE_TABLES_DRIFT"):
+                    self.observe(self.args)
+        self.backend.remove.assert_not_called()
+
+    def test_unproven_interface_listing_is_held(self):
+        self.numeric_ifindexes()
+        self.backend.run.side_effect = RuntimeError("NATIVE_OPERATION_UNPROVEN")
+        with self.assertRaisesRegex(O.A.OperationDenied, "R3_FAILED_ROLE_TABLES_DRIFT"):
+            self.observe(self.args)
+        self.backend.remove.assert_not_called()
+
+    def test_rollback_rechecks_ifindex_absence_before_removal(self):
+        before = self.approved_stop_with_numeric_ifindexes()
+        self.backend.run.side_effect = [self.backend.run.return_value, '[{"ifindex":749,"ifname":"veth-test"}]']
+        with self.assertRaisesRegex(O.A.OperationDenied, "R3_FAILED_ROLE_TABLES_DRIFT"):
+            self.observe(self.args, stop_cleanup=before)
+        self.backend.remove.assert_not_called()
+        self.assertEqual(self.gate.record()["state"], "PROTECTED")
 
     def test_apply_stops_only_adapter_then_rolls_back_southbound_with_its_owner(self):
         before = self.observe(self.args)
@@ -1026,8 +1095,8 @@ class DockerRestartPolicyTests(unittest.TestCase):
 
 
 def load_tests(loader, tests, pattern):
-    return unittest.TestSuite([loader.loadTestsFromTestCase(PortableTests), loader.loadTestsFromTestCase(NativeTests),
-                              loader.loadTestsFromTestCase(DockerRestartPolicyTests)])
+    return unittest.TestSuite(loader.loadTestsFromTestCase(case) for case in (
+        FailedRoleStop, PortableTests, NativeTests, DockerRestartPolicyTests))
 
 
 if __name__ == '__main__':
