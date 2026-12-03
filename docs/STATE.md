@@ -8,6 +8,8 @@ Il task-89-b ripristina la parità T2 dei quattro moduli Python interessati. Pas
 
 Il task-89-c richiede il supervisore `active/running` con journal `WAITING` per riconciliare la coppia ferma. Plan e apply del ritorno rileggono e confrontano le epoche dei due CID con la ricevuta. Una collisione di digest prima dello stop consente un nuovo piano approvato quando il journal prova zero richieste Docker. La riconciliazione in esercizio resta pendente. [Regressioni di compensazione](../tests/test_privileged_executor_compensation.py)
 
+Il task-89-d ripristina i nomi `Cutover.execute_phase` e `Cutover.execute_phase.<locals>.accept` registrati nel journal. La preparazione del piano passa a un helper in coda, preservando le posizioni T2. La matrice offline passa con 17 test superati e il caso con Engine isolato saltato. [Matrice revisionata](../tests/interruption_matrix.json)
+
 ## Sprint 03 · parità T2 dopo il merge del driver g3
 
 `DEP-58LO-03` usa il merge `4686a068` come riferimento per i cinque file

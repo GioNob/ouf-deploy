@@ -1328,15 +1328,15 @@ class Cutover:
             error.public_context = " ".join(filter(None, (self.interruption_context(), prior)))
             raise
 
-    def _execute_cutover_phase(self, review):
+    def execute_phase(self, review):
         phase = self.req["phase"]
         def accept():
             save(self.path / (phase + ".review"), {"request": self.req, "review": review})
-        if phase == "plan":
-            accept()
-            if self.window_guard is not None:
-                self.window = r3_window()
-            plan = self.with_window(self.initial())
+        # The interruption journal records execute_phase and accept by qualified name.
+        if self.req["direction"] == "compensate":
+            return self.compensate_partial_stop(review)
+        elif phase == "plan":
+            plan = self.prepare_cutover_plan(accept)
             if "resume" in plan or not self.forward:
                 recovery = self.migration_recovery()
                 if recovery is not None:
@@ -1442,10 +1442,11 @@ class Cutover:
         return {"digest": digest(result), "ingress": result["ingress"], "readiness": result["readiness"],
                 "worker": result["worker"]}
 
-    def execute_phase(self, review):
-        if self.req["direction"] == "compensate":
-            return self.compensate_partial_stop(review)
-        return self._execute_cutover_phase(review)
+    def prepare_cutover_plan(self, accept):
+        accept()
+        if self.window_guard is not None:
+            self.window = r3_window()
+        return self.with_window(self.initial())
 
     def initial_r3_action(self, sup, version):
         reconciled = self.partial_stop_return(version)

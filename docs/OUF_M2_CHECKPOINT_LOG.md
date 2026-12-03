@@ -1064,3 +1064,9 @@ Gli helper in coda ai quattro moduli Python mantengono le sostituzioni a righe p
 ## 3 dicembre 2026 · task-89-c · correzioni della review Astra
 
 Le 15 prove offline di compensazione includono il supervisore inattivo con journal `WAITING`, il cambio di epoca di ciascun CID fra riconciliazione, plan e apply del ritorno e il nuovo piano dopo una collisione con zero richieste Docker. Il candidato conserva il claim superato e blocca nuovi stop per i claim con esito incerto. [Test di compensazione](../tests/test_privileged_executor_compensation.py)
+
+## 3 dicembre 2026 · task-89-d · nomi nel journal di interruzione
+
+Il candidato locale ripristina `execute_phase` e la closure `accept` nel metodo originale. La matrice revisionata passa per 17 test, inclusi i sette casi A2 segnalati dal job native. Il caso con Engine isolato richiede l'attivazione esplicita della fixture. [Test della matrice](../tests/test_interruption_matrix.py)
+
+Su Windows passano anche 41 test di parità T2 e 130 test dell'esecutore, inclusa la compensazione. Le due suite saltano rispettivamente un test e sette test. [Test di parità](../tests/test_module_release_no_delta.py) · [Test di compensazione](../tests/test_privileged_executor_compensation.py)

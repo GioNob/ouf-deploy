@@ -14,6 +14,7 @@
     "t2SourceParity": "LOCAL_PASS",
     "compensationTestsPassed": 15,
     "astraReviewFixes": "LOCAL_PASS",
+    "interruptionMatrix": {"status": "LOCAL_PASS", "passed": 17, "skipped": 1},
     "runtimeApply": false
   },
   "releaseProvenanceTask88": {
