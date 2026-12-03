@@ -1,4 +1,5 @@
 import base64
+from contextlib import redirect_stderr, redirect_stdout
 import copy
 import hashlib
 from io import StringIO
@@ -12,7 +13,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from tools.analysis_mandate_deploy import approval, firewall, pki, profile, rollback_window as window
+from tools.analysis_mandate_deploy import activation_check, approval, firewall, pki, profile, readiness_acl
+from tools.analysis_mandate_deploy import rollback_window as window
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -70,7 +72,47 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(set(mcp), {profile.MCP_PREFIX + suffix for suffix in (
             "GATEWAY_ENDPOINT", "GATEWAY_CA_FILE", "WORKLOAD_CERT_FILE", "WORKLOAD_KEY_FILE", *profile.MCP_STATE,
         )})
-        self.assertEqual(gw["startKeyEnv"], self.config["references"]["startKeyEnv"])
+        for key in profile.SIGNING_KEYS:
+            self.assertEqual(gw[key + "File"], vals[key + "File"])
+            self.assertNotIn(key + "Env", gw)
+
+    def test_existing_env_references_and_mixed_custody_still_compile(self):
+        refs = self.config["references"]
+        keys = {}
+        for key in profile.SIGNING_KEYS:
+            binding = refs.pop(key + "File").removesuffix("_FILE")
+            refs[key + "Env"] = binding
+            keys[binding] = "fixture-material"
+        vals, links = profile.resolve(self.config, self.env | keys)
+        gw = profile.gateway(vals, links["gateway"])
+        for key in profile.SIGNING_KEYS:
+            self.assertEqual(gw[key + "Env"], refs[key + "Env"])
+            self.assertNotIn(key + "File", gw)
+        self.assertNotIn("fixture-material", json.dumps(gw))
+
+        del refs["startKeyEnv"]
+        refs["startKeyFile"] = "OUF_D104_START_KEY_FILE"
+        vals, links = profile.resolve(self.config, self.env)
+        gw = profile.gateway(vals, links["gateway"])
+        self.assertEqual(gw["startKeyFile"], self.env[refs["startKeyFile"]])
+        self.assertEqual(gw["bindingKeyEnv"], refs["bindingKeyEnv"])
+
+    def test_reject_both_or_missing_signing_references(self):
+        for key in profile.SIGNING_KEYS:
+            refs = self.config["references"]
+            both = refs | {key + "Env": "OUF_D104_EXTRA_KEY"}
+            neither = {field: ref for field, ref in refs.items() if field != key + "File"}
+            for bad in (both, neither):
+                with self.subTest(key=key, both=bad is both), self.assertRaisesRegex(ValueError, "exactly one"):
+                    profile.resolve(self.config | {"references": bad}, self.env)
+
+    def test_signing_file_paths_are_absolute_and_do_not_alias_other_files(self):
+        refs = self.config["references"]
+        for bad in ("relative/key", "/test/../key", self.env[refs["bindingKeyFile"]],
+                    self.env[refs["gatewayServerKeyFile"]], self.env[refs["gatewayClientCaFile"]],
+                    self.env[refs["mcpStateCertFile"]]):
+            with self.subTest(path=bad), self.assertRaises(ValueError):
+                profile.resolve(self.config, self.env | {refs["startKeyFile"]: bad})
 
     def test_default_profile_keeps_both_opt_ins_off(self):
         self.assertIs(self.config["batchOptIn"], False)
@@ -122,6 +164,133 @@ class ProfileTests(unittest.TestCase):
                 self.assertEqual(mode.count(f"ip daddr {destination} tcp dport {link.port}"), 3)
                 self.assertIn(f"ip daddr {destination} tcp dport {link.port} counter drop", mode)
                 self.assertNotIn("flush ruleset", mode)
+
+    def test_readiness_opens_only_authorization_with_batch_opt_in_off(self):
+        self.assertIs(self.config["batchOptIn"], False)
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        reference = root / "profile.json"
+        reference.write_text(json.dumps(self.config), encoding="utf-8")
+        ready = root / "readiness.nft"
+        auth = root / "authorization.nft"
+        gateway = root / "gateway.nft"
+        args = ["--profile", str(reference)]
+        self.addCleanup(profile.os.umask, profile.os.umask(0o077))
+        # Exercise the private writer while substituting the POSIX custody check.
+        with patch.dict(readiness_acl.os.environ, self.env), patch.object(pki, "private_path", return_value=root):
+            self.assertEqual(readiness_acl.main([*args, "--output", str(ready)]), 0)
+            for name, output in (("authorization", auth), ("gateway", gateway)):
+                self.assertEqual(profile.main([*args, name + "-acl", "--output", str(output)]), 0)
+
+        installed = self.env[self.config["references"]["installationId"]]
+        auth_table = profile.table_name("authorization", installed)
+        gateway_table = profile.table_name("gateway", installed)
+        admission = f'    iifname "edge-b" ip saddr {{ {addr(2)} }} return\n'
+        ready_rules = ready.read_text(encoding="utf-8")
+        self.assertIn(admission, ready_rules)
+        self.assertIn(f"table inet {auth_table} {{", ready_rules)
+        self.assertNotIn(gateway_table, ready_rules)
+        self.assertEqual(ready_rules.replace(admission, ""), auth.read_text(encoding="utf-8"))
+        gateway_rules = gateway.read_text(encoding="utf-8")
+        self.assertIn(f"table inet {gateway_table} {{", gateway_rules)
+        self.assertNotIn("saddr", gateway_rules)
+
+
+class ActivationCheckTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.reference, _ = fixture()
+        self.mcp = [{"Config": {"Env": ["FIXTURE_SECRET=redact-me", "OUF_ANALYSIS_RUN_ENABLED=false"]}}]
+        self.authority = {"dispatchEnabled": False}
+
+    def inputs(self, *, authority, mcp, reference=None):
+        path = self.root / "profile.json"
+        path.write_text(json.dumps(self.reference if reference is None else reference), encoding="utf-8")
+        args = ["--profile", str(path)]
+        for kind, docs in (("authority-config", authority), ("mcp-inspect", mcp)):
+            for i, doc in enumerate(docs):
+                path = self.root / f"{kind}-{i}.json"
+                path.write_text(json.dumps(doc), encoding="utf-8")
+                args.extend((f"--{kind}", str(path)))
+        return args
+
+    def check(self, args):
+        with redirect_stdout(StringIO()) as stdout, redirect_stderr(StringIO()) as stderr:
+            status = activation_check.main(args)
+        self.assertNotIn("redact-me", stdout.getvalue() + stderr.getvalue())
+        return status, stdout.getvalue().splitlines(), stderr.getvalue().splitlines()
+
+    def test_every_replica_can_pass_without_resolving_private_references(self):
+        for enabled in (False, True):
+            with self.subTest(batchOptIn=enabled):
+                args = self.inputs(authority=[self.authority] * 2, mcp=[self.mcp] * 2,
+                                   reference=self.reference | {"batchOptIn": enabled})
+                self.assertEqual(self.check(args), (0, ["D104_ACTIVATION_PRECHECK_OK"], []))
+
+    def test_first_activation_requires_every_batch_env_absent_on_every_replica(self):
+        option = "--require-mcp-batch-env-absent"
+        args = self.inputs(authority=[self.authority], mcp=[self.mcp] * 2)
+        self.assertEqual(self.check([*args, option]), (0, ["D104_ACTIVATION_PRECHECK_OK"], []))
+        for name in profile.mcp({}, enabled=False):
+            with self.subTest(name=name):
+                env = [*self.mcp[0]["Config"]["Env"], name + "="]
+                args = self.inputs(authority=[self.authority], mcp=[self.mcp, [{"Config": {"Env": env}}]])
+                self.assertEqual(self.check([*args, option]), (2, [], ["mcp-inspect[2] MCP_BATCH_ENV_PRESENT"]))
+        env = [*self.mcp[0]["Config"]["Env"], profile.MCP_PREFIX + "GATEWAY_ENDPOINT=redact-me"]
+        args = self.inputs(authority=[self.authority], mcp=[[{"Config": {"Env": env}}]])
+        self.assertEqual(self.check([*args, option]), (2, [], ["mcp-inspect[1] MCP_BATCH_ENV_PRESENT"]))
+        self.assertEqual(self.check(args), (0, ["D104_ACTIVATION_PRECHECK_OK"], []))
+
+    def test_every_authority_must_have_explicit_boolean_false(self):
+        for bad in ({}, {"dispatchEnabled": True}, {"dispatchEnabled": "false"},
+                    {"dispatchEnabled": None}, {"dispatchEnabled": 0}, []):
+            with self.subTest(authority=bad):
+                args = self.inputs(authority=[self.authority, bad], mcp=[self.mcp])
+                self.assertEqual(self.check(args), (2, [], ["authority-config[2] AUTHORITY_DISPATCH_NOT_DISABLED"]))
+
+    def test_each_inspect_file_requires_one_exact_false_setting_in_one_replica(self):
+        flag = "OUF_ANALYSIS_RUN_ENABLED"
+        for env in ([], [flag + "=true"], [flag + "=FALSE"], [flag], [flag + "=false", flag + "=false"],
+                    [flag + "=false", flag + "=true"], [flag + "=false", flag], None, flag + "=false"):
+            with self.subTest(env=env):
+                args = self.inputs(authority=[self.authority], mcp=[self.mcp, [{"Config": {"Env": env}}]])
+                self.assertEqual(self.check(args), (2, [], ["mcp-inspect[2] MCP_RUN_NOT_DISABLED"]))
+        for bad in (self.mcp[0], [], self.mcp * 2, [{}]):
+            with self.subTest(inspect=bad):
+                args = self.inputs(authority=[self.authority], mcp=[bad])
+                self.assertEqual(self.check(args), (2, [], ["mcp-inspect[1] MCP_RUN_NOT_DISABLED"]))
+
+    def test_rejects_bad_profile_json_and_unreadable_inputs_with_static_diagnostics(self):
+        args = self.inputs(authority=[self.authority], mcp=[self.mcp],
+                           reference=self.reference | {"batchOptIn": "false"})
+        Path(args[3]).write_text('{"dispatchEnabled":true,"dispatchEnabled":false}', encoding="utf-8")
+        Path(args[5]).unlink()
+        self.assertEqual(self.check(args), (2, [], [
+            "profile D104_REFERENCE_PROFILE_INVALID", "authority-config[1] INPUT_JSON_INVALID",
+            "mcp-inspect[1] INPUT_JSON_INVALID",
+        ]))
+
+    def test_both_input_types_are_required(self):
+        args = self.inputs(authority=[self.authority], mcp=[self.mcp])
+        for missing in (args[:2] + args[4:], args[:4]):
+            with self.subTest(args=missing), redirect_stderr(StringIO()), self.assertRaises(SystemExit) as failure:
+                activation_check.main(missing)
+            self.assertEqual(failure.exception.code, 2)
+
+
+class GateSqlTests(unittest.TestCase):
+    def test_reads_catalog_identity_state_and_counts_in_read_only_transaction(self):
+        sql = (ROOT / "ops/d104/read-new-analyses-gate.sql").read_text(encoding="utf-8")
+        sql = "\n".join(line.partition("--")[0] for line in sql.splitlines())
+        self.assertTrue(sql.strip().startswith("BEGIN READ ONLY;"))
+        self.assertTrue(sql.strip().endswith("COMMIT;"))
+        self.assertNotRegex(sql, r"(?i)\b(INSERT|UPDATE|DELETE|ALTER|DROP|TRUNCATE|CREATE)\b")
+        self.assertNotRegex(sql, r"(?i)\b(FROM|JOIN)\s+ouf_mcp\.")
+        for condition in ("c.relname = 'd104_preexisting_batch'", "p.proname = 'd104_require_new_analysis'",
+                          "p.pronargs = 0", "p.prosecdef", "f.oid = t.tgfoid", "c.relname = 'analysis_batch_mandate'",
+                          "t.tgname = 'd104_new_analysis'", "t.tgenabled = 'A'", "t.tgtype = 7",
+                          "NOT pg_catalog.pg_is_in_recovery()", "AS d104_new_analyses_gate",
+                          "table_count = 1 AND function_count = 1 AND trigger_count = 1"):
+            self.assertIn(condition, sql)
 
 
 class FirewallTests(unittest.TestCase):
