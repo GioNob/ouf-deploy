@@ -20,7 +20,10 @@ AUTH_PREFIX = "ouf.authorization.analysis-mandate."
 STATE_PATH = "/internal/analysis-batch/v1/state"
 LINKS = ("gateway", "authorization")
 CHANNELS = ("authorization", "rights", "mcpState", "semantic")
-SIGNING_KEYS = ("startKeyEnv", "bindingKeyEnv", "semanticReadKeyEnv", "semanticDiscoveryKeyEnv")
+SIGNING_KEYS = ("startKey", "bindingKey", "semanticReadKey", "semanticDiscoveryKey")
+SIGNING_ENV = {key + "Env" for key in SIGNING_KEYS}
+SIGNING_FILES = {key + "File" for key in SIGNING_KEYS}
+SIGNING_FIELDS = SIGNING_ENV | SIGNING_FILES
 MCP_STATE = {
     "STATE_LISTEN": "mcpStateListen", "STATE_CA_FILE": "mcpStateClientCaFile",
     "STATE_CERT_FILE": "mcpStateServerCertFile", "STATE_KEY_FILE": "mcpStateServerKeyFile",
@@ -32,7 +35,7 @@ NAMES = {
     "gatewayUrl", "mcpGatewayCaFile", "mcpCertFile", "mcpKeyFile", "mcpCertSha256", "humanRelayCertSha256",
     "authorizationGatewayCertSha256", "authorizationRightsUrl", "authorizationRightsSslBundle",
     "authorizationServerSslBundle",
-    *SIGNING_KEYS, *MCP_STATE.values(), *LISTEN,
+    *MCP_STATE.values(), *LISTEN,
     *(channel + suffix for channel in CHANNELS for suffix in ("Url", "CaFile", "CertFile", "KeyFile")),
     *(link + suffix for link in LINKS for suffix in ("BindIp", "PeerIps", "IngressInterface")),
 }
@@ -105,20 +108,27 @@ class Link:
     port: int
 
 
-def resolve(profile, environ):
+def validate_references(profile):
     if (not isinstance(profile, dict) or set(profile) != {"contract", "batchOptIn", "references"}
             or profile["contract"] != CONTRACT or type(profile["batchOptIn"]) is not bool):
         raise ValueError("invalid reference profile or opt-in")
     refs = profile["references"]
-    if not isinstance(refs, dict) or set(refs) != NAMES:
+    if not isinstance(refs, dict) or set(refs) - SIGNING_FIELDS != NAMES:
         raise ValueError("reference fields must match the installation contract")
+    for key in SIGNING_KEYS:
+        if (key + "Env" in refs) == (key + "File" in refs):
+            raise ValueError(f"{key} requires exactly one Env or File reference")
     for key, ref in refs.items():
         matches(ref, ENV_NAME, key)
     if len(set(refs.values())) != len(refs):
         raise ValueError("references must have distinct names")
+    return refs
+
+
+def resolve(profile, environ):
     values = {}
-    for key, ref in refs.items():
-        if key in SIGNING_KEYS:
+    for key, ref in validate_references(profile).items():
+        if key in SIGNING_ENV:
             values[key] = ref
             continue
         if ref not in environ:
@@ -141,9 +151,13 @@ def resolve(profile, environ):
     if len(set(pins)) != len(pins):
         raise ValueError("leaf certificate pins must be distinct across roles")
     # Workload keys are kept in separate custody and dedicated to their TLS role.
-    keys = [value for key, value in values.items() if key.endswith("KeyFile")]
+    keys = [value for key, value in values.items() if key.endswith("KeyFile") and key not in SIGNING_FILES]
     if len(set(keys)) != len(keys):
         raise ValueError("TLS role key file bindings must be distinct")
+    signing_files = [values[key] for key in values.keys() & SIGNING_FILES]
+    other_files = {value for key, value in values.items() if key.endswith("File") and key not in SIGNING_FILES}
+    if len(set(signing_files)) != len(signing_files) or other_files.intersection(signing_files):
+        raise ValueError("signing key file bindings must be distinct from all other file bindings")
 
     for key in ("gatewayUrl", "authorizationUrl", "semanticUrl"):
         origin(values[key], key)
@@ -181,7 +195,8 @@ def resolve(profile, environ):
 def gateway(values, link):
     return {
         "contract": "ouf.analysis.batch.installation.v2",
-        **{key: values[key] for key in ("installationId", "issuer", "audience", "workload", *SIGNING_KEYS)},
+        **{key: values[key] for key in ("installationId", "issuer", "audience", "workload")},
+        **{key: value for key, value in values.items() if key in SIGNING_FIELDS},
         **{channel: {field[0].lower() + field[1:]: values[channel + field]
                      for field in ("Url", "CaFile", "CertFile", "KeyFile")}
            for channel in CHANNELS},
