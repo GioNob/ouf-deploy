@@ -1,5 +1,11 @@
 # Stato corrente OUF
 
+## Sprint 03 · parità T2 dopo il merge del driver g3
+
+`DEP-58LO-03` usa il merge `4686a068` come riferimento per i cinque file
+modificati dalla PR #251. Il controllo continua a verificare gli hunk di
+quei file anche se tornano alla versione T2. [Test di parità](../tests/test_module_release_no_delta.py)
+
 ## Sprint 03/63s · driver finestra g3
 
 Il candidato locale orchestra i controller D-050 e R3 con piano approvato,

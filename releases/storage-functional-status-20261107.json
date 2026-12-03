@@ -143,6 +143,13 @@
       "testsPassed": 197,
       "testsSkippedOnWindows": 10
     },
+    "t2SourceParity": {
+      "check": "DEP-58LO-03",
+      "status": "REFERENCE_CORRECTED_LOCALLY",
+      "driverSourceBaseline": "4686a06828915b99b38640927be4fc52e18aaf19",
+      "driverSourceFiles": 5,
+      "reviewedPullRequest": 251
+    },
     "nativePathsPending": ["guest receipts for both N+2 finalizes", "forward through smoke", "VPS stop then R1 with admitted runtime and live supervisor", "admitted live lifecycle scenario"],
     "runtimeApply": false
   },
