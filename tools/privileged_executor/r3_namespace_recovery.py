@@ -9,6 +9,7 @@ import stat
 import subprocess
 import tempfile
 import time
+import types
 
 from mandate import Held, digest, hex64, need
 from semantic_identity_v25 import semantic_command, semantic_executable
@@ -21,7 +22,9 @@ DENIALS = {"adapter": ("cohort-ready", "COHORT_PEER_WAIT_TIMEOUT"),
            "southbound": ("prepare", "COMMON_LOCK_TIMEOUT")}
 FAILED = "TWO_PHASE_BROKER_DENIED"
 BOOT = Path("/proc/sys/kernel/random/boot_id")
-MOUNTINFO = Path("/proc/self/mountinfo")
+PROC = Path("/proc")
+DAEMONS = {"docker.service": Path("/usr/bin/dockerd"), "containerd.service": Path("/usr/bin/containerd")}
+RUNTIME_SOURCE = "source/tools/semantic_runtime_v52/semantic_provider_docker_runtime_v52.py"
 RECEIPT = "runtime-netns-cleanup.json"
 SCHEMA = "ouf.semantic-docker-runtime-netns-cleanup.v1"
 
@@ -93,9 +96,9 @@ def locked(cutover, sup):
         yield root
 
 
-def mount_proof(namespace, inode):
+def mount_proof(namespace, inode, mountinfo=None):
     """Match the exact target and the v5.2 owned-network-namespace identity."""
-    with MOUNTINFO.open("rb") as stream:
+    with (mountinfo or PROC / "self" / "mountinfo").open("rb") as stream:
         raw = stream.read(2097153)
     need(len(raw) <= 2097152, "R3_NETNS_MOUNTINFO_DRIFT")
     matches = []
@@ -116,6 +119,39 @@ def mount_proof(namespace, inode):
          and fields[2] == f"{os.major(info.st_dev)}:{os.minor(info.st_dev)}".encode()
          and fields[0].isdigit() and int(fields[0]) > 0 and info.st_dev > 0, "R3_NETNS_MOUNT_DRIFT")
     return {"namespaceInode": inode, "namespaceDevice": info.st_dev, "mountId": int(fields[0])}
+
+
+@contextmanager
+def mount_views(systemctl, *, deadline=None):
+    """Prove the host and the two systemd-managed runtime processes share our view."""
+    reason = "R3_NETNS_MOUNT_NAMESPACE_UNPROVEN"
+    daemons = {}
+    try:
+        for service, executable in DAEMONS.items():
+            pid = semantic_command(systemctl, ["show", service, "--property=MainPID", "--value"],
+                                   deadline=deadline).strip()
+            need(re.fullmatch(rb"[1-9][0-9]{0,9}", pid) and int(pid) > 1, reason)
+            proc = PROC / pid.decode("ascii")
+            need(proc not in daemons, reason)
+            daemons[proc] = trusted(executable).stat()
+        views = (PROC / "self", PROC / "1", *daemons)
+        namespace = (views[0] / "ns" / "mnt").stat()
+
+        def verify():
+            need(all(os.path.samestat((proc / "exe").stat(), exe) for proc, exe in daemons.items())
+                 and all(os.path.samestat((proc / "ns" / "mnt").stat(), namespace) for proc in views), reason)
+
+        verify()
+        yield views
+        verify()
+    except OSError:
+        raise Held(reason) from None
+
+
+def shared_mount_proof(namespace, inode, views, *, reason="R3_NETNS_MOUNT_DRIFT"):
+    proof, *peers = (mount_proof(namespace, inode, proc / "mountinfo") for proc in views)
+    need(all(peer == proof for peer in peers), reason)
+    return proof
 
 
 def generation_dead(generation):
@@ -145,13 +181,12 @@ def runtime_absent(binding, cids):
     semantic_executable(binding)
 
 
-def closed(cutover, sup, claim, cids):
+def closed(cutover, sup, systemctl, cids):
     coordinator = sup["coordinator"]
     need(coordinator["journalPath"] == cutover.cfg["leaseJournal"], "INSTALLATION_BINDING")
     cutover.closed(sup)
     lease = read(Path(coordinator["journalPath"]))
-    service = claim["plan"]["bindings"]
-    props = semantic_command({"path": service["systemctl"], "sha256": service["systemctl_sha256"]},
+    props = semantic_command(systemctl,
                              ["show", "ouf-semantic-lease-supervisor-v2.service",
                               "--property=ActiveState", "--property=SubState"])
     need(lease["startAuthorized"] is False
@@ -171,9 +206,7 @@ def failed_epoch(root, role, cid, boot, authorization, configuration):
     folder = base / "epochs" / str(epoch)
     row, stamp = document(folder / "adapter.json")
     pointer, _ = document(base / "current")
-    need(pointer == {"epoch": epoch, "journalSha256": stamp}
-         and all(p.name.isascii() and p.name.isdigit() and 0 < int(p.name) <= epoch
-                 and str(int(p.name)) == p.name for p in folder.parent.iterdir())
+    need(pointer == {"epoch": epoch, "journalSha256": stamp} and type(pointer["epoch"]) is int
          and row["schema"] == "ouf.semantic-docker-runtime-journal.v3"
          and row["containerId"] == cid and type(row["epoch"]) is int and row["epoch"] == epoch
          and row["bootId"] == boot and row["state"] == "FAILED" and row["failure"] == FAILED
@@ -187,9 +220,42 @@ def failed_epoch(root, role, cid, boot, authorization, configuration):
     return folder, row, {f"{role}EpochSha256": stamp, f"{role}DenialSha256": denial_hash}
 
 
+def installed_runtime(version, config):
+    path = version / RUNTIME_SOURCE
+    raw = private_bytes(path)
+    need(hash_bytes(raw) == config["sourceHash"], "R3_NETNS_RUNTIME_DRIFT")
+    module = types.ModuleType("recovery_runtime_v52")
+    module.__file__ = str(path)
+    exec(compile(raw, str(path), "exec"), module.__dict__)
+    return module
+
+
+def verify_epoch_opening(version, config, failed_epochs):
+    # Use the installed runtime's validator, including its legacy journal support.
+    runtime = installed_runtime(version, config)
+    limits = config["limits"]
+    need(limits == {"maxEpochsPerHour": 6} and type(limits["maxEpochsPerHour"]) is int,
+         "R3_NETNS_RUNTIME_DRIFT")
+    try:
+        _, epochs = runtime.operation_modules(config)
+        for folder, row in failed_epochs:
+            base = folder.parent.parent
+            runtime.private_directory(base)
+            history = runtime.epoch_inventory(base, epochs, row)
+            now = int(time.time())
+            need(sum(entry["openedAt"] > now - 3600 for entry in history) < limits["maxEpochsPerHour"],
+                 "R3_NETNS_EPOCH_RATE_EXCEEDED")
+            need(row["epoch"] < epochs.MAX_EPOCH, "R3_NETNS_EPOCH_NUMBER_EXHAUSTED")
+    except (OSError, RuntimeError, ValueError):
+        raise Held("R3_NETNS_EPOCH_INVENTORY_DRIFT") from None
+
+
 def rolled_back(folder, row, prior, rollback, coordinator):
     driver, driver_hash = document(folder / "driver.json", rollback["driverSha256"])
     admission, admission_hash = document(folder / "admission.json")
+    need(type(admission) is dict and admission.keys() ==
+         {"schema", "transactionId", "configurationHash", "state", "driverHash",
+          "namespaceOwned", "namespaceInode", "containerGeneration"}, "R3_NETNS_ADMISSION_DRIFT")
     record, record_hash = document(folder / "preexec.json")
     request, request_hash = document(folder / "preparer.json")
     profile = driver["profile"]
@@ -204,7 +270,7 @@ def rolled_back(folder, row, prior, rollback, coordinator):
     generation = admission["containerGeneration"]
     inode = admission["namespaceInode"]
     transaction = digest({k: scope[k] for k in ("containerId", "epoch", "authorizationSha256")})
-    need(type(inode) is int and inode > 0 and isinstance(generation, dict)
+    need(type(inode) is int and inode > 0 and type(generation) is dict
          and generation.keys() == {"pid", "startTicks", "namespaceInode"}
          and all(type(v) is int and v > 0 for v in generation.values())
          and generation["pid"] > 1 and generation["namespaceInode"] == inode,
@@ -273,37 +339,41 @@ def inspect(cutover, root, sup, claim, failed, stop_observation, rollback, *, cl
          and config["registryRoot"] == str(root / "registry")
          and {cid: entry["role"] for cid, entry in config["candidates"].items()} ==
              {cid: role for role, cid in cids.items()}, "R3_NETNS_SUPERVISOR_DRIFT")
-    closed(cutover, sup, claim, cids)
+    bindings = claim["plan"]["bindings"]
+    systemctl = {"path": bindings["systemctl"], "sha256": bindings["systemctl_sha256"]}
+    closed(cutover, sup, systemctl, cids)
     adapter, peer, peer_hashes = failed_epoch(root, "adapter", cids["adapter"], boot, expected,
                                           head["runtimeConfigurationSha256"])
     folder, row, failed_hashes = failed_epoch(root, "southbound", cids["southbound"], boot, previous,
                                               old["runtimeConfigurationSha256"])
+    verify_epoch_opening(version, config, ((adapter, peer), (folder, row)))
     cleanup, cleanup_hash = document(adapter / "runtime-cleanup.json")
     need(cleanup["schema"] == "ouf.semantic-docker-runtime-cleanup.v1" and cleanup["epoch"] == 42
          and cleanup["operation"] == "delete" and cleanup["runcStatusBefore"] in ("created", "stopped", "running", "absent")
          and type(cleanup["at"]) is int and cleanup["at"] > 0
-         and not any(os.path.lexists(adapter / name) for name in ("admission.json", "driver.json", "preexec.json", "netns"))
-         and mount_proof(adapter / "netns", None) is None, "R3_NETNS_ADAPTER_RESIDUE")
+         and not any(os.path.lexists(adapter / name) for name in ("admission.json", "driver.json", "preexec.json", "netns")),
+         "R3_NETNS_ADAPTER_RESIDUE")
     inode, command, runtime, records = rolled_back(folder, row, old, rollback, sup["coordinator"])
     need(runtime["root"] == peer["runtimeRoot"] and runtime["path"] == config["runtimePath"]
-         and runtime["sha256"] == config["runtimeSha256"], "R3_NETNS_RUNTIME_DRIFT")
+         and runtime["sha256"] == config["runtimeSha256"]
+         and Path(config["runtimeStateRoot"]).resolve() in Path(runtime["root"]).resolve().parents,
+         "R3_NETNS_RUNTIME_DRIFT")
     runtime_absent(runtime, cids.values())
     namespace = folder / "netns"
-    mount = mount_proof(namespace, inode)
+    with mount_views(systemctl) as views:
+        need(shared_mount_proof(adapter / "netns", None, views) is None, "R3_NETNS_ADAPTER_RESIDUE")
+        mount = shared_mount_proof(namespace, inode, views)
     path = folder / RECEIPT
     if cleaned is None:
         need(mount is not None and not os.path.lexists(path), "R3_NETNS_CLEANUP_PRECONDITION")
     else:
         receipt, _ = document(path)
-        expected_mount = cleaned["mount"]
-        need(mount is None and receipt == cleaned
-             and receipt == cleanup_record(expected_mount, receipt["at"]) and type(receipt["at"]) is int
-             and receipt["at"] > 0 and expected_mount.keys() == {"namespaceInode", "namespaceDevice", "mountId"}
-             and all(type(value) is int and value > 0 for value in expected_mount.values())
-             and expected_mount["namespaceInode"] == inode, "R3_NETNS_RECEIPT_DRIFT")
-        mount = expected_mount
+        need(mount is None and valid_cleanup_record(receipt, inode) and valid_cleanup_record(cleaned, inode)
+             and receipt == cleaned, "R3_NETNS_RECEIPT_DRIFT")
+        mount = receipt["mount"]
     proof = {"cid": cids["southbound"], "bootId": boot, "epoch": row["epoch"], "mount": mount,
-             "umount": command, "adapterCleanupSha256": cleanup_hash, **peer_hashes, **failed_hashes, **records}
+             "umount": command, "systemctl": systemctl, "adapterCleanupSha256": cleanup_hash,
+             **peer_hashes, **failed_hashes, **records}
     return proof, namespace
 
 
@@ -311,13 +381,26 @@ def cleanup_record(mount, at):
     return {"schema": SCHEMA, "epoch": EPOCHS["southbound"], "operation": "umount", "at": at, "mount": mount}
 
 
+def valid_cleanup_record(receipt, inode):
+    return (type(receipt) is dict and receipt.keys() == {"schema", "epoch", "operation", "at", "mount"}
+            and receipt["schema"] == SCHEMA and type(receipt["epoch"]) is int
+            and receipt["epoch"] == EPOCHS["southbound"] and receipt["operation"] == "umount"
+            and type(receipt["at"]) is int and receipt["at"] > 0 and type(receipt["mount"]) is dict
+            and receipt["mount"].keys() == {"namespaceInode", "namespaceDevice", "mountId"}
+            and all(type(value) is int and value > 0 for value in receipt["mount"].values())
+            and receipt["mount"]["namespaceInode"] == inode)
+
+
 def unmount(namespace, proof, deadline):
     path = namespace.parent / RECEIPT
     mount = proof["mount"]
     inode = mount["namespaceInode"]
-    need(not os.path.lexists(path) and mount_proof(namespace, inode) == mount, "R3_NETNS_MOUNT_DRIFT")
-    semantic_command(proof["umount"], ["--internal-only", "--no-mtab", "--", str(namespace)], deadline=deadline)
-    need(mount_proof(namespace, inode) is None, "R3_NETNS_UNMOUNT_UNPROVEN")
+    with mount_views(proof["systemctl"], deadline=deadline) as views:
+        need(not os.path.lexists(path) and shared_mount_proof(namespace, inode, views) == mount,
+             "R3_NETNS_MOUNT_DRIFT")
+        semantic_command(proof["umount"], ["--internal-only", "--no-mtab", "--", str(namespace)], deadline=deadline)
+        need(shared_mount_proof(namespace, inode, views, reason="R3_NETNS_UNMOUNT_UNPROVEN") is None,
+             "R3_NETNS_UNMOUNT_UNPROVEN")
     receipt = cleanup_record(mount, int(time.time()))
     save(path, receipt)
     return receipt

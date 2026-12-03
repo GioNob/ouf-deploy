@@ -1047,7 +1047,7 @@ class Cutover:
             need(self.with_window(self.committed_plan(), reviewed=plan) == plan, "SIGNED_PLAN_DRIFT")
             original = self.root / plan["committedFrom"]
             frozen = read(original / "stage")
-            return finish_committed(self, plan, frozen, original,
+            return finish_committed(self, plan, stage, frozen, original,
                                     Journal(original, guard=self.window_guard))
         version, seq, cid = plan["head"], plan["sequence"], stage["cid"]
         self.verify_composed_return(plan)
@@ -1862,13 +1862,13 @@ def committed_book_result(self, directory, op, claim, checkpoint):
     checkpoint[START_RECONCILIATION] = digest(receipt)
 
 
-def finish_committed(self, plan, frozen, original, journal):
+def finish_committed(self, plan, stage, frozen, original, journal):
     if START_RECONCILIATION not in plan["checkpoint"]:
         return self.finish_issued(plan, frozen, journal, Books(self.cfg, original, guard=self.window_guard), recovering=True)
     self.books.probe_source = original
     return journal.effect(START_RETRY_EFFECT, {"run": self.req["run"], "planSha256": digest(plan),
                                                "reconciliation": plan["checkpoint"][START_RECONCILIATION]},
-                          lambda: self.finish_issued(plan, {**frozen, "issue": None}, self.log, self.books))
+                          lambda: self.finish_issued(plan, stage, self.log, self.books))
 
 
 def committed_r3_states(checkpoint):

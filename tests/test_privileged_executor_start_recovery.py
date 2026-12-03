@@ -3,21 +3,25 @@ from contextlib import contextmanager, nullcontext
 import copy
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import shutil
 import subprocess
 import sys
 import time
 import tempfile
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from test_privileged_executor import mandate, pipeline, store
+from test_privileged_executor import ROOT, mandate, pipeline, store
 import test_runtime_v52_epochs as v52
+
+sys.path.insert(0, str(ROOT))
+from tools.semantic_provider_r3.driver_denial_overlay_v16 import EPOCHS, RUNTIME, sources_v16
 
 netns = pipeline.netns
 BOOT = "6dc087ac-7c29-4abb-a51b-843816291c64"
+RUNTIME_ROOT = "/run/docker/runtime-runc/moby"
 
 
 class FailedStartRecovery(unittest.TestCase):
@@ -52,8 +56,44 @@ class FailedStartRecovery(unittest.TestCase):
         self.boot = self.home / "boot"
         self.boot.write_text(BOOT, encoding="ascii")
         self.enterContext(patch.object(netns, "BOOT", self.boot))
-        self.mountinfo = self.home / "mountinfo"
-        self.enterContext(patch.object(netns, "MOUNTINFO", self.mountinfo))
+        self.proc = self.home / "proc"
+        self.views = tuple(self.proc / pid for pid in ("self", "1", "101", "102"))
+        for view in self.views:
+            (view / "ns").mkdir(parents=True)
+            ns = view / "ns" / "mnt"
+            if view == self.views[0]:
+                ns.touch()
+            else:
+                os.link(self.views[0] / "ns" / "mnt", ns)
+        self.mountinfo = self.views[0] / "mountinfo"
+        self.enterContext(patch.object(netns, "PROC", self.proc))
+        daemons = {service: self.home / name for service, name in
+                   (("docker.service", "dockerd"), ("containerd.service", "containerd"))}
+        self.daemon_pids = dict(zip(daemons, (b"101\n", b"102\n")))
+        for executable, view in zip(daemons.values(), self.views[2:]):
+            executable.touch()
+            os.link(executable, view / "exe")
+        self.enterContext(patch.object(netns, "DAEMONS", daemons))
+        self.max_epoch = None
+        load_runtime = netns.installed_runtime
+
+        def installed_runtime(version, config):
+            with patch.dict(sys.modules, {"fcntl": ModuleType("fcntl")}):
+                runtime = load_runtime(version, config)
+            runtime.read = netns.private_bytes
+            runtime.private_directory = lambda path: self.assertTrue(path.is_dir())
+            load_operation = runtime.operation_modules
+
+            def operation_modules(config):
+                auth, epochs = load_operation(config)
+                if self.max_epoch is not None:
+                    epochs.MAX_EPOCH = self.max_epoch
+                return auth, epochs
+
+            runtime.operation_modules = operation_modules
+            return runtime
+
+        self.enterContext(patch.object(netns, "installed_runtime", side_effect=installed_runtime))
         self.enterContext(patch.object(os, "major", lambda _: 0, create=True))
         self.enterContext(patch.object(os, "minor", lambda _: 4, create=True))
         self.old = self.root / mandate.PARTIAL_STOP_RUN
@@ -80,6 +120,7 @@ class FailedStartRecovery(unittest.TestCase):
         self.unmounts = []
         self.held_locks = False
         self.fail_umount = False
+        self.retained_views = set()
         self.table_present = False
         self.service_running = True
         self.docker = {"State": {"Status": "exited", "Pid": 0, "Running": False},
@@ -104,20 +145,26 @@ class FailedStartRecovery(unittest.TestCase):
         finally:
             self.held_locks = False
 
-    def mount_fixture(self, *, fs="nsfs", inode=None):
+    def mount_fixture(self, *, fs="nsfs", inode=None, mount_id=614):
         target = os.fsencode(self.namespace).replace(b"\\", rb"\134").replace(b" ", rb"\040")
-        self.mountinfo.write_bytes(b"614 30 0:4 net:[%d] %s rw shared:471 - %s nsfs rw\n" %
-                                   (self.inode if inode is None else inode, target, fs.encode()))
+        raw = b"%d 30 0:4 net:[%d] %s rw shared:471 - %s nsfs rw\n" % (
+            mount_id, self.inode if inode is None else inode, target, fs.encode())
+        for view in self.views:
+            (view / "mountinfo").write_bytes(raw)
 
     def command(self, binding, argv, **_):
         self.assertTrue(self.held_locks)
         if argv[0] == "show":
+            if argv[1] in self.daemon_pids:
+                self.assertEqual(argv[2:], ["--property=MainPID", "--value"])
+                return self.daemon_pids[argv[1]]
             return b"ActiveState=active\nSubState=running\n" if self.service_running else b"ActiveState=inactive\n"
         self.assertEqual(binding["path"], "/usr/bin/umount")
         self.assertEqual(argv, ["--internal-only", "--no-mtab", "--", str(self.namespace)])
         self.unmounts.append(argv[-1])
         if not self.fail_umount:
-            self.mountinfo.write_bytes(b"")
+            for view in set(self.views) - self.retained_views:
+                (view / "mountinfo").write_bytes(b"")
 
     def nft(self, *_):
         return json.dumps({"nftables": [{"table": {"name": self.tables["southbound"]}}] if self.table_present else []})
@@ -138,7 +185,7 @@ class FailedStartRecovery(unittest.TestCase):
                                "unit": {"ActiveState": "active", "SubState": "running"}}}
 
     def seed(self):
-        runtime = {"root": str(Path("/run/docker/runtime-runc/moby")), "path": "/usr/sbin/runc", "sha256": "e" * 64}
+        runtime = {"root": RUNTIME_ROOT, "path": "/usr/sbin/runc", "sha256": "e" * 64}
         template = {"commands": {"umount": "/usr/bin/umount"}, "commandHashes": {"umount": "e" * 64},
                     "lockFile": self.sup["coordinator"]["commonLockPath"],
                     "coordinationJournal": self.sup["coordinator"]["journalPath"]}
@@ -152,10 +199,24 @@ class FailedStartRecovery(unittest.TestCase):
         role_bindings = {role: {"containerId": cid, "tableName": self.tables[role],
                                 "admissionConfigurationSha256": binding["sha256"]} for role, cid in self.cids.items()}
         version = self.install / "versions" / "39"
+        sources = sources_v16({path: (v52.ROOT / path).read_bytes() for path in (RUNTIME, EPOCHS)},
+                              {path: path for path in (RUNTIME, EPOCHS)})
+
+        def source_binding(relative, raw):
+            path = version / "source" / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(raw)
+            return {"path": str(path), "sha256": netns.hash_bytes(raw)}
+
+        auth_source = "tools/semantic_provider_operation/authorization.py"
+        runtime_source = source_binding(RUNTIME, sources[RUNTIME])
         cfg38 = "3" * 64
         cfg39 = self.put(version / "runtime-configuration.json", {"registryRoot": str(self.install / "registry"),
              "candidates": {cid: {"role": role} for role, cid in self.cids.items()},
-             "runtimePath": runtime["path"], "runtimeSha256": runtime["sha256"],
+             "runtimePath": runtime["path"], "runtimeSha256": runtime["sha256"], "sourceHash": runtime_source["sha256"],
+             "runtimeStateRoot": "/run/docker/runtime-runc", "limits": {"maxEpochsPerHour": 6},
+             "authorizationModule": source_binding(auth_source, (v52.ROOT / auth_source).read_bytes()),
+             "epochsModule": source_binding(EPOCHS, sources[EPOCHS]),
              "leaseQuiesce": {"configuration": write_binding(version / "supervisor" / "configuration.json", self.sup)}})
         heads = {n: self.put(self.install / "authorization" / f"{n}.json",
                             {"sequence": n, "decision": "OPERATE", "roles": role_bindings,
@@ -167,9 +228,16 @@ class FailedStartRecovery(unittest.TestCase):
             row = {"schema": "ouf.semantic-docker-runtime-journal.v3", "containerId": self.cids[role], "epoch": epoch,
                    "bootId": BOOT, "state": "FAILED", "failure": netns.FAILED, "generation": None, "driverHash": None,
                    "authorizationSha256": heads[n], "configurationHash": cfg38 if n == 38 else cfg39,
-                   "runtimeRoot": runtime["root"], "bundleHash": "b" * 64}
+                   "runtimeRoot": runtime["root"], "bundleHash": "b" * 64, "openedAt": 100, "driverDenial": None}
             self.journals[role] = row
             self.write_epoch(role, row)
+            legacy = {key: value for key, value in row.items() if key != "driverDenial"}
+            for previous in range(1, epoch):
+                previous_folder = folder.parent / str(previous)
+                previous_folder.mkdir()
+                (previous_folder / "adapter.json").write_bytes(mandate.canonical(
+                    {**legacy, "schema": "ouf.semantic-docker-runtime-journal.v2", "epoch": previous,
+                     "state": "DELETED", "failure": None}))
             mode, reason = netns.DENIALS[role]
             self.put(folder / f"broker-denial-{mode}.json", {"schema": "ouf.semantic-deployment-broker-denial.v1",
                       "containerId": self.cids[role], "epoch": epoch, "mode": mode, "reason": reason})
@@ -292,7 +360,7 @@ class FailedStartRecovery(unittest.TestCase):
         with patch.object(runtime, "read", side_effect=lambda path: Path(path).read_bytes()), \
                 patch.object(runtime, "driver_validator", return_value=(SimpleNamespace(broker=broker), {})), \
                 patch.object(broker, "open", side_effect=lambda *args: self.mountinfo.open("rb"), create=True):
-            runtime.failed_namespace_cleanup({}, self.cids["southbound"], Path("/run/docker/runtime-runc/moby"),
+            runtime.failed_namespace_cleanup({}, self.cids["southbound"], PurePosixPath(RUNTIME_ROOT),
                                              self.folder, self.journals["southbound"])
 
     def test_plan_apply_runtime_and_committed_return(self):
@@ -333,10 +401,13 @@ class FailedStartRecovery(unittest.TestCase):
                 patch.object(pipeline, "signal_once") as signal:
             stage = returning.prepare_stage(reviewed)
             self.assertIsNone(stage["issue"])
-            result = returning.finish(reviewed, stage)
+            stage_stamp = self.put(returning.path / "stage", stage)
+            self.assertEqual(stage["parent"], mandate.digest(reviewed))
+            result = returning.finish(reviewed, returning.record("stage"))
         self.assertEqual(result["readiness"], "UP")
         self.assertEqual(invoked, [("start", None), ("start", "9" * 64), ("probe", None), ("probe", "9" * 64)])
-        self.assertTrue((returning.path / "start.claim").is_file())
+        for operation in ("start", "probe"):
+            self.assertEqual(returning.record(operation + ".claim")["parent"], stage_stamp)
         self.assertEqual(returning.books.probe_source, self.origin)
         signal.assert_called_once()
         with self.assertRaisesRegex(mandate.Held, "FAILED_START_RECONCILIATION_REQUIRED"):
@@ -344,7 +415,7 @@ class FailedStartRecovery(unittest.TestCase):
 
     def test_different_mount_id_requires_new_plan(self):
         plan = self.plan()
-        self.mountinfo.write_bytes(self.mountinfo.read_bytes().replace(b"614 ", b"615 ", 1))
+        self.mount_fixture(mount_id=615)
         with self.assertRaisesRegex(mandate.Held, "FAILED_START_RECOVERY_PLAN_DRIFT"):
             self.apply(plan)
         self.assertEqual(self.unmounts, [])
@@ -362,6 +433,103 @@ class FailedStartRecovery(unittest.TestCase):
                 self.mount_fixture(inode=inode, fs=fs)
                 with self.assertRaisesRegex(mandate.Held, "R3_NETNS_MOUNT_DRIFT"):
                     self.plan()
+        self.assertEqual(self.unmounts, [])
+
+    def test_apply_requires_shared_mount_namespace_with_host_and_daemons(self):
+        plan = self.plan()
+        for view in self.views[1:]:
+            with self.subTest(view=view.name):
+                ns = view / "ns" / "mnt"
+                ns.unlink()
+                ns.touch()
+                try:
+                    with self.assertRaisesRegex(mandate.Held, "R3_NETNS_MOUNT_NAMESPACE_UNPROVEN"):
+                        self.apply(plan)
+                finally:
+                    ns.unlink()
+                    os.link(self.views[0] / "ns" / "mnt", ns)
+        self.assertEqual(self.unmounts, [])
+
+    def test_plan_refuses_wrong_daemon_executable(self):
+        executable = self.views[2] / "exe"
+        executable.unlink()
+        os.link(self.views[3] / "exe", executable)
+        with self.assertRaisesRegex(mandate.Held, "R3_NETNS_MOUNT_NAMESPACE_UNPROVEN"):
+            self.plan()
+
+    def test_plan_requires_mount_visible_in_runtime_mountinfo(self):
+        (self.views[2] / "mountinfo").write_bytes(b"")
+        with self.assertRaisesRegex(mandate.Held, "R3_NETNS_MOUNT_DRIFT"):
+            self.plan()
+
+    def test_unmount_cannot_reconcile_when_pid_one_still_sees_mount(self):
+        self.retained_views = {self.views[1]}
+        with self.assertRaisesRegex(mandate.Held, "R3_NETNS_UNMOUNT_UNPROVEN"):
+            self.apply(self.plan())
+        self.assertEqual(self.unmounts, [str(self.namespace)])
+        self.assertFalse((self.folder / netns.RECEIPT).exists())
+        self.assertFalse((self.origin / "start.reconciliation").exists())
+
+    def test_plan_refuses_extra_admission_keys_before_unmount(self):
+        admission = self.folder / "admission.json"
+        self.put(admission, {**store.read(admission), "extra": True})
+        with self.assertRaisesRegex(RuntimeError, "FAILED_EPOCH_ADMISSION_DRIFT"):
+            self.runtime_check()
+        with self.assertRaisesRegex(mandate.Held, "R3_NETNS_ADMISSION_DRIFT"):
+            self.plan()
+        self.assertEqual(self.unmounts, [])
+
+    def test_return_requires_exact_receipt_types(self):
+        self.apply(self.plan())
+        returning = self.cutover(direction="return")
+        path = self.folder / netns.RECEIPT
+        receipt = store.read(path)
+        for invalid in ({**receipt, "epoch": 41.0},
+                        {**receipt, "mount": {**receipt["mount"], "mountId": 614.0}}):
+            with self.subTest(invalid=invalid):
+                self.put(path, invalid)
+                with self.assertRaisesRegex(RuntimeError, "FAILED_EPOCH_NAMESPACE_RECEIPT_DRIFT"):
+                    self.runtime_check()
+                with self.assertRaisesRegex(mandate.Held, "R3_NETNS_RECEIPT_DRIFT"):
+                    returning.committed_plan()
+
+    def test_apply_refuses_epoch_inventory_gap_before_unmount(self):
+        plan = self.plan()
+        for folder in self.folders.values():
+            with self.subTest(role=folder.parent.parent.name):
+                epoch = folder.parent / "1"
+                missing = self.home / "missing-epoch"
+                epoch.rename(missing)
+                try:
+                    with self.assertRaisesRegex(mandate.Held, "R3_NETNS_EPOCH_INVENTORY_DRIFT"):
+                        self.apply(plan)
+                finally:
+                    missing.rename(epoch)
+        self.assertEqual(self.unmounts, [])
+
+    def test_return_refuses_malformed_historical_journal(self):
+        self.apply(self.plan())
+        path = self.folder.parent / "1" / "adapter.json"
+        self.put(path, {**store.read(path), "openedAt": 100.0})
+        returning = self.cutover(direction="return")
+        with self.assertRaisesRegex(mandate.Held, "R3_NETNS_EPOCH_INVENTORY_DRIFT"):
+            returning.committed_plan()
+
+    def test_apply_refuses_epoch_rate_limit_before_unmount(self):
+        plan = self.plan()
+        now = int(time.time())
+        for number in range(1, 7):
+            path = self.folder.parent / str(number) / "adapter.json"
+            self.put(path, {**store.read(path), "openedAt": now})
+        with self.assertRaisesRegex(mandate.Held, "R3_NETNS_EPOCH_RATE_EXCEEDED"):
+            self.apply(plan)
+        self.assertEqual(self.unmounts, [])
+
+    def test_apply_refuses_epoch_exhaustion_before_unmount(self):
+        plan = self.plan()
+        self.max_epoch = netns.EPOCHS["adapter"]
+        with self.assertRaisesRegex(mandate.Held, "R3_NETNS_EPOCH_NUMBER_EXHAUSTED"):
+            self.apply(plan)
         self.assertEqual(self.unmounts, [])
 
     def test_plan_rejects_boot_and_live_generation(self):
@@ -412,10 +580,16 @@ class FailedStartRecovery(unittest.TestCase):
 
 
 class NativeNamespaceRecovery(unittest.TestCase):
-    @unittest.skipUnless(sys.platform == "linux" and os.getenv("OUF_R3_NETNS_NATIVE") == "1",
-                         "isolated Linux mount and network namespaces opt-in")
+    def test_native_workflow_enables_nsfs_check_under_sudo(self):
+        workflow = (v52.ROOT / ".github/workflows/privileged-executor-native.yml").read_text(encoding="utf-8")
+        self.assertRegex(workflow, r"sudo env [^\n]*\bOUF_R3_NETNS_NATIVE=1\s")
+
+    @unittest.skipUnless(os.getenv("OUF_R3_NETNS_NATIVE") == "1", "Linux nsfs opt-in")
     def test_native_unmount_accepted_by_v52(self):
-        subprocess.run(["unshare", "--mount", "--net", "--propagation", "private",
+        self.assertEqual(sys.platform, "linux")
+        # Isolate the network namespace. The recovery must share the installed
+        # daemons' mount namespace, so give the test mount a private target.
+        subprocess.run(["unshare", "--net",
                         sys.executable, "-B", "-c",
                         "from test_privileged_executor_start_recovery import native_namespace; native_namespace()"],
                        env={**os.environ, "PYTHONPATH": str(Path(__file__).parent)}, check=True, timeout=30)
@@ -426,6 +600,7 @@ def native_namespace():
         raise RuntimeError("native nsfs qualification requires root")
     mount = Path(shutil.which("mount")).resolve()
     umount = Path(shutil.which("umount")).resolve()
+    systemctl = Path(shutil.which("systemctl")).resolve()
     with tempfile.TemporaryDirectory(dir="/root") as tmp:
         folder = Path(tmp) / "41"
         folder.mkdir(mode=0o700)
@@ -433,7 +608,7 @@ def native_namespace():
         namespace.touch(mode=0o600)
         runtime = v52.PortableContracts().runtime()
         inode = Path("/proc/self/ns/net").stat().st_ino
-        runtime_root = Path("/run/docker/runtime-runc/moby")
+        runtime_root = Path(RUNTIME_ROOT)
         admission = {"schema": "ouf.semantic-admission-journal.v1", "state": "PROTECTED",
                      "driverHash": "d" * 64, "configurationHash": "c" * 64, "namespaceOwned": True,
                      "namespaceInode": inode, "transactionId": "a" * 64,
@@ -448,9 +623,13 @@ def native_namespace():
         try:
             proof = netns.mount_proof(namespace, inode)
             binding = {"path": str(umount), "sha256": netns.hash_bytes(umount.read_bytes())}
+            service = {"path": str(systemctl), "sha256": netns.hash_bytes(systemctl.read_bytes())}
             broker = v52.grant_fixture.d.broker
             with netns.lock(operation_lock, empty=True):
-                netns.unmount(namespace, {"umount": binding, "mount": proof}, time.monotonic() + 10)
+                receipt = netns.unmount(namespace, {"umount": binding, "mount": proof, "systemctl": service},
+                                        time.monotonic() + 10)
+            if store.read(folder / netns.RECEIPT) != receipt or not namespace.is_file():
+                raise AssertionError("native cleanup must persist the receipt and retain the target file")
             with patch.object(runtime, "driver_validator", return_value=(SimpleNamespace(broker=broker), {})):
                 runtime.failed_namespace_cleanup({}, "b" * 64, runtime_root, folder, record)
         finally:
