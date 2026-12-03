@@ -53,6 +53,7 @@ class PartialStop(unittest.TestCase):
         self.submissions = []
         self.planned = {}
         self.collision_requests = 0
+        self.clear_residue = True
         self.enterContext(patch.object(runbooks.Books, "binding", return_value=Path("stop-38")))
         self.enterContext(patch.object(runbooks.Books, "invoke", side_effect=self.invoke_book))
         self.wait_renewal = self.enterContext(patch.object(runbooks.Books, "wait_renewal"))
@@ -80,7 +81,10 @@ class PartialStop(unittest.TestCase):
                 return subprocess.CompletedProcess(argv, 1, json.dumps(row).encode())
             self.submissions.append(self.cids["adapter"])
             self.set_role("adapter", "DELETED")
-            self.current["tables"]["adapter"]["inet"] = False
+            self.current["tables"]["adapter"].update(inet=False, bridge=False)
+            if self.clear_residue:
+                self.current["tables"]["southbound"].update(inet=False, bridge=False)
+                self.current.pop("failedRoleTables", None)
             row = dict(status=runbooks.SUCCESS["stop"], planSha256=approved, dockerStopRequests=1)
         elif any(v["docker"]["Running"] for v in self.current["candidates"].values()):
             row = self.plan_row()
@@ -129,6 +133,48 @@ class PartialStop(unittest.TestCase):
         with self.assertRaisesRegex(mandate.Held, "PARTIAL_STOP_COHORT_DRIFT"):
             self.cutover().execute_phase("plan review")
         self.assertEqual(self.submissions, [])
+
+    def failed_tables(self):
+        self.current["tables"]["adapter"]["bridge"] = True
+        self.current["tables"]["southbound"].update(inet=True, bridge=True)
+        failed = self.current["candidates"]["southbound"]
+        failed["epoch"]["failure"] = "TWO_PHASE_BROKER_DENIED"
+        failed["denials"] = [{"epoch": 41, "mode": "prepare", "reason": "COMMON_LOCK_TIMEOUT"}]
+        self.current["candidates"]["adapter"]["docker"]["Pid"] = 1229204
+        claim = self.plan_row()
+        store.save(self.origin / "failure-stop.claim", claim, replace=True)
+        self.stamp = self.req["claimSha256"] = mandate.digest(claim)
+        store.save(self.origin / "failure-stop.failure", {"planSha256": self.stamp, "reason": "RENEWAL_TIMEOUT"},
+                   replace=True)
+        self.current["failedRoleTables"] = {"role": "southbound", "driverSha256": "d" * 64,
+                                            "structureSha256": "e" * 64}
+
+    def test_observed_failed_role_tables_are_admitted_and_both_pairs_must_disappear(self):
+        self.failed_tables()
+        plan = self.cutover().execute_phase("plan review")
+        self.assertEqual(plan["compensation"]["stopRoles"], ["adapter"])
+        self.assertEqual(plan["compensation"]["failedRoleTables"], self.current["failedRoleTables"])
+        self.assertEqual(self.submissions, [])
+        result = self.cutover(phase="apply", digest=plan["digest"]).execute_phase("apply review")
+        self.assertEqual(result["status"], "RECONCILED")
+        self.assertEqual(self.submissions, [self.cids["adapter"]])
+        self.assertTrue(all(not t[f] for t in self.current["tables"].values() for f in ("inet", "bridge")))
+        self.wait_renewal.assert_not_called()
+
+    def test_failed_role_presence_without_r3_proof_is_held(self):
+        self.failed_tables()
+        self.current.pop("failedRoleTables")
+        with self.assertRaisesRegex(mandate.Held, "PARTIAL_STOP_COHORT_DRIFT"):
+            self.cutover().execute_phase("plan review")
+        self.assertEqual(self.submissions, [])
+
+    def test_residual_tables_after_apply_prevent_reconciliation(self):
+        self.failed_tables()
+        self.clear_residue = False
+        plan = self.cutover().execute_phase("plan review")
+        with self.assertRaisesRegex(mandate.Held, "PARTIAL_STOP_COHORT_DRIFT"):
+            self.cutover(phase="apply", digest=plan["digest"]).execute_phase("apply review")
+        self.assertFalse((self.origin / "failure-stop.reconciliation").exists())
 
     def test_both_exited_are_reconciled_without_an_apply_request(self):
         self.set_role("adapter", "DELETED")

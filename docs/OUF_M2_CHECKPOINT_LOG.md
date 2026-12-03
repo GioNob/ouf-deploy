@@ -1070,3 +1070,7 @@ Le 15 prove offline di compensazione includono il supervisore inattivo con journ
 Il candidato locale ripristina `execute_phase` e la closure `accept` nel metodo originale. La matrice revisionata passa per 17 test, inclusi i sette casi A2 segnalati dal job native. Il caso con Engine isolato richiede l'attivazione esplicita della fixture. [Test della matrice](../tests/test_interruption_matrix.py)
 
 Su Windows passano anche 41 test di parità T2 e 130 test dell'esecutore, inclusa la compensazione. Le due suite saltano rispettivamente un test e sette test. [Test di parità](../tests/test_module_release_no_delta.py) · [Test di compensazione](../tests/test_privileged_executor_compensation.py)
+
+## 3 dicembre 2026 · task-89-e · tabelle residue del southbound
+
+Nel run 47128840894 il plan ha rilevato entrambe le tabelle southbound con CID `exited`, epoca 41 `FAILED` e lease `QUIESCED/false`. Il candidato lega il residuo alla preparazione autenticata sotto la testa 38 e alla coppia di tabelle registrata, senza membri. `operate` attende la chiusura dell’adapter, verifica di nuovo il residuo sotto i lock R3 e usa il rollback del proprietario preexec. Il `RECONCILED` richiede entrambe le coppie assenti. Restano il pin di consegna di `stop-38` e la prova in esercizio. [Candidato R3](../tools/semantic_provider_r3/operate.py) · [Prove](../tests/test_semantic_provider_r3_operate.py)
