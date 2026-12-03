@@ -22,7 +22,13 @@
       "brokerDenialReason": "COMMON_LOCK_TIMEOUT",
       "adapterLiveTableFamilies": ["inet", "bridge"],
       "stop38PreviewSha256": "f57d3c82f04ea95f274a484d82623ba343d8066b1080e1ec24963eb03ef3dc0c",
-      "stop38RepinPending": true
+      "stop38RepinPending": false,
+      "stop38Book": {
+        "sourceCommit": "c80ae9739fe4ae1b93f5ea44802bc9b7f2fd8305",
+        "sha256": "699d9cfb69d56d2aa11ca47d11d2d1056161830ca68b375d034ad3d4930a4709",
+        "deliveryBlobsVerified": 138,
+        "a2ProfileUpdatePending": true
+      }
     },
     "interruptionMatrix": {"status": "LOCAL_PASS", "passed": 17, "skipped": 1},
     "runtimeApply": false

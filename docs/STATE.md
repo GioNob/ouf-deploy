@@ -14,6 +14,8 @@ Nel run 47128840894 il plan di compensazione si è fermato con `PARTIAL_STOP_COH
 
 Il task-89-f richiede il file `broker-denial-prepare.json` con `COMMON_LOCK_TIMEOUT` per il CID southbound dell’epoca 41. Il plan con residui richiede anche entrambe le tabelle dell’adapter vivo. È disponibile una bozza offline del book con il pin sorgente disabilitato. La consegna richiede il commit sorgente approvato, la rigenerazione del book e l’aggiornamento del solo ruolo `stop-38` nel profilo A2. [Controllo R3](../tools/semantic_provider_r3/operate.py) · [Installatore A2](../scripts/install-ouf-a2.py)
 
+Il book `stop-38` e i wrapper issue/upgrade v40 hanno la stessa distinta di 138 blob verificati su `c80ae973`. Passano le due suite locali e `bash -n` sui tre wrapper. Per `stop-38` restano l'aggiornamento del profilo A2 e la prova in esercizio. [Test dei wrapper](../tests/test_r3_runbooks.py) · [Registro funzionale](../releases/storage-functional-status-20261107.json)
+
 ## Sprint 03 · parità T2 dopo il merge del driver g3
 
 `DEP-58LO-03` usa il merge `4686a068` come riferimento per i cinque file
