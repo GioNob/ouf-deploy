@@ -11,6 +11,8 @@
     "head": 38,
     "epoch": 41,
     "receipt": "failure-stop.reconciliation",
+    "t2SourceParity": "LOCAL_PASS",
+    "compensationTestsPassed": 8,
     "runtimeApply": false
   },
   "releaseProvenanceTask88": {

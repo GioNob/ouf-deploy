@@ -31,7 +31,6 @@ def hex64(value):
 
 PHASES = ("plan", "apply", "sign", "proof", "migrate")
 WORKFLOW = ".github/workflows/semantic-a2-cutover.yml"
-PARTIAL_STOP_RUN = "47090705786"
 # The operator publishes this private window once for both D-107 releases.
 R3_WINDOW_PATH = Path("/etc/ouf/r3-release-window.json")
 R3_WINDOW_SCHEMA = "ouf.semantic-provider-quota-window.v1"
@@ -175,8 +174,7 @@ def authorize(req, policy, get, state):
                  and r["user"]["type"] == "User" and r["user"]["id"] in allowed
                  and any(e["id"] == env["id"] and e["name"] == env["name"] for e in r["environments"])]
     index = len(approvals)
-    if req["phase"] in ("apply", "sign", "migrate") and (req.get("direction") == "compensate" or
-            "semanticBackendAliases" in policy and "direction" in req):
+    if req["phase"] in ("apply", "sign", "migrate") and requires_r3_window(req, policy):
         check_r3_window()
     review = digest({"mandate": req, "environmentId": env["id"], "approvalIndex": index,
                      "reviewerIds": sorted(set(approvals))})
@@ -285,3 +283,10 @@ def consume_direct_approval(req, directory, index, consume):
         plan = directory / "plan"
         need(plan.is_file() and digest(read(plan)) == req["digest"], "APPROVED_PLAN_DRIFT")
     return consume(directory, req["phase"], index)
+
+
+PARTIAL_STOP_RUN = "47090705786"
+
+
+def requires_r3_window(req, policy):
+    return req.get("direction") == "compensate" or ("semanticBackendAliases" in policy and "direction" in req)
