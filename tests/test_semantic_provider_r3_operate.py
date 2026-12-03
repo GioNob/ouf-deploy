@@ -1,5 +1,5 @@
 """R3 lifecycle contracts; optional Linux/root real-wrapper integration."""
-from contextlib import nullcontext, redirect_stdout
+from contextlib import contextmanager, nullcontext, redirect_stdout
 import copy
 import io
 import json
@@ -143,7 +143,7 @@ class FailedRoleStop(unittest.TestCase):
         self.gate.coord = SimpleNamespace(hold_lock=nullcontext, owner=SimpleNamespace(configuration={}),
             journal=lambda: self.current["lease"], sets=lambda: ())
         self.gate.record = lambda: record.copy()
-        self.gate.publish = Mock(side_effect=lambda old, new: record.update(new))
+        self.publish = self.gate.publish = Mock(side_effect=lambda old, new: record.update(new))
         self.gate.backend = self.backend = Mock()
         self.backend.generation_alive.return_value = False
         self.backend.footprint.return_value = self.profile["expectedFootprint"]
@@ -183,16 +183,34 @@ class FailedRoleStop(unittest.TestCase):
         self.backend.run.return_value = '[{"ifindex":1,"ifname":"lo"}]'
         return [expr["match"] for expr in matches]
 
-    def approved_stop_with_numeric_ifindexes(self):
-        self.numeric_ifindexes()
+    def approved_stop(self):
         before = self.observe(self.args)
         stopped = successful("stop", self.current)
         for key in ("tables", "candidates"):
             self.current[key]["adapter"] = stopped[key]["adapter"]
         return before
 
+    def approved_stop_with_numeric_ifindexes(self):
+        self.numeric_ifindexes()
+        return self.approved_stop()
+
+    def cleanup_with_second_lock(self, before, on_enter):
+        acquisitions = 0
+
+        @contextmanager
+        def lock():
+            nonlocal acquisitions
+            acquisitions += 1
+            if acquisitions == 2:
+                on_enter()
+            yield
+
+        with patch.object(self.gate.coord, "hold_lock", lock):
+            return self.observe(self.args, stop_cleanup=before)
+
     def test_normalizes_missing_ifindexes_during_plan_and_owner_rollback(self):
         before = self.approved_stop_with_numeric_ifindexes()
+        self.assertIs(before["failedRoleTables"]["normalizationRequired"], True)
         self.assertEqual(self.kernel_tables["bridge"]["nftables"][-1]["rule"]["expr"][0]["match"]["right"], "749")
         observed = self.observe(self.args, stop_cleanup=before)
         self.assertEqual(observed["failedRoleTables"], before["failedRoleTables"])
@@ -237,6 +255,66 @@ class FailedRoleStop(unittest.TestCase):
             self.observe(self.args, stop_cleanup=before)
         self.backend.remove.assert_not_called()
         self.assertEqual(self.gate.record()["state"], "PROTECTED")
+
+    def test_rollback_checks_approved_absence_even_when_nft_renders_names_again(self):
+        matches = self.numeric_ifindexes()
+        before = self.approved_stop()
+
+        def reuse_host_interface():
+            for match in matches:
+                match["right"] = "veth-test"
+            self.backend.run.return_value = '[{"ifindex":749,"ifname":"veth-test"}]'
+
+        with self.assertRaisesRegex(O.A.OperationDenied, "R3_FAILED_ROLE_TABLES_DRIFT"):
+            self.cleanup_with_second_lock(before, reuse_host_interface)
+        self.assertEqual(self.backend.run.call_count, 3)
+        self.publish.assert_not_called()
+        self.backend.remove.assert_not_called()
+
+    def test_rollback_accepts_name_rendering_if_interfaces_remain_absent(self):
+        matches = self.numeric_ifindexes()
+        before = self.approved_stop()
+        for match in matches:
+            match["right"] = "veth-test"
+
+        observed = self.observe(self.args, stop_cleanup=before)
+        self.assertEqual(observed["failedRoleTables"], before["failedRoleTables"])
+        self.assertEqual(self.backend.run.call_count, 2)
+        self.backend.remove.assert_called_once_with()
+
+    def test_rollback_holds_if_both_tables_vanish_between_locks(self):
+        before = self.approved_stop()
+
+        def lose_table_pair():
+            self.kernel_tables = None
+
+        with self.assertRaisesRegex(O.A.OperationDenied, "R3_FAILED_ROLE_TABLES_DRIFT"):
+            self.cleanup_with_second_lock(before, lose_table_pair)
+        self.publish.assert_not_called()
+        self.backend.remove.assert_not_called()
+        self.assertEqual(self.gate.record()["state"], "PROTECTED")
+
+    def test_rollback_rejects_record_drift_between_locks(self):
+        before = self.approved_stop()
+        changed = dict(self.gate.record(), state="REMOVING")
+
+        def change_record():
+            self.gate.record = lambda: changed.copy()
+
+        with self.assertRaisesRegex(O.A.OperationDenied, "R3_FAILED_ROLE_TABLES_DRIFT"):
+            self.cleanup_with_second_lock(before, change_record)
+        self.publish.assert_not_called()
+        self.backend.remove.assert_not_called()
+
+    def test_rollback_rejects_record_drift_since_approval(self):
+        before = self.approved_stop()
+        changed = dict(self.gate.record(), state="REMOVING")
+        self.gate.record = lambda: changed.copy()
+
+        with self.assertRaisesRegex(O.A.OperationDenied, "R3_FAILED_ROLE_TABLES_DRIFT"):
+            self.observe(self.args, stop_cleanup=before)
+        self.publish.assert_not_called()
+        self.backend.remove.assert_not_called()
 
     def test_apply_stops_only_adapter_then_rolls_back_southbound_with_its_owner(self):
         before = self.observe(self.args)
