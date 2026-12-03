@@ -90,7 +90,7 @@ BATCH_RETURN_SQL = """
 )"""
 
 
-def database_snapshot(engine_socket, binding, old, pg, *, batch_return=False):
+def database_target(binding, old, pg, *, batch_return=False):
     require(pg["Id"] == binding["postgresCid"] and pg["State"]["Running"], "POSTGRES_CHANGED")
     values = [v.partition("=")[2] for v in old["Config"]["Env"] if v.partition("=")[0] == binding["urlEnv"]]
     require(len(values) == 1, "DATABASE_BINDING_REQUIRED")
@@ -107,14 +107,20 @@ def database_snapshot(engine_socket, binding, old, pg, *, batch_return=False):
     require(any(ep["NetworkID"] in networks and url.hostname in
                 [pg["Name"].lstrip("/"), ep["IPAddress"], *(ep.get("Aliases") or []), *(ep.get("DNSNames") or [])]
                 for ep in pg["NetworkSettings"]["Networks"].values()), "DATABASE_HOST_CHANGED")
+    return url, role, name
+
+
+def database_snapshot(engine_socket, binding, old, pg, *, batch_return=False, sql=None):
+    url, role, name = database_target(binding, old, pg, batch_return=batch_return)
     args = ["/usr/bin/docker", "--host", "unix://" + engine_socket, "exec", "-i", pg["Id"], "psql",
             "-XwqAt", "-v", "ON_ERROR_STOP=1", "-h", binding["socket"], "-p", str(url.port or 5432),
             "-U", role, "-d", name]
-    sql = "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;\n"
-    if batch_return:
-        # PostgreSQL rejects reads subject to RLS instead of returning filtered rows.
-        sql += "SET LOCAL row_security=off;\n"
-    sql += SQL + (BATCH_RETURN_SQL if batch_return else "") + ");\nROLLBACK;"
+    if sql is None:
+        sql = "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;\n"
+        if batch_return:
+            # PostgreSQL rejects reads subject to RLS instead of returning filtered rows.
+            sql += "SET LOCAL row_security=off;\n"
+        sql += SQL + (BATCH_RETURN_SQL if batch_return else "") + ");\nROLLBACK;"
     result = subprocess.run(args, input=sql.encode(), stdout=subprocess.PIPE,
                             stderr=subprocess.DEVNULL, timeout=12)
     require(result.returncode == 0 and len(result.stdout) <= 4 << 20, "DATABASE_READ_FAILED")
@@ -135,12 +141,18 @@ def observe(rt, old):
     return observed_state(rt.database(old))
 
 
-def verify(rt, old, baseline, migration, *, migrated=False):
-    verify_state(observe(rt, old), baseline, migration, migrated=migrated)
+def verify(rt, old, baseline, migration, *, migrated=False, additive_routines=()):
+    verify_state(observe(rt, old), baseline, migration, migrated=migrated, additive_routines=additive_routines)
 
 
-def verify_state(now, baseline, migration, *, migrated):
+def verify_state(now, baseline, migration, *, migrated, additive_routines=()):
     items = migration["migrations"] if migrated else []
+    if additive_routines:
+        require(all(item in now["schema"] for item in additive_routines), "DATABASE_CHANGED")
+        expected = migration["targetSchemaSha256"] if items else digest(baseline["schema"])
+        if digest(now["schema"]) != expected:
+            for item in additive_routines:
+                now["schema"].remove(item)
     if not items:
         require(now == baseline, "DATABASE_CHANGED")
         return

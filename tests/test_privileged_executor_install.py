@@ -19,6 +19,12 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def load_tests(loader, tests, _pattern):
+    # The existing executor CI discovers test_privileged_executor*.py.
+    tests.addTests(loader.discover(str(ROOT / "tests"), pattern="test_source_api_quota.py"))
+    return tests
+
+
 class Bootstrap(unittest.TestCase):
     def setUp(self):
         stack = self.enterContext(ExitStack())
@@ -28,9 +34,15 @@ class Bootstrap(unittest.TestCase):
         spec.loader.exec_module(inst)
         inst.ROOT, inst.ENTRY, inst.RULE, inst.REPO = (tmp / name for name in ("install", "entry", "rule", "clone"))
         (inst.REPO / ".git").mkdir(parents=True)
+        key = tmp / ".release-hmac.key"
+        key.touch(mode=0o600)
+        key.write_bytes(os.urandom(32))
         self.path = tmp / "private.json"
         cfg = json.loads((ROOT / "docs/privileged-executor.example.json").read_bytes())
-        cfg.update(repository="fixture/repo", repositoryId=1, environmentId=2, reviewerIds=[3], commit="a"*40,
+        # The T2 release fixture materializes these optional installation profiles.
+        for name in ("gateway-authority", "gateway-iam-adapter"):
+            del cfg["modules"][name]
+        cfg.update(fingerprintKeyFile=str(key), repository="fixture/repo", repositoryId=1, environmentId=2, reviewerIds=[3], commit="a"*40,
                    runner="runner", readinessPort=8080, installRoot=str(tmp), leaseJournal=str(tmp/"lease"),
                    socket=str(tmp/"docker.sock"))
         c = cfg["queue"]
@@ -41,6 +53,8 @@ class Bootstrap(unittest.TestCase):
             runId=3, runAttempt=1, artifactId=4, pullRequest=2, zipSha256="a"*64, imageId="sha256:"+"b"*64)
         c.update(container="pg", role="reader", database="semantic", socket="/run/postgresql")
         cfg["semanticDatabase"].update(postgresCid="d"*64, socket=c["socket"])
+        cfg["sourceApiQuota"].update(postgresCid="d"*64, socket=c["socket"], database="test_database",
+                                     adminUser="test_admin", ownerRole="test_owner", adapterRole="test_adapter")
         module = cfg["modules"]["onboarding"]
         cfg["gateway"].update(host="127.0.0.1", port=9180, adminPath="/apisix/admin", keyFile=str(tmp/"key"),
                               dockerSocket=cfg["socket"], container="fixture")
@@ -68,6 +82,22 @@ class Bootstrap(unittest.TestCase):
             java["ci"] = dict(module["ci"], artifactPrefix="fixture-" + name)
             java["migration"]["flyway"].update(postgresCid="d"*64, socket="/tmp", urlEnv="APP_URL",
                                                userEnv="APP_USER", database="fixture", schema=name)
+        mock = cfg["modules"]["vertical-mock"]
+        section = json.dumps(mock["install"])
+        for placeholder, value in {
+            "<host data root>": "/fixture/data", "<host configuration root>": "/fixture/config",
+            "<container data directory>": "/mock/data", "<container domain file>": "/mock/domain",
+            "<container read token file>": "/mock/read", "<container admin token file>": "/mock/admin",
+            "<approved domain SHA-256>": "c"*64,
+        }.items():
+            section = section.replace(placeholder, value)
+        mock["install"] = json.loads(section)
+        for key in ("inbox", "journal", "dockerSocket", "nsenter", "oldImage", "networks"):
+            mock[key] = module[key]
+        mock["ci"] = dict(module["ci"], repository="fixture/ouf-vertical-mock", workflow="module-ci.yml",
+                          pullRequest=1, artifactPrefix="vertical-mock-governed-image",
+                          manifestSchema="ouf.vertical-mock-tested-image.v1", imageName="ouf-vertical-mock",
+                          sourceCommit="f"*40, sourceTree="e"*40)
         book = ("C="+"f"*40+"\n").encode()
         self.artifacts = {}
         for binding in cfg["runbooks"].values():
@@ -101,8 +131,16 @@ class Bootstrap(unittest.TestCase):
         cfg = json.loads(files[inst.ROOT / "profile.json"][0])
         self.assertNotIn("proof", cfg["queue"])
         self.assertEqual(len(cfg["runbooks"]), 13)
-        self.assertEqual(set(cfg["modules"]), {"onboarding", "mcp", "udp", "ingestion"})
+        self.assertEqual(set(cfg["modules"]), {"onboarding", "mcp", "udp", "ingestion", "vertical-mock"})
+        install = cfg["modules"]["vertical-mock"]["install"]
+        self.assertEqual(install["user"], "10008:10008")
+        env = {e["name"]: e["value"] for e in install["env"]}
+        self.assertEqual({b["target"]: b["mode"] for b in install["binds"]},
+                         {env["OUF_MOCK_DATA_DIR"]: "rw", env["OUF_MOCK_DOMAIN_FILE"]: "ro",
+                          env["OUF_MOCK_READ_TOKEN_FILE"]: "ro", env["OUF_MOCK_ADMIN_TOKEN_FILE"]: "ro"})
         lib = inst.ROOT / "lib"
+        script = "source-api-rate-quota.sql"
+        self.assertEqual(files[lib / script], ((ROOT / "tools/privileged_executor" / script).read_bytes(), 0o600))
         for file, (data, _) in files.items():
             if file.is_relative_to(lib):
                 file.parent.mkdir(exist_ok=True, parents=True)
@@ -110,8 +148,19 @@ class Bootstrap(unittest.TestCase):
         probe = ("import sys;sys.path.insert(0,sys.argv[1]);"
                  "from successor_image import admit;from module_release.mcp_artifact import verify;"
                  "from pipeline import Cutover;from module_operation import ModuleRelease;"
-                 "from module_release.operation import migrate;from gateway_operation import GatewayRelease")
+                 "from module_release.operation import migrate;from gateway_operation import GatewayRelease;"
+                 "from vertical_mock_admin import VerticalMockAdmin;from source_api_quota import execute")
         subprocess.run([sys.executable, "-I", "-B", "-c", probe, str(lib)], check=True)
+
+    def test_quota_profile_is_optional_and_closed(self):
+        cfg = json.loads(self.path.read_bytes())
+        valid = cfg.pop("sourceApiQuota")
+        self.path.write_text(json.dumps(cfg))
+        self.assertNotIn("sourceApiQuota", json.loads(self.inst.inspect(self.path)[self.inst.ROOT / "profile.json"][0]))
+        cfg["sourceApiQuota"] = {**valid, "sql": "unexpected"}
+        self.path.write_text(json.dumps(cfg))
+        with self.assertRaisesRegex(ValueError, "SOURCE_API_QUOTA_PROFILE_REQUIRED"):
+            self.inst.inspect(self.path)
 
     def test_optional_sections_are_independent(self):
         original = self.path.read_bytes()
@@ -128,6 +177,7 @@ class Bootstrap(unittest.TestCase):
                     del cfg["modules"]["mcp"]
                     del cfg["modules"]["udp"]
                     del cfg["modules"]["ingestion"]
+                    del cfg["modules"]["vertical-mock"]
                 self.path.write_text(json.dumps(cfg))
                 self.assertIn(self.inst.ENTRY, self.inst.inspect(self.path))
 
@@ -357,14 +407,28 @@ class Bootstrap(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "PROTECTED_INSTALL_STATE"):
             inst.manifest(self.files)
 
+    def prepare_installer_cli(self):
+        inst = self.inst
+        if not self.native:
+            class InstallerOS:
+                # Only the installer requires simulated root. The key belongs to the real test user.
+                @staticmethod
+                def geteuid():
+                    return 0
+
+                def __getattr__(self, name):
+                    return getattr(os, name)
+
+            self.enterContext(patch.object(inst, "os", InstallerOS()))
+            self.enterContext(patch.object(inst, "sys", types.SimpleNamespace(
+                flags=types.SimpleNamespace(isolated=True), path=sys.path, modules=sys.modules)))
+        if os.name == "nt":
+            self.enterContext(patch.object(inst, "installation_lock", nullcontext))
+
     def test_apply_rechecks_digest_under_lock(self):
         inst = self.inst
         self.install_fixture()
-        if not self.native:
-            self.enterContext(patch.object(os, "geteuid", return_value=0, create=True))
-            self.enterContext(patch.object(inst, "sys", types.SimpleNamespace(flags=types.SimpleNamespace(isolated=True))))
-        if os.name == "nt":
-            self.enterContext(patch.object(inst, "installation_lock", nullcontext))
+        self.prepare_installer_cli()
         def cli(mode, *args):
             output = io.StringIO()
             with patch.object(sys, "argv", ["install", mode, str(self.path), *args]), redirect_stdout(output):
