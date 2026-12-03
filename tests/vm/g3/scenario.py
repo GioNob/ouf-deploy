@@ -98,14 +98,14 @@ def publish_head(lease, decision, supersedes, c_bindings=None):
     return digest
 
 
-def create_cohort():
+def create_cohort(*, runtime_name="vm-g3", runtime_path=None, docker=("docker",)):
     # Build the image solely from the APT-authenticated guest binary.
     daemon = Path("/etc/docker/daemon.json")
     daemon.parent.mkdir(exist_ok=True)
     config = load(daemon) if daemon.is_file() else {}
     runtimes = config.setdefault("runtimes", {})
-    api.need("vm-g3" not in runtimes, "VM_RUNTIME_COLLISION")
-    runtimes["vm-g3"] = {"path": str(ROOT / "runtime.sh")}
+    api.need(runtime_name not in runtimes, "VM_RUNTIME_COLLISION")
+    runtimes[runtime_name] = {"path": str(runtime_path or ROOT / "runtime.sh")}
     daemon.write_text(json.dumps(config))
     command("systemctl", "restart", "docker.service")
     rootfs = ROOT / "rootfs"
@@ -115,13 +115,13 @@ def create_cohort():
     (rootfs / "www").mkdir()
     (rootfs / "www/index.html").write_text("ready\n")
     image = subprocess.check_output(["tar", "-C", rootfs, "-cf", "-", "busybox", "www"], timeout=10)
-    subprocess.run(["docker", "import", "-", IMAGE], input=image, stdout=subprocess.DEVNULL,
+    subprocess.run([*docker, "import", "-", IMAGE], input=image, stdout=subprocess.DEVNULL,
                    check=True, timeout=30)
-    cids = {r: command("docker", "create", "--pull", "never", "--name", f"g3-vm-{r}", "--network", "none",
-                       "--restart", "no", "--runtime", "vm-g3", IMAGE, "/busybox", "sleep", "3600")
+    cids = {r: command(*docker, "create", "--pull", "never", "--name", f"g3-vm-{r}", "--network", "none",
+                       "--restart", "no", "--runtime", runtime_name, IMAGE, "/busybox", "sleep", "3600")
             for r in ROLES}
     put(ROOT / "cids.json", cids)
-    driver = command("docker", "info", "--format", "{{.CgroupDriver}}")
+    driver = command(*docker, "info", "--format", "{{.CgroupDriver}}")
     api.need(driver in ("systemd", "cgroupfs"), "VM_CGROUP_DRIVER")
     return {role: (f"/sys/fs/cgroup/system.slice/docker-{cid}.scope" if driver == "systemd"
                    else f"/sys/fs/cgroup/docker/{cid}") for role, cid in cids.items()}
@@ -211,16 +211,31 @@ def guard_command():
     return guard + api.sha((ROOT / "dispatcher").read_bytes())
 
 
+def install_boot_guard(guard_unit, docker_dropin, guard, *, sandbox=""):
+    guard_unit.write_text(
+        f"[Unit]\nDescription=G3 VM boot guard\nBefore=docker.service\n"
+        f"[Service]\nType=oneshot\nRemainAfterExit=yes\n{sandbox}ExecStart={guard}\n")
+    docker_dropin.parent.mkdir(exist_ok=True)
+    docker_dropin.write_text(f"[Unit]\nRequires={guard_unit.name}\nAfter={guard_unit.name}\n"
+                             f"[Service]\nExecStartPre={guard}\n")
+
+
+def start_units(supervisor):
+    command("systemctl", "daemon-reload")
+    command("systemctl", "enable", "docker.service", supervisor)
+    try:
+        command("systemctl", "restart", "docker.service")
+    except subprocess.CalledProcessError:
+        subprocess.run(["journalctl", "--boot", "--unit", "docker.service",
+                        "--unit", GUARD, "--unit", "ouf-semantic-boot-guard.service",
+                        "--output=cat", "--no-pager", "-n", "60"], stdout=sys.stderr, timeout=10)
+        raise
+    command("systemctl", "start", supervisor)
+
+
 def install_units(*, migration=False, live=False):
     directory = Path("/etc/systemd/system")
-    guard = guard_command()
-    (directory / GUARD).write_text(
-        f"[Unit]\nDescription=G3 VM boot guard\nBefore=docker.service\n"
-        f"[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart={guard}\n")
-    dropin = directory / "docker.service.d"
-    dropin.mkdir(exist_ok=True)
-    (dropin / "g3-vm.conf").write_text(f"[Unit]\nRequires={GUARD}\nAfter={GUARD}\n"
-                                        f"[Service]\nExecStartPre={guard}\n")
+    install_boot_guard(directory / GUARD, directory / "docker.service.d/g3-vm.conf", guard_command())
     supervisor = f"/usr/bin/python3 -I -B {ROOT}/scenario.py"
     args = "supervise"
     if live:
@@ -239,10 +254,7 @@ def install_units(*, migration=False, live=False):
         f"RuntimeDirectory={STATUS.parent.name}\nRuntimeDirectoryMode=0700\n"
         f"{lifecycle}"
         f"[Install]\nWantedBy=multi-user.target\n")
-    command("systemctl", "daemon-reload")
-    command("systemctl", "enable", "docker.service", SUPERVISOR)
-    command("systemctl", "restart", "docker.service")
-    command("systemctl", "start", SUPERVISOR)
+    start_units(SUPERVISOR)
 
 
 def renew(coordinator, *, opening=False):

@@ -1,4 +1,5 @@
 scripts/compose-semantic-lease-kernel-g3.py
+scripts/g3-window.py
 scripts/issue-semantic-provider-operation-authorization.py
 scripts/migrate-semantic-lease-kernel.py
 scripts/observe-semantic-lease-kernel-g3.py
@@ -44,6 +45,13 @@ tools/semantic_frame_compiler/compile_creation_frame_policy.py
 tools/semantic_frame_compiler/frame-observer-v2.py
 tools/semantic_frame_compiler/frame-observer.py
 tools/semantic_frame_compiler/quota_policy.py
+tools/semantic_g3_window/__init__.py
+tools/semantic_g3_window/cli.py
+tools/semantic_g3_window/controllers.py
+tools/semantic_g3_window/driver.py
+tools/semantic_g3_window/host.py
+tools/semantic_g3_window/observations.py
+tools/semantic_g3_window/smoke.py
 tools/semantic_image_rootfs/prepare_provider_image_rootfs.py
 tools/semantic_lease_kernel_migration/__init__.py
 tools/semantic_lease_kernel_migration/boot_dispatcher.py

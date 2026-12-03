@@ -202,13 +202,17 @@ def return_plan(io, forward):
         return _return_plan(io, forward)
 
 
-def _return_plan(io, forward):
+def _return_plan(io, forward, pending=None):
     approved(io, forward, forward['planSha256'])
     io.return_available()
     target = io.staged(forward)
     head = io.head()
     io.verify_return_history(forward, head, target)
     pointer = io.pointer()
+    bindings = io.return_bindings()
+    if 'rebootGuardSha256' in bindings:
+        io.verify_return_entry_fence(forward, pending)
+        boot.need(pointer == io.candidate_pointer(forward), 'BOOT_POINTER_CHANGED')
     boot.need(pointer in (forward['source']['pointer'], io.candidate_pointer(forward),
                           io.prior_return_pointer(forward)), 'BOOT_POINTER_CHANGED')
     io.verify_return_quiescence(forward, target, head)
@@ -217,7 +221,7 @@ def _return_plan(io, forward):
         boot.need(current != head['authorization']['lease']['leaseStructureHash'],
                   'LEASE_KERNEL_REVERSE_SEAL_STILL_CURRENT')
     return migration.digest_plan({'schema': RETURN, 'previousHead': head, 'expectedPointer': pointer,
-        'forward': forward, 'bindings': io.return_bindings(), 'beforeStructure': current,
+        'forward': forward, 'bindings': bindings, 'beforeStructure': current,
         'startAuthorized': False, 'leaseAuthorized': False})
 
 
@@ -236,7 +240,9 @@ def stage_return(io, plan, digest):
         boot.need(io.head() == plan['previousHead'] and io.pointer() == plan['expectedPointer'], DRIFT)
         claimed = io.return_claimed(plan)
         if not claimed:
-            boot.need(_return_plan(io, forward) == plan, DRIFT)
+            boot.need(_return_plan(io, forward, plan) == plan, DRIFT)
+        elif 'rebootGuardSha256' in plan['bindings']:
+            io.verify_fence(plan)
         io.verify_return_quiescence(forward, io.staged(forward), plan['previousHead'])
         io.ensure_return_fence(forward, plan)
         if not claimed:
@@ -256,8 +262,8 @@ def switch_return(io, plan, digest):
         old = plan['expectedPointer']
         boot.need(io.pointer() in (old, pointer), 'BOOT_POINTER_CHANGED')
         io.verify_return_quiescence(forward, io.staged(forward), head)
-        io.confirm_return_selection(plan, target, pointer)
         boot.need(io.head() == head, 'LEASE_KERNEL_R3_HEAD_CHANGED')
+        io.confirm_return_selection(plan, target, pointer)
         if io.pointer() == old:
             if old != pointer:
                 io.cas_pointer(old, pointer)

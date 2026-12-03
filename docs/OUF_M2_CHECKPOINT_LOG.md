@@ -867,6 +867,174 @@ Ripristinate le quattro voci del registro e l'unione degli scenari. La consegna 
 
 Il job VM `143360350923` si ferma all'asserzione sulla deriva del comando Docker. La regressione locale riproduce `SAFE_ABSOLUTE_PATH_REQUIRED` nel controllo precedente, quando il validatore dei percorsi di boot riceve `/` come prefisso protetto. Il composer confronta ora i prefissi di mount e il test copre la deroga su un discendente, il rifiuto di `ReadWritePaths=/` e il diniego `LOADED_BOOT_COMMAND_DRIFT` per `ExecStartPre=/usr/bin/true`. La nuova esecuzione nel guest è pendente. [Test](../tests/test_semantic_lease_kernel_g3_site_composer.py)
 
+
+## 2 dicembre 2026 · driver finestra g3
+
+Candidato locale 63s con piani approvati, ricevute atomiche e ritorni D-080.
+Matrice VM aggiornata. Prove native sul pin e finestra operativa pendenti.
+[Guida operatore](OUF_G3_WINDOW_DRIVER.md)
+
+## 2 dicembre 2026 · sprint-03/63s-b · driver e staging nativo nel banco
+
+Il manifesto 63o include il driver. Il caso `g3/window-native-stage` usa il
+pin del banco per preparare consegna, composer, approvazione nft, stop R3 e
+staging D-050, con reset prima dell'emissione. Resta da eseguire il caso nel
+guest e integrare l'emissione, lo smoke, R2 e i due tagli richiesti.
+[Banco VM](OUF_G3_VM_QUALIFICATION.md#driver-dalla-consegna-sigillata-fino-allo-staging-d-050)
+
+## 2 dicembre 2026 · sprint-03/63s-c · review Astra sul driver g3
+
+Il driver lega la baseline alla ricevuta approvata, verifica le ricevute
+start/stop con l'esito del controller e ammette la ripianificazione quando
+il diniego precede il claim. La ripresa D-080 registra `issue` dopo un cambio
+di boot con claim, firma e testa verificati. Il banco aggiunge i controlli
+su restore, rollover, custodia del launcher e firma incerta. La prova in
+guest è pendente. [Test offline](../tests/test_g3_window_driver.py)
+
+## 2 dicembre 2026 ? sprint-03/63s-d ? ripresa del driver nel banco g3
+
+Il retry a fixture usa il predecessore del piano originale. L?epoca VM
+registra journalSha256 come stringa, la chiusura include lease_transition
+e il guard con filesystem protetto dispone di un?area temporanea privata.
+Il caso firmato usa il claim dell?issuer consegnato e il percorso inverso
+fino al finalize N+2. La qualifica nel guest, start/smoke inverso e la
+ripresa dopo CAS avanti restano pendenti. [Banco VM](OUF_G3_VM_QUALIFICATION.md#driver-dalla-consegna-sigillata-fino-allo-staging-d-050)
+
+## 2 dicembre 2026 · sprint-03/63s-e · R2 dopo reset fra CAS e upgrade
+
+Il driver ferma il ramo avanti in `HELD` e qualifica R2 sotto i lock D-050.
+Il piano inverso lega il guard del nuovo boot. Il banco aggiunge il reset
+dopo CAS e completa start e smoke N+2 anche nel caso firmato del 63s-d.
+Le ricevute guest restano pendenti. [Banco VM](OUF_G3_VM_QUALIFICATION.md#driver-dalla-consegna-sigillata-fino-allo-staging-d-050)
+
+## 2 dicembre 2026 · sprint-03/63s-f · binding Docker dello stop nativo
+
+I job della PR 251 su `dd3f03ad` si fermano al plan di stop con
+`R3_DOCKER_RUNTIME_DRIFT`. Docker aveva registrato i CID con runtime
+`runc`. Il banco registra ora il binario runc del guest come
+`ouf-semantic-admitted-v2` e verifica il binding Docker delle ricevute e
+del piano contro la preparazione e la baseline del guest. La nuova
+esecuzione VM resta pendente. [Fixture e controllo](../tests/vm/g3/native_window.py)
+
+## 2 dicembre 2026 · sprint-03/63s-g · timeout dello stop e sigillo candidato
+
+I tre scenari nativi della PR 251 passano il plan su `7c67d02f` e scadono
+dopo 90 secondi in apply. La fixture scriveva le epoche terminali sotto
+`/etc` dal supervisore con `ProtectSystem=full`, impedendo anche la
+successiva quiescenza. Il processo di fixture del runtime pubblica le
+epoche dopo aver osservato i due CID usciti. Il supervisore pubblica la
+quiescenza e `operate` verifica entrambi gli esiti. `apply stop` ha un
+limite di 80 secondi e conserva le evidenze per la riconciliazione.
+Il sigillo candidato include la CLI del ritorno R2 e il binding del binario
+Python risolto. Il diniego `BROKER_LIVE_CREATED_STATE_DRIFT` è quello
+atteso per la prima epoca nel test di coorte. La prova VM resta pendente.
+[Fixture](../tests/vm/g3/native_window.py) · [Sigilli](../tests/fixtures/r3-g3-candidate-source-sha256.json)
+
+## 2 dicembre 2026 · sprint-03/63s-h · primo status del banco
+
+Su `e6aee45c` il wrapper del banco rifiuta `budget_seconds` prima di
+leggere la ricevuta e la CLI restituisce `WINDOW_EVIDENCE_TYPEERROR`.
+Il wrapper inoltra ora il budget. Il driver valida l'oggetto JSON, i
+timestamp interi e il tipo dell'eventuale `stateParent`. I test riproducono
+il TypeError e il diniego prima della correzione. Con la `window.json`
+generata dal banco, il primo `status` simulato restituisce `READY` con
+`next=preflight` e codice 0. La prova nel guest resta pendente.
+[Test del banco](../tests/test_g3_vm_harness.py) · [Test del driver](../tests/test_g3_window_driver.py)
+
+## 2 dicembre 2026 · sprint-03/63s-i · set nft dopo lo staging nativo
+
+Su `df37cf9a` i casi `window-native-signed` e `window-reboot-post-cas`
+falliscono `A3-VM-G3-PRECONDITION` prima dell'emissione. Lo staging nativo
+e il 63l usano una fixture a un flusso. Il profilo v25 dei due casi prepara
+due set provider per famiglia, entrambi vuoti. Il banco ora ricava il numero
+dei set dal kernel g2 iniziale, verifica entrambe le famiglie allo staging,
+al reboot e al ritorno e registra nel journal iniziale gli indirizzi di
+entrambi i flussi. La regressione offline passa. La verifica in VM resta
+pendente. [Fixture](../tests/vm/g3/native_window.py) · [Test](../tests/test_g3_vm_harness.py)
+
+## 2 dicembre 2026 · sprint-03/63s-j · review finale del driver
+
+R2 riscontra l'epoca terminale di ciascun CID dalla ricevuta di stop
+sotto i lock D-050. Sul secondo boot g3, un R2 ancora senza N+2 resta
+`HELD`. Se unit, wrapper N+1 e risultato nativo sono già pubblicati,
+il driver verifica guard e ricevuta e registra l'upgrade con il digest
+già approvato. `apply` senza piano lascia assente la directory di
+custodia. Le regressioni offline coprono i quattro casi. La qualifica
+nel guest resta aperta per il lifecycle R3 reale.
+[Driver](../tests/test_g3_window_driver.py) · [Epoche](../tests/test_semantic_provider_r3_upgrade.py) · [Banco VM](OUF_G3_VM_QUALIFICATION.md)
+
+## 2 dicembre 2026 · sprint-03/63s-k · scenario lifecycle ammesso
+
+Il nuovo caso usa il driver consegnato per stop entro 80 s, ritorno R1 e
+smoke HTTPS. Verifica sui due CID le epoche del runtime e lo stato del
+broker, e rilegge quiescenza e riattivazione dalla stessa invocazione del
+supervisore v2. La matrice lo espone su un runner dedicato. Resta da
+commissionare la base Debian con ammissione OCI/rootfs D-042/D-047 e peer
+locali. La prova in VM resta aperta.
+[Banco live](OUF_G3_VM_QUALIFICATION.md#ciclo-di-vita-ammesso-e-ritorno-r1)
+
+## 2 dicembre 2026 · sprint-03/63s-l · matrice ospitata e readback N+2
+
+Il workflow torna a usare solo `ubuntu-24.04`. Il caso lifecycle resta
+locale, senza runner in CI. Sul merge CI `2c06bb72` della PR 251, con
+testa `a51fb0e2`, entrambi i ritorni R2 hanno raggiunto l'upgrade e
+fallito con `R3_SUPERVISOR_READBACK_TIMEOUT`. Il fix parte da `ca2022e8`.
+L'unità aggiornata nel guest ora pubblica il readback di fixture per N+2.
+Le ricevute guest restano pendenti. Il lifecycle e il readback del
+supervisore reale rientrano nella finestra VPS stop → R1.
+[Banco VM](OUF_G3_VM_QUALIFICATION.md#ciclo-di-vita-ammesso-e-ritorno-r1)
+
+## 2 dicembre 2026 · sprint-03/63s-m · readback dello start N+2
+
+La run manuale 46926310147 su `14ed16ae` passa 34 casi su 36. Entrambi
+i ritorni R2 arrivano a `apply start` e il watchdog scade a 90 s prima
+dello smoke. Il publisher R2 ora scrive le evidenze dopo le due risposte
+Docker 204 e a lock di ammissione rilasciato. Il poll originale applica
+i controlli R3. I limiti sono 100 s per il driver, 115 s per il watchdog
+guest e 300 s per la fase R2. Le verifiche offline passano. Restano la
+riesecuzione VM e la qualifica VPS del lifecycle reale.
+[Fixture](../tests/vm/g3/window_start.py) · [Banco VM](OUF_G3_VM_QUALIFICATION.md)
+
+## 2 dicembre 2026 · sprint-03/63s-n · finalize R2 nel banco di fixture
+
+La run 46931281173 su `93767791` passa 34 casi su 36. I due R2
+terminano lo start con `HELD R3_READBACK_TIMEOUT`. Il banco aggiornato
+conclude i due casi al finalize N+2, verifica g2, fence rimosso e CID
+fermi, e richiede `READY` con `next=start` e zero claim di start.
+La regressione offline verifica due POST accettati dall'Engine di
+fixture e lo stesso timeout entro budget. Restano le nuove ricevute VM
+e le prove di lifecycle con runtime ammesso.
+[Banco VM](OUF_G3_VM_QUALIFICATION.md)
+
+## 2 dicembre 2026 · sprint-03/63s-o · modalità di qualifica stop→R1
+
+Il driver lega `qualification-stop-r1` al digest della finestra. Plan e
+apply rifiutano i passi di migrazione e i ritorni R2/R3. La selezione R1 e
+lo start rileggono lo stop e il suo piano e richiedono lo stesso boot anche
+in modalità `g3`. Passano 66 test offline, incluso il caso di fixture
+attraverso la CLI con rifiuto di `plan stage` e completamento sulla stessa
+N/g2. Un test di custodia Linux è saltato su Windows. Restano l'esecuzione
+nel guest e la prova VPS.
+[Guida operatore](OUF_G3_WINDOW_DRIVER.md#prova-di-qualifica-stopr1)
+
+## 2 dicembre 2026 · sprint-03/63s-p · perimetro della riconvalida R1
+
+La run 46934790657 su `ba12eb36` ferma `g3/window-native-stage` dopo il
+reboot con `R1_STOP_BOOT_CHANGED` in `status`. In modalità `g3`, `status`
+usa il boot registrato per omettere R1 e mostra `READY` con `next=issue`
+dopo lo staging. La selezione R1 e il relativo start rileggono lo stop e
+il piano. In qualifica il cambio di boot produce `HELD` con evidenze prima
+della selezione e prima dello start. Passano 68 test offline, con un test
+di custodia Linux saltato. La riesecuzione nel guest è pendente.
+
+## 2 dicembre 2026 · sprint-03/63s-q · cambio di boot prima della selezione R1
+
+Con `stopped=false` dopo il reboot, la regressione su `1971fb0b` osserva
+`READY` con `next=return`. Il driver aggiornato verifica lo stop anche
+quando la rotta è assente e risponde `HELD R1_STOP_BOOT_CHANGED` con la
+ricevuta dello stop e il frame live. La verifica aggiuntiva riguarda
+`qualification-stop-r1`. Passano 197 test G3 offline, con 10 skip su
+Windows. [Regressione](../tests/test_g3_window_driver.py)
 ## 2 dicembre 2026 · D-091 T2 · retention MCP B-1
 
 Il ramo MCP T2 conferma il sottocomando `migrate-analysis-retention-032`. Deploy usa la fase `mcp-retention-admin-032` e la ricevuta `retention-admin-032.json`. La prova offline con uscita non zero e `UNVERIFIED` conserva il worker nel journal e blocca il batch. Passano 78 test offline tra retention, client di approvazione, configurazione, T2 e guasti di lettura. La matrice dei guasti dell’esecutore copre 437 letture iniettate. [Procedura T2](OUF_MODULE_RELEASE.md#t2-d-091)

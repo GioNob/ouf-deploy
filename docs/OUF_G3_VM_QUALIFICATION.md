@@ -42,7 +42,7 @@ Per D-082 registrare nella matrice ID, caso, fase, data UTC, commit, link al run
 
 ## Scenari del kernel g3
 
-I nove casi eseguono il dispatcher sigillato. Il servizio guard e `ExecStartPre` di Docker chiamano lo stesso dispatcher e devono riuscire entrambi. Otto casi conservano la selezione g3 fra i boot. Il caso del CAS parte con g2 e cambia la selezione durante la ripresa nel secondo boot.
+I nove casi di base eseguono il dispatcher sigillato. Il servizio guard e `ExecStartPre` di Docker chiamano lo stesso dispatcher e devono riuscire entrambi. Otto casi conservano la selezione g3 fra i boot. Il caso del CAS parte con g2 e cambia la selezione durante la ripresa nel secondo boot.
 
 `g3/compose-site` verifica il composer 63q prima del normale percorso di
 reboot g3. Usa una testa g2 firmata con una chiave effimera, una closure g2
@@ -105,10 +105,148 @@ Prima del caso, l'host prepara un clone locale superficiale del commit del runne
 
 Il caso usa nft, systemd, Docker, il dispatcher, i runner g2 e g3, i lock e il writer 63l reali. La chiave, l’anchor e i binding R3 appartengono alla VM. La pubblicazione del runtime della fixture esercita il controllo offerto dall’upgrade e la verifica richiesta da finalize. La composizione, l’emittente CLI e la sostituzione di unit e wrapper R3 restano coperti dalle prove 63l. Dopo N+1 il ritorno segue D-080 con N+2.
 
+### Driver dalla consegna sigillata fino allo staging D-050
+
+`g3/window-native-stage` usa il clone locale del pin già previsto dal banco.
+Il wrapper 63o consegna il driver e i controller. Il driver ripete la consegna
+del pin nella propria custodia e il banco confronta i digest dei due manifesti.
+Eseguire il caso da un commit che include il manifesto aggiornato.
+
+| Fase | Verifica |
+|---|---|
+| Pre | Il driver esegue preflight, consegna, composer nativo, approvazioni del sito e di nft, stop R3 e staging D-050. I listati contengono l'indirizzo di test nelle due famiglie, lo stop registra due richieste Docker e il profilo lega le foglie cgroup dei due CID. Dopo lo staging il fence e la coppia candidata sono presenti, mentre testa e puntatore conservano i digest iniziali. |
+| Reset QMP e post | Il guard ricostruisce la sola g2 con set vuoti e journal `BLOCKED`. Il banco verifica la conservazione del fence e di `staged.json`, gli stessi CID fermi e Docker disponibile. Un nuovo piano di emissione avanti riceve `FORWARD_BOOT_CHANGED`. |
+
+`g3/window-native-signed` riusa lo stesso avvio. Il driver prepara il piano
+di emissione con la fixture di composizione v25 vincolata ai CID della VM e
+un?autorit? Ed25519 effimera. Il banco arresta il driver con SIGKILL appena
+l?issuer consegnato rende durevole il claim. L?issuer termina la pubblicazione.
+Il driver recupera firma e risultato senza invocare di nuovo l?issuer. Un
+secondo SIGKILL lascia la ricevuta durevole fuori dall?indice e il reset QMP
+verifica la ripresa con il digest originale.
+
+Dopo il reset, R2 usa staging inverso, issuer, CAS, upgrade e finalize
+della consegna.
+
+`g3/window-reboot-post-cas` invia il reset QMP dopo il CAS g3 e prima
+dell'upgrade. Sul secondo boot verifica N+1, puntatore g3, wrapper N,
+fence e CID fermi, con guard `BLOCKED/false/false`. Il retry avanti
+restituisce `HELD` e lascia invariati host e custodia. Il piano R2 lega
+il guard nuovo e percorre la stessa sequenza inversa.
+
+Entrambi i casi terminano al finalize. Il banco verifica che N+2 sia
+l'unica nuova testa, firmata, autenticata e corrente, che il puntatore e
+il wrapper selezionino g2, che il fence sia rimosso e che gli stessi CID
+siano fermi. La custodia deve essere priva di claim di start e il
+`status` del driver deve restituire `READY` con `next=start`.
+
+La run 46931281173 su `93767791` ha passato 34 casi su 36. Nei due R2
+il driver è uscito da `apply start` con `HELD R3_READBACK_TIMEOUT`.
+Una regressione offline separata esercita lo stesso `apply start` con
+due POST all'Engine di fixture, entrambi accettati con HTTP 204, e senza
+nuove epoche o lease. Verifica il motivo `R3_READBACK_TIMEOUT` entro il
+budget driver di 100 s, i contatori delle due sole richieste e l'assenza
+di una ricevuta di successo. Il readback ha un limite di 35 s. Le nuove
+ricevute VM a due boot restano pendenti.
+
+Il banco nativo 63s registra runc sotto il nome di R3 e usa un cohort
+BusyBox con rete `none`. Lo stop chiude le epoche con un writer del banco
+e la quiescenza iniziale è pubblicata da un supervisore di fixture.
+Al ritorno R2 il supervisore di fixture avviato dall'unità aggiornata
+pubblica il readback `WAITING/EPOCH_NOT_LIVE` per N+2, con epoche assenti
+e zero rinnovi. L'upgrade verifica l'unità systemd e il file di stato con
+lo stesso controllo usato sul VPS.
+La qualifica dello start reale e dello smoke dopo N+2 combina il finalize
+R2 con la prova VPS stop → R1, che esercita lo stesso `operate start`,
+e il [ciclo di vita reale](#ciclo-di-vita-ammesso-e-ritorno-r1), che
+verifica nuove epoche, lease attivo e smoke applicativo. La prova VPS
+opera sulla testa N e il caso live resta da eseguire su una base ammessa.
+Il generatore dell'unità apre già in scrittura lo stato del supervisore,
+il parent del journal e il common lock sotto `ProtectSystem=full`.
+Per la qualifica con lifecycle reale occorrono anche il wrapper ammesso
+come runtime Docker, bundle OCI e rootfs conformi ai sigilli, broker e
+driver operativi, reti e peer previsti dal profilo v25. Il banco usa invece
+fixture anche per il ripristino volatile e il peer Semantic allo start.
+La sola modifica dei mount systemd non attiverebbe questi percorsi.
+[Scenari](../tests/vm/g3/native_window.py) · [Unità](../tools/semantic_provider_r3/install_common.py)
+
+Il caso `g3/window-qualification-r1` usa i controller di fixture. Nello stesso
+boot esegue stop, verifica il rifiuto di `plan stage`, seleziona R1 e completa
+start e smoke sulla stessa N/g2. Verifica uno stop, uno start e zero emissioni
+o cambi del puntatore. Il caso figura nella matrice ospitata.
+
+```bash
+bash tests/vm/run-scenario.sh g3/window-qualification-r1
+```
+
+### Ciclo di vita ammesso e ritorno R1
+
+`g3/window-live-lifecycle` apre la finestra su una coorte g2 attiva in un
+guest Debian dedicato. Il driver consegnato esegue preflight, consegna,
+composizione e approvazioni, poi misura solo `apply stop` con un limite
+di 80 secondi. Il banco richiede due richieste stop, `DELETED` nei due
+journal del runtime, `CLEANED` nei due journal del broker, entrambi i CID
+fermi e `WAITING` del supervisore con journal `QUIESCED` e set provider
+vuoti per entrambe le famiglie nft.
+
+Una lettura SSH indipendente precede il ritorno. R1 opera nello stesso
+boot su N e sulla stessa selezione g2, prima di ogni staging D-050. Il
+driver deve inviare due richieste start. Gli stessi CID devono pubblicare
+due nuove epoche `STARTED` e il supervisore deve tornare `ACTIVE` con
+lease autorizzato. Il client consegnato interroga una fixture MCP HTTPS
+locale con verifica del certificato. La fixture controlla lo stato live
+prima di ogni risposta. La ricevuta richiede `APPLICATION_PASS` e
+`COMPLETE`. Il banco verifica il percorso del runtime registrato in
+Docker, il comando effettivo del supervisore e la stessa invocazione
+systemd lungo tutto il ciclo. [Scenario](../tests/vm/g3/live_lifecycle.py)
+
+**Prerequisito aperto.** Manca una base qcow2 commissionata con il percorso
+di ammissione completo. I dati v25 di `window-native-signed` forniscono
+profili di composizione con CID ribindati a BusyBox. Servono invece i bundle
+OCI effettivi dell’Engine per quei CID, le policy di creazione e i sigilli
+rootfs corrispondenti. D-047 verifica anche la prova D-042, la vista offline
+del rootfs e lo snapshot overlay al percorso
+`<DockerRootDir>/rootfs/overlayfs/<CID>`. Il guest Debian standard installa
+`docker.io` e il suo profilo attuale usa un adattatore per D-047. La base
+per questo caso deve avere un Engine e uno store qualificati per quel
+layout. Servono inoltre broker v2, driver v7, due reti/endpoint di ruolo
+coerenti con la policy, peer IdP/Semantic e risolutore del lease nella VM.
+Il servizio usa l’unità generata da R3 con `ProtectSystem=full` e le
+eccezioni `ReadWritePaths` di stato, journal e lock. Il guard mantiene le
+proprie eccezioni secondo i controlli del composer. Il collaudo di questo
+assieme nel guest resta aperto. [D-047](../tools/semantic_provider_r3/volatile_restore.py)
+
+La base deve avviarsi con i pacchetti già disponibili, accettare il seed
+NoCloud del banco e portare la coorte ad `ACTIVE` nel boot corrente tramite
+i controller nativi. Deve esporre `/var/lib/g3-live-fixture/inputs.json`
+root:root `0600` con i riferimenti `{path,sha256}` di `baseline` e
+`autostartConfig`, più `claimRoots` contenente le radici dei claim del
+composer. `baseline` fissa sequenza ed epoche iniziali.
+Usare autorità, credenziali e peer effimeri dedicati alla VM.
+
+Sul runner Linux, con QEMU, cloud-localds e OpenSSH già disponibili e due
+directory nuove per lavoro e ricevute, eseguire il caso da un checkout del
+pin che include il driver.
+
+```sh
+VM_WORK=/path/to/work VM_RESULTS=/path/to/receipts \
+VM_LIFECYCLE_IMAGE=/path/to/fixture.qcow2 VM_LIFECYCLE_IMAGE_SHA256=SHA256_ATTESO \
+bash tests/vm/run-scenario.sh g3/window-live-lifecycle
+```
+
+Il runner verifica l’hash della base standalone, usa un overlay effimero,
+avvia QEMU con rete esterna isolata e forwarding SSH e omette l’installazione
+APT dal seed. Lo scenario rimane eseguibile localmente e fuori dalla CI,
+dove manca un runner con la base ammessa. Senza la base il caso è
+bloccato prima di avviare QEMU. La prova sostitutiva per il lifecycle e
+il readback del supervisore reale è la finestra VPS stop → R1.
+Il NO-GO allo stop sul VPS resta aperto.
+
 ## Test locali senza guest
 
 ```sh
 python3 -I -B -m unittest discover -s tests -p 'test_g3_vm_harness.py'
+python3 -I -B -m unittest discover -s tests -p 'test_g3_window_driver.py'
 python3 -I -B -m unittest discover -s tests -p 'test_r3_g3_delivery.py'
 python3 -I -B -m unittest discover -s tests -p 'test_semantic_lease_kernel_g3_observer.py'
 python3 -I -B -m unittest discover -s tests -p 'test_semantic_lease_kernel_g3_site_composer.py'

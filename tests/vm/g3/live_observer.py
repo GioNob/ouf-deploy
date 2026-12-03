@@ -9,6 +9,7 @@ from tempfile import TemporaryDirectory
 
 from observe import G3_STATUS, ROOT, ROLES, SUPERVISOR, boot_id, command, load, snapshot
 import plan_trace
+from signing import generate_key
 from tools.semantic_authority_mandates import mandates
 from tools.semantic_lease_kernel_migration import boot_dispatcher as api, g3_contract as g, g3_reconcile
 from tools.semantic_lease_kernel_migration import g3_observer_locks as locks
@@ -65,11 +66,11 @@ def wrapper(path, argv):
     path.chmod(0o755)
 
 
-def sign(config, key, payload, destination):
+def sign(config, key, payload, destination, *, key_ref=KEY_REF):
     sequence = payload['sequence']
     raw = a.canonical(payload)
-    header = {'schema': a.SIGNATURE_SCHEMA, 'algorithm': 'Ed25519', 'role': a.ROLE, 'keyRef': KEY_REF,
-              **SCOPE, 'payloadHash': api.sha(raw)}
+    header = {'schema': a.SIGNATURE_SCHEMA, 'algorithm': 'Ed25519', 'role': a.ROLE, 'keyRef': key_ref,
+              **{name: payload[name] for name in SCOPE}, 'payloadHash': api.sha(raw)}
     frame = key.with_name(f'frame-{sequence}')
     api.write_once(frame, a.signing_bytes(raw, header))
     signature = api.command(config['opensslBinding'], ['pkeyutl', '-sign', '-rawin', '-inkey', str(key),
@@ -79,22 +80,54 @@ def sign(config, key, payload, destination):
     return header['payloadHash']
 
 
+def install_runtime(config, install, wrapper_path, cids, placeholder, supervisor, entry,
+                    *, code_root=None, bundle_parents=None):
+    code_root = install if code_root is None else code_root
+    bundle_parents = dict.fromkeys(cids, str(install)) if bundle_parents is None else bundle_parents
+    refs = ('semantic_provider_operation/authorization.py', 'semantic_provider_operation/epochs.py',
+            'semantic_authority_mandates/mandates.py', i.C.RUNTIME.removeprefix('tools/'))
+    installed = []
+    for ref in refs:
+        relative = Path('tools') / ref
+        path = code_root / 'source' / relative
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        api.write_once(path, (SOURCE / relative).read_bytes())
+        installed.append(bind(path))
+    auth, epochs, mandates_module, runtime = installed
+    python, runc = binary('python3'), binary('runc')
+    chain = install / 'authorization'
+    operation = {k: config[k] for k in (*SCOPE, 'mandateRoot', 'anchorBinding')}
+    runtime_config = put(code_root / 'runtime-configuration.json', {
+        'schema': 'ouf.semantic-docker-runtime-adapter.v5.2', 'sourceHash': runtime['sha256'],
+        'pythonPath': python['path'], 'pythonSha256': python['sha256'],
+        'runtimePath': runc['path'], 'runtimeSha256': runc['sha256'],
+        'registryRoot': str(install / 'registry'), 'runtimeStateRoot': str(install / 'runtime'),
+        'opensslBinding': config['opensslBinding'], 'limits': {'maxEpochsPerHour': 6},
+        'authorizationModule': auth, 'epochsModule': epochs,
+        'operation': {**operation, 'authorizationRoot': str(chain), 'mandatesModule': mandates_module},
+        'candidates': {cid: {'role': role, 'bundleParents': [bundle_parents[role]]} for role, cid in cids.items()},
+        'admissionConfigurations': dict.fromkeys(cids.values(), placeholder),
+        'admissionPath': placeholder['path'], 'admissionSha256': placeholder['sha256'],
+        'driverPath': placeholder['path'], 'driverSha256': placeholder['sha256'],
+        'leaseQuiesce': {'entrypoint': entry, 'configuration': supervisor}})
+    api.write_once(wrapper_path, i.wrapper_bytes(python['path'], code_root))
+    wrapper_path.chmod(0o755)
+    return runtime_config
+
+
 def publish(config, anchor, owner, footprint, cids):
     # The observer launcher must be pinned in the owner before the head signs it.
     # Its trust anchor is built from a VM-only key before the launcher is installed.
     python = binary('python3')
     with TemporaryDirectory(dir=ROOT) as temp:
-        key = Path(temp) / 'key.pem'
-        command('openssl', 'genpkey', '-algorithm', 'Ed25519', '-out', key)
-        der = api.command(config['opensslBinding'], ['pkey', '-in', str(key), '-pubout', '-outform', 'DER'])
-        api.need(der.startswith(mandates.DER_PREFIX) and len(der) == len(mandates.DER_PREFIX) + 32, 'VM_ED25519')
+        key, public = generate_key(Path(temp), config['opensslBinding'])
         now = int(time.time())
         placeholder = put(INSTALL / 'fixture.json', {'fixture': True})
         config['anchorBinding'] = put(anchor, {'schema': mandates.B1B2_ANCHOR_SCHEMA,
             'installationRef': SCOPE['installationRef'], 'entityRef': SCOPE['entityRef'],
             'basePolicy': placeholder, 'authorityProfile': placeholder,
             'keys': [{'keyRef': KEY_REF, 'issuerRef': SCOPE['issuerRef'], 'roles': [a.ROLE],
-                      'publicKey': der[len(mandates.DER_PREFIX):].hex(), 'state': 'ACTIVE',
+                      'publicKey': public.hex(), 'state': 'ACTIVE',
                       'notBefore': now - 60, 'expiresAt': now + 3600}]})
         config_ref = put(CONFIG, config)
         wrapper(LAUNCHER, [python['path'], '-I', '-B',
@@ -110,33 +143,7 @@ def publish(config, anchor, owner, footprint, cids):
             'coordinator': {'ownerConfiguration': owner_ref, 'bootPointer': config['pointer'],
                             'commonLockPath': owner['commonLockFile'], 'journalPath': owner['journalFile'],
                             'dnsProfile': placeholder}})
-        refs = ('semantic_provider_operation/authorization.py', 'semantic_provider_operation/epochs.py',
-                'semantic_authority_mandates/mandates.py', i.C.RUNTIME.removeprefix('tools/'))
-        installed = []
-        for ref in refs:
-            source = Path('tools') / ref
-            path = INSTALL / 'source' / source
-            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            api.write_once(path, (SOURCE / source).read_bytes())
-            installed.append(bind(path))
-        auth, epochs, mandates_module, runtime = installed
-        runc = binary('runc')
-        runtime_config = put(INSTALL / 'runtime-configuration.json', {
-            'schema': 'ouf.semantic-docker-runtime-adapter.v5.2', 'sourceHash': runtime['sha256'],
-            'pythonPath': python['path'], 'pythonSha256': python['sha256'],
-            'runtimePath': runc['path'], 'runtimeSha256': runc['sha256'],
-            'registryRoot': str(REGISTRY), 'runtimeStateRoot': str(INSTALL / 'runtime'),
-            'opensslBinding': config['opensslBinding'], 'limits': {'maxEpochsPerHour': 6},
-            'authorizationModule': auth, 'epochsModule': epochs,
-            'operation': {**operation, 'mandatesModule': mandates_module},
-            'candidates': {cid: {'role': role, 'bundleParents': [str(INSTALL)]} for role, cid in cids.items()},
-            'admissionConfigurations': dict.fromkeys(cids.values(), placeholder),
-            'admissionPath': placeholder['path'], 'admissionSha256': placeholder['sha256'],
-            'driverPath': placeholder['path'], 'driverSha256': placeholder['sha256'],
-            'leaseQuiesce': {'entrypoint': entry, 'configuration': sup}})
-        active = Path(config['wrapper'])
-        api.write_once(active, i.wrapper_bytes(python['path'], INSTALL))
-        active.chmod(0o755)
+        runtime_config = install_runtime(config, INSTALL, Path(config['wrapper']), cids, placeholder, sup, entry)
         role_bindings = {role: {**dict.fromkeys(('framePolicySha256', 'admissionConfigurationSha256',
                          'rootfsSealSha256', 'transportSha256'), placeholder['sha256']), 'containerId': cid,
                          'tableName': 'vm_' + role, 'imageManifestDigest': 'sha256:' + placeholder['sha256']}

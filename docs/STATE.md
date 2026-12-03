@@ -1,5 +1,97 @@
 # Stato corrente OUF
 
+## Sprint 03/63s · driver finestra g3
+
+Il candidato locale orchestra i controller D-050 e R3 con piano approvato,
+indice atomico e riconciliazione di claim e ricevute. La tabella usa la testa
+autenticata come confine D-080. I casi 63s con controller di fixture coprono
+avanti, R1–R3, tagli di processo, reboot, invocazione doppia, scadenza e
+inibizione. Il 63s-c recepisce la review Astra e associa sequenza ed epoche
+alla ricevuta di baseline approvata. Il 63s-d corregge il predecessore usato
+nei retry a fixture, il digest dell?epoca e la preparazione del guard VM.
+Il caso firmato chiama l?issuer consegnato e verifica il taglio al claim,
+la ripresa dopo reset e il ritorno fino al finalize N+2. Il 63s-e ferma
+in `HELD` il ramo avanti dopo un reset fra CAS e upgrade. Propone R2
+dopo la verifica sotto lock del guard e delle evidenze della transizione.
+I due casi VM di ritorno coprono la selezione di N+2 e il finalize.
+Il 63s-f corregge il `R3_DOCKER_RUNTIME_DRIFT` osservato nella PR 251.
+La fixture registra il runtime del guest con il nome richiesto da R3.
+Prima dell'apply di stop, il banco confronta binario, hash e socket del piano
+con le ricevute compose/osservatore e i CID, PID e runtime con la baseline.
+La qualifica a due boot della correzione resta pendente.
+Su `7c67d02f` il plan di stop passa. La fixture cercava di chiudere le epoche
+da un'unità con `/etc` in sola lettura. Il 63s-g sposta quelle scritture nel
+processo di fixture del runtime e lascia al supervisore la quiescenza. Il
+driver limita `apply stop` a 80 secondi o alla chiusura della finestra, se
+precedente. Verifiche offline eseguite, ricevute guest ancora pendenti.
+Il 63s-h allinea il wrapper del banco al parametro `budget_seconds` della
+CLI e valida i tipi della ricevuta prima di calcolare le scadenze. Il
+primo `status` simulato sulla `window.json` del banco restituisce `READY`
+con `next=preflight`. La riesecuzione dei casi nel guest resta pendente.
+Su `df37cf9a` passano 49 casi su 51, incluso lo staging nativo.
+Il 63s-i corregge il controllo nft del banco dopo lo staging. I due casi
+con fixture v25 richiedono `provider_0` e `provider_1` vuoti in entrambe
+le famiglie. Il banco ricava i set attesi dal kernel g2 iniziale e usa lo
+stesso vincolo dopo reboot e ritorno. La regressione offline passa. Le
+ricevute dei due casi nel guest restano pendenti.
+Il 63s-j confronta sotto lock le epoche terminali dei CID con la ricevuta
+di stop. Un secondo boot su g3 con R2 selezionato e N+2 ancora da firmare
+resta `HELD` in attesa di qualificare il nuovo guard. Al reboot il driver
+riconosce un upgrade già pubblicato e permette di registrarlo dall'approvazione
+esistente. Solo `plan` può creare la directory di custodia. La qualifica
+di runtime e supervisore reali resta aperta. Il banco usa runc con il nome
+del runtime R3 e pubblica il readback tramite fixture.
+[Guida operatore](OUF_G3_WINDOW_DRIVER.md) · [Banco VM](OUF_G3_VM_QUALIFICATION.md#driver-dalla-consegna-sigillata-fino-allo-staging-d-050)
+
+Il 63s-k aggiunge il caso `g3/window-live-lifecycle`. Il driver esegue
+stop e ritorno R1 nello stesso boot. Il banco legge le epoche del runtime,
+la chiusura del broker e il lease del supervisore effettivo. Il caso resta
+in attesa di una base Debian con ammissione OCI/rootfs D-042/D-047, peer
+locali e baseline g2 attiva. In questa sessione QEMU è assente e WSL è
+inaccessibile. Il NO-GO allo stop resta aperto.
+[Banco live](OUF_G3_VM_QUALIFICATION.md#ciclo-di-vita-ammesso-e-ritorno-r1)
+
+Il 63s-l rimuove il caso live dalla matrice ospitata per assenza di un
+runner con base ammessa. Il caso locale resta disponibile. Nei due
+ritorni R2 il supervisore di fixture pubblica il readback N+2 atteso
+dall'upgrade. Restano le ricevute guest e la prova del lifecycle e del
+readback reale nella finestra VPS stop → R1.
+[Banco VM](OUF_G3_VM_QUALIFICATION.md#ciclo-di-vita-ammesso-e-ritorno-r1)
+
+Il 63s-m corregge il publisher della fixture R2 dopo il timeout dei due
+start N+2 nella run manuale 46926310147 (34/36). Epoche e lease sono
+pubblicati dopo le due risposte Docker 204, a lock di ammissione
+rilasciato, e verificati dal poll nativo prima dello smoke. Il banco
+applica un budget driver inferiore al watchdog del guest e alla fase R2.
+Verifiche offline eseguite. Restano le ricevute VM e la prova VPS del
+lifecycle reale. [Banco VM](OUF_G3_VM_QUALIFICATION.md#driver-dalla-consegna-sigillata-fino-allo-staging-d-050)
+
+Nella run 46931281173 su `93767791` passano 34 casi su 36. I due R2
+escono da `apply start` con `HELD R3_READBACK_TIMEOUT`. Il 63s-n
+chiude i casi di fixture al finalize N+2 con testa autenticata, g2
+selezionata e CID fermi. La regressione separata verifica il timeout
+entro budget dopo due richieste start. Restano le ricevute dei casi
+aggiornati, la prova VPS stop → R1 e il ciclo di vita reale.
+[Banco VM](OUF_G3_VM_QUALIFICATION.md#driver-dalla-consegna-sigillata-fino-allo-staging-d-050)
+
+Il 63s-o rende esplicita la modalità `qualification-stop-r1` nella ricevuta
+sigillata. La finestra ammette stop, selezione R1, start e smoke dopo la
+preparazione. In entrambe le modalità R1 verifica ricevuta, piano e boot
+dello stop prima della selezione e dello start. Il caso
+`g3/window-qualification-r1` passa attraverso la CLI di fixture in locale.
+Restano la ricevuta guest e la prova VPS con runtime e supervisore reali.
+[Guida operatore](OUF_G3_WINDOW_DRIVER.md#prova-di-qualifica-stopr1)
+
+Nella run 46934790657, `g3/window-native-stage` si ferma dopo il reboot con
+`R1_STOP_BOOT_CHANGED` in `status`. Il 63s-p omette R1 quando il boot è
+cambiato e mantiene `next=issue` con staging registrato. La qualifica
+`qualification-stop-r1` restituisce `HELD` con le evidenze dello stop.
+Il 63s-q estende la verifica al reboot prima della selezione R1 quando
+`stopped=false` e la rotta di ritorno è assente. `status` restituisce
+`HELD R1_STOP_BOOT_CHANGED` con la ricevuta dello stop e il frame live.
+Passano 197 test G3 offline, con 10 skip su Windows. La riesecuzione nel
+guest è pendente.
+
 ## Sprint 03/88-c · provenienza del trasporto dopo il merge
 
 Il selettore condiviso da moduli, Gateway e ammissione Semantic applica il fallback solo se `run.pull_requests` è vuota. Richiede la PR unita nel repository approvato, lo stesso ramo della run e la creazione della run entro il merge. L’elenco `state=all` per il ramo deve contenere soltanto la PR attesa, con numero, SHA e repository di testa corrispondenti. Entrambi i lettori rifiutano una risposta con altre pagine. Per Java e Semantic si applicano i controlli sul commit e sull’albero testati. Passano 93 test dei moduli con il timestamp gzip fissato in memoria nella fixture MCP, 66 di Gateway e 40 di Semantic. Saltate 24 prove native. La verifica in esercizio resta pendente. [Selettore](../tools/module_release/provenance.py) · [Test](../tests/test_module_release.py)

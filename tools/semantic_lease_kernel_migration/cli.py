@@ -24,6 +24,7 @@ def arguments(argv):
     parser.add_argument('--g3-profile-sha256')
     parser.add_argument('--return-directory')
     parser.add_argument('--return-generation-directory')
+    parser.add_argument('--return-reboot-guard-sha256')
     for name in ('inputs', 'inputs-sha256', 'install-root', 'wrapper', 'wrapper-sha256', 'lock',
                  'docker', 'docker-sha256', 'docker-socket', 'systemctl', 'systemctl-sha256',
                  'nft', 'nft-sha256', 'generation-directory', 'output-directory'):
@@ -35,6 +36,7 @@ def arguments(argv):
            'MIGRATION_DIRECTORY_REQUIRED')
     B.need(args.operation in ('migrate', 'return') or args.plan or args.finalize, 'INVALID_OPERATION')
     returning = args.operation == 'return'
+    B.need(returning or args.return_reboot_guard_sha256 is None, 'LEASE_KERNEL_RETURN_DIRECTORIES_REQUIRED')
     B.need(returning == bool(args.return_directory and args.return_generation_directory)
            and bool(args.return_directory) == bool(args.return_generation_directory)
            and (not returning or (args.to_generation == 3 and args.migration_directory and not args.restore)),
