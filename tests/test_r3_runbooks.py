@@ -1,4 +1,4 @@
-"""Contract of ops/vps/r3-{issue,install,restore}.sh: one delivery, LF blobs, full closure."""
+"""R3 runbook contracts for shared deliveries, pinned LF blobs, and full closure."""
 import hashlib
 import json
 from pathlib import Path
@@ -8,15 +8,12 @@ import sys
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-RUNBOOKS = [ROOT / "ops/vps" / n for n in ("r3-issue.sh", "r3-install.sh", "r3-restore.sh",
-                                         "r3-issue-v2.sh", "r3-upgrade-v2.sh", "r3-issue-v3.sh",
-                                         "r3-upgrade-v3.sh", "r3-issue-v4.sh",
-                                         "r3-upgrade-v4.sh", "r3-issue-v5.sh",
-                                         "r3-upgrade-v5.sh", "r3-issue-v6.sh",
-                                         "r3-upgrade-v6.sh", "r3-issue-v7.sh",
-                                         "r3-upgrade-v7.sh", "r3-issue-v8.sh",
-                                         "r3-upgrade-v8.sh", "r3-issue-v9.sh",
-                                         "r3-upgrade-v9.sh", "r3-operate.sh")]
+RUNBOOK_DIR = ROOT / "ops/vps"
+LEGACY_RUNBOOKS = (
+    *(RUNBOOK_DIR / f"r3-{action}.sh" for action in ("issue", "install", "restore")),
+    *(RUNBOOK_DIR / f"r3-{action}-v{version}.sh" for version in range(2, 10)
+      for action in ("issue", "upgrade")),
+)
 FETCH = re.compile(r"^  fetch (\S+) ([0-9a-f]{64})$", re.M)
 PIN = re.compile(r"^C=([0-9a-f]{40})$", re.M)
 # These host-side tools evolve independently. Legacy runbooks fetch their pinned blobs.
@@ -107,15 +104,29 @@ def blob(rev, path):
     return subprocess.run(["git", "-C", str(ROOT), "show", f"{rev}:{path}"], capture_output=True, check=True).stdout
 
 
+def latest_runbook(action):
+    versioned = re.compile(rf"r3-{action}-v([0-9]+)\.sh")
+    return max(
+        (int(match[1]), path) for path in RUNBOOK_DIR.glob(f"r3-{action}-v*.sh")
+        if (match := versioned.fullmatch(path.name))
+    )[1]
+
+
+CURRENT_RUNBOOKS = (RUNBOOK_DIR / "r3-operate.sh", latest_runbook("issue"), latest_runbook("upgrade"))
+RUNBOOK_GROUPS = (CURRENT_RUNBOOKS, LEGACY_RUNBOOKS)
+
+
 class R3Runbooks(unittest.TestCase):
     def setUp(self):
-        self.texts = [p.read_text(encoding="utf-8") for p in RUNBOOKS]
-        self.deliveries = [FETCH.findall(t) for t in self.texts]
+        self.texts = {path: path.read_text(encoding="utf-8") for group in RUNBOOK_GROUPS for path in group}
+        self.deliveries = {path: FETCH.findall(text) for path, text in self.texts.items()}
 
     def test_same_delivery_in_all_three(self):
-        self.assertTrue(self.deliveries[0])
-        for other in self.deliveries[1:]:
-            self.assertEqual(self.deliveries[0], other)
+        for reference, *others in RUNBOOK_GROUPS:
+            self.assertTrue(self.deliveries[reference], reference.name)
+            for other in others:
+                with self.subTest(reference=reference.name, wrapper=other.name):
+                    self.assertEqual(self.deliveries[reference], self.deliveries[other])
 
     def test_delivery_is_exact_closure(self):
         sys.path.insert(0, str(ROOT))
@@ -123,16 +134,20 @@ class R3Runbooks(unittest.TestCase):
             from tools.semantic_provider_r3 import compose as C
         finally:
             sys.path.remove(str(ROOT))
-        paths = {p for p, _ in self.deliveries[0]}
-        # One delivery serves v1-5 (observer v1) and v6 (observer v2).
-        self.assertEqual(paths, CLOSURE | set(C.SOURCE_INPUTS) | set(C.SOURCE_INPUTS_V6) | set(C.SOURCE_INPUTS_V11)
-                         | set(C.SOURCE_INPUTS_V12) | set(C.SOURCE_INPUTS_V13)
-                         | set(C.SOURCE_INPUTS_V15) | set(C.SOURCE_INPUTS_V16)
-                         | set(C.SOURCE_INPUTS_V17) | set(C.SOURCE_INPUTS_V18) | set(C.SOURCE_INPUTS_V19) | set(C.SOURCE_INPUTS_V20) | set(C.SOURCE_INPUTS_V21) | set(C.SOURCE_INPUTS_V22) | set(C.SOURCE_INPUTS_V23) | set(C.SOURCE_INPUTS_V24) | set(C.SOURCE_INPUTS_V25))
+        expected = (CLOSURE | set(C.SOURCE_INPUTS) | set(C.SOURCE_INPUTS_V6) | set(C.SOURCE_INPUTS_V11)
+                    | set(C.SOURCE_INPUTS_V12) | set(C.SOURCE_INPUTS_V13)
+                    | set(C.SOURCE_INPUTS_V15) | set(C.SOURCE_INPUTS_V16)
+                    | set(C.SOURCE_INPUTS_V17) | set(C.SOURCE_INPUTS_V18) | set(C.SOURCE_INPUTS_V19)
+                    | set(C.SOURCE_INPUTS_V20) | set(C.SOURCE_INPUTS_V21) | set(C.SOURCE_INPUTS_V22)
+                    | set(C.SOURCE_INPUTS_V23) | set(C.SOURCE_INPUTS_V24) | set(C.SOURCE_INPUTS_V25))
+        for group in RUNBOOK_GROUPS:
+            reference = group[0]
+            with self.subTest(reference=reference.name):
+                self.assertEqual({path for path, _ in self.deliveries[reference]}, expected)
 
     def test_sealed_hashes_are_lf_blobs_at_head(self):
         candidates = json.loads((ROOT / "tests/fixtures/r3-g3-candidate-source-sha256.json").read_bytes())
-        for path, digest in self.deliveries[0]:
+        for path, digest in self.deliveries[LEGACY_RUNBOOKS[0]]:
             if path in candidates:
                 raw = (ROOT / path).read_bytes().replace(b"\r\n", b"\n")
                 self.assertEqual(hashlib.sha256(raw).hexdigest(), candidates[path], path)
@@ -143,17 +158,23 @@ class R3Runbooks(unittest.TestCase):
                 self.assertEqual(hashlib.sha256(blob("HEAD", path)).hexdigest(), digest)
 
     def test_pinned_commit_serves_the_same_blobs(self):
-        pins = {PIN.search(t).group(1) for t in self.texts}
-        self.assertEqual(len(pins), 1)
-        commit = pins.pop()
-        if commit == "0" * 40:
-            self.skipTest("runbooks not pinned yet")
-        for path, digest in self.deliveries[0]:
-            with self.subTest(path=path):
-                self.assertEqual(hashlib.sha256(blob(commit, path)).hexdigest(), digest)
+        for group in RUNBOOK_GROUPS:
+            reference = group[0]
+            with self.subTest(reference=reference.name):
+                pins = set()
+                for wrapper in group:
+                    matches = PIN.findall(self.texts[wrapper])
+                    self.assertEqual(len(matches), 1, wrapper.name)
+                    pins.add(matches[0])
+                self.assertEqual(len(pins), 1, pins)
+                commit = pins.pop()
+                self.assertNotEqual(commit, "0" * 40)
+                for path, digest in self.deliveries[reference]:
+                    with self.subTest(path=path):
+                        self.assertEqual(hashlib.sha256(blob(commit, path)).hexdigest(), digest)
 
     def test_no_container_start_or_restart_policy(self):
-        for text in self.texts:
+        for text in self.texts.values():
             for word in ("docker start", "docker update", "docker run", "--restart"):
                 self.assertNotIn(word, text)
 

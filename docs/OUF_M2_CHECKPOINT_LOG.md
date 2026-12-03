@@ -1078,3 +1078,11 @@ Nel run 47128840894 il plan ha rilevato entrambe le tabelle southbound con CID `
 ## 3 dicembre 2026 · task-89-f · stato ammesso per lo stop con residui
 
 Il candidato locale qualifica il guasto solo con il diniego `prepare` per `COMMON_LOCK_TIMEOUT` del southbound all’epoca 41 e richiede le tabelle `inet` e `bridge` dell’adapter ancora vivo. Le regressioni esercitano il lettore delle ricevute e le coppie di tabelle mancanti. La rigenerazione offline di prova ha verificato 138 sorgenti e la sintassi Bash. Il book definitivo dipende dal commit sorgente approvato. [Controllo R3](../tools/semantic_provider_r3/operate.py) · [Regressioni](../tests/test_semantic_provider_r3_operate.py)
+
+## 3 dicembre 2026 · distinta dei wrapper R3 su c80ae973
+
+I wrapper `r3-issue-v40.sh` e `r3-upgrade-v40.sh` condividono il pin e i 138 digest verificati del book `stop-38`. Il book copiato conserva il suo SHA-256. Passano `test_r3_runbooks.py` (5 test), `test_vps_workflows_manual_only.py` (8 test) e `bash -n` sui tre wrapper. Il profilo A2 attende il binding di `stop-38`. [Test dei wrapper](../tests/test_r3_runbooks.py)
+
+## 3 dicembre 2026 · distinta dell'autostart R3 su c80ae973
+
+Ricalcolati 11 digest dell'installer a partire dai blob Git di `c80ae973`. La distinta copre 140 file e l'unità systemd ha una verifica separata. Il book `stop-38` conserva lo SHA-256 `699d9cfb…`. [Test dell'autostart](../tests/test_semantic_provider_r3_autostart.py)
