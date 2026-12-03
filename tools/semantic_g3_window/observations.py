@@ -211,7 +211,7 @@ def baseline(site, pointer, expected):
         require({role: row[1] for role, row in leaves.items()} == profile["cohortCgroups"],
                 "BASELINE_CGROUP_DRIFT")
         nft = {"path": owner["nftPath"], "sha256": owner["nftSha256"]}
-        with verified_executable(nft):
+        with verified_executable(nft, snapshot=False):
             pass
         base = read(site["baseInputs"])
         anchor = read(read(base["files"]["settings"])["anchorBinding"])

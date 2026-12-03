@@ -153,6 +153,15 @@
       "vmQualification": "PENDING",
       "runtimeApply": false
     },
+    "astraReviewTask63sRB": {
+      "status": "LOCAL_CHANGES_NATIVE_LINUX_PENDING",
+      "reviewedRevision": "cacce77b",
+      "executableSnapshot": "Streamed SHA-256 followed by memfd write, growth and shrink seals",
+      "launcherLimitBytes": 33554432,
+      "observerPython": "Verified interpreter descriptor inherited by the launcher",
+      "traceIdentity": ["st_dev", "st_ino"],
+      "runtimeApply": false
+    },
     "t2SourceParity": {
       "check": "DEP-58LO-03",
       "status": "REFERENCE_CORRECTED_LOCALLY",

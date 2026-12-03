@@ -2,7 +2,6 @@
 from pathlib import Path
 import os
 import re
-import shlex
 import time
 from uuid import uuid4
 
@@ -10,7 +9,7 @@ from tools.semantic_lease_kernel_migration import boot_dispatcher as B, g3_journ
 from tools.semantic_lease_kernel_migration.cli import arguments as migration_arguments
 from tools.semantic_lease_kernel_migration.native import UNITS
 from tools.semantic_lease_kernel_migration.native_g3 import NativeG3
-from tools.semantic_lease_kernel_migration.site_composer import file_hash, verified_executable
+from tools.semantic_lease_kernel_migration.site_composer import file_hash, observer_script, verified_executable
 from tools.semantic_provider_r3 import install_common as I
 
 from . import observations as O
@@ -68,8 +67,8 @@ class Host:
         require(re.fullmatch(r"[a-f0-9]{40}", self.pin), "DELIVERY_PIN_INVALID")
         self.autostart = read(self.value["autostartConfig"])
         self.python_ref = self.value["python"]
-        with verified_executable(self.python_ref):
-            self.python = self.python_ref["path"]
+        with verified_executable(self.python_ref, snapshot=False):
+            pass
         roots = self.value["claimRoots"]
         require(isinstance(roots, list) and roots and len(set(roots)) == len(roots), "WINDOW_CLAIM_ROOTS")
         self.claim_roots = [str(B.safe(p)) for p in roots]
@@ -191,10 +190,9 @@ class Host:
             require(optional(obs_path) == config, "OBSERVER_CONFIGURATION_CHANGED")
         else:
             atomic(obs_path, config)
-        argv = [self.python, "-I", "-B", str(Path(delivery["delivery"]) / "scripts" /
-                                            "observe-semantic-lease-kernel-g3.py"),
+        argv = ["-I", "-B", str(Path(delivery["delivery"]) / "scripts" / "observe-semantic-lease-kernel-g3.py"),
                 *binding_args(configuration=reference(obs_path))]
-        script = ("#!/bin/bash\nexec " + shlex.join(argv) + ' "$@"\n').encode("ascii")
+        script = observer_script(self.python_ref, argv)
         if not os.path.lexists(launcher):
             atomic_bytes(launcher, script, mode=0o700)
         require(file_hash(launcher, executable=True) == B.sha(script), "OBSERVER_LAUNCHER_CHANGED")
@@ -248,7 +246,7 @@ class Host:
         read(site["g3Profile"])
         read(site_result["d050Inputs"])
         for ref in (site["docker"], site["systemctl"], site_result["nft"]):
-            with verified_executable(ref):
+            with verified_executable(ref, snapshot=False):
                 pass
         common = [*options(install_root=self.install, wrapper=self.wrapper, docker_socket=site["dockerSocket"]),
                   *binding_args(docker=site["docker"], systemctl=site["systemctl"])]

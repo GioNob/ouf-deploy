@@ -31,8 +31,11 @@ class PlanTraceTests(unittest.TestCase):
         self.socket = '/var/run/docker.sock'
         self.cids = ('a' * 64, 'b' * 64)
         self.openssl = '/usr/bin/openssl'
-        self.socket_stats = {self.socket: self.socket_stat(7, 42)}
+        self.socket_stats = {self.socket: self.socket_stat(7, 42),
+                             self.openssl: SimpleNamespace(st_mode=stat.S_IFREG | 0o755, st_dev=7, st_ino=21)}
         self.enterContext(patch.object(plan_trace, 'stat', side_effect=self.stat_path, create=True))
+        self.enterContext(patch.object(plan_trace.os, 'makedev', side_effect=lambda major, minor: major * 256 + minor,
+                                       create=True))
         allowed = [self.connect(self.socket, 111),
                    '101 write(4<UNIX-STREAM:[111->222]>, "HEAD /_ping HTTP/1.1\\r\\n", 21) = 21']
         for cid in self.cids * 2:
@@ -83,11 +86,40 @@ class PlanTraceTests(unittest.TestCase):
         self.assertGreater(spooled['unexpectedFileEffects'], 0)
         self.assertFalse(read_only(True, spooled))
 
-    def test_descriptor_exec_preserves_the_reader_spool_classification(self):
+    def test_descriptor_exec_uses_stat_identity_and_ignores_argv_zero(self):
         exec_prefix = f'103 execve("{self.openssl}", ["openssl",'
-        descriptor = f'103 execve("/proc/self/fd/8", ["{self.openssl}",'
-        lines = [line.replace(exec_prefix, descriptor) for line in self.allowed]
-        self.assertTrue(self.trace.read_only(True, self.trace.effects(lines, self.socket, self.cids, {self.openssl})))
+        for owner, target, argv_zero, dev, ino, intervening, allowed in (
+            (100, '/proc/100/fd/8', 'different-name', 7, 21, [], True),
+            (103, '/proc/self/fd/8', 'different-name', 7, 21, [], True),
+            (100, '/proc/100/fd/8', self.openssl, 7, 22, [], False),
+            (100, '/proc/100/fd/8', self.openssl, 8, 21, [], False),
+            (100, '/proc/100/fd/8', self.openssl, 7, 21, ['100 close(8</actual>) = 0'], False),
+            (100, '/proc/100/fd/8', self.openssl, 7, 21, ['100 dup2(3</other>, 8</actual>) = 8</other>'], False),
+            (100, '/proc/100/fd/9', self.openssl, 7, 21, [], False),
+        ):
+            with self.subTest(target=target, argv_zero=argv_zero, dev=dev, ino=ino, intervening=intervening):
+                descriptor = f'103 execve("{target}", ["{argv_zero}",'
+                observed = (f'{owner} newfstatat(8</actual>, "", {{st_dev=makedev(0, {dev}), st_ino={ino}, '
+                            'st_mode=S_IFREG|0755}, AT_EMPTY_PATH) = 0')
+                lines = []
+                for line in self.allowed:
+                    if line.startswith(exec_prefix):
+                        lines.extend((observed, *intervening, line.replace(exec_prefix, descriptor)))
+                    else:
+                        lines.append(line)
+                result = self.trace.effects(lines, self.socket, self.cids, {self.openssl})
+                self.assertEqual(self.trace.read_only(True, result), allowed)
+
+    def test_anonymous_snapshot_writes_require_a_traced_memfd(self):
+        created = '103 memfd_create("ouf-g3-executable", MFD_ALLOW_SEALING) = 6</memfd:ouf-g3-executable>(deleted)'
+        written = '103 write(6</memfd:ouf-g3-executable>(deleted), "bytes", 5) = 5'
+        self.assertTrue(self.trace.read_only(True, self.summarize(created, written)))
+        self.assertFalse(self.trace.read_only(True, self.summarize(written)))
+
+    def test_allowed_reader_does_not_authorize_another_writer_to_the_same_spool(self):
+        result = self.summarize('106 execve("/proc/self/fd/8", ["/usr/bin/openssl"], []) = 0',
+                                '106 write(1</tmp/#1>(deleted), "bad", 3) = 3')
+        self.assertFalse(self.trace.read_only(True, result))
 
     def test_docker_requests_through_socket_alias_are_counted(self):
         alias = '/run/docker.sock'

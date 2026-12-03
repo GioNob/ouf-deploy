@@ -1,6 +1,5 @@
 """Disposable signed R3 inputs for the live observer on the VM."""
 from pathlib import Path
-import shlex
 import shutil
 import subprocess
 import sys
@@ -13,6 +12,7 @@ from signing import generate_key
 from tools.semantic_authority_mandates import mandates
 from tools.semantic_lease_kernel_migration import boot_dispatcher as api, g3_contract as g, g3_reconcile
 from tools.semantic_lease_kernel_migration import g3_observer_locks as locks
+from tools.semantic_lease_kernel_migration.site_composer import observer_script
 from tools.semantic_provider_operation import authorization as a
 from tools.semantic_provider_r3 import install_common as i
 
@@ -61,9 +61,9 @@ def stage(owner, cids):
                             'operationLockFiles': [str(REGISTRY / cid / 'operation.lock') for cid in cids.values()]}
 
 
-def wrapper(path, argv):
-    api.write_once(path, ('#!/bin/sh\nexec ' + shlex.join(argv) + ' "$@"\n').encode('ascii'))
-    path.chmod(0o755)
+def observer_args(config):
+    return ['-I', '-B', str(SOURCE / 'scripts/observe-semantic-lease-kernel-g3.py'),
+            '--configuration', config['path'], '--configuration-sha256', config['sha256']]
 
 
 def sign(config, key, payload, destination, *, key_ref=KEY_REF):
@@ -130,9 +130,8 @@ def publish(config, anchor, owner, footprint, cids):
                       'publicKey': public.hex(), 'state': 'ACTIVE',
                       'notBefore': now - 60, 'expiresAt': now + 3600}]})
         config_ref = put(CONFIG, config)
-        wrapper(LAUNCHER, [python['path'], '-I', '-B',
-                           str(SOURCE / 'scripts/observe-semantic-lease-kernel-g3.py'),
-                           '--configuration', config_ref['path'], '--configuration-sha256', config_ref['sha256']])
+        api.write_once(LAUNCHER, observer_script(python, observer_args(config_ref)))
+        LAUNCHER.chmod(0o755)
         owner.update(reconcileObserver=bind(LAUNCHER))
         owner_ref = put(ROOT / 'owner', owner)
         entry = bind(ROOT / 'scenario.py')
@@ -198,7 +197,8 @@ def traced_plan(owner, pointer, guard, cids):
     with TemporaryDirectory(dir=ROOT) as temp:
         trace = Path(temp) / 'plan.trace'
         raw = subprocess.check_output(['strace', '-f', '-qq', '-yy', '-s', '256', '-o', str(trace),
-                                       '-e', f'trace={plan_trace.TRACE}', '--', sys.executable, '-I', '-B',
+                                       '-e', f'trace={plan_trace.TRACE}', '-e', 'abbrev=!fstat,newfstatat',
+                                       '--', sys.executable, '-I', '-B',
                                        '-c', cli, str(SOURCE), '--pointer', str(pointer), '--guard-lock',
                                        str(guard), 'plan'], timeout=120)
         with trace.open(encoding='ascii') as lines:
@@ -214,7 +214,7 @@ def exercise(boot):
     pointer = ROOT / 'pointer'
     guard = Path(load(CONFIG)['guardLock'])
     before = snapshot()
-    cmd = [str(LAUNCHER), 'observe', expected['head']]
+    cmd = [sys.executable, *observer_args(bind(CONFIG)), 'observe', expected['head']]
     with api.lock(guard):
         contended = subprocess.run(cmd, capture_output=True, timeout=90)
     guard_required = (contended.returncode == 1 and contended.stdout == b''

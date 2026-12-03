@@ -105,6 +105,13 @@ mantengono aperto il descrittore per l'invocazione. Il banco
 dimensione. Passano i test offline di custodia, invocazione e parità T2.
 Le prove nel guest e sul VPS restano pendenti.
 
+Il 63s-r-b recepisce la review Astra. Gli eseguibili verificati dal driver,
+Docker compreso, sono eseguiti da copie sigillate in memoria. Il launcher
+avvia Python dal descrittore verificato e il composer applica lo stesso
+limite di 32 MiB usato per il launcher in esecuzione. La traccia classifica
+gli eseguibili su descrittore usando dispositivo e inode. La verifica
+nativa Linux resta pendente.
+
 ## Sprint 03/88-c · provenienza del trasporto dopo il merge
 
 Il selettore condiviso da moduli, Gateway e ammissione Semantic applica il fallback solo se `run.pull_requests` è vuota. Richiede la PR unita nel repository approvato, lo stesso ramo della run e la creazione della run entro il merge. L’elenco `state=all` per il ramo deve contenere soltanto la PR attesa, con numero, SHA e repository di testa corrispondenti. Entrambi i lettori rifiutano una risposta con altre pagine. Per Java e Semantic si applicano i controlli sul commit e sull’albero testati. Passano 93 test dei moduli con il timestamp gzip fissato in memoria nella fixture MCP, 66 di Gateway e 40 di Semantic. Saltate 24 prove native. La verifica in esercizio resta pendente. [Selettore](../tools/module_release/provenance.py) · [Test](../tests/test_module_release.py)

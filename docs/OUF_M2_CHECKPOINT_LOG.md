@@ -1063,3 +1063,15 @@ per gli eseguibili. Il kernel sigillato è preservato. Il caso
 47.253.935 byte e registra la dimensione. Passano le verifiche offline di
 custodia, invocazione, parità T2 e sigilli di consegna. L'esecuzione VM
 è pendente.
+
+## Sprint 03/63s-r-b · correzioni della review Astra
+
+Il driver copia e verifica gli eseguibili a blocchi, quindi sigilla la
+copia prima dell'invocazione. L'observer eredita il descrittore
+dell'interprete Python verificato. Il composer e l'invocazione condividono
+il controllo del launcher con limite di 32 MiB. Il banco attribuisce le
+scritture temporanee agli eseguibili su descrittore usando il dispositivo
+e l'inode osservati da `strace`. Le regressioni offline verificano il
+limite condiviso e il rifiuto di `argv[0]` contraffatto. Le prove Linux
+della modifica in-place e della sostituzione di Python, insieme alla
+qualifica nel guest, restano pendenti.

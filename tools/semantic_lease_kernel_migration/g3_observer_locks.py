@@ -93,10 +93,10 @@ def pinned_launcher(binding):
         source = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         stack.callback(os.close, source)
         info = os.fstat(source)
-        limit = 33_554_432
+        limit = MAX_LAUNCHER_BYTES
         boot.need(stat.S_ISREG(info.st_mode) and info.st_uid == info.st_gid == 0
                   and info.st_nlink == 1 and not info.st_mode & 0o022 and info.st_mode & 0o111
-                  and info.st_size <= limit, 'ROOT_EXECUTABLE_REQUIRED')
+                  and 0 < info.st_size <= limit, 'ROOT_EXECUTABLE_REQUIRED')
         with os.fdopen(source, 'rb', closefd=False) as stream:
             raw = stream.read(limit + 1)
         boot.need(len(raw) == info.st_size and boot.sha(raw) == binding['sha256'], 'EXECUTABLE_HASH_CHANGED')
@@ -119,38 +119,38 @@ def pinned_launcher(binding):
         yield str(path), fd
 
 
-def read_output(process, deadline):
+def read_output(process, deadline, limit=MAX_OUTPUT, reason=OBSERVATION):
     raw = bytearray()
     with selectors.DefaultSelector() as selector:
         selector.register(process.stdout, selectors.EVENT_READ)
         while True:
             remaining = deadline - time.monotonic()
-            boot.need(remaining > 0 and selector.select(remaining), OBSERVATION)
-            chunk = os.read(process.stdout.fileno(), MAX_OUTPUT + 1 - len(raw))
+            boot.need(remaining > 0 and selector.select(remaining), reason)
+            chunk = os.read(process.stdout.fileno(), limit + 1 - len(raw))
             if not chunk:
                 break
             raw.extend(chunk)
-            boot.need(len(raw) <= MAX_OUTPUT, OBSERVATION)
-    boot.need(process.wait(timeout=max(0, deadline - time.monotonic())) == 0, OBSERVATION)
+            boot.need(len(raw) <= limit, reason)
+    boot.need(process.wait(timeout=max(0, deadline - time.monotonic())) == 0, reason)
     return bytes(raw)
 
 
 def invoke(binding, head, fds):
-    with pinned_launcher(binding) as (binary, launcher_fd):
+    with approved_launcher(binding) as (binary, launcher_fd, python_fd):
         try:
-            raw = launch(binary, launcher_fd, head, fds)
+            raw = launch(binary, launcher_fd, head, fds, python_fd=python_fd)
             return boot.document(raw)
         finally:
             boot.executable(binding['path'], binding['sha256'])
 
 
-def launch(binary, launcher_fd, head, fds):
+def launch(binary, launcher_fd, head, fds, *, python_fd=None):
     deadline = time.monotonic() + 90
     process = subprocess.Popen([binary, 'observe', head], executable=f'/proc/self/fd/{launcher_fd}',
                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                               pass_fds=(*fds, launcher_fd), start_new_session=True,
-                               env={'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LC_ALL': 'C',
-                                    HANDOFF: ','.join(map(str, fds))})
+                               pass_fds=(*fds, launcher_fd, *((python_fd,) if python_fd is not None else ())),
+                               start_new_session=True,
+                               env=launcher_environment(fds, python_fd))
     try:
         return read_output(process, deadline)
     except subprocess.TimeoutExpired:
@@ -163,3 +163,23 @@ def launch(binary, launcher_fd, head, fds):
                 pass
         process.stdout.close()
         process.wait()
+
+
+MAX_LAUNCHER_BYTES = 32 * 1024 * 1024
+
+
+@contextmanager
+def approved_launcher(binding):
+    from .site_composer import pinned_python
+
+    with pinned_launcher(binding) as (binary, launcher_fd), pinned_python(launcher_fd) as python_fd:
+        yield binary, launcher_fd, python_fd
+
+
+def launcher_environment(fds, python_fd):
+    from .site_composer import OBSERVER_PYTHON_FD
+
+    env = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LC_ALL': 'C', HANDOFF: ','.join(map(str, fds))}
+    if python_fd is not None:
+        env[OBSERVER_PYTHON_FD] = str(python_fd)
+    return env

@@ -1,9 +1,10 @@
 """Portable observer denials and native Linux descriptor handoff."""
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from io import StringIO
 import os
 from pathlib import Path
 import shlex
+import shutil
 import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -14,9 +15,31 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from tools.semantic_lease_kernel_migration import boot_dispatcher as boot
 from tools.semantic_lease_kernel_migration import g3_observer as observer, g3_observer_locks as locks
+from tools.semantic_lease_kernel_migration import site_composer as composer
 
 
 class Observer(unittest.TestCase):
+    def test_driver_launcher_execs_with_the_verified_python_descriptor(self):
+        python = {'path': '/usr/bin/python3.11', 'sha256': 'a' * 64}
+        launcher = {'path': '/run/observer', 'sha256': 'b' * 64}
+        script = composer.observer_script(python, ['-I', '-B', '/delivery/observe.py'])
+        self.assertIn(b'exec -a /usr/bin/python3.11 "/proc/self/fd/${OUF_G3_OBSERVER_PYTHON_FD:?}"', script)
+
+        executable = SimpleNamespace(fileno=lambda: 18)
+        process = SimpleNamespace(returncode=0, stdout=SimpleNamespace(close=lambda: None), wait=lambda: 0)
+        with (patch.object(os, 'pread', return_value=script, create=True) as inspect,
+              patch.object(locks, 'pinned_launcher', return_value=nullcontext((launcher['path'], 17))),
+              patch.object(composer, 'verified_executable',
+                           return_value=nullcontext((executable, python['sha256']))) as verify,
+              patch.object(locks.boot, 'executable'),
+              patch.object(locks, 'read_output', return_value=b'{}'),
+              patch.object(locks.subprocess, 'Popen', return_value=process) as launch):
+            self.assertEqual(locks.invoke(launcher, 'c' * 64, (7, 8)), {})
+        inspect.assert_called_once_with(17, 4096, 0)
+        verify.assert_called_once_with(python)
+        self.assertEqual(launch.call_args.kwargs['pass_fds'], (7, 8, 17, 18))
+        self.assertEqual(launch.call_args.kwargs['env'][composer.OBSERVER_PYTHON_FD], '18')
+
     def test_explicit_guard_is_required_before_reading_the_selection(self):
         cfg = dict.fromkeys(observer.FIELDS)
         with patch.object(boot, 'sealed_receipt') as selection:
@@ -184,17 +207,42 @@ class NativeLocks(unittest.TestCase):
                 boot.write_once(path, raw)
                 path.chmod(0o755)
             binding = {'path': str(launcher), 'sha256': boot.sha(trusted)}
-            popen = locks.subprocess.Popen
+            popen = composer.subprocess.Popen
 
             def swap_then_exec(*args, **kwargs):
                 os.replace(launcher, root / 'original')
                 os.replace(replacement, launcher)
                 return popen(*args, **kwargs)
 
-            with patch.object(locks.subprocess, 'Popen', side_effect=swap_then_exec):
+            with patch.object(composer.subprocess, 'Popen', side_effect=swap_then_exec):
                 with self.assertRaisesRegex(ValueError, 'EXECUTABLE_HASH_CHANGED'):
                     locks.invoke(binding, 'a' * 64, ())
             self.assertFalse(marker.exists())
+
+    def test_driver_launcher_ignores_python_path_replacement_at_exec(self):
+        with TemporaryDirectory(dir='/run') as temp:
+            root = Path(temp)
+            launcher, python, replacement, result = (root / name for name in ('observer', 'python', 'replacement', 'result'))
+            shutil.copyfile(Path(sys.executable).resolve(), python)
+            python.chmod(0o755)
+            replacement.write_bytes(b'#!/bin/sh\nexit 99\n')
+            replacement.chmod(0o755)
+            python_binding = {'path': str(python), 'sha256': composer.file_hash(python, executable=True)}
+            code = f'import sys; from pathlib import Path; Path({str(result)!r}).write_text(sys.executable); print("{{}}")'
+            raw = composer.observer_script(python_binding, ['-I', '-B', '-c', code])
+            boot.write_once(launcher, raw)
+            launcher.chmod(0o700)
+            binding = {'path': str(launcher), 'sha256': boot.sha(raw)}
+            popen = composer.subprocess.Popen
+
+            def swap_then_exec(*args, **kwargs):
+                os.replace(replacement, python)
+                return popen(*args, **kwargs)
+
+            with patch.object(composer.subprocess, 'Popen', side_effect=swap_then_exec):
+                with self.assertRaisesRegex(ValueError, 'BOUND_FILE_CHANGED'):
+                    locks.invoke(binding, 'a' * 64, ())
+            self.assertEqual(result.read_text(), str(python))
 
     def test_launcher_captures_output_without_a_tempfile_and_rejects_excess(self):
         with TemporaryDirectory(dir='/run') as temp:
