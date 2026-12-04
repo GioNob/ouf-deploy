@@ -760,9 +760,10 @@ class Protocol(unittest.TestCase):
         self.assertEqual(jobs["proof"]["if"], "${{ !cancelled() && needs.sign.result == 'success' && "
                          "inputs.worker_proof && inputs.direction == 'forward' }}")
         self.assertEqual(jobs["migrate"]["needs"], "apply")
-        self.assertEqual(jobs["migrate"]["if"], "inputs.direction != 'compensate' && needs.apply.outputs.migration == 'true'")
+        full_cutover = "(inputs.direction == 'forward' || inputs.direction == 'return')"
+        self.assertEqual(jobs["migrate"]["if"], full_cutover + " && needs.apply.outputs.migration == 'true'")
         self.assertEqual(jobs["sign"]["needs"], ["apply", "migrate"])
-        self.assertIn("inputs.direction != 'compensate'", jobs["sign"]["if"])
+        self.assertIn(full_cutover, jobs["sign"]["if"])
         for phase in mandate.PHASES:
             job = jobs[phase]
             if phase == "plan":
@@ -800,6 +801,15 @@ class Protocol(unittest.TestCase):
             with patch.dict(os.environ, {**comp, "FAILURE_RUN": mandate.STALE_TASK_START_RUN,
                                          "GITHUB_RUN_ID": mandate.STALE_TASK_START_RUN}):
                 with self.assertRaises(SystemExit):
+                    exec(compile(code, "intent", "exec"), {})
+            retry = {**comp, "DIRECTION": mandate.PROBE_RETRY, "FAILURE_RUN": mandate.FAILED_PROBE_RUN}
+            with patch.dict(os.environ, retry):
+                exec(compile(code, "intent", "exec"), {})
+            req.update(direction=mandate.PROBE_RETRY, failureRun=mandate.FAILED_PROBE_RUN)
+            mandate.validate(dict(req, digest=mandate.intent(req)), {"commit": req["commit"]})
+            self.assertIn(mandate.intent(req), Path(d, "summary").read_text())
+            for drift in ({"FAILURE_RUN": mandate.FAILED_START_RUN}, {"GITHUB_RUN_ID": mandate.FAILED_PROBE_RUN}):
+                with patch.dict(os.environ, {**retry, **drift}), self.assertRaises(SystemExit):
                     exec(compile(code, "intent", "exec"), {})
 
 

@@ -13,7 +13,7 @@ QUEUE_FIELDS = ("ref", "state", "recoveryState", "attempts", "claimGeneration", 
 
 def cutover(summary, request, result, next_phase, previous):
     context = {key: result.get(key, previous.get(key)) for key in IMAGE if key in result or key in previous}
-    details = compensation_details(result)
+    details = compensation_details(result) + probe_retry_details(result)
     if result.get("returnAfterIssue") == "available":
         details.append(f"Ritorno al CID predecessore dopo la firma con emissione {result['returnSequence']}")
     details.extend(f"{label}: {result[key]}" for key, label in IMAGE.items() if key in result)
@@ -124,3 +124,21 @@ def compensation_title(scope):
     if "namespaceCleanup" in scope:
         return "Riconciliazione dello start R3 fallito sulla testa 39"
     return "Compensazione dello stop parziale R3 del cutover Semantic T2"
+
+
+def probe_retry_details(result):
+    scope = result.get("probeRetry")
+    if scope is None:
+        return []
+    epochs = scope["epochs"]
+    stop = scope["stopReconciliation"]
+    return [
+        f"Run originale {scope['run']} · SHA-256 di probe.claim {scope['claimSha256']}",
+        f"Testa OPERATE {scope['head']} · epoche southbound {epochs['southbound']} e adapter {epochs['adapter']}",
+        "Semantic #75 nella stessa generazione, readiness UP, supervisore ACTIVE, lease LEASE_READY",
+        f"Solo sonda C v39 con stato nuovo · SHA-256 book {scope['bookSha256']} · piano C {scope['bookPlanSha256']}",
+        f"Stop compensativo non eseguito · zero richieste Docker · SHA-256 failure-stop.claim {stop['claimSha256']}",
+        f"Claim del tentativo {scope['effect']}",
+        ("Return completato · ricevuta " + result["digest"] if result["status"] == "RETURN_COMPLETED"
+         else "P2 502 PROVIDER_UNAVAILABLE lascia il return in HELD e consente un nuovo tentativo approvato."),
+    ]

@@ -13,7 +13,7 @@ on:
         default: false
       direction:
         type: choice
-        options: [forward, return, compensate]
+        options: [forward, return, compensate, retry-probe]
         required: true
       queue:
         description: "Coda da verificare nel plan e autorizzare all'apply"
@@ -21,10 +21,10 @@ on:
         options: [empty, inventory]
         required: true
       failure_run:
-        description: "Run originale per la compensazione R3"
+        description: "Run originale per la compensazione R3 o la ripetizione della sonda C"
         type: string
       failure_claim_sha256:
-        description: "SHA-256 del claim originale R3 (failure-stop.claim o start.claim)"
+        description: "SHA-256 del claim originale R3 (failure-stop.claim, start.claim o probe.claim)"
         type: string
 
 permissions: {}
@@ -65,6 +65,12 @@ jobs:
                       or failure_run not in ("47090705786", "47214670210", "47286404849") or failure_run == scope["run"]
                       or not re.fullmatch("[0-9a-f]{64}", claim_hash)):
                   raise SystemExit("Mandato di compensazione R3 non valido")
+              scope.update(failureRun=failure_run, claimSha256=claim_hash)
+          elif scope["direction"] == "retry-probe":
+              if (scope.get("release") != "next" or scope["queue"] != "empty" or e["WORKER_PROOF"] == "true"
+                      or failure_run != "47343228447" or failure_run == scope["run"]
+                      or not re.fullmatch("[0-9a-f]{64}", claim_hash)):
+                  raise SystemExit("Mandato di ripetizione della sonda C non valido")
               scope.update(failureRun=failure_run, claimSha256=claim_hash)
           elif (scope["direction"] not in ("forward", "return") or scope["queue"] not in ("empty", "inventory")
                 or failure_run or claim_hash):
@@ -107,7 +113,7 @@ jobs:
                      direction=e["DIRECTION"], queue=e["QUEUE"], phase=e["PHASE"], digest=e["DIGEST"])
           if e["RELEASE"] == "next":
               req["release"] = "next"
-          if req["direction"] == "compensate":
+          if req["direction"] in ("compensate", "retry-probe"):
               req.update(failureRun=e["FAILURE_RUN"], claimSha256=e["FAILURE_CLAIM_SHA256"])
           wire = json.dumps({"request": req, "token": e.pop("REVIEW_TOKEN")}).encode()
           out = subprocess.run(["/usr/bin/sudo", "-n", "--", "/usr/local/sbin/ouf-a2"],
@@ -118,7 +124,7 @@ jobs:
               raise SystemExit("Risposta esecutore non valida")
           migration = "migrationCount" in result
           next_phase = {"plan": "apply", "apply": "migrate" if migration else "sign", "migrate": "sign"}.get(req["phase"])
-          if req["direction"] == "compensate" and req["phase"] == "apply":
+          if req["direction"] in ("compensate", "retry-probe") and req["phase"] == "apply":
               next_phase = None
           if req["phase"] == "sign" and req["direction"] == "forward" and e["WORKER_PROOF"] == "true":
               next_phase = "proof"
@@ -154,7 +160,7 @@ jobs:
   migrate:
     name: migrate ${{ needs.apply.outputs.digest }}
     needs: apply
-    if: inputs.direction != 'compensate' && needs.apply.outputs.migration == 'true'
+    if: (inputs.direction == 'forward' || inputs.direction == 'return') && needs.apply.outputs.migration == 'true'
     runs-on: *vps
     environment: ouf-vps-privileged
     permissions: {contents: read, actions: read, deployments: read}
@@ -173,7 +179,7 @@ jobs:
     name: sign ${{ needs.migrate.outputs.digest || needs.apply.outputs.digest }}
     needs: [apply, migrate]
     if: >-
-      ${{ !cancelled() && inputs.direction != 'compensate' && needs.apply.result == 'success' &&
+      ${{ !cancelled() && (inputs.direction == 'forward' || inputs.direction == 'return') && needs.apply.result == 'success' &&
       ((needs.apply.outputs.migration == 'false' && needs.migrate.result == 'skipped') ||
        (needs.apply.outputs.migration == 'true' && needs.migrate.result == 'success')) }}
     runs-on: *vps

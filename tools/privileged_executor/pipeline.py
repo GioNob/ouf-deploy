@@ -8,7 +8,7 @@ import time
 from urllib.parse import quote
 
 from ingress import verified
-from mandate import PARTIAL_STOP_RUN, Held, check_r3_window, digest, hex64, intent, need, r3_window, requires_r3_window
+from mandate import FAILED_PROBE_RUN, PARTIAL_STOP_RUN, PROBE_RETRY, Held, check_r3_window, digest, hex64, intent, need, r3_window, requires_r3_window
 from queue_inventory import Queue, permit, review_rows
 from runbooks import Books, SUCCESS, stop, stop_digest_changed, stop_quiesced
 from semantic import (Engine, allocated_profile, backend_endpoint, check_compatibility, configuration,
@@ -389,7 +389,7 @@ class Cutover:
         # The last pointer retired is the recovery anchor for partial archival.
         if not (self.root / "return-stage").exists():
             return
-        stage = self.root / self.owner("return-stage")
+        stage = return_completion_stage(self)
         if not (stage / "result").exists():
             return
         path = stage / "closed-transaction"
@@ -1287,7 +1287,7 @@ class Cutover:
 
     def interruption_context(self):
         direction = self.req["direction"]
-        runs = {self.path}
+        runs = {self.path, self.root / FAILED_PROBE_RUN} if direction == PROBE_RETRY else {self.path}
         for key in (direction, direction + "-stage", "forward", "forward-stage"):
             path = self.root / key
             if path.is_file():
@@ -1333,8 +1333,8 @@ class Cutover:
         def accept():
             save(self.path / (phase + ".review"), {"request": self.req, "review": review})
         # The interruption journal records execute_phase and accept by qualified name.
-        if self.req["direction"] == "compensate":
-            return compensate(self, review)
+        if self.req["direction"] in ("compensate", PROBE_RETRY):
+            return retry_probe(self, review, accept) if self.req["direction"] == PROBE_RETRY else compensate(self, review)
         elif phase == "plan":
             plan = self.prepare_cutover_plan(accept)
             if "resume" in plan or not self.forward:
@@ -2110,3 +2110,273 @@ def phase_two(invoke, held, cleanup, ctr, cid):
         if "R3_TASK_DELETE_WINDOW_CLOSED" in str(error):
             held("R3_TASK_DELETE_PENDING", cleanup)
         raise
+
+
+PROBE_RETRY_HEAD = 39
+PROBE_RETRY_EPOCHS = {"adapter": 44, "southbound": 42}
+PROBE_RETRY_READY = {"state": "LEASE_READY", "leaseAuthorized": True}
+PROBE_RETRY_CASES = {"P1", "P2", "P3", *(f"N{i}" for i in range(1, 8))}
+PROBE_RETRY_HELD = "C_P2_PROVIDER_UNAVAILABLE"
+PROBE_RETRY_COUNTERS = ("dockerStartRequests", "dockerStopRequests", "dockerUpdateRequests", "dockerRestartRequests")
+
+
+def retry_probe(self, review, accept):
+    origin = self.root / FAILED_PROBE_RUN
+    if self.req["phase"] == "plan":
+        self.window = r3_window()
+        self.check_window()
+        accept()
+        frozen = probe_retry_plan(self, origin)
+        book = self.books.call("probe", PROBE_RETRY_HEAD)
+        plan = probe_retry_check(self, origin, frozen, book)
+        save(self.path / "plan", plan)
+        return probe_retry_response(plan, digest(plan), "PLANNED")
+
+    plan = self.record("plan")
+    need(self.req["phase"] == "apply" and self.req["digest"] == digest(plan)
+         and self.record("plan.review")["request"] == dict(self.req, phase="plan", digest=intent(self.req)),
+         "PROBE_RETRY_APPROVAL_DRIFT")
+    self.window = plan["r3Window"]
+    self.check_window()
+    frozen = probe_retry_plan(self, origin)
+    need(probe_retry_check(self, origin, frozen, plan["book"]) == plan, "PROBE_RETRY_PLAN_DRIFT")
+    accept()
+    reconciliation = origin / "failure-stop.reconciliation"
+    if not reconciliation.exists():
+        save(reconciliation, plan["stopReconciliation"])
+    need(read(reconciliation) == plan["stopReconciliation"], "PROBE_RETRY_STOP_RECONCILIATION_DRIFT")
+
+    claim = {"run": self.req["run"], "planSha256": digest(plan), "review": review}
+    log = Journal(origin, guard=self.window_guard)
+    log.effect(plan["effect"], claim, lambda: probe_retry_apply(self, plan["book"]))
+
+    stage = read(origin / "stage")
+    sup = self.supervisor(PROBE_RETRY_HEAD)
+    self.ready(stage["cid"], stage["profile"], stage["generation"])
+    until(lambda: self.check_verified(sup, stage["profile"], stage["cid"], PROBE_RETRY_HEAD),
+          60, "FINAL_READBACK_HELD", pause=INGRESS_PAUSE)
+    need(self.observe(stage["cid"], stage["profile"], sup) == stage["epoch"]
+         and self.authority() == plan["authority"], "PROBE_RETRY_FINAL_DRIFT")
+    permit(self.queue.snapshot(), "empty", [])
+    self.check_window()
+    receipt = {"run": origin.name, "attemptRun": self.req["run"], "parentStage": frozen["parentStage"],
+               "planSha256": digest(plan), "bookPlanSha256": plan["book"]["planSha256"],
+               "approvalSha256": digest(self.record("apply.review")), "effect": plan["effect"],
+               "claimSha256": digest(claim), "receiptSha256": digest(read(origin / (plan["effect"] + ".receipt"))),
+               "checkpoint": plan["checkpoint"], "stopReconciliationSha256": digest(read(reconciliation))}
+    result = {"ingress": "VERIFIED", "readiness": "UP", "probe": SUCCESS["probe"], "worker": "on",
+              "proofSince": plan["proofSince"], "probeRetry": receipt}
+    # Publish to the original return journal before using the normal closure protocol.
+    save(origin / "result", result)
+    self.close_return()
+    return {**probe_retry_response(plan, digest(result), "RETURN_COMPLETED"),
+            **{k: result[k] for k in ("ingress", "readiness", "worker")}}
+
+
+def probe_retry_plan(self, origin):
+    need(self.req.get("failureRun") == origin.name and self.req["run"] != origin.name
+         and not (origin / "result").exists(), "PROBE_RETRY_ORIGIN_REQUIRED")
+    first, stage, planned, applied, signed = (read(origin / key) for key in
+                                              ("plan", "stage", "plan.review", "apply.review", "sign.review"))
+    request = signed["request"]
+    expected = {"run": origin.name, "direction": "return", "release": "next", "attempt": "1"}
+    need(all(request.get(k) == v for k, v in expected.items()) and request["phase"] == "sign"
+         and request["digest"] == digest(stage) and stage["parent"] == digest(first) and stage["issue"] is None
+         and planned["request"] == dict(request, phase="plan", digest=intent(request))
+         and applied["request"] == dict(request, phase="apply", digest=digest(first))
+         and first["intent"] == intent(request) and first["profileSha256"] in
+             (digest(self.cfg), digest({**self.cfg, "commit": request["commit"]})),
+         "PROBE_RETRY_ORIGIN_DRIFT")
+    parent = first["committedFrom"]
+    starting = self.root / STALE_TASK_START_RUN
+    start_retry = {"run": origin.name, "planSha256": digest(first),
+                   "reconciliation": first["checkpoint"][START_RECONCILIATION]}
+    returned = self.pointer("return")
+    need(self.pointer("return-stage") == {"run": parent} and parent == FAILED_START_RUN
+         and returned["plan"] == digest(read(self.root / returned["run"] / "plan"))
+         and stage["cid"] == first["old"] == self.original()["old"]
+         and read(starting / (START_RETRY_EFFECT + ".claim")) == start_retry
+         and read(starting / (START_RETRY_EFFECT + ".failure")) ==
+             {"planSha256": digest(start_retry), "reason": "STOP_REQUIRES_NEW_REVIEW"}
+         and not (starting / (START_RETRY_EFFECT + ".receipt")).exists(),
+         "PROBE_RETRY_TRANSACTION_DRIFT")
+    authority = self.authority()
+    need(first["sequence"] == self.current_version() == PROBE_RETRY_HEAD and first["authority"] == authority,
+         "PROBE_RETRY_HEAD_DRIFT")
+    names = ("start.claim", "start.receipt", "signal.claim", "signal.receipt", "probe.claim", "probe.failure",
+             "failure-stop.claim", "failure-stop.failure")
+    evidence = {name: read(origin / name) for name in names}
+    start, probe, stop_plan = (evidence[op + ".claim"] for op in ("start", "probe", "failure-stop"))
+    need(start["parent"] == probe["parent"] == digest(stage)
+         and digest(probe) == self.req["claimSha256"]
+         and self.effect_result(origin, "signal", stage["generation"]) == {"sent": 1}
+         and not any((origin / (op + ".receipt")).exists() for op in ("probe", "failure-stop")),
+         "PROBE_RETRY_CLAIM_DRIFT")
+    started = self.effect_result(origin, "start", start)
+    need(started["status"] == SUCCESS["start"] and started["action"] == "start"
+         and started["planSha256"] == start["plan"]["planSha256"] and started["dockerStartRequests"] == 2,
+         "PROBE_RETRY_START_UNPROVEN")
+    failed_probe = probe_apply_record(origin, "probe", probe["plan"])
+    need(evidence["probe.failure"] == {"planSha256": digest(probe), "reason": "RUNBOOK_HELD"}
+         and probe_provider_unavailable(failed_probe, probe["plan"]), "PROBE_RETRY_ORIGINAL_FAILURE_UNPROVEN")
+    stopped = probe_apply_record(origin, "stop", stop_plan)
+    stop_result = stopped["result"]
+    need(evidence["failure-stop.failure"] == {"planSha256": digest(stop_plan), "reason": "STOP_REQUIRES_NEW_REVIEW"}
+         and stop_plan["action"] == stop_result["action"] == "stop" and stop_plan["installRoot"] == self.cfg["installRoot"]
+         and stop_digest_changed(stopped["returncode"], stop_result)
+         and all(type(stop_result.get(k)) is int and stop_result[k] == 0 for k in PROBE_RETRY_COUNTERS),
+         "PROBE_RETRY_STOP_OUTCOME_UNPROVEN")
+    previous = probe["plan"]["observation"]["r3"]
+    probe_retry_r3(previous, started["lastObservation"], self.cfg["roleCids"])
+    probe_retry_r3(stop_result["lastObservation"], previous, self.cfg["roleCids"], require_ready=False)
+    checkpoint = {name: digest(row) for name, row in evidence.items()}
+    checkpoint.update({"start-retry.claim": digest(start_retry), "probeBook": digest(failed_probe),
+                       "stopBook": digest(stopped), "returnStage": digest(stage), "returnPlan": digest(first)})
+    reconciliation = {"status": "STOP_NOT_EXECUTED", "run": origin.name, "dockerRequests": 0,
+                      "claimSha256": checkpoint["failure-stop.claim"], "failureSha256": checkpoint["failure-stop.failure"],
+                      "bookSha256": checkpoint["stopBook"]}
+    if (origin / "failure-stop.reconciliation").exists():
+        need(read(origin / "failure-stop.reconciliation") == reconciliation, "PROBE_RETRY_STOP_RECONCILIATION_DRIFT")
+    self.books.probe_source = self.root / parent
+    binding = self.cfg["runbooks"][f"probe-{PROBE_RETRY_HEAD}"]
+    self.books.binding("probe", PROBE_RETRY_HEAD)
+    return {"intent": intent(self.req), "r3Window": self.window, "profileSha256": digest(self.cfg),
+            "authority": authority, "head": PROBE_RETRY_HEAD, "origin": origin.name, "parentStage": parent,
+            "returnOwner": returned, "checkpoint": checkpoint, "stopReconciliation": reconciliation,
+            "effect": probe_retry_slot(self.root, origin), "proofSince": read(origin / "proof-since"),
+            "bookSha256": binding["sha256"]}
+
+
+def probe_retry_check(self, origin, frozen, book):
+    historical = read(origin / "probe.claim")["plan"]
+    observed, previous = book["observation"], historical["observation"]
+    need(book["status"] == "PLAN_READY" and book["secretsRead"] == 0 and hex64(book["planSha256"])
+         and book["outputDirectory"] != historical["outputDirectory"]
+         and {k: v for k, v in book["bindings"].items() if k != "output_directory"} ==
+             {k: v for k, v in historical["bindings"].items() if k != "output_directory"},
+         "PROBE_RETRY_BOOK_DRIFT")
+    probe_retry_r3(observed["r3"], previous["r3"], self.cfg["roleCids"])
+    stage = read(origin / "stage")
+    cid, profile, generation = (stage[k] for k in ("cid", "profile", "generation"))
+    sup = self.supervisor(PROBE_RETRY_HEAD)
+    supervisor = read(Path(sup["statusPath"]))
+    lease = read(Path(sup["coordinator"]["journalPath"]))
+    need(supervisor["state"] == "ACTIVE" and supervisor["epochs"] == PROBE_RETRY_EPOCHS
+         and supervisor["authorizationSequence"] == PROBE_RETRY_HEAD
+         and all(lease.get(k) == v for k, v in PROBE_RETRY_READY.items()), "PROBE_RETRY_LEASE_DRIFT")
+    for row in observed["r3"]["candidates"].values():
+        live = self.engine.inspect(row["cid"])
+        need(live["Id"] == row["cid"] and all(live["State"][key] == row["docker"][key]
+             for key in ("Status", "Running", "Pid", "StartedAt")), "PROBE_RETRY_EPOCH_DRIFT")
+    need(observed["semantic"] == previous["semantic"] and observed["semantic"]["containerId"] == cid
+         and self.observe(cid, profile, sup) == stage["epoch"], "PROBE_RETRY_SEMANTIC_DRIFT")
+    self.ready(cid, profile, generation)
+    permit(self.queue.snapshot(), "empty", [])
+    need(self.current_version() == PROBE_RETRY_HEAD and self.authority() == frozen["authority"],
+         "PROBE_RETRY_HEAD_DRIFT")
+    self.check_window()
+    return {**frozen, "book": book}
+
+
+def probe_retry_r3(observed, previous, cids, *, require_ready=True):
+    auth, old = observed["authorization"], previous["authorization"]
+    need(auth["sequence"] == old["sequence"] == PROBE_RETRY_HEAD and auth["decision"] == old["decision"] == "OPERATE"
+         and auth["sha256"] == old["sha256"] and observed["configurationSha256"] == previous["configurationSha256"],
+         "PROBE_RETRY_HEAD_DRIFT")
+    rows = observed["candidates"]
+    need(rows.keys() == PROBE_RETRY_EPOCHS.keys() and set(cids) == {row["cid"] for row in rows.values()},
+         "PROBE_RETRY_COHORT_DRIFT")
+    for role, number in PROBE_RETRY_EPOCHS.items():
+        row, prior = rows[role], previous["candidates"][role]
+        epoch, dock = row["epoch"], row["docker"]
+        need(hex64(row["cid"]) and row["cid"] == prior["cid"] and epoch is not None and epoch == prior["epoch"]
+             and epoch["epoch"] == number and epoch["state"] == "STARTED" and epoch["live"] is True
+             and dock["Status"] == "running" and dock["Running"] is True and dock["Pid"] > 1
+             and all(dock[key] == prior["docker"][key] for key in ("Pid", "StartedAt")),
+             "PROBE_RETRY_EPOCH_DRIFT")
+    if require_ready:
+        supervisor = observed["supervisor"]
+        need(supervisor["state"] == "ACTIVE" and supervisor["epochs"] == PROBE_RETRY_EPOCHS
+             and supervisor["authorizationSequence"] == PROBE_RETRY_HEAD
+             and observed["lease"] == PROBE_RETRY_READY, "PROBE_RETRY_LEASE_DRIFT")
+
+
+def probe_apply_record(directory, operation, plan):
+    applies = [row for path in directory.glob("book-*") if (row := read(path))["mode"] == "apply"
+               and row["operation"] == operation]
+    need(len(applies) == 1, "PROBE_RETRY_BOOK_OUTCOME_UNPROVEN")
+    invocation, = applies
+    need(invocation["version"] == PROBE_RETRY_HEAD and invocation["approved"] == plan["planSha256"],
+         "PROBE_RETRY_BOOK_OUTCOME_UNPROVEN")
+    return invocation
+
+
+def probe_provider_unavailable(invocation, plan):
+    result = invocation["result"]
+    cases = result.get("cases", {})
+    p2 = cases.get("P2", {})
+    body = b'{"error":"PROVIDER_UNAVAILABLE"}'
+    return (invocation["returncode"] == 1 and result.get("status") == "C_PROBE_FAILED"
+            and result.get("reason") == "C_P2_FAILED" and result.get("planSha256") == plan["planSha256"]
+            and result.get("before") == plan["observation"] and result.get("outputCreated") is True
+            and result.get("r3Unchanged") is True and result.get("after") == result.get("before")
+            and result.get("diagnosisSaved", True) is True
+            and result.get("containerLifecycleOperations") == result.get("nftWrites") == 0
+            and result.get("tlsPreflight", {}).get("outcome") == "TLS_VERIFIED"
+            and cases.get("P1", {}).get("passed") is True and cases["P1"].get("httpStatus") == 200
+            and p2.get("httpStatus") == 502 and p2.get("outcome") == "HTTP" and p2.get("passed") is False
+            and p2.get("bodyLength") == len(body) and p2.get("bodySha256") == hashlib.sha256(body).hexdigest())
+
+
+def probe_retry_slot(root, origin):
+    name = "probe-retry"
+    while (path := origin / (name + ".claim")).exists():
+        claim = read(path)
+        failure = origin / (name + ".failure")
+        need(failure.is_file() and not (origin / (name + ".receipt")).exists()
+             and read(failure) == {"planSha256": digest(claim), "reason": PROBE_RETRY_HELD},
+             "PROBE_RETRY_OUTCOME_REQUIRES_RECONCILIATION")
+        attempt = root / claim["run"]
+        plan = read(attempt / "plan")
+        need(plan["effect"] == name and plan["origin"] == origin.name and digest(plan) == claim["planSha256"]
+             and probe_provider_unavailable(probe_apply_record(attempt, "probe", plan["book"]), plan["book"]),
+             "PROBE_RETRY_OUTCOME_REQUIRES_RECONCILIATION")
+        name = "probe-retry-" + digest(claim)
+    return name
+
+
+def probe_retry_apply(self, book):
+    try:
+        result = self.books.call("probe", PROBE_RETRY_HEAD, book["planSha256"])
+    except Held as error:
+        if str(error) == "RUNBOOK_HELD" and probe_provider_unavailable(
+                probe_apply_record(self.path, "probe", book), book):
+            held = Held(PROBE_RETRY_HELD)
+            held.public_context = "status=HELD phase=probe operator_action=new_approved_probe_attempt"
+            raise held from None
+        raise
+    need(result["status"] == SUCCESS["probe"] and result["planSha256"] == book["planSha256"]
+         and result["before"] == result["after"] == book["observation"] and result["r3Unchanged"] is True
+         and result["containerLifecycleOperations"] == result["nftWrites"] == 0
+         and not result["failedCases"] and result["cases"].keys() == PROBE_RETRY_CASES
+         and all(case["passed"] is True for case in result["cases"].values()), "PROBE_RETRY_RESULT_DRIFT")
+    return result
+
+
+def probe_retry_response(plan, stamp, status):
+    scope = {"run": plan["origin"], "head": plan["head"], "epochs": PROBE_RETRY_EPOCHS,
+             "claimSha256": plan["checkpoint"]["probe.claim"], "bookSha256": plan["bookSha256"],
+             "bookPlanSha256": plan["book"]["planSha256"], "effect": plan["effect"],
+             "stopReconciliation": plan["stopReconciliation"]}
+    return {"digest": stamp, "status": status, "queueCount": 0, "queueDigest": digest([]), "queue": [],
+            "probeRetry": scope}
+
+
+def return_completion_stage(self):
+    active = self.root / self.owner("return-stage")
+    origin = self.root / FAILED_PROBE_RUN
+    if active.name == FAILED_START_RUN and (origin / "result").is_file():
+        completion = read(origin / "result").get("probeRetry")
+        if completion is not None and completion["parentStage"] == active.name:
+            return origin
+    return active
