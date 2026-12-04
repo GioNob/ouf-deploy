@@ -790,12 +790,17 @@ class Protocol(unittest.TestCase):
             req["release"] = "next"
             self.assertIn(mandate.intent(req), Path(d, "summary").read_text())
             self.assertEqual(jobs["apply"]["needs"], "plan")
-            with patch.dict(os.environ, {**env, "RELEASE": "next", "DIRECTION": "compensate",
-                                         "WORKER_PROOF": "false", "FAILURE_RUN": mandate.PARTIAL_STOP_RUN,
-                                         "FAILURE_CLAIM_SHA256": "a" * 64}):
-                exec(compile(code, "intent", "exec"), {})
-            req.update(direction="compensate", failureRun=mandate.PARTIAL_STOP_RUN, claimSha256="a" * 64)
-            self.assertIn(mandate.intent(req), Path(d, "summary").read_text())
+            comp = {**env, "RELEASE": "next", "DIRECTION": "compensate",
+                    "WORKER_PROOF": "false", "FAILURE_CLAIM_SHA256": "a" * 64}
+            for run in (mandate.PARTIAL_STOP_RUN, mandate.FAILED_START_RUN, mandate.STALE_TASK_START_RUN):
+                with patch.dict(os.environ, {**comp, "FAILURE_RUN": run}):
+                    exec(compile(code, "intent", "exec"), {})
+                req.update(direction="compensate", failureRun=run, claimSha256="a" * 64)
+                self.assertIn(mandate.intent(req), Path(d, "summary").read_text())
+            with patch.dict(os.environ, {**comp, "FAILURE_RUN": mandate.STALE_TASK_START_RUN,
+                                         "GITHUB_RUN_ID": mandate.STALE_TASK_START_RUN}):
+                with self.assertRaises(SystemExit):
+                    exec(compile(code, "intent", "exec"), {})
 
 
 class RoundTrip(unittest.TestCase):

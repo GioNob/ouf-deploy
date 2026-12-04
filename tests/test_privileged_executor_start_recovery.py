@@ -4,6 +4,7 @@ import copy
 import json
 import os
 from pathlib import Path, PurePosixPath
+import re
 import shutil
 import subprocess
 import sys
@@ -12,12 +13,14 @@ import tempfile
 from types import ModuleType, SimpleNamespace
 import unittest
 from unittest.mock import patch
+from uuid import uuid4
 
 from test_privileged_executor import ROOT, mandate, pipeline, store
 import test_runtime_v52_epochs as v52
 
 sys.path.insert(0, str(ROOT))
 from tools.semantic_provider_r3.driver_denial_overlay_v16 import EPOCHS, RUNTIME, sources_v16
+from tools.semantic_provider_r3.runtime_absent_overlay_v19 import sources_v19
 
 netns = pipeline.netns
 BOOT = "6dc087ac-7c29-4abb-a51b-843816291c64"
@@ -29,7 +32,7 @@ class FailedStartRecovery(unittest.TestCase):
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.root, self.install = self.home / "state", self.home / "r3"
         self.root.mkdir()
-        self.cids = {"adapter": "a" * 64, "southbound": "b" * 64}
+        self.cids = {"adapter": "a" * 64, "southbound": netns.STALE_CID}
         self.tables = {role: "ouf_r3_" + role for role in self.cids}
         self.sup = {"statusPath": str(self.home / "status"), "coordinator": {
             "journalPath": str(self.home / "lease"), "commonLockPath": str(self.home / "common-lock"),
@@ -45,6 +48,7 @@ class FailedStartRecovery(unittest.TestCase):
         self.enterContext(patch.object(netns, "trusted", side_effect=lambda path, **_: Path(path)))
         self.enterContext(patch.object(netns, "private_bytes", side_effect=lambda path: Path(path).read_bytes()))
         self.enterContext(patch.object(netns, "locked", side_effect=self.locked))
+        self.probe_runtime = netns.runtime_absent
         self.enterContext(patch.object(netns, "runtime_absent"))
         self.alive = self.enterContext(patch.object(netns, "generation_dead", return_value=True))
         self.enterContext(patch.object(netns, "semantic_executable"))
@@ -137,7 +141,7 @@ class FailedStartRecovery(unittest.TestCase):
         return mandate.digest(row)
 
     @contextmanager
-    def locked(self, *_):
+    def locked(self, *_, **_options):
         self.assertFalse(self.held_locks)
         self.held_locks = True
         try:
@@ -201,6 +205,7 @@ class FailedStartRecovery(unittest.TestCase):
         version = self.install / "versions" / "39"
         sources = sources_v16({path: (v52.ROOT / path).read_bytes() for path in (RUNTIME, EPOCHS)},
                               {path: path for path in (RUNTIME, EPOCHS)})
+        sources = sources_v19(sources, {RUNTIME: RUNTIME})
 
         def source_binding(relative, raw):
             path = version / "source" / relative
@@ -316,7 +321,8 @@ class FailedStartRecovery(unittest.TestCase):
         last = self.observation(39, heads[39], cfg39, netns.EPOCHS)
         self.claim = {"parent": stamp, "plan": {"planSha256": "9" * 64, "action": "start",
                       "observation": initial, "installRoot": str(self.install), "outputDirectory": str(self.out),
-                      "bindings": {"systemctl": "/usr/bin/systemctl", "systemctl_sha256": "d" * 64}}}
+                      "bindings": {"systemctl": "/usr/bin/systemctl", "systemctl_sha256": "d" * 64,
+                                   "wrapper": netns.WRAPPER, "wrapper_sha256": netns.WRAPPER_SHA}}}
         self.stamp = self.put(self.origin / "start.claim", self.claim)
         self.put(self.origin / "start.failure", {"planSha256": self.stamp, "reason": "RUNBOOK_HELD"})
         failed = {"status": "HELD", "action": "start", "planSha256": self.claim["plan"]["planSha256"],
@@ -332,11 +338,11 @@ class FailedStartRecovery(unittest.TestCase):
         stamp = self.put(folder / "adapter.json", row)
         self.put(folder.parent.parent / "current", {"epoch": netns.EPOCHS[role], "journalSha256": stamp})
 
-    def cutover(self, *, phase="plan", stamp=None, direction="compensate"):
-        req = {"run": "123" if direction == "compensate" else "124", "phase": phase, "direction": direction,
+    def cutover(self, *, phase="plan", stamp=None, direction="compensate", run=None):
+        req = {"run": run or ("123" if direction == "compensate" else "124"), "phase": phase, "direction": direction,
                "release": "next", "queue": "empty", "commit": self.cfg["commit"], "attempt": "1"}
         if direction == "compensate":
-            req.update(failureRun=self.origin.name, claimSha256=self.stamp)
+            req.update(failureRun=getattr(self, "failure_origin", self.origin).name, claimSha256=self.stamp)
         req["digest"] = stamp or mandate.intent(req)
         mandate.validate(req, self.cfg)
         cut = pipeline.Cutover(self.cfg, self.root, req)
@@ -577,6 +583,212 @@ class FailedStartRecovery(unittest.TestCase):
         self.assertFalse((self.folder / netns.RECEIPT).exists())
         self.assertEqual(self.unmounts, [str(self.namespace)])
 
+    def prepare_stale_task(self):
+        self.apply(self.plan())
+        self.failure_origin = self.root / mandate.STALE_TASK_START_RUN
+        retry = self.cutover(direction="return", run=self.failure_origin.name)
+        retry.path.mkdir(exist_ok=True)
+        retry.window = {"window": "approved"}
+        first = retry.with_window(retry.committed_plan())
+        first_sha = self.put(retry.path / "plan", first)
+        stage = retry.prepare_stage(first)
+        stage_sha = self.put(retry.path / "stage", stage)
+        for phase, stamp in (("apply", first_sha), ("sign", stage_sha)):
+            self.put(retry.path / (phase + ".review"), {"request": {**retry.req, "phase": phase, "digest": stamp}})
+        retry_proposal = {**self.claim["plan"], "planSha256": "a" * 64,
+                          "observation": store.read(self.out / "result.json")["lastObservation"],
+                          "outputDirectory": str(self.home / "retry-book")}
+        last = copy.deepcopy(retry_proposal["observation"])
+        last["candidates"]["adapter"]["epoch"]["epoch"] = 43
+        failed = {**store.read(self.out / "result.json"), "planSha256": retry_proposal["planSha256"],
+                  "lastObservation": last}
+
+        def start(op, seq, approved=None):
+            self.assertEqual((op, seq), ("start", 39))
+            if approved is None:
+                return retry_proposal
+            adapter = self.folders["adapter"]
+            folder = adapter.with_name("43")
+            row = self.put(folder / "adapter.json", {**self.journals["adapter"], "epoch": 43})
+            self.put(adapter.parent.parent / "current", {"epoch": 43, "journalSha256": row})
+            for name in ("runtime-cleanup.json", "broker-denial-cohort-ready.json"):
+                self.put(folder / name, {**store.read(adapter / name), "epoch": 43})
+            self.put(Path(retry_proposal["outputDirectory"]) / "result.json", failed)
+            self.put(retry.path / "book-start", {"operation": "start", "version": 39, "mode": "apply",
+                     "returncode": 1, "approved": approved, "result": failed})
+            raise mandate.Held("RUNBOOK_HELD")
+
+        with patch.object(retry.books, "call", side_effect=start):
+            with self.assertRaisesRegex(mandate.Held, "RUNBOOK_HELD"):
+                retry.finish(first, stage)
+        self.stamp = netns.hash_bytes((retry.path / "start.claim").read_bytes())
+        self.comp_run = "125"
+        self.task = {"pid": netns.STALE_INIT["pid"], "status": "STOPPED"}
+        self.deletes = []
+        self.exit_code = 0
+        self.shim = self.proc / str(netns.STALE_SHIM["pid"])
+        self.shim.mkdir()
+        self.shim_exe = self.home / "containerd-shim-runc-v2"
+        self.shim_exe.touch()
+        os.link(self.shim_exe, self.shim / "exe")
+        (self.shim / "ns").mkdir()
+        os.link(self.views[-1] / "ns" / "mnt", self.shim / "ns" / "mnt")
+        ctr = self.home / "ctr"
+        ctr.write_bytes(b"fixture ctr")
+        self.enterContext(patch.object(netns, "SHIM", self.shim_exe))
+        self.enterContext(patch.object(netns, "CTR", ctr))
+        address = os.fsencode(netns.CONTAINERD_SOCKET)
+        (self.views[2] / "cmdline").write_bytes(b"dockerd\0-H\0fd://\0--containerd=" + address + b"\0")
+        (self.shim / "cmdline").write_bytes(b"\0".join([os.fsencode(self.shim_exe), b"-namespace", b"moby", b"-id",
+                                                      netns.STALE_CID.encode(), b"-address", address, b""]))
+        self.enterContext(patch.object(netns, "process_ticks", side_effect=lambda pid: {
+            101: 1, 102: 2, netns.STALE_SHIM["pid"]: netns.STALE_SHIM["startTicks"] if self.task else None}[pid]))
+        self.alive.side_effect = lambda generation: self.task is None if generation == netns.STALE_SHIM else True
+        self.enterContext(patch.object(netns, "socket_identity", return_value={"device": 8, "inode": 127}))
+        self.south_locked = False
+
+        @contextmanager
+        def operation_lock(path, *, empty):
+            self.assertTrue(self.held_locks)
+            self.assertEqual(path, self.folder.parent.parent / "operation.lock")
+            self.assertTrue(empty)
+            self.assertFalse(self.south_locked)
+            self.south_locked = True
+            try:
+                yield
+            finally:
+                self.south_locked = False
+
+        self.enterContext(patch.object(netns, "lock", side_effect=operation_lock))
+
+        def ctr_read(binding, args, **kwargs):
+            if binding["path"] != str(ctr):
+                return self.command(binding, args, **kwargs)
+            self.assertTrue(self.south_locked or self.task is None)
+            self.assertEqual(args[:4], netns.ctr_args(netns.CONTAINERD_SOCKET, "moby"))
+            if args[4:] == ["containers", "info", netns.STALE_CID]:
+                return json.dumps({"ID": netns.STALE_CID, "CreatedAt": netns.STALE_CONTAINER_CREATED,
+                                   "UpdatedAt": netns.STALE_CONTAINER_CREATED,
+                                   "Spec": {"linux": {"namespaces": [{"type": "pid"}]}},
+                                   "Runtime": {"Name": "io.containerd.runc.v2", "Options": self.runtime_options}}).encode()
+            self.assertEqual(args[4:], ["tasks", "list"])
+            header = "TASK                                                                PID        STATUS    \n"
+            others = f"{'f' * 64}    1497900    RUNNING\n"
+            target = f"{netns.STALE_CID}    {self.task['pid']}    {self.task['status']}\n" if self.task else ""
+            return (header + others + target).encode()
+
+        self.runtime_options = netns.RUNC_OPTIONS
+        self.enterContext(patch.object(netns, "semantic_command", side_effect=ctr_read))
+
+        def delete(argv, **kwargs):
+            self.assertTrue(self.held_locks)
+            self.assertFalse(self.south_locked)
+            self.assertEqual(argv, [str(ctr), *netns.ctr_args(netns.CONTAINERD_SOCKET, "moby",
+                                                             "tasks", "delete", netns.STALE_CID)])
+            self.deletes.append(argv)
+            self.task = None
+            (self.shim / "cmdline").unlink()
+            if self.exit_code == 0:
+                self.put(self.folder / "runtime-cleanup.json", {
+                    "schema": "ouf.semantic-docker-runtime-cleanup.v1", "epoch": 41,
+                    "operation": "delete", "at": int(time.time()), "runcStatusBefore": "absent"})
+            return subprocess.CompletedProcess(argv, self.exit_code)
+
+        self.enterContext(patch.object(netns.subprocess, "run", side_effect=delete))
+
+    def stale_plan(self):
+        return self.cutover(run=self.comp_run).execute_phase("plan")
+
+    def stale_apply(self, plan):
+        return self.cutover(run=self.comp_run, phase="apply", stamp=plan["digest"]).execute_phase("apply")
+
+    def test_stale_stopped_task_readback_and_next_return(self):
+        self.prepare_stale_task()
+        returning = self.cutover(direction="return")
+        with self.assertRaisesRegex(mandate.Held, "FAILED_START_RECONCILIATION_REQUIRED"):
+            returning.committed_plan()
+        frozen = {path: path.read_bytes() for path in self.folder.iterdir() if path.is_file() and path != self.namespace}
+        plan = self.stale_plan()
+        self.assertEqual(plan["compensation"]["claimSha256"], self.stamp)
+        self.assertEqual(plan["compensation"]["run"], mandate.STALE_TASK_START_RUN)
+        self.assertEqual(self.deletes, [])
+        result = self.stale_apply(plan)
+        self.assertEqual(result["status"], "RECONCILED")
+        self.assertEqual(len(self.deletes), 1)
+        self.assertIsNone(self.task)
+        self.assertEqual({path: path.read_bytes() for path in frozen}, frozen)
+        self.assertEqual(self.unmounts, [str(self.namespace)])
+        self.assertEqual(store.read(self.folder / "runtime-cleanup.json")["runcStatusBefore"], "absent")
+        returning.window = {"window": "approved"}
+        committed = returning.with_window(returning.committed_plan())
+        stage = returning.prepare_stage(committed)
+        self.assertEqual(committed["checkpoint"]["start.reconciliation"], result["digest"])
+        with patch.object(returning, "finish_issued", return_value="SUCCESS") as finish:
+            self.assertEqual(returning.finish(committed, stage), "SUCCESS")
+            self.assertEqual(finish.call_args.args[1], stage)
+        self.assertEqual(returning.books.probe_source, self.origin)
+        self.assertTrue((self.failure_origin / "start-retry.receipt").exists())
+        with self.assertRaisesRegex(mandate.Held, "FAILED_START_RECONCILIATION_REQUIRED"):
+            returning.committed_plan()
+
+    def test_stale_task_revalidates_plan_before_delete(self):
+        self.prepare_stale_task()
+        plan = self.stale_plan()
+        for key, value in (("status", "RUNNING"), ("pid", netns.STALE_INIT["pid"] + 1)):
+            with self.subTest(key=key):
+                original = self.task[key]
+                self.task[key] = value
+                with self.assertRaisesRegex(mandate.Held, "R3_TASK_NOT_EXPECTED_STOPPED"):
+                    self.stale_apply(plan)
+                self.task[key] = original
+        for path, match in ((self.folder / netns.RECEIPT, "R3_NETNS"),
+                            (self.folder / "runtime-cleanup.json", "R3_TASK_RUNTIME_CLEANUP_EXISTS"),
+                            (self.boot, "R3_NETNS_CID_BOOT_EPOCH_DRIFT")):
+            with self.subTest(path=path):
+                original = path.read_bytes() if path.exists() else None
+                if path.name == netns.RECEIPT:
+                    path.unlink()
+                else:
+                    path.write_bytes(b"00000000-0000-0000-0000-000000000001")
+                with self.assertRaisesRegex(mandate.Held, match):
+                    self.stale_apply(plan)
+                if original is None:
+                    path.unlink()
+                else:
+                    path.write_bytes(original)
+        live_shim = self.alive.side_effect
+        self.alive.side_effect = lambda generation: live_shim(generation) if generation == netns.STALE_SHIM else False
+        with self.assertRaisesRegex(mandate.Held, "R3_NETNS_GENERATION_LIVE"):
+            self.stale_apply(plan)
+        self.alive.side_effect = live_shim
+        with patch.object(netns, "runtime_absent", wraps=self.probe_runtime), \
+                patch.object(netns.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)):
+            with self.assertRaisesRegex(mandate.Held, "R3_NETNS_RUNTIME_ABSENCE_UNPROVEN"):
+                self.stale_apply(plan)
+        duplicate = self.proc / "10000" / "cmdline"
+        duplicate.parent.mkdir()
+        duplicate.write_bytes((self.shim / "cmdline").read_bytes())
+        with self.assertRaisesRegex(mandate.Held, "R3_TASK_SHIM_DRIFT"):
+            self.stale_apply(plan)
+        duplicate.unlink()
+        self.runtime_options = {**self.runtime_options, "value": "changed"}
+        with self.assertRaisesRegex(mandate.Held, "R3_TASK_RUNTIME_BINDING_DRIFT"):
+            self.stale_apply(plan)
+        self.assertEqual(self.deletes, [])
+
+    def test_uncertain_stale_task_delete_keeps_the_claim_and_blocks_return(self):
+        self.prepare_stale_task()
+        self.exit_code = 1
+        plan = self.stale_plan()
+        with self.assertRaisesRegex(mandate.Held, "R3_TASK_DELETE_OUTCOME_UNPROVEN"):
+            self.stale_apply(plan)
+        with self.assertRaisesRegex(mandate.Held, "FAILED_START_RECOVERY_ALREADY_CLAIMED"):
+            self.stale_apply(plan)
+        with self.assertRaisesRegex(mandate.Held, "FAILED_START_RECONCILIATION_REQUIRED"):
+            self.cutover(direction="return").committed_plan()
+        self.assertFalse((self.failure_origin / "start.reconciliation").exists())
+        self.assertEqual(len(self.deletes), 1)
+
 
 
 class NativeNamespaceRecovery(unittest.TestCase):
@@ -593,6 +805,90 @@ class NativeNamespaceRecovery(unittest.TestCase):
                         sys.executable, "-B", "-c",
                         "from test_privileged_executor_start_recovery import native_namespace; native_namespace()"],
                        env={**os.environ, "PYTHONPATH": str(Path(__file__).parent)}, check=True, timeout=30)
+
+    @unittest.skipUnless(os.getenv("OUF_R3_NETNS_NATIVE") == "1", "Linux containerd opt-in")
+    def test_native_stale_task_delete_calls_wrapper_and_allows_create(self):
+        self.assertEqual(sys.platform, "linux")
+        self.assertEqual(os.geteuid(), 0)
+        ctr, runc = (Path(shutil.which(name)).resolve(strict=True) for name in ("ctr", "runc"))
+        ctr_binding = {"path": str(ctr), "sha256": netns.hash_bytes(ctr.read_bytes())}
+        socket = netns.CONTAINERD_SOCKET
+        namespace, cid = "ouf-r3-test-" + uuid4().hex, "fixture"
+
+        def cli(*args, check=True):
+            return subprocess.run([str(ctr), *netns.ctr_args(socket, namespace, *args)],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=check, timeout=15)
+
+        def stopped():
+            end = time.monotonic() + 10
+            while time.monotonic() < end:
+                task = netns.listed_task(cli("tasks", "list").stdout, cid)
+                if task and task["status"] == "STOPPED":
+                    return task
+                time.sleep(0.1)
+            self.fail("native task did not reach STOPPED")
+
+        with tempfile.TemporaryDirectory(dir="/root") as tmp:
+            home = Path(tmp)
+            rootfs = home / "rootfs"
+            program = Path("/usr/bin/true")
+            ldd = subprocess.check_output(["/usr/bin/ldd", str(program)], timeout=5)
+            for path in [program, *(Path(os.fsdecode(value)) for value in re.findall(rb"(/[^\s]+) \(", ldd))]:
+                target = rootfs / path.relative_to("/")
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(path, target)
+                target.chmod(0o755)
+            wrapper, calls, receipt, stale = (home / name for name in ("wrapper", "calls", "receipt", "stale"))
+            # Delegate all OCI operations to real runc. In the simulated stale
+            # epoch, accept only Delete and record successful wrapper cleanup.
+            wrapper.write_text(f"""#!{sys.executable}
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+args = sys.argv[1:]
+with Path({str(calls)!r}).open('a') as log:
+    log.write(json.dumps(args) + '\\n')
+if Path({str(stale)!r}).exists():
+    if 'kill' in args:
+        sys.exit(1)
+    if 'delete' in args:
+        result = subprocess.run([{str(runc)!r}, *args])
+        if result.returncode == 0:
+            Path({str(receipt)!r}).touch()
+        sys.exit(result.returncode)
+os.execv({str(runc)!r}, [{str(runc)!r}, *args])
+""", encoding="ascii")
+            wrapper.chmod(0o755)
+            cli("namespaces", "create", namespace)
+            try:
+                cli("run", "--detach", "--rootfs", "--runtime", "io.containerd.runc.v2",
+                    "--runc-binary", str(wrapper), str(rootfs), cid, str(program))
+                task = stopped()
+                self.assertGreater(task["pid"], 1)
+                create, = [args for line in calls.read_text().splitlines() if "create" in (args := json.loads(line))]
+                runtime_root = create[create.index("--root") + 1]
+                subprocess.run([str(runc), "--root", runtime_root, "delete", "--force", cid], check=True, timeout=10)
+                stale.touch()
+                self.assertEqual(stopped(), task)
+                absent = subprocess.run([str(runc), "--root", runtime_root, "state", cid],
+                                        capture_output=True, timeout=10)
+                self.assertEqual(absent.returncode, 1)
+                self.assertIn(b"container does not exist", absent.stderr)
+                netns.delete_task(ctr_binding, socket, namespace, cid, time.monotonic() + 20)
+                self.assertTrue(receipt.is_file())
+                self.assertIsNone(netns.listed_task(cli("tasks", "list").stdout, cid))
+                stale.unlink()
+                cli("tasks", "start", "--detach", cid)
+                self.assertGreater(stopped()["pid"], 1)
+                self.assertEqual(sum("create" in json.loads(line) for line in calls.read_text().splitlines()), 2)
+            finally:
+                stale.unlink(missing_ok=True)
+                cli("tasks", "delete", "--force", cid, check=False)
+                cli("containers", "delete", cid, check=False)
+                cli("namespaces", "remove", namespace, check=False)
 
 
 def native_namespace():

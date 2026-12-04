@@ -1,5 +1,5 @@
 """Three protected calls. Root records the expected next digest before returning it to Actions."""
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import http.client
 import hashlib
 import json
@@ -1688,16 +1688,18 @@ PARTIAL_STOP_CLOSED = {"state": "QUIESCED", "leaseAuthorized": False}
 PARTIAL_STOP_EFFECT = "failure-stop-compensation"
 
 
-from mandate import FAILED_START_RUN
+from mandate import FAILED_START_RUN, STALE_TASK_START_RUN
+from subprocess import TimeoutExpired
 import r3_namespace_recovery as netns
 
 START_RECOVERY_EFFECT = "start-namespace-recovery"
+STALE_TASK_RECOVERY_EFFECT = "start-stale-task-recovery"
 START_RECONCILIATION = "start.reconciliation"
 START_RETRY_EFFECT = "start-retry"
 
 
 def compensate(self, review):
-    if self.req["failureRun"] == FAILED_START_RUN:
+    if self.req["failureRun"] in (FAILED_START_RUN, STALE_TASK_START_RUN):
         return compensate_failed_start(self, review)
     return self.compensate_partial_stop(review)
 
@@ -1731,30 +1733,12 @@ def failed_start_evidence(self, origin):
     issue = self.approved_issue(origin, stage, netns.HEAD)
     upgrade = read(origin / "upgrade.claim")
     installed = self.book_result(origin, "upgrade", upgrade)
-    raw = trusted(origin / "start.claim", private=True).read_bytes()
-    stamp = hashlib.sha256(raw).hexdigest()
-    claim = json.loads(raw)
-    proposal = claim["plan"]
-    need(claim["parent"] == upgrade["parent"] == digest(stage)
+    stamp, claim, failed = failed_start_attempt(self, origin, stage)
+    need(claim["parent"] == upgrade["parent"]
          and installed["authorization"]["sha256"] == issue["payloadSha256"]
          and installed["versionBefore"] == PARTIAL_STOP_HEAD and installed["versionAfter"] == netns.HEAD
-         and proposal["action"] == "start" and proposal["installRoot"] == self.cfg["installRoot"]
-         and proposal["observation"]["authorization"]["sha256"] == issue["payloadSha256"]
-         and read(origin / "start.failure") == {"planSha256": digest(claim), "reason": "RUNBOOK_HELD"}
-         and hex64(proposal["planSha256"]), "FAILED_START_CLAIM_DRIFT")
-    applies = [row for path in sorted(origin.glob("book-*")) if (row := read(path))["operation"] == "start"
-               and row["mode"] == "apply"]
-    need(len(applies) == 1, "FAILED_START_OUTCOME_UNPROVEN")
-    book, = applies
-    failed = book["result"]
-    need(book["version"] == netns.HEAD and book["returncode"] == 1
-         and book["approved"] == proposal["planSha256"] == failed["planSha256"]
-         and failed["status"] == "HELD" and failed["reason"] == "R3_READBACK_TIMEOUT"
-         and failed["action"] == "start" and failed["doNotRerunApply"] is True
-         and failed["dockerStartRequests"] == 2 and "deniedRequest" not in failed
-         and failed["requestErrors"] == [{"role": role, "reason": "R3_COMMAND_FAILED"} for role in netns.EPOCHS]
-         and failed == read(Path(proposal["outputDirectory"]) / "result.json"),
-         "FAILED_START_OUTCOME_UNPROVEN")
+         and claim["plan"]["observation"]["authorization"]["sha256"] == issue["payloadSha256"],
+         "FAILED_START_CLAIM_DRIFT")
 
     previous = self.partial_stop_origin()
     need(previous is not None, "FAILED_START_ROLLBACK_REQUIRED")
@@ -1792,7 +1776,9 @@ def recovery_scope(self, origin, root, sup, *, cleaned=None):
 
 def compensate_failed_start(self, review):
     req = self.req
-    origin = self.root / FAILED_START_RUN
+    origin = self.root / req["failureRun"]
+    stale_task = origin.name == STALE_TASK_START_RUN
+    effect = STALE_TASK_RECOVERY_EFFECT if stale_task else START_RECOVERY_EFFECT
     need(req["phase"] in ("plan", "apply") and req["release"] == "next" and req["queue"] == "empty",
          "FAILED_START_REQUEST_SCOPE")
     record = {"request": req, "review": review}
@@ -1808,10 +1794,11 @@ def compensate_failed_start(self, review):
         self.window = plan["r3Window"]
     self.check_window()
     sup = self.supervisor(netns.HEAD)
-    with netns.locked(self, sup) as root:
+    with recovery_locks(self, sup, stale_task) as (root, southbound):
         need(self.supervisor(netns.HEAD) == sup and not (origin / START_RECONCILIATION).exists()
-             and not (origin / (START_RECOVERY_EFFECT + ".claim")).exists(), "FAILED_START_RECOVERY_ALREADY_CLAIMED")
-        scope, namespace = recovery_scope(self, origin, root, sup)
+             and not (origin / (effect + ".claim")).exists(), "FAILED_START_RECOVERY_ALREADY_CLAIMED")
+        scope, namespace = (stale_task_scope(self, origin, root, sup) if stale_task
+                            else recovery_scope(self, origin, root, sup))
         need(scope["claimSha256"] == req["claimSha256"], "FAILED_START_CLAIM_DRIFT")
         authority = self.authority()
         current = self.with_window({"intent": intent(req), "profileSha256": digest(self.cfg),
@@ -1827,11 +1814,29 @@ def compensate_failed_start(self, review):
 
         def cleanup():
             remaining = self.check_window()
-            return netns.unmount(namespace, scope["namespaceCleanup"], time.monotonic() + remaining)
+            deadline = time.monotonic() + remaining
+            if stale_task:
+                # The wrapper takes its own nonblocking operation.lock. Keep
+                # the peer, authorization and coordinator locks across Delete.
+                try:
+                    southbound.close()
+                    try:
+                        netns.delete_task(scope["taskCleanup"]["ctr"], netns.CONTAINERD_SOCKET, "moby",
+                                          scope["namespaceCleanup"]["cid"], deadline)
+                    finally:
+                        southbound.enter_context(netns.lock(southbound_lock(root), empty=True))
+                    netns.wait_shim_exit(deadline)
+                    observed, receipt = stale_task_scope(self, origin, root, sup, deleted=True)
+                except (OSError, RuntimeError, ValueError, LookupError, TypeError, TimeoutExpired):
+                    raise Held("R3_TASK_DELETE_OUTCOME_UNPROVEN") from None
+                need(observed == scope and self.authority() == authority, "FAILED_START_RECOVERY_READBACK_DRIFT")
+                return receipt
+            return netns.unmount(namespace, scope["namespaceCleanup"], deadline)
 
-        receipt = Journal(origin, guard=self.window_guard).effect(START_RECOVERY_EFFECT, claim, cleanup)
-        observed, _ = recovery_scope(self, origin, root, sup, cleaned=receipt)
-        need(observed == scope and self.authority() == authority, "FAILED_START_RECOVERY_READBACK_DRIFT")
+        receipt = Journal(origin, guard=self.window_guard).effect(effect, claim, cleanup)
+        if not stale_task:
+            observed, _ = recovery_scope(self, origin, root, sup, cleaned=receipt)
+            need(observed == scope and self.authority() == authority, "FAILED_START_RECOVERY_READBACK_DRIFT")
         reconciled = {"status": "RECONCILED", **claim, "authority": authority, "cleanup": receipt, "review": review}
         save(origin / START_RECONCILIATION, reconciled)
         return {"digest": digest(reconciled), "compensation": scope, "status": reconciled["status"]}
@@ -1841,22 +1846,20 @@ def committed_book_result(self, directory, op, claim, checkpoint):
     if (op != "start" or self.forward or directory.name != FAILED_START_RUN
             or (directory / "start.receipt").exists()):
         return self.book_result(directory, op, claim)
-    path = directory / START_RECONCILIATION
-    need(path.is_file() and not (directory / (START_RETRY_EFFECT + ".claim")).exists(),
-         "FAILED_START_RECONCILIATION_REQUIRED")
-    receipt = read(path)
-    approved = self.root / receipt["run"]
-    plan = read(approved / "plan")
-    effect = {"run": receipt["run"], "planSha256": receipt["planSha256"], "scope": receipt["scope"]}
-    review = read(approved / "apply.review")
-    need(receipt["status"] == "RECONCILED" and receipt["planSha256"] == digest(plan) == review["request"]["digest"]
-         and review["request"]["failureRun"] == directory.name and receipt["review"] == review["review"]
-         and receipt["scope"] == plan["scope"] and receipt["authority"] == plan["authority"]
-         and self.effect_result(directory, START_RECOVERY_EFFECT, effect) == receipt["cleanup"],
-         "FAILED_START_RECONCILIATION_DRIFT")
+    retry = directory / (START_RETRY_EFFECT + ".claim")
+    stale_task = retry.is_file() and read(retry)["run"] == STALE_TASK_START_RUN
+    need(stale_task or not retry.exists(), "FAILED_START_RECONCILIATION_REQUIRED")
+    if stale_task:
+        directory = self.root / STALE_TASK_START_RUN
+    need(not (directory / (START_RETRY_EFFECT + ".claim")).exists(), "FAILED_START_RECONCILIATION_REQUIRED")
+    receipt = start_reconciliation(self, directory, STALE_TASK_RECOVERY_EFFECT if stale_task else START_RECOVERY_EFFECT)
     sup = self.supervisor(netns.HEAD)
     with netns.locked(self, sup) as root:
-        current, _ = recovery_scope(self, directory, root, sup, cleaned=receipt["cleanup"])
+        if stale_task:
+            current, cleanup = stale_task_scope(self, directory, root, sup, deleted=True)
+            need(cleanup == receipt["cleanup"], "FAILED_START_RECONCILIATION_DRIFT")
+        else:
+            current, _ = recovery_scope(self, directory, root, sup, cleaned=receipt["cleanup"])
         need(current == receipt["scope"] and self.authority() == receipt["authority"],
              "FAILED_START_RECONCILIATION_DRIFT")
     checkpoint[START_RECONCILIATION] = digest(receipt)
@@ -1866,6 +1869,10 @@ def finish_committed(self, plan, stage, frozen, original, journal):
     if START_RECONCILIATION not in plan["checkpoint"]:
         return self.finish_issued(plan, frozen, journal, Books(self.cfg, original, guard=self.window_guard), recovering=True)
     self.books.probe_source = original
+    if (original / (START_RETRY_EFFECT + ".claim")).exists():
+        need(read(original / (START_RETRY_EFFECT + ".claim"))["run"] == STALE_TASK_START_RUN,
+             "FAILED_START_RECONCILIATION_REQUIRED")
+        journal = Journal(self.root / STALE_TASK_START_RUN, guard=self.window_guard)
     return journal.effect(START_RETRY_EFFECT, {"run": self.req["run"], "planSha256": digest(plan),
                                                "reconciliation": plan["checkpoint"][START_RECONCILIATION]},
                           lambda: self.finish_issued(plan, stage, self.log, self.books))
@@ -1877,3 +1884,107 @@ def committed_r3_states(checkpoint):
 
 def needs_source_probe(plan, stage):
     return stage["issue"] is None and START_RECONCILIATION not in plan.get("checkpoint", {})
+
+
+def failed_start_attempt(self, origin, stage):
+    raw = trusted(origin / "start.claim", private=True).read_bytes()
+    claim = json.loads(raw)
+    proposal = claim["plan"]
+    need(claim["parent"] == digest(stage)
+         and proposal["action"] == "start" and proposal["installRoot"] == self.cfg["installRoot"]
+         and read(origin / "start.failure") == {"planSha256": digest(claim), "reason": "RUNBOOK_HELD"}
+         and hex64(proposal["planSha256"]), "FAILED_START_CLAIM_DRIFT")
+    applies = [row for path in sorted(origin.glob("book-*")) if (row := read(path))["operation"] == "start"
+               and row["mode"] == "apply"]
+    need(len(applies) == 1, "FAILED_START_OUTCOME_UNPROVEN")
+    book, = applies
+    failed = book["result"]
+    need(book["version"] == netns.HEAD and book["returncode"] == 1
+         and book["approved"] == proposal["planSha256"] == failed["planSha256"]
+         and failed["status"] == "HELD" and failed["reason"] == "R3_READBACK_TIMEOUT"
+         and failed["action"] == "start" and failed["doNotRerunApply"] is True
+         and failed["dockerStartRequests"] == 2 and "deniedRequest" not in failed
+         and failed["requestErrors"] == [{"role": role, "reason": "R3_COMMAND_FAILED"} for role in netns.EPOCHS]
+         and failed == read(Path(proposal["outputDirectory"]) / "result.json"),
+         "FAILED_START_OUTCOME_UNPROVEN")
+    return hashlib.sha256(raw).hexdigest(), claim, failed
+
+
+def start_reconciliation(self, directory, effect_name):
+    path = directory / START_RECONCILIATION
+    need(path.is_file(), "FAILED_START_RECONCILIATION_REQUIRED")
+    receipt = read(path)
+    approved = self.root / receipt["run"]
+    plan = read(approved / "plan")
+    effect = {"run": receipt["run"], "planSha256": receipt["planSha256"], "scope": receipt["scope"]}
+    review = read(approved / "apply.review")
+    need(receipt["status"] == "RECONCILED" and receipt["planSha256"] == digest(plan) == review["request"]["digest"]
+         and review["request"]["run"] == approved.name and review["request"]["phase"] == "apply"
+         and review["request"]["claimSha256"] == receipt["scope"]["claimSha256"]
+         and review["request"]["failureRun"] == directory.name and receipt["review"] == review["review"]
+         and receipt["scope"] == plan["scope"] and receipt["authority"] == plan["authority"]
+         and self.effect_result(directory, effect_name, effect) == receipt["cleanup"],
+         "FAILED_START_RECONCILIATION_DRIFT")
+    return receipt
+
+
+def stale_task_scope(self, origin, root, sup, *, deleted=False):
+    previous = self.root / FAILED_START_RUN
+    old_stamp, old_claim, old_failed, rollback = failed_start_evidence(self, previous)
+    ns = start_reconciliation(self, previous, START_RECOVERY_EFFECT)
+    first, stage, applied, signed = (read(origin / key) for key in ("plan", "stage", "apply.review", "sign.review"))
+    stamp, claim, failed = failed_start_attempt(self, origin, stage)
+    retry = {"run": origin.name, "planSha256": digest(first), "reconciliation": digest(ns)}
+    original_stage = read(previous / "stage")
+    frozen_scope = ns["scope"]
+    need(self.supervisor(netns.HEAD) == sup and origin.name == STALE_TASK_START_RUN
+         and frozen_scope["run"] == previous.name and frozen_scope["claimSha256"] == old_stamp
+         and frozen_scope["rollbackSha256"] == digest(rollback) and ns["authority"] == self.authority()
+         and read(previous / (START_RETRY_EFFECT + ".claim")) == retry
+         and read(previous / (START_RETRY_EFFECT + ".failure")) == {"planSha256": digest(retry), "reason": "RUNBOOK_HELD"}
+         and not (previous / (START_RETRY_EFFECT + ".receipt")).exists()
+         and first["committedFrom"] == previous.name and first["head"] == PARTIAL_STOP_HEAD
+         and first["sequence"] == netns.HEAD and first["r3State"] == "WAITING" and first["authority"] == ns["authority"]
+         and first["checkpoint"]["start.claim"] == digest(old_claim)
+         and first["checkpoint"][START_RECONCILIATION] == digest(ns)
+         and first["profileSha256"] == digest({**self.cfg, "commit": signed["request"]["commit"]})
+         and stage == {**original_stage, "parent": digest(first), "issue": None}
+         and all(request["run"] == origin.name and request["direction"] == "return" and request["release"] == "next"
+                 and request["phase"] == phase and request["digest"] == approved
+                 for request, phase, approved in ((applied["request"], "apply", digest(first)),
+                                                  (signed["request"], "sign", digest(stage))))
+         and not any((origin / key).exists() for key in ("start.receipt", "signal.claim", "probe.claim",
+                                                         "failure-stop.claim", "result")),
+         "FAILED_START_RETRY_DRIFT")
+    proposal = claim["plan"]
+    need(proposal["bindings"] == old_claim["plan"]["bindings"], "FAILED_START_RETRY_BINDINGS_DRIFT")
+    proof, namespace = netns.inspect(self, root, sup, old_claim, old_failed, rollback["observation"],
+                                    rollback["scope"]["failedRoleTables"], cleaned=ns["cleanup"],
+                                    retry=(proposal["observation"], failed["lastObservation"]))
+    prior = frozen_scope["namespaceCleanup"]
+    need(all(prior[k] == proof[k] for k in prior if not k.startswith("adapter")), "FAILED_START_NAMESPACE_DRIFT")
+    transport = netns.inspect_stale_task(proof, proposal["bindings"], namespace.parent, present=not deleted)
+    scope = {"run": origin.name, "claimSha256": stamp, "head": netns.HEAD,
+             "namespaceReconciliationSha256": digest(ns), "namespaceCleanup": proof,
+             "taskCleanup": {**transport, "pid": netns.STALE_INIT["pid"], "shim": netns.STALE_SHIM}}
+    if not deleted:
+        return scope, namespace
+    folder = namespace.parent
+    row, _ = netns.document(folder / "adapter.json", proof["southboundEpochSha256"])
+    return scope, netns.runtime_cleanup(root / "versions" / str(netns.HEAD), folder, row)
+
+
+def southbound_lock(root):
+    return root / "registry" / netns.STALE_CID / "operation.lock"
+
+
+@contextmanager
+def recovery_locks(self, sup, stale_task):
+    if not stale_task:
+        with netns.locked(self, sup) as root:
+            yield root, None
+        return
+    path = southbound_lock(Path(self.cfg["installRoot"]))
+    with netns.locked(self, sup, delegated_lock=path) as root, ExitStack() as southbound:
+        southbound.enter_context(netns.lock(path, empty=True))
+        yield root, southbound
