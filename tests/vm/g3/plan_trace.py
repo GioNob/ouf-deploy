@@ -24,6 +24,7 @@ DESCRIPTOR_EXEC = re.compile(r'/proc/(self|[1-9][0-9]*)/fd/([0-9]+)')
 FD_ARGUMENT = r'(\d+)(?:<.*>(?:\(deleted\))?)?'
 FD_RESULT = re.compile(r'\) = (\d+)(?:<(?:[^<>]|<[^<>]*>)*>(?:\(deleted\))?)?$')
 FD_DUP = re.compile(FD_ARGUMENT + r', F_DUPFD(?:_CLOEXEC)?,')
+FD_FLAGS = re.compile(FD_ARGUMENT + r', F_SETFD, (0|FD_CLOEXEC)\) = 0')
 PID_COMM = r'(?:<([^<>]*)>)?'
 CHILD_PID = re.compile(r' = ([1-9][0-9]*)' + PID_COMM + '$')
 EXEC_AT = re.compile(FD_ARGUMENT + r', "", .*\bAT_EMPTY_PATH\) = 0$')
@@ -33,10 +34,13 @@ FD_STAT = {
     'newfstatat': re.compile(FD_ARGUMENT + r', "", ' + STAT_STRUCT + r', AT_EMPTY_PATH\) = 0'),
 }
 FD_RANGE = re.compile(r'^(\d+), (\d+|~0U), ([A-Z0-9_|]+)\) = 0$')
+OBSERVER_SNAPSHOT = '/memfd:ouf-g3-observer'
 ANONYMOUS_EXECUTABLES = {'ouf-g3-observer', 'ouf-g3-executable'}
 UNIX_FD = re.compile(r'^\d+<UNIX-STREAM:\[(\d+)')
 UNIX_PATH = re.compile(r'\bsun_path="([^"\\]+)"')
 MODE = re.compile(r'\bO_(?:WRONLY|RDWR|CREAT|TRUNC|TMPFILE)\b')
+TTY_PROBE = re.compile(r'AT_FDCWD, "/dev/tty", O_RDWR(?:\|O_(?:NOCTTY|NONBLOCK|CLOEXEC))*'
+                       r'\) = -1 ENXIO(?: \([^)]*\))?')
 TEMP_DIR = r'/tmp/ouf-mandate-verification-[a-z0-9_]{8}'
 MANDATE_FILE = re.compile(TEMP_DIR + r'/(public\.der|signature\.bin|frame\.bin)')
 TEMP_PROBE = re.compile(r'/tmp/[a-z0-9_]{8}')
@@ -71,9 +75,9 @@ def calls(lines):
         name, sep, args = call.partition('(')
         if sep:
             event = pid, comm, name, args
-            if start is not None and 'CLONE_FILES' in args and CHILD_PID.search(args):
-                # The child can use the shared table while the clone is still
-                # unfinished in strace. Replay the link before either task's changes.
+            if start is not None and CHILD_PID.search(args):
+                # The child can use inherited descriptors before clone returns.
+                # A vfork child can even finish exec before the resume line.
                 ordered[start] = event
             else:
                 ordered.append(event)
@@ -83,7 +87,7 @@ def calls(lines):
 
 
 def fd_path(text):
-    match = re.match(r'\d+<(/[^<>]+)>', text)
+    match = re.match(r'\d+<(/[^<>]+)(?:<char \d+:\d+>)?>', text)
     return match[1].removesuffix(' (deleted)') if match else None
 
 
@@ -104,10 +108,14 @@ def public_path(path):
 
 
 def file_effect(origin, path, destination=None):
-    pid, comm, name, identity = origin
+    pid, comm, name, (identity, snapshot) = origin
+    # A shebang exec identifies the script passed to exec, while its interpreter
+    # runs under the same PID and may retain the fd number as its comm.
     effect = {'syscall': name, 'path': public_path(path), 'pid': int(pid),
               'comm': comm if comm is None or PUBLIC_COMM.fullmatch(comm) else '<redacted>',
               'executableIdentity': {'device': identity[0], 'inode': identity[1]} if identity else None}
+    if snapshot:
+        effect['execTarget'] = snapshot
     if destination is not None:
         effect['destination'] = public_path(destination)
     return effect
@@ -137,34 +145,50 @@ def pinned_reader_identities(paths):
         yield identities
 
 
-def executable_identity(pid, name, args, tables):
+def executable_origin(pid, name, args, tables):
     if name == 'execveat':
         match = EXEC_AT.match(args)
-        return tables.identity(pid, int(match[1])) if match else None
-    path = QUOTED.match(args)
-    if path and (match := DESCRIPTOR_EXEC.fullmatch(path[1])):
-        owner, fd = match.groups()
-        return tables.identity(pid if owner == 'self' else owner, int(fd))
+        if match:
+            return tables.origin(pid, int(match[1]))
+    else:
+        path = QUOTED.match(args)
+        if path and (match := DESCRIPTOR_EXEC.fullmatch(path[1])):
+            owner, fd = match.groups()
+            return tables.origin(pid if owner == 'self' else owner, int(fd))
     # A successful pathname exec in strace carries no device or inode.
-    return None
+    return None, None
 
 
 class Descriptors:
     def __init__(self):
         self.identities = {}
         self.snapshots = {}
+        self.inheritable = set()
 
     def copy(self):
         result = Descriptors()
         result.identities = self.identities.copy()
         result.snapshots = self.snapshots.copy()
+        result.inheritable = self.inheritable.copy()
+        return result
+
+    def after_exec(self):
+        # Only descriptors explicitly made inheritable in the trace survive
+        # for attribution. Snapshot writes still require a pre-exec creation.
+        result = Descriptors()
+        result.identities = {fd: identity for fd, identity in self.identities.items() if fd in self.inheritable}
+        result.inheritable = self.inheritable.copy()
         return result
 
     def discard(self, first, last):
+        self.mark_cloexec(first, last)
         for records in (self.identities, self.snapshots):
             for fd in list(records):
                 if first <= fd <= last:
                     del records[fd]
+
+    def mark_cloexec(self, first, last):
+        self.inheritable.difference_update(fd for fd in tuple(self.inheritable) if first <= fd <= last)
 
     def record_change(self, name, args):
         if name in FD_STAT:
@@ -172,9 +196,19 @@ class Descriptors:
                 fd, major, minor, inode = match.groups()
                 self.identities[int(fd)] = (os.makedev(int(major, 0), int(minor, 0)), int(inode))
         elif name == 'close_range':
-            if (match := FD_RANGE.fullmatch(args)) and 'CLOSE_RANGE_CLOEXEC' not in match[3].split('|'):
-                first, last, _ = match.groups()
-                self.discard(int(first), int(last) if last.isdigit() else float('inf'))
+            if match := FD_RANGE.fullmatch(args):
+                first, last, flags = match.groups()
+                bounds = int(first), int(last) if last.isdigit() else float('inf')
+                if 'CLOSE_RANGE_CLOEXEC' in flags.split('|'):
+                    self.mark_cloexec(*bounds)
+                else:
+                    self.discard(*bounds)
+        elif name == 'fcntl' and (match := FD_FLAGS.fullmatch(args)):
+            fd, flags = match.groups()
+            if flags == '0':
+                self.inheritable.add(int(fd))
+            else:
+                self.inheritable.discard(int(fd))
         elif name == 'close':
             if match := re.match(r'\d+', args):
                 fd = int(match[0])
@@ -201,9 +235,9 @@ class DescriptorTables:
             self.tables[pid] = Descriptors()
         return self.tables[pid]
 
-    def identity(self, pid, fd):
+    def origin(self, pid, fd):
         table = self.tables.get(pid)
-        return table.identities.get(fd) if table is not None else None
+        return (table.identities.get(fd), table.snapshots.get(fd)) if table is not None else (None, None)
 
     def record_change(self, pid, name, args):
         table = self.for_pid(pid)
@@ -215,8 +249,7 @@ class DescriptorTables:
                 elif child not in self.tables:
                     self.tables[child] = table.copy()
         elif name in {'execve', 'execveat'} and args.endswith(' = 0'):
-            # Exec detaches the table and can close descriptors marked CLOEXEC.
-            self.tables[pid] = Descriptors()
+            self.tables[pid] = table.after_exec()
         elif name in {'exit', 'exit_group'}:
             self.tables.pop(pid)
         else:
@@ -237,11 +270,12 @@ def effects(lines, socket_path, cids, approved_identities):
     reader_spools, probes = set(), set()
     engine_writes, writable_opens, file_changes, file_writes = [], [], [], []
     for pid, comm, name, args in calls(lines):
+        program = programs.get(pid, (None, None))
         if name in {'execve', 'execveat'} and args.endswith(' = 0'):
-            programs[pid] = executable_identity(pid, name, args, tables)
-        elif name in FORKS and 'CLONE_THREAD' in args:
+            programs[pid] = executable_origin(pid, name, args, tables)
+        elif name in FORKS:
             if match := CHILD_PID.search(args):
-                programs[match[1]] = programs.get(pid)
+                programs[match[1]] = program
         elif name in {'exit', 'exit_group'}:
             programs.pop(pid, None)
         elif name == 'connect':
@@ -260,16 +294,16 @@ def effects(lines, socket_path, cids, approved_identities):
                     continue
                 legacy_spool = False
                 if path.startswith('/tmp/#') and args.startswith('1<'):
-                    if programs.get(pid) in approved_identities:
+                    if program[0] in approved_identities:
                         reader_spools.add(path)
                         legacy_spool = True
-                file_writes.append(((pid, comm, name, programs.get(pid)), path, legacy_spool))
+                file_writes.append(((pid, comm, name, program), path, legacy_spool))
                 if TEMP_PROBE.fullmatch(path) and re.match(r'^\d+<[^>]+>, "blat", 4\)', args):
                     probes.add(path)
         elif name in OPEN and MODE.search(args.split(') = ', 1)[0]):
-            writable_opens.append(((pid, comm, name, programs.get(pid)), args, fd_path(args.rsplit(' = ', 1)[-1])))
+            writable_opens.append(((pid, comm, name, program), args, fd_path(args.rsplit(' = ', 1)[-1])))
         elif name in FILE_CHANGES:
-            file_changes.append(((pid, comm, name, programs.get(pid)), args))
+            file_changes.append(((pid, comm, name, program), args))
         tables.record_change(pid, name, args)
 
     inspected = Counter()
@@ -287,13 +321,19 @@ def effects(lines, socket_path, cids, approved_identities):
 
     legacy = 0
     unexpected = []
+    terminal_probes = []
     mandate_files = set()
     for origin, args, result in writable_opens:
         path = QUOTED.search(args)
         path = path[1] if path else None
         if path == '/dev/null':
             continue
-        if result in reader_spools and path == '/tmp' and 'O_TMPFILE' in args:
+        _, _, syscall, (identity, snapshot) = origin
+        if syscall == 'openat' and snapshot == OBSERVER_SNAPSHOT and identity and TTY_PROBE.fullmatch(args):
+            # Bash can probe for a controlling tty even after setsid. ENXIO
+            # guarantees this exact call acquired no descriptor.
+            terminal_probes.append(file_effect(origin, path))
+        elif result in reader_spools and path == '/tmp' and 'O_TMPFILE' in args:
             legacy += 1
         elif result in probes and result == path and 'O_EXCL' in args:
             legacy += 1
@@ -325,6 +365,7 @@ def effects(lines, socket_path, cids, approved_identities):
     return {'dockerInspectGets': sum(inspected.values()), 'dockerMetadataReads': metadata,
             'dockerOtherWrites': other_engine, 'dockerInspectCoverage': exact_inspects,
             'legacyTemporaryOpens': legacy, 'mandateTemporaryFiles': len(mandate_files),
+            'terminalProbeDetails': terminal_probes,
             'unexpectedFileEffects': len(unexpected), 'unexpectedFileEffectDetails': unexpected}
 
 

@@ -219,6 +219,7 @@ def plan_with_pinned_nft(path, digest):
     # through a bounded pipe so the traced plan does not need a disk spool.
     ref = {'path': path, 'sha256': digest}
     original = api.command
+    launch = locks.launch
 
     def command(binding, argv, raw=None):
         if binding != ref or raw is not None or argv[:2] != ['-j', 'list']:
@@ -232,7 +233,14 @@ def plan_with_pinned_nft(path, digest):
         finally:
             api.executable(path, digest)
 
-    with patch.object(api, 'command', command):
+    def trace_launch(binary, launcher_fd, head, fds, *, python_fd=None):
+        # Observe both exec targets while their descriptors are still pinned.
+        os.fstat(launcher_fd)
+        if python_fd is not None:
+            os.fstat(python_fd)
+        return launch(binary, launcher_fd, head, fds, python_fd=python_fd)
+
+    with patch.object(api, 'command', command), patch.object(locks, 'launch', trace_launch):
         return g3_reconcile.main()
 
 
@@ -248,7 +256,8 @@ def traced_plan(owner, pointer, guard, cids):
                                        '--', sys.executable, '-I', '-B',
                                        '-c', cli, str(ROOT), str(SOURCE), owner['nftPath'], owner['nftSha256'],
                                        '--pointer', str(pointer), '--guard-lock',
-                                       str(guard), 'plan'], timeout=120)
+                                       str(guard), 'plan'], timeout=120, start_new_session=True,
+                                      stdin=subprocess.DEVNULL, stderr=subprocess.PIPE)
         with trace.open(encoding='ascii') as lines:
             effects = plan_trace.effects(lines, config['dockerSocket'].removeprefix('unix://'), cids, approved)
     return api.document(raw), effects
