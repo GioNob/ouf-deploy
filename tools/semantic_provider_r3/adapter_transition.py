@@ -11,14 +11,17 @@ from tools.semantic_provider_operation import authorization as A
 
 INPUT = 'adapterTransition'
 PROOF = 'adapterQuotaProof'
+QUOTA_EVIDENCE = {'POST': 'adapterQuotaPostEvidence', 'GET': 'adapterQuotaGetEvidence'}
 EVIDENCE = {'adapterA2Result', 'adapterB1', 'adapterAcceptanceSignature'}
 SCHEMA = 'ouf.semantic-provider-r3-adapter-transition.v1'
-PROOF_SCHEMA = 'ouf.semantic-provider-r3-adapter-quota-proof.v1'
+PROOF_SCHEMA = 'ouf.semantic-provider-r3-adapter-quota-proof.v2'
+QUOTA_EVIDENCE_SCHEMA = 'ouf.semantic-provider-r3-adapter-quota-exchanges.v1'
 DRIFT = 'R3_ADAPTER_TRANSITION_DRIFT'
 PAIR = 'R3_ADAPTER_TRANSITION_PAIR_DRIFT'
 NETWORK = 'R3_ADAPTER_TRANSITION_NETWORK_DRIFT'
 D042 = 'R3_ADAPTER_TRANSITION_D042_REQUIRED'
 QUOTA = 'R3_ADAPTER_TRANSITION_QUOTA_PROOF_REQUIRED'
+RESUME = 'R3_ADAPTER_TRANSITION_RESUME_UNPROVEN'
 IMAGE = re.compile(r'sha256:[0-9a-f]{64}')
 LABEL = 'ouf.semantic.provider.successor.creation'
 require, canonical, sha = A.require, A.canonical, A.sha
@@ -75,7 +78,7 @@ def network_profile(networks, nics):
             and len({row['networkId'] for row in networks.values()}) == len(networks), NETWORK)
 
 
-def quota_selection(receipt, proof, plan, policies):
+def quota_selection(receipt, proof, plan, policies, data, files):
     """Reuse the exact D-107 mounts on the retained southbound."""
     from tools.semantic_provider_routes import quota_migration as Q
 
@@ -93,19 +96,45 @@ def quota_selection(receipt, proof, plan, policies):
         Q.signed_mounts(south, staged)
     except Q.R.Held:
         require(False, QUOTA)
-    exact(proof, 'schema cids adapterImageId acceptanceSha256 migrationPlanSha256 routesSha256 probes', QUOTA)
+    exact(proof, 'schema cids adapterImageId acceptanceSha256 migrationPlanSha256 routesSha256 epoch probes', QUOTA)
     require(proof['schema'] == PROOF_SCHEMA and proof['cids'] == {
         'adapter': plan['forwardAdapter']['containerId'],
         'southbound': plan['origin']['roles']['southbound']['containerId']}
         and proof['adapterImageId'] == plan['forwardAdapter']['imageId']
         and proof['acceptanceSha256'] == plan['forwardAcceptanceSha256']
         and proof['migrationPlanSha256'] == receipt['planSha256']
-        and proof['routesSha256'] == staged['candidateRoutes']['sha256'], QUOTA)
+        and proof['routesSha256'] == staged['candidateRoutes']['sha256']
+        and type(proof['epoch']) is int and proof['epoch'] > 0, QUOTA)
     exact(proof['probes'], 'POST GET', QUOTA)
-    for result in proof['probes'].values():
-        exact(result, 'accepted limited evidenceSha256', QUOTA)
-        require(type(result['accepted']) is int and 200 <= result['accepted'] < 300
-                and result['limited'] == 429 and hashed(result['evidenceSha256']), QUOTA)
+    routes = staged['routes']
+    require(len(routes) == 2 and {route['method'] for route in routes} == QUOTA_EVIDENCE.keys(), QUOTA)
+    binding = {key: proof[key] for key in ('cids', 'adapterImageId', 'acceptanceSha256',
+                                          'migrationPlanSha256', 'routesSha256', 'epoch')}
+    for route in routes:
+        method = route['method']
+        result = proof['probes'][method]
+        key = QUOTA_EVIDENCE[method]
+        exact(result, 'accepted limited requestSha256 evidenceSha256', QUOTA)
+        require(key in files and sha(files[key]) == result['evidenceSha256'], QUOTA)
+        quota_exchanges(data[key], binding, route, result)
+
+
+def quota_exchanges(evidence, binding, route, result):
+    exact(evidence, 'schema binding request accepted limited', QUOTA)
+    require(evidence['schema'] == QUOTA_EVIDENCE_SCHEMA and canonical(evidence['binding']) == canonical(binding), QUOTA)
+    request = evidence['request']
+    exact(request, 'method uri querySha256 bodySha256', QUOTA)
+    require(request['method'] == route['method'] and request['uri'] == route['uri']
+            and hashed(request['querySha256']) and hashed(request['bodySha256'])
+            and sha(canonical(request)) == result['requestSha256'], QUOTA)
+    for outcome in ('accepted', 'limited'):
+        exchange = evidence[outcome]
+        exact(exchange, 'requestId requestSha256 status', QUOTA)
+        require(hashed(exchange['requestId']) and exchange['requestSha256'] == result['requestSha256']
+                and type(result[outcome]) is int and type(exchange['status']) is int
+                and exchange['status'] == result[outcome], QUOTA)
+    require(evidence['accepted']['requestId'] != evidence['limited']['requestId']
+            and 200 <= evidence['accepted']['status'] < 300 and evidence['limited']['status'] == 429, QUOTA)
 
 
 def check_artifacts(plan, mode, accepted, data, files, policies, rows):
@@ -148,7 +177,7 @@ def check_artifacts(plan, mode, accepted, data, files, policies, rows):
     if mode == 'forward':
         require(b1.get('recipeRevision') == 6 and b1['previousAcceptance']['sha256'] == origin['acceptanceSha256'], DRIFT)
     network_profile(plan['networks'], data['adapter/historicalTemplate']['candidate']['networkBindings'])
-    quota_selection(data.get('quotaMigration'), data.get(PROOF), plan, policies)
+    quota_selection(data.get('quotaMigration'), data.get(PROOF), plan, policies, data, files)
 
 
 def verify_forward_acceptance(verifier, settings, files):

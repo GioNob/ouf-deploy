@@ -1,5 +1,6 @@
 """D-115 composition, issuance lineage and upgrade/return observation."""
 
+from contextlib import ExitStack, nullcontext
 from functools import lru_cache
 from pathlib import Path, PurePosixPath
 import runpy
@@ -65,6 +66,9 @@ def receipt_files(files, revision, previous=None):
                   status='SEMANTIC_PROVIDER_B1_ROOTFS_EVIDENCE_PREPARED', aSuccessors=binding)
     for role, row in accepted['roles'].items():
         rootfs['roles'][role] = dict(row['rootfs'], containerId=row['containerId'], imageId=row['imageId'])
+    if revision == 6:
+        rf = rootfs['roles']['adapter']
+        rf['comparison']['sha256'] = C.sha(adapter_comparison(rf))
     files['rootfs'] = C.canonical(rootfs)
     files['acceptance'] = C.ACCEPT.build_acceptance(**accepted)
     b1 = {'schema': 'ouf.semantic-provider-b1-recipes.v1', 'status': 'SEMANTIC_PROVIDER_B1_RECIPES_PREPARED',
@@ -79,6 +83,12 @@ def receipt_files(files, revision, previous=None):
     files['adapterAcceptanceSignature'] = C.canonical({'role': 'ARTIFACT_ACCEPTANCE',
                                                        'payloadHash': C.sha(files['acceptance'])})
     return files
+
+
+def adapter_comparison(rf):
+    return C.canonical({'schema': 'ouf.semantic-provider-b1-post-create-comparison.v1',
+                        'role': 'adapter', 'rule': 'D-042', 'nodeViewMatches': True,
+                        **{key: rf[key] for key in ('containerId', 'imageId', 'effectiveSeal')}})
 
 
 def replace_adapter(files):
@@ -111,6 +121,10 @@ def fixture(quota=False):
     files = dict(inputs['files'])
     if quota:
         files, *_ = quota_fixture.Migration().quota_inputs(inputs, initial)
+        receipt = C.document(files[C.QUOTA_INPUT])
+        receipt['plan']['routes'] = [{'method': 'POST', 'uri': '/search'}, {'method': 'GET', 'uri': '/fetch'}]
+        receipt['planSha256'] = C.sha(C.canonical(receipt['plan']))
+        files[C.QUOTA_INPUT] = C.canonical(receipt)
     files['settings'] = C.canonical(C.document(files['settings']) | {'compositionCeiling': 25})
     returning = receipt_files(files, 5 if quota else 4)
     origin_inputs = {k: v for k, v in returning.items() if k not in D.EVIDENCE}
@@ -131,14 +145,25 @@ def fixture(quota=False):
     for selected in (forward, returning):
         selected[D.INPUT] = C.canonical(transition)
         if quota:
-            receipt = C.document(files[C.QUOTA_INPUT])
-            selected[D.PROOF] = C.canonical({
-                'schema': D.PROOF_SCHEMA,
+            binding = {
                 'cids': {'adapter': NEW_CID, 'southbound': auth['roles']['southbound']['containerId']},
                 'adapterImageId': NEW_IMAGE, 'acceptanceSha256': transition['forwardAcceptanceSha256'],
                 'migrationPlanSha256': receipt['planSha256'], 'routesSha256': receipt['plan']['candidateRoutes']['sha256'],
-                'probes': {method: {'accepted': 200, 'limited': 429, 'evidenceSha256': digest * 64}
-                           for method, digest in (('POST', 'a'), ('GET', 'b'))}})
+                'epoch': 7}
+            probes = {}
+            for route in receipt['plan']['routes']:
+                method = route['method']
+                request = route | {'querySha256': C.sha(b'q=teatri'), 'bodySha256': C.sha(b'')}
+                request_sha = C.sha(C.canonical(request))
+                raw = C.canonical({'schema': D.QUOTA_EVIDENCE_SCHEMA, 'binding': binding, 'request': request,
+                                   'accepted': {'requestId': C.sha((method + '-1').encode()),
+                                                'requestSha256': request_sha, 'status': 200},
+                                   'limited': {'requestId': C.sha((method + '-2').encode()),
+                                               'requestSha256': request_sha, 'status': 429}})
+                selected[D.QUOTA_EVIDENCE[method]] = raw
+                probes[method] = {'accepted': 200, 'limited': 429, 'requestSha256': request_sha,
+                                  'evidenceSha256': C.sha(raw)}
+            selected[D.PROOF] = C.canonical({'schema': D.PROOF_SCHEMA, **binding, 'probes': probes})
     return origin, {'files': forward, 'sources': sources}, {'files': returning, 'sources': sources}
 
 
@@ -153,6 +178,24 @@ def change_input(inputs, key, mutate):
 
 
 class AdapterTransition(unittest.TestCase):
+    def test_upgrade_rejects_shared_runtime_path_or_digest_change(self):
+        origin, forward, _ = fixture()
+        observation = v12.NativeBindingsAndUpgrade().observation_fixture
+        for field, value in (('path', '/usr/bin/other-runc'), ('sha256', '0' * 64)):
+            inputs = change_input(forward, 'settings', lambda doc: doc['runtimeBinding'].update({field: value}))
+            result = composed(inputs, origin, FORWARD)
+            with self.subTest(field=field), patch.object(v12, 'U', U), \
+                    observation((inputs, origin, result), version=FORWARD) as (args, *_), \
+                    patch.object(U, 'adapter_frames') as frames, \
+                    patch.object(semantic_identity_v25, 'semantic_kernel'):
+                args.adapter_transition = True
+                mandates = Mock()
+                mandates.MandateAuthenticator.return_value.verify_b1b2_detached.return_value = True
+                U.I.authorization.return_value = (mandates, U.I.authorization.return_value[1])
+                with self.assertRaisesRegex(C.A.OperationDenied, D.PAIR):
+                    U.observe(args)
+                frames.assert_not_called()
+
     def test_composition_issuance_and_monotonic_return(self):
         origin, forward, returning = fixture()
         issuer = controller('scripts/issue-semantic-provider-operation-authorization.py', 'd115_issuer')
@@ -197,6 +240,7 @@ class AdapterTransition(unittest.TestCase):
         composed(returning, result, RETURN)
         for mutate in (lambda doc: doc['probes'].pop('GET'),
                        lambda doc: doc['probes']['POST'].update(limited=200),
+                       lambda doc: doc['probes']['POST'].update(evidenceSha256='0' * 64),
                        lambda doc: doc['cids'].update(adapter='0' * 64),
                        lambda doc: doc.update(routesSha256='0' * 64)):
             with self.assertRaisesRegex(C.A.OperationDenied, D.QUOTA):
@@ -205,9 +249,29 @@ class AdapterTransition(unittest.TestCase):
         self.assertFalse(C.input_set(files, forward['sources']))
         with self.assertRaisesRegex(C.A.OperationDenied, 'EXACT_R3_INPUT_SET_REQUIRED'):
             composed(forward | {'files': files}, origin, FORWARD)
-        files.pop(C.QUOTA_INPUT)
+        files = {k: v for k, v in files.items() if k not in {C.QUOTA_INPUT, *D.QUOTA_EVIDENCE.values()}}
         with self.assertRaisesRegex(C.A.OperationDenied, D.QUOTA):
             composed(forward | {'files': files}, origin, FORWARD)
+
+    def test_d107_rejects_rebound_evidence_for_a_different_exchange(self):
+        origin, forward, _ = fixture(True)
+        for method, key in D.QUOTA_EVIDENCE.items():
+            missing = {k: v for k, v in forward['files'].items() if k != key}
+            self.assertFalse(C.input_set(missing, forward['sources']))
+            for mutate in (
+                lambda doc: doc['binding']['cids'].update(adapter='0' * 64),
+                lambda doc: doc['binding'].update(epoch=8),
+                lambda doc: doc['request'].update(uri='/other'),
+                lambda doc: doc['accepted'].update(requestSha256='0' * 64),
+                lambda doc: doc['limited'].update(status=503),
+                lambda doc: doc['limited'].update(requestId=doc['accepted']['requestId']),
+            ):
+                altered = change_input(forward, key, mutate)
+                rebound = change_input(altered, D.PROOF, lambda doc: doc['probes'][method].update(
+                    evidenceSha256=C.sha(altered['files'][key])))
+                with self.subTest(method=method, evidence=rebound['files'][key]):
+                    with self.assertRaisesRegex(C.A.OperationDenied, D.QUOTA):
+                        composed(rebound, origin, FORWARD)
 
     def test_acceptance_v51_revision_six_preserves_the_attested_southbound(self):
         _, forward, returning = fixture()
@@ -228,11 +292,32 @@ class AdapterTransition(unittest.TestCase):
         args = SimpleNamespace(generation=C.document(files['acceptance'])['generation'],
                                rootfs_result=b1['rootfs']['path'], rootfs_result_sha256=b1['rootfs']['sha256'])
         sig = returning['files']['adapterAcceptanceSignature']
-        reader = SimpleNamespace(bound=lambda binding: prior if binding == b1['previousAcceptance'] else sig)
+        comparison_binding = rootfs['roles']['adapter']['comparison']
+        contents = {b1['previousAcceptance']['path']: prior,
+                    b1['previousAcceptanceSignature']['path']: sig,
+                    comparison_binding['path']: adapter_comparison(rootfs['roles']['adapter'])}
+
+        def bound(binding):
+            raw = contents[binding['path']]
+            if binding != b1['previousAcceptanceSignature']:
+                self.assertEqual(C.sha(raw), binding['sha256'])
+            return raw
+
+        reader = SimpleNamespace(bound=bound)
         with patch.object(issuer.A, 'Path', PurePosixPath):
             self.assertEqual(issuer.adapter_recreation(reader, args, recreation, b1, rootfs, rows), (prior, sig))
             with self.assertRaisesRegex(RuntimeError, 'D115_ACCEPTANCE_RECIPE_DRIFT'):
                 issuer.adapter_recreation(reader, args, recreation | {'retainedSouthboundCid': '1' * 64}, b1, rootfs, rows)
+            predecessor = C.document(returning['files']['rootfs'])['roles']['adapter']
+            new = rootfs['roles']['adapter']
+            for stale_fields in (('containerId',), ('imageId',), ('effectiveSeal',),
+                                 ('containerId', 'imageId', 'effectiveSeal')):
+                raw = adapter_comparison(new | {key: predecessor[key] for key in stale_fields})
+                contents[comparison_binding['path']] = raw
+                comparison_binding['sha256'] = C.sha(raw)
+                with self.subTest(stale_fields=stale_fields):
+                    with self.assertRaisesRegex(RuntimeError, 'D115_ACCEPTANCE_D042_DRIFT'):
+                        issuer.adapter_recreation(reader, args, recreation, b1, rootfs, rows)
 
     def test_docker_ip_network_and_alias_are_required_independently_of_mac(self):
         _, forward, _ = fixture()
@@ -307,3 +392,125 @@ class AdapterTransition(unittest.TestCase):
             self.assertEqual(plan['adapterTransition']['operationLocks'],
                              sorted({outgoing, south} | ({incoming} if sequence == RETURN else set())))
             self.assertEqual((plan['versionBefore'], plan['versionAfter']), (sequence - 1, sequence))
+
+    def test_resume_published_upgrade_after_supervisor_start_fails(self):
+        origin, forward, _ = fixture()
+        new = composed(forward, origin, FORWARD)
+        observation = v12.NativeBindingsAndUpgrade().observation_fixture
+        with ExitStack() as stack:
+            inject = lambda target, name, **options: stack.enter_context(patch.object(target, name, **options))
+            inject(v12, 'U', new=U)
+            args, *_ = stack.enter_context(observation((forward, origin, new), version=FORWARD))
+            args.adapter_transition, args.lease_transition = True, False
+            args.plan, args.apply, args.resume_adapter_switch = False, True, False
+            root, output = PurePosixPath(args.install_root), PurePosixPath(args.output_directory)
+            version = root / 'versions/40'
+            unit, wrapper = U.I.UNIT_PATH, PurePosixPath(args.wrapper)
+            native = U.I.native_switch()
+            original_custody = native.custody
+            old_wrapper = original_custody(wrapper, 0o755)[0]
+            identity = tuple(range(9))
+            disk, directories, starts = {}, set(), []
+
+            def custody(path, mode):
+                if isinstance(path, str):
+                    path = PurePosixPath(path)
+                if path in disk:
+                    return disk[path], identity
+                return original_custody(path, mode)
+
+            def write_once(path, raw, report):
+                self.assertNotIn(path, disk)
+                disk[path] = raw
+
+            def mkdir_once(path, report):
+                self.assertNotIn(path, directories)
+                directories.add(path)
+
+            def verify_publication(base, result, *, code_root, require_no_epochs):
+                self.assertEqual(code_root, version)
+                for name, raw in result['documents'].items():
+                    C.require(disk.get(base / name) == raw, 'R3_PUBLICATION_DRIFT')
+                return C.document(disk[version / 'runtime-configuration.json'])
+
+            def systemctl(args, action, *argv):
+                if action == 'show':
+                    return properties
+                if action == 'start':
+                    starts.append(action)
+                    if len(starts) == 1:
+                        raise C.A.OperationDenied('R3_SYSTEMCTL_FAILED')
+
+            def switch(path, expected, after, out, lock, expected_identity, verify):
+                self.assertEqual(C.sha(custody(wrapper, 0o755)[0]), expected)
+                verify(17, 'BEFORE_RENAME')
+                disk[wrapper] = after
+                verify(17, 'AFTER_RENAME')
+                return {'switchOutcome': 'REPLACED'}
+
+            properties = U.I.systemctl.return_value
+            mandates = Mock()
+            mandates.MandateAuthenticator.return_value.verify_b1b2_detached.return_value = True
+            head = U.I.authorization.return_value[1]
+            U.I.authorization.return_value = mandates, head
+            for target, name, options in (
+                (U, 'Path', {'new': PurePosixPath}),
+                (U, 'sys', {'new': SimpleNamespace(platform='linux', flags=SimpleNamespace(
+                    isolated=True, dont_write_bytecode=True))}),
+                (U, 'arguments', {'return_value': args}),
+                (U, 'adapter_frames', {}),
+                (semantic_identity_v25, 'semantic_kernel', {}),
+                (native, 'custody', {'new': custody}),
+                (native, 'sync', {'create': True}),
+                (native, 'switch_existing_wrapper', {'side_effect': switch, 'create': True}),
+                (U.os, 'geteuid', {'return_value': 0, 'create': True}),
+                (U.os, 'getegid', {'return_value': 0, 'create': True}),
+                (U.os, 'umask', {}),
+                (U.os, 'replace', {'side_effect': lambda src, dest: disk.update({dest: disk.pop(src)})}),
+                (U.os, 'fstat', {'return_value': SimpleNamespace(st_dev=0, st_ino=1)}),
+                (U.I, 'module_scope', {'side_effect': nullcontext}),
+                (U.I, 'guard', {'side_effect': lambda *_: nullcontext(17)}),
+                (U.I, 'mkdir_once', {'side_effect': mkdir_once}),
+                (U.I, 'write_once', {'side_effect': write_once}),
+                (U.I, 'verify_publication', {'side_effect': verify_publication}),
+                (U.I, 'command', {}),
+                (U.I, 'no_epochs', {}),
+                (U.I, 'service_readback', {}),
+            ):
+                inject(target, name, **options)
+            locks = inject(U.I, 'operation_locks', side_effect=lambda *_: nullcontext())
+            U.os.path.lexists.side_effect = lambda path: PurePosixPath(path) in disk or PurePosixPath(path) in directories
+            U.I.systemctl.side_effect = systemctl
+            printer = stack.enter_context(patch('builtins.print'))
+
+            state, _ = U.observe(args)
+            args.plan_sha256 = U.I.digest_plan(state)['planSha256']
+            self.assertEqual(U.main(), 1)
+            failure = C.document(disk[output / 'result.json'])
+            self.assertEqual((failure['phase'], failure['switchOutcome']), ('START_SUPERVISOR', 'UNCHANGED'))
+            self.assertEqual(custody(wrapper, 0o755)[0], old_wrapper)
+            published = {p: raw for p, raw in disk.items() if p.is_relative_to(version)}
+            self.assertIn(version / 'runtime-configuration.json', published)
+            native.switch_existing_wrapper.assert_not_called()
+
+            args.plan, args.apply, args.resume_adapter_switch, args.plan_sha256 = True, False, True, None
+            self.assertEqual(U.main(), 0, printer.call_args)
+            resume = C.document(printer.call_args.args[0].encode())
+            self.assertEqual(resume['adapterResume']['claimSha256'], C.sha(disk[output / 'upgrade-claim.json']))
+            args.plan, args.apply, args.plan_sha256 = False, True, '0' * 64
+            self.assertEqual(U.main(), 1)
+            self.assertEqual(starts, ['start'])
+            args.plan_sha256 = resume['planSha256']
+            cfg_path = version / 'runtime-configuration.json'
+            disk[cfg_path] = b'changed since resume plan'
+            self.assertEqual(U.main(), 1)
+            self.assertEqual(starts, ['start'])
+            disk[cfg_path] = published[cfg_path]
+            self.assertEqual(U.main(), 0, printer.call_args)
+            locks.assert_called_with(root, sorted({*state['adapterTransition']['operationLocks'], NEW_CID}))
+            self.assertEqual(starts, ['start', 'start'])
+            self.assertEqual(C.sha(disk[wrapper]), state['wrapperProposed']['sha256'])
+            self.assertEqual(C.document(disk[output / 'result.json']), failure)
+            self.assertEqual(C.document(disk[output / 'adapter-resume-result.json'])['status'],
+                             'SEMANTIC_PROVIDER_R3_UPGRADED_WAITING')
+            self.assertEqual({p: raw for p, raw in disk.items() if p.is_relative_to(version)}, published)
