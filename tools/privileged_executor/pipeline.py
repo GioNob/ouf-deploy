@@ -2319,6 +2319,8 @@ def probe_provider_unavailable(invocation, plan):
     return (invocation["returncode"] == 1 and result.get("status") == "C_PROBE_FAILED"
             and result.get("reason") == "C_P2_FAILED" and result.get("planSha256") == plan["planSha256"]
             and result.get("before") == plan["observation"] and result.get("outputCreated") is True
+            and result.get("r3Unchanged") is True and result.get("after") == result.get("before")
+            and result.get("diagnosisSaved", True) is True
             and result.get("containerLifecycleOperations") == result.get("nftWrites") == 0
             and result.get("tlsPreflight", {}).get("outcome") == "TLS_VERIFIED"
             and cases.get("P1", {}).get("passed") is True and cases["P1"].get("httpStatus") == 200

@@ -126,6 +126,7 @@ class ProbeRetry(unittest.TestCase):
         return {"status": "C_PROBE_FAILED", "reason": "C_P2_FAILED", "outputCreated": True,
                 "containerLifecycleOperations": 0, "nftWrites": 0,
                 "planSha256": plan["planSha256"], "before": plan["observation"],
+                "after": deepcopy(plan["observation"]), "r3Unchanged": True,
                 "tlsPreflight": {"outcome": "TLS_VERIFIED"},
                 "cases": {"P1": {"httpStatus": 200, "passed": True},
                           "P2": {"httpStatus": 502, "passed": False, "outcome": "HTTP",
@@ -147,6 +148,12 @@ class ProbeRetry(unittest.TestCase):
             row = self.provider_unavailable(book)
             if self.apply_mode == "other-502":
                 row["cases"]["P2"]["bodySha256"] = "0" * 64
+            elif self.apply_mode == "r3-changed":
+                row["r3Unchanged"] = False
+            elif self.apply_mode == "after-drift":
+                row["after"] = {"drift": True}
+            elif self.apply_mode == "diagnosis-lost":
+                row["diagnosisSaved"] = False
             return SimpleNamespace(returncode=1, stdout=mandate.canonical(row))
         row = dict(status="C_PROBE_PASSED", planSha256=approved, before=book["observation"],
                    after=book["observation"], r3Unchanged=True, failedCases=[],
@@ -229,6 +236,17 @@ class ProbeRetry(unittest.TestCase):
         with self.assertRaisesRegex(mandate.Held, "PROBE_RETRY_OUTCOME_REQUIRES_RECONCILIATION"):
             self.run_phase(401)
         self.assertEqual(self.requests, [("400", "plan"), ("400", "apply")])
+
+    def test_mixed_provider_unavailable_outcomes_keep_the_retry_closed(self):
+        for mode in ("r3-changed", "after-drift", "diagnosis-lost"):
+            with self.subTest(mode=mode):
+                self.setUp()
+                self.apply_mode = mode
+                plan = self.run_phase(400)
+                with self.assertRaisesRegex(mandate.Held, "RUNBOOK_HELD"):
+                    self.run_phase(400, plan["digest"])
+                with self.assertRaisesRegex(mandate.Held, "PROBE_RETRY_OUTCOME_REQUIRES_RECONCILIATION"):
+                    self.run_phase(401)
 
     def test_plan_and_apply_reject_live_drift(self):
         expected = ("PROBE_RETRY_LEASE_DRIFT", "PROBE_RETRY_LEASE_DRIFT",
