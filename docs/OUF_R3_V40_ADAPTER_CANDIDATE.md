@@ -54,6 +54,21 @@ Emissione R3, upgrade e issuer v5.1 caricano dalla consegna preparata con Python
 
 La suite T2 ha passato gli altri 40 test e ha saltato un caso Linux. Il controllo delle righe protette ha richiesto la consegna separata ed è passato nel rilancio mirato dopo il ripristino dei quattro blob nel worktree. [Test D-115](../tests/test_semantic_provider_r3_adapter_transition.py) · [Test runbook](../tests/test_r3_runbooks.py) · [Parità T2](../tests/test_module_release_no_delta.py)
 
+## Scenari G3 su VM
+
+I casi della matrice usano il guest Debian G3 e due immagini BusyBox locali. La seconda aggiunge un marcatore al rootfs. L'host prepara i controller dai blob fissati dalla patch D-115 e registra gli hash nel manifesto del caso. Nel guest gli issuer v5.1 e R3, il compositore, la verifica D-042 sullo snapshot Engine e l'upgrade con CAS del wrapper seguono i controller consegnati.
+
+| Caso | Criteri di passaggio |
+|---|---|
+| `g3/adapter-switch-forward` | La testa 39 parte con entrambi i ruoli. Lo stop osserva due PID a zero, epoche terminali e set lease vuoti. I due adapter fermi coesistono con gli stessi IP e alias richiesti. La testa 40 seleziona il nuovo adapter sigillato, conserva il southbound e rinnova le scadenze dei set nft `inet` e `bridge` con i PID invariati. |
+| `g3/adapter-switch-return` | Dopo la 40 attiva, entrambi i ruoli tornano fermi. La 41 supersede la 40 e riusa CID, acceptance e registro dell'adapter della 39. L'adapter precedente riparte all'epoca 2 e la coppia rinnova il lease. |
+| `g3/adapter-switch-resume` | Con pubblicazione 40 presente e wrapper ancora alla 39, l'upgrade resta `HELD/START_SUPERVISOR`. Una ripresa fallita consuma il proprio claim. Il replay del digest viene respinto prima dello start e il piano seguente lega il claim consumato. Dopo lo switch, il guasto OCI del southbound lascia vivo il solo adapter. Il banco chiude l'epoca fallita e riporta il sito alla 41. |
+| `g3/adapter-switch-quota` | Il southbound conserva i due bind D-107 e i byte delle routes. Prima dello switch la fixture invia POST e GET con il client estratto dal nuovo CID ancora `created`. Dopo lo switch ripete le sonde con il client della 40 viva. Ogni metodo restituisce 200 e poi 429 sulla stessa richiesta. |
+
+Gli artefatti CI contengono `pre.json`, `post.json`, `result.json`, il manifesto SHA-256 e l'identificativo boot letto via SSH. Il banco usa runc per il lifecycle, pubblica le epoche dalla lettura Docker e usa il readback `WAITING` del supervisore di fixture in systemd. Il rinnovo applica il compilatore lease con risoluzioni di fixture ai set nft del guest. La quota esercita un servizio HTTP BusyBox con i mount effettivi. La verifica APISIX e la query keyword sulla release applicativa restano nella qualifica del rilascio.
+
+[Workflow G3](../.github/workflows/g3-vm-qualification.yml) · [Contratto delle ricevute](../tests/vm/g3/scenario.json)
+
 ## Prima della finestra
 
 | Lavoro residuo | Stima operativa |

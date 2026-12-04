@@ -16,6 +16,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from observe import (BOOT_OK, FAMILIES, G3_STATUS, GUARD, R3, ROLES, ROOT, STATUS, SUPERVISOR, TABLE, boot_id,
                      cohort, command, load, nft_states, snapshot, supervisor_state, versions)
+from fixture_image import busybox_rootfs, import_image
 
 sys.path.insert(0, str(ROOT / "source"))
 from tools.semantic_lease_kernel_migration import boot_dispatcher as api
@@ -109,14 +110,8 @@ def create_cohort(*, runtime_name="vm-g3", runtime_path=None, docker=("docker",)
     daemon.write_text(json.dumps(config))
     command("systemctl", "restart", "docker.service")
     rootfs = ROOT / "rootfs"
-    rootfs.mkdir()
-    shutil.copyfile(shutil.which("busybox"), rootfs / "busybox")
-    (rootfs / "busybox").chmod(0o755)
-    (rootfs / "www").mkdir()
-    (rootfs / "www/index.html").write_text("ready\n")
-    image = subprocess.check_output(["tar", "-C", rootfs, "-cf", "-", "busybox", "www"], timeout=10)
-    subprocess.run([*docker, "import", "-", IMAGE], input=image, stdout=subprocess.DEVNULL,
-                   check=True, timeout=30)
+    busybox_rootfs(rootfs)
+    import_image(rootfs, IMAGE, docker)
     cids = {r: command(*docker, "create", "--pull", "never", "--name", f"g3-vm-{r}", "--network", "none",
                        "--restart", "no", "--runtime", runtime_name, IMAGE, "/busybox", "sleep", "3600")
             for r in ROLES}

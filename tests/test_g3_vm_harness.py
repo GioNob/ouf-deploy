@@ -1468,6 +1468,50 @@ class G3ScenarioTests(unittest.TestCase):
         with patch.object(start.runpy, "run_path", side_effect=entry), patch.object(sys, "argv", []):
             start.driver("g3-window.py", ["apply", "start"])
 
+    def test_adapter_switch_delivery_uses_pinned_controllers(self):
+        suite, spec = contract("g3/adapter-switch-quota")
+        self.assertEqual(spec["cases"]["adapter-switch-quota"], "same-boot")
+        self.assertTrue({"D115-SWITCH-40", "D115-LEASE-40", "D107-MOUNTS", "D107-POST", "D107-GET"}
+                        <= set(spec["post"]))
+        pins = json.loads((VM.parents[1] / "releases/provider-r3-v40-adapter-controllers.json").read_bytes())
+        with tempfile.TemporaryDirectory() as temp:
+            dest = Path(temp) / "scenario"
+            manifest = dict(line.split("  ", 1)[::-1] for line in
+                            stage_suite(suite, dest, adapter_switch="adapter-switch-quota").splitlines())
+            for name, binding in pins["controllers"].items():
+                self.assertEqual(manifest[f"adapter-switch-controllers/{name}"], binding["candidateSha256"])
+            self.assertIn("adapter-switch-inputs/quotaMigration", manifest)
+            self.assertIn("adapter_switch_quota.py", manifest)
+            subprocess.run([sys.executable, "-I", "-B", "-c", """
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import observe
+observe.ROOT = Path(sys.argv[1])
+from adapter_switch import ADDRESS, ORIGIN, FORWARD, RETURN
+from adapter_switch_inputs import C, DELIVERY, read_fixture, source_bytes
+from adapter_switch_quota import QUOTA_ROUTES
+from tools.semantic_provider_r3.upgrade import adapter_resume_observation
+import tools
+tools.__path__ = [*tools.__path__, str(DELIVERY / "tools/semantic_cohort_admission/cohort-draft/tools")]
+from tools.semantic_lease_recovery import materialize_southbound_lease_refresh_v2 as refresh
+if sys.platform == "linux":
+    from tools.semantic_provider_node_observation import rootfs_seal
+assert (ORIGIN, FORWARD, RETURN) == (39, 40, 41)
+assert set(QUOTA_ROUTES) == {"POST", "GET"}
+data = read_fixture(True)
+assert set(data) == C.DATA_INPUTS_V25 | {C.QUOTA_INPUT}
+assert set(source_bytes()) == C.SOURCE_INPUTS_V25
+kernel = data["coordinator"]["kernel"]
+resolutions = [
+    {key: flow[key] for key in ("endpointRef", "endpoint", "resolutionEvidenceRef")}
+    | {"addresses": [ADDRESS], "observedMonotonic": 10, "expiresMonotonic": 40,
+       "historicalEvidenceOnly": False} for flow in kernel["providerFlows"]
+]
+plan = refresh.compile_refresh(kernel, resolutions, 10, apply_budget_seconds=2)
+assert not plan["denyOnly"], plan
+""", dest], check=True, timeout=30)
+
     def test_manifest_includes_real_sources_and_phase_scripts(self):
         suite, spec = contract("g3/nft-before-pointer-cas")
         self.assertEqual(spec["cases"]["nft-before-pointer-cas"], "reset")
