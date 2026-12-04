@@ -238,7 +238,7 @@ def cutover_request_fields(req, common):
     fields = common | {"direction", "queue"}
     if req.get("direction") == "compensate":
         need(req.get("release") == "next" and req["queue"] == "empty"
-             and req.get("failureRun") == PARTIAL_STOP_RUN and req["run"] != PARTIAL_STOP_RUN
+             and req.get("failureRun") in (PARTIAL_STOP_RUN, FAILED_START_RUN) and req["run"] != req["failureRun"]
              and hex64(req.get("claimSha256")) and req["phase"] in ("plan", "apply"),
              "PARTIAL_STOP_REQUEST_SCOPE")
         return fields | {"release", "failureRun", "claimSha256"}
@@ -290,3 +290,6 @@ PARTIAL_STOP_RUN = "47090705786"
 
 def requires_r3_window(req, policy):
     return req.get("direction") == "compensate" or ("semanticBackendAliases" in policy and "direction" in req)
+
+
+FAILED_START_RUN = "47214670210"

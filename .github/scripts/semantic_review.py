@@ -46,8 +46,8 @@ def cutover(summary, request, result, next_phase, previous):
 
 
 def compensation_details(result):
-    details = []
-    if "compensation" in result:
+    details = namespace_recovery_details(result) if "namespaceCleanup" in result.get("compensation", {}) else []
+    if "compensation" in result and "namespaceCleanup" not in result["compensation"]:
         scope = result["compensation"]
         details.extend([f"Run originale {scope['run']}", f"SHA-256 di failure-stop.claim {scope['claimSha256']}",
                         f"Testa OPERATE {scope['head']} · epoca {scope['epoch']}"])
@@ -63,7 +63,7 @@ def compensation_details(result):
 
 def cutover_facts(request, result):
     if "compensation" in result:
-        return ["Compensazione dello stop parziale R3 del cutover Semantic T2"]
+        return [compensation_title(result["compensation"])]
     return [f"Cutover Semantic · direzione {request['direction']} · coda {request['queue']}"]
 
 
@@ -72,3 +72,22 @@ def failed_role_details(result):
     if proof is None:
         return []
     return [f"Rollback R3 delle tabelle inet e bridge del ruolo {proof['role']} · SHA-256 struttura {proof['structureSha256']}"]
+
+
+def namespace_recovery_details(result):
+    scope = result["compensation"]
+    proof = scope["namespaceCleanup"]
+    mount = proof["mount"]
+    details = [f"Run {scope['run']} · SHA-256 di start.claim {scope['claimSha256']}",
+               f"Testa OPERATE {scope['head']} · epoche adapter 42 e southbound 41 · boot {proof['bootId']}",
+               f"Rollback verificato del run {scope['rollbackRun']} · SHA-256 {scope['rollbackSha256']}",
+               f"Umount southbound {proof['cid']} · inode {mount['namespaceInode']} · device {mount['namespaceDevice']} · mount ID {mount['mountId']}"]
+    if result.get("status") == "RECONCILED":
+        details.append(f"Ricevuta RECONCILED · SHA-256 {result['digest']}")
+    return details
+
+
+def compensation_title(scope):
+    if "namespaceCleanup" in scope:
+        return "Riconciliazione dello start R3 fallito sulla testa 39"
+    return "Compensazione dello stop parziale R3 del cutover Semantic T2"
