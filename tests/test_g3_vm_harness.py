@@ -1,9 +1,10 @@
 """Portable protocol tests for the hosted VM lab. No network or hypervisor."""
 import hashlib
 import json
+import os
 from contextlib import contextmanager, nullcontext, redirect_stdout
 from io import StringIO
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import stat
 import subprocess
 import sys
@@ -31,8 +32,11 @@ class PlanTraceTests(unittest.TestCase):
         self.socket = '/var/run/docker.sock'
         self.cids = ('a' * 64, 'b' * 64)
         self.openssl = '/usr/bin/openssl'
+        self.readers = {(7, 21)}
         self.socket_stats = {self.socket: self.socket_stat(7, 42)}
         self.enterContext(patch.object(plan_trace, 'stat', side_effect=self.stat_path, create=True))
+        self.enterContext(patch.object(plan_trace.os, 'makedev', side_effect=lambda major, minor: major * 256 + minor,
+                                       create=True))
         allowed = [self.connect(self.socket, 111),
                    '101 write(4<UNIX-STREAM:[111->222]>, "HEAD /_ping HTTP/1.1\\r\\n", 21) = 21']
         for cid in self.cids * 2:
@@ -47,7 +51,9 @@ class PlanTraceTests(unittest.TestCase):
                                 f'100 unlinkat(9<{directory}>, "{name}", 0) = 0'))
             allowed.append(f'100 rmdir("{directory}") = 0')
         allowed.extend(('100 openat(AT_FDCWD, "/tmp", O_RDWR|O_TMPFILE, 0600) = 3</tmp/#1>(deleted)',
-                        f'103 execve("{self.openssl}", ["openssl", "version"], []) = 0',
+                        '100 newfstatat(8</actual>, "", {st_dev=makedev(0, 7), st_ino=21, '
+                        'st_mode=S_IFREG|0755}, AT_EMPTY_PATH) = 0',
+                        '103 execve("/proc/100/fd/8", ["openssl", "version"], []) = 0',
                         '103 clone(child_stack=0x1, flags=CLONE_VM|CLONE_THREAD) = 105',
                         '105 write(1</tmp/#1>(deleted), "OpenSSL version", 15) = 15'))
 
@@ -66,14 +72,117 @@ class PlanTraceTests(unittest.TestCase):
     def connect(path, inode):
         return f'101 connect(4<UNIX-STREAM:[{inode}]>, {{sa_family=AF_UNIX, sun_path="{path}"}}, 110) = 0'
 
-    def summarize(self, *extra):
-        return self.trace.effects([*self.allowed, *extra], self.socket, self.cids, {self.openssl})
+    def summarize(self, *extra, launcher=None):
+        return self.trace.effects([*self.allowed, *extra], self.socket, self.cids, self.readers, launcher)
+
+    def test_strace_interleaves_resumed_errno_with_session_syscalls_and_signals(self):
+        calls = self.trace.calls([
+            '1262<bash> setsid()                     = 1262<bash>\n',
+            '1262<bash> openat(AT_FDCWD</root>, "/dev/tty", O_RDWR|O_NONBLOCK <unfinished ...>\n',
+            '1263<sh>   ioctl(0</dev/pts/0<char 136:0>>, TIOCSCTTY, 0) = -1 EPERM (Operation not permitted)\n',
+            '1262<bash> --- SIGCHLD {si_signo=SIGCHLD, si_code=CLD_EXITED, si_pid=1263, si_status=0} ---\n',
+            '1262<bash> <... openat resumed>)        = -1 ENXIO (No such device or address)\n',
+            '1262<bash> openat(AT_FDCWD</root>, "/tmp/a) = b", O_RDONLY <unfinished ...>\n',
+            '1262<bash> <... openat resumed>)        = ? ERESTARTSYS (To be restarted if SA_RESTART is set)\n',
+            '1262<bash> dup(4<UNIX-STREAM:[111->222]>) = 5<UNIX-STREAM:[111->222]>\n',
+        ])
+        self.assertEqual(list(calls), [
+            ('1262', 'bash', 'setsid', ') = 1262<bash>'),
+            ('1263', 'sh', 'ioctl', '0</dev/pts/0<char 136:0>>, TIOCSCTTY, 0) = -1 EPERM (Operation not permitted)'),
+            ('1262', 'bash', 'openat', 'AT_FDCWD</root>, "/dev/tty", O_RDWR|O_NONBLOCK) = -1 ENXIO '
+             '(No such device or address)'),
+            ('1262', 'bash', 'openat', 'AT_FDCWD</root>, "/tmp/a) = b", O_RDONLY) = ? ERESTARTSYS '
+             '(To be restarted if SA_RESTART is set)'),
+            ('1262', 'bash', 'dup', '4<UNIX-STREAM:[111->222]>) = 5<UNIX-STREAM:[111->222]>'),
+        ])
+
+    def test_strace_terminates_exit_calls_without_a_resume(self):
+        calls = self.trace.calls([
+            '1262<bash> exit_group(0 <unfinished ...>',
+            '1263<sh>   exit_group(127)               = ?',
+            '1263<sh>   +++ exited with 127 +++',
+            '1262<bash> +++ exited with 0 +++',
+            '1264<sh>   exit_group(1 <unfinished ...>) = ?',
+            '1264<sh>   +++ exited with 1 +++',
+            '1265<sh>   +++ killed by SIGKILL +++',
+        ])
+        self.assertEqual(list(calls), [
+            ('1263', 'sh', 'exit_group', '127) = ?'),
+            ('1262', 'bash', 'exit_group', '0) = ?'),
+            ('1264', 'sh', 'exit_group', '1) = ?'),
+        ])
+
+    def test_strace_keeps_calls_without_a_return_when_the_tracee_dies(self):
+        calls = self.trace.calls([
+            '412   write(4</scratch/result>, "data", 4 <unfinished ...>',
+            '410   exit_group(0)                     = ?',
+            '412   <... write resumed> <unfinished ...>) = ?',
+            '412   +++ exited with 0 +++',
+            '410   +++ exited with 0 +++',
+            '420   openat(AT_FDCWD, "/scratch/fifo", O_WRONLY <unfinished ...>',
+            '421   openat(AT_FDCWD, "/scratch/fifo", O_WRONLY <unfinished ...>) = ?',
+            '421   +++ killed by SIGKILL +++',
+            '420   +++ killed by SIGKILL +++',
+        ])
+        self.assertEqual(list(calls), [
+            ('412', None, 'write', '4</scratch/result>, "data", 4) = ?'),
+            ('410', None, 'exit_group', '0) = ?'),
+            ('421', None, 'openat', 'AT_FDCWD, "/scratch/fifo", O_WRONLY) = ?'),
+            ('420', None, 'openat', 'AT_FDCWD, "/scratch/fifo", O_WRONLY) = ?'),
+        ])
+
+    def test_strace_reports_the_suspended_line_without_trace_payloads(self):
+        prefix = (
+            '410   close(3) = 0',
+            '412<private-comm> write(4</private/file>, "private-payload", 15 <unfinished ...>',
+        )
+        for suffix in (
+            (),
+            ('412<private-comm> <... write resumed> <unfinished ...>) = ?',),
+            ('412<private-comm> <... write resumed>) = ?', '413   +++ killed by SIGKILL +++'),
+            ('412<private-comm> --- SIGTERM {si_signo=SIGTERM, si_code=SI_USER, si_pid=410, si_uid=0} ---',),
+            ('412<private-comm> close(4</private/file>) = 0',),
+            ('412<private-comm> <... write resumed>) = malformed-private-return',),
+        ):
+            with self.subTest(suffix=suffix), self.assertRaises(ValueError) as raised:
+                list(self.trace.calls([*prefix, *suffix]))
+            self.assertEqual(str(raised.exception),
+                             'VM_PLAN_TRACE_INCOMPLETE pid=412 syscall=write line=2 '
+                             'record=write(<redacted> <unfinished ...>')
+
+    def test_strace_rejects_malformed_or_unresolved_records(self):
+        unfinished = '1262<bash> openat(AT_FDCWD, "/dev/tty", O_RDWR <unfinished ...>'
+        resumed = '1262<bash> <... openat resumed>) = -1 ENXIO (No such device or address)'
+        for lines in (
+            ('no pid',),
+            ('1262<bash> arbitrary text',),
+            ('1262<bash> --- arbitrary text ---',),
+            ('1262<bash> setsid() = fake) = 1262',),
+            ('1262<bash> openat(AT_FDCWD, "/dev/tty, O_RDWR) = -1 ENXIO',),
+            (resumed,),
+            (unfinished,),
+            (unfinished, unfinished, resumed),
+            (unfinished, '1262<bash> setsid() = 1262', resumed),
+            (unfinished, resumed.replace('1262', '1263')),
+            (unfinished, resumed.replace('openat resumed', 'ioctl resumed')),
+            (unfinished, resumed + ' trailing garbage'),
+            (unfinished, '1262<bash> +++ exited with 0 +++'),
+            (unfinished, '1263<sh> +++ killed by SIGKILL +++'),
+            (unfinished + ') = 0', '1262<bash> +++ killed by SIGKILL +++'),
+            (unfinished, '1262<bash> <... openat resumed> <unfinished ...>) = ?', resumed),
+            ('1262<bash> exit_group(1) = ?', '1262<bash> +++ exited with 0 +++'),
+            ('1262<bash> exit_group(1 <unfinished ...>', '1262<bash> +++ exited with 0 +++'),
+            ('1262<bash> exit_group(0 <unfinished ...>', '1263<sh> +++ exited with 0 +++'),
+            ('1262<bash> exit_group(0 <unfinished ...>', '1262<bash> +++ exited with 256 +++'),
+        ):
+            with self.subTest(lines=lines), self.assertRaisesRegex(ValueError, '^VM_PLAN_TRACE_INCOMPLETE '):
+                list(self.trace.calls(lines))
 
     def test_unchanged_snapshot_is_insufficient_when_engine_or_temp_effects_drift(self):
         read_only, summarize = self.trace.read_only, self.summarize
         self.assertTrue(read_only(True, summarize()))
         self.assertFalse(read_only(False, summarize()))
-        self.assertFalse(read_only(True, self.trace.effects([], self.socket, self.cids, {self.openssl})))
+        self.assertFalse(read_only(True, self.trace.effects([], self.socket, self.cids, self.readers)))
         posted = summarize(f'102 write(4<UNIX-STREAM:[111->222]>, "POST /containers/{self.cids[0]}/start HTTP/1.1\\r\\n", 99) = 99')
         self.assertEqual(posted['dockerOtherWrites'], 1)
         self.assertFalse(read_only(True, posted))
@@ -82,6 +191,265 @@ class PlanTraceTests(unittest.TestCase):
                             '104 write(1</tmp/#2>(deleted), "{}", 2) = 2')
         self.assertGreater(spooled['unexpectedFileEffects'], 0)
         self.assertFalse(read_only(True, spooled))
+
+    def test_descriptor_exec_uses_stat_identity_and_ignores_argv_zero(self):
+        prior_stat = '100 newfstatat(8</actual>,'
+        exec_prefix = '103 execve("/proc/100/fd/8", ["openssl",'
+        for owner, target, argv_zero, dev, ino, intervening, allowed in (
+            (100, '/proc/100/fd/8', 'different-name', 7, 21, [], True),
+            (103, '/proc/self/fd/8', 'different-name', 7, 21, [], True),
+            (100, '/proc/100/fd/8', self.openssl, 7, 22, [], False),
+            (100, '/proc/100/fd/8', self.openssl, 8, 21, [], False),
+            (100, '/proc/100/fd/8', self.openssl, 7, 21, ['100 close(8</actual>) = 0'], False),
+            (100, '/proc/100/fd/8', self.openssl, 7, 21, ['100 dup2(3</other>, 8</actual>) = 8</other>'], False),
+            (100, '/proc/100/fd/8', self.openssl, 7, 21,
+             ['100 dup2(3</other<nested>>, 8</actual>) = 8</other<nested>>'], False),
+            (100, '/proc/100/fd/9', self.openssl, 7, 21, [], False),
+        ):
+            with self.subTest(target=target, argv_zero=argv_zero, dev=dev, ino=ino, intervening=intervening):
+                descriptor = f'103 execve("{target}", ["{argv_zero}",'
+                observed = (f'{owner} newfstatat(8</actual>, "", {{st_dev=makedev(0, {dev}), st_ino={ino}, '
+                            'st_mode=S_IFREG|0755}, AT_EMPTY_PATH) = 0')
+                lines = []
+                for line in self.allowed:
+                    if line.startswith(prior_stat):
+                        continue
+                    if line.startswith(exec_prefix):
+                        lines.extend((observed, *intervening, line.replace(exec_prefix, descriptor)))
+                    else:
+                        lines.append(line)
+                result = self.trace.effects(lines, self.socket, self.cids, self.readers)
+                self.assertEqual(self.trace.read_only(True, result), allowed)
+
+    def test_anonymous_snapshot_writes_require_a_traced_memfd(self):
+        created = '103 memfd_create("ouf-g3-executable", MFD_ALLOW_SEALING) = 6</memfd:ouf-g3-executable>(deleted)'
+        written = '103 write(6</memfd:ouf-g3-executable>(deleted), "bytes", 5) = 5'
+        self.assertTrue(self.trace.read_only(True, self.summarize(created, written)))
+        self.assertFalse(self.trace.read_only(True, self.summarize(written)))
+
+    def test_receipt_reports_unexpected_effects_with_only_public_trace_metadata(self):
+        summary = self.summarize(
+            '100<python3.13> fstat(8</usr/bin/openssl>, {st_dev=makedev(0, 7), st_ino=21, st_mode=S_IFREG|0755}) = 0',
+            '110<python3.13> execve("/proc/100/fd/8", ["hidden-argv"], ["hidden-env"]) = 0',
+            '110<openssl> clone(child_stack=NULL, flags=CLONE_FILES|CLONE_THREAD) = 111<openssl>',
+            '111<openssl> write(4</tmp/hidden-name>, "hidden-payload", 14 <unfinished ...>',
+            '111<openssl> <... write resumed>) = 14',
+            '112<bash> execve("/usr/bin/bash", ["bash"], []) = 0',
+            '112<bash> openat(AT_FDCWD, "/dev/tty", O_RDWR) = -1 ENXIO (No such device or address)',
+            '112<hidden-comm> rename("/var/lib/g3-vm/pointer", "/hidden-destination") = 0',
+        )
+        self.assertEqual(self.summarize()['unexpectedFileEffectDetails'], [])
+        self.assertEqual(summary['unexpectedFileEffects'], 2)
+        self.assertCountEqual(summary['unexpectedFileEffectDetails'], [
+            {'syscall': 'write', 'path': '/tmp/<redacted>', 'pid': 111, 'comm': 'openssl',
+             'executableIdentity': {'device': 7, 'inode': 21}, 'returnValue': 14, 'errno': None},
+            {'syscall': 'rename', 'path': '/var/lib/g3-vm/pointer', 'destination': '<redacted>',
+             'pid': 112, 'comm': '<redacted>', 'executableIdentity': None, 'returnValue': 0, 'errno': None},
+        ])
+        self.assertEqual(summary['failedOpenDetails'], [
+            {'syscall': 'openat', 'path': '/dev/tty', 'pid': 112, 'comm': 'bash',
+             'executableIdentity': None, 'returnValue': -1, 'errno': 'ENXIO'},
+        ])
+        self.assertNotIn('hidden-', json.dumps(summary))
+        self.assertFalse(self.trace.read_only(True, summary))
+
+    def test_detached_launcher_probe_and_python_exec_are_attributed_across_vfork(self):
+        launcher = '/memfd:ouf-g3-observer'
+        python = '/memfd:ouf-g3-executable'
+        digest = 'a' * 64
+        result = self.summarize(
+            f'100 memfd_create("ouf-g3-observer", MFD_CLOEXEC|MFD_ALLOW_SEALING) = 9<{launcher}>(deleted)',
+            f'100 fstat(9<{launcher}>(deleted), {{st_dev=makedev(0, 7), st_ino=42, st_mode=S_IFREG|0500}}) = 0',
+            f'100 fcntl(9<{launcher}>(deleted), F_GET_SEALS) = 0xf (seals F_SEAL_SEAL|F_SEAL_SHRINK|F_SEAL_GROW|F_SEAL_WRITE)',
+            f'100 memfd_create("ouf-g3-executable", MFD_CLOEXEC) = 11<{python}>(deleted)',
+            f'100 fstat(11<{python}>(deleted), {{st_dev=makedev(0, 7), st_ino=43, st_mode=S_IFREG|0500}}) = 0',
+            '100 clone3({flags=CLONE_VM|CLONE_VFORK, exit_signal=SIGCHLD}, 88 <unfinished ...>',
+            f'1262 fcntl(9<{launcher}>(deleted), F_SETFD, 0) = 0',
+            f'1262 fcntl(11<{python}>(deleted), F_SETFD, 0) = 0',
+            '1262 execve("/proc/self/fd/9", ["live-observer", "observe"], []) = 0',
+            '100 <... clone3 resumed>) = 1262<9>',
+            '1262<9> openat(AT_FDCWD</root>, "/dev/tty", O_RDWR|O_NONBLOCK <unfinished ...>',
+            '1262<9> <... openat resumed>) = -1 ENXIO (No such device or address)',
+            '1262<9> execve("/proc/self/fd/11", ["python3"], []) = 0',
+            '1262<11> write(3</dev/tty<char 5:0>>, "x", 1) = 1',
+            launcher=(100, 9, 7, 42, digest),
+        )
+        self.assertEqual(result['failedOpenDetails'], [
+            {'syscall': 'openat', 'path': '/dev/tty', 'pid': 1262, 'comm': '9',
+             'executableIdentity': {'device': 7, 'inode': 42}, 'execTarget': launcher, 'executableSha256': digest,
+             'returnValue': -1, 'errno': 'ENXIO'},
+        ])
+        self.assertEqual(result['unexpectedFileEffectDetails'], [
+            {'syscall': 'write', 'path': '/dev/tty', 'pid': 1262, 'comm': '11',
+             'executableIdentity': {'device': 7, 'inode': 43}, 'returnValue': 1, 'errno': None},
+        ])
+        self.assertFalse(self.trace.read_only(True, result))
+
+    def test_cloexec_invalidates_inherited_identity_after_exec(self):
+        for name, args in (('fcntl', '11</python>, F_SETFD, FD_CLOEXEC) = 0'),
+                           ('close_range', '11, ~0U, CLOSE_RANGE_CLOEXEC) = 0')):
+            with self.subTest(name=name):
+                tables = self.trace.DescriptorTables()
+                tables.record_change('100', 'fstat',
+                                     '11</python>, {st_dev=makedev(0, 7), st_ino=43, st_mode=S_IFREG|0500}) = 0')
+                tables.record_change('100', 'fcntl', '11</python>, F_SETFD, 0) = 0')
+                tables.record_change('100', name, args)
+                self.assertEqual(tables.origin('100', 11), ((7, 43), None, None))
+                tables.record_change('100', 'execve', '"/bin/bash", ["bash"], []) = 0')
+                self.assertEqual(tables.origin('100', 11), (None, None, None))
+
+    def test_failed_opens_have_no_effect_but_successful_creates_and_writable_opens_do(self):
+        for call, path, error in (
+            ('openat(AT_FDCWD</root>, "/dev/tty", O_RDWR|O_TRUNC)', '/dev/tty', 'ENXIO'),
+            ('open("/private/file", O_RDWR|O_CREAT, 0600)', '/private/file', 'EACCES'),
+            ('openat2(AT_FDCWD, "/private/file", {flags=O_WRONLY}, 24)', '/private/file', 'EROFS'),
+            ('creat("/private/file", 0600)', '/private/file', 'ENOENT'),
+        ):
+            with self.subTest(call=call):
+                result = self.summarize(f'112 {call} = -1 {error} (redact-this)',
+                                        '112 open("O_WRONLY", O_RDONLY) = 6</other>')
+                self.assertTrue(self.trace.read_only(True, result))
+                detail, = result['failedOpenDetails']
+                self.assertEqual((detail['returnValue'], detail['errno']), (-1, error))
+                self.assertNotIn('redact-this', json.dumps(result))
+                result = self.summarize(f'112 {call} = 0<{path}>')
+                self.assertFalse(self.trace.read_only(True, result))
+                detail, = result['unexpectedFileEffectDetails']
+                self.assertEqual((detail['returnValue'], detail['errno']), (0, None))
+        for line in ('112 open("/dev/null", O_WRONLY|O_CREAT, 0600) = 6</dev/null>',
+                     '112 open("/private/file", O_WRONLY) = ? ERESTARTSYS (To be restarted)'):
+            self.assertFalse(self.trace.read_only(True, self.summarize(line)))
+
+    def test_only_attested_launcher_can_use_existing_open_exceptions(self):
+        launcher = '/memfd:ouf-g3-observer'
+        expected = (100, 9, 7, 42, 'a' * 64)
+        created = f'100 memfd_create("ouf-g3-observer", MFD_CLOEXEC|MFD_ALLOW_SEALING) = 9<{launcher}>(deleted)'
+        observed = f'100 fstat(9<{launcher}>(deleted), {{st_dev=makedev(0, 7), st_ino=42, st_mode=S_IFREG|0500}}) = 0'
+        repeated = f'100 fcntl(9<{launcher}>(deleted), F_GET_SEALS) = 0xf'
+        for proof, seals, intervening, path, device, verified, accepted in (
+            (expected, '0xf', [], '/dev/null', '1:3', True, True),
+            (expected, '0xf', [], '/dev/tty', '5:0', True, False),
+            (None, '0xf', [], '/dev/null', '1:3', False, False),
+            (expected, '0x1', [], '/dev/null', '1:3', False, False),
+            ((100, 9, 7, 43, expected[4]), '0xf', [], '/dev/null', '1:3', False, False),
+            ((101, 9, 7, 42, expected[4]), '0xf', [], '/dev/null', '1:3', False, False),
+            (expected, '0xf', [created, observed, repeated], '/dev/null', '1:3', False, False),
+        ):
+            with self.subTest(proof=proof, seals=seals, replaced=bool(intervening), path=path):
+                result = self.summarize(
+                    created, observed, f'100 fcntl(9<{launcher}>(deleted), F_GET_SEALS) = {seals}', *intervening,
+                    '1262 execve("/proc/100/fd/9", ["live-observer"], []) = 0',
+                    f'1262<9> openat(AT_FDCWD, "{path}", O_RDWR) = 10<{path}<char {device}>>',
+                    launcher=proof,
+                )
+                self.assertEqual(self.trace.read_only(True, result), accepted)
+                self.assertEqual(result['failedOpenDetails'], [])
+                if not accepted:
+                    detail, = result['unexpectedFileEffectDetails']
+                    self.assertEqual(detail['returnValue'], 10)
+                    self.assertEqual(detail.get('executableSha256'), expected[4] if verified else None)
+        for call in ('execve("/var/lib/g3-vm/live-observer", ["live-observer"], [])',
+                     'execveat(AT_FDCWD, "/var/lib/g3-vm/live-observer", ["live-observer"], [], 0)'):
+            result = self.summarize(f'1262 {call} = 0',
+                                    '1262 open("/dev/null", O_RDWR) = 10</dev/null<char 1:3>>', launcher=expected)
+            self.assertFalse(self.trace.read_only(True, result))
+
+    def test_stat_uses_the_returned_structure_even_with_a_lookalike_fd_path(self):
+        for name, prefix, suffix in (('fstat', '', ''), ('newfstatat', '"", ', ', AT_EMPTY_PATH')):
+            for path_inode, stat_inode in ((21, 22), (22, 21)):
+                with self.subTest(name=name, path_inode=path_inode, stat_inode=stat_inode):
+                    result = self.summarize(
+                        '100 openat(AT_FDCWD, "/tmp", O_RDWR|O_TMPFILE, 0600) = 3</tmp/#2>(deleted)',
+                        f'106 {name}(8</tmp/st_dev=makedev(0, 7), st_ino={path_inode}>, {prefix}'
+                        f'{{st_dev=makedev(0, 7), st_ino={stat_inode}, st_mode=S_IFREG|0755}}{suffix}) = 0',
+                        '106 execve("/proc/self/fd/8", ["reader"], []) = 0',
+                        '106 write(1</tmp/#2>(deleted), "extra", 5) = 5',
+                    )
+                    self.assertEqual(self.trace.read_only(True, result), stat_inode == 21)
+
+    def test_unshare_copies_the_descriptor_table_and_isolates_later_changes(self):
+        for unshare, target, allowed in (
+            ('CLONE_FILES) = 0', '/proc/self/fd/8', False),
+            ('CLONE_FILES) = 0', '/proc/110/fd/8', True),
+            ('CLONE_FILES) = -1 EPERM (Operation not permitted)', '/proc/self/fd/8', True),
+            ('CLONE_FILES|CLONE_FS) = 0', '/proc/111/fd/8', False),
+        ):
+            with self.subTest(unshare=unshare, target=target):
+                result = self.summarize(
+                    '100 openat(AT_FDCWD, "/tmp", O_RDWR|O_TMPFILE, 0600) = 3</tmp/#2>(deleted)',
+                    '110 fstat(8</old>, {st_dev=makedev(0, 7), st_ino=22, st_mode=S_IFREG|0755}) = 0',
+                    '110 clone(child_stack=NULL, flags=CLONE_FILES|SIGCHLD) = 111',
+                    f'111 unshare({unshare}',
+                    '110 close(8</old>) = 0',
+                    '110 fstat(8</approved>, {st_dev=makedev(0, 7), st_ino=21, st_mode=S_IFREG|0755}) = 0',
+                    f'111 execve("{target}", ["reader"], []) = 0',
+                    '111 write(1</tmp/#2>(deleted), "extra", 5) = 5',
+                )
+                self.assertEqual(self.trace.read_only(True, result), allowed)
+
+    def test_unshare_keeps_the_identity_already_seen_in_the_shared_table(self):
+        result = self.summarize(
+            '100 openat(AT_FDCWD, "/tmp", O_RDWR|O_TMPFILE, 0600) = 3</tmp/#2>(deleted)',
+            '110 fstat(8</approved>, {st_dev=makedev(0, 7), st_ino=21, st_mode=S_IFREG|0755}) = 0',
+            '110 clone(child_stack=NULL, flags=CLONE_FILES|SIGCHLD) = 111',
+            '111 unshare(CLONE_FILES) = 0',
+            '110 close(8</approved>) = 0',
+            '111 execveat(8</approved>, "", ["reader"], [], AT_EMPTY_PATH) = 0',
+            '111 write(1</tmp/#2>(deleted), "extra", 5) = 5',
+        )
+        self.assertTrue(self.trace.read_only(True, result))
+
+    def test_child_replaces_shared_descriptor_before_clone_returns(self):
+        for inode, replacement, accepted in (
+            (21, '111 dup2(3</other>, 8</approved>) = 8</other>', False),
+            (22, '111 fstat(8</approved>, {st_dev=makedev(0, 7), st_ino=21, st_mode=S_IFREG|0755}) = 0', True),
+        ):
+            with self.subTest(replacement=replacement):
+                result = self.summarize(
+                    '100 openat(AT_FDCWD, "/tmp", O_RDWR|O_TMPFILE, 0600) = 3</tmp/#2>(deleted)',
+                    f'110 fstat(8</original>, {{st_dev=makedev(0, 7), st_ino={inode}, st_mode=S_IFREG|0755}}) = 0',
+                    '110 clone(child_stack=NULL, flags=CLONE_FILES|SIGCHLD <unfinished ...>',
+                    replacement,
+                    '110 <... clone resumed>) = 111',
+                    '110 execve("/proc/self/fd/8", ["reader"], []) = 0',
+                    '110 write(1</tmp/#2>(deleted), "extra", 5) = 5',
+                )
+                self.assertEqual(self.trace.read_only(True, result), accepted)
+
+    def test_nft_stdout_spools_require_the_pinned_executable(self):
+        readers = self.readers | {(7, 42)}
+        for target, unexpected in (('/usr/sbin/nft', 9), ('/proc/100/fd/10', 0)):
+            with self.subTest(target=target):
+                lines = [*self.allowed,
+                         '100 newfstatat(10</usr/sbin/nft>, "", {st_dev=makedev(0, 0x7), st_ino=42, '
+                         'st_mode=S_IFREG|0755, st_nlink=1}, AT_EMPTY_PATH) = 0']
+                for pid, argv, chunks in ((201, '"tables"', 1), (202, '"table", "inet", "g3"', 2),
+                                          (203, '"table", "bridge", "g3"', 3)):
+                    spool = f'/tmp/#{pid}'
+                    lines.extend((f'100 openat(AT_FDCWD, "/tmp", O_RDWR|O_TMPFILE, 0600) = 3<{spool}>(deleted)',
+                                  f'{pid} execve("{target}", ["nft", "-j", "list", {argv}], []) = 0'))
+                    lines.extend([f'{pid} write(1<{spool}>(deleted), "json", 4) = 4'] * chunks)
+                result = self.trace.effects(lines, self.socket, self.cids, readers)
+                self.assertEqual(result['unexpectedFileEffects'], unexpected)
+                self.assertEqual(self.trace.read_only(True, result), unexpected == 0)
+
+    def test_path_exec_cannot_borrow_identity_from_post_trace_stat(self):
+        # The approved inode can be back at this pathname after a different
+        # executable has used it. The trace has no identity for that exec.
+        for pid in (103, 106):
+            with self.subTest(pid=pid):
+                result = self.summarize(
+                    '100 openat(AT_FDCWD, "/tmp", O_RDWR|O_TMPFILE, 0600) = 3</tmp/#2>(deleted)',
+                    f'{pid} execve("{self.openssl}", ["openssl"], []) = 0',
+                    f'{pid} write(1</tmp/#2>(deleted), "bad", 3) = 3',
+                )
+                self.assertEqual(result['unexpectedFileEffects'], 2)
+                self.assertFalse(self.trace.read_only(True, result))
+
+    def test_allowed_reader_does_not_authorize_another_writer_to_the_same_spool(self):
+        result = self.summarize('106 execve("/proc/self/fd/8", ["/usr/bin/openssl"], []) = 0',
+                                '106 write(1</tmp/#1>(deleted), "bad", 3) = 3')
+        self.assertFalse(self.trace.read_only(True, result))
 
     def test_docker_requests_through_socket_alias_are_counted(self):
         alias = '/run/docker.sock'
@@ -108,6 +476,318 @@ class PlanTraceTests(unittest.TestCase):
                                          '102 write(4<UNIX-STREAM:[333->444]>, "POST /example HTTP/1.1\\r\\n", 99) = 99')
                 self.assertEqual(summary['dockerOtherWrites'], 0)
                 self.assertTrue(self.trace.read_only(True, summary))
+
+
+class ComposeTraceTests(unittest.TestCase):
+    def test_terminated_write_remains_in_compose_write_scope(self):
+        self.enterContext(patch.object(sys, 'path', [str(VM / 'g3'), str(VM.parents[1]), *sys.path]))
+        import compose_site
+
+        self.enterContext(patch.object(compose_site, 'Path', PurePosixPath))
+        trace = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'compose.trace'
+        write = '412   write(4</outside/unexpected>, "bytes", 5 <unfinished ...>\n'
+        trace.write_text(write + '412   +++ killed by SIGKILL +++\n', encoding='ascii')
+        self.assertEqual(list(compose_site.trace_writes(trace)), [PurePosixPath('/outside/unexpected')])
+        trace.write_text(write, encoding='ascii')
+        with self.assertRaisesRegex(ValueError, 'VM_PLAN_TRACE_INCOMPLETE pid=412 syscall=write line=1'):
+            list(compose_site.trace_writes(trace))
+
+    def test_write_without_closed_descriptor_annotation_is_rejected(self):
+        self.enterContext(patch.object(sys, 'path', [str(VM / 'g3'), str(VM.parents[1]), *sys.path]))
+        import compose_site
+
+        self.enterContext(patch.object(compose_site, 'Path', PurePosixPath))
+        trace = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'compose.trace'
+        trace.write_text('412   write(4</outside/unexpected, "bytes", 5) = 5\n', encoding='ascii')
+        with self.assertRaisesRegex(ValueError, 'VM_UNPARSED_WRITE'):
+            list(compose_site.trace_writes(trace))
+        trace.write_text('412   write(4<pipe:[123]>, "bytes", 5) = 5\n', encoding='ascii')
+        self.assertEqual(list(compose_site.trace_writes(trace)), [])
+
+    def test_only_mutations_of_traced_snapshots_are_exempt(self):
+        self.enterContext(patch.object(sys, 'path', [str(VM / 'g3'), str(VM.parents[1]), *sys.path]))
+        import compose_site
+
+        self.enterContext(patch.object(compose_site, 'Path', PurePosixPath))
+        trace_writes = compose_site.trace_writes
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        trace = root / 'compose.trace'
+        launcher = '/memfd:ouf-g3-observer'
+        executable = '/memfd:ouf-g3-executable'
+        trace.write_text(
+            f'100 memfd_create("ouf-g3-observer", MFD_CLOEXEC|MFD_ALLOW_SEALING) = 4<{launcher}>(deleted)\n'
+            f'100 write(4<{launcher}>(deleted), "bytes", 5) = 5\n'
+            f'100 fchmod(4<{launcher}>(deleted), 0500) = 0\n'
+            f'100 memfd_create("ouf-g3-executable", MFD_CLOEXEC|MFD_ALLOW_SEALING) = 6<{executable}>(deleted)\n'
+            f'100 write(6<{executable}>(deleted), "bytes", 5) = 5\n'
+            f'100 fchmod(6<{executable}>(deleted), 0500) = 0\n'
+            '100 openat(AT_FDCWD, "/scratch", O_RDWR|O_TMPFILE, 0600) = 8</scratch/#123>(deleted)\n'
+            '100 write(8</scratch/#123>(deleted), "OpenSSL version", 15) = 15\n'
+            '100 write(1</outside/unexpected>, "bytes", 5) = 5\n', encoding='ascii')
+        self.assertCountEqual(trace_writes(trace), map(PurePosixPath, ('/scratch', '/scratch/#123', '/outside/unexpected')))
+
+        with trace.open('a', encoding='ascii') as stream:
+            stream.write(f'101 write(6<{executable}>(deleted), "bytes", 5) = 5\n'
+                         f'101 memfd_create("ouf-g3-observer", MFD_ALLOW_SEALING) = 4<{launcher}>(deleted)\n'
+                         f'101 close(4<{launcher}>(deleted)) = 0\n'
+                         f'101 write(4<{launcher}>(deleted), "bytes", 5) = 5\n')
+        self.assertCountEqual(trace_writes(trace), map(PurePosixPath, (
+            '/scratch', '/scratch/#123', '/outside/unexpected', executable, launcher)))
+
+    def test_shared_memfd_exemption_is_invalidated_by_another_task(self):
+        self.enterContext(patch.object(sys, 'path', [str(VM / 'g3'), str(VM.parents[1]), *sys.path]))
+        import compose_site
+
+        self.enterContext(patch.object(compose_site, 'Path', PurePosixPath))
+        trace = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'compose.trace'
+        executable = '/memfd:ouf-g3-executable'
+        for split, replaced, expected in (
+            ('', f'101 write(6<{executable}>(deleted), "setup", 5) = 5\n', []),
+            ('', f'101 dup3(8, 6<{executable}>(deleted), O_CLOEXEC) = 6<{executable}>(deleted)\n', [executable]),
+            ('', f'101 close(6<{executable}>(deleted)) = 0\n', [executable]),
+            ('', '101 memfd_create("other", MFD_ALLOW_SEALING) = 6</memfd:other>(deleted)\n', [executable]),
+            ('', f'101 fcntl(8, F_DUPFD_CLOEXEC, 6) = 6<{executable}>(deleted)\n', [executable]),
+            ('', f'101 openat(AT_FDCWD, "/proc/self/fd/8", O_RDONLY) = 6<{executable}>(deleted)\n', [executable]),
+            ('', '101 close_range(6, ~0U, 0) = 0\n', [executable]),
+            ('', '101 close_range(6, ~0U, CLOSE_RANGE_CLOEXEC) = 0\n', []),
+            ('', '101 dup3(8, 6, O_CLOEXEC) = -1 EBADF (Bad file descriptor)\n', []),
+            ('101 unshare(CLONE_FILES) = 0\n', f'101 close(6<{executable}>(deleted)) = 0\n', []),
+            ('101 close_range(7, ~0U, CLOSE_RANGE_UNSHARE) = 0\n',
+             f'101 close(6<{executable}>(deleted)) = 0\n', []),
+        ):
+            with self.subTest(split=split, replaced=replaced):
+                trace.write_text(
+                    f'100 memfd_create("ouf-g3-executable", MFD_ALLOW_SEALING) = 6<{executable}>(deleted)\n'
+                    '100 clone(child_stack=NULL, flags=CLONE_FILES|SIGCHLD <unfinished ...>\n'
+                    f'{split}{replaced}'
+                    '100 <... clone resumed>) = 101\n'
+                    f'100 write(6<{executable}>(deleted), "later", 5) = 5\n', encoding='ascii')
+                self.assertEqual(list(compose_site.trace_writes(trace)), list(map(PurePosixPath, expected)))
+
+
+class NativeLaunchTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.object(sys, 'path', [str(VM / 'g3'), str(VM.parents[1]), *sys.path]))
+        self.enterContext(patch.object(sys, 'argv', []))
+
+    def test_native_test_hooks_preserve_the_verified_python_launch(self):
+        import issuer_cut
+        import window_start
+        from tools.semantic_g3_window.controllers import Commands
+
+        commands = Commands(None, 42)
+        ref = {'path': '/usr/bin/python3', 'sha256': 'a' * 64}
+        binary = Mock(**{'fileno.return_value': 81})
+        self.enterContext(patch('tools.semantic_g3_window.controllers.verified_executable',
+                                return_value=nullcontext((binary, ref['sha256']))))
+        run = self.enterContext(patch.object(commands, 'run', return_value=b'{}'))
+        root = '/vm'
+        script = '/delivery/scripts/g3-window.py'
+        for fixture, entry, name, apply, unchanged, prefix in (
+            (issuer_cut, lambda: issuer_cut.driver_at_claim(root, script), issuer_cut.ISSUER,
+             ['--apply'], ['--plan'], ['issuer', root, '100']),
+            (window_start, lambda: window_start.driver(script, ['apply', 'start']), window_start.OPERATE,
+             ['--plan', '--action', 'start'], ['--apply', '--action', 'stop'], ['operate']),
+        ):
+            target = Path('/delivery/scripts') / name
+            wrapper = fixture.__file__
+
+            def execute(*_, **__):
+                for flags in (apply, unchanged):
+                    commands.run_bound(ref, ['-I', '-B', target, *flags], pass_fds=(14,), allow_held=True)
+
+            with self.subTest(script=name), patch.object(fixture.runpy, 'run_path', side_effect=execute), \
+                    patch.object(issuer_cut.os, 'getpid', return_value=100):
+                run.reset_mock()
+                entry()
+                wrapped, original = run.call_args_list
+                for call, expected in ((wrapped, [wrapper, *prefix, target, *apply]),
+                                       (original, [target, *unchanged])):
+                    argv, = call.args
+                    self.assertEqual(argv[:2], ['/bin/bash', '-c'])
+                    self.assertEqual(argv[3:], [ref['path'], '/proc/self/fd/81', '-I', '-B', *expected])
+                    self.assertEqual(call.kwargs, {'pass_fds': (14, 81), 'allow_held': True})
+
+    def test_guest_observer_retains_version_checks_and_executes_openssl_by_descriptor(self):
+        import live_observer
+        from tools.semantic_lease_kernel_migration import g3_observer
+
+        config = {'path': '/vm/observer.json', 'sha256': 'a' * 64}
+        openssl = {'path': '/usr/bin/openssl', 'sha256': 'b' * 64, 'version': '3.0.1'}
+        verifier = live_observer.mandates.MandateAuthenticator
+        binary_open = False
+
+        @contextmanager
+        def verify_binary(*args, **kwargs):
+            nonlocal binary_open
+            binary_open = True
+            try:
+                yield SimpleNamespace(fileno=lambda: 12), openssl['sha256']
+            finally:
+                binary_open = False
+
+        def observe(args):
+            self.assertTrue(binary_open)
+            self.assertEqual(args, ['--configuration', config['path'], '--configuration-sha256',
+                                    config['sha256'], 'observe', 'head'])
+            fixture = live_observer.mandates.MandateAuthenticator
+            self.assertEqual(fixture.__new__(fixture).executable(), '/proc/100/fd/12')
+            return 0
+
+        _, _, _, entry, *args = live_observer.pinned_observer_args(config)
+        raw = live_observer.api.canonical({'opensslBinding': openssl})
+        with (patch.object(sys, 'argv', ['-c', *args, 'observe', 'head']),
+              patch.object(live_observer.api, 'private', return_value=raw) as custody,
+              patch.object(live_observer, 'verified_executable', side_effect=verify_binary) as verified,
+              patch.object(live_observer.os, 'getpid', return_value=100),
+              patch.object(verifier, 'executable', return_value=openssl['path']) as legacy,
+              patch.object(g3_observer, 'main', side_effect=observe), self.assertRaises(SystemExit) as result):
+            exec(entry, {})
+        self.assertEqual(result.exception.code, 0)
+        self.assertIs(live_observer.mandates.MandateAuthenticator, verifier)
+        custody.assert_called_once_with(config['path'], config['sha256'])
+        verified.assert_called_once_with(openssl, limit=64_000_000, snapshot=False)
+        legacy.assert_called_once_with()
+
+    def test_traced_reconcile_pipes_pinned_nft_without_changing_the_reader_checks(self):
+        import live_observer
+
+        path, digest = '/usr/sbin/nft', 'a' * 64
+        launcher_digest = 'b' * 64
+        launcher = (100, 9, 7, 42)
+        binary = Mock(**{'fileno.return_value': 12})
+        legacy = live_observer.api
+        locks = live_observer.locks
+        listing = legacy.canonical({'nftables': [{'table': {'family': f, 'name': 'g3'}} for f in ('inet', 'bridge')]})
+
+        def capture(argv, fd, inherited, env, **kwargs):
+            self.assertEqual(argv[:3], [path, '-j', 'list'])
+            self.assertEqual((fd, inherited), (12, ()))
+            self.assertEqual(env, {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LC_ALL': 'C'})
+            self.assertEqual(kwargs, {'timeout': 30, 'limit': 8_388_608, 'reason': 'BOUNDED_COMMAND_FAILED'})
+            return listing
+
+        def reconcile():
+            self.assertEqual(set(legacy.tables({'path': path, 'sha256': digest}, 'g3')), {'inet', 'bridge'})
+            self.assertEqual(legacy.command({'path': '/usr/bin/other'}, ['version']), b'fallback')
+            self.assertEqual(locks.launch('/vm/launcher', 9, 'head', (3, 4), python_fd=11), b'{}')
+            print('{}')
+            return 0
+
+        with (patch.object(legacy, 'executable', side_effect=lambda path, _: path) as check,
+              patch.object(legacy, 'command', return_value=b'fallback') as fallback,
+              patch.object(live_observer, 'capture_bounded', side_effect=capture) as executed,
+              patch.object(live_observer, 'verified_executable', return_value=nullcontext((binary, digest))) as verified,
+              patch.object(locks, 'launch', return_value=b'{}') as launch,
+              patch.object(live_observer, 'sealed_launcher_identity', return_value=launcher) as seal,
+              patch.object(live_observer.os, 'fstat') as fstat,
+              patch.object(live_observer.g3_reconcile, 'main', side_effect=reconcile),
+              redirect_stdout(StringIO()) as output):
+            self.assertEqual(live_observer.plan_with_pinned_nft(path, digest, launcher_digest), 0)
+            self.assertIs(legacy.command, fallback)
+        self.assertEqual(json.loads(output.getvalue()), {'receipt': {}, 'launcher': list(launcher)})
+        fallback.assert_called_once_with({'path': '/usr/bin/other'}, ['version'], None)
+        self.assertEqual(verified.call_args_list, [unittest.mock.call({'path': path, 'sha256': digest}, snapshot=False)] * 3)
+        self.assertEqual(check.call_args_list, [unittest.mock.call(path, digest)] * 6)
+        self.assertEqual([call.args[0][3:] for call in executed.call_args_list],
+                         [['tables'], ['table', 'inet', 'g3'], ['table', 'bridge', 'g3']])
+        fstat.assert_called_once_with(11)
+        seal.assert_called_once_with(9, launcher_digest)
+        launch.assert_called_once_with('/vm/launcher', 9, 'head', (3, 4), python_fd=11)
+
+    def test_launcher_identity_requires_write_seals_and_the_expected_digest(self):
+        import live_observer
+
+        raw = b'#!/bin/bash\nexit 0\n'
+        expected = hashlib.sha256(raw).hexdigest()
+        info = SimpleNamespace(st_mode=stat.S_IFREG | 0o500, st_size=len(raw), st_dev=7, st_ino=42)
+        fcntl = SimpleNamespace(F_GET_SEALS=1034, fcntl=Mock())
+        with (patch.dict(sys.modules, {'fcntl': fcntl}), patch.object(os, 'fstat', return_value=info),
+              patch.object(os, 'pread', return_value=raw, create=True) as read):
+            fcntl.fcntl.return_value = 0x7
+            with self.assertRaisesRegex(ValueError, 'VM_PLAN_LAUNCHER_UNPROVEN'):
+                live_observer.sealed_launcher_identity(9, expected)
+            read.assert_not_called()
+            fcntl.fcntl.return_value = 0xf
+            with self.assertRaisesRegex(ValueError, 'VM_PLAN_LAUNCHER_UNPROVEN'):
+                live_observer.sealed_launcher_identity(9, '0' * 64)
+            self.assertEqual(live_observer.sealed_launcher_identity(9, expected), (os.getpid(), 9, 7, 42))
+            read.assert_called_with(9, len(raw) + 1, 0)
+
+    @unittest.skipUnless(sys.platform == 'linux' and hasattr(os, 'memfd_create'), 'requires Linux memfd and PTY')
+    def test_real_sealed_launcher_cannot_open_callers_controlling_tty(self):
+        import errno
+        import pty
+
+        probe = '''
+import errno, json, os
+try:
+    fd = os.open('/dev/tty', os.O_RDWR | os.O_NONBLOCK)
+except OSError as error:
+    returned, status = -1, errno.errorcode[error.errno]
+else:
+    returned, status = fd, None
+    os.close(fd)
+print(json.dumps([returned, status, os.getsid(0) == os.getpid(), [os.isatty(fd) for fd in range(3)]]))
+'''
+        caller = r'''
+import fcntl, hashlib, os, shlex, sys, termios
+sys.path[:0] = sys.argv[1:3]
+from live_observer import sealed_launcher_identity, locks
+from tools.semantic_lease_kernel_migration.site_composer import executable_snapshot, seal_executable
+fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+os.close(os.open('/dev/tty', os.O_RDWR | os.O_NOCTTY))
+raw = ('#!/bin/bash\nif { exec 3<>/dev/tty; } 2>/dev/null; then exit 78; fi\n'
+       + 'exec ' + shlex.join([sys.executable, '-I', '-B', '-c', sys.argv[3]]) + '\n').encode()
+with executable_snapshot('ouf-g3-observer') as snapshot:
+    snapshot.write(raw)
+    seal_executable(snapshot)
+    fd = snapshot.fileno()
+    assert sealed_launcher_identity(fd, hashlib.sha256(raw).hexdigest())[:2] == (os.getpid(), fd)
+    sys.stdout.buffer.write(locks.launch('/vm/launcher', fd, 'head', ()))
+'''
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        raw = subprocess.check_output([sys.executable, '-I', '-B', '-c', caller, str(VM / 'g3'),
+                                       str(VM.parents[1]), probe], stdin=slave, start_new_session=True, timeout=15)
+        self.assertEqual(json.loads(raw), [-1, errno.errorcode[errno.ENXIO], True, [False] * 3])
+
+    def test_traced_plan_and_launcher_detach_from_the_terminal(self):
+        import live_observer
+
+        config = {name: {'path': f'/usr/bin/{name}'} for name in ('opensslBinding', 'docker', 'systemctl')}
+        config['dockerSocket'] = 'unix:///var/run/docker.sock'
+        approved = {(7, 42)}
+        launcher_sha256 = 'b' * 64
+
+        def trace(argv, **kwargs):
+            self.assertEqual(kwargs, {'timeout': 120, 'start_new_session': True, 'stdin': subprocess.DEVNULL,
+                                      'stderr': subprocess.PIPE})
+            self.assertEqual(argv[:3], ['strace', '-f', '-q'])
+            self.assertEqual(argv[argv.index('--pointer') - 1], launcher_sha256)
+            Path(argv[argv.index('-o') + 1]).write_text('trace\n', encoding='ascii')
+            return b'{"launcher":[100,9,7,42],"receipt":{}}'
+
+        with (tempfile.TemporaryDirectory() as root, patch.object(live_observer, 'ROOT', Path(root)),
+              patch.object(live_observer, 'load', return_value=config),
+              patch.object(live_observer.plan_trace, 'pinned_reader_identities', return_value=nullcontext(approved)),
+              patch.object(live_observer.plan_trace, 'effects', return_value={'ok': True}) as effects,
+              patch.object(live_observer.subprocess, 'check_output', side_effect=trace)):
+            self.assertEqual(live_observer.traced_plan({'nftPath': '/usr/sbin/nft', 'nftSha256': 'a' * 64,
+                                                       'reconcileObserver': {'sha256': launcher_sha256}},
+                                                       'pointer', 'guard', ('cid',)), ({}, {'ok': True}))
+        self.assertEqual(effects.call_args.args[1:], ('/var/run/docker.sock', ('cid',), approved,
+                                                      (100, 9, 7, 42, launcher_sha256)))
+        locks = live_observer.locks
+        with (patch.object(locks.subprocess, 'Popen', return_value=Mock(returncode=0)) as popen,
+              patch.object(locks, 'read_output', return_value=b'{}')):
+            self.assertEqual(locks.launch('/vm/launcher', 9, 'head', (), python_fd=11), b'{}')
+        options = popen.call_args.kwargs
+        self.assertEqual(options['executable'], '/proc/self/fd/9')
+        self.assertTrue(options['start_new_session'])
+        self.assertEqual((options['stdin'], options['stdout'], options['stderr']),
+                         (subprocess.DEVNULL, subprocess.PIPE, subprocess.DEVNULL))
 
 
 class ReceiptTests(unittest.TestCase):

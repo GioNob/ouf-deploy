@@ -8,8 +8,8 @@ import time
 
 from tools.semantic_authority_mandates import mandates
 from tools.semantic_provider_operation import authorization, supersede_gate
-from tools.semantic_provider_r3 import lease_kernel_g3, operate
-
+from tools.semantic_provider_r3 import lease_kernel_g3
+from .site_composer import execute_bounded
 from . import boot_dispatcher as boot, g3_journal as journal, g3_observer_locks as locks
 
 FIELDS = {'pointer', 'guardLock', 'installRoot', 'wrapper', 'anchorBinding', 'mandateRoot',
@@ -73,9 +73,9 @@ def docker_stopped(config, roles):
     template = ('{"Id":{{json .Id}},"State":{{json .State}},"RestartCount":{{json .RestartCount}},'
                 '"RestartPolicy":{{json .HostConfig.RestartPolicy.Name}}}')
     binary = config['docker']
-    boot.ancestors(binary['path'])
-    raw = operate.command(binary['path'], binary['sha256'],
-                          ['--host', socket, 'inspect', '--type', 'container', '--format', template, *cids], 10)
+    args = ['--host', socket, 'inspect', '--type', 'container', '--format',
+            template, *cids]
+    raw = execute_bounded(binary, args, timeout=10, limit=131_072)
     rows = [boot.document(line) for line in raw.splitlines()]
     boot.need([row['Id'] for row in rows] == cids, COHORT)
     for row in rows:
@@ -115,7 +115,7 @@ def supervisor_process(config, cfg, epochs):
     expected = {'Id': unit, 'LoadState': 'loaded', 'ActiveState': 'active', 'SubState': 'running',
                 'NeedDaemonReload': 'no'}
     keys = (*expected, 'MainPID', 'InvocationID', 'ExecMainStartTimestampMonotonic')
-    raw = boot.command(config['systemctl'], ['show', '--all', *(f'--property={key}' for key in keys), '--', unit])
+    raw = execute_bounded(config['systemctl'], ['show', '--all', *(f'--property={key}' for key in keys), '--', unit])
     pairs = [line.split('=', 1) for line in raw.decode('ascii').splitlines()]
     values = dict(pairs)
     boot.need(len(pairs) == len(keys) and values.keys() == set(keys)

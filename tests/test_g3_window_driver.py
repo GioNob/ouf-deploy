@@ -15,7 +15,8 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from tools.semantic_g3_window import cli, driver as D
-from tools.semantic_g3_window.controllers import (RUN_DELIVERY, delivery_file, exit_record, plan_body, responses)
+from tools.semantic_g3_window.controllers import (Commands, RUN_DELIVERY, delivery_file, exit_record, plan_body,
+                                                  responses)
 from tools.semantic_g3_window.host import Host, I, ISSUED, OPERATED, T, UPGRADED
 from tools.semantic_lease_kernel_migration.native_g3 import NativeG3
 
@@ -881,9 +882,10 @@ class Custody(unittest.TestCase):
         host.commands, host.checkout, host.pointer, host.pin = None, self.root, self.root / "pointer", "abc"
         with patch("tools.semantic_g3_window.host.O.require_open"), \
                 patch("tools.semantic_g3_window.host.pinned_tool", return_value=nullcontext((lambda _: b"{}", 0))), \
-                patch.object(host, "application"), patch.object(D.B, "executable"), \
+                patch.object(host, "application"), \
                 patch.object(host, "config", return_value={"systemctl": {"path": "test", "sha256": "seal"}}), \
-                patch.object(host, "read_command", side_effect=[b"abc\n", b"NeedDaemonReload=no\n" * 3]), \
+                patch.object(host, "read_command", return_value=b"abc\n"), \
+                patch.object(host, "read_bound", return_value=b"NeedDaemonReload=no\n" * 3), \
                 patch.object(host, "technical", return_value={**expected, "adapter": 39}), \
                 self.assertRaisesRegex(D.Held, "BASELINE_EPOCH_CHANGED"):
             host.preflight({}, self.root, live)
@@ -905,21 +907,38 @@ class Custody(unittest.TestCase):
 
     def test_delivery_host_passes_the_verified_descriptor_to_the_child(self):
         host = Host.__new__(Host)
-        host.root, host.checkout, host.pin, host.python = self.root, self.root, "a" * 40, sys.executable
+        host.root, host.checkout, host.pin = self.root, self.root, "a" * 40
+        host.python_ref = {"path": sys.executable, "sha256": "b" * 64}
         calls = []
 
-        def run(argv, **kwargs):
-            calls.append((argv, kwargs))
+        def run_bound(ref, argv, **kwargs):
+            calls.append((ref, argv, kwargs))
             return b"{}"
 
-        host.commands = SimpleNamespace(run=run)
+        host.commands = SimpleNamespace(run_bound=run_bound)
         with patch("tools.semantic_g3_window.host.pinned_tool", return_value=nullcontext((None, 42))), \
                 patch("tools.semantic_g3_window.host.J.make_directory"), \
                 patch("tools.semantic_g3_window.host.verify_delivery"):
             host.execute({}, {"step": "delivery", "controller": {}}, self.root, {})
-        [(argv, options)] = calls
-        self.assertEqual(argv[:6], [host.python, "-I", "-B", "-c", RUN_DELIVERY, 42])
+        [(ref, argv, options)] = calls
+        self.assertEqual(ref, host.python_ref)
+        self.assertEqual(argv[:5], ["-I", "-B", "-c", RUN_DELIVERY, 42])
         self.assertEqual(options, {"pass_fds": (42,)})
+
+    def test_bound_command_passes_executable_and_existing_descriptors_to_timeout(self):
+        commands = Commands(None, 11)
+        ref = {"path": "/usr/bin/docker", "sha256": "b" * 64}
+        binary = Mock()
+        binary.fileno.return_value = 81
+        with patch("tools.semantic_g3_window.controllers.verified_executable",
+                   return_value=nullcontext((binary, ref["sha256"]))) as verify, \
+                patch.object(commands, "run", return_value=b"[]") as run:
+            self.assertEqual(commands.run_bound(ref, ["inspect", "cid"], pass_fds=(42,), before_open=True), b"[]")
+        verify.assert_called_once_with(ref)
+        argv, = run.call_args.args
+        self.assertEqual(argv[:2], ["/bin/bash", "-c"])
+        self.assertEqual(argv[3:], [ref["path"], "/proc/self/fd/81", "inspect", "cid"])
+        self.assertEqual(run.call_args.kwargs, {"pass_fds": (42, 81), "before_open": True})
 
     @unittest.skipUnless(sys.platform == "linux" and os.geteuid() == 0, "Linux root descriptor custody")
     def test_delivery_executes_the_verified_descriptor_after_path_replacement(self):

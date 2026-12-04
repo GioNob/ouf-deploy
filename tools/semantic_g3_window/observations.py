@@ -8,7 +8,8 @@ from tools.semantic_authority_mandates import mandates
 from tools.semantic_lease_kernel_migration import boot_dispatcher as B, g3_contract as G, g3_journal as J
 from tools.semantic_lease_kernel_migration.boot_runner_v3 import _replay_current
 from tools.semantic_lease_kernel_migration.g3_install_profile import read_nft_profile
-from tools.semantic_lease_kernel_migration.site_composer import file_hash, generation_scope, live_cgroups
+from tools.semantic_lease_kernel_migration.site_composer import (file_hash, generation_scope, live_cgroups,
+                                                                verified_executable)
 from tools.semantic_provider_c.probe import g3_journal, publication
 from tools.semantic_provider_operation import authorization as A
 
@@ -67,9 +68,7 @@ def live(pointer, wrapper, config, chain, run, pending=None):
     ptr, receipt, owner = selected(pointer)
     row = journal(owner)
     cids = {r: v["containerId"] for r, v in head["authorization"]["roles"].items()}
-    docker = config["docker"]
-    raw = run([B.executable(docker["path"], docker["sha256"]), "--host", config["dockerSocket"],
-               "inspect", *cids.values()])
+    raw = run(config["docker"], ["--host", config["dockerSocket"], "inspect", *cids.values()])
     containers = {v["Id"]: v for v in B.document(raw)}
     require(set(containers) == set(cids.values()), "COHORT_CIDS_CHANGED")
     roles = {}
@@ -114,10 +113,9 @@ def sample_nft(pointer, baseline, run):
         row = journal(owner)
         require(row["state"] == "LEASE_READY" and row["leaseAuthorized"] is True, "NFT_REVIEW_LEASE")
         nft = baseline["nft"]
-        profile = read_nft_profile(nft["path"], nft["sha256"])
-        executable = B.executable(nft["path"], nft["sha256"])
-        pair = {family: B.document(run([executable, "-j", "list", "table", family,
-                                        owner["kernel"]["tableName"]])) for family in ("inet", "bridge")}
+        profile = read_nft_profile(nft["path"], nft["sha256"], run=run)
+        pair = {family: B.document(run(nft, ["-j", "list", "table", family, owner["kernel"]["tableName"]]))
+                for family in ("inet", "bridge")}
         _, handles, members = G._project(pair, profile, live=True, empty=False)
         for sets in members.values():
             require(any(elements for _, elements in sets.values()), "NFT_REVIEW_EMPTY")
@@ -213,7 +211,8 @@ def baseline(site, pointer, expected):
         require({role: row[1] for role, row in leaves.items()} == profile["cohortCgroups"],
                 "BASELINE_CGROUP_DRIFT")
         nft = {"path": owner["nftPath"], "sha256": owner["nftSha256"]}
-        B.executable(nft["path"], nft["sha256"])
+        with verified_executable(nft, snapshot=False):
+            pass
         base = read(site["baseInputs"])
         anchor = read(read(base["files"]["settings"])["anchorBinding"])
         read(anchor["authorityProfile"])

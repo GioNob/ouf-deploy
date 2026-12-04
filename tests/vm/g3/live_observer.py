@@ -1,11 +1,15 @@
 """Disposable signed R3 inputs for the live observer on the VM."""
+from contextlib import redirect_stdout
+from io import StringIO
+import os
 from pathlib import Path
-import shlex
 import shutil
+from stat import S_ISREG
 import subprocess
 import sys
 import time
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 from observe import G3_STATUS, ROOT, ROLES, SUPERVISOR, boot_id, command, load, snapshot
 import plan_trace
@@ -13,6 +17,7 @@ from signing import generate_key
 from tools.semantic_authority_mandates import mandates
 from tools.semantic_lease_kernel_migration import boot_dispatcher as api, g3_contract as g, g3_reconcile
 from tools.semantic_lease_kernel_migration import g3_observer_locks as locks
+from tools.semantic_lease_kernel_migration.site_composer import capture_bounded, observer_script, verified_executable
 from tools.semantic_provider_operation import authorization as a
 from tools.semantic_provider_r3 import install_common as i
 
@@ -61,9 +66,32 @@ def stage(owner, cids):
                             'operationLockFiles': [str(REGISTRY / cid / 'operation.lock') for cid in cids.values()]}
 
 
-def wrapper(path, argv):
-    api.write_once(path, ('#!/bin/sh\nexec ' + shlex.join(argv) + ' "$@"\n').encode('ascii'))
-    path.chmod(0o755)
+def observer_args(config):
+    return ['-I', '-B', str(SOURCE / 'scripts/observe-semantic-lease-kernel-g3.py'),
+            '--configuration', config['path'], '--configuration-sha256', config['sha256']]
+
+
+def pinned_observer_args(config):
+    entry = ('import sys; sys.path[:0] = sys.argv[1:3]; '
+             'from live_observer import observe_with_pinned_openssl; '
+             'raise SystemExit(observe_with_pinned_openssl(*sys.argv[3:]))')
+    return ['-I', '-B', '-c', entry, str(ROOT), str(SOURCE), config['path'], config['sha256']]
+
+
+def observe_with_pinned_openssl(config_path, config_digest, *args):
+    from tools.semantic_lease_kernel_migration import g3_observer
+
+    config = api.document(api.private(config_path, config_digest))
+    # Keep the real verifier and its budget checks. The legacy version probe
+    # needs a procfd exec so the trace can identify the writer of its spool.
+    with verified_executable(config['opensslBinding'], limit=64_000_000, snapshot=False) as (binary, _):
+        class FixtureAuthenticator(mandates.MandateAuthenticator):
+            def executable(self):
+                super().executable()
+                return f'/proc/{os.getpid()}/fd/{binary.fileno()}'
+
+        with patch.object(mandates, 'MandateAuthenticator', FixtureAuthenticator):
+            return g3_observer.main(['--configuration', config_path, '--configuration-sha256', config_digest, *args])
 
 
 def sign(config, key, payload, destination, *, key_ref=KEY_REF):
@@ -130,9 +158,8 @@ def publish(config, anchor, owner, footprint, cids):
                       'publicKey': public.hex(), 'state': 'ACTIVE',
                       'notBefore': now - 60, 'expiresAt': now + 3600}]})
         config_ref = put(CONFIG, config)
-        wrapper(LAUNCHER, [python['path'], '-I', '-B',
-                           str(SOURCE / 'scripts/observe-semantic-lease-kernel-g3.py'),
-                           '--configuration', config_ref['path'], '--configuration-sha256', config_ref['sha256']])
+        api.write_once(LAUNCHER, observer_script(python, pinned_observer_args(config_ref)))
+        LAUNCHER.chmod(0o755)
         owner.update(reconcileObserver=bind(LAUNCHER))
         owner_ref = put(ROOT / 'owner', owner)
         entry = bind(ROOT / 'scenario.py')
@@ -190,20 +217,80 @@ def terminal_records(active):
         put(slot / 'current', {'epoch': 1, 'journalSha256': raw['sha256']})
 
 
+def sealed_launcher_identity(fd, expected_sha256):
+    import fcntl
+
+    info = os.fstat(fd)
+    error = 'VM_PLAN_LAUNCHER_UNPROVEN'
+    api.need(S_ISREG(info.st_mode) and 0 < info.st_size <= locks.MAX_LAUNCHER_BYTES, error)
+    seals = fcntl.fcntl(fd, fcntl.F_GET_SEALS)
+    api.need(seals & plan_trace.REQUIRED_SEALS == plan_trace.REQUIRED_SEALS, error)
+    raw = os.pread(fd, info.st_size + 1, 0)
+    api.need(len(raw) == info.st_size and api.sha(raw) == expected_sha256, error)
+    return os.getpid(), fd, info.st_dev, info.st_ino
+
+
+def plan_with_pinned_nft(path, digest, launcher_sha256):
+    # Keep the real table reads and both legacy checks, with stdout collected
+    # through a bounded pipe so the traced plan does not need a disk spool.
+    ref = {'path': path, 'sha256': digest}
+    original = api.command
+    launch = locks.launch
+    launcher = None
+
+    def command(binding, argv, raw=None):
+        if binding != ref or raw is not None or argv[:2] != ['-j', 'list']:
+            return original(binding, argv, raw)
+        checked = api.executable(path, digest)
+        try:
+            with verified_executable(ref, snapshot=False) as (binary, _):
+                return capture_bounded([checked, *argv], binary.fileno(), (),
+                                       {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LC_ALL': 'C'},
+                                       timeout=30, limit=8_388_608, reason='BOUNDED_COMMAND_FAILED')
+        finally:
+            api.executable(path, digest)
+
+    def trace_launch(binary, launcher_fd, head, fds, *, python_fd=None):
+        nonlocal launcher
+        api.need(launcher is None, 'VM_PLAN_LAUNCHER_UNPROVEN')
+        launcher = sealed_launcher_identity(launcher_fd, launcher_sha256)
+        if python_fd is not None:
+            os.fstat(python_fd)
+        return launch(binary, launcher_fd, head, fds, python_fd=python_fd)
+
+    output = StringIO()
+    with patch.object(api, 'command', command), patch.object(locks, 'launch', trace_launch), redirect_stdout(output):
+        status = g3_reconcile.main()
+    if status:
+        sys.stderr.write(output.getvalue())
+        return status
+    api.need(launcher is not None, 'VM_PLAN_LAUNCHER_UNPROVEN')
+    receipt = api.document(output.getvalue().strip().encode('ascii'))
+    print(api.canonical({'receipt': receipt, 'launcher': launcher}).decode('ascii'))
+    return 0
+
+
 def traced_plan(owner, pointer, guard, cids):
     config = load(CONFIG)
-    readers = {config[k]['path'] for k in ('opensslBinding', 'docker', 'systemctl')} | {owner['nftPath']}
-    cli = ('import sys; sys.path.insert(0, sys.argv.pop(1)); '
-           'from tools.semantic_lease_kernel_migration.g3_reconcile import main; raise SystemExit(main())')
-    with TemporaryDirectory(dir=ROOT) as temp:
+    readers = {config[k]['path'] for k in ('opensslBinding', 'docker', 'systemctl')}
+    launcher_sha256 = owner['reconcileObserver']['sha256']
+    cli = ('import sys; sys.path[:0] = sys.argv[1:3]; bindings = sys.argv[3:6]; del sys.argv[1:6]; '
+           'from live_observer import plan_with_pinned_nft; raise SystemExit(plan_with_pinned_nft(*bindings))')
+    with TemporaryDirectory(dir=ROOT) as temp, plan_trace.pinned_reader_identities(readers) as approved:
         trace = Path(temp) / 'plan.trace'
-        raw = subprocess.check_output(['strace', '-f', '-qq', '-yy', '-s', '256', '-o', str(trace),
-                                       '-e', f'trace={plan_trace.TRACE}', '--', sys.executable, '-I', '-B',
-                                       '-c', cli, str(SOURCE), '--pointer', str(pointer), '--guard-lock',
-                                       str(guard), 'plan'], timeout=120)
+        raw = subprocess.check_output([*plan_trace.STRACE_FOLLOW, '-yy', '-Y', '-s', '256', '-o', str(trace),
+                                       '-e', f'trace={plan_trace.TRACE}', '-e', 'abbrev=!fstat,newfstatat',
+                                       '--', sys.executable, '-I', '-B',
+                                       '-c', cli, str(ROOT), str(SOURCE), owner['nftPath'], owner['nftSha256'],
+                                       launcher_sha256,
+                                       '--pointer', str(pointer), '--guard-lock',
+                                       str(guard), 'plan'], timeout=120, start_new_session=True,
+                                      stdin=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        observed = api.document(raw)
+        launcher = (*observed['launcher'], launcher_sha256)
         with trace.open(encoding='ascii') as lines:
-            effects = plan_trace.effects(lines, config['dockerSocket'].removeprefix('unix://'), cids, readers)
-    return api.document(raw), effects
+            effects = plan_trace.effects(lines, config['dockerSocket'].removeprefix('unix://'), cids, approved, launcher)
+    return observed['receipt'], effects
 
 
 def exercise(boot):
@@ -214,7 +301,7 @@ def exercise(boot):
     pointer = ROOT / 'pointer'
     guard = Path(load(CONFIG)['guardLock'])
     before = snapshot()
-    cmd = [str(LAUNCHER), 'observe', expected['head']]
+    cmd = [sys.executable, *observer_args(bind(CONFIG)), 'observe', expected['head']]
     with api.lock(guard):
         contended = subprocess.run(cmd, capture_output=True, timeout=90)
     guard_required = (contended.returncode == 1 and contended.stdout == b''
