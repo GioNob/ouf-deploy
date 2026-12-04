@@ -46,7 +46,13 @@ def cutover(summary, request, result, next_phase, previous):
 
 
 def compensation_details(result):
-    details = namespace_recovery_details(result) if "namespaceCleanup" in result.get("compensation", {}) else []
+    compensation = result.get("compensation", {})
+    if "taskCleanup" in compensation:
+        details = stale_task_details(result)
+    elif "namespaceCleanup" in compensation:
+        details = namespace_recovery_details(result)
+    else:
+        details = []
     if "compensation" in result and "namespaceCleanup" not in result["compensation"]:
         scope = result["compensation"]
         details.extend([f"Run originale {scope['run']}", f"SHA-256 di failure-stop.claim {scope['claimSha256']}",
@@ -87,7 +93,23 @@ def namespace_recovery_details(result):
     return details
 
 
+def stale_task_details(result):
+    scope = result["compensation"]
+    proof = scope["namespaceCleanup"]
+    task = scope["taskCleanup"]
+    details = [f"Run {scope['run']} · SHA-256 di start.claim {scope['claimSha256']}",
+               f"Testa OPERATE {scope['head']} · boot {proof['bootId']}",
+               f"Riconciliazione del namespace verificata · SHA-256 {scope['namespaceReconciliationSha256']}",
+               f"Cancellazione del task containerd STOPPED del southbound {proof['cid']} · PID {task['pid']['pid'] if isinstance(task['pid'], dict) else task['pid']} · shim {task['shim']['pid']}",
+               "Tramite ctr tasks delete senza --force: lo shim invoca il delete del wrapper ammesso"]
+    if result.get("status") == "RECONCILED":
+        details.append(f"Ricevuta RECONCILED · SHA-256 {result['digest']}")
+    return details
+
+
 def compensation_title(scope):
+    if "taskCleanup" in scope:
+        return "Pulizia del task containerd stantio del southbound sulla testa 39"
     if "namespaceCleanup" in scope:
         return "Riconciliazione dello start R3 fallito sulla testa 39"
     return "Compensazione dello stop parziale R3 del cutover Semantic T2"
