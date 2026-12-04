@@ -75,7 +75,8 @@ class PortableContracts(unittest.TestCase):
         runtime = self.runtime()
         budget = runtime.ADMISSION_SECTION_BUDGET_SECONDS
         wait = runtime.ADMISSION_SCHEDULE_TIMEOUT_SECONDS
-        self.assertEqual(budget, 20 + 10 + 20 + 10)
+        self.assertEqual(budget, 24 + 10 + 20 + 10)
+        self.assertEqual(wait, 70)
         self.assertGreater(wait, budget + runtime.ADMISSION_SCHEDULE_MARGIN_SECONDS)
         # Read the actual parser default without invoking native observation.
         tree = ast.parse((ROOT/'tools/semantic_provider_r3/operate.py').read_bytes())
@@ -625,12 +626,12 @@ class PortableAdmissionSection(unittest.TestCase):
         self.assertEqual((self.record['state'], self.record['epoch']), ('STARTED', 2))
         self.assertEqual(self.record['bootId'], self.epochs.boot_id())
 
-    def test_start_keeps_revalidations_and_existing_child_caps(self):
-        self.durations = {'prepare': 17, 'hook': 2, 'start': 2}
+    def test_start_keeps_revalidations_and_gives_prepare_time_to_seal(self):
+        self.durations = {'prepare': 21, 'hook': 2, 'start': 2}
         self.assertEqual(self.run_op('start'), 0)
         self.assertEqual(self.record['state'], 'STARTED')
         self.assertEqual(self.timeouts, [('state', 20), ('cohort-ready', 20), ('state', 20),
-                                        ('prepare', 20), ('hook', 10), ('start', 20), ('state', 20)])
+                                        ('prepare', 24), ('hook', 10), ('start', 20), ('state', 20)])
         self.assertEqual(self.closed_locks, [9998, 9999])
 
     def overrun(self, phase, absent=None):
@@ -658,7 +659,7 @@ class PortableAdmissionSection(unittest.TestCase):
 
     def test_late_start_is_capped_to_remaining_section(self):
         # Full legal prepare plus local validation leaves less than the old cap.
-        self.durations = {'prepare': 20}
+        self.durations = {'prepare': 24}
         grant = self.validator.validate.return_value
         def validate(raw):
             self.now += 25

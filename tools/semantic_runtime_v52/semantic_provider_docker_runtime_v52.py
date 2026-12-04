@@ -131,21 +131,21 @@ def inactive(config, cid, operation, root, argv):
     return subprocess.run([config['runtimePath'], *argv], stderr=subprocess.DEVNULL, env=ENV, timeout=10).returncode
 
 
-# Shared section budget: prepare 20s + hook 10s + start 20s + 10s shared
+# Shared section budget: prepare 24s + hook 10s + start 20s + 10s shared
 # by BOTH state reads and in-process custody/driver validation/publication.
-# This deliberately does not grant every child its maximum simultaneously:
-# all children retain their old caps (20/10s), reduced to the section residue.
-# Summing all five full caps would give 90s: wait + section + margin would
-# already exceed R3's 180s, hence the shared 10s allowance instead.
-ADMISSION_SECTION_BUDGET_SECONDS = 20 + 10 + 20 + 10
-# Allow 5s for release/failure publication and another 5s for polling/scheduling.
+# Prepare covers the broker's 18s plus its 3s seal reserve and process overhead.
+# Each child is capped by the section residue; the five full caps add up to 94s.
+# The section deadline is shared by all subprocesses and local checks.
+ADMISSION_PREPARE_TIMEOUT_SECONDS = 24
+ADMISSION_SECTION_BUDGET_SECONDS = ADMISSION_PREPARE_TIMEOUT_SECONDS + 10 + 20 + 10
+# Allow 5s for release/failure publication and one second of scheduling margin.
 # Strictly greater than section + release margin, including at the boundary.
 ADMISSION_SCHEDULE_MARGIN_SECONDS = 5
-ADMISSION_SCHEDULE_TIMEOUT_SECONDS = ADMISSION_SECTION_BUDGET_SECONDS + ADMISSION_SCHEDULE_MARGIN_SECONDS + 5
+ADMISSION_SCHEDULE_TIMEOUT_SECONDS = ADMISSION_SECTION_BUDGET_SECONDS + ADMISSION_SCHEDULE_MARGIN_SECONDS + 1
 # External code checked: semantic_provider_r3/operate.py docker()/command()
 # passes timeout_seconds (default/plan 180s) to the Docker CLI subprocess.
-# Wait + own section = 130s; initial state + cohort-ready add at most 40s
-# in this start invocation, leaving 10s for local work. OCI create is separate
+# Wait + own section = 134s; initial state + cohort-ready add at most 40s
+# in this start invocation, leaving 6s for local work. OCI create is separate
 # and remains concurrent; this is not a bound on the whole Docker lifecycle.
 # Neither that caller nor this wrapper configures a dockerd/containerd runtime
 # timeout. Their upstream implementation/configuration is not vendored here;
@@ -705,13 +705,13 @@ def operate(config_path, argv):
             def stable_files():
                 require(read(config_path) == original, 'ADAPTER_CONFIGURATION_DRIFT'); verify_files(config)
 
-            def broker_phase(mode, state=None, deadline=None):
+            def broker_phase(mode, state=None, deadline=None, timeout=20):
                 admission_remaining(deadline)
                 stable_files()
                 with tempfile.TemporaryFile() as output:
                     result = subprocess.run([*admission, '--mode', mode],
                         **({'stdin': subprocess.DEVNULL} if state is None else {'input': canonical(state)}),
-                        stdout=output, stderr=subprocess.DEVNULL, timeout=admission_remaining(deadline), env=ENV)
+                        stdout=output, stderr=subprocess.DEVNULL, timeout=admission_remaining(deadline, timeout), env=ENV)
                 admission_remaining(deadline)
                 require(result.returncode == 0, 'TWO_PHASE_BROKER_DENIED'); stable_files()
 
@@ -810,7 +810,7 @@ def operate(config_path, argv):
                     admission_remaining(deadline); publish('PREPARING')
                     admission_remaining(deadline); oci = parse(read(shadow/'config.json'))
                     require(digest(oci) == record['bundleHash'], 'OCI_SHADOW_BUNDLE_DRIFT')
-                    broker_phase('prepare', state, deadline=deadline)
+                    broker_phase('prepare', state, deadline=deadline, timeout=ADMISSION_PREPARE_TIMEOUT_SECONDS)
                     admission_remaining(deadline)
                     grant_raw = read(driver); validator, broker_cfg = driver_validator(config, cid)
                     admission_remaining(deadline)
