@@ -41,22 +41,22 @@ def identity(info):
 
 
 @contextmanager
-def verified_file(path, *, executable=False, expected=None, limit=33_554_432):
-    """Keep the verified inode open for the entire read or invocation."""
+def verified_file(path, *, executable=False, expected=None, limit=None, snapshot_name=None):
+    """Keep the source open and optionally copy the bytes as they are hashed."""
     path = B.safe(path)
     B.ancestors(path)
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(fd, "rb") as stream:
+    with os.fdopen(fd, "rb") as stream, ExitStack() as stack:
         before = os.fstat(stream.fileno())
         B.need(stat.S_ISREG(before.st_mode) and before.st_uid == before.st_gid == 0
                and before.st_nlink == 1 and not before.st_mode & 0o022
                and (not executable or before.st_mode & 0o111)
-               and 0 < before.st_size <= limit, "BOUND_FILE_CUSTODY_REQUIRED")
-        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+               and 0 < before.st_size <= file_size_limit(executable, limit), "BOUND_FILE_CUSTODY_REQUIRED")
+        digest, pinned = hash_bound(stream, before.st_size, snapshot_name, stack)
         B.need(expected is None or digest == expected, "BOUND_FILE_HASH_CHANGED")
         B.need(identity(before) == identity(os.fstat(stream.fileno())) == identity(path.lstat()),
                "BOUND_FILE_CHANGED")
-        yield stream, digest
+        yield pinned, digest
         B.need(identity(before) == identity(os.fstat(stream.fileno())) == identity(path.lstat()),
                "BOUND_FILE_CHANGED")
 
@@ -90,7 +90,7 @@ class Reads:
             if kind == "private":
                 B.private(path, digest)
             else:
-                B.need(file_hash(path, executable=kind == "executable") == digest, "BOUND_FILE_CHANGED")
+                verify_file_binding(path, kind, digest)
 
 
 def directory(path):
@@ -109,8 +109,8 @@ def head_candidate(reads, chain):
 
 
 def authenticate_head(mandates, op, openssl, chain):
-    with verified_file(openssl["path"], executable=True, expected=openssl["sha256"],
-                       limit=64_000_000) as (binary, _):
+    with verified_executable(
+            openssl, limit=64_000_000) as (binary, _):
         # The installed verifier retains its temp files, subprocess calls and budget.
         # Its children can reach the pinned executable via the composer's fd table.
         class PinnedAuthenticator(mandates.MandateAuthenticator):
@@ -127,7 +127,7 @@ def head(reads, install_root, wrapper):
     chain = install_root / "authorization"
     ref, payload = head_candidate(reads, chain)
     sequence = payload["sequence"]
-    with verified_file(wrapper, executable=True) as (stream, digest):
+    with verified_file(wrapper, executable=True, limit=MAX_FILE_BYTES) as (stream, digest):
         reads.record(wrapper, digest, "executable", None)
         stream.seek(0)
         wrapper_raw = stream.read()
@@ -244,7 +244,7 @@ def verify_boot_closure(reads, generation, receipt, profile_ref, profile, owner_
 
 
 def execute(ref, args):
-    with verified_file(ref["path"], executable=True, expected=ref["sha256"]) as (binary, _):
+    with verified_executable(ref) as (binary, _):
         fd = binary.fileno()
         return subprocess.check_output([ref["path"], *args], executable=f"/proc/self/fd/{fd}", pass_fds=(fd,),
                                        stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -405,7 +405,7 @@ def collect(args, output, reads, install, pointer, cids):
     window, profile = policy(args, reads)
     manifest = reads.file(*args.delivery_manifest)
     delivery = directory(args.delivery)
-    observer = reads.file(*args.reconcile_observer, executable=True)
+    observer = record_launcher(reads, *args.reconcile_observer)
     wrapper = B.safe(args.wrapper)
     head_ref, payload, cfg = head(reads, install, wrapper)
     paths = claim_paths(args.claim_root)
@@ -546,3 +546,140 @@ def main(argv=None):
     print(f"Profilo {profile_path} SHA-256 {site['g3Profile']['sha256']}")
     print(f"Impronta da approvare SHA-256 di {site_path} {B.sha(B.canonical(site))}")
     return 0
+
+
+
+OBSERVER_PYTHON_FD = "OUF_G3_OBSERVER_PYTHON_FD"
+OBSERVER_PYTHON_REF = b"# ouf-g3-observer-python "
+MAX_FILE_BYTES = 32 * 1024 * 1024
+MAX_EXECUTABLE_BYTES = 256 * 1024 * 1024
+HASH_CHUNK_BYTES = 1024 * 1024
+
+
+def file_size_limit(executable, limit):
+    if limit is not None:
+        return limit
+    return MAX_EXECUTABLE_BYTES if executable else MAX_FILE_BYTES
+
+
+def bounded_hash(stream, size, snapshot):
+    digest = hashlib.sha256()
+    remaining = size + 1
+    while remaining and (chunk := stream.read(min(HASH_CHUNK_BYTES, remaining))):
+        digest.update(chunk)
+        if snapshot is not None:
+            B.need(snapshot.write(chunk) == len(chunk), "BOUND_FILE_CHANGED")
+        remaining -= len(chunk)
+    B.need(remaining == 1, "BOUND_FILE_CHANGED")
+    return digest.hexdigest()
+
+
+def hash_bound(stream, size, snapshot_name, stack):
+    if snapshot_name is None:
+        return bounded_hash(stream, size, None), stream
+    B.need(not (os.fstatvfs(stream.fileno()).f_flag & os.ST_NOEXEC), "BOUND_FILE_CUSTODY_REQUIRED")
+    snapshot = stack.enter_context(executable_snapshot(snapshot_name))
+    digest = bounded_hash(stream, size, snapshot)
+    seal_executable(snapshot)
+    return digest, snapshot
+
+
+@contextmanager
+def executable_snapshot(name):
+    import errno
+
+    flags = os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING
+    try:
+        fd = os.memfd_create(name, flags | getattr(os, "MFD_EXEC", 0x0010))
+    except OSError as error:
+        if error.errno != errno.EINVAL:
+            raise
+        fd = os.memfd_create(name, flags)  # Older kernels have implicit MFD_EXEC.
+    with os.fdopen(fd, "r+b") as snapshot:
+        yield snapshot
+
+
+def seal_executable(snapshot):
+    import fcntl
+
+    snapshot.flush()
+    snapshot.seek(0)
+    fd = snapshot.fileno()
+    os.fchmod(fd, 0o500)
+    fcntl.fcntl(fd, fcntl.F_ADD_SEALS,
+                fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_SEAL)
+
+
+def verified_executable(ref, *, limit=None, snapshot=True):
+    expected = ref["sha256"]
+    B.need(type(expected) is str, "BOUND_FILE_HASH_CHANGED")
+    return verified_file(ref["path"], executable=True, expected=expected, limit=limit,
+                         snapshot_name="ouf-g3-executable" if snapshot else None)
+
+
+def observer_script(python, args):
+    import shlex
+
+    command = (f'exec -a {shlex.quote(python["path"])} '
+               f'"/proc/self/fd/${{{OBSERVER_PYTHON_FD}:?}}" {shlex.join(args)} "$@"\n')
+    return b"#!/bin/bash\n" + OBSERVER_PYTHON_REF + B.canonical(python) + b"\n" + command.encode("ascii")
+
+
+@contextmanager
+def pinned_python(launcher_fd):
+    prefix = os.pread(launcher_fd, 4096, 0).splitlines()
+    if len(prefix) < 2 or prefix[0] != b"#!/bin/bash" or not prefix[1].startswith(OBSERVER_PYTHON_REF):
+        yield None
+        return
+    python = B.document(prefix[1].removeprefix(OBSERVER_PYTHON_REF))
+    B.need(type(python) is dict and python.keys() == {"path", "sha256"}, "BOUND_FILE_CUSTODY_REQUIRED")
+    with verified_executable(python) as (binary, _):
+        yield binary.fileno()
+
+
+def verify_file_binding(path, kind, digest):
+    if kind == "launcher":
+        from .g3_observer_locks import approved_launcher
+
+        with approved_launcher(binding(path, digest)):
+            pass
+    else:
+        B.need(file_hash(path, executable=kind == "executable") == digest, "BOUND_FILE_CHANGED")
+
+
+def record_launcher(reads, path, expected):
+    verify_file_binding(path, "launcher", expected)
+    return reads.record(path, expected, "launcher", expected)
+
+
+def execute_bounded(ref, args, *, timeout=30, limit=8_388_608):
+    """Run a bound observer command and collect at most limit + 1 bytes."""
+    with verified_executable(ref) as (binary, _):
+        return capture_bounded([ref["path"], *args], binary.fileno(), (), ENV,
+                               timeout=timeout, limit=limit, reason="BOUNDED_COMMAND_FAILED")
+
+
+def capture_bounded(argv, executable_fd, fds, env, *, timeout, limit, reason):
+    from .g3_observer_locks import read_output
+
+    deadline = time.monotonic() + timeout
+    info = os.fstat(executable_fd)
+    B.need(stat.S_ISREG(info.st_mode) and info.st_mode & 0o111, reason)
+    # The parent owns this descriptor throughout the exec. The VM trace can
+    # match the procfd target to this fstat by process and descriptor number.
+    executable = f"/proc/{os.getpid()}/fd/{executable_fd}"
+    process = subprocess.Popen(argv, executable=executable, pass_fds=fds,
+                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                               env=env)
+    try:
+        return read_output(process, deadline, limit, reason)
+    except subprocess.TimeoutExpired:
+        raise ValueError(reason) from None
+    finally:
+        if process.returncode is None:
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
+        process.stdout.close()
+        process.wait()

@@ -1,8 +1,12 @@
 import contextlib
 import ctypes
-from io import StringIO
+import errno
+import hashlib
+from io import BytesIO, StringIO
 import os
 from pathlib import Path, PurePosixPath
+import shutil
+import stat
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -12,12 +16,160 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tools.semantic_lease_kernel_migration import native
 from tools.semantic_lease_kernel_migration import site_composer as S
+from tools.semantic_lease_kernel_migration.site_composer import MAX_EXECUTABLE_BYTES, verified_executable
 
 DIGEST = "b" * 64
 
 
 def ref(path, digest=DIGEST):
     return {"path": str(path), "sha256": digest}
+
+
+class ExecutableCustody(unittest.TestCase):
+    @contextlib.contextmanager
+    def metadata(self, path, **changes):
+        info = path.stat()
+        fields = {key: getattr(info, key) for key in ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")}
+        fields.update(st_mode=stat.S_IFREG | 0o755, st_uid=0, st_gid=0, st_nlink=1)
+        fields.update(changes)
+        metadata = SimpleNamespace(**fields)
+        with (patch.object(S.B, "safe", Path), patch.object(S.B, "ancestors"),
+              patch.object(os, "O_NOFOLLOW", getattr(os, "O_NOFOLLOW", 0), create=True),
+              patch.object(os, "O_NONBLOCK", getattr(os, "O_NONBLOCK", 0), create=True),
+              patch.object(os, "fstat", return_value=metadata), patch.object(Path, "lstat", return_value=metadata)):
+            yield
+
+    def test_accepts_vps_sized_executable_and_rejects_hash_mismatch(self):
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work) / "docker"
+            with path.open("wb") as stream:
+                stream.write(b"docker fixture\n")
+                stream.truncate(47_253_935)
+            with path.open("rb") as stream:
+                expected = hashlib.file_digest(stream, "sha256").hexdigest()
+
+            with self.metadata(path):
+                with verified_executable(ref(path, expected), snapshot=False) as (stream, digest):
+                    self.assertFalse(stream.closed)
+                    self.assertEqual(digest, expected)
+                self.assertTrue(stream.closed)
+                self.assertEqual(S.Reads().file(path, expected, executable=True), ref(path, expected))
+                for digest in (DIGEST, None):
+                    with (self.subTest(digest=digest), self.assertRaisesRegex(ValueError, "BOUND_FILE_HASH_CHANGED"),
+                          verified_executable(ref(path, digest), snapshot=False)):
+                        self.fail("invalid hash accepted")
+                with self.assertRaisesRegex(ValueError, "BOUND_FILE_CUSTODY_REQUIRED"):
+                    S.file_hash(path)
+
+    def test_rejects_oversized_and_unsafe_executables_before_hashing(self):
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work) / "docker"
+            path.write_bytes(b"fixture")
+            for changes in ({"st_size": MAX_EXECUTABLE_BYTES + 1}, {"st_mode": stat.S_IFDIR | 0o755},
+                            {"st_mode": stat.S_IFREG | 0o644}, {"st_mode": stat.S_IFREG | 0o775},
+                            {"st_mode": stat.S_IFREG | 0o757}, {"st_uid": 1000}, {"st_gid": 1000}, {"st_nlink": 2}):
+                with (self.subTest(changes=changes), self.metadata(path, **changes),
+                      patch.object(hashlib, "sha256") as hashed,
+                      self.assertRaisesRegex(ValueError, "BOUND_FILE_CUSTODY_REQUIRED")):
+                    with verified_executable(ref(path)):
+                        self.fail("unsafe executable accepted")
+                hashed.assert_not_called()
+
+    def test_opens_with_nofollow_and_rejects_symlinks(self):
+        path = "/fixture/docker"
+        nofollow, nonblock = 0x20000, 0x800
+        with (patch.object(S.B, "safe", Path), patch.object(S.B, "ancestors"),
+              patch.object(os, "O_NOFOLLOW", nofollow, create=True),
+              patch.object(os, "O_NONBLOCK", nonblock, create=True),
+              patch.object(os, "open", side_effect=OSError(errno.ELOOP, "symbolic link")) as opened,
+              self.assertRaises(OSError) as caught):
+            with verified_executable(ref(path)):
+                self.fail("symlink accepted")
+        self.assertEqual(caught.exception.errno, errno.ELOOP)
+        opened.assert_called_once_with(Path(path), os.O_RDONLY | nofollow | nonblock)
+
+    def test_snapshot_contains_hashed_bytes_before_invocation(self):
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work) / "docker"
+            original = b"original executable bytes"
+            path.write_bytes(original)
+            snapshot = BytesIO()
+            captured = []
+            with (self.metadata(path),
+                  patch.object(S, "HASH_CHUNK_BYTES", 8),
+                  patch.object(S.os, "fstatvfs", return_value=SimpleNamespace(f_flag=0), create=True),
+                  patch.object(S.os, "ST_NOEXEC", 8, create=True),
+                  patch.object(S, "executable_snapshot", return_value=contextlib.nullcontext(snapshot)),
+                  patch.object(S, "seal_executable", side_effect=lambda file: captured.append(file.getvalue()))):
+                with verified_executable(ref(path, S.B.sha(original))) as (binary, _):
+                    path.write_bytes(b"modified executable bytes")
+                    self.assertIs(binary, snapshot)
+                    self.assertEqual(binary.getvalue(), original)
+                self.assertEqual(captured, [original])
+
+    def test_composer_and_invocation_share_the_launcher_boundary(self):
+        from tools.semantic_lease_kernel_migration import g3_observer_locks as locks
+
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work) / "observer"
+            for size in (0, 32, 33):
+                with self.subTest(size=size):
+                    path.write_bytes(b"!" * size)
+                    binding = ref(path, S.B.sha(path.read_bytes()))
+                    fake_fcntl = SimpleNamespace(fcntl=Mock(), F_ADD_SEALS=0, F_SEAL_WRITE=1,
+                                                 F_SEAL_GROW=2, F_SEAL_SHRINK=4, F_SEAL_SEAL=8)
+                    with (self.metadata(path), tempfile.TemporaryFile() as staging,
+                          patch.dict(sys.modules, {"fcntl": fake_fcntl}),
+                          patch.object(locks, "MAX_LAUNCHER_BYTES", 32),
+                          patch.object(os, "MFD_CLOEXEC", 1, create=True),
+                          patch.object(os, "MFD_ALLOW_SEALING", 2, create=True),
+                          patch.object(os, "memfd_create", side_effect=lambda *_: os.dup(staging.fileno()), create=True),
+                          patch.object(os, "pread", return_value=b"no interpreter header", create=True),
+                          patch.object(os, "fchmod", create=True),
+                          patch.object(locks.boot, "executable"),
+                          patch.object(locks, "launch", return_value=b"{}") as run):
+                        if size == 32:
+                            self.assertEqual(S.record_launcher(S.Reads(), path, binding["sha256"]), binding)
+                            self.assertEqual(locks.invoke(binding, DIGEST, ()), {})
+                            run.assert_called_once()
+                        else:
+                            with self.assertRaisesRegex(ValueError, "ROOT_EXECUTABLE_REQUIRED"):
+                                S.record_launcher(S.Reads(), path, binding["sha256"])
+                            with self.assertRaisesRegex(ValueError, "ROOT_EXECUTABLE_REQUIRED"):
+                                locks.invoke(binding, DIGEST, ())
+                            run.assert_not_called()
+
+
+@unittest.skipUnless(sys.platform == "linux" and os.geteuid() == 0, "requires native Linux root custody")
+class NativeExecutableSnapshot(unittest.TestCase):
+    def test_large_elf_runs_sealed_bytes_after_an_in_place_edit(self):
+        import fcntl
+
+        with tempfile.TemporaryDirectory(dir="/run") as work:
+            path = Path(work) / "docker"
+            shutil.copyfile("/usr/bin/true", path)
+            path.chmod(0o755)
+            with path.open("r+b") as stream:
+                stream.truncate(47_253_935)
+            binding = ref(path, S.file_hash(path, executable=True))
+            original_popen = S.subprocess.Popen
+            children = []
+
+            def edit_then_exec(*args, **kwargs):
+                fd = int(kwargs["executable"].rsplit("/", 1)[-1])
+                with self.assertRaises(PermissionError):
+                    os.pwrite(fd, b"\0", 0)
+                seals = fcntl.fcntl(fd, fcntl.F_GET_SEALS)
+                self.assertEqual(seals & fcntl.F_SEAL_WRITE, fcntl.F_SEAL_WRITE)
+                with path.open("r+b") as source:
+                    source.write(b"BAD!")
+                children.append(original_popen(*args, **kwargs))
+                return children[-1]
+
+            with patch.object(S.subprocess, "Popen", side_effect=edit_then_exec):
+                with self.assertRaisesRegex(ValueError, "BOUND_FILE_CHANGED"):
+                    S.execute_bounded(binding, [])
+            self.assertEqual([child.returncode for child in children], [0])
 
 
 class SiteComposer(unittest.TestCase):
@@ -272,14 +424,26 @@ class SiteComposer(unittest.TestCase):
         stream = Mock()
         stream.fileno.return_value = 81
         binary = ref("/fixture/docker")
-        with patch.object(S, "verified_file", return_value=contextlib.nullcontext((stream, DIGEST))) as verify, \
+        with patch.object(S, "verified_executable", return_value=contextlib.nullcontext((stream, DIGEST))) as verify, \
                 patch.object(S.subprocess, "check_output", return_value=b"ok") as execute:
             self.assertEqual(S.execute(binary, ["inspect"]), "ok")
-            verify.assert_called_once_with(binary["path"], executable=True, expected=DIGEST)
+            verify.assert_called_once_with(binary)
             self.assertEqual(execute.call_args.args, ([binary["path"], "inspect"],))
             self.assertEqual(execute.call_args.kwargs.get("executable"), "/proc/self/fd/81")
             self.assertEqual(execute.call_args.kwargs.get("pass_fds"), (81,))
             self.assertEqual(execute.call_args.kwargs["timeout"], 15)
+
+    def test_observer_command_passes_verified_descriptor_and_output_budget(self):
+        executable = ref("/fixture/docker")
+        stream = Mock()
+        stream.fileno.return_value = 81
+
+        with (patch.object(S, "verified_executable", return_value=contextlib.nullcontext((stream, DIGEST))) as verify,
+              patch.object(S, "capture_bounded", return_value=b"output") as execute):
+            self.assertEqual(S.execute_bounded(executable, ["inspect"], timeout=10, limit=6), b"output")
+            verify.assert_called_once_with(executable)
+            execute.assert_called_once_with(["/fixture/docker", "inspect"], 81, (), S.ENV,
+                                            timeout=10, limit=6, reason="BOUNDED_COMMAND_FAILED")
 
     def test_publication_links_and_cleans_up_only_through_the_pinned_directory(self):
         output = Path("output")

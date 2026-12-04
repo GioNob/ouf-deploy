@@ -187,6 +187,42 @@
       "testsPassed": 197,
       "testsSkippedOnWindows": 10
     },
+    "largeExecutableTask63sR": {
+      "status": "OFFLINE_TESTS_PASS_VM_PENDING",
+      "baseline": "523b8da8",
+      "vpsDockerBytes": 47253935,
+      "executableLimitBytes": 268435456,
+      "offlineCoverage": ["VPS-sized file", "custody and size denials", "hash mismatch", "descriptor execution", "T2 source parity"],
+      "vmScenario": "g3/window-native-stage",
+      "vmQualification": "PENDING",
+      "runtimeApply": false
+    },
+    "astraReviewTask63sRB": {
+      "status": "LOCAL_CHANGES_NATIVE_LINUX_PENDING",
+      "reviewedRevision": "cacce77b",
+      "executableSnapshot": "Streamed SHA-256 followed by memfd write, growth and shrink seals",
+      "launcherLimitBytes": 33554432,
+      "observerPython": "Verified interpreter descriptor inherited by the launcher",
+      "traceIdentity": ["st_dev", "st_ino"],
+      "runtimeApply": false
+    },
+    "traceExecIdentityTask63sRC": {
+      "status": "OFFLINE_TESTS_PASS_VM_PENDING",
+      "reviewedRevision": "a65c6ec5",
+      "traceIdentity": "Observed executable descriptor device and inode",
+      "unprovenSpoolWrites": "UNEXPECTED",
+      "regression": "tests/test_g3_vm_harness.py",
+      "runtimeApply": false
+    },
+    "observerLinuxFixtureTask63sRD": {
+      "status": "WINDOWS_TESTS_PASS_NATIVE_LINUX_PENDING",
+      "reviewedRevision": "af29fe30",
+      "observedLinuxDenial": "BOUND_FILE_CUSTODY_REQUIRED",
+      "regression": "tests/test_semantic_lease_kernel_g3_observer.py",
+      "testsPassedOnWindows": 28,
+      "testsSkippedOnWindows": 5,
+      "runtimeApply": false
+    },
     "t2SourceParity": {
       "check": "DEP-58LO-03",
       "status": "REFERENCE_CORRECTED_LOCALLY",

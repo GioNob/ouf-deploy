@@ -1053,6 +1053,48 @@ quelli del riferimento T2 `119a2f31`. Il controllo usa il blob del merge
 per ciascuno di quei cinque file e applica la stessa regola anche a un
 ripristino integrale alla versione T2. [Test di parità](../tests/test_module_release_no_delta.py)
 
+## Sprint 03/63s-r · eseguibili grandi nel driver g3
+
+La dimensione di Docker rilevata sul VPS superava il limite di 32 MiB del
+kernel di lease. Le verifiche del driver, del composer e dell'observer usano
+il verificatore del composer, con SHA-256 a blocchi e limite di 256 MiB
+per gli eseguibili. Il kernel sigillato è preservato. Il caso
+`g3/window-native-stage` prepara il client Docker del guest con almeno
+47.253.935 byte e registra la dimensione. Passano le verifiche offline di
+custodia, invocazione, parità T2 e sigilli di consegna. L'esecuzione VM
+è pendente.
+
+## Sprint 03/63s-r-b · correzioni della review Astra
+
+Il driver copia e verifica gli eseguibili a blocchi, quindi sigilla la
+copia prima dell'invocazione. L'observer eredita il descrittore
+dell'interprete Python verificato. Il composer e l'invocazione condividono
+il controllo del launcher con limite di 32 MiB. Il banco attribuisce le
+scritture temporanee agli eseguibili su descrittore usando il dispositivo
+e l'inode osservati da `strace`. Le regressioni offline verificano il
+limite condiviso e il rifiuto di `argv[0]` contraffatto. Le prove Linux
+della modifica in-place e della sostituzione di Python, insieme alla
+qualifica nel guest, restano pendenti.
+
+## Sprint 03/63s-r-c · identità dell'eseguibile nella traccia
+
+Il banco trattiene i descrittori dei lettori ammessi durante la prova.
+Le scritture sullo spool richiedono un'identità associata all'`exec` dalle
+evidenze del descrittore. Un `exec` su percorso privo di tale evidenza
+risulta inatteso anche dopo la sostituzione del file o dopo un precedente
+`exec` ammesso nello stesso processo. La regressione offline riproduce
+il falso positivo su `a65c6ec5` e passa con la correzione. La qualifica
+nel guest resta pendente.
+
+## Sprint 03/63s-r-d · fixture Linux dell'observer
+
+Il job `r058/c` su `af29fe30` si ferma nella suite dell'observer con
+`BOUND_FILE_CUSTODY_REQUIRED` dopo che l'hash iniziale ha già verificato
+la proprietà del file. Il diniego è compatibile con un mount `noexec` su
+`/run`. La fixture ora usa `/root` e verifica il flag del mount. Il test
+mantiene la prova dell'`exec` dal descrittore e il controllo del cambio
+d'identità. Su Windows passano 28 test tra observer e composer con 5 prove
+native saltate. Riesecuzione Linux pendente.
 ## 3 dicembre 2026 · task-89 · stop R3 parziale
 
 Il candidato locale vincola il dispatch di compensazione al `failure-stop.claim` del run 47090705786, alla testa 38 e ai due CID dell'epoca 41. L'apply approvato ferma il solo adapter se ancora vivo. La ricevuta richiede la coppia ferma e la quiescenza verificata. La riconciliazione in esercizio resta pendente. [Procedura di ritorno](PROCEDURE_RILASCIO.md#semantic-t2--riconciliare-lo-stop-parziale-prima-del-ritorno)
