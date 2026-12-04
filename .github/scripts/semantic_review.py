@@ -97,11 +97,22 @@ def stale_task_details(result):
     scope = result["compensation"]
     proof = scope["namespaceCleanup"]
     task = scope["taskCleanup"]
+    recovery = scope.get("taskRecovery")
     details = [f"Run {scope['run']} · SHA-256 di start.claim {scope['claimSha256']}",
                f"Testa OPERATE {scope['head']} · boot {proof['bootId']}",
                f"Riconciliazione del namespace verificata · SHA-256 {scope['namespaceReconciliationSha256']}",
                f"Cancellazione del task containerd STOPPED del southbound {proof['cid']} · PID {task['pid']['pid'] if isinstance(task['pid'], dict) else task['pid']} · shim {task['shim']['pid']}",
-               "Tramite ctr tasks delete senza --force: lo shim invoca il delete del wrapper ammesso"]
+               "Fase 2 · ctr tasks delete senza --force, tramite lo shim containerd"]
+    if recovery is not None:
+        if recovery["runtimeCleanup"] is None:
+            details.insert(-1, f"Fase 1 · {task['wrapper']['path']} --root {proof['runtimeRoot']} "
+                               f"delete --force {proof['cid']} e verifica di runtime-cleanup.json")
+        else:
+            details.insert(-1, "Fase 1 acquisita · SHA-256 di runtime-cleanup.json "
+                               + recovery["runtimeCleanup"]["runtimeCleanupSha256"])
+        if recovery["previous"] is not None:
+            previous = recovery["previous"]
+            details.append(f"Tentativo precedente {previous['run']} · SHA-256 del claim {previous['claimSha256']}")
     if result.get("status") == "RECONCILED":
         details.append(f"Ricevuta RECONCILED · SHA-256 {result['digest']}")
     return details
