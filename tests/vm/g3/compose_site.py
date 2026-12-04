@@ -102,6 +102,8 @@ def trace_writes(trace):
             if call == "connect":
                 api.need(not re.search(r'sun_path="(?:/var)?/run/docker\.sock"', args), "VM_ENGINE_PROBE_BYPASSED")
             if call in FD_MUTATIONS:
+                # Every mutated descriptor must carry a complete strace -yy annotation.
+                api.need(re.match(r'\d+<[^<>]*(?:<[^<>]*>)?>', args), "VM_UNPARSED_WRITE")
                 path = fd_path(args)
                 # The composer writes the snapshots and sets their mode before sealing them.
                 snapshot_setup = call == "write" or (call == "fchmod" and args.endswith(", 0500) = 0"))

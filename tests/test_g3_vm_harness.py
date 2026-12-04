@@ -492,6 +492,18 @@ class ComposeTraceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'VM_PLAN_TRACE_INCOMPLETE pid=412 syscall=write line=1'):
             list(compose_site.trace_writes(trace))
 
+    def test_write_without_closed_descriptor_annotation_is_rejected(self):
+        self.enterContext(patch.object(sys, 'path', [str(VM / 'g3'), str(VM.parents[1]), *sys.path]))
+        import compose_site
+
+        self.enterContext(patch.object(compose_site, 'Path', PurePosixPath))
+        trace = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'compose.trace'
+        trace.write_text('412   write(4</outside/unexpected, "bytes", 5) = 5\n', encoding='ascii')
+        with self.assertRaisesRegex(ValueError, 'VM_UNPARSED_WRITE'):
+            list(compose_site.trace_writes(trace))
+        trace.write_text('412   write(4<pipe:[123]>, "bytes", 5) = 5\n', encoding='ascii')
+        self.assertEqual(list(compose_site.trace_writes(trace)), [])
+
     def test_only_mutations_of_traced_snapshots_are_exempt(self):
         self.enterContext(patch.object(sys, 'path', [str(VM / 'g3'), str(VM.parents[1]), *sys.path]))
         import compose_site
