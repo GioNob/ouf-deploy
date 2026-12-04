@@ -1,0 +1,57 @@
+# R3 v40 · transizione D-115 per l’adapter keyword
+
+## Sorgenti e qualifica offline
+
+Il manifesto fissa gli SHA-256 LF del boundary, di `scripts/verify.sh` e della fixture Gateway al merge della PR #150, `cbe3d625e94d6b43622cfe2c202deef4144dbd66`. Il confronto con il primo genitore conferma che il boundary è l’unico blob runtime modificato dalla PR. Gli altri otto blob runtime provengono dal pin `ace683b1019f79adaace86796b67e463b93ec12e`. [Manifesto v40](../releases/provider-r3-v40-adapter-sources.json) · [Manifesto storico](../releases/provider-v2-runtime-sources.json)
+
+```powershell
+python tests/r3_v40_adapter_keyword.py C:/dev/ouf/ouf-api-gateway --print-hashes
+python tests/r3_v40_adapter_keyword.py C:/dev/ouf/ouf-api-gateway
+```
+
+Sui blob esatti passano 44 casi della fixture Gateway, tra cui cinque query reali di Semantic #75, 16 alterazioni non canoniche respinte e l’inoltro del relay con trasporto simulato. Il Python locale di QGIS è privo di pytest. Una compatibilità temporanea basata sulla libreria standard ha eseguito la stessa fixture, con parametrizzazione, verifica delle eccezioni e ripristino delle patch. In CI il test usa pytest. `--stage-sources` consegna al produttore i soli blob runtime dopo il passaggio della suite. [Test offline](../tests/r3_v40_adapter_keyword.py)
+
+## Contratto D-115
+
+| Passaggio | Condizioni |
+|---|---|
+| Andata | L’issuer legge la testa OPERATE autenticata e l’upgrade verifica sia la catena sia la configurazione installata. La sequenza cresce di uno. L’adapter ha CID, image ID e acceptance differenti. Il southbound conserva CID, image ID, frame, sigillo, tabella, ruolo runtime e bundle parent. Il suo transport ricollega al nuovo adapter il solo CID e l’hash dell’applicazione. Le altre dichiarazioni di trasporto e il binding del lease coincidono con l’origine. |
+| Evidenze | L’indice porta `adapterTransition`, `adapterA2Result`, `adapterB1` e `adapterAcceptanceSignature`. Il contratto lega origine, transport southbound approvato, candidato, digest acceptance, Docker e profilo rete. Il risultato A2 e le quattro parti B1 sono vincolati dall’acceptance v5.1. D-042 lega il sigillo dell’adapter al risultato A2. L’issuer v5.1 ammette la ricetta B1 revisione 6 con ricevuta `ouf.semantic-provider-r3-adapter-creation.v1` e verifica il riferimento all’acceptance precedente. Issuer R3 e upgrade verificano la firma staccata dell’acceptance candidata. |
+| Letture Docker | L’adapter candidato deve essere `created` a PID zero. Si confrontano immagine, runtime, nome, transazione, mount, ID e nome reti, IPv4 richiesti e alias di servizio. Anche l’adapter uscente deve essere fermo e coerente col profilo. La MAC viva resta di competenza delle regole ARP R3. |
+| D-107 | Se il southbound ha i bind directory D-107, servono `quotaMigration` e `adapterQuotaProof`. Il primo riusa il piano staged e i due mount firmati. Il secondo lega POST e GET all’adapter nuovo, al suo image ID, all’acceptance, al southbound conservato e ai digest di piano e `apisix.yaml`. Ciascuna prova riporta una risposta ammessa 2xx, il limite 429 e l’hash dell’evidenza. Il book fissa il digest del rapporto di qualifica e una finestra corrente. Issuer e upgrade rileggono i bind e i byte della configurazione, e ricontrollano la finestra prima degli effetti. |
+| Ritorno | A sequenza immediatamente successiva il payload seleziona il CID adapter originario e l’acceptance vincolata dalla testa originaria. L’issuer controlla che la testa intermedia sia l’andata dichiarata. L’upgrade riusa il registro conservato dell’adapter originario. Il ritorno funziona dopo la riconciliazione di uno start parziale, con la coppia ferma, epoche terminali e lease quiescente. Entrambi gli adapter e il southbound rientrano nei lock del ritorno. Il profilo D-107 può riusare la prova di qualifica dell’andata anche se lo start del sito è fallito. |
+
+I controller della consegna D-115 richiedono `--adapter-transition` e l’issuer richiede anche `--supersede`. Lo switch usa gli owner R3 esistenti, con nuovo registro per il solo adapter in andata. La patch della consegna estende compositore, upgrade e i due issuer a partire dai blob LF esatti di `de45cbf5`. Il preparatore confronta i digest prima e dopo l’applicazione in una directory temporanea e scrive i sorgenti in una directory nuova. I percorsi condivisi con T2 conservano i blob di origine nel worktree. [Patch D-115](../patches/r3-v40-adapter-transition.patch) · [Pin dei controller](../releases/provider-r3-v40-adapter-controllers.json)
+
+```powershell
+python scripts/stage-r3-v40-adapter-controllers.py <directory-nuova>
+```
+
+Il coordinatore integra i controller preparati nella chiusura R3 autenticata. Il template dedicato si rende separatamente per emissione e upgrade, in andata e ritorno. I book fissano i parametri del sito, input, sorgenti e plan. La consegna include `SHA256SUMS` con i sorgenti effettivi. Per l’acceptance v5.1 revisione 6, il book fissa l’issuer candidato e i suoi argomenti di plan e apply. [Preparatore](../scripts/stage-r3-v40-adapter-controllers.py) · [Template R3](../ops/vps/r3-v40-adapter-transition.sh.in) · [Regola MAC](OUF_LEARNED_CONTAINER_MAC_INVARIANTS.md#revisione-del-19-novembre-2026)
+
+Per l’andata il coordinatore passa la ricetta B1 revisione 6 con i binding `previousAcceptance` e `previousAcceptanceSignature` custoditi. La ricevuta di creazione lega CID precedente, CID nuovo, CID southbound conservato, transazione nuova, image ID e SHA della policy B1. Il sigillo D-042 del candidato segue A2. B1 riusa la ricetta firmata del southbound, le sue ricevute offline e il suo sigillo effettivo. Per il ritorno si riusano A2, B1 e acceptance originari, assieme al journal quiescente corrente e al wrapper della testa d’andata. I controlli ammettono l’adapter uscente dopo un fallimento terminale e la perdita dei suoi endpoint, una volta fermo e con riavvio automatico disabilitato. [Contratto adapter](../tools/semantic_provider_r3/adapter_transition.py) · [Estensioni dei controller](../patches/r3-v40-adapter-transition.patch)
+
+## File interessati
+
+- Sorgenti e test keyword. [Manifesto](../releases/provider-r3-v40-adapter-sources.json) · [Prova offline](../tests/r3_v40_adapter_keyword.py)
+- Contratto e patch D-115 per `compose.py`, `upgrade.py`, `issue-semantic-provider-operation-authorization.py` e `issue-semantic-provider-acceptance-v51.py`. [Adapter](../tools/semantic_provider_r3/adapter_transition.py) · [Patch](../patches/r3-v40-adapter-transition.patch)
+- Consegna e regressioni. [Preparatore](../scripts/stage-r3-v40-adapter-controllers.py) · [Pin dei controller](../releases/provider-r3-v40-adapter-controllers.json) · [Template v40](../ops/vps/r3-v40-adapter-transition.sh.in) · [Test D-115](../tests/test_semantic_provider_r3_adapter_transition.py) · [Test runbook](../tests/test_r3_runbooks.py)
+- Tracciamento. [STATE](STATE.md) · [Registro funzionale](../releases/storage-functional-status-20261107.json) · [Log dei checkpoint](OUF_M2_CHECKPOINT_LOG.md)
+
+## Verifiche locali dei controller
+
+Il giro R3 esteso ha passato **505 test esistenti** con 29 skip. La suite mirata a composizione, operate, upgrade e D-107 ha passato 85 test con 6 skip. I sette test D-115 sono passati sui sorgenti preparati dopo la correzione della fixture POSIX per Windows. Passano anche gli otto test dei runbook.
+
+Emissione R3, upgrade e issuer v5.1 caricano dalla consegna preparata con Python isolato. Passano il controllo v5.1 con Git Bash esplicito, la sintassi del template Bash e gli otto test dei workflow manuali.
+
+La suite T2 ha passato gli altri 40 test e ha saltato un caso Linux. Il controllo delle righe protette ha richiesto la consegna separata ed è passato nel rilancio mirato dopo il ripristino dei quattro blob nel worktree. [Test D-115](../tests/test_semantic_provider_r3_adapter_transition.py) · [Test runbook](../tests/test_r3_runbooks.py) · [Parità T2](../tests/test_module_release_no_delta.py)
+
+## Prima della finestra
+
+| Lavoro residuo | Stima operativa |
+|---|---:|
+| Build CI adapter, attestazione e digest OCI manifest/config, test keyword dentro l’immagine | 2–3 h |
+| Qualifica su Engine equivalente o VM, comprese coesistenza IP a container fermi, stop di entrambi i ruoli, rinnovo lease, D-107 se presente e ritorno dopo start parziale | 3–6 h |
+| Readback della testa 39, mount e sequenze libere, raccolta A2/B1/D-042 e acceptance v5.1, generazione e review dei book, approvazioni | 1–3 h |
+
+La preparazione richiede **6–12 ore** e la finestra **1–2 ore**, esclusi coda CI e tempi di approvazione. L’operatore approva immagine e profilo, riserva nome e transazione della creazione, autorizza firma installer, finestra e digest dei plan. In finestra verificare la coppia selezionata e il rinnovo, eseguire sonda C e query multi-parola di Semantic #75 con provenienza dei risultati. Nel profilo D-107 eseguire anche le sonde POST e GET. Le verifiche locali esercitano contratti e letture simulate. Engine, firme e risultato applicativo sul sito sono ancora da qualificare.

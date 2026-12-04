@@ -1,0 +1,26 @@
+{
+  "baselineCommit": "de45cbf55fce2c4e82b698ed1db720f00849712f",
+  "patchSha256": "23080f3103c522bea2f7c755ba88afabe8bd910b7bba9e659107b0a6b810fab5",
+  "controllers": {
+    "scripts/issue-semantic-provider-acceptance-v51.py": {
+      "baseSha256": "3eca8a5bd3a4cdf2b348c4acb864508ccc0ef8f85a77dd096004552a88e7c3ad",
+      "candidateSha256": "278ce1e5acc1e8955da0a6692fc19d02b6a3986b1a590a96c56265a9c337d7e7"
+    },
+    "scripts/issue-semantic-provider-operation-authorization.py": {
+      "baseSha256": "2652ea7f1599b3f1732a604bf96544d3ab36efd1815727a7edd276bee00696da",
+      "candidateSha256": "2b8c3a0750c876b01bb469d3712d14927506d02984c089347daae8792aa14252"
+    },
+    "tools/semantic_provider_r3/compose.py": {
+      "baseSha256": "4afbaabfe256b728ed70a5ee137b329df58723f6c06e8baf58983ad116ded2ef",
+      "candidateSha256": "b66b4b9b3ff16c3d83ccab038af2cbac72c3b01b8ab8de5aea7087f056465df7"
+    },
+    "tools/semantic_provider_r3/upgrade.py": {
+      "baseSha256": "e6e0a50051b2806a13f00f9144aeae9b0bf533ecead71c4012b5ede0ed535d84",
+      "candidateSha256": "40ed38485636b7735fd6d404bbdf1e833c3f66ca7e0b5fcd13cae6e759e1296c"
+    }
+  },
+  "sources": {
+    "tools/semantic_provider_r3/adapter_transition.py": "997e2930524a63ac132f3f566c88731561bc3914827db51d49a3b775d0a08b52",
+    "ops/vps/r3-v40-adapter-transition.sh.in": "3766e19ed24902e72c3f9bebafaa05f88a604595978794266ca17bd9e6992a3a"
+  }
+}
