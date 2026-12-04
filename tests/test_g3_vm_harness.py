@@ -123,6 +123,29 @@ class PlanTraceTests(unittest.TestCase):
         self.assertTrue(self.trace.read_only(True, self.summarize(created, written)))
         self.assertFalse(self.trace.read_only(True, self.summarize(written)))
 
+    def test_receipt_reports_unexpected_effects_with_only_public_trace_metadata(self):
+        summary = self.summarize(
+            '100<python3.13> fstat(8</usr/bin/openssl>, {st_dev=makedev(0, 7), st_ino=21, st_mode=S_IFREG|0755}) = 0',
+            '110<python3.13> execve("/proc/100/fd/8", ["hidden-argv"], ["hidden-env"]) = 0',
+            '110<openssl> clone(child_stack=NULL, flags=CLONE_FILES|CLONE_THREAD) = 111<openssl>',
+            '111<openssl> write(4</tmp/hidden-name>, "hidden-payload", 14 <unfinished ...>',
+            '111<openssl> <... write resumed>) = 14',
+            '112<bash> execve("/usr/bin/bash", ["bash"], []) = 0',
+            '112<bash> openat(AT_FDCWD, "/dev/tty", O_RDWR) = -1 ENXIO (No such device or address)',
+            '112<hidden-comm> rename("/var/lib/g3-vm/pointer", "/hidden-destination") = 0',
+        )
+        self.assertEqual(self.summarize()['unexpectedFileEffectDetails'], [])
+        self.assertEqual(summary['unexpectedFileEffects'], 3)
+        self.assertCountEqual(summary['unexpectedFileEffectDetails'], [
+            {'syscall': 'write', 'path': '/tmp/<redacted>', 'pid': 111, 'comm': 'openssl',
+             'executableIdentity': {'device': 7, 'inode': 21}},
+            {'syscall': 'openat', 'path': '/dev/tty', 'pid': 112, 'comm': 'bash', 'executableIdentity': None},
+            {'syscall': 'rename', 'path': '/var/lib/g3-vm/pointer', 'destination': '<redacted>',
+             'pid': 112, 'comm': '<redacted>', 'executableIdentity': None},
+        ])
+        self.assertNotIn('hidden-', json.dumps(summary))
+        self.assertFalse(self.trace.read_only(True, summary))
+
     def test_stat_uses_the_returned_structure_even_with_a_lookalike_fd_path(self):
         for name, prefix, suffix in (('fstat', '', ''), ('newfstatat', '"", ', ', AT_EMPTY_PATH')):
             for path_inode, stat_inode in ((21, 22), (22, 21)):
@@ -393,7 +416,7 @@ class NativeLaunchTests(unittest.TestCase):
         verified.assert_called_once_with(openssl, limit=64_000_000, snapshot=False)
         legacy.assert_called_once_with()
 
-    def test_traced_reconcile_pins_legacy_nft_without_changing_the_reader_checks(self):
+    def test_traced_reconcile_pipes_pinned_nft_without_changing_the_reader_checks(self):
         import live_observer
 
         path, digest = '/usr/sbin/nft', 'a' * 64
@@ -401,28 +424,28 @@ class NativeLaunchTests(unittest.TestCase):
         legacy = live_observer.api
         listing = legacy.canonical({'nftables': [{'table': {'family': f, 'name': 'g3'}} for f in ('inet', 'bridge')]})
 
-        def run(argv, *, stdout, **kwargs):
-            self.assertEqual(argv[:3], ['/proc/100/fd/12', '-j', 'list'])
-            self.assertEqual(kwargs['timeout'], 30)
-            self.assertEqual(kwargs['stdin'], subprocess.DEVNULL)
-            stdout.write(listing)
-            return SimpleNamespace(returncode=0)
+        def capture(argv, fd, inherited, env, **kwargs):
+            self.assertEqual(argv[:3], [path, '-j', 'list'])
+            self.assertEqual((fd, inherited), (12, ()))
+            self.assertEqual(env, {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LC_ALL': 'C'})
+            self.assertEqual(kwargs, {'timeout': 30, 'limit': 8_388_608, 'reason': 'BOUNDED_COMMAND_FAILED'})
+            return listing
 
         def reconcile():
             self.assertEqual(set(legacy.tables({'path': path, 'sha256': digest}, 'g3')), {'inet', 'bridge'})
-            self.assertEqual(legacy.executable('/usr/bin/other', digest), '/usr/bin/other')
+            self.assertEqual(legacy.command({'path': '/usr/bin/other'}, ['version']), b'fallback')
             return 0
 
         with (patch.object(legacy, 'executable', side_effect=lambda path, _: path) as check,
-              patch.object(legacy.subprocess, 'run', side_effect=run) as executed,
-              patch.object(live_observer.os, 'getpid', return_value=100),
+              patch.object(legacy, 'command', return_value=b'fallback') as fallback,
+              patch.object(live_observer, 'capture_bounded', side_effect=capture) as executed,
               patch.object(live_observer, 'verified_executable', return_value=nullcontext((binary, digest))) as verified,
               patch.object(live_observer.g3_reconcile, 'main', side_effect=reconcile)):
             self.assertEqual(live_observer.plan_with_pinned_nft(path, digest), 0)
-            self.assertIs(legacy.executable, check)
-        verified.assert_called_once_with({'path': path, 'sha256': digest}, snapshot=False)
-        self.assertEqual(check.call_args_list, [unittest.mock.call(path, digest)] * 6
-                         + [unittest.mock.call('/usr/bin/other', digest)])
+            self.assertIs(legacy.command, fallback)
+        fallback.assert_called_once_with({'path': '/usr/bin/other'}, ['version'], None)
+        self.assertEqual(verified.call_args_list, [unittest.mock.call({'path': path, 'sha256': digest}, snapshot=False)] * 3)
+        self.assertEqual(check.call_args_list, [unittest.mock.call(path, digest)] * 6)
         self.assertEqual([call.args[0][3:] for call in executed.call_args_list],
                          [['tables'], ['table', 'inet', 'g3'], ['table', 'bridge', 'g3']])
 

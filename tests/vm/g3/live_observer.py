@@ -14,7 +14,7 @@ from signing import generate_key
 from tools.semantic_authority_mandates import mandates
 from tools.semantic_lease_kernel_migration import boot_dispatcher as api, g3_contract as g, g3_reconcile
 from tools.semantic_lease_kernel_migration import g3_observer_locks as locks
-from tools.semantic_lease_kernel_migration.site_composer import observer_script, verified_executable
+from tools.semantic_lease_kernel_migration.site_composer import capture_bounded, observer_script, verified_executable
 from tools.semantic_provider_operation import authorization as a
 from tools.semantic_provider_r3 import install_common as i
 
@@ -215,28 +215,35 @@ def terminal_records(active):
 
 
 def plan_with_pinned_nft(path, digest):
-    # Reconciliation also uses the legacy stdout spool for its three nft reads.
-    # Retain boot.command and both of its executable checks around every read.
-    with verified_executable({'path': path, 'sha256': digest}, snapshot=False) as (binary, _):
-        original = api.executable
-        procfd = f'/proc/{os.getpid()}/fd/{binary.fileno()}'
+    # Keep the real table reads and both legacy checks, with stdout collected
+    # through a bounded pipe so the traced plan does not need a disk spool.
+    ref = {'path': path, 'sha256': digest}
+    original = api.command
 
-        def executable(candidate, expected):
-            checked = original(candidate, expected)
-            return procfd if (checked, expected) == (path, digest) else checked
+    def command(binding, argv, raw=None):
+        if binding != ref or raw is not None or argv[:2] != ['-j', 'list']:
+            return original(binding, argv, raw)
+        checked = api.executable(path, digest)
+        try:
+            with verified_executable(ref, snapshot=False) as (binary, _):
+                return capture_bounded([checked, *argv], binary.fileno(), (),
+                                       {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LC_ALL': 'C'},
+                                       timeout=30, limit=8_388_608, reason='BOUNDED_COMMAND_FAILED')
+        finally:
+            api.executable(path, digest)
 
-        with patch.object(api, 'executable', executable):
-            return g3_reconcile.main()
+    with patch.object(api, 'command', command):
+        return g3_reconcile.main()
 
 
 def traced_plan(owner, pointer, guard, cids):
     config = load(CONFIG)
-    readers = {config[k]['path'] for k in ('opensslBinding', 'docker', 'systemctl')} | {owner['nftPath']}
+    readers = {config[k]['path'] for k in ('opensslBinding', 'docker', 'systemctl')}
     cli = ('import sys; sys.path[:0] = sys.argv[1:3]; nft = sys.argv[3:5]; del sys.argv[1:5]; '
            'from live_observer import plan_with_pinned_nft; raise SystemExit(plan_with_pinned_nft(*nft))')
     with TemporaryDirectory(dir=ROOT) as temp, plan_trace.pinned_reader_identities(readers) as approved:
         trace = Path(temp) / 'plan.trace'
-        raw = subprocess.check_output(['strace', '-f', '-qq', '-yy', '-s', '256', '-o', str(trace),
+        raw = subprocess.check_output(['strace', '-f', '-qq', '-yy', '-Y', '-s', '256', '-o', str(trace),
                                        '-e', f'trace={plan_trace.TRACE}', '-e', 'abbrev=!fstat,newfstatat',
                                        '--', sys.executable, '-I', '-B',
                                        '-c', cli, str(ROOT), str(SOURCE), owner['nftPath'], owner['nftSha256'],

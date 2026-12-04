@@ -97,7 +97,7 @@ def trace_writes(trace):
     tables = DescriptorTables()
     # One interleaved trace keeps changes to a shared table in syscall order.
     with trace.open(encoding="utf-8") as stream:
-        for pid, call, args in calls(stream):
+        for pid, _, call, args in calls(stream):
             tables.record_change(pid, call, args)
             if call == "connect":
                 api.need(not re.search(r'sun_path="(?:/var)?/run/docker\.sock"', args), "VM_ENGINE_PROBE_BYPASSED")
