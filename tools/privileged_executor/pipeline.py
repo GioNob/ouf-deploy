@@ -2093,10 +2093,20 @@ def recover_stale_task(self, origin, root, sup, southbound, claim, authority, de
         self.check_window()
     except Held:
         held("R3_TASK_DELETE_PENDING", cleanup)
-    status = invoke(netns.delete_task, task["ctr"], netns.CONTAINERD_SOCKET, "moby", proof["cid"])
+    status = phase_two(invoke, held, cleanup, task["ctr"], proof["cid"])
     if status != 0:
         need(observe() == cleanup, "R3_TASK_DELETE_OUTCOME_UNPROVEN")
         held("R3_TASK_DELETE_PENDING", cleanup)
     netns.wait_shim_exit(deadline)
     need(observe(deleted=True) == cleanup, "R3_TASK_DELETE_OUTCOME_UNPROVEN")
     return cleanup
+
+
+def phase_two(invoke, held, cleanup, ctr, cid):
+    """Record the pending phase 2 when the window closes before ctr starts."""
+    try:
+        return invoke(netns.delete_task, ctr, netns.CONTAINERD_SOCKET, "moby", cid)
+    except Held as error:
+        if "R3_TASK_DELETE_WINDOW_CLOSED" in str(error):
+            held("R3_TASK_DELETE_PENDING", cleanup)
+        raise

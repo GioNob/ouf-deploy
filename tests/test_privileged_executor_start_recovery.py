@@ -878,6 +878,25 @@ class FailedStartRecovery(unittest.TestCase):
         self.assertEqual(readback["reason"], "R3_TASK_DELETE_PENDING")
         self.assertIsNotNone(readback["runtimeCleanup"])
 
+    def test_window_closing_before_ctr_starts_records_the_pending_phase_two(self):
+        self.prepare_stale_task()
+        plan = self.stale_plan()
+        apply = self.cutover(run=self.comp_run, phase="apply", stamp=plan["digest"])
+        original = netns.delete_task
+
+        def closed(*args):
+            raise mandate.Held("R3_TASK_DELETE_WINDOW_CLOSED")
+
+        with patch.object(netns, "delete_task", closed):
+            with self.assertRaisesRegex(mandate.Held, "R3_TASK_DELETE_PENDING"):
+                apply.execute_phase("apply")
+        self.assertIs(netns.delete_task, original)
+        self.assertEqual(len(self.deletes), 1)
+        name = plan["compensation"]["taskRecovery"]["effect"]
+        readback = store.read(self.failure_origin / (name + ".readback"))
+        self.assertEqual(readback["reason"], "R3_TASK_DELETE_PENDING")
+        self.assertIsNotNone(readback["runtimeCleanup"])
+
 
 class NativeNamespaceRecovery(unittest.TestCase):
     def test_native_workflow_enables_nsfs_check_under_sudo(self):
