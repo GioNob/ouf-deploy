@@ -15,7 +15,7 @@ from threading import Thread
 import time
 from unittest.mock import patch
 
-from plan_trace import DescriptorTables, FD_CHANGES, FILE_CHANGES, OPEN, PROCESS_CHANGES, calls, fd_path
+from plan_trace import DescriptorTables, FD_CHANGES, FILE_CHANGES, OPEN, PROCESS_CHANGES, STRACE_FOLLOW, calls, fd_path
 from tools.semantic_authority_mandates import mandates
 from tools.semantic_lease_kernel_migration import boot_dispatcher as api
 from tools.semantic_lease_kernel_migration import site_composer as composer
@@ -328,7 +328,7 @@ def run(root, source, image):
 
         def compose_trace(invoke, destination, label):
             trace = root / (label + ".trace")
-            command = ["strace", "-f", "-qq", "-y", "-s", "8192", "-o", trace, "-e", "trace=" + trace_calls]
+            command = [*STRACE_FOLLOW, "-y", "-s", "8192", "-o", trace, "-e", "trace=" + trace_calls]
             result = subprocess.run([*command, *invoke, "--output-directory", destination], capture_output=True,
                                     env={**os.environ, "TMPDIR": str(scratch)}, timeout=30)
             writes = set(trace_writes(trace))

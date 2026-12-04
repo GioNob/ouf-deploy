@@ -112,6 +112,44 @@ class PlanTraceTests(unittest.TestCase):
             ('1264', 'sh', 'exit_group', '1) = ?'),
         ])
 
+    def test_strace_keeps_calls_without_a_return_when_the_tracee_dies(self):
+        calls = self.trace.calls([
+            '412   write(4</scratch/result>, "data", 4 <unfinished ...>',
+            '410   exit_group(0)                     = ?',
+            '412   <... write resumed> <unfinished ...>) = ?',
+            '412   +++ exited with 0 +++',
+            '410   +++ exited with 0 +++',
+            '420   openat(AT_FDCWD, "/scratch/fifo", O_WRONLY <unfinished ...>',
+            '421   openat(AT_FDCWD, "/scratch/fifo", O_WRONLY <unfinished ...>) = ?',
+            '421   +++ killed by SIGKILL +++',
+            '420   +++ killed by SIGKILL +++',
+        ])
+        self.assertEqual(list(calls), [
+            ('412', None, 'write', '4</scratch/result>, "data", 4) = ?'),
+            ('410', None, 'exit_group', '0) = ?'),
+            ('421', None, 'openat', 'AT_FDCWD, "/scratch/fifo", O_WRONLY) = ?'),
+            ('420', None, 'openat', 'AT_FDCWD, "/scratch/fifo", O_WRONLY) = ?'),
+        ])
+
+    def test_strace_reports_the_suspended_line_without_trace_payloads(self):
+        prefix = (
+            '410   close(3) = 0',
+            '412<private-comm> write(4</private/file>, "private-payload", 15 <unfinished ...>',
+        )
+        for suffix in (
+            (),
+            ('412<private-comm> <... write resumed> <unfinished ...>) = ?',),
+            ('412<private-comm> <... write resumed>) = ?', '413   +++ killed by SIGKILL +++'),
+            ('412<private-comm> --- SIGTERM {si_signo=SIGTERM, si_code=SI_USER, si_pid=410, si_uid=0} ---',),
+            ('412<private-comm> close(4</private/file>) = 0',),
+            ('412<private-comm> <... write resumed>) = malformed-private-return',),
+        ):
+            with self.subTest(suffix=suffix), self.assertRaises(ValueError) as raised:
+                list(self.trace.calls([*prefix, *suffix]))
+            self.assertEqual(str(raised.exception),
+                             'VM_PLAN_TRACE_INCOMPLETE pid=412 syscall=write line=2 '
+                             'record=write(<redacted> <unfinished ...>')
+
     def test_strace_rejects_malformed_or_unresolved_records(self):
         unfinished = '1262<bash> openat(AT_FDCWD, "/dev/tty", O_RDWR <unfinished ...>'
         resumed = '1262<bash> <... openat resumed>) = -1 ENXIO (No such device or address)'
@@ -129,11 +167,15 @@ class PlanTraceTests(unittest.TestCase):
             (unfinished, resumed.replace('openat resumed', 'ioctl resumed')),
             (unfinished, resumed + ' trailing garbage'),
             (unfinished, '1262<bash> +++ exited with 0 +++'),
-            (unfinished, '1262<bash> +++ killed by SIGKILL +++'),
+            (unfinished, '1263<sh> +++ killed by SIGKILL +++'),
+            (unfinished + ') = 0', '1262<bash> +++ killed by SIGKILL +++'),
+            (unfinished, '1262<bash> <... openat resumed> <unfinished ...>) = ?', resumed),
+            ('1262<bash> exit_group(1) = ?', '1262<bash> +++ exited with 0 +++'),
             ('1262<bash> exit_group(1 <unfinished ...>', '1262<bash> +++ exited with 0 +++'),
             ('1262<bash> exit_group(0 <unfinished ...>', '1263<sh> +++ exited with 0 +++'),
+            ('1262<bash> exit_group(0 <unfinished ...>', '1262<bash> +++ exited with 256 +++'),
         ):
-            with self.subTest(lines=lines), self.assertRaisesRegex(ValueError, '^VM_PLAN_TRACE_INCOMPLETE$'):
+            with self.subTest(lines=lines), self.assertRaisesRegex(ValueError, '^VM_PLAN_TRACE_INCOMPLETE '):
                 list(self.trace.calls(lines))
 
     def test_unchanged_snapshot_is_insufficient_when_engine_or_temp_effects_drift(self):
@@ -437,6 +479,19 @@ class PlanTraceTests(unittest.TestCase):
 
 
 class ComposeTraceTests(unittest.TestCase):
+    def test_terminated_write_remains_in_compose_write_scope(self):
+        self.enterContext(patch.object(sys, 'path', [str(VM / 'g3'), str(VM.parents[1]), *sys.path]))
+        import compose_site
+
+        self.enterContext(patch.object(compose_site, 'Path', PurePosixPath))
+        trace = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'compose.trace'
+        write = '412   write(4</outside/unexpected>, "bytes", 5 <unfinished ...>\n'
+        trace.write_text(write + '412   +++ killed by SIGKILL +++\n', encoding='ascii')
+        self.assertEqual(list(compose_site.trace_writes(trace)), [PurePosixPath('/outside/unexpected')])
+        trace.write_text(write, encoding='ascii')
+        with self.assertRaisesRegex(ValueError, 'VM_PLAN_TRACE_INCOMPLETE pid=412 syscall=write line=1'):
+            list(compose_site.trace_writes(trace))
+
     def test_only_mutations_of_traced_snapshots_are_exempt(self):
         self.enterContext(patch.object(sys, 'path', [str(VM / 'g3'), str(VM.parents[1]), *sys.path]))
         import compose_site

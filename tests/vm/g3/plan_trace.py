@@ -1,6 +1,7 @@
 """Summarize effects from strace on the VM plan and its descendants."""
 from collections import Counter
 from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
 import os
 from os import stat
 import re
@@ -18,6 +19,8 @@ EXIT_CALLS = {'exit', 'exit_group'}
 PROCESS_CHANGES = FORKS | EXIT_CALLS | {'unshare'}
 FD_INSTALLS = OPEN | {'creat', 'dup', 'dup2', 'dup3', 'memfd_create'}
 FD_CHANGES = FD_INSTALLS | {'close', 'close_range', 'fcntl'}
+# Keep exit notifications while suppressing attach and detach messages.
+STRACE_FOLLOW = ('strace', '-f', '-q')
 TRACE = ','.join(('%file', 'fstat', 'connect', *sorted(PROCESS_CHANGES),
                   *sorted(FD_CHANGES | WRITES)))
 QUOTED = re.compile(r'"([^"\\]*)"')
@@ -48,6 +51,7 @@ SIGNAME = r'SIG[A-Z0-9_]+'
 SIGNAL = re.compile(rf'--- ({SIGNAME})(?: \{{si_signo=\1(?:, .*)?\}})? ---|--- stopped by {SIGNAME} ---')
 EXITED = re.compile(r'\+\+\+ exited with ([0-9]{1,3}) \+\+\+')
 KILLED = re.compile(rf'\+\+\+ killed by {SIGNAME}(?: \(core dumped\))? \+\+\+')
+EXIT_STATUS = re.compile(r'-?[0-9]{1,10}')
 EXEC_AT = re.compile(FD_ARGUMENT + r', "", .*\bAT_EMPTY_PATH\) = 0$')
 STAT_STRUCT = r'\{st_dev=makedev\((\w+), (\w+)\), st_ino=(\d+), st_mode=[^{}]+\}'
 FD_STAT = {
@@ -89,55 +93,93 @@ def argument_end(args):
     return None
 
 
+def incomplete_trace(line, pid=None, name=None, unfinished=False):
+    # Never echo arguments, fd annotations, comm, or arbitrary trace text.
+    detail = f'pid={pid or "?"} syscall={name or "?"} line={line}'
+    if unfinished:
+        detail += f' record={name}(<redacted> <unfinished ...>'
+    return ValueError(f'VM_PLAN_TRACE_INCOMPLETE {detail}')
+
+
+@dataclass(frozen=True)
+class PendingCall:
+    line: int
+    name: str
+    args: str
+    fork_index: int | None = None
+    awaiting_exit: bool = False
+
+    def error(self, pid):
+        return incomplete_trace(self.line, pid, self.name, unfinished=True)
+
+
 def calls(lines):
-    error = 'VM_PLAN_TRACE_INCOMPLETE'
     pending = {}
     ordered = []
-    for line in lines:
+    for line_number, line in enumerate(lines, 1):
         match = PID_LINE.fullmatch(line.rstrip())
         if match is None:
-            raise ValueError(error)
+            raise incomplete_trace(line_number)
         pid, comm, call = match.groups()
+        suspended = pending.get(pid)
         if SIGNAL.fullmatch(call):
             continue
         exited = EXITED.fullmatch(call)
         if exited or KILLED.fullmatch(call):
-            if pid in pending:
-                name, args, _ = pending.pop(pid)
-                if (not exited or name not in EXIT_CALLS or not re.fullmatch(r'-?[0-9]{1,10}', args)
-                        or (int(args) & 255) != int(exited[1])):
-                    raise ValueError(error)
+            if exited and int(exited[1]) > 255:
+                raise suspended.error(pid) if suspended else incomplete_trace(line_number, pid)
+            if suspended:
+                name, args = suspended.name, suspended.args
+                if exited:
+                    coherent = (EXIT_STATUS.fullmatch(args) and (int(args) & 255) == int(exited[1])
+                                if name in EXIT_CALLS else suspended.awaiting_exit)
+                    if not coherent:
+                        raise suspended.error(pid)
+                if argument_end(args + ')') != len(args):
+                    raise suspended.error(pid)
+                del pending[pid]
+                # The syscall may already have had effects. Preserve its arguments and unknown result.
                 ordered.append((pid, comm, name, args + ') = ?'))
             continue
         start = None
         if resumed := RESUMED.fullmatch(call):
-            if pid not in pending or pending[pid][0] != resumed[1]:
-                raise ValueError(error)
-            name, args, start = pending.pop(pid)
-            args += resumed[2]
+            if suspended is None:
+                raise incomplete_trace(line_number, pid, resumed[1])
+            if suspended.name != resumed[1] or suspended.awaiting_exit:
+                raise suspended.error(pid)
+            name, args, start = suspended.name, suspended.args + resumed[2], suspended.fork_index
+            del pending[pid]
         else:
+            if suspended:
+                raise suspended.error(pid)
             entry = CALL.fullmatch(call)
-            if entry is None or pid in pending:
-                raise ValueError(error)
+            if entry is None:
+                raise incomplete_trace(line_number, pid)
             name, args = entry.groups()
             if args.endswith(UNFINISHED):
                 args = args.removesuffix(UNFINISHED)
                 if argument_end(args) is not None:
-                    raise ValueError(error)
+                    raise incomplete_trace(line_number, pid, name, unfinished=True)
                 if name in FORKS:
                     start = len(ordered)
                     ordered.append(None)
-                pending[pid] = name, args, start
+                pending[pid] = PendingCall(line_number, name, args, start)
                 continue
         end = argument_end(args)
         result = RETURN.fullmatch(args[end + 1:]) if end is not None else None
+        origin = suspended.line if suspended else line_number
         if result is None:
-            raise ValueError(error)
+            raise incomplete_trace(origin, pid, name, unfinished=suspended is not None)
         arguments = args[:end]
         if arguments.endswith(UNFINISHED):
             if result[1] != '?':
-                raise ValueError(error)
+                raise incomplete_trace(origin, pid, name, unfinished=True)
             arguments = arguments.removesuffix(UNFINISHED)
+            pending[pid] = PendingCall(origin, name, arguments, awaiting_exit=True)
+            continue
+        if result[1] == '?' and (suspended or name in EXIT_CALLS):
+            pending[pid] = PendingCall(origin, name, arguments, awaiting_exit=True)
+            continue
         args = f'{arguments}) = {result[1]}'
         event = pid, comm, name, args
         if start is not None and CHILD_PID.search(args):
@@ -147,7 +189,8 @@ def calls(lines):
         else:
             ordered.append(event)
     if pending:
-        raise ValueError(error)
+        pid, suspended = next(iter(pending.items()))
+        raise suspended.error(pid)
     yield from (event for event in ordered if event is not None)
 
 

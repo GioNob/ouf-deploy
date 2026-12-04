@@ -278,7 +278,7 @@ def traced_plan(owner, pointer, guard, cids):
            'from live_observer import plan_with_pinned_nft; raise SystemExit(plan_with_pinned_nft(*bindings))')
     with TemporaryDirectory(dir=ROOT) as temp, plan_trace.pinned_reader_identities(readers) as approved:
         trace = Path(temp) / 'plan.trace'
-        raw = subprocess.check_output(['strace', '-f', '-q', '-yy', '-Y', '-s', '256', '-o', str(trace),
+        raw = subprocess.check_output([*plan_trace.STRACE_FOLLOW, '-yy', '-Y', '-s', '256', '-o', str(trace),
                                        '-e', f'trace={plan_trace.TRACE}', '-e', 'abbrev=!fstat,newfstatat',
                                        '--', sys.executable, '-I', '-B',
                                        '-c', cli, str(ROOT), str(SOURCE), owner['nftPath'], owner['nftSha256'],
