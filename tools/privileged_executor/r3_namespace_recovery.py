@@ -506,7 +506,7 @@ def task_state(ctr, cid, *, deadline=None):
     return listed_task(raw, cid)
 
 
-def inspect_stale_task(proof, bindings, folder, *, present, deadline=None):
+def inspect_stale_task(proof, bindings, *, present, deadline=None):
     cid = proof["cid"]
     reason = "R3_TASK_SCOPE_DRIFT"
     need(cid == STALE_CID and proof["bootId"] == STALE_BOOT and proof["epoch"] == 41
@@ -542,7 +542,6 @@ def inspect_stale_task(proof, bindings, folder, *, present, deadline=None):
                  and os.path.samestat((proc / "exe").stat(), trusted(SHIM).stat())
                  and os.path.samestat((proc / "ns" / "mnt").stat(), (containerd / "ns" / "mnt").stat()),
                  "R3_TASK_SHIM_DRIFT")
-            need(not os.path.lexists(folder / "runtime-cleanup.json"), "R3_TASK_RUNTIME_CLEANUP_EXISTS")
         else:
             need(task is None and not shims and generation_dead(STALE_SHIM), "R3_TASK_DELETE_UNPROVEN")
         need(socket_identity() == socket, "R3_TASK_SOCKET_DRIFT")
@@ -552,17 +551,27 @@ def inspect_stale_task(proof, bindings, folder, *, present, deadline=None):
 
 def delete_task(ctr, socket, namespace, cid, deadline):
     """Request a plain task Delete. The shim acquires the OCI operation lock."""
+    return delete_command(ctr, ctr_args(socket, namespace, "tasks", "delete", cid), deadline, "R3_TASK_DELETE")
+
+
+def force_runtime_delete(wrapper, root, cid, deadline):
+    """Run the admitted runtime's FAILED-epoch cleanup before asking the shim."""
+    return delete_command(wrapper, ["--root", root, "delete", "--force", cid], deadline, "R3_RUNTIME_DELETE")
+
+
+def delete_command(binding, args, deadline, reason):
     timeout = min(20, deadline - time.monotonic())
-    need(timeout > 0, "R3_TASK_DELETE_WINDOW_CLOSED")
-    semantic_executable(ctr)
+    need(timeout > 0, reason + "_WINDOW_CLOSED")
+    semantic_executable(binding)
     try:
-        result = subprocess.run([ctr["path"], *ctr_args(socket, namespace, "tasks", "delete", cid)],
+        result = subprocess.run([binding["path"], *args],
                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                 timeout=timeout, env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"})
     except (OSError, subprocess.TimeoutExpired):
-        raise Held("R3_TASK_DELETE_OUTCOME_UNPROVEN") from None
-    need(result.returncode == 0, "R3_TASK_DELETE_OUTCOME_UNPROVEN")
-    semantic_executable(ctr)
+        raise Held(reason + "_OUTCOME_UNPROVEN") from None
+    semantic_executable(binding)
+    need(result.returncode >= 0, reason + "_OUTCOME_UNPROVEN")
+    return result.returncode
 
 
 def wait_shim_exit(deadline):

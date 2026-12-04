@@ -1689,7 +1689,7 @@ PARTIAL_STOP_EFFECT = "failure-stop-compensation"
 
 
 from mandate import FAILED_START_RUN, STALE_TASK_START_RUN
-from subprocess import TimeoutExpired
+import os
 import r3_namespace_recovery as netns
 
 START_RECOVERY_EFFECT = "start-namespace-recovery"
@@ -1796,11 +1796,15 @@ def compensate_failed_start(self, review):
     sup = self.supervisor(netns.HEAD)
     with recovery_locks(self, sup, stale_task) as (root, southbound):
         need(self.supervisor(netns.HEAD) == sup and not (origin / START_RECONCILIATION).exists()
-             and not (origin / (effect + ".claim")).exists(), "FAILED_START_RECOVERY_ALREADY_CLAIMED")
+             and (stale_task or not (origin / (effect + ".claim")).exists()), "FAILED_START_RECOVERY_ALREADY_CLAIMED")
         scope, namespace = (stale_task_scope(self, origin, root, sup) if stale_task
                             else recovery_scope(self, origin, root, sup))
         need(scope["claimSha256"] == req["claimSha256"], "FAILED_START_CLAIM_DRIFT")
         authority = self.authority()
+        if stale_task:
+            recovery = stale_task_slot(self, origin, root, namespace, scope, authority)
+            effect = recovery["effect"]
+            scope["taskRecovery"] = recovery
         current = self.with_window({"intent": intent(req), "profileSha256": digest(self.cfg),
                                     "authority": authority, "scope": scope})
         self.check_window()
@@ -1816,21 +1820,7 @@ def compensate_failed_start(self, review):
             remaining = self.check_window()
             deadline = time.monotonic() + remaining
             if stale_task:
-                # The wrapper takes its own nonblocking operation.lock. Keep
-                # the peer, authorization and coordinator locks across Delete.
-                try:
-                    southbound.close()
-                    try:
-                        netns.delete_task(scope["taskCleanup"]["ctr"], netns.CONTAINERD_SOCKET, "moby",
-                                          scope["namespaceCleanup"]["cid"], deadline)
-                    finally:
-                        southbound.enter_context(netns.lock(southbound_lock(root), empty=True))
-                    netns.wait_shim_exit(deadline)
-                    observed, receipt = stale_task_scope(self, origin, root, sup, deleted=True)
-                except (OSError, RuntimeError, ValueError, LookupError, TypeError, TimeoutExpired):
-                    raise Held("R3_TASK_DELETE_OUTCOME_UNPROVEN") from None
-                need(observed == scope and self.authority() == authority, "FAILED_START_RECOVERY_READBACK_DRIFT")
-                return receipt
+                return recover_stale_task(self, origin, root, sup, southbound, claim, authority, deadline)
             return netns.unmount(namespace, scope["namespaceCleanup"], deadline)
 
         receipt = Journal(origin, guard=self.window_guard).effect(effect, claim, cleanup)
@@ -1860,7 +1850,7 @@ def committed_book_result(self, directory, op, claim, checkpoint):
             need(cleanup == receipt["cleanup"], "FAILED_START_RECONCILIATION_DRIFT")
         else:
             current, _ = recovery_scope(self, directory, root, sup, cleaned=receipt["cleanup"])
-        need(current == receipt["scope"] and self.authority() == receipt["authority"],
+        need(current == start_observation(receipt["scope"]) and self.authority() == receipt["authority"],
              "FAILED_START_RECONCILIATION_DRIFT")
     checkpoint[START_RECONCILIATION] = digest(receipt)
 
@@ -1918,6 +1908,8 @@ def start_reconciliation(self, directory, effect_name):
     plan = read(approved / "plan")
     effect = {"run": receipt["run"], "planSha256": receipt["planSha256"], "scope": receipt["scope"]}
     review = read(approved / "apply.review")
+    if effect_name == STALE_TASK_RECOVERY_EFFECT:
+        effect_name = receipt["scope"].get("taskRecovery", {}).get("effect", effect_name)
     need(receipt["status"] == "RECONCILED" and receipt["planSha256"] == digest(plan) == review["request"]["digest"]
          and review["request"]["run"] == approved.name and review["request"]["phase"] == "apply"
          and review["request"]["claimSha256"] == receipt["scope"]["claimSha256"]
@@ -1928,7 +1920,7 @@ def start_reconciliation(self, directory, effect_name):
     return receipt
 
 
-def stale_task_scope(self, origin, root, sup, *, deleted=False):
+def stale_task_scope(self, origin, root, sup, *, deleted=False, deadline=None):
     previous = self.root / FAILED_START_RUN
     old_stamp, old_claim, old_failed, rollback = failed_start_evidence(self, previous)
     ns = start_reconciliation(self, previous, START_RECOVERY_EFFECT)
@@ -1963,7 +1955,7 @@ def stale_task_scope(self, origin, root, sup, *, deleted=False):
                                     retry=(proposal["observation"], failed["lastObservation"]))
     prior = frozen_scope["namespaceCleanup"]
     need(all(prior[k] == proof[k] for k in prior if not k.startswith("adapter")), "FAILED_START_NAMESPACE_DRIFT")
-    transport = netns.inspect_stale_task(proof, proposal["bindings"], namespace.parent, present=not deleted)
+    transport = netns.inspect_stale_task(proof, proposal["bindings"], present=not deleted, deadline=deadline)
     scope = {"run": origin.name, "claimSha256": stamp, "head": netns.HEAD,
              "namespaceReconciliationSha256": digest(ns), "namespaceCleanup": proof,
              "taskCleanup": {**transport, "pid": netns.STALE_INIT["pid"], "shim": netns.STALE_SHIM}}
@@ -1988,3 +1980,123 @@ def recovery_locks(self, sup, stale_task):
     with netns.locked(self, sup, delegated_lock=path) as root, ExitStack() as southbound:
         southbound.enter_context(netns.lock(path, empty=True))
         yield root, southbound
+
+
+LEGACY_TASK_DELETE = ("47323817771", "4a785115a6505ef2e8f91f68fc9890551976bb4d1e4b3527281b3b86d043595b")
+
+
+def start_observation(scope):
+    return {key: value for key, value in scope.items() if key != "taskRecovery"}
+
+
+def observed_runtime_cleanup(root, namespace, scope):
+    folder = namespace.parent
+    if not os.path.lexists(folder / "runtime-cleanup.json"):
+        return None
+    row, _ = netns.document(folder / "adapter.json", scope["namespaceCleanup"]["southboundEpochSha256"])
+    return netns.runtime_cleanup(root / "versions" / str(netns.HEAD), folder, row)
+
+
+def stale_task_slot(self, origin, root, namespace, scope, authority):
+    """Keep each claim immutable and bind its successor to verified readback."""
+    effect, previous, cleanup = STALE_TASK_RECOVERY_EFFECT, None, None
+    blocked = "FAILED_START_RECOVERY_ALREADY_CLAIMED"
+    while (path := origin / (effect + ".claim")).exists():
+        claim = read(path)
+        stamp = digest(claim)
+        directory = self.root / claim["run"]
+        need(not (origin / (effect + ".receipt")).exists() and (origin / (effect + ".failure")).is_file()
+             and (directory / "plan").is_file() and (directory / "apply.review").is_file(), blocked)
+        failed, plan, approval = (read(origin / (effect + ".failure")), read(directory / "plan"),
+                                  read(directory / "apply.review")["request"])
+        need(claim == {"run": approval["run"], "planSha256": digest(plan), "scope": plan["scope"]}
+             and approval["phase"] == "apply" and approval["direction"] == "compensate"
+             and approval["digest"] == claim["planSha256"] and approval["failureRun"] == origin.name
+             and approval["claimSha256"] == scope["claimSha256"] and plan["authority"] == authority
+             and start_observation(claim["scope"]) == scope,
+             blocked)
+        recorded = claim["scope"].get("taskRecovery")
+        if recorded is None:
+            # Operator readback for this 89-l approval observed a wrapper
+            # denial before runtime cleanup. Verify its journal and
+            # re-prove the approved frame before any successor.
+            need(effect == STALE_TASK_RECOVERY_EFFECT and (claim["run"], claim["planSha256"]) == LEGACY_TASK_DELETE
+                 and failed == {"planSha256": stamp, "reason": "R3_TASK_DELETE_OUTCOME_UNPROVEN"}, blocked)
+            proof = digest(failed)
+        else:
+            need(recorded == {"effect": effect, "previous": previous, "runtimeCleanup": cleanup}
+                 and (origin / (effect + ".readback")).is_file(), blocked)
+            readback = read(origin / (effect + ".readback"))
+            reason = readback["reason"]
+            need(failed == {"planSha256": stamp, "reason": reason}
+                 and readback == {"planSha256": stamp, "reason": reason, "scope": scope,
+                                  "runtimeCleanup": readback["runtimeCleanup"]}, blocked)
+            if reason == "R3_RUNTIME_DELETE_NO_EFFECT":
+                need(cleanup is None and readback["runtimeCleanup"] is None, blocked)
+            else:
+                need(reason == "R3_TASK_DELETE_PENDING" and readback["runtimeCleanup"] is not None
+                     and (cleanup is None or readback["runtimeCleanup"] == cleanup)
+                     and read(origin / (effect + ".runtime-cleanup")) ==
+                         {"planSha256": stamp, "runtimeCleanup": readback["runtimeCleanup"]}, blocked)
+                cleanup = readback["runtimeCleanup"]
+            proof = digest(readback)
+        previous = {"run": claim["run"], "claimSha256": stamp, "evidenceSha256": proof}
+        effect = STALE_TASK_RECOVERY_EFFECT + "-" + stamp
+    if cleanup is None:
+        need(not os.path.lexists(namespace.parent / "runtime-cleanup.json"), "R3_TASK_RUNTIME_CLEANUP_EXISTS")
+    else:
+        need(observed_runtime_cleanup(root, namespace, scope) == cleanup, "R3_TASK_RUNTIME_CLEANUP_DRIFT")
+    return {"effect": effect, "previous": previous, "runtimeCleanup": cleanup}
+
+
+def recover_stale_task(self, origin, root, sup, southbound, claim, authority, deadline):
+    scope = claim["scope"]
+    approved = start_observation(scope)
+    recovery, task, proof = scope["taskRecovery"], scope["taskCleanup"], scope["namespaceCleanup"]
+    prefix = recovery["effect"]
+    stamp = digest(claim)
+
+    def invoke(delete, *args):
+        # The admitted wrapper takes this same nonblocking lock, directly
+        # or via the shim. Keep the peer, authorization and coordinator
+        # locks, and re-acquire the released lock before any readback.
+        southbound.close()
+        try:
+            return delete(*args, deadline)
+        finally:
+            southbound.enter_context(netns.lock(southbound_lock(root), empty=True))
+
+    def observe(*, deleted=False):
+        self.check_window()
+        current, result = stale_task_scope(self, origin, root, sup, deleted=deleted, deadline=deadline)
+        need(current == approved and self.authority() == authority, "FAILED_START_RECOVERY_READBACK_DRIFT")
+        receipt = result if deleted else observed_runtime_cleanup(root, result, current)
+        self.check_window()
+        return receipt
+
+    def held(reason, cleanup):
+        save(origin / (prefix + ".readback"),
+             {"planSha256": stamp, "scope": approved, "reason": reason, "runtimeCleanup": cleanup})
+        raise Held(reason)
+
+    cleanup = recovery["runtimeCleanup"]
+    if cleanup is None:
+        status = invoke(netns.force_runtime_delete, task["wrapper"], proof["runtimeRoot"], proof["cid"])
+        cleanup = observe()
+        # A normal command exit plus a full unchanged readback proves that
+        # neither phase took effect. Timeouts and interrupted readbacks do not.
+        if cleanup is None:
+            held("R3_RUNTIME_DELETE_NO_EFFECT", None)
+        need(status == 0, "R3_RUNTIME_DELETE_OUTCOME_UNPROVEN")
+    save(origin / (prefix + ".runtime-cleanup"), {"planSha256": stamp, "runtimeCleanup": cleanup})
+    try:
+        self.check_window()
+    except Held:
+        held("R3_TASK_DELETE_PENDING", cleanup)
+    status = invoke(netns.delete_task, task["ctr"], netns.CONTAINERD_SOCKET, "moby", proof["cid"])
+    if status != 0:
+        need(observe() == cleanup, "R3_TASK_DELETE_OUTCOME_UNPROVEN")
+        held("R3_TASK_DELETE_PENDING", cleanup)
+    netns.wait_shim_exit(deadline)
+    need(observe(deleted=True) == cleanup, "R3_TASK_DELETE_OUTCOME_UNPROVEN")
+    return cleanup
