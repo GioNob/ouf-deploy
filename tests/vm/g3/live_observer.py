@@ -1,7 +1,10 @@
 """Disposable signed R3 inputs for the live observer on the VM."""
+from contextlib import redirect_stdout
+from io import StringIO
 import os
 from pathlib import Path
 import shutil
+from stat import S_ISREG
 import subprocess
 import sys
 import time
@@ -214,12 +217,26 @@ def terminal_records(active):
         put(slot / 'current', {'epoch': 1, 'journalSha256': raw['sha256']})
 
 
-def plan_with_pinned_nft(path, digest):
+def sealed_launcher_identity(fd, expected_sha256):
+    import fcntl
+
+    info = os.fstat(fd)
+    error = 'VM_PLAN_LAUNCHER_UNPROVEN'
+    api.need(S_ISREG(info.st_mode) and 0 < info.st_size <= locks.MAX_LAUNCHER_BYTES, error)
+    seals = fcntl.fcntl(fd, fcntl.F_GET_SEALS)
+    api.need(seals & plan_trace.REQUIRED_SEALS == plan_trace.REQUIRED_SEALS, error)
+    raw = os.pread(fd, info.st_size + 1, 0)
+    api.need(len(raw) == info.st_size and api.sha(raw) == expected_sha256, error)
+    return os.getpid(), fd, info.st_dev, info.st_ino
+
+
+def plan_with_pinned_nft(path, digest, launcher_sha256):
     # Keep the real table reads and both legacy checks, with stdout collected
     # through a bounded pipe so the traced plan does not need a disk spool.
     ref = {'path': path, 'sha256': digest}
     original = api.command
     launch = locks.launch
+    launcher = None
 
     def command(binding, argv, raw=None):
         if binding != ref or raw is not None or argv[:2] != ['-j', 'list']:
@@ -234,33 +251,46 @@ def plan_with_pinned_nft(path, digest):
             api.executable(path, digest)
 
     def trace_launch(binary, launcher_fd, head, fds, *, python_fd=None):
-        # Observe both exec targets while their descriptors are still pinned.
-        os.fstat(launcher_fd)
+        nonlocal launcher
+        api.need(launcher is None, 'VM_PLAN_LAUNCHER_UNPROVEN')
+        launcher = sealed_launcher_identity(launcher_fd, launcher_sha256)
         if python_fd is not None:
             os.fstat(python_fd)
         return launch(binary, launcher_fd, head, fds, python_fd=python_fd)
 
-    with patch.object(api, 'command', command), patch.object(locks, 'launch', trace_launch):
-        return g3_reconcile.main()
+    output = StringIO()
+    with patch.object(api, 'command', command), patch.object(locks, 'launch', trace_launch), redirect_stdout(output):
+        status = g3_reconcile.main()
+    if status:
+        sys.stderr.write(output.getvalue())
+        return status
+    api.need(launcher is not None, 'VM_PLAN_LAUNCHER_UNPROVEN')
+    receipt = api.document(output.getvalue().strip().encode('ascii'))
+    print(api.canonical({'receipt': receipt, 'launcher': launcher}).decode('ascii'))
+    return 0
 
 
 def traced_plan(owner, pointer, guard, cids):
     config = load(CONFIG)
     readers = {config[k]['path'] for k in ('opensslBinding', 'docker', 'systemctl')}
-    cli = ('import sys; sys.path[:0] = sys.argv[1:3]; nft = sys.argv[3:5]; del sys.argv[1:5]; '
-           'from live_observer import plan_with_pinned_nft; raise SystemExit(plan_with_pinned_nft(*nft))')
+    launcher_sha256 = owner['reconcileObserver']['sha256']
+    cli = ('import sys; sys.path[:0] = sys.argv[1:3]; bindings = sys.argv[3:6]; del sys.argv[1:6]; '
+           'from live_observer import plan_with_pinned_nft; raise SystemExit(plan_with_pinned_nft(*bindings))')
     with TemporaryDirectory(dir=ROOT) as temp, plan_trace.pinned_reader_identities(readers) as approved:
         trace = Path(temp) / 'plan.trace'
         raw = subprocess.check_output(['strace', '-f', '-qq', '-yy', '-Y', '-s', '256', '-o', str(trace),
                                        '-e', f'trace={plan_trace.TRACE}', '-e', 'abbrev=!fstat,newfstatat',
                                        '--', sys.executable, '-I', '-B',
                                        '-c', cli, str(ROOT), str(SOURCE), owner['nftPath'], owner['nftSha256'],
+                                       launcher_sha256,
                                        '--pointer', str(pointer), '--guard-lock',
                                        str(guard), 'plan'], timeout=120, start_new_session=True,
                                       stdin=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        observed = api.document(raw)
+        launcher = (*observed['launcher'], launcher_sha256)
         with trace.open(encoding='ascii') as lines:
-            effects = plan_trace.effects(lines, config['dockerSocket'].removeprefix('unix://'), cids, approved)
-    return api.document(raw), effects
+            effects = plan_trace.effects(lines, config['dockerSocket'].removeprefix('unix://'), cids, approved, launcher)
+    return observed['receipt'], effects
 
 
 def exercise(boot):
