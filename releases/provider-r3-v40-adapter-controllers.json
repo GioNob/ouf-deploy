@@ -1,6 +1,6 @@
 {
   "baselineCommit": "de45cbf55fce2c4e82b698ed1db720f00849712f",
-  "patchSha256": "5d7fc6bd5133136e29fef3c2b2900d6d22023c5c1acaeb3aa3f3ba5b1772fb8c",
+  "patchSha256": "b5ce76ec9f9ee26ad1a1997c140b0130ef0ff4ee26de9f435442c9ed893a55a4",
   "controllers": {
     "scripts/issue-semantic-provider-acceptance-v51.py": {
       "baseSha256": "3eca8a5bd3a4cdf2b348c4acb864508ccc0ef8f85a77dd096004552a88e7c3ad",
@@ -16,7 +16,7 @@
     },
     "tools/semantic_provider_r3/upgrade.py": {
       "baseSha256": "e6e0a50051b2806a13f00f9144aeae9b0bf533ecead71c4012b5ede0ed535d84",
-      "candidateSha256": "e7292fc740b4231f1e17ab8a0642004752707d951a089b2c11331b488718dbe3"
+      "candidateSha256": "791d02225ab0dd81b1a448f6242da43346ec0e778174e24b9c859d56f0cce37b"
     }
   },
   "sources": {

@@ -1,6 +1,6 @@
 """D-115 composition, issuance lineage and upgrade/return observation."""
 
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from functools import lru_cache
 from pathlib import Path, PurePosixPath
 import runpy
@@ -410,7 +410,18 @@ class AdapterTransition(unittest.TestCase):
             original_custody = native.custody
             old_wrapper = original_custody(wrapper, 0o755)[0]
             identity = tuple(range(9))
-            disk, directories, starts = {}, set(), []
+            disk, directories, systemd_calls = {}, set(), []
+            guard_held = False
+
+            @contextmanager
+            def guard(*_):
+                nonlocal guard_held
+                self.assertFalse(guard_held)
+                guard_held = True
+                try:
+                    yield 17
+                finally:
+                    guard_held = False
 
             def custody(path, mode):
                 if isinstance(path, str):
@@ -421,6 +432,8 @@ class AdapterTransition(unittest.TestCase):
 
             def write_once(path, raw, report):
                 self.assertNotIn(path, disk)
+                if path.name.startswith('adapter-resume-claim-'):
+                    self.assertTrue(guard_held)
                 disk[path] = raw
 
             def mkdir_once(path, report):
@@ -436,9 +449,15 @@ class AdapterTransition(unittest.TestCase):
             def systemctl(args, action, *argv):
                 if action == 'show':
                     return properties
+                if action in ('daemon-reload', 'start'):
+                    self.assertFalse(guard_held)
+                    if args.resume_adapter_switch:
+                        claimed = [C.document(raw)['planSha256'] for path, raw in disk.items()
+                                   if path.name.startswith('adapter-resume-claim-')]
+                        self.assertIn(args.plan_sha256, claimed)
+                    systemd_calls.append(action)
                 if action == 'start':
-                    starts.append(action)
-                    if len(starts) == 1:
+                    if systemd_calls.count('start') <= 2:
                         raise C.A.OperationDenied('R3_SYSTEMCTL_FAILED')
 
             def switch(path, expected, after, out, lock, expected_identity, verify):
@@ -469,7 +488,7 @@ class AdapterTransition(unittest.TestCase):
                 (U.os, 'replace', {'side_effect': lambda src, dest: disk.update({dest: disk.pop(src)})}),
                 (U.os, 'fstat', {'return_value': SimpleNamespace(st_dev=0, st_ino=1)}),
                 (U.I, 'module_scope', {'side_effect': nullcontext}),
-                (U.I, 'guard', {'side_effect': lambda *_: nullcontext(17)}),
+                (U.I, 'guard', {'side_effect': guard}),
                 (U.I, 'mkdir_once', {'side_effect': mkdir_once}),
                 (U.I, 'write_once', {'side_effect': write_once}),
                 (U.I, 'verify_publication', {'side_effect': verify_publication}),
@@ -497,18 +516,37 @@ class AdapterTransition(unittest.TestCase):
             self.assertEqual(U.main(), 0, printer.call_args)
             resume = C.document(printer.call_args.args[0].encode())
             self.assertEqual(resume['adapterResume']['claimSha256'], C.sha(disk[output / 'upgrade-claim.json']))
+            first_claim = output / f"adapter-resume-claim-{resume['adapterResume']['claimSha256']}.json"
             args.plan, args.apply, args.plan_sha256 = False, True, '0' * 64
             self.assertEqual(U.main(), 1)
-            self.assertEqual(starts, ['start'])
+            self.assertEqual(systemd_calls, ['daemon-reload', 'start'])
             args.plan_sha256 = resume['planSha256']
             cfg_path = version / 'runtime-configuration.json'
             disk[cfg_path] = b'changed since resume plan'
             self.assertEqual(U.main(), 1)
-            self.assertEqual(starts, ['start'])
+            self.assertEqual(systemd_calls, ['daemon-reload', 'start'])
             disk[cfg_path] = published[cfg_path]
+            self.assertNotIn(first_claim, disk)
+            stale = U.I.digest_plan(U.adapter_resume_observation(args)[0])
+            self.assertEqual(U.main(), 1)
+            self.assertEqual(C.document(printer.call_args.args[0].encode())['reason'], 'R3_SYSTEMCTL_FAILED')
+            self.assertEqual(systemd_calls, ['daemon-reload', 'start'] * 2)
+            self.assertNotIn(output / 'adapter-resume-result.json', disk)
+            self.assertEqual(U.main(), 1, 'a failed resume must consume its approval')
+            self.assertEqual(C.document(printer.call_args.args[0].encode())['reason'], 'R3_PLAN_DIGEST_CHANGED')
+            with self.assertRaisesRegex(C.A.OperationDenied, 'R3_OBSERVATION_DRIFT'):
+                U.adapter_resume(args, stale, {})
+            self.assertEqual(systemd_calls, ['daemon-reload', 'start'] * 2)
+
+            args.plan, args.apply, args.plan_sha256 = True, False, None
+            self.assertEqual(U.main(), 0, printer.call_args)
+            retry = C.document(printer.call_args.args[0].encode())
+            self.assertNotEqual(retry['planSha256'], resume['planSha256'])
+            self.assertEqual(retry['adapterResume']['previousAttemptSha256'], C.sha(disk[first_claim]))
+            args.plan, args.apply, args.plan_sha256 = False, True, retry['planSha256']
             self.assertEqual(U.main(), 0, printer.call_args)
             locks.assert_called_with(root, sorted({*state['adapterTransition']['operationLocks'], NEW_CID}))
-            self.assertEqual(starts, ['start', 'start'])
+            self.assertEqual(systemd_calls, ['daemon-reload', 'start'] * 3)
             self.assertEqual(C.sha(disk[wrapper]), state['wrapperProposed']['sha256'])
             self.assertEqual(C.document(disk[output / 'result.json']), failure)
             self.assertEqual(C.document(disk[output / 'adapter-resume-result.json'])['status'],

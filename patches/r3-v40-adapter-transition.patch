@@ -295,7 +295,7 @@ index 3dd73a6eca740571b10d2a36cd27c6e8a5f2a723..994db5847c0927fa0835e27792af4158
          from tools.semantic_lease_kernel_migration.transition_g3 import role_bindings
          require(role_bindings({'authorization': {'roles': operation_roles}}) ==
 diff --git a/tools/semantic_provider_r3/upgrade.py b/tools/semantic_provider_r3/upgrade.py
-index cb272e89520fc828a9a503a31b62062f35a8192d..0fd1cac309cd324715023709b9a43768131183c8 100644
+index cb272e89520fc828a9a503a31b62062f35a8192d..6feafbe9cb3f87b083929f64a2a3c4d79e958fea 100644
 --- a/tools/semantic_provider_r3/upgrade.py
 +++ b/tools/semantic_provider_r3/upgrade.py
 @@ -4,8 +4,10 @@
@@ -429,10 +429,15 @@ index cb272e89520fc828a9a503a31b62062f35a8192d..0fd1cac309cd324715023709b9a43768
 
 
  def transition_observation(args, claim=None):
-@@ -535,6 +605,44 @@
+@@ -535,6 +605,59 @@
              T.durable_file(output / 'result.json', canonical(result))
 
 
++def adapter_resume_claim(output, resume):
++    predecessor = resume['previousAttemptSha256'] or resume['claimSha256']
++    return output / f'adapter-resume-claim-{predecessor}.json'
++
++
 +def adapter_resume_observation(args):
 +    """Bind the resume plan to the published forward upgrade and its failed start."""
 +    state, composed = observe(args, published=True, unit_switched=True)
@@ -455,7 +460,15 @@ index cb272e89520fc828a9a503a31b62062f35a8192d..0fd1cac309cd324715023709b9a43768
 +            and not os.path.lexists(output / 'adapter-resume-result.json'), D115.RESUME)
 +    I.verify_publication(root, composed, code_root=version_root(root, state['versionAfter']),
 +                         require_no_epochs=False)
-+    state['adapterResume'] = {'claimSha256': sha(claim_raw), 'failureSha256': sha(failure_raw)}
++    resume = {'claimSha256': sha(claim_raw), 'failureSha256': sha(failure_raw), 'previousAttemptSha256': None}
++    # Each consumed approval occupies one write-once slot and binds the next plan.
++    while os.path.lexists(attempt_path := adapter_resume_claim(output, resume)):
++        raw = custody(attempt_path, 0o600)[0]
++        attempt = C.document(raw)
++        require(attempt.get('adapterResume') == resume
++                and I.digest_plan({k: v for k, v in attempt.items() if k != 'planSha256'}) == attempt, D115.RESUME)
++        resume['previousAttemptSha256'] = sha(raw)
++    state['adapterResume'] = resume
 +    return state, composed
 +
 +
@@ -467,14 +480,16 @@ index cb272e89520fc828a9a503a31b62062f35a8192d..0fd1cac309cd324715023709b9a43768
 +        with I.guard(args, proposal["lock"]):
 +            fresh, composed = adapter_resume_observation(args)
 +            require(I.digest_plan(fresh) == proposal, "R3_OBSERVATION_DRIFT")
-+        report.update(planSha256=proposal["planSha256"], adapterResume=proposal['adapterResume'])
++            resume = proposal['adapterResume']
++            report.update(phase="CLAIM_RESUME", planSha256=proposal["planSha256"], adapterResume=resume)
++            I.write_once(adapter_resume_claim(Path(proposal['outputDirectory']), resume), canonical(proposal), report)
 +        finish_upgrade(args, proposal, composed, report)
 +
 +
  def apply(args, proposal, composed, report):
      require(args.plan_sha256 == proposal["planSha256"], "R3_PLAN_DIGEST_CHANGED")
      S = I.native_switch()
-@@ -543,7 +651,10 @@
+@@ -543,7 +666,10 @@
      # Same order as runtime/restore: per-CID locks first, then wrapper guard.
      # Keep CID locks through publication, systemd and wrapper CAS; never run a
      # container command, and release the guard before restarting the supervisor.
@@ -486,7 +501,7 @@ index cb272e89520fc828a9a503a31b62062f35a8192d..0fd1cac309cd324715023709b9a43768
          with I.guard(args, proposal["lock"]):
              fresh, composed = observe(args)
              require(I.digest_plan(fresh) == proposal, "R3_OBSERVATION_DRIFT")
-@@ -564,7 +675,7 @@
+@@ -564,7 +690,7 @@
                        "--configuration", str(new_root / "runtime-configuration.json"), "--version"], "R3_DIRECT_SMOKE_FAILED")
              fresh, _ = observe(args, published=True)
              require(comparable(fresh) == comparable(proposal), "R3_OBSERVATION_DRIFT")
@@ -495,7 +510,7 @@ index cb272e89520fc828a9a503a31b62062f35a8192d..0fd1cac309cd324715023709b9a43768
              from tools.semantic_provider_routes import quota_window as W
              W.check(args)
          report["phase"] = "STOP_SUPERVISOR"
-@@ -581,40 +692,52 @@
+@@ -581,40 +707,52 @@
              require(S.custody(I.UNIT_PATH, 0o600) == expected, "R3_UNIT_DRIFT")
              os.replace(temporary, I.UNIT_PATH)
              S.sync(I.UNIT_PATH.parent)
@@ -580,7 +595,7 @@ index cb272e89520fc828a9a503a31b62062f35a8192d..0fd1cac309cd324715023709b9a43768
 
 
  def arguments(argv=None):
-@@ -624,6 +747,8 @@
+@@ -624,6 +762,8 @@
      mode.add_argument("--apply", action="store_true")
      parser.add_argument("--plan-sha256")
      parser.add_argument('--lease-transition', action='store_true')
@@ -589,7 +604,7 @@ index cb272e89520fc828a9a503a31b62062f35a8192d..0fd1cac309cd324715023709b9a43768
      parser.add_argument('--window')
      parser.add_argument('--window-sha256')
      for name in ("install-root", "wrapper", "current-wrapper-sha256", "lock", "docker", "docker-sha256",
-@@ -635,6 +760,8 @@
+@@ -635,6 +775,8 @@
      require(all(not name.endswith("sha256") or value is None or V.hashed(value)
                  for name, value in vars(args).items()), "INVALID_ARGUMENTS")
      require(args.apply == (args.plan_sha256 is not None)
@@ -598,7 +613,7 @@ index cb272e89520fc828a9a503a31b62062f35a8192d..0fd1cac309cd324715023709b9a43768
              and re.fullmatch(r"unix:///[A-Za-z0-9_./-]+", args.docker_socket), "INVALID_ARGUMENTS")
      return args
  
-@@ -665,10 +792,13 @@
+@@ -665,10 +807,13 @@
                  else:
                      transition_upgrade(args, proposal, report)
              else:
