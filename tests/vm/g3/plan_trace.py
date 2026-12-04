@@ -14,7 +14,8 @@ FILE_CHANGES = {'creat', 'mkdir', 'mkdirat', 'rmdir', 'unlink', 'unlinkat', 'ren
                 'chown', 'lchown', 'fchownat', 'truncate', 'mknod', 'mknodat', 'utime', 'utimes',
                 'futimesat', 'utimensat', 'setxattr', 'lsetxattr', 'removexattr', 'lremovexattr'}
 FORKS = {'clone', 'clone3', 'fork', 'vfork'}
-PROCESS_CHANGES = FORKS | {'unshare', 'exit', 'exit_group'}
+EXIT_CALLS = {'exit', 'exit_group'}
+PROCESS_CHANGES = FORKS | EXIT_CALLS | {'unshare'}
 FD_INSTALLS = OPEN | {'creat', 'dup', 'dup2', 'dup3', 'memfd_create'}
 FD_CHANGES = FD_INSTALLS | {'close', 'close_range', 'fcntl'}
 TRACE = ','.join(('%file', 'fstat', 'connect', *sorted(PROCESS_CHANGES),
@@ -30,6 +31,23 @@ FD_FLAGS = re.compile(FD_ARGUMENT + r', F_SETFD, (0|FD_CLOEXEC)\) = 0')
 FD_SEALS = re.compile(FD_ARGUMENT + r', F_GET_SEALS\) = (0x[0-9a-f]+|\d+)(?: \([^)]*\))?')
 PID_COMM = r'(?:<([^<>]*)>)?'
 CHILD_PID = re.compile(r' = ([1-9][0-9]*)' + PID_COMM + '$')
+PID_LINE = re.compile(r'([1-9][0-9]*)' + PID_COMM + r'[ \t]+(.+)')
+SYSCALL = r'[A-Za-z_][A-Za-z0-9_]*'
+CALL = re.compile(rf'({SYSCALL})\((.*)')
+RESUMED = re.compile(rf'<\.\.\. ({SYSCALL}) resumed>(.*)')
+UNFINISHED = ' <unfinished ...>'
+ANNOTATION = r'<(?:->|[^<>]|<[^<>]*>)*>'
+ARG_MARK = re.compile(r'"(?:[^"\\]|\\.)*"|/\*.*?\*/|' + ANNOTATION + r'|[()"]')
+DESCRIPTION = r'\((?:[^()]|\([^()]*\))*\)'
+ERRNO = r'[A-Z][A-Z0-9_]*'
+RETURN = re.compile(
+    rf'[ \t]+=[ \t]+(-1 {ERRNO}(?: {DESCRIPTION})?'
+    rf'|\?(?: <unavailable>| {ERRNO}(?: {DESCRIPTION})?)?'
+    rf'|(?:-?[0-9]+|0x[0-9a-f]+)(?:{ANNOTATION}(?:\(deleted\))?)?(?: {DESCRIPTION})?)')
+SIGNAME = r'SIG[A-Z0-9_]+'
+SIGNAL = re.compile(rf'--- ({SIGNAME})(?: \{{si_signo=\1(?:, .*)?\}})? ---|--- stopped by {SIGNAME} ---')
+EXITED = re.compile(r'\+\+\+ exited with ([0-9]{1,3}) \+\+\+')
+KILLED = re.compile(rf'\+\+\+ killed by {SIGNAME}(?: \(core dumped\))? \+\+\+')
 EXEC_AT = re.compile(FD_ARGUMENT + r', "", .*\bAT_EMPTY_PATH\) = 0$')
 STAT_STRUCT = r'\{st_dev=makedev\((\w+), (\w+)\), st_ino=(\d+), st_mode=[^{}]+\}'
 FD_STAT = {
@@ -56,36 +74,80 @@ OPERATION_LOCK = re.compile(r'/var/lib/g3-vm/live-r3/registry/[0-9a-f]{64}/opera
 PUBLIC_COMM = re.compile(r'[0-9]+|python3(?:\.[0-9]+)?|bash|sh|nft|openssl|docker|systemctl|live-observer')
 
 
+def argument_end(args):
+    depth = 1
+    for token in ARG_MARK.finditer(args):
+        marker = token[0]
+        if marker == '(':
+            depth += 1
+        elif marker == ')':
+            depth -= 1
+            if depth == 0:
+                return token.start()
+        elif marker == '"':
+            break
+    return None
+
+
 def calls(lines):
+    error = 'VM_PLAN_TRACE_INCOMPLETE'
     pending = {}
     ordered = []
     for line in lines:
-        match = re.fullmatch(r'(\d+)' + PID_COMM + r'\s+(.*)', line.rstrip())
+        match = PID_LINE.fullmatch(line.rstrip())
         if match is None:
-            raise ValueError('VM_PLAN_TRACE_INCOMPLETE')
+            raise ValueError(error)
         pid, comm, call = match.groups()
-        start = None
-        if call.endswith(' <unfinished ...>'):
-            name = call.partition('(')[0]
-            if name in FORKS:
-                start = len(ordered)
-                ordered.append(None)
-            pending[pid] = call.removesuffix(' <unfinished ...>'), start
+        if SIGNAL.fullmatch(call):
             continue
-        if call.startswith('<... '):
-            prefix, start = pending.pop(pid)
-            call = prefix + call.split(' resumed>', 1)[1]
-        name, sep, args = call.partition('(')
-        if sep:
-            event = pid, comm, name, args
-            if start is not None and CHILD_PID.search(args):
-                # The child can use inherited descriptors before clone returns.
-                # A vfork child can even finish exec before the resume line.
-                ordered[start] = event
-            else:
-                ordered.append(event)
+        exited = EXITED.fullmatch(call)
+        if exited or KILLED.fullmatch(call):
+            if pid in pending:
+                name, args, _ = pending.pop(pid)
+                if (not exited or name not in EXIT_CALLS or not re.fullmatch(r'-?[0-9]{1,10}', args)
+                        or (int(args) & 255) != int(exited[1])):
+                    raise ValueError(error)
+                ordered.append((pid, comm, name, args + ') = ?'))
+            continue
+        start = None
+        if resumed := RESUMED.fullmatch(call):
+            if pid not in pending or pending[pid][0] != resumed[1]:
+                raise ValueError(error)
+            name, args, start = pending.pop(pid)
+            args += resumed[2]
+        else:
+            entry = CALL.fullmatch(call)
+            if entry is None or pid in pending:
+                raise ValueError(error)
+            name, args = entry.groups()
+            if args.endswith(UNFINISHED):
+                args = args.removesuffix(UNFINISHED)
+                if argument_end(args) is not None:
+                    raise ValueError(error)
+                if name in FORKS:
+                    start = len(ordered)
+                    ordered.append(None)
+                pending[pid] = name, args, start
+                continue
+        end = argument_end(args)
+        result = RETURN.fullmatch(args[end + 1:]) if end is not None else None
+        if result is None:
+            raise ValueError(error)
+        arguments = args[:end]
+        if arguments.endswith(UNFINISHED):
+            if result[1] != '?':
+                raise ValueError(error)
+            arguments = arguments.removesuffix(UNFINISHED)
+        args = f'{arguments}) = {result[1]}'
+        event = pid, comm, name, args
+        if start is not None and CHILD_PID.search(args):
+            # The child can use inherited descriptors before clone returns.
+            # A vfork child can even finish exec before the resume line.
+            ordered[start] = event
+        else:
+            ordered.append(event)
     if pending:
-        raise ValueError('VM_PLAN_TRACE_INCOMPLETE')
+        raise ValueError(error)
     yield from (event for event in ordered if event is not None)
 
 

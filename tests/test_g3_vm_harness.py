@@ -75,6 +75,67 @@ class PlanTraceTests(unittest.TestCase):
     def summarize(self, *extra, launcher=None):
         return self.trace.effects([*self.allowed, *extra], self.socket, self.cids, self.readers, launcher)
 
+    def test_strace_interleaves_resumed_errno_with_session_syscalls_and_signals(self):
+        calls = self.trace.calls([
+            '1262<bash> setsid()                     = 1262<bash>\n',
+            '1262<bash> openat(AT_FDCWD</root>, "/dev/tty", O_RDWR|O_NONBLOCK <unfinished ...>\n',
+            '1263<sh>   ioctl(0</dev/pts/0<char 136:0>>, TIOCSCTTY, 0) = -1 EPERM (Operation not permitted)\n',
+            '1262<bash> --- SIGCHLD {si_signo=SIGCHLD, si_code=CLD_EXITED, si_pid=1263, si_status=0} ---\n',
+            '1262<bash> <... openat resumed>)        = -1 ENXIO (No such device or address)\n',
+            '1262<bash> openat(AT_FDCWD</root>, "/tmp/a) = b", O_RDONLY <unfinished ...>\n',
+            '1262<bash> <... openat resumed>)        = ? ERESTARTSYS (To be restarted if SA_RESTART is set)\n',
+            '1262<bash> dup(4<UNIX-STREAM:[111->222]>) = 5<UNIX-STREAM:[111->222]>\n',
+        ])
+        self.assertEqual(list(calls), [
+            ('1262', 'bash', 'setsid', ') = 1262<bash>'),
+            ('1263', 'sh', 'ioctl', '0</dev/pts/0<char 136:0>>, TIOCSCTTY, 0) = -1 EPERM (Operation not permitted)'),
+            ('1262', 'bash', 'openat', 'AT_FDCWD</root>, "/dev/tty", O_RDWR|O_NONBLOCK) = -1 ENXIO '
+             '(No such device or address)'),
+            ('1262', 'bash', 'openat', 'AT_FDCWD</root>, "/tmp/a) = b", O_RDONLY) = ? ERESTARTSYS '
+             '(To be restarted if SA_RESTART is set)'),
+            ('1262', 'bash', 'dup', '4<UNIX-STREAM:[111->222]>) = 5<UNIX-STREAM:[111->222]>'),
+        ])
+
+    def test_strace_terminates_exit_calls_without_a_resume(self):
+        calls = self.trace.calls([
+            '1262<bash> exit_group(0 <unfinished ...>',
+            '1263<sh>   exit_group(127)               = ?',
+            '1263<sh>   +++ exited with 127 +++',
+            '1262<bash> +++ exited with 0 +++',
+            '1264<sh>   exit_group(1 <unfinished ...>) = ?',
+            '1264<sh>   +++ exited with 1 +++',
+            '1265<sh>   +++ killed by SIGKILL +++',
+        ])
+        self.assertEqual(list(calls), [
+            ('1263', 'sh', 'exit_group', '127) = ?'),
+            ('1262', 'bash', 'exit_group', '0) = ?'),
+            ('1264', 'sh', 'exit_group', '1) = ?'),
+        ])
+
+    def test_strace_rejects_malformed_or_unresolved_records(self):
+        unfinished = '1262<bash> openat(AT_FDCWD, "/dev/tty", O_RDWR <unfinished ...>'
+        resumed = '1262<bash> <... openat resumed>) = -1 ENXIO (No such device or address)'
+        for lines in (
+            ('no pid',),
+            ('1262<bash> arbitrary text',),
+            ('1262<bash> --- arbitrary text ---',),
+            ('1262<bash> setsid() = fake) = 1262',),
+            ('1262<bash> openat(AT_FDCWD, "/dev/tty, O_RDWR) = -1 ENXIO',),
+            (resumed,),
+            (unfinished,),
+            (unfinished, unfinished, resumed),
+            (unfinished, '1262<bash> setsid() = 1262', resumed),
+            (unfinished, resumed.replace('1262', '1263')),
+            (unfinished, resumed.replace('openat resumed', 'ioctl resumed')),
+            (unfinished, resumed + ' trailing garbage'),
+            (unfinished, '1262<bash> +++ exited with 0 +++'),
+            (unfinished, '1262<bash> +++ killed by SIGKILL +++'),
+            ('1262<bash> exit_group(1 <unfinished ...>', '1262<bash> +++ exited with 0 +++'),
+            ('1262<bash> exit_group(0 <unfinished ...>', '1263<sh> +++ exited with 0 +++'),
+        ):
+            with self.subTest(lines=lines), self.assertRaisesRegex(ValueError, '^VM_PLAN_TRACE_INCOMPLETE$'):
+                list(self.trace.calls(lines))
+
     def test_unchanged_snapshot_is_insufficient_when_engine_or_temp_effects_drift(self):
         read_only, summarize = self.trace.read_only, self.summarize
         self.assertTrue(read_only(True, summarize()))
@@ -636,6 +697,7 @@ with executable_snapshot('ouf-g3-observer') as snapshot:
         def trace(argv, **kwargs):
             self.assertEqual(kwargs, {'timeout': 120, 'start_new_session': True, 'stdin': subprocess.DEVNULL,
                                       'stderr': subprocess.PIPE})
+            self.assertEqual(argv[:3], ['strace', '-f', '-q'])
             self.assertEqual(argv[argv.index('--pointer') - 1], launcher_sha256)
             Path(argv[argv.index('-o') + 1]).write_text('trace\n', encoding='ascii')
             return b'{"launcher":[100,9,7,42],"receipt":{}}'
