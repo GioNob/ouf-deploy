@@ -97,7 +97,7 @@ def validate(req, policy):
             fields = cutover_request_fields(req, common)
             need(set(req) == fields
                  and req["phase"] in PHASES
-                 and req["direction"] in ("forward", "return", "compensate") and req["queue"] in ("empty", "inventory")
+                 and req["direction"] in ("forward", "return", "compensate", PROBE_RETRY) and req["queue"] in ("empty", "inventory")
                  and (req["phase"] not in ("proof", "migrate") or req["direction"] == "forward"), "REQUEST_FIELDS")
     need(req["attempt"] == "1"
          and re.fullmatch("[1-9][0-9]{0,19}", req["run"])
@@ -235,7 +235,7 @@ def consume_module_approval(req, policy, state, index, review, consume):
 
 
 def cutover_request_fields(req, common):
-    fields = common | {"direction", "queue"}
+    fields = probe_retry_fields(req, common | {"direction", "queue"})
     if req.get("direction") == "compensate":
         need(req.get("release") == "next" and req["queue"] == "empty"
              and req.get("failureRun") in (PARTIAL_STOP_RUN, FAILED_START_RUN, STALE_TASK_START_RUN) and req["run"] != req["failureRun"]
@@ -289,8 +289,22 @@ PARTIAL_STOP_RUN = "47090705786"
 
 
 def requires_r3_window(req, policy):
-    return req.get("direction") == "compensate" or ("semanticBackendAliases" in policy and "direction" in req)
+    return req.get("direction") in ("compensate", PROBE_RETRY) or ("semanticBackendAliases" in policy and "direction" in req)
 
 
 FAILED_START_RUN = "47214670210"
 STALE_TASK_START_RUN = "47286404849"
+
+
+PROBE_RETRY = "retry-probe"
+FAILED_PROBE_RUN = "47343228447"
+
+
+def probe_retry_fields(req, fields):
+    if req.get("direction") != PROBE_RETRY:
+        return fields
+    need(req.get("release") == "next" and req.get("queue") == "empty"
+         and req.get("failureRun") == FAILED_PROBE_RUN and req["run"] != FAILED_PROBE_RUN
+         and "confirmNoReturn" not in req and hex64(req.get("claimSha256"))
+         and req.get("phase") in ("plan", "apply"), "PROBE_RETRY_REQUEST_SCOPE")
+    return fields | {"failureRun", "claimSha256"}
