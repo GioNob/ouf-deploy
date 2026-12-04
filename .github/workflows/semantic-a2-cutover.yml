@@ -24,7 +24,7 @@ on:
         description: "Run originale per la compensazione R3"
         type: string
       failure_claim_sha256:
-        description: "SHA-256 di failure-stop.claim per la compensazione R3"
+        description: "SHA-256 del claim originale R3 (failure-stop.claim o start.claim)"
         type: string
 
 permissions: {}
@@ -62,7 +62,8 @@ jobs:
           claim_hash = e.get("FAILURE_CLAIM_SHA256", "")
           if scope["direction"] == "compensate":
               if (scope.get("release") != "next" or scope["queue"] != "empty" or e["WORKER_PROOF"] == "true"
-                      or failure_run != "47090705786" or not re.fullmatch("[0-9a-f]{64}", claim_hash)):
+                      or failure_run not in ("47090705786", "47214670210") or failure_run == scope["run"]
+                      or not re.fullmatch("[0-9a-f]{64}", claim_hash)):
                   raise SystemExit("Mandato di compensazione R3 non valido")
               scope.update(failureRun=failure_run, claimSha256=claim_hash)
           elif (scope["direction"] not in ("forward", "return") or scope["queue"] not in ("empty", "inventory")

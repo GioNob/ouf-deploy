@@ -638,7 +638,7 @@ class Cutover:
                  and stage["issue"]["payload"]["supersedes"] == first["quotaReturn"]["head"], "COMMITTED_STAGE_DRIFT")
             before = first["head"]
         need(version == first["sequence"] == before + int(issued) and first["head"] == before
-             and first["profileSha256"] == digest(self.cfg) and stage["parent"] == digest(first),
+             and committed_profile_matches(self, directory, first) and stage["parent"] == digest(first),
              "COMMITTED_STAGE_DRIFT")
         if self.forward:
             need(issued and not (self.root / "return").exists()
@@ -661,11 +661,11 @@ class Cutover:
             if op + ".claim" in checkpoint:
                 claim = read(directory / (op + ".claim"))
                 need(claim["parent"] == digest(stage), "COMMITTED_STAGE_DRIFT")
-                self.book_result(directory, op, claim)
+                committed_book_result(self, directory, op, claim, checkpoint)
         installed = first["sequence"] if "upgrade.claim" in checkpoint else first["head"]
         sup = self.supervisor(installed)
         state = read(sup["statusPath"])["state"]
-        need(state in ("WAITING", "ACTIVE") and self.observe(stage["cid"], stage["profile"], sup) == stage["epoch"],
+        need(state in committed_r3_states(checkpoint) and self.observe(stage["cid"], stage["profile"], sup) == stage["epoch"],
              "SIGNED_EPOCH_DRIFT")
         if state == "WAITING":
             self.closed(sup)
@@ -678,7 +678,7 @@ class Cutover:
         if "signal.claim" not in checkpoint:
             rows = self.queue.snapshot()
             permit(rows, self.req["queue"], rows)
-        return {**first, "intent": intent(self.req), "committedFrom": directory.name,
+        return {**first, "intent": intent(self.req), "committedFrom": directory.name, "profileSha256": digest(self.cfg),
                 "authority": self.authority(), "queue": rows, "checkpoint": checkpoint, "r3State": state}
 
     def stop_unattempted(self, run):
@@ -1047,8 +1047,8 @@ class Cutover:
             need(self.with_window(self.committed_plan(), reviewed=plan) == plan, "SIGNED_PLAN_DRIFT")
             original = self.root / plan["committedFrom"]
             frozen = read(original / "stage")
-            return self.finish_issued(plan, frozen, Journal(original, guard=self.window_guard),
-                                      Books(self.cfg, original, guard=self.window_guard), recovering=True)
+            return finish_committed(self, plan, stage, frozen, original,
+                                    Journal(original, guard=self.window_guard))
         version, seq, cid = plan["head"], plan["sequence"], stage["cid"]
         self.verify_composed_return(plan)
         profile, generation = stage["profile"], stage["generation"]
@@ -1151,7 +1151,7 @@ class Cutover:
                     permit(self.queue.snapshot(deadline=deadline), self.req["queue"], plan["queue"])
                     signal_once(self.engine, log, cid, profile, generation, deadline, before_send=recheck_dns)
             until(lambda: self.ready(cid, profile, generation), 120, "READINESS_HELD")
-            if self.next_release and not self.forward and stage["issue"] is None:
+            if self.next_release and not self.forward and needs_source_probe(plan, stage):
                 self.source_probe(self.books)
             applied("probe", self.books, lambda row: need(
                 row["observation"]["semantic"]["containerId"] == cid, "PROBE_CID_DRIFT"))
@@ -1334,7 +1334,7 @@ class Cutover:
             save(self.path / (phase + ".review"), {"request": self.req, "review": review})
         # The interruption journal records execute_phase and accept by qualified name.
         if self.req["direction"] == "compensate":
-            return self.compensate_partial_stop(review)
+            return compensate(self, review)
         elif phase == "plan":
             plan = self.prepare_cutover_plan(accept)
             if "resume" in plan or not self.forward:
@@ -1686,3 +1686,194 @@ class Cutover:
 PARTIAL_STOP_HEAD, PARTIAL_STOP_EPOCH = 38, 41
 PARTIAL_STOP_CLOSED = {"state": "QUIESCED", "leaseAuthorized": False}
 PARTIAL_STOP_EFFECT = "failure-stop-compensation"
+
+
+from mandate import FAILED_START_RUN
+import r3_namespace_recovery as netns
+
+START_RECOVERY_EFFECT = "start-namespace-recovery"
+START_RECONCILIATION = "start.reconciliation"
+START_RETRY_EFFECT = "start-retry"
+
+
+def compensate(self, review):
+    if self.req["failureRun"] == FAILED_START_RUN:
+        return compensate_failed_start(self, review)
+    return self.compensate_partial_stop(review)
+
+
+def committed_profile_matches(self, directory, first):
+    if first["profileSha256"] == digest(self.cfg):
+        return True
+    if (self.forward or directory.name != FAILED_START_RUN or first["sequence"] != netns.HEAD
+            or not (directory / "start.claim").is_file() or (directory / "start.receipt").exists()):
+        return False
+    old_commit = read(directory / "sign.review")["request"]["commit"]
+    return first["profileSha256"] == digest({**self.cfg, "commit": old_commit})
+
+
+def failed_start_evidence(self, origin):
+    first, stage = (read(origin / key) for key in ("plan", "stage"))
+    sign = read(origin / "sign.review")["request"]
+    return_pointer = self.pointer("return")
+    returned = self.root / return_pointer["run"]
+    return_plan = read(returned / "plan")
+    need(self.owner("return-stage") == origin.name == FAILED_START_RUN
+         and return_pointer["plan"] == digest(return_plan) and first["head"] == PARTIAL_STOP_HEAD
+         and first["sequence"] == netns.HEAD and self.current_version() == netns.HEAD
+         and committed_profile_matches(self, origin, first) and stage["parent"] == digest(first)
+         and sign["run"] == origin.name and sign["phase"] == "sign" and sign["direction"] == "return"
+         and sign["release"] == "next" and stage["cid"] == first["old"]
+         and self.effect_result(returned, "reconnect", {"parent": digest(return_plan), "old": stage["cid"]}) == stage["cid"]
+         and not any((origin / key).exists() for key in ("start.receipt", "signal.claim", "probe.claim",
+                                                         "failure-stop.claim", "result")),
+         "FAILED_START_TRANSACTION_DRIFT")
+    issue = self.approved_issue(origin, stage, netns.HEAD)
+    upgrade = read(origin / "upgrade.claim")
+    installed = self.book_result(origin, "upgrade", upgrade)
+    raw = trusted(origin / "start.claim", private=True).read_bytes()
+    stamp = hashlib.sha256(raw).hexdigest()
+    claim = json.loads(raw)
+    proposal = claim["plan"]
+    need(claim["parent"] == upgrade["parent"] == digest(stage)
+         and installed["authorization"]["sha256"] == issue["payloadSha256"]
+         and installed["versionBefore"] == PARTIAL_STOP_HEAD and installed["versionAfter"] == netns.HEAD
+         and proposal["action"] == "start" and proposal["installRoot"] == self.cfg["installRoot"]
+         and proposal["observation"]["authorization"]["sha256"] == issue["payloadSha256"]
+         and read(origin / "start.failure") == {"planSha256": digest(claim), "reason": "RUNBOOK_HELD"}
+         and hex64(proposal["planSha256"]), "FAILED_START_CLAIM_DRIFT")
+    applies = [row for path in sorted(origin.glob("book-*")) if (row := read(path))["operation"] == "start"
+               and row["mode"] == "apply"]
+    need(len(applies) == 1, "FAILED_START_OUTCOME_UNPROVEN")
+    book, = applies
+    failed = book["result"]
+    need(book["version"] == netns.HEAD and book["returncode"] == 1
+         and book["approved"] == proposal["planSha256"] == failed["planSha256"]
+         and failed["status"] == "HELD" and failed["reason"] == "R3_READBACK_TIMEOUT"
+         and failed["action"] == "start" and failed["doNotRerunApply"] is True
+         and failed["dockerStartRequests"] == 2 and "deniedRequest" not in failed
+         and failed["requestErrors"] == [{"role": role, "reason": "R3_COMMAND_FAILED"} for role in netns.EPOCHS]
+         and failed == read(Path(proposal["outputDirectory"]) / "result.json"),
+         "FAILED_START_OUTCOME_UNPROVEN")
+
+    previous = self.partial_stop_origin()
+    need(previous is not None, "FAILED_START_ROLLBACK_REQUIRED")
+    stop_claim, stop_stamp = self.partial_stop_claim(previous)
+    rollback = read(previous / "failure-stop.reconciliation")
+    scope = rollback["scope"]
+    approval = self.root / netns.ROLLBACK_RUN
+    accepted = read(approval / "plan")
+    proof = scope["failedRoleTables"]
+    need(rollback["status"] == "RECONCILED" and rollback["run"] == netns.ROLLBACK_RUN
+         and rollback["planSha256"] == digest(accepted) == read(approval / "apply.review")["request"]["digest"]
+         and rollback["review"] == read(approval / "apply.review")["review"]
+         and first["failureStopReconciliation"] == digest(rollback)
+         and scope == accepted["scope"] and scope["run"] == previous.name and scope["claimSha256"] == stop_stamp
+         and scope["head"] == PARTIAL_STOP_HEAD and scope["epoch"] == PARTIAL_STOP_EPOCH
+         and scope["stopRoles"] == ["adapter"] and proof == accepted["book"]["observation"]["failedRoleTables"]
+         and not self.partial_stop_state(rollback["observation"], stop_claim["observation"]),
+         "FAILED_START_ROLLBACK_DRIFT")
+    stopped = self.effect_result(previous, accepted.get("stopEffect", PARTIAL_STOP_EFFECT),
+                                 {"run": approval.name, "planSha256": digest(accepted)})
+    need(stopped["status"] == SUCCESS["stop"] and stopped["planSha256"] == accepted["book"]["planSha256"]
+         and stopped["dockerStopRequests"] == 1 and stopped["lastObservation"] == rollback["observation"],
+         "FAILED_START_ROLLBACK_DRIFT")
+    return stamp, claim, failed, rollback
+
+
+def recovery_scope(self, origin, root, sup, *, cleaned=None):
+    stamp, claim, failed, rollback = failed_start_evidence(self, origin)
+    proof, namespace = netns.inspect(self, root, sup, claim, failed, rollback["observation"],
+                                     rollback["scope"]["failedRoleTables"], cleaned=cleaned)
+    scope = {"run": origin.name, "claimSha256": stamp, "head": netns.HEAD, "rollbackRun": netns.ROLLBACK_RUN,
+             "rollbackSha256": digest(rollback), "namespaceCleanup": proof}
+    return scope, namespace
+
+
+def compensate_failed_start(self, review):
+    req = self.req
+    origin = self.root / FAILED_START_RUN
+    need(req["phase"] in ("plan", "apply") and req["release"] == "next" and req["queue"] == "empty",
+         "FAILED_START_REQUEST_SCOPE")
+    record = {"request": req, "review": review}
+    phase = req["phase"]
+    if phase == "plan":
+        self.window = r3_window()
+    else:
+        plan = self.record("plan")
+        need(req["digest"] == digest(plan) and plan["intent"] == intent(req)
+             and plan["profileSha256"] == digest(self.cfg)
+             and self.record("plan.review")["request"] == dict(req, phase="plan", digest=intent(req)),
+             "APPROVED_PLAN_DRIFT")
+        self.window = plan["r3Window"]
+    self.check_window()
+    sup = self.supervisor(netns.HEAD)
+    with netns.locked(self, sup) as root:
+        need(self.supervisor(netns.HEAD) == sup and not (origin / START_RECONCILIATION).exists()
+             and not (origin / (START_RECOVERY_EFFECT + ".claim")).exists(), "FAILED_START_RECOVERY_ALREADY_CLAIMED")
+        scope, namespace = recovery_scope(self, origin, root, sup)
+        need(scope["claimSha256"] == req["claimSha256"], "FAILED_START_CLAIM_DRIFT")
+        authority = self.authority()
+        current = self.with_window({"intent": intent(req), "profileSha256": digest(self.cfg),
+                                    "authority": authority, "scope": scope})
+        self.check_window()
+        if phase == "plan":
+            save(self.path / "plan.review", record)
+            save(self.path / "plan", current)
+            return {"digest": digest(current), "compensation": scope}
+        need(current == plan, "FAILED_START_RECOVERY_PLAN_DRIFT")
+        save(self.path / "apply.review", record)
+        claim = {"run": req["run"], "planSha256": req["digest"], "scope": scope}
+
+        def cleanup():
+            remaining = self.check_window()
+            return netns.unmount(namespace, scope["namespaceCleanup"], time.monotonic() + remaining)
+
+        receipt = Journal(origin, guard=self.window_guard).effect(START_RECOVERY_EFFECT, claim, cleanup)
+        observed, _ = recovery_scope(self, origin, root, sup, cleaned=receipt)
+        need(observed == scope and self.authority() == authority, "FAILED_START_RECOVERY_READBACK_DRIFT")
+        reconciled = {"status": "RECONCILED", **claim, "authority": authority, "cleanup": receipt, "review": review}
+        save(origin / START_RECONCILIATION, reconciled)
+        return {"digest": digest(reconciled), "compensation": scope, "status": reconciled["status"]}
+
+
+def committed_book_result(self, directory, op, claim, checkpoint):
+    if (op != "start" or self.forward or directory.name != FAILED_START_RUN
+            or (directory / "start.receipt").exists()):
+        return self.book_result(directory, op, claim)
+    path = directory / START_RECONCILIATION
+    need(path.is_file() and not (directory / (START_RETRY_EFFECT + ".claim")).exists(),
+         "FAILED_START_RECONCILIATION_REQUIRED")
+    receipt = read(path)
+    approved = self.root / receipt["run"]
+    plan = read(approved / "plan")
+    effect = {"run": receipt["run"], "planSha256": receipt["planSha256"], "scope": receipt["scope"]}
+    review = read(approved / "apply.review")
+    need(receipt["status"] == "RECONCILED" and receipt["planSha256"] == digest(plan) == review["request"]["digest"]
+         and review["request"]["failureRun"] == directory.name and receipt["review"] == review["review"]
+         and receipt["scope"] == plan["scope"] and receipt["authority"] == plan["authority"]
+         and self.effect_result(directory, START_RECOVERY_EFFECT, effect) == receipt["cleanup"],
+         "FAILED_START_RECONCILIATION_DRIFT")
+    sup = self.supervisor(netns.HEAD)
+    with netns.locked(self, sup) as root:
+        current, _ = recovery_scope(self, directory, root, sup, cleaned=receipt["cleanup"])
+        need(current == receipt["scope"] and self.authority() == receipt["authority"],
+             "FAILED_START_RECONCILIATION_DRIFT")
+    checkpoint[START_RECONCILIATION] = digest(receipt)
+
+
+def finish_committed(self, plan, stage, frozen, original, journal):
+    if START_RECONCILIATION not in plan["checkpoint"]:
+        return self.finish_issued(plan, frozen, journal, Books(self.cfg, original, guard=self.window_guard), recovering=True)
+    self.books.probe_source = original
+    return journal.effect(START_RETRY_EFFECT, {"run": self.req["run"], "planSha256": digest(plan),
+                                               "reconciliation": plan["checkpoint"][START_RECONCILIATION]},
+                          lambda: self.finish_issued(plan, stage, self.log, self.books))
+
+
+def committed_r3_states(checkpoint):
+    return ("WAITING",) if START_RECONCILIATION in checkpoint else ("WAITING", "ACTIVE")
+
+
+def needs_source_probe(plan, stage):
+    return stage["issue"] is None and START_RECONCILIATION not in plan.get("checkpoint", {})

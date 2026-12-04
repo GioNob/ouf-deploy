@@ -90,7 +90,7 @@ jobs:
           image=$(docker image inspect --format '{{.Id}}' ouf-ci-gate:old)
           result=0
           for suite in 'test_privileged_executor*.py' 'test_module_release*.py' 'test_module_install_native.py'; do
-            sudo env CI="$CI" OUF_A2_NATIVE=1 OUF_A2_NATIVE_ENGINE=1 OUF_MODULE_RELEASE_NATIVE=1 \
+            sudo env CI="$CI" OUF_A2_NATIVE=1 OUF_A2_NATIVE_ENGINE=1 OUF_MODULE_RELEASE_NATIVE=1 OUF_R3_NETNS_NATIVE=1 \
               OUF_A2_FIXTURE_SOCKET=/var/run/docker.sock OUF_A2_FIXTURE_IMAGE="$image" \
               /usr/bin/python3 -I -B -m unittest discover -s tests -p "$suite" -v || result=1
           done
