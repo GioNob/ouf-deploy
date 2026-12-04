@@ -2066,12 +2066,12 @@ def recover_stale_task(self, origin, root, sup, southbound, claim, authority, de
         finally:
             southbound.enter_context(netns.lock(southbound_lock(root), empty=True))
 
-    def observe(*, deleted=False):
-        self.check_window()
+    def observe(*, deleted=False, window=True):
+        window and self.check_window()  # phase 1 readback: record before any Held
         current, result = stale_task_scope(self, origin, root, sup, deleted=deleted, deadline=deadline)
         need(current == approved and self.authority() == authority, "FAILED_START_RECOVERY_READBACK_DRIFT")
         receipt = result if deleted else observed_runtime_cleanup(root, result, current)
-        self.check_window()
+        window and self.check_window()
         return receipt
 
     def held(reason, cleanup):
@@ -2082,7 +2082,7 @@ def recover_stale_task(self, origin, root, sup, southbound, claim, authority, de
     cleanup = recovery["runtimeCleanup"]
     if cleanup is None:
         status = invoke(netns.force_runtime_delete, task["wrapper"], proof["runtimeRoot"], proof["cid"])
-        cleanup = observe()
+        cleanup = observe(window=False)
         # A normal command exit plus a full unchanged readback proves that
         # neither phase took effect. Timeouts and interrupted readbacks do not.
         if cleanup is None:

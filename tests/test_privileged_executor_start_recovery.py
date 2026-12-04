@@ -857,6 +857,26 @@ class FailedStartRecovery(unittest.TestCase):
         returning = self.cutover(direction="return")
         self.assertTrue(returning.committed_plan()["checkpoint"]["start.reconciliation"])
 
+    def test_window_expiring_after_phase_one_records_the_receipt_before_held(self):
+        self.prepare_stale_task()
+        plan = self.stale_plan()
+        apply = self.cutover(run=self.comp_run, phase="apply", stamp=plan["digest"])
+        original = type(apply).check_window
+
+        def expiring(executor):
+            if self.deletes:
+                raise mandate.Held("R3_WINDOW_EXPIRED")
+            return original(executor)
+
+        with patch.object(type(apply), "check_window", expiring):
+            with self.assertRaisesRegex(mandate.Held, "R3_TASK_DELETE_PENDING"):
+                apply.execute_phase("apply")
+        self.assertEqual(len(self.deletes), 1)
+        self.assertTrue((self.folder / "runtime-cleanup.json").exists())
+        name = plan["compensation"]["taskRecovery"]["effect"]
+        readback = store.read(self.failure_origin / (name + ".readback"))
+        self.assertEqual(readback["reason"], "R3_TASK_DELETE_PENDING")
+        self.assertIsNotNone(readback["runtimeCleanup"])
 
 
 class NativeNamespaceRecovery(unittest.TestCase):
