@@ -1,11 +1,14 @@
 """Run the pinned Gateway fixture using the adapter modules in /app."""
 
 import contextlib
+import gzip
 import hashlib
 import json
 import os
 from pathlib import Path
+import stat
 import sys
+import zlib
 
 
 def main():
@@ -14,10 +17,17 @@ def main():
     expected = json.loads((proof / "runtime-sources.json").read_bytes())
     if os.getuid() != 10006 or os.getgid() != 10006 or Path.cwd() != app:
         raise RuntimeError("The test must run as the packaged adapter user in /app")
+    sample = b"OUF runtime compression proof" * 4096
+    if (zlib.ZLIB_RUNTIME_VERSION != expected["zlibRuntimeVersion"]
+            or zlib.decompress(zlib.compress(sample)) != sample
+            or gzip.decompress(gzip.compress(sample)) != sample):
+        raise RuntimeError("The packaged zlib remediation failed its runtime check")
     sys.path[:0] = [str(app), "/test-dependencies"]
-    for name, digest in expected.items():
+    for name, digest in expected["modules"].items():
         path = app / name
-        if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+        info = path.lstat()
+        if ((info.st_mode, info.st_uid, info.st_gid) != (stat.S_IFREG | 0o444, 0, 0)
+                or hashlib.sha256(path.read_bytes()).hexdigest() != digest):
             raise RuntimeError(f"Image source drift: {name}")
     from tools import semantic_provider_boundary, semantic_provider_relay
     for module in (semantic_provider_boundary, semantic_provider_relay):

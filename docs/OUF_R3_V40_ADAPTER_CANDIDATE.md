@@ -96,20 +96,23 @@ Nel run 47478877685 i quattro casi hanno superato il lease della 39. La fixture 
 
 ## Build v40 su GitHub Actions
 
-Il workflow `R3 v40 adapter image` gira su `ubuntu-24.04`. Il produttore controlla gli hash dell’archivio base e dei blob Git, preserva i layer storici esatti e aggiunge un layer con i cinque file di runtime previsti da `Dockerfile.semantic-provider`. Il boundary proviene da `cbe3d625`, gli altri quattro moduli da `ace683b1`. I restanti blob del manifesto vengono verificati come parte della chiusura sorgente. Il nuovo config eredita lo startup storico e lega la revisione e gli hash dei sorgenti. Il verificatore rilegge l’archivio, controlla blob, diff ID, manifest, config, indice OCI, indice Docker e contenuto del layer aggiunto. Docker carica quegli stessi byte e la prova usa l’ID letto dal runner, con il filesystem in sola lettura e rete disabilitata. Monta soltanto la fixture e le dipendenze pure Python del test. [Workflow](../.github/workflows/r3-v40-adapter-image.yml) · [Ricetta OCI e verificatore](../scripts/build-r3-v40-adapter-image.py) · [Driver nella candidata](../tests/r3_v40_keyword_in_image.py)
+Gli artifact del produttore storico sono scaduti. Il workflow `R3 v40 adapter image` ricostruisce la candidata su `ubuntu-24.04` dai due Dockerfile e dall’APKBUILD conservati byte per byte nel repository. La distinta fissa repository, commit, percorso e SHA-256 di ciascun blob. La build collega i due stadi di remediation allo stadio Gateway locale, usa Python 3.13 Alpine per digest su `linux/amd64` e compila zlib da `df84af25`. Il boundary proviene da `cbe3d625` e gli altri quattro moduli da `ace683b1`. Il produttore controlla anche gli altri blob della chiusura sorgente. [Input revisionati](../releases/r3-v40-adapter/build-inputs.json) · [Workflow](../.github/workflows/r3-v40-adapter-image.yml)
 
-Dopo aver pubblicato la revisione approvata e reso il workflow disponibile sul ramo predefinito, selezionare la ref reviewata al dispatch. Fornire run ID e artifact ID di `ouf-deploy` contenenti, alla radice dell’artifact, l’originale `adapter.image.tar.gz` con SHA-256 `8301649b…`. Se l’artifact storico è scaduto, il custode ripubblica gli stessi byte da una copia conservata. Le coordinate del trasporto entrano nella ricevuta CI. La build richiede che i due commit Gateway siano leggibili dal runner.
+Il verificatore ricava i layer Python attesi, in ordine, dal manifest di piattaforma autenticato dal digest della distinta. Ricalcola l’identità dell’archivio e verifica blob, diff ID, indici OCI e Docker, startup ed etichette dei sorgenti. Docker carica l’archivio e il runner esegue per ID la fixture Semantic #75 con filesystem in sola lettura e rete disabilitata. La prova verifica i cinque moduli in `/app/tools` e l’effettivo runtime zlib. Le cinque wheel pure Python del test sono fissate per SHA-256 e installate con `pip --require-hashes`. [Produttore e verificatore](../scripts/build-r3-v40-adapter-image.py) · [Lock wheel](../releases/r3-v40-adapter/keyword-wheels.txt) · [Driver nella candidata](../tests/r3_v40_keyword_in_image.py)
+
+La ricetta APK storica risolve gli strumenti di compilazione dal repository Alpine della base e genera una chiave di firma per ogni build. La ricostruzione ripete la ricetta con base e sorgenti fissati. La riproducibilità byte per byte resta aperta. Ogni run misura e attesta la propria identità OCI e i propri sigilli D-042.
+
+Dopo aver pubblicato la revisione approvata e reso il workflow disponibile sul ramo predefinito, selezionare la ref revisionata al dispatch. Il runner deve poter leggere i due commit Gateway, il commit zlib e la base Python fissata.
 
 ```bash
-gh workflow run r3-v40-adapter-image.yml --repo GioNob/ouf-deploy --ref "$REVIEWED_REF" \
-  -f base_run_id="$BASE_RUN_ID" -f base_artifact_id="$BASE_ARTIFACT_ID"
+gh workflow run r3-v40-adapter-image.yml --repo GioNob/ouf-deploy --ref "$REVIEWED_REF"
 ```
 
 Il run riuscito pubblica `r3-v40-adapter-<run_id>-<run_attempt>`.
 
 | Payload | Contenuto |
 |---|---|
-| `adapter.image.tar.gz`, `image.json` | Archivio OCI gzip con indice Docker, SHA-256 dell’archivio, digest OCI manifest/config, diff ID e lineage sorgente/base. |
+| `adapter.image.tar.gz`, `image.json`, `base/`, `build-inputs.json`, `keyword-wheels.txt` | Archivio OCI gzip con indice Docker, SHA-256 dell’archivio, digest OCI manifest/config, diff ID, descrittori Python autenticati e pin di build e prova. |
 | `keyword.json`, `keyword-junit.xml`, `ci-engine.json` | Image ID osservato e tipo di ID nello store del runner, 44 casi con cinque query della fixture Semantic #75, 16 alterazioni respinte e test del relay. |
 | `expected-rootfs.json`, `expected-docker-rootfs.json` | Sigillo offline dell’immagine ricostruita con umoci e sigillo dopo init-layer del commit Moby `464cd50c`. Il sealer v1 è quello di D-042. Il CID candidato e il sigillo effettivo dopo CREATE si misurano col confronto D-042 sul nodo. |
 | `controllers/`, `provider-r3-v40-adapter-d115-handoff.json` | Controller preparati con la patch fissata e distinta degli input di sito per creazione, A2, confronto D-042, ricetta B1 rev. 6 e acceptance v5.1. |

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Assemble and verify the D-115 adapter OCI archive using the retained v2 base."""
+"""Build and verify the D-115 adapter from the pinned historical recipes."""
 
 import argparse
 import gzip
@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -18,7 +19,7 @@ import xml.etree.ElementTree as ET
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "tests")]
 from r3_v40_adapter_keyword import (FIXTURE, MANIFEST, RELEASES, candidate_sources,
-                                    source_hashes, verify_hashes)
+                                    git, source_hashes, verify_hashes, write_sources)
 from tools.semantic_image_rootfs import prepare_provider_image_rootfs as OCI
 
 
@@ -38,13 +39,15 @@ STARTUP = {
     "User": "10006:10006", "WorkingDir": "/app",
     "Entrypoint": ["python3", "-B", "-m", "tools.semantic_provider_adapter"],
 }
-BASE = {
-    "archiveSha256": "8301649b854a01d0306fabb14a5f93dd08eb4b1df98c2af356c0c84773821207",
-    "manifestDigest": "sha256:277dcefd4744c244f4f6f23f8969f3d0acd64369e2ff1bd67594955c4ca7fbbc",
-    "configDigest": "sha256:62e066bd021f386291f5de21ce0e1f9e67904a74b4146326070c7784493ad320",
-}
+RECIPES = RELEASES / "r3-v40-adapter"
+BUILD_INPUTS = RECIPES / "build-inputs.json"
+KEYWORD_LOCK = RECIPES / "keyword-wheels.txt"
+GATEWAY_RECIPE = "Dockerfile.semantic-provider"
+REMEDIATION_RECIPE = "Dockerfile.semantic-provider-source-fixed"
+APKBUILD = "zlib-source-fixed.APKBUILD"
 LAYER = "application/vnd.oci.image.layer.v1.tar+gzip"
-SCHEMA = "ouf.semantic-provider-r3-v40-adapter-image.v1"
+MAX_ARCHIVE = 512 << 20
+SCHEMA = "ouf.semantic-provider-r3-v40-adapter-image.v2"
 AUTHORITY = {"acceptanceGranted": False, "startAuthorized": False}
 require = OCI.require
 
@@ -72,20 +75,28 @@ def check_startup(config):
             "ADAPTER_STARTUP_DRIFT")
 
 
-def open_image(archive, identity, layout):
+def open_image(archive, index, layout):
     budget = OCI.Budget()
+    require(len(index["manifests"]) == 1, "SINGLE_ADAPTER_MANIFEST_REQUIRED")
+    descriptor, = index["manifests"]
+    manifest_digest = descriptor["digest"]
     with archive.open("rb") as stream:
-        require(0 < archive.stat().st_size <= 512 << 20, "INVALID_ARCHIVE_SIZE")
-        require(hashlib.file_digest(stream, "sha256").hexdigest() == identity["archiveSha256"],
-                "ADAPTER_ARCHIVE_HASH_DRIFT")
-        stream.seek(0)
+        require(0 < archive.stat().st_size <= MAX_ARCHIVE, "INVALID_ARCHIVE_SIZE")
         sizes = OCI.spool_stream(stream, layout, budget)
-    manifest_digest, config_digest = (identity[key] for key in ("manifestDigest", "configDigest"))
-    diffs = OCI.verify_layout(layout, manifest_digest, config_digest, sizes, budget)
     manifest = OCI.blob_json(layout, manifest_digest, sizes)
+    config_digest = manifest["config"]["digest"]
+    diffs = OCI.verify_layout(layout, manifest_digest, config_digest, sizes, budget)
     config = OCI.blob_json(layout, config_digest, sizes)
     check_startup(config["config"])
-    return manifest, config, diffs, sizes
+    require(descriptor["size"] == sizes[manifest_digest]
+            and descriptor["mediaType"] == manifest["mediaType"] == OCI.OCI_MANIFEST
+            and manifest["config"]["mediaType"] == OCI.OCI_CONFIG
+            and all(layer["mediaType"] in OCI.LAYER_TYPES for layer in manifest["layers"])
+            and set(sizes) == {manifest_digest, config_digest, *(d["digest"] for d in manifest["layers"])},
+            "ADAPTER_IMAGE_CLOSURE_DRIFT")
+    identity = {"archiveSha256": file_hash(archive), "manifestDigest": manifest_digest,
+                "configDigest": config_digest, "diffIds": diffs}
+    return manifest, config, sizes, identity
 
 
 def tar_file(archive, name, size, source, mode=0o644):
@@ -97,12 +108,6 @@ def tar_file(archive, name, size, source, mode=0o644):
 
 def add_bytes(archive, name, data, mode=0o644):
     tar_file(archive, name, len(data), io.BytesIO(data), mode)
-
-
-def add_blob(layout, raw, media_type):
-    digest = "sha256:" + OCI.sha(raw)
-    OCI.blob_path(layout, digest).write_bytes(raw)
-    return {"mediaType": media_type, "digest": digest, "size": len(raw)}
 
 
 def archive_metadata(descriptor, manifest):
@@ -126,124 +131,221 @@ def archive_metadata(descriptor, manifest):
     }
 
 
-def assemble(base_archive, output_archive, runtime, revision, runtime_hashes, *, base=None):
-    """Keep the original base layers and append the five read-only adapter modules."""
-    with tempfile.TemporaryDirectory(prefix="ouf-adapter-oci-") as scratch:
-        layout = Path(scratch) / "base"
-        manifest, config, diffs, _ = open_image(base_archive, base or BASE, layout)
-        base_layers = [
-            {**layer, "mediaType": LAYER} if layer["mediaType"] == OCI.DOCKER_LAYER else layer
-            for layer in manifest["layers"]
-        ]
-        plain = io.BytesIO()
-        with tarfile.open(fileobj=plain, mode="w", format=tarfile.USTAR_FORMAT) as layer:
-            for name in RUNTIME_FILES:
-                require(OCI.sha(runtime[name]) == runtime_hashes[name], "ADAPTER_SOURCE_DRIFT")
-                add_bytes(layer, "app/" + name, runtime[name], mode=0o444)
-        payload = plain.getvalue()
-        diff = "sha256:" + OCI.sha(payload)
-        new_layer = add_blob(layout, gzip.compress(payload, mtime=0), LAYER)
-        config["config"]["Labels"] = {
-            **(config["config"].get("Labels") or {}),
-            "org.opencontainers.image.revision": revision,
-            "ouf.payload.sha256": OCI.sha(OCI.canonical(runtime_hashes)),
-        }
-        config["rootfs"]["diff_ids"] = [*diffs, diff]
-        config.setdefault("history", []).append({"created_by": "OUF D-115 pinned adapter runtime sources"})
-        new_config = add_blob(layout, OCI.canonical(config), OCI.OCI_CONFIG)
-        new_manifest = {
-            "schemaVersion": 2, "mediaType": OCI.OCI_MANIFEST, "config": new_config,
-            "layers": [*base_layers, new_layer],
-        }
-        descriptor = add_blob(layout, OCI.canonical(new_manifest), OCI.OCI_MANIFEST)
-        with output_archive.open("xb") as output, gzip.GzipFile(
-                filename="", fileobj=output, mode="wb", mtime=0) as compressed, tarfile.open(
-                fileobj=compressed, mode="w|", format=tarfile.USTAR_FORMAT) as archive:
-            for name, value in archive_metadata(descriptor, new_manifest).items():
-                add_bytes(archive, name, OCI.canonical(value))
-            for digest in dict.fromkeys(d["digest"] for d in (
-                    descriptor, new_config, *new_manifest["layers"])):
-                blob = OCI.blob_path(layout, digest)
-                with blob.open("rb") as source:
-                    tar_file(archive, "blobs/sha256/" + digest[7:], blob.stat().st_size, source)
-    return {"archiveSha256": file_hash(output_archive),
-            "manifestDigest": descriptor["digest"], "configDigest": new_config["digest"],
-            "diffIds": config["rootfs"]["diff_ids"],
-            "retainedLayers": [layer["digest"] for layer in base_layers]}
+def recipe_bytes(inputs):
+    recipes = {name: (RECIPES / name).read_bytes() for name in (GATEWAY_RECIPE, REMEDIATION_RECIPE, APKBUILD)}
+    require({name: OCI.sha(raw) for name, raw in recipes.items()}
+            == {name: entry["sha256"] for name, entry in inputs["recipes"].items()},
+            "ADAPTER_RECIPE_SOURCE_DRIFT")
+    return recipes
 
 
-def verify_archive(archive, identity, revision, runtime_hashes):
+def dockerfile(recipes):
+    # Join the historical packaging and remediation in a single BuildKit solve.
+    # Both remediation stages inherit the exact packaging stage, via a local name.
+    gateway = recipes[GATEWAY_RECIPE]
+    remediation = recipes[REMEDIATION_RECIPE]
+    require(gateway.count(b"FROM ${PYTHON_BASE_IMAGE}\n") == 1
+            and remediation.count(b"ARG INPUT_IMAGE\n") == 1
+            and remediation.count(b"FROM ${INPUT_IMAGE}") == 2, "ADAPTER_RECIPE_WIRING_DRIFT")
+    return (gateway.replace(b"FROM ${PYTHON_BASE_IMAGE}\n", b"FROM ${PYTHON_BASE_IMAGE} AS ouf-adapter-package\n")
+            + b"\n" + remediation.replace(b"ARG INPUT_IMAGE\n", b"")
+            .replace(b"FROM ${INPUT_IMAGE}", b"FROM ouf-adapter-package"))
+
+
+def digest_document(raw, digest):
+    # imagetools may append a newline for display. Only accept bytes matching the digest.
+    if "sha256:" + OCI.sha(raw) != digest and raw.endswith(b"\n"):
+        raw = raw[:-1]
+    require("sha256:" + OCI.sha(raw) == digest, "PYTHON_BASE_DESCRIPTOR_DIGEST_DRIFT")
+    return OCI.decode(raw)
+
+
+def platform_descriptor(index):
+    matches = [entry for entry in index["manifests"]
+               if all(entry.get("platform", {}).get(k) == v for k, v in PLATFORM.items())]
+    require(len(matches) == 1 and re.fullmatch(r"sha256:[0-9a-f]{64}", matches[0]["digest"]),
+            "EXACT_PYTHON_BASE_PLATFORM_REQUIRED")
+    return matches[0]
+
+
+def base_manifest(base_dir, reference):
+    _, digest = reference.split("@")
+    require(re.fullmatch(r"sha256:[0-9a-f]{64}", digest), "EXACT_PYTHON_BASE_DIGEST_REQUIRED")
+    index = digest_document((base_dir / "python-index.json").read_bytes(), digest)
+    desc = platform_descriptor(index)
+    manifest = digest_document((base_dir / "python-amd64.json").read_bytes(), desc["digest"])
+    require(manifest["mediaType"] == desc["mediaType"]
+            and manifest["mediaType"] in (OCI.OCI_MANIFEST, OCI.DOCKER_MANIFEST)
+            and manifest["schemaVersion"] == 2 and manifest["layers"], "PYTHON_BASE_MANIFEST_REQUIRED")
+    return desc["digest"], manifest
+
+
+def fetch_base(base_dir, reference):
+    command = [*DOCKER, "buildx", "imagetools", "inspect", "--raw"]
+    repository, digest = reference.split("@")
+    raw = subprocess.check_output([*command, reference], timeout=120)
+    desc = platform_descriptor(digest_document(raw, digest))
+    (base_dir / "python-index.json").write_bytes(raw)
+    (base_dir / "python-amd64.json").write_bytes(subprocess.check_output(
+        [*command, f"{repository}@{desc['digest']}"], timeout=120))
+
+
+def layer_identity(layer):
+    media_type = LAYER if layer["mediaType"] == OCI.DOCKER_LAYER else layer["mediaType"]
+    return layer["digest"], layer["size"], media_type
+
+
+def check_image(manifest, config, parent, revision, runtime_hashes, inputs_hash):
+    layers = manifest["layers"]
+    base_layers = parent["layers"]
+    require(len(layers) > len(base_layers)
+            and [layer_identity(layer) for layer in layers[:len(base_layers)]]
+            == [layer_identity(layer) for layer in base_layers], "PYTHON_BASE_LAYER_ORDER_DRIFT")
+    labels = config["config"]["Labels"]
+    require(labels["org.opencontainers.image.revision"] == revision
+            and labels["ouf.component"] == "semantic-provider-transport"
+            and labels["ouf.payload.sha256"] == OCI.sha(OCI.canonical(runtime_hashes))
+            and labels["ouf.build-inputs.sha256"] == inputs_hash,
+            "ADAPTER_SOURCE_LABEL_DRIFT")
+
+
+def tar_metadata(archive, name, mode):
+    require(0 < archive.stat().st_size <= MAX_ARCHIVE, "INVALID_ARCHIVE_SIZE")
+    with tarfile.open(archive, mode=mode) as outer:
+        entry = outer.getmember(name)
+        require(entry.isfile() and entry.size <= 131072, "ADAPTER_ARCHIVE_INDEX_DRIFT")
+        return outer.extractfile(entry).read()
+
+
+def gzip_tar(source, target):
+    with source.open("rb") as stream, target.open("xb") as output, gzip.GzipFile(
+            filename="", fileobj=output, mode="wb", mtime=0) as compressed:
+        shutil.copyfileobj(stream, compressed)
+
+
+def export_archive(built, archive, scratch, parent, revision, runtime_hashes, inputs_hash):
+    index = OCI.decode(tar_metadata(built, "index.json", "r:"))
+    compressed = scratch / "buildkit.tar.gz"
+    gzip_tar(built, compressed)
+    layout = scratch / "built"
+    manifest, config, sizes, identity = open_image(compressed, index, layout)
+    check_image(manifest, config, parent, revision, runtime_hashes, inputs_hash)
+    digest = identity["manifestDigest"]
+    descriptor = {"mediaType": OCI.OCI_MANIFEST, "digest": digest, "size": sizes[digest]}
+    with archive.open("xb") as output, gzip.GzipFile(
+            filename="", fileobj=output, mode="wb", mtime=0) as packed, tarfile.open(
+            fileobj=packed, mode="w|", format=tarfile.USTAR_FORMAT) as outer:
+        for name, value in archive_metadata(descriptor, manifest).items():
+            add_bytes(outer, name, OCI.canonical(value))
+        for digest in sizes:
+            with OCI.blob_path(layout, digest).open("rb") as source:
+                tar_file(outer, "blobs/sha256/" + digest[7:], sizes[digest], source)
+
+
+def verify_archive(archive, parent, revision, runtime_hashes, inputs_hash):
+    index = OCI.decode(tar_metadata(archive, "index.json", "r:gz"))
     with tempfile.TemporaryDirectory(prefix="ouf-adapter-verify-") as scratch:
-        layout = Path(scratch) / "image"
-        manifest, config, diffs, sizes = open_image(archive, identity, layout)
-        manifest_digest = identity["manifestDigest"]
-        layers = manifest["layers"]
-        require(manifest["mediaType"] == OCI.OCI_MANIFEST
-                and manifest["config"]["mediaType"] == OCI.OCI_CONFIG
-                and all(layer["mediaType"] in OCI.LAYER_TYPES for layer in layers)
-                and diffs == identity["diffIds"] and len(layers) >= 2
-                and [layer["digest"] for layer in layers[:-1]] == identity["retainedLayers"]
-                and layers[-1]["mediaType"] == LAYER
-                and set(sizes) == {manifest_digest, identity["configDigest"], *(d["digest"] for d in layers)},
-                "ADAPTER_IMAGE_CLOSURE_DRIFT")
-        labels = config["config"]["Labels"]
-        require(labels["org.opencontainers.image.revision"] == revision
-                and labels["ouf.payload.sha256"] == OCI.sha(OCI.canonical(runtime_hashes)),
-                "ADAPTER_SOURCE_LABEL_DRIFT")
-        descriptor = {"mediaType": OCI.OCI_MANIFEST, "digest": manifest_digest, "size": sizes[manifest_digest]}
-        with tarfile.open(archive, mode="r|gz") as outer:
-            for name, value in archive_metadata(descriptor, manifest).items():
-                entry = outer.next()
-                require(entry is not None and entry.isfile() and entry.name == name and entry.size <= 131072
-                        and outer.extractfile(entry).read() == OCI.canonical(value), "ADAPTER_ARCHIVE_INDEX_DRIFT")
-        with tarfile.open(OCI.blob_path(layout, layers[-1]["digest"]), mode="r|gz") as layer:
-            for name in RUNTIME_FILES:
-                entry = layer.next()
-                require(entry is not None and entry.name == "app/" + name and entry.isfile()
-                        and (entry.mode, entry.uid, entry.gid) == (0o444, 0, 0)
-                        and entry.size <= 131072
-                        and OCI.sha(layer.extractfile(entry).read()) == runtime_hashes[name],
-                        "ADAPTER_IMAGE_SOURCE_DRIFT")
-            require(layer.next() is None, "EXTRA_ADAPTER_LAYER_ENTRY")
+        manifest, config, sizes, identity = open_image(archive, index, Path(scratch) / "image")
+    check_image(manifest, config, parent, revision, runtime_hashes, inputs_hash)
+    digest = identity["manifestDigest"]
+    descriptor = {"mediaType": OCI.OCI_MANIFEST, "digest": digest, "size": sizes[digest]}
+    with tarfile.open(archive, mode="r|gz") as outer:
+        for name, value in archive_metadata(descriptor, manifest).items():
+            entry = outer.next()
+            require(entry is not None and entry.isfile() and entry.name == name and entry.size <= 131072
+                    and outer.extractfile(entry).read() == OCI.canonical(value), "ADAPTER_ARCHIVE_INDEX_DRIFT")
+    return identity
+
+
+def stage_context(context, recipes, runtime, zlib, revision):
+    require(git(zlib, "rev-parse", "HEAD").decode().strip() == revision, "ZLIB_SOURCE_COMMIT_DRIFT")
+    zlib_tar = git(zlib, "archive", "--format=tar", revision)
+    context.mkdir()
+    with tarfile.open(fileobj=io.BytesIO(zlib_tar), mode="r:") as source:
+        source.extractall(context / "generated/alpine-ubuntu-source-fixed/source-zlib", filter="data")
+    (context / "Dockerfile").write_bytes(dockerfile(recipes))
+    (context / "tests").mkdir()
+    (context / "tests" / APKBUILD).write_bytes(recipes[APKBUILD])
+    write_sources(context, {name: runtime[name] for name in RUNTIME_FILES})
 
 
 def build(args):
     candidate, baseline, runtime_hashes = pins()
+    revision = candidate["sourceCommit"]
     runtime, verification = candidate_sources(args.gateway.resolve(), candidate, baseline,
                                               args.historical_gateway.resolve())
     verify_hashes(candidate, source_hashes(candidate, runtime, verification))
+    inputs = OCI.decode(BUILD_INPUTS.read_bytes())
+    inputs_hash = file_hash(BUILD_INPUTS)
+    recipes = recipe_bytes(inputs)
+    reference = inputs["pythonBase"]
     args.output.mkdir()
+    bases = args.output / "base"
+    bases.mkdir()
+    fetch_base(bases, reference)
+    base_digest, parent = base_manifest(bases, reference)
+    with tempfile.TemporaryDirectory(prefix="ouf-adapter-build-") as directory:
+        scratch = Path(directory)
+        context = scratch / "context"
+        stage_context(context, recipes, runtime, args.zlib.resolve(), inputs["zlib"]["commit"])
+        built = scratch / "buildkit.tar"
+        base_repository = reference.split("@")[0]
+        subprocess.run([
+            *DOCKER, "buildx", "build", "--builder", "r3-v40-adapter", "--platform", "linux/amd64",
+            "--provenance=false", "--sbom=false", "--tag", TAG,
+            "--build-arg", f"PYTHON_BASE_IMAGE={base_repository}@{base_digest}",
+            "--build-arg", f"SOURCE_REVISION={revision}",
+            "--build-arg", f"PAYLOAD_SHA256={OCI.sha(OCI.canonical(runtime_hashes))}",
+            "--build-arg", "RUNTIME_UID=10006", "--build-arg", "RUNTIME_GID=10006",
+            "--label", f"ouf.build-inputs.sha256={inputs_hash}",
+            "--output", f"type=oci,oci-mediatypes=true,compression=gzip,dest={built}",
+            str(context),
+        ], check=True, timeout=1200)
+        export_archive(built, args.output / ARCHIVE, scratch, parent, revision, runtime_hashes, inputs_hash)
+    write_json(args.output / RECEIPT, expected_receipt(args.output, candidate, baseline, runtime_hashes))
     proof = args.output / "proof"
     proof.mkdir()
-    identity = assemble(args.base, args.output / ARCHIVE, runtime, candidate["sourceCommit"], runtime_hashes)
-    write_json(args.output / RECEIPT, {
-        "schema": SCHEMA, **identity, "historicalImage": BASE,
-        "sourceCommit": candidate["sourceCommit"], "historicalSourceCommit": baseline["sourceCommit"],
-        "imageTag": TAG, "platform": PLATFORM, "runtimeSources": runtime_hashes,
-        "verificationSources": candidate["verificationSources"], **AUTHORITY,
-    })
     (proof / Path(FIXTURE).name).write_bytes(verification[FIXTURE])
-    write_json(proof / "runtime-sources.json", runtime_hashes)
+    write_json(proof / "runtime-sources.json", {
+        "modules": runtime_hashes, "zlibRuntimeVersion": inputs["zlib"]["runtimeVersion"],
+    })
     shutil.copyfile(ROOT / "tests/r3_v40_keyword_in_image.py", proof / "run-keyword.py")
+    shutil.copyfile(BUILD_INPUTS, args.output / BUILD_INPUTS.name)
+    shutil.copyfile(KEYWORD_LOCK, args.output / KEYWORD_LOCK.name)
+
+
+def expected_receipt(output, candidate, baseline, runtime_hashes):
+    inputs = OCI.decode(BUILD_INPUTS.read_bytes())
+    inputs_hash = file_hash(BUILD_INPUTS)
+    revision = candidate["sourceCommit"]
+    base_digest, parent = base_manifest(output / "base", inputs["pythonBase"])
+    identity = verify_archive(output / ARCHIVE, parent, revision, runtime_hashes, inputs_hash)
+    return {
+        "schema": SCHEMA, **identity, "imageTag": TAG, "platform": PLATFORM,
+        "sourceCommit": revision, "historicalSourceCommit": baseline["sourceCommit"],
+        "runtimeSources": runtime_hashes, "verificationSources": candidate["verificationSources"],
+        "buildInputsSha256": inputs_hash, "keywordWheelLockSha256": file_hash(KEYWORD_LOCK),
+        "pythonBase": inputs["pythonBase"], "pythonPlatformManifest": base_digest,
+        **AUTHORITY,
+    }
 
 
 def verify(output):
-    identity = OCI.decode((output / RECEIPT).read_bytes())
     candidate, baseline, runtime_hashes = pins()
-    require(identity["schema"] == SCHEMA and identity["historicalImage"] == BASE
-            and identity["imageTag"] == TAG and identity["platform"] == PLATFORM
-            and identity["sourceCommit"] == candidate["sourceCommit"]
-            and identity["historicalSourceCommit"] == baseline["sourceCommit"]
-            and identity["runtimeSources"] == runtime_hashes
-            and identity["verificationSources"] == candidate["verificationSources"]
-            and all(identity.get(k) is v for k, v in AUTHORITY.items()),
+    inputs = OCI.decode(BUILD_INPUTS.read_bytes())
+    recipe_bytes(inputs)
+    identity = expected_receipt(output, candidate, baseline, runtime_hashes)
+    require(OCI.decode((output / RECEIPT).read_bytes()) == identity
+            and (output / BUILD_INPUTS.name).read_bytes() == BUILD_INPUTS.read_bytes()
+            and (output / KEYWORD_LOCK.name).read_bytes() == KEYWORD_LOCK.read_bytes(),
             "ADAPTER_BUILD_RECEIPT_DRIFT")
     proof = output / "proof"
     require(file_hash(proof / Path(FIXTURE).name) == candidate["verificationSources"][FIXTURE]
-            and OCI.decode((proof / "runtime-sources.json").read_bytes()) == runtime_hashes
+            and OCI.decode((proof / "runtime-sources.json").read_bytes()) == {
+                "modules": runtime_hashes, "zlibRuntimeVersion": inputs["zlib"]["runtimeVersion"],
+            }
             and file_hash(proof / "run-keyword.py") == file_hash(ROOT / "tests/r3_v40_keyword_in_image.py"),
             "KEYWORD_PROOF_SOURCE_DRIFT")
-    verify_archive(output / ARCHIVE, identity, candidate["sourceCommit"], runtime_hashes)
     return identity
 
 
@@ -256,7 +358,8 @@ def checked_image_id(inspected, identity):
     check_startup(inspected["Config"])
     labels = inspected["Config"]["Labels"]
     require(labels["org.opencontainers.image.revision"] == identity["sourceCommit"]
-            and labels["ouf.payload.sha256"] == OCI.sha(OCI.canonical(identity["runtimeSources"])),
+            and labels["ouf.payload.sha256"] == OCI.sha(OCI.canonical(identity["runtimeSources"]))
+            and labels["ouf.build-inputs.sha256"] == identity["buildInputsSha256"],
             "LOADED_ADAPTER_SOURCE_LABEL_DRIFT")
     return image_id
 
@@ -303,6 +406,7 @@ def test_image(output, dependencies):
         "configDigest": identity["configDigest"], "imageId": image_id,
         "imageIdKind": "manifest" if image_id == identity["manifestDigest"] else "config",
         "fixtureSha256": identity["verificationSources"][FIXTURE],
+        "keywordWheelLockSha256": identity["keywordWheelLockSha256"],
         "junitSha256": OCI.sha(result), "network": "none", "inImage": True, **AUTHORITY,
     })
 
@@ -311,7 +415,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     producer = commands.add_parser("build")
-    for arg in ("gateway", "historical_gateway", "base", "output"):
+    for arg in ("gateway", "historical_gateway", "zlib", "output"):
         producer.add_argument(arg, type=Path)
     commands.add_parser("verify").add_argument("output", type=Path)
     probe = commands.add_parser("test-image")
@@ -322,10 +426,11 @@ def main():
         if args.command == "build":
             build(args)
         elif args.command == "verify":
-            verify(args.output)
+            print(OCI.canonical(verify(args.output)).decode())
         else:
             test_image(args.output, args.dependencies)
-    except (OSError, ValueError, KeyError, TypeError, ET.ParseError, subprocess.SubprocessError) as error:
+    except (OSError, ValueError, KeyError, TypeError, tarfile.TarError, ET.ParseError,
+            subprocess.SubprocessError) as error:
         parser.exit(1, f"{error}\n")
 
 

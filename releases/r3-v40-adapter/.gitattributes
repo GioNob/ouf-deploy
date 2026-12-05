@@ -1,0 +1,4 @@
+Dockerfile.* text eol=lf
+*.APKBUILD text eol=lf
+build-inputs.json text eol=lf
+keyword-wheels.txt text eol=lf
