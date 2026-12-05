@@ -1528,11 +1528,16 @@ import adapter_switch_inputs as inputs
 from adapter_switch import ADDRESS, ORIGIN, FORWARD, RETURN, lease_extended
 from adapter_switch_inputs import C, DELIVERY, read_fixture, source_bytes
 from adapter_switch_quota import QUOTA_ROUTES
-from adapter_switch_mountpoints import FILES, TARGET
+from adapter_switch_mountpoints import FILES, TARGET, add_fixture_binds
 from tools.semantic_provider_r3.upgrade import adapter_resume_observation
 import tools
 window = runpy.run_path(str(DELIVERY / "scripts/prepare-r3-v40-window.py"))
 assert window["controller"]("d042")["compare_role"].__name__ == "compare_role"
+fixture = read_fixture(False)
+add_fixture_binds(fixture)
+policy = C.compile_policy(*(fixture[f"adapter/{part}"] for part in ("template", "launch", "context")))
+assert {row["target"] for row in policy["sources"] if row["target"].startswith(TARGET + "/")} == {
+    f"{TARGET}/{name}" for name in FILES}
 assert len(FILES) == 5 and TARGET == "/run/ouf-semantic-provider"
 cohort = DELIVERY / "tools/semantic_cohort_admission/cohort-draft"
 for name, digest in json.loads((cohort / "sources.json").read_bytes())["sourceHashes"].items():

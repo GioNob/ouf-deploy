@@ -393,20 +393,19 @@ VM_LIFECYCLE_IMAGE=/path/to/containerd.qcow2 VM_LIFECYCLE_IMAGE_SHA256=SHA256_AT
 bash tests/vm/run-scenario.sh g3/adapter-switch-mountpoints
 ```
 
-In `post.json` verificare sullo stesso CID il diniego iniziale
+In `pre.json` la sonda OCI del guest osserva parent del bundle, radice
+runc e metadati di `config.json` prima della firma della 39. In
+`post.json` verificare, sullo stesso CID, il diniego iniziale
 `POST_CREATE_MOUNTPOINT_NOT_IN_UPPER`, i risultati
-`V40_MOUNTPOINTS_PREPARED` e `SEMANTIC_PROVIDER_B1_ROOTFS_EVIDENCE_PREPARED`.
-Il check `D115-D042-RUNTIME-STAGED` registra verifica di configurazione,
-testa firmata, CID selezionati ed epoche inizialmente assenti prima di
-`docker start`. Attendere l'epoca 1 `STARTED` del runtime v52. In caso di
-errore, `firstStart.v52Denials` riporta i codici emessi dal runtime anche
-quando containerd perde `log.json`.
-`firstStart.nodeObservation.rootfsSeal` deve essere uguale al sigillo
-D-042. L'applicazione BusyBox verifica la lettura del bind sintetico e
-riporta UID 10006. Il broker e il driver del guest vincolano il sigillo
-alla firma e al task creato. Il test copre mountpoint, sigillo e primo
-avvio OCI. Peer, rete, lease applicativo e switch di produzione restano
-fuori dal perimetro di questo caso. La ricevuta nativa è ancora da acquisire.
+`V40_MOUNTPOINTS_PREPARED` e `SEMANTIC_PROVIDER_B1_ROOTFS_EVIDENCE_PREPARED`,
+l'acceptance e il passaggio firmato alla 40. Il percorso condiviso con
+`g3/adapter-switch-forward` usa il vero issuer e upgrade D-115, avvia
+con runc nel guest e registra le epoche di fixture. Prima di runc, il
+banco legge la configurazione emessa dall'upgrade, verifica la custodia
+del bundle con il lettore v52 e confronta radice runc e sigillo. Lo
+start controlla lo stesso root della create. `firstStart` lega la testa,
+la configurazione, il CID e il sigillo D-042 e attesta la lettura dei
+bind come UID 10006. La nuova prova in VM resta da acquisire.
 [Caso G3](../tests/vm/g3/adapter_switch_mountpoints.py) · [Runtime del guest](../tests/vm/g3/mountpoints_runtime.py)
 
 ## 3. B1 rev. 6 e firma v5.1
