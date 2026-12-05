@@ -76,6 +76,7 @@ jobs:
           - g3/compose-site
           - g3/adapter-switch-forward
           - g3/adapter-switch-return
+          - g3/adapter-switch-return-resume
           - g3/adapter-switch-resume
           - g3/adapter-switch-quota
           - g3/window-native-stage

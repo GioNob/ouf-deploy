@@ -97,7 +97,7 @@ record() (
   local file=$1 status=$2
   shift 2
   set -o noclobber
-  "$@" > "$W/$file.json" 2> "$W/$file.stderr"
+  "$@" > "$W/$file.json" 2> "$W/$file.stderr" || exit $?
   jq -e --arg status "$status" '.status == $status' "$W/$file.json" >/dev/null
 )
 plan_id() {
@@ -129,6 +129,8 @@ closure() {
 }
 closure
 ```
+
+La consegna verifica i controller originali nello ZIP del produttore con i loro digest e sigilla i controller operativi corretti, ricostruiti dalla patch e verificati contro i pin del checkout revisionato. Conservare il manifesto della consegna insieme ai pin dello ZIP.
 
 Nel profilo privato A2 aggiornare `commit` con `executor-pins.json`. Quando include `runbooks.stop-38`, sostituire quella voce con i tre valori emessi. Per la revisione approvata di #272 sono `artifactCommit=2df57942183078d68c1ad9af479ac80b1e815c13`, `sourceCommit=a2efdf8268602e35bb97c31577e74ac28f6f9ff1` e `sha256=43d3f1c1e78686f0f5c49fa83b404787dd6ceeeb59abe9bfa88dae20e6469a1b`. Il clone deve possedere entrambi gli oggetti. Verificare che il commit del workflow, il profilo e il checkout coincidano. Applicare la copia verificata e la reinstallazione A2 previste al §1.2. Salvare `install-ouf-a2.py plan "$executor_profile"` in `executor.plan.json`, far approvare il suo `planSha256` e salvare l'apply con quel digest in `executor.apply.json`. Richiedere `OUF_A2_INSTALLED` e verificare lo SHA del book installato `/opt/ouf-a2/books/stop-38` contro il pin atteso. [Installazione esecutore](PROCEDURE_RILASCIO.md#12-aggiornare-il-profilo-privato-e-installare-lesecutore)
 
@@ -166,7 +168,7 @@ install -d -m 0700 "$W/offline" "$W/d042-image-view" "$W/d042-container-view"
   --umoci "$umoci" --umoci-sha256 "$umoci_sha" --source "$sealer" --source-manifest-sha256 "$sealer_sha" \
   --docker-init-tool "$init_tool" --docker-init-sha256 "$init_sha" \
   --engine-commit 464cd50c3d9e92877d56940ea160de6fca7bea23 \
-  --output "$W/offline" > "$W/offline-prepare.json"
+  --output "$W/offline" > "$W/offline-prepare.txt"
 for receipt in expected-rootfs.json expected-docker-rootfs.json; do
   for tree in "$A" "$W/offline"; do
     jq -S '{archiveSha256,manifestDigest,configDigest,diffIds,rootfsLimits,rootfsSeal}' \
@@ -178,7 +180,7 @@ done
 
 ### 2.2 Fissare gli input custoditi e fermare la 39
 
-Creare `$W/site.json` con modo `0600`. Ogni binding della tabella è un oggetto `{"path": "/percorso/assoluto", "sha256": "<64 hex>"}`. Calcolare i digest dai file revisionati con `bound`, mantenendo il JSON soltanto sotto `$W`. Usare per `originInputs` l'indice dell'emissione o upgrade della 39 con i suoi byte vincolati. Se va ricostruito, recuperare dai fascicoli 39 gli input del [book di emissione](../ops/vps/r3-issue-v39.sh) e le proiezioni correnti già revisionate. Verificare l'acceptance con la testa firmata. Il journal coordinatore viene riletto a fine stop e indicizzato dal preparatore.
+Preparare `$W/site.draft.json` con modo `0600`. Ogni binding della tabella è un oggetto `{"path": "/percorso/assoluto", "sha256": "<64 hex>"}`. Calcolare i digest dai file revisionati con `bound`, mantenendo il JSON soltanto sotto `$W`. Usare per `originInputs` l'indice dell'emissione o upgrade della 39 con i suoi byte vincolati. Se va ricostruito, recuperare dai fascicoli 39 gli input del [book di emissione](../ops/vps/r3-issue-v39.sh) e le proiezioni correnti già revisionate. Verificare l'acceptance con la testa firmata. Il journal coordinatore viene riletto a fine stop e indicizzato dal preparatore. Sigillare ogni selezione dal suo draft con i byte canonici prima di calcolare `site_sha`.
 
 | Campo in site.json | Valore da custodire |
 |---|---|
@@ -198,14 +200,27 @@ Creare `$W/site.json` con modo `0600`. Ogni binding della tabella è un oggetto 
 closure
 "$p" -I -B - "$D" > "$W/source-bindings.json" <<'PY'
 from hashlib import sha256
-import json, pathlib, sys
+import pathlib, sys
 root = pathlib.Path(sys.argv[1])
 sys.path.insert(0, str(root))
-from tools.semantic_provider_r3.compose import SOURCE_INPUTS_V25
-print(json.dumps({name: {"path": str(root / name), "sha256": sha256((root / name).read_bytes()).hexdigest()}
-                  for name in sorted(SOURCE_INPUTS_V25)}))
+from tools.semantic_provider_r3.compose import SOURCE_INPUTS_V25, canonical
+sys.stdout.buffer.write(canonical({name: {"path": str(root / name), "sha256": sha256((root / name).read_bytes()).hexdigest()}
+                                    for name in SOURCE_INPUTS_V25}) + b"\n")
 PY
+seal_site() (
+  closure
+  set -o noclobber
+  "$p" -I -B - "$D" "$1" > "$2" <<'PY'
+import json, pathlib, sys
+sys.path.insert(0, sys.argv[1])
+from tools.semantic_provider_r3.compose import canonical, document
+raw = canonical(json.loads(pathlib.Path(sys.argv[2]).read_bytes()))
+document(raw)
+sys.stdout.buffer.write(raw + b"\n")
+PY
+)
 site="$W/site.json"
+seal_site "$W/site.draft.json" "$site"
 site_sha=$(h "$site")
 prepare() {
   closure
@@ -239,7 +254,7 @@ eq "$approved" "$(plan_id stop39.plan)"
 record stop39.apply SEMANTIC_PROVIDER_R3_STOPPED operate stop 39 "$wrap39" --apply --plan-sha256 "$approved"
 ```
 
-Confermare `exited`, PID 0 per i due ruoli, epoche terminali e lease quiescente con set vuoti. Approvare a parte il piano CREATE con immagine, nome, transazione, reti e CID originari. Il preparatore autentica la 39, usa API 1.44 con claim esclusivo e rilegge il nuovo CID. Il risultato atteso è `created`, PID 0, mai avviato.
+Confermare `exited`, PID 0 per i due ruoli, epoche terminali e lease quiescente con set vuoti. Approvare a parte il piano CREATE con immagine, nome, transazione, reti e CID originari. Il preparatore autentica la 39, confronta il comando Docker con gli argomenti OCI firmati e preserva `--configuration /run/ouf-semantic-provider/adapter.json` nella richiesta. Usa API 1.44 con claim esclusivo e rilegge comando e stato sul nuovo CID. Il risultato atteso è `created`, PID 0, mai avviato.
 
 ```bash
 record create.plan PLAN_READY prepare create plan
@@ -336,7 +351,7 @@ eq "$acceptance_sha" "$(jq -er .payloadSha256 "$W/acceptance.plan.json")"
 jq -e --arg sha "$acceptance_sha" '.payloadHash == $sha and .role == "ARTIFACT_ACCEPTANCE"' "$signature"
 ```
 
-Creare un nuovo `site-forward.json` dal file iniziale, aggiungendo `candidateAcceptance`, `candidateAcceptanceSignature` e `wrapperSha256=$wrap39`. Usare `site="$W/site-forward.json"; site_sha=$(h "$site")`. Conservare la selezione iniziale con il suo hash.
+Preparare `site-forward.draft.json` dal file iniziale, aggiungendo `candidateAcceptance`, `candidateAcceptanceSignature` e `wrapperSha256=$wrap39`. Usare `site="$W/site-forward.json"`, `seal_site "$W/site-forward.draft.json" "$site"` e `site_sha=$(h "$site")`. Conservare la selezione iniziale con il suo hash.
 
 ## 4. Book D-115, andata e ritorno
 
@@ -375,7 +390,7 @@ eq "$wrap40" "$(jq -er .wrapperAfter "$W/upgrade40.apply.json")"
 - **40 pubblicata, wrapper ancora 39.** Conservare claim e stage. Se l'upgrade riporta `HELD` in `START_SUPERVISOR` e `switchOutcome=UNCHANGED`, generare con gli stessi input della 40 `books … forward "$issued_at" "$W/books40-resume" --resume`. Verificare il manifesto, eseguire il plan di `upgrade-40-resume.sh`, approvare il nuovo digest, applicare una volta e richiedere readback `WAITING`. Per ulteriori tentativi usare il nuovo plan previsto dal controller dopo la riconciliazione del claim. Negli altri casi l'owner riconcilia testa, versione pubblicata e wrapper prima di ogni decisione. [Ripresa D-115](OUF_R3_V40_ADAPTER_CANDIDATE.md#riprendere-lo-switch-dopo-il-fallimento-del-supervisore)
 - **40 selezionata.** L'owner decide se tornare alla 41. Se la 40 è partita, fermarla con plan/apply `operate stop 40 "$wrap40"`. Se lo start è parziale, usare il percorso governato di stop/riconciliazione degli epoch e conservare il claim originale. Verificare entrambi i PID a zero, supervisore `WAITING`, lease `QUIESCED/false`, set vuoti, assenza di residui e registri terminali. Se la 40 è già ferma e riconciliata, usare il readback al posto di un nuovo stop. [Riconciliazione R3](OUF_SEMANTIC_PROVIDER_R3_RECONCILE.md)
 
-**Decisione 4b.** Con testa 40 selezionata e quiescente approvare `profile-return` per ripristinare per CAS i byte originali. Nel nuovo `site-return.json` conservare l'acceptance della 40 e impostare `wrapperSha256=$wrap40`; fissare il nuovo `site_sha`. Preparare `phase=return`, `expected=V40_INPUTS_PREPARED`, usando il plan/apply del §2.3. Verificare l'indice rilegato al journal di stop 40, all'acceptance, A2, B1 e D-042 originali della 39. Scegliere `return_issued_at` per la firma nuova e mantenerlo identico in plan e apply.
+**Decisione 4b.** Con testa 40 selezionata e quiescente approvare `profile-return` per ripristinare per CAS i byte originali. Nel nuovo `site-return.draft.json` conservare l'acceptance della 40 e impostare `wrapperSha256=$wrap40`. Usare `site="$W/site-return.json"`, `seal_site "$W/site-return.draft.json" "$site"` e `site_sha=$(h "$site")`. Preparare `phase=return`, `expected=V40_INPUTS_PREPARED`, usando il plan/apply del §2.3. Verificare l'indice rilegato al journal di stop 40, all'acceptance, A2, B1 e D-042 originali della 39. Scegliere `return_issued_at` per la firma nuova e mantenerlo identico in plan e apply.
 
 ```bash
 record books41 V40_BOOKS_RENDERED "$p" -I -B "$G" books "$site" "$site_sha" "$D" "$delivery_sha" \
@@ -399,6 +414,27 @@ eq "$(h "$wrapper")" "$(jq -er .wrapperAfter "$W/upgrade41.apply.json")"
 ```
 
 La 41 seleziona il CID e l'acceptance originali sotto una nuova testa. Il digest del suo plan nasce dopo lo stop 40 perché lega journal, wrapper, testa, epoche e output di quel momento. Conservare i digest dei book e dei plan effettivamente approvati nel fascicolo.
+
+**41 pubblicata, wrapper ancora 40.** Se la ricevuta custodita riporta `HELD` in `START_SUPERVISOR` e `switchOutcome=UNCHANGED`, usare la stessa selezione di ritorno, lo stesso indice e `return_issued_at`. Il controller verifica la pubblicazione, il wrapper e i tre registry fermi sotto i lock previsti. Il nuovo digest vincola il claim originale, la ricevuta del guasto e gli eventuali tentativi precedenti.
+
+```bash
+jq -e '.status == "HELD" and .phase == "START_SUPERVISOR" and .switchOutcome == "UNCHANGED"' \
+  "$W/upgrade-41/result.json"
+eq "$(h "$wrapper")" "$wrap40"
+record books41.resume V40_BOOKS_RENDERED "$p" -I -B "$G" books "$site" "$site_sha" "$D" "$delivery_sha" \
+  return "$return_issued_at" "$W/books41-resume" --resume
+(cd "$W/books41-resume"; sha256sum --check --strict SHA256SUMS)
+record upgrade41.resume.plan PLAN_READY bash "$W/books41-resume/upgrade-41-resume.sh" plan
+plan_id upgrade41.resume.plan
+# Approvazione del nuovo digest di ripresa.
+eq "$approved" "$(plan_id upgrade41.resume.plan)"
+record upgrade41.resume.apply SEMANTIC_PROVIDER_R3_UPGRADED_WAITING \
+  bash "$W/books41-resume/upgrade-41-resume.sh" apply "$approved"
+jq -e '.versionAfter == 41 and .switchOutcome == "REPLACED"' "$W/upgrade-41/adapter-resume-result.json"
+eq "$(h "$wrapper")" "$(jq -er .wrapperAfter "$W/upgrade-41/adapter-resume-result.json")"
+```
+
+Conservare il claim e la prima ricevuta di guasto. Se una ripresa consuma il claim e fallisce ancora prima del CAS, riconciliare il guasto prima di approvare un nuovo plan, usando nomi nuovi per i report. Uno stato diverso richiede la riconciliazione di testa, pubblicazione e wrapper prima di proseguire.
 
 ### Consegna al passo 5
 

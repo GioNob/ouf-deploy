@@ -370,9 +370,12 @@ class AdapterTransition(unittest.TestCase):
         for role, accepted in selected['roles'].items():
             cid = accepted['containerId']
             row, policy = rows[cid], C.document(files[role + '/policy'])
+            command = policy['expectedOci']['process']['args']
             frames[cid] = {'Id': cid, 'Name': row['name'], 'Image': row['image'],
+                           'Path': command[0], 'Args': command[1:],
                            'HostConfig': {'Runtime': row['runtime'], 'RestartPolicy': {'Name': 'no'}},
-                           'Config': {'Labels': {D.LABEL: row['transaction']}},
+                           'Config': {'Labels': {D.LABEL: row['transaction']}, 'Entrypoint': command[:1],
+                                      'Cmd': command[1:]},
                            'State': {'Status': 'exited', 'Running': False, 'Paused': False,
                                      'Restarting': False, 'Pid': 0},
                            'Mounts': [{'Source': m['source'], 'Destination': m['target'], 'Type': 'bind',

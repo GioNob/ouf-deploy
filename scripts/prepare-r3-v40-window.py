@@ -87,7 +87,7 @@ def stopped(frame, *, fresh=False):
         need(state["StartedAt"].startswith("0001-") and frame["RestartCount"] == 0, "NEVER_STARTED_REQUIRED")
 
 
-def creation_request(old, image, networks, transaction):
+def creation_request(old, image, networks, transaction, policy):
     """Keep the approved adapter application and host controls on the new image."""
     host = deepcopy(old["HostConfig"])
     need(host["Runtime"] == "ouf-semantic-admitted-v2" and host["ReadonlyRootfs"] is True
@@ -98,9 +98,11 @@ def creation_request(old, image, networks, transaction):
     need(host["NetworkMode"] in networks and host["RestartPolicy"]["Name"] == "no", "ADAPTER_HOST_DRIFT")
     config = old["Config"]
     startup = {k: config[k] for k in ("User", "Entrypoint", "Cmd", "WorkingDir", "Env")}
-    need(not image["Config"].get("Volumes") and all(startup[k] == image["Config"].get(k)
-         or k == "Cmd" and not startup[k] and not image["Config"].get(k) for k in startup),
+    image_config = image["Config"]
+    need(not image_config.get("Volumes") and image_config.get("Cmd") in (None, [])
+         and all(startup[k] == image_config.get(k) for k in startup if k != "Cmd"),
          "ADAPTER_IMAGE_STARTUP_DRIFT")
+    D.live_command(old, policy)
     need(all(m["Type"] == "bind" and m["RW"] is False for m in old["Mounts"]), "ADAPTER_FILE_BINDS_REQUIRED")
     host["Binds"] = None
     host["Mounts"] = [{"Type": "bind", "Source": m["Source"], "Target": m["Destination"], "ReadOnly": True,
@@ -136,6 +138,35 @@ def adapter_correction_fds(controller):
     implementation = controller["correction_fds"].__wrapped__
     return contextmanager(FunctionType(implementation.__code__,
                           {**implementation.__globals__, "ROLES": ("adapter",)}))
+
+
+def without_virtual_macs(frame):
+    frame["Config"].pop("MacAddress", None)
+    for endpoint in frame["NetworkSettings"]["Networks"].values():
+        endpoint.pop("MacAddress", None)
+    return frame
+
+
+def d042_docker(module, args, adapter_id):
+    class Docker(module["Docker"]):
+        def selected(self, role_spec):
+            frame = super().selected(role_spec)
+            if frame["Id"] == adapter_id:
+                stopped(frame, fresh=True)
+            # Compare the CLI snapshots around the export. Endpoint MACs are
+            # allocated by Docker and are outside the stopped identity.
+            return without_virtual_macs(frame)
+
+    return Docker(args)
+
+
+def d042_engine(module, docker, docker_root):
+    version = module["decode"](docker.read("version", "--format", "{{json .Server}}"))
+    info = module["decode"](docker.read("info", "--format", "{{json .}}"))
+    need(version["GitCommit"] == ENGINE_COMMIT[:7] and version["Version"] == info["ServerVersion"] == "29.8.1"
+         and info["Driver"] == "overlayfs" and info["DockerRootDir"] == str(docker_root),
+         "D042_ENGINE_PROFILE_DRIFT")
+    return version, info
 
 
 @dataclass
@@ -206,7 +237,7 @@ class Window:
     def inspect(self, value, *, absent=False):
         status, frame = self.engine.request("GET", "/v1.44/containers/" + quote(value, safe="") + "/json")
         need(status == (404 if absent else 200), "EXACT_DOCKER_INSPECTION_REQUIRED")
-        return frame
+        return frame if absent else without_virtual_macs(frame)
 
     def stopped_site(self, sequence):
         need(self.head["sequence"] == sequence
@@ -270,7 +301,8 @@ class Window:
         need(re.fullmatch(r"[a-z0-9][a-z0-9_.-]{1,63}", name) and re.fullmatch(r"[0-9a-f]{32}", transaction)
              and transaction not in {f["Config"]["Labels"][D.LABEL] for f in pair.values()}, "RESERVATION_DRIFT")
         self.inspect(name, absent=True)
-        request = creation_request(pair["adapter"], image, self.networks, transaction)
+        policy = self.document(self.prior["roles"]["adapter"]["recipe"]["policy"])
+        request = creation_request(pair["adapter"], image, self.networks, transaction, policy)
         plan = dict(state, name=name, transaction=transaction, imageId=image_id,
                     socketIdentity=list(self.socket_binding), requestSha256=C.sha(C.canonical(request)),
                     networks=self.networks)
@@ -444,18 +476,15 @@ class Window:
             need(self.document(binding) == model, "D042_RECIPE_INPUT_DRIFT")
             site_args["adapter_" + key], site_args["adapter_" + key + "_sha256"] = path, binding["sha256"]
         args = SimpleNamespace(**site_args)
-        docker = m["Docker"](args)
-        version = C.document(docker.read("version", "--format", "{{json .Server}}"))
-        info = C.document(docker.read("info", "--format", "{{json .}}"))
-        need(version["GitCommit"] == ENGINE_COMMIT[:7] and version["Version"] == info["ServerVersion"] == "29.8.1"
-             and info["Driver"] == "overlayfs" and info["DockerRootDir"] == str(args.docker_root),
-             "D042_ENGINE_PROFILE_DRIFT")
+        docker = d042_docker(m, args, row["containerId"])
+        version, info = d042_engine(m, docker, args.docker_root)
         previous = {"engine": {"commit": ENGINE_COMMIT},
                     "roles": {role: {"offlineDockerReceipt": self.site["offlineDockerReceipt"],
                                      "offlineImageReceipt": self.site["offlineImageReceipt"],
                                      "comparison": self.site["hostedDockerReceipt"], "containerId": row["containerId"],
                                      "imageId": row["image"], "effectiveSeal": evidence["rootfsSeal"]}}}
         baselines = {r: docker.selected(v1.spec(args, r)) for r in ROLES}
+        D.live_frame(baselines[role], row, recipe["policy"], fresh=True)
         states = docker.states()
         with I.module_scope():
             sealer = m["load_sealer"](args.source, args.source_manifest_sha256)

@@ -1,6 +1,8 @@
 """Offline tests for the operator delivery, bindings and failure gates."""
 
+from contextlib import nullcontext
 import hashlib
+import io
 import json
 from pathlib import Path
 import runpy
@@ -8,8 +10,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -21,9 +24,32 @@ TEMPLATE = (ROOT / BOOKS["TEMPLATE"]).read_text(encoding="utf-8")
 COMMIT = "d0af62106772ddf053415b9df364180bf9ee0fc0"
 REF = "refs/heads/main"
 DIGEST = "1" * 64
+PRODUCER_CONTROLLER_COMMIT = "e186d4de4826a87ebb78559a13807924550eac41"
+C = WINDOW["C"]
 
 
 class ArtifactTests(unittest.TestCase):
+    def test_verify_stdout_is_the_receipt_read_by_create_plan(self):
+        receipt = {
+            "status": "V40_BYTES_VERIFIED", "producer": {"runId": ARTIFACT["RUN"], "runAttempt": "1",
+                "sourceCommit": COMMIT, "sourceRef": REF}, "sumsSha256": DIGEST,
+            "archiveSha256": DIGEST, "manifestDigest": "sha256:" + DIGEST,
+            "configDigest": "sha256:" + "2" * 64, "diffIds": ["sha256:" + "3" * 64],
+            "imageId": "sha256:" + DIGEST, "imageIdKind": "manifest", "tests": 44,
+        }
+        stdout = SimpleNamespace(buffer=io.BytesIO())
+        main = ARTIFACT["main"]
+        with patch.object(sys, "argv", ["artifact", "verify", "artifact", DIGEST, COMMIT, REF]), \
+             patch.object(sys, "stdout", stdout), patch.object(ARTIFACT["os"], "umask"), \
+             patch.dict(main.__globals__, verify=Mock(return_value=receipt)):
+            main()
+        raw = stdout.buffer.getvalue()
+        self.assertEqual(raw, C.canonical(receipt) + b"\n")
+        site = WINDOW["Window"].__new__(WINDOW["Window"])
+        site.site = {"verifiedImage": {"path": "/private/image-verified.json", "sha256": C.sha(raw)}}
+        site.reader = SimpleNamespace(bound=lambda binding: raw)
+        self.assertEqual(site.image_identity(), receipt)
+
     def test_exact_checksums_and_unlisted_payload(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -121,10 +147,24 @@ class BookTests(unittest.TestCase):
             path = Path(tmp)
             hosted = path / "hosted"
             hosted.mkdir()
-            stager["write_sources"](hosted, stager["candidate_sources"]())
+            candidate = stager["candidate_sources"]()
+            producer = json.loads(stager["PINS"].read_bytes())["producerControllerDigests"]
+
+            def historical(name):
+                return subprocess.check_output(["git", "-c", "protocol.allow=never", "show",
+                                                f"{PRODUCER_CONTROLLER_COMMIT}:{name}"], cwd=ROOT)
+
+            old_patch = historical("patches/r3-v40-adapter-transition.patch")
+            previous = json.loads(historical("releases/provider-r3-v40-adapter-controllers.json"))
+            stager["write_sources"](hosted, {name: historical(name) for name in previous["controllers"]})
+            subprocess.run(["git", "-c", "core.autocrlf=false", "apply", "--no-index", "--whitespace=nowarn", "-"], cwd=hosted,
+                           input=old_patch, check=True, capture_output=True)
+            stager["write_sources"](hosted, {name: historical(name) for name in previous["sources"]})
+            self.assertEqual({name: C.sha((hosted / name).read_bytes()) for name in producer}, producer)
             output = path / "delivery"
             receipt = BOOKS["delivery"](COMMIT, output, hosted, True)
             self.assertEqual(hashlib.sha256((output / "SHA256SUMS").read_bytes()).hexdigest(), receipt["sha256"])
+            self.assertTrue(all((output / name).read_bytes() == raw for name, raw in candidate.items()))
             subprocess.run([sys.executable, "-I", "-B", "-c", """
 import pathlib, runpy, sys
 root = pathlib.Path(sys.argv[1])
@@ -140,8 +180,147 @@ assert C.input_set(dict.fromkeys(C.DATA_INPUTS_V25 | main['D'].EVIDENCE | {main[
             with self.assertRaisesRegex(ValueError, "HOSTED_D115_CONTROLLER_DRIFT"):
                 BOOKS["delivery"](COMMIT, path / "bad", hosted, True)
 
+    def test_return_resume_book_uses_existing_41_index_and_claim_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            template = root / BOOKS["TEMPLATE"]
+            template.parent.mkdir(parents=True)
+            template.write_bytes(TEMPLATE.encode())
+            closure = BOOKS["sha_manifest"]({BOOKS["TEMPLATE"]: template.read_bytes()})
+            (root / "SHA256SUMS").write_bytes(closure)
+            index = root / "return/inputs.json"
+            index.parent.mkdir()
+            index.write_bytes(C.canonical({"schema": "ouf.semantic-provider-r3-inputs.v1", "files": {}, "sources": {}}))
+            authority = root / "authority.json"
+            authority.write_bytes(C.canonical({"keyBindings": {"installer": {"path": "/private/key"}}}))
+            program = {"path": "/usr/bin/program", "sha256": DIGEST}
+            site = {"work": str(root), "tableNames": {"adapter": "adapter", "southbound": "southbound"},
+                    "installRoot": "/etc/ouf", "authorityProfile": {"path": str(authority), "sha256": C.sha(authority.read_bytes())},
+                    "docker": {**program, "socket": "unix:///var/run/docker.sock"}, "systemctl": program, "python": program,
+                    "wrapper": "/usr/local/sbin/ouf", "wrapperSha256": DIGEST, "commonLock": "/etc/ouf/lock"}
+            render = Mock(return_value=b"sealed book")
+            with patch.dict(BOOKS["books"].__globals__, {"absolute": lambda path: path, "render": render}):
+                result = BOOKS["books"](site, root, C.sha(closure), "return", 100, root / "books", resume=True)
+            self.assertEqual(set(result["books"]), {"upgrade-41-resume.sh"})
+            self.assertEqual(result["inputs"], {"path": str(index), "sha256": C.sha(index.read_bytes())})
+            _, entry, _, _, _, _, args = render.call_args.args
+            self.assertEqual(entry, BOOKS["UPGRADE"])
+            self.assertIn("--resume-adapter-switch", args)
+            self.assertEqual(args[args.index("--output-directory") + 1], str(root / "upgrade-41"))
+
+
+class ResumeTests(unittest.TestCase):
+    def test_return_resume_binds_published_failure_and_consumes_each_claim_once(self):
+        stager = runpy.run_path(str(SCRIPTS / "stage-r3-v40-adapter-controllers.py"))
+        name = "tools/semantic_provider_r3/upgrade.py"
+        controller = {"__name__": "test_d115_upgrade", "__package__": "tools.semantic_provider_r3"}
+        exec(compile(stager["candidate_sources"]()[name], name, "exec"), controller)
+        I = controller["I"]
+        observe_resume = controller["adapter_resume_observation"]
+        apply_resume = controller["adapter_resume"]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / "upgrade-41"
+            out.mkdir()
+            transition = {"mode": "return", "incoming": "1" * 64, "outgoing": "2" * 64,
+                          "southbound": "3" * 64, "operationLocks": [str(i) * 64 for i in (1, 2, 3)]}
+            state = {"versionBefore": 40, "versionAfter": 41, "adapterTransition": transition,
+                     "outputDirectory": str(out), "wrapperIdentity": [1, 2], "lock": {"identity": [1, 3]}}
+            claim = I.digest_plan({**state, "unitIdentity": [1, 4]})
+            failure = {"schema": controller["SCHEMA"], "status": "HELD", "phase": "START_SUPERVISOR",
+                       "switchOutcome": "UNCHANGED", "planSha256": claim["planSha256"]}
+            (out / "upgrade-claim.json").write_bytes(C.canonical(claim))
+            failed = out / "result.json"
+            failed.write_bytes(C.canonical(failure))
+            composed = {"documents": {"versions/41/runtime-configuration.json": b"{}"}}
+            args = SimpleNamespace(install_root=str(root))
+            publication = Mock()
+            locks = Mock(side_effect=lambda *_: nullcontext())
+            observe = Mock(side_effect=lambda *a, **k: (state.copy(), composed))
+            finish = Mock()
+
+            def write_once(path, raw, report):
+                with path.open("xb") as stream:
+                    stream.write(raw)
+
+            with patch.dict(controller, observe=observe, finish_upgrade=finish), \
+                 patch.multiple(I, native_switch=lambda: SimpleNamespace(custody=lambda path, _: (path.read_bytes(),)),
+                                verify_publication=publication, operation_locks=locks,
+                                guard=lambda *_: nullcontext(), write_once=write_once):
+                first = I.digest_plan(observe_resume(args)[0])
+                args.plan_sha256 = first["planSha256"]
+                apply_resume(args, first, {})
+                locks.assert_called_once_with(root, transition["operationLocks"])
+                observe.assert_called_with(args, published=True, unit_switched=True)
+                publication.assert_called_with(root, composed, code_root=root / "versions/41", require_no_epochs=False)
+                with self.assertRaisesRegex(C.A.OperationDenied, "R3_OBSERVATION_DRIFT"):
+                    apply_resume(args, first, {})
+                finish.assert_called_once()
+                second = I.digest_plan(observe_resume(args)[0])
+                consumed = out / f"adapter-resume-claim-{first['adapterResume']['claimSha256']}.json"
+                self.assertEqual(second["adapterResume"]["previousAttemptSha256"], C.sha(consumed.read_bytes()))
+                self.assertNotEqual(second["planSha256"], first["planSha256"])
+                self.assertEqual(failed.read_bytes(), C.canonical(failure))
+                failed.write_bytes(C.canonical({**failure, "phase": "SWITCH"}))
+                with self.assertRaisesRegex(C.A.OperationDenied, WINDOW["D"].RESUME):
+                    observe_resume(args)
+
 
 class SiteTests(unittest.TestCase):
+    def test_a2_result_reader_accepts_the_nested_stage_receipts(self):
+        module = WINDOW["controller"]("a2")
+        root = Path("/private")
+        site = WINDOW["Window"].__new__(WINDOW["Window"])
+        site.work = root
+        manifest = {"schema": "ouf.semantic-provider-preparation-a.manifest.v1", "directory": {"path": str(root / "a2")}}
+        result = {"manifest": manifest, "planSha256": DIGEST, "replayAllowed": False}
+        receipts = {}
+        with patch.dict(module["stage"].__globals__, write=lambda _, name, value: receipts.update(
+                {name: module["canonical"](value) + b"\n"})), \
+             patch.object(module["os"], "open", return_value=8), patch.object(module["os"], "close"), \
+             patch.object(module["os"], "fchown", create=True), patch.object(module["os"], "fchmod", create=True), \
+             patch.object(module["os"], "fsync"), patch.object(module["os"], "O_NOFOLLOW", 0, create=True), \
+             patch.object(module["os"], "O_DIRECTORY", 0, create=True), \
+             patch.object(type(root), "mkdir"), patch.dict(module["stage"].__globals__, check_work_parent=Mock()):
+            module["stage"](manifest, DIGEST, {"successors.json": {}, "semantic-peer.json": {}}, result, root / "a2")
+        site.reader = SimpleNamespace(read=lambda path: receipts[path.name],
+                                      bound=lambda binding: receipts[Path(binding["path"]).name])
+        self.assertEqual(site.preparation()["planSha256"], DIGEST)
+
+    def test_d042_decodes_docker_go_struct_order_with_qualified_decoder(self):
+        module = WINDOW["controller"]("d042")
+        version = b'{"Platform":{"Name":"Docker Engine - Community"},"Version":"29.8.1","ApiVersion":"1.53","GitCommit":"464cd50"}\n'
+        info = b'{"ID":"site","Containers":14,"Driver":"overlayfs","DockerRootDir":"/var/lib/docker","ServerVersion":"29.8.1"}\n'
+        docker = SimpleNamespace(read=lambda command, *_: {"version": version, "info": info}[command])
+        with self.assertRaisesRegex(C.A.OperationDenied, "INPUT_NOT_CANONICAL"):
+            C.document(version)
+        self.assertEqual(WINDOW["d042_engine"](module, docker, "/var/lib/docker"), (json.loads(version), json.loads(info)))
+        docker.read = lambda *_: b'{"Version":"29.8.1","Version":"29.8.1"}\n'
+        with self.assertRaisesRegex(module["Denied"], "DUPLICATE_JSON_KEY"):
+            WINDOW["d042_engine"](module, docker, "/var/lib/docker")
+
+    def test_d042_keeps_the_qualified_fresh_guard_with_exited_southbound(self):
+        module = WINDOW["controller"]("d042")
+        adapter, southbound = "1" * 64, "2" * 64
+        image_id = "sha256:" + DIGEST
+        args = SimpleNamespace(docker=Path("/usr/bin/docker"), docker_sha256=DIGEST,
+                               docker_socket="unix:///var/run/docker.sock", output_root=Path("/private"),
+                               output_name="d042")
+        state = {"Status": "exited", "Pid": 0, "Running": False, "Paused": False, "Restarting": False,
+                 "Dead": False, "StartedAt": "2026-12-05T07:30:00Z"}
+        frame = {"Image": image_id, "State": state, "RestartCount": 0, "HostConfig": {"RestartPolicy": {"Name": "no"}},
+                 "Config": {"MacAddress": "02:42:00:00:00:01"},
+                 "NetworkSettings": {"Networks": {"internal": {"MacAddress": "02:42:00:00:00:02"}}}}
+        docker = WINDOW["d042_docker"](module, args, adapter)
+        with patch.object(module["Docker"], "read", side_effect=lambda _, cid: json.dumps([{**frame, "Id": cid}]).encode()):
+            retained = docker.selected({"container_id": southbound, "image_id": image_id})
+            self.assertEqual(retained["State"], state)
+            self.assertNotIn("MacAddress", json.dumps(retained))
+            with self.assertRaisesRegex(WINDOW["Held"], "STOPPED_FRAME_REQUIRED"):
+                docker.selected({"container_id": adapter, "image_id": image_id})
+            state.update(Status="created", StartedAt="0001-01-01T00:00:00Z")
+            self.assertEqual(docker.selected({"container_id": adapter, "image_id": image_id})["Id"], adapter)
+
     def test_adapter_d042_reuses_descriptor_checks_without_changing_historical_roles(self):
         module = WINDOW["controller"]("d042")
         plan = {"roles": {"adapter": {"comparison": {"ancestors": []}}}}
@@ -150,23 +329,42 @@ class SiteTests(unittest.TestCase):
         self.assertEqual(module["ROLES"], ("adapter", "southbound"))
 
     def test_create_preserves_file_mounts_and_omits_mac_fields(self):
-        config = {"User": "10006:10006", "Entrypoint": ["python3"], "WorkingDir": "/app",
-                  "Cmd": None, "Env": ["A=B"], "MacAddress": "02:42:00:00:00:01"}
-        old = {"Config": config, "HostConfig": {
+        entry = ["python3", "-B", "-m", "tools.semantic_provider_adapter"]
+        cmd = ["--configuration", "/run/ouf-semantic-provider/adapter.json"]
+        policy = {"expectedOci": {"process": {"args": entry + cmd}}}
+        config = {"User": "10006:10006", "Entrypoint": entry, "WorkingDir": "/app",
+                  "Cmd": cmd, "Env": ["A=B"], "MacAddress": "02:42:00:00:00:01"}
+        old = {"Config": config, "Path": entry[0], "Args": entry[1:] + cmd, "HostConfig": {
             "Runtime": "ouf-semantic-admitted-v2", "ReadonlyRootfs": True, "CapDrop": ["ALL"],
             "SecurityOpt": ["no-new-privileges:true"],
             "NetworkMode": "internal", "RestartPolicy": {"Name": "no"}},
             "Mounts": [{"Source": "/site/config", "Destination": "/run/config", "Type": "bind",
                         "RW": False, "Propagation": "rprivate"}]}
         network = {"internal": {"networkId": DIGEST, "ipv4": "172.21.0.3", "aliases": ["service"]}}
-        image = {"Id": "sha256:" + DIGEST, "Config": {**config, "Labels": {}}}
-        request = WINDOW["creation_request"](old, image, network, "2" * 32)
+        image = {"Id": "sha256:" + DIGEST, "Config": {**config, "Cmd": None, "Labels": {}}}
+        request = WINDOW["creation_request"](old, image, network, "2" * 32, policy)
+        self.assertEqual(request["Cmd"], cmd)
         self.assertNotIn("MacAddress", json.dumps(request))
         self.assertEqual(request["HostConfig"]["Mounts"][0]["Source"], "/site/config")
         self.assertEqual(request["NetworkingConfig"]["EndpointsConfig"]["internal"]["Aliases"], ["service"])
+        new_cid = "4" * 64
+        row = {"containerId": new_cid, "image": image["Id"], "name": "/adapter-v40", "transaction": "2" * 32,
+               "runtime": "ouf-semantic-admitted-v2"}
+        frame = {**old, "Id": new_cid, "Image": image["Id"], "Name": row["name"],
+                 "State": {"Status": "created", "Pid": 0, "Running": False, "Paused": False, "Restarting": False},
+                 "Config": {**config, "Labels": request["Labels"]}}
+        policy["manifest"] = {"mounts": [{"source": "/site/config", "target": "/run/config", "readOnly": True}]}
+        WINDOW["D"].live_frame(frame, row, policy, fresh=True)
+        frame["Args"] = entry[1:]
+        with self.assertRaisesRegex(C.A.OperationDenied, WINDOW["D"].PAIR):
+            WINDOW["D"].live_frame(frame, row, policy, fresh=True)
+        config["Cmd"] = ["--configuration", "/run/other.json"]
+        with self.assertRaisesRegex(C.A.OperationDenied, WINDOW["D"].PAIR):
+            WINDOW["creation_request"](old, image, network, "2" * 32, policy)
+        config["Cmd"] = cmd
         image["Config"]["Env"] = ["DRIFT=1"]
         with self.assertRaisesRegex(RuntimeError, "ADAPTER_IMAGE_STARTUP_DRIFT"):
-            WINDOW["creation_request"](old, image, network, "2" * 32)
+            WINDOW["creation_request"](old, image, network, "2" * 32, policy)
 
     def test_new_context_rejects_unreviewed_namespace(self):
         cid = "2" * 64

@@ -185,7 +185,8 @@ def main():
             result = extract(args.archive, pin, args.output)
         else:
             result = verify(args.root, args.commit, args.ref, pin)
-        print(json.dumps(result, sort_keys=True))
+        sys.stdout.buffer.write(json.dumps(result, sort_keys=True, separators=(",", ":"),
+                                           allow_nan=False).encode("ascii") + b"\n")
     except Exception as error:
         # Never echo HTTP/ZIP contents, signed URLs or environment.
         parser.exit(1, (str(error) if type(error) is ValueError and re.fullmatch(r"[A-Z0-9_]+", str(error))

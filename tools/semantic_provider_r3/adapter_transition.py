@@ -224,6 +224,13 @@ def check_head(plan, previous, sequence, supersedes):
     return mode
 
 
+def live_command(frame, policy):
+    config = frame['Config']
+    expected = policy['expectedOci']['process']['args']
+    require(bool(expected) and (config.get('Entrypoint') or []) + (config.get('Cmd') or []) == expected
+            and frame['Path'] == expected[0] and frame['Args'] == expected[1:], PAIR)
+
+
 def live_frame(frame, row, policy, *, fresh=False):
     from tools.semantic_provider_routes import quota_migration as Q
 
@@ -233,6 +240,7 @@ def live_frame(frame, row, policy, *, fresh=False):
             and frame['HostConfig']['Runtime'] == row['runtime']
             and frame['Config']['Labels'][LABEL] == row['transaction']
             and state['Status'] in ({'created'} if fresh else {'created', 'exited'}), PAIR)
+    live_command(frame, policy)
     try:
         Q.live_mounts(frame, policy)
     except Q.R.Held:

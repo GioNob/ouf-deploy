@@ -77,7 +77,12 @@ def delivery(checkout, output, hosted, use_lock):
         files.update({path: g.read(path) for path in EXTRA})
     stager = runpy.run_path(str(ROOT / "scripts/stage-r3-v40-adapter-controllers.py"))
     overlay = stager["candidate_sources"]()
-    need(all((hosted / path).read_bytes() == raw for path, raw in overlay.items()),
+    # The approved image ZIP predates the operator correction. Check its
+    # original controllers, then seal the current pinned controller bytes.
+    producer = json.loads(stager["PINS"].read_bytes())["producerControllerDigests"]
+    need(producer.keys() <= overlay.keys()
+         and all(digest((hosted / path).read_bytes()) == producer.get(path, digest(raw))
+                 for path, raw in overlay.items()),
          "HOSTED_D115_CONTROLLER_DRIFT")
     files.update(overlay)
     need({ISSUE, UPGRADE, TEMPLATE, "tools/semantic_provider_r3/semantic_identity_v25.py"} <= files.keys(),
@@ -127,7 +132,6 @@ def books(site, root, manifest_sha, mode, issued_at, output, *, resume=False):
     need(f"{digest(raw)}  {TEMPLATE}" in closure.read_text(encoding="ascii").splitlines(), "TEMPLATE_HASH_DRIFT")
     work = Path(site["work"])
     seq = {"forward": 40, "return": 41}[mode]
-    need(not resume or mode == "forward", "RESUME_FORWARD_ONLY")
     index = work / mode / "inputs.json"
     inputs = {"path": str(index), "sha256": digest(index.read_bytes())}
     tables = site["tableNames"]
