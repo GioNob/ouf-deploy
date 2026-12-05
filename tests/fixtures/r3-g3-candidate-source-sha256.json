@@ -4,12 +4,13 @@
   "tools/semantic_lease_kernel_migration/boot_runner_v3.py": "5c85eccfcd5ab5a178c641dbdb8f04a563b22cf5b1c361fc79703fb5797f12c2",
   "tools/semantic_lease_kernel_migration/cli.py": "a0a2c2c688d63a000a982998515c5c9f4d350917f5e6a92de9e36adff857c365",
   "tools/semantic_lease_kernel_migration/g3_contract.py": "b6ccd002b0b03802f5c878d29e0021da20dc4bd6bb9539c0a547e15e9e543790",
-  "tools/semantic_lease_kernel_migration/g3_install_profile.py": "690cd219beed3112f678e918e16a93241c91edf96b1427a57523b149cf10abb8",
+  "tools/semantic_lease_kernel_migration/g3_install_profile.py": "94a37d3c0947e7e24874f93c6f938c5706d9d3104ebcb2e0dd335c11cf86d848",
   "tools/semantic_lease_kernel_migration/g3_journal.py": "274288d23cdf7fc1030616bdc6263ce15919dfd1ead98fee18e8208b5355cd75",
   "tools/semantic_lease_kernel_migration/migration.py": "d0f350d5fac17dfc06cf29b7b20f3ec33b2883c6a9bb1fae337bbc992f13552c",
   "tools/semantic_lease_kernel_migration/native.py": "51a1efa7c39582028199e5fa036c02d73c003617433fbe347cb4be768b0e3a10",
   "tools/semantic_lease_kernel_migration/native_g3.py": "92fe5d352e98cdb63210a090b3586c4203f9d571ae6ba9871217642399cda97f",
   "tools/semantic_lease_kernel_migration/transition_g3.py": "67bda04451563fe7153a5463967ae0800d118059786d17ad81a911e0eb30fece",
+  "tools/semantic_provider_admission_v2/broker_v2.py": "3bc9ec65857c5100db264a1a2db1a2d1199b29d337c8ed4a34babd52696d2301",
   "tools/semantic_provider_c/probe.py": "29a9f44b1f89b29a781e7621804748872c9b74e31f595f25917958afbd740392",
   "tools/semantic_provider_operation/authorization.py": "e3926ee8b67eff94ba4797ab47cc3e575ec56a49041bf3fccd612e371ce6092f",
   "tools/semantic_provider_operation/lease_supervisor_g3.py": "2acaefc1f2ddb6d7a384843d3ae78044038ecefd96bd073bb3b7a7199b988795",
@@ -23,5 +24,6 @@
   "tools/semantic_provider_r3/lease_transition_runtime.py": "eb736dda46c0ebb1cbaf4daf7723f3ddb9d637fe17734b85fb081ba3dc45d0b7",
   "tools/semantic_provider_r3/operate.py": "83394c43957955b86cfe3fd4aa9e55c6cc12b23aef82b4cc177048d1c5cf26b5",
   "tools/semantic_provider_r3/upgrade.py": "e6e0a50051b2806a13f00f9144aeae9b0bf533ecead71c4012b5ede0ed535d84",
-  "tools/semantic_provider_routes/quota_b1.py": "e5f911cbec2aa69fd1aaa0168a15b3faf734f852cbff726a5e68df9d6343cec4"
+  "tools/semantic_provider_routes/quota_b1.py": "e5f911cbec2aa69fd1aaa0168a15b3faf734f852cbff726a5e68df9d6343cec4",
+  "tools/semantic_runtime_v52/semantic_provider_docker_runtime_v52.py": "af6118a113f20284b53c3000785a7dd07a83ff04756775faf67dff60c67df26c"
 }

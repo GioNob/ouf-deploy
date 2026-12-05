@@ -5,6 +5,24 @@
   "ownerDirection": "MAKE_SEAWEEDFS_WORK_THEN_REPEATABLE_E2E_INDUSTRIALIZE_LATER",
   "document": "docs/OUF_STORAGE_MINIPET.md",
   "status": "F1_PASS_WIDE_COMPONENTS_READY_DISCOVERY_ACTIVATION_PENDING",
+  "semanticPrepareLockContention": {
+    "dateLocal": "2026-12-05",
+    "pullRequest": 272,
+    "status": "LOCAL_R3_DELIVERY_CANDIDATE",
+    "sourceCommit": "a2efdf8268602e35bb97c31577e74ac28f6f9ff1",
+    "bookSha256": {
+      "ops/vps/r3-operate.sh": "43d3f1c1e78686f0f5c49fa83b404787dd6ceeeb59abe9bfa88dae20e6469a1b",
+      "ops/vps/r3-issue-v40.sh": "ad6fad7aa781ec0192e2e0462d49b4c5c5485811a0252466602c7b88208eba96",
+      "ops/vps/r3-upgrade-v40.sh": "8724f3f81cc1d322ef6b1c0bf9f9c91844735fcefcbdb48069448944a1c48991",
+      "ops/vps/r3-autostart-install.sh": "3a929dd59c42979d74907d3395ba135d2f3bfdf9e90c865fec8baa357481c36e"
+    },
+    "sourceManifest": "tests/fixtures/r3-g3-candidate-source-sha256.json",
+    "verifiedDeliveryBlobs": {"common": 151, "autostart": 153},
+    "portableWorkflowChecks": "LOCAL_PASS",
+    "t2Parity": {"passed": 41, "skipped": 1},
+    "publicationPending": true,
+    "nativeQualificationPending": true
+  },
   "semanticPartialStopTask89": {
     "status": "LOCAL_CANDIDATE_RUNTIME_RECONCILIATION_PENDING",
     "failureRun": "47090705786",
