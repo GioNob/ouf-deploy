@@ -16,6 +16,7 @@ After=network.target
 
 [Service]
 Environment=PATH=/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+UMask=0022
 ExecStart=/usr/local/bin/dockerd --host=unix:///var/run/docker.sock --exec-root=/run/docker --bridge=none --iptables=false --ip6tables=false
 Delegate=yes
 EOF

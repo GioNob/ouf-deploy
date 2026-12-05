@@ -1,6 +1,7 @@
 """D-042 on Docker 29 containerd, feeding the normal D-115 forward case."""
 from pathlib import Path
 import os
+import re
 import runpy
 import shutil
 import subprocess
@@ -16,6 +17,8 @@ FILES = ("adapter.json", "provider-receipt.key", "server.crt", "server.key", "tr
 DESTINATIONS = frozenset(f"{TARGET}/{name}" for name in FILES)
 DOCKER_ROOT = Path("/var/lib/docker")
 HISTORICAL = DELIVERY / "tools/semantic_cohort_admission/cohort-draft"
+EXPECTED_DAEMON_UMASK = "0022"
+EXPECTED_OCI_MODE = 0o644
 
 
 def add_fixture_binds(data):
@@ -96,7 +99,32 @@ def engine_inputs(details):
                          "snapshotter": info["Driver"], "runc": runc}
 
 
+def daemon_umasks():
+    # Read the live processes in the unit, including dockerd's managed containerd.
+    group = command("systemctl", "show", "--property=ControlGroup", "--value", "docker.service")
+    api.need(group.startswith("/"), "VM_D042_ENGINE_SERVICE_CGROUP_MISSING")
+    pids = (Path("/sys/fs/cgroup") / group.lstrip("/") / "cgroup.procs").read_text().split()
+    masks = {}
+    for pid in pids:
+        try:
+            status = Path(f"/proc/{pid}/status").read_text()
+        except FileNotFoundError:
+            continue
+        fields = dict(line.split(":", 1) for line in status.splitlines() if ":" in line)
+        name = fields["Name"].strip()
+        if name in ("dockerd", "containerd"):
+            mask = fields.get("Umask", "").strip()
+            api.need(name not in masks and re.fullmatch(r"[0-7]{4}", mask),
+                     f"VM_D042_ENGINE_PROCESS_UMASK_UNPROVEN process={name} pid={pid}")
+            masks[name] = mask
+    api.need(masks.keys() == {"dockerd", "containerd"},
+             f"VM_D042_ENGINE_PROCESSES_UNPROVEN observed={masks}")
+    return masks
+
+
 def observe_engine_binding(data, image, details):
+    masks = daemon_umasks()
+    binding = details["engineBinding"] = {"daemonUmasks": masks}
     # A disposable probe reaches the native runtime edge without invoking runc create.
     cid = command(*DOCKER, "create", "--runtime", RUNTIME, "--network", "none", image, "/busybox", "true")
     write(PROBE, {"containerId": cid})
@@ -105,7 +133,13 @@ def observe_engine_binding(data, image, details):
              "VM_D042_ENGINE_BINDING_PROBE_FAILED")
     receipt = C.document(api.private(PROBE_RECEIPT))
     api.need(receipt["containerId"] == cid, "VM_D042_ENGINE_PROBE_CID_DRIFT")
-    details["engineBinding"] = receipt
+    mode = receipt["ociFile"]["mode"]
+    binding.update(receipt, configMode=f"{mode:04o}")
+    api.need(mode == EXPECTED_OCI_MODE,
+             f"VM_D042_ENGINE_BUNDLE_MODE config.json expected={EXPECTED_OCI_MODE:04o} "
+             f"observed={mode:04o} daemonUmasks={masks}")
+    api.need(all(mask == EXPECTED_DAEMON_UMASK for mask in masks.values()),
+             f"VM_D042_ENGINE_DAEMON_UMASK expected={EXPECTED_DAEMON_UMASK} observed={masks}")
     api.need("denial" not in receipt, f"VM_D042_ENGINE_BUNDLE_CUSTODY {receipt}")
     PROBE.unlink()
     command(*DOCKER, "rm", cid)
