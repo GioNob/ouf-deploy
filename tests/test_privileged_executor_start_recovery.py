@@ -698,15 +698,19 @@ class FailedStartRecovery(unittest.TestCase):
         self.assertFalse((self.folder / netns.RECEIPT).exists())
         self.assertEqual(self.unmounts, [str(self.namespace)])
 
-    def prepare_stale_task(self):
+    def prepare_stale_task(self, *, historical=False):
         self.apply(self.plan())
         self.failure_origin = self.root / "81002202024"
         retry = self.cutover(direction="return", run=self.failure_origin.name)
         retry.path.mkdir(exist_ok=True)
         retry.window = {"window": "approved"}
         first = retry.with_window(retry.committed_plan())
-        first_sha = self.put(retry.path / "plan", first)
         stage = retry.prepare_stage(first)
+        if historical:
+            del first["checkpoint"]["startRecoveryRun"]
+            del first["checkpoint"]["startReconciliationRun"]
+            stage["parent"] = mandate.digest(first)
+        first_sha = self.put(retry.path / "plan", first)
         stage_sha = self.put(retry.path / "stage", stage)
         for phase, stamp in (("apply", first_sha), ("sign", stage_sha)):
             self.put(retry.path / (phase + ".review"), {"request": {**retry.req, "phase": phase, "digest": stamp}})
@@ -735,7 +739,14 @@ class FailedStartRecovery(unittest.TestCase):
 
         with patch.object(retry.books, "call", side_effect=start):
             with self.assertRaisesRegex(mandate.Held, "RUNBOOK_HELD"):
-                retry.finish(first, stage)
+                if historical:
+                    # The R-069 executor bound the retry to the parent claim.
+                    self.put(self.origin / "start-retry.claim", {"run": retry.path.name, "planSha256": first_sha,
+                             "reconciliation": first["checkpoint"]["start.reconciliation"]})
+                    retry.books.probe_source = self.origin
+                    retry.finish_issued(first, stage, retry.log, retry.books)
+                else:
+                    retry.finish(first, stage)
         self.stamp = netns.hash_bytes((retry.path / "start.claim").read_bytes())
         self.comp_run = "125"
         self.task = {"pid": INIT["pid"], "status": "STOPPED"}
@@ -853,6 +864,15 @@ class FailedStartRecovery(unittest.TestCase):
         self.assertEqual(returning.books.probe_source, self.origin)
         self.assertTrue((self.failure_origin / "start-retry.receipt").exists())
         self.assertEqual(returning.committed_plan()["checkpoint"]["startReconciliationRun"], self.failure_origin.name)
+
+    def test_stale_task_recovery_from_historical_reconciliation_checkpoint(self):
+        self.prepare_stale_task(historical=True)
+        plan = self.stale_plan()
+        receipt = store.read(self.origin / "start.reconciliation")
+        self.assertEqual(plan["compensation"]["namespaceReconciliationSha256"], mandate.digest(receipt))
+        self.assertEqual(plan["compensation"]["taskRecovery"]["effect"], pipeline.STALE_TASK_RECOVERY_EFFECT)
+        self.assertEqual(self.stale_apply(plan)["status"], "RECONCILED")
+        self.assertIsNone(self.task)
 
     def test_stale_task_revalidates_plan_before_delete(self):
         self.prepare_stale_task()

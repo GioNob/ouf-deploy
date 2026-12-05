@@ -1931,7 +1931,7 @@ def compensate_failed_start(self, review, origin):
     req = self.req
     first, _, _ = active_recovery_stage(self, origin)
     head = first["sequence"]
-    previous = namespace_predecessor(self, first)
+    previous = namespace_predecessor(self, origin, first)
     stale_task = previous is not None
     previous_scope = previous[1]["scope"] if stale_task else {}
     effect = STALE_TASK_RECOVERY_EFFECT if stale_task else START_RECOVERY_EFFECT
@@ -2101,11 +2101,17 @@ def start_reconciliation(self, directory):
     return receipt
 
 
-def namespace_predecessor(self, first):
+def namespace_predecessor(self, origin, first):
     checkpoint = first.get("checkpoint", {})
-    visited = set()
-    while "startReconciliationRun" in checkpoint:
-        run = checkpoint["startReconciliationRun"]
+    if START_RECONCILIATION not in checkpoint:
+        return None
+    direction = read(origin / "sign.review")["request"]["direction"]
+    lineage = stage_lineage(self, direction)
+    parents = {child: parent.name for parent, child in zip(lineage, lineage[1:])}
+    visited = {origin.name}
+    while START_RECONCILIATION in checkpoint:
+        need(origin in parents, "FAILED_START_RETRY_DRIFT")
+        run = checkpoint.get("startReconciliationRun", parents[origin])
         need(run not in visited, "FAILED_START_RETRY_DRIFT")
         visited.add(run)
         previous = self.root / run
@@ -2115,13 +2121,14 @@ def namespace_predecessor(self, first):
             return None
         if "namespaceCleanup" in receipt["scope"]:
             return previous, receipt
-        checkpoint = read(previous / "plan").get("checkpoint", {})
+        origin = previous
+        checkpoint = read(origin / "plan").get("checkpoint", {})
     return None
 
 
 def stale_task_scope(self, origin, root, sup, *, deleted=None, deadline=None, tip=True):
     stamp, claim, failed, first = failed_start_evidence(self, origin, tip=tip)
-    predecessor = namespace_predecessor(self, first)
+    predecessor = namespace_predecessor(self, origin, first)
     need(predecessor is not None, "FAILED_START_RETRY_DRIFT")
     previous, ns = predecessor
     frozen_scope = ns["scope"]
