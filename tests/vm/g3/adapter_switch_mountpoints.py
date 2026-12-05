@@ -252,7 +252,7 @@ def prepare_mountpoints(data, tree, origin, adapter, retained, details, check):
     phase = fixture_window(window, module, args, data, previous["roles"]["adapter"], docker, origin, adapter, retained)
     plan = phase("mountpoints")
     targets = {str(Path(path).relative_to("/")) for path in (*DESTINATIONS, TARGET)}
-    api.need({node["path"] for node in plan["mountpoints"]["nodes"]} == targets, "VM_D042_MOUNTPOINT_PLAN_DRIFT")
+    api.need({node["path"] for node in plan["plan"]["mountpoints"]["nodes"]} == targets, "VM_D042_MOUNTPOINT_PLAN_DRIFT")
     mounted = phase("mountpoints", plan["planSha256"])
     api.need(mounted["status"] == "V40_MOUNTPOINTS_PREPARED" and mounted["containerId"] == cid
              and mounted["dockerStartRequests"] == 0, "VM_D042_MOUNTPOINT_APPLY_INCOMPLETE")
