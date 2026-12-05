@@ -6,7 +6,6 @@ import os
 import runpy
 import shutil
 import socketserver
-import struct
 import subprocess
 import sys
 import threading
@@ -18,6 +17,7 @@ import uuid
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from observe import ROOT, boot_id, command, load, unit, versions
 from fixture_image import busybox_rootfs, import_image
+from adapter_switch_dns import dns_response
 from adapter_switch_inputs import (
     C, D, DELIVERY, I, INSTALL, LEASE_DNS_PORT, LEASE_RESOLVER, PROFILE_PATH, ROLES, RUNTIME, SOCKET, WORK, WRAPPER,
     add_attestation, api, argv, binary, bind,
@@ -152,11 +152,9 @@ def supervise(entrypoint, configuration, digest):
     class Resolver(socketserver.BaseRequestHandler):
         def handle(self):
             query, sock = self.request
-            if query[12:-4] not in questions or query[-4:] != b"\0\1\0\1":
-                return
-            answer = query[:2] + struct.pack("!5H", 0x8180, 1, 1, 0, 0) + query[12:]
-            answer += struct.pack("!HHHIH4B", 0xc00c, 1, 1, 30, 4, *map(int, ADDRESS.split(".")))
-            sock.sendto(answer, self.client_address)
+            answer = dns_response(query, questions, ADDRESS)
+            if answer is not None:
+                sock.sendto(answer, self.client_address)
 
     bootstrap = runpy.run_path(entrypoint)
     root, verified = bootstrap["load_sources"](configuration, digest)
