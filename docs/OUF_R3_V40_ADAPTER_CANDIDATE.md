@@ -128,7 +128,11 @@ python3 -B tests/r3_v40_adapter_keyword.py /percorso/ouf-api-gateway --print-has
 
 ## Prima della finestra
 
-1. Verificare i bundle con `gh attestation verify` legando repository, workflow, ref e SHA approvati. Confrontare `SHA256SUMS`, manifest, config e ID sullo store previsto e approvare i byte e il profilo esatti. Il log VM verde di PR #271 indicato dall’owner riguarda il comportamento D-115 con la coppia di fixture. L’archivio v40 reale deve ancora passare la build e la prova nel runner.
+Per l'artefatto del run 47499566843 usare i blocchi operatore numerati.
+Il runbook fissa trasporto, input di sito, approvazioni e ritorno alla 41.
+[Runbook operativo v40](OUF_R3_V40_WINDOW_RUNBOOK.md)
+
+1. Verificare i bundle del run 47499566843 con `gh attestation verify`, legando repository, workflow, ref e SHA approvati. Confrontare `SHA256SUMS`, manifest, config e ID sullo store previsto e approvare i byte e la prova keyword dell’artefatto. Il log VM verde di PR #271 indicato dall’owner riguarda il comportamento D-115 con la coppia di fixture.
 2. Rileggere la testa OPERATE 39 autenticata, i CID fermi, profilo, rete, mount e sequenze libere. Riservare nome e transazione del nuovo adapter. Acquisire ricevuta di creazione, A2 e D-042 post-create per il CID esatto, confrontando i sigilli offline con l’Engine compatibile e la vista effettiva. Riutilizzare le prove e i binding firmati del southbound trattenuto.
 3. Assemblare la ricetta B1 rev. 6 con `launch`, `context`, `template` e `policy` derivati dagli input indipendenti e con acceptance e firma del predecessore. I controller v5.1 e R3 verificano questo pacchetto. Il montaggio rev. 6 usato nella VM è una fixture. Il pacchetto operativo con input custoditi resta da preparare. Legare anche le prove D-107 nei profili che usano i due bind di quota. [Contratto B1](OUF_SEMANTIC_PROVIDER_B1_RECIPES_20261113.md) · [Distinta D-115](../releases/provider-r3-v40-adapter-d115-handoff.json)
 4. Approvare il plan v5.1, l’uso della chiave installer con mandato e ledger correnti per `ARTIFACT_ACCEPTANCE`, e i book di andata e ritorno con i digest dei plan. L’issuer R3 usa la propria autorità OPERATE secondo il profilo installato. Chiavi, riferimenti di custodia privati, bind e ledger di sito restano sotto custodia degli owner. GitHub firma con l’identità OIDC del job.
