@@ -10,7 +10,7 @@ from types import SimpleNamespace
 from adapter_switch_inputs import C, D, DELIVERY, DOCKER, I, RUNTIME, SOCKET, WORK
 from adapter_switch_inputs import api, binary, command, inspect, write
 from fixture_image import busybox_rootfs
-from mountpoints_runtime import configure_runtime, start_admitted
+from mountpoints_runtime import configure_runtime, stage_runtime, start_admitted, verify_bind
 
 TARGET = "/run/ouf-semantic-provider"
 FILES = ("adapter.json", "provider-receipt.key", "server.crt", "server.key", "trust-bundle.pem")
@@ -206,9 +206,14 @@ def run(phase, details, check):
     details["d042"] = d042
     check("D115-D042-MOUNTPOINTS-SEALED")
     api.need(not os.path.lexists(WORK / "install" / "registry" / cid), "VM_D042_CANDIDATE_REGISTERED_EARLY")
-    evidence = WORK / "d042/result.json"
-    details["firstStart"] = start_admitted(cid, retained, image_id, evidence, LIMITS, PAYLOAD)
+    window["stopped"](inspect(retained), fresh=True)
+    staged = stage_runtime(cid, retained, image_id, d042, LIMITS)
+    details["runtimeStaged"] = staged
+    check("D115-D042-RUNTIME-STAGED")
+    details["firstStart"] = {}
+    start_admitted(cid, staged, role["effectiveSeal"], details["firstStart"])
     check("D115-D042-FIRST-GOVERNED-START")
+    details["firstStart"].update(verify_bind(cid, PAYLOAD))
     check("D115-D042-BIND-UID-10006")
 
 

@@ -16,7 +16,7 @@ After=network.target
 
 [Service]
 Environment=PATH=/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-ExecStart=/usr/local/bin/dockerd --host=unix:///var/run/docker.sock --bridge=none --iptables=false --ip6tables=false
+ExecStart=/usr/local/bin/dockerd --host=unix:///var/run/docker.sock --exec-root=/run/docker --bridge=none --iptables=false --ip6tables=false
 Delegate=yes
 EOF
 systemctl daemon-reload

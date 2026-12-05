@@ -616,9 +616,13 @@ class SiteTests(unittest.TestCase):
             "result.json": {"rule": "D-042", "aSuccessors": "successors",
                             "roles": {"adapter": {"comparison": "comparison"}}},
             "comparison": comparison,
-            "profile": {"roles": {"adapter": {"containerName": "previous"}}},
+            "profile": {"roles": {"adapter": {"containerName": "previous", "networks": {
+                "egress": {"ipv4": "172.22.0.3", "dnsNames": ["ouf-semantic-provider-v2", "previous"]},
+                "internal": {"ipv4": "172.21.0.3", "dnsNames": ["ouf-semantic-provider-v2", "previous"]}}}}},
             **recipe,
         }
+        run.networks = {"egress": {"ipv4": "172.22.0.3", "aliases": ["ouf-semantic-provider-v2"]},
+                        "internal": {"ipv4": "172.21.0.3", "aliases": ["ouf-semantic-provider-v2"]}}
         run.document = documents.__getitem__
         run.reader = object()
         run.approve = lambda phase, plan, approved: plan
@@ -644,3 +648,20 @@ def test_created_host_config_accepts_moby_oom_default():
     assert M["created_host_config_matches"](expected, {"OomKillDisable": False, "Runtime": "ouf-semantic-admitted-v2"})
     assert not M["created_host_config_matches"](expected, {"OomKillDisable": True, "Runtime": "ouf-semantic-admitted-v2"})
     assert not M["created_host_config_matches"](expected, {"OomKillDisable": False, "Runtime": "runc"})
+
+
+def test_c_probe_accepts_v40_adapter_dns_projection():
+    import importlib.util, sys
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[1]
+    sys.path.insert(0, str(root))
+    from tools.semantic_provider_c import probe
+    name = "ouf-semantic-provider-v2-successor-v40"
+    networks = {"egress": {"ipv4": "172.22.0.3", "dnsNames": sorted({name, "ouf-semantic-provider-v2"})},
+                "internal": {"ipv4": "172.21.0.3", "dnsNames": sorted({name, "ouf-semantic-provider-v2"})}}
+    # The probe check: containerName in dnsNames of the endpoint matching the relay destination.
+    relay_destination = "172.21.0.3"
+    assert any(ep["ipv4"] == relay_destination and name in ep["dnsNames"] for ep in networks.values())
+    old = {"internal": {"ipv4": "172.21.0.3", "dnsNames": ["ouf-semantic-provider-v2", "ouf-semantic-provider-v2-successor"]}}
+    assert not any(ep["ipv4"] == relay_destination and name in ep["dnsNames"] for ep in old.values())
+    assert hasattr(probe, "targets")

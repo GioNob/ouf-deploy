@@ -395,8 +395,12 @@ bash tests/vm/run-scenario.sh g3/adapter-switch-mountpoints
 
 In `post.json` verificare sullo stesso CID il diniego iniziale
 `POST_CREATE_MOUNTPOINT_NOT_IN_UPPER`, i risultati
-`V40_MOUNTPOINTS_PREPARED` e `SEMANTIC_PROVIDER_B1_ROOTFS_EVIDENCE_PREPARED`,
-poi l'epoca 1 `STARTED` del runtime v52 sotto autorizzazione firmata.
+`V40_MOUNTPOINTS_PREPARED` e `SEMANTIC_PROVIDER_B1_ROOTFS_EVIDENCE_PREPARED`.
+Il check `D115-D042-RUNTIME-STAGED` registra verifica di configurazione,
+testa firmata, CID selezionati ed epoche inizialmente assenti prima di
+`docker start`. Attendere l'epoca 1 `STARTED` del runtime v52. In caso di
+errore, `firstStart.v52Denials` riporta i codici emessi dal runtime anche
+quando containerd perde `log.json`.
 `firstStart.nodeObservation.rootfsSeal` deve essere uguale al sigillo
 D-042. L'applicazione BusyBox verifica la lettura del bind sintetico e
 riporta UID 10006. Il broker e il driver del guest vincolano il sigillo

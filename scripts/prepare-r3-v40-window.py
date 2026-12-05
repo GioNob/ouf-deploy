@@ -777,7 +777,15 @@ class Window:
         recipes = {part: bound_path(self.reader, self.work / "recipe" / part) for part in PARTS}
         need(all(self.document(recipes[part]) == value for part, value in recipe.items()), "B1_RECIPE_DRIFT")
         profile = self.document(self.prior["profile"])
-        profile["roles"]["adapter"]["containerName"] = row["name"].removeprefix("/")
+        adapter = profile["roles"]["adapter"]
+        name = row["name"].removeprefix("/")
+        adapter["containerName"] = name
+        # The C probe requires containerName among the dnsNames of the relay endpoint (N6).
+        need(adapter["networks"].keys() == self.networks.keys(), "B1_ADAPTER_NETWORK_DRIFT")
+        for network, endpoint in adapter["networks"].items():
+            binding = self.networks[network]
+            need(endpoint["ipv4"] == binding["ipv4"], "B1_ADAPTER_NETWORK_DRIFT")
+            endpoint["dnsNames"] = sorted({name, *binding["aliases"]})
         creation = bound_path(self.reader, self.work / "create/result.json")
         roles = {"adapter": {"containerId": row["containerId"], "transaction": row["transaction"], "recipe": recipes},
                  "southbound": {"containerId": retained["containerId"], "transaction": retained["transaction"],

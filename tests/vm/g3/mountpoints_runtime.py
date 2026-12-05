@@ -2,6 +2,7 @@
 import argparse
 import json
 from pathlib import Path
+import re
 import runpy
 import subprocess
 import sys
@@ -16,14 +17,18 @@ from adapter_switch_inputs import api, binary, bind, command, inspect, write
 from live_observer import KEY_REF, SCOPE, sign
 from signing import generate_key
 from tools.semantic_authority_mandates import mandates
-
-sys.path.insert(0, str(DELIVERY / "tools/semantic_provider_operation"))
-from tools.semantic_provider_operation import authorization, epochs
+from tools.semantic_provider_operation import authorization
+from tools.semantic_provider_r3.driver_denial_overlay_v16 import sources_v16
+from tools.semantic_provider_r3.runtime_absent_overlay_v19 import sources_v19
 
 INSTALL = WORK / "install"
-SOURCE = INSTALL / "runtime-source"
+SOURCE = INSTALL / "source"
 CONFIG = INSTALL / "runtime-configuration.json"
 RUNTIME_SOURCE = SOURCE / C.RUNTIME
+LAUNCHER = WORK / "v52-wrapper"
+SELECTED = INSTALL / "ouf-semantic-admitted-v2"
+RUNTIME_ERRORS = WORK / "v52.stderr"
+FIRST_START = WORK / "first-start"
 BROKER = SOURCE / "fixture-broker.py"
 DRIVER = SOURCE / "scripts/semantic-provider-preexec-hook-v2.py"
 QUIESCE = SOURCE / "fixture-quiesce.py"
@@ -39,27 +44,36 @@ def configure_runtime():
     config = json.loads(daemon.read_bytes())
     api.need(config["features"]["containerd-snapshotter"] is True, "VM_D042_SNAPSHOTTER_NOT_CONFIGURED")
     runc = binary("runc")["path"]
-    wrapper = WORK / "v52-wrapper"
-    write(wrapper, (f"""#!/bin/sh
+    write(RUNTIME_ERRORS, b"")
+    write(LAUNCHER, (f"""#!/bin/sh
 set -eu
-case "$*" in
-    --version|version|features) if [ ! -f {CONFIG} ]; then exec {runc} "$@"; fi ;;
-esac
-exec {sys.executable} -I -B {RUNTIME_SOURCE} --configuration {CONFIG} "$@"
+exec 2>>{RUNTIME_ERRORS}
+if [ ! -x {SELECTED} ]; then
+    case "$*" in
+        --version|version|features) exec {runc} "$@" ;;
+    esac
+    echo SEMANTIC_DOCKER_RUNTIME=BLOCKED REASON=VM_D042_RUNTIME_NOT_STAGED >&2
+    exit 1
+fi
+exec {SELECTED} "$@"
 """).encode())
-    wrapper.chmod(0o755)
-    config.setdefault("runtimes", {})[RUNTIME] = {"path": str(wrapper)}
+    LAUNCHER.chmod(0o755)
+    config.setdefault("runtimes", {})[RUNTIME] = {"path": str(LAUNCHER)}
     daemon.write_bytes(C.canonical(config))
     command("systemctl", "restart", "docker.service")
 
 
-def signed_runtime(cid, retained, image, d042, limits):
-    root = WORK / "first-start"
+def stage_runtime(cid, retained, image, d042, limits):
+    root = FIRST_START
     chain, ledger = INSTALL / "authorization", INSTALL / "ledger"
     for path in (root, chain, ledger):
         path.mkdir(mode=0o700)
-    for name in (C.RUNTIME, AUTH_SOURCE, EPOCH_SOURCE, MANDATES_SOURCE):
-        write(SOURCE / name, (DELIVERY / name).read_bytes())
+    sources = {name: (DELIVERY / name).read_bytes()
+               for name in (C.RUNTIME, AUTH_SOURCE, EPOCH_SOURCE, MANDATES_SOURCE)}
+    # Use the same v52 and epoch-reader composition as the D-115 upgrade.
+    mapping = {name: name for name in sources}
+    for name, raw in sources_v19(sources_v16(sources, mapping), mapping).items():
+        write(SOURCE / name, raw)
     for script, action in ((BROKER, "broker"), (DRIVER, "driver"), (QUIESCE, "quiesce")):
         imports = "broker, execute, load_sources" if action == "broker" else action
         write(script, (f"""import sys
@@ -70,7 +84,7 @@ if __name__ == "__main__":
 """).encode())
     for candidate in (cid, retained):
         slot = INSTALL / "registry" / candidate
-        if candidate == cid:
+        if not (slot / "operation.lock").exists():
             write(slot / "operation.lock", b"")
         (slot / "epochs").mkdir(mode=0o700)
     runc, python, ssl = (binary(name) for name in ("runc", "python3", "openssl"))
@@ -110,11 +124,25 @@ if __name__ == "__main__":
                     "framePolicySha256": frame["sha256"], "rootfsSealSha256": seal["sha256"],
                     "admissionConfigurationSha256": admissions[candidate]["sha256"], "transportSha256": fixture["sha256"]}
              for role, candidate in (("adapter", cid), ("southbound", retained))}
-    return sign({"opensslBinding": ssl}, key, {"schema": authorization.SCHEMA, **SCOPE,
+    head = sign({"opensslBinding": ssl}, key, {"schema": authorization.SCHEMA, **SCOPE,
         "sequence": 1, "supersedes": None, "issuedAt": now, "decision": "OPERATE",
         "runtimeConfigurationSha256": cfg["sha256"], "acceptanceSha256": fixture["sha256"], "roles": roles,
         "lease": dict.fromkeys(("ownerConfigurationSha256", "dnsProfileSha256", "leaseStructureHash"),
                                fixture["sha256"])}, chain)
+    runtime = runpy.run_path(str(RUNTIME_SOURCE))
+    selected, raw = runtime["load_configuration"](CONFIG)
+    runtime["verify_files"](selected)
+    auth, epochs = runtime["operation_modules"](selected)
+    for role, candidate in (("adapter", cid), ("southbound", retained)):
+        live_head = runtime["authorization_head"](selected, raw, candidate, auth)
+        api.need(live_head["sha256"] == head and live_head["authorization"]["roles"][role] == roles[role]
+                 and epochs.current(selected["registryRoot"], candidate) is None, "VM_D042_STAGED_AUTHORITY_DRIFT")
+    wrapper = write(SELECTED, I.wrapper_bytes(python["path"], INSTALL))
+    SELECTED.chmod(0o755)
+    api.need(command(LAUNCHER, "--version") == command(runc["path"], "--version"), "VM_D042_RUNTIME_SMOKE_DRIFT")
+    return {"containerId": cid, "imageId": image, "configurationSha256": cfg["sha256"],
+            "authorizationSha256": head, "wrapperSha256": wrapper["sha256"],
+            "v52Sha256": selected["sourceHash"], "epochsBefore": 0}
 
 
 def read_bound(binding):
@@ -122,12 +150,10 @@ def read_bound(binding):
 
 
 def runtime_context(cid):
-    sys.path.insert(0, str(SOURCE))
-    from tools.semantic_runtime_v52 import semantic_provider_docker_runtime_v52 as runtime
-
-    cfg, raw = runtime.load_configuration(CONFIG)
-    auth, _ = runtime.operation_modules(cfg)
-    return cfg, runtime.authorization_head(cfg, raw, cid, auth)
+    runtime = runpy.run_path(str(RUNTIME_SOURCE))
+    cfg, raw = runtime["load_configuration"](CONFIG)
+    auth, epochs = runtime["operation_modules"](cfg)
+    return cfg, runtime["authorization_head"](cfg, raw, cid, auth), epochs.current(cfg["registryRoot"], cid)
 
 
 def quiesce():
@@ -160,7 +186,7 @@ def fixture_command(action):
     try:
         action()
     except Exception as error:
-        path = WORK / "first-start/denial.json"
+        path = FIRST_START / "denial.json"
         if not path.exists():
             write(path, {"phase": action.__name__, "error": str(error)[:300]})
         raise
@@ -210,7 +236,7 @@ def broker():
     parser.add_argument("--mode", choices=("authorize-create", "record-created", "cohort-ready", "prepare"), required=True)
     args = parser.parse_args()
     cid, phase, folder = args.container_id, args.mode, args.bundle.parent
-    cfg, head = runtime_context(cid)
+    cfg, head, epoch = runtime_context(cid)
     binding = cfg["admissionConfigurations"][cid]
     admission = json.loads(read_bound(binding))
     expected = head["authorization"]["roles"]["adapter"]
@@ -222,7 +248,6 @@ def broker():
              and expected["rootfsSealSha256"] == admission["rootfsSeal"]["sha256"]
              and evidence["roles"]["adapter"]["effectiveSeal"] == json.loads(read_bound(admission["rootfsSeal"]))
              and evidence["status"] == "SEMANTIC_PROVIDER_B1_ROOTFS_EVIDENCE_PREPARED", "VM_D042_SCOPE_DRIFT")
-    epoch = epochs.current(cfg["registryRoot"], cid)
     api.need(epoch["epoch"] == 1 and epoch["authorizationSha256"] == head["sha256"]
              and epoch["state"] == {"authorize-create": "OPENING", "record-created": "CREATING",
                                     "cohort-ready": "CREATED", "prepare": "PREPARING"}[phase]
@@ -255,10 +280,9 @@ def driver():
     root = args.configuration.parent
     grant = C.document(api.private(args.configuration))
     cid = grant["operationBinding"]["containerId"]
-    cfg, head = runtime_context(cid)
+    cfg, head, epoch = runtime_context(cid)
     role = head["authorization"]["roles"]["adapter"]
     admission = C.document(read_bound(cfg["admissionConfigurations"][cid]))
-    epoch = epochs.current(cfg["registryRoot"], cid)
     api.need(role["containerId"] == cid and role["rootfsSealSha256"] == admission["rootfsSeal"]["sha256"]
              and epoch["epoch"] == grant["operationBinding"]["epoch"] == 1
              and epoch["authorizationSha256"] == grant["operationBinding"]["authorizationSha256"] == head["sha256"]
@@ -275,27 +299,47 @@ def driver():
     command(runc["path"], "--root", runc["root"], "start", cid)
 
 
-def start_admitted(cid, retained, image, evidence, limits, payload):
-    d042 = C.document(api.private(evidence))
-    head = signed_runtime(cid, retained, image, d042, limits)
-    api.need(epochs.current(str(INSTALL / "registry"), cid) is None, "VM_D042_FIRST_RUNTIME_EPOCH_REQUIRED")
-    reply = subprocess.run([*DOCKER, "start", cid], capture_output=True, text=True, timeout=160)
+def start_admitted(cid, staged, seal, receipt):
+    _, head, epoch = runtime_context(cid)
+    api.need(head["sha256"] == staged["authorizationSha256"] and epoch is None,
+             "VM_D042_FIRST_RUNTIME_EPOCH_REQUIRED")
+    offset = RUNTIME_ERRORS.stat().st_size
+    try:
+        reply = subprocess.run([*DOCKER, "start", cid], capture_output=True, text=True, timeout=180)
+    except subprocess.TimeoutExpired as error:
+        receipt.update(start_denial(offset), dockerError="DOCKER_START_TIMEOUT")
+        raise RuntimeError(f"VM_D042_FIRST_START_FAILED {receipt}") from error
     if reply.returncode != 0:
-        denial = WORK / "first-start/denial.json"
-        diagnostic = C.document(api.private(denial)) if denial.is_file() else {}
-        raise RuntimeError(f"VM_D042_FIRST_START_FAILED {diagnostic} {reply.stderr.strip()}")
+        receipt.update(start_denial(offset), dockerError=reply.stderr.strip())
+        raise RuntimeError(f"VM_D042_FIRST_START_FAILED {receipt}")
     api.need(reply.stdout.strip() == cid, "VM_D042_START_CID_DRIFT")
-    epoch = epochs.current(str(INSTALL / "registry"), cid)
+    _, head, epoch = runtime_context(cid)
     frame = inspect(cid)
     observed = C.document(api.private(INSTALL / "registry" / cid / "epochs/1/node-observation.json"))
-    api.need(epoch["state"] == "STARTED" and epoch["epoch"] == 1 and epoch["authorizationSha256"] == head
+    api.need(head["sha256"] == staged["authorizationSha256"]
+             and epoch["state"] == "STARTED" and epoch["epoch"] == 1
+             and epoch["authorizationSha256"] == head["sha256"]
              and frame["State"]["Running"] and epoch["generation"]["pid"] == frame["State"]["Pid"] == observed["pid"]
-             and observed["rootfsSeal"] == d042["roles"]["adapter"]["effectiveSeal"], "VM_D042_FIRST_START_DRIFT")
+             and observed["rootfsSeal"] == seal, "VM_D042_FIRST_START_DRIFT")
+    receipt.update(containerId=cid, epoch=1, authorizationSha256=head["sha256"], nodeObservation=observed,
+                   v52Sha256=staged["v52Sha256"], runtimeRoot=epoch["runtimeRoot"],
+                   runtimeName=frame["HostConfig"]["Runtime"])
+
+
+def verify_bind(cid, payload):
     end = time.monotonic() + 10
     while True:
         if command(*DOCKER, "logs", cid).splitlines() == ["10006", payload.decode().strip()]:
-            return {"containerId": cid, "epoch": 1, "authorizationSha256": head, "nodeObservation": observed,
-                    "uid": 10006, "bindRead": True, "v52Sha256": bind(RUNTIME_SOURCE)["sha256"],
-                    "runtimeRoot": epoch["runtimeRoot"], "runtimeName": frame["HostConfig"]["Runtime"]}
+            return {"uid": 10006, "bindRead": True}
         api.need(time.monotonic() < end, "VM_D042_SYNTHETIC_BIND_READ_MISSING")
         time.sleep(0.1)
+
+
+def start_denial(offset):
+    with RUNTIME_ERRORS.open("rb") as stream:
+        stream.seek(offset)
+        reasons = re.findall(rb"^SEMANTIC_DOCKER_RUNTIME=BLOCKED REASON=([A-Z0-9_]{1,120})$",
+                             stream.read(16384), re.MULTILINE)
+    denial = FIRST_START / "denial.json"
+    return {"v52Denials": [reason.decode("ascii") for reason in reasons],
+            "fixtureDenial": C.document(api.private(denial)) if denial.is_file() else None}
