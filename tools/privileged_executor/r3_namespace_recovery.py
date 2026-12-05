@@ -1,4 +1,4 @@
-"""Read and retire the R-069 namespace and task left by the rolled-back epoch."""
+"""Reconcile the namespace and task owned by a failed R3 start checkpoint."""
 from contextlib import contextmanager, ExitStack
 import hashlib
 import json
@@ -15,11 +15,9 @@ from mandate import Held, digest, hex64, need
 from semantic_identity_v25 import semantic_command, semantic_executable
 from store import read, save, trusted
 
-HEAD = 39
-ROLLBACK_RUN = "47213787093"
-EPOCHS = {"adapter": 42, "southbound": 41}
-DENIALS = {"adapter": ("cohort-ready", "COHORT_PEER_WAIT_TIMEOUT"),
-           "southbound": ("prepare", "COMMON_LOCK_TIMEOUT")}
+ROLES = ("adapter", "southbound")
+PEER_DENIAL = ("cohort-ready", "COHORT_PEER_WAIT_TIMEOUT")
+PREPARE_DENIAL = ("prepare", "COMMON_LOCK_TIMEOUT")
 FAILED = "TWO_PHASE_BROKER_DENIED"
 BOOT = Path("/proc/sys/kernel/random/boot_id")
 PROC = Path("/proc")
@@ -27,21 +25,32 @@ DAEMONS = {"docker.service": Path("/usr/bin/dockerd"), "containerd.service": Pat
 RUNTIME_SOURCE = "source/tools/semantic_runtime_v52/semantic_provider_docker_runtime_v52.py"
 RECEIPT = "runtime-netns-cleanup.json"
 SCHEMA = "ouf.semantic-docker-runtime-netns-cleanup.v1"
-STALE_BOOT = "6dc087ac-7c29-4abb-a51b-843816291c64"
-STALE_CID = "622a150067244ae8dbb4ac0f1889bc9e4b9823ed761820495f5c0849738dbc0d"
-STALE_INIT = {"pid": 1229354, "startTicks": 398410924}
-STALE_SHIM = {"pid": 1228120, "startTicks": 398410325}
-STALE_CONTAINER_CREATED = "2026-12-03T11:02:59.137629006Z"
 CONTAINERD_SOCKET = Path("/run/containerd/containerd.sock")
 CTR = Path("/usr/bin/ctr")
 SHIM = Path("/usr/bin/containerd-shim-runc-v2")
 WRAPPER = "/usr/local/sbin/ouf-semantic-admitted-v2"
-WRAPPER_SHA = "3b4e47b921d1e3e1b3b7ea47ba59488fcfe65f0d6d1f5b53580d44fb90b9d935"
 # The observed runc v2 Options encode BinaryName=WRAPPER,
 # Root=/var/run/docker/runtime-runc and SystemdCgroup=true.
 RUNC_OPTIONS = {"type_url": "containerd.runc.v1.Options",
                 "value": "MigvdXNyL2xvY2FsL3NiaW4vb3VmLXNlbWFudGljLWFkbWl0dGVkLXYy"
                          "OhwvdmFyL3J1bi9kb2NrZXIvcnVudGltZS1ydW5jSAE="}
+
+
+def dispatch_lock_options():
+    # The unchanged entry point owns this open file description. Keep it
+    # across exec so a book can finish even if its Python parent is lost.
+    path = Path("/opt/ouf-a2/lock")
+    fds = Path("/proc/self/fd")
+    if not fds.is_dir() or not path.is_file():
+        return {}
+    lock = trusted(path, private=True).stat()
+    for fd in fds.iterdir():
+        try:
+            if os.path.samestat(os.fstat(int(fd.name)), lock):
+                return {"pass_fds": (int(fd.name),)}
+        except OSError:
+            continue
+    return {}
 
 
 def private_bytes(path):
@@ -215,16 +224,48 @@ def closed(cutover, sup, systemctl, cids):
     need(lease["startAuthorized"] is False
          and set(props.splitlines()) == {b"ActiveState=active", b"SubState=running"},
          "R3_NETNS_COHORT_NOT_CLOSED")
-    for cid in cids.values():
+    states = {}
+    for role, cid in cids.items():
         row = cutover.engine.inspect(cid)
-        need(row["Id"] == cid and row["State"]["Running"] is False and row["State"]["Status"] == "exited"
-             and type(row["State"]["Pid"]) is int and row["State"]["Pid"] == 0
+        state = row["State"]
+        need(row["Id"] == cid and state["Running"] is False and state["Status"] == "exited"
+             and type(state["Pid"]) is int and state["Pid"] == 0
              and row["HostConfig"]["RestartPolicy"]["Name"] == "no"
              and row["HostConfig"]["Runtime"] == "ouf-semantic-admitted-v2", "R3_NETNS_COHORT_NOT_CLOSED")
+        states[role] = state
+    return states
 
 
-def failed_epoch(root, role, cid, boot, authorization, configuration, *, epoch=None):
-    epoch = EPOCHS[role] if epoch is None else epoch
+def stopped_start_readback(cutover, root, sup, plan):
+    before = plan["observation"]
+    auth = before["authorization"]
+    head, _ = document(root / "authorization" / f"{auth['sequence']}.json", auth["sha256"])
+    need(head["decision"] == "OPERATE" and head["sequence"] == auth["sequence"]
+         and head["runtimeConfigurationSha256"] == before["configurationSha256"], "R3_NETNS_HEAD_DRIFT")
+    cids = {role: row["cid"] for role, row in before["candidates"].items()}
+    need(set(cids) == set(ROLES) and set(cids.values()) == set(cutover.cfg["roleCids"])
+         and all(head["roles"][role]["containerId"] == cid for role, cid in cids.items()), "R3_NETNS_CID_BOOT_EPOCH_DRIFT")
+    bindings = plan["bindings"]
+    states = closed(cutover, sup, {"path": bindings["systemctl"], "sha256": bindings["systemctl_sha256"]}, cids)
+    boot = BOOT.read_text(encoding="ascii").strip()
+    candidates = {}
+    for role, cid in cids.items():
+        prior = before["candidates"][role]
+        base = root / "registry" / cid
+        pointer, _ = document(base / "current")
+        number = pointer["epoch"]
+        need(type(number) is int and number > 0, "R3_NETNS_EPOCH_DRIFT")
+        row, stamp = document(base / "epochs" / str(number) / "adapter.json", pointer["journalSha256"])
+        need(pointer == {"epoch": number, "journalSha256": stamp} and row["epoch"] == number
+             and row["containerId"] == cid and row["bootId"] == boot == prior["epoch"]["bootId"]
+             and row["state"] in ("FAILED", "DELETED", "ABANDONED"), "R3_NETNS_EPOCH_DRIFT")
+        candidates[role] = {"cid": cid, "epoch": {"epoch": number, "bootId": boot, "state": row["state"],
+                                                "failure": row["failure"], "live": False},
+                            "docker": {k: states[role][k] for k in ("Running", "Status", "Pid", "StartedAt")}}
+    return {"authorization": auth, "configurationSha256": before["configurationSha256"], "candidates": candidates}
+
+
+def failed_epoch(root, role, cid, boot, authorization, configuration, *, epoch, denial):
     base = root / "registry" / cid
     folder = base / "epochs" / str(epoch)
     row, stamp = document(folder / "adapter.json")
@@ -235,7 +276,7 @@ def failed_epoch(root, role, cid, boot, authorization, configuration, *, epoch=N
          and row["bootId"] == boot and row["state"] == "FAILED" and row["failure"] == FAILED
          and row["authorizationSha256"] == authorization and row["configurationHash"] == configuration
          and row["driverHash"] is None and row["generation"] is None, "R3_NETNS_EPOCH_DRIFT")
-    mode, reason = DENIALS[role]
+    mode, reason = denial
     denial, denial_hash = document(folder / f"broker-denial-{mode}.json")
     need(denial["schema"] == "ouf.semantic-deployment-broker-denial.v1" and denial["containerId"] == cid
          and denial["epoch"] == epoch and denial["mode"] == mode and denial["reason"] == reason,
@@ -274,8 +315,8 @@ def verify_epoch_opening(version, config, failed_epochs):
     return runtime
 
 
-def rolled_back(folder, row, prior, rollback, coordinator):
-    driver, driver_hash = document(folder / "driver.json", rollback["driverSha256"])
+def rolled_back(folder, row, prior, rollback, coordinator, role):
+    driver, driver_hash = document(folder / "driver.json", rollback["driverSha256"] if rollback else None)
     admission, admission_hash = document(folder / "admission.json")
     need(type(admission) is dict and admission.keys() ==
          {"schema", "transactionId", "configurationHash", "state", "driverHash",
@@ -285,7 +326,7 @@ def rolled_back(folder, row, prior, rollback, coordinator):
     profile = driver["profile"]
     cid, epoch = row["containerId"], row["epoch"]
     scope = {"authorizationSha256": row["authorizationSha256"], "containerId": cid, "epoch": epoch,
-             "configurationHash": prior["roles"]["southbound"]["admissionConfigurationSha256"]}
+             "configurationHash": prior["roles"][role]["admissionConfigurationSha256"]}
     binding = request["configurationBinding"]
     need(binding["sha256"] == scope["configurationHash"], "R3_NETNS_ADMISSION_DRIFT")
     stable, _ = document(Path(binding["path"]), binding["sha256"])
@@ -314,14 +355,14 @@ def rolled_back(folder, row, prior, rollback, coordinator):
          and profile["containerId"] == cid and profile["namespacePath"] == str(folder / "netns")
          and profile["namespaceInode"] == inode and profile["transactionId"] == transaction
          and profile["bundleHash"] == row["bundleHash"]
-         and profile["policy"]["tableName"] == prior["roles"]["southbound"]["tableName"],
+         and profile["policy"]["tableName"] == prior["roles"][role]["tableName"],
          "R3_NETNS_ADMISSION_DRIFT")
     need(record["schema"] == "ouf.semantic-preexec-journal.v1" and record["state"] == "ROLLED_BACK"
          and record["transactionId"] == transaction and record["configurationHash"] == digest(profile)
-         and record["sharedStructureHash"] == rollback["structureSha256"]
-         and record["containerGeneration"] in (None, generation)
-         and rollback["preexecRecordSha256"] in {digest({**record, "state": state})
-                                                 for state in ("INSTALLING", "PROTECTED", "REMOVING")},
+         and hex64(record["sharedStructureHash"]) and record["containerGeneration"] in (None, generation)
+         and (rollback is None or (record["sharedStructureHash"] == rollback["structureSha256"]
+              and rollback["preexecRecordSha256"] in {digest({**record, "state": state})
+                                                     for state in ("INSTALLING", "PROTECTED", "REMOVING")})),
          "R3_NETNS_ROLLBACK_DRIFT")
     need(generation_dead(generation), "R3_NETNS_GENERATION_LIVE")
     command = {"path": template["commands"]["umount"], "sha256": template["commandHashes"]["umount"]}
@@ -330,44 +371,73 @@ def rolled_back(folder, row, prior, rollback, coordinator):
            "driverSha256": driver_hash, "preexecSha256": record_hash, "preparerSha256": request_hash}
 
 
-def inspect(cutover, root, sup, claim, failed, stop_observation, rollback, *, cleaned=None, retry=None):
+def same_stopped_epoch(row, old):
+    return (row["cid"] == old["cid"]
+            and all(row["epoch"].get(k) == old["epoch"].get(k) for k in ("epoch", "bootId", "state", "failure", "live"))
+            and all(row["docker"][k] == old["docker"][k] for k in ("Running", "Status", "Pid", "StartedAt")))
+
+
+def inspect(cutover, root, sup, claim, failed, *, role, rollback=None, cleaned=None, retry=None, interrupted=None):
     first = claim["plan"]["observation"]
     last = failed["lastObservation"]
-    previous, expected = (obs["authorization"]["sha256"] for obs in (stop_observation, first))
-    old, _ = document(root / "authorization" / "38.json", previous)
-    head, _ = document(root / "authorization" / "39.json", expected)
+    head_seq = first["authorization"]["sequence"]
+    expected = first["authorization"]["sha256"]
+    head, _ = document(root / "authorization" / f"{head_seq}.json", expected)
     boot = BOOT.read_text(encoding="ascii").strip()
     need(re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", boot)
-         and all(auth["decision"] == "OPERATE" and auth["sequence"] == version
-                 and auth["runtimeConfigurationSha256"] == obs["configurationSha256"]
-                 for auth, version, obs in ((old, 38, stop_observation), (head, HEAD, first)))
+         and head["decision"] == "OPERATE" and head["sequence"] == head_seq
+         and head["runtimeConfigurationSha256"] == first["configurationSha256"]
          and all(last[k] == first[k] for k in ("authorization", "configurationSha256")),
          "R3_NETNS_HEAD_DRIFT")
-    cids = {role: head["roles"][role]["containerId"] for role in EPOCHS}
+    cids = {r: head["roles"][r]["containerId"] for r in ROLES}
     need(set(cids.values()) == set(cutover.cfg["roleCids"])
-         and {head["roles"][role]["tableName"] for role in EPOCHS} == set(cutover.cfg["roleTables"])
-         and all(old["roles"][role]["containerId"] == cids[role]
-                 and old["roles"][role]["tableName"] == head["roles"][role]["tableName"]
-                 and all(obs["candidates"][role]["cid"] == cids[role]
-                         and obs["candidates"][role]["epoch"]["bootId"] == boot
-                         for obs in (first, last, stop_observation))
-                 and first["candidates"][role]["epoch"]["epoch"] == 41
-                 and last["candidates"][role]["epoch"]["epoch"] == EPOCHS[role]
-                 and last["candidates"][role]["epoch"]["state"] == "FAILED" for role in EPOCHS),
+         and {head["roles"][r]["tableName"] for r in ROLES} == set(cutover.cfg["roleTables"]),
          "R3_NETNS_CID_BOOT_EPOCH_DRIFT")
-    adapter_epoch = EPOCHS["adapter"]
+    numbers = {r: last["candidates"][r]["epoch"]["epoch"] for r in ROLES}
+    peer_role, = set(ROLES) - {role}
+
+    def epochs_match(obs, reference):
+        return (all(obs[k] == first[k] for k in ("authorization", "configurationSha256"))
+                and all(obs["candidates"][r]["cid"] == cids[r]
+                        and obs["candidates"][r]["epoch"]["bootId"] == boot
+                        and obs["candidates"][r]["epoch"]["epoch"] == reference[r] for r in ROLES))
+
+    baseline = {r: first["candidates"][r]["epoch"]["epoch"] for r in ROLES}
+    need(epochs_match(first, baseline) and epochs_match(last, numbers)
+         and all(last["candidates"][r]["epoch"]["state"] == "FAILED"
+                 and last["candidates"][r]["epoch"]["live"] is False
+                 and last["candidates"][r]["docker"]["Running"] is False
+                 and last["candidates"][r]["docker"]["Status"] == "exited"
+                 and last["candidates"][r]["docker"]["Pid"] == 0
+                 and numbers[r] in (baseline[r], baseline[r] + 1) for r in ROLES),
+         "R3_NETNS_CID_BOOT_EPOCH_DRIFT")
     if retry is not None:
         retry_first, retry_last = retry
-        adapter_epoch += 1
-        final_epochs = {**EPOCHS, "adapter": adapter_epoch}
-        need(all(obs[k] == first[k] for obs in retry for k in ("authorization", "configurationSha256"))
-             and all(obs["candidates"][role]["cid"] == cids[role]
-                     and obs["candidates"][role]["epoch"]["bootId"] == boot
-                     and obs["candidates"][role]["epoch"]["state"] == "FAILED"
-                     and obs["candidates"][role]["epoch"]["epoch"] == numbers[role]
-                     for obs, numbers in ((retry_first, EPOCHS), (retry_last, final_epochs)) for role in EPOCHS),
+        peer_epoch = retry_last["candidates"][peer_role]["epoch"]["epoch"]
+        final = {**numbers, peer_role: peer_epoch}
+        need(epochs_match(retry_first, numbers) and epochs_match(retry_last, final)
+             and peer_epoch in (numbers[peer_role], numbers[peer_role] + 1)
+             and retry_first["candidates"][role] == retry_last["candidates"][role] == last["candidates"][role],
              "R3_NETNS_RETRY_EPOCH_DRIFT")
-    version = root / "versions" / str(HEAD)
+        numbers = final
+    source = head
+    source_sha = expected
+    proof = None
+    if rollback is not None:
+        old_observation = rollback["observation"]
+        old_auth = old_observation["authorization"]
+        source_sha = old_auth["sha256"]
+        source, _ = document(root / "authorization" / f"{old_auth['sequence']}.json", source_sha)
+        proof = rollback["scope"]["failedRoleTables"]
+        need(proof["role"] == role and source["sequence"] in (head_seq, head_seq - 1)
+             and source["decision"] == "OPERATE"
+             and source["runtimeConfigurationSha256"] == old_observation["configurationSha256"]
+             and source["roles"][role]["containerId"] == cids[role]
+             and source["roles"][role]["tableName"] == head["roles"][role]["tableName"]
+             and old_observation["candidates"][role]["epoch"]["epoch"] == numbers[role]
+             and old_observation["candidates"][role]["epoch"]["bootId"] == boot,
+             "R3_NETNS_ROLLBACK_DRIFT")
+    version = root / "versions" / str(head_seq)
     config, _ = document(version / "runtime-configuration.json", head["runtimeConfigurationSha256"])
     sup_binding = config["leaseQuiesce"]["configuration"]
     need(sup_binding["path"] == str(version / "supervisor" / "configuration.json")
@@ -377,21 +447,24 @@ def inspect(cutover, root, sup, claim, failed, stop_observation, rollback, *, cl
              {cid: role for role, cid in cids.items()}, "R3_NETNS_SUPERVISOR_DRIFT")
     bindings = claim["plan"]["bindings"]
     systemctl = {"path": bindings["systemctl"], "sha256": bindings["systemctl_sha256"]}
-    closed(cutover, sup, systemctl, cids)
-    adapter, peer, peer_hashes = failed_epoch(root, "adapter", cids["adapter"], boot, expected,
-                                             head["runtimeConfigurationSha256"], epoch=adapter_epoch)
-    folder, row, failed_hashes = failed_epoch(root, "southbound", cids["southbound"], boot, previous,
-                                              old["runtimeConfigurationSha256"])
-    installed = verify_epoch_opening(version, config, ((adapter, peer), (folder, row)))
+    states = closed(cutover, sup, systemctl, cids)
+    final = retry[1] if retry else last
+    need(all(states[r]["StartedAt"] == final["candidates"][r]["docker"]["StartedAt"] for r in ROLES),
+         "R3_NETNS_GENERATION_DRIFT")
+    peer_folder, peer, peer_hashes = failed_epoch(root, peer_role, cids[peer_role], boot, expected,
+                                                  head["runtimeConfigurationSha256"], epoch=numbers[peer_role], denial=PEER_DENIAL)
+    folder, row, failed_hashes = failed_epoch(root, role, cids[role], boot, source_sha,
+                                             source["runtimeConfigurationSha256"], epoch=numbers[role], denial=PREPARE_DENIAL)
+    installed = verify_epoch_opening(version, config, ((peer_folder, peer), (folder, row)))
     if retry is not None:
         need(callable(getattr(installed, "forward_absent_cleanup", None)), "R3_TASK_RUNTIME_OVERLAY_DRIFT")
-    cleanup, cleanup_hash = document(adapter / "runtime-cleanup.json")
-    need(cleanup["schema"] == "ouf.semantic-docker-runtime-cleanup.v1" and cleanup["epoch"] == adapter_epoch
+    cleanup, cleanup_hash = document(peer_folder / "runtime-cleanup.json")
+    need(cleanup["schema"] == "ouf.semantic-docker-runtime-cleanup.v1" and cleanup["epoch"] == numbers[peer_role]
          and cleanup["operation"] == "delete" and cleanup["runcStatusBefore"] in ("created", "stopped", "running", "absent")
          and type(cleanup["at"]) is int and cleanup["at"] > 0
-         and not any(os.path.lexists(adapter / name) for name in ("admission.json", "driver.json", "preexec.json", "netns")),
-         "R3_NETNS_ADAPTER_RESIDUE")
-    generation, command, runtime, records = rolled_back(folder, row, old, rollback, sup["coordinator"])
+         and not any(os.path.lexists(peer_folder / name) for name in ("admission.json", "driver.json", "preexec.json", "netns")),
+         "R3_NETNS_PEER_RESIDUE")
+    generation, command, runtime, records = rolled_back(folder, row, source, proof, sup["coordinator"], role)
     inode = generation["namespaceInode"]
     need(runtime["root"] == peer["runtimeRoot"] and runtime["path"] == config["runtimePath"]
          and runtime["sha256"] == config["runtimeSha256"]
@@ -400,35 +473,45 @@ def inspect(cutover, root, sup, claim, failed, stop_observation, rollback, *, cl
     runtime_absent(runtime, cids.values())
     namespace = folder / "netns"
     with mount_views(systemctl) as views:
-        need(shared_mount_proof(adapter / "netns", None, views) is None, "R3_NETNS_ADAPTER_RESIDUE")
+        need(shared_mount_proof(peer_folder / "netns", None, views) is None, "R3_NETNS_ADAPTER_RESIDUE")
         mount = shared_mount_proof(namespace, inode, views)
     path = folder / RECEIPT
-    if cleaned is None:
+    if interrupted is not None:
+        need(mount is None, "R3_NETNS_UNMOUNT_UNPROVEN")
+        mount = interrupted["mount"]
+        need(valid_cleanup_record(cleanup_record(mount, 1, row["epoch"]), inode, row["epoch"]),
+             "R3_NETNS_RECEIPT_DRIFT")
+        if os.path.lexists(path):
+            receipt, _ = document(path)
+            need(valid_cleanup_record(receipt, inode, row["epoch"]) and receipt["mount"] == mount,
+                 "R3_NETNS_RECEIPT_DRIFT")
+    elif cleaned is None:
         need(mount is not None and not os.path.lexists(path), "R3_NETNS_CLEANUP_PRECONDITION")
     else:
         need(os.path.lexists(path), "R3_NETNS_RECEIPT_DRIFT")
         receipt, _ = document(path)
-        need(mount is None and valid_cleanup_record(receipt, inode) and valid_cleanup_record(cleaned, inode)
+        need(mount is None and valid_cleanup_record(receipt, inode, row["epoch"]) and valid_cleanup_record(cleaned, inode, row["epoch"])
              and receipt == cleaned, "R3_NETNS_RECEIPT_DRIFT")
         mount = receipt["mount"]
-    proof = {"cid": cids["southbound"], "bootId": boot, "epoch": row["epoch"], "mount": mount,
-             "umount": command, "systemctl": systemctl, "adapterCleanupSha256": cleanup_hash,
+    proof = {"cid": cids[role], "role": role, "bootId": boot, "epoch": row["epoch"], "head": head_seq,
+             "epochs": numbers,
+             "mount": mount, "generation": generation, "runtimeRoot": runtime["root"],
+             "umount": command, "systemctl": systemctl, f"{peer_role}CleanupSha256": cleanup_hash,
              **peer_hashes, **failed_hashes, **records}
     if retry is not None:
-        proof.update(generation=generation, runtimeRoot=runtime["root"],
-                     namespaceReceiptSha256=hash_bytes(private_bytes(path)),
+        proof.update(namespaceReceiptSha256=hash_bytes(private_bytes(path)),
                      epochFiles=epoch_files(folder))
     return proof, namespace
 
 
-def cleanup_record(mount, at):
-    return {"schema": SCHEMA, "epoch": EPOCHS["southbound"], "operation": "umount", "at": at, "mount": mount}
+def cleanup_record(mount, at, epoch):
+    return {"schema": SCHEMA, "epoch": epoch, "operation": "umount", "at": at, "mount": mount}
 
 
-def valid_cleanup_record(receipt, inode):
+def valid_cleanup_record(receipt, inode, epoch):
     return (type(receipt) is dict and receipt.keys() == {"schema", "epoch", "operation", "at", "mount"}
             and receipt["schema"] == SCHEMA and type(receipt["epoch"]) is int
-            and receipt["epoch"] == EPOCHS["southbound"] and receipt["operation"] == "umount"
+            and receipt["epoch"] == epoch and receipt["operation"] == "umount"
             and type(receipt["at"]) is int and receipt["at"] > 0 and type(receipt["mount"]) is dict
             and receipt["mount"].keys() == {"namespaceInode", "namespaceDevice", "mountId"}
             and all(type(value) is int and value > 0 for value in receipt["mount"].values())
@@ -442,10 +525,22 @@ def unmount(namespace, proof, deadline):
     with mount_views(proof["systemctl"], deadline=deadline) as views:
         need(not os.path.lexists(path) and shared_mount_proof(namespace, inode, views) == mount,
              "R3_NETNS_MOUNT_DRIFT")
-        semantic_command(proof["umount"], ["--internal-only", "--no-mtab", "--", str(namespace)], deadline=deadline)
+        need(delete_command(proof["umount"], ["--internal-only", "--no-mtab", "--", str(namespace)],
+                            deadline, "R3_NETNS_UNMOUNT") == 0, "R3_NETNS_UNMOUNT_UNPROVEN")
         need(shared_mount_proof(namespace, inode, views, reason="R3_NETNS_UNMOUNT_UNPROVEN") is None,
              "R3_NETNS_UNMOUNT_UNPROVEN")
-    receipt = cleanup_record(mount, int(time.time()))
+    receipt = cleanup_record(mount, int(time.time()), proof["epoch"])
+    save(path, receipt)
+    return receipt
+
+
+def finish_unmount(namespace, proof, observed, deadline):
+    if not observed:
+        return unmount(namespace, proof, deadline)
+    path = namespace.parent / RECEIPT
+    if path.is_file():
+        return document(path)[0]
+    receipt = cleanup_record(proof["mount"], int(time.time()), proof["epoch"])
     save(path, receipt)
     return receipt
 
@@ -506,14 +601,11 @@ def task_state(ctr, cid, *, deadline=None):
     return listed_task(raw, cid)
 
 
-def inspect_stale_task(proof, bindings, *, present, deadline=None):
+def inspect_stale_task(proof, bindings, *, expected=None, deadline=None):
     cid = proof["cid"]
-    reason = "R3_TASK_SCOPE_DRIFT"
-    need(cid == STALE_CID and proof["bootId"] == STALE_BOOT and proof["epoch"] == 41
-         and all(proof["generation"][k] == v for k, v in STALE_INIT.items())
-         and proof["runtimeRoot"] == "/run/docker/runtime-runc/moby"
-         and bindings["wrapper"] == WRAPPER and bindings["wrapper_sha256"] == WRAPPER_SHA, reason)
-    wrapper = {"path": WRAPPER, "sha256": WRAPPER_SHA}
+    need(proof["runtimeRoot"] == "/run/docker/runtime-runc/moby"
+         and bindings["wrapper"] == WRAPPER and hex64(bindings["wrapper_sha256"]), "R3_TASK_SCOPE_DRIFT")
+    wrapper = {"path": WRAPPER, "sha256": bindings["wrapper_sha256"]}
     semantic_executable(wrapper)
     with trusted(CTR).open("rb") as stream:
         ctr = {"path": str(CTR), "sha256": hashlib.file_digest(stream, "sha256").hexdigest()}
@@ -529,24 +621,28 @@ def inspect_stale_task(proof, bindings, *, present, deadline=None):
         row = json.loads(raw)
         pid_namespace = [item for item in row["Spec"]["linux"]["namespaces"] if item["type"] == "pid"]
         need(row["ID"] == cid and row["Runtime"] == {"Name": "io.containerd.runc.v2", "Options": RUNC_OPTIONS}
-             and row["CreatedAt"] == row["UpdatedAt"] == STALE_CONTAINER_CREATED
              and pid_namespace == [{"type": "pid"}], "R3_TASK_RUNTIME_BINDING_DRIFT")
         task = task_state(ctr, cid, deadline=deadline)
         shims = shim_inventory(cid)
-        if present:
-            need(task == {"pid": STALE_INIT["pid"], "status": "STOPPED"}, "R3_TASK_NOT_EXPECTED_STOPPED")
-            proc = PROC / str(STALE_SHIM["pid"])
-            need(shims == [(proc, [os.fsencode(SHIM), b"-namespace", b"moby", b"-id", cid.encode("ascii"),
-                                  b"-address", address])]
-                 and not generation_dead(STALE_SHIM)
+        if expected is None:
+            need(task == {"pid": proof["generation"]["pid"], "status": "STOPPED"}, "R3_TASK_NOT_EXPECTED_STOPPED")
+            need(len(shims) == 1, "R3_TASK_SHIM_DRIFT")
+            proc, argv = shims[0]
+            pid = int(proc.name)
+            ticks = process_ticks(pid)
+            need(pid > 1 and ticks and argv ==
+                 [os.fsencode(SHIM), b"-namespace", b"moby", b"-id", cid.encode("ascii"), b"-address", address]
                  and os.path.samestat((proc / "exe").stat(), trusted(SHIM).stat())
                  and os.path.samestat((proc / "ns" / "mnt").stat(), (containerd / "ns" / "mnt").stat()),
                  "R3_TASK_SHIM_DRIFT")
+            shim = {"pid": pid, "startTicks": ticks}
+            need(not generation_dead(shim), "R3_TASK_SHIM_DRIFT")
         else:
-            need(task is None and not shims and generation_dead(STALE_SHIM), "R3_TASK_DELETE_UNPROVEN")
+            shim = expected["shim"]
+            need(task is None and not shims and generation_dead(shim), "R3_TASK_DELETE_UNPROVEN")
         need(socket_identity() == socket, "R3_TASK_SOCKET_DRIFT")
     return {"ctr": ctr, "wrapper": wrapper, "socket": socket, "daemons": daemons,
-            "containerSha256": hash_bytes(raw)}
+            "containerSha256": hash_bytes(raw), "pid": proof["generation"]["pid"], "shim": shim}
 
 
 def delete_task(ctr, socket, namespace, cid, deadline):
@@ -566,7 +662,8 @@ def delete_command(binding, args, deadline, reason):
     try:
         result = subprocess.run([binding["path"], *args],
                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                timeout=timeout, env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"})
+                                timeout=timeout, env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"},
+                                **dispatch_lock_options())
     except (OSError, subprocess.TimeoutExpired):
         raise Held(reason + "_OUTCOME_UNPROVEN") from None
     semantic_executable(binding)
@@ -574,9 +671,9 @@ def delete_command(binding, args, deadline, reason):
     return result.returncode
 
 
-def wait_shim_exit(deadline):
+def wait_shim_exit(shim, deadline):
     end = min(deadline, time.monotonic() + 5)
-    while not generation_dead(STALE_SHIM):
+    while not generation_dead(shim):
         need(time.monotonic() < end, "R3_TASK_SHIM_EXIT_UNPROVEN")
         time.sleep(0.05)
 
