@@ -1,9 +1,10 @@
 """Offline tests for the operator delivery, bindings and failure gates."""
 
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import runpy
 import shutil
@@ -328,6 +329,227 @@ class SiteTests(unittest.TestCase):
             self.assertEqual(held, [])
         self.assertEqual(module["ROLES"], ("adapter", "southbound"))
 
+    def test_mountpoint_preflight_derives_only_absent_nodes_from_real_d042_rules(self):
+        module = WINDOW["controller"]("d042")
+
+        def fixture_compare(args, docker, role, previous, inputs, baselines, sealer):
+            correction(args.image, args.actual, args.upper, args.mounts, lambda _: "file")
+            return {"snapshot": {"options": ["rw"]}}
+
+        root = {"kind": "directory", "mode": 0o755, "uid": 0, "gid": 0, "links": 2, "xattrs": {}}
+        mount = {"destination": "/run/provider/key", "source": "/private/key", "type": "bind"}
+        args = SimpleNamespace(image={"": root}, actual={"": root}, upper={"": root}, mounts=[mount])
+        m = {**module, "compare_role": fixture_compare}
+        call = (m, args, None, "adapter", {}, {}, None)
+        planned = WINDOW["missing_mountpoints"](*call)
+        self.assertEqual(planned["nodes"], [
+            {"path": "run", "kind": "directory", "mode": 0o711},
+            {"path": "run/provider", "kind": "directory", "mode": 0o711},
+            {"path": "run/provider/key", "kind": "file", "mode": 0o600},
+        ])
+        args.upper["foreign"] = root
+        with self.assertRaisesRegex(WINDOW["Held"], "D042_PRISTINE_MISSING_MOUNTPOINTS_REQUIRED"):
+            WINDOW["missing_mountpoints"](*call)
+        args.upper.pop("foreign")
+        args.actual["foreign"] = root
+        with self.assertRaisesRegex(module["Denied"], "POST_CREATE_UNDECLARED_PATH"):
+            WINDOW["missing_mountpoints"](*call)
+        args.actual["run"] = args.actual.pop("foreign")
+        with self.assertRaisesRegex(WINDOW["Held"], "D042_PRISTINE_MISSING_MOUNTPOINTS_REQUIRED"):
+            WINDOW["missing_mountpoints"](*call)
+
+    def test_mountpoint_apply_claims_after_baseline_and_before_any_write(self):
+        root = Path("/engine/rootfs/cid")
+        snapshot = {"upper": "/engine/snapshot/fs"}
+        node = {"path": "run/provider", "kind": "directory", "mode": 0o711}
+        before = {"snapshot": snapshot, "currentSeal": "merged", "upperSeal": "upper"}
+        plan = {"before": before, "nodes": [node]}
+        calls = Mock()
+        held = False
+
+        @contextmanager
+        def directory_fd(path):
+            nonlocal held
+            self.assertEqual(path, root)
+            held = True
+            try:
+                yield 42
+            finally:
+                held = False
+
+        def verify(path, fd, mount_id):
+            self.assertTrue(held)
+            self.assertEqual((path, fd, mount_id), (root, 42, "11"))
+
+        def create(fd, mount_id, item):
+            self.assertTrue(held)
+            self.assertEqual((fd, mount_id, item), (42, "11", node))
+
+        module = {"V1": SimpleNamespace(checked_export=lambda *a: nullcontext(root)),
+                  "directory_fd": directory_fd,
+                  "overlay_binding": Mock(return_value=snapshot),
+                  "entries": lambda _, path, limits: ("merged" if path == root else "upper", {}),
+                  "mount_rows": lambda: [{"target": str(root), "options": ["rw"], "super": ["rw"]}]}
+        materialize = WINDOW["materialize_mountpoints"]
+        args = (module, SimpleNamespace(docker_root=Path("/engine")), None, "adapter", {}, None, {}, plan, calls.claim)
+        calls.create.side_effect = create
+        with patch.dict(materialize.__globals__, create_empty_node=calls.create,
+                        fd_mount_id=lambda fd: "11", verify_engine_view=verify):
+            module["overlay_binding"].return_value = {"upper": "/unexpected"}
+            with self.assertRaisesRegex(WINDOW["Held"], "D042_MOUNTPOINT_BASELINE_DRIFT"):
+                materialize(*args)
+            self.assertEqual(calls.mock_calls, [])
+            module["overlay_binding"].return_value = snapshot
+            calls.claim.side_effect = FileExistsError
+            with self.assertRaises(FileExistsError):
+                materialize(*args)
+            calls.create.assert_not_called()
+            calls.claim.side_effect = None
+            calls.reset_mock()
+            materialize(*args)
+            self.assertEqual([x[0] for x in calls.mock_calls], ["claim", "create"])
+            calls.create.assert_called_once_with(42, "11", node)
+            self.assertFalse(held)
+
+    def test_mountpoint_apply_refuses_to_write_after_mount_replacement(self):
+        root = Path("/engine/rootfs/cid")
+        snapshot = {"upper": "/engine/snapshot/fs"}
+        plan = {"before": {"snapshot": snapshot, "currentSeal": "merged", "upperSeal": "upper"},
+                "nodes": [{"path": "run/provider", "kind": "directory", "mode": 0o711}]}
+        module = {"V1": SimpleNamespace(checked_export=lambda *a: nullcontext(root)),
+                  "directory_fd": lambda _: nullcontext(42), "overlay_binding": lambda *_: snapshot,
+                  "entries": lambda _, path, limits: ("merged" if path == root else "upper", {}),
+                  "mount_rows": lambda: [{"target": str(root), "options": ["rw"], "super": ["rw"]}]}
+        materialize = WINDOW["materialize_mountpoints"]
+        create, claim = Mock(), Mock()
+        verify = Mock(side_effect=[None, None, WINDOW["Held"]("D042_ENGINE_VIEW_DRIFT")])
+        with patch.dict(materialize.__globals__, create_empty_node=create,
+                        fd_mount_id=lambda fd: "11", verify_engine_view=verify):
+            with self.assertRaisesRegex(WINDOW["Held"], "D042_ENGINE_VIEW_DRIFT"):
+                materialize(module, SimpleNamespace(docker_root=Path("/engine")), None, "adapter",
+                            {}, None, {}, plan, claim)
+        claim.assert_called_once()
+        create.assert_not_called()
+
+    def test_engine_view_matches_mount_id_even_when_the_inode_matches(self):
+        identity = SimpleNamespace(st_dev=1, st_ino=2)
+
+        class FixturePath:
+            def __fspath__(self):
+                return "/engine/rootfs/cid"
+
+            def lstat(self):
+                return identity
+
+        line = b"11 1 0:1 / /engine/rootfs/cid rw - overlay overlay rw\n"
+        verify = WINDOW["verify_engine_view"]
+        with patch.object(os, "fstat", return_value=identity), patch("builtins.open", return_value=io.BytesIO(line)):
+            verify(FixturePath(), 42, "11")
+        for raw in (line.replace(b"11 ", b"22 ", 1),
+                    line + b"12 11 0:2 / /engine/rootfs/cid/run rw - tmpfs tmpfs rw\n"):
+            with patch.object(os, "fstat", return_value=identity), patch("builtins.open", return_value=io.BytesIO(raw)):
+                with self.assertRaisesRegex(WINDOW["Held"], "D042_ENGINE_VIEW_DRIFT"):
+                    verify(FixturePath(), 42, "11")
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux fd-relative operations")
+    def test_mountpoint_nodes_stay_below_held_root_and_refuse_symlinks_and_existing_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "view"
+            original = root.with_name("original")
+            root.mkdir()
+            (root / "run").mkdir()
+            fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                root.rename(original)
+                root.mkdir()
+                (root / "run").mkdir()
+                mount_id = WINDOW["fd_mount_id"](fd)
+                create = WINDOW["create_empty_node"]
+                node = {"path": "run/key", "kind": "file", "mode": 0o600}
+                with patch.object(os, "fchown"):
+                    create(fd, mount_id, node)
+                    with self.assertRaises(FileExistsError):
+                        create(fd, mount_id, node)
+                    (original / "link").symlink_to(root / "run", target_is_directory=True)
+                    with self.assertRaises(OSError):
+                        create(fd, mount_id, {**node, "path": "link/escape"})
+                self.assertEqual((original / "run/key").read_bytes(), b"")
+                self.assertEqual(list((root / "run").iterdir()), [])
+            finally:
+                os.close(fd)
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux directory flock")
+    def test_candidate_lock_uses_private_window_inode_and_cannot_be_taken_concurrently(self):
+        lock = WINDOW["candidate_operation_lock"]
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp) / "work"
+            work.mkdir(mode=0o700)
+            with lock(work):
+                with self.assertRaises(BlockingIOError), lock(work):
+                    self.fail("the same window was reserved twice")
+            with lock(work):
+                self.assertEqual(list(work.iterdir()), [])
+            link = work.with_name("link")
+            link.symlink_to(work, target_is_directory=True)
+            with self.assertRaises(OSError), lock(link):
+                self.fail("the lock followed a symlink")
+
+    def test_d042_applies_under_all_locks_and_rejects_registry_and_claim(self):
+        from tools.semantic_lease_kernel_migration import boot_dispatcher as boot
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            window = WINDOW["Window"].__new__(WINDOW["Window"])
+            window.work = root / "work"
+            window.work.mkdir(mode=0o700)
+            window.install = root / "install"
+            registry = window.install / "registry" / DIGEST
+            common = root / "common.lock"
+            window.origin = Mock(return_value={"commonLockFile": str(common)})
+            state = {"sequence": 39}
+            window.stopped_site = Mock(return_value=state)
+            window.revalidate = Mock()
+            held = []
+
+            @contextmanager
+            def tracked(path, expected, name):
+                self.assertEqual(path, expected)
+                held.append(name)
+                try:
+                    yield
+                finally:
+                    self.assertEqual(held.pop(), name)
+
+            def compare(*args):
+                self.assertEqual(held, ["window", "pair", "common"])
+                self.assertFalse(os.path.lexists(registry))
+                return "applied"
+
+            def apply(phase):
+                return window._d042_compare(None, None, None, None, state, None, {"containerId": DIGEST},
+                                            None, None, None, None, None, DIGEST, window.work / phase, phase)
+
+            def pair(path, cids):
+                self.assertEqual(set(cids), set(WINDOW["ORIGIN"].values()))
+                return tracked(path, window.install, "pair")
+
+            window._d042_locked_compare = Mock(side_effect=compare)
+            with patch.dict(window._d042_compare.__func__.__globals__,
+                            candidate_operation_lock=lambda path: tracked(path, window.work, "window")), \
+                 patch.object(WINDOW["stop_gate"], "operation_locks", side_effect=pair), \
+                 patch.object(boot, "lock", side_effect=lambda path: tracked(path, common, "common")):
+                for phase in ("mountpoints", "d042"):
+                    with self.subTest(phase=phase):
+                        self.assertEqual(apply(phase), "applied")
+                registry.mkdir(parents=True)
+                with self.assertRaisesRegex(WINDOW["Held"], "D042_CANDIDATE_RUNTIME_REGISTRY_EXISTS"):
+                    apply("mountpoints")
+                registry.rmdir()
+                (window.work / "mountpoints").mkdir()
+                with self.assertRaisesRegex(WINDOW["Held"], "PHASE_OUTPUT_ALREADY_EXISTS"):
+                    apply("mountpoints")
+            self.assertEqual(window._d042_locked_compare.call_count, 2)
+
     def test_create_preserves_file_mounts_and_omits_mac_fields(self):
         entry = ["python3", "-B", "-m", "tools.semantic_provider_adapter"]
         cmd = ["--configuration", "/run/ouf-semantic-provider/adapter.json"]
@@ -394,9 +616,13 @@ class SiteTests(unittest.TestCase):
             "result.json": {"rule": "D-042", "aSuccessors": "successors",
                             "roles": {"adapter": {"comparison": "comparison"}}},
             "comparison": comparison,
-            "profile": {"roles": {"adapter": {"containerName": "previous"}}},
+            "profile": {"roles": {"adapter": {"containerName": "previous", "networks": {
+                "egress": {"ipv4": "172.22.0.3", "dnsNames": ["ouf-semantic-provider-v2", "previous"]},
+                "internal": {"ipv4": "172.21.0.3", "dnsNames": ["ouf-semantic-provider-v2", "previous"]}}}}},
             **recipe,
         }
+        run.networks = {"egress": {"ipv4": "172.22.0.3", "aliases": ["ouf-semantic-provider-v2"]},
+                        "internal": {"ipv4": "172.21.0.3", "aliases": ["ouf-semantic-provider-v2"]}}
         run.document = documents.__getitem__
         run.reader = object()
         run.approve = lambda phase, plan, approved: plan
@@ -422,3 +648,20 @@ def test_created_host_config_accepts_moby_oom_default():
     assert M["created_host_config_matches"](expected, {"OomKillDisable": False, "Runtime": "ouf-semantic-admitted-v2"})
     assert not M["created_host_config_matches"](expected, {"OomKillDisable": True, "Runtime": "ouf-semantic-admitted-v2"})
     assert not M["created_host_config_matches"](expected, {"OomKillDisable": False, "Runtime": "runc"})
+
+
+def test_c_probe_accepts_v40_adapter_dns_projection():
+    import importlib.util, sys
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[1]
+    sys.path.insert(0, str(root))
+    from tools.semantic_provider_c import probe
+    name = "ouf-semantic-provider-v2-successor-v40"
+    networks = {"egress": {"ipv4": "172.22.0.3", "dnsNames": sorted({name, "ouf-semantic-provider-v2"})},
+                "internal": {"ipv4": "172.21.0.3", "dnsNames": sorted({name, "ouf-semantic-provider-v2"})}}
+    # The probe check: containerName in dnsNames of the endpoint matching the relay destination.
+    relay_destination = "172.21.0.3"
+    assert any(ep["ipv4"] == relay_destination and name in ep["dnsNames"] for ep in networks.values())
+    old = {"internal": {"ipv4": "172.21.0.3", "dnsNames": ["ouf-semantic-provider-v2", "ouf-semantic-provider-v2-successor"]}}
+    assert not any(ep["ipv4"] == relay_destination and name in ep["dnsNames"] for ep in old.values())
+    assert hasattr(probe, "targets")

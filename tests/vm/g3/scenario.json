@@ -14,6 +14,7 @@
     "adapter-switch-return-resume": "same-boot",
     "adapter-switch-resume": "same-boot",
     "adapter-switch-quota": "same-boot",
+    "adapter-switch-mountpoints": "same-boot",
     "window-native-stage": "reset",
     "window-native-signed": "reset",
     "window-reboot-post-cas": "reset",
@@ -42,6 +43,13 @@
     "window-cut-after-driver-receipt": "clean"
   },
   "caseReceipts": {
+    "adapter-switch-mountpoints": {
+      "observe": false,
+      "pre": ["D115-D042-CONTAINERD", "D115-39-SIGNED", "D115-39-LIVE"],
+      "post": ["D115-STOP-39", "D115-IP-COEXISTENCE", "D115-D042-MOUNTPOINTS-ABSENT",
+               "D115-D042-MOUNTPOINTS-APPLIED", "D115-D042-MOUNTPOINTS-SEALED", "D115-D042-ACCEPTANCE",
+               "D115-SWITCH-40", "D115-D042-FIRST-START-40", "D115-D042-BIND-UID-10006", "D115-LEASE-40"]
+    },
     "adapter-switch-forward": {
       "observe": false,
       "pre": ["D115-39-SIGNED","D115-39-LIVE"],

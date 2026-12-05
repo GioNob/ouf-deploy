@@ -2,12 +2,20 @@ name: G3 VM qualification
 
 on:
   workflow_dispatch:
+    inputs:
+      mountpoints_only:
+        description: Run only the Docker 29.8.1 D-042 mountpoints scenario
+        type: boolean
+        default: false
   pull_request:
     paths:
       - '.github/workflows/g3-vm-qualification.yml'
       - 'tests/vm/**'
       - 'tests/test_g3_vm_harness.py'
       - 'tests/test_r3_g3_delivery.py'
+      - 'tests/test_r3_v40_window.py'
+      - 'scripts/prepare-r3-v40-window.py'
+      - 'tools/semantic_image_rootfs/docker_initlayer_main.go'
       - 'tests/test_semantic_provider_r3_adapter_transition.py'
       - 'tests/test_semantic_provider_quota_d107.py'
       - 'patches/r3-v40-adapter-transition.patch'
@@ -79,6 +87,7 @@ jobs:
           - g3/adapter-switch-return-resume
           - g3/adapter-switch-resume
           - g3/adapter-switch-quota
+          - g3/adapter-switch-mountpoints
           - g3/window-native-stage
           - g3/window-native-signed
           - g3/window-reboot-post-cas
@@ -108,17 +117,26 @@ jobs:
       SCENARIO: ${{ matrix.scenario }}
       APT_PACKAGES: qemu-system-x86 qemu-utils cloud-image-utils genisoimage debian-keyring acl
     steps:
+      - name: Select scenario
+        id: selected
+        run: |
+          if [[ '${{ inputs.mountpoints_only }}' != 'true' || "$SCENARIO" == g3/adapter-switch-mountpoints ]]; then
+            echo 'run=true' >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        if: steps.selected.outputs.run == 'true'
         with:
           persist-credentials: false
           fetch-depth: 1
       - name: Select ephemeral directories
+        if: steps.selected.outputs.run == 'true'
         shell: bash
         run: |
           mkdir -m 700 "$RUNNER_TEMP/g3-vm" "$RUNNER_TEMP/receipts"
           echo "VM_WORK=$RUNNER_TEMP/g3-vm" >> "$GITHUB_ENV"
           echo "VM_RESULTS=$RUNNER_TEMP/receipts" >> "$GITHUB_ENV"
       - name: Select hosted cache keys
+        if: steps.selected.outputs.run == 'true'
         id: cache_keys
         shell: bash
         run: |
@@ -127,25 +145,32 @@ jobs:
           echo "image=g3-vm-qcow2-$image_sha512" >> "$GITHUB_OUTPUT"
           echo "packages=g3-vm-deb-${ImageOS}-${ImageVersion}-$packages_sha256" >> "$GITHUB_OUTPUT"
       - name: Verify offline harness, delivery, observer and composer
+        if: steps.selected.outputs.run == 'true'
         run: |
           python3 -I -B -m unittest discover -s tests -p 'test_g3_vm_harness.py'
           python3 -I -B -m unittest discover -s tests -p 'test_g3_window_driver.py'
           python3 -I -B -m unittest discover -s tests -p 'test_r3_g3_delivery.py'
           sudo python3 -I -B -m unittest discover -s tests -p 'test_semantic_lease_kernel_g3_observer.py'
           python3 -I -B -m unittest discover -s tests -p 'test_semantic_lease_kernel_g3_site_composer.py'
+      - name: Verify mountpoint descriptors and window lock without sudo
+        if: matrix.scenario == 'g3/adapter-switch-mountpoints'
+        run: python3 -I -B -m unittest discover -s tests -p test_r3_v40_window.py -k SiteTests
       - name: Restore cloud image cache
+        if: steps.selected.outputs.run == 'true'
         id: cloud_image
         uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684
         with:
           path: ${{ env.VM_WORK }}/debian-13-generic-amd64.qcow2
           key: ${{ steps.cache_keys.outputs.image }}
       - name: Restore Ubuntu package cache
+        if: steps.selected.outputs.run == 'true'
         id: ubuntu_packages
         uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684
         with:
           path: ${{ env.VM_WORK }}/apt-cache/*.deb
           key: ${{ steps.cache_keys.outputs.packages }}
       - name: Prepare authenticated packages and cloud image
+        if: steps.selected.outputs.run == 'true'
         timeout-minutes: 20
         shell: bash
         run: |
@@ -175,25 +200,64 @@ jobs:
           if [[ -c /dev/kvm ]]; then sudo setfacl -m "u:$(id -un):rw" /dev/kvm; fi
           bash tests/vm/fetch-image.sh
       - name: Save verified cloud image cache
-        if: steps.cloud_image.outputs.cache-hit != 'true'
+        if: steps.selected.outputs.run == 'true' && steps.cloud_image.outputs.cache-hit != 'true'
         uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684
         with:
           path: ${{ env.VM_WORK }}/debian-13-generic-amd64.qcow2
           key: ${{ steps.cache_keys.outputs.image }}
       - name: Save Ubuntu package cache
-        if: steps.ubuntu_packages.outputs.cache-hit != 'true'
+        if: steps.selected.outputs.run == 'true' && steps.ubuntu_packages.outputs.cache-hit != 'true'
         uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684
         with:
           path: ${{ env.VM_WORK }}/apt-cache/*.deb
           key: ${{ steps.cache_keys.outputs.packages }}
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        if: matrix.scenario == 'g3/adapter-switch-mountpoints'
+        with:
+          repository: moby/moby
+          ref: 464cd50c3d9e92877d56940ea160de6fca7bea23
+          path: .inputs/moby
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        if: matrix.scenario == 'g3/adapter-switch-mountpoints'
+        with:
+          go-version: '1.26.3'
+          cache: false
+      - name: Stage pinned Engine, system containerd and independent init-layer tool
+        if: matrix.scenario == 'g3/adapter-switch-mountpoints'
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          archive="$VM_WORK/docker-29.8.1.tgz"
+          curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
+            https://download.docker.com/linux/static/stable/x86_64/docker-29.8.1.tgz --output "$archive"
+          printf '%s  %s\n' d8db66739d2e28d4933786d73e918d9be643a67fbd835db1bf740d650a259e70 "$archive" | sha256sum --check --strict -
+          containerd_asset=containerd-static-2.3.5-linux-amd64.tar.gz
+          containerd_url="https://github.com/containerd/containerd/releases/download/v2.3.5/$containerd_asset"
+          curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
+            "$containerd_url" --output "$VM_WORK/$containerd_asset"
+          curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
+            "$containerd_url.sha256sum" --output "$VM_WORK/$containerd_asset.sha256sum"
+          read -r containerd_sha256 _ < "$VM_WORK/$containerd_asset.sha256sum"
+          [[ "$containerd_sha256" =~ ^[0-9a-f]{64}$ ]]
+          printf '%s  %s\n' "$containerd_sha256" "$VM_WORK/$containerd_asset" | sha256sum --check --strict -
+          test "$(git -C .inputs/moby rev-parse HEAD)" = 464cd50c3d9e92877d56940ea160de6fca7bea23
+          mkdir .inputs/moby/ouf-initlayer
+          cp tools/semantic_image_rootfs/docker_initlayer_main.go .inputs/moby/ouf-initlayer/main.go
+          (cd .inputs/moby && go build -mod=vendor -trimpath -o "$VM_WORK/docker-initlayer" ./ouf-initlayer)
+          echo "VM_D042_ENGINE_ARCHIVE=$archive" >> "$GITHUB_ENV"
+          echo "VM_D042_CONTAINERD_ARCHIVE=$VM_WORK/$containerd_asset" >> "$GITHUB_ENV"
+          echo "VM_D042_CONTAINERD_SHA256=$containerd_sha256" >> "$GITHUB_ENV"
+          echo "VM_D042_INITLAYER=$VM_WORK/docker-initlayer" >> "$GITHUB_ENV"
       - name: Exercise guest scenario
+        if: steps.selected.outputs.run == 'true'
         timeout-minutes: 20
         run: bash tests/vm/run-scenario.sh "$SCENARIO"
       - name: Report checks
-        if: always()
+        if: always() && steps.selected.outputs.run == 'true'
         run: python3 tests/vm/receipts.py "$SCENARIO" "$VM_RESULTS" >> "$GITHUB_STEP_SUMMARY"
       - name: Upload evidence
-        if: always()
+        if: always() && steps.selected.outputs.run == 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: g3-vm-${{ strategy.job-index }}
