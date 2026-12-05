@@ -19,6 +19,9 @@ from receipts import boot_id, contract, receipt
 
 R2_FINALIZE_CASES = {"g3/window-native-signed", "g3/window-reboot-post-cas"}
 LIVE_LIFECYCLE = "g3/window-live-lifecycle"
+MOUNTPOINTS = "g3/adapter-switch-mountpoints"
+DOCKER_29_SHA256 = "d8db66739d2e28d4933786d73e918d9be643a67fbd835db1bf740d650a259e70"
+OFFLINE_CASES = {LIVE_LIFECYCLE, MOUNTPOINTS}
 DELIVERY_CASES = {"g3/nft-before-pointer-cas", "g3/window-native-stage", LIVE_LIFECYCLE} | R2_FINALIZE_CASES
 
 
@@ -54,13 +57,16 @@ def offline_base():
 
 
 @contextmanager
-def guest(work, results, *, offline=None):
+def guest(work, results, *, offline=None, mountpoints=False):
     key = work / "identity"
     run("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "g3-vm", "-f", key)
     config = (ROOT / "cloud-init.yml").read_text()
     if offline is not None:
         # The offline base contains its own Engine and guest packages.
         config = config.split("package_update:", 1)[0]
+    elif mountpoints:
+        # This case installs the pinned static Engine after SSH staging.
+        config = config.replace("  - docker.io\n", "  - iproute2\n")
     (work / "user-data").write_text(config.replace("@PUBLIC_KEY@", Path(str(key) + ".pub").read_text().strip()))
     (work / "meta-data").write_text("instance-id: g3-vm\nlocal-hostname: vmtest\n")
     run("cloud-localds", "seed.img", "user-data", "meta-data", cwd=work)
@@ -151,6 +157,7 @@ def stage_adapter_switch(destination, *, quota):
     # Copy the ordinary R3 delivery closure. The four variant controllers
     # come exclusively from the hash-checked D-115 preparer.
     roots = ("scripts/upgrade-semantic-provider-r3.py", "scripts/prepare-semantic-provider-b1-rootfs.py",
+             "scripts/prepare-r3-v40-window.py", "tools/semantic_application_cutover",
              "scripts/prepare-semantic-provider-b1-rootfs-v3.py", "tools/semantic_provider_r3",
              "tools/semantic_provider_operation", "tools/semantic_provider_routes", "tools/semantic_frame_compiler",
              "tools/semantic_runtime_v51", "tools/semantic_runtime_v51_install", "tools/semantic_runtime_v52",
@@ -158,11 +165,11 @@ def stage_adapter_switch(destination, *, quota):
              "tools/semantic_successor_recipes",
              "tools/semantic_b1b2_authority", "tools/semantic_b1b2_custody", "tools/semantic_authority_mandates",
              "tools/semantic_transaction_profiles", "tools/semantic_lease_kernel_migration",
-             "tools/semantic_provider_admission_v2", "tools/semantic_cohort_admission/cohort-draft/tools",
+             "tools/semantic_provider_admission_v2", "tools/semantic_cohort_admission/cohort-draft",
              "tools/semantic_image_rootfs", "tools/semantic_stopped_rootfs", "tools/semantic_lease_recovery")
     tracked = run("git", "-C", repo, "ls-files", "-z", "--", *roots, capture_output=True).stdout
     sources = {name: (repo / name).read_bytes().replace(b"\r\n", b"\n")
-               for name in tracked.decode().split("\0") if name.endswith(".py")}
+               for name in tracked.decode().split("\0") if name.endswith((".py", "/sources.json"))}
     sources.update(stage["candidate_sources"]())
     stage["write_sources"](delivery, sources)
     pin = run("git", "-C", repo, "rev-parse", "HEAD", capture_output=True).stdout.strip()
@@ -215,7 +222,14 @@ def scenario_run(scenario, work, results):
            "-o", "BatchMode=yes", "-o", "ConnectTimeout=4", "-o", "IdentitiesOnly=yes",
            "-o", "StrictHostKeyChecking=accept-new", "-o", f"UserKnownHostsFile={work}/known_hosts",
            "vmtest@127.0.0.1"]
-    kwargs = {"offline": offline_base()} if scenario == LIVE_LIFECYCLE else {}
+    engine_archive = os.environ.get("VM_D042_ENGINE_ARCHIVE") if scenario == MOUNTPOINTS else None
+    kwargs = {"offline": offline_base()} if scenario in OFFLINE_CASES and not engine_archive else {}
+    if engine_archive:
+        engine_archive = Path(engine_archive).resolve(strict=True)
+        with engine_archive.open("rb") as stream:
+            if hashlib.file_digest(stream, "sha256").hexdigest() != DOCKER_29_SHA256:
+                raise ValueError("VM_D042_ENGINE_ARCHIVE_HASH")
+        kwargs["mountpoints"] = True
     with guest(work, results, **kwargs) as (vm, boot_timeout):
         def probe(limit):
             if vm.poll() is not None:
@@ -241,6 +255,16 @@ def scenario_run(scenario, work, results):
         run(*ssh, "mkdir scenario && cd scenario && tar -xf -", input=data, timeout=60)
         run(*ssh, "cd scenario && sha256sum --strict -c -", input=manifest.encode(), timeout=30)
         (results / "scenario.sha256").write_text(manifest)
+        if engine_archive:
+            init = Path(os.environ["VM_D042_INITLAYER"]).resolve(strict=True)
+            for path, target in ((engine_archive, "docker-29.8.1.tgz"), (init, "docker-initlayer")):
+                with path.open("rb") as stream:
+                    digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                    stream.seek(0)
+                    run(*ssh, f"cd scenario && cat > {target} && echo '{digest}  {target}' | sha256sum -c -",
+                        stdin=stream, timeout=120)
+                with (results / "scenario.sha256").open("a") as hashes:
+                    hashes.write(f"{digest}  {target}\n")
 
         state = {}
 

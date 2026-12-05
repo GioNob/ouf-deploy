@@ -8,9 +8,12 @@ install -d -m 0700 /var/lib/g3-vm
 cp -R -- source /var/lib/g3-vm/
 case "$1" in
     adapter-switch-*)
+        if [[ "$1" == adapter-switch-mountpoints && -f docker-29.8.1.tgz ]]; then
+            bash mountpoints-engine.sh
+        fi
         cp -R -- adapter-switch-controllers adapter-switch-inputs adapter-switch-sources adapter-switch-g2-sources /var/lib/g3-vm/
         chmod -R go-rwx /var/lib/g3-vm/adapter-switch-controllers
-        install -m 0600 adapter_switch*.py fixture_image.py observe.py signing.py live_observer.py plan_trace.py \
+        install -m 0600 adapter_switch*.py mountpoints_runtime.py fixture_image.py observe.py signing.py live_observer.py plan_trace.py \
             adapter-switch-commit /var/lib/g3-vm/
         exec python3 -I -B /var/lib/g3-vm/adapter_switch.py pre "$1" > pre.json ;;
     window-live-lifecycle)

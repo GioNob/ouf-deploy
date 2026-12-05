@@ -206,6 +206,7 @@ def create(data, role, image, variant, networks, native):
         "Image": docker("image", "inspect", "--format", "{{.Id}}", image),
         "Cmd": entry, "Labels": {D.LABEL: uuid.uuid4().hex}, "User": launch["manifest"]["user"],
         "HostConfig": {"Runtime": RUNTIME, "RestartPolicy": {"Name": "no"},
+                       "ReadonlyRootfs": launch["manifest"]["readOnlyRoot"],
                        "NetworkMode": f"vm-{nics[0]['bridge']}",
                        "Mounts": [private_bind(mount) for mount in launch["manifest"]["mounts"]]},
         "NetworkingConfig": {"EndpointsConfig": endpoints},
@@ -737,7 +738,11 @@ def main(phase, case):
 
     try:
         api.need(command("hostname") == "vmtest" and os.geteuid() == 0, "VM_D115_DISPOSABLE_GUEST_REQUIRED")
-        if phase == "pre":
+        if case == "adapter-switch-mountpoints":
+            from adapter_switch_mountpoints import run
+
+            run(phase, details, check)
+        elif phase == "pre":
             WORK.mkdir(mode=0o700)
             shutil.copyfile(ROOT / "adapter-switch-commit", WORK / "baseline-commit")
             configure_baseline(case == "adapter-switch-quota", details)

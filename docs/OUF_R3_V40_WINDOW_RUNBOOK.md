@@ -279,6 +279,7 @@ Ripetere queste due chiamate per **una fase per volta** con la relativa decision
 |---|---|---|
 | `a2` | `SEMANTIC_PROVIDER_PREPARATION_A_STAGED` | Nuovo CID, transazioni distinte, peer Semantic osservato sul profilo previsto, riga southbound firmata e conservata. |
 | `recipe` | `V40_RECIPE_PREPARED` | Quattro hash di ricetta, CID nuovo, hash policy uguale alla ricevuta CREATE. |
+| `mountpoints` | `V40_MOUNTPOINTS_PREPARED` | Necessario sul CID nuovo con upper intatto e destinazioni OCI assenti. Verificare snapshot, sigillo iniziale e soli nodi previsti dalla ricetta. |
 | `d042` | `SEMANTIC_PROVIDER_B1_ROOTFS_EVIDENCE_PREPARED` | Due aspettative offline coincidenti con CI, CID e image ID fissati, `nodeViewMatches`, elenco dei soli ancestor approvati per l'eventuale correzione a 0711. Conservare `adapter-comparison.json` con sigillo effettivo uguale al sigillo letto. |
 
 ```bash
@@ -289,6 +290,120 @@ record "$phase.apply" "$expected" prepare "$phase" apply "$approved"
 ```
 
 Con `HELD` o risposta incerta conservare claim, ricevute, partial e log. Se la CREATE può essere partita, rileggere il **nome riservato** e confrontare CID, label, stato e immagine col claim. Una creazione osservata senza ricevuta richiede riconciliazione del responsabile prima di un altro plan. La fase D-042 può aver corretto modi prima di un errore, quindi rileggere anche mount e file incrementali `chmod-*.json`.
+
+#### Ripresa del 5 dicembre dopo `POST_CREATE_MOUNTPOINT_NOT_IN_UPPER`
+
+Il CREATE Docker storico usa `--mount`, la forma CLI di `HostConfig.Mounts`.
+A2 rilegge la coppia e B1 v1 legge lo snapshot via export. Il runbook v2
+del 15 novembre usa invece i bundle OCI conservati nell'epoca 2 di entrambi
+i CID. Il runtime passa da `runc create` e osserva il task prima di
+`runc start`. Perciò `StartedAt` a zero è compatibile con uno snapshot
+già popolato. La fixture storica riproduce esattamente questa transizione
+con uno start Docker respinto dopo `runc create` e la rimozione del task.
+Il codice prova il meccanismo. La causale esatta del diniego VPS di novembre
+richiede il journal privato dell'epoca. [Ricevuta operatore del cutover iniziale](../evidence/semantic-provider-cutover-d-operator-20261111.json) · [CREATE storico](../scripts/create-provider-v2-stopped.py) · [A2](OUF_SEMANTIC_PROVIDER_A2_20261113.md) · [B1 v1](OUF_SEMANTIC_PROVIDER_B1_ROOTFS_20261113.md) · [D-040, bundle epoca 2](../ops/vps/b1-rootfs-v2.sh) · [Runtime](../tools/semantic_runtime_v52/semantic_provider_docker_runtime_v52.py) · [Fixture nativa](../tests/test_prepare_semantic_provider_b1_rootfs_v3.py)
+
+Nella v40 sospesa il CID è rimasto al solo CREATE Docker. La diagnosi
+dell'operatore ha rilevato i cinque target e l'antenato assenti da
+immagine, vista Engine e upper. `mountpoints` materializza sullo snapshot
+gli stessi nodi vuoti prima di D-042, con i modi finali approvati
+(`root:root`, file 0600, directory antenata 0711). Il plan verifica
+immagine, vista Engine, upper intatto e ricetta vincolata al CID.
+`mountpoints` e `d042` acquisiscono il lock sull'inode della directory
+privata `$W`. Gli apply acquisiscono anche i lock v52 dei due CID 39 e
+quello del coordinatore, poi verificano testa 39, quiescenza e assenza di
+`registry/<CID40>`. L'apply `mountpoints` legge il mount ID
+dal descrittore della radice e lo confronta con il mount esposto
+dall'Engine. Mantiene aperto il descrittore fino all'ultima verifica,
+attraversa gli antenati con `O_NOFOLLOW` e crea i nodi in modo esclusivo
+e relativo al descrittore. Verifica che la vista sia scrivibile e priva
+di submount e consuma il claim prima della prima creazione.
+Un nuovo export passa al `compare_role` D-042 v3 integrale. I tre sigilli
+del nodo, della vista e del risultato effettivo devono coincidere. La
+preparazione lascia `ReadonlyRootfs=true` e il CID `created`, PID 0 e
+`StartedAt` a zero. [Regola D-042](OUF_SEMANTIC_PROVIDER_MOUNTPOINT_0711.md) · [Preparatore v40](../scripts/prepare-r3-v40-window.py)
+
+1. Ripetere solo il comando di consegna del §2.1 dal checkout approvato
+   con la correzione, usando `record delivery-d042` e destinazione nuova
+   `$W/delivery-d042`. Usare gli stessi controller dello ZIP già verificato
+   e gli stessi flag del book di stop. Verificare che `controllerBaseCommit`
+   coincida con quello della consegna originale. Impostare
+   `D="$W/delivery-d042"` e `delivery_sha` dalla nuova ricevuta, poi eseguire
+   `closure`. Conservare la consegna precedente, `W`, `site`, `site_sha` e
+   gli input originari.
+2. Rileggere testa e wrapper 39, due epoche terminali e lease
+   `QUIESCED/false`. Verificare il CID e l'immagine in `$W/create/result.json`
+   e il legame con `$W/a2` e `$W/recipe`. Conservare il log del primo plan
+   D-042 e verificare che `$W/mountpoints` e `$W/d042` siano assenti. Le
+   ricevute di stop, CREATE, A2 e ricetta sono il punto di ripresa.
+3. Eseguire il nuovo plan `mountpoints` e verificare esattamente
+   `run/ouf-semantic-provider` a 0711 e i cinque file a 0600
+   (`adapter.json`, `provider-receipt.key`, `server.crt`, `server.key`,
+   `trust-bundle.pem`). Approvare il digest e applicare una volta.
+4. Verificare `$W/mountpoints/result.json` e il relativo confronto, poi
+   eseguire un nuovo plan D-042 con un nome di log libero. Approvare quel
+   digest, verificare il sigillo finale e riprendere da B1 al §3.
+
+```bash
+record mountpoints.plan PLAN_READY prepare mountpoints plan
+plan_id mountpoints.plan
+# Approvazione della materializzazione sul CID già creato.
+eq "$approved" "$(plan_id mountpoints.plan)"
+record mountpoints.apply V40_MOUNTPOINTS_PREPARED prepare mountpoints apply "$approved"
+record d042-resume.plan PLAN_READY prepare d042 plan
+plan_id d042-resume.plan
+# Approvazione separata del nuovo piano D-042.
+eq "$approved" "$(plan_id d042-resume.plan)"
+record d042-resume.apply SEMANTIC_PROVIDER_B1_ROOTFS_EVIDENCE_PREPARED prepare d042 apply "$approved"
+```
+
+Con un parziale `$W/mountpoints`, conservare la directory e riconciliare il
+claim, lo stato Docker e lo snapshot. Un apply senza ricevuta di successo
+blocca D-042. Il precedente digest del piano non è riutilizzabile.
+I lock coordinano v52 e i controller R3. Le operazioni Docker eseguite
+direttamente da un amministratore restano fuori da questa esclusione.
+
+#### Prova G3 dei mountpoint
+
+Il workflow **G3 VM qualification** include `g3/adapter-switch-mountpoints`.
+Per eseguire il solo caso dalla revisione pubblicata, scegliere
+`mountpoints_only` nel dispatch oppure lanciare il comando seguente.
+
+```bash
+gh workflow run g3-vm-qualification.yml --ref <ramo> -f mountpoints_only=true
+```
+
+Il job usa l'archivio ufficiale Docker 29.8.1 verificato per SHA-256, con
+containerd e runc inclusi, e compila `docker-initlayer` dal commit Moby
+`464cd50c3d9e92877d56940ea160de6fca7bea23`. Nel guest scrive
+`"features": {"containerd-snapshotter": true}` in `/etc/docker/daemon.json`.
+Pre e post verificano Engine `29.8.1/464cd50`, driver `overlayfs` di
+containerd e corrispondenza tra runc su disco e il componente dichiarato
+dall'Engine. Le ricevute registrano versione, commit e hash osservati.
+
+Per una prova senza rete serve una base qcow2 standalone amd64 già
+preparata con gli stessi componenti, l'opzione snapshotter attiva,
+BusyBox, OpenSSL, iproute2, util-linux, nftables, Python 3 e il
+`docker-initlayer` fissato.
+Il banco richiede QEMU, cloud-localds e OpenSSH.
+
+```bash
+VM_WORK=/path/to/work VM_RESULTS=/path/to/receipts \
+VM_LIFECYCLE_IMAGE=/path/to/containerd.qcow2 VM_LIFECYCLE_IMAGE_SHA256=SHA256_ATTESO \
+bash tests/vm/run-scenario.sh g3/adapter-switch-mountpoints
+```
+
+In `post.json` verificare sullo stesso CID il diniego iniziale
+`POST_CREATE_MOUNTPOINT_NOT_IN_UPPER`, i risultati
+`V40_MOUNTPOINTS_PREPARED` e `SEMANTIC_PROVIDER_B1_ROOTFS_EVIDENCE_PREPARED`,
+poi l'epoca 1 `STARTED` del runtime v52 sotto autorizzazione firmata.
+`firstStart.nodeObservation.rootfsSeal` deve essere uguale al sigillo
+D-042. L'applicazione BusyBox verifica la lettura del bind sintetico e
+riporta UID 10006. Il broker e il driver del guest vincolano il sigillo
+alla firma e al task creato. Il test copre mountpoint, sigillo e primo
+avvio OCI. Peer, rete, lease applicativo e switch di produzione restano
+fuori dal perimetro di questo caso. La ricevuta nativa è ancora da acquisire.
+[Caso G3](../tests/vm/g3/adapter_switch_mountpoints.py) · [Runtime del guest](../tests/vm/g3/mountpoints_runtime.py)
 
 ## 3. B1 rev. 6 e firma v5.1
 
