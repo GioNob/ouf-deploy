@@ -39,7 +39,7 @@ def read_blob(repo, revision, path):
     return blob
 
 
-def candidate_sources(repo, candidate, baseline):
+def candidate_sources(repo, candidate, baseline, historical_repo=None):
     revision = candidate["sourceCommit"]
     if git(repo, "cat-file", "-t", revision) != b"commit\n":
         raise ValueError(f"{revision}: expected a Gateway commit")
@@ -55,7 +55,7 @@ def candidate_sources(repo, candidate, baseline):
         if path in overrides:
             runtime[path] = read_blob(repo, revision, path)
         else:
-            blob = read_blob(repo, baseline["sourceCommit"], path)
+            blob = read_blob(historical_repo or repo, baseline["sourceCommit"], path)
             if digest(blob) != expected:
                 raise ValueError(f"{path}: historical source SHA-256 mismatch")
             runtime[path] = blob
@@ -63,6 +63,19 @@ def candidate_sources(repo, candidate, baseline):
         path: read_blob(repo, revision, path) for path in candidate["verificationSources"]
     }
     return runtime, verification
+
+
+def source_hashes(candidate, runtime, verification):
+    return {
+        "runtimeOverrides": {path: digest(runtime[path]) for path in candidate["runtimeOverrides"]},
+        "verificationSources": {path: digest(blob) for path, blob in verification.items()},
+    }
+
+
+def verify_hashes(candidate, hashes):
+    for group, files in hashes.items():
+        if candidate[group] != files:
+            raise ValueError(f"{group}: candidate SHA-256 missing or mismatched; review --print-hashes")
 
 
 def write_sources(root, runtime):
@@ -98,17 +111,11 @@ def main():
     baseline = json.loads((RELEASES / candidate["baselineManifest"]).read_bytes())
     try:
         runtime, verification = candidate_sources(args.gateway.resolve(), candidate, baseline)
-        hashes = {
-            "runtimeOverrides": {path: digest(runtime[path]) for path in candidate["runtimeOverrides"]},
-            "verificationSources": {path: digest(blob) for path, blob in verification.items()},
-        }
+        hashes = source_hashes(candidate, runtime, verification)
         if args.print_hashes:
             print(json.dumps(hashes, indent=2))
             return 0
-        for group, files in hashes.items():
-            for path, observed in files.items():
-                if candidate[group][path] != observed:
-                    raise ValueError(f"{path}: candidate SHA-256 missing or mismatched; review --print-hashes")
+        verify_hashes(candidate, hashes)
         status = run_keyword_suite(runtime, verification[FIXTURE])
         if status == 0 and args.stage_sources is not None:
             args.stage_sources.mkdir()

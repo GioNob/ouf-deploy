@@ -1,0 +1,189 @@
+name: R3 v40 adapter image
+on:
+  workflow_dispatch:
+    inputs:
+      base_run_id:
+        description: Run ID in ouf-deploy holding the retained adapter archive
+        required: true
+        type: string
+      base_artifact_id:
+        description: Artifact ID containing adapter.image.tar.gz at its root
+        required: true
+        type: string
+permissions:
+  contents: read
+  actions: read
+  id-token: write
+  attestations: write
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
+        with:
+          persist-credentials: false
+      - name: Validate coordinates and read the committed source pins
+        id: pins
+        env:
+          BASE_RUN: ${{ inputs.base_run_id }}
+          BASE_ARTIFACT: ${{ inputs.base_artifact_id }}
+        run: |
+          [[ "$BASE_RUN" =~ ^[1-9][0-9]{0,19}$ && "$BASE_ARTIFACT" =~ ^[1-9][0-9]{0,19}$ ]]
+          candidate=$(jq -er '.sourceCommit | select(test("^[0-9a-f]{40}$"))' releases/provider-r3-v40-adapter-sources.json)
+          baseline=$(jq -er '.sourceCommit | select(test("^[0-9a-f]{40}$"))' releases/provider-v2-runtime-sources.json)
+          printf 'candidate=%s\nbaseline=%s\n' "$candidate" "$baseline" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
+        with:
+          repository: GioNob/ouf-api-gateway
+          ref: ${{ steps.pins.outputs.candidate }}
+          fetch-depth: 2
+          path: .inputs/gateway-v40
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
+        with:
+          repository: GioNob/ouf-api-gateway
+          ref: ${{ steps.pins.outputs.baseline }}
+          path: .inputs/gateway-v2
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          run-id: ${{ inputs.base_run_id }}
+          artifact-ids: ${{ inputs.base_artifact_id }}
+          github-token: ${{ github.token }}
+          path: .inputs/base
+          merge-multiple: true
+      - name: Assemble and verify the OCI archive
+        env:
+          BASE_RUN: ${{ inputs.base_run_id }}
+          BASE_ARTIFACT: ${{ inputs.base_artifact_id }}
+        run: |
+          python3 -B -m unittest discover -s tests -p test_r3_v40_adapter_image.py
+          python3 -B scripts/build-r3-v40-adapter-image.py build .inputs/gateway-v40 .inputs/gateway-v2 \
+            .inputs/base/adapter.image.tar.gz candidate
+          python3 -B scripts/build-r3-v40-adapter-image.py verify candidate
+          jq -n --arg run "$BASE_RUN" --arg artifact "$BASE_ARTIFACT" --arg sha "$GITHUB_SHA" \
+            --arg ref "$GITHUB_REF" --arg build "$GITHUB_RUN_ID" --arg attempt "$GITHUB_RUN_ATTEMPT" \
+            '{baseRunId:$run,baseArtifactId:$artifact,sourceCommit:$sha,sourceRef:$ref,runId:$build,runAttempt:$attempt}' \
+            > candidate/producer.json
+          cp releases/provider-r3-v40-adapter-sources.json releases/provider-v2-runtime-sources.json \
+            releases/provider-r3-v40-adapter-d115-handoff.json candidate/
+          python3 -B scripts/stage-r3-v40-adapter-controllers.py candidate/controllers
+      - name: Test the loaded archive with the pinned Semantic keyword fixture
+        run: |
+          python3 -m pip --disable-pip-version-check install --only-binary=:all: --no-deps \
+            --target "$RUNNER_TEMP/r3-v40-pytest" pytest==8.4.2 iniconfig==2.1.0 packaging==25.0 \
+            pluggy==1.6.0 pygments==2.19.2
+          python3 -B scripts/build-r3-v40-adapter-image.py test-image candidate "$RUNNER_TEMP/r3-v40-pytest"
+          docker --host unix:///var/run/docker.sock version --format '{{json .Server}}' > candidate/ci-engine.json
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
+        with:
+          repository: opencontainers/umoci
+          ref: 1c44d6f2f9e4b50f5d2a99463f540acf9915dd47
+          path: .inputs/umoci
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
+        with:
+          repository: moby/moby
+          ref: 464cd50c3d9e92877d56940ea160de6fca7bea23
+          path: .inputs/moby
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version: '1.26.3'
+          cache: false
+      - name: Build the reference unpacker and historical Engine init-layer tool
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          test "$(git -C .inputs/umoci rev-parse HEAD)" = 1c44d6f2f9e4b50f5d2a99463f540acf9915dd47
+          test "$(git -C .inputs/moby rev-parse HEAD)" = 464cd50c3d9e92877d56940ea160de6fca7bea23
+          (cd .inputs/umoci && go mod verify && go build -trimpath -o "$RUNNER_TEMP/umoci" ./cmd/umoci)
+          mkdir .inputs/moby/ouf-initlayer
+          cp tools/semantic_image_rootfs/docker_initlayer_main.go .inputs/moby/ouf-initlayer/main.go
+          (cd .inputs/moby && go build -mod=vendor -trimpath -o "$RUNNER_TEMP/docker-initlayer" ./ouf-initlayer)
+      - name: Compute the offline D-042 seal inputs with the original sealer
+        run: |
+          root=$(sudo mktemp -d /root/ouf-r3-v40.XXXXXXXX)
+          source=tools/semantic_cohort_admission/cohort-draft
+          sudo install -d -m 700 "$root/source/tools" "$root/source/scripts" "$root/output"
+          sudo install -m 600 "$source"/tools/*.py "$root/source/tools/"
+          sudo install -m 600 "$source"/scripts/*.py "$root/source/scripts/"
+          sudo install -m 600 "$source/sources.json" "$root/source/sources.json"
+          sudo install -m 600 tools/semantic_image_rootfs/prepare_provider_image_rootfs.py "$root/prepare.py"
+          sudo install -m 600 candidate/adapter.image.tar.gz "$root/adapter.image.tar.gz"
+          sudo install -m 700 "$RUNNER_TEMP/umoci" "$RUNNER_TEMP/docker-initlayer" "$root/"
+          sudo /usr/bin/python3 -I -B "$root/prepare.py" \
+            --archive "$root/adapter.image.tar.gz" --output "$root/output" --source "$root/source" \
+            --archive-sha256 "$(jq -er .archiveSha256 candidate/image.json)" \
+            --manifest-digest "$(jq -er .manifestDigest candidate/image.json)" \
+            --config-digest "$(jq -er .configDigest candidate/image.json)" \
+            --umoci "$root/umoci" --umoci-sha256 "$(sha256sum "$RUNNER_TEMP/umoci" | cut -d' ' -f1)" \
+            --source-manifest-sha256 "$(sha256sum "$source/sources.json" | cut -d' ' -f1)" \
+            --docker-init-tool "$root/docker-initlayer" \
+            --docker-init-sha256 "$(sha256sum "$RUNNER_TEMP/docker-initlayer" | cut -d' ' -f1)" \
+            --engine-commit 464cd50c3d9e92877d56940ea160de6fca7bea23
+          for receipt in expected-rootfs.json expected-docker-rootfs.json; do
+            sudo cat "$root/output/$receipt" > "candidate/$receipt"
+          done
+      - name: Generate the adapter SPDX inventory from the exact archive
+        run: |
+          curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 --max-time 120 \
+            https://github.com/anchore/syft/releases/download/v1.54.0/syft_1.54.0_linux_amd64.tar.gz \
+            -o "$RUNNER_TEMP/syft.tar.gz"
+          printf '%s  %s\n' 54a87372498168b2d033e876fd41fa4e8035b872699e525a57046e1f2f09c860 \
+            "$RUNNER_TEMP/syft.tar.gz" | sha256sum --check --strict
+          tar -xzf "$RUNNER_TEMP/syft.tar.gz" -C "$RUNNER_TEMP" syft
+          gzip -dc candidate/adapter.image.tar.gz > "$RUNNER_TEMP/adapter.tar"
+          sudo env SYFT_CHECK_FOR_APP_UPDATE=false unshare --net -- "$RUNNER_TEMP/syft" scan \
+            "oci-archive:$RUNNER_TEMP/adapter.tar" --quiet -o spdx-json > candidate/adapter.spdx.json
+          jq -e '.spdxVersion == "SPDX-2.3" and (.packages | length > 0)' candidate/adapter.spdx.json
+      - name: Freeze the archive and qualification evidence
+        run: |
+          find candidate -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum > "$RUNNER_TEMP/r3-v40-subjects"
+          (cd candidate && sed 's/  candidate\//  /' "$RUNNER_TEMP/r3-v40-subjects" > SHA256SUMS)
+          printf '%s  candidate/SHA256SUMS\n' "$(sha256sum candidate/SHA256SUMS | cut -d' ' -f1)" \
+            >> "$RUNNER_TEMP/r3-v40-subjects"
+          cp "$RUNNER_TEMP/r3-v40-subjects" r3-v40-subjects.sha256
+      - name: Attest the archived OCI bytes and linked evidence
+        id: provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-checksums: r3-v40-subjects.sha256
+          create-storage-record: false
+      - name: Attest SPDX for the same archive
+        id: sbom
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-path: candidate/adapter.image.tar.gz
+          sbom-path: candidate/adapter.spdx.json
+          create-storage-record: false
+      - name: Verify the hosted signer and exact subjects
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PROVENANCE: ${{ steps.provenance.outputs.bundle-path }}
+          SBOM: ${{ steps.sbom.outputs.bundle-path }}
+        run: |
+          (cd candidate && sha256sum --check --strict SHA256SUMS)
+          mkdir candidate/attestations
+          cp "$PROVENANCE" candidate/attestations/provenance.json
+          cp "$SBOM" candidate/attestations/adapter-sbom.json
+          flags=(--repo "$GITHUB_REPOSITORY" --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/r3-v40-adapter-image.yml"
+                 --source-digest "$GITHUB_SHA" --source-ref "$GITHUB_REF" --deny-self-hosted-runners --format json)
+          for name in adapter.image.tar.gz SHA256SUMS; do
+            gh attestation verify "candidate/$name" "${flags[@]}" --bundle "$PROVENANCE" \
+              > "candidate/attestations/$name.verification.json"
+          done
+          gh attestation verify candidate/adapter.image.tar.gz "${flags[@]}" --bundle "$SBOM" \
+            --predicate-type https://spdx.dev/Document/v2.3 > candidate/attestations/adapter-sbom-verification.json
+          jq '{archiveSha256, manifestDigest, configDigest, imageId, imageIdKind, tests}' candidate/keyword.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: r3-v40-adapter-${{ github.run_id }}-${{ github.run_attempt }}
+          path: candidate/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30

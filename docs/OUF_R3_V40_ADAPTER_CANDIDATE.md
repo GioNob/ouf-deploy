@@ -83,12 +83,50 @@ Nel run 47478877685 i quattro casi hanno superato il lease della 39. La fixture 
 
 `compose-site` si è fermato alla riga 2796 della traccia per il PID 5856. I log locali riportano solo il numero. La diagnostica ora mostra la struttura oscurata della riga non classificata. Il nuovo esito dei cinque casi guest resta da acquisire.
 
+## Filiera dell’adapter storico
+
+| Fase | Riscontro |
+|---|---|
+| Produttore | `GioNob/ouf-semantic-registry`, `semantic-image-remediation.yml`, `refs/pull/26/merge`, merge `0a1b4460c52c74cefe806286f043f71cbf5a5647` nella ricevuta di provenance. Il merge sintetico manca nella copia locale. La ricetta è leggibile sul commit della branch conservato `ae099d218d0b453af4f5aa4f9a15aebfb7ca705b`. |
+| Ricette | Il job `compatible-image-scan` usa il candidato `alpine-ubuntu-source-fixed` e invoca `tests/run_semantic_image_remediation.py`. Il primo packaging usa il checkout Gateway `c0b1f97bdb1fbcd6a88117dea6520ea9c322f265`, `tests/test_semantic_provider_container.py` e `Dockerfile.semantic-provider`. La ricetta mette cinque moduli in `/app/tools` sulla base Python 3.13 Alpine fissata per digest. `Dockerfile.semantic-provider-source-fixed` nel Registry applica il pacchetto custom zlib e ripristina l’utente `10006:10006`. |
+| Archivio | `tests/scan_semantic_image_remediation.py` esporta e inventaria l’immagine. Il runner comprime il tar Docker in `generated/alpine-ubuntu-source-fixed/adapter.image.tar.gz` e lo conserva in `image-remediation-alpine-ubuntu-source-fixed-<run_id>`. ZIP sorgente SHA-256 `2cdd7a73c1fc2a710f1e6604eb6cab2988492e4c45b5252defffa9832b91d9d0`. Subject dell’adapter SHA-256 `8301649b854a01d0306fabb14a5f93dd08eb4b1df98c2af356c0c84773821207`. |
+| Attestazioni e lettura | `actions/attest` firma SLSA provenance sui checksum e SPDX 2.3 sul subject dell’archivio. I bundle e i readback sono sotto `attestations/`. Il config `sha256:62e066bd021f386291f5de21ce0e1f9e67904a74b4146326070c7784493ad320` è legato al subject dalla ricevuta del pacchetto. La lettura Engine lega il manifest `sha256:277dcefd4744c244f4f6f23f8969f3d0acd64369e2ff1bd67594955c4ca7fbbc` all’image ID del sito. |
+
+[Workflow storico](https://github.com/GioNob/ouf-semantic-registry/blob/ae099d218d0b453af4f5aa4f9a15aebfb7ca705b/.github/workflows/semantic-image-remediation.yml) · [Dockerfile Gateway](https://github.com/GioNob/ouf-api-gateway/blob/c0b1f97bdb1fbcd6a88117dea6520ea9c322f265/Dockerfile.semantic-provider) · [Dockerfile di remediation](https://github.com/GioNob/ouf-semantic-registry/blob/ae099d218d0b453af4f5aa4f9a15aebfb7ca705b/Dockerfile.semantic-provider-source-fixed) · [Revisione storica](../releases/PROVIDER_V2_IMAGE_REVIEW_DRAFT_20261008.md) · [Binding attestato](../evidence/provider-v2-attested-archive-binding-20261008.json) · [Identità Engine](../evidence/discovery-provider-v2-adapter-identity-target-20261008.json)
+
+## Build v40 su GitHub Actions
+
+Il workflow `R3 v40 adapter image` gira su `ubuntu-24.04`. Il produttore controlla gli hash dell’archivio base e dei blob Git, preserva i layer storici esatti e aggiunge un layer con i cinque file di runtime previsti da `Dockerfile.semantic-provider`. Il boundary proviene da `cbe3d625`, gli altri quattro moduli da `ace683b1`. I restanti blob del manifesto vengono verificati come parte della chiusura sorgente. Il nuovo config eredita lo startup storico e lega la revisione e gli hash dei sorgenti. Il verificatore rilegge l’archivio, controlla blob, diff ID, manifest, config, indice OCI, indice Docker e contenuto del layer aggiunto. Docker carica quegli stessi byte e la prova usa l’ID letto dal runner, con il filesystem in sola lettura e rete disabilitata. Monta soltanto la fixture e le dipendenze pure Python del test. [Workflow](../.github/workflows/r3-v40-adapter-image.yml) · [Ricetta OCI e verificatore](../scripts/build-r3-v40-adapter-image.py) · [Driver nella candidata](../tests/r3_v40_keyword_in_image.py)
+
+Dopo aver pubblicato la revisione approvata e reso il workflow disponibile sul ramo predefinito, selezionare la ref reviewata al dispatch. Fornire run ID e artifact ID di `ouf-deploy` contenenti, alla radice dell’artifact, l’originale `adapter.image.tar.gz` con SHA-256 `8301649b…`. Se l’artifact storico è scaduto, il custode ripubblica gli stessi byte da una copia conservata. Le coordinate del trasporto entrano nella ricevuta CI. La build richiede che i due commit Gateway siano leggibili dal runner.
+
+```bash
+gh workflow run r3-v40-adapter-image.yml --repo GioNob/ouf-deploy --ref "$REVIEWED_REF" \
+  -f base_run_id="$BASE_RUN_ID" -f base_artifact_id="$BASE_ARTIFACT_ID"
+```
+
+Il run riuscito pubblica `r3-v40-adapter-<run_id>-<run_attempt>`.
+
+| Payload | Contenuto |
+|---|---|
+| `adapter.image.tar.gz`, `image.json` | Archivio OCI gzip con indice Docker, SHA-256 dell’archivio, digest OCI manifest/config, diff ID e lineage sorgente/base. |
+| `keyword.json`, `keyword-junit.xml`, `ci-engine.json` | Image ID osservato e tipo di ID nello store del runner, 44 casi con cinque query della fixture Semantic #75, 16 alterazioni respinte e test del relay. |
+| `expected-rootfs.json`, `expected-docker-rootfs.json` | Sigillo offline dell’immagine ricostruita con umoci e sigillo dopo init-layer del commit Moby `464cd50c`. Il sealer v1 è quello di D-042. Il CID candidato e il sigillo effettivo dopo CREATE si misurano col confronto D-042 sul nodo. |
+| `controllers/`, `provider-r3-v40-adapter-d115-handoff.json` | Controller preparati con la patch fissata e distinta degli input di sito per creazione, A2, confronto D-042, ricetta B1 rev. 6 e acceptance v5.1. |
+| `SHA256SUMS`, `adapter.spdx.json`, `attestations/` | Checksum, inventario SPDX 2.3, bundle GitHub OIDC per SLSA provenance e SBOM, verifiche del produttore per l’archivio e l’elenco hash. |
+
+Verifiche locali ripetibili con un clone Gateway già disponibile e senza rete.
+
+```bash
+python3 -B -m unittest discover -s tests -p test_r3_v40_adapter_image.py -v
+python3 -B -m unittest discover -s tests -p test_vps_workflows_manual_only.py -v
+python3 -B tests/r3_v40_adapter_keyword.py /percorso/ouf-api-gateway --print-hashes
+```
+
 ## Prima della finestra
 
-| Lavoro residuo | Stima operativa |
-|---|---:|
-| Build CI adapter, attestazione e digest OCI manifest/config, test keyword dentro l’immagine | 2–3 h |
-| Qualifica su Engine equivalente o VM, comprese coesistenza IP a container fermi, stop di entrambi i ruoli, rinnovo lease, D-107 se presente e ritorno dopo start parziale | 3–6 h |
-| Readback della testa 39, mount e sequenze libere, raccolta A2/B1/D-042 e acceptance v5.1, generazione e review dei book, approvazioni | 1–3 h |
-
-La preparazione richiede **6–12 ore** e la finestra **1–2 ore**, esclusi coda CI e tempi di approvazione. L’operatore approva immagine e profilo, riserva nome e transazione della creazione, autorizza firma installer, finestra e digest dei plan. In finestra verificare la coppia selezionata e il rinnovo, eseguire sonda C e query multi-parola di Semantic #75 con provenienza dei risultati. Nel profilo D-107 eseguire anche le sonde POST e GET. Le verifiche locali esercitano contratti e letture simulate. Engine, firme e risultato applicativo sul sito sono ancora da qualificare.
+1. Verificare i bundle con `gh attestation verify` legando repository, workflow, ref e SHA approvati. Confrontare `SHA256SUMS`, manifest, config e ID sullo store previsto e approvare i byte e il profilo esatti. Il log VM verde di PR #271 indicato dall’owner riguarda il comportamento D-115 con la coppia di fixture. L’archivio v40 reale deve ancora passare la build e la prova nel runner.
+2. Rileggere la testa OPERATE 39 autenticata, i CID fermi, profilo, rete, mount e sequenze libere. Riservare nome e transazione del nuovo adapter. Acquisire ricevuta di creazione, A2 e D-042 post-create per il CID esatto, confrontando i sigilli offline con l’Engine compatibile e la vista effettiva. Riutilizzare le prove e i binding firmati del southbound trattenuto.
+3. Assemblare la ricetta B1 rev. 6 con `launch`, `context`, `template` e `policy` derivati dagli input indipendenti e con acceptance e firma del predecessore. I controller v5.1 e R3 verificano questo pacchetto. Il montaggio rev. 6 usato nella VM è una fixture. Il pacchetto operativo con input custoditi resta da preparare. Legare anche le prove D-107 nei profili che usano i due bind di quota. [Contratto B1](OUF_SEMANTIC_PROVIDER_B1_RECIPES_20261113.md) · [Distinta D-115](../releases/provider-r3-v40-adapter-d115-handoff.json)
+4. Approvare il plan v5.1, l’uso della chiave installer con mandato e ledger correnti per `ARTIFACT_ACCEPTANCE`, e i book di andata e ritorno con i digest dei plan. L’issuer R3 usa la propria autorità OPERATE secondo il profilo installato. Chiavi, riferimenti di custodia privati, bind e ledger di sito restano sotto custodia degli owner. GitHub firma con l’identità OIDC del job.
+5. In finestra verificare coppia selezionata, rinnovo del lease, sonda C e query multi-parola di Semantic #75 con provenienza dei risultati. Con D-107 ripetere anche POST e GET.

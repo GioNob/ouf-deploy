@@ -1,0 +1,27 @@
+{
+  "schema": "ouf.semantic-provider-r3-v40-image-handoff.v1",
+  "scope": "HOSTED_CI_IMAGE_EVIDENCE",
+  "artifact": {
+    "archive": "adapter.image.tar.gz",
+    "imageIdentity": "image.json",
+    "engineIdentityAndKeywordProof": "keyword.json",
+    "offlineImageRootfs": "expected-rootfs.json",
+    "offlineDockerInitRootfs": "expected-docker-rootfs.json",
+    "engineInitSourceCommit": "464cd50c3d9e92877d56940ea160de6fca7bea23",
+    "pinnedD115Controllers": "controllers/",
+    "provenance": "attestations/provenance.json",
+    "spdx": "adapter.spdx.json",
+    "spdxAttestation": "attestations/adapter-sbom.json"
+  },
+  "requiresInstallationObservations": {
+    "creation": ["authenticatedHead39", "predecessorCid", "retainedSouthboundCid", "newCid", "newTransaction", "imageId", "policySha256"],
+    "a2": ["adapterA2Result", "a2Manifest", "successors", "semanticPeer"],
+    "d042": ["createdAdapterComparison", "effectiveSeal", "retainedSouthboundRootfs"],
+    "b1Revision6": ["launch", "context", "template", "policy", "rootfs", "previousAcceptance", "previousAcceptanceSignature", "retainedSouthboundRecipe", "adapterB1"],
+    "v51": ["acceptance", "adapterAcceptanceSignature"],
+    "d115": ["adapterTransition", "approvedForwardAndReturnPlans"],
+    "d107WhenInstalled": ["quotaMigration", "adapterQuotaProof", "adapterQuotaPostEvidence", "adapterQuotaGetEvidence"]
+  },
+  "acceptanceGranted": false,
+  "startAuthorized": false
+}
