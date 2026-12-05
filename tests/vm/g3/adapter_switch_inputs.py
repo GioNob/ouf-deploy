@@ -10,6 +10,7 @@ import sys
 import time
 
 from observe import ROOT, command, load
+from adapter_switch_dns import LEASE_DNS_PORT, LEASE_RESOLVER
 
 DELIVERY = ROOT / "adapter-switch-controllers"
 WORK = ROOT / "adapter-switch"
@@ -36,8 +37,6 @@ ACCEPTANCE_CLOSURE = ("tools/semantic_runtime_v51/semantic_provider_docker_runti
 SOURCE = ROOT / "adapter-switch-sources"
 INPUTS = ROOT / "adapter-switch-inputs"
 QUOTA_ROUTES = {"POST": "/cgi-bin/search", "GET": "/cgi-bin/fetch"}
-LEASE_RESOLVER = "127.0.0.1"
-LEASE_DNS_PORT = 15353
 
 
 def bind(path):

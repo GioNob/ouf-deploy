@@ -11,15 +11,14 @@ import sys
 import threading
 import time
 from types import SimpleNamespace
-from urllib.parse import urlsplit
 import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from observe import ROOT, boot_id, command, load, unit, versions
 from fixture_image import busybox_rootfs, import_image
-from adapter_switch_dns import dns_response
+from adapter_switch_dns import PROVIDER_ADDRESS as ADDRESS, dns_response, observe_with_denial, provider_questions
 from adapter_switch_inputs import (
-    C, D, DELIVERY, I, INSTALL, LEASE_DNS_PORT, LEASE_RESOLVER, PROFILE_PATH, ROLES, RUNTIME, SOCKET, WORK, WRAPPER,
+    C, D, DELIVERY, I, INSTALL, PROFILE_PATH, ROLES, RUNTIME, SOCKET, WORK, WRAPPER,
     add_attestation, api, argv, binary, bind,
     cli, coordinator, encode, input_index, mount_inputs, pinned, plan_apply, read_fixture, recipes,
     seal_container, source_bytes, write,
@@ -34,14 +33,12 @@ from live_observer import sign
 
 CHAIN = INSTALL / "authorization"
 STATUS = INSTALL / "supervisor/state/status.json"
+DNS_DENIAL = STATUS.with_name("vm-dns-denial.json")
 ORIGIN, FORWARD, RETURN = 39, 40, 41
 ISSUER = "scripts/issue-semantic-provider-operation-authorization.py"
 UPGRADE = "scripts/upgrade-semantic-provider-r3.py"
 KEY_REF = "vm-adapter-switch"
 DOCKER = ("docker", "--host", SOCKET)
-# The retained G2 binding allows no private exceptions. This address is used
-# solely as an element in the guest's nft sets.
-ADDRESS = "192.0.0.9"
 WAITING = "SEMANTIC_PROVIDER_R3_UPGRADED_WAITING"
 ISSUED = "SEMANTIC_PROVIDER_OPERATION_AUTHORIZATION_ISSUED"
 
@@ -141,13 +138,13 @@ exec {systemctl_path} "$@"
 def supervise(entrypoint, configuration, digest):
     """Run the installed supervisor with a loopback DNS peer in the guest."""
     sup = C.document(api.private(Path(configuration), digest))
-    owner = sup["coordinator"]["ownerConfiguration"]
-    flows = C.document(api.private(Path(owner["path"]), owner["sha256"]))["kernel"]["providerFlows"]
-    questions = {
-        b"".join(bytes([len(label)]) + label.encode("ascii")
-                 for label in urlsplit(flow["endpoint"]).hostname.split(".")) + b"\0"
-        for flow in flows
-    }
+    bindings = sup["coordinator"]
+    dns_binding = bindings["dnsProfile"]
+    profile = C.document(api.private(Path(dns_binding["path"]), dns_binding["sha256"]))
+    resolver_address, = profile["resolvers"]
+    owner = bindings["ownerConfiguration"]
+    kernel = C.document(api.private(Path(owner["path"]), owner["sha256"]))["kernel"]
+    questions = provider_questions(kernel["providerFlows"])
 
     class Resolver(socketserver.BaseRequestHandler):
         def handle(self):
@@ -166,9 +163,20 @@ def supervise(entrypoint, configuration, digest):
         # Plain runc has no admitted semantic ingress driver. Keep the real
         # quiescence hook and exercise the separate two-family provider lease.
         coordinator.semantic_tick = lambda *_: None
+        # The sealed supervisor loads its recovery DNS module before ingress.
+        dns = sys.modules["dns"]
+
+        def report(denial):
+            try:
+                supervisor.atomic(DNS_DENIAL, {**denial, "authorizationSequence": guards.sequence,
+                                               "epochs": dict(guards.epochs)})
+            except OSError as error:
+                print(f"VM_D115_DNS_DENIAL_RECEIPT: {error}", file=sys.stderr, flush=True)
+
+        dns.observe_many = observe_with_denial(dns, report)
 
     supervisor.bind_semantic_gate = bind_fixture_ingress
-    with socketserver.UDPServer((LEASE_RESOLVER, LEASE_DNS_PORT), Resolver) as resolver:
+    with socketserver.UDPServer((resolver_address, profile["resolverPort"]), Resolver) as resolver:
         worker = threading.Thread(target=resolver.serve_forever, daemon=True)
         worker.start()
         try:
@@ -742,6 +750,10 @@ def main(phase, case):
             exercise(case, details, check)
     except Exception as error:
         details["error"] = f"{type(error).__name__}: {error}"
+        if str(error).startswith(("VM_D115_LEASE_STATE_TIMEOUT_", "VM_D115_LEASE_NOT_RENEWED_")) and DNS_DENIAL.is_file():
+            status, denial = load(STATUS), load(DNS_DENIAL)
+            if all(denial[key] == status[key] for key in ("authorizationSequence", "epochs")):
+                details["lastDnsDenial"] = denial
         raise
     finally:
         print(C.canonical(record).decode(), flush=True)
