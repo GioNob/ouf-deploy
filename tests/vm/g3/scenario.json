@@ -9,6 +9,10 @@
     "live-observer": "clean",
     "same-boot-replacement": "clean",
     "compose-site": "clean",
+    "adapter-switch-forward": "same-boot",
+    "adapter-switch-return": "same-boot",
+    "adapter-switch-resume": "same-boot",
+    "adapter-switch-quota": "same-boot",
     "window-native-stage": "reset",
     "window-native-signed": "reset",
     "window-reboot-post-cas": "reset",
@@ -35,6 +39,62 @@
     "window-cut-after-start-receipt": "clean",
     "window-cut-before-driver-receipt": "clean",
     "window-cut-after-driver-receipt": "clean"
+  },
+  "caseReceipts": {
+    "adapter-switch-forward": {
+      "observe": false,
+      "pre": ["D115-39-SIGNED","D115-39-LIVE"],
+      "post": [
+        "D115-STOP-39",
+        "D115-IP-COEXISTENCE",
+        "D115-D042-ACCEPTANCE",
+        "D115-SWITCH-40",
+        "D115-LEASE-40"
+      ]
+    },
+    "adapter-switch-return": {
+      "observe": false,
+      "pre": ["D115-39-SIGNED","D115-39-LIVE"],
+      "post": [
+        "D115-STOP-39",
+        "D115-IP-COEXISTENCE",
+        "D115-D042-ACCEPTANCE",
+        "D115-SWITCH-40",
+        "D115-LEASE-40",
+        "D115-STOP-40",
+        "D115-SWITCH-41",
+        "D115-LEASE-41"
+      ]
+    },
+    "adapter-switch-resume": {
+      "observe": false,
+      "pre": ["D115-39-SIGNED","D115-39-LIVE"],
+      "post": [
+        "D115-STOP-39",
+        "D115-IP-COEXISTENCE",
+        "D115-D042-ACCEPTANCE",
+        "D115-SWITCH-40",
+        "D115-START-HELD",
+        "D115-RESUME-ONE-SHOT",
+        "D115-PARTIAL-START-CLOSED",
+        "D115-SWITCH-41",
+        "D115-LEASE-41"
+      ]
+    },
+    "adapter-switch-quota": {
+      "observe": false,
+      "pre": ["D115-39-SIGNED","D115-39-LIVE"],
+      "post": [
+        "D115-STOP-39",
+        "D115-IP-COEXISTENCE",
+        "D115-D042-ACCEPTANCE",
+        "D115-SWITCH-40",
+        "D115-LEASE-40",
+        "D107-MOUNTS",
+        "D107-POST",
+        "D107-GET"
+      ]
+    }
   },
   "observe": true,
   "pre": ["A3-VM-G3-BASELINE", "A3-VM-G3-PRECONDITION"],

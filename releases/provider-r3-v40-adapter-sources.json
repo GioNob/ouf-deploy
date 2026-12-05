@@ -1,0 +1,12 @@
+{
+  "schema": "ouf.semantic-provider-r3-v40-adapter-sources.v1",
+  "baselineManifest": "provider-v2-runtime-sources.json",
+  "sourceCommit": "cbe3d625e94d6b43622cfe2c202deef4144dbd66",
+  "runtimeOverrides": {
+    "tools/semantic_provider_boundary.py": "851c44a9ded2928075cb1d61cfe584de69866b2ef715d32a3f24eb0fe4a73066"
+  },
+  "verificationSources": {
+    "scripts/verify.sh": "88df427ca3202f0dd2e9f561f7f8e0b9eca09fd6c181837998fcd137a7b5495f",
+    "tests/test_semantic_provider_boundary.py": "a8987513149aeb46f6b33bc977e41e63693cd3afc1e481fdd1cab4dcfc131938"
+  }
+}

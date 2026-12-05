@@ -8,6 +8,16 @@ on:
       - 'tests/vm/**'
       - 'tests/test_g3_vm_harness.py'
       - 'tests/test_r3_g3_delivery.py'
+      - 'tests/test_semantic_provider_r3_adapter_transition.py'
+      - 'tests/test_semantic_provider_quota_d107.py'
+      - 'patches/r3-v40-adapter-transition.patch'
+      - 'releases/provider-r3-v40-adapter-controllers.json'
+      - 'scripts/stage-r3-v40-adapter-controllers.py'
+      - 'scripts/issue-semantic-provider-*.py'
+      - 'scripts/prepare-semantic-provider-b1-rootfs*.py'
+      - 'tools/semantic_provider_r3/adapter_transition.py'
+      - 'tools/semantic_provider_routes/quota*.py'
+      - 'tools/semantic_frame_compiler/quota_policy.py'
       - 'ops/vps/r3-g3-delivery.*'
       - 'tests/test_semantic_lease_kernel_g3_observer.py'
       - 'scripts/observe-semantic-lease-kernel-g3.py'
@@ -64,6 +74,10 @@ jobs:
           - g3/live-observer
           - g3/same-boot-replacement
           - g3/compose-site
+          - g3/adapter-switch-forward
+          - g3/adapter-switch-return
+          - g3/adapter-switch-resume
+          - g3/adapter-switch-quota
           - g3/window-native-stage
           - g3/window-native-signed
           - g3/window-reboot-post-cas
@@ -96,6 +110,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
+          fetch-depth: 1
       - name: Select ephemeral directories
         shell: bash
         run: |

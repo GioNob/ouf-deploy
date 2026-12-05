@@ -1,0 +1,30 @@
+{
+  "schema": "ouf.semantic-provider-r3-v40-build-inputs.v1",
+  "pythonBase": "docker.io/library/python@sha256:2d9aefe2fef018a7eb2c13064c89c71929800fd2e5dccdbf52ea5da5bb8d929a",
+  "buildkitImage": "moby/buildkit:v0.20.2",
+  "zlib": {
+    "repository": "madler/zlib",
+    "commit": "df84af25dc1942490e1d1c899a07619152a46148",
+    "runtimeVersion": "1.3.2.1-motley"
+  },
+  "recipes": {
+    "Dockerfile.semantic-provider": {
+      "repository": "GioNob/ouf-api-gateway",
+      "commit": "c0b1f97bdb1fbcd6a88117dea6520ea9c322f265",
+      "path": "Dockerfile.semantic-provider",
+      "sha256": "b2cc4828a2cc9424c2a3b31793d9094dbade41d8d7485ca43b32d2dcd80873e7"
+    },
+    "Dockerfile.semantic-provider-source-fixed": {
+      "repository": "GioNob/ouf-semantic-registry",
+      "commit": "ae099d218d0b453af4f5aa4f9a15aebfb7ca705b",
+      "path": "Dockerfile.semantic-provider-source-fixed",
+      "sha256": "d2c0c936e5cdf23b584953ae7c358b77ae8ccc31e4b85910dbfafe4ca3a70182"
+    },
+    "zlib-source-fixed.APKBUILD": {
+      "repository": "GioNob/ouf-semantic-registry",
+      "commit": "ae099d218d0b453af4f5aa4f9a15aebfb7ca705b",
+      "path": "tests/zlib-source-fixed.APKBUILD",
+      "sha256": "817a5e3afb50e511872de5df1a5852962259cc2225143ea56769f2cc9adc4c66"
+    }
+  }
+}

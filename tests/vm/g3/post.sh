@@ -5,6 +5,7 @@ case "$1" in
 esac
 status=$(systemctl is-system-running --wait) || test "$status" = degraded
 case "$1" in
+    adapter-switch-*) exec python3 -I -B /var/lib/g3-vm/adapter_switch.py post "$1" > post.json ;;
     window-live-lifecycle)
         exec python3 -I -B /var/lib/g3-vm/live_lifecycle.py post > post.json ;;
     window-native-stage|window-native-signed|window-reboot-post-cas)

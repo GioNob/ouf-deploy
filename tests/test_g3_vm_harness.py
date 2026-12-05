@@ -22,6 +22,21 @@ FIRST = "2989822c-c8a2-4dff-889d-985eeff83c2e"
 SECOND = "ec1cc147-9a25-4ccb-b947-6267a98d243c"
 
 
+class GuestCommandTests(unittest.TestCase):
+    def test_command_error_keeps_stderr_and_exit_code(self):
+        sys.path.insert(0, str(VM / 'g3'))
+        self.addCleanup(sys.path.pop, 0)
+        from observe import command
+
+        self.assertEqual(command(sys.executable, '-c', 'print("ok")'), 'ok')
+        with self.assertRaises(subprocess.CalledProcessError) as raised:
+            command(sys.executable, '-c', 'import sys; sys.stderr.write("mount refused\\n"); sys.exit(32)')
+        self.assertEqual(raised.exception.returncode, 32)
+        self.assertEqual(raised.exception.stderr.strip(), 'mount refused')
+        self.assertIn('exit status 32', str(raised.exception))
+        self.assertIn('mount refused', str(raised.exception))
+
+
 class PlanTraceTests(unittest.TestCase):
     def setUp(self):
         sys.path.insert(0, str(VM / 'g3'))
@@ -149,6 +164,20 @@ class PlanTraceTests(unittest.TestCase):
             self.assertEqual(str(raised.exception),
                              'VM_PLAN_TRACE_INCOMPLETE pid=412 syscall=write line=2 '
                              'record=write(<redacted> <unfinished ...>')
+
+    def test_strace_reports_the_shape_of_an_unclassified_record(self):
+        prefix = '5856<private-comm> '
+        for line, shape in (
+            ('<... resumed>) = ?', '<... resumed>) = ?'),
+            ('--- invalid-signal {si_signo=private-signal} ---', '--- <redacted> {<redacted>} ---'),
+            ('+++ exited with private-status +++', '+++ exited with <redacted> +++'),
+            ('<... resumed> "private \\"resumed\\"" 4</secret/file>) = ?',
+             '<... resumed> <redacted> <redacted>) = ?'),
+        ):
+            with self.subTest(line=line), self.assertRaises(ValueError) as raised:
+                list(self.trace.calls(['5855 close(3) = 0', prefix + line]))
+            self.assertEqual(str(raised.exception),
+                             f'VM_PLAN_TRACE_INCOMPLETE pid=5856 syscall=? line=2 record={shape}')
 
     def test_strace_rejects_malformed_or_unresolved_records(self):
         unfinished = '1262<bash> openat(AT_FDCWD, "/dev/tty", O_RDWR <unfinished ...>'
@@ -1467,6 +1496,199 @@ class G3ScenarioTests(unittest.TestCase):
 
         with patch.object(start.runpy, "run_path", side_effect=entry), patch.object(sys, "argv", []):
             start.driver("g3-window.py", ["apply", "start"])
+
+    def test_adapter_switch_delivery_uses_pinned_controllers(self):
+        suite, spec = contract("g3/adapter-switch-quota")
+        self.assertEqual(spec["cases"]["adapter-switch-quota"], "same-boot")
+        self.assertTrue({"D115-SWITCH-40", "D115-LEASE-40", "D107-MOUNTS", "D107-POST", "D107-GET"}
+                        <= set(spec["post"]))
+        pins = json.loads((VM.parents[1] / "releases/provider-r3-v40-adapter-controllers.json").read_bytes())
+        with tempfile.TemporaryDirectory() as temp:
+            dest = Path(temp) / "scenario"
+            manifest = dict(line.split("  ", 1)[::-1] for line in
+                            stage_suite(suite, dest, adapter_switch="adapter-switch-quota").splitlines())
+            for name, binding in pins["controllers"].items():
+                self.assertEqual(manifest[f"adapter-switch-controllers/{name}"], binding["candidateSha256"])
+            self.assertIn("adapter-switch-inputs/quotaMigration", manifest)
+            self.assertIn("adapter_switch_quota.py", manifest)
+            subprocess.run([sys.executable, "-I", "-B", "-c", """
+import json
+import os
+import sys
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
+from unittest.mock import MagicMock, call, patch
+sys.path.insert(0, sys.argv[1])
+import observe
+observe.ROOT = Path(sys.argv[1])
+import adapter_switch_inputs as inputs
+from adapter_switch import ADDRESS, ORIGIN, FORWARD, RETURN, lease_extended
+from adapter_switch_inputs import C, DELIVERY, read_fixture, source_bytes
+from adapter_switch_quota import QUOTA_ROUTES
+from tools.semantic_provider_r3.upgrade import adapter_resume_observation
+import tools
+tools.__path__ = [*tools.__path__, str(DELIVERY / "tools/semantic_cohort_admission/cohort-draft/tools")]
+from tools.semantic_lease_recovery import materialize_southbound_lease_refresh_v2 as refresh
+if sys.platform == "linux":
+    from tools.semantic_provider_node_observation import rootfs_seal
+assert (ORIGIN, FORWARD, RETURN) == (39, 40, 41)
+assert set(QUOTA_ROUTES) == {"POST", "GET"}
+data = read_fixture(True)
+assert set(data) == C.DATA_INPUTS_V25 | {C.QUOTA_INPUT}
+assert set(source_bytes()) == C.SOURCE_INPUTS_V25
+kernel = data["coordinator"]["kernel"]
+for name, digest in data["coordinator"]["sourceHashes"].items():
+    assert C.sha((observe.ROOT / "adapter-switch-g2-sources" / name).read_bytes()) == digest
+resolutions = [
+    {key: flow[key] for key in ("endpointRef", "endpoint", "resolutionEvidenceRef")}
+    | {"addresses": [ADDRESS], "observedMonotonic": 10, "expiresMonotonic": 40,
+       "historicalEvidenceOnly": False} for flow in kernel["providerFlows"]
+]
+plan = refresh.compile_refresh(kernel, resolutions, 10, apply_budget_seconds=2)
+assert not plan["denyOnly"], plan
+
+def sample(now, renewals, inet, bridge):
+    return {"sampledMonotonic": now, "status": {"renewals": renewals},
+            "sets": {"inet": {"provider_0": [{"expires": inet}]},
+                     "bridge": {"provider_0": [{"expires": bridge}]}}}
+
+before = sample(10, 0, 27, 27)
+assert not lease_extended(before, sample(16, 0, 27, 27))
+assert not lease_extended(before, sample(16, 1, 21, 21))
+assert not lease_extended(before, sample(16, 1, 27, 21))
+assert lease_extended(before, sample(16, 1, 27, 27))
+
+# Exercise fixture sealing with the real D-042 comparison and simulated guest
+# mount and Engine calls. The inspected root has its own certificate bytes.
+sys.path[:0] = [str(DELIVERY / "tools" / name)
+                for name in ("semantic_image_rootfs", "semantic_stopped_rootfs")]
+from prepare_provider_image_rootfs import Denied
+
+observer = ModuleType("tools.semantic_provider_node_observation")
+observer.rootfs_seal = object()
+engine_init = "/engine/container-init/diff"
+engine_layer = "/engine/layer/diff"
+engine_lowers = f"{engine_init}:{engine_layer}"
+node_root = (observe.ROOT / "engine/merged").resolve()
+node_root.mkdir(parents=True)
+upper = node_root.with_name("diff")
+image = observe.ROOT / "authored-image"
+frame = {"Id": "c" * 64, "Image": "sha256:" + "a" * 64,
+         "State": {"Status": "created", "Pid": 0, "Running": False, "Paused": False, "Restarting": False},
+         "GraphDriver": {"Name": "overlay2", "Data": {"LowerDir": engine_lowers, "UpperDir": str(upper),
+                                                    "MergedDir": str(node_root)}}}
+inspected = json.loads(json.dumps(frame))
+root_entry = {"path": "", "kind": "directory", "mode": 0o755, "uid": 0, "gid": 0, "links": 1, "xattrs": {}}
+certificate = observe.ROOT / "configured-certificate"
+certificate.write_bytes(b"fixture certificate")
+cert_entry = {"path": "vm-southbound.crt", "kind": "file", "mode": 0o644, "uid": 0, "gid": 0, "links": 1,
+              "size": len(certificate.read_bytes()), "sha256": C.sha(certificate.read_bytes()), "xattrs": {}}
+node_cert = node_root / cert_entry["path"]
+node_cert.write_bytes(certificate.read_bytes())
+node_reads = []
+unexpected_upper = {}
+
+def read_entries(sealer, path, limits):
+    assert sealer is observer.rootfs_seal
+    if path == upper:
+        rows = {"": dict(root_entry, links=2), **unexpected_upper}
+    elif path == node_root:
+        node_reads.append(path)
+        raw = node_cert.read_bytes()
+        rows = {"": root_entry, cert_entry["path"]: dict(cert_entry, size=len(raw), sha256=C.sha(raw))}
+    else:
+        rows = {"": root_entry, cert_entry["path"]: cert_entry}
+    return {"sha256": C.sha(C.canonical(rows))}, rows
+
+mounted = set()
+
+def engine_command(tool, *args, **kwargs):
+    if tool == "mount":
+        assert not mounted, "overlays must be mounted sequentially"
+        mounted.add(args[-1])
+    elif tool == "umount":
+        mounted.remove(args[-1])
+    elif (tool, *args) == (*inputs.DOCKER, "container", "inspect", frame["Id"]):
+        assert kwargs["env"] == {"DOCKER_API_VERSION": "1.44"}
+        return json.dumps([inspected])
+
+export = MagicMock()
+export.__enter__.return_value = export
+export.wait.return_value = export.poll.return_value = 0
+guest_os = SimpleNamespace(path=SimpleNamespace(ismount=lambda path: path in mounted or
+                                                (path == node_root and start_export.called),
+                                                samestat=os.path.samestat), environ={}, chown=lambda *args: None,
+                           listxattr=lambda path: [], stat=lambda path: SimpleNamespace(st_uid=0, st_gid=0, st_mode=0o755))
+with patch.dict(sys.modules, {observer.__name__: observer}), patch.object(inputs, "WORK", observe.ROOT), \
+     patch("rootfs_difference_report.entries", side_effect=read_entries), \
+     patch.object(inputs, "command", side_effect=engine_command) as mount, patch.object(inputs, "os", guest_os), \
+     patch.object(inputs.subprocess, "Popen", return_value=export) as start_export, \
+     patch.object(inputs.subprocess, "run") as drain_export, \
+     patch.object(inputs, "write", side_effect=lambda path, value: value) as write:
+    details = {}
+    policy = {"expectedOci": {"mounts": []}}
+    receipt = inputs.seal_container(observe.ROOT / "seal", "southbound", frame, image, policy, {},
+                                    details=details, certificate=certificate)
+    assert receipt["comparison"]["nodeViewMatches"]
+    assert receipt["comparison"]["nodeRootfsPath"] == str(node_root)
+    assert receipt["comparison"]["nodeRootfsSeal"] == receipt["effectiveSeal"]
+    assert node_reads == [node_root]
+    start_export.assert_called_once_with([*inputs.DOCKER, "export", frame["Id"]], stdout=inputs.subprocess.PIPE,
+                                         env={"DOCKER_API_VERSION": "1.44"})
+    drain_export.assert_called_once_with(["cat"], stdin=export.stdout, stdout=inputs.subprocess.DEVNULL,
+                                         check=True, timeout=30)
+    assert not details
+    expected_calls = []
+    for name in ("image-view", "container-view"):
+        directory = observe.ROOT / name
+        scratch = directory / "upper"
+        if name != "image-view":
+            expected_calls.append(call("cp", "--archive", "--preserve=xattr", "--no-target-directory", "--", upper, scratch))
+        options = f"ro,index=off,lowerdir={engine_lowers},upperdir={scratch},workdir={directory / 'work'}"
+        expected_calls.extend((call("mount", "-t", "overlay", "overlay", "-o", options, directory / "view"),
+                               call("umount", directory / "view")))
+        assert not directory.exists()
+    assert mount.call_args_list == [*expected_calls, call(*inputs.DOCKER, "container", "inspect", frame["Id"],
+                                                         env={"DOCKER_API_VERSION": "1.44"})]
+    assert not mounted
+    for path, content, reason in (
+        (image, certificate.read_bytes(), "VM_D042_ENGINE_ROOTFS_PATH_DRIFT"),
+        (node_root, b"other certificate!!", "VM_D042_NODE_VIEW_DRIFT"),
+    ):
+        inspected["GraphDriver"]["Data"]["MergedDir"] = str(path)
+        node_cert.write_bytes(content)
+        write.reset_mock()
+        try:
+            inputs.seal_container(observe.ROOT / "seal", "southbound", frame, image, policy, {}, details=details)
+            raise AssertionError("the wrong node tree must block D115-D042-ACCEPTANCE")
+        except ValueError as error:
+            assert str(error) == reason, error
+        write.assert_not_called()
+        assert not mounted
+    assert start_export.call_count == 1
+    # A byte-identical copy-up is invisible in the merged view and still denied.
+    unexpected_upper[cert_entry["path"]] = cert_entry
+    try:
+        inputs.seal_container(observe.ROOT / "seal", "southbound", frame, image, policy, {},
+                              details=details, certificate=certificate)
+        raise AssertionError("an undeclared upper entry must be denied")
+    except Denied as error:
+        assert str(error) == "POST_CREATE_UPPER_UNDECLARED_PATH", error
+    assert details["rootfsUpper"] == {"role": "southbound", "containerId": frame["Id"],
+                                      "undeclaredPaths": ["/vm-southbound.crt"], "missingPaths": []}
+    assert not mounted
+
+failed_view = observe.ROOT / "failed-view"
+failure = observe.CommandFailed(32, ["mount"], stderr="bad overlay option")
+with patch.object(inputs, "os", guest_os), patch.object(inputs, "command", side_effect=failure) as mount:
+    try:
+        with inputs.layer_view(failed_view, [engine_init, engine_layer]):
+            raise AssertionError("failed mount must not yield a view")
+    except observe.CommandFailed as error:
+        assert error is failure and "bad overlay option" in str(error)
+    assert mount.call_count == 1
+    assert not failed_view.exists()
+""", dest], check=True, timeout=30)
 
     def test_manifest_includes_real_sources_and_phase_scripts(self):
         suite, spec = contract("g3/nft-before-pointer-cas")
