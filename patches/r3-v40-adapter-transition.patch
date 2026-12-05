@@ -295,7 +295,7 @@ index 3dd73a6eca740571b10d2a36cd27c6e8a5f2a723..994db5847c0927fa0835e27792af4158
          from tools.semantic_lease_kernel_migration.transition_g3 import role_bindings
          require(role_bindings({'authorization': {'roles': operation_roles}}) ==
 diff --git a/tools/semantic_provider_r3/upgrade.py b/tools/semantic_provider_r3/upgrade.py
-index cb272e89520fc828a9a503a31b62062f35a8192d..6feafbe9cb3f87b083929f64a2a3c4d79e958fea 100644
+index cb272e89520fc828a9a503a31b62062f35a8192d..abc629577f91fd6cd04d92f9c088f5f1fa0c0c16 100644
 --- a/tools/semantic_provider_r3/upgrade.py
 +++ b/tools/semantic_provider_r3/upgrade.py
 @@ -4,8 +4,10 @@
@@ -439,9 +439,9 @@ index cb272e89520fc828a9a503a31b62062f35a8192d..6feafbe9cb3f87b083929f64a2a3c4d7
 +
 +
 +def adapter_resume_observation(args):
-+    """Bind the resume plan to the published forward upgrade and its failed start."""
++    """Bind the resume plan to a published adapter upgrade and its failed start."""
 +    state, composed = observe(args, published=True, unit_switched=True)
-+    require(state.get('adapterTransition', {}).get('mode') == 'forward', D115.RESUME)
++    require(state.get('adapterTransition', {}).get('mode') in ('forward', 'return'), D115.RESUME)
 +    root, output = Path(args.install_root), Path(state['outputDirectory'])
 +    custody = I.native_switch().custody
 +    claim_raw = custody(output / 'upgrade-claim.json', 0o600)[0]

@@ -11,6 +11,7 @@
     "compose-site": "clean",
     "adapter-switch-forward": "same-boot",
     "adapter-switch-return": "same-boot",
+    "adapter-switch-return-resume": "same-boot",
     "adapter-switch-resume": "same-boot",
     "adapter-switch-quota": "same-boot",
     "window-native-stage": "reset",
@@ -62,6 +63,22 @@
         "D115-SWITCH-40",
         "D115-LEASE-40",
         "D115-STOP-40",
+        "D115-SWITCH-41",
+        "D115-LEASE-41"
+      ]
+    },
+    "adapter-switch-return-resume": {
+      "observe": false,
+      "pre": ["D115-39-SIGNED","D115-39-LIVE"],
+      "post": [
+        "D115-STOP-39",
+        "D115-IP-COEXISTENCE",
+        "D115-D042-ACCEPTANCE",
+        "D115-SWITCH-40",
+        "D115-LEASE-40",
+        "D115-STOP-40",
+        "D115-START-HELD",
+        "D115-RESUME-ONE-SHOT",
         "D115-SWITCH-41",
         "D115-LEASE-41"
       ]

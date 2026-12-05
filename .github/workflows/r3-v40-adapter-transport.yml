@@ -1,0 +1,53 @@
+name: R3 v40 adapter artifact transport
+on:
+  workflow_dispatch:
+    inputs:
+      artifact_id:
+        description: Reviewed artifact ID from run 47499566843 attempt 1
+        required: true
+        type: string
+      zip_sha256:
+        description: Approved original Actions ZIP SHA-256
+        required: true
+        type: string
+      source_commit:
+        description: Approved v40 image producer SHA
+        required: true
+        type: string
+      source_ref:
+        description: Approved full producer ref
+        required: true
+        type: string
+permissions: {contents: read, actions: read}
+concurrency:
+  group: ouf-vps-privileged-operations
+  cancel-in-progress: false
+jobs:
+  transport:
+    if: github.ref_type == 'branch' && github.ref_protected && github.run_attempt == '1' && github.ref_name == github.event.repository.default_branch
+    runs-on: [self-hosted, Linux, X64, ouf-vps-test]
+    environment: ouf-vps-privileged
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with: {persist-credentials: false}
+      - name: Confirm producer and publish the exact ZIP to the existing inbox
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_ID: ${{ inputs.artifact_id }}
+          ZIP_SHA256: ${{ inputs.zip_sha256 }}
+          SOURCE_COMMIT: ${{ inputs.source_commit }}
+          SOURCE_REF: ${{ inputs.source_ref }}
+          INBOX: ${{ vars.MODULE_RELEASE_INBOX }}
+        run: |
+          set -euo pipefail
+          umask 077
+          python3 -I -B scripts/r3-v40-artifact.py transport "$INBOX" "$ARTIFACT_ID" \
+            "$ZIP_SHA256" "$SOURCE_COMMIT" "$SOURCE_REF" > "$RUNNER_TEMP/r3-v40-transport-$GITHUB_RUN_ID.json"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: r3-v40-transport-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/r3-v40-transport-${{ github.run_id }}.json
+          if-no-files-found: error
+          retention-days: 30

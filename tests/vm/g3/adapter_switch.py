@@ -574,18 +574,18 @@ def transition(data, native, authority, number, directory, details, *, fail=Fals
     if not fail:
         plan, result = plan_apply(UPGRADE, upgrade, WAITING, details["controllers"])
         return head, plan, result
-    return head, *resume_after_failure(upgrade, before, details)
+    return head, *resume_after_failure(upgrade, before, number, details)
 
 
-def resume_after_failure(upgrade, before, details):
-    out = WORK / "upgrade-40"
+def resume_after_failure(upgrade, before, number, details):
+    out = WORK / f"upgrade-{number}"
     marker = WORK / "deny-supervisor-start"
     trace = details["controllers"]
     write(marker, b"fail after native publication\n")
     initial, held = plan_apply(UPGRADE, upgrade, "HELD", trace)
     failure = bind(out / "result.json")
     faults = WORK / "systemd-faults"
-    published_path = INSTALL / "versions/40/runtime-configuration.json"
+    published_path = INSTALL / f"versions/{number}/runtime-configuration.json"
     published = bind(published_path)
     api.need(held["phase"] == "START_SUPERVISOR" and held["reason"] == "R3_SYSTEMCTL_FAILED" and
              held["switchOutcome"] == "UNCHANGED" and bind(WRAPPER)["sha256"] == before and
@@ -697,14 +697,19 @@ def exercise(case, details, check):
         from adapter_switch_quota import qualify_after_switch
 
         qualify_after_switch(forward, live, details, check)
-    if case == "adapter-switch-return":
+    return_resume = case == "adapter-switch-return-resume"
+    if case == "adapter-switch-return" or return_resume:
         details["stop40"] = close(forward, FORWARD, live)
         check("D115-STOP-40")
-    if case in {"adapter-switch-return", "adapter-switch-resume"}:
+    if case in {"adapter-switch-return", "adapter-switch-resume"} or return_resume:
         profile_path = Path(PROFILE_PATH)
         api.cas(profile_path, api.private(profile_path), C.canonical(original["installationProfile"]))
         original[D.INPUT] = change
-        returned, plan, result = transition(original, native, authority, RETURN, WORK / "origin", details)
+        returned, plan, result = transition(original, native, authority, RETURN, WORK / "origin", details,
+                                            fail=return_resume)
+        if return_resume:
+            check("D115-START-HELD")
+            check("D115-RESUME-ONE-SHOT")
         switched(RETURN, returned, plan, result, head["authorization"], old, fresh)
         api.need(returned["authorization"]["supersedes"] == head["sha256"] and
                  returned["authorization"]["acceptanceSha256"] == origin["acceptanceSha256"] and
