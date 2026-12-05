@@ -165,6 +165,20 @@ class PlanTraceTests(unittest.TestCase):
                              'VM_PLAN_TRACE_INCOMPLETE pid=412 syscall=write line=2 '
                              'record=write(<redacted> <unfinished ...>')
 
+    def test_strace_reports_the_shape_of_an_unclassified_record(self):
+        prefix = '5856<private-comm> '
+        for line, shape in (
+            ('<... resumed>) = ?', '<... resumed>) = ?'),
+            ('--- invalid-signal {si_signo=private-signal} ---', '--- <redacted> {<redacted>} ---'),
+            ('+++ exited with private-status +++', '+++ exited with <redacted> +++'),
+            ('<... resumed> "private \\"resumed\\"" 4</secret/file>) = ?',
+             '<... resumed> <redacted> <redacted>) = ?'),
+        ):
+            with self.subTest(line=line), self.assertRaises(ValueError) as raised:
+                list(self.trace.calls(['5855 close(3) = 0', prefix + line]))
+            self.assertEqual(str(raised.exception),
+                             f'VM_PLAN_TRACE_INCOMPLETE pid=5856 syscall=? line=2 record={shape}')
+
     def test_strace_rejects_malformed_or_unresolved_records(self):
         unfinished = '1262<bash> openat(AT_FDCWD, "/dev/tty", O_RDWR <unfinished ...>'
         resumed = '1262<bash> <... openat resumed>) = -1 ENXIO (No such device or address)'

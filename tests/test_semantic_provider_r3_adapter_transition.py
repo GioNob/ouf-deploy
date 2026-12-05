@@ -4,6 +4,8 @@ from contextlib import ExitStack, contextmanager, nullcontext
 from functools import lru_cache
 from pathlib import Path, PurePosixPath
 import runpy
+import sys
+import tempfile
 from types import ModuleType, SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -272,6 +274,27 @@ class AdapterTransition(unittest.TestCase):
                 with self.subTest(method=method, evidence=rebound['files'][key]):
                     with self.assertRaisesRegex(C.A.OperationDenied, D.QUOTA):
                         composed(rebound, origin, FORWARD)
+
+    def test_vm_acceptance_bindings_hash_the_exact_issuer_bytes(self):
+        _, _, returning = fixture()
+        raw = returning['files']['acceptance']
+        signature = returning['files']['adapterAcceptanceSignature']
+        self.assertTrue(raw.endswith(b'\n'))
+        with patch.object(sys, 'path', [str(ROOT / 'tests/vm/g3'), *sys.path]):
+            from adapter_switch_inputs import acceptance_bindings
+
+        with tempfile.TemporaryDirectory() as temp:
+            origin = Path(temp)
+            output = origin / 'acceptance'
+            output.mkdir()
+            manifest_path = output / 'manifest.json'
+            manifest_path.write_bytes(raw)
+            signature_path = output / (C.sha(raw) + '.ARTIFACT_ACCEPTANCE.json')
+            signature_path.write_bytes(signature)
+            manifest, detached = acceptance_bindings(origin)
+        self.assertEqual(manifest, {'path': str(manifest_path), 'sha256': C.sha(raw)})
+        self.assertEqual(detached, {'path': str(signature_path), 'sha256': C.sha(signature)})
+        self.assertEqual(C.document(signature)['payloadHash'], manifest['sha256'])
 
     def test_acceptance_v51_revision_six_preserves_the_attested_southbound(self):
         _, forward, returning = fixture()

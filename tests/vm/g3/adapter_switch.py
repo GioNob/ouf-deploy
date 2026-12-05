@@ -306,9 +306,12 @@ def attestation_authority(data, native):
     return authority
 
 
-def publish_origin(data, native):
-    result = C.compose({"files": encode({k: v for k, v in data.items() if k not in D.EVIDENCE}),
-                        "sources": source_bytes()}, ORIGIN, sequence=ORIGIN, supersedes="0" * 64)
+def publish_origin(data, native, manifest):
+    files = encode({k: v for k, v in data.items() if k not in D.EVIDENCE and k != "acceptance"})
+    # The issuer signs the manifest bytes including their final newline.
+    files["acceptance"] = api.private(Path(manifest["path"]), manifest["sha256"])
+    inputs = {"files": files, "sources": source_bytes()}
+    result = C.compose(inputs, ORIGIN, sequence=ORIGIN, supersedes="0" * 64)
     # Configuration is independent of the previous digest. Seed the predecessor
     # chain with disposable keys, then compose and publish the exact 39 payload.
     payload = C.document(result["authorization"])
@@ -319,8 +322,7 @@ def publish_origin(data, native):
         if number < entry["compositionCeiling"]:
             del entry["compositionCeiling"]
         previous = sign(data["settings"], WORK / "key.pem", entry, CHAIN, key_ref=KEY_REF)
-    result = C.compose({"files": encode({k: v for k, v in data.items() if k not in D.EVIDENCE}),
-                        "sources": source_bytes()}, ORIGIN, sequence=ORIGIN, supersedes=previous)
+    result = C.compose(inputs, ORIGIN, sequence=ORIGIN, supersedes=previous)
     payload = C.document(result["authorization"])
     sign(data["settings"], WORK / "key.pem", payload, CHAIN, key_ref=KEY_REF)
     for path in result["layout"]["directories0700"]:
@@ -547,7 +549,7 @@ def configure_baseline(quota, details):
     data["successors"]["southboundCertificate"] = {"configuredDerMatches": True, "sni": "vm-southbound",
                                                     "derSha256": C.sha(configured_der)}
     acceptance = add_attestation(WORK / "origin", data, frames, seals, authority, trace=details["controllers"])
-    origin = publish_origin(data, native)
+    origin = publish_origin(data, native, acceptance["manifest"])
     head = verified_head(data, ORIGIN)
     live, _ = start_selected(data, ORIGIN)
     details.update(head=head, acceptance=acceptance["manifest"], live=live,

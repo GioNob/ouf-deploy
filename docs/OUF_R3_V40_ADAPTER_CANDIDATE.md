@@ -77,6 +77,12 @@ Il banco usa runc per il lifecycle e pubblica le epoche dalla lettura Docker. L�
 
 [Workflow G3](../.github/workflows/g3-vm-qualification.yml) · [Contratto delle ricevute](../tests/vm/g3/scenario.json)
 
+### 5 dicembre · task-r3-v40-vm-h
+
+Nel run 47478877685 i quattro casi hanno superato il lease della 39. La fixture cercava la firma del predecessore con il digest del manifest riserializzato senza il newline finale. Ora lega la firma al file esatto emesso dall’issuer, e pubblica la testa 39 con lo stesso digest. L’acceptance per la 40 segue il plan/apply v5.1 con la chiave Ed25519 del banco e le verifiche D-115 esistenti.
+
+`compose-site` si è fermato alla riga 2796 della traccia per il PID 5856. I log locali riportano solo il numero. La diagnostica ora mostra la struttura oscurata della riga non classificata. Il nuovo esito dei cinque casi guest resta da acquisire.
+
 ## Prima della finestra
 
 | Lavoro residuo | Stima operativa |

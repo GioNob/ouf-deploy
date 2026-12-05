@@ -185,12 +185,17 @@ def source_bytes():
     return {name: (SOURCE / name).read_bytes() for name in C.SOURCE_INPUTS_V25}
 
 
+def acceptance_bindings(directory):
+    root = directory / "acceptance"
+    manifest = bind(root / "manifest.json")
+    signature = bind(root / f"{manifest['sha256']}.ARTIFACT_ACCEPTANCE.json")
+    return manifest, signature
+
+
 def input_index(directory, data):
     files = {name: write(directory / name, raw) for name, raw in encode(data).items()
              if name not in ("acceptance", "adapterAcceptanceSignature")}
-    files["acceptance"] = bind(directory.parent / "acceptance" / "manifest.json")
-    files["adapterAcceptanceSignature"] = bind(
-        directory.parent / "acceptance" / f"{files['acceptance']['sha256']}.ARTIFACT_ACCEPTANCE.json")
+    files["acceptance"], files["adapterAcceptanceSignature"] = acceptance_bindings(directory.parent)
     sources = {name: bind(SOURCE / name) for name in C.SOURCE_INPUTS_V25}
     return write(directory / "inputs.json", {"schema": "ouf.semantic-provider-r3-inputs.v1",
                                             "files": files, "sources": sources})
@@ -250,9 +255,7 @@ def add_attestation(directory, data, frames, seals, authority, *, predecessor=No
          "preparationA": {"root": str(a2_root), "planSha256": manifest["planSha256"], "files": prep},
          "recreation": recreation, "rootfs": rootfs, "roles": recipe}
     if predecessor:
-        b1.update(previousAcceptance=bind(WORK / "origin/acceptance/manifest.json"),
-                  previousAcceptanceSignature=bind(WORK / "origin/acceptance" /
-                      f"{C.sha(C.canonical(predecessor['acceptance']))}.ARTIFACT_ACCEPTANCE.json"))
+        b1["previousAcceptance"], b1["previousAcceptanceSignature"] = acceptance_bindings(WORK / "origin")
     settings = data["settings"]
     openssl = settings["opensslBinding"]
     profile_path = Path(PROFILE_PATH)
