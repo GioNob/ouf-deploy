@@ -668,7 +668,18 @@ class InterruptionMatrix(unittest.TestCase):
             cls.results = {name: pool.submit(check_scenario, name) for name in cls.selected}
 
     def test_scenarios(self):
-        self.assertEqual(set(json.loads(MATRIX.read_bytes())), set(SCENARIOS))
+        self.assertEqual(set(json.loads(MATRIX.read_bytes())), {*SCENARIOS, "a2_recovery"})
+
+    def test_recovery_matrix_names_executable_cases(self):
+        cases = json.loads(MATRIX.read_bytes())["a2_recovery"]
+        self.assertTrue(cases)
+        self.assertEqual(len({(effect, point) for effect, point, _, _ in cases}), len(cases))
+        for effect, point, _, selector in cases:
+            with self.subTest(effect=effect, point=point):
+                suite = unittest.defaultTestLoader.loadTestsFromName(selector)
+                self.assertEqual(suite.countTestCases(), 1)
+                self.assertEqual(next(iter(suite)).id(), selector)
+
 
 
 def matrix_test(name):
@@ -699,6 +710,8 @@ def write_matrix():
             formatted = ",\n".join("    " + json.dumps(row) for row in rows)
             lines.append(f'  "{name}": [\n{formatted}\n  ]')
             print(f"{name}: {len(rows)//2} punti", flush=True)
+    cases = json.loads(MATRIX.read_bytes())["a2_recovery"]
+    lines.append('  "a2_recovery": [\n' + ",\n".join("    " + json.dumps(row) for row in cases) + "\n  ]")
     MATRIX.write_text("{\n" + ",\n".join(lines) + "\n}\n", encoding="utf-8")
 
 

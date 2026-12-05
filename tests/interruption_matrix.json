@@ -898,5 +898,28 @@
     ["semantic-db-03ce91f2a463a562b42c481f74ba32b9f0f1b8b4de27839de7b22144f8764bb7/sql-5b41c9be5e6f35684d7bed4b0bc92ab0bdf015d4f0b90d49c19ca10502fff102.receipt", "semantic_database.apply", "dopo", "RESUMED"],
     ["101/result", "pipeline.Cutover.database_operation", "prima", "RESUMED"],
     ["101/result", "pipeline.Cutover.database_operation", "dopo", "RESUMED"]
+  ],
+  "a2_recovery": [
+    ["stop", "after initial claim, before the first request", "NEW_REVIEW_IF_ZERO_PROVED", "test_privileged_executor_compensation.PartialStop.test_initial_stop_cut_before_submission_proves_zero"],
+    ["stop", "after request, before executor receipt", "RECONCILED_WITHOUT_REPLAY", "test_privileged_executor_compensation.PartialStop.test_initial_return_stop_recovers_after_effect_before_receipt"],
+    ["failure-stop", "digest collision before Docker request", "NEW_REVIEW", "test_privileged_executor_compensation.PartialStop.test_zero_request_collision_requires_new_review_and_allows_approved_replacement"],
+    ["failure-stop", "unproved request or changed epoch", "HELD", "test_privileged_executor_compensation.PartialStop.test_prior_ambiguous_request_cannot_stop_again"],
+    ["failure-stop", "new epoch after reconciliation", "HELD", "test_privileged_executor_compensation.PartialStop.test_return_plan_rejects_new_epoch_for_either_cid"],
+    ["start", "forward claim before native start", "NEW_REVIEW_IF_ZERO_PROVED", "test_privileged_executor_start_recovery.FailedStartRecovery.test_forward_start_cut_before_native_claim_proves_zero"],
+    ["start", "after native effects, before native result", "OBSERVED", "test_privileged_executor_start_recovery.FailedStartRecovery.test_start_result_lost_and_mount_removed_before_receipt"],
+    ["start", "Semantic gate generation changes after review", "HELD", "test_privileged_executor_start_recovery.FailedStartRecovery.test_gate_generation_lost_after_review"],
+    ["namespace", "claim exists and original mount is still present", "HELD", "test_privileged_executor_start_recovery.FailedStartRecovery.test_uncertain_unmount_cannot_be_retried_or_reconciled"],
+    ["namespace", "after unmount, before native receipt", "RECONCILED_WITHOUT_REPLAY", "test_privileged_executor_start_recovery.FailedStartRecovery.test_start_result_lost_and_mount_removed_before_receipt"],
+    ["task", "after runtime cleanup, before executor readback", "PHASE_TWO_ONLY", "test_privileged_executor_start_recovery.FailedStartRecovery.test_task_phase_one_effect_before_executor_receipt"],
+    ["task", "after runtime cleanup and before ctr due to expired window", "NEW_REVIEW", "test_privileged_executor_start_recovery.FailedStartRecovery.test_window_expiring_after_phase_one_records_the_receipt_before_held"],
+    ["task", "after ctr delete, before executor receipt", "RECONCILED_WITHOUT_REPLAY", "test_privileged_executor_start_recovery.FailedStartRecovery.test_task_phase_two_effect_before_executor_receipt"],
+    ["task", "unknown delete outcome followed by conflicting task readback", "HELD", "test_privileged_executor_start_recovery.FailedStartRecovery.test_uncertain_stale_task_delete_keeps_the_claim_and_blocks_return"],
+    ["probe", "after claim, before output directory created", "NEW_REVIEW_IF_ZERO_PROVED", "test_privileged_executor_probe_retry.ProbeRetry.test_probe_cut_after_claim_requires_zero_effect_proof"],
+    ["probe", "provider failure with unchanged R3", "NEW_REVIEW", "test_privileged_executor_probe_retry.ProbeRetry.test_provider_unavailable_allows_a_fresh_approved_attempt"],
+    ["probe", "native success before executor receipt", "CLOSE_WITHOUT_REPLAY", "test_privileged_executor_probe_retry.ProbeRetry.test_forward_probe_succeeded_before_executor_receipt"],
+    ["probe", "retry result before custody receipt", "CLOSE_WITHOUT_REPLAY", "test_privileged_executor_probe_retry.ProbeRetry.test_retry_success_before_receipt_closes_without_second_probe"],
+    ["probe", "generation, epoch or queue changes after review", "HELD", "test_privileged_executor_probe_retry.ProbeRetry.test_plan_and_apply_reject_live_drift"],
+    ["recovery", "matching claim read from a different run", "HELD", "test_privileged_executor_probe_retry.ProbeRetry.test_matching_claim_from_different_run_cannot_recover"],
+    ["recovery", "approval absent or reused", "HELD", "test_privileged_executor.Review.test_compensation_requires_protected_apply_and_has_no_sign_phase"]
   ]
 }
