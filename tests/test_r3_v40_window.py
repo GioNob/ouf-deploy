@@ -412,3 +412,13 @@ class SiteTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_created_host_config_accepts_moby_oom_default():
+    import runpy
+    from pathlib import Path
+    M = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/prepare-r3-v40-window.py"))
+    expected = {"OomKillDisable": None, "Runtime": "ouf-semantic-admitted-v2"}
+    assert M["created_host_config_matches"](expected, {"OomKillDisable": False, "Runtime": "ouf-semantic-admitted-v2"})
+    assert not M["created_host_config_matches"](expected, {"OomKillDisable": True, "Runtime": "ouf-semantic-admitted-v2"})
+    assert not M["created_host_config_matches"](expected, {"OomKillDisable": False, "Runtime": "runc"})
