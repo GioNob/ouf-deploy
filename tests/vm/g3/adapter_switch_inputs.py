@@ -293,7 +293,7 @@ def lower_view(path, layers):
 
 
 def seal_container(directory, role, frame, image, policy, limits):
-    """Use the D-042 comparer and historical seal on this Engine's stopped overlay."""
+    """Check the stopped guest layers with the D-042 comparer and historical seal."""
     from importlib.util import module_from_spec, spec_from_file_location
 
     legacy = str(DELIVERY / "tools/semantic_cohort_admission/cohort-draft/tools")
@@ -306,6 +306,7 @@ def seal_container(directory, role, frame, image, policy, limits):
 
     Q.C.stopped(frame)
     cid, iid = frame["Id"], frame["Image"]
+    api.need(frame["GraphDriver"]["Name"] == "overlay2", "VM_D042_OVERLAY2_REQUIRED")
     graph = frame["GraphDriver"]["Data"]
     upper_path = Path(graph["UpperDir"])
     lower = graph["LowerDir"]
@@ -318,13 +319,10 @@ def seal_container(directory, role, frame, image, policy, limits):
         api.need(independent == observed, "VM_D042_IMPORTED_IMAGE_DRIFT")
     with lower_view(WORK / "image-view", lower) as expected_view:
         expected_seal, expected = sealer(rootfs_seal, expected_view, limits)
-    config = WORK / "docker-export-config"
-    config.mkdir(mode=0o700, exist_ok=True)
-    docker = binary("docker")
-    # Export holds the daemon's actual merged mount open. Rebuild the node
-    # view from the stopped upper/init layers and the independent image tree.
-    with module.V1.stopped_export_view((docker["path"], docker["sha256"]), SOCKET, config,
-                                       cid, Path(graph["MergedDir"]), limits["maxBytes"]) as container_view:
+    # The guest's classic overlay2 export can exit while MergedDir remains
+    # mounted. Own the mount lifecycle in the fixture, using the stopped
+    # container's real layers as read-only inputs.
+    with lower_view(WORK / "container-view", f"{upper_path}:{lower}") as container_view:
         effective, actual = sealer(rootfs_seal, container_view, limits)
         upper_seal, upper = sealer(rootfs_seal, upper_path, limits)
         corrections, differences = module.correction(expected, actual, upper, policy["expectedOci"]["mounts"],
@@ -332,6 +330,8 @@ def seal_container(directory, role, frame, image, policy, limits):
         # The fixture images declare their mount targets ahead of time. Any
         # required correction is a fixture or Engine drift, not an implicit edit.
         api.need(not any(row["currentMode"] != row["expectedMode"] for row in corrections), "VM_D042_UNEXPECTED_MODE")
+    # Build the node view separately, substituting the verified fixture tree
+    # for the Engine image layers.
     with lower_view(WORK / "node-view", f"{upper_path}:{init_layer}:{image}") as node_view:
         api.need(sealer(rootfs_seal, node_view, limits) == (effective, actual), "VM_D042_NODE_VIEW_DRIFT")
     measurement = {"containerId": cid, "imageId": iid, "effectiveSeal": effective}

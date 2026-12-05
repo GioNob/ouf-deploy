@@ -1485,9 +1485,12 @@ class G3ScenarioTests(unittest.TestCase):
             subprocess.run([sys.executable, "-I", "-B", "-c", """
 import sys
 from pathlib import Path
+from types import ModuleType
+from unittest.mock import call, patch
 sys.path.insert(0, sys.argv[1])
 import observe
 observe.ROOT = Path(sys.argv[1])
+import adapter_switch_inputs as inputs
 from adapter_switch import ADDRESS, ORIGIN, FORWARD, RETURN, lease_extended
 from adapter_switch_inputs import C, DELIVERY, read_fixture, source_bytes
 from adapter_switch_quota import QUOTA_ROUTES
@@ -1523,6 +1526,40 @@ assert not lease_extended(before, sample(16, 0, 27, 27))
 assert not lease_extended(before, sample(16, 1, 21, 21))
 assert not lease_extended(before, sample(16, 1, 27, 21))
 assert lease_extended(before, sample(16, 1, 27, 27))
+
+# Exercise fixture sealing with the real D-042 comparison, simulating only
+# the filesystem reads and mount commands that require a Linux guest.
+sys.path[:0] = [str(DELIVERY / "tools" / name)
+                for name in ("semantic_image_rootfs", "semantic_stopped_rootfs")]
+observer = ModuleType("tools.semantic_provider_node_observation")
+observer.rootfs_seal = object()
+layer = "/engine/layer/diff"
+init = "/engine/container-init/diff"
+upper = Path("/engine/container/diff")
+image = observe.ROOT / "authored-image"
+lowers = f"{init}:{layer}"
+frame = {"Id": "c" * 64, "Image": "sha256:" + "a" * 64,
+         "State": {"Status": "created", "Pid": 0, "Running": False, "Paused": False, "Restarting": False},
+         "GraphDriver": {"Name": "overlay2", "Data": {"LowerDir": lowers, "UpperDir": str(upper)}}}
+root_entry = {"path": "", "kind": "directory", "mode": 0o755, "uid": 0, "gid": 0, "links": 1, "xattrs": {}}
+
+def read_entries(sealer, path, limits):
+    assert sealer is observer.rootfs_seal
+    entry = dict(root_entry, links=2) if path == upper else root_entry
+    return {"sha256": "seal"}, {"": entry}
+
+with patch.dict(sys.modules, {observer.__name__: observer}), patch.object(inputs, "WORK", observe.ROOT), \
+     patch("rootfs_difference_report.entries", side_effect=read_entries), \
+     patch.object(inputs, "command") as mount, patch.object(inputs, "write", side_effect=lambda path, value: value):
+    receipt = inputs.seal_container(observe.ROOT / "seal", "adapter", frame, image, {"expectedOci": {"mounts": []}}, {})
+    assert receipt["comparison"]["nodeViewMatches"]
+    assert receipt["effectiveSeal"] == {"sha256": "seal"}
+    expected_mounts = [("image-view", lowers), ("container-view", f"{upper}:{lowers}"),
+                       ("node-view", f"{upper}:{init}:{image}")]
+    assert mount.call_args_list == [operation for name, layers in expected_mounts for operation in (
+        call("mount", "-t", "overlay", "overlay", "-o", f"ro,lowerdir={layers}", observe.ROOT / name),
+        call("umount", observe.ROOT / name))]
+    assert all(not (observe.ROOT / name).exists() for name, _ in expected_mounts)
 """, dest], check=True, timeout=30)
 
     def test_manifest_includes_real_sources_and_phase_scripts(self):
