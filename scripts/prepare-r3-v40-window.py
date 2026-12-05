@@ -87,6 +87,11 @@ def stopped(frame, *, fresh=False):
         need(state["StartedAt"].startswith("0001-") and frame["RestartCount"] == 0, "NEVER_STARTED_REQUIRED")
 
 
+def created_host_config_matches(expected, actual):
+    """Moby materializes a requested null OomKillDisable as false at create time (VPS 05/12)."""
+    return requested_host_config_matches(expected, actual, started=True)
+
+
 def creation_request(old, image, networks, transaction, policy):
     """Keep the approved adapter application and host controls on the new image."""
     host = deepcopy(old["HostConfig"])
@@ -327,7 +332,7 @@ class Window:
                  and frame["Image"] == plan["imageId"]
                  and all(frame["Config"].get(k) == v for k, v in request.items()
                          if k not in ("HostConfig", "NetworkingConfig"))
-                 and requested_host_config_matches(request["HostConfig"], frame["HostConfig"]),
+                 and created_host_config_matches(request["HostConfig"], frame["HostConfig"]),
                  "CREATE_FRAME_REQUIRES_RECONCILIATION")
             D.live_network(frame, self.networks)
             recipe = self.new_recipe(frame["Id"])
