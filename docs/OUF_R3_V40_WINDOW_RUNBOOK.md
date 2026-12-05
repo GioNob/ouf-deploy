@@ -116,7 +116,7 @@ eq "$(jq -er .archiveSha256 "$W/image-verified.json")" "$approved_archive_sha"
 **Decisione 2b.** Il proprietario dell'esecutore conferma la testa protetta corrente dopo i merge e la conclusione dei job privilegiati. Per #272 verificare l'ascendenza del commit dei book `2df57942183078d68c1ad9af479ac80b1e815c13` sulla nuova testa. Includere `--with-272` in entrambe le chiamate dopo quel merge. Se #272 è integrata con SHA riscritti, confrontare i blob reviewati prima di usare un nuovo pin. Il branch locale del pacchetto conserva ancora la separazione fra le due PR.
 
 ```bash
-flags272=()  # Dopo il merge verificato di #272, usare flags272=(--with-272).
+flags272=(--with-272)  # #272 unita su main (00f18fd9); ascendenza di 2df57942 verificata in 2b.
 G="$checkout/scripts/gen_r3_v40_window.py"
 "$p" -I -B "$G" profile-pins "$main_sha" "${flags272[@]}" > "$W/executor-pins.json"
 record delivery V40_DELIVERY_SEALED "$p" -I -B "$G" delivery "$main_sha" \
@@ -124,8 +124,8 @@ record delivery V40_DELIVERY_SEALED "$p" -I -B "$G" delivery "$main_sha" \
 D="$W/delivery"
 delivery_sha=$(jq -er .sha256 "$W/delivery.json")
 closure() {
-  eq "$(h "$D/SHA256SUMS")" "$delivery_sha"
-  (cd "$D"; sha256sum --check --strict --status SHA256SUMS)
+  eq "$(h "$D/SHA256SUMS")" "$delivery_sha" || return 1
+  (cd "$D" && sha256sum --check --strict --status SHA256SUMS) || return 1
 }
 closure
 ```
@@ -208,7 +208,7 @@ sys.stdout.buffer.write(canonical({name: {"path": str(root / name), "sha256": sh
                                     for name in SOURCE_INPUTS_V25}) + b"\n")
 PY
 seal_site() (
-  closure
+  closure || exit 1
   set -o noclobber
   "$p" -I -B - "$D" "$1" > "$2" <<'PY'
 import json, pathlib, sys
@@ -223,7 +223,7 @@ site="$W/site.json"
 seal_site "$W/site.draft.json" "$site"
 site_sha=$(h "$site")
 prepare() {
-  closure
+  closure || return 1
   "$p" -I -B "$D/scripts/prepare-r3-v40-window.py" "$site" "$site_sha" "$@"
 }
 install_root=$(jq -er .installRoot "$site")
@@ -233,7 +233,7 @@ nft=/usr/sbin/nft
 operate() {
   local action=$1 sequence=$2 wrapper_sha=$3
   shift 3
-  closure
+  closure || return 1
   "$p" -I -B "$D/scripts/operate-semantic-provider-r3.py" --action "$action" \
     --install-root "$install_root" --wrapper "$wrapper" --wrapper-sha256 "$wrapper_sha" \
     --docker /usr/bin/docker --docker-sha256 "$(jq -er .docker.sha256 "$site")" \
