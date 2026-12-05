@@ -1,6 +1,7 @@
 """Rebind the retained v25/D-107 fixture to real guest artifacts for D-115."""
 from contextlib import contextmanager
 from copy import deepcopy
+import json
 import os
 from pathlib import Path
 import shutil
@@ -28,6 +29,7 @@ from tools.semantic_provider_routes import quota_migration as Q, quota_release
 INSTALL = Path("/etc/ouf/deploy-snapshots/semantic-provider-r3-install-v1")
 WRAPPER = Path("/usr/local/sbin/ouf-semantic-admitted-v2")
 SOCKET = "unix:///var/run/docker.sock"
+DOCKER = ("docker", "--host", SOCKET)
 RUNTIME = "ouf-semantic-admitted-v2"
 ROLES = ("adapter", "southbound")
 ACCEPT = "scripts/issue-semantic-provider-acceptance-v51.py"
@@ -37,6 +39,16 @@ ACCEPTANCE_CLOSURE = ("tools/semantic_runtime_v51/semantic_provider_docker_runti
 SOURCE = ROOT / "adapter-switch-sources"
 INPUTS = ROOT / "adapter-switch-inputs"
 QUOTA_ROUTES = {"POST": "/cgi-bin/search", "GET": "/cgi-bin/fetch"}
+
+
+def docker(*args):
+    return command(*DOCKER, *args, env={**os.environ, "DOCKER_API_VERSION": "1.44"})
+
+
+def inspect(cid):
+    rows = json.loads(docker("container", "inspect", cid))
+    api.need(len(rows) == 1 and rows[0]["Id"] == cid, "VM_D115_DOCKER_INSPECT_UNPROVEN")
+    return rows[0]
 
 
 def bind(path):
@@ -315,6 +327,52 @@ def layer_view(path, lowers, *, upper=None):
         shutil.rmtree(path)
 
 
+@contextmanager
+def mounted_engine_rootfs(cid, root):
+    if os.path.ismount(root):
+        yield
+        return
+
+    # Keep the export open until the direct read finishes. The Engine owns the
+    # mount lifetime, including on classic overlay2 where it can retain the mount.
+    with subprocess.Popen([*DOCKER, "export", cid], stdout=subprocess.PIPE,
+                          env={**os.environ, "DOCKER_API_VERSION": "1.44"}) as export:
+        try:
+            deadline = time.monotonic() + 20
+            while not os.path.ismount(root):
+                api.need(export.poll() is None and time.monotonic() < deadline,
+                         "VM_D042_ENGINE_ROOTFS_UNMOUNTED")
+                time.sleep(0.05)
+            yield
+            subprocess.run(["cat"], stdin=export.stdout, stdout=subprocess.DEVNULL, check=True, timeout=30)
+            api.need(export.wait(timeout=10) == 0, "VM_D042_ENGINE_EXPORT_FAILED")
+        finally:
+            if export.poll() is None:
+                export.kill()
+
+
+def observe_node_rootfs(frame, read_entries, reconstructed):
+    cid = frame["Id"]
+    observed = inspect(cid)
+    Q.C.stopped(observed)
+    graph = observed["GraphDriver"]
+    data = graph["Data"]
+    original = frame["GraphDriver"]["Data"]
+    api.need(observed["Image"] == frame["Image"] and graph["Name"] == "overlay2"
+             and all(data[key] == original[key] for key in ("LowerDir", "UpperDir")),
+             "VM_D042_ENGINE_FRAME_DRIFT")
+    root = Path(data["MergedDir"])
+    api.need(root.is_absolute() and root == Path(original["UpperDir"]).with_name("merged")
+             and root.resolve() == root, "VM_D042_ENGINE_ROOTFS_PATH_DRIFT")
+    with mounted_engine_rootfs(cid, root):
+        before = root.stat()
+        direct = read_entries(root)
+        after = root.stat()
+        api.need(os.path.ismount(root) and os.path.samestat(before, after), "VM_D042_ENGINE_ROOTFS_CHANGED")
+        api.need(direct == reconstructed, "VM_D042_NODE_VIEW_DRIFT")
+    return {"nodeRootfsPath": str(root), "nodeRootfsSeal": direct[0], "nodeViewMatches": True}
+
+
 def seal_container(directory, role, frame, image, policy, limits, *, details, certificate=None):
     """Check the stopped guest layers with the D-042 comparer and historical seal."""
     from importlib.util import module_from_spec, spec_from_file_location
@@ -345,8 +403,7 @@ def seal_container(directory, role, frame, image, policy, limits, *, details, ce
     engine_lowers = [init_layer, *image_layers]
     with layer_view(WORK / "image-view", engine_lowers) as expected_view:
         expected_seal, expected = sealer(rootfs_seal, expected_view, limits)
-    # The guest's classic overlay2 export can exit while MergedDir remains
-    # mounted. Use one scratch overlay at a time over physical directories.
+    # Reconstruct the stopped tree before reading Docker's actual mount.
     with layer_view(WORK / "container-view", engine_lowers, upper=upper_path) as container_view:
         effective, actual = sealer(rootfs_seal, container_view, limits)
         upper_seal, upper = sealer(rootfs_seal, upper_path, limits)
@@ -370,14 +427,11 @@ def seal_container(directory, role, frame, image, policy, limits, *, details, ce
             entry = actual.get("vm-southbound.crt", {})
             api.need(entry.get("kind") == "file" and entry.get("sha256") == C.sha(certificate.read_bytes()),
                      "VM_D115_CERTIFICATE")
-    # Build the node view separately, substituting the verified fixture tree
-    # for the Engine image layers.
-    with layer_view(WORK / "node-view", [init_layer, image], upper=upper_path) as node_view:
-        api.need(sealer(rootfs_seal, node_view, limits) == (effective, actual), "VM_D042_NODE_VIEW_DRIFT")
+    node = observe_node_rootfs(frame, lambda root: sealer(rootfs_seal, root, limits), (effective, actual))
     measurement = {"containerId": cid, "imageId": iid, "effectiveSeal": effective}
     return measurement | {
         "offlineImageReceipt": write(directory / "image.json", {"imageId": iid, "rootfsSeal": expected_seal}),
         "offlineDockerReceipt": write(directory / "engine.json", measurement | {"upperSeal": upper_seal}),
         "comparison": write(directory / "comparison.json", measurement | {
             "schema": "ouf.semantic-provider-b1-post-create-comparison.v1", "role": role, "rule": "D-042",
-            "nodeViewMatches": True, "differences": differences})}
+            **node, "differences": differences})}

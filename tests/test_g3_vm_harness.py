@@ -1512,10 +1512,12 @@ class G3ScenarioTests(unittest.TestCase):
             self.assertIn("adapter-switch-inputs/quotaMigration", manifest)
             self.assertIn("adapter_switch_quota.py", manifest)
             subprocess.run([sys.executable, "-I", "-B", "-c", """
+import json
+import os
 import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from unittest.mock import call, patch
+from unittest.mock import MagicMock, call, patch
 sys.path.insert(0, sys.argv[1])
 import observe
 observe.ROOT = Path(sys.argv[1])
@@ -1556,8 +1558,8 @@ assert not lease_extended(before, sample(16, 1, 21, 21))
 assert not lease_extended(before, sample(16, 1, 27, 21))
 assert lease_extended(before, sample(16, 1, 27, 27))
 
-# Exercise fixture sealing with the real D-042 comparison, simulating only
-# the filesystem reads and mount commands that require a Linux guest.
+# Exercise fixture sealing with the real D-042 comparison and simulated guest
+# mount and Engine calls. The inspected root has its own certificate bytes.
 sys.path[:0] = [str(DELIVERY / "tools" / name)
                 for name in ("semantic_image_rootfs", "semantic_stopped_rootfs")]
 from prepare_provider_image_rootfs import Denied
@@ -1567,61 +1569,103 @@ observer.rootfs_seal = object()
 engine_init = "/engine/container-init/diff"
 engine_layer = "/engine/layer/diff"
 engine_lowers = f"{engine_init}:{engine_layer}"
-upper = Path("/engine/container/diff")
+node_root = (observe.ROOT / "engine/merged").resolve()
+node_root.mkdir(parents=True)
+upper = node_root.with_name("diff")
 image = observe.ROOT / "authored-image"
 frame = {"Id": "c" * 64, "Image": "sha256:" + "a" * 64,
          "State": {"Status": "created", "Pid": 0, "Running": False, "Paused": False, "Restarting": False},
-         "GraphDriver": {"Name": "overlay2", "Data": {"LowerDir": engine_lowers, "UpperDir": str(upper)}}}
+         "GraphDriver": {"Name": "overlay2", "Data": {"LowerDir": engine_lowers, "UpperDir": str(upper),
+                                                    "MergedDir": str(node_root)}}}
+inspected = json.loads(json.dumps(frame))
 root_entry = {"path": "", "kind": "directory", "mode": 0o755, "uid": 0, "gid": 0, "links": 1, "xattrs": {}}
 certificate = observe.ROOT / "configured-certificate"
 certificate.write_bytes(b"fixture certificate")
 cert_entry = {"path": "vm-southbound.crt", "kind": "file", "mode": 0o644, "uid": 0, "gid": 0, "links": 1,
               "size": len(certificate.read_bytes()), "sha256": C.sha(certificate.read_bytes()), "xattrs": {}}
+node_cert = node_root / cert_entry["path"]
+node_cert.write_bytes(certificate.read_bytes())
+node_reads = []
 unexpected_upper = {}
 
 def read_entries(sealer, path, limits):
     assert sealer is observer.rootfs_seal
     if path == upper:
         rows = {"": dict(root_entry, links=2), **unexpected_upper}
+    elif path == node_root:
+        node_reads.append(path)
+        raw = node_cert.read_bytes()
+        rows = {"": root_entry, cert_entry["path"]: dict(cert_entry, size=len(raw), sha256=C.sha(raw))}
     else:
         rows = {"": root_entry, cert_entry["path"]: cert_entry}
-    return {"sha256": "seal"}, rows
+    return {"sha256": C.sha(C.canonical(rows))}, rows
 
 mounted = set()
 
-def engine_command(tool, *args):
+def engine_command(tool, *args, **kwargs):
     if tool == "mount":
         assert not mounted, "overlays must be mounted sequentially"
         mounted.add(args[-1])
     elif tool == "umount":
         mounted.remove(args[-1])
+    elif (tool, *args) == (*inputs.DOCKER, "container", "inspect", frame["Id"]):
+        assert kwargs["env"] == {"DOCKER_API_VERSION": "1.44"}
+        return json.dumps([inspected])
 
-guest_os = SimpleNamespace(path=SimpleNamespace(ismount=mounted.__contains__), chown=lambda *args: None,
+export = MagicMock()
+export.__enter__.return_value = export
+export.wait.return_value = export.poll.return_value = 0
+guest_os = SimpleNamespace(path=SimpleNamespace(ismount=lambda path: path in mounted or
+                                                (path == node_root and start_export.called),
+                                                samestat=os.path.samestat), environ={}, chown=lambda *args: None,
                            listxattr=lambda path: [], stat=lambda path: SimpleNamespace(st_uid=0, st_gid=0, st_mode=0o755))
 with patch.dict(sys.modules, {observer.__name__: observer}), patch.object(inputs, "WORK", observe.ROOT), \
      patch("rootfs_difference_report.entries", side_effect=read_entries), \
      patch.object(inputs, "command", side_effect=engine_command) as mount, patch.object(inputs, "os", guest_os), \
-     patch.object(inputs, "write", side_effect=lambda path, value: value):
+     patch.object(inputs.subprocess, "Popen", return_value=export) as start_export, \
+     patch.object(inputs.subprocess, "run") as drain_export, \
+     patch.object(inputs, "write", side_effect=lambda path, value: value) as write:
     details = {}
     policy = {"expectedOci": {"mounts": []}}
     receipt = inputs.seal_container(observe.ROOT / "seal", "southbound", frame, image, policy, {},
                                     details=details, certificate=certificate)
     assert receipt["comparison"]["nodeViewMatches"]
-    assert receipt["effectiveSeal"] == {"sha256": "seal"}
+    assert receipt["comparison"]["nodeRootfsPath"] == str(node_root)
+    assert receipt["comparison"]["nodeRootfsSeal"] == receipt["effectiveSeal"]
+    assert node_reads == [node_root]
+    start_export.assert_called_once_with([*inputs.DOCKER, "export", frame["Id"]], stdout=inputs.subprocess.PIPE,
+                                         env={"DOCKER_API_VERSION": "1.44"})
+    drain_export.assert_called_once_with(["cat"], stdin=export.stdout, stdout=inputs.subprocess.DEVNULL,
+                                         check=True, timeout=30)
     assert not details
     expected_calls = []
-    for name, layers in [("image-view", engine_lowers), ("container-view", engine_lowers),
-                         ("node-view", f"{engine_init}:{image}")]:
+    for name in ("image-view", "container-view"):
         directory = observe.ROOT / name
         scratch = directory / "upper"
         if name != "image-view":
             expected_calls.append(call("cp", "--archive", "--preserve=xattr", "--no-target-directory", "--", upper, scratch))
-        options = f"ro,index=off,lowerdir={layers},upperdir={scratch},workdir={directory / 'work'}"
+        options = f"ro,index=off,lowerdir={engine_lowers},upperdir={scratch},workdir={directory / 'work'}"
         expected_calls.extend((call("mount", "-t", "overlay", "overlay", "-o", options, directory / "view"),
                                call("umount", directory / "view")))
         assert not directory.exists()
-    assert mount.call_args_list == expected_calls
+    assert mount.call_args_list == [*expected_calls, call(*inputs.DOCKER, "container", "inspect", frame["Id"],
+                                                         env={"DOCKER_API_VERSION": "1.44"})]
     assert not mounted
+    for path, content, reason in (
+        (image, certificate.read_bytes(), "VM_D042_ENGINE_ROOTFS_PATH_DRIFT"),
+        (node_root, b"other certificate!!", "VM_D042_NODE_VIEW_DRIFT"),
+    ):
+        inspected["GraphDriver"]["Data"]["MergedDir"] = str(path)
+        node_cert.write_bytes(content)
+        write.reset_mock()
+        try:
+            inputs.seal_container(observe.ROOT / "seal", "southbound", frame, image, policy, {}, details=details)
+            raise AssertionError("the wrong node tree must block D115-D042-ACCEPTANCE")
+        except ValueError as error:
+            assert str(error) == reason, error
+        write.assert_not_called()
+        assert not mounted
+    assert start_export.call_count == 1
     # A byte-identical copy-up is invisible in the merged view and still denied.
     unexpected_upper[cert_entry["path"]] = cert_entry
     try:

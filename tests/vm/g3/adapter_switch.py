@@ -1,6 +1,5 @@
 """Same-boot D-115 qualification using the G3 guest Engine and pinned controllers."""
 from copy import deepcopy
-import json
 from pathlib import Path
 import os
 import runpy
@@ -18,9 +17,9 @@ from observe import ROOT, boot_id, command, load, unit, versions
 from fixture_image import busybox_rootfs, import_image
 from adapter_switch_dns import PROVIDER_ADDRESS as ADDRESS, dns_response, observe_with_denial, provider_questions
 from adapter_switch_inputs import (
-    C, D, DELIVERY, I, INSTALL, PROFILE_PATH, ROLES, RUNTIME, SOCKET, WORK, WRAPPER,
+    C, D, DELIVERY, DOCKER, I, INSTALL, PROFILE_PATH, ROLES, RUNTIME, SOCKET, WORK, WRAPPER,
     add_attestation, api, argv, binary, bind,
-    cli, coordinator, encode, input_index, mount_inputs, pinned, plan_apply, read_fixture, recipes,
+    cli, coordinator, docker, encode, input_index, inspect, mount_inputs, pinned, plan_apply, read_fixture, recipes,
     seal_container, source_bytes, write,
 )
 
@@ -38,17 +37,8 @@ ORIGIN, FORWARD, RETURN = 39, 40, 41
 ISSUER = "scripts/issue-semantic-provider-operation-authorization.py"
 UPGRADE = "scripts/upgrade-semantic-provider-r3.py"
 KEY_REF = "vm-adapter-switch"
-DOCKER = ("docker", "--host", SOCKET)
 WAITING = "SEMANTIC_PROVIDER_R3_UPGRADED_WAITING"
 ISSUED = "SEMANTIC_PROVIDER_OPERATION_AUTHORIZATION_ISSUED"
-
-
-def docker(*args):
-    return command(*DOCKER, *args, env={**os.environ, "DOCKER_API_VERSION": "1.44"})
-
-
-def inspect(cid):
-    return json.loads(docker("inspect", cid))[0]
 
 
 def state(frame):
