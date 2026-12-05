@@ -498,14 +498,6 @@ def configure_baseline(quota, details):
             "-keyout", WORK / "southbound-fixture.key", "-out", cert)
     name, tree = image(data, "39")
     frames = {role: create(data, role, name, "39", networks, native) for role in ROLES}
-    observed_cert = WORK / "southbound-engine.crt"
-    docker("cp", f"{frames['southbound']['Id']}:/vm-southbound.crt", observed_cert)
-    observed_der = subprocess.check_output(["openssl", "x509", "-in", observed_cert, "-outform", "DER"], timeout=10)
-    configured_der = subprocess.check_output(["openssl", "x509", "-in", cert, "-outform", "DER"], timeout=10)
-    api.need(observed_der == configured_der and "does match" in command(
-        "openssl", "x509", "-in", observed_cert, "-noout", "-checkhost", "vm-southbound"), "VM_D115_CERTIFICATE")
-    data["successors"]["southboundCertificate"] = {"configuredDerMatches": True, "sni": "vm-southbound",
-                                                    "derSha256": C.sha(observed_der)}
     settings = data["settings"]
     authority = attestation_authority(data, native)
     commands = {key: binary(key) for key in ("ip", "mount", "nft", "nsenter", "umount", "unshare")}
@@ -535,8 +527,17 @@ def configure_baseline(quota, details):
         owner["kernel"], empty_provider_sets=True)["nftRules"].encode())
     owner.update(nftPath=native["nft"]["path"], nftSha256=native["nft"]["sha256"])
     coordinator(data, native["nft"], I.lease_structure_hash(nft_pair(owner)))
+    # Verify the certificate from the sealed rootfs. Docker's archive endpoint
+    # sets up mounts on the stopped container before serving a copy.
     seals = {role: seal_container(WORK / "seals-39" / role, role, frame, tree, data[f"{role}/policy"],
-                                 settings["rootfsLimits"]) for role, frame in frames.items()}
+                                 settings["rootfsLimits"], details=details,
+                                 certificate=cert if role == "southbound" else None)
+             for role, frame in frames.items()}
+    api.need("does match" in command("openssl", "x509", "-in", cert, "-noout", "-checkhost", "vm-southbound"),
+             "VM_D115_CERTIFICATE")
+    configured_der = subprocess.check_output(["openssl", "x509", "-in", cert, "-outform", "DER"], timeout=10)
+    data["successors"]["southboundCertificate"] = {"configuredDerMatches": True, "sni": "vm-southbound",
+                                                    "derSha256": C.sha(configured_der)}
     acceptance = add_attestation(WORK / "origin", data, frames, seals, authority, trace=details["controllers"])
     origin = publish_origin(data, native)
     head = verified_head(data, ORIGIN)
@@ -651,7 +652,8 @@ def exercise(case, details, check):
              "VM_D115_IP_COEXISTENCE")
     check("D115-IP-COEXISTENCE")
     limits = forward["settings"]["rootfsLimits"]
-    seal = seal_container(WORK / "seals-40/adapter", "adapter", fresh, tree, forward["adapter/policy"], limits)
+    seal = seal_container(WORK / "seals-40/adapter", "adapter", fresh, tree, forward["adapter/policy"], limits,
+                          details=details)
     seals = {"adapter": seal, "southbound": original["rootfs"]["roles"]["southbound"]}
     acceptance = add_attestation(WORK / "forward", forward, {"adapter": fresh, "southbound": south}, seals,
                                  authority, predecessor=original, trace=details["controllers"])

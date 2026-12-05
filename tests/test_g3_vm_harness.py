@@ -1546,6 +1546,8 @@ assert lease_extended(before, sample(16, 1, 27, 27))
 # the filesystem reads and mount commands that require a Linux guest.
 sys.path[:0] = [str(DELIVERY / "tools" / name)
                 for name in ("semantic_image_rootfs", "semantic_stopped_rootfs")]
+from prepare_provider_image_rootfs import Denied
+
 observer = ModuleType("tools.semantic_provider_node_observation")
 observer.rootfs_seal = object()
 engine_init = "/engine/container-init/diff"
@@ -1557,11 +1559,19 @@ frame = {"Id": "c" * 64, "Image": "sha256:" + "a" * 64,
          "State": {"Status": "created", "Pid": 0, "Running": False, "Paused": False, "Restarting": False},
          "GraphDriver": {"Name": "overlay2", "Data": {"LowerDir": engine_lowers, "UpperDir": str(upper)}}}
 root_entry = {"path": "", "kind": "directory", "mode": 0o755, "uid": 0, "gid": 0, "links": 1, "xattrs": {}}
+certificate = observe.ROOT / "configured-certificate"
+certificate.write_bytes(b"fixture certificate")
+cert_entry = {"path": "vm-southbound.crt", "kind": "file", "mode": 0o644, "uid": 0, "gid": 0, "links": 1,
+              "size": len(certificate.read_bytes()), "sha256": C.sha(certificate.read_bytes()), "xattrs": {}}
+unexpected_upper = {}
 
 def read_entries(sealer, path, limits):
     assert sealer is observer.rootfs_seal
-    entry = dict(root_entry, links=2) if path == upper else root_entry
-    return {"sha256": "seal"}, {"": entry}
+    if path == upper:
+        rows = {"": dict(root_entry, links=2), **unexpected_upper}
+    else:
+        rows = {"": root_entry, cert_entry["path"]: cert_entry}
+    return {"sha256": "seal"}, rows
 
 mounted = set()
 
@@ -1578,9 +1588,13 @@ with patch.dict(sys.modules, {observer.__name__: observer}), patch.object(inputs
      patch("rootfs_difference_report.entries", side_effect=read_entries), \
      patch.object(inputs, "command", side_effect=engine_command) as mount, patch.object(inputs, "os", guest_os), \
      patch.object(inputs, "write", side_effect=lambda path, value: value):
-    receipt = inputs.seal_container(observe.ROOT / "seal", "adapter", frame, image, {"expectedOci": {"mounts": []}}, {})
+    details = {}
+    policy = {"expectedOci": {"mounts": []}}
+    receipt = inputs.seal_container(observe.ROOT / "seal", "southbound", frame, image, policy, {},
+                                    details=details, certificate=certificate)
     assert receipt["comparison"]["nodeViewMatches"]
     assert receipt["effectiveSeal"] == {"sha256": "seal"}
+    assert not details
     expected_calls = []
     for name, layers in [("image-view", engine_lowers), ("container-view", engine_lowers),
                          ("node-view", f"{engine_init}:{image}")]:
@@ -1593,6 +1607,17 @@ with patch.dict(sys.modules, {observer.__name__: observer}), patch.object(inputs
                                call("umount", directory / "view")))
         assert not directory.exists()
     assert mount.call_args_list == expected_calls
+    assert not mounted
+    # A byte-identical copy-up is invisible in the merged view and still denied.
+    unexpected_upper[cert_entry["path"]] = cert_entry
+    try:
+        inputs.seal_container(observe.ROOT / "seal", "southbound", frame, image, policy, {},
+                              details=details, certificate=certificate)
+        raise AssertionError("an undeclared upper entry must be denied")
+    except Denied as error:
+        assert str(error) == "POST_CREATE_UPPER_UNDECLARED_PATH", error
+    assert details["rootfsUpper"] == {"role": "southbound", "containerId": frame["Id"],
+                                      "undeclaredPaths": ["/vm-southbound.crt"], "missingPaths": []}
     assert not mounted
 
 failed_view = observe.ROOT / "failed-view"

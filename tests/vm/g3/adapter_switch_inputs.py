@@ -313,7 +313,7 @@ def layer_view(path, lowers, *, upper=None):
         shutil.rmtree(path)
 
 
-def seal_container(directory, role, frame, image, policy, limits):
+def seal_container(directory, role, frame, image, policy, limits, *, details, certificate=None):
     """Check the stopped guest layers with the D-042 comparer and historical seal."""
     from importlib.util import module_from_spec, spec_from_file_location
 
@@ -348,11 +348,26 @@ def seal_container(directory, role, frame, image, policy, limits):
     with layer_view(WORK / "container-view", engine_lowers, upper=upper_path) as container_view:
         effective, actual = sealer(rootfs_seal, container_view, limits)
         upper_seal, upper = sealer(rootfs_seal, upper_path, limits)
-        corrections, differences = module.correction(expected, actual, upper, policy["expectedOci"]["mounts"],
-                                                       module.source_kind)
+        mounts = policy["expectedOci"]["mounts"]
+        try:
+            corrections, differences = module.correction(expected, actual, upper, mounts, module.source_kind)
+        except module.Denied as error:
+            if str(error) == "POST_CREATE_UPPER_UNDECLARED_PATH":
+                _, allowed, copied = module.mount_targets(mounts, expected, module.source_kind)
+                required = {""} | set(allowed)
+                details["rootfsUpper"] = {
+                    "role": role, "containerId": cid,
+                    "undeclaredPaths": ["/" + name for name in sorted(set(upper) - required - copied)],
+                    "missingPaths": ["/" + name for name in sorted(required - set(upper))],
+                }
+            raise
         # The fixture images declare their mount targets ahead of time. Any
         # required correction is a fixture or Engine drift, not an implicit edit.
         api.need(not any(row["currentMode"] != row["expectedMode"] for row in corrections), "VM_D042_UNEXPECTED_MODE")
+        if certificate is not None:
+            entry = actual.get("vm-southbound.crt", {})
+            api.need(entry.get("kind") == "file" and entry.get("sha256") == C.sha(certificate.read_bytes()),
+                     "VM_D115_CERTIFICATE")
     # Build the node view separately, substituting the verified fixture tree
     # for the Engine image layers.
     with layer_view(WORK / "node-view", [init_layer, image], upper=upper_path) as node_view:
