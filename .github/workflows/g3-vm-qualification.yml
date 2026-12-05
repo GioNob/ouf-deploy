@@ -110,8 +110,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-          # The D-115 preparer reads the pinned pre-patch blobs by commit.
-          fetch-depth: ${{ startsWith(matrix.scenario, 'g3/adapter-switch-') && '0' || '1' }}
+          fetch-depth: 1
       - name: Select ephemeral directories
         shell: bash
         run: |

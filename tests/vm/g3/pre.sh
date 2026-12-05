@@ -8,7 +8,7 @@ install -d -m 0700 /var/lib/g3-vm
 cp -R -- source /var/lib/g3-vm/
 case "$1" in
     adapter-switch-*)
-        cp -R -- adapter-switch-controllers adapter-switch-inputs adapter-switch-sources /var/lib/g3-vm/
+        cp -R -- adapter-switch-controllers adapter-switch-inputs adapter-switch-sources adapter-switch-g2-sources /var/lib/g3-vm/
         chmod -R go-rwx /var/lib/g3-vm/adapter-switch-controllers
         install -m 0600 adapter_switch*.py fixture_image.py observe.py signing.py live_observer.py plan_trace.py \
             adapter-switch-commit /var/lib/g3-vm/

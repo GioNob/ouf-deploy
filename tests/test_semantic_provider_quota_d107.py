@@ -159,10 +159,10 @@ class QuotaRelease(unittest.TestCase):
         self.assertEqual(Q.execute('read', root=self.root)['sha256'], R.sha(self.initial))
 
 
-def r3_inputs():
+def r3_inputs(*, sealed=True):
     from test_semantic_provider_r3_v25 import fixture
 
-    inputs, _, predecessor = fixture(sealed=True)
+    inputs, _, predecessor = fixture(sealed=sealed)
     auth_source = 'tools/semantic_provider_operation/authorization.py'
     return inputs | {'sources': inputs['sources'] | {auth_source: (ROOT / auth_source).read_bytes()}}, predecessor
 

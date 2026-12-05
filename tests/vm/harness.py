@@ -138,9 +138,12 @@ def stage_adapter_switch(destination, *, quota):
     sys.path[:0] = [str(repo), str(ROOT.parent)]
     try:
         import test_semantic_provider_r3_adapter_transition as fixture
+        from test_semantic_provider_r3_v12 import fixture as retained_g2
 
         fixture.setUpModule()
-        _, _, baseline = fixture.fixture(quota)
+        # Use the same checkout-based v25 inputs as the native window cases.
+        _, _, baseline = fixture.fixture(quota, sealed=False)
+        _, _, retained_sources, _ = retained_g2()
     finally:
         del sys.path[:2]
     stage = runpy.run_path(str(repo / "scripts/stage-r3-v40-adapter-controllers.py"))
@@ -166,6 +169,7 @@ def stage_adapter_switch(destination, *, quota):
     (destination / "adapter-switch-commit").write_bytes(pin)
     stage["write_sources"](destination / "adapter-switch-inputs", baseline["files"])
     stage["write_sources"](destination / "adapter-switch-sources", baseline["sources"])
+    stage["write_sources"](destination / "adapter-switch-g2-sources", retained_sources)
 
 
 def stage_suite(suite, destination, *, deliver_g3=False, window_inputs=False, adapter_switch=None):

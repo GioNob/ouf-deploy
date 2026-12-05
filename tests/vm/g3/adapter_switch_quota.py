@@ -13,6 +13,10 @@ base=/run/ouf-semantic-provider
 case "$QUERY_STRING" in phase=pre|phase=post) ;; *) exit 1 ;; esac
 /busybox grep -Fq "\\\"$REQUEST_METHOD\\\":\\\"$SCRIPT_NAME\\\"" "$base/historical-apisix.yaml"
 test "$(/busybox cat "$base/quota/limit")" = 1
+if [ "$REQUEST_METHOD" = POST ]; then
+    test "$CONTENT_LENGTH" = 12
+    test "$(/busybox head -c 12)" = query=teatri
+fi
 if /busybox mkdir "$base/quota-state/worker/$REQUEST_METHOD-$QUERY_STRING" 2>/dev/null; then
     status="200 OK"
 else
@@ -36,6 +40,7 @@ def exchange(client, pid, method, uri, phase):
     query = f"phase={phase}"
     body = b"query=teatri" if method == "POST" else b""
     request = (f"{method} {uri}?{query} HTTP/1.0\r\nHost: vm-southbound\r\n"
+               "Content-Type: application/x-www-form-urlencoded\r\n"
                f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n").encode() + body
     contract = {"method": method, "uri": uri, "querySha256": C.sha(query.encode()), "bodySha256": C.sha(body)}
     digest = C.sha(C.canonical(contract))
@@ -65,7 +70,9 @@ def qualify_before_switch(data, adapter, south, image_tree, details):
     # fixture epoch. The mounted server is the actual retained southbound CID.
     from adapter_switch import ORIGIN, docker, inspect, record_epoch, stopped
 
-    client = WORK / "qualification-busybox"
+    # BusyBox dispatches by basename before looking at argv[1].
+    client = WORK / "qualification-client" / "busybox"
+    client.parent.mkdir(mode=0o700)
     docker("cp", f"{adapter['Id']}:/busybox", client)
     api.need(bind(client)["sha256"] == bind(image_tree / "busybox")["sha256"], "VM_D107_CLIENT_IMAGE_DRIFT")
     client.chmod(0o755)

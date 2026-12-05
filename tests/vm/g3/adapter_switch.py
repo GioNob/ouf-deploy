@@ -3,18 +3,24 @@ from copy import deepcopy
 import json
 from pathlib import Path
 import os
+import runpy
 import shutil
+import socketserver
+import struct
 import subprocess
 import sys
+import threading
 import time
 from types import SimpleNamespace
+from urllib.parse import urlsplit
 import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from observe import ROOT, boot_id, command, load, unit, versions
 from fixture_image import busybox_rootfs, import_image
 from adapter_switch_inputs import (
-    C, D, DELIVERY, I, INSTALL, PROFILE_PATH, ROLES, RUNTIME, SOCKET, WORK, WRAPPER, add_attestation, api, argv, binary, bind,
+    C, D, DELIVERY, I, INSTALL, LEASE_DNS_PORT, LEASE_RESOLVER, PROFILE_PATH, ROLES, RUNTIME, SOCKET, WORK, WRAPPER,
+    add_attestation, api, argv, binary, bind,
     cli, coordinator, encode, input_index, mount_inputs, pinned, plan_apply, read_fixture, recipes,
     seal_container, source_bytes, write,
 )
@@ -105,7 +111,7 @@ if [ "$#" -eq 7 ] && [ "$1 $2" = "-I -B" ] &&
    [ "${{3##*/}}" = "semantic-provider-lease-supervisor-v2.py" ] &&
    [ "$4 $6" = "--configuration --configuration-sha256" ]; then
     if [ -f {WORK}/deny-supervisor-start ]; then exit 77; fi
-    exec {sys.executable} -I -B {__file__} supervise "$5" "$7"
+    exec {sys.executable} -I -B {__file__} supervise "$3" "$5" "$7"
 fi
 exec {sys.executable} "$@"
 """)
@@ -132,23 +138,46 @@ exec {systemctl_path} "$@"
             "runtime": binary("runc")}
 
 
-def supervise(configuration, digest):
-    """G3's WAITING fixture under the actual R3-generated unit and sandbox."""
-    sup_path = Path(configuration)
-    sup = C.document(api.private(sup_path, digest))
-    sequence = int(sup_path.parents[1].name)
-    cfg = load(sup_path.parents[1] / "runtime-configuration.json")
-    journal = load(Path(sup["coordinator"]["journalPath"]))
-    api.need(journal["state"] == "QUIESCED" and not journal["leaseAuthorized"] and not journal["startAuthorized"]
-             and all(stopped(inspect(cid)) for cid in cfg["candidates"]), "VM_D115_SUPERVISOR_NOT_WAITING")
-    status = Path(sup["statusPath"])
-    tmp = status.with_suffix(".temporary")
-    tmp.unlink(missing_ok=True)
-    write(tmp, {"schema": "ouf.semantic-provider-lease-supervisor-status.v1",
-                "state": "WAITING", "reason": "EPOCH_NOT_LIVE", "epochs": dict.fromkeys(ROLES),
-                "authorizationSequence": sequence, "renewals": 0, "activationsLastHour": 0})
-    os.replace(tmp, status)
-    os.execv("/usr/bin/sleep", ["sleep", "infinity"])
+def supervise(entrypoint, configuration, digest):
+    """Run the installed supervisor with a loopback DNS peer in the guest."""
+    sup = C.document(api.private(Path(configuration), digest))
+    owner = sup["coordinator"]["ownerConfiguration"]
+    flows = C.document(api.private(Path(owner["path"]), owner["sha256"]))["kernel"]["providerFlows"]
+    questions = {
+        b"".join(bytes([len(label)]) + label.encode("ascii")
+                 for label in urlsplit(flow["endpoint"]).hostname.split(".")) + b"\0"
+        for flow in flows
+    }
+
+    class Resolver(socketserver.BaseRequestHandler):
+        def handle(self):
+            query, sock = self.request
+            if query[12:-4] not in questions or query[-4:] != b"\0\1\0\1":
+                return
+            answer = query[:2] + struct.pack("!5H", 0x8180, 1, 1, 0, 0) + query[12:]
+            answer += struct.pack("!HHHIH4B", 0xc00c, 1, 1, 30, 4, *map(int, ADDRESS.split(".")))
+            sock.sendto(answer, self.client_address)
+
+    bootstrap = runpy.run_path(entrypoint)
+    root, verified = bootstrap["load_sources"](configuration, digest)
+    supervisor = bootstrap["execute"](root, verified)
+    bind_ingress = supervisor.bind_semantic_gate
+
+    def bind_fixture_ingress(cfg, coordinator, guards, reader):
+        bind_ingress(cfg, coordinator, guards, reader)
+        # Plain runc has no admitted semantic ingress driver. Keep the real
+        # quiescence hook and exercise the separate two-family provider lease.
+        coordinator.semantic_tick = lambda *_: None
+
+    supervisor.bind_semantic_gate = bind_fixture_ingress
+    with socketserver.UDPServer((LEASE_RESOLVER, LEASE_DNS_PORT), Resolver) as resolver:
+        worker = threading.Thread(target=resolver.serve_forever, daemon=True)
+        worker.start()
+        try:
+            return supervisor.main(["--configuration", configuration, "--configuration-sha256", digest])
+        finally:
+            resolver.shutdown()
+            worker.join()
 
 
 def create_networks(data):
@@ -197,6 +226,7 @@ def create(data, role, image, variant, networks, native):
 def image(data, variant):
     root = WORK / f"rootfs-{variant}"
     busybox_rootfs(root)
+    root.chmod(0o755)
     shutil.copyfile(WORK / "southbound-fixture.crt", root / "vm-southbound.crt")
     (root / "vm-southbound.crt").chmod(0o644)
     if variant != "39":
@@ -289,6 +319,8 @@ def publish_origin(data, native):
     sign(data["settings"], WORK / "key.pem", payload, CHAIN, key_ref=KEY_REF)
     for path in result["layout"]["directories0700"]:
         (INSTALL / path).mkdir(mode=0o700, parents=True, exist_ok=True)
+    for role in payload["roles"].values():
+        write(INSTALL / "registry" / role["containerId"] / "operation.lock", b"")
     for path, raw in result["documents"].items():
         write(INSTALL / path, raw)
     code = INSTALL / "versions/39"
@@ -306,8 +338,11 @@ def publish_origin(data, native):
 def wait_supervisor(sequence):
     deadline = time.monotonic() + 15
     while time.monotonic() < deadline:
-        if STATUS.is_file() and load(STATUS)["authorizationSequence"] == sequence and unit(I.UNIT)["SubState"] == "running":
-            return
+        if STATUS.is_file():
+            row = load(STATUS)
+            if (row["authorizationSequence"], row["state"], row["reason"]) == (sequence, "WAITING", "EPOCH_NOT_LIVE"):
+                if unit(I.UNIT)["SubState"] == "running":
+                    return
         time.sleep(0.1)
     raise RuntimeError(f"VM_D115_WAITING_MISSING_{sequence}")
 
@@ -369,58 +404,76 @@ def start_selected(data, number, *, partial=False):
     return result, None
 
 
-def lease_expiries(owner):
-    rows = nft_pair(owner)
+def lease_expiries(rows):
     return {family: {entry["set"]["name"]: [element["elem"] for element in entry["set"].get("elem", [])]
                      for entry in rows[family]["nftables"] if "set" in entry}
             for family in ("inet", "bridge")}
 
 
-def change_lease(data, live, *, closing=False):
-    from tools.semantic_lease_recovery import materialize_southbound_lease_refresh_v2 as refresh
+def lease_extended(before, after):
+    if after["status"]["renewals"] <= before["status"]["renewals"]:
+        return False
+    elapsed = after["sampledMonotonic"] - before["sampledMonotonic"]
+    # nft reports integer seconds. Require an increase in the absolute
+    # deadlines larger than readback rounding, for every set in both families.
+    return all(elapsed + members[0]["expires"] > before["sets"][family][name][0]["expires"] + 2
+               for family, sets in after["sets"].items() for name, members in sets.items())
 
-    owner = data["coordinator"]
-    journal_path = Path(owner["journalFile"])
-    baseline = data["coordinationJournal"]
-    kernel = owner["kernel"]
-    nft = {"path": owner["nftPath"], "sha256": owner["nftSha256"]}
+
+def lease_sample(owner, number, live):
+    status = load(STATUS)
+    if status["authorizationSequence"] != number:
+        return None
+    if live:
+        wanted = {role: row["epoch"] for role, row in live.items()}
+        if status["state"] != "ACTIVE" or status["epochs"] != wanted:
+            return None
+    elif (status["state"], status["reason"]) != ("WAITING", "EPOCH_NOT_LIVE"):
+        return None
     with api.lock(owner["commonLockFile"]):
-        raw = api.private(journal_path)
-        api.need(I.lease_structure_hash(nft_pair(owner)) == owner["expectedStructureHash"], "VM_D115_NFT_STRUCTURE")
-        now = time.monotonic()
-        observations = [{key: flow[key] for key in ("endpointRef", "endpoint", "resolutionEvidenceRef")} | {
-            "addresses": [ADDRESS], "observedMonotonic": now, "expiresMonotonic": now + 60,
-            "historicalEvidenceOnly": False} for flow in kernel["providerFlows"]]
-        plan = refresh.compile_refresh(kernel, [] if closing else observations, now, apply_budget_seconds=2)
-        api.need(plan["denyOnly"] == closing and (closing or all(
-            inspect(row["containerId"])["State"]["Running"] for row in live.values())), "VM_D115_LEASE_PRECONDITION")
-        api.command(nft, ["-f", "-"], plan["nftTransaction"].encode())
-        if not closing:
-            baseline = baseline | {"state": "LEASE_READY", "leaseAuthorized": True,
-                                   "leaseAddresses": [[ADDRESS] for _ in observations]}
-        api.cas(journal_path, raw, C.canonical(baseline))
-        after = lease_expiries(owner)
-        api.need(I.lease_structure_hash(nft_pair(owner)) == owner["expectedStructureHash"], "VM_D115_NFT_MUTATED")
-    return after
+        journal = load(Path(owner["journalFile"]))
+        if journal["state"] != ("LEASE_READY" if live else "QUIESCED") or status != load(STATUS):
+            return None
+        sampled = time.monotonic()
+        pair = nft_pair(owner)
+        api.need(journal["leaseAuthorized"] is bool(live) and not journal["startAuthorized"] and
+                 I.lease_structure_hash(pair) == owner["expectedStructureHash"], "VM_D115_LEASE_BINDING")
+        sets = lease_expiries(pair)
+        names = {f"provider_{i}" for i, _ in enumerate(owner["kernel"]["providerFlows"])}
+        api.need(all(set(rows) == names for rows in sets.values()), "VM_D115_PROVIDER_SETS")
+        members = [members for rows in sets.values() for members in rows.values()]
+        api.need(all(len(row) == 1 and row[0]["val"] == ADDRESS and row[0]["expires"] > 0
+                     for row in members) if live else not any(members), "VM_D115_LEASE_MEMBERSHIP")
+        expected_addresses = [[ADDRESS] if live else [] for _ in names]
+        api.need(journal["leaseAddresses"] == expected_addresses, "VM_D115_LEASE_JOURNAL_MEMBERSHIP")
+        return {"status": status, "journal": journal, "sets": sets, "sampledMonotonic": sampled}
 
 
-def renew(data, live):
-    previous = change_lease(data, live)
-    time.sleep(1.2)
-    decayed = lease_expiries(data["coordinator"])
-    after = change_lease(data, live)
-    names = {f"provider_{i}" for i, _ in enumerate(data["coordinator"]["kernel"]["providerFlows"])}
-    for family in ("inet", "bridge"):
-        api.need(set(after[family]) == names, "VM_D115_PROVIDER_SETS")
-        for name in names:
-            first, = previous[family][name]
-            old, = decayed[family][name]
-            fresh, = after[family][name]
-            api.need(first["val"] == old["val"] == fresh["val"] == ADDRESS and
-                     0 < old["expires"] < fresh["expires"], "VM_D115_LEASE_NOT_RENEWED")
+def wait_lease(data, number, live=None, *, renewed_after=None):
+    owner = data["coordinator"]
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        try:
+            sample = lease_sample(owner, number, live)
+        except BlockingIOError:
+            sample = None  # The supervisor currently holds the common lock.
+        if sample is not None and (renewed_after is None or lease_extended(renewed_after, sample)):
+            return sample
+        time.sleep(0.1)
+    reason = "VM_D115_LEASE_NOT_RENEWED" if renewed_after else "VM_D115_LEASE_STATE_TIMEOUT"
+    raise RuntimeError(f"{reason}_{number}: {load(STATUS)}")
+
+
+def renew(data, number, live):
+    supervisor = unit(I.UNIT)
+    before = wait_lease(data, number, live)
+    after = wait_lease(data, number, live, renewed_after=before)
+    api.need(supervisor["SubState"] == "running" and unit(I.UNIT) == supervisor and
+             before["status"]["recoveryScope"] == after["status"]["recoveryScope"],
+             "VM_D115_RENEWAL_RESTARTED_SUPERVISOR")
     api.need(all(state(inspect(row["containerId"])) == row["docker"] for row in live.values()),
              "VM_D115_RENEWAL_RESTARTED_ROLE")
-    return {"before": decayed, "after": after, "roles": live}
+    return {"before": before, "after": after, "roles": live}
 
 
 def close(data, number, live, *, partial=False):
@@ -432,9 +485,8 @@ def close(data, number, live, *, partial=False):
         api.need(stopped(frame), "VM_D115_STOP_NOT_OBSERVED")
         terminal = record_epoch(cid, number, frame, "FAILED" if partial else "DELETED")
         result[role] = {"containerId": cid, "docker": state(frame), "epoch": terminal}
-    empty = change_lease(data, live, closing=True)
-    api.need(all(not members for family in empty.values() for members in family.values()), "VM_D115_LEASE_NOT_CLOSED")
-    return {"roles": result, "sets": empty, "journal": load(Path(data["coordinator"]["journalFile"]))}
+    closed = wait_lease(data, number)
+    return {"roles": result, "sets": closed["sets"], "journal": closed["journal"]}
 
 
 def configure_baseline(quota, details):
@@ -491,7 +543,8 @@ def configure_baseline(quota, details):
     origin = publish_origin(data, native)
     head = verified_head(data, ORIGIN)
     live, _ = start_selected(data, ORIGIN)
-    details.update(head=head, acceptance=acceptance["manifest"], live=live, nft=change_lease(data, live))
+    details.update(head=head, acceptance=acceptance["manifest"], live=live,
+                   nft=wait_lease(data, ORIGIN, live)["sets"])
     write(WORK / "state.json", {"data": data, "native": native, "authority": authority, "origin": origin,
                                "live": live, "networks": networks})
 
@@ -638,7 +691,7 @@ def exercise(case, details, check):
                  "VM_D115_PARTIAL_STOP")
         check("D115-PARTIAL-START-CLOSED")
     else:
-        details["lease40"] = renew(forward, live)
+        details["lease40"] = renew(forward, FORWARD, live)
         check("D115-LEASE-40")
     if quota:
         from adapter_switch_quota import qualify_after_switch
@@ -661,7 +714,7 @@ def exercise(case, details, check):
         check("D115-SWITCH-41")
         live, _ = start_selected(original, RETURN)
         api.need(live["adapter"]["epoch"] == 2 and stopped(inspect(fresh["Id"])), "VM_D115_RETURN_REGISTRY")
-        details["lease41"] = renew(original, live)
+        details["lease41"] = renew(original, RETURN, live)
         check("D115-LEASE-41")
 
 
@@ -697,6 +750,6 @@ def main(phase, case):
 
 if __name__ == "__main__":
     if sys.argv[1] == "supervise":
-        supervise(*sys.argv[2:])
+        raise SystemExit(supervise(*sys.argv[2:]))
     else:
         raise SystemExit(main(*sys.argv[1:]))

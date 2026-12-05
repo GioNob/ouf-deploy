@@ -40,11 +40,10 @@ def candidate_sources():
            if key.upper() not in {'GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_PREFIX'}}
     env['GIT_NO_LAZY_FETCH'] = '1'
     git = ['git', '--no-replace-objects', '-c', 'protocol.allow=never']
-    baseline = [*git, '-c', f'safe.directory={ROOT.as_posix()}', '-C', str(ROOT), 'cat-file', 'blob']
-    sources = {}
-    for path, spec in pins['controllers'].items():
-        raw = subprocess.check_output([*baseline, f"{pins['baselineCommit']}:{path}"], env=env)
-        sources[path] = check_lf(raw, path, spec['baseSha256'])
+    # The checked-out controller files are the pinned base blobs. Verify them
+    # before applying the patch so a depth-one checkout needs no history.
+    sources = {path: pinned_blob(ROOT / path, spec['baseSha256'])
+               for path, spec in pins['controllers'].items()}
     with tempfile.TemporaryDirectory(prefix='ouf-r3-d115-') as scratch:
         directory = Path(scratch)
         write_sources(directory, sources)

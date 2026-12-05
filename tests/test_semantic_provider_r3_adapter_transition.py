@@ -116,8 +116,8 @@ def replace_adapter(files):
 
 
 @lru_cache
-def fixture(quota=False):
-    inputs, initial = quota_fixture.r3_inputs()
+def fixture(quota=False, *, sealed=True):
+    inputs, initial = quota_fixture.r3_inputs(sealed=sealed)
     files = dict(inputs['files'])
     if quota:
         files, *_ = quota_fixture.Migration().quota_inputs(inputs, initial)

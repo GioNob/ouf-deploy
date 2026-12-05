@@ -1488,7 +1488,7 @@ from pathlib import Path
 sys.path.insert(0, sys.argv[1])
 import observe
 observe.ROOT = Path(sys.argv[1])
-from adapter_switch import ADDRESS, ORIGIN, FORWARD, RETURN
+from adapter_switch import ADDRESS, ORIGIN, FORWARD, RETURN, lease_extended
 from adapter_switch_inputs import C, DELIVERY, read_fixture, source_bytes
 from adapter_switch_quota import QUOTA_ROUTES
 from tools.semantic_provider_r3.upgrade import adapter_resume_observation
@@ -1503,6 +1503,8 @@ data = read_fixture(True)
 assert set(data) == C.DATA_INPUTS_V25 | {C.QUOTA_INPUT}
 assert set(source_bytes()) == C.SOURCE_INPUTS_V25
 kernel = data["coordinator"]["kernel"]
+for name, digest in data["coordinator"]["sourceHashes"].items():
+    assert C.sha((observe.ROOT / "adapter-switch-g2-sources" / name).read_bytes()) == digest
 resolutions = [
     {key: flow[key] for key in ("endpointRef", "endpoint", "resolutionEvidenceRef")}
     | {"addresses": [ADDRESS], "observedMonotonic": 10, "expiresMonotonic": 40,
@@ -1510,6 +1512,17 @@ resolutions = [
 ]
 plan = refresh.compile_refresh(kernel, resolutions, 10, apply_budget_seconds=2)
 assert not plan["denyOnly"], plan
+
+def sample(now, renewals, inet, bridge):
+    return {"sampledMonotonic": now, "status": {"renewals": renewals},
+            "sets": {"inet": {"provider_0": [{"expires": inet}]},
+                     "bridge": {"provider_0": [{"expires": bridge}]}}}
+
+before = sample(10, 0, 27, 27)
+assert not lease_extended(before, sample(16, 0, 27, 27))
+assert not lease_extended(before, sample(16, 1, 21, 21))
+assert not lease_extended(before, sample(16, 1, 27, 21))
+assert lease_extended(before, sample(16, 1, 27, 27))
 """, dest], check=True, timeout=30)
 
     def test_manifest_includes_real_sources_and_phase_scripts(self):

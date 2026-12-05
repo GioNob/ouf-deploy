@@ -34,6 +34,8 @@ ACCEPTANCE_CLOSURE = ("tools/semantic_runtime_v51/semantic_provider_docker_runti
 SOURCE = ROOT / "adapter-switch-sources"
 INPUTS = ROOT / "adapter-switch-inputs"
 QUOTA_ROUTES = {"POST": "/cgi-bin/search", "GET": "/cgi-bin/fetch"}
+LEASE_RESOLVER = "127.0.0.1"
+LEASE_DNS_PORT = 15353
 
 
 def bind(path):
@@ -144,6 +146,7 @@ def coordinator(data, nft, structure):
     old = plan["context"]["owner"]
     for row in (owner, old):
         row.update(nftPath=nft["path"], nftSha256=nft["sha256"])
+        row["dns"].update(resolvers=[LEASE_RESOLVER], resolverPort=LEASE_DNS_PORT)
     Path(owner["commonLockFile"]).parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     write(Path(owner["commonLockFile"]), b"")
     owner["expectedStructureHash"] = structure
@@ -153,6 +156,11 @@ def coordinator(data, nft, structure):
     owner["binding"] = {"configurationHash": C.sha(C.canonical(owner)),
                         "leaseStructureHash": structure, "transactionId": plan["planSha256"]}
     original = write(Path(data["settings"]["coordinatorBinding"]["path"]), owner)
+    retained = ROOT / "adapter-switch-g2-sources"
+    for name, digest in owner["sourceHashes"].items():
+        raw = (retained / name).read_bytes()
+        api.need(C.sha(raw) == digest, "VM_D115_RETAINED_OWNER_SOURCE_DRIFT")
+        write(Path(original["path"]).parent / "source" / name, raw)
     data["settings"]["coordinatorBinding"] = original
     data["coordinationJournal"].update(owner["binding"])
     write(Path(owner["journalFile"]), data["coordinationJournal"])
@@ -310,7 +318,13 @@ def seal_container(directory, role, frame, image, policy, limits):
         api.need(independent == observed, "VM_D042_IMPORTED_IMAGE_DRIFT")
     with lower_view(WORK / "image-view", lower) as expected_view:
         expected_seal, expected = sealer(rootfs_seal, expected_view, limits)
-    with lower_view(WORK / "container-view", f"{upper_path}:{lower}") as container_view:
+    config = WORK / "docker-export-config"
+    config.mkdir(mode=0o700, exist_ok=True)
+    docker = binary("docker")
+    # Export holds the daemon's actual merged mount open. Rebuild the node
+    # view from the stopped upper/init layers and the independent image tree.
+    with module.V1.stopped_export_view((docker["path"], docker["sha256"]), SOCKET, config,
+                                       cid, Path(graph["MergedDir"]), limits["maxBytes"]) as container_view:
         effective, actual = sealer(rootfs_seal, container_view, limits)
         upper_seal, upper = sealer(rootfs_seal, upper_path, limits)
         corrections, differences = module.correction(expected, actual, upper, policy["expectedOci"]["mounts"],
@@ -318,7 +332,7 @@ def seal_container(directory, role, frame, image, policy, limits):
         # The fixture images declare their mount targets ahead of time. Any
         # required correction is a fixture or Engine drift, not an implicit edit.
         api.need(not any(row["currentMode"] != row["expectedMode"] for row in corrections), "VM_D042_UNEXPECTED_MODE")
-    with lower_view(WORK / "node-view", f"{upper_path}:{lower}") as node_view:
+    with lower_view(WORK / "node-view", f"{upper_path}:{init_layer}:{image}") as node_view:
         api.need(sealer(rootfs_seal, node_view, limits) == (effective, actual), "VM_D042_NODE_VIEW_DRIFT")
     measurement = {"containerId": cid, "imageId": iid, "effectiveSeal": effective}
     return measurement | {
