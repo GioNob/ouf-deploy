@@ -1590,8 +1590,9 @@ class Cutover:
         scope = {"run": origin.name, "claim": effect, "claimSha256": stamp, "head": head,
                  "epochs": {role: row["epoch"]["epoch"] for role, row in live["candidates"].items()},
                  "stopRoles": roles, **self.partial_stop_scope(live)}
-        if zero:
-            scope["zeroStop"] = prove_stop_not_executed(origin, effect, head, claim, "stop-fence")
+        # A live role in the same epoch can still have a Docker stop pending.
+        if roles or zero:
+            scope["zeroStop"] = prove_stop_not_executed(origin, effect, head, claim, effect + "-fence")
         name = self.partial_stop_effect_slot(origin, effect, head) if mutates else None
         current = self.with_window({"intent": intent(req), "profileSha256": digest(self.cfg),
                                     "authority": authority, "scope": scope, "book": book, "stopEffect": name})
@@ -1764,13 +1765,15 @@ def stage_lineage(self, direction):
         successor = self.root / run
         first, stage, signed = recovery_review(self, successor, "sign")
         old_stage = read(origin / "stage")
-        recovery_owner = first["checkpoint"].get("startReconciliationRun", origin.name)
+        checkpoint = first["checkpoint"]
+        # R-069 checkpoints bind the reconciliation digest to the parent claim.
+        recovery_owner = checkpoint.get("startReconciliationRun", origin.name)
         need(recovery_owner in visited, "FAILED_START_RETRY_DRIFT")
         reconciliation = read(self.root / recovery_owner / START_RECONCILIATION)
         need(signed["direction"] == direction and claim ==
              {"run": run, "planSha256": digest(first), "reconciliation": digest(reconciliation)}
-             and first["checkpoint"][START_RECONCILIATION] == digest(reconciliation)
-             and first["checkpoint"]["startRecoveryRun"] == origin.name
+             and checkpoint[START_RECONCILIATION] == digest(reconciliation)
+             and checkpoint.get("startRecoveryRun", origin.name) == origin.name
              and stage == {**old_stage, "parent": digest(first), "issue": None},
              "FAILED_START_RETRY_DRIFT")
         visited.add(run)
@@ -2442,7 +2445,8 @@ def probe_stop_checkpoint(self, origin):
     need(stop_plan["action"] == "stop" and stop_plan["installRoot"] == self.cfg["installRoot"]
          and not (origin / "failure-stop.receipt").exists()
          and not (origin / "failure-stop-compensation.claim").exists(), "PROBE_RETRY_STOP_OUTCOME_UNPROVEN")
-    attempts = prove_stop_not_executed(origin, "failure-stop", head, stop_plan, "failure-stop-fence")
+    attempts = prove_stop_not_executed(origin, "failure-stop", head, stop_plan, "failure-stop-fence",
+                                      reason="PROBE_RETRY_STOP_OUTCOME_UNPROVEN")
     failure = origin / "failure-stop.failure"
     failed = read(failure) if failure.is_file() else None
     need(failed is None or failed["planSha256"] == digest(stop_plan), "PROBE_RETRY_STOP_OUTCOME_UNPROVEN")
@@ -2451,19 +2455,66 @@ def probe_stop_checkpoint(self, origin):
     return result, stop_plan["observation"]
 
 
-def prove_stop_not_executed(origin, effect, head, claim, fence_name):
-    proposals = [claim]
-    proposals.extend(read(origin / f"{effect}-retry-{i}") for i in (1, 2)
-                     if (origin / f"{effect}-retry-{i}").is_file())
-    applies = [row for proposal in proposals for row in effect_invocations(origin, "stop", head, proposal)]
+def stop_attempts(origin, effect, claim):
+    return [claim, *(read(origin / f"{effect}-retry-{i}") for i in (1, 2)
+                     if (origin / f"{effect}-retry-{i}").is_file())]
+
+
+def stop_output_absent(proposal):
+    output = proposal.get("outputDirectory")
+    if not isinstance(output, str):
+        return False
+    path = Path(output)
+    if not path.is_absolute():
+        return False
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return True
+    except (OSError, ValueError):
+        return False
+    return False
+
+
+def prove_stop_not_executed(origin, effect, head, claim, fence_name, *, reason="PARTIAL_STOP_ZERO_EFFECT_UNPROVEN"):
+    proposals = stop_attempts(origin, effect, claim)
+    keys = [(head, p["planSha256"]) for p in proposals]
+    need(len(set(keys)) == len(keys), reason)
+
     all_applies = [row for row in book_invocations(origin) if row["mode"] == "apply" and row["operation"] == "stop"]
+    initial = origin / "stop.claim"
+    if effect == "failure-stop" and initial.is_file():
+        earlier = {(p["observation"]["authorization"]["sequence"], p["planSha256"])
+                   for p in stop_attempts(origin, "stop", read(initial))}
+        need(earlier.isdisjoint(keys), reason)
+        all_applies = [row for row in all_applies if (row["version"], row["approved"]) not in earlier]
+    need(all((row["version"], row["approved"]) in keys for row in all_applies), reason)
+
+    applies = []
+    for index, (proposal, key) in enumerate(zip(proposals, keys)):
+        # Native R3 creates the directory before any lifecycle request.
+        need(stop_output_absent(proposal), reason)
+        rows = [row for row in all_applies if (row["version"], row["approved"]) == key]
+        if not rows:
+            need(index == len(proposals) - 1, reason)
+            break
+        need(len(rows) == 1 and rows[0]["returncode"] == 1 and rows[0]["result"].get("action") == "stop"
+             and lifecycle_no_effect(rows[0]["result"]), reason)
+        applies.extend(rows)
+    if len(applies) == len(proposals):
+        return digest(applies)
+
     fence = origin / fence_name
-    no_submission = (not all_applies and fence.is_file() and read(fence) == {"planSha256": digest(claim)}
-                     and all(not os.path.lexists(Path(p["outputDirectory"])) for p in proposals))
-    need(no_submission or (applies and len(applies) == len(all_applies)
-         and all(row["result"].get("action") == "stop" and lifecycle_no_effect(row["result"]) for row in applies)),
-         "PROBE_RETRY_STOP_OUTCOME_UNPROVEN" if effect == "failure-stop" else "PARTIAL_STOP_ZERO_EFFECT_UNPROVEN")
-    return digest(applies if applies else read(fence))
+    proof = read(fence) if fence.is_file() else None
+    if proof == {"planSha256": digest(claim)}:
+        if not applies:
+            return digest(proof)
+    else:
+        # Older journals can prove the final wait failed before it called apply.
+        failure = origin / (effect + ".failure")
+        proof = read(failure) if failure.is_file() else None
+        need(proof == {"planSha256": digest(claim), "reason": "RENEWAL_TIMEOUT"}, reason)
+    return digest({"books": applies, "unsubmitted": digest(proposals[-1]), "proof": proof})
 
 
 def probe_retry_plan(self, origin):

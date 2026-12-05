@@ -108,7 +108,7 @@ class ProbeRetry(unittest.TestCase):
         probe = {"parent": parent, "plan": self.probe_plan("historic")}
         start = {"parent": parent, "plan": {"planSha256": "5" * 64}}
         stop = {"planSha256": "6" * 64, "action": "stop", "installRoot": cfg["installRoot"],
-                "observation": self.state["r3"]}
+                "observation": self.state["r3"], "outputDirectory": str(self.root / "native-stop")}
         self.claim_sha = mandate.digest(probe)
         for op, claim in (("start", start), ("signal", self.generation), ("probe", probe), ("failure-stop", stop)):
             put(self.origin / (op + ".claim"), claim)
@@ -127,6 +127,28 @@ class ProbeRetry(unittest.TestCase):
             put(self.origin / ("book-" + op), {"operation": op, "version": 74, "mode": "apply",
                        "returncode": 1, "approved": book["planSha256"], "result": result})
         put(self.origin / "proof-since", 1733317200)
+
+    def test_retry_probe_holds_after_unrecorded_stop_retry(self):
+        claim = store.read(self.origin / "failure-stop.claim")
+        out = self.root / "native-stop-retry"
+        store.save(self.origin / "failure-stop-retry-1",
+                   {**claim, "outputDirectory": str(out), "planSha256": "9" * 64})
+        store.save(self.origin / "failure-stop-fence", {"planSha256": mandate.digest(claim)})
+        (self.origin / "failure-stop.failure").unlink()
+        out.mkdir()
+        with self.assertRaisesRegex(mandate.Held, "PROBE_RETRY_STOP_OUTCOME_UNPROVEN"):
+            self.run_phase("101")
+        self.assertEqual(self.requests, [])
+        self.assertFalse((self.origin / "failure-stop.reconciliation").exists())
+
+    def test_retry_probe_excludes_the_distinct_initial_stop(self):
+        claim = store.read(self.origin / "failure-stop.claim")
+        initial = {**claim, "planSha256": "8" * 64, "outputDirectory": str(self.root / "initial-stop")}
+        store.save(self.origin / "stop.claim", initial)
+        store.save(self.origin / "book-initial-stop",
+                   {"operation": "stop", "version": 74, "mode": "apply", "approved": initial["planSha256"],
+                    "returncode": 0, "result": {"status": runbooks.SUCCESS["stop"], "dockerStopRequests": 2}})
+        self.assertEqual(self.run_phase("101")["status"], "PLANNED")
 
     @staticmethod
     def failure(directory, op, claim, reason):

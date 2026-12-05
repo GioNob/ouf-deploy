@@ -80,6 +80,7 @@ class PartialStop(unittest.TestCase):
 
     def plan_row(self):
         return dict(status="PLAN_READY", action="stop", planSha256="3" * 64, installRoot=self.cfg["installRoot"],
+                    outputDirectory=str(self.root / "native-stop"),
                     observation=copy.deepcopy(self.current), lastObservation=copy.deepcopy(self.current))
 
     def invoke_book(self, path, argv, env, approved):
@@ -120,9 +121,11 @@ class PartialStop(unittest.TestCase):
     def test_only_live_adapter_stops_and_return_uses_reconciliation(self):
         started = self.cutover()
         plan = started.execute_phase("plan review")
+        proof = {"books": [], "unsubmitted": self.stamp, "proof": store.read(self.origin / "failure-stop.failure")}
         self.assertEqual(plan["compensation"], {"run": self.origin.name, "claimSha256": self.stamp, "head": 61,
                                               "epochs": {"adapter": 121, "southbound": 121}, "claim": "failure-stop",
-                                              "cids": self.cids, "stopRoles": ["adapter"]})
+                                              "cids": self.cids, "stopRoles": ["adapter"],
+                                              "zeroStop": mandate.digest(proof)})
         self.assertEqual(self.submissions, [])
         returning = self.cutover(direction="return", run="124")
         with self.assertRaisesRegex(mandate.Held, "PARTIAL_STOP_RECONCILIATION_REQUIRED"):
@@ -153,6 +156,7 @@ class PartialStop(unittest.TestCase):
         store.save(self.root / "return", {"run": self.origin.name, "plan": parent})
         store.save(self.origin / "apply.review", {"request": dict(request, phase="apply", digest=parent)}, replace=True)
         store.save(self.origin / "stop.claim", claim)
+        store.save(self.origin / "stop-fence", {"planSha256": mandate.digest(claim)})
         plan = self.cutover().execute_phase("plan")
         self.assertEqual(plan["compensation"]["claim"], "stop")
         save = store.save
@@ -319,6 +323,24 @@ class PartialStop(unittest.TestCase):
         store.save(self.origin / "failure-stop-compensation.claim", {"run": "122", "planSha256": "4" * 64})
         with self.assertRaisesRegex(mandate.Held, "PARTIAL_STOP_OUTCOME_REQUIRES_RECONCILIATION"):
             self.cutover().execute_phase("plan review")
+        self.assertEqual(self.submissions, [])
+
+    def test_original_stop_may_be_pending_at_unchanged_pid(self):
+        claim = store.read(self.origin / "failure-stop.claim")
+        (self.origin / "failure-stop.failure").unlink()
+        Path(claim["outputDirectory"]).mkdir()
+        self.assertEqual(self.current["candidates"]["adapter"], claim["observation"]["candidates"]["adapter"])
+        with self.assertRaisesRegex(mandate.Held, "PARTIAL_STOP_ZERO_EFFECT_UNPROVEN"):
+            self.cutover().execute_phase("plan review")
+        self.assertEqual(self.submissions, [])
+        self.assertFalse((self.origin / "failure-stop-compensation.claim").exists())
+
+    def test_apply_rechecks_original_stop_outcome(self):
+        plan = self.cutover().execute_phase("plan review")
+        claim = store.read(self.origin / "failure-stop.claim")
+        Path(claim["outputDirectory"]).mkdir()
+        with self.assertRaisesRegex(mandate.Held, "PARTIAL_STOP_ZERO_EFFECT_UNPROVEN"):
+            self.cutover(phase="apply", digest=plan["digest"]).execute_phase("apply review")
         self.assertEqual(self.submissions, [])
 
     def test_apply_requires_live_lease_to_remain_quiesced(self):

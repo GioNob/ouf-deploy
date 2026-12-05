@@ -382,6 +382,27 @@ class FailedStartRecovery(unittest.TestCase):
     def apply(self, plan):
         return self.cutover(phase="apply", stamp=plan["digest"]).execute_phase("apply")
 
+    def test_stage_lineage_accepts_historical_reconciliation_checkpoints(self):
+        returning = self.cutover(direction="return", run="880")
+        first = store.read(self.origin / "plan")
+        original_request = store.read(self.origin / "sign.review")["request"]
+        parent = self.origin
+        lineage = [parent]
+        for run in ("881", "882"):
+            receipt_sha = self.put(parent / "start.reconciliation", {"run": run, "status": "RECONCILED"})
+            successor = self.root / run
+            request = {**original_request, "run": run}
+            plan = {**first, "intent": mandate.intent(request), "checkpoint": {"start.reconciliation": receipt_sha}}
+            stamp = self.put(successor / "plan", plan)
+            stage = {**store.read(parent / "stage"), "parent": stamp, "issue": None}
+            stage_sha = self.put(successor / "stage", stage)
+            for phase, digest in (("apply", stamp), ("sign", stage_sha)):
+                self.put(successor / (phase + ".review"), {"request": dict(request, phase=phase, digest=digest)})
+            self.put(parent / "start-retry.claim", {"run": run, "planSha256": stamp, "reconciliation": receipt_sha})
+            lineage.append(successor)
+            parent = successor
+        self.assertEqual(pipeline.stage_lineage(returning, "return"), lineage)
+
     def review_retry(self, returning, plan, stage):
         parent = self.put(returning.path / "plan", plan)
         stamp = self.put(returning.path / "stage", stage)
