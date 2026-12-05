@@ -1,0 +1,15 @@
+[Unit]
+Description=OUF SeaweedFS stage certificate check and renewal staging
+After=docker.service
+
+[Service]
+Type=oneshot
+StateDirectory=ouf-seaweedfs-cert-renewal
+StateDirectoryMode=0700
+UMask=0077
+ExecStart=/usr/bin/python3 -I -B -S /opt/ouf-seaweedfs-cert-renewal/stage-seaweedfs-cert-renewal.py --tls-dir /var/lib/ouf-storage-migration/seaweedfs/staging-oci33-20261107-v1/application-s3-v1/config/tls --state-dir /var/lib/ouf-seaweedfs-cert-renewal
+TimeoutStartSec=180
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes

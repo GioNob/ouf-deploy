@@ -23,7 +23,10 @@ jobs:
           persist-credentials: false
 
       - name: Test real TLS trust boundaries and finite rotation behavior
-        run: python3 -I -B -S -m unittest discover -s tests -p test_storage_tls_rotation_generation33.py -v
+        run: |
+          set -euo pipefail
+          python3 -I -B -S -m unittest discover -s tests -p test_storage_tls_rotation_generation33.py -v
+          python3 -I -B -S -m unittest discover -s tests -p test_seaweedfs_stage_cert_renewal.py -v
 
       - name: Fetch and bind the exact successful generation33 cohort and image
         env:
