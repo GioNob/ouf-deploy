@@ -16,7 +16,7 @@ def contract(scenario):
         raise ValueError("unknown case or reboot mode")
     if case in spec.get("pending", {}):
         raise ValueError(f"{scenario}: requires {spec['pending'][case]}")
-    return directory, spec
+    return directory, spec | spec.get("caseReceipts", {}).get(case, {})
 
 
 def boot_id(value):

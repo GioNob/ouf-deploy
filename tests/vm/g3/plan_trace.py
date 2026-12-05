@@ -76,6 +76,14 @@ PUBLIC_PATH = re.compile(
     r'/var/lib/g3-vm/(?:pointer|common\.lock|reconcile-guard\.lock|live-observer)')
 OPERATION_LOCK = re.compile(r'/var/lib/g3-vm/live-r3/registry/[0-9a-f]{64}/operation\.lock')
 PUBLIC_COMM = re.compile(r'[0-9]+|python3(?:\.[0-9]+)?|bash|sh|nft|openssl|docker|systemctl|live-observer')
+DIAGNOSTIC_TOKEN = re.compile(
+    r'"(?:[^"\\]|\\.)*(?:"|\\?$)|\{[^\r\n]*\}|(?:[0-9]+)?<(?!\.\.\.[ \t])[^>]*>'
+    r'|<\.\.\.|[()>=?]|[ \t]+|[^ \t"()>=?]+|.')
+DIAGNOSTIC_WORDS = {
+    '<...', '>', '(', ')', '=', '?', '---', '+++', 'strace:', 'Process', 'attached', 'detached',
+    'unfinished', 'resumed', 'exited', 'with', 'killed', 'by', 'stopped', 'core', 'dumped', 'superseded',
+    'execve', 'in', 'pid', 'runs', 'mode', 'bit', 'unavailable',
+}
 
 
 def argument_end(args):
@@ -93,11 +101,27 @@ def argument_end(args):
     return None
 
 
-def incomplete_trace(line, pid=None, name=None, unfinished=False):
-    # Never echo arguments, fd annotations, comm, or arbitrary trace text.
+def record_shape(record):
+    # Keep only trace syntax. Quoted values, annotations and siginfo stay opaque.
+    parts = []
+    for token in DIAGNOSTIC_TOKEN.findall(record[:256]):
+        if token in DIAGNOSTIC_WORDS:
+            parts.append(token)
+        elif token.isspace():
+            parts.append(' ')
+        elif token.startswith('{'):
+            parts.append('{<redacted>}')
+        else:
+            parts.append('<redacted>')
+    return ''.join(parts) + ('...' if len(record) > 256 else '')
+
+
+def incomplete_trace(line, pid=None, name=None, unfinished=False, *, record=None):
     detail = f'pid={pid or "?"} syscall={name or "?"} line={line}'
     if unfinished:
         detail += f' record={name}(<redacted> <unfinished ...>'
+    elif record is not None:
+        detail += f' record={record_shape(record)}'
     return ValueError(f'VM_PLAN_TRACE_INCOMPLETE {detail}')
 
 
@@ -119,7 +143,7 @@ def calls(lines):
     for line_number, line in enumerate(lines, 1):
         match = PID_LINE.fullmatch(line.rstrip())
         if match is None:
-            raise incomplete_trace(line_number)
+            raise incomplete_trace(line_number, record=line)
         pid, comm, call = match.groups()
         suspended = pending.get(pid)
         if SIGNAL.fullmatch(call):
@@ -154,7 +178,7 @@ def calls(lines):
                 raise suspended.error(pid)
             entry = CALL.fullmatch(call)
             if entry is None:
-                raise incomplete_trace(line_number, pid)
+                raise incomplete_trace(line_number, pid, record=call)
             name, args = entry.groups()
             if args.endswith(UNFINISHED):
                 args = args.removesuffix(UNFINISHED)

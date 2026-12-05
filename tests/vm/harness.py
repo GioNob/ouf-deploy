@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import socket
 import subprocess
@@ -132,7 +133,46 @@ def stage_delivery_checkout(destination):
     (destination / "delivery-pin").write_bytes(pin)
 
 
-def stage_suite(suite, destination, *, deliver_g3=False, window_inputs=False):
+def stage_adapter_switch(destination, *, quota):
+    repo = ROOT.parents[1]
+    sys.path[:0] = [str(repo), str(ROOT.parent)]
+    try:
+        import test_semantic_provider_r3_adapter_transition as fixture
+        from test_semantic_provider_r3_v12 import fixture as retained_g2
+
+        fixture.setUpModule()
+        # Use the same checkout-based v25 inputs as the native window cases.
+        _, _, baseline = fixture.fixture(quota, sealed=False)
+        _, _, retained_sources, _ = retained_g2()
+    finally:
+        del sys.path[:2]
+    stage = runpy.run_path(str(repo / "scripts/stage-r3-v40-adapter-controllers.py"))
+    delivery = destination / "adapter-switch-controllers"
+    # Copy the ordinary R3 delivery closure. The four variant controllers
+    # come exclusively from the hash-checked D-115 preparer.
+    roots = ("scripts/upgrade-semantic-provider-r3.py", "scripts/prepare-semantic-provider-b1-rootfs.py",
+             "scripts/prepare-semantic-provider-b1-rootfs-v3.py", "tools/semantic_provider_r3",
+             "tools/semantic_provider_operation", "tools/semantic_provider_routes", "tools/semantic_frame_compiler",
+             "tools/semantic_runtime_v51", "tools/semantic_runtime_v51_install", "tools/semantic_runtime_v52",
+             "tools/semantic_b1_acceptance", "tools/semantic_acceptance_v51", "tools/semantic_provider_config",
+             "tools/semantic_successor_recipes",
+             "tools/semantic_b1b2_authority", "tools/semantic_b1b2_custody", "tools/semantic_authority_mandates",
+             "tools/semantic_transaction_profiles", "tools/semantic_lease_kernel_migration",
+             "tools/semantic_provider_admission_v2", "tools/semantic_cohort_admission/cohort-draft/tools",
+             "tools/semantic_image_rootfs", "tools/semantic_stopped_rootfs", "tools/semantic_lease_recovery")
+    tracked = run("git", "-C", repo, "ls-files", "-z", "--", *roots, capture_output=True).stdout
+    sources = {name: (repo / name).read_bytes().replace(b"\r\n", b"\n")
+               for name in tracked.decode().split("\0") if name.endswith(".py")}
+    sources.update(stage["candidate_sources"]())
+    stage["write_sources"](delivery, sources)
+    pin = run("git", "-C", repo, "rev-parse", "HEAD", capture_output=True).stdout.strip()
+    (destination / "adapter-switch-commit").write_bytes(pin)
+    stage["write_sources"](destination / "adapter-switch-inputs", baseline["files"])
+    stage["write_sources"](destination / "adapter-switch-sources", baseline["sources"])
+    stage["write_sources"](destination / "adapter-switch-g2-sources", retained_sources)
+
+
+def stage_suite(suite, destination, *, deliver_g3=False, window_inputs=False, adapter_switch=None):
     shutil.copytree(suite, destination, ignore=shutil.ignore_patterns("__pycache__"))
     sources = suite / "sources.txt"
     if sources.is_file():
@@ -146,6 +186,8 @@ def stage_suite(suite, destination, *, deliver_g3=False, window_inputs=False):
             shutil.copyfile(repo / path, target)
     if deliver_g3:
         stage_delivery_checkout(destination)
+    if adapter_switch is not None:
+        stage_adapter_switch(destination, quota=adapter_switch == "adapter-switch-quota")
     if window_inputs:
         sys.path[:0] = [str(ROOT.parents[1]), str(ROOT.parent)]
         try:
@@ -168,6 +210,7 @@ def stage_suite(suite, destination, *, deliver_g3=False, window_inputs=False):
 def scenario_run(scenario, work, results):
     suite, spec = contract(scenario)
     case = scenario.split("/")[1]
+    adapter_switch = case if case.startswith("adapter-switch-") else None
     ssh = ["ssh", "-F", "/dev/null", "-T", "-p", "2222", "-i", str(work / "identity"),
            "-o", "BatchMode=yes", "-o", "ConnectTimeout=4", "-o", "IdentitiesOnly=yes",
            "-o", "StrictHostKeyChecking=accept-new", "-o", f"UserKnownHostsFile={work}/known_hosts",
@@ -191,8 +234,9 @@ def scenario_run(scenario, work, results):
         run(*ssh, "sudo cloud-init status --wait --long", timeout=540)
         with TemporaryDirectory(dir=work) as staged:
             payload = Path(staged) / "scenario"
+            stage_options = {"adapter_switch": adapter_switch} if adapter_switch else {}
             manifest = stage_suite(suite, payload, deliver_g3=scenario in DELIVERY_CASES,
-                                   window_inputs=scenario in R2_FINALIZE_CASES)
+                                   window_inputs=scenario in R2_FINALIZE_CASES, **stage_options)
             data = run("tar", "-C", payload, "-cf", "-", ".", capture_output=True).stdout
         run(*ssh, "mkdir scenario && cd scenario && tar -xf -", input=data, timeout=60)
         run(*ssh, "cd scenario && sha256sum --strict -c -", input=manifest.encode(), timeout=30)
@@ -219,7 +263,7 @@ def scenario_run(scenario, work, results):
                 # need not be made durable on the disk under test.
                 kwargs["input"] = (results / "pre.json").read_bytes()
             try:
-                timeout = 300 if scenario in R2_FINALIZE_CASES | {LIVE_LIFECYCLE} else 140
+                timeout = 420 if adapter_switch else 300 if scenario in R2_FINALIZE_CASES | {LIVE_LIFECYCLE} else 140
                 run(*ssh, f"cd scenario && sudo bash {name}.sh {case}", timeout=timeout, **kwargs)
             except subprocess.SubprocessError as exc:
                 try:

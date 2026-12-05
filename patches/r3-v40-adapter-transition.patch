@@ -1,0 +1,630 @@
+diff --git a/scripts/issue-semantic-provider-acceptance-v51.py b/scripts/issue-semantic-provider-acceptance-v51.py
+index fc380b1487a3cd174ea29da1fc3b072b7d941bec..92c7e5d375f2a8cacd5408576bb8a1abebe7a7f8 100644
+--- a/scripts/issue-semantic-provider-acceptance-v51.py
++++ b/scripts/issue-semantic-provider-acceptance-v51.py
+@@ -126,6 +126,44 @@
+     return preparation, roles
+ 
+ 
++def adapter_recreation(reader, args, recreation, recipes, rootfs, a_roles):
++    """Revision 6 attests a fresh adapter and the retained southbound recipe."""
++    code = "D115_ACCEPTANCE_RECIPE_DRIFT"
++    prior_raw = reader.bound(recipes['previousAcceptance'])
++    prior = B.decode_manifest(prior_raw)
++    old, south = prior['roles']['adapter'], prior['roles']['southbound']
++    adapter, retained = a_roles['adapter'], a_roles['southbound']
++    require(recreation == {
++        'schema': 'ouf.semantic-provider-r3-adapter-creation.v1',
++        'status': 'ADAPTER_CREATED_STOPPED',
++        'predecessorCid': old['containerId'],
++        'retainedSouthboundCid': south['containerId'],
++        'newCid': adapter['containerId'],
++        'newTransaction': adapter['transaction'],
++        'imageId': adapter['image'],
++        'policySha256': recipes['roles']['adapter']['recipe']['policy']['sha256'],
++    } and adapter['containerId'] != old['containerId'] and adapter['image'] != old['imageId']
++        and adapter['transaction'] != prior['creation']['roles']['adapter']['transactionRef']
++        and adapter['transaction'] != retained['transaction']
++        and retained['containerId'] == south['containerId'] and retained['image'] == south['imageId']
++        and retained['transaction'] == prior['creation']['roles']['southbound']['transactionRef']
++        and recipes['roles']['southbound']['recipe'] == south['recipe']
++        and all(rootfs['roles']['southbound'][k] == south['rootfs'][k]
++                for k in ('offlineImageReceipt', 'offlineDockerReceipt', 'effectiveSeal'))
++        and recipes['rootfs'] == cli_binding(args, 'rootfs_result') and rootfs['rule'] == 'D-042'
++        and args.generation > prior['generation'] and not getattr(args, 'window', None), code)
++    rf = rootfs['roles']['adapter']
++    comparison = A.decode(reader.bound(rf['comparison']), 8388608)
++    require(type(comparison) is dict
++            and comparison.get('schema') == 'ouf.semantic-provider-b1-post-create-comparison.v1'
++            and comparison.get('rule') == 'D-042' and comparison.get('role') == 'adapter'
++            and comparison.get('nodeViewMatches') is True
++            and comparison.get('containerId') == rf['containerId'] == adapter['containerId']
++            and comparison.get('imageId') == rf['imageId'] == adapter['image']
++            and comparison.get('effectiveSeal') == rf['effectiveSeal'], 'D115_ACCEPTANCE_D042_DRIFT')
++    return prior_raw, reader.bound(recipes['previousAcceptanceSignature'])
++
++
+ def output(args):
+     root = A.absolute(args.output_root)
+     require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,95}", args.output_name) is not None,
+@@ -184,8 +222,6 @@
+     preparation, a_roles = receipt_a(reader, args, profile)
+     recreation_binding = cli_binding(args, "recreation_receipt")
+     recreation = reader.document(args.recreation_receipt, args.recreation_receipt_sha256)
+-    require(recreation["newCid"] == a_roles["southbound"]["containerId"]
+-            and recreation["newTransaction"] == args.southbound_transaction, "RECREATION_RECEIPT_MISMATCH")
+     rootfs = reader.document(args.rootfs_result, args.rootfs_result_sha256)
+     require(rootfs["schema"] == "ouf.semantic-provider-b1-rootfs-evidence.v1"
+             and rootfs["status"] == "SEMANTIC_PROVIDER_B1_ROOTFS_EVIDENCE_PREPARED"
+@@ -195,7 +231,14 @@
+             and recipes["status"] == "SEMANTIC_PROVIDER_B1_RECIPES_PREPARED"
+             and recipes["preparationA"] == preparation and recipes["recreation"] == recreation_binding,
+             "RECIPES_RESULT_MISMATCH")
+-    if recipes.get('recipeRevision') == 5:
++    previous_acceptance = None
++    revision = recipes.get('recipeRevision')
++    if revision == 6:
++        previous_acceptance = adapter_recreation(reader, args, recreation, recipes, rootfs, a_roles)
++    else:
++        require(recreation["newCid"] == a_roles["southbound"]["containerId"]
++                and recreation["newTransaction"] == args.southbound_transaction, "RECREATION_RECEIPT_MISMATCH")
++    if revision == 5:
+         from tools.semantic_provider_routes.quota_b1 import CANDIDATE_SCHEMA, CANDIDATE_STATUS
+         from tools.semantic_provider_routes import quota_migration as Q, quota_window as W
+         W.check(args)
+@@ -211,7 +254,7 @@
+         frame = A.decode(reader.bound(recipes['roles']['southbound']['recipe']['policy']), 8388608)
+         require(recreation['policySha256'] == sha(A.canonical(frame)), 'D107_ACCEPTANCE_RECIPE_DRIFT')
+         Q.signed_mounts(frame, plan)
+-    else:
++    elif revision != 6:
+         require(recreation['schema'] == 'ouf.semantic-southbound-successor-recreation.v1'
+                 and recreation['status'] == 'SOUTHBOUND_RECREATED_STOPPED' and not getattr(args, 'window', None),
+                 'RECREATION_RECEIPT_MISMATCH')
+@@ -252,6 +295,10 @@
+     openssl = {**cli_binding(args, "openssl"), "version": args.openssl_version}
+     verifier = M.MandateAuthenticator(trust_binding, args.mandate_root, openssl)
+     check_openssl(verifier)
++    if previous_acceptance is not None:
++        require(verifier.verify_b1b2_detached(*previous_acceptance, 'ARTIFACT_ACCEPTANCE',
++                auth['intentIssuerRef'], auth['installationRef'], auth['entityRef']) is True,
++                "D115_PREVIOUS_ACCEPTANCE_UNPROVEN")
+     reader.read(args.openssl, args.openssl_sha256, 64000000)
+     raw = B.build_acceptance(schema=B.SCHEMA, installationRef=configured["installationRef"],
+         entityRef=configured["entityRef"], generation=args.generation, profile=profile_binding,
+diff --git a/scripts/issue-semantic-provider-operation-authorization.py b/scripts/issue-semantic-provider-operation-authorization.py
+index 4f32da9043a0685e0bb2fc779c2427c45c782936..269fc293882950f26ea46f9e7af032a127a33079 100644
+--- a/scripts/issue-semantic-provider-operation-authorization.py
++++ b/scripts/issue-semantic-provider-operation-authorization.py
+@@ -15,6 +15,7 @@
+ ROOT = Path(__file__).resolve().parents[1]
+ sys.path.insert(0, str(ROOT))
+ from tools.semantic_provider_r3 import compose as C
++from tools.semantic_provider_r3 import adapter_transition as D115
+ from tools.semantic_provider_operation import authorization as A
+ from tools.semantic_lease_kernel_migration import boot_dispatcher as boot
+ from tools.semantic_b1b2_authority import authority as AUTH
+@@ -130,6 +131,9 @@
+     require(match is not None and match[1].decode() == ssl["version"], "DETACHED_OPENSSL_VERSION_UNPROVEN")
+     previous = None
+     transitioning = getattr(args, 'lease_transition', False)
++    adapter_change = D115.INPUT in files
++    require(adapter_change == getattr(args, 'adapter_transition', False)
++            and (not adapter_change or args.supersede and not transitioning), D115.DRIFT)
+     if transitioning:
+         from tools.semantic_provider_r3 import lease_transition
+         require(args.supersede and lease_transition.INPUTS <= set(files), lease_transition.DRIFT)
+@@ -153,7 +157,7 @@
+     if 'migrationReceipt' in files:
+         from tools.semantic_provider_r3 import install_common as I
+         I.coordinator_state(settings, files, reader)
+-    if C.QUOTA_INPUT in files and not transitioning:
++    if C.QUOTA_INPUT in files and not transitioning and not adapter_change:
+         from tools.semantic_provider_routes import quota_migration as Q
+         from tools.semantic_provider_routes.quota_b1 import accepted_candidate
+         from tools.semantic_provider_r3.upgrade import quota_pair
+@@ -186,6 +190,28 @@
+     composed = compose_next({"files": files, "sources": sources}, previous, args.issued_at)
+     payload = A.validate(composed["authorization"])
+     sequence = payload["sequence"]
++    adapter_state = None
++    if adapter_change:
++        from tools.semantic_provider_r3 import upgrade
++
++        change = C.document(files[D115.INPUT])
++        mode = D115.describe(change, sequence, previous['sha256'])
++        if mode == 'forward':
++            D115.verify_forward_acceptance(verifier, settings, files)
++        upgrade.adapter_frames(args, files, change, mode, previous['authorization'])
++        incoming = payload['roles']['adapter']['containerId']
++        root = Path(args.install_root)
++        if mode == 'forward':
++            require(not os.path.lexists(root / 'registry' / incoming), 'R3_ADAPTER_TRANSITION_REGISTRY_ALREADY_EXISTS')
++        else:
++            runtime, cfg, _ = upgrade.installed_runtime(root, upgrade.version_root(root, previous['sequence']),
++                                                        previous['authorization'])
++            docker = change['docker']
++            from types import SimpleNamespace
++            native_args = SimpleNamespace(docker=docker['path'], docker_sha256=docker['sha256'],
++                                          docker_socket=docker['socket'])
++            retained = dict(cfg, candidates={incoming: {'role': 'adapter'}})
++            adapter_state = upgrade.stopped_provider(runtime, retained, native_args)
+     if C.composition_version(sequence, payload) >= 25:
+         from tools.semantic_provider_r3.semantic_identity_v25 import semantic_kernel_probe
+         supervisor = C.document(composed["documents"][f"versions/{sequence}/supervisor/configuration.json"])
+@@ -200,6 +226,8 @@
+         "outputDirectory": args.output_directory, "previousHead": previous}
+     if C.QUOTA_INPUT in files and not transitioning:
+         plan['windowSha256'] = args.window_sha256
++    if adapter_change:
++        plan['adapterTransition'] = {'mode': mode, 'retainedRegistry': adapter_state}
+     result = plan, composed, reader, M, ledger, verifier, profile["keyBindings"]["installer"], key_ref, settings
+     if not transitioning:
+         return result
+@@ -211,6 +239,9 @@
+         require(previous["decision"] == "OPERATE", "SUPERSEDE_REQUIRES_OPERATE_HEAD")
+         require(issued_at >= previous["authorization"]["issuedAt"], "OPERATION_CHAIN_TIME_REGRESSED")
+     number = previous["sequence"] + 1 if previous else 1
++    if D115.INPUT in inputs['files']:
++        require(previous is not None, D115.DRIFT)
++        D115.check_head(C.document(inputs['files'][D115.INPUT]), previous['authorization'], number, previous['sha256'])
+     if C.composition_version(number, C.document(inputs["files"]["settings"])) == 12:
+         C.migration_bindings(inputs['files'])
+         plan = C.document(inputs['files']['migrationPlan'])
+@@ -327,13 +358,19 @@
+         chain_fd = None
+         if args.supersede:
+             # Match runtime create and kernel migration: CID locks first, then authorization.
+-            locks.enter_context(gate.operation_locks(chain.parent, plan["supersession"]))
++            cids = set(plan["supersession"])
++            if 'adapterTransition' in plan:
++                cids.update(plan['adapterTransition']['retainedRegistry'] or {})
++            locks.enter_context(gate.operation_locks(chain.parent, cids))
+             chain_fd = chain_lock(locks, chain)
+             head = authorization_head(args, M, settings, clock)
+             require(head == plan["previousHead"], "OPERATION_CHAIN_CHANGED_DURING_ISSUANCE")
+             require(gate.observe(chain.parent, head) == plan["supersession"], "PLAN_DIGEST_MISMATCH")
+         binding = settings['coordinatorBinding']
+         locks.enter_context(publication_lock(chain.parent, plan["previousHead"], reader.bound(binding), binding))
++        if 'adapterTransition' in plan:
++            fresh, *_ = observe(args, clock)
++            require(fresh == {k: v for k, v in plan.items() if k != 'supersession'}, "PLAN_DIGEST_MISMATCH")
+         if not args.supersede and chain_identity is not None:
+             # A competing first issue must not lock a newly created empty chain
+             # while its creator still holds the common lock.
+@@ -536,6 +573,7 @@
+     parser.add_argument('--window-sha256')
+     parser.add_argument("--supersede", action="store_true")
+     parser.add_argument("--lease-transition", action="store_true")
++    parser.add_argument("--adapter-transition", action="store_true")
+     for field in ("inputs", "authority-profile"):
+         parser.add_argument("--" + field, required=True)
+         parser.add_argument("--" + field + "-sha256", required=True)
+@@ -545,6 +583,7 @@
+     parser.add_argument("--table-name", nargs="+", required=True)
+     parser.add_argument("--private-key-path", action="append", required=True)
+     args = parser.parse_args(argv)
++    require(not args.adapter_transition or args.supersede and not args.lease_transition, D115.DRIFT)
+     require((args.plan and args.plan_sha256 is None) or (args.apply and type(args.plan_sha256) is str
+             and A.HEX64.fullmatch(args.plan_sha256)), "PLAN_SHA256_REQUIRED_ONLY_FOR_APPLY")
+     return args
+diff --git a/tools/semantic_provider_r3/compose.py b/tools/semantic_provider_r3/compose.py
+index 3dd73a6eca740571b10d2a36cd27c6e8a5f2a723..994db5847c0927fa0835e27792af415863f98c7c 100644
+--- a/tools/semantic_provider_r3/compose.py
++++ b/tools/semantic_provider_r3/compose.py
+@@ -16,6 +16,7 @@
+ from tools.semantic_frame_compiler.compile_creation_frame_policy import compile_policy
+ from tools.semantic_frame_compiler.quota_policy import compile_quota_policy, directory_sources
+ from tools.semantic_b1_acceptance import acceptance as ACCEPT
++from . import adapter_transition as D115
+ 
+ ROLES = A.ROLES
+ RUNTIME = "tools/semantic_runtime_v52/semantic_provider_docker_runtime_v52.py"
+@@ -134,6 +135,10 @@
+     if 'leaseTransitionPlan' in files:
+         data, closure = transition_inputs(DATA_INPUTS_V25)
+         return set(files) in (data, data | {QUOTA_INPUT}) and set(sources) == closure
++    if D115.INPUT in files:
++        data = DATA_INPUTS_V25 | {D115.INPUT} | D115.EVIDENCE
++        quota_data = {QUOTA_INPUT, D115.PROOF, *D115.QUOTA_EVIDENCE.values()}
++        return set(files) in (data, data | quota_data) and set(sources) == SOURCE_INPUTS_V25
+     return ((set(files) == DATA_INPUTS and set(sources) in
+              (SOURCE_INPUTS, SOURCE_INPUTS_V6, SOURCE_INPUTS_V11)) or
+             (set(files) == DATA_INPUTS_V12 and set(sources) == SOURCE_INPUTS_V12) or
+@@ -390,10 +395,17 @@
+         selected_inputs, selected_data = frozenset(selected_map.values()), DATA_INPUTS
+     quota = QUOTA_INPUT in files
+     transitioning = 'leaseTransitionPlan' in files
++    adapter_change = D115.INPUT in files
++    if adapter_change:
++        require(version >= 25 and not transitioning and sequence >= 2, D115.DRIFT)
++        selected_data = selected_data | {D115.INPUT} | D115.EVIDENCE
++        if quota:
++            selected_data |= {QUOTA_INPUT, D115.PROOF, *D115.QUOTA_EVIDENCE.values()}
+     if transitioning:
+         require(version >= 25, 'R3_LEASE_TRANSITION_COMPOSITION_REQUIRED')
+         selected_data, selected_inputs = transition_inputs(selected_data)
+-    require((set(files) == selected_data or version >= 25 and set(files) == selected_data | {QUOTA_INPUT})
++    require((set(files) == selected_data or not adapter_change and version >= 25
++             and set(files) == selected_data | {QUOTA_INPUT})
+             and (set(sources) == selected_inputs
+             or version <= 3 and set(sources) == SOURCE_INPUTS - {L2_SOURCE})
+             and all(type(v) is bytes and 0 < len(v) <= 131072 for v in sources.values()),
+@@ -405,6 +417,11 @@
+                         else "INPUT_NOT_CANONICAL_PLUS_LF") for k, v in files.items()
+             if k not in ('driverBudget', 'settings')}
+     data["settings"] = s
++    adapter_mode = D115.describe(data[D115.INPUT], sequence, supersedes) if adapter_change else None
++    if adapter_change:
++        origin = data[D115.INPUT]['origin']
++        require(min(version, CURRENT_COMPOSITION_VERSION)
++                == min(composition_version(origin['sequence'], origin), CURRENT_COMPOSITION_VERSION), D115.DRIFT)
+     for role in ROLES:
+         require(files[role + "/policy"] == canonical(data[role + "/policy"]) + b"\n",
+                 "RECIPE_POLICY_NOT_CANONICAL_PLUS_LF")
+@@ -569,6 +586,8 @@
+     rows, policies, templates = {}, {}, {}
+     for role in ROLES:
+         recipe = {k: data[role + "/" + k] for k in ACCEPT.RECIPE_PARTS}
++        if adapter_change and directory_sources(recipe['launch']['sources']):
++            require(quota and role == 'southbound', D115.QUOTA)
+         compiler = (compile_quota_policy if quota and role == 'southbound'
+                     and directory_sources(recipe['launch']['sources']) else compile_policy)
+         policy = compiler(recipe["template"], recipe["launch"], recipe["context"])
+@@ -587,8 +606,11 @@
+                     for k in ACCEPT.RECIPE_PARTS), "ACCEPTED_RECIPE_DRIFT")
+         rows[role], policies[role] = row, policy
+         templates[role] = copy.deepcopy(data[role + "/historicalTemplate"])
+-    require(quota or not any(directory_sources(p['sources']) for p in policies.values()), 'R3_D107_MIGRATION_REQUIRED')
+-    if quota:
++    if adapter_change:
++        D115.check_artifacts(data[D115.INPUT], adapter_mode, accepted, data, files, policies, rows)
++    else:
++        require(quota or not any(directory_sources(p['sources']) for p in policies.values()), 'R3_D107_MIGRATION_REQUIRED')
++    if quota and not adapter_change:
+         quota_selection(data[QUOTA_INPUT], files['acceptance'], policies, rows)
+     old_cids = {r: templates[r]["candidate"]["containerId"] for r in ROLES}
+     require(len(set(old_cids.values()) | {rows[r]["containerId"] for r in ROLES}) == 4,
+@@ -767,6 +789,8 @@
+              "leaseStructureHash": owner["binding"]["leaseStructureHash"], "dnsProfileSha256": dns["sha256"]}
+     if is_g3:
+         lease.update(generation=3, projection=A.LEASE_G3_PROJECTION, footprint=owner['expectedStructureHash'])
++    if adapter_change:
++        D115.check_roles(data[D115.INPUT], adapter_mode, operation_roles, lease, policies['adapter'])
+     if transitioning:
+         from tools.semantic_lease_kernel_migration.transition_g3 import role_bindings
+         require(role_bindings({'authorization': {'roles': operation_roles}}) ==
+diff --git a/tools/semantic_provider_r3/upgrade.py b/tools/semantic_provider_r3/upgrade.py
+index cb272e89520fc828a9a503a31b62062f35a8192d..6feafbe9cb3f87b083929f64a2a3c4d79e958fea 100644
+--- a/tools/semantic_provider_r3/upgrade.py
++++ b/tools/semantic_provider_r3/upgrade.py
+@@ -4,8 +4,10 @@
+ from pathlib import Path
+ import re
+ import sys
++import time
+ 
+ from tools.semantic_provider_r3 import install_common as I
++from tools.semantic_provider_r3 import adapter_transition as D115
+ 
+ A, C, V = I.A, I.C, I.V
+ require, canonical, sha = I.require, I.canonical, I.sha
+@@ -159,6 +161,42 @@
+     return mode, selected['southbound']
+ 
+ 
++def adapter_frames(args, files, change, mode, previous):
++    """Recheck the observed new adapter and the exact retained southbound."""
++    plan = change['docker']
++    if getattr(args, 'docker', None) is not None:
++        require((args.docker, args.docker_sha256, args.docker_socket)
++                == (plan['path'], plan['sha256'], plan['socket']), D115.DRIFT)
++    accepted = C.ACCEPT.decode_manifest(files['acceptance'])
++    rows = {row['containerId']: row for row in C.document(files['successors'])['containers']}
++    policies = {role: C.document(files[role + '/policy']) for role in A.ROLES}
++    for role in A.ROLES:
++        cid = accepted['roles'][role]['containerId']
++        frame = V.docker_inspect(plan['path'], plan['sha256'], plan['socket'], cid)
++        D115.live_frame(frame, rows[cid], policies[role], fresh=mode == 'forward' and role == 'adapter')
++        if role == 'adapter':
++            D115.live_network(frame, change['networks'])
++    old = previous['roles']['adapter']
++    frame = V.docker_inspect(plan['path'], plan['sha256'], plan['socket'], old['containerId'])
++    state = frame['State']
++    stopped = {'created', 'exited'} if mode == 'forward' else {'created', 'exited', 'dead'}
++    require(frame['Id'] == old['containerId'] and frame['Image'] == old['imageManifestDigest']
++            and frame['HostConfig']['RestartPolicy']['Name'] == 'no'
++            and state['Status'] in stopped and state['Running'] is False
++            and type(state['Pid']) is int and state['Pid'] == 0, D115.PAIR)
++    if mode == 'forward':
++        D115.live_network(frame, change['networks'])
++    if C.QUOTA_INPUT in files:
++        from tools.semantic_provider_routes import quota_migration as Q, quota_window as W
++        try:
++            W.check(args)
++            migration = Q.staged_plan(sha(files[C.QUOTA_INPUT]))
++            routes = migration['candidateRoutes']
++            Q.C.read(routes['path'], routes['sha256'], metadata=Q.P.SOURCE_META, limit=Q.R.MAX_BYTES)
++        except Q.R.Held:
++            require(False, D115.QUOTA)
++
++
+ def observe(args, *, published=False, unit_switched=False, switched=False):
+     S = I.native_switch()
+     root = V.absolute(args.install_root)
+@@ -167,14 +205,16 @@
+     I.output_directory(args.output_directory, root, S, absent=not published)
+     reader, files, sources, settings = read_inputs(args)
+     require('leaseTransitionPlan' not in files, 'R3_LEASE_TRANSITION_OPTION_REQUIRED')
++    adapter_change = D115.INPUT in files
++    require(adapter_change == getattr(args, 'adapter_transition', False), D115.DRIFT)
+     receipt = None
+-    if C.QUOTA_INPUT in files:
++    if C.QUOTA_INPUT in files and not adapter_change:
+         from tools.semantic_provider_routes import quota_migration as Q
+         try:
+             receipt = Q.check_staged_window(args, files[C.QUOTA_INPUT])
+         except Q.R.Held as error:
+             raise A.OperationDenied(str(error)) from None
+-    _, head = I.authorization(settings, sources, root)
++    mandates, head = I.authorization(settings, sources, root)
+     require(head["decision"] == "OPERATE" and head["sequence"] >= 2, "R3_UPGRADE_SUCCESSOR_OPERATE_REQUIRED")
+     version = head["sequence"]
+     composition = C.composition_version(version, head["authorization"])
+@@ -198,7 +238,32 @@
+     stopped = stopped_provider(runtime, old_cfg, args)
+     added = None
+     locks = set(stopped)
+-    if cfg['candidates'] != old_cfg['candidates']:
++    if adapter_change:
++        change = C.document(files[D115.INPUT])
++        mode = D115.check_head(change, previous, version, sha(previous_raw))
++        selected = head['authorization']['roles']
++        incoming, outgoing = selected['adapter']['containerId'], previous['roles']['adapter']['containerId']
++        south = selected['southbound']['containerId']
++        require(incoming != outgoing and old_cfg['candidates'].keys() == {outgoing, south}
++                and cfg['candidates'].keys() == {incoming, south}
++                and cfg['candidates'][south] == old_cfg['candidates'][south]
++                and all(cfg[key] == old_cfg[key] for key in ('runtimePath', 'runtimeSha256')), D115.PAIR)
++        if mode == 'forward':
++            verifier = mandates.MandateAuthenticator(settings['anchorBinding'], settings['mandateRoot'],
++                                                     settings['opensslBinding'], time.time)
++            D115.verify_forward_acceptance(verifier, settings, files)
++        adapter_frames(args, files, change, mode, previous)
++        if mode == 'forward':
++            added = root / 'registry' / incoming
++            if published:
++                I.no_epochs(root, [incoming])
++            else:
++                require(not os.path.lexists(added), 'R3_ADAPTER_TRANSITION_REGISTRY_ALREADY_EXISTS')
++        else:
++            retained = dict(old_cfg, candidates={incoming: cfg['candidates'][incoming]})
++            stopped.update(stopped_provider(runtime, retained, args))
++            locks.add(incoming)
++    elif cfg['candidates'] != old_cfg['candidates']:
+         require(receipt is not None, 'R3_UPGRADE_CANDIDATES_DRIFT')
+         mode, incoming = quota_transition(args, files, receipt, previous, cfg, version)
+         if mode == 'forward':
+@@ -261,8 +326,12 @@
+     if not unit_switched:
+         state["unitIdentity"] = list(unit_identity)
+     if C.QUOTA_INPUT in files:
+-        state['quotaOperationLocks'] = sorted(locks)
+         state['windowSha256'] = args.window_sha256
++        if not adapter_change:
++            state['quotaOperationLocks'] = sorted(locks)
++    if adapter_change:
++        state['adapterTransition'] = {'mode': mode, 'incoming': incoming, 'outgoing': outgoing,
++                                      'southbound': south, 'operationLocks': sorted(locks)}
+     return state, composed
+ 
+ 
+@@ -292,7 +361,8 @@
+
+
+ def comparable(state):
+-    return {k: v for k, v in state.items() if k not in {"planSha256", "wrapperIdentity", "unitIdentity"}}
++    return {k: v for k, v in state.items()
++            if k not in {"planSha256", "wrapperIdentity", "unitIdentity", "adapterResume"}}
+
+
+ def transition_observation(args, claim=None):
+@@ -535,6 +605,59 @@
+             T.durable_file(output / 'result.json', canonical(result))
+
+
++def adapter_resume_claim(output, resume):
++    predecessor = resume['previousAttemptSha256'] or resume['claimSha256']
++    return output / f'adapter-resume-claim-{predecessor}.json'
++
++
++def adapter_resume_observation(args):
++    """Bind the resume plan to the published forward upgrade and its failed start."""
++    state, composed = observe(args, published=True, unit_switched=True)
++    require(state.get('adapterTransition', {}).get('mode') == 'forward', D115.RESUME)
++    root, output = Path(args.install_root), Path(state['outputDirectory'])
++    custody = I.native_switch().custody
++    claim_raw = custody(output / 'upgrade-claim.json', 0o600)[0]
++    failure_raw = custody(output / 'result.json', 0o600)[0]
++    claim, failure = C.document(claim_raw), C.document(failure_raw)
++    require(I.digest_plan({k: v for k, v in claim.items() if k != 'planSha256'}) == claim
++            and failure.get('schema') == SCHEMA and failure.get('status') == 'HELD'
++            and failure.get('phase') == 'START_SUPERVISOR' and failure.get('switchOutcome') == 'UNCHANGED'
++            and failure.get('planSha256') == claim['planSha256']
++            and state['wrapperIdentity'] == claim['wrapperIdentity'], D115.RESUME)
++    expected = comparable(claim)
++    if 'windowSha256' in expected:
++        # A newly approved current window can follow an expired window.
++        expected['windowSha256'] = state['windowSha256']
++    require(comparable(state) == expected
++            and not os.path.lexists(output / 'adapter-resume-result.json'), D115.RESUME)
++    I.verify_publication(root, composed, code_root=version_root(root, state['versionAfter']),
++                         require_no_epochs=False)
++    resume = {'claimSha256': sha(claim_raw), 'failureSha256': sha(failure_raw), 'previousAttemptSha256': None}
++    # Each consumed approval occupies one write-once slot and binds the next plan.
++    while os.path.lexists(attempt_path := adapter_resume_claim(output, resume)):
++        raw = custody(attempt_path, 0o600)[0]
++        attempt = C.document(raw)
++        require(attempt.get('adapterResume') == resume
++                and I.digest_plan({k: v for k, v in attempt.items() if k != 'planSha256'}) == attempt, D115.RESUME)
++        resume['previousAttemptSha256'] = sha(raw)
++    state['adapterResume'] = resume
++    return state, composed
++
++
++def adapter_resume(args, proposal, report):
++    require(args.plan_sha256 == proposal['planSha256'], "R3_PLAN_DIGEST_CHANGED")
++    transition = proposal['adapterTransition']
++    locks = sorted({*transition['operationLocks'], transition['incoming']})
++    with I.operation_locks(Path(args.install_root), locks):
++        with I.guard(args, proposal["lock"]):
++            fresh, composed = adapter_resume_observation(args)
++            require(I.digest_plan(fresh) == proposal, "R3_OBSERVATION_DRIFT")
++            resume = proposal['adapterResume']
++            report.update(phase="CLAIM_RESUME", planSha256=proposal["planSha256"], adapterResume=resume)
++            I.write_once(adapter_resume_claim(Path(proposal['outputDirectory']), resume), canonical(proposal), report)
++        finish_upgrade(args, proposal, composed, report)
++
++
+ def apply(args, proposal, composed, report):
+     require(args.plan_sha256 == proposal["planSha256"], "R3_PLAN_DIGEST_CHANGED")
+     S = I.native_switch()
+@@ -543,7 +666,10 @@
+     # Same order as runtime/restore: per-CID locks first, then wrapper guard.
+     # Keep CID locks through publication, systemd and wrapper CAS; never run a
+     # container command, and release the guard before restarting the supervisor.
+-    with I.operation_locks(root, proposal.get('quotaOperationLocks', proposal['stoppedProvider'])):
++    locks = proposal.get('quotaOperationLocks', proposal['stoppedProvider'])
++    if 'adapterTransition' in proposal:
++        locks = proposal['adapterTransition']['operationLocks']
++    with I.operation_locks(root, locks):
+         with I.guard(args, proposal["lock"]):
+             fresh, composed = observe(args)
+             require(I.digest_plan(fresh) == proposal, "R3_OBSERVATION_DRIFT")
+@@ -564,7 +690,7 @@
+                       "--configuration", str(new_root / "runtime-configuration.json"), "--version"], "R3_DIRECT_SMOKE_FAILED")
+             fresh, _ = observe(args, published=True)
+             require(comparable(fresh) == comparable(proposal), "R3_OBSERVATION_DRIFT")
+-        if 'quotaOperationLocks' in proposal:
++        if 'windowSha256' in proposal:
+             from tools.semantic_provider_routes import quota_window as W
+             W.check(args)
+         report["phase"] = "STOP_SUPERVISOR"
+@@ -581,40 +707,52 @@
+             require(S.custody(I.UNIT_PATH, 0o600) == expected, "R3_UNIT_DRIFT")
+             os.replace(temporary, I.UNIT_PATH)
+             S.sync(I.UNIT_PATH.parent)
+-        report["phase"] = "START_SUPERVISOR"
+-        if 'quotaOperationLocks' in proposal:
+-            W.check(args)
+-        I.systemctl(args, "daemon-reload")
+-        I.systemctl(args, "start", I.UNIT)
+-        sup = C.document(composed["documents"][f"versions/{proposal['versionAfter']}/supervisor/configuration.json"])
++        finish_upgrade(args, proposal, composed, report)
++
++
++def finish_upgrade(args, proposal, composed, report):
++    S = I.native_switch()
++    root, output = Path(args.install_root), Path(args.output_directory)
++    new_root = version_root(root, proposal["versionAfter"])
++    report["phase"] = "START_SUPERVISOR"
++    if 'windowSha256' in proposal:
++        from tools.semantic_provider_routes import quota_window as W
++        W.check(args)
++    I.systemctl(args, "daemon-reload")
++    I.systemctl(args, "start", I.UNIT)
++    sup = C.document(composed["documents"][f"versions/{proposal['versionAfter']}/supervisor/configuration.json"])
++    I.service_readback(args, "active", sup, proposal["versionAfter"], retained_history=True)
++
++    def verify_locked(fd, phase):
++        switched = phase == "AFTER_RENAME"
++        fresh, recomposed = observe(args, published=True, unit_switched=True, switched=switched)
++        require(comparable(fresh) == comparable(proposal), "R3_OBSERVATION_DRIFT")
++        require((os.fstat(fd).st_dev, os.fstat(fd).st_ino) == tuple(proposal["lock"]["identity"][:2]),
++                "R3_BORROWED_GUARD_DRIFT")
++        if not switched:
++            require(list(S.custody(args.wrapper, 0o755)[1]) == proposal["wrapperIdentity"], "R3_WRAPPER_IDENTITY_DRIFT")
++        I.verify_publication(root, recomposed, code_root=new_root, require_no_epochs=False)
+         I.service_readback(args, "active", sup, proposal["versionAfter"], retained_history=True)
+
+-        def verify_locked(fd, phase):
+-            switched = phase == "AFTER_RENAME"
+-            fresh, recomposed = observe(args, published=True, unit_switched=True, switched=switched)
+-            require(comparable(fresh) == comparable(proposal), "R3_OBSERVATION_DRIFT")
+-            require((os.fstat(fd).st_dev, os.fstat(fd).st_ino) == tuple(proposal["lock"]["identity"][:2]),
+-                    "R3_BORROWED_GUARD_DRIFT")
+-            if not switched:
+-                require(list(S.custody(args.wrapper, 0o755)[1]) == proposal["wrapperIdentity"], "R3_WRAPPER_IDENTITY_DRIFT")
+-            I.verify_publication(root, recomposed, code_root=new_root, require_no_epochs=False)
+-            I.service_readback(args, "active", sup, proposal["versionAfter"], retained_history=True)
+-
+-        report["phase"] = "SWITCH"
+-        result = S.switch_existing_wrapper(args.wrapper, args.current_wrapper_sha256,
+-            proposal["wrapperProposed"]["text"].encode("ascii"), output, args.lock,
+-            proposal["lock"]["identity"], verify_locked)
+-        report.update(switchOutcome="REPLACED", primitiveResult=result, phase="READBACK")
+-        require(sha(S.custody(args.wrapper, 0o755)[0]) == proposal["wrapperProposed"]["sha256"], "R3_WRAPPER_READBACK_DRIFT")
+-        I.command(args.wrapper, proposal["wrapperProposed"]["sha256"], ["--version"], "R3_WRAPPER_SMOKE_FAILED")
+-        with I.guard(args, proposal["lock"]) as fd:
+-            verify_locked(fd, "AFTER_RENAME")
+-        report.update(status="SEMANTIC_PROVIDER_R3_UPGRADED_WAITING", phase="COMPLETE",
+-            installRoot=str(root), versionBefore=proposal["versionBefore"], versionAfter=proposal["versionAfter"],
+-            wrapperBefore=args.current_wrapper_sha256, wrapperAfter=proposal["wrapperProposed"]["sha256"],
+-            authorization=proposal["authorization"], configurationSha256=proposal["configurationSha256"],
+-            unit=proposal["unit"], documentHashes={p: sha(b) for p, b in composed["documents"].items()})
+-        I.write_once(output / "result.json", canonical(report), report)
++    report["phase"] = "SWITCH"
++    result = S.switch_existing_wrapper(args.wrapper, args.current_wrapper_sha256,
++        proposal["wrapperProposed"]["text"].encode("ascii"), output, args.lock,
++        proposal["lock"]["identity"], verify_locked)
++    report.update(switchOutcome="REPLACED", primitiveResult=result, phase="READBACK")
++    require(sha(S.custody(args.wrapper, 0o755)[0]) == proposal["wrapperProposed"]["sha256"], "R3_WRAPPER_READBACK_DRIFT")
++    I.command(args.wrapper, proposal["wrapperProposed"]["sha256"], ["--version"], "R3_WRAPPER_SMOKE_FAILED")
++    with I.guard(args, proposal["lock"]) as fd:
++        verify_locked(fd, "AFTER_RENAME")
++    report.update(status="SEMANTIC_PROVIDER_R3_UPGRADED_WAITING", phase="COMPLETE",
++        installRoot=str(root), versionBefore=proposal["versionBefore"], versionAfter=proposal["versionAfter"],
++        wrapperBefore=args.current_wrapper_sha256, wrapperAfter=proposal["wrapperProposed"]["sha256"],
++        authorization=proposal["authorization"], configurationSha256=proposal["configurationSha256"],
++        unit=proposal["unit"], documentHashes={p: sha(b) for p, b in composed["documents"].items()})
++    receipt = "result.json"
++    if 'adapterResume' in proposal:
++        receipt = "adapter-resume-result.json"
++        report['doNotRerunApply'] = True
++    I.write_once(output / receipt, canonical(report), report)
+
+
+ def arguments(argv=None):
+@@ -624,6 +762,8 @@
+     mode.add_argument("--apply", action="store_true")
+     parser.add_argument("--plan-sha256")
+     parser.add_argument('--lease-transition', action='store_true')
++    parser.add_argument('--adapter-transition', action='store_true')
++    parser.add_argument('--resume-adapter-switch', action='store_true')
+     parser.add_argument('--window')
+     parser.add_argument('--window-sha256')
+     for name in ("install-root", "wrapper", "current-wrapper-sha256", "lock", "docker", "docker-sha256",
+@@ -635,6 +775,8 @@
+     require(all(not name.endswith("sha256") or value is None or V.hashed(value)
+                 for name, value in vars(args).items()), "INVALID_ARGUMENTS")
+     require(args.apply == (args.plan_sha256 is not None)
++            and not (args.lease_transition and args.adapter_transition)
++            and (not args.resume_adapter_switch or args.adapter_transition)
+             and re.fullmatch(r"unix:///[A-Za-z0-9_./-]+", args.docker_socket), "INVALID_ARGUMENTS")
+     return args
+ 
+@@ -665,10 +807,13 @@
+                 else:
+                     transition_upgrade(args, proposal, report)
+             else:
+-                state, composed = observe(args)
++                resume = getattr(args, 'resume_adapter_switch', False)
++                state, composed = adapter_resume_observation(args) if resume else observe(args)
+                 proposal = I.digest_plan(state)
+                 if args.plan:
+                     report.update(proposal, status="PLAN_READY")
++                elif resume:
++                    adapter_resume(args, proposal, report)
+                 else:
+                     apply(args, proposal, composed, report)
+     except Exception as error:

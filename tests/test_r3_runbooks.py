@@ -3,6 +3,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import runpy
 import subprocess
 import sys
 import unittest
@@ -15,6 +16,11 @@ finally:
     sys.path.remove(str(ROOT / "scripts"))
 
 RUNBOOK_DIR = ROOT / "ops/vps"
+D115_TEMPLATE = "ops/vps/r3-v40-adapter-transition.sh.in"
+D115_FILES = {D115_TEMPLATE, "scripts/issue-semantic-provider-acceptance-v51.py",
+              "scripts/issue-semantic-provider-operation-authorization.py",
+              "tools/semantic_provider_r3/adapter_transition.py", "tools/semantic_provider_r3/compose.py",
+              "tools/semantic_provider_r3/upgrade.py"}
 LEGACY_RUNBOOKS = (
     *(RUNBOOK_DIR / f"r3-{action}.sh" for action in ("issue", "install", "restore")),
     *(RUNBOOK_DIR / f"r3-{action}-v{version}.sh" for version in range(2, 10)
@@ -172,6 +178,16 @@ class R3Runbooks(unittest.TestCase):
                 continue
             with self.subTest(path=path):
                 self.assertEqual(hashlib.sha256(blob("HEAD", path)).hexdigest(), digest)
+
+    def test_d115_template_pins_its_own_candidate(self):
+        stage = runpy.run_path(str(ROOT / "scripts/stage-r3-v40-adapter-controllers.py"))
+        candidates = stage["candidate_sources"]()
+        self.assertEqual(candidates.keys(), D115_FILES)
+        text = candidates[D115_TEMPLATE].decode()
+        for marker in ("--adapter-transition", "--supersede", "@R3_INPUTS_SHA256@", "@DELIVERY_MANIFEST_SHA256@"):
+            self.assertIn(marker, text)
+        for operation in ("issue", "upgrade"):
+            self.assertNotIn((RUNBOOK_DIR / f"r3-{operation}-v40.sh").name, text)
 
     def test_pinned_commit_serves_the_same_blobs(self):
         for group in RUNBOOK_GROUPS:

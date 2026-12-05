@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# Render separately for D-115 issue and upgrade, in each direction.
+# The coordinator supplies a reviewed, sealed delivery and a site-specific book.
+set -euo pipefail
+umask 077
+
+[[ $EUID == 0 ]] || exit 2
+case "$#:${1:-}" in
+  1:plan) action=(--plan) ;;
+  2:apply)
+    [[ $2 =~ ^[0-9a-f]{64}$ ]] || exit 2
+    action=(--apply --plan-sha256 "$2")
+    ;;
+  *) exit 2 ;;
+esac
+
+entrypoint='@ENTRYPOINT@'
+case "$entrypoint" in
+  scripts/issue-semantic-provider-operation-authorization.py) options=(--supersede) ;;
+  scripts/upgrade-semantic-provider-r3.py) options=() ;;
+  *) exit 2 ;;
+esac
+python='@PYTHON@'
+python_sha256='@PYTHON_SHA256@'
+delivery='@DELIVERY_ROOT@'
+closure_sha256='@DELIVERY_MANIFEST_SHA256@'
+inputs='@R3_INPUTS@'
+inputs_sha256='@R3_INPUTS_SHA256@'
+[[ $python == /* && $delivery == /* && $inputs == /* &&
+   $python_sha256 =~ ^[0-9a-f]{64}$ && $closure_sha256 =~ ^[0-9a-f]{64}$ &&
+   $inputs_sha256 =~ ^[0-9a-f]{64}$ ]] || exit 2
+
+printf '%s  %s\n' "$python_sha256" "$python" | sha256sum --check --status
+cd -- "$delivery"
+printf '%s  %s\n' "$closure_sha256" SHA256SUMS | sha256sum --check --status
+sha256sum --check --strict --status SHA256SUMS
+# Render as individually shell-quoted controller arguments. Include the
+# separate approved window binding when the retained southbound uses D-107.
+site=(@SITE_ARGUMENTS@)
+exec "$python" -I -B "$delivery/$entrypoint" "${action[@]}" "${options[@]}" \
+  --adapter-transition --inputs "$inputs" --inputs-sha256 "$inputs_sha256" "${site[@]}"
