@@ -30,7 +30,8 @@ def bundle_binding(options, cid):
     root = Path(options["--root"]).resolve()
     config = bundle / "config.json"
     info = config.lstat()
-    return config, {"containerId": cid, "bundleParent": str(bundle.parent), "runtimeRoot": str(root),
+    return config, {"containerId": cid, "bundle": str(bundle), "bundleParent": str(bundle.parent),
+                    "runtimeRoot": str(root),
                     "ociFile": {"uid": info.st_uid, "gid": info.st_gid, "mode": stat.S_IMODE(info.st_mode),
                                 "links": info.st_nlink, "bytes": info.st_size}}
 

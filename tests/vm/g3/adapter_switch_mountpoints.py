@@ -1,5 +1,5 @@
 """D-042 on Docker 29 containerd, feeding the normal D-115 forward case."""
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import os
 import re
 import runpy
@@ -8,7 +8,7 @@ import subprocess
 import tarfile
 from types import SimpleNamespace
 
-from adapter_switch_inputs import C, DELIVERY, DOCKER, I, INSTALL, ROLES, RUNTIME, SOCKET, WORK
+from adapter_switch_inputs import C, DELIVERY, DOCKER, I, INSTALL, ROOT, ROLES, RUNTIME, SOCKET, WORK
 from adapter_switch_inputs import api, binary, bind, command, inspect, write
 from mountpoints_runtime import PROBE, PROBE_RECEIPT, runtime_receipt
 
@@ -17,7 +17,11 @@ FILES = ("adapter.json", "provider-receipt.key", "server.crt", "server.key", "tr
 DESTINATIONS = frozenset(f"{TARGET}/{name}" for name in FILES)
 DOCKER_ROOT = Path("/var/lib/docker")
 HISTORICAL = DELIVERY / "tools/semantic_cohort_admission/cohort-draft"
-EXPECTED_DAEMON_UMASK = "0022"
+CONTAINERD_VERSION = "2.3.5"
+CONTAINERD_SOCKET = "/run/containerd/containerd.sock"
+BUNDLE_PARENT = PurePosixPath("/run/containerd/io.containerd.runtime.v2.task/moby")
+DAEMON_UNITS = {"dockerd": "docker.service", "containerd": "containerd.service"}
+EXPECTED_DAEMON_UMASKS = {"dockerd": "0000", "containerd": "0022"}
 EXPECTED_OCI_MODE = 0o644
 
 
@@ -95,36 +99,51 @@ def engine_inputs(details):
     api.need(report.splitlines()[0].removeprefix("runc version ").removeprefix("v")
              == component["Version"].removeprefix("v") and component["Details"]["GitCommit"] in report,
              "VM_D042_RUNC_ENGINE_DRIFT")
-    details["engine"] = {"version": version["Version"], "commit": version["GitCommit"],
-                         "snapshotter": info["Driver"], "runc": runc}
+    engine = details["engine"] = {"version": version["Version"], "commit": version["GitCommit"],
+                                  "snapshotter": info["Driver"], "runc": runc}
+    containerd, = (item for item in version["Components"] if item["Name"] == "containerd")
+    engine["containerd"] = {"version": containerd["Version"], "commit": containerd["Details"]["GitCommit"]}
+    archive = ROOT / "containerd-static-2.3.5-linux-amd64.tar.gz.sha256sum"
+    if archive.is_file():
+        digest, name = api.private(archive).decode("ascii").split()
+        engine["containerd"]["archive"] = {"sha256": digest, "name": name}
 
 
-def daemon_umasks():
-    # Read the live processes in the unit, including dockerd's managed containerd.
-    group = command("systemctl", "show", "--property=ControlGroup", "--value", "docker.service")
-    api.need(group.startswith("/"), "VM_D042_ENGINE_SERVICE_CGROUP_MISSING")
-    pids = (Path("/sys/fs/cgroup") / group.lstrip("/") / "cgroup.procs").read_text().split()
-    masks = {}
-    for pid in pids:
-        try:
-            status = Path(f"/proc/{pid}/status").read_text()
-        except FileNotFoundError:
-            continue
-        fields = dict(line.split(":", 1) for line in status.splitlines() if ":" in line)
-        name = fields["Name"].strip()
-        if name in ("dockerd", "containerd"):
-            mask = fields.get("Umask", "").strip()
-            api.need(name not in masks and re.fullmatch(r"[0-7]{4}", mask),
-                     f"VM_D042_ENGINE_PROCESS_UMASK_UNPROVEN process={name} pid={pid}")
-            masks[name] = mask
-    api.need(masks.keys() == {"dockerd", "containerd"},
-             f"VM_D042_ENGINE_PROCESSES_UNPROVEN observed={masks}")
-    return masks
+def daemon_processes():
+    processes = {}
+    for name, service in DAEMON_UNITS.items():
+        unit = dict(line.split("=", 1) for line in command(
+            "systemctl", "show", "--property=MainPID", "--property=ControlGroup", service).splitlines())
+        pid, group = int(unit["MainPID"]), unit["ControlGroup"]
+        api.need(pid > 1 and group.startswith("/"), f"VM_D042_ENGINE_SERVICE_UNPROVEN unit={service}")
+        proc = Path("/proc") / str(pid)
+        fields = dict(line.split(":", 1) for line in (proc / "status").read_text().splitlines() if ":" in line)
+        mask = fields.get("Umask", "").strip()
+        api.need(fields["Name"].strip() == name and f"0::{group}" in (proc / "cgroup").read_text().splitlines()
+                 and re.fullmatch(r"[0-7]{4}", mask),
+                 f"VM_D042_ENGINE_PROCESS_UNPROVEN unit={service} pid={pid}")
+        executable = proc / "exe"
+        processes[name] = {"unit": service, "cgroup": group, "pid": pid, "umask": mask,
+                           "binary": {**bind(executable), "path": str(executable.resolve(strict=True))},
+                           "argv": (proc / "cmdline").read_bytes().rstrip(b"\0").decode().split("\0")}
+    return processes
 
 
 def observe_engine_binding(data, image, details):
-    masks = daemon_umasks()
-    binding = details["engineBinding"] = {"daemonUmasks": masks}
+    daemons = daemon_processes()
+    masks = {name: daemon["umask"] for name, daemon in daemons.items()}
+    binding = details["engineBinding"] = {"daemons": daemons, "daemonUmasks": masks,
+                                          "containerdSocket": CONTAINERD_SOCKET}
+    docker, containerd = daemons["dockerd"], daemons["containerd"]
+    endpoint = [arg for arg in docker["argv"][1:] if arg == "--containerd" or arg.startswith("--containerd=")]
+    api.need(docker["cgroup"] != containerd["cgroup"] and endpoint == [f"--containerd={CONTAINERD_SOCKET}"]
+             and Path(CONTAINERD_SOCKET).is_socket(), "VM_D042_ENGINE_SYSTEM_CONTAINERD_UNPROVEN")
+    reported = command(containerd["binary"]["path"], "--version")
+    binary_version, commit = reported.splitlines()[0].rsplit(maxsplit=2)[-2:]
+    component = details["engine"]["containerd"]
+    component["binaryVersionOutput"] = reported
+    api.need(binary_version.removeprefix("v") == component["version"].removeprefix("v") == CONTAINERD_VERSION
+             and commit == component["commit"], "VM_D042_CONTAINERD_ENGINE_DRIFT")
     # A disposable probe reaches the native runtime edge without invoking runc create.
     cid = command(*DOCKER, "create", "--runtime", RUNTIME, "--network", "none", image, "/busybox", "true")
     write(PROBE, {"containerId": cid})
@@ -135,11 +154,13 @@ def observe_engine_binding(data, image, details):
     api.need(receipt["containerId"] == cid, "VM_D042_ENGINE_PROBE_CID_DRIFT")
     mode = receipt["ociFile"]["mode"]
     binding.update(receipt, configMode=f"{mode:04o}")
+    api.need(receipt["bundleParent"] == str(BUNDLE_PARENT) and receipt["bundle"] == str(BUNDLE_PARENT / cid),
+             f"VM_D042_ENGINE_BUNDLE_PATH expected={BUNDLE_PARENT / cid} observed={receipt['bundle']}")
     api.need(mode == EXPECTED_OCI_MODE,
              f"VM_D042_ENGINE_BUNDLE_MODE config.json expected={EXPECTED_OCI_MODE:04o} "
              f"observed={mode:04o} daemonUmasks={masks}")
-    api.need(all(mask == EXPECTED_DAEMON_UMASK for mask in masks.values()),
-             f"VM_D042_ENGINE_DAEMON_UMASK expected={EXPECTED_DAEMON_UMASK} observed={masks}")
+    api.need(masks == EXPECTED_DAEMON_UMASKS,
+             f"VM_D042_ENGINE_DAEMON_UMASK expected={EXPECTED_DAEMON_UMASKS} observed={masks}")
     api.need("denial" not in receipt, f"VM_D042_ENGINE_BUNDLE_CUSTODY {receipt}")
     PROBE.unlink()
     command(*DOCKER, "rm", cid)

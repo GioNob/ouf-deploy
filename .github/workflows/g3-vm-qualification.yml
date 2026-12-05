@@ -223,7 +223,7 @@ jobs:
         with:
           go-version: '1.26.3'
           cache: false
-      - name: Stage pinned Engine and independent init-layer tool
+      - name: Stage pinned Engine, system containerd and independent init-layer tool
         if: matrix.scenario == 'g3/adapter-switch-mountpoints'
         env:
           CGO_ENABLED: '0'
@@ -232,11 +232,22 @@ jobs:
           curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
             https://download.docker.com/linux/static/stable/x86_64/docker-29.8.1.tgz --output "$archive"
           printf '%s  %s\n' d8db66739d2e28d4933786d73e918d9be643a67fbd835db1bf740d650a259e70 "$archive" | sha256sum --check --strict -
+          containerd_asset=containerd-static-2.3.5-linux-amd64.tar.gz
+          containerd_url="https://github.com/containerd/containerd/releases/download/v2.3.5/$containerd_asset"
+          curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
+            "$containerd_url" --output "$VM_WORK/$containerd_asset"
+          curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
+            "$containerd_url.sha256sum" --output "$VM_WORK/$containerd_asset.sha256sum"
+          read -r containerd_sha256 _ < "$VM_WORK/$containerd_asset.sha256sum"
+          [[ "$containerd_sha256" =~ ^[0-9a-f]{64}$ ]]
+          printf '%s  %s\n' "$containerd_sha256" "$VM_WORK/$containerd_asset" | sha256sum --check --strict -
           test "$(git -C .inputs/moby rev-parse HEAD)" = 464cd50c3d9e92877d56940ea160de6fca7bea23
           mkdir .inputs/moby/ouf-initlayer
           cp tools/semantic_image_rootfs/docker_initlayer_main.go .inputs/moby/ouf-initlayer/main.go
           (cd .inputs/moby && go build -mod=vendor -trimpath -o "$VM_WORK/docker-initlayer" ./ouf-initlayer)
           echo "VM_D042_ENGINE_ARCHIVE=$archive" >> "$GITHUB_ENV"
+          echo "VM_D042_CONTAINERD_ARCHIVE=$VM_WORK/$containerd_asset" >> "$GITHUB_ENV"
+          echo "VM_D042_CONTAINERD_SHA256=$containerd_sha256" >> "$GITHUB_ENV"
           echo "VM_D042_INITLAYER=$VM_WORK/docker-initlayer" >> "$GITHUB_ENV"
       - name: Exercise guest scenario
         if: steps.selected.outputs.run == 'true'

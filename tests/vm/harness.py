@@ -21,6 +21,8 @@ R2_FINALIZE_CASES = {"g3/window-native-signed", "g3/window-reboot-post-cas"}
 LIVE_LIFECYCLE = "g3/window-live-lifecycle"
 MOUNTPOINTS = "g3/adapter-switch-mountpoints"
 DOCKER_29_SHA256 = "d8db66739d2e28d4933786d73e918d9be643a67fbd835db1bf740d650a259e70"
+CONTAINERD_ARCHIVE = "containerd-static-2.3.5-linux-amd64.tar.gz"
+CONTAINERD_CHECKSUM = f"{CONTAINERD_ARCHIVE}.sha256sum"
 OFFLINE_CASES = {LIVE_LIFECYCLE, MOUNTPOINTS}
 DELIVERY_CASES = {"g3/nft-before-pointer-cas", "g3/window-native-stage", LIVE_LIFECYCLE} | R2_FINALIZE_CASES
 
@@ -37,6 +39,14 @@ def wait_boot(probe, previous, timeout, clock=time.monotonic, sleep=time.sleep):
 
 def run(*args, **kwargs):
     return subprocess.run(args, check=True, **kwargs)
+
+
+def checked_archive(path, expected, error):
+    archive = Path(path).resolve(strict=True)
+    with archive.open("rb") as stream:
+        if hashlib.file_digest(stream, "sha256").hexdigest() != expected:
+            raise ValueError(error)
+    return archive
 
 
 def offline_base():
@@ -225,10 +235,13 @@ def scenario_run(scenario, work, results):
     engine_archive = os.environ.get("VM_D042_ENGINE_ARCHIVE") if scenario == MOUNTPOINTS else None
     kwargs = {"offline": offline_base()} if scenario in OFFLINE_CASES and not engine_archive else {}
     if engine_archive:
-        engine_archive = Path(engine_archive).resolve(strict=True)
-        with engine_archive.open("rb") as stream:
-            if hashlib.file_digest(stream, "sha256").hexdigest() != DOCKER_29_SHA256:
-                raise ValueError("VM_D042_ENGINE_ARCHIVE_HASH")
+        engine_archive = checked_archive(engine_archive, DOCKER_29_SHA256, "VM_D042_ENGINE_ARCHIVE_HASH")
+        containerd_sha256 = os.environ["VM_D042_CONTAINERD_SHA256"]
+        containerd_archive = checked_archive(os.environ["VM_D042_CONTAINERD_ARCHIVE"], containerd_sha256,
+                                             "VM_D042_CONTAINERD_ARCHIVE_HASH")
+        checksum = work / CONTAINERD_CHECKSUM
+        checksum.write_text(f"{containerd_sha256}  {CONTAINERD_ARCHIVE}\n", encoding="ascii", newline="\n")
+        init = Path(os.environ["VM_D042_INITLAYER"]).resolve(strict=True)
         kwargs["mountpoints"] = True
     with guest(work, results, **kwargs) as (vm, boot_timeout):
         def probe(limit):
@@ -256,8 +269,8 @@ def scenario_run(scenario, work, results):
         run(*ssh, "cd scenario && sha256sum --strict -c -", input=manifest.encode(), timeout=30)
         (results / "scenario.sha256").write_text(manifest)
         if engine_archive:
-            init = Path(os.environ["VM_D042_INITLAYER"]).resolve(strict=True)
-            for path, target in ((engine_archive, "docker-29.8.1.tgz"), (init, "docker-initlayer")):
+            for path, target in ((engine_archive, "docker-29.8.1.tgz"), (init, "docker-initlayer"),
+                                 (containerd_archive, CONTAINERD_ARCHIVE), (checksum, CONTAINERD_CHECKSUM)):
                 with path.open("rb") as stream:
                     digest = hashlib.file_digest(stream, "sha256").hexdigest()
                     stream.seek(0)
