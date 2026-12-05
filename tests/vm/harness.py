@@ -19,6 +19,7 @@ from receipts import boot_id, contract, receipt
 
 R2_FINALIZE_CASES = {"g3/window-native-signed", "g3/window-reboot-post-cas"}
 LIVE_LIFECYCLE = "g3/window-live-lifecycle"
+OFFLINE_CASES = {LIVE_LIFECYCLE, "g3/adapter-switch-mountpoints"}
 DELIVERY_CASES = {"g3/nft-before-pointer-cas", "g3/window-native-stage", LIVE_LIFECYCLE} | R2_FINALIZE_CASES
 
 
@@ -151,6 +152,7 @@ def stage_adapter_switch(destination, *, quota):
     # Copy the ordinary R3 delivery closure. The four variant controllers
     # come exclusively from the hash-checked D-115 preparer.
     roots = ("scripts/upgrade-semantic-provider-r3.py", "scripts/prepare-semantic-provider-b1-rootfs.py",
+             "scripts/prepare-r3-v40-window.py", "tools/semantic_application_cutover",
              "scripts/prepare-semantic-provider-b1-rootfs-v3.py", "tools/semantic_provider_r3",
              "tools/semantic_provider_operation", "tools/semantic_provider_routes", "tools/semantic_frame_compiler",
              "tools/semantic_runtime_v51", "tools/semantic_runtime_v51_install", "tools/semantic_runtime_v52",
@@ -158,11 +160,11 @@ def stage_adapter_switch(destination, *, quota):
              "tools/semantic_successor_recipes",
              "tools/semantic_b1b2_authority", "tools/semantic_b1b2_custody", "tools/semantic_authority_mandates",
              "tools/semantic_transaction_profiles", "tools/semantic_lease_kernel_migration",
-             "tools/semantic_provider_admission_v2", "tools/semantic_cohort_admission/cohort-draft/tools",
+             "tools/semantic_provider_admission_v2", "tools/semantic_cohort_admission/cohort-draft",
              "tools/semantic_image_rootfs", "tools/semantic_stopped_rootfs", "tools/semantic_lease_recovery")
     tracked = run("git", "-C", repo, "ls-files", "-z", "--", *roots, capture_output=True).stdout
     sources = {name: (repo / name).read_bytes().replace(b"\r\n", b"\n")
-               for name in tracked.decode().split("\0") if name.endswith(".py")}
+               for name in tracked.decode().split("\0") if name.endswith((".py", "/sources.json"))}
     sources.update(stage["candidate_sources"]())
     stage["write_sources"](delivery, sources)
     pin = run("git", "-C", repo, "rev-parse", "HEAD", capture_output=True).stdout.strip()
@@ -215,7 +217,7 @@ def scenario_run(scenario, work, results):
            "-o", "BatchMode=yes", "-o", "ConnectTimeout=4", "-o", "IdentitiesOnly=yes",
            "-o", "StrictHostKeyChecking=accept-new", "-o", f"UserKnownHostsFile={work}/known_hosts",
            "vmtest@127.0.0.1"]
-    kwargs = {"offline": offline_base()} if scenario == LIVE_LIFECYCLE else {}
+    kwargs = {"offline": offline_base()} if scenario in OFFLINE_CASES else {}
     with guest(work, results, **kwargs) as (vm, boot_timeout):
         def probe(limit):
             if vm.poll() is not None:

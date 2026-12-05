@@ -328,6 +328,64 @@ class SiteTests(unittest.TestCase):
             self.assertEqual(held, [])
         self.assertEqual(module["ROLES"], ("adapter", "southbound"))
 
+    def test_mountpoint_preflight_derives_only_absent_nodes_from_real_d042_rules(self):
+        module = WINDOW["controller"]("d042")
+
+        def fixture_compare(args, docker, role, previous, inputs, baselines, sealer):
+            correction(args.image, args.actual, args.upper, args.mounts, lambda _: "file")
+            return {"snapshot": {"options": ["rw"]}}
+
+        root = {"kind": "directory", "mode": 0o755, "uid": 0, "gid": 0, "links": 2, "xattrs": {}}
+        mount = {"destination": "/run/provider/key", "source": "/private/key", "type": "bind"}
+        args = SimpleNamespace(image={"": root}, actual={"": root}, upper={"": root}, mounts=[mount])
+        m = {**module, "compare_role": fixture_compare}
+        call = (m, args, None, "adapter", {}, {}, None)
+        planned = WINDOW["missing_mountpoints"](*call)
+        self.assertEqual(planned["nodes"], [
+            {"path": "run", "kind": "directory", "mode": 0o711},
+            {"path": "run/provider", "kind": "directory", "mode": 0o711},
+            {"path": "run/provider/key", "kind": "file", "mode": 0o600},
+        ])
+        args.upper["foreign"] = root
+        with self.assertRaisesRegex(WINDOW["Held"], "D042_PRISTINE_MISSING_MOUNTPOINTS_REQUIRED"):
+            WINDOW["missing_mountpoints"](*call)
+        args.upper.pop("foreign")
+        args.actual["foreign"] = root
+        with self.assertRaisesRegex(module["Denied"], "POST_CREATE_UNDECLARED_PATH"):
+            WINDOW["missing_mountpoints"](*call)
+        args.actual["run"] = args.actual.pop("foreign")
+        with self.assertRaisesRegex(WINDOW["Held"], "D042_PRISTINE_MISSING_MOUNTPOINTS_REQUIRED"):
+            WINDOW["missing_mountpoints"](*call)
+
+    def test_mountpoint_apply_claims_after_baseline_and_before_any_write(self):
+        root = Path("/engine/rootfs/cid")
+        snapshot = {"upper": "/engine/snapshot/fs"}
+        node = {"path": "run/provider", "kind": "directory", "mode": 0o711}
+        before = {"snapshot": snapshot, "currentSeal": "merged", "upperSeal": "upper"}
+        plan = {"before": before, "nodes": [node]}
+        calls = Mock()
+        module = {"V1": SimpleNamespace(checked_export=lambda *a: nullcontext(root)),
+                  "overlay_binding": Mock(return_value=snapshot),
+                  "entries": lambda _, path, limits: ("merged" if path == root else "upper", {}),
+                  "mount_rows": lambda: [{"target": str(root), "options": ["rw"], "super": ["rw"]}]}
+        materialize = WINDOW["materialize_mountpoints"]
+        args = (module, SimpleNamespace(docker_root=Path("/engine")), None, "adapter", {}, None, {}, plan, calls.claim)
+        with patch.dict(materialize.__globals__, create_empty_node=calls.create):
+            module["overlay_binding"].return_value = {"upper": "/unexpected"}
+            with self.assertRaisesRegex(WINDOW["Held"], "D042_MOUNTPOINT_BASELINE_DRIFT"):
+                materialize(*args)
+            self.assertEqual(calls.mock_calls, [])
+            module["overlay_binding"].return_value = snapshot
+            calls.claim.side_effect = FileExistsError
+            with self.assertRaises(FileExistsError):
+                materialize(*args)
+            calls.create.assert_not_called()
+            calls.claim.side_effect = None
+            calls.reset_mock()
+            materialize(*args)
+            self.assertEqual([x[0] for x in calls.mock_calls], ["claim", "create"])
+            calls.create.assert_called_once_with(module, root, node)
+
     def test_create_preserves_file_mounts_and_omits_mac_fields(self):
         entry = ["python3", "-B", "-m", "tools.semantic_provider_adapter"]
         cmd = ["--configuration", "/run/ouf-semantic-provider/adapter.json"]

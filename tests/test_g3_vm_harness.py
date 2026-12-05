@@ -15,7 +15,7 @@ from unittest.mock import Mock, patch
 
 VM = Path(__file__).resolve().parent / "vm"
 sys.path.insert(0, str(VM))
-from harness import LIVE_LIFECYCLE, offline_base, scenario_run, stage_suite, wait_boot
+from harness import LIVE_LIFECYCLE, OFFLINE_CASES, offline_base, scenario_run, stage_suite, wait_boot
 from receipts import contract, evaluate, receipt, report
 
 FIRST = "2989822c-c8a2-4dff-889d-985eeff83c2e"
@@ -1162,8 +1162,9 @@ class G3ScenarioTests(unittest.TestCase):
                 else:
                     contract(name)
                     ready.add(name)
-        self.assertIn(LIVE_LIFECYCLE, ready)
-        self.assertCountEqual(matrix, ready - {LIVE_LIFECYCLE})
+        self.assertLessEqual(OFFLINE_CASES, ready)
+        self.assertIn("g3/adapter-switch-mountpoints", OFFLINE_CASES)
+        self.assertCountEqual(matrix, ready - OFFLINE_CASES)
 
     def test_feature_scenarios_prepare_the_cohort_once(self):
         vm = self.scenario_module
@@ -1511,9 +1512,11 @@ class G3ScenarioTests(unittest.TestCase):
                 self.assertEqual(manifest[f"adapter-switch-controllers/{name}"], binding["candidateSha256"])
             self.assertIn("adapter-switch-inputs/quotaMigration", manifest)
             self.assertIn("adapter_switch_quota.py", manifest)
+            self.assertIn("adapter_switch_mountpoints.py", manifest)
             subprocess.run([sys.executable, "-I", "-B", "-c", """
 import json
 import os
+import runpy
 import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -1525,8 +1528,15 @@ import adapter_switch_inputs as inputs
 from adapter_switch import ADDRESS, ORIGIN, FORWARD, RETURN, lease_extended
 from adapter_switch_inputs import C, DELIVERY, read_fixture, source_bytes
 from adapter_switch_quota import QUOTA_ROUTES
+from adapter_switch_mountpoints import FILES, TARGET
 from tools.semantic_provider_r3.upgrade import adapter_resume_observation
 import tools
+window = runpy.run_path(str(DELIVERY / "scripts/prepare-r3-v40-window.py"))
+assert window["controller"]("d042")["compare_role"].__name__ == "compare_role"
+assert len(FILES) == 5 and TARGET == "/run/ouf-semantic-provider"
+cohort = DELIVERY / "tools/semantic_cohort_admission/cohort-draft"
+for name, digest in json.loads((cohort / "sources.json").read_bytes())["sourceHashes"].items():
+    assert C.sha((cohort / name).read_bytes()) == digest, name
 tools.__path__ = [*tools.__path__, str(DELIVERY / "tools/semantic_cohort_admission/cohort-draft/tools")]
 from tools.semantic_lease_recovery import materialize_southbound_lease_refresh_v2 as refresh
 if sys.platform == "linux":
