@@ -7,6 +7,8 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 import json
 import os
+import shutil
+import tempfile
 from pathlib import Path
 import re
 import runpy
@@ -482,6 +484,19 @@ class Window:
             site_args["adapter_" + key], site_args["adapter_" + key + "_sha256"] = path, binding["sha256"]
         args = SimpleNamespace(**site_args)
         docker = d042_docker(m, args, row["containerId"])
+        # As the historic v3 controller: point the Docker CLI at an absent leaf inside a fresh
+        # private 0700 directory of the window, so plan-time exports read no operator config.
+        scratch = Path(tempfile.mkdtemp(prefix="docker-config.", dir=str(self.work)))
+        os.chmod(scratch, 0o700)
+        docker.config = scratch / "config"
+        try:
+            return self._d042_compare(m, v1, args, docker, state, prior, row, recipe, role, retained_id,
+                                      prep, evidence, approved, output)
+        finally:
+            shutil.rmtree(scratch)
+
+    def _d042_compare(self, m, v1, args, docker, state, prior, row, recipe, role, retained_id,
+                      prep, evidence, approved, output):
         version, info = d042_engine(m, docker, args.docker_root)
         previous = {"engine": {"commit": ENGINE_COMMIT},
                     "roles": {role: {"offlineDockerReceipt": self.site["offlineDockerReceipt"],
