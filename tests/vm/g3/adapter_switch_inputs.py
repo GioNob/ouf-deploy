@@ -1,8 +1,10 @@
 """Rebind the retained v25/D-107 fixture to real guest artifacts for D-115."""
 from contextlib import contextmanager
 from copy import deepcopy
+import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -279,17 +281,36 @@ def add_attestation(directory, data, frames, seals, authority, *, predecessor=No
 
 
 @contextmanager
-def lower_view(path, layers):
-    if ":" not in layers:
-        yield Path(layers)
-        return
+def layer_view(path, lowers, *, upper=None):
+    """Mount plain lower directories with a private upper and workdir."""
     path.mkdir(mode=0o700)
-    command("mount", "-t", "overlay", "overlay", "-o", "ro,lowerdir=" + layers, path)
+    mountpoint, scratch, work = (path / name for name in ("view", "upper", "work"))
     try:
-        yield path
+        mountpoint.mkdir()
+        work.mkdir()
+        if upper is None:
+            # Match the top lower root's metadata without copying its children.
+            top = Path(lowers[0])
+            info = os.stat(top)
+            scratch.mkdir()
+            os.chown(scratch, info.st_uid, info.st_gid)
+            scratch.chmod(stat.S_IMODE(info.st_mode))
+            for name in os.listxattr(top):
+                os.setxattr(scratch, name, os.getxattr(top, name))
+        else:
+            # Preserve native device and xattr whiteouts, opaque directories,
+            # and hardlinks. OverlayFS must interpret these in the upper layer.
+            command("cp", "--archive", "--preserve=xattr", "--no-target-directory", "--", upper, scratch)
+        options = f"ro,index=off,lowerdir={':'.join(map(str, lowers))},upperdir={scratch},workdir={work}"
+        command("mount", "-t", "overlay", "overlay", "-o", options, mountpoint)
+        api.need(os.path.ismount(mountpoint), "VM_D042_SCRATCH_MOUNT_UNPROVEN")
+        yield mountpoint
     finally:
-        command("umount", path)
-        path.rmdir()
+        # If cleanup fails, leave the scratch tree in place under the mount.
+        if os.path.ismount(mountpoint):
+            command("umount", mountpoint)
+            api.need(not os.path.ismount(mountpoint), "VM_D042_SCRATCH_MOUNT_RETAINED")
+        shutil.rmtree(path)
 
 
 def seal_container(directory, role, frame, image, policy, limits):
@@ -309,20 +330,22 @@ def seal_container(directory, role, frame, image, policy, limits):
     api.need(frame["GraphDriver"]["Name"] == "overlay2", "VM_D042_OVERLAY2_REQUIRED")
     graph = frame["GraphDriver"]["Data"]
     upper_path = Path(graph["UpperDir"])
-    lower = graph["LowerDir"]
-    init_layer, _, image_layers = lower.partition(":")
+    init_layer, *image_layers = graph["LowerDir"].split(":")
     api.need(Path(init_layer).parent.name.endswith("-init") and image_layers, "VM_D042_ENGINE_IMAGE_LAYERS")
     sealer = module.entries
     _, independent = sealer(rootfs_seal, image, limits)
-    with lower_view(WORK / "imported-image-view", image_layers) as imported:
-        _, observed = sealer(rootfs_seal, imported, limits)
-        api.need(independent == observed, "VM_D042_IMPORTED_IMAGE_DRIFT")
-    with lower_view(WORK / "image-view", lower) as expected_view:
+    if len(image_layers) == 1:
+        _, observed = sealer(rootfs_seal, Path(image_layers[0]), limits)
+    else:
+        with layer_view(WORK / "imported-image-view", image_layers) as imported:
+            _, observed = sealer(rootfs_seal, imported, limits)
+    api.need(independent == observed, "VM_D042_IMPORTED_IMAGE_DRIFT")
+    engine_lowers = [init_layer, *image_layers]
+    with layer_view(WORK / "image-view", engine_lowers) as expected_view:
         expected_seal, expected = sealer(rootfs_seal, expected_view, limits)
     # The guest's classic overlay2 export can exit while MergedDir remains
-    # mounted. Own the mount lifecycle in the fixture, using the stopped
-    # container's real layers as read-only inputs.
-    with lower_view(WORK / "container-view", f"{upper_path}:{lower}") as container_view:
+    # mounted. Use one scratch overlay at a time over physical directories.
+    with layer_view(WORK / "container-view", engine_lowers, upper=upper_path) as container_view:
         effective, actual = sealer(rootfs_seal, container_view, limits)
         upper_seal, upper = sealer(rootfs_seal, upper_path, limits)
         corrections, differences = module.correction(expected, actual, upper, policy["expectedOci"]["mounts"],
@@ -332,7 +355,7 @@ def seal_container(directory, role, frame, image, policy, limits):
         api.need(not any(row["currentMode"] != row["expectedMode"] for row in corrections), "VM_D042_UNEXPECTED_MODE")
     # Build the node view separately, substituting the verified fixture tree
     # for the Engine image layers.
-    with lower_view(WORK / "node-view", f"{upper_path}:{init_layer}:{image}") as node_view:
+    with layer_view(WORK / "node-view", [init_layer, image], upper=upper_path) as node_view:
         api.need(sealer(rootfs_seal, node_view, limits) == (effective, actual), "VM_D042_NODE_VIEW_DRIFT")
     measurement = {"containerId": cid, "imageId": iid, "effectiveSeal": effective}
     return measurement | {

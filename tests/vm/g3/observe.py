@@ -18,8 +18,18 @@ G3_STATUS = ROOT / "supervisor-state/status.json"
 BOOT_OK = "LEASE_KERNEL_BOOT=EMPTY START_AUTHORIZED=false LEASE_AUTHORIZED=false"
 
 
+class CommandFailed(subprocess.CalledProcessError):
+    def __str__(self):
+        return f"{super().__str__()} stderr: {(self.stderr or '').strip() or '(empty)'}"
+
+
 def command(*args, **kwargs):
-    return subprocess.run(args, check=True, stdout=subprocess.PIPE, text=True, timeout=30, **kwargs).stdout.strip()
+    kwargs.setdefault("stderr", subprocess.PIPE)
+    kwargs.setdefault("errors", "replace")
+    try:
+        return subprocess.run(args, check=True, stdout=subprocess.PIPE, text=True, timeout=30, **kwargs).stdout.strip()
+    except subprocess.CalledProcessError as error:
+        raise CommandFailed(error.returncode, error.cmd, output=error.output, stderr=error.stderr) from None
 
 
 def sha(path):

@@ -495,7 +495,7 @@ def configure_baseline(quota, details):
     cert = WORK / "southbound-fixture.crt"
     command("openssl", "req", "-x509", "-newkey", "ed25519", "-nodes", "-days", "1",
             "-subj", "/CN=vm-southbound", "-addext", "subjectAltName=DNS:vm-southbound",
-            "-keyout", WORK / "southbound-fixture.key", "-out", cert, stderr=subprocess.DEVNULL)
+            "-keyout", WORK / "southbound-fixture.key", "-out", cert)
     name, tree = image(data, "39")
     frames = {role: create(data, role, name, "39", networks, native) for role in ROLES}
     observed_cert = WORK / "southbound-engine.crt"

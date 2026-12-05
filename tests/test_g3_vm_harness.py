@@ -22,6 +22,21 @@ FIRST = "2989822c-c8a2-4dff-889d-985eeff83c2e"
 SECOND = "ec1cc147-9a25-4ccb-b947-6267a98d243c"
 
 
+class GuestCommandTests(unittest.TestCase):
+    def test_command_error_keeps_stderr_and_exit_code(self):
+        sys.path.insert(0, str(VM / 'g3'))
+        self.addCleanup(sys.path.pop, 0)
+        from observe import command
+
+        self.assertEqual(command(sys.executable, '-c', 'print("ok")'), 'ok')
+        with self.assertRaises(subprocess.CalledProcessError) as raised:
+            command(sys.executable, '-c', 'import sys; sys.stderr.write("mount refused\\n"); sys.exit(32)')
+        self.assertEqual(raised.exception.returncode, 32)
+        self.assertEqual(raised.exception.stderr.strip(), 'mount refused')
+        self.assertIn('exit status 32', str(raised.exception))
+        self.assertIn('mount refused', str(raised.exception))
+
+
 class PlanTraceTests(unittest.TestCase):
     def setUp(self):
         sys.path.insert(0, str(VM / 'g3'))
@@ -1485,7 +1500,7 @@ class G3ScenarioTests(unittest.TestCase):
             subprocess.run([sys.executable, "-I", "-B", "-c", """
 import sys
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from unittest.mock import call, patch
 sys.path.insert(0, sys.argv[1])
 import observe
@@ -1533,14 +1548,14 @@ sys.path[:0] = [str(DELIVERY / "tools" / name)
                 for name in ("semantic_image_rootfs", "semantic_stopped_rootfs")]
 observer = ModuleType("tools.semantic_provider_node_observation")
 observer.rootfs_seal = object()
-layer = "/engine/layer/diff"
-init = "/engine/container-init/diff"
+engine_init = "/engine/container-init/diff"
+engine_layer = "/engine/layer/diff"
+engine_lowers = f"{engine_init}:{engine_layer}"
 upper = Path("/engine/container/diff")
 image = observe.ROOT / "authored-image"
-lowers = f"{init}:{layer}"
 frame = {"Id": "c" * 64, "Image": "sha256:" + "a" * 64,
          "State": {"Status": "created", "Pid": 0, "Running": False, "Paused": False, "Restarting": False},
-         "GraphDriver": {"Name": "overlay2", "Data": {"LowerDir": lowers, "UpperDir": str(upper)}}}
+         "GraphDriver": {"Name": "overlay2", "Data": {"LowerDir": engine_lowers, "UpperDir": str(upper)}}}
 root_entry = {"path": "", "kind": "directory", "mode": 0o755, "uid": 0, "gid": 0, "links": 1, "xattrs": {}}
 
 def read_entries(sealer, path, limits):
@@ -1548,18 +1563,48 @@ def read_entries(sealer, path, limits):
     entry = dict(root_entry, links=2) if path == upper else root_entry
     return {"sha256": "seal"}, {"": entry}
 
+mounted = set()
+
+def engine_command(tool, *args):
+    if tool == "mount":
+        assert not mounted, "overlays must be mounted sequentially"
+        mounted.add(args[-1])
+    elif tool == "umount":
+        mounted.remove(args[-1])
+
+guest_os = SimpleNamespace(path=SimpleNamespace(ismount=mounted.__contains__), chown=lambda *args: None,
+                           listxattr=lambda path: [], stat=lambda path: SimpleNamespace(st_uid=0, st_gid=0, st_mode=0o755))
 with patch.dict(sys.modules, {observer.__name__: observer}), patch.object(inputs, "WORK", observe.ROOT), \
      patch("rootfs_difference_report.entries", side_effect=read_entries), \
-     patch.object(inputs, "command") as mount, patch.object(inputs, "write", side_effect=lambda path, value: value):
+     patch.object(inputs, "command", side_effect=engine_command) as mount, patch.object(inputs, "os", guest_os), \
+     patch.object(inputs, "write", side_effect=lambda path, value: value):
     receipt = inputs.seal_container(observe.ROOT / "seal", "adapter", frame, image, {"expectedOci": {"mounts": []}}, {})
     assert receipt["comparison"]["nodeViewMatches"]
     assert receipt["effectiveSeal"] == {"sha256": "seal"}
-    expected_mounts = [("image-view", lowers), ("container-view", f"{upper}:{lowers}"),
-                       ("node-view", f"{upper}:{init}:{image}")]
-    assert mount.call_args_list == [operation for name, layers in expected_mounts for operation in (
-        call("mount", "-t", "overlay", "overlay", "-o", f"ro,lowerdir={layers}", observe.ROOT / name),
-        call("umount", observe.ROOT / name))]
-    assert all(not (observe.ROOT / name).exists() for name, _ in expected_mounts)
+    expected_calls = []
+    for name, layers in [("image-view", engine_lowers), ("container-view", engine_lowers),
+                         ("node-view", f"{engine_init}:{image}")]:
+        directory = observe.ROOT / name
+        scratch = directory / "upper"
+        if name != "image-view":
+            expected_calls.append(call("cp", "--archive", "--preserve=xattr", "--no-target-directory", "--", upper, scratch))
+        options = f"ro,index=off,lowerdir={layers},upperdir={scratch},workdir={directory / 'work'}"
+        expected_calls.extend((call("mount", "-t", "overlay", "overlay", "-o", options, directory / "view"),
+                               call("umount", directory / "view")))
+        assert not directory.exists()
+    assert mount.call_args_list == expected_calls
+    assert not mounted
+
+failed_view = observe.ROOT / "failed-view"
+failure = observe.CommandFailed(32, ["mount"], stderr="bad overlay option")
+with patch.object(inputs, "os", guest_os), patch.object(inputs, "command", side_effect=failure) as mount:
+    try:
+        with inputs.layer_view(failed_view, [engine_init, engine_layer]):
+            raise AssertionError("failed mount must not yield a view")
+    except observe.CommandFailed as error:
+        assert error is failure and "bad overlay option" in str(error)
+    assert mount.call_count == 1
+    assert not failed_view.exists()
 """, dest], check=True, timeout=30)
 
     def test_manifest_includes_real_sources_and_phase_scripts(self):
