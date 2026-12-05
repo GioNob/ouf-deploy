@@ -18,7 +18,7 @@ case "$mode" in
 esac
 
 # Claude fills this pin after review and commit (D-001).
-C=c2308fa44e4b0eb4fc2017ca9d2b7ae9635c43e6
+C=a2efdf8268602e35bb97c31577e74ac28f6f9ff1
 [[ "$C" =~ ^[0-9a-f]{40}$ && "$C" != 0000000000000000000000000000000000000000 ]] \
   || { echo 'runbook non ancora fissato a un commit' >&2; exit 2; }
 P=889c603f0d17cb54060951bcf4c4f9b8c9ebd9e52b392c70209bbb9755d797d9
@@ -107,7 +107,7 @@ delivery() {
   fetch tools/semantic_lease_kernel_migration/boot_runner_v3.py 5c85eccfcd5ab5a178c641dbdb8f04a563b22cf5b1c361fc79703fb5797f12c2
   fetch tools/semantic_lease_kernel_migration/cli.py a0a2c2c688d63a000a982998515c5c9f4d350917f5e6a92de9e36adff857c365
   fetch tools/semantic_lease_kernel_migration/g3_contract.py b6ccd002b0b03802f5c878d29e0021da20dc4bd6bb9539c0a547e15e9e543790
-  fetch tools/semantic_lease_kernel_migration/g3_install_profile.py 690cd219beed3112f678e918e16a93241c91edf96b1427a57523b149cf10abb8
+  fetch tools/semantic_lease_kernel_migration/g3_install_profile.py 94a37d3c0947e7e24874f93c6f938c5706d9d3104ebcb2e0dd335c11cf86d848
   fetch tools/semantic_lease_kernel_migration/g3_journal.py 274288d23cdf7fc1030616bdc6263ce15919dfd1ead98fee18e8208b5355cd75
   fetch tools/semantic_lease_kernel_migration/migration.py d0f350d5fac17dfc06cf29b7b20f3ec33b2883c6a9bb1fae337bbc992f13552c
   fetch tools/semantic_lease_kernel_migration/native.py 51a1efa7c39582028199e5fa036c02d73c003617433fbe347cb4be768b0e3a10
@@ -132,7 +132,7 @@ delivery() {
   fetch tools/semantic_lease_recovery/resilient_lease_adapter.py beb09ee948ac2f5a39777b7a10339d6085bae09a90d94e8d95ec3ef940ac1683
   fetch tools/semantic_lease_recovery/resilient_lease_adapter_v2.py 38e070b3638bf0736d2788f36cac51d3ca922f6878abf2f57b8cdf0bfa65b7eb
   fetch tools/semantic_provider_admission_v2/__init__.py bbae3553c950479a55a26ac71f7a4d79e32f69402967b0b39064cfadd4e41b31
-  fetch tools/semantic_provider_admission_v2/broker_v2.py a87d1eda988736e6a8467edd96d343f627a3662acdaed06f539135a34afb1c37
+  fetch tools/semantic_provider_admission_v2/broker_v2.py 3bc9ec65857c5100db264a1a2db1a2d1199b29d337c8ed4a34babd52696d2301
   fetch tools/semantic_provider_admission_v2/consumption_v2.py 44a6ef8de7e7bafd6881104fe148fb984a2acc595685c3095530155bd82c22e4
   fetch tools/semantic_provider_admission_v2/driver_v7.py 27a3b0ec3c4d21a1faec9b15b1e5a5b7526472eddcf35f3462c77bcba8f8af58
   fetch tools/semantic_provider_admission_v2/evidence_v2.py d6f7c659f87705d164c1abdb5589586103abcfebd12bc65f88668130d010d723
@@ -192,7 +192,7 @@ delivery() {
   fetch tools/semantic_provider_routes/routes.py 305f2535e2cc547de5f242080247d62a43b4bdb93303bf00a03bb36e87097997
   fetch tools/semantic_runtime_v51_install/__init__.py e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
   fetch tools/semantic_runtime_v51_install/common.py f2351bec00dbb4234b28ce5de79d000600cc1adba95cce4fc1d1a11484aa22bb
-  fetch tools/semantic_runtime_v52/semantic_provider_docker_runtime_v52.py 117c9c86bb173742e4da7051d18bdef68526d3a8172cf231c41a27d2ea815911
+  fetch tools/semantic_runtime_v52/semantic_provider_docker_runtime_v52.py af6118a113f20284b53c3000785a7dd07a83ff04756775faf67dff60c67df26c
   fetch tools/semantic_stopped_rootfs/rootfs_difference_report.py cb7b14165da33fcec227f5c9394cb5e640980b4c9be97a6289b9bbc801de8115
   fetch tools/semantic_stopped_rootfs/rootfs_image_equivalence.py 5c4fcb28a979ca2d83bcf0bdbbb7d03599170875e30b56de63874891cb79e028
   fetch tools/semantic_stopped_rootfs/stopped_rootfs_comparison.py fbdf94a8946a2de0504055586a00e25cf6cad0dacd9fa214cc405e49e276e3e5

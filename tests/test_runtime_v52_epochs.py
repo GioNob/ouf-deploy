@@ -841,7 +841,7 @@ class NativeEpochs(operation_fixture.Fixture):
             self.assertEqual(argv, [str(self.python), '-I', '-B', str(self.broker), '--configuration',
                 self.admissions[CID]['path'], '--container-id', CID, '--bundle', str(self.folder()/'bundle'),
                 '--runtime-root', str(self.root/'state/moby'), '--epoch', str(row['epoch']), '--mode', mode])
-            self.assertEqual(kw['timeout'], 20)
+            self.assertEqual(kw['timeout'], 24 if mode == 'prepare' else 20)
             if mode == 'cleanup':
                 self.assertEqual(row['state'], 'DELETING')
                 self.assertEqual(kw['stdin'], subprocess.DEVNULL); self.assertNotIn('input', kw)
