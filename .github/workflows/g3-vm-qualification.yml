@@ -152,9 +152,9 @@ jobs:
           python3 -I -B -m unittest discover -s tests -p 'test_r3_g3_delivery.py'
           sudo python3 -I -B -m unittest discover -s tests -p 'test_semantic_lease_kernel_g3_observer.py'
           python3 -I -B -m unittest discover -s tests -p 'test_semantic_lease_kernel_g3_site_composer.py'
-      - name: Verify mountpoint descriptor and CID locks
+      - name: Verify mountpoint descriptors and window lock without sudo
         if: matrix.scenario == 'g3/adapter-switch-mountpoints'
-        run: sudo -n python3 -I -B -m unittest discover -s tests -p test_r3_v40_window.py -k SiteTests
+        run: python3 -I -B -m unittest discover -s tests -p test_r3_v40_window.py -k SiteTests
       - name: Restore cloud image cache
         if: steps.selected.outputs.run == 'true'
         id: cloud_image

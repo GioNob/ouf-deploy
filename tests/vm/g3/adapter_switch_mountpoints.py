@@ -205,6 +205,7 @@ def run(phase, details, check):
     window["stopped"](inspect(cid), fresh=True)
     details["d042"] = d042
     check("D115-D042-MOUNTPOINTS-SEALED")
+    api.need(not os.path.lexists(WORK / "install" / "registry" / cid), "VM_D042_CANDIDATE_REGISTERED_EARLY")
     evidence = WORK / "d042/result.json"
     details["firstStart"] = start_admitted(cid, retained, image_id, evidence, LIMITS, PAYLOAD)
     check("D115-D042-FIRST-GOVERNED-START")
@@ -238,6 +239,7 @@ def fixture_window(window, args, previous, origin, retained, cid):
     old_frames = {old: inspect(old) for old in (origin, retained)}
 
     def stopped_site(sequence):
+        api.need(not os.path.lexists(controller.install / "registry" / cid), "VM_D042_CANDIDATE_REGISTERED_EARLY")
         for old, baseline in old_frames.items():
             observed = inspect(old)
             window["stopped"](observed, fresh=True)

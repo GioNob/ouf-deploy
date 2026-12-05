@@ -8,6 +8,7 @@ from dataclasses import dataclass
 import json
 import os
 import shutil
+import stat
 import tempfile
 from pathlib import Path, PurePosixPath
 import re
@@ -267,26 +268,20 @@ def materialize_mountpoints(module, args, docker, role, baselines, sealer, limit
 
 
 @contextmanager
-def candidate_operation_lock(install, cid):
-    """Reserve the standard v52 lock while the selected runtime excludes this CID."""
-    need(D.hashed(cid), "D042_EXACT_CANDIDATE_REQUIRED")
-    registry = install / "registry" / cid
-    I.native_switch().directory(registry.parent)
-    new_output(registry)
-    identity = registry.lstat()
-    path = registry / "operation.lock"
-    put(path, b"")
-    with stop_gate.operation_locks(install, (cid,)):
-        lock_identity = path.lstat()
-        try:
-            yield
-        finally:
-            need(os.path.samestat(identity, registry.lstat())
-                 and os.path.samestat(lock_identity, path.lstat())
-                 and set(registry.iterdir()) == {path}, "D042_CANDIDATE_RUNTIME_REGISTRY_DRIFT")
-            path.unlink()
-            registry.rmdir()
-            I.native_switch().sync(registry.parent)
+def candidate_operation_lock(work):
+    """Serialize use of the candidate and export views in this private window."""
+    import fcntl
+
+    fd = os.open(work, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(fd)
+        need(info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == 0o700,
+             "PRIVATE_WINDOW_ROOT_REQUIRED")
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        need(os.path.samestat(info, work.lstat()), "D042_WINDOW_LOCK_DRIFT")
+        yield
+    finally:
+        os.close(fd)
 
 
 def verify_materialized_mountpoints(plan, final):
@@ -624,6 +619,27 @@ class Window:
 
     def _d042_compare(self, m, v1, args, docker, state, prior, row, recipe, role, retained_id,
                       prep, evidence, approved, output, phase):
+        cid = row["containerId"]
+        need(D.hashed(cid), "D042_EXACT_CANDIDATE_REQUIRED")
+        registry = self.install / "registry" / cid
+        with ExitStack() as locks:
+            locks.enter_context(candidate_operation_lock(self.work))
+            if approved is not None:
+                from tools.semantic_lease_kernel_migration import boot_dispatcher as boot
+
+                # Issue/upgrade serialize publication on the installed pair. The
+                # selected runtime only operates on that pair while head 39 holds.
+                locks.enter_context(stop_gate.operation_locks(self.install, ORIGIN.values()))
+                locks.enter_context(boot.lock(Path(self.origin("coordinator")["commonLockFile"])))
+                self.revalidate()
+                need(self.stopped_site(39) == state, "D042_PLAN_DRIFT")
+            need(not os.path.lexists(registry), "D042_CANDIDATE_RUNTIME_REGISTRY_EXISTS")
+            need(not os.path.lexists(output), "PHASE_OUTPUT_ALREADY_EXISTS")
+            return self._d042_locked_compare(m, v1, args, docker, state, prior, row, recipe, role, retained_id,
+                                             prep, evidence, approved, output, phase, registry)
+
+    def _d042_locked_compare(self, m, v1, args, docker, state, prior, row, recipe, role, retained_id,
+                             prep, evidence, approved, output, phase, registry):
         version, info = d042_engine(m, docker, args.docker_root)
         previous = {"engine": {"commit": ENGINE_COMMIT},
                     "roles": {role: {"offlineDockerReceipt": self.site["offlineDockerReceipt"],
@@ -653,39 +669,31 @@ class Window:
             need(baselines[role]["HostConfig"]["ReadonlyRootfs"] is True
                  and recipe["policy"]["expectedOci"]["root"]["readonly"] is True,
                  "D042_READONLY_CONTAINER_REQUIRED")
-            registry = self.install / "registry" / row["containerId"]
-            need(not os.path.lexists(registry), "D042_CANDIDATE_RUNTIME_REGISTRY_EXISTS")
             observed = compare(missing=True)
             plan = {"state": state, "mountpoints": observed, "aSuccessors": prep["files"]["successors"],
                     "statesSha256": C.sha(C.canonical(states))}
             decision = self.approve(phase, plan, approved)
             if approved is None:
                 return decision
-            from tools.semantic_lease_kernel_migration import boot_dispatcher as boot
 
             def claim():
+                need(not os.path.lexists(registry), "D042_CANDIDATE_RUNTIME_REGISTRY_EXISTS")
                 new_output(output)
                 put(output / "claim.json", decision)
 
-            lock = Path(self.origin("coordinator")["commonLockFile"])
-            # Issue/upgrade take the installed pair's locks before publication.
-            with stop_gate.operation_locks(self.install, ORIGIN.values()), \
-                    candidate_operation_lock(self.install, row["containerId"]), boot.lock(lock):
-                self.revalidate()
-                need(self.stopped_site(39) == state and compare(missing=True) == observed,
-                     "D042_MOUNTPOINT_PLAN_DRIFT")
-                with I.module_scope():
-                    materialize_mountpoints(m, args, docker, role, baselines, sealer,
-                                            evidence["rootfsLimits"], observed, claim)
-                final = compare()
-                verify_materialized_mountpoints(observed, final)
-                need(self.stopped_site(39) == state, "D042_MOUNTPOINT_STATE_DRIFT")
-                self.revalidate()
-                result = {"status": "V40_MOUNTPOINTS_PREPARED", "planSha256": approved,
-                          "containerId": row["containerId"], "imageId": row["image"],
-                          "dockerStartRequests": 0, "effectiveSeal": final["effectiveSeal"],
-                          "comparison": put(output / "adapter-comparison.json", final)}
-                put(output / "result.json", result)
+            with I.module_scope():
+                materialize_mountpoints(m, args, docker, role, baselines, sealer,
+                                        evidence["rootfsLimits"], observed, claim)
+            final = compare()
+            verify_materialized_mountpoints(observed, final)
+            need(self.stopped_site(39) == state, "D042_MOUNTPOINT_STATE_DRIFT")
+            self.revalidate()
+            need(not os.path.lexists(registry), "D042_CANDIDATE_RUNTIME_REGISTRY_EXISTS")
+            result = {"status": "V40_MOUNTPOINTS_PREPARED", "planSha256": approved,
+                      "containerId": row["containerId"], "imageId": row["image"],
+                      "dockerStartRequests": 0, "effectiveSeal": final["effectiveSeal"],
+                      "comparison": put(output / "adapter-comparison.json", final)}
+            put(output / "result.json", result)
             return result
 
         mountpoints = self.work / "mountpoints"
@@ -708,6 +716,7 @@ class Window:
             return decision
         self.revalidate()
         need(self.stopped_site(39) == state and compare() == comparison, "D042_PLAN_DRIFT")
+        need(not os.path.lexists(registry), "D042_CANDIDATE_RUNTIME_REGISTRY_EXISTS")
         new_output(output)
         put(output / "claim.json", decision)
         chmods = []
@@ -719,6 +728,7 @@ class Window:
                 m["chmod_ancestor"](fd, entry, name, output, {}, chmods)
         final = compare()
         need(final == m["corrected_comparison"](comparison), "D042_POST_CHMOD_DRIFT")
+        need(not os.path.lexists(registry), "D042_CANDIDATE_RUNTIME_REGISTRY_EXISTS")
         # D-042 is complete only after the actual and predicted seals agree.
         binding = put(output / "adapter-comparison.json", final)
         new = {**previous["roles"][role], "comparison": binding, "effectiveSeal": final["effectiveSeal"]}

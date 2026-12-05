@@ -478,20 +478,77 @@ class SiteTests(unittest.TestCase):
             finally:
                 os.close(fd)
 
-    @unittest.skipUnless(sys.platform == "linux" and os.geteuid() == 0, "requires Linux root custody")
-    def test_candidate_lock_uses_v52_registry_inode_and_cannot_be_taken_concurrently(self):
-        with tempfile.TemporaryDirectory(dir="/var/lib") as tmp:
-            install = Path(tmp)
-            (install / "registry").mkdir(mode=0o700)
-            cid = "4" * 64
-            base = install / "registry" / cid
-            with WINDOW["candidate_operation_lock"](install, cid):
-                self.assertEqual((base / "operation.lock").read_bytes(), b"")
-                with self.assertRaises(BlockingIOError), WINDOW["I"].operation_locks(install, (cid,)):
-                    self.fail("the v52 lock was acquired concurrently")
-                with self.assertRaises(FileExistsError), WINDOW["candidate_operation_lock"](install, cid):
-                    self.fail("the same candidate was reserved twice")
-            self.assertFalse(base.exists())
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux directory flock")
+    def test_candidate_lock_uses_private_window_inode_and_cannot_be_taken_concurrently(self):
+        lock = WINDOW["candidate_operation_lock"]
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp) / "work"
+            work.mkdir(mode=0o700)
+            with lock(work):
+                with self.assertRaises(BlockingIOError), lock(work):
+                    self.fail("the same window was reserved twice")
+            with lock(work):
+                self.assertEqual(list(work.iterdir()), [])
+            link = work.with_name("link")
+            link.symlink_to(work, target_is_directory=True)
+            with self.assertRaises(OSError), lock(link):
+                self.fail("the lock followed a symlink")
+
+    def test_d042_applies_under_all_locks_and_rejects_registry_and_claim(self):
+        from tools.semantic_lease_kernel_migration import boot_dispatcher as boot
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            window = WINDOW["Window"].__new__(WINDOW["Window"])
+            window.work = root / "work"
+            window.work.mkdir(mode=0o700)
+            window.install = root / "install"
+            registry = window.install / "registry" / DIGEST
+            common = root / "common.lock"
+            window.origin = Mock(return_value={"commonLockFile": str(common)})
+            state = {"sequence": 39}
+            window.stopped_site = Mock(return_value=state)
+            window.revalidate = Mock()
+            held = []
+
+            @contextmanager
+            def tracked(path, expected, name):
+                self.assertEqual(path, expected)
+                held.append(name)
+                try:
+                    yield
+                finally:
+                    self.assertEqual(held.pop(), name)
+
+            def compare(*args):
+                self.assertEqual(held, ["window", "pair", "common"])
+                self.assertFalse(os.path.lexists(registry))
+                return "applied"
+
+            def apply(phase):
+                return window._d042_compare(None, None, None, None, state, None, {"containerId": DIGEST},
+                                            None, None, None, None, None, DIGEST, window.work / phase, phase)
+
+            def pair(path, cids):
+                self.assertEqual(set(cids), set(WINDOW["ORIGIN"].values()))
+                return tracked(path, window.install, "pair")
+
+            window._d042_locked_compare = Mock(side_effect=compare)
+            with patch.dict(window._d042_compare.__func__.__globals__,
+                            candidate_operation_lock=lambda path: tracked(path, window.work, "window")), \
+                 patch.object(WINDOW["stop_gate"], "operation_locks", side_effect=pair), \
+                 patch.object(boot, "lock", side_effect=lambda path: tracked(path, common, "common")):
+                for phase in ("mountpoints", "d042"):
+                    with self.subTest(phase=phase):
+                        self.assertEqual(apply(phase), "applied")
+                registry.mkdir(parents=True)
+                with self.assertRaisesRegex(WINDOW["Held"], "D042_CANDIDATE_RUNTIME_REGISTRY_EXISTS"):
+                    apply("mountpoints")
+                registry.rmdir()
+                (window.work / "mountpoints").mkdir()
+                with self.assertRaisesRegex(WINDOW["Held"], "PHASE_OUTPUT_ALREADY_EXISTS"):
+                    apply("mountpoints")
+            self.assertEqual(window._d042_locked_compare.call_count, 2)
 
     def test_create_preserves_file_mounts_and_omits_mac_fields(self):
         entry = ["python3", "-B", "-m", "tools.semantic_provider_adapter"]

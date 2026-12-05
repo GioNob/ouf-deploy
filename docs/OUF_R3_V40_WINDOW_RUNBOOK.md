@@ -308,9 +308,11 @@ dell'operatore ha rilevato i cinque target e l'antenato assenti da
 immagine, vista Engine e upper. `mountpoints` materializza sullo snapshot
 gli stessi nodi vuoti prima di D-042, con i modi finali approvati
 (`root:root`, file 0600, directory antenata 0711). Il plan verifica
-immagine, vista Engine, upper intatto e ricetta vincolata al CID. L'apply
-acquisisce i lock dei due CID 39, riserva il lock v52 nel registry del
-candidato 40 e acquisisce il lock del coordinatore. Legge il mount ID
+immagine, vista Engine, upper intatto e ricetta vincolata al CID.
+`mountpoints` e `d042` acquisiscono il lock sull'inode della directory
+privata `$W`. Gli apply acquisiscono anche i lock v52 dei due CID 39 e
+quello del coordinatore, poi verificano testa 39, quiescenza e assenza di
+`registry/<CID40>`. L'apply `mountpoints` legge il mount ID
 dal descrittore della radice e lo confronta con il mount esposto
 dall'Engine. Mantiene aperto il descrittore fino all'ultima verifica,
 attraversa gli antenati con `O_NOFOLLOW` e crea i nodi in modo esclusivo
@@ -358,8 +360,6 @@ record d042-resume.apply SEMANTIC_PROVIDER_B1_ROOTFS_EVIDENCE_PREPARED prepare d
 Con un parziale `$W/mountpoints`, conservare la directory e riconciliare il
 claim, lo stato Docker e lo snapshot. Un apply senza ricevuta di successo
 blocca D-042. Il precedente digest del piano non è riutilizzabile.
-Se l'interruzione lascia la directory temporanea `registry/<CID40>`,
-riconciliare anche quel lock con testa, wrapper ed epoche prima di riprendere.
 I lock coordinano v52 e i controller R3. Le operazioni Docker eseguite
 direttamente da un amministratore restano fuori da questa esclusione.
 
