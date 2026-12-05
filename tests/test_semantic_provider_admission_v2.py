@@ -112,6 +112,124 @@ def libraries():
                 delattr(tools, name)
 
 
+class PrepareSealContention(unittest.TestCase):
+    def setUp(self):
+        from tools.semantic_provider_admission_v2 import locking
+
+        self.enterContext(libraries())
+        from tools import semantic_provider_deployment_authentication as auth
+        from tools import semantic_provider_lease_coordination as coordination
+
+        self.now = 0.0
+        self.release_at = 19.5
+        self.prepared_at = 16.5
+        self.acquisitions = []
+        self.sleeps = []
+        self.held = False
+        common_lock = Path("common.lock")
+
+        @contextmanager
+        def lock(path):
+            self.assertEqual(path, common_lock)
+            self.assertFalse(self.held)
+            if self.preparer.called and self.now < self.release_at:
+                raise BlockingIOError()
+            self.acquisitions.append(self.now)
+            self.held = True
+            try:
+                yield
+            finally:
+                self.held = False
+
+        def sleep(delay):
+            self.assertFalse(self.held)
+            self.sleeps.append(delay)
+            self.now += delay
+
+        self.enterContext(patch.object(coordination, "hold_common_lock", lock))
+        self.enterContext(patch.object(locking, "time", types.SimpleNamespace(monotonic=lambda: self.now, sleep=sleep)))
+        broker = self.broker = b.Broker.__new__(b.Broker)
+        broker.budget = auth.VerificationBudget(18, monotonic=lambda: self.now)
+        broker.lock = lambda: locking.wait_common_lock(common_lock, broker.budget.deadline)
+        broker.cid, broker.role, broker.args = CID, {}, types.SimpleNamespace(epoch=41, bundle="/bundle", runtime_root="/run")
+        broker.binding, broker.bound, broker.cfg = {"authorizationSha256": "1" * 64}, {}, {
+            key: None for key in ("registryRoot", "runtimeRootParent", "rootfsLimits", "creationFrameObserverBinding")}
+        broker.template = {"lockFile": str(common_lock), "candidate": {"runtimeBinding": {}}}
+        broker.root, broker.clock = Path("epoch"), lambda: 0
+        broker.commands, broker.stable = Mock(), Mock()
+        created = {"state": "CREATED", "bundleHash": "bundle", "generation": GEN}
+        preparing = {**created, "state": "PREPARING"}
+        broker.record = Mock(side_effect=[created, preparing])
+        broker.publish = Mock(return_value=preparing)
+        broker.runtime = Mock(return_value=("bundle", GEN))
+        broker.gate = Mock()
+        broker.gate.record.return_value = created
+        broker.preparer_request = Mock(return_value={"epoch": 41})
+        evidence, driver = b"evidence", b"driver"
+        self.driver_hash = a.sha(driver)
+        self.enterContext(patch.object(ev, "observe", return_value={"generation": GEN, "bundleHash": "bundle"}))
+        self.enterContext(patch.object(ev, "write", return_value=a.sha(evidence)))
+        self.write = self.enterContext(patch.object(ev, "write_exclusive"))
+        self.enterContext(patch.object(b, "private", side_effect=lambda path: {
+            "preparer.json": a.canonical({"epoch": 41}), "evidence.json": evidence, "driver.json": driver}[path.name]))
+
+        def prepare(request, state):
+            self.assertFalse(self.held)
+            self.now = self.prepared_at
+            return {"binding": broker.binding, "evidenceHash": a.sha(evidence), "driverHash": self.driver_hash}
+
+        def seal(_driver_hash):
+            self.assertTrue(self.held)
+
+        broker.preparer = types.SimpleNamespace(prepare=Mock(side_effect=prepare))
+        broker.gate.seal_driver_locked.side_effect = seal
+        self.preparer = broker.preparer.prepare
+
+    def test_prepare_seals_once_after_late_common_lock_release(self):
+        self.broker.prepare({})
+        self.assertGreater(self.acquisitions[1], 18)
+        self.assertLess(self.acquisitions[1], 21)
+        self.broker.gate.seal_driver_locked.assert_called_once_with(self.driver_hash)
+        self.assertEqual(self.broker.publish.call_args.kwargs, {"state": "PROTECTED", "driverHash": self.driver_hash})
+        self.preparer.assert_called_once()
+        self.write.assert_called_once()
+        self.assertFalse(self.held)
+
+    def test_prepare_can_seal_after_work_exhausts_original_budget_with_free_lock(self):
+        self.prepared_at, self.release_at = 18.5, 0
+        self.broker.prepare({})
+        self.assertEqual(self.acquisitions, [0.0, 18.5])
+        self.assertEqual(self.sleeps, [])
+        self.broker.gate.seal_driver_locked.assert_called_once_with(self.driver_hash)
+
+    def test_prepare_seals_immediately_when_the_lock_is_free(self):
+        self.prepared_at, self.release_at = 1, 0
+        self.broker.prepare({})
+        self.assertEqual(self.acquisitions, [0.0, 1])
+        self.assertEqual(self.sleeps, [])
+        self.broker.gate.seal_driver_locked.assert_called_once_with(self.driver_hash)
+
+    def test_prepare_denies_when_lock_outlives_absolute_seal_deadline(self):
+        self.release_at = 22
+        with self.assertRaisesRegex(TimeoutError, "^COMMON_LOCK_TIMEOUT$"):
+            self.broker.prepare({})
+        self.assertAlmostEqual(self.now, 21)
+        self.assertEqual(self.acquisitions, [0.0])
+        self.broker.gate.seal_driver_locked.assert_not_called()
+        self.broker.publish.assert_called_once()
+        self.preparer.assert_called_once()
+        self.write.assert_called_once()
+
+    def test_prepare_checks_epoch_again_after_waiting(self):
+        self.broker.runtime.side_effect = [("bundle", GEN), ("bundle", {**GEN, "pid": 43})]
+        with self.assertRaisesRegex(a.OperationDenied, "^BROKER_PREPARATION_DRIFT$"):
+            self.broker.prepare({})
+        self.broker.gate.seal_driver_locked.assert_not_called()
+        self.broker.publish.assert_called_once()
+        self.preparer.assert_called_once()
+        self.assertFalse(self.held)
+
+
 def fixture():
     documents = {"framePolicy": a.canonical({"expectedOci": {"root": {"path": "/rootfs"}}}),
                  "rootfsSeal": a.canonical({"schema": "ouf.semantic-rootfs-seal.v1", "sha256": "4" * 64,

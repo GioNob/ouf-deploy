@@ -714,7 +714,7 @@ class Broker:
             request = self.preparer_request(evidence_hash)
             evidence_v2.write_exclusive(self.root / "preparer.json", request)
         result = self.preparer.prepare(copy.deepcopy(request), copy.deepcopy(state))
-        with self.lock():
+        with driver_seal_lock(self):
             self.stable()
             require(self.record() == pending and self.runtime(state) == (app, live), "BROKER_PREPARATION_DRIFT")
             require(type(result) is dict and set(result) == {"binding", "evidenceHash", "driverHash"}
@@ -804,3 +804,21 @@ def main(argv=None):
             broker.record_denial(error)
         print("SEMANTIC_DEPLOYMENT_BROKER=DENIED " + denial_code(error), file=sys.stderr)
         return 1
+
+
+@contextmanager
+def driver_seal_lock(broker):
+    """Reserve three seconds at the end of prepare for lock acquisition and sealing."""
+    from tools.semantic_provider_deployment_authentication import VerificationBudget
+
+    original = broker.budget
+    # Anchor the reserve to the broker's original deadline. A slow worker or
+    # multiple flock attempts cannot move the end of this window.
+    deadline = original.deadline + 3
+    with wait_common_lock(Path(broker.template["lockFile"]), deadline):
+        verification_deadline = min(deadline, original.monotonic() + 18)
+        broker.budget = VerificationBudget(18, deadline=verification_deadline, monotonic=original.monotonic)
+        try:
+            yield
+        finally:
+            broker.budget = original
