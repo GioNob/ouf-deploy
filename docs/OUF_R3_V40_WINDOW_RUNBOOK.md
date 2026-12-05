@@ -303,13 +303,19 @@ con uno start Docker respinto dopo `runc create` e la rimozione del task.
 Il codice prova il meccanismo. La causale esatta del diniego VPS di novembre
 richiede il journal privato dell'epoca. [Ricevuta operatore del cutover iniziale](../evidence/semantic-provider-cutover-d-operator-20261111.json) · [CREATE storico](../scripts/create-provider-v2-stopped.py) · [A2](OUF_SEMANTIC_PROVIDER_A2_20261113.md) · [B1 v1](OUF_SEMANTIC_PROVIDER_B1_ROOTFS_20261113.md) · [D-040, bundle epoca 2](../ops/vps/b1-rootfs-v2.sh) · [Runtime](../tools/semantic_runtime_v52/semantic_provider_docker_runtime_v52.py) · [Fixture nativa](../tests/test_prepare_semantic_provider_b1_rootfs_v3.py)
 
-Nella v40 sospesa il CID è rimasto al solo CREATE Docker e il resoconto
-operatore indica upper vuoto. `mountpoints` materializza sullo snapshot
+Nella v40 sospesa il CID è rimasto al solo CREATE Docker. La diagnosi
+dell'operatore ha rilevato i cinque target e l'antenato assenti da
+immagine, vista Engine e upper. `mountpoints` materializza sullo snapshot
 gli stessi nodi vuoti prima di D-042, con i modi finali approvati
 (`root:root`, file 0600, directory antenata 0711). Il plan verifica
 immagine, vista Engine, upper intatto e ricetta vincolata al CID. L'apply
-rilegge sotto i lock R3, verifica la vista Engine scrivibile e priva di
-submount e consuma il claim prima della prima creazione esclusiva.
+acquisisce i lock dei due CID 39, riserva il lock v52 nel registry del
+candidato 40 e acquisisce il lock del coordinatore. Legge il mount ID
+dal descrittore della radice e lo confronta con il mount esposto
+dall'Engine. Mantiene aperto il descrittore fino all'ultima verifica,
+attraversa gli antenati con `O_NOFOLLOW` e crea i nodi in modo esclusivo
+e relativo al descrittore. Verifica che la vista sia scrivibile e priva
+di submount e consuma il claim prima della prima creazione.
 Un nuovo export passa al `compare_role` D-042 v3 integrale. I tre sigilli
 del nodo, della vista e del risultato effettivo devono coincidere. La
 preparazione lascia `ReadonlyRootfs=true` e il CID `created`, PID 0 e
@@ -352,16 +358,34 @@ record d042-resume.apply SEMANTIC_PROVIDER_B1_ROOTFS_EVIDENCE_PREPARED prepare d
 Con un parziale `$W/mountpoints`, conservare la directory e riconciliare il
 claim, lo stato Docker e lo snapshot. Un apply senza ricevuta di successo
 blocca D-042. Il precedente digest del piano non è riutilizzabile.
+Se l'interruzione lascia la directory temporanea `registry/<CID40>`,
+riconciliare anche quel lock con testa, wrapper ed epoche prima di riprendere.
+I lock coordinano v52 e i controller R3. Le operazioni Docker eseguite
+direttamente da un amministratore restano fuori da questa esclusione.
 
 #### Prova G3 dei mountpoint
 
-Il guest standard G3 installa `docker.io` e i casi di switch classici
-usano `overlay2` e target già presenti nell'immagine. Per la regressione
-usare `g3/adapter-switch-mountpoints` con una base qcow2 standalone amd64,
-pin SHA-256, Engine 29.8.1 (`464cd50`) con snapshotter containerd
-`overlayfs`, runtime registrato `ouf-semantic-admitted-v2`, BusyBox e
-`docker-initlayer` dello stesso commit Moby già installati. Il banco
-richiede QEMU, cloud-localds e OpenSSH e isola la rete esterna.
+Il workflow **G3 VM qualification** include `g3/adapter-switch-mountpoints`.
+Per eseguire il solo caso dalla revisione pubblicata, scegliere
+`mountpoints_only` nel dispatch oppure lanciare il comando seguente.
+
+```bash
+gh workflow run g3-vm-qualification.yml --ref <ramo> -f mountpoints_only=true
+```
+
+Il job usa l'archivio ufficiale Docker 29.8.1 verificato per SHA-256, con
+containerd e runc inclusi, e compila `docker-initlayer` dal commit Moby
+`464cd50c3d9e92877d56940ea160de6fca7bea23`. Nel guest scrive
+`"features": {"containerd-snapshotter": true}` in `/etc/docker/daemon.json`.
+Pre e post verificano Engine `29.8.1/464cd50`, driver `overlayfs` di
+containerd e corrispondenza tra runc su disco e il componente dichiarato
+dall'Engine. Le ricevute registrano versione, commit e hash osservati.
+
+Per una prova senza rete serve una base qcow2 standalone amd64 già
+preparata con gli stessi componenti, l'opzione snapshotter attiva,
+BusyBox, OpenSSL, iproute2, util-linux, nftables, Python 3 e il
+`docker-initlayer` fissato.
+Il banco richiede QEMU, cloud-localds e OpenSSH.
 
 ```bash
 VM_WORK=/path/to/work VM_RESULTS=/path/to/receipts \
@@ -369,12 +393,17 @@ VM_LIFECYCLE_IMAGE=/path/to/containerd.qcow2 VM_LIFECYCLE_IMAGE_SHA256=SHA256_AT
 bash tests/vm/run-scenario.sh g3/adapter-switch-mountpoints
 ```
 
-Il caso crea l'adapter con l'API 1.44, `HostConfig.Mounts`, runtime
-registrato e rootfs in sola lettura. Usa il vero `compare_role` sul
-container fermo prima e dopo la stessa primitiva di preparazione della
-finestra. La ricevuta richiede il diniego esatto prima della correzione,
-poi i nodi previsti, il sigillo effettivo e lo stesso CID mai avviato.
-[Caso G3](../tests/vm/g3/adapter_switch_mountpoints.py) · [Base VM offline](OUF_G3_VM_QUALIFICATION.md#ciclo-di-vita-ammesso-e-ritorno-r1)
+In `post.json` verificare sullo stesso CID il diniego iniziale
+`POST_CREATE_MOUNTPOINT_NOT_IN_UPPER`, i risultati
+`V40_MOUNTPOINTS_PREPARED` e `SEMANTIC_PROVIDER_B1_ROOTFS_EVIDENCE_PREPARED`,
+poi l'epoca 1 `STARTED` del runtime v52 sotto autorizzazione firmata.
+`firstStart.nodeObservation.rootfsSeal` deve essere uguale al sigillo
+D-042. L'applicazione BusyBox verifica la lettura del bind sintetico e
+riporta UID 10006. Il broker e il driver del guest vincolano il sigillo
+alla firma e al task creato. Il test copre mountpoint, sigillo e primo
+avvio OCI. Peer, rete, lease applicativo e switch di produzione restano
+fuori dal perimetro di questo caso. La ricevuta nativa è ancora da acquisire.
+[Caso G3](../tests/vm/g3/adapter_switch_mountpoints.py) · [Runtime del guest](../tests/vm/g3/mountpoints_runtime.py)
 
 ## 3. B1 rev. 6 e firma v5.1
 

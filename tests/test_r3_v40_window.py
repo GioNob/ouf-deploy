@@ -1,9 +1,10 @@
 """Offline tests for the operator delivery, bindings and failure gates."""
 
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import runpy
 import shutil
@@ -364,13 +365,36 @@ class SiteTests(unittest.TestCase):
         before = {"snapshot": snapshot, "currentSeal": "merged", "upperSeal": "upper"}
         plan = {"before": before, "nodes": [node]}
         calls = Mock()
+        held = False
+
+        @contextmanager
+        def directory_fd(path):
+            nonlocal held
+            self.assertEqual(path, root)
+            held = True
+            try:
+                yield 42
+            finally:
+                held = False
+
+        def verify(path, fd, mount_id):
+            self.assertTrue(held)
+            self.assertEqual((path, fd, mount_id), (root, 42, "11"))
+
+        def create(fd, mount_id, item):
+            self.assertTrue(held)
+            self.assertEqual((fd, mount_id, item), (42, "11", node))
+
         module = {"V1": SimpleNamespace(checked_export=lambda *a: nullcontext(root)),
+                  "directory_fd": directory_fd,
                   "overlay_binding": Mock(return_value=snapshot),
                   "entries": lambda _, path, limits: ("merged" if path == root else "upper", {}),
                   "mount_rows": lambda: [{"target": str(root), "options": ["rw"], "super": ["rw"]}]}
         materialize = WINDOW["materialize_mountpoints"]
         args = (module, SimpleNamespace(docker_root=Path("/engine")), None, "adapter", {}, None, {}, plan, calls.claim)
-        with patch.dict(materialize.__globals__, create_empty_node=calls.create):
+        calls.create.side_effect = create
+        with patch.dict(materialize.__globals__, create_empty_node=calls.create,
+                        fd_mount_id=lambda fd: "11", verify_engine_view=verify):
             module["overlay_binding"].return_value = {"upper": "/unexpected"}
             with self.assertRaisesRegex(WINDOW["Held"], "D042_MOUNTPOINT_BASELINE_DRIFT"):
                 materialize(*args)
@@ -384,7 +408,90 @@ class SiteTests(unittest.TestCase):
             calls.reset_mock()
             materialize(*args)
             self.assertEqual([x[0] for x in calls.mock_calls], ["claim", "create"])
-            calls.create.assert_called_once_with(module, root, node)
+            calls.create.assert_called_once_with(42, "11", node)
+            self.assertFalse(held)
+
+    def test_mountpoint_apply_refuses_to_write_after_mount_replacement(self):
+        root = Path("/engine/rootfs/cid")
+        snapshot = {"upper": "/engine/snapshot/fs"}
+        plan = {"before": {"snapshot": snapshot, "currentSeal": "merged", "upperSeal": "upper"},
+                "nodes": [{"path": "run/provider", "kind": "directory", "mode": 0o711}]}
+        module = {"V1": SimpleNamespace(checked_export=lambda *a: nullcontext(root)),
+                  "directory_fd": lambda _: nullcontext(42), "overlay_binding": lambda *_: snapshot,
+                  "entries": lambda _, path, limits: ("merged" if path == root else "upper", {}),
+                  "mount_rows": lambda: [{"target": str(root), "options": ["rw"], "super": ["rw"]}]}
+        materialize = WINDOW["materialize_mountpoints"]
+        create, claim = Mock(), Mock()
+        verify = Mock(side_effect=[None, None, WINDOW["Held"]("D042_ENGINE_VIEW_DRIFT")])
+        with patch.dict(materialize.__globals__, create_empty_node=create,
+                        fd_mount_id=lambda fd: "11", verify_engine_view=verify):
+            with self.assertRaisesRegex(WINDOW["Held"], "D042_ENGINE_VIEW_DRIFT"):
+                materialize(module, SimpleNamespace(docker_root=Path("/engine")), None, "adapter",
+                            {}, None, {}, plan, claim)
+        claim.assert_called_once()
+        create.assert_not_called()
+
+    def test_engine_view_matches_mount_id_even_when_the_inode_matches(self):
+        identity = SimpleNamespace(st_dev=1, st_ino=2)
+
+        class FixturePath:
+            def __fspath__(self):
+                return "/engine/rootfs/cid"
+
+            def lstat(self):
+                return identity
+
+        line = b"11 1 0:1 / /engine/rootfs/cid rw - overlay overlay rw\n"
+        verify = WINDOW["verify_engine_view"]
+        with patch.object(os, "fstat", return_value=identity), patch("builtins.open", return_value=io.BytesIO(line)):
+            verify(FixturePath(), 42, "11")
+        for raw in (line.replace(b"11 ", b"22 ", 1),
+                    line + b"12 11 0:2 / /engine/rootfs/cid/run rw - tmpfs tmpfs rw\n"):
+            with patch.object(os, "fstat", return_value=identity), patch("builtins.open", return_value=io.BytesIO(raw)):
+                with self.assertRaisesRegex(WINDOW["Held"], "D042_ENGINE_VIEW_DRIFT"):
+                    verify(FixturePath(), 42, "11")
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux fd-relative operations")
+    def test_mountpoint_nodes_stay_below_held_root_and_refuse_symlinks_and_existing_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "view"
+            original = root.with_name("original")
+            root.mkdir()
+            (root / "run").mkdir()
+            fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                root.rename(original)
+                root.mkdir()
+                (root / "run").mkdir()
+                mount_id = WINDOW["fd_mount_id"](fd)
+                create = WINDOW["create_empty_node"]
+                node = {"path": "run/key", "kind": "file", "mode": 0o600}
+                with patch.object(os, "fchown"):
+                    create(fd, mount_id, node)
+                    with self.assertRaises(FileExistsError):
+                        create(fd, mount_id, node)
+                    (original / "link").symlink_to(root / "run", target_is_directory=True)
+                    with self.assertRaises(OSError):
+                        create(fd, mount_id, {**node, "path": "link/escape"})
+                self.assertEqual((original / "run/key").read_bytes(), b"")
+                self.assertEqual(list((root / "run").iterdir()), [])
+            finally:
+                os.close(fd)
+
+    @unittest.skipUnless(sys.platform == "linux" and os.geteuid() == 0, "requires Linux root custody")
+    def test_candidate_lock_uses_v52_registry_inode_and_cannot_be_taken_concurrently(self):
+        with tempfile.TemporaryDirectory(dir="/var/lib") as tmp:
+            install = Path(tmp)
+            (install / "registry").mkdir(mode=0o700)
+            cid = "4" * 64
+            base = install / "registry" / cid
+            with WINDOW["candidate_operation_lock"](install, cid):
+                self.assertEqual((base / "operation.lock").read_bytes(), b"")
+                with self.assertRaises(BlockingIOError), WINDOW["I"].operation_locks(install, (cid,)):
+                    self.fail("the v52 lock was acquired concurrently")
+                with self.assertRaises(FileExistsError), WINDOW["candidate_operation_lock"](install, cid):
+                    self.fail("the same candidate was reserved twice")
+            self.assertFalse(base.exists())
 
     def test_create_preserves_file_mounts_and_omits_mac_fields(self):
         entry = ["python3", "-B", "-m", "tools.semantic_provider_adapter"]

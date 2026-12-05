@@ -15,7 +15,7 @@ from unittest.mock import Mock, patch
 
 VM = Path(__file__).resolve().parent / "vm"
 sys.path.insert(0, str(VM))
-from harness import LIVE_LIFECYCLE, OFFLINE_CASES, offline_base, scenario_run, stage_suite, wait_boot
+from harness import LIVE_LIFECYCLE, MOUNTPOINTS, OFFLINE_CASES, offline_base, scenario_run, stage_suite, wait_boot
 from receipts import contract, evaluate, receipt, report
 
 FIRST = "2989822c-c8a2-4dff-889d-985eeff83c2e"
@@ -1163,8 +1163,8 @@ class G3ScenarioTests(unittest.TestCase):
                     contract(name)
                     ready.add(name)
         self.assertLessEqual(OFFLINE_CASES, ready)
-        self.assertIn("g3/adapter-switch-mountpoints", OFFLINE_CASES)
-        self.assertCountEqual(matrix, ready - OFFLINE_CASES)
+        self.assertIn(MOUNTPOINTS, OFFLINE_CASES)
+        self.assertCountEqual(matrix, (ready - OFFLINE_CASES) | {MOUNTPOINTS})
 
     def test_feature_scenarios_prepare_the_cohort_once(self):
         vm = self.scenario_module

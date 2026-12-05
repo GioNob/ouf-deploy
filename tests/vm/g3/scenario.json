@@ -46,7 +46,8 @@
     "adapter-switch-mountpoints": {
       "observe": false,
       "pre": ["D115-D042-CONTAINERD"],
-      "post": ["D115-D042-MOUNTPOINTS-ABSENT", "D115-D042-MOUNTPOINTS-SEALED"]
+      "post": ["D115-D042-MOUNTPOINTS-ABSENT", "D115-D042-MOUNTPOINTS-APPLIED", "D115-D042-MOUNTPOINTS-SEALED",
+               "D115-D042-FIRST-GOVERNED-START", "D115-D042-BIND-UID-10006"]
     },
     "adapter-switch-forward": {
       "observe": false,

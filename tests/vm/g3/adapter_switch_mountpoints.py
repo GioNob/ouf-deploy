@@ -7,14 +7,18 @@ import stat
 import tarfile
 from types import SimpleNamespace
 
-from adapter_switch_inputs import C, DELIVERY, DOCKER, I, RUNTIME, SOCKET, WORK
+from adapter_switch_inputs import C, D, DELIVERY, DOCKER, I, RUNTIME, SOCKET, WORK
 from adapter_switch_inputs import api, binary, command, inspect, write
 from fixture_image import busybox_rootfs
+from mountpoints_runtime import configure_runtime, start_admitted
 
 TARGET = "/run/ouf-semantic-provider"
 FILES = ("adapter.json", "provider-receipt.key", "server.crt", "server.key", "trust-bundle.pem")
 TAG = "ouf-g3-d042:local"
 LIMITS = {"maxEntries": 10000, "maxBytes": 64 << 20, "maxDepth": 32}
+PAYLOAD = b"synthetic bind payload\n"
+PROCESS = ["/busybox", "sh", "-ec",
+           f'/busybox id -u; /busybox cat {TARGET}/adapter.json; exec /busybox sleep 3600']
 
 
 def image_layout(root):
@@ -25,7 +29,7 @@ def image_layout(root):
     (tree / "run").mkdir(mode=0o755)
     (tree / "run").chmod(0o755)
     layer = root / "layer.tar"
-    command("tar", "-C", tree, "-cf", layer, ".")
+    command("tar", "--format=ustar", "-C", tree, "-cf", layer, ".")
     layout = root / "layout"
 
     def blob(media_type, raw):
@@ -56,19 +60,21 @@ def image_layout(root):
     return manifest["digest"], tree
 
 
-def create_candidate(window, args, image_id, *, adapter):
+def create_candidate(window, args, image_id, name, *, adapter=False):
     mounts = []
     if adapter:
-        for name in FILES:
-            source = write(WORK / "sources" / name, b"synthetic bind payload\n")
-            mounts.append({"Type": "bind", "Source": source["path"], "Target": f"{TARGET}/{name}", "ReadOnly": True})
+        for filename in FILES:
+            payload = PAYLOAD if filename == "adapter.json" else f"synthetic {filename}\n".encode()
+            source = Path(write(WORK / "bind-sources" / filename, payload)["path"])
+            os.chown(source, 10006, 10006)
+            mounts.append({"Type": "bind", "Source": str(source), "Target": f"{TARGET}/{filename}", "ReadOnly": True})
     socket = Path(args.docker_socket.removeprefix("unix://")).resolve(strict=True)
     observed = socket.stat()
     engine = window["Engine"](str(socket), (
         observed.st_dev, observed.st_ino, observed.st_uid, observed.st_gid, stat.S_IMODE(observed.st_mode)))
-    name = "g3-vm-d042-adapter" if adapter else "g3-vm-d042-retained"
+    transaction = C.sha(name.encode())[:32]
     status, body = engine.request("POST", "/v1.44/containers/create?name=" + name, {
-        "Image": image_id, "User": "10006:10006", "Cmd": ["/busybox", "sleep", "3600"],
+        "Image": image_id, "User": "10006:10006", "Cmd": PROCESS, "Labels": {D.LABEL: transaction},
         "HostConfig": {"Runtime": RUNTIME, "ReadonlyRootfs": True, "NetworkMode": "none",
                        "RestartPolicy": {"Name": "no"}, "CapDrop": ["ALL"],
                        "SecurityOpt": ["no-new-privileges:true"], "Mounts": mounts}})
@@ -88,6 +94,7 @@ def run(phase, details, check):
     os.umask(0o077)
     if phase == "pre":
         WORK.mkdir(mode=0o700)
+        configure_runtime()
     window = runpy.run_path(str(DELIVERY / "scripts/prepare-r3-v40-window.py"))
     module = window["controller"]("d042")
     v1 = module["V1"]
@@ -100,10 +107,19 @@ def run(phase, details, check):
     docker = window["d042_docker"](module, args, None)
     docker.config = WORK / "docker-config"
     version, info = window["d042_engine"](module, docker, args.docker_root)
-    api.need(RUNTIME in info["Runtimes"], "VM_D042_ADMITTED_RUNTIME_NOT_INSTALLED")
+    api.need(RUNTIME in info["Runtimes"] and ["driver-type", "io.containerd.snapshotter.v1"] in info["DriverStatus"],
+             "VM_D042_CONTAINERD_SNAPSHOTTER_OR_RUNTIME_DRIFT")
     init = binary("docker-initlayer")
     module["program"](Path(init["path"]), init["sha256"])
-    details["engine"] = {"version": version["Version"], "commit": version["GitCommit"], "driver": info["Driver"]}
+    runc = binary("runc")
+    runc_report = command(runc["path"], "--version")
+    component, = (item for item in version["Components"] if item["Name"] == "runc")
+    api.need(runc_report.splitlines()[0].removeprefix("runc version ").removeprefix("v")
+             == component["Version"].removeprefix("v")
+             and component["Details"]["GitCommit"] in runc_report, "VM_D042_RUNC_ENGINE_DRIFT")
+    details["engine"] = {"version": version["Version"], "commit": version["GitCommit"],
+                         "snapshotter": info["Driver"], "driverType": "io.containerd.snapshotter.v1",
+                         "runc": {**runc, "version": component["Version"], "commit": component["Details"]["GitCommit"]}}
     if phase == "pre":
         check("D115-D042-CONTAINERD")
         return
@@ -111,8 +127,9 @@ def run(phase, details, check):
     offline = WORK / "offline"
     offline.mkdir(mode=0o700)
     image_id, tree = image_layout(offline)
-    cid, mounts = create_candidate(window, args, image_id, adapter=True)
-    retained, _ = create_candidate(window, args, image_id, adapter=False)
+    cid, mounts = create_candidate(window, args, image_id, "g3-vm-d042-adapter", adapter=True)
+    origin, _ = create_candidate(window, args, image_id, "g3-vm-d042-origin")
+    retained, _ = create_candidate(window, args, image_id, "g3-vm-d042-retained")
     for role, value in (("adapter", cid), ("southbound", retained)):
         for key, field in (("container_id", value), ("image_id", image_id), ("archive", None),
                            ("archive_sha256", None), ("config_digest", None)):
@@ -138,9 +155,12 @@ def run(phase, details, check):
         "imageReceiptSha256": image_receipt["sha256"], "imageRootfsSeal": pre_init,
         "sourceManifestSha256": args.source_manifest_sha256, "engineCommit": window["ENGINE_COMMIT"]})
     oci = {"root": {"path": str(args.docker_root / "rootfs/overlayfs" / cid), "readonly": True},
+           "process": {"args": PROCESS},
            "mounts": [{"destination": mount["Target"], "source": mount["Source"],
                        "type": "bind", "options": ["bind", "ro"]} for mount in mounts]}
-    for field, value in (("frame_policy", {"expectedOci": oci}), ("oci_config", oci)):
+    policy = {"expectedOci": oci, "manifest": {"mounts": [
+        {"source": mount["Source"], "target": mount["Target"], "readOnly": True} for mount in mounts]}}
+    for field, value in (("frame_policy", policy), ("oci_config", oci)):
         binding = write(WORK / (field + ".json"), value)
         setattr(args, "adapter_" + field, Path(binding["path"]))
         setattr(args, "adapter_" + field + "_sha256", binding["sha256"])
@@ -168,13 +188,73 @@ def run(phase, details, check):
         plan = window["missing_mountpoints"](module, args, docker, "adapter", previous, baselines, sealer)
     api.need({node["path"] for node in plan["nodes"]} == {TARGET[1:], *(f"{TARGET[1:]}/{n}" for n in FILES)},
              "VM_D042_MOUNTPOINT_PLAN_DRIFT")
-    with I.module_scope():
-        window["materialize_mountpoints"](module, args, docker, "adapter", baselines, sealer, LIMITS, plan,
-                                          lambda: write(WORK / "mountpoints/claim.json", plan))
-    final = compare()
-    window["verify_materialized_mountpoints"](plan, final)
+    phases = fixture_window(window, args, previous, origin, retained, cid)
+    mountpoints_plan = phases("mountpoints")
+    mounted = phases("mountpoints", mountpoints_plan["planSha256"])
+    api.need(mounted["status"] == "V40_MOUNTPOINTS_PREPARED" and mounted["containerId"] == cid
+             and mounted["dockerStartRequests"] == 0, "VM_D042_MOUNTPOINT_APPLY_INCOMPLETE")
+    details["mountpoints"] = mounted
+    details["nodes"] = plan["nodes"]
+    check("D115-D042-MOUNTPOINTS-APPLIED")
+    d042_plan = phases("d042")
+    d042 = phases("d042", d042_plan["planSha256"])
+    role = d042["roles"]["adapter"]
+    api.need(d042["status"] == "SEMANTIC_PROVIDER_B1_ROOTFS_EVIDENCE_PREPARED" and role["containerId"] == cid
+             and role["effectiveSeal"] == mounted["effectiveSeal"] and d042["chmods"] == [],
+             "VM_D042_EVIDENCE_DRIFT")
     window["stopped"](inspect(cid), fresh=True)
-    details["after"] = {"cid": cid, "claim": str(WORK / "mountpoints/claim.json"),
-                        "nodes": plan["nodes"], "effectiveSeal": final["effectiveSeal"],
-                        "nodeViewMatches": final["nodeViewMatches"]}
+    details["d042"] = d042
     check("D115-D042-MOUNTPOINTS-SEALED")
+    evidence = WORK / "d042/result.json"
+    details["firstStart"] = start_admitted(cid, retained, image_id, evidence, LIMITS, PAYLOAD)
+    check("D115-D042-FIRST-GOVERNED-START")
+    check("D115-D042-BIND-UID-10006")
+
+
+def fixture_window(window, args, previous, origin, retained, cid):
+    """Provide disposable site bindings to both real plan/apply branches."""
+    controller = window["Window"].__new__(window["Window"])
+    controller.work = WORK
+    controller.install = WORK / "install"
+    lock = write(WORK / "common.lock", b"")
+    for old in (origin, retained):
+        write(controller.install / "registry" / old / "operation.lock", b"")
+    grants = window["Window"]._d042_compare.__globals__
+    grants["ORIGIN"] = {"adapter": origin, "southbound": retained}
+    controller.origin = lambda name: {"commonLockFile": lock["path"]} if name == "coordinator" else None
+    controller.reader = SimpleNamespace(hashes={}, read=lambda path: path.read_bytes())
+    controller.document = lambda binding: api.document(api.private(Path(binding["path"]), binding["sha256"]))
+    frame = inspect(cid)
+    row = {"containerId": cid, "image": frame["Image"], "name": frame["Name"],
+           "runtime": RUNTIME, "transaction": frame["Config"]["Labels"][D.LABEL]}
+    recipe = {"policy": controller.document({"path": str(args.adapter_frame_policy),
+                                             "sha256": args.adapter_frame_policy_sha256})}
+    controller.prior = {"roles": {"southbound": {"rootfs": {"effectiveSeal": previous["roles"]["adapter"]["effectiveSeal"]}}}}
+    controller.site = {key: previous["roles"]["adapter"][key]
+                       for key in ("offlineDockerReceipt", "offlineImageReceipt")}
+    controller.site["hostedDockerReceipt"] = previous["roles"]["adapter"]["comparison"]
+    args.source = DELIVERY / "tools/semantic_cohort_admission/cohort-draft"
+    prep = {"files": {"successors": write(WORK / "a2/successors.json", {"containers": [row]})}}
+    old_frames = {old: inspect(old) for old in (origin, retained)}
+
+    def stopped_site(sequence):
+        for old, baseline in old_frames.items():
+            observed = inspect(old)
+            window["stopped"](observed, fresh=True)
+            api.need(window["without_virtual_macs"](observed) == window["without_virtual_macs"](baseline),
+                     "VM_D042_ORIGIN_DRIFT")
+        return {"sequence": sequence}
+
+    controller.stopped_site = stopped_site
+    controller.revalidate = lambda: stopped_site(39)
+    module = window["controller"]("d042")
+    docker = window["d042_docker"](module, args, cid)
+    docker.config = WORK / "docker-config"
+    image = controller.document(controller.site["offlineDockerReceipt"])
+
+    def phase(name, approved=None):
+        return controller._d042_compare(module, module["V1"], args, docker, stopped_site(39),
+                                        {"southbound": inspect(retained)}, row, recipe, "adapter", retained,
+                                        prep, image, approved, WORK / name, name)
+
+    return phase

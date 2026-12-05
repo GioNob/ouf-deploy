@@ -9,7 +9,7 @@ import json
 import os
 import shutil
 import tempfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import runpy
 import sys
@@ -200,29 +200,55 @@ def missing_mountpoints(module, args, docker, role, previous, baselines, sealer)
     return {"before": before, "nodes": nodes}
 
 
-def create_empty_node(module, root, node):
-    # directory_fd checks each component with O_NOFOLLOW. Let OverlayFS copy
-    # up existing image ancestors itself instead of editing its physical upper.
-    path = root / node["path"]
-    with module["directory_fd"](path.parent) as parent:
+def fd_mount_id(fd):
+    with open(f"/proc/self/fdinfo/{fd}", encoding="ascii") as info:
+        ids = [line.split()[1] for line in info if line.startswith("mnt_id:\t")]
+    need(len(ids) == 1 and ids[0].isdecimal(), "D042_MOUNT_ID_UNPROVEN")
+    return ids[0]
+
+
+def verify_engine_view(root, fd, mount_id):
+    with open("/proc/self/mountinfo", "rb") as stream:
+        raw = stream.read(1048577)
+    need(len(raw) <= 1048576, "D042_MOUNTINFO_UNBOUNDED")
+    target = os.fsencode(root)
+    rows = [line.split(b" ", 6) for line in raw.splitlines()]
+    selected = [row for row in rows if row[4] == target]
+    need(len(selected) == 1 and selected[0][0] == mount_id.encode("ascii")
+         and not any(row[4].startswith(target + b"/") for row in rows)
+         and os.path.samestat(os.fstat(fd), root.lstat()), "D042_ENGINE_VIEW_DRIFT")
+
+
+def create_empty_node(root_fd, mount_id, node):
+    # Let OverlayFS copy up existing image ancestors through this mount.
+    path = PurePosixPath(node["path"])
+    need(path.parts and not path.is_absolute() and ".." not in path.parts, "D042_MOUNTPOINT_PATH_DENIED")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    with ExitStack() as opened:
+        parent = root_fd
+        for component in path.parts[:-1]:
+            parent = os.open(component, flags, dir_fd=parent)
+            opened.callback(os.close, parent)
+            need(fd_mount_id(parent) == mount_id, "D042_ENGINE_VIEW_DRIFT")
         if node["kind"] == "directory":
             os.mkdir(path.name, mode=0o700, dir_fd=parent)
-            fd = os.open(path.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+            fd = os.open(path.name, flags, dir_fd=parent)
         else:
             fd = os.open(path.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=parent)
-        try:
-            os.fchown(fd, 0, 0)
-            os.fchmod(fd, node["mode"])
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+        opened.callback(os.close, fd)
+        need(fd_mount_id(fd) == mount_id, "D042_ENGINE_VIEW_DRIFT")
+        os.fchown(fd, 0, 0)
+        os.fchmod(fd, node["mode"])
+        os.fsync(fd)
         os.fsync(parent)
 
 
 def materialize_mountpoints(module, args, docker, role, baselines, sealer, limits, plan, claim):
     before = plan["before"]
     v1 = module["V1"]
-    with v1.checked_export(args, docker, role, baselines) as root:
+    with v1.checked_export(args, docker, role, baselines) as root, module["directory_fd"](root) as fd:
+        mount_id = fd_mount_id(fd)
+        verify_engine_view(root, fd, mount_id)
         snapshot = module["overlay_binding"](root, args.docker_root)
         need(snapshot == before["snapshot"]
              and module["entries"](sealer, root, limits)[0] == before["currentSeal"]
@@ -231,12 +257,36 @@ def materialize_mountpoints(module, args, docker, role, baselines, sealer, limit
         rows = [row for row in module["mount_rows"]() if row["target"] == str(root)]
         need(len(rows) == 1 and "rw" in rows[0]["options"] and "rw" in rows[0]["super"],
              "D042_WRITABLE_ENGINE_VIEW_REQUIRED")
-        # The export mounts only the Engine snapshot, without OCI bind/tmpfs
-        # submounts. No lifecycle API or reads of bind source contents.
+        verify_engine_view(root, fd, mount_id)
         claim()
         for node in plan["nodes"]:
-            create_empty_node(module, root, node)
+            verify_engine_view(root, fd, mount_id)
+            create_empty_node(fd, mount_id, node)
+        verify_engine_view(root, fd, mount_id)
         need(module["overlay_binding"](root, args.docker_root) == snapshot, "D042_SNAPSHOT_DRIFT")
+
+
+@contextmanager
+def candidate_operation_lock(install, cid):
+    """Reserve the standard v52 lock while the selected runtime excludes this CID."""
+    need(D.hashed(cid), "D042_EXACT_CANDIDATE_REQUIRED")
+    registry = install / "registry" / cid
+    I.native_switch().directory(registry.parent)
+    new_output(registry)
+    identity = registry.lstat()
+    path = registry / "operation.lock"
+    put(path, b"")
+    with stop_gate.operation_locks(install, (cid,)):
+        lock_identity = path.lstat()
+        try:
+            yield
+        finally:
+            need(os.path.samestat(identity, registry.lstat())
+                 and os.path.samestat(lock_identity, path.lstat())
+                 and set(registry.iterdir()) == {path}, "D042_CANDIDATE_RUNTIME_REGISTRY_DRIFT")
+            path.unlink()
+            registry.rmdir()
+            I.native_switch().sync(registry.parent)
 
 
 def verify_materialized_mountpoints(plan, final):
@@ -618,20 +668,18 @@ class Window:
                 put(output / "claim.json", decision)
 
             lock = Path(self.origin("coordinator")["commonLockFile"])
-            # The candidate is not yet enrolled and has no runtime operation
-            # lock. Fence the installed pair and the common R3 coordinator.
-            with stop_gate.operation_locks(self.install, ORIGIN.values()), boot.lock(lock):
+            # Issue/upgrade take the installed pair's locks before publication.
+            with stop_gate.operation_locks(self.install, ORIGIN.values()), \
+                    candidate_operation_lock(self.install, row["containerId"]), boot.lock(lock):
                 self.revalidate()
-                need(not os.path.lexists(registry) and self.stopped_site(39) == state
-                     and compare(missing=True) == observed,
+                need(self.stopped_site(39) == state and compare(missing=True) == observed,
                      "D042_MOUNTPOINT_PLAN_DRIFT")
                 with I.module_scope():
                     materialize_mountpoints(m, args, docker, role, baselines, sealer,
                                             evidence["rootfsLimits"], observed, claim)
                 final = compare()
                 verify_materialized_mountpoints(observed, final)
-                need(not os.path.lexists(registry) and self.stopped_site(39) == state,
-                     "D042_MOUNTPOINT_STATE_DRIFT")
+                need(self.stopped_site(39) == state, "D042_MOUNTPOINT_STATE_DRIFT")
                 self.revalidate()
                 result = {"status": "V40_MOUNTPOINTS_PREPARED", "planSha256": approved,
                           "containerId": row["containerId"], "imageId": row["image"],
