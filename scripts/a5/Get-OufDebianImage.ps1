@@ -30,11 +30,41 @@ if (Test-Path -LiteralPath $destinationPath) {
 }
 
 $temporary = Join-Path $directory ('.a5-image-' + [guid]::NewGuid().ToString('N') + '.partial')
+Add-Type -AssemblyName System.Net.Http
 $previousTls = [Net.ServicePointManager]::SecurityProtocol
 try {
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-    $ProgressPreference = 'SilentlyContinue'
-    Invoke-WebRequest -UseBasicParsing -Uri $ImageUri -MaximumRedirection 0 -OutFile $temporary
+    $handler = New-Object System.Net.Http.HttpClientHandler
+    $handler.AllowAutoRedirect = $false
+    $client = New-Object System.Net.Http.HttpClient -ArgumentList $handler
+    try {
+        $uri = $ImageUri
+        for ($redirects = 0; ; $redirects++) {
+            $response = $client.GetAsync($uri, [Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
+            try {
+                if ([int]$response.StatusCode -in 301, 302, 303, 307, 308) {
+                    if ($redirects -ge 5) { throw 'Debian image download exceeded five redirects.' }
+                    $location = $response.Headers.Location
+                    if ($null -eq $location) { throw 'Debian image redirect lacks a Location header.' }
+                    $uri = [uri]::new($uri, $location.OriginalString)
+                    if ($uri.Scheme -ne 'https') { throw 'Debian image redirects must use HTTPS.' }
+                    continue
+                }
+                $null = $response.EnsureSuccessStatusCode()
+                $output = [IO.File]::Open($temporary, [IO.FileMode]::CreateNew)
+                try {
+                    $null = $response.Content.CopyToAsync($output).GetAwaiter().GetResult()
+                } finally {
+                    $output.Dispose()
+                }
+                break
+            } finally {
+                $response.Dispose()
+            }
+        }
+    } finally {
+        $client.Dispose()
+    }
     if ((Get-FileHash -LiteralPath $temporary -Algorithm SHA512).Hash -ne $ExpectedSha512) {
         throw 'Downloaded image SHA-512 does not match the independently supplied digest.'
     }

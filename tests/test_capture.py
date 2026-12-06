@@ -19,7 +19,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 from capture import apply as writer
 from capture import verify as reader
 from capture.contract import Held, canonical, custody, digest_file, registry, schema, validate
-from capture.host import Host
+from capture.host import ETCD_AUTH, ETCD_STATUS, SNAPSHOT, Host
 from capture.plan import make_plan
 
 FAKE = ROOT / "tests/fixtures/capture/commands.py"
@@ -110,6 +110,25 @@ class CaptureTest(unittest.TestCase):
 
     def apply(self, digest):
         return writer.apply(self.host, self.cfg, self.entries, self.profile, COMMIT, digest)
+
+    @unittest.skipUnless(shutil.which("sh"), "POSIX shell unavailable")
+    def test_a5_etcd_rejects_prompting_auth_before_status_or_snapshot(self):
+        incomplete = dict(os.environ, ETCDCTL_USER="fixture-user", ETCDCTL_PASSWORD="")
+        for operation, command in (("status", ETCD_STATUS), ("snapshot", SNAPSHOT)):
+            with self.subTest(operation=operation):
+                result = subprocess.run(
+                    ["sh", "-c", "PATH=/nonexistent\n" + command, "capture-test"],
+                    env=incomplete, stdin=subprocess.DEVNULL, capture_output=True, timeout=10,
+                )
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (2, b"", b""))
+
+        for user, password in (("", ""), ("fixture-user:fixture", ""), ("fixture-user", "fixture")):
+            with self.subTest(user=user):
+                subprocess.run(
+                    ["sh", "-c", ETCD_AUTH],
+                    env=dict(incomplete, ETCDCTL_USER=user, ETCDCTL_PASSWORD=password),
+                    stdin=subprocess.DEVNULL, capture_output=True, timeout=10, check=True,
+                )
 
     def test_a5_measure_and_classification(self):
         big = self.source / "large"

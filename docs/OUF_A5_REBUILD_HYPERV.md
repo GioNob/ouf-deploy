@@ -16,7 +16,7 @@ Usare Windows PowerShell 5.1 a 64 bit, i cmdlet Hyper-V, OpenSSH Client, `qemu-i
 
 Eseguire i quattro file PowerShell in una sessione autorizzata dalla policy del PC. Se `Get-ExecutionPolicy -List` mostra tutti gli scope `Undefined` e la policy effettiva è `Restricted`, aggiungere `-ExecutionPolicy RemoteSigned` ai comandi `powershell.exe` per i soli processi figli, come nella verifica offline. Se il PC richiede la firma, Claude prepara la consegna firmata tramite il canale approvato.
 
-Acquisire l'URL Debian per un build numerato e il SHA-512 atteso del suo file `debian-13-generic-amd64-<build>.qcow2` dal manifesto ufficiale con provenienza verificata. Passare lo stesso digest a entrambi gli script. La cache si può prepopolare con l'immagine già acquisita.
+Acquisire l'URL Debian per un build numerato e il SHA-512 atteso del suo file `debian-13-generic-amd64-<build>.qcow2` dal manifesto ufficiale con provenienza verificata. Il downloader parte da `cloud.debian.org` e segue fino a cinque reindirizzamenti, anche verso un mirror, verificando che ogni destinazione usi HTTPS prima di contattarla. Salva l'immagine nella cache solo dopo la verifica del SHA-512 atteso. Passare lo stesso digest a entrambi gli script. La cache si può prepopolare con l'immagine già acquisita.
 
 ```powershell
 powershell.exe -NoProfile -NonInteractive -File scripts/a5/Get-OufDebianImage.ps1 -ImageUri $DebianImageUri -ExpectedSha512 $DebianSha512 -Destination $ImagePath
@@ -40,7 +40,7 @@ ssh.exe -F $SshConfig $SshHost 'sudo -n systemctl is-active docker.service conta
 
 ## Acquisire e verificare la copia indipendente
 
-Usare il commit e il registro della consegna. Claude compila in custodia il profilo `capture-profile-v1` con ID e CIDs osservati, percorsi effettivi, versioni, digest degli strumenti, limiti di spazio, destinatari pubblici age, esclusioni, assenze motivate e owner dei segreti. La distinta privata associa ogni file a famiglia, modulo e revisione. [Registro D-065](CONFIGURATION_REGISTER.md) · [Schema del profilo](../contracts/capture-profile-v1.schema.json)
+Usare il commit e il registro della consegna. Claude compila in custodia il profilo `capture-profile-v1` usando le letture sul VPS e le decisioni dell'operatore indicate nella checklist. La distinta privata associa ogni file a famiglia, modulo e revisione. [Checklist del profilo A5](OUF_A5_CAPTURE_PROFILE_CHECKLIST.md) · [Registro D-065](CONFIGURATION_REGISTER.md) · [Schema del profilo](../contracts/capture-profile-v1.schema.json)
 
 | Famiglia | Materiale da poter recuperare |
 |---|---|
