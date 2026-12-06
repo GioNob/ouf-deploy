@@ -177,7 +177,7 @@ VPS, usare lo stesso clone, commit e profilo.
 
   cd -- "$checkout"
   test "$(git rev-parse HEAD)" = "$commit"
-  /usr/bin/python3 -I -B scripts/install-ouf-a2.py apply "$profilo" --plan-sha256 "$plan_sha" </dev/null
+  /usr/bin/python3 -I -B scripts/install-ouf-a2.py apply "$profilo" \n    --plan-sha256 "$plan_sha" </dev/null
 )
 ```
 
