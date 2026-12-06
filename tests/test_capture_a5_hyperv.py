@@ -33,9 +33,12 @@ class A5HyperVTests(unittest.TestCase):
     def test_teardown_checks_the_entire_disk_chain(self):
         command = r"""
             $root = $env:OUF_TEST_A5_ROOT
-            $child = Join-Path $root 'child.vhdx'
-            $parent = Join-Path $root 'parent.vhdx'
-            $base = Join-Path $root $env:OUF_TEST_A5_BASE
+            $diskRoot = [IO.Path]::GetFullPath($root)
+            $child = Join-Path $diskRoot 'child.vhdx'
+            $parent = Join-Path $diskRoot 'parent.vhdx'
+            $base = Join-Path $diskRoot $env:OUF_TEST_A5_BASE
+            $externalBase = Join-Path $diskRoot 'base.vhdx'
+            $missingBase = Join-Path $diskRoot 'missing.vhdx'
             function Import-Module {}
             function Get-VM { [pscustomobject]@{ Id = [guid]::NewGuid(); State = 'Off' } }
             function Get-VMDvdDrive {}
@@ -43,10 +46,13 @@ class A5HyperVTests(unittest.TestCase):
             function Get-VHD {
                 [CmdletBinding()] param([string]$Path)
                 switch ($Path) {
-                    $child { [pscustomobject]@{ VhdType = 'Differencing'; ParentPath = $parent } }
+                    $child {
+                        [pscustomobject]@{ VhdType = 'Differencing'; ParentPath = $parent }
+                    }
                     $parent { [pscustomobject]@{ VhdType = 'Differencing'; ParentPath = $base } }
-                    (Join-Path $root 'base.vhdx') { [pscustomobject]@{ VhdType = 'Dynamic' } }
-                    default { throw 'Fixture VHD could not be read.' }
+                    $externalBase { [pscustomobject]@{ VhdType = 'Dynamic' } }
+                    $missingBase { throw 'Fixture VHD could not be read.' }
+                    default { throw 'Unexpected VHD path in fixture.' }
                 }
             }
             function Remove-Item {
@@ -76,7 +82,8 @@ class A5HyperVTests(unittest.TestCase):
                     result = self.run_powershell(
                         "Remove-OufRebuildVm.ps1",
                         command,
-                        OUF_TEST_A5_ROOT=root,
+                        # Exercise normalization even when the runner lacks 8.3 names.
+                        OUF_TEST_A5_ROOT=root + r"\.",
                         OUF_TEST_A5_BASE=base,
                     )
                     self.assertEqual(result, expected)
