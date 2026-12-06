@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import stat
 import sys
+from uuid import UUID
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "tools/privileged_executor"), str(ROOT / "tools"), str(ROOT / "scripts")]
@@ -259,8 +260,31 @@ def operation_evidence(args):
     raw = trusted(args.evidence, private=True).read_bytes()
     require(gateway_bundle.sha(raw) == args.evidence_sha256, "EVIDENCE_DIGEST_MISMATCH")
     value = json.loads(raw)
-    require(value["schema"] == "ouf.r050.reviewed-evidence.v1", "EVIDENCE_SCHEMA")
+    require(value["schema"] == "ouf.r050.reviewed-evidence.v2", "EVIDENCE_SCHEMA")
     return value
+
+
+def decision_receipt(args):
+    require(args.decision_receipt is not None, "DECISION_RECEIPT_REQUIRED")
+    # The authorization owner pins the receipt independently of the smoke inputs.
+    anchor = journal_read(args.a2 / "r050-decision-anchor.json", "DECISION_ANCHOR_UNAVAILABLE")
+    stamp = anchor.get("sha256")
+    require(hex64(stamp), "DECISION_ANCHOR_INVALID")
+    with trusted(args.decision_receipt, private=True).open("rb") as stream:
+        raw = stream.read(gateway_bundle.LIMIT + 1)
+    require(len(raw) <= gateway_bundle.LIMIT and gateway_bundle.sha(raw) == stamp,
+            "DECISION_RECEIPT_DIGEST")
+    receipt = json.loads(raw)
+    require(receipt["schema"] == "ouf.r050.human-allow-receipt.v1"
+            and receipt["installationId"] == args.installation_id, "DECISION_RECEIPT_IDENTITY")
+    decisions = receipt["decisions"]
+    require(decisions.keys() == {scope for _, _, scope, _ in ROUTES.values()},
+            "DECISION_RECEIPT_COVERAGE")
+    attempts = [item["attemptId"] for item in decisions.values()]
+    require(len(set(attempts)) == len(attempts)
+            and all(str(UUID(item)) == item and UUID(item).int for item in attempts),
+            "DECISION_RECEIPT_ATTEMPTS")
+    return decisions
 
 
 def verify_contract(evidence, name, live):
@@ -316,16 +340,17 @@ def timestamp(value):
     return datetime.fromisoformat(value.replace("Z", "+00:00"))
 
 
-def verify_grant(evidence, policy, scope):
-    proof, smoke = (evidence[key][scope] for key in ("grants", "smoke"))
+def verify_grant(evidence, decisions, policy, scope):
+    proof, smoke = decisions[scope], evidence["smoke"][scope]
     explain = scope == "operations.incident.explain"
     fixture = smoke["arguments"]["incidentId" if explain else "anchorObjectId"]
     require(isinstance(fixture, str) and fixture.strip()
             and proof["fixtureRef"] == fixture
+            and digest(proof["arguments"]) == digest(smoke["arguments"])
             and all(isinstance(smoke[key], str) and smoke[key].strip() and proof[key] == smoke[key]
                     for key in ("sessionRef", "tenantId", "subjectId"))
-            and proof["actorType"] == "HUMAN" and proof["allowed"] is True
-            and proof["decisionRef"] == policy["policyRef"] + ":" + scope
+            and proof["actorType"] == "HUMAN" and proof["decision"] == "ALLOW"
+            and proof["capabilityId"] == scope
             and proof["policyRef"] == policy["policyRef"]
             and proof["contentHash"] == policy["contentHash"], "GRANT_DECISION")
     resource = proof["resource"]
@@ -338,20 +363,23 @@ def verify_grant(evidence, policy, scope):
                 and attributes.get("module") == "INGESTION"
                 and attributes.get("detailLevel") == "TENANT_OPERATIONAL", "GRANT_RESOURCE")
     else:
-        require(resource_id == fixture or (resource_type == "capability" and resource_id is None),
+        require(resource_type == "capability" and resource_id is None and not attributes
+                and resource.get("organizationId") in (None, ""),
                 "GRANT_RESOURCE")
     capabilities, grants = (policy["policy"][key] for key in ("capabilities", "grants"))
     require(any(cap["capabilityId"] == scope and "HUMAN" in cap["allowedActors"]
                 for cap in capabilities), "ACTIVE_HUMAN_DESCRIPTOR")
     now = datetime.now(timezone.utc)
-    require(now < timestamp(proof["validUntil"]), "GRANT_DECISION_EXPIRED")
+    decided_at = timestamp(proof["decidedAt"])
+    require(decided_at <= now < timestamp(proof["validUntil"]), "GRANT_DECISION_EXPIRED")
     require(any(grant["grantId"] == proof["grantId"] and grant["capabilityId"] == scope
                 and grant["tenantId"] == proof["tenantId"]
                 and grant.get("subjectId") in (None, "", proof["subjectId"])
-                and timestamp(grant["validFrom"]) <= now < timestamp(grant["validUntil"])
+                and timestamp(grant["validFrom"]) <= decided_at
+                and now < timestamp(grant["validUntil"])
                 and grant_context_matches(grant, proof, now)
                 for grant in grants), "ACTIVE_GRANT")
-    return {key: proof[key] for key in ("decisionRef", "fixtureRef", "grantId", "validUntil")}
+    return {key: proof[key] for key in ("attemptId", "fixtureRef", "grantId", "validUntil")}
 
 
 def check(report, name, function, *args):
@@ -383,6 +411,7 @@ def run(args, report):
             return
         report["modules"] = {}
         proof = check(report, "reviewedEvidence", operation_evidence, args)
+        decisions = check(report, "decisionReceipt", decision_receipt, args)
         for name in CONTRACTS:
             live = check(report, name + ".ready", module_ready, state, cfg.get("modules", {}), name)
             if live is not None:
@@ -395,9 +424,11 @@ def run(args, report):
         if current is not None:
             report["projection"], policy = current
             report["policy"] = {key: policy[key] for key in ("policyRef", "contentHash")}
-            if proof is not None:
+            if proof is not None and decisions is not None:
                 report["grants"] = {
-                    scope: check(report, scope + ".grant", verify_grant, proof, policy, scope)
+                    scope: check(
+                        report, scope + ".grant", verify_grant, proof, decisions, policy, scope,
+                    )
                     for _, _, scope, _ in ROUTES.values()
                 }
 
@@ -418,6 +449,7 @@ def parse(argv):
     command.add_argument("--token-file", type=Path, required=True)
     command.add_argument("--evidence", type=Path)
     command.add_argument("--evidence-sha256")
+    command.add_argument("--decision-receipt", type=Path)
     return parser.parse_args(argv)
 
 

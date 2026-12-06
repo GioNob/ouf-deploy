@@ -386,8 +386,8 @@ con policy 80 dopo la correzione di client scope e grant `TENANT_OPERATIONAL`.
 Riutilizzare l'esito con lo stesso perimetro verificato e conservare il
 diniego fuori perimetro. Il prospetto del 4 dicembre registra in esercizio
 i tre task D-113 per `related_search` (UDP #70, Onboarding #106 e
-`onb-descrittori`). Verificare il descrittore HUMAN e la grant effettiva
-della sessione sulla fixture scelta leggendo la policy ACTIVE.
+`onb-descrittori`). Verificare la ricevuta ALLOW della sessione sulla fixture
+scelta e riscontrare il descrittore HUMAN e il grant nella policy ACTIVE.
 
 **Blocco 1 · Preflight in sola lettura.** Eseguire sul VPS dal checkout in
 custodia root. Usare il run e il digest `receipt` del riepilogo Gateway
@@ -409,13 +409,15 @@ origin='<origine-HTTPS-approvata>'
 token_file='<percorso-assoluto-file-token-HUMAN-root-0600>'
 evidence='<percorso-assoluto-prove-reviewate-root-0600>'
 evidence_sha='<sha256-approvato-del-file-prove>'
+decision_receipt='<percorso-assoluto-ricevuta-ALLOW-root-0600>'
 out=$(sudo -n /usr/bin/mktemp -d /root/ouf-r050.XXXXXXXX) || exit 1
 
 sudo -n /usr/bin/python3 -I -B "$script" preflight \
   --release-run "$release_run" --receipt "$receipt" --bundle "$bundle" \
   --readback "$out/apisix.json" --report "$out/preflight.json" \
   --installation-id "$installation" --origin "$origin" --token-file "$token_file" \
-  --evidence "$evidence" --evidence-sha256 "$evidence_sha" </dev/null
+  --evidence "$evidence" --evidence-sha256 "$evidence_sha" \
+  --decision-receipt "$decision_receipt" </dev/null
 ```
 
 `apisix.json` contiene tutte le collezioni del contratto Gateway
@@ -425,21 +427,12 @@ Su terminale scrive solo `PASS` o `HELD`. In caso di `HELD` restituisce
 codice 1. Custodire il motivo in `preflight.json` e tenere l'export fuori
 da log e chat.
 
-Il file delle prove reviewate usa lo schema seguente. I riferimenti puntano
-alle qualifiche delle immagini effettive e alle decisioni HUMAN per le
-fixture dello smoke. Compilare `smoke` con la sessione scelta e gli oggetti
-JSON di argomenti da usare nel Blocco 4. Compilare `grants` dalla prova
-custodita della decisione ALLOW. Copiare il riferimento alla sessione,
-la scadenza, la fixture e il contesto della risorsa effettivamente valutata.
-Includere `organizationId` in `resource` se presente. Per i grant vincolati
-alle credenziali della sessione, copiare in `claims` solo gli attributi
-necessari tra `externalRoleRefs`, `acr`, `amr` e `authenticatedAt`.
-Il preflight confronta sessione e fixture con `smoke`, verifica decisione e
-vincoli del grant contro la policy ACTIVE riletta e controlla le scadenze.
+Il file delle prove reviewate riporta le qualifiche delle immagini effettive,
+la sessione e gli argomenti JSON da usare nel Blocco 4.
 
 ```json
 {
-  "schema": "ouf.r050.reviewed-evidence.v1",
+  "schema": "ouf.r050.reviewed-evidence.v2",
   "modules": {
     "udp": {"contract": "C-RS", "imageId": "sha256:<digest>", "ref": "<qualifica>"},
     "ingestion": {"contract": "C-EX", "imageId": "sha256:<digest>", "ref": "<qualifica>"},
@@ -467,25 +460,59 @@ vincoli del grant contro la policy ACTIVE riletta e controlla le scadenze.
       "sessionRef": "<sessione-HUMAN>", "tenantId": "<tenant>", "subjectId": "<subject-HUMAN>",
       "arguments": {"incidentId": "<incidente>"}
     }
-  },
-  "grants": {
+  }
+}
+```
+
+L'owner che custodisce le evidenze di autorizzazione consegna una ricevuta
+privata che riconcilia ogni ALLOW con il singolo tentativo MCP. L'owner
+ricava `attemptId`, sessione, attore, argomenti e risorsa dalle evidenze del
+tentativo effettivamente valutato. `attemptId` è l'UUID del tentativo MCP.
+Dopo la verifica di provenienza, l'owner fa custodire lo SHA-256 dei byte
+esatti della ricevuta in `r050-decision-anchor.json` nella radice A2
+(`{"sha256":"<sha256-approvato-della-ricevuta>"}`, root `0600`). L'ancora è
+approvata sulla ricevuta acquisita prima di preparare gli input del preflight.
+In caso di evidenza incompleta o ancora mancante il preflight restituisce
+`HELD`. Conservare ricevuta, ancora ed evidenze nella custodia privata.
+
+La ricevuta riporta la policy e il grant della decisione, l'istante della
+decisione e la scadenza della prova. Per i grant vincolati alle credenziali
+della sessione, includere in `claims` gli attributi valutati tra
+`externalRoleRefs`, `acr`, `amr` e `authenticatedAt`. Il preflight verifica
+il digest della ricevuta contro l'ancora, confronta sessione, fixture e
+argomenti con `smoke`, e verifica grant e scadenze contro la policy ACTIVE.
+Per `related_search` l'anchor appartiene agli argomenti dello smoke; il
+contesto MCP è `capability` senza ID, organizzazione o attributi.
+
+```json
+{
+  "schema": "ouf.r050.human-allow-receipt.v1",
+  "installationId": "<id-installazione>",
+  "decisions": {
     "urban.object.related_search": {
+      "attemptId": "<uuid-tentativo-MCP-per-related-search>",
+      "capabilityId": "urban.object.related_search", "actorType": "HUMAN", "decision": "ALLOW",
       "policyRef": "<policyRef>", "contentHash": "<contentHash>", "grantId": "<grant-id>",
-      "actorType": "HUMAN", "allowed": true, "validUntil": "<data-ora-ISO-8601-UTC>",
+      "decidedAt": "<data-ora-ISO-8601-UTC>", "validUntil": "<data-ora-ISO-8601-UTC>",
       "tenantId": "<tenant>", "subjectId": "<subject-HUMAN>",
       "sessionRef": "<sessione-della-decisione>", "fixtureRef": "<oggetto-valutato>",
-      "decisionRef": "<policyRef>:urban.object.related_search",
+      "arguments": {
+        "anchorObjectId": "<oggetto-valutato>", "anchorTypeCode": "<tipo>",
+        "relationIri": "<relazione>", "direction": "OUTBOUND",
+        "targetTypeCodes": ["<tipo-collegato>"], "limit": 10
+      },
       "resource": {"resourceType": "capability", "tenantId": "<tenant>", "attributes": {}}
     },
     "operations.incident.explain": {
+      "attemptId": "<uuid-tentativo-MCP-per-explain>",
+      "capabilityId": "operations.incident.explain", "actorType": "HUMAN", "decision": "ALLOW",
       "policyRef": "<policyRef>", "contentHash": "<contentHash>", "grantId": "<grant-id>",
-      "actorType": "HUMAN", "allowed": true, "validUntil": "<data-ora-ISO-8601-UTC>",
+      "decidedAt": "<data-ora-ISO-8601-UTC>", "validUntil": "<data-ora-ISO-8601-UTC>",
       "tenantId": "<tenant>", "subjectId": "<subject-HUMAN>",
       "sessionRef": "<sessione-della-decisione>", "fixtureRef": "<incidente-valutato>",
-      "decisionRef": "<policyRef>:operations.incident.explain",
+      "arguments": {"incidentId": "<incidente-valutato>"},
       "resource": {
-        "resourceType": "operational", "resourceId": "<incidente-valutato>",
-        "tenantId": "<tenant>",
+        "resourceType": "operational", "resourceId": "<incidente-valutato>", "tenantId": "<tenant>",
         "attributes": {"module": "INGESTION", "detailLevel": "TENANT_OPERATIONAL"}
       }
     }
@@ -559,8 +586,9 @@ per ciascun rilascio, con verifica in esercizio prima del merge.
 sessioni HUMAN indicate in `smoke` e passare al chatbot gli stessi oggetti
 JSON `arguments` del file approvato. Usare un oggetto già pubblicato con una
 relazione nota e un incidente leggibile già censito da
-`ouf.operations.incidents`. Se cambia sessione o fixture, aggiornare le
-prove reviewate e ripetere il preflight. Conservare una trascrizione
+`ouf.operations.incidents`. Se cambiano sessione, fixture o argomenti,
+acquisire la ricevuta ALLOW corrispondente, aggiornare l'ancora e le prove
+reviewate e ripetere il preflight. Conservare una trascrizione
 sanificata con esito strutturato, identificativi attesi ed effettivi,
 revisione della policy e riferimenti
 alle ricevute. Accettare la relazione attesa e la spiegazione dello stesso
