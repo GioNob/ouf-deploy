@@ -635,29 +635,53 @@ secondo l'inventario verificato. Conservare gli hold per tutta la prova.
 PKG='<pacchetto-kernel>'
 VER='<versione-pacchetto>'
 NEW='<release-kernel-attesa>'
+KERNEL_DEB='<percorso-assoluto-del-deb-in-custodia>'
 docker_pkgs=('<pacchetto-docker>' '<pacchetto-containerd>' '<altro-pacchetto-docker>')
 sudo -n apt-mark hold "${docker_pkgs[@]}"
 apt-mark showhold
 ```
 
 Tra lo stop completo (passo 3) e il reboot (passo 4), simulare la transazione
-con il pacchetto approvato già in cache. Verificare che l'unica modifica sia
-`$PKG` alla versione `$VER` e che resti installato il kernel di ritorno.
-L'owner approva l'hash della simulazione e i byte del pacchetto in cache.
-Qualsiasi altra modifica, rimozione o variazione degli hold dà `HELD`.
-Custodire output e stato dpkg anche su errore.
+con il `.deb` locale. Il file e le directory che lo contengono restano sotto
+custodia per tutta la finestra, con accesso in scrittura riservato a root.
+APT usa sorgenti e cache vuote dedicate alla prova e il percorso del `.deb`.
 
 ```bash
-apt_args=(--no-download --no-remove --no-install-recommends install "$PKG=$VER")
-sudo -n env LC_ALL=C apt-get -s "${apt_args[@]}" > "$R/kernel-plan.txt"
-# Riprendere qui dopo l'approvazione della simulazione e dei byte in cache.
-[[ $(sha256sum < "$R/kernel-plan.txt") == "${APPROVED_KERNEL_PLAN:?HELD KERNEL_APPROVAL_REQUIRED}  -" ]] \
-  || held KERNEL_PLAN_APPROVAL_MISMATCH
-sha256sum --check --strict "${KERNEL_ARCHIVE_CHECKSUM:?HELD KERNEL_ARCHIVE_CHECKSUM_REQUIRED}"
-sudo -n env LC_ALL=C apt-get -s "${apt_args[@]}" > "$R/kernel-plan-recheck.txt"
+[[ ${KERNEL_DEB-} == /*.deb && -f $KERNEL_DEB && ! -L $KERNEL_DEB ]] ||
+  held KERNEL_ARCHIVE_REQUIRED
+mkdir -- "$R/kernel-sources"
+kernel_apt() {
+  sudo -n env LC_ALL=C DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l \
+    apt-get --no-remove --no-install-recommends -o Dir::Etc::sourcelist=/dev/null \
+    -o "Dir::Etc::sourceparts=$R/kernel-sources" -o "Dir::Cache::archives=$R/kernel-archives" \
+    "$@" install "$KERNEL_DEB" </dev/null
+}
+kernel_apt -s > "$R/kernel-plan.txt"
+```
+
+Verificare che l'unica modifica sia `$PKG` alla versione `$VER` e che resti
+installato il kernel di ritorno. L'owner approva pacchetto, versione, SHA-256
+del `.deb` e SHA-256 della simulazione. Fornire i due digest del fascicolo
+privato come `APPROVED_KERNEL_SHA256` e `APPROVED_KERNEL_PLAN` prima
+dell'apply. Qualsiasi altra modifica, rimozione o variazione degli hold dà
+`HELD`. Custodire output e stato dpkg anche su errore.
+
+```bash
+[[ ${APPROVED_KERNEL_PLAN-} =~ ^[0-9a-f]{64}$ ]] || held KERNEL_APPROVAL_REQUIRED
+[[ ${APPROVED_KERNEL_SHA256-} =~ ^[0-9a-f]{64}$ ]] || held KERNEL_ARCHIVE_APPROVAL_REQUIRED
+[[ -n ${PKG-} && -n ${VER-} ]] || held KERNEL_ARCHIVE_IDENTITY_REQUIRED
+plan_sha256=$(sha256sum < "$R/kernel-plan.txt")
+[[ ${plan_sha256%% *} == "$APPROVED_KERNEL_PLAN" ]] || held KERNEL_PLAN_APPROVAL_MISMATCH
+kernel_sha256=$(sha256sum < "$KERNEL_DEB")
+[[ ${kernel_sha256%% *} == "$APPROVED_KERNEL_SHA256" ]] || held KERNEL_ARCHIVE_DIGEST_MISMATCH
+[[ $(dpkg-deb --field "$KERNEL_DEB" Package) == "$PKG" ]] || held KERNEL_ARCHIVE_PACKAGE_MISMATCH
+[[ $(dpkg-deb --field "$KERNEL_DEB" Version) == "$VER" ]] || held KERNEL_ARCHIVE_VERSION_MISMATCH
+kernel_apt -s > "$R/kernel-plan-recheck.txt"
 cmp -s "$R/kernel-plan.txt" "$R/kernel-plan-recheck.txt" || held KERNEL_PLAN_DRIFT
-sudo -n env LC_ALL=C DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l \
-  apt-get --assume-yes "${apt_args[@]}" </dev/null > "$R/kernel-apply.txt" 2>&1
+mkdir -- "$R/kernel-archives"
+kernel_sha256=$(sha256sum < "$KERNEL_DEB")
+[[ ${kernel_sha256%% *} == "$APPROVED_KERNEL_SHA256" ]] || held KERNEL_ARCHIVE_DIGEST_MISMATCH
+kernel_apt --assume-yes > "$R/kernel-apply.txt" 2>&1
 snap pre prima-del-boot-nuovo
 kernel_evidence=(kernel-plan.txt kernel-apply.txt prima-del-boot-nuovo.json)
 ```

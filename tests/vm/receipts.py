@@ -6,9 +6,12 @@ import sys
 from uuid import UUID
 
 
-SITE_ENGINE_CASES = {
+MOUNTPOINTS = "g3/adapter-switch-mountpoints"
+SEMANTIC_T2 = "g3/adapter-switch-semantic-t2"
+D042_CASES = {MOUNTPOINTS, SEMANTIC_T2}
+SITE_ENGINE_CASES = D042_CASES | {
     "g3/governed-stop", "g3/active-reboot", "g3/same-boot-replacement",
-    "g3/adapter-switch-mountpoints", "g3/window-live-lifecycle",
+    "g3/window-live-lifecycle",
 }
 
 

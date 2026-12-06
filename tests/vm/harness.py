@@ -14,22 +14,18 @@ import time
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
-from receipts import boot_id, contract, engine_observation, receipt, requires_site_engine
+from receipts import (
+    D042_CASES, MOUNTPOINTS, SEMANTIC_T2, boot_id, contract, engine_observation, receipt,
+)
+from receipts import requires_site_engine as uses_site_engine
 
 
 R2_FINALIZE_CASES = {"g3/window-native-signed", "g3/window-reboot-post-cas"}
 LIVE_LIFECYCLE = "g3/window-live-lifecycle"
-MOUNTPOINTS = "g3/adapter-switch-mountpoints"
-SEMANTIC_T2 = "g3/adapter-switch-semantic-t2"
-D042_CASES = {MOUNTPOINTS, SEMANTIC_T2}
 DOCKER_29_SHA256 = "d8db66739d2e28d4933786d73e918d9be643a67fbd835db1bf740d650a259e70"
 CONTAINERD_ARCHIVE = "containerd-static-2.3.5-linux-amd64.tar.gz"
 CONTAINERD_CHECKSUM = f"{CONTAINERD_ARCHIVE}.sha256sum"
 DELIVERY_CASES = {"g3/nft-before-pointer-cas", "g3/window-native-stage", LIVE_LIFECYCLE} | R2_FINALIZE_CASES
-
-
-def uses_site_engine(scenario):
-    return scenario in D042_CASES or requires_site_engine(scenario)
 
 
 def wait_boot(probe, previous, timeout, clock=time.monotonic, sleep=time.sleep):

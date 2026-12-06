@@ -17,7 +17,7 @@ VM = Path(__file__).resolve().parent / "vm"
 sys.path.insert(0, str(VM))
 from harness import (LIVE_LIFECYCLE, MOUNTPOINTS, SEMANTIC_T2, offline_base, scenario_run,
                      stage_semantic_t2_executor, stage_suite, uses_site_engine, wait_boot)
-from receipts import contract, evaluate, receipt, report
+from receipts import contract, engine_observation, evaluate, receipt, report
 
 FIRST = "2989822c-c8a2-4dff-889d-985eeff83c2e"
 SECOND = "ec1cc147-9a25-4ccb-b947-6267a98d243c"
@@ -941,6 +941,27 @@ class ReceiptTests(unittest.TestCase):
         self.assertTrue(result["checks"]["pre/A3-VM-STATE"])
         self.assertIsNone(result["checks"]["post/A3-VM-JOB"])
         self.assertIn("MANCANTE", table.getvalue())
+
+    def test_semantic_t2_report_requires_matching_site_engine(self):
+        _, spec = contract(SEMANTIC_T2)
+        for phase in ("pre", "post"):
+            record = json.loads((self.root / f"{phase}.json").read_text())
+            self.write(phase, dict(record, scenario=SEMANTIC_T2, bootId=FIRST,
+                                   checks=dict.fromkeys(spec[phase], True)))
+        self.write("ssh-boots", {"pre": FIRST, "post": FIRST})
+        valid = {phase: engine_observation(FIRST) for phase in ("pre", "boot")}
+        wrong_boot = dict(valid, boot=engine_observation(SECOND))
+        wrong_version = dict(valid, boot=dict(valid["boot"], dockerVersion="1.0"))
+
+        self.assertTrue(uses_site_engine(SEMANTIC_T2))
+        for observations in (None, wrong_boot, wrong_version, valid):
+            with self.subTest(observations=observations), redirect_stdout(StringIO()):
+                if observations is not None:
+                    self.write("site-engine", observations)
+                expected = observations == valid
+                self.assertEqual(report(SEMANTIC_T2, self.root), expected)
+                result = json.loads((self.root / "result.json").read_text())
+                self.assertIs(result["checks"]["A4-VM-SITE-ENGINE"], expected)
 
 
 class BootWaitTests(unittest.TestCase):

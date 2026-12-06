@@ -323,7 +323,8 @@ class Controller:
             event["outcome"] = "issued" if operation != "skip" else "skipped"
             if name in gate_deadlines and name not in generations:
                 generations[name] = self.open_gate(step, member, operation, gate_deadlines[name], event)
-                if operation == "start" and self.gates[name]["command"][0].rsplit("/", 1)[-1] == "java":
+                # Lifecycle skips still need readiness proof for the observed generation.
+                if self.gates[name]["command"][0].rsplit("/", 1)[-1] == "java":
                     pending_started.add(name)
             if action == "stop":
                 require(not self.observe(step, deadline)["running"], "STOP_UNCONFIRMED")

@@ -443,7 +443,7 @@ class GatedRestartTests(unittest.TestCase):
             ("start", "sample-1"), ("start", "sample-2")])
         self.assertEqual(self.start()["status"], "SUCCEEDED")
         self.assertEqual(self.engine.trace.count(("USR1", "sample-0")), 1)
-        self.assertEqual(self.engine.trace.count(("logs", "sample-0")), 1)
+        self.assertEqual(self.engine.trace.count(("logs", "sample-0")), 2)
 
     def test_actuator_up_and_prior_started_marker_cannot_open_next_level(self):
         self.engine.current_logs = "Starting CurrentApplication"
@@ -453,6 +453,30 @@ class GatedRestartTests(unittest.TestCase):
         self.assertEqual(self.engine.changes, [("start", "sample-0")])
         self.assertIn(("GET", "/sample/ready"), self.engine.trace)
         self.assertIn(("logs", "sample-0"), self.engine.trace)
+        self.assertEqual(self.engine.trace.count(("USR1", "sample-0")), 1)
+
+    def test_running_java_generation_still_requires_started_marker_on_new_apply(self):
+        started = self.engine.current_logs
+        self.engine.current_logs = "Starting CurrentApplication"
+        first = self.start()
+        self.assertEqual((first["status"], first["reason"]), ("HELD", "READINESS_NOT_UP"))
+        row = self.engine.rows["sample-0"]
+        generation = row["startedAt"]
+
+        ctrl = self.ctrl
+        self.ctrl = Controller(ctrl.cfg, ctrl.profile_hash, self.engine, clock=ctrl.clock,
+                               sleep=ctrl.sleep, tcp=ctrl.tcp)
+        retry = self.start()
+        self.assertEqual((retry["status"], retry.get("reason")), ("HELD", "READINESS_NOT_UP"))
+        self.assertEqual(retry["plan"]["steps"][0]["operation"], "skip")
+        self.assertEqual(row["startedAt"], generation)
+        self.assertEqual(self.engine.changes, [("start", "sample-0")])
+
+        self.engine.current_logs = started
+        retry = self.start()
+        self.assertEqual(retry["status"], "SUCCEEDED")
+        proof = next(e for e in retry["events"] if e.get("operation") == "readiness")
+        self.assertEqual(proof["javaStartedAt"], generation)
         self.assertEqual(self.engine.trace.count(("USR1", "sample-0")), 1)
 
     def test_release_reads_only_projected_baseline_and_image_fields(self):

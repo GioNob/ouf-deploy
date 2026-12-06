@@ -42,8 +42,10 @@ class RebootPrivileges(unittest.TestCase):
         self.bash = shutil.which("bash")
         if self.bash is None:
             self.skipTest("requires Bash")
-        doc = (TESTS.parent / "docs/OUF_PLATFORM_REBOOT.md").read_text(encoding="utf-8")
-        self.helpers = next(block for block in doc.split("```bash\n") if block.startswith("held()")).split("```", 1)[0]
+        self.doc = (TESTS.parent / "docs/OUF_PLATFORM_REBOOT.md").read_text(encoding="utf-8")
+        blocks = self.doc.split("```bash\n")
+        self.helpers = next(block for block in blocks if block.startswith("held()"))
+        self.helpers = self.helpers.split("```", 1)[0]
 
     def shell(self, checks):
         fixture = r'''
@@ -102,6 +104,77 @@ reconcile plan
         self.assertNotEqual(missing.returncode, 0)
         self.assertIn("HELD R3_APPROVAL_REQUIRED", missing.stderr)
         self.assertEqual(missing.stdout, "")
+
+    def test_kernel_apply_uses_the_archive_bound_to_approval(self):
+        fixture = r'''
+set -euo pipefail
+R="$PWD"
+PKG=linux-image-sample
+VER=1.2-3
+KERNEL_DEB="$R/local package.deb"
+sha256sum() {
+    if (( $# == 0 )); then command sha256sum --text; else command sha256sum "$@"; fi
+}
+printf 'approved archive\n' > approved.deb
+sha256sum approved.deb > legacy-checksums
+KERNEL_ARCHIVE_CHECKSUM="$R/legacy-checksums"
+APPROVED_KERNEL_SHA256=$(sha256sum < approved.deb)
+APPROVED_KERNEL_SHA256=${APPROVED_KERNEL_SHA256%% *}
+APPROVED_KERNEL_PLAN=$(printf 'simulated transaction\n' | sha256sum)
+APPROVED_KERNEL_PLAN=${APPROVED_KERNEL_PLAN%% *}
+cp approved.deb "$KERNEL_DEB"
+if [[ $case == digest ]]; then printf 'different archive\n' > "$KERNEL_DEB"; fi
+dpkg-deb() {
+    [[ $1 == --field && $2 == "$KERNEL_DEB" ]] || return 99
+    case "$3" in
+        Package) printf '%s\n' "${package_override:-$PKG}" ;;
+        Version) printf '%s\n' "${version_override:-$VER}" ;;
+        *) return 99 ;;
+    esac
+}
+sudo() {
+    [[ $1 == -n ]] || return 99
+    printf '%s\n' "${@: -1}" >> kernel-invocations.txt
+    if [[ $* == *' -s '* ]]; then
+        if [[ $case == drift && -s "$R/kernel-plan.txt" ]]; then
+            printf 'different archive\n' >| "$KERNEL_DEB"
+        fi
+        printf 'simulated transaction\n'
+    else
+        printf '%s\n' "${@: -1}"
+    fi
+}
+snap() { :; }
+'''
+        section = self.doc.split("## Seconda finestra, kernel nuovo", 1)[1]
+        blocks = section.split("```bash\n")[1:]
+        kernel = "".join(
+            block.split("```", 1)[0] for block in blocks
+            if "kernel-plan.txt" in block.split("```", 1)[0]
+        )
+        for case, setup, reason in (
+            ("digest", "", "KERNEL_ARCHIVE_DIGEST_MISMATCH"),
+            ("package", "package_override=other-package\n", "KERNEL_ARCHIVE_PACKAGE_MISMATCH"),
+            ("version", "version_override=4.5-6\n", "KERNEL_ARCHIVE_VERSION_MISMATCH"),
+            ("drift", "", "KERNEL_ARCHIVE_DIGEST_MISMATCH"),
+            ("valid", "", None),
+        ):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as folder:
+                body = f"case={case}\n" + setup + fixture + self.helpers + "set -C\n" + kernel
+                result = subprocess.run([self.bash, "-s"], cwd=folder, input=body,
+                                        text=True, capture_output=True, timeout=15)
+                applied = Path(folder) / "kernel-apply.txt"
+                if reason:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(f"HELD {reason}", result.stderr)
+                    self.assertFalse(applied.exists())
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    path = applied.read_text().strip()
+                    self.assertTrue(path.startswith("/"), path)
+                    self.assertTrue(path.endswith("/local package.deb"), path)
+                    invocations = Path(folder) / "kernel-invocations.txt"
+                    self.assertEqual(invocations.read_text().splitlines(), [path] * 3)
 
 
 class RebootReceipt(unittest.TestCase):
