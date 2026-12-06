@@ -263,10 +263,12 @@ class Approval(unittest.TestCase):
                    FAILURE_RUN="47090705786", FAILURE_CLAIM_SHA256="f" * 64)
         cids = dict(adapter="1" * 64, southbound="2" * 64)
         scope = dict(run=env["FAILURE_RUN"], claimSha256=env["FAILURE_CLAIM_SHA256"], head=38,
-                     epoch=41, cids=cids, stopRoles=["adapter"])
+                     claim="failure-stop", epochs=dict(adapter=41, southbound=40),
+                     cids=cids, stopRoles=["adapter"])
         plan = dict(digest=STAMP, compensation=scope)
         self.review(self.client(wf, "plan", plan, **env), "apply", scope["run"], scope["claimSha256"],
-                    *cids.values(), "OPERATE 38", "epoca 41", "stop R3 del solo adapter")
+                    *cids.values(), "OPERATE 38", "epoche adapter 41, southbound 40",
+                    "failure-stop.claim", "Stop R3 dei ruoli adapter")
         notices, summary, outputs = self.client(wf, "apply", dict(plan, status="RECONCILED"), **env)
         self.assertEqual(notices, [])
         self.assertEqual(outputs["migration"], "false")

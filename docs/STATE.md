@@ -1,5 +1,13 @@
 # Stato corrente OUF
 
+## Sprint 03/task-sem2-activate · procedura per il 7 dicembre
+
+Preparata la procedura Semantic #75 → T2 su R3 40 → 41 con ritorno 42.
+I quattro book hanno provenienza nel merge della PR #283. Il GO resta legato
+alla custodia D-115, alle qualifiche G3 e D-080, al profilo A2 installato e al
+preflight di sito. La procedura indica i riscontri da acquisire prima del
+dispatch e i checkpoint da verificare nei journal. [Procedura operatore](OUF_SEMANTIC_T2_ACTIVATION_20261207.md)
+
 ## Sprint 03/task-89 · stop parziale Semantic T2
 
 Per il run 47090705786 l'owner ha riportato `RENEWAL_TIMEOUT` allo stop compensativo. Sulla testa 38 l'adapter è rimasto vivo all'epoca 41, con southbound fallito e lease `QUIESCED/false`. Il candidato locale aggiunge il dispatch manuale `direction=compensate` con review protetta e ricevuta richiesta dal ritorno. Il cutover resta `HELD` in attesa di installazione, letture correnti e riconciliazione in esercizio. [Procedura di ritorno](PROCEDURE_RILASCIO.md#semantic-t2--riconciliare-lo-stop-parziale-prima-del-ritorno)
