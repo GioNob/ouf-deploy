@@ -9,7 +9,7 @@ import site_profile as site
 from site_profile import mounted
 
 # Set to the SHA-256 of TlsProbe.class from the pinned CI compiler.
-TLS_PROBE_SHA256 = None
+TLS_PROBE_SHA256 = "1a46a283cfe602bd82a50f5051105dfbf2c45cba30f5a2b2e723e0067bab1448"
 OPTIONS = ("JDK_JAVA_OPTIONS", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS")
 PROP = "-Djavax.net.ssl.trustStore"
 OVERRIDE = ("@", "-javaagent:", "-agentlib:", "-agentpath:", "-Xbootclasspath",
