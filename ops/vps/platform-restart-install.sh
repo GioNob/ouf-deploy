@@ -3,7 +3,7 @@
 set -euo pipefail
 umask 077
 # Claude fills this delivery commit after review (D-001).
-C=b1d834f878ba6da6c029dce6bf78afc375dddb13
+C=ad9c704aa0aa733082b8620beeb1d7a2b67b601c
 [[ $C =~ ^[0-9a-f]{40}$ && $C != 0000000000000000000000000000000000000000 ]] ||
   { echo 'Pin della consegna mancante' >&2; exit 2; }
 [[ ${OUF_PYTHON-} == /* && -x $OUF_PYTHON ]] ||
