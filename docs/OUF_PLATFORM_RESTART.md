@@ -174,11 +174,13 @@ Il controller verifica nel namespace che il PID 1 sia la shell del cancello, con
 La sonda `actuator` esegue la GET sul loopback del container al percorso dichiarato. Accetta i
 codici elencati in `acceptStatus`. Se il profilo dichiara `jsonStatus`, il campo `status`
 dell’oggetto JSON deve avere quel valore. Per MCP basta HTTP 204, anche a corpo vuoto. Per ogni
-modulo Java a cancello, la barriera richiede anche il marker Spring `Started` nei log del CID a
-partire dal suo `StartedAt` Docker, anche quando il container è già in esecuzione. Il controller
-verifica di nuovo identità del processo e generazione prima di avanzare e registra il binding in
-`javaStartedAt`. Nei profili a cancello del task-20b aggiungere i campi espliciti mostrati sopra
-prima di ricalcolare l’hash.
+modulo Java a cancello, la barriera richiede anche la prova del marker Spring `Started`. Per una
+generazione priva di prova il controller cerca il marker nei log del CID a partire dal suo
+`StartedAt` Docker. Un nuovo apply può riusare la prova nelle ricevute private di avvio per la
+stessa coppia CID e `StartedAt`, anche dopo la rotazione dei log. La sonda e le verifiche di
+identità del processo e della generazione si ripetono. La ricevuta registra `javaStartedAt`.
+Nei profili a cancello del task-20b aggiungere i campi espliciti mostrati sopra prima di
+ricalcolare l’hash.
 
 Il budget del modulo decorre dall’operazione di start o skip. Ogni GET è limitata dal tempo residuo e da `timeoutSeconds`. Dimensionare il livello per l’avvio dei suoi membri e per le sonde. In caso di scadenza la ricevuta riporta `status=HELD`, `reason=READINESS_NOT_UP`, livello e modulo. Un rifiuto di apertura riporta `reason=GATE_HELD` e il dettaglio in `gateReason`. Entrambi gli esiti fermano anche il boot. Un nuovo apply verifica l’applicazione già avviata. Una shell trovata già in attesa richiede riconciliazione con l’owner dell’upgrade, anche dopo una risposta persa al segnale.
 

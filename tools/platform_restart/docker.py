@@ -25,7 +25,7 @@ INSPECT = (
 
 GATE_INSPECT = ('[{{json .Id}},{{json .Name}},{{json .State.Status}},{{json .State.StartedAt}},'
                 '{{json .State.Pid}},{{json .Image}},{{json .Config.Entrypoint}},{{json .Config.Cmd}}]')
-BASELINE_FIELDS = ("Id", "Config", "HostConfig", "Mounts", "Path", "Args")
+BASELINE_FIELDS = ("Id", "Image", "Config", "HostConfig", "Mounts", "Path", "Args")
 BASELINE_INSPECT = "[" + ",".join("{{json ." + field + "}}" for field in BASELINE_FIELDS) + "]"
 IMAGE_LAUNCH = '[{{json .Id}},{{json .Config.Entrypoint}},{{json .Config.Cmd}},{{json .Config.Env}}]'
 START_TIME = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z")

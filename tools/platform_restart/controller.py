@@ -7,6 +7,7 @@ import multiprocessing
 import os
 from pathlib import Path
 import socket
+import stat
 import sys
 import time
 import uuid
@@ -49,6 +50,45 @@ def claim_boot(directory, boot_id):
         persist(directory, f"boot-{boot_id}.marker", {"bootId": boot_id})
     except FileExistsError:
         raise Held("BOOT_ALREADY_ATTEMPTED") from None
+
+
+def started_proofs(directory, wanted):
+    """Recover confirmed Started events from the controller's private start receipts."""
+    found = set()
+    if not wanted:
+        return found
+    for path in Path(directory).iterdir():
+        if path.suffix != ".json" or not path.name.startswith(("apply-", "boot-")):
+            continue
+        try:
+            if not stat.S_ISREG(path.lstat().st_mode):
+                continue
+            with path.open("rb") as stream:
+                raw = stream.read((8 << 20) + 1)
+            if len(raw) > 8 << 20:
+                continue
+            report = json.loads(raw, object_pairs_hook=unique)
+            if (report["schema"] != "ouf.platform-restart-receipt.v1"
+                    or report["action"] != "start" or report["mode"] not in ("apply", "boot")
+                    or report["status"] not in ("HELD", "SUCCEEDED")):
+                continue
+            cids = {step["containerName"]: step["observation"]["cid"]
+                    for step in report["plan"]["steps"]}
+            # A later level can hold the run after this generation has been confirmed.
+            proofs = {(cids[event["container"]], event["javaStartedAt"])
+                      for event in report["events"]
+                      if event.get("operation") == "readiness" and event.get("outcome") == "UP"
+                      and "javaStartedAt" in event}
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError, Held):
+            continue
+        found.update(wanted & proofs)
+        if found == wanted:
+            break
+    return found
+
+
+def java_gate(gate):
+    return gate["command"][0].rsplit("/", 1)[-1] == "java"
 
 
 def tcp_ready(address, port, timeout):
@@ -284,7 +324,7 @@ class Controller:
                 report["container"] = name
                 raise Held("READINESS_NOT_UP")
 
-    def level(self, action, steps, report, generations, gate_deadlines, pending_started):
+    def level(self, action, steps, report, generations, gate_deadlines, started):
         number = steps[0]["level"]
         deadline = self.clock() + self.cfg["levels"][number - 1]["timeoutSeconds"]
         stability = {}
@@ -323,9 +363,6 @@ class Controller:
             event["outcome"] = "issued" if operation != "skip" else "skipped"
             if name in gate_deadlines and name not in generations:
                 generations[name] = self.open_gate(step, member, operation, gate_deadlines[name], event)
-                # Lifecycle skips still need readiness proof for the observed generation.
-                if self.gates[name]["command"][0].rsplit("/", 1)[-1] == "java":
-                    pending_started.add(name)
             if action == "stop":
                 require(not self.observe(step, deadline)["running"], "STOP_UNCONFIRMED")
                 event["outcome"] = "stopped" if operation != "skip" else "skipped"
@@ -340,15 +377,18 @@ class Controller:
                 member = self.members[name]
                 if name in generations:
                     limit = gate_deadlines.get(name, deadline)
-                    check_started = name in pending_started
-                    ready = self.gated_ready(step, member, generations[name], limit, check_started=check_started)
+                    since, _ = generations[name]
+                    key = (step["observation"]["cid"], since)
+                    java = java_gate(self.gates[name])
+                    ready = self.gated_ready(step, member, generations[name], limit,
+                                             check_started=java and key not in started)
                     if ready and name in gate_deadlines:
                         del gate_deadlines[name]
                         proof = dict(at=stamp(), level=number, container=name, operation="readiness",
                                      pid1=self.gates[name]["command"][0], outcome="UP")
-                        if check_started:
-                            pending_started.remove(name)
-                            proof["javaStartedAt"] = generations[name][0]
+                        if java:
+                            started.add(key)
+                            proof["javaStartedAt"] = since
                         report["events"].append(proof)
                     else:
                         require(self.clock() < limit, "READINESS_NOT_UP")
@@ -371,6 +411,11 @@ class Controller:
 
     def execute(self, plan, report, boot):
         action = plan["action"]
+        java_names = {name for name, gate in self.gates.items() if java_gate(gate)}
+        wanted = {(step["observation"]["cid"], step["observation"]["startedAt"])
+                  for step in plan["steps"] if action == "start" and step["operation"] == "skip"
+                  and step["containerName"] in java_names}
+        started = started_proofs(self.cfg["receipts"], wanted)
         levels = list(dict.fromkeys(s["level"] for s in plan["steps"]))
         for number in levels:
             steps = [s for s in plan["steps"] if s["level"] == number]
@@ -378,7 +423,6 @@ class Controller:
             delays = self.cfg["bootRetryDelaysSeconds"] if boot else []
             generations = {}
             gate_deadlines = {}
-            pending_started = set()
             for attempt in range(len(delays) + 1):
                 try:
                     if attempt:
@@ -388,7 +432,7 @@ class Controller:
                         for old, new in zip(plan["steps"], current["steps"], strict=True):
                             require(old["observation"]["cid"] == new["observation"]["cid"], "TARGET_CHANGED")
                         steps = [s for s in current["steps"] if s["level"] == number]
-                    self.level(action, steps, report, generations, gate_deadlines, pending_started)
+                    self.level(action, steps, report, generations, gate_deadlines, started)
                 except Held as error:
                     report["events"].append(dict(at=stamp(), level=number, attempt=attempt + 1,
                                                  container=report["container"], reason=str(error)))
