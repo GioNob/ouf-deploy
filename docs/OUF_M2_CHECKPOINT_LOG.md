@@ -1132,3 +1132,10 @@ Ricalcolati 11 digest dell'installer a partire dai blob Git di `c80ae973`. La di
 ## 3 dicembre 2026 · chiusura degli import g3 nei wrapper R3
 
 Il plan `stop-38` su `c80ae973` si è fermato nel ramo nft di `operate.command` per un import g3 assente dalla consegna. Il candidato su `f45eb19d` aggiunge 13 blob alla distinta comune, ricavata dagli import dei sorgenti fissati. La verifica offline trova l'omissione nella distinta precedente e raggiunge `read_output` con nft simulato nella consegna nuova. Passano 74 test delle tre suite R3, con un caso netns riservato a Linux, gli otto test dei workflow manuali e `bash -n` sui quattro wrapper. [Generatore](../scripts/gen_r3_runbook_delivery.py) · [Test dei wrapper](../tests/test_r3_runbooks.py)
+
+## 6 dicembre 2026 · procedura di attivazione Semantic T2
+
+Verificati in locale i 13 binding dei book con profilo sintetico e i quattro
+pin SHA-256 pubblicati nel merge #283. La procedura per il 7 dicembre documenta
+profilo A2, preflight, avanzamento 41 e ritorno 42. GO e accettazione sul VPS
+restano da acquisire. [Procedura operatore](OUF_SEMANTIC_T2_ACTIVATION_20261207.md)

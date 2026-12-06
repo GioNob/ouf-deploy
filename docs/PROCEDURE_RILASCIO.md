@@ -161,7 +161,18 @@ il suo `planSha256`.
   git checkout --detach "$commit"
 
   /usr/bin/python3 -I -B scripts/install-ouf-a2.py plan "$profilo"
-  read -r -p 'SHA-256 del plan approvato: ' plan_sha
+)
+```
+
+Dopo la review, eseguire l'apply con il digest approvato già dichiarato.
+
+```bash
+(
+  set -euo pipefail
+  checkout='<clone-deploy-vps>'
+  profilo='<profilo-vps>'
+  plan_sha='<sha256-del-plan-approvato>'
+  cd -- "$checkout"
   /usr/bin/python3 -I -B scripts/install-ouf-a2.py apply "$profilo" --plan-sha256 "$plan_sha"
 )
 ```
