@@ -167,6 +167,8 @@ def compare(state, args, gateway, readback):
         require(ident in wanted, "BUNDLE_ROUTE_MISSING:" + ident)
         require(ident in live, "APISIX_ROUTE_MISSING:" + ident)
     require(live.keys() <= wanted.keys(), "APISIX_ROUTE_UNCOVERED")
+    global_rules = {row["id"] for row in verified["resources"] if row["kind"] == "global_rules"}
+    require(collections["global_rules"].keys() <= global_rules, "APISIX_GLOBAL_RULE_UNCOVERED")
     route_digests = {}
     for row in verified["resources"]:
         kind, ident, expected = row["kind"], row["id"], row["body"]
@@ -272,25 +274,82 @@ def verify_contract(evidence, name, live):
     return qualification["ref"]
 
 
+def grant_context_matches(grant, proof, now):
+    resource = proof["resource"]
+    attributes = resource["attributes"]
+    claims = proof.get("claims") or {}
+    constraints = grant.get("constraints") or {}
+    selectors = {
+        "resourceType": resource["resourceType"], "resourceId": resource.get("resourceId"),
+        "requiredAcr": claims.get("acr"),
+    }
+    known = {*selectors, "effect", "resourceAttributes", "allowedDataLabels",
+             "allowedDetailLevels", "externalRoleRef", "requiredAmr", "maxAuthenticationAgeSeconds"}
+    if (constraints.keys() - known or constraints.get("effect") not in (None, "ALLOW")
+            or grant.get("organizationId") not in (None, "", resource.get("organizationId"))
+            or grant.get("servicePrincipalId")
+            or any(constraints.get(key) not in (None, value) for key, value in selectors.items())):
+        return False
+    if any(key not in attributes or attributes[key] != value for key, value in
+           (constraints.get("resourceAttributes") or {}).items()):
+        return False
+    labels = constraints.get("allowedDataLabels") or []
+    levels = constraints.get("allowedDetailLevels") or []
+    label, detail = attributes.get("dataAccessLabel"), attributes.get("detailLevel")
+    if ((labels or label not in (None, "OPEN", "ANONYMOUS")) and label not in labels
+            or (levels or detail not in (None, "PUBLIC_OPERATIONAL")) and detail not in levels):
+        return False
+    role, amr = constraints.get("externalRoleRef"), constraints.get("requiredAmr") or []
+    roles, methods = claims.get("externalRoleRefs", []), claims.get("amr", [])
+    if (role and (type(roles) is not list or role not in roles)
+            or amr and (type(methods) is not list or not set(amr) <= set(methods))):
+        return False
+    max_age = constraints.get("maxAuthenticationAgeSeconds")
+    if max_age is None:
+        return True
+    authenticated_at = claims.get("authenticatedAt")
+    return bool(authenticated_at and 0 <= (now - timestamp(authenticated_at)).total_seconds()
+                < max_age)
+
+
+def timestamp(value):
+    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
 def verify_grant(evidence, policy, scope):
-    proof = evidence["grants"][scope]
-    require(proof["actorType"] == "HUMAN" and proof["allowed"] is True
-            and proof["decisionRef"] and proof["fixtureRef"] and proof["subjectId"]
-            and proof["tenantId"]
+    proof, smoke = (evidence[key][scope] for key in ("grants", "smoke"))
+    explain = scope == "operations.incident.explain"
+    fixture = smoke["arguments"]["incidentId" if explain else "anchorObjectId"]
+    require(isinstance(fixture, str) and fixture.strip()
+            and proof["fixtureRef"] == fixture
+            and all(isinstance(smoke[key], str) and smoke[key].strip() and proof[key] == smoke[key]
+                    for key in ("sessionRef", "tenantId", "subjectId"))
+            and proof["actorType"] == "HUMAN" and proof["allowed"] is True
+            and proof["decisionRef"] == policy["policyRef"] + ":" + scope
             and proof["policyRef"] == policy["policyRef"]
             and proof["contentHash"] == policy["contentHash"], "GRANT_DECISION")
+    resource = proof["resource"]
+    resource_type, resource_id = resource["resourceType"], resource.get("resourceId")
+    attributes = resource["attributes"]
+    require(resource["tenantId"] == proof["tenantId"] and resource_type
+            and type(attributes) is dict, "GRANT_RESOURCE")
+    if explain:
+        require(resource_type == "operational" and resource_id == fixture
+                and attributes.get("module") == "INGESTION"
+                and attributes.get("detailLevel") == "TENANT_OPERATIONAL", "GRANT_RESOURCE")
+    else:
+        require(resource_id == fixture or (resource_type == "capability" and resource_id is None),
+                "GRANT_RESOURCE")
     capabilities, grants = (policy["policy"][key] for key in ("capabilities", "grants"))
     require(any(cap["capabilityId"] == scope and "HUMAN" in cap["allowedActors"]
                 for cap in capabilities), "ACTIVE_HUMAN_DESCRIPTOR")
     now = datetime.now(timezone.utc)
-    require(now < datetime.fromisoformat(proof["validUntil"].replace("Z", "+00:00")),
-            "GRANT_DECISION_EXPIRED")
+    require(now < timestamp(proof["validUntil"]), "GRANT_DECISION_EXPIRED")
     require(any(grant["grantId"] == proof["grantId"] and grant["capabilityId"] == scope
                 and grant["tenantId"] == proof["tenantId"]
                 and grant.get("subjectId") in (None, "", proof["subjectId"])
-                and (grant.get("constraints") or {}).get("effect", "ALLOW") == "ALLOW"
-                and datetime.fromisoformat(grant["validFrom"].replace("Z", "+00:00")) <= now
-                < datetime.fromisoformat(grant["validUntil"].replace("Z", "+00:00"))
+                and timestamp(grant["validFrom"]) <= now < timestamp(grant["validUntil"])
+                and grant_context_matches(grant, proof, now)
                 for grant in grants), "ACTIVE_GRANT")
     return {key: proof[key] for key in ("decisionRef", "fixtureRef", "grantId", "validUntil")}
 

@@ -131,15 +131,14 @@ Usare percorsi assoluti. Dalla postazione che custodisce il profilo:
 
   chmod 0600 -- "$profilo"
   sha256sum -- "$profilo"
-  scp -- "$profilo" "$vps:$staging"
+  scp -B -- "$profilo" "$vps:$staging"
 )
 ```
 
 Sul VPS, in una shell Bash con privilegi di root, usare lo stesso percorso di
 staging e lo SHA-256 calcolato prima della copia. `<profilo-vps>` è il percorso
-in custodia root del JSON di input. Prima di confermare l'apply, leggere il
-`plan`, controllare azioni, hash e permessi `before` e `after`, poi trascrivere
-il suo `planSha256`.
+in custodia root del JSON di input. Il primo blocco prepara il profilo e
+stampa il `plan` dell'installer.
 
 ```bash
 (
@@ -152,7 +151,7 @@ il suo `planSha256`.
   commit='<commit>'
 
   cd -- "$checkout"
-  git fetch origin main
+  GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND='ssh -o BatchMode=yes' git fetch origin main </dev/null
   test "$(git rev-parse FETCH_HEAD)" = "$commit"
   test -z "$(git status --porcelain --untracked-files=no)"
   printf '%s  %s\n' "$profilo_sha" "$staging" | sha256sum --check
@@ -160,9 +159,21 @@ il suo `planSha256`.
   printf '%s  %s\n' "$profilo_sha" "$profilo" | sha256sum --check
   git checkout --detach "$commit"
 
-  /usr/bin/python3 -I -B scripts/install-ouf-a2.py plan "$profilo"
-  read -r -p 'SHA-256 del plan approvato: ' plan_sha
-  /usr/bin/python3 -I -B scripts/install-ouf-a2.py apply "$profilo" --plan-sha256 "$plan_sha"
+  /usr/bin/python3 -I -B scripts/install-ouf-a2.py plan "$profilo" </dev/null
+)
+```
+
+Dopo aver controllato azioni, hash e permessi `before` e `after`, usare il
+`planSha256` approvato come argomento dell'apply. In una shell Bash root sul
+VPS, usare lo stesso clone, commit e profilo.
+
+```bash
+(
+  set -euo pipefail
+  cd -- '<clone-deploy-vps>'
+  test "$(git rev-parse HEAD)" = '<commit>'
+  /usr/bin/python3 -I -B scripts/install-ouf-a2.py apply '<profilo-vps>' \
+    --plan-sha256 '<sha256-plan-installer-approvato>' </dev/null
 )
 ```
 
@@ -416,10 +427,15 @@ da log e chat.
 
 Il file delle prove reviewate usa lo schema seguente. I riferimenti puntano
 alle qualifiche delle immagini effettive e alle decisioni HUMAN per le
-fixture dello smoke. Copiare la scadenza dalla prova della sessione.
-Il preflight verifica i riferimenti e l'intervallo delle grant contro la
-policy ACTIVE riletta. La valutazione della sessione proviene dalla
-decisione già custodita.
+fixture dello smoke. Compilare `smoke` con la sessione scelta e gli oggetti
+JSON di argomenti da usare nel Blocco 4. Compilare `grants` dalla prova
+custodita della decisione ALLOW. Copiare il riferimento alla sessione,
+la scadenza, la fixture e il contesto della risorsa effettivamente valutata.
+Includere `organizationId` in `resource` se presente. Per i grant vincolati
+alle credenziali della sessione, copiare in `claims` solo gli attributi
+necessari tra `externalRoleRefs`, `acr`, `amr` e `authenticatedAt`.
+Il preflight confronta sessione e fixture con `smoke`, verifica decisione e
+vincoli del grant contro la policy ACTIVE riletta e controlla le scadenze.
 
 ```json
 {
@@ -438,18 +454,40 @@ decisione già custodita.
       }
     }
   },
+  "smoke": {
+    "urban.object.related_search": {
+      "sessionRef": "<sessione-HUMAN>", "tenantId": "<tenant>", "subjectId": "<subject-HUMAN>",
+      "arguments": {
+        "anchorObjectId": "<oggetto>", "anchorTypeCode": "<tipo>",
+        "relationIri": "<relazione>", "direction": "OUTBOUND",
+        "targetTypeCodes": ["<tipo-collegato>"], "limit": 10
+      }
+    },
+    "operations.incident.explain": {
+      "sessionRef": "<sessione-HUMAN>", "tenantId": "<tenant>", "subjectId": "<subject-HUMAN>",
+      "arguments": {"incidentId": "<incidente>"}
+    }
+  },
   "grants": {
     "urban.object.related_search": {
       "policyRef": "<policyRef>", "contentHash": "<contentHash>", "grantId": "<grant-id>",
       "actorType": "HUMAN", "allowed": true, "validUntil": "<data-ora-ISO-8601-UTC>",
       "tenantId": "<tenant>", "subjectId": "<subject-HUMAN>",
-      "decisionRef": "<decisione>", "fixtureRef": "<oggetto>"
+      "sessionRef": "<sessione-della-decisione>", "fixtureRef": "<oggetto-valutato>",
+      "decisionRef": "<policyRef>:urban.object.related_search",
+      "resource": {"resourceType": "capability", "tenantId": "<tenant>", "attributes": {}}
     },
     "operations.incident.explain": {
       "policyRef": "<policyRef>", "contentHash": "<contentHash>", "grantId": "<grant-id>",
       "actorType": "HUMAN", "allowed": true, "validUntil": "<data-ora-ISO-8601-UTC>",
       "tenantId": "<tenant>", "subjectId": "<subject-HUMAN>",
-      "decisionRef": "<decisione>", "fixtureRef": "<incidente>"
+      "sessionRef": "<sessione-della-decisione>", "fixtureRef": "<incidente-valutato>",
+      "decisionRef": "<policyRef>:operations.incident.explain",
+      "resource": {
+        "resourceType": "operational", "resourceId": "<incidente-valutato>",
+        "tenantId": "<tenant>",
+        "attributes": {"module": "INGESTION", "detailLevel": "TENANT_OPERATIONAL"}
+      }
     }
   }
 }
@@ -472,7 +510,7 @@ l'apply e verifica che le righe risolte siano quelle dello snapshot.
 Controlla la generazione APISIX, lo stato, `POST`, URI, binding e plugin delle
 due rotte. Il report registra le impronte dei due corpi per rotta. Applica
 le stesse regole del rilascio per i default APISIX e i campi cifrati.
-Verifica la copertura di tutte le rotte e l'assenza di
+Verifica la copertura di tutte le rotte e delle regole globali e l'assenza di
 `ouf-5708b3900d0f-001` e `ouf-6f5155e48422-001`.
 Se il preflight restituisce `PASS`, proseguire al blocco 4.
 [Script R-050](../scripts/r050-preflight.py) · [Test](../tests/test_r050_preflight.py)
@@ -492,7 +530,9 @@ In `ouf-deploy` aggiornare i pin solo per eventuali nuovi candidati owner.
 
 **Blocco 2 · Owner, solo se manca un contratto.** Un modulo per volta,
 UDP prima di Ingestion. Usare §1 con testa, artefatto e ritorno qualificati
-rispetto all'immagine effettiva. Sul file del plan controllare predecessore,
+rispetto all'immagine effettiva. Se serve reinstallare il profilo, eseguire
+il plan e l'apply separati di §1.2 e passare il digest già approvato con
+`--plan-sha256`. Sul file del plan del rilascio controllare predecessore,
 digest, migrazioni attese e percorso di ritorno prima dell'approvazione.
 Dopo `READY` custodire ricevuta e prova di non regressione dal chatbot
 (`urban.object.search` e acquisizione per UDP, stato e storia per Ingestion).
@@ -515,12 +555,14 @@ se la nuova configurazione deve rientrare, usare §2.4 e verificare
 owner, ripristinare il Gateway prima dei moduli. Usare il percorso D-100
 per ciascun rilascio, con verifica in esercizio prima del merge.
 
-**Blocco 4 · Chatbot e chiusura.** Per le prove ancora aperte, usare dalla
-sessione HUMAN autorizzata un oggetto già pubblicato con una relazione nota e un incidente Ingestion
-leggibile già censito da `ouf.operations.incidents`. Passare i due file
-JSON con gli argomenti esatti del manifest, incluso `incidentId` per
-`explain`. Conservare una trascrizione sanificata con esito strutturato,
-identificativi attesi ed effettivi, revisione della policy e riferimenti
+**Blocco 4 · Chatbot e chiusura.** Per le prove ancora aperte, usare le
+sessioni HUMAN indicate in `smoke` e passare al chatbot gli stessi oggetti
+JSON `arguments` del file approvato. Usare un oggetto già pubblicato con una
+relazione nota e un incidente leggibile già censito da
+`ouf.operations.incidents`. Se cambia sessione o fixture, aggiornare le
+prove reviewate e ripetere il preflight. Conservare una trascrizione
+sanificata con esito strutturato, identificativi attesi ed effettivi,
+revisione della policy e riferimenti
 alle ricevute. Accettare la relazione attesa e la spiegazione dello stesso
 incidente. Richiesta negata, risposta vuota sulla fixture nota o mancato
 riscontro della rotta producono `HELD` con il motivo. Per chiudere R-050

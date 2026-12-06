@@ -166,6 +166,14 @@ class Fixture(unittest.TestCase):
         with self.assertRaisesRegex(r050.CheckFailed, "APISIX_GENERATION_MISMATCH"):
             self.compare()
 
+    def test_live_global_rule_must_be_covered_by_the_bundle(self):
+        rule = {"plugins": {"fixture-plugin": {}}}
+        self.publish([row("global_rules", "bundled", rule), *self.rows])
+        self.compare()
+        self.collections["global_rules"][RELATED] = rule
+        with self.assertRaisesRegex(r050.CheckFailed, "APISIX_GLOBAL_RULE_UNCOVERED"):
+            self.compare()
+
     def test_route_status_method_uri_binding_and_plugins_have_to_match(self):
         routes = self.collections["routes"]
         original = deepcopy(routes[EXPLAIN])
@@ -372,23 +380,41 @@ class Fixture(unittest.TestCase):
                 for entry in requests:
                     self.assertEqual(entry.kwargs["headers"]["Authorization"], "Bearer " + SECRET)
 
-    def test_reviewed_grant_requires_current_policy_descriptor_and_live_interval(self):
+    def reviewed_grant(self):
         scope = "operations.incident.explain"
         now = datetime.now(timezone.utc)
         start, end = [str(now + offset) for offset in (-timedelta(days=1), timedelta(days=1))]
+        attributes = {"module": "INGESTION", "detailLevel": "TENANT_OPERATIONAL"}
         policy = {"policyRef": "fixture:80", "contentHash": "1" * 64, "policy": {
             "capabilities": [{"capabilityId": scope, "allowedActors": ["HUMAN"]}],
             "grants": [{
                 "capabilityId": scope, "grantId": "fixture", "validFrom": start,
                 "validUntil": end, "tenantId": "fixture-tenant", "subjectId": "fixture-user",
+                "constraints": {
+                    "resourceType": "operational", "resourceId": "fixture-incident",
+                    "resourceAttributes": {"module": "INGESTION"},
+                    "allowedDetailLevels": ["TENANT_OPERATIONAL"],
+                },
             }],
         }}
-        proof = {"actorType": "HUMAN", "allowed": True, "decisionRef": "fixture-decision",
+        proof = {"actorType": "HUMAN", "allowed": True,
+                 "decisionRef": policy["policyRef"] + ":" + scope,
                  "fixtureRef": "fixture-incident", "grantId": "fixture", "validUntil": end,
                  "tenantId": "fixture-tenant", "subjectId": "fixture-user",
-                 "policyRef": policy["policyRef"], "contentHash": policy["contentHash"]}
-        evidence = {"grants": {scope: proof}}
+                 "policyRef": policy["policyRef"], "contentHash": policy["contentHash"],
+                 "sessionRef": "fixture-session", "resource": {
+                     "resourceType": "operational", "resourceId": "fixture-incident",
+                     "tenantId": "fixture-tenant", "attributes": attributes,
+                 }}
+        smoke = {"sessionRef": "fixture-session", "tenantId": "fixture-tenant",
+                 "subjectId": "fixture-user", "arguments": {"incidentId": "fixture-incident"}}
+        return scope, policy, {"grants": {scope: proof}, "smoke": {scope: smoke}}
+
+    def test_reviewed_grant_requires_current_policy_descriptor_and_live_interval(self):
+        scope, policy, evidence = self.reviewed_grant()
+        proof = evidence["grants"][scope]
         self.assertEqual(r050.verify_grant(evidence, policy, scope)["grantId"], "fixture")
+        start = policy["policy"]["grants"][0]["validFrom"]
         for field, drift in (("policyRef", "older"), ("allowed", False), ("validUntil", start),
                              ("fixtureRef", ""), ("grantId", "missing"), ("tenantId", "other"),
                              ("subjectId", "other")):
@@ -396,6 +422,53 @@ class Fixture(unittest.TestCase):
                 evidence["grants"][scope] = {**proof, field: drift}
                 with self.assertRaises(r050.CheckFailed):
                     r050.verify_grant(evidence, policy, scope)
+
+    def test_reviewed_grant_is_bound_to_the_smoke_session_and_fixture(self):
+        scope, policy, evidence = self.reviewed_grant()
+        proof = evidence["grants"][scope]
+        for field, drift in (
+            ("sessionRef", "another-session"), ("fixtureRef", "another-incident"),
+            ("decisionRef", policy["policyRef"] + ":another-scope"),
+        ):
+            with self.subTest(field=field):
+                evidence["grants"][scope] = {**proof, field: drift}
+                with self.assertRaisesRegex(r050.CheckFailed, "GRANT_DECISION"):
+                    r050.verify_grant(evidence, policy, scope)
+        evidence["grants"][scope] = proof
+        evidence["smoke"][scope]["arguments"]["incidentId"] = "another-incident"
+        with self.assertRaisesRegex(r050.CheckFailed, "GRANT_DECISION"):
+            r050.verify_grant(evidence, policy, scope)
+        evidence["smoke"][scope]["arguments"]["incidentId"] = proof["fixtureRef"]
+        proof["resource"]["resourceId"] = "another-incident"
+        with self.assertRaisesRegex(r050.CheckFailed, "GRANT_RESOURCE"):
+            r050.verify_grant(evidence, policy, scope)
+
+    def test_reviewed_grant_checks_resource_and_session_constraints(self):
+        scope, policy, evidence = self.reviewed_grant()
+        grant = policy["policy"]["grants"][0]
+        original = grant["constraints"]
+        for field, drift in (
+            ("resourceId", "another-incident"), ("resourceType", "another-type"),
+            ("resourceAttributes", {"module": "OTHER"}),
+            ("allowedDetailLevels", ["PUBLIC_OPERATIONAL"]), ("allowedDataLabels", ["OPEN"]),
+            ("externalRoleRef", "other-role"), ("requiredAcr", "other-acr"),
+            ("requiredAmr", ["fixture-amr"]), ("maxAuthenticationAgeSeconds", 60),
+        ):
+            with self.subTest(field=field):
+                grant["constraints"] = {**original, field: drift}
+                with self.assertRaisesRegex(r050.CheckFailed, "ACTIVE_GRANT"):
+                    r050.verify_grant(evidence, policy, scope)
+        grant["constraints"] = {
+            **original, "externalRoleRef": "fixture-role", "requiredAcr": "fixture-acr",
+            "requiredAmr": ["fixture-amr"], "maxAuthenticationAgeSeconds": 60,
+        }
+        claims = {"externalRoleRefs": ["fixture-role"], "acr": "fixture-acr",
+                  "amr": ["fixture-amr"], "authenticatedAt": str(datetime.now(timezone.utc))}
+        evidence["grants"][scope]["claims"] = claims
+        self.assertEqual(r050.verify_grant(evidence, policy, scope)["grantId"], "fixture")
+        claims["authenticatedAt"] = grant["validFrom"]
+        with self.assertRaisesRegex(r050.CheckFailed, "ACTIVE_GRANT"):
+            r050.verify_grant(evidence, policy, scope)
 
 
 if __name__ == "__main__":
