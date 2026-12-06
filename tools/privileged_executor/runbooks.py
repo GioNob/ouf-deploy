@@ -84,9 +84,9 @@ class Books:
         return path
 
     def invoke(self, path, argv, env, approved):
-        command = ["/bin/bash", str(path), *argv]
+        command = book_command(path, argv)
         options = {"cwd": self.home, "env": env, "stdin": subprocess.DEVNULL,
-                   "stdout": subprocess.PIPE, "stderr": subprocess.DEVNULL}
+                   "stdout": subprocess.PIPE, "stderr": subprocess.DEVNULL, **dispatch_lock_options()}
         if not approved or self.guard is None:
             return subprocess.run(command, **options, timeout=1200)
         started = time.monotonic()
@@ -113,6 +113,11 @@ class Books:
         env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": str(self.home), "LC_ALL": "C"}
         if op in ("start", "stop"):
             env["AZIONE"] = op
+        if op == "start" and version in (40, 41, 42) and "semanticT2Base" in self.cfg:
+            base = self.cfg["semanticT2Base"]
+            env.update(OUF_R3_D042_RESULT=str(bound(base["d042"])),
+                       OUF_R3_D042_SHA256=base["d042"]["sha256"],
+                       OUF_R3_VOLATILE_SOURCE=base["volatileSource"])
         if op == "probe":
             for key in ("C_R3_INPUTS", "C_R3_INPUTS_SHA256", "C_INSTALLATION_PROFILE",
                         "C_INSTALLATION_PROFILE_SHA256"):
@@ -239,3 +244,17 @@ def stop_digest_changed(returncode, row):
     return (returncode == 1 and row.get("status") == "HELD"
             and row.get("reason") == "R3_PLAN_DIGEST_CHANGED" and row.get("doNotRerunApply") is False
             and row.get("outputCreated", False) is False and type(requests) is int and requests == 0)
+
+
+def dispatch_lock_options():
+    from r3_namespace_recovery import dispatch_lock_options as inherited_lock
+
+    return inherited_lock()
+
+
+def book_command(path, argv):
+    if dispatch_lock_options():
+        # Keep a process holding the inherited descriptor while the book
+        # waits for commands such as sudo that close nonstandard descriptors.
+        return ["/bin/bash", "-c", '/bin/bash "$@"; exit $?', "ouf-a2-book", str(path), *argv]
+    return ["/bin/bash", str(path), *argv]

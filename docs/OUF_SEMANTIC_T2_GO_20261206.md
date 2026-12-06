@@ -1,0 +1,128 @@
+# Semantic T2 · 40 → 41 → 42 · 6 dicembre 2026
+
+**NO-GO per il cutover.** L’owner riporta la 40 in esercizio con l’adapter keyword e l’adapter 39 fermo in custodia. La 41 è riservata al forward Semantic. La 42 ripristina lo stesso CID Semantic #75 con la coppia R3 della 40. V27 e V28 committate restano nel database. Prima della firma, il ritorno può avvenire sulla 40 quando le prove A2 riconciliano gli effetti. Il percorso riprende le PR #277 e #279 e la [finestra v40](OUF_R3_V40_WINDOW_RUNBOOK.md).
+
+## Custodia e pin
+
+| Testa | Book | Input e riscontro |
+|---|---|---|
+| 40 | stop, start, probe | Chiusura A2 del ritorno 39, catena firmata fino alla 40, ricevute D-115 di upgrade e start, wrapper 40, Semantic #75 e inventario predecessore. |
+| 41 | issue, upgrade, start, stop, probe | OPERATE che succede alla 40, profilo Semantic del CID T2 gated, acceptance e ricette della coppia R3 v40. |
+| 42 | issue, upgrade, start, stop, probe | OPERATE che succede alla 41, profilo del CID #75 ripristinato, medesima coppia R3. |
+
+Per tutti e tre gli start, D-047 usa risultato D-042 della coppia 40 con digest indipendente e directory della sorgente volatile corrispondente. Acquisire in custodia il D-042 effettivo della 40. Conservare il southbound firmato, le ricette B1 rev. 6 e l’acceptance v5.1. Ogni book deve provare il proprio runtime effettivo. Il profilo A2 mantiene i ruoli contigui da 27 e lega ciascuna consegna a `artifactCommit`, `sourceCommit` e SHA-256. Il workflow e l’installatore usano il commit Deploy approvato. I pin privati sono input dell’operatore, custoditi fuori da Git. [Loader](../tools/privileged_executor/runbooks.py) · [Installatore](../scripts/install-ouf-a2.py)
+
+Il preparatore deriva i pin dai blob Git locali approvati e scrive un profilo privato nuovo. Il draft porta i book storici fino a 40, il blocco `semanticT2Base` con `authoritySha256`, `returnArchiveSha256`, i binding `wrapper`, `upgradeReceipt`, `startReceipt`, `d042` e la directory `volatileSource`. La mappa privata associa ciascuno dei 13 ruoli in tabella al commit dell'artefatto. L'installatore convalida poi i byte e i binding di sito.
+
+```bash
+python3 -B scripts/pin-semantic-t2-a2.py \
+  --repo "$DEPLOY_CLONE" --draft "$A2_PRIVATE_DRAFT" --artifacts "$A2_BOOK_COMMITS" \
+  --deploy-commit "$REVIEWED_DEPLOY_COMMIT" --output "$A2_PRIVATE_PROFILE"
+```
+
+Allo stato locale gli issuer e gli upgrade Semantic 41/42 restano da consegnare. Il compositore ordinario riconosce le forme storiche e D-107. L'indice transitorio D-115 richiede la propria chiusura e la propria autorit?. Prima della consegna provare che il percorso Semantic mantiene registri, CID e acceptance D-115 con il nuovo profilo Semantic. [Preparatore dei pin](../scripts/pin-semantic-t2-a2.py) ? [Compositore](../tools/semantic_provider_r3/compose.py)
+
+## Preflight VPS in sola lettura
+
+Eseguire ciascun blocco col rispettivo account già autorizzato. Passare i valori di sito tramite l’ambiente della shell chiamante. L’output privato va acquisito in custodia secondo la procedura del sito.
+
+```bash
+set -euo pipefail
+: "${ADAPTER_EPOCH:?HELD EPOCA_ADAPTER}" "${SOUTHBOUND_EPOCH:?HELD EPOCA_SOUTHBOUND}"
+[[ $ADAPTER_EPOCH =~ ^[0-9]+$ && $SOUTHBOUND_EPOCH =~ ^[0-9]+$ ]] ||
+  { printf '%s\n' 'HELD EPOCHE_R3'; exit 2; }
+reader=(sudo -n /usr/bin/python3.13 -I -B)
+r3=/usr/local/libexec/ouf-readers/r3
+"${reader[@]}" "$r3/r3-status.py"
+"${reader[@]}" "$r3/r3-supervisor-journal.py"
+"${reader[@]}" "$r3/r3-epoch-timeline.py" adapter "$ADAPTER_EPOCH"
+"${reader[@]}" "$r3/r3-epoch-timeline.py" southbound "$SOUTHBOUND_EPOCH"
+# Eseguire la forma esplicita col grant installato per la testa corrente.
+"${reader[@]}" "$r3/r3-epoch-diag.py" 40
+```
+
+Il custode confronta testa e wrapper 40, PID/startTicks ed epoche, rinnovi, tabelle per ruolo, supervisore e lease `ACTIVE / LEASE_READY / true` con i file D-115. I lettori sono diagnostici e riportano `verified=false`. [Lettori](OUF_R3_READERS.md) · [Grant](../ops/vps/readers/91-ouf-r3-readers)
+
+```bash
+set -euo pipefail
+: "${DOCKER_SOCKET:?HELD SOCKET}" "${SEMANTIC_CID:?HELD CID_SEMANTIC}" \
+  "${ADAPTER_CID:?HELD CID_ADAPTER}" "${SOUTHBOUND_CID:?HELD CID_SOUTHBOUND}" \
+  "${RETAINED_ADAPTER_CID:?HELD CID_ADAPTER_CUSTODITO}" \
+  "${RETAINED_NAME_40:?HELD NOME_RISERVATO}" "${FAILED_NAME:?HELD NOME_ARCHIVIO}"
+engine=(env DOCKER_API_VERSION=1.44 docker --host "unix://$DOCKER_SOCKET")
+"${engine[@]}" version --format '{{.Server.Version}} {{range .Server.Components}}{{if eq .Name "containerd"}}{{.Version}}{{end}}{{end}}'
+systemctl show containerd.service --property=ActiveState,SubState,MainPID
+"${engine[@]}" container inspect --format \
+  '{{.Id}} {{.Name}} {{.Image}} {{.State.Status}} {{.State.Pid}} {{.State.StartedAt}} {{json .HostConfig.OomKillDisable}} {{range $n,$e := .NetworkSettings.Networks}}{{$n}} {{$e.NetworkID}} {{$e.IPAddress}} {{json $e.Aliases}} {{end}}' \
+  "$SEMANTIC_CID" "$ADAPTER_CID" "$SOUTHBOUND_CID" "$RETAINED_ADAPTER_CID"
+"${engine[@]}" container ls -a --filter "name=$RETAINED_NAME_40" --filter "name=$FAILED_NAME" \
+  --format '{{.ID}} {{.Names}} {{.State}}'
+```
+
+Confrontare nome, CID, immagine, stato, rete/IP/alias, mount e modi con i valori approvati. Verificare che ogni nome riservato libero sia assente e che un eventuale `failedName` corrisponda esattamente all’archivio A2. Acquisire la MAC viva quando il plan R3 costruisce le regole ARP. La verifica D-042 su un CID mai partito richiede anche il confronto sul banco della vista Engine e dei mountpoint. [MAC](OUF_LEARNED_CONTAINER_MAC_INVARIANTS.md#revisione-del-19-novembre-2026) · [D-042](OUF_R3_V40_WINDOW_RUNBOOK.md#23-a2-e-d-042-sul-cid-esatto)
+
+```bash
+set -euo pipefail
+: "${A2_PROFILE:?HELD PROFILO}" "${A2_BOOKS:?HELD BOOK}" "${A2_STATE:?HELD JOURNAL}" \
+  "${R3_INSTALL:?HELD INSTALLAZIONE_R3}" "${R3_WRAPPER:?HELD WRAPPER}" \
+  "${D042_RESULT:?HELD D042}" "${PRIVATE_CHECKSUMS:?HELD PIN}"
+sudo -n sha256sum --check --strict --status "$PRIVATE_CHECKSUMS"
+sudo -n sha256sum -- "$A2_PROFILE" "$R3_WRAPPER" "$D042_RESULT"
+sudo -n find "$R3_INSTALL/authorization" -maxdepth 1 -type f -printf '%f\n' | sort -V
+sudo -n find "$A2_BOOKS" -maxdepth 1 -type f -exec sha256sum -- '{}' +
+sudo -n find "$A2_STATE" -maxdepth 2 -type f \
+  \( -name '*.claim' -o -name '*.receipt' -o -name 'last-closed' -o -name 'completed-forward' -o -name 'forward*' -o -name 'return*' \) \
+  -printf '%P\n' | sort
+```
+
+La distinta privata contiene anche i digest di runtime, sorgenti D-047, artifact e ricevute. Per il probe 40, C_R3_INPUTS e relativo SHA-256 puntano all'indice autenticato della 40. Verificare la dismissione della finestra D-115 e la disponibilita delle sequenze 41/42. Il custode verifica la catena firmata e riconcilia ogni claim con il rispettivo esito, compresi i claim D-115. Il manifest A2 deve corrispondere al workflow protetto. L’elenco di file da solo certifica soltanto la presenza di coppie e checkpoint.
+
+```bash
+set -euo pipefail
+: "${PGSERVICE:?HELD SERVIZIO_POSTGRES_LETTURA}" "${SEMANTIC_READINESS_URL:?HELD URL}" \
+  "${SEMANTIC_CA:?HELD CA}"
+PGOPTIONS='-c default_transaction_read_only=on -c statement_timeout=5000 -c lock_timeout=1500' \
+  psql -X -w -v ON_ERROR_STOP=1 <<'SQL'
+BEGIN READ ONLY;
+SELECT oid FROM pg_database WHERE datname=current_database();
+SELECT installed_rank, version, script, checksum, success
+  FROM ouf_sem.flyway_schema_history ORDER BY installed_rank;
+SELECT relation::regclass, mode, granted, count(*)
+  FROM pg_locks WHERE database=(SELECT oid FROM pg_database WHERE datname=current_database())
+  GROUP BY relation, mode, granted ORDER BY 1, 2, 3;
+SELECT state, wait_event_type, count(*) FROM pg_stat_activity
+  WHERE datname=current_database() GROUP BY state, wait_event_type ORDER BY 1, 2;
+SELECT format('SELECT %L AS relation, state::text, count(*) FROM %I.%I GROUP BY state ORDER BY 2',
+              table_name, table_schema, table_name)
+  FROM information_schema.columns
+  WHERE table_schema='ouf_sem' AND column_name='state'
+    AND table_name IN ('discovery_request','discovery_dependency','discovery_incident','discovery_provider_slot')
+  ORDER BY table_name
+\gexec
+SELECT tablename FROM pg_tables WHERE schemaname='ouf_sem'
+  AND tablename LIKE 'discovery%' ORDER BY tablename;
+COMMIT;
+SQL
+curl --silent --show-error --fail --max-time 10 --proto '=https' --cacert "$SEMANTIC_CA" \
+  --output /dev/null --write-out '%{http_code}\n' -- "$SEMANTIC_READINESS_URL"
+```
+
+Il DBA confronta il prefisso SQL con gli inventari ammessi e legge conteggi di coda, incidenti e slot con le query della versione rilevata. Il custode acquisisce una lettura Semantic/MCP esistente con provenienza. Un plan A2 è una fase governata e può consumare claim.
+
+## Prove richieste
+
+**G3.** Usare un guest isolato con Docker 29.8.1 e containerd 2.3.5 di sistema. Il caso D-042 esistente verifica lo store e il motore. La prova Semantic deve esercitare i book reali, dall’issue al CAS e fino a start, USR1 e `Started`, prima sulla 41 e poi sulla 42. Dopo qualsiasi `docker restart` di un applicativo `ouf-*`, verificare la generazione e riaprire il cancello USR1 secondo R-072 prima di attendere `Started`. Osservare scope di claim e assenza di replay con contesa del common lock e scadenza, compresi stop compensativo, namespace e retry C di #279. Conservare ricevute del motore, testa, lease, epoche, tabelle, CID, profilo e sonde a ogni checkpoint. [Harness G3](../tests/vm/harness.py) · [Caso D-042](../tests/vm/g3/adapter_switch_mountpoints.py)
+
+**D-080.** Usare lo stesso PostgreSQL popolato per ogni singolo caso. Partire da #75 con V26, provare #75 dopo la sola V27 e ripetere sullo stesso schema dopo V28. Il caso di ritorno completo deve includere scritture T2 prima di riavviare il CID #75. Attestare stesso database/OID, storia e checksum conservati, ricerca e scrittura, worker precedente su coda con retry/dedup, slot occupato e incidente/backoff rappresentativi. Acquisire le due immagini esatte da artifact ammessi. [Regola D-080](PROCEDURE_RILASCIO.md#qualifica-d-080-prima-di-abilitare-il-ritorno)
+
+Il delta della fixture Semantic parte da f7c04b6. L'esecuzione con gli argomenti --offline, image ID PostgreSQL e image ID Node usa le due dipendenze in cache. Il checkpoint intermedio V27 verifica rilettura della pubblicazione, replay dell'adozione e nuova discovery sullo stesso CID #75. Il caso V28 conserva il Retry-After esaurito dopo il ritorno. [Patch della fixture](../patches/semantic-t2-d080-v27-v28.patch)
+
+## Registro del 6 dicembre
+
+Integrato il delta locale di #279. Suite esecutore 184 passati e 9 saltati, handoff 4 passati, matrice interruzioni 18 passati e 1 saltato. Verifiche di sintassi shell e argomenti obbligatori concluse. Docker locale risponde accesso negato sul socket e WSL rifiuta l'elenco delle distribuzioni. Lo stato 40 proviene dall'owner. Il banco G3 di sito e l'esecuzione di D-080 restano aperti.
+
+## Consegne umane
+
+- **Custode D-115.** Consegnare un fascicolo privato con chiusura 39, ricevute 40, catena, wrapper, D-042 e sorgenti volatili. Verificare la distinta per digest e disponibilità di 41 e 42. La 40 resta il percorso di ritorno prima della firma, secondo le prove A2.
+- **Publisher Semantic.** Consegnare i due artifact ammessi e la prova D-080 sui loro image ID. Verificare SHA ZIP, commit/run e history V27/V28. In ritorno si riusa il CID #75 custodito.
+- **Operatore.** Consegnare le ricevute G3 dal guest con i pin del motore. Verificare la 42 attiva, #75 e il lease della coppia R3 della 40. Un esito incerto resta in custodia per riconciliazione.

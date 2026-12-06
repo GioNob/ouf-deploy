@@ -49,7 +49,7 @@ def inspect(profile):
                 "environment", "installRoot", "leaseJournal", "socket", "roleCids", "roleTables", "originalProfile",
                 "retainedName", "failedName", "readinessPort", "runbooks", "probe", "queue", "modules"}
     optional = {"successorImage", "nextSuccessorImage", "gateway", "runnerName", "semanticDatabase",
-                "semanticBackendAliases", "fingerprintKeyFile", "sourceApiQuota"}
+                "semanticBackendAliases", "fingerprintKeyFile", "sourceApiQuota", "semanticT2Base"}
     check(required <= set(cfg) <= required | optional and all(type(cfg[k]) is int and cfg[k] > 0 for k in ("repositoryId","environmentId"))
           and type(cfg["readinessPort"]) is int and 0 < cfg["readinessPort"] < 65536, "INSTALL_PROFILE_FIELDS")
     check(re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", cfg["repository"]) and cfg["branch"]
@@ -99,6 +99,28 @@ def inspect(profile):
     last = max((int(role.removeprefix("start-")) for role in roles
                 if re.fullmatch(r"start-[1-9][0-9]{1,2}", role)), default=0)
     check(29 <= last <= 256, "RUNBOOK_SET_REQUIRED")  # R3 authorization.MAX_CHAIN
+    if "semanticT2Base" in cfg:
+        base = cfg["semanticT2Base"]
+        receipts = {"wrapper", "upgradeReceipt", "startReceipt", "d042"}
+        stamps = {"authoritySha256", "returnArchiveSha256"}
+        check(isinstance(base, dict) and set(base) == receipts | stamps | {"volatileSource"}
+              and "nextSuccessorImage" in cfg and last == 42, "SEMANTIC_T2_PROFILE")
+        check(all(isinstance(base[key], str) and re.fullmatch("[0-9a-f]{64}", base[key])
+                  for key in stamps), "SEMANTIC_T2_PROFILE")
+        for key in receipts:
+            binding = base[key]
+            check(isinstance(binding, dict) and set(binding) == {"path", "sha256"}
+                  and isinstance(binding["path"], str) and Path(binding["path"]).is_absolute()
+                  and isinstance(binding["sha256"], str)
+                  and re.fullmatch("[0-9a-f]{64}", binding["sha256"]), "SEMANTIC_T2_PROFILE")
+            path = Path(binding["path"])
+            safe(path)
+            check(path.is_file() and sha(path.read_bytes()) == binding["sha256"], "SEMANTIC_T2_FILE_DRIFT")
+        check(isinstance(base["volatileSource"], str), "SEMANTIC_T2_VOLATILE_SOURCE")
+        source = Path(base["volatileSource"])
+        check(source.is_absolute() and source.is_dir(), "SEMANTIC_T2_VOLATILE_SOURCE")
+        safe(source)
+
     expected = {f"{op}-{version}" for op in ops
                 for version in range(28 if op in ("issue", "upgrade") else 27, last + 1)}
     check(roles == expected, "RUNBOOK_SET_REQUIRED")
@@ -345,13 +367,20 @@ def installation_lock():
         os.close(fd)
 
 
+class Arguments(argparse.ArgumentParser):
+    def error(self, message):
+        raise ValueError("INSTALL_ARGUMENTS_REQUIRED")
+
+
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = Arguments(description=__doc__, allow_abbrev=False)
     parser.add_argument("mode", choices=("bootstrap", "plan", "apply"))
     parser.add_argument("profile", type=Path)
     parser.add_argument("--plan-sha256")
     args = parser.parse_args()
-    check(os.geteuid() == 0 and sys.flags.isolated, "ROOT_ISOLATED_REQUIRED")
+    check(args.mode == "plan" or re.fullmatch("[0-9a-f]{64}", args.plan_sha256 or ""),
+          "INSTALL_PLAN_SHA256_REQUIRED")
+    check(hasattr(os, "geteuid") and os.geteuid() == 0 and sys.flags.isolated, "ROOT_ISOLATED_REQUIRED")
     os.umask(0o077)
     files = inspect(args.profile)
     spec = manifest(files)
@@ -359,8 +388,7 @@ def main():
     print(json.dumps({"files": spec, "planSha256": stamp}, indent=2))
     if args.mode == "plan":
         return
-    approved = input("Per installare, trascrivere il digest del plan: ") if args.mode == "bootstrap" else args.plan_sha256
-    check(approved == stamp, "INSTALL_PLAN_DRIFT")
+    check(args.plan_sha256 == stamp, "INSTALL_PLAN_DRIFT")
     with installation_lock():
         files = inspect(args.profile)
         check(manifest(files) == spec, "INSTALL_PLAN_DRIFT")
@@ -369,4 +397,11 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (OSError, KeyError, TypeError, ValueError, subprocess.CalledProcessError) as error:
+        reason = str(error) if isinstance(error, ValueError) else ""
+        if not re.fullmatch("[A-Z][A-Z0-9_]+", reason):
+            reason = "INSTALL_INPUT_OR_IO_UNPROVEN"
+        print(json.dumps({"status": "HELD", "reason": reason}))
+        sys.exit(2)

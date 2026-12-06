@@ -221,6 +221,23 @@ OPSTATE=$HOME/.ouf-r3-operate-$ACTION
 M=/var/lib/ouf-storage-migration
 VOLATILE_RESULT=$M/semantic-provider-b1-rootfs-20261116-mountpoint-0711/result.json
 VOLATILE_RESULT_SHA=49a82a05f7f935e63b76cfacdda742f928c112a1de2a61353436ef1cdac3f2b8
+VOLATILE_ARGS=()
+if [[ $ACTION == start ]]; then
+  if [[ -v OUF_R3_D042_RESULT || -v OUF_R3_D042_SHA256 || -v OUF_R3_VOLATILE_SOURCE ]]; then
+    [[ ${OUF_R3_D042_RESULT:-} == /* && ${OUF_R3_D042_SHA256:-} =~ ^[0-9a-f]{64}$ &&
+       ${OUF_R3_VOLATILE_SOURCE:-} == /* ]] ||
+      { printf '%s\n' '{"status":"HELD","reason":"R3_VOLATILE_INPUTS_REQUIRED"}'; exit 2; }
+    VOLATILE_ARGS=(
+      --volatile-rootfs-result "$OUF_R3_D042_RESULT" --volatile-rootfs-result-sha256 "$OUF_R3_D042_SHA256"
+      --volatile-source "$OUF_R3_VOLATILE_SOURCE"
+    )
+  else
+    VOLATILE_ARGS=(
+      --volatile-rootfs-result "$VOLATILE_RESULT" --volatile-rootfs-result-sha256 "$VOLATILE_RESULT_SHA"
+      --volatile-source "$S/semantic-provider-v2-offline-rootfs-s3BU0nDX/source"
+    )
+  fi
+fi
 case "$mode" in
   plan)
     D=$(sudo mktemp -d "$S/semantic-provider-r3-operate-source.XXXXXXXX")
@@ -238,13 +255,6 @@ case "$mode" in
     delivery
     ;;
 esac
-VOLATILE_ARGS=()
-if [[ $ACTION == start ]]; then
-  VOLATILE_ARGS=(
-    --volatile-rootfs-result "$VOLATILE_RESULT" --volatile-rootfs-result-sha256 "$VOLATILE_RESULT_SHA"
-    --volatile-source "$S/semantic-provider-v2-offline-rootfs-s3BU0nDX/source"
-  )
-fi
 WRAPPER_SHA=$(sudo sha256sum "$WRAPPER" | cut -d' ' -f1)
 SYSTEMCTL_SHA=$(sha256sum /usr/bin/systemctl | cut -d' ' -f1)
 args=(

@@ -1,0 +1,103 @@
+--- a/scripts/predecessor-return/Migrate.java
++++ b/scripts/predecessor-return/Migrate.java
+@@ -12,6 +12,13 @@
+                 .executeInTransaction(true)
+-                .validateOnMigrate(true)
+-                .load();
+-        flyway.migrate();
+-        flyway.validate();
++                .validateOnMigrate(true);
++        if (args.length == 1 && args[0].equals("27")) {
++            flyway.target("27");
++        } else if (args.length != 0) {
++            throw new IllegalArgumentException("HELD MIGRATION_TARGET");
++        }
++        var executor = flyway.load();
++        executor.migrate();
++        if (args.length == 0) {
++            executor.validate();
++        }
+     }
+--- a/scripts/predecessor-return/run.sh
++++ b/scripts/predecessor-return/run.sh
+@@ -13,3 +13,3 @@
+   docker rm -fv "$previous" "$candidate" "$fixture" "$db" >/dev/null 2>&1 || true
+-  sudo rm -rf -- "$tmp"
++  sudo -n rm -rf -- "$tmp"
+ }
+@@ -29,5 +29,17 @@
+ # Fetch support images before entering the isolated qualification scenario.
+-postgres_image=postgres:17-alpine
+-node_image=node:22-alpine
+-for image in "$postgres_image" "$node_image"; do docker pull "$image" >/dev/null; done
++if (( $# == 0 )); then
++  postgres_image=postgres:17-alpine
++  node_image=node:22-alpine
++  for image in "$postgres_image" "$node_image"; do docker pull "$image" >/dev/null; done
++elif [[ $# == 3 && $1 == --offline && $2 =~ ^sha256:[0-9a-f]{64}$ && $3 =~ ^sha256:[0-9a-f]{64}$ ]]; then
++  postgres_image="$2"
++  node_image="$3"
++  for image in "$postgres_image" "$node_image"; do
++    [[ "$(docker image inspect --format '{{.Id}}' "$image")" == "$image" ]] ||
++      { echo 'HELD D080_LOCAL_SUPPORT_IMAGE_MISSING'; exit 2; }
++  done
++else
++  echo 'HELD D080_OFFLINE_ARGUMENTS'
++  exit 2
++fi
+ docker run --pull=never -d --network none --name "$db" \
+@@ -55,5 +67,5 @@
+   -v "$tmp/fixture:/fixture" -v "$tmp/private:/private" "$node_image" node /driver/fixture.mjs init
+-sudo chown root:root "$tmp/fixture"
+-sudo chmod 0755 "$tmp/fixture"
+-sudo chmod 0644 "$tmp/fixture"/{bundle.json,application.properties,trust.p12}
++sudo -n chown root:root "$tmp/fixture"
++sudo -n chmod 0755 "$tmp/fixture"
++sudo -n chmod 0644 "$tmp/fixture"/{bundle.json,application.properties,trust.p12}
+ docker run -d "${shared[@]}" --name "$fixture" "${fixture_mounts[@]}" \
+@@ -78,5 +90,7 @@
+ migrate() {
+-  "$JAVA_HOME_21_X64/bin/javac" -proc:none -cp "$1/lib/*" -d "$1" "$here/Migrate.java"
+-  docker run --rm "${shared[@]}" -v "$1:/migration:ro" --entrypoint java "$2" \
+-    -cp '/migration:/migration/lib/*' Migrate
++  local directory="$1" image="$2"
++  shift 2
++  "$JAVA_HOME_21_X64/bin/javac" -proc:none -cp "$directory/lib/*" -d "$directory" "$here/Migrate.java"
++  docker run --rm "${shared[@]}" -v "$directory:/migration:ro" --entrypoint java "$image" \
++    -cp '/migration:/migration/lib/*' Migrate "$@"
+ }
+@@ -125,2 +139,13 @@
+ 
++if [[ "$old_last_migration" == 26:V26__semantic_review_batch.sql:*:true ]]; then
++  previous_cid="$(docker inspect --format '{{.Id}}' "$previous")"
++  migrate "$tmp/new-sql" "$new_id" 27
++  v27_history="$(history)"
++  [[ "$v27_history" == "$old_history"$'\n'27:V27__discovery_provider_slots.sql:*:true ]]
++  exercise "$previous" "$old_id" v27
++  docker stop "$previous" >/dev/null
++  [[ "$(history)" == "$v27_history" && "$(db_identity)" == "$database" ]]
++  [[ "$(docker inspect --format '{{.Id}}' "$previous")" == "$previous_cid" ]]
++  note "Same predecessor and PostgreSQL passed on V27 before applying V28."
++fi
+ migrate "$tmp/new-sql" "$new_id"
+@@ -149,2 +174,6 @@
+ # Restart the same container. No migration, clean, snapshot restore or SQL repair.
++if [[ -v previous_cid ]]; then
++  [[ "$(docker inspect --format '{{.Id}}' "$previous")" == "$previous_cid" ]]
++  [[ "$new_history" == "$v27_history"$'\n'28:V28__governed_discovery_recovery.sql:*:true ]]
++fi
+ exercise "$previous" "$old_id" return "${old_last_migration%%:*}"
+--- a/scripts/predecessor-return/scenario.mjs
++++ b/scripts/predecessor-return/scenario.mjs
+@@ -354,2 +354,11 @@
+   if (phase === 'candidate') await seedRetryAfter();
++} else if (phase === 'v27') {
++  const prior = JSON.parse(readFileSync('/state/baseline.json'));
++  await readPublished(prior, prior.publicationSetId);
++  const replay = await proposal('adopt', prior.selection, prior.adoptionKey);
++  assert.equal(replay.status, 'ACTIVE');
++  assert.equal(replay.revisionId, prior.revisionId);
++  assert.equal(replay.publicationSetId, prior.publicationSetId);
++  await discover(ontology + '/' + classes[2]);
++  console.log('v27: predecessor publication read, adoption replay and fresh discovery succeeded');
+ } else if (phase === 'return') {
