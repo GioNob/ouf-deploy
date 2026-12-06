@@ -14,6 +14,17 @@
     "forwardHead": 41,
     "returnHead": 42
   },
+  "r050Preflight": {
+    "dateLocal": "2026-12-06",
+    "status": "LOCAL_FIXTURES_PASS_VPS_READBACK_PENDING",
+    "script": "scripts/r050-preflight.py",
+    "procedure": "docs/PROCEDURE_RILASCIO.md#25-chiudere-r-050-sulla-linea-3",
+    "fixtureTestsPassed": 15,
+    "publisherRun": "46404676749",
+    "publisherArtifact": "15399560947",
+    "publisherZipSha256": "750794c1155a630136a37e18bec3e2a993d97b0cc2911f7b17c9579929118d8e",
+    "appliedReadbackVerified": false
+  },
   "semanticPrepareLockContention": {
     "dateLocal": "2026-12-05",
     "pullRequest": 272,

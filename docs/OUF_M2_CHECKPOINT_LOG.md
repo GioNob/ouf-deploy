@@ -1139,3 +1139,11 @@ Verificati in locale i 13 binding dei book con profilo sintetico e i quattro
 pin SHA-256 pubblicati nel merge #283. La procedura per il 7 dicembre documenta
 profilo A2, preflight, avanzamento 41 e ritorno 42. GO e accettazione sul VPS
 restano da acquisire. [Procedura operatore](OUF_SEMANTIC_T2_ACTIVATION_20261207.md)
+
+## 6 dicembre 2026 · R-050 · preflight e confronto Gateway
+
+Il lettore non interattivo salva l'export APISIX in custodia root `0600`.
+Il confronto verifica la catena tra `APPLIED`, snapshot, ZIP e readback.
+Passano 15 test su fixture, inclusi digest errato, deriva delle rotte e
+risposte sensibili. Rimane il confronto con il readback del VPS.
+[Procedura](PROCEDURE_RILASCIO.md#25-chiudere-r-050-sulla-linea-3)

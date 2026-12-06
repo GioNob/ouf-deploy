@@ -8,6 +8,15 @@ alla custodia D-115, alle qualifiche G3 e D-080, al profilo A2 installato e al
 preflight di sito. La procedura indica i riscontri da acquisire prima del
 dispatch e i checkpoint da verificare nei journal. [Procedura operatore](OUF_SEMANTIC_T2_ACTIVATION_20261207.md)
 
+## Sprint 03 · R-050 · preflight Gateway
+
+Il Blocco 1 usa il lettore non interattivo per custodire l'export APISIX
+in un file root `0600`. Il confronto lega lo ZIP originale alla ricevuta
+`APPLIED` e verifica le due rotte F3, la copertura e le rimozioni.
+Passano 15 test su fixture. Restano il confronto sul VPS con il journal
+corrente e la prova chatbot di `urban.object.related_search` su una relazione nota.
+[Procedura](PROCEDURE_RILASCIO.md#25-chiudere-r-050-sulla-linea-3)
+
 ## Sprint 03/task-89 · stop parziale Semantic T2
 
 Per il run 47090705786 l'owner ha riportato `RENEWAL_TIMEOUT` allo stop compensativo. Sulla testa 38 l'adapter è rimasto vivo all'epoca 41, con southbound fallito e lease `QUIESCED/false`. Il candidato locale aggiunge il dispatch manuale `direction=compensate` con review protetta e ricevuta richiesta dal ritorno. Il cutover resta `HELD` in attesa di installazione, letture correnti e riconciliazione in esercizio. [Procedura di ritorno](PROCEDURE_RILASCIO.md#semantic-t2--riconciliare-lo-stop-parziale-prima-del-ritorno)
