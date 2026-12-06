@@ -343,6 +343,102 @@ Approvare il job `return` e attendere `RETURNED`. Rileggere le risorse rilevanti
 e ripetere la sonda sulle rotte ripristinate. Custodire l'esito del ritorno.
 [Verifica dello snapshot](../tools/privileged_executor/gateway_operation.py)
 
+### 2.5 Chiudere R-050 sulla linea 3
+
+Il 17/19 del 4 dicembre conta task. Le due righe senza esercizio sono 60w e
+60w-c, entrambe del lettore della revisione ACTIVE. Il residuo di rotte del
+piano originario della linea 3 riguarda due percorsi della famiglia F3.
+
+| Tool chatbot | Rotta governata (`POST`) | Owner e permesso |
+|---|---|---|
+| `urban.object.related_search` | `mcp-related-search` · `/internal/capabilities/v1/execute/urban.object.related_search` | UDP · `/api/udp/v1/objects/related-search` · `urban.object.related_search` per HUMAN delegato · ricevuta C-RS |
+| `ouf.operations.explain` | `mcp-operations-explain` · `/internal/capabilities/v1/execute/ouf.operations.explain` | Ingestion · `/api/internal/v1/ingestion/operations/incidents/explain` · `operations.incident.explain` sulla risorsa `operational` · ricevuta C-EX |
+
+Il 60v del 26 novembre aveva lasciato fuori #129. La ripresa 60m-b-c
+richiedeva il confronto con le 97 risorse del 60v e l'export successivo
+alla rimozione delle due obsolete. Il treno Gateway #142 ha integrato
+#129. Il generatore richiama la famiglia F3 e contiene entrambi gli ID al
+commit applicato `f8e302e61520154f562a3705bb5da2ff716be347`. L'handoff
+del 1° dicembre registra l'apply con run `46600583226` e il rebinding
+Semantic del medesimo bundle con run `46675458439`. Registra anche UDP
+#67, Ingestion #66 e MCP #135. Sono riferimenti storici per il confronto.
+I vecchi pin del 60v e delle PR isolate servono a leggere la cronologia.
+Per il rilascio o la verifica usare il bundle e le immagini dei treni effettivi.
+
+Il log operativo del 1° dicembre registra `explain` riuscito dal chatbot
+con policy 80 dopo la correzione di client scope e grant `TENANT_OPERATIONAL`.
+Riutilizzare l'esito con lo stesso perimetro verificato e conservare il
+diniego fuori perimetro. Il prospetto del 4 dicembre registra in esercizio
+i tre task D-113 per `related_search` (UDP #70, Onboarding #106 e
+`onb-descrittori`). Verificare il descrittore HUMAN e la grant effettiva
+della sessione sulla fixture scelta leggendo la policy ACTIVE.
+
+**Blocco 1 · Preflight in sola lettura.** Consegnare un file privato di
+riscontro con `APPLIED`, SHA della sorgente e digest del bundle applicato,
+export APISIX completo, `READY` e digest delle immagini UDP, Ingestion e
+MCP effettive, proiezione ACTIVE (revisione, checksum, generation) e
+riferimento alla policy ACTIVE. Aprire `bundle.json` dallo ZIP verificato.
+Cercare entrambi gli ID come `kind: routes` e confrontare stato, metodo,
+URI, binding, plugin e digest col readback del rilascio. Verificare che ogni
+rotta dell'export sia coperta dal bundle e che i due ID storici
+`ouf-5708b3900d0f-001` e `ouf-6f5155e48422-001` risultino assenti.
+Confrontare le immagini con i contratti C-RS/C-EX e il dispatch MCP con
+le URI dedicate. `HELD` se mancano uno di questi riscontri o la grant
+effettiva per lo smoke, indicando nel file il preciso elemento mancante.
+Se le rotte e gli owner risultano già applicati, proseguire al blocco 4.
+
+**Task di codice solo in caso di difformità confermata.** In
+`ouf-api-gateway`, portare il delta delle due rotte sul predecessore
+effettivo e qualificare parità delle risorse preservate, isolamento delle
+ricevute e conflitto con le obsolete. In `ouf-udp-object-resolution`,
+riconciliare #59 col treno corrente se manca C-RS. In
+`ouf-ingestion-runtime`, riconciliare #58 col treno corrente se manca C-EX.
+In `ouf-mcp-server`, riprendere #116 solo se il dispatch effettivo è privo
+dei percorsi dedicati. In `ouf-source-onboarding`, riconciliare il ponte e
+la registrazione versionata D-113 se il descrittore HUMAN manca dal
+rilascio effettivo. Per un descrittore già registrato con grant mancante,
+usare la pubblicazione con THS e ritorno della policy in §3.
+In `ouf-deploy` aggiornare i pin solo per eventuali nuovi candidati owner.
+
+**Blocco 2 · Owner, solo se manca un contratto.** Un modulo per volta,
+UDP prima di Ingestion. Usare §1 con testa, artefatto e ritorno qualificati
+rispetto all'immagine effettiva. Sul file del plan controllare predecessore,
+digest, migrazioni attese e percorso di ritorno prima dell'approvazione.
+Dopo `READY` custodire ricevuta e prova di non regressione dal chatbot
+(`urban.object.search` e acquisizione per UDP, stato e storia per Ingestion).
+Per un riavvio di un container applicativo `ouf-*`, aprire il cancello con
+USR1 sul CID verificato e attendere un nuovo `Started` prima del readback.
+Ritorno del modulo con §1.5 e smoke sul predecessore. Per le qualifiche
+G3 verificare Docker 29.8.1 con il containerd di sistema 2.3.5 usato da
+Docker e custodire le due versioni con l'esito.
+
+**Blocco 3 · Gateway, solo se il readback rileva rotte mancanti.** Usare §2
+con testa approvata, run e artefatto della CI, digest dello ZIP e profilo
+privato validato contro quel bundle e la proiezione ACTIVE. Verificare su
+file che il plan del singolo rilascio crei solo gli ID mancanti, con tutte
+le altre risorse invariate, zero rimozioni e zero conflitti. L'atteso storico
+di due `create` e 97 `unchanged` vale sopra il 60v. Approvarne il digest
+nel job protetto e custodire `APPLIED`, `releaseRun` e `receipt`. In caso
+di difformità prima dell'apply, `HELD` con il delta rilevato. Dopo l'apply,
+se la nuova configurazione deve rientrare, usare §2.4 e verificare
+`RETURNED` e il readback dello snapshot. Se occorre tornare anche con gli
+owner, ripristinare il Gateway prima dei moduli. Usare il percorso D-100
+per ciascun rilascio, con verifica in esercizio prima del merge.
+
+**Blocco 4 · Chatbot e chiusura.** Per le prove ancora aperte, dalla sessione HUMAN autorizzata usare
+un oggetto già pubblicato con una relazione nota e un incidente Ingestion
+leggibile già censito da `ouf.operations.incidents`. Passare i due file
+JSON con gli argomenti esatti del manifest, incluso `incidentId` per
+`explain`. Conservare una trascrizione sanificata con esito strutturato,
+identificativi attesi ed effettivi, revisione della policy e riferimenti
+alle ricevute. Accettare la relazione attesa e la spiegazione dello stesso
+incidente. Richiesta negata, risposta vuota sulla fixture nota o mancato
+riscontro della rotta producono `HELD` con il motivo. Per chiudere R-050
+allegare il readback di copertura o rimozione governata e i due esiti dal
+chatbot. Inviare all'operatore un blocco alla volta. Valori, percorsi e
+riferimenti alle approvazioni entrano esplicitamente nei runbook esistenti
+e restano nei file privati.
+
 ## 3. Dichiarare una capability nuova
 
 Per una capability HUMAN `<capability>` del modulo `<modulo>`, concordare con il proprietario operazione, scope richiesto, attori ammessi e risorse della prova. Verificare che la versione `<versione>` del modulo, la rotta Gateway e il tool MCP espongano lo stesso contratto. Il nome del tool MCP può differire dall’ID che Authorization valuta.
