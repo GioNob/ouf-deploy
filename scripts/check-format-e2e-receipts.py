@@ -36,6 +36,11 @@ ACQUISITION_MODES = {
     "GEOPACKAGE": "INTERNAL_MANAGED_GEOPACKAGE",
 }
 
+REQUIRED_TRANSFORM_PARAMS = {
+    "VALUE_MAP_V1": "valueMapRef",
+    "WKT_V1": "crs",
+}
+
 
 def require(condition, reason):
     if not condition:
@@ -127,7 +132,11 @@ def approved_decisions(proposal, fixture):
     require(mappings.keys() == expected_fields, "proposta: campi del mapping approvato inattesi")
     targets = indexed(list(mappings.values()), "targetPropertyIri", "mapping approvato")
     for mapping in mappings.values():
-        identifier(mapping, "transform")
+        transform = identifier(mapping, "transform")
+        params = mapping.get("transformParams", {})
+        require(isinstance(params, dict), "proposta: transformParams deve essere un oggetto")
+        if field := REQUIRED_TRANSFORM_PARAMS.get(transform):
+            identifier(params, field)
 
     vocabularies = indexed(
         proposal.get("vocabularyMappings"), "sourceField", "vocabolari approvati"
@@ -254,11 +263,22 @@ def check_run(packet, fixture, case):
     closed(ingestion, "Ingestion")
     match(ingestion, {"sourceId": source_id, "state": "SUCCEEDED", **bundle},
           "Ingestion: run o binding owner inatteso")
-    match(ingestion, {"trigger": "ACTIVE_BUNDLE", "publicationId": publication_id},
-          "Ingestion: attivazione del run o pubblicazione diversa")
+    match(ingestion, {"publicationId": publication_id},
+          "Ingestion: attivazione con pubblicazione diversa")
     require(ingestion.get("snapshotMatchesRun") is True,
             "Ingestion: attivazione senza snapshot coerente col run")
     run_id = identifier(ingestion, "runId")
+    run_identity = {"sourceId": source_id, "runId": run_id}
+    dispatch = ingestion.get("dispatch")
+    require(isinstance(dispatch, dict), "Ingestion: dispatch automatico senza ricevuta owner")
+    match(dispatch, {**run_identity, "event": "INGESTION_RUN_STARTED"},
+          "Ingestion: dispatch automatico con evento, run o fonte diversi")
+    history = dispatch.get("history")
+    require(isinstance(history, dict), "Ingestion: dispatch senza storico della pubblicazione")
+    match(history, {**run_identity, "tool": "ouf.ingestion.history",
+                    "publicationId": publication_id},
+          "Ingestion: dispatch con storico, run, fonte o pubblicazione diversi")
+
     acks = indexed(ingestion.get("items"), "handoffId", "Ingestion")
     require(len(acks) == len(fixture["rows"]), "Ingestion: conteggio degli ACK inatteso")
     lineage_ids = set(indexed(list(acks.values()), "lineageId", "Ingestion"))
@@ -266,7 +286,7 @@ def check_run(packet, fixture, case):
             "Ingestion: ACK non terminale")
     udp = step(packet, "udp")
     closed(udp, "UDP")
-    match(udp, {"sourceId": source_id, "runId": run_id}, "UDP: run o fonte diversi")
+    match(udp, run_identity, "UDP: run o fonte diversi")
     items = indexed(udp.get("items"), "handoffId", "UDP")
     require(items.keys() == acks.keys(), "UDP: insieme degli handoff diverso dagli ACK")
     for handoff, item in items.items():

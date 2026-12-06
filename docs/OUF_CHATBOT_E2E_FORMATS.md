@@ -84,12 +84,13 @@ prima di una nuova azione.
    azione di attivazione proposta dal prodotto. Rileggere fino alla versione esatta `ACTIVE` con
    bundle e ID della pubblicazione runtime. `APPROVED` lascia l'attivazione pendente.
 5. **Ingestion.** Dopo `ACTIVE`, leggere `ouf.ingestion.status({sourceId})` e
-   `ouf.ingestion.history({sourceId, limit})`. Richiedere prova owner dell'avvio automatico del
-   run per la pubblicazione attivata (`ACTIVE_BUNDLE`). Leggere
-   `ouf.ingestion.acquisition.read({sourceId, runId, limit})`. Richiedere `SUCCEEDED`, snapshot del
-   run coerente, stesso bundle, pubblicazione runtime e semantic publication set. Richiedere un
-   `lineageId` distinto e un handoff `ACKED` per record. Paginare con `afterLineageId` quando la
-   risposta restituisce `nextLineageId`.
+   `ouf.ingestion.history({sourceId, limit})`. Acquisire dall'owner Ingestion l'evento
+   `INGESTION_RUN_STARTED` emesso da `RunCoordinator.dispatchOne` nel log applicativo protetto.
+   Congiungere fonte e run dell'evento con la riga dello storico per la pubblicazione attivata.
+   Leggere `ouf.ingestion.acquisition.read({sourceId, runId, limit})`. Richiedere `SUCCEEDED`,
+   snapshot del run coerente, stesso bundle, pubblicazione runtime e semantic publication set.
+   Richiedere un `lineageId` distinto e un handoff `ACKED` per record. Paginare con
+   `afterLineageId` quando la risposta restituisce `nextLineageId`.
 6. **UDP.** Leggere `urban.acquisition.read({sourceId, runId, limit})`, usando `nextHandoffId` come
    `afterHandoffId` per la pagina successiva. Congiungere `handoffId`, `lineageId` e hash del
    contenuto con Ingestion. Richiedere intake persistito, lavoro `SUCCEEDED`, osservazione della
@@ -164,8 +165,11 @@ assente e, se necessario al controllo, lascia il giro `HELD`.
   e `dataAccessPolicies` come `propertyMappings`, `vocabularyMappings` e `dataAccessPolicies`.
   La lettura owner è il `GET` della versione Onboarding esatta sul percorso
   `/api/onboarding/v1/sources/{sourceId}/onboarding-versions/{onboardingVersionId}`.
-  Conservare rispettivamente `sourceField`, `targetPropertyIri` e `transform`; `sourceField`,
-  `vocabularyId`, `vocabularyVersion` e `valueMapRef`; `target`, `label` e `scope`.
+  Per ogni mapping di proprietà conservare `sourceField`, `targetPropertyIri`, `transform` e
+  l'intero oggetto `transformParams` quando presente. `VALUE_MAP_V1` richiede il `valueMapRef`
+  approvato in `transformParams` e `WKT_V1` richiede `crs`. Per ogni mapping di vocabolario
+  conservare `sourceField`, `vocabularyId`, `vocabularyVersion` e `valueMapRef`. Per ogni policy
+  conservare `target`, `label` e `scope`.
   Documentare l'assenza di mapping di vocabolario con `[]` quando la configurazione lo attesta.
   Le mappe coprono le colonne delle fixture, escluso il `fid` tecnico. Per GeoPackage includono
   anche la proprietà geometrica. Il controllo confronta le decisioni effettive fra A e B.
@@ -179,8 +183,14 @@ assente e, se necessario al controllo, lascia il giro `HELD`.
   `bundleId`, `bundleVersion`, `semanticPublicationSetRef`, `partial`, `nextCursor`
   e `items` con `handoffId`, `lineageId`, `contentHash` e `state` dell'ACK. L'hash qui è del
   contenuto del singolo handoff. Conservare `run.publication_id` come `publicationId` e
-  `run.snapshot_matches_run` come `snapshotMatchesRun`. Proiettare `trigger: "ACTIVE_BUNDLE"`
-  solo da evidenza owner che leghi l'avvio automatico a quel run e a quella pubblicazione.
+  `run.snapshot_matches_run` come `snapshotMatchesRun`.
+- In `ingestion.dispatch` copiare `event: "INGESTION_RUN_STARTED"`, `sourceId` e `runId`
+  dalla lettura owner del log di `RunCoordinator`, filtrata sulla fonte e sul run. In
+  `dispatch.history` usare `tool: "ouf.ingestion.history"` e copiare dalla stessa riga dello
+  storico owner `source_ref`, `job_ref` e `publication_id` come `sourceId`, `runId` e
+  `publicationId`. La pubblicazione dello storico deve coincidere con quella attiva e con
+  quella dello snapshot. Se l'evento o la riga con tutti i riferimenti non è disponibile,
+  lasciare il giro `HELD`. Conservare gli originali delle due letture in custodia D-058.
 - `udp` usa `tool: "urban.acquisition.read"`, `sourceId`, `runId`, `partial`, `nextCursor`
   e `items` con `handoffId`, `lineageId`, `contentHash`, `jobState`, `urbanObjectId`,
   `durableIntakeRecorded`, `materializationObserved`, `propertiesTruncated` e `properties`.

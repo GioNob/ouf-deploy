@@ -107,8 +107,15 @@ def evidence(case):
                    "configurationHash": configuration_hash},
         "ingestion": {
             "tool": "ouf.ingestion.acquisition.read", "sourceId": source_id, "runId": run_id,
-            **bundle, **closed, "state": "SUCCEEDED", "trigger": "ACTIVE_BUNDLE",
+            **bundle, **closed, "state": "SUCCEEDED",
             "snapshotMatchesRun": True, "items": acks,
+            "dispatch": {
+                "event": "INGESTION_RUN_STARTED", "sourceId": source_id, "runId": run_id,
+                "history": {
+                    "tool": "ouf.ingestion.history", "sourceId": source_id, "runId": run_id,
+                    "publicationId": bundle["publicationId"],
+                },
+            },
         },
         "udp": {"tool": "urban.acquisition.read", "sourceId": source_id, "runId": run_id,
                 **closed, "items": udp_items},
@@ -180,13 +187,33 @@ class FormatReceiptTests(unittest.TestCase):
                         packet["proposal"]["acquisitionMode"] = f"INTERNAL_MANAGED_{wrong_mode}"
                 self.assert_held(self.run_reader(fmt, change), "modo di esecuzione incompatibile")
 
-    def test_run_requires_automatic_activation_and_exact_publication(self):
-        for key, value in (("trigger", "MANUAL"), ("trigger", None),
-                           ("publicationId", "other-publication"), ("snapshotMatchesRun", False)):
+    def test_run_requires_coherent_snapshot_and_exact_publication(self):
+        for key, value in (("publicationId", "other-publication"), ("snapshotMatchesRun", False)):
             with self.subTest(key=key, value=value):
                 def change(a, _):
                     a["ingestion"][key] = value
                 self.assert_held(self.run_reader("xlsx", change), "Ingestion: attivazione")
+
+    def test_run_requires_owner_dispatch_and_matching_publication_history(self):
+        cases = (
+            ("dispatch", None), ("event", "MANUAL"), ("sourceId", "other-source"),
+            ("runId", "other-run"), ("history", None),
+            ("history.tool", "ouf.ingestion.acquisition.read"),
+            ("history.sourceId", "other-source"), ("history.runId", "other-run"),
+            ("history.publicationId", "other-publication"),
+        )
+        for field, value in cases:
+            with self.subTest(field=field):
+                def change(a, _):
+                    ingestion = a["ingestion"]
+                    ingestion["trigger"] = "ACTIVE_BUNDLE"
+                    if field == "dispatch":
+                        del ingestion["dispatch"]
+                    elif field.startswith("history."):
+                        ingestion["dispatch"]["history"][field.split(".")[1]] = value
+                    else:
+                        ingestion["dispatch"][field] = value
+                self.assert_held(self.run_reader("xlsx", change), "Ingestion: dispatch")
 
     def test_udp_requires_durable_intake_and_complete_contributions(self):
         for key, value in (("properties", []), ("propertiesTruncated", True),
@@ -207,6 +234,21 @@ class FormatReceiptTests(unittest.TestCase):
         def change(_, b):
             b["proposal"]["propertyMappings"][0]["transform"] = "TRIM"
         self.assert_held(self.run_reader("xlsx", change), "confronto: mapping approvato")
+
+    def test_comparison_requires_matching_approved_transform_params(self):
+        def change(a, b, first_ref, second_ref):
+            for packet, ref in ((a, first_ref), (b, second_ref)):
+                mapping = packet["proposal"]["propertyMappings"][1]
+                mapping["transform"] = "VALUE_MAP_V1"
+                if ref is not None:
+                    mapping["transformParams"] = {"valueMapRef": ref}
+
+        same = self.run_reader("xlsx", lambda a, b: change(a, b, "map-a", "map-a"))
+        self.assert_pass(same)
+        different = self.run_reader("xlsx", lambda a, b: change(a, b, "map-a", "map-b"))
+        self.assert_held(different, "confronto: mapping approvato")
+        missing = self.run_reader("xlsx", lambda a, b: change(a, b, None, None))
+        self.assert_held(missing, "valueMapRef:")
 
     def test_comparison_rejects_different_approved_access(self):
         def change(_, b):
