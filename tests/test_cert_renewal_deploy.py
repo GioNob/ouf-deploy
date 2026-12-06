@@ -18,6 +18,15 @@ import store
 
 
 class CertificateDeploymentTest(unittest.TestCase):
+    def test_book_verifies_delivered_bytecode_and_profile_before_preflight(self):
+        book = (ROOT / "ops/vps/seaweedfs-cert-renewal-install.sh").read_text(encoding="utf-8")
+        checks = ('TlsProbe.class; do', 'verify_probe(code)', 'site.configure(CONFIG)',
+                  'site.inspect(site.CLIENTS[0])', '"$stage/code/main.py" --check')
+        offsets = [book.index(check) for check in checks]
+        self.assertEqual(offsets, sorted(offsets))
+        for compiler_input in ("compile_probe", "javac", "TlsProbe.java"):
+            self.assertNotIn(compiler_input, book)
+
     def test_only_the_approved_run_executes_the_book_for_its_commit(self):
         commit, env = "a" * 40, "ouf-vps-privileged"
         req = dict(operation="seaweedfs-cert-renewal", run="123", attempt="1", commit=commit, phase="apply")

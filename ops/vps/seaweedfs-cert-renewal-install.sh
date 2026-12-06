@@ -34,7 +34,7 @@ cleanup() {
 trap cleanup EXIT
 
 mkdir "$stage/code"
-for file in "${sources[@]}" TlsProbe.java; do
+for file in "${sources[@]}" TlsProbe.class; do
     install -m 0600 "$release/$file" "$stage/code/$file"
 done
 /usr/bin/python3 -I -B - "$stage/code" <<'PY'
@@ -43,10 +43,13 @@ import sys
 
 code = Path(sys.argv[1])
 sys.path.insert(0, str(code))
+import site_profile as site
+from java_tls import verify_probe
 from main import CONFIG
-from java_tls import compile_probe
 
-compile_probe(CONFIG, code)
+verify_probe(code)
+site.configure(CONFIG)
+site.inspect(site.CLIENTS[0])
 PY
 for unit in "${units[@]}"; do
     install -m 0600 "$release/$unit" "$stage/$unit"
