@@ -71,7 +71,7 @@ elif role == "docker":
     elif "pg_dump" in args:
         assert '--exclude-table-data="fixture"."sessions"' in args
         print("-- PostgreSQL database dump complete")
-    elif "etcdctl" in args:
+    elif args[2:4] == ["sh", "-c"] and "etcdctl endpoint status -w json" in args[4]:
         output([{"Status": {"dbSize": 8192}}])
     elif "snapshot" in args:
         sys.stdout.buffer.write(bytes(16) + bytes.fromhex("edda0ced02000000") + bytes(8168))
