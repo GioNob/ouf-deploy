@@ -19,7 +19,7 @@ class PartialStop(unittest.TestCase):
         self.enterContext(patch.object(pipeline, "r3_window", return_value={"window": "approved"}))
         self.enterContext(patch.object(pipeline, "check_r3_window", return_value=300))
         self.enterContext(patch("semantic_identity_v25.semantic_command", side_effect=self.nft))
-        self.origin = store.Journal(self.root / mandate.PARTIAL_STOP_RUN).path
+        self.origin = store.Journal(self.root / "81000002004").path
         self.cids = {"adapter": "a" * 64, "southbound": "b" * 64}
         self.tables = {role: "ouf_r3_" + role for role in self.cids}
         self.sup = {"statusPath": self.root / "supervisor", "coordinator": {
@@ -29,23 +29,32 @@ class PartialStop(unittest.TestCase):
                     "roleTables": list(self.tables.values()), "roleCids": list(self.cids.values()),
                     "installRoot": "/r3", "originalProfile": {"containerName": "semantic"}, "queue": {},
                     "retainedName": "retained", "failedName": "failed"}
-        self.current = {"authorization": {"sequence": 38, "decision": "OPERATE", "sha256": "1" * 64},
+        self.current = {"authorization": {"sequence": 61, "decision": "OPERATE", "sha256": "1" * 64},
                         "configurationSha256": "2" * 64, "lease": dict(pipeline.PARTIAL_STOP_CLOSED),
                         "supervisor": {"state": "WAITING", "reason": "EPOCH_NOT_LIVE",
                                        "unit": {"ActiveState": "active", "SubState": "running", "NRestarts": 0}},
                         "tables": {role: {"tableName": name, "inet": role == "adapter", "bridge": False}
                                    for role, name in self.tables.items()}, "candidates": {}}
         for role, cid in self.cids.items():
-            self.current["candidates"][role] = {"cid": cid, "epoch": {"epoch": 41, "bootId": "boot"},
+            self.current["candidates"][role] = {"cid": cid, "epoch": {"epoch": 121, "bootId": "boot"},
                                                "docker": {"StartedAt": "time"}}
             self.set_role(role, "STARTED" if role == "adapter" else "FAILED")
         store.save(self.root / "forward-stage", {"run": self.origin.name})
         store.save(self.root / "lease", {**self.current["lease"], "generation": 12})
         store.save(self.root / "supervisor", self.current["supervisor"])
         claim = self.plan_row()
-        store.save(self.origin / "plan", {"sequence": 38})
-        store.save(self.origin / "sign.review", {"request": dict(run=self.origin.name, phase="sign",
-                                                                 direction="forward", release="next")})
+        request = dict(run=self.origin.name, attempt="1", commit="c" * 40, direction="forward",
+                       release="next", queue="empty")
+        first = {"head": 60, "sequence": 61, "profileSha256": mandate.digest(self.cfg),
+                 "intent": mandate.intent(request), "authority": "authority"}
+        parent = mandate.digest(first)
+        stage = {"parent": parent, "issue": None, "cid": "e" * 64}
+        store.save(self.origin / "plan", first)
+        store.save(self.origin / "stage", stage)
+        store.save(self.root / "forward", {"run": self.origin.name, "plan": parent})
+        store.save(self.origin / "create.receipt", {"result": stage["cid"]})
+        for phase, stamp in (("apply", parent), ("sign", mandate.digest(stage))):
+            store.save(self.origin / (phase + ".review"), {"request": dict(request, phase=phase, digest=stamp)})
         store.save(self.origin / "failure-stop.claim", claim)
         self.stamp = mandate.digest(claim)
         store.save(self.origin / "failure-stop.failure", {"planSha256": self.stamp, "reason": "RENEWAL_TIMEOUT"})
@@ -55,7 +64,7 @@ class PartialStop(unittest.TestCase):
         self.planned = {}
         self.collision_requests = 0
         self.clear_residue = True
-        self.enterContext(patch.object(runbooks.Books, "binding", return_value=Path("stop-38")))
+        self.enterContext(patch.object(runbooks.Books, "binding", return_value=Path("stop-61")))
         self.book_invoke = self.enterContext(patch.object(runbooks.Books, "invoke", side_effect=self.invoke_book))
         self.wait_renewal = self.enterContext(patch.object(runbooks.Books, "wait_renewal"))
 
@@ -71,10 +80,11 @@ class PartialStop(unittest.TestCase):
 
     def plan_row(self):
         return dict(status="PLAN_READY", action="stop", planSha256="3" * 64, installRoot=self.cfg["installRoot"],
+                    outputDirectory=str(self.root / "native-stop"),
                     observation=copy.deepcopy(self.current), lastObservation=copy.deepcopy(self.current))
 
     def invoke_book(self, path, argv, env, approved):
-        self.assertEqual((path.name, env["AZIONE"]), ("stop-38", "stop"))
+        self.assertEqual((path.name, env["AZIONE"]), ("stop-61", "stop"))
         if argv[0] == "apply":
             if self.current != self.planned[approved]:
                 row = dict(status="HELD", reason="R3_PLAN_DIGEST_CHANGED", action="stop", doNotRerunApply=False,
@@ -101,7 +111,7 @@ class PartialStop(unittest.TestCase):
         req = {**self.req, **fields}
         req.setdefault("digest", mandate.intent(req))
         cutover = pipeline.Cutover(self.cfg, self.root, req)
-        self.enterContext(patch.object(cutover, "current_version", return_value=38))
+        self.enterContext(patch.object(cutover, "current_version", return_value=61))
         self.enterContext(patch.object(cutover, "authority", return_value="authority"))
         self.enterContext(patch.object(cutover, "supervisor", return_value=self.sup))
         self.enterContext(patch.object(cutover.engine, "inspect", side_effect=lambda cid: {
@@ -111,12 +121,15 @@ class PartialStop(unittest.TestCase):
     def test_only_live_adapter_stops_and_return_uses_reconciliation(self):
         started = self.cutover()
         plan = started.execute_phase("plan review")
-        self.assertEqual(plan["compensation"], {"run": self.origin.name, "claimSha256": self.stamp, "head": 38,
-                                              "epoch": 41, "cids": self.cids, "stopRoles": ["adapter"]})
+        proof = {"books": [], "unsubmitted": self.stamp, "proof": store.read(self.origin / "failure-stop.failure")}
+        self.assertEqual(plan["compensation"], {"run": self.origin.name, "claimSha256": self.stamp, "head": 61,
+                                              "epochs": {"adapter": 121, "southbound": 121}, "claim": "failure-stop",
+                                              "cids": self.cids, "stopRoles": ["adapter"],
+                                              "zeroStop": mandate.digest(proof)})
         self.assertEqual(self.submissions, [])
         returning = self.cutover(direction="return", run="124")
         with self.assertRaisesRegex(mandate.Held, "PARTIAL_STOP_RECONCILIATION_REQUIRED"):
-            returning.partial_stop_return(38)
+            returning.partial_stop_return(61)
         result = self.cutover(phase="apply", digest=plan["digest"]).execute_phase("apply review")
         self.assertEqual(result["status"], "RECONCILED")
         self.assertEqual(self.submissions, [self.cids["adapter"]])
@@ -124,10 +137,70 @@ class PartialStop(unittest.TestCase):
         self.assertEqual(store.read(self.root / "lease"), {**pipeline.PARTIAL_STOP_CLOSED, "generation": 12})
         self.assertEqual(mandate.digest(store.read(self.origin / "failure-stop.claim")), self.stamp)
         self.assertFalse((self.origin / "failure-stop.receipt").exists())
-        self.assertEqual(returning.partial_stop_return(38), {"failureStopReconciliation": result["digest"]})
+        self.assertEqual(returning.partial_stop_return(61), {"failureStopReconciliation": result["digest"]})
         self.current["tables"]["southbound"]["bridge"] = True
         with self.assertRaisesRegex(mandate.Held, "ROLE_TABLES_PRESENT"):
-            returning.partial_stop_return(38)
+            returning.partial_stop_return(61)
+
+    def test_initial_return_stop_recovers_after_effect_before_receipt(self):
+        from interruption_sweep import ProcessLost
+
+        claim = store.read(self.origin / "failure-stop.claim")
+        (self.origin / "failure-stop.claim").unlink()
+        request = dict(run=self.origin.name, attempt="1", commit="c" * 40, direction="return",
+                       release="next", queue="empty")
+        first = {"head": 61, "sequence": 62, "stop": claim, "profileSha256": mandate.digest(self.cfg),
+                 "intent": mandate.intent(request), "authority": "authority"}
+        parent = mandate.digest(first)
+        store.save(self.origin / "plan", first, replace=True)
+        store.save(self.root / "return", {"run": self.origin.name, "plan": parent})
+        store.save(self.origin / "apply.review", {"request": dict(request, phase="apply", digest=parent)}, replace=True)
+        store.save(self.origin / "stop.claim", claim)
+        store.save(self.origin / "stop-fence", {"planSha256": mandate.digest(claim)})
+        plan = self.cutover().execute_phase("plan")
+        self.assertEqual(plan["compensation"]["claim"], "stop")
+        save = store.save
+
+        def lose_after_stop(path, row, **kw):
+            if path.name == "stop-compensation.receipt":
+                raise ProcessLost()
+            return save(path, row, **kw)
+
+        with patch.object(store, "save", side_effect=lose_after_stop), self.assertRaises(ProcessLost):
+            self.cutover(phase="apply", digest=plan["digest"]).execute_phase("approved")
+        self.assertEqual(self.submissions, [self.cids["adapter"]])
+        self.assertFalse((self.origin / "stop.reconciliation").exists())
+        replacement = self.cutover(run="125").execute_phase("new plan")
+        self.assertEqual(self.cutover(run="125", phase="apply", digest=replacement["digest"])
+                         .execute_phase("approved")["status"], "RECONCILED")
+        self.assertEqual(self.submissions, [self.cids["adapter"]])
+        with self.assertRaisesRegex(mandate.Held, "PARTIAL_STOP_TRANSACTION_DRIFT"):
+            self.cutover(run="126").execute_phase("already reconciled")
+
+    def test_initial_stop_cut_before_submission_proves_zero(self):
+        (self.origin / "failure-stop.claim").unlink()
+        self.set_role("southbound", "STARTED")
+        self.current["lease"] = {"state": "LEASE_READY", "leaseAuthorized": True}
+        self.current["supervisor"]["state"] = "ACTIVE"
+        claim = {**self.plan_row(), "outputDirectory": str(self.root / "no-native-output")}
+        first = store.read(self.origin / "plan")
+        first.update(head=61, sequence=62, stop=claim)
+        parent = mandate.digest(first)
+        apply = store.read(self.origin / "apply.review")
+        apply["request"]["digest"] = parent
+        store.save(self.origin / "plan", first, replace=True)
+        store.save(self.origin / "apply.review", apply, replace=True)
+        store.save(self.root / "forward", {"run": self.origin.name, "plan": parent}, replace=True)
+        store.save(self.origin / "stop.claim", claim)
+        self.req["claimSha256"] = stamp = mandate.digest(claim)
+        with self.assertRaisesRegex(mandate.Held, "PARTIAL_STOP_ZERO_EFFECT_UNPROVEN"):
+            self.cutover(run="125").execute_phase("plan")
+        store.save(self.origin / "stop-fence", {"planSha256": stamp})
+        planned = self.cutover(run="126").execute_phase("new plan")
+        applied = self.cutover(run="126", phase="apply", digest=planned["digest"])
+        self.assertEqual(applied.execute_phase("approved")["status"], "STOP_NOT_EXECUTED")
+        self.assertTrue(self.cutover(direction="forward", run="127").stop_unattempted(self.origin.name))
+        self.assertEqual(self.submissions, [])
 
     def test_both_running_are_held(self):
         self.set_role("southbound", "STARTED")
@@ -140,7 +213,7 @@ class PartialStop(unittest.TestCase):
         self.current["tables"]["southbound"].update(inet=True, bridge=True)
         failed = self.current["candidates"]["southbound"]
         failed["epoch"]["failure"] = "TWO_PHASE_BROKER_DENIED"
-        failed["denials"] = [{"epoch": 41, "mode": "prepare", "reason": "COMMON_LOCK_TIMEOUT"}]
+        failed["denials"] = [{"epoch": 121, "mode": "prepare", "reason": "COMMON_LOCK_TIMEOUT"}]
         self.current["candidates"]["adapter"]["docker"]["Pid"] = 1229204
         claim = self.plan_row()
         store.save(self.origin / "failure-stop.claim", claim, replace=True)
@@ -211,7 +284,7 @@ class PartialStop(unittest.TestCase):
         self.failed_tables()
         self.clear_residue = False
         plan = self.cutover().execute_phase("plan review")
-        with self.assertRaisesRegex(mandate.Held, "PARTIAL_STOP_COHORT_DRIFT"):
+        with self.assertRaisesRegex(mandate.Held, "PARTIAL_STOP_READBACK_DRIFT"):
             self.cutover(phase="apply", digest=plan["digest"]).execute_phase("apply review")
         self.assertFalse((self.origin / "failure-stop.reconciliation").exists())
 
@@ -227,7 +300,7 @@ class PartialStop(unittest.TestCase):
 
     def test_original_claim_mismatch_is_held(self):
         planned = self.cutover().execute_phase("plan review")
-        with self.assertRaisesRegex(mandate.Held, "PARTIAL_STOP_CLAIM_DRIFT"):
+        with self.assertRaisesRegex(mandate.Held, "RECOVERY_CLAIM_DRIFT"):
             self.cutover(phase="apply", digest=planned["digest"], claimSha256="0" * 64).execute_phase("review")
         self.assertEqual(self.submissions, [])
 
@@ -235,7 +308,7 @@ class PartialStop(unittest.TestCase):
         planned = self.cutover().execute_phase("plan review")
         claim = self.origin / "failure-stop.claim"
         store.save_bytes(claim, claim.read_bytes() + b"\n", replace=True)
-        with self.assertRaisesRegex(mandate.Held, "PARTIAL_STOP_CLAIM_DRIFT"):
+        with self.assertRaisesRegex(mandate.Held, "RECOVERY_CLAIM_DRIFT"):
             self.cutover(phase="apply", digest=planned["digest"]).execute_phase("review")
 
     def test_second_role_starting_after_review_blocks_stop(self):
@@ -250,6 +323,24 @@ class PartialStop(unittest.TestCase):
         store.save(self.origin / "failure-stop-compensation.claim", {"run": "122", "planSha256": "4" * 64})
         with self.assertRaisesRegex(mandate.Held, "PARTIAL_STOP_OUTCOME_REQUIRES_RECONCILIATION"):
             self.cutover().execute_phase("plan review")
+        self.assertEqual(self.submissions, [])
+
+    def test_original_stop_may_be_pending_at_unchanged_pid(self):
+        claim = store.read(self.origin / "failure-stop.claim")
+        (self.origin / "failure-stop.failure").unlink()
+        Path(claim["outputDirectory"]).mkdir()
+        self.assertEqual(self.current["candidates"]["adapter"], claim["observation"]["candidates"]["adapter"])
+        with self.assertRaisesRegex(mandate.Held, "PARTIAL_STOP_ZERO_EFFECT_UNPROVEN"):
+            self.cutover().execute_phase("plan review")
+        self.assertEqual(self.submissions, [])
+        self.assertFalse((self.origin / "failure-stop-compensation.claim").exists())
+
+    def test_apply_rechecks_original_stop_outcome(self):
+        plan = self.cutover().execute_phase("plan review")
+        claim = store.read(self.origin / "failure-stop.claim")
+        Path(claim["outputDirectory"]).mkdir()
+        with self.assertRaisesRegex(mandate.Held, "PARTIAL_STOP_ZERO_EFFECT_UNPROVEN"):
+            self.cutover(phase="apply", digest=plan["digest"]).execute_phase("apply review")
         self.assertEqual(self.submissions, [])
 
     def test_apply_requires_live_lease_to_remain_quiesced(self):
@@ -274,7 +365,7 @@ class PartialStop(unittest.TestCase):
         self.current["tables"]["adapter"]["inet"] = False
         plan = self.cutover().execute_phase("plan review")
         self.current["supervisor"]["unit"]["SubState"] = "exited"
-        with self.assertRaisesRegex(mandate.Held, "PARTIAL_STOP_SUPERVISOR_NOT_RUNNING"):
+        with self.assertRaisesRegex(mandate.Held, "PARTIAL_STOP_NOOP_DRIFT"):
             self.cutover(phase="apply", digest=plan["digest"]).execute_phase("apply review")
         self.assertFalse((self.origin / "failure-stop.reconciliation").exists())
         self.assertEqual(self.submissions, [])
@@ -288,14 +379,14 @@ class PartialStop(unittest.TestCase):
                 row = self.current["candidates"][role]["epoch"]
                 row["epoch"] = 42
                 with self.assertRaisesRegex(mandate.Held, "PARTIAL_STOP_EPOCH_DRIFT"):
-                    returning.initial_r3_action(self.sup, 38)
-                row["epoch"] = 41
+                    returning.initial_r3_action(self.sup, 61)
+                row["epoch"] = 121
 
     def test_return_apply_rereads_both_epochs_after_plan(self):
         plan = self.cutover().execute_phase("plan review")
         self.cutover(phase="apply", digest=plan["digest"]).execute_phase("apply review")
         returning = self.cutover(direction="return", run="124")
-        kind, binding = returning.initial_r3_action(self.sup, 38)
+        kind, binding = returning.initial_r3_action(self.sup, 61)
         self.assertEqual(kind, "start")
         applying = self.cutover(direction="return", run="124", phase="apply")
         for role in self.cids:
@@ -303,14 +394,14 @@ class PartialStop(unittest.TestCase):
                 row = self.current["candidates"][role]["epoch"]
                 row["epoch"] = 42
                 with self.assertRaisesRegex(mandate.Held, "PARTIAL_STOP_EPOCH_DRIFT"):
-                    applying.stage_supervisor({"installed": 38, **binding}, 38)
-                row["epoch"] = 41
+                    applying.stage_supervisor({"installed": 61, **binding}, 61)
+                row["epoch"] = 121
 
     def test_return_recovery_rechecks_epochs_before_reusing_previous_plan(self):
         plan = self.cutover().execute_phase("plan review")
         result = self.cutover(phase="apply", digest=plan["digest"]).execute_phase("apply review")
         prior = store.Journal(self.root / "124").path
-        previous = {"failureStopReconciliation": result["digest"], "head": 38, "sequence": 39,
+        previous = {"failureStopReconciliation": result["digest"], "head": 61, "sequence": 39,
                     "profileSha256": mandate.digest(self.cfg), "authority": "authority"}
         store.save(prior / "plan", previous)
         store.save(self.root / "return", {"run": prior.name, "plan": mandate.digest(previous)})
@@ -320,7 +411,7 @@ class PartialStop(unittest.TestCase):
         for replan in (returning.restore_plan, returning.resume_gated):
             with self.subTest(replan=replan.__name__):
                 with self.assertRaisesRegex(mandate.Held, "PARTIAL_STOP_EPOCH_DRIFT"):
-                    replan(38)
+                    replan(61)
 
     def test_zero_request_collision_requires_new_review_and_allows_approved_replacement(self):
         plan = self.cutover().execute_phase("plan review")

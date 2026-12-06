@@ -41,6 +41,16 @@ def issued_probe_inputs(home, install_root, version):
     return {"C_R3_INPUTS": path, "C_R3_INPUTS_SHA256": issued_inputs_sha256(path)}
 
 
+def semantic_t2_probe_inputs(home, install_root, version):
+    work = home / f"semantic-t2-{version}"
+    metadata = read(work / "metadata.json")
+    head = read(Path(install_root) / "authorization" / f"{version}.json")
+    need(head["sequence"] == version and metadata["issuedAt"] == head["issuedAt"],
+         "C_R3_ISSUANCE_UNPROVEN")
+    path = str(work / "inputs.json")
+    return {"C_R3_INPUTS": path, "C_R3_INPUTS_SHA256": issued_inputs_sha256(path)}
+
+
 def issued_inputs_sha256(path):
     path = Path(path)
     for parent in path.parents:
@@ -84,9 +94,9 @@ class Books:
         return path
 
     def invoke(self, path, argv, env, approved):
-        command = ["/bin/bash", str(path), *argv]
+        command = book_command(path, argv)
         options = {"cwd": self.home, "env": env, "stdin": subprocess.DEVNULL,
-                   "stdout": subprocess.PIPE, "stderr": subprocess.DEVNULL}
+                   "stdout": subprocess.PIPE, "stderr": subprocess.DEVNULL, **dispatch_lock_options()}
         if not approved or self.guard is None:
             return subprocess.run(command, **options, timeout=1200)
         started = time.monotonic()
@@ -113,11 +123,22 @@ class Books:
         env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": str(self.home), "LC_ALL": "C"}
         if op in ("start", "stop"):
             env["AZIONE"] = op
+        t2 = self.cfg.get("semanticT2Base", {}).get("books") if version in (41, 42) else None
+        if t2 and op in ("issue", "upgrade"):
+            env.update(OUF_R3_T2_DELIVERY=t2["delivery"], OUF_R3_T2_PYTHON=str(bound(t2["python"])),
+                       OUF_R3_T2_PYTHON_SHA256=t2["python"]["sha256"], OUF_R3_T2_SITE=str(bound(t2["site"])),
+                       OUF_R3_T2_SITE_SHA256=t2["site"]["sha256"])
+        if op == "start" and version in (40, 41, 42) and "semanticT2Base" in self.cfg:
+            base = self.cfg["semanticT2Base"]
+            env.update(OUF_R3_D042_RESULT=str(bound(base["d042"])),
+                       OUF_R3_D042_SHA256=base["d042"]["sha256"],
+                       OUF_R3_VOLATILE_SOURCE=base["volatileSource"])
         if op == "probe":
             for key in ("C_R3_INPUTS", "C_R3_INPUTS_SHA256", "C_INSTALLATION_PROFILE",
                         "C_INSTALLATION_PROFILE_SHA256"):
                 env[key] = self.cfg["probe"][key]
-            inputs = issued_probe_inputs(self.probe_source or self.home, self.cfg["installRoot"], version)
+            read_inputs = semantic_t2_probe_inputs if t2 and self.probe_source else issued_probe_inputs
+            inputs = read_inputs(self.probe_source or self.home, self.cfg["installRoot"], version)
             need(self.probe_source is None or inputs, "C_R3_ISSUANCE_UNPROVEN")
             env.update(inputs)
             env["C_PROBE_STATE"] = str(self.home / f".ouf-c-probe-v{version}-state")
@@ -239,3 +260,17 @@ def stop_digest_changed(returncode, row):
     return (returncode == 1 and row.get("status") == "HELD"
             and row.get("reason") == "R3_PLAN_DIGEST_CHANGED" and row.get("doNotRerunApply") is False
             and row.get("outputCreated", False) is False and type(requests) is int and requests == 0)
+
+
+def dispatch_lock_options():
+    from r3_namespace_recovery import dispatch_lock_options as inherited_lock
+
+    return inherited_lock()
+
+
+def book_command(path, argv):
+    if dispatch_lock_options():
+        # Keep a process holding the inherited descriptor while the book
+        # waits for commands such as sudo that close nonstandard descriptors.
+        return ["/bin/bash", "-c", '/bin/bash "$@"; exit $?', "ouf-a2-book", str(path), *argv]
+    return ["/bin/bash", str(path), *argv]

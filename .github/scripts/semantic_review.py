@@ -51,19 +51,23 @@ def compensation_details(result):
         details = stale_task_details(result)
     elif "namespaceCleanup" in compensation:
         details = namespace_recovery_details(result)
-    else:
-        details = []
-    if "compensation" in result and "namespaceCleanup" not in result["compensation"]:
-        scope = result["compensation"]
-        details.extend([f"Run originale {scope['run']}", f"SHA-256 di failure-stop.claim {scope['claimSha256']}",
-                        f"Testa OPERATE {scope['head']} · epoca {scope['epoch']}"])
+    elif "zeroEffects" in compensation:
+        details = [f"Run {compensation['run']} · SHA-256 di start.claim {compensation['claimSha256']}",
+                   f"Testa OPERATE {compensation['head']} · zero effetti verificati"]
+    elif compensation:
+        scope = compensation
+        epochs = ", ".join(f"{r} {n}" for r, n in sorted(scope["epochs"].items()))
+        details = [f"Run {scope['run']} · SHA-256 di {scope['claim']}.claim {scope['claimSha256']}",
+                   f"Testa OPERATE {scope['head']} · epoche {epochs}"]
         details.extend(f"CID {role} {cid}" for role, cid in sorted(scope["cids"].items()))
         if scope["stopRoles"]:
-            details.append(f"Lo stop R3 del solo {scope['stopRoles'][0]} preserva il lease QUIESCED/false")
+            details.append(f"Stop R3 dei ruoli {', '.join(scope['stopRoles'])} con lease QUIESCED/false")
         else:
             details.append("Verifica della coppia ferma e registrazione della ricevuta")
-        if result.get("status") == "RECONCILED":
-            details.append(f"Ricevuta RECONCILED · SHA-256 {result['digest']}")
+    else:
+        details = []
+    if result.get("status") == "RECONCILED" and "namespaceCleanup" not in compensation:
+        details.append(f"Ricevuta RECONCILED · SHA-256 {result['digest']}")
     return details + failed_role_details(result)
 
 
@@ -84,10 +88,12 @@ def namespace_recovery_details(result):
     scope = result["compensation"]
     proof = scope["namespaceCleanup"]
     mount = proof["mount"]
+    action = "Registrazione dello smontaggio osservato" if "namespaceRecovery" in scope else "Smontaggio"
     details = [f"Run {scope['run']} · SHA-256 di start.claim {scope['claimSha256']}",
-               f"Testa OPERATE {scope['head']} · epoche adapter 42 e southbound 41 · boot {proof['bootId']}",
-               f"Rollback verificato del run {scope['rollbackRun']} · SHA-256 {scope['rollbackSha256']}",
-               f"Umount southbound {proof['cid']} · inode {mount['namespaceInode']} · device {mount['namespaceDevice']} · mount ID {mount['mountId']}"]
+               f"Testa OPERATE {scope['head']} · epoca {proof['role']} {proof['epoch']} · boot {proof['bootId']}",
+               f"{action} del namespace {proof['role']} {proof['cid']} · inode {mount['namespaceInode']} · mount ID {mount['mountId']}"]
+    if "rollbackRun" in scope:
+        details.append(f"Rollback del run {scope['rollbackRun']} · SHA-256 {scope['rollbackSha256']}")
     if result.get("status") == "RECONCILED":
         details.append(f"Ricevuta RECONCILED · SHA-256 {result['digest']}")
     return details
@@ -104,7 +110,9 @@ def stale_task_details(result):
                f"Cancellazione del task containerd STOPPED del southbound {proof['cid']} · PID {task['pid']['pid'] if isinstance(task['pid'], dict) else task['pid']} · shim {task['shim']['pid']}",
                "Fase 2 · ctr tasks delete senza --force, tramite lo shim containerd"]
     if recovery is not None:
-        if recovery["runtimeCleanup"] is None:
+        if recovery["taskDeleted"]:
+            details[-1] = "Registrazione della cancellazione osservata"
+        elif recovery["runtimeCleanup"] is None:
             details.insert(-1, f"Fase 1 · {task['wrapper']['path']} --root {proof['runtimeRoot']} "
                                f"delete --force {proof['cid']} e verifica di runtime-cleanup.json")
         else:
@@ -120,9 +128,9 @@ def stale_task_details(result):
 
 def compensation_title(scope):
     if "taskCleanup" in scope:
-        return "Pulizia del task containerd stantio del southbound sulla testa 39"
-    if "namespaceCleanup" in scope:
-        return "Riconciliazione dello start R3 fallito sulla testa 39"
+        return f"Riconciliazione del task containerd sulla testa {scope['head']}"
+    if "namespaceCleanup" in scope or "zeroEffects" in scope:
+        return f"Riconciliazione dello start R3 sulla testa {scope['head']}"
     return "Compensazione dello stop parziale R3 del cutover Semantic T2"
 
 
@@ -132,13 +140,19 @@ def probe_retry_details(result):
         return []
     epochs = scope["epochs"]
     stop = scope["stopReconciliation"]
-    return [
-        f"Run originale {scope['run']} · SHA-256 di probe.claim {scope['claimSha256']}",
+    details = [
+        f"Run {scope['run']} · SHA-256 di probe.claim {scope['claimSha256']}",
         f"Testa OPERATE {scope['head']} · epoche southbound {epochs['southbound']} e adapter {epochs['adapter']}",
-        "Semantic #75 nella stessa generazione, readiness UP, supervisore ACTIVE, lease LEASE_READY",
-        f"Solo sonda C v39 con stato nuovo · SHA-256 book {scope['bookSha256']} · piano C {scope['bookPlanSha256']}",
-        f"Stop compensativo non eseguito · zero richieste Docker · SHA-256 failure-stop.claim {stop['claimSha256']}",
+        "Semantic nella stessa generazione, readiness UP, supervisore ACTIVE, lease LEASE_READY",
+        f"SHA-256 book C {scope['bookSha256']} · piano C {scope['bookPlanSha256']}",
         f"Claim del tentativo {scope['effect']}",
-        ("Return completato · ricevuta " + result["digest"] if result["status"] == "RETURN_COMPLETED"
-         else "P2 502 PROVIDER_UNAVAILABLE lascia il return in HELD e consente un nuovo tentativo approvato."),
     ]
+    if scope["action"] == "record-observed":
+        details.append("Registrazione del risultato C già osservato")
+    else:
+        details.append("Esecuzione della sonda C approvata")
+    if stop is not None:
+        details.append(f"Stop compensativo con zero richieste Docker · SHA-256 failure-stop.claim {stop['claimSha256']}")
+    if result["status"].endswith("_COMPLETED"):
+        details.append(f"Cutover completato · ricevuta {result['digest']}")
+    return details

@@ -451,6 +451,6 @@ class Bootstrap(unittest.TestCase):
         self.assertIn("OUF_A2_INSTALLED", cli("apply", "--plan-sha256", digest))
         current = json.loads(cli("plan"))["planSha256"]
         self.assertNotEqual(current, digest)
-        with patch("builtins.input", return_value=current), patch.object(os, "replace") as rename:
-            self.assertIn("OUF_A2_INSTALLED", cli("bootstrap"))
+        with patch.object(os, "replace") as rename:
+            self.assertIn("OUF_A2_INSTALLED", cli("bootstrap", "--plan-sha256", current))
             rename.assert_not_called()

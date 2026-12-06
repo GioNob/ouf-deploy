@@ -13,8 +13,10 @@ from functools import cached_property
 from hashlib import sha256
 from importlib.util import resolve_name
 import json
+import os
 from pathlib import Path, PurePosixPath
 import re
+import runpy
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -60,7 +62,7 @@ def current_books():
     for action in ("issue", "upgrade"):
         versioned = re.compile(rf"r3-{action}-v([0-9]+)\.sh")
         _, latest = max((int(match[1]), path) for path in RUNBOOK_DIR.glob(f"r3-{action}-v*.sh")
-                        if (match := versioned.fullmatch(path.name)))
+                        if (match := versioned.fullmatch(path.name)) and int(match[1]) not in (41, 42))
         paths.append(latest)
     return tuple(paths)
 
@@ -93,7 +95,8 @@ class GitSources:
 @contextmanager
 def git_sources(revision):
     with subprocess.Popen(["git", "cat-file", "--batch"], cwd=ROOT,
-                          stdin=subprocess.PIPE, stdout=subprocess.PIPE) as process:
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          env={**os.environ, "GIT_NO_LAZY_FETCH": "1", "GIT_NO_REPLACE_OBJECTS": "1"}) as process:
         try:
             yield GitSources(revision, process)
         finally:
@@ -221,9 +224,9 @@ def replace_once(pattern, replacement, text):
     return result
 
 
-def render(sources, texts):
+def render(sources, texts, extra_entries=()):
     closure = ImportClosure(sources)
-    roots = FILE_ENTRIES | DATA_INPUTS | declared_inputs(closure)
+    roots = FILE_ENTRIES | DATA_INPUTS | declared_inputs(closure) | set(extra_entries)
     boot_roots = {AUTOSTART_ENTRY}
     for name, text in texts.items():
         entries = boot_roots if name == AUTOSTART else roots
@@ -251,12 +254,78 @@ def render(sources, texts):
     return result
 
 
+class OverlaySources:
+    def __init__(self, base, overrides):
+        self.base, self.overrides = base, overrides
+        self.revision = base.revision
+        self.paths = base.paths | overrides.keys()
+
+    def read(self, path):
+        return self.overrides[path] if path in self.overrides else self.base.read(path)
+
+
+def semantic_t2_books(base):
+    """Use the same import closure renderer with the sealed D-115 variant."""
+    stage = runpy.run_path(str(ROOT / 'scripts/stage-r3-v40-adapter-controllers.py'))
+    pins = json.loads(stage['PINS'].read_bytes())
+    for path, spec in pins['controllers'].items():
+        stage['check_lf'](base.read(path), path, spec['baseSha256'])
+    for path, digest in pins['sources'].items():
+        stage['check_lf'](base.read(path), path, digest)
+    variant = runpy.run_path(str(ROOT / 'scripts/semantic_t2_book_sources.py'))['variant']
+    replacements = variant(stage['candidate_sources']())
+    entry = 'scripts/semantic-t2-r3-book.py'
+    additions = (entry, 'tools/semantic_provider_r3/semantic_t2.py')
+    for name in additions:
+        replacements[name] = (ROOT / name).read_bytes().replace(b'\r\n', b'\n')
+    sources = OverlaySources(base, replacements)
+    names = ('r3-operate.sh', 'r3-issue-v40.sh', 'r3-upgrade-v40.sh')
+    texts = {name: (RUNBOOK_DIR / name).read_text(encoding='utf-8') for name in names}
+    rendered = render(sources, texts, extra_entries=(entry,))
+    paths = dict(FETCH.findall(rendered['r3-operate.sh']))
+    manifest_raw = ''.join(f'{digest}  {path}\n' for path, digest in sorted(paths.items())).encode('ascii')
+    delivery = {path: sources.read(path) for path in paths}
+    delivery['SHA256SUMS'] = manifest_raw
+    template = (RUNBOOK_DIR / 'r3-semantic-t2.sh.in').read_text(encoding='utf-8')
+    books = {}
+    for sequence in (41, 42):
+        for operation in ('issue', 'upgrade'):
+            name = f'r3-{operation}-v{sequence}.sh'
+            books[name] = (template.replace('@SOURCE_COMMIT@', base.revision)
+                           .replace('@MANIFEST_SHA256@', sha256(manifest_raw).hexdigest())
+                           .replace('@SEQUENCE@', str(sequence)).replace('@OPERATION@', operation)).encode('utf-8')
+    return books, delivery
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("commit", help="full reviewed source commit SHA")
+    parser.add_argument('--semantic-t2', action='store_true', help='render only the four Semantic T2 books')
+    parser.add_argument('--delivery', type=Path, help='new directory for the Semantic T2 controller closure')
     args = parser.parse_args()
     if not re.fullmatch(r"[0-9a-f]{40}", args.commit) or args.commit == "0" * 40:
         parser.error("a nonzero 40-digit commit SHA is required")
+    if args.delivery and not args.semantic_t2:
+        parser.error('--delivery requires --semantic-t2')
+    if args.semantic_t2:
+        with git_sources(args.commit) as sources:
+            books, delivery = semantic_t2_books(sources)
+        if args.delivery:
+            args.delivery.mkdir(mode=0o700)
+            for name, raw in delivery.items():
+                path = args.delivery / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(raw)
+        pins = {}
+        for name, raw in books.items():
+            (RUNBOOK_DIR / name).write_bytes(raw)
+            digest = sha256(raw).hexdigest()
+            role = re.fullmatch(r'r3-(issue|upgrade)-v(41|42)\.sh', name)
+            pins[f'{role[1]}-{role[2]}'] = {'sourceCommit': args.commit, 'sha256': digest}
+            print(f'{digest}  {name}')
+        (RUNBOOK_DIR / 'r3-runbook-pins-v41-v42.json').write_text(
+            json.dumps(pins, sort_keys=True, indent=2) + '\n', encoding='ascii', newline='\n')
+        return
     paths = (*current_books(), RUNBOOK_DIR / AUTOSTART)
     texts = {path.name: path.read_text(encoding="utf-8") for path in paths}
     with git_sources(args.commit) as sources:
