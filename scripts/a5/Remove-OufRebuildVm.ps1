@@ -44,13 +44,33 @@ if ($vm -and ($vm.Name -ne $VmName -or $vm.Notes -ne "OUF A5 $($state.RunId)")) 
     throw 'The installed VM does not match the recorded run and VM ID.'
 }
 $prefix = $run + [IO.Path]::DirectorySeparatorChar
+function Assert-A5PathOutsideWorkspace {
+    param([string]$Path)
+
+    if ($Path -and ($Path -eq $run -or
+        $Path.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase))) {
+        throw 'Another VM uses the deletion target.'
+    }
+}
+
 foreach ($other in $vms | Where-Object { $_.Id.ToString() -ne $state.VmId }) {
     $paths = @($other.Path, $other.ConfigurationLocation, $other.CheckpointFileLocation) +
-        @(Get-VMHardDiskDrive -VM $other | Select-Object -ExpandProperty Path) +
         @(Get-VMDvdDrive -VM $other | Select-Object -ExpandProperty Path)
     foreach ($path in $paths) {
-        if ($path -and ($path -eq $run -or $path.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase))) {
-            throw 'Another VM uses the deletion target.'
+        Assert-A5PathOutsideWorkspace $path
+    }
+    foreach ($drive in Get-VMHardDiskDrive -VM $other) {
+        $visited = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        $path = $drive.Path
+        while ($path) {
+            $path = [IO.Path]::GetFullPath($path)
+            Assert-A5PathOutsideWorkspace $path
+            if (-not $visited.Add($path)) { throw 'Another VM has a cyclic VHD chain.' }
+            $vhd = Get-VHD -Path $path -ErrorAction Stop
+            if (-not $vhd -or ($vhd.VhdType -eq 'Differencing' -and -not $vhd.ParentPath)) {
+                throw 'The VHD chain of another VM could not be verified.'
+            }
+            $path = $vhd.ParentPath
         }
     }
 }

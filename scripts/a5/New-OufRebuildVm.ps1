@@ -102,7 +102,7 @@ try {
     $userData = @"
 #cloud-config
 users:
-  - name: $GuestUser
+  - name: "$GuestUser"
     shell: /bin/bash
     lock_passwd: true
     sudo: 'ALL=(ALL) NOPASSWD:ALL'
