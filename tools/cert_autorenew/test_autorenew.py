@@ -8,9 +8,11 @@ from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
 import certs
+import java_tls
 import main
 import probes
 import site_profile as site
+from common import Held
 
 
 NOW = datetime(2026, 12, 6, tzinfo=timezone.utc)
@@ -19,6 +21,36 @@ OPENSSL = shutil.which("openssl")
 
 def observation(leaf, ca):
     return "a" * 64, NOW + timedelta(days=leaf), NOW + timedelta(days=ca)
+
+
+class ProbeCompilerTest(unittest.TestCase):
+    def test_compiles_only_in_the_attested_client_image_and_checks_java_8_header(self):
+        row = dict(image="sha256:" + "a" * 64, uid=10003, java="/opt/java/openjdk/bin/java")
+        probe = b"source"
+        java8 = bytes.fromhex("cafebabe00000034") + b"class"
+        java21 = bytes.fromhex("cafebabe00000041") + b"class"
+        with TemporaryDirectory() as tmp:
+            code = Path(tmp)
+            profile = code / "site.json"
+            (code / "TlsProbe.java").write_bytes(probe)
+            with patch.multiple(site, create=True, CLIENTS=[row], configure=Mock(), inspect=Mock()), \
+                    patch.object(java_tls, "docker", side_effect=[Mock(stdout=java21), Mock(stdout=java8)]) as docker:
+                with self.assertRaisesRegex(Held, "PROBE_JAVA_8_BYTECODE_REQUIRED"):
+                    java_tls.compile_probe(profile, code)
+                self.assertFalse((code / "TlsProbe.class").exists())
+                java_tls.compile_probe(profile, code)
+                site.configure.assert_called_with(profile)
+                site.inspect.assert_called_with(row)
+            self.assertEqual((code / "TlsProbe.class").read_bytes(), java8)
+            command = docker.call_args.args
+            self.assertEqual(command[:2], ("PROBE_COMPILATION", "run"))
+            self.assertIn(row["image"], command)
+            self.assertIn("--network=none", command)
+            self.assertIn("--pull=never", command)
+            self.assertIn("--rm", command)
+            self.assertIn("--release 8", command[-3])
+            self.assertEqual(command[-1], "/opt/java/openjdk/bin/javac")
+            self.assertEqual(docker.call_args.kwargs["data"], probe)
 
 
 class RenewalTest(unittest.TestCase):

@@ -89,6 +89,9 @@ def validate(req, policy):
     elif req.get("operation") == "gateway-release":
         from gateway_policy import valid_request
         need("gateway" in policy and valid_request(req, common), "GATEWAY_REQUEST_SCOPE")
+    elif req.get("operation") == "seaweedfs-cert-renewal":
+        need(set(req) == common | {"operation"} and req["phase"] == "apply"
+             and req["digest"] == intent(req), "CERT_RENEWAL_REQUEST_SCOPE")
     else:
         if req.get("operation") == "vertical-mock-admin":
             from vertical_mock_admin import validate_request
@@ -144,7 +147,7 @@ def authorize(req, policy, get, state):
     if installing:
         workflow = ".github/workflows/module-install.yml"
     if req.get("operation") in (
-        "gateway-release", "vertical-mock-admin", *DATABASE_REQUESTS
+        "gateway-release", "vertical-mock-admin", "seaweedfs-cert-renewal", *DATABASE_REQUESTS
     ):
         workflow = f".github/workflows/{req['operation']}.yml"
     need(str(run["id"]) == req["run"] and run["run_attempt"] == 1
@@ -273,7 +276,8 @@ DATABASE_REQUESTS = {
 
 def protected_ref(req, policy, get, branch):
     return (branch["protected"] is True and branch["commit"]["sha"] == req["commit"]
-            and (req.get("operation") != "source-api-quota" or get("")["default_branch"] == policy["branch"]))
+            and (req.get("operation") not in ("source-api-quota", "seaweedfs-cert-renewal")
+                 or get("")["default_branch"] == policy["branch"]))
 
 
 def consume_direct_approval(req, directory, index, consume):

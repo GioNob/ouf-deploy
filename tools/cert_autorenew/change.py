@@ -5,7 +5,7 @@ from pathlib import Path
 from time import monotonic, sleep
 
 from certs import fingerprint, verify
-from common import docker, need, private_dir, reason
+from common import Held, docker, need, private_dir, reason
 from java_tls import java_pids
 from probes import STARTUP_SECONDS, accept, wait_listener
 from rotation import frame, opaque, replace, target_mode
@@ -86,16 +86,24 @@ def wait_application(row, evidence, previous_started_at):
         gated, pid, started_at = observed
         if pid > 0 and timestamp_key(started_at.encode("ascii")) > previous:
             generation = observed
-            if gated and not evidence["gateOpened"] and gate_armed(pid):
-                need(steady_frame(row, deadline) == generation, "CLIENT_START_GENERATION_CHANGED")
-                docker("CLIENT_GATE_USR1", "kill", "-s", "USR1", row["cid"], deadline=deadline)
-                evidence["gateOpened"] = True
-            if java_pids(row, deadline=deadline):
-                evidence["javaStarted"] = True
-                evidence["startedLogLine"] = started_log(row, started_at, deadline)
-                if evidence["startedLogLine"] is not None:
+            try:
+                pids = java_pids(row, deadline=deadline)
+                evidence["javaStarted"] |= bool(pids)
+                line = started_log(row, started_at, deadline)
+            except Held:
+                # Retry both reads after rechecking the generation, including during return.
+                pass
+            else:
+                if pids and line is not None:
                     need(steady_frame(row, deadline) == generation, "CLIENT_START_GENERATION_CHANGED")
+                    evidence["startedLogLine"] = line
                     return
+                if (gated and not evidence["gateOpened"] and not pids and line is None
+                        and gate_armed(pid)):
+                    need(steady_frame(row, deadline) == generation, "CLIENT_START_GENERATION_CHANGED")
+                    if gate_armed(pid):
+                        docker("CLIENT_GATE_USR1", "kill", "-s", "USR1", row["cid"], deadline=deadline)
+                        evidence["gateOpened"] = True
         remaining = deadline - monotonic()
         if remaining > 0:
             sleep(min(1, remaining))

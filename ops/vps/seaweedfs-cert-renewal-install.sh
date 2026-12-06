@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Installation book for the approved release, run from the root-owned deploy clone.
+# Installation book for the release staged by the privileged executor installer.
 set -euo pipefail
 umask 077
 export PATH=/usr/bin:/bin
@@ -11,8 +11,11 @@ if [[ $# != 1 || ! "$commit" =~ ^[0-9a-f]{40}$ || $EUID != 0 ]]; then
     exit 2
 fi
 
-book=ops/vps/seaweedfs-cert-renewal-install.sh
-component=tools/cert_autorenew
+release=$(cd -- "$(dirname -- "$0")" && pwd -P)
+if [[ "${release##*/}" != "$commit" ]]; then
+    echo 'Staged book revision does not match the approval' >&2
+    exit 2
+fi
 name=ouf-seaweedfs-cert-renewal
 dest=/opt/$name
 state=/var/lib/$name
@@ -20,7 +23,6 @@ unit_dir=/etc/systemd/system
 units=("$name.service" "$name.timer")
 sources=(main.py change.py rotation.py common.py certs.py site_profile.py probes.py java_tls.py stores.py s3get.py)
 
-git show "$commit:$book" | cmp -s - "$book"
 stage=$(mktemp -d "/opt/.$name.XXXXXXXX")
 staged_unit=
 cleanup() {
@@ -33,11 +35,21 @@ trap cleanup EXIT
 
 mkdir "$stage/code"
 for file in "${sources[@]}" TlsProbe.java; do
-    git show "$commit:$component/$file" > "$stage/code/$file"
+    install -m 0600 "$release/$file" "$stage/code/$file"
 done
-env -i PATH="$PATH" LC_ALL=C javac --release 8 -d "$stage/code" "$stage/code/TlsProbe.java"
+/usr/bin/python3 -I -B - "$stage/code" <<'PY'
+from pathlib import Path
+import sys
+
+code = Path(sys.argv[1])
+sys.path.insert(0, str(code))
+from main import CONFIG
+from java_tls import compile_probe
+
+compile_probe(CONFIG, code)
+PY
 for unit in "${units[@]}"; do
-    git show "$commit:ops/systemd/$unit" > "$stage/$unit"
+    install -m 0600 "$release/$unit" "$stage/$unit"
     if [[ -e "$unit_dir/$unit" || -L "$unit_dir/$unit" ]]; then
         [[ ! -L "$unit_dir/$unit" ]] && cmp -s "$stage/$unit" "$unit_dir/$unit" || {
             echo 'Installed unit differs from this release' >&2
@@ -71,5 +83,6 @@ done
 systemd-analyze verify "$unit_dir/${units[0]}" "$unit_dir/${units[1]}"
 systemctl daemon-reload
 systemctl enable --now "$name.timer"
+systemctl is-enabled --quiet "$name.timer"
 systemctl is-active --quiet "$name.timer"
 printf 'SEAWEEDFS_CERT_RENEWAL_INSTALLED %s\n' "$commit"

@@ -185,12 +185,14 @@ class StartupTest(unittest.TestCase):
         self.assertEqual([entry.args[-1] for entry in state.mock_calls[40:]],
                          [row["cid"] for row in site.CLIENTS])
 
-    def run_gated_change(self, rollback_failure=None, ungated=(), already_open=(), restart_errors=None):
+    def run_gated_change(self, rollback_failure=None, ungated=(), already_open=(), restart_errors=None,
+                         read_errors=()):
         clients = {row["cid"]: row["name"] for row in site.CLIENTS}
         generations, released, ready, restarting = {}, {}, set(), set()
         restart_errors = restart_errors or {}
         signals, probes_run = [], []
         stale = "2026-12-06T12:21:00.01Z"
+        failures_left = set(read_errors)
 
         def docker(label, command, *args, **kwargs):
             cid = args[0] if command == "top" else args[-1]
@@ -209,6 +211,11 @@ class StartupTest(unittest.TestCase):
             number, pid, restarted = generations.get(cid, (0, 0, self.time))
             since = f"2026-12-06T12:21:00.{number}Z"
             gated = clients[cid] not in ungated
+            read = (clients[cid], number, command)
+            if read in failures_left:
+                self.assertNotIn(cid, released)
+                failures_left.remove(read)
+                raise Held(label + "_EXIT_1")
             if command == "inspect":
                 entry = change.GATED_ENTRYPOINT if gated else ["/opt/java/openjdk/bin/java"]
                 if cid in restarting:
@@ -265,6 +272,7 @@ class StartupTest(unittest.TestCase):
             result = change.change(self.ctx, Path("window"), state, Path("backup"))
         records = [entry.kwargs for entry in self.ctx.event.call_args_list
                    if entry.args == ("client startup",)]
+        self.assertFalse(failures_left)
         return result, signals, probes_run, records
 
     def test_change_and_rollback_reopen_each_gate_before_probes(self):
@@ -285,6 +293,16 @@ class StartupTest(unittest.TestCase):
         self.assertEqual(signals, [("onboarding", 1), ("onboarding", 2)])
         self.assertTrue(all(not row["gateOpened"] and row["javaStarted"] and row["startedLogLine"]
                             for row in records if row["client"] == "udp"))
+
+    def test_return_retries_top_and_logs_before_signaling_and_checks_fresh_started(self):
+        errors = [("onboarding", 2, command) for command in ("top", "logs")]
+        result, signals, checks, records = self.run_gated_change(read_errors=errors)
+        self.assertEqual(result, ("ROLLED_BACK", "POST_CHANGE_PROBE_FAILED"))
+        self.assertEqual(signals, [(client, generation) for generation in (1, 2)
+                                   for client in APPLICATIONS])
+        self.assertEqual(len(checks), 5)
+        self.assertEqual(records[-2]["startedLogLine"], {"application": APPLICATIONS["onboarding"],
+                                                        "time": "2026-12-06T12:21:00.2Z"})
 
     def test_gate_already_open_checks_new_java_and_started_log_immediately(self):
         result, signals, checks, records = self.run_gated_change(already_open=tuple(APPLICATIONS))
@@ -419,7 +437,7 @@ class TransientInspectTest(unittest.TestCase):
                 patch.object(change, "gate_armed", return_value=True), \
                 patch.object(change, "docker", side_effect=fake_docker), \
                 patch.object(change, "java_pids", side_effect=lambda *a, **k: next(java_calls, [7])), \
-                patch.object(change, "started_log", return_value={"application": "X", "time": "t"}), \
+                patch.object(change, "started_log", side_effect=[None, {"application": "X", "time": "t"}]), \
                 patch.object(change, "sleep"):
             change.wait_application({"cid": "c"}, evidence, "2026-12-06T13:00:00Z")
         self.assertTrue(evidence["gateOpened"])
@@ -444,7 +462,7 @@ class TransientConfirmTest(unittest.TestCase):
                 patch.object(change, "gate_armed", return_value=True), \
                 patch.object(change, "docker", side_effect=lambda label, *a, **k: killed.append(a)), \
                 patch.object(change, "java_pids", side_effect=lambda *a, **k: next(java_calls, [7])), \
-                patch.object(change, "started_log", return_value={"application": "X", "time": "t"}), \
+                patch.object(change, "started_log", side_effect=[None, {"application": "X", "time": "t"}]), \
                 patch.object(change, "sleep"):
             change.wait_application({"cid": "c"}, evidence, "2026-12-06T13:00:00Z")
         self.assertTrue(evidence["gateOpened"])

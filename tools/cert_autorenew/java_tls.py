@@ -1,7 +1,7 @@
 import re
 import shlex
 import tempfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from common import docker, file, inode, need, regular
 import site_profile as site
@@ -12,6 +12,26 @@ PROP = "-Djavax.net.ssl.trustStore"
 OVERRIDE = ("@", "-javaagent:", "-agentlib:", "-agentpath:", "-Xbootclasspath",
             "--patch-module", "--upgrade-module-path", "-Djava.security.", "-Djava.home=",
             "-Djavax.net.", "-Djdk.tls.", "-Dsun.security.", "-Djsse.", "-Dhttps.")
+
+
+def compile_probe(profile, code):
+    site.configure(profile)
+    row = site.CLIENTS[0]
+    site.inspect(row)
+    javac = str(PurePosixPath(row["java"]).with_name("javac"))
+    result = docker(
+        "PROBE_COMPILATION", "run", "--rm", "--pull=never", "--network=none", "--read-only",
+        "--cap-drop=ALL", "--security-opt=no-new-privileges",
+        "--user", f'{row["uid"]}:{row["uid"]}',
+        "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=16m,mode=1777", "--interactive",
+        "--entrypoint", "/bin/sh", row["image"], "-ec",
+        'export PATH=/usr/bin:/bin; unset JDK_JAVA_OPTIONS JAVA_TOOL_OPTIONS _JAVA_OPTIONS JDK_JAVAC_OPTIONS; '
+        'cd /tmp; cat > TlsProbe.java; "$1" --release 8 TlsProbe.java >&2; cat TlsProbe.class',
+        "ouf-probe-compiler", javac, data=(code / "TlsProbe.java").read_bytes(), timeout=60,
+    )
+    need(len(result.stdout) > 8 and result.stdout.startswith(bytes.fromhex("cafebabe00000034")),
+         "PROBE_JAVA_8_BYTECODE_REQUIRED")
+    (code / "TlsProbe.class").write_bytes(result.stdout)
 
 
 def image_file(pid, path):
