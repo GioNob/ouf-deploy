@@ -3,6 +3,8 @@
 set -euo pipefail
 umask 077
 C=febeeebc642971745fea5f5be6b38257dc0abb51
+[[ $C =~ ^[0-9a-f]{40}$ && $C != 0000000000000000000000000000000000000000 ]] \
+  || { echo 'runbook non ancora fissato a un commit' >&2; exit 2; }
 manifest=35bf399f9664f95bdeca2a2f14184d04b4e225c6f57b8f1cba9e3990df2f868d
 
 case "$#:${1:-}" in

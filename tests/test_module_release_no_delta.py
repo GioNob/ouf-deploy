@@ -47,6 +47,13 @@ G3_DRIVER_SOURCE_PATHS = frozenset({
     "tools/semantic_lease_kernel_migration/transition_g3.py",
     "tools/semantic_provider_r3/upgrade.py",
 })
+# Semantic T2 deliberately changed these source locations for the noninteractive
+# installer, recovery pipeline and v41/v42 books. Keep each new baseline fixed.
+SEMANTIC_T2_SOURCE_REFERENCES = {
+    "scripts/install-ouf-a2.py": "3ab58f7a508ee29616ef301a3a4818733d84487d",
+    "tools/privileged_executor/pipeline.py": "febeeebc642971745fea5f5be6b38257dc0abb51",
+    "tools/privileged_executor/runbooks.py": "a53bb82526c4c99b78db5fa15584e8ac0a7e1eaf",
+}
 
 
 def installer_plan(root, profile, fail_read=0):
@@ -75,7 +82,7 @@ def installer_plan(root, profile, fail_read=0):
         runpy.run_path(sys.argv[0], run_name="__main__")
         """)
     return subprocess.run([sys.executable, "-I", "-B", "-c", launcher, str(profile), str(fail_read)],
-                          cwd=root, capture_output=True, timeout=15)
+                          cwd=root, stdin=subprocess.DEVNULL, capture_output=True, timeout=15)
 
 
 class Trace:
@@ -599,21 +606,23 @@ class NoDeltaParity(unittest.TestCase):
 
     def test_DEP_58LO_01_installer_plan_public_errors_and_read_faults(self):
         profile = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve() / "profile.json"
-        for policy, fail_read, error in (
-                ({}, 0, b"ValueError: INSTALL_PROFILE_FIELDS"),
-                ({}, 1, b"OSError: [Errno 5] simulated read failure"),
-                ({}, 2, b"ValueError: INSTALL_PROFILE_FIELDS"),
-                (None, 0, b"TypeError:"),
-                ({"modules": ["configDelta"]}, 0, b"ValueError: INSTALL_PROFILE_FIELDS"),
-                ({"modules": {"mcp": "configDelta"}}, 0, b"ValueError: INSTALL_PROFILE_FIELDS")):
+        fields = b"ValueError: INSTALL_PROFILE_FIELDS", "INSTALL_PROFILE_FIELDS"
+        unproven = "INSTALL_INPUT_OR_IO_UNPROVEN"
+        for policy, fail_read, legacy_error, reason in (
+                ({}, 0, *fields),
+                ({}, 1, b"OSError: [Errno 5] simulated read failure", unproven),
+                ({}, 2, *fields),
+                (None, 0, b"TypeError:", unproven),
+                ({"modules": ["configDelta"]}, 0, *fields),
+                ({"modules": {"mcp": "configDelta"}}, 0, *fields)):
             with self.subTest(policy=policy, fail_read=fail_read):
                 profile.write_text(json.dumps(policy), encoding="utf-8")
                 expected = installer_plan(self.reference_root, profile, fail_read)
                 actual = installer_plan(fixture.ROOT, profile, fail_read)
                 self.assertEqual((expected.returncode, expected.stdout), (1, b""))
-                self.assertIn(error, expected.stderr.splitlines()[-1])
-                self.assertEqual((actual.returncode, actual.stdout, actual.stderr.splitlines()[-1]),
-                                 (expected.returncode, expected.stdout, expected.stderr.splitlines()[-1]))
+                self.assertIn(legacy_error, expected.stderr.splitlines()[-1])
+                self.assertEqual((actual.returncode, actual.stderr), (2, b""))
+                self.assertEqual(json.loads(actual.stdout), {"status": "HELD", "reason": reason})
 
     def test_DEP_58LO_02_installer_plan_denies_delta_without_value(self):
         case = installer_fixture.Bootstrap()
@@ -624,9 +633,9 @@ class NoDeltaParity(unittest.TestCase):
         policy["modules"]["mcp"]["configDelta"] = marker
         case.path.write_text(json.dumps(policy), encoding="utf-8")
         actual = installer_plan(fixture.ROOT, case.path, fail_read=2)
-        self.assertEqual((actual.returncode, actual.stdout), (1, b""))
-        self.assertEqual(actual.stderr.splitlines()[-1], b"ValueError: INVALID_DELTA")
-        self.assertNotIn(marker.encode(), actual.stderr)
+        self.assertEqual((actual.returncode, actual.stderr), (2, b""))
+        self.assertEqual(json.loads(actual.stdout), {"status": "HELD", "reason": "INVALID_DELTA"})
+        self.assertNotIn(marker.encode(), actual.stdout)
 
     def test_DEP_58LO_03_changed_hunks_preserve_release_lines(self):
         def git(*args):
@@ -645,11 +654,13 @@ class NoDeltaParity(unittest.TestCase):
         self.assertTrue(t2_paths)
         later_paths = git(*names, "--diff-filter=MDT", T2_SOURCE_REFERENCE, *scope)
         paths = set(os.fsdecode(t2_paths + later_paths).split("\0")) - {""}
-        # A driver file reverted byte-for-byte to T2 still needs the g3 check.
-        paths.update(G3_DRIVER_SOURCE_PATHS)
+        # A file reverted byte-for-byte to T2 still needs its later baseline check.
+        references = dict.fromkeys(G3_DRIVER_SOURCE_PATHS, G3_DRIVER_SOURCE_REFERENCE)
+        references.update(SEMANTIC_T2_SOURCE_REFERENCES)
+        paths.update(references)
         for path in sorted(paths):
             with self.subTest(path=path):
-                reference = G3_DRIVER_SOURCE_REFERENCE if path in G3_DRIVER_SOURCE_PATHS else T2_SOURCE_REFERENCE
+                reference = references.get(path, T2_SOURCE_REFERENCE)
                 original = git("show", f"{reference}:{path}")
                 diff = git("diff", "--no-renames", "--no-color", "--no-ext-diff", "--no-textconv",
                            "--unified=0", reference, "--", path)
