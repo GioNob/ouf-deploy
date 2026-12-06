@@ -904,3 +904,15 @@ Per i dinieghi dell’esecutore privilegiato:
 - **`PROTECTED_REF_DRIFT`.** Verificare protezione e testa corrente di
   `main`. Ripristinare la protezione se manca. Se la testa è avanzata,
   aggiornare `commit` e reinstallare prima del nuovo dispatch (sezione 5).
+
+### Semantic T2 · recupero A2 di un run interrotto
+
+Custodire il journal del run e calcolare lo SHA-256 dei byte del claim originale. Avviare un nuovo dispatch di Semantic A2 sulla testa protetta con lo stesso `release` del run originale, `queue=empty`, `worker_proof=false`, `failure_run` e `failure_claim_sha256`. Approvare `apply` sul digest del piano entro la finestra R3. La review mostra la testa, le epoche e l’azione proposta.
+
+| Claim | Direzione del dispatch | Evidenza richiesta |
+|---|---|---|
+| `stop.claim` o `failure-stop.claim` | `compensate` | La stessa coppia e le stesse epoche. Readback dello stop oppure prova dei soli ruoli ancora vivi a lease quiescente. Un eventuale residuo nft richiede il binding e la prova del proprietario preexec. |
+| `start.claim` | `compensate` | La stessa generazione Semantic in attesa al gate. Lo zero effetti richiede il readback dei journal. Per un namespace residuo servono l?ammissione e il rollback dell’epoca, il mount e la generazione terminata. La cancellazione del task richiede la prova della pulizia runtime e il readback di task e shim. |
+| `probe.claim` | `retry-probe` | Entrambi i ruoli R3 ancora vivi nelle epoche originali, supervisore attivo, lease autorizzato, stessa generazione Semantic e coda vuota. Una sonda già riuscita consente la chiusura dal risultato custodito. |
+
+Dopo `RECONCILED` usare un nuovo dispatch forward o return secondo il checkpoint e riesaminare il piano. Una testa, un?epoca o una generazione divergente richiede riconciliazione del sito. Conservare il claim anche quando il risultato · `HELD`.

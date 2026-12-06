@@ -15,7 +15,8 @@ from unittest.mock import Mock, patch
 
 VM = Path(__file__).resolve().parent / "vm"
 sys.path.insert(0, str(VM))
-from harness import LIVE_LIFECYCLE, MOUNTPOINTS, OFFLINE_CASES, offline_base, scenario_run, stage_suite, wait_boot
+from harness import (LIVE_LIFECYCLE, MOUNTPOINTS, OFFLINE_CASES, offline_base, scenario_run,
+                     stage_semantic_t2_executor, stage_suite, wait_boot)
 from receipts import contract, evaluate, receipt, report
 
 FIRST = "2989822c-c8a2-4dff-889d-985eeff83c2e"
@@ -23,6 +24,23 @@ SECOND = "ec1cc147-9a25-4ccb-b947-6267a98d243c"
 
 
 class GuestCommandTests(unittest.TestCase):
+    def test_semantic_t2_executor_imports_runbooks_from_staged_library(self):
+        with tempfile.TemporaryDirectory() as temp:
+            destination = Path(temp)
+            stage_semantic_t2_executor(destination)
+            subprocess.run([sys.executable, '-I', '-B', '-c', '''
+import sys
+from pathlib import Path
+
+library = Path(sys.argv[1])
+sys.path.insert(0, str(library))
+import runbooks
+from module_release import profile_options
+
+assert Path(runbooks.__file__) == library / 'runbooks.py'
+assert Path(profile_options.__file__) == library / 'module_release' / 'profile_options.py'
+''', str(destination / 'semantic-t2-executor')], cwd=destination, check=True, timeout=30)
+
     def test_command_error_keeps_stderr_and_exit_code(self):
         sys.path.insert(0, str(VM / 'g3'))
         self.addCleanup(sys.path.pop, 0)
@@ -1164,7 +1182,9 @@ class G3ScenarioTests(unittest.TestCase):
                     ready.add(name)
         self.assertLessEqual(OFFLINE_CASES, ready)
         self.assertIn(MOUNTPOINTS, OFFLINE_CASES)
-        self.assertCountEqual(matrix, (ready - OFFLINE_CASES) | {MOUNTPOINTS})
+        from harness import PINNED_ENGINE_CASES
+
+        self.assertCountEqual(matrix, (ready - OFFLINE_CASES) | PINNED_ENGINE_CASES)
 
     def test_feature_scenarios_prepare_the_cohort_once(self):
         vm = self.scenario_module
