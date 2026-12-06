@@ -2,10 +2,12 @@
 
 ## Sprint 03 · PR #290 · banco G3
 
-La correzione locale allinea gli scenari storici a `overlay2` e rende sincrono il
-riavvio del daemon prima delle richieste al socket. Il runbook V5 indica il backend
-per ciascun percorso. Passano le regressioni portabili. La qualifica nel guest
-resta pendente. [Runbook V5](OUF_VLINE_ACTIVATION_20261206.md#preflight-in-sola-lettura)
+Il candidato locale riprende runner, workflow e regressioni G3 dalla PR #289
+(`d6d8efc8`), verde nel run `47710221103`. Il runner seleziona il motore per
+scenario. V5 nel guest usa l'interfaccia `reboot`/`verify` del motore di sito e
+mantiene la verifica dei proprietari dei socket con `check-engine.py`. Passano le
+suite locali dell'harness e di V5. La qualifica in VM della PR #290 resta pendente.
+[Runbook V5](OUF_VLINE_ACTIVATION_20261206.md#preflight-in-sola-lettura)
 
 ## Sprint 03/task-89 · stop parziale Semantic T2
 

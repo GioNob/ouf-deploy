@@ -1,14 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
-if [[ $# != 1 || -z "$1" ]]; then
-    printf '%s\n' '{"state":"HELD","reason":"G3_CASE_REQUIRED"}'
-    exit 2
-fi
+: "${1:?HELD VM_SCENARIO_REQUIRED}"
+export PATH=/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+test "$(hostname)" = vmtest
+install -d -m 0700 /var/lib/g3-vm
 case "$1" in
     nft-before-pointer-cas) exec bash migration-63l.sh pre ;;
 esac
-test "$(hostname)" = vmtest
-install -d -m 0700 /var/lib/g3-vm
 cp -R -- source /var/lib/g3-vm/
 case "$1" in
     adapter-switch-*)

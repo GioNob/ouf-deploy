@@ -1139,3 +1139,12 @@ La prova locale controlla la readiness di systemd, la scelta del backend e le du
 invocazioni documentate. Passano 72 test G3 e sette test V5, con un caso G3 riservato
 a Linux saltato. La prova degli scenari nella VM resta pendente.
 [Test del banco](../tests/test_g3_vm_harness.py) · [Registro](../releases/storage-functional-status-20261107.json)
+
+## 6 dicembre 2026 · PR #290 · allineamento al G3 della PR #289
+
+Il candidato locale riprende il banco e le sue regressioni da `d6d8efc8`, verde
+nel run `47710221103`. V5 usa `reboot` per il setup e `verify` insieme a
+`check-engine.py` per le letture manuali del motore di sito. Passano 73 test G3
+con uno skip e 8 test V5, compresa la verifica dei comandi del runbook.
+La qualifica in VM del candidato resta pendente.
+[Runbook V5](OUF_VLINE_ACTIVATION_20261206.md#preflight-in-sola-lettura) · [Registro](../releases/storage-functional-status-20261107.json)

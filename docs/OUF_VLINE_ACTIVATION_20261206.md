@@ -82,28 +82,35 @@ python3 -B scripts/read-vline-preflight.py return-access -- "${return_a2[@]}"
 
 In prova e al ritorno autorizzato eseguire `sudo -n -- "${return_a2[@]}" </dev/null`. Il controllo della policy e la ricevuta dell'esecuzione sul banco sono entrambi richiesti. Ripetere la verifica se cambiano piano, comando, argomenti o account. Generare il piano A2 con `sudo -n` e `plan <profilo>` e passare il digest approvato all'apply. Verificare la compatibilità del profilo di ritorno con la testa Semantic/R3 effettiva prima di usarlo. [Procedura A2](PROCEDURE_RILASCIO.md#copia-verifica-sha-256-e-reinstallazione)
 
-**Banco G3.** Tutti i casi G3 usano Docker **29.8.1** e `containerd.service` **2.3.5**.
-Il runner acquisisce `engine-pre.json` e `engine-post.json` con boot ID e controlla i PID
-di systemd, le versioni effettive e i proprietari dei socket. Per avviare V5 direttamente
-nel guest, usare gli stessi archivi verificati dalla directory di staging. Scegliere
-`overlay2` per i casi V5 del mock e per gli scenari G3 storici sullo store classico.
+**Banco G3.** Per conoscere il motore scelto dal runner per uno scenario, eseguire
+`python3 -I -B tests/vm/harness.py --engine <suite/caso>` dal checkout. I casi `site`
+usano Docker **29.8.1** (`464cd50`) e `containerd.service` **2.3.5**. Il runner registra
+`site-engine.json` con boot ID e versioni nelle letture `pre` e `boot`. I casi
+`standard` usano il Docker dell'immagine guest.
+
+Per V5 eseguito direttamente nel guest, incluso il mock, usare il motore di sito.
+Su un guest `vmtest` pulito e senza `docker.io`, predisporre nella directory di staging gli script G3,
+`docker-29.8.1.tgz`, `containerd-static-2.3.5-linux-amd64.tar.gz` e il relativo
+file `.sha256sum` verificato. Predisporre anche il `docker-initlayer` verificato
+dal workflow per `adapter-switch-mountpoints` e `adapter-switch-semantic-t2`.
+Installare il motore una volta dalla directory di staging.
 
 ```bash
-sudo -n bash mountpoints-engine.sh overlay2 &&
+sudo -n bash mountpoints-engine.sh reboot
+```
+
+Dalla stessa directory, eseguire entrambi i controlli in sola lettura prima di
+ogni caso V5 e dopo ogni reboot, anche su una base già predisposta.
+
+```bash
+sudo -n bash mountpoints-engine.sh verify &&
   sudo -n python3 -I -B check-engine.py
 ```
 
-Usare `containerd` per `adapter-switch-mountpoints` e `adapter-switch-semantic-t2`,
-che esercitano i mountpoint D-042. Per questi due casi predisporre anche il
-`docker-initlayer` verificato dal workflow nella stessa directory di staging.
-
-```bash
-sudo -n bash mountpoints-engine.sh containerd &&
-  sudo -n python3 -I -B check-engine.py
-```
-
-Eseguire `check-engine.py` prima di ogni caso e ripetere il solo controllo dopo il reboot.
-Motore diverso, socket discordante o ricevuta mancante lasciano il caso `HELD`.
+Custodire entrambe le letture con il verbale del caso. `verify` controlla commit e
+versioni del motore di sito. `check-engine.py` verifica anche che i PID di systemd
+possiedano i socket e restituisce il boot ID. Controllo fallito, boot ID discordante
+o ricevuta mancante lasciano il caso `HELD`.
 Tenere arresti, revoche, fault e ritorni V5 sul banco.
 [Banco VM](OUF_G3_VM_QUALIFICATION.md) · [Setup del motore](../tests/vm/g3/mountpoints-engine.sh)
 

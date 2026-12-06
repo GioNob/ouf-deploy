@@ -3,6 +3,7 @@ import importlib.util
 import io
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -174,6 +175,16 @@ invoke_installer() {{ printf '%s\\n' "${{PWD##*/}}" "$@"; }}
 
 
 class EngineTests(unittest.TestCase):
+    def test_manual_v5_runbook_uses_site_engine_setup_and_verification(self):
+        runbook = (ROOT / "docs/OUF_VLINE_ACTIVATION_20261206.md").read_text(encoding="utf-8")
+        blocks = [block.split("```", 1)[0] for block in runbook.split("```bash\n")[1:]]
+        commands = [shlex.split(block) for block in blocks if "mountpoints-engine.sh" in block]
+        self.assertEqual(commands, [
+            ["sudo", "-n", "bash", "mountpoints-engine.sh", "reboot"],
+            ["sudo", "-n", "bash", "mountpoints-engine.sh", "verify", "&&",
+             "sudo", "-n", "python3", "-I", "-B", "check-engine.py"],
+        ])
+
     def test_versions_and_running_socket_owners(self):
         for version, owner, expected in (("2.3.5", 44, None),
                                          ("2.3.4", 44, "G3_ENGINE_VERSION_DRIFT"),

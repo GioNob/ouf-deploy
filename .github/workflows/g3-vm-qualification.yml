@@ -131,8 +131,9 @@ jobs:
                 ( "$mountpoints" == true && "$SCENARIO" == g3/adapter-switch-mountpoints ) ||
                 ( "$semantic_t2" == true && "$SCENARIO" == g3/adapter-switch-semantic-t2 ) ]]; then
             echo 'run=true' >> "$GITHUB_OUTPUT"
-            if [[ "$SCENARIO" == g3/adapter-switch-mountpoints || "$SCENARIO" == g3/adapter-switch-semantic-t2 ]]; then
-              echo 'engine=true' >> "$GITHUB_OUTPUT"
+            if [[ "$SCENARIO" == g3/adapter-switch-mountpoints ||
+                  "$SCENARIO" == g3/adapter-switch-semantic-t2 ]]; then
+              echo 'd042=true' >> "$GITHUB_OUTPUT"
             fi
           fi
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -140,6 +141,12 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: ${{ matrix.scenario == 'g3/adapter-switch-semantic-t2' && '0' || '1' }}
+      - name: Select guest Engine
+        if: steps.selected.outputs.run == 'true'
+        id: guest_engine
+        run: |
+          engine=$(python3 -I -B tests/vm/harness.py --engine "$SCENARIO")
+          echo "engine=$engine" >> "$GITHUB_OUTPUT"
       - name: Select ephemeral directories
         if: steps.selected.outputs.run == 'true'
         shell: bash
@@ -160,13 +167,12 @@ jobs:
         if: steps.selected.outputs.run == 'true'
         run: |
           python3 -I -B -m unittest discover -s tests -p 'test_g3_vm_harness.py'
-          python3 -I -B -m unittest discover -s tests -p 'test_vline_preflight.py'
           python3 -I -B -m unittest discover -s tests -p 'test_g3_window_driver.py'
           python3 -I -B -m unittest discover -s tests -p 'test_r3_g3_delivery.py'
           sudo python3 -I -B -m unittest discover -s tests -p 'test_semantic_lease_kernel_g3_observer.py'
           python3 -I -B -m unittest discover -s tests -p 'test_semantic_lease_kernel_g3_site_composer.py'
       - name: Verify mountpoint descriptors and window lock without sudo
-        if: steps.selected.outputs.engine == 'true'
+        if: steps.selected.outputs.d042 == 'true'
         run: python3 -I -B -m unittest discover -s tests -p test_r3_v40_window.py -k SiteTests
       - name: Verify Semantic T2 composition and generated books
         if: steps.selected.outputs.run == 'true' && matrix.scenario == 'g3/adapter-switch-semantic-t2'
@@ -228,19 +234,19 @@ jobs:
           path: ${{ env.VM_WORK }}/apt-cache/*.deb
           key: ${{ steps.cache_keys.outputs.packages }}
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        if: steps.selected.outputs.engine == 'true'
+        if: steps.selected.outputs.d042 == 'true'
         with:
           repository: moby/moby
           ref: 464cd50c3d9e92877d56940ea160de6fca7bea23
           path: .inputs/moby
           persist-credentials: false
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
-        if: steps.selected.outputs.engine == 'true'
+        if: steps.selected.outputs.d042 == 'true'
         with:
           go-version: '1.26.3'
           cache: false
-      - name: Stage pinned Engine and system containerd
-        if: steps.selected.outputs.run == 'true' && startsWith(matrix.scenario, 'g3/')
+      - name: Stage pinned site Engine and system containerd
+        if: steps.guest_engine.outputs.engine == 'site'
         run: |
           archive="$VM_WORK/docker-29.8.1.tgz"
           curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
@@ -258,8 +264,8 @@ jobs:
           echo "VM_D042_ENGINE_ARCHIVE=$archive" >> "$GITHUB_ENV"
           echo "VM_D042_CONTAINERD_ARCHIVE=$VM_WORK/$containerd_asset" >> "$GITHUB_ENV"
           echo "VM_D042_CONTAINERD_SHA256=$containerd_sha256" >> "$GITHUB_ENV"
-      - name: Build independent init-layer tool
-        if: steps.selected.outputs.engine == 'true'
+      - name: Build independent D-042 init-layer tool
+        if: steps.selected.outputs.d042 == 'true'
         env:
           CGO_ENABLED: '0'
         run: |

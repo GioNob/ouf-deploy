@@ -99,7 +99,8 @@ def publish_head(lease, decision, supersedes, c_bindings=None):
     return digest
 
 
-def create_cohort(*, runtime_name="vm-g3", runtime_path=None, docker=("docker",)):
+def create_cohort(*, runtime_name="vm-g3", runtime_path=None,
+                  docker=("docker", "--host", "unix:///var/run/docker.sock")):
     # Build the image solely from the APT-authenticated guest binary.
     daemon = Path("/etc/docker/daemon.json")
     daemon.parent.mkdir(exist_ok=True)

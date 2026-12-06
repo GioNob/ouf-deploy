@@ -263,6 +263,18 @@
       "historicBackend": "overlay2",
       "nativeQualification": "PENDING_HOSTED_VM"
     },
+    "pr290Round4": {
+      "dateLocal": "2026-12-06",
+      "status": "LOCALLY_ALIGNED_WITH_REBOOT_G3",
+      "failureRun": "47710229417",
+      "referencePullRequest": 289,
+      "referenceCommit": "d6d8efc8a81794ce7edc2dd87d96a53342ee7195",
+      "referenceSuccessfulRun": "47710221103",
+      "v5ManualSocketCheck": "tests/vm/g3/check-engine.py",
+      "localHarnessTests": {"passed": 73, "skipped": 1},
+      "localVlinePreflightTests": {"passed": 8, "skipped": 0},
+      "nativeQualification": "PENDING_HOSTED_VM"
+    },
     "runtimeApply": false
   },
   "leaseKernelTask63o": {
