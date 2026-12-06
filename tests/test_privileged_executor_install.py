@@ -99,7 +99,8 @@ class Bootstrap(unittest.TestCase):
                           manifestSchema="ouf.vertical-mock-tested-image.v1", imageName="ouf-vertical-mock",
                           sourceCommit="f"*40, sourceTree="e"*40)
         book = ("C="+"f"*40+"\n").encode()
-        self.artifacts = {}
+        self.probe_class = bytes.fromhex("cafebabe00000034") + b"fixture\x00\xff"
+        self.artifacts = {cfg["commit"] + ":tools/cert_autorenew/TlsProbe.class": self.probe_class}
         for binding in cfg["runbooks"].values():
             binding.update(artifactCommit="a"*40, sourceCommit="f"*40, sha256=hashlib.sha256(book).hexdigest())
         self.path.write_text(json.dumps(cfg))
@@ -151,6 +152,13 @@ class Bootstrap(unittest.TestCase):
                  "from module_release.operation import migrate;from gateway_operation import GatewayRelease;"
                  "from vertical_mock_admin import VerticalMockAdmin;from source_api_quota import execute")
         subprocess.run([sys.executable, "-I", "-B", "-c", probe, str(lib)], check=True)
+
+    def test_renewal_book_delivers_class_bytes_from_the_reviewed_commit(self):
+        files = self.inst.inspect(self.path)
+        commit = json.loads(self.path.read_bytes())["commit"]
+        book = self.inst.ROOT / "books" / "seaweedfs-cert-renewal" / commit
+        self.assertEqual(files[book / "TlsProbe.class"], (self.probe_class, 0o600))
+        self.assertNotIn(book / "TlsProbe.java", files)
 
     def test_quota_profile_is_optional_and_closed(self):
         cfg = json.loads(self.path.read_bytes())
@@ -451,6 +459,6 @@ class Bootstrap(unittest.TestCase):
         self.assertIn("OUF_A2_INSTALLED", cli("apply", "--plan-sha256", digest))
         current = json.loads(cli("plan"))["planSha256"]
         self.assertNotEqual(current, digest)
-        with patch("builtins.input", return_value=current), patch.object(os, "replace") as rename:
-            self.assertIn("OUF_A2_INSTALLED", cli("bootstrap"))
+        with patch.object(os, "replace") as rename:
+            self.assertIn("OUF_A2_INSTALLED", cli("bootstrap", "--plan-sha256", current))
             rename.assert_not_called()

@@ -7,6 +7,10 @@ on:
         description: Run only the Docker 29.8.1 D-042 mountpoints scenario
         type: boolean
         default: false
+      semantic_t2_only:
+        description: Run only the Semantic T2 40 to 41 to 42 scenario
+        type: boolean
+        default: false
   pull_request:
     paths:
       - '.github/workflows/g3-vm-qualification.yml'
@@ -88,6 +92,7 @@ jobs:
           - g3/adapter-switch-resume
           - g3/adapter-switch-quota
           - g3/adapter-switch-mountpoints
+          - g3/adapter-switch-semantic-t2
           - g3/window-native-stage
           - g3/window-native-signed
           - g3/window-reboot-post-cas
@@ -120,14 +125,22 @@ jobs:
       - name: Select scenario
         id: selected
         run: |
-          if [[ '${{ inputs.mountpoints_only }}' != 'true' || "$SCENARIO" == g3/adapter-switch-mountpoints ]]; then
+          mountpoints='${{ inputs.mountpoints_only }}'
+          semantic_t2='${{ inputs.semantic_t2_only }}'
+          if [[ ( "$mountpoints" != true && "$semantic_t2" != true ) ||
+                ( "$mountpoints" == true && "$SCENARIO" == g3/adapter-switch-mountpoints ) ||
+                ( "$semantic_t2" == true && "$SCENARIO" == g3/adapter-switch-semantic-t2 ) ]]; then
             echo 'run=true' >> "$GITHUB_OUTPUT"
+            if [[ "$SCENARIO" == g3/adapter-switch-mountpoints ||
+                  "$SCENARIO" == g3/adapter-switch-semantic-t2 ]]; then
+              echo 'd042=true' >> "$GITHUB_OUTPUT"
+            fi
           fi
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         if: steps.selected.outputs.run == 'true'
         with:
           persist-credentials: false
-          fetch-depth: 1
+          fetch-depth: ${{ matrix.scenario == 'g3/adapter-switch-semantic-t2' && '0' || '1' }}
       - name: Select guest Engine
         if: steps.selected.outputs.run == 'true'
         id: guest_engine
@@ -159,8 +172,11 @@ jobs:
           sudo python3 -I -B -m unittest discover -s tests -p 'test_semantic_lease_kernel_g3_observer.py'
           python3 -I -B -m unittest discover -s tests -p 'test_semantic_lease_kernel_g3_site_composer.py'
       - name: Verify mountpoint descriptors and window lock without sudo
-        if: matrix.scenario == 'g3/adapter-switch-mountpoints'
+        if: steps.selected.outputs.d042 == 'true'
         run: python3 -I -B -m unittest discover -s tests -p test_r3_v40_window.py -k SiteTests
+      - name: Verify Semantic T2 composition and generated books
+        if: steps.selected.outputs.run == 'true' && matrix.scenario == 'g3/adapter-switch-semantic-t2'
+        run: python3 -I -B -m unittest discover -s tests -p test_r3_semantic_t2_books.py
       - name: Restore cloud image cache
         if: steps.selected.outputs.run == 'true'
         id: cloud_image
@@ -218,14 +234,14 @@ jobs:
           path: ${{ env.VM_WORK }}/apt-cache/*.deb
           key: ${{ steps.cache_keys.outputs.packages }}
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        if: matrix.scenario == 'g3/adapter-switch-mountpoints'
+        if: steps.selected.outputs.d042 == 'true'
         with:
           repository: moby/moby
           ref: 464cd50c3d9e92877d56940ea160de6fca7bea23
           path: .inputs/moby
           persist-credentials: false
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
-        if: matrix.scenario == 'g3/adapter-switch-mountpoints'
+        if: steps.selected.outputs.d042 == 'true'
         with:
           go-version: '1.26.3'
           cache: false
@@ -249,7 +265,7 @@ jobs:
           echo "VM_D042_CONTAINERD_ARCHIVE=$VM_WORK/$containerd_asset" >> "$GITHUB_ENV"
           echo "VM_D042_CONTAINERD_SHA256=$containerd_sha256" >> "$GITHUB_ENV"
       - name: Build independent D-042 init-layer tool
-        if: matrix.scenario == 'g3/adapter-switch-mountpoints'
+        if: steps.selected.outputs.d042 == 'true'
         env:
           CGO_ENABLED: '0'
         run: |

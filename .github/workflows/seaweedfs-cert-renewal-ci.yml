@@ -1,0 +1,56 @@
+name: Qualify SeaweedFS stage certificate renewal
+on:
+  workflow_call:
+  pull_request:
+    paths:
+      - tools/cert_autorenew/**
+      - ops/systemd/ouf-seaweedfs-cert-renewal.*
+      - ops/vps/seaweedfs-cert-renewal-install.sh
+      - scripts/install-ouf-a2.py
+      - scripts/ouf-a2-executor
+      - tools/privileged_executor/mandate.py
+      - tests/test_cert_renewal_deploy.py
+      - tests/test_privileged_executor_install.py
+      - .github/workflows/seaweedfs-cert-renewal*.yml
+permissions:
+  contents: read
+
+jobs:
+  qualify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Compile the client probe with the pinned JDK
+        run: |
+          jdk_url='https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.10%2B7/OpenJDK21U-jdk_x64_linux_hotspot_21.0.10_7.tar.gz'
+          jdk_sha256='ea3b9bd464d6dd253e9a7accf59f7ccd2a36e4aa69640b7251e3370caef896a4'
+          curl --fail --silent --show-error --location --retry 2 "$jdk_url" -o "$RUNNER_TEMP/probe-jdk.tar.gz"
+          printf '%s  %s\n' "$jdk_sha256" "$RUNNER_TEMP/probe-jdk.tar.gz" | sha256sum --check --strict
+          mkdir "$RUNNER_TEMP/probe-jdk" "$RUNNER_TEMP/tls-probe"
+          tar -xzf "$RUNNER_TEMP/probe-jdk.tar.gz" -C "$RUNNER_TEMP/probe-jdk" --strip-components=1
+          "$RUNNER_TEMP/probe-jdk/bin/javac" --release 8 -d "$RUNNER_TEMP/tls-probe" tools/cert_autorenew/TlsProbe.java
+          sha256sum "$RUNNER_TEMP/tls-probe/TlsProbe.class"
+      - name: Verify the reviewed probe bytes and digest
+        id: verify-probe
+        working-directory: tools/cert_autorenew
+        run: |
+          cmp "$RUNNER_TEMP/tls-probe/TlsProbe.class" TlsProbe.class
+          python3 -B -c 'from pathlib import Path; from java_tls import verify_probe; verify_probe(Path.cwd())'
+      - name: Publish the rebuilt probe for review when verification fails
+        if: ${{ failure() && steps.verify-probe.outcome == 'failure' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: seaweedfs-tls-probe
+          path: ${{ runner.temp }}/tls-probe/TlsProbe.class
+          if-no-files-found: error
+      - name: Test renewal and the installers
+        run: |
+          python3 -B -m unittest discover -s tools/cert_autorenew -v
+          python3 -B -m unittest discover -s tests -p test_cert_renewal_deploy.py -v
+          python3 -B -m unittest discover -s tests -p test_privileged_executor_install.py -v
+          bash -n ops/vps/seaweedfs-cert-renewal-install.sh
+          shellcheck -S warning ops/vps/seaweedfs-cert-renewal-install.sh

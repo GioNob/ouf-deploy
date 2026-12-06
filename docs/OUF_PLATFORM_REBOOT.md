@@ -54,12 +54,166 @@ JSON su stdout. La shell dell'operatore salva i documenti con permessi privati.
 Usare directory nuove per ciascun esercizio e per il ritorno. Trasferire la
 ricevuta iniziale fuori dall'host prima del reboot tramite il canale di custodia.
 
-## Preparazione del terminale
+## Blocco 1 · Preflight in sola lettura
 
-In Bash sul VPS, sostituire i segnaposto e scegliere una directory privata già
-predisposta per questo esercizio. Usare una copia revisionata del file Python
-come stdin. Il lettore gira con l'utente ordinario. Usare i privilegi previsti
-dai singoli runbook soltanto per le rispettive operazioni. Dopo il reboot
+Da `oufadmin` sul VPS, sostituire i segnaposto in testa al blocco con i valori
+del fascicolo privato e incollare il blocco intero. Usare una copia revisionata
+del lettore Python, la consegna installata verificata e il CID southbound dalla
+testa autenticata corrente. L'indice G3 di input raccoglie commit, tentativo,
+artefatti e digest delle ricevute già verificate.
+[Qualifica G3 per il reboot](OUF_G3_VM_QUALIFICATION.md#qualifica-reboot-sul-motore-del-sito)
+
+Completare gli array con un elemento per argomento. `units` elenca engine,
+socket, containerd, guard, supervisore, piattaforma, autostart R3, runner e
+collector presenti secondo il profilo. `GATED` contiene l'array JSON dei nomi
+con cancello USR1 ricavati dalle ricevute di rilascio. Per `r3_args` usare i
+binding nativi, per `r3_volatile_args` i tre input D-047 dello start e per
+`reconcile_args` i binding di ritorno, incluso `--pointer` e l'eventuale
+`--guard-lock`. [Argomenti nativi R3](OUF_SEMANTIC_PROVIDER_R3_OPERATE.md#invocazione-e-plan)
+
+```bash
+bash -s <<'EOF'
+set -euo pipefail
+umask 077
+OUT=/home/oufadmin/ouf-out
+SRC='<file-reboot-receipt.py-revisionato>'
+BASH_BIN='<bash-fissato>'
+PLAT='<launcher-piattaforma-fissato>'
+PLAT_PYTHON='<interprete-piattaforma-fissato>'
+PLAT_DEST='<radice-installazione-piattaforma>'
+RECONCILE='<launcher-riconciliazione-installato>'
+TEST_BIN='<test-fissato>'
+R3='<entry-point-operate-dalla-consegna-verificata>'
+R3_PYTHON='<interprete-r3-fissato>'
+R3_OUTPUT='<directory-privata-output-r3>'
+RUNNER='<unita-runner>'
+SUP='<unita-supervisore-lease>'
+COL='<unita-collector>'
+RS='sudo -n <interprete-fissato> -I -B <lettore-r3-status-fissato>'
+SYSTEMCTL='<systemctl-fissato>'
+DOCKER='<docker-fissato>'
+DOCKER_SOCKET='<percorso-socket-docker>'
+PROFILE='<profilo-privato-verificato>'
+GATED='<file-json-nomi-con-cancello-usr1>'
+G3_INDEX='<indice-privato-ricevute-g3-verificato>'
+SOUTHBOUND_CID='<cid-southbound-dalla-testa-autenticata>'
+units=( "$RUNNER" "$SUP" "$COL" '<altre-unita-presenti-dal-profilo>' )
+r3_args=( '<argomenti-controller-r3>' )
+r3_volatile_args=( '<argomenti-d047-start>' )
+reconcile_args=( '<argomenti-riconciliazione>' )
+
+if ! mkdir -p -m 700 -- "$OUT" || ! R=$(mktemp -d -- "$OUT/reboot-preflight.XXXXXXXX"); then
+  printf 'HELD OUTPUT_DIRECTORY_UNAVAILABLE\n' >&2
+  exit 1
+fi
+printf 'Ricevuta: %s/preflight-status.txt\n' "$R"
+step=INPUTS
+trap 'rc=$?; if (( rc )); then printf "HELD %s\n" "$step" > "$R/preflight-status.txt"; fi' EXIT
+exec 2> "$R/preflight-errors.txt"
+
+paths=("$SRC" "$BASH_BIN" "$PLAT" "$PLAT_PYTHON" "$PLAT_DEST" "$RECONCILE" "$TEST_BIN"
+  "$R3" "$R3_PYTHON" "$R3_OUTPUT" "$SYSTEMCTL" "$DOCKER" "$DOCKER_SOCKET"
+  "$PROFILE" "$GATED" "$G3_INDEX")
+for path in "${paths[@]}"; do [[ $path == /* ]]; done
+[[ $SOUTHBOUND_CID =~ ^[0-9a-f]{64}$ ]]
+[[ -v 'r3_args[0]' && -v 'r3_volatile_args[0]' && -v 'reconcile_args[0]' ]]
+for value in "$RS" "${units[@]}" "${r3_args[@]}" "${r3_volatile_args[@]}" "${reconcile_args[@]}"; do
+  [[ $value != *'<'* && $value != *'>'* ]]
+done
+
+step=BASELINE
+obs=(--receipts-dir "$R" --unit "$RUNNER" --unit "$SUP" --unit "$COL" --r3-status "$RS"
+  --docker "$DOCKER" --docker-socket "$DOCKER_SOCKET" --systemctl "$SYSTEMCTL")
+python3 -I -B - observe --phase pre "${obs[@]}" < "$SRC" > "$R/pre.json"
+jq -e 'all(.checks[]; .status != "FAIL") and all(.units[]; .ActiveState == "active") and
+  all(.r3.roles[]; .state == "STARTED" and .live)' "$R/pre.json" >/dev/null
+
+step=UNITS
+"$SYSTEMCTL" show --all \
+  -p Id,LoadState,UnitFileState,ActiveState,SubState,NeedDaemonReload,Result \
+  -p FragmentPath,DropInPaths,ExecStartPre,ExecStart,After,Before,Requires,Wants \
+  -p WantedBy,RequiredBy -- "${units[@]}" </dev/null > "$R/units-pre.txt"
+
+step=GATES
+gated=$(jq -ce 'select(type == "array" and length > 0 and all(.[]; type == "string"))' "$GATED")
+jq -e --argjson gated "$gated" '
+  [.levels[].containers[]] as $containers |
+  all($gated[]; . as $name |
+    [$containers[] | select(.containerName == $name)] |
+    length == 1 and (.[0] | (.gate | type == "object") and .readiness.type == "actuator"))
+' "$PROFILE" </dev/null > "$R/gates-pre.json"
+
+step=G3_INDEX
+cat -- "$G3_INDEX" > "$R/g3-receipts-index.json"
+test -s "$R/g3-receipts-index.json"
+
+step=PRIVILEGE
+policy() { sudo -n -l -- "$@" </dev/null >/dev/null; }
+platform=("$BASH_BIN" "$PLAT" --python "$PLAT_PYTHON" --dest "$PLAT_DEST")
+printf -v probe_digest '%064d' 0
+for action in stop start; do
+  controller=("$R3_PYTHON" -I -B "$R3" "${r3_args[@]}" --action "$action"
+    --output-directory "$R3_OUTPUT/$action")
+  if [[ $action == start ]]; then controller+=("${r3_volatile_args[@]}"); fi
+  policy "${platform[@]}" plan "$action"
+  policy "${platform[@]}" apply "$action" "$probe_digest"
+  policy "${controller[@]}" --plan
+  policy "${controller[@]}" --apply --plan-sha256 "$probe_digest"
+done
+policy "$RECONCILE" "${reconcile_args[@]}" plan
+policy "$RECONCILE" "${reconcile_args[@]}" apply "$probe_digest"
+policy "$SYSTEMCTL" --no-ask-password reboot
+
+step=SOUTHBOUND_SOCKET
+inspect=("$DOCKER" --host "unix://$DOCKER_SOCKET" inspect --type container
+  --format '{{if .State.Running}}{{.State.Pid}} {{.State.StartedAt}}{{end}}' "$SOUTHBOUND_CID")
+generation=$("${inspect[@]}" </dev/null)
+pid=${generation%% *}
+[[ $pid =~ ^[1-9][0-9]*$ && $generation == "$pid "* ]]
+socket=/proc/$pid/root/usr/local/apisix/logs/worker_events.sock
+policy "$TEST_BIN" -S "$socket"
+sudo -n -- "$TEST_BIN" -S "$socket" </dev/null
+[[ $("${inspect[@]}" </dev/null) == "$generation" ]]
+boot_id=$(cat /proc/sys/kernel/random/boot_id)
+[[ $boot_id == "$(jq -er .bootId "$R/pre.json")" ]]
+printf '%s %s %s\n' "$boot_id" "$SOUTHBOUND_CID" "$generation" > "$R/socket-pre.txt"
+printf 'PASS\n' > "$R/privilege-pre.txt"
+step=EVIDENCE
+(cd "$R" && sha256sum -- pre.json units-pre.txt gates-pre.json g3-receipts-index.json \
+  socket-pre.txt privilege-pre.txt) > "$R/preflight.sha256"
+printf 'READS_COMPLETE\n' > "$R/preflight-status.txt"
+EOF
+```
+
+Conservare la directory indicata. `HELD` identifica il controllo interrotto.
+Con `READS_COMPLETE`, verificare i riscontri descritti sotto prima dello stop.
+La verifica della policy sudo usa gli argv previsti e un digest di prova.
+I plan operativi producono ricevute proprie e si eseguono nei passi successivi.
+
+### Verifica delle ricevute del blocco 1
+
+Se l'autostart R3 è intenzionalmente assente, registrare l'assenza e verificare
+anche l'assenza dalle dipendenze in entrata dei target di boot.
+
+Confrontare l'elenco completo dei cancelli con il profilo, dimensione dei
+livelli e precedenze, binding del cancello rispetto alle ricevute di rilascio,
+CID e generazione correnti. Un nome assente dal profilo o un rilascio ancora
+in corso dà `HELD`. Per unità attese esigere `LoadState=loaded`,
+`NeedDaemonReload=no`, frammento e tutti i drop-in ai pin approvati. Accertare
+inclusione nel boot e ordine, controllando sia le dipendenze sia
+`After=/Before=`. Containerd di sistema e guard devono precedere Docker,
+incluso l'ingresso `ExecStartPre` atteso del guard. Il supervisore segue Docker
+e si ferma prima di Docker. Se abilitate in un successivo esercizio A2,
+piattaforma e autostart R3 seguono Docker e R3 segue la ricevuta riuscita
+della piattaforma dello stesso boot. Escludere altri writer e avviatori
+concorrenti. Conservare in privato l'esito motivato con gli hash dei file letti.
+
+## Preparazione del terminale per i blocchi successivi
+
+In Bash sul VPS, sostituire i segnaposto con i binding del blocco 1 e usare
+la directory privata indicata da quel blocco. Passare la stessa copia
+revisionata del file Python su stdin. Il lettore gira con l'utente ordinario.
+Usare i privilegi previsti dai runbook per le rispettive operazioni. Dopo il reboot
 ricaricare le stesse variabili e funzioni dal profilo privato dell'operatore.
 
 ```bash
@@ -67,7 +221,7 @@ umask 077
 set -euo pipefail
 set -o noclobber
 kernel_evidence=()
-R='<directory-privata-esercizio>'
+R='<directory-ricevute-indicata-dal-blocco-1>'
 SRC='<file-reboot-receipt.py-revisionato>'
 BASH_BIN='<bash-fissato>'
 PLAT='<percorso-assoluto-platform-restart.sh-verificato>'
@@ -173,80 +327,6 @@ Usare una consegna verificata già disponibile. Per ciascuna azione la root
 di output è nuova e resta la stessa tra plan e apply.
 [Argomenti nativi R3](OUF_SEMANTIC_PROVIDER_R3_OPERATE.md#invocazione-e-plan)
 
-### Preflight dei comandi privilegiati
-
-Preparare anche `reconcile_args` prima dello stop, con gli stessi binding del
-ritorno, incluso `--pointer` e l'eventuale `--guard-lock`. Usare il plan
-piattaforma di start per eseguire il launcher con gli stessi argomenti che
-serviranno al ritorno. Per un apply futuro interrogare soltanto la policy
-sudo con un digest di prova. Il wrapper ricontrolla la policy con il digest
-approvato effettivo prima di invocare l'apply. Ripetere i controlli quando
-cambiano percorsi di custodia o binding.
-
-```bash
-printf -v probe_digest '%064d' 0
-pf plan start > "$R/priv-platform-start.json" || held PLATFORM_PREFLIGHT_FAILED
-jq -e '.status == "PLAN_READY" and .action == "start" and .plan.reasons == []' \
-  "$R/priv-platform-start.json" >/dev/null || held PLATFORM_PREFLIGHT_HELD
-if pf plan stop > "$R/priv-platform-stop.json"; then
-  jq -e '.status == "PLAN_READY" and .action == "stop" and .plan.reasons == []' \
-    "$R/priv-platform-stop.json" >/dev/null || held PLATFORM_PREFLIGHT_HELD
-else
-  jq -e '.status == "HELD" and .action == "stop" and (.plan.reasons | length > 0) and
-    all(.plan.reasons[]; .[0] == "GOVERNED_CONTAINER_RUNNING")' \
-    "$R/priv-platform-stop.json" >/dev/null || held PLATFORM_PREFLIGHT_HELD
-fi
-for action in stop start; do
-  pf check plan "$action"
-  pf check apply "$action" "$probe_digest"
-  r3 check "$action" plan
-  r3 check "$action" apply "$probe_digest"
-done
-reconcile check plan
-reconcile check apply "$probe_digest"
-privileged check "${SYSTEMCTL:?HELD SYSTEMCTL_REQUIRED}" --no-ask-password reboot
-# SOUTHBOUND_CID proviene dalla testa autenticata corrente.
-southbound_socket "${SOUTHBOUND_CID-}" > "$R/socket-pre.txt"
-printf 'PASS\n' > "$R/privilege-pre.txt"
-```
-
-### Preflight di unità, ordine e cancelli
-
-Fornire i nomi dal profilo installato. Con `SYSTEMCTL` fissato e i nomi di
-engine, socket, containerd, guard, supervisore, piattaforma, autostart R3,
-runner e collector, acquisire le condizioni effettive prima di ogni stop.
-`units` contiene le unità presenti previste dal profilo. Se l'autostart R3
-è intenzionalmente assente, registrare l'assenza separatamente e verificarne
-anche l'assenza dalle dipendenze in entrata dei target di boot.
-
-```bash
-"${SYSTEMCTL:?HELD SYSTEMCTL_REQUIRED}" show --all \
-  -p Id,LoadState,UnitFileState,ActiveState,SubState,NeedDaemonReload,Result \
-  -p FragmentPath,DropInPaths,ExecStartPre,ExecStart,After,Before,Requires,Wants,WantedBy,RequiredBy \
-  -- "${units[@]}" > "$R/units-pre.txt"
-jq -e 'all(.levels[].containers[] | select(.containerName | startswith("ouf-"));
-  if (.containerName as $n | $gated | index($n)) != null
-  then .gate and .readiness.type == "actuator" else true end)' \
-  --argjson gated "$(jq -ce 'select(type == "array" and length > 0)' "$GATED")" \
-  "$PROFILE" > "$R/gates-pre.json"
-```
-
-`GATED` è il file privato dei nomi applicativi con USR1, ricavato
-dall'inventario dei rilasci. Confrontare l'elenco completo con il profilo,
-size dei livelli e precedenze, binding del cancello rispetto alle ricevute
-di rilascio, CID e generazione correnti. Un nome assente dal profilo o un
-rilascio ancora in corso dà `HELD`. Per unità attese esigere
-`LoadState=loaded`, `NeedDaemonReload=no`, frammento e tutti i drop-in ai pin
-approvati. Accertare inclusione nel boot e ordine, controllando sia le
-dipendenze sia `After=/Before=`. Containerd di sistema e guard devono
-precedere Docker, incluso l'ingresso `ExecStartPre` atteso del guard. Il
-supervisore segue Docker e si ferma prima di Docker. Se abilitate in un
-successivo esercizio A2, piattaforma e autostart R3 seguono Docker e R3 segue
-la ricevuta riuscita della piattaforma dello stesso boot. Escludere altri
-writer e avviatori concorrenti. Conservare in privato l'esito motivato con
-hash dei file letti. Il preflight usa lettori e file, senza installare,
-ricaricare systemd o cambiare container e lease.
-
 Applicare la [regola MAC](OUF_LEARNED_CONTAINER_MAC_INVARIANTS.md#revisione-del-19-novembre-2026).
 Per un'applicazione riavviata fuori dal controller, la procedura R-072
 richiede il controllo del cancello sulla nuova generazione, un solo USR1
@@ -259,19 +339,13 @@ l'owner prima di altri effetti.
 
 ## Esercizio a kernel invariato
 
-1. **Ricevuta iniziale.** Acquisire `pre`. Verificare ID, release, immagini
+1. **Ricevuta iniziale.** Usare `pre.json` acquisito nel blocco 1. Verificare ID, release, immagini
    avviabili, versioni Docker/containerd e relativi hold, spazio sufficiente,
    unità attive, entrambi i ruoli R3 vivi e container conservati fermi. Accertare
    che la voce di avvio selezioni proprio il kernel corrente. `grubDefault` è
    il selettore del menu generato, che può essere un indice o un ID. In caso
    di `unreadable` verificare la voce dalla console autorizzata. Se identità,
    capacità o baseline restano indeterminate, fermarsi prima dello stop.
-
-   ```bash
-   snap pre pre
-   jq -e 'all(.checks[]; .status != "FAIL") and all(.units[]; .ActiveState=="active")' "$R/pre.json"
-   jq -e 'all(.r3.roles[]; .state=="STARTED" and .live)' "$R/pre.json"
-   ```
 
 2. **Stop governato R3.** Acquisire il plan, leggerne esito, azione e motivi,
    approvare il digest del solo plan corrente ed eseguire una volta l'apply.

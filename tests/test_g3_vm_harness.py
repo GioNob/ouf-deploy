@@ -15,7 +15,8 @@ from unittest.mock import Mock, call, patch
 
 VM = Path(__file__).resolve().parent / "vm"
 sys.path.insert(0, str(VM))
-from harness import LIVE_LIFECYCLE, MOUNTPOINTS, offline_base, scenario_run, stage_suite, wait_boot
+from harness import (LIVE_LIFECYCLE, MOUNTPOINTS, SEMANTIC_T2, offline_base, scenario_run,
+                     stage_semantic_t2_executor, stage_suite, uses_site_engine, wait_boot)
 from receipts import contract, evaluate, receipt, report
 
 FIRST = "2989822c-c8a2-4dff-889d-985eeff83c2e"
@@ -51,6 +52,23 @@ class GuestCommandTests(unittest.TestCase):
             ])
             self.assertIs(raised.exception, failure)
             self.assertIn("snapshotter refused import", raised.exception.__notes__[0])
+
+    def test_semantic_t2_executor_imports_runbooks_from_staged_library(self):
+        with tempfile.TemporaryDirectory() as temp:
+            destination = Path(temp)
+            stage_semantic_t2_executor(destination)
+            subprocess.run([sys.executable, '-I', '-B', '-c', '''
+import sys
+from pathlib import Path
+
+library = Path(sys.argv[1])
+sys.path.insert(0, str(library))
+import runbooks
+from module_release import profile_options
+
+assert Path(runbooks.__file__) == library / 'runbooks.py'
+assert Path(profile_options.__file__) == library / 'module_release' / 'profile_options.py'
+''', str(destination / 'semantic-t2-executor')], cwd=destination, check=True, timeout=30)
 
     def test_command_error_keeps_stderr_and_exit_code(self):
         sys.path.insert(0, str(VM / 'g3'))
@@ -1206,6 +1224,7 @@ class G3ScenarioTests(unittest.TestCase):
                     ready.add(name)
         self.assertIn(LIVE_LIFECYCLE, ready)
         self.assertIn(MOUNTPOINTS, ready)
+        self.assertIn(SEMANTIC_T2, ready)
         self.assertCountEqual(matrix, ready - {LIVE_LIFECYCLE})
 
     def test_feature_scenarios_prepare_the_cohort_once(self):
@@ -1567,12 +1586,11 @@ class G3ScenarioTests(unittest.TestCase):
             self.assertEqual(stderr.getvalue(), f"VM_PREFLIGHT_MISSING_FILE {str(reader_cli)!r}\n")
 
     def test_g3_site_engine_selection_and_archive_requirements(self):
-        from receipts import requires_site_engine
-
         spec = json.loads((VM / "g3/scenario.json").read_text())
         expected = {"governed-stop", "active-reboot", "same-boot-replacement", "adapter-switch-mountpoints",
+                    "adapter-switch-semantic-t2",
                     "window-reboot", "window-reboot-signed", "window-reboot-post-cas", "window-live-lifecycle"}
-        self.assertEqual({case for case in spec["cases"] if requires_site_engine(f"g3/{case}")}, expected)
+        self.assertEqual({case for case in spec["cases"] if uses_site_engine(f"g3/{case}")}, expected)
         with patch.dict(os.environ, {}, clear=True), patch("harness.guest") as guest:
             for case in expected:
                 with self.subTest(case=case):
@@ -1581,7 +1599,7 @@ class G3ScenarioTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, reason):
                         scenario_run(scenario, Path("."), Path("."))
             guest.assert_not_called()
-        self.assertFalse(requires_site_engine("r058/b"))
+        self.assertFalse(uses_site_engine("r058/b"))
 
     def test_historical_adapter_boot_ignores_site_archives(self):
         with (patch.dict(os.environ, {"VM_D042_ENGINE_ARCHIVE": "unused.tgz"}),
@@ -1614,19 +1632,25 @@ class G3ScenarioTests(unittest.TestCase):
                                      capture_output=True, text=True, check=True)
                 self.assertEqual(run.stdout.splitlines(), [path, command, "--version"])
 
-    def test_mountpoints_harness_rejects_bad_containerd_archive_before_boot(self):
+    def test_d042_cases_validate_containerd_and_require_initlayer_before_boot(self):
         with tempfile.TemporaryDirectory() as temp:
             work = Path(temp)
             docker = work / "docker.tgz"
             docker.write_bytes(b"engine")
             containerd = work / "containerd.tgz"
-            containerd.write_bytes(b"altered")
             env = {"VM_D042_ENGINE_ARCHIVE": str(docker), "VM_D042_CONTAINERD_ARCHIVE": str(containerd),
-                   "VM_D042_CONTAINERD_SHA256": hashlib.sha256(b"original").hexdigest()}
-            with patch.dict(os.environ, env), patch("harness.guest") as guest, \
+                   "VM_D042_CONTAINERD_SHA256": hashlib.sha256(b"original").hexdigest(),
+                   "VM_D042_INITLAYER": str(work / "missing-initlayer")}
+            with patch.dict(os.environ, env, clear=True), patch("harness.guest") as guest, \
                     patch("harness.DOCKER_29_SHA256", hashlib.sha256(b"engine").hexdigest()):
-                with self.assertRaisesRegex(ValueError, "VM_D042_CONTAINERD_ARCHIVE_HASH"):
-                    scenario_run(MOUNTPOINTS, work, work)
+                for scenario in (MOUNTPOINTS, SEMANTIC_T2):
+                    with self.subTest(scenario=scenario):
+                        containerd.write_bytes(b"altered")
+                        with self.assertRaisesRegex(ValueError, "VM_D042_CONTAINERD_ARCHIVE_HASH"):
+                            scenario_run(scenario, work, work)
+                        containerd.write_bytes(b"original")
+                        with self.assertRaisesRegex(FileNotFoundError, "missing-initlayer"):
+                            scenario_run(scenario, work, work)
                 guest.assert_not_called()
 
     def test_adapter_switch_delivery_uses_pinned_controllers(self):
