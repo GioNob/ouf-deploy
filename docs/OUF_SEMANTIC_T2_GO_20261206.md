@@ -20,7 +20,9 @@ python3 -B scripts/pin-semantic-t2-a2.py \
   --deploy-commit "$REVIEWED_DEPLOY_COMMIT" --output "$A2_PRIVATE_PROFILE"
 ```
 
-Allo stato locale gli issuer e gli upgrade Semantic 41/42 restano da consegnare. Il compositore ordinario riconosce le forme storiche e D-107. L'indice transitorio D-115 richiede la propria chiusura e la propria autorit?. Prima della consegna provare che il percorso Semantic mantiene registri, CID e acceptance D-115 con il nuovo profilo Semantic. [Preparatore dei pin](../scripts/pin-semantic-t2-a2.py) ? [Compositore](../tools/semantic_provider_r3/compose.py)
+I quattro book 41/42 sono generati nel worktree. Il compositore ricostruisce i byte dell’autorizzazione 40 a partire dal suo indice D-115 e dal profilo Semantic originario. Le autorizzazioni successive mantengono acceptance, lease, CID, ricette e sigilli della coppia e selezionano il solo profilo Semantic. Il ritorno richiede lo stesso CID Semantic custodito. Il controller di upgrade riusa i due registri previa lettura delle epoche terminali e pubblica wrapper e configurazione per la nuova testa. [Composizione](../tools/semantic_provider_r3/semantic_t2.py) · [Pin SHA-256](../ops/vps/r3-runbook-pins-v41-v42.json)
+
+Generare la consegna locale sigillata con `python3 -B scripts/gen_r3_runbook_delivery.py "$BASE_SOURCE_COMMIT" --semantic-t2 --delivery "$NEW_DELIVERY_DIR"`. Usare lo `sourceCommit` riportato nei pin. Lo `artifactCommit` va compilato dopo la pubblicazione approvata dei quattro book. Il draft privato aggiunge `semanticT2Base.books` con la directory assoluta `delivery` e due binding `{path, sha256}`, `python` e `site`. Il sito `ouf.semantic-provider-r3-t2-book-site.v1` contiene i binding `baseInputs`, `baseAuthorization`, `authorityProfile`, `systemctl`, il `docker` con socket, il percorso `wrapper` e `originalCid` del Semantic #75 custodito. `baseInputs` è l’indice esatto dell’issue D-115 della 40. [Contratto del book](../scripts/semantic-t2-r3-book.py) · [Preparatore dei pin](../scripts/pin-semantic-t2-a2.py)
 
 ## Preflight VPS in sola lettura
 
@@ -110,6 +112,12 @@ curl --silent --show-error --fail --max-time 10 --proto '=https' --cacert "$SEMA
 Il DBA confronta il prefisso SQL con gli inventari ammessi e legge conteggi di coda, incidenti e slot con le query della versione rilevata. Il custode acquisisce una lettura Semantic/MCP esistente con provenienza. Un plan A2 è una fase governata e può consumare claim.
 
 ## Prove richieste
+
+Il caso ospitato `g3/adapter-switch-semantic-t2` usa Docker 29.8.1 e containerd 2.3.5 di sistema. Riprende la 40 con D-042 e attraversa i book effettivi con il Semantic di fixture. Rileva diniego sul common lock, finestra scaduta, assenza di replay, preservazione dei registri, avvio delle due teste, USR1 e ritorno allo stesso CID. Le ricevute native sono attese.
+
+```bash
+gh workflow run g3-vm-qualification.yml --ref sprint-03/task-sem2-prep -f semantic_t2_only=true
+```
 
 **G3.** Usare un guest isolato con Docker 29.8.1 e containerd 2.3.5 di sistema. Il caso D-042 esistente verifica lo store e il motore. La prova Semantic deve esercitare i book reali, dall’issue al CAS e fino a start, USR1 e `Started`, prima sulla 41 e poi sulla 42. Dopo qualsiasi `docker restart` di un applicativo `ouf-*`, verificare la generazione e riaprire il cancello USR1 secondo R-072 prima di attendere `Started`. Osservare scope di claim e assenza di replay con contesa del common lock e scadenza, compresi stop compensativo, namespace e retry C di #279. Conservare ricevute del motore, testa, lease, epoche, tabelle, CID, profilo e sonde a ogni checkpoint. [Harness G3](../tests/vm/harness.py) · [Caso D-042](../tests/vm/g3/adapter_switch_mountpoints.py)
 

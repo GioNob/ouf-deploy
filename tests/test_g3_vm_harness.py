@@ -1164,7 +1164,9 @@ class G3ScenarioTests(unittest.TestCase):
                     ready.add(name)
         self.assertLessEqual(OFFLINE_CASES, ready)
         self.assertIn(MOUNTPOINTS, OFFLINE_CASES)
-        self.assertCountEqual(matrix, (ready - OFFLINE_CASES) | {MOUNTPOINTS})
+        from harness import PINNED_ENGINE_CASES
+
+        self.assertCountEqual(matrix, (ready - OFFLINE_CASES) | PINNED_ENGINE_CASES)
 
     def test_feature_scenarios_prepare_the_cohort_once(self):
         vm = self.scenario_module

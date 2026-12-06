@@ -20,10 +20,12 @@ from receipts import boot_id, contract, receipt
 R2_FINALIZE_CASES = {"g3/window-native-signed", "g3/window-reboot-post-cas"}
 LIVE_LIFECYCLE = "g3/window-live-lifecycle"
 MOUNTPOINTS = "g3/adapter-switch-mountpoints"
+SEMANTIC_T2 = "g3/adapter-switch-semantic-t2"
+PINNED_ENGINE_CASES = {MOUNTPOINTS, SEMANTIC_T2}
 DOCKER_29_SHA256 = "d8db66739d2e28d4933786d73e918d9be643a67fbd835db1bf740d650a259e70"
 CONTAINERD_ARCHIVE = "containerd-static-2.3.5-linux-amd64.tar.gz"
 CONTAINERD_CHECKSUM = f"{CONTAINERD_ARCHIVE}.sha256sum"
-OFFLINE_CASES = {LIVE_LIFECYCLE, MOUNTPOINTS}
+OFFLINE_CASES = {LIVE_LIFECYCLE, *PINNED_ENGINE_CASES}
 DELIVERY_CASES = {"g3/nft-before-pointer-cas", "g3/window-native-stage", LIVE_LIFECYCLE} | R2_FINALIZE_CASES
 
 
@@ -189,6 +191,24 @@ def stage_adapter_switch(destination, *, quota):
     stage["write_sources"](destination / "adapter-switch-g2-sources", retained_sources)
 
 
+def stage_semantic_t2(destination):
+    repo = ROOT.parents[1]
+    entry = runpy.run_path(str(repo / 'scripts/gen_r3_runbook_delivery.py'))
+    sample = (repo / 'ops/vps/r3-issue-v41.sh').read_bytes().replace(b'\r\n', b'\n')
+    pin, = entry['PIN'].findall(sample.decode('ascii'))
+    with entry['git_sources'](pin) as sources:
+        books, delivery = entry['semantic_t2_books'](sources)
+    for folder, files in (('semantic-t2-books', books), ('semantic-t2-delivery', delivery)):
+        for name, raw in files.items():
+            if folder == 'semantic-t2-books' and (repo / 'ops/vps' / name).read_bytes().replace(b'\r\n', b'\n') != raw:
+                raise ValueError(f'Semantic T2 book digest drift: {name}')
+            target = destination / folder / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(raw)
+    shutil.copytree(repo / 'tools/privileged_executor', destination / 'semantic-t2-executor',
+                    ignore=shutil.ignore_patterns('__pycache__'))
+
+
 def stage_suite(suite, destination, *, deliver_g3=False, window_inputs=False, adapter_switch=None):
     shutil.copytree(suite, destination, ignore=shutil.ignore_patterns("__pycache__"))
     sources = suite / "sources.txt"
@@ -205,6 +225,8 @@ def stage_suite(suite, destination, *, deliver_g3=False, window_inputs=False, ad
         stage_delivery_checkout(destination)
     if adapter_switch is not None:
         stage_adapter_switch(destination, quota=adapter_switch == "adapter-switch-quota")
+    if adapter_switch == SEMANTIC_T2.split('/')[1]:
+        stage_semantic_t2(destination)
     if window_inputs:
         sys.path[:0] = [str(ROOT.parents[1]), str(ROOT.parent)]
         try:
@@ -232,7 +254,7 @@ def scenario_run(scenario, work, results):
            "-o", "BatchMode=yes", "-o", "ConnectTimeout=4", "-o", "IdentitiesOnly=yes",
            "-o", "StrictHostKeyChecking=accept-new", "-o", f"UserKnownHostsFile={work}/known_hosts",
            "vmtest@127.0.0.1"]
-    engine_archive = os.environ.get("VM_D042_ENGINE_ARCHIVE") if scenario == MOUNTPOINTS else None
+    engine_archive = os.environ.get("VM_D042_ENGINE_ARCHIVE") if scenario in PINNED_ENGINE_CASES else None
     kwargs = {"offline": offline_base()} if scenario in OFFLINE_CASES and not engine_archive else {}
     if engine_archive:
         engine_archive = checked_archive(engine_archive, DOCKER_29_SHA256, "VM_D042_ENGINE_ARCHIVE_HASH")
