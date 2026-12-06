@@ -2,7 +2,7 @@
 import hashlib
 import json
 import os
-from contextlib import contextmanager, nullcontext, redirect_stdout
+from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path, PurePosixPath
 import stat
@@ -1543,6 +1543,29 @@ class G3ScenarioTests(unittest.TestCase):
         with patch.object(start.runpy, "run_path", side_effect=entry), patch.object(sys, "argv", []):
             start.driver("g3-window.py", ["apply", "start"])
 
+    def test_native_preflight_reports_the_missing_reader_cli(self):
+        import native_window as vm
+        import window_start as start
+
+        with tempfile.TemporaryDirectory() as temp:
+            site_cli = Path(temp) / "site-docker"
+            reader_cli = Path(temp) / "reader-docker"
+            site_cli.touch()
+
+            def entry(*_, **__):
+                try:
+                    os.path.samefile(site_cli, reader_cli)
+                except FileNotFoundError as error:
+                    self.assertEqual(vm.cli.reason(error), "WINDOW_EVIDENCE_FILENOTFOUNDERROR")
+                else:
+                    self.fail("the reader CLI should be missing")
+
+            stderr = StringIO()
+            with (patch.object(start.runpy, "run_path", side_effect=entry), patch.object(sys, "argv", []),
+                  redirect_stderr(stderr)):
+                start.driver("g3-window.py", ["--window", "window.json", "plan", "preflight"])
+            self.assertEqual(stderr.getvalue(), f"VM_PREFLIGHT_MISSING_FILE {str(reader_cli)!r}\n")
+
     def test_g3_site_engine_selection_and_archive_requirements(self):
         from receipts import requires_site_engine
 
@@ -1579,6 +1602,7 @@ class G3ScenarioTests(unittest.TestCase):
         engine = (VM / "g3/mountpoints-engine.sh").read_text()
         self.assertIn("-C /usr/local/bin", engine)
         self.assertIn("docker/docker-proxy docker/runc", engine)
+        self.assertIn("ln -sT /usr/local/bin/docker /usr/bin/docker", engine)
         docker_unit = engine.split("cat > /etc/systemd/system/docker.service", 1)[1].split("\nEOF\n", 1)[0]
         self.assertIn("\nType=notify\n", docker_unit)
         for installed, command, path in (("true", "/usr/local/bin/runc", "/missing"),

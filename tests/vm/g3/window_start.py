@@ -47,6 +47,7 @@ def driver(script, args):
 
     run_bound = Commands.run_bound
     window = cli.Window
+    reason = cli.reason
 
     def bounded_window(value, *, budget_seconds=None):
         budget = DRIVER_BUDGET_SECONDS if budget_seconds is None else min(DRIVER_BUDGET_SECONDS, budget_seconds)
@@ -58,8 +59,14 @@ def driver(script, args):
             argv = [*argv[:2], __file__, "operate", *argv[2:]]
         return run_bound(commands, ref, argv, **kwargs)
 
+    def diagnose(error):
+        if args[-2:] == ["plan", "preflight"] and isinstance(error, FileNotFoundError) and error.filename:
+            print(f"VM_PREFLIGHT_MISSING_FILE {error.filename!r}", file=sys.stderr, flush=True)
+        return reason(error)
+
     sys.argv = [script, *args]
-    with patch.object(cli, "Window", bounded_window), patch.object(Commands, "run_bound", invoke):
+    with patch.object(cli, "Window", bounded_window), patch.object(Commands, "run_bound", invoke), \
+            patch.object(cli, "reason", diagnose):
         runpy.run_path(script, run_name="__main__")
 
 

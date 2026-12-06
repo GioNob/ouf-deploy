@@ -43,6 +43,8 @@ install -d -m 0755 /usr/local/bin /etc/docker
 install -d -m 0700 /var/lib/g3-vm
 tar --extract --gzip --file docker-29.8.1.tgz --strip-components=1 --no-same-owner -C /usr/local/bin \
     docker/docker docker/dockerd docker/docker-init docker/docker-proxy docker/runc
+# The fixed R3 readers use /usr/bin/docker on the same socket as the pinned CLI.
+ln -sT /usr/local/bin/docker /usr/bin/docker
 tar --extract --gzip --file "$containerd_archive" --strip-components=1 --no-same-owner -C /usr/local/bin \
     bin/containerd bin/containerd-shim-runc-v2 bin/ctr
 version=$(/usr/local/bin/containerd --version)
