@@ -440,8 +440,8 @@ def preconditions(args, observation):
         require(all(running(v) for v in rows.values()), "R3_RUNNING_EPOCHS_REQUIRED")
         require(active(observation), "R3_RESTART_SUPERVISOR_NOT_ACTIVE")
     else:
-        require(any(v["docker"]["Running"] and v["docker"]["Status"] == "running"
-                    for v in rows.values()), "R3_STOP_NO_RUNNING_CANDIDATE")
+        require("failedRoleTables" in observation or any(v["docker"]["Running"] and v["docker"]["Status"] == "running"
+                                                        for v in rows.values()), "R3_STOP_NO_RUNNING_CANDIDATE")
 
 
 def proposal(args, observation):
@@ -470,7 +470,7 @@ def reached(args, before, after, *, before_cleanup=False):
                     and v["docker"]["Pid"] == 0 and v["epoch"] is not None
                     and v["epoch"]["state"] in TERMINAL for v in rows.values())
                 and service_active(after) and after["supervisor"]["state"] == "WAITING" and quiesced(after)
-                and stop_tables_reached(after["tables"], before_cleanup))
+                and stop_tables_reached(after["tables"], before["failedRoleTables"]["role"] if before_cleanup else None))
     if args.action == "restart-policy":
         return False
     if not all(running(v) for v in rows.values()):
@@ -754,34 +754,45 @@ def exited(row, states):
 
 def observe_stop_residue(args, runtime, cfg, head, epochs, sup, boot, snapshot, authenticate, approved):
     authenticate()
-    if getattr(args, "action", None) != "stop" or head["sequence"] != 38:
+    if getattr(args, "action", None) != "stop":
         require(approved is None, "R3_FAILED_ROLE_CLEANUP_SCOPE")
         return
     rows, tables = snapshot["candidates"], snapshot["tables"]
-    adapter, failed = rows["adapter"], rows["southbound"]
-    present = tuple(tables["southbound"][family] for family in ("inet", "bridge"))
-    incident = (exited(failed, {"FAILED"}) and adapter["epoch"] is not None
-                and adapter["epoch"]["epoch"] == failed["epoch"]["epoch"] == 41
-                and adapter["epoch"]["bootId"] == failed["epoch"]["bootId"] == boot)
     if approved is None:
-        if not (incident and any(present) and running(adapter)):
+        residuals = [role for role in ROLES if exited(rows[role], {"FAILED"})
+                     and any(tables[role][family] for family in ("inet", "bridge"))]
+        if not residuals:
             return
-        require(all(tables["adapter"][family] is True for family in ("inet", "bridge")),
-                "R3_FAILED_ROLE_CLEANUP_SCOPE")
+        require(len(residuals) == 1, "R3_FAILED_ROLE_CLEANUP_SCOPE")
+        role, = residuals
     else:
-        old = approved["candidates"]["adapter"]
+        role = approved["failedRoleTables"]["role"]
+    peer, = set(ROLES) - {role}
+    failed, other = rows[role], rows[peer]
+    present = tuple(tables[role][family] for family in ("inet", "bridge"))
+    if approved is not None:
+        old = approved["candidates"][peer]
         require(all(snapshot[k] == approved[k] for k in ("authorization", "configurationSha256"))
-                and failed == approved["candidates"]["southbound"]
-                and exited(adapter, TERMINAL) and adapter["cid"] == old["cid"]
-                and all(adapter["epoch"][k] == old["epoch"][k] for k in ("epoch", "bootId"))
-                and adapter["docker"]["StartedAt"] == old["docker"]["StartedAt"]
-                and not any(tables["adapter"][family] for family in ("inet", "bridge")),
+                and failed == approved["candidates"][role]
+                and exited(other, TERMINAL) and other["cid"] == old["cid"]
+                and all(other["epoch"][k] == old["epoch"][k] for k in ("epoch", "bootId"))
+                and other["docker"]["StartedAt"] == old["docker"]["StartedAt"]
+                and not any(tables[peer][family] for family in ("inet", "bridge")),
                 "R3_FAILED_ROLE_STOP_READBACK_DRIFT")
         if not any(present):
             return  # The runtime has already removed both families.
+    peer_presence = tuple(tables[peer][family] for family in ("inet", "bridge"))
+    if approved is None and exited(other, TERMINAL) and any(peer_presence):
+        # The peer still owns a table while its stop finishes. Publish the
+        # observation; a stop plan cannot claim residual-only cleanup yet.
+        return
     cid = failed["cid"]
-    require(incident and failed["epoch"]["failure"] == "TWO_PHASE_BROKER_DENIED"
-            and any(denial.get("containerId") == cid and denial.get("epoch") == 41
+    require(exited(failed, {"FAILED"}) and other["epoch"] is not None
+            and other["epoch"]["bootId"] == failed["epoch"]["bootId"] == boot
+            and (running(other) and peer_presence == (True, True)
+                 or exited(other, TERMINAL) and peer_presence == (False, False))
+            and failed["epoch"]["failure"] == "TWO_PHASE_BROKER_DENIED"
+            and any(denial.get("containerId") == cid and denial.get("epoch") == failed["epoch"]["epoch"]
                     and denial.get("mode") == "prepare" and denial.get("reason") == "COMMON_LOCK_TIMEOUT"
                     for denial in failed["denials"])
             and present == (True, True) and service_active(snapshot) and quiesced(snapshot)
@@ -794,7 +805,7 @@ def observe_stop_residue(args, runtime, cfg, head, epochs, sup, boot, snapshot, 
             and epoch["configurationHash"] == snapshot["configurationSha256"], "R3_FAILED_ROLE_EPOCH_DRIFT")
     approved_proof = None if approved is None else approved["failedRoleTables"]
     with I.module_scope():
-        proof, rollback = failed_role_gate(runtime, cfg, head, sup, cid, epoch, args, approved_proof)
+        proof, rollback = failed_role_gate(runtime, cfg, head, sup, cid, epoch, args, approved_proof, role)
         if approved_proof is not None:
             authenticate()
             # The preexec owner reacquires the common lock and verifies quiescence,
@@ -869,7 +880,7 @@ def verify_failed_role_tables(backend, profile, record, *, require_absence=False
     return normalization_required
 
 
-def failed_role_gate(runtime, cfg, head, sup, cid, epoch, args, approved_proof):
+def failed_role_gate(runtime, cfg, head, sup, cid, epoch, args, approved_proof, role="southbound"):
     driver, stable = runtime.driver_validator(cfg, cid)
     worker_type = sys.modules[driver.__package__ + ".preparer_v2"].Worker
     folder = Path(cfg["registryRoot"]) / cid / "epochs" / str(epoch["epoch"])
@@ -878,7 +889,7 @@ def failed_role_gate(runtime, cfg, head, sup, cid, epoch, args, approved_proof):
     admission = worker.record()
     raw = runtime.read(folder / "driver.json")
     grant, driver_hash = driver.validate(raw), sha(raw)
-    signed = head["authorization"]["roles"]["southbound"]
+    signed = head["authorization"]["roles"][role]
     binding = {"authorizationSha256": head["sha256"], "epoch": epoch["epoch"], "containerId": cid,
                "configurationHash": signed["admissionConfigurationSha256"]}
     coordinator = sup["coordinator"]
@@ -909,7 +920,7 @@ def failed_role_gate(runtime, cfg, head, sup, cid, epoch, args, approved_proof):
                 and record["containerGeneration"] in (None, generation)
                 and backend.generation_alive(generation) is False, "R3_FAILED_ROLE_GENERATION_DRIFT")
         normalization_required = verify_failed_role_tables(backend, grant["profile"], record)
-        proof = {"role": "southbound", "driverSha256": driver_hash,
+        proof = {"role": role, "driverSha256": driver_hash,
                  "structureSha256": record["sharedStructureHash"],
                  "preexecRecordSha256": sha(canonical(record)),
                  "normalizationRequired": (normalization_required if approved_proof is None
@@ -955,6 +966,6 @@ def finish_lifecycle_readback(args, before, report, errors):
         poll(args, before, report)
 
 
-def stop_tables_reached(tables, before_cleanup):
+def stop_tables_reached(tables, residue_role):
     return all(not table[family] for role, table in tables.items()
-               if not before_cleanup or role != "southbound" for family in ("inet", "bridge"))
+               if role != residue_role for family in ("inet", "bridge"))

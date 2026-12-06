@@ -96,11 +96,11 @@ class Review(unittest.TestCase):
             mandate.validate(dict(req, confirmNoReturn="true"), self.cfg)
 
     def test_compensation_requires_protected_apply_and_has_no_sign_phase(self):
-        req = dict(self.req, release="next", direction="compensate", failureRun=mandate.PARTIAL_STOP_RUN,
+        req = dict(self.req, release="next", direction="compensate", failureRun="78000001234",
                    claimSha256="a" * 64)
         req["digest"] = mandate.intent(req)
         self.invoke(req)
-        for fields in [{"phase": "sign"}, {"failureRun": "123"}, {"queue": "inventory"}]:
+        for fields in [{"phase": "sign"}, {"failureRun": self.req["run"]}, {"queue": "inventory"}]:
             with self.assertRaisesRegex(mandate.Held, "PARTIAL_STOP_REQUEST_SCOPE"):
                 mandate.validate({**req, **fields}, self.cfg)
         apply = dict(req, phase="apply", digest="b" * 64)
@@ -793,22 +793,22 @@ class Protocol(unittest.TestCase):
             self.assertEqual(jobs["apply"]["needs"], "plan")
             comp = {**env, "RELEASE": "next", "DIRECTION": "compensate",
                     "WORKER_PROOF": "false", "FAILURE_CLAIM_SHA256": "a" * 64}
-            for run in (mandate.PARTIAL_STOP_RUN, mandate.FAILED_START_RUN, mandate.STALE_TASK_START_RUN):
+            for run in ("78000001234", "78000001235", "78000001236"):
                 with patch.dict(os.environ, {**comp, "FAILURE_RUN": run}):
                     exec(compile(code, "intent", "exec"), {})
                 req.update(direction="compensate", failureRun=run, claimSha256="a" * 64)
                 self.assertIn(mandate.intent(req), Path(d, "summary").read_text())
-            with patch.dict(os.environ, {**comp, "FAILURE_RUN": mandate.STALE_TASK_START_RUN,
-                                         "GITHUB_RUN_ID": mandate.STALE_TASK_START_RUN}):
+            with patch.dict(os.environ, {**comp, "FAILURE_RUN": "78000001236",
+                                         "GITHUB_RUN_ID": "78000001236"}):
                 with self.assertRaises(SystemExit):
                     exec(compile(code, "intent", "exec"), {})
-            retry = {**comp, "DIRECTION": mandate.PROBE_RETRY, "FAILURE_RUN": mandate.FAILED_PROBE_RUN}
+            retry = {**comp, "DIRECTION": mandate.PROBE_RETRY, "FAILURE_RUN": "78000001237"}
             with patch.dict(os.environ, retry):
                 exec(compile(code, "intent", "exec"), {})
-            req.update(direction=mandate.PROBE_RETRY, failureRun=mandate.FAILED_PROBE_RUN)
+            req.update(direction=mandate.PROBE_RETRY, failureRun="78000001237")
             mandate.validate(dict(req, digest=mandate.intent(req)), {"commit": req["commit"]})
             self.assertIn(mandate.intent(req), Path(d, "summary").read_text())
-            for drift in ({"FAILURE_RUN": mandate.FAILED_START_RUN}, {"GITHUB_RUN_ID": mandate.FAILED_PROBE_RUN}):
+            for drift in ({"FAILURE_RUN": "001"}, {"GITHUB_RUN_ID": "78000001237"}):
                 with patch.dict(os.environ, {**retry, **drift}), self.assertRaises(SystemExit):
                     exec(compile(code, "intent", "exec"), {})
 
