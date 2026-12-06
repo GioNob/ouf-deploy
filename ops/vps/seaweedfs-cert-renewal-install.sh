@@ -17,13 +17,13 @@ if [[ "${release##*/}" != "$commit" ]]; then
     exit 2
 fi
 name=ouf-seaweedfs-cert-renewal
-dest=/opt/$name
-state=/var/lib/$name
+dest=/opt/ouf-seaweedfs-cert-renewal
+state=/var/lib/ouf-seaweedfs-cert-renewal
 unit_dir=/etc/systemd/system
 units=("$name.service" "$name.timer")
 sources=(main.py change.py rotation.py common.py certs.py site_profile.py probes.py java_tls.py stores.py s3get.py)
 
-stage=$(mktemp -d "/opt/.$name.XXXXXXXX")
+stage=$(mktemp -d "${dest%/*}/.$name.XXXXXXXX")
 staged_unit=
 cleanup() {
     if [[ -n "$staged_unit" ]]; then

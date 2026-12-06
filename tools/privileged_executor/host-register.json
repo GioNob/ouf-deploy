@@ -507,12 +507,16 @@
         ],
         "unitPatterns": [
           "ouf-authority-mandate-renewal.service",
-          "ouf-authority-mandate-renewal.timer"
+          "ouf-authority-mandate-renewal.timer",
+          "ouf-seaweedfs-cert-renewal.service",
+          "ouf-seaweedfs-cert-renewal.timer"
         ],
         "installRoots": [
           "/etc/systemd/system",
           "/etc/ouf/authority-mandate-renewal",
-          "/var/lib/ouf-authority-mandate-renewal"
+          "/var/lib/ouf-authority-mandate-renewal",
+          "/opt/ouf-seaweedfs-cert-renewal",
+          "/var/lib/ouf-seaweedfs-cert-renewal"
         ]
       },
       "restoreOrder": 8,

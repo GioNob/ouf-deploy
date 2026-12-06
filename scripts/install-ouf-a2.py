@@ -291,8 +291,10 @@ def install(files, spec):
         if RULE in changed:
             staged[RULE] = stage(RULE, *files[RULE], cleanup)
             visudo("-f", str(staged[RULE]))
+        profile = files[ROOT / "profile.json"][0]
+        renewal = ROOT / "books" / "seaweedfs-cert-renewal"
         for directory in (ROOT, ROOT / "lib", ROOT / "lib/module_release", ROOT / "books",
-                          ROOT / "state", *journals(files[ROOT / "profile.json"][0])):
+                          renewal, renewal / json.loads(profile)["commit"], ROOT / "state", *journals(profile)):
             if not directory.exists():
                 directory.mkdir(mode=0o700)
                 sync_dir(directory.parent)
