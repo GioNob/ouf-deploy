@@ -1,0 +1,112 @@
+name: Qualify Semantic T2 D-080
+
+on:
+  workflow_dispatch:
+    inputs:
+      candidate_commit:
+        description: Approved Semantic T2 source commit (full SHA)
+        required: true
+        type: string
+      candidate_run:
+        description: Successful Semantic module-ci.yml run ID
+        required: true
+        type: string
+      candidate_artifact:
+        description: Semantic image artifact ID in that run
+        required: true
+        type: string
+      candidate_zip_sha256:
+        description: Approved SHA-256 of the original GitHub artifact ZIP
+        required: true
+        type: string
+      candidate_image_id:
+        description: Approved Docker config ID (sha256:...)
+        required: true
+        type: string
+      rebuild_expired:
+        description: Attempt exact reconstruction if GitHub reports an expired artifact
+        default: false
+        type: boolean
+      predecessor_tested_commit:
+        description: Full CI checkout SHA, required only to rebuild expired Semantic #75
+        type: string
+      candidate_tested_commit:
+        description: Full CI checkout SHA, required only to rebuild an expired T2
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+  id-token: write
+  attestations: write
+
+jobs:
+  qualification:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Check out the reviewed HTTP fixture
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: GioNob/ouf-semantic-registry
+          ref: f7c04b61854a818109eef5ad2a32d015a8752c14
+          path: semantic-fixture
+          persist-credentials: false
+      - name: Test and prepare the driver
+        run: |
+          python3 -B -m unittest discover -s tests -p test_semantic_d080.py
+          git -C semantic-fixture apply --check "$PWD/patches/semantic-t2-d080-v27-v28.patch"
+          git -C semantic-fixture apply "$PWD/patches/semantic-t2-d080-v27-v28.patch"
+          bash -n semantic-fixture/scripts/predecessor-return/run.sh
+          node --check semantic-fixture/scripts/predecessor-return/fixture.mjs
+          node --check semantic-fixture/scripts/predecessor-return/scenario.mjs
+      - name: Verify the two admitted release artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          D080_CANDIDATE_COMMIT: ${{ inputs.candidate_commit }}
+          D080_CANDIDATE_RUN: ${{ inputs.candidate_run }}
+          D080_CANDIDATE_ARTIFACT: ${{ inputs.candidate_artifact }}
+          D080_CANDIDATE_ZIP_SHA256: ${{ inputs.candidate_zip_sha256 }}
+          D080_CANDIDATE_IMAGE_ID: ${{ inputs.candidate_image_id }}
+          D080_REBUILD_EXPIRED: ${{ inputs.rebuild_expired }}
+          D080_PREDECESSOR_TESTED_COMMIT: ${{ inputs.predecessor_tested_commit }}
+          D080_CANDIDATE_TESTED_COMMIT: ${{ inputs.candidate_tested_commit }}
+        run: python3 -B -m tools.semantic_d080 acquire semantic-fixture/target
+      - name: Exercise A/B/A against one isolated PostgreSQL
+        run: |
+          support=(postgres:17-alpine node:22-alpine)
+          for image in "${support[@]}"; do docker pull "$image"; done
+          postgres_id="$(docker image inspect --format '{{.Id}}' "${support[0]}")"
+          node_id="$(docker image inspect --format '{{.Id}}' "${support[1]}")"
+          export D080_TRACE_DIR="$RUNNER_TEMP/semantic-d080-trace"
+          mkdir "$D080_TRACE_DIR"
+          export D080_SLOT_SQL="$PWD/tests/fixtures/semantic-d080-v27-slot.sql"
+          (cd semantic-fixture && bash scripts/predecessor-return/run.sh --offline "$postgres_id" "$node_id")
+          mkdir d080-evidence
+          python3 -B -m tools.semantic_d080 receipt semantic-fixture/target "$D080_TRACE_DIR" \
+            d080-evidence/semantic-t2-d080.json
+      - name: Sign the receipt with the hosted job identity
+        id: receipt
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-path: d080-evidence/semantic-t2-d080.json
+          create-storage-record: false
+      - name: Verify the signed receipt
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUNDLE: ${{ steps.receipt.outputs.bundle-path }}
+        run: |
+          cp "$BUNDLE" d080-evidence/semantic-t2-d080.sigstore.json
+          gh attestation verify d080-evidence/semantic-t2-d080.json \
+            --bundle d080-evidence/semantic-t2-d080.sigstore.json \
+            --repo "$GITHUB_REPOSITORY" --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/semantic-t2-d080.yml" \
+            --source-digest "$GITHUB_SHA" --source-ref "$GITHUB_REF" --deny-self-hosted-runners
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: semantic-t2-d080-${{ github.run_id }}-${{ github.run_attempt }}
+          path: d080-evidence/
+          if-no-files-found: error
+          retention-days: 30

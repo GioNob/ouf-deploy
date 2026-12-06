@@ -18,7 +18,7 @@ case "$mode" in
 esac
 
 # Claude fills this pin after review and commit (D-001).
-C=a2efdf8268602e35bb97c31577e74ac28f6f9ff1
+C=6e44374791e9d55dd3969d588ec9e52b4fc5d3b7
 [[ "$C" =~ ^[0-9a-f]{40}$ && "$C" != 0000000000000000000000000000000000000000 ]] \
   || { echo 'runbook non ancora fissato a un commit' >&2; exit 2; }
 P=889c603f0d17cb54060951bcf4c4f9b8c9ebd9e52b392c70209bbb9755d797d9
@@ -172,7 +172,7 @@ delivery() {
   fetch tools/semantic_provider_r3/lease_transition.py 5d7668c7b5b96b7d176dfd3f30cf1cd1916a2f3015e142c6802e033ba0368dcc
   fetch tools/semantic_provider_r3/lease_transition_overlay.py ff9e500b67dd4c6cb2c45b3ba10d2e030c0a19eb86932351d152e07a6cd12da9
   fetch tools/semantic_provider_r3/lease_transition_runtime.py eb736dda46c0ebb1cbaf4daf7723f3ddb9d637fe17734b85fb081ba3dc45d0b7
-  fetch tools/semantic_provider_r3/operate.py 83394c43957955b86cfe3fd4aa9e55c6cc12b23aef82b4cc177048d1c5cf26b5
+  fetch tools/semantic_provider_r3/operate.py ad4f88c414ecd4334edca16a44ee43f0c3277c0ed385030f4993357123960dba
   fetch tools/semantic_provider_r3/quota_observer.py bd18286416c6574f5dbb5812351ce5eeb530d3eee64b2220effe2ee3cbee1552
   fetch tools/semantic_provider_r3/read_adapter_v16.py 66b1dd83d4543e4454036489ff64433d16a9a30bb63127b4310431271064de77
   fetch tools/semantic_provider_r3/read_identity_provider_v13.py 7aa1a9067f59d1fb15341d6567bd88af8eac4bbd0b027df6751235190297d4e7
@@ -221,6 +221,23 @@ OPSTATE=$HOME/.ouf-r3-operate-$ACTION
 M=/var/lib/ouf-storage-migration
 VOLATILE_RESULT=$M/semantic-provider-b1-rootfs-20261116-mountpoint-0711/result.json
 VOLATILE_RESULT_SHA=49a82a05f7f935e63b76cfacdda742f928c112a1de2a61353436ef1cdac3f2b8
+VOLATILE_ARGS=()
+if [[ $ACTION == start ]]; then
+  if [[ -v OUF_R3_D042_RESULT || -v OUF_R3_D042_SHA256 || -v OUF_R3_VOLATILE_SOURCE ]]; then
+    [[ ${OUF_R3_D042_RESULT:-} == /* && ${OUF_R3_D042_SHA256:-} =~ ^[0-9a-f]{64}$ &&
+       ${OUF_R3_VOLATILE_SOURCE:-} == /* ]] ||
+      { printf '%s\n' '{"status":"HELD","reason":"R3_VOLATILE_INPUTS_REQUIRED"}'; exit 2; }
+    VOLATILE_ARGS=(
+      --volatile-rootfs-result "$OUF_R3_D042_RESULT" --volatile-rootfs-result-sha256 "$OUF_R3_D042_SHA256"
+      --volatile-source "$OUF_R3_VOLATILE_SOURCE"
+    )
+  else
+    VOLATILE_ARGS=(
+      --volatile-rootfs-result "$VOLATILE_RESULT" --volatile-rootfs-result-sha256 "$VOLATILE_RESULT_SHA"
+      --volatile-source "$S/semantic-provider-v2-offline-rootfs-s3BU0nDX/source"
+    )
+  fi
+fi
 case "$mode" in
   plan)
     D=$(sudo mktemp -d "$S/semantic-provider-r3-operate-source.XXXXXXXX")
@@ -238,13 +255,6 @@ case "$mode" in
     delivery
     ;;
 esac
-VOLATILE_ARGS=()
-if [[ $ACTION == start ]]; then
-  VOLATILE_ARGS=(
-    --volatile-rootfs-result "$VOLATILE_RESULT" --volatile-rootfs-result-sha256 "$VOLATILE_RESULT_SHA"
-    --volatile-source "$S/semantic-provider-v2-offline-rootfs-s3BU0nDX/source"
-  )
-fi
 WRAPPER_SHA=$(sudo sha256sum "$WRAPPER" | cut -d' ' -f1)
 SYSTEMCTL_SHA=$(sha256sum /usr/bin/systemctl | cut -d' ' -f1)
 args=(

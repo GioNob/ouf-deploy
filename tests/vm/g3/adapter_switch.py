@@ -39,6 +39,8 @@ UPGRADE = "scripts/upgrade-semantic-provider-r3.py"
 KEY_REF = "vm-adapter-switch"
 WAITING = "SEMANTIC_PROVIDER_R3_UPGRADED_WAITING"
 ISSUED = "SEMANTIC_PROVIDER_OPERATION_AUTHORIZATION_ISSUED"
+SEMANTIC_T2 = "adapter-switch-semantic-t2"
+CONTAINERD_CASES = {"adapter-switch-mountpoints", SEMANTIC_T2}
 
 
 def state(frame):
@@ -507,7 +509,7 @@ def close(data, number, live, *, partial=False):
     return {"roles": result, "sets": closed["sets"], "journal": closed["journal"]}
 
 
-def configure_baseline(quota, details, *, containerd=False):
+def configure_baseline(quota, details, *, containerd=False, semantic_t2=False):
     native = native_tools(containerd=containerd)
     data = read_fixture(quota)
     if containerd:
@@ -538,6 +540,11 @@ def configure_baseline(quota, details, *, containerd=False):
     peer = data["identityProviderPeer"]
     peer["peer"]["dockerBinding"] = native["docker"]
     peer["southbound"]["containerId"] = frames["southbound"]["Id"]
+    semantic = {}
+    if semantic_t2:
+        from adapter_switch_semantic_t2 import baseline
+
+        semantic["originalSemanticCid"] = baseline(data, name, networks)
     if quota:
         # Origin 39 already owns the staged D-107 mounts. Its plan's retained
         # adapter predates this window, so keep the old southbound lineage.
@@ -579,7 +586,7 @@ def configure_baseline(quota, details, *, containerd=False):
     details.update(head=head, acceptance=acceptance["manifest"], live=live,
                    nft=wait_lease(data, ORIGIN, live)["sets"])
     write(WORK / "state.json", {"data": data, "native": native, "authority": authority, "origin": origin,
-                               "live": live, "networks": networks})
+                               "live": live, "networks": networks, **semantic})
 
 
 def arguments(data, native, index, authority, version, *, wrapper):
@@ -665,7 +672,7 @@ def switched(number, head, plan, result, old, selected, retired):
 
 
 def exercise(case, details, check):
-    containerd = case == "adapter-switch-mountpoints"
+    containerd = case in CONTAINERD_CASES
     retained = load(WORK / "state.json")
     original, native, authority, origin = (retained[key] for key in ("data", "native", "authority", "origin"))
     sys.modules["tools.materialize_southbound_kernel_v2"] = materializer()
@@ -739,6 +746,10 @@ def exercise(case, details, check):
     else:
         details["lease40"] = renew(forward, FORWARD, live)
         check("D115-LEASE-40")
+    if case == SEMANTIC_T2:
+        from adapter_switch_semantic_t2 import exercise as semantic_t2
+
+        semantic_t2(forward, native, authority, retained["originalSemanticCid"], image_name, head, live, details, check)
     if quota:
         from adapter_switch_quota import qualify_after_switch
 
@@ -786,8 +797,9 @@ def main(phase, case):
         if phase == "pre":
             WORK.mkdir(mode=0o700)
             shutil.copyfile(ROOT / "adapter-switch-commit", WORK / "baseline-commit")
-            containerd = case == "adapter-switch-mountpoints"
-            configure_baseline(case == "adapter-switch-quota", details, containerd=containerd)
+            containerd = case in CONTAINERD_CASES
+            configure_baseline(case == "adapter-switch-quota", details, containerd=containerd,
+                               semantic_t2=case == SEMANTIC_T2)
             if containerd:
                 check("D115-D042-CONTAINERD")
             check("D115-39-SIGNED")

@@ -1,0 +1,64 @@
+import re
+
+from certs import fingerprint
+from common import docker, need, sha
+from java_tls import image_file, java_process
+from site_profile import inspect
+
+PASSWORD = "changeit"
+
+
+def keytool(row, work, *args):
+    return docker(
+        "KEYTOOL_" + row["label"], "run", "--rm", "--pull=never", "--network", "none",
+        "--read-only", "--log-driver", "none", "--user", "0:0", "--entrypoint", row["keytool"],
+        "--mount", f"type=bind,source={work},target=/work",
+        "--env", "JAVA_TOOL_OPTIONS=", "--env", "JDK_JAVA_OPTIONS=", "--env", "_JAVA_OPTIONS=",
+        row["image"], "-J-Duser.language=en", "-J-Duser.country=US", "-J-XX:-UsePerfData",
+        *args, timeout=60,
+    ).stdout
+
+
+def listed(raw):
+    entries = raw.split(b"Alias name: ")[1:]
+    count = re.search(rb"(?m)^Your keystore contains ([0-9]+) entr(?:y|ies)\s*$", raw)
+    need(count and int(count[1]) == len(entries), "KEYTOOL_LIST_COUNT")
+    result = {}
+    for entry in entries:
+        alias = entry.splitlines()[0].decode("utf-8")
+        types = re.findall(rb"(?m)^Entry type: (\w+)\s*$", entry)
+        need(alias not in result and types == [b"trustedCertEntry"]
+             and entry.count(b"-----BEGIN CERTIFICATE-----") == 1, "KEYTOOL_TRUST_ENTRY")
+        result[alias] = fingerprint(entry)
+    return result
+
+
+def build(window, row, old_ca):
+    pid, _, env = inspect(row)
+    java_process(row, env)
+    cacerts = row["cacerts"]
+    need(sha(image_file(pid, row["keytool"])) == row["keytoolSha256"]
+         and sha(image_file(pid, cacerts)) == row["cacertsSha256"], "JDK_CONTENT_DRIFT")
+    work = window / row["label"]
+    work.mkdir(mode=0o700)
+    for name, path in (("stage-old", old_ca), ("stage-new", window / "ca.pem")):
+        (work / f"{name}.pem").write_bytes(path.read_bytes())
+    original = listed(keytool(row, work, "-list", "-rfc", "-keystore", cacerts,
+                              "-storetype", "PKCS12", "-storepass", PASSWORD))
+    need(len(original) == row["trustedEntries"], "JDK_ANCHOR_COUNT")
+    expected = dict(original)
+    target = "/work/truststore.p12"
+    dest = ("-keystore", target, "-storetype", "PKCS12", "-storepass", PASSWORD)
+    keytool(row, work, "-importkeystore", "-noprompt", "-srckeystore", cacerts,
+            "-srcstoretype", "PKCS12", "-srcstorepass", PASSWORD, "-destkeystore", target,
+            "-deststoretype", "PKCS12", "-deststorepass", PASSWORD)
+    for alias in ("stage-old", "stage-new"):
+        pem = f"{alias}.pem"
+        value = fingerprint((work / pem).read_bytes())
+        need(alias not in expected and value not in expected.values(), "STAGE_CA_COLLISION")
+        keytool(row, work, "-importcert", "-noprompt", "-alias", alias, "-file", "/work/" + pem,
+                *dest)
+        expected[alias] = value
+    need(listed(keytool(row, work, "-list", "-rfc", *dest)) == expected, "JDK_ANCHOR_SET_DRIFT")
+    (work / "truststore.p12").replace(window / (row["label"] + ".p12"))
+    return len(expected)
