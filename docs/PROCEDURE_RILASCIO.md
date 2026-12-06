@@ -349,10 +349,15 @@ Il 17/19 del 4 dicembre conta task. Le due righe senza esercizio sono 60w e
 60w-c, entrambe del lettore della revisione ACTIVE. Il residuo di rotte del
 piano originario della linea 3 riguarda due percorsi della famiglia F3.
 
-| Tool chatbot | Rotta governata (`POST`) | Owner e permesso |
-|---|---|---|
-| `urban.object.related_search` | `mcp-related-search` · `/internal/capabilities/v1/execute/urban.object.related_search` | UDP · `/api/udp/v1/objects/related-search` · `urban.object.related_search` per HUMAN delegato · ricevuta C-RS |
-| `ouf.operations.explain` | `mcp-operations-explain` · `/internal/capabilities/v1/execute/ouf.operations.explain` | Ingestion · `/api/internal/v1/ingestion/operations/incidents/explain` · `operations.incident.explain` sulla risorsa `operational` · ricevuta C-EX |
+- `urban.object.related_search` usa la rotta `mcp-related-search` con
+  `POST /internal/capabilities/v1/execute/urban.object.related_search`.
+  UDP espone `/api/udp/v1/objects/related-search` al HUMAN delegato con il
+  permesso `urban.object.related_search` e la ricevuta C-RS.
+- `ouf.operations.explain` usa la rotta `mcp-operations-explain` con
+  `POST /internal/capabilities/v1/execute/ouf.operations.explain`.
+  Ingestion espone `/api/internal/v1/ingestion/operations/incidents/explain`
+  con il permesso `operations.incident.explain` sulla risorsa `operational`
+  e la ricevuta C-EX.
 
 Il 60v del 26 novembre aveva lasciato fuori #129. La ripresa 60m-b-c
 richiedeva il confronto con le 97 risorse del 60v e l'export successivo
@@ -373,19 +378,104 @@ i tre task D-113 per `related_search` (UDP #70, Onboarding #106 e
 `onb-descrittori`). Verificare il descrittore HUMAN e la grant effettiva
 della sessione sulla fixture scelta leggendo la policy ACTIVE.
 
-**Blocco 1 · Preflight in sola lettura.** Consegnare un file privato di
-riscontro con `APPLIED`, SHA della sorgente e digest del bundle applicato,
-export APISIX completo, `READY` e digest delle immagini UDP, Ingestion e
-MCP effettive, proiezione ACTIVE (revisione, checksum, generation) e
-riferimento alla policy ACTIVE. Aprire `bundle.json` dallo ZIP verificato.
-Cercare entrambi gli ID come `kind: routes` e confrontare stato, metodo,
-URI, binding, plugin e digest col readback del rilascio. Verificare che ogni
-rotta dell'export sia coperta dal bundle e che i due ID storici
-`ouf-5708b3900d0f-001` e `ouf-6f5155e48422-001` risultino assenti.
-Confrontare le immagini con i contratti C-RS/C-EX e il dispatch MCP con
-le URI dedicate. `HELD` se mancano uno di questi riscontri o la grant
-effettiva per lo smoke, indicando nel file il preciso elemento mancante.
-Se le rotte e gli owner risultano già applicati, proseguire al blocco 4.
+**Blocco 1 · Preflight in sola lettura.** Eseguire sul VPS dal checkout in
+custodia root. Usare il run e il digest `receipt` del riepilogo Gateway
+`APPLIED` corrente, alla voce **Return inputs**. Copiare in custodia root lo
+ZIP originale dell'artefatto CI, senza estrarlo o ricomprimerlo. Il digest
+`receipt` vincola lo snapshot del rilascio. Lo SHA-256 dello ZIP è
+`ci.zipSha256` nello snapshot. Il token HUMAN già emesso deve consentire la
+lettura della proiezione e della policy ACTIVE. Fornirlo in un file root
+`0600`. Usare l'origine HTTPS approvata con la CA di sistema.
+
+```bash
+set +x
+script='<percorso-assoluto-checkout-root>/scripts/r050-preflight.py'
+release_run='<run-deploy-gateway-APPLIED-corrente>'
+receipt='<digest-receipt-dal-riepilogo-APPLIED>'
+bundle='<percorso-assoluto-ZIP-originale-in-custodia-root>'
+installation='<id-installazione>'
+origin='<origine-HTTPS-approvata>'
+token_file='<percorso-assoluto-file-token-HUMAN-root-0600>'
+evidence='<percorso-assoluto-prove-reviewate-root-0600>'
+evidence_sha='<sha256-approvato-del-file-prove>'
+out=$(sudo -n /usr/bin/mktemp -d /root/ouf-r050.XXXXXXXX) || exit 1
+
+sudo -n /usr/bin/python3 -I -B "$script" preflight \
+  --release-run "$release_run" --receipt "$receipt" --bundle "$bundle" \
+  --readback "$out/apisix.json" --report "$out/preflight.json" \
+  --installation-id "$installation" --origin "$origin" --token-file "$token_file" \
+  --evidence "$evidence" --evidence-sha256 "$evidence_sha" </dev/null
+```
+
+`apisix.json` contiene tutte le collezioni del contratto Gateway
+(`routes`, `upstreams`, `services`, `plugin_configs`, `plugin_metadata`,
+`global_rules`). Il comando salva export e report come file root `0600`.
+Su terminale scrive solo `PASS` o `HELD`. In caso di `HELD` restituisce
+codice 1. Custodire il motivo in `preflight.json` e tenere l'export fuori
+da log e chat.
+
+Il file delle prove reviewate usa lo schema seguente. I riferimenti puntano
+alle qualifiche delle immagini effettive e alle decisioni HUMAN per le
+fixture dello smoke. Copiare la scadenza dalla prova della sessione.
+Il preflight verifica i riferimenti e l'intervallo delle grant contro la
+policy ACTIVE riletta. La valutazione della sessione proviene dalla
+decisione già custodita.
+
+```json
+{
+  "schema": "ouf.r050.reviewed-evidence.v1",
+  "modules": {
+    "udp": {"contract": "C-RS", "imageId": "sha256:<digest>", "ref": "<qualifica>"},
+    "ingestion": {"contract": "C-EX", "imageId": "sha256:<digest>", "ref": "<qualifica>"},
+    "mcp": {
+      "contract": "DEDICATED_DISPATCH",
+      "imageId": "sha256:<digest>",
+      "ref": "<qualifica>",
+      "dispatch": {
+        "urban.object.related_search":
+          "/internal/capabilities/v1/execute/urban.object.related_search",
+        "ouf.operations.explain": "/internal/capabilities/v1/execute/ouf.operations.explain"
+      }
+    }
+  },
+  "grants": {
+    "urban.object.related_search": {
+      "policyRef": "<policyRef>", "contentHash": "<contentHash>", "grantId": "<grant-id>",
+      "actorType": "HUMAN", "allowed": true, "validUntil": "<data-ora-ISO-8601-UTC>",
+      "tenantId": "<tenant>", "subjectId": "<subject-HUMAN>",
+      "decisionRef": "<decisione>", "fixtureRef": "<oggetto>"
+    },
+    "operations.incident.explain": {
+      "policyRef": "<policyRef>", "contentHash": "<contentHash>", "grantId": "<grant-id>",
+      "actorType": "HUMAN", "allowed": true, "validUntil": "<data-ora-ISO-8601-UTC>",
+      "tenantId": "<tenant>", "subjectId": "<subject-HUMAN>",
+      "decisionRef": "<decisione>", "fixtureRef": "<incidente>"
+    }
+  }
+}
+```
+
+Il preflight confronta già bundle e readback. Per ripetere il solo confronto
+sullo stesso export, usare gli stessi argomenti e un nuovo report. Il
+comando legge il journal e il profilo A2 e confronta i file senza contattare
+APISIX, Docker o Authorization.
+
+```bash
+sudo -n /usr/bin/python3 -I -B "$script" compare \
+  --release-run "$release_run" --receipt "$receipt" --bundle "$bundle" \
+  --readback "$out/apisix.json" --report "$out/confronto.json" </dev/null
+```
+
+Il confronto apre `bundle.json` solo dopo aver verificato il digest dello
+ZIP contro lo snapshot `APPLIED`. Risolve i binding del profilo usato per
+l'apply e verifica che le righe risolte siano quelle dello snapshot.
+Controlla la generazione APISIX, lo stato, `POST`, URI, binding e plugin delle
+due rotte. Il report registra le impronte dei due corpi per rotta. Applica
+le stesse regole del rilascio per i default APISIX e i campi cifrati.
+Verifica la copertura di tutte le rotte e l'assenza di
+`ouf-5708b3900d0f-001` e `ouf-6f5155e48422-001`.
+Se il preflight restituisce `PASS`, proseguire al blocco 4.
+[Script R-050](../scripts/r050-preflight.py) · [Test](../tests/test_r050_preflight.py)
 
 **Task di codice solo in caso di difformità confermata.** In
 `ouf-api-gateway`, portare il delta delle due rotte sul predecessore
@@ -425,8 +515,8 @@ se la nuova configurazione deve rientrare, usare §2.4 e verificare
 owner, ripristinare il Gateway prima dei moduli. Usare il percorso D-100
 per ciascun rilascio, con verifica in esercizio prima del merge.
 
-**Blocco 4 · Chatbot e chiusura.** Per le prove ancora aperte, dalla sessione HUMAN autorizzata usare
-un oggetto già pubblicato con una relazione nota e un incidente Ingestion
+**Blocco 4 · Chatbot e chiusura.** Per le prove ancora aperte, usare dalla
+sessione HUMAN autorizzata un oggetto già pubblicato con una relazione nota e un incidente Ingestion
 leggibile già censito da `ouf.operations.incidents`. Passare i due file
 JSON con gli argomenti esatti del manifest, incluso `incidentId` per
 `explain`. Conservare una trascrizione sanificata con esito strutturato,
