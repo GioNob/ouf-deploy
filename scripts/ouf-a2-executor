@@ -18,15 +18,15 @@ if __name__ == "__main__":
 sys.path.insert(0, str(ROOT / "lib"))
 from mandate import Held, authorize, github_reader, need, validate
 from store import read, trusted
-from pipeline import Cutover
+from pipeline import Cutover, install_cert_renewal
 from module_operation import ModuleInstall, ModuleRelease
 from gateway_operation import GatewayRelease
 from vertical_mock_admin import OPERATION, VerticalMockAdmin
 from source_api_quota import execute as quota
 def dispatch(req, cfg, state, get, source_get=None, *, token=None):
     review = authorize(req, cfg, get, state)
-    if req.get("operation") == "module-install":
-        return ModuleInstall(cfg, state, req).execute(review)
+    if req.get("operation") in ("module-install", "seaweedfs-cert-renewal"):
+        return ModuleInstall(cfg, state, req).execute(review) if req["operation"] == "module-install" else install_cert_renewal(req, review, ROOT, trusted)
     if req.get("operation") == "semantic-database-migration":
         return Cutover(cfg, state, req).database_operation(review)
     if req.get("operation") == "module-release":
