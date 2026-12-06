@@ -117,6 +117,14 @@ def inspect(profile):
         spec["path"] = str(book)
         files[book] = (raw_book, 0o600)
     files[ROOT / "profile.json"] = (json.dumps(cfg, sort_keys=True, separators=(",", ":")).encode(), 0o600)
+    renewal = ROOT / "books" / "seaweedfs-cert-renewal" / cfg["commit"]
+    for directory, names in (
+            ("ops/vps", ("seaweedfs-cert-renewal-install.sh",)),
+            ("ops/systemd", ("ouf-seaweedfs-cert-renewal.service", "ouf-seaweedfs-cert-renewal.timer")),
+            ("tools/cert_autorenew", ("main.py", "change.py", "rotation.py", "common.py", "certs.py",
+                                     "site_profile.py", "probes.py", "java_tls.py", "stores.py", "s3get.py",
+                                     "TlsProbe.java"))):
+        files.update({renewal / name: (blob(f"{directory}/{name}"), 0o600) for name in names})
     for module, directory in [(n, "privileged_executor") for n in LIB] + [
             (n, "semantic_application_cutover") for n in MODELS] + [("semantic_identity_v25", "semantic_provider_r3")]:
         files[ROOT / "lib" / (module + ".py")] = (blob(f"tools/{directory}/{module}.py"), 0o600)

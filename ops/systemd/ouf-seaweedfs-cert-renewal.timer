@@ -1,0 +1,10 @@
+[Unit]
+Description=Check the SeaweedFS stage certificates daily
+
+[Timer]
+OnCalendar=daily
+Persistent=true
+Unit=ouf-seaweedfs-cert-renewal.service
+
+[Install]
+WantedBy=timers.target
