@@ -1132,3 +1132,10 @@ Ricalcolati 11 digest dell'installer a partire dai blob Git di `c80ae973`. La di
 ## 3 dicembre 2026 · chiusura degli import g3 nei wrapper R3
 
 Il plan `stop-38` su `c80ae973` si è fermato nel ramo nft di `operate.command` per un import g3 assente dalla consegna. Il candidato su `f45eb19d` aggiunge 13 blob alla distinta comune, ricavata dagli import dei sorgenti fissati. La verifica offline trova l'omissione nella distinta precedente e raggiunge `read_output` con nft simulato nella consegna nuova. Passano 74 test delle tre suite R3, con un caso netns riservato a Linux, gli otto test dei workflow manuali e `bash -n` sui quattro wrapper. [Generatore](../scripts/gen_r3_runbook_delivery.py) · [Test dei wrapper](../tests/test_r3_runbooks.py)
+
+## 6 dicembre 2026 · PR #290 · regressioni G3 e comando V5
+
+La prova locale controlla la readiness di systemd, la scelta del backend e le due
+invocazioni documentate. Passano 72 test G3 e sette test V5, con un caso G3 riservato
+a Linux saltato. La prova degli scenari nella VM resta pendente.
+[Test del banco](../tests/test_g3_vm_harness.py) · [Registro](../releases/storage-functional-status-20261107.json)

@@ -319,8 +319,7 @@ def scenario_run(scenario, work, results):
             with (results / "scenario.sha256").open("a") as hashes:
                 hashes.write(f"{digest}  {target}\n")
         if engine_files:
-            classic_store = adapter_switch and scenario not in PINNED_ENGINE_CASES
-            backend = "overlay2" if classic_store else "containerd"
+            backend = "containerd" if scenario in PINNED_ENGINE_CASES else "overlay2"
             run(*ssh, f"cd scenario && sudo -n bash mountpoints-engine.sh {backend}", timeout=120)
 
         def verify_engine(name, expected_boot):

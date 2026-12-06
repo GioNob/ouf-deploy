@@ -2,9 +2,11 @@
 import hashlib
 import json
 import os
+from configparser import ConfigParser
 from contextlib import contextmanager, nullcontext, redirect_stdout
 from io import StringIO
 from pathlib import Path, PurePosixPath
+import shlex
 import stat
 import subprocess
 import sys
@@ -1544,7 +1546,7 @@ class G3ScenarioTests(unittest.TestCase):
     def test_pinned_engine_selects_the_store_for_each_g3_case(self):
         suite, _ = contract(MOUNTPOINTS)
         cases = json.loads((suite / "scenario.json").read_bytes())["cases"]
-        adapter_cases = [case for case in cases if case.startswith("adapter-switch-")]
+        containerd_cases = {"adapter-switch-mountpoints", "adapter-switch-semantic-t2"}
         with tempfile.TemporaryDirectory() as temp:
             work = Path(temp)
             archive = work / "archive"
@@ -1556,10 +1558,8 @@ class G3ScenarioTests(unittest.TestCase):
                     raise reached_setup
                 return SimpleNamespace(stdout=b"")
 
-            for case in [*adapter_cases, "window-native-stage"]:
+            for case in cases:
                 with self.subTest(case=case):
-                    containerd_cases = ("adapter-switch-mountpoints", "adapter-switch-semantic-t2",
-                                        "window-native-stage")
                     backend = "containerd" if case in containerd_cases else "overlay2"
                     with (patch("harness.guest", return_value=nullcontext((Mock(), 5))),
                           patch("harness.g3_engine_payload", return_value=[(archive, "archive")]),
@@ -1571,6 +1571,26 @@ class G3ScenarioTests(unittest.TestCase):
                     self.assertIs(error.exception, reached_setup)
                     self.assertEqual(run.call_args.args[-1],
                                      f"cd scenario && sudo -n bash mountpoints-engine.sh {backend}")
+
+    def test_guest_docker_restarts_wait_for_daemon_readiness(self):
+        setup = (VM / "g3/mountpoints-engine.sh").read_text(encoding="utf-8")
+        _, _, heredoc = setup.partition("cat > /etc/systemd/system/docker.service <<'EOF'\n")
+        unit = ConfigParser()
+        unit.read_string(heredoc.split("\nEOF\n", 1)[0])
+        # A blocking systemctl restart must wait for dockerd's READY=1 before import.
+        self.assertEqual(unit.get("Service", "Type", fallback="simple"), "notify")
+
+    def test_manual_v5_setup_supplies_each_backend_before_checking_engine(self):
+        doc = VM.parents[1] / "docs/OUF_VLINE_ACTIVATION_20261206.md"
+        bank = doc.read_text(encoding="utf-8").split("**Banco G3.**", 1)[1].split("\n## ", 1)[0]
+        blocks = bank.split("```")[1::2]
+        setups = [shlex.split(block.partition("\n")[2]) for block in blocks
+                  if "mountpoints-engine.sh" in block]
+        self.assertCountEqual(setups, [
+            ["sudo", "-n", "bash", "mountpoints-engine.sh", backend, "&&",
+             "sudo", "-n", "python3", "-I", "-B", "check-engine.py"]
+            for backend in ("overlay2", "containerd")
+        ])
 
     def test_native_stage_pads_the_selected_docker_client(self):
         import native_window as vm

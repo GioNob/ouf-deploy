@@ -4,9 +4,11 @@ test "$(hostname)" = vmtest
 case "${1:-}" in
     overlay2)
         daemon_config='{"features":{"containerd-snapshotter":false},"storage-driver":"overlay2"}'
+        expected_driver=overlay2
         ;;
     containerd)
         daemon_config='{"features":{"containerd-snapshotter":true}}'
+        expected_driver=overlayfs
         ;;
     *)
         printf '%s\n' '{"state":"HELD","reason":"G3_ENGINE_BACKEND_REQUIRED"}'
@@ -54,8 +56,11 @@ Requires=containerd.service
 After=network.target containerd.service
 
 [Service]
+# Fixture code restarts Docker before issuing requests on the new socket.
+Type=notify
 Environment=PATH=/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-ExecStart=/usr/local/bin/dockerd --host=unix:///var/run/docker.sock --exec-root=/run/docker --containerd=/run/containerd/containerd.sock --bridge=none --iptables=false --ip6tables=false
+ExecStart=/usr/local/bin/dockerd --host=unix:///var/run/docker.sock --exec-root=/run/docker \
+    --containerd=/run/containerd/containerd.sock --bridge=none --iptables=false --ip6tables=false
 Delegate=yes
 
 [Install]
@@ -67,7 +72,12 @@ if ! systemctl enable --now docker.service; then
     exit 1
 fi
 for (( attempt = 0; attempt < 30; attempt++ )); do
-    if /usr/local/bin/docker --host unix:///var/run/docker.sock info >/dev/null 2>&1; then
+    if driver=$(/usr/local/bin/docker --host unix:///var/run/docker.sock \
+        info --format '{{.Driver}}' 2>/dev/null); then
+        if [[ "$driver" != "$expected_driver" ]]; then
+            printf '%s\n' '{"state":"HELD","reason":"G3_ENGINE_BACKEND_DRIFT"}'
+            exit 2
+        fi
         exit 0
     fi
     sleep 1

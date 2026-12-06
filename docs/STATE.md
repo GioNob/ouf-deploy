@@ -1,5 +1,12 @@
 # Stato corrente OUF
 
+## Sprint 03 · PR #290 · banco G3
+
+La correzione locale allinea gli scenari storici a `overlay2` e rende sincrono il
+riavvio del daemon prima delle richieste al socket. Il runbook V5 indica il backend
+per ciascun percorso. Passano le regressioni portabili. La qualifica nel guest
+resta pendente. [Runbook V5](OUF_VLINE_ACTIVATION_20261206.md#preflight-in-sola-lettura)
+
 ## Sprint 03/task-89 · stop parziale Semantic T2
 
 Per il run 47090705786 l'owner ha riportato `RENEWAL_TIMEOUT` allo stop compensativo. Sulla testa 38 l'adapter è rimasto vivo all'epoca 41, con southbound fallito e lease `QUIESCED/false`. Il candidato locale aggiunge il dispatch manuale `direction=compensate` con review protetta e ricevuta richiesta dal ritorno. Il cutover resta `HELD` in attesa di installazione, letture correnti e riconciliazione in esercizio. [Procedura di ritorno](PROCEDURE_RILASCIO.md#semantic-t2--riconciliare-lo-stop-parziale-prima-del-ritorno)

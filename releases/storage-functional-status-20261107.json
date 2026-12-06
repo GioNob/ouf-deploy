@@ -257,6 +257,12 @@
     "r058Scenarios": 3,
     "deliverySources": 151,
     "nativeQualification": "PENDING_HOSTED_VM",
+    "pr290Round3": {
+      "dateLocal": "2026-12-06",
+      "status": "LOCAL_REGRESSION_PASS",
+      "historicBackend": "overlay2",
+      "nativeQualification": "PENDING_HOSTED_VM"
+    },
     "runtimeApply": false
   },
   "leaseKernelTask63o": {
