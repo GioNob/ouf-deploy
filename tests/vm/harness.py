@@ -67,15 +67,15 @@ def offline_base():
 
 
 @contextmanager
-def guest(work, results, *, offline=None, mountpoints=False):
+def guest(work, results, *, offline=None, pinned_engine=False):
     key = work / "identity"
     run("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "g3-vm", "-f", key)
     config = (ROOT / "cloud-init.yml").read_text()
     if offline is not None:
         # The offline base contains its own Engine and guest packages.
         config = config.split("package_update:", 1)[0]
-    elif mountpoints:
-        # This case installs the pinned static Engine after SSH staging.
+    elif pinned_engine:
+        # Install the pinned static Engine after SSH staging.
         config = config.replace("  - docker.io\n", "  - iproute2\n")
     (work / "user-data").write_text(config.replace("@PUBLIC_KEY@", Path(str(key) + ".pub").read_text().strip()))
     (work / "meta-data").write_text("instance-id: g3-vm\nlocal-hostname: vmtest\n")
@@ -224,6 +224,24 @@ def stage_suite(suite, destination, *, deliver_g3=False, window_inputs=False, ad
                    f"{p.relative_to(destination).as_posix()}\n" for p in files)
 
 
+def g3_engine_payload(scenario, work):
+    archive = os.environ.get("VM_D042_ENGINE_ARCHIVE")
+    if not archive:
+        if scenario in OFFLINE_CASES:
+            return []
+        raise ValueError("VM_G3_ENGINE_ARCHIVE_REQUIRED")
+    engine = checked_archive(archive, DOCKER_29_SHA256, "VM_D042_ENGINE_ARCHIVE_HASH")
+    containerd_sha256 = os.environ["VM_D042_CONTAINERD_SHA256"]
+    containerd = checked_archive(os.environ["VM_D042_CONTAINERD_ARCHIVE"], containerd_sha256,
+                                 "VM_D042_CONTAINERD_ARCHIVE_HASH")
+    checksum = work / CONTAINERD_CHECKSUM
+    checksum.write_text(f"{containerd_sha256}  {CONTAINERD_ARCHIVE}\n", encoding="ascii", newline="\n")
+    files = [(engine, "docker-29.8.1.tgz"), (containerd, CONTAINERD_ARCHIVE), (checksum, CONTAINERD_CHECKSUM)]
+    if scenario == MOUNTPOINTS:
+        files.append((Path(os.environ["VM_D042_INITLAYER"]).resolve(strict=True), "docker-initlayer"))
+    return files
+
+
 def scenario_run(scenario, work, results):
     suite, spec = contract(scenario)
     case = scenario.split("/")[1]
@@ -232,17 +250,11 @@ def scenario_run(scenario, work, results):
            "-o", "BatchMode=yes", "-o", "ConnectTimeout=4", "-o", "IdentitiesOnly=yes",
            "-o", "StrictHostKeyChecking=accept-new", "-o", f"UserKnownHostsFile={work}/known_hosts",
            "vmtest@127.0.0.1"]
-    engine_archive = os.environ.get("VM_D042_ENGINE_ARCHIVE") if scenario == MOUNTPOINTS else None
-    kwargs = {"offline": offline_base()} if scenario in OFFLINE_CASES and not engine_archive else {}
-    if engine_archive:
-        engine_archive = checked_archive(engine_archive, DOCKER_29_SHA256, "VM_D042_ENGINE_ARCHIVE_HASH")
-        containerd_sha256 = os.environ["VM_D042_CONTAINERD_SHA256"]
-        containerd_archive = checked_archive(os.environ["VM_D042_CONTAINERD_ARCHIVE"], containerd_sha256,
-                                             "VM_D042_CONTAINERD_ARCHIVE_HASH")
-        checksum = work / CONTAINERD_CHECKSUM
-        checksum.write_text(f"{containerd_sha256}  {CONTAINERD_ARCHIVE}\n", encoding="ascii", newline="\n")
-        init = Path(os.environ["VM_D042_INITLAYER"]).resolve(strict=True)
-        kwargs["mountpoints"] = True
+    is_g3 = scenario.startswith("g3/")
+    engine_files = g3_engine_payload(scenario, work) if is_g3 else []
+    kwargs = {"offline": offline_base()} if scenario in OFFLINE_CASES and not engine_files else {}
+    if engine_files:
+        kwargs["pinned_engine"] = True
     with guest(work, results, **kwargs) as (vm, boot_timeout):
         def probe(limit):
             if vm.poll() is not None:
@@ -268,16 +280,33 @@ def scenario_run(scenario, work, results):
         run(*ssh, "mkdir scenario && cd scenario && tar -xf -", input=data, timeout=60)
         run(*ssh, "cd scenario && sha256sum --strict -c -", input=manifest.encode(), timeout=30)
         (results / "scenario.sha256").write_text(manifest)
-        if engine_archive:
-            for path, target in ((engine_archive, "docker-29.8.1.tgz"), (init, "docker-initlayer"),
-                                 (containerd_archive, CONTAINERD_ARCHIVE), (checksum, CONTAINERD_CHECKSUM)):
-                with path.open("rb") as stream:
-                    digest = hashlib.file_digest(stream, "sha256").hexdigest()
-                    stream.seek(0)
-                    run(*ssh, f"cd scenario && cat > {target} && echo '{digest}  {target}' | sha256sum -c -",
-                        stdin=stream, timeout=120)
-                with (results / "scenario.sha256").open("a") as hashes:
-                    hashes.write(f"{digest}  {target}\n")
+        for path, target in engine_files:
+            with path.open("rb") as stream:
+                digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                stream.seek(0)
+                run(*ssh, f"cd scenario && cat > {target} && echo '{digest}  {target}' | sha256sum -c -",
+                    stdin=stream, timeout=120)
+            with (results / "scenario.sha256").open("a") as hashes:
+                hashes.write(f"{digest}  {target}\n")
+        if engine_files:
+            run(*ssh, "cd scenario && sudo -n bash mountpoints-engine.sh", timeout=120)
+
+        def verify_engine(name, expected_boot):
+            if not is_g3:
+                return
+            if name == "post":
+                run(*ssh, "status=$(systemctl is-system-running --wait) || test \"$status\" = degraded",
+                    timeout=90)
+            reply = subprocess.run([*ssh, "cd scenario && sudo -n python3 -I -B check-engine.py"],
+                                   capture_output=True, timeout=60)
+            (results / f"engine-{name}.json").write_bytes(reply.stdout)
+            if not reply.stdout:
+                raise ValueError("G3_ENGINE_OBSERVATION_UNPROVEN")
+            record = json.loads(reply.stdout)
+            if reply.returncode or record["state"] != "CHECKED":
+                raise ValueError(record.get("reason", "G3_ENGINE_OBSERVATION_UNPROVEN"))
+            if record["bootId"] != expected_boot:
+                raise ValueError("G3_ENGINE_BOOT_MISMATCH")
 
         state = {}
 
@@ -314,6 +343,7 @@ def scenario_run(scenario, work, results):
                 raise ValueError(f"{name}: guest receipt differs from SSH boot observation")
             return record
 
+        verify_engine("pre", first)
         pre = phase("pre", first)
         observe("pre")
         if spec.get("observe") and pre.get("observation") != state["pre"]:
@@ -335,6 +365,7 @@ def scenario_run(scenario, work, results):
             second = wait_boot(probe, first, boot_timeout)
         observations["post"] = second
         boot_path.write_text(json.dumps(observations) + "\n")
+        verify_engine("post", second)
         observe("boot")
         try:
             phase("post", second)
@@ -348,4 +379,8 @@ def scenario_run(scenario, work, results):
 
 
 if __name__ == "__main__":
-    scenario_run(sys.argv[1], Path(os.environ["VM_WORK"]), Path(os.environ["VM_RESULTS"]))
+    try:
+        scenario_run(sys.argv[1], Path(os.environ["VM_WORK"]), Path(os.environ["VM_RESULTS"]))
+    except (IndexError, KeyError, OSError, ValueError) as exc:
+        print(json.dumps({"state": "HELD", "reason": str(exc)}), file=sys.stderr)
+        sys.exit(2)

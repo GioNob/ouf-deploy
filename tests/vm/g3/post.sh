@@ -1,5 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
+if [[ $# != 1 || -z "$1" ]]; then
+    printf '%s\n' '{"state":"HELD","reason":"G3_CASE_REQUIRED"}'
+    exit 2
+fi
 case "$1" in
     nft-before-pointer-cas) exec bash migration-63l.sh post ;;
 esac

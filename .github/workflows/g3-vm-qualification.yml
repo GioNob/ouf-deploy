@@ -148,6 +148,7 @@ jobs:
         if: steps.selected.outputs.run == 'true'
         run: |
           python3 -I -B -m unittest discover -s tests -p 'test_g3_vm_harness.py'
+          python3 -I -B -m unittest discover -s tests -p 'test_vline_preflight.py'
           python3 -I -B -m unittest discover -s tests -p 'test_g3_window_driver.py'
           python3 -I -B -m unittest discover -s tests -p 'test_r3_g3_delivery.py'
           sudo python3 -I -B -m unittest discover -s tests -p 'test_semantic_lease_kernel_g3_observer.py'
@@ -223,10 +224,8 @@ jobs:
         with:
           go-version: '1.26.3'
           cache: false
-      - name: Stage pinned Engine, system containerd and independent init-layer tool
-        if: matrix.scenario == 'g3/adapter-switch-mountpoints'
-        env:
-          CGO_ENABLED: '0'
+      - name: Stage pinned Engine and system containerd
+        if: steps.selected.outputs.run == 'true' && startsWith(matrix.scenario, 'g3/')
         run: |
           archive="$VM_WORK/docker-29.8.1.tgz"
           curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
@@ -241,13 +240,18 @@ jobs:
           read -r containerd_sha256 _ < "$VM_WORK/$containerd_asset.sha256sum"
           [[ "$containerd_sha256" =~ ^[0-9a-f]{64}$ ]]
           printf '%s  %s\n' "$containerd_sha256" "$VM_WORK/$containerd_asset" | sha256sum --check --strict -
+          echo "VM_D042_ENGINE_ARCHIVE=$archive" >> "$GITHUB_ENV"
+          echo "VM_D042_CONTAINERD_ARCHIVE=$VM_WORK/$containerd_asset" >> "$GITHUB_ENV"
+          echo "VM_D042_CONTAINERD_SHA256=$containerd_sha256" >> "$GITHUB_ENV"
+      - name: Build independent init-layer tool
+        if: matrix.scenario == 'g3/adapter-switch-mountpoints'
+        env:
+          CGO_ENABLED: '0'
+        run: |
           test "$(git -C .inputs/moby rev-parse HEAD)" = 464cd50c3d9e92877d56940ea160de6fca7bea23
           mkdir .inputs/moby/ouf-initlayer
           cp tools/semantic_image_rootfs/docker_initlayer_main.go .inputs/moby/ouf-initlayer/main.go
           (cd .inputs/moby && go build -mod=vendor -trimpath -o "$VM_WORK/docker-initlayer" ./ouf-initlayer)
-          echo "VM_D042_ENGINE_ARCHIVE=$archive" >> "$GITHUB_ENV"
-          echo "VM_D042_CONTAINERD_ARCHIVE=$VM_WORK/$containerd_asset" >> "$GITHUB_ENV"
-          echo "VM_D042_CONTAINERD_SHA256=$containerd_sha256" >> "$GITHUB_ENV"
           echo "VM_D042_INITLAYER=$VM_WORK/docker-initlayer" >> "$GITHUB_ENV"
       - name: Exercise guest scenario
         if: steps.selected.outputs.run == 'true'

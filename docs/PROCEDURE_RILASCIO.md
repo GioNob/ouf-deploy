@@ -137,9 +137,8 @@ Usare percorsi assoluti. Dalla postazione che custodisce il profilo:
 
 Sul VPS, in una shell Bash con privilegi di root, usare lo stesso percorso di
 staging e lo SHA-256 calcolato prima della copia. `<profilo-vps>` è il percorso
-in custodia root del JSON di input. Prima di confermare l'apply, leggere il
-`plan`, controllare azioni, hash e permessi `before` e `after`, poi trascrivere
-il suo `planSha256`.
+in custodia root del JSON di input. Eseguire prima il plan e sottoporre a
+review azioni, hash, permessi `before` e `after` e `planSha256`.
 
 ```bash
 (
@@ -161,9 +160,15 @@ il suo `planSha256`.
   git checkout --detach "$commit"
 
   /usr/bin/python3 -I -B scripts/install-ouf-a2.py plan "$profilo"
-  read -r -p 'SHA-256 del plan approvato: ' plan_sha
-  /usr/bin/python3 -I -B scripts/install-ouf-a2.py apply "$profilo" --plan-sha256 "$plan_sha"
 )
+```
+
+Eseguire l'apply come invocazione separata dal checkout verificato, con il
+profilo e il digest del piano approvato come argomenti. L'installer restituisce
+`HELD` se manca il digest.
+
+```bash
+/usr/bin/python3 -I -B scripts/install-ouf-a2.py apply "${profilo:-}" --plan-sha256 "${plan_sha:-}"
 ```
 
 Attendere `OUF_A2_INSTALLED`. Verificare che lo SHA del checkout, il campo

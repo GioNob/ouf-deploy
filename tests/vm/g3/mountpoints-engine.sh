@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 test "$(hostname)" = vmtest
+if [[ ! -f docker-29.8.1.tgz || ! -f containerd-static-2.3.5-linux-amd64.tar.gz ||
+      ! -f containerd-static-2.3.5-linux-amd64.tar.gz.sha256sum ]]; then
+    printf '%s\n' '{"state":"HELD","reason":"G3_ENGINE_INPUTS_REQUIRED"}'
+    exit 2
+fi
 printf '%s  %s\n' d8db66739d2e28d4933786d73e918d9be643a67fbd835db1bf740d650a259e70 \
     docker-29.8.1.tgz | sha256sum --check --strict -
 containerd_archive=containerd-static-2.3.5-linux-amd64.tar.gz
@@ -13,8 +18,11 @@ tar --extract --gzip --file "$containerd_archive" --strip-components=1 --no-same
 version=$(/usr/local/bin/containerd --version)
 read -r _ _ containerd_version _ <<< "$version"
 test "${containerd_version#v}" = 2.3.5
+install -d -m 0700 /var/lib/g3-vm
 install -m 0600 "$containerd_archive.sha256sum" /var/lib/g3-vm/
-install -m 0755 docker-initlayer /usr/local/bin/docker-initlayer
+if [[ -f docker-initlayer ]]; then
+    install -m 0755 docker-initlayer /usr/local/bin/docker-initlayer
+fi
 cat > /etc/docker/daemon.json <<'EOF'
 {"features":{"containerd-snapshotter":true}}
 EOF
@@ -39,9 +47,12 @@ After=network.target containerd.service
 Environment=PATH=/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 ExecStart=/usr/local/bin/dockerd --host=unix:///var/run/docker.sock --exec-root=/run/docker --containerd=/run/containerd/containerd.sock --bridge=none --iptables=false --ip6tables=false
 Delegate=yes
+
+[Install]
+WantedBy=multi-user.target
 EOF
 systemctl daemon-reload
-if ! systemctl start docker.service; then
+if ! systemctl enable --now docker.service; then
     journalctl --boot --unit containerd.service --unit docker.service --no-pager
     exit 1
 fi

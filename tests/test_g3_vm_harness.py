@@ -1045,7 +1045,12 @@ class G3ScenarioTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
+            engine_replies = [SimpleNamespace(returncode=0, stdout=json.dumps(
+                {"state": "CHECKED", "bootId": boot}).encode())
+                              for boot in (FIRST, SECOND)]
             with (patch("harness.guest", return_value=nullcontext((Mock(), 5))),
+                  patch("harness.g3_engine_payload", return_value=[]),
+                  patch("harness.subprocess.run", side_effect=engine_replies) as engine_check,
                   patch("harness.wait_boot", side_effect=[FIRST, SECOND]),
                   patch("harness.stage_delivery_checkout") as stage_checkout,
                   patch("harness.hard_reset") as reset, patch("harness.run", side_effect=ssh)):
@@ -1053,6 +1058,9 @@ class G3ScenarioTests(unittest.TestCase):
                     scenario_run(scenario, root, root)
                 stage_checkout.assert_called_once()
                 reset.assert_called_once_with(root)
+                self.assertEqual(engine_check.call_count, 2)
+                for request in engine_check.call_args_list:
+                    self.assertIn("sudo -n python3 -I -B check-engine.py", request.args[0][-1])
             self.assertIs(raised.exception, failure)
             self.assertEqual(json.loads((root / "post.json").read_bytes()), post)
             self.assertEqual(json.loads((root / "ssh-state.json").read_bytes()),
@@ -1512,6 +1520,29 @@ class G3ScenarioTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "VM_D042_CONTAINERD_ARCHIVE_HASH"):
                     scenario_run(MOUNTPOINTS, work, work)
                 guest.assert_not_called()
+
+    def test_regular_g3_and_v5_use_the_same_engine_archives(self):
+        from harness import CONTAINERD_ARCHIVE, CONTAINERD_CHECKSUM, g3_engine_payload
+        with tempfile.TemporaryDirectory() as temp:
+            work = Path(temp)
+            docker, containerd = work / "engine", work / "runtime"
+            docker.write_bytes(b"engine")
+            containerd.write_bytes(b"runtime")
+            digest = hashlib.sha256(b"runtime").hexdigest()
+            env = {"VM_D042_ENGINE_ARCHIVE": str(docker), "VM_D042_CONTAINERD_ARCHIVE": str(containerd),
+                   "VM_D042_CONTAINERD_SHA256": digest}
+            for case in ("g3/active-reboot", "g3/v5-contract"):
+                with self.subTest(case=case):
+                    with patch.dict(os.environ, {"VM_D042_ENGINE_ARCHIVE": ""}):
+                        with self.assertRaisesRegex(ValueError, "VM_G3_ENGINE_ARCHIVE_REQUIRED"):
+                            g3_engine_payload(case, work)
+                    with patch.dict(os.environ, env), \
+                            patch("harness.DOCKER_29_SHA256", hashlib.sha256(b"engine").hexdigest()):
+                        payload = g3_engine_payload(case, work)
+                    self.assertEqual([target for _, target in payload],
+                                     ["docker-29.8.1.tgz", CONTAINERD_ARCHIVE, CONTAINERD_CHECKSUM])
+                    self.assertEqual((work / CONTAINERD_CHECKSUM).read_text(),
+                                     f"{digest}  {CONTAINERD_ARCHIVE}\n")
 
     def test_adapter_switch_delivery_uses_pinned_controllers(self):
         suite, spec = contract("g3/adapter-switch-quota")

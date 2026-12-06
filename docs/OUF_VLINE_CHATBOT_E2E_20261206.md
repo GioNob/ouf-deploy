@@ -26,6 +26,8 @@ Per dichiarare **senza perdite** il tratto a cavallo del blocco, confrontare att
 
 ## V5 · Qualifica sul banco
 
+Prima di ciascun caso V5, compresi quelli del mock eseguiti direttamente nel guest, verificare l'Engine G3 con `sudo -n python3 -I -B check-engine.py` dalla directory di staging. Ripetere il controllo dopo ogni reboot e custodire la ricevuta con il boot ID. Procedere solo con la coppia Docker 29.8.1 e containerd di sistema 2.3.5 e con i socket verificati. [Setup e verifica G3](OUF_VLINE_ACTIVATION_20261206.md#preflight-in-sola-lettura)
+
 Usare `_handoff/sprint-03/contract-v5-qualification-v1.md` per V5-01…14. Registrare pin, casi applicabili, input effettivi e osservazioni I1–I5 di copertura, unicità, stato, blocco e tombstone. Il caso V5-01 nasce dal percorso A e V5-12 dalla coppia A/B. Riutilizzare il kit delta 74a, il comando `seed-v5` e i relativi scenari del mock per i riscontri a cui si applicano. Confrontare lo stato UDP con l'atteso del mock allo stesso taglio dopo il commit dell'intero prefisso. Prove di retention, crash/retry, revoca, quota e guasti, ROW, carico e ritorno D-080 richiedono le rispettive fixture e ricevute. V5 resta `HELD` se mancano casi, soglie approvate o prove di sito.
 
 ## Stop e verbale

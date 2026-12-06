@@ -345,28 +345,39 @@ def installation_lock():
         os.close(fd)
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+class InstallerArguments(argparse.ArgumentParser):
+    def error(self, message):
+        print(json.dumps({"state": "HELD", "reason": "ARGUMENTS_REQUIRED_OR_INVALID"}))
+        raise SystemExit(2)
+
+
+def main(argv=None):
+    parser = InstallerArguments(description=__doc__)
     parser.add_argument("mode", choices=("bootstrap", "plan", "apply"))
-    parser.add_argument("profile", type=Path)
+    parser.add_argument("profile")
     parser.add_argument("--plan-sha256")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    if not args.profile:
+        parser.error("profile required")
+    if args.mode != "plan" and not args.plan_sha256:
+        print(json.dumps({"state": "HELD", "reason": "APPROVED_PLAN_SHA256_REQUIRED"}))
+        return 2
     check(os.geteuid() == 0 and sys.flags.isolated, "ROOT_ISOLATED_REQUIRED")
     os.umask(0o077)
-    files = inspect(args.profile)
+    profile = Path(args.profile)
+    files = inspect(profile)
     spec = manifest(files)
     stamp = sha(json.dumps(spec, sort_keys=True, separators=(",", ":")).encode())
     print(json.dumps({"files": spec, "planSha256": stamp}, indent=2))
     if args.mode == "plan":
         return
-    approved = input("Per installare, trascrivere il digest del plan: ") if args.mode == "bootstrap" else args.plan_sha256
-    check(approved == stamp, "INSTALL_PLAN_DRIFT")
+    check(args.plan_sha256 == stamp, "INSTALL_PLAN_DRIFT")
     with installation_lock():
-        files = inspect(args.profile)
+        files = inspect(profile)
         check(manifest(files) == spec, "INSTALL_PLAN_DRIFT")
         install(files, spec)
     print("OUF_A2_INSTALLED")
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

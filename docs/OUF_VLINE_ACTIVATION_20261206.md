@@ -27,7 +27,7 @@ D-119 richiede il recupero R-069, la qualifica R3 con stop→R1, finestra G3 e r
 
 In ogni finestra usare un solo plan corrente e la review del job protetto sul digest mostrato. L'owner indica apertura, termine e tempo disponibile per il ritorno. Prima dell'apply conservare privatamente piano, fonte approvata, baseline e prerequisiti del ritorno. Se manca margine per verifica e ritorno, il passo rimane `HELD`. A fine finestra rileggere la ricevuta prodotta e il runtime. Se un apply è interrotto, riconciliare journal e CID prima di un nuovo dispatch. Una nuova esecuzione richiede un nuovo piano quando la preimmagine cambia.
 
-**R-072.** Lasciare all'owner governato il segnale di apertura della generazione. Dopo un restart autorizzato di un `ouf-*` applicativo, verificare CID, `StartedAt`, PID 1 al gate e prova del trap, quindi far aprire USR1 una sola volta dal percorso dell'owner e attendere `Started` della stessa generazione e la readiness applicativa. Se il journal lascia incerto l'invio del segnale, riconciliare processo e ricevuta prima di ogni tentativo. `Running=true` da solo può indicare il cancello chiuso. Usare rete, IP e alias per l'identità di rete secondo la regola del 19 novembre. [Invarianti MAC](OUF_LEARNED_CONTAINER_MAC_INVARIANTS.md)
+**R-072.** Per Onboarding, Ingestion e UDP, sia all'andata sia al ritorno, usare l'owner del rilascio per verificare CID, `StartedAt`, PID 1 al cancello e trap, poi aprire USR1 una sola volta per la generazione. Verificare exec Java e readiness dalla ricevuta dell'owner. Usare il CID e lo `StartedAt` osservati al cancello per cercare il messaggio Spring `Started <applicazione> in … seconds` della stessa generazione. Il lettore verifica l'epoca prima e dopo la lettura del log. Se il journal lascia incerto l'invio del segnale, riconciliare processo e ricevuta prima di ogni tentativo. Usare rete, IP e alias per l'identità di rete. [Owner del rilascio](OUF_MODULE_RELEASE.md#contratto-del-plan-e-dellapply) · [Invarianti MAC](OUF_LEARNED_CONTAINER_MAC_INVARIANTS.md)
 
 ## Preflight in sola lettura
 
@@ -42,7 +42,7 @@ In ogni finestra usare un solo plan corrente e la review del job protetto sul di
 
 Confrontare il manifest del candidato MCP col predecessore effettivo e col pin approvato. Cercare `ACTIVE` per `ouf.source.api.{read,registration.prepare,bindings.read,collections.read,collections.select,prepare,cadence.set}`, `ouf.ingestion.delta.read` e `ouf.onboarding.schema-notices.read`. Il manifest si pubblica con il rilascio, secondo #139. Per i grant confrontare anche quelli di revisione/notice, onboarding, analisi semantica, ricerca UDP e lineage con le capability invocate nel [copione](OUF_VLINE_CHATBOT_E2E_20261206.md). Il delta usa `ingestion.operations.read`. Per una sessione senza grant, la lettura avvisi può tornare vuota per contratto.
 
-Esempi da eseguire durante la finestra autorizzata, con valori e file privati passati esplicitamente. Salvare gli inspect in custodia con permessi privati. Il parser stampa soltanto esito e motivo, senza dati dei file. Un esito `CHECKED` riguarda il singolo controllo.
+Eseguire i controlli con valori e file privati passati esplicitamente. Il lettore stampa soltanto esito e motivo. Un esito `CHECKED` riguarda il singolo controllo.
 
 ```sh
 python3 -B scripts/read-vline-preflight.py files \
@@ -50,15 +50,34 @@ python3 -B scripts/read-vline-preflight.py files \
   --file "$BINDINGS_FILE" "$REVIEWED_BINDINGS_SHA256"
 
 python3 -B scripts/read-vline-preflight.py shared-frame \
-  --onboarding "$ONBOARDING_INSPECT" --onboarding-cid "$ONBOARDING_CID" \
-  --adapter "$ADAPTER_INSPECT" --adapter-cid "$ADAPTER_CID" \
+  --docker-socket "$DOCKER_SOCKET" \
+  --onboarding-cid "$ONBOARDING_CID" --adapter-cid "$ADAPTER_CID" \
   --credentials "$OWNER_CREDENTIALS_TARGET" "$ADAPTER_CREDENTIALS_TARGET" \
   --publications "$OWNER_PUBLICATIONS_TARGET" "$ADAPTER_PUBLICATIONS_TARGET"
+
+python3 -B scripts/read-vline-preflight.py java-started \
+  --docker-socket "$DOCKER_SOCKET" --cid "$JAVA_CID" \
+  --started-at "$JAVA_STARTED_AT" --application "$SPRING_APPLICATION_CLASS"
 ```
 
-Le letture Docker sono `docker --host "$DOCKER_SOCKET" container inspect "$CID"` sull'endpoint locale privato già usato dall'owner. Usare API 1.44 per il confronto del frame storico se richiesto dal contratto. Per `dirRo` usare un'API che esponga `HostConfig.Mounts[].BindOptions.NonRecursive`, da caricare nel check `shared-frame`. Confrontare l'ID completo e rieseguire la lettura dopo ogni cambio. Conservare il file completo fuori dal repository.
+Le letture usano l'endpoint Unix locale dell'owner. Il template Docker estrae CID, stato, utente e campi dei mount. Per `dirRo` usare un'API che esponga `HostConfig.Mounts[].BindOptions.NonRecursive`. Ripetere la verifica dopo ogni cambio. Per il confronto storico usare API 1.44 dove lo richiede il contratto. Con `java-started`, passare il nome esatto della classe mostrato nel log Spring della release qualificata. Se la nuova generazione è ancora in avvio, ripetere la sola lettura entro il margine di finestra.
 
-**Banco G3.** Usare il banco VM con Docker **29.8.1** e `containerd.service` **2.3.5**, come nel setup riusabile del caso `adapter-switch-mountpoints`. Al boot leggere `docker --host "$DOCKER_SOCKET" version --format '{{json .Server}}'`, `systemctl show containerd.service -p ActiveState -p MainPID -p ExecStart` e il binario effettivo via `/proc/<MainPID>/exe`. Verificare che il daemon usi il socket di quel servizio. Acquisire le osservazioni pre/post con boot ID. Per ogni altro caso del banco, V5 incluso, un diverso motore o una ricevuta mancante danno `HELD`. Tenere arresti, revoche, fault e ritorni V5 sul banco. [Banco VM](OUF_G3_VM_QUALIFICATION.md) · [Setup del motore](../tests/vm/g3/mountpoints-engine.sh)
+**Ritorno.** Nel preflight rileggere il piano di ritorno e provare ogni invocazione privilegiata sul banco isolato con lo stesso account, comando assoluto, argomenti, directory di lavoro e modalità non interattiva previsti dal ritorno. Conservare il riscontro della prova, inclusi esito e digest approvato. Sul sito controllare la policy sudo per gli stessi argomenti sotto la stessa identità. Per esempio, per l'apply di ritorno A2 usare un solo array:
+
+```bash
+return_a2=(/usr/bin/python3 -I -B "$RETURN_CHECKOUT/scripts/install-ouf-a2.py" \
+  apply "$RETURN_PROFILE" --plan-sha256 "$RETURN_PLAN_SHA256")
+python3 -B scripts/read-vline-preflight.py return-access -- "${return_a2[@]}"
+```
+
+In prova e al ritorno autorizzato eseguire `sudo -n -- "${return_a2[@]}"`. Il controllo della policy e la ricevuta dell'esecuzione sul banco sono entrambi richiesti. Ripetere la verifica se cambiano piano, comando, argomenti o account. Il piano A2 si genera con `plan` e l'apply riceve il digest approvato come argomento. [Procedura A2](PROCEDURE_RILASCIO.md#copia-verifica-sha-256-e-reinstallazione)
+
+**Banco G3.** Tutti i casi G3 usano Docker **29.8.1** e `containerd.service` **2.3.5**. Il runner acquisisce `engine-pre.json` e `engine-post.json` con boot ID e controlla i PID di systemd, le versioni effettive e i proprietari dei socket. Per i casi V5 avviati direttamente nel guest usare gli stessi archivi verificati e lo stesso setup dalla directory di staging del guest. Eseguire il controllo qui sotto prima di ogni caso e dopo un reboot. Motore diverso, socket discordante o ricevuta mancante lasciano il caso `HELD`. Tenere arresti, revoche, fault e ritorni V5 sul banco. [Banco VM](OUF_G3_VM_QUALIFICATION.md) · [Setup del motore](../tests/vm/g3/mountpoints-engine.sh)
+
+```bash
+sudo -n bash mountpoints-engine.sh &&
+  sudo -n python3 -I -B check-engine.py
+```
 
 ## Blocchi operatore
 
