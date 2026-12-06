@@ -178,6 +178,14 @@ def inspect(profile):
         files[book] = (raw_book, 0o600)
     files[ROOT / "profile.json"] = (json.dumps(cfg, sort_keys=True, separators=(",", ":")).encode(), 0o600)
     files.update({ROOT / "lib" / target: (blob(source), 0o600) for target, source in library_sources()})
+    renewal = ROOT / "books" / "seaweedfs-cert-renewal" / cfg["commit"]
+    for directory, names in (
+            ("ops/vps", ("seaweedfs-cert-renewal-install.sh",)),
+            ("ops/systemd", ("ouf-seaweedfs-cert-renewal.service", "ouf-seaweedfs-cert-renewal.timer")),
+            ("tools/cert_autorenew", ("main.py", "change.py", "rotation.py", "common.py", "certs.py",
+                                     "site_profile.py", "probes.py", "java_tls.py", "stores.py", "s3get.py",
+                                     "TlsProbe.java"))):
+        files.update({renewal / name: (blob(f"{directory}/{name}"), 0o600) for name in names})
     package = ROOT / "lib" / "module_release"
     contract = types.ModuleType("release_contract")  # Use the same validated commit bytes as the executor.
     exec(compile(files[package / "contract.py"][0], "contract.py", "exec"), vars(contract))
@@ -336,8 +344,10 @@ def install(files, spec):
         if RULE in changed:
             staged[RULE] = stage(RULE, *files[RULE], cleanup)
             visudo("-f", str(staged[RULE]))
+        profile = files[ROOT / "profile.json"][0]
+        renewal = ROOT / "books" / "seaweedfs-cert-renewal"
         for directory in (ROOT, ROOT / "lib", ROOT / "lib/module_release", ROOT / "books",
-                          ROOT / "state", *journals(files[ROOT / "profile.json"][0])):
+                          renewal, renewal / json.loads(profile)["commit"], ROOT / "state", *journals(profile)):
             if not directory.exists():
                 directory.mkdir(mode=0o700)
                 sync_dir(directory.parent)

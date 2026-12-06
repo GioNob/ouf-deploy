@@ -2878,3 +2878,17 @@ def lifecycle_book_claim(parent, proposal, op):
 def recovery_stop_readback(self, head, *, observe_stopped=False):
     home = Journal(self.path / "stop-readback").path
     return Books(self.cfg, home, guard=self.window_guard).call("stop", head, observe_stopped=observe_stopped)
+
+
+def install_cert_renewal(req, review, root, trusted_book):
+    import subprocess
+
+    commit = req["commit"]
+    book = trusted_book(root / "books" / "seaweedfs-cert-renewal" / commit
+                        / "seaweedfs-cert-renewal-install.sh", private=True)
+    result = subprocess.run(["/usr/bin/bash", str(book), commit], stdin=subprocess.DEVNULL,
+                            capture_output=True, timeout=480)
+    status = "SEAWEEDFS_CERT_RENEWAL_INSTALLED"
+    need(result.returncode == 0 and result.stdout.splitlines()[-1:] == [f"{status} {commit}".encode()],
+         "CERT_RENEWAL_INSTALL_UNPROVEN")
+    return dict(status=status, commit=commit, digest=req["digest"], review=review)

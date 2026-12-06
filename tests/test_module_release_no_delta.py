@@ -54,6 +54,12 @@ SEMANTIC_T2_SOURCE_REFERENCES = {
     "tools/privileged_executor/pipeline.py": "febeeebc642971745fea5f5be6b38257dc0abb51",
     "tools/privileged_executor/runbooks.py": "a53bb82526c4c99b78db5fa15584e8ac0a7e1eaf",
 }
+# The renewal book and mandate were composed with Semantic T2 in the merge.
+CERT_RENEWAL_SOURCE_REFERENCES = {
+    "scripts/install-ouf-a2.py": "e77867e8cebcd75f74734fd6c463ac417a1f1203",
+    "tools/privileged_executor/host-register.json": "979def51184977752f1ad50a45b02348cb16c300",
+    "tools/privileged_executor/mandate.py": "e77867e8cebcd75f74734fd6c463ac417a1f1203",
+}
 
 
 def installer_plan(root, profile, fail_read=0):
@@ -657,6 +663,7 @@ class NoDeltaParity(unittest.TestCase):
         # A file reverted byte-for-byte to T2 still needs its later baseline check.
         references = dict.fromkeys(G3_DRIVER_SOURCE_PATHS, G3_DRIVER_SOURCE_REFERENCE)
         references.update(SEMANTIC_T2_SOURCE_REFERENCES)
+        references.update(CERT_RENEWAL_SOURCE_REFERENCES)
         paths.update(references)
         for path in sorted(paths):
             with self.subTest(path=path):
