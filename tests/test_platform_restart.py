@@ -361,15 +361,27 @@ def gated_member():
 
 class GatedEngine(Engine):
     gate_state = Docker.gate_state
+    java_started = Docker.java_started
+
+    def _command(self, args, deadline, *, stderr):
+        row = self.rows["sample-0"]
+        self.asserted_log_request = args
+        self.trace.append(("logs", row["name"]))
+        if args[2] == row["startedAt"]:
+            return self.current_logs
+        return "Started PriorApplication in 0.1 seconds"
 
     def __init__(self, cfg):
         super().__init__(cfg)
         self.config = copy.deepcopy(cfg["levels"][0]["containers"][0]["gate"])
         self.trace = []
         self.process = "armed"
+        self.current_logs = "INFO Started CurrentApplication in 0.2 seconds (process running for 0.4)"
 
     def change(self, action, cid, deadline):
         super().change(action, cid, deadline)
+        if action == "start" and self.changes[-1][1] == "sample-0":
+            self.rows["sample-0"]["startedAt"] = "2026-12-06T09:00:00.123456789Z"
         self.trace.append(self.changes[-1])
 
     def command(self, *args, deadline):
@@ -416,14 +428,111 @@ class GatedRestartTests(unittest.TestCase):
         plan = self.ctrl.run("plan", "start")
         return self.ctrl.run("apply", "start", plan["planSha256"])
 
+    def reopen_controller(self):
+        ctrl = self.ctrl
+        self.ctrl = Controller(ctrl.cfg, ctrl.profile_hash, self.engine, clock=ctrl.clock,
+                               sleep=ctrl.sleep, tcp=ctrl.tcp)
+
     def test_start_verify_signal_java_and_up_before_next_level(self):
-        self.assertEqual(self.start()["status"], "SUCCEEDED")
+        result = self.start()
+        self.assertEqual(result["status"], "SUCCEEDED")
+        row = self.engine.rows["sample-0"]
+        proof = next(e for e in result["events"] if e.get("operation") == "readiness")
+        self.assertEqual(proof["javaStartedAt"], row["startedAt"])
+        self.assertEqual(self.engine.asserted_log_request,
+                         ("logs", "--since", row["startedAt"], "--tail", "2000", row["cid"]))
         self.assertEqual(self.engine.trace, [
             ("start", "sample-0"), ("inspect_gate", "sample-0"), ("pid1", "armed"), ("USR1", "sample-0"),
             ("inspect_gate", "sample-0"), ("pid1", "application"), ("GET", "/sample/ready"),
-            ("inspect_gate", "sample-0"), ("pid1", "application"), ("start", "sample-1"), ("start", "sample-2")])
+            ("logs", "sample-0"), ("inspect_gate", "sample-0"), ("pid1", "application"),
+            ("start", "sample-1"), ("start", "sample-2")])
         self.assertEqual(self.start()["status"], "SUCCEEDED")
         self.assertEqual(self.engine.trace.count(("USR1", "sample-0")), 1)
+        self.assertEqual(self.engine.trace.count(("logs", "sample-0")), 1)
+
+    def test_running_java_reuses_started_proof_after_log_rotation(self):
+        first = self.start()
+        self.assertEqual(first["status"], "SUCCEEDED", first)
+        self.engine.current_logs = "INFO application running\n" * 2000
+        self.reopen_controller()
+        self.engine.trace.clear()
+
+        retry = self.start()
+        self.assertEqual(retry["status"], "SUCCEEDED", retry)
+        self.assertEqual(retry["plan"]["steps"][0]["operation"], "skip")
+        self.assertEqual(self.engine.trace, [
+            ("inspect_gate", "sample-0"), ("pid1", "application"),
+            ("inspect_gate", "sample-0"), ("pid1", "application"), ("GET", "/sample/ready"),
+            ("inspect_gate", "sample-0"), ("pid1", "application"),
+        ])
+        proof = next(e for e in retry["events"] if "javaStartedAt" in e)
+        self.assertEqual(proof["javaStartedAt"], self.engine.rows["sample-0"]["startedAt"])
+
+    def test_started_proof_is_bound_to_cid_and_started_at(self):
+        self.assertEqual(self.start()["status"], "SUCCEEDED")
+        self.engine.current_logs = "INFO application running\n" * 2000
+        row = self.engine.rows["sample-0"]
+        for field, value in (("cid", "f" * 64), ("startedAt", "2026-12-06T09:00:01Z")):
+            with self.subTest(field=field), patch.dict(row, {field: value}):
+                self.reopen_controller()
+                self.engine.trace.clear()
+                result = self.start()
+                self.assertEqual((result["status"], result.get("reason")),
+                                 ("HELD", "READINESS_NOT_UP"))
+                self.assertIn(("logs", "sample-0"), self.engine.trace)
+
+    def test_actuator_up_and_prior_started_marker_cannot_open_next_level(self):
+        self.engine.current_logs = "Starting CurrentApplication"
+        result = self.start()
+        self.assertEqual((result["status"], result["reason"], result["container"]),
+                         ("HELD", "READINESS_NOT_UP", "sample-0"))
+        self.assertEqual(self.engine.changes, [("start", "sample-0")])
+        self.assertIn(("GET", "/sample/ready"), self.engine.trace)
+        self.assertIn(("logs", "sample-0"), self.engine.trace)
+        self.assertEqual(self.engine.trace.count(("USR1", "sample-0")), 1)
+
+    def test_running_java_generation_still_requires_started_marker_on_new_apply(self):
+        started = self.engine.current_logs
+        self.engine.current_logs = "Starting CurrentApplication"
+        first = self.start()
+        self.assertEqual((first["status"], first["reason"]), ("HELD", "READINESS_NOT_UP"))
+        row = self.engine.rows["sample-0"]
+        generation = row["startedAt"]
+
+        self.reopen_controller()
+        retry = self.start()
+        self.assertEqual((retry["status"], retry.get("reason")), ("HELD", "READINESS_NOT_UP"))
+        self.assertEqual(retry["plan"]["steps"][0]["operation"], "skip")
+        self.assertEqual(row["startedAt"], generation)
+        self.assertEqual(self.engine.changes, [("start", "sample-0")])
+
+        self.engine.current_logs = started
+        retry = self.start()
+        self.assertEqual(retry["status"], "SUCCEEDED")
+        proof = next(e for e in retry["events"] if e.get("operation") == "readiness")
+        self.assertEqual(proof["javaStartedAt"], generation)
+        self.assertEqual(self.engine.trace.count(("USR1", "sample-0")), 1)
+
+    def test_release_reads_only_projected_baseline_and_image_fields(self):
+        from tools.platform_restart.docker import BASELINE_INSPECT, IMAGE_LAUNCH
+
+        engine = Docker(self.ctrl.cfg)
+        cid, img = "a" * 64, "sha256:" + "b" * 64
+        with patch.object(engine, "command", side_effect=[
+            json.dumps([cid, img, {"Cmd": ["java"]}, {}, [], "/bin/sh", []]),
+            json.dumps([img, ["/bin/sh"], ["java"], ["FALLBACK=1"]]),
+        ]) as command:
+            self.assertEqual(engine.release_frame(cid),
+                             dict(Id=cid, Image=img, Config={"Cmd": ["java"]}, HostConfig={},
+                                  Mounts=[], Path="/bin/sh", Args=[]))
+            self.assertEqual(engine.image_defaults(img)["Cmd"], ["java"])
+        self.assertEqual([call.args for call in command.call_args_list], [
+            ("inspect", "--type", "container", "--format", BASELINE_INSPECT, cid),
+            ("image", "inspect", "--format", IMAGE_LAUNCH, img),
+        ])
+        self.assertNotIn("{{json .}}", BASELINE_INSPECT + IMAGE_LAUNCH)
+        self.assertNotIn(".State", BASELINE_INSPECT)
+        self.assertNotIn(".NetworkSettings", BASELINE_INSPECT)
 
     def native_restart(self, observed, executable):
         member = self.ctrl.members["sample-0"]
@@ -931,6 +1040,21 @@ class ReleaseTests(unittest.TestCase):
 
     def test_signed_ready_and_candidate_command(self):
         result = self.start()
+        self.assertEqual(result["status"], "SUCCEEDED", result)
+        self.assertEqual(result["plan"]["steps"][0]["release"]["readySignature"], "verified")
+
+    def test_signed_ready_with_compact_baseline_and_docker_projection(self):
+        adapter = Docker(self.ctrl.cfg)
+
+        def predecessor(*args):
+            self.assertEqual(args[:4], ("inspect", "--type", "container", "--format"))
+            self.assertEqual(args[5:], (self.old["Id"],))
+            fields = re.findall(r"\{\{json \.(\w+)\}\}", args[4])
+            return json.dumps([self.old[field] for field in fields])
+
+        with patch.object(adapter, "command", side_effect=predecessor):
+            self.engine.release_frame = adapter.release_frame
+            result = self.start()
         self.assertEqual(result["status"], "SUCCEEDED", result)
         self.assertEqual(result["plan"]["steps"][0]["release"]["readySignature"], "verified")
 

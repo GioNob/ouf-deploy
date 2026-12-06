@@ -42,6 +42,44 @@ Per D-082 registrare nella matrice ID, caso, fase, data UTC, commit, link al run
 
 ## Scenari del kernel g3
 
+### Qualifica reboot sul motore del sito
+
+Per A3/A4 conservare le ricevute di `g3/governed-stop`, `g3/active-reboot`,
+`g3/window-reboot`, `g3/window-reboot-signed`, `g3/window-reboot-post-cas`,
+`g3/same-boot-replacement` e `g3/adapter-switch-mountpoints` dal workflow G3
+al commit approvato. Questi scenari usano Docker 29.8.1 e containerd di
+sistema 2.3.5. Il banco installa i due archivi verificati e usa il `runc`
+di Docker in `/usr/local/bin`. `g3/window-live-lifecycle` verifica le stesse
+versioni nella sua base offline già preparata. Le prove V5 e Semantic T2
+che toccano reboot, avvio governato, cancello USR1 o mountpoints/D-042 usano
+il motore del sito sui rispettivi rami.
+
+Gli altri scenari storici usano il banco standard con `docker.io` di Debian
+e `overlay2`, inclusi gli switch adapter storici. La loro migrazione al motore
+del sito è rinviata a un task dedicato.
+
+Per ogni caso sul motore del sito esigere
+`checks["A4-VM-SITE-ENGINE"] == true` in `result.json`. Il controllo lega
+`site-engine.json` alle ricevute pre/post e ai boot letti via SSH, incluso
+il caso in cui entrambe le fasi condividono il boot. Nei casi con osservatore, `ssh-state.json` registra anche lo stato
+intermedio prima della ripresa. Conservare commit, tentativo del workflow,
+artefatto per scenario ed esito del controllo di ciascuna fase. Un caso
+saltato, un artefatto incompleto o un motore differente tengono A4 in `HELD`.
+
+Nel run `47669064780`, `adapter-switch-return` ha restituito
+`VM_D042_OVERLAY2_REQUIRED` e il log di `governed-stop` ha mostrato il socket
+Docker assente durante l'installazione della fixture. La correzione locale
+attende la notifica di Docker anche dopo il riavvio del servizio. La fixture
+verifica l'API sullo stesso socket prima di importare e riporta lo stderr
+se l'import fallisce. La conferma nel guest richiede un nuovo run.
+
+Lo stop governato copre il percorso operativo della prima finestra. Il
+reboot da ACTIVE copre la chiusura del supervisore durante lo shutdown.
+I tre tagli della finestra verificano l'inibizione o la ripresa al confine
+del claim e della testa firmata. La base e le risposte applicative del
+banco hanno i limiti indicati sotto. Console, ripristino APISIX e lettura
+MCP del sito fanno parte delle ricevute della finestra.
+
 I nove casi di base eseguono il dispatcher sigillato. Il servizio guard e `ExecStartPre` di Docker chiamano lo stesso dispatcher e devono riuscire entrambi. Otto casi conservano la selezione g3 fra i boot. Il caso del CAS parte con g2 e cambia la selezione durante la ripresa nel secondo boot.
 
 `g3/compose-site` verifica il composer 63q prima del normale percorso di
@@ -206,10 +244,10 @@ profili di composizione con CID ribindati a BusyBox. Servono invece i bundle
 OCI effettivi dell’Engine per quei CID, le policy di creazione e i sigilli
 rootfs corrispondenti. D-047 verifica anche la prova D-042, la vista offline
 del rootfs e lo snapshot overlay al percorso
-`<DockerRootDir>/rootfs/overlayfs/<CID>`. Il guest Debian standard installa
-`docker.io` e il suo profilo attuale usa un adattatore per D-047. La base
-per questo caso deve avere un Engine e uno store qualificati per quel
-layout. Servono inoltre broker v2, driver v7, due reti/endpoint di ruolo
+`<DockerRootDir>/rootfs/overlayfs/<CID>`. Il profilo di fixture del guest
+standard usa un adattatore per D-047. La base di questo caso deve avere
+uno store qualificato per quel layout con Docker 29.8.1 e containerd di
+sistema 2.3.5 già in servizio. Servono inoltre broker v2, driver v7, due reti/endpoint di ruolo
 coerenti con la policy, peer IdP/Semantic e risolutore del lease nella VM.
 Il servizio usa l’unità generata da R3 con `ProtectSystem=full` e le
 eccezioni `ReadWritePaths` di stato, journal e lock. Il guard mantiene le

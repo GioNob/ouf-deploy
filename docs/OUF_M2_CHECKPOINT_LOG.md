@@ -1147,3 +1147,11 @@ Il confronto verifica la catena tra `APPLIED`, snapshot, ZIP e readback.
 Passano 15 test su fixture, inclusi digest errato, deriva delle rotte e
 risposte sensibili. Rimane il confronto con il readback del VPS.
 [Procedura](PROCEDURE_RILASCIO.md#25-chiudere-r-050-sulla-linea-3)
+
+## 6 dicembre 2026 · PR #289 · terza review del riavvio
+
+Le regressioni portabili riproducono `READINESS_NOT_UP` dopo la rotazione dei log
+e `RELEASE_JOURNAL_UNVERIFIED` con il journal compatto. Il candidato riusa la
+prova per CID e `StartedAt` e legge `Image` dal predecessore. Entrambe le prove
+passano con la correzione. La verifica con Docker Linux resta pendente.
+[Prove del riavvio](../tests/test_platform_restart.py)

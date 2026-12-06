@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -34,6 +35,146 @@ def seal(doc):
     raw = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("ascii")
     doc["digest"] = hashlib.sha256(raw).hexdigest()
     return doc
+
+
+class RebootPrivileges(unittest.TestCase):
+    def setUp(self):
+        self.bash = shutil.which("bash")
+        if self.bash is None:
+            self.skipTest("requires Bash")
+        self.doc = (TESTS.parent / "docs/OUF_PLATFORM_REBOOT.md").read_text(encoding="utf-8")
+        blocks = self.doc.split("```bash\n")
+        self.helpers = next(block for block in blocks if block.startswith("held()"))
+        self.helpers = self.helpers.split("```", 1)[0]
+
+    def shell(self, checks):
+        fixture = r'''
+set -euo pipefail
+exec 3>&1
+sudo() {
+    printf '%s\0' "$@" >&3
+    printf '\n' >&3
+    if IFS= read -r unexpected; then return 99; fi
+    if [[ $2 == -l && ${deny-} == yes ]]; then return 1; fi
+}
+BASH_BIN=/fixed/bash PLAT="/reviewed release/launcher" PLAT_PYTHON=/fixed/python PLAT_DEST=/installed/platform
+R3_PYTHON=/fixed/python R3=/fixed/operate R3_OUTPUT=/private/r3 RECONCILE=/fixed/reconcile
+r3_args=(--site /private/site)
+r3_volatile_args=(--volatile /private/volatile)
+reconcile_args=(--pointer /private/pointer)
+printf -v digest '%064d' 1
+'''
+        return subprocess.run([self.bash, "-s"], input=fixture + self.helpers + checks,
+                              text=True, capture_output=True, timeout=15)
+
+    def test_preflight_and_return_use_the_same_privileged_argv(self):
+        result = self.shell(r'''
+pf check plan start
+pf plan start
+r3 check start apply "$digest"
+r3 start apply "$digest"
+reconcile check plan
+reconcile plan
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        args = [line.rstrip("\0").split("\0") for line in result.stdout.splitlines()]
+        expected = [
+            ["/fixed/bash", "/reviewed release/launcher", "--python", "/fixed/python",
+             "--dest", "/installed/platform", "plan", "start"],
+            ["/fixed/python", "-I", "-B", "/fixed/operate", "--site", "/private/site", "--action", "start",
+             "--output-directory", "/private/r3/start", "--volatile", "/private/volatile",
+             "--apply", "--plan-sha256", "0" * 63 + "1"],
+            ["/fixed/reconcile", "--pointer", "/private/pointer", "plan"],
+        ]
+        for index, command in enumerate(expected):
+            self.assertEqual(args[index * 3:index * 3 + 3], [
+                ["-n", "-l", "--", *command], ["-n", "-l", "--", *command], ["-n", "--", *command],
+            ])
+
+    def test_denial_and_missing_bindings_hold_before_execution(self):
+        denied = self.shell("deny=yes\npf apply stop \"$digest\"\n")
+        self.assertNotEqual(denied.returncode, 0)
+        self.assertIn("HELD PRIVILEGE_NOT_PROVEN", denied.stderr)
+        self.assertEqual(len(denied.stdout.splitlines()), 1)
+        missing = self.shell("unset PLAT_PYTHON\npf plan stop\n")
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertIn("HELD PLATFORM_BINDINGS_REQUIRED", missing.stderr)
+        self.assertEqual(missing.stdout, "")
+        missing = self.shell("r3 start apply\n")
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertIn("HELD R3_APPROVAL_REQUIRED", missing.stderr)
+        self.assertEqual(missing.stdout, "")
+
+    def test_kernel_apply_uses_the_archive_bound_to_approval(self):
+        fixture = r'''
+set -euo pipefail
+R="$PWD"
+PKG=linux-image-sample
+VER=1.2-3
+KERNEL_DEB="$R/local package.deb"
+sha256sum() {
+    if (( $# == 0 )); then command sha256sum --text; else command sha256sum "$@"; fi
+}
+printf 'approved archive\n' > approved.deb
+sha256sum approved.deb > legacy-checksums
+KERNEL_ARCHIVE_CHECKSUM="$R/legacy-checksums"
+APPROVED_KERNEL_SHA256=$(sha256sum < approved.deb)
+APPROVED_KERNEL_SHA256=${APPROVED_KERNEL_SHA256%% *}
+APPROVED_KERNEL_PLAN=$(printf 'simulated transaction\n' | sha256sum)
+APPROVED_KERNEL_PLAN=${APPROVED_KERNEL_PLAN%% *}
+cp approved.deb "$KERNEL_DEB"
+if [[ $case == digest ]]; then printf 'different archive\n' > "$KERNEL_DEB"; fi
+dpkg-deb() {
+    [[ $1 == --field && $2 == "$KERNEL_DEB" ]] || return 99
+    case "$3" in
+        Package) printf '%s\n' "${package_override:-$PKG}" ;;
+        Version) printf '%s\n' "${version_override:-$VER}" ;;
+        *) return 99 ;;
+    esac
+}
+sudo() {
+    [[ $1 == -n ]] || return 99
+    printf '%s\n' "${@: -1}" >> kernel-invocations.txt
+    if [[ $* == *' -s '* ]]; then
+        if [[ $case == drift && -s "$R/kernel-plan.txt" ]]; then
+            printf 'different archive\n' >| "$KERNEL_DEB"
+        fi
+        printf 'simulated transaction\n'
+    else
+        printf '%s\n' "${@: -1}"
+    fi
+}
+snap() { :; }
+'''
+        section = self.doc.split("## Seconda finestra, kernel nuovo", 1)[1]
+        blocks = section.split("```bash\n")[1:]
+        kernel = "".join(
+            block.split("```", 1)[0] for block in blocks
+            if "kernel-plan.txt" in block.split("```", 1)[0]
+        )
+        for case, setup, reason in (
+            ("digest", "", "KERNEL_ARCHIVE_DIGEST_MISMATCH"),
+            ("package", "package_override=other-package\n", "KERNEL_ARCHIVE_PACKAGE_MISMATCH"),
+            ("version", "version_override=4.5-6\n", "KERNEL_ARCHIVE_VERSION_MISMATCH"),
+            ("drift", "", "KERNEL_ARCHIVE_DIGEST_MISMATCH"),
+            ("valid", "", None),
+        ):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as folder:
+                body = f"case={case}\n" + setup + fixture + self.helpers + "set -C\n" + kernel
+                result = subprocess.run([self.bash, "-s"], cwd=folder, input=body,
+                                        text=True, capture_output=True, timeout=15)
+                applied = Path(folder) / "kernel-apply.txt"
+                if reason:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(f"HELD {reason}", result.stderr)
+                    self.assertFalse(applied.exists())
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    path = applied.read_text().strip()
+                    self.assertTrue(path.startswith("/"), path)
+                    self.assertTrue(path.endswith("/local package.deb"), path)
+                    invocations = Path(folder) / "kernel-invocations.txt"
+                    self.assertEqual(invocations.read_text().splitlines(), [path] * 3)
 
 
 class RebootReceipt(unittest.TestCase):
@@ -154,6 +295,12 @@ class RebootReceipt(unittest.TestCase):
         doc["kernelRelease"] = "new-release"
         doc["packages"]["docker"]["docker-ce:amd64"] = "new-version"
         self.assertFalse(self.compare(doc, flags=("--expect-kernel", "new-release", "--allow-docker-change")))
+
+    def test_started_requires_both_baseline_epochs(self):
+        baseline = copy.deepcopy(self.pre)
+        baseline["r3"]["roles"]["adapter"] = None
+        self.pre = seal(baseline)
+        self.assertIn("r3.adapter", self.compare(copy.deepcopy(self.post), code=1))
 
     def test_digest_before_semantic_checks(self):
         doc = dict(self.post, bootId=PRE_BOOT)

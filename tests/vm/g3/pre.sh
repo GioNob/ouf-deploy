@@ -1,19 +1,18 @@
 #!/usr/bin/env bash
 set -euo pipefail
+: "${1:?HELD VM_SCENARIO_REQUIRED}"
+export PATH=/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+test "$(hostname)" = vmtest
+install -d -m 0700 /var/lib/g3-vm
 case "$1" in
     nft-before-pointer-cas) exec bash migration-63l.sh pre ;;
 esac
-test "$(hostname)" = vmtest
-install -d -m 0700 /var/lib/g3-vm
 cp -R -- source /var/lib/g3-vm/
 case "$1" in
     adapter-switch-*)
         if [[ "$1" == adapter-switch-semantic-t2 ]]; then
             cp -R -- semantic-t2-books semantic-t2-delivery semantic-t2-executor /var/lib/g3-vm/
             chmod -R go-w /var/lib/g3-vm/semantic-t2-{books,delivery,executor}
-        fi
-        if [[ ( "$1" == adapter-switch-mountpoints || "$1" == adapter-switch-semantic-t2 ) && -f docker-29.8.1.tgz ]]; then
-            bash mountpoints-engine.sh
         fi
         cp -R -- adapter-switch-controllers adapter-switch-inputs adapter-switch-sources adapter-switch-g2-sources /var/lib/g3-vm/
         chmod -R go-rwx /var/lib/g3-vm/adapter-switch-controllers

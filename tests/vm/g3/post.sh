@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+export PATH=/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 case "$1" in
     nft-before-pointer-cas) exec bash migration-63l.sh post ;;
 esac

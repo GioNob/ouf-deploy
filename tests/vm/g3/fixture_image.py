@@ -17,5 +17,11 @@ def busybox_rootfs(root):
 def import_image(root, image, docker):
     entries = sorted(path.name for path in Path(root).iterdir())
     archive = subprocess.check_output(["tar", "-C", root, "-cf", "-", *entries], timeout=10)
-    subprocess.run([*docker, "import", "-", image], input=archive, stdout=subprocess.DEVNULL,
-                   check=True, timeout=30)
+    subprocess.run([*docker, "info"], stdout=subprocess.DEVNULL, check=True, timeout=15)
+    try:
+        subprocess.run([*docker, "import", "-", image], input=archive, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.PIPE, check=True, timeout=30)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+        if exc.stderr:
+            exc.add_note(f"docker import stderr:\n{exc.stderr.decode(errors='replace').rstrip()}")
+        raise

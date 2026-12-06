@@ -1,11 +1,10 @@
 """Local Engine adapter. Project inspect fields inside Docker's formatter."""
 import hashlib
-import http.client
-import socket
 import ipaddress
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import stat
 import subprocess
@@ -26,6 +25,11 @@ INSPECT = (
 
 GATE_INSPECT = ('[{{json .Id}},{{json .Name}},{{json .State.Status}},{{json .State.StartedAt}},'
                 '{{json .State.Pid}},{{json .Image}},{{json .Config.Entrypoint}},{{json .Config.Cmd}}]')
+BASELINE_FIELDS = ("Id", "Image", "Config", "HostConfig", "Mounts", "Path", "Args")
+BASELINE_INSPECT = "[" + ",".join("{{json ." + field + "}}" for field in BASELINE_FIELDS) + "]"
+IMAGE_LAUNCH = '[{{json .Id}},{{json .Config.Entrypoint}},{{json .Config.Cmd}},{{json .Config.Env}}]'
+START_TIME = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z")
+JAVA_STARTED = re.compile(r"\bStarted [\w.$]+ in [0-9]+(?:\.[0-9]+)? seconds?\b")
 
 
 class GateHeld(Held):
@@ -74,17 +78,23 @@ class Docker:
     def command(self, *args, deadline=None):
         signal_command = (len(args) == 3 and args[:2] == ("kill", "--signal=USR1")
                           and isinstance(args[2], str) and HEX.fullmatch(args[2]))
-        require(args and (args[0] in {"inspect", "ps", "start", "stop"} or signal_command), "COMMAND_DENIED")
+        image_command = len(args) == 5 and args[:4] == ("image", "inspect", "--format", IMAGE_LAUNCH)
+        require(args and (args[0] in {"inspect", "ps", "start", "stop"} or signal_command or image_command),
+                "COMMAND_DENIED")
+        return self._command(args, deadline, stderr=subprocess.DEVNULL, stop=args[0] == "stop")
+
+    def _command(self, args, deadline, *, stderr, stop=False):
         self.verify()
-        timeout = 30 + (self.cfg["stopTimeoutSeconds"] if args[0] == "stop" else 0)
+        timeout = 30 + (self.cfg["stopTimeoutSeconds"] if stop else 0)
         if deadline is not None:
             timeout = min(timeout, deadline - time.monotonic())
         require(timeout > 0, "LEVEL_TIMEOUT")
         try:
             return subprocess.check_output(
                 [self.cfg["docker"]["path"], "--host", "unix://" + self.cfg["dockerSocket"], *args],
-                stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout,
-                env={"LC_ALL": "C", "DOCKER_CONFIG": self.cfg["receipts"]}, text=True, encoding="utf-8")
+                stdin=subprocess.DEVNULL, stderr=stderr, timeout=timeout,
+                env={"LC_ALL": "C", "DOCKER_CONFIG": self.cfg["receipts"], "DOCKER_API_VERSION": "1.44"},
+                text=True, encoding="utf-8")
         except subprocess.TimeoutExpired:
             raise Held("DOCKER_TIMEOUT") from None
         except (OSError, subprocess.CalledProcessError, UnicodeError):
@@ -143,34 +153,25 @@ class Docker:
         return dict(Id=found, Name=name, Image=image, Config=dict(Entrypoint=entry, Cmd=cmd))
 
     def release_frame(self, cid):
-        # Rehydrate the immutable fields for the producer's API 1.44 snapshot.
-        # The complete private document stays in memory.
+        # The compact journal owns the other fields of the API 1.44 snapshot.
         require(isinstance(cid, str) and HEX.fullmatch(cid), "INVALID_CID")
-        return self._release_inspect("/containers/" + cid)
+        raw = self.command("inspect", "--type", "container", "--format", BASELINE_INSPECT, cid)
+        return dict(zip(BASELINE_FIELDS, json.loads(raw), strict=True))
 
     def image_defaults(self, image):
         require(isinstance(image, str) and image.startswith("sha256:") and HEX.fullmatch(image[7:]),
                 "RELEASE_IMAGE_MISMATCH")
-        doc = self._release_inspect("/images/" + image)
-        require(doc["Id"] == image and isinstance(doc["Config"], dict), "RELEASE_IMAGE_MISMATCH")
-        return doc["Config"]
+        raw = self.command("image", "inspect", "--format", IMAGE_LAUNCH, image)
+        found, entry, cmd, env = json.loads(raw)
+        require(found == image, "RELEASE_IMAGE_MISMATCH")
+        return dict(Entrypoint=entry, Cmd=cmd, Env=env)
 
-    def _release_inspect(self, resource):
-        self.verify()
-        conn = http.client.HTTPConnection("localhost", timeout=self.cfg["inventoryTimeoutSeconds"])
-        try:
-            conn.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            conn.sock.settimeout(conn.timeout)
-            conn.sock.connect(self.cfg["dockerSocket"])
-            conn.request("GET", "/v1.44" + resource + "/json", headers={"Connection": "close"})
-            response = conn.getresponse()
-            raw = response.read((4 << 20) + 1)
-            require(response.status == 200 and len(raw) <= 4 << 20, "RELEASE_FRAME_UNAVAILABLE")
-            return json.loads(raw)
-        except (http.client.HTTPException, OSError, ValueError):
-            raise Held("RELEASE_FRAME_UNAVAILABLE") from None
-        finally:
-            conn.close()
+    def java_started(self, cid, since, deadline):
+        if not (HEX.fullmatch(cid) and START_TIME.fullmatch(since)):
+            raise GateHeld("START_GENERATION_INVALID")
+        logs = self._command(("logs", "--since", since, "--tail", "2000", cid), deadline,
+                             stderr=subprocess.STDOUT)
+        return JAVA_STARTED.search(logs) is not None
 
     def gate_state(self, step, gate, deadline):
         cid = step["observation"]["cid"]

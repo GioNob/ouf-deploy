@@ -59,9 +59,8 @@ def emit_file(path, raw):
     api.write_once(path, raw)
 
 
-def large_docker():
+def large_docker(path):
     """Pad the Docker CLI in this disposable guest while keeping the real Engine client."""
-    path = Path("/usr/bin/docker")
     size = 47_253_935
     if path.stat().st_size < size:
         with NamedTemporaryFile(dir=path.parent, prefix=".g3-docker-", delete=False) as copy:
@@ -372,7 +371,10 @@ def driver(*args, held=None, status_held=False, window=WINDOW):
         result.returncode == 1 and row == {"status": "HELD", "missing": held})
     if status_held:
         expected = result.returncode == 1 and row["status"] == "HELD"
-    api.need(expected, f"VM_DRIVER_{args}: {row.get('missing')}")
+    detail = row.get("missing")
+    if not expected and detail == "WINDOW_EVIDENCE_FILENOTFOUNDERROR" and result.stderr:
+        detail += f" ({result.stderr.decode('utf-8', errors='replace').strip()})"
+    api.need(expected, f"VM_DRIVER_{args}: {detail}")
     return row
 
 
@@ -606,7 +608,7 @@ def pre(record):
     details["sourceDelivery"] = exercise_delivery(ROOT)
     command("systemctl", "mask", "--now", "nftables.service")
     if record["scenario"] == CASE:
-        details["dockerExecutableBytes"] = large_docker()
+        details["dockerExecutableBytes"] = large_docker(Path(shutil.which("docker")).resolve(strict=True))
     docker = binary("docker")
     docker_cli = (docker["path"], "--host", SOCKET)
     # Register guest runc under the admitted name. Epoch and lease readback

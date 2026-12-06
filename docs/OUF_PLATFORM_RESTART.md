@@ -171,7 +171,16 @@ Le cinque voci seguenti sono un esempio per gli array `containers` dei rispettiv
 
 Il controller verifica nel namespace che il PID 1 sia la shell del cancello, con gli argomenti esatti e il gestore USR1 installato. Invia il segnale una volta al CID completo appena avviato. Dopo l’exec verifica l’intero array `gate.command` e il percorso dell’eseguibile per un comando assoluto, oppure il nome dell’eseguibile per un comando come `java`.
 
-La sonda `actuator` esegue la GET sul loopback del container al percorso dichiarato. Accetta i codici elencati in `acceptStatus`. Se il profilo dichiara `jsonStatus`, il campo `status` dell’oggetto JSON deve avere quel valore. Per MCP basta HTTP 204, anche a corpo vuoto. Dopo la risposta il controller verifica nuovamente identità del processo e generazione. Nei profili a cancello del task-20b aggiungere i campi espliciti mostrati sopra prima di ricalcolare l’hash.
+La sonda `actuator` esegue la GET sul loopback del container al percorso dichiarato. Accetta i
+codici elencati in `acceptStatus`. Se il profilo dichiara `jsonStatus`, il campo `status`
+dell’oggetto JSON deve avere quel valore. Per MCP basta HTTP 204, anche a corpo vuoto. Per ogni
+modulo Java a cancello, la barriera richiede anche la prova del marker Spring `Started`. Per una
+generazione priva di prova il controller cerca il marker nei log del CID a partire dal suo
+`StartedAt` Docker. Un nuovo apply può riusare la prova nelle ricevute private di avvio per la
+stessa coppia CID e `StartedAt`, anche dopo la rotazione dei log. La sonda e le verifiche di
+identità del processo e della generazione si ripetono. La ricevuta registra `javaStartedAt`.
+Nei profili a cancello del task-20b aggiungere i campi espliciti mostrati sopra prima di
+ricalcolare l’hash.
 
 Il budget del modulo decorre dall’operazione di start o skip. Ogni GET è limitata dal tempo residuo e da `timeoutSeconds`. Dimensionare il livello per l’avvio dei suoi membri e per le sonde. In caso di scadenza la ricevuta riporta `status=HELD`, `reason=READINESS_NOT_UP`, livello e modulo. Un rifiuto di apertura riporta `reason=GATE_HELD` e il dettaglio in `gateReason`. Entrambi gli esiti fermano anche il boot. Un nuovo apply verifica l’applicazione già avviata. Una shell trovata già in attesa richiede riconciliazione con l’owner dell’upgrade, anche dopo una risposta persa al segnale.
 
