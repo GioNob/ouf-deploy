@@ -1,12 +1,15 @@
+import hashlib
 import re
 import shlex
 import tempfile
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 
 from common import docker, file, inode, need, regular
 import site_profile as site
 from site_profile import mounted
 
+# Set to the SHA-256 of TlsProbe.class from the pinned CI compiler.
+TLS_PROBE_SHA256 = None
 OPTIONS = ("JDK_JAVA_OPTIONS", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS")
 PROP = "-Djavax.net.ssl.trustStore"
 OVERRIDE = ("@", "-javaagent:", "-agentlib:", "-agentpath:", "-Xbootclasspath",
@@ -14,24 +17,12 @@ OVERRIDE = ("@", "-javaagent:", "-agentlib:", "-agentpath:", "-Xbootclasspath",
             "-Djavax.net.", "-Djdk.tls.", "-Dsun.security.", "-Djsse.", "-Dhttps.")
 
 
-def compile_probe(profile, code):
-    site.configure(profile)
-    row = site.CLIENTS[0]
-    site.inspect(row)
-    javac = str(PurePosixPath(row["java"]).with_name("javac"))
-    result = docker(
-        "PROBE_COMPILATION", "run", "--rm", "--pull=never", "--network=none", "--read-only",
-        "--cap-drop=ALL", "--security-opt=no-new-privileges",
-        "--user", f'{row["uid"]}:{row["uid"]}',
-        "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=16m,mode=1777", "--interactive",
-        "--entrypoint", "/bin/sh", row["image"], "-ec",
-        'export PATH=/usr/bin:/bin; unset JDK_JAVA_OPTIONS JAVA_TOOL_OPTIONS _JAVA_OPTIONS JDK_JAVAC_OPTIONS; '
-        'cd /tmp; cat > TlsProbe.java; "$1" --release 8 TlsProbe.java >&2; cat TlsProbe.class',
-        "ouf-probe-compiler", javac, data=(code / "TlsProbe.java").read_bytes(), timeout=60,
-    )
-    need(len(result.stdout) > 8 and result.stdout.startswith(bytes.fromhex("cafebabe00000034")),
+def verify_probe(code):
+    payload = file(code / "TlsProbe.class").read_bytes()
+    need(len(payload) > 8 and payload.startswith(bytes.fromhex("cafebabe00000034")),
          "PROBE_JAVA_8_BYTECODE_REQUIRED")
-    (code / "TlsProbe.class").write_bytes(result.stdout)
+    need(hashlib.sha256(payload).hexdigest() == TLS_PROBE_SHA256, "PROBE_SHA256_MISMATCH")
+    return payload
 
 
 def image_file(pid, path):
@@ -79,7 +70,7 @@ def java_process(row, config, deadline=None):
 def java_peer(row, config, ip, store, deadline=None):
     proc, pid = java_process(row, config, deadline=deadline)
     mounted(proc.name, row["trust"], store)
-    payload = file(site.HERE / "TlsProbe.class").read_bytes()
+    payload = verify_probe(site.HERE)
     with tempfile.TemporaryDirectory(prefix="ouf-jsse-", dir=proc / "root/tmp") as tmp:
         probe = Path(tmp)
         bytecode = probe / "TlsProbe.class"

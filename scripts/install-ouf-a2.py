@@ -184,7 +184,7 @@ def inspect(profile):
             ("ops/systemd", ("ouf-seaweedfs-cert-renewal.service", "ouf-seaweedfs-cert-renewal.timer")),
             ("tools/cert_autorenew", ("main.py", "change.py", "rotation.py", "common.py", "certs.py",
                                      "site_profile.py", "probes.py", "java_tls.py", "stores.py", "s3get.py",
-                                     "TlsProbe.java"))):
+                                     "TlsProbe.class"))):
         files.update({renewal / name: (blob(f"{directory}/{name}"), 0o600) for name in names})
     package = ROOT / "lib" / "module_release"
     contract = types.ModuleType("release_contract")  # Use the same validated commit bytes as the executor.

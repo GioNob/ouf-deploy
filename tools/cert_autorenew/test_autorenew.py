@@ -1,3 +1,4 @@
+import hashlib
 import os
 import shutil
 import subprocess
@@ -23,34 +24,59 @@ def observation(leaf, ca):
     return "a" * 64, NOW + timedelta(days=leaf), NOW + timedelta(days=ca)
 
 
-class ProbeCompilerTest(unittest.TestCase):
-    def test_compiles_only_in_the_attested_client_image_and_checks_java_8_header(self):
-        row = dict(image="sha256:" + "a" * 64, uid=10003, java="/opt/java/openjdk/bin/java")
-        probe = b"source"
-        java8 = bytes.fromhex("cafebabe00000034") + b"class"
-        java21 = bytes.fromhex("cafebabe00000041") + b"class"
-        with TemporaryDirectory() as tmp:
-            code = Path(tmp)
-            profile = code / "site.json"
-            (code / "TlsProbe.java").write_bytes(probe)
-            with patch.multiple(site, create=True, CLIENTS=[row], configure=Mock(), inspect=Mock()), \
-                    patch.object(java_tls, "docker", side_effect=[Mock(stdout=java21), Mock(stdout=java8)]) as docker:
-                with self.assertRaisesRegex(Held, "PROBE_JAVA_8_BYTECODE_REQUIRED"):
-                    java_tls.compile_probe(profile, code)
-                self.assertFalse((code / "TlsProbe.class").exists())
-                java_tls.compile_probe(profile, code)
-                site.configure.assert_called_with(profile)
-                site.inspect.assert_called_with(row)
-            self.assertEqual((code / "TlsProbe.class").read_bytes(), java8)
-            command = docker.call_args.args
-            self.assertEqual(command[:2], ("PROBE_COMPILATION", "run"))
-            self.assertIn(row["image"], command)
-            self.assertIn("--network=none", command)
-            self.assertIn("--pull=never", command)
-            self.assertIn("--rm", command)
-            self.assertIn("--release 8", command[-3])
-            self.assertEqual(command[-1], "/opt/java/openjdk/bin/javac")
-            self.assertEqual(docker.call_args.kwargs["data"], probe)
+class ProbeBytecodeTest(unittest.TestCase):
+    def setUp(self):
+        self.code = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.bytecode = self.code / "TlsProbe.class"
+        self.payload = bytes.fromhex("cafebabe00000034") + b"class fixture"
+        self.bytecode.write_bytes(self.payload)
+
+    def test_verify_requires_the_pinned_bytes_without_running_a_container(self):
+        with patch.object(java_tls, "TLS_PROBE_SHA256", hashlib.sha256(self.payload).hexdigest()), \
+                patch.object(java_tls, "docker") as docker:
+            self.assertEqual(java_tls.verify_probe(self.code), self.payload)
+            self.bytecode.write_bytes(self.payload + b"tampered")
+            with self.assertRaisesRegex(Held, "PROBE_SHA256_MISMATCH"):
+                java_tls.verify_probe(self.code)
+            self.bytecode.unlink()
+            with self.assertRaises(FileNotFoundError):
+                java_tls.verify_probe(self.code)
+            docker.assert_not_called()
+
+    def test_verify_requires_class_magic_and_java_8_even_with_matching_hash(self):
+        for header in ("deadbeef00000034", "cafebabe00000041"):
+            with self.subTest(header=header):
+                payload = bytes.fromhex(header) + self.payload[8:]
+                self.bytecode.write_bytes(payload)
+                with patch.object(java_tls, "TLS_PROBE_SHA256", hashlib.sha256(payload).hexdigest()), \
+                        self.assertRaisesRegex(Held, "PROBE_JAVA_8_BYTECODE_REQUIRED"):
+                    java_tls.verify_probe(self.code)
+
+    def test_peer_passes_verified_bytecode_to_client_java(self):
+        row = dict(cid="client", java="/opt/java/openjdk/bin/java", trust="/stage/client.p12")
+        config, store = {}, self.code / "client.p12"
+        proc = self.code / "123"
+        tmp = proc / "root/tmp"
+        tmp.mkdir(parents=True)
+
+        def execute(*args, **kwargs):
+            classpath = args[6]
+            self.assertTrue(classpath.startswith("/tmp/ouf-jsse-"))
+            self.assertEqual((tmp / Path(classpath).name / "TlsProbe.class").read_bytes(), self.payload)
+            self.assertEqual(args, ("JSSE_HANDSHAKE", "exec", row["cid"], row["java"], "-XX:-UsePerfData",
+                                    "-cp", classpath, "TlsProbe", "9", row["trust"], "PKCS12",
+                                    "storage", "8333", "192.0.2.1"))
+            return subprocess.CompletedProcess(args, 0, stdout=b"leaf-hash\n")
+
+        with patch.multiple(site, create=True, HERE=self.code, HOST="storage", PORT=8333), \
+                patch.object(java_tls, "TLS_PROBE_SHA256", hashlib.sha256(self.payload).hexdigest()), \
+                patch.object(java_tls, "java_process", return_value=(proc, "9")), \
+                patch.object(java_tls, "mounted") as mounted, \
+                patch.object(java_tls, "docker", side_effect=execute) as docker:
+            self.assertEqual(java_tls.java_peer(row, config, "192.0.2.1", store), "leaf-hash")
+            mounted.assert_called_once_with(proc.name, row["trust"], store)
+            docker.assert_called_once()
+        self.assertEqual(list(tmp.iterdir()), [])
 
 
 class RenewalTest(unittest.TestCase):

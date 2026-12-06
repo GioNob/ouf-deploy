@@ -1,6 +1,6 @@
 # Rinnovo SeaweedFS stage
 
-Il timer giornaliero persistente legge via TLS il certificato servito dal listener S3, dalla rete del primo client e con verifica di CA e SNI. Con i default, rinnova entro 10 giorni dalla scadenza del leaf e ruota CA e leaf entro 60 giorni dalla scadenza della CA. I nuovi certificati durano rispettivamente 30 e 365 giorni. Per il solo leaf usa la chiave della CA corrente e i truststore in uso. Per il rollover della CA ricostruisce entrambi i truststore dal JDK dell'immagine, con gli anchor originari e le due CA stage.
+Il timer giornaliero persistente legge via TLS il certificato servito dal listener S3, dalla rete del primo client e con verifica di CA e SNI. Con i default, rinnova entro 10 giorni dalla scadenza del leaf e ruota CA e leaf entro 60 giorni dalla scadenza della CA. I nuovi certificati durano rispettivamente 30 e 365 giorni. Per il solo leaf usa la chiave della CA corrente e i truststore in uso. Per il rollover della CA ricostruisce entrambi i truststore dal `cacerts` del JRE dell'immagine, con gli anchor originari e le due CA stage.
 
 Preflight e verifica finale richiedono TLS JSSE e lettura S3 firmata SigV4 con SHA-256 atteso su ciascun client. Dopo il cambio e dopo un ritorno, il job aspetta il listener SeaweedFS, riavvia ciascun client e attende JVM e log `Started` della nuova generazione. Apre con `USR1` soltanto il cancello riconosciuto quando PID 1 ha installato il trap. Riusa i container nella stessa esecuzione. Li identifica per nome, immagine, utente, bind e rete e vincola i CID osservati per il resto della transazione.
 
@@ -26,9 +26,11 @@ Per ciascun client configurare:
 
 ## Consegna al sito
 
-1. Preparare il profilo e i file in custodia privata. Sul VPS servono Linux/systemd, Python 3.11+, OpenSSL 3, Docker e `nsenter`. Tenere disponibili i tre container e gli oggetti di prova. La consegna A2 del ref protetto installa nella custodia di root i blob del book, delle unità e del codice per lo SHA registrato nel profilo A2.
+Le immagini dei client sono JRE. Gli strumenti JDK, incluso `javac`, sono riservati alla CI. Sul sito la sonda JSSE usa `java` del client e il bytecode già compilato.
+
+1. Preparare il profilo e i file in custodia privata. Sul VPS servono Linux/systemd, Python 3.11+, OpenSSL 3, Docker e `nsenter`. Tenere disponibili i tre container e gli oggetti di prova. La consegna A2 del ref protetto installa nella custodia di root i blob del book, delle unità e del codice, incluso `TlsProbe.class`, per lo SHA registrato nel profilo A2.
 2. Sul ramo predefinito protetto avviare **SeaweedFS stage certificate renewal**. Dopo la qualifica, `intent` mostra lo SHA proposto e il digest del job `apply` da approvare in `ouf-vps-privileged`. L'esecutore `ouf-a2` sul runner VPS verifica il run, la testa, il runner e la review. L'approvazione avvia automaticamente il book in custodia per quello SHA.
-3. Il book verifica il binding di Onboarding, compila la sonda Java 8 in un container effimero dell'immagine attestata e controlla la versione della classe. Il compilatore usa solo l'immagine locale, con rete disattivata e senza mount dei dati del sito. Dopo `main.py --check`, il book installa il codice e verifica che il timer sia abilitato e attivo. Il job pubblica la ricevuta con SHA, digest e review. Le unità e lo stato si leggono con `systemctl list-timers ouf-seaweedfs-cert-renewal.timer`, `journalctl -u ouf-seaweedfs-cert-renewal.service` e `/var/lib/ouf-seaweedfs-cert-renewal/status.json` dopo il primo tick.
+3. Il book verifica SHA-256, magic `cafebabe` e versione 52 di `TlsProbe.class`, poi verifica il profilo e il binding di Onboarding. Dopo `main.py --check`, il book installa il codice e verifica che il timer sia abilitato e attivo. Il job pubblica la ricevuta con SHA, digest e review. Le unità e lo stato si leggono con `systemctl list-timers ouf-seaweedfs-cert-renewal.timer`, `journalctl -u ouf-seaweedfs-cert-renewal.service` e `/var/lib/ouf-seaweedfs-cert-renewal/status.json` dopo il primo tick.
 
 Un nuovo dispatch approvato della stessa revisione può completare un'installazione interrotta. Per aggiornare in una finestra governata, sospendere il timer, attendere il job attivo e riconciliare un eventuale `pending.json` prima di cambiare codice, profilo o container.
 
@@ -51,4 +53,6 @@ Il servizio esce con codice 2 su `RITORNO` e `ERRORE`, così la telemetria syste
 
 ## Test
 
-`python3 -B -m unittest discover -s tools/cert_autorenew -v` esegue la suite riusata di rotazione, ritorno, cancello USR1 e SigV4, con i casi di soglie, ripresa persistita e firma CA/leaf. I test TLS della suite usano un server effimero in loopback. Il workflow esegue anche la compilazione della sonda e i controlli del book.
+`python3 -B -m unittest discover -s tools/cert_autorenew -v` verifica rotazione, ritorno, cancello USR1, SigV4, soglie, ripresa persistita, firma CA/leaf e consegna del bytecode a `java`. I test TLS della suite usano un server effimero in loopback.
+
+Il workflow `seaweedfs-cert-renewal-ci.yml` verifica il digest dell'archivio Temurin 21.0.10+7, compila `TlsProbe.java` con `javac --release 8` e confronta i byte con `TlsProbe.class` nel repository. Verifica anche il digest atteso in `java_tls.py`. Se manca la classe o fallisce una verifica, il job pubblica il file ricompilato nell'artefatto `seaweedfs-tls-probe` e la qualifica resta fallita. Per aggiungere o aggiornare la sonda, collocare quel file in `tools/cert_autorenew/TlsProbe.class` e riportare lo SHA-256 stampato dal job in `TLS_PROBE_SHA256`. La revisione include insieme sorgente, classe e digest.
