@@ -1,0 +1,185 @@
+{
+  "xlsx-a": {
+    "file": "xlsx-a.xlsx",
+    "bytes": 4487,
+    "sha256": "f9108bc517c9d00b985014d087d2755533435c84789e4fb702c1e27cb9e65bbd",
+    "format": "XLSX",
+    "member": "panchine_censite",
+    "otherMember": "appunti",
+    "columns": [
+      "codice",
+      "nome",
+      "zona",
+      "stato",
+      "posti"
+    ],
+    "keyField": "codice",
+    "excludedCode": "SCARTO-XLSX-A",
+    "rows": [
+      {
+        "codice": "PX-A01",
+        "nome": "Seduta dei Tigli",
+        "zona": "Settore Alba",
+        "stato": "In servizio",
+        "posti": 3
+      },
+      {
+        "codice": "PX-A02",
+        "nome": "Seduta del Belvedere",
+        "zona": "Settore Alba",
+        "stato": "Da verificare",
+        "posti": 2
+      },
+      {
+        "codice": "PX-A03",
+        "nome": "Seduta delle Vele",
+        "zona": "Settore Duna",
+        "stato": "In servizio",
+        "posti": 4
+      }
+    ]
+  },
+  "xlsx-b": {
+    "file": "xlsx-b.xlsx",
+    "bytes": 4530,
+    "sha256": "dbfad9e60c72ec606bcf4241a4f792723cfbcd805472ee2a96240daa01d1a158",
+    "format": "XLSX",
+    "member": "panchine_verificate",
+    "otherMember": "appunti",
+    "columns": [
+      "codice",
+      "nome",
+      "zona",
+      "stato",
+      "posti"
+    ],
+    "keyField": "codice",
+    "excludedCode": "SCARTO-XLSX-B",
+    "rows": [
+      {
+        "codice": "PX-B01",
+        "nome": "Seduta del Glicine",
+        "zona": "Settore Bruma",
+        "stato": "In servizio",
+        "posti": 2
+      },
+      {
+        "codice": "PX-B02",
+        "nome": "Seduta del Pontile",
+        "zona": "Settore Riva",
+        "stato": "Manutenzione",
+        "posti": 3
+      },
+      {
+        "codice": "PX-B03",
+        "nome": "Seduta dei Pioppi",
+        "zona": "Settore Riva",
+        "stato": "In servizio",
+        "posti": 4
+      },
+      {
+        "codice": "PX-B04",
+        "nome": "Seduta del Frassino",
+        "zona": "Settore Bruma",
+        "stato": "Da verificare",
+        "posti": 2
+      }
+    ]
+  },
+  "gpkg-a": {
+    "file": "gpkg-a.gpkg",
+    "bytes": 49152,
+    "sha256": "40e8d1e7bdb549c9a3e69d71d7e62697450f82724ec1c542a0870f9c717ad391",
+    "format": "GEOPACKAGE",
+    "member": "fermate_rilevate",
+    "otherMember": "appunti",
+    "columns": [
+      "fid",
+      "codice",
+      "nome",
+      "zona",
+      "stato",
+      "geom"
+    ],
+    "keyField": "codice",
+    "excludedCode": "SCARTO-GPKG-A",
+    "rows": [
+      {
+        "codice": "FG-A01",
+        "nome": "Fermata del Pino",
+        "zona": "Settore Alba",
+        "stato": "Attiva",
+        "lon": 12.501,
+        "lat": 43.001
+      },
+      {
+        "codice": "FG-A02",
+        "nome": "Fermata della Duna",
+        "zona": "Settore Duna",
+        "stato": "Sospesa",
+        "lon": 12.503,
+        "lat": 43.004
+      },
+      {
+        "codice": "FG-A03",
+        "nome": "Fermata delle Vele",
+        "zona": "Settore Duna",
+        "stato": "Attiva",
+        "lon": 12.508,
+        "lat": 43.007
+      }
+    ]
+  },
+  "gpkg-b": {
+    "file": "gpkg-b.gpkg",
+    "bytes": 49152,
+    "sha256": "6b55b6c103f403ffeec4ec3f960a89b7157da2ece2bf73e2276efed6f6ac169e",
+    "format": "GEOPACKAGE",
+    "member": "fermate_verificate",
+    "otherMember": "appunti",
+    "columns": [
+      "fid",
+      "codice",
+      "nome",
+      "zona",
+      "stato",
+      "geom"
+    ],
+    "keyField": "codice",
+    "excludedCode": "SCARTO-GPKG-B",
+    "rows": [
+      {
+        "codice": "FG-B01",
+        "nome": "Fermata del Melo",
+        "zona": "Settore Bruma",
+        "stato": "Attiva",
+        "lon": 12.513,
+        "lat": 43.012
+      },
+      {
+        "codice": "FG-B02",
+        "nome": "Fermata della Riva",
+        "zona": "Settore Riva",
+        "stato": "Provvisoria",
+        "lon": 12.515,
+        "lat": 43.015
+      },
+      {
+        "codice": "FG-B03",
+        "nome": "Fermata del Glicine",
+        "zona": "Settore Bruma",
+        "stato": "Attiva",
+        "lon": 12.518,
+        "lat": 43.018
+      },
+      {
+        "codice": "FG-B04",
+        "nome": "Fermata del Canale",
+        "zona": "Settore Riva",
+        "stato": "Sospesa",
+        "lon": 12.521,
+        "lat": 43.019
+      }
+    ]
+  }
+}
