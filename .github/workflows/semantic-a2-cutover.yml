@@ -21,10 +21,10 @@ on:
         options: [empty, inventory]
         required: true
       failure_run:
-        description: "Run originale per la compensazione R3 o la ripetizione della sonda C"
+        description: "Run che custodisce il claim R3 o della sonda C"
         type: string
       failure_claim_sha256:
-        description: "SHA-256 del claim originale R3 (failure-stop.claim, start.claim o probe.claim)"
+        description: "SHA-256 del claim originale R3 (stop.claim, failure-stop.claim, start.claim o probe.claim)"
         type: string
 
 permissions: {}
@@ -60,17 +60,11 @@ jobs:
               scope["release"] = "next"
           failure_run = e.get("FAILURE_RUN", "")
           claim_hash = e.get("FAILURE_CLAIM_SHA256", "")
-          if scope["direction"] == "compensate":
-              if (scope.get("release") != "next" or scope["queue"] != "empty" or e["WORKER_PROOF"] == "true"
-                      or failure_run not in ("47090705786", "47214670210", "47286404849") or failure_run == scope["run"]
+          if scope["direction"] in ("compensate", "retry-probe"):
+              if (scope["queue"] != "empty" or e["WORKER_PROOF"] == "true"
+                      or not re.fullmatch("[1-9][0-9]{0,19}", failure_run) or failure_run == scope["run"]
                       or not re.fullmatch("[0-9a-f]{64}", claim_hash)):
-                  raise SystemExit("Mandato di compensazione R3 non valido")
-              scope.update(failureRun=failure_run, claimSha256=claim_hash)
-          elif scope["direction"] == "retry-probe":
-              if (scope.get("release") != "next" or scope["queue"] != "empty" or e["WORKER_PROOF"] == "true"
-                      or failure_run != "47343228447" or failure_run == scope["run"]
-                      or not re.fullmatch("[0-9a-f]{64}", claim_hash)):
-                  raise SystemExit("Mandato di ripetizione della sonda C non valido")
+                  raise SystemExit("Mandato di recupero non valido")
               scope.update(failureRun=failure_run, claimSha256=claim_hash)
           elif (scope["direction"] not in ("forward", "return") or scope["queue"] not in ("empty", "inventory")
                 or failure_run or claim_hash):

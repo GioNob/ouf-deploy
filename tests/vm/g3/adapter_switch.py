@@ -39,6 +39,8 @@ UPGRADE = "scripts/upgrade-semantic-provider-r3.py"
 KEY_REF = "vm-adapter-switch"
 WAITING = "SEMANTIC_PROVIDER_R3_UPGRADED_WAITING"
 ISSUED = "SEMANTIC_PROVIDER_OPERATION_AUTHORIZATION_ISSUED"
+SEMANTIC_T2 = "adapter-switch-semantic-t2"
+CONTAINERD_CASES = {"adapter-switch-mountpoints", SEMANTIC_T2}
 
 
 def state(frame):
@@ -69,9 +71,11 @@ def launcher(path, body):
     return bind(path)
 
 
-def native_tools():
+def native_tools(*, containerd=False):
     # Lifecycle uses the existing G3 plain-runc fixture edge. Only the guest
     # runc invocation for the selected southbound is faulted in the partial case.
+    runc = binary("runc")
+    edge = f'{sys.executable} -I -B {Path(__file__).with_name("mountpoints_runtime.py")}' if containerd else runc["path"]
     runtime = launcher(WORK / "runc-fixture", f"""
 for arg in "$@"; do
     if [ "$arg" = create ] && [ -f {WORK}/deny-oci-create ]; then
@@ -85,7 +89,7 @@ for arg in "$@"; do
         done
     fi
 done
-exec {binary("runc")["path"]} "$@"
+exec {edge} "$@"
 """)
     daemon = Path("/etc/docker/daemon.json")
     config = load(daemon) if daemon.exists() else {}
@@ -122,7 +126,7 @@ fi
 exec {systemctl_path} "$@"
 """)
     return {"python": python, "systemctl": systemctl, "docker": binary("docker"), "nft": binary("nft"),
-            "runtime": binary("runc")}
+            "runtime": runc}
 
 
 def supervise(entrypoint, configuration, digest):
@@ -203,9 +207,10 @@ def create(data, role, image, variant, networks, native):
         "IPAMConfig": {"IPv4Address": nic["ipv4"]},
         "Aliases": [alias]} for nic in nics}
     request = {
-        "Image": docker("image", "inspect", "--format", "{{.Id}}", image),
+        "Image": image if image.startswith("sha256:") else docker("image", "inspect", "--format", "{{.Id}}", image),
         "Cmd": entry, "Labels": {D.LABEL: uuid.uuid4().hex}, "User": launch["manifest"]["user"],
         "HostConfig": {"Runtime": RUNTIME, "RestartPolicy": {"Name": "no"},
+                       "ReadonlyRootfs": launch["manifest"]["readOnlyRoot"],
                        "NetworkMode": f"vm-{nics[0]['bridge']}",
                        "Mounts": [private_bind(mount) for mount in launch["manifest"]["mounts"]]},
         "NetworkingConfig": {"EndpointsConfig": endpoints},
@@ -219,7 +224,7 @@ def create(data, role, image, variant, networks, native):
     return frame
 
 
-def image(data, variant):
+def image(data, variant, *, containerd=False):
     root = WORK / f"rootfs-{variant}"
     busybox_rootfs(root)
     root.chmod(0o755)
@@ -229,9 +234,13 @@ def image(data, variant):
         marker = root / "www/adapter-generation"
         marker.write_text(variant + "\n")
         marker.chmod(0o644)
-    # With the targets already present, the D-042 comparer must find no
-    # correction to apply. Keep them empty, independent of host bind contents.
-    for role in ROLES:
+    # The containerd regression leaves the five bind targets absent on 40.
+    roles, missing = ROLES, set()
+    if containerd and variant == "40":
+        from adapter_switch_mountpoints import DESTINATIONS
+
+        roles, missing = ("adapter",), DESTINATIONS
+    for role in roles:
         targets = {row["target"]: "directory" if Path(row["source"]).is_dir() else "file"
                    for row in data[f"{role}/launch"]["manifest"]["mounts"]}
         for mount in data[f"{role}/template"]["expectedOci"]["mounts"]:
@@ -239,6 +248,8 @@ def image(data, variant):
             if dest not in ("/dev/pts", "/dev/mqueue", "/dev/shm"):
                 targets.setdefault(dest, "directory" if mount["type"] != "bind" else "file")
         for dest, kind in targets.items():
+            if dest in missing:
+                continue
             path = root / dest.lstrip("/")
             if kind == "directory":
                 path.mkdir(mode=0o755, parents=True, exist_ok=True)
@@ -255,6 +266,10 @@ def image(data, variant):
         if path.is_dir():
             path.chmod(0o755)
     name = f"g3-vm-fixture:d115-{variant}"
+    if containerd:
+        from adapter_switch_mountpoints import image_layout
+
+        return image_layout(root, name), root
     import_image(root, name, DOCKER)
     return name, root
 
@@ -345,7 +360,7 @@ def wait_supervisor(sequence):
     raise RuntimeError(f"VM_D115_WAITING_MISSING_{sequence}")
 
 
-def record_epoch(cid, sequence, frame, terminal=None):
+def record_epoch(cid, sequence, frame, terminal=None, *, native=None):
     slot = INSTALL / "registry" / cid
     current = slot / "current"
     prior = epochs.current(str(INSTALL / "registry"), cid)
@@ -362,7 +377,8 @@ def record_epoch(cid, sequence, frame, terminal=None):
                "state": "STARTED", "bootId": boot_id(), "openedAt": int(time.time()), "failure": None,
                "authorizationSha256": bind(CHAIN / f"{sequence}.json")["sha256"],
                "configurationHash": bind(INSTALL / f"versions/{sequence}/runtime-configuration.json")["sha256"],
-               "runtimeRoot": None, "bundleHash": None, "driverHash": None,
+               "runtimeRoot": native["runtimeRoot"] if native else None,
+               "bundleHash": native["bundleSha256"] if native else None, "driverHash": None,
                "generation": {"pid": pid, "startTicks": epochs.start_ticks(pid)}}
         write(path, row)
     pointer = C.canonical({"epoch": row["epoch"], "journalSha256": bind(path)["sha256"]})
@@ -380,7 +396,7 @@ def verified_head(data, number):
     return head
 
 
-def start_selected(data, number, *, partial=False):
+def start_selected(data, number, *, partial=False, containerd=False):
     head = verified_head(data, number)
     api.need(I.wrapper_code_root(INSTALL, WRAPPER.read_bytes()).name == str(number), "VM_D115_WRAPPER_VERSION")
     roles = head["authorization"]["roles"]
@@ -398,7 +414,13 @@ def start_selected(data, number, *, partial=False):
         docker("start", cid)
         frame = inspect(cid)
         api.need(frame["State"]["Running"] and frame["State"]["Pid"] > 0, "VM_D115_START_NOT_OBSERVED")
-        result[role] = {"containerId": cid, "docker": state(frame), "epoch": record_epoch(cid, number, frame)["epoch"]}
+        native = None
+        if containerd:
+            from mountpoints_runtime import runtime_receipt
+
+            native = runtime_receipt(cid)
+        row = record_epoch(cid, number, frame, native=native)
+        result[role] = {"containerId": cid, "docker": state(frame), "epoch": row["epoch"]}
     return result, None
 
 
@@ -487,16 +509,25 @@ def close(data, number, live, *, partial=False):
     return {"roles": result, "sets": closed["sets"], "journal": closed["journal"]}
 
 
-def configure_baseline(quota, details):
-    native = native_tools()
+def configure_baseline(quota, details, *, containerd=False, semantic_t2=False):
+    native = native_tools(containerd=containerd)
     data = read_fixture(quota)
+    if containerd:
+        from adapter_switch_mountpoints import add_fixture_binds, engine_inputs
+
+        engine_inputs(details)
+        add_fixture_binds(data)
     networks = create_networks(data)
     mount_inputs(data, quota)
     cert = WORK / "southbound-fixture.crt"
     command("openssl", "req", "-x509", "-newkey", "ed25519", "-nodes", "-days", "1",
             "-subj", "/CN=vm-southbound", "-addext", "subjectAltName=DNS:vm-southbound",
             "-keyout", WORK / "southbound-fixture.key", "-out", cert)
-    name, tree = image(data, "39")
+    name, tree = image(data, "39", containerd=containerd)
+    if containerd:
+        from adapter_switch_mountpoints import observe_engine_binding
+
+        observe_engine_binding(data, name, details)
     frames = {role: create(data, role, name, "39", networks, native) for role in ROLES}
     settings = data["settings"]
     authority = attestation_authority(data, native)
@@ -509,6 +540,11 @@ def configure_baseline(quota, details):
     peer = data["identityProviderPeer"]
     peer["peer"]["dockerBinding"] = native["docker"]
     peer["southbound"]["containerId"] = frames["southbound"]["Id"]
+    semantic = {}
+    if semantic_t2:
+        from adapter_switch_semantic_t2 import baseline
+
+        semantic["originalSemanticCid"] = baseline(data, name, networks)
     if quota:
         # Origin 39 already owns the staged D-107 mounts. Its plan's retained
         # adapter predates this window, so keep the old southbound lineage.
@@ -529,10 +565,15 @@ def configure_baseline(quota, details):
     coordinator(data, native["nft"], I.lease_structure_hash(nft_pair(owner)))
     # Verify the certificate from the sealed rootfs. Docker's archive endpoint
     # sets up mounts on the stopped container before serving a copy.
-    seals = {role: seal_container(WORK / "seals-39" / role, role, frame, tree, data[f"{role}/policy"],
-                                 settings["rootfsLimits"], details=details,
-                                 certificate=cert if role == "southbound" else None)
-             for role, frame in frames.items()}
+    if containerd:
+        from adapter_switch_mountpoints import baseline_seals
+
+        seals = baseline_seals(data, tree, frames)
+    else:
+        seals = {role: seal_container(WORK / "seals-39" / role, role, frame, tree, data[f"{role}/policy"],
+                                     settings["rootfsLimits"], details=details,
+                                     certificate=cert if role == "southbound" else None)
+                 for role, frame in frames.items()}
     api.need("does match" in command("openssl", "x509", "-in", cert, "-noout", "-checkhost", "vm-southbound"),
              "VM_D115_CERTIFICATE")
     configured_der = subprocess.check_output(["openssl", "x509", "-in", cert, "-outform", "DER"], timeout=10)
@@ -541,11 +582,11 @@ def configure_baseline(quota, details):
     acceptance = add_attestation(WORK / "origin", data, frames, seals, authority, trace=details["controllers"])
     origin = publish_origin(data, native, acceptance["manifest"])
     head = verified_head(data, ORIGIN)
-    live, _ = start_selected(data, ORIGIN)
+    live, _ = start_selected(data, ORIGIN, containerd=containerd)
     details.update(head=head, acceptance=acceptance["manifest"], live=live,
                    nft=wait_lease(data, ORIGIN, live)["sets"])
     write(WORK / "state.json", {"data": data, "native": native, "authority": authority, "origin": origin,
-                               "live": live, "networks": networks})
+                               "live": live, "networks": networks, **semantic})
 
 
 def arguments(data, native, index, authority, version, *, wrapper):
@@ -631,6 +672,7 @@ def switched(number, head, plan, result, old, selected, retired):
 
 
 def exercise(case, details, check):
+    containerd = case in CONTAINERD_CASES
     retained = load(WORK / "state.json")
     original, native, authority, origin = (retained[key] for key in ("data", "native", "authority", "origin"))
     sys.modules["tools.materialize_southbound_kernel_v2"] = materializer()
@@ -639,7 +681,7 @@ def exercise(case, details, check):
     old, south = (inspect(origin["roles"][role]["containerId"]) for role in ROLES)
     retired_epoch = bind(INSTALL / "registry" / old["Id"] / "epochs/1/adapter.json")
     forward = deepcopy(original)
-    image_name, tree = image(forward, "40")
+    image_name, tree = image(forward, "40", containerd=containerd)
     fresh = create(forward, "adapter", image_name, "40", retained["networks"], native)
     networks = {f"vm-{nic['bridge']}": {"networkId": retained["networks"][nic["bridge"]],
                 "bridge": nic["bridge"], "ipv4": nic["ipv4"], "aliases": ["vm-adapter"]}
@@ -652,8 +694,13 @@ def exercise(case, details, check):
              "VM_D115_IP_COEXISTENCE")
     check("D115-IP-COEXISTENCE")
     limits = forward["settings"]["rootfsLimits"]
-    seal = seal_container(WORK / "seals-40/adapter", "adapter", fresh, tree, forward["adapter/policy"], limits,
-                          details=details)
+    if containerd:
+        from adapter_switch_mountpoints import prepare_mountpoints
+
+        seal = prepare_mountpoints(forward, tree, old, fresh, south, details, check)
+    else:
+        seal = seal_container(WORK / "seals-40/adapter", "adapter", fresh, tree, forward["adapter/policy"], limits,
+                              details=details)
     seals = {"adapter": seal, "southbound": original["rootfs"]["roles"]["southbound"]}
     acceptance = add_attestation(WORK / "forward", forward, {"adapter": fresh, "southbound": south}, seals,
                                  authority, predecessor=original, trace=details["controllers"])
@@ -683,7 +730,13 @@ def exercise(case, details, check):
     if resume:
         check("D115-START-HELD")
         check("D115-RESUME-ONE-SHOT")
-    live, failed_role = start_selected(forward, FORWARD, partial=resume)
+    live, failed_role = start_selected(forward, FORWARD, partial=resume, containerd=containerd)
+    if containerd:
+        from adapter_switch_mountpoints import verify_first_start
+
+        details["firstStart"] = verify_first_start(forward, head, live["adapter"], seal, fresh["Id"])
+        check("D115-D042-FIRST-START-40")
+        check("D115-D042-BIND-UID-10006")
     if resume:
         details["partialStart"] = {"adapter": live["adapter"], **failed_role}
         details["stop40"] = close(forward, FORWARD, live, partial=True)
@@ -693,6 +746,10 @@ def exercise(case, details, check):
     else:
         details["lease40"] = renew(forward, FORWARD, live)
         check("D115-LEASE-40")
+    if case == SEMANTIC_T2:
+        from adapter_switch_semantic_t2 import exercise as semantic_t2
+
+        semantic_t2(forward, native, authority, retained["originalSemanticCid"], image_name, head, live, details, check)
     if quota:
         from adapter_switch_quota import qualify_after_switch
 
@@ -740,7 +797,11 @@ def main(phase, case):
         if phase == "pre":
             WORK.mkdir(mode=0o700)
             shutil.copyfile(ROOT / "adapter-switch-commit", WORK / "baseline-commit")
-            configure_baseline(case == "adapter-switch-quota", details)
+            containerd = case in CONTAINERD_CASES
+            configure_baseline(case == "adapter-switch-quota", details, containerd=containerd,
+                               semantic_t2=case == SEMANTIC_T2)
+            if containerd:
+                check("D115-D042-CONTAINERD")
             check("D115-39-SIGNED")
             check("D115-39-LIVE")
         else:

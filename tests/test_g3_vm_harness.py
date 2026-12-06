@@ -15,7 +15,8 @@ from unittest.mock import Mock, patch
 
 VM = Path(__file__).resolve().parent / "vm"
 sys.path.insert(0, str(VM))
-from harness import LIVE_LIFECYCLE, offline_base, scenario_run, stage_suite, wait_boot
+from harness import (LIVE_LIFECYCLE, MOUNTPOINTS, OFFLINE_CASES, offline_base, scenario_run,
+                     stage_semantic_t2_executor, stage_suite, wait_boot)
 from receipts import contract, evaluate, receipt, report
 
 FIRST = "2989822c-c8a2-4dff-889d-985eeff83c2e"
@@ -23,6 +24,23 @@ SECOND = "ec1cc147-9a25-4ccb-b947-6267a98d243c"
 
 
 class GuestCommandTests(unittest.TestCase):
+    def test_semantic_t2_executor_imports_runbooks_from_staged_library(self):
+        with tempfile.TemporaryDirectory() as temp:
+            destination = Path(temp)
+            stage_semantic_t2_executor(destination)
+            subprocess.run([sys.executable, '-I', '-B', '-c', '''
+import sys
+from pathlib import Path
+
+library = Path(sys.argv[1])
+sys.path.insert(0, str(library))
+import runbooks
+from module_release import profile_options
+
+assert Path(runbooks.__file__) == library / 'runbooks.py'
+assert Path(profile_options.__file__) == library / 'module_release' / 'profile_options.py'
+''', str(destination / 'semantic-t2-executor')], cwd=destination, check=True, timeout=30)
+
     def test_command_error_keeps_stderr_and_exit_code(self):
         sys.path.insert(0, str(VM / 'g3'))
         self.addCleanup(sys.path.pop, 0)
@@ -1162,8 +1180,11 @@ class G3ScenarioTests(unittest.TestCase):
                 else:
                     contract(name)
                     ready.add(name)
-        self.assertIn(LIVE_LIFECYCLE, ready)
-        self.assertCountEqual(matrix, ready - {LIVE_LIFECYCLE})
+        self.assertLessEqual(OFFLINE_CASES, ready)
+        self.assertIn(MOUNTPOINTS, OFFLINE_CASES)
+        from harness import PINNED_ENGINE_CASES
+
+        self.assertCountEqual(matrix, (ready - OFFLINE_CASES) | PINNED_ENGINE_CASES)
 
     def test_feature_scenarios_prepare_the_cohort_once(self):
         vm = self.scenario_module
@@ -1497,6 +1518,21 @@ class G3ScenarioTests(unittest.TestCase):
         with patch.object(start.runpy, "run_path", side_effect=entry), patch.object(sys, "argv", []):
             start.driver("g3-window.py", ["apply", "start"])
 
+    def test_mountpoints_harness_rejects_bad_containerd_archive_before_boot(self):
+        with tempfile.TemporaryDirectory() as temp:
+            work = Path(temp)
+            docker = work / "docker.tgz"
+            docker.write_bytes(b"engine")
+            containerd = work / "containerd.tgz"
+            containerd.write_bytes(b"altered")
+            env = {"VM_D042_ENGINE_ARCHIVE": str(docker), "VM_D042_CONTAINERD_ARCHIVE": str(containerd),
+                   "VM_D042_CONTAINERD_SHA256": hashlib.sha256(b"original").hexdigest()}
+            with patch.dict(os.environ, env), patch("harness.guest") as guest, \
+                    patch("harness.DOCKER_29_SHA256", hashlib.sha256(b"engine").hexdigest()):
+                with self.assertRaisesRegex(ValueError, "VM_D042_CONTAINERD_ARCHIVE_HASH"):
+                    scenario_run(MOUNTPOINTS, work, work)
+                guest.assert_not_called()
+
     def test_adapter_switch_delivery_uses_pinned_controllers(self):
         suite, spec = contract("g3/adapter-switch-quota")
         self.assertEqual(spec["cases"]["adapter-switch-quota"], "same-boot")
@@ -1511,9 +1547,11 @@ class G3ScenarioTests(unittest.TestCase):
                 self.assertEqual(manifest[f"adapter-switch-controllers/{name}"], binding["candidateSha256"])
             self.assertIn("adapter-switch-inputs/quotaMigration", manifest)
             self.assertIn("adapter_switch_quota.py", manifest)
+            self.assertIn("adapter_switch_mountpoints.py", manifest)
             subprocess.run([sys.executable, "-I", "-B", "-c", """
 import json
 import os
+import runpy
 import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -1525,8 +1563,58 @@ import adapter_switch_inputs as inputs
 from adapter_switch import ADDRESS, ORIGIN, FORWARD, RETURN, lease_extended
 from adapter_switch_inputs import C, DELIVERY, read_fixture, source_bytes
 from adapter_switch_quota import QUOTA_ROUTES
+from adapter_switch_mountpoints import FILES, TARGET, add_fixture_binds
+import adapter_switch_mountpoints as mountpoints
 from tools.semantic_provider_r3.upgrade import adapter_resume_observation
 import tools
+window = runpy.run_path(str(DELIVERY / "scripts/prepare-r3-v40-window.py"))
+assert window["controller"]("d042")["compare_role"].__name__ == "compare_role"
+fixture = read_fixture(False)
+add_fixture_binds(fixture)
+policy = C.compile_policy(*(fixture[f"adapter/{part}"] for part in ("template", "launch", "context")))
+assert {row["target"] for row in policy["sources"] if row["target"].startswith(TARGET + "/")} == {
+    f"{TARGET}/{name}" for name in FILES}
+assert len(FILES) == 5 and TARGET == "/run/ouf-semantic-provider"
+
+cid = "f" * 64
+probe_receipt = {"containerId": cid, "bundleParent": str(mountpoints.BUNDLE_PARENT),
+                 "bundle": str(mountpoints.BUNDLE_PARENT / cid), "runtimeRoot": "/run/runc/mock",
+                 "ociFile": {"mode": 0o644}}
+daemons = {
+    "dockerd": {"cgroup": "/system.slice/docker.service", "umask": "0000",
+                "argv": ["dockerd", "--containerd=/run/containerd/containerd.sock"]},
+    "containerd": {"cgroup": "/system.slice/containerd.service", "umask": "0022",
+                   "binary": {"path": "/usr/local/bin/containerd"}},
+}
+with patch.object(mountpoints, "daemon_processes", return_value=daemons), \
+     patch.object(mountpoints.Path, "is_socket", return_value=True), \
+     patch.object(mountpoints, "command", side_effect=lambda *args:
+                  "containerd github.com/containerd/containerd/v2 v2.3.5 mock" if args[-1] == "--version" else cid), \
+     patch.object(mountpoints.subprocess, "run", return_value=SimpleNamespace(returncode=1)), \
+     patch.object(mountpoints, "PROBE", MagicMock()), patch.object(mountpoints, "PROBE_RECEIPT", MagicMock()), \
+     patch.object(mountpoints, "write"), patch.object(mountpoints, "inspect", return_value={"State": {"Pid": 0}}), \
+     patch.object(mountpoints.api, "private", side_effect=lambda _: C.canonical(probe_receipt)):
+    details = {"engine": {"containerd": {"version": "v2.3.5", "commit": "mock"}}}
+    probe_data = {"settings": {}, "adapter/context": {}, "southbound/context": {}}
+    mountpoints.observe_engine_binding(probe_data, "image", details)
+    assert details["engineBinding"]["configMode"] == "0644"
+    assert details["engineBinding"]["daemonUmasks"] == {"dockerd": "0000", "containerd": "0022"}
+    for row, changes, denial in (
+        (probe_receipt, {"bundle": "/run/docker/containerd/" + cid}, "VM_D042_ENGINE_BUNDLE_PATH"),
+        (probe_receipt, {"ociFile": {"mode": 0o666}}, "VM_D042_ENGINE_BUNDLE_MODE"),
+        (daemons["containerd"], {"umask": "0000"}, "VM_D042_ENGINE_DAEMON_UMASK"),
+    ):
+        with patch.dict(row, changes):
+            try:
+                mountpoints.observe_engine_binding(probe_data, "image", details)
+            except ValueError as error:
+                assert str(error).startswith(denial), str(error)
+            else:
+                raise AssertionError(denial)
+
+cohort = DELIVERY / "tools/semantic_cohort_admission/cohort-draft"
+for name, digest in json.loads((cohort / "sources.json").read_bytes())["sourceHashes"].items():
+    assert C.sha((cohort / name).read_bytes()) == digest, name
 tools.__path__ = [*tools.__path__, str(DELIVERY / "tools/semantic_cohort_admission/cohort-draft/tools")]
 from tools.semantic_lease_recovery import materialize_southbound_lease_refresh_v2 as refresh
 if sys.platform == "linux":

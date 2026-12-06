@@ -3,13 +3,14 @@
 
 import argparse
 from copy import deepcopy
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 import json
 import os
 import shutil
+import stat
 import tempfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import runpy
 import sys
@@ -174,6 +175,124 @@ def d042_engine(module, docker, docker_root):
          and info["Driver"] == "overlayfs" and info["DockerRootDir"] == str(docker_root),
          "D042_ENGINE_PROFILE_DRIFT")
     return version, info
+
+
+def missing_mountpoints(module, args, docker, role, previous, baselines, sealer):
+    """Prove a pristine snapshot and derive its missing nodes from the verified OCI."""
+    nodes = []
+
+    def pristine(image, actual, upper, mounts, source_kind):
+        targets, allowed, _ = module["mount_targets"](mounts, image, source_kind)
+        need(allowed and not (set(allowed) & (set(actual) | set(upper))) and set(upper) == {""},
+             "D042_PRISTINE_MISSING_MOUNTPOINTS_REQUIRED")
+        # Validate all image and physical upper entries. This observation is
+        # only a precondition for writing, never the comparison used for B1.
+        module["compare_entries"](image, actual, upper, [], source_kind)
+        for path in sorted(allowed, key=lambda path: (path.count("/"), path)):
+            kind = allowed[path]
+            mode = (0o711 if path not in targets else 0o700 if kind == "directory" else 0o600)
+            nodes.append({"path": path, "kind": kind, "mode": mode})
+        return [], []
+
+    compare = module["compare_role"]
+    observe = FunctionType(compare.__code__, {**compare.__globals__, "correction": pristine})
+    before = observe(args, docker, role, previous, {}, baselines, sealer)
+    need("rw" in before["snapshot"]["options"], "D042_WRITABLE_ENGINE_VIEW_REQUIRED")
+    return {"before": before, "nodes": nodes}
+
+
+def fd_mount_id(fd):
+    with open(f"/proc/self/fdinfo/{fd}", encoding="ascii") as info:
+        ids = [line.split()[1] for line in info if line.startswith("mnt_id:\t")]
+    need(len(ids) == 1 and ids[0].isdecimal(), "D042_MOUNT_ID_UNPROVEN")
+    return ids[0]
+
+
+def verify_engine_view(root, fd, mount_id):
+    with open("/proc/self/mountinfo", "rb") as stream:
+        raw = stream.read(1048577)
+    need(len(raw) <= 1048576, "D042_MOUNTINFO_UNBOUNDED")
+    target = os.fsencode(root)
+    rows = [line.split(b" ", 6) for line in raw.splitlines()]
+    selected = [row for row in rows if row[4] == target]
+    need(len(selected) == 1 and selected[0][0] == mount_id.encode("ascii")
+         and not any(row[4].startswith(target + b"/") for row in rows)
+         and os.path.samestat(os.fstat(fd), root.lstat()), "D042_ENGINE_VIEW_DRIFT")
+
+
+def create_empty_node(root_fd, mount_id, node):
+    # Let OverlayFS copy up existing image ancestors through this mount.
+    path = PurePosixPath(node["path"])
+    need(path.parts and not path.is_absolute() and ".." not in path.parts, "D042_MOUNTPOINT_PATH_DENIED")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    with ExitStack() as opened:
+        parent = root_fd
+        for component in path.parts[:-1]:
+            parent = os.open(component, flags, dir_fd=parent)
+            opened.callback(os.close, parent)
+            need(fd_mount_id(parent) == mount_id, "D042_ENGINE_VIEW_DRIFT")
+        if node["kind"] == "directory":
+            os.mkdir(path.name, mode=0o700, dir_fd=parent)
+            fd = os.open(path.name, flags, dir_fd=parent)
+        else:
+            fd = os.open(path.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=parent)
+        opened.callback(os.close, fd)
+        need(fd_mount_id(fd) == mount_id, "D042_ENGINE_VIEW_DRIFT")
+        os.fchown(fd, 0, 0)
+        os.fchmod(fd, node["mode"])
+        os.fsync(fd)
+        os.fsync(parent)
+
+
+def materialize_mountpoints(module, args, docker, role, baselines, sealer, limits, plan, claim):
+    before = plan["before"]
+    v1 = module["V1"]
+    with v1.checked_export(args, docker, role, baselines) as root, module["directory_fd"](root) as fd:
+        mount_id = fd_mount_id(fd)
+        verify_engine_view(root, fd, mount_id)
+        snapshot = module["overlay_binding"](root, args.docker_root)
+        need(snapshot == before["snapshot"]
+             and module["entries"](sealer, root, limits)[0] == before["currentSeal"]
+             and module["entries"](sealer, Path(snapshot["upper"]), limits)[0] == before["upperSeal"],
+             "D042_MOUNTPOINT_BASELINE_DRIFT")
+        rows = [row for row in module["mount_rows"]() if row["target"] == str(root)]
+        need(len(rows) == 1 and "rw" in rows[0]["options"] and "rw" in rows[0]["super"],
+             "D042_WRITABLE_ENGINE_VIEW_REQUIRED")
+        verify_engine_view(root, fd, mount_id)
+        claim()
+        for node in plan["nodes"]:
+            verify_engine_view(root, fd, mount_id)
+            create_empty_node(fd, mount_id, node)
+        verify_engine_view(root, fd, mount_id)
+        need(module["overlay_binding"](root, args.docker_root) == snapshot, "D042_SNAPSHOT_DRIFT")
+
+
+@contextmanager
+def candidate_operation_lock(work):
+    """Serialize use of the candidate and export views in this private window."""
+    import fcntl
+
+    fd = os.open(work, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(fd)
+        need(info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == 0o700,
+             "PRIVATE_WINDOW_ROOT_REQUIRED")
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        need(os.path.samestat(info, work.lstat()), "D042_WINDOW_LOCK_DRIFT")
+        yield
+    finally:
+        os.close(fd)
+
+
+def verify_materialized_mountpoints(plan, final):
+    nodes = sorted((row["path"], row["kind"], row["mode"]) for row in plan["nodes"])
+    observed = sorted((row["path"], row["after"]["kind"], row["after"]["mode"])
+                      for row in final["differences"] if row["change"] in ("mountpoint", "ancestor"))
+    need(observed == nodes and final["snapshot"] == plan["before"]["snapshot"]
+         and final["imageOverlaySeal"] == plan["before"]["imageOverlaySeal"]
+         and final["upperSeal"] == final["expectedUpperSeal"]
+         and final["currentSeal"] == final["effectiveSeal"] == final["nodeRootfsSeal"]
+         and final["nodeViewMatches"], "D042_MATERIALIZED_MOUNTPOINT_DRIFT")
 
 
 @dataclass
@@ -436,7 +555,10 @@ class Window:
              and all(result[k] == value for k, value in manifest.items()), "A2_RESULT_DRIFT")
         return {"root": str(root), "planSha256": result["planSha256"], "files": files}
 
-    def d042(self, approved, output):
+    def mountpoints(self, approved, output):
+        return self.d042(approved, output, phase="mountpoints")
+
+    def d042(self, approved, output, *, phase="d042"):
         m = controller("d042")
         v1 = m["V1"]
         state = self.stopped_site(39)
@@ -491,12 +613,33 @@ class Window:
         docker.config = scratch / "config"
         try:
             return self._d042_compare(m, v1, args, docker, state, prior, row, recipe, role, retained_id,
-                                      prep, evidence, approved, output)
+                                      prep, evidence, approved, output, phase)
         finally:
             shutil.rmtree(scratch)
 
     def _d042_compare(self, m, v1, args, docker, state, prior, row, recipe, role, retained_id,
-                      prep, evidence, approved, output):
+                      prep, evidence, approved, output, phase):
+        cid = row["containerId"]
+        need(D.hashed(cid), "D042_EXACT_CANDIDATE_REQUIRED")
+        registry = self.install / "registry" / cid
+        with ExitStack() as locks:
+            locks.enter_context(candidate_operation_lock(self.work))
+            if approved is not None:
+                from tools.semantic_lease_kernel_migration import boot_dispatcher as boot
+
+                # Issue/upgrade serialize publication on the installed pair. The
+                # selected runtime only operates on that pair while head 39 holds.
+                locks.enter_context(stop_gate.operation_locks(self.install, ORIGIN.values()))
+                locks.enter_context(boot.lock(Path(self.origin("coordinator")["commonLockFile"])))
+                self.revalidate()
+                need(self.stopped_site(39) == state, "D042_PLAN_DRIFT")
+            need(not os.path.lexists(registry), "D042_CANDIDATE_RUNTIME_REGISTRY_EXISTS")
+            need(not os.path.lexists(output), "PHASE_OUTPUT_ALREADY_EXISTS")
+            return self._d042_locked_compare(m, v1, args, docker, state, prior, row, recipe, role, retained_id,
+                                             prep, evidence, approved, output, phase, registry)
+
+    def _d042_locked_compare(self, m, v1, args, docker, state, prior, row, recipe, role, retained_id,
+                             prep, evidence, approved, output, phase, registry):
         version, info = d042_engine(m, docker, args.docker_root)
         previous = {"engine": {"commit": ENGINE_COMMIT},
                     "roles": {role: {"offlineDockerReceipt": self.site["offlineDockerReceipt"],
@@ -509,25 +652,71 @@ class Window:
         with I.module_scope():
             sealer = m["load_sealer"](args.source, args.source_manifest_sha256)
 
-        def compare():
+        def compare(*, missing=False):
             try:
                 with I.module_scope():
                     # The historic loader installs a private package named tools.
                     # Restore the D-115 import scope after each observation.
+                    if missing:
+                        return missing_mountpoints(m, args, docker, role, previous, baselines, sealer)
                     return m["compare_role"](args, docker, role, previous, {}, baselines, sealer)
             finally:
                 need(docker.states() == states, "D042_CONTAINER_STATES_DRIFT")
                 for r in ROLES:
                     v1.unchanged_candidate(docker, v1.spec(args, r), baselines[r])
 
+        if phase == "mountpoints":
+            need(baselines[role]["HostConfig"]["ReadonlyRootfs"] is True
+                 and recipe["policy"]["expectedOci"]["root"]["readonly"] is True,
+                 "D042_READONLY_CONTAINER_REQUIRED")
+            observed = compare(missing=True)
+            plan = {"state": state, "mountpoints": observed, "aSuccessors": prep["files"]["successors"],
+                    "statesSha256": C.sha(C.canonical(states))}
+            decision = self.approve(phase, plan, approved)
+            if approved is None:
+                return decision
+
+            def claim():
+                need(not os.path.lexists(registry), "D042_CANDIDATE_RUNTIME_REGISTRY_EXISTS")
+                new_output(output)
+                put(output / "claim.json", decision)
+
+            with I.module_scope():
+                materialize_mountpoints(m, args, docker, role, baselines, sealer,
+                                        evidence["rootfsLimits"], observed, claim)
+            final = compare()
+            verify_materialized_mountpoints(observed, final)
+            need(self.stopped_site(39) == state, "D042_MOUNTPOINT_STATE_DRIFT")
+            self.revalidate()
+            need(not os.path.lexists(registry), "D042_CANDIDATE_RUNTIME_REGISTRY_EXISTS")
+            result = {"status": "V40_MOUNTPOINTS_PREPARED", "planSha256": approved,
+                      "containerId": row["containerId"], "imageId": row["image"],
+                      "dockerStartRequests": 0, "effectiveSeal": final["effectiveSeal"],
+                      "comparison": put(output / "adapter-comparison.json", final)}
+            put(output / "result.json", result)
+            return result
+
+        mountpoints = self.work / "mountpoints"
+        receipt_path = mountpoints / "result.json"
+        if os.path.lexists(mountpoints):
+            need(os.path.lexists(receipt_path), "D042_MOUNTPOINT_PARTIAL_REQUIRES_RECONCILIATION")
         comparison = compare()
         plan = {"state": state, "roles": {role: {"comparison": comparison}},
                 "aSuccessors": prep["files"]["successors"], "statesSha256": C.sha(C.canonical(states))}
+        if os.path.lexists(mountpoints):
+            binding = bound_path(self.reader, receipt_path)
+            receipt = self.document(binding)
+            need(receipt["status"] == "V40_MOUNTPOINTS_PREPARED"
+                 and receipt["containerId"] == row["containerId"] and receipt["imageId"] == row["image"]
+                 and receipt["effectiveSeal"] == comparison["effectiveSeal"]
+                 and self.document(receipt["comparison"]) == comparison, "D042_MOUNTPOINT_RECEIPT_DRIFT")
+            plan["mountpointsReceipt"] = binding
         decision = self.approve("d042", plan, approved)
         if approved is None:
             return decision
         self.revalidate()
         need(self.stopped_site(39) == state and compare() == comparison, "D042_PLAN_DRIFT")
+        need(not os.path.lexists(registry), "D042_CANDIDATE_RUNTIME_REGISTRY_EXISTS")
         new_output(output)
         put(output / "claim.json", decision)
         chmods = []
@@ -539,6 +728,7 @@ class Window:
                 m["chmod_ancestor"](fd, entry, name, output, {}, chmods)
         final = compare()
         need(final == m["corrected_comparison"](comparison), "D042_POST_CHMOD_DRIFT")
+        need(not os.path.lexists(registry), "D042_CANDIDATE_RUNTIME_REGISTRY_EXISTS")
         # D-042 is complete only after the actual and predicted seals agree.
         binding = put(output / "adapter-comparison.json", final)
         new = {**previous["roles"][role], "comparison": binding, "effectiveSeal": final["effectiveSeal"]}
@@ -587,7 +777,15 @@ class Window:
         recipes = {part: bound_path(self.reader, self.work / "recipe" / part) for part in PARTS}
         need(all(self.document(recipes[part]) == value for part, value in recipe.items()), "B1_RECIPE_DRIFT")
         profile = self.document(self.prior["profile"])
-        profile["roles"]["adapter"]["containerName"] = row["name"].removeprefix("/")
+        adapter = profile["roles"]["adapter"]
+        name = row["name"].removeprefix("/")
+        adapter["containerName"] = name
+        # The C probe requires containerName among the dnsNames of the relay endpoint (N6).
+        need(adapter["networks"].keys() == self.networks.keys(), "B1_ADAPTER_NETWORK_DRIFT")
+        for network, endpoint in adapter["networks"].items():
+            binding = self.networks[network]
+            need(endpoint["ipv4"] == binding["ipv4"], "B1_ADAPTER_NETWORK_DRIFT")
+            endpoint["dnsNames"] = sorted({name, *binding["aliases"]})
         creation = bound_path(self.reader, self.work / "create/result.json")
         roles = {"adapter": {"containerId": row["containerId"], "transaction": row["transaction"], "recipe": recipes},
                  "southbound": {"containerId": retained["containerId"], "transaction": retained["transaction"],
@@ -701,7 +899,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("site")
     parser.add_argument("site_sha256")
-    parser.add_argument("phase", choices=("create", "a2", "recipe", "d042", "b1", "profile-forward",
+    parser.add_argument("phase", choices=("create", "a2", "recipe", "mountpoints", "d042", "b1", "profile-forward",
                                           "profile-return", "profile-cancel", "forward", "return"))
     parser.add_argument("mode", choices=("plan", "apply"))
     parser.add_argument("plan_sha256", nargs="?")
