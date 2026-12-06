@@ -32,4 +32,4 @@ admit_create() {
     done
 }
 admit_create "$@"
-PATH=/usr/sbin:/usr/bin:/sbin:/bin exec runc "$@"
+exec /usr/local/bin/runc "$@"

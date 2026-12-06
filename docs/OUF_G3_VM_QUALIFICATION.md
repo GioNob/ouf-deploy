@@ -47,10 +47,12 @@ Per D-082 registrare nella matrice ID, caso, fase, data UTC, commit, link al run
 Per A3/A4 conservare le ricevute di `g3/governed-stop`, `g3/active-reboot`,
 `g3/window-reboot`, `g3/window-reboot-signed` e
 `g3/window-reboot-post-cas` dal workflow G3 al commit approvato. Usare Docker
-29.8.1 e containerd di sistema 2.3.5. Per ogni caso esigere
+29.8.1 e containerd di sistema 2.3.5 per tutti gli scenari `g3/*`. Nei guest
+standard il banco richiede i due archivi verificati e usa il `runc` di
+Docker in `/usr/local/bin`. Per ogni caso esigere
 `checks["A4-VM-SITE-ENGINE"] == true` in `result.json`. Il controllo lega
-`site-engine.json` alle ricevute pre/post e ai due boot distinti letti via
-SSH. Nei casi con osservatore, `ssh-state.json` registra anche lo stato
+`site-engine.json` alle ricevute pre/post e ai boot letti via SSH, incluso
+il caso in cui entrambe le fasi condividono il boot. Nei casi con osservatore, `ssh-state.json` registra anche lo stato
 intermedio prima della ripresa. Conservare commit, tentativo del workflow,
 artefatto per scenario ed esito del controllo di ciascuna fase. Un caso
 saltato, un artefatto incompleto o un motore differente tengono A4 in `HELD`.
@@ -226,10 +228,10 @@ profili di composizione con CID ribindati a BusyBox. Servono invece i bundle
 OCI effettivi dell’Engine per quei CID, le policy di creazione e i sigilli
 rootfs corrispondenti. D-047 verifica anche la prova D-042, la vista offline
 del rootfs e lo snapshot overlay al percorso
-`<DockerRootDir>/rootfs/overlayfs/<CID>`. Il guest Debian standard installa
-`docker.io` e il suo profilo attuale usa un adattatore per D-047. La base
-per questo caso deve avere un Engine e uno store qualificati per quel
-layout. Servono inoltre broker v2, driver v7, due reti/endpoint di ruolo
+`<DockerRootDir>/rootfs/overlayfs/<CID>`. Il profilo di fixture del guest
+standard usa un adattatore per D-047. La base di questo caso deve avere
+uno store qualificato per quel layout con Docker 29.8.1 e containerd di
+sistema 2.3.5 già in servizio. Servono inoltre broker v2, driver v7, due reti/endpoint di ruolo
 coerenti con la policy, peer IdP/Semantic e risolutore del lease nella VM.
 Il servizio usa l’unità generata da R3 con `ProtectSystem=full` e le
 eccezioni `ReadWritePaths` di stato, journal e lock. Il guard mantiene le

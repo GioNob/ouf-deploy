@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -34,6 +35,73 @@ def seal(doc):
     raw = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("ascii")
     doc["digest"] = hashlib.sha256(raw).hexdigest()
     return doc
+
+
+class RebootPrivileges(unittest.TestCase):
+    def setUp(self):
+        self.bash = shutil.which("bash")
+        if self.bash is None:
+            self.skipTest("requires Bash")
+        doc = (TESTS.parent / "docs/OUF_PLATFORM_REBOOT.md").read_text(encoding="utf-8")
+        self.helpers = next(block for block in doc.split("```bash\n") if block.startswith("held()")).split("```", 1)[0]
+
+    def shell(self, checks):
+        fixture = r'''
+set -euo pipefail
+exec 3>&1
+sudo() {
+    printf '%s\0' "$@" >&3
+    printf '\n' >&3
+    if IFS= read -r unexpected; then return 99; fi
+    if [[ $2 == -l && ${deny-} == yes ]]; then return 1; fi
+}
+BASH_BIN=/fixed/bash PLAT="/reviewed release/launcher" PLAT_PYTHON=/fixed/python PLAT_DEST=/installed/platform
+R3_PYTHON=/fixed/python R3=/fixed/operate R3_OUTPUT=/private/r3 RECONCILE=/fixed/reconcile
+r3_args=(--site /private/site)
+r3_volatile_args=(--volatile /private/volatile)
+reconcile_args=(--pointer /private/pointer)
+printf -v digest '%064d' 1
+'''
+        return subprocess.run([self.bash, "-s"], input=fixture + self.helpers + checks,
+                              text=True, capture_output=True, timeout=15)
+
+    def test_preflight_and_return_use_the_same_privileged_argv(self):
+        result = self.shell(r'''
+pf check plan start
+pf plan start
+r3 check start apply "$digest"
+r3 start apply "$digest"
+reconcile check plan
+reconcile plan
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        args = [line.rstrip("\0").split("\0") for line in result.stdout.splitlines()]
+        expected = [
+            ["/fixed/bash", "/reviewed release/launcher", "--python", "/fixed/python",
+             "--dest", "/installed/platform", "plan", "start"],
+            ["/fixed/python", "-I", "-B", "/fixed/operate", "--site", "/private/site", "--action", "start",
+             "--output-directory", "/private/r3/start", "--volatile", "/private/volatile",
+             "--apply", "--plan-sha256", "0" * 63 + "1"],
+            ["/fixed/reconcile", "--pointer", "/private/pointer", "plan"],
+        ]
+        for index, command in enumerate(expected):
+            self.assertEqual(args[index * 3:index * 3 + 3], [
+                ["-n", "-l", "--", *command], ["-n", "-l", "--", *command], ["-n", "--", *command],
+            ])
+
+    def test_denial_and_missing_bindings_hold_before_execution(self):
+        denied = self.shell("deny=yes\npf apply stop \"$digest\"\n")
+        self.assertNotEqual(denied.returncode, 0)
+        self.assertIn("HELD PRIVILEGE_NOT_PROVEN", denied.stderr)
+        self.assertEqual(len(denied.stdout.splitlines()), 1)
+        missing = self.shell("unset PLAT_PYTHON\npf plan stop\n")
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertIn("HELD PLATFORM_BINDINGS_REQUIRED", missing.stderr)
+        self.assertEqual(missing.stdout, "")
+        missing = self.shell("r3 start apply\n")
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertIn("HELD R3_APPROVAL_REQUIRED", missing.stderr)
+        self.assertEqual(missing.stdout, "")
 
 
 class RebootReceipt(unittest.TestCase):

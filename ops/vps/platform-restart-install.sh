@@ -6,7 +6,9 @@ umask 077
 C=821c6477d7817a6f3e2b7257f1bd45ab41fdc0a4
 [[ $C =~ ^[0-9a-f]{40}$ && $C != 0000000000000000000000000000000000000000 ]] ||
   { echo 'Pin della consegna mancante' >&2; exit 2; }
-[[ $EUID == 0 && ${OUF_PYTHON:?absolute Python 3.13 executable} == /* ]]
+[[ ${OUF_PYTHON-} == /* && -x $OUF_PYTHON ]] ||
+  { printf '%s\n' 'HELD PLATFORM_PYTHON_REQUIRED' >&2; exit 2; }
+[[ $EUID == 0 ]] || { printf '%s\n' 'HELD PLATFORM_ROOT_REQUIRED' >&2; exit 2; }
 if [[ ${1:-} == operate ]]; then
   [[ ${OUF_OPERATOR_PIN:-} == "$C" ]] || { echo 'Pin operatore diverso' >&2; exit 2; }
 fi

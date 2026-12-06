@@ -7,8 +7,11 @@ on:
       - 'contracts/platform-restart-profile-v1.schema.json'
       - 'ops/vps/platform-restart*.sh'
       - 'ops/vps/systemd/ouf-platform-start.service'
+      - 'docs/OUF_PLATFORM_REBOOT.md'
       - 'scripts/platform-restart.py'
+      - 'scripts/reboot-receipt.py'
       - 'tests/test_platform_restart*.py'
+      - 'tests/test_reboot_receipt.py'
       - 'tools/platform_restart/**'
       - 'tools/module_release/**'
       - 'tools/privileged_executor/module_operation.py'
@@ -31,6 +34,8 @@ jobs:
           python-version: '3.13'
       - name: Portable governance tests
         run: python -m unittest discover -s tests -p 'test_platform_restart.py' -v
+      - name: Reboot runbook and receipt tests
+        run: python -m unittest discover -s tests -p 'test_reboot_receipt.py' -v
       - name: Local Docker lifecycle
         env:
           OUF_PLATFORM_RESTART_NATIVE: '1'

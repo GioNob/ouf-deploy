@@ -61,7 +61,7 @@ def emit_file(path, raw):
 
 def large_docker():
     """Pad the Docker CLI in this disposable guest while keeping the real Engine client."""
-    path = Path("/usr/bin/docker")
+    path = Path("/usr/local/bin/docker")
     size = 47_253_935
     if path.stat().st_size < size:
         with NamedTemporaryFile(dir=path.parent, prefix=".g3-docker-", delete=False) as copy:

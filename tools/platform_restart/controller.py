@@ -245,7 +245,7 @@ class Controller:
         event["gate"] = "signal_issued"
         return generation
 
-    def gated_ready(self, step, member, generation, deadline):
+    def gated_ready(self, step, member, generation, deadline, *, check_started=False):
         require(self.clock() < deadline, "READINESS_NOT_UP")
         try:
             observed, state = self.docker.gate_state(step, self.gates[step["containerName"]], deadline)
@@ -263,6 +263,10 @@ class Controller:
             return False
         if not application_ready(generation[1], probe, min(remaining, probe["timeoutSeconds"])):
             return False
+        if check_started:
+            require(self.clock() < deadline, "READINESS_NOT_UP")
+            if not self.docker.java_started(step["observation"]["cid"], generation[0], deadline):
+                return False
         require(self.clock() < deadline, "READINESS_NOT_UP")
         try:
             confirmed = self.docker.gate_state(step, self.gates[step["containerName"]], deadline)
@@ -280,7 +284,7 @@ class Controller:
                 report["container"] = name
                 raise Held("READINESS_NOT_UP")
 
-    def level(self, action, steps, report, generations, gate_deadlines):
+    def level(self, action, steps, report, generations, gate_deadlines, pending_started):
         number = steps[0]["level"]
         deadline = self.clock() + self.cfg["levels"][number - 1]["timeoutSeconds"]
         stability = {}
@@ -319,6 +323,8 @@ class Controller:
             event["outcome"] = "issued" if operation != "skip" else "skipped"
             if name in gate_deadlines and name not in generations:
                 generations[name] = self.open_gate(step, member, operation, gate_deadlines[name], event)
+                if operation == "start" and self.gates[name]["command"][0].rsplit("/", 1)[-1] == "java":
+                    pending_started.add(name)
             if action == "stop":
                 require(not self.observe(step, deadline)["running"], "STOP_UNCONFIRMED")
                 event["outcome"] = "stopped" if operation != "skip" else "skipped"
@@ -333,11 +339,16 @@ class Controller:
                 member = self.members[name]
                 if name in generations:
                     limit = gate_deadlines.get(name, deadline)
-                    ready = self.gated_ready(step, member, generations[name], limit)
+                    check_started = name in pending_started
+                    ready = self.gated_ready(step, member, generations[name], limit, check_started=check_started)
                     if ready and name in gate_deadlines:
                         del gate_deadlines[name]
-                        report["events"].append(dict(at=stamp(), level=number, container=name,
-                                                     operation="readiness", pid1=self.gates[name]["command"][0], outcome="UP"))
+                        proof = dict(at=stamp(), level=number, container=name, operation="readiness",
+                                     pid1=self.gates[name]["command"][0], outcome="UP")
+                        if check_started:
+                            pending_started.remove(name)
+                            proof["javaStartedAt"] = generations[name][0]
+                        report["events"].append(proof)
                     else:
                         require(self.clock() < limit, "READINESS_NOT_UP")
                 else:
@@ -366,6 +377,7 @@ class Controller:
             delays = self.cfg["bootRetryDelaysSeconds"] if boot else []
             generations = {}
             gate_deadlines = {}
+            pending_started = set()
             for attempt in range(len(delays) + 1):
                 try:
                     if attempt:
@@ -375,7 +387,7 @@ class Controller:
                         for old, new in zip(plan["steps"], current["steps"], strict=True):
                             require(old["observation"]["cid"] == new["observation"]["cid"], "TARGET_CHANGED")
                         steps = [s for s in current["steps"] if s["level"] == number]
-                    self.level(action, steps, report, generations, gate_deadlines)
+                    self.level(action, steps, report, generations, gate_deadlines, pending_started)
                 except Held as error:
                     report["events"].append(dict(at=stamp(), level=number, attempt=attempt + 1,
                                                  container=report["container"], reason=str(error)))

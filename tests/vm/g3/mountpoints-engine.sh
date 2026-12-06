@@ -1,7 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 test "$(hostname)" = vmtest
-if [[ ${1-} == verify ]]; then
+mode=${1-}
+case "$mode" in
+    verify|reboot) ;;
+    *) printf '%s\n' 'HELD VM_ENGINE_MODE_REQUIRED' >&2; exit 2 ;;
+esac
+if [[ $mode == verify ]]; then
+    engine=
     for (( attempt = 0; attempt < 30; attempt++ )); do
         if engine=$(/usr/local/bin/docker --host unix:///var/run/docker.sock version \
                 --format '{{.Server.Version}} {{.Server.GitCommit}}' 2>/dev/null); then
@@ -18,13 +24,20 @@ if [[ ${1-} == verify ]]; then
         grep -Fx -- '--containerd=/run/containerd/containerd.sock' >/dev/null
     runtime=$(/usr/local/bin/ctr --address /run/containerd/containerd.sock version)
     containerd_version=$(awk '/^Server:/{server=1} server && $1=="Version:"{print $2; exit}' <<< "$runtime")
+    test "$docker_version" = 29.8.1
+    test "${docker_commit:0:7}" = 464cd50
+    test "${containerd_version#v}" = 2.3.5
     printf '%s %s %.7s %s\n' "$(cat /proc/sys/kernel/random/boot_id)" \
         "$docker_version" "$docker_commit" "${containerd_version#v}"
     exit
 fi
+containerd_archive=containerd-static-2.3.5-linux-amd64.tar.gz
+if [[ ! -f docker-29.8.1.tgz || ! -f $containerd_archive || ! -f $containerd_archive.sha256sum ]]; then
+    printf '%s\n' 'HELD VM_ENGINE_ARCHIVES_REQUIRED' >&2
+    exit 2
+fi
 printf '%s  %s\n' d8db66739d2e28d4933786d73e918d9be643a67fbd835db1bf740d650a259e70 \
     docker-29.8.1.tgz | sha256sum --check --strict -
-containerd_archive=containerd-static-2.3.5-linux-amd64.tar.gz
 sha256sum --check --strict "$containerd_archive.sha256sum"
 install -d -m 0755 /usr/local/bin /etc/docker
 tar --extract --gzip --file docker-29.8.1.tgz --strip-components=1 --no-same-owner -C /usr/local/bin \
@@ -67,18 +80,13 @@ Delegate=yes
 WantedBy=multi-user.target
 EOF
 systemctl daemon-reload
-if [[ ${1-} == reboot ]]; then
-    systemctl enable docker.service
-fi
+systemctl enable docker.service
 if ! systemctl start docker.service; then
     journalctl --boot --unit containerd.service --unit docker.service --no-pager
     exit 1
 fi
-for (( attempt = 0; attempt < 30; attempt++ )); do
-    if /usr/local/bin/docker --host unix:///var/run/docker.sock info >/dev/null 2>&1; then
-        exit 0
-    fi
-    sleep 1
-done
+if bash "$0" verify >/dev/null; then
+    exit 0
+fi
 journalctl --boot --unit containerd.service --unit docker.service --no-pager
 exit 1

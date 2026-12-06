@@ -15,7 +15,7 @@ passo. Un input mancante o un controllo fallito lascia `HELD` con motivo.
 
 | Blocco | Azione e prova su file | Ritorno |
 | --- | --- | --- |
-| 1 · Preflight | Acquisire `pre.json`, `units-pre.txt`, `gates-pre.json` e l'indice privato delle ricevute G3. | Fermarsi prima di ogni effetto. |
+| 1 · Preflight | Acquisire `pre.json`, `units-pre.txt`, `gates-pre.json`, `privilege-pre.txt` e l'indice privato delle ricevute G3. | Fermarsi prima di ogni effetto. |
 | 2 · Stop | Approvare e applicare i plan in ordine R3 → piattaforma. Verificare le due ricevute di stop. | Riconciliare i parziali e ripartire in ordine piattaforma → R3 con nuovi plan nello stesso boot. |
 | 3 · Reboot invariato | Approvare il manifesto di reboot e presidiare la console. Acquisire `post-boot.json` prima dello start. | Alla scadenza usare la console. Conservare il primo tentativo. |
 | 4 · Ripresa e lettura | Verificare guard, epoche, socket APISIX e lifecycle. Acquisire `post.json`, `confronto.json`, sonda C e risposte MCP. | Fermarsi al primo `HELD` e riprendere dal proprietario del residuo. |
@@ -40,8 +40,8 @@ passo. Un input mancante o un controllo fallito lascia `HELD` con motivo.
   valgono D-063, D-048 e le condizioni del
   [riavvio governato](OUF_PLATFORM_RESTART.md#comportamento-al-boot).
 - Verificare Python ≥ 3.11, `jq`, accesso dell'utente ordinario a Docker, systemd,
-  dpkg e al filesystem delle ricevute. Provare il solo comando R3 ammesso con
-  `sudo -n`, interprete e lettore fissati. [Lettori R3](OUF_R3_READERS.md)
+  dpkg e al filesystem delle ricevute. Qualificare dalla shell ordinaria i
+  comandi privilegiati usati per stop e ritorno. [Lettori R3](OUF_R3_READERS.md)
 - Richiedere le ricevute degli scenari G3 sul motore del sito, vincolate al
   commit approvato. [Qualifica G3 per il reboot](OUF_G3_VM_QUALIFICATION.md#qualifica-reboot-sul-motore-del-sito)
 - Per g3 qualificare anche il plan della sonda C sul boot iniziale, con la
@@ -69,11 +69,15 @@ set -o noclobber
 kernel_evidence=()
 R='<directory-privata-esercizio>'
 SRC='<file-reboot-receipt.py-revisionato>'
-PLAT='<runbook-platform-restart.sh>'
+BASH_BIN='<bash-fissato>'
+PLAT='<percorso-assoluto-platform-restart.sh-verificato>'
+PLAT_PYTHON='<interprete-piattaforma-fissato>'
+PLAT_DEST='<radice-installazione-piattaforma>'
+RECONCILE='<launcher-riconciliazione-installato>'
+TEST_BIN='<test-fissato>'
 R3='<entry-point-operate-dalla-consegna-locale-verificata>'
 R3_PYTHON='<interprete-fissato>'
 R3_OUTPUT='<directory-privata-output-r3>'
-export OUF_INSTALL_ROOT='<radice-installazione>'
 RUNNER='<unita-runner>'
 SUP='<unita-supervisore-lease>'
 COL='<unita-collector>'
@@ -91,23 +95,70 @@ snap() {
 
 Usare una shell dedicata. Eseguire un solo blocco alla volta. Qualsiasi exit
 diverso da zero interrompe il passo. Conservare anche gli output parziali.
-Per i comandi piattaforma, `pf` rappresenta l'invocazione nella shell autorizzata
-del runbook. Se serve root, usare il canale operatore previsto dall'installazione.
+Usare gli stessi percorsi assoluti verificati prima dello stop e nel
+ritorno. Il launcher, l'interprete e la consegna devono essere sotto la
+custodia prevista dall'installazione. Le funzioni passano i binding come
+argomenti e chiudono stdin per tutte le invocazioni privilegiate.
 
 ```bash
-pf() { bash "$PLAT" "$@"; }
+held() { printf 'HELD %s\n' "$1" >&2; return 1; }
+privileged() {
+  local mode=$1
+  shift
+  sudo -n -l -- "$@" </dev/null >/dev/null || { held PRIVILEGE_NOT_PROVEN; return 1; }
+  if [[ $mode == run ]]; then sudo -n -- "$@" </dev/null; fi
+}
+pf() {
+  local mode=run
+  if [[ ${1-} == check ]]; then mode=check; shift; fi
+  [[ ${BASH_BIN-} == /* && ${PLAT-} == /* && ${PLAT_PYTHON-} == /* && ${PLAT_DEST-} == /* ]] ||
+    { held PLATFORM_BINDINGS_REQUIRED; return 1; }
+  privileged "$mode" "$BASH_BIN" "$PLAT" --python "$PLAT_PYTHON" --dest "$PLAT_DEST" "$@"
+}
 r3() {
-  local action=$1 mode=$2
+  local mode=run
+  if [[ ${1-} == check ]]; then mode=check; shift; fi
+  local action=${1-} operation=${2-} digest=${3-}
+  [[ $action == start || $action == stop ]] || { held R3_ACTION_REQUIRED; return 1; }
+  [[ ${R3_PYTHON-} == /* && ${R3-} == /* && ${R3_OUTPUT-} == /* && -v 'r3_args[0]' ]] ||
+    { held R3_BINDINGS_REQUIRED; return 1; }
   local cmd=("$R3_PYTHON" -I -B "$R3" "${r3_args[@]}" --action "$action"
     --output-directory "$R3_OUTPUT/$action")
-  if [[ $action == start ]]; then cmd+=("${r3_volatile_args[@]}"); fi
-  case "$mode" in
-    plan) sudo -n "${cmd[@]}" --plan ;;
-    apply) sudo -n "${cmd[@]}" --apply --plan-sha256 "${3:?HELD R3_APPROVAL_REQUIRED}" ;;
-    *) held R3_ACTION_UNSUPPORTED ;;
+  if [[ $action == start ]]; then
+    [[ -v 'r3_volatile_args[0]' ]] || { held R3_VOLATILE_BINDINGS_REQUIRED; return 1; }
+    cmd+=("${r3_volatile_args[@]}")
+  fi
+  case "$operation" in
+    plan) privileged "$mode" "${cmd[@]}" --plan ;;
+    apply)
+      [[ $digest =~ ^[0-9a-f]{64}$ ]] || { held R3_APPROVAL_REQUIRED; return 1; }
+      privileged "$mode" "${cmd[@]}" --apply --plan-sha256 "$digest" ;;
+    *) held R3_OPERATION_REQUIRED ;;
   esac
 }
-held() { printf 'HELD %s\n' "$1" >&2; return 1; }
+reconcile() {
+  local mode=run
+  if [[ ${1-} == check ]]; then mode=check; shift; fi
+  [[ ${RECONCILE-} == /* && -v 'reconcile_args[0]' ]] ||
+    { held RECONCILE_BINDINGS_REQUIRED; return 1; }
+  privileged "$mode" "$RECONCILE" "${reconcile_args[@]}" "$@"
+}
+southbound_socket() {
+  local cid=${1-} generation pid
+  [[ $cid =~ ^[0-9a-f]{64}$ ]] || { held SOUTHBOUND_CID_REQUIRED; return 1; }
+  [[ ${DOCKER-} == /* && ${DOCKER_SOCKET-} == /* && ${TEST_BIN-} == /* ]] ||
+    { held SOUTHBOUND_BINDINGS_REQUIRED; return 1; }
+  local inspect=("$DOCKER" --host "unix://$DOCKER_SOCKET" inspect --type container
+    --format '{{if .State.Running}}{{.State.Pid}} {{.State.StartedAt}}{{end}}' "$cid")
+  generation=$("${inspect[@]}") || { held SOUTHBOUND_GENERATION_UNREADABLE; return 1; }
+  pid=${generation%% *}
+  [[ $pid =~ ^[1-9][0-9]*$ && $generation == "$pid "* ]] ||
+    { held SOUTHBOUND_PROCESS_REQUIRED; return 1; }
+  privileged run "$TEST_BIN" -S "/proc/$pid/root/usr/local/apisix/logs/worker_events.sock" ||
+    { held APISIX_SOCKET_MISSING; return 1; }
+  [[ $("${inspect[@]}") == "$generation" ]] || { held SOUTHBOUND_GENERATION_CHANGED; return 1; }
+  printf '%s %s %s\n' "$(cat /proc/sys/kernel/random/boot_id)" "$cid" "$generation"
+}
 approved() {
   local plan=$1 supplied=${2-} actual
   [[ $supplied =~ ^[0-9a-f]{64}$ ]] || held APPROVAL_DIGEST_REQUIRED
@@ -121,6 +172,43 @@ Impostare `r3_args` con tutti i binding espliciti del controller e
 Usare una consegna verificata già disponibile. Per ciascuna azione la root
 di output è nuova e resta la stessa tra plan e apply.
 [Argomenti nativi R3](OUF_SEMANTIC_PROVIDER_R3_OPERATE.md#invocazione-e-plan)
+
+### Preflight dei comandi privilegiati
+
+Preparare anche `reconcile_args` prima dello stop, con gli stessi binding del
+ritorno, incluso `--pointer` e l'eventuale `--guard-lock`. Usare il plan
+piattaforma di start per eseguire il launcher con gli stessi argomenti che
+serviranno al ritorno. Per un apply futuro interrogare soltanto la policy
+sudo con un digest di prova. Il wrapper ricontrolla la policy con il digest
+approvato effettivo prima di invocare l'apply. Ripetere i controlli quando
+cambiano percorsi di custodia o binding.
+
+```bash
+printf -v probe_digest '%064d' 0
+pf plan start > "$R/priv-platform-start.json" || held PLATFORM_PREFLIGHT_FAILED
+jq -e '.status == "PLAN_READY" and .action == "start" and .plan.reasons == []' \
+  "$R/priv-platform-start.json" >/dev/null || held PLATFORM_PREFLIGHT_HELD
+if pf plan stop > "$R/priv-platform-stop.json"; then
+  jq -e '.status == "PLAN_READY" and .action == "stop" and .plan.reasons == []' \
+    "$R/priv-platform-stop.json" >/dev/null || held PLATFORM_PREFLIGHT_HELD
+else
+  jq -e '.status == "HELD" and .action == "stop" and (.plan.reasons | length > 0) and
+    all(.plan.reasons[]; .[0] == "GOVERNED_CONTAINER_RUNNING")' \
+    "$R/priv-platform-stop.json" >/dev/null || held PLATFORM_PREFLIGHT_HELD
+fi
+for action in stop start; do
+  pf check plan "$action"
+  pf check apply "$action" "$probe_digest"
+  r3 check "$action" plan
+  r3 check "$action" apply "$probe_digest"
+done
+reconcile check plan
+reconcile check apply "$probe_digest"
+privileged check "${SYSTEMCTL:?HELD SYSTEMCTL_REQUIRED}" --no-ask-password reboot
+# SOUTHBOUND_CID proviene dalla testa autenticata corrente.
+southbound_socket "${SOUTHBOUND_CID-}" > "$R/socket-pre.txt"
+printf 'PASS\n' > "$R/privilege-pre.txt"
+```
 
 ### Preflight di unità, ordine e cancelli
 
@@ -229,7 +317,7 @@ l'owner prima di altri effetti.
    (cd "$R" && sha256sum --check --strict reboot-inputs.sha256)
    [[ $(cat /proc/sys/kernel/random/boot_id) == "$(jq -er .bootId "$R/pre.json")" ]] \
      || held PRE_BOOT_CHANGED
-   sudo -n "$SYSTEMCTL" --no-ask-password reboot
+   privileged run "$SYSTEMCTL" --no-ask-password reboot
    ```
 
    In caso di esito incerto osservare la console prima di altre azioni.
@@ -268,12 +356,10 @@ l'owner prima di altri effetti.
    [Contratto del riconciliatore](OUF_SEMANTIC_LEASE_KERNEL_G3.md#riconciliazione)
 
    ```bash
-   "${RECONCILE:?HELD RECONCILE_LAUNCHER_REQUIRED}" "${reconcile_args[@]}" plan \
-     > "$R/reconcile-plan.json"
+   reconcile plan > "$R/reconcile-plan.json"
    # Riprendere qui dopo l'approvazione.
    approved "$R/reconcile-plan.json" "${APPROVED_RECONCILE-}"
-   "$RECONCILE" "${reconcile_args[@]}" apply "$APPROVED_RECONCILE" \
-     > "$R/reconcile-apply.json"
+   reconcile apply "$APPROVED_RECONCILE" > "$R/reconcile-apply.json"
    ```
 
 7. **Start presidiato della piattaforma.** Rivedere livelli, readiness e
@@ -314,16 +400,7 @@ l'owner prima di altri effetti.
    [Ripristino volatile](OUF_SEMANTIC_PROVIDER_R3_VOLATILE_RESTORE.md)
 
    ```bash
-   [[ ${SOUTHBOUND_CID-} =~ ^[0-9a-f]{64}$ ]] || held SOUTHBOUND_CID_REQUIRED
-   sb_inspect=("$DOCKER" --host "unix://$DOCKER_SOCKET" inspect --type container
-     --format '{{if .State.Running}}{{.State.Pid}} {{.State.StartedAt}}{{end}}' "$SOUTHBOUND_CID")
-   generation=$("${sb_inspect[@]}")
-   pid=${generation%% *}
-   [[ $pid =~ ^[1-9][0-9]+$ ]] || held SOUTHBOUND_PROCESS_REQUIRED
-   sudo -n test -S "/proc/$pid/root/usr/local/apisix/logs/worker_events.sock" || held APISIX_SOCKET_MISSING
-   [[ $("${sb_inspect[@]}") == "$generation" ]] || held SOUTHBOUND_GENERATION_CHANGED
-   printf '%s %s %s\n' "$(cat /proc/sys/kernel/random/boot_id)" "$SOUTHBOUND_CID" "$generation" \
-     > "$R/socket-post.txt"
+   southbound_socket "${SOUTHBOUND_CID-}" > "$R/socket-post.txt"
    ```
 
 9. **Ricevuta finale.** Dopo la qualificazione di R3 acquisire `post`.

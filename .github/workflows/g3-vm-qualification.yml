@@ -224,12 +224,7 @@ jobs:
           go-version: '1.26.3'
           cache: false
       - name: Stage pinned site Engine and system containerd
-        if: >-
-          steps.selected.outputs.run == 'true' &&
-          (matrix.scenario == 'g3/adapter-switch-mountpoints' ||
-           matrix.scenario == 'g3/governed-stop' ||
-           matrix.scenario == 'g3/active-reboot' ||
-           startsWith(matrix.scenario, 'g3/window-reboot'))
+        if: steps.selected.outputs.run == 'true' && startsWith(matrix.scenario, 'g3/')
         run: |
           archive="$VM_WORK/docker-29.8.1.tgz"
           curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \

@@ -7,8 +7,7 @@ from uuid import UUID
 
 
 def requires_site_engine(scenario):
-    suite, _, case = scenario.partition("/")
-    return suite == "g3" and (case in {"governed-stop", "active-reboot"} or case.startswith("window-reboot"))
+    return scenario.startswith("g3/")
 
 
 def engine_observation(boot_id):

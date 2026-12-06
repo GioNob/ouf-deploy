@@ -23,7 +23,6 @@ MOUNTPOINTS = "g3/adapter-switch-mountpoints"
 DOCKER_29_SHA256 = "d8db66739d2e28d4933786d73e918d9be643a67fbd835db1bf740d650a259e70"
 CONTAINERD_ARCHIVE = "containerd-static-2.3.5-linux-amd64.tar.gz"
 CONTAINERD_CHECKSUM = f"{CONTAINERD_ARCHIVE}.sha256sum"
-OFFLINE_CASES = {LIVE_LIFECYCLE, MOUNTPOINTS}
 DELIVERY_CASES = {"g3/nft-before-pointer-cas", "g3/window-native-stage", LIVE_LIFECYCLE} | R2_FINALIZE_CASES
 
 
@@ -233,11 +232,12 @@ def scenario_run(scenario, work, results):
            "-o", "BatchMode=yes", "-o", "ConnectTimeout=4", "-o", "IdentitiesOnly=yes",
            "-o", "StrictHostKeyChecking=accept-new", "-o", f"UserKnownHostsFile={work}/known_hosts",
            "vmtest@127.0.0.1"]
-    reboot = requires_site_engine(scenario)
-    engine_archive = os.environ.get("VM_D042_ENGINE_ARCHIVE") if scenario == MOUNTPOINTS or reboot else None
-    if reboot and not engine_archive:
+    site_engine = requires_site_engine(scenario)
+    prepared_base = scenario == LIVE_LIFECYCLE
+    engine_archive = os.environ.get("VM_D042_ENGINE_ARCHIVE") if site_engine and not prepared_base else None
+    if site_engine and not prepared_base and not engine_archive:
         raise ValueError("VM_D042_ENGINE_ARCHIVE_REQUIRED")
-    kwargs = {"offline": offline_base()} if scenario in OFFLINE_CASES and not engine_archive else {}
+    kwargs = {"offline": offline_base()} if prepared_base else {}
     if engine_archive:
         engine_archive = checked_archive(engine_archive, DOCKER_29_SHA256, "VM_D042_ENGINE_ARCHIVE_HASH")
         containerd_path = os.environ.get("VM_D042_CONTAINERD_ARCHIVE")
@@ -336,7 +336,7 @@ def scenario_run(scenario, work, results):
             return record
 
         pre = phase("pre", first)
-        if reboot:
+        if site_engine:
             observe_engine("pre", first)
         observe("pre")
         if spec.get("observe") and pre.get("observation") != state["pre"]:
@@ -358,7 +358,7 @@ def scenario_run(scenario, work, results):
             second = wait_boot(probe, first, boot_timeout)
         observations["post"] = second
         boot_path.write_text(json.dumps(observations) + "\n")
-        if reboot:
+        if site_engine:
             observe_engine("boot", second)
         observe("boot")
         try:
