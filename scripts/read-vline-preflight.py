@@ -2,8 +2,10 @@
 """Read-only cross-module checks for the D-119 window."""
 
 import argparse
+from contextlib import ExitStack
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -12,6 +14,8 @@ from pathlib import Path
 
 SHARED_FRAME = (
     '{"Id":{{json .Id}},"Running":{{json .State.Running}},"User":{{json .Config.User}},'
+    '"Pid":{{json .State.Pid}},"StartedAt":{{json .State.StartedAt}},'
+    '"RestartCount":{{json .RestartCount}},'
     '"Mounts":[{{range $i, $m := .Mounts}}{{if $i}},{{end}}'
     '{"Type":{{json $m.Type}},"RW":{{json $m.RW}},'
     '"Source":{{json $m.Source}},"Destination":{{json $m.Destination}}}{{end}}],'
@@ -75,6 +79,22 @@ def matching_bind(frame, target, writable):
     return mount["Source"]
 
 
+def mount_identity(pid, target):
+    require(type(pid) is int and pid > 0, "SHARED_MOUNT_PROCESS_UNPROVEN")
+    parts = target.split("/")[1:]
+    require(all(part and part not in {".", ".."} for part in parts),
+            "CANONICAL_MOUNT_TARGET_REQUIRED")
+    flags = os.O_PATH | os.O_DIRECTORY
+    with ExitStack() as stack:
+        directory = os.open(f"/proc/{pid}/root", flags)
+        stack.callback(os.close, directory)
+        for part in parts:
+            directory = os.open(part, flags | os.O_NOFOLLOW, dir_fd=directory)
+            stack.callback(os.close, directory)
+        info = os.fstat(directory)
+    return info.st_dev, info.st_ino
+
+
 def shared_frame(args):
     onboarding = inspect(args.docker_socket, args.onboarding_cid, SHARED_FRAME)
     adapter = inspect(args.docker_socket, args.adapter_cid, SHARED_FRAME)
@@ -83,6 +103,7 @@ def shared_frame(args):
     require(all(re.fullmatch(r"[1-9][0-9]*", user) for user in users) and users[0] == users[1],
             "SHARED_FRAME_UID_UNPROVEN")
     sources = []
+    identities = []
     for owner_target, adapter_target in (args.credentials, args.publications):
         require(all(target.startswith("/") for target in (owner_target, adapter_target)),
                 "ABSOLUTE_MOUNT_TARGET_REQUIRED")
@@ -93,8 +114,16 @@ def shared_frame(args):
         require(any(bind["Target"] == adapter_target and bind["Source"] == source
                     and bind["NonRecursive"] is True for bind in binds),
                 "ADAPTER_BIND_NONRECURSIVE_UNPROVEN")
+        identity = mount_identity(onboarding["Pid"], owner_target)
+        require(identity == mount_identity(adapter["Pid"], adapter_target),
+                "SHARED_MOUNT_IDENTITY_DRIFT")
         sources.append(source)
-    require(sources[0] != sources[1], "SHARED_DIRECTORIES_NOT_DISTINCT")
+        identities.append(identity)
+    require(sources[0] != sources[1] and identities[0] != identities[1],
+            "SHARED_DIRECTORIES_NOT_DISTINCT")
+    for frame in (onboarding, adapter):
+        require(inspect(args.docker_socket, frame["Id"], SHARED_FRAME) == frame,
+                "SHARED_FRAME_GENERATION_DRIFT")
 
 
 def files(args):

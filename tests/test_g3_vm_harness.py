@@ -1541,6 +1541,52 @@ class G3ScenarioTests(unittest.TestCase):
                     scenario_run(MOUNTPOINTS, work, work)
                 guest.assert_not_called()
 
+    def test_pinned_engine_selects_the_store_for_each_g3_case(self):
+        suite, _ = contract(MOUNTPOINTS)
+        cases = json.loads((suite / "scenario.json").read_bytes())["cases"]
+        adapter_cases = [case for case in cases if case.startswith("adapter-switch-")]
+        with tempfile.TemporaryDirectory() as temp:
+            work = Path(temp)
+            archive = work / "archive"
+            archive.write_bytes(b"fixture")
+            reached_setup = RuntimeError("reached engine setup")
+
+            def ssh(*args, **kwargs):
+                if "mountpoints-engine.sh" in args[-1]:
+                    raise reached_setup
+                return SimpleNamespace(stdout=b"")
+
+            for case in [*adapter_cases, "window-native-stage"]:
+                with self.subTest(case=case):
+                    containerd_cases = ("adapter-switch-mountpoints", "adapter-switch-semantic-t2",
+                                        "window-native-stage")
+                    backend = "containerd" if case in containerd_cases else "overlay2"
+                    with (patch("harness.guest", return_value=nullcontext((Mock(), 5))),
+                          patch("harness.g3_engine_payload", return_value=[(archive, "archive")]),
+                          patch("harness.wait_boot", return_value=FIRST),
+                          patch("harness.stage_suite", return_value=""),
+                          patch("harness.run", side_effect=ssh) as run):
+                        with self.assertRaises(RuntimeError) as error:
+                            scenario_run(f"g3/{case}", work, work)
+                    self.assertIs(error.exception, reached_setup)
+                    self.assertEqual(run.call_args.args[-1],
+                                     f"cd scenario && sudo -n bash mountpoints-engine.sh {backend}")
+
+    def test_native_stage_pads_the_selected_docker_client(self):
+        import native_window as vm
+
+        with tempfile.TemporaryDirectory() as temp:
+            client = Path(temp) / "bin" / "docker"
+            client.parent.mkdir()
+            client.write_bytes(b"engine")
+            with (patch.object(vm.shutil, "which", return_value=str(client)),
+                  patch.object(vm.os, "fchmod", create=True)):
+                size = vm.large_docker()
+            self.assertEqual(client.stat().st_size, size)
+            self.assertGreaterEqual(size, 47_253_935)
+            with client.open("rb") as stream:
+                self.assertEqual(stream.read(6), b"engine")
+
     def test_regular_g3_and_v5_use_the_same_engine_archives(self):
         from harness import CONTAINERD_ARCHIVE, CONTAINERD_CHECKSUM, g3_engine_payload
         with tempfile.TemporaryDirectory() as temp:

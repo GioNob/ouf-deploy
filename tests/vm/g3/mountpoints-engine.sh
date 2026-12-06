@@ -1,6 +1,18 @@
 #!/usr/bin/env bash
 set -euo pipefail
 test "$(hostname)" = vmtest
+case "${1:-}" in
+    overlay2)
+        daemon_config='{"features":{"containerd-snapshotter":false},"storage-driver":"overlay2"}'
+        ;;
+    containerd)
+        daemon_config='{"features":{"containerd-snapshotter":true}}'
+        ;;
+    *)
+        printf '%s\n' '{"state":"HELD","reason":"G3_ENGINE_BACKEND_REQUIRED"}'
+        exit 2
+        ;;
+esac
 if [[ ! -f docker-29.8.1.tgz || ! -f containerd-static-2.3.5-linux-amd64.tar.gz ||
       ! -f containerd-static-2.3.5-linux-amd64.tar.gz.sha256sum ]]; then
     printf '%s\n' '{"state":"HELD","reason":"G3_ENGINE_INPUTS_REQUIRED"}'
@@ -23,9 +35,7 @@ install -m 0600 "$containerd_archive.sha256sum" /var/lib/g3-vm/
 if [[ -f docker-initlayer ]]; then
     install -m 0755 docker-initlayer /usr/local/bin/docker-initlayer
 fi
-cat > /etc/docker/daemon.json <<'EOF'
-{"features":{"containerd-snapshotter":true}}
-EOF
+printf '%s\n' "$daemon_config" > /etc/docker/daemon.json
 cat > /etc/systemd/system/containerd.service <<'EOF'
 [Unit]
 Description=Pinned system containerd for the disposable D-042 guest

@@ -163,12 +163,21 @@ review azioni, hash, permessi `before` e `after` e `planSha256`.
 )
 ```
 
-Eseguire l'apply come invocazione separata dal checkout verificato, con il
-profilo e il digest del piano approvato come argomenti. L'installer restituisce
-`HELD` se manca il digest.
+Eseguire l'apply in un blocco separato. Inserire gli stessi percorsi assoluti
+e commit del plan e il `planSha256` approvato.
 
 ```bash
-/usr/bin/python3 -I -B scripts/install-ouf-a2.py apply "${profilo:-}" --plan-sha256 "${plan_sha:-}"
+(
+  set -euo pipefail
+  checkout='<clone-deploy-vps>'
+  commit='<commit>'
+  profilo='<profilo-vps>'
+  plan_sha='<sha256-piano-approvato>'
+
+  cd -- "$checkout"
+  test "$(git rev-parse HEAD)" = "$commit"
+  /usr/bin/python3 -I -B scripts/install-ouf-a2.py apply "$profilo" --plan-sha256 "$plan_sha"
+)
 ```
 
 Attendere `OUF_A2_INSTALLED`. Verificare che lo SHA del checkout, il campo

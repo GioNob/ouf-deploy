@@ -60,7 +60,14 @@ python3 -B scripts/read-vline-preflight.py java-started \
   --started-at "$JAVA_STARTED_AT" --application "$SPRING_APPLICATION_CLASS"
 ```
 
-Le letture usano l'endpoint Unix locale dell'owner. Il template Docker estrae CID, stato, utente e campi dei mount. Per `dirRo` usare un'API che esponga `HostConfig.Mounts[].BindOptions.NonRecursive`. Ripetere la verifica dopo ogni cambio. Per il confronto storico usare API 1.44 dove lo richiede il contratto. Con `java-started`, passare il nome esatto della classe mostrato nel log Spring della release qualificata. Se la nuova generazione è ancora in avvio, ripetere la sola lettura entro il margine di finestra.
+Le letture usano l'endpoint Unix locale dell'owner. Il template Docker estrae CID,
+stato, utente e campi dei mount. Eseguire `shared-frame` sull'host Docker con accesso
+alle directory montate dai processi dei due container. Per `dirRo` usare un'API che
+esponga `HostConfig.Mounts[].BindOptions.NonRecursive`. Ripetere la verifica dopo
+ogni cambio. Per il confronto storico usare API 1.44 dove lo richiede il contratto.
+Con `java-started`, passare il nome esatto della classe mostrato nel log Spring della
+release qualificata. Se la nuova generazione è ancora in avvio, ripetere la sola
+lettura entro il margine di finestra.
 
 **Ritorno.** Nel preflight rileggere il piano di ritorno e provare ogni invocazione privilegiata sul banco isolato con lo stesso account, comando assoluto, argomenti, directory di lavoro e modalità non interattiva previsti dal ritorno. Conservare il riscontro della prova, inclusi esito e digest approvato. Sul sito controllare la policy sudo per gli stessi argomenti sotto la stessa identità. Per esempio, per l'apply di ritorno A2 usare un solo array:
 
@@ -96,4 +103,10 @@ Inviare una sola richiesta alla volta, quando il file indicato è pronto e la pr
 | Singolo stimolo V4 | «Verifica nella ricevuta status collezione e versione iniziale, poi confronta il payload con il digest del job schema. Approva solo quel job.» | Ricevuta admin. Per un ritorno usare la versione iniziale sotto nuova review, secondo il copione. |
 | Singolo form THS | «Apri il link del prossimo passo e confronta la collezione e la revisione indicate. Completa solo quel form.» Per la custodia iniziale, chiedere esclusivamente l'inserimento del bearer di lettura nel form. | Ricevuta di custodia, revisione o tempo zero secondo il passo. In caso di rifiuto/scadenza riprendere dal `next` e conservare l'esito. |
 
-Residui da riportare a fine finestra. D-117 accetta R-066 finché un solo processo Onboarding scrive la proiezione. Niente sovrapposizione di writer durante il rilascio. Prima del primo avvio concorrente provare la perdita del lock durante un ritiro e sottoporre l'esito al responsabile R-066. Verificare egress dell'adattatore, custodia del token admin, quota condivisa e scadenza del cursore durante la THS. Per UDP mantenere l'emissione ROW F4 spenta fino alla qualifica del percorso dedicato e di D-080. Il campione V3/V4 e la qualifica V5 si verificano sul profilo effettivamente scelto.
+Mantenere un solo writer Onboarding per la proiezione.
+
+Residui da riportare a fine finestra.
+Verificare egress dell'adattatore, custodia del token admin, quota condivisa e scadenza
+del cursore durante la THS. Per UDP mantenere l'emissione ROW F4 spenta fino alla
+qualifica del percorso dedicato e di D-080. Il campione V3/V4 e la qualifica V5 si
+verificano sul profilo effettivamente scelto.
