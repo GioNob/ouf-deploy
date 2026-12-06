@@ -131,15 +131,14 @@ Usare percorsi assoluti. Dalla postazione che custodisce il profilo:
 
   chmod 0600 -- "$profilo"
   sha256sum -- "$profilo"
-  scp -- "$profilo" "$vps:$staging"
+  scp -B -- "$profilo" "$vps:$staging"
 )
 ```
 
 Sul VPS, in una shell Bash con privilegi di root, usare lo stesso percorso di
 staging e lo SHA-256 calcolato prima della copia. `<profilo-vps>` è il percorso
-in custodia root del JSON di input. Prima di confermare l'apply, leggere il
-`plan`, controllare azioni, hash e permessi `before` e `after`, poi trascrivere
-il suo `planSha256`.
+in custodia root del JSON di input. Eseguire prima il plan e sottoporre a
+review azioni, hash, permessi `before` e `after` e `planSha256`.
 
 ```bash
 (
@@ -152,7 +151,7 @@ il suo `planSha256`.
   commit='<commit>'
 
   cd -- "$checkout"
-  git fetch origin main
+  GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND='ssh -o BatchMode=yes' git fetch origin main </dev/null
   test "$(git rev-parse FETCH_HEAD)" = "$commit"
   test -z "$(git status --porcelain --untracked-files=no)"
   printf '%s  %s\n' "$profilo_sha" "$staging" | sha256sum --check
@@ -160,9 +159,25 @@ il suo `planSha256`.
   printf '%s  %s\n' "$profilo_sha" "$profilo" | sha256sum --check
   git checkout --detach "$commit"
 
-  /usr/bin/python3 -I -B scripts/install-ouf-a2.py plan "$profilo"
-  read -r -p 'SHA-256 del plan approvato: ' plan_sha
-  /usr/bin/python3 -I -B scripts/install-ouf-a2.py apply "$profilo" --plan-sha256 "$plan_sha"
+  /usr/bin/python3 -I -B scripts/install-ouf-a2.py plan "$profilo" </dev/null
+)
+```
+
+Dopo aver controllato azioni, hash e permessi `before` e `after`, usare il
+`planSha256` approvato come argomento dell'apply. In una shell Bash root sul
+VPS, usare lo stesso clone, commit e profilo.
+
+```bash
+(
+  set -euo pipefail
+  checkout='<clone-deploy-vps>'
+  commit='<commit>'
+  profilo='<profilo-vps>'
+  plan_sha='<sha256-piano-approvato>'
+
+  cd -- "$checkout"
+  test "$(git rev-parse HEAD)" = "$commit"
+  /usr/bin/python3 -I -B scripts/install-ouf-a2.py apply "$profilo" \n    --plan-sha256 "$plan_sha" </dev/null
 )
 ```
 
@@ -342,6 +357,251 @@ Verificare nel riepilogo che il run e lo snapshot siano quelli da ripristinare.
 Approvare il job `return` e attendere `RETURNED`. Rileggere le risorse rilevanti
 e ripetere la sonda sulle rotte ripristinate. Custodire l'esito del ritorno.
 [Verifica dello snapshot](../tools/privileged_executor/gateway_operation.py)
+
+### 2.5 Chiudere R-050 sulla linea 3
+
+Il 17/19 del 4 dicembre conta task. Le due righe senza esercizio sono 60w e
+60w-c, entrambe del lettore della revisione ACTIVE. Il residuo di rotte del
+piano originario della linea 3 riguarda due percorsi della famiglia F3.
+
+- `urban.object.related_search` usa la rotta `mcp-related-search` con
+  `POST /internal/capabilities/v1/execute/urban.object.related_search`.
+  UDP espone `/api/udp/v1/objects/related-search` al HUMAN delegato con il
+  permesso `urban.object.related_search` e la ricevuta C-RS.
+- `ouf.operations.explain` usa la rotta `mcp-operations-explain` con
+  `POST /internal/capabilities/v1/execute/ouf.operations.explain`.
+  Ingestion espone `/api/internal/v1/ingestion/operations/incidents/explain`
+  con il permesso `operations.incident.explain` sulla risorsa `operational`
+  e la ricevuta C-EX.
+
+Il 60v del 26 novembre aveva lasciato fuori #129. La ripresa 60m-b-c
+richiedeva il confronto con le 97 risorse del 60v e l'export successivo
+alla rimozione delle due obsolete. Il treno Gateway #142 ha integrato
+#129. Il generatore richiama la famiglia F3 e contiene entrambi gli ID al
+commit applicato `f8e302e61520154f562a3705bb5da2ff716be347`. L'handoff
+del 1° dicembre registra l'apply con run `46600583226` e il rebinding
+Semantic del medesimo bundle con run `46675458439`. Registra anche UDP
+#67, Ingestion #66 e MCP #135. Sono riferimenti storici per il confronto.
+I vecchi pin del 60v e delle PR isolate servono a leggere la cronologia.
+Per il rilascio o la verifica usare il bundle e le immagini dei treni effettivi.
+
+Il log operativo del 1° dicembre registra `explain` riuscito dal chatbot
+con policy 80 dopo la correzione di client scope e grant `TENANT_OPERATIONAL`.
+Riutilizzare l'esito con lo stesso perimetro verificato e conservare il
+diniego fuori perimetro. Il prospetto del 4 dicembre registra in esercizio
+i tre task D-113 per `related_search` (UDP #70, Onboarding #106 e
+`onb-descrittori`). Verificare la ricevuta ALLOW della sessione sulla fixture
+scelta e riscontrare il descrittore HUMAN e il grant nella policy ACTIVE.
+
+**Blocco 1 · Preflight in sola lettura.** Eseguire sul VPS dal checkout in
+custodia root. Usare il run e il digest `receipt` del riepilogo Gateway
+`APPLIED` corrente, alla voce **Return inputs**. Copiare in custodia root lo
+ZIP originale dell'artefatto CI, senza estrarlo o ricomprimerlo. Il digest
+`receipt` vincola lo snapshot del rilascio. Lo SHA-256 dello ZIP è
+`ci.zipSha256` nello snapshot. Il token HUMAN già emesso deve consentire la
+lettura della proiezione e della policy ACTIVE. Fornirlo in un file root
+`0600`. Usare l'origine HTTPS approvata con la CA di sistema.
+
+```bash
+set +x
+script='<percorso-assoluto-checkout-root>/scripts/r050-preflight.py'
+release_run='<run-deploy-gateway-APPLIED-corrente>'
+receipt='<digest-receipt-dal-riepilogo-APPLIED>'
+bundle='<percorso-assoluto-ZIP-originale-in-custodia-root>'
+installation='<id-installazione>'
+origin='<origine-HTTPS-approvata>'
+token_file='<percorso-assoluto-file-token-HUMAN-root-0600>'
+evidence='<percorso-assoluto-prove-reviewate-root-0600>'
+evidence_sha='<sha256-approvato-del-file-prove>'
+decision_receipt='<percorso-assoluto-ricevuta-ALLOW-root-0600>'
+out=$(sudo -n /usr/bin/mktemp -d /root/ouf-r050.XXXXXXXX) || exit 1
+
+sudo -n /usr/bin/python3 -I -B "$script" preflight \
+  --release-run "$release_run" --receipt "$receipt" --bundle "$bundle" \
+  --readback "$out/apisix.json" --report "$out/preflight.json" \
+  --installation-id "$installation" --origin "$origin" --token-file "$token_file" \
+  --evidence "$evidence" --evidence-sha256 "$evidence_sha" \
+  --decision-receipt "$decision_receipt" </dev/null
+```
+
+`apisix.json` contiene tutte le collezioni del contratto Gateway
+(`routes`, `upstreams`, `services`, `plugin_configs`, `plugin_metadata`,
+`global_rules`). Il comando salva export e report come file root `0600`.
+Su terminale scrive solo `PASS` o `HELD`. In caso di `HELD` restituisce
+codice 1. Custodire il motivo in `preflight.json` e tenere l'export fuori
+da log e chat.
+
+Il file delle prove reviewate riporta le qualifiche delle immagini effettive,
+la sessione e gli argomenti JSON da usare nel Blocco 4.
+
+```json
+{
+  "schema": "ouf.r050.reviewed-evidence.v2",
+  "modules": {
+    "udp": {"contract": "C-RS", "imageId": "sha256:<digest>", "ref": "<qualifica>"},
+    "ingestion": {"contract": "C-EX", "imageId": "sha256:<digest>", "ref": "<qualifica>"},
+    "mcp": {
+      "contract": "DEDICATED_DISPATCH",
+      "imageId": "sha256:<digest>",
+      "ref": "<qualifica>",
+      "dispatch": {
+        "urban.object.related_search":
+          "/internal/capabilities/v1/execute/urban.object.related_search",
+        "ouf.operations.explain": "/internal/capabilities/v1/execute/ouf.operations.explain"
+      }
+    }
+  },
+  "smoke": {
+    "urban.object.related_search": {
+      "sessionRef": "<sessione-HUMAN>", "tenantId": "<tenant>", "subjectId": "<subject-HUMAN>",
+      "arguments": {
+        "anchorObjectId": "<oggetto>", "anchorTypeCode": "<tipo>",
+        "relationIri": "<relazione>", "direction": "OUTBOUND",
+        "targetTypeCodes": ["<tipo-collegato>"], "limit": 10
+      }
+    },
+    "operations.incident.explain": {
+      "sessionRef": "<sessione-HUMAN>", "tenantId": "<tenant>", "subjectId": "<subject-HUMAN>",
+      "arguments": {"incidentId": "<incidente>"}
+    }
+  }
+}
+```
+
+L'owner che custodisce le evidenze di autorizzazione consegna una ricevuta
+privata che riconcilia ogni ALLOW con il singolo tentativo MCP. L'owner
+ricava `attemptId`, sessione, attore, argomenti e risorsa dalle evidenze del
+tentativo effettivamente valutato. `attemptId` è l'UUID del tentativo MCP.
+Dopo la verifica di provenienza, l'owner fa custodire lo SHA-256 dei byte
+esatti della ricevuta in `r050-decision-anchor.json` nella radice A2
+(`{"sha256":"<sha256-approvato-della-ricevuta>"}`, root `0600`). L'ancora è
+approvata sulla ricevuta acquisita prima di preparare gli input del preflight.
+In caso di evidenza incompleta o ancora mancante il preflight restituisce
+`HELD`. Conservare ricevuta, ancora ed evidenze nella custodia privata.
+
+La ricevuta riporta la policy e il grant della decisione, l'istante della
+decisione e la scadenza della prova. Per i grant vincolati alle credenziali
+della sessione, includere in `claims` gli attributi valutati tra
+`externalRoleRefs`, `acr`, `amr` e `authenticatedAt`. Il preflight verifica
+il digest della ricevuta contro l'ancora, confronta sessione, fixture e
+argomenti con `smoke`, e verifica grant e scadenze contro la policy ACTIVE.
+Per `related_search` l'anchor appartiene agli argomenti dello smoke; il
+contesto MCP è `capability` senza ID, organizzazione o attributi.
+
+```json
+{
+  "schema": "ouf.r050.human-allow-receipt.v1",
+  "installationId": "<id-installazione>",
+  "decisions": {
+    "urban.object.related_search": {
+      "attemptId": "<uuid-tentativo-MCP-per-related-search>",
+      "capabilityId": "urban.object.related_search", "actorType": "HUMAN", "decision": "ALLOW",
+      "policyRef": "<policyRef>", "contentHash": "<contentHash>", "grantId": "<grant-id>",
+      "decidedAt": "<data-ora-ISO-8601-UTC>", "validUntil": "<data-ora-ISO-8601-UTC>",
+      "tenantId": "<tenant>", "subjectId": "<subject-HUMAN>",
+      "sessionRef": "<sessione-della-decisione>", "fixtureRef": "<oggetto-valutato>",
+      "arguments": {
+        "anchorObjectId": "<oggetto-valutato>", "anchorTypeCode": "<tipo>",
+        "relationIri": "<relazione>", "direction": "OUTBOUND",
+        "targetTypeCodes": ["<tipo-collegato>"], "limit": 10
+      },
+      "resource": {"resourceType": "capability", "tenantId": "<tenant>", "attributes": {}}
+    },
+    "operations.incident.explain": {
+      "attemptId": "<uuid-tentativo-MCP-per-explain>",
+      "capabilityId": "operations.incident.explain", "actorType": "HUMAN", "decision": "ALLOW",
+      "policyRef": "<policyRef>", "contentHash": "<contentHash>", "grantId": "<grant-id>",
+      "decidedAt": "<data-ora-ISO-8601-UTC>", "validUntil": "<data-ora-ISO-8601-UTC>",
+      "tenantId": "<tenant>", "subjectId": "<subject-HUMAN>",
+      "sessionRef": "<sessione-della-decisione>", "fixtureRef": "<incidente-valutato>",
+      "arguments": {"incidentId": "<incidente-valutato>"},
+      "resource": {
+        "resourceType": "operational", "resourceId": "<incidente-valutato>", "tenantId": "<tenant>",
+        "attributes": {"module": "INGESTION", "detailLevel": "TENANT_OPERATIONAL"}
+      }
+    }
+  }
+}
+```
+
+Il preflight confronta già bundle e readback. Per ripetere il solo confronto
+sullo stesso export, usare gli stessi argomenti e un nuovo report. Il
+comando legge il journal e il profilo A2 e confronta i file senza contattare
+APISIX, Docker o Authorization.
+
+```bash
+sudo -n /usr/bin/python3 -I -B "$script" compare \
+  --release-run "$release_run" --receipt "$receipt" --bundle "$bundle" \
+  --readback "$out/apisix.json" --report "$out/confronto.json" </dev/null
+```
+
+Il confronto apre `bundle.json` solo dopo aver verificato il digest dello
+ZIP contro lo snapshot `APPLIED`. Risolve i binding del profilo usato per
+l'apply e verifica che le righe risolte siano quelle dello snapshot.
+Controlla la generazione APISIX, lo stato, `POST`, URI, binding e plugin delle
+due rotte. Il report registra le impronte dei due corpi per rotta. Applica
+le stesse regole del rilascio per i default APISIX e i campi cifrati.
+Verifica la copertura di tutte le rotte e delle regole globali e l'assenza di
+`ouf-5708b3900d0f-001` e `ouf-6f5155e48422-001`.
+Se il preflight restituisce `PASS`, proseguire al blocco 4.
+[Script R-050](../scripts/r050-preflight.py) · [Test](../tests/test_r050_preflight.py)
+
+**Task di codice solo in caso di difformità confermata.** In
+`ouf-api-gateway`, portare il delta delle due rotte sul predecessore
+effettivo e qualificare parità delle risorse preservate, isolamento delle
+ricevute e conflitto con le obsolete. In `ouf-udp-object-resolution`,
+riconciliare #59 col treno corrente se manca C-RS. In
+`ouf-ingestion-runtime`, riconciliare #58 col treno corrente se manca C-EX.
+In `ouf-mcp-server`, riprendere #116 solo se il dispatch effettivo è privo
+dei percorsi dedicati. In `ouf-source-onboarding`, riconciliare il ponte e
+la registrazione versionata D-113 se il descrittore HUMAN manca dal
+rilascio effettivo. Per un descrittore già registrato con grant mancante,
+usare la pubblicazione con THS e ritorno della policy in §3.
+In `ouf-deploy` aggiornare i pin solo per eventuali nuovi candidati owner.
+
+**Blocco 2 · Owner, solo se manca un contratto.** Un modulo per volta,
+UDP prima di Ingestion. Usare §1 con testa, artefatto e ritorno qualificati
+rispetto all'immagine effettiva. Se serve reinstallare il profilo, eseguire
+il plan e l'apply separati di §1.2 e passare il digest già approvato con
+`--plan-sha256`. Sul file del plan del rilascio controllare predecessore,
+digest, migrazioni attese e percorso di ritorno prima dell'approvazione.
+Dopo `READY` custodire ricevuta e prova di non regressione dal chatbot
+(`urban.object.search` e acquisizione per UDP, stato e storia per Ingestion).
+Per un riavvio di un container applicativo `ouf-*`, aprire il cancello con
+USR1 sul CID verificato e attendere un nuovo `Started` prima del readback.
+Ritorno del modulo con §1.5 e smoke sul predecessore. Per le qualifiche
+G3 verificare Docker 29.8.1 con il containerd di sistema 2.3.5 usato da
+Docker e custodire le due versioni con l'esito.
+
+**Blocco 3 · Gateway, solo se il readback rileva rotte mancanti.** Usare §2
+con testa approvata, run e artefatto della CI, digest dello ZIP e profilo
+privato validato contro quel bundle e la proiezione ACTIVE. Verificare su
+file che il plan del singolo rilascio crei solo gli ID mancanti, con tutte
+le altre risorse invariate, zero rimozioni e zero conflitti. L'atteso storico
+di due `create` e 97 `unchanged` vale sopra il 60v. Approvarne il digest
+nel job protetto e custodire `APPLIED`, `releaseRun` e `receipt`. In caso
+di difformità prima dell'apply, `HELD` con il delta rilevato. Dopo l'apply,
+se la nuova configurazione deve rientrare, usare §2.4 e verificare
+`RETURNED` e il readback dello snapshot. Se occorre tornare anche con gli
+owner, ripristinare il Gateway prima dei moduli. Usare il percorso D-100
+per ciascun rilascio, con verifica in esercizio prima del merge.
+
+**Blocco 4 · Chatbot e chiusura.** Per le prove ancora aperte, usare le
+sessioni HUMAN indicate in `smoke` e passare al chatbot gli stessi oggetti
+JSON `arguments` del file approvato. Usare un oggetto già pubblicato con una
+relazione nota e un incidente leggibile già censito da
+`ouf.operations.incidents`. Se cambiano sessione, fixture o argomenti,
+acquisire la ricevuta ALLOW corrispondente, aggiornare l'ancora e le prove
+reviewate e ripetere il preflight. Conservare una trascrizione
+sanificata con esito strutturato, identificativi attesi ed effettivi,
+revisione della policy e riferimenti
+alle ricevute. Accettare la relazione attesa e la spiegazione dello stesso
+incidente. Richiesta negata, risposta vuota sulla fixture nota o mancato
+riscontro della rotta producono `HELD` con il motivo. Per chiudere R-050
+allegare il readback di copertura o rimozione governata e i due esiti dal
+chatbot. Inviare all'operatore un blocco alla volta. Valori, percorsi e
+riferimenti alle approvazioni entrano esplicitamente nei runbook esistenti
+e restano nei file privati.
 
 ## 3. Dichiarare una capability nuova
 

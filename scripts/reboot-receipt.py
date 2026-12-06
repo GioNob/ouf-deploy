@@ -118,15 +118,20 @@ def grub_entry(args):
 
 
 def inventory(args):
+    docker = [args.docker]
+    if args.docker_socket:
+        require(args.docker_socket.startswith("/") and "\0" not in args.docker_socket)
+        docker.extend(["--host", "unix://" + args.docker_socket])
+
     def ids():
-        rows = run([args.docker, "ps", "-a", "--no-trunc", "-q"], args.timeout).splitlines()
+        rows = run([*docker, "ps", "-a", "--no-trunc", "-q"], args.timeout).splitlines()
         require(len(set(rows)) == len(rows) and all(re.fullmatch("[a-f0-9]{64}", i) for i in rows))
         return sorted(rows)
 
     initial = ids()
     result = {}
     for cid in initial:
-        raw = run([args.docker, "inspect", "--format", INSPECT, cid], args.timeout)
+        raw = run([*docker, "inspect", "--format", INSPECT, cid], args.timeout)
         fields = [json.loads(s) for s in raw.rstrip("\r\n").rstrip("\t").split("\t")]
         row = dict(zip(DOCKER_FIELDS, fields[:len(DOCKER_FIELDS)], strict=True))
         name = row.pop("name").removeprefix("/")
@@ -293,9 +298,11 @@ def compare(args):
                     if args.expect_r3 == "STARTED":
                         ok = ok and epoch.get("live") is True
                         # After a reboot R3 must run in a new epoch, never the previous boot's one.
-                        before_epoch = ((pre["r3"] or {}).get("roles", {}).get(role) or {}).get("epoch")
-                        if before_epoch is not None:
-                            ok = ok and type(epoch.get("epoch")) is int and epoch["epoch"] > before_epoch
+                        baseline = ((pre["r3"] or {}).get("roles", {}).get(role) or {})
+                        before_epoch, after_epoch = baseline.get("epoch"), epoch.get("epoch")
+                        ok = (ok and baseline.get("state") == "STARTED" and baseline.get("live") is True
+                              and type(before_epoch) is int and type(after_epoch) is int
+                              and 0 < before_epoch < after_epoch)
                     test("r3." + role, ok, epoch)
             for key in ("packages", "holds"):
                 if key == "packages":
@@ -328,6 +335,7 @@ def main():
         obs.add_argument("--" + key, type=Path, default=default)
     for command in ("docker", "systemctl", "dpkg-query", "apt-mark"):
         obs.add_argument("--" + command, default=command)
+    obs.add_argument("--docker-socket", help="explicit local Unix socket path for Docker reads")
     obs.add_argument("--unit", action="append", default=[])
     obs.add_argument("--r3-status", help="fixed status reader argv, with POSIX quoting")
     obs.add_argument("--timeout", type=positive_timeout, default=10)

@@ -17,10 +17,20 @@ CONTAINER = (
     '{{range $n,$e := .NetworkSettings.Networks}}{{println}}'
     '[{{json $n}},{{json $e.IPAddress}},{{json (index $e "Aliases")}}]{{end}}'
 )
-# The container owns its etcdctl authentication settings. Keep the snapshot on tmpfs.
+# The container owns its etcdctl authentication settings. Reject the username-only form
+# before etcdctl can try to prompt for a password.
+ETCD_AUTH = """
+case "${ETCDCTL_USER-}" in
+    ''|*:*) ;;
+    *) test -n "${ETCDCTL_PASSWORD-}" || exit 2 ;;
+esac
+"""
+ETCD_STATUS = ETCD_AUTH + 'exec etcdctl endpoint status -w json\n'
+
+# Keep the snapshot on tmpfs.
 # The fixed directory is exclusively reserved to capture on this member.
 SNAP_DIR = "/dev/shm/.ouf-capture-etcd-v1"
-SNAPSHOT = """
+SNAPSHOT = ETCD_AUTH + """
 set -eu
 umask 077
 d="$1"
@@ -122,8 +132,7 @@ class Host:
         databases = json.loads(self.read("exec", "-e", "PGOPTIONS=-c default_transaction_read_only=on",
             cids[pg["container"]], "psql", "-XAtw", "-v", "ON_ERROR_STOP=1", "-U", pg["user"],
             "-d", pg["database"], "-c", DB_LIST))
-        status = json.loads(self.read("exec", cids[etcd["container"]], "etcdctl", "endpoint",
-                                      "status", "-w", "json"))
+        status = json.loads(self.read("exec", cids[etcd["container"]], "sh", "-c", ETCD_STATUS))
         require(len(status) == 1 and type(status[0]["Status"]["dbSize"]) is int, "INVALID_ETCD_STATUS")
         return dict(volumes=volumes, networks=networks, containers=containers, images=images,
                     databases=databases, etcdBytes=status[0]["Status"]["dbSize"])

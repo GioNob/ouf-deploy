@@ -60,6 +60,13 @@ CERT_RENEWAL_SOURCE_REFERENCES = {
     "tools/privileged_executor/host-register.json": "979def51184977752f1ad50a45b02348cb16c300",
     "tools/privileged_executor/mandate.py": "e77867e8cebcd75f74734fd6c463ac417a1f1203",
 }
+# Reviewed sprint-03 night changes (PR #288 A5 capture, PR #289 governed restart).
+NIGHT_0607_SOURCE_REFERENCES = {
+    "scripts/reboot-receipt.py": "d6d8efc8a81794ce7edc2dd87d96a53342ee7195",
+    "tools/capture/host.py": "7cc6711eecdfcaceda946fe0cd4dcdcc73283404",
+    "tools/platform_restart/controller.py": "d6d8efc8a81794ce7edc2dd87d96a53342ee7195",
+    "tools/platform_restart/docker.py": "d6d8efc8a81794ce7edc2dd87d96a53342ee7195",
+}
 
 
 def installer_plan(root, profile, fail_read=0):
@@ -664,6 +671,7 @@ class NoDeltaParity(unittest.TestCase):
         references = dict.fromkeys(G3_DRIVER_SOURCE_PATHS, G3_DRIVER_SOURCE_REFERENCE)
         references.update(SEMANTIC_T2_SOURCE_REFERENCES)
         references.update(CERT_RENEWAL_SOURCE_REFERENCES)
+        references.update(NIGHT_0607_SOURCE_REFERENCES)
         paths.update(references)
         for path in sorted(paths):
             with self.subTest(path=path):

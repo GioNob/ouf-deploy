@@ -5,6 +5,34 @@
   "ownerDirection": "MAKE_SEAWEEDFS_WORK_THEN_REPEATABLE_E2E_INDUSTRIALIZE_LATER",
   "document": "docs/OUF_STORAGE_MINIPET.md",
   "status": "F1_PASS_WIDE_COMPONENTS_READY_DISCOVERY_ACTIVATION_PENDING",
+  "semanticT2ActivationProcedure": {
+    "dateLocal": "2026-12-06",
+    "document": "docs/OUF_SEMANTIC_T2_ACTIVATION_20261207.md",
+    "status": "PROCEDURE_DRAFTED_SITE_GO_PENDING",
+    "bookArtifactCommit": "3ebfbf25ad6aa4a659d1a6a6882dbfb9a13fcd64",
+    "sourceHead": 40,
+    "forwardHead": 41,
+    "returnHead": 42
+  },
+  "r050Preflight": {
+    "dateLocal": "2026-12-06",
+    "status": "LOCAL_FIXTURES_PASS_VPS_READBACK_PENDING",
+    "script": "scripts/r050-preflight.py",
+    "procedure": "docs/PROCEDURE_RILASCIO.md#25-chiudere-r-050-sulla-linea-3",
+    "fixtureTestsPassed": 15,
+    "publisherRun": "46404676749",
+    "publisherArtifact": "15399560947",
+    "publisherZipSha256": "750794c1155a630136a37e18bec3e2a993d97b0cc2911f7b17c9579929118d8e",
+    "appliedReadbackVerified": false
+  },
+  "platformRestartReview3": {
+    "dateLocal": "2026-12-06",
+    "pullRequest": 289,
+    "status": "LOCAL_CANDIDATE",
+    "startedProofReuse": "PORTABLE_PASS",
+    "compactReleaseJournalProjection": "PORTABLE_PASS",
+    "nativeQualificationPending": true
+  },
   "semanticPrepareLockContention": {
     "dateLocal": "2026-12-05",
     "pullRequest": 272,
@@ -257,6 +285,24 @@
     "r058Scenarios": 3,
     "deliverySources": 151,
     "nativeQualification": "PENDING_HOSTED_VM",
+    "pr290Round3": {
+      "dateLocal": "2026-12-06",
+      "status": "LOCAL_REGRESSION_PASS",
+      "historicBackend": "overlay2",
+      "nativeQualification": "PENDING_HOSTED_VM"
+    },
+    "pr290Round4": {
+      "dateLocal": "2026-12-06",
+      "status": "LOCALLY_ALIGNED_WITH_REBOOT_G3",
+      "failureRun": "47710229417",
+      "referencePullRequest": 289,
+      "referenceCommit": "d6d8efc8a81794ce7edc2dd87d96a53342ee7195",
+      "referenceSuccessfulRun": "47710221103",
+      "v5ManualSocketCheck": "tests/vm/g3/check-engine.py",
+      "localHarnessTests": {"passed": 73, "skipped": 1},
+      "localVlinePreflightTests": {"passed": 8, "skipped": 0},
+      "nativeQualification": "PENDING_HOSTED_VM"
+    },
     "runtimeApply": false
   },
   "leaseKernelTask63o": {

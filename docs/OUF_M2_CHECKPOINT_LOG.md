@@ -1132,3 +1132,42 @@ Ricalcolati 11 digest dell'installer a partire dai blob Git di `c80ae973`. La di
 ## 3 dicembre 2026 · chiusura degli import g3 nei wrapper R3
 
 Il plan `stop-38` su `c80ae973` si è fermato nel ramo nft di `operate.command` per un import g3 assente dalla consegna. Il candidato su `f45eb19d` aggiunge 13 blob alla distinta comune, ricavata dagli import dei sorgenti fissati. La verifica offline trova l'omissione nella distinta precedente e raggiunge `read_output` con nft simulato nella consegna nuova. Passano 74 test delle tre suite R3, con un caso netns riservato a Linux, gli otto test dei workflow manuali e `bash -n` sui quattro wrapper. [Generatore](../scripts/gen_r3_runbook_delivery.py) · [Test dei wrapper](../tests/test_r3_runbooks.py)
+
+## 6 dicembre 2026 · procedura di attivazione Semantic T2
+
+Verificati in locale i 13 binding dei book con profilo sintetico e i quattro
+pin SHA-256 pubblicati nel merge #283. La procedura per il 7 dicembre documenta
+profilo A2, preflight, avanzamento 41 e ritorno 42. GO e accettazione sul VPS
+restano da acquisire. [Procedura operatore](OUF_SEMANTIC_T2_ACTIVATION_20261207.md)
+
+## 6 dicembre 2026 · R-050 · preflight e confronto Gateway
+
+Il lettore non interattivo salva l'export APISIX in custodia root `0600`.
+Il confronto verifica la catena tra `APPLIED`, snapshot, ZIP e readback.
+Passano 15 test su fixture, inclusi digest errato, deriva delle rotte e
+risposte sensibili. Rimane il confronto con il readback del VPS.
+[Procedura](PROCEDURE_RILASCIO.md#25-chiudere-r-050-sulla-linea-3)
+
+## 6 dicembre 2026 · PR #289 · terza review del riavvio
+
+Le regressioni portabili riproducono `READINESS_NOT_UP` dopo la rotazione dei log
+e `RELEASE_JOURNAL_UNVERIFIED` con il journal compatto. Il candidato riusa la
+prova per CID e `StartedAt` e legge `Image` dal predecessore. Entrambe le prove
+passano con la correzione. La verifica con Docker Linux resta pendente.
+[Prove del riavvio](../tests/test_platform_restart.py)
+
+## 6 dicembre 2026 · PR #290 · regressioni G3 e comando V5
+
+La prova locale controlla la readiness di systemd, la scelta del backend e le due
+invocazioni documentate. Passano 72 test G3 e sette test V5, con un caso G3 riservato
+a Linux saltato. La prova degli scenari nella VM resta pendente.
+[Test del banco](../tests/test_g3_vm_harness.py) · [Registro](../releases/storage-functional-status-20261107.json)
+
+## 6 dicembre 2026 · PR #290 · allineamento al G3 della PR #289
+
+Il candidato locale riprende il banco e le sue regressioni da `d6d8efc8`, verde
+nel run `47710221103`. V5 usa `reboot` per il setup e `verify` insieme a
+`check-engine.py` per le letture manuali del motore di sito. Passano 73 test G3
+con uno skip e 8 test V5, compresa la verifica dei comandi del runbook.
+La qualifica in VM del candidato resta pendente.
+[Runbook V5](OUF_VLINE_ACTIVATION_20261206.md#preflight-in-sola-lettura) · [Registro](../releases/storage-functional-status-20261107.json)

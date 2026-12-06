@@ -2,7 +2,7 @@
 import hashlib
 import json
 import os
-from contextlib import contextmanager, nullcontext, redirect_stdout
+from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path, PurePosixPath
 import stat
@@ -11,19 +11,48 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 VM = Path(__file__).resolve().parent / "vm"
 sys.path.insert(0, str(VM))
-from harness import (LIVE_LIFECYCLE, MOUNTPOINTS, OFFLINE_CASES, offline_base, scenario_run,
-                     stage_semantic_t2_executor, stage_suite, wait_boot)
-from receipts import contract, evaluate, receipt, report
+from harness import (LIVE_LIFECYCLE, MOUNTPOINTS, SEMANTIC_T2, offline_base, scenario_run,
+                     stage_semantic_t2_executor, stage_suite, uses_site_engine, wait_boot)
+from receipts import contract, engine_observation, evaluate, receipt, report
 
 FIRST = "2989822c-c8a2-4dff-889d-985eeff83c2e"
 SECOND = "ec1cc147-9a25-4ccb-b947-6267a98d243c"
 
 
 class GuestCommandTests(unittest.TestCase):
+    def test_fixture_import_probes_the_same_cli_and_reports_stderr(self):
+        sys.path.insert(0, str(VM / "g3"))
+        self.addCleanup(sys.path.pop, 0)
+        from fixture_image import import_image
+
+        docker = ("/usr/local/bin/docker", "--host", "unix:///var/run/docker.sock")
+        ready = [*docker, "info"]
+        load_image = [*docker, "import", "-", "g3-vm-fixture:local"]
+        failure = subprocess.CalledProcessError(1, load_image, stderr=b"snapshotter refused import\n")
+        with (tempfile.TemporaryDirectory() as root,
+              patch("fixture_image.subprocess.check_output", return_value=b"tar stream"),
+              patch("fixture_image.subprocess.run") as run):
+            run.side_effect = subprocess.CalledProcessError(1, ready)
+            with self.assertRaises(subprocess.CalledProcessError):
+                import_image(root, "g3-vm-fixture:local", docker)
+            run.assert_called_once_with(ready, stdout=subprocess.DEVNULL, check=True, timeout=15)
+
+            run.reset_mock()
+            run.side_effect = [None, failure]
+            with self.assertRaises(subprocess.CalledProcessError) as raised:
+                import_image(root, "g3-vm-fixture:local", docker)
+            self.assertEqual(run.call_args_list, [
+                call(ready, stdout=subprocess.DEVNULL, check=True, timeout=15),
+                call(load_image, input=b"tar stream", stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                     check=True, timeout=30),
+            ])
+            self.assertIs(raised.exception, failure)
+            self.assertIn("snapshotter refused import", raised.exception.__notes__[0])
+
     def test_semantic_t2_executor_imports_runbooks_from_staged_library(self):
         with tempfile.TemporaryDirectory() as temp:
             destination = Path(temp)
@@ -913,6 +942,27 @@ class ReceiptTests(unittest.TestCase):
         self.assertIsNone(result["checks"]["post/A3-VM-JOB"])
         self.assertIn("MANCANTE", table.getvalue())
 
+    def test_semantic_t2_report_requires_matching_site_engine(self):
+        _, spec = contract(SEMANTIC_T2)
+        for phase in ("pre", "post"):
+            record = json.loads((self.root / f"{phase}.json").read_text())
+            self.write(phase, dict(record, scenario=SEMANTIC_T2, bootId=FIRST,
+                                   checks=dict.fromkeys(spec[phase], True)))
+        self.write("ssh-boots", {"pre": FIRST, "post": FIRST})
+        valid = {phase: engine_observation(FIRST) for phase in ("pre", "boot")}
+        wrong_boot = dict(valid, boot=engine_observation(SECOND))
+        wrong_version = dict(valid, boot=dict(valid["boot"], dockerVersion="1.0"))
+
+        self.assertTrue(uses_site_engine(SEMANTIC_T2))
+        for observations in (None, wrong_boot, wrong_version, valid):
+            with self.subTest(observations=observations), redirect_stdout(StringIO()):
+                if observations is not None:
+                    self.write("site-engine", observations)
+                expected = observations == valid
+                self.assertEqual(report(SEMANTIC_T2, self.root), expected)
+                result = json.loads((self.root / "result.json").read_text())
+                self.assertIs(result["checks"]["A4-VM-SITE-ENGINE"], expected)
+
 
 class BootWaitTests(unittest.TestCase):
     def setUp(self):
@@ -1037,7 +1087,7 @@ class G3ScenarioTests(unittest.TestCase):
         cls.scenario_module = scenario
 
     def test_failed_post_preserves_guest_receipt_and_ssh_observation(self):
-        scenario = "g3/nft-before-pointer-cas"
+        scenario = "g3/window-reboot-post-cas"
         _, spec = contract(scenario)
         pre = {"phase": "pre", "scenario": scenario, "bootId": FIRST,
                "versions": dict.fromkeys(("kernel", "systemd", "docker", "nft", "python"), "1.0"),
@@ -1045,10 +1095,13 @@ class G3ScenarioTests(unittest.TestCase):
         post = {"error": {"message": "G3_RECONCILE_OBSERVATION"}}
         snapshots = [{"bootId": FIRST}, {"bootId": SECOND}, {"bootId": SECOND, "supervisorState": "ACTIVE"}]
         probes = iter(snapshots)
+        engine_boots = iter((FIRST, SECOND))
         failure = subprocess.CalledProcessError(1, "post.sh")
 
         def ssh(*args, **kwargs):
             command = args[-1]
+            if "mountpoints-engine.sh verify" in command:
+                return SimpleNamespace(stdout=f"{next(engine_boots)} 29.8.1 464cd50 2.3.5\n".encode())
             if "sudo bash post.sh" in command:
                 self.assertEqual(json.loads(kwargs["input"]), pre)
                 raise failure
@@ -1063,18 +1116,28 @@ class G3ScenarioTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            with (patch("harness.guest", return_value=nullcontext((Mock(), 5))),
+            archive = root / "archive.tgz"
+            archive.write_bytes(b"engine fixture")
+            env = dict(VM_D042_ENGINE_ARCHIVE=str(archive), VM_D042_CONTAINERD_ARCHIVE=str(archive),
+                       VM_D042_CONTAINERD_SHA256=hashlib.sha256(archive.read_bytes()).hexdigest())
+            with (patch.dict(os.environ, env), patch("harness.checked_archive", return_value=archive),
+                  patch("harness.guest", return_value=nullcontext((Mock(), 5))),
                   patch("harness.wait_boot", side_effect=[FIRST, SECOND]),
-                  patch("harness.stage_delivery_checkout") as stage_checkout,
-                  patch("harness.hard_reset") as reset, patch("harness.run", side_effect=ssh)):
+                  patch("harness.stage_suite", return_value=""),
+                  patch("harness.hard_reset") as reset, patch("harness.run", side_effect=ssh) as run):
                 with self.assertRaises(subprocess.CalledProcessError) as raised:
                     scenario_run(scenario, root, root)
-                stage_checkout.assert_called_once()
+                commands = [invocation.args[-1] for invocation in run.call_args_list]
+                self.assertLess(commands.index("cd scenario && sudo bash mountpoints-engine.sh reboot"),
+                                commands.index("cd scenario && sudo bash pre.sh window-reboot-post-cas"))
                 reset.assert_called_once_with(root)
             self.assertIs(raised.exception, failure)
             self.assertEqual(json.loads((root / "post.json").read_bytes()), post)
             self.assertEqual(json.loads((root / "ssh-state.json").read_bytes()),
                              dict(zip(("pre", "boot", "post"), snapshots, strict=True)))
+            engine = json.loads((root / "site-engine.json").read_bytes())
+            self.assertEqual({phase: item["bootId"] for phase, item in engine.items()}, {"pre": FIRST, "boot": SECOND})
+            self.assertEqual({item["systemContainerdVersion"] for item in engine.values()}, {"2.3.5"})
 
     def test_reconcile_mismatch_is_written_to_failed_post_receipt(self):
         vm_scenario = self.scenario_module
@@ -1180,11 +1243,10 @@ class G3ScenarioTests(unittest.TestCase):
                 else:
                     contract(name)
                     ready.add(name)
-        self.assertLessEqual(OFFLINE_CASES, ready)
-        self.assertIn(MOUNTPOINTS, OFFLINE_CASES)
-        from harness import PINNED_ENGINE_CASES
-
-        self.assertCountEqual(matrix, (ready - OFFLINE_CASES) | PINNED_ENGINE_CASES)
+        self.assertIn(LIVE_LIFECYCLE, ready)
+        self.assertIn(MOUNTPOINTS, ready)
+        self.assertIn(SEMANTIC_T2, ready)
+        self.assertCountEqual(matrix, ready - {LIVE_LIFECYCLE})
 
     def test_feature_scenarios_prepare_the_cohort_once(self):
         vm = self.scenario_module
@@ -1253,8 +1315,11 @@ class G3ScenarioTests(unittest.TestCase):
                     self.assertEqual(args[:4], (*docker, "create"))
                     self.assertEqual(args[args.index("--runtime") + 1], runtime)
                 self.assertEqual(info, (*docker, "info", "--format", "{{.CgroupDriver}}"))
-                imported.assert_called_once_with([*docker, "import", "-", vm.IMAGE], input=b"image",
-                                                 stdout=subprocess.DEVNULL, check=True, timeout=30)
+                self.assertEqual(imported.call_args_list, [
+                    call([*docker, "info"], stdout=subprocess.DEVNULL, check=True, timeout=15),
+                    call([*docker, "import", "-", vm.IMAGE], input=b"image", stdout=subprocess.DEVNULL,
+                         stderr=subprocess.PIPE, check=True, timeout=30),
+                ])
                 vm.put.assert_called_once_with(root / "cids.json", cids)
                 self.assertEqual(cgroups, {role: f"/sys/fs/cgroup/system.slice/docker-{cid}.scope"
                                            for role, cid in cids.items()})
@@ -1518,19 +1583,95 @@ class G3ScenarioTests(unittest.TestCase):
         with patch.object(start.runpy, "run_path", side_effect=entry), patch.object(sys, "argv", []):
             start.driver("g3-window.py", ["apply", "start"])
 
-    def test_mountpoints_harness_rejects_bad_containerd_archive_before_boot(self):
+    def test_native_preflight_reports_the_missing_reader_cli(self):
+        import native_window as vm
+        import window_start as start
+
+        with tempfile.TemporaryDirectory() as temp:
+            site_cli = Path(temp) / "site-docker"
+            reader_cli = Path(temp) / "reader-docker"
+            site_cli.touch()
+
+            def entry(*_, **__):
+                try:
+                    os.path.samefile(site_cli, reader_cli)
+                except FileNotFoundError as error:
+                    self.assertEqual(vm.cli.reason(error), "WINDOW_EVIDENCE_FILENOTFOUNDERROR")
+                else:
+                    self.fail("the reader CLI should be missing")
+
+            stderr = StringIO()
+            with (patch.object(start.runpy, "run_path", side_effect=entry), patch.object(sys, "argv", []),
+                  redirect_stderr(stderr)):
+                start.driver("g3-window.py", ["--window", "window.json", "plan", "preflight"])
+            self.assertEqual(stderr.getvalue(), f"VM_PREFLIGHT_MISSING_FILE {str(reader_cli)!r}\n")
+
+    def test_g3_site_engine_selection_and_archive_requirements(self):
+        spec = json.loads((VM / "g3/scenario.json").read_text())
+        expected = {"governed-stop", "active-reboot", "same-boot-replacement", "adapter-switch-mountpoints",
+                    "adapter-switch-semantic-t2",
+                    "window-reboot", "window-reboot-signed", "window-reboot-post-cas", "window-live-lifecycle"}
+        self.assertEqual({case for case in spec["cases"] if uses_site_engine(f"g3/{case}")}, expected)
+        with patch.dict(os.environ, {}, clear=True), patch("harness.guest") as guest:
+            for case in expected:
+                with self.subTest(case=case):
+                    scenario = f"g3/{case}"
+                    reason = "VM_LIVE_FIXTURE_REQUIRED" if scenario == LIVE_LIFECYCLE else "VM_D042_ENGINE_ARCHIVE_REQUIRED"
+                    with self.assertRaisesRegex(ValueError, reason):
+                        scenario_run(scenario, Path("."), Path("."))
+            guest.assert_not_called()
+        self.assertFalse(uses_site_engine("r058/b"))
+
+    def test_historical_adapter_boot_ignores_site_archives(self):
+        with (patch.dict(os.environ, {"VM_D042_ENGINE_ARCHIVE": "unused.tgz"}),
+              patch("harness.checked_archive") as check_archive,
+              patch("harness.guest", side_effect=RuntimeError("reached guest")) as guest):
+            with self.assertRaisesRegex(RuntimeError, "reached guest"):
+                scenario_run("g3/adapter-switch-return", Path("."), Path("."))
+            check_archive.assert_not_called()
+            guest.assert_called_once_with(Path("."), Path("."))
+
+    def test_runtime_selects_runc_for_each_guest_engine(self):
+        import shutil
+
+        bash = shutil.which("bash")
+        if bash is None:
+            self.skipTest("requires Bash")
+        runtime = (VM / "g3/runtime.sh").read_text()
+        engine = (VM / "g3/mountpoints-engine.sh").read_text()
+        self.assertIn("-C /usr/local/bin", engine)
+        self.assertIn("docker/docker-proxy docker/runc", engine)
+        self.assertIn("ln -sT /usr/local/bin/docker /usr/bin/docker", engine)
+        docker_unit = engine.split("cat > /etc/systemd/system/docker.service", 1)[1].split("\nEOF\n", 1)[0]
+        self.assertIn("\nType=notify\n", docker_unit)
+        for installed, command, path in (("true", "/usr/local/bin/runc", "/missing"),
+                                         ("false", "runc", "/usr/sbin:/usr/bin:/sbin:/bin")):
+            with self.subTest(pinned=installed):
+                intercept = (f'test() {{ {installed}; }}; '
+                             'exec() { printf "%s\\n" "$PATH" "$@"; exit; }; export PATH=/missing\n')
+                run = subprocess.run([bash, "-s", "--", "--version"], input=intercept + runtime,
+                                     capture_output=True, text=True, check=True)
+                self.assertEqual(run.stdout.splitlines(), [path, command, "--version"])
+
+    def test_d042_cases_validate_containerd_and_require_initlayer_before_boot(self):
         with tempfile.TemporaryDirectory() as temp:
             work = Path(temp)
             docker = work / "docker.tgz"
             docker.write_bytes(b"engine")
             containerd = work / "containerd.tgz"
-            containerd.write_bytes(b"altered")
             env = {"VM_D042_ENGINE_ARCHIVE": str(docker), "VM_D042_CONTAINERD_ARCHIVE": str(containerd),
-                   "VM_D042_CONTAINERD_SHA256": hashlib.sha256(b"original").hexdigest()}
-            with patch.dict(os.environ, env), patch("harness.guest") as guest, \
+                   "VM_D042_CONTAINERD_SHA256": hashlib.sha256(b"original").hexdigest(),
+                   "VM_D042_INITLAYER": str(work / "missing-initlayer")}
+            with patch.dict(os.environ, env, clear=True), patch("harness.guest") as guest, \
                     patch("harness.DOCKER_29_SHA256", hashlib.sha256(b"engine").hexdigest()):
-                with self.assertRaisesRegex(ValueError, "VM_D042_CONTAINERD_ARCHIVE_HASH"):
-                    scenario_run(MOUNTPOINTS, work, work)
+                for scenario in (MOUNTPOINTS, SEMANTIC_T2):
+                    with self.subTest(scenario=scenario):
+                        containerd.write_bytes(b"altered")
+                        with self.assertRaisesRegex(ValueError, "VM_D042_CONTAINERD_ARCHIVE_HASH"):
+                            scenario_run(scenario, work, work)
+                        containerd.write_bytes(b"original")
+                        with self.assertRaisesRegex(FileNotFoundError, "missing-initlayer"):
+                            scenario_run(scenario, work, work)
                 guest.assert_not_called()
 
     def test_adapter_switch_delivery_uses_pinned_controllers(self):

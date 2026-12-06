@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+export PATH=/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 status=$(systemctl is-system-running --wait) || test "$status" = degraded
 if [[ -f /var/lib/g3-vm/live_lifecycle.py ]]; then
     exec python3 -I -B /var/lib/g3-vm/live_lifecycle.py observe

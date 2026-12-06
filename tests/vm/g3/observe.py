@@ -76,12 +76,12 @@ def nft_states(*tables):
 
 def cohort():
     cids = load(ROOT / "cids.json")
-    rows = json.loads(command("docker", "inspect", *(cids[role] for role in ROLES)))
-    return {role: {"id": row["Id"], "status": row["State"]["Status"],
-                   "running": row["State"]["Running"], "pid": row["State"]["Pid"],
-                   "startedAt": row["State"]["StartedAt"], "runtime": row["HostConfig"]["Runtime"],
-                   "restart": row["HostConfig"]["RestartPolicy"]["Name"]}
-            for role, row in zip(ROLES, rows, strict=True)}
+    fields = ("id", "status", "running", "pid", "startedAt", "runtime", "restart")
+    template = ('[{{json .Id}},{{json .State.Status}},{{json .State.Running}},{{json .State.Pid}},'
+                '{{json .State.StartedAt}},{{json .HostConfig.Runtime}},{{json .HostConfig.RestartPolicy.Name}}]')
+    rows = command("docker", "inspect", "--type", "container", "--format", template,
+                   *(cids[role] for role in ROLES)).splitlines()
+    return {role: dict(zip(fields, json.loads(row), strict=True)) for role, row in zip(ROLES, rows, strict=True)}
 
 
 def supervisor_state():

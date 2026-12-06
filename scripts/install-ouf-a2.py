@@ -413,17 +413,17 @@ class Arguments(argparse.ArgumentParser):
         raise ValueError("INSTALL_ARGUMENTS_REQUIRED")
 
 
-def main():
+def main(argv=None):
     parser = Arguments(description=__doc__, allow_abbrev=False)
     parser.add_argument("mode", choices=("bootstrap", "plan", "apply"))
-    parser.add_argument("profile", type=Path)
+    parser.add_argument("profile")
     parser.add_argument("--plan-sha256")
-    args = parser.parse_args()
-    check(args.mode == "plan" or re.fullmatch("[0-9a-f]{64}", args.plan_sha256 or ""),
-          "INSTALL_PLAN_SHA256_REQUIRED")
+    args = parser.parse_args(argv)
+    check(args.profile, "INSTALL_ARGUMENTS_REQUIRED")
+    check(args.mode == "plan" or re.fullmatch("[0-9a-f]{64}", args.plan_sha256 or ""), "INSTALL_PLAN_SHA256_REQUIRED")
     check(hasattr(os, "geteuid") and os.geteuid() == 0 and sys.flags.isolated, "ROOT_ISOLATED_REQUIRED")
     os.umask(0o077)
-    files = inspect(args.profile)
+    files = inspect(Path(args.profile))
     spec = manifest(files)
     stamp = sha(json.dumps(spec, sort_keys=True, separators=(",", ":")).encode())
     print(json.dumps({"files": spec, "planSha256": stamp}, indent=2))
@@ -431,7 +431,7 @@ def main():
         return
     check(args.plan_sha256 == stamp, "INSTALL_PLAN_DRIFT")
     with installation_lock():
-        files = inspect(args.profile)
+        files = inspect(Path(args.profile))
         check(manifest(files) == spec, "INSTALL_PLAN_DRIFT")
         install(files, spec)
     print("OUF_A2_INSTALLED")
@@ -442,7 +442,7 @@ if __name__ == "__main__":
         main()
     except (OSError, KeyError, TypeError, ValueError, subprocess.CalledProcessError) as error:
         reason = str(error) if isinstance(error, ValueError) else ""
-        if not re.fullmatch("[A-Z][A-Z0-9_]+", reason):
-            reason = "INSTALL_INPUT_OR_IO_UNPROVEN"
-        print(json.dumps({"status": "HELD", "reason": reason}))
+        reason = reason if re.fullmatch("[A-Z][A-Z0-9_]+", reason) else "INSTALL_INPUT_OR_IO_UNPROVEN"
+        usage = {"INSTALL_ARGUMENTS_REQUIRED": "ARGUMENTS_REQUIRED_OR_INVALID", "INSTALL_PLAN_SHA256_REQUIRED": "APPROVED_PLAN_SHA256_REQUIRED"}
+        print(json.dumps({"state" if reason in usage else "status": "HELD", "reason": usage.get(reason, reason)}))
         sys.exit(2)
