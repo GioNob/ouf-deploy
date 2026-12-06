@@ -137,8 +137,8 @@ Usare percorsi assoluti. Dalla postazione che custodisce il profilo:
 
 Sul VPS, in una shell Bash con privilegi di root, usare lo stesso percorso di
 staging e lo SHA-256 calcolato prima della copia. `<profilo-vps>` è il percorso
-in custodia root del JSON di input. Il primo blocco prepara il profilo e
-stampa il `plan` dell'installer.
+in custodia root del JSON di input. Eseguire prima il plan e sottoporre a
+review azioni, hash, permessi `before` e `after` e `planSha256`.
 
 ```bash
 (
@@ -170,10 +170,14 @@ VPS, usare lo stesso clone, commit e profilo.
 ```bash
 (
   set -euo pipefail
-  cd -- '<clone-deploy-vps>'
-  test "$(git rev-parse HEAD)" = '<commit>'
-  /usr/bin/python3 -I -B scripts/install-ouf-a2.py apply '<profilo-vps>' \
-    --plan-sha256 '<sha256-plan-installer-approvato>' </dev/null
+  checkout='<clone-deploy-vps>'
+  commit='<commit>'
+  profilo='<profilo-vps>'
+  plan_sha='<sha256-piano-approvato>'
+
+  cd -- "$checkout"
+  test "$(git rev-parse HEAD)" = "$commit"
+  /usr/bin/python3 -I -B scripts/install-ouf-a2.py apply "$profilo" --plan-sha256 "$plan_sha" </dev/null
 )
 ```
 

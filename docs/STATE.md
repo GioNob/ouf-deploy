@@ -24,6 +24,15 @@ anche dopo la rotazione dei log. La proiezione Docker include l’`Image` necess
 a verificare il journal compatto. Le regressioni portabili passano. La prova Docker
 nativa resta da eseguire su Linux. [Riavvio governato](OUF_PLATFORM_RESTART.md)
 
+## Sprint 03 · PR #290 · banco G3
+
+Il candidato locale riprende runner, workflow e regressioni G3 dalla PR #289
+(`d6d8efc8`), verde nel run `47710221103`. Il runner seleziona il motore per
+scenario. V5 nel guest usa l'interfaccia `reboot`/`verify` del motore di sito e
+mantiene la verifica dei proprietari dei socket con `check-engine.py`. Passano le
+suite locali dell'harness e di V5. La qualifica in VM della PR #290 resta pendente.
+[Runbook V5](OUF_VLINE_ACTIVATION_20261206.md#preflight-in-sola-lettura)
+
 ## Sprint 03/task-89 · stop parziale Semantic T2
 
 Per il run 47090705786 l'owner ha riportato `RENEWAL_TIMEOUT` allo stop compensativo. Sulla testa 38 l'adapter è rimasto vivo all'epoca 41, con southbound fallito e lease `QUIESCED/false`. Il candidato locale aggiunge il dispatch manuale `direction=compensate` con review protetta e ricevuta richiesta dal ritorno. Il cutover resta `HELD` in attesa di installazione, letture correnti e riconciliazione in esercizio. [Procedura di ritorno](PROCEDURE_RILASCIO.md#semantic-t2--riconciliare-lo-stop-parziale-prima-del-ritorno)
