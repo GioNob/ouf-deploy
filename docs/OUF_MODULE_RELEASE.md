@@ -262,7 +262,7 @@ Comporre le proprietà nella configurazione Spring privata revisionata. Nelle pr
 
 Revisionare la versione di `ops/source-api-rate-quota.sql` corrispondente all'immagine Gateway. La quota richiede un owner dedicato e i grant `USAGE` sullo schema ed `EXECUTE` sulle funzioni previste per il ruolo dell'adattatore. Verificare con l'owner database schema, funzioni, owner e grant prima dell'apply. Montare il conninfo privato nel solo adattatore con pin di contenuto. Conservare il riferimento all'approvazione e all'esito della verifica.
 
-**Domanda aperta.** Quale mandato database applica lo SQL revisionato della quota? [Il lettore PostgreSQL](../tools/module_release/postgres.py) ispeziona il database e verifica le transizioni dei moduli. Le operazioni di [analysis mandate](../tools/analysis_mandate_deploy/rollback_window.py) applicano script fissi di recinzione MCP. [L'esecutore SQL Semantic](../tools/privileged_executor/semantic_database.py) usa l'inventario delle migrazioni Semantic. Nessuno di questi ingressi offre un mandato per lo SQL della quota Gateway e i relativi grant.
+L'operazione `source-api-quota` usa il mandato dedicato e lo SQL fissato per digest. Il plan legge il catalogo. Approvare `apply` per il digest del piano e verificare la ricevuta prima dell'installazione dell'adattatore. [Prerequisiti, esiti e riconciliazione](OUF_SOURCE_API_QUOTA.md)
 
 ## Verticale mockup
 
