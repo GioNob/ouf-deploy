@@ -14,8 +14,8 @@ param(
     [ValidateRange(16, 16384)][int]$DiskGiB = 200,
     [ValidateRange(30, 7200)][int]$SshTimeoutSeconds = 1800,
     [ipaddress]$GuestIpAddress,
-    [string]$Ssh = 'ssh.exe',
-    [string]$SshKeygen = 'ssh-keygen.exe'
+    [string]$Ssh = (Join-Path $env:SystemRoot 'System32\OpenSSH\ssh.exe'),
+    [string]$SshKeygen = (Join-Path $env:SystemRoot 'System32\OpenSSH\ssh-keygen.exe')
 )
 
 $ErrorActionPreference = 'Stop'
@@ -51,8 +51,8 @@ if ((Get-FileHash -LiteralPath $image -Algorithm SHA512).Hash -ne $ExpectedSha51
 }
 $QemuImg = (Get-Command -Name $QemuImg -CommandType Application).Source
 $Oscdimg = (Get-Command -Name $Oscdimg -CommandType Application).Source
-$Ssh = (Get-Command -Name $Ssh -CommandType Application).Source
-$SshKeygen = (Get-Command -Name $SshKeygen -CommandType Application).Source
+$Ssh = (Get-Command -Name $Ssh -CommandType Application | Select-Object -First 1).Source
+$SshKeygen = (Get-Command -Name $SshKeygen -CommandType Application | Select-Object -First 1).Source
 Import-Module Hyper-V
 $null = Get-VMSwitch -Name $SwitchName
 if (Get-VM | Where-Object Name -eq $VmName) { throw 'Hyper-V already has a VM with this name.' }
@@ -154,6 +154,8 @@ Host $alias
 }
 
 Invoke-A5Native $QemuImg @('convert', '-f', 'qcow2', '-O', 'vhdx', '-o', 'subformat=dynamic', $image, $disk)
+# qemu-img writes a sparse file; Hyper-V refuses to resize sparse VHDX (0xC03A001A).
+Invoke-A5Native (Join-Path $env:SystemRoot 'System32\fsutil.exe') @('sparse', 'setflag', $disk, '0')
 $size = $DiskGiB * 1GB
 $minimum = (Get-VHD -Path $disk).Size
 if ($size -lt $minimum) { throw 'Requested capacity is smaller than the cloud image virtual disk.' }
