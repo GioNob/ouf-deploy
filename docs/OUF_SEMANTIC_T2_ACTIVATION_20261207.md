@@ -5,13 +5,19 @@ il ritorno su 42 riusa lo stesso CID di #75 e la coppia R3 della 40. V27 e V28
 committate restano nel database. Prima della firma, il piano di ritorno può
 proporre la 40 se A2 riconcilia gli effetti già registrati.
 
-**Finestra da autorizzare.** Il documento GO del 6 dicembre è stato scritto prima
-delle qualifiche. La sera del 6 dicembre G3 (40→41→42) e D-080 (#75 dopo V27/V28
-con scritture T2, PR #282/#283) risultano verdi, e la review indipendente ha dato
-GO. Prima di aprire, il custode deve avere la chiusura del ritorno 39, le ricevute
+**Finestra da autorizzare.** Il GO tecnico è dato dalle run CI [G3 47686690102][g3]
+(40→41→42) e [D-080 47680645644][d080] (#75 dopo V27/V28 con scritture T2,
+PR #282/#283). Il riferimento alla review indipendente è custodito nel fascicolo
+privato di handoff, fuori dal repository. Il documento del 6 dicembre registra
+il NO-GO di allora e i prerequisiti della finestra.
+[Decisione del 6 dicembre e prove richieste](OUF_SEMANTIC_T2_GO_20261206.md)
+
+Prima di aprire, il custode deve avere la chiusura del ritorno 39, le ricevute
 D-115 della 40, la consegna T2 ammessa, il profilo A2 installato, i reviewer
 abilitati e una finestra approvata con tempo sufficiente per eseguire il ritorno.
-[Decisione GO e prove richieste](OUF_SEMANTIC_T2_GO_20261206.md)
+
+[g3]: https://github.com/GioNob/ouf-deploy/actions/runs/47686690102/job/146199702353
+[d080]: https://github.com/GioNob/ouf-deploy/actions/runs/47680645644
 
 Eseguire i blocchi in Bash dopo aver valorizzato i segnaposto dal fascicolo
 privato. I risultati grezzi, i percorsi di sito, i digest di sito e gli estratti
@@ -187,10 +193,13 @@ coincida con la testa protetta `main` prima di preparare il profilo e di aprire
 la finestra. Se è avanzata, serve revisione della nuova testa e un profilo
 allineato a quella revisione. Un candidato di book con byte diversi richiede
 una PR approvata, la qualifica dei nuovi byte e il nuovo SHA del merge.
+Con `origin` SSH, usare credenziali già disponibili alla sessione e la host key
+già approvata e registrata nel `known_hosts` usato da OpenSSH.
 
 ```bash
 set -euo pipefail
 export GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never GH_PROMPT_DISABLED=1
+export GIT_SSH_COMMAND='ssh -o BatchMode=yes -o StrictHostKeyChecking=yes'
 repo=GioNob/ouf-deploy
 deploy_clone='/c/dev/ouf/<clone-deploy>'
 artifact_commit=3ebfbf25ad6aa4a659d1a6a6882dbfb9a13fcd64
@@ -671,24 +680,30 @@ gh api "repos/$repo/actions/runs/$run/pending_deployments" \
 | Approva `migrate <digest>` quando presente | Confrontare delta residuo V27/V28, OID, prefisso e checksum Flyway, prova D-080 e mandato residuo. Verificare gli script effettivamente committati prima della firma. Se il job è saltato, riconciliare il prefisso già applicato e il motivo attestato dal piano. |
 | Approva `sign <digest>` | Il singolo job governa `issue-41` → `upgrade-41` → `start-41`, poi USR1, readiness, sonda C e readback finale. Verificare scope, digest del payload, `supersedes` della 40 e coppia R3 preservata. La review copre anche gli effetti successivi della fase `sign`. |
 | Verifica USR1 e `Started` | Richiedere ricevute di issue, upgrade, start, signal e probe, R3 41/lease attivo, readiness `UP` e `C_PROBE_PASSED`. Verificare Java sulla stessa generazione del claim USR1. Per altri moduli Java entrati in una nuova generazione durante la finestra, verificare nel journal del rispettivo owner l'USR1 e il `Started` di quella generazione. |
-| Approva `proof <digest>` e prova il chatbot | Con `sign` concluso, approvare il digest del risultato e inviare dal chatbot la discovery concordata con lo stesso soggetto, chiave di idempotenza e fingerprint del profilo `queue.proof`. Attendere `SUCCEEDED`, verificare candidato e provenienza attesi e custodire `worker-proof`. La richiesta esatta e i riferimenti vengono dal proprietario della prova. |
 
 Usare questo blocco root per leggere una transizione con firma conclusa.
-`journal_run` è il run che possiede i claim effettivi. In caso di ripresa
-usare il run originario riconciliato e `result_run` del run che chiude l'esito.
+Impostare `journal_run` al run che possiede `issue.receipt` e `upgrade.receipt`,
+`effects_run` a quello che possiede start, USR1 e probe e `result_run` a quello
+che contiene `result`. Nel percorso normale i tre ID coincidono. Dopo il
+recupero di uno start fallito, usare il run originario per `journal_run` e
+il run di ripresa riuscito per `effects_run` e `result_run`.
+Per il ritorno diretto alla 40, impostare `journal_run` come `effects_run`.
 Il filtro dei log emette il solo esito `JAVA_STARTED` dalla generazione
 registrata. La prova chatbot è una verifica funzionale separata.
 
 ```bash
 set -euo pipefail
 umask 077
-journal_run='<run-che-possiede-i-claim>'
+journal_run='<run-di-issue-e-upgrade>'
+effects_run='<run-di-start-usr1-e-probe>'
 result_run='<run-che-chiude-lesito>'
 head=41 # 42 dopo la firma della 41, 40 solo per il ritorno prima della firma
 expected_cid='<cid-T2-o-CID-75-originario-per-42>'
 p=/opt/ouf-a2/profile.json
-d="/opt/ouf-a2/state/$journal_run"
-result="/opt/ouf-a2/state/$result_run/result"
+state=/opt/ouf-a2/state
+issuance="$state/$journal_run"
+effects="$state/$effects_run"
+result="$state/$result_run/result"
 site=$(jq -er .semanticT2Base.books.site.path "$p")
 socket=$(jq -er .docker.socket "$site")
 docker=$(jq -er .docker.path "$site")
@@ -697,20 +712,21 @@ r3=/usr/local/libexec/ouf-readers/r3
 reader=(sudo -n /usr/bin/python3.13 -I -B)
 if (( head != 40 )); then
   jq -e --argjson head "$head" '.result.sequence == $head and .result.decision == "OPERATE"
-    and .result.status == "SEMANTIC_PROVIDER_OPERATION_AUTHORIZATION_ISSUED"' "$d/issue.receipt"
+    and .result.status == "SEMANTIC_PROVIDER_OPERATION_AUTHORIZATION_ISSUED"' \
+    "$issuance/issue.receipt"
   jq -e --argjson head "$head" '.result.versionAfter == $head
-    and .result.status == "SEMANTIC_PROVIDER_R3_UPGRADED_WAITING"' "$d/upgrade.receipt"
+    and .result.status == "SEMANTIC_PROVIDER_R3_UPGRADED_WAITING"' "$issuance/upgrade.receipt"
 fi
 jq -e --argjson head "$head" '.result.lastObservation.authorization.sequence == $head
-  and .result.status == "SEMANTIC_PROVIDER_R3_STARTED"' "$d/start.receipt"
+  and .result.status == "SEMANTIC_PROVIDER_R3_STARTED"' "$effects/start.receipt"
 jq -e --slurpfile profile "$p" '
   ([.result.lastObservation.candidates[].cid] | sort) == ($profile[0].roleCids | sort)
-' "$d/start.receipt"
-jq -e '.result.sent == 1' "$d/signal.receipt"
-jq -e '.result.status == "C_PROBE_PASSED"' "$d/probe.receipt"
+' "$effects/start.receipt"
+jq -e '.result.sent == 1' "$effects/signal.receipt"
+jq -e '.result.status == "C_PROBE_PASSED"' "$effects/probe.receipt"
 jq -e '.ingress == "VERIFIED" and .readiness == "UP" and .probe == "C_PROBE_PASSED"' "$result"
-pid=$(jq -er .pid "$d/signal.claim")
-since=$(jq -er .startedAt "$d/signal.claim")
+pid=$(jq -er .pid "$effects/signal.claim")
+since=$(jq -er .startedAt "$effects/signal.claim")
 fmt='{{.Id}} {{.State.Status}} {{.State.Pid}} {{.State.StartedAt}}'
 test "$("${engine[@]}" inspect --format "$fmt" "$expected_cid")" = \
   "$expected_cid running $pid $since"
@@ -730,7 +746,14 @@ jq -se --argjson head "$head" '
 ' <<< "$status"
 ```
 
-Per la chiusura forward verificare anche la prova con il run approvato.
+Per il forward, dopo `sign` e il readback sopra, l'operatore riapre
+l'ammissione MCP per l'enqueue della sola discovery di prova autorizzata.
+Con l'enqueue abilitato, approvare `proof <digest>` sul risultato di `sign`
+e inviare subito dal chatbot la richiesta concordata, con lo stesso soggetto,
+chiave di idempotenza e fingerprint del profilo `queue.proof`. Il proprietario
+della prova fornisce la richiesta esatta e i riferimenti. Attendere `SUCCEEDED`,
+verificare candidato e provenienza attesi e custodire `worker-proof` del run
+approvato.
 
 ```bash
 set -euo pipefail
