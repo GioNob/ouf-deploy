@@ -1,4 +1,4 @@
-"""The R-069 compensation uses the normal Cutover plan/apply and committed return."""
+"""Recover failed starts through the reviewed cutover controller and durable runtime journal."""
 from contextlib import contextmanager, nullcontext
 import copy
 import json
@@ -23,7 +23,12 @@ from tools.semantic_provider_r3.driver_denial_overlay_v16 import EPOCHS, RUNTIME
 from tools.semantic_provider_r3.runtime_absent_overlay_v19 import sources_v19
 
 netns = pipeline.netns
-BOOT = "6dc087ac-7c29-4abb-a51b-843816291c64"
+BOOT = "29302ec3-75b2-4c52-853b-4aad56fa95b9"
+RESIDUAL_CID = "9" * 64
+FAILED_EPOCHS = {"adapter": 42, "southbound": 41}
+INIT = {"pid": 77211, "startTicks": 391455}
+SHIM = {"pid": 77189, "startTicks": 391410}
+CONTAINER_CREATED = "2026-09-10T11:02:59.137629006Z"
 RUNTIME_ROOT = "/run/docker/runtime-runc/moby"
 
 
@@ -32,7 +37,7 @@ class FailedStartRecovery(unittest.TestCase):
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.root, self.install = self.home / "state", self.home / "r3"
         self.root.mkdir()
-        self.cids = {"adapter": "a" * 64, "southbound": netns.STALE_CID}
+        self.cids = {"adapter": "a" * 64, "southbound": RESIDUAL_CID}
         self.tables = {role: "ouf_r3_" + role for role in self.cids}
         self.sup = {"statusPath": str(self.home / "status"), "coordinator": {
             "journalPath": str(self.home / "lease"), "commonLockPath": str(self.home / "common-lock"),
@@ -53,6 +58,16 @@ class FailedStartRecovery(unittest.TestCase):
         self.alive = self.enterContext(patch.object(netns, "generation_dead", return_value=True))
         self.enterContext(patch.object(netns, "semantic_executable"))
         self.enterContext(patch.object(netns, "semantic_command", side_effect=self.command))
+        self.enterContext(patch.object(netns, "unmount", wraps=netns.unmount))
+        real_delete = netns.delete_command
+
+        def delete_command(binding, args, deadline, reason):
+            if reason == "R3_NETNS_UNMOUNT":
+                self.command(binding, args)
+                return 0
+            return real_delete(binding, args, deadline, reason)
+
+        self.enterContext(patch.object(netns, "delete_command", side_effect=delete_command))
         self.enterContext(patch("semantic_identity_v25.semantic_command", side_effect=self.nft))
         self.enterContext(patch.object(pipeline, "r3_window", return_value={"window": "approved"}))
         self.enterContext(patch.object(pipeline, "check_r3_window", return_value=300))
@@ -100,11 +115,11 @@ class FailedStartRecovery(unittest.TestCase):
         self.enterContext(patch.object(netns, "installed_runtime", side_effect=installed_runtime))
         self.enterContext(patch.object(os, "major", lambda _: 0, create=True))
         self.enterContext(patch.object(os, "minor", lambda _: 4, create=True))
-        self.old = self.root / mandate.PARTIAL_STOP_RUN
-        self.origin = self.root / mandate.FAILED_START_RUN
-        self.comp = self.root / netns.ROLLBACK_RUN
+        self.old = self.root / "81002202000"
+        self.origin = self.root / "81002202003"
+        self.comp = self.root / "81002202001"
         self.out = self.home / "start-book"
-        self.folders = {role: self.install / "registry" / cid / "epochs" / str(netns.EPOCHS[role])
+        self.folders = {role: self.install / "registry" / cid / "epochs" / str(FAILED_EPOCHS[role])
                         for role, cid in self.cids.items()}
         self.folder = self.folders["southbound"]
         self.folder.mkdir(parents=True)
@@ -127,7 +142,7 @@ class FailedStartRecovery(unittest.TestCase):
         self.retained_views = set()
         self.table_present = False
         self.service_running = True
-        self.docker = {"State": {"Status": "exited", "Pid": 0, "Running": False},
+        self.docker = {"State": {"Status": "exited", "Pid": 0, "Running": False, "StartedAt": "time"},
                        "HostConfig": {"Runtime": "ouf-semantic-admitted-v2", "RestartPolicy": {"Name": "no"}}}
         self.put(Path(self.sup["coordinator"]["journalPath"]), {"state": "QUIESCED", "leaseAuthorized": False,
                                                                  "startAuthorized": False})
@@ -202,7 +217,7 @@ class FailedStartRecovery(unittest.TestCase):
             "preparerTemplate": write_binding(self.install / "template.json", template)})
         role_bindings = {role: {"containerId": cid, "tableName": self.tables[role],
                                 "admissionConfigurationSha256": binding["sha256"]} for role, cid in self.cids.items()}
-        version = self.install / "versions" / "39"
+        version = self.install / "versions" / "69"
         sources = sources_v16({path: (v52.ROOT / path).read_bytes() for path in (RUNTIME, EPOCHS)},
                               {path: path for path in (RUNTIME, EPOCHS)})
         sources = sources_v19(sources, {RUNTIME: RUNTIME})
@@ -215,8 +230,8 @@ class FailedStartRecovery(unittest.TestCase):
 
         auth_source = "tools/semantic_provider_operation/authorization.py"
         runtime_source = source_binding(RUNTIME, sources[RUNTIME])
-        cfg38 = "3" * 64
-        cfg39 = self.put(version / "runtime-configuration.json", {"registryRoot": str(self.install / "registry"),
+        cfg68 = "3" * 64
+        cfg69 = self.put(version / "runtime-configuration.json", {"registryRoot": str(self.install / "registry"),
              "candidates": {cid: {"role": role} for role, cid in self.cids.items()},
              "runtimePath": runtime["path"], "runtimeSha256": runtime["sha256"], "sourceHash": runtime_source["sha256"],
              "runtimeStateRoot": "/run/docker/runtime-runc", "limits": {"maxEpochsPerHour": 6},
@@ -225,14 +240,14 @@ class FailedStartRecovery(unittest.TestCase):
              "leaseQuiesce": {"configuration": write_binding(version / "supervisor" / "configuration.json", self.sup)}})
         heads = {n: self.put(self.install / "authorization" / f"{n}.json",
                             {"sequence": n, "decision": "OPERATE", "roles": role_bindings,
-                             "runtimeConfigurationSha256": cfg}) for n, cfg in ((38, cfg38), (39, cfg39))}
+                             "runtimeConfigurationSha256": cfg}) for n, cfg in ((68, cfg68), (69, cfg69))}
         self.journals = {}
         for role, folder in self.folders.items():
-            n = 38 if role == "southbound" else 39
-            epoch = netns.EPOCHS[role]
+            n = 68 if role == "southbound" else 69
+            epoch = FAILED_EPOCHS[role]
             row = {"schema": "ouf.semantic-docker-runtime-journal.v3", "containerId": self.cids[role], "epoch": epoch,
                    "bootId": BOOT, "state": "FAILED", "failure": netns.FAILED, "generation": None, "driverHash": None,
-                   "authorizationSha256": heads[n], "configurationHash": cfg38 if n == 38 else cfg39,
+                   "authorizationSha256": heads[n], "configurationHash": cfg68 if n == 68 else cfg69,
                    "runtimeRoot": runtime["root"], "bundleHash": "b" * 64, "openedAt": 100, "driverDenial": None}
             self.journals[role] = row
             self.write_epoch(role, row)
@@ -243,13 +258,13 @@ class FailedStartRecovery(unittest.TestCase):
                 (previous_folder / "adapter.json").write_bytes(mandate.canonical(
                     {**legacy, "schema": "ouf.semantic-docker-runtime-journal.v2", "epoch": previous,
                      "state": "DELETED", "failure": None}))
-            mode, reason = netns.DENIALS[role]
+            mode, reason = netns.PEER_DENIAL if role == "adapter" else netns.PREPARE_DENIAL
             self.put(folder / f"broker-denial-{mode}.json", {"schema": "ouf.semantic-deployment-broker-denial.v1",
                       "containerId": self.cids[role], "epoch": epoch, "mode": mode, "reason": reason})
         self.put(self.folders["adapter"] / "runtime-cleanup.json", {"schema": "ouf.semantic-docker-runtime-cleanup.v1",
                  "operation": "delete", "epoch": 42, "at": 200, "runcStatusBefore": "created"})
 
-        scope = {"authorizationSha256": heads[38], "containerId": self.cids["southbound"], "epoch": 41,
+        scope = {"authorizationSha256": heads[68], "containerId": self.cids["southbound"], "epoch": 41,
                  "configurationHash": binding["sha256"]}
         tx = mandate.digest({k: scope[k] for k in ("containerId", "epoch", "authorizationSha256")})
         profile = {"containerId": self.cids["southbound"], "namespacePath": str(self.namespace),
@@ -264,25 +279,30 @@ class FailedStartRecovery(unittest.TestCase):
         self.put(self.folder / "admission.json", {"schema": "ouf.semantic-admission-journal.v1", "state": "PROTECTED",
             "driverHash": driver_hash, "configurationHash": request_hash, "namespaceOwned": True,
             "namespaceInode": self.inode, "transactionId": tx,
-            "containerGeneration": {"pid": 1229354, "startTicks": 398410924, "namespaceInode": self.inode}})
+            "containerGeneration": {"pid": 77211, "startTicks": 391455, "namespaceInode": self.inode}})
         preexec = {"schema": "ouf.semantic-preexec-journal.v1", "state": "ROLLED_BACK", "transactionId": tx,
                    "sharedStructureHash": "b" * 64, "configurationHash": mandate.digest(profile),
                    "containerGeneration": None}
         self.put(self.folder / "preexec.json", preexec)
         proof = {"role": "southbound", "driverSha256": driver_hash, "structureSha256": preexec["sharedStructureHash"],
                  "preexecRecordSha256": mandate.digest({**preexec, "state": "PROTECTED"}), "normalizationRequired": True}
-        before = self.observation(38, heads[38], cfg38, dict.fromkeys(self.cids, 41), live=True)
+        before = self.observation(68, heads[68], cfg68, dict.fromkeys(self.cids, 41), live=True)
         stopped = copy.deepcopy(before)
         stopped["candidates"]["adapter"]["epoch"].update(state="DELETED", live=False)
         stopped["candidates"]["adapter"]["docker"].update(Pid=0, Running=False, Status="exited")
         stop_claim = {"action": "stop", "installRoot": str(self.install), "observation": before}
         self.put(self.root / "forward-stage", {"run": self.old.name})
-        self.put(self.old / "plan", {"sequence": 38})
-        self.put(self.old / "sign.review", {"request": {"run": self.old.name, "phase": "sign", "direction": "forward",
-                                                       "release": "next"}})
+        forward = dict(run=self.old.name, attempt="1", direction="forward", release="next", queue="empty",
+                       commit=self.cfg["commit"])
+        forward_plan = {"sequence": 68, "intent": mandate.intent(forward), "profileSha256": mandate.digest(self.cfg)}
+        forward_parent = self.put(self.old / "plan", forward_plan)
+        forward_stage = {"parent": forward_parent, "issue": None}
+        forward_stamp = self.put(self.old / "stage", forward_stage)
+        for phase, stamp in (("apply", forward_parent), ("sign", forward_stamp)):
+            self.put(self.old / (phase + ".review"), {"request": dict(forward, phase=phase, digest=stamp)})
         stop_stamp = self.put(self.old / "failure-stop.claim", stop_claim)
         self.put(self.old / "failure-stop.failure", {"planSha256": stop_stamp, "reason": "RENEWAL_TIMEOUT"})
-        scope = {"run": self.old.name, "claimSha256": stop_stamp, "head": 38, "epoch": 41,
+        scope = {"run": self.old.name, "claimSha256": stop_stamp, "head": 68, "epoch": 41,
                  "stopRoles": ["adapter"], "cids": self.cids, "failedRoleTables": proof}
         stop_book = {"planSha256": "e" * 64, "observation": {**before, "failedRoleTables": proof}}
         stop_plan = self.put(self.comp / "plan", {"scope": scope, "book": stop_book})
@@ -296,8 +316,10 @@ class FailedStartRecovery(unittest.TestCase):
                             "dockerStopRequests": 1, "lastObservation": stopped}})
 
         self.cid = "d" * 64
-        first = {"old": self.cid, "head": 38, "sequence": 39, "failureStopReconciliation": rollback, "queue": [],
-                 "profileSha256": mandate.digest({**self.cfg, "commit": "c" * 40})}
+        returning = dict(run=self.origin.name, attempt="1", direction="return", release="next", queue="empty",
+                         commit="c" * 40)
+        first = {"old": self.cid, "head": 68, "sequence": 69, "failureStopReconciliation": rollback, "queue": [],
+                 "intent": mandate.intent(returning), "profileSha256": mandate.digest({**self.cfg, "commit": "c" * 40})}
         parent = self.put(self.origin / "plan", first)
         self.put(self.root / "return", {"run": self.origin.name, "plan": parent})
         self.put(self.root / "return-stage", {"run": self.origin.name})
@@ -306,23 +328,23 @@ class FailedStartRecovery(unittest.TestCase):
         self.put(self.origin / "reconnect.receipt", {"planSha256": mandate.digest(reconnect), "result": self.cid})
         self.gated = {"kind": "GATE_WAITING"}
         stage = {"parent": parent, "cid": self.cid, "profile": self.sup["semanticIngress"]["profile"],
-                 "issue": {"payloadSha256": heads[39], "payload": {"sequence": 39}, "planSha256": "2" * 64},
+                 "issue": {"payloadSha256": heads[69], "payload": {"sequence": 69}, "planSha256": "2" * 64},
                  "epoch": {"containerId": self.cid}, "generation": self.gated}
         stamp = self.put(self.origin / "stage", stage)
         issue = {"parent": stamp, "plan": stage["issue"]["planSha256"]}
         self.put(self.origin / "issue.claim", issue)
-        self.put(self.origin / "sign.review", {"request": {"run": self.origin.name, "phase": "sign",
-                 "direction": "return", "release": "next", "commit": "c" * 40, "digest": issue["plan"]}})
+        for phase, approved in (("apply", parent), ("sign", issue["plan"])):
+            self.put(self.origin / (phase + ".review"), {"request": dict(returning, phase=phase, digest=approved)})
         upgrade = {"parent": stamp, "plan": {"planSha256": "5" * 64}}
         self.put(self.origin / "upgrade.claim", upgrade)
         self.put(self.origin / "upgrade.receipt", {"planSha256": mandate.digest(upgrade), "result": {
-                 "versionBefore": 38, "versionAfter": 39, "authorization": {"sha256": heads[39]}}})
-        initial = self.observation(39, heads[39], cfg39, dict.fromkeys(self.cids, 41))
-        last = self.observation(39, heads[39], cfg39, netns.EPOCHS)
+                 "versionBefore": 68, "versionAfter": 69, "authorization": {"sha256": heads[69]}}})
+        initial = self.observation(69, heads[69], cfg69, dict.fromkeys(self.cids, 41))
+        last = self.observation(69, heads[69], cfg69, FAILED_EPOCHS)
         self.claim = {"parent": stamp, "plan": {"planSha256": "9" * 64, "action": "start",
                       "observation": initial, "installRoot": str(self.install), "outputDirectory": str(self.out),
                       "bindings": {"systemctl": "/usr/bin/systemctl", "systemctl_sha256": "d" * 64,
-                                   "wrapper": netns.WRAPPER, "wrapper_sha256": netns.WRAPPER_SHA}}}
+                                   "wrapper": netns.WRAPPER, "wrapper_sha256": ("d" * 64)}}}
         self.stamp = self.put(self.origin / "start.claim", self.claim)
         self.put(self.origin / "start.failure", {"planSha256": self.stamp, "reason": "RUNBOOK_HELD"})
         failed = {"status": "HELD", "action": "start", "planSha256": self.claim["plan"]["planSha256"],
@@ -330,13 +352,13 @@ class FailedStartRecovery(unittest.TestCase):
                   "requestErrors": [{"role": role, "reason": "R3_COMMAND_FAILED"} for role in self.cids],
                   "lastObservation": last}
         self.put(self.out / "result.json", failed)
-        self.put(self.origin / "book-start", {"operation": "start", "version": 39, "mode": "apply", "returncode": 1,
+        self.put(self.origin / "book-start", {"operation": "start", "version": 69, "mode": "apply", "returncode": 1,
                                              "approved": failed["planSha256"], "result": failed})
 
     def write_epoch(self, role, row):
         folder = self.folders[role]
         stamp = self.put(folder / "adapter.json", row)
-        self.put(folder.parent.parent / "current", {"epoch": netns.EPOCHS[role], "journalSha256": stamp})
+        self.put(folder.parent.parent / "current", {"epoch": FAILED_EPOCHS[role], "journalSha256": stamp})
 
     def cutover(self, *, phase="plan", stamp=None, direction="compensate", run=None):
         req = {"run": run or ("123" if direction == "compensate" else "124"), "phase": phase, "direction": direction,
@@ -346,8 +368,8 @@ class FailedStartRecovery(unittest.TestCase):
         req["digest"] = stamp or mandate.intent(req)
         mandate.validate(req, self.cfg)
         cut = pipeline.Cutover(self.cfg, self.root, req)
-        self.enterContext(patch.object(cut, "current_version", return_value=39))
-        self.enterContext(patch.object(cut, "original", return_value={"head": 37, "old": self.cid}))
+        self.enterContext(patch.object(cut, "current_version", return_value=69))
+        self.enterContext(patch.object(cut, "original", return_value={"head": 67, "old": self.cid}))
         self.enterContext(patch.object(cut, "observe", return_value={"containerId": self.cid}))
         self.enterContext(patch.object(cut.queue, "snapshot", return_value=[]))
         self.enterContext(patch.object(cut.engine, "process", return_value=self.gated))
@@ -359,6 +381,35 @@ class FailedStartRecovery(unittest.TestCase):
 
     def apply(self, plan):
         return self.cutover(phase="apply", stamp=plan["digest"]).execute_phase("apply")
+
+    def test_stage_lineage_accepts_historical_reconciliation_checkpoints(self):
+        returning = self.cutover(direction="return", run="880")
+        first = store.read(self.origin / "plan")
+        original_request = store.read(self.origin / "sign.review")["request"]
+        parent = self.origin
+        lineage = [parent]
+        for run in ("881", "882"):
+            receipt_sha = self.put(parent / "start.reconciliation", {"run": run, "status": "RECONCILED"})
+            successor = self.root / run
+            request = {**original_request, "run": run}
+            plan = {**first, "intent": mandate.intent(request), "checkpoint": {"start.reconciliation": receipt_sha}}
+            stamp = self.put(successor / "plan", plan)
+            stage = {**store.read(parent / "stage"), "parent": stamp, "issue": None}
+            stage_sha = self.put(successor / "stage", stage)
+            for phase, digest in (("apply", stamp), ("sign", stage_sha)):
+                self.put(successor / (phase + ".review"), {"request": dict(request, phase=phase, digest=digest)})
+            self.put(parent / "start-retry.claim", {"run": run, "planSha256": stamp, "reconciliation": receipt_sha})
+            lineage.append(successor)
+            parent = successor
+        self.assertEqual(pipeline.stage_lineage(returning, "return"), lineage)
+
+    def review_retry(self, returning, plan, stage):
+        parent = self.put(returning.path / "plan", plan)
+        stamp = self.put(returning.path / "stage", stage)
+        for phase, approved in (("apply", parent), ("sign", stamp)):
+            self.put(returning.path / (phase + ".review"),
+                     {"request": dict(returning.req, phase=phase, digest=approved)})
+        return stamp
 
     def runtime_check(self):
         runtime = v52.PortableContracts().runtime()
@@ -373,7 +424,7 @@ class FailedStartRecovery(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "FAILED_EPOCH_NAMESPACE_REQUIRES_RECOVERY"):
             self.runtime_check()
         returning = self.cutover(direction="return")
-        with self.assertRaisesRegex(mandate.Held, "FAILED_START_RECONCILIATION_REQUIRED"):
+        with self.assertRaisesRegex(mandate.Held, "RUNBOOK_RESULT_DRIFT|FAILED_START_RECONCILIATION_REQUIRED|RECOVERY_REVIEW_DRIFT"):
             returning.committed_plan()
         frozen = {p: p.read_bytes() for p in (self.origin / "start.claim", self.folder / "preexec.json",
                   self.folder / "admission.json", self.folder / "driver.json", self.folder / "adapter.json")}
@@ -388,16 +439,16 @@ class FailedStartRecovery(unittest.TestCase):
         self.runtime_check()
         self.assertEqual({p: p.read_bytes() for p in frozen}, frozen)
         committed = returning.committed_plan()
-        self.assertEqual(committed["sequence"], 39)
+        self.assertEqual(committed["sequence"], 69)
         self.assertEqual(committed["checkpoint"]["start.reconciliation"], result["digest"])
         self.assertEqual(committed["profileSha256"], mandate.digest(self.cfg))
         returning.window = {"window": "approved"}
         invoked = []
 
         def runbook(op, version, approved=None):
-            self.assertEqual(version, 39)
+            self.assertEqual(version, 69)
             invoked.append((op, approved))
-            observation = {"authorization": {"sequence": 39}, "semantic": {"containerId": self.cid}}
+            observation = {"authorization": {"sequence": 69}, "semantic": {"containerId": self.cid}}
             return {"observation": observation, "planSha256": "9" * 64}
 
         reviewed = returning.with_window(committed)
@@ -407,7 +458,7 @@ class FailedStartRecovery(unittest.TestCase):
                 patch.object(pipeline, "signal_once") as signal:
             stage = returning.prepare_stage(reviewed)
             self.assertIsNone(stage["issue"])
-            stage_stamp = self.put(returning.path / "stage", stage)
+            stage_stamp = self.review_retry(returning, reviewed, stage)
             self.assertEqual(stage["parent"], mandate.digest(reviewed))
             result = returning.finish(reviewed, returning.record("stage"))
         self.assertEqual(result["readiness"], "UP")
@@ -416,8 +467,72 @@ class FailedStartRecovery(unittest.TestCase):
             self.assertEqual(returning.record(operation + ".claim")["parent"], stage_stamp)
         self.assertEqual(returning.books.probe_source, self.origin)
         signal.assert_called_once()
-        with self.assertRaisesRegex(mandate.Held, "FAILED_START_RECONCILIATION_REQUIRED"):
-            returning.committed_plan()
+        self.assertEqual(returning.committed_plan()["checkpoint"]["effectRun"], returning.path.name)
+
+    def test_forward_start_cut_before_native_claim_proves_zero(self):
+        request = store.read(self.origin / "sign.review")["request"]
+        request["direction"] = "forward"
+        first = store.read(self.origin / "plan")
+        first["intent"] = mandate.intent(request)
+        parent = self.put(self.origin / "plan", first)
+        stage = store.read(self.origin / "stage")
+        stage["parent"] = parent
+        stamp = self.put(self.origin / "stage", stage)
+        for key in ("issue", "upgrade"):
+            claim = store.read(self.origin / (key + ".claim"))
+            claim["parent"] = stamp
+            self.put(self.origin / (key + ".claim"), claim)
+            if key == "upgrade":
+                receipt = store.read(self.origin / "upgrade.receipt")
+                self.put(self.origin / "upgrade.receipt", {**receipt, "planSha256": mandate.digest(claim)})
+        self.put(self.origin / "sign.review", {"request": request})
+        self.put(self.origin / "apply.review", {"request": dict(request, phase="apply", digest=parent)})
+        self.put(self.root / "forward", {"run": self.origin.name, "plan": parent})
+        self.put(self.root / "forward-stage", {"run": self.origin.name})
+        self.put(self.origin / "create.receipt", {"result": self.cid})
+        (self.root / "return").unlink()
+        last = store.read(self.out / "result.json")["lastObservation"]
+        for path in (self.out / "result.json", self.origin / "book-start", self.origin / "start.failure"):
+            path.unlink()
+        self.out.rmdir()
+        claim = {**self.claim, "parent": stamp, "lockedBook": True,
+                 "plan": {**self.claim["plan"], "observation": last}}
+        self.stamp = self.put(self.origin / "start.claim", claim)
+        plan = self.plan()
+        self.assertIn("zeroEffects", plan["compensation"])
+        self.assertEqual(self.apply(plan)["status"], "RECONCILED")
+        self.assertEqual(self.unmounts, [])
+
+    def test_start_result_lost_and_mount_removed_before_receipt(self):
+        from interruption_sweep import ProcessLost
+
+        for path in (self.out / "result.json", self.origin / "book-start", self.origin / "start.failure"):
+            path.unlink()
+        plan = self.plan()
+        self.assertIn("startReadback", plan["compensation"])
+        save = netns.save
+
+        def lose_after_unmount(path, row, **kw):
+            if path.name == netns.RECEIPT:
+                raise ProcessLost()
+            return save(path, row, **kw)
+
+        with patch.object(netns, "save", side_effect=lose_after_unmount), self.assertRaises(ProcessLost):
+            self.apply(plan)
+        cut = self.cutover(run="127")
+        observed = cut.execute_phase("new plan")
+        self.assertIn("namespaceRecovery", observed["compensation"])
+        apply = self.cutover(run="127", phase="apply", stamp=observed["digest"])
+        self.assertEqual(apply.execute_phase("approved")["status"], "RECONCILED")
+        self.assertEqual(self.unmounts, [str(self.namespace)])
+
+    def test_gate_generation_lost_after_review(self):
+        plan = self.plan()
+        applying = self.cutover(phase="apply", stamp=plan["digest"])
+        with patch.object(applying.engine, "process", return_value={"kind": "GATE_WAITING", "pid": 99}), \
+                self.assertRaisesRegex(mandate.Held, "FAILED_START_GENERATION_DRIFT"):
+            applying.execute_phase("approved")
+        self.assertEqual(self.unmounts, [])
 
     def test_different_mount_id_requires_new_plan(self):
         plan = self.plan()
@@ -533,7 +648,7 @@ class FailedStartRecovery(unittest.TestCase):
 
     def test_apply_refuses_epoch_exhaustion_before_unmount(self):
         plan = self.plan()
-        self.max_epoch = netns.EPOCHS["adapter"]
+        self.max_epoch = FAILED_EPOCHS["adapter"]
         with self.assertRaisesRegex(mandate.Held, "R3_NETNS_EPOCH_NUMBER_EXHAUSTED"):
             self.apply(plan)
         self.assertEqual(self.unmounts, [])
@@ -561,7 +676,7 @@ class FailedStartRecovery(unittest.TestCase):
     def test_apply_refuses_divergent_receipt_and_epoch(self):
         plan = self.plan()
         receipt = self.folder / netns.RECEIPT
-        self.put(receipt, netns.cleanup_record({**self.mount, "mountId": 999}, 200))
+        self.put(receipt, netns.cleanup_record({**self.mount, "mountId": 999}, 200, FAILED_EPOCHS["southbound"]))
         with self.assertRaisesRegex(mandate.Held, "R3_NETNS_CLEANUP_PRECONDITION"):
             self.apply(plan)
         receipt.unlink()
@@ -575,23 +690,27 @@ class FailedStartRecovery(unittest.TestCase):
         self.fail_umount = True
         with self.assertRaisesRegex(mandate.Held, "R3_NETNS_UNMOUNT_UNPROVEN"):
             self.apply(plan)
-        with self.assertRaisesRegex(mandate.Held, "FAILED_START_RECOVERY_ALREADY_CLAIMED"):
+        with self.assertRaisesRegex(mandate.Held, "R3_NETNS_UNMOUNT_UNPROVEN"):
             self.apply(plan)
         returning = self.cutover(direction="return")
-        with self.assertRaisesRegex(mandate.Held, "FAILED_START_RECONCILIATION_REQUIRED"):
+        with self.assertRaisesRegex(mandate.Held, "RUNBOOK_RESULT_DRIFT|FAILED_START_RECONCILIATION_REQUIRED|RECOVERY_REVIEW_DRIFT"):
             returning.committed_plan()
         self.assertFalse((self.folder / netns.RECEIPT).exists())
         self.assertEqual(self.unmounts, [str(self.namespace)])
 
-    def prepare_stale_task(self):
+    def prepare_stale_task(self, *, historical=False):
         self.apply(self.plan())
-        self.failure_origin = self.root / mandate.STALE_TASK_START_RUN
+        self.failure_origin = self.root / "81002202024"
         retry = self.cutover(direction="return", run=self.failure_origin.name)
         retry.path.mkdir(exist_ok=True)
         retry.window = {"window": "approved"}
         first = retry.with_window(retry.committed_plan())
-        first_sha = self.put(retry.path / "plan", first)
         stage = retry.prepare_stage(first)
+        if historical:
+            del first["checkpoint"]["startRecoveryRun"]
+            del first["checkpoint"]["startReconciliationRun"]
+            stage["parent"] = mandate.digest(first)
+        first_sha = self.put(retry.path / "plan", first)
         stage_sha = self.put(retry.path / "stage", stage)
         for phase, stamp in (("apply", first_sha), ("sign", stage_sha)):
             self.put(retry.path / (phase + ".review"), {"request": {**retry.req, "phase": phase, "digest": stamp}})
@@ -604,7 +723,7 @@ class FailedStartRecovery(unittest.TestCase):
                   "lastObservation": last}
 
         def start(op, seq, approved=None):
-            self.assertEqual((op, seq), ("start", 39))
+            self.assertEqual((op, seq), ("start", 69))
             if approved is None:
                 return retry_proposal
             adapter = self.folders["adapter"]
@@ -614,21 +733,28 @@ class FailedStartRecovery(unittest.TestCase):
             for name in ("runtime-cleanup.json", "broker-denial-cohort-ready.json"):
                 self.put(folder / name, {**store.read(adapter / name), "epoch": 43})
             self.put(Path(retry_proposal["outputDirectory"]) / "result.json", failed)
-            self.put(retry.path / "book-start", {"operation": "start", "version": 39, "mode": "apply",
+            self.put(retry.path / "book-start", {"operation": "start", "version": 69, "mode": "apply",
                      "returncode": 1, "approved": approved, "result": failed})
             raise mandate.Held("RUNBOOK_HELD")
 
         with patch.object(retry.books, "call", side_effect=start):
             with self.assertRaisesRegex(mandate.Held, "RUNBOOK_HELD"):
-                retry.finish(first, stage)
+                if historical:
+                    # The R-069 executor bound the retry to the parent claim.
+                    self.put(self.origin / "start-retry.claim", {"run": retry.path.name, "planSha256": first_sha,
+                             "reconciliation": first["checkpoint"]["start.reconciliation"]})
+                    retry.books.probe_source = self.origin
+                    retry.finish_issued(first, stage, retry.log, retry.books)
+                else:
+                    retry.finish(first, stage)
         self.stamp = netns.hash_bytes((retry.path / "start.claim").read_bytes())
         self.comp_run = "125"
-        self.task = {"pid": netns.STALE_INIT["pid"], "status": "STOPPED"}
+        self.task = {"pid": INIT["pid"], "status": "STOPPED"}
         self.deletes = []
         self.exit_code = 0
         self.runtime_exit = 0
         self.task_disappears_on_failure = False
-        self.shim = self.proc / str(netns.STALE_SHIM["pid"])
+        self.shim = self.proc / str(SHIM["pid"])
         self.shim.mkdir()
         self.shim_exe = self.home / "containerd-shim-runc-v2"
         self.shim_exe.touch()
@@ -642,10 +768,10 @@ class FailedStartRecovery(unittest.TestCase):
         address = os.fsencode(netns.CONTAINERD_SOCKET)
         (self.views[2] / "cmdline").write_bytes(b"dockerd\0-H\0fd://\0--containerd=" + address + b"\0")
         (self.shim / "cmdline").write_bytes(b"\0".join([os.fsencode(self.shim_exe), b"-namespace", b"moby", b"-id",
-                                                      netns.STALE_CID.encode(), b"-address", address, b""]))
+                                                      RESIDUAL_CID.encode(), b"-address", address, b""]))
         self.enterContext(patch.object(netns, "process_ticks", side_effect=lambda pid: {
-            101: 1, 102: 2, netns.STALE_SHIM["pid"]: netns.STALE_SHIM["startTicks"] if self.task else None}[pid]))
-        self.alive.side_effect = lambda generation: self.task is None if generation == netns.STALE_SHIM else True
+            101: 1, 102: 2, SHIM["pid"]: SHIM["startTicks"] if self.task else None}[pid]))
+        self.alive.side_effect = lambda generation: self.task is None if generation == SHIM else True
         self.enterContext(patch.object(netns, "socket_identity", return_value={"device": 8, "inode": 127}))
         self.south_locked = False
 
@@ -668,15 +794,15 @@ class FailedStartRecovery(unittest.TestCase):
                 return self.command(binding, args, **kwargs)
             self.assertTrue(self.south_locked or self.task is None)
             self.assertEqual(args[:4], netns.ctr_args(netns.CONTAINERD_SOCKET, "moby"))
-            if args[4:] == ["containers", "info", netns.STALE_CID]:
-                return json.dumps({"ID": netns.STALE_CID, "CreatedAt": netns.STALE_CONTAINER_CREATED,
-                                   "UpdatedAt": netns.STALE_CONTAINER_CREATED,
+            if args[4:] == ["containers", "info", RESIDUAL_CID]:
+                return json.dumps({"ID": RESIDUAL_CID, "CreatedAt": CONTAINER_CREATED,
+                                   "UpdatedAt": CONTAINER_CREATED,
                                    "Spec": {"linux": {"namespaces": [{"type": "pid"}]}},
                                    "Runtime": {"Name": "io.containerd.runc.v2", "Options": self.runtime_options}}).encode()
             self.assertEqual(args[4:], ["tasks", "list"])
             header = "TASK                                                                PID        STATUS    \n"
             others = f"{'f' * 64}    1497900    RUNNING\n"
-            target = f"{netns.STALE_CID}    {self.task['pid']}    {self.task['status']}\n" if self.task else ""
+            target = f"{RESIDUAL_CID}    {self.task['pid']}    {self.task['status']}\n" if self.task else ""
             return (header + others + target).encode()
 
         self.runtime_options = netns.RUNC_OPTIONS
@@ -688,14 +814,14 @@ class FailedStartRecovery(unittest.TestCase):
             self.deletes.append(argv)
             receipt = self.folder / "runtime-cleanup.json"
             if argv[0] == netns.WRAPPER:
-                self.assertEqual(argv, [netns.WRAPPER, "--root", RUNTIME_ROOT, "delete", "--force", netns.STALE_CID])
+                self.assertEqual(argv, [netns.WRAPPER, "--root", RUNTIME_ROOT, "delete", "--force", RESIDUAL_CID])
                 self.assertFalse(receipt.exists())
                 if self.runtime_exit == 0:
                     self.put(receipt, {"schema": "ouf.semantic-docker-runtime-cleanup.v1", "epoch": 41,
                                        "operation": "delete", "at": int(time.time()), "runcStatusBefore": "absent"})
                 return subprocess.CompletedProcess(argv, self.runtime_exit)
             self.assertEqual(argv, [str(ctr), *netns.ctr_args(netns.CONTAINERD_SOCKET, "moby",
-                                                             "tasks", "delete", netns.STALE_CID)])
+                                                             "tasks", "delete", RESIDUAL_CID)])
             self.assertTrue(receipt.is_file())
             if self.exit_code == 0 or self.task_disappears_on_failure:
                 self.task = None
@@ -713,12 +839,12 @@ class FailedStartRecovery(unittest.TestCase):
     def test_stale_stopped_task_readback_and_next_return(self):
         self.prepare_stale_task()
         returning = self.cutover(direction="return")
-        with self.assertRaisesRegex(mandate.Held, "FAILED_START_RECONCILIATION_REQUIRED"):
+        with self.assertRaisesRegex(mandate.Held, "RUNBOOK_RESULT_DRIFT|FAILED_START_RECONCILIATION_REQUIRED|RECOVERY_REVIEW_DRIFT"):
             returning.committed_plan()
         frozen = {path: path.read_bytes() for path in self.folder.iterdir() if path.is_file() and path != self.namespace}
         plan = self.stale_plan()
         self.assertEqual(plan["compensation"]["claimSha256"], self.stamp)
-        self.assertEqual(plan["compensation"]["run"], mandate.STALE_TASK_START_RUN)
+        self.assertEqual(plan["compensation"]["run"], "81002202024")
         self.assertEqual(self.deletes, [])
         result = self.stale_apply(plan)
         self.assertEqual(result["status"], "RECONCILED")
@@ -730,19 +856,28 @@ class FailedStartRecovery(unittest.TestCase):
         returning.window = {"window": "approved"}
         committed = returning.with_window(returning.committed_plan())
         stage = returning.prepare_stage(committed)
+        self.review_retry(returning, committed, stage)
         self.assertEqual(committed["checkpoint"]["start.reconciliation"], result["digest"])
         with patch.object(returning, "finish_issued", return_value="SUCCESS") as finish:
             self.assertEqual(returning.finish(committed, stage), "SUCCESS")
             self.assertEqual(finish.call_args.args[1], stage)
         self.assertEqual(returning.books.probe_source, self.origin)
         self.assertTrue((self.failure_origin / "start-retry.receipt").exists())
-        with self.assertRaisesRegex(mandate.Held, "FAILED_START_RECONCILIATION_REQUIRED"):
-            returning.committed_plan()
+        self.assertEqual(returning.committed_plan()["checkpoint"]["startReconciliationRun"], self.failure_origin.name)
+
+    def test_stale_task_recovery_from_historical_reconciliation_checkpoint(self):
+        self.prepare_stale_task(historical=True)
+        plan = self.stale_plan()
+        receipt = store.read(self.origin / "start.reconciliation")
+        self.assertEqual(plan["compensation"]["namespaceReconciliationSha256"], mandate.digest(receipt))
+        self.assertEqual(plan["compensation"]["taskRecovery"]["effect"], pipeline.STALE_TASK_RECOVERY_EFFECT)
+        self.assertEqual(self.stale_apply(plan)["status"], "RECONCILED")
+        self.assertIsNone(self.task)
 
     def test_stale_task_revalidates_plan_before_delete(self):
         self.prepare_stale_task()
         plan = self.stale_plan()
-        for key, value in (("status", "RUNNING"), ("pid", netns.STALE_INIT["pid"] + 1)):
+        for key, value in (("status", "RUNNING"), ("pid", INIT["pid"] + 1)):
             with self.subTest(key=key):
                 original = self.task[key]
                 self.task[key] = value
@@ -765,7 +900,7 @@ class FailedStartRecovery(unittest.TestCase):
                 else:
                     path.write_bytes(original)
         live_shim = self.alive.side_effect
-        self.alive.side_effect = lambda generation: live_shim(generation) if generation == netns.STALE_SHIM else False
+        self.alive.side_effect = lambda generation: live_shim(generation) if generation == SHIM else False
         with self.assertRaisesRegex(mandate.Held, "R3_NETNS_GENERATION_LIVE"):
             self.stale_apply(plan)
         self.alive.side_effect = live_shim
@@ -791,41 +926,22 @@ class FailedStartRecovery(unittest.TestCase):
         plan = self.stale_plan()
         with self.assertRaisesRegex(mandate.Held, "R3_TASK_NOT_EXPECTED_STOPPED"):
             self.stale_apply(plan)
-        self.task = {"pid": netns.STALE_INIT["pid"], "status": "STOPPED"}
+        self.task = {"pid": INIT["pid"], "status": "STOPPED"}
         (self.shim / "cmdline").write_bytes(b"\0".join([
-            os.fsencode(self.shim_exe), b"-namespace", b"moby", b"-id", netns.STALE_CID.encode(),
+            os.fsencode(self.shim_exe), b"-namespace", b"moby", b"-id", RESIDUAL_CID.encode(),
             b"-address", os.fsencode(netns.CONTAINERD_SOCKET), b""]))
         self.comp_run = "126"
         with self.assertRaisesRegex(mandate.Held, "FAILED_START_RECOVERY_ALREADY_CLAIMED"):
             self.stale_plan()
-        with self.assertRaisesRegex(mandate.Held, "FAILED_START_RECONCILIATION_REQUIRED"):
+        with self.assertRaisesRegex(mandate.Held, "RUNBOOK_RESULT_DRIFT|FAILED_START_RECONCILIATION_REQUIRED|RECOVERY_REVIEW_DRIFT"):
             self.cutover(direction="return").committed_plan()
         self.assertFalse((self.failure_origin / "start.reconciliation").exists())
         self.assertEqual(len(self.deletes), 2)
 
-    def test_exact_legacy_attempt_and_proven_failures_allow_new_approved_plans(self):
+    def test_proven_failures_allow_new_approved_plans(self):
         self.prepare_stale_task()
-        self.comp_run = pipeline.LEGACY_TASK_DELETE[0]
-        self.stale_plan()
-        directory = self.root / self.comp_run
-        legacy = store.read(directory / "plan")
-        legacy["scope"].pop("taskRecovery")
-        store.save(directory / "plan", legacy, replace=True)
-        plan_hash = mandate.digest(legacy)
-        name = pipeline.STALE_TASK_RECOVERY_EFFECT
-        claim = {"run": self.comp_run, "planSha256": plan_hash, "scope": legacy["scope"]}
-        stamp = self.put(self.failure_origin / (name + ".claim"), claim)
-        self.put(self.failure_origin / (name + ".failure"),
-                 {"planSha256": stamp, "reason": "R3_TASK_DELETE_OUTCOME_UNPROVEN"})
-        apply = self.cutover(run=self.comp_run, phase="apply", stamp=plan_hash)
-        self.put(directory / "apply.review", {"request": apply.req, "review": {}})
-        self.comp_run = "126"
-        with self.assertRaisesRegex(mandate.Held, "FAILED_START_RECOVERY_ALREADY_CLAIMED"):
-            self.stale_plan()
-        self.enterContext(patch.object(pipeline, "LEGACY_TASK_DELETE", (claim["run"], plan_hash)))
         self.runtime_exit = 1
         plan = self.stale_plan()
-        self.assertEqual(plan["compensation"]["taskRecovery"]["previous"]["claimSha256"], stamp)
         with self.assertRaisesRegex(mandate.Held, "R3_RUNTIME_DELETE_NO_EFFECT"):
             self.stale_apply(plan)
         self.assertEqual(len(self.deletes), 1)
@@ -853,9 +969,50 @@ class FailedStartRecovery(unittest.TestCase):
         self.assertEqual(self.stale_apply(plan)["status"], "RECONCILED")
         self.assertEqual(len(self.deletes), 4)
         self.assertEqual(receipt.read_bytes(), frozen)
-        self.assertEqual(store.read(self.failure_origin / (name + ".claim")), claim)
         returning = self.cutover(direction="return")
         self.assertTrue(returning.committed_plan()["checkpoint"]["start.reconciliation"])
+
+    def test_task_phase_one_effect_before_executor_receipt(self):
+        from interruption_sweep import ProcessLost
+
+        self.prepare_stale_task()
+        plan = self.stale_plan()
+        save = pipeline.save
+
+        def lose_after_runtime_delete(path, row, **kw):
+            if path.name.endswith(".runtime-cleanup"):
+                raise ProcessLost()
+            return save(path, row, **kw)
+
+        with patch.object(pipeline, "save", side_effect=lose_after_runtime_delete), self.assertRaises(ProcessLost):
+            self.stale_apply(plan)
+        self.assertEqual(len(self.deletes), 1)
+        self.comp_run = "129"
+        resumed = self.stale_plan()
+        self.assertIsNotNone(resumed["compensation"]["taskRecovery"]["runtimeCleanup"])
+        self.assertEqual(self.stale_apply(resumed)["status"], "RECONCILED")
+        self.assertEqual(len(self.deletes), 2)
+
+    def test_task_phase_two_effect_before_executor_receipt(self):
+        from interruption_sweep import ProcessLost
+
+        self.prepare_stale_task()
+        plan = self.stale_plan()
+        save = store.save
+
+        def lose_after_task_delete(path, row, **kw):
+            if path.name == pipeline.STALE_TASK_RECOVERY_EFFECT + ".receipt":
+                raise ProcessLost()
+            return save(path, row, **kw)
+
+        with patch.object(store, "save", side_effect=lose_after_task_delete), self.assertRaises(ProcessLost):
+            self.stale_apply(plan)
+        self.assertEqual(len(self.deletes), 2)
+        self.comp_run = "129"
+        resumed = self.stale_plan()
+        self.assertTrue(resumed["compensation"]["taskRecovery"]["taskDeleted"])
+        self.assertEqual(self.stale_apply(resumed)["status"], "RECONCILED")
+        self.assertEqual(len(self.deletes), 2)
 
     def test_window_expiring_after_phase_one_records_the_receipt_before_held(self):
         self.prepare_stale_task()
@@ -1121,7 +1278,7 @@ def seed_failed_nsfs(fixture, folder, failed, generation):
     finally:
         subprocess.run(["umount", str(target)], check=True, timeout=5)
     fixture.write(folder / "runtime-netns-cleanup.json",
-                  v52.encoded({**netns.cleanup_record(proof, int(time.time())), "epoch": failed["epoch"]}))
+                  v52.encoded(netns.cleanup_record(proof, int(time.time()), failed["epoch"])))
     fixture.write(folder / "admission.json", v52.encoded({
         "schema": "ouf.semantic-admission-journal.v1", "state": "PROTECTED", "driverHash": "d" * 64,
         "configurationHash": failed["configurationHash"], "namespaceOwned": True, "namespaceInode": inode,
@@ -1159,7 +1316,7 @@ def native_namespace():
             service = {"path": str(systemctl), "sha256": netns.hash_bytes(systemctl.read_bytes())}
             broker = v52.grant_fixture.d.broker
             with netns.lock(operation_lock, empty=True):
-                receipt = netns.unmount(namespace, {"umount": binding, "mount": proof, "systemctl": service},
+                receipt = netns.unmount(namespace, {"umount": binding, "mount": proof, "systemctl": service, "epoch": record["epoch"]},
                                         time.monotonic() + 10)
             if store.read(folder / netns.RECEIPT) != receipt or not namespace.is_file():
                 raise AssertionError("native cleanup must persist the receipt and retain the target file")

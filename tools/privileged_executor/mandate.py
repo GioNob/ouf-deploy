@@ -89,6 +89,9 @@ def validate(req, policy):
     elif req.get("operation") == "gateway-release":
         from gateway_policy import valid_request
         need("gateway" in policy and valid_request(req, common), "GATEWAY_REQUEST_SCOPE")
+    elif req.get("operation") == "seaweedfs-cert-renewal":
+        need(set(req) == common | {"operation"} and req["phase"] == "apply"
+             and req["digest"] == intent(req), "CERT_RENEWAL_REQUEST_SCOPE")
     else:
         if req.get("operation") == "vertical-mock-admin":
             from vertical_mock_admin import validate_request
@@ -144,7 +147,7 @@ def authorize(req, policy, get, state):
     if installing:
         workflow = ".github/workflows/module-install.yml"
     if req.get("operation") in (
-        "gateway-release", "vertical-mock-admin", *DATABASE_REQUESTS
+        "gateway-release", "vertical-mock-admin", "seaweedfs-cert-renewal", *DATABASE_REQUESTS
     ):
         workflow = f".github/workflows/{req['operation']}.yml"
     need(str(run["id"]) == req["run"] and run["run_attempt"] == 1
@@ -235,13 +238,15 @@ def consume_module_approval(req, policy, state, index, review, consume):
 
 
 def cutover_request_fields(req, common):
-    fields = probe_retry_fields(req, common | {"direction", "queue"})
-    if req.get("direction") == "compensate":
-        need(req.get("release") == "next" and req["queue"] == "empty"
-             and req.get("failureRun") in (PARTIAL_STOP_RUN, FAILED_START_RUN, STALE_TASK_START_RUN) and req["run"] != req["failureRun"]
-             and hex64(req.get("claimSha256")) and req["phase"] in ("plan", "apply"),
-             "PARTIAL_STOP_REQUEST_SCOPE")
-        return fields | {"release", "failureRun", "claimSha256"}
+    fields = common | {"direction", "queue"}
+    if req.get("direction") in ("compensate", PROBE_RETRY):
+        failure_run = req.get("failureRun")
+        need(("release" not in req or req["release"] == "next") and req["queue"] == "empty"
+             and isinstance(failure_run, str) and re.fullmatch("[1-9][0-9]{0,19}", failure_run)
+             and req["run"] != failure_run and "confirmNoReturn" not in req and hex64(req.get("claimSha256"))
+             and req["phase"] in ("plan", "apply"),
+             "PROBE_RETRY_REQUEST_SCOPE" if req["direction"] == PROBE_RETRY else "PARTIAL_STOP_REQUEST_SCOPE")
+        return fields | {"failureRun", "claimSha256"} | ({"release"} if "release" in req else set())
     if req.get("release") == "next":
         fields.add("release")
         if "confirmNoReturn" in req:
@@ -273,7 +278,8 @@ DATABASE_REQUESTS = {
 
 def protected_ref(req, policy, get, branch):
     return (branch["protected"] is True and branch["commit"]["sha"] == req["commit"]
-            and (req.get("operation") != "source-api-quota" or get("")["default_branch"] == policy["branch"]))
+            and (req.get("operation") not in ("source-api-quota", "seaweedfs-cert-renewal")
+                 or get("")["default_branch"] == policy["branch"]))
 
 
 def consume_direct_approval(req, directory, index, consume):
@@ -285,26 +291,8 @@ def consume_direct_approval(req, directory, index, consume):
     return consume(directory, req["phase"], index)
 
 
-PARTIAL_STOP_RUN = "47090705786"
-
-
 def requires_r3_window(req, policy):
     return req.get("direction") in ("compensate", PROBE_RETRY) or ("semanticBackendAliases" in policy and "direction" in req)
 
 
-FAILED_START_RUN = "47214670210"
-STALE_TASK_START_RUN = "47286404849"
-
-
 PROBE_RETRY = "retry-probe"
-FAILED_PROBE_RUN = "47343228447"
-
-
-def probe_retry_fields(req, fields):
-    if req.get("direction") != PROBE_RETRY:
-        return fields
-    need(req.get("release") == "next" and req.get("queue") == "empty"
-         and req.get("failureRun") == FAILED_PROBE_RUN and req["run"] != FAILED_PROBE_RUN
-         and "confirmNoReturn" not in req and hex64(req.get("claimSha256"))
-         and req.get("phase") in ("plan", "apply"), "PROBE_RETRY_REQUEST_SCOPE")
-    return fields | {"failureRun", "claimSha256"}

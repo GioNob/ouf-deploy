@@ -1,0 +1,461 @@
+diff --git a/scripts/predecessor-return/Migrate.java b/scripts/predecessor-return/Migrate.java
+index 2deb175e..a29ca99e 100644
+--- a/scripts/predecessor-return/Migrate.java
++++ b/scripts/predecessor-return/Migrate.java
+@@ -11,8 +11,15 @@ public class Migrate {
+                 .group(false)
+                 .executeInTransaction(true)
+-                .validateOnMigrate(true)
+-                .load();
+-        flyway.migrate();
+-        flyway.validate();
++                .validateOnMigrate(true);
++        if (args.length == 1 && args[0].equals("27")) {
++            flyway.target("27");
++        } else if (args.length != 0) {
++            throw new IllegalArgumentException("HELD MIGRATION_TARGET");
++        }
++        var executor = flyway.load();
++        executor.migrate();
++        if (args.length == 0) {
++            executor.validate();
++        }
+     }
+ }
+diff --git a/scripts/predecessor-return/fixture.mjs b/scripts/predecessor-return/fixture.mjs
+index 64ce4350..7f04076f 100644
+--- a/scripts/predecessor-return/fixture.mjs
++++ b/scripts/predecessor-return/fixture.mjs
+@@ -94,4 +94,5 @@ function serve() {
+   const jwk = createPublicKey(createPrivateKey(readFileSync('/private/issuer.pem'))).export({format: 'jwk'});
+   const token = readFileSync('/private/provider-token', 'utf8');
++  const transientFailures = new Set();
+   createServer({key: readFileSync('/private/tls.key'), cert: readFileSync('/private/tls.crt')}, async (req, res) => {
+     const url = new URL(req.url, issuer);
+@@ -120,4 +121,10 @@ function serve() {
+         return res.end();
+       }
++      const transient = ['retryonced080v27', 'retryonced080return'].find(intent => form.get('query').includes(intent));
++      if (transient && !transientFailures.has(transient)) {
++        transientFailures.add(transient);
++        res.writeHead(429, {'retry-after': '4'});
++        return res.end();
++      }
+       const bindings = classes.map(name => ({resource: {type: 'uri', value: ontology + '/' + name}}));
+       return reply(200, {results: {bindings}}, 'application/sparql-results+json');
+diff --git a/scripts/predecessor-return/images.py b/scripts/predecessor-return/images.py
+index 99ec13c4..cd535630 100644
+--- a/scripts/predecessor-return/images.py
++++ b/scripts/predecessor-return/images.py
+@@ -2,5 +2,4 @@
+ import hashlib
+ import json
+-import os
+ from pathlib import Path
+ import re
+@@ -39,19 +38,18 @@ def prepare(directory, destination, predecessor):
+     require(re.fullmatch(r"sha256:[a-f0-9]{64}", image) and re.fullmatch(r"[a-f0-9]{40}", revision),
+             "Invalid candidate or predecessor identity")
+-    require(manifest["schema"] == "ouf.semantic-tested-image.v1" and
+-            manifest["repository"] == os.environ["GITHUB_REPOSITORY"], "Wrong image producer")
+-    if predecessor:
+-        commit = output("git", "rev-parse", "--verify", os.environ["PREDECESSOR_COMMIT"] + "^{commit}")
+-        require(manifest["reviewedSourceCommit"] == commit and
+-                manifest["testedTree"] == output("git", "rev-parse", commit + "^{tree}") and
+-                manifest["workflowRunId"] == os.environ["PREDECESSOR_RUN"] and
+-                image == os.environ["PREDECESSOR_IMAGE_ID"], "Installed predecessor identity mismatch")
+-    else:
+-        require(revision == output("git", "rev-parse", "HEAD") == os.environ["GITHUB_SHA"] and
+-                manifest["workflowRunId"] == os.environ["GITHUB_RUN_ID"], "Candidate is not this checkout")
++    role = "predecessor" if predecessor else "candidate"
++    facts = json.loads((directory.parent / (role + ".json")).read_text())
++    expected = {
++        "schema": "ouf.semantic-tested-image.v1", "repository": facts["repository"],
++        "reviewedSourceCommit": facts["sourceCommit"], "testedCommit": facts["testedCommit"],
++        "testedTree": facts["sourceTree"], "imageId": facts["imageId"],
++        "workflowRunId": str(facts["runId"]), "workflowRunAttempt": str(facts["runAttempt"]),
++    }
++    require(all(manifest[key] == value for key, value in expected.items()),
++            "D080 image package changed after admission")
+     with archive.open("rb") as stream:
+         require(hashlib.file_digest(stream, "sha256").hexdigest() == manifest["archiveSha256"],
+                 "Image archive checksum mismatch")
+-    if predecessor and (deployed_image := os.getenv("PREDECESSOR_DEPLOYED_IMAGE_ID")):
++    if predecessor and (deployed_image := facts.get("deployedManifestDigest")):
+         verify_deployed_image(archive, deployed_image, image)
+     subprocess.run(["docker", "load", "-i", archive], check=True, stdout=sys.stderr)
+@@ -59,8 +57,8 @@ def prepare(directory, destination, predecessor):
+                    '{{index .Config.Labels "org.opencontainers.image.revision"}}')
+     require(label == revision == manifest["imageRevisionLabel"], "Image revision mismatch")
+-    container = output("docker", "create", "--network", "none", image)
++    container = output("docker", "create", "--pull=never", "--network", "none", image)
+     jar = destination / "application.jar"
+     try:
+-        subprocess.run(["docker", "cp", container + ":/app/application.jar", jar], check=True)
++        subprocess.run(["docker", "cp", container + ":/app/application.jar", jar], check=True, stdout=sys.stderr)
+     finally:
+         subprocess.run(["docker", "rm", container], check=True, stdout=sys.stderr)
+diff --git a/scripts/predecessor-return/run.sh b/scripts/predecessor-return/run.sh
+index 91fe3dcc..6c3735f4 100644
+--- a/scripts/predecessor-return/run.sh
++++ b/scripts/predecessor-return/run.sh
+@@ -3,4 +3,18 @@ set -euo pipefail
+ umask 022
+
++# Docker must never pull in this phase.
++if [[ $# != 3 || $1 != --offline || ! $2 =~ ^sha256:[0-9a-f]{64}$ || ! $3 =~ ^sha256:[0-9a-f]{64}$ ]]; then
++  echo "HELD D080_OFFLINE_ARGUMENTS" >&2
++  exit 2
++fi
++[[ -d "$D080_TRACE_DIR" && -r "$D080_SLOT_SQL" ]]
++trace="$D080_TRACE_DIR"
++postgres_image="$2"
++node_image="$3"
++for image in "$postgres_image" "$node_image"; do
++  [[ "$(docker image inspect --format '{{.Id}}' "$image")" == "$image" ]]
++done
++printf '%s %s\n' "$postgres_image" "$node_image" > "$trace/support"
++
+ here="$(cd "$(dirname "$0")" && pwd)"
+ root="$(git rev-parse --show-toplevel)"
+@@ -10,7 +24,8 @@ fixture="$db-fixture"
+ previous="$db-previous"
+ candidate="$db-candidate"
++candidate_v27="$db-candidate-v27"
+ cleanup() {
+-  docker rm -fv "$previous" "$candidate" "$fixture" "$db" >/dev/null 2>&1 || true
+-  sudo rm -rf -- "$tmp"
++  docker rm -fv "$previous" "$candidate" "$candidate_v27" "$fixture" "$db" >/dev/null 2>&1 || true
++  sudo -n rm -rf -- "$tmp"
+ }
+ trap cleanup EXIT
+@@ -23,12 +38,7 @@ old_id="$(python3 "$here/images.py" "$root/target/predecessor" "$tmp/old-sql" pr
+ new_id="$(python3 "$here/images.py" "$root/target/governed-image" "$tmp/new-sql" candidate)"
+ [[ "$old_id" != "$new_id" ]]
+-note "Installed predecessor $PREDECESSOR_COMMIT, run $PREDECESSOR_RUN, image $old_id"
+-note "Candidate $GITHUB_SHA, image $new_id"
++note "Admitted predecessor $old_id and candidate $new_id"
+
+ # All runtime containers share only the database container's loopback interface.
+-# Fetch support images before entering the isolated qualification scenario.
+-postgres_image=postgres:17-alpine
+-node_image=node:22-alpine
+-for image in "$postgres_image" "$node_image"; do docker pull "$image" >/dev/null; done
+ docker run --pull=never -d --network none --name "$db" \
+   -e POSTGRES_DB=semantic -e POSTGRES_USER=semantic -e POSTGRES_PASSWORD=ci-only "$postgres_image" >/dev/null
+@@ -42,6 +52,7 @@ for ((i=0; i<60; i++)); do
+   sleep 1
+ done
+-db_identity() { sql "select system_identifier || '/' || oid from pg_control_system(), pg_database where datname=current_database()"; }
++db_identity() { sql "select system_identifier || ' ' || oid from pg_control_system(), pg_database where datname=current_database()"; }
+ database="$(db_identity)"
++database_cid="$(docker inspect --format '{{.Id}}' "$db")"
+ note "PostgreSQL system/database $database"
+
+@@ -49,12 +60,12 @@ openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=127.0.0.1' \
+   -addext 'subjectAltName=IP:127.0.0.1' -keyout "$tmp/private/tls.key" \
+   -out "$tmp/private/tls.crt" >/dev/null 2>&1
+-keytool -importcert -noprompt -alias fixture -storetype PKCS12 -storepass fixture-only \
++"$JAVA_HOME_21_X64/bin/keytool" -importcert -noprompt -alias fixture -storetype PKCS12 -storepass fixture-only \
+   -file "$tmp/private/tls.crt" -keystore "$tmp/fixture/trust.p12" >/dev/null
+ fixture_mounts=(-v "$here:/driver:ro" -v "$root/src/test/resources/discovery/ontopia:/ontopia:ro")
+ docker run --rm --pull=never --network none "${fixture_mounts[@]}" \
+   -v "$tmp/fixture:/fixture" -v "$tmp/private:/private" "$node_image" node /driver/fixture.mjs init
+-sudo chown root:root "$tmp/fixture"
+-sudo chmod 0755 "$tmp/fixture"
+-sudo chmod 0644 "$tmp/fixture"/{bundle.json,application.properties,trust.p12}
++sudo -n chown root:root "$tmp/fixture"
++sudo -n chmod 0755 "$tmp/fixture"
++sudo -n chmod 0644 "$tmp/fixture"/{bundle.json,application.properties,trust.p12}
+ docker run -d "${shared[@]}" --name "$fixture" "${fixture_mounts[@]}" \
+   -v "$tmp/fixture:/fixture:ro" -v "$tmp/private:/private:ro" -v "$tmp/state:/state" \
+@@ -62,11 +73,11 @@ docker run -d "${shared[@]}" --name "$fixture" "${fixture_mounts[@]}" \
+
+ create_app() {
+-  local name="$1" image="$2"
+-  shift 2
++  local name="$1" image="$2" worker="$3"
++  shift 3
+   docker create "${shared[@]}" --name "$name" -v "$tmp/fixture:/fixture:ro" \
+     -e SPRING_CONFIG_ADDITIONAL_LOCATION=file:/fixture/application.properties \
+     -e SPRING_FLYWAY_ENABLED=false -e MANAGEMENT_ENDPOINT_HEALTH_GROUP_CUTOVER_INCLUDE=livenessState,readinessState,db \
+     -e OUF_SEM_DB_URL=jdbc:postgresql://127.0.0.1:5432/semantic -e OUF_SEM_DB_USER=semantic -e OUF_SEM_DB_PASSWORD=ci-only \
+-    -e OUF_SCHEMA_GOV_ENABLED=true -e OUF_DISCOVERY_WORKER_ENABLED=true -e OUF_DISCOVERY_WORKER_DELAY=500ms \
++    -e OUF_SCHEMA_GOV_ENABLED=true -e OUF_DISCOVERY_WORKER_ENABLED="$worker" -e OUF_DISCOVERY_WORKER_DELAY=500ms \
+     -e OUF_SCHEMA_GOV_GATEWAY_BASE_URL=https://127.0.0.1:9443 -e OUF_SCHEMA_GOV_SEARCH_PATH=/search -e OUF_SCHEMA_GOV_FETCH_PATH=/fetch \
+     -e OUF_SCHEMA_GOV_GATEWAY_AUTH_ENABLED=true -e OUF_SCHEMA_GOV_TOKEN_ENDPOINT=https://127.0.0.1:9443/token \
+@@ -77,7 +88,9 @@ create_app() {
+ }
+ migrate() {
+-  "$JAVA_HOME_21_X64/bin/javac" -proc:none -cp "$1/lib/*" -d "$1" "$here/Migrate.java"
+-  docker run --rm "${shared[@]}" -v "$1:/migration:ro" --entrypoint java "$2" \
+-    -cp '/migration:/migration/lib/*' Migrate
++  local directory="$1" image="$2"
++  shift 2
++  "$JAVA_HOME_21_X64/bin/javac" -proc:none -cp "$directory/lib/*" -d "$directory" "$here/Migrate.java"
++  docker run --rm "${shared[@]}" -v "$directory:/migration:ro" --entrypoint java "$image" \
++    -cp '/migration:/migration/lib/*' Migrate "$@"
+ }
+ history() {
+@@ -86,5 +99,8 @@ history() {
+ exhausted_retry_after() {
+   # V28 stores the provider hold separately from the finite value read by old images.
+-  sql "select i.incident_id,d.generation,r.budget_deadline
++  sql "select jsonb_build_object('incidentId',i.incident_id,'generation',d.generation,
++    'requestId',r.request_id,'budgetDeadline',r.budget_deadline,'attempts',d.cumulative_attempts,
++    'legacyNextAttemptAt',r.next_attempt_at,
++    'code',i.code,'state',i.state,'retryNotBefore',d.retry_not_before)
+     from ouf_sem.discovery_request r
+     join ouf_sem.discovery_dependency d on d.scope_subject=r.created_by_subject and d.provider_id='SCHEMA_GOV_IT'
+@@ -97,4 +113,20 @@ exhausted_retry_after() {
+       and i.state='OPEN' and i.code='PROVIDER_HTTP_429'"
+ }
++checkpoint() {
++  local phase="$1" name="$2" expected_history="$3" actual
++  actual="$(history)"
++  [[ "$actual" == "$expected_history" && "$(db_identity)" == "$database" ]]
++  [[ "$(docker inspect --format '{{.Id}}' "$db")" == "$database_cid" ]]
++  printf '%s %s\n' "$database_cid" "$database" > "$trace/$phase.db"
++  printf '%s\n' "$actual" > "$trace/$phase.history"
++  sql "select jsonb_build_object(
++    'artifacts',(select count(*) from ouf_sem.semantic_artifact),
++    'revisions',(select count(*) from ouf_sem.artifact_revision),
++    'discoveryRequests',(select count(*) from ouf_sem.discovery_request))" > "$trace/$phase.population.json"
++  if [[ -n "$name" ]]; then
++    docker inspect --format '{{.Id}} {{.Image}}' "$name" > "$trace/$phase.app"
++    docker exec "$fixture" cat "/state/$phase.http.json" > "$trace/$phase.http.json"
++  fi
++}
+ exercise() {
+   local name="$1" id="$2" phase="$3"
+@@ -102,4 +134,5 @@ exercise() {
+   [[ "$(docker inspect --format '{{.Image}}' "$name")" == "$id" && "$(db_identity)" == "$database" ]]
+   docker start "$name" >/dev/null
++  [[ "$(docker inspect --format '{{.State.Running}}' "$name")" == true ]]
+   note "$phase started on image $id"
+   docker exec "$fixture" node /driver/scenario.mjs "$phase" "$@"
+@@ -107,35 +140,34 @@ exercise() {
+ }
+
+-create_app "$previous" "$old_id" -e OUF_SEM_REVIEW_BATCH_ENABLED=false
+-create_app "$candidate" "$new_id" -e OUF_SEM_REVIEW_BATCH_ENABLED=true
++create_app "$previous" "$old_id" true -e OUF_SEM_REVIEW_BATCH_ENABLED=false
++create_app "$candidate_v27" "$new_id" false -e OUF_SEM_REVIEW_BATCH_ENABLED=true
++create_app "$candidate" "$new_id" true -e OUF_SEM_REVIEW_BATCH_ENABLED=true
+ migrate "$tmp/old-sql" "$old_id"
+ old_history="$(history)"
+-[[ -n "$old_history" ]]
+-old_last_migration="$(tail -1 <<<"$old_history")"
+-case "$(git rev-parse "$PREDECESSOR_COMMIT^{commit}")" in
+-  d9f0bf9cc3ed074371a8e337ac6f833e91c2f51b) [[ "$old_last_migration" == 18:V18__* ]] ;;
+-  528881d59a018d5fd3ad4ff62b2b3b95a2b62cd3) [[ "$old_last_migration" == 19:V19__* ]] ;;
+-  f630cc5c92297aaaf1ebc27d15f28122e963d0ee) [[ "$old_last_migration" == 24:V24__discovery_traffic.sql:*:true ]] ;;
+-  ffa81696d91c917e8d81a4762888cc4da3ae8196) [[ "$old_last_migration" == 26:V26__semantic_review_batch.sql:*:true ]] ;;
+-esac
++[[ "$(tail -1 <<<"$old_history")" == 26:V26__semantic_review_batch.sql:*:true ]]
++checkpoint migrate-v26 "" "$old_history"
+ exercise "$previous" "$old_id" baseline
+ docker stop "$previous" >/dev/null
+-[[ "$(history)" == "$old_history" ]]
+-note "Predecessor seeded through $old_last_migration"
++checkpoint baseline "$previous" "$old_history"
++
++migrate "$tmp/new-sql" "$new_id" 27
++v27_history="$(history)"
++[[ "$v27_history" == "$old_history"$'\n'27:V27__discovery_provider_slots.sql:*:true ]]
++checkpoint migrate-v27 "" "$v27_history"
++exercise "$previous" "$old_id" v27
++docker stop "$previous" >/dev/null
++checkpoint v27 "$previous" "$v27_history"
++
++docker exec -i -e PGPASSWORD=ci-only "$db" psql -XwAtq -h localhost -U semantic -d semantic \
++  -v ON_ERROR_STOP=1 -f - < "$D080_SLOT_SQL" > "$trace/slot-v27.json"
++checkpoint slot-v27 "" "$v27_history"
++exercise "$candidate_v27" "$new_id" candidate-v27
++docker stop "$candidate_v27" >/dev/null
++checkpoint candidate-v27 "$candidate_v27" "$v27_history"
+
+ migrate "$tmp/new-sql" "$new_id"
+ new_history="$(history)"
+-[[ "$new_history" == "$old_history"* ]]
+-grep -Eq '^19:V19__adoption_description.sql:-?[0-9]+:true$' <<<"$new_history"
+-grep -Eq '^20:V20__structured_datatypes.sql:-?[0-9]+:true$' <<<"$new_history"
+-grep -Eq '^21:V21__published_component_vocabulary.sql:-?[0-9]+:true$' <<<"$new_history"
+-grep -Eq '^22:V22__published_value_maps.sql:-?[0-9]+:true$' <<<"$new_history"
+-grep -Eq '^23:V23__published_batch_terms.sql:-?[0-9]+:true$' <<<"$new_history"
+-grep -Eq '^24:V24__discovery_traffic\.sql:-?[0-9]+:true$' <<<"$new_history"
+-grep -Eq '^25:V25__discovery_candidate_pages\.sql:-?[0-9]+:true$' <<<"$new_history"
+-grep -Eq '^26:V26__semantic_review_batch\.sql:-?[0-9]+:true$' <<<"$new_history"
+-grep -Eq '^27:V27__discovery_provider_slots\.sql:-?[0-9]+:true$' <<<"$new_history"
+-grep -Eq '^28:V28__governed_discovery_recovery\.sql:-?[0-9]+:true$' <<<"$new_history"
+-[[ "$(cut -d: -f1 <<<"$new_history" | paste -sd,)" == "$(seq -s, 1 28)" ]]
++[[ "$new_history" == "$v27_history"$'\n'28:V28__governed_discovery_recovery.sql:*:true ]]
++checkpoint migrate-v28 "" "$new_history"
+ exercise "$candidate" "$new_id" candidate
+ retry_after_request="$(docker exec "$fixture" node -p "require('/state/retry-after.json').requestId")"
+@@ -143,16 +175,18 @@ retry_after_request="$(docker exec "$fixture" node -p "require('/state/retry-aft
+ retry_after_checkpoint="$(exhausted_retry_after)"
+ [[ -n "$retry_after_checkpoint" ]] || { echo "::error::V28 did not persist the exhausted Retry-After hold"; exit 1; }
++printf '%s\n' "$retry_after_checkpoint" > "$trace/candidate.incident.json"
+ [[ "$(sql "select string_agg(state,',' order by state) from ouf_sem.review_batch")" == COLLECTING,DECIDED,UNDER_REVIEW ]]
+ docker stop "$candidate" >/dev/null
+-[[ "$(history)" == "$new_history" ]]
++checkpoint candidate "$candidate" "$new_history"
+
+-# Restart the same container. No migration, clean, snapshot restore or SQL repair.
+-exercise "$previous" "$old_id" return "${old_last_migration%%:*}"
+-[[ "$(history)" == "$new_history" && "$(db_identity)" == "$database" ]]
+-[[ "$(exhausted_retry_after)" == "$retry_after_checkpoint" ]] || {
++# Restart the same predecessor on the committed V28 schema.
++exercise "$previous" "$old_id" return 26
++return_incident="$(exhausted_retry_after)"
++[[ "$return_incident" == "$retry_after_checkpoint" ]] || {
+   echo "::error::The exhausted Retry-After hold changed after predecessor return"
+   exit 1
+ }
+-[[ "$(sql "select count(*) from ouf_sem.approval_challenge where created_by_subject='agent'")" == 10 ]]
++printf '%s\n' "$return_incident" > "$trace/return.incident.json"
++[[ "$(sql "select count(*) from ouf_sem.approval_challenge where created_by_subject='agent'")" == 12 ]]
+ [[ "$(sql "select count(*) from ouf_sem.semantic_artifact a join ouf_sem.artifact_active_revision r using (artifact_id) where a.artifact_type='VALUE_MAP'")" == 1 ]]
+ [[ "$(sql "select count(*) from ouf_sem.value_map_proposal_source s join ouf_sem.artifact_active_revision r using (revision_id) where s.field_name='codice_servizio' and s.source_id='source-1'")" == 1 ]]
+@@ -164,3 +198,4 @@ exercise "$previous" "$old_id" return "${old_last_migration%%:*}"
+   where a.local_name='POIState' and r.lifecycle_status='UNDER_REVIEW'
+     and t.kind='LOCAL' and t.term=convert_to('poistate','UTF8')")" == 1 ]]
+-note "D-080 passed through $(tail -1 <<<"$new_history") with three adoptions, four native publications, ten review challenges including three batch rows, and the same exhausted Retry-After hold."
++checkpoint return "$previous" "$new_history"
++note "D-080 passed through $(tail -1 <<<"$new_history") with three adoptions, six native publications, twelve review challenges including three batch rows, and the same exhausted Retry-After hold."
+diff --git a/scripts/predecessor-return/scenario.mjs b/scripts/predecessor-return/scenario.mjs
+index 77509d26..c45b8249 100644
+--- a/scripts/predecessor-return/scenario.mjs
++++ b/scripts/predecessor-return/scenario.mjs
+@@ -7,4 +7,5 @@ import { classes, encoded, issuer, key, ontology, resources, retryAfterIntent, r
+ const base = 'http://127.0.0.1:8080';
+ const phase = process.argv[2];
++const evidence = { phase, checks: {} };
+ const predecessorSchema = Number(process.argv[3]);
+ const rdf = resources('/ontopia');
+@@ -54,8 +55,12 @@ function proposal(route, args, commandKey = randomUUID()) {
+
+ async function discover(uri) {
+-  const request = await delegated('discovery', 'discovery/request', 'discovery', cap('discovery'), {
+-    requestedArtifactType: 'CLASS', intent: 'punto di interesse', preferredLanguages: ['it'], idempotencyKey: randomUUID(),
+-  }, {operation: 'COMMAND'});
+-  const requestId = request.requestId;
++  const retryWorker = phase === 'v27' || phase === 'return';
++  const intent = retryWorker ? 'retryonced080' + phase : 'punto di interesse';
++  let rateLimited = false;
++  const args = {requestedArtifactType: 'CLASS', intent,
++    preferredLanguages: ['it'], idempotencyKey: randomUUID()};
++  const submit = () => delegated('discovery', 'discovery/request', 'discovery', cap('discovery'), args, {operation: 'COMMAND'});
++  const {requestId} = await submit();
++  assert.equal((await submit()).requestId, requestId);
+   for (let i = 0; i < 60; i++) {
+     const status = await delegated('discovery', 'discovery/status', 'discovery.status', cap('discovery'), {requestId});
+@@ -64,7 +69,16 @@ async function discover(uri) {
+       const match = rows.find(row => row.canonical_uri === uri && row.provider_id === 'SCHEMA_GOV_IT');
+       assert.ok(match, 'Expected discovered class ' + uri);
++      if (retryWorker) {
++        assert.ok(rateLimited, 'Expected a persisted rate-limit wait before success');
++        assert.ok(status.attemptCount > 1, 'Expected the predecessor worker to retry the same job');
++      }
++      evidence.checks.discovery = {requestId, state: status.state, replayRequestId: requestId,
++        candidateId: match.candidate_id, attempts: status.attemptCount, rateLimited};
+       return {requestId, candidateId: match.candidate_id};
+     }
+-    assert.ok(['PENDING', 'RUNNING'].includes(status.state) && !status.errorCode,
++    if (retryWorker && status.state === 'PENDING' && status.recoveryState === 'RETRY_WAIT')
++      rateLimited ||= status.errorCode === 'SEM_DISCOVERY_RATE_LIMITED';
++    assert.ok(['PENDING', 'RUNNING'].includes(status.state) &&
++      (!status.errorCode || (retryWorker && status.errorCode === 'SEM_DISCOVERY_RATE_LIMITED')),
+       'Discovery ' + status.state + ' ' + (status.errorCode ?? ''));
+     await sleep(1000);
+@@ -161,5 +175,5 @@ async function adoptAndReview(name, publish) {
+     assert.equal(replay.status, 'UNDER_REVIEW');
+     assert.equal(replay.challengeId, review.challengeId);
+-    return;
++    return {revisionId, challengeId: review.challengeId};
+   }
+   const decision = await ths(path + '/decision', {decision: 'APPROVED'});
+@@ -239,4 +253,24 @@ async function publishNative({semanticId, artifactType, labels, definition, rati
+ }
+
++async function readProbe(ref) {
++  const item = await delegated('read', 'consultation/get', 'consultation.read', cap('read'), ref);
++  assert.equal(item.status, 'ACTIVE');
++  assert.equal(item.revision_id, ref.revisionId);
++  assert.equal(item.publication_set_id, ref.publicationSetId);
++  const rows = await delegated('read', 'consultation/search', 'search', cap('search'),
++    {q: ref.semanticId, type: 'CLASS', namespace: 'https://example.org/d080/'});
++  assert.ok(rows.some(row => row.semantic_id === ref.semanticId && row.revision_id === ref.revisionId && row.status === 'ACTIVE'));
++  return ref;
++}
++
++async function writeProbe(name) {
++  const ref = await publishNative({semanticId: 'https://example.org/d080/' + name,
++    artifactType: 'CLASS', labels: {it: name}, definition: {}});
++  writeFileSync('/state/' + name + '.json', JSON.stringify(ref));
++  return readProbe(ref);
++}
++
++const loadProbe = name => JSON.parse(readFileSync('/state/' + name + '.json'));
++
+ async function publishValueMap() {
+   const vocabularyId = 'https://example.org/termini/Servizi';
+@@ -341,7 +375,9 @@ try {
+   throw error;
+ }
++evidence.checks.readiness = 'UP';
+ console.log(phase + ': release readiness and cutover UP');
+ if (phase === 'baseline' || phase === 'candidate') {
+   if (phase === 'candidate') {
++    evidence.checks.v27ReadBack = [await readProbe(loadProbe('PredecessorV27')), await readProbe(loadProbe('CandidateV27'))];
+     await candidateBatches();
+     await publishDatatype();
+@@ -352,13 +388,36 @@ if (phase === 'baseline' || phase === 'candidate') {
+   writeFileSync('/state/' + phase + '.json', JSON.stringify(record));
+   console.log(phase + ': published and resolved ' + record.semanticId + ' revision ' + record.revisionId);
+-  if (phase === 'candidate') await seedRetryAfter();
++  evidence.checks.publication = {revisionId: record.revisionId, publicationSetId: record.publicationSetId};
++  if (phase === 'candidate') {
++    await seedRetryAfter();
++    evidence.retryAfterRequestId = loadProbe('retry-after').requestId;
++    evidence.checks.retryAfterReplay = true;
++    evidence.checks.candidateWrites = ['review batches', 'datatype', 'value map', 'OntoPiA adoption'];
++  }
++} else if (phase === 'v27') {
++  const prior = JSON.parse(readFileSync('/state/baseline.json'));
++  await readPublished(prior, prior.publicationSetId);
++  const replay = await proposal('adopt', prior.selection, prior.adoptionKey);
++  assert.equal(replay.status, 'ACTIVE');
++  assert.equal(replay.revisionId, prior.revisionId);
++  assert.equal(replay.publicationSetId, prior.publicationSetId);
++  await discover(ontology + '/' + classes[2]);
++  evidence.checks.baselineReplay = {revisionId: replay.revisionId, publicationSetId: replay.publicationSetId};
++  evidence.checks.publication = await writeProbe('PredecessorV27');
++  console.log('v27: predecessor publication read, adoption replay and fresh discovery succeeded');
++} else if (phase === 'candidate-v27') {
++  evidence.checks.predecessorRead = await readProbe(loadProbe('PredecessorV27'));
++  evidence.checks.publication = await writeProbe('CandidateV27');
+ } else if (phase === 'return') {
+   assert.ok(Number.isInteger(predecessorSchema) && predecessorSchema > 0);
+   const load = name => JSON.parse(readFileSync('/state/' + name + '.json'));
+   const limited = load('retry-after');
++  evidence.checks.v27ReadBack = [await readProbe(loadProbe('PredecessorV27')), await readProbe(loadProbe('CandidateV27'))];
+   const status = await retryAfterDiscovery('status', 'discovery.status', {requestId: limited.requestId});
+   assert.equal(status.requestId, limited.requestId);
+   assert.equal(millis(status.budgetDeadline), millis(limited.budgetDeadline));
+   await checkRetryAfter(limited.args, status, predecessorSchema);
++  evidence.retryAfterRequestId = limited.requestId;
++  evidence.checks.retryAfterReplay = true;
+   console.log('return: exhausted Retry-After job remains readable and replayable');
+   const batches = load('batches');
+@@ -429,5 +488,8 @@ if (phase === 'baseline' || phase === 'candidate') {
+   assert.equal(retry.revisionId, candidate.revisionId);
+   assert.equal(retry.publicationSetId, candidate.publicationSetId);
+-  await adoptAndReview(classes[2], false);
++  evidence.checks.candidateReplay = {revisionId: retry.revisionId, publicationSetId: retry.publicationSetId};
++  evidence.checks.reviewWrite = await adoptAndReview(classes[2], false);
+   console.log('return: both publications resolved, candidate receipt replayed, new adoption reviewed and retried');
+ } else throw new Error('Unknown scenario');
++
++writeFileSync('/state/' + phase + '.http.json', JSON.stringify(evidence));

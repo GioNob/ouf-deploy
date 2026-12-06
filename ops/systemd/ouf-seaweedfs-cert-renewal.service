@@ -1,0 +1,22 @@
+[Unit]
+Description=Renew the SeaweedFS stage certificates
+After=docker.service network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=15min
+StartLimitBurst=2
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+UMask=0077
+StateDirectory=ouf-seaweedfs-cert-renewal
+StateDirectoryMode=0755
+ExecStart=/usr/bin/python3 -I -B -u /opt/ouf-seaweedfs-cert-renewal/main.py
+TimeoutStartSec=45min
+TimeoutStopSec=15min
+Restart=on-abnormal
+RestartSec=30s
+KillMode=mixed
+StandardOutput=journal
+StandardError=journal

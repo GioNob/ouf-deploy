@@ -1,12 +1,12 @@
 # Attivazione della linea V · D-119
 
-Preparazione locale sul ramo `sprint-03/task-vline-prep`, alla base `eb26ada9`. Stato dell'attivazione **HELD**. Verificare in esercizio ogni prerequisito con le ricevute correnti. Gli handoff locali `_handoff/sprint-03/v-enable-stato.md`, `lotto-v-enable.md`, `m8-stato-0312.md`, `task-sem2-go.md` ed `e2e-linea-v-piano.md` ricostruiscono candidati e decisioni. Per la consegna fanno fede la testa protetta, la CI, il profilo e il runtime osservato.
+Preparazione locale sul ramo `sprint-03/task-vline-prep`, in allineamento a `main` (`3adb0b70`). Stato dell'attivazione **HELD**. Verificare in esercizio ogni prerequisito con le ricevute correnti. Gli handoff locali `_handoff/sprint-03/v-enable-stato.md`, `lotto-v-enable.md`, `m8-stato-0312.md`, `task-sem2-go.md` ed `e2e-linea-v-piano.md` ricostruiscono candidati e decisioni. Per la consegna fanno fede la testa protetta, la CI, il profilo e il runtime osservato.
 
 ## Sequenza e concorrenza
 
 Durante Semantic si possono scegliere revisioni e digest, qualificare artefatti e profili offline, preparare custodia e recinti, definire il budget per entrambe le collezioni e compilare i casi E2E e G3. Si possono raccogliere letture indipendenti. Ogni lettura che dipende dalla topologia, dal profilo A2 o dalla testa R3 va ripetuta a cutover concluso.
 
-D-119 richiede il recupero R-069, la qualifica R3 con stop→R1, finestra G3 e reboot presidiato A4, e T2 installata spenta con il solo mandato D-104 in laboratorio secondo D-116. Dopo Semantic, acquisire la ricevuta della testa effettivamente selezionata (avanti sulla 41 o ritorno sulla 42 secondo il piano dell'owner), lease e membri correnti, smoke Semantic, Gateway, Onboarding e MCP e chiusura dell'eventuale ritorno. Se la testa è quella del ritorno, riqualificare anche la compatibilità funzionale T2 con quel Semantic. Riqualificare i candidati V contro la baseline osservata. Le mutazioni D-119 sul VPS sono in serie, con le finestre Semantic chiuse. Executor/profilo A2, reti, Gateway, Onboarding, MCP, discovery e quote Semantic sono risorse condivise. Una build terminata o un trasporto verificato da soli non autorizzano l'apply.
+D-119 richiede il recupero R-069, la qualifica R3 con stop→R1, finestra G3 e reboot presidiato A4, e il gate M8/D-116 descritto sotto. Il runbook Semantic T2 riporta il cutover in **NO-GO**. A finestra Semantic chiusa acquisire la ricevuta della testa effettiva, il lease e i membri correnti, gli smoke Semantic, Gateway, Onboarding e MCP e la chiusura dell'eventuale ritorno. Il forward seleziona la 41. Il ritorno seleziona la 42 e ripristina lo stesso CID Semantic #75 con la coppia R3 della 40, conservando V27 e V28 se committate. Prima della firma, il ritorno può chiudersi sulla 40 se le prove A2 riconciliano gli effetti. Riqualificare i candidati V contro la baseline osservata e, in caso di ritorno, verificare la compatibilità con il Semantic ripristinato e la storia Flyway effettiva. Le mutazioni D-119 sul VPS sono in serie, con le finestre Semantic chiuse. Executor/profilo A2, reti, Gateway, Onboarding, MCP, discovery e quote Semantic sono risorse condivise. Una build terminata o un trasporto verificato da soli non autorizzano l'apply. [Runbook Semantic T2](OUF_SEMANTIC_T2_GO_20261206.md)
 
 | Finestra | Input e apply | Verifica per chiudere | Ritorno |
 |---|---|---|---|
@@ -33,7 +33,7 @@ In ogni finestra usare un solo plan corrente e la review del job protetto sul di
 
 | Controllo | Lettura pronta | HELD se |
 |---|---|---|
-| Consegna e baseline | Leggere ricevute Semantic/R3 e profilo A2 secondo [la procedura](PROCEDURE_RILASCIO.md#prerequisiti-e-preflight-in-sola-lettura). Confrontare commit, digest e immagine con gli input approvati della finestra. | Cambio in corso, receipt incompleta, ref drift, plan consumato o ritorno da riqualificare. |
+| Consegna e baseline | Leggere ricevute Semantic/R3 e profilo A2 secondo il [preflight Semantic T2](OUF_SEMANTIC_T2_GO_20261206.md#preflight-vps-in-sola-lettura). Confrontare commit, digest e immagine con gli input approvati della finestra. Verificare i ruoli A2 e i pin della testa selezionata, compreso il D-042 della coppia 40 per 41/42. | Cambio in corso, receipt incompleta, ref drift, plan consumato o ritorno da riqualificare. |
 | Mock e route | `vertical-mock-admin.yml` con `command=status`, payload `{}` e modulo dichiarato. Sonda HTTPS con CA e nome attesi dalla configurazione privata. Dopo Gateway, leggere entrambi i binding, le origini permesse e i cataloghi dal principal previsto. | TLS, readiness, binding o recinto non provati. Per V5-12 l'assenza del secondo binding lascia il caso `HELD`. |
 | Profili e frame | Confrontare SHA-256 dei profili e dei file montati con i pin approvati. Rileggere l'inspect dei due CID e verificare la coppia di bind con il comando sotto. Confrontare proprietà M6/M7 con esempi e ricevute owner. | UID o bind non provati; proiezione mancante/scaduta dopo la pubblicazione; flag V o pin divergenti. |
 | Quota estrazione | Leggere catalogo e permessi dal plan di [source-api-quota](OUF_SOURCE_API_QUOTA.md#piano-e-approvazione). Dal binding corrente leggere finestra, burst, limite e budget. Stimare il consumo aggregato di tempo zero, paginazione, sonde di schema, poll e retry per entrambe le collezioni, nel rispetto di TTL del cursore e pausa THS. | Drift di catalogo o permessi, concorrenza o budget senza margine documentato. Il rifiuto quota previsto dal copione si verifica durante l'E2E. |
@@ -65,12 +65,15 @@ Le letture usano l'endpoint Unix locale dell'owner. Il template Docker estrae CI
 **Ritorno.** Nel preflight rileggere il piano di ritorno e provare ogni invocazione privilegiata sul banco isolato con lo stesso account, comando assoluto, argomenti, directory di lavoro e modalità non interattiva previsti dal ritorno. Conservare il riscontro della prova, inclusi esito e digest approvato. Sul sito controllare la policy sudo per gli stessi argomenti sotto la stessa identità. Per esempio, per l'apply di ritorno A2 usare un solo array:
 
 ```bash
+: "${RETURN_CHECKOUT:?HELD CHECKOUT_A2}" "${RETURN_PROFILE:?HELD PROFILO_A2}" \
+  "${RETURN_PLAN_SHA256:?HELD DIGEST_A2}"
+[[ $RETURN_PLAN_SHA256 =~ ^[0-9a-f]{64}$ ]] || { printf '%s\n' 'HELD DIGEST_A2'; exit 2; }
 return_a2=(/usr/bin/python3 -I -B "$RETURN_CHECKOUT/scripts/install-ouf-a2.py" \
   apply "$RETURN_PROFILE" --plan-sha256 "$RETURN_PLAN_SHA256")
 python3 -B scripts/read-vline-preflight.py return-access -- "${return_a2[@]}"
 ```
 
-In prova e al ritorno autorizzato eseguire `sudo -n -- "${return_a2[@]}"`. Il controllo della policy e la ricevuta dell'esecuzione sul banco sono entrambi richiesti. Ripetere la verifica se cambiano piano, comando, argomenti o account. Il piano A2 si genera con `plan` e l'apply riceve il digest approvato come argomento. [Procedura A2](PROCEDURE_RILASCIO.md#copia-verifica-sha-256-e-reinstallazione)
+In prova e al ritorno autorizzato eseguire `sudo -n -- "${return_a2[@]}" </dev/null`. Il controllo della policy e la ricevuta dell'esecuzione sul banco sono entrambi richiesti. Ripetere la verifica se cambiano piano, comando, argomenti o account. Generare il piano A2 con `sudo -n` e `plan <profilo>` e passare il digest approvato all'apply. Verificare la compatibilità del profilo di ritorno con la testa Semantic/R3 effettiva prima di usarlo. [Procedura A2](PROCEDURE_RILASCIO.md#copia-verifica-sha-256-e-reinstallazione)
 
 **Banco G3.** Tutti i casi G3 usano Docker **29.8.1** e `containerd.service` **2.3.5**. Il runner acquisisce `engine-pre.json` e `engine-post.json` con boot ID e controlla i PID di systemd, le versioni effettive e i proprietari dei socket. Per i casi V5 avviati direttamente nel guest usare gli stessi archivi verificati e lo stesso setup dalla directory di staging del guest. Eseguire il controllo qui sotto prima di ogni caso e dopo un reboot. Motore diverso, socket discordante o ricevuta mancante lasciano il caso `HELD`. Tenere arresti, revoche, fault e ritorni V5 sul banco. [Banco VM](OUF_G3_VM_QUALIFICATION.md) · [Setup del motore](../tests/vm/g3/mountpoints-engine.sh)
 

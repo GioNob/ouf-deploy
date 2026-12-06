@@ -24,6 +24,21 @@ LIB += ("semantic_dns_policy", "vertical_mock_admin", "source_api_quota", "r3_na
 MODELS = ("transition_journal", "gated_creation_plan", "gated_process_observation")
 QUOTA_DB_FIELDS = {"postgresCid": "postgresCid", "socket": "socket", "user": "adminUser", "database": "database", "schema": "ownerRole"}
 
+def library_sources():
+    for directory, modules in (("privileged_executor", LIB), ("semantic_application_cutover", MODELS),
+                               ("semantic_provider_r3", ("semantic_identity_v25",))):
+        for module in modules:
+            name = f"{module}.py"
+            yield name, f"tools/{directory}/{name}"
+    for name in ("discovery-queue.sql", "source-api-rate-quota.sql"):
+        yield name, f"tools/privileged_executor/{name}"
+    release_modules = ("__init__ contract docker flyway frame mcp_artifact operation postgres provenance recovery retention return_operation "
+                       "transport frame_spec install_contract install_operation persistent_paths profile_options config_delta reviewed public_output fingerprints")
+    for module in release_modules.split():
+        name = f"module_release/{module}.py"
+        yield name, f"tools/{name}"
+
+
 def check(ok, code):
     if not ok:
         raise ValueError(code)
@@ -49,7 +64,7 @@ def inspect(profile):
                 "environment", "installRoot", "leaseJournal", "socket", "roleCids", "roleTables", "originalProfile",
                 "retainedName", "failedName", "readinessPort", "runbooks", "probe", "queue", "modules"}
     optional = {"successorImage", "nextSuccessorImage", "gateway", "runnerName", "semanticDatabase",
-                "semanticBackendAliases", "fingerprintKeyFile", "sourceApiQuota"}
+                "semanticBackendAliases", "fingerprintKeyFile", "sourceApiQuota", "semanticT2Base"}
     check(required <= set(cfg) <= required | optional and all(type(cfg[k]) is int and cfg[k] > 0 for k in ("repositoryId","environmentId"))
           and type(cfg["readinessPort"]) is int and 0 < cfg["readinessPort"] < 65536, "INSTALL_PROFILE_FIELDS")
     check(re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", cfg["repository"]) and cfg["branch"]
@@ -99,6 +114,43 @@ def inspect(profile):
     last = max((int(role.removeprefix("start-")) for role in roles
                 if re.fullmatch(r"start-[1-9][0-9]{1,2}", role)), default=0)
     check(29 <= last <= 256, "RUNBOOK_SET_REQUIRED")  # R3 authorization.MAX_CHAIN
+    if "semanticT2Base" in cfg:
+        base = cfg["semanticT2Base"]
+        receipts = {"wrapper", "upgradeReceipt", "startReceipt", "d042"}
+        stamps = {"authoritySha256", "returnArchiveSha256"}
+        check(isinstance(base, dict) and set(base) - {"books"} == receipts | stamps | {"volatileSource"}
+              and "nextSuccessorImage" in cfg and last == 42, "SEMANTIC_T2_PROFILE")
+        check(all(isinstance(base[key], str) and re.fullmatch("[0-9a-f]{64}", base[key])
+                  for key in stamps), "SEMANTIC_T2_PROFILE")
+        for key in receipts:
+            binding = base[key]
+            check(isinstance(binding, dict) and set(binding) == {"path", "sha256"}
+                  and isinstance(binding["path"], str) and Path(binding["path"]).is_absolute()
+                  and isinstance(binding["sha256"], str)
+                  and re.fullmatch("[0-9a-f]{64}", binding["sha256"]), "SEMANTIC_T2_PROFILE")
+            path = Path(binding["path"])
+            safe(path)
+            check(path.is_file() and sha(path.read_bytes()) == binding["sha256"], "SEMANTIC_T2_FILE_DRIFT")
+        check(isinstance(base["volatileSource"], str), "SEMANTIC_T2_VOLATILE_SOURCE")
+        source = Path(base["volatileSource"])
+        check(source.is_absolute() and source.is_dir(), "SEMANTIC_T2_VOLATILE_SOURCE")
+        safe(source)
+        if "books" in base:
+            books = base["books"]
+            check(isinstance(books, dict) and set(books) == {"site", "python", "delivery"}, "SEMANTIC_T2_BOOKS")
+            delivery = Path(books["delivery"])
+            check(delivery.is_absolute() and delivery.is_dir(), "SEMANTIC_T2_BOOK_DELIVERY")
+            safe(delivery)
+            for name in ("site", "python"):
+                item = books[name]
+                check(isinstance(item, dict) and set(item) == {"path", "sha256"} and
+                      isinstance(item["sha256"], str) and re.fullmatch("[0-9a-f]{64}", item["sha256"]),
+                      "SEMANTIC_T2_BOOK_BINDING")
+                path = Path(item["path"])
+                check(path.is_absolute() and path.is_file(), "SEMANTIC_T2_BOOK_BINDING")
+                safe(path)
+                check(sha(path.read_bytes()) == item["sha256"], "SEMANTIC_T2_BOOK_FILE_DRIFT")
+
     expected = {f"{op}-{version}" for op in ops
                 for version in range(28 if op in ("issue", "upgrade") else 27, last + 1)}
     check(roles == expected, "RUNBOOK_SET_REQUIRED")
@@ -110,6 +162,14 @@ def inspect(profile):
               "RUNBOOK_BINDING_REQUIRED")
         name = {"start":"r3-operate.sh", "stop":"r3-operate.sh", "probe":"c-probe.sh"}.get(op, f"r3-{op}-v{version}.sh")
         raw_book = git("cat-file", "blob", spec["artifactCommit"] + ":ops/vps/" + name)
+        if b'Generated by gen_r3_runbook_delivery.py --semantic-t2.' in raw_book:
+            books = cfg.get("semanticT2Base", {}).get("books")
+            pin = re.findall(rb"^manifest=([0-9a-f]{64})$", raw_book, re.M)
+            check(books and len(pin) == 1, "SEMANTIC_T2_BOOK_BINDINGS_REQUIRED")
+            closure = Path(books["delivery"]) / "SHA256SUMS"
+            safe(closure)
+            check(closure.is_file() and sha(closure.read_bytes()) == pin[0].decode("ascii"),
+                  "SEMANTIC_T2_BOOK_DELIVERY_DRIFT")
         check(sha(raw_book) == spec["sha256"] and
               re.findall(rb"^C=([0-9a-f]{40})$", raw_book, re.M) == [spec["sourceCommit"].encode()]
               and spec["sourceCommit"] != "0"*40, "RUNBOOK_PIN_DRIFT")
@@ -117,15 +177,16 @@ def inspect(profile):
         spec["path"] = str(book)
         files[book] = (raw_book, 0o600)
     files[ROOT / "profile.json"] = (json.dumps(cfg, sort_keys=True, separators=(",", ":")).encode(), 0o600)
-    for module, directory in [(n, "privileged_executor") for n in LIB] + [
-            (n, "semantic_application_cutover") for n in MODELS] + [("semantic_identity_v25", "semantic_provider_r3")]:
-        files[ROOT / "lib" / (module + ".py")] = (blob(f"tools/{directory}/{module}.py"), 0o600)
-    for sql in ("discovery-queue.sql", "source-api-rate-quota.sql"):
-        files[ROOT / "lib" / sql] = (blob("tools/privileged_executor/" + sql), 0o600)
+    files.update({ROOT / "lib" / target: (blob(source), 0o600) for target, source in library_sources()})
+    renewal = ROOT / "books" / "seaweedfs-cert-renewal" / cfg["commit"]
+    for directory, names in (
+            ("ops/vps", ("seaweedfs-cert-renewal-install.sh",)),
+            ("ops/systemd", ("ouf-seaweedfs-cert-renewal.service", "ouf-seaweedfs-cert-renewal.timer")),
+            ("tools/cert_autorenew", ("main.py", "change.py", "rotation.py", "common.py", "certs.py",
+                                     "site_profile.py", "probes.py", "java_tls.py", "stores.py", "s3get.py",
+                                     "TlsProbe.class"))):
+        files.update({renewal / name: (blob(f"{directory}/{name}"), 0o600) for name in names})
     package = ROOT / "lib" / "module_release"
-    release_modules = ("__init__ contract docker flyway frame mcp_artifact operation postgres provenance recovery retention return_operation "
-                       "transport frame_spec install_contract install_operation persistent_paths profile_options config_delta reviewed public_output fingerprints")
-    files.update({package / f"{name}.py": (blob(f"tools/module_release/{name}.py"), 0o600) for name in release_modules.split()})
     contract = types.ModuleType("release_contract")  # Use the same validated commit bytes as the executor.
     exec(compile(files[package / "contract.py"][0], "contract.py", "exec"), vars(contract))
     check("semanticDatabase" not in cfg or contract.valid_semantic_database(cfg["semanticDatabase"]), "SEMANTIC_DATABASE_PROFILE_REQUIRED")
@@ -283,8 +344,10 @@ def install(files, spec):
         if RULE in changed:
             staged[RULE] = stage(RULE, *files[RULE], cleanup)
             visudo("-f", str(staged[RULE]))
+        profile = files[ROOT / "profile.json"][0]
+        renewal = ROOT / "books" / "seaweedfs-cert-renewal"
         for directory in (ROOT, ROOT / "lib", ROOT / "lib/module_release", ROOT / "books",
-                          ROOT / "state", *journals(files[ROOT / "profile.json"][0])):
+                          renewal, renewal / json.loads(profile)["commit"], ROOT / "state", *journals(profile)):
             if not directory.exists():
                 directory.mkdir(mode=0o700)
                 sync_dir(directory.parent)
@@ -345,27 +408,22 @@ def installation_lock():
         os.close(fd)
 
 
-class InstallerArguments(argparse.ArgumentParser):
+class Arguments(argparse.ArgumentParser):
     def error(self, message):
-        print(json.dumps({"state": "HELD", "reason": "ARGUMENTS_REQUIRED_OR_INVALID"}))
-        raise SystemExit(2)
+        raise ValueError("INSTALL_ARGUMENTS_REQUIRED")
 
 
 def main(argv=None):
-    parser = InstallerArguments(description=__doc__)
+    parser = Arguments(description=__doc__, allow_abbrev=False)
     parser.add_argument("mode", choices=("bootstrap", "plan", "apply"))
     parser.add_argument("profile")
     parser.add_argument("--plan-sha256")
     args = parser.parse_args(argv)
-    if not args.profile:
-        parser.error("profile required")
-    if args.mode != "plan" and not args.plan_sha256:
-        print(json.dumps({"state": "HELD", "reason": "APPROVED_PLAN_SHA256_REQUIRED"}))
-        return 2
-    check(os.geteuid() == 0 and sys.flags.isolated, "ROOT_ISOLATED_REQUIRED")
+    check(args.profile, "INSTALL_ARGUMENTS_REQUIRED")
+    check(args.mode == "plan" or re.fullmatch("[0-9a-f]{64}", args.plan_sha256 or ""), "INSTALL_PLAN_SHA256_REQUIRED")
+    check(hasattr(os, "geteuid") and os.geteuid() == 0 and sys.flags.isolated, "ROOT_ISOLATED_REQUIRED")
     os.umask(0o077)
-    profile = Path(args.profile)
-    files = inspect(profile)
+    files = inspect(Path(args.profile))
     spec = manifest(files)
     stamp = sha(json.dumps(spec, sort_keys=True, separators=(",", ":")).encode())
     print(json.dumps({"files": spec, "planSha256": stamp}, indent=2))
@@ -373,11 +431,18 @@ def main(argv=None):
         return
     check(args.plan_sha256 == stamp, "INSTALL_PLAN_DRIFT")
     with installation_lock():
-        files = inspect(profile)
+        files = inspect(Path(args.profile))
         check(manifest(files) == spec, "INSTALL_PLAN_DRIFT")
         install(files, spec)
     print("OUF_A2_INSTALLED")
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        main()
+    except (OSError, KeyError, TypeError, ValueError, subprocess.CalledProcessError) as error:
+        reason = str(error) if isinstance(error, ValueError) else ""
+        reason = reason if re.fullmatch("[A-Z][A-Z0-9_]+", reason) else "INSTALL_INPUT_OR_IO_UNPROVEN"
+        usage = {"INSTALL_ARGUMENTS_REQUIRED": "ARGUMENTS_REQUIRED_OR_INVALID", "INSTALL_PLAN_SHA256_REQUIRED": "APPROVED_PLAN_SHA256_REQUIRED"}
+        print(json.dumps({"state" if reason in usage else "status": "HELD", "reason": usage.get(reason, reason)}))
+        sys.exit(2)
