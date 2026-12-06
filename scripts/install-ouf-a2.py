@@ -24,6 +24,21 @@ LIB += ("semantic_dns_policy", "vertical_mock_admin", "source_api_quota", "r3_na
 MODELS = ("transition_journal", "gated_creation_plan", "gated_process_observation")
 QUOTA_DB_FIELDS = {"postgresCid": "postgresCid", "socket": "socket", "user": "adminUser", "database": "database", "schema": "ownerRole"}
 
+def library_sources():
+    for directory, modules in (("privileged_executor", LIB), ("semantic_application_cutover", MODELS),
+                               ("semantic_provider_r3", ("semantic_identity_v25",))):
+        for module in modules:
+            name = f"{module}.py"
+            yield name, f"tools/{directory}/{name}"
+    for name in ("discovery-queue.sql", "source-api-rate-quota.sql"):
+        yield name, f"tools/privileged_executor/{name}"
+    release_modules = ("__init__ contract docker flyway frame mcp_artifact operation postgres provenance recovery retention return_operation "
+                       "transport frame_spec install_contract install_operation persistent_paths profile_options config_delta reviewed public_output fingerprints")
+    for module in release_modules.split():
+        name = f"module_release/{module}.py"
+        yield name, f"tools/{name}"
+
+
 def check(ok, code):
     if not ok:
         raise ValueError(code)
@@ -162,15 +177,8 @@ def inspect(profile):
         spec["path"] = str(book)
         files[book] = (raw_book, 0o600)
     files[ROOT / "profile.json"] = (json.dumps(cfg, sort_keys=True, separators=(",", ":")).encode(), 0o600)
-    for module, directory in [(n, "privileged_executor") for n in LIB] + [
-            (n, "semantic_application_cutover") for n in MODELS] + [("semantic_identity_v25", "semantic_provider_r3")]:
-        files[ROOT / "lib" / (module + ".py")] = (blob(f"tools/{directory}/{module}.py"), 0o600)
-    for sql in ("discovery-queue.sql", "source-api-rate-quota.sql"):
-        files[ROOT / "lib" / sql] = (blob("tools/privileged_executor/" + sql), 0o600)
+    files.update({ROOT / "lib" / target: (blob(source), 0o600) for target, source in library_sources()})
     package = ROOT / "lib" / "module_release"
-    release_modules = ("__init__ contract docker flyway frame mcp_artifact operation postgres provenance recovery retention return_operation "
-                       "transport frame_spec install_contract install_operation persistent_paths profile_options config_delta reviewed public_output fingerprints")
-    files.update({package / f"{name}.py": (blob(f"tools/module_release/{name}.py"), 0o600) for name in release_modules.split()})
     contract = types.ModuleType("release_contract")  # Use the same validated commit bytes as the executor.
     exec(compile(files[package / "contract.py"][0], "contract.py", "exec"), vars(contract))
     check("semanticDatabase" not in cfg or contract.valid_semantic_database(cfg["semanticDatabase"]), "SEMANTIC_DATABASE_PROFILE_REQUIRED")

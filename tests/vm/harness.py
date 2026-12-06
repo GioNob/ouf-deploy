@@ -191,6 +191,15 @@ def stage_adapter_switch(destination, *, quota):
     stage["write_sources"](destination / "adapter-switch-g2-sources", retained_sources)
 
 
+def stage_semantic_t2_executor(destination):
+    repo = ROOT.parents[1]
+    installer = runpy.run_path(str(repo / 'scripts/install-ouf-a2.py'))
+    for name, source in installer['library_sources']():
+        target = destination / 'semantic-t2-executor' / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(repo / source, target)
+
+
 def stage_semantic_t2(destination):
     repo = ROOT.parents[1]
     entry = runpy.run_path(str(repo / 'scripts/gen_r3_runbook_delivery.py'))
@@ -205,8 +214,7 @@ def stage_semantic_t2(destination):
             target = destination / folder / name
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(raw)
-    shutil.copytree(repo / 'tools/privileged_executor', destination / 'semantic-t2-executor',
-                    ignore=shutil.ignore_patterns('__pycache__'))
+    stage_semantic_t2_executor(destination)
 
 
 def stage_suite(suite, destination, *, deliver_g3=False, window_inputs=False, adapter_switch=None):
