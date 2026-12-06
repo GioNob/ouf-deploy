@@ -5,10 +5,6 @@ export PATH=/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 test "$(hostname)" = vmtest
 install -d -m 0700 /var/lib/g3-vm
 case "$1" in
-    window-live-lifecycle) bash mountpoints-engine.sh verify >/dev/null ;;
-    *) bash mountpoints-engine.sh reboot ;;
-esac
-case "$1" in
     nft-before-pointer-cas) exec bash migration-63l.sh pre ;;
 esac
 cp -R -- source /var/lib/g3-vm/

@@ -6,8 +6,16 @@ import sys
 from uuid import UUID
 
 
+SITE_ENGINE_CASES = {
+    "g3/governed-stop", "g3/active-reboot", "g3/same-boot-replacement",
+    "g3/adapter-switch-mountpoints", "g3/window-live-lifecycle",
+}
+
+
 def requires_site_engine(scenario):
-    return scenario.startswith("g3/")
+    return scenario in SITE_ENGINE_CASES or (
+        scenario == "g3/window-reboot" or scenario.startswith("g3/window-reboot-")
+    )
 
 
 def engine_observation(boot_id):

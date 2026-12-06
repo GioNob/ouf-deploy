@@ -45,17 +45,33 @@ Per D-082 registrare nella matrice ID, caso, fase, data UTC, commit, link al run
 ### Qualifica reboot sul motore del sito
 
 Per A3/A4 conservare le ricevute di `g3/governed-stop`, `g3/active-reboot`,
-`g3/window-reboot`, `g3/window-reboot-signed` e
-`g3/window-reboot-post-cas` dal workflow G3 al commit approvato. Usare Docker
-29.8.1 e containerd di sistema 2.3.5 per tutti gli scenari `g3/*`. Nei guest
-standard il banco richiede i due archivi verificati e usa il `runc` di
-Docker in `/usr/local/bin`. Per ogni caso esigere
+`g3/window-reboot`, `g3/window-reboot-signed`, `g3/window-reboot-post-cas`,
+`g3/same-boot-replacement` e `g3/adapter-switch-mountpoints` dal workflow G3
+al commit approvato. Questi scenari usano Docker 29.8.1 e containerd di
+sistema 2.3.5. Il banco installa i due archivi verificati e usa il `runc`
+di Docker in `/usr/local/bin`. `g3/window-live-lifecycle` verifica le stesse
+versioni nella sua base offline già preparata. Le prove V5 e Semantic T2
+che toccano reboot, avvio governato, cancello USR1 o mountpoints/D-042 usano
+il motore del sito sui rispettivi rami.
+
+Gli altri scenari storici usano il banco standard con `docker.io` di Debian
+e `overlay2`, inclusi gli switch adapter storici. La loro migrazione al motore
+del sito è rinviata a un task dedicato.
+
+Per ogni caso sul motore del sito esigere
 `checks["A4-VM-SITE-ENGINE"] == true` in `result.json`. Il controllo lega
 `site-engine.json` alle ricevute pre/post e ai boot letti via SSH, incluso
 il caso in cui entrambe le fasi condividono il boot. Nei casi con osservatore, `ssh-state.json` registra anche lo stato
 intermedio prima della ripresa. Conservare commit, tentativo del workflow,
 artefatto per scenario ed esito del controllo di ciascuna fase. Un caso
 saltato, un artefatto incompleto o un motore differente tengono A4 in `HELD`.
+
+Nel run `47669064780`, `adapter-switch-return` ha restituito
+`VM_D042_OVERLAY2_REQUIRED` e il log di `governed-stop` ha mostrato il socket
+Docker assente durante l'installazione della fixture. La correzione locale
+attende la notifica di Docker anche dopo il riavvio del servizio. La fixture
+verifica l'API sullo stesso socket prima di importare e riporta lo stderr
+se l'import fallisce. La conferma nel guest richiede un nuovo run.
 
 Lo stop governato copre il percorso operativo della prima finestra. Il
 reboot da ACTIVE copre la chiusura del supervisore durante lo shutdown.

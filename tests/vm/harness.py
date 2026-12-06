@@ -66,14 +66,14 @@ def offline_base():
 
 
 @contextmanager
-def guest(work, results, *, offline=None, mountpoints=False):
+def guest(work, results, *, offline=None, site_engine=False):
     key = work / "identity"
     run("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "g3-vm", "-f", key)
     config = (ROOT / "cloud-init.yml").read_text()
     if offline is not None:
         # The offline base contains its own Engine and guest packages.
         config = config.split("package_update:", 1)[0]
-    elif mountpoints:
+    elif site_engine:
         # These cases install the pinned static Engine after SSH staging.
         config = config.replace("  - docker.io\n", "  - iproute2\n")
     (work / "user-data").write_text(config.replace("@PUBLIC_KEY@", Path(str(key) + ".pub").read_text().strip()))
@@ -252,7 +252,7 @@ def scenario_run(scenario, work, results):
                     (containerd_archive, CONTAINERD_ARCHIVE), (checksum, CONTAINERD_CHECKSUM)]
         if scenario == MOUNTPOINTS:
             archives.append((Path(os.environ["VM_D042_INITLAYER"]).resolve(strict=True), "docker-initlayer"))
-        kwargs["mountpoints"] = True
+        kwargs["site_engine"] = True
     with guest(work, results, **kwargs) as (vm, boot_timeout):
         def probe(limit):
             if vm.poll() is not None:
@@ -287,6 +287,9 @@ def scenario_run(scenario, work, results):
                         stdin=stream, timeout=120)
                 with (results / "scenario.sha256").open("a") as hashes:
                     hashes.write(f"{digest}  {target}\n")
+        if site_engine:
+            mode = "verify" if prepared_base else "reboot"
+            run(*ssh, f"cd scenario && sudo bash mountpoints-engine.sh {mode}", timeout=120)
 
         state = {}
         engines = {}
@@ -373,4 +376,9 @@ def scenario_run(scenario, work, results):
 
 
 if __name__ == "__main__":
-    scenario_run(sys.argv[1], Path(os.environ["VM_WORK"]), Path(os.environ["VM_RESULTS"]))
+    if sys.argv[1] == "--engine":
+        scenario = sys.argv[2]
+        contract(scenario)
+        print("site" if requires_site_engine(scenario) else "standard")
+    else:
+        scenario_run(sys.argv[1], Path(os.environ["VM_WORK"]), Path(os.environ["VM_RESULTS"]))

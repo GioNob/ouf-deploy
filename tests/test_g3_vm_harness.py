@@ -11,7 +11,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 VM = Path(__file__).resolve().parent / "vm"
 sys.path.insert(0, str(VM))
@@ -23,6 +23,35 @@ SECOND = "ec1cc147-9a25-4ccb-b947-6267a98d243c"
 
 
 class GuestCommandTests(unittest.TestCase):
+    def test_fixture_import_probes_the_same_cli_and_reports_stderr(self):
+        sys.path.insert(0, str(VM / "g3"))
+        self.addCleanup(sys.path.pop, 0)
+        from fixture_image import import_image
+
+        docker = ("/usr/local/bin/docker", "--host", "unix:///var/run/docker.sock")
+        ready = [*docker, "info"]
+        load_image = [*docker, "import", "-", "g3-vm-fixture:local"]
+        failure = subprocess.CalledProcessError(1, load_image, stderr=b"snapshotter refused import\n")
+        with (tempfile.TemporaryDirectory() as root,
+              patch("fixture_image.subprocess.check_output", return_value=b"tar stream"),
+              patch("fixture_image.subprocess.run") as run):
+            run.side_effect = subprocess.CalledProcessError(1, ready)
+            with self.assertRaises(subprocess.CalledProcessError):
+                import_image(root, "g3-vm-fixture:local", docker)
+            run.assert_called_once_with(ready, stdout=subprocess.DEVNULL, check=True, timeout=15)
+
+            run.reset_mock()
+            run.side_effect = [None, failure]
+            with self.assertRaises(subprocess.CalledProcessError) as raised:
+                import_image(root, "g3-vm-fixture:local", docker)
+            self.assertEqual(run.call_args_list, [
+                call(ready, stdout=subprocess.DEVNULL, check=True, timeout=15),
+                call(load_image, input=b"tar stream", stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                     check=True, timeout=30),
+            ])
+            self.assertIs(raised.exception, failure)
+            self.assertIn("snapshotter refused import", raised.exception.__notes__[0])
+
     def test_command_error_keeps_stderr_and_exit_code(self):
         sys.path.insert(0, str(VM / 'g3'))
         self.addCleanup(sys.path.pop, 0)
@@ -1019,7 +1048,7 @@ class G3ScenarioTests(unittest.TestCase):
         cls.scenario_module = scenario
 
     def test_failed_post_preserves_guest_receipt_and_ssh_observation(self):
-        scenario = "g3/nft-before-pointer-cas"
+        scenario = "g3/window-reboot-post-cas"
         _, spec = contract(scenario)
         pre = {"phase": "pre", "scenario": scenario, "bootId": FIRST,
                "versions": dict.fromkeys(("kernel", "systemd", "docker", "nft", "python"), "1.0"),
@@ -1055,11 +1084,13 @@ class G3ScenarioTests(unittest.TestCase):
             with (patch.dict(os.environ, env), patch("harness.checked_archive", return_value=archive),
                   patch("harness.guest", return_value=nullcontext((Mock(), 5))),
                   patch("harness.wait_boot", side_effect=[FIRST, SECOND]),
-                  patch("harness.stage_delivery_checkout") as stage_checkout,
-                  patch("harness.hard_reset") as reset, patch("harness.run", side_effect=ssh)):
+                  patch("harness.stage_suite", return_value=""),
+                  patch("harness.hard_reset") as reset, patch("harness.run", side_effect=ssh) as run):
                 with self.assertRaises(subprocess.CalledProcessError) as raised:
                     scenario_run(scenario, root, root)
-                stage_checkout.assert_called_once()
+                commands = [invocation.args[-1] for invocation in run.call_args_list]
+                self.assertLess(commands.index("cd scenario && sudo bash mountpoints-engine.sh reboot"),
+                                commands.index("cd scenario && sudo bash pre.sh window-reboot-post-cas"))
                 reset.assert_called_once_with(root)
             self.assertIs(raised.exception, failure)
             self.assertEqual(json.loads((root / "post.json").read_bytes()), post)
@@ -1244,8 +1275,11 @@ class G3ScenarioTests(unittest.TestCase):
                     self.assertEqual(args[:4], (*docker, "create"))
                     self.assertEqual(args[args.index("--runtime") + 1], runtime)
                 self.assertEqual(info, (*docker, "info", "--format", "{{.CgroupDriver}}"))
-                imported.assert_called_once_with([*docker, "import", "-", vm.IMAGE], input=b"image",
-                                                 stdout=subprocess.DEVNULL, check=True, timeout=30)
+                self.assertEqual(imported.call_args_list, [
+                    call([*docker, "info"], stdout=subprocess.DEVNULL, check=True, timeout=15),
+                    call([*docker, "import", "-", vm.IMAGE], input=b"image", stdout=subprocess.DEVNULL,
+                         stderr=subprocess.PIPE, check=True, timeout=30),
+                ])
                 vm.put.assert_called_once_with(root / "cids.json", cids)
                 self.assertEqual(cgroups, {role: f"/sys/fs/cgroup/system.slice/docker-{cid}.scope"
                                            for role, cid in cids.items()})
@@ -1509,23 +1543,33 @@ class G3ScenarioTests(unittest.TestCase):
         with patch.object(start.runpy, "run_path", side_effect=entry), patch.object(sys, "argv", []):
             start.driver("g3-window.py", ["apply", "start"])
 
-    def test_each_g3_case_requires_the_site_engine_before_boot(self):
+    def test_g3_site_engine_selection_and_archive_requirements(self):
         from receipts import requires_site_engine
 
         spec = json.loads((VM / "g3/scenario.json").read_text())
+        expected = {"governed-stop", "active-reboot", "same-boot-replacement", "adapter-switch-mountpoints",
+                    "window-reboot", "window-reboot-signed", "window-reboot-post-cas", "window-live-lifecycle"}
+        self.assertEqual({case for case in spec["cases"] if requires_site_engine(f"g3/{case}")}, expected)
         with patch.dict(os.environ, {}, clear=True), patch("harness.guest") as guest:
-            for case in spec["cases"]:
+            for case in expected:
                 with self.subTest(case=case):
                     scenario = f"g3/{case}"
-                    self.assertTrue(requires_site_engine(scenario))
-                    if case not in spec.get("pending", {}):
-                        reason = "VM_LIVE_FIXTURE_REQUIRED" if scenario == LIVE_LIFECYCLE else "VM_D042_ENGINE_ARCHIVE_REQUIRED"
-                        with self.assertRaisesRegex(ValueError, reason):
-                            scenario_run(scenario, Path("."), Path("."))
+                    reason = "VM_LIVE_FIXTURE_REQUIRED" if scenario == LIVE_LIFECYCLE else "VM_D042_ENGINE_ARCHIVE_REQUIRED"
+                    with self.assertRaisesRegex(ValueError, reason):
+                        scenario_run(scenario, Path("."), Path("."))
             guest.assert_not_called()
-        self.assertFalse(requires_site_engine("r058/active-reboot"))
+        self.assertFalse(requires_site_engine("r058/b"))
 
-    def test_runtime_uses_runc_from_the_pinned_engine_without_path_lookup(self):
+    def test_historical_adapter_boot_ignores_site_archives(self):
+        with (patch.dict(os.environ, {"VM_D042_ENGINE_ARCHIVE": "unused.tgz"}),
+              patch("harness.checked_archive") as check_archive,
+              patch("harness.guest", side_effect=RuntimeError("reached guest")) as guest):
+            with self.assertRaisesRegex(RuntimeError, "reached guest"):
+                scenario_run("g3/adapter-switch-return", Path("."), Path("."))
+            check_archive.assert_not_called()
+            guest.assert_called_once_with(Path("."), Path("."))
+
+    def test_runtime_selects_runc_for_each_guest_engine(self):
         import shutil
 
         bash = shutil.which("bash")
@@ -1535,10 +1579,16 @@ class G3ScenarioTests(unittest.TestCase):
         engine = (VM / "g3/mountpoints-engine.sh").read_text()
         self.assertIn("-C /usr/local/bin", engine)
         self.assertIn("docker/docker-proxy docker/runc", engine)
-        intercept = 'exec() { printf "%s\\n" "$@"; }; export PATH=/missing\n'
-        run = subprocess.run([bash, "-s", "--", "--version"], input=intercept + runtime,
-                             capture_output=True, text=True, check=True)
-        self.assertEqual(run.stdout.splitlines(), ["/usr/local/bin/runc", "--version"])
+        docker_unit = engine.split("cat > /etc/systemd/system/docker.service", 1)[1].split("\nEOF\n", 1)[0]
+        self.assertIn("\nType=notify\n", docker_unit)
+        for installed, command, path in (("true", "/usr/local/bin/runc", "/missing"),
+                                         ("false", "runc", "/usr/sbin:/usr/bin:/sbin:/bin")):
+            with self.subTest(pinned=installed):
+                intercept = (f'test() {{ {installed}; }}; '
+                             'exec() { printf "%s\\n" "$PATH" "$@"; exit; }; export PATH=/missing\n')
+                run = subprocess.run([bash, "-s", "--", "--version"], input=intercept + runtime,
+                                     capture_output=True, text=True, check=True)
+                self.assertEqual(run.stdout.splitlines(), [path, command, "--version"])
 
     def test_mountpoints_harness_rejects_bad_containerd_archive_before_boot(self):
         with tempfile.TemporaryDirectory() as temp:

@@ -32,4 +32,8 @@ admit_create() {
     done
 }
 admit_create "$@"
-exec /usr/local/bin/runc "$@"
+if test -x /usr/local/bin/runc; then
+    exec /usr/local/bin/runc "$@"
+fi
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+exec runc "$@"

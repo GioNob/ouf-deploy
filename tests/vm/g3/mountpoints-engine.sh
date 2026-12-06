@@ -40,6 +40,7 @@ printf '%s  %s\n' d8db66739d2e28d4933786d73e918d9be643a67fbd835db1bf740d650a259e
     docker-29.8.1.tgz | sha256sum --check --strict -
 sha256sum --check --strict "$containerd_archive.sha256sum"
 install -d -m 0755 /usr/local/bin /etc/docker
+install -d -m 0700 /var/lib/g3-vm
 tar --extract --gzip --file docker-29.8.1.tgz --strip-components=1 --no-same-owner -C /usr/local/bin \
     docker/docker docker/dockerd docker/docker-init docker/docker-proxy docker/runc
 tar --extract --gzip --file "$containerd_archive" --strip-components=1 --no-same-owner -C /usr/local/bin \
@@ -72,6 +73,7 @@ Requires=containerd.service
 After=network.target containerd.service
 
 [Service]
+Type=notify
 Environment=PATH=/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 ExecStart=/usr/local/bin/dockerd --host=unix:///var/run/docker.sock --exec-root=/run/docker --containerd=/run/containerd/containerd.sock --bridge=none --iptables=false --ip6tables=false
 Delegate=yes

@@ -128,6 +128,12 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 1
+      - name: Select guest Engine
+        if: steps.selected.outputs.run == 'true'
+        id: guest_engine
+        run: |
+          engine=$(python3 -I -B tests/vm/harness.py --engine "$SCENARIO")
+          echo "engine=$engine" >> "$GITHUB_OUTPUT"
       - name: Select ephemeral directories
         if: steps.selected.outputs.run == 'true'
         shell: bash
@@ -224,7 +230,7 @@ jobs:
           go-version: '1.26.3'
           cache: false
       - name: Stage pinned site Engine and system containerd
-        if: steps.selected.outputs.run == 'true' && startsWith(matrix.scenario, 'g3/')
+        if: steps.guest_engine.outputs.engine == 'site'
         run: |
           archive="$VM_WORK/docker-29.8.1.tgz"
           curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
