@@ -31,6 +31,11 @@ TOOLS = {
     "graph": "urban.object.search",
 }
 
+ACQUISITION_MODES = {
+    "XLSX": "INTERNAL_MANAGED_XLSX",
+    "GEOPACKAGE": "INTERNAL_MANAGED_GEOPACKAGE",
+}
+
 
 def require(condition, reason):
     if not condition:
@@ -70,7 +75,8 @@ def digest(receipt, field):
 
 
 def match(receipt, expected, message):
-    require(all(key in receipt and receipt[key] == value for key, value in expected.items()), message)
+    require(all(key in receipt and receipt[key] == value for key, value in expected.items()),
+            message)
 
 
 def indexed(rows, key, label):
@@ -113,6 +119,45 @@ def check_profile(profile, fixture):
             "profilo: chiave candidata assente")
 
 
+def approved_decisions(proposal, fixture):
+    mappings = indexed(proposal.get("propertyMappings"), "sourceField", "mapping approvato")
+    expected_fields = set(fixture["columns"])
+    if fixture["format"] == "GEOPACKAGE":
+        expected_fields.remove("fid")
+    require(mappings.keys() == expected_fields, "proposta: campi del mapping approvato inattesi")
+    targets = indexed(list(mappings.values()), "targetPropertyIri", "mapping approvato")
+    for mapping in mappings.values():
+        identifier(mapping, "transform")
+
+    vocabularies = indexed(
+        proposal.get("vocabularyMappings"), "sourceField", "vocabolari approvati"
+    )
+    require(vocabularies.keys() <= mappings.keys(), "proposta: vocabolario senza mapping")
+    for vocabulary in vocabularies.values():
+        for field in ("vocabularyId", "vocabularyVersion", "valueMapRef"):
+            identifier(vocabulary, field)
+
+    policies = indexed(proposal.get("dataAccessPolicies"), "target", "accesso approvato")
+    require(policies.keys() == targets.keys(), "proposta: copertura delle politiche incompleta")
+    for policy in policies.values():
+        match(policy, {"scope": "PROPERTY"}, "proposta: ambito della politica inatteso")
+        require(policy.get("label") in {"OPEN", "ANONYMOUS", "PERSONAL", "SENSITIVE", "RESTRICTED"},
+                "proposta: etichetta della politica inattesa")
+    return (mappings, vocabularies), policies
+
+
+def check_contributions(item, policies, run_id):
+    require(item.get("propertiesTruncated") is False, "UDP: contributi incompleti")
+    properties = indexed(item.get("properties"), "propertyIri", "UDP: contributi")
+    require(properties.keys() == policies.keys(), "UDP: contributi diversi dal mapping approvato")
+    indexed(list(properties.values()), "contributionId", "UDP: contributi")
+    for iri, contribution in properties.items():
+        match(contribution, {"lineageRef": item["lineageId"], "provenanceRunId": run_id,
+                             "accessLabel": policies[iri]["label"]},
+              "UDP: contributo con provenienza o accesso inatteso")
+        digest(contribution, "valueHash")
+
+
 def check_graph(graph, object_ids, fixture):
     closed(graph, "grafo")
     entries = indexed(graph.get("objects"), "urbanObjectId", "grafo")
@@ -130,7 +175,9 @@ def check_graph(graph, object_ids, fixture):
         require(entry.get("status") == "ACTIVE" and code not in values,
                 "grafo: oggetto inattivo o codice duplicato")
         row = expected[code]
-        lexical_fields = {key: value for key, value in row.items() if key not in {"lon", "lat", "posti"}}
+        lexical_fields = {
+            key: value for key, value in row.items() if key not in {"lon", "lat", "posti"}
+        }
         match(fields, lexical_fields, "grafo: proprietà del record diverse")
         if fixture["format"] == "XLSX":
             seats = fields.get("posti")
@@ -140,10 +187,11 @@ def check_graph(graph, object_ids, fixture):
             point = entry["point"]
             match(point, {"type": "Point", "crs": "EPSG:4326"}, "grafo: geometria o CRS inattesi")
             coords = point["coordinates"]
-            require(len(coords) == 2 and
-                    all(type(actual) in {int, float} and math.isclose(actual, value, rel_tol=0, abs_tol=1e-8)
-                        for actual, value in zip(coords, (row["lon"], row["lat"]), strict=True)),
-                    "grafo: coordinate diverse")
+            require(len(coords) == 2 and all(
+                type(actual) in {int, float}
+                and math.isclose(actual, value, rel_tol=0, abs_tol=1e-8)
+                for actual, value in zip(coords, (row["lon"], row["lat"]), strict=True)
+            ), "grafo: coordinate diverse")
         values[code] = object_id
     require(values.keys() == expected.keys(), "grafo: copertura dei record incompleta")
 
@@ -151,17 +199,25 @@ def check_graph(graph, object_ids, fixture):
 def check_run(packet, fixture, case):
     require(packet.get("case") == case, "caso non corrispondente al manifest")
     upload = step(packet, "upload")
-    match(upload, {"state": "STAGED", "sizeBytes": fixture["bytes"]},
-          "upload: file non staged o dimensione diversa")
-    file_hash = digest(upload, "contentHash")
-    require(file_hash == fixture["sha256"], "upload: hash diverso dal file locale")
+    match(upload, {"status": "STAGED"}, "upload: file non staged")
     asset_id = identifier(upload, "assetId")
+    job = step(packet, "profileJob")
+    job_id = identifier(job, "jobId")
+    match(job, {"assetId": asset_id, "status": "SUCCEEDED"},
+          "job profilo: asset diverso o stato non riuscito")
+    profile_id = identifier(job, "resultRef")
+
+    asset = packet["asset"]
+    match(asset, {"assetId": asset_id, "jobId": job_id}, "asset: binding owner diverso")
+    size = asset.get("sizeBytes")
+    require(type(size) is int and size == fixture["bytes"], "asset: dimensione diversa")
+    file_hash = digest(asset, "contentHash")
+    require(file_hash == fixture["sha256"], "asset: hash diverso dal file locale")
+
     profile = step(packet, "profile")
     match(profile, {"assetId": asset_id}, "profilo: asset diverso")
-    profile_id = identifier(profile, "profileId")
+    match(profile, {"profileId": profile_id}, "job profilo: resultRef diverso dalla preview")
     check_profile(profile, fixture)
-    job = step(packet, "profileJob")
-    match(job, {"assetId": asset_id, "profileId": profile_id}, "job profilo: asset o profilo diverso")
 
     draft = step(packet, "draft")
     match(draft, {"assetId": asset_id, "profileId": profile_id, "state": "DRAFT"},
@@ -171,33 +227,43 @@ def check_run(packet, fixture, case):
     identity = {"sourceId": source_id, "onboardingVersionId": version_id}
 
     proposal = step(packet, "proposal")
-    match(proposal, {**identity, "assetId": asset_id, "profileId": profile_id, "state": "IN_REVIEW",
-                     "format": fixture["format"], "member": fixture["member"],
-                     "keyFields": [fixture["keyField"]]},
+    match(proposal, {**identity, "assetId": asset_id, "profileId": profile_id,
+                     "state": "IN_REVIEW", "format": fixture["format"],
+                     "member": fixture["member"], "keyFields": [fixture["keyField"]]},
           "proposta: vincolo al profilo, formato, selezione o review mancante")
     require(digest(proposal, "contentHash") == file_hash, "proposta: hash file diverso")
     mode = identifier(proposal, "acquisitionMode")
-    require(mode != "INTERNAL_MANAGED_CSV" and
-            (fixture["format"] == "XLSX" or mode == "INTERNAL_MANAGED_GEOPACKAGE"),
+    require(mode == ACQUISITION_MODES[fixture["format"]],
             "proposta: modo di esecuzione incompatibile")
     config_hash = digest(proposal, "configurationHash")
     approval = step(packet, "approval")
     match(approval, {**identity, "status": "CONFIRMED"}, "THS: decisione esatta non confermata")
-    require(digest(approval, "configurationHash") == config_hash, "THS: hash diverso dalla proposta")
+    require(digest(approval, "configurationHash") == config_hash,
+            "THS: hash diverso dalla proposta")
+    mapping, access = approved_decisions(proposal, fixture)
     active = step(packet, "active")
     match(active, {**identity, "state": "ACTIVE"}, "fonte: versione esatta non attiva")
     require(digest(active, "configurationHash") == config_hash, "fonte: hash diverso dalla review")
-    bundle = {key: identifier(active, key) for key in ("bundleId", "bundleVersion", "semanticPublicationSetRef")}
+    bundle = {
+        key: identifier(active, key)
+        for key in ("bundleId", "bundleVersion", "semanticPublicationSetRef")
+    }
+    publication_id = identifier(active, "publicationId")
 
     ingestion = step(packet, "ingestion")
     closed(ingestion, "Ingestion")
     match(ingestion, {"sourceId": source_id, "state": "SUCCEEDED", **bundle},
           "Ingestion: run o binding owner inatteso")
+    match(ingestion, {"trigger": "ACTIVE_BUNDLE", "publicationId": publication_id},
+          "Ingestion: attivazione del run o pubblicazione diversa")
+    require(ingestion.get("snapshotMatchesRun") is True,
+            "Ingestion: attivazione senza snapshot coerente col run")
     run_id = identifier(ingestion, "runId")
     acks = indexed(ingestion.get("items"), "handoffId", "Ingestion")
     require(len(acks) == len(fixture["rows"]), "Ingestion: conteggio degli ACK inatteso")
     lineage_ids = set(indexed(list(acks.values()), "lineageId", "Ingestion"))
-    require(all(item.get("state") == "ACKED" for item in acks.values()), "Ingestion: ACK non terminale")
+    require(all(item.get("state") == "ACKED" for item in acks.values()),
+            "Ingestion: ACK non terminale")
     udp = step(packet, "udp")
     closed(udp, "UDP")
     match(udp, {"sourceId": source_id, "runId": run_id}, "UDP: run o fonte diversi")
@@ -208,16 +274,23 @@ def check_run(packet, fixture, case):
               "UDP: lineage diverso o materializzazione non riuscita")
         require(digest(item, "contentHash") == digest(acks[handoff], "contentHash"),
                 "UDP: contenuto diverso dall'ACK")
+        require(item.get("durableIntakeRecorded") is True and
+                item.get("materializationObserved") is True,
+                "UDP: intake durevole o materializzazione non attestati")
+        check_contributions(item, access, run_id)
     object_ids = set(indexed(list(items.values()), "urbanObjectId", "UDP"))
     graph = step(packet, "graph")
     target_type = identifier(proposal, "targetClassIri")
     match(graph, {"type": target_type}, "grafo: classe diversa dalla proposta")
     check_graph(graph, object_ids, fixture)
     return {
-        "distinct": (file_hash, identifier(upload, "handoffId"), asset_id, identifier(job, "jobId"),
-                     profile_id, source_id, version_id, config_hash, identifier(proposal, "commandKey"),
-                     bundle["bundleId"], run_id),
+        "distinct": (
+            file_hash, identifier(upload, "handoffId"), asset_id, job_id, profile_id, source_id,
+            version_id, config_hash, identifier(proposal, "commandKey"), bundle["bundleId"],
+            publication_id, run_id,
+        ),
         "common": (target_type, bundle["semanticPublicationSetRef"], mode),
+        "mapping": mapping, "access": access,
         "objects": object_ids, "handoffs": set(items),
         "lineage": lineage_ids, "graph": graph,
     }
@@ -248,9 +321,15 @@ def main():
             except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
                 raise Held(f"{case}: file assente o ricevuta/manifest incompleti") from exc
         a, b = runs
-        require(all(left != right for left, right in zip(a["distinct"], b["distinct"], strict=True)),
-                "confronto: riuso di file, handoff upload, asset, job, profilo, fonte, versione, comando, bundle o run")
-        require(a["common"] == b["common"], "confronto: classe, pubblicazione semantica o modo diversi")
+        require(
+            all(left != right for left, right in zip(a["distinct"], b["distinct"], strict=True)),
+            "confronto: riuso di file, upload, asset, job, profilo, fonte, versione, "
+            "comando, bundle, pubblicazione o run",
+        )
+        require(a["common"] == b["common"],
+                "confronto: classe, pubblicazione semantica o modo diversi")
+        require(a["mapping"] == b["mapping"], "confronto: mapping approvato diverso")
+        require(a["access"] == b["access"], "confronto: accesso approvato diverso")
         require(all(a[key].isdisjoint(b[key]) for key in ("objects", "handoffs", "lineage")),
                 "confronto: oggetti, handoff o lineage condivisi tra i giri")
         try:
