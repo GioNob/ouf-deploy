@@ -18,6 +18,9 @@ from tools.module_release.transport import github
 REPOSITORY = "GioNob/ouf-semantic-registry"
 FIXTURE_COMMIT = "f7c04b61854a818109eef5ad2a32d015a8752c14"
 RELEASE_BRANCH = "release/d091-t2-semantic"
+CANDIDATE_PR_NUMBER = 68
+CANDIDATE_BASE_BRANCH = "release/d090-t1-semantic"
+PREDECESSOR_PR_NUMBER = 75
 WORKFLOW = ".github/workflows/module-ci.yml"
 SHA = r"[0-9a-f]{64}"
 COMMIT = r"[0-9a-f]{40}"
@@ -84,17 +87,25 @@ def select_release(role, pins, get):
             and all(run[key]["full_name"] == REPOSITORY for key in ("repository", "head_repository"))
             and type(run["run_attempt"]) is int and run["run_attempt"] >= 1
             and matches(COMMIT, run["head_sha"]), "D080_PUBLISHER_RUN")
-    if role == "predecessor" or event == "pull_request":
-        number = 75 if role == "predecessor" else 78
-        pr = get(f"/pulls/{number}")
-        branch = "release/train-sem" if role == "predecessor" else pr["head"]["ref"]
-        require(event == "pull_request" and pr["number"] == number and pr["merged"] is True
-                and run["head_branch"] == pr["head"]["ref"] == branch
+    if role == "predecessor":
+        pr = get(f"/pulls/{PREDECESSOR_PR_NUMBER}")
+        require(event == "pull_request" and pr["number"] == PREDECESSOR_PR_NUMBER and pr["merged"] is True
+                and run["head_branch"] == pr["head"]["ref"] == "release/train-sem"
                 and pr["head"]["sha"] == pins["sourceCommit"]
-                and pr["base"]["ref"] == ("main" if role == "predecessor" else RELEASE_BRANCH)
+                and pr["base"]["ref"] == "main"
                 and all(pr[key]["repo"]["full_name"] == REPOSITORY for key in ("head", "base")),
                 "D080_PUBLISHER_PR")
         release_commit = pr["merge_commit_sha"]
+    elif event == "pull_request":
+        pr = get(f"/pulls/{CANDIDATE_PR_NUMBER}")
+        require(pr["number"] == CANDIDATE_PR_NUMBER, "D080_PUBLISHER_PR")
+        require(pr["merged"] is not True, "D080_CANDIDATE_PR_MERGED_REQUALIFICATION_REQUIRED")
+        require(pr["state"] == "open" and pr["merged"] is False
+                and run["head_branch"] == pr["head"]["ref"] == RELEASE_BRANCH
+                and pr["head"]["sha"] == pins["sourceCommit"]
+                and pr["base"]["ref"] == CANDIDATE_BASE_BRANCH
+                and all(pr[key]["repo"]["full_name"] == REPOSITORY for key in ("head", "base")),
+                "D080_PUBLISHER_PR")
     else:
         require(event in {"push", "workflow_dispatch"} and run["head_branch"] == RELEASE_BRANCH
                 and run["head_sha"] == pins["sourceCommit"], "D080_CANDIDATE_RELEASE_BRANCH")
@@ -102,11 +113,6 @@ def select_release(role, pins, get):
     tree = source["tree"]["sha"]
     require(source["sha"] == pins["sourceCommit"] and matches(COMMIT, tree)
             and matches(COMMIT, release_commit), "D080_SOURCE_TREE")
-    if role == "candidate" and release_commit != pins["sourceCommit"]:
-        merged = get(f"/git/commits/{release_commit}")
-        require(merged["sha"] == release_commit and merged["tree"]["sha"] == tree,
-                "D080_CANDIDATE_RELEASE_TREE")
-
     artifact = get(f"/actions/artifacts/{pins['artifactId']}")
     name = f"semantic-registry-candidate-{pins['runId']}-{run['run_attempt']}"
     admitted_names = {name} if role == "candidate" else set()

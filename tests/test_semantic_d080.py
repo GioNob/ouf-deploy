@@ -49,13 +49,35 @@ class PublisherTest(unittest.TestCase):
         with self.assertRaisesRegex(Held, "D080_CANDIDATE_RELEASE_BRANCH"):
             d080.select_release("candidate", self.pins, self.api.__getitem__)
 
-    def test_rejects_forged_pr(self):
-        self.run.update(event="pull_request", head_branch="integration")
-        self.api["/pulls/78"] = {
-            "number": 78, "merged": True, "head": {"ref": "integration", "sha": self.pins["sourceCommit"],
-                                                     "repo": {"full_name": d080.REPOSITORY}},
-            "base": {"ref": "main", "repo": {"full_name": d080.REPOSITORY}},
+    def candidate_pr(self):
+        self.run["event"] = "pull_request"
+        self.artifact["name"] = "semantic-registry-governed-image-10"
+        pr = {
+            "number": 68, "state": "open", "merged": False,
+            "head": {"ref": "release/d091-t2-semantic", "sha": self.pins["sourceCommit"],
+                     "repo": {"full_name": d080.REPOSITORY}},
+            "base": {"ref": "release/d090-t1-semantic", "repo": {"full_name": d080.REPOSITORY}},
         }
+        self.api["/pulls/68"] = pr
+        return pr
+
+    def test_selects_candidate_from_open_release_pr(self):
+        self.candidate_pr()
+        result = d080.select_release("candidate", self.pins, self.api.__getitem__)
+        self.assertEqual(result["releaseCommit"], self.pins["sourceCommit"])
+
+    def test_requires_requalification_after_candidate_pr_merge(self):
+        self.candidate_pr().update(state="closed", merged=True)
+        with self.assertRaisesRegex(Held, "D080_CANDIDATE_PR_MERGED_REQUALIFICATION_REQUIRED"):
+            d080.select_release("candidate", self.pins, self.api.__getitem__)
+
+    def test_rejects_candidate_pr_with_other_head_sha(self):
+        self.candidate_pr()["head"]["sha"] = "e" * 40
+        with self.assertRaisesRegex(Held, "D080_PUBLISHER_PR"):
+            d080.select_release("candidate", self.pins, self.api.__getitem__)
+
+    def test_rejects_candidate_pr_with_other_base(self):
+        self.candidate_pr()["base"]["ref"] = "main"
         with self.assertRaisesRegex(Held, "D080_PUBLISHER_PR"):
             d080.select_release("candidate", self.pins, self.api.__getitem__)
 
