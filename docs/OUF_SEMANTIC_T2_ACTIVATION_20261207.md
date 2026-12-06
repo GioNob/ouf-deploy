@@ -7,9 +7,10 @@ proporre la 40 se A2 riconcilia gli effetti già registrati.
 
 **Finestra da autorizzare.** Il GO tecnico è dato dalle run CI [G3 47686690102][g3]
 (40→41→42) e [D-080 47680645644][d080] (#75 dopo V27/V28 con scritture T2,
-PR #282/#283). La review indipendente successiva al NO-GO ha dato GO: riferimento
-custodito `sprint-03/parere-sem2-go2.md`, commit `404681f` del fascicolo privato. Il documento del 6 dicembre registra
-il NO-GO di allora e i prerequisiti della finestra.
+PR #282/#283). La review indipendente successiva al NO-GO ha dato GO al merge
+della PR #283 (riferimento custodito `sprint-03/parere-sem2-go2.md`, commit
+`404681f` del fascicolo privato). Il GO alla finestra resta subordinato al
+preflight del §5. Il documento del 6 dicembre registra il NO-GO di allora.
 [Decisione del 6 dicembre e prove richieste](OUF_SEMANTIC_T2_GO_20261206.md)
 
 Prima di aprire, il custode deve avere la chiusura del ritorno 39, le ricevute
