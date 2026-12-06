@@ -1498,6 +1498,16 @@ class G3ScenarioTests(unittest.TestCase):
         with patch.object(start.runpy, "run_path", side_effect=entry), patch.object(sys, "argv", []):
             start.driver("g3-window.py", ["apply", "start"])
 
+    def test_reboot_harness_requires_the_site_engine_before_boot(self):
+        from harness import scenario_run
+
+        with patch.dict(os.environ, {}, clear=True), patch("harness.guest") as guest:
+            for case in ("governed-stop", "active-reboot", "window-reboot", "window-reboot-signed",
+                         "window-reboot-post-cas"):
+                with self.subTest(case=case), self.assertRaisesRegex(ValueError, "VM_D042_ENGINE_ARCHIVE_REQUIRED"):
+                    scenario_run(f"g3/{case}", Path("."), Path("."))
+            guest.assert_not_called()
+
     def test_mountpoints_harness_rejects_bad_containerd_archive_before_boot(self):
         with tempfile.TemporaryDirectory() as temp:
             work = Path(temp)

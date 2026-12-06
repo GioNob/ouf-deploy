@@ -7,10 +7,14 @@ test "$(hostname)" = vmtest
 install -d -m 0700 /var/lib/g3-vm
 cp -R -- source /var/lib/g3-vm/
 case "$1" in
-    adapter-switch-*)
-        if [[ "$1" == adapter-switch-mountpoints && -f docker-29.8.1.tgz ]]; then
+    governed-stop|active-reboot|window-reboot*) bash mountpoints-engine.sh reboot ;;
+    adapter-switch-mountpoints)
+        if [[ -f docker-29.8.1.tgz ]]; then
             bash mountpoints-engine.sh
-        fi
+        fi ;;
+esac
+case "$1" in
+    adapter-switch-*)
         cp -R -- adapter-switch-controllers adapter-switch-inputs adapter-switch-sources adapter-switch-g2-sources /var/lib/g3-vm/
         chmod -R go-rwx /var/lib/g3-vm/adapter-switch-controllers
         install -m 0600 adapter_switch*.py mountpoints_runtime.py fixture_image.py observe.py signing.py live_observer.py plan_trace.py \

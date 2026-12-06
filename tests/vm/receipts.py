@@ -6,6 +6,16 @@ import sys
 from uuid import UUID
 
 
+def requires_site_engine(scenario):
+    suite, _, case = scenario.partition("/")
+    return suite == "g3" and (case in {"governed-stop", "active-reboot"} or case.startswith("window-reboot"))
+
+
+def engine_observation(boot_id):
+    return {"bootId": boot_id, "dockerVersion": "29.8.1", "dockerCommit": "464cd50",
+            "systemContainerdVersion": "2.3.5"}
+
+
 def contract(scenario):
     if not re.fullmatch(r"[a-z0-9_-]+/[a-z0-9_-]+", scenario):
         raise ValueError("expected suite/case")
@@ -71,6 +81,9 @@ def report(scenario, directory):
             for name in spec[phase]:
                 checks[f"{phase}/{name}"] = None
         checks.update({"A4-VM-BOOT": None, "A4-VM-SSH": None})
+        site_engine = requires_site_engine(scenario)
+        if site_engine:
+            checks["A4-VM-SITE-ENGINE"] = None
         observe = spec.get("observe", False)
         if observe:
             checks["A3-VM-SSH-STATE"] = None
@@ -81,8 +94,18 @@ def report(scenario, directory):
             checks.update({f"{phase}/{k}": v for k, v in record["checks"].items()})
         ssh_boots = json.loads((directory / "ssh-boots.json").read_text())
         ssh_state = json.loads((directory / "ssh-state.json").read_text()) if observe else None
+        if site_engine:
+            checks["A4-VM-SITE-ENGINE"] = False
+            observations = json.loads((directory / "site-engine.json").read_text())
+            checks["A4-VM-SITE-ENGINE"] = observations == {
+                "pre": engine_observation(records["pre"]["bootId"]),
+                "boot": engine_observation(records["post"]["bootId"]),
+            }
         result.update(evaluate(records["pre"], records["post"], ssh_boots, ssh_state, observe=observe,
                                same_boot=result["reboot"] == "same-boot"))
+        if site_engine:
+            result["checks"]["A4-VM-SITE-ENGINE"] = checks["A4-VM-SITE-ENGINE"]
+            result["passed"] = all(result["checks"].values())
     except (ValueError, OSError) as exc:
         result["error"] = str(exc)
         result["checks"] = checks

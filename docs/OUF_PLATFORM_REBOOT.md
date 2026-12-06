@@ -1,8 +1,25 @@
 # Reboot presidiato della piattaforma
 
-La linea A4 prevede due esercizi distinti. Chiudere il primo sul kernel corrente con
-il confronto delle ricevute e la lettura MCP. Aprire poi una nuova finestra, con una
-nuova coppia di ricevute, per il kernel approvato (D-061 punto 2, D-094).
+La linea A4 prevede due finestre. La prima chiude sul kernel corrente con
+un nuovo boot, la qualifica R3 sulla testa corrente e una lettura applicativa
+via MCP. Solo dopo l'accettazione della prima si apre la finestra per il
+kernel approvato (D-061 punto 2, D-094). La testa 40 è il dato di partenza
+riferito dall'owner e va confermata con il lettore autenticato.
+
+## Blocchi operatore
+
+Consegnare un blocco per messaggio e verificare il file indicato prima del
+passo successivo. Custodire valori di sito, approvazioni e output fuori
+dal repository (D-058). Fornire le approvazioni come input espliciti del
+passo. Un input mancante o un controllo fallito lascia `HELD` con motivo.
+
+| Blocco | Azione e prova su file | Ritorno |
+| --- | --- | --- |
+| 1 · Preflight | Acquisire `pre.json`, `units-pre.txt`, `gates-pre.json` e l'indice privato delle ricevute G3. | Fermarsi prima di ogni effetto. |
+| 2 · Stop | Approvare e applicare i plan in ordine R3 → piattaforma. Verificare le due ricevute di stop. | Riconciliare i parziali e ripartire in ordine piattaforma → R3 con nuovi plan nello stesso boot. |
+| 3 · Reboot invariato | Approvare il manifesto di reboot e presidiare la console. Acquisire `post-boot.json` prima dello start. | Alla scadenza usare la console. Conservare il primo tentativo. |
+| 4 · Ripresa e lettura | Verificare guard, epoche, socket APISIX e lifecycle. Acquisire `post.json`, `confronto.json`, sonda C e risposte MCP. | Fermarsi al primo `HELD` e riprendere dal proprietario del residuo. |
+| 5 · Kernel | Aprire la seconda finestra dopo l'accettazione del blocco 4. Verificare piano del pacchetto e selezione di boot. Ripetere la qualifica. | Avviare dalla console il kernel precedente e riqualificare con ricevute di ritorno. |
 
 ## Prima della finestra
 
@@ -16,14 +33,17 @@ nuova coppia di ricevute, per il kernel approvato (D-061 punto 2, D-094).
 - Verificare l'ultima cattura cifrata fuori dal VPS, se disponibile, e annotarne il
   riferimento privato. Verificare che l'esecutore non abbia transazioni aperte.
   Riservare la finestra contro operazioni concorrenti su pacchetti, Docker e lifecycle.
-- Per questo esercizio con start manuale verificare che l'unità di boot della
-  piattaforma sia disabilitata. Se abilitata, usare il `disable` governato nella
-  finestra autorizzata e verificarne l'esito. L'abilitazione richiede la ricevuta
-  di uno start presidiato riuscito (D-063). Lasciare non installato l'avvio al
-  boot di R3 finché vale D-048.
+- La prima finestra prova il boot del sistema e il ripristino presidiato.
+  Richiede disabilitati gli avvii automatici applicativi di piattaforma e R3.
+  Se la lettura diverge, registrare `HELD`. Il proprietario riconcilia la
+  configurazione in un passo autorizzato separato. Per l'abilitazione A2
+  valgono D-063, D-048 e le condizioni del
+  [riavvio governato](OUF_PLATFORM_RESTART.md#comportamento-al-boot).
 - Verificare Python ≥ 3.11, `jq`, accesso dell'utente ordinario a Docker, systemd,
   dpkg e al filesystem delle ricevute. Provare il solo comando R3 ammesso con
   `sudo -n`, interprete e lettore fissati. [Lettori R3](OUF_R3_READERS.md)
+- Richiedere le ricevute degli scenari G3 sul motore del sito, vincolate al
+  commit approvato. [Qualifica G3 per il reboot](OUF_G3_VM_QUALIFICATION.md#qualifica-reboot-sul-motore-del-sito)
 - Per g3 qualificare anche il plan della sonda C sul boot iniziale, con la
   consegna completa al pin A4 e un indice esplicito preparato come sotto.
   Conservare il risultato con il baseline. [Sonda C g3](#a4-g3--sonda-c)
@@ -46,30 +66,108 @@ ricaricare le stesse variabili e funzioni dal profilo privato dell'operatore.
 umask 077
 set -euo pipefail
 set -o noclobber
+kernel_evidence=()
 R='<directory-privata-esercizio>'
 SRC='<file-reboot-receipt.py-revisionato>'
 PLAT='<runbook-platform-restart.sh>'
-R3='<runbook-r3-operate.sh>'
+R3='<entry-point-operate-dalla-consegna-locale-verificata>'
+R3_PYTHON='<interprete-fissato>'
+R3_OUTPUT='<directory-privata-output-r3>'
 export OUF_INSTALL_ROOT='<radice-installazione>'
 RUNNER='<unita-runner>'
 SUP='<unita-supervisore-lease>'
 COL='<unita-collector>'
 RS='sudo -n <interprete-fissato> -I -B <lettore-r3-status-fissato>'
-obs=(--receipts-dir "$R" --unit "$RUNNER" --unit "$SUP" --unit "$COL" --r3-status "$RS")
+SYSTEMCTL='<systemctl-fissato>'
+DOCKER='<docker-fissato>'
+DOCKER_SOCKET='<percorso-socket-docker>'
+PROFILE='<profilo-privato-verificato>'
+obs=(--receipts-dir "$R" --unit "$RUNNER" --unit "$SUP" --unit "$COL" --r3-status "$RS"
+  --docker "$DOCKER" --docker-socket "$DOCKER_SOCKET" --systemctl "$SYSTEMCTL")
 snap() {
   python3 -I -B - observe --phase "$1" "${obs[@]}" < "$SRC" > "$R/$2.json"
 }
 ```
 
-Usare una shell dedicata. Eseguire una riga alla volta e leggere ogni plan prima dell'apply. Qualsiasi
-exit diverso da zero interrompe il passo. Conservare anche gli output parziali.
+Usare una shell dedicata. Eseguire un solo blocco alla volta. Qualsiasi exit
+diverso da zero interrompe il passo. Conservare anche gli output parziali.
 Per i comandi piattaforma, `pf` rappresenta l'invocazione nella shell autorizzata
 del runbook. Se serve root, usare il canale operatore previsto dall'installazione.
 
 ```bash
 pf() { bash "$PLAT" "$@"; }
-r3() { AZIONE="$1" bash "$R3" "$2" "${@:3}"; }
+r3() {
+  local action=$1 mode=$2
+  local cmd=("$R3_PYTHON" -I -B "$R3" "${r3_args[@]}" --action "$action"
+    --output-directory "$R3_OUTPUT/$action")
+  if [[ $action == start ]]; then cmd+=("${r3_volatile_args[@]}"); fi
+  case "$mode" in
+    plan) sudo -n "${cmd[@]}" --plan ;;
+    apply) sudo -n "${cmd[@]}" --apply --plan-sha256 "${3:?HELD R3_APPROVAL_REQUIRED}" ;;
+    *) held R3_ACTION_UNSUPPORTED ;;
+  esac
+}
+held() { printf 'HELD %s\n' "$1" >&2; return 1; }
+approved() {
+  local plan=$1 supplied=${2-} actual
+  [[ $supplied =~ ^[0-9a-f]{64}$ ]] || held APPROVAL_DIGEST_REQUIRED
+  actual=$(jq -er .planSha256 "$plan") || held PLAN_DIGEST_UNREADABLE
+  [[ $actual == "$supplied" ]] || held APPROVAL_DIGEST_MISMATCH
+}
 ```
+
+Impostare `r3_args` con tutti i binding espliciti del controller e
+`r3_volatile_args` con i tre input D-047 dello start sulla testa corrente.
+Usare una consegna verificata già disponibile. Per ciascuna azione la root
+di output è nuova e resta la stessa tra plan e apply.
+[Argomenti nativi R3](OUF_SEMANTIC_PROVIDER_R3_OPERATE.md#invocazione-e-plan)
+
+### Preflight di unità, ordine e cancelli
+
+Fornire i nomi dal profilo installato. Con `SYSTEMCTL` fissato e i nomi di
+engine, socket, containerd, guard, supervisore, piattaforma, autostart R3,
+runner e collector, acquisire le condizioni effettive prima di ogni stop.
+`units` contiene le unità presenti previste dal profilo. Se l'autostart R3
+è intenzionalmente assente, registrare l'assenza separatamente e verificarne
+anche l'assenza dalle dipendenze in entrata dei target di boot.
+
+```bash
+"${SYSTEMCTL:?HELD SYSTEMCTL_REQUIRED}" show --all \
+  -p Id,LoadState,UnitFileState,ActiveState,SubState,NeedDaemonReload,Result \
+  -p FragmentPath,DropInPaths,ExecStartPre,ExecStart,After,Before,Requires,Wants,WantedBy,RequiredBy \
+  -- "${units[@]}" > "$R/units-pre.txt"
+jq -e 'all(.levels[].containers[] | select(.containerName | startswith("ouf-"));
+  if (.containerName as $n | $gated | index($n)) != null
+  then .gate and .readiness.type == "actuator" else true end)' \
+  --argjson gated "$(jq -ce 'select(type == "array" and length > 0)' "$GATED")" \
+  "$PROFILE" > "$R/gates-pre.json"
+```
+
+`GATED` è il file privato dei nomi applicativi con USR1, ricavato
+dall'inventario dei rilasci. Confrontare l'elenco completo con il profilo,
+size dei livelli e precedenze, binding del cancello rispetto alle ricevute
+di rilascio, CID e generazione correnti. Un nome assente dal profilo o un
+rilascio ancora in corso dà `HELD`. Per unità attese esigere
+`LoadState=loaded`, `NeedDaemonReload=no`, frammento e tutti i drop-in ai pin
+approvati. Accertare inclusione nel boot e ordine, controllando sia le
+dipendenze sia `After=/Before=`. Containerd di sistema e guard devono
+precedere Docker, incluso l'ingresso `ExecStartPre` atteso del guard. Il
+supervisore segue Docker e si ferma prima di Docker. Se abilitate in un
+successivo esercizio A2, piattaforma e autostart R3 seguono Docker e R3 segue
+la ricevuta riuscita della piattaforma dello stesso boot. Escludere altri
+writer e avviatori concorrenti. Conservare in privato l'esito motivato con
+hash dei file letti. Il preflight usa lettori e file, senza installare,
+ricaricare systemd o cambiare container e lease.
+
+Applicare la [regola MAC](OUF_LEARNED_CONTAINER_MAC_INVARIANTS.md#revisione-del-19-novembre-2026).
+Per un'applicazione riavviata fuori dal controller, la procedura R-072
+richiede il controllo del cancello sulla nuova generazione, un solo USR1
+al CID verificato e il marker `Started` di quella generazione per i moduli
+Java, oltre alla readiness. Per MCP verificare processo applicativo e la
+readiness prevista dal profilo. Usare il percorso di emergenza del
+[riavvio governato](OUF_PLATFORM_RESTART.md#comandi-equivalenti-in-emergenza)
+quando ammesso. In caso di esito incerto del segnale riconciliare con
+l'owner prima di altri effetti.
 
 ## Esercizio a kernel invariato
 
@@ -97,8 +195,8 @@ r3() { AZIONE="$1" bash "$R3" "$2" "${@:3}"; }
    r3 stop plan > "$R/r3-stop-plan.json"
    F="$R/r3-stop-plan.json"
    jq -e '.status=="PLAN_READY" and .action=="stop"' "$F"
-   D=$(jq -er .planSha256 "$F")
-   r3 stop apply "$D" > "$R/r3-stop-apply.json"
+   approved "$F" "${APPROVED_R3_STOP-}"
+   r3 stop apply "$APPROVED_R3_STOP" > "$R/r3-stop-apply.json"
    jq -e '.status=="SEMANTIC_PROVIDER_R3_STOPPED"' "$R/r3-stop-apply.json"
    ```
 
@@ -112,18 +210,29 @@ r3() { AZIONE="$1" bash "$R3" "$2" "${@:3}"; }
    pf plan stop > "$R/stop-plan.json"
    F="$R/stop-plan.json"
    jq -e '.status=="PLAN_READY" and .action=="stop" and .plan.reasons==[]' "$F"
-   D=$(jq -er .planSha256 "$F")
-   pf apply stop "$D" > "$R/stop-apply.json"
+   approved "$F" "${APPROVED_PLATFORM_STOP-}"
+   pf apply stop "$APPROVED_PLATFORM_STOP" > "$R/stop-apply.json"
    jq -e '.status=="SUCCEEDED" and .action=="stop"' "$R/stop-apply.json"
    ```
 
-4. **Reboot.** Solo dopo le due ricevute di stop, con console presidiata e
-   copia privata di `pre` al sicuro, impartire una volta il reboot dalla shell
-   autorizzata. In caso di esito incerto osservare la console.
+4. **Reboot.** Verificare le due ricevute di stop, la console presidiata
+   e la copia privata di `pre.json`. Salvare in `boot-entry.txt` la voce
+   effettiva, la release attesa e la voce di ritorno verificate. Approvare
+   il digest del manifesto e passarlo come `APPROVED_REBOOT`.
 
    ```bash
-   systemctl reboot
+   (cd "$R" && sha256sum -- pre.json r3-stop-apply.json stop-apply.json boot-entry.txt "${kernel_evidence[@]}") \
+     > "$R/reboot-inputs.sha256"
+   # Riprendere qui dopo l'approvazione.
+   [[ $(sha256sum < "$R/reboot-inputs.sha256") == "${APPROVED_REBOOT:?HELD REBOOT_APPROVAL_REQUIRED}  -" ]] \
+     || held REBOOT_APPROVAL_MISMATCH
+   (cd "$R" && sha256sum --check --strict reboot-inputs.sha256)
+   [[ $(cat /proc/sys/kernel/random/boot_id) == "$(jq -er .bootId "$R/pre.json")" ]] \
+     || held PRE_BOOT_CHANGED
+   sudo -n "$SYSTEMCTL" --no-ask-password reboot
    ```
+
+   In caso di esito incerto osservare la console prima di altre azioni.
 
 5. **Ritorno di SSH e runner.** Attendere fino a `<N-minuti-concordati>`.
    Verificare la stessa identità SSH, l'unità e il runner online nel controllo
@@ -131,7 +240,7 @@ r3() { AZIONE="$1" bash "$R3" "$2" "${@:3}"; }
    offline, raccogliere stato e journal e sospendere lo start.
 
    ```bash
-   systemctl is-active "$RUNNER"
+   "$SYSTEMCTL" is-active "$RUNNER"
    ```
 
 6. **Ricevuta intermedia.** `post-boot.json` usa `--phase post` e precede
@@ -146,6 +255,27 @@ r3() { AZIONE="$1" bash "$R3" "$2" "${@:3}"; }
    jq -e --arg b "$OLD" --arg k "$K" '.bootId!=$b and .kernelRelease==$k' "$R/post-boot.json"
    ```
 
+   Leggere le stesse unità del preflight e il journal del nuovo boot.
+   Verificare guard e precomando Docker riusciti, supervisore attivo e
+   `WAITING` sulla stessa testa OPERATE, coorte ferma, epoche precedenti
+   terminali e g3 ricostruita a set vuoti in `BLOCKED/false/false`.
+   Conservare la ricevuta del guard e l'archivio. Usare il riconciliatore
+   installato con `--pointer` e, per un lock distinto, `--guard-lock` nei
+   `reconcile_args`. Verificare che il plan leghi testa, boot, archivio e
+   handle. La ricevuta durevole deve legare piano, sigillo e journal
+   `QUIESCED/false/false`. A fronte di un'interruzione rileggere ricevuta,
+   claim e journal prima di un nuovo plan.
+   [Contratto del riconciliatore](OUF_SEMANTIC_LEASE_KERNEL_G3.md#riconciliazione)
+
+   ```bash
+   "${RECONCILE:?HELD RECONCILE_LAUNCHER_REQUIRED}" "${reconcile_args[@]}" plan \
+     > "$R/reconcile-plan.json"
+   # Riprendere qui dopo l'approvazione.
+   approved "$R/reconcile-plan.json" "${APPROVED_RECONCILE-}"
+   "$RECONCILE" "${reconcile_args[@]}" apply "$APPROVED_RECONCILE" \
+     > "$R/reconcile-apply.json"
+   ```
+
 7. **Start presidiato della piattaforma.** Rivedere livelli, readiness e
    inventario. Con motivi nel plan fermarsi prima dell'apply e di R3. Con
    apply parziale conservare la ricevuta, verificare livello e container
@@ -155,8 +285,8 @@ r3() { AZIONE="$1" bash "$R3" "$2" "${@:3}"; }
    pf plan start > "$R/start-plan.json"
    F="$R/start-plan.json"
    jq -e '.status=="PLAN_READY" and .action=="start" and .plan.reasons==[]' "$F"
-   D=$(jq -er .planSha256 "$F")
-   pf apply start "$D" > "$R/start-apply.json"
+   approved "$F" "${APPROVED_PLATFORM_START-}"
+   pf apply start "$APPROVED_PLATFORM_START" > "$R/start-apply.json"
    jq -e '.status=="SUCCEEDED" and .action=="start"' "$R/start-apply.json"
    ```
 
@@ -169,9 +299,31 @@ r3() { AZIONE="$1" bash "$R3" "$2" "${@:3}"; }
    r3 start plan > "$R/r3-start-plan.json"
    F="$R/r3-start-plan.json"
    jq -e '.status=="PLAN_READY" and .action=="start"' "$F"
-   D=$(jq -er .planSha256 "$F")
-   r3 start apply "$D" > "$R/r3-start-apply.json"
+   approved "$F" "${APPROVED_R3_START-}"
+   r3 start apply "$APPROVED_R3_START" > "$R/r3-start-apply.json"
    jq -e '.status=="SEMANTIC_PROVIDER_R3_STARTED"' "$R/r3-start-apply.json"
+   ```
+
+   Verificare nel plan il ripristino volatile D-047 legato al rootfs D-042
+   corrente. L'apply qualifica e rimuove soltanto i residui ammessi, incluso
+   `worker_events.sock` quando residuo, e verifica i sigilli prima degli
+   start. Conservare la prova D-047. Dopo lo start verificare il socket di
+   APISIX nel root del nuovo processo southbound. Fornire il CID completo
+   dalla testa autenticata e conservare la lettura in `socket-post.txt`.
+   Un errore richiede riconciliazione del residuo da parte dell'owner D-047.
+   [Ripristino volatile](OUF_SEMANTIC_PROVIDER_R3_VOLATILE_RESTORE.md)
+
+   ```bash
+   [[ ${SOUTHBOUND_CID-} =~ ^[0-9a-f]{64}$ ]] || held SOUTHBOUND_CID_REQUIRED
+   sb_inspect=("$DOCKER" --host "unix://$DOCKER_SOCKET" inspect --type container
+     --format '{{if .State.Running}}{{.State.Pid}} {{.State.StartedAt}}{{end}}' "$SOUTHBOUND_CID")
+   generation=$("${sb_inspect[@]}")
+   pid=${generation%% *}
+   [[ $pid =~ ^[1-9][0-9]+$ ]] || held SOUTHBOUND_PROCESS_REQUIRED
+   sudo -n test -S "/proc/$pid/root/usr/local/apisix/logs/worker_events.sock" || held APISIX_SOCKET_MISSING
+   [[ $("${sb_inspect[@]}") == "$generation" ]] || held SOUTHBOUND_GENERATION_CHANGED
+   printf '%s %s %s\n' "$(cat /proc/sys/kernel/random/boot_id)" "$SOUTHBOUND_CID" "$generation" \
+     > "$R/socket-post.txt"
    ```
 
 9. **Ricevuta finale.** Dopo la qualificazione di R3 acquisire `post`.
@@ -186,8 +338,8 @@ r3() { AZIONE="$1" bash "$R3" "$2" "${@:3}"; }
 10. **Confronto locale.** Trasferire i JSON integri alla custodia locale.
     Usare la copia verificata del profilo dalla quale sono stati eseguiti
     i plan. Costruire `--managed` da **tutti** i membri dei livelli.
-    Aggiungere i due nomi R3 se il profilo li richiede in esecuzione con gli
-    stessi CID. Per `STARTED` il confronto richiede entrambi i ruoli vivi.
+    Aggiungere i due nomi R3 da governedElsewhere dopo avere verificato
+    che siano i due CID della testa autenticata. Per `STARTED` il confronto richiede entrambi i ruoli vivi.
     Un exit diverso da zero lascia l'esercizio aperto. Conservare il confronto
     con i motivi e i due originali. Il digest rileva alterazioni dei byte
     canonici e va custodito con la provenienza delle ricevute. Il calcolo SHA-256
@@ -198,18 +350,25 @@ r3() { AZIONE="$1" bash "$R3" "$2" "${@:3}"; }
     L='<directory-custodia-locale>'
     SRC='<file-locale-reboot-receipt.py>'
     PROFILE='<profilo-privato-verificato>'
-    names=$(jq -er '.levels[].containers[].containerName' "$PROFILE")
+    names=$(jq -er '(.levels[].containers[].containerName), (.governedElsewhere[])' "$PROFILE")
     args=(--expect-r3 STARTED)
     while IFS= read -r n; do args+=(--managed "$n"); done <<< "$names"
     cmp=(python3 -I -B "$SRC" compare "$L/pre.json" "$L/post.json")
     "${cmp[@]}" "${args[@]}" > "$L/confronto.json"
     ```
 
-11. **Lettura applicativa.** Dopo `PASS`, l'operatore del chatbot esegue
-    `ouf.system.status` sulla connessione prevista e conserva l'esito nella
-    stessa custodia. Su errore aprire la diagnosi applicativa e trattenere il
-    passaggio al kernel nuovo. Registrare insieme esito MCP, confronto e
-    ricevute dei quattro apply.
+11. **Lettura applicativa.** Dopo `PASS` e la sonda C, eseguire via MCP
+    `ouf.system.status`, `semantic.get` su una revisione esatta e
+    `urban.object.search` su un tipo canonico noto. Passare gli argomenti
+    e i risultati attesi dal fascicolo privato. Salvare orario, stato
+    `HEALTHY` ed esito delle letture. L'indice privato finale lega per SHA-256
+    baseline, boot, guard, riconciliazione, start/stop, sonda C, confronto e
+    risposte MCP alla testa e al boot correnti. Un diniego, una risposta
+    vuota inattesa o un riscontro mancante lascia `HELD` la seconda finestra.
+    Per leggere via MCP anche il documento di ricevuta, l'owner deve
+    indicare una superficie autorizzata già disponibile per la sua
+    proiezione redatta. La connessione corrente espone lo stato operativo
+    e le letture applicative. La lettura diretta della ricevuta resta aperta.
 
 ### A4 g3 · sonda C
 
@@ -302,7 +461,8 @@ post-reboot, nella stessa finestra:
 
 ```bash
 c_receipt_directory
-c_probe --apply --plan-sha256 "$(jq -er '.planSha256' "$C_RECEIPTS/c-plan.json")" \
+approved "$C_RECEIPTS/c-plan.json" "${APPROVED_C_PROBE-}"
+c_probe --apply --plan-sha256 "$APPROVED_C_PROBE" \
   > "$C_RECEIPTS/c-apply.json"
 jq -e '.status == "C_PROBE_PASSED"' "$C_RECEIPTS/c-apply.json" >/dev/null
 ```
@@ -325,27 +485,40 @@ PKG='<pacchetto-kernel>'
 VER='<versione-pacchetto>'
 NEW='<release-kernel-attesa>'
 docker_pkgs=('<pacchetto-docker>' '<pacchetto-containerd>' '<altro-pacchetto-docker>')
-sudo apt-mark hold "${docker_pkgs[@]}"
+sudo -n apt-mark hold "${docker_pkgs[@]}"
 apt-mark showhold
 ```
 
 Tra lo stop completo (passo 3) e il reboot (passo 4), simulare la transazione
-con i pacchetti approvati già disponibili. Verificare che l'unico pacchetto
-installato o aggiornato sia `$PKG` alla versione `$VER`. Se apt propone altre
-modifiche, rimozioni o variazioni dei blocchi, fermarsi. Controllare lo stesso
-riepilogo prima della conferma interattiva.
+con il pacchetto approvato già in cache. Verificare che l'unica modifica sia
+`$PKG` alla versione `$VER` e che resti installato il kernel di ritorno.
+L'owner approva l'hash della simulazione e i byte del pacchetto in cache.
+Qualsiasi altra modifica, rimozione o variazione degli hold dà `HELD`.
+Custodire output e stato dpkg anche su errore.
 
 ```bash
-apt_args=(--no-remove --no-install-recommends install "$PKG=$VER")
-apt-get -s "${apt_args[@]}"
-sudo apt-get "${apt_args[@]}"
+apt_args=(--no-download --no-remove --no-install-recommends install "$PKG=$VER")
+sudo -n env LC_ALL=C apt-get -s "${apt_args[@]}" > "$R/kernel-plan.txt"
+# Riprendere qui dopo l'approvazione della simulazione e dei byte in cache.
+[[ $(sha256sum < "$R/kernel-plan.txt") == "${APPROVED_KERNEL_PLAN:?HELD KERNEL_APPROVAL_REQUIRED}  -" ]] \
+  || held KERNEL_PLAN_APPROVAL_MISMATCH
+sha256sum --check --strict "${KERNEL_ARCHIVE_CHECKSUM:?HELD KERNEL_ARCHIVE_CHECKSUM_REQUIRED}"
+sudo -n env LC_ALL=C apt-get -s "${apt_args[@]}" > "$R/kernel-plan-recheck.txt"
+cmp -s "$R/kernel-plan.txt" "$R/kernel-plan-recheck.txt" || held KERNEL_PLAN_DRIFT
+sudo -n env LC_ALL=C DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l \
+  apt-get --assume-yes "${apt_args[@]}" </dev/null > "$R/kernel-apply.txt" 2>&1
 snap pre prima-del-boot-nuovo
+kernel_evidence=(kernel-plan.txt kernel-apply.txt prima-del-boot-nuovo.json)
 ```
 
 Verificare versione installata, file kernel/initramfs, selettore GRUB effettivo
-e disponibilità della voce precedente dalla console. Se la voce è illeggibile
-all'utente, verificarla con il presidio. In caso di discrepanza sospendere il
-reboot. Al passo 6 usare `K="$NEW"` al posto dell'assegnazione da `pre`.
+e disponibilità della voce precedente dalla console. Rileggere hold,
+versioni Docker/containerd e stato fermo dopo gli hook. Se il sito ha
+verificato la selezione one-shot, usarla per il kernel approvato mantenendo
+il kernel precedente come fallback. Registrare selettore e mapping a
+kernel/initramfs in `boot-entry.txt`. Un selettore ambiguo o una voce di
+ritorno non verificata danno `HELD`. Al passo 6 usare `K="$NEW"` al posto
+dell'assegnazione da `pre`.
 Al passo 10 sul terminale locale usare la release attesa già concordata.
 
 ```bash
@@ -361,6 +534,12 @@ Se dei servizi sono già ripartiti ed è possibile governarli, eseguire gli stop
 dei passi 2–3 prima del reboot di ritorno. Dal menu di avvio selezionare la
 voce del kernel precedente verificata prima della prova. Se anche questa
 fallisce, mantenere il presidio fuori banda e interrompere la procedura.
+
+Se si annulla prima del reboot, annullare l'eventuale selezione one-shot con
+il proprietario del bootloader e rileggere il selettore. Sullo stesso boot
+riconciliare gli stop e riavviare piattaforma → R3 con nuovi plan. In caso
+di errore applicativo o del lease sul kernel corrente, mantenere il boot
+osservato e seguire il proprietario del residuo con claim, archivi e journal.
 
 Dal passo 5 ripetere osservazione, start governato e qualificazione R3 con
 ricevute di ritorno in una nuova directory. Copiarvi la `pre` originale e

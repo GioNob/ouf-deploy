@@ -42,6 +42,26 @@ Per D-082 registrare nella matrice ID, caso, fase, data UTC, commit, link al run
 
 ## Scenari del kernel g3
 
+### Qualifica reboot sul motore del sito
+
+Per A3/A4 conservare le ricevute di `g3/governed-stop`, `g3/active-reboot`,
+`g3/window-reboot`, `g3/window-reboot-signed` e
+`g3/window-reboot-post-cas` dal workflow G3 al commit approvato. Usare Docker
+29.8.1 e containerd di sistema 2.3.5. Per ogni caso esigere
+`checks["A4-VM-SITE-ENGINE"] == true` in `result.json`. Il controllo lega
+`site-engine.json` alle ricevute pre/post e ai due boot distinti letti via
+SSH. Nei casi con osservatore, `ssh-state.json` registra anche lo stato
+intermedio prima della ripresa. Conservare commit, tentativo del workflow,
+artefatto per scenario ed esito del controllo di ciascuna fase. Un caso
+saltato, un artefatto incompleto o un motore differente tengono A4 in `HELD`.
+
+Lo stop governato copre il percorso operativo della prima finestra. Il
+reboot da ACTIVE copre la chiusura del supervisore durante lo shutdown.
+I tre tagli della finestra verificano l'inibizione o la ripresa al confine
+del claim e della testa firmata. La base e le risposte applicative del
+banco hanno i limiti indicati sotto. Console, ripristino APISIX e lettura
+MCP del sito fanno parte delle ricevute della finestra.
+
 I nove casi di base eseguono il dispatcher sigillato. Il servizio guard e `ExecStartPre` di Docker chiamano lo stesso dispatcher e devono riuscire entrambi. Otto casi conservano la selezione g3 fra i boot. Il caso del CAS parte con g2 e cambia la selezione durante la ripresa nel secondo boot.
 
 `g3/compose-site` verifica il composer 63q prima del normale percorso di

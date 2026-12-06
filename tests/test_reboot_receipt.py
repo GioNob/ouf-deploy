@@ -155,6 +155,12 @@ class RebootReceipt(unittest.TestCase):
         doc["packages"]["docker"]["docker-ce:amd64"] = "new-version"
         self.assertFalse(self.compare(doc, flags=("--expect-kernel", "new-release", "--allow-docker-change")))
 
+    def test_started_requires_both_baseline_epochs(self):
+        baseline = copy.deepcopy(self.pre)
+        baseline["r3"]["roles"]["adapter"] = None
+        self.pre = seal(baseline)
+        self.assertIn("r3.adapter", self.compare(copy.deepcopy(self.post), code=1))
+
     def test_digest_before_semantic_checks(self):
         doc = dict(self.post, bootId=PRE_BOOT)
         self.assertEqual(self.compare(doc, resign=False, code=1), {"post.digest"})

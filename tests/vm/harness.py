@@ -14,7 +14,7 @@ import time
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
-from receipts import boot_id, contract, receipt
+from receipts import boot_id, contract, engine_observation, receipt, requires_site_engine
 
 
 R2_FINALIZE_CASES = {"g3/window-native-signed", "g3/window-reboot-post-cas"}
@@ -75,7 +75,7 @@ def guest(work, results, *, offline=None, mountpoints=False):
         # The offline base contains its own Engine and guest packages.
         config = config.split("package_update:", 1)[0]
     elif mountpoints:
-        # This case installs the pinned static Engine after SSH staging.
+        # These cases install the pinned static Engine after SSH staging.
         config = config.replace("  - docker.io\n", "  - iproute2\n")
     (work / "user-data").write_text(config.replace("@PUBLIC_KEY@", Path(str(key) + ".pub").read_text().strip()))
     (work / "meta-data").write_text("instance-id: g3-vm\nlocal-hostname: vmtest\n")
@@ -90,6 +90,7 @@ def guest(work, results, *, offline=None, mountpoints=False):
                   "qemu": run("qemu-system-x86_64", "--version", capture_output=True,
                               text=True).stdout.splitlines()[0],
                   "revision": os.environ.get("GITHUB_SHA"), "runId": os.environ.get("GITHUB_RUN_ID"),
+                  "runAttempt": os.environ.get("GITHUB_RUN_ATTEMPT"),
                   "startedUtc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
     if offline is None:
         provenance["imageSha512"] = (work / "image.sha512").read_text().split()[0]
@@ -232,16 +233,25 @@ def scenario_run(scenario, work, results):
            "-o", "BatchMode=yes", "-o", "ConnectTimeout=4", "-o", "IdentitiesOnly=yes",
            "-o", "StrictHostKeyChecking=accept-new", "-o", f"UserKnownHostsFile={work}/known_hosts",
            "vmtest@127.0.0.1"]
-    engine_archive = os.environ.get("VM_D042_ENGINE_ARCHIVE") if scenario == MOUNTPOINTS else None
+    reboot = requires_site_engine(scenario)
+    engine_archive = os.environ.get("VM_D042_ENGINE_ARCHIVE") if scenario == MOUNTPOINTS or reboot else None
+    if reboot and not engine_archive:
+        raise ValueError("VM_D042_ENGINE_ARCHIVE_REQUIRED")
     kwargs = {"offline": offline_base()} if scenario in OFFLINE_CASES and not engine_archive else {}
     if engine_archive:
         engine_archive = checked_archive(engine_archive, DOCKER_29_SHA256, "VM_D042_ENGINE_ARCHIVE_HASH")
-        containerd_sha256 = os.environ["VM_D042_CONTAINERD_SHA256"]
-        containerd_archive = checked_archive(os.environ["VM_D042_CONTAINERD_ARCHIVE"], containerd_sha256,
+        containerd_path = os.environ.get("VM_D042_CONTAINERD_ARCHIVE")
+        containerd_sha256 = os.environ.get("VM_D042_CONTAINERD_SHA256")
+        if not containerd_path or not containerd_sha256:
+            raise ValueError("VM_D042_CONTAINERD_ARCHIVE_AND_SHA256_REQUIRED")
+        containerd_archive = checked_archive(containerd_path, containerd_sha256,
                                              "VM_D042_CONTAINERD_ARCHIVE_HASH")
         checksum = work / CONTAINERD_CHECKSUM
         checksum.write_text(f"{containerd_sha256}  {CONTAINERD_ARCHIVE}\n", encoding="ascii", newline="\n")
-        init = Path(os.environ["VM_D042_INITLAYER"]).resolve(strict=True)
+        archives = [(engine_archive, "docker-29.8.1.tgz"),
+                    (containerd_archive, CONTAINERD_ARCHIVE), (checksum, CONTAINERD_CHECKSUM)]
+        if scenario == MOUNTPOINTS:
+            archives.append((Path(os.environ["VM_D042_INITLAYER"]).resolve(strict=True), "docker-initlayer"))
         kwargs["mountpoints"] = True
     with guest(work, results, **kwargs) as (vm, boot_timeout):
         def probe(limit):
@@ -269,8 +279,7 @@ def scenario_run(scenario, work, results):
         run(*ssh, "cd scenario && sha256sum --strict -c -", input=manifest.encode(), timeout=30)
         (results / "scenario.sha256").write_text(manifest)
         if engine_archive:
-            for path, target in ((engine_archive, "docker-29.8.1.tgz"), (init, "docker-initlayer"),
-                                 (containerd_archive, CONTAINERD_ARCHIVE), (checksum, CONTAINERD_CHECKSUM)):
+            for path, target in archives:
                 with path.open("rb") as stream:
                     digest = hashlib.file_digest(stream, "sha256").hexdigest()
                     stream.seek(0)
@@ -280,6 +289,18 @@ def scenario_run(scenario, work, results):
                     hashes.write(f"{digest}  {target}\n")
 
         state = {}
+        engines = {}
+
+        def observe_engine(name, boot_id):
+            output = run(*ssh, "cd scenario && sudo bash mountpoints-engine.sh verify",
+                         capture_output=True, timeout=90).stdout.decode("ascii")
+            observed_boot, docker, commit, containerd = output.split()
+            observed = {"bootId": observed_boot, "dockerVersion": docker, "dockerCommit": commit,
+                        "systemContainerdVersion": containerd}
+            if observed != engine_observation(boot_id):
+                raise ValueError(f"{name}: VM_SITE_ENGINE_MISMATCH")
+            engines[name] = observed
+            (results / "site-engine.json").write_text(json.dumps(engines, indent=2) + "\n")
 
         def observe(name):
             if spec.get("observe"):
@@ -315,6 +336,8 @@ def scenario_run(scenario, work, results):
             return record
 
         pre = phase("pre", first)
+        if reboot:
+            observe_engine("pre", first)
         observe("pre")
         if spec.get("observe") and pre.get("observation") != state["pre"]:
             raise ValueError("pre: guest receipt differs from SSH state observation")
@@ -335,6 +358,8 @@ def scenario_run(scenario, work, results):
             second = wait_boot(probe, first, boot_timeout)
         observations["post"] = second
         boot_path.write_text(json.dumps(observations) + "\n")
+        if reboot:
+            observe_engine("boot", second)
         observe("boot")
         try:
             phase("post", second)
