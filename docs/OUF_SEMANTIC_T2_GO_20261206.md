@@ -123,7 +123,22 @@ gh workflow run g3-vm-qualification.yml --ref sprint-03/task-sem2-prep -f semant
 
 **D-080.** Usare lo stesso PostgreSQL popolato per ogni singolo caso. Partire da #75 con V26, provare #75 dopo la sola V27 e ripetere sullo stesso schema dopo V28. Il caso di ritorno completo deve includere scritture T2 prima di riavviare il CID #75. Attestare stesso database/OID, storia e checksum conservati, ricerca e scrittura, worker precedente su coda con retry/dedup, slot occupato e incidente/backoff rappresentativi. Acquisire le due immagini esatte da artifact ammessi. [Regola D-080](PROCEDURE_RILASCIO.md#qualifica-d-080-prima-di-abilitare-il-ritorno)
 
-Il delta della fixture Semantic parte da f7c04b6. L'esecuzione con gli argomenti --offline, image ID PostgreSQL e image ID Node usa le due dipendenze in cache. Il checkpoint intermedio V27 verifica rilettura della pubblicazione, replay dell'adozione e nuova discovery sullo stesso CID #75. Il caso V28 conserva il Retry-After esaurito dopo il ritorno. [Patch della fixture](../patches/semantic-t2-d080-v27-v28.patch)
+Il workflow `semantic-t2-d080.yml` usa un runner GitHub ospitato. Fissa #75 al commit `ffa81696`, run `46394630601`, artifact `15365885230`, SHA ZIP e digest OCI già ammessi. Per T2 richiede i pin della consegna approvata. Verifica commit e albero, run del publisher, SHA ZIP, archivio interno, identità dell'immagine e inventario SQL. Se il publisher indica che un artifact è scaduto, `rebuild_expired=true` abilita la ricostruzione dal Dockerfile della revisione CI esatta. La ricevuta distingue i due percorsi e indica se i byte ZIP originali sono stati verificati. La ricostruzione deve riprodurre gli ID ammessi. Un errore di accesso o un artefatto irreperibile senza metadati verificabili blocca la prova.
+
+La fixture parte da `f7c04b6`. L'applicazione e il database condividono una rete locale isolata. La prova avvia #75 su V26, ripete lettura e scrittura su V27 sullo stesso CID, osserva uno slot V27 riservato e un secondo richiedente in attesa, quindi fa scrivere T2 su V27 col worker disattivato. Dopo V28 avvia il worker T2, esegue le scritture e apre un incidente 429 con Retry-After oltre il budget. Il ritorno riavvia #75 sullo stesso database, legge le scritture T2, esegue una nuova discovery con adozione e verifica l'incidente e il backoff conservati. In entrambi i ritorni #75 riprova e completa lo stesso job dopo un 429 transitorio. La sonda dello slot usa le funzioni PostgreSQL V27 e annulla la sola transazione dei due job sintetici. Il profilo del banco usa credenziali effimere, il worker attivo su #75 e T2/V28 e il mirror spento.
+
+Dopo la pubblicazione del workflow sul ramo predefinito, usare i cinque valori della consegna T2 ammessa.
+
+```bash
+gh workflow run semantic-t2-d080.yml --repo GioNob/ouf-deploy --ref sprint-03/task-sem2-prep \
+  -f candidate_commit="$T2_COMMIT" -f candidate_run="$T2_RUN" \
+  -f candidate_artifact="$T2_ARTIFACT" -f candidate_zip_sha256="$T2_ZIP_SHA256" \
+  -f candidate_image_id="$T2_IMAGE_ID"
+```
+
+Il job pubblica `semantic-t2-d080-<run>-<attempt>` dopo verifica dell'attestazione GitHub della ricevuta JSON. Ogni checkpoint riporta database/OID, storia con checksum Flyway e SHA SQL, ID e osservazioni applicative dove pertinenti. La qualifica applicativa ospitata è pendente. [Workflow](../.github/workflows/semantic-t2-d080.yml) · [Patch](../patches/semantic-t2-d080-v27-v28.patch)
+
+Per un artefatto marcato scaduto, aggiungere `-f rebuild_expired=true` e il commit del checkout CI per il ruolo interessato tramite `predecessor_tested_commit` o `candidate_tested_commit`. I pin del run, dello ZIP originale e dell'immagine ammessa restano obbligatori.
 
 ## Registro del 6 dicembre
 
