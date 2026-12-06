@@ -818,7 +818,10 @@ class InvalidDeltaTest(unittest.TestCase):
             self.assertEqual(output, (1, "", reason + "\n"))
 
         def installer_cli(mode):
-            with patch.object(sys, "argv", ["install-ouf-a2", mode, str(bootstrap.path)]), \
+            argv = ["install-ouf-a2", mode, str(bootstrap.path)]
+            if mode != "plan":
+                argv.extend(("--plan-sha256", stamp))
+            with patch.object(sys, "argv", argv), \
                  patch.object(inst, "sys", SimpleNamespace(flags=SimpleNamespace(isolated=True))), \
                  patch.object(os, "geteuid", return_value=0, create=True), patch.object(os, "umask"):
                 inst.main()
@@ -907,11 +910,21 @@ class InvalidDeltaTest(unittest.TestCase):
 
     def test_DEP_58LK_02_installer_usage_does_not_read_profile(self):
         inst = runpy.run_path(str(fixture.ROOT / "scripts/install-ouf-a2.py"))
-        with patch.object(sys, "argv", ["install", "unknown", "profile.json"]), \
-             patch.object(Path, "read_bytes") as read, redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as usage:
-            inst["main"]()
-        self.assertEqual(usage.exception.code, 2)
-        read.assert_not_called()
+        for mode, args, reason in (
+                ("unknown", [], "INSTALL_ARGUMENTS_REQUIRED"),
+                ("apply", [], "INSTALL_PLAN_SHA256_REQUIRED"),
+                ("bootstrap", [], "INSTALL_PLAN_SHA256_REQUIRED"),
+                ("bootstrap", ["--plan-sha256", "invalid"], "INSTALL_PLAN_SHA256_REQUIRED")):
+            with self.subTest(mode=mode, args=args), \
+                 patch.object(sys, "argv", ["install", mode, "profile.json", *args]), \
+                 patch.dict(inst["main"].__globals__, inspect=Mock()) as globals_, \
+                 patch("builtins.input") as prompt, redirect_stdout(io.StringIO()) as out, \
+                 redirect_stderr(io.StringIO()) as err:
+                with self.assertRaisesRegex(ValueError, f"^{reason}$"):
+                    inst["main"]()
+                globals_["inspect"].assert_not_called()
+                prompt.assert_not_called()
+                self.assertEqual((out.getvalue(), err.getvalue()), ("", ""))
 
 
 class InstalledDeltaTest(unittest.TestCase):
