@@ -115,7 +115,12 @@ class T2Release(unittest.TestCase):
     def gateway_profile(self, module, address, port, pem):
         p = example(module)
         shared = json.loads((fixture.ROOT / "docs/privileged-executor.example.json").read_bytes())
-        self.assertEqual(shared["modules"][module], p)
+        # The committed transport profile pins the reviewed CI ZIP; the policy example keeps placeholders.
+        template = shared["modules"][module]
+        self.assertEqual({k: v for k, v in template.items() if k != "ci"}, {k: v for k, v in p.items() if k != "ci"})
+        self.assertEqual(template["ci"].keys(), p["ci"].keys())
+        self.assertEqual({k: template["ci"][k] for k in ("workflow", "artifactPrefix")},
+                         {k: p["ci"][k] for k in ("workflow", "artifactPrefix")})
         host = module + ".fixture.invalid"
         ready = p["readiness"]
         values = {ready["tls"]["address"]: address, ready["port"]: str(port)}
