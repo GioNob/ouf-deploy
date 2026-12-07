@@ -128,7 +128,7 @@ class Books:
             env.update(OUF_R3_T2_DELIVERY=t2["delivery"], OUF_R3_T2_PYTHON=str(bound(t2["python"])),
                        OUF_R3_T2_PYTHON_SHA256=t2["python"]["sha256"], OUF_R3_T2_SITE=str(bound(t2["site"])),
                        OUF_R3_T2_SITE_SHA256=t2["site"]["sha256"])
-        if op == "start" and version in (40, 41, 42) and "semanticT2Base" in self.cfg:
+        if op == "start" and version in (40, 41, 42) and ("start-43" not in self.cfg["runbooks"] or version != 42) and "semanticT2Base" in self.cfg:
             base = self.cfg["semanticT2Base"]
             env.update(OUF_R3_D042_RESULT=str(bound(base["d042"])),
                        OUF_R3_D042_SHA256=base["d042"]["sha256"],

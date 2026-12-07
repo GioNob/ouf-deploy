@@ -59,8 +59,10 @@ def lock_pin():
     return binding
 
 
-def delivery(checkout, output, hosted, use_lock):
+def delivery(checkout, output, hosted, use_lock, *, origin=39):
     """Use the ordinary book's exact fetch closure, overlaid with the reviewed D-115 blobs."""
+    need(type(origin) is int and origin in (39, 41), "ORIGIN_SEQUENCE_DRIFT")
+    preparer = "scripts/prepare-r3-v40-window.py"
     with generation.git_sources(checkout) as g:
         book = g.read(OPERATE).decode("utf-8")
         # Include the lock-fix source book even if protected main contains a
@@ -75,11 +77,15 @@ def delivery(checkout, output, hosted, use_lock):
             files = {path: git.read(path) for path in fetches}
             need(all(digest(raw) == fetches[path] for path, raw in files.items()), "BOOK_SOURCE_PIN_DRIFT")
         files.update({path: g.read(path) for path in EXTRA})
+        if origin == 41:
+            path = "tools/semantic_provider_r3/semantic_t2.py"
+            files[path] = g.read(path)
+            files[preparer] = g.read(preparer)
     stager = runpy.run_path(str(ROOT / "scripts/stage-r3-v40-adapter-controllers.py"))
     overlay = stager["candidate_sources"]()
-    # The approved image ZIP predates the operator correction. Check its
-    # original controllers, then seal the current pinned controller bytes.
-    producer = json.loads(stager["PINS"].read_bytes())["producerControllerDigests"]
+    # The historical ZIP predates the operator correction. The v42 producer
+    # stages the same pinned bytes as this delivery.
+    producer = json.loads(stager["PINS"].read_bytes())["producerControllerDigests"] if origin == 39 else {}
     need(producer.keys() <= overlay.keys()
          and all(digest((hosted / path).read_bytes()) == producer.get(path, digest(raw))
                  for path, raw in overlay.items()),
@@ -87,8 +93,8 @@ def delivery(checkout, output, hosted, use_lock):
     files.update(overlay)
     need({ISSUE, UPGRADE, TEMPLATE, "tools/semantic_provider_r3/semantic_identity_v25.py"} <= files.keys(),
          "R3_D115_CLOSURE_INCOMPLETE")
-    preparer = "scripts/prepare-r3-v40-window.py"
-    files[preparer] = (ROOT / preparer).read_bytes().replace(b"\r\n", b"\n")
+    if origin == 39:
+        files[preparer] = (ROOT / preparer).read_bytes().replace(b"\r\n", b"\n")
     manifest = sha_manifest(files)
     output.mkdir(mode=0o700)
     stager["write_sources"](output, files | {"SHA256SUMS": manifest})
@@ -124,16 +130,25 @@ def bound_flags(key, binding):
     return flags(**{key: absolute(binding["path"]), key + "_sha256": pin(binding["sha256"])})
 
 
-def books(site, root, manifest_sha, mode, issued_at, output, *, resume=False):
+def books(site, root, manifest_sha, mode, issued_at, output, *, resume=False, origin=None):
     pin(manifest_sha)
     closure = root / "SHA256SUMS"
     need(digest(closure.read_bytes()) == manifest_sha, "DELIVERY_SHA_DRIFT")
     raw = (root / TEMPLATE).read_bytes()
     need(f"{digest(raw)}  {TEMPLATE}" in closure.read_text(encoding="ascii").splitlines(), "TEMPLATE_HASH_DRIFT")
     work = Path(site["work"])
-    seq = {"forward": 40, "return": 41}[mode]
+    selected = site.get("originSequence", 39)
+    origin = selected if origin is None else origin
+    need(type(origin) is int and origin == selected and 1 <= origin <= 254, "ORIGIN_SEQUENCE_DRIFT")
+    seq = origin + {"forward": 1, "return": 2}[mode]
     index = work / mode / "inputs.json"
-    inputs = {"path": str(index), "sha256": digest(index.read_bytes())}
+    index_raw = index.read_bytes()
+    if "originSequence" in site:
+        transition = json.loads(index_raw)["files"]["adapterTransition"]
+        transition_raw = Path(absolute(transition["path"])).read_bytes()
+        need(digest(transition_raw) == pin(transition["sha256"])
+             and json.loads(transition_raw)["origin"]["sequence"] == origin, "ORIGIN_SEQUENCE_DRIFT")
+    inputs = {"path": str(index), "sha256": digest(index_raw)}
     tables = site["tableNames"]
     need(set(tables) == {"adapter", "southbound"}
          and all(re.fullmatch("[A-Za-z0-9_]+", v) for v in tables.values()), "EXACT_R3_TABLES_REQUIRED")
@@ -173,6 +188,7 @@ def main():
     stage.add_argument("hosted_controllers", type=Path)
     stage.add_argument("output", type=Path)
     stage.add_argument("--with-272", action="store_true")
+    stage.add_argument("--origin", type=int, choices=(39, 41), default=39)
     profile = actions.add_parser("profile-pins")
     profile.add_argument("main_commit")
     profile.add_argument("--with-272", action="store_true")
@@ -185,11 +201,13 @@ def main():
     book.add_argument("issued_at", type=int)
     book.add_argument("output", type=Path)
     book.add_argument("--resume", action="store_true")
+    book.add_argument("--origin", type=int, help="Origin sequence bound by the site selection (historical default 39)")
     args = parser.parse_args()
     os.umask(0o077)
     try:
         if args.action == "delivery":
-            result = delivery(pin(args.commit, 40), args.output, args.hosted_controllers, args.with_272)
+            result = delivery(pin(args.commit, 40), args.output, args.hosted_controllers, args.with_272,
+                              origin=args.origin)
         elif args.action == "profile-pins":
             result = {"commit": pin(args.main_commit, 40)}
             if args.with_272:
@@ -198,7 +216,7 @@ def main():
             raw = args.site.read_bytes()
             need(digest(raw) == pin(args.site_sha256), "SITE_SELECTION_DRIFT")
             result = books(json.loads(raw), args.delivery, args.manifest_sha256, args.direction,
-                           args.issued_at, args.output, resume=args.resume)
+                           args.issued_at, args.output, resume=args.resume, origin=args.origin)
         print(json.dumps(result, sort_keys=True))
     except Exception as error:
         parser.exit(1, (str(error) if type(error) is ValueError and re.fullmatch(r"[A-Z0-9_]+", str(error))

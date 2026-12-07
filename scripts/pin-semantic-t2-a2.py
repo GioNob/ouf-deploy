@@ -15,6 +15,7 @@ ROLES = {f"{op}-{head}": (op, head) for head in (40, 41, 42) for op in OPS
          if head != 40 or op in ("start", "stop", "probe")}
 HISTORICAL = {f"{op}-{head}" for op in OPS
               for head in range(28 if op in ("issue", "upgrade") else 27, 41)}
+ADAPTER_ROLES = {f"{op}-{head}": (op, head) for head in (42, 43) for op in ("start", "stop", "probe")}
 
 
 class Held(ValueError):
@@ -44,8 +45,10 @@ def commit(repo, value):
     return value
 
 
-def pins(repo, profile, artifacts, deploy):
-    if set(artifacts) != set(ROLES) or set(profile["runbooks"]) != HISTORICAL:
+def pins(repo, profile, artifacts, deploy, *, adapter_window=False):
+    roles = ADAPTER_ROLES if adapter_window else ROLES
+    expected = HISTORICAL | ROLES.keys() if adapter_window else HISTORICAL
+    if set(artifacts) != set(roles) or set(profile["runbooks"]) != expected:
         raise Held("SEMANTIC_T2_BOOK_SET_REQUIRED")
     if set(profile["semanticT2Base"]) - {"books"} != {
         "authoritySha256", "returnArchiveSha256", "wrapper", "upgradeReceipt", "startReceipt",
@@ -55,7 +58,10 @@ def pins(repo, profile, artifacts, deploy):
     if profile["commit"] != commit(repo, deploy):
         raise Held("DEPLOY_COMMIT_DRIFT")
     selected = dict(profile["runbooks"])
-    for role, (op, head) in sorted(ROLES.items()):
+    if adapter_window:
+        # D-115 issue and upgrade use the private site-bound books.
+        del selected["issue-42"], selected["upgrade-42"]
+    for role, (op, head) in sorted(roles.items()):
         artifact = commit(repo, artifacts[role])
         name = {"start": "r3-operate.sh", "stop": "r3-operate.sh", "probe": "c-probe.sh"}.get(
             op, f"r3-{op}-v{head}.sh")
@@ -81,6 +87,7 @@ def main():
     for name in ("repo", "draft", "artifacts", "output"):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--deploy-commit", required=True)
+    parser.add_argument("--adapter-window", action="store_true")
     try:
         args = parser.parse_args()
         repo = Path(os.fsdecode(git(args.repo, "rev-parse", "--show-toplevel").strip())).resolve()
@@ -88,7 +95,7 @@ def main():
         if output.is_relative_to(repo):
             raise Held("PRIVATE_PROFILE_OUTPUT_REQUIRED")
         profile = pins(repo, json.loads(args.draft.read_bytes()), json.loads(args.artifacts.read_bytes()),
-                       args.deploy_commit)
+                       args.deploy_commit, adapter_window=args.adapter_window)
         data = json.dumps(profile, sort_keys=True, separators=(",", ":")).encode()
         with os.fdopen(os.open(output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as stream:
             stream.write(data)

@@ -119,7 +119,7 @@ def inspect(profile):
         receipts = {"wrapper", "upgradeReceipt", "startReceipt", "d042"}
         stamps = {"authoritySha256", "returnArchiveSha256"}
         check(isinstance(base, dict) and set(base) - {"books"} == receipts | stamps | {"volatileSource"}
-              and "nextSuccessorImage" in cfg and last == 42, "SEMANTIC_T2_PROFILE")
+              and "nextSuccessorImage" in cfg and last in (42, 43), "SEMANTIC_T2_PROFILE")
         check(all(isinstance(base[key], str) and re.fullmatch("[0-9a-f]{64}", base[key])
                   for key in stamps), "SEMANTIC_T2_PROFILE")
         for key in receipts:
@@ -150,9 +150,9 @@ def inspect(profile):
                 check(path.is_absolute() and path.is_file(), "SEMANTIC_T2_BOOK_BINDING")
                 safe(path)
                 check(sha(path.read_bytes()) == item["sha256"], "SEMANTIC_T2_BOOK_FILE_DRIFT")
-
+    issue_end = 42 if "semanticT2Base" in cfg and last == 43 else last + 1
     expected = {f"{op}-{version}" for op in ops
-                for version in range(28 if op in ("issue", "upgrade") else 27, last + 1)}
+                for version in (range(28, issue_end) if op in ("issue", "upgrade") else range(27, last + 1))}
     check(roles == expected, "RUNBOOK_SET_REQUIRED")
     for role in sorted(roles):
         op, version = role.split("-")

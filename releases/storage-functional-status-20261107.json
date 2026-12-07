@@ -5,6 +5,17 @@
   "ownerDirection": "MAKE_SEAWEEDFS_WORK_THEN_REPEATABLE_E2E_INDUSTRIALIZE_LATER",
   "document": "docs/OUF_STORAGE_MINIPET.md",
   "status": "F1_PASS_WIDE_COMPONENTS_READY_DISCOVERY_ACTIVATION_PENDING",
+  "r3AdapterGrammarWindow": {
+    "dateLocal": "2026-12-07",
+    "document": "docs/OUF_R3_ADAPTER_GRAMMAR_WINDOW_20261207.md",
+    "status": "LOCAL_CANDIDATE_GATEWAY_HEAD_IMAGE_AND_VM_PENDING",
+    "sourceHead": 41,
+    "forwardHead": 42,
+    "returnHead": 43,
+    "gatewayPullRequest": 152,
+    "reviewedLocalGatewayCommit": "25b72ca50bda2659dfecffc6f90cd2ffb874081f",
+    "remoteHeadConfirmed": false
+  },
   "semanticT2ActivationProcedure": {
     "dateLocal": "2026-12-06",
     "document": "docs/OUF_SEMANTIC_T2_ACTIVATION_20261207.md",

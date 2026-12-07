@@ -90,6 +90,10 @@ jobs:
           - g3/adapter-switch-return
           - g3/adapter-switch-return-resume
           - g3/adapter-switch-resume
+          - g3/adapter-switch-v41-forward
+          - g3/adapter-switch-v41-return
+          - g3/adapter-switch-v41-return-resume
+          - g3/adapter-switch-v41-resume
           - g3/adapter-switch-quota
           - g3/adapter-switch-mountpoints
           - g3/adapter-switch-semantic-t2

@@ -1674,6 +1674,24 @@ class G3ScenarioTests(unittest.TestCase):
                             scenario_run(scenario, work, work)
                 guest.assert_not_called()
 
+    def test_adapter_window_41_matrix_and_no_quota_inputs(self):
+        workflow = (VM.parents[1] / ".github/workflows/g3-vm-qualification.yml").read_text(encoding="utf-8")
+        for mode in ("forward", "return", "resume", "return-resume"):
+            scenario = f"g3/adapter-switch-v41-{mode}"
+            with self.subTest(scenario=scenario):
+                suite, spec = contract(scenario)
+                self.assertIn(f"- {scenario}\n", workflow)
+                self.assertEqual(spec["origin"], 41)
+                self.assertEqual(set(spec["pre"]), {"D115-41-SIGNED", "D115-41-LIVE"})
+                self.assertTrue({"D115-STOP-41", "D115-SWITCH-42", "D115-NO-QUOTA"} <= set(spec["post"]))
+                self.assertEqual("D115-SWITCH-43" in spec["post"], mode != "forward")
+                self.assertEqual("D115-RESUME-ONE-SHOT" in spec["post"], "resume" in mode)
+        with tempfile.TemporaryDirectory() as temp:
+            dest = Path(temp) / "scenario"
+            manifest = stage_suite(suite, dest, adapter_switch="adapter-switch-v41-return")
+            for name in ("quotaMigration", "adapterQuotaProof", "adapterQuotaPostEvidence", "adapterQuotaGetEvidence"):
+                self.assertNotIn(f"adapter-switch-inputs/{name}", manifest)
+
     def test_adapter_switch_delivery_uses_pinned_controllers(self):
         suite, spec = contract("g3/adapter-switch-quota")
         self.assertEqual(spec["cases"]["adapter-switch-quota"], "same-boot")

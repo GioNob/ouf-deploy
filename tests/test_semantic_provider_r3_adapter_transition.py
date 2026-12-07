@@ -93,22 +93,22 @@ def adapter_comparison(rf):
                         **{key: rf[key] for key in ('containerId', 'imageId', 'effectiveSeal')}})
 
 
-def replace_adapter(files):
+def replace_adapter(files, *, cid=NEW_CID, image=NEW_IMAGE, transaction=NEW_TX, seal='8' * 64):
     files = dict(files)
     accepted = C.document(files['acceptance'])
     row = accepted['roles']['adapter']
     old = row['containerId']
-    row.update(containerId=NEW_CID, imageId=NEW_IMAGE)
-    row['rootfs']['effectiveSeal']['sha256'] = '8' * 64
+    row.update(containerId=cid, imageId=image)
+    row['rootfs']['effectiveSeal']['sha256'] = seal
     accepted['generation'] += 1
-    accepted['creation']['roles']['adapter']['transactionRef'] = NEW_TX
+    accepted['creation']['roles']['adapter']['transactionRef'] = transaction
     successors = C.document(files['successors'])
     next(row for row in successors['containers'] if row['containerId'] == old).update(
-        containerId=NEW_CID, image=NEW_IMAGE, transaction=NEW_TX, name='/fixture-new-adapter')
+        containerId=cid, image=image, transaction=transaction, name='/fixture-new-adapter')
     files['successors'] = C.canonical(successors)
     recipe = {part: C.document(files['adapter/' + part]) for part in C.ACCEPT.RECIPE_PARTS}
-    recipe['context']['containerId'] = NEW_CID
-    recipe['context']['rootfsPath'] = recipe['context']['rootfsPath'].removesuffix(old) + NEW_CID
+    recipe['context']['containerId'] = cid
+    recipe['context']['rootfsPath'] = recipe['context']['rootfsPath'].removesuffix(old) + cid
     recipe['policy'] = C.compile_policy(recipe['template'], recipe['launch'], recipe['context'])
     for part, value in recipe.items():
         files['adapter/' + part] = C.canonical(value) + b'\n'

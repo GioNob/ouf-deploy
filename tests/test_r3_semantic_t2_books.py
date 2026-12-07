@@ -113,6 +113,38 @@ class SemanticT2(unittest.TestCase):
             self.issuer.compose_next(d115.change_input(returning, T2.INPUT, lambda d: d.update(selectedCid='2' * 64)),
                                      self.head(valid), previous['authorization']['issuedAt'])
 
+    def test_adapter_42_and_43_keep_the_peer_authenticated_in_41(self):
+        C = self.composer
+        origin, retained, _ = d115.fixture()
+        base = d115.composed(retained, origin, 40)
+        t2_inputs = self.inputs(41, base, retained)
+        head40 = self.head(base)
+        head41 = self.issuer.compose_next(t2_inputs, head40, head40['authorization']['issuedAt'])
+        signed = self.head(head41)['authorization']
+        returning = {name: raw for name, raw in t2_inputs['files'].items() if name != T2.INPUT}
+        cid, image = '7' * 64, 'sha256:' + '7' * 64
+        forward = d115.receipt_files(
+            d115.replace_adapter(returning, cid=cid, image=image, transaction='7' * 32, seal='9' * 64),
+            6, signed['acceptanceSha256'])
+        transport = C.document(head41['documents']['versions/41/documents/southbound/transport.json'])
+        window = C.document(retained['files'][T2.D115.INPUT]) | {
+            'origin': signed, 'originSouthboundTransport': transport,
+            'forwardAdapter': {'containerId': cid, 'imageId': image},
+            'forwardAcceptanceSha256': C.sha(forward['acceptance']),
+        }
+        head = head41
+        for sequence, files in ((42, forward), (43, returning)):
+            self.assertFalse({T2.INPUT, C.QUOTA_INPUT, T2.D115.PROOF, *T2.D115.QUOTA_EVIDENCE.values()} & files.keys())
+            bound = {**t2_inputs, 'files': files | {T2.D115.INPUT: C.canonical(window)}}
+            head = d115.composed(bound, head, sequence)
+            self.assertEqual(C.document(head['documents'][f'versions/{sequence}/supervisor/configuration.json'])
+                             ['semanticIngress']['profile'], C.document(returning['semanticProfile']))
+            self.assertEqual(self.head(head)['authorization']['roles']['southbound']['containerId'],
+                             signed['roles']['southbound']['containerId'])
+        returned = self.head(head)['authorization']
+        T2.D115.check_roles(window, 'return', returned['roles'], returned['lease'])
+        self.assertEqual(returned['acceptanceSha256'], signed['acceptanceSha256'])
+
     def test_generated_books_pin_their_exact_delivery_and_profiles(self):
         generator = runpy.run_path(str(ROOT / 'scripts/gen_r3_runbook_delivery.py'))
         sample = (ROOT / 'ops/vps/r3-issue-v41.sh').read_text(encoding='ascii')

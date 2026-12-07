@@ -277,6 +277,43 @@ class Bootstrap(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "GATEWAY_INSTALL_PROFILE"):
             self.inst.inspect(self.path)
 
+    def test_t2_profile_through_43_reserves_private_adapter_books(self):
+        cfg = json.loads(self.path.read_bytes())
+        cfg["nextSuccessorImage"] = cfg["successorImage"]
+        private = self.path.parent / "binding"
+        private.write_bytes(b"fixture")
+        observed = {"path": str(private), "sha256": hashlib.sha256(b"fixture").hexdigest()}
+        cfg["semanticT2Base"] = {name: observed for name in ("wrapper", "upgradeReceipt", "startReceipt", "d042")}
+        cfg["semanticT2Base"].update(authoritySha256="a" * 64, returnArchiveSha256="b" * 64,
+                                     volatileSource=str(self.path.parent))
+        pin = next(iter(cfg["runbooks"].values()))
+        cfg["runbooks"] = {f"{op}-{head}": pin for op in ("start", "stop", "probe", "issue", "upgrade")
+                           for head in range(28 if op in ("issue", "upgrade") else 27, 43)}
+        self.path.write_text(json.dumps(cfg))
+        self.install_fixture()
+        historical = self.inst.ROOT / "books" / "issue-42"
+        self.assertEqual(hashlib.sha256(historical.read_bytes()).hexdigest(), pin["sha256"])
+
+        for op in ("start", "stop", "probe"):
+            cfg["runbooks"][f"{op}-43"] = pin
+        old_roles = {role: cfg["runbooks"].pop(role) for role in ("issue-42", "upgrade-42")}
+        self.path.write_text(json.dumps(cfg))
+        files = self.inst.inspect(self.path)
+        self.inst.install(files, self.inst.manifest(files))
+        installed = json.loads((self.inst.ROOT / "profile.json").read_bytes())["runbooks"]
+        self.assertEqual(installed.keys(), cfg["runbooks"].keys())
+        self.assertFalse(historical.exists())
+        for role in (*old_roles, "issue-43", "upgrade-43", "probe-43"):
+            with self.subTest(role=role):
+                books = dict(cfg["runbooks"])
+                if role == "probe-43":
+                    del books[role]
+                else:
+                    books[role] = pin
+                self.path.write_text(json.dumps(dict(cfg, runbooks=books)))
+                with self.assertRaisesRegex(ValueError, "RUNBOOK_SET_REQUIRED"):
+                    self.inst.inspect(self.path)
+
     def install_fixture(self):
         inst = self.inst
         self.files = inst.inspect(self.path)
