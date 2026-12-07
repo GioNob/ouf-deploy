@@ -62,7 +62,8 @@ def current_books():
     for action in ("issue", "upgrade"):
         versioned = re.compile(rf"r3-{action}-v([0-9]+)\.sh")
         _, latest = max((int(match[1]), path) for path in RUNBOOK_DIR.glob(f"r3-{action}-v*.sh")
-                        if (match := versioned.fullmatch(path.name)) and int(match[1]) not in (41, 42, 43))
+                        if (match := versioned.fullmatch(path.name))
+                        and DELIVERY.search(path.read_text(encoding="utf-8")))
         paths.append(latest)
     return tuple(paths)
 

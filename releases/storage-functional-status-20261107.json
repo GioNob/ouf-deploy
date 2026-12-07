@@ -13,6 +13,12 @@
     "forwardHead": 42,
     "returnHead": 43,
     "t2ReturnHeadAfterQuotaReturn": 44,
+    "a2ProfileValidation": {
+      "status": "OFFLINE_INSTALL_FIXTURES_PASS",
+      "historicalT2ProfileHead": 42,
+      "quotaWindowProfileHead": 43,
+      "report": "docs/OUF_D107_V40_FIX_REPORT.md"
+    },
     "g3BootRebindQualified": false,
     "nativeCreateAndReturnQualified": false
   },

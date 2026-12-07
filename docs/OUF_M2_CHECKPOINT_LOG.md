@@ -1179,3 +1179,11 @@ testa 41. Il ritorno T2 precedentemente qualificato sulla 42 resta storico.
 Restano da qualificare la CREATE e il ritorno su Docker reale e il binding
 della testa successiva nel boot g3.
 [Procedura](OUF_SEMANTIC_PROVIDER_QUOTA_D107.md)
+
+## Sprint 03 · D-107 · profili A2
+
+Verificati offline installazione T2 con ritorno 42 e passaggio al
+profilo D-107 con T2 41, quota 42 e ritorno quota 43. I controlli
+rifiutano sequenze, famiglie e manifesti discordanti. La 44 resta da
+qualificare dalla testa 43.
+[Report](OUF_D107_V40_FIX_REPORT.md)

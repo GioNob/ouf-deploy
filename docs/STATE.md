@@ -9,6 +9,12 @@ testa alla configurazione di boot. Restano aperte la qualifica Docker reale
 della CREATE e del ritorno e la riqualifica del ritorno T2 dopo la quota.
 [Procedura D-107](OUF_SEMANTIC_PROVIDER_QUOTA_D107.md)
 
+La reinstallazione A2 è verificata offline con il profilo T2 fino alla 42 e
+con il profilo D-107 fino alla 43. La finestra richiede il blocco
+`r3QuotaBooks` e i pin dei dieci ruoli 42/43. Restano da pubblicare i book
+quota approvati e da qualificare la consegna 44.
+[Censimento A2](OUF_D107_V40_FIX_REPORT.md)
+
 ## Sprint 03/task-sem2-activate · procedura per il 7 dicembre
 
 Preparata la procedura Semantic #75 → T2 su R3 40 → 41 con ritorno 42.

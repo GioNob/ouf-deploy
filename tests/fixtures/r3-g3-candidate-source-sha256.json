@@ -25,5 +25,6 @@
   "tools/semantic_provider_r3/operate.py": "ad4f88c414ecd4334edca16a44ee43f0c3277c0ed385030f4993357123960dba",
   "tools/semantic_provider_r3/upgrade.py": "e6e0a50051b2806a13f00f9144aeae9b0bf533ecead71c4012b5ede0ed535d84",
   "tools/semantic_provider_routes/quota_b1.py": "64e0b4d2ecb363e44929b6f7475ebdb4b5c7e50c2d76c5ee353e88049d526984",
+  "tools/semantic_provider_routes/quota_migration.py": "bdd56676d6cb48cdc72b1d3c98caa4f55ef55d30c0ae19bb1894a9aac159dec8",
   "tools/semantic_runtime_v52/semantic_provider_docker_runtime_v52.py": "af6118a113f20284b53c3000785a7dd07a83ff04756775faf67dff60c67df26c"
 }

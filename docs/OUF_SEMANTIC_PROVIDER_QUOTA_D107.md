@@ -38,6 +38,39 @@ Per l’ingresso equivalente dai wrapper v40 della consegna, fornire anche
 `OUF_R3_QUOTA_MANIFEST_SHA256` e passare `quota 42` o `quota 43` prima
 degli argomenti del controller.
 
+### Profilo privato A2 della finestra
+
+Preparare il profilo della finestra dopo la chiusura dell'andata T2 sulla
+41. Partire dal profilo T2 completo fino alla 42 e custodirne una copia
+con i pin storici per il D-080 prima della finestra. Nel draft della finestra
+impostare il commit approvato dell'installer e aggiungere
+`r3QuotaBooks` con `delivery` (directory assoluta della consegna quota)
+e `python` (binding `{path, sha256}` del binario). Conservare
+`semanticT2Base.books` e i pin fino a 41, compresi issue e upgrade T2 della
+41.
+
+Preparare la mappa privata ruolo → commit artefatto per tutti i ruoli
+`start`, `stop`, `probe`, `issue` e `upgrade` delle teste 42 e 43.
+I quattro wrapper quota devono essere pubblicati come blob approvati
+`ops/vps/r3-{issue,upgrade}-v{42,43}.sh`. Confrontare i loro pin con
+`r3-runbook-pins-v42-v43-quota.json`. Per start, stop e probe indicare
+i commit approvati dei book di osservazione destinati alle rispettive
+teste. Preparare una nuova revisione privata e usare il plan dell'installer.
+
+```bash
+python3 -B scripts/pin-semantic-t2-a2.py --quota --repo "$CLONE" \
+  --draft "$DRAFT" --artifacts "$ROLE_COMMITS" --deploy-commit "$DEPLOY_COMMIT" \
+  --output "$QUOTA_PROFILE"
+sudo /usr/bin/python3 -I -B scripts/install-ouf-a2.py plan "$QUOTA_PROFILE"
+```
+
+Il profilo della finestra riserva issue e upgrade 42/43 al controller root
+D-107 con i binding della migrazione e della finestra. Se si sceglie D-080
+prima dell'emissione quota, usare il profilo T2 con la 42 storica previa
+verifica della testa 41 e dei journal. Dopo l'emissione quota della 42
+seguire il ritorno quota 43. L'eventuale ritorno T2 richiede la consegna
+qualificata della 44.
+
 La qualifica `semantic-provider-d107.yml` usa runner GitHub-hosted
 `ubuntu-24.04`. Il job della catena 41 → 42 → 43 simula Docker e systemd.
 Il job APISIX conserva la qualifica nativa storica e il pin indipendente
