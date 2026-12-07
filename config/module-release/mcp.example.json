@@ -58,7 +58,7 @@
     "runAttempt": 1,
     "artifactId": 15616453302,
     "zipSha256": "5e713568710805be8bfe7797f307d63753f5403cbdf4a8763a9c7ba0929a0fcb",
-    "imageId": "sha256:a72cb5428416ec3ad1bb0b6c74a4db430f6e3b69c5ad971593a371ec2c9a5484",
+    "imageId": "sha256:ee374b1e06d9dda76bf540f801c1a6c9d6a1109cfc6386b4a706f6e424712e51",
     "publisherCommit": "9f21f614e58509d86c78f1351bb749eb8c3552fa",
     "tag": "ci",
     "publisherFormat": "acquisition-mcp",
