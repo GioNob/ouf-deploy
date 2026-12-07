@@ -16,6 +16,26 @@
     "reviewedLocalGatewayCommit": "25b72ca50bda2659dfecffc6f90cd2ffb874081f",
     "remoteHeadConfirmed": false
   },
+  "semanticProviderQuotaD107V42": {
+    "dateLocal": "2026-12-07",
+    "document": "docs/OUF_SEMANTIC_PROVIDER_QUOTA_D107.md",
+    "status": "G2_CANDIDATE_NATIVE_QUALIFICATION_PENDING",
+    "sourceHead": 42,
+    "forwardHead": 43,
+    "returnHead": 44,
+    "t2ReturnHeadAfterQuotaReturn": 45,
+    "gatewayPullRequest": 152,
+    "adapterWindowForwardRequired": true,
+    "a2ProfileValidation": {
+      "status": "OFFLINE_INSTALL_FIXTURES_PASS",
+      "historicalT2ProfileHead": 42,
+      "adapterWindowProfileHead": 43,
+      "quotaWindowProfileHead": 44,
+      "report": "docs/OUF_D107_V42_REPORT.md"
+    },
+    "g3BootRebindQualified": false,
+    "nativeCreateAndReturnQualified": false
+  },
   "semanticT2ActivationProcedure": {
     "dateLocal": "2026-12-06",
     "document": "docs/OUF_SEMANTIC_T2_ACTIVATION_20261207.md",

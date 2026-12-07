@@ -720,7 +720,7 @@ def exercise(case, details, check, sequence):
         forbidden = {"quotaMigration", D.PROOF, *D.QUOTA_EVIDENCE.values()}
         api.need(not (forbidden & (forward.keys() | original.keys())), "VM_D115_QUOTA_EVIDENCE_PRESENT")
         check("D115-NO-QUOTA")
-    quota = operation == "adapter-switch-quota"
+    quota = operation == "adapter-switch-retained-quota"
     resume = operation == "adapter-switch-resume"
     if quota:
         from adapter_switch_quota import qualify_before_switch
@@ -805,7 +805,7 @@ def main(phase, case):
             WORK.mkdir(mode=0o700)
             shutil.copyfile(ROOT / "adapter-switch-commit", WORK / "baseline-commit")
             containerd = case in CONTAINERD_CASES
-            configure_baseline(case == "adapter-switch-quota", details, sequence=sequence, containerd=containerd,
+            configure_baseline(case == "adapter-switch-retained-quota", details, sequence=sequence, containerd=containerd,
                                semantic_t2=case == SEMANTIC_T2)
             if containerd:
                 check("D115-D042-CONTAINERD")

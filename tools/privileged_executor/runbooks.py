@@ -18,6 +18,10 @@ SUCCESS = {"stop": "SEMANTIC_PROVIDER_R3_STOPPED", "start": "SEMANTIC_PROVIDER_R
            "upgrade": "SEMANTIC_PROVIDER_R3_UPGRADED_WAITING", "probe": "C_PROBE_PASSED"}
 
 
+def quota_transition(cfg, version):
+    return "r3QuotaBooks" in cfg and version in (43, 44)
+
+
 def issued_probe_inputs(home, install_root, version):
     """Mirror the C probe's issuance pointer when supplying explicit inputs."""
     pointer = home / f".ouf-r3-v{version}-state"
@@ -119,16 +123,21 @@ class Books:
         return subprocess.CompletedProcess(command, process.returncode, out)
 
     def call(self, op, version, approved=None, *, observe_stopped=False):
+        # A2's Semantic pipeline has a plan/apply digest protocol. D-107 uses
+        # the root operator controller with its own migration and window inputs.
+        need(op not in ("issue", "upgrade") or not quota_transition(self.cfg, version),
+             "R3_QUOTA_OPERATOR_REQUIRED")
         path = stop_observation_binding(self, op, version, approved, observe_stopped)
         env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": str(self.home), "LC_ALL": "C"}
         if op in ("start", "stop"):
             env["AZIONE"] = op
-        t2 = self.cfg.get("semanticT2Base", {}).get("books") if version in (41, 42) else None
+        t2_generation = version == 41 or (version == 42 and "start-43" not in self.cfg.get("runbooks", {}))
+        t2 = self.cfg.get("semanticT2Base", {}).get("books") if t2_generation else None
         if t2 and op in ("issue", "upgrade"):
             env.update(OUF_R3_T2_DELIVERY=t2["delivery"], OUF_R3_T2_PYTHON=str(bound(t2["python"])),
                        OUF_R3_T2_PYTHON_SHA256=t2["python"]["sha256"], OUF_R3_T2_SITE=str(bound(t2["site"])),
                        OUF_R3_T2_SITE_SHA256=t2["site"]["sha256"])
-        if op == "start" and version in (40, 41, 42) and ("start-43" not in self.cfg["runbooks"] or version != 42) and "semanticT2Base" in self.cfg:
+        if op == "start" and (version == 40 or t2_generation) and "semanticT2Base" in self.cfg:
             base = self.cfg["semanticT2Base"]
             env.update(OUF_R3_D042_RESULT=str(bound(base["d042"])),
                        OUF_R3_D042_SHA256=base["d042"]["sha256"],

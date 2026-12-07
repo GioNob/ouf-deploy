@@ -40,10 +40,10 @@ def profile_valid(profile):
         with profile_section("semanticBackendAliases"):
             semantic_dns_policy.profile_binding(profile)
     with profile_section("runbooks"):
-        validate_runbooks(profile["runbooks"])
+        validate_runbooks(profile["runbooks"], semantic_t2="semanticT2Base" in profile, quota="r3QuotaBooks" in profile)
 
 
-def validate_runbooks(bindings):
+def validate_runbooks(bindings, *, semantic_t2=False, quota=False):
     require(isinstance(bindings, dict))
     versions = {op: set() for op in ("start", "stop", "probe", "issue", "upgrade")}
     for key in bindings:
@@ -53,7 +53,7 @@ def validate_runbooks(bindings):
     base = versions["start"]
     require(base and len(base) == max(base) - min(base) + 1)
     require(versions["stop"] == versions["probe"] == base)
-    require(versions["issue"] == versions["upgrade"] == base - {min(base)})
+    require(versions["issue"] == versions["upgrade"] == issuance_heads(base, semantic_t2, quota))
 
 
 def installation_values(bundle, profile):
@@ -109,3 +109,13 @@ def gateway_installation(cap, root, bundle, profile):
     missing = set(gateway["routeIds"]) - routes
     if missing:
         raise Issue("GATEWAY_ROUTE_MISSING", ", ".join(sorted(missing)))
+
+
+def issuance_heads(base, semantic_t2, quota):
+    expected = base - {min(base)}
+    if quota:
+        require(semantic_t2 and max(base) == 44)
+        return expected - {42}
+    if semantic_t2 and max(base) == 43:
+        return expected - {42, 43}
+    return expected

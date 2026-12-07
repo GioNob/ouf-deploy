@@ -1186,3 +1186,11 @@ Il delta completo della PR determina i due override runtime. Passano sui
 blob fissati 117 test v42 e 44 test storici v40. La conferma della testa
 remota, la prova in immagine e la qualifica G3 in VM restano pendenti.
 [Procedura](OUF_R3_ADAPTER_GRAMMAR_WINDOW_20261207.md)
+
+## 7 dicembre 2026 — Quota D-107 dopo l’andata adapter
+
+Il porting locale riusa i due commit quota della PR #299 e fissa l’origine
+sulla 42 della finestra Gateway #152. La 43 seleziona il southbound quota e
+la 44 riusa il southbound e l’acceptance della 42. A2 conserva i ruoli della
+finestra adapter e aggiunge i book quota sigillati. Restano da qualificare
+le prove Linux, VM e native dell’intera finestra. [Report](OUF_D107_V42_REPORT.md)

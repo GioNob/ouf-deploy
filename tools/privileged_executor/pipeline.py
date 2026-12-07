@@ -10,7 +10,7 @@ from urllib.parse import quote
 from ingress import verified
 from mandate import PROBE_RETRY, Held, check_r3_window, digest, hex64, intent, need, r3_window, requires_r3_window
 from queue_inventory import Queue, permit, review_rows
-from runbooks import Books, SUCCESS, stop, stop_digest_changed, stop_quiesced
+from runbooks import Books, SUCCESS, quota_transition, stop, stop_digest_changed, stop_quiesced
 from semantic import (Engine, allocated_profile, backend_endpoint, check_compatibility, configuration,
                       dns_owners, installation_dns, never_started, original_networking, prepare,
                       profile_template, signal_once)
@@ -176,6 +176,7 @@ class Cutover:
         return self.root / plan.get("committedFrom", run)
 
     def bind_return(self, sequence):
+        need(not quota_transition(self.cfg, sequence), "R3_QUOTA_OPERATOR_REQUIRED")
         for op in SUCCESS:
             self.books.binding(op, sequence)
 

@@ -187,6 +187,21 @@ def relocate_r3_inputs(inputs, install):
     return files, settings
 
 
+def render_quota_candidate():
+    import runpy
+    import subprocess
+
+    generator = runpy.run_path(str(ROOT / 'scripts/gen_r3_runbook_delivery.py'))
+    revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
+    paths = ('ops/vps/r3-quota-v40.sh', 'scripts/semantic-provider-quota-r3-book.py',
+             'ops/vps/r3-issue-v40.sh', 'ops/vps/r3-upgrade-v40.sh',
+             'tools/semantic_provider_routes/quota_migration.py', 'tools/semantic_provider_routes/quota_b1.py')
+    with generator['git_sources'](revision) as base:
+        sources = generator['OverlaySources'](base, {
+            path: (ROOT / path).read_bytes().replace(b'\r\n', b'\n') for path in paths})
+        return generator['quota_books'](sources)
+
+
 class Migration(unittest.TestCase):
     def test_ci_southbound_loads_the_retained_route_file_directly(self):
         from d107_southbound_fixture import APISIX_ROUTES, runtime_mounts
@@ -288,6 +303,73 @@ class Migration(unittest.TestCase):
             'source': str(destination), 'sha256': plan['candidateRoutes']['sha256']}
         forward['southbound/routesProjection'] = R.canonical(projection)
         return forward, returning, receipt, candidate, frame
+
+    def test_migration_plan_uses_the_bound_profile_values(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        profile = root / 'profile.json'
+        values = {'count': 137, 'timeWindowSeconds': 53}
+        profile.write_bytes(R.canonical({'gateway': {'values': {Q.PREFIX + key: value
+                                                               for key, value in values.items()}}}))
+        digest = R.sha(profile.read_bytes())
+        original = api_bytes()
+        from test_semantic_provider_r3_v15 import route_bytes
+        document = R.parse_routes(route_bytes())
+        plugins = R.parse_routes(original)['routes'][0]['plugins']
+        for route, method in zip(document['routes'], ('POST', 'GET')):
+            route.update(id=method.lower(), methods=[method])
+            route['plugins'].update({key: plugins[key] for key in ('limit-count', 'serverless-post-function')})
+        original = R.canonical(document) + b'\n' + R.TRAILER
+        head = {'acceptanceSha256': 'c' * 64, 'roles': {'southbound': {'framePolicySha256': 'd' * 64}}}
+        pins = SimpleNamespace(action='plan', r3_version=37, adapter_cid='a' * 64, southbound_cid='b' * 64,
+                               profile=profile, profile_sha256=digest, routes_sha256=R.sha(original),
+                               window=root / 'window.json', window_sha256='e' * 64)
+        with patch.object(Q, 'ROOT', root / 'claim'), patch.object(M.O, 'fenced', return_value=nullcontext()), \
+                patch.object(C, 'directory'), patch.object(M, 'predecessor_observation', return_value={'r3': {}}), \
+                patch.object(M, 'signed_policy', return_value=(head, {})), patch.object(M, 'route_source'), \
+                patch.object(P, 'route_source', return_value=original), \
+                patch.object(M, 'qualified_reader', return_value=(b'return function() end\n', 'f' * 64)), \
+                patch.object(C, 'read', side_effect=QuotaRelease.read):
+            result = M.prepare(pins, docker=object())
+            self.assertEqual(M.prepare(pins, docker=object()), result)
+        self.assertEqual(result['plan']['initial'], Q.describe(Q.encoded(values)))
+        self.assertEqual(result['plan']['profileSha256'], digest)
+        self.assertFalse((root / 'claim').exists())
+
+    def test_migration_refuses_the_adapter_return_and_old_quota_origin(self):
+        for version in (41, 43, 44):
+            with self.subTest(version=version), self.assertRaisesRegex(R.Held, 'QUOTA_MIGRATION_ORIGIN_DRIFT'):
+                M.require_migration_origin(version, {}, Path('/fixture/authorization'))
+
+    def test_v40_predecessor_recipe_revision_is_exact(self):
+        inputs, _ = r3_inputs(sealed=False)
+        accepted = compose.document(inputs['files']['acceptance'])
+        receipt = {'schema': 'ouf.semantic-provider-b1-recipes.v1',
+                   'status': 'SEMANTIC_PROVIDER_B1_RECIPES_PREPARED', 'recipeRevision': 6,
+                   'preparationA': accepted['preparationA'], 'recreation': accepted['creation']['recreation'],
+                   'roles': {role: {'containerId': row['containerId'], 'recipe': row['recipe'],
+                                    'transaction': accepted['creation']['roles'][role]['transactionRef']}
+                             for role, row in accepted['roles'].items()}}
+        B.check_recipe_binding(receipt, accepted, B.D115_RECIPE_REVISION, 'DRIFT')
+        for revision in (None, 5, 6.0, '6', 7):
+            with self.subTest(revision=revision), self.assertRaisesRegex(R.Held, 'DRIFT'):
+                B.check_recipe_binding(receipt | {'recipeRevision': revision}, accepted,
+                                       B.D115_RECIPE_REVISION, 'DRIFT')
+        with self.assertRaisesRegex(R.Held, 'DRIFT'):
+            wrong = receipt | {'roles': receipt['roles'] | {'unknown': {}}}
+            B.check_recipe_binding(wrong, accepted, B.D115_RECIPE_REVISION, 'DRIFT')
+
+    def test_v40_quota_delivery_pins_every_byte(self):
+        books, delivery = render_quota_candidate()
+        self.assertEqual(set(books), {f'r3-{op}-v{seq}.sh' for op in ('issue', 'upgrade') for seq in (43, 44)})
+        manifest = delivery.pop('SHA256SUMS')
+        self.assertEqual(manifest, b''.join(f'{R.sha(raw)}  {path}\n'.encode()
+                                            for path, raw in sorted(delivery.items())))
+        for operation in ('issue', 'upgrade'):
+            for sequence in (43, 44):
+                raw = books[f'r3-{operation}-v{sequence}.sh']
+                self.assertIn(f'set -- {operation} {sequence} "$@"\n'.encode(), raw)
+                self.assertIn(R.sha(manifest).encode(), raw)
+        self.assertIn(b'--adapter-transition', delivery['tools/semantic_provider_r3/upgrade.py'])
 
     def test_b1_r3_authorize_only_the_two_quota_mounts(self):
         inputs, predecessor = r3_inputs()

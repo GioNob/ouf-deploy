@@ -1,5 +1,14 @@
 # Stato corrente OUF
 
+## Sprint 03 · D-107 sopra la finestra adapter
+
+Il candidato quota parte dalla 42 con adapter Gateway #152 e Semantic T2.
+La 43 sostituisce il southbound, la 44 ripristina quello della 42 e la sua
+acceptance. L’intero percorso conserva l’adapter della 42. Prima della
+finestra occorrono la 42 in esercizio, sequenze 43/44 libere e la qualifica
+nativa. A2 accetta un profilo quota fino alla 44.
+[Procedura D-107](OUF_SEMANTIC_PROVIDER_QUOTA_D107.md) · [Report del porting](OUF_D107_V42_REPORT.md)
+
 ## Sprint 03 · finestra R3 per la grammatica Gateway
 
 Il candidato locale prepara D-115 dalla 41 Semantic T2 alla 42 adapter, con
