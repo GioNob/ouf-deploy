@@ -7,6 +7,7 @@ from pathlib import Path
 from zipfile import ZipFile
 
 from tools.semantic_provider_config import observation as O
+from tools.semantic_provider_operation.authorization import lease_generation
 from tools.semantic_provider_r3 import read_routes_v15
 
 from . import custody as C, publication as P, quota_release as Q, quota_window as W, routes as R
@@ -18,6 +19,9 @@ CANDIDATE_ROUTES = Q.ROOT / 'candidate-apisix.yaml'
 STATE_SOURCE = Q.ROOT / 'state'
 STATE_TARGET = '/run/ouf-semantic-provider/quota-state'
 SCHEMA = 'ouf.semantic-provider-quota-migration.v1'
+V40_PREDECESSOR = 42
+V40_FORWARD = 43
+V40_RETURN = 44
 GATEWAY_PIN = Path('/etc/ouf/gateway-release-pins/semantic-provider-quota.json')
 READER_MEMBER = 'tools/lua/limit_semantic_provider.lua'
 
@@ -101,6 +105,43 @@ def check_staged_window(pins, raw):
     R.require(plan['window'] == P.binding(pins.window, pins.window_sha256), 'QUOTA_WINDOW_STAGING_DRIFT')
     W.check(pins)
     return receipt
+
+
+
+def require_v40_lease(head):
+    # The existing upgrade can keep a g2 owner. A g3 boot configuration
+    # authenticates the exact head and needs a coordinated successor binding.
+    R.require(lease_generation(head['lease']) == 2, 'QUOTA_G3_BOOT_REBIND_REQUIRED')
+
+
+def check_book_selection(plan, acceptance, sequence):
+    origin = plan['predecessor']
+    R.require(origin['r3']['version'] == V40_PREDECESSOR and sequence in (V40_FORWARD, V40_RETURN),
+              'QUOTA_BOOK_SEQUENCE_DRIFT')
+    accepted = R.decode(acceptance)
+    selected = {role: row['containerId'] for role, row in accepted['roles'].items()}
+    retained = origin['cids']
+    R.require(set(selected) == set(retained) and selected['adapter'] == retained['adapter']
+              and (selected == retained) == (sequence == V40_RETURN)
+              and (sequence != V40_RETURN or R.sha(acceptance) == plan['predecessorAcceptanceSha256']),
+              'QUOTA_BOOK_SELECTION_DRIFT')
+
+
+def check_book(pins, sequence):
+    R.require(not getattr(pins, 'adapter_transition', False) and not getattr(pins, 'lease_transition', False),
+              'QUOTA_BOOK_TRANSITION_DRIFT')
+    index = R.decode(C.read(pins.inputs, pins.inputs_sha256))
+    files = index['files']
+    migration = files['quotaMigration']
+    R.require(migration['path'] == str(Q.ROOT / 'migration.json'), 'QUOTA_MIGRATION_UNPROVEN')
+    receipt = check_staged_window(pins, C.read(migration['path'], migration['sha256']))
+    acceptance = files['acceptance']
+    plan = receipt['plan']
+    check_book_selection(plan, C.read(acceptance['path'], acceptance['sha256']), sequence)
+    origin = plan['predecessor']['r3']
+    original = C.read(Path(pins.install_root) / 'authorization' / f'{V40_PREDECESSOR}.json',
+                      origin['authorization']['sha256'])
+    require_adapter_origin(R.decode(original), Path(pins.install_root) / 'authorization')
 
 
 def start_window(authorization, authorization_root):
@@ -202,12 +243,13 @@ def prepare(pins, *, docker=None):
         R.require(not os.path.lexists(Q.ROOT), 'QUOTA_MIGRATION_ALREADY_PREPARED')
         observed = predecessor_observation(docker, pins, cids)
         auth, policy = signed_policy(pins, observed['r3'], 'southbound')
+        require_migration_origin(pins.r3_version, auth, P.AUTHORIZATION)
+
         route_source(policy, P.SOURCE, pins.routes_sha256)
         original = P.route_source(pins.routes_sha256)
         reader, artifact_sha = qualified_reader()
         candidate, predecessor = route_delta(original, reader, STATE_TARGET)
         initial = Q.encoded(Q.profile(pins.profile, pins.profile_sha256))
-        R.require(Q.quota_bytes(initial) == {'count': 200, 'timeWindowSeconds': 60}, 'QUOTA_INITIAL_PROFILE_MISMATCH')
         plan = {'schema': SCHEMA, 'window': P.binding(pins.window, pins.window_sha256),
                 'predecessorRoutes': P.binding(P.SOURCE, R.sha(original)),
                 'candidateRoutes': P.binding(CANDIDATE_ROUTES, R.sha(candidate)), 'routes': predecessor,
@@ -326,3 +368,26 @@ def verify_return(pins, *, docker=None):
         return {'status': 'QUOTA_PREDECESSOR_VERIFIED', 'predecessorRoutesSha256': digest,
                 'routes': [{key: row[key] for key in ('id', 'uri', 'method', 'quota')} for row in plan['routes']],
                 'r3HeadSha256': pins.r3_head_sha256}
+
+
+def require_adapter_origin(head, authorization_root):
+    """Distinguish the D-115 forward head from the historical T2 return at 42."""
+    require_v40_lease(head)
+    R.require(head['sequence'] == V40_PREDECESSOR and head['decision'] == 'OPERATE',
+              'QUOTA_ADAPTER_ORIGIN_DRIFT')
+    previous = R.decode(C.read(Path(authorization_root) / f'{V40_PREDECESSOR - 1}.json', head['supersedes']))
+    old, new = previous['roles'], head['roles']
+    retained_fields = ('containerId', 'imageManifestDigest', 'framePolicySha256', 'rootfsSealSha256', 'tableName')
+    R.require(previous['sequence'] == V40_PREDECESSOR - 1 and previous['decision'] == 'OPERATE'
+              and previous['lease'] == head['lease']
+              and all(old['southbound'][key] == new['southbound'][key] for key in retained_fields)
+              and old['adapter']['containerId'] != new['adapter']['containerId']
+              and old['adapter']['imageManifestDigest'] != new['adapter']['imageManifestDigest'],
+              'QUOTA_ADAPTER_ORIGIN_DRIFT')
+
+
+def require_migration_origin(version, head, authorization_root):
+    # The historical native D-107 scenario still stages above its 37.
+    R.require(version in (37, V40_PREDECESSOR), 'QUOTA_MIGRATION_ORIGIN_DRIFT')
+    if version == V40_PREDECESSOR:
+        require_adapter_origin(head, authorization_root)

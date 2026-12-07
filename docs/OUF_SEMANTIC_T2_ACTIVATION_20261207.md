@@ -1,5 +1,25 @@
 # Attivazione Semantic T2 del 7 dicembre 2026
 
+## Sequenza dopo le finestre adapter e D-107
+
+| Testa | Selezione |
+| --- | --- |
+| 40 | Semantic #75 e coppia R3 v40 |
+| 41 | Semantic T2 e coppia R3 v40 |
+| 42 | Andata adapter Gateway #152, con lo stesso southbound della 41 |
+| 43 | Andata quota D-107, con l’adapter della 42 |
+| 44 | Ritorno quota D-107, con la coppia e l’acceptance della 42 |
+
+La tabella segue l’andata adapter. Se viene eseguito il ritorno adapter sulla
+43, occorre ridefinire la finestra quota. Ogni ritorno Semantic T2 dopo la
+selezione della 42 adapter richiede una nuova consegna governata. Dopo il
+ritorno quota la prima sequenza libera è la 45. V27 e V28 restano committate.
+[Finestra adapter](OUF_R3_ADAPTER_GRAMMAR_WINDOW_20261207.md) · [Finestra quota](OUF_SEMANTIC_PROVIDER_QUOTA_D107.md)
+
+## Procedura storica T2 40 → 41 → 42
+
+I book T2 della PR #283 conservano i percorsi originali, usati per riprodurre la qualifica storica.
+
 Avanzamento da Semantic #75 con R3 40 a T2 con R3 41. Dopo la firma della 41,
 il ritorno su 42 riusa lo stesso CID di #75 e la coppia R3 della 40. V27 e V28
 committate restano nel database. Prima della firma, il piano di ritorno può
@@ -325,6 +345,7 @@ draft="$lab/<draft-A2-privato>.json"
 mapping="$lab/<mappa-privata-book-artifactCommit>.json"
 profile="$lab/<nuovo-profilo-Semantic-T2>.json"
 delivery="$lab/<nuova-consegna-Semantic-T2>"
+delivery_books="$lab/<nuova-directory-book-T2>"
 bundle="$lab/<nuovo-archivio-Semantic-T2>.tar"
 deploy_commit='<sha-integrale-Deploy-approvato>'
 artifact_commit=3ebfbf25ad6aa4a659d1a6a6882dbfb9a13fcd64
@@ -337,12 +358,12 @@ test ! -e "$bundle"
 source_commit=$(git cat-file blob "$artifact_commit:$pins" | "$python" -B -c \
   'import json,sys; print(json.load(sys.stdin)["issue-41"]["sourceCommit"])')
 "$python" -B scripts/gen_r3_runbook_delivery.py "$source_commit" \
-  --semantic-t2 --delivery "$delivery"
-git cat-file blob "$artifact_commit:$pins" | cmp - "$pins"
+  --semantic-t2 --books "$delivery_books" --delivery "$delivery"
+git cat-file blob "$artifact_commit:$pins" | cmp - "$delivery_books/${pins##*/}"
 for head in 41 42; do
   for op in issue upgrade; do
     path="ops/vps/r3-$op-v$head.sh"
-    git cat-file blob "$artifact_commit:$path" | cmp - "$path"
+    git cat-file blob "$artifact_commit:$path" | cmp - "$delivery_books/${path##*/}"
   done
 done
 (cd -- "$delivery" && sha256sum --check --strict --status SHA256SUMS)

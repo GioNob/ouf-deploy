@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compute A2 book pins from reviewed Git blobs for the 40 -> 41 -> 42 cutover."""
+"""Compute A2 book pins for Semantic T2 or the D-107 quota window."""
 import argparse
 import hashlib
 import json
@@ -15,6 +15,9 @@ ROLES = {f"{op}-{head}": (op, head) for head in (40, 41, 42) for op in OPS
          if head != 40 or op in ("start", "stop", "probe")}
 HISTORICAL = {f"{op}-{head}" for op in OPS
               for head in range(28 if op in ("issue", "upgrade") else 27, 41)}
+ADAPTER_ROLES = {f"{op}-{head}": (op, head) for head in (42, 43) for op in ("start", "stop", "probe")}
+ADAPTER_PROFILE_ROLES = (HISTORICAL | ROLES.keys() | ADAPTER_ROLES.keys()) - {"issue-42", "upgrade-42"}
+QUOTA_ROLES = {f"{op}-{head}": (op, head) for head in (43, 44) for op in OPS if head == 44 or op in ("issue", "upgrade")}
 
 
 class Held(ValueError):
@@ -44,9 +47,15 @@ def commit(repo, value):
     return value
 
 
-def pins(repo, profile, artifacts, deploy):
-    if set(artifacts) != set(ROLES) or set(profile["runbooks"]) != HISTORICAL:
-        raise Held("SEMANTIC_T2_BOOK_SET_REQUIRED")
+def pins(repo, profile, artifacts, deploy, *, quota=False, adapter_window=False):
+    if quota:
+        roles, expected = QUOTA_ROLES, ADAPTER_PROFILE_ROLES
+    elif adapter_window:
+        roles, expected = ADAPTER_ROLES, HISTORICAL | ROLES.keys()
+    else:
+        roles, expected = ROLES, HISTORICAL
+    if set(artifacts) != set(roles) or set(profile["runbooks"]) != expected:
+        raise Held("R3_QUOTA_BOOK_SET_REQUIRED" if quota else "SEMANTIC_T2_BOOK_SET_REQUIRED")
     if set(profile["semanticT2Base"]) - {"books"} != {
         "authoritySha256", "returnArchiveSha256", "wrapper", "upgradeReceipt", "startReceipt",
         "d042", "volatileSource",
@@ -54,8 +63,16 @@ def pins(repo, profile, artifacts, deploy):
         raise Held("SEMANTIC_T2_PROFILE_REQUIRED")
     if profile["commit"] != commit(repo, deploy):
         raise Held("DEPLOY_COMMIT_DRIFT")
-    selected = dict(profile["runbooks"])
-    for role, (op, head) in sorted(ROLES.items()):
+    if quota != ("r3QuotaBooks" in profile):
+        raise Held("R3_QUOTA_PROFILE_MODE_DRIFT")
+    # The quota draft may come from the installed profile. The installer
+    # derives its own paths from the reviewed roles on each installation.
+    selected = {role: {k: v for k, v in pin.items() if k != "path"} if quota else pin
+                for role, pin in profile["runbooks"].items()}
+    if adapter_window:
+        # D-115 issue and upgrade use the private site-bound books.
+        del selected["issue-42"], selected["upgrade-42"]
+    for role, (op, head) in sorted(roles.items()):
         artifact = commit(repo, artifacts[role])
         name = {"start": "r3-operate.sh", "stop": "r3-operate.sh", "probe": "c-probe.sh"}.get(
             op, f"r3-{op}-v{head}.sh")
@@ -67,6 +84,11 @@ def pins(repo, profile, artifacts, deploy):
             books = profile["semanticT2Base"].get("books")
             if not isinstance(books, dict) or set(books) != {"delivery", "python", "site"}:
                 raise Held("SEMANTIC_T2_BOOK_BINDINGS_REQUIRED")
+        if quota and op in ("issue", "upgrade"):
+            dispatch = f'set -- {op} {head} "$@"'.encode("ascii")
+            if dispatch not in raw.splitlines() or not re.search(
+                    rb"^OUF_R3_QUOTA_MANIFEST_SHA256=[0-9a-f]{64}$", raw, re.M):
+                raise Held("R3_QUOTA_BOOK_REQUIRED/" + role)
         src = re.findall(rb"^C=([0-9a-f]{40})$", raw, re.M)
         if len(src) != 1:
             raise Held("RUNBOOK_SOURCE_PIN_MISSING/" + role)
@@ -81,6 +103,9 @@ def main():
     for name in ("repo", "draft", "artifacts", "output"):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--deploy-commit", required=True)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--adapter-window", action="store_true")
+    mode.add_argument("--quota", action="store_true", help="extend the adapter-window profile for D-107 roles 43 and 44")
     try:
         args = parser.parse_args()
         repo = Path(os.fsdecode(git(args.repo, "rev-parse", "--show-toplevel").strip())).resolve()
@@ -88,7 +113,7 @@ def main():
         if output.is_relative_to(repo):
             raise Held("PRIVATE_PROFILE_OUTPUT_REQUIRED")
         profile = pins(repo, json.loads(args.draft.read_bytes()), json.loads(args.artifacts.read_bytes()),
-                       args.deploy_commit)
+                       args.deploy_commit, quota=args.quota, adapter_window=args.adapter_window)
         data = json.dumps(profile, sort_keys=True, separators=(",", ":")).encode()
         with os.fdopen(os.open(output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as stream:
             stream.write(data)

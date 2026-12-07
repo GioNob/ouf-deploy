@@ -9,6 +9,10 @@ case "$1" in
 esac
 cp -R -- source /var/lib/g3-vm/
 case "$1" in
+    adapter-switch-quota)
+        cp -R -- d107-fixture /var/lib/g3-vm/
+        install -m 0600 quota_window_vm.py observe.py /var/lib/g3-vm/
+        exec python3 -I -B /var/lib/g3-vm/quota_window_vm.py pre > pre.json ;;
     adapter-switch-*)
         if [[ "$1" == adapter-switch-semantic-t2 ]]; then
             cp -R -- semantic-t2-books semantic-t2-delivery semantic-t2-executor /var/lib/g3-vm/

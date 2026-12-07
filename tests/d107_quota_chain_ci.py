@@ -6,6 +6,7 @@ from functools import partial
 from pathlib import Path
 import json
 import os
+import runpy
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -103,6 +104,17 @@ class Docker:
     selected = D.Docker.selected
 
 
+def grammar_adapter_fixture(root):
+    build = 'releases/r3-v40-adapter/build-inputs-v42.json'
+    sources = 'releases/provider-r3-v42-adapter-sources.json'
+    gateway = json.loads((root / build).read_bytes())['gateway']
+    manifest = json.loads((root / sources).read_bytes())
+    if gateway['pullRequest'] != 152 or gateway['sourceCommit'] != manifest['sourceCommit']:
+        raise ValueError('VM_D107_GRAMMAR_SOURCE_DRIFT')
+    return {'gatewaySourceCommit': gateway['sourceCommit'],
+            'syntheticImageId': 'sha256:' + R.sha((root / build).read_bytes() + (root / sources).read_bytes())}
+
+
 class QuotaChain(unittest.TestCase):
     def put(self, path, value, metadata=C.PRIVATE):
         path = self.root / path
@@ -151,11 +163,21 @@ class QuotaChain(unittest.TestCase):
         self.change(supersede_gate, 'observe', self.supersession)
 
         source, _ = r3_inputs()
+        original = compose.document(source['files']['acceptance'])['roles']['adapter']['imageId']
+        self.historical_adapter = original
+        self.origin_adapter = grammar_adapter_fixture(ROOT)
+        image = self.origin_adapter['syntheticImageId']
+        # The source pins identify the successor. Each fixture binding containing
+        # the historical image ID must follow the same synthetic image.
+        source = source | {'files': {key: raw.replace(original.encode(), image.encode())
+                                     for key, raw in source['files'].items()}}
         self.files, self.settings = relocate_r3_inputs(source, self.install)
         self.sources = dict(source['sources'])
         self.relocate_coordinator()
         self.scope = {k: self.settings[k] for k in ('installationRef', 'entityRef', 'issuerRef')}
         self.chain = Chain(self.root, scope=self.scope, directory=P.AUTHORIZATION)
+        while self.chain.count < M.V40_PREDECESSOR - 2:
+            self.chain.append()
         self.change(W.time, 'time', lambda: self.chain.now)
         self.change(acceptance.V, 'LedgerSigner', partial(acceptance.V.LedgerSigner, clock=lambda: self.chain.now))
         self.authority = self.put('authority.json', {
@@ -341,8 +363,14 @@ class QuotaChain(unittest.TestCase):
         self.files['southbound/routesProjection'] = compose.canonical(projection)
         self.cids = {r: old['roles'][r]['containerId'] for r in D.ROLES}
         sequence = self.chain.count + 1
-        composed = compose.compose({'files': self.files, 'sources': self.sources}, sequence,
-                                   sequence=sequence, supersedes=self.chain.digest)
+        self.assertEqual(sequence + 1, M.V40_PREDECESSOR)
+        inputs = {'files': self.files, 'sources': self.sources}
+        prior = compose.compose(inputs, sequence, sequence=sequence, supersedes=self.chain.digest)
+        self.chain.payload = compose.A.validate(prior['authorization'])
+        self.chain.payload['roles']['adapter'].update(containerId='d' * 64, imageManifestDigest=self.historical_adapter)
+        self.chain.append()
+        sequence += 1
+        composed = compose.compose(inputs, sequence, sequence=sequence, supersedes=self.chain.digest)
         self.chain.payload = compose.A.validate(composed['authorization'])
         self.chain.append()
         for name in composed['layout']['directories0700']:
@@ -432,7 +460,15 @@ class QuotaChain(unittest.TestCase):
         self.new_cid, self.new_tx = result['newCid'], result['transaction']
         self.assertEqual(self.docker.created, [self.new_cid])
         self.assertEqual({cid: self.docker.inspect(cid) for cid in before}, before)
-        self.a2_index = {'acceptance': self.old_acceptance, **{k: result[k] for k in ('context', 'template')}}
+        predecessor_recipes = self.put('old-b1/result.json', {
+            'schema': 'ouf.semantic-provider-b1-recipes.v1',
+            'status': 'SEMANTIC_PROVIDER_B1_RECIPES_PREPARED', 'recipeRevision': 6,
+            'preparationA': self.old['preparationA'], 'recreation': self.old['creation']['recreation'],
+            'roles': {role: {'containerId': row['containerId'], 'recipe': row['recipe'],
+                             'transaction': self.old['creation']['roles'][role]['transactionRef']}
+                      for role, row in self.old['roles'].items()}})
+        self.a2_index = {'acceptance': self.old_acceptance, 'predecessorRecipes': predecessor_recipes,
+                         **{k: result[k] for k in ('context', 'template')}}
         self.a2 = self.stage('a2', self.a2_index)
 
     def stage(self, action, index):
@@ -566,15 +602,13 @@ class QuotaChain(unittest.TestCase):
 
     def wrapper_delivery(self):
         delivery = self.root / 'wrapper-delivery'
-        python = Path(sys.executable).resolve()
-        helper = (ROOT / 'ops/vps/r3-quota-transition.sh').read_text(encoding='utf-8')
-        helper = helper.replace('python=/usr/bin/python3.13', f'python={python}').replace(
-            '889c603f0d17cb54060951bcf4c4f9b8c9ebd9e52b392c70209bbb9755d797d9', R.sha(python.read_bytes()))
-        self.put(delivery / 'ops/vps/r3-quota-transition.sh', helper.encode())
-        for mode in ('issue', 'upgrade'):
-            path = Path('ops/vps') / f'r3-{mode}-v38.sh'
-            self.put(delivery / path, (ROOT / path).read_text(encoding='utf-8').encode())
-        (delivery / 'tools').symlink_to(ROOT / 'tools', target_is_directory=True)
+        for name in ('r3-quota-v40.sh', 'r3-issue-v40.sh', 'r3-upgrade-v40.sh'):
+            path = Path('ops/vps') / name
+            self.put(delivery / path, (ROOT / path).read_bytes())
+        path = Path('scripts/semantic-provider-quota-r3-book.py')
+        book = (ROOT / path).read_text(encoding='utf-8').replace(
+            'sys.path.insert(0, str(ROOT))', f'sys.path.insert(0, {str(ROOT)!r})')
+        self.put(delivery / path, book.encode())
         for controller in ('issue-semantic-provider-operation-authorization', 'upgrade-semantic-provider-r3'):
             self.put(delivery / 'scripts' / (controller + '.py'), f"""
 import json
@@ -591,27 +625,44 @@ def main(argv):
     print(json.dumps(vars(arguments(argv))))
     return 0
 """.encode())
+        sums = b''.join(f'{self.binding(file)["sha256"]}  {file.relative_to(delivery)}\n'.encode()
+                        for file in sorted(delivery.rglob('*')) if file.is_file())
+        self.put(delivery / 'SHA256SUMS', sums)
+        generator = runpy.run_path(str(ROOT / 'scripts/gen_r3_runbook_delivery.py'))
+        for name, book in generator['quota_wrappers']((delivery / 'ops/vps/r3-quota-v40.sh').read_bytes(),
+                                                      'a' * 40, sums).items():
+            self.put(self.root / 'quota-books' / name, book)
+        python = Path(sys.executable).resolve()
+        self.book_env = dict(os.environ, OUF_R3_QUOTA_DELIVERY=str(delivery),
+                             OUF_R3_QUOTA_MANIFEST_SHA256=R.sha(sums), OUF_R3_QUOTA_PYTHON=str(python),
+                             OUF_R3_QUOTA_PYTHON_SHA256=R.sha(python.read_bytes()))
         return delivery
 
     def wrapper_arguments(self, mode, delivery, args):
         values = {k: v for k, v in vars(args).items() if v is not None and type(v) is not bool}
-        command = ['bash', str(delivery / 'ops/vps' / f'r3-{mode}-v38.sh'), 'quota',
-                   '--plan' if args.plan else '--apply']
+        sequence = self.head()['sequence'] + int(mode == 'issue')
+        arguments = ['--plan' if args.plan else '--apply']
         for key, value in values.items():
             option = '--' + key.replace('_', '-')
             if key == 'private_key_path':
                 for path in value:
-                    command.extend((option, path))
+                    arguments.extend((option, path))
             else:
-                command.append(option)
-                command.extend(map(str, value) if isinstance(value, list) else [str(value)])
-        accepted = subprocess.run(command, capture_output=True, timeout=20, check=False)
+                arguments.append(option)
+                arguments.extend(map(str, value) if isinstance(value, list) else [str(value)])
+        legacy = ['bash', str(delivery / 'ops/vps' / f'r3-{mode}-v40.sh'), 'quota', str(sequence)]
+        sealed = ['bash', str(self.root / 'quota-books' / f'r3-{mode}-v{sequence}.sh')]
+        accepted = subprocess.run(sealed + arguments, env=self.book_env, capture_output=True, timeout=20, check=False)
         self.assertEqual(accepted.returncode, 0, (accepted.stdout + accepted.stderr).decode(errors='replace'))
         parsed = json.loads(accepted.stdout)
         self.assertEqual(parsed, vars(args))
         if args.plan:
+            delegated = subprocess.run(legacy + arguments, env=self.book_env, capture_output=True,
+                                       timeout=20, check=True)
+            self.assertEqual(json.loads(delegated.stdout), parsed)
+            command = sealed + arguments
             command[command.index('--window') + 1] = str(self.root / 'other-window.json')
-            denied = subprocess.run(command, capture_output=True, timeout=20, check=False)
+            denied = subprocess.run(command, env=self.book_env, capture_output=True, timeout=20, check=False)
             self.assertEqual(denied.returncode, 1)
             self.assertEqual(json.loads(denied.stdout)['reason'], 'QUOTA_WINDOW_STAGING_DRIFT')
         # Keep the controller execution in the process with the simulated services.
@@ -674,7 +725,17 @@ def main(argv):
         self.assertEqual(report['authorization']['sha256'], result['payloadSha256'])
         return report['versionAfter']
 
-    def test_quota_forward_and_d080_return_through_v38(self):
+    def assert_retained_adapter(self, sequence):
+        selected = self.head()['authorization']
+        self.assertEqual(selected['sequence'], sequence)
+        adapter = selected['roles']['adapter']
+        self.assertEqual(adapter['containerId'], self.cids['adapter'])
+        self.assertEqual(adapter['imageManifestDigest'], self.origin_adapter['syntheticImageId'])
+        self.assertEqual(self.docker.inspect(self.cids['adapter'])['Image'], adapter['imageManifestDigest'])
+
+    def test_quota_forward_and_d080_return_through_v42(self):
+        self.assert_retained_adapter(M.V40_PREDECESSOR)
+        self.origin_head = self.head()['authorization']
         self.stop()
         self.create_and_stage()
         rootfs = self.rootfs()
@@ -682,6 +743,9 @@ def main(argv):
         delivery = self.wrapper_delivery()
         index = self.candidate_index(rootfs, accepted)
         sequence = self.issue_and_upgrade(delivery, index)
+        self.assertEqual(sequence, M.V40_FORWARD)
+        self.assert_retained_adapter(sequence)
+        self.forward_head = self.head()['authorization']
         receipt = self.quota('activate', **self.r3_binding(sequence), adapter_cid=self.cids['adapter'],
                              southbound_cid=self.new_cid, migration_sha256=self.migration['sha256'],
                              acceptance_sha256=accepted['sha256'])
@@ -694,7 +758,12 @@ def main(argv):
         index = self.r3_index('return', {'acceptance': self.old_acceptance, 'rootfs': self.old_rootfs,
                                          'installationProfile': self.old['profile']})
         returned = self.issue_and_upgrade(delivery, index)
-        self.assertEqual(returned, self.prior_pins['r3_version'] + 2)
+        self.assertEqual((self.prior_pins['r3_version'], returned), (M.V40_PREDECESSOR, M.V40_RETURN))
+        self.assert_retained_adapter(returned)
+        self.return_head = self.head()['authorization']
+        self.assertEqual(self.return_head['acceptanceSha256'], self.origin_head['acceptanceSha256'])
+        self.assertEqual(self.forward_head['lease'], self.origin_head['lease'])
+        self.assertEqual(self.return_head['lease'], self.origin_head['lease'])
         self.assertIn(f'/versions/{returned}/'.encode(), self.wrapper.read_bytes())
         receipt = self.quota('verify-return', **self.r3_binding(returned), adapter_cid=self.cids['adapter'],
                              southbound_cid=self.cids['southbound'], migration_sha256=self.migration['sha256'],

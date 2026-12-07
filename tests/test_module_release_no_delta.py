@@ -73,6 +73,17 @@ MORNING_0712_SOURCE_REFERENCES = {
 }
 
 
+# Reviewed sources of the D-107 port. Retain the protected lines after
+# re-numbering the books and composing the adapter profile.
+D107_SOURCE_REFERENCES = {
+    "scripts/install-ouf-a2.py": "add6ff530e4b3d9fd482bba1cd592455b4e85d40",
+    "tools/privileged_executor/pipeline.py": "add6ff530e4b3d9fd482bba1cd592455b4e85d40",
+    "tools/privileged_executor/runbooks.py": "add6ff530e4b3d9fd482bba1cd592455b4e85d40",
+    "tools/semantic_provider_routes/quota_b1.py": "70a2abde629518b34ec667424ac548fbfeb6371e",
+    "tools/semantic_provider_routes/quota_migration.py": "70a2abde629518b34ec667424ac548fbfeb6371e",
+}
+
+
 def installer_plan(root, profile, fail_read=0):
     # Supply private, root-owned metadata for the temporary profile on unprivileged hosts.
     launcher = dedent("""\
@@ -677,6 +688,7 @@ class NoDeltaParity(unittest.TestCase):
         references.update(CERT_RENEWAL_SOURCE_REFERENCES)
         references.update(NIGHT_0607_SOURCE_REFERENCES)
         references.update(MORNING_0712_SOURCE_REFERENCES)
+        references.update(D107_SOURCE_REFERENCES)
         paths.update(references)
         for path in sorted(paths):
             with self.subTest(path=path):

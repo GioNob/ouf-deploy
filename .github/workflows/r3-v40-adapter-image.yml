@@ -1,6 +1,11 @@
 name: R3 v40 adapter image
 on:
   workflow_dispatch:
+    inputs:
+      gateway_pr_152_head:
+        description: Confirmed full SHA of Gateway PR 152 for v42, empty to reproduce v40
+        type: string
+        required: false
 permissions:
   contents: read
   id-token: write
@@ -18,18 +23,31 @@ jobs:
           persist-credentials: false
       - name: Read the committed source pins
         id: pins
+        env:
+          CONFIRMED_GATEWAY_HEAD: ${{ inputs.gateway_pr_152_head }}
         run: |
-          candidate=$(jq -er '.sourceCommit | select(test("^[0-9a-f]{40}$"))' releases/provider-r3-v40-adapter-sources.json)
-          baseline=$(jq -er '.sourceCommit | select(test("^[0-9a-f]{40}$"))' releases/provider-v2-runtime-sources.json)
+          generation=v40
           lock=releases/r3-v40-adapter/build-inputs.json
+          sources=releases/provider-r3-v40-adapter-sources.json
+          if [[ -n "$CONFIRMED_GATEWAY_HEAD" ]]; then
+            generation=v42
+            lock=releases/r3-v40-adapter/build-inputs-v42.json
+            sources=releases/provider-r3-v42-adapter-sources.json
+          fi
+          candidate=$(jq -er '.sourceCommit | select(test("^[0-9a-f]{40}$"))' "$sources")
+          if [[ "$generation" == v42 ]]; then
+            [[ "$CONFIRMED_GATEWAY_HEAD" == "$candidate" ]]
+          fi
+          baseline=$(jq -er '.sourceCommit | select(test("^[0-9a-f]{40}$"))' releases/provider-v2-runtime-sources.json)
           zlib=$(jq -er '.zlib.commit | select(test("^[0-9a-f]{40}$"))' "$lock")
           zlib_repo=$(jq -er '.zlib.repository | select(test("^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"))' "$lock")
           printf 'candidate=%s\nbaseline=%s\nzlib=%s\nzlib_repo=%s\n' "$candidate" "$baseline" "$zlib" "$zlib_repo" >> "$GITHUB_OUTPUT"
+          printf 'generation=%s\nlock=%s\nsources=%s\n' "$generation" "$lock" "$sources" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
         with:
           repository: GioNob/ouf-api-gateway
           ref: ${{ steps.pins.outputs.candidate }}
-          fetch-depth: 2
+          fetch-depth: 3
           path: .inputs/gateway-v40
           persist-credentials: false
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
@@ -47,25 +65,35 @@ jobs:
       - name: Build from the reviewed recipes and verify the OCI archive
         run: |
           python3 -B -m unittest discover -s tests -p test_r3_v40_adapter_image.py
-          buildkit=$(jq -er '.buildkitImage' releases/r3-v40-adapter/build-inputs.json)
+          buildkit=$(jq -er '.buildkitImage' "${{ steps.pins.outputs.lock }}")
           docker --host unix:///var/run/docker.sock buildx create --name r3-v40-adapter \
             --driver docker-container --driver-opt "image=$buildkit"
+          build_args=()
+          verify_args=()
+          if [[ "${{ steps.pins.outputs.generation }}" == v42 ]]; then
+            build_args=(--grammar-commit "${{ steps.pins.outputs.candidate }}")
+            verify_args=(--grammar)
+          fi
           python3 -B scripts/build-r3-v40-adapter-image.py build .inputs/gateway-v40 .inputs/gateway-v2 \
-            .inputs/zlib candidate
-          python3 -B scripts/build-r3-v40-adapter-image.py verify candidate > "$RUNNER_TEMP/r3-v40-verified-image.json"
+            .inputs/zlib candidate "${build_args[@]}"
+          python3 -B scripts/build-r3-v40-adapter-image.py verify candidate "${verify_args[@]}" > "$RUNNER_TEMP/r3-v40-verified-image.json"
           jq -n --arg sha "$GITHUB_SHA" --arg ref "$GITHUB_REF" \
             --arg build "$GITHUB_RUN_ID" --arg attempt "$GITHUB_RUN_ATTEMPT" \
             '{sourceCommit:$sha,sourceRef:$ref,runId:$build,runAttempt:$attempt}' \
             > candidate/producer.json
-          cp releases/provider-r3-v40-adapter-sources.json releases/provider-v2-runtime-sources.json \
-            releases/provider-r3-v40-adapter-d115-handoff.json candidate/
+          cp "${{ steps.pins.outputs.sources }}" releases/provider-v2-runtime-sources.json candidate/
+          if [[ "${{ steps.pins.outputs.generation }}" == v40 ]]; then
+            cp releases/provider-r3-v40-adapter-d115-handoff.json candidate/
+          fi
           python3 -B scripts/stage-r3-v40-adapter-controllers.py candidate/controllers
       - name: Test the loaded archive with the pinned Semantic keyword fixture
         run: |
           python3 -m pip --isolated --disable-pip-version-check install \
             --index-url https://pypi.org/simple --require-hashes --only-binary=:all: --no-deps --no-compile \
             --target "$RUNNER_TEMP/r3-v40-pytest" -r releases/r3-v40-adapter/keyword-wheels.txt
-          python3 -B scripts/build-r3-v40-adapter-image.py test-image candidate "$RUNNER_TEMP/r3-v40-pytest"
+          verify_args=()
+          if [[ "${{ steps.pins.outputs.generation }}" == v42 ]]; then verify_args=(--grammar); fi
+          python3 -B scripts/build-r3-v40-adapter-image.py test-image candidate "$RUNNER_TEMP/r3-v40-pytest" "${verify_args[@]}"
           docker --host unix:///var/run/docker.sock version --format '{{json .Server}}' > candidate/ci-engine.json
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
         with:
@@ -171,7 +199,7 @@ jobs:
           jq '{archiveSha256, manifestDigest, configDigest, imageId, imageIdKind, tests}' candidate/keyword.json
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: r3-v40-adapter-${{ github.run_id }}-${{ github.run_attempt }}
+          name: r3-${{ steps.pins.outputs.generation }}-adapter-${{ github.run_id }}-${{ github.run_attempt }}
           path: candidate/
           if-no-files-found: error
           compression-level: 0

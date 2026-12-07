@@ -1177,3 +1177,26 @@ La qualifica in VM del candidato resta pendente.
 Preparato il candidato locale con verifica delle impostazioni systemd e
 ritorno alla preimmagine. La qualifica sul nodo Linux resta pendente.
 [Procedura](OUF_GATEWAY_OPERATIONS_STORE_GROUP_WRITE_20261207.md) · [Registro](../releases/storage-functional-status-20261107.json)
+
+## 7 dicembre 2026 · finestra R3 per la grammatica Gateway #152
+
+La consegna locale aggiunge l'andata adapter 42 e il ritorno 43 dalla 41
+Semantic T2. I book e i pin T2 della 42 restano nello storico. La build
+attende la conferma della testa Gateway. La qualifica G3 in VM e il preflight
+di sito restano aperti. [Procedura](OUF_R3_ADAPTER_GRAMMAR_WINDOW_20261207.md)
+
+## 7 dicembre 2026 · aggiornamento dei pin R3 per Gateway #152
+
+Il candidato v42 fissa Gateway `25b72ca50bda2659dfecffc6f90cd2ffb874081f`.
+Il delta completo della PR determina i due override runtime. Passano sui
+blob fissati 117 test v42 e 44 test storici v40. La conferma della testa
+remota, la prova in immagine e la qualifica G3 in VM restano pendenti.
+[Procedura](OUF_R3_ADAPTER_GRAMMAR_WINDOW_20261207.md)
+
+## 7 dicembre 2026 — Quota D-107 dopo l’andata adapter
+
+Il porting locale riusa i due commit quota della PR #299 e fissa l’origine
+sulla 42 della finestra Gateway #152. La 43 seleziona il southbound quota e
+la 44 riusa il southbound e l’acceptance della 42. A2 conserva i ruoli della
+finestra adapter e aggiunge i book quota sigillati. Restano da qualificare
+le prove Linux, VM e native dell’intera finestra. [Report](OUF_D107_V42_REPORT.md)

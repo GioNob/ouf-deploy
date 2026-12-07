@@ -239,6 +239,23 @@ class AdapterImageTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "IN_IMAGE_KEYWORD_SUITE_INCOMPLETE"):
             build.keyword_result(ET.tostring(cases))
 
+    def test_grammar_proof_requires_golden_and_both_historical_forms(self):
+        cases = junit()
+        suite = cases[0]
+        suite.set("tests", "117")
+        for prefix, total in (("test_search_admits_gold_queries", 17),
+                              ("test_search_preserves_both_predecessor_forms_for_each_artifact_type", 6),
+                              ("test_additional_grammar_case", 48)):
+            for index in range(total):
+                ET.SubElement(suite, "testcase", name=f"{prefix}[{index}]")
+        ET.SubElement(suite, "testcase", name="test_fetch_requires_the_installation_namespace_for_new_ontology")
+        ET.SubElement(suite, "testcase", name="test_search_rejects_predecessor_discovery_description_count")
+        counts = build.keyword_result(ET.tostring(cases), grammar=True)
+        self.assertEqual((counts["tests"], counts["goldQueries"], counts["predecessorArtifactTypes"]), (117, 17, 6))
+        suite[-1].set("name", "test_unrelated")
+        with self.assertRaisesRegex(ValueError, "GRAMMAR_CASES_MISSING"):
+            build.keyword_result(ET.tostring(cases), grammar=True)
+
 
 if __name__ == "__main__":
     unittest.main()

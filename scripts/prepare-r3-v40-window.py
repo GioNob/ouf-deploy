@@ -28,12 +28,6 @@ from tools.semantic_provider_r3 import semantic_identity_v25 as peer
 
 ROLES = ("adapter", "southbound")
 PARTS = ("launch", "context", "template", "policy")
-ORIGIN = {
-    "adapter": "85b5302f6dbc3e9a24ace904b8d8a2d43bc5185e340c1bfe5474c723a6b640ef",
-    "southbound": "622a150067244ae8dbb4ac0f1889bc9e4b9823ed761820495f5c0849738dbc0d",
-}
-NETWORK_IPS = {"adapter": {"172.22.0.3", "172.21.0.3"},
-               "southbound": {"172.18.0.14", "172.22.0.2", "172.21.0.2"}}
 STOPPED = {"created", "exited"}
 ENGINE_COMMIT = "464cd50c3d9e92877d56940ea160de6fca7bea23"
 SCRIPTS = {
@@ -122,7 +116,7 @@ def creation_request(old, image, networks, transaction, policy):
 
 
 def recipe_for(previous, cid):
-    """Rebind only the closed Docker context slots of the signed v39 recipe."""
+    """Rebind only the closed Docker context slots of the signed origin recipe."""
     recipe = deepcopy(previous)
     context = recipe["context"]
     old = context["containerId"]
@@ -301,6 +295,8 @@ class Window:
     reader: object
 
     def __post_init__(self):
+        self.sequence = self.site.get("originSequence", 39)
+        need(type(self.sequence) is int and self.sequence in (39, 41), "SITE_ORIGIN_SEQUENCE_REQUIRED")
         self.work = Path(self.site["work"])
         self.install = Path(self.site["installRoot"])
         self.wrapper = self.site["wrapper"]
@@ -308,7 +304,10 @@ class Window:
         I.native_switch().directory(self.work)
         need((st.st_uid, st.st_gid, st.st_mode & 0o777) == (0, 0, 0o700), "PRIVATE_WINDOW_ROOT_REQUIRED")
         self.index = self.document(self.site["originInputs"])
-        need(set(self.index["files"]) in (C.DATA_INPUTS_V25, C.DATA_INPUTS_V25 | D.EVIDENCE | {D.INPUT})
+        files = set(self.index["files"])
+        historical = C.DATA_INPUTS_V25 | D.EVIDENCE | {D.INPUT}
+        allowed = (C.DATA_INPUTS_V25, historical) if self.sequence == 39 else (historical | {"semanticT2"},)
+        need(files in allowed
              and set(self.index["sources"]) == C.SOURCE_INPUTS_V25, "NO_D107_ORIGIN_INDEX_REQUIRED")
         self.settings = self.origin("settings")
         authority = self.document(self.site["authorityProfile"])
@@ -321,15 +320,24 @@ class Window:
         self.prior = C.ACCEPT.decode_manifest(self.reader.bound(self.prior_binding))
         self.signature = self.site["previousAcceptanceSignature"]
         self.verifier, self.head = self.authenticate()
-        self.origin_head = self.head if self.head["sequence"] == 39 else self.authenticated_origin()
+        self.origin_head = self.head if self.head["sequence"] == self.sequence else self.authenticated_origin()
+        self.origin_cids = {r: self.origin_head["authorization"]["roles"][r]["containerId"] for r in ROLES}
+        need(self.origin_cids == self.site["originCids"], "SITE_ORIGIN_CID_DRIFT")
+        if self.sequence == 41:
+            self.check_semantic_t2_origin()
         need(self.origin_head["authorization"]["acceptanceSha256"] == self.prior_binding["sha256"]
              and self.verifier.verify_b1b2_detached(self.reader.bound(self.prior_binding),
                    self.reader.bound(self.signature), "ARTIFACT_ACCEPTANCE", self.settings["issuerRef"],
                    self.settings["installationRef"], self.settings["entityRef"]) is True, "ORIGIN_SIGNATURE_DRIFT")
         self.networks = self.site["adapterNetworks"]
+        ips = self.site["originNetworkIps"]
+        need(set(ips) == set(ROLES) and all(type(values) is list and values == sorted(set(values)) and values
+                                           for values in ips.values()), "SITE_ORIGIN_IPS_REQUIRED")
+        self.origin_ips = {role: set(values) for role, values in ips.items()}
+        alias = self.site["adapterAlias"]
         D.network_profile(self.networks, self.origin("adapter/historicalTemplate")["candidate"]["networkBindings"])
-        need({v["ipv4"] for v in self.networks.values()} == NETWORK_IPS["adapter"]
-             and all(v["aliases"] == ["ouf-semantic-provider-v2"] for v in self.networks.values()),
+        need({v["ipv4"] for v in self.networks.values()} == self.origin_ips["adapter"]
+             and all(v["aliases"] == [alias] for v in self.networks.values()),
              "ADAPTER_SITE_NETWORK_DRIFT")
         native = self.site["docker"]
         need(native["socket"] == "unix:///var/run/docker.sock", "SITE_ENGINE_SOCKET_DRIFT")
@@ -351,14 +359,33 @@ class Window:
         s = self.settings
         verifier = mandates.MandateAuthenticator(s["anchorBinding"], s["mandateRoot"], s["opensslBinding"], time.time)
         head = issue["authorization_head"](SimpleNamespace(install_root=str(self.install)), mandates, s, time.time)
-        need(head["sequence"] in (39, 40) and head["decision"] == "OPERATE", "EXPECTED_OPERATE_HEAD_REQUIRED")
+        need(head["sequence"] in (self.sequence, self.sequence + 1)
+             and head["decision"] == "OPERATE", "EXPECTED_OPERATE_HEAD_REQUIRED")
         return verifier, head
 
     def authenticated_origin(self):
         for digest, payload in stop_gate.chain_bindings(self.install / "authorization", self.head).items():
-            if payload["sequence"] == 39:
-                return {"sequence": 39, "sha256": digest, "authorization": payload, "decision": payload["decision"]}
-        raise Held("AUTHENTICATED_ORIGIN_39_REQUIRED")
+            if payload["sequence"] == self.sequence:
+                return {"sequence": self.sequence, "sha256": digest, "authorization": payload, "decision": payload["decision"]}
+        raise Held("AUTHENTICATED_ORIGIN_REQUIRED")
+
+    def check_semantic_t2_origin(self):
+        from tools.semantic_provider_r3 import semantic_t2
+
+        payload = self.origin_head["authorization"]
+        selected = self.origin(semantic_t2.INPUT)
+        selection = semantic_t2.selection(C.canonical(selected), C.document)
+        base = selection["base"]
+        need(selection["sequence"] == self.sequence
+             and payload["supersedes"] == C.sha(C.canonical(base))
+             and payload["acceptanceSha256"] == base["acceptanceSha256"], "SEMANTIC_T2_ORIGIN_DRIFT")
+        semantic_t2.retained_roles(base, payload["roles"], payload["lease"])
+        transport = self.document(self.site["originSouthboundTransport"])
+        gates = [flow["peerIngress"]["declaration"] for flow in transport["transport"]
+                 if flow["peerIngress"]["kind"] == "SEMANTIC_PROFILE"]
+        need(C.sha(C.canonical(transport)) == payload["roles"]["southbound"]["transportSha256"]
+             and gates == [self.origin("semanticProfile")], "SEMANTIC_T2_ORIGIN_DRIFT")
+        self.semantic_cid = selection["selectedCid"]
 
     def inspect(self, value, *, absent=False):
         status, frame = self.engine.request("GET", "/v1.44/containers/" + quote(value, safe="") + "/json")
@@ -369,7 +396,7 @@ class Window:
         need(self.head["sequence"] == sequence
              and stop_gate.active_head(self.install, self.head, self.wrapper) == self.head,
              "WRAPPER_AND_AUTHENTICATED_HEAD_DRIFT")
-        need(all(not os.path.lexists(self.install / "versions" / str(v)) for v in range(sequence + 1, 42)),
+        need(all(not os.path.lexists(self.install / "versions" / str(v)) for v in range(sequence + 1, self.sequence + 3)),
              "RESERVED_VERSION_OCCUPIED")
         epochs = stop_gate.observe(self.install, self.head, wrapper_path=self.wrapper)
         owner = self.origin("coordinator")
@@ -384,7 +411,7 @@ class Window:
     def pair(self):
         origin = self.origin_head["authorization"]
         result = {}
-        for role, cid in ORIGIN.items():
+        for role, cid in self.origin_cids.items():
             frame = self.inspect(cid)
             stopped(frame)
             prior = self.prior["roles"][role]
@@ -399,7 +426,7 @@ class Window:
                                  "transaction": frame["Config"]["Labels"][D.LABEL],
                                  "runtime": "ouf-semantic-admitted-v2"}, policy)
             endpoints = frame["NetworkSettings"]["Networks"]
-            need({(ep["IPAMConfig"] or {}).get("IPv4Address") for ep in endpoints.values()} == NETWORK_IPS[role]
+            need({(ep["IPAMConfig"] or {}).get("IPv4Address") for ep in endpoints.values()} == self.origin_ips[role]
                  and all(not ep.get("EndpointID") and not ep.get("IPAddress") for ep in endpoints.values()),
                  "ORIGIN_STOPPED_ENDPOINT_DRIFT")
             result[role] = frame
@@ -412,17 +439,31 @@ class Window:
 
     def image_identity(self):
         result = self.document(self.site["verifiedImage"])
-        need(result["status"] == "V40_BYTES_VERIFIED" and result["producer"]["runId"] == "47499566843"
-             and result["imageId"] in (result["manifestDigest"], result["configDigest"]), "VERIFIED_V40_IMAGE_REQUIRED")
+        need(all(re.fullmatch(r"sha256:[0-9a-f]{64}", result[key]) for key in
+                 ("manifestDigest", "configDigest"))
+             and result["imageId"] in (result["manifestDigest"], result["configDigest"]), "VERIFIED_IMAGE_ID_REQUIRED")
+        if self.site.get("originSequence", 39) == 39:
+            need(result["status"] == "V40_BYTES_VERIFIED" and result["producer"]["runId"] == "47499566843",
+                 "VERIFIED_V40_IMAGE_REQUIRED")
+        else:
+            need(result["status"] == "V42_BYTES_VERIFIED" and result["producer"] == self.site["imageProducer"]
+                 and result["gatewaySourceCommit"] == self.site["gatewaySourceCommit"]
+                 and re.fullmatch(r"[0-9a-f]{40}", result["gatewaySourceCommit"])
+                 and D.hashed(result["buildInputsSha256"]) and result["tests"] == 109,
+                 "VERIFIED_V42_IMAGE_REQUIRED")
         return result
 
     def create_plan(self):
-        state = self.stopped_site(39)
+        state = self.stopped_site(self.sequence)
         pair = self.pair()
         identity = self.image_identity()
         image_id = identity["manifestDigest"]  # Docker containerd store on this site.
         status, image = self.engine.request("GET", f"/v1.44/images/{image_id}/json")
         need(status == 200 and image["Id"] == image_id, "SITE_MANIFEST_IMAGE_REQUIRED")
+        if self.sequence == 41:
+            labels = image["Config"]["Labels"]
+            need(labels["org.opencontainers.image.revision"] == identity["gatewaySourceCommit"]
+                 and labels["ouf.build-inputs.sha256"] == identity["buildInputsSha256"], "SITE_IMAGE_SOURCE_DRIFT")
         name, transaction = self.site["adapterName"], self.site["transaction"]
         need(re.fullmatch(r"[a-z0-9][a-z0-9_.-]{1,63}", name) and re.fullmatch(r"[0-9a-f]{32}", transaction)
              and transaction not in {f["Config"]["Labels"][D.LABEL] for f in pair.values()}, "RESERVATION_DRIFT")
@@ -439,7 +480,7 @@ class Window:
         digest = self.approve("create", plan, approved)
         if approved is None:
             return digest
-        with stop_gate.operation_locks(self.install, ORIGIN.values()):
+        with stop_gate.operation_locks(self.install, self.origin_cids.values()):
             # Reopen the selection and Engine socket while the role locks are held.
             self.revalidate()
             need(self.create_plan() == (plan, request), "CREATE_PLAN_CHANGED")
@@ -460,7 +501,7 @@ class Window:
             row = self.fresh_row(frame)
             D.live_frame(frame, row, recipe["policy"], fresh=True)
             result = {"schema": "ouf.semantic-provider-r3-adapter-creation.v1", "status": "ADAPTER_CREATED_STOPPED",
-                      "predecessorCid": ORIGIN["adapter"], "retainedSouthboundCid": ORIGIN["southbound"],
+                      "predecessorCid": self.origin_cids["adapter"], "retainedSouthboundCid": self.origin_cids["southbound"],
                       "newCid": frame["Id"], "newTransaction": plan["transaction"], "imageId": frame["Image"],
                       "policySha256": C.sha(recipe_bytes("policy", recipe["policy"]))}
             put(output / "result.json", result)
@@ -496,8 +537,8 @@ class Window:
         row = self.fresh_row(frame)
         need(row["containerId"] == creation["newCid"] and row["image"] == creation["imageId"] == identity["manifestDigest"]
              and creation["status"] == "ADAPTER_CREATED_STOPPED"
-             and creation["predecessorCid"] == ORIGIN["adapter"]
-             and creation["retainedSouthboundCid"] == ORIGIN["southbound"]
+             and creation["predecessorCid"] == self.origin_cids["adapter"]
+             and creation["retainedSouthboundCid"] == self.origin_cids["southbound"]
              and creation["newTransaction"] == row["transaction"], "CREATION_RECEIPT_DRIFT")
         D.live_network(frame, self.networks)
         recipe = self.new_recipe(row["containerId"])
@@ -507,12 +548,12 @@ class Window:
 
     def a2(self, approved, output):
         module = controller("a2")
-        state = self.stopped_site(39)
+        state = self.stopped_site(self.sequence)
         pair = self.pair()
         frame, row, recipe = self.candidate()
         base = self.prior["preparationA"]
         prior_successors = self.document(base["files"]["successors"])
-        retained, = (r for r in prior_successors["containers"] if r["containerId"] == ORIGIN["southbound"])
+        retained, = (r for r in prior_successors["containers"] if r["containerId"] == self.origin_cids["southbound"])
         need(retained["status"] == "created" and retained["image"] == pair["southbound"]["Image"]
              and retained["transaction"] == pair["southbound"]["Config"]["Labels"][D.LABEL]
              and retained["name"] == pair["southbound"]["Name"], "SIGNED_SOUTHBOUND_LINEAGE_DRIFT")
@@ -524,6 +565,8 @@ class Window:
         observed, current = peer.semantic_observe(profile, commands)
         semantic = {**self.document(base["files"]["semanticPeer"]), **observed,
                     "image": current["Image"], "networkId": profile["networkId"]}
+        if self.sequence == 41:
+            need(current["Id"] == self.semantic_cid, "SEMANTIC_T2_ORIGIN_DRIFT")
         semantic["proposedIngress"] = {**semantic["proposedIngress"], "sourceIpv4": profile["ipv4"],
                                        "ifindex": semantic["binding"]["hostIfindex"]}
         staged = {"semantic-peer.json": semantic, "successors.json": successors}
@@ -538,7 +581,7 @@ class Window:
         if approved is None:
             return decision
         self.revalidate()
-        need(self.stopped_site(39) == state and self.pair() == pair and self.candidate() == (frame, row, recipe)
+        need(self.stopped_site(self.sequence) == state and self.pair() == pair and self.candidate() == (frame, row, recipe)
              and peer.semantic_observe(profile, commands)[0] == observed, "A2_OBSERVATION_CHANGED")
         result = {"manifest": manifest, "planSha256": approved, "replayAllowed": False}
         module["stage"](manifest, approved, staged, result, output)
@@ -561,11 +604,11 @@ class Window:
     def d042(self, approved, output, *, phase="d042"):
         m = controller("d042")
         v1 = m["V1"]
-        state = self.stopped_site(39)
+        state = self.stopped_site(self.sequence)
         prior = self.pair()
         frame, row, recipe = self.candidate()
         role = "adapter"
-        retained_id = ORIGIN["southbound"]
+        retained_id = self.origin_cids["southbound"]
         prep = self.preparation()
         need(row in self.document(prep["files"]["successors"])["containers"], "D042_A2_CANDIDATE_DRIFT")
         offline = self.site["offline"]
@@ -628,11 +671,11 @@ class Window:
                 from tools.semantic_lease_kernel_migration import boot_dispatcher as boot
 
                 # Issue/upgrade serialize publication on the installed pair. The
-                # selected runtime only operates on that pair while head 39 holds.
-                locks.enter_context(stop_gate.operation_locks(self.install, ORIGIN.values()))
+                # selected runtime only operates on that pair while the origin holds.
+                locks.enter_context(stop_gate.operation_locks(self.install, self.origin_cids.values()))
                 locks.enter_context(boot.lock(Path(self.origin("coordinator")["commonLockFile"])))
                 self.revalidate()
-                need(self.stopped_site(39) == state, "D042_PLAN_DRIFT")
+                need(self.stopped_site(self.sequence) == state, "D042_PLAN_DRIFT")
             need(not os.path.lexists(registry), "D042_CANDIDATE_RUNTIME_REGISTRY_EXISTS")
             need(not os.path.lexists(output), "PHASE_OUTPUT_ALREADY_EXISTS")
             return self._d042_locked_compare(m, v1, args, docker, state, prior, row, recipe, role, retained_id,
@@ -686,7 +729,7 @@ class Window:
                                         evidence["rootfsLimits"], observed, claim)
             final = compare()
             verify_materialized_mountpoints(observed, final)
-            need(self.stopped_site(39) == state, "D042_MOUNTPOINT_STATE_DRIFT")
+            need(self.stopped_site(self.sequence) == state, "D042_MOUNTPOINT_STATE_DRIFT")
             self.revalidate()
             need(not os.path.lexists(registry), "D042_CANDIDATE_RUNTIME_REGISTRY_EXISTS")
             result = {"status": "V40_MOUNTPOINTS_PREPARED", "planSha256": approved,
@@ -715,7 +758,7 @@ class Window:
         if approved is None:
             return decision
         self.revalidate()
-        need(self.stopped_site(39) == state and compare() == comparison, "D042_PLAN_DRIFT")
+        need(self.stopped_site(self.sequence) == state and compare() == comparison, "D042_PLAN_DRIFT")
         need(not os.path.lexists(registry), "D042_CANDIDATE_RUNTIME_REGISTRY_EXISTS")
         new_output(output)
         put(output / "claim.json", decision)
@@ -746,7 +789,7 @@ class Window:
         return result
 
     def recipe(self, approved, output):
-        state = self.stopped_site(39)
+        state = self.stopped_site(self.sequence)
         self.pair()
         _, row, recipe = self.candidate()
         result = self.approve("recipe", {"state": state, "candidate": row,
@@ -761,12 +804,12 @@ class Window:
         return {"status": "V40_RECIPE_PREPARED", "planSha256": approved, "candidate": row}
 
     def b1(self, approved, output):
-        state = self.stopped_site(39)
+        state = self.stopped_site(self.sequence)
         self.pair()
         _, row, recipe = self.candidate()
         prep = self.preparation()
         a = self.document(prep["files"]["successors"])
-        retained, = (r for r in a["containers"] if r["containerId"] == ORIGIN["southbound"])
+        retained, = (r for r in a["containers"] if r["containerId"] == self.origin_cids["southbound"])
         rootfs = bound_path(self.reader, self.work / "d042/result.json")
         rf = self.document(rootfs)
         comparison = self.document(rf["roles"]["adapter"]["comparison"])
@@ -807,7 +850,7 @@ class Window:
         from contextlib import ExitStack
         from tools.semantic_lease_kernel_migration import boot_dispatcher as boot
 
-        sequence = {"forward": 39, "return": 40, "cancel": 39}[direction]
+        sequence = self.sequence + (direction == "return")
         state = self.stopped_site(sequence)
         self.pair()
         if direction == "forward":
@@ -825,7 +868,7 @@ class Window:
         if approved is None:
             return decision
         with ExitStack() as locks:
-            cids = {r["containerId"] for r in self.head["authorization"]["roles"].values()} | set(ORIGIN.values())
+            cids = {r["containerId"] for r in self.head["authorization"]["roles"].values()} | set(self.origin_cids.values())
             locks.enter_context(stop_gate.operation_locks(self.install, cids))
             locks.enter_context(boot.lock(Path(self.origin("coordinator")["commonLockFile"])))
             self.revalidate()
@@ -841,7 +884,7 @@ class Window:
             return result
 
     def index_for(self, mode, approved, output):
-        sequence = 39 if mode == "forward" else 40
+        sequence = self.sequence + (mode == "return")
         state = self.stopped_site(sequence)
         self.pair()
         creation = self.reader.document(self.work / "create/result.json")
@@ -859,6 +902,8 @@ class Window:
                   "networks": self.networks}
         D.check_head(change, self.head["authorization"], sequence + 1, self.head["sha256"])
         files = self.index["files"].copy()
+        if self.sequence == 41:
+            del files["semanticT2"]  # Keep the signed 41 peer profile with D-115 as the new transition.
         files["coordinationJournal"] = bound_path(self.reader, Path(self.origin("coordinator")["journalFile"]))
         if mode == "forward":
             prep = self.preparation()["files"]

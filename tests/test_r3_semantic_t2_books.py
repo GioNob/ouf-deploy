@@ -93,6 +93,76 @@ class SemanticT2(unittest.TestCase):
                         self.assertFalse(any('/registry/' in row['path'] for row in proposal['writes']['files']))
                     forward, previous = result, selected
 
+    def test_quota_plan_and_return_from_composed_adapter_42(self):
+        from tools.semantic_provider_routes import quota_b1 as B, quota_migration as M, routes as R
+
+        C = d115.C
+        origin, retained, _ = d115.fixture()
+        base = d115.composed(retained, origin, 40)
+        t2 = self.inputs(41, base, retained)
+        head41 = self.issuer.compose_next(t2, self.head(base), self.head(base)['authorization']['issuedAt'])
+        signed41 = self.head(head41)['authorization']
+        from d107_quota_chain_ci import grammar_adapter_fixture
+
+        origin_files = {name: raw for name, raw in t2['files'].items() if name != T2.INPUT}
+        cid, image = '7' * 64, grammar_adapter_fixture(ROOT)['syntheticImageId']
+        adapter = d115.receipt_files(
+            d115.replace_adapter(origin_files, cid=cid, image=image, transaction='7' * 32, seal='9' * 64),
+            6, signed41['acceptanceSha256'])
+        transport = C.document(head41['documents']['versions/41/documents/southbound/transport.json'])
+        window = C.document(retained['files'][T2.D115.INPUT]) | {
+            'origin': signed41, 'originSouthboundTransport': transport,
+            'forwardAdapter': {'containerId': cid, 'imageId': image},
+            'forwardAcceptanceSha256': C.sha(adapter['acceptance']),
+        }
+        inputs = {**t2, 'files': adapter | {T2.D115.INPUT: C.canonical(window)}}
+        predecessor = d115.composed(inputs, head41, 42)
+        previous = self.head(predecessor)['authorization']
+        self.assertEqual(previous['sequence'], 42)
+        from unittest.mock import patch
+
+        raw41 = C.canonical(signed41)
+        with patch.object(M.C, 'read', return_value=raw41) as read:
+            M.require_adapter_origin(previous, Path('/fixture/authorization'))
+            read.assert_called_once_with(Path('/fixture/authorization/41.json'), C.sha(raw41))
+            t2_return = previous | {'roles': signed41['roles']}
+            with self.assertRaisesRegex(R.Held, 'QUOTA_ADAPTER_ORIGIN_DRIFT'):
+                M.require_adapter_origin(t2_return, Path('/fixture/authorization'))
+        M.require_v40_lease(previous)
+        g3 = previous['lease'] | {'generation': 3, 'projection': C.A.LEASE_G3_PROJECTION,
+                                  'footprint': previous['lease']['leaseStructureHash']}
+        with self.assertRaisesRegex(R.Held, 'QUOTA_G3_BOOT_REBIND_REQUIRED'):
+            M.require_v40_lease(previous | {'lease': g3})
+        B.check_recipe_binding(C.document(adapter['adapterB1']), C.document(adapter['acceptance']),
+                               B.D115_RECIPE_REVISION, 'QUOTA_B1_PREDECESSOR_RECIPE_DRIFT')
+
+        inputs = {**inputs, 'files': {key: adapter[key] for key in C.DATA_INPUTS_V25}}
+        forward, returning, receipt, _, _ = d115.quota_fixture.Migration().quota_inputs(inputs, predecessor)
+        prior = receipt['plan']['predecessor']['cids']
+
+        def plan(files, head, sequence):
+            M.check_book_selection(receipt['plan'], files['acceptance'], sequence)
+            selected = {role: row['containerId'] for role, row in C.document(files['acceptance'])['roles'].items()}
+            self.assertEqual(d115.U.quota_pair(receipt, self.head(head)['authorization'], selected, sequence),
+                             'forward' if sequence == 43 else 'return')
+            return C.compose(inputs | {'files': files}, sequence, sequence=sequence,
+                             supersedes=C.sha(head['authorization']))
+
+        switched = plan(forward, predecessor, 43)
+        self.assertEqual(plan(forward, predecessor, 43), switched)
+        restored = plan(returning, switched, 44)
+        self.assertEqual(plan(returning, switched, 44), restored)
+        returned = C.A.validate(restored['authorization'])
+        self.assertEqual(returned['lease'], previous['lease'])
+        self.assertEqual(returned['acceptanceSha256'], previous['acceptanceSha256'])
+        self.assertEqual({role: row['containerId'] for role, row in returned['roles'].items()}, prior)
+        for document in ('documents/southbound/frame-policy.json', 'documents/southbound/transport.json'):
+            self.assertEqual(restored['documents'][f'versions/44/{document}'],
+                             predecessor['documents'][f'versions/42/{document}'])
+        for sequence, files in ((43, returning), (44, forward)):
+            with self.subTest(sequence=sequence), self.assertRaisesRegex(R.Held, 'QUOTA_BOOK_SELECTION_DRIFT'):
+                M.check_book_selection(receipt['plan'], files['acceptance'], sequence)
+
     def test_refuses_drift_and_wrong_return_cid(self):
         C = self.composer
         origin, retained, _ = d115.fixture()
@@ -112,6 +182,38 @@ class SemanticT2(unittest.TestCase):
         with self.assertRaisesRegex(C.A.OperationDenied, T2.PEER):
             self.issuer.compose_next(d115.change_input(returning, T2.INPUT, lambda d: d.update(selectedCid='2' * 64)),
                                      self.head(valid), previous['authorization']['issuedAt'])
+
+    def test_adapter_42_and_43_keep_the_peer_authenticated_in_41(self):
+        C = self.composer
+        origin, retained, _ = d115.fixture()
+        base = d115.composed(retained, origin, 40)
+        t2_inputs = self.inputs(41, base, retained)
+        head40 = self.head(base)
+        head41 = self.issuer.compose_next(t2_inputs, head40, head40['authorization']['issuedAt'])
+        signed = self.head(head41)['authorization']
+        returning = {name: raw for name, raw in t2_inputs['files'].items() if name != T2.INPUT}
+        cid, image = '7' * 64, 'sha256:' + '7' * 64
+        forward = d115.receipt_files(
+            d115.replace_adapter(returning, cid=cid, image=image, transaction='7' * 32, seal='9' * 64),
+            6, signed['acceptanceSha256'])
+        transport = C.document(head41['documents']['versions/41/documents/southbound/transport.json'])
+        window = C.document(retained['files'][T2.D115.INPUT]) | {
+            'origin': signed, 'originSouthboundTransport': transport,
+            'forwardAdapter': {'containerId': cid, 'imageId': image},
+            'forwardAcceptanceSha256': C.sha(forward['acceptance']),
+        }
+        head = head41
+        for sequence, files in ((42, forward), (43, returning)):
+            self.assertFalse({T2.INPUT, C.QUOTA_INPUT, T2.D115.PROOF, *T2.D115.QUOTA_EVIDENCE.values()} & files.keys())
+            bound = {**t2_inputs, 'files': files | {T2.D115.INPUT: C.canonical(window)}}
+            head = d115.composed(bound, head, sequence)
+            self.assertEqual(C.document(head['documents'][f'versions/{sequence}/supervisor/configuration.json'])
+                             ['semanticIngress']['profile'], C.document(returning['semanticProfile']))
+            self.assertEqual(self.head(head)['authorization']['roles']['southbound']['containerId'],
+                             signed['roles']['southbound']['containerId'])
+        returned = self.head(head)['authorization']
+        T2.D115.check_roles(window, 'return', returned['roles'], returned['lease'])
+        self.assertEqual(returned['acceptanceSha256'], signed['acceptanceSha256'])
 
     def test_generated_books_pin_their_exact_delivery_and_profiles(self):
         generator = runpy.run_path(str(ROOT / 'scripts/gen_r3_runbook_delivery.py'))

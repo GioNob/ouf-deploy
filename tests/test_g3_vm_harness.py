@@ -1674,16 +1674,58 @@ class G3ScenarioTests(unittest.TestCase):
                             scenario_run(scenario, work, work)
                 guest.assert_not_called()
 
-    def test_adapter_switch_delivery_uses_pinned_controllers(self):
+    def test_adapter_window_41_matrix_and_no_quota_inputs(self):
+        workflow = (VM.parents[1] / ".github/workflows/g3-vm-qualification.yml").read_text(encoding="utf-8")
+        for mode in ("forward", "return", "resume", "return-resume"):
+            scenario = f"g3/adapter-switch-v41-{mode}"
+            with self.subTest(scenario=scenario):
+                suite, spec = contract(scenario)
+                self.assertIn(f"- {scenario}\n", workflow)
+                self.assertEqual(spec["origin"], 41)
+                self.assertEqual(set(spec["pre"]), {"D115-41-SIGNED", "D115-41-LIVE"})
+                self.assertTrue({"D115-STOP-41", "D115-SWITCH-42", "D115-NO-QUOTA"} <= set(spec["post"]))
+                self.assertEqual("D115-SWITCH-43" in spec["post"], mode != "forward")
+                self.assertEqual("D115-RESUME-ONE-SHOT" in spec["post"], "resume" in mode)
+        with tempfile.TemporaryDirectory() as temp:
+            dest = Path(temp) / "scenario"
+            manifest = stage_suite(suite, dest, adapter_switch="adapter-switch-v41-return")
+            for name in ("quotaMigration", "adapterQuotaProof", "adapterQuotaPostEvidence", "adapterQuotaGetEvidence"):
+                self.assertNotIn(f"adapter-switch-inputs/{name}", manifest)
+
+    def test_quota_window_stages_the_grammar_origin_and_chain(self):
         suite, spec = contract("g3/adapter-switch-quota")
+        self.assertEqual(spec["origin"], 42)
         self.assertEqual(spec["cases"]["adapter-switch-quota"], "same-boot")
+        self.assertEqual(set(spec["post"]), {"D107-42-SIGNED", "D107-SWITCH-43", "D107-SWITCH-44",
+                                             "D107-ADAPTER-RETAINED"})
+        with tempfile.TemporaryDirectory() as temp:
+            manifest = stage_suite(suite, Path(temp) / "scenario", adapter_switch="adapter-switch-quota")
+            for name in ("fixture-inputs/seed/authorization", "tests/d107_quota_chain_ci.py",
+                         "ops/vps/r3-quota-v40.sh", "releases/provider-r3-v42-adapter-sources.json",
+                         "releases/r3-v40-adapter/build-inputs-v42.json"):
+                self.assertIn(f"d107-fixture/{name}", manifest)
+            self.assertIn("quota_window_vm.py", manifest)
+            fixture = Path(temp) / "scenario/d107-fixture"
+            subprocess.run([sys.executable, "-I", "-B", "-c", '''
+import sys
+from pathlib import Path
+root = Path(sys.argv[1])
+sys.path[:0] = [str(root / 'tests'), str(root)]
+import d107_quota_chain_ci as chain
+assert chain.M.V40_PREDECESSOR == 42
+assert chain.grammar_adapter_fixture(root)['gatewaySourceCommit']
+''', str(fixture)], check=True, timeout=30)
+
+    def test_adapter_switch_delivery_uses_pinned_controllers(self):
+        suite, spec = contract("g3/adapter-switch-retained-quota")
+        self.assertEqual(spec["cases"]["adapter-switch-retained-quota"], "same-boot")
         self.assertTrue({"D115-SWITCH-40", "D115-LEASE-40", "D107-MOUNTS", "D107-POST", "D107-GET"}
                         <= set(spec["post"]))
         pins = json.loads((VM.parents[1] / "releases/provider-r3-v40-adapter-controllers.json").read_bytes())
         with tempfile.TemporaryDirectory() as temp:
             dest = Path(temp) / "scenario"
             manifest = dict(line.split("  ", 1)[::-1] for line in
-                            stage_suite(suite, dest, adapter_switch="adapter-switch-quota").splitlines())
+                            stage_suite(suite, dest, adapter_switch="adapter-switch-retained-quota").splitlines())
             for name, binding in pins["controllers"].items():
                 self.assertEqual(manifest[f"adapter-switch-controllers/{name}"], binding["candidateSha256"])
             self.assertIn("adapter-switch-inputs/quotaMigration", manifest)
