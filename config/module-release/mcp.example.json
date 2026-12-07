@@ -54,16 +54,16 @@
     "sourceCommit": "d5534285d88868d13753b8312de296193e79349b",
     "sourceTree": "c8bd4539bbfb095670e986bc14e9181d4e4d536e",
     "imageName": "ouf-mcp",
-    "runId": 0,
-    "runAttempt": 0,
-    "artifactId": 0,
-    "zipSha256": "<GitHub artifact SHA-256>",
-    "imageId": "sha256:<approved target engine image ID>",
+    "runId": 46903905000,
+    "runAttempt": 1,
+    "artifactId": 15616453302,
+    "zipSha256": "5e713568710805be8bfe7797f307d63753f5403cbdf4a8763a9c7ba0929a0fcb",
+    "imageId": "sha256:ee374b1e06d9dda76bf540f801c1a6c9d6a1109cfc6386b4a706f6e424712e51",
     "publisherCommit": "9f21f614e58509d86c78f1351bb749eb8c3552fa",
     "tag": "ci",
     "publisherFormat": "acquisition-mcp",
     "sourceBranch": "release/d091-t2-mcp",
-    "transportSha256": "<digest from protected transport receipt>",
+    "transportSha256": "d388cf64dd229cecff496d3471496537689a65cafba4965ccf8ff396563f2ada",
     "artifactPrefix": "acquisition-mcp-image"
   }
 }
