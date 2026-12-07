@@ -62,7 +62,7 @@ def current_books():
     for action in ("issue", "upgrade"):
         versioned = re.compile(rf"r3-{action}-v([0-9]+)\.sh")
         _, latest = max((int(match[1]), path) for path in RUNBOOK_DIR.glob(f"r3-{action}-v*.sh")
-                        if (match := versioned.fullmatch(path.name)) and int(match[1]) not in (41, 42))
+                        if (match := versioned.fullmatch(path.name)) and int(match[1]) not in (41, 42, 43))
         paths.append(latest)
     return tuple(paths)
 
@@ -264,16 +264,20 @@ class OverlaySources:
         return self.overrides[path] if path in self.overrides else self.base.read(path)
 
 
-def semantic_t2_books(base):
-    """Use the same import closure renderer with the sealed D-115 variant."""
+def d115_sources(base):
     stage = runpy.run_path(str(ROOT / 'scripts/stage-r3-v40-adapter-controllers.py'))
     pins = json.loads(stage['PINS'].read_bytes())
     for path, spec in pins['controllers'].items():
         stage['check_lf'](base.read(path), path, spec['baseSha256'])
     for path, digest in pins['sources'].items():
         stage['check_lf'](base.read(path), path, digest)
+    return stage['candidate_sources']()
+
+
+def semantic_t2_books(base):
+    """Use the same import closure renderer with the sealed D-115 variant."""
     variant = runpy.run_path(str(ROOT / 'scripts/semantic_t2_book_sources.py'))['variant']
-    replacements = variant(stage['candidate_sources']())
+    replacements = variant(d115_sources(base))
     entry = 'scripts/semantic-t2-r3-book.py'
     additions = (entry, 'tools/semantic_provider_r3/semantic_t2.py')
     for name in additions:
@@ -297,33 +301,103 @@ def semantic_t2_books(base):
     return books, delivery
 
 
+
+def quota_books(base):
+    """Render the D-107 books and their closed delivery from reviewed LF blobs."""
+    sources = OverlaySources(base, d115_sources(base))
+    roots = {
+        'scripts/semantic-provider-quota-r3-book.py',
+        'scripts/semantic-provider-quota.py',
+        'scripts/create-semantic-provider-d107-southbound.py',
+        'scripts/prepare-semantic-provider-d107-rootfs-input.py',
+        'scripts/issue-semantic-provider-acceptance-v51.py',
+        'scripts/issue-semantic-provider-operation-authorization.py',
+        'scripts/upgrade-semantic-provider-r3.py',
+        'scripts/operate-semantic-provider-r3.py',
+    }
+    closure = ImportClosure(sources)
+    paths = closure.close(roots | FILE_ENTRIES | DATA_INPUTS | declared_inputs(closure))
+    shell = 'ops/vps/r3-quota-v40.sh'
+    launchers = {shell, 'ops/vps/semantic-provider-quota-d107.sh',
+                 'ops/vps/r3-issue-v40.sh', 'ops/vps/r3-upgrade-v40.sh'}
+    files = manifest(sources, paths | launchers)
+    delivery = {name: sources.read(name) for name in files}
+    sums = ''.join(f'{digest}  {name}\n' for name, digest in files.items()).encode('ascii')
+    delivery['SHA256SUMS'] = sums
+    template = sources.read(shell).decode('utf-8')
+    marker = 'set -euo pipefail\n'
+    if template.count(marker) != 1:
+        raise ValueError('D-107 book template drift')
+    books = {}
+    for sequence in (42, 43):
+        for operation in ('issue', 'upgrade'):
+            body = template.replace(marker, marker +
+                f'C={base.revision}\n'
+                f'OUF_R3_QUOTA_MANIFEST_SHA256={sha256(sums).hexdigest()}\n'
+                f'set -- {operation} {sequence} "$@"\n', 1)
+            books[f'r3-{operation}-v{sequence}.sh'] = body.encode('utf-8')
+    return books, delivery
+
+
+def write_delivery(directory, delivery):
+    directory.mkdir(mode=0o700)
+    for name, raw in delivery.items():
+        path = directory / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(raw)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("commit", help="full reviewed source commit SHA")
-    parser.add_argument('--semantic-t2', action='store_true', help='render only the four Semantic T2 books')
-    parser.add_argument('--delivery', type=Path, help='new directory for the Semantic T2 controller closure')
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument('--semantic-t2', action='store_true', help='render the historical Semantic T2 books')
+    modes.add_argument('--quota', action='store_true', help='render the four D-107 books for 42/43')
+    parser.add_argument('--books', type=Path, help='new directory for the rendered books and pins')
+    parser.add_argument('--delivery', type=Path, help='new directory for the controller closure')
     args = parser.parse_args()
     if not re.fullmatch(r"[0-9a-f]{40}", args.commit) or args.commit == "0" * 40:
         parser.error("a nonzero 40-digit commit SHA is required")
-    if args.delivery and not args.semantic_t2:
-        parser.error('--delivery requires --semantic-t2')
+    if (args.delivery or args.books) and not (args.semantic_t2 or args.quota):
+        parser.error('--delivery and --books require a book mode')
+    if args.quota:
+        if not (args.books and args.delivery):
+            parser.error('--quota requires --books and --delivery')
+        books_dir, delivery_dir = args.books.resolve(), args.delivery.resolve()
+        if (books_dir.is_relative_to(delivery_dir) or delivery_dir.is_relative_to(books_dir)
+                or books_dir.exists() or delivery_dir.exists()):
+            parser.error('book and delivery directories must be new and separate')
+        with git_sources(args.commit) as sources:
+            books, delivery = quota_books(sources)
+        pins = {}
+        for name, raw in books.items():
+            operation, sequence = re.fullmatch(r'r3-(issue|upgrade)-v(42|43)\.sh', name).groups()
+            digest = sha256(raw).hexdigest()
+            pins[f'{operation}-{sequence}'] = {'sourceCommit': args.commit, 'sha256': digest}
+            print(f'{digest}  {name}')
+        write_delivery(args.delivery, delivery)
+        write_delivery(args.books, books | {'r3-runbook-pins-v42-v43-quota.json':
+            (json.dumps(pins, sort_keys=True, indent=2) + '\n').encode('ascii')})
+        return
     if args.semantic_t2:
         with git_sources(args.commit) as sources:
             books, delivery = semantic_t2_books(sources)
         if args.delivery:
-            args.delivery.mkdir(mode=0o700)
-            for name, raw in delivery.items():
-                path = args.delivery / name
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(raw)
+            write_delivery(args.delivery, delivery)
+        directory = args.books or RUNBOOK_DIR
+        if args.books:
+            directory.mkdir(mode=0o700)
         pins = {}
         for name, raw in books.items():
-            (RUNBOOK_DIR / name).write_bytes(raw)
+            target = directory / name
+            if not args.books and '-v42.sh' in name:
+                target = directory / name.replace('-v42.sh', '-v42-t2-historical.sh')
+            target.write_bytes(raw)
             digest = sha256(raw).hexdigest()
             role = re.fullmatch(r'r3-(issue|upgrade)-v(41|42)\.sh', name)
             pins[f'{role[1]}-{role[2]}'] = {'sourceCommit': args.commit, 'sha256': digest}
             print(f'{digest}  {name}')
-        (RUNBOOK_DIR / 'r3-runbook-pins-v41-v42.json').write_text(
+        (directory / 'r3-runbook-pins-v41-v42.json').write_text(
             json.dumps(pins, sort_keys=True, indent=2) + '\n', encoding='ascii', newline='\n')
         return
     paths = (*current_books(), RUNBOOK_DIR / AUTOSTART)

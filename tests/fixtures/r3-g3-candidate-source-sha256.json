@@ -24,6 +24,6 @@
   "tools/semantic_provider_r3/lease_transition_runtime.py": "eb736dda46c0ebb1cbaf4daf7723f3ddb9d637fe17734b85fb081ba3dc45d0b7",
   "tools/semantic_provider_r3/operate.py": "ad4f88c414ecd4334edca16a44ee43f0c3277c0ed385030f4993357123960dba",
   "tools/semantic_provider_r3/upgrade.py": "e6e0a50051b2806a13f00f9144aeae9b0bf533ecead71c4012b5ede0ed535d84",
-  "tools/semantic_provider_routes/quota_b1.py": "e5f911cbec2aa69fd1aaa0168a15b3faf734f852cbff726a5e68df9d6343cec4",
+  "tools/semantic_provider_routes/quota_b1.py": "64e0b4d2ecb363e44929b6f7475ebdb4b5c7e50c2d76c5ee353e88049d526984",
   "tools/semantic_runtime_v52/semantic_provider_docker_runtime_v52.py": "af6118a113f20284b53c3000785a7dd07a83ff04756775faf67dff60c67df26c"
 }

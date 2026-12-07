@@ -156,6 +156,8 @@ class QuotaChain(unittest.TestCase):
         self.relocate_coordinator()
         self.scope = {k: self.settings[k] for k in ('installationRef', 'entityRef', 'issuerRef')}
         self.chain = Chain(self.root, scope=self.scope, directory=P.AUTHORIZATION)
+        while self.chain.count < 40:
+            self.chain.append()
         self.change(W.time, 'time', lambda: self.chain.now)
         self.change(acceptance.V, 'LedgerSigner', partial(acceptance.V.LedgerSigner, clock=lambda: self.chain.now))
         self.authority = self.put('authority.json', {
@@ -432,7 +434,15 @@ class QuotaChain(unittest.TestCase):
         self.new_cid, self.new_tx = result['newCid'], result['transaction']
         self.assertEqual(self.docker.created, [self.new_cid])
         self.assertEqual({cid: self.docker.inspect(cid) for cid in before}, before)
-        self.a2_index = {'acceptance': self.old_acceptance, **{k: result[k] for k in ('context', 'template')}}
+        predecessor_recipes = self.put('old-b1/result.json', {
+            'schema': 'ouf.semantic-provider-b1-recipes.v1',
+            'status': 'SEMANTIC_PROVIDER_B1_RECIPES_PREPARED', 'recipeRevision': 6,
+            'preparationA': self.old['preparationA'], 'recreation': self.old['creation']['recreation'],
+            'roles': {role: {'containerId': row['containerId'], 'recipe': row['recipe'],
+                             'transaction': self.old['creation']['roles'][role]['transactionRef']}
+                      for role, row in self.old['roles'].items()}})
+        self.a2_index = {'acceptance': self.old_acceptance, 'predecessorRecipes': predecessor_recipes,
+                         **{k: result[k] for k in ('context', 'template')}}
         self.a2 = self.stage('a2', self.a2_index)
 
     def stage(self, action, index):
@@ -566,15 +576,13 @@ class QuotaChain(unittest.TestCase):
 
     def wrapper_delivery(self):
         delivery = self.root / 'wrapper-delivery'
-        python = Path(sys.executable).resolve()
-        helper = (ROOT / 'ops/vps/r3-quota-transition.sh').read_text(encoding='utf-8')
-        helper = helper.replace('python=/usr/bin/python3.13', f'python={python}').replace(
-            '889c603f0d17cb54060951bcf4c4f9b8c9ebd9e52b392c70209bbb9755d797d9', R.sha(python.read_bytes()))
-        self.put(delivery / 'ops/vps/r3-quota-transition.sh', helper.encode())
-        for mode in ('issue', 'upgrade'):
-            path = Path('ops/vps') / f'r3-{mode}-v38.sh'
-            self.put(delivery / path, (ROOT / path).read_text(encoding='utf-8').encode())
-        (delivery / 'tools').symlink_to(ROOT / 'tools', target_is_directory=True)
+        for name in ('r3-quota-v40.sh', 'r3-issue-v40.sh', 'r3-upgrade-v40.sh'):
+            path = Path('ops/vps') / name
+            self.put(delivery / path, (ROOT / path).read_bytes())
+        path = Path('scripts/semantic-provider-quota-r3-book.py')
+        book = (ROOT / path).read_text(encoding='utf-8').replace(
+            'sys.path.insert(0, str(ROOT))', f'sys.path.insert(0, {str(ROOT)!r})')
+        self.put(delivery / path, book.encode())
         for controller in ('issue-semantic-provider-operation-authorization', 'upgrade-semantic-provider-r3'):
             self.put(delivery / 'scripts' / (controller + '.py'), f"""
 import json
@@ -591,11 +599,19 @@ def main(argv):
     print(json.dumps(vars(arguments(argv))))
     return 0
 """.encode())
+        sums = b''.join(f'{self.binding(file)["sha256"]}  {file.relative_to(delivery)}\n'.encode()
+                        for file in sorted(delivery.rglob('*')) if file.is_file())
+        self.put(delivery / 'SHA256SUMS', sums)
+        python = Path(sys.executable).resolve()
+        self.book_env = dict(os.environ, OUF_R3_QUOTA_DELIVERY=str(delivery),
+                             OUF_R3_QUOTA_MANIFEST_SHA256=R.sha(sums), OUF_R3_QUOTA_PYTHON=str(python),
+                             OUF_R3_QUOTA_PYTHON_SHA256=R.sha(python.read_bytes()))
         return delivery
 
     def wrapper_arguments(self, mode, delivery, args):
         values = {k: v for k, v in vars(args).items() if v is not None and type(v) is not bool}
-        command = ['bash', str(delivery / 'ops/vps' / f'r3-{mode}-v38.sh'), 'quota',
+        sequence = self.head()['sequence'] + int(mode == 'issue')
+        command = ['bash', str(delivery / 'ops/vps' / f'r3-{mode}-v40.sh'), 'quota', str(sequence),
                    '--plan' if args.plan else '--apply']
         for key, value in values.items():
             option = '--' + key.replace('_', '-')
@@ -605,13 +621,13 @@ def main(argv):
             else:
                 command.append(option)
                 command.extend(map(str, value) if isinstance(value, list) else [str(value)])
-        accepted = subprocess.run(command, capture_output=True, timeout=20, check=False)
+        accepted = subprocess.run(command, env=self.book_env, capture_output=True, timeout=20, check=False)
         self.assertEqual(accepted.returncode, 0, (accepted.stdout + accepted.stderr).decode(errors='replace'))
         parsed = json.loads(accepted.stdout)
         self.assertEqual(parsed, vars(args))
         if args.plan:
             command[command.index('--window') + 1] = str(self.root / 'other-window.json')
-            denied = subprocess.run(command, capture_output=True, timeout=20, check=False)
+            denied = subprocess.run(command, env=self.book_env, capture_output=True, timeout=20, check=False)
             self.assertEqual(denied.returncode, 1)
             self.assertEqual(json.loads(denied.stdout)['reason'], 'QUOTA_WINDOW_STAGING_DRIFT')
         # Keep the controller execution in the process with the simulated services.
@@ -674,7 +690,7 @@ def main(argv):
         self.assertEqual(report['authorization']['sha256'], result['payloadSha256'])
         return report['versionAfter']
 
-    def test_quota_forward_and_d080_return_through_v38(self):
+    def test_quota_forward_and_d080_return_through_v40(self):
         self.stop()
         self.create_and_stage()
         rootfs = self.rootfs()
@@ -682,6 +698,7 @@ def main(argv):
         delivery = self.wrapper_delivery()
         index = self.candidate_index(rootfs, accepted)
         sequence = self.issue_and_upgrade(delivery, index)
+        self.assertEqual(sequence, 42)
         receipt = self.quota('activate', **self.r3_binding(sequence), adapter_cid=self.cids['adapter'],
                              southbound_cid=self.new_cid, migration_sha256=self.migration['sha256'],
                              acceptance_sha256=accepted['sha256'])
@@ -694,7 +711,7 @@ def main(argv):
         index = self.r3_index('return', {'acceptance': self.old_acceptance, 'rootfs': self.old_rootfs,
                                          'installationProfile': self.old['profile']})
         returned = self.issue_and_upgrade(delivery, index)
-        self.assertEqual(returned, self.prior_pins['r3_version'] + 2)
+        self.assertEqual((self.prior_pins['r3_version'], returned), (41, 43))
         self.assertIn(f'/versions/{returned}/'.encode(), self.wrapper.read_bytes())
         receipt = self.quota('verify-return', **self.r3_binding(returned), adapter_cid=self.cids['adapter'],
                              southbound_cid=self.cids['southbound'], migration_sha256=self.migration['sha256'],

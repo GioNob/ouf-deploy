@@ -1,5 +1,14 @@
 # Stato corrente OUF
 
+## Sprint 03/task-d107-v40 · quota D-107
+
+Il candidato g2 compone l’andata 42 e il ritorno 43 dalla 41 con Semantic T2.
+Il piano usa la quota del profilo e A2/B1 verificano l’acceptance della 41
+contro il risultato D-115 rev. 6. Per g3 resta il collegamento della nuova
+testa alla configurazione di boot. Restano aperte la qualifica Docker reale
+della CREATE e del ritorno e la riqualifica del ritorno T2 dopo la quota.
+[Procedura D-107](OUF_SEMANTIC_PROVIDER_QUOTA_D107.md)
+
 ## Sprint 03/task-sem2-activate · procedura per il 7 dicembre
 
 Preparata la procedura Semantic #75 → T2 su R3 40 → 41 con ritorno 42.

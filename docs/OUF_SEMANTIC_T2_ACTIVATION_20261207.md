@@ -1,5 +1,28 @@
 # Attivazione Semantic T2 del 7 dicembre 2026
 
+## Sequenza dopo D-107
+
+| Testa | Selezione |
+| --- | --- |
+| 40 | Semantic #75 e coppia R3 v40 |
+| 41 | Semantic T2 e coppia R3 v40 |
+| 42 | Andata D-107 con Semantic T2, adapter conservato e southbound quota |
+| 43 | Ritorno D-107 con Semantic T2 e southbound originale |
+| 44 | Prima sequenza disponibile per un ritorno Semantic T2 dopo la 43, da qualificare e autorizzare |
+
+Il ritorno T2 dopo D-107 richiede una nuova verifica A2 della catena e del CID
+#75 custodito. V27 e V28 restano committate. Se la quota resta selezionata
+sulla 42, la 43 resta riservata al suo ritorno e non si salta una sequenza.
+[Procedura D-107](OUF_SEMANTIC_PROVIDER_QUOTA_D107.md)
+
+## Procedura storica qualificata prima di D-107
+
+I blocchi seguenti documentano la qualifica 40 → 41 → 42 precedente alla
+riallocazione. I book di ritorno T2 con numero 42 sono conservati come blob
+della PR #283 e come copie `*-v42-t2-historical.sh`. Le istruzioni di
+dispatch di ritorno qui sotto valgono per la sola riproduzione storica in
+laboratorio.
+
 Avanzamento da Semantic #75 con R3 40 a T2 con R3 41. Dopo la firma della 41,
 il ritorno su 42 riusa lo stesso CID di #75 e la coppia R3 della 40. V27 e V28
 committate restano nel database. Prima della firma, il piano di ritorno può
@@ -337,12 +360,12 @@ test ! -e "$bundle"
 source_commit=$(git cat-file blob "$artifact_commit:$pins" | "$python" -B -c \
   'import json,sys; print(json.load(sys.stdin)["issue-41"]["sourceCommit"])')
 "$python" -B scripts/gen_r3_runbook_delivery.py "$source_commit" \
-  --semantic-t2 --delivery "$delivery"
-git cat-file blob "$artifact_commit:$pins" | cmp - "$pins"
+  --semantic-t2 --books "$delivery-books" --delivery "$delivery"
+git cat-file blob "$artifact_commit:$pins" | cmp - "$delivery-books/${pins##*/}"
 for head in 41 42; do
   for op in issue upgrade; do
     path="ops/vps/r3-$op-v$head.sh"
-    git cat-file blob "$artifact_commit:$path" | cmp - "$path"
+    git cat-file blob "$artifact_commit:$path" | cmp - "$delivery-books/${path##*/}"
   done
 done
 (cd -- "$delivery" && sha256sum --check --strict --status SHA256SUMS)
@@ -845,7 +868,7 @@ set -euo pipefail
 pattern='input\(|(^|[[:space:]])read[[:space:]]|/dev/tty|getpass'
 audit=(scripts/pin-semantic-t2-a2.py scripts/gen_r3_runbook_delivery.py
   scripts/semantic-t2-r3-book.py scripts/install-ouf-a2.py scripts/ouf-a2-executor
-  ops/vps/r3-{issue,upgrade}-v{41,42}.sh ops/vps/r3-semantic-t2.sh.in
+  ops/vps/r3-{issue,upgrade}-v{41,42-t2-historical}.sh ops/vps/r3-semantic-t2.sh.in
   ops/vps/r3-operate.sh ops/vps/c-probe.sh ops/vps/readers/r3-*.py
   .github/workflows/semantic-a2-cutover.yml)
 grep -nE "$pattern" "${audit[@]}" || test "$?" -eq 1

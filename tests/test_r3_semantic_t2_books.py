@@ -93,6 +93,53 @@ class SemanticT2(unittest.TestCase):
                         self.assertFalse(any('/registry/' in row['path'] for row in proposal['writes']['files']))
                     forward, previous = result, selected
 
+    def test_quota_plan_and_return_from_composed_t2_41(self):
+        from tools.semantic_provider_routes import quota_b1 as B, quota_migration as M, routes as R
+
+        C = d115.C
+        origin, retained, _ = d115.fixture()
+        base = d115.composed(retained, origin, 40)
+        t2 = self.inputs(41, base, retained)
+        predecessor = self.issuer.compose_next(t2, self.head(base), self.head(base)['authorization']['issuedAt'])
+        previous = self.head(predecessor)['authorization']
+        self.assertEqual(previous['sequence'], 41)
+        M.require_v40_lease(previous)
+        g3 = previous['lease'] | {'generation': 3, 'projection': C.A.LEASE_G3_PROJECTION,
+                                  'footprint': previous['lease']['leaseStructureHash']}
+        with self.assertRaisesRegex(R.Held, 'QUOTA_G3_BOOT_REBIND_REQUIRED'):
+            M.require_v40_lease(previous | {'lease': g3})
+        B.check_recipe_binding(C.document(t2['files']['adapterB1']), C.document(t2['files']['acceptance']),
+                               B.D115_RECIPE_REVISION, 'QUOTA_B1_PREDECESSOR_RECIPE_DRIFT')
+
+        # Use the actual 41 T2 profile and remove the transition-only controls
+        # of the preceding D-115 and T2 operations from the new input index.
+        inputs = {**t2, 'files': {key: t2['files'][key] for key in C.DATA_INPUTS_V25}}
+        forward, returning, receipt, _, _ = d115.quota_fixture.Migration().quota_inputs(inputs, predecessor)
+        prior = receipt['plan']['predecessor']['cids']
+
+        def plan(files, head, sequence):
+            M.check_book_selection(receipt['plan'], files['acceptance'], sequence)
+            selected = {role: row['containerId'] for role, row in C.document(files['acceptance'])['roles'].items()}
+            self.assertEqual(d115.U.quota_pair(receipt, self.head(head)['authorization'], selected, sequence),
+                             'forward' if sequence == 42 else 'return')
+            return C.compose(inputs | {'files': files}, sequence, sequence=sequence,
+                             supersedes=C.sha(head['authorization']))
+
+        switched = plan(forward, predecessor, 42)
+        self.assertEqual(plan(forward, predecessor, 42), switched)
+        restored = plan(returning, switched, 43)
+        self.assertEqual(plan(returning, switched, 43), restored)
+        returned = C.A.validate(restored['authorization'])
+        self.assertEqual(returned['lease'], previous['lease'])
+        self.assertEqual(returned['acceptanceSha256'], previous['acceptanceSha256'])
+        self.assertEqual({role: row['containerId'] for role, row in returned['roles'].items()}, prior)
+        for document in ('documents/southbound/frame-policy.json', 'documents/southbound/transport.json'):
+            self.assertEqual(restored['documents'][f'versions/43/{document}'],
+                             predecessor['documents'][f'versions/41/{document}'])
+        for sequence, files in ((42, returning), (43, forward)):
+            with self.subTest(sequence=sequence), self.assertRaisesRegex(R.Held, 'QUOTA_BOOK_SELECTION_DRIFT'):
+                M.check_book_selection(receipt['plan'], files['acceptance'], sequence)
+
     def test_refuses_drift_and_wrong_return_cid(self):
         C = self.composer
         origin, retained, _ = d115.fixture()
@@ -135,7 +182,8 @@ class SemanticT2(unittest.TestCase):
         pins = json.loads((ROOT / 'ops/vps/r3-runbook-pins-v41-v42.json').read_bytes())
         for name, book in books.items():
             with self.subTest(book=name):
-                actual = (ROOT / 'ops/vps' / name).read_bytes().replace(b'\r\n', b'\n')
+                tracked = name.replace('-v42.sh', '-v42-t2-historical.sh')
+                actual = (ROOT / 'ops/vps' / tracked).read_bytes().replace(b'\r\n', b'\n')
                 self.assertEqual(actual, book)
                 self.assertIn(sha256(delivery['SHA256SUMS']).hexdigest().encode(), book)
                 role = re.fullmatch(r'r3-(issue|upgrade)-v(41|42)\.sh', name)

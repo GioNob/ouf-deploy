@@ -8,13 +8,25 @@ on:
       - 'tests/d107_*.sh'
       - 'tests/fixtures/d107-ci-profile.json'
       - 'tests/test_semantic_provider_quota_d107.py'
-      - 'scripts/prepare-semantic-provider-d107-rootfs-input.py'
+      - 'tests/test_semantic_provider_d107_create.py'
+      - 'tests/test_r3_semantic_t2_books.py'
+      - 'scripts/*semantic-provider*d107*.py'
+      - 'scripts/semantic-provider-quota*.py'
+      - 'scripts/gen_r3_runbook_delivery.py'
+      - 'scripts/stage-r3-v40-adapter-controllers.py'
+      - 'scripts/issue-semantic-provider-*.py'
+      - 'scripts/upgrade-semantic-provider-r3.py'
+      - 'patches/r3-v40-adapter-transition.patch'
+      - 'releases/provider-r3-v40-adapter-controllers.json'
       - 'tools/semantic_provider_routes/**'
       - 'tools/semantic_provider_r3/**'
       - 'ops/vps/semantic-provider-quota-d107.sh'
-      - 'ops/vps/r3-*v38.sh'
-      - 'ops/vps/r3-quota-transition.sh'
-      - 'ops/vps/r3-runbook-pins-v37-v38.json'
+      - 'ops/vps/r3-*v40.sh'
+      - 'ops/vps/r3-*v41.sh'
+      - 'ops/vps/r3-*v42-t2-historical.sh'
+      - 'ops/vps/r3-quota-v40.sh'
+      - 'ops/vps/r3-runbook-pins-v41-v42.json'
+      - 'tests/fixtures/r3-g3-candidate-source-sha256.json'
   workflow_dispatch:
     inputs:
       gateway_repository:
@@ -48,7 +60,7 @@ defaults:
 
 jobs:
   quota-chain:
-    name: D-107 maintenance-window chain with simulated services
+    name: D-107 R3 v40 (41 to 42 to 43) with simulated services
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -56,11 +68,22 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0 # r3_sealed_inputs reads the reviewed historical blobs.
-      - name: Verify the quota forward and reject mismatched inputs
+      - name: Verify the pinned books, the composition and the CREATE contract
+        run: |
+          /usr/bin/python3 -I -B -m unittest discover -s tests -p test_semantic_provider_quota_d107.py -v
+          /usr/bin/python3 -I -B -m unittest discover -s tests -p test_semantic_provider_d107_create.py -v
+          /usr/bin/python3 -I -B -m unittest discover -s tests -p test_r3_semantic_t2_books.py -v
+      - name: Render quota books 42 and 43 from the checked-out commit
+        run: |
+          /usr/bin/python3 -I -B scripts/gen_r3_runbook_delivery.py "$GITHUB_SHA" --quota \
+            --books "$RUNNER_TEMP/d107-books" --delivery "$RUNNER_TEMP/d107-delivery"
+          (cd "$RUNNER_TEMP/d107-delivery" && sha256sum --check --strict --status SHA256SUMS)
+          for book in "$RUNNER_TEMP"/d107-books/*.sh; do bash -n "$book"; done
+      - name: Verify the quota forward and return through the v40 wrappers
         run: sudo /usr/bin/python3 -I -B -m unittest discover -s tests -p d107_quota_chain_ci.py -v
 
   apisix:
-    name: D-107 quota and native round trip
+    name: D-107 APISIX and historical native round trip
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     permissions:

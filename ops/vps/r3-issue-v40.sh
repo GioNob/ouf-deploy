@@ -6,6 +6,12 @@
 set -euo pipefail
 umask 077
 
+if [[ ${1:-} == quota ]]; then
+  quota_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+  shift
+  exec /bin/bash "$quota_dir/r3-quota-v40.sh" issue "$@"
+fi
+
 mode=$(printf %s "${1:-}" | tr -d "[:space:]")
 hash=$(printf %s "${2:-}" | tr -d "[:space:]")
 case "$mode" in

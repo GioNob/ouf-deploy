@@ -1171,3 +1171,11 @@ nel run `47710221103`. V5 usa `reboot` per il setup e `verify` insieme a
 con uno skip e 8 test V5, compresa la verifica dei comandi del runbook.
 La qualifica in VM del candidato resta pendente.
 [Runbook V5](OUF_VLINE_ACTIVATION_20261206.md#preflight-in-sola-lettura) · [Registro](../releases/storage-functional-status-20261107.json)
+
+## 7 dicembre 2026 · D-107 · candidato R3 v40
+
+Introdotti i book quota 42 e 43 e il binding del risultato B1 rev. 6 alla
+testa 41. Il ritorno T2 precedentemente qualificato sulla 42 resta storico.
+Restano da qualificare la CREATE e il ritorno su Docker reale e il binding
+della testa successiva nel boot g3.
+[Procedura](OUF_SEMANTIC_PROVIDER_QUOTA_D107.md)

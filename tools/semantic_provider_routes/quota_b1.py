@@ -15,6 +15,8 @@ from . import custody as C, publication as P, quota_migration as M, quota_releas
 CANDIDATE_SCHEMA = 'ouf.semantic-provider-d107-stopped-candidate.v1'
 CANDIDATE_STATUS = 'SOUTHBOUND_D107_CANDIDATE_OBSERVED'
 OWNER_LABEL = 'ouf.semantic.provider.successor.creation'
+D107_RECIPE_REVISION = 5
+D115_RECIPE_REVISION = 6
 
 
 def bound(binding):
@@ -23,15 +25,21 @@ def bound(binding):
 
 def accepted_candidate(accepted, migration_sha256):
     receipt = R.decode(C.read(Q.ROOT / 'b1' / 'result.json'))
+    check_recipe_binding(receipt, accepted, D107_RECIPE_REVISION, 'QUOTA_B1_ACCEPTANCE_DRIFT')
+    R.require(receipt['migrationSha256'] == migration_sha256, 'QUOTA_B1_ACCEPTANCE_DRIFT')
+
+
+def check_recipe_binding(receipt, accepted, revision, code):
     R.require(receipt['schema'] == 'ouf.semantic-provider-b1-recipes.v1'
               and receipt['status'] == 'SEMANTIC_PROVIDER_B1_RECIPES_PREPARED'
-              and receipt['recipeRevision'] == 5 and receipt['migrationSha256'] == migration_sha256
+              and type(receipt.get('recipeRevision')) is int and receipt['recipeRevision'] == revision
               and receipt['preparationA'] == accepted['preparationA']
               and receipt['recreation'] == accepted['creation']['recreation']
+              and set(receipt['roles']) == set(A.ROLES)
               and all(receipt['roles'][role]['containerId'] == accepted['roles'][role]['containerId']
                       and receipt['roles'][role]['recipe'] == accepted['roles'][role]['recipe']
                       and receipt['roles'][role]['transaction'] == accepted['creation']['roles'][role]['transactionRef']
-                      for role in A.ROLES), 'QUOTA_B1_ACCEPTANCE_DRIFT')
+                      for role in A.ROLES), code)
 
 
 def revise(previous, template, context, plan):
@@ -154,11 +162,16 @@ def execute(pins, *, docker=None):
         R.require(observed['r3'] == plan['predecessor']['r3'], 'QUOTA_B1_HEAD_DRIFT')
         index = R.decode(C.read(pins.inputs, pins.inputs_sha256))
         fields = {'acceptance', 'template', 'context'}
+        if plan['predecessor']['r3']['version'] == M.V40_PREDECESSOR:
+            fields.add('predecessorRecipes')
         if not a2:
             fields |= {'preparationA', 'rootfs', 'recreation'}
         R.require(set(index) == fields, 'QUOTA_B1_INPUT_SET_INVALID')
         accepted = A.decode_manifest(C.read(index['acceptance']['path'], plan['predecessorAcceptanceSha256']))
         R.require(index['acceptance']['sha256'] == plan['predecessorAcceptanceSha256'], 'QUOTA_ACCEPTANCE_DRIFT')
+        if 'predecessorRecipes' in fields:
+            check_recipe_binding(bound(index['predecessorRecipes']), accepted, D115_RECIPE_REVISION,
+                                 'QUOTA_B1_PREDECESSOR_RECIPE_DRIFT')
         context = bound(index['context'])
         successor = context['containerId']
         R.require(C.CID.fullmatch(successor) and successor not in cids.values(), 'QUOTA_SUCCESSOR_IDS_INVALID')
@@ -218,7 +231,7 @@ def execute(pins, *, docker=None):
         for directory in (Q.ROOT / 'data', M.STATE_SOURCE):
             info = C.directory(directory)
             R.require(info.st_gid == 0 and stat.S_IMODE(info.st_mode) == 0o755, 'QUOTA_B1_DIRECTORY_CUSTODY')
-        result = {'schema': 'ouf.semantic-provider-b1-recipes.v1', 'recipeRevision': 5,
+        result = {'schema': 'ouf.semantic-provider-b1-recipes.v1', 'recipeRevision': D107_RECIPE_REVISION,
                   'status': 'SEMANTIC_PROVIDER_B1_RECIPES_PREPARED', 'preparationA': preparation,
                   'rootfs': index['rootfs'], 'recreation': index['recreation'], 'roles': roles,
                   'migrationSha256': pins.migration_sha256, 'previousAcceptance': index['acceptance'],
