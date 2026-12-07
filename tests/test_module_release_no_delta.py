@@ -67,6 +67,10 @@ NIGHT_0607_SOURCE_REFERENCES = {
     "tools/platform_restart/controller.py": "d6d8efc8a81794ce7edc2dd87d96a53342ee7195",
     "tools/platform_restart/docker.py": "d6d8efc8a81794ce7edc2dd87d96a53342ee7195",
 }
+# 07/12: semantic_t2_base reads successorImage.migrations from the archived plan (preflight finding).
+MORNING_0712_SOURCE_REFERENCES = {
+    "tools/privileged_executor/pipeline.py": "c2990faf73c33ed2972c71dbdd6d2481030cc355",
+}
 
 
 def installer_plan(root, profile, fail_read=0):
@@ -672,6 +676,7 @@ class NoDeltaParity(unittest.TestCase):
         references.update(SEMANTIC_T2_SOURCE_REFERENCES)
         references.update(CERT_RENEWAL_SOURCE_REFERENCES)
         references.update(NIGHT_0607_SOURCE_REFERENCES)
+        references.update(MORNING_0712_SOURCE_REFERENCES)
         paths.update(references)
         for path in sorted(paths):
             with self.subTest(path=path):

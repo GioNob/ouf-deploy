@@ -18,7 +18,7 @@ class SemanticT2Base(unittest.TestCase):
         self.cutover.supervisor = lambda head: {"semanticIngress": {"profile": self.peer}}
         self.semantic = {"Id": "c" * 64, "Image": self.peer["image"]}
         self.release = {"ci": {"imageId": "sha256:" + "b" * 64}, "predecessorMigrations": []}
-        old_plan = {"successorImage": {"predecessorMigrations": []}}
+        old_plan = {"successorImage": {"migrations": []}}
         return_plan = {"sequence": 39, "old": self.semantic["Id"]}
         result = {"readiness": "UP", "ingress": "VERIFIED", "probe": "C_PROBE_PASSED"}
         archive = {"result": mandate.digest(result),
@@ -72,4 +72,10 @@ class SemanticT2Base(unittest.TestCase):
     def test_refuses_different_semantic_generation(self):
         self.semantic["Id"] = "9" * 64
         with self.assertRaisesRegex(mandate.Held, "SEMANTIC_T2_RETURN_ARCHIVE_DRIFT"):
+            self.handoff()
+
+    def test_refuses_release_baseline_other_than_archived_image_migrations(self):
+        # The archived forward plan stores the admitted image under successorImage.migrations.
+        self.release["predecessorMigrations"] = [{"name": "V1__init.sql", "sha256": "0" * 64}]
+        with self.assertRaisesRegex(mandate.Held, "PREDECESSOR_MIGRATIONS_CHANGED"):
             self.handoff()

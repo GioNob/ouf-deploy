@@ -127,7 +127,7 @@ class Cutover:
         predecessor = read(self.root / first["run"] / "plan")
         need(first["plan"] == digest(predecessor) and "successorImage" in predecessor
              and inventory(spec["predecessorMigrations"]) ==
-             inventory(predecessor["successorImage"]["predecessorMigrations"]),
+             inventory(predecessor["successorImage"]["migrations"]),
              "PREDECESSOR_MIGRATIONS_CHANGED")
         profile = semantic_profile(self.supervisor(40)["semanticIngress"]["profile"])
         need(profile == semantic_profile(stage["profile"]) and profile["image"] == old["Image"]
