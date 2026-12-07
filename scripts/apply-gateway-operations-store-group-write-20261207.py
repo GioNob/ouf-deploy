@@ -159,8 +159,9 @@ def account_record(user, gid):
     import pwd
 
     account = pwd.getpwnam(user)
-    need(account.pw_uid != 0 and gid in os.getgrouplist(user, account.pw_gid),
-         'PROBE_USER_NOT_NONROOT_GROUP_MEMBER')
+    # The probe joins the store group as a supplementary group, exactly like a
+    # container started with groupAdd: host membership is not required.
+    need(account.pw_uid != 0, 'PROBE_USER_ROOT')
     return dict(uid=account.pw_uid, primaryGid=account.pw_gid)
 
 

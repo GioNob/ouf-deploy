@@ -12,7 +12,7 @@ L'autorità usa il database SQLite operativo esistente. Configurare il suo `inst
 | `--unit` | `ouf-gateway-authority-mandates-probe.service`, `ouf-gateway-etcd-probe.service`, `ouf-gateway-operational-collector.service`. Ripetere l'opzione con l'intero elenco se l'installazione differisce. |
 | `--store-gid` | GID letto dalla directory. Se indicato, il valore è verificato prima di procedere. |
 | `--systemctl`, `--timeout` | `/usr/bin/systemctl`, 45 secondi per comando |
-| `--probe-user` | Account locale non root, membro del gruppo dello store e diverso dai proprietari delle voci verificate. |
+| `--probe-user` | Account locale non root, diverso dai proprietari delle voci verificate (per esempio `nobody`). La prova lo aggiunge al gruppo dello store come gruppo supplementare, come fa `groupAdd` per il container: non serve che ne sia membro sull'host. |
 | `--journal` | Nuovo file in una directory privata root già esistente. Conservare il journal `0600` sul nodo. |
 
 Ogni unità selezionata deve gestire la sola `StateDirectory` dello store con UID e GID corrispondenti. L'apply sospende l'operazione in presenza di ACL estese sullo store, link simbolici o file SQLite con più hard link. Questi casi richiedono la verifica locale dei permessi prima di autorizzare il cambio.
