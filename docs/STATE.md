@@ -1,5 +1,13 @@
 # Stato corrente OUF
 
+## Sprint 03/task-gw-store-perm · D4 Gateway T2
+
+Preparato l'apply governato per l'accesso di gruppo allo store operativo
+esistente. Il candidato conserva la preimmagine per il ritorno e verifica
+i valori caricati da systemd e l'accesso con un account del gruppo.
+La verifica su un nodo Linux con systemd resta da eseguire.
+[Procedura operatore](OUF_GATEWAY_OPERATIONS_STORE_GROUP_WRITE_20261207.md)
+
 ## Sprint 03/task-sem2-activate · procedura per il 7 dicembre
 
 Preparata la procedura Semantic #75 → T2 su R3 40 → 41 con ritorno 42.

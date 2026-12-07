@@ -1171,3 +1171,9 @@ nel run `47710221103`. V5 usa `reboot` per il setup e `verify` insieme a
 con uno skip e 8 test V5, compresa la verifica dei comandi del runbook.
 La qualifica in VM del candidato resta pendente.
 [Runbook V5](OUF_VLINE_ACTIVATION_20261206.md#preflight-in-sola-lettura) · [Registro](../releases/storage-functional-status-20261107.json)
+
+## 7 dicembre 2026 · D4 Gateway T2 · scrittura di gruppo sullo store
+
+Preparato il candidato locale con verifica delle impostazioni systemd e
+ritorno alla preimmagine. La qualifica sul nodo Linux resta pendente.
+[Procedura](OUF_GATEWAY_OPERATIONS_STORE_GROUP_WRITE_20261207.md) · [Registro](../releases/storage-functional-status-20261107.json)
