@@ -181,7 +181,7 @@
     "runAttempt": 1,
     "artifactId": 15615130528,
     "zipSha256": "e6d43cde2639fa718866945a5c4556321afcfc6253566b44fdef8455e89d840c",
-    "imageId": "sha256:c93490a735399a943c925ac4acf9254642137e2e745819f40001aacb8db723cf",
+    "imageId": "sha256:9547616726d58082423162ee7e6abaac8e0813e534b3fc6c6bdfed49b3460600",
     "artifactPrefix": "gateway-authority-image"
   }
 }
