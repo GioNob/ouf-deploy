@@ -8,7 +8,7 @@ def replace(raw, old, new):
     return raw.replace(old, new)
 
 
-def variant(sources):
+def variant(sources, *, release=False):
     result = dict(sources)
     compose = 'tools/semantic_provider_r3/compose.py'
     issuer = 'scripts/issue-semantic-provider-operation-authorization.py'
@@ -76,4 +76,37 @@ def variant(sources):
     for path, changes in edits.items():
         for old, new in changes:
             result[path] = replace(result[path], old, new)
+    if release:
+        # Share the pinned D-115 upgrade checks with historical adoption. Keep
+        # live Docker and registry checks in the upgrade controller.
+        raw = result[upgrade]
+        start = b"        selected = head['authorization']['roles']\n"
+        end = b'        adapter_frames(args, files, change, mode, previous)\n'
+        if raw.count(start) != 1 or raw.count(end) != 1:
+            raise ValueError('D-115 upgrade verification anchor drift')
+        block = (start + raw.split(start, 1)[1].split(end, 1)[0]).decode('ascii')
+        checks = replace(block.encode(), 'D115.verify_forward_acceptance(verifier, settings, files)',
+                         'verify_acceptance(verifier, settings, files)').decode('ascii')
+        helper = ('def verify_adapter_publication(head, previous, old_cfg, cfg, '
+                  'mode, mandates, settings, files, reader, *,\n'
+                  '                               verify_acceptance=D115.verify_forward_acceptance):\n'
+                  + '\n'.join(line[4:] for line in checks.splitlines()) + '\n'
+                  "        b1 = C.document(files['adapterB1'])\n"
+                  "        prior = reader.bound(b1['previousAcceptance'])\n"
+                  "        require(sha(prior) == previous['acceptanceSha256'], D115.DRIFT)\n"
+                  "        prior_signature = reader.bound(b1['previousAcceptanceSignature'])\n"
+                  "        verify_acceptance(verifier, settings, {\n"
+                  "            'acceptance': prior, 'adapterAcceptanceSignature': prior_signature,\n"
+                  "        })\n"
+                  '    return incoming, outgoing, south\n\n\n')
+        raw = replace(raw, block,
+            '        incoming, outgoing, south = verify_adapter_publication(\n'
+            '            head, previous, old_cfg, cfg, mode, mandates, settings, files, reader)\n')
+        result[upgrade] = replace(raw, 'def adapter_frames(', helper + 'def adapter_frames(')
+        result[issuer] = replace(result[issuer],
+            '        write_once(output_fd, "result.json", canonical(result))',
+            '        if T2.INPUT in plan and T2.SNAPSHOT + T2.RUNTIME in composed["inputHashes"]:\n'
+            '            result["semanticPeer"] = {"cid": plan[T2.INPUT]["containerId"],\n'
+            '                                      "inputsSha256": args.inputs_sha256}\n'
+            '        write_once(output_fd, "result.json", canonical(result))')
     return result

@@ -1,4 +1,6 @@
 scripts/g3-window.py
+scripts/semantic-t2-r3-book.py
+scripts/semantic_t2_book_sources.py
 tools/semantic_g3_window/__init__.py
 tools/semantic_g3_window/cli.py
 tools/semantic_g3_window/controllers.py
@@ -79,3 +81,5 @@ tools/semantic_cohort_admission/cohort-draft/tools/semantic_provider_peer_bindin
 tools/semantic_cohort_admission/cohort-draft/tools/semantic_provider_preexec.py
 tools/semantic_cohort_admission/cohort-draft/tools/semantic_provider_preexec_native.py
 tools/semantic_lease_recovery/materialize_southbound_lease_refresh_v2.py
+ops/vps/r3-semantic-t2.sh.in
+scripts/pin-semantic-t2-a2.py

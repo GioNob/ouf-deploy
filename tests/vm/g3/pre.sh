@@ -15,8 +15,12 @@ case "$1" in
         exec python3 -I -B /var/lib/g3-vm/quota_window_vm.py pre > pre.json ;;
     adapter-switch-*)
         if [[ "$1" == adapter-switch-semantic-t2 ]]; then
-            cp -R -- semantic-t2-books semantic-t2-delivery semantic-t2-executor /var/lib/g3-vm/
-            chmod -R go-w /var/lib/g3-vm/semantic-t2-{books,delivery,executor}
+            cp -R -- semantic-t2-books semantic-t2-delivery /var/lib/g3-vm/
+            chmod -R go-w /var/lib/g3-vm/semantic-t2-{books,delivery}
+        fi
+        if [[ "$1" == adapter-switch-semantic-t2 || "$1" == adapter-switch-semantic-release-forward ]]; then
+            cp -R -- semantic-t2-executor /var/lib/g3-vm/
+            chmod -R go-w /var/lib/g3-vm/semantic-t2-executor
         fi
         cp -R -- adapter-switch-controllers adapter-switch-inputs adapter-switch-sources adapter-switch-g2-sources /var/lib/g3-vm/
         chmod -R go-rwx /var/lib/g3-vm/adapter-switch-controllers

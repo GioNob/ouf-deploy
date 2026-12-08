@@ -84,14 +84,14 @@ def check_book_family(raw, op, version, expected, manifests):
     # declares its own manifest and inserts an exact operation and sequence.
     quota_pins = re.findall(rb"^OUF_R3_QUOTA_MANIFEST_SHA256=([0-9a-f]{64})$", raw, re.M)
     family = ("t2" if t2_marker in lines else "quota" if quota_marker in lines or quota_pins else None)
-    check(family == expected, "RUNBOOK_FAMILY_DRIFT")
+    check(family == (expected.partition("-")[0] if expected else None), "RUNBOOK_FAMILY_DRIFT")
     if family == "t2":
         entry = ('exec "$python" -I -B scripts/semantic-t2-r3-book.py --site "$site" '
                  f'--site-sha256 "$site_sha256" {version} {op} "$@"').encode("ascii")
         check(not quota_pins and quota_marker not in lines
               and [line for line in lines if line.startswith(b'exec ')] == [entry],
               "RUNBOOK_SEQUENCE_DRIFT")
-        check(re.findall(rb"^manifest=([0-9a-f]{64})$", raw, re.M) == [manifests["t2"]],
+        check(re.findall(rb"^manifest=([0-9a-f]{64})$", raw, re.M) == [manifests[expected]],
               "SEMANTIC_T2_BOOK_DELIVERY_DRIFT")
     elif family == "quota":
         entry = b'exec "$python" -I -B scripts/semantic-provider-quota-r3-book.py "$@"'
@@ -162,18 +162,18 @@ def inspect(profile):
     check(29 <= last <= 256, "RUNBOOK_SET_REQUIRED")  # R3 authorization.MAX_CHAIN
     quota_window = "r3QuotaBooks" in cfg
     check(not quota_window or "semanticT2Base" in cfg, "R3_QUOTA_BASE_REQUIRED")
-    manifests = {}
-    families = {}
+    manifests, families = {}, {}
+    legacy_last, release_versions = last, set()
     if "semanticT2Base" in cfg:
         base = cfg["semanticT2Base"]
-        receipts = {"wrapper", "upgradeReceipt", "startReceipt", "d042"}
-        stamps = {"authoritySha256", "returnArchiveSha256"}
-        check(isinstance(base, dict) and set(base) - {"books"} == receipts | stamps | {"volatileSource"}
-              and "nextSuccessorImage" in cfg and (last == 44 if quota_window else last in (42, 43)), "SEMANTIC_T2_PROFILE")
-        check(all(isinstance(base[key], str) and re.fullmatch("[0-9a-f]{64}", base[key])
-                  for key in stamps), "SEMANTIC_T2_PROFILE")
-        for key in receipts:
-            binding = base[key]
+        receipts, stamps = {"wrapper", "upgradeReceipt", "startReceipt", "d042"}, {"authoritySha256", "returnArchiveSha256"}
+        check(isinstance(base, dict) and set(base) - {"books", "releases"} == receipts | stamps | {"volatileSource"}
+              and "nextSuccessorImage" in cfg, "SEMANTIC_T2_PROFILE")
+        helper = types.ModuleType("semantic_t2_install_books")
+        exec(compile(blob("tools/privileged_executor/semantic_t2_install_books.py"), helper.__name__, "exec"), vars(helper))
+        legacy_last, release_versions = helper.validate(
+            cfg, roles, last, stamps, families, manifests, check, safe, book_file, delivery_pin)
+        for binding in (base[name] for name in receipts):
             check(isinstance(binding, dict) and set(binding) == {"path", "sha256"}
                   and isinstance(binding["path"], str) and Path(binding["path"]).is_absolute()
                   and isinstance(binding["sha256"], str)
@@ -193,7 +193,7 @@ def inspect(profile):
                 book_file(books[name], "SEMANTIC_T2_BOOK_BINDING")
             manifests["t2"] = delivery_pin(books, "SEMANTIC_T2_BOOK_DELIVERY")
             families[41] = "t2"
-            if last == 42:
+            if legacy_last == 42:
                 families[42] = "t2"
     if quota_window:
         books = cfg["r3QuotaBooks"]
@@ -201,8 +201,8 @@ def inspect(profile):
         book_file(books["python"], "R3_QUOTA_PYTHON_BINDING")
         manifests["quota"] = delivery_pin(books, "R3_QUOTA_BOOK_DELIVERY")
         families.update({43: "quota", 44: "quota"})
-    issue_end = 42 if "semanticT2Base" in cfg and last >= 43 else last + 1
-    issue_versions = (*range(28, issue_end), *((43, 44) if quota_window else ()))
+    issue_end = 42 if "semanticT2Base" in cfg and legacy_last >= 43 else legacy_last + 1
+    issue_versions = release_versions | set(range(28, issue_end)) | ({43, 44} if quota_window else set())
     expected = {f"{op}-{version}" for op in ops for version in (issue_versions if op in ("issue", "upgrade") else range(27, last + 1))}
     check(roles == expected, "RUNBOOK_SET_REQUIRED")
     for role in sorted(roles):

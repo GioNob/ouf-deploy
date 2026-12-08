@@ -86,7 +86,7 @@ class Cutover:
             if "semanticT2Base" in self.cfg and self.authorization_version() == 40:
                 head = 40
             else:
-                head = self.completed_forward()["head"]
+                head = forward_source_head(self)
         else:
             head = self.original()["head"]
         need(head >= 28, "ACTIVE_RELEASE_MISMATCH")
@@ -103,11 +103,11 @@ class Cutover:
         return read(Path(self.cfg["installRoot"]) / "versions" / str(version) / "supervisor/configuration.json")
 
     def completed_forward(self):
-        need((self.root / "completed-forward").is_file(), "COMPLETED_FORWARD_REQUIRED")
-        pointer = read(self.root / "completed-forward")
-        archive = read(self.root / pointer["run"] / "closed-forward")
-        need(digest(archive) == pointer["archive"], "CLOSURE_POINTER_DRIFT")
-        return archive
+        # Completed forward and restored heads share the durable pointer.
+        return completed_archive(self)
+
+    def adoption_slot(self, version):
+        return self.root / f"adopted-head-{version}"
 
     def semantic_t2_base(self, old, spec):
         """Bind the external adapter switch to the archived Semantic return."""
@@ -158,7 +158,7 @@ class Cutover:
         if key in ("forward", "forward-stage") and not path.exists():
             other = "forward-stage" if key == "forward" else "forward"
             need(not (self.root / other).exists(), "INCOMPLETE_FORWARD_PUBLICATION")
-            return self.completed_forward()["pointers"][key]
+            return completed_pointer(self.completed_forward(), key)
         return read(path)
 
     def owner(self, direction):
@@ -382,8 +382,8 @@ class Cutover:
         permit(rows, self.req["queue"], rows)
         frame = {k: first[k] for k in ("old", "original", "networks", "template", "head", "authority", "installed")}
         frame.update({k: first[k] for k in ("originalNetworkingConfig", "semanticDns") if k in first})
-        if self.forward and "successorImage" in first:
-            frame["successorImage"] = first["successorImage"]
+        if self.forward:
+            frame.update({key: first[key] for key in ("successorImage", "predecessorImage") if key in first})
         sequence = version + 1 if self.forward else version
         for op in ("start", "probe", *(("issue", "upgrade") if self.forward else ())):
             self.books.binding(op, sequence)
@@ -426,9 +426,9 @@ class Cutover:
         pointers = archive["pointers"]
         need(set(pointers) == set(keys) and all(not (self.root / key).exists()
              or read(self.root / key) == pointers[key] for key in keys), "CLOSURE_POINTER_DRIFT")
-        save(self.root / marker, {"run": stage.name, "archive": digest(archive)}, replace=True)
-        for key in keys:
-            pointer = self.root / key
+        for name, closure in closure_records(stage, archive, marker):
+            save(self.root / name, closure, replace=True)
+        for pointer in (self.root / key for key in keys):
             if pointer.exists():
                 pointer.unlink()
                 store.sync_dir(self.root)
@@ -460,11 +460,11 @@ class Cutover:
                  and staged["cid"] == plan["old"] and staged["parent"] == digest(plan),
                  "RETURN_COMPLETION_UNPROVEN")
             saved_cid = None if "createdFrom" in plan or "beforeCreate" in plan else plan["source"]
-            save(path, {"pointers": pointers, "result": digest(result), "failedCid": saved_cid})
+            save(path, return_archive(self, pointers, plan, staged, result, saved_cid))
         archive = read(path)
         need(archive["result"] == digest(read(stage / "result")), "CLOSURE_RESULT_DRIFT")
         completed = self.root / "completed-forward"
-        if completed.exists() and self.completed_forward()["pointers"]["forward"] == archive["pointers"]["forward"]:
+        if supersedes_forward_archive(self, completed, archive):
             completed.unlink()
             store.sync_dir(self.root)
         self.retire(stage, archive, ("forward", "forward-stage", "return", "return-stage"), "last-closed")
@@ -786,25 +786,25 @@ class Cutover:
             need(version == source_head, "EXPECTED_SOURCE_HEAD")
             profile = semantic_profile(self.cfg["originalProfile"])
             old = self.engine.inspect(self.name)
-            spec = self.cfg.get("successorImage")
+            spec, baseline, adopted = self.cfg.get("successorImage"), {}, None
             if self.next_release and version == 40 and "semanticT2Base" in self.cfg:
                 spec = self.cfg.get("nextSuccessorImage")
                 need(spec, "SUCCESSOR_IMAGE_PROFILE")
                 profile = self.semantic_t2_base(old, spec)
             elif self.next_release:
                 archive = self.completed_forward()
-                previous = read(self.root / archive["pointers"]["forward-stage"]["run"] / "stage")
+                adopted = adopted_head(self, version, archive) if archive["head"] != version else None
                 profile = semantic_profile(self.supervisor(version)["semanticIngress"]["profile"])
-                source_plan = read(self.root / archive["pointers"]["forward"]["run"] / "plan")
+                previous = read(base_stage(self, archive) / "stage")
                 spec = self.cfg.get("nextSuccessorImage")
-                need(archive["pointers"]["forward"]["plan"] == digest(source_plan)
-                     and archive["head"] == version and previous["profile"] == profile and spec
-                     and previous["cid"] == old["Id"]
-                     and spec["ci"]["imageId"] != profile["image"], "NEXT_RELEASE_BASELINE_DRIFT")
-                predecessor = source_plan.get("successorImage")
-                need(predecessor and predecessor["ci"]["imageId"] == profile["image"], "NEXT_RELEASE_BASELINE_DRIFT")
-                need(inventory(spec["predecessorMigrations"]) == inventory(predecessor["migrations"]),
-                     "PREDECESSOR_MIGRATIONS_CHANGED")
+                need(spec and previous["profile"] == profile
+                     and previous["cid"] == old["Id"] and profile["image"] != spec["ci"]["imageId"],
+                     "NEXT_RELEASE_BASELINE_DRIFT")
+                predecessor = archived_image(self, archive)
+                need(predecessor and profile["image"] == predecessor["ci"]["imageId"], "NEXT_RELEASE_BASELINE_DRIFT")
+                prior_migrations = inventory(predecessor["migrations"])
+                need(prior_migrations == inventory(spec["predecessorMigrations"]), "PREDECESSOR_MIGRATIONS_CHANGED")
+                baseline = next_release_fields(self.cfg, version, spec, predecessor, adopted)
             binding = installation_dns(self.cfg)
             request, target = prepare(old, profile, worker_enabled=self.next_release, dns=binding)
             if spec is None:
@@ -812,7 +812,7 @@ class Cutover:
             self.ready(old["Id"], profile, self.engine.process(old["Id"], profile, "APPLICATION_RUNNING"))
             probe_preflight = self.probe_preflight(version, old["Id"])
             nets = {k: v["NetworkID"] for k, v in old["NetworkSettings"]["Networks"].items()}
-            frame = {"old": old["Id"], "request": request, "networks": nets, "original": profile,
+            frame = {**baseline, "old": old["Id"], "request": request, "networks": nets, "original": profile,
                      "probePreflight": probe_preflight, "template": profile_template(old), "target": target, "source": old["Id"], "previous": profile}
             if binding is not None:
                 check_compatibility(self.cfg, old, binding)
@@ -891,7 +891,7 @@ class Cutover:
                 if "quotaReturn" in frame and str(error) in ("RUNBOOK_HELD", "R3_HEAD_DRIFT"):
                     raise Held("RETURN_HEAD_DRIFT") from None
                 raise
-            observation = r3["observation"]
+            observation = verify_source_observation(r3["observation"], adopted if self.forward else None)
             if "quotaReturn" in frame:
                 # The read-only start proposal authenticates the installed signed chain.
                 need(observation["authorization"]["sha256"] == frame["quotaReturn"]["head"]
@@ -916,12 +916,12 @@ class Cutover:
                 "authority": self.authority(), "stop": r3 if kind == "stop" else None, "queue": rows,
                 "sourceEpoch": self.observe(frame["source"], frame["previous"], sup)}
 
-    def source_probe(self, books):
-        if self.next_release and not (self.source_head == 40 and "semanticT2Base" in self.cfg):
-            archive = self.completed_forward()
-            need(archive["head"] == self.source_head, "PROBE_SOURCE_HEAD_DRIFT")
-            books.probe_source = self.issuing_run(archive["pointers"]["forward-stage"]["run"])
-        return books
+    def source_probe(self, books: Books):
+        return bind_source_probe(self, books)
+
+    def adopt_external_head(self, path, approved=None):
+        """Review or record the signed external head as the next release base."""
+        return apply_external_adoption(self, path, approved)
 
     def probe_preflight(self, version, cid):
         home = Journal(self.path / "probe-preflight").path
@@ -964,7 +964,7 @@ class Cutover:
         self.verify_composed_return(plan)
         need(version == self.current_version() and plan["authority"] == self.authority()
              and plan["profileSha256"] == digest(self.cfg), "PLAN_DRIFT")
-        direction = self.req["direction"]
+        direction = checked_stage_direction(self, plan, version)
         if "forwardOwner" in plan:
             need(self.pointer("forward") == plan["forwardOwner"], "TRANSACTION_SUPERSEDED")
         if "resume" in plan:
@@ -2453,7 +2453,7 @@ def retry_probe(self, review, accept):
         # The C book reserves one plan per HOME. Reobserve under a separate
         # HOME when closing from a saved result, without running a C apply.
         reader = Books(self.cfg, Journal(self.path / "probe-readback").path, guard=self.window_guard)
-        reader.probe_source = self.books.probe_source
+        copy_probe_source(reader, self.books)
         readback = reader.call("probe", plan["head"])
         probe_retry_check(self, origin, frozen, readback)
         need(readback["observation"] == book["observation"], "PROBE_RETRY_PLAN_DRIFT")
@@ -2893,3 +2893,210 @@ def install_cert_renewal(req, review, root, trusted_book):
     need(result.returncode == 0 and result.stdout.splitlines()[-1:] == [f"{status} {commit}".encode()],
          "CERT_RENEWAL_INSTALL_UNPROVEN")
     return dict(status=status, commit=commit, digest=req["digest"], review=review)
+
+
+def base_stage(self, archive):
+    key = "return-stage" if "restoredImage" in archive else "forward-stage"
+    return self.root / archive["pointers"][key]["run"]
+
+
+def adopted_head(self, version, archive):
+    path = self.adoption_slot(version)
+    need(path.is_file(), "EXTERNAL_HEAD_ADOPTION_REQUIRED")
+    receipt = read(path)
+    plan = receipt["plan"]
+    need(receipt["planSha256"] == digest(plan) and plan["archive"] == digest(archive)
+         and plan["installation"] == digest(self.cfg)
+         and plan["authority"] == self.authority() and plan["origin"] == version,
+         "EXTERNAL_HEAD_ADOPTION_DRIFT")
+    adoption_slots_free(self, version)
+    return receipt
+
+
+def adoption_slots_free(self, version):
+    versions = Path(self.cfg["installRoot"]) / "versions"
+    need(self.authorization_version() == version
+         and all(not os.path.lexists(versions / str(n)) for n in (version + 1, version + 2)),
+         "ADOPTION_RELEASE_SEQUENCE_OCCUPIED")
+
+
+def external_head_plan(self, evidence):
+    need(not any((self.root / key).exists()
+                 for key in ("forward", "forward-stage", "return", "return-stage")),
+         "ADOPTION_TRANSACTION_ACTIVE")
+    archive = self.completed_forward()
+    version = self.current_version()
+    need(version > archive["head"], "ADOPTION_EXTERNAL_HEAD_REQUIRED")
+    self.bind_return(version + 1)
+    self.bind_return(version + 2)
+    adoption_slots_free(self, version)
+    stage = base_stage(self, archive)
+    issuing = self.issuing_run(stage.name)
+    approved = self.approved_issue(issuing, read(issuing / "stage"), archive["head"])
+    old = read(stage / "stage")
+    authority = self.authority()
+    verified = self.books.adopt(version, evidence, approved["payloadSha256"])
+    need(verified["origin"] == version and verified["installRoot"] == self.cfg["installRoot"]
+         and verified["cid"] == old["cid"] and verified["peer"] == old["profile"]
+         and len(verified["steps"]) == version - archive["head"]
+         and self.authority() == authority, "EXTERNAL_HEAD_ADOPTION_DRIFT")
+    adoption_slots_free(self, version)
+    return {**verified, "archive": digest(archive), "installation": digest(self.cfg),
+            "authority": authority, "evidence": evidence}
+
+
+def apply_external_adoption(self, path, approved=None):
+    evidence = {"path": str(path),
+                "sha256": hashlib.sha256(trusted(path, private=True).read_bytes()).hexdigest()}
+    plan = external_head_plan(self, evidence)
+    stamp = digest(plan)
+    if approved is None:
+        return {"status": "ADOPTION_PLAN_READY", "planSha256": stamp,
+                "origin": plan["origin"], "headSha256": plan["headSha256"],
+                "steps": plan["steps"]}
+    need(approved == stamp, "APPROVED_ADOPTION_DRIFT")
+    receipt = {"status": "EXTERNAL_HEAD_ADOPTED", "planSha256": stamp, "plan": plan}
+    history = self.root / f"adoption-{stamp}"
+    if history.exists():
+        need(read(history) == receipt, "EXTERNAL_HEAD_ADOPTION_DRIFT")
+    else:
+        save(history, receipt)
+    slot = self.adoption_slot(plan["origin"])
+    if not slot.exists() or read(slot) != receipt:
+        save(slot, receipt, replace=True)
+    return {"status": receipt["status"], "origin": plan["origin"], "receipt": digest(receipt)}
+
+
+def forward_source_head(self):
+    archive = self.completed_forward()
+    head = archive["head"]
+    if self.cfg.get("semanticT2Base", {}).get("releases"):
+        version = self.current_version()
+        if version > head:
+            adopted_head(self, version, archive)
+            return version
+    return head
+
+
+def completed_archive(self):
+    path = self.root / "completed-forward"
+    need(path.is_file(), "COMPLETED_FORWARD_REQUIRED")
+    pointer = read(path)
+    restored = pointer.get("restored", False)
+    name = "closed-transaction" if restored else "closed-forward"
+    archive = read(self.root / pointer["run"] / name)
+    need(digest(archive) == pointer["archive"], "CLOSURE_POINTER_DRIFT")
+    if restored:
+        head = Path(self.cfg["installRoot"]) / "authorization" / f"{archive['head']}.json"
+        need(hashlib.sha256(trusted(head, private=True).read_bytes()).hexdigest()
+             == archive["headSha256"], "SIGNED_PAYLOAD_DRIFT")
+    return archive
+
+
+def completed_pointer(archive, key):
+    need("restoredImage" not in archive, "ACTIVE_FORWARD_REQUIRED")
+    return archive["pointers"][key]
+
+
+def closure_records(stage, archive, marker):
+    closure = {"run": stage.name, "archive": digest(archive)}
+    yield marker, closure
+    if "restoredImage" in archive:
+        yield "completed-forward", {**closure, "restored": True}
+
+
+def return_archive(self, pointers, plan, staged, result, saved_cid):
+    archive = {"pointers": pointers, "result": digest(result), "failedCid": saved_cid}
+    original = self.original()
+    if "predecessorImage" in original and plan["sequence"] == original["head"] + 2:
+        issuing = self.issuing_run(pointers["return-stage"]["run"])
+        issued_stage = read(issuing / "stage")
+        issued = self.approved_issue(issuing, issued_stage, plan["sequence"])
+        need(result["probe"] == "C_PROBE_PASSED" and issued_stage["cid"] == staged["cid"]
+             and issued_stage["profile"] == staged["profile"] == original["original"],
+             "RETURN_COMPLETION_UNPROVEN")
+        archive.update(head=plan["sequence"], headSha256=issued["payloadSha256"],
+                       restoredImage=original["predecessorImage"])
+    return archive
+
+
+def supersedes_forward_archive(self, completed, archive):
+    return ("restoredImage" not in archive and completed.exists()
+            and self.completed_forward()["pointers"]["forward"] == archive["pointers"]["forward"])
+
+
+def archived_image(self, archive):
+    if "restoredImage" in archive:
+        return archive["restoredImage"]
+    source = archive["pointers"]["forward"]
+    plan = read(self.root / source["run"] / "plan")
+    need(source["plan"] == digest(plan), "NEXT_RELEASE_BASELINE_DRIFT")
+    return plan.get("successorImage")
+
+
+def next_release_fields(cfg, version, spec, predecessor, adopted):
+    fields = {"externalHeadAdoption": digest(adopted)} if adopted else {}
+    release = cfg.get("semanticT2Base", {}).get("releases", {}).get(str(version))
+    if release:
+        site = read(store.bound(release["site"]))
+        need(site["image"] == spec["ci"]["imageId"], "SEMANTIC_T2_RELEASE_SITE_DRIFT")
+        fields["predecessorImage"] = {"ci": {"imageId": predecessor["ci"]["imageId"]},
+                                      "migrations": predecessor["migrations"]}
+    return fields
+
+
+def verify_source_observation(observation, adopted):
+    if adopted:
+        need(observation["authorization"]["sha256"] == adopted["plan"]["headSha256"],
+             "EXTERNAL_HEAD_ADOPTION_DRIFT")
+    return observation
+
+
+def bind_source_probe(self, books):
+    if not self.next_release or (self.source_head == 40 and "semanticT2Base" in self.cfg):
+        return books
+    archive = self.completed_forward()
+    version = self.source_head
+    if archive["head"] == version:
+        books.probe_source = self.issuing_run(base_stage(self, archive).name)
+    else:
+        receipt = read(self.adoption_slot(version))
+        need(receipt["plan"]["archive"] == digest(archive)
+             and receipt["plan"]["origin"] == version, "PROBE_SOURCE_HEAD_DRIFT")
+        books.probe_inputs = receipt["plan"]["inputs"]
+    return books
+
+
+def checked_stage_direction(self, plan, version):
+    if self.forward and "externalHeadAdoption" in plan:
+        receipt = adopted_head(self, version, self.completed_forward())
+        need(digest(receipt) == plan["externalHeadAdoption"], "EXTERNAL_HEAD_ADOPTION_DRIFT")
+    return self.req["direction"]
+
+
+def copy_probe_source(reader, books):
+    reader.probe_source = books.probe_source
+    reader.probe_inputs = books.probe_inputs
+
+
+def prepare_entry_environment():
+    os.umask(0o077)
+    os.chdir("/")
+    os.environ.clear()
+    os.environ.update(PATH="/usr/sbin:/usr/bin:/sbin:/bin", LC_ALL="C")
+
+
+def adopt_cli(root, args):
+    import fcntl
+
+    plan = len(args) == 3 and args[:2] == ["adopt", "plan"]
+    apply = len(args) == 4 and args[:2] == ["adopt", "apply"] and hex64(args[3])
+    need(plan or apply, "ROOT_ADOPTION_ARGUMENTS")
+    cfg = read(root / "profile.json")
+    with trusted(root / "lock", private=True).open("rb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        request = {"run": "adoption-observations", "release": "next", "direction": "forward",
+                   "phase": "plan"}
+        controller = Cutover(cfg, root / "state", request)
+        result = controller.adopt_external_head(Path(args[2]), args[3] if apply else None)
+    print(json.dumps(result, separators=(",", ":")))

@@ -40,6 +40,8 @@ KEY_REF = "vm-adapter-switch"
 WAITING = "SEMANTIC_PROVIDER_R3_UPGRADED_WAITING"
 ISSUED = "SEMANTIC_PROVIDER_OPERATION_AUTHORIZATION_ISSUED"
 SEMANTIC_T2 = "adapter-switch-semantic-t2"
+SEMANTIC_RELEASE = {"adapter-switch-semantic-release-forward",
+                    "adapter-switch-semantic-release-return"}
 CONTAINERD_CASES = {"adapter-switch-mountpoints", SEMANTIC_T2}
 
 
@@ -756,6 +758,11 @@ def exercise(case, details, check, sequence):
         from adapter_switch_semantic_t2 import exercise as semantic_t2
 
         semantic_t2(forward, native, authority, retained["originalSemanticCid"], image_name, head, live, details, check)
+    if case in SEMANTIC_RELEASE:
+        from adapter_switch_semantic_release import exercise as semantic_release
+
+        semantic_release(case, forward, native, authority, retained["originalSemanticCid"],
+                         image_name, head, live, details, check)
     if quota:
         from adapter_switch_quota import qualify_after_switch
 
@@ -805,8 +812,9 @@ def main(phase, case):
             WORK.mkdir(mode=0o700)
             shutil.copyfile(ROOT / "adapter-switch-commit", WORK / "baseline-commit")
             containerd = case in CONTAINERD_CASES
-            configure_baseline(case == "adapter-switch-retained-quota", details, sequence=sequence, containerd=containerd,
-                               semantic_t2=case == SEMANTIC_T2)
+            configure_baseline(
+                case == "adapter-switch-retained-quota", details, sequence=sequence,
+                containerd=containerd, semantic_t2=case == SEMANTIC_T2 or case in SEMANTIC_RELEASE)
             if containerd:
                 check("D115-D042-CONTAINERD")
             check(f"D115-{sequence}-SIGNED")

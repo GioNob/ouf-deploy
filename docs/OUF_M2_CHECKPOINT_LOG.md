@@ -1200,3 +1200,76 @@ sulla 42 della finestra Gateway #152. La 43 seleziona il southbound quota e
 la 44 riusa il southbound e l’acceptance della 42. A2 conserva i ruoli della
 finestra adapter e aggiunge i book quota sigillati. Restano da qualificare
 le prove Linux, VM e native dell’intera finestra. [Report](OUF_D107_V42_REPORT.md)
+
+## 8 dicembre 2026 · adozione A2 di una testa R3 avanzata
+
+Il candidato locale lega al digest approvato la catena firmata, gli indici
+dei passaggi adapter o quota e il peer Semantic in esercizio. Dopo l'apply
+la ricevuta privata A2 abilita il rilascio dalla testa verificata. I book
+storici 41/42 si ricostruiscono dai blob pubblicati. Restano la qualifica
+nel guest G3 e il preflight di sito. [Procedura](OUF_SEMANTIC_T2_RELEASE_ANY_ORIGIN.md)
+
+## 8 dicembre 2026 · correzioni della review Semantic T2
+
+L'adozione riusa il confronto del runtime D-115 e la verifica distaccata
+dell'acceptance B1. Il ritorno richiede la ricevuta N+1 con CID, indice e
+digest firmato della stessa finestra. A2 archivia la N+2 come nuova base
+applicativa dopo la sonda C. L'installer lega l'immagine al sito della
+coppia configurata più recente. Nelle dieci suite del giro 2 passano
+370 casi, con 14 skip. [Procedura](OUF_SEMANTIC_T2_RELEASE_ANY_ORIGIN.md)
+
+## 8 dicembre 2026 · mandato D-115 all'emissione
+
+L'adozione usa l'`issuedAt` firmato di ciascuna acceptance per verificare
+il mandato storico. Il controller D-115 live usa l'orologio corrente.
+Le fixture con ledger e firme Ed25519 coprono scadenza, validità e revoca.
+Un test A2 copre il rifiuto dell'immagine difforme prima dello stop.
+Nelle dieci suite del giro 2 passano 375 test, con 14 skip.
+[Procedura](OUF_SEMANTIC_T2_RELEASE_ANY_ORIGIN.md)
+
+## 8 dicembre 2026 · ripristino del modulo sigillato dei mandati
+
+`mandates.py` coincide byte per byte con `fca9eb25`. Il book T2
+verifica entrambe le acceptance D-115 all'emissione con il ledger e
+l'autenticatore pubblici, respingendo anche un'emissione futura o una
+modifica del ledger durante la verifica. Le 22 prove della suite
+`test_semantic_t2_any_origin` passano. La selezione estesa delle regressioni
+chiude con 411 prove superate e 41 skip, dopo il rilancio del caso workflow
+con PyYAML locale. Passano i contratti della sonda C, owner v2, renewal e
+v5.1. Le prove native Linux restano fuori dalla verifica locale.
+Il coordinatore rigenera i book 43/44 dopo il commit sorgente.
+[Procedura](OUF_SEMANTIC_T2_RELEASE_ANY_ORIGIN.md)
+
+## 8 dicembre 2026 · correzioni CI della PR #307
+
+Il lock A2 torna alla riga 54 e il test di parità del messaggio pubblico
+passa. In G3 la VM 24 si fermava all'import di `mandate` perché il preflight
+non copiava la libreria A2 già inclusa nel pacchetto. La VM 25 si fermava
+in `prepare` perché il book passava un `Path` al validatore della custodia.
+Il preflight ora copia la libreria per il caso forward e il book passa la
+stringa del sito al validatore esistente. Passano il test locale della
+copia e degli import isolati, la suite del harness G3 e quella Semantic
+T2 any-origin. La suite no-delta conferma anche la parità del messaggio
+JSON malformato. Restano i quattro fallimenti di `DEP_58LO_03` già
+presenti nella CI e la qualifica completa nei due guest.
+
+## 8 dicembre 2026 · parità A2 e pin del socket G3
+
+`DEP_58LO_03` passa su `fca9eb25`. I quattro scarti del run della
+PR #307 seguivano modifiche della PR alle posizioni protette. Il candidato
+rispetta i riferimenti già fissati dal test. Le VM 24 e 25 hanno rifiutato
+il sito per il percorso Docker della fixture, durante adozione e prepare
+rispettivamente. Il sito ora usa il percorso pubblicato dall'ingress.
+Passano parità no-delta (41, uno skip Linux), Semantic T2 (23) e
+harness G3 (76, uno skip Linux). La qualifica dei due guest resta pendente.
+
+## 8 dicembre 2026 · parità del journal A2
+
+Il tracciatore delle interruzioni registrava `pipeline.publish_closure`
+al posto di `pipeline.Cutover.retire` per i marker `completed-forward` e
+`last-closed`. `Cutover.retire` torna a pubblicare i record nello stesso
+ordine. Passano `DEP_58LO_03` e le 18 prove portabili della matrice su
+Windows. Il caso con Engine isolato resta da eseguire su Linux.
+Passano anche no-delta, Semantic T2 any-origin e il harness G3.
+Il test V-Line del blocco `apply` trova un argomento `n` in più per il
+`\n` letterale già presente nella procedura di rilascio a `d4cfe617`.

@@ -270,6 +270,8 @@ def stage_suite(suite, destination, *, deliver_g3=False, window_inputs=False, ad
         stage_adapter_switch(destination, quota=adapter_switch == "adapter-switch-retained-quota")
     if adapter_switch == SEMANTIC_T2.split('/')[1]:
         stage_semantic_t2(destination)
+    if adapter_switch == "adapter-switch-semantic-release-forward":
+        stage_semantic_t2_executor(destination)
     if window_inputs:
         sys.path[:0] = [str(ROOT.parents[1]), str(ROOT.parent)]
         try:

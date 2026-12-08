@@ -101,6 +101,8 @@ jobs:
           - g3/adapter-switch-retained-quota
           - g3/adapter-switch-mountpoints
           - g3/adapter-switch-semantic-t2
+          - g3/adapter-switch-semantic-release-forward
+          - g3/adapter-switch-semantic-release-return
           - g3/window-native-stage
           - g3/window-native-signed
           - g3/window-reboot-post-cas

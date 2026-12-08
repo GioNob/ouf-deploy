@@ -45,14 +45,14 @@ def issued_probe_inputs(home, install_root, version):
     return {"C_R3_INPUTS": path, "C_R3_INPUTS_SHA256": issued_inputs_sha256(path)}
 
 
-def semantic_t2_probe_inputs(home, install_root, version):
+def semantic_t2_probe_inputs(home, install_root, version, *, site=None):
     work = home / f"semantic-t2-{version}"
     metadata = read(work / "metadata.json")
     head = read(Path(install_root) / "authorization" / f"{version}.json")
     need(head["sequence"] == version and metadata["issuedAt"] == head["issuedAt"],
          "C_R3_ISSUANCE_UNPROVEN")
     path = str(work / "inputs.json")
-    return {"C_R3_INPUTS": path, "C_R3_INPUTS_SHA256": issued_inputs_sha256(path)}
+    return bound_t2_probe_inputs(path, metadata, site)
 
 
 def issued_inputs_sha256(path):
@@ -83,7 +83,7 @@ def issued_inputs_sha256(path):
 class Books:
     def __init__(self, cfg, home, *, guard=None):
         self.cfg, self.home = cfg, home
-        self.probe_source = None
+        self.probe_source, self.probe_inputs = None, None
         self.guard = guard
 
     def binding(self, op, version):
@@ -122,32 +122,32 @@ class Books:
                 raise
         return subprocess.CompletedProcess(command, process.returncode, out)
 
-    def call(self, op, version, approved=None, *, observe_stopped=False):
-        # A2's Semantic pipeline has a plan/apply digest protocol. D-107 uses
-        # the root operator controller with its own migration and window inputs.
-        need(op not in ("issue", "upgrade") or not quota_transition(self.cfg, version),
-             "R3_QUOTA_OPERATOR_REQUIRED")
+    def adopt(self, version, evidence, archive_head):
+        return adopt_book(self, version, evidence, archive_head)
+
+    def call(self, op: str, version: int, approved=None, *, observe_stopped=False):
+        need(not (op in ("issue", "upgrade") and quota_transition(self.cfg, version)), "R3_QUOTA_OPERATOR_REQUIRED")
         path = stop_observation_binding(self, op, version, approved, observe_stopped)
         env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": str(self.home), "LC_ALL": "C"}
         if op in ("start", "stop"):
             env["AZIONE"] = op
-        t2_generation = version == 41 or (version == 42 and "start-43" not in self.cfg.get("runbooks", {}))
-        t2 = self.cfg.get("semanticT2Base", {}).get("books") if t2_generation else None
-        if t2 and op in ("issue", "upgrade"):
-            env.update(OUF_R3_T2_DELIVERY=t2["delivery"], OUF_R3_T2_PYTHON=str(bound(t2["python"])),
-                       OUF_R3_T2_PYTHON_SHA256=t2["python"]["sha256"], OUF_R3_T2_SITE=str(bound(t2["site"])),
-                       OUF_R3_T2_SITE_SHA256=t2["site"]["sha256"])
-        if op == "start" and (version == 40 or t2_generation) and "semanticT2Base" in self.cfg:
-            base = self.cfg["semanticT2Base"]
-            env.update(OUF_R3_D042_RESULT=str(bound(base["d042"])),
-                       OUF_R3_D042_SHA256=base["d042"]["sha256"],
-                       OUF_R3_VOLATILE_SOURCE=base["volatileSource"])
+        base = self.cfg.get("semanticT2Base")
+        t2_generation = legacy_t2_generation(self.cfg, version)
+        release = semantic_t2_release(self.cfg, version)
+        t2 = release or (base.get("books") if base and t2_generation else None)
+        if op in ("issue", "upgrade") and t2:
+            env.update(semantic_t2_env(t2))
+        volatile = release or (base if version == 40 or t2_generation else None)
+        if op == "start" and volatile:
+            env.update(OUF_R3_D042_RESULT=str(bound(volatile["d042"])),
+                       OUF_R3_D042_SHA256=volatile["d042"]["sha256"],
+                       OUF_R3_VOLATILE_SOURCE=volatile["volatileSource"])
         if op == "probe":
             for key in ("C_R3_INPUTS", "C_R3_INPUTS_SHA256", "C_INSTALLATION_PROFILE",
                         "C_INSTALLATION_PROFILE_SHA256"):
                 env[key] = self.cfg["probe"][key]
-            read_inputs = semantic_t2_probe_inputs if t2 and self.probe_source else issued_probe_inputs
-            inputs = read_inputs(self.probe_source or self.home, self.cfg["installRoot"], version)
+            # Each selected release owns the inputs used for its probe.
+            inputs = selected_probe_inputs(self, version, t2, release)
             need(self.probe_source is None or inputs, "C_R3_ISSUANCE_UNPROVEN")
             env.update(inputs)
             env["C_PROBE_STATE"] = str(self.home / f".ouf-c-probe-v{version}-state")
@@ -283,3 +283,62 @@ def book_command(path, argv):
         # waits for commands such as sudo that close nonstandard descriptors.
         return ["/bin/bash", "-c", '/bin/bash "$@"; exit $?', "ouf-a2-book", str(path), *argv]
     return ["/bin/bash", str(path), *argv]
+
+
+def semantic_t2_env(books):
+    return {"OUF_R3_T2_DELIVERY": books["delivery"],
+            "OUF_R3_T2_PYTHON": str(bound(books["python"])),
+            "OUF_R3_T2_PYTHON_SHA256": books["python"]["sha256"],
+            "OUF_R3_T2_SITE": str(bound(books["site"])),
+            "OUF_R3_T2_SITE_SHA256": books["site"]["sha256"]}
+
+
+def adopt_book(self, version, evidence, archive_head):
+    books = self.cfg.get("semanticT2Base", {}).get("releases", {}).get(str(version))
+    need(books, "ADOPTION_RELEASE_BOOK_REQUIRED")
+    path = self.binding("issue", version + 1)
+    env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": str(self.home), "LC_ALL": "C",
+           **semantic_t2_env(books)}
+    args = ["adopt-plan", str(evidence["path"]), evidence["sha256"], archive_head]
+    result = self.invoke(path, args, env, None)
+    try:
+        row = json.loads(result.stdout)
+    except ValueError:
+        raise Held("ADOPTION_BOOK_UNPROVEN") from None
+    if result.returncode:
+        reason = row.get("reason", "")
+        code = reason if re.fullmatch(r"[A-Z0-9_]{1,100}", reason) else "ADOPTION_BOOK_UNPROVEN"
+        raise Held(code)
+    need(row["status"] == "SEMANTIC_T2_ADOPTION_VERIFIED", "ADOPTION_BOOK_UNPROVEN")
+    return row
+
+def semantic_t2_release(cfg, version):
+    releases = cfg.get("semanticT2Base", {}).get("releases", {})
+    matches = [books for origin, books in releases.items() if version - int(origin) in (1, 2)]
+    need(len(matches) <= 1, "SEMANTIC_T2_RELEASE_BOOK_OCCUPIED")
+    return matches[0] if matches else None
+
+
+def bound_t2_probe_inputs(path, metadata, site):
+    digest = issued_inputs_sha256(path)
+    if site:
+        need(metadata["siteSha256"] == site["sha256"] and metadata["inputsSha256"] == digest,
+             "C_R3_ISSUANCE_UNPROVEN")
+    return {"C_R3_INPUTS": path, "C_R3_INPUTS_SHA256": digest}
+
+
+def legacy_t2_generation(cfg, version):
+    registered = cfg.get("runbooks", {})
+    return version == 41 or (version == 42 and ("issue-42" in registered or "start-43" not in registered))
+
+
+def selected_probe_inputs(books, version, t2, release):
+    root = books.cfg["installRoot"]
+    if books.probe_inputs:
+        location = bound(books.probe_inputs)
+        return {"C_R3_INPUTS": str(location), "C_R3_INPUTS_SHA256": books.probe_inputs["sha256"]}
+    if release:
+        site = read(bound(release["site"]))
+        return semantic_t2_probe_inputs(Path(site["custody"]), root, version, site=release["site"])
+    read_inputs = semantic_t2_probe_inputs if t2 and books.probe_source else issued_probe_inputs
+    return read_inputs(books.probe_source or books.home, root, version)
