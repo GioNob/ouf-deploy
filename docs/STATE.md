@@ -1,5 +1,15 @@
 # Stato corrente OUF
 
+## Sprint 03 · R-081 / D-129
+
+Il candidato locale A2 gestisce il rinnovo del lease nei plan di stop e
+nel preflight della sonda C. Un nuovo dispatch può sostituire i puntatori
+di uno stop con una ricevuta a zero effetti verificata. L'adozione root
+lega l'eventuale ricevuta al proprio digest. Il profilo di Semantic può
+abilitare il lotto di revisione nel CREATE. Restano da verificare la
+qualifica su Linux e il collegamento al kit operatore.
+[Procedura](OUF_SEMANTIC_T2_RELEASE_ANY_ORIGIN.md)
+
 ## Sprint 03 · rilascio Semantic T2 da una testa avanzata
 
 Il candidato locale aggiunge l'adozione esplicita in A2 delle teste R3

@@ -109,8 +109,8 @@ def inspect(profile):
     required = {"runner", "repository", "repositoryId", "environmentId", "reviewerIds", "branch", "commit",
                 "environment", "installRoot", "leaseJournal", "socket", "roleCids", "roleTables", "originalProfile",
                 "retainedName", "failedName", "readinessPort", "runbooks", "probe", "queue", "modules"}
-    optional = {"successorImage", "nextSuccessorImage", "gateway", "runnerName", "semanticDatabase",
-                "semanticBackendAliases", "fingerprintKeyFile", "sourceApiQuota", "semanticT2Base", "r3QuotaBooks"}
+    optional = {"successorImage", "nextSuccessorImage", "gateway", "runnerName", "semanticDatabase", "semantic",
+                "semanticBackendAliases", "fingerprintKeyFile", "sourceApiQuota", "semanticT2Base", "r3QuotaBooks", "r3RenewalWaitSeconds"}
     check(required <= set(cfg) <= required | optional and all(type(cfg[k]) is int and cfg[k] > 0 for k in ("repositoryId","environmentId"))
           and type(cfg["readinessPort"]) is int and 0 < cfg["readinessPort"] < 65536, "INSTALL_PROFILE_FIELDS")
     check(re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", cfg["repository"]) and cfg["branch"]

@@ -1289,3 +1289,13 @@ Linux), harness G3 (76, uno skip Linux) e book Semantic T2 (5). La corsa
 no-delta ha dato 40 passaggi, uno skip Linux e un errore
 `DEP_58LO_03` sul primo diff. Il controllo delle righe protette passa
 nella riesecuzione sul diff corretto. La prova del guest G3 resta pendente.
+
+## 8 dicembre 2026 · R-081 / D-129
+
+Il candidato locale A2 attende le pubblicazioni del lease quando il
+preflight intercetta un rinnovo. Un rifiuto dello stop prima degli effetti
+consente la rilettura del piano entro la sostanza approvata. Il dispatch
+successivo verifica la ricevuta a zero effetti e ottiene la propria
+approvazione. La procedura registra anche il riuso della ricevuta di
+installazione come base A2 e il binding del flag del lotto Semantic al
+CREATE e all'impronta R3. [Procedura](OUF_SEMANTIC_T2_RELEASE_ANY_ORIGIN.md)

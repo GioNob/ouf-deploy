@@ -6,6 +6,14 @@ import re
 
 
 def validate(cfg, roles, last, stamps, families, manifests, check, safe, book_file, delivery_pin):
+    wait = cfg.get("r3RenewalWaitSeconds", 15)
+    check(type(wait) is int and 1 <= wait <= 60, "R3_RENEWAL_WAIT_PROFILE")
+    semantic = cfg.get("semantic", {})
+    check(type(semantic) is dict and semantic.keys() <= {"reviewBatch"}, "SEMANTIC_REVIEW_BATCH_PROFILE")
+    if "reviewBatch" in semantic:
+        batch = semantic["reviewBatch"]
+        check(type(batch) is dict and batch.keys() == {"enabled"} and type(batch["enabled"]) is bool,
+              "SEMANTIC_REVIEW_BATCH_PROFILE")
     base = cfg["semanticT2Base"]
     quota_window = "r3QuotaBooks" in cfg
     releases = base.get("releases", {})

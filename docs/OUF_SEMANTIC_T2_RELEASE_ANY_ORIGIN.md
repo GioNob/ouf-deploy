@@ -82,6 +82,52 @@ corrispondere alla coppia R3 correntemente selezionata. Il pin riporta
 i precedenti hash, commit di artefatto e commit di sorgente. L'installer
 ricava i percorsi dei ruoli al momento dell'installazione.
 
+### Ripartire dalla base A2 installata
+
+Custodire lo stdout completo dell'apply di `install-ouf-a2.py` in un
+file privato. La ricevuta comprende il manifest con il digest approvato
+e termina con `OUF_A2_INSTALLED`. Verificare il digest del manifest con
+quello approvato e conservare lo SHA-256 dei byte della ricevuta.
+Per partire da quella base, sostituire `--draft` nel comando di pin
+con questi argomenti ed eseguirlo nel perimetro root della stessa installazione.
+
+```bash
+--installed-receipt "$installer_apply_receipt" \
+--installed-receipt-sha256 "$installer_apply_receipt_sha256" \
+--installed-profile "$installed_a2_profile"
+```
+
+Il pin rilegge il profilo indicato nel manifest e ne verifica impronta
+e modo. Se il manifest contiene un HMAC, usa la stessa chiave di
+impronta dell'installer nel perimetro root. Una ricevuta senza esito
+positivo o un profilo cambiato richiedono la ricevuta dell'ultimo apply
+riuscito. Il profilo prodotto rimane una bozza privata da installare
+con il consueto plan/apply. Usare `--draft` per comporre variazioni
+intenzionali del profilo, ad esempio un nuovo pin di immagine.
+
+### Abilitare il lotto di revisione Semantic
+
+Nel profilo A2 da installare, impostare `semantic.reviewBatch.enabled`
+al booleano desiderato.
+
+```json
+{
+  "semantic": {
+    "reviewBatch": {
+      "enabled": true
+    }
+  },
+  "r3RenewalWaitSeconds": 15
+}
+```
+
+Il preflight segnala `SEMANTIC_REVIEW_BATCH_NOT_CONFIGURED` se manca il
+parametro. In quel caso il lotto è spento. Controllare `reviewBatch`
+nel piano e `OUF_SEM_REVIEW_BATCH_ENABLED` in `request.Env` prima
+dell'apply. L'impronta R3 della configurazione Semantic comprende
+`Config.Env` e la verifica al gate confronta l'ambiente risultante con
+il CREATE approvato. Il ritorno usa il CID e l'ambiente originali.
+
 ## Preparare la finestra
 
 1. Verificare la testa firmata, il wrapper installato e l'archivio della
@@ -151,6 +197,12 @@ e le evidenze Flyway. La ricevuta autorizza la partenza da `N` e
 fornisce l'indice di quella testa alla sonda C. Se cambia la catena o il
 profilo A2, serve un nuovo plan/apply sulla situazione verificata.
 
+Se i puntatori forward appartengono a un tentativo con una ricevuta
+`stop-no-effect` verificabile, il plan di adozione mostra
+`noEffectDispatch` con il run e il digest della prova. Approvare il
+nuovo digest di adozione che include tale prova. Una transazione con
+effetti o con esito incerto resta bloccata.
+
 ## Ordine con il cutover applicativo A2
 
 Seguire l'ordine del [cutover del 7 dicembre](OUF_SEMANTIC_T2_ACTIVATION_20261207.md).
@@ -176,6 +228,27 @@ con il nome previsto. Dopo l'approvazione di `sign`, A2 usa i book
 usare il recupero del cutover sulla testa `N`. Se firma, installazione
 o switch restano parziali, custodire i claim e riconciliare i journal
 prima di un altro dispatch.
+
+### Ripartire dopo uno stop senza effetti
+
+Il preflight della sonda C attende una pubblicazione `LEASE_READY` e
+ripete la lettura se incontra `LEASE_UPDATING`. Impostare
+`r3RenewalWaitSeconds` nel profilo A2 per scegliere una finestra intera
+tra 1 e 60 secondi. Il valore predefinito è 15. Se il lease resta in
+rinnovo fino alla scadenza, il preflight restituisce
+`R3_ORIGIN_NOT_OPERATING`.
+
+Quando A2 registra `stop-no-effect`, conservare il journal e avviare
+un nuovo dispatch con un nuovo plan e una nuova approvazione A2.
+L'esecutore verifica claim, digest, ricevute del book e assenza di
+altri effetti prima di sostituire i puntatori del run fallito.
+Il tentativo precedente e le sue approvazioni restano nel journal.
+Un risultato privo di prova o una richiesta Docker non nulla richiedono
+la riconciliazione prevista dalla procedura A2. Se il coordinatore usa
+un kit con una claim propria, il suo rilascio dipende dall'integrazione
+del kit con la ricevuta A2.
+
+### Chiusura del ritorno
 
 Dopo la verifica di `N+2`, A2 pubblica in `completed-forward` il riferimento
 all'archivio privato del ritorno. L'archivio conserva la testa firmata,

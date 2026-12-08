@@ -554,7 +554,23 @@ class Bootstrap(unittest.TestCase):
             cli("apply", "--plan-sha256", digest)
         self.assertEqual(inst.ENTRY.read_bytes(), b"concurrent update")
         digest = json.loads(cli("plan"))["planSha256"]
-        self.assertIn("OUF_A2_INSTALLED", cli("apply", "--plan-sha256", digest))
+        raw_receipt = cli("apply", "--plan-sha256", digest).encode()
+        manifest, status = raw_receipt.rstrip().rsplit(b"\n", 1)
+        self.assertEqual(status, b"OUF_A2_INSTALLED")
+        self.assertEqual(json.loads(manifest)["planSha256"], digest)
+        receipt = self.path.with_name("installation-receipt.json")
+        receipt.write_bytes(raw_receipt)
+        read_installed = runpy.run_path(str(ROOT / "scripts/pin-semantic-t2-a2.py"))["installed_profile"]
+        receipt_sha = hashlib.sha256(raw_receipt).hexdigest()
+        profile_path = inst.ROOT / "profile.json"
+        profile_bytes = profile_path.read_bytes()
+        self.assertEqual(read_installed(receipt, receipt_sha, profile_path), json.loads(profile_bytes))
+        with self.assertRaisesRegex(ValueError, "^A2_INSTALLATION_RECEIPT_DRIFT$"):
+            read_installed(receipt, "0" * 64, profile_path)
+        profile_path.write_bytes(profile_bytes + b"\n")
+        with self.assertRaisesRegex(ValueError, "^A2_INSTALLATION_RECEIPT_DRIFT$"):
+            read_installed(receipt, receipt_sha, profile_path)
+        profile_path.write_bytes(profile_bytes)
         current = json.loads(cli("plan"))["planSha256"]
         self.assertNotEqual(current, digest)
         with patch.object(os, "replace") as rename:

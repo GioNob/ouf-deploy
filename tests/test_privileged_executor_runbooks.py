@@ -110,7 +110,34 @@ fi
                         book.call("issue", version)
                     launch.assert_not_called()
 
+    def test_preflight_retry_uses_fresh_c_probe_custody(self):
+        lease = self.root / "lease.json"
+        ready = {"state": "LEASE_READY", "leaseAuthorized": True, "epoch": 1}
+        updating = {**ready, "state": "LEASE_UPDATING", "leaseAuthorized": False}
+        self.config["leaseJournal"] = lease
+        cutover = pipeline.Cutover(self.config, self.root, {"direction": "forward", "run": "101"})
+        homes = []
+
+        def call(books, op, version):
+            self.assertEqual((op, version), ("probe", 27))
+            homes.append(books.home)
+            pointer = books.home / ".ouf-c-probe-v27-state"
+            with pointer.open("x", encoding="ascii") as output:
+                output.write("fixture")
+            if len(homes) == 1:
+                raise runbooks.Held("RUNBOOK_HELD")
+            return {"planSha256": STAMP, "secretsRead": 0, "observation": {"semantic": {"containerId": "fixture"}}}
+
+        with patch.object(runbooks, "read", side_effect=[ready, updating, {**ready, "epoch": 2}, ready]), \
+                patch.object(runbooks.time, "sleep"), patch.object(runbooks.Books, "call", autospec=True, side_effect=call):
+            self.assertEqual(cutover.probe_preflight(27, "fixture"), STAMP)
+        self.assertEqual(homes[1].parent, homes[0])
+        self.assertTrue(all((home / ".ouf-c-probe-v27-state").is_file() for home in homes))
+
     def test_round_trip_state_and_work_paths(self):
+        lease = self.root / "lease.json"
+        lease.write_text('{"state":"LEASE_READY","leaseAuthorized":true}', encoding="ascii")
+        self.config["leaseJournal"] = lease
         forward, rollback = [pipeline.Cutover(self.config, self.root, {"direction": direction, "run": run})
                              for direction, run in (("forward", "101"), ("return", "102"))]
         outputs = set()
@@ -452,3 +479,27 @@ class ExternalHeadAdoption(unittest.TestCase):
                                          inputs)
                         again = controller.adopt_external_head(authority, plan["planSha256"])
                         self.assertEqual(again, receipt)
+
+                        transaction = root / "failed-forward"
+                        transaction.mkdir()
+                        stop = {"planSha256": STAMP, "outputDirectory": str(root / "absent")}
+                        failed = {"head": version, "stop": stop}
+                        plan_hash = pipeline.digest(failed)
+                        store.save(transaction / "plan", failed)
+                        store.save(root / "forward", {"run": transaction.name, "plan": plan_hash})
+                        store.save(root / "forward-stage", {"run": transaction.name})
+                        with self.assertRaisesRegex(runbooks.Held, "ADOPTION_TRANSACTION_ACTIVE"):
+                            controller.adopt_external_head(authority)
+                        store.save(transaction / "stop.claim", stop)
+                        reason = "RENEWAL_TIMEOUT"
+                        store.save(transaction / "stop.failure", {"planSha256": pipeline.digest(stop), "reason": reason})
+                        proof = pipeline.stop_no_effect_proof(transaction, failed, reason)
+                        store.save(transaction / "stop-no-effect", proof)
+                        revised = controller.adopt_external_head(authority)
+                        self.assertEqual(revised["noEffectDispatch"],
+                                         {"run": transaction.name, "receipt": pipeline.digest(proof)})
+                        with self.assertRaisesRegex(runbooks.Held, "APPROVED_ADOPTION_DRIFT"):
+                            controller.adopt_external_head(authority, plan["planSha256"])
+                        controller.adopt_external_head(authority, revised["planSha256"])
+                        self.assertTrue((transaction / "stop.claim").is_file())
+                        self.assertTrue((root / "forward").is_file())

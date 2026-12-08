@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import runpy
+import stat
 import subprocess
 import sys
 
@@ -193,10 +194,58 @@ def pins(repo, profile, artifacts, deploy, *, quota=False, adapter_window=False,
     return {**profile, "runbooks": selected}
 
 
+def installed_profile(receipt_path, receipt_sha256, path):
+    reason = "A2_INSTALLATION_RECEIPT_DRIFT"
+    raw = receipt_path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != receipt_sha256:
+        raise Held(reason)
+    manifest, separator, status = raw.rstrip(b"\r\n").rpartition(b"\n")
+    if not separator or status != b"OUF_A2_INSTALLED":
+        raise Held(reason)
+    receipt = json.loads(manifest)
+    spec = receipt["files"]
+    if hashlib.sha256(json.dumps(spec, sort_keys=True, separators=(",", ":")).encode()).hexdigest() != receipt["planSha256"]:
+        raise Held(reason)
+    if not path.is_absolute() or path.resolve(strict=True) != path or path.name != "profile.json":
+        raise Held(reason)
+    approved = spec[str(path)]["after"]
+    if not isinstance(approved, dict) or approved.keys() not in ({"mode", "sha256"}, {"mode", "hmacSha256"}):
+        raise Held(reason)
+    metadata = path.stat()
+    if (not stat.S_ISREG(metadata.st_mode)
+            or (os.name == "posix" and (metadata.st_mode & 0o077 or metadata.st_uid != os.geteuid()))):
+        raise Held(reason)
+    raw = path.read_bytes()
+    mode = stat.S_IMODE(metadata.st_mode)
+    if "hmacSha256" in approved:
+        # Match the installer's private manifest binding. The key stays with
+        # its installed owner and neither it nor the profile goes to stdout.
+        tools = Path(__file__).resolve().parents[1] / "tools/module_release"
+        fingerprints = runpy.run_path(str(tools / "fingerprints.py"))
+        source = path.parent / "lib/module_release/contract.py"
+        files = {path: (raw, mode), source: ((tools / "contract.py").read_bytes(), 0o600)}
+        binding = fingerprints["manifest_binding"](path.parent, files, public_fingerprint, set(), None)
+        current = binding(path, raw, mode)
+    else:
+        current = public_fingerprint(raw, mode)
+    if current != approved:
+        raise Held(reason)
+    return json.loads(raw)
+
+
+def public_fingerprint(raw, mode):
+    return {"sha256": hashlib.sha256(raw).hexdigest(), "mode": oct(mode)}
+
+
 def main():
     parser = Parser(description=__doc__, allow_abbrev=False)
-    for name in ("repo", "draft", "artifacts", "output"):
+    for name in ("repo", "artifacts", "output"):
         parser.add_argument("--" + name, type=Path, required=True)
+    base = parser.add_mutually_exclusive_group(required=True)
+    base.add_argument("--draft", type=Path)
+    base.add_argument("--installed-receipt", type=Path)
+    parser.add_argument("--installed-receipt-sha256")
+    parser.add_argument("--installed-profile", type=Path)
     parser.add_argument("--deploy-commit", required=True)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--adapter-window", action="store_true")
@@ -214,8 +263,13 @@ def main():
             raise Held("PRIVATE_PROFILE_OUTPUT_REQUIRED")
         if (args.origin is None) != (args.release_books is None):
             raise Held("SEMANTIC_T2_RELEASE_PROFILE_REQUIRED")
+        if any((args.installed_receipt is None) != (value is None)
+               for value in (args.installed_receipt_sha256, args.installed_profile)):
+            raise Held("A2_INSTALLATION_RECEIPT_BINDING_REQUIRED")
         books = json.loads(args.release_books.read_bytes()) if args.release_books else None
-        profile = pins(repo, json.loads(args.draft.read_bytes()), json.loads(args.artifacts.read_bytes()),
+        draft = (installed_profile(args.installed_receipt, args.installed_receipt_sha256, args.installed_profile)
+                 if args.installed_receipt else json.loads(args.draft.read_bytes()))
+        profile = pins(repo, draft, json.loads(args.artifacts.read_bytes()),
                        args.deploy_commit, quota=args.quota, adapter_window=args.adapter_window,
                        origin=args.origin, release_books=books)
         data = json.dumps(profile, sort_keys=True, separators=(",", ":")).encode()

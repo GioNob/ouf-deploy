@@ -79,7 +79,7 @@ def check_compatibility(cfg, old, dns):
             need(not uses_omitted_host(admin.list_resources(kind)), "SEMANTIC_DNS_COMPATIBILITY_INCOMPLETE")
 
 
-def prepare(old, profile, successor_image=None, image_config=None, *, worker_enabled=False, dns=None):
+def prepare(old, profile, successor_image=None, image_config=None, *, worker_enabled=False, dns=None, review_batch=None):
     cfg, host = copy.deepcopy(old["Config"]), copy.deepcopy(old["HostConfig"])
     need(old["Image"] == profile["image"] and semantic_configuration(old) == profile["configurationSha256"]
          and old["Name"] == "/" + profile["containerName"], "BASELINE_DRIFT")
@@ -92,7 +92,7 @@ def prepare(old, profile, successor_image=None, image_config=None, *, worker_ena
          "/app/application.jar"] and cfg["User"] == "10001:10001" and not host["AutoRemove"]
          and host["RestartPolicy"]["Name"] == "no" and not host["Privileged"], "GATED_BASELINE")
     expected = copy.deepcopy(old)
-    cfg["Env"][keys.index(WORKER)] = WORKER + "=true"
+    configure_environment(env, keys, review_batch, image_config if successor_image is not None else None)
     if successor_image is not None:
         # The request always carries the gate Entrypoint, so the daemon ignores the image's own.
         need(isinstance(image_config, dict), "IMAGE_CONFIG_REQUIRED")
@@ -362,3 +362,29 @@ def signal_once(engine, journal, cid, profile, generation, deadline=None, *, bef
         return journal.effect("signal", generation, send)
     finally:
         os.close(fd)
+
+
+REVIEW_BATCH = "OUF_SEM_REVIEW_BATCH_ENABLED"
+
+
+def review_batch_enabled(profile):
+    semantic = profile.get("semantic", {})
+    need(type(semantic) is dict and semantic.keys() <= {"reviewBatch"}, "SEMANTIC_REVIEW_BATCH_PROFILE")
+    if "reviewBatch" not in semantic:
+        return None
+    batch = semantic["reviewBatch"]
+    need(type(batch) is dict and batch.keys() == {"enabled"} and type(batch["enabled"]) is bool,
+         "SEMANTIC_REVIEW_BATCH_PROFILE")
+    return batch["enabled"]
+
+
+def configure_environment(env, keys, review_batch, image_config):
+    env[keys.index(WORKER)] = WORKER + "=true"
+    flag = REVIEW_BATCH + ("=true" if review_batch else "=false")
+    if REVIEW_BATCH in keys:
+        env[keys.index(REVIEW_BATCH)] = flag
+        return
+    defaults = (image_config.get("Env") or []) if isinstance(image_config, dict) else []
+    if review_batch is not None or any(entry.partition("=")[0] == REVIEW_BATCH for entry in defaults):
+        # Put the explicit value in the request before Docker image defaults.
+        env.append(flag)

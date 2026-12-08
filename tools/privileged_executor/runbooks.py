@@ -190,7 +190,7 @@ class Books:
     def wait_renewal(self, *, required=True):
         path = trusted(self.cfg["leaseJournal"], private=True)
         previous = path.stat()
-        until = time.monotonic() + 15
+        until = time.monotonic() + renewal_wait_seconds(self.cfg)
         while time.monotonic() < until:
             # The coordinator publishes by atomic replacement. Read the stamp
             # and the authorization from the same file, including across rename.
@@ -198,14 +198,14 @@ class Books:
                 current = os.fstat(stream.fileno())
                 if (current.st_ino, current.st_mtime_ns) != (previous.st_ino, previous.st_mtime_ns):
                     lease = json.load(stream)
-                    if lease["state"] == "LEASE_READY" and lease["leaseAuthorized"] is True:
+                    if lease_ready(lease):
                         return
             time.sleep(.1)
         # A quiet but still-authorized lease did not previously prevent the
         # initial, digest-checked stop (including cleanup after a failed start).
         if not required:
             lease = read(path)
-            if lease["state"] == "LEASE_READY" and lease["leaseAuthorized"] is True:
+            if lease_ready(lease):
                 return
         need(False, "RENEWAL_TIMEOUT")
 
@@ -215,27 +215,27 @@ class RenewalCollision(Exception):
 
 
 def stop(books, version, approved, record):
-    # operate.observe projects the lease to state/leaseAuthorized. Candidate and
-    # supervisor epochs identify live generations (including the Semantic peer).
-    def scope(row):
-        return canonical({k: v for k, v in row.items() if k not in ("outputDirectory", "planSha256")})
+    # The approved scope stays fixed across attempts. The first call uses the
+    # original digest after aligning with a lease publication.
+    approved_scope = stop_scope(approved)
+    books.wait_renewal(required=False)
 
-    current = approved
+    current, submitted = approved, set()
     for attempt in range(3):
         if attempt:
-            # A collision can arrive while the coordinator is still updating.
-            books.wait_renewal()
-            try:
-                current = books.call("stop", version)
-            except Held as error:
-                if str(error) == "R3_HEAD_DRIFT":
-                    raise Held("STOP_REQUIRES_NEW_REVIEW") from error
-                raise
-            need(scope(current) == scope(approved), "STOP_REQUIRES_NEW_REVIEW")
+            # The journal can still be updating after the first apply declines.
+            # Take a ready snapshot before comparing the approved scope.
+            current = replan_stop(
+                books,
+                approved_scope,
+                observe=lambda: books.call("stop", version),
+                acceptable=lambda row: stop_retry_ready(row, submitted),
+            )
+            # Keep each admitted digest in the effect journal.
             record(attempt, current)
-        # Planning can take longer than a renewal period. Align the apply itself
-        # with a fresh LEASE_READY publication, after any delivery and journaling.
-        books.wait_renewal(required=attempt > 0)
+        # Submit the exact plan while its lease observation is fresh.
+        # Keep each submitted digest out of later retries.
+        submitted.add(current["planSha256"])
         try:
             return books.call("stop", version, current["planSha256"])
         except RenewalCollision:
@@ -267,7 +267,7 @@ def stop_quiesced(books, version, proposal):
 def stop_digest_changed(returncode, row):
     requests = row.get("dockerStopRequests")
     return (returncode == 1 and row.get("status") == "HELD"
-            and row.get("reason") == "R3_PLAN_DIGEST_CHANGED" and row.get("doNotRerunApply") is False
+            and retryable_stop_reason(row) and row.get("doNotRerunApply") is False
             and row.get("outputCreated", False) is False and type(requests) is int and requests == 0)
 
 
@@ -342,3 +342,95 @@ def selected_probe_inputs(books, version, t2, release):
         return semantic_t2_probe_inputs(Path(site["custody"]), root, version, site=release["site"])
     read_inputs = semantic_t2_probe_inputs if t2 and books.probe_source else issued_probe_inputs
     return read_inputs(books.probe_source or books.home, root, version)
+
+
+STOP_PLAN_METADATA = ("outputDirectory", "planSha256")
+STOP_LEASE_RENEWAL_FIELDS = ("epoch", "leaseEpoch", "expiresAt", "leaseExpiresAt", "renewal", "renewalObservation")
+STOP_SUPERVISOR_RENEWAL_REASONS = {"RECOVERED", "RENEWAL_RETRY_PENDING", "RENEWED"}
+# Keep complete signed head, candidate (CID, live epoch, image when present,
+# Docker generation), table and supervisor bindings. Future fields also bind
+# by default, including anything added outside the renewal fields below.
+STOP_OBSERVATION_BINDINGS = ("authorization", "configurationSha256", "candidates", "tables", "supervisor")
+
+
+def renewal_wait_seconds(cfg):
+    seconds = cfg.get("r3RenewalWaitSeconds", 15)
+    need(type(seconds) is int and 1 <= seconds <= 60, "R3_RENEWAL_WAIT_PROFILE")
+    return seconds
+
+
+def lease_ready(lease):
+    return lease["state"] == "LEASE_READY" and lease["leaseAuthorized"] is True
+
+
+def stop_observation_scope(observation):
+    stable = {key: observation[key] for key in STOP_OBSERVATION_BINDINGS if key in observation}
+    stable.update({key: value for key, value in observation.items() if key != "lease" and key not in stable})
+    lease = observation["lease"]
+    stable["lease"] = {key: value for key, value in lease.items() if key not in STOP_LEASE_RENEWAL_FIELDS}
+    # Legacy and G3 writers use different authorization bits during the
+    # pending publication. A quiesced, blocked, or invalid lease still binds.
+    if lease["state"] == "LEASE_UPDATING" and type(lease["leaseAuthorized"]) is bool:
+        stable["lease"].update(state="LEASE_READY", leaseAuthorized=True)
+    supervisor = stable.get("supervisor", {})
+    if supervisor.get("state") == "ACTIVE" and supervisor.get("reason") in STOP_SUPERVISOR_RENEWAL_REASONS:
+        stable["supervisor"] = {**supervisor, "reason": "LEASE_RENEWAL"}
+    return stable
+
+
+def stop_scope(row):
+    return canonical({
+        key: stop_observation_scope(value) if key in ("observation", "lastObservation") else value
+        for key, value in row.items() if key not in STOP_PLAN_METADATA
+    })
+
+
+def origin_preflight(books, observe, *, acceptable=None, code="R3_ORIGIN_NOT_OPERATING"):
+    path = books.cfg["leaseJournal"]
+    budget = renewal_wait_seconds(books.cfg)
+    end = None
+    while True:
+        lease = read(path)
+        if lease_ready(lease):
+            try:
+                observation = observe()
+            except Held as error:
+                # Check the owner journal after a failed read as well. A
+                # failure on a stable lease keeps its original diagnosis.
+                current = read(path)
+                if str(error) != "RUNBOOK_HELD" or current == lease:
+                    raise
+                lease = current
+            else:
+                lease = read(path)
+                if lease_ready(lease) and (acceptable is None or acceptable(observation)):
+                    return observation
+        need(lease["state"] in ("LEASE_UPDATING", "LEASE_READY"), code)
+        if end is None:
+            end = time.monotonic() + budget
+        remaining = end - time.monotonic()
+        need(remaining > 0, code)
+        time.sleep(min(.1, remaining))
+        need(time.monotonic() < end, code)
+
+
+def stop_retry_ready(row, submitted):
+    return row["planSha256"] not in submitted and lease_ready(row["observation"]["lease"])
+
+
+def replan_stop(books, approved_scope, observe, acceptable):
+    try:
+        current = origin_preflight(books, observe, acceptable=acceptable, code="RENEWAL_TIMEOUT")
+    except Held as error:
+        if str(error) == "R3_HEAD_DRIFT":
+            raise Held("STOP_REQUIRES_NEW_REVIEW") from error
+        raise
+    need(stop_scope(current) == approved_scope, "STOP_REQUIRES_NEW_REVIEW")
+    return current
+
+
+def retryable_stop_reason(row):
+    return (row.get("reason") == "R3_PLAN_DIGEST_CHANGED"
+            or (row.get("reason") == "R3_HEAD_DRIFT" and row.get("action") == "stop"
+                and all(type(row.get(key)) is int and row[key] == 0 for key in
+                        ("dockerStartRequests", "dockerUpdateRequests", "dockerRestartRequests"))))
