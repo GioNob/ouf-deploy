@@ -148,8 +148,8 @@ def quota_forward(reader, files, receipt, prior, binding):
 
 
 def verify_adopted_acceptance(verifier, settings, files):
-    C.require(verifier.verify_acceptance_at_issuance(
-        files['acceptance'], files['adapterAcceptanceSignature'],
+    C.require(T2.verify_acceptance_at_issuance(
+        verifier, files['acceptance'], files['adapterAcceptanceSignature'],
         settings['issuerRef'], settings['installationRef'], settings['entityRef']) is True,
         'R3_ADAPTER_TRANSITION_ACCEPTANCE_UNPROVEN')
 

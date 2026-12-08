@@ -12,6 +12,9 @@ L'installer verifica l'immagine del book della coppia configurata più
 recente, anche in presenza di pin generici per sequenze successive.
 Il giro 4 verifica il mandato D-115 all'emissione firmata di ciascuna
 acceptance durante l'adozione. Il controller live usa l'orologio corrente.
+Il giro 5 porta la verifica storica nel book T2 e ripristina i byte
+sigillati di `mandates.py` da `fca9eb25`. La rigenerazione dei book 43/44
+spetta al coordinatore dopo il commit sorgente.
 Per il lease kernel di generazione 3 il book si ferma prima della firma.
 [Procedura](OUF_SEMANTIC_T2_RELEASE_ANY_ORIGIN.md)
 

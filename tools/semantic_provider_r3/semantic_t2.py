@@ -2,7 +2,9 @@
 
 from copy import deepcopy
 from pathlib import PurePosixPath
+import re
 
+from tools.semantic_authority_mandates import mandates as M
 from tools.semantic_provider_operation import authorization as A
 from . import adapter_transition as D115, semantic_identity_v25 as S
 
@@ -18,6 +20,50 @@ DRIFT = 'R3_SEMANTIC_T2_BASE_DRIFT'
 PEER = 'R3_SEMANTIC_T2_PEER_DRIFT'
 BOOT_REBIND = 'R3_SEMANTIC_T2_G3_BOOT_REBIND_REQUIRED'
 require, canonical, sha = A.require, A.canonical, A.sha
+
+
+def verify_acceptance_at_issuance(verifier, raw, signature_raw, issuer, installation, entity):
+    """Verify a historical D-115 acceptance during adoption."""
+    issued_at = M.decode(raw, 131072).get('issuedAt')
+    M.require(type(issued_at) is int, 'ACCEPTANCE_ISSUED_AT_REQUIRED')
+    M.require(all(M.identity(value) for value in (issuer, installation, entity)),
+              'EXACT_AUTHENTICATION_SCOPE_REQUIRED')
+    verifier.budget.check()
+    now = M.instant(verifier.clock())
+    M.require(M.instant(issued_at) <= now, 'ACCEPTANCE_ISSUED_IN_FUTURE')
+
+    ledger = M.MandateLedger(verifier.anchor_binding, verifier.ledger_root, installation, entity,
+                            verifier.clock, verifier.budget)
+    ledger.refresh(now)
+    view = ledger.view()
+    M.require(view['anchor']['schema'] == M.B1B2_ANCHOR_SCHEMA, 'EXACT_B1B2_ANCHOR_REQUIRED')
+    snapshot = ledger.snapshot()
+    record = M.decode(signature_raw, 4096)
+    role = 'ARTIFACT_ACCEPTANCE'
+    M.require(set(record) == M.HEADER_FIELDS | {'signature'} and record['schema'] == M.SIGNATURE_SCHEMA
+              and record['algorithm'] == 'Ed25519' and M.identity(record['keyRef'])
+              and (record['role'], record['issuerRef'], record['installationRef'],
+                   record['entityRef'], record['payloadHash']) == (role, issuer, installation, entity, sha(raw))
+              and type(record['signature']) is str and re.fullmatch(r'[0-9a-f]{128}', record['signature']),
+              'EXACT_DETACHED_SIGNATURE_REQUIRED')
+    key_ref = record['keyRef']
+    M.require(key_ref in view['keys'], 'ACTIVE_MANDATE_REQUIRED')
+    mandate = ledger.at(key_ref, issued_at)
+    M.require(role in mandate['roles'] and mandate['state'] == 'ACTIVE'
+              and mandate['notBefore'] <= issued_at < mandate['expiresAt'],
+              'ACCEPTANCE_MANDATE_AT_ISSUANCE_REQUIRED')
+    M.require(not ledger.ever_revoked(key_ref), 'ACCEPTANCE_KEY_REVOKED')
+    M.require(mandate['issuerRef'] == issuer, 'ACTIVE_MANDATE_REQUIRED')
+    signature = bytes.fromhex(record.pop('signature'))
+    verifier.verify(M.signing_bytes(raw, record), bytes.fromhex(mandate['publicKey']), signature)
+
+    finished = M.instant(verifier.clock())
+    M.require(finished >= now, 'MANDATE_CLOCK_REGRESSED')
+    ledger.refresh(finished)
+    M.require(ledger.snapshot() == snapshot, 'MANDATE_LEDGER_CHANGED_DURING_VERIFICATION')
+    M.require(ledger.at(key_ref, issued_at) == mandate, 'ACTIVE_MANDATE_REQUIRED')
+    verifier.budget.check()
+    return True
 
 
 def manifest(files, sources, input_set):

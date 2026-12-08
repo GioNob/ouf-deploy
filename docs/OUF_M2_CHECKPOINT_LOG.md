@@ -1226,3 +1226,16 @@ Le fixture con ledger e firme Ed25519 coprono scadenza, validità e revoca.
 Un test A2 copre il rifiuto dell'immagine difforme prima dello stop.
 Nelle dieci suite del giro 2 passano 375 test, con 14 skip.
 [Procedura](OUF_SEMANTIC_T2_RELEASE_ANY_ORIGIN.md)
+
+## 8 dicembre 2026 · ripristino del modulo sigillato dei mandati
+
+`mandates.py` coincide byte per byte con `fca9eb25`. Il book T2
+verifica entrambe le acceptance D-115 all'emissione con il ledger e
+l'autenticatore pubblici, respingendo anche un'emissione futura o una
+modifica del ledger durante la verifica. Le 22 prove della suite
+`test_semantic_t2_any_origin` passano. La selezione estesa delle regressioni
+chiude con 411 prove superate e 41 skip, dopo il rilancio del caso workflow
+con PyYAML locale. Passano i contratti della sonda C, owner v2, renewal e
+v5.1. Le prove native Linux restano fuori dalla verifica locale.
+Il coordinatore rigenera i book 43/44 dopo il commit sorgente.
+[Procedura](OUF_SEMANTIC_T2_RELEASE_ANY_ORIGIN.md)

@@ -174,13 +174,14 @@ class AnyOrigin(unittest.TestCase):
         cid = ('2' if wrong_peer else '1') * 64
         observed = {'containerId': cid}, {'Id': cid}
         mandates = book['adoption'].__globals__['M']
+        verify_acceptance = T2.verify_acceptance_at_issuance
         if authority is None:
             mandates = Mock()
-            verifier = mandates.MandateAuthenticator.return_value
-            verifier.verify_acceptance_at_issuance.side_effect = lambda raw, *_: not (
-                invalid_signature is not None and raw == rows[invalid_signature][1]['files']['acceptance'])
+            verify_acceptance = Mock(side_effect=lambda verifier, raw, *_: not (
+                invalid_signature is not None and raw == rows[invalid_signature][1]['files']['acceptance']))
         upgrade = self.adoption_upgrade
         with (patch.dict(book['adoption'].__globals__, C=C, U=upgrade, M=mandates),
+              patch.object(T2, 'verify_acceptance_at_issuance', verify_acceptance),
               patch.object(book['I'].V, 'absolute', side_effect=PurePosixPath),
               patch.object(upgrade, 'read_inputs', side_effect=read_inputs),
               patch.object(book['I'], 'native_switch', return_value=native),
@@ -223,7 +224,8 @@ class AnyOrigin(unittest.TestCase):
                     T2.A.OperationDenied, 'R3_ADAPTER_TRANSITION_ACCEPTANCE_UNPROVEN'):
                 self.adoption(2, invalid_signature=sequence - 41)
 
-    def adoption_authority(self, *, not_before=1000, expires_at=2000, revoked_at=None):
+    def adoption_authority(self, *, not_before=1000, expires_at=2000, revoked_at=None,
+                           now=2500, revoke_during_verification=False):
         M = self.book['adoption'].__globals__['M']
         settings = self.C.document(d115.fixture()[1]['files']['settings'])
         scope = {name: settings[name] for name in ('issuerRef', 'installationRef', 'entityRef')}
@@ -252,14 +254,24 @@ class AnyOrigin(unittest.TestCase):
         anchor = {'path': '/fixture/anchor.json', 'sha256': self.C.sha(anchor_raw)}
         (root / 'anchor.json').write_bytes(anchor_raw)
         if revoked_at is not None:
-            (ledger / '1.json').write_bytes(M.canonical({
+            revocation = M.canonical({
                 'schema': M.LEDGER_SCHEMA, 'generation': 1, 'anchor': anchor,
                 'installationRef': scope['installationRef'], 'entityRef': scope['entityRef'],
                 'previousSha256': None, 'issuedAt': revoked_at, 'issuerRef': 'fixture-renewal',
                 'preconditions': dict.fromkeys(M.PRECONDITION_FLAGS, True) |
                     {'evidenceSha256': 'e' * 64},
                 'mandates': [mandate | {'state': 'REVOKED'}],
-            }))
+            })
+            if revoke_during_verification:
+                verify = M.MandateAuthenticator.verify
+
+                def verify_then_revoke(verifier, *args):
+                    verify(verifier, *args)
+                    (ledger / '1.json').write_bytes(revocation)
+
+                self.enterContext(patch.object(M.MandateAuthenticator, 'verify', verify_then_revoke))
+            else:
+                (ledger / '1.json').write_bytes(revocation)
 
         # Adapt POSIX ownership and paths for a portable fixture with real ledger bytes and Ed25519.
         self.enterContext(patch.object(M, 'absolute', side_effect=lambda path: root / Path(path).name))
@@ -268,7 +280,7 @@ class AnyOrigin(unittest.TestCase):
         self.enterContext(patch.object(M, 'private_bytes', side_effect=lambda path, limit=65536:
                                       (root / path.name if path.name == 'anchor.json' else path).read_bytes()))
         self.enterContext(patch.object(M.MandateAuthenticator, 'executable', return_value=openssl))
-        self.enterContext(patch.object(self.adoption_upgrade, 'time', SimpleNamespace(time=lambda: 2500)))
+        self.enterContext(patch.object(self.adoption_upgrade, 'time', SimpleNamespace(time=lambda: now)))
 
         def sign(raw):
             header = {'schema': M.SIGNATURE_SCHEMA, 'algorithm': 'Ed25519', **scope,
@@ -301,6 +313,18 @@ class AnyOrigin(unittest.TestCase):
         authority = self.adoption_authority(revoked_at=1550)
         M = self.book['adoption'].__globals__['M']
         with self.assertRaisesRegex(M.MandateDenied, 'ACCEPTANCE_KEY_REVOKED'):
+            self.adoption(2, authority=authority)
+
+    def test_adoption_denies_an_acceptance_issued_in_the_future(self):
+        authority = self.adoption_authority(now=1499)
+        M = self.book['adoption'].__globals__['M']
+        with self.assertRaisesRegex(M.MandateDenied, 'ACCEPTANCE_ISSUED_IN_FUTURE'):
+            self.adoption(2, authority=authority)
+
+    def test_adoption_denies_a_ledger_change_during_verification(self):
+        authority = self.adoption_authority(revoked_at=1550, revoke_during_verification=True)
+        M = self.book['adoption'].__globals__['M']
+        with self.assertRaisesRegex(M.MandateDenied, 'MANDATE_LEDGER_CHANGED_DURING_VERIFICATION'):
             self.adoption(2, authority=authority)
 
     def selected(self, publication, retained, forward=None):
