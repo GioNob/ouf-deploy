@@ -52,6 +52,35 @@ class ArtifactTests(unittest.TestCase):
         site.reader = SimpleNamespace(bound=lambda binding: raw)
         self.assertEqual(site.image_identity(), receipt)
 
+    def test_v42_receipt_from_grammar_verify_passes_create_gate(self):
+        producer = {"runId": "47901111427", "runAttempt": "1",
+                    "sourceCommit": "22c989bd7caa4c42a918d7a3b538251d8a4d375b",
+                    "sourceRef": "refs/heads/sprint-03/task-r3-adapter-grammar"}
+        gateway = "25b72ca50bda2659dfecffc6f90cd2ffb874081f"
+        build = runpy.run_path(str(SCRIPTS / "build-r3-v40-adapter-image.py"))
+        source = (SCRIPTS / "build-r3-v40-adapter-image.py").read_text(encoding="utf-8")
+        self.assertIn(f"expected = {WINDOW['V42_KEYWORD_TESTS']} if grammar else 44", source)
+        self.assertIn("keyword_result", build)
+        for tests, ok in ((WINDOW["V42_KEYWORD_TESTS"], True), (109, False)):
+            receipt = {
+                "status": "V42_BYTES_VERIFIED", "producer": producer, "sumsSha256": DIGEST,
+                "archiveSha256": DIGEST, "manifestDigest": "sha256:" + DIGEST,
+                "configDigest": "sha256:" + "2" * 64, "diffIds": ["sha256:" + "3" * 64],
+                "imageId": "sha256:" + "2" * 64, "imageIdKind": "config", "tests": tests,
+                "gatewaySourceCommit": gateway, "buildInputsSha256": "4" * 64,
+            }
+            raw = C.canonical(receipt) + bytes([10])
+            site = WINDOW["Window"].__new__(WINDOW["Window"])
+            site.site = {"verifiedImage": {"path": "/private/image-verified.json", "sha256": C.sha(raw)},
+                         "originSequence": 41, "imageProducer": producer,
+                         "gatewaySourceCommit": gateway}
+            site.reader = SimpleNamespace(bound=lambda binding, raw=raw: raw)
+            if ok:
+                self.assertEqual(site.image_identity(), receipt)
+            else:
+                with self.assertRaisesRegex(WINDOW["Held"], "VERIFIED_V42_IMAGE_REQUIRED"):
+                    site.image_identity()
+
     def test_exact_checksums_and_unlisted_payload(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
