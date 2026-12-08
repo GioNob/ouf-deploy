@@ -10,7 +10,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "tools" / name) for name in
@@ -283,3 +283,172 @@ fi
                     runbooks.issued_inputs_sha256(path)
             with patch.dict(directory.__dict__, st_mode=stat.S_IFDIR | 0o777), self.assertRaises(runbooks.Held):
                 runbooks.issued_inputs_sha256(path)
+
+
+class ExternalHeadAdoption(unittest.TestCase):
+    def returned_release(self, *, mismatch=False):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(store, "sync_dir"))
+        self.enterContext(patch.object(store, "trusted", side_effect=lambda path, **_: Path(path)))
+        self.enterContext(patch.object(pipeline, "trusted", side_effect=lambda path, **_: Path(path)))
+        chain = root / "authorization"
+        chain.mkdir()
+        for n in range(1, 47):
+            (chain / f"{n}.json").write_bytes(f"{{\"sequence\":{n}}}".encode())
+            (chain / f"{n}.signature.json").write_bytes(b"fixture signature")
+        cid, replaced = "a" * 64, "b" * 64
+        original = {"containerName": "fixture", "image": "sha256:" + "a" * 64}
+        image = {"ci": {"imageId": original["image"]}, "migrations": ["V1__fixture.sql"]}
+        successor = {"ci": {"imageId": "sha256:" + "b" * 64},
+                     "predecessorMigrations": image["migrations"]}
+        site = root / "site.json"
+        site_image = "sha256:" + "f" * 64 if mismatch else successor["ci"]["imageId"]
+        store.save(site, {"image": site_image})
+        book = root / "book.sh"
+        book.write_bytes(("C=" + "d" * 40 + "\n").encode())
+        book_pin = {"path": str(book), "sha256": hashlib.sha256(book.read_bytes()).hexdigest(),
+                    "sourceCommit": "d" * 40}
+        site_pin = {"path": str(site), "sha256": hashlib.sha256(site.read_bytes()).hexdigest()}
+        cfg = {"installRoot": str(root), "originalProfile": original, "leaseJournal": "fixture",
+               "socket": "fixture", "queue": {}, "roleCids": [], "roleTables": [],
+               "retainedName": "fixture-old", "failedName": "fixture-failed",
+               "runbooks": {f"{op}-{n}": book_pin for n in range(46, 50) for op in runbooks.SUCCESS},
+               "nextSuccessorImage": successor, "semanticT2Base": {"releases": {"46": {"site": site_pin}}}}
+        for directory in (root / "45", root / "46"):
+            directory.mkdir()
+        forward = {"head": 44, "sequence": 45, "old": cid, "original": original,
+                   "predecessorImage": image}
+        returning = {"head": 45, "sequence": 46, "source": replaced, "old": cid}
+        d = pipeline.digest
+        forward_pointer, return_pointer = ({"run": str(n), "plan": d(plan)}
+                                           for n, plan in ((45, forward), (46, returning)))
+        forward_stage, return_stage = {"run": "45"}, {"run": "46"}
+        result = {"worker": "on", "readiness": "UP", "ingress": "VERIFIED", "probe": "C_PROBE_PASSED"}
+        archive = {"head": 45, "pointers": {"forward": forward_pointer, "forward-stage": forward_stage},
+                   "result": d(result)}
+        issue = {"planSha256": STAMP, "payload": {"sequence": 46},
+                 "payloadSha256": hashlib.sha256((chain / "46.json").read_bytes()).hexdigest()}
+        stage = {"parent": d(returning), "cid": cid, "profile": original, "issue": issue}
+        for name, row in {"45/plan": forward, "45/create.receipt": {"result": replaced},
+                          "45/result": result, "45/closed-forward": archive,
+                          "46/plan": returning, "46/stage": stage, "46/result": result,
+                          "46/sign.review": {"request": {"digest": STAMP}},
+                          "46/issue.claim": {"parent": d(stage), "plan": STAMP},
+                          "completed-forward": {"run": "45", "archive": d(archive)},
+                          "return": return_pointer, "return-stage": return_stage}.items():
+            store.save(root / name, row)
+        request = {"run": "return-check", "direction": "return", "release": "next", "queue": "empty"}
+        closure = pipeline.Cutover(cfg, root, request)
+        closure.close_return()
+        closure.close_return()
+        controller = pipeline.Cutover(cfg, root, {**request, "run": "next", "direction": "forward"})
+        auth = {"authorization": {"sequence": 46}, "candidates": {}, "tables": {}}
+        controller.engine = Mock()
+        controller.engine.inspect.side_effect = lambda name, *_: (
+            {"Id": cid, "NetworkSettings": {"Networks": {}}} if name == "fixture" else None)
+        controller.supervisor = Mock(return_value={"coordinator": {"journalPath": "fixture"},
+                                                     "semanticIngress": {"profile": original,
+                                                                         "commands": {"socket": "fixture"}}})
+        controller.ready = controller.check_verified = controller.observe = Mock(return_value={})
+        controller.probe_preflight = Mock(return_value="fixture")
+        controller.queue = Mock()
+        controller.queue.snapshot.return_value = []
+        self.enterContext(patch.object(pipeline, "semantic_profile", side_effect=lambda value: value))
+        self.enterContext(patch.object(pipeline, "prepare", return_value=({}, original)))
+        self.enterContext(patch.object(pipeline, "profile_template", return_value={}))
+        self.enterContext(patch.object(pipeline, "admit", return_value=successor))
+        self.enterContext(patch.object(controller, "prepare_image", return_value=({}, original)))
+        self.enterContext(patch.object(controller, "initial_r3_action", return_value=("stop", {})))
+        self.enterContext(patch.object(controller.books, "call",
+                                       return_value={"installRoot": str(root), "observation": auth}))
+        return controller, image, site, issue
+
+    def test_plan_rejects_the_selected_release_site_image_before_stop(self):
+        controller, _, _, _ = self.returned_release(mismatch=True)
+        with self.assertRaisesRegex(runbooks.Held, "SEMANTIC_T2_RELEASE_SITE_DRIFT"):
+            controller.initial()
+        controller.initial_r3_action.assert_not_called()
+        pipeline.admit.assert_not_called()
+        self.assertFalse((controller.root / "next" / "plan").exists())
+
+    def test_signed_return_46_is_the_application_base_for_the_next_pair(self):
+        controller, image, site, issue = self.returned_release()
+        root, cfg = controller.root, controller.cfg
+        chain = root / "authorization"
+        self.assertEqual(controller.source_head, 46)
+        self.assertEqual(controller.source_probe(controller.books).probe_source, root / "46")
+        plan = controller.initial()
+        self.assertEqual((plan["head"], plan["sequence"]), (46, 47))
+        self.assertEqual(plan["predecessorImage"], image)
+
+        payload = chain / "46.json"
+        original_bytes = payload.read_bytes()
+        payload.write_bytes(original_bytes + b"\n")
+        with self.assertRaisesRegex(runbooks.Held, "SIGNED_PAYLOAD_DRIFT"):
+            _ = controller.source_head
+        payload.write_bytes(original_bytes)
+
+        # A later external head must anchor to the signed return payload and peer.
+        for path in (chain / "47.json", chain / "47.signature.json"):
+            path.write_bytes(b"fixture external head")
+        releases = cfg["semanticT2Base"]["releases"]
+        releases["47"] = releases.pop("46")
+        observed = {"origin": 47, "installRoot": str(root), "cid": plan["old"],
+                    "peer": plan["original"], "steps": [{"sequence": 47}], "headSha256": STAMP}
+        with patch.object(controller.books, "adopt", return_value=observed) as adopt:
+            ready = controller.adopt_external_head(site)
+        self.assertEqual(ready["status"], "ADOPTION_PLAN_READY")
+        self.assertEqual(adopt.call_args.args[-1], issue["payloadSha256"])
+
+    def test_explicit_adoption_selects_external_head_and_its_probe_inputs(self):
+        for version in (42, 44):
+            with self.subTest(version=version), tempfile.TemporaryDirectory() as work:
+                root = Path(work)
+                archive = {"head": 41, "pointers": {"forward-stage": {"run": "101"}}}
+                (root / "101").mkdir()
+                stage = {"cid": "1" * 64, "profile": {"containerName": "fixture"}}
+                cfg = {"installRoot": str(root), "socket": "fixture", "queue": {},
+                       "originalProfile": stage["profile"],
+                       "semanticT2Base": {"releases": {str(version): {}}}}
+                request = {"run": "adoption", "direction": "forward", "release": "next"}
+                authority = Path(root / "proof.json")
+                authority.write_bytes(b"{}")
+                inputs = {"path": str(root / "inputs.json"), "sha256": STAMP}
+                observed = {"origin": version, "installRoot": str(root), "cid": stage["cid"],
+                            "peer": stage["profile"], "steps": list(range(42, version + 1)),
+                            "headSha256": STAMP, "inputs": inputs}
+                denial = "EXTERNAL_HEAD_ADOPTION_REQUIRED"
+                with (patch.object(store, "sync_dir"),
+                      patch.object(store, "trusted", side_effect=lambda path, **_: path),
+                      patch.object(pipeline, "trusted", side_effect=lambda path, **_: path),
+                      patch.object(pipeline.Cutover, "authorization_version",
+                                   return_value=version)):
+                    store.save(root / "101" / "stage", stage)
+                    store.save(root / "101" / "plan", {})
+                    controller = pipeline.Cutover(cfg, root, request)
+                    with (patch.object(controller, "current_version", return_value=version),
+                          patch.object(controller, "authority", return_value=STAMP),
+                          patch.object(controller, "completed_forward", return_value=archive),
+                          patch.object(controller, "bind_return"),
+                          patch.object(controller, "approved_issue",
+                                       return_value={"payloadSha256": STAMP}),
+                          patch.object(controller.books, "adopt", return_value=observed)):
+                        with self.assertRaisesRegex(runbooks.Held, denial):
+                            _ = controller.source_head
+                        plan = controller.adopt_external_head(authority)
+                        self.assertFalse(controller.adoption_slot(version).exists())
+                        with self.assertRaisesRegex(runbooks.Held, "APPROVED_ADOPTION_DRIFT"):
+                            controller.adopt_external_head(authority, "0" * 64)
+                        (root / "versions").mkdir()
+                        occupied = root / "versions" / str(version + 2)
+                        occupied.mkdir()
+                        with self.assertRaisesRegex(runbooks.Held, "ADOPTION_RELEASE_SEQUENCE"):
+                            controller.adopt_external_head(authority, plan["planSha256"])
+                        occupied.rmdir()
+                        receipt = controller.adopt_external_head(authority, plan["planSha256"])
+                        self.assertEqual(receipt["status"], "EXTERNAL_HEAD_ADOPTED")
+                        self.assertEqual(controller.source_head, version)
+                        self.assertEqual(controller.source_probe(controller.books).probe_inputs,
+                                         inputs)
+                        again = controller.adopt_external_head(authority, plan["planSha256"])
+                        self.assertEqual(again, receipt)

@@ -28,6 +28,10 @@ AUTOSTART_ENTRY = "scripts/autostart-semantic-provider-r3.py"
 AUTOSTART_UNIT = "ops/vps/systemd/ouf-semantic-r3-autostart.service"
 PIN = re.compile(r"^C=([0-9a-f]{40})$", re.M)
 FETCH = re.compile(r"^  fetch (\S+) ([0-9a-f]{64})$", re.M)
+HISTORICAL_T2 = {
+    'scripts/semantic-t2-r3-book.py': 'cb02a696066f0cc916f6d6396061714211ea827e',
+    'tools/semantic_provider_r3/semantic_t2.py': '37393b9888a4bdcaa98bd479038793929fdbae2a',
+}
 DELIVERY = re.compile(r"(^[ ]*# BEGIN DELIVERY[^\n]*\n).*?(?=^[ ]*# END DELIVERY$)", re.M | re.S)
 
 # Shared controllers invoked by older books or loaded by filename instead of import.
@@ -275,15 +279,11 @@ def d115_sources(base):
     return stage['candidate_sources']()
 
 
-def semantic_t2_books(base):
-    """Use the same import closure renderer with the sealed D-115 variant."""
+def semantic_t2_delivery(base, additions, *, release=False):
+    """Render a closed delivery over the sealed D-115 variant."""
     variant = runpy.run_path(str(ROOT / 'scripts/semantic_t2_book_sources.py'))['variant']
-    replacements = variant(d115_sources(base))
+    sources = OverlaySources(base, variant(d115_sources(base), release=release) | additions)
     entry = 'scripts/semantic-t2-r3-book.py'
-    additions = (entry, 'tools/semantic_provider_r3/semantic_t2.py')
-    for name in additions:
-        replacements[name] = (ROOT / name).read_bytes().replace(b'\r\n', b'\n')
-    sources = OverlaySources(base, replacements)
     names = ('r3-operate.sh', 'r3-issue-v40.sh', 'r3-upgrade-v40.sh')
     texts = {name: (RUNBOOK_DIR / name).read_text(encoding='utf-8') for name in names}
     rendered = render(sources, texts, extra_entries=(entry,))
@@ -291,13 +291,24 @@ def semantic_t2_books(base):
     manifest_raw = ''.join(f'{digest}  {path}\n' for path, digest in sorted(paths.items())).encode('ascii')
     delivery = {path: sources.read(path) for path in paths}
     delivery['SHA256SUMS'] = manifest_raw
+    return delivery
+
+
+def semantic_t2_books(base):
+    """Render the published T2 books using the two historical Git blobs."""
+    env = {**os.environ, 'GIT_NO_LAZY_FETCH': '1', 'GIT_NO_REPLACE_OBJECTS': '1'}
+    additions = {
+        path: subprocess.check_output(['git', 'cat-file', 'blob', blob], cwd=ROOT, env=env)
+        for path, blob in HISTORICAL_T2.items()
+    }
+    delivery = semantic_t2_delivery(base, additions)
     template = (RUNBOOK_DIR / 'r3-semantic-t2.sh.in').read_text(encoding='utf-8')
     books = {}
     for sequence in (41, 42):
         for operation in ('issue', 'upgrade'):
             name = f'r3-{operation}-v{sequence}.sh'
             books[name] = (template.replace('@SOURCE_COMMIT@', base.revision)
-                           .replace('@MANIFEST_SHA256@', sha256(manifest_raw).hexdigest())
+                           .replace('@MANIFEST_SHA256@', sha256(delivery['SHA256SUMS']).hexdigest())
                            .replace('@SEQUENCE@', str(sequence)).replace('@OPERATION@', operation)).encode('utf-8')
     return books, delivery
 

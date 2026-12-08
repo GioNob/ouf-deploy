@@ -6,11 +6,15 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import subprocess
 import sys
 
 
 OPS = ("start", "stop", "probe", "issue", "upgrade")
+ACTIVATION_BASE = 40
+MAX_CHAIN = 256
+RELEASE_BOOKS = {"delivery", "python", "site", "d042", "volatileSource"}
 ROLES = {f"{op}-{head}": (op, head) for head in (40, 41, 42) for op in OPS
          if head != 40 or op in ("start", "stop", "probe")}
 HISTORICAL = {f"{op}-{head}" for op in OPS
@@ -47,32 +51,107 @@ def commit(repo, value):
     return value
 
 
-def pins(repo, profile, artifacts, deploy, *, quota=False, adapter_window=False):
-    if quota:
+def release_wrapper(body, revision, digest, op, head):
+    wrapper = (body.replace("@SOURCE_COMMIT@", revision).replace("@MANIFEST_SHA256@", digest)
+               .replace("@SEQUENCE@", str(head)).replace("@OPERATION@", op))
+    if op == "issue":
+        wrapper = wrapper.replace(
+            "  1:plan) ;;\n", '  1:plan) ;;\n  4:adopt-plan) ;;\n', 1)
+    return wrapper.encode("ascii")
+
+
+def release_delivery(repo, revision, origin, generator, sources):
+    """Render new dispatches over the existing sealed T2 delivery format."""
+    roles = release_roles(origin)
+    template = "ops/vps/r3-semantic-t2.sh.in"
+    checked = ("scripts/gen_r3_runbook_delivery.py", "scripts/stage-r3-v40-adapter-controllers.py",
+               "scripts/semantic_t2_book_sources.py", "scripts/semantic-t2-r3-book.py",
+               "tools/semantic_provider_r3/semantic_t2.py", template, "ops/vps/r3-operate.sh",
+               "ops/vps/r3-issue-v40.sh", "ops/vps/r3-upgrade-v40.sh")
+    for path in checked:
+        if (repo / path).read_bytes().replace(b"\r\n", b"\n") != sources.read(path):
+            raise Held("SEMANTIC_T2_RELEASE_SOURCE_DRIFT")
+    delivery = generator["semantic_t2_delivery"](
+        sources, {path: sources.read(path) for path in generator["HISTORICAL_T2"]}, release=True)
+    body = sources.read(template).decode("ascii")
+    digest = hashlib.sha256(delivery["SHA256SUMS"]).hexdigest()
+    books = {f"r3-{op}-v{head}.sh": release_wrapper(body, revision, digest, op, head)
+        for op, head in roles.values() if op in ("issue", "upgrade")}
+    return books, delivery
+
+
+def render_release(argv):
+    parser = Parser(allow_abbrev=False)
+    parser.add_argument("--source-commit", required=True)
+    parser.add_argument("--origin", required=True, type=int)
+    parser.add_argument("--books", required=True, type=Path)
+    parser.add_argument("--delivery", required=True, type=Path)
+    args = parser.parse_args(argv)
+    repo = Path(__file__).resolve().parents[1]
+    revision = commit(repo, args.source_commit)
+    books, delivery = args.books.resolve(), args.delivery.resolve()
+    if (books.exists() or delivery.exists() or books.is_relative_to(delivery)
+            or delivery.is_relative_to(books)):
+        raise Held("SEMANTIC_T2_RELEASE_DIRECTORY_REQUIRED")
+    generator = runpy.run_path(str(repo / "scripts/gen_r3_runbook_delivery.py"))
+    with generator["git_sources"](revision) as sources:
+        wrappers, files = release_delivery(repo, revision, args.origin, generator, sources)
+    generator["write_delivery"](delivery, files)
+    generator["write_delivery"](books, wrappers)
+    print(json.dumps({"status": "SEMANTIC_T2_RELEASE_BOOKS_PREPARED",
+                      "sha256": hashlib.sha256(files["SHA256SUMS"]).hexdigest()}))
+    return 0
+
+
+def release_roles(origin):
+    if type(origin) is not int or not ACTIVATION_BASE < origin <= MAX_CHAIN - 2:
+        raise Held("SEMANTIC_T2_RELEASE_ORIGIN_REQUIRED")
+    return {f"{op}-{head}": (op, head) for head in (origin + 1, origin + 2) for op in OPS}
+
+
+def pins(repo, profile, artifacts, deploy, *, quota=False, adapter_window=False,
+         origin=None, release_books=None):
+    base = profile["semanticT2Base"]
+    installed = profile["runbooks"]
+    release = origin is not None
+    if release:
+        roles = release_roles(origin)
+        expected = set(installed)
+        if (not {f"{op}-{origin}" for op in ("start", "stop", "probe")} <= expected
+                or not isinstance(release_books, dict)
+                or set(release_books) != RELEASE_BOOKS):
+            raise Held("SEMANTIC_T2_RELEASE_PROFILE_REQUIRED")
+    elif quota:
         roles, expected = QUOTA_ROLES, ADAPTER_PROFILE_ROLES
     elif adapter_window:
         roles, expected = ADAPTER_ROLES, HISTORICAL | ROLES.keys()
     else:
         roles, expected = ROLES, HISTORICAL
-    if set(artifacts) != set(roles) or set(profile["runbooks"]) != expected:
+    reuse = {role for role, (op, _) in roles.items()
+             if release and role in installed and op in ("start", "stop", "probe")}
+    if not set(roles) - reuse <= set(artifacts) <= set(roles) or set(installed) != expected:
         raise Held("R3_QUOTA_BOOK_SET_REQUIRED" if quota else "SEMANTIC_T2_BOOK_SET_REQUIRED")
-    if set(profile["semanticT2Base"]) - {"books"} != {
+    if set(base) - {"books", "releases"} != {
         "authoritySha256", "returnArchiveSha256", "wrapper", "upgradeReceipt", "startReceipt",
         "d042", "volatileSource",
     } or not profile.get("nextSuccessorImage") or not profile.get("semanticDatabase"):
         raise Held("SEMANTIC_T2_PROFILE_REQUIRED")
-    if profile["commit"] != commit(repo, deploy):
+    if release:
+        commit(repo, profile["commit"])
+    elif profile["commit"] != commit(repo, deploy):
         raise Held("DEPLOY_COMMIT_DRIFT")
-    if quota != ("r3QuotaBooks" in profile):
+    if not release and (quota != ("r3QuotaBooks" in profile) or "releases" in base):
         raise Held("R3_QUOTA_PROFILE_MODE_DRIFT")
-    # The quota draft may come from the installed profile. The installer
+    # The draft may come from the installed profile. The installer
     # derives its own paths from the reviewed roles on each installation.
-    selected = {role: {k: v for k, v in pin.items() if k != "path"} if quota else pin
-                for role, pin in profile["runbooks"].items()}
+    selected = {role: {k: v for k, v in pin.items() if k != "path"} if quota or release else pin
+                for role, pin in installed.items()}
     if adapter_window:
         # D-115 issue and upgrade use the private site-bound books.
         del selected["issue-42"], selected["upgrade-42"]
     for role, (op, head) in sorted(roles.items()):
+        if role not in artifacts:
+            continue
         artifact = commit(repo, artifacts[role])
         name = {"start": "r3-operate.sh", "stop": "r3-operate.sh", "probe": "c-probe.sh"}.get(
             op, f"r3-{op}-v{head}.sh")
@@ -80,9 +159,18 @@ def pins(repo, profile, artifacts, deploy, *, quota=False, adapter_window=False)
             raw = git(repo, "cat-file", "blob", f"{artifact}:ops/vps/{name}")
         except subprocess.CalledProcessError:
             raise Held("RUNBOOK_BLOB_MISSING/" + role) from None
+        if release and op in ("issue", "upgrade"):
+            dispatch = ('exec "$python" -I -B scripts/semantic-t2-r3-book.py --site "$site" '
+                        f'--site-sha256 "$site_sha256" {head} {op} "$@"').encode("ascii")
+            if (dispatch not in raw.splitlines()
+                    or b'# Generated by gen_r3_runbook_delivery.py --semantic-t2.' not in raw):
+                raise Held("SEMANTIC_T2_RELEASE_BOOK_REQUIRED/" + role)
+            if role in selected:
+                raise Held("SEMANTIC_T2_RELEASE_BOOK_OCCUPIED/" + role)
         if b'Generated by gen_r3_runbook_delivery.py --semantic-t2.' in raw:
-            books = profile["semanticT2Base"].get("books")
-            if not isinstance(books, dict) or set(books) != {"delivery", "python", "site"}:
+            books = release_books if release else base.get("books")
+            if not isinstance(books, dict) or set(books) != (
+                    RELEASE_BOOKS if release else {"delivery", "python", "site"}):
                 raise Held("SEMANTIC_T2_BOOK_BINDINGS_REQUIRED")
         if quota and op in ("issue", "upgrade"):
             dispatch = f'set -- {op} {head} "$@"'.encode("ascii")
@@ -93,8 +181,15 @@ def pins(repo, profile, artifacts, deploy, *, quota=False, adapter_window=False)
         if len(src) != 1:
             raise Held("RUNBOOK_SOURCE_PIN_MISSING/" + role)
         source = commit(repo, src[0].decode("ascii"))
-        selected[role] = {"artifactCommit": artifact, "sourceCommit": source,
-                          "sha256": hashlib.sha256(raw).hexdigest()}
+        pin = {"artifactCommit": artifact, "sourceCommit": source,
+               "sha256": hashlib.sha256(raw).hexdigest()}
+        if release and role in selected and selected[role] != pin:
+            raise Held("SEMANTIC_T2_RELEASE_BOOK_OCCUPIED/" + role)
+        selected[role] = pin
+    if release:
+        releases = {**base.get("releases", {}), str(origin): release_books}
+        return {**profile, "commit": commit(repo, deploy), "runbooks": selected,
+                "semanticT2Base": {**base, "releases": releases}}
     return {**profile, "runbooks": selected}
 
 
@@ -106,14 +201,23 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--adapter-window", action="store_true")
     mode.add_argument("--quota", action="store_true", help="extend the adapter-window profile for D-107 roles 43 and 44")
+    mode.add_argument("--origin", type=int, help="append Semantic release books after this head")
+    parser.add_argument("--release-books", type=Path,
+                        help="private bindings for the Semantic release")
     try:
+        if sys.argv[1:2] == ["render"]:
+            return render_release(sys.argv[2:])
         args = parser.parse_args()
         repo = Path(os.fsdecode(git(args.repo, "rev-parse", "--show-toplevel").strip())).resolve()
         output = args.output.resolve()
         if output.is_relative_to(repo):
             raise Held("PRIVATE_PROFILE_OUTPUT_REQUIRED")
+        if (args.origin is None) != (args.release_books is None):
+            raise Held("SEMANTIC_T2_RELEASE_PROFILE_REQUIRED")
+        books = json.loads(args.release_books.read_bytes()) if args.release_books else None
         profile = pins(repo, json.loads(args.draft.read_bytes()), json.loads(args.artifacts.read_bytes()),
-                       args.deploy_commit, quota=args.quota, adapter_window=args.adapter_window)
+                       args.deploy_commit, quota=args.quota, adapter_window=args.adapter_window,
+                       origin=args.origin, release_books=books)
         data = json.dumps(profile, sort_keys=True, separators=(",", ":")).encode()
         with os.fdopen(os.open(output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as stream:
             stream.write(data)

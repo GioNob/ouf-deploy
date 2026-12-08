@@ -215,6 +215,65 @@ class Bootstrap(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "SUCCESSOR_IMAGE_PROFILE"):
             self.inst.inspect(self.path)
 
+    def test_rejects_selected_pair_image_drift_with_later_generic_pins(self):
+        cfg = json.loads(self.path.read_bytes())
+        root = self.path.parent
+
+        def bind(name, value):
+            path = root / name
+            data = json.dumps(value).encode()
+            path.write_bytes(data)
+            return {"path": str(path), "sha256": self.inst.sha(data)}
+
+        manifest = b"fixture manifest\n"
+        (root / "SHA256SUMS").write_bytes(manifest)
+        stamp = self.inst.sha(manifest)
+        proof = bind("evidence.json", {})
+        installed_image = cfg["successorImage"]["ci"]["imageId"]
+        site = bind("site.json", {"schema": "ouf.semantic-provider-r3-t2-book-site.v2",
+                                  "baseAuthorization": bind("44.json", {"sequence": 44}),
+                                  "image": installed_image})
+        books = {"site": site, "python": proof, "delivery": str(root)}
+        custody = dict.fromkeys(("wrapper", "upgradeReceipt", "startReceipt", "d042"), proof)
+        release = {**books, "d042": proof, "volatileSource": str(root)}
+        cfg["semanticT2Base"] = {**custody, "authoritySha256": stamp, "returnArchiveSha256": stamp,
+                                 "volatileSource": str(root), "books": books,
+                                 "releases": {"44": release}}
+        cfg["r3QuotaBooks"] = {"python": proof, "delivery": str(root)}
+        cfg["nextSuccessorImage"] = json.loads(json.dumps(cfg["successorImage"]))
+        generic = cfg["runbooks"]["start-29"]
+        cfg["runbooks"].update({f"{op}-{n}": dict(generic) for n in range(30, 48)
+                                for op in ("start", "stop", "probe")})
+        source = generic["sourceCommit"]
+        template = (ROOT / "ops/vps/r3-semantic-t2.sh.in").read_text(encoding="ascii")
+        for n in (*range(30, 42), 43, 44, 45, 46):
+            for op in ("issue", "upgrade"):
+                pin = dict(generic)
+                if n in (41, 45, 46):
+                    raw = (template.replace("@SOURCE_COMMIT@", source)
+                           .replace("@MANIFEST_SHA256@", stamp)
+                           .replace("@OPERATION@", op).replace("@SEQUENCE@", str(n))).encode()
+                elif n in (43, 44):
+                    raw = (f"C={source}\nOUF_R3_QUOTA_MANIFEST_SHA256={stamp}\n"
+                           "# D-107 entry for the v40 wrappers and the sealed quota books.\n"
+                           f'set -- {op} {n} "$@"\n'
+                           'exec "$python" -I -B scripts/semantic-provider-quota-r3-book.py "$@"\n'
+                           ).encode()
+                else:
+                    raw = None
+                if raw is not None:
+                    pin["sha256"] = self.inst.sha(raw)
+                    self.artifacts[f"{pin['artifactCommit']}:ops/vps/r3-{op}-v{n}.sh"] = raw
+                cfg["runbooks"][f"{op}-{n}"] = pin
+
+        cfg["nextSuccessorImage"]["ci"]["imageId"] = "sha256:" + "a" * 64
+        self.path.write_text(json.dumps(cfg))
+        with self.assertRaisesRegex(ValueError, "SEMANTIC_T2_RELEASE_SITE_DRIFT"):
+            self.inst.inspect(self.path)
+        cfg["nextSuccessorImage"]["ci"]["imageId"] = installed_image
+        self.path.write_text(json.dumps(cfg))
+        self.assertIn(self.inst.ROOT / "books" / "upgrade-46", self.inst.inspect(self.path))
+
     def test_complete_extensions_use_reviewed_blobs(self):
         cfg = json.loads(self.path.read_bytes())
         filenames = {"start": "r3-operate", "stop": "r3-operate", "probe": "c-probe"}

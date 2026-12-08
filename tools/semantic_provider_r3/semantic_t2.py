@@ -1,21 +1,50 @@
-"""Recompose the signed D-115 cohort while selecting the Semantic T2 peer."""
+"""Select the Semantic T2 peer over an authenticated R3 publication."""
+
+from copy import deepcopy
+from pathlib import PurePosixPath
 
 from tools.semantic_provider_operation import authorization as A
 from . import adapter_transition as D115, semantic_identity_v25 as S
 
 
 INPUT = 'semanticT2'
+SNAPSHOT = 'semanticOrigin/'
+RELEASE = 'ouf.semantic-provider-r3-semantic-t2.v2'
+ACTIVATION_BASE = 40
+RUNTIME = 'runtime-configuration.json'
+SUPERVISOR = 'supervisor/configuration.json'
+SOUTHBOUND = 'documents/southbound/transport.json'
 DRIFT = 'R3_SEMANTIC_T2_BASE_DRIFT'
 PEER = 'R3_SEMANTIC_T2_PEER_DRIFT'
+BOOT_REBIND = 'R3_SEMANTIC_T2_G3_BOOT_REBIND_REQUIRED'
 require, canonical, sha = A.require, A.canonical, A.sha
 
 
 def manifest(files, sources, input_set):
+    if SNAPSHOT + RUNTIME in files:
+        from .compose import DATA_INPUTS, MANDATES
+
+        ordinary = {key for key in files if not key.startswith(SNAPSHOT)}
+        return ordinary == DATA_INPUTS | {INPUT, 'semanticProfile'} and set(sources) == {
+            MANDATES, 'tools/semantic_provider_operation/authorization.py'}
     return D115.INPUT in files and input_set(set(files) - {INPUT}, sources)
+
+
+def release_pair(origin):
+    require(type(origin) is int and ACTIVATION_BASE < origin <= A.MAX_CHAIN - 2, DRIFT)
+    return origin + 1, origin + 2
+
+
+def origin_pair(base):
+    require(base['decision'] == 'OPERATE', DRIFT)
+    require(A.lease_generation(base['lease']) == 2, BOOT_REBIND)
+    return release_pair(base['sequence'])
 
 
 def selection(raw, document):
     value = document(raw)
+    if value.get('schema') == RELEASE:
+        return release_selection(value)
     D115.exact(value, 'schema sequence base originalProfile originalCid selectedCid', DRIFT)
     require(value['schema'] == 'ouf.semantic-provider-r3-semantic-t2.v1'
             and type(value['sequence']) is int and value['sequence'] in (41, 42), DRIFT)
@@ -25,6 +54,34 @@ def selection(raw, document):
     require(all(D115.hashed(value[key]) for key in ('originalCid', 'selectedCid'))
             and (value['selectedCid'] == value['originalCid']) == (value['sequence'] == 42), PEER)
     return value
+
+
+def release_selection(value):
+    D115.exact(value, 'schema sequence base originalProfile originalCid selectedCid '
+               'forwardAuthorization forwardProfile', DRIFT)
+    base = A.validate(canonical(value['base']))
+    forward, returning = origin_pair(base)
+    sequence = value['sequence']
+    require(type(sequence) is int and sequence in (forward, returning), DRIFT)
+    original = S.semantic_profile(value['originalProfile'])
+    provider = {row['containerId'] for row in base['roles'].values()}
+    require(all(D115.hashed(value[key]) and value[key] not in provider
+                for key in ('originalCid', 'selectedCid'))
+            and (value['selectedCid'] == value['originalCid']) == (sequence == returning), PEER)
+    if sequence == forward:
+        require(value['forwardAuthorization'] is None and value['forwardProfile'] is None, DRIFT)
+    else:
+        prior = A.validate(canonical(value['forwardAuthorization']))
+        require(prior['sequence'] == forward and prior['supersedes'] == sha(canonical(base)), DRIFT)
+        retained_authorization(base, prior)
+        check_profile(original, S.semantic_profile(value['forwardProfile']), returning=False)
+    return value
+
+
+def check_profile(original, profile, *, returning):
+    stable = original.keys() - {'image', 'configurationSha256'}
+    require(all(profile[key] == original[key] for key in stable)
+            and (profile == original if returning else profile['image'] != original['image']), PEER)
 
 
 def retained_roles(base, roles, lease):
@@ -37,12 +94,30 @@ def retained_roles(base, roles, lease):
                 and all(roles[role][key] == old[key] for key in old.keys() - changed), DRIFT)
 
 
+def retained_authorization(base, payload):
+    """Compare canonical bytes after removing only derived bindings and chain metadata."""
+    def retained(value):
+        body = {key: item for key, item in value.items() if key not in {
+            'sequence', 'supersedes', 'issuedAt', 'runtimeConfigurationSha256', 'roles'}}
+        body['roles'] = {
+            role: {key: item for key, item in row.items()
+                   if key != 'admissionConfigurationSha256'
+                   and (role != 'southbound' or key != 'transportSha256')}
+            for role, row in value['roles'].items()}
+        return canonical(body)
+
+    require(retained(base) == retained(payload), DRIFT)
+
+
 def check_head(raw, document, previous, sequence, supersedes):
     requested = selection(raw, document)
     base = requested['base']
     require(sequence == requested['sequence'] and previous['decision'] == 'OPERATE'
             and previous['sequence'] == sequence - 1 and sha(canonical(previous)) == supersedes, DRIFT)
-    if sequence == 41:
+    if requested['schema'] == RELEASE:
+        expected = requested['forwardAuthorization'] or base
+        require(canonical(previous) == canonical(expected), DRIFT)
+    elif sequence == 41:
         require(previous == base, DRIFT)
     else:
         require(previous['supersedes'] == sha(canonical(base))
@@ -52,6 +127,8 @@ def check_head(raw, document, previous, sequence, supersedes):
 
 def compose(composer, inputs, version, sequence, supersedes, document):
     selected = selection(inputs['files'][INPUT], document)
+    if selected['schema'] == RELEASE:
+        return compose_release(inputs, selected, version, sequence, supersedes, document)
     base = selected['base']
     require(version == sequence == selected['sequence'] and D115.hashed(supersedes)
             and (sequence != 41 or supersedes == sha(canonical(base))), DRIFT)
@@ -80,6 +157,182 @@ def compose(composer, inputs, version, sequence, supersedes, document):
     require(canonical(old) == result['documents'][f'versions/{version}/{suffix}'], DRIFT)
     result['inputHashes'][INPUT] = sha(inputs['files'][INPUT])
     return result
+
+
+def ingress_gate(transport, profile):
+    gates = [flow['peerIngress'] for flow in transport
+             if flow['peerIngress']['kind'] == 'SEMANTIC_PROFILE']
+    require(len(gates) == 1 and gates[0]['declaration'] == profile, PEER)
+    return gates[0]
+
+
+def publication(root, base, load, document):
+    """Walk only the files committed by the signed runtime and its closed bindings."""
+    from .compose import RUNTIME as RUNTIME_SOURCE
+
+    prefix = f"{root}/versions/{base['sequence']}/"
+    docs = {}
+
+    def read(name, digest):
+        path = PurePosixPath(name)
+        require(not path.is_absolute() and '..' not in path.parts and path.as_posix() == name,
+                DRIFT)
+        if name not in docs:
+            docs[name] = load(name, digest)
+        require(sha(docs[name]) == digest, DRIFT)
+        return docs[name]
+
+    def bound(binding, name=None):
+        path = binding['path']
+        require(path.startswith(prefix), DRIFT)
+        relative = path.removeprefix(prefix)
+        require(name is None or name == relative, DRIFT)
+        return read(relative, binding['sha256'])
+
+    def sources(config):
+        require(config['sourceRoot'] == prefix + 'source', DRIFT)
+        for path, digest in config['sourceHashes'].items():
+            read('source/' + path, digest)
+
+    cfg = document(read(RUNTIME, base['runtimeConfigurationSha256']))
+    read('source/' + RUNTIME_SOURCE, cfg['sourceHash'])
+    for role, row in base['roles'].items():
+        cid = row['containerId']
+        require(cfg['candidates'][cid]['role'] == role
+                and cfg['admissionConfigurations'][cid]['sha256']
+                == row['admissionConfigurationSha256'], DRIFT)
+        broker = document(bound(cfg['admissionConfigurations'][cid], f'broker/{role}.json'))
+        require(broker['role'] == role and broker['containerId'] == cid, DRIFT)
+        for field, stamp, filename in (
+            ('framePolicyBinding', 'framePolicySha256', 'frame-policy.json'),
+            ('rootfsSealBinding', 'rootfsSealSha256', 'rootfs-seal.json'),
+            ('transportBinding', 'transportSha256', 'transport.json'),
+            ('preparerTemplate', None, 'preparer-template.json'),
+        ):
+            binding = broker[field]
+            require(stamp is None or binding['sha256'] == row[stamp], DRIFT)
+            bound(binding, f'documents/{role}/{filename}')
+        sources(broker)
+        bound(broker['operation']['mandatesModule'])
+        bound(broker['creationFrameObserverBinding']['source'])
+    for key in ('authorizationModule', 'epochsModule'):
+        bound(cfg[key])
+    for key in ('admission', 'driver'):
+        bound({'path': cfg[key + 'Path'], 'sha256': cfg[key + 'Sha256']})
+    bound(cfg['operation']['mandatesModule'])
+    bound(cfg['leaseQuiesce']['entrypoint'])
+    sup = document(bound(cfg['leaseQuiesce']['configuration'], SUPERVISOR))
+    sources(sup)
+    bound(sup['mandatesModule'])
+    dns = sup['coordinator']['dnsProfile']
+    require(dns['sha256'] == base['lease']['dnsProfileSha256'], DRIFT)
+    bound(dns, 'supervisor/dns-profile.json')
+    return docs
+
+
+def successor(docs, root, base, sequence, supersedes, issued, original, profile, document):
+    old, new = (f'{root}/versions/{number}' for number in (base['sequence'], sequence))
+    documents = docs.copy()
+
+    def put(name, value):
+        raw = documents[name] = canonical(value)
+        return sha(raw)
+
+    def rebase(container, *keys):
+        for key in keys:
+            path = container[key]
+            require(path.startswith(old + '/'), DRIFT)
+            container[key] = new + path.removeprefix(old)
+
+    transport = document(docs[SOUTHBOUND])
+    template = document(docs['documents/southbound/preparer-template.json'])
+    candidate = template['candidate']
+    require(canonical({key: candidate[key] for key in transport}) == docs[SOUTHBOUND], DRIFT)
+    ingress_gate(transport['transport'], original)['declaration'] = profile
+    ingress_gate(candidate['transport'], original)['declaration'] = profile
+    put('documents/southbound/preparer-template.json', template)
+    transport_sha = put(SOUTHBOUND, transport)
+
+    sup = document(docs[SUPERVISOR])
+    rebase(sup, 'sourceRoot')
+    rebase(sup['mandatesModule'], 'path')
+    rebase(sup['coordinator']['dnsProfile'], 'path')
+    ingress = sup['semanticIngress']
+    south = base['roles']['southbound']
+    require(ingress['profile'] == original and ingress['containerId'] == south['containerId']
+            and ingress['table'] == south['tableName'], PEER)
+    ingress['profile'] = profile
+    cfg = document(docs[RUNTIME])
+    rebase(cfg, 'admissionPath', 'driverPath')
+    for bound in (cfg['authorizationModule'], cfg['epochsModule'],
+                  cfg['operation']['mandatesModule'],
+                  *cfg['leaseQuiesce'].values(), *cfg['admissionConfigurations'].values()):
+        rebase(bound, 'path')
+    cfg['leaseQuiesce']['configuration']['sha256'] = put(SUPERVISOR, sup)
+    roles = deepcopy(base['roles'])
+    for role, row in roles.items():
+        name = f'broker/{role}.json'
+        broker = document(docs[name])
+        rebase(broker, 'sourceRoot')
+        for bound in (broker['operation']['mandatesModule'],
+                      broker['creationFrameObserverBinding']['source'],
+                      broker['creationFrameObserverBinding']['configuration'],
+                      *(broker[key] for key in ('framePolicyBinding', 'rootfsSealBinding',
+                                                'transportBinding', 'preparerTemplate'))):
+            rebase(bound, 'path')
+        if role == 'southbound':
+            broker['transportBinding']['sha256'] = row['transportSha256'] = transport_sha
+            broker['preparerTemplate']['sha256'] = sha(
+                documents['documents/southbound/preparer-template.json'])
+        digest = put(name, broker)
+        cfg['admissionConfigurations'][row['containerId']]['sha256'] = digest
+        row['admissionConfigurationSha256'] = digest
+    payload = {**base, 'sequence': sequence, 'supersedes': supersedes, 'issuedAt': issued,
+               'roles': roles, 'runtimeConfigurationSha256': put(RUNTIME, cfg)}
+    raw = canonical(payload)
+    retained_authorization(base, A.validate(raw))
+    return raw, documents
+
+
+def compose_release(inputs, selected, version, sequence, supersedes, document):
+    files = inputs['files']
+    base = selected['base']
+    settings = document(files['settings'])
+    original = selected['originalProfile']
+    profile = S.semantic_profile(document(files['semanticProfile']))
+    previous = selected['forwardAuthorization'] or base
+    check_head(files[INPUT], document, previous, sequence, supersedes)
+    scope = ('installationRef', 'entityRef', 'issuerRef')
+    require(version == sequence and settings['issuedAt'] >= previous['issuedAt']
+            and all(settings[key] == base[key] for key in scope)
+            and settings.get('compositionCeiling') == base.get('compositionCeiling')
+            and settings['tableNames'] == {r: row['tableName'] for r, row in base['roles'].items()}
+            and sha(files['acceptance']) == base['acceptanceSha256']
+            and sha(files['coordinator']) == base['lease']['ownerConfigurationSha256'], DRIFT)
+    root = settings['installRoot']
+    docs = publication(root, base, lambda name, _: files[SNAPSHOT + name], document)
+    declared = {key.removeprefix(SNAPSHOT) for key in files if key.startswith(SNAPSHOT)}
+    require(declared == docs.keys(), DRIFT)
+    check_profile(original, profile, returning=previous is not base)
+    if previous is not base:
+        forward, _ = successor(docs, root, base, previous['sequence'], previous['supersedes'],
+                               previous['issuedAt'], original, selected['forwardProfile'], document)
+        require(forward == canonical(previous), DRIFT)
+    raw, emitted = successor(docs, root, base, sequence, supersedes, settings['issuedAt'],
+                             original, profile, document)
+    documents = {f'versions/{version}/{name}': content for name, content in emitted.items()}
+    folders = {str(parent) for name in documents for parent in PurePosixPath(name).parents
+               if str(parent) != '.'}
+    auth_path = f'authorization/{sequence}'
+    return {'documents': documents, 'authorization': raw,
+            'hashes': {**{name: sha(content) for name, content in documents.items()},
+                       auth_path + '.json': sha(raw)},
+            'inputHashes': {**{k: sha(v) for k, v in files.items()},
+                            **{'repository/' + k: sha(v) for k, v in inputs['sources'].items()}},
+            'audit': {'originAuthorizationSha256': sha(canonical(base))},
+            'layout': {'installRoot': root, 'directories0700': sorted(folders),
+                       'files0600': sorted([*documents, auth_path + '.json',
+                                            auth_path + '.signature.json'])}}
 
 
 def observe(composed, raw, document):

@@ -1246,7 +1246,10 @@ class G3ScenarioTests(unittest.TestCase):
         self.assertIn(LIVE_LIFECYCLE, ready)
         self.assertIn(MOUNTPOINTS, ready)
         self.assertIn(SEMANTIC_T2, ready)
-        self.assertCountEqual(matrix, ready - {LIVE_LIFECYCLE})
+        local_release = {"g3/adapter-switch-semantic-release-forward",
+                         "g3/adapter-switch-semantic-release-return"}
+        self.assertTrue(local_release <= ready)
+        self.assertCountEqual(matrix, ready - {LIVE_LIFECYCLE} - (local_release - set(matrix)))
 
     def test_feature_scenarios_prepare_the_cohort_once(self):
         vm = self.scenario_module

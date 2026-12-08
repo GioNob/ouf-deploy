@@ -3,6 +3,7 @@ from contextlib import ExitStack, contextmanager
 import http.client
 import hashlib
 import json
+import os
 from pathlib import Path
 import time
 from urllib.parse import quote
@@ -86,7 +87,13 @@ class Cutover:
             if "semanticT2Base" in self.cfg and self.authorization_version() == 40:
                 head = 40
             else:
-                head = self.completed_forward()["head"]
+                archive = self.completed_forward()
+                head = archive["head"]
+                if self.cfg.get("semanticT2Base", {}).get("releases"):
+                    version = self.current_version()
+                    if version > head:
+                        self.adopted_head(version, archive)
+                        head = version
         else:
             head = self.original()["head"]
         need(head >= 28, "ACTIVE_RELEASE_MISMATCH")
@@ -105,9 +112,85 @@ class Cutover:
     def completed_forward(self):
         need((self.root / "completed-forward").is_file(), "COMPLETED_FORWARD_REQUIRED")
         pointer = read(self.root / "completed-forward")
-        archive = read(self.root / pointer["run"] / "closed-forward")
+        restored = pointer.get("restored", False)
+        name = "closed-transaction" if restored else "closed-forward"
+        archive = read(self.root / pointer["run"] / name)
         need(digest(archive) == pointer["archive"], "CLOSURE_POINTER_DRIFT")
+        if restored:
+            head = Path(self.cfg["installRoot"]) / "authorization" / f"{archive['head']}.json"
+            need(hashlib.sha256(trusted(head, private=True).read_bytes()).hexdigest()
+                 == archive["headSha256"], "SIGNED_PAYLOAD_DRIFT")
         return archive
+
+    def base_stage(self, archive):
+        key = "return-stage" if "restoredImage" in archive else "forward-stage"
+        return self.root / archive["pointers"][key]["run"]
+
+    def adoption_slot(self, version):
+        return self.root / f"adopted-head-{version}"
+
+    def adopted_head(self, version, archive):
+        path = self.adoption_slot(version)
+        need(path.is_file(), "EXTERNAL_HEAD_ADOPTION_REQUIRED")
+        receipt = read(path)
+        plan = receipt["plan"]
+        need(receipt["planSha256"] == digest(plan) and plan["archive"] == digest(archive)
+             and plan["installation"] == digest(self.cfg)
+             and plan["authority"] == self.authority() and plan["origin"] == version,
+             "EXTERNAL_HEAD_ADOPTION_DRIFT")
+        self.adoption_slots_free(version)
+        return receipt
+
+    def adoption_slots_free(self, version):
+        versions = Path(self.cfg["installRoot"]) / "versions"
+        need(self.authorization_version() == version
+             and all(not os.path.lexists(versions / str(n)) for n in (version + 1, version + 2)),
+             "ADOPTION_RELEASE_SEQUENCE_OCCUPIED")
+
+    def external_head_plan(self, evidence):
+        need(not any((self.root / key).exists()
+                     for key in ("forward", "forward-stage", "return", "return-stage")),
+             "ADOPTION_TRANSACTION_ACTIVE")
+        archive = self.completed_forward()
+        version = self.current_version()
+        need(version > archive["head"], "ADOPTION_EXTERNAL_HEAD_REQUIRED")
+        self.bind_return(version + 1)
+        self.bind_return(version + 2)
+        self.adoption_slots_free(version)
+        stage = self.base_stage(archive)
+        issuing = self.issuing_run(stage.name)
+        approved = self.approved_issue(issuing, read(issuing / "stage"), archive["head"])
+        old = read(stage / "stage")
+        authority = self.authority()
+        verified = self.books.adopt(version, evidence, approved["payloadSha256"])
+        need(verified["origin"] == version and verified["installRoot"] == self.cfg["installRoot"]
+             and verified["cid"] == old["cid"] and verified["peer"] == old["profile"]
+             and len(verified["steps"]) == version - archive["head"]
+             and self.authority() == authority, "EXTERNAL_HEAD_ADOPTION_DRIFT")
+        self.adoption_slots_free(version)
+        return {**verified, "archive": digest(archive), "installation": digest(self.cfg),
+                "authority": authority, "evidence": evidence}
+
+    def adopt_external_head(self, path, approved=None):
+        evidence = {"path": str(path),
+                    "sha256": hashlib.sha256(trusted(path, private=True).read_bytes()).hexdigest()}
+        plan = self.external_head_plan(evidence)
+        stamp = digest(plan)
+        if approved is None:
+            return {"status": "ADOPTION_PLAN_READY", "planSha256": stamp,
+                    "origin": plan["origin"], "headSha256": plan["headSha256"],
+                    "steps": plan["steps"]}
+        need(approved == stamp, "APPROVED_ADOPTION_DRIFT")
+        receipt = {"status": "EXTERNAL_HEAD_ADOPTED", "planSha256": stamp, "plan": plan}
+        history = self.root / f"adoption-{stamp}"
+        if history.exists():
+            need(read(history) == receipt, "EXTERNAL_HEAD_ADOPTION_DRIFT")
+        else:
+            save(history, receipt)
+        slot = self.adoption_slot(plan["origin"])
+        if not slot.exists() or read(slot) != receipt:
+            save(slot, receipt, replace=True)
+        return {"status": receipt["status"], "origin": plan["origin"], "receipt": digest(receipt)}
 
     def semantic_t2_base(self, old, spec):
         """Bind the external adapter switch to the archived Semantic return."""
@@ -158,7 +241,9 @@ class Cutover:
         if key in ("forward", "forward-stage") and not path.exists():
             other = "forward-stage" if key == "forward" else "forward"
             need(not (self.root / other).exists(), "INCOMPLETE_FORWARD_PUBLICATION")
-            return self.completed_forward()["pointers"][key]
+            archive = self.completed_forward()
+            need("restoredImage" not in archive, "ACTIVE_FORWARD_REQUIRED")
+            return archive["pointers"][key]
         return read(path)
 
     def owner(self, direction):
@@ -384,6 +469,8 @@ class Cutover:
         frame.update({k: first[k] for k in ("originalNetworkingConfig", "semanticDns") if k in first})
         if self.forward and "successorImage" in first:
             frame["successorImage"] = first["successorImage"]
+        if self.forward and "predecessorImage" in first:
+            frame["predecessorImage"] = first["predecessorImage"]
         sequence = version + 1 if self.forward else version
         for op in ("start", "probe", *(("issue", "upgrade") if self.forward else ())):
             self.books.binding(op, sequence)
@@ -426,7 +513,10 @@ class Cutover:
         pointers = archive["pointers"]
         need(set(pointers) == set(keys) and all(not (self.root / key).exists()
              or read(self.root / key) == pointers[key] for key in keys), "CLOSURE_POINTER_DRIFT")
-        save(self.root / marker, {"run": stage.name, "archive": digest(archive)}, replace=True)
+        closure = {"run": stage.name, "archive": digest(archive)}
+        save(self.root / marker, closure, replace=True)
+        if "restoredImage" in archive:
+            save(self.root / "completed-forward", {**closure, "restored": True}, replace=True)
         for key in keys:
             pointer = self.root / key
             if pointer.exists():
@@ -460,11 +550,24 @@ class Cutover:
                  and staged["cid"] == plan["old"] and staged["parent"] == digest(plan),
                  "RETURN_COMPLETION_UNPROVEN")
             saved_cid = None if "createdFrom" in plan or "beforeCreate" in plan else plan["source"]
-            save(path, {"pointers": pointers, "result": digest(result), "failedCid": saved_cid})
+            archive = {"pointers": pointers, "result": digest(result), "failedCid": saved_cid}
+            original = self.original()
+            if "predecessorImage" in original and plan["sequence"] == original["head"] + 2:
+                issuing = self.issuing_run(pointers["return-stage"]["run"])
+                issued_stage = read(issuing / "stage")
+                issued = self.approved_issue(issuing, issued_stage, plan["sequence"])
+                need(result["probe"] == "C_PROBE_PASSED" and issued_stage["cid"] == staged["cid"]
+                     and issued_stage["profile"] == staged["profile"] == original["original"],
+                     "RETURN_COMPLETION_UNPROVEN")
+                archive.update(head=plan["sequence"], headSha256=issued["payloadSha256"],
+                               restoredImage=original["predecessorImage"])
+            save(path, archive)
         archive = read(path)
         need(archive["result"] == digest(read(stage / "result")), "CLOSURE_RESULT_DRIFT")
         completed = self.root / "completed-forward"
-        if completed.exists() and self.completed_forward()["pointers"]["forward"] == archive["pointers"]["forward"]:
+        if ("restoredImage" not in archive and completed.exists()
+                and self.completed_forward()["pointers"]["forward"]
+                == archive["pointers"]["forward"]):
             completed.unlink()
             store.sync_dir(self.root)
         self.retire(stage, archive, ("forward", "forward-stage", "return", "return-stage"), "last-closed")
@@ -784,6 +887,8 @@ class Cutover:
                 return self.resume_gated(version)
         if self.forward:
             need(version == source_head, "EXPECTED_SOURCE_HEAD")
+            adopted = None
+            predecessor = None
             profile = semantic_profile(self.cfg["originalProfile"])
             old = self.engine.inspect(self.name)
             spec = self.cfg.get("successorImage")
@@ -793,15 +898,20 @@ class Cutover:
                 profile = self.semantic_t2_base(old, spec)
             elif self.next_release:
                 archive = self.completed_forward()
-                previous = read(self.root / archive["pointers"]["forward-stage"]["run"] / "stage")
+                adopted = (self.adopted_head(version, archive)
+                           if archive["head"] != version else None)
+                previous = read(self.base_stage(archive) / "stage")
                 profile = semantic_profile(self.supervisor(version)["semanticIngress"]["profile"])
-                source_plan = read(self.root / archive["pointers"]["forward"]["run"] / "plan")
                 spec = self.cfg.get("nextSuccessorImage")
-                need(archive["pointers"]["forward"]["plan"] == digest(source_plan)
-                     and archive["head"] == version and previous["profile"] == profile and spec
+                need(previous["profile"] == profile and spec
                      and previous["cid"] == old["Id"]
                      and spec["ci"]["imageId"] != profile["image"], "NEXT_RELEASE_BASELINE_DRIFT")
-                predecessor = source_plan.get("successorImage")
+                predecessor = archive.get("restoredImage")
+                if predecessor is None:
+                    source = archive["pointers"]["forward"]
+                    source_plan = read(self.root / source["run"] / "plan")
+                    need(source["plan"] == digest(source_plan), "NEXT_RELEASE_BASELINE_DRIFT")
+                    predecessor = source_plan.get("successorImage")
                 need(predecessor and predecessor["ci"]["imageId"] == profile["image"], "NEXT_RELEASE_BASELINE_DRIFT")
                 need(inventory(spec["predecessorMigrations"]) == inventory(predecessor["migrations"]),
                      "PREDECESSOR_MIGRATIONS_CHANGED")
@@ -814,6 +924,14 @@ class Cutover:
             nets = {k: v["NetworkID"] for k, v in old["NetworkSettings"]["Networks"].items()}
             frame = {"old": old["Id"], "request": request, "networks": nets, "original": profile,
                      "probePreflight": probe_preflight, "template": profile_template(old), "target": target, "source": old["Id"], "previous": profile}
+            if adopted:
+                frame["externalHeadAdoption"] = digest(adopted)
+            release = self.cfg.get("semanticT2Base", {}).get("releases", {}).get(str(version))
+            if self.next_release and release:
+                site = read(store.bound(release["site"]))
+                need(site["image"] == spec["ci"]["imageId"], "SEMANTIC_T2_RELEASE_SITE_DRIFT")
+                frame["predecessorImage"] = {"ci": {"imageId": predecessor["ci"]["imageId"]},
+                                             "migrations": predecessor["migrations"]}
             if binding is not None:
                 check_compatibility(self.cfg, old, binding)
                 _, endpoint = backend_endpoint(old, profile)
@@ -892,6 +1010,9 @@ class Cutover:
                     raise Held("RETURN_HEAD_DRIFT") from None
                 raise
             observation = r3["observation"]
+            if "externalHeadAdoption" in frame:
+                need(observation["authorization"]["sha256"] == adopted["plan"]["headSha256"],
+                     "EXTERNAL_HEAD_ADOPTION_DRIFT")
             if "quotaReturn" in frame:
                 # The read-only start proposal authenticates the installed signed chain.
                 need(observation["authorization"]["sha256"] == frame["quotaReturn"]["head"]
@@ -919,8 +1040,14 @@ class Cutover:
     def source_probe(self, books):
         if self.next_release and not (self.source_head == 40 and "semanticT2Base" in self.cfg):
             archive = self.completed_forward()
-            need(archive["head"] == self.source_head, "PROBE_SOURCE_HEAD_DRIFT")
-            books.probe_source = self.issuing_run(archive["pointers"]["forward-stage"]["run"])
+            version = self.source_head
+            if archive["head"] == version:
+                books.probe_source = self.issuing_run(self.base_stage(archive).name)
+            else:
+                receipt = read(self.adoption_slot(version))
+                need(receipt["plan"]["archive"] == digest(archive)
+                     and receipt["plan"]["origin"] == version, "PROBE_SOURCE_HEAD_DRIFT")
+                books.probe_inputs = receipt["plan"]["inputs"]
         return books
 
     def probe_preflight(self, version, cid):
@@ -964,6 +1091,9 @@ class Cutover:
         self.verify_composed_return(plan)
         need(version == self.current_version() and plan["authority"] == self.authority()
              and plan["profileSha256"] == digest(self.cfg), "PLAN_DRIFT")
+        if self.forward and "externalHeadAdoption" in plan:
+            receipt = self.adopted_head(version, self.completed_forward())
+            need(digest(receipt) == plan["externalHeadAdoption"], "EXTERNAL_HEAD_ADOPTION_DRIFT")
         direction = self.req["direction"]
         if "forwardOwner" in plan:
             need(self.pointer("forward") == plan["forwardOwner"], "TRANSACTION_SUPERSEDED")
@@ -2454,6 +2584,7 @@ def retry_probe(self, review, accept):
         # HOME when closing from a saved result, without running a C apply.
         reader = Books(self.cfg, Journal(self.path / "probe-readback").path, guard=self.window_guard)
         reader.probe_source = self.books.probe_source
+        reader.probe_inputs = self.books.probe_inputs
         readback = reader.call("probe", plan["head"])
         probe_retry_check(self, origin, frozen, readback)
         need(readback["observation"] == book["observation"], "PROBE_RETRY_PLAN_DRIFT")

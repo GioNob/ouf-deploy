@@ -1,5 +1,20 @@
 # Stato corrente OUF
 
+## Sprint 03 · rilascio Semantic T2 da una testa avanzata
+
+Il candidato locale aggiunge l'adozione esplicita in A2 delle teste R3
+avanzate da adapter D-115 o quota D-107. Il cutover usa la ricevuta
+approvata per partire dalla testa autenticata e conserva l'archivio
+applicativo precedente. Restano da qualificare i due casi nel guest G3.
+Il giro 3 riusa le verifiche di pubblicazione D-115, lega il ritorno
+all'emissione della stessa finestra e registra la N+2 come base A2.
+L'installer verifica l'immagine del book della coppia configurata più
+recente, anche in presenza di pin generici per sequenze successive.
+Il giro 4 verifica il mandato D-115 all'emissione firmata di ciascuna
+acceptance durante l'adozione. Il controller live usa l'orologio corrente.
+Per il lease kernel di generazione 3 il book si ferma prima della firma.
+[Procedura](OUF_SEMANTIC_T2_RELEASE_ANY_ORIGIN.md)
+
 ## Sprint 03/task-gw-store-perm · D4 Gateway T2
 
 Preparato l'apply governato per l'accesso di gruppo allo store operativo

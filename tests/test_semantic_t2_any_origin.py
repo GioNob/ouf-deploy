@@ -1,0 +1,592 @@
+"""Semantic-only successors reuse signed cohort documents across R3 owners."""
+
+from pathlib import Path, PurePosixPath
+import runpy
+import shutil
+import subprocess
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+import test_r3_semantic_t2_books as historical
+import test_semantic_provider_r3_adapter_transition as d115
+import test_semantic_provider_r3_v12 as v12
+
+
+ROOT, T2 = historical.ROOT, historical.T2
+AUTH = 'tools/semantic_provider_operation/authorization.py'
+
+
+class AnyOrigin(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        historical.SemanticT2.setUpClass()
+        cls.fixture = historical.SemanticT2()
+        cls.C = cls.fixture.composer
+        variant = runpy.run_path(str(ROOT / 'scripts/semantic_t2_book_sources.py'))['variant']
+        sources = variant(d115.candidate_sources(), release=True)
+        cls.adoption_upgrade = historical.load_controller(
+            sources, 'tools/semantic_provider_r3/upgrade.py',
+            'tools.semantic_provider_r3.release_upgrade')
+        cls.adoption_upgrade.C = cls.C
+        cls.release_issuer = historical.load_controller(
+            sources, 'scripts/issue-semantic-provider-operation-authorization.py', 'release_issuer')
+        cls.book = runpy.run_path(str(ROOT / 'scripts/semantic-t2-r3-book.py'))
+        cls.pin = runpy.run_path(str(ROOT / 'scripts/pin-semantic-t2-a2.py'))
+
+    def publications(self, *, quota_steps=False, authority=None):
+        C = self.C
+        origin, retained, _ = d115.fixture()
+        if authority:
+            trust, sign = authority
+            retained = d115.change_input(retained, 'settings', lambda cfg: cfg.update(trust))
+            retained = d115.change_input(retained, 'acceptance', lambda value: value.update(
+                trustPolicy=trust['anchorBinding'], issuedAt=1400))
+            acceptance = retained['files']['acceptance']
+            retained = d115.change_input(retained, T2.D115.INPUT, lambda plan: plan.update(
+                forwardAcceptanceSha256=C.sha(acceptance)))
+            retained['files']['adapterAcceptanceSignature'] = sign(acceptance)
+        base = d115.composed(retained, origin, 40)
+        activated = self.fixture.inputs(41, base, retained)
+        issued = self.fixture.head(base)['authorization']['issuedAt']
+        head41 = self.fixture.issuer.compose_next(activated, self.fixture.head(base), issued)
+        signed = self.fixture.head(head41)['authorization']
+        yield head41, activated
+
+        cid, image = '7' * 64, 'sha256:' + '7' * 64
+        dat = {key: raw for key, raw in activated['files'].items() if key != T2.INPUT}
+        adapter = d115.replace_adapter(dat, cid=cid, image=image, transaction='7' * 32, seal='9' * 64)
+        if authority:
+            acceptance = C.document(adapter['acceptance'])
+            adapter['acceptance'] = C.ACCEPT.build_acceptance(**(acceptance | {'issuedAt': 1500}))
+        adapter = d115.receipt_files(adapter, 6, signed['acceptanceSha256'])
+        if authority:
+            adapter['adapterAcceptanceSignature'] = sign(adapter['acceptance'])
+        prior_signature = dat['adapterAcceptanceSignature']
+        b1 = C.document(adapter['adapterB1'])
+        b1['previousAcceptanceSignature'] = {'path': '/inputs/origin-signature.json',
+                                             'sha256': C.sha(prior_signature)}
+        adapter['adapterB1'] = C.canonical(b1)
+        transport = C.document(head41['documents'][f'versions/41/{T2.SOUTHBOUND}'])
+        window = C.document(dat[T2.D115.INPUT]) | {
+            'origin': signed,
+            'originSouthboundTransport': transport,
+            'forwardAdapter': {'containerId': cid, 'imageId': image},
+            'forwardAcceptanceSha256': C.sha(adapter['acceptance']),
+        }
+        inputs = {**activated, 'files': adapter | {T2.D115.INPUT: C.canonical(window)}}
+        head42 = d115.composed(inputs, head41, 42)
+        yield head42, inputs
+
+        inputs = {**inputs, 'files': {key: adapter[key] for key in C.DATA_INPUTS_V25}}
+        forward, returning, _, _, _ = d115.quota_fixture.Migration().quota_inputs(inputs, head42)
+        head43 = C.compose(inputs | {'files': forward}, 43, sequence=43,
+                           supersedes=C.sha(head42['authorization']))
+        if quota_steps:
+            yield head43, inputs | {'files': forward}
+        head44 = C.compose(inputs | {'files': returning}, 44, sequence=44,
+                           supersedes=C.sha(head43['authorization']))
+        yield head44, inputs | {'files': returning}
+
+    def adoption(self, count, *, broken=False, wrong_profile=False, wrong_peer=False,
+                 runtime_drift=False, invalid_signature=None, authority=None):
+        C = self.C
+        book = self.book
+        rows = list(self.publications(quota_steps=True, authority=authority))[:count]
+        if runtime_drift:
+            inputs = d115.change_input(rows[1][1], 'settings',
+                                       lambda cfg: cfg['runtimeBinding'].update(sha256='f' * 64))
+            rows[1] = d115.composed(inputs, rows[0][0], 42), inputs
+        if wrong_profile:
+            previous, original = rows[0]
+            files = {key: original['files'][key] for key in C.DATA_INPUTS_V25}
+            inputs = {'files': files, 'sources': original['sources']}
+            for step in range(1, count):
+                number = C.document(previous['authorization'])['sequence'] + 1
+                previous = C.compose(inputs, number, sequence=number,
+                                     supersedes=C.sha(previous['authorization']))
+                rows[step] = previous, inputs
+        payloads = [C.document(row['authorization']) for row, _ in rows]
+        if broken:
+            payloads[1]['supersedes'] = 'f' * 64
+        docs = {name: raw for row, _ in rows for name, raw in row['documents'].items()}
+        settings = C.document(rows[-1][1]['files']['settings'])
+        root = PurePosixPath(settings['installRoot'])
+        archive, base = payloads[0], payloads[-1]
+        for value in payloads:
+            docs[f"authorization/{value['sequence']}.json"] = C.canonical(value)
+        bindings = [{'path': str(i), 'sha256': 'a' * 64} for i in range(1, count)]
+        steps = [{'inputs': binding} for binding in bindings]
+        artifacts = {}
+        if not wrong_profile:
+            old = rows[0][1]['files']
+            b1 = C.document(rows[1][1]['files']['adapterB1'])
+            artifacts[b1['previousAcceptance']['path']] = old['acceptance']
+            artifacts[b1['previousAcceptanceSignature']['path']] = old['adapterAcceptanceSignature']
+        if count > 2 and not wrong_profile:
+            data = rows[2][1]['files']
+            prior = rows[1][1]['files']
+            accepted = C.document(data['acceptance'])
+            previous = {'path': str(root / 'acceptance.json'), 'sha256': C.sha(prior['acceptance'])}
+            creation = accepted['creation']
+            first = {'schema': 'ouf.semantic-provider-b1-recipes.v1',
+                     'status': 'SEMANTIC_PROVIDER_B1_RECIPES_PREPARED', 'recipeRevision': 5,
+                     'preparationA': accepted['preparationA'], 'recreation': creation['recreation'],
+                     'migrationSha256': C.sha(data[C.QUOTA_INPUT]), 'previousAcceptance': previous,
+                     'roles': {role: dict(containerId=row['containerId'], recipe=row['recipe'],
+                                          transaction=creation['roles'][role]['transactionRef'])
+                               for role, row in accepted['roles'].items()}}
+            docs['b1.json'] = C.canonical(first)
+            steps[1]['quotaB1'] = {'path': str(root / 'b1.json'), 'sha256': C.sha(docs['b1.json'])}
+            recipes = C.document(prior['acceptance'])['roles']['southbound']['recipe']
+            artifacts.update({pin['path']: prior['southbound/' + part] for part, pin in recipes.items()})
+            artifacts[previous['path']] = prior['acceptance']
+        docs['inputs.json'] = C.canonical({'steps': steps})
+
+        def raw(path):
+            if str(path) in artifacts:
+                return artifacts[str(path)]
+            return docs[PurePosixPath(path).relative_to(root).as_posix()]
+
+        def read(path, stamp):
+            data = raw(path)
+            self.assertEqual(C.sha(data), stamp)
+            return data
+
+        def read_inputs(args):
+            selected = rows[int(args.inputs)][1]
+            return reader, selected['files'], selected['sources'], settings
+
+        reader = SimpleNamespace(read=read, bound=lambda pin: read(pin['path'], pin['sha256']),
+                                 verify=Mock())
+        native = SimpleNamespace(custody=lambda path, _: (raw(path), None))
+        current = C.document(docs[f"versions/{base['sequence']}/{T2.SUPERVISOR}"])
+        commands = current['semanticIngress']['commands']
+        profile = current['semanticIngress']['profile']
+        site = {'wrapper': root / 'wrapper', 'originalCid': '1' * 64,
+                'baseInputs': bindings[-1],
+                'docker': {**commands['docker'], 'socket': 'unix://' + commands['socket']}}
+        docs['wrapper'] = b'wrapper'
+        args = SimpleNamespace(digest=root / 'inputs.json', sequence=base['sequence'] + 1,
+                               adoption_sha256=C.sha(docs['inputs.json']),
+                               archive_head=C.sha(C.canonical(archive)))
+        cid = ('2' if wrong_peer else '1') * 64
+        observed = {'containerId': cid}, {'Id': cid}
+        mandates = book['adoption'].__globals__['M']
+        if authority is None:
+            mandates = Mock()
+            verifier = mandates.MandateAuthenticator.return_value
+            verifier.verify_acceptance_at_issuance.side_effect = lambda raw, *_: not (
+                invalid_signature is not None and raw == rows[invalid_signature][1]['files']['acceptance'])
+        upgrade = self.adoption_upgrade
+        with (patch.dict(book['adoption'].__globals__, C=C, U=upgrade, M=mandates),
+              patch.object(book['I'].V, 'absolute', side_effect=PurePosixPath),
+              patch.object(upgrade, 'read_inputs', side_effect=read_inputs),
+              patch.object(book['I'], 'native_switch', return_value=native),
+              patch.dict(book['adoption'].__globals__, require_head=Mock(), available=Mock()),
+              patch.object(T2.S, 'semantic_observe', return_value=observed)):
+            result = book['adoption'](args, site, reader, {'sources': {}}, base, settings)
+        self.assertEqual(result['headSha256'], C.sha(C.canonical(base)))
+        self.assertEqual(result['peer'], profile)
+        return result
+
+    def test_external_adapter_head_is_eligible_for_adoption(self):
+        result = self.adoption(2)
+        self.assertEqual(result['origin'], 42)
+        self.assertEqual([step['profile'] for step in result['steps']], ['D-115'])
+
+    def test_external_quota_return_is_eligible_for_adoption(self):
+        result = self.adoption(4)
+        self.assertEqual(result['origin'], 44)
+        self.assertEqual([step['profile'] for step in result['steps']], ['D-115', 'D-107', 'D-107'])
+
+    def test_adoption_denies_a_broken_chain(self):
+        with self.assertRaisesRegex(T2.A.OperationDenied, self.book['ADOPTION']):
+            self.adoption(3, broken=True)
+
+    def test_adoption_denies_an_unapproved_intermediate_profile(self):
+        with self.assertRaisesRegex(T2.A.OperationDenied, 'R3_SEMANTIC_T2_ADOPTION_PROFILE'):
+            self.adoption(3, wrong_profile=True)
+
+    def test_adoption_denies_a_different_live_peer(self):
+        with self.assertRaisesRegex(T2.A.OperationDenied, T2.PEER):
+            self.adoption(2, wrong_peer=True)
+
+    def test_adoption_denies_recomposed_42_with_a_different_shared_runtime(self):
+        with self.assertRaisesRegex(T2.A.OperationDenied, T2.D115.PAIR):
+            self.adoption(2, runtime_drift=True)
+
+    def test_adoption_requires_a_verified_b1_acceptance_signature(self):
+        for sequence in (41, 42):
+            with self.subTest(sequence=sequence), self.assertRaisesRegex(
+                    T2.A.OperationDenied, 'R3_ADAPTER_TRANSITION_ACCEPTANCE_UNPROVEN'):
+                self.adoption(2, invalid_signature=sequence - 41)
+
+    def adoption_authority(self, *, not_before=1000, expires_at=2000, revoked_at=None):
+        M = self.book['adoption'].__globals__['M']
+        settings = self.C.document(d115.fixture()[1]['files']['settings'])
+        scope = {name: settings[name] for name in ('issuerRef', 'installationRef', 'entityRef')}
+        openssl = shutil.which('openssl')
+        self.assertIsNotNone(openssl, 'OpenSSL is required for the signed adoption fixture')
+        root = Path(self.enterContext(TemporaryDirectory()))
+        ledger = root / 'ledger'
+        ledger.mkdir()
+        key, frame = root / 'fixture.pem', root / 'frame.bin'
+
+        def native(*args):
+            return subprocess.check_output([openssl, *args], cwd=root, timeout=5)
+
+        native('genpkey', '-algorithm', 'Ed25519', '-out', str(key))
+        public = native('pkey', '-in', str(key), '-pubout', '-outform', 'DER')
+        role = 'ARTIFACT_ACCEPTANCE'
+        mandate = {'keyRef': 'fixture-acceptance', 'notBefore': not_before, 'expiresAt': expires_at,
+                   'state': 'ACTIVE'}
+        anchor_raw = M.canonical({
+            'schema': M.B1B2_ANCHOR_SCHEMA, 'installationRef': scope['installationRef'],
+            'entityRef': scope['entityRef'], 'basePolicy': settings['anchorBinding'],
+            'authorityProfile': settings['anchorBinding'],
+            'keys': [mandate | {'issuerRef': scope['issuerRef'], 'roles': [role],
+                                'publicKey': public[len(M.DER_PREFIX):].hex()}],
+        })
+        anchor = {'path': '/fixture/anchor.json', 'sha256': self.C.sha(anchor_raw)}
+        (root / 'anchor.json').write_bytes(anchor_raw)
+        if revoked_at is not None:
+            (ledger / '1.json').write_bytes(M.canonical({
+                'schema': M.LEDGER_SCHEMA, 'generation': 1, 'anchor': anchor,
+                'installationRef': scope['installationRef'], 'entityRef': scope['entityRef'],
+                'previousSha256': None, 'issuedAt': revoked_at, 'issuerRef': 'fixture-renewal',
+                'preconditions': dict.fromkeys(M.PRECONDITION_FLAGS, True) |
+                    {'evidenceSha256': 'e' * 64},
+                'mandates': [mandate | {'state': 'REVOKED'}],
+            }))
+
+        # Adapt POSIX ownership and paths for a portable fixture with real ledger bytes and Ed25519.
+        self.enterContext(patch.object(M, 'absolute', side_effect=lambda path: root / Path(path).name))
+        self.enterContext(patch.object(M, 'ancestors'))
+        self.enterContext(patch.object(M, 'ledger_directory', side_effect=Path.stat))
+        self.enterContext(patch.object(M, 'private_bytes', side_effect=lambda path, limit=65536:
+                                      (root / path.name if path.name == 'anchor.json' else path).read_bytes()))
+        self.enterContext(patch.object(M.MandateAuthenticator, 'executable', return_value=openssl))
+        self.enterContext(patch.object(self.adoption_upgrade, 'time', SimpleNamespace(time=lambda: 2500)))
+
+        def sign(raw):
+            header = {'schema': M.SIGNATURE_SCHEMA, 'algorithm': 'Ed25519', **scope,
+                      'keyRef': mandate['keyRef'], 'role': role, 'payloadHash': self.C.sha(raw)}
+            frame.write_bytes(M.signing_bytes(raw, header))
+            signature = native('pkeyutl', '-sign', '-rawin', '-inkey', str(key), '-in', str(frame))
+            return M.canonical(header | {'signature': signature.hex()})
+
+        return ({'anchorBinding': anchor, 'mandateRoot': '/fixture/ledger',
+                 'opensslBinding': {'path': '/fixture/openssl', 'sha256': 'a' * 64,
+                                    'version': native('version').split()[1].decode('ascii')}}, sign)
+
+    def test_adoption_accepts_a_mandate_that_expired_after_issuance(self):
+        result = self.adoption(2, authority=self.adoption_authority())
+        self.assertEqual(result['origin'], 42)
+
+    def test_adoption_denies_a_mandate_not_yet_valid_at_prior_acceptance_issuance(self):
+        authority = self.adoption_authority(not_before=1450, expires_at=3000)
+        M = self.book['adoption'].__globals__['M']
+        with self.assertRaisesRegex(M.MandateDenied, 'ACCEPTANCE_MANDATE_AT_ISSUANCE_REQUIRED'):
+            self.adoption(2, authority=authority)
+
+    def test_adoption_denies_a_mandate_revoked_before_issuance(self):
+        authority = self.adoption_authority(revoked_at=1450)
+        M = self.book['adoption'].__globals__['M']
+        with self.assertRaisesRegex(M.MandateDenied, 'ACCEPTANCE_MANDATE_AT_ISSUANCE_REQUIRED'):
+            self.adoption(2, authority=authority)
+
+    def test_adoption_denies_a_key_revoked_after_issuance_as_r3_does(self):
+        authority = self.adoption_authority(revoked_at=1550)
+        M = self.book['adoption'].__globals__['M']
+        with self.assertRaisesRegex(M.MandateDenied, 'ACCEPTANCE_KEY_REVOKED'):
+            self.adoption(2, authority=authority)
+
+    def selected(self, publication, retained, forward=None):
+        C = self.C
+        signed = self.fixture.head(publication)['authorization']
+        number = signed['sequence']
+        prefix = f'versions/{number}/'
+        supervisor = C.document(publication['documents'][prefix + T2.SUPERVISOR])
+        original = supervisor['semanticIngress']['profile']
+        successor = {**original, 'image': 'sha256:' + 'a' * 64, 'configurationSha256': 'b' * 64}
+        settings = C.document(retained['files']['settings'])
+        settings['tableNames'] = {r: row['tableName'] for r, row in signed['roles'].items()}
+        settings['issuedAt'] = signed['issuedAt'] + (2 if forward else 1)
+        snapshot = T2.publication(
+            settings['installRoot'], signed,
+            lambda name, _: publication['documents'][prefix + name], C.document)
+        previous = self.fixture.head(forward)['authorization'] if forward else None
+        selection = {'schema': T2.RELEASE, 'base': signed,
+                     'sequence': number + (2 if forward else 1),
+                     'originalProfile': original, 'originalCid': '1' * 64,
+                     'selectedCid': ('1' if forward else '2') * 64,
+                     'forwardProfile': successor if forward else None,
+                     'forwardAuthorization': previous}
+        data = {key: retained['files'][key] for key in C.DATA_INPUTS}
+        data.update({T2.INPUT: C.canonical(selection), 'settings': C.canonical(settings),
+                     'semanticProfile': C.canonical(original if forward else successor)})
+        data.update({T2.SNAPSHOT + name: raw for name, raw in snapshot.items()})
+        sources = {key: retained['sources'][key] for key in (C.MANDATES, AUTH)}
+        return {'files': data, 'sources': sources}
+
+    def issue(self, inputs, previous):
+        issued = self.C.document(inputs['files']['settings'])['issuedAt']
+        return self.fixture.issuer.compose_next(inputs, self.fixture.head(previous), issued)
+
+    def emission_receipt(self, result, base, cid, chain, receipt, bundle):
+        issuer = self.release_issuer
+        stamp = self.C.sha(bundle)
+        args = SimpleNamespace(supersede=True, inputs_sha256=stamp)
+        head = self.fixture.head(result)
+        plan = {'payload': head['authorization'], 'previousHead': self.fixture.head(base),
+                T2.INPUT: {'containerId': cid}}
+        settings = {key: {} for key in ('anchorBinding', 'mandateRoot', 'opensslBinding',
+                                         'installationRef', 'entityRef', 'issuerRef')}
+        observation = plan, result, Mock(), Mock(), Mock(), None, None, None, settings
+        write = Mock()
+        with (patch.dict(issuer.publish.__globals__, os=Mock(O_RDONLY=0, O_DIRECTORY=0, O_NOFOLLOW=0)),
+              patch.object(issuer, 'directory', return_value=1),
+              patch.object(issuer.AUTH, 'attributes', return_value=1),
+              patch.object(issuer, 'authorization_head', return_value=plan['previousHead']),
+              patch.object(issuer.A, 'head', return_value=head),
+              patch.object(issuer, 'sign', return_value=b'fixture signature'),
+              patch.object(issuer, 'write_once', write)):
+            emitted = issuer.publish(args, {'writtenFiles': []}, None, observation,
+                                     (receipt.parent, chain, 1, 1), 'c' * 64, None, 2)
+        _, name, raw = write.call_args.args
+        self.assertEqual(name, receipt.name)
+        self.assertEqual(raw, self.C.canonical(emitted))
+        return raw
+
+    def test_round_trip_from_signed_t2_adapter_and_quota_publications(self):
+        for origin, files in self.publications():
+            base = self.fixture.head(origin)['authorization']
+            n = base['sequence']
+            with self.subTest(origin=n):
+                inputs = self.selected(origin, files)
+                self.assertTrue(self.C.input_set(**inputs))
+                forward = self.issue(inputs, origin)
+                back = self.issue(self.selected(origin, files, forward), forward)
+                for number, result, previous in ((n + 1, forward, origin), (n + 2, back, forward)):
+                    payload = self.fixture.head(result)['authorization']
+                    T2.retained_authorization(base, payload)
+                    self.assertEqual(payload['supersedes'], self.C.sha(previous['authorization']))
+                    self.assertEqual(payload['roles']['adapter']['transportSha256'],
+                                     base['roles']['adapter']['transportSha256'])
+                    self.assertFalse(
+                        any(name.startswith('registry/') for name in result['documents']))
+                    if number == n + 1:
+                        self.assertNotEqual(payload['roles']['southbound']['transportSha256'],
+                                            base['roles']['southbound']['transportSha256'])
+                self.assertEqual(origin['documents'][f'versions/{n}/{T2.SOUTHBOUND}'],
+                                 back['documents'][f'versions/{n + 2}/{T2.SOUTHBOUND}'])
+
+    def test_non_peer_drift_and_unlinked_return_are_refused(self):
+        _, (origin, files), _ = self.publications()
+        inputs = self.selected(origin, files)
+        transport = T2.SNAPSHOT + 'documents/adapter/transport.json'
+        for key, update in (
+            (transport, lambda d: d.update(tableName='other')),
+            (T2.INPUT, lambda d: d['base']['roles']['adapter'].update(containerId='5' * 64)),
+            ('settings', lambda d: d.update(installationRef='different')),
+        ):
+            with self.subTest(key=key), self.assertRaisesRegex(T2.A.OperationDenied, T2.DRIFT):
+                self.issue(d115.change_input(inputs, key, update), origin)
+        forward = self.issue(inputs, origin)
+        bad = self.fixture.head(forward)['authorization'] | {'runtimeConfigurationSha256': 'd' * 64}
+        unlinked = {**forward, 'authorization': self.C.canonical(bad)}
+        with self.assertRaisesRegex(T2.A.OperationDenied, T2.DRIFT):
+            self.issue(self.selected(origin, files, unlinked), unlinked)
+
+    def test_return_requires_this_windows_emission_even_with_identical_payloads(self):
+        C, book = self.C, self.book
+        _, _, (origin, files) = self.publications()
+        selected = self.selected(origin, files)
+        other_cid = '3' * 64
+        foreign = d115.change_input(selected, T2.INPUT, lambda row: row.update(selectedCid=other_cid))
+        forward = self.issue(selected, origin)
+        other = self.issue(foreign, origin)
+        self.assertEqual(forward['authorization'], other['authorization'])
+        base = self.fixture.head(origin)['authorization']
+        peer = C.document(selected['files'][T2.INPUT])
+        profile = C.document(selected['files']['semanticProfile'])
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            install = root / 'install'
+            custody = root / 'custody'
+            work = custody / 'semantic-t2-45'
+            receipt = work / 'issue' / 'result.json'
+            receipt.parent.mkdir(parents=True)
+            index = {'files': {}}
+
+            def bound(raw):
+                path = work / f'{C.sha(raw)}.json'
+                path.write_bytes(raw)
+                return {'path': str(path), 'sha256': C.sha(raw)}
+
+            for name in (T2.INPUT, 'semanticProfile', 'acceptance', 'coordinator'):
+                index['files'][name] = bound(selected['files'][name])
+            bundle = C.canonical(index)
+            args = SimpleNamespace(sequence=46, operation='issue', site_sha256='e' * 64)
+            site = {'originalCid': peer['originalCid'], 'wrapper': root / 'wrapper'}
+            stamp = {'siteSha256': args.site_sha256, 'originSha256': C.sha(origin['authorization'])}
+            chain = install / 'authorization'
+            chain.mkdir(parents=True)
+            metadata = C.canonical(stamp | {'inputsSha256': C.sha(bundle)})
+            for path, raw in ((work / 'inputs.json', bundle),
+                              (chain / '45.json', other['authorization']),
+                              (site['wrapper'], b'wrapper'),
+                              (custody / 'origin.json', C.canonical(stamp)),
+                              (work / 'metadata.json', metadata)):
+                path.write_bytes(raw)
+
+            def read(path, digest):
+                raw = Path(path).read_bytes()
+                self.assertEqual(C.sha(raw), digest)
+                return raw
+
+            reader = SimpleNamespace(read=read, bound=lambda pin: read(pin['path'], pin['sha256']),
+                                     verify=Mock())
+            owner = C.document(selected['files']['coordinator'])
+            native = SimpleNamespace(custody=lambda path, _: (
+                b'{}' if path == owner['journalFile'] else Path(path).read_bytes(), None))
+            found = {'Id': peer['originalCid'], 'Image': peer['originalProfile']['image']}
+            g = book['freeze_release'].__globals__
+            with (patch.dict(g, C=C, require_head=Mock(), available=Mock(),
+                             release_commands=Mock(return_value=(peer['originalProfile'], {})),
+                             stopped_peer=Mock(), inspect_peer=Mock(return_value=found),
+                             observed_peer=Mock()),
+                  patch.object(book['I'].V, 'absolute', side_effect=Path),
+                  patch.object(book['I'], 'native_switch', return_value=native),
+                  patch.object(book['I'], 'coordinator_state'), patch.object(book['I'], 'write_once'),
+                  patch.object(T2, 'publication', return_value={}),
+                  patch.object(T2.S, 'semantic_configuration',
+                               return_value=peer['originalProfile']['configurationSha256'])):
+                # The signed head and index digest both match. Only the emitted CID differs.
+                receipt.write_bytes(self.emission_receipt(other, origin, other_cid, chain, receipt, bundle))
+                with self.assertRaisesRegex(T2.A.OperationDenied, 'FORWARD_ISSUANCE_UNPROVEN'):
+                    book['freeze_release'](args, site, custody, reader, index | {'sources': {}},
+                                           base, {'installRoot': str(install)})
+            receipt.write_bytes(self.emission_receipt(forward, origin, peer['selectedCid'],
+                                                       chain, receipt, bundle))
+            self.assertEqual(book['forward_emission'](native, reader, work, install, site,
+                                                      args.site_sha256, base)[:2],
+                             (peer['selectedCid'], profile))
+
+    def test_upgrade_recompiles_the_same_bytes_as_issue(self):
+        _, (origin, files), _ = self.publications()
+        inputs = self.selected(origin, files)
+        forward = self.issue(inputs, origin)
+        upgrade = self.fixture.upgrade
+        prior = origin
+        fixture = v12.NativeBindingsAndUpgrade().observation_fixture
+        for result, selection in ((forward, inputs),
+                                  (self.issue(self.selected(origin, files, forward), forward),
+                                   self.selected(origin, files, forward))):
+            number = self.fixture.head(result)['sequence']
+            with (patch.object(v12, 'U', upgrade),
+                  fixture((selection, prior, result), version=number) as (args, *_),
+                  patch.object(T2, 'observe', return_value={'containerId': '2' * 64}),
+                  patch.object(T2.S, 'semantic_kernel')):
+                args.adapter_transition = False
+                plan, recomposed = upgrade.observe(args)
+            self.assertEqual(recomposed, result)
+            self.assertEqual(plan['versionAfter'], number)
+            prior = result
+
+    def test_wrong_live_peer_is_refused(self):
+        publication, retained = next(self.publications())
+        inputs = self.selected(publication, retained)
+        drift = d115.change_input(inputs, 'semanticProfile',
+                                  lambda profile: profile.update(network='different-network'))
+        with self.assertRaisesRegex(T2.A.OperationDenied, T2.PEER):
+            self.issue(drift, publication)
+
+        observed_peer = self.book['observed_peer']
+        wrong = {'containerId': '2' * 64}
+        with patch.object(T2.S, 'semantic_observe', return_value=(wrong, {'Id': '2' * 64})):
+            with self.assertRaisesRegex(T2.A.OperationDenied, T2.PEER):
+                observed_peer({}, {}, '1' * 64)
+
+    def test_both_sequences_must_be_vacant(self):
+        with TemporaryDirectory() as work:
+            root = Path(work)
+            for name in ('authorization', 'versions'):
+                (root / name).mkdir()
+            check = self.book['available']
+            forward, returning = T2.release_pair(44)
+            check(root, forward, returning)
+            for path in (root / 'authorization' / f'{forward}.signature.json',
+                         root / 'versions' / str(returning)):
+                path.touch()
+                with self.assertRaisesRegex(T2.A.OperationDenied, self.book['OCCUPIED']):
+                    check(root, forward, returning)
+                path.unlink()
+
+    def test_exact_g3_boot_binding_is_held_before_signing(self):
+        publication, _ = next(self.publications())
+        head = self.fixture.head(publication)['authorization']
+        lease = head['lease']
+        head['lease'] = {**lease, 'generation': 3, 'projection': T2.A.LEASE_G3_PROJECTION,
+                         'footprint': lease['leaseStructureHash']}
+        with self.assertRaisesRegex(T2.A.OperationDenied, T2.BOOT_REBIND):
+            T2.origin_pair(head)
+
+    def test_pins_append_to_quota_profile_and_retain_installed_roles(self):
+        tool = self.pin
+        legacy = tool['ADAPTER_PROFILE_ROLES'] | tool['QUOTA_ROLES'].keys()
+        commit, artifact = '1' * 40, '2' * 40
+        installed = {role: {'artifactCommit': commit, 'sourceCommit': commit, 'sha256': '3' * 64,
+                            'path': '/private/books/' + role} for role in legacy}
+        base = dict.fromkeys(('authoritySha256', 'returnArchiveSha256', 'wrapper', 'upgradeReceipt',
+                              'startReceipt', 'd042', 'volatileSource', 'books'), 'fixture')
+        profile = {'runbooks': installed, 'semanticT2Base': base, 'commit': commit,
+                   'r3QuotaBooks': {}, 'nextSuccessorImage': True, 'semanticDatabase': True}
+        books = dict.fromkeys(tool['RELEASE_BOOKS'], 'fixture')
+        template = (ROOT / 'ops/vps/r3-semantic-t2.sh.in').read_text(encoding='ascii')
+
+        def fake_git(repo, action, flag, value):
+            if flag == '-t':
+                return b'commit\n'
+            name = value.split('/')[-1]
+            if name in ('r3-operate.sh', 'c-probe.sh'):
+                return f'C={commit}\n'.encode()
+            _, operation, version = name.removesuffix('.sh').split('-')
+            return (template.replace('@SOURCE_COMMIT@', commit).replace('@OPERATION@', operation)
+                    .replace('@SEQUENCE@', version.removeprefix('v'))).encode()
+
+        pins = tool['pins']
+        with patch.dict(pins.__globals__, git=fake_git):
+            result = pins(ROOT, profile, dict.fromkeys(tool['release_roles'](44), artifact),
+                          artifact, origin=44, release_books=books)
+            for role in legacy:
+                self.assertEqual(result['runbooks'][role],
+                                 {k: v for k, v in installed[role].items() if k != 'path'})
+            self.assertEqual(result['semanticT2Base']['releases'], {'44': books})
+            self.assertEqual(result['r3QuotaBooks'], profile['r3QuotaBooks'])
+            with self.assertRaisesRegex(tool['Held'], 'BOOK_OCCUPIED'):
+                pins(ROOT, profile, dict.fromkeys(tool['release_roles'](42), artifact),
+                     artifact, origin=42, release_books=books)
+
+    def test_delivery_seals_new_books_at_the_two_selected_sequences(self):
+        generator = runpy.run_path(str(ROOT / 'scripts/gen_r3_runbook_delivery.py'))
+        revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT).decode().strip()
+        names = ('scripts/semantic-t2-r3-book.py', 'tools/semantic_provider_r3/semantic_t2.py',
+                 self.C.MANDATES)
+        overrides = {name: (ROOT / name).read_bytes().replace(b'\r\n', b'\n')
+                     for name in (*names, 'scripts/gen_r3_runbook_delivery.py',
+                                  'scripts/semantic_t2_book_sources.py')}
+        with generator['git_sources'](revision) as base:
+            working = generator['OverlaySources'](base, overrides)
+            books, delivery = self.pin['release_delivery'](ROOT, revision, 44, generator, working)
+        digest = self.C.sha(delivery['SHA256SUMS']).encode()
+        installer = runpy.run_path(str(ROOT / 'scripts/install-ouf-a2.py'))
+        for operation, number in (('issue', 45), ('upgrade', 45), ('issue', 46), ('upgrade', 46)):
+            book = books[f'r3-{operation}-v{number}.sh']
+            installer['check_book_family'](book, operation, str(number), 't2-release-44',
+                                            {'t2-release-44': digest})
+        for name in names:
+            self.assertEqual(delivery[name], overrides[name])
+

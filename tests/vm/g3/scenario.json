@@ -21,6 +21,8 @@
     "adapter-switch-retained-quota": "same-boot",
     "adapter-switch-mountpoints": "same-boot",
     "adapter-switch-semantic-t2": "same-boot",
+    "adapter-switch-semantic-release-forward": "same-boot",
+    "adapter-switch-semantic-release-return": "same-boot",
     "window-native-stage": "reset",
     "window-native-signed": "reset",
     "window-reboot-post-cas": "reset",
@@ -49,6 +51,20 @@
     "window-cut-after-driver-receipt": "clean"
   },
   "caseReceipts": {
+    "adapter-switch-semantic-release-forward": {
+      "origin": 41,
+      "observe": false,
+      "pre": ["D115-41-SIGNED", "D115-41-LIVE"],
+      "post": ["D115-STOP-41", "D115-IP-COEXISTENCE", "D115-D042-ACCEPTANCE", "D115-NO-QUOTA",
+               "D115-SWITCH-42", "D115-LEASE-42", "SEM2-ADOPTED", "SEM2-PREPARED", "SEM2-FORWARD"]
+    },
+    "adapter-switch-semantic-release-return": {
+      "origin": 41,
+      "observe": false,
+      "pre": ["D115-41-SIGNED", "D115-41-LIVE"],
+      "post": ["D115-STOP-41", "D115-IP-COEXISTENCE", "D115-D042-ACCEPTANCE", "D115-NO-QUOTA",
+               "D115-SWITCH-42", "D115-LEASE-42", "SEM2-PREPARED", "SEM2-FORWARD", "SEM2-RETURN"]
+    },
     "adapter-switch-semantic-t2": {
       "observe": false,
       "pre": ["D115-D042-CONTAINERD", "D115-39-SIGNED", "D115-39-LIVE"],

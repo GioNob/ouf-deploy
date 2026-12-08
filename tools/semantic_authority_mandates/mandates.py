@@ -407,7 +407,7 @@ class MandateLedger:
                 "headSha256": hashlib.sha256(view["raws"][-1]).hexdigest() if view["raws"] else None}
 
 
-# --- Detached B1/B2 verification under the current mandate -----------------
+# --- Detached B1/B2 verification ------------------------------------------
 
 def signing_bytes(raw, header):
     require(type(raw) is bytes and 0 < len(raw) <= 131072, "BOUNDED_SIGNED_PAYLOAD_REQUIRED")
@@ -504,10 +504,21 @@ class MandateAuthenticator:
         require(result.returncode == 0, "DETACHED_SIGNATURE_INVALID")
 
     def verify_b1b2_detached(self, raw, signature_raw, role, issuer, installation, entity):
+        return self._verify_detached(raw, signature_raw, role, issuer, installation, entity)
+
+    def verify_acceptance_at_issuance(self, raw, signature_raw, issuer, installation, entity):
+        """Verify historical acceptance against the issuance time in its signed bytes."""
+        issued_at = decode(raw, 131072).get("issuedAt")
+        require(integer(issued_at), "ACCEPTANCE_ISSUED_AT_REQUIRED")
+        return self._verify_detached(raw, signature_raw, "ARTIFACT_ACCEPTANCE", issuer,
+                                     installation, entity, issued_at=instant(issued_at))
+
+    def _verify_detached(self, raw, signature_raw, role, issuer, installation, entity, *, issued_at=None):
         require(type(raw) is bytes and 0 < len(raw) <= 131072 and type(role) is str and role in B1B2_ROLES
                 and all(identity(value) for value in (issuer, installation, entity)), "EXACT_AUTHENTICATION_SCOPE_REQUIRED")
         self.budget.check()
         now = instant(self.clock())
+        require(issued_at is None or issued_at <= now, "ACCEPTANCE_ISSUED_IN_FUTURE")
         ledger = MandateLedger(self.anchor_binding, self.ledger_root, installation, entity, self.clock, self.budget)
         ledger.refresh(now)
         require(ledger.view()["anchor"]["schema"] == B1B2_ANCHOR_SCHEMA, "EXACT_B1B2_ANCHOR_REQUIRED")
@@ -520,7 +531,19 @@ class MandateAuthenticator:
                 and type(record["signature"]) is str and re.fullmatch(r"[0-9a-f]{128}", record["signature"]),
                 "EXACT_DETACHED_SIGNATURE_REQUIRED")
         require(record["keyRef"] in ledger.view()["keys"], "ACTIVE_MANDATE_REQUIRED")
-        mandate = ledger.current(record["keyRef"], role, now)
+        key_ref = record["keyRef"]
+
+        def effective(at):
+            if issued_at is None:
+                return ledger.current(key_ref, role, at)
+            mandate = ledger.at(key_ref, issued_at)
+            require(role in mandate["roles"] and mandate["state"] == "ACTIVE"
+                    and mandate["notBefore"] <= issued_at < mandate["expiresAt"],
+                    "ACCEPTANCE_MANDATE_AT_ISSUANCE_REQUIRED")
+            require(not ledger.ever_revoked(key_ref), "ACCEPTANCE_KEY_REVOKED")
+            return mandate
+
+        mandate = effective(now)
         require(mandate["issuerRef"] == issuer, "ACTIVE_MANDATE_REQUIRED")
         header = {key: value for key, value in record.items() if key != "signature"}
         self.verify(signing_bytes(raw, header), bytes.fromhex(mandate["publicKey"]), bytes.fromhex(record["signature"]))
@@ -528,7 +551,7 @@ class MandateAuthenticator:
         require(finished >= now, "MANDATE_CLOCK_REGRESSED")
         ledger.refresh(finished)
         require(ledger.snapshot() == snapshot, "MANDATE_LEDGER_CHANGED_DURING_VERIFICATION")
-        require(ledger.current(record["keyRef"], role, finished) == mandate, "ACTIVE_MANDATE_REQUIRED")
+        require(effective(finished) == mandate, "ACTIVE_MANDATE_REQUIRED")
         self.budget.check()
         return True
 

@@ -1200,3 +1200,29 @@ sulla 42 della finestra Gateway #152. La 43 seleziona il southbound quota e
 la 44 riusa il southbound e l’acceptance della 42. A2 conserva i ruoli della
 finestra adapter e aggiunge i book quota sigillati. Restano da qualificare
 le prove Linux, VM e native dell’intera finestra. [Report](OUF_D107_V42_REPORT.md)
+
+## 8 dicembre 2026 · adozione A2 di una testa R3 avanzata
+
+Il candidato locale lega al digest approvato la catena firmata, gli indici
+dei passaggi adapter o quota e il peer Semantic in esercizio. Dopo l'apply
+la ricevuta privata A2 abilita il rilascio dalla testa verificata. I book
+storici 41/42 si ricostruiscono dai blob pubblicati. Restano la qualifica
+nel guest G3 e il preflight di sito. [Procedura](OUF_SEMANTIC_T2_RELEASE_ANY_ORIGIN.md)
+
+## 8 dicembre 2026 · correzioni della review Semantic T2
+
+L'adozione riusa il confronto del runtime D-115 e la verifica distaccata
+dell'acceptance B1. Il ritorno richiede la ricevuta N+1 con CID, indice e
+digest firmato della stessa finestra. A2 archivia la N+2 come nuova base
+applicativa dopo la sonda C. L'installer lega l'immagine al sito della
+coppia configurata più recente. Nelle dieci suite del giro 2 passano
+370 casi, con 14 skip. [Procedura](OUF_SEMANTIC_T2_RELEASE_ANY_ORIGIN.md)
+
+## 8 dicembre 2026 · mandato D-115 all'emissione
+
+L'adozione usa l'`issuedAt` firmato di ciascuna acceptance per verificare
+il mandato storico. Il controller D-115 live usa l'orologio corrente.
+Le fixture con ledger e firme Ed25519 coprono scadenza, validità e revoca.
+Un test A2 copre il rifiuto dell'immagine difforme prima dello stop.
+Nelle dieci suite del giro 2 passano 375 test, con 14 skip.
+[Procedura](OUF_SEMANTIC_T2_RELEASE_ANY_ORIGIN.md)
