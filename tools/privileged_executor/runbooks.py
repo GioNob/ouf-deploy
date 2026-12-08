@@ -394,36 +394,43 @@ def stop_scope(row):
 def origin_preflight(cfg, observe, *, acceptable=None, code="R3_ORIGIN_NOT_OPERATING"):
     path = cfg["leaseJournal"]
     end = time.monotonic() + renewal_wait_seconds(cfg)
+    last_renewal_error = None
     while True:
         lease = read(path)
-        need(time.monotonic() < end, code)
+        if time.monotonic() >= end:
+            break
         if lease_ready(lease):
             try:
                 observation = observe(end)
             except subprocess.TimeoutExpired:
-                raise Held(code) from None
+                break
             except Held as error:
                 if str(error) not in RENEWAL_OBSERVATION_REASONS:
                     raise
-                need(time.monotonic() < end, code)
+                last_renewal_error = error
+                if time.monotonic() >= end:
+                    break
+                # G3 can republish the same READY document before this readback.
                 try:
-                    current = read(path)
+                    lease = read(path)
                 except (OSError, ValueError, Held):
                     raise error from None
-                if current == lease:
-                    raise
-                lease = current
             else:
-                need(time.monotonic() < end, code)
+                if time.monotonic() >= end:
+                    break
                 lease = read(path)
-                need(time.monotonic() < end, code)
+                if time.monotonic() >= end:
+                    break
                 if lease_ready(lease) and (acceptable is None or acceptable(observation)):
                     return observation
-        need(lease["state"] in ("LEASE_UPDATING", "LEASE_READY"), code)
         remaining = end - time.monotonic()
-        need(remaining > 0, code)
+        if remaining <= 0:
+            break
+        need(lease["state"] in ("LEASE_UPDATING", "LEASE_READY"), code)
         time.sleep(min(.1, remaining))
-        need(time.monotonic() < end, code)
+        if time.monotonic() >= end:
+            break
+    raise last_renewal_error or Held(code)
 
 
 def stop_retry_ready(row, submitted):

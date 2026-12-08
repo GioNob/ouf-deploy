@@ -135,6 +135,44 @@ fi
         self.assertEqual(homes[1].parent, homes[0])
         self.assertTrue(all((home / ".ouf-c-probe-v27-state").is_file() for home in homes))
 
+    def test_preflight_retries_when_renewal_restores_identical_journal(self):
+        lease = self.root / "lease.json"
+        ready = {"state": "LEASE_READY", "leaseAuthorized": True, "epoch": 1}
+        self.config["leaseJournal"] = lease
+        observation = {"planSha256": STAMP}
+        observe = Mock(side_effect=[runbooks.Held("G3_JOURNAL_DENIED"), observation])
+
+        # C sees UPDATING, but G3 restores READY before A2 reads the journal again.
+        with patch.object(runbooks, "read", side_effect=[ready.copy() for _ in range(4)]), \
+                patch.object(runbooks.time, "sleep"):
+            self.assertIs(runbooks.origin_preflight(self.config, observe), observation)
+        self.assertEqual(observe.call_count, 2)
+
+    def test_preflight_raises_last_native_renewal_error_at_deadline(self):
+        ready = {"state": "LEASE_READY", "leaseAuthorized": True}
+        self.config.update(leaseJournal=self.root / "lease.json", r3RenewalWaitSeconds=1)
+        last_error = runbooks.Held("G3_JOURNAL_DENIED")
+        now = 0.0
+
+        def wait(seconds):
+            nonlocal now
+            now += seconds
+
+        def observe(deadline):
+            self.assertEqual(deadline, 1.0)
+            self.assertLess(now, deadline)
+            if now == 0:
+                raise runbooks.Held("C_R3_G3_PUBLICATION_CHANGED")
+            raise last_error
+
+        with patch.object(runbooks, "read", return_value=ready), \
+                patch.object(runbooks.time, "monotonic", side_effect=lambda: now), \
+                patch.object(runbooks.time, "sleep", side_effect=wait), \
+                self.assertRaises(runbooks.Held) as held:
+            runbooks.origin_preflight(self.config, observe)
+        self.assertEqual(now, 1.0)
+        self.assertIs(held.exception, last_error)
+
     def test_preflight_preserves_native_diagnosis_before_lease_readback(self):
         ready = {"state": "LEASE_READY", "leaseAuthorized": True}
         updating = {**ready, "state": "LEASE_UPDATING"}

@@ -238,10 +238,14 @@ ripete la lettura se incontra `LEASE_UPDATING`. Impostare
 `r3RenewalWaitSeconds` nel profilo A2 per scegliere una finestra intera
 tra 1 e 60 secondi. Il valore predefinito è 15. La finestra comprende
 le osservazioni native e il controllo della pubblicazione successiva.
-Vale anche per ogni ripiano dello stop dopo una collisione. Alla
-scadenza il preflight restituisce `R3_ORIGIN_NOT_OPERATING` e il ripiano
-dello stop restituisce `RENEWAL_TIMEOUT`. Una diagnosi nativa estranea
-al rinnovo, come `C_SEMANTIC_CONFIGURATION_DRIFT`, resta visibile.
+Vale anche per ogni ripiano dello stop dopo una collisione. Un motivo
+riconosciuto come transitorio durante il rinnovo, come `G3_JOURNAL_DENIED`,
+consente un nuovo tentativo anche se G3 ha già ripubblicato lo stesso
+documento `LEASE_READY`. Alla scadenza emerge l'ultima diagnosi nativa
+di rinnovo, se presente. Altrimenti il preflight restituisce
+`R3_ORIGIN_NOT_OPERATING` e il ripiano dello stop `RENEWAL_TIMEOUT`.
+Una diagnosi estranea al rinnovo, come `C_SEMANTIC_CONFIGURATION_DRIFT`,
+emerge subito.
 
 Quando A2 registra `stop-no-effect`, conservare il journal e avviare
 un nuovo dispatch con un nuovo plan e una nuova approvazione A2.

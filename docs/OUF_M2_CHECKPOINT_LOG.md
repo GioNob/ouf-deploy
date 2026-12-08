@@ -1306,3 +1306,10 @@ comprende il processo di osservazione e conserva le diagnosi native
 estranee al rinnovo. Il confronto dello stop esclude il contatore orario
 del supervisore. La preparazione da ricevuta verifica il descrittore del
 profilo installato e pubblica il solo stato di preparazione.
+
+## 8 dicembre 2026 · R-081 / D-129 · Giro 3
+
+Il preflight ritenta entro la finestra A2 anche quando G3 ripubblica lo
+stesso documento `LEASE_READY`. Se la finestra scade, emerge l'ultima
+diagnosi nativa di rinnovo osservata. Due regressioni offline coprono
+il successo con letture identiche e la scadenza con errore persistente.

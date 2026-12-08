@@ -11,6 +11,8 @@ qualifica su Linux e il collegamento al kit operatore.
 Il giro 2 comprende la ripartenza T2 con l'ammissione dell'immagine
 attestata, il limite temporale del comando nativo e la lettura del
 profilo installato sullo stesso descrittore.
+Il giro 3 ritenta il preflight quando G3 ripubblica lo stesso journal
+`LEASE_READY` e conserva l'ultima diagnosi nativa di rinnovo alla scadenza.
 [Procedura](OUF_SEMANTIC_T2_RELEASE_ANY_ORIGIN.md)
 
 ## Sprint 03 · rilascio Semantic T2 da una testa avanzata
