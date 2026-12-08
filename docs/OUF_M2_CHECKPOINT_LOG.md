@@ -1252,3 +1252,13 @@ copia e degli import isolati, la suite del harness G3 e quella Semantic
 T2 any-origin. La suite no-delta conferma anche la parità del messaggio
 JSON malformato. Restano i quattro fallimenti di `DEP_58LO_03` già
 presenti nella CI e la qualifica completa nei due guest.
+
+## 8 dicembre 2026 · parità A2 e pin del socket G3
+
+`DEP_58LO_03` passa su `fca9eb25`. I quattro scarti del run della
+PR #307 seguivano modifiche della PR alle posizioni protette. Il candidato
+rispetta i riferimenti già fissati dal test. Le VM 24 e 25 hanno rifiutato
+il sito per il percorso Docker della fixture, durante adozione e prepare
+rispettivamente. Il sito ora usa il percorso pubblicato dall'ingress.
+Passano parità no-delta (41, uno skip Linux), Semantic T2 (23) e
+harness G3 (76, uno skip Linux). La qualifica dei due guest resta pendente.

@@ -1695,6 +1695,33 @@ class G3ScenarioTests(unittest.TestCase):
             for name in ("quotaMigration", "adapterQuotaProof", "adapterQuotaPostEvidence", "adapterQuotaGetEvidence"):
                 self.assertNotIn(f"adapter-switch-inputs/{name}", manifest)
 
+    def test_semantic_release_site_pins_the_published_ingress_socket(self):
+        import runpy
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            host = Mock(WORK=root, CHAIN=root, WRAPPER=root / "wrapper",
+                        SOCKET="unix:///var/run/docker.sock")
+            host.docker.return_value = "sha256:" + "a" * 64
+            with patch.dict(sys.modules, adapter_switch=host, adapter_switch_semantic_t2=Mock()):
+                guest = runpy.run_path(str(VM / "g3/adapter_switch_semantic_release.py"))
+            exercise = guest["exercise"]
+            docker = {"path": "/usr/bin/docker", "sha256": "b" * 64}
+            ingress = {"dockerBinding": docker, "dockerSocket": "/run/docker.sock"}
+            data = {"identityProviderPeer": {"peer": ingress}, "semanticProfile": {}}
+            for mode in ("forward", "return"):
+                with self.subTest(mode=mode):
+                    work = root / mode
+                    work.mkdir()
+                    with patch.dict(exercise.__globals__, WORK=work, delivery=Mock(),
+                                    adopt=Mock(), invoke=Mock(side_effect=StopIteration)):
+                        with self.assertRaises(StopIteration):
+                            exercise(f"adapter-switch-semantic-release-{mode}", data,
+                                     {"docker": docker, "systemctl": {}}, {}, "c" * 64,
+                                     "image", {"authorization": {"sequence": 42}}, {}, {}, Mock())
+                    self.assertEqual(host.write.call_args.args[1]["docker"],
+                                     {**docker, "socket": "unix:///run/docker.sock"})
+
     def test_quota_window_stages_the_grammar_origin_and_chain(self):
         suite, spec = contract("g3/adapter-switch-quota")
         self.assertEqual(spec["origin"], 42)

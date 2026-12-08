@@ -18,9 +18,11 @@ spetta al coordinatore dopo il commit sorgente.
 Il giro 6 ripristina il messaggio pubblico del lock A2 e corregge due
 blocchi osservati nella CI della PR #307. Il preflight G3 copia la libreria
 A2 per il caso forward. Il book valida il percorso di custodia come
-stringa nel caso return. Restano aperti i quattro scarti di posizione
-rispetto ai riferimenti storici del test `DEP_58LO_03`, già presenti in CI,
-e la qualifica nei due guest.
+stringa nel caso return. Il giro 7 verifica che `DEP_58LO_03` passi su
+`fca9eb25` e riporta il delta A2 entro il vincolo sulle posizioni
+sorgente. La fixture G3 usa il percorso Docker pubblicato dall'ingress
+firmato per l'adozione forward e il prepare return. La qualifica completa
+nei due guest resta pendente.
 Per il lease kernel di generazione 3 il book si ferma prima della firma.
 [Procedura](OUF_SEMANTIC_T2_RELEASE_ANY_ORIGIN.md)
 

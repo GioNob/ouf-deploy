@@ -117,11 +117,14 @@ def exercise(case, data, native, authority, original_cid, image, origin, live, d
     custody = WORK / 'semantic-release-custody'
     custody.mkdir(mode=0o700)
     image_id = docker('image', 'inspect', '--format', '{{.Id}}', image)
+    # Match the socket path published in the signed Semantic ingress.
+    peer_socket = data['identityProviderPeer']['peer']['dockerSocket']
     site = write(WORK / 'semantic-release-site.json', {
         'schema': SITE, 'baseInputs': bind(WORK / 'forward/inputs/inputs.json'),
         'baseAuthorization': bind(CHAIN / f'{number}.json'), 'originalCid': original_cid,
         'authorityProfile': authority, 'wrapper': str(WRAPPER),
-        'docker': {**native['docker'], 'socket': SOCKET}, 'systemctl': native['systemctl'],
+        'docker': {**native['docker'], 'socket': 'unix://' + peer_socket},
+        'systemctl': native['systemctl'],
         'custody': str(custody), 'image': image_id})
     if case.endswith('-forward'):
         details['adoption'] = adopt(entry, native, site, origin, original_cid, profile)

@@ -18,7 +18,7 @@ if __name__ == "__main__":
 sys.path.insert(0, str(ROOT / "lib"))
 from mandate import Held, authorize, github_reader, need, validate
 from store import read, trusted
-from pipeline import Cutover, install_cert_renewal
+from pipeline import Cutover, adopt_cli, install_cert_renewal, prepare_entry_environment
 from module_operation import ModuleInstall, ModuleRelease
 from gateway_operation import GatewayRelease
 from vertical_mock_admin import OPERATION, VerticalMockAdmin
@@ -38,12 +38,12 @@ def dispatch(req, cfg, state, get, source_get=None, *, token=None):
 
 def main():
     import fcntl
-    cfg = entry_profile()
+    need(os.geteuid() == 0 and sys.flags.isolated, "ROOT_ENTRYPOINT_ONLY")
+    prepare_entry_environment()
+    # The runner sudoers rule permits only the argument-free dispatch.
     if len(sys.argv) != 1:
-        # The runner sudoers rule permits only the argument-free dispatch.
-        adopt_cli(cfg)
-        return
-
+        return adopt_cli(ROOT, sys.argv[1:])
+    cfg = read(ROOT / "profile.json")
     raw = sys.stdin.buffer.read(8193)
     need(0 < len(raw) <= 8192, "REQUEST_LIMIT")
     envelope = json.loads(raw)
@@ -59,33 +59,6 @@ def main():
             source_get = github_reader(cfg[image_key]["ci"]["repository"], token)
         response = dispatch(req, cfg, ROOT / "state", github_reader(cfg["repository"], token), source_get, token=token)
     print(json.dumps(response, separators=(",", ":")))
-
-
-def entry_profile():
-    need(os.geteuid() == 0 and sys.flags.isolated, "ROOT_ENTRYPOINT_ONLY")
-    os.umask(0o077)
-    os.chdir("/")
-    os.environ.clear()
-    os.environ.update(PATH="/usr/sbin:/usr/bin:/sbin:/bin", LC_ALL="C")
-    return read(ROOT / "profile.json")
-
-
-def adopt_cli(cfg):
-    import fcntl
-    from mandate import hex64
-
-    args = sys.argv[1:]
-    plan = len(args) == 3 and args[:2] == ["adopt", "plan"]
-    apply = len(args) == 4 and args[:2] == ["adopt", "apply"] and hex64(args[3])
-    need(plan or apply, "ROOT_ADOPTION_ARGUMENTS")
-    state = ROOT / "state"
-    with trusted(ROOT / "lock", private=True).open("rb") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        request = {"run": "adoption-observations", "release": "next", "direction": "forward",
-                   "phase": "plan"}
-        controller = Cutover(cfg, state, request)
-        result = controller.adopt_external_head(Path(args[2]), args[3] if apply else None)
-    print(json.dumps(result, separators=(",", ":")))
 
 
 def public_error(error):

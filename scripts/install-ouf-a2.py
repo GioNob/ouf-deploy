@@ -84,8 +84,7 @@ def check_book_family(raw, op, version, expected, manifests):
     # declares its own manifest and inserts an exact operation and sequence.
     quota_pins = re.findall(rb"^OUF_R3_QUOTA_MANIFEST_SHA256=([0-9a-f]{64})$", raw, re.M)
     family = ("t2" if t2_marker in lines else "quota" if quota_marker in lines or quota_pins else None)
-    release = isinstance(expected, str) and expected.startswith("t2-release-")
-    check(family == ("t2" if release else expected), "RUNBOOK_FAMILY_DRIFT")
+    check(family == (expected.partition("-")[0] if expected else None), "RUNBOOK_FAMILY_DRIFT")
     if family == "t2":
         entry = ('exec "$python" -I -B scripts/semantic-t2-r3-book.py --site "$site" '
                  f'--site-sha256 "$site_sha256" {version} {op} "$@"').encode("ascii")
@@ -163,28 +162,18 @@ def inspect(profile):
     check(29 <= last <= 256, "RUNBOOK_SET_REQUIRED")  # R3 authorization.MAX_CHAIN
     quota_window = "r3QuotaBooks" in cfg
     check(not quota_window or "semanticT2Base" in cfg, "R3_QUOTA_BASE_REQUIRED")
-    manifests = {}
-    families = {}
-    release_images = {}
-    release_versions = set()
-    legacy_last = last
+    manifests, families = {}, {}
+    legacy_last, release_versions = last, set()
     if "semanticT2Base" in cfg:
         base = cfg["semanticT2Base"]
-        receipts = {"wrapper", "upgradeReceipt", "startReceipt", "d042"}
-        stamps = {"authoritySha256", "returnArchiveSha256"}
-        check(isinstance(base, dict) and set(base) - {"books", "releases"}
-              == receipts | stamps | {"volatileSource"} and "nextSuccessorImage" in cfg,
-              "SEMANTIC_T2_PROFILE")
-        releases = base.get("releases", {})
-        check(isinstance(releases, dict), "SEMANTIC_T2_RELEASE_PROFILE")
-        if releases:
-            legacy_return = "issue-42" in roles and "41" not in releases
-            legacy_last = 44 if quota_window else (42 if legacy_return else 43)
-        check(legacy_last == 44 if quota_window else legacy_last in (42, 43), "SEMANTIC_T2_PROFILE")
-        check(all(isinstance(base[key], str) and re.fullmatch("[0-9a-f]{64}", base[key])
-                  for key in stamps), "SEMANTIC_T2_PROFILE")
-        for key in receipts:
-            binding = base[key]
+        receipts, stamps = {"wrapper", "upgradeReceipt", "startReceipt", "d042"}, {"authoritySha256", "returnArchiveSha256"}
+        check(isinstance(base, dict) and set(base) - {"books", "releases"} == receipts | stamps | {"volatileSource"}
+              and "nextSuccessorImage" in cfg, "SEMANTIC_T2_PROFILE")
+        helper = types.ModuleType("semantic_t2_install_books")
+        exec(compile(blob("tools/privileged_executor/semantic_t2_install_books.py"), helper.__name__, "exec"), vars(helper))
+        legacy_last, release_versions = helper.validate(
+            cfg, roles, last, stamps, families, manifests, check, safe, book_file, delivery_pin)
+        for binding in (base[name] for name in receipts):
             check(isinstance(binding, dict) and set(binding) == {"path", "sha256"}
                   and isinstance(binding["path"], str) and Path(binding["path"]).is_absolute()
                   and isinstance(binding["sha256"], str)
@@ -206,34 +195,6 @@ def inspect(profile):
             families[41] = "t2"
             if legacy_last == 42:
                 families[42] = "t2"
-        for origin, books in releases.items():
-            check(re.fullmatch(r"[1-9][0-9]{1,2}", origin) and 40 < int(origin) <= last - 2
-                  and isinstance(books, dict)
-                  and set(books) == {"site", "python", "delivery", "d042", "volatileSource"},
-                  "SEMANTIC_T2_RELEASE_PROFILE")
-            for name in ("site", "python", "d042"):
-                book_file(books[name], "SEMANTIC_T2_BOOK_BINDING")
-            site = json.loads(Path(books["site"]["path"]).read_bytes())
-            check(site["schema"] == "ouf.semantic-provider-r3-t2-book-site.v2"
-                  and re.fullmatch(r"sha256:[0-9a-f]{64}", site["image"]),
-                  "SEMANTIC_T2_RELEASE_SITE_DRIFT")
-            release_images[int(origin)] = site["image"]
-            book_file(site["baseAuthorization"], "SEMANTIC_T2_BOOK_BINDING")
-            check(json.loads(Path(site["baseAuthorization"]["path"]).read_bytes())["sequence"]
-                  == int(origin), "SEMANTIC_T2_RELEASE_SITE_DRIFT")
-            volatile = Path(books["volatileSource"])
-            check(volatile.is_absolute() and volatile.is_dir(), "SEMANTIC_T2_VOLATILE_SOURCE")
-            safe(volatile)
-            family = "t2-release-" + origin
-            manifests[family] = delivery_pin(books, "SEMANTIC_T2_BOOK_DELIVERY")
-            pair = {int(origin) + 1, int(origin) + 2}
-            check(not pair.intersection(families) and (not quota_window or min(pair) > legacy_last),
-                  "SEMANTIC_T2_RELEASE_BOOK_OCCUPIED")
-            families.update(dict.fromkeys(pair, family))
-            release_versions.update(pair)
-        if release_images:
-            check(release_images[max(release_images)] == cfg["nextSuccessorImage"]["ci"]["imageId"],
-                  "SEMANTIC_T2_RELEASE_SITE_DRIFT")
     if quota_window:
         books = cfg["r3QuotaBooks"]
         check(isinstance(books, dict) and set(books) == {"python", "delivery"}, "R3_QUOTA_BOOKS")
@@ -241,8 +202,7 @@ def inspect(profile):
         manifests["quota"] = delivery_pin(books, "R3_QUOTA_BOOK_DELIVERY")
         families.update({43: "quota", 44: "quota"})
     issue_end = 42 if "semanticT2Base" in cfg and legacy_last >= 43 else legacy_last + 1
-    issue_versions = set(range(28, issue_end)) | ({43, 44} if quota_window else set())
-    issue_versions.update(release_versions)
+    issue_versions = release_versions | set(range(28, issue_end)) | ({43, 44} if quota_window else set())
     expected = {f"{op}-{version}" for op in ops for version in (issue_versions if op in ("issue", "upgrade") else range(27, last + 1))}
     check(roles == expected, "RUNBOOK_SET_REQUIRED")
     for role in sorted(roles):
