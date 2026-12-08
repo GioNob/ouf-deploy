@@ -29,6 +29,16 @@ Passano la matrice portabile su Windows e `DEP_58LO_03`.
 Per il lease kernel di generazione 3 il book si ferma prima della firma.
 [Procedura](OUF_SEMANTIC_T2_RELEASE_ANY_ORIGIN.md)
 
+### Adozione della testa 42 con journal vivo
+
+Il preflight di sito del giorno 8 ha rilevato `R3_INPUT_HASH_DRIFT` sul
+journal del coordinatore referenziato da `site.baseInputs`. Il candidato
+verifica lo stato corrente solo quando il pin punta al journal dell'owner
+vincolato. Le copie storiche e gli altri ingressi mantengono il controllo
+SHA-256. Il caso G3 forward usa il percorso vivo con l'hash precedente al
+rinnovo. Restano la rigenerazione dei book 43/44 a cura dell'owner e la
+verifica su sito.
+
 ## Sprint 03/task-gw-store-perm · D4 Gateway T2
 
 Preparato l'apply governato per l'accesso di gruppo allo store operativo

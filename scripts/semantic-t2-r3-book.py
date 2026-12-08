@@ -154,6 +154,39 @@ def verify_adopted_acceptance(verifier, settings, files):
         'R3_ADAPTER_TRANSITION_ACCEPTANCE_UNPROVEN')
 
 
+def adoption_files(reader, pins):
+    files = {key: reader.bound(pin) for key, pin in pins.items() if key != 'coordinationJournal'}
+    if 'coordinationJournal' not in pins:
+        return files
+    pin = pins['coordinationJournal']
+    C.require(type(pin) is dict and pin.keys() == {'path', 'sha256'},
+              'R3_EXACT_INPUT_BINDING_REQUIRED')
+    owner = C.document(files['coordinator'])
+    if pin['path'] != owner['journalFile']:
+        files['coordinationJournal'] = reader.bound(pin)
+        return files
+    C.require(I.V.hashed(pin['sha256']), 'R3_INPUT_HASH_REQUIRED')
+    journal, _ = I.native_switch().custody(owner['journalFile'], 0o600)
+    row = C.document(journal)
+    lease_ready = row.get('state') == 'LEASE_READY'
+    settings = C.document(files['settings'])
+    C.require(reader.bound(settings['coordinatorBinding']) == files['coordinator'],
+              'R3_COORDINATOR_INPUT_DRIFT')
+    # Same checks as I.coordinator_state, with the live lease state admitted.
+    C.require(row.get('state') == ('LEASE_READY' if lease_ready else 'QUIESCED')
+              and row.get('leaseAuthorized') is lease_ready
+              and row.get('startAuthorized') is False, 'R3_COORDINATOR_NOT_QUIESCED')
+    C.require(row.get('transactionId') == owner['binding']['transactionId']
+              and all(row.get(k) == v for k, v in owner['binding'].items()),
+              'R3_COORDINATOR_BINDING_DRIFT')
+    # Composition checks the quiescent issuance precondition. Journal state
+    # does not enter the signed payload, which adoption compares byte for byte.
+    files['coordinationJournal'] = C.canonical({
+        **row, 'state': 'QUIESCED', 'leaseAuthorized': False,
+    }) if lease_ready else journal
+    return files
+
+
 def adoption_step(root, previous, current, evidence, old_docs, new_docs, settings):
     """Rebuild the signed payload with the same comparisons as issue and upgrade."""
     sequence = current['sequence']
@@ -166,7 +199,7 @@ def adoption_step(root, previous, current, evidence, old_docs, new_docs, setting
     tables = [f"{role}={row['tableName']}" for role, row in previous['roles'].items()]
     reader, files, sources, _ = U.read_inputs(SimpleNamespace(
         inputs=pins['path'], inputs_sha256=pins['sha256'], install_root=str(root),
-        issued_at=current['issuedAt'], table_name=tables))
+        issued_at=current['issuedAt'], table_name=tables), load_files=adoption_files)
     adapter = T2.D115.INPUT in files
     C.require((adapter or C.QUOTA_INPUT in files) and T2.INPUT not in files
               and 'leaseTransitionPlan' not in files, 'R3_SEMANTIC_T2_ADOPTION_PROFILE')

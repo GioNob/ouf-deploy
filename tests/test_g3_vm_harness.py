@@ -1708,7 +1708,12 @@ class G3ScenarioTests(unittest.TestCase):
             exercise = guest["exercise"]
             docker = {"path": "/usr/bin/docker", "sha256": "b" * 64}
             ingress = {"dockerBinding": docker, "dockerSocket": "/run/docker.sock"}
-            data = {"identityProviderPeer": {"peer": ingress}, "semanticProfile": {}}
+            live_journal = root / "coordination-journal.json"
+            journal_pin = {"path": "/snapshot/journal.json", "sha256": "c" * 64}
+            host.load.return_value = {"files": {"coordinationJournal": journal_pin.copy()}}
+            host.bind.return_value = {"sha256": "d" * 64}
+            data = {"identityProviderPeer": {"peer": ingress}, "semanticProfile": {},
+                    "coordinator": {"journalFile": str(live_journal)}}
             for mode in ("forward", "return"):
                 with self.subTest(mode=mode):
                     work = root / mode
@@ -1721,6 +1726,11 @@ class G3ScenarioTests(unittest.TestCase):
                                      "image", {"authorization": {"sequence": 42}}, {}, {}, Mock())
                     self.assertEqual(host.write.call_args.args[1]["docker"],
                                      {**docker, "socket": "unix:///run/docker.sock"})
+                    if mode == "forward":
+                        self.assertEqual(host.write.call_args_list[-2].args, (
+                            work / "semantic-release-live-inputs.json",
+                            {"files": {"coordinationJournal": {**journal_pin, "path": str(live_journal)}}},
+                        ))
 
     def test_quota_window_stages_the_grammar_origin_and_chain(self):
         suite, spec = contract("g3/adapter-switch-quota")
