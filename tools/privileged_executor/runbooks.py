@@ -97,18 +97,18 @@ class Books:
              "RUNBOOK_COMMIT_DRIFT")
         return path
 
-    def invoke(self, path, argv, env, approved):
+    def invoke(self, path, argv, env, approved, *, deadline=None):
         command = book_command(path, argv)
         options = {"cwd": self.home, "env": env, "stdin": subprocess.DEVNULL,
                    "stdout": subprocess.PIPE, "stderr": subprocess.DEVNULL, **dispatch_lock_options()}
-        if not approved or self.guard is None:
+        if deadline is None and (not approved or self.guard is None):
             return subprocess.run(command, **options, timeout=1200)
         started = time.monotonic()
-        remaining = self.guard()
+        remaining = self.guard() if deadline is None else deadline - started
         deadline = started + min(remaining, 1200)
-        # The reviewed shell may perform multiple effects. Stop its process
-        # group at the window boundary and retain the one-shot claim.
-        need(time.monotonic() < deadline, "R3_WINDOW_CLOSED")
+        # Stop the whole book, including its native child, at the deadline.
+        # A guarded apply retains its one-shot claim.
+        require_book_time(command, deadline, approved)
         with subprocess.Popen(command, **options, start_new_session=True) as process:
             try:
                 out, _ = process.communicate(timeout=max(0, deadline - time.monotonic()))
@@ -117,7 +117,7 @@ class Books:
                     os.killpg(process.pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
-                if remaining <= 1200:
+                if approved and remaining <= 1200:
                     raise Held("RUNBOOK_WINDOW_OUTCOME_UNPROVEN") from None
                 raise
         return subprocess.CompletedProcess(command, process.returncode, out)
@@ -125,7 +125,7 @@ class Books:
     def adopt(self, version, evidence, archive_head):
         return adopt_book(self, version, evidence, archive_head)
 
-    def call(self, op: str, version: int, approved=None, *, observe_stopped=False):
+    def call(self, op: str, version: int, approved=None, *, observe_stopped=False, deadline=None):
         need(not (op in ("issue", "upgrade") and quota_transition(self.cfg, version)), "R3_QUOTA_OPERATOR_REQUIRED")
         path = stop_observation_binding(self, op, version, approved, observe_stopped)
         env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": str(self.home), "LC_ALL": "C"}
@@ -153,7 +153,7 @@ class Books:
             env["C_PROBE_STATE"] = str(self.home / f".ouf-c-probe-v{version}-state")
         need(approved is None or hex64(approved), "RUNBOOK_DIGEST")
         argv = ["apply", approved] if approved else ["plan"]
-        result = self.invoke(path, argv, env, approved)
+        result = self.invoke(path, argv, env, approved, **observation_timing(approved, deadline))
         # Legacy wrappers write delivery diagnostics before their final canonical JSON line.
         try:
             row = json.loads(result.stdout.splitlines()[-1])
@@ -173,9 +173,9 @@ class Books:
                 and row.get("privateKeysRead") == row.get("signaturesIssued") == 0 and row.get("writtenFiles") == []):
             save(self.home / "issue-no-effect", {"plan": approved, "result": row})
             raise Held("ISSUANCE_REQUIRES_NEW_REVIEW")
-        need((result.returncode == 0 and row.get("status") == (SUCCESS[op] if approved else "PLAN_READY")
-              and hex64(row["planSha256"]) and (not approved or row["planSha256"] == approved))
-             or stopped_observation(observe_stopped, result.returncode, row), "RUNBOOK_HELD")
+        success = (result.returncode == 0 and row.get("status") == (SUCCESS[op] if approved else "PLAN_READY")
+                   and hex64(row["planSha256"]) and (not approved or row["planSha256"] == approved))
+        require_book_result(success or stopped_observation(observe_stopped, result.returncode, row), result, row, deadline)
         if op in ("stop", "start") and result.returncode == 0:
             obs = row["lastObservation"]
             need(obs["authorization"]["sequence"] == version and obs["authorization"]["decision"] == "OPERATE",
@@ -228,7 +228,7 @@ def stop(books, version, approved, record):
             current = replan_stop(
                 books,
                 approved_scope,
-                observe=lambda: books.call("stop", version),
+                observe=lambda deadline: books.call("stop", version, deadline=deadline),
                 acceptable=lambda row: stop_retry_ready(row, submitted),
             )
             # Keep each admitted digest in the effect journal.
@@ -346,11 +346,14 @@ def selected_probe_inputs(books, version, t2, release):
 
 STOP_PLAN_METADATA = ("outputDirectory", "planSha256")
 STOP_LEASE_RENEWAL_FIELDS = ("epoch", "leaseEpoch", "expiresAt", "leaseExpiresAt", "renewal", "renewalObservation")
+STOP_SUPERVISOR_VOLATILE_FIELDS = ("activationsLastHour",)
 STOP_SUPERVISOR_RENEWAL_REASONS = {"RECOVERED", "RENEWAL_RETRY_PENDING", "RENEWED"}
 # Keep complete signed head, candidate (CID, live epoch, image when present,
 # Docker generation), table and supervisor bindings. Future fields also bind
 # by default, including anything added outside the renewal fields below.
 STOP_OBSERVATION_BINDINGS = ("authorization", "configurationSha256", "candidates", "tables", "supervisor")
+RENEWAL_OBSERVATION_REASONS = {"C_R3_PRECONDITIONS_UNSATISFIED",
+                               "C_R3_G3_PUBLICATION_CHANGED", "G3_JOURNAL_DENIED"}
 
 
 def renewal_wait_seconds(cfg):
@@ -372,9 +375,12 @@ def stop_observation_scope(observation):
     # pending publication. A quiesced, blocked, or invalid lease still binds.
     if lease["state"] == "LEASE_UPDATING" and type(lease["leaseAuthorized"]) is bool:
         stable["lease"].update(state="LEASE_READY", leaseAuthorized=True)
-    supervisor = stable.get("supervisor", {})
-    if supervisor.get("state") == "ACTIVE" and supervisor.get("reason") in STOP_SUPERVISOR_RENEWAL_REASONS:
-        stable["supervisor"] = {**supervisor, "reason": "LEASE_RENEWAL"}
+    if "supervisor" in stable:
+        supervisor = {key: value for key, value in stable["supervisor"].items()
+                      if key not in STOP_SUPERVISOR_VOLATILE_FIELDS}
+        if supervisor.get("state") == "ACTIVE" and supervisor.get("reason") in STOP_SUPERVISOR_RENEWAL_REASONS:
+            supervisor["reason"] = "LEASE_RENEWAL"
+        stable["supervisor"] = supervisor
     return stable
 
 
@@ -385,29 +391,35 @@ def stop_scope(row):
     })
 
 
-def origin_preflight(books, observe, *, acceptable=None, code="R3_ORIGIN_NOT_OPERATING"):
-    path = books.cfg["leaseJournal"]
-    budget = renewal_wait_seconds(books.cfg)
-    end = None
+def origin_preflight(cfg, observe, *, acceptable=None, code="R3_ORIGIN_NOT_OPERATING"):
+    path = cfg["leaseJournal"]
+    end = time.monotonic() + renewal_wait_seconds(cfg)
     while True:
         lease = read(path)
+        need(time.monotonic() < end, code)
         if lease_ready(lease):
             try:
-                observation = observe()
+                observation = observe(end)
+            except subprocess.TimeoutExpired:
+                raise Held(code) from None
             except Held as error:
-                # Check the owner journal after a failed read as well. A
-                # failure on a stable lease keeps its original diagnosis.
-                current = read(path)
-                if str(error) != "RUNBOOK_HELD" or current == lease:
+                if str(error) not in RENEWAL_OBSERVATION_REASONS:
+                    raise
+                need(time.monotonic() < end, code)
+                try:
+                    current = read(path)
+                except (OSError, ValueError, Held):
+                    raise error from None
+                if current == lease:
                     raise
                 lease = current
             else:
+                need(time.monotonic() < end, code)
                 lease = read(path)
+                need(time.monotonic() < end, code)
                 if lease_ready(lease) and (acceptable is None or acceptable(observation)):
                     return observation
         need(lease["state"] in ("LEASE_UPDATING", "LEASE_READY"), code)
-        if end is None:
-            end = time.monotonic() + budget
         remaining = end - time.monotonic()
         need(remaining > 0, code)
         time.sleep(min(.1, remaining))
@@ -420,7 +432,7 @@ def stop_retry_ready(row, submitted):
 
 def replan_stop(books, approved_scope, observe, acceptable):
     try:
-        current = origin_preflight(books, observe, acceptable=acceptable, code="RENEWAL_TIMEOUT")
+        current = origin_preflight(books.cfg, observe, acceptable=acceptable, code="RENEWAL_TIMEOUT")
     except Held as error:
         if str(error) == "R3_HEAD_DRIFT":
             raise Held("STOP_REQUIRES_NEW_REVIEW") from error
@@ -434,3 +446,22 @@ def retryable_stop_reason(row):
             or (row.get("reason") == "R3_HEAD_DRIFT" and row.get("action") == "stop"
                 and all(type(row.get(key)) is int and row[key] == 0 for key in
                         ("dockerStartRequests", "dockerUpdateRequests", "dockerRestartRequests"))))
+
+
+def observation_timing(approved, deadline):
+    need(deadline is None or approved is None, "RUNBOOK_OBSERVATION_SCOPE")
+    return {"deadline": deadline} if deadline is not None else {}
+
+
+def require_book_time(command, deadline, approved):
+    if time.monotonic() >= deadline:
+        need(not approved, "R3_WINDOW_CLOSED")
+        raise subprocess.TimeoutExpired(command, 0)
+
+
+def require_book_result(success, result, row, deadline):
+    if deadline is not None and result.returncode == 1 and row.get("status") == "HELD":
+        reason = row.get("reason")
+        if isinstance(reason, str) and re.fullmatch(r"[A-Z][A-Z0-9_]{1,95}", reason):
+            raise Held(reason)
+    need(success, "RUNBOOK_HELD")

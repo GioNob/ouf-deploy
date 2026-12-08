@@ -211,12 +211,7 @@ def installed_profile(receipt_path, receipt_sha256, path):
     approved = spec[str(path)]["after"]
     if not isinstance(approved, dict) or approved.keys() not in ({"mode", "sha256"}, {"mode", "hmacSha256"}):
         raise Held(reason)
-    metadata = path.stat()
-    if (not stat.S_ISREG(metadata.st_mode)
-            or (os.name == "posix" and (metadata.st_mode & 0o077 or metadata.st_uid != os.geteuid()))):
-        raise Held(reason)
-    raw = path.read_bytes()
-    mode = stat.S_IMODE(metadata.st_mode)
+    raw, mode = read_installed_profile(path, reason)
     if "hmacSha256" in approved:
         # Match the installer's private manifest binding. The key stays with
         # its installed owner and neither it nor the profile goes to stdout.
@@ -231,6 +226,34 @@ def installed_profile(receipt_path, receipt_sha256, path):
     if current != approved:
         raise Held(reason)
     return json.loads(raw)
+
+
+def read_installed_profile(path, reason):
+    nofollow = getattr(os, "O_NOFOLLOW", None)
+    if nofollow is None:
+        raise Held(reason)
+    flags = os.O_RDONLY | nofollow | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+
+    def identity(info):
+        return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid,
+                info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+    try:
+        with os.fdopen(os.open(path, flags), "rb") as stream:
+            info = os.fstat(stream.fileno())
+            mode = stat.S_IMODE(info.st_mode)
+            if (not stat.S_ISREG(info.st_mode) or
+                    (os.name == "posix" and (mode & 0o077 or info.st_uid != os.geteuid()))):
+                raise Held(reason)
+            raw = stream.read(info.st_size + 1)
+            selected = path.lstat()
+            if (len(raw) != info.st_size
+                    or identity(info) != identity(os.fstat(stream.fileno()))
+                    or not os.path.samestat(info, selected) or info.st_mode != selected.st_mode):
+                raise Held(reason)
+    except OSError:
+        raise Held(reason) from None
+    return raw, mode
 
 
 def public_fingerprint(raw, mode):
@@ -277,7 +300,10 @@ def main():
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
-        print(json.dumps({"status": "PROFILE_PREPARED", "sha256": hashlib.sha256(data).hexdigest()}))
+        result = {"status": "PROFILE_PREPARED"}
+        if args.draft:
+            result["sha256"] = hashlib.sha256(data).hexdigest()
+        print(json.dumps(result))
         return 0
     except Held as exc:
         print(json.dumps({"status": "HELD", "reason": str(exc)}))

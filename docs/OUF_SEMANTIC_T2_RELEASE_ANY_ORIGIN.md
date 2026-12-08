@@ -97,9 +97,11 @@ con questi argomenti ed eseguirlo nel perimetro root della stessa installazione.
 --installed-profile "$installed_a2_profile"
 ```
 
-Il pin rilegge il profilo indicato nel manifest e ne verifica impronta
-e modo. Se il manifest contiene un HMAC, usa la stessa chiave di
-impronta dell'installer nel perimetro root. Una ricevuta senza esito
+Il pin apre il profilo installato su Linux senza seguire link simbolici
+e verifica modo e contenuto sullo stesso descrittore. Se il manifest
+contiene un HMAC, usa la stessa chiave di impronta dell'installer nel
+perimetro root. Con `--installed-receipt`, lo stdout riporta solo
+`PROFILE_PREPARED` a esito positivo. Una ricevuta senza esito
 positivo o un profilo cambiato richiedono la ricevuta dell'ultimo apply
 riuscito. Il profilo prodotto rimane una bozza privata da installare
 con il consueto plan/apply. Usare `--draft` per comporre variazioni
@@ -234,14 +236,21 @@ prima di un altro dispatch.
 Il preflight della sonda C attende una pubblicazione `LEASE_READY` e
 ripete la lettura se incontra `LEASE_UPDATING`. Impostare
 `r3RenewalWaitSeconds` nel profilo A2 per scegliere una finestra intera
-tra 1 e 60 secondi. Il valore predefinito è 15. Se il lease resta in
-rinnovo fino alla scadenza, il preflight restituisce
-`R3_ORIGIN_NOT_OPERATING`.
+tra 1 e 60 secondi. Il valore predefinito è 15. La finestra comprende
+le osservazioni native e il controllo della pubblicazione successiva.
+Vale anche per ogni ripiano dello stop dopo una collisione. Alla
+scadenza il preflight restituisce `R3_ORIGIN_NOT_OPERATING` e il ripiano
+dello stop restituisce `RENEWAL_TIMEOUT`. Una diagnosi nativa estranea
+al rinnovo, come `C_SEMANTIC_CONFIGURATION_DRIFT`, resta visibile.
 
 Quando A2 registra `stop-no-effect`, conservare il journal e avviare
 un nuovo dispatch con un nuovo plan e una nuova approvazione A2.
 L'esecutore verifica claim, digest, ricevute del book e assenza di
-altri effetti prima di sostituire i puntatori del run fallito.
+effetti del cutover prima di sostituire i puntatori del run fallito.
+In Semantic T2 la coppia `load-image.claim` e `load-image.receipt`
+attesta l'ammissione dell'immagine nel plan. A2 la verifica contro
+l'immagine di quel piano prima di ammettere un nuovo dispatch. Una
+coppia mancante o divergente richiede riconciliazione.
 Il tentativo precedente e le sue approvazioni restano nel journal.
 Un risultato privo di prova o una richiesta Docker non nulla richiedono
 la riconciliazione prevista dalla procedura A2. Se il coordinatore usa

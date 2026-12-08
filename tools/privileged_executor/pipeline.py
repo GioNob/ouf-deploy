@@ -738,8 +738,8 @@ class Cutover:
                                  or plan["sequence"] != self.source_head + 2 or "returnFrom" in plan):
             return False
         return (self.pointer(self.req["direction"]) == {"run": run, "plan": digest(plan)}
-                and not (any(path.glob("*.claim"))
-                         or any(path.glob("*.receipt")))
+                and stop_admission_evidence(path, plan) is not None
+                and stop_dispatch_unattempted(path)
                 and (not self.forward or not (self.root / "return").exists())
                 and "beforeCreate" not in plan and "createdFrom" not in plan)
 
@@ -925,7 +925,7 @@ class Cutover:
 
     def probe_preflight(self, version, cid):
         books = self.source_probe(Books(self.cfg, Journal(self.path / "probe-preflight").path))
-        plan = origin_preflight(books, lambda: probe_preflight_plan(self, books, version))
+        plan = origin_preflight(self.cfg, lambda deadline: probe_preflight_plan(self, books, version, deadline))
         need(plan["observation"]["semantic"]["containerId"] == cid and plan["secretsRead"] == 0,
              "PROBE_PREFLIGHT_SCOPE")
         return plan["planSha256"]
@@ -3105,16 +3105,45 @@ def adopt_cli(root, args):
     print(json.dumps(result, separators=(",", ":")))
 
 
+def stop_dispatch_unattempted(directory):
+    return (not dispatch_effect_files(directory, allowed={"load-image.claim", "load-image.receipt"})
+            and not dispatch_invocations(directory)
+            and not any((directory / name).exists() for name in ("result", "stage")))
+
+
+def dispatch_effect_files(directory, *, allowed):
+    return any(path.name not in allowed and path.suffix in (".claim", ".receipt", ".failure")
+               for path in directory.iterdir())
+
+
+def stop_admission_evidence(directory, plan):
+    # Image admission is journaled at plan time. A complete, plan-bound pair
+    # accounts for the image load, while an incomplete pair still blocks.
+    claim, receipt = (directory / name for name in ("load-image.claim", "load-image.receipt"))
+    image = plan.get("successorImage")
+    if image is None:
+        return {} if not any(os.path.lexists(path) for path in (claim, receipt)) else None
+    if not (claim.is_file() and receipt.is_file() and read(claim) == image):
+        return None
+    row = read(receipt)
+    if row != {"planSha256": digest(image), "result": None}:
+        return None
+    return {"imageAdmission": row}
+
+
 def stop_no_effect_proof(directory, plan, reason):
     if reason not in ("STOP_RETRY_LIMIT", "STOP_REQUIRES_NEW_REVIEW", "RENEWAL_TIMEOUT",
                       "R3_WINDOW_CLOSED", "R3_WINDOW_DRIFT", "R3_WINDOW_UNPROVEN"):
         return None
     expected = plan["stop"]
     claim, failure = (directory / name for name in ("stop.claim", "stop.failure"))
+    admission = stop_admission_evidence(directory, plan)
     if (not claim.is_file() or not failure.is_file() or read(claim) != expected
             or read(failure) != {"planSha256": digest(expected), "reason": reason}
-            or any(path.name != "stop.claim" for path in directory.glob("*.claim"))
-            or any(directory.glob("*.receipt")) or (directory / "result").exists()
+            or admission is None
+            or dispatch_effect_files(directory, allowed={"stop.claim", "stop.failure",
+                                                         "load-image.claim", "load-image.receipt"})
+            or (directory / "result").exists()
             or (directory / "stage").exists()):
         return None
     proposals = stop_attempts(directory, "stop", expected)
@@ -3133,7 +3162,7 @@ def stop_no_effect_proof(directory, plan, reason):
     # An unsubmitted last plan can therefore be distinguished from a crash.
     return {"plan": digest(plan), "reason": reason,
             "evidence": digest({"attempts": proposals, "receipts": [observed[k] for k in keys if k in observed],
-                                "failure": read(failure)})}
+                                "failure": read(failure), **admission})}
 
 
 def stop_no_effect(directory):
@@ -3184,7 +3213,7 @@ def semantic_review_response(plan, response):
     return response
 
 
-def probe_preflight_plan(self, books, version):
+def probe_preflight_plan(self, books, version, deadline):
     # C plan publishes a one-shot pointer even if the native read subsequently
     # fails. Each retry gets private custody and leaves previous evidence intact.
     pointer = books.home / f".ouf-c-probe-v{version}-state"
@@ -3192,4 +3221,4 @@ def probe_preflight_plan(self, books, version):
         from uuid import uuid4
         home = Journal(books.home / ("retry-" + uuid4().hex)).path
         books = self.source_probe(Books(self.cfg, home))
-    return books.call("probe", version)
+    return books.call("probe", version, deadline=deadline)

@@ -549,7 +549,7 @@ class Protocol(unittest.TestCase):
                  "observation": renewed, "lastObservation": copy.deepcopy(renewed)}
 
         self.enterContext(patch.object(runbooks, "origin_preflight",
-                                       side_effect=lambda books, observe, **_: observe()))
+                                       side_effect=lambda cfg, observe, **_: observe(100)))
         books, record = Mock(), Mock()
         books.call.side_effect = [runbooks.RenewalCollision(), fresh, "stopped"]
         self.assertEqual(runbooks.stop(books, 30, old, record), "stopped")
@@ -592,19 +592,53 @@ class Protocol(unittest.TestCase):
     def test_origin_preflight_waits_for_publication_and_reobserves(self):
         ready = {"state": "LEASE_READY", "leaseAuthorized": True}
         updating = {"state": "LEASE_UPDATING", "leaseAuthorized": False}
-        book = runbooks.Books({"leaseJournal": "fixture", "r3RenewalWaitSeconds": 2}, Path("."))
+        cfg = {"leaseJournal": "fixture", "r3RenewalWaitSeconds": 2}
         with patch.object(runbooks, "read", side_effect=[updating, ready, updating, ready, ready]), \
                 patch.object(runbooks.time, "sleep") as pause:
             observe = Mock(side_effect=["overlapped renewal", "stable"])
-            self.assertEqual(runbooks.origin_preflight(book, observe), "stable")
+            self.assertEqual(runbooks.origin_preflight(cfg, observe), "stable")
             self.assertEqual(observe.call_count, 2)
             self.assertEqual(pause.call_count, 2)
         with patch.object(runbooks, "read", return_value=updating), \
                 patch.object(runbooks.time, "monotonic", side_effect=[10, 12]):
             observe = Mock()
             with self.assertRaisesRegex(mandate.Held, "^R3_ORIGIN_NOT_OPERATING$"):
-                runbooks.origin_preflight(book, observe)
+                runbooks.origin_preflight(cfg, observe)
             observe.assert_not_called()
+
+    def test_expired_observation_cannot_authorize_preflight_or_stop(self):
+        lease = {"state": "LEASE_READY", "leaseAuthorized": True}
+        approved = {"planSha256": "a" * 64, "observation": {"lease": lease}}
+        fresh = {**approved, "planSha256": "b" * 64}
+        cfg = {"leaseJournal": "fixture", "r3RenewalWaitSeconds": 2}
+        for code in ("R3_ORIGIN_NOT_OPERATING", "RENEWAL_TIMEOUT"):
+            for timeout in (False, True):
+                with self.subTest(code=code, subprocess_timeout=timeout):
+                    now = 10
+                    def observe(deadline):
+                        nonlocal now
+                        self.assertEqual(deadline, 12)
+                        if timeout:
+                            raise subprocess.TimeoutExpired("book", 2)
+                        now = 100
+                        return fresh
+
+                    def book_call(*args, deadline=None):
+                        if deadline is None:
+                            raise runbooks.RenewalCollision()
+                        return observe(deadline)
+
+                    books, record = Mock(cfg=cfg), Mock()
+                    books.call.side_effect = book_call
+                    with patch.object(runbooks, "read", return_value=lease), \
+                            patch.object(runbooks.time, "monotonic", lambda: now), \
+                            self.assertRaisesRegex(mandate.Held, f"^{code}$"):
+                        if code == "RENEWAL_TIMEOUT":
+                            runbooks.stop(books, 30, approved, record)
+                        else:
+                            runbooks.origin_preflight(cfg, observe)
+                    record.assert_not_called()
+                    self.assertLessEqual(books.call.call_count, 2)
 
     def test_stop_retry_waits_for_a_distinct_native_plan(self):
         lease = {"state": "LEASE_READY", "leaseAuthorized": True}
@@ -949,6 +983,96 @@ class RoundTrip(unittest.TestCase):
                     self.assertEqual(first.owner("forward"), "101")
             with self.subTest(docker_requests=requested):
                 self.round_trip(signed=False, exercise=exercise)
+
+    def test_t2_dispatch_recovery_checks_admitted_image_and_stop_effects(self):
+        from test_module_release import artifact
+        from test_privileged_executor_successor_image import SemanticArtifact
+        from successor_image import admit
+
+        def exercise(fixture, outcome, image):
+            fixture.scenario("103", "forward", 28, fixture.new)
+            _, successor = fixture.configure_next()
+            previous = ["V12__baseline.sql", "V13__fixture.sql"]
+            image.spec["predecessorMigrations"] = previous
+            image.blob = artifact(image.spec, image.root, image_env=["ADDED=yes"],
+                                  migrations=[*previous, "V14__discovery.sql"])
+            image.obj["digest"] = "sha256:" + image.spec["ci"]["zipSha256"]
+            fixture.cfg["nextSuccessorImage"] = image.spec
+            fixture.engine.call.return_value["Id"] = image.spec["ci"]["imageId"]
+            fixture.cfg["semantic"] = {"reviewBatch": {"enabled": True}}
+            first, _, call = fixture.make_cutover("202", "forward", successor, True)
+
+            def stop_plan(*args):
+                proposal = call(*args)
+                if args[0] == "stop" and len(args) == 2:
+                    proposal["outputDirectory"] = str(first.path / "native-stop")
+                return proposal
+
+            def failed_stop(books, version, proposal, record):
+                row = {"status": "HELD", "action": "stop", "reason": "R3_PLAN_DIGEST_CHANGED",
+                       "doNotRerunApply": False, "dockerStopRequests": int(outcome == "effect"),
+                       "dockerStartRequests": 0, "dockerUpdateRequests": 0, "dockerRestartRequests": 0}
+                store.save(first.path / "book-fixture", {"mode": "apply", "operation": "stop", "version": version,
+                           "approved": proposal["planSha256"], "returncode": 1, "result": row})
+                raise mandate.Held("RENEWAL_TIMEOUT")
+
+            first.books.call.side_effect = stop_plan
+            fixture.engine.create.reset_mock()
+            with patch.object(pipeline, "admit", side_effect=lambda cfg, log, _: admit(cfg, log, image.get)):
+                planned = first.execute("review-plan")
+                first.req.update(phase="apply", digest=planned["digest"])
+                admitted = first.record("plan")["successorImage"]
+                self.assertEqual(first.record("load-image.claim"), admitted)
+                admission_receipt = {"result": None, "planSha256": mandate.digest(admitted)}
+                self.assertEqual(first.record("load-image.receipt"), admission_receipt)
+                self.assertEqual(image.engine.call_count, 2)
+
+                if outcome == "unattempted":
+                    with patch.object(pipeline, "submit_initial_stop", side_effect=RuntimeError("interrupted")), \
+                            self.assertRaisesRegex(RuntimeError, "^interrupted$"):
+                        first.execute("review-apply")
+                    self.assertTrue(first.stop_unattempted("202"))
+                    store.save(first.path / "load-image.receipt", {**admission_receipt, "planSha256": "0"*64},
+                               replace=True)
+                    self.assertFalse(first.stop_unattempted("202"))
+                    store.save(first.path / "load-image.receipt", admission_receipt, replace=True)
+                else:
+                    with patch.object(pipeline, "stop", side_effect=failed_stop), \
+                            self.assertRaisesRegex(mandate.Held, "^RENEWAL_TIMEOUT$"):
+                        first.execute("review-apply")
+                    self.assertEqual((first.path / "stop-no-effect").is_file(), outcome != "effect")
+                    if outcome == "incomplete":
+                        (first.path / "load-image.receipt").unlink()
+                        self.assertFalse(first.stop_unattempted("202"))
+                fixture.engine.create.assert_not_called()
+                replacement, _, _ = fixture.make_cutover("203", "forward", successor, True)
+                if outcome in ("effect", "incomplete"):
+                    with self.assertRaises(mandate.Held) as denial:
+                        replacement.execute("review-plan")
+                    if outcome == "incomplete":
+                        self.assertEqual(str(denial.exception), "STOP_NO_EFFECT_UNPROVEN")
+                    self.assertEqual(first.owner("forward"), "202")
+                    fixture.engine.create.assert_not_called()
+                    return
+
+                reviewed = replacement.execute("review-plan")
+                self.assertEqual(replacement.record("plan")["prior"], "202")
+                self.assertEqual(replacement.record("load-image.claim"), admitted)
+                replacement.req.update(phase="apply", digest=reviewed["digest"])
+                replacement.execute("review-apply")
+                self.assertEqual(replacement.owner("forward"), "203")
+                self.assertEqual(first.record("load-image.receipt"), admission_receipt)
+                self.assertIn(semantic.REVIEW_BATCH + "=true", fixture.engine.create.call_args.args[1]["Env"])
+
+        for outcome in ("no effect", "effect", "unattempted", "incomplete"):
+            with self.subTest(outcome=outcome):
+                image = SemanticArtifact()
+                try:
+                    image.setUp()
+                    self.round_trip(signed=True, migrations=["V13__fixture.sql"],
+                                    exercise=lambda fixture: exercise(fixture, outcome, image))
+                finally:
+                    image.doCleanups()
 
     def test_return_on_27_without_signature(self):
         self.round_trip(signed=False)
@@ -1596,7 +1720,8 @@ class RoundTrip(unittest.TestCase):
             if exercise is not None:
                 return exercise(SimpleNamespace(root=root, cfg=cfg, head=head, engine=engine, counts=counts,
                     containers=containers, process_kinds=process_kinds, old=old_id, new=new_id,
-                    make_cutover=make_cutover, configure_next=configure_next, stop=stop_book, clock=clock))
+                    make_cutover=make_cutover, configure_next=configure_next, stop=stop_book, clock=clock,
+                    scenario=scenario))
 
             if source_sequence == 36:
                 baseline_migrations = ["V24__baseline.sql"]

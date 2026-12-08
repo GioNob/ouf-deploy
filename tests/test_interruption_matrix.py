@@ -328,6 +328,9 @@ def a2_scenario(trace, mode):
         books_by_run = {}
         f.cfg["probe"] = dict.fromkeys(("C_R3_INPUTS", "C_R3_INPUTS_SHA256", "C_INSTALLATION_PROFILE",
                                         "C_INSTALLATION_PROFILE_SHA256"), "fixture")
+        lease_path = Path(f.cfg["leaseJournal"])
+        ready_lease = {"state": "LEASE_READY", "leaseAuthorized": True}
+        store.save(lease_path, ready_lease)
         image = None
         def configure_image(stack, key, previous=None):
             nonlocal image
@@ -390,6 +393,7 @@ def a2_scenario(trace, mode):
             review = authorize(req, f.cfg, f.root, 0)
             c, pending, call = f.make_cutover(run, way, cid, following)
             c.ready = pipeline.Cutover.ready.__get__(c)
+            c.books.cfg = f.cfg
             books_by_run[run] = c.books
             collisions = 2 if mode == "renewal" else 0
 
@@ -400,6 +404,8 @@ def a2_scenario(trace, mode):
                     raise runbooks.RenewalCollision()
                 if not approved:
                     proposal = call(op, seq)
+                    if op == "stop":
+                        proposal["observation"]["lease"] = store.read(lease_path)
                     proposal["outputDirectory"] = str(f.root / ("host-" + run + "-" + op + "-" + str(collisions)))
                     proposal["planSha256"] = mandate.digest({k:v for k,v in proposal.items() if k != "planSha256"})
                     return proposal
@@ -408,6 +414,10 @@ def a2_scenario(trace, mode):
                     result = f.stop(c.books, seq, proposal, None)
                 else:
                     result = call(op, seq, approved)
+                    if op == "start":
+                        # The coordinator publishes inside the simulated native
+                        # start, outside the A2 journal being swept here.
+                        lease_path.write_text(json.dumps(ready_lease), encoding="ascii")
                 result.update(status=runbooks.SUCCESS[op], planSha256=approved)
                 out = Path(proposal["outputDirectory"])
                 out.mkdir(exist_ok=True)
@@ -416,7 +426,7 @@ def a2_scenario(trace, mode):
 
             # Run the actual runbook adapter and its evidence writer. Only the
             # child process, script resolution and host renewal are simulated.
-            def invoke(home, op, seq, approved=None, preflight=False):
+            def invoke(home, op, seq, approved=None, preflight=False, *, deadline=None):
                 adapter = runbooks.Books(f.cfg, home)
                 adapter.probe_source = c.books.probe_source
                 adapter.binding = lambda role, version: Path(role)
@@ -435,17 +445,18 @@ def a2_scenario(trace, mode):
                             if preflight:
                                 data["observation"]["semantic"]["containerId"] = f.engine.inspect(c.name)["Id"]
                     if op in ("stop", "start"):
-                        data.setdefault("lastObservation", {"authorization": auth})
+                        data.setdefault("lastObservation", data["observation"] if not approved
+                                        else {"authorization": auth})
                     if op == "issue" and approved:
                         data.update(sequence=seq, signaturesIssued=1, decision="OPERATE")
                     return SimpleNamespace(stdout=json.dumps(data).encode(), returncode=0)
-                with patch.object(runbooks.subprocess, "run", side_effect=launch):
-                    return adapter.call(op, seq, approved)
+                with patch.object(adapter, "invoke", side_effect=launch):
+                    return adapter.call(op, seq, approved, deadline=deadline)
             c.books.call.side_effect = partial(invoke, c.path)
             def make_book(cfg, path, *, guard=None):
                 case.assertIsNone(guard)  # This fixture uses the profile without a guarded R3 window.
                 if path.name == "probe-preflight":
-                    preflight = Mock()
+                    preflight = Mock(home=path)
                     preflight.call.side_effect = partial(invoke, path, preflight=True)
                     return preflight
                 return books_by_run[path.name]

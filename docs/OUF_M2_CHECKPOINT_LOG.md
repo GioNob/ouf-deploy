@@ -1299,3 +1299,10 @@ successivo verifica la ricevuta a zero effetti e ottiene la propria
 approvazione. La procedura registra anche il riuso della ricevuta di
 installazione come base A2 e il binding del flag del lotto Semantic al
 CREATE e all'impronta R3. [Procedura](OUF_SEMANTIC_T2_RELEASE_ANY_ORIGIN.md)
+
+Il giro 2 vincola al piano T2 anche la ricevuta di ammissione dell'immagine
+per la ripartenza dopo uno stop senza effetti. La finestra di attesa
+comprende il processo di osservazione e conserva le diagnosi native
+estranee al rinnovo. Il confronto dello stop esclude il contatore orario
+del supervisore. La preparazione da ricevuta verifica il descrittore del
+profilo installato e pubblica il solo stato di preparazione.

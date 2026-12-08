@@ -8,6 +8,9 @@ di uno stop con una ricevuta a zero effetti verificata. L'adozione root
 lega l'eventuale ricevuta al proprio digest. Il profilo di Semantic può
 abilitare il lotto di revisione nel CREATE. Restano da verificare la
 qualifica su Linux e il collegamento al kit operatore.
+Il giro 2 comprende la ripartenza T2 con l'ammissione dell'immagine
+attestata, il limite temporale del comando nativo e la lettura del
+profilo installato sullo stesso descrittore.
 [Procedura](OUF_SEMANTIC_T2_RELEASE_ANY_ORIGIN.md)
 
 ## Sprint 03 · rilascio Semantic T2 da una testa avanzata

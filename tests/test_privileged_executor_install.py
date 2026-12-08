@@ -388,14 +388,16 @@ class Bootstrap(unittest.TestCase):
             def chmod(fd, mode):
                 modes[os.fstat(fd).st_ino] = mode
             self.enterContext(patch.object(os, "fchmod", chmod, create=True))
-            path_stat = Path.stat
-            def posix_stat(path, *args, **kwargs):
-                result = path_stat(path, *args, **kwargs)
+            path_stat, fd_stat = Path.stat, os.fstat
+            def posix_mode(result):
                 mode = 0o700 if stat.S_ISDIR(result.st_mode) else modes.get(result.st_ino)
                 if mode is not None:
-                    return os.stat_result([stat.S_IFMT(result.st_mode) | mode, *list(result)[1:]])
+                    values = {name: getattr(result, name) for name in dir(result) if name.startswith("st_")}
+                    return os.stat_result([stat.S_IFMT(result.st_mode) | mode, *list(result)[1:]], values)
                 return result
-            self.enterContext(patch.object(Path, "stat", posix_stat))
+            self.enterContext(patch.object(Path, "stat",
+                                           lambda path, *args, **kwargs: posix_mode(path_stat(path, *args, **kwargs))))
+            self.enterContext(patch.object(os, "fstat", lambda fd: posix_mode(fd_stat(fd))))
         previous = os.umask(0o077)
         self.addCleanup(os.umask, previous)
         spec = inst.manifest(self.files)
@@ -560,7 +562,7 @@ class Bootstrap(unittest.TestCase):
         self.assertEqual(json.loads(manifest)["planSha256"], digest)
         receipt = self.path.with_name("installation-receipt.json")
         receipt.write_bytes(raw_receipt)
-        read_installed = runpy.run_path(str(ROOT / "scripts/pin-semantic-t2-a2.py"))["installed_profile"]
+        read_installed = self.pin_tool()["installed_profile"]
         receipt_sha = hashlib.sha256(raw_receipt).hexdigest()
         profile_path = inst.ROOT / "profile.json"
         profile_bytes = profile_path.read_bytes()
@@ -576,6 +578,96 @@ class Bootstrap(unittest.TestCase):
         with patch.object(os, "replace") as rename:
             self.assertIn("OUF_A2_INSTALLED", cli("bootstrap", "--plan-sha256", current))
             rename.assert_not_called()
+
+    def pin_tool(self):
+        if os.name == "nt":
+            # The deployed reader uses Linux O_NOFOLLOW. Tests on Windows
+            # emulate that flag for regular-file receipt and descriptor checks.
+            self.enterContext(patch.object(os, "O_NOFOLLOW", 0, create=True))
+        return runpy.run_path(str(ROOT / "scripts/pin-semantic-t2-a2.py"))
+
+    def profile_receipt(self, profile_path, binding):
+        receipt = profile_path.parent / "installation-receipt.json"
+        files = {str(profile_path): {"after": binding}}
+        plan = hashlib.sha256(json.dumps(files, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        raw = json.dumps({"files": files, "planSha256": plan}).encode() + b"\nOUF_A2_INSTALLED\n"
+        receipt.write_bytes(raw)
+        return receipt, hashlib.sha256(raw).hexdigest()
+
+    def test_installed_profile_rejects_another_inode_with_identical_contents(self):
+        pin = self.pin_tool()
+        path = self.path.with_name("profile.json")
+        raw = b'{"commit":"fixture"}'
+        path.write_bytes(raw)
+        path.chmod(0o600)
+        binding = pin["public_fingerprint"](raw, stat.S_IMODE(path.stat().st_mode))
+        receipt, receipt_sha = self.profile_receipt(path, binding)
+        alternate = path.with_name("alternate.json")
+        alternate.write_bytes(raw)
+        alternate.chmod(0o600)
+        native_open = os.open
+
+        def redirected(selected, flags):
+            self.assertEqual(selected, path)
+            self.assertEqual(flags & os.O_NOFOLLOW, os.O_NOFOLLOW)
+            return native_open(alternate, flags)
+
+        with patch.object(os, "open", side_effect=redirected) as descriptor:
+            with self.assertRaisesRegex(ValueError, "^A2_INSTALLATION_RECEIPT_DRIFT$"):
+                pin["installed_profile"](receipt, receipt_sha, path)
+            descriptor.assert_called_once()
+
+    @unittest.skipUnless(hasattr(os, "O_NOFOLLOW"), "native O_NOFOLLOW")
+    def test_installed_profile_rejects_symlink_substituted_at_open(self):
+        pin = self.pin_tool()
+        path = self.path.with_name("profile.json")
+        raw = b'{"commit":"fixture"}'
+        path.write_bytes(raw)
+        path.chmod(0o600)
+        binding = pin["public_fingerprint"](raw, stat.S_IMODE(path.stat().st_mode))
+        receipt, receipt_sha = self.profile_receipt(path, binding)
+        alternate = path.with_name("alternate.json")
+        native_open = os.open
+
+        def substituted(selected, flags):
+            path.rename(alternate)
+            path.symlink_to(alternate)
+            return native_open(selected, flags)
+
+        with patch.object(os, "open", side_effect=substituted):
+            with self.assertRaisesRegex(ValueError, "^A2_INSTALLATION_RECEIPT_DRIFT$"):
+                pin["installed_profile"](receipt, receipt_sha, path)
+
+    def test_pin_from_hmac_receipt_reports_status_without_plain_profile_hash(self):
+        pin = self.pin_tool()
+        path = self.path.with_name("profile.json")
+        key = json.loads(self.path.read_bytes())["fingerprintKeyFile"]
+        policy = {"commit": "a"*40, "modules": {}, "fingerprintKeyFile": key, "password": "fixture-password"}
+        raw = json.dumps(policy).encode()
+        path.write_bytes(raw)
+        path.chmod(0o600)
+        mode = stat.S_IMODE(path.stat().st_mode)
+        tools = ROOT / "tools/module_release"
+        fingerprints = runpy.run_path(str(tools / "fingerprints.py"))
+        files = {path: (raw, mode), path.parent / "lib/module_release/contract.py":
+                 ((tools / "contract.py").read_bytes(), 0o600)}
+        binding = fingerprints["manifest_binding"](path.parent, files, pin["public_fingerprint"], set(), None)
+        private_binding = binding(path, raw, mode)
+        self.assertIn("hmacSha256", private_binding)
+        receipt, receipt_sha = self.profile_receipt(path, private_binding)
+        output = path.with_name("next-profile.json")
+        artifact = path.with_name("artifacts.json")
+        artifact.write_bytes(b"{}")
+        args = ["pin", "--repo", str(ROOT), "--artifacts", str(artifact), "--output", str(output),
+                "--deploy-commit", "a"*40, "--installed-profile", str(path),
+                "--installed-receipt", str(receipt), "--installed-receipt-sha256", receipt_sha]
+        stdout = io.StringIO()
+        with patch.object(sys, "argv", args), redirect_stdout(stdout), \
+                patch.dict(pin["main"].__globals__, git=lambda *args: os.fsencode(ROOT), pins=lambda *a, **k: a[1]):
+            self.assertEqual(pin["main"](), 0)
+        self.assertEqual(json.loads(output.read_bytes()), policy)
+        self.assertEqual(json.loads(stdout.getvalue()), {"status": "PROFILE_PREPARED"})
+
     def r3_profile(self):
         cfg = json.loads(self.path.read_bytes())
         cfg["nextSuccessorImage"] = cfg["successorImage"]
