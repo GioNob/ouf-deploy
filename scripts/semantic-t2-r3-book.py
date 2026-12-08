@@ -392,9 +392,10 @@ def command(args):
     if args.mode == 'adopt-plan':
         C.require(release and args.operation == 'issue', ADOPTION)
         return adoption(args, site, reader, index, base, settings)
-    home = I.V.absolute(site['custody'] if release else os.environ['HOME'])
     if release:
-        I.output_directory(home, install, native, absent=False)
+        home = I.output_directory(site['custody'], install, native, absent=False)
+    else:
+        home = I.V.absolute(os.environ['HOME'])
     I.V.private_directory(home)
     work = home / f'semantic-t2-{args.sequence}'
     first_plan = args.operation == 'issue' and args.mode == 'plan' and not os.path.lexists(work)

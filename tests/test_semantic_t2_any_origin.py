@@ -197,6 +197,45 @@ class AnyOrigin(unittest.TestCase):
         self.assertEqual(result['origin'], 42)
         self.assertEqual([step['profile'] for step in result['steps']], ['D-115'])
 
+    def test_prepare_validates_site_custody_as_an_absolute_path(self):
+        publications = self.publications()
+        next(publications)
+        head, inputs = next(publications)
+        book = self.book
+        composer = book['C']
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            install, custody = root / 'install', root / 'custody'
+            custody.mkdir()
+            base = head['authorization']
+            settings = self.C.document(inputs['files']['settings']) | {'installRoot': install.as_posix()}
+            site = dict.fromkeys(book['SITE_KEYS']) | {
+                'schema': book['SITE'], 'custody': custody.as_posix(),
+                'originalCid': '1' * 64, 'image': 'sha256:' + '2' * 64,
+                'baseInputs': 'index', 'baseAuthorization': 'base',
+            }
+            index = {'schema': 'ouf.semantic-provider-r3-inputs.v1',
+                     'files': dict.fromkeys(composer.DATA_INPUTS) | {'settings': 'settings'},
+                     'sources': {composer.MANDATES: None, AUTH: None}}
+            docs = {'index': composer.canonical(index), 'base': base,
+                    'settings': composer.canonical(settings)}
+            reader = Mock()
+            reader.read.side_effect = [composer.canonical(site), base]
+            reader.bound.side_effect = docs.__getitem__
+            args = SimpleNamespace(site='site', site_sha256='a' * 64, sequence=42,
+                                   operation='prepare', mode='plan')
+            native = Mock()
+            freeze = Mock()
+            I = book['I']
+            with (patch.object(I, 'Reader', return_value=reader),
+                  patch.object(I, 'native_switch', return_value=native),
+                  patch.object(I.V, 'private_directory') as private,
+                  patch.dict(book['command'].__globals__, freeze_release=freeze)):
+                self.assertIsNone(book['command'](args))
+            private.assert_called_once_with(custody)
+            native.directory.assert_any_call(root)
+            freeze.assert_called_once()
+
     def test_external_quota_return_is_eligible_for_adoption(self):
         result = self.adoption(4)
         self.assertEqual(result['origin'], 44)

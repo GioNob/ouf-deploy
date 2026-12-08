@@ -1239,3 +1239,16 @@ con PyYAML locale. Passano i contratti della sonda C, owner v2, renewal e
 v5.1. Le prove native Linux restano fuori dalla verifica locale.
 Il coordinatore rigenera i book 43/44 dopo il commit sorgente.
 [Procedura](OUF_SEMANTIC_T2_RELEASE_ANY_ORIGIN.md)
+
+## 8 dicembre 2026 · correzioni CI della PR #307
+
+Il lock A2 torna alla riga 54 e il test di parità del messaggio pubblico
+passa. In G3 la VM 24 si fermava all'import di `mandate` perché il preflight
+non copiava la libreria A2 già inclusa nel pacchetto. La VM 25 si fermava
+in `prepare` perché il book passava un `Path` al validatore della custodia.
+Il preflight ora copia la libreria per il caso forward e il book passa la
+stringa del sito al validatore esistente. Passano il test locale della
+copia e degli import isolati, la suite del harness G3 e quella Semantic
+T2 any-origin. La suite no-delta conferma anche la parità del messaggio
+JSON malformato. Restano i quattro fallimenti di `DEP_58LO_03` già
+presenti nella CI e la qualifica completa nei due guest.
