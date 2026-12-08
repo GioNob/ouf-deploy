@@ -1262,3 +1262,14 @@ il sito per il percorso Docker della fixture, durante adozione e prepare
 rispettivamente. Il sito ora usa il percorso pubblicato dall'ingress.
 Passano parità no-delta (41, uno skip Linux), Semantic T2 (23) e
 harness G3 (76, uno skip Linux). La qualifica dei due guest resta pendente.
+
+## 8 dicembre 2026 · parità del journal A2
+
+Il tracciatore delle interruzioni registrava `pipeline.publish_closure`
+al posto di `pipeline.Cutover.retire` per i marker `completed-forward` e
+`last-closed`. `Cutover.retire` torna a pubblicare i record nello stesso
+ordine. Passano `DEP_58LO_03` e le 18 prove portabili della matrice su
+Windows. Il caso con Engine isolato resta da eseguire su Linux.
+Passano anche no-delta, Semantic T2 any-origin e il harness G3.
+Il test V-Line del blocco `apply` trova un argomento `n` in più per il
+`\n` letterale già presente nella procedura di rilascio a `d4cfe617`.

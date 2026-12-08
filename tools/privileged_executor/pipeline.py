@@ -426,9 +426,9 @@ class Cutover:
         pointers = archive["pointers"]
         need(set(pointers) == set(keys) and all(not (self.root / key).exists()
              or read(self.root / key) == pointers[key] for key in keys), "CLOSURE_POINTER_DRIFT")
-        publish_closure(self.root, stage, archive, marker)
-        for key in keys:
-            pointer = self.root / key
+        for name, closure in closure_records(stage, archive, marker):
+            save(self.root / name, closure, replace=True)
+        for pointer in (self.root / key for key in keys):
             if pointer.exists():
                 pointer.unlink()
                 store.sync_dir(self.root)
@@ -2998,11 +2998,11 @@ def completed_pointer(archive, key):
     return archive["pointers"][key]
 
 
-def publish_closure(root, stage, archive, marker):
+def closure_records(stage, archive, marker):
     closure = {"run": stage.name, "archive": digest(archive)}
-    save(root / marker, closure, replace=True)
+    yield marker, closure
     if "restoredImage" in archive:
-        save(root / "completed-forward", {**closure, "restored": True}, replace=True)
+        yield "completed-forward", {**closure, "restored": True}
 
 
 def return_archive(self, pointers, plan, staged, result, saved_cid):

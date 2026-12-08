@@ -23,6 +23,9 @@ stringa nel caso return. Il giro 7 verifica che `DEP_58LO_03` passi su
 sorgente. La fixture G3 usa il percorso Docker pubblicato dall'ingress
 firmato per l'adozione forward e il prepare return. La qualifica completa
 nei due guest resta pendente.
+Il giro 8 riporta la scrittura dei marker di chiusura in `Cutover.retire`.
+Il giro 7 aveva cambiato il writer registrato nei sette scenari A2.
+Passano la matrice portabile su Windows e `DEP_58LO_03`.
 Per il lease kernel di generazione 3 il book si ferma prima della firma.
 [Procedura](OUF_SEMANTIC_T2_RELEASE_ANY_ORIGIN.md)
 
