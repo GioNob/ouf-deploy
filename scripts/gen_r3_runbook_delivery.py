@@ -337,6 +337,7 @@ def quota_wrappers(shell, revision, sums):
     for sequence in (43, 44):
         for operation in ('issue', 'upgrade'):
             body = template.replace(marker, marker +
+                '# shellcheck disable=SC2034  # provenance pin read by the A2 installer\n'
                 f'C={revision}\n'
                 f'OUF_R3_QUOTA_MANIFEST_SHA256={sha256(sums).hexdigest()}\n'
                 f'set -- {operation} {sequence} "$@"\n', 1)

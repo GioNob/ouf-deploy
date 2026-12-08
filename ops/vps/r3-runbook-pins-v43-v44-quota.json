@@ -1,0 +1,18 @@
+{
+  "issue-43": {
+    "sha256": "1975c99f4bcfa1cab981f3e8297586bfa48cee80f898369b0c1e2808ce73ac47",
+    "sourceCommit": "fca9eb25b2bebc86a876fc54541c6b9320df8e1a"
+  },
+  "issue-44": {
+    "sha256": "ded22440acd8440724889b32a0b5c03dc76d8746c68353b5e660088fd120003d",
+    "sourceCommit": "fca9eb25b2bebc86a876fc54541c6b9320df8e1a"
+  },
+  "upgrade-43": {
+    "sha256": "d94cf46b12818d287d5c142c57e84c25fb9876b20ccfc4b6148568c6c272f1fe",
+    "sourceCommit": "fca9eb25b2bebc86a876fc54541c6b9320df8e1a"
+  },
+  "upgrade-44": {
+    "sha256": "e69c2fd63c1321e27f07eb4c222b683de99ee515128ef0375d13663558cbd19a",
+    "sourceCommit": "fca9eb25b2bebc86a876fc54541c6b9320df8e1a"
+  }
+}
