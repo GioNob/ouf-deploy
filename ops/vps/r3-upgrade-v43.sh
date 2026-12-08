@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # D-107 entry for the v40 wrappers and the sealed quota books.
 set -euo pipefail
+# shellcheck disable=SC2034  # provenance pin read by the A2 installer
 C=fca9eb25b2bebc86a876fc54541c6b9320df8e1a
 OUF_R3_QUOTA_MANIFEST_SHA256=0a3e3ee285b844c85f8874c5be262eacd7b925c9e1d9dbfae75e69255327aab1
 set -- upgrade 43 "$@"
