@@ -275,7 +275,8 @@ def fixture_window(window, module, args, data, previous, docker, origin, adapter
     controller = window["Window"].__new__(window["Window"])
     controller.work, controller.install = WORK, INSTALL
     cid, old_cid, south = adapter["Id"], origin["Id"], retained["Id"]
-    window["Window"]._d042_compare.__globals__["ORIGIN"] = {"adapter": old_cid, "southbound": south}
+    controller.origin_cids = {"adapter": old_cid, "southbound": south}
+    controller.sequence = 39
     controller.origin = lambda name: data[name]
     controller.reader = SimpleNamespace(hashes={}, read=lambda path: path.read_bytes())
     controller.document = lambda binding: api.document(api.private(Path(binding["path"]), binding["sha256"]))

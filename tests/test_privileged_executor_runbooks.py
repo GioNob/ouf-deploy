@@ -70,6 +70,46 @@ fi
                 current = (BOOKS / f"r3-{op}-v38.sh").read_bytes()
                 self.assertEqual(current.replace(b"\r\n", b"\n"), expected.encode("utf-8"))
 
+    def test_quota_sequences_do_not_use_t2_issuance_or_volatile_inputs(self):
+        bound = {"path": "/fixture", "sha256": STAMP}
+        self.config["semanticT2Base"] = {"books": {"delivery": "/t2", "site": bound, "python": bound},
+                                         "d042": bound, "volatileSource": "/t2/volatile"}
+        self.enterContext(patch.object(runbooks, "bound", return_value="/fixture"))
+        self.enterContext(patch.object(runbooks.Books, "binding"))
+        launch = self.enterContext(patch.object(runbooks.Books, "invoke"))
+        t2_inputs = self.enterContext(patch.object(runbooks, "semantic_t2_probe_inputs", return_value=PROFILE))
+        normal_inputs = self.enterContext(patch.object(runbooks, "issued_probe_inputs", return_value=PROFILE))
+        cutover = pipeline.Cutover(self.config, self.root, {"direction": "return", "run": "101"})
+        book = cutover.books
+        book.probe_source = self.root / "issuance"
+        for quota, version in ((False, 42), (True, 41), (True, 42), (True, 43), (True, 44)):
+            with self.subTest(quota=quota, version=version):
+                if quota:
+                    self.config["r3QuotaBooks"] = {}
+                    self.config.setdefault("runbooks", {})["start-43"] = {}
+                t2 = not quota or version == 41
+                auth = {"sequence": version, "decision": "OPERATE"}
+                row = {"status": "PLAN_READY", "planSha256": STAMP, "lastObservation": {"authorization": auth},
+                       "observation": {"r3": {"authorization": auth}}}
+                launch.return_value = SimpleNamespace(stdout=json.dumps(row).encode(), returncode=0)
+                book.call("start", version)
+                self.assertEqual("OUF_R3_D042_RESULT" in launch.call_args.args[2], t2)
+                t2_inputs.reset_mock()
+                normal_inputs.reset_mock()
+                book.call("probe", version)
+                (t2_inputs if t2 else normal_inputs).assert_called_once_with(book.probe_source, str(self.root), version)
+                (normal_inputs if t2 else t2_inputs).assert_not_called()
+                if t2:
+                    book.call("issue", version)
+                    self.assertEqual(launch.call_args.args[2]["OUF_R3_T2_DELIVERY"], "/t2")
+                elif version in (43, 44):
+                    launch.reset_mock()
+                    with self.assertRaisesRegex(runbooks.Held, "R3_QUOTA_OPERATOR_REQUIRED"):
+                        cutover.bind_return(version)
+                    with self.assertRaisesRegex(runbooks.Held, "R3_QUOTA_OPERATOR_REQUIRED"):
+                        book.call("issue", version)
+                    launch.assert_not_called()
+
     def test_round_trip_state_and_work_paths(self):
         forward, rollback = [pipeline.Cutover(self.config, self.root, {"direction": direction, "run": run})
                              for direction, run in (("forward", "101"), ("return", "102"))]

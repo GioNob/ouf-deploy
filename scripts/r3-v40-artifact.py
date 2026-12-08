@@ -65,37 +65,45 @@ def check_checksums(root, approved):
     return rows
 
 
-def verify(root, commit, ref, sums):
+def verify(root, commit, ref, sums, *, run=RUN, attempt=ATTEMPT, grammar=False):
     rows = check_checksums(root, sums)
     producer = json.loads((root / "producer.json").read_bytes())
-    need(producer == dict(sourceCommit=commit, sourceRef=ref, runId=RUN, runAttempt=ATTEMPT),
+    need(producer == dict(sourceCommit=commit, sourceRef=ref, runId=run, runAttempt=attempt),
          "PRODUCER_COORDINATES_DRIFT")
     build = runpy.run_path(str(ROOT / "scripts/build-r3-v40-adapter-image.py"))
-    identity = build["verify"](root)
+    identity = build["verify"](root, grammar=grammar)
     keyword = json.loads((root / "keyword.json").read_bytes())
     need(all(keyword[key] == identity[key] for key in ("archiveSha256", "manifestDigest", "configDigest"))
          and keyword["imageId"] == identity[keyword["imageIdKind"] + "Digest"]
          and keyword["inImage"] is True and keyword["network"] == "none"
          and keyword["junitSha256"] == digest(root / "keyword-junit.xml")
          and all(keyword[key] == expected for key, expected in
-                 build["keyword_result"]((root / "keyword-junit.xml").read_bytes()).items()),
+                 build["keyword_result"]((root / "keyword-junit.xml").read_bytes(), grammar=grammar).items()),
          "KEYWORD_PROOF_DRIFT")
     need(rows[PurePosixPath("adapter.image.tar.gz")] == identity["archiveSha256"], "ARCHIVE_HASH_DRIFT")
-    return {"status": "V40_BYTES_VERIFIED", "producer": producer, "sumsSha256": sums,
+    result = {"status": "V42_BYTES_VERIFIED" if grammar else "V40_BYTES_VERIFIED",
+            "producer": producer, "sumsSha256": sums,
             **{key: identity[key] for key in ("archiveSha256", "manifestDigest", "configDigest", "diffIds")},
             **{key: keyword[key] for key in ("imageId", "imageIdKind", "tests")}}
+    if grammar:
+        need(keyword["fixtureSha256"] == identity["verificationSources"]["tests/test_semantic_provider_boundary.py"]
+             and keyword["keywordWheelLockSha256"] == identity["keywordWheelLockSha256"],
+             "GRAMMAR_PROOF_PINS_DRIFT")
+        result.update(gatewaySourceCommit=identity["sourceCommit"], buildInputsSha256=identity["buildInputsSha256"])
+    return result
 
 
-def transport(inbox, commit, ref, artifact_id, approved, github):
+def transport(inbox, commit, ref, artifact_id, approved, github, *, run_id=RUN, attempt=ATTEMPT, grammar=False):
     prefix = f"repos/{REPO}/actions"
-    run = github(f"{prefix}/runs/{RUN}/attempts/{ATTEMPT}")
-    need(str(run["id"]) == RUN and str(run["run_attempt"]) == ATTEMPT and run["conclusion"] == "success"
+    run = github(f"{prefix}/runs/{run_id}/attempts/{attempt}")
+    need(str(run["id"]) == run_id and str(run["run_attempt"]) == attempt and run["conclusion"] == "success"
          and run["head_sha"] == commit and "refs/heads/" + run["head_branch"] == ref
          and run["head_repository"]["full_name"] == REPO and run["path"] == WORKFLOW
          and run["event"] == "workflow_dispatch", "BUILD_RUN_DRIFT")
     item = github(f"{prefix}/artifacts/{artifact_id}")
-    need(str(item["id"]) == artifact_id and item["name"] == ARTIFACT and item["expired"] is False
-         and str(item["workflow_run"]["id"]) == RUN and item["workflow_run"]["head_sha"] == commit
+    artifact = f"r3-v42-adapter-{run_id}-{attempt}" if grammar else ARTIFACT
+    need(str(item["id"]) == artifact_id and item["name"] == artifact and item["expired"] is False
+         and str(item["workflow_run"]["id"]) == run_id and item["workflow_run"]["head_sha"] == commit
          and item["digest"] == "sha256:" + approved and 0 < item["size_in_bytes"] <= 536870912,
          "ARTIFACT_SELECTION_DRIFT")
     need(inbox.is_absolute() and inbox.is_dir() and inbox.resolve() == inbox, "TRANSPORT_INBOX_REQUIRED")
@@ -111,7 +119,8 @@ def transport(inbox, commit, ref, artifact_id, approved, github):
             os.link(copy, final)
         except FileExistsError:
             need(not final.is_symlink() and final.is_file() and digest(final) == approved, "INBOX_HASH_DRIFT")
-    return {"status": "V40_ZIP_TRANSPORTED", "runId": RUN, "runAttempt": ATTEMPT, "artifactId": artifact_id,
+    return {"status": "V42_ZIP_TRANSPORTED" if grammar else "V40_ZIP_TRANSPORTED",
+            "runId": run_id, "runAttempt": attempt, "artifactId": artifact_id,
             "sourceCommit": commit, "sourceRef": ref, "zipSha256": approved, "inbox": str(final)}
 
 
@@ -165,6 +174,7 @@ def main():
     for cmd in (inspect, stage):
         cmd.add_argument("commit")
         cmd.add_argument("ref")
+        cmd.add_argument("--grammar-run", nargs=2, metavar=("RUN_ID", "ATTEMPT"))
     unpack = commands.add_parser("extract")
     unpack.add_argument("archive", type=Path)
     unpack.add_argument("zip_sha256")
@@ -175,16 +185,21 @@ def main():
         if args.action != "extract":
             need(re.fullmatch(r"[0-9a-f]{40}", args.commit)
                  and re.fullmatch(r"refs/heads/[A-Za-z0-9_./-]+", args.ref), "PRODUCER_PIN_REQUIRED")
+            grammar = args.grammar_run is not None
+            run, attempt = args.grammar_run if grammar else (RUN, ATTEMPT)
+            need(all(re.fullmatch(r"[1-9][0-9]{0,19}", value) for value in (run, attempt)),
+                 "PRODUCER_RUN_REQUIRED")
         pin = args.sums_sha256 if args.action == "verify" else args.zip_sha256
         need(re.fullmatch(HEX, pin), "APPROVED_DIGEST_REQUIRED")
         if args.action == "transport":
             from tools.module_release.transport import github
             need(re.fullmatch(r"[1-9][0-9]{0,19}", args.artifact_id), "ARTIFACT_ID_REQUIRED")
-            result = transport(args.inbox, args.commit, args.ref, args.artifact_id, pin, github)
+            result = transport(args.inbox, args.commit, args.ref, args.artifact_id, pin, github,
+                               run_id=run, attempt=attempt, grammar=grammar)
         elif args.action == "extract":
             result = extract(args.archive, pin, args.output)
         else:
-            result = verify(args.root, args.commit, args.ref, pin)
+            result = verify(args.root, args.commit, args.ref, pin, run=run, attempt=attempt, grammar=grammar)
         sys.stdout.buffer.write(json.dumps(result, sort_keys=True, separators=(",", ":"),
                                            allow_nan=False).encode("ascii") + b"\n")
     except Exception as error:

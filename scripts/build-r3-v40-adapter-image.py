@@ -18,14 +18,15 @@ import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "tests")]
-from r3_v40_adapter_keyword import (FIXTURE, MANIFEST, RELEASES, candidate_sources,
-                                    git, source_hashes, verify_hashes, write_sources)
+from r3_v40_adapter_keyword import (FIXTURE, GOLD, GRAMMAR_MANIFEST, MANIFEST, RELEASES, candidate_sources,
+                                    git, proof_path, source_hashes, verify_hashes, write_sources)
 from tools.semantic_image_rootfs import prepare_provider_image_rootfs as OCI
 
 
 ARCHIVE = "adapter.image.tar.gz"
 RECEIPT = "image.json"
 TAG = "ouf-r3-v40-adapter:ci"
+GRAMMAR_TAG = "ouf-r3-v42-adapter:ci"
 DOCKER = ("docker", "--host", "unix:///var/run/docker.sock")
 PLATFORM = {"os": "linux", "architecture": "amd64"}
 RUNTIME_FILES = (
@@ -41,6 +42,7 @@ STARTUP = {
 }
 RECIPES = RELEASES / "r3-v40-adapter"
 BUILD_INPUTS = RECIPES / "build-inputs.json"
+GRAMMAR_BUILD_INPUTS = RECIPES / "build-inputs-v42.json"
 KEYWORD_LOCK = RECIPES / "keyword-wheels.txt"
 GATEWAY_RECIPE = "Dockerfile.semantic-provider"
 REMEDIATION_RECIPE = "Dockerfile.semantic-provider-source-fixed"
@@ -62,8 +64,8 @@ def write_json(path, value):
         stream.write(OCI.canonical(value) + b"\n")
 
 
-def pins():
-    candidate = OCI.decode(MANIFEST.read_bytes())
+def pins(grammar=False):
+    candidate = OCI.decode((GRAMMAR_MANIFEST if grammar else MANIFEST).read_bytes())
     baseline = OCI.decode((RELEASES / candidate["baselineManifest"]).read_bytes())
     expected = baseline["sourceHashes"] | candidate["runtimeOverrides"]
     return candidate, baseline, {name: expected[name] for name in RUNTIME_FILES}
@@ -110,7 +112,7 @@ def add_bytes(archive, name, data, mode=0o644):
     tar_file(archive, name, len(data), io.BytesIO(data), mode)
 
 
-def archive_metadata(descriptor, manifest):
+def archive_metadata(descriptor, manifest, *, tag=TAG):
     def member(digest):
         return "blobs/sha256/" + digest[7:]
 
@@ -119,14 +121,14 @@ def archive_metadata(descriptor, manifest):
         "index.json": {
             "schemaVersion": 2, "manifests": [{
                 **descriptor, "platform": PLATFORM,
-                "annotations": {"io.containerd.image.name": "docker.io/library/" + TAG,
-                                "org.opencontainers.image.ref.name": TAG},
+                "annotations": {"io.containerd.image.name": "docker.io/library/" + tag,
+                                "org.opencontainers.image.ref.name": tag},
             }],
         },
         "manifest.json": [{
             "Config": member(manifest["config"]["digest"]),
             "Layers": [member(layer["digest"]) for layer in manifest["layers"]],
-            "RepoTags": [TAG],
+            "RepoTags": [tag],
         }],
     }
 
@@ -223,7 +225,7 @@ def gzip_tar(source, target):
         shutil.copyfileobj(stream, compressed)
 
 
-def export_archive(built, archive, scratch, parent, revision, runtime_hashes, inputs_hash):
+def export_archive(built, archive, scratch, parent, revision, runtime_hashes, inputs_hash, *, tag=TAG):
     index = OCI.decode(tar_metadata(built, "index.json", "r:"))
     compressed = scratch / "buildkit.tar.gz"
     gzip_tar(built, compressed)
@@ -235,14 +237,14 @@ def export_archive(built, archive, scratch, parent, revision, runtime_hashes, in
     with archive.open("xb") as output, gzip.GzipFile(
             filename="", fileobj=output, mode="wb", mtime=0) as packed, tarfile.open(
             fileobj=packed, mode="w|", format=tarfile.USTAR_FORMAT) as outer:
-        for name, value in archive_metadata(descriptor, manifest).items():
+        for name, value in archive_metadata(descriptor, manifest, tag=tag).items():
             add_bytes(outer, name, OCI.canonical(value))
         for digest in sizes:
             with OCI.blob_path(layout, digest).open("rb") as source:
                 tar_file(outer, "blobs/sha256/" + digest[7:], sizes[digest], source)
 
 
-def verify_archive(archive, parent, revision, runtime_hashes, inputs_hash):
+def verify_archive(archive, parent, revision, runtime_hashes, inputs_hash, *, tag=TAG):
     index = OCI.decode(tar_metadata(archive, "index.json", "r:gz"))
     with tempfile.TemporaryDirectory(prefix="ouf-adapter-verify-") as scratch:
         manifest, config, sizes, identity = open_image(archive, index, Path(scratch) / "image")
@@ -250,7 +252,7 @@ def verify_archive(archive, parent, revision, runtime_hashes, inputs_hash):
     digest = identity["manifestDigest"]
     descriptor = {"mediaType": OCI.OCI_MANIFEST, "digest": digest, "size": sizes[digest]}
     with tarfile.open(archive, mode="r|gz") as outer:
-        for name, value in archive_metadata(descriptor, manifest).items():
+        for name, value in archive_metadata(descriptor, manifest, tag=tag).items():
             entry = outer.next()
             require(entry is not None and entry.isfile() and entry.name == name and entry.size <= 131072
                     and outer.extractfile(entry).read() == OCI.canonical(value), "ADAPTER_ARCHIVE_INDEX_DRIFT")
@@ -270,13 +272,22 @@ def stage_context(context, recipes, runtime, zlib, revision):
 
 
 def build(args):
-    candidate, baseline, runtime_hashes = pins()
+    grammar = args.grammar_commit is not None
+    tag = GRAMMAR_TAG if grammar else TAG
+    inputs_path = GRAMMAR_BUILD_INPUTS if grammar else BUILD_INPUTS
+    candidate, baseline, runtime_hashes = pins(grammar)
     revision = candidate["sourceCommit"]
+    inputs = OCI.decode(inputs_path.read_bytes())
+    if grammar:
+        require(args.grammar_commit == revision
+                and git(args.gateway.resolve(), "rev-parse", "HEAD").decode().strip() == revision
+                and inputs["gateway"]["sourceManifest"] == GRAMMAR_MANIFEST.name
+                and inputs["gateway"]["sourceCommit"] == revision,
+                "REVIEWED_GATEWAY_PR_152_HEAD_REQUIRED")
     runtime, verification = candidate_sources(args.gateway.resolve(), candidate, baseline,
                                               args.historical_gateway.resolve())
     verify_hashes(candidate, source_hashes(candidate, runtime, verification))
-    inputs = OCI.decode(BUILD_INPUTS.read_bytes())
-    inputs_hash = file_hash(BUILD_INPUTS)
+    inputs_hash = file_hash(inputs_path)
     recipes = recipe_bytes(inputs)
     reference = inputs["pythonBase"]
     args.output.mkdir()
@@ -292,7 +303,7 @@ def build(args):
         base_repository = reference.split("@")[0]
         subprocess.run([
             *DOCKER, "buildx", "build", "--builder", "r3-v40-adapter", "--platform", "linux/amd64",
-            "--provenance=false", "--sbom=false", "--tag", TAG,
+            "--provenance=false", "--sbom=false", "--tag", tag,
             "--build-arg", f"PYTHON_BASE_IMAGE={base_repository}@{base_digest}",
             "--build-arg", f"SOURCE_REVISION={revision}",
             "--build-arg", f"PAYLOAD_SHA256={OCI.sha(OCI.canonical(runtime_hashes))}",
@@ -301,27 +312,29 @@ def build(args):
             "--output", f"type=oci,oci-mediatypes=true,compression=gzip,dest={built}",
             str(context),
         ], check=True, timeout=1200)
-        export_archive(built, args.output / ARCHIVE, scratch, parent, revision, runtime_hashes, inputs_hash)
-    write_json(args.output / RECEIPT, expected_receipt(args.output, candidate, baseline, runtime_hashes))
+        export_archive(built, args.output / ARCHIVE, scratch, parent, revision, runtime_hashes, inputs_hash, tag=tag)
+    write_json(args.output / RECEIPT, expected_receipt(args.output, candidate, baseline, runtime_hashes, inputs_path))
     proof = args.output / "proof"
     proof.mkdir()
-    (proof / Path(FIXTURE).name).write_bytes(verification[FIXTURE])
+    write_sources(proof, {proof_path(name): raw for name, raw in verification.items() if name != "scripts/verify.sh"})
     write_json(proof / "runtime-sources.json", {
         "modules": runtime_hashes, "zlibRuntimeVersion": inputs["zlib"]["runtimeVersion"],
     })
     shutil.copyfile(ROOT / "tests/r3_v40_keyword_in_image.py", proof / "run-keyword.py")
-    shutil.copyfile(BUILD_INPUTS, args.output / BUILD_INPUTS.name)
+    shutil.copyfile(inputs_path, args.output / inputs_path.name)
     shutil.copyfile(KEYWORD_LOCK, args.output / KEYWORD_LOCK.name)
 
 
-def expected_receipt(output, candidate, baseline, runtime_hashes):
-    inputs = OCI.decode(BUILD_INPUTS.read_bytes())
-    inputs_hash = file_hash(BUILD_INPUTS)
+def expected_receipt(output, candidate, baseline, runtime_hashes, inputs_path=None):
+    inputs_path = BUILD_INPUTS if inputs_path is None else inputs_path
+    inputs = OCI.decode(inputs_path.read_bytes())
+    inputs_hash = file_hash(inputs_path)
     revision = candidate["sourceCommit"]
+    tag = GRAMMAR_TAG if inputs_path == GRAMMAR_BUILD_INPUTS else TAG
     base_digest, parent = base_manifest(output / "base", inputs["pythonBase"])
-    identity = verify_archive(output / ARCHIVE, parent, revision, runtime_hashes, inputs_hash)
+    identity = verify_archive(output / ARCHIVE, parent, revision, runtime_hashes, inputs_hash, tag=tag)
     return {
-        "schema": SCHEMA, **identity, "imageTag": TAG, "platform": PLATFORM,
+        "schema": SCHEMA, **identity, "imageTag": tag, "platform": PLATFORM,
         "sourceCommit": revision, "historicalSourceCommit": baseline["sourceCommit"],
         "runtimeSources": runtime_hashes, "verificationSources": candidate["verificationSources"],
         "buildInputsSha256": inputs_hash, "keywordWheelLockSha256": file_hash(KEYWORD_LOCK),
@@ -330,17 +343,22 @@ def expected_receipt(output, candidate, baseline, runtime_hashes):
     }
 
 
-def verify(output):
-    candidate, baseline, runtime_hashes = pins()
-    inputs = OCI.decode(BUILD_INPUTS.read_bytes())
+def verify(output, *, grammar=False):
+    candidate, baseline, runtime_hashes = pins(grammar)
+    inputs_path = GRAMMAR_BUILD_INPUTS if grammar else BUILD_INPUTS
+    inputs = OCI.decode(inputs_path.read_bytes())
     recipe_bytes(inputs)
-    identity = expected_receipt(output, candidate, baseline, runtime_hashes)
+    identity = expected_receipt(output, candidate, baseline, runtime_hashes, inputs_path)
     require(OCI.decode((output / RECEIPT).read_bytes()) == identity
-            and (output / BUILD_INPUTS.name).read_bytes() == BUILD_INPUTS.read_bytes()
+            and (output / inputs_path.name).read_bytes() == inputs_path.read_bytes()
             and (output / KEYWORD_LOCK.name).read_bytes() == KEYWORD_LOCK.read_bytes(),
             "ADAPTER_BUILD_RECEIPT_DRIFT")
     proof = output / "proof"
-    require(file_hash(proof / Path(FIXTURE).name) == candidate["verificationSources"][FIXTURE]
+    fixtures = {proof_path(name): expected for name, expected in candidate["verificationSources"].items()
+                if name != "scripts/verify.sh"}
+    require(all(file_hash(proof / name) == expected for name, expected in fixtures.items())
+            and {path.relative_to(proof).as_posix() for path in proof.rglob("*") if path.is_file()}
+            == fixtures.keys() | {"runtime-sources.json", "run-keyword.py"}
             and OCI.decode((proof / "runtime-sources.json").read_bytes()) == {
                 "modules": runtime_hashes, "zlibRuntimeVersion": inputs["zlib"]["runtimeVersion"],
             }
@@ -364,14 +382,15 @@ def checked_image_id(inspected, identity):
     return image_id
 
 
-def keyword_result(raw):
+def keyword_result(raw, *, grammar=False):
     document = ET.fromstring(raw)
     suites = list(document)
     cases = document.findall("./testsuite/testcase")
     names = {case.attrib["name"] for case in cases}
-    require(document.tag == "testsuites" and len(suites) == 1 and len(cases) == len(names) == 44
+    expected = 117 if grammar else 44
+    require(document.tag == "testsuites" and len(suites) == 1 and len(cases) == len(names) == expected
             and suites[0].tag == "testsuite"
-            and suites[0].get("tests") == "44"
+            and suites[0].get("tests") == str(expected)
             and all(suites[0].get(k) == "0" for k in ("failures", "errors", "skipped"))
             and all(not list(case) for case in cases),
             "IN_IMAGE_KEYWORD_SUITE_INCOMPLETE")
@@ -382,14 +401,23 @@ def keyword_result(raw):
     }
     require(counts == {"semantic75Queries": 5, "noncanonicalAlterations": 16}
             and "test_relay_exchanges_only_the_admitted_query" in names, "KEYWORD_CASES_MISSING")
+    if grammar:
+        gold = sum(name.startswith("test_search_admits_gold_queries[") for name in names)
+        historical = sum(name.startswith("test_search_preserves_both_predecessor_forms_for_each_artifact_type[")
+                         for name in names)
+        require(gold == 17 and historical == 6
+                and "test_fetch_requires_the_installation_namespace_for_new_ontology" in names
+                and "test_search_rejects_predecessor_discovery_description_count" in names,
+                "GRAMMAR_CASES_MISSING")
+        counts.update(goldQueries=gold, predecessorArtifactTypes=historical)
     return {"tests": len(cases), **counts, "relayFixturePassed": True}
 
 
-def test_image(output, dependencies):
-    identity = verify(output)
+def test_image(output, dependencies, *, grammar=False):
+    identity = verify(output, grammar=grammar)
     subprocess.run([*DOCKER, "load", "--input", str(output / ARCHIVE)], check=True, timeout=180)
     inspected, = json.loads(subprocess.check_output(
-        [*DOCKER, "image", "inspect", TAG], timeout=20))
+        [*DOCKER, "image", "inspect", GRAMMAR_TAG if grammar else TAG], timeout=20))
     image_id = checked_image_id(inspected, identity)
     result = subprocess.check_output([
         *DOCKER, "run", "--rm", "--pull=never", "--network=none", "--read-only",
@@ -399,7 +427,7 @@ def test_image(output, dependencies):
         "--mount", f"type=bind,source={dependencies.resolve()},target=/test-dependencies,readonly",
         "--entrypoint", "python3", image_id, "-I", "-B", "/proof/run-keyword.py",
     ], timeout=120)
-    counts = keyword_result(result)
+    counts = keyword_result(result, grammar=grammar)
     (output / "keyword-junit.xml").write_bytes(result)
     write_json(output / "keyword.json", {
         **counts, "archiveSha256": identity["archiveSha256"], "manifestDigest": identity["manifestDigest"],
@@ -417,18 +445,22 @@ def main():
     producer = commands.add_parser("build")
     for arg in ("gateway", "historical_gateway", "zlib", "output"):
         producer.add_argument(arg, type=Path)
-    commands.add_parser("verify").add_argument("output", type=Path)
+    producer.add_argument("--grammar-commit")
+    inspect = commands.add_parser("verify")
+    inspect.add_argument("output", type=Path)
     probe = commands.add_parser("test-image")
     probe.add_argument("output", type=Path)
     probe.add_argument("dependencies", type=Path)
+    for action in (inspect, probe):
+        action.add_argument("--grammar", action="store_true")
     args = parser.parse_args()
     try:
         if args.command == "build":
             build(args)
         elif args.command == "verify":
-            print(OCI.canonical(verify(args.output)).decode())
+            print(OCI.canonical(verify(args.output, grammar=args.grammar)).decode())
         else:
-            test_image(args.output, args.dependencies)
+            test_image(args.output, args.dependencies, grammar=args.grammar)
     except (OSError, ValueError, KeyError, TypeError, tarfile.TarError, ET.ParseError,
             subprocess.SubprocessError) as error:
         parser.exit(1, f"{error}\n")

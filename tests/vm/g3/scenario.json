@@ -13,7 +13,12 @@
     "adapter-switch-return": "same-boot",
     "adapter-switch-return-resume": "same-boot",
     "adapter-switch-resume": "same-boot",
+    "adapter-switch-v41-forward": "same-boot",
+    "adapter-switch-v41-return": "same-boot",
+    "adapter-switch-v41-return-resume": "same-boot",
+    "adapter-switch-v41-resume": "same-boot",
     "adapter-switch-quota": "same-boot",
+    "adapter-switch-retained-quota": "same-boot",
     "adapter-switch-mountpoints": "same-boot",
     "adapter-switch-semantic-t2": "same-boot",
     "window-native-stage": "reset",
@@ -115,7 +120,89 @@
         "D115-LEASE-41"
       ]
     },
+    "adapter-switch-v41-forward": {
+      "observe": false,
+      "pre": [
+        "D115-41-SIGNED",
+        "D115-41-LIVE"
+      ],
+      "post": [
+        "D115-STOP-41",
+        "D115-IP-COEXISTENCE",
+        "D115-D042-ACCEPTANCE",
+        "D115-NO-QUOTA",
+        "D115-SWITCH-42",
+        "D115-LEASE-42"
+      ],
+      "origin": 41
+    },
+    "adapter-switch-v41-return": {
+      "observe": false,
+      "pre": [
+        "D115-41-SIGNED",
+        "D115-41-LIVE"
+      ],
+      "post": [
+        "D115-STOP-41",
+        "D115-IP-COEXISTENCE",
+        "D115-D042-ACCEPTANCE",
+        "D115-NO-QUOTA",
+        "D115-SWITCH-42",
+        "D115-LEASE-42",
+        "D115-STOP-42",
+        "D115-SWITCH-43",
+        "D115-LEASE-43"
+      ],
+      "origin": 41
+    },
+    "adapter-switch-v41-return-resume": {
+      "observe": false,
+      "pre": [
+        "D115-41-SIGNED",
+        "D115-41-LIVE"
+      ],
+      "post": [
+        "D115-STOP-41",
+        "D115-IP-COEXISTENCE",
+        "D115-D042-ACCEPTANCE",
+        "D115-NO-QUOTA",
+        "D115-SWITCH-42",
+        "D115-LEASE-42",
+        "D115-STOP-42",
+        "D115-START-HELD",
+        "D115-RESUME-ONE-SHOT",
+        "D115-SWITCH-43",
+        "D115-LEASE-43"
+      ],
+      "origin": 41
+    },
+    "adapter-switch-v41-resume": {
+      "observe": false,
+      "pre": [
+        "D115-41-SIGNED",
+        "D115-41-LIVE"
+      ],
+      "post": [
+        "D115-STOP-41",
+        "D115-IP-COEXISTENCE",
+        "D115-D042-ACCEPTANCE",
+        "D115-NO-QUOTA",
+        "D115-SWITCH-42",
+        "D115-START-HELD",
+        "D115-RESUME-ONE-SHOT",
+        "D115-PARTIAL-START-CLOSED",
+        "D115-SWITCH-43",
+        "D115-LEASE-43"
+      ],
+      "origin": 41
+    },
     "adapter-switch-quota": {
+      "observe": false,
+      "origin": 42,
+      "pre": ["D107-GRAMMAR-INPUTS"],
+      "post": ["D107-42-SIGNED", "D107-SWITCH-43", "D107-SWITCH-44", "D107-ADAPTER-RETAINED"]
+    },
+    "adapter-switch-retained-quota": {
       "observe": false,
       "pre": ["D115-39-SIGNED","D115-39-LIVE"],
       "post": [

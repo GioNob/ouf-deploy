@@ -6,6 +6,7 @@ import io
 import itertools
 import json
 import re
+import runpy
 import os
 from pathlib import Path
 import stat
@@ -112,6 +113,7 @@ class Bootstrap(unittest.TestCase):
             if argv[-1] in self.artifacts:
                 return self.artifacts[argv[-1]]
             return book if name.startswith("ops/vps/") else (ROOT / name).read_bytes()
+        self.native_check_output = subprocess.check_output
         stack.enter_context(patch.object(inst.subprocess, "check_output", side_effect=git))
         stack.enter_context(patch.dict(sys.modules, pwd=types.SimpleNamespace(
             getpwnam=lambda name: types.SimpleNamespace(pw_uid=1001))))
@@ -276,6 +278,43 @@ class Bootstrap(unittest.TestCase):
         self.path.write_text(json.dumps(cfg))
         with self.assertRaisesRegex(ValueError, "GATEWAY_INSTALL_PROFILE"):
             self.inst.inspect(self.path)
+
+    def test_t2_profile_through_43_reserves_private_adapter_books(self):
+        cfg = json.loads(self.path.read_bytes())
+        cfg["nextSuccessorImage"] = cfg["successorImage"]
+        private = self.path.parent / "binding"
+        private.write_bytes(b"fixture")
+        observed = {"path": str(private), "sha256": hashlib.sha256(b"fixture").hexdigest()}
+        cfg["semanticT2Base"] = {name: observed for name in ("wrapper", "upgradeReceipt", "startReceipt", "d042")}
+        cfg["semanticT2Base"].update(authoritySha256="a" * 64, returnArchiveSha256="b" * 64,
+                                     volatileSource=str(self.path.parent))
+        pin = next(iter(cfg["runbooks"].values()))
+        cfg["runbooks"] = {f"{op}-{head}": pin for op in ("start", "stop", "probe", "issue", "upgrade")
+                           for head in range(28 if op in ("issue", "upgrade") else 27, 43)}
+        self.path.write_text(json.dumps(cfg))
+        self.install_fixture()
+        historical = self.inst.ROOT / "books" / "issue-42"
+        self.assertEqual(hashlib.sha256(historical.read_bytes()).hexdigest(), pin["sha256"])
+
+        for op in ("start", "stop", "probe"):
+            cfg["runbooks"][f"{op}-43"] = pin
+        old_roles = {role: cfg["runbooks"].pop(role) for role in ("issue-42", "upgrade-42")}
+        self.path.write_text(json.dumps(cfg))
+        files = self.inst.inspect(self.path)
+        self.inst.install(files, self.inst.manifest(files))
+        installed = json.loads((self.inst.ROOT / "profile.json").read_bytes())["runbooks"]
+        self.assertEqual(installed.keys(), cfg["runbooks"].keys())
+        self.assertFalse(historical.exists())
+        for role in (*old_roles, "issue-43", "upgrade-43", "probe-43"):
+            with self.subTest(role=role):
+                books = dict(cfg["runbooks"])
+                if role == "probe-43":
+                    del books[role]
+                else:
+                    books[role] = pin
+                self.path.write_text(json.dumps(dict(cfg, runbooks=books)))
+                with self.assertRaisesRegex(ValueError, "RUNBOOK_SET_REQUIRED"):
+                    self.inst.inspect(self.path)
 
     def install_fixture(self):
         inst = self.inst
@@ -462,3 +501,126 @@ class Bootstrap(unittest.TestCase):
         with patch.object(os, "replace") as rename:
             self.assertIn("OUF_A2_INSTALLED", cli("bootstrap", "--plan-sha256", current))
             rename.assert_not_called()
+    def r3_profile(self):
+        cfg = json.loads(self.path.read_bytes())
+        cfg["nextSuccessorImage"] = cfg["successorImage"]
+        tmp = self.path.parent
+
+        def bind(name):
+            path = tmp / name
+            path.write_bytes(b"fixture")
+            return {"path": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+
+        from test_semantic_provider_quota_d107 import render_quota_candidate
+
+        generator = runpy.run_path(str(ROOT / "scripts/gen_r3_runbook_delivery.py"))
+        pins = json.loads((ROOT / "ops/vps/r3-runbook-pins-v41-v42.json").read_bytes())
+        artifact = "3ebfbf25ad6aa4a659d1a6a6882dbfb9a13fcd64"
+        with patch.object(subprocess, "check_output", self.native_check_output):
+            with generator["git_sources"](pins["issue-41"]["sourceCommit"]) as sources:
+                _, t2_delivery = generator["semantic_t2_books"](sources)
+            for role, pin in pins.items():
+                op, version = role.split("-")
+                name = f"ops/vps/r3-{op}-v{version}.sh"
+                raw = subprocess.check_output(["git", "cat-file", "blob", f"{artifact}:{name}"], cwd=ROOT)
+                self.artifacts[f"{artifact}:{name}"] = raw
+                cfg["runbooks"][role] = dict(pin, artifactCommit=artifact)
+
+        with patch.object(subprocess, "check_output", self.native_check_output):
+            quota_books, quota_delivery = render_quota_candidate()
+        t2_dir, quota_dir = tmp / "t2-delivery", tmp / "quota-delivery"
+        generator["write_delivery"](t2_dir, t2_delivery)
+        generator["write_delivery"](quota_dir, quota_delivery)
+        cfg["semanticT2Base"] = {name: bind(name) for name in ("wrapper", "upgradeReceipt", "startReceipt", "d042")}
+        cfg["semanticT2Base"].update(
+            authoritySha256="a"*64, returnArchiveSha256="b"*64, volatileSource=str(tmp),
+            books={"site": bind("site"), "python": bind("python"), "delivery": str(t2_dir)})
+        first = cfg["runbooks"]
+        for version in range(30, 43):
+            for op in ("start", "stop", "probe", "issue", "upgrade"):
+                first.setdefault(f"{op}-{version}", dict(first[f"{op}-29"]))
+
+        return cfg, quota_books, {"delivery": str(quota_dir), "python": cfg["semanticT2Base"]["books"]["python"]}
+
+    def adapter_profile(self, cfg):
+        draft = {**cfg, "runbooks": {role: {k: v for k, v in pin.items() if k != "path"}
+                                     for role, pin in cfg["runbooks"].items()
+                                     if role not in ("issue-42", "upgrade-42")}}
+        for op in ("start", "stop", "probe"):
+            draft["runbooks"][f"{op}-43"] = draft["runbooks"][f"{op}-42"]
+        return draft
+
+    def quota_profile(self, cfg, books, binding):
+        draft = {**cfg, "r3QuotaBooks": binding}
+        pin_tool = runpy.run_path(str(ROOT / "scripts/pin-semantic-t2-a2.py"))
+        artifacts = {}
+        for role, (op, version) in pin_tool["QUOTA_ROLES"].items():
+            if op in ("issue", "upgrade"):
+                name = f"r3-{op}-v{version}.sh"
+                self.artifacts[f"{'e'*40}:ops/vps/{name}"] = books[name]
+                artifacts[role] = "e"*40
+            else:
+                artifacts[role] = cfg["runbooks"][f"{op}-29"]["artifactCommit"]
+
+        def git(repo, action, flag, value):
+            return b"commit\n" if flag == "-t" else self.inst.subprocess.check_output([action, flag, value])
+
+        with patch.dict(pin_tool["pins"].__globals__, git=git):
+            return pin_tool["pins"](ROOT, draft, artifacts, cfg["commit"], quota=True)
+
+    def test_reinstall_from_t2_and_adapter_to_quota_window(self):
+        t2, quota_books, binding = self.r3_profile()
+        self.path.write_text(json.dumps(t2))
+        self.install_fixture()
+        root = self.inst.ROOT
+        installed_t2 = json.loads((root / "profile.json").read_bytes())
+        self.assertIn(b'42 issue "$@"', (root / "books/issue-42").read_bytes())
+
+        adapter = self.adapter_profile(installed_t2)
+        self.path.write_text(json.dumps(adapter))
+        files = self.inst.inspect(self.path)
+        self.inst.install(files, self.inst.manifest(files))
+        installed_adapter = json.loads((root / "profile.json").read_bytes())
+        quota = self.quota_profile(installed_adapter, quota_books, binding)
+        self.path.write_text(json.dumps(quota))
+        files = self.inst.inspect(self.path)
+        self.inst.install(files, self.inst.manifest(files))
+        installed = json.loads((root / "profile.json").read_bytes())
+        self.assertEqual(installed["runbooks"]["issue-41"], installed_t2["runbooks"]["issue-41"])
+        self.assertEqual(installed["runbooks"].keys(), quota["runbooks"].keys())
+        for op in ("start", "stop", "probe"):
+            for version in (42, 43):
+                role = f"{op}-{version}"
+                self.assertEqual(installed["runbooks"][role], installed_adapter["runbooks"][role])
+        for version in (43, 44):
+            for op in ("issue", "upgrade"):
+                self.assertEqual((root / f"books/{op}-{version}").read_bytes(), quota_books[f"r3-{op}-v{version}.sh"])
+
+    def test_quota_profile_rejects_mixed_incomplete_or_unbound_books(self):
+        t2, quota_books, binding = self.r3_profile()
+        quota = self.quota_profile(self.adapter_profile(t2), quota_books, binding)
+
+        def reject(profile, reason):
+            self.path.write_text(json.dumps(profile))
+            with self.assertRaisesRegex(ValueError, reason):
+                self.inst.inspect(self.path)
+
+        reject({k: v for k, v in quota.items() if k != "r3QuotaBooks"}, "SEMANTIC_T2_PROFILE")
+        reject({k: v for k, v in quota.items() if k != "semanticT2Base"}, "R3_QUOTA_BASE_REQUIRED")
+        reject({**quota, "runbooks": {**quota["runbooks"], "start-45": quota["runbooks"]["start-44"]}},
+               "SEMANTIC_T2_PROFILE")
+        reject({**quota, "runbooks": {k: v for k, v in quota["runbooks"].items() if k != "probe-44"}},
+               "RUNBOOK_SET_REQUIRED")
+        reject({**quota, "runbooks": {**quota["runbooks"], "issue-42": t2["runbooks"]["issue-42"]}},
+               "RUNBOOK_SET_REQUIRED")
+        self.artifacts[f"{'e'*40}:ops/vps/r3-issue-v43.sh"] = b'#!/bin/bash\nC=' + quota["runbooks"]["issue-43"]["sourceCommit"].encode() + b'\n'
+        plain = self.artifacts[f"{'e'*40}:ops/vps/r3-issue-v43.sh"]
+        mixed = {**quota["runbooks"]["issue-43"], "sha256": hashlib.sha256(plain).hexdigest()}
+        reject({**quota, "runbooks": {**quota["runbooks"], "issue-43": mixed}}, "RUNBOOK_FAMILY_DRIFT")
+        self.artifacts[f"{'e'*40}:ops/vps/r3-issue-v43.sh"] = quota_books["r3-issue-v43.sh"]
+        reject({**quota, "r3QuotaBooks": {**binding, "delivery": t2["semanticT2Base"]["books"]["delivery"]}},
+               "R3_QUOTA_BOOK_DELIVERY_DRIFT")
+        wrong = quota_books["r3-issue-v44.sh"]
+        self.artifacts[f"{'e'*40}:ops/vps/r3-issue-v43.sh"] = wrong
+        quota["runbooks"]["issue-43"]["sha256"] = hashlib.sha256(wrong).hexdigest()
+        reject(quota, "RUNBOOK_SEQUENCE_DRIFT")

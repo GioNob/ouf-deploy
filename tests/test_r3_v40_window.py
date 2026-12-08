@@ -25,6 +25,7 @@ TEMPLATE = (ROOT / BOOKS["TEMPLATE"]).read_text(encoding="utf-8")
 COMMIT = "d0af62106772ddf053415b9df364180bf9ee0fc0"
 REF = "refs/heads/main"
 DIGEST = "1" * 64
+ORIGIN_CIDS = {"adapter": "8" * 64, "southbound": "6" * 64}
 PRODUCER_CONTROLLER_COMMIT = "e186d4de4826a87ebb78559a13807924550eac41"
 C = WINDOW["C"]
 
@@ -208,6 +209,27 @@ assert C.input_set(dict.fromkeys(C.DATA_INPUTS_V25 | main['D'].EVIDENCE | {main[
             self.assertEqual(entry, BOOKS["UPGRADE"])
             self.assertIn("--resume-adapter-switch", args)
             self.assertEqual(args[args.index("--output-directory") + 1], str(root / "upgrade-41"))
+            transition = root / "adapter-transition.json"
+            transition.write_bytes(C.canonical({"origin": {"sequence": 41}}))
+            index.write_bytes(C.canonical({"files": {"adapterTransition": {
+                "path": str(transition), "sha256": C.sha(transition.read_bytes())}}}))
+            forward = root / "forward"
+            forward.mkdir()
+            (forward / "inputs.json").write_bytes(index.read_bytes())
+            site["originSequence"] = 41
+            with patch.dict(BOOKS["books"].__globals__, {"absolute": lambda path: path, "render": render}):
+                for mode, seq in (("forward", 42), ("return", 43)):
+                    normal = BOOKS["books"](site, root, C.sha(closure), mode, 100, root / f"normal-{seq}", origin=41)
+                    resumed = BOOKS["books"](site, root, C.sha(closure), mode, 100, root / f"resume-{seq}",
+                                             resume=True, origin=41)
+                    self.assertEqual(set(normal["books"]), {f"issue-{seq}.sh", f"upgrade-{seq}.sh"})
+                    self.assertEqual(set(resumed["books"]), {f"upgrade-{seq}-resume.sh"})
+                    self.assertIn(str(root / f"upgrade-{seq}"), render.call_args.args[-1])
+                with self.assertRaisesRegex(ValueError, "ORIGIN_SEQUENCE_DRIFT"):
+                    BOOKS["books"](site, root, C.sha(closure), "return", 100, root / "bad", origin=39)
+                transition.write_bytes(C.canonical({"origin": {"sequence": 39}}))
+                with self.assertRaisesRegex(ValueError, "ORIGIN_SEQUENCE_DRIFT"):
+                    BOOKS["books"](site, root, C.sha(closure), "return", 100, root / "bad", origin=41)
 
 
 class ResumeTests(unittest.TestCase):
@@ -500,6 +522,8 @@ class SiteTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             window = WINDOW["Window"].__new__(WINDOW["Window"])
+            window.sequence = 39
+            window.origin_cids = ORIGIN_CIDS
             window.work = root / "work"
             window.work.mkdir(mode=0o700)
             window.install = root / "install"
@@ -530,7 +554,7 @@ class SiteTests(unittest.TestCase):
                                             None, None, None, None, None, DIGEST, window.work / phase, phase)
 
             def pair(path, cids):
-                self.assertEqual(set(cids), set(WINDOW["ORIGIN"].values()))
+                self.assertEqual(set(cids), set(ORIGIN_CIDS.values()))
                 return tracked(path, window.install, "pair")
 
             window._d042_locked_compare = Mock(side_effect=compare)
@@ -562,7 +586,7 @@ class SiteTests(unittest.TestCase):
             "NetworkMode": "internal", "RestartPolicy": {"Name": "no"}},
             "Mounts": [{"Source": "/site/config", "Destination": "/run/config", "Type": "bind",
                         "RW": False, "Propagation": "rprivate"}]}
-        network = {"internal": {"networkId": DIGEST, "ipv4": "172.21.0.3", "aliases": ["service"]}}
+        network = {"internal": {"networkId": DIGEST, "ipv4": "192.0.2.3", "aliases": ["service"]}}
         image = {"Id": "sha256:" + DIGEST, "Config": {**config, "Cmd": None, "Labels": {}}}
         request = WINDOW["creation_request"](old, image, network, "2" * 32, policy)
         self.assertEqual(request["Cmd"], cmd)
@@ -597,10 +621,12 @@ class SiteTests(unittest.TestCase):
 
     def test_b1_preserves_signed_southbound_bindings_and_requires_observed_seal(self):
         run = WINDOW["Window"].__new__(WINDOW["Window"])
+        run.sequence = 39
+        run.origin_cids = ORIGIN_CIDS
         run.work = Path("/private")
         role = {"containerId": DIGEST, "image": "sha256:" + DIGEST, "name": "/adapter-v40",
                 "transaction": "1" * 32}
-        south = {"containerId": WINDOW["ORIGIN"]["southbound"], "transaction": "2" * 32}
+        south = {"containerId": ORIGIN_CIDS["southbound"], "transaction": "2" * 32}
         recipe = {part: {"part": part} for part in WINDOW["PARTS"]}
         run.stopped_site = lambda sequence: {"sequence": sequence}
         run.pair = lambda: None
@@ -617,12 +643,12 @@ class SiteTests(unittest.TestCase):
                             "roles": {"adapter": {"comparison": "comparison"}}},
             "comparison": comparison,
             "profile": {"roles": {"adapter": {"containerName": "previous", "networks": {
-                "egress": {"ipv4": "172.22.0.3", "dnsNames": ["ouf-semantic-provider-v2", "previous"]},
-                "internal": {"ipv4": "172.21.0.3", "dnsNames": ["ouf-semantic-provider-v2", "previous"]}}}}},
+                "egress": {"ipv4": "198.51.100.3", "dnsNames": ["fixture-provider", "previous"]},
+                "internal": {"ipv4": "192.0.2.3", "dnsNames": ["fixture-provider", "previous"]}}}}},
             **recipe,
         }
-        run.networks = {"egress": {"ipv4": "172.22.0.3", "aliases": ["ouf-semantic-provider-v2"]},
-                        "internal": {"ipv4": "172.21.0.3", "aliases": ["ouf-semantic-provider-v2"]}}
+        run.networks = {"egress": {"ipv4": "198.51.100.3", "aliases": ["fixture-provider"]},
+                        "internal": {"ipv4": "192.0.2.3", "aliases": ["fixture-provider"]}}
         run.document = documents.__getitem__
         run.reader = object()
         run.approve = lambda phase, plan, approved: plan
@@ -656,12 +682,12 @@ def test_c_probe_accepts_v40_adapter_dns_projection():
     root = Path(__file__).resolve().parents[1]
     sys.path.insert(0, str(root))
     from tools.semantic_provider_c import probe
-    name = "ouf-semantic-provider-v2-successor-v40"
-    networks = {"egress": {"ipv4": "172.22.0.3", "dnsNames": sorted({name, "ouf-semantic-provider-v2"})},
-                "internal": {"ipv4": "172.21.0.3", "dnsNames": sorted({name, "ouf-semantic-provider-v2"})}}
+    name = "fixture-provider-successor-v40"
+    networks = {"egress": {"ipv4": "198.51.100.3", "dnsNames": sorted({name, "fixture-provider"})},
+                "internal": {"ipv4": "192.0.2.3", "dnsNames": sorted({name, "fixture-provider"})}}
     # The probe check: containerName in dnsNames of the endpoint matching the relay destination.
-    relay_destination = "172.21.0.3"
+    relay_destination = "192.0.2.3"
     assert any(ep["ipv4"] == relay_destination and name in ep["dnsNames"] for ep in networks.values())
-    old = {"internal": {"ipv4": "172.21.0.3", "dnsNames": ["ouf-semantic-provider-v2", "ouf-semantic-provider-v2-successor"]}}
+    old = {"internal": {"ipv4": "192.0.2.3", "dnsNames": ["fixture-provider", "fixture-provider-successor"]}}
     assert not any(ep["ipv4"] == relay_destination and name in ep["dnsNames"] for ep in old.values())
     assert hasattr(probe, "targets")

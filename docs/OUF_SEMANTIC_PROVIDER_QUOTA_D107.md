@@ -4,26 +4,55 @@ La finestra presidiata migra una volta le rotte POST SPARQL e GET fetch. La conf
 
 Il lettore 69a richiede anche uno stato scrivibile condiviso tra i worker e le istanze sullo stesso host. Lo staging prepara due directory distinte `search` e `fetch`, con seed `0 0\n`, sotto `state/`. La ricetta southbound e il generatore Gateway usano `/run/ouf-semantic-provider/quota-state` nel container.
 
+## Sequenza R3 42 → 43 → 44
+
+Il prerequisito è la finestra adapter chiusa con 42 in esercizio. Autenticare la testa 42 e verificare che il CID, il digest dell’immagine e l’acceptance B1 rev. 6 corrispondano alle ricevute D-115 per l’andata con la grammatica Gateway #152. Usare l’identità dell’immagine `V42_BYTES_VERIFIED` e la provenienza fissata dagli input di build approvati. Lo staging quota controlla la successione da 41, il cambio di CID e immagine adapter e il ruolo southbound conservato. [Finestra adapter](OUF_R3_ADAPTER_GRAMMAR_WINDOW_20261207.md) · [Input build](../releases/r3-v40-adapter/build-inputs-v42.json) · [Manifest sorgenti](../releases/provider-r3-v42-adapter-sources.json)
+
+| Testa | Adapter e Semantic | Southbound |
+| --- | --- | --- |
+| 42 | Adapter Gateway #152 e Semantic T2 | Predecessore con quota per rotta |
+| 43 | Stesso adapter e stesso Semantic T2 | Nuovo CID con quota su file |
+| 44 | Stesso adapter e stesso Semantic T2 | CID, ricette e acceptance della 42 |
+
+Le sequenze 43 e 44 devono essere libere. Dopo l’emissione dell’andata quota, la 44 è riservata al ritorno D-107. Il ripristino dell’adapter della 41 o di Semantic #75 richiede una nuova finestra e una consegna qualificata. Dopo il ritorno quota la prima sequenza disponibile è la 45.
+
+La composizione vale per la lease generation 2. La generation 3 autentica il boot contro la testa esatta e richiede una transizione coordinata che comprenda il nuovo binding di avvio. Il controller restituisce `QUOTA_G3_BOOT_REBIND_REQUIRED` per quella configurazione.
+
 ## Consegna e input
 
-Usare una copia consegnata in custodia root. L’operatore verifica il digest della consegna e il commit approvato prima di estrarla. Il launcher verifica lo SHA-256 di Python e invoca il controller isolato. Gli esempi assumono Bash e sessione root sul VPS, con `Q` impostato al percorso di `ops/vps/semantic-provider-quota-d107.sh` nella consegna.
+Generare i quattro book dai blob LF del commit approvato. Usare nuove
+directory distinte per i book con i loro pin e per la consegna.
 
-Nel profilo d’installazione `profili/esecutore-privilegiato.json`, impostare le due voci piatte in `gateway.values`. Passare al controller il percorso e il digest dei byte della revisione privata approvata. Il controller richiede `200/60` per lo staging e usa i valori della revisione fornita nei rilasci successivi.
-
-```json
-{
-  "gateway.rateLimits.semanticProvider.count": 200,
-  "gateway.rateLimits.semanticProvider.timeWindowSeconds": 60
-}
+```bash
+python3 -B scripts/gen_r3_runbook_delivery.py "$SOURCE_COMMIT" --quota \
+  --books "$BOOKS" --delivery "$DELIVERY"
 ```
 
-Il file dati contiene i campi `count` e `timeWindowSeconds` interi. I rispettivi intervalli inclusivi sono 1–1000 e 1–3600. Un file assente o invalido è un errore del lettore 69a e blocca le chiamate.
+Custodire il digest di `SHA256SUMS` e i pin dei quattro book. I book
+contengono lo SHA del manifesto e verificano l’intera consegna prima di
+invocare Python isolato. Impostare `OUF_R3_QUOTA_DELIVERY`,
+`OUF_R3_QUOTA_PYTHON` e `OUF_R3_QUOTA_PYTHON_SHA256` dai binding approvati.
+Per l’ingresso equivalente dai wrapper v40 della consegna, fornire anche
+`OUF_R3_QUOTA_MANIFEST_SHA256` e passare `quota 43` o `quota 44` prima
+degli argomenti del controller.
 
-L’owner Gateway consegna l’archivio ZIP qualificato con la voce esatta `tools/lua/limit_semantic_provider.lua` in LF. Registra il percorso assoluto e lo SHA-256 dell’intero archivio in `/etc/ouf/gateway-release-pins/semantic-provider-quota.json`, con directory root:root `0700` e file `0600`. Il controller legge e verifica l’archivio da questo registro. La ricevuta lega lo SHA-256 dell’archivio e quello dei byte del lettore estratto.
+### Profilo privato A2 della finestra
 
-```json
-{"schema":"ouf.gateway-qualified-quota-artifact.v1","artifact":{"path":"<archivio assoluto>","sha256":"<sha256 dell’archivio>"}}
+1. Partire dal profilo A2 della finestra adapter, con issue e upgrade fino alla 41 e start, stop e probe fino alla 43. Conservare `semanticT2Base.books` e i pin della 42 per l’adapter in esercizio in quel profilo. Impostare `commit` al commit Deploy approvato e aggiungere `r3QuotaBooks` con `delivery` assoluto e il binding `python` con `path` e `sha256`.
+2. Pubblicare i quattro book generati in un commit artefatto approvato con percorsi `ops/vps/r3-{issue,upgrade}-v{43,44}.sh`. Confrontare i blob con `r3-runbook-pins-v43-v44-quota.json`. Legare i quattro ruoli issue/upgrade di 43 e 44 al commit artefatto. Aggiungere i commit artefatto per start, stop e probe della 44.
+3. Preparare il profilo con il generatore dei pin e installarlo con i passaggi plan e apply A2. Verificare la testa del profilo 44 e il set dei ruoli. I book quota per issue/upgrade richiedono gli input e l’autorità della finestra. Il controller root li invoca dalla consegna verificata.
+
+```bash
+python3 -I -B scripts/pin-semantic-t2-a2.py --quota \
+  --repo "$DEPLOY_CLONE" --draft "$DRAFT" --artifacts "$ARTIFACT_COMMITS" \
+  --deploy-commit "$DEPLOY_COMMIT" --output "$PRIVATE_PROFILE"
 ```
+
+[Installazione A2](PROCEDURE_RILASCIO.md#12-aggiornare-il-profilo-privato-e-installare-lesecutore)
+
+### Qualifica
+
+Il workflow D-107 genera i book 43/44, verifica la consegna ed esercita la catena firmata 42 → 43 → 44 con Docker, rootfs e systemd simulati. Lo scenario VM `g3/adapter-switch-quota` usa lo stesso percorso con un’identità adapter sintetica derivata dai due manifest Gateway #152. `g3/adapter-switch-retained-quota` conserva la qualifica HTTP nativa dell’adapter sopra il southbound con quota già montata. Il CREATE con Docker 29.8.1, le sonde APISIX e la qualifica sul binding effettivo del sito restano verifiche esplicite. [Workflow D-107](../.github/workflows/semantic-provider-d107.yml) · [Matrice G3](../tests/vm/g3/scenario.json)
 
 ## Finestra presidiata
 
@@ -61,8 +90,8 @@ Il claim è `/etc/ouf/deploy-snapshots/semantic-provider-quota-d107`. Conservare
    ```
 
    Usare il socket locale in forma `unix:///…` e una directory di output nuova sotto un genitore protetto. `result.json` contiene i binding `template` e `context` da copiare nell’indice A2. Se Docker rifiuta l’IP perché già assegnato al predecessore fermo, l’esito è `D107_CREATE_ADDRESS_CONFLICT`. Il caso è coperto in simulazione. La coesistenza dei due container con gli stessi IP richiede una prova sul Docker reale. Se la pubblicazione o la rimozione di compensazione fallisce, l’esito `HELD` riporta il CID da riconciliare prima di ogni nuovo tentativo.
-2. Per A2 usare un indice privato con i binding `{path, sha256}` di `acceptance` del predecessore, `template` OCI indipendente e `context` Docker del nuovo southbound. Il template mantiene i campi del predecessore e inserisce i due bind nelle posizioni OCI previste. `a2-plan` e `a2-stage` verificano il CID `created`, i suoi bind e la transazione. Conservano in `$CLAIM/a2` i nuovi riferimenti della coppia e il `candidate.json`, mantenendo la provenienza dell’adapter e del peer già accettati. Acquisire l’evidenza rootfs D-042 per il nuovo southbound e legare quella dell’adapter conservato al nuovo `aSuccessors`.
-3. Aggiungere all’indice B1 `rootfs` e `recreation` come binding del risultato D-042 e di `$CLAIM/a2/candidate.json`. `preparationA` usa `root`, `planSha256` e `files` (`manifest`, `result`, `semanticPeer`, `successors`) dei byte preparati da A2. `b1-plan` e `b1-stage` compilano e rileggono i bind. Il risultato è `$CLAIM/b1/result.json`.
+2. Per A2 usare un indice privato con i binding `{path, sha256}` di `acceptance` del predecessore, `template` OCI indipendente e `context` Docker del nuovo southbound. Con la testa 42 aggiungere `predecessorRecipes` legato al risultato B1 rev. 6 D-115 da confrontare con l’acceptance esatta. Il template mantiene i campi del predecessore e inserisce i due bind nelle posizioni OCI previste. `a2-plan` e `a2-stage` verificano il CID `created`, i suoi bind e la transazione. Conservano in `$CLAIM/a2` i nuovi riferimenti della coppia e il `candidate.json`, mantenendo la provenienza dell’adapter e del peer già accettati. Acquisire l’evidenza rootfs D-042 per il nuovo southbound e legare quella dell’adapter conservato al nuovo `aSuccessors`.
+3. Aggiungere all’indice B1 `rootfs` e `recreation` come binding del risultato D-042 e di `$CLAIM/a2/candidate.json`. `preparationA` usa `root`, `planSha256` e `files` (`manifest`, `result`, `semanticPeer`, `successors`) dei byte preparati da A2. `b1-plan` e `b1-stage` compilano e rileggono i bind. Il risultato è `$CLAIM/b1/result.json` con la revisione 5 del contratto D-107. Mantiene i riferimenti della ricetta adapter accettata in D-115.
 4. Usare `scripts/issue-semantic-provider-acceptance-v51.py` con `--plan`, poi `--apply --plan-sha256`, gli argomenti v5.1 della nuova generazione, `--recipes-result "$CLAIM/b1/result.json"`, `--recipes-result-sha256 "$RECIPES_SHA"` e `"${W[@]}"`. L’issuer verifica la custodia D-042 e firma l’acceptance senza autorizzare lease o start.
 5. Eseguire `projection` con launch e policy della ricetta B1. Il controllo TLS v15 resta applicato. Il file viene creato in una directory root:root `0700` con modo `0600`. Usare il digest restituito per il binding `southbound/routesProjection` nell’indice R3.
 
@@ -83,8 +112,8 @@ bash "$Q" projection "${W[@]}" --migration-sha256 "$MIGRATION_SHA" --output "$PR
   --openssl "$OPENSSL" --openssl-sha256 "$OPENSSL_SHA"
 ```
 
-6. Preparare l’indice R3 della coppia candidata con le ricette B1, l’acceptance firmata, la proiezione e `quotaMigration` legato a `$CLAIM/migration.json`. Usare gli argomenti del [percorso R3 esistente](OUF_SEMANTIC_PROVIDER_R3_UPGRADE.md#sequenza-operativa) dalla consegna di D-107 e il `compositionCeiling` in uso. Per `scripts/issue-semantic-provider-operation-authorization.py` usare `--supersede` e `"${W[@]}"` sia al plan sia all’apply. L’issuer verifica anche la firma dell’acceptance. Con gli stessi input e la finestra eseguire plan e apply di `scripts/upgrade-semantic-provider-r3.py`. L’upgrade ricompone la chiusura firmata, prepara la registry del nuovo southbound e seleziona la nuova versione con lo switch R3. Il frame observer verifica al create i due bind effettivi e tutti i precedenti digest di file, incluso quello integrale di APISIX.
-7. Con il successore selezionato e fermo, `activate` confronta la testa R3 firmata con l’acceptance, la policy, i bind Docker, i byte candidati e i `200/60` iniziali. `SUCCESSOR_R3` contiene le stesse opzioni di `R3` con i digest e i CID del successore. Eseguire lo start R3 e le sonde POST/GET nella finestra. In qualifica, `QualifiedRoutes` usa un APISIX effimero e i byte forniti tramite `OUF_D107_GATEWAY_ARTIFACT` e `OUF_D107_GATEWAY_ARTIFACT_SHA256`. Provare prima il 503 con file assente o invalido e il passaggio con il file `200/60`.
+6. Preparare l’indice R3 della coppia candidata con le ricette B1, l’acceptance firmata, la proiezione e `quotaMigration` legato a `$CLAIM/migration.json`. Usare gli argomenti del [percorso R3 esistente](OUF_SEMANTIC_PROVIDER_R3_UPGRADE.md#sequenza-operativa) dalla consegna di D-107 e il `compositionCeiling` in uso. Per `scripts/issue-semantic-provider-operation-authorization.py` usare `--supersede` e `"${W[@]}"` sia al plan sia all’apply. L’issuer verifica anche la firma dell’acceptance. Eseguire plan e apply con `r3-issue-v43.sh` e `r3-upgrade-v43.sh` dalla consegna generata. I book prendono gli argomenti dei controller, compresi i binding dell’indice e della finestra. L’upgrade ricompone la chiusura firmata, prepara la registry del nuovo southbound e seleziona la nuova versione con lo switch R3. Il frame observer verifica al create i due bind effettivi e tutti i precedenti digest di file, incluso quello integrale di APISIX.
+7. Con il successore selezionato e fermo, `activate` confronta la testa R3 firmata con l’acceptance, la policy, i bind Docker, i byte candidati e la quota iniziale fissata nel piano. `SUCCESSOR_R3` contiene le stesse opzioni di `R3` con i digest e i CID del successore. Eseguire lo start R3 e le sonde POST/GET nella finestra. In qualifica, `QualifiedRoutes` usa un APISIX effimero e i byte forniti tramite `OUF_D107_GATEWAY_ARTIFACT` e `OUF_D107_GATEWAY_ARTIFACT_SHA256`. Provare il 503 con file assente o invalido e il passaggio con il file `200/60`. Per GET e POST verificare il 429 alla richiesta 201, `Retry-After`, il reset a fine finestra e l’origine del 429 secondo D-118.
 
 ```bash
 bash "$Q" activate "${W[@]}" "${SUCCESSOR_R3[@]}" --migration-sha256 "$MIGRATION_SHA" \
@@ -93,7 +122,7 @@ bash "$Q" activate "${W[@]}" "${SUCCESSOR_R3[@]}" --migration-sha256 "$MIGRATION
 
 ### Primo ritorno D-080
 
-Fermare la coppia candidata nella finestra con il percorso R3 e riconciliare eventuali effetti parziali. Ricomporre l’indice R3 con i binding originari del predecessore, la sua acceptance firmata e lo stesso `quotaMigration`. Vincolare il journal QUIESCED corrente. Emettere e installare la sequenza immediatamente successiva con gli stessi issuer, upgrade e controlli di finestra. La nuova sequenza seleziona il CID originale e mantiene i journal di entrambi i southbound. Prima dello start, `verify-return` confronta la catena, il bind originale, i byte conservati e l’acceptance. Le sonde POST/GET del predecessore usano la quota per rotta rilevata al piano.
+Fermare la coppia candidata nella finestra con il percorso R3 e riconciliare eventuali effetti parziali. Ricomporre l’indice R3 con i binding originari del predecessore, la sua acceptance firmata e lo stesso `quotaMigration`. Vincolare il journal QUIESCED corrente. Ripristinare la revisione originale del profilo vincolata dall’acceptance di 42. Emettere e installare 44 con `r3-issue-v44.sh`, `r3-upgrade-v44.sh` e gli stessi controlli di finestra. La nuova sequenza seleziona il CID originale e mantiene i journal di entrambi i southbound. Prima dello start, `verify-return` confronta la catena, il bind originale, i byte conservati e l’acceptance. Le sonde POST/GET del predecessore usano la quota per rotta rilevata al piano.
 
 ```bash
 bash "$Q" verify-return "${W[@]}" "${RETURN_R3[@]}" --migration-sha256 "$MIGRATION_SHA" \

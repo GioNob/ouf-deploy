@@ -1,0 +1,31 @@
+{
+  "schema": "ouf.semantic-provider-r3-v42-adapter-sources.v1",
+  "baselineManifest": "provider-v2-runtime-sources.json",
+  "sourceCommit": "25b72ca50bda2659dfecffc6f90cd2ffb874081f",
+  "deltaBaseCommit": "cbe3d625e94d6b43622cfe2c202deef4144dbd66",
+  "runtimeOverrides": {
+    "tools/semantic_provider_boundary.py": "8ac0564ded0b10909b6752ee115209db6d612dd7e09b382f72cd8a4891c6aa51",
+    "tools/semantic_provider_relay.py": "9b1918b22e8a1e37e6fec963023b7a556025899cf652020dbd6a77d7366b62b1"
+  },
+  "verificationSources": {
+    "scripts/verify.sh": "03b5d9a1e981addf62c69b18697372c1a171d76f0d16046eb31656c41f18178c",
+    "tests/test_semantic_provider_boundary.py": "9a69be033fc2a27aa2760f9c6328a29b89441a1b3aed85d32f03d66d0423d742",
+    "tests/fixtures/semantic-hlazy-queries/profile-classes-culture.rq": "b2f333b3899fe6f1813d1f35afd39629b7e24229dadbdc765d7bd948a16f1d1f",
+    "tests/fixtures/semantic-hlazy-queries/profile-classes-school.rq": "a692b9ad9e923d14be4abcb8ea4edb0dc47981117492cb2f30fe760bbd604860",
+    "tests/fixtures/semantic-hlazy-queries/profile-properties-culture.rq": "74834555c6b8493e41734027772b3830d1db49174770ba4e85a27625d16badf9",
+    "tests/fixtures/semantic-hlazy-queries/profile-properties-school.rq": "84dc5c31b20e09f4965d1e07438047049a3d43af7910a6c84396c5b324051606",
+    "tests/fixtures/semantic-hlazy-queries/standalone-address-native.rq": "bc8d6b619e8acd3c5f6d680e8c9a583a46104de57e872164d7f5672c640795e5",
+    "tests/fixtures/semantic-hlazy-queries/standalone-address-portable.rq": "63bb4a501b5af2b284f27a2b0576027dfcc581ddfbc4a9558e4713377d9dbdcd",
+    "tests/fixtures/semantic-hlazy-queries/standalone-denomination-native.rq": "86b1650577c0d81b744b2315db275f4b31357745fdf081ba66f7bceea584a544",
+    "tests/fixtures/semantic-hlazy-queries/standalone-quoted-identifier.rq": "19dbeaf8aa4ee7638347ee2787acdc30538f11bac962c6ef4e7b11cde285eb01",
+    "tests/fixtures/semantic-hlazy-queries/standalone-stop-word.rq": "63f3f38dccdda78e237d1c51a46d767b36778c0f4bb19ccf85201c63f19658cc",
+    "tests/fixtures/semantic-hlazy-queries/standalone-theatre-eight-words.rq": "f1618288fb1c6f08bf947ac83fb816d1534a7a2b3968d649f24cf303232e72ba",
+    "tests/fixtures/semantic-hlazy-queries/text-class-resolution-native.rq": "f9ee753f66de1c08e0421892ba9a51d57a324db83b3c7aae476735b2a534fa07",
+    "tests/fixtures/semantic-hlazy-queries/text-pec-portable.rq": "f6a9f1b3323258d492d570d063cf53165dbdb345e5377c19548f4e3ff0c12c36",
+    "tests/fixtures/semantic-hlazy-queries/text-property-portable.rq": "cd09cd9b40df85ff7c83f46f7ba0da9e96660933d0d1c7c40566089ac682b4d8",
+    "tests/fixtures/semantic-hlazy-queries/text-theatre-native.rq": "4ac5cc9d1b09e9b9a016696b41fa88278e178746c6e4646f92a149dd6db19ec5",
+    "tests/fixtures/semantic-hlazy-queries/values-native.rq": "68ad16e022e3f1dbe41f74fdc26f95612b5662271f384990c321beaf61aea3f8",
+    "tests/fixtures/semantic-hlazy-queries/values-notation.rq": "467971897e71bf9437f8a793c9a2e9b3950eab3cd884fd737d58842bbb0364aa",
+    "tests/fixtures/semantic-hlazy-queries/values-portable.rq": "82e680495a46e4451a74c5afdf0f0b36d698c360d8477f30ffe602078cd8ab45"
+  }
+}

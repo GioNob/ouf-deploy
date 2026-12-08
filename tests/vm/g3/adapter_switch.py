@@ -311,23 +311,23 @@ def attestation_authority(data, native):
     return authority
 
 
-def publish_origin(data, native, manifest):
+def publish_origin(data, native, manifest, sequence):
     files = encode({k: v for k, v in data.items() if k not in D.EVIDENCE and k != "acceptance"})
     # The issuer signs the manifest bytes including their final newline.
     files["acceptance"] = api.private(Path(manifest["path"]), manifest["sha256"])
     inputs = {"files": files, "sources": source_bytes()}
-    result = C.compose(inputs, ORIGIN, sequence=ORIGIN, supersedes="0" * 64)
+    result = C.compose(inputs, sequence, sequence=sequence, supersedes="0" * 64)
     # Configuration is independent of the previous digest. Seed the predecessor
-    # chain with disposable keys, then compose and publish the exact 39 payload.
+    # chain with disposable keys, then compose and publish the exact origin payload.
     payload = C.document(result["authorization"])
     CHAIN.mkdir(mode=0o700, parents=True)
     previous = None
-    for number in range(1, ORIGIN):
+    for number in range(1, sequence):
         entry = payload | {"sequence": number, "supersedes": previous}
         if number < entry["compositionCeiling"]:
             del entry["compositionCeiling"]
         previous = sign(data["settings"], WORK / "key.pem", entry, CHAIN, key_ref=KEY_REF)
-    result = C.compose(inputs, ORIGIN, sequence=ORIGIN, supersedes=previous)
+    result = C.compose(inputs, sequence, sequence=sequence, supersedes=previous)
     payload = C.document(result["authorization"])
     sign(data["settings"], WORK / "key.pem", payload, CHAIN, key_ref=KEY_REF)
     for path in result["layout"]["directories0700"]:
@@ -336,7 +336,7 @@ def publish_origin(data, native, manifest):
         write(INSTALL / "registry" / role["containerId"] / "operation.lock", b"")
     for path, raw in result["documents"].items():
         write(INSTALL / path, raw)
-    code = INSTALL / "versions/39"
+    code = INSTALL / "versions" / str(sequence)
     cfg = load(code / "runtime-configuration.json")
     sup = load(code / "supervisor/configuration.json")
     write(WRAPPER, I.wrapper_bytes(native["python"]["path"], code))
@@ -344,7 +344,7 @@ def publish_origin(data, native, manifest):
     write(I.UNIT_PATH, I.unit_bytes(INSTALL, cfg, sup, code))
     command("systemctl", "daemon-reload")
     command("systemctl", "start", I.UNIT)
-    wait_supervisor(ORIGIN)
+    wait_supervisor(sequence)
     return payload
 
 
@@ -509,7 +509,7 @@ def close(data, number, live, *, partial=False):
     return {"roles": result, "sets": closed["sets"], "journal": closed["journal"]}
 
 
-def configure_baseline(quota, details, *, containerd=False, semantic_t2=False):
+def configure_baseline(quota, details, *, sequence=ORIGIN, containerd=False, semantic_t2=False):
     native = native_tools(containerd=containerd)
     data = read_fixture(quota)
     if containerd:
@@ -523,12 +523,12 @@ def configure_baseline(quota, details, *, containerd=False, semantic_t2=False):
     command("openssl", "req", "-x509", "-newkey", "ed25519", "-nodes", "-days", "1",
             "-subj", "/CN=vm-southbound", "-addext", "subjectAltName=DNS:vm-southbound",
             "-keyout", WORK / "southbound-fixture.key", "-out", cert)
-    name, tree = image(data, "39", containerd=containerd)
+    name, tree = image(data, str(sequence), containerd=containerd)
     if containerd:
         from adapter_switch_mountpoints import observe_engine_binding
 
         observe_engine_binding(data, name, details)
-    frames = {role: create(data, role, name, "39", networks, native) for role in ROLES}
+    frames = {role: create(data, role, name, str(sequence), networks, native) for role in ROLES}
     settings = data["settings"]
     authority = attestation_authority(data, native)
     commands = {key: binary(key) for key in ("ip", "mount", "nft", "nsenter", "umount", "unshare")}
@@ -570,7 +570,7 @@ def configure_baseline(quota, details, *, containerd=False, semantic_t2=False):
 
         seals = baseline_seals(data, tree, frames)
     else:
-        seals = {role: seal_container(WORK / "seals-39" / role, role, frame, tree, data[f"{role}/policy"],
+        seals = {role: seal_container(WORK / f"seals-{sequence}" / role, role, frame, tree, data[f"{role}/policy"],
                                      settings["rootfsLimits"], details=details,
                                      certificate=cert if role == "southbound" else None)
                  for role, frame in frames.items()}
@@ -580,11 +580,11 @@ def configure_baseline(quota, details, *, containerd=False, semantic_t2=False):
     data["successors"]["southboundCertificate"] = {"configuredDerMatches": True, "sni": "vm-southbound",
                                                     "derSha256": C.sha(configured_der)}
     acceptance = add_attestation(WORK / "origin", data, frames, seals, authority, trace=details["controllers"])
-    origin = publish_origin(data, native, acceptance["manifest"])
-    head = verified_head(data, ORIGIN)
-    live, _ = start_selected(data, ORIGIN, containerd=containerd)
+    origin = publish_origin(data, native, acceptance["manifest"], sequence)
+    head = verified_head(data, sequence)
+    live, _ = start_selected(data, sequence, containerd=containerd)
     details.update(head=head, acceptance=acceptance["manifest"], live=live,
-                   nft=wait_lease(data, ORIGIN, live)["sets"])
+                   nft=wait_lease(data, sequence, live)["sets"])
     write(WORK / "state.json", {"data": data, "native": native, "authority": authority, "origin": origin,
                                "live": live, "networks": networks, **semantic})
 
@@ -655,12 +655,12 @@ def resume_after_failure(upgrade, before, number, details):
     return retry, result
 
 
-def switched(number, head, plan, result, old, selected, retired):
+def switched(number, head, plan, result, old, selected, retired, *, returning=False):
     active = head["authorization"]
     api.need(active["roles"]["adapter"]["containerId"] == selected["Id"] and
              active["roles"]["southbound"]["containerId"] == old["roles"]["southbound"]["containerId"]
              and set(plan["adapterTransition"]["operationLocks"]) ==
-             {row["containerId"] for row in old["roles"].values()} | ({selected["Id"]} if number == RETURN else set())
+             {row["containerId"] for row in old["roles"].values()} | ({selected["Id"]} if returning else set())
              and active["lease"] == old["lease"] and result["switchOutcome"] == "REPLACED"
              and result["versionAfter"] == number and result["authorization"]["sha256"] == head["sha256"]
              and bind(WRAPPER)["sha256"] == result["wrapperAfter"] and stopped(inspect(retired["Id"])),
@@ -671,18 +671,20 @@ def switched(number, head, plan, result, old, selected, retired):
     wait_supervisor(number)
 
 
-def exercise(case, details, check):
+def exercise(case, details, check, sequence):
+    forward_number, return_number = sequence + 1, sequence + 2
+    operation = case.replace("adapter-switch-v41-", "adapter-switch-")
     containerd = case in CONTAINERD_CASES
     retained = load(WORK / "state.json")
     original, native, authority, origin = (retained[key] for key in ("data", "native", "authority", "origin"))
     sys.modules["tools.materialize_southbound_kernel_v2"] = materializer()
-    details["stop39"] = close(original, ORIGIN, retained["live"])
-    check("D115-STOP-39")
+    details[f"stop{sequence}"] = close(original, sequence, retained["live"])
+    check(f"D115-STOP-{sequence}")
     old, south = (inspect(origin["roles"][role]["containerId"]) for role in ROLES)
     retired_epoch = bind(INSTALL / "registry" / old["Id"] / "epochs/1/adapter.json")
     forward = deepcopy(original)
-    image_name, tree = image(forward, "40", containerd=containerd)
-    fresh = create(forward, "adapter", image_name, "40", retained["networks"], native)
+    image_name, tree = image(forward, str(forward_number), containerd=containerd)
+    fresh = create(forward, "adapter", image_name, str(forward_number), retained["networks"], native)
     networks = {f"vm-{nic['bridge']}": {"networkId": retained["networks"][nic["bridge"]],
                 "bridge": nic["bridge"], "ipv4": nic["ipv4"], "aliases": ["vm-adapter"]}
                 for nic in forward["adapter/historicalTemplate"]["candidate"]["networkBindings"]}
@@ -699,7 +701,7 @@ def exercise(case, details, check):
 
         seal = prepare_mountpoints(forward, tree, old, fresh, south, details, check)
     else:
-        seal = seal_container(WORK / "seals-40/adapter", "adapter", fresh, tree, forward["adapter/policy"], limits,
+        seal = seal_container(WORK / f"seals-{forward_number}/adapter", "adapter", fresh, tree, forward["adapter/policy"], limits,
                               details=details)
     seals = {"adapter": seal, "southbound": original["rootfs"]["roles"]["southbound"]}
     acceptance = add_attestation(WORK / "forward", forward, {"adapter": fresh, "southbound": south}, seals,
@@ -710,42 +712,46 @@ def exercise(case, details, check):
     check("D115-D042-ACCEPTANCE")
     new_acceptance = acceptance["manifest"]["sha256"]
     change = {"schema": D.SCHEMA, "origin": origin, "forwardAdapter": {"containerId": fresh["Id"], "imageId": fresh["Image"]},
-              "originSouthboundTransport": load(INSTALL / "versions/39/documents/southbound/transport.json"),
+              "originSouthboundTransport": load(INSTALL / f"versions/{sequence}/documents/southbound/transport.json"),
               "forwardAcceptanceSha256": new_acceptance, "docker": {**native["docker"], "socket": SOCKET},
               "networks": networks}
     forward[D.INPUT] = change
-    quota = case == "adapter-switch-quota"
-    resume = case == "adapter-switch-resume"
+    if sequence == 41:
+        forbidden = {"quotaMigration", D.PROOF, *D.QUOTA_EVIDENCE.values()}
+        api.need(not (forbidden & (forward.keys() | original.keys())), "VM_D115_QUOTA_EVIDENCE_PRESENT")
+        check("D115-NO-QUOTA")
+    quota = operation == "adapter-switch-retained-quota"
+    resume = operation == "adapter-switch-resume"
     if quota:
         from adapter_switch_quota import qualify_before_switch
 
         qualify_before_switch(forward, fresh, south, tree, details)
-    head, plan, result = transition(forward, native, authority, FORWARD, WORK / "forward", details, fail=resume)
-    switched(FORWARD, head, plan, result, origin, fresh, old)
+    head, plan, result = transition(forward, native, authority, forward_number, WORK / "forward", details, fail=resume)
+    switched(forward_number, head, plan, result, origin, fresh, old)
     api.need(bind(Path(retired_epoch["path"])) == retired_epoch and
              head["authorization"]["acceptanceSha256"] == new_acceptance and
              static_frame(inspect(south["Id"])) == static_frame(south), "VM_D115_FORWARD_LINEAGE")
-    details["head40"] = head
-    check("D115-SWITCH-40")
+    details[f"head{forward_number}"] = head
+    check(f"D115-SWITCH-{forward_number}")
     if resume:
         check("D115-START-HELD")
         check("D115-RESUME-ONE-SHOT")
-    live, failed_role = start_selected(forward, FORWARD, partial=resume, containerd=containerd)
+    live, failed_role = start_selected(forward, forward_number, partial=resume, containerd=containerd)
     if containerd:
         from adapter_switch_mountpoints import verify_first_start
 
         details["firstStart"] = verify_first_start(forward, head, live["adapter"], seal, fresh["Id"])
-        check("D115-D042-FIRST-START-40")
+        check(f"D115-D042-FIRST-START-{forward_number}")
         check("D115-D042-BIND-UID-10006")
     if resume:
         details["partialStart"] = {"adapter": live["adapter"], **failed_role}
-        details["stop40"] = close(forward, FORWARD, live, partial=True)
-        api.need(stopped(inspect(south["Id"])) and details["stop40"]["roles"]["adapter"]["epoch"]["state"] == "FAILED",
+        details[f"stop{forward_number}"] = close(forward, forward_number, live, partial=True)
+        api.need(stopped(inspect(south["Id"])) and details[f"stop{forward_number}"]["roles"]["adapter"]["epoch"]["state"] == "FAILED",
                  "VM_D115_PARTIAL_STOP")
         check("D115-PARTIAL-START-CLOSED")
     else:
-        details["lease40"] = renew(forward, FORWARD, live)
-        check("D115-LEASE-40")
+        details[f"lease{forward_number}"] = renew(forward, forward_number, live)
+        check(f"D115-LEASE-{forward_number}")
     if case == SEMANTIC_T2:
         from adapter_switch_semantic_t2 import exercise as semantic_t2
 
@@ -754,35 +760,36 @@ def exercise(case, details, check):
         from adapter_switch_quota import qualify_after_switch
 
         qualify_after_switch(forward, live, details, check)
-    return_resume = case == "adapter-switch-return-resume"
-    if case == "adapter-switch-return" or return_resume:
-        details["stop40"] = close(forward, FORWARD, live)
-        check("D115-STOP-40")
-    if case in {"adapter-switch-return", "adapter-switch-resume"} or return_resume:
+    return_resume = operation == "adapter-switch-return-resume"
+    if operation == "adapter-switch-return" or return_resume:
+        details[f"stop{forward_number}"] = close(forward, forward_number, live)
+        check(f"D115-STOP-{forward_number}")
+    if operation in {"adapter-switch-return", "adapter-switch-resume"} or return_resume:
         profile_path = Path(PROFILE_PATH)
         api.cas(profile_path, api.private(profile_path), C.canonical(original["installationProfile"]))
         original[D.INPUT] = change
-        returned, plan, result = transition(original, native, authority, RETURN, WORK / "origin", details,
+        returned, plan, result = transition(original, native, authority, return_number, WORK / "origin", details,
                                             fail=return_resume)
         if return_resume:
             check("D115-START-HELD")
             check("D115-RESUME-ONE-SHOT")
-        switched(RETURN, returned, plan, result, head["authorization"], old, fresh)
+        switched(return_number, returned, plan, result, head["authorization"], old, fresh, returning=True)
         api.need(returned["authorization"]["supersedes"] == head["sha256"] and
                  returned["authorization"]["acceptanceSha256"] == origin["acceptanceSha256"] and
                  bind(Path(retired_epoch["path"])) == retired_epoch and
                  static_frame(inspect(south["Id"])) == static_frame(south), "VM_D115_RETURN_LINEAGE")
-        details["head41"] = returned
-        check("D115-SWITCH-41")
-        live, _ = start_selected(original, RETURN)
+        details[f"head{return_number}"] = returned
+        check(f"D115-SWITCH-{return_number}")
+        live, _ = start_selected(original, return_number)
         api.need(live["adapter"]["epoch"] == 2 and stopped(inspect(fresh["Id"])), "VM_D115_RETURN_REGISTRY")
-        details["lease41"] = renew(original, RETURN, live)
-        check("D115-LEASE-41")
+        details[f"lease{return_number}"] = renew(original, return_number, live)
+        check(f"D115-LEASE-{return_number}")
 
 
 def main(phase, case):
     os.umask(0o077)
     spec = load(Path("scenario.json"))["caseReceipts"][case]
+    sequence = spec.get("origin", ORIGIN)
     checks = dict.fromkeys(spec[phase], False)
     details = {"controllers": []}
     record = {"phase": phase, "scenario": "g3/" + case, "bootId": boot_id(), "versions": versions(),
@@ -798,14 +805,14 @@ def main(phase, case):
             WORK.mkdir(mode=0o700)
             shutil.copyfile(ROOT / "adapter-switch-commit", WORK / "baseline-commit")
             containerd = case in CONTAINERD_CASES
-            configure_baseline(case == "adapter-switch-quota", details, containerd=containerd,
+            configure_baseline(case == "adapter-switch-retained-quota", details, sequence=sequence, containerd=containerd,
                                semantic_t2=case == SEMANTIC_T2)
             if containerd:
                 check("D115-D042-CONTAINERD")
-            check("D115-39-SIGNED")
-            check("D115-39-LIVE")
+            check(f"D115-{sequence}-SIGNED")
+            check(f"D115-{sequence}-LIVE")
         else:
-            exercise(case, details, check)
+            exercise(case, details, check, sequence)
     except Exception as error:
         details["error"] = f"{type(error).__name__}: {error}"
         if str(error).startswith(("VM_D115_LEASE_STATE_TIMEOUT_", "VM_D115_LEASE_NOT_RENEWED_")) and DNS_DENIAL.is_file():

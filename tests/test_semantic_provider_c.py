@@ -734,8 +734,15 @@ class Contracts(unittest.TestCase):
         r3_release = (ROOT / 'ops/vps/r3-operate.sh').read_text(encoding='utf-8')
         r3_sources = dict(re.findall(r"^  fetch (\S+) ([0-9a-f]{64})$", r3_release, re.M))
         self.assertLessEqual(candidates.keys(), dict(rows).keys() | r3_sources.keys())
-        for path in candidates.keys() & r3_sources.keys():
+        # The sealed probe and operate deliveries still serve their published
+        # quota blobs. The two revised controllers ship in the D-107 closure.
+        quota_sources = {"tools/semantic_provider_routes/quota_b1.py",
+                         "tools/semantic_provider_routes/quota_migration.py"}
+        for path in (candidates.keys() & r3_sources.keys()) - quota_sources:
             self.assertEqual(candidates[path], r3_sources[path], path)
+        for path in quota_sources:
+            self.assertEqual(dict(rows)[path], r3_sources[path], path)
+            self.assertIn(path, candidates)
         with tempfile.TemporaryDirectory() as temp:
             for path, expected in rows:
                 raw = subprocess.check_output(["git", "cat-file", "blob", f"{commit[1]}:{path}"], cwd=ROOT)

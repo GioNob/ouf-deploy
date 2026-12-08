@@ -5,6 +5,44 @@
   "ownerDirection": "MAKE_SEAWEEDFS_WORK_THEN_REPEATABLE_E2E_INDUSTRIALIZE_LATER",
   "document": "docs/OUF_STORAGE_MINIPET.md",
   "status": "F1_PASS_WIDE_COMPONENTS_READY_DISCOVERY_ACTIVATION_PENDING",
+  "gatewayOperationsStoreGroupWrite": {
+    "dateLocal": "2026-12-07",
+    "status": "LOCAL_CANDIDATE_SYSTEMD_QUALIFICATION_PENDING",
+    "script": "scripts/apply-gateway-operations-store-group-write-20261207.py",
+    "procedure": "docs/OUF_GATEWAY_OPERATIONS_STORE_GROUP_WRITE_20261207.md",
+    "appliedReadbackVerified": false
+  },
+  "r3AdapterGrammarWindow": {
+    "dateLocal": "2026-12-07",
+    "document": "docs/OUF_R3_ADAPTER_GRAMMAR_WINDOW_20261207.md",
+    "status": "LOCAL_CANDIDATE_GATEWAY_HEAD_IMAGE_AND_VM_PENDING",
+    "sourceHead": 41,
+    "forwardHead": 42,
+    "returnHead": 43,
+    "gatewayPullRequest": 152,
+    "reviewedLocalGatewayCommit": "25b72ca50bda2659dfecffc6f90cd2ffb874081f",
+    "remoteHeadConfirmed": false
+  },
+  "semanticProviderQuotaD107V42": {
+    "dateLocal": "2026-12-07",
+    "document": "docs/OUF_SEMANTIC_PROVIDER_QUOTA_D107.md",
+    "status": "G2_CANDIDATE_NATIVE_QUALIFICATION_PENDING",
+    "sourceHead": 42,
+    "forwardHead": 43,
+    "returnHead": 44,
+    "t2ReturnHeadAfterQuotaReturn": 45,
+    "gatewayPullRequest": 152,
+    "adapterWindowForwardRequired": true,
+    "a2ProfileValidation": {
+      "status": "OFFLINE_INSTALL_FIXTURES_PASS",
+      "historicalT2ProfileHead": 42,
+      "adapterWindowProfileHead": 43,
+      "quotaWindowProfileHead": 44,
+      "report": "docs/OUF_D107_V42_REPORT.md"
+    },
+    "g3BootRebindQualified": false,
+    "nativeCreateAndReturnQualified": false
+  },
   "semanticT2ActivationProcedure": {
     "dateLocal": "2026-12-06",
     "document": "docs/OUF_SEMANTIC_T2_ACTIVATION_20261207.md",

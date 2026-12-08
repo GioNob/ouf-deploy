@@ -191,6 +191,39 @@ def stage_adapter_switch(destination, *, quota):
     stage["write_sources"](destination / "adapter-switch-g2-sources", retained_sources)
 
 
+def stage_quota_window(destination):
+    repo = ROOT.parents[1]
+    fixture = destination / "d107-fixture"
+    sys.path[:0] = [str(repo), str(ROOT.parent)]
+    try:
+        from test_semantic_provider_quota_d107 import r3_inputs
+        from test_semantic_provider_r3_v27 import fixture as chain_seed
+
+        inputs, _ = r3_inputs(sealed=False)
+        _, seed = chain_seed(27)
+    finally:
+        del sys.path[:2]
+    # The guest receives the exact fixture input bytes, without a Git checkout.
+    for folder, files in (("files", inputs["files"]), ("sources", inputs["sources"]),
+                          ("seed", {"authorization": seed["authorization"]})):
+        for name, raw in files.items():
+            target = fixture / "fixture-inputs" / folder / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(raw)
+    roots = ("scripts", "tools", "tests", "ops/vps")
+    names = run("git", "-C", repo, "ls-files", "-z", "--", *roots, capture_output=True).stdout
+    selected = {name for name in names.decode().split("\0") if
+                (name.endswith(".py") and (not name.startswith("tests/") or Path(name).parent == Path("tests")))
+                or (name.endswith(".json") and name.startswith(("tools/", "tests/fixtures/", "ops/vps/")))}
+    selected |= {"scripts/semantic-provider-quota-r3-book.py",
+                 "ops/vps/r3-issue-v40.sh", "ops/vps/r3-upgrade-v40.sh", "ops/vps/r3-quota-v40.sh",
+                 "releases/r3-v40-adapter/build-inputs-v42.json", "releases/provider-r3-v42-adapter-sources.json"}
+    for name in sorted(selected):
+        target = fixture / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes((repo / name).read_bytes().replace(b"\r\n", b"\n"))
+
+
 def stage_semantic_t2_executor(destination):
     repo = ROOT.parents[1]
     installer = runpy.run_path(str(repo / 'scripts/install-ouf-a2.py'))
@@ -231,8 +264,10 @@ def stage_suite(suite, destination, *, deliver_g3=False, window_inputs=False, ad
             shutil.copyfile(repo / path, target)
     if deliver_g3:
         stage_delivery_checkout(destination)
-    if adapter_switch is not None:
-        stage_adapter_switch(destination, quota=adapter_switch == "adapter-switch-quota")
+    if adapter_switch == "adapter-switch-quota":
+        stage_quota_window(destination)
+    elif adapter_switch is not None:
+        stage_adapter_switch(destination, quota=adapter_switch == "adapter-switch-retained-quota")
     if adapter_switch == SEMANTIC_T2.split('/')[1]:
         stage_semantic_t2(destination)
     if window_inputs:

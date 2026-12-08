@@ -1,5 +1,32 @@
 # Stato corrente OUF
 
+## Sprint 03/task-gw-store-perm · D4 Gateway T2
+
+Preparato l'apply governato per l'accesso di gruppo allo store operativo
+esistente. Il candidato conserva la preimmagine per il ritorno e verifica
+i valori caricati da systemd e l'accesso con un account del gruppo.
+La verifica su un nodo Linux con systemd resta da eseguire.
+[Procedura operatore](OUF_GATEWAY_OPERATIONS_STORE_GROUP_WRITE_20261207.md)
+
+## Sprint 03 · D-107 sopra la finestra adapter
+
+Il candidato quota parte dalla 42 con adapter Gateway #152 e Semantic T2.
+La 43 sostituisce il southbound, la 44 ripristina quello della 42 e la sua
+acceptance. L’intero percorso conserva l’adapter della 42. Prima della
+finestra occorrono la 42 in esercizio, sequenze 43/44 libere e la qualifica
+nativa. A2 accetta un profilo quota fino alla 44.
+[Procedura D-107](OUF_SEMANTIC_PROVIDER_QUOTA_D107.md) · [Report del porting](OUF_D107_V42_REPORT.md)
+
+## Sprint 03 · finestra R3 per la grammatica Gateway
+
+Il candidato locale prepara D-115 dalla 41 Semantic T2 alla 42 adapter, con
+ritorno alla 43 sul CID e sull'acceptance adapter della 41. Il profilo A2
+della finestra esclude il ritorno Semantic T2 sulla 42. Il candidato fissa
+Gateway `25b72ca50bda2659dfecffc6f90cd2ffb874081f`. Passano in locale i 117
+test v42 e i 44 test storici v40 sui blob fissati. Prima dello stop
+servono la conferma della testa Gateway #152, l'immagine attestata e le
+ricevute G3. [Procedura](OUF_R3_ADAPTER_GRAMMAR_WINDOW_20261207.md)
+
 ## Sprint 03/task-sem2-activate · procedura per il 7 dicembre
 
 Preparata la procedura Semantic #75 → T2 su R3 40 → 41 con ritorno 42.
