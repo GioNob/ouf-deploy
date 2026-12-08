@@ -169,9 +169,16 @@ def adoption_files(reader, pins):
     journal, _ = I.native_switch().custody(owner['journalFile'], 0o600)
     row = C.document(journal)
     lease_ready = row.get('state') == 'LEASE_READY'
-    I.coordinator_state(C.document(files['settings']),
-                        {'coordinator': files['coordinator'], 'coordinationJournal': journal},
-                        reader, lease_ready=lease_ready)
+    settings = C.document(files['settings'])
+    C.require(reader.bound(settings['coordinatorBinding']) == files['coordinator'],
+              'R3_COORDINATOR_INPUT_DRIFT')
+    # Same checks as I.coordinator_state, with the live lease state admitted.
+    C.require(row.get('state') == ('LEASE_READY' if lease_ready else 'QUIESCED')
+              and row.get('leaseAuthorized') is lease_ready
+              and row.get('startAuthorized') is False, 'R3_COORDINATOR_NOT_QUIESCED')
+    C.require(row.get('transactionId') == owner['binding']['transactionId']
+              and all(row.get(k) == v for k, v in owner['binding'].items()),
+              'R3_COORDINATOR_BINDING_DRIFT')
     # Composition checks the quiescent issuance precondition. Journal state
     # does not enter the signed payload, which adoption compares byte for byte.
     files['coordinationJournal'] = C.canonical({
