@@ -289,6 +289,10 @@ def verify_materialized_mountpoints(plan, final):
          and final["nodeViewMatches"], "D042_MATERIALIZED_MOUNTPOINT_DRIFT")
 
 
+# In-image grammar suite of the v42 adapter (build-r3-v40-adapter-image.py keyword_result).
+V42_KEYWORD_TESTS = 117
+
+
 @dataclass
 class Window:
     site: dict
@@ -449,7 +453,7 @@ class Window:
             need(result["status"] == "V42_BYTES_VERIFIED" and result["producer"] == self.site["imageProducer"]
                  and result["gatewaySourceCommit"] == self.site["gatewaySourceCommit"]
                  and re.fullmatch(r"[0-9a-f]{40}", result["gatewaySourceCommit"])
-                 and D.hashed(result["buildInputsSha256"]) and result["tests"] == 109,
+                 and D.hashed(result["buildInputsSha256"]) and result["tests"] == V42_KEYWORD_TESTS,
                  "VERIFIED_V42_IMAGE_REQUIRED")
         return result
 
