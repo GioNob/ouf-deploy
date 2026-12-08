@@ -187,16 +187,16 @@ def v51_state(args, S):
     return cfg, {"root": str(root), "configurationSha256": sha(cfg_raw), "sourceSha256": sha(raw)}
 
 
-def coordinator_state(settings, files, reader):
+def coordinator_state(settings, files, reader, *, lease_ready=False):
     if 'migrationReceipt' in files:
         migration_state(files, reader)
     raw = reader.bound(settings["coordinatorBinding"])
     require(raw == files["coordinator"], "R3_COORDINATOR_INPUT_DRIFT")
     owner = C.document(raw)
     # Journal can change legitimately only outside this installation transaction.
-    raw, _ = native_switch().custody(owner["journalFile"], 0o600)
-    row = C.document(raw)
-    require(row.get("state") == "QUIESCED" and row.get("leaseAuthorized") is False
+    row = C.document(native_switch().custody(owner["journalFile"], 0o600)[0])
+    state = "LEASE_READY" if lease_ready else "QUIESCED"
+    require(row.get("state") == state and row.get("leaseAuthorized") is lease_ready
             and row.get("startAuthorized") is False, "R3_COORDINATOR_NOT_QUIESCED")
     require(row.get("transactionId") == owner["binding"]["transactionId"]
             and all(row.get(k) == v for k, v in owner["binding"].items()), "R3_COORDINATOR_BINDING_DRIFT")

@@ -1273,3 +1273,19 @@ Windows. Il caso con Engine isolato resta da eseguire su Linux.
 Passano anche no-delta, Semantic T2 any-origin e il harness G3.
 Il test V-Line del blocco `apply` trova un argomento `n` in più per il
 `\n` letterale già presente nella procedura di rilascio a `d4cfe617`.
+
+## 8 dicembre 2026 · adozione A2 della testa 42
+
+Il preflight di sito ha rifiutato il pin storico del journal vivo del
+coordinatore. Il candidato valida il journal corrente in custodia, con
+binding dell'owner e flag coerenti in `QUIESCED` o `LEASE_READY`. La
+ricomposizione verifica ancora il payload firmato e gli hash degli ingressi
+immutabili. Il caso G3 forward riprende il pin precedente al rinnovo sul
+percorso vivo. Restano la rigenerazione dei book 43/44 e il preflight con la
+nuova consegna.
+
+Su Windows passano any-origin (26), matrice di interruzione (18, uno skip
+Linux), harness G3 (76, uno skip Linux) e book Semantic T2 (5). La corsa
+no-delta ha dato 40 passaggi, uno skip Linux e un errore
+`DEP_58LO_03` sul primo diff. Il controllo delle righe protette passa
+nella riesecuzione sul diff corretto. La prova del guest G3 resta pendente.

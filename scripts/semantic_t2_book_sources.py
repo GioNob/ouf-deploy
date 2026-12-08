@@ -80,6 +80,10 @@ def variant(sources, *, release=False):
         # Share the pinned D-115 upgrade checks with historical adoption. Keep
         # live Docker and registry checks in the upgrade controller.
         raw = result[upgrade]
+        raw = replace(raw, 'def read_inputs(args):', 'def read_inputs(args, *, load_files=None):')
+        raw = replace(raw, '    files = {k: reader.bound(v) for k, v in index["files"].items()}',
+                      '    files = (load_files(reader, index["files"]) if load_files is not None else\n'
+                      '             {k: reader.bound(v) for k, v in index["files"].items()})')
         start = b"        selected = head['authorization']['roles']\n"
         end = b'        adapter_frames(args, files, change, mode, previous)\n'
         if raw.count(start) != 1 or raw.count(end) != 1:

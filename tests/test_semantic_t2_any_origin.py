@@ -90,7 +90,8 @@ class AnyOrigin(unittest.TestCase):
         yield head44, inputs | {'files': returning}
 
     def adoption(self, count, *, broken=False, wrong_profile=False, wrong_peer=False,
-                 runtime_drift=False, invalid_signature=None, authority=None):
+                 runtime_drift=False, invalid_signature=None, authority=None,
+                 live_journal=None, drift=None):
         C = self.C
         book = self.book
         rows = list(self.publications(quota_steps=True, authority=authority))[:count]
@@ -116,9 +117,31 @@ class AnyOrigin(unittest.TestCase):
         archive, base = payloads[0], payloads[-1]
         for value in payloads:
             docs[f"authorization/{value['sequence']}.json"] = C.canonical(value)
-        bindings = [{'path': str(i), 'sha256': 'a' * 64} for i in range(1, count)]
-        steps = [{'inputs': binding} for binding in bindings]
         artifacts = {}
+        steps = []
+        for i, (_, inputs) in enumerate(rows[1:], 1):
+            folder = root / f'adoption-inputs-{i}'
+            index = {'schema': 'ouf.semantic-provider-r3-inputs.v1', 'files': {}, 'sources': {}}
+            config = C.document(inputs['files']['settings'])
+            owner = C.document(inputs['files']['coordinator'])
+            artifacts[config['coordinatorBinding']['path']] = inputs['files']['coordinator']
+            for kind in ('files', 'sources'):
+                for key, data in inputs[kind].items():
+                    path = str(folder / kind / key)
+                    if kind == 'files' and key == 'coordinationJournal' and live_journal is not None:
+                        path = owner['journalFile']
+                    index[kind][key] = book['binding'](path, data)
+                    artifacts[path] = data
+            packed = C.canonical(index)
+            path = str(folder / 'inputs.json')
+            artifacts[path] = packed
+            steps.append({'inputs': book['binding'](path, packed)})
+        if live_journal is not None:
+            path = owner['journalFile']
+            artifacts[path] = C.canonical(C.document(artifacts[path]) | live_journal)
+        if drift is not None:
+            path = index['files'][drift]['path']
+            artifacts[path] += b' '
         if not wrong_profile:
             old = rows[0][1]['files']
             b1 = C.document(rows[1][1]['files']['adapterB1'])
@@ -151,12 +174,8 @@ class AnyOrigin(unittest.TestCase):
 
         def read(path, stamp):
             data = raw(path)
-            self.assertEqual(C.sha(data), stamp)
+            C.require(C.sha(data) == stamp, 'R3_INPUT_HASH_DRIFT')
             return data
-
-        def read_inputs(args):
-            selected = rows[int(args.inputs)][1]
-            return reader, selected['files'], selected['sources'], settings
 
         reader = SimpleNamespace(read=read, bound=lambda pin: read(pin['path'], pin['sha256']),
                                  verify=Mock())
@@ -165,7 +184,7 @@ class AnyOrigin(unittest.TestCase):
         commands = current['semanticIngress']['commands']
         profile = current['semanticIngress']['profile']
         site = {'wrapper': root / 'wrapper', 'originalCid': '1' * 64,
-                'baseInputs': bindings[-1],
+                'baseInputs': steps[-1]['inputs'],
                 'docker': {**commands['docker'], 'socket': 'unix://' + commands['socket']}}
         docs['wrapper'] = b'wrapper'
         args = SimpleNamespace(digest=root / 'inputs.json', sequence=base['sequence'] + 1,
@@ -183,7 +202,7 @@ class AnyOrigin(unittest.TestCase):
         with (patch.dict(book['adoption'].__globals__, C=C, U=upgrade, M=mandates),
               patch.object(T2, 'verify_acceptance_at_issuance', verify_acceptance),
               patch.object(book['I'].V, 'absolute', side_effect=PurePosixPath),
-              patch.object(upgrade, 'read_inputs', side_effect=read_inputs),
+              patch.object(upgrade.I, 'Reader', return_value=reader),
               patch.object(book['I'], 'native_switch', return_value=native),
               patch.dict(book['adoption'].__globals__, require_head=Mock(), available=Mock()),
               patch.object(T2.S, 'semantic_observe', return_value=observed)):
@@ -196,6 +215,27 @@ class AnyOrigin(unittest.TestCase):
         result = self.adoption(2)
         self.assertEqual(result['origin'], 42)
         self.assertEqual([step['profile'] for step in result['steps']], ['D-115'])
+
+    def test_external_head_adopts_with_live_journal_changed_after_issuance(self):
+        result = self.adoption(2, live_journal={'state': 'LEASE_READY', 'leaseAuthorized': True})
+        self.assertEqual((result['status'], result['origin']), ('SEMANTIC_T2_ADOPTION_VERIFIED', 42))
+
+    def test_external_head_denies_drift_in_immutable_inputs(self):
+        with self.assertRaisesRegex(Exception, '^R3_INPUT_HASH_DRIFT$'):
+            self.adoption(2, live_journal={'state': 'LEASE_READY', 'leaseAuthorized': True},
+                          drift='settings')
+        with self.assertRaisesRegex(Exception, '^R3_INPUT_HASH_DRIFT$'):
+            self.adoption(2, drift='coordinationJournal')
+
+    def test_external_head_validates_current_journal_binding_and_flags(self):
+        for row, reason in (
+            ({'transactionId': '0' * 64}, 'R3_COORDINATOR_BINDING_DRIFT'),
+            ({'state': 'BLOCKED'}, 'R3_COORDINATOR_NOT_QUIESCED'),
+            ({'state': 'LEASE_READY', 'leaseAuthorized': True, 'startAuthorized': True},
+             'R3_COORDINATOR_NOT_QUIESCED'),
+        ):
+            with self.subTest(row=row), self.assertRaisesRegex(Exception, f'^{reason}$'):
+                self.adoption(2, live_journal=row)
 
     def test_prepare_validates_site_custody_as_an_absolute_path(self):
         publications = self.publications()

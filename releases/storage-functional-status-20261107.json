@@ -19,6 +19,13 @@
     "reviewRound7": ["NO_DELTA_BASELINE_FCA9EB25_VERIFIED", "A2_SOURCE_LINE_PARITY",
       "G3_RELEASE_SITE_USES_PUBLISHED_INGRESS_SOCKET"],
     "reviewRound8": ["A2_CLOSURE_JOURNAL_WRITER_PARITY", "DEP_58LO_03_SOURCE_LINE_PARITY"],
+    "liveJournalAdoption": {
+      "origin": 42,
+      "sitePreflight": "R3_INPUT_HASH_DRIFT",
+      "candidate": "CURRENT_COORDINATOR_STATE_AND_IMMUTABLE_INPUT_HASHES",
+      "books43And44": "OWNER_REGENERATION_REQUIRED",
+      "siteVerification": "PENDING"
+    },
     "leaseG3": "BOOT_REBIND_REQUIRED_BEFORE_SIGNATURE"
   },
   "gatewayOperationsStoreGroupWrite": {
