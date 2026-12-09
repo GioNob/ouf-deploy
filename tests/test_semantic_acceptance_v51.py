@@ -246,7 +246,7 @@ class Native(unittest.TestCase):
         previous = {key: compose.document(Path(item['path']).read_bytes())
                     for key, item in old['roles']['southbound']['recipe'].items()}
         routes, = [row for row in previous['policy']['sources'] if row['target'] == P.TARGET]
-        staged = {'schema': migration.SCHEMA, 'predecessor': {'cids': self.f.cid, 'r3': {}},
+        staged = {'schema': migration.SCHEMA, 'predecessor': {'cids': self.f.cid, 'r3': {'version': 37}},
                   'window': P.binding(window, pins.window_sha256),
                   'predecessorAcceptanceSha256': old_result['manifest']['sha256'],
                   'predecessorRoutes': P.binding(routes['source'], routes['sha256']),
@@ -298,7 +298,7 @@ class Native(unittest.TestCase):
               patch.object(migration, 'CANDIDATE_ROUTES', claim / 'candidate-apisix.yaml'),
               patch.object(migration, 'STATE_SOURCE', claim / 'state'),
               patch.object(migration.O, 'fenced', side_effect=lambda _: nullcontext()),
-              patch.object(migration, 'predecessor_observation', return_value={'r3': {}}),
+              patch.object(migration, 'predecessor_observation', return_value={'r3': {'version': 37}}),
               patch.object(migration, 'signed_policy', return_value=(None, previous['policy']))):
             a2_result = stage('a2', index)
             a2 = claim / 'a2'
