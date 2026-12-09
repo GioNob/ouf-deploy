@@ -274,7 +274,7 @@ class AliasLauncher:
             lease = read(self.lease)
             case.assertEqual((lease["state"], lease["leaseAuthorized"]), ("LEASE_READY", True))
 
-        def invoke(books, *args):
+        def invoke(books, *args, deadline=None):
             return self.invoke_book(books, *args)
 
         def closed_tables(binding, argv):
