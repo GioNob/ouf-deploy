@@ -10,10 +10,10 @@ from urllib.parse import quote
 from ingress import verified
 from mandate import PROBE_RETRY, Held, check_r3_window, digest, hex64, intent, need, r3_window, requires_r3_window
 from queue_inventory import Queue, permit, review_rows
-from runbooks import Books, SUCCESS, quota_transition, stop, stop_digest_changed, stop_quiesced
+from runbooks import Books, SUCCESS, origin_preflight, quota_transition, stop, stop_digest_changed, stop_quiesced
 from semantic import (Engine, allocated_profile, backend_endpoint, check_compatibility, configuration,
                       dns_owners, installation_dns, never_started, original_networking, prepare,
-                      profile_template, signal_once)
+                      profile_template, review_batch_enabled, signal_once)
 from semantic_identity_v25 import semantic_observe, semantic_profile
 import store
 import semantic_database as database
@@ -82,7 +82,7 @@ class Cutover:
     def source_head(self):
         if not self.next_release:
             return 27
-        if self.forward and not (self.root / "forward").exists():
+        if self.forward and (not (self.root / "forward").exists() or inactive_forward(self)):
             if "semanticT2Base" in self.cfg and self.authorization_version() == 40:
                 head = 40
             else:
@@ -165,7 +165,7 @@ class Cutover:
         return self.pointer(direction)["run"]
 
     def original(self):
-        return read(self.root / self.owner("forward") / "plan")
+        return reviewed_original(self, read(self.root / self.owner("forward") / "plan"))
 
     def forward_creation(self):
         plan = self.original()
@@ -181,7 +181,7 @@ class Cutover:
             self.books.binding(op, sequence)
 
     def prepare_image(self, old, profile, image):
-        options = {"worker_enabled": self.next_release, "dns": installation_dns(self.cfg)}
+        options = semantic_create_options(self, installation_dns(self.cfg))
         if image is None:
             return prepare(old, profile, **options)
         iid = image["ci"]["imageId"]
@@ -738,8 +738,8 @@ class Cutover:
                                  or plan["sequence"] != self.source_head + 2 or "returnFrom" in plan):
             return False
         return (self.pointer(self.req["direction"]) == {"run": run, "plan": digest(plan)}
-                and not any((path / key).exists() for key in
-                            ("stop.claim", "detach.claim", "create.claim", "reconnect.claim", "start-gate.claim"))
+                and stop_admission_evidence(path, plan) is not None
+                and stop_dispatch_unattempted(path)
                 and (not self.forward or not (self.root / "return").exists())
                 and "beforeCreate" not in plan and "createdFrom" not in plan)
 
@@ -760,7 +760,7 @@ class Cutover:
         source_head = self.source_head
         if self.next_release and (self.forward or version == source_head + 1):
             self.bind_return(source_head + 2)
-        if (self.root / "forward").exists():
+        if (self.root / "forward").exists() and not (self.forward and inactive_forward(self)):
             need(self.original()["head"] == source_head, "ACTIVE_RELEASE_MISMATCH")
         prior = None
         if (self.root / direction).exists():
@@ -770,15 +770,15 @@ class Cutover:
                 return self.restore_plan(version)
             previous = {} if self.forward else read(self.root / prior / "plan")
             if self.next_release or "quotaReturn" in previous:
-                if self.forward and version == source_head + 1:
+                if self.forward and version == source_head + 1 and not inactive_forward(self):
                     return self.committed_plan()
-                if not self.forward and not self.stop_unattempted(prior):
+                if not self.forward and not (stop_no_effect(self.root / prior) or self.stop_unattempted(prior)):
                     if not (self.root / prior / "start-gate.receipt").exists():
                         return self.restore_plan(version)
                     issued = previous["sequence"] if "quotaReturn" in previous else source_head + 2
                     if version == issued or (self.root / self.owner("return-stage") / "start.claim").exists():
                         return self.committed_plan()
-            if not (self.root / prior / "stop-no-effect").is_file() and not self.stop_unattempted(prior):
+            if not stop_no_effect(self.root / prior) and not self.stop_unattempted(prior):
                 if self.forward and not (self.root / prior / "start-gate.receipt").exists():
                     return self.created_plan(version)
                 return self.resume_gated(version)
@@ -806,13 +806,13 @@ class Cutover:
                 need(prior_migrations == inventory(spec["predecessorMigrations"]), "PREDECESSOR_MIGRATIONS_CHANGED")
                 baseline = next_release_fields(self.cfg, version, spec, predecessor, adopted)
             binding = installation_dns(self.cfg)
-            request, target = prepare(old, profile, worker_enabled=self.next_release, dns=binding)
+            request, target = prepare(old, profile, **semantic_create_options(self, binding))
             if spec is None:
                 self.image_binding(request, profile)
             self.ready(old["Id"], profile, self.engine.process(old["Id"], profile, "APPLICATION_RUNNING"))
             probe_preflight = self.probe_preflight(version, old["Id"])
             nets = {k: v["NetworkID"] for k, v in old["NetworkSettings"]["Networks"].items()}
-            frame = {**baseline, "old": old["Id"], "request": request, "networks": nets, "original": profile,
+            frame = {**baseline, **semantic_review_plan(self.cfg), "old": old["Id"], "request": request, "networks": nets, "original": profile,
                      "probePreflight": probe_preflight, "template": profile_template(old), "target": target, "source": old["Id"], "previous": profile}
             if binding is not None:
                 check_compatibility(self.cfg, old, binding)
@@ -924,8 +924,8 @@ class Cutover:
         return apply_external_adoption(self, path, approved)
 
     def probe_preflight(self, version, cid):
-        home = Journal(self.path / "probe-preflight").path
-        plan = self.source_probe(Books(self.cfg, home)).call("probe", version)
+        books = self.source_probe(Books(self.cfg, Journal(self.path / "probe-preflight").path))
+        plan = origin_preflight(self.cfg, lambda deadline: probe_preflight_plan(self, books, version, deadline))
         need(plan["observation"]["semantic"]["containerId"] == cid and plan["secretsRead"] == 0,
              "PROBE_PREFLIGHT_SCOPE")
         return plan["planSha256"]
@@ -1008,7 +1008,7 @@ class Cutover:
         permit(rows, self.req["queue"], plan["queue"])
         replace = plan["prior"] is not None
         if replace:
-            need(self.owner(direction) == plan["prior"] and ((self.root / plan["prior"] / "stop-no-effect").is_file()
+            need(self.owner(direction) == plan["prior"] and (stop_no_effect(self.root / plan["prior"])
                  or self.stop_unattempted(plan["prior"])),
                  "STOP_CLAIM_DRIFT")
         else:
@@ -1033,9 +1033,9 @@ class Cutover:
             try:
                 submit_initial_stop(self, plan, version, record)
             except Held as error:
-                if str(error) in ("STOP_RETRY_LIMIT", "STOP_REQUIRES_NEW_REVIEW", "RENEWAL_TIMEOUT",
-                                  "R3_WINDOW_CLOSED", "R3_WINDOW_DRIFT", "R3_WINDOW_UNPROVEN") and no_stop_request(self.path):
-                    save(self.path / "stop-no-effect", {"plan": digest(plan), "reason": str(error)})
+                proof = stop_no_effect_proof(self.path, plan, str(error))
+                if proof is not None:
+                    save(self.path / "stop-no-effect", proof)
                 raise
         self.closed(sup)
         if plan["reconcileUpgrade"]:
@@ -1411,7 +1411,7 @@ class Cutover:
                 response["migrationMode"] = database.route(plan["request"])
                 if response["migrationMode"] == "governed-sql":
                     database.binding(self.cfg)
-            return response
+            return semantic_review_response(plan, response)
         plan = self.record("plan")
         need(plan["intent"] == intent(self.req) and plan["profileSha256"] == digest(self.cfg)
              and self.record("plan.review")["request"]["digest"] == intent(self.req), "PARENT_MANDATE_DRIFT")
@@ -2864,9 +2864,9 @@ def submit_initial_stop(self, plan, version, record):
     return self.log.effect("stop", claim, lambda: stop(self.books, version, claim, record))
 
 
-def no_stop_request(directory):
-    return all(stop_digest_changed(row["returncode"], row["result"])
-               for row in book_invocations(directory) if row["mode"] == "apply" and row["operation"] == "stop")
+def dispatch_invocations(directory):
+    return [row for row in book_invocations(directory)
+            if row["mode"] == "apply"]
 
 
 def lifecycle_book_claim(parent, proposal, op):
@@ -2921,8 +2921,9 @@ def adoption_slots_free(self, version):
 
 
 def external_head_plan(self, evidence):
-    need(not any((self.root / key).exists()
-                 for key in ("forward", "forward-stage", "return", "return-stage")),
+    previous = inactive_forward(self)
+    need(previous is not None or not any((self.root / key).exists()
+                                        for key in ("forward", "forward-stage", "return", "return-stage")),
          "ADOPTION_TRANSACTION_ACTIVE")
     archive = self.completed_forward()
     version = self.current_version()
@@ -2942,7 +2943,8 @@ def external_head_plan(self, evidence):
          and self.authority() == authority, "EXTERNAL_HEAD_ADOPTION_DRIFT")
     adoption_slots_free(self, version)
     return {**verified, "archive": digest(archive), "installation": digest(self.cfg),
-            "authority": authority, "evidence": evidence}
+            "authority": authority, "evidence": evidence,
+            **({"noEffectDispatch": previous} if previous is not None else {})}
 
 
 def apply_external_adoption(self, path, approved=None):
@@ -2953,7 +2955,8 @@ def apply_external_adoption(self, path, approved=None):
     if approved is None:
         return {"status": "ADOPTION_PLAN_READY", "planSha256": stamp,
                 "origin": plan["origin"], "headSha256": plan["headSha256"],
-                "steps": plan["steps"]}
+                "steps": plan["steps"],
+                **({"noEffectDispatch": plan["noEffectDispatch"]} if "noEffectDispatch" in plan else {})}
     need(approved == stamp, "APPROVED_ADOPTION_DRIFT")
     receipt = {"status": "EXTERNAL_HEAD_ADOPTED", "planSha256": stamp, "plan": plan}
     history = self.root / f"adoption-{stamp}"
@@ -3100,3 +3103,128 @@ def adopt_cli(root, args):
         controller = Cutover(cfg, root / "state", request)
         result = controller.adopt_external_head(Path(args[2]), args[3] if apply else None)
     print(json.dumps(result, separators=(",", ":")))
+
+
+def stop_dispatch_unattempted(directory):
+    return (not dispatch_effect_files(directory, allowed={"load-image.claim", "load-image.receipt"})
+            and not dispatch_invocations(directory)
+            and not any((directory / name).exists() for name in ("result", "stage")))
+
+
+def dispatch_effect_files(directory, *, allowed):
+    return any(path.name not in allowed and path.suffix in (".claim", ".receipt", ".failure")
+               for path in directory.iterdir())
+
+
+def stop_admission_evidence(directory, plan):
+    # Image admission is journaled at plan time. A complete, plan-bound pair
+    # accounts for the image load, while an incomplete pair still blocks.
+    claim, receipt = (directory / name for name in ("load-image.claim", "load-image.receipt"))
+    image = plan.get("successorImage")
+    if image is None:
+        return {} if not any(os.path.lexists(path) for path in (claim, receipt)) else None
+    if not (claim.is_file() and receipt.is_file() and read(claim) == image):
+        return None
+    row = read(receipt)
+    if row != {"planSha256": digest(image), "result": None}:
+        return None
+    return {"imageAdmission": row}
+
+
+def stop_no_effect_proof(directory, plan, reason):
+    if reason not in ("STOP_RETRY_LIMIT", "STOP_REQUIRES_NEW_REVIEW", "RENEWAL_TIMEOUT",
+                      "R3_WINDOW_CLOSED", "R3_WINDOW_DRIFT", "R3_WINDOW_UNPROVEN"):
+        return None
+    expected = plan["stop"]
+    claim, failure = (directory / name for name in ("stop.claim", "stop.failure"))
+    admission = stop_admission_evidence(directory, plan)
+    if (not claim.is_file() or not failure.is_file() or read(claim) != expected
+            or read(failure) != {"planSha256": digest(expected), "reason": reason}
+            or admission is None
+            or dispatch_effect_files(directory, allowed={"stop.claim", "stop.failure",
+                                                         "load-image.claim", "load-image.receipt"})
+            or (directory / "result").exists()
+            or (directory / "stage").exists()):
+        return None
+    proposals = stop_attempts(directory, "stop", expected)
+    if not all(stop_output_absent(proposal) for proposal in proposals):
+        return None
+    keys = [(plan["head"], p["planSha256"]) for p in proposals]
+    applies = dispatch_invocations(directory)
+    observed = {(row["version"], row["approved"]): row for row in applies}
+    if (len(observed) != len(applies) or set(observed) != set(keys[:len(applies)])
+            or len(keys) != len(set(keys)) or len(keys) - len(applies) not in (0, 1)
+            or not all(row["operation"] == "stop" and row["result"].get("action") == "stop"
+                       and stop_digest_changed(row["returncode"], row["result"])
+                       and lifecycle_no_effect(row["result"]) for row in applies)):
+        return None
+    # The failure is written by Journal.effect after the guarded stop returns.
+    # An unsubmitted last plan can therefore be distinguished from a crash.
+    return {"plan": digest(plan), "reason": reason,
+            "evidence": digest({"attempts": proposals, "receipts": [observed[k] for k in keys if k in observed],
+                                "failure": read(failure), **admission})}
+
+
+def stop_no_effect(directory):
+    path = directory / "stop-no-effect"
+    if not path.is_file():
+        return None
+    receipt = read(path)
+    proof = stop_no_effect_proof(directory, read(directory / "plan"), receipt["reason"])
+    need(proof is not None and receipt in (proof, {k: proof[k] for k in ("plan", "reason")}),
+         "STOP_NO_EFFECT_UNPROVEN")
+    return proof
+
+
+def inactive_forward(self):
+    path = self.root / "forward"
+    if not path.is_file() or any((self.root / key).exists() for key in ("return", "return-stage")):
+        return None
+    pointer = read(path)
+    run = pointer["run"]
+    proof = stop_no_effect(self.root / run)
+    if proof is not None:
+        need(pointer == {"run": run, "plan": proof["plan"]}
+             and read(self.root / "forward-stage") == {"run": run}, "STOP_CLAIM_DRIFT")
+        return {"run": run, "receipt": digest(proof)}
+
+
+def semantic_create_options(self, dns):
+    return {"worker_enabled": self.next_release, "dns": dns,
+            "review_batch": review_batch_enabled(self.cfg)}
+
+
+def semantic_review_plan(cfg):
+    value = review_batch_enabled(cfg)
+    return {"reviewBatch": {"enabled": value is True, "configured": value is not None}}
+
+
+def semantic_review_response(plan, response):
+    if "reviewBatch" in plan:
+        import sys
+        response["reviewBatch"] = plan["reviewBatch"]
+        if plan["reviewBatch"]["configured"]:
+            enabled = str(plan["reviewBatch"]["enabled"]).lower()
+            print(f"OUF_SEM_REVIEW_BATCH_ENABLED={enabled}", file=sys.stderr)
+        else:
+            warning = "SEMANTIC_REVIEW_BATCH_NOT_CONFIGURED"
+            response["warnings"] = [warning]
+            print(warning, file=sys.stderr)
+    return response
+
+
+def probe_preflight_plan(self, books, version, deadline):
+    # C plan publishes a one-shot pointer even if the native read subsequently
+    # fails. Each retry gets private custody and leaves previous evidence intact.
+    pointer = books.home / f".ouf-c-probe-v{version}-state"
+    if pointer.exists() or pointer.is_symlink():
+        from uuid import uuid4
+        home = Journal(books.home / ("retry-" + uuid4().hex)).path
+        books = self.source_probe(Books(self.cfg, home))
+    return books.call("probe", version, deadline=deadline)
+
+
+def reviewed_original(self, plan):
+    if self.req.get("direction") == "return" and plan.get("head") == 42:
+        need("retiredReturn44" not in self.cfg.get("semanticT2Base", {}), "SEMANTIC_T2_RETURN_RETIRED")
+    return plan

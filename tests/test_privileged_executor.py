@@ -242,6 +242,37 @@ class Review(unittest.TestCase):
 
 
 class Protocol(unittest.TestCase):
+    def test_review_batch_binds_semantic_create_and_r3_fingerprint(self):
+        old = frame()
+        profile = dict(image=old["Image"], configurationSha256=semantic.semantic_configuration(old),
+                       containerName="app")
+        image = {"ci": {"imageId": "sha256:" + "f" * 64}}
+        cid = "d" * 64
+        flag = semantic.REVIEW_BATCH
+        for configured, image_env, expected in ((True, [], [flag + "=true"]),
+                (False, [flag + "=true"], [flag + "=false"]), (None, [], []),
+                (None, [flag + "=true"], [flag + "=false"])):
+            with self.subTest(configured=configured, image_env=image_env):
+                cfg = {} if configured is None else {"semantic": {"reviewBatch": {"enabled": configured}}}
+                cutover = object.__new__(pipeline.Cutover)
+                cutover.cfg, cutover.next_release, cutover.engine = cfg, False, Mock()
+                cutover.engine.call.return_value = {"Id": image["ci"]["imageId"], "Config": {"Env": image_env}}
+                request, target = cutover.prepare_image(old, profile, image)
+                self.assertEqual([entry for entry in request["Env"] if entry.startswith(flag + "=")], expected)
+                plan = dict(old=old["Id"], request=request, template=semantic.profile_template(old), target=target)
+                allocated = semantic.allocated_profile(plan, cid)
+                actual = copy.deepcopy(old)
+                actual.update(Id=cid, Config={**semantic.configuration(request), "Hostname": cid[:12]})
+                self.assertEqual(allocated["configurationSha256"], semantic.semantic_configuration(actual))
+                actual["Config"]["Env"] = [entry for entry in request["Env"] if not entry.startswith(flag + "=")]
+                if expected:
+                    self.assertNotEqual(allocated["configurationSha256"], semantic.semantic_configuration(actual))
+                engine = semantic.Engine("fixture")
+                with patch.object(engine, "inspect", return_value=None), patch.object(engine, "call") as call:
+                    call.side_effect = [{"Id": image["ci"]["imageId"]}, {"Id": cid}]
+                    self.assertEqual(engine.create("app", request, image["ci"]["imageId"]), cid)
+                    self.assertEqual(call.call_args.args[2]["Env"], request["Env"])
+
     def test_image_defaults_and_allocated_config_hash(self):
         old = frame()
         old["Config"].update(Labels={"common": "request"}, ExposedPorts={"one": {}},
@@ -504,31 +535,39 @@ class Protocol(unittest.TestCase):
 
     def test_stop_after_renewal(self):
         observation = dict(configurationSha256="c"*64, authorization={"sequence": 30, "decision": "OPERATE"},
-                           candidates={"adapter": {"cid": "d"*64, "epoch": {"epoch": 1}}},
-                           supervisor={"epochs": {"adapter": 1}, "semanticEpoch": "e"*64},
-                           lease={"state": "LEASE_READY", "leaseAuthorized": True})
+                           candidates={"adapter": {"cid": "d"*64, "epoch": {"epoch": 1}, "image": "fixture"}},
+                           supervisor={"epochs": {"adapter": 1}, "semanticEpoch": "e"*64,
+                                       "state": "ACTIVE", "reason": "RENEWAL_RETRY_PENDING"},
+                           lease={"state": "LEASE_UPDATING", "leaseAuthorized": False, "epoch": 3,
+                                  "expiresAt": 100, "renewalObservation": {"tick": 1}})
         old = dict(planSha256="a"*64, outputDirectory="first", observation=observation,
                    lastObservation=copy.deepcopy(observation))
-        fresh = {**old, "planSha256": "b"*64, "outputDirectory": "second"}
+        renewed = {**observation, "lease": {"state": "LEASE_READY", "leaseAuthorized": True,
+                                          "epoch": 4, "expiresAt": 115, "renewalObservation": {"tick": 2}},
+                   "supervisor": {**observation["supervisor"], "reason": "RENEWED"}}
+        fresh = {**old, "planSha256": "b"*64, "outputDirectory": "second",
+                 "observation": renewed, "lastObservation": copy.deepcopy(renewed)}
+
+        self.enterContext(patch.object(runbooks, "origin_preflight",
+                                       side_effect=lambda cfg, observe, **_: observe(100)))
         books, record = Mock(), Mock()
         books.call.side_effect = [runbooks.RenewalCollision(), fresh, "stopped"]
         self.assertEqual(runbooks.stop(books, 30, old, record), "stopped")
-        self.assertEqual([(name, args) for name, args, _ in books.method_calls], [
-            ("wait_renewal", ()), ("call", ("stop", 30, old["planSha256"])),
-            ("wait_renewal", ()), ("call", ("stop", 30)), ("wait_renewal", ()),
-            ("call", ("stop", 30, fresh["planSha256"]))])
-        self.assertEqual([c.kwargs for c in books.wait_renewal.call_args_list],
-                         [{"required": False}, {}, {"required": True}])
+        self.assertEqual([c.args for c in books.call.call_args_list],
+                         [("stop", 30, old["planSha256"]), ("stop", 30), ("stop", 30, fresh["planSha256"])])
+        books.wait_renewal.assert_called_once_with(required=False)
         record.assert_called_once_with(1, fresh)
 
         for field in ("observation", "lastObservation"):
             for key, value in (("configurationSha256", "f"*64), ("authorization", {"sequence": 31}),
-                               ("candidates", {"adapter": {"cid": "0"*64, "epoch": {"epoch": 1}}}),
-                               ("supervisor", {"epochs": {"adapter": 2}, "semanticEpoch": "e"*64}),
+                               ("candidates", {"adapter": {"cid": "0"*64, "epoch": {"epoch": 1}, "image": "fixture"}}),
+                               ("candidates", {"adapter": {"cid": "d"*64, "epoch": {"epoch": 1}, "image": "new"}}),
+                               ("candidates", {"adapter": {"cid": "d"*64, "epoch": {"epoch": 2}, "image": "fixture"}}),
+                               ("supervisor", {**renewed["supervisor"], "epochs": {"adapter": 2}}),
                                ("lease", {"state": "LEASE_READY", "leaseAuthorized": 1})):
                 with self.subTest(field=field, key=key):
                     books, record = Mock(), Mock()
-                    drift = {**fresh, field: {**observation, key: value}}
+                    drift = {**fresh, field: {**renewed, key: value}}
                     books.call.side_effect = [runbooks.RenewalCollision(), drift]
                     with self.assertRaisesRegex(mandate.Held, "STOP_REQUIRES_NEW_REVIEW"):
                         runbooks.stop(books, 30, old, record)
@@ -548,7 +587,80 @@ class Protocol(unittest.TestCase):
         with self.assertRaisesRegex(mandate.Held, "STOP_RETRY_LIMIT"):
             runbooks.stop(books, 30, old, record)
         self.assertEqual([c.args for c in record.call_args_list], [(1, fresh), (2, third)])
-        self.assertEqual(books.wait_renewal.call_count, 5)
+        books.wait_renewal.assert_called_once_with(required=False)
+
+    def test_origin_preflight_waits_for_publication_and_reobserves(self):
+        ready = {"state": "LEASE_READY", "leaseAuthorized": True}
+        updating = {"state": "LEASE_UPDATING", "leaseAuthorized": False}
+        cfg = {"leaseJournal": "fixture", "r3RenewalWaitSeconds": 2}
+        with patch.object(runbooks, "read", side_effect=[updating, ready, updating, ready, ready]), \
+                patch.object(runbooks.time, "sleep") as pause:
+            observe = Mock(side_effect=["overlapped renewal", "stable"])
+            self.assertEqual(runbooks.origin_preflight(cfg, observe), "stable")
+            self.assertEqual(observe.call_count, 2)
+            self.assertEqual(pause.call_count, 2)
+        with patch.object(runbooks, "read", return_value=updating), \
+                patch.object(runbooks.time, "monotonic", side_effect=[10, 12]):
+            observe = Mock()
+            with self.assertRaisesRegex(mandate.Held, "^R3_ORIGIN_NOT_OPERATING$"):
+                runbooks.origin_preflight(cfg, observe)
+            observe.assert_not_called()
+
+    def test_expired_observation_cannot_authorize_preflight_or_stop(self):
+        lease = {"state": "LEASE_READY", "leaseAuthorized": True}
+        approved = {"planSha256": "a" * 64, "observation": {"lease": lease}}
+        fresh = {**approved, "planSha256": "b" * 64}
+        cfg = {"leaseJournal": "fixture", "r3RenewalWaitSeconds": 2}
+        for code in ("R3_ORIGIN_NOT_OPERATING", "RENEWAL_TIMEOUT"):
+            for timeout in (False, True):
+                with self.subTest(code=code, subprocess_timeout=timeout):
+                    now = 10
+                    def observe(deadline):
+                        nonlocal now
+                        self.assertEqual(deadline, 12)
+                        if timeout:
+                            raise subprocess.TimeoutExpired("book", 2)
+                        now = 100
+                        return fresh
+
+                    def book_call(*args, deadline=None):
+                        if deadline is None:
+                            raise runbooks.RenewalCollision()
+                        return observe(deadline)
+
+                    books, record = Mock(cfg=cfg), Mock()
+                    books.call.side_effect = book_call
+                    with patch.object(runbooks, "read", return_value=lease), \
+                            patch.object(runbooks.time, "monotonic", lambda: now), \
+                            self.assertRaisesRegex(mandate.Held, f"^{code}$"):
+                        if code == "RENEWAL_TIMEOUT":
+                            runbooks.stop(books, 30, approved, record)
+                        else:
+                            runbooks.origin_preflight(cfg, observe)
+                    record.assert_not_called()
+                    self.assertLessEqual(books.call.call_count, 2)
+
+    def test_stop_retry_waits_for_a_distinct_native_plan(self):
+        lease = {"state": "LEASE_READY", "leaseAuthorized": True}
+        approved = {"planSha256": "a" * 64, "observation": {"lease": lease}, "outputDirectory": "first"}
+        fresh = {**approved, "planSha256": "b" * 64, "outputDirectory": "next"}
+        books = Mock(cfg={"leaseJournal": "fixture"})
+        books.call.side_effect = [runbooks.RenewalCollision(), approved, fresh, "stopped"]
+        record = Mock()
+        with patch.object(runbooks, "read", return_value=lease), patch.object(runbooks.time, "sleep"):
+            self.assertEqual(runbooks.stop(books, 30, approved, record), "stopped")
+        self.assertEqual([c.args for c in books.call.call_args_list if len(c.args) == 3],
+                         [("stop", 30, approved["planSha256"]), ("stop", 30, fresh["planSha256"])])
+        record.assert_called_once_with(1, fresh)
+
+    def test_stop_head_drift_requires_a_zero_effect_receipt_for_retry(self):
+        row = dict(status="HELD", reason="R3_HEAD_DRIFT", action="stop", doNotRerunApply=False,
+                   dockerStopRequests=0, dockerStartRequests=0, dockerUpdateRequests=0, dockerRestartRequests=0)
+        self.assertTrue(runbooks.stop_digest_changed(1, row))
+        self.assertFalse(runbooks.stop_digest_changed(1, {**row, "dockerStopRequests": 1}))
+        self.assertFalse(runbooks.stop_digest_changed(1, {**row, "outputCreated": True}))
+        del row["dockerStartRequests"]
+        self.assertFalse(runbooks.stop_digest_changed(1, row))
 
     def test_wait_for_new_ready_publication(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -819,6 +931,149 @@ class RoundTrip(unittest.TestCase):
     def test_27_to_28_to_29(self):
         self.round_trip(signed=True)
 
+    def test_new_dispatch_requires_receipt_proving_no_stop_effect(self):
+        for requested in (0, 1):
+            def exercise(fixture):
+                first, _, call = fixture.make_cutover("101", "forward", fixture.new, False)
+                output = str(fixture.root / "not-created-by-stop")
+
+                def stop_plan(*args):
+                    proposal = call(*args)
+                    if args[0] == "stop" and len(args) == 2:
+                        proposal["outputDirectory"] = output
+                    return proposal
+
+                first.books.call.side_effect = stop_plan
+                planned = first.execute("review-plan")
+                self.assertEqual(planned["reviewBatch"], {"enabled": False, "configured": False})
+                self.assertEqual(planned["warnings"], ["SEMANTIC_REVIEW_BATCH_NOT_CONFIGURED"])
+                first.req.update(phase="apply", digest=planned["digest"])
+
+                def failed_stop(books, version, proposal, record):
+                    held = {"status": "HELD", "action": "stop", "reason": "R3_PLAN_DIGEST_CHANGED",
+                            "doNotRerunApply": False, "dockerStopRequests": requested,
+                            "dockerStartRequests": 0, "dockerUpdateRequests": 0, "dockerRestartRequests": 0}
+                    store.save(first.path / "book-fixture", {"mode": "apply", "operation": "stop",
+                               "version": version, "approved": proposal["planSha256"], "returncode": 1,
+                               "result": held})
+                    raise mandate.Held("RENEWAL_TIMEOUT")
+
+                with patch.object(pipeline, "stop", side_effect=failed_stop), \
+                        self.assertRaisesRegex(mandate.Held, "RENEWAL_TIMEOUT"):
+                    first.execute("review-apply")
+                self.assertEqual((first.path / "stop-no-effect").is_file(), requested == 0)
+                self.assertTrue((first.path / "stop.claim").is_file())
+                inactive = pipeline.inactive_forward(first)
+                self.assertEqual(bool(inactive), requested == 0)
+                if requested == 0:
+                    fixture.cfg["semantic"] = {"reviewBatch": {"enabled": True}}
+                    replacement, _, _ = fixture.make_cutover("102", "forward", fixture.new, False)
+                    fresh = replacement.execute("review-plan")
+                    self.assertEqual(replacement.record("plan")["prior"], "101")
+                    self.assertEqual(fresh["reviewBatch"], {"enabled": True, "configured": True})
+                    replacement.req.update(phase="apply", digest=fresh["digest"])
+                    replacement.execute("review-apply")
+                    self.assertIn(semantic.REVIEW_BATCH + "=true", fixture.engine.create.call_args.args[1]["Env"])
+                    self.assertEqual(replacement.owner("forward"), "102")
+                    self.assertTrue((first.path / "stop.claim").exists())
+                else:
+                    replacement, _, _ = fixture.make_cutover("102", "forward", fixture.new, False)
+                    with self.assertRaises(mandate.Held):
+                        replacement.execute("review-plan")
+                    self.assertEqual(first.owner("forward"), "101")
+            with self.subTest(docker_requests=requested):
+                self.round_trip(signed=False, exercise=exercise)
+
+    def test_t2_dispatch_recovery_checks_admitted_image_and_stop_effects(self):
+        from test_module_release import artifact
+        from test_privileged_executor_successor_image import SemanticArtifact
+        from successor_image import admit
+
+        def exercise(fixture, outcome, image):
+            fixture.scenario("103", "forward", 28, fixture.new)
+            _, successor = fixture.configure_next()
+            previous = ["V12__baseline.sql", "V13__fixture.sql"]
+            image.spec["predecessorMigrations"] = previous
+            image.blob = artifact(image.spec, image.root, image_env=["ADDED=yes"],
+                                  migrations=[*previous, "V14__discovery.sql"])
+            image.obj["digest"] = "sha256:" + image.spec["ci"]["zipSha256"]
+            fixture.cfg["nextSuccessorImage"] = image.spec
+            fixture.engine.call.return_value["Id"] = image.spec["ci"]["imageId"]
+            fixture.cfg["semantic"] = {"reviewBatch": {"enabled": True}}
+            first, _, call = fixture.make_cutover("202", "forward", successor, True)
+
+            def stop_plan(*args):
+                proposal = call(*args)
+                if args[0] == "stop" and len(args) == 2:
+                    proposal["outputDirectory"] = str(first.path / "native-stop")
+                return proposal
+
+            def failed_stop(books, version, proposal, record):
+                row = {"status": "HELD", "action": "stop", "reason": "R3_PLAN_DIGEST_CHANGED",
+                       "doNotRerunApply": False, "dockerStopRequests": int(outcome == "effect"),
+                       "dockerStartRequests": 0, "dockerUpdateRequests": 0, "dockerRestartRequests": 0}
+                store.save(first.path / "book-fixture", {"mode": "apply", "operation": "stop", "version": version,
+                           "approved": proposal["planSha256"], "returncode": 1, "result": row})
+                raise mandate.Held("RENEWAL_TIMEOUT")
+
+            first.books.call.side_effect = stop_plan
+            fixture.engine.create.reset_mock()
+            with patch.object(pipeline, "admit", side_effect=lambda cfg, log, _: admit(cfg, log, image.get)):
+                planned = first.execute("review-plan")
+                first.req.update(phase="apply", digest=planned["digest"])
+                admitted = first.record("plan")["successorImage"]
+                self.assertEqual(first.record("load-image.claim"), admitted)
+                admission_receipt = {"result": None, "planSha256": mandate.digest(admitted)}
+                self.assertEqual(first.record("load-image.receipt"), admission_receipt)
+                self.assertEqual(image.engine.call_count, 2)
+
+                if outcome == "unattempted":
+                    with patch.object(pipeline, "submit_initial_stop", side_effect=RuntimeError("interrupted")), \
+                            self.assertRaisesRegex(RuntimeError, "^interrupted$"):
+                        first.execute("review-apply")
+                    self.assertTrue(first.stop_unattempted("202"))
+                    store.save(first.path / "load-image.receipt", {**admission_receipt, "planSha256": "0"*64},
+                               replace=True)
+                    self.assertFalse(first.stop_unattempted("202"))
+                    store.save(first.path / "load-image.receipt", admission_receipt, replace=True)
+                else:
+                    with patch.object(pipeline, "stop", side_effect=failed_stop), \
+                            self.assertRaisesRegex(mandate.Held, "^RENEWAL_TIMEOUT$"):
+                        first.execute("review-apply")
+                    self.assertEqual((first.path / "stop-no-effect").is_file(), outcome != "effect")
+                    if outcome == "incomplete":
+                        (first.path / "load-image.receipt").unlink()
+                        self.assertFalse(first.stop_unattempted("202"))
+                fixture.engine.create.assert_not_called()
+                replacement, _, _ = fixture.make_cutover("203", "forward", successor, True)
+                if outcome in ("effect", "incomplete"):
+                    with self.assertRaises(mandate.Held) as denial:
+                        replacement.execute("review-plan")
+                    if outcome == "incomplete":
+                        self.assertEqual(str(denial.exception), "STOP_NO_EFFECT_UNPROVEN")
+                    self.assertEqual(first.owner("forward"), "202")
+                    fixture.engine.create.assert_not_called()
+                    return
+
+                reviewed = replacement.execute("review-plan")
+                self.assertEqual(replacement.record("plan")["prior"], "202")
+                self.assertEqual(replacement.record("load-image.claim"), admitted)
+                replacement.req.update(phase="apply", digest=reviewed["digest"])
+                replacement.execute("review-apply")
+                self.assertEqual(replacement.owner("forward"), "203")
+                self.assertEqual(first.record("load-image.receipt"), admission_receipt)
+                self.assertIn(semantic.REVIEW_BATCH + "=true", fixture.engine.create.call_args.args[1]["Env"])
+
+        for outcome in ("no effect", "effect", "unattempted", "incomplete"):
+            with self.subTest(outcome=outcome):
+                image = SemanticArtifact()
+                try:
+                    image.setUp()
+                    self.round_trip(signed=True, migrations=["V13__fixture.sql"],
+                                    exercise=lambda fixture: exercise(fixture, outcome, image))
+                finally:
+                    image.doCleanups()
+
     def test_return_on_27_without_signature(self):
         self.round_trip(signed=False)
 
@@ -939,7 +1194,8 @@ class RoundTrip(unittest.TestCase):
                 raise mandate.Held("READINESS_HELD")
 
             def run_stop(command, **kwargs):
-                observation = stored["start"]["observation"]
+                observation = {**stored["start"]["observation"],
+                               "lease": {"state": "LEASE_READY", "leaseAuthorized": True}}
                 plan = {"status": "PLAN_READY", "lastObservation": observation,
                         "observation": observation, "planSha256": "e"*64}
                 self.assertEqual(kwargs["env"]["AZIONE"], "stop")
@@ -1464,7 +1720,8 @@ class RoundTrip(unittest.TestCase):
             if exercise is not None:
                 return exercise(SimpleNamespace(root=root, cfg=cfg, head=head, engine=engine, counts=counts,
                     containers=containers, process_kinds=process_kinds, old=old_id, new=new_id,
-                    make_cutover=make_cutover, configure_next=configure_next, stop=stop_book, clock=clock))
+                    make_cutover=make_cutover, configure_next=configure_next, stop=stop_book, clock=clock,
+                    scenario=scenario))
 
             if source_sequence == 36:
                 baseline_migrations = ["V24__baseline.sql"]

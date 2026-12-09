@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import stat
 from string import Template
+import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -110,7 +111,151 @@ fi
                         book.call("issue", version)
                     launch.assert_not_called()
 
+    def test_preflight_retry_uses_fresh_c_probe_custody(self):
+        lease = self.root / "lease.json"
+        ready = {"state": "LEASE_READY", "leaseAuthorized": True, "epoch": 1}
+        updating = {**ready, "state": "LEASE_UPDATING", "leaseAuthorized": False}
+        self.config["leaseJournal"] = lease
+        cutover = pipeline.Cutover(self.config, self.root, {"direction": "forward", "run": "101"})
+        homes = []
+
+        def call(books, op, version, *, deadline):
+            self.assertEqual((op, version), ("probe", 27))
+            homes.append(books.home)
+            pointer = books.home / ".ouf-c-probe-v27-state"
+            with pointer.open("x", encoding="ascii") as output:
+                output.write("fixture")
+            if len(homes) == 1:
+                raise runbooks.Held("C_R3_PRECONDITIONS_UNSATISFIED")
+            return {"planSha256": STAMP, "secretsRead": 0, "observation": {"semantic": {"containerId": "fixture"}}}
+
+        with patch.object(runbooks, "read", side_effect=[ready, updating, {**ready, "epoch": 2}, ready]), \
+                patch.object(runbooks.time, "sleep"), patch.object(runbooks.Books, "call", autospec=True, side_effect=call):
+            self.assertEqual(cutover.probe_preflight(27, "fixture"), STAMP)
+        self.assertEqual(homes[1].parent, homes[0])
+        self.assertTrue(all((home / ".ouf-c-probe-v27-state").is_file() for home in homes))
+
+    def test_preflight_retries_when_renewal_restores_identical_journal(self):
+        lease = self.root / "lease.json"
+        ready = {"state": "LEASE_READY", "leaseAuthorized": True, "epoch": 1}
+        self.config["leaseJournal"] = lease
+        observation = {"planSha256": STAMP}
+        observe = Mock(side_effect=[runbooks.Held("G3_JOURNAL_DENIED"), observation])
+
+        # C sees UPDATING, but G3 restores READY before A2 reads the journal again.
+        with patch.object(runbooks, "read", side_effect=[ready.copy() for _ in range(4)]), \
+                patch.object(runbooks.time, "sleep"):
+            self.assertIs(runbooks.origin_preflight(self.config, observe), observation)
+        self.assertEqual(observe.call_count, 2)
+
+    def test_preflight_raises_last_native_renewal_error_at_deadline(self):
+        ready = {"state": "LEASE_READY", "leaseAuthorized": True}
+        self.config.update(leaseJournal=self.root / "lease.json", r3RenewalWaitSeconds=1)
+        last_error = runbooks.Held("G3_JOURNAL_DENIED")
+        now = 0.0
+
+        def wait(seconds):
+            nonlocal now
+            now += seconds
+
+        def observe(deadline):
+            self.assertEqual(deadline, 1.0)
+            self.assertLess(now, deadline)
+            if now == 0:
+                raise runbooks.Held("C_R3_G3_PUBLICATION_CHANGED")
+            raise last_error
+
+        with patch.object(runbooks, "read", return_value=ready), \
+                patch.object(runbooks.time, "monotonic", side_effect=lambda: now), \
+                patch.object(runbooks.time, "sleep", side_effect=wait), \
+                self.assertRaises(runbooks.Held) as held:
+            runbooks.origin_preflight(self.config, observe)
+        self.assertEqual(now, 1.0)
+        self.assertIs(held.exception, last_error)
+
+    def test_preflight_preserves_native_diagnosis_before_lease_readback(self):
+        ready = {"state": "LEASE_READY", "leaseAuthorized": True}
+        updating = {**ready, "state": "LEASE_UPDATING"}
+        self.config["leaseJournal"] = self.root / "lease"
+        cutover = pipeline.Cutover(self.config, self.root, {"direction": "forward", "run": "101"})
+        denied = {"status": "HELD", "reason": "C_SEMANTIC_CONFIGURATION_DRIFT"}
+        stale = {"status": "PLAN_READY", "planSha256": STAMP,
+                 "observation": {"r3": {"authorization": {"sequence": 28}}}}
+        with patch.object(runbooks.Books, "binding"), patch.object(runbooks, "issued_probe_inputs", return_value={}):
+            for row, returncode, readback, reason in (
+                    (denied, 1, updating, denied["reason"]),
+                    (stale, 0, OSError("readback unavailable"), "R3_HEAD_DRIFT")):
+                with self.subTest(reason=reason), \
+                        patch.object(runbooks.Books, "invoke",
+                                     return_value=SimpleNamespace(stdout=json.dumps(row).encode(),
+                                                                  returncode=returncode)) as launch, \
+                        patch.object(runbooks, "read", side_effect=[ready, readback]) as read, \
+                        self.assertRaisesRegex(runbooks.Held, f"^{reason}$"):
+                    cutover.probe_preflight(27, "fixture")
+                read.assert_called_once_with(self.config["leaseJournal"])
+                launch.assert_called_once()
+
+    def test_bounded_native_observation_terminates_process_group(self):
+        book = runbooks.Books(self.config, self.root)
+        with patch.object(runbooks.time, "monotonic", return_value=10.5), \
+                patch.object(runbooks.subprocess, "Popen") as launch, \
+                patch.object(runbooks.os, "killpg", create=True) as kill, \
+                patch.object(runbooks.signal, "SIGKILL", 9, create=True):
+            process = launch.return_value.__enter__.return_value
+            process.pid = 42
+            process.communicate.side_effect = subprocess.TimeoutExpired("book", 1.5)
+            with self.assertRaises(subprocess.TimeoutExpired):
+                book.invoke(Path("book"), ["plan"], {}, None, deadline=12)
+            self.assertTrue(launch.call_args.kwargs["start_new_session"])
+            process.communicate.assert_called_once_with(timeout=1.5)
+            kill.assert_called_once_with(42, 9)
+
+    def test_native_stop_retry_binds_signed_head_candidates_and_bindings(self):
+        ready = {"state": "LEASE_READY", "leaseAuthorized": True, "epoch": 1}
+        obs = {"authorization": {"sequence": 30, "decision": "OPERATE", "sha256": "a" * 64},
+               "candidates": {"adapter": {"cid": "fixture", "epoch": {"epoch": 1}, "image": "fixture"}},
+               "supervisor": {"state": "ACTIVE", "activationsLastHour": 1, "reason": "RENEWAL_RETRY_PENDING"},
+               "lease": ready}
+        original = {"status": "PLAN_READY", "planSha256": "b" * 64, "observation": obs,
+                    "lastObservation": obs, "bindings": {"wrapper_sha256": "c" * 64}}
+        renewed = {**obs, "lease": {**ready, "epoch": 2},
+                   "supervisor": {**obs["supervisor"], "reason": "RENEWED", "activationsLastHour": 0}}
+        fresh = {**original, "planSha256": "d" * 64, "observation": renewed, "lastObservation": renewed}
+        replacement_head = {**renewed, "authorization": {**obs["authorization"], "sha256": "e" * 64}}
+        replacement_candidate = {**renewed, "candidates": {"adapter": {**obs["candidates"]["adapter"], "cid": "other"}}}
+        collision = {"status": "HELD", "reason": "R3_HEAD_DRIFT", "action": "stop",
+                     "doNotRerunApply": False, "dockerStopRequests": 0, "dockerStartRequests": 0,
+                     "dockerUpdateRequests": 0, "dockerRestartRequests": 0}
+        stopped = {**fresh, "status": runbooks.SUCCESS["stop"]}
+
+        def result(row, returncode=0):
+            return SimpleNamespace(stdout=json.dumps(row).encode(), returncode=returncode)
+
+        self.config["leaseJournal"] = self.root / "lease"
+        for revised, accepted in ((fresh, True),
+                                  ({**fresh, "bindings": {"wrapper_sha256": "f" * 64}}, False),
+                                  ({**fresh, "observation": replacement_head, "lastObservation": replacement_head}, False),
+                                  ({**fresh, "observation": replacement_candidate,
+                                    "lastObservation": replacement_candidate}, False)):
+            with self.subTest(plan=revised), patch.object(runbooks, "read", return_value=renewed["lease"]):
+                book = runbooks.Books(self.config, self.root)
+                book.wait_renewal, book.binding = Mock(), Mock()
+                book.invoke = Mock(side_effect=[result(collision, 1), result(revised), result(stopped)])
+                record = Mock()
+                if accepted:
+                    self.assertEqual(runbooks.stop(book, 30, original, record), stopped)
+                    record.assert_called_once_with(1, revised)
+                    self.assertEqual(book.invoke.call_args.args[1], ["apply", fresh["planSha256"]])
+                else:
+                    with self.assertRaisesRegex(runbooks.Held, "^STOP_REQUIRES_NEW_REVIEW$"):
+                        runbooks.stop(book, 30, original, record)
+                    record.assert_not_called()
+                    self.assertEqual(book.invoke.call_count, 2)
+
     def test_round_trip_state_and_work_paths(self):
+        lease = self.root / "lease.json"
+        lease.write_text('{"state":"LEASE_READY","leaseAuthorized":true}', encoding="ascii")
+        self.config["leaseJournal"] = lease
         forward, rollback = [pipeline.Cutover(self.config, self.root, {"direction": direction, "run": run})
                              for direction, run in (("forward", "101"), ("return", "102"))]
         outputs = set()
@@ -120,6 +265,7 @@ fi
         (self.root / "authorization").mkdir()
         binding = self.enterContext(patch.object(runbooks.Books, "binding"))
         launch = self.enterContext(patch.object(runbooks.subprocess, "run"))
+        bounded = self.enterContext(patch.object(runbooks.subprocess, "Popen"))
         next_return = pipeline.Cutover(self.config, self.root, {"direction": "return", "release": "next", "run": "103"})
         return31 = pipeline.Cutover(self.config, self.root, {"direction": "return", "release": "next", "run": "104"})
         forward37 = pipeline.Cutover(self.config, self.root, {"direction": "forward", "release": "next", "run": "105"})
@@ -149,11 +295,14 @@ fi
                                                       returncode=0)
                 preflight = (op, version) == ("probe", 27)
                 if preflight:
+                    process = bounded.return_value.__enter__.return_value
+                    process.returncode = 0
+                    process.communicate.return_value = (launch.return_value.stdout, None)
                     self.assertEqual(book.probe_preflight(version, "fixture"), STAMP)
                 else:
                     book.books.call(op, version)
                 binding.assert_called_with(op, version)
-                env = launch.call_args.kwargs["env"]
+                env = (bounded if preflight else launch).call_args.kwargs["env"]
                 home = Path(env["HOME"])
                 self.assertEqual(home, book.path / "probe-preflight" if preflight else book.path)
                 if os.name == "posix":
@@ -286,6 +435,90 @@ fi
 
 
 class ExternalHeadAdoption(unittest.TestCase):
+    def test_retired_return_preserves_a2_probe_and_presign_start_at_43(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(store, "sync_dir"))
+        self.enterContext(patch.object(store, "trusted", side_effect=lambda path, **_: Path(path)))
+
+        def bind(path, document):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            store.save(path, document)
+            return {"path": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+
+        site = bind(root / "old-site", {"custody": str(root / "old-custody")})
+        work = root / "old-custody/semantic-t2-43"
+        inputs = bind(work / "inputs.json", {"schema": "fixture"})
+        metadata = bind(work / "metadata.json", {"issuedAt": 430, "siteSha256": site["sha256"],
+                                                  "inputsSha256": inputs["sha256"]})
+        d042 = bind(root / "d042", {})
+        bind(root / "authorization/43.json", {"sequence": 43, "issuedAt": 430})
+        lease = bind(root / "lease", {"state": "LEASE_READY", "leaseAuthorized": True})
+        old = {"site": site, "d042": d042, "volatileSource": str(root / "old-source")}
+        new = {"volatileSource": str(root / "new-source")}
+        cfg = {"installRoot": str(root), "originalProfile": {"containerName": "fixture"},
+               "queue": {}, "socket": "fixture", "leaseJournal": lease["path"],
+               "probe": dict.fromkeys(("C_R3_INPUTS", "C_R3_INPUTS_SHA256", "C_INSTALLATION_PROFILE",
+                                       "C_INSTALLATION_PROFILE_SHA256"), "fixture"),
+               "semanticT2Base": {"releases": {"42": old, "43": new},
+                                  "retiredReturn44": {"inputs": inputs, "metadata": metadata}}}
+        archive = {"head": 43, "pointers": {"forward": {"run": "101"}, "forward-stage": {"run": "102"}}}
+        bind(root / "completed-forward", {"run": "102", "archive": pipeline.digest(archive)})
+        bind(root / "102/closed-forward", archive)
+        bind(root / "102/plan", {"committedFrom": "103"})
+        bind(root / "101/plan", {"head": 42})
+        (root / "103").mkdir()
+        (root / "104").mkdir()
+        request = {"run": "104", "direction": "forward", "release": "next"}
+        forward = pipeline.Cutover(cfg, root, request)
+        cfg["runbooks"] = {"start-43": {}}
+        with patch.object(pipeline.Cutover, "authorization_version", return_value=43):
+            self.assertEqual(forward.source_probe(forward.books).probe_source, root / "103")
+            self.assertIs(runbooks.semantic_t2_release(cfg, 43), old)
+            self.assertIs(runbooks.semantic_t2_release(cfg, 44), new)
+            self.assertIs(runbooks.semantic_t2_release(cfg, 45), new)
+
+            cid = "a" * 64
+            observation = {"authorization": {"sequence": 43, "decision": "OPERATE"}}
+
+            def invoke(path, argv, env, approved, **kwargs):
+                op = path.name.split("-")[0]
+                if path == Path("probe-43"):
+                    self.assertEqual((env["C_R3_INPUTS"], env["C_R3_INPUTS_SHA256"]),
+                                     (inputs["path"], inputs["sha256"]))
+                else:
+                    self.assertEqual(path, Path("start-43"))
+                    self.assertEqual(env["OUF_R3_D042_RESULT"], d042["path"])
+                    self.assertEqual(env["OUF_R3_D042_SHA256"], d042["sha256"])
+                    self.assertEqual(env["OUF_R3_VOLATILE_SOURCE"], old["volatileSource"])
+                row = {"status": runbooks.SUCCESS[op] if approved else "PLAN_READY",
+                       "planSha256": STAMP, "secretsRead": 0,
+                       "lastObservation": observation,
+                       "observation": {"r3": observation, "semantic": {"containerId": cid}}}
+                return subprocess.CompletedProcess(argv, 0, json.dumps(row).encode())
+
+            def hash_file(path):
+                return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+            with (patch.object(runbooks.Books, "binding", side_effect=lambda op, n: Path(f"{op}-{n}")),
+                  patch.object(runbooks.Books, "invoke", side_effect=invoke) as native,
+                  patch.object(runbooks, "issued_inputs_sha256", side_effect=hash_file)):
+                self.assertEqual(forward.probe_preflight(43, cid), STAMP)
+                previous_return = pipeline.Cutover(cfg, root, {**request, "direction": "return"})
+                with self.assertRaisesRegex(runbooks.Held, "SEMANTIC_T2_RETURN_RETIRED"):
+                    _ = previous_return.source_head
+                # The new forward stopped at 43 and its pre-sign return uses that same head.
+                bind(root / "105/plan", {"head": 43})
+                bind(root / "forward", {"run": "105"})
+                recovery = pipeline.Cutover(cfg, root, {**request, "direction": "return"})
+                self.assertEqual(recovery.source_head, 43)
+                books = recovery.source_probe(recovery.books)
+                start = books.call("start", 43)
+                self.assertEqual(books.call("start", 43, start["planSha256"])["status"],
+                                 "SEMANTIC_PROVIDER_R3_STARTED")
+                probe = books.call("probe", 43)
+                self.assertEqual(books.call("probe", 43, probe["planSha256"])["status"], "C_PROBE_PASSED")
+                self.assertEqual(native.call_count, 5)
+
     def returned_release(self, *, mismatch=False):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch.object(store, "sync_dir"))
@@ -452,3 +685,27 @@ class ExternalHeadAdoption(unittest.TestCase):
                                          inputs)
                         again = controller.adopt_external_head(authority, plan["planSha256"])
                         self.assertEqual(again, receipt)
+
+                        transaction = root / "failed-forward"
+                        transaction.mkdir()
+                        stop = {"planSha256": STAMP, "outputDirectory": str(root / "absent")}
+                        failed = {"head": version, "stop": stop}
+                        plan_hash = pipeline.digest(failed)
+                        store.save(transaction / "plan", failed)
+                        store.save(root / "forward", {"run": transaction.name, "plan": plan_hash})
+                        store.save(root / "forward-stage", {"run": transaction.name})
+                        with self.assertRaisesRegex(runbooks.Held, "ADOPTION_TRANSACTION_ACTIVE"):
+                            controller.adopt_external_head(authority)
+                        store.save(transaction / "stop.claim", stop)
+                        reason = "RENEWAL_TIMEOUT"
+                        store.save(transaction / "stop.failure", {"planSha256": pipeline.digest(stop), "reason": reason})
+                        proof = pipeline.stop_no_effect_proof(transaction, failed, reason)
+                        store.save(transaction / "stop-no-effect", proof)
+                        revised = controller.adopt_external_head(authority)
+                        self.assertEqual(revised["noEffectDispatch"],
+                                         {"run": transaction.name, "receipt": pipeline.digest(proof)})
+                        with self.assertRaisesRegex(runbooks.Held, "APPROVED_ADOPTION_DRIFT"):
+                            controller.adopt_external_head(authority, plan["planSha256"])
+                        controller.adopt_external_head(authority, revised["planSha256"])
+                        self.assertTrue((transaction / "stop.claim").is_file())
+                        self.assertTrue((root / "forward").is_file())

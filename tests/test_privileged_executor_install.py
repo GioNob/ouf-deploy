@@ -39,6 +39,7 @@ class Bootstrap(unittest.TestCase):
         key.touch(mode=0o600)
         key.write_bytes(os.urandom(32))
         self.path = tmp / "private.json"
+        self.private_paths = {self.path}
         cfg = json.loads((ROOT / "docs/privileged-executor.example.json").read_bytes())
         # The T2 release fixture materializes these optional installation profiles.
         for name in ("gateway-authority", "gateway-iam-adapter"):
@@ -122,7 +123,7 @@ class Bootstrap(unittest.TestCase):
             native_stat = Path.stat
             def stat(path, *args, **kw):
                 result = native_stat(path, *args, **kw)
-                if path == self.path:
+                if path in self.private_paths:
                     return os.stat_result([0o100600, *list(result)[1:]])
                 return result
             stack.enter_context(patch.object(Path, "stat", stat))
@@ -274,6 +275,183 @@ class Bootstrap(unittest.TestCase):
         self.path.write_text(json.dumps(cfg))
         self.assertIn(self.inst.ROOT / "books" / "upgrade-46", self.inst.inspect(self.path))
 
+    def retirement_profile(self):
+        cfg = json.loads(self.path.read_bytes())
+        root = self.path.parent
+        state = self.inst.ROOT / "state"
+        chain = root / "authorization"
+        custody = root / "old-custody"
+        work = custody / "semantic-t2-43"
+        for directory in (state / "101", state / "102", root / "versions", chain, work):
+            directory.mkdir(parents=True)
+
+        def bind(path, value):
+            raw = json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
+            path.touch(mode=0o600)
+            path.write_bytes(raw)
+            self.private_paths.add(path)
+            return {"path": str(path), "sha256": self.inst.sha(raw)}
+
+        for number in range(1, 44):
+            head = bind(chain / f"{number}.json", {"sequence": number, "decision": "OPERATE", "issuedAt": number})
+            signature = bind(chain / f"{number}.signature.json", {"fixture": number})
+        proof = bind(root / "proof.json", {})
+        (root / "SHA256SUMS").write_bytes(b"fixture manifest\n")
+        delivery = self.inst.sha((root / "SHA256SUMS").read_bytes())
+        cfg["nextSuccessorImage"] = cfg["successorImage"]
+        image = cfg["nextSuccessorImage"]["ci"]["imageId"]
+        site = {"schema": "ouf.semantic-provider-r3-t2-book-site.v2", "image": image}
+        old_site = bind(root / "old-site.json", {**site, "custody": str(custody),
+                                                "baseAuthorization": bind(chain / "42.json", {"sequence": 42})})
+        inputs = bind(work / "inputs.json", {"schema": "ouf.semantic-provider-r3-inputs.v1"})
+        metadata = bind(work / "metadata.json", {"issuedAt": 43, "siteSha256": old_site["sha256"],
+                                                  "inputsSha256": inputs["sha256"]})
+        new_site = bind(root / "new-site.json", {**site, "baseInputs": inputs, "baseAuthorization": head})
+        old = {"site": old_site, "python": proof, "delivery": str(root), "d042": proof,
+               "volatileSource": str(root)}
+        base = {**dict.fromkeys(("wrapper", "upgradeReceipt", "startReceipt", "d042"), proof),
+                "authoritySha256": delivery, "returnArchiveSha256": delivery, "volatileSource": str(root),
+                "books": {key: old[key] for key in ("site", "python", "delivery")}, "releases": {"42": old}}
+        cfg["semanticT2Base"] = base
+        generic = cfg["runbooks"]["start-29"]
+        template = (ROOT / "ops/vps/r3-semantic-t2.sh.in").read_text(encoding="ascii")
+        for n in range(30, 46):
+            for op in ("start", "stop", "probe"):
+                cfg["runbooks"][f"{op}-{n}"] = dict(generic)
+            if n == 42:
+                continue
+            for op in ("issue", "upgrade"):
+                role = dict(generic)
+                if n >= 41:
+                    raw = (template.replace("@SOURCE_COMMIT@", role["sourceCommit"])
+                           .replace("@MANIFEST_SHA256@", delivery)
+                           .replace("@OPERATION@", op).replace("@SEQUENCE@", str(n))).encode()
+                    self.artifacts[f"{role['artifactCommit']}:ops/vps/r3-{op}-v{n}.sh"] = raw
+                    role["sha256"] = self.inst.sha(raw)
+                cfg["runbooks"][f"{op}-{n}"] = role
+        previous = json.loads(json.dumps(cfg))
+        previous["runbooks"] = {role: value for role, value in previous["runbooks"].items()
+                                if not role.endswith("-45")}
+        installed = self.inst.ROOT / "profile.json"
+        bind(installed, previous)
+        plan = {"head": 42, "sequence": 43}
+        forward = bind(state / "101/plan", plan)
+        bind(state / "102/plan", plan)
+        result = bind(state / "102/result", {"probe": "C_PROBE_PASSED"})
+        archive = bind(state / "102/closed-forward", {"head": 43, "result": result["sha256"], "pointers": {
+            "forward": {"run": "101", "plan": forward["sha256"]}, "forward-stage": {"run": "102"},
+        }})
+        bind(state / "completed-forward", {"run": "102", "archive": archive["sha256"]})
+        stamp = "a" * 64
+        stage = bind(state / "102/stage", {"issue": {"payload": {"sequence": 43},
+                                                       "payloadSha256": head["sha256"], "planSha256": stamp}})
+        bind(state / "102/sign.review", {"request": {"digest": stamp}})
+        bind(state / "102/issue.claim", {"parent": stage["sha256"], "plan": stamp})
+        base["releases"]["43"] = {**old, "site": new_site}
+        base["retiredReturn44"] = {"completedForwardSha256": archive["sha256"],
+                                   "authorizationSha256": head["sha256"], "signatureSha256": signature["sha256"],
+                                   "inputs": inputs, "metadata": metadata}
+        cfg["probe"].update(C_R3_INPUTS=inputs["path"], C_R3_INPUTS_SHA256=inputs["sha256"])
+        return cfg, state
+
+    def test_admits_44_45_only_with_retirement_in_same_install_plan(self):
+        cfg, _ = self.retirement_profile()
+        base = cfg["semanticT2Base"]
+        evidence = base.pop("retiredReturn44")
+        self.path.write_text(json.dumps(cfg))
+        with self.assertRaisesRegex(ValueError, "SEMANTIC_T2_RELEASE_BOOK_OCCUPIED"):
+            self.inst.inspect(self.path)
+        old = base["releases"].pop("42")
+        self.path.write_text(json.dumps(cfg))
+        with self.assertRaisesRegex(ValueError, "SEMANTIC_T2_RELEASE_BOOK_OCCUPIED"):
+            self.inst.inspect(self.path)
+        base["releases"]["42"] = old
+        base["retiredReturn44"] = evidence
+        self.path.write_text(json.dumps(cfg))
+        files = self.inst.inspect(self.path)
+        profile = self.inst.ROOT / "profile.json"
+        delta = self.inst.manifest(files)[str(profile)]["semanticT2Retirement"]
+        self.assertEqual(delta, {"retired": {"origin": 42, "return": 44},
+                                 "retainedIssuance": 43, "admitted": {"origin": 43, "forward": 44, "return": 45},
+                                 "completedForwardSha256": evidence["completedForwardSha256"],
+                                 "authorizationSha256": evidence["authorizationSha256"],
+                                 "signatureSha256": evidence["signatureSha256"],
+                                 "inputsSha256": evidence["inputs"]["sha256"],
+                                 "metadataSha256": evidence["metadata"]["sha256"],
+                                 "vacant": [44, 45], "activeRun": False})
+        self.assertEqual(files[self.inst.ROOT / "books" / "issue-45"][1], 0o600)
+        self.assertEqual(json.loads(files[profile][0])["semanticT2Base"]["releases"]["42"], old)
+        with patch.object(self.inst, "installation_lock", return_value=nullcontext()) as lock:
+            self.inst.manifest(files, qualify=lambda: self.inst.manifest(files))
+            lock.assert_called_once_with(nonblocking=True)
+            with self.assertRaisesRegex(ValueError, "INSTALL_PLAN_DRIFT"):
+                self.inst.manifest(files, qualify=lambda: {})
+        with patch.object(self.inst, "installation_lock", side_effect=BlockingIOError):
+            with self.assertRaisesRegex(ValueError, "SEMANTIC_T2_RETIREMENT_RUN_ACTIVE"):
+                self.inst.manifest(files, qualify=lambda: self.fail("read without the lock"))
+        # A later installation can retain the historical proof after the new release starts.
+        profile.write_bytes(files[profile][0])
+        (Path(cfg["installRoot"]) / "authorization/44.json").touch()
+        self.assertNotIn("semanticT2Retirement", self.inst.manifest(self.inst.inspect(self.path))[str(profile)])
+
+    def test_retirement_rejects_partials_active_runs_and_changed_history(self):
+        cfg, state = self.retirement_profile()
+        self.path.write_text(json.dumps(cfg))
+        root = Path(cfg["installRoot"])
+        for path, code in (
+            (root / "authorization/44.json", "SEMANTIC_T2_RELEASE_BOOK_OCCUPIED"),
+            (root / "authorization/44.signature.json", "SEMANTIC_T2_RELEASE_BOOK_OCCUPIED"),
+            (root / "versions/44", "SEMANTIC_T2_RELEASE_BOOK_OCCUPIED"),
+            (state / "return-stage", "SEMANTIC_T2_RETIREMENT_RUN_ACTIVE"),
+        ):
+            with self.subTest(path=path.name):
+                path.touch()
+                with self.assertRaisesRegex(ValueError, code):
+                    self.inst.inspect(self.path)
+                path.unlink()
+        retired = cfg["semanticT2Base"]["retiredReturn44"]
+        original = dict(retired["inputs"])
+        retired["inputs"]["sha256"] = "0" * 64
+        self.path.write_text(json.dumps(cfg))
+        with self.assertRaisesRegex(ValueError, "SEMANTIC_T2_RETIREMENT_HISTORY_DRIFT"):
+            self.inst.inspect(self.path)
+        retired["inputs"] = original
+        history = cfg["semanticT2Base"]["releases"]["42"]
+        history["d042"] = original
+        self.path.write_text(json.dumps(cfg))
+        with self.assertRaisesRegex(ValueError, "SEMANTIC_T2_RETIREMENT_HISTORY_DRIFT"):
+            self.inst.inspect(self.path)
+
+    def test_retirement_pin_reassigns_only_the_identical_wrappers_44(self):
+        desired, _ = self.retirement_profile()
+        pin = runpy.run_path(str(ROOT / "scripts/pin-semantic-t2-a2.py"))
+        base = desired["semanticT2Base"]
+        installed = json.loads((self.inst.ROOT / "profile.json").read_bytes())
+        artifact = "d" * 40
+        roles = {role: artifact for role in desired["runbooks"]
+                 if role.endswith("-45") or role in ("issue-44", "upgrade-44")}
+        old = installed["runbooks"]["issue-44"]
+
+        def git(repo, action, flag, value):
+            if flag == "-t":
+                return b"commit\n"
+            path = value.split(":", 1)[1]
+            return self.artifacts.get(old["artifactCommit"] + ":" + path,
+                                      f"C={old['sourceCommit']}\n".encode())
+
+        pins = pin["pins"]
+        with patch.dict(pins.__globals__, git=git):
+            with self.assertRaisesRegex(pin["Held"], "SEMANTIC_T2_RELEASE_BOOK_OCCUPIED"):
+                pins(ROOT, installed, roles, artifact, origin=43, release_books=base["releases"]["43"])
+            args = {"origin": 43, "release_books": base["releases"]["43"], "retire_return": base["retiredReturn44"]}
+            selected = pins(ROOT, installed, roles, artifact, **args)
+            self.assertEqual(selected["semanticT2Base"], base)
+            self.assertEqual(selected["runbooks"]["issue-44"], {**old, "artifactCommit": artifact})
+            self.assertEqual(selected["runbooks"]["issue-43"], installed["runbooks"]["issue-43"])
+            self.artifacts[old["artifactCommit"] + ":ops/vps/r3-issue-v44.sh"] += b"\n"
+            with self.assertRaisesRegex(pin["Held"], "SEMANTIC_T2_RELEASE_BOOK_OCCUPIED"):
+                pins(ROOT, installed, roles, artifact, **args)
+
     def test_complete_extensions_use_reviewed_blobs(self):
         cfg = json.loads(self.path.read_bytes())
         filenames = {"start": "r3-operate", "stop": "r3-operate", "probe": "c-probe"}
@@ -388,14 +566,16 @@ class Bootstrap(unittest.TestCase):
             def chmod(fd, mode):
                 modes[os.fstat(fd).st_ino] = mode
             self.enterContext(patch.object(os, "fchmod", chmod, create=True))
-            path_stat = Path.stat
-            def posix_stat(path, *args, **kwargs):
-                result = path_stat(path, *args, **kwargs)
+            path_stat, fd_stat = Path.stat, os.fstat
+            def posix_mode(result):
                 mode = 0o700 if stat.S_ISDIR(result.st_mode) else modes.get(result.st_ino)
                 if mode is not None:
-                    return os.stat_result([stat.S_IFMT(result.st_mode) | mode, *list(result)[1:]])
+                    values = {name: getattr(result, name) for name in dir(result) if name.startswith("st_")}
+                    return os.stat_result([stat.S_IFMT(result.st_mode) | mode, *list(result)[1:]], values)
                 return result
-            self.enterContext(patch.object(Path, "stat", posix_stat))
+            self.enterContext(patch.object(Path, "stat",
+                                           lambda path, *args, **kwargs: posix_mode(path_stat(path, *args, **kwargs))))
+            self.enterContext(patch.object(os, "fstat", lambda fd: posix_mode(fd_stat(fd))))
         previous = os.umask(0o077)
         self.addCleanup(os.umask, previous)
         spec = inst.manifest(self.files)
@@ -554,12 +734,118 @@ class Bootstrap(unittest.TestCase):
             cli("apply", "--plan-sha256", digest)
         self.assertEqual(inst.ENTRY.read_bytes(), b"concurrent update")
         digest = json.loads(cli("plan"))["planSha256"]
-        self.assertIn("OUF_A2_INSTALLED", cli("apply", "--plan-sha256", digest))
+        raw_receipt = cli("apply", "--plan-sha256", digest).encode()
+        manifest, status = raw_receipt.rstrip().rsplit(b"\n", 1)
+        self.assertEqual(status, b"OUF_A2_INSTALLED")
+        self.assertEqual(json.loads(manifest)["planSha256"], digest)
+        receipt = self.path.with_name("installation-receipt.json")
+        receipt.write_bytes(raw_receipt)
+        read_installed = self.pin_tool()["installed_profile"]
+        receipt_sha = hashlib.sha256(raw_receipt).hexdigest()
+        profile_path = inst.ROOT / "profile.json"
+        profile_bytes = profile_path.read_bytes()
+        self.assertEqual(read_installed(receipt, receipt_sha, profile_path), json.loads(profile_bytes))
+        with self.assertRaisesRegex(ValueError, "^A2_INSTALLATION_RECEIPT_DRIFT$"):
+            read_installed(receipt, "0" * 64, profile_path)
+        profile_path.write_bytes(profile_bytes + b"\n")
+        with self.assertRaisesRegex(ValueError, "^A2_INSTALLATION_RECEIPT_DRIFT$"):
+            read_installed(receipt, receipt_sha, profile_path)
+        profile_path.write_bytes(profile_bytes)
         current = json.loads(cli("plan"))["planSha256"]
         self.assertNotEqual(current, digest)
         with patch.object(os, "replace") as rename:
             self.assertIn("OUF_A2_INSTALLED", cli("bootstrap", "--plan-sha256", current))
             rename.assert_not_called()
+
+    def pin_tool(self):
+        if os.name == "nt":
+            # The deployed reader uses Linux O_NOFOLLOW. Tests on Windows
+            # emulate that flag for regular-file receipt and descriptor checks.
+            self.enterContext(patch.object(os, "O_NOFOLLOW", 0, create=True))
+        return runpy.run_path(str(ROOT / "scripts/pin-semantic-t2-a2.py"))
+
+    def profile_receipt(self, profile_path, binding):
+        receipt = profile_path.parent / "installation-receipt.json"
+        files = {str(profile_path): {"after": binding}}
+        plan = hashlib.sha256(json.dumps(files, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        raw = json.dumps({"files": files, "planSha256": plan}).encode() + b"\nOUF_A2_INSTALLED\n"
+        receipt.write_bytes(raw)
+        return receipt, hashlib.sha256(raw).hexdigest()
+
+    def test_installed_profile_rejects_another_inode_with_identical_contents(self):
+        pin = self.pin_tool()
+        path = self.path.with_name("profile.json")
+        raw = b'{"commit":"fixture"}'
+        path.write_bytes(raw)
+        path.chmod(0o600)
+        binding = pin["public_fingerprint"](raw, stat.S_IMODE(path.stat().st_mode))
+        receipt, receipt_sha = self.profile_receipt(path, binding)
+        alternate = path.with_name("alternate.json")
+        alternate.write_bytes(raw)
+        alternate.chmod(0o600)
+        native_open = os.open
+
+        def redirected(selected, flags):
+            self.assertEqual(selected, path)
+            self.assertEqual(flags & os.O_NOFOLLOW, os.O_NOFOLLOW)
+            return native_open(alternate, flags)
+
+        with patch.object(os, "open", side_effect=redirected) as descriptor:
+            with self.assertRaisesRegex(ValueError, "^A2_INSTALLATION_RECEIPT_DRIFT$"):
+                pin["installed_profile"](receipt, receipt_sha, path)
+            descriptor.assert_called_once()
+
+    @unittest.skipUnless(hasattr(os, "O_NOFOLLOW"), "native O_NOFOLLOW")
+    def test_installed_profile_rejects_symlink_substituted_at_open(self):
+        pin = self.pin_tool()
+        path = self.path.with_name("profile.json")
+        raw = b'{"commit":"fixture"}'
+        path.write_bytes(raw)
+        path.chmod(0o600)
+        binding = pin["public_fingerprint"](raw, stat.S_IMODE(path.stat().st_mode))
+        receipt, receipt_sha = self.profile_receipt(path, binding)
+        alternate = path.with_name("alternate.json")
+        native_open = os.open
+
+        def substituted(selected, flags):
+            path.rename(alternate)
+            path.symlink_to(alternate)
+            return native_open(selected, flags)
+
+        with patch.object(os, "open", side_effect=substituted):
+            with self.assertRaisesRegex(ValueError, "^A2_INSTALLATION_RECEIPT_DRIFT$"):
+                pin["installed_profile"](receipt, receipt_sha, path)
+
+    def test_pin_from_hmac_receipt_reports_status_without_plain_profile_hash(self):
+        pin = self.pin_tool()
+        path = self.path.with_name("profile.json")
+        key = json.loads(self.path.read_bytes())["fingerprintKeyFile"]
+        policy = {"commit": "a"*40, "modules": {}, "fingerprintKeyFile": key, "password": "fixture-password"}
+        raw = json.dumps(policy).encode()
+        path.write_bytes(raw)
+        path.chmod(0o600)
+        mode = stat.S_IMODE(path.stat().st_mode)
+        tools = ROOT / "tools/module_release"
+        fingerprints = runpy.run_path(str(tools / "fingerprints.py"))
+        files = {path: (raw, mode), path.parent / "lib/module_release/contract.py":
+                 ((tools / "contract.py").read_bytes(), 0o600)}
+        binding = fingerprints["manifest_binding"](path.parent, files, pin["public_fingerprint"], set(), None)
+        private_binding = binding(path, raw, mode)
+        self.assertIn("hmacSha256", private_binding)
+        receipt, receipt_sha = self.profile_receipt(path, private_binding)
+        output = path.with_name("next-profile.json")
+        artifact = path.with_name("artifacts.json")
+        artifact.write_bytes(b"{}")
+        args = ["pin", "--repo", str(ROOT), "--artifacts", str(artifact), "--output", str(output),
+                "--deploy-commit", "a"*40, "--installed-profile", str(path),
+                "--installed-receipt", str(receipt), "--installed-receipt-sha256", receipt_sha]
+        stdout = io.StringIO()
+        with patch.object(sys, "argv", args), redirect_stdout(stdout), \
+                patch.dict(pin["main"].__globals__, git=lambda *args: os.fsencode(ROOT), pins=lambda *a, **k: a[1]):
+            self.assertEqual(pin["main"](), 0)
+        self.assertEqual(json.loads(output.read_bytes()), policy)
+        self.assertEqual(json.loads(stdout.getvalue()), {"status": "PROFILE_PREPARED"})
+
     def r3_profile(self):
         cfg = json.loads(self.path.read_bytes())
         cfg["nextSuccessorImage"] = cfg["successorImage"]

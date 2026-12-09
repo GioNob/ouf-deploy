@@ -1289,3 +1289,36 @@ Linux), harness G3 (76, uno skip Linux) e book Semantic T2 (5). La corsa
 no-delta ha dato 40 passaggi, uno skip Linux e un errore
 `DEP_58LO_03` sul primo diff. Il controllo delle righe protette passa
 nella riesecuzione sul diff corretto. La prova del guest G3 resta pendente.
+
+## 8 dicembre 2026 · R-081 / D-129
+
+Il candidato locale A2 attende le pubblicazioni del lease quando il
+preflight intercetta un rinnovo. Un rifiuto dello stop prima degli effetti
+consente la rilettura del piano entro la sostanza approvata. Il dispatch
+successivo verifica la ricevuta a zero effetti e ottiene la propria
+approvazione. La procedura registra anche il riuso della ricevuta di
+installazione come base A2 e il binding del flag del lotto Semantic al
+CREATE e all'impronta R3. [Procedura](OUF_SEMANTIC_T2_RELEASE_ANY_ORIGIN.md)
+
+Il giro 2 vincola al piano T2 anche la ricevuta di ammissione dell'immagine
+per la ripartenza dopo uno stop senza effetti. La finestra di attesa
+comprende il processo di osservazione e conserva le diagnosi native
+estranee al rinnovo. Il confronto dello stop esclude il contatore orario
+del supervisore. La preparazione da ricevuta verifica il descrittore del
+profilo installato e pubblica il solo stato di preparazione.
+
+## 8 dicembre 2026 · R-081 / D-129 · Giro 3
+
+Il preflight ritenta entro la finestra A2 anche quando G3 ripubblica lo
+stesso documento `LEASE_READY`. Se la finestra scade, emerge l'ultima
+diagnosi nativa di rinnovo osservata. Due regressioni offline coprono
+il successo con letture identiche e la scadenza con errore persistente.
+
+## 9 dicembre 2026 · R-081 / D-129 · Giro 4
+
+Il candidato lega il ritiro del ritorno #79 e l'ammissione 44/45 di
+Semantic #81 al digest di un solo plan A2. Il book #79 conserva la
+provenienza della 43 per la sonda C e la ripresa prima della firma. Il
+render dal sorgente fissato riproduce i wrapper 44 e aggiunge quelli 45.
+Restano la review della testa finale, l'allineamento del kit privato e
+la prova su sito. [Procedura](OUF_SEMANTIC_T2_RELEASE_ANY_ORIGIN.md#ritirare-il-ritorno-79-e-ammettere-4445-per-81)

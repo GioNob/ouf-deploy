@@ -109,8 +109,8 @@ def inspect(profile):
     required = {"runner", "repository", "repositoryId", "environmentId", "reviewerIds", "branch", "commit",
                 "environment", "installRoot", "leaseJournal", "socket", "roleCids", "roleTables", "originalProfile",
                 "retainedName", "failedName", "readinessPort", "runbooks", "probe", "queue", "modules"}
-    optional = {"successorImage", "nextSuccessorImage", "gateway", "runnerName", "semanticDatabase",
-                "semanticBackendAliases", "fingerprintKeyFile", "sourceApiQuota", "semanticT2Base", "r3QuotaBooks"}
+    optional = {"successorImage", "nextSuccessorImage", "gateway", "runnerName", "semanticDatabase", "semantic",
+                "semanticBackendAliases", "fingerprintKeyFile", "sourceApiQuota", "semanticT2Base", "r3QuotaBooks", "r3RenewalWaitSeconds"}
     check(required <= set(cfg) <= required | optional and all(type(cfg[k]) is int and cfg[k] > 0 for k in ("repositoryId","environmentId"))
           and type(cfg["readinessPort"]) is int and 0 < cfg["readinessPort"] < 65536, "INSTALL_PROFILE_FIELDS")
     check(re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", cfg["repository"]) and cfg["branch"]
@@ -167,12 +167,12 @@ def inspect(profile):
     if "semanticT2Base" in cfg:
         base = cfg["semanticT2Base"]
         receipts, stamps = {"wrapper", "upgradeReceipt", "startReceipt", "d042"}, {"authoritySha256", "returnArchiveSha256"}
-        check(isinstance(base, dict) and set(base) - {"books", "releases"} == receipts | stamps | {"volatileSource"}
+        check(isinstance(base, dict) and set(base) - {"books", "releases", "retiredReturn44"} == receipts | stamps | {"volatileSource"}
               and "nextSuccessorImage" in cfg, "SEMANTIC_T2_PROFILE")
-        helper = types.ModuleType("semantic_t2_install_books")
+        helper = sys.modules["semantic_t2_install_books"] = types.ModuleType("semantic_t2_install_books")
         exec(compile(blob("tools/privileged_executor/semantic_t2_install_books.py"), helper.__name__, "exec"), vars(helper))
         legacy_last, release_versions = helper.validate(
-            cfg, roles, last, stamps, families, manifests, check, safe, book_file, delivery_pin)
+            cfg, roles, last, stamps, families, manifests, check, safe, book_file, delivery_pin, ROOT, existing)
         for binding in (base[name] for name in receipts):
             check(isinstance(binding, dict) and set(binding) == {"path", "sha256"}
                   and isinstance(binding["path"], str) and Path(binding["path"]).is_absolute()
@@ -318,7 +318,7 @@ def journals(profile_bytes):
     return {Path(m["journal"]) for m in json.loads(profile_bytes).get("modules", {}).values()}
 
 
-def manifest(files):
+def manifest(files, *, qualify=None):
     inventory = ROOT / "managed-files.json"
     paths = set(files)
     if existing(inventory):
@@ -353,7 +353,7 @@ def manifest(files):
         else:
             action = "replace"
         spec[str(path)] = {"action": action, "before": before, "after": after}
-    return spec
+    return getattr(sys.modules.get("semantic_t2_install_books"), "review_profile_transition", lambda spec, *_: spec)(spec, profile, previous, files[profile][0], installation_lock, qualify)
 
 
 def sync_dir(path):
@@ -438,11 +438,11 @@ def install(files, spec):
 
 
 @contextmanager
-def installation_lock():
+def installation_lock(*, nonblocking=False):
     import fcntl
     fd = os.open(ROOT.parent, os.O_DIRECTORY)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        fcntl.flock(fd, fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking else 0))
         with ExitStack() as locks:
             # Older installed executors hold only the per-run lock.
             if existing(ROOT / "lock"):
@@ -469,7 +469,7 @@ def main(argv=None):
     check(hasattr(os, "geteuid") and os.geteuid() == 0 and sys.flags.isolated, "ROOT_ISOLATED_REQUIRED")
     os.umask(0o077)
     files = inspect(Path(args.profile))
-    spec = manifest(files)
+    spec = manifest(files, qualify=(lambda: manifest(inspect(Path(args.profile)))) if args.mode == "plan" else None)
     stamp = sha(json.dumps(spec, sort_keys=True, separators=(",", ":")).encode())
     print(json.dumps({"files": spec, "planSha256": stamp}, indent=2))
     if args.mode == "plan":
