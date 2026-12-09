@@ -435,6 +435,90 @@ fi
 
 
 class ExternalHeadAdoption(unittest.TestCase):
+    def test_retired_return_preserves_a2_probe_and_presign_start_at_43(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(store, "sync_dir"))
+        self.enterContext(patch.object(store, "trusted", side_effect=lambda path, **_: Path(path)))
+
+        def bind(path, document):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            store.save(path, document)
+            return {"path": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+
+        site = bind(root / "old-site", {"custody": str(root / "old-custody")})
+        work = root / "old-custody/semantic-t2-43"
+        inputs = bind(work / "inputs.json", {"schema": "fixture"})
+        metadata = bind(work / "metadata.json", {"issuedAt": 430, "siteSha256": site["sha256"],
+                                                  "inputsSha256": inputs["sha256"]})
+        d042 = bind(root / "d042", {})
+        bind(root / "authorization/43.json", {"sequence": 43, "issuedAt": 430})
+        lease = bind(root / "lease", {"state": "LEASE_READY", "leaseAuthorized": True})
+        old = {"site": site, "d042": d042, "volatileSource": str(root / "old-source")}
+        new = {"volatileSource": str(root / "new-source")}
+        cfg = {"installRoot": str(root), "originalProfile": {"containerName": "fixture"},
+               "queue": {}, "socket": "fixture", "leaseJournal": lease["path"],
+               "probe": dict.fromkeys(("C_R3_INPUTS", "C_R3_INPUTS_SHA256", "C_INSTALLATION_PROFILE",
+                                       "C_INSTALLATION_PROFILE_SHA256"), "fixture"),
+               "semanticT2Base": {"releases": {"42": old, "43": new},
+                                  "retiredReturn44": {"inputs": inputs, "metadata": metadata}}}
+        archive = {"head": 43, "pointers": {"forward": {"run": "101"}, "forward-stage": {"run": "102"}}}
+        bind(root / "completed-forward", {"run": "102", "archive": pipeline.digest(archive)})
+        bind(root / "102/closed-forward", archive)
+        bind(root / "102/plan", {"committedFrom": "103"})
+        bind(root / "101/plan", {"head": 42})
+        (root / "103").mkdir()
+        (root / "104").mkdir()
+        request = {"run": "104", "direction": "forward", "release": "next"}
+        forward = pipeline.Cutover(cfg, root, request)
+        cfg["runbooks"] = {"start-43": {}}
+        with patch.object(pipeline.Cutover, "authorization_version", return_value=43):
+            self.assertEqual(forward.source_probe(forward.books).probe_source, root / "103")
+            self.assertIs(runbooks.semantic_t2_release(cfg, 43), old)
+            self.assertIs(runbooks.semantic_t2_release(cfg, 44), new)
+            self.assertIs(runbooks.semantic_t2_release(cfg, 45), new)
+
+            cid = "a" * 64
+            observation = {"authorization": {"sequence": 43, "decision": "OPERATE"}}
+
+            def invoke(path, argv, env, approved, **kwargs):
+                op = path.name.split("-")[0]
+                if path == Path("probe-43"):
+                    self.assertEqual((env["C_R3_INPUTS"], env["C_R3_INPUTS_SHA256"]),
+                                     (inputs["path"], inputs["sha256"]))
+                else:
+                    self.assertEqual(path, Path("start-43"))
+                    self.assertEqual(env["OUF_R3_D042_RESULT"], d042["path"])
+                    self.assertEqual(env["OUF_R3_D042_SHA256"], d042["sha256"])
+                    self.assertEqual(env["OUF_R3_VOLATILE_SOURCE"], old["volatileSource"])
+                row = {"status": runbooks.SUCCESS[op] if approved else "PLAN_READY",
+                       "planSha256": STAMP, "secretsRead": 0,
+                       "lastObservation": observation,
+                       "observation": {"r3": observation, "semantic": {"containerId": cid}}}
+                return subprocess.CompletedProcess(argv, 0, json.dumps(row).encode())
+
+            def hash_file(path):
+                return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+            with (patch.object(runbooks.Books, "binding", side_effect=lambda op, n: Path(f"{op}-{n}")),
+                  patch.object(runbooks.Books, "invoke", side_effect=invoke) as native,
+                  patch.object(runbooks, "issued_inputs_sha256", side_effect=hash_file)):
+                self.assertEqual(forward.probe_preflight(43, cid), STAMP)
+                previous_return = pipeline.Cutover(cfg, root, {**request, "direction": "return"})
+                with self.assertRaisesRegex(runbooks.Held, "SEMANTIC_T2_RETURN_RETIRED"):
+                    _ = previous_return.source_head
+                # The new forward stopped at 43 and its pre-sign return uses that same head.
+                bind(root / "105/plan", {"head": 43})
+                bind(root / "forward", {"run": "105"})
+                recovery = pipeline.Cutover(cfg, root, {**request, "direction": "return"})
+                self.assertEqual(recovery.source_head, 43)
+                books = recovery.source_probe(recovery.books)
+                start = books.call("start", 43)
+                self.assertEqual(books.call("start", 43, start["planSha256"])["status"],
+                                 "SEMANTIC_PROVIDER_R3_STARTED")
+                probe = books.call("probe", 43)
+                self.assertEqual(books.call("probe", 43, probe["planSha256"])["status"], "C_PROBE_PASSED")
+                self.assertEqual(native.call_count, 5)
+
     def returned_release(self, *, mismatch=False):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch.object(store, "sync_dir"))

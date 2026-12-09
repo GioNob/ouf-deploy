@@ -165,7 +165,7 @@ class Cutover:
         return self.pointer(direction)["run"]
 
     def original(self):
-        return read(self.root / self.owner("forward") / "plan")
+        return reviewed_original(self, read(self.root / self.owner("forward") / "plan"))
 
     def forward_creation(self):
         plan = self.original()
@@ -3222,3 +3222,9 @@ def probe_preflight_plan(self, books, version, deadline):
         home = Journal(books.home / ("retry-" + uuid4().hex)).path
         books = self.source_probe(Books(self.cfg, home))
     return books.call("probe", version, deadline=deadline)
+
+
+def reviewed_original(self, plan):
+    if self.req.get("direction") == "return" and plan.get("head") == 42:
+        need("retiredReturn44" not in self.cfg.get("semanticT2Base", {}), "SEMANTIC_T2_RETURN_RETIRED")
+    return plan

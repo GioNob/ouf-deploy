@@ -314,7 +314,7 @@ def adopt_book(self, version, evidence, archive_head):
 
 def semantic_t2_release(cfg, version):
     releases = cfg.get("semanticT2Base", {}).get("releases", {})
-    matches = [books for origin, books in releases.items() if version - int(origin) in (1, 2)]
+    matches = [books for origin, books in releases.items() if owns_t2_sequence(cfg, origin, version)]
     need(len(matches) <= 1, "SEMANTIC_T2_RELEASE_BOOK_OCCUPIED")
     return matches[0] if matches else None
 
@@ -339,7 +339,7 @@ def selected_probe_inputs(books, version, t2, release):
         return {"C_R3_INPUTS": str(location), "C_R3_INPUTS_SHA256": books.probe_inputs["sha256"]}
     if release:
         site = read(bound(release["site"]))
-        return semantic_t2_probe_inputs(Path(site["custody"]), root, version, site=release["site"])
+        return release_probe_inputs(books.cfg, Path(site["custody"]), root, version, release["site"])
     read_inputs = semantic_t2_probe_inputs if t2 and books.probe_source else issued_probe_inputs
     return read_inputs(books.probe_source or books.home, root, version)
 
@@ -472,3 +472,20 @@ def require_book_result(success, result, row, deadline):
         if isinstance(reason, str) and re.fullmatch(r"[A-Z][A-Z0-9_]{1,95}", reason):
             raise Held(reason)
     need(success, "RUNBOOK_HELD")
+
+
+def owns_t2_sequence(cfg, origin, version):
+    retired = "retiredReturn44" in cfg.get("semanticT2Base", {})
+    return version - int(origin) in (1, 2) and not (retired and origin == "42" and version == 44)
+
+
+def release_probe_inputs(cfg, custody, root, version, site):
+    retirement = cfg["semanticT2Base"].get("retiredReturn44") if version == 43 else None
+    if retirement:
+        metadata = bound(retirement["metadata"])
+        need(metadata == custody / "semantic-t2-43" / "metadata.json", "C_R3_ISSUANCE_UNPROVEN")
+    inputs = semantic_t2_probe_inputs(custody, root, version, site=site)
+    if retirement:
+        need(retirement["inputs"] == {"path": inputs["C_R3_INPUTS"],
+                                     "sha256": inputs["C_R3_INPUTS_SHA256"]}, "C_R3_ISSUANCE_UNPROVEN")
+    return inputs

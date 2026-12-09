@@ -1313,3 +1313,12 @@ Il preflight ritenta entro la finestra A2 anche quando G3 ripubblica lo
 stesso documento `LEASE_READY`. Se la finestra scade, emerge l'ultima
 diagnosi nativa di rinnovo osservata. Due regressioni offline coprono
 il successo con letture identiche e la scadenza con errore persistente.
+
+## 9 dicembre 2026 · R-081 / D-129 · Giro 4
+
+Il candidato lega il ritiro del ritorno #79 e l'ammissione 44/45 di
+Semantic #81 al digest di un solo plan A2. Il book #79 conserva la
+provenienza della 43 per la sonda C e la ripresa prima della firma. Il
+render dal sorgente fissato riproduce i wrapper 44 e aggiunge quelli 45.
+Restano la review della testa finale, l'allineamento del kit privato e
+la prova su sito. [Procedura](OUF_SEMANTIC_T2_RELEASE_ANY_ORIGIN.md#ritirare-il-ritorno-79-e-ammettere-4445-per-81)

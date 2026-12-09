@@ -107,6 +107,30 @@ riuscito. Il profilo prodotto rimane una bozza privata da installare
 con il consueto plan/apply. Usare `--draft` per comporre variazioni
 intenzionali del profilo, ad esempio un nuovo pin di immagine.
 
+### Ritirare il ritorno #79 e ammettere 44/45 per #81
+
+Per la finestra #81 usare `--origin 43 --retire-return "$retirement_evidence"`
+nel comando di pin. Il file privato contiene `completedForwardSha256`
+(il campo `archive` di `completed-forward`), `authorizationSha256` e
+`signatureSha256` (i digest dei byte del payload OPERATE 43 e della sua
+firma staccata), più i binding `inputs` e `metadata` con `path` e `sha256`
+dei due file nella custodia originale `semantic-t2-43`. Il pin salva le
+prove in `semanticT2Base.retiredReturn44`, conserva `releases["42"]` e
+aggiunge `releases["43"]`. Fornire i commit dei quattro ruoli issue/upgrade
+44 e 45. I wrapper 44 devono riprodurre i byte già fissati. Il render
+produce il `SHA256SUMS` della consegna privata.
+
+Il sito #81 usa il binding storico `inputs` come `baseInputs` e il probe
+del profilo usa lo stesso indice. L'installer confronta il book storico
+con quello installato e verifica l'archivio, il claim di emissione,
+`issuedAt`, il digest del sito #79 e quello dell'indice. Verifica
+l'assenza di puntatori attivi A2 e di payload, firme e directory R3
+alle sequenze 44 e 45.
+La riga del profilo nel manifest di review include
+`semanticT2Retirement`, che vincola ritiro e ammissione allo stesso
+`planSha256`. L'apply ripete i controlli sotto lock. La sonda e
+`start-43` usano la custodia, D-042 e la sorgente volatile del book #79.
+
 ### Abilitare il lotto di revisione Semantic
 
 Nel profilo A2 da installare, impostare `semantic.reviewBatch.enabled`
