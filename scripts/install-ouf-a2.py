@@ -353,7 +353,37 @@ def manifest(files, *, qualify=None):
         else:
             action = "replace"
         spec[str(path)] = {"action": action, "before": before, "after": after}
-    return helper.review_profile_transition(spec, profile, previous, files[profile][0], installation_lock, qualify)
+    return review_profile_transition(spec, profile, previous, files[profile][0], installation_lock, qualify)
+
+
+def review_profile_transition(spec, profile, previous, current, installation_lock, qualify):
+    before = json.loads(previous).get("semanticT2Base", {}) if previous is not None else {}
+    after = json.loads(current).get("semanticT2Base", {})
+    if "42" in before.get("releases", {}) and "42" not in after.get("releases", {}):
+        raise ValueError("SEMANTIC_T2_RETIREMENT_HISTORY_DRIFT")
+    retirement = after.get("retiredReturn44")
+    if retirement is None or "retiredReturn44" in before:
+        return spec
+    spec[str(profile)]["semanticT2Retirement"] = {
+        "retired": {"origin": 42, "return": 44},
+        "retainedIssuance": 43,
+        "admitted": {"origin": 43, "forward": 44, "return": 45},
+        "completedForwardSha256": retirement["completedForwardSha256"],
+        "authorizationSha256": retirement["authorizationSha256"],
+        "signatureSha256": retirement["signatureSha256"],
+        "inputsSha256": retirement["inputs"]["sha256"],
+        "metadataSha256": retirement["metadata"]["sha256"],
+        "vacant": [44, 45],
+        "activeRun": False,
+    }
+    if qualify is not None:
+        try:
+            with installation_lock(nonblocking=True):
+                if qualify() != spec:
+                    raise ValueError("INSTALL_PLAN_DRIFT")
+        except BlockingIOError:
+            raise ValueError("SEMANTIC_T2_RETIREMENT_RUN_ACTIVE") from None
+    return spec
 
 
 def sync_dir(path):
