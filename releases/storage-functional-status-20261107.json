@@ -5,6 +5,16 @@
   "ownerDirection": "MAKE_SEAWEEDFS_WORK_THEN_REPEATABLE_E2E_INDUSTRIALIZE_LATER",
   "document": "docs/OUF_STORAGE_MINIPET.md",
   "status": "F1_PASS_WIDE_COMPONENTS_READY_DISCOVERY_ACTIVATION_PENDING",
+  "mcpD129ReleaseContract": {
+    "dateLocal": "2026-12-09",
+    "status": "LOCAL_CANDIDATE_KIT_REVIEW_PENDING",
+    "pullRequest": 143,
+    "baseSchemaVersion": 29,
+    "targetSchemaVersion": 31,
+    "retentionTrigger": "T2_MARKER_WITH_PINNED_D129_EXCEPTION",
+    "t2ResumeCondition": "D126_E2E_THEN_RENUMBER_ABOVE_D129_031",
+    "document": "docs/OUF_MODULE_RELEASE.md#mcp-d-129"
+  },
   "semanticT2R3Windows": {
     "dateLocal": "2026-12-08",
     "decision": "R-081 / D-129",

@@ -68,8 +68,8 @@ COMMON_CI_COORDINATES = ("repository", "workflow", "pullRequest", "runId", "runA
                          "sourceCommit", "sourceTree", "imageName", "imageId")
 CI_COORDINATES = COMMON_CI_COORDINATES + ("manifestSchema",)
 MCP_CI_COORDINATES = COMMON_CI_COORDINATES + ("publisherFormat", "artifactPrefix", "sourceBranch", "publisherCommit", "tag")
-# First T2 retention migration, after the 028–029 train.
-MCP_RETENTION_SCHEMA_VERSION = 31
+# Historical retention floor for T2 and unclassified MCP histories.
+MCP_T2_RETENTION_MIN_SCHEMA = 31
 GATE = ('OUF_APPLICATION_GATE=0; trap "OUF_APPLICATION_GATE=1" USR1; '
         'while [ "$OUF_APPLICATION_GATE" = 0 ]; do sleep 1 & wait "$!"; done; exec "$@"')
 ENTRY = ["/bin/sh", "-c", GATE, "ouf-gated-application"]
@@ -187,12 +187,12 @@ def validate(p):
                 for i, item in enumerate(items, db["version"] + 1)), "INVALID_MIGRATION_LIST")
         require(migration["mode"] == ("dedicated" if items else "none")
                 and (not items or matches(SHA, migration.get("targetSchemaSha256"))), "MIGRATION_MODE_MISMATCH")
-        if p["module"] == "mcp" and db["version"] + len(items) >= MCP_RETENTION_SCHEMA_VERSION:
+        if p["module"] == "mcp" and mcp_retention_required(ci, db["version"], items):
             require("retentionAdmin032" in migration, "RETENTION_PROFILE_REQUIRED")
     if "retentionAdmin032" in migration:
         spec = migration["retentionAdmin032"]
         require(p["module"] == "mcp" and ci.get("publisherFormat") == "acquisition-mcp"
-                and db["version"] + len(items) >= MCP_RETENTION_SCHEMA_VERSION
+                and mcp_retention_required(ci, db["version"], items)
                 and isinstance(spec, dict) and spec.keys() - {"adminUrlEnv", "maintenanceUrlEnv"} == {
                     "functionName", "functionSha256", "sqlSha256", "ownerAclSha256",
                     "adminRole", "maintenanceRole", "maintenanceLogin", "adminPassfile", "maintenancePassfile"}
@@ -609,3 +609,29 @@ def private_profile(profile):
             or any(private_field(row["name"]) for row in delta.get("env", []))
             or any("sha256" in row for row in install.get("binds", []))
             or any(private_field(row["name"]) for row in install.get("env", [])))
+
+
+MCP_T2_SOURCE_BRANCH = "release/d091-t2-mcp"
+MCP_T2_MIGRATIONS = (
+    (30, "1f54d7306bd28614d1cadb812600380c2ae102c9ce807bff63746e2024e38480"),
+    (31, "eb1b417b71d970758666621496a1dc14d3d365b5df9ba537dbbbdc9fb74e81d0"),
+)
+MCP_D129_MIGRATIONS = (
+    (30, "1967fcda39e506d09fac3d3b78565a1daf6eb39d512642541c4a63c182535ccc"),
+    (31, "be8660f6f526943ed6c5bbe0ec718477ad30e5e6945195c6a1c3553efac71319"),
+)
+
+
+def mcp_retention_required(ci, base_version, items):
+    if base_version + len(items) < MCP_T2_RETENTION_MIN_SCHEMA:
+        return False
+    inventory = [(item["version"], item["checksum"]) for item in items]
+    if ci.get("sourceBranch") == MCP_T2_SOURCE_BRANCH or any(row in MCP_T2_MIGRATIONS for row in inventory):
+        return True
+    if base_version >= MCP_T2_RETENTION_MIN_SCHEMA:
+        # Past 031 without T2: the D-129 history (T2 must be renumbered above it).
+        return False
+    # Crossing 031 needs the D-129 publisher pins for 030/031.
+    crossing = [row for row in inventory if row[0] <= MCP_T2_RETENTION_MIN_SCHEMA]
+    return not (ci.get("publisherFormat") == "acquisition-mcp"
+                and crossing == [row for row in MCP_D129_MIGRATIONS if row[0] > base_version])

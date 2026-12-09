@@ -7,7 +7,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import test_module_release_mcp as fixture
 from module_release import operation, retention
-from module_release.contract import Held, digest
+from module_release.contract import Held, digest, validate
 import mandate
 from module_operation import ModuleRelease
 
@@ -147,6 +147,14 @@ class PrivateWorker(RetentionFixture):
 
 
 class Retention(RetentionFixture):
+    def test_t2_profile_requires_valid_retention_admin(self):
+        profile = copy.deepcopy(self.release.p)
+        profile["ci"].update(pullRequest=110, sourceBranch="release/d091-t2-mcp")
+        validate(profile)
+        profile["migration"].pop("retentionAdmin032")
+        with self.assertRaisesRegex(Held, "^RETENTION_PROFILE_REQUIRED$"):
+            validate(profile)
+
     def test_dep_55j_01_owner_and_acl(self):
         """DEP-55J-01 — separate human review, observed function and owner/ACL."""
         with self.assertRaisesRegex(mandate.Held, "EXACT_HUMAN_REVIEW_REQUIRED"):

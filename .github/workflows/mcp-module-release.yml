@@ -84,6 +84,7 @@ jobs:
     outputs:
       digest: ${{ steps.call.outputs.digest }}
       migrations: ${{ steps.call.outputs.migrations }}
+      # The client emits true only for the executor's validated retention review.
       retention: ${{ steps.call.outputs.retention }}
     steps:
       - &client
