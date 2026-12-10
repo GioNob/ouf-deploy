@@ -392,18 +392,18 @@ def stop_scope(row):
 
 
 def origin_preflight(cfg, observe, *, acceptable=None, code="R3_ORIGIN_NOT_OPERATING"):
-    path = cfg["leaseJournal"]
+    path, seconds = cfg["leaseJournal"], observation_seconds(cfg)
     end = time.monotonic() + renewal_wait_seconds(cfg)
     last_renewal_error = None
     while True:
         lease = read(path)
-        if time.monotonic() >= end:
+        if (started := time.monotonic()) >= end:
             break
         if lease_ready(lease):
             try:
-                observation = observe(end)
+                observation = observe(started + seconds)
             except subprocess.TimeoutExpired:
-                break
+                raise Held(code) from None
             except Held as error:
                 if str(error) not in RENEWAL_OBSERVATION_REASONS:
                     raise
@@ -416,12 +416,12 @@ def origin_preflight(cfg, observe, *, acceptable=None, code="R3_ORIGIN_NOT_OPERA
                 except (OSError, ValueError, Held):
                     raise error from None
             else:
-                if time.monotonic() >= end:
-                    break
+                if time.monotonic() >= started + seconds:
+                    raise Held(code)
                 lease = read(path)
-                if time.monotonic() >= end:
-                    break
-                if lease_ready(lease) and (acceptable is None or acceptable(observation)):
+                # Read back the live lease even after the renewal wait expires.
+                ready = lease_ready(lease)
+                if ready and (acceptable is None or acceptable(observation)):
                     return observation
         remaining = end - time.monotonic()
         if remaining <= 0:
@@ -489,3 +489,9 @@ def release_probe_inputs(cfg, custody, root, version, site):
         need(retirement["inputs"] == {"path": inputs["C_R3_INPUTS"],
                                      "sha256": inputs["C_R3_INPUTS_SHA256"]}, "C_R3_ISSUANCE_UNPROVEN")
     return inputs
+
+
+def observation_seconds(cfg):
+    seconds = cfg.get("r3ObservationSeconds", 180)
+    need(type(seconds) is int and 30 <= seconds <= 600, "R3_OBSERVATION_PROFILE")
+    return seconds
