@@ -24,7 +24,13 @@
       "NATIVE_DIAGNOSIS_PRESERVED", "INSTALLED_PROFILE_DESCRIPTOR_CUSTODY"],
     "reviewRound3": ["IDENTICAL_READY_PUBLICATION_RETRY", "LAST_NATIVE_RENEWAL_ERROR_AT_DEADLINE"],
     "reviewRound4": ["RETURN_44_RETIREMENT_IN_A2_PLAN", "ISSUANCE_43_PROVENANCE_RETAINED",
-      "SEMANTIC_81_PAIR_44_45_WRAPPERS"]
+      "SEMANTIC_81_PAIR_44_45_WRAPPERS"],
+    "probeDeadlineFix": {
+      "dateLocal": "2026-12-10",
+      "observedRun": "48495664594",
+      "status": "LOCAL_CANDIDATE_RUNTIME_VERIFICATION_PENDING",
+      "r3ObservationSecondsDefault": 180
+    }
   },
   "semanticT2ExternalHeadAdoption": {
     "dateLocal": "2026-12-08",

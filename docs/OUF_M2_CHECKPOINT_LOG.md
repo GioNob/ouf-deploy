@@ -1331,3 +1331,11 @@ retention. T2 conserva l'obbligo del profilo amministrativo. D-126 rinvia
 T2 a dopo l'E2E. La ripresa richiede migrazioni rinumerate sopra D-129.
 La review del kit e l'applicazione restano pendenti.
 [Contratto operativo](OUF_MODULE_RELEASE.md#mcp-d-129)
+
+## 10 dicembre 2026 · R-081 / D-129 · Timeout della sonda C
+
+Nel run `48495664594` il preflight della sonda C è scaduto nella
+finestra di rinnovo. Il correttivo locale usa `r3ObservationSeconds`
+per ogni osservazione nativa e riserva `r3RenewalWaitSeconds` all'attesa
+di `LEASE_READY` e ai nuovi tentativi. La verifica sul runtime R3
+resta pendente. [Procedura](OUF_SEMANTIC_T2_RELEASE_ANY_ORIGIN.md#ripartire-dopo-uno-stop-senza-effetti)

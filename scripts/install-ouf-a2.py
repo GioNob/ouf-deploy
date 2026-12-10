@@ -110,12 +110,12 @@ def inspect(profile):
                 "environment", "installRoot", "leaseJournal", "socket", "roleCids", "roleTables", "originalProfile",
                 "retainedName", "failedName", "readinessPort", "runbooks", "probe", "queue", "modules"}
     optional = {"successorImage", "nextSuccessorImage", "gateway", "runnerName", "semanticDatabase", "semantic",
-                "semanticBackendAliases", "fingerprintKeyFile", "sourceApiQuota", "semanticT2Base", "r3QuotaBooks", "r3RenewalWaitSeconds"}
+                "semanticBackendAliases", "fingerprintKeyFile", "sourceApiQuota", "semanticT2Base", "r3QuotaBooks", "r3RenewalWaitSeconds", "r3ObservationSeconds"}
     check(required <= set(cfg) <= required | optional and all(type(cfg[k]) is int and cfg[k] > 0 for k in ("repositoryId","environmentId"))
           and type(cfg["readinessPort"]) is int and 0 < cfg["readinessPort"] < 65536, "INSTALL_PROFILE_FIELDS")
-    check(re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", cfg["repository"]) and cfg["branch"]
-          and all(Path(cfg[k]).is_absolute() for k in ("installRoot","leaseJournal","socket")),
-          "INSTALL_PROFILE_BINDINGS")
+    check(type(seconds := cfg.get("r3ObservationSeconds", 180)) is int and 30 <= seconds <= 600, "R3_OBSERVATION_PROFILE")
+    check(re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", cfg["repository"]) and cfg["branch"] and all(
+        Path(cfg[k]).is_absolute() for k in ("installRoot", "leaseJournal", "socket")), "INSTALL_PROFILE_BINDINGS")
     queue = cfg["queue"]
     required_queue = {"container", "socket", "role", "database", "subjectTenants"}
     check(set(queue) in (required_queue, required_queue | {"proof", "proofWaitSeconds"})
