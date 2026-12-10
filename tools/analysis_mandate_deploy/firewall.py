@@ -31,7 +31,7 @@ def match(protocol, field, value):
                       "right": value}}
 
 
-def check_live(table, link, document):
+def check_live(table, link, document, *, fenced=True):
     chains = {}
     rules = {}
     tables = []
@@ -51,9 +51,26 @@ def check_live(table, link, document):
             or set(chains) != {"peers", *hooks} or set(rules) != set(chains)):
         raise ValueError("unexpected D-104 table structure")
     drop = [{"counter": None}, {"drop": None}]
-    if rules["peers"] != [drop] or "hook" in chains["peers"]:
-        raise ValueError("the deny fence has an exception")
     family = "ip" if link.destination.version == 4 else "ip6"
+    peers = [drop]
+    if not fenced:
+        sources = list(map(str, link.sources))
+        source = sources[0] if len(sources) == 1 else {"set": sorted(sources)}
+        peers.insert(0, [
+            {"match": {"op": "==", "left": {"meta": {"key": "iifname"}}, "right": link.interface}},
+            match(family, "saddr", source), {"return": None},
+        ])
+        for rule in rules["peers"]:
+            for expression in rule:
+                criterion = expression.get("match", {})
+                right = criterion.get("right")
+                if isinstance(right, dict) and isinstance(right.get("set"), list):
+                    items = sorted(right["set"])
+                    criterion["right"] = items[0] if len(items) == 1 else {"set": items}
+                    if criterion.get("op") == "in":
+                        criterion["op"] = "=="
+    if rules["peers"] != peers or "hook" in chains["peers"]:
+        raise ValueError("D-104 peers differ from the approved rules")
     target = [match(family, "daddr", str(link.destination)), match("tcp", "dport", link.port)]
     for hook in hooks:
         chain = chains[hook]
@@ -80,11 +97,13 @@ def persist(path, data):
             temp.unlink(missing_ok=True)
 
 
-def fence(operation, name, values, link, path, loader, *, guard=None):
+def fence(operation, name, values, link, path, loader, *, guard=None, authorize_open=None):
     import fcntl
 
     if operation == "close" and guard is None:
         raise ValueError("closing the network requires an approved window")
+    if operation == "open" and authorize_open is None:
+        raise ValueError("opening the network requires a fresh D-131 gate")
     path = private_path(path)
     private_path(path.parent, directory=True)
     loader = Path(loader)
@@ -99,13 +118,39 @@ def fence(operation, name, values, link, path, loader, *, guard=None):
     lock_path = path.parent / f".{path.name}.lock"
     with ExitStack() as stack:
         try:
-            lock = stack.enter_context(lock_path.open("ab" if operation == "close" else "rb"))
+            lock = stack.enter_context(lock_path.open("ab" if operation in {"open", "close"} else "rb"))
         except FileNotFoundError:
-            if operation == "close":
+            if operation in {"open", "close"}:
                 raise
             lock = None
         if lock is not None:
-            fcntl.flock(lock.fileno(), fcntl.LOCK_EX if operation == "close" else fcntl.LOCK_SH)
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX if operation in {"open", "close"} else fcntl.LOCK_SH)
+        if operation == "open":
+            if path.read_bytes() != closed:
+                raise ValueError("the D-104 boot fence must be closed before opening")
+            check_live(table, link, json.loads(nft("--json", "list", "table", "inet", table)))
+            nft("--check", "--file", "-", data=active)
+            current = authorize_open(active)
+            try:
+                current()
+                persist(path, active)
+                nft("--check", "--file", str(loader), timeout=min(NFT_TIMEOUT, current()))
+                nft("--file", "-", data=active, timeout=min(NFT_TIMEOUT, current()))
+                check_live(table, link, json.loads(nft("--json", "list", "table", "inet", table)), fenced=False)
+                current()
+            except BaseException:
+                # If this process is interrupted, the D-131 journal also preserves recovery.
+                try:
+                    persist(path, closed)
+                finally:
+                    nft("--file", "-", data=closed)
+                raise
+            return
+        if operation == "verify-open":
+            if path.read_bytes() != active:
+                raise ValueError("the boot fragment differs from the verified D-104 rules")
+            check_live(table, link, json.loads(nft("--json", "list", "table", "inet", table)), fenced=False)
+            return
         if operation == "close":
             previous = path.read_bytes()
             if previous not in (active, closed):

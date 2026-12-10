@@ -1,5 +1,6 @@
 """D-131 inventory and routing denials, with native readers driven by fixtures."""
 
+import importlib.util
 import json
 from pathlib import Path
 import subprocess
@@ -11,6 +12,7 @@ from unittest.mock import patch
 from tools.analysis_mandate_deploy import authority_absence as evidence
 from tools.analysis_mandate_deploy import authority_inventory as inventory
 from tools.analysis_mandate_deploy import authority_routes as routing
+from tools.analysis_mandate_deploy.startup_references import Startup
 
 
 def docker_row(name, role):
@@ -68,44 +70,89 @@ class InventoryTests(unittest.TestCase):
         with self.assertRaisesRegex(inventory.Denied, "D091_PRESENT_OR_RESTARTABLE"):
             evidence.absence_rows({"lab": {"startupAuthority": False, "authority": authorities}})
 
-    def test_installed_inactive_systemd_service_is_not_omitted_from_startup_inventory(self):
+    def test_inactive_systemd_unit_follows_wrapper_and_environment_file(self):
         service = "private-restart.service"
-        def systemctl(*args, **kwargs):
-            if "list-unit-files" in args:
-                return (service + " disabled disabled\n").encode()
-            if "list-units" in args:
-                return b""
-            self.assertEqual(args[-1], service)
-            return (f"Id={service}\nLoadState=loaded\nNeedDaemonReload=no\n"
-                    "ExecStart={ argv[]=/usr/bin/python /app/entrypoint.py authority ; pid=0 }\n").encode()
-
-        with patch.object(inventory, "command", side_effect=systemctl), \
-                patch.object(inventory, "persistent_files", return_value=[]):
-            _, restartable = inventory.startup_inventory({"startupPaths": [], "a2Profiles": []})
-        self.assertTrue(restartable)
-
-    def test_persistent_start_and_applicable_a2_profile_detect_authority_without_container(self):
         with tempfile.TemporaryDirectory() as root:
-            paths = [Path(root) / name for name in ("schedule", "a2-profile.json")]
-            node = {"startupPaths": [str(paths[0])], "a2Profiles": [str(paths[1])]}
-            with patch.object(inventory, "systemd", return_value=[]):
-                for index, content in enumerate((
-                    b"@reboot python /app/entrypoint.py authority",
-                    b'{"modules":{"gateway-authority":{"dispatchEnabled":false}}}',
-                )):
-                    def read_scope(roots):
-                        return original_reader(roots, defaults=())
+            launcher, env, config = (Path(root) / name for name in ("launch.sh", "runtime.env", "settings"))
+            launcher.write_text("#!/bin/sh\ntrue\n", encoding="utf-8")
+            env.write_text(f"OUF_ANALYSIS_CONFIG={config.as_posix()}\n", encoding="utf-8")
+            config.write_text('{"dispatchEnabled":false}', encoding="utf-8")
 
-                    for path in paths:
-                        path.write_bytes(b"")
-                    paths[index].write_bytes(content)
-                    original_reader = inventory.persistent_files
-                    with patch.object(inventory, "persistent_files", side_effect=read_scope):
-                        _, detected = inventory.startup_inventory(node)
-                    self.assertTrue(detected)
-                paths[1].unlink()
-                with self.assertRaisesRegex(inventory.Denied, "PERSISTENT_ROOT_MISSING"):
-                    list(inventory.persistent_files([str(paths[1])], defaults=()))
+            def systemctl(*args, **kwargs):
+                if "list-unit-files" in args:
+                    return (service + " disabled disabled\n").encode()
+                if "list-units" in args:
+                    return b""
+                self.assertEqual(args[-1], service)
+                return (f"Id={service}\nLoadState=loaded\nNeedDaemonReload=no\n"
+                        f"ExecStart={{ argv[]=sh {launcher.as_posix()} ; ignore_errors=no ; pid=0 }}\n"
+                        f"EnvironmentFiles={env.as_posix()} (ignore_errors=no)\n").encode()
+
+            with patch.object(inventory, "command", side_effect=systemctl), \
+                    patch.object(inventory, "persistent_files", return_value=[]):
+                _, restartable = inventory.startup_inventory({"startupPaths": [], "a2Profiles": []})
+                self.assertTrue(restartable)
+                launcher.unlink()
+                with self.assertRaisesRegex(inventory.Denied, "STARTUP_REFERENCE_UNRESOLVED"):
+                    inventory.startup_inventory({"startupPaths": [], "a2Profiles": []})
+
+    def test_walks_a2_module_references_and_binds_an_indirect_profile_by_digest(self):
+        with tempfile.TemporaryDirectory() as root:
+            owner, module, config = (Path(root) / name for name in ("owner.json", "module.json", "settings"))
+            owner.write_text('{"modules":{"listener":"module.json"}}', encoding="utf-8")
+            module.write_text(json.dumps({"schema": "ouf.module-release.v1", "install": {
+                "env": [{"name": "OUF_ANALYSIS_BATCH_PROFILE", "value": "/inside/settings"}],
+                "binds": [{"source": "settings", "target": "/inside/settings"}]}}), encoding="utf-8")
+            config.write_text('{"runtime":true}', encoding="utf-8")
+            node = {"startupPaths": [], "a2Profiles": [owner.as_posix()]}
+            with patch.object(inventory, "systemd", return_value=[]), \
+                    patch.object(inventory, "persistent_files", return_value=[]):
+                pin, detected = inventory.startup_inventory(node)
+                self.assertFalse(detected)
+                config.write_text('{"dispatchEnabled":false}', encoding="utf-8")
+                new_pin, detected = inventory.startup_inventory(node)
+                self.assertTrue(detected)
+                self.assertNotEqual(new_pin, pin)
+                module.unlink()
+                with self.assertRaisesRegex(inventory.Denied, "STARTUP_REFERENCE_UNRESOLVED"):
+                    inventory.startup_inventory(node)
+
+
+    @unittest.skipUnless(importlib.util.find_spec("yaml"), "requires PyYAML")
+    def test_compose_environment_requires_its_platform_profile_to_resolve(self):
+        with tempfile.TemporaryDirectory() as root:
+            base = Path(root)
+            for declaration in ("{OUF_PLATFORM_PROFILE: missing.json}", "[OUF_PLATFORM_PROFILE=missing.json]",
+                                "[OUF_PLATFORM_PROFILE]", "{OUF_PLATFORM_PROFILE: null}"):
+                with self.subTest(declaration=declaration):
+                    raw = (f"services:\n  listener:\n    working_dir: /{base.name}\n"
+                           f"    environment: {declaration}\n").encode()
+                    with self.assertRaisesRegex(inventory.Denied, "STARTUP_REFERENCE_UNRESOLVED"):
+                        Startup({}, set()).compose(raw, base)
+
+    @unittest.skipUnless(importlib.util.find_spec("yaml"), "requires PyYAML")
+    def test_compose_resolves_platform_profile_through_service_binds(self):
+        with tempfile.TemporaryDirectory() as root:
+            base = Path(root)
+            config = base / "settings"
+            config.mkdir()
+            profile = config / "platform.json"
+            profile.write_bytes(b'{"schema":"ouf.module-release.v1"}')
+            for environment, volumes in (
+                ({"OUF_PLATFORM_PROFILE": "/config/platform.json"},
+                 ["./settings/platform.json:/config/platform.json:ro"]),
+                (["OUF_PLATFORM_PROFILE=platform.json"], ["./settings:/config:ro"]),
+                ({"OUF_PLATFORM_PROFILE": "./platform.json"},
+                 ["./shadowed:/config:ro", {"type": "bind", "source": "./settings/platform.json",
+                                            "target": "/config/platform.json", "read_only": True}]),
+            ):
+                with self.subTest(environment=environment, volumes=volumes):
+                    raw = json.dumps({"services": {"listener": {
+                        "working_dir": "/config", "environment": environment, "volumes": volumes,
+                    }}}).encode()
+                    startup = Startup({}, set())
+                    startup.compose(raw, base)
+                    self.assertEqual(startup.files, {str(profile.resolve()): inventory.sha(profile.read_bytes())})
 
     def test_runtime_changes_are_held_before_any_observation_is_returned(self):
         row = docker_row("listener", "analysis-batch")
@@ -153,6 +200,52 @@ class RoutingTests(unittest.TestCase):
                 routes["routes"] = [route]
                 with self.assertRaisesRegex(inventory.Denied, reason):
                     routing.resolve_routes(routes, {}, spec, {})
+
+    def test_inherited_traffic_split_resolves_destinations_and_never_counts_as_local(self):
+        routes = self.collections()
+        routes["routes"].append({"id": "public", "service_id": "service", "plugin_config_id": "plugins"})
+        routes["services"].append({"id": "service"})
+        plugin = {"traffic-split": {"rules": [{"weighted_upstreams": [{"upstream_id": "split", "weight": 1}]}]}}
+        routes["plugin_configs"].append({"id": "plugins", "plugins": plugin})
+        routes["upstreams"].append({"id": "split", "nodes": {"listener.internal:443": 1}})
+        available = {"listener.internal": {("listener", "address-fixture")}}
+        spec = {"localRoutes": [], "externalTargets": {}}
+        with patch.object(routing, "verify_dns") as dns:
+            routing.resolve_routes(routes, available, spec, {})
+            dns.assert_called_once()
+            with self.assertRaisesRegex(inventory.Denied, "APISIX_ROUTE_UNRESOLVED"):
+                routing.resolve_routes(routes, available, spec | {"localRoutes": ["routes/public"]}, {})
+            routes["upstreams"].clear()
+            with self.assertRaisesRegex(inventory.Denied, "APISIX_MISSING_UPSTREAM"):
+                routing.resolve_routes(routes, available, spec, {})
+
+    def test_unknown_plugin_cannot_make_a_route_appear_local(self):
+        routes = self.collections()
+        routes["routes"].append({"id": "local"})
+        spec = {"localRoutes": ["routes/local"], "externalTargets": {}}
+        for collection in ("routes", "global_rules", "consumers"):
+            with self.subTest(collection=collection):
+                row = {"id": "rule", "username": "rule", "plugins": {"serverless-pre-function": {}}}
+                routes[collection].append(row)
+                with self.assertRaisesRegex(inventory.Denied, "APISIX_FORWARDING_UNRESOLVED"):
+                    routing.resolve_routes(routes, {}, spec, {})
+                routes[collection].pop()
+
+    @unittest.skipUnless(importlib.util.find_spec("yaml"), "requires PyYAML")
+    def test_yaml_failure_is_held_without_echoing_configuration(self):
+        from contextlib import redirect_stdout, redirect_stderr
+        from io import StringIO
+
+        with patch.object(sys, "platform", "linux"), \
+                patch.object(inventory.os, "geteuid", create=True, return_value=0), \
+                patch.object(evidence, "private_path", side_effect=Path), \
+                patch.object(evidence, "read", return_value=b"{}"), patch.object(evidence, "validate_node"), \
+                patch.object(evidence, "collect_node", side_effect=lambda *a, **k:
+                             routing.yaml_document(b"private-secret: [unclosed")), \
+                redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as err:
+            self.assertEqual(evidence.main(["--review-node", "fixture"]), 2)
+        self.assertEqual(json.loads(out.getvalue()), {"status": "HELD", "reason": "APISIX_YAML_INVALID"})
+        self.assertEqual(err.getvalue(), "")
 
     def test_unreachable_admin_or_truncated_routes_are_denied(self):
         proxy = {"State": {"Running": True, "Pid": 1}}

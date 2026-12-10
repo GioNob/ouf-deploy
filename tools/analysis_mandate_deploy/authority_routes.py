@@ -1,4 +1,4 @@
-"""Read APISIX routing and resolve its explicit upstreams within the approved topology."""
+"""Resolve APISIX routing within the approved topology."""
 
 import ipaddress
 import json
@@ -6,11 +6,17 @@ import re
 import sys
 from urllib.parse import urlsplit
 
-from .authority_inventory import MAX_BYTES, command, decode, digest, mounted, read, require
+from .authority_inventory import MAX_BYTES, Denied, command, decode, digest, mounted, read, require
 from .pki import private_path
 
 
-COLLECTIONS = ("routes", "stream_routes", "services", "upstreams", "plugin_configs", "global_rules")
+COLLECTIONS = ("routes", "stream_routes", "services", "upstreams", "plugin_configs",
+               "global_rules", "consumers", "consumer_groups")
+NON_FORWARDING = {
+    "basic-auth", "key-auth", "jwt-auth", "consumer-restriction", "ip-restriction",
+    "limit-conn", "limit-count", "limit-req", "cors", "prometheus", "request-id",
+    "response-rewrite", "proxy-rewrite", "real-ip", "uri-blocker", "fault-injection",
+}
 ADMIN = r"""
 import http.client
 import json
@@ -34,8 +40,11 @@ print(json.dumps(result))
 """
 
 
-def yaml_document(raw):
-    import yaml
+def yaml_document(raw, *, reason="APISIX_YAML_INVALID"):
+    try:
+        import yaml
+    except ImportError:
+        raise Denied(reason) from None
 
     class Loader(yaml.SafeLoader):
         pass
@@ -49,8 +58,13 @@ def yaml_document(raw):
         return result
 
     Loader.add_constructor("tag:yaml.org,2002:map", mapping)
-    document = yaml.load(raw, Loader=Loader)
-    require(isinstance(document, dict), "APISIX_YAML")
+    try:
+        document = yaml.load(raw, Loader=Loader)
+    except (yaml.YAMLError, ValueError, TypeError, OverflowError, RecursionError) as failure:
+        if isinstance(failure, Denied) and reason == "APISIX_YAML_INVALID":
+            raise
+        raise Denied(reason) from None
+    require(isinstance(document, dict), reason)
     return document
 
 
@@ -72,7 +86,8 @@ def admin_collections(spec, row):
         result[collection] = []
         for item in entries:
             value = item["value"]
-            require(isinstance(value, dict) and item["key"].endswith("/" + str(value["id"])),
+            identity = value.get("username") if collection == "consumers" else value.get("id")
+            require(identity is not None and item["key"].endswith("/" + str(identity)),
                     "APISIX_BAD_RESOURCE")
             result[collection].append(value)
     return result
@@ -80,6 +95,11 @@ def admin_collections(spec, row):
 
 def collections(spec, row):
     config = yaml_document(mounted(row, spec["configPath"], readonly=True, since_start=True))
+    require(not any(config.get(key) for key in ("ext-plugin", "wasm", "plugin_attr"))
+            and not any(config.get("apisix", {}).get(key) for key in
+                        ("extra_lua_path", "extra_lua_cpath", "enable_control"))
+            and not any(key.startswith("nginx_config") and "snippet" in str(config[key])
+                        for key in config), "APISIX_FORWARDING_UNRESOLVED")
     deployment = config["deployment"]
     if spec["mode"] == "standalone":
         require(deployment["role"] == "data_plane"
@@ -87,7 +107,7 @@ def collections(spec, row):
         raw = mounted(row, spec["routesPath"], readonly=True, since_start=True)
         require(raw.rstrip().endswith(b"#END"), "APISIX_YAML_INCOMPLETE")
         document = yaml_document(raw)
-        routes = {key: document.get(key, []) or [] for key in COLLECTIONS}
+        routes = {key: document.get(key, []) for key in COLLECTIONS}
     else:
         admin = deployment["admin"]
         require(deployment["role"] == "traditional"
@@ -174,42 +194,84 @@ def verify_dns(proxy, host, expected):
     require(actual == expected, "APISIX_DNS_DRIFT")
 
 
-def indexed(rows):
+def indexed(rows, key="id"):
     require(isinstance(rows, list) and all(isinstance(row, dict) for row in rows), "APISIX_COLLECTION")
     table = {}
     for row in rows:
-        identity = row["id"]
+        identity = row[key]
         require(type(identity) in (str, int) and str(identity) and str(identity) not in table, "APISIX_RESOURCE_ID")
         table[str(identity)] = row
     return table
 
 
 def resolve_routes(routes, available, spec, proxy):
-    tables = {name: indexed(rows) for name, rows in routes.items()}
+    tables = {name: indexed(rows, "username" if name == "consumers" else "id")
+              for name, rows in routes.items()}
     resolved = set()
     observed_local = set()
 
     def upstream(row):
+        require(isinstance(row, dict), "APISIX_FORWARDING_UNRESOLVED")
         if row.get("upstream_id") is not None:
             require(str(row["upstream_id"]) in tables["upstreams"], "APISIX_MISSING_UPSTREAM")
         if "upstream" in row:
             resolved.update(upstream_nodes(row["upstream"], available, spec["externalTargets"], proxy))
         return "upstream" in row or row.get("upstream_id") is not None
 
+    def plugins(row):
+        configured = row.get("plugins", {})
+        require(isinstance(configured, dict) and not any(key in row for key in
+                ("script", "script_id", "filter_func", "plugin_metadata")), "APISIX_FORWARDING_UNRESOLVED")
+        forwards = fallback = default_match = False
+        for name, config in configured.items():
+            require(isinstance(config, dict), "APISIX_FORWARDING_UNRESOLVED")
+            # Even a filtered/disabled branch is inspected. It is part of the approved bundle.
+            if name in NON_FORWARDING:
+                continue
+            require(name == "traffic-split", "APISIX_FORWARDING_UNRESOLVED")
+            rules = config.get("rules")
+            require(isinstance(rules, list) and rules, "APISIX_FORWARDING_UNRESOLVED")
+            for rule in rules:
+                require(isinstance(rule, dict) and isinstance(rule.get("weighted_upstreams"), list)
+                        and rule["weighted_upstreams"], "APISIX_FORWARDING_UNRESOLVED")
+                for branch in rule["weighted_upstreams"]:
+                    require(isinstance(branch, dict) and set(branch) <= {"upstream", "upstream_id", "weight"},
+                            "APISIX_FORWARDING_UNRESOLVED")
+                    explicit = upstream(branch)
+                    require(explicit or "weight" in branch, "APISIX_FORWARDING_UNRESOLVED")
+                    forwards |= explicit
+                    fallback |= not explicit
+                default_match |= not rule.get("match")
+        return forwards, fallback, default_match
+
     for row in tables["upstreams"].values():
         resolved.update(upstream_nodes(row, available, spec["externalTargets"], proxy))
     service_targets = {identity: upstream(row) for identity, row in tables["services"].items()}
+    plugin_targets = {collection: {identity: plugins(row) for identity, row in table.items()}
+                      for collection, table in tables.items() if collection != "upstreams"}
+    inherited = [target for collection in ("global_rules", "consumers", "consumer_groups")
+                 for target in plugin_targets.get(collection, {}).values()]
     for collection in ("routes", "stream_routes"):
         for identity, row in tables[collection].items():
+            base_upstream = upstream(row)
+            targets = [plugin_targets[collection][identity], *inherited]
             if "plugin_config_id" in row:
-                require(str(row["plugin_config_id"]) in tables["plugin_configs"], "APISIX_MISSING_PLUGIN_CONFIG")
-            has_upstream = upstream(row)
+                plugin_config = str(row["plugin_config_id"])
+                require(plugin_config in tables["plugin_configs"], "APISIX_MISSING_PLUGIN_CONFIG")
+                targets.append(plugin_targets["plugin_configs"][plugin_config])
             if "service_id" in row:
                 service = str(row["service_id"])
                 require(service in service_targets, "APISIX_MISSING_SERVICE")
-                has_upstream = has_upstream or service_targets[service]
-            if not has_upstream:
+                base_upstream |= service_targets[service]
+                targets.append(plugin_targets["services"][service])
+            require(base_upstream or not any(fallback for _, fallback, _ in targets),
+                    "APISIX_FORWARDING_UNRESOLVED")
+            forwards = any(forward for forward, _, _ in targets)
+            if not base_upstream and not forwards:
                 observed_local.add(f"{collection}/{identity}")
+            elif not base_upstream:
+                require(any(forward and default for forward, _, default in targets),
+                        "APISIX_FORWARDING_UNRESOLVED")
     require(observed_local == set(spec["localRoutes"]), "APISIX_ROUTE_UNRESOLVED")
     return digest([tables, sorted(resolved)])
 
@@ -218,6 +280,11 @@ def routing_inventory(node, containers):
     result = {}
     for name, spec in node["apisix"].items():
         row = containers[name]
-        routes, config = collections(spec, row)
-        result[name] = digest([config, resolve_routes(routes, endpoints(row, containers), spec, row)])
+        try:
+            routes, config = collections(spec, row)
+            result[name] = digest([config, resolve_routes(routes, endpoints(row, containers), spec, row)])
+        except Denied:
+            raise
+        except (ValueError, KeyError, TypeError, AttributeError, IndexError, OverflowError, RecursionError):
+            raise Denied("APISIX_CONFIGURATION_INVALID") from None
     return result

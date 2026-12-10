@@ -25,11 +25,11 @@ RECEIPT = "ouf.deploy.analysis-mandate.authority-absence.v1"
 OPERATION = "d104-activation"
 TTL = 120
 SCANS = ["docker-all", "systemd", "persistent-starts", "a2-profiles", "apisix"]
-ERRORS = (OSError, ValueError, UnicodeError, KeyError, TypeError, RecursionError, AttributeError,
+ERRORS = (OSError, ValueError, KeyError, TypeError, RuntimeError, AttributeError,
           IndexError, ImportError, subprocess.SubprocessError)
 NODE_FIELDS = {"machineSha256", "bootSha256", "dockerSha256", "startupSha256", "routingSha256", "bundleSha256",
-               "mcp", "authority", "startupAuthority"}
-SHA_FIELDS = NODE_FIELDS - {"mcp", "authority", "startupAuthority"}
+               "mcp", "mcpBatch", "authority", "startupAuthority"}
+SHA_FIELDS = NODE_FIELDS - {"mcp", "mcpBatch", "authority", "startupAuthority"}
 
 
 def pin(value):
@@ -105,7 +105,8 @@ def validate_node(node):
 
 
 def validate_plan(plan):
-    require(fields(plan, {"contract", "profileSha256", "lockFile", "nodes"})
+    require(isinstance(plan, dict)
+            and plan.keys() - {"publication"} == {"contract", "profileSha256", "lockFile", "nodes"}
             and plan["contract"] == PLAN and posix(plan["lockFile"]) and pin(plan["profileSha256"]),
             "ACTIVATION_PLAN")
     nodes = plan["nodes"]
@@ -117,6 +118,9 @@ def validate_plan(plan):
     roles = {item["role"] for node in nodes.values() for item in node["containers"].values()}
     require({"mcp", "apisix", "analysis-batch"} <= roles and any(node["a2Profiles"] for node in nodes.values()),
             "TOPOLOGY_INCOMPLETE")
+    if "publication" in plan:
+        from .activation_window import validate
+        validate(plan["publication"], nodes)
     return plan
 
 
@@ -140,19 +144,20 @@ def locked_window(plan):
         yield
 
 
-def context(plan_path, approval_path, profile_path):
+def context(plan_path, approval_path, profile_path, *, closing=False):
     require(sys.platform == "linux" and os.geteuid() == 0, "ROOT_LINUX_REQUIRED")
     plan = validate_plan(decode(read(private_path(plan_path))))
     profile_raw = read(private_path(profile_path))
     require(sha(profile_raw) == plan["profileSha256"], "PROFILE_DRIFT")
     validate_references(decode(profile_raw), PROFILE_CONTRACT, NAMES)
-    approval.remaining(approval_path, plan_path, plan, OPERATION)
+    if not closing:
+        approval.remaining(approval_path, plan_path, plan, OPERATION)
     return plan
 
 
 def source_pin():
     root = Path(__file__).parent
-    files = ("authority_absence.py", "authority_inventory.py", "authority_routes.py", "approval.py",
+    files = ("authority_absence.py", "authority_inventory.py", "authority_routes.py", "startup_references.py", "approval.py",
              "pki.py", "profile.py", "signing.py")
     return digest([sha(read(root / filename)) for filename in files])
 
@@ -168,8 +173,12 @@ def observe_node(node, reader_pin):
     response = decode(command(
         "ssh", "-F", str(private_path(hop["sshConfig"])), "-T",
         "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "ForwardAgent=no",
-        "-o", "ConnectTimeout=5", hop["host"], remote, data=payload, timeout=85,
+        "-o", "ConnectTimeout=5", hop["host"], remote, data=payload, timeout=85, statuses=(0, 2),
     ))
+    if fields(response, {"status", "reason"}) and response["status"] == "HELD":
+        reason = response["reason"]
+        require(named(reason) and reason.isupper(), "REMOTE_NODE_UNPROVEN")
+        raise Denied(reason)
     require(fields(response, {"readerSha256", "observation"}) and response["readerSha256"] == reader_pin,
             "REMOTE_NODE_UNPROVEN")
     return response["observation"]
@@ -189,6 +198,8 @@ def observations(plan):
             found = row[role]
             require(isinstance(found, dict) and len(found) == expected
                     and all(pin(cid) and pin(value) for cid, value in found.items()), "REPLICA_COVERAGE")
+        require(isinstance(row["mcpBatch"], dict) and row["mcpBatch"].keys() == row["mcp"].keys()
+                and all(pin(value) for value in row["mcpBatch"].values()), "MCP_BATCH_ENV_COVERAGE")
         result[name] = row
     require(source_pin() == reader_pin, "READER_DRIFT")
     return result
@@ -200,6 +211,13 @@ def replica_pins(rows, role):
         require(not (result.keys() & row[role].keys()), "DUPLICATE_REPLICA")
         result.update(row[role])
     return result
+
+
+def check_live_mcp(rows, expected=(), *, enabled):
+    want = digest(sorted(f"{key}={value}" for key, value in expected.items()) if enabled else [])
+    found = replica_pins(rows, "mcpBatch")
+    require(bool(found) and all(value == want for value in found.values()),
+            "MCP_BATCH_ENV_DRIFT" if enabled else "MCP_BATCH_ENV_PRESENT")
 
 
 def absence_rows(rows):

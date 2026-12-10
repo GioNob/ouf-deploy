@@ -168,7 +168,7 @@
   },
   "readyReturn": true,
   "readiness": {
-    "path": "/health/ready",
+    "path": "/health/live",
     "port": "<porta HTTPS privata del listener come intero>",
     "acceptStatus": [
       204

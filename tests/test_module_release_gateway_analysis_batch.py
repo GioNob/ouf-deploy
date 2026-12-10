@@ -29,7 +29,7 @@ class AnalysisBatchInstall(unittest.TestCase):
         self.assertIs(p["readyReturn"], True)
         self.assertEqual(p["ci"]["artifactPrefix"], "gateway-authority-image")
         self.assertEqual(p["gate"]["command"], ["python", "/app/entrypoint.py", "analysis-batch"])
-        self.assertEqual(p["readiness"]["path"], "/health/ready")
+        self.assertEqual(p["readiness"]["path"], "/health/live")
         self.assertEqual(p["readiness"]["acceptStatus"], [204])
         net, = p["networks"].values()
         tls = p["readiness"]["tls"]

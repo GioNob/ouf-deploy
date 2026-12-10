@@ -66,7 +66,7 @@ Inserire ciascun frammento privato nel ruleset caricato al boot con una direttiv
 
 1. **T2 spenta e PKI.** Partire dalle ricevute T2 con l’autorità D-091 a `dispatchEnabled=false` e tutte le repliche MCP a `OUF_ANALYSIS_RUN_ENABLED=false`. Mantenere `batchOptIn=false`. Eseguire `pki prepare`, `pki issue` e `pki verify` per entrambe le identità seguendo la procedura sopra. Riportare i pin `mcpCertSha256` e `authorizationGatewayCertSha256` nei riferimenti privati e verificare SAN, catene e custodia degli altri canali TLS. Verificare che gli ingressi pubblici escludano listener D-104 e servlet privato, compresi prefissi e default backend.
 
-2. **Recinti iniziali e gate SQL.** Bloccare gli avvii batch su tutte le repliche. Generare i due frammenti di diniego, verificarli con `nft --check` e installarli sui rispettivi riceventi con il caricatore nftables del sito. Usare un `include` assoluto per ciascun frammento nel ruleset di boot. Verificare il ruleset completo con `nft --check --file "$D104_BOOT_RULESET"` sul ricevente, poi usare `firewall verify` come sotto per rileggere il diniego persistente e quello vivo. Dopo le migrazioni additive MCP D-104 025–027, verificare l’identità del writer MCP e applicare il gate una sola volta prima di qualsiasi mandato. Conservare la ricevuta e rileggere la definizione. Richiedere `d104_new_analyses_gate = t` e i tre conteggi uguali a 1. Il gate registra i batch preesistenti e impedisce loro di ricevere un mandato. I piani legacy conservano la propria modalità.
+2. **Recinti iniziali e gate SQL.** Bloccare gli avvii batch su tutte le repliche. Generare i due frammenti di diniego, verificarli con `nft --check` e installarli sui rispettivi riceventi con il caricatore nftables del sito. Usare un `include` assoluto per ciascun frammento nel ruleset di boot. Verificare il ruleset completo con `nft --check --file "$D104_BOOT_RULESET"` sul ricevente, poi usare `firewall verify` come sotto per rileggere il diniego persistente e quello vivo. Dopo le migrazioni additive MCP D-104 025–027, verificare l’identità del writer MCP e applicare il gate una sola volta prima di qualsiasi mandato. Conservare la ricevuta e rileggere la definizione. Richiedere `d104_new_analyses_gate = t`. La lettura confronta writer e definizione del gate e prova il diniego su un batch preesistente registrato. Predisporre tale caso sul writer di qualifica. La transazione della sonda termina con rollback. I piani legacy conservano la propria modalità.
 
    ```bash
    python -m tools.analysis_mandate_deploy.profile --profile "$D104_PROFILE" gateway-fence --output "$D104_GATEWAY_FENCE"
@@ -74,7 +74,9 @@ Inserire ciascun frammento privato nel ruleset caricato al boot con una direttiv
    nft --check --file "$D104_GATEWAY_FENCE"
    nft --check --file "$D104_AUTH_FENCE"
    psql "service=$D104_MCP_WRITER" -X -v ON_ERROR_STOP=1 -f ops/d104/new-analyses-only.sql
-   psql "service=$D104_MCP_WRITER" -X -v ON_ERROR_STOP=1 -f ops/d104/read-new-analyses-gate.sql
+   psql "service=$D104_MCP_WRITER" -X -v ON_ERROR_STOP=1 \
+     -v system_identifier="$D104_MCP_SYSTEM_ID" -v database_oid="$D104_MCP_DATABASE_OID" \
+     -f ops/d104/read-new-analyses-gate.sql
    ```
 
 3. **Trasporto e prima installazione.** Usare lo ZIP `gateway-authority-image-<run>` pubblicato dalla CI Gateway qualificata con il quarto comando `analysis-batch`. Predisporre la policy A2 privata `modules.gateway-analysis-batch` e il profilo di trasporto a partire dall’[esempio](../config/module-release/gateway-analysis-batch.example.json). Registrare la policy col bootstrap governato se il modulo o il verificatore sono nuovi. Sostituire tutti i segnaposto con i valori approvati, convertendo porte, tentativi e coordinate CI in interi JSON. Usare la rete privata con IPv4 dedicata e alias nel SAN. Il comando è `python /app/entrypoint.py analysis-batch`. L’unica ENV del profilo di installazione, `OUF_ANALYSIS_BATCH_PROFILE`, punta al JSON Gateway compilato e montato RO. Montare con SHA-256 anche le quattro chiavi di firma e tutti i file TLS del listener e dei quattro canali. Usare file in custodia root leggibili dal servizio non root. Nella policy predisporre `fingerprintKeyFile` per la protezione dei pin nelle ricevute e in `readiness.tls` la CA server e l’identità TLS di sonda in custodia host. La sonda usa il namespace di rete del candidato e verifica il nome nel certificato. Verificare la compatibilità della sonda con il contratto TLS del listener pubblicato.
@@ -88,10 +90,19 @@ Inserire ciascun frammento privato nel ruleset caricato al boot con una direttiv
      -f module=gateway-analysis-batch -f source_run="$IMAGE_RUN" -f source_artifact="$IMAGE_ARTIFACT"
    ```
 
-   Con `batchOptIn=false`, generare il frammento di readiness. Verificarlo con `nft --check` e installarlo sul ricevente Authorization con il caricatore governato del sito, nel ruleset di boot e nel kernel. Il frammento ammette i soli peer Gateway approvati. Lasciare chiuso MCP→Gateway. La prova d’orologio usa il canale `rights` già predisposto.
+   Con `batchOptIn=false`, tenere entrambi i recinti batch in diniego, nel
+   kernel e al boot. Predisporre sul piano di controllo un endpoint
+   Authorization mTLS dedicato, su una coppia indirizzo e porta distinta
+   da quelle dei due listener batch. Esporre solo `GET /health/d104-readiness` con esito
+   204 e verifica della credenziale client di sonda. Il percorso termina
+   nel servizio di readiness. Il JSON privato di sonda contiene `url`
+   HTTPS con quel path e nome nel SAN, `address` privato approvato e
+   percorsi in custodia `ca`, `cert`, `key`. Eseguire la sonda dalla
+   rete di controllo approvata. Il modulo apre una connessione TLS verso
+   il solo endpoint di readiness.
 
    ```bash
-   python -m tools.analysis_mandate_deploy.readiness_acl --profile "$D104_PROFILE" --output "$D104_AUTH_READINESS_ACL"
+   python -m tools.analysis_mandate_deploy.readiness_acl --profile "$D104_PROFILE" --probe "$D104_AUTH_READINESS_PROBE"
    ```
 
    Avviare quindi l’installazione.
@@ -101,7 +112,7 @@ Inserire ciascun frammento privato nel ruleset caricato al boot con una direttiv
      -f module=gateway-analysis-batch
    ```
 
-   Controllare il plan e approvare `apply <digest>` nell’environment protetto al primo tentativo. Conservare `READY`, digest del plan, CID, ID immagine e frame. `GET /health/ready` su HTTPS deve dare 204 dopo handshake verso Authorization e prova d’orologio da `rights`. `GET /health/live` deve dare 204. Verificare l’assenza di porte pubblicate.
+   Controllare il plan e approvare `apply <digest>` nell’environment protetto al primo tentativo. Conservare `READY`, digest del plan, CID, ID immagine e frame. L’installazione recintata usa `GET /health/live` su HTTPS con esito 204. La sonda mTLS Authorization dedicata deve essere positiva. `GET /health/ready` sul listener batch richiede i gate applicativi in fase di attivazione, compresa la verifica d’orologio sul canale `rights`. Verificare l’assenza di porte pubblicate.
 
 4. **Prova del ritorno D-080 prima dell’opt-in.** Alla prima installazione non esiste la terna di immagini predecessore richiesta dal piano di finestra di `firewall close`. Chiudere quindi i due riceventi reinstallando con il caricatore nftables del sito, nel ruleset di boot e nel kernel, gli stessi frammenti di diniego `gateway-fence` e `authorization-fence` del passo 2, già verificati con `nft --check`. `firewall close` con piano e approvazione resta la procedura dei rilasci successivi. Mantenere gli avvii disabilitati in configurazione persistente e drenare o riconciliare il lavoro in volo. Applicare `fence-mcp.sql` sul writer MCP verificato. Usare `firewall verify` per rileggere i recinti vivi e di boot su tutti i riceventi e verificare `d104_batch_fenced = t` da `read-mcp-fence.sql`. Con il ruolo runtime, provare il claim worker e quello legacy sullo stesso ID batch di qualifica e registrare entrambi i dinieghi e zero fallback interattivi. Attendere zero lavoro in volo.
 
@@ -117,7 +128,7 @@ Inserire ciascun frammento privato nel ruleset caricato al boot con una direttiv
      -f module=gateway-analysis-batch -f return_plan="$D104_INSTALL_PLAN"
    ```
 
-   Alla prima installazione il listener non ha un predecessore. Verificare `ROLLED_BACK` sul CID della ricevuta `READY`, fermo, scollegato e conservato in `install.failedName`, con il nome del servizio libero. Il controller `rollback_window.py` verifica il ripristino di tre immagini predecessore e si applica ai rilasci successivi. Nella finestra approvata di ripresa conservare il CID ritirato e riservare un nuovo `install.failedName` libero. Generare con `readiness_acl` come al passo 3, usando un nuovo file di uscita privato. Verificare il frammento e installarlo con lo stesso caricatore nel ruleset di boot e nel kernel. Con MCP→Gateway ancora chiuso, ripetere `module-install` con un nuovo plan.
+   Alla prima installazione il listener non ha un predecessore. Verificare `ROLLED_BACK` sul CID della ricevuta `READY`, fermo, scollegato e conservato in `install.failedName`, con il nome del servizio libero. Il controller `rollback_window.py` verifica il ripristino di tre immagini predecessore e si applica ai rilasci successivi. Nella finestra approvata di ripresa conservare il CID ritirato e riservare un nuovo `install.failedName` libero. Ripetere la sonda mTLS dedicata del passo 3. Con entrambi i recinti batch ancora chiusi, ripetere `module-install` con un nuovo plan.
 
    Dopo il nuovo `READY`, riconciliare lo stato e le revoche sul writer. Reinstallare il frammento `authorization-fence` del passo 2 nel ruleset di boot e nel kernel. Usare `firewall verify` come sotto su entrambi i riceventi, Gateway e Authorization. Solo dopo l’esito positivo di entrambe le verifiche applicare `unfence-mcp.sql` sul writer MCP verificato e rileggere il gate delle nuove analisi. Mantenere bloccati gli avvii fino al passo di attivazione.
 
@@ -143,7 +154,7 @@ Inserire ciascun frammento privato nel ruleset caricato al boot con una direttiv
 
    Applicare al servlet privato i binding e le proprietà `ouf.authorization.analysis-mandate.*` e `server.*` emesse da `profile authorization`. Verificare il datasource del writer Authorization, mTLS e pin. Materializzare la consegna della prova di avvio sul percorso MCP autenticato, con la chiave APISIX coordinata. Raccogliere catture fresche dopo gli apply. Per D-131 emettere una nuova ricevuta sul frame risultante.
 
-   Con `batchOptIn=true`, generare `profile ... authorization-acl` come nella sezione ACL, verificare il frammento e installarlo sul ricevente Authorization nel ruleset di boot e nel kernel con il caricatore del sito. Verificare il collegamento Gateway→Authorization. Aprire **per ultimo MCP→Gateway** pubblicando il frammento `gateway-acl` nel ruleset di boot e nel kernel. Verificare accesso dalle identità attese e diniego da MCP verso Authorization, dagli altri workload e dagli ingressi pubblici. Provare il diniego con catena valida e foglia diversa sulla rete ammessa. Mantenere le deleghe interattive legacy entro 60 secondi.
+   Con `batchOptIn=true`, generare `profile ... authorization-acl` come nella sezione ACL, verificare il frammento e installarlo sul ricevente Authorization nel ruleset di boot e nel kernel con il caricatore del sito. Verificare il collegamento Gateway→Authorization. Per D-131 aprire **per ultimo MCP→Gateway** con `activation_check --before-open`, che completa la rilettura e pubblica il frammento sotto lock. Usare [la procedura D-131](OUF_D131_AUTHORITY_ABSENCE.md) anche per i due giri e la chiusura. Per D-116 con T2 installata resta il percorso governato associato al precheck del JSON effettivo. Verificare accesso dalle identità attese e diniego da MCP verso Authorization, dagli altri workload e dagli ingressi pubblici. Provare il diniego con catena valida e foglia diversa sulla rete ammessa. Mantenere le deleghe interattive legacy entro 60 secondi.
 
 6. **Accettazione D-116.** Richiedere `source.analysis.plan` con `mode=BATCH_V1` e prova HUMAN per una nuova analisi. Verificare un mandato per una sola analisi. Il replay di `issue` con la stessa chiave e analisi conserva l’esito e il mandato esistente anche a stato terminale. La stessa chiave con un’altra analisi è respinta. Sul writer Authorization conservare la prova di emissione, ammissione e stato terminale. Esercitare revoca e scadenza in prove distinte, anche da una seconda replica se presente. Dopo ciascun evento verificare sul writer **zero nuove ammissioni e zero nuove letture di risultati**. `/read` dello **stato** del mandato resta disponibile per riconciliazione. Le GET pubbliche già accettate da Semantic possono terminare (D-104). Con failover o ripristino riaprire solo dopo aver verificato sul writer le revoche confermate e riconciliato le tombstone.
 

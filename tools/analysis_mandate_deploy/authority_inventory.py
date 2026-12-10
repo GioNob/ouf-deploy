@@ -77,12 +77,19 @@ def read(path):
     return raw
 
 
-def command(*argv, data=None, timeout=12):
+def command(*argv, data=None, timeout=12, statuses=(0,), lock_fd=None):
+    env = {"PATH": HOST_PATH, "LC_ALL": "C", "SYSTEMD_COLORS": "0", "SYSTEMD_PAGER": "cat"}
+    descriptors = {}
+    if lock_fd is not None:
+        env["D104_WINDOW_LOCK_FD"] = str(lock_fd)
+        descriptors["pass_fds"] = (lock_fd,)
     result = subprocess.run(
         argv, input=data, stdin=subprocess.DEVNULL if data is None else None,
-        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout, check=True,
-        env={"PATH": HOST_PATH, "LC_ALL": "C", "SYSTEMD_COLORS": "0", "SYSTEMD_PAGER": "cat"},
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout, check=False,
+        env=env, **descriptors,
     )
+    if result.returncode not in statuses:
+        result.check_returncode()
     require(len(result.stdout) <= MAX_BYTES, "INPUT_LIMIT")
     return result.stdout
 
@@ -198,6 +205,14 @@ def inspect_inventory(node, rows):
     return by_name, mcp, found_authority
 
 
+def batch_env_pins(rows, replicas):
+    from .profile import MCP_PREFIX
+
+    return {row["Id"]: digest(sorted(entry for entry in row["Config"]["Env"]
+                                     if entry.partition("=")[0].startswith(MCP_PREFIX)))
+            for row in rows if row["Id"] in replicas}
+
+
 def systemd():
     common = ("systemctl", "--no-legend", "--no-pager", "--plain")
     files = command(*common, "list-unit-files").decode("utf-8").splitlines()
@@ -209,8 +224,10 @@ def systemd():
     require(names and all(not name.startswith("-") for name in names), "SYSTEMD_INVENTORY")
     properties = (
         "Id", "LoadState", "UnitFileState", "FragmentPath", "DropInPaths", "NeedDaemonReload",
+        "WorkingDirectory", "RootDirectory", "RootImage", "ExecSearchPath",
+        "PassEnvironment", "LoadCredential", "LoadCredentialEncrypted", "BindPaths", "BindReadOnlyPaths",
         "ExecStart", "ExecStartPre", "ExecStartPost", "ExecCondition",
-        "ExecReload", "ExecStop", "ExecStopPost", "Environment", "EnvironmentFiles", "Triggers", "Requires", "Wants",
+        "ExecReload", "ExecStop", "ExecStopPost", "Environment", "EnvironmentFiles", "Triggers", "OnFailure", "OnSuccess",
     )
     effective = []
     for name in sorted(names):
@@ -261,11 +278,25 @@ def persistent_files(roots, *, defaults=STARTUP_ROOTS):
         yield from scan(path)
 
 
-def startup_inventory(node):
-    material = [*systemd(), *persistent_files(node["startupPaths"] + node["a2Profiles"])]
-    authority_present = any(AUTHORITY.search(os.fsencode(name)) or AUTHORITY.search(raw)
-                            for name, raw in material)
-    return digest([(name, sha(raw)) for name, raw in material]), authority_present
+def startup_inventory(node, containers=None):
+    from .startup_references import Startup
+
+    try:
+        material = [*systemd(), *persistent_files(node["startupPaths"])]
+        scanner = Startup(containers or {}, {Path(name).name for name, _ in material})
+        for name, raw in material:
+            if not name.startswith("/"):
+                scanner.marker(os.fsencode(name) + b"\n" + raw)
+                scanner.loaded(decode(raw))
+            else:
+                scanner.persistent(name, raw)
+        for name in node["a2Profiles"]:
+            scanner.file(name, Path("/"), "profile")
+    except Denied:
+        raise
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, IndexError, RuntimeError):
+        raise Denied("STARTUP_REFERENCE_UNRESOLVED") from None
+    return digest([[(name, sha(raw)) for name, raw in material], sorted(scanner.files.items())]), scanner.authority
 
 
 def docker_generation(rows):
@@ -325,7 +356,7 @@ def collect_node(node, *, review=False):
             "DOCKER_SWARM_UNSUPPORTED")
     rows = container_inspects()
     containers, mcp, authority = inspect_inventory(node, rows)
-    startup, startup_authority = startup_inventory(node)
+    startup, startup_authority = startup_inventory(node, containers)
     startup_authority |= live_processes(rows, authority)
     routing = routing_inventory(node, containers)
     bundle = digest([(path, sha(raw)) for path, raw in persistent_files(node["bundlePaths"], defaults=())])
@@ -341,4 +372,5 @@ def collect_node(node, *, review=False):
                 "APISIX_DRIFT")
     return {"machineSha256": machine, "bootSha256": boot, "dockerSha256": generation,
             "startupSha256": startup, "routingSha256": digest(routing), "bundleSha256": bundle, "mcp": mcp,
+            "mcpBatch": batch_env_pins(final_rows, mcp),
             "authority": authority, "startupAuthority": startup_authority}, routing

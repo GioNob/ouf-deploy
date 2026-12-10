@@ -26,16 +26,21 @@ esito, orari, etichette logiche, copertura e digest.
 | `nodes` | Oggetto indicizzato per etichetta logica. Una voce per nodo. Esattamente un nodo coordinatore locale. |
 | `nodes.*.machineSha256`, `transport` | SHA-256 di `/etc/machine-id` senza newline. `transport` è `null` in locale. Per un nodo remoto contiene `sshConfig`, `host`, `python`, `checkout`. Usare un alias SSH verso root, configurazione privata e host key fissata. `python` e `checkout` sono percorsi assoluti. Il nodo esegue gli stessi byte del lettore verificati per digest. |
 | `nodes.*.containers` | Oggetto indicizzato per nome effettivo, senza slash iniziale, con `role`, `imageId` e `commandSha256`. Coprire tutti i container dell’Engine. Ruoli `mcp`, `apisix`, `analysis-batch`, `authority`, `other`. `imageId` è il digest Engine completo. `commandSha256` è `authority_inventory.digest([Path, *Args])` dall’inspect, sulla coppia effettiva di Docker. |
-| `nodes.*.startupPaths`, `a2Profiles`, `startupSha256` | Percorsi assoluti per gli avvii di sito e i profili A2 applicabili, più digest del materiale complessivo. Includere gli script eseguiti indirettamente, file `EnvironmentFile`, configurazioni Compose, timer esterni al set standard e i file applicabili di ogni owner A2. Acquisire evidenza indipendente per un nodo senza A2. Il lettore integra i percorsi con unità installate/caricate, drop-in, generatori e directory di avvio standard, cron/at, SysV e configurazione del daemon. |
-| `nodes.*.bundlePaths`, `bundleSha256` | Percorsi assoluti di bundle e plugin APISIX installati e digest dei byte osservati. Obbligatori sui nodi APISIX. Includere gli input di plugin che possono cambiare la destinazione effettiva di una rotta. |
+| `nodes.*.startupPaths`, `a2Profiles`, `startupSha256` | Percorsi assoluti delle radici degli avvii di sito e dei profili A2 applicabili, più digest di sorgenti e riferimenti risolti. Acquisire evidenza indipendente per un nodo senza A2. Il lettore integra le radici con unità installate e caricate, drop-in, generatori, cron/at, SysV e configurazione del daemon. |
+| `nodes.*.bundlePaths`, `bundleSha256` | Percorsi assoluti del bundle APISIX installato e digest dei byte osservati. Obbligatori sui nodi APISIX. |
+| `publication` | Binding aggiuntivi obbligatori per aprire la finestra D-131, descritti sotto. |
 | `nodes.*.apisix` | Oggetto indicizzato per ogni container APISIX dichiarato. Per ciascuno, `mode`, `configPath`, `routingSha256`, `localRoutes`, `externalTargets` e i campi della modalità sotto. |
 
 Il lettore copre un Engine Docker rootful e un manager systemd per nodo.
 Root riconcilia il perimetro con gli owner degli avvii del sito prima di
-approvare il digest. Per avvii indiretti o utente, controlla il contenuto dei
-file e include i relativi percorsi. Un orchestratore o un runtime non coperto
-richiede un lettore qualificato per quel perimetro. La presenza contemporanea
-di più Engine, Swarm, kubelet o conmon blocca la prova.
+approvare il digest. Il lettore segue argv systemd, file d’ambiente,
+wrapper shell statici, riferimenti Compose supportati, moduli A2 e bind
+di configurazione di avvio. Includere le radici degli owner aggiuntivi
+applicabili, compresi gli avvii utente. Riferimenti mancanti, cicli,
+comandi dinamici e formati privi di risolutore producono `HELD`. Un
+orchestratore o runtime aggiuntivo richiede un lettore qualificato.
+La presenza contemporanea di più Engine, Swarm, kubelet o conmon blocca
+la prova.
 
 Per APISIX usare il percorso effettivo `/usr/local/apisix/conf/config.yaml`
 montato RO e PyYAML sui nodi. La modalità `standalone` usa il provider YAML
@@ -46,13 +51,14 @@ a prima dell’avvio. La modalità `admin` legge APISIX traditional con etcd:
 `adminPort` è la porta privata nativa e `adminKeyFile` il file root da cui
 leggere la chiave. Il lettore effettua GET Admin HTTP sul loopback del
 namespace APISIX. Se questa interfaccia di lettura non è disponibile, il gate
-resta `HELD`. Si leggono rotte HTTP e stream, servizi, upstream e plugin
-config/global rules. Una lista incompleta, un riferimento mancante o
-un upstream dinamico o irrisolto blocca il gate.
+resta `HELD`. Si leggono rotte HTTP e stream, servizi, upstream, plugin config, regole
+globali, consumer e gruppi. Il lettore risolve anche gli upstream dichiarati
+da `traffic-split`. Un inoltro dinamico o un plugin che esegue codice senza
+un risolutore qualificato blocca il gate. Gli errori YAML producono un
+codice fisso senza estratti.
 
 `localRoutes` elenca le sole rotte approvate che terminano in APISIX, con
-chiavi `routes/<id>` o `stream_routes/<id>`. Verificare anche la semantica dei
-plugin e degli eventuali inoltri indiretti durante la review del bundle.
+chiavi `routes/<id>` o `stream_routes/<id>`.
 `externalTargets` associa i soli host esterni approvati a `addresses` e
 `ports`, appurandone la proprietà e il ruolo. Il lettore verifica i nomi dal
 resolver del container APISIX tramite il `getent` dell’immagine e confronta
@@ -111,14 +117,83 @@ sola `OUF_ANALYSIS_RUN_ENABLED=false` e tutte le nove ENV batch assenti.
 La ricevuta D-131 dura 120 secondi dall’inizio della lettura e vincola boot,
 generazioni Docker, avvii, profilo, routing, bundle e piano.
 
-Dopo gli apply autorizzati, con Gateway→Authorization verificato e il
-fence MCP→Gateway ancora chiuso, raccogliere nuove catture. In D-131
-emettere una nuova ricevuta e usare immediatamente `activation_check
---before-open`, con gli stessi argomenti di piano, profilo e modalità e
-le catture nuove. L’apertura del sito richiede il codice 0 e
-`D104_FINAL_LIVE_CHECK_OK` sulla rilettura appena eseguita sotto lo stesso
-lock. Aprire MCP→Gateway come operazione successiva, verificando il
-recinto persistente e quello vivo. A ogni drift, lettura fallita o
-scadenza, mantenere o ripristinare il diniego e riqualificare prima
-di una nuova apertura. Conservare il lock anche durante la pubblicazione
-e la verifica del frammento di apertura.
+## Pubblicazione e chiusura D-131
+
+Preparare un piano per il frame attivo con l’oggetto `publication`. I
+digest sono SHA-256 esadecimali e i percorsi sono assoluti.
+
+| Campo | Valore |
+| --- | --- |
+| `runner`, `runnerSha256` | Eseguibile privato dell’owner del sito e digest dei suoi byte. Collega i comandi governati di PKI, ACL Authorization, apply/rilettura dell’opt-in e D-129. |
+| `effectiveProfile` | File privato effettivo del sito, riletto prima della pubblicazione e dopo la chiusura. Conservare una copia immutabile del profilo attivo per `--profile`, con i byte approvati in `profileSha256`. |
+| `closedProfileSha256`, `closedNodes` | Pin del profilo con gli stessi riferimenti e `batchOptIn=false`, e inventario approvato del frame chiuso. Stessi nodi, trasporti, nomi e ruoli. Usare i pin attesi dopo il ripristino per startup, routing e bundle. |
+| `bindingsSha256` | Digest canonico `authority_inventory.digest(values)` dei binding compilati da `profile.resolve` con l’ambiente privato atteso. |
+| `fragment`, `bootRuleset` | Frammento Gateway e ruleset di boot che lo include esplicitamente sul coordinatore ricevente MCP→Gateway. Il frammento iniziale e il kernel devono contenere il diniego. |
+| `writer` | Servizio libpq privato `service`, `systemIdentifier` e `databaseOid` approvati, ultimi due come stringhe decimali. |
+| `d080Receipt`, `d080ReceiptSha256` | Ricevuta privata del ritorno D-080 riuscito per la consegna in apertura e pin dei suoi byte. L’owner riconcilia la prova con le immagini e i binding del frame corrente. |
+| `journal` | Nuovo percorso in directory privata. Conservare journal e piano per il recupero a finestra scaduta. |
+
+L’eseguibile riceve fase e percorso del piano come argomenti, e JSON con
+`phase`, `planSha256` e `frameSha256` su stdin. Eredita il descrittore
+del lock. Restituisce un unico JSON che riecheggia quei tre campi e riporta
+le osservazioni della fase. Ogni difetto di apply o rilettura esce con
+codice diverso da zero.
+
+- `verify-open` rilegge l’effettivo profilo attivo e restituisce
+  `activeProfileSha256`, `batchOptIn=true` e `d080ReceiptSha256`.
+  Attesta immagine governata (`listenerImageGoverned`), le due identità
+  mTLS (`mcpToGatewayMtls`, `gatewayToAuthorizationMtls`), regole
+  Authorization vive e di boot (`authorizationBootAndLiveAcl`),
+  dinieghi di rete (`networkDenials`) e ritorno (`d080Return`), tutti
+  con booleani veri. Esercitare il TLS MCP→Gateway dalla sonda isolata
+  sul ricevente con il recinto batch ancora chiuso. Conservare l’evidenza
+  originale privata. Il controller verifica direttamente il fence Gateway
+  e l’identità del writer, la definizione SQL e il diniego sul batch escluso.
+- `schools` e `second-csv` eseguono ciascuna il relativo giro autorizzato
+  D-129 tramite gli owner applicativi. Restituiscono `csvSha256` e
+  `analysisId` come digest, `mandates=1`, `auditVerified=true` e
+  `csvToGraph=true`. Riutilizzare i riferimenti approvati del piano di
+  prova. Il controller richiede CSV e analisi distinti tra i due giri.
+- `close` ripristina il fence Authorization vivo e di boot, applica
+  con gli owner esistenti il profilo spento, rimuove le ENV batch MCP e
+  disabilita gli avvii persistenti. Drena o riconcilia il lavoro in volo.
+  La fase è ripetibile in recupero e risponde con i soli tre campi comuni.
+- `verify-closed` rilegge il frame risultante e riporta `batchOptIn=false`,
+  `offProfileSha256` e i booleani veri
+  `authorizationBootAndLiveFence`, `authorizationOptInDisabled`,
+  `persistentMcpDisabled`, `drained`, `batchClaimsDenied`,
+  `legacyClaimsDenied`, `noInteractiveFallback`. Il controller rilegge
+  anche il profilo spento, l’assenza di autorità, le ENV MCP e il recinto
+  Gateway. Il ripristino SQL e la sua lettura precedono i tentativi di claim.
+
+Dopo gli apply, con Gateway→Authorization qualificato e MCP→Gateway ancora
+recintato, raccogliere le catture MCP attive e una ricevuta D-131 per quel
+piano. Nella stessa shell radice, con `d104_scope` che indica piano e
+profilo attivi e con il lock ancora acquisito, eseguire:
+
+```bash
+python3 -m tools.analysis_mandate_deploy.activation_check "${d104_scope[@]}" \
+  "${d104_mcp[@]}" --authority-absence-evidence "$D104_ABSENCE_RECEIPT" --before-open
+python3 -m tools.analysis_mandate_deploy.activation_check "${d104_scope[@]}" --next-csv
+python3 -m tools.analysis_mandate_deploy.activation_check "${d104_scope[@]}" --next-csv
+```
+
+Usare una sequenza che si ferma al primo errore. `--before-open` confronta
+le nove ENV batch attese su ogni replica con il frame reale, richiede
+`OUF_ANALYSIS_RUN_ENABLED=false`, ripete l’inventario sotto lock e lega
+ricevuta di assenza, gate, digest del frame e byte nftables. Il caricatore
+consuma la verifica nel journal e rilegge boot e kernel prima di emettere
+`D104_FINAL_LIVE_CHECK_OK`. Il primo `--next-csv` riuscito restituisce
+`D129_FIRST_CSV_VERIFIED`. Il secondo CSV verificato e la chiusura riletta
+producono `D104_WINDOW_CLOSED` con codice `0`. Se `--next-csv` chiude la
+finestra perché manca un binding, restituisce `D104_WINDOW_CLOSED_INCOMPLETE`
+con codice `2` e registra la ricevuta `CLOSED` con motivo `BINDINGS_MISSING`.
+Un gate fallito avvia la stessa chiusura e restituisce `HELD`. Il journal
+conserva la ricevuta con digest ed esito `CLOSED` o `CLOSURE_HELD`.
+
+In caso di interruzione o `CLOSURE_HELD`, acquisire lo stesso lock ed
+eseguire `activation_check "${d104_scope[@]}" --close`. La chiusura resta
+eseguibile dopo la scadenza dell’approvazione sul journal di quel piano.
+`--close` restituisce `D104_WINDOW_CLOSED` con codice `0` dopo la chiusura
+verificata. Per attestare il completamento dei due CSV, verificare la
+ricevuta `CLOSED` con motivo `TWO_CSV_COMPLETE`.

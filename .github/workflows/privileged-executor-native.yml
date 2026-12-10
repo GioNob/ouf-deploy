@@ -4,6 +4,16 @@ on:
     paths:
       - 'tools/privileged_executor/**'
       - 'tools/module_release/**'
+      - 'tools/analysis_mandate_deploy/**'
+      - 'tools/platform_restart/**'
+      - 'scripts/platform-restart.py'
+      - 'ops/d104/**'
+      - 'profiles/analysis-mandate-d104/**'
+      - 'docs/OUF_D104_MANDATE_INSTALLATION.md'
+      - 'docs/OUF_D131_AUTHORITY_ABSENCE.md'
+      - 'tests/test_analysis_mandate_deploy.py'
+      - 'tests/test_d104_authority_inventory.py'
+      - '.github/workflows/gateway-analysis-batch-module-release.yml'
       - 'scripts/ouf-a2-executor'
       - 'scripts/install-ouf-a2.py'
       - 'scripts/pin-semantic-t2-a2.py'
@@ -53,6 +63,20 @@ on:
 permissions:
   contents: read
 jobs:
+  d104:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Exercise D-116 and D-131 prechecks, publication and denials
+        run: |
+          set -euo pipefail
+          python -m pip install PyYAML==6.0.2
+          for suite in test_analysis_mandate_deploy.py test_d104_authority_inventory.py; do
+            D104_POSTGRES_FIXTURE=1 python -B -m unittest discover -s tests -p "$suite" -v
+          done
   native:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
