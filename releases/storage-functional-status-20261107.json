@@ -12,6 +12,11 @@
     "document": "docs/OUF_D131_AUTHORITY_ABSENCE.md",
     "scope": "D129_TWO_CSV",
     "siteOptIn": "HELD",
+    "m8RetainedPredecessors": {
+      "finding": "B-3",
+      "status": "LOCAL_CANDIDATE_SITE_PROOF_PENDING",
+      "fixtureFrames": ["11e", "15", "19b"]
+    },
     "d104BridgeFence": {
       "deployReview": 312,
       "finding": "B-2",
