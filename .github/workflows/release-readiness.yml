@@ -14,5 +14,13 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Restore full checkout
+        shell: bash
+        run: |
+          if ! git sparse-checkout disable ||
+             [[ ! -f scripts/read-release-readiness.py ]]; then
+            echo 'HELD RUNNER_SPARSE_CHECKOUT' >&2
+            exit 2
+          fi
       - name: Read installation readiness without raw configuration
         run: python3 scripts/read-release-readiness.py

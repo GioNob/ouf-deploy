@@ -11,6 +11,14 @@ jobs:
     timeout-minutes: 12
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Restore full checkout
+        shell: bash
+        run: |
+          if ! git sparse-checkout disable ||
+             [[ ! -f scripts/audit-source-revision-images.py ]]; then
+            echo 'HELD RUNNER_SPARSE_CHECKOUT' >&2
+            exit 2
+          fi
       - name: Reserve a persistent private runner staging directory
         env:
           OUF_PACKAGE_DIRECTORY: ${{ runner.workspace }}/ouf-source-revision-${{ github.run_id }}

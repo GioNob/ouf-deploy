@@ -17,6 +17,14 @@ jobs:
         with:
           ref: 37ff0eebcc5e100877f357ba791fe662b2deb508
           persist-credentials: false
+      - name: Restore full checkout
+        shell: bash
+        run: |
+          if ! git sparse-checkout disable ||
+             [[ ! -f scripts/verify-durable-v11-package.py ]]; then
+            echo 'HELD RUNNER_SPARSE_CHECKOUT' >&2
+            exit 2
+          fi
       - name: Stage immutable package in a new private directory; verify eight original publisher subjects
         env:
           GH_TOKEN: ${{ github.token }}

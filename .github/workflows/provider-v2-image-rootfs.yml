@@ -11,6 +11,14 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Restore full checkout
+        shell: bash
+        run: |
+          if ! git sparse-checkout disable ||
+             [[ ! -f tools/semantic_image_rootfs/read_provider_engine_source.py ]]; then
+            echo 'HELD RUNNER_SPARSE_CHECKOUT' >&2
+            exit 2
+          fi
       - name: Read engine public build identity; no container operations
         run: /usr/bin/python3.13 -I -B tools/semantic_image_rootfs/read_provider_engine_source.py
   offline-rootfs:

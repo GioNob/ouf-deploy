@@ -22,5 +22,13 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Restore full checkout
+        shell: bash
+        run: |
+          if ! git sparse-checkout disable ||
+             [[ ! -f tools/semantic_target_review/try_current_r9_transition.py ]]; then
+            echo 'HELD RUNNER_SPARSE_CHECKOUT' >&2
+            exit 2
+          fi
       - name: Exact hash verified read only; report if operator sudo is required
         run: python3 tools/semantic_target_review/try_current_r9_transition.py

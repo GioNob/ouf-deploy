@@ -9,5 +9,13 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
+      - name: Restore full checkout
+        shell: bash
+        run: |
+          if ! git sparse-checkout disable ||
+             [[ ! -f scripts/provider-role-artifact-plan.py ]]; then
+            echo 'HELD RUNNER_SPARSE_CHECKOUT' >&2
+            exit 2
+          fi
       - name: Read exact existing archives without Docker import or lifecycle operation
         run: /usr/bin/python3 -I -B scripts/provider-role-artifact-plan.py

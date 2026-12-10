@@ -19,5 +19,13 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Restore full checkout
+        shell: bash
+        run: |
+          if ! git sparse-checkout disable ||
+             [[ ! -f tools/semantic_java_trust/candidate_roots.py ]]; then
+            echo 'HELD RUNNER_SPARSE_CHECKOUT' >&2
+            exit 2
+          fi
       - name: Public cacerts from the exact signed archive, no import or image execution
         run: python3 tools/semantic_java_trust/candidate_roots.py
