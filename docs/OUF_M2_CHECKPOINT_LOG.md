@@ -1330,3 +1330,11 @@ le configurazioni effettive di tutte le repliche D-091 oppure una ricevuta
 d?assenza legata al piano di laboratorio. La finestra richiede una nuova
 lettura prima dell?apertura MCP?Gateway. La prova sul VPS e i due giri
 CSV D-129 restano da eseguire. [Procedura](OUF_D131_AUTHORITY_ABSENCE.md)
+
+## 10 dicembre 2026 · D-104 · Deploy #312 B-2
+
+Il candidato fix4 applica e verifica le tabelle `inet` e `bridge` per ogni
+ricevente. Il ripristino dopo un errore di apertura riapplica la coppia in
+modalità di diniego. La verifica locale copre IPv4, IPv6 e il rifiuto di
+una coppia incoerente. La prova di diniego sul sito resta al kit #18.
+[Runbook D-104](OUF_D104_MANDATE_INSTALLATION.md#acl-dei-due-ricevitori)

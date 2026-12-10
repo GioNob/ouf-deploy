@@ -11,7 +11,7 @@ import tempfile
 
 from .approval import remaining
 from .pki import private_path
-from .profile import LINKS, acl, load, resolve, table_name
+from .profile import LINKS, acl, acl_tables, load, resolve, table_name
 from .rollback_window import validate
 
 
@@ -31,53 +31,80 @@ def match(protocol, field, value):
                       "right": value}}
 
 
+def normalize_expression(expression):
+    if not isinstance(expression, dict):
+        return expression
+    counter = expression.get("counter")
+    if expression.keys() == {"counter"} and isinstance(counter, dict) and counter.keys() == {"packets", "bytes"}:
+        return {"counter": None}
+
+    criterion = expression.get("match")
+    if isinstance(criterion, dict) and criterion.get("op") in ("==", "in"):
+        left = criterion.get("left")
+        right = criterion.get("right")
+        if (left in ({"payload": {"protocol": "ip", "field": "saddr"}},
+                     {"payload": {"protocol": "ip6", "field": "saddr"}})
+                and isinstance(right, dict) and right.keys() == {"set"}
+                and isinstance(right["set"], list) and all(isinstance(item, str) for item in right["set"])):
+            items = sorted(right["set"])
+            source = items[0] if len(items) == 1 else {"set": items}
+            return expression | {"match": criterion | {"op": "==", "right": source}}
+    return expression
+
+
 def check_live(table, link, document, *, fenced=True):
-    chains = {}
-    rules = {}
-    tables = []
+    tables = acl_tables(table)
+    objects = {(family, name): {"table": [], "chain": [], "rule": []} for family, name, _, _ in tables}
     for entry in document["nftables"]:
-        if "table" in entry:
-            tables.append(entry["table"])
-        if "chain" in entry:
-            item = entry["chain"]
-            chains[item["name"]] = item
-        if "rule" in entry:
-            rule = entry["rule"]
-            expressions = [{"counter": None} if "counter" in expression else expression
-                           for expression in rule["expr"]]
-            rules.setdefault(rule["chain"], []).append(expressions)
-    hooks = ("input", "forward", "output")
-    if (len(tables) != 1 or tables[0]["name"] != table or tables[0]["family"] != "inet"
-            or set(chains) != {"peers", *hooks} or set(rules) != set(chains)):
-        raise ValueError("unexpected D-104 table structure")
+        if len(entry) != 1:
+            raise ValueError("unexpected D-104 table structure")
+        (kind, item), = entry.items()
+        if kind == "metainfo":
+            continue
+        identity = (item.get("family"), item.get("name" if kind == "table" else "table"))
+        if identity not in objects or kind not in objects[identity]:
+            raise ValueError("unexpected D-104 table structure")
+        objects[identity][kind].append(item)
+
     drop = [{"counter": None}, {"drop": None}]
-    family = "ip" if link.destination.version == 4 else "ip6"
-    peers = [drop]
-    if not fenced:
-        sources = list(map(str, link.sources))
-        source = sources[0] if len(sources) == 1 else {"set": sorted(sources)}
-        peers.insert(0, [
-            {"match": {"op": "==", "left": {"meta": {"key": "iifname"}}, "right": link.interface}},
-            match(family, "saddr", source), {"return": None},
-        ])
-        for rule in rules["peers"]:
-            for expression in rule:
-                criterion = expression.get("match", {})
-                right = criterion.get("right")
-                if isinstance(right, dict) and isinstance(right.get("set"), list):
-                    items = sorted(right["set"])
-                    criterion["right"] = items[0] if len(items) == 1 else {"set": items}
-                    if criterion.get("op") == "in":
-                        criterion["op"] = "=="
-    if rules["peers"] != peers or "hook" in chains["peers"]:
-        raise ValueError("D-104 peers differ from the approved rules")
-    target = [match(family, "daddr", str(link.destination)), match("tcp", "dport", link.port)]
-    for hook in hooks:
-        chain = chains[hook]
-        decision = drop if hook == "output" else [{"jump": {"target": "peers"}}]
-        if ((chain.get("type"), chain.get("hook"), chain.get("prio"), chain.get("policy"))
-                != ("filter", hook, -5, "accept") or rules[hook] != [target + decision]):
-            raise ValueError("live D-104 deny rules differ from the plan")
+    protocol = "ip" if link.destination.version == 4 else "ip6"
+    target = [match(protocol, "daddr", str(link.destination)), match("tcp", "dport", link.port)]
+    sources = sorted(map(str, link.sources))
+    source = sources[0] if len(sources) == 1 else {"set": sources}
+
+    for family, name, hooks, interface_key in tables:
+        items = objects[(family, name)]
+        chains = {item["name"]: {key: value for key, value in item.items()
+                                 if key not in {"family", "table", "name", "handle", "comment"}}
+                  for item in items["chain"]}
+        rules = {}
+        for rule in items["rule"]:
+            rules.setdefault(rule["chain"], []).append([normalize_expression(expr) for expr in rule["expr"]])
+        if (len(items["table"]) != 1 or "flags" in items["table"][0]
+                or len(items["chain"]) != len(chains) or set(chains) != {"peers", *hooks}
+                or set(rules) != set(chains)):
+            raise ValueError("unexpected D-104 table structure")
+
+        peers = [drop]
+        if not fenced:
+            peers.insert(0, [
+                {"match": {"op": "==", "left": {"meta": {"key": interface_key}}, "right": link.interface}},
+                match(protocol, "saddr", source), {"return": None},
+            ])
+        if rules["peers"] != peers or chains["peers"]:
+            raise ValueError("D-104 peers differ from the approved rules")
+        for hook in hooks:
+            decision = drop if hook == "output" else [{"jump": {"target": "peers"}}]
+            expected_chain = {"type": "filter", "hook": hook, "prio": -5, "policy": "accept"}
+            if chains[hook] != expected_chain or rules[hook] != [target + decision]:
+                raise ValueError("live D-104 deny rules differ from the plan")
+
+
+def read_live(table, link, *, fenced=True):
+    entries = []
+    for family, name, _, _ in acl_tables(table):
+        entries.extend(json.loads(nft("--json", "list", "table", family, name))["nftables"])
+    check_live(table, link, {"nftables": entries}, fenced=fenced)
 
 
 def persist(path, data):
@@ -128,7 +155,7 @@ def fence(operation, name, values, link, path, loader, *, guard=None, authorize_
         if operation == "open":
             if path.read_bytes() != closed:
                 raise ValueError("the D-104 boot fence must be closed before opening")
-            check_live(table, link, json.loads(nft("--json", "list", "table", "inet", table)))
+            read_live(table, link)
             nft("--check", "--file", "-", data=active)
             current = authorize_open(active)
             try:
@@ -136,7 +163,7 @@ def fence(operation, name, values, link, path, loader, *, guard=None, authorize_
                 persist(path, active)
                 nft("--check", "--file", str(loader), timeout=min(NFT_TIMEOUT, current()))
                 nft("--file", "-", data=active, timeout=min(NFT_TIMEOUT, current()))
-                check_live(table, link, json.loads(nft("--json", "list", "table", "inet", table)), fenced=False)
+                read_live(table, link, fenced=False)
                 current()
             except BaseException:
                 # If this process is interrupted, the D-131 journal also preserves recovery.
@@ -144,12 +171,13 @@ def fence(operation, name, values, link, path, loader, *, guard=None, authorize_
                     persist(path, closed)
                 finally:
                     nft("--file", "-", data=closed)
+                    read_live(table, link)
                 raise
             return
         if operation == "verify-open":
             if path.read_bytes() != active:
                 raise ValueError("the boot fragment differs from the verified D-104 rules")
-            check_live(table, link, json.loads(nft("--json", "list", "table", "inet", table)), fenced=False)
+            read_live(table, link, fenced=False)
             return
         if operation == "close":
             previous = path.read_bytes()
@@ -164,7 +192,7 @@ def fence(operation, name, values, link, path, loader, *, guard=None, authorize_
             guard()
         if path.read_bytes() != closed:
             raise ValueError("the boot fragment does not contain the D-104 deny fence")
-        check_live(table, link, json.loads(nft("--json", "list", "table", "inet", table)))
+        read_live(table, link)
         if lock is None and lock_path.exists():
             raise ValueError("the D-104 fragment lock appeared during verification")
 

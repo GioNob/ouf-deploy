@@ -11,7 +11,14 @@
     "status": "LOCAL_CANDIDATE_SITE_PROOF_PENDING",
     "document": "docs/OUF_D131_AUTHORITY_ABSENCE.md",
     "scope": "D129_TWO_CSV",
-    "siteOptIn": "HELD"
+    "siteOptIn": "HELD",
+    "d104BridgeFence": {
+      "deployReview": 312,
+      "finding": "B-2",
+      "status": "LOCAL_CANDIDATE_SITE_PROOF_PENDING",
+      "document": "docs/OUF_D104_MANDATE_INSTALLATION.md",
+      "siteProofKit": 18
+    }
   },
   "semanticT2R3Windows": {
     "dateLocal": "2026-12-08",

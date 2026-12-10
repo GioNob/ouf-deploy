@@ -9,6 +9,11 @@ giri D-129. Restano da qualificare lettore e consegna sul sito. L?opt-in
 del laboratorio resta `HELD` fino alla prova di sito.
 [Procedura](OUF_D131_AUTHORITY_ABSENCE.md)
 
+Il candidato fix4 di Deploy #312 aggiunge il recinto `bridge` a D-104 per
+il traffico sulla stessa bridge. Apertura e chiusura applicano insieme le
+tabelle `inet` e `bridge`. La prova di diniego sul sito resta al kit #18.
+[Runbook D-104](OUF_D104_MANDATE_INSTALLATION.md#acl-dei-due-ricevitori)
+
 ## Sprint 03 · R-081 / D-129
 
 Il candidato locale A2 gestisce il rinnovo del lease nei plan di stop e

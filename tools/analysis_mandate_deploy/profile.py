@@ -224,23 +224,34 @@ def table_name(name, installation):
     return f"ouf_d104_{name}_" + hashlib.sha256(installation.encode("ascii")).hexdigest()[:16]
 
 
+def acl_tables(table):
+    return (
+        ("inet", table, ("input", "forward", "output"), "iifname"),
+        ("bridge", f"{table}_bridge", ("forward",), "ibrname"),
+    )
+
+
 def acl(name, link, installation, fenced):
     family = "ip" if link.destination.version == 4 else "ip6"
     target = f"{family} daddr {link.destination} tcp dport {link.port}"
     sources = ", ".join(map(str, link.sources))
     table = table_name(name, installation)
-    # Each file is a complete transaction, compatible with first install and replacement.
-    lines = [f"add table inet {table}", f"delete table inet {table}", f"table inet {table} {{",
-             "  chain peers {"]
-    if not fenced:
-        lines.append(f'    iifname "{link.interface}" {family} saddr {{ {sources} }} return')
-    lines.extend(["    counter drop", "  }"])
-    for hook in ("input", "forward", "output"):
-        decision = "counter drop" if hook == "output" else "jump peers"
-        lines.extend([f"  chain {hook} {{",
-                      f"    type filter hook {hook} priority -5; policy accept;",
-                      f"    {target} {decision}", "  }"])
-    return "\n".join([*lines, "}", ""])
+    # One transaction replaces both families, including on first install.
+    lines = []
+    for nft_family, nft_table, hooks, interface_key in acl_tables(table):
+        qualified = f"{nft_family} {nft_table}"
+        lines.extend([f"add table {qualified}", f"delete table {qualified}", f"table {qualified} {{",
+                      "  chain peers {"])
+        if not fenced:
+            lines.append(f'    meta {interface_key} "{link.interface}" {family} saddr {{ {sources} }} return')
+        lines.extend(["    counter drop", "  }"])
+        for hook in hooks:
+            decision = "counter drop" if hook == "output" else "jump peers"
+            lines.extend([f"  chain {hook} {{",
+                          f"    type filter hook {hook} priority -5; policy accept;",
+                          f"    {target} {decision}", "  }"])
+        lines.append("}")
+    return "\n".join([*lines, ""])
 
 
 def write_private(output, content):

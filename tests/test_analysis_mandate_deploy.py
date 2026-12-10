@@ -157,16 +157,37 @@ class ProfileTests(unittest.TestCase):
 
     def test_acl_allows_exact_source_interface_destination_and_port(self):
         vals, links = profile.resolve(self.config, self.env)
-        for name, peer, destination in (("gateway", addr(1), addr(2)), ("authorization", addr(2), addr(3))):
-            link = links[name]
-            active = profile.acl(name, link, vals["installationId"], False)
-            closed = profile.acl(name, link, vals["installationId"], True)
-            self.assertIn(f'iifname "{link.interface}" ip saddr {{ {peer} }} return', active)
-            self.assertNotIn("saddr", closed)
-            for mode in (active, closed):
-                self.assertEqual(mode.count(f"ip daddr {destination} tcp dport {link.port}"), 3)
-                self.assertIn(f"ip daddr {destination} tcp dport {link.port} counter drop", mode)
-                self.assertNotIn("flush ruleset", mode)
+        links["ipv6"] = profile.Link(ip_address("fd00::3"), tuple(map(ip_address, ("fd00::1", "fd00::2"))),
+                                     "edge-v6", 8443)
+        for name, link in links.items():
+            protocol = "ip" if link.destination.version == 4 else "ip6"
+            target = f"{protocol} daddr {link.destination} tcp dport {link.port}"
+            sources = ", ".join(map(str, link.sources))
+            table = profile.table_name(name, vals["installationId"])
+            for fenced in (True, False):
+                with self.subTest(name=name, fenced=fenced):
+                    rules = profile.acl(name, link, vals["installationId"], fenced)
+                    inet, bridge = rules.split("add table bridge ", 1)
+                    bridge = "add table bridge " + bridge
+                    for family, fragment, name_suffix, hooks, interface_key in (
+                        ("inet", inet, "", ("input", "forward", "output"), "iifname"),
+                        ("bridge", bridge, "_bridge", ("forward",), "ibrname"),
+                    ):
+                        qualified = f"{family} {table}{name_suffix}"
+                        self.assertTrue(fragment.startswith(
+                            f"add table {qualified}\ndelete table {qualified}\ntable {qualified} {{\n"))
+                        self.assertEqual(fragment.count("type filter hook"), len(hooks))
+                        self.assertEqual(fragment.count(target), len(hooks))
+                        peers = "" if fenced else (
+                            f'    meta {interface_key} "{link.interface}" {protocol} saddr {{ {sources} }} return\n')
+                        self.assertIn(f"  chain peers {{\n{peers}    counter drop\n  }}\n", fragment)
+                        for hook in hooks:
+                            verdict = "counter drop" if hook == "output" else "jump peers"
+                            self.assertIn(f"  chain {hook} {{\n"
+                                          f"    type filter hook {hook} priority -5; policy accept;\n"
+                                          f"    {target} {verdict}\n  }}\n", fragment)
+                    self.assertNotIn("flush ruleset", rules)
+
 
     def test_readiness_requires_a_distinct_endpoint_and_off_acl_denies_both_links(self):
         self.assertIs(self.config["batchOptIn"], False)
@@ -605,40 +626,88 @@ class GateSqlTests(unittest.TestCase):
 
 
 class FirewallTests(unittest.TestCase):
-    def receipt(self, table, link):
+    def table_receipt(self, table, link, family, *, fenced=True):
+        name = table if family == "inet" else f"{table}_bridge"
+        identity = {"family": family, "table": name}
         drop = [{"counter": {"packets": 8, "bytes": 12}}, {"drop": None}]
-        chain = {"name": "peers"}
-        result = [{"table": {"name": table, "family": "inet"}}, {"chain": chain},
-                  {"rule": {"chain": "peers", "expr": drop}}]
-        for name in ("input", "forward", "output"):
-            target = [firewall.match("ip", "daddr", str(link.destination)),
+        protocol = "ip" if link.destination.version == 4 else "ip6"
+        result = [{"metainfo": {"json_schema_version": 1}},
+                  {"table": {"name": name, "family": family, "handle": 1}},
+                  {"chain": identity | {"name": "peers", "handle": 2}}]
+        if not fenced:
+            key = "iifname" if family == "inet" else "ibrname"
+            source = firewall.match(protocol, "saddr", {"set": list(map(str, reversed(link.sources)))})
+            source["match"]["op"] = "in"
+            result.append({"rule": identity | {"chain": "peers", "expr": [
+                {"match": {"op": "==", "left": {"meta": {"key": key}}, "right": link.interface}},
+                source, {"return": None},
+            ]}})
+        result.append({"rule": identity | {"chain": "peers", "expr": drop}})
+        hooks = ("input", "forward", "output") if family == "inet" else ("forward",)
+        for hook in hooks:
+            target = [firewall.match(protocol, "daddr", str(link.destination)),
                       firewall.match("tcp", "dport", link.port)]
-            target += drop if name == "output" else [{"jump": {"target": "peers"}}]
-            result += [{"chain": {"name": name, "hook": name, "type": "filter", "prio": -5, "policy": "accept"}},
-                       {"rule": {"chain": name, "expr": target}}]
+            target += drop if hook == "output" else [{"jump": {"target": "peers"}}]
+            result += [{"chain": identity | {"name": hook, "hook": hook, "type": "filter", "prio": -5,
+                                             "policy": "accept"}},
+                       {"rule": identity | {"chain": hook, "expr": target}}]
         return {"nftables": result}
 
-    def test_readback_rejects_missing_or_modified_rules(self):
-        config, env = fixture()
-        vals, links = profile.resolve(config, env)
+    def test_readback_verifies_closed_and_open_ipv4_and_ipv6(self):
+        for link in (
+            profile.Link(ip_address(addr(2)), (ip_address(addr(1)),), "edge-v4", 443),
+            profile.Link(ip_address("fd00::3"), tuple(map(ip_address, ("fd00::1", "fd00::2"))), "edge-v6", 8443),
+        ):
+            for fenced in (True, False):
+                with self.subTest(version=link.destination.version, fenced=fenced):
+                    inet = self.table_receipt("test", link, "inet", fenced=fenced)
+                    bridge = self.table_receipt("test", link, "bridge", fenced=fenced)
+                    firewall.check_live("test", link, {"nftables": inet["nftables"] + bridge["nftables"]},
+                                        fenced=fenced)
+
+    def test_readback_rejects_missing_or_modified_inet_rules(self):
+        vals, links = profile.resolve(*fixture())
         link = links["gateway"]
         table = profile.table_name("gateway", vals["installationId"])
-        receipt = self.receipt(table, link)
-        firewall.check_live(table, link, receipt)
+        inet = self.table_receipt(table, link, "inet")["nftables"]
+        bridge = self.table_receipt(table, link, "bridge")["nftables"]
         for mutate in (
-            lambda r: r["nftables"].pop(),
-            lambda r: r["nftables"][2]["rule"]["expr"].insert(0, {"return": None}),
-            lambda r: r["nftables"][4]["rule"]["expr"][1]["match"].update(right=999),
+            lambda entries: entries.pop(),
+            lambda entries: entries[3]["rule"]["expr"].insert(0, {"return": None}),
+            lambda entries: entries[5]["rule"]["expr"][1]["match"].update(right=999),
         ):
-            bad = copy.deepcopy(receipt)
+            bad = copy.deepcopy(inet)
             mutate(bad)
             with self.assertRaises(ValueError):
-                firewall.check_live(table, link, bad)
+                firewall.check_live(table, link, {"nftables": bad + bridge})
+
+    def test_readback_rejects_missing_drifted_or_open_bridge_against_closed_inet(self):
+        vals, links = profile.resolve(*fixture())
+        link = links["gateway"]
+        table = profile.table_name("gateway", vals["installationId"])
+        inet = self.table_receipt(table, link, "inet")["nftables"]
+        bridge = self.table_receipt(table, link, "bridge")["nftables"]
+        open_bridge = self.table_receipt(table, link, "bridge", fenced=False)["nftables"]
+        wrong_priority = copy.deepcopy(bridge)
+        wrong_priority[4]["chain"]["prio"] = -6
+        dormant = copy.deepcopy(bridge)
+        dormant[1]["table"]["flags"] = "dormant"
+        for entries in ([], wrong_priority, open_bridge, dormant):
+            with self.assertRaises(ValueError):
+                firewall.check_live(table, link, {"nftables": inet + entries})
+
+    def test_open_readback_rejects_wrong_bridge_ingress(self):
+        vals, links = profile.resolve(*fixture())
+        link = links["gateway"]
+        table = profile.table_name("gateway", vals["installationId"])
+        inet = self.table_receipt(table, link, "inet", fenced=False)["nftables"]
+        bridge = self.table_receipt(table, link, "bridge", fenced=False)["nftables"]
+        bridge[3]["rule"]["expr"][0]["match"]["right"] = "wrong-bridge"
+        with self.assertRaisesRegex(ValueError, "peers differ"):
+            firewall.check_live(table, link, {"nftables": inet + bridge}, fenced=False)
+
 
     def test_open_consumes_the_gate_before_writing_and_verifies_the_same_fragment(self):
-        import types
-        import sys
-
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         fragment, boot = root / "gateway.nft", root / "boot.nft"
         values, links = profile.resolve(*fixture())
@@ -649,20 +718,21 @@ class FirewallTests(unittest.TestCase):
         active = profile.acl("gateway", link, installation, False).encode("ascii")
         fragment.write_bytes(closed)
         boot.write_text(f'include "{fragment}"\n', encoding="utf-8")
-        live = self.receipt(table, link)
-        opened = copy.deepcopy(live)
-        opened["nftables"].insert(2, {"rule": {"chain": "peers", "expr": [
-            {"match": {"op": "==", "left": {"meta": {"key": "iifname"}}, "right": link.interface}},
-            firewall.match("ip", "saddr", {"set": [str(link.sources[0])]}), {"return": None},
-        ]}})
-        fcntl = types.SimpleNamespace(flock=lambda *_: None, LOCK_EX=1, LOCK_SH=2)
+        live = closed
+        bridge_readback_closed = False
+        locker = SimpleNamespace(flock=lambda *_: None, LOCK_EX=1, LOCK_SH=2)
 
         def native(*args, data=None, **kw):
+            nonlocal live
             if args[0] == "--json":
-                return json.dumps(live if fragment.read_bytes() == closed else opened).encode("ascii")
+                family = args[-2]
+                fenced = live == closed or (family == "bridge" and bridge_readback_closed)
+                return json.dumps(self.table_receipt(table, link, family, fenced=fenced)).encode("ascii")
+            if args == ("--file", "-"):
+                live = data
             return b""
 
-        with patch.dict(sys.modules, {"fcntl": fcntl}), patch.object(firewall, "private_path",
+        with patch.dict(sys.modules, {"fcntl": locker}), patch.object(firewall, "private_path",
                 side_effect=lambda path, **_: Path(path)), patch.object(firewall, "nft", side_effect=native) as nft, \
                 patch.object(firewall, "persist", side_effect=lambda path, raw: path.write_bytes(raw)) as persist:
             def deny(_):
@@ -671,17 +741,35 @@ class FirewallTests(unittest.TestCase):
             with self.assertRaisesRegex(inventory.Denied, "PUBLICATION_VERIFICATION_DRIFT"):
                 firewall.fence("open", "gateway", values, link, fragment, boot, authorize_open=deny)
             persist.assert_not_called()
-            self.assertFalse(any(call.args[0] == "--file" for call in nft.call_args_list))
+            self.assertFalse(any(item.args[0] == "--file" for item in nft.call_args_list))
 
             def accept(raw):
                 self.assertEqual(raw, active)
                 self.assertEqual(fragment.read_bytes(), closed)
                 return lambda: 5
 
+            bridge_readback_closed = True
+            with self.assertRaisesRegex(ValueError, "peers differ"):
+                firewall.fence("open", "gateway", values, link, fragment, boot, authorize_open=accept)
+            self.assertEqual(fragment.read_bytes(), closed)
+            self.assertEqual(live, closed)
+            applied = [item.kwargs["data"] for item in nft.call_args_list if item.args == ("--file", "-")]
+            self.assertEqual(applied, [active, closed])
+            self.assertEqual([item.args for item in nft.call_args_list[-2:]], [
+                ("--json", "list", "table", "inet", table), ("--json", "list", "table", "bridge", f"{table}_bridge"),
+            ])
+
+            bridge_readback_closed = False
             firewall.fence("open", "gateway", values, link, fragment, boot, authorize_open=accept)
             self.assertEqual(fragment.read_bytes(), active)
-            self.assertTrue(any(call.args == ("--file", "-") and call.kwargs["data"] == active
-                                for call in nft.call_args_list))
+            self.assertEqual(live, active)
+
+            firewall.fence("close", "gateway", values, link, fragment, boot, guard=lambda: 5)
+            self.assertEqual(fragment.read_bytes(), closed)
+            self.assertEqual(live, closed)
+            applied = [item.kwargs["data"] for item in nft.call_args_list if item.args == ("--file", "-")]
+            self.assertEqual(applied, [active, closed, active, closed])
+
 
     def test_persistent_fence_precedes_live_transaction_and_stays_closed_on_failure(self):
         config, env = fixture()
@@ -773,8 +861,6 @@ class FirewallTests(unittest.TestCase):
         link = links["gateway"]
         active = profile.acl("gateway", link, vals["installationId"], False).encode()
         closed = profile.acl("gateway", link, vals["installationId"], True).encode()
-        table = profile.table_name("gateway", vals["installationId"])
-        live = SimpleNamespace(returncode=0, stdout=json.dumps(self.receipt(table, link)).encode())
         locker = SimpleNamespace(LOCK_EX=1, flock=lambda *_: None)
         for completed in (False, True):
             with self.subTest(completed=completed), tempfile.TemporaryDirectory() as directory:
@@ -788,7 +874,7 @@ class FirewallTests(unittest.TestCase):
                     firewall, "private_path", side_effect=lambda path, **kwargs: path,
                 ), patch.object(firewall, "persist", side_effect=Path.write_bytes), patch.object(
                     firewall, "remaining", side_effect=[2, 1, 0.25, ValueError("window expired")],
-                ), patch.object(firewall.subprocess, "run", side_effect=[success, result, live]) as run:
+                ), patch.object(firewall.subprocess, "run", side_effect=[success, result]) as run:
                     with self.assertRaises(ValueError if completed else TimeoutExpired):
                         firewall.fence("close", "gateway", vals, link, fragment, loader, guard=firewall.remaining)
                 self.assertEqual(fragment.read_bytes(), closed)
@@ -803,7 +889,10 @@ class FirewallTests(unittest.TestCase):
         installation = vals["installationId"]
         closed = profile.acl("gateway", link, installation, True).encode()
         table = profile.table_name("gateway", installation)
-        live = json.dumps(self.receipt(table, link)).encode()
+
+        def read_table(*args):
+            return json.dumps(self.table_receipt(table, link, args[-2])).encode()
+
         locker = SimpleNamespace(LOCK_SH=1, LOCK_EX=2, flock=lambda *_: None)
         with tempfile.TemporaryDirectory() as directory:
             fragment = Path(directory) / "allowed.nft"
@@ -813,7 +902,7 @@ class FirewallTests(unittest.TestCase):
             fragment.write_bytes(closed)
             with patch.dict(sys.modules, {"fcntl": locker}), patch.object(
                 firewall, "private_path", side_effect=lambda path, **kwargs: path,
-            ), patch.object(firewall, "nft", return_value=live) as nft, patch.object(locker, "flock") as flock:
+            ), patch.object(firewall, "nft", side_effect=read_table) as nft, patch.object(locker, "flock") as flock:
                 firewall.fence("verify", "gateway", vals, link, fragment, loader)
                 self.assertFalse(lock.exists())
                 flock.assert_not_called()
@@ -824,7 +913,9 @@ class FirewallTests(unittest.TestCase):
                 self.assertEqual(flock.call_args.args[1], locker.LOCK_SH)
             self.assertEqual(fragment.read_bytes(), closed)
             calls = [call.args for call in nft.call_args_list]
-            self.assertEqual(calls, [("--json", "list", "table", "inet", table)] * 2)
+            self.assertEqual(calls, [
+                ("--json", "list", "table", "inet", table), ("--json", "list", "table", "bridge", f"{table}_bridge"),
+            ] * 2)
 
 
 class PkiTests(unittest.TestCase):
