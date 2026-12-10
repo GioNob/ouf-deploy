@@ -20,6 +20,7 @@ HOSTED_LABELS = {"ubuntu-latest", "ubuntu-24.04", "windows-2022"}
 RESTORE_CHECKOUT = "Restore full checkout"
 SPARSE_JOBS = {
     "gateway-authority-module-release": "plan apply migrate rollback",
+    "gateway-analysis-batch-module-release": "plan apply rollback",
     "gateway-iam-adapter-module-release": "plan apply migrate rollback",
     "gateway-source-api-module-release": "plan apply rollback",
     "ingestion-module-release": "plan apply migrate rollback",
