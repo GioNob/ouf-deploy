@@ -1,10 +1,14 @@
 """Real Admin API in a disposable, labelled GitHub-hosted Docker Engine."""
 from contextlib import contextmanager, nullcontext
 from http.client import HTTPConnection
+import base64
+import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
 import re
+import secrets
 import subprocess
 import tempfile
 import time
@@ -18,6 +22,9 @@ from pipeline import Cutover, until
 import semantic
 from semantic_dns_policy import SEMANTIC_BINDING
 from store import Journal
+from apisix_runtime_key import RuntimeKey
+from gateway_policy import DELEGATION_ENV, START_ENV, START_FILE
+from module_release.docker import Docker
 
 
 PUBLISHER = dict(repository="GioNob/ouf-api-gateway", workflow="ci.yml", pullRequest=93,
@@ -157,8 +164,9 @@ class NativeRelease(unittest.TestCase):
         private = Path(self.enterContext(tempfile.TemporaryDirectory(dir="/root")))
         self.state = private / "state"
         self.state.mkdir(mode=0o700)
+        self.private = private
         name = "gateway-release-ci-" + str(os.getpid())
-        net = docker("network", "create", name)
+        net = docker("network", "create", "--subnet", "192.0.2.0/28", name)
         self.addCleanup(docker, "network", "rm", net)
         etcd = docker("run", "-d", "--name", name+"-etcd", "--network", net, "quay.io/coreos/etcd:v3.5.17",
                       "etcd", "--listen-client-urls=http://0.0.0.0:2379",
@@ -201,6 +209,92 @@ class NativeRelease(unittest.TestCase):
         self.baseline = wait_for_writable_route(self.profile, self.route)
         with connect(self.profile) as (admin, _):
             self.foreign = seed_route(admin, self.outside)
+
+    def test_runtime_key_recreation_and_published_batch_signature(self):
+        env = "FIXTURE_BATCH_START_KEY"
+        key = secrets.token_hex(32).encode()
+        keyfile = self.private / "start.key"
+        keyfile.write_bytes(key + b"\n")
+        keyfile.chmod(0o600)
+        profile = dict(self.profile, values={START_ENV: env, START_FILE: str(keyfile),
+                                             DELEGATION_ENV: "FIXTURE_DELEGATION_KEY"})
+        # Exercise the publisher's signer with fixture-only claims in place
+        # of OIDC. The fixture has no host-published data or Admin ports.
+        signer = (Path(__file__).with_name("fixtures") / "issue_analysis_batch_start-ba370829.lua").read_text()
+        prefix = """
+return function()
+    local cjson = require("cjson")
+    local START_KEY_ENV, INSTALLATION = "FIXTURE_BATCH_START_KEY", "fixture"
+    local ISSUER, AUDIENCE, MCP_WORKLOAD = "fixture-issuer", "fixture-audience", "fixture-workload"
+    local function jwt_claims()
+        return {iss=ISSUER, aud=AUDIENCE, azp="fixture-client", sub="fixture-subject",
+            tenant_id="fixture-tenant", scope="fixture-scope", ouf_actor_type="HUMAN",
+            exp=ngx.time()+120, auth_time=ngx.time()-1}
+    end
+    local function audience_has(aud, expected) return aud == expected end
+    local function text(value) return type(value) == "string" and #value > 0 end
+    local function fail(status) return ngx.exit(status) end
+    local function encode64(value)
+        return ngx.encode_base64(value, true):gsub("%+", "-"):gsub("/", "_")
+    end
+"""
+        suffix = """
+    ngx.say(ngx.req.get_headers()["X-OUF-Analysis-Batch-Start"])
+    return ngx.exit(200)
+end
+"""
+        route = row("routes", "runtime-key-proof", {})
+        with connect(profile) as (admin, _):
+            written = admin.write(route, {"uri": "/runtime-key-proof", "methods": ["POST"], "plugins": {
+                "serverless-pre-function": {"phase": "access", "functions": [prefix + signer + suffix]}}})
+        args = dict(mode="BATCH_V1", assetId="fixture-asset", profileId="fixture-profile",
+                    schemaHash="fixture-schema", commandKey="fixture-command")
+        wire = json.dumps(dict(method="tools/call", params={"name": "source.analysis.plan", "arguments": args}))
+
+        def proof(expected):
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                with connect(profile) as (_, identity):
+                    conn = HTTPConnection(profile["host"], 9080, timeout=2)
+                    try:
+                        conn.request("POST", "/runtime-key-proof", wire, {"Content-Type": "application/json"})
+                        response = conn.getresponse()
+                        if response.status == expected:
+                            return response.read().strip()
+                    finally:
+                        conn.close()
+                time.sleep(0.25)
+            self.fail("APISIX_BATCH_SIGNER_STATUS_UNPROVEN")
+
+        def execute(phase, stamp=None, *, run="1", **fields):
+            req = dict(operation="apisix-runtime-key", commit="a" * 40, run=run, attempt="1",
+                       phase=phase, **fields)
+            req["digest"] = stamp or mandate.intent(req)
+            return RuntimeKey(profile, self.state, req).execute("b" * 64)
+
+        (self.state / "1").mkdir(mode=0o700)
+        (self.state / "2").mkdir(mode=0o700)
+        proof(503)
+        stamp = execute("plan")["digest"]
+        try:
+            self.assertEqual(execute("apply", stamp)["status"], "APPLIED")
+            self.assertEqual(execute("verify", stamp)["status"], "VERIFIED")
+            token = proof(200)
+            payload, signature = token.split(b".")
+            expected = hmac.new(key, b"ouf-analysis-batch-start-v1." + payload, hashlib.sha256).digest()
+            self.assertTrue(hmac.compare_digest(base64.urlsafe_b64decode(signature + b"="), expected))
+            parsed = json.loads(base64.urlsafe_b64decode(payload + b"=" * (-len(payload) % 4)))
+            self.assertEqual(parsed["plan"], args)
+            with connect(profile) as (admin, _):
+                self.assertEqual(admin.get(route), written)
+            self.assertEqual(execute("return", stamp, run="2", releaseRun="1")["status"], "RETURNED")
+            proof(503)
+            self.assertEqual(Docker(profile).inspect(profile["container"])["Id"], self.cid)
+        finally:
+            # Remove fixture generations before the fixture network cleanup.
+            if (self.state / "1" / "apisix-key.candidate").exists():
+                candidate = json.loads((self.state / "1" / "apisix-key.candidate").read_bytes())
+                docker("rm", "-f", candidate)
 
     def test_semantic_stable_dns_through_cutover_and_return(self):
         engine, original_row, original, _ = NativeGateFixture.start_baseline(self, worker_enabled=False)

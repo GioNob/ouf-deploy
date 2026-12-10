@@ -458,3 +458,11 @@ class GatewayRelease:
             raise Held("GATEWAY_WRITE_FAILED_RESTORED") from None
         save(self.path / (prefix + ".result"), successor if forward else {"status": "RETURNED"})
         save(self.head, successor, replace=True)
+
+
+def dispatch_gateway(cfg, state, req, review, token):
+    if req["operation"] == "apisix-runtime-key":
+        from apisix_runtime_key import RuntimeKey
+
+        return RuntimeKey(cfg["gateway"], state, req).execute(review)
+    return GatewayRelease(cfg, state, req).execute(review, token)

@@ -1444,3 +1444,11 @@ platform-restart e la parità delle righe sorgente. In una repository
 temporanea, il passo MCP ha ripristinato `tools/module_release/transport.py`
 da un checkout parziale e ha restituito `HELD RUNNER_SPARSE_CHECKOUT`
 quando Git o il file richiesto mancavano.
+
+## 10 dicembre 2026 · Chiave APISIX D-129
+
+Il candidato locale aggiunge il dispatch governato per la chiave batch
+in APISIX. Il piano vincola frame, file e stato Admin. La verifica
+interroga il worker via socket Unix. Il ritorno usa il CID trattenuto
+e la configurazione originale. La qualifica sul sito resta pendente.
+[Procedura](OUF_APISIX_RUNTIME_KEY.md)

@@ -1,5 +1,11 @@
 # Stato corrente OUF
 
+## Sprint 03 · Chiave APISIX D-129
+
+Il candidato locale aggiunge il flusso A2 per la chiave batch e il ritorno
+del predecessore. La preparazione del file root e la prova sul sito restano
+pendenti. [Procedura](OUF_APISIX_RUNTIME_KEY.md)
+
 ## Sprint 03 ? D-104 / D-131
 
 Il candidato Deploy porta il listener D-104 e il precheck di laboratorio

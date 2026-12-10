@@ -82,6 +82,17 @@ M8_D104_SOURCE_REFERENCES = {
 }
 
 
+# D-129 APISIX runtime key adds closed A2 policy branches and extends
+# the Gateway dispatch. Bind those hunks to the task's main base.
+APISIX_KEY_SOURCE_REFERENCE = "739cb7485ce50bf804de967a9fbee4e0b370203c"
+APISIX_KEY_SOURCE_HUNKS = {
+    "scripts/install-ouf-a2.py": {(23, 0, 1)},
+    "scripts/ouf-a2-executor": {(23, 1, 1), (34, 2, 2)},
+    "tools/privileged_executor/gateway_policy.py": {(9, 0, 4), (15, 0, 8), (22, 0, 3)},
+    "tools/privileged_executor/mandate.py": {(91, 0, 12), (152, 0, 2), (175, 0, 4), (260, 0, 2), (285, 0, 4)},
+}
+
+
 # Reviewed sources of the D-107 port. Retain the protected lines after
 # re-numbering the books and composing the adapter profile.
 D107_SOURCE_REFERENCES = {
@@ -699,6 +710,7 @@ class NoDeltaParity(unittest.TestCase):
         references.update(MORNING_0712_SOURCE_REFERENCES)
         references.update(D107_SOURCE_REFERENCES)
         references.update(M8_D104_SOURCE_REFERENCES)
+        references.update(dict.fromkeys(APISIX_KEY_SOURCE_HUNKS, APISIX_KEY_SOURCE_REFERENCE))
         paths.update(references)
         for path in sorted(paths):
             with self.subTest(path=path):
@@ -709,6 +721,9 @@ class NoDeltaParity(unittest.TestCase):
                 self.assertNotIn(b"Binary files ", diff)
                 for hunk in re.finditer(rb"^@@ -(\d+)(?:,(\d+))? \+\d+(?:,(\d+))? @@", diff, re.M):
                     old, removed, added = (int(n or 1) for n in hunk.groups())
+                    if path in APISIX_KEY_SOURCE_HUNKS:
+                        self.assertIn((old, removed, added), APISIX_KEY_SOURCE_HUNKS[path], hunk[0])
+                        continue
                     if removed == added:
                         continue
                     self.assertEqual((removed, old), (0, len(original.splitlines())), hunk[0])
