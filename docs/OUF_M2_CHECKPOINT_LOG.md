@@ -1322,3 +1322,11 @@ provenienza della 43 per la sonda C e la ripresa prima della firma. Il
 render dal sorgente fissato riproduce i wrapper 44 e aggiunge quelli 45.
 Restano la review della testa finale, l'allineamento del kit privato e
 la prova su sito. [Procedura](OUF_SEMANTIC_T2_RELEASE_ANY_ORIGIN.md#ritirare-il-ritorno-79-e-ammettere-4445-per-81)
+
+## 10 dicembre 2026 · R-081 / D-129 · Timeout della sonda C
+
+Nel run `48495664594` il preflight della sonda C è scaduto nella
+finestra di rinnovo. Il correttivo locale usa `r3ObservationSeconds`
+per ogni osservazione nativa e riserva `r3RenewalWaitSeconds` all'attesa
+di `LEASE_READY` e ai nuovi tentativi. La verifica sul runtime R3
+resta pendente. [Procedura](OUF_SEMANTIC_T2_RELEASE_ANY_ORIGIN.md#ripartire-dopo-uno-stop-senza-effetti)

@@ -204,6 +204,19 @@ class Bootstrap(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "SEMANTIC_DNS_LABEL_REQUIRED"):
             self.inst.inspect(self.path)
 
+    def test_installs_only_bounded_integer_r3_observation_seconds(self):
+        cfg = json.loads(self.path.read_bytes())
+        for value in (30, 600, 29, 601, True, 30.0, "30", None):
+            with self.subTest(value=value):
+                cfg["r3ObservationSeconds"] = value
+                self.path.write_text(json.dumps(cfg))
+                if type(value) is int and value in (30, 600):
+                    installed = json.loads(self.inst.inspect(self.path)[self.inst.ROOT / "profile.json"][0])
+                    self.assertEqual(installed["r3ObservationSeconds"], value)
+                else:
+                    with self.assertRaisesRegex(ValueError, "^R3_OBSERVATION_PROFILE$"):
+                        self.inst.inspect(self.path)
+
     def test_next_image_uses_the_same_ci_contract(self):
         cfg = json.loads(self.path.read_bytes())
         cfg["nextSuccessorImage"] = json.loads(json.dumps(cfg["successorImage"]))

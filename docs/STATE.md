@@ -19,6 +19,11 @@ per la sonda C e la ripresa prima della firma. Il kit operatore richiede
 l'aggiornamento dei binding privati e del pin della testa di review.
 [Procedura](OUF_SEMANTIC_T2_RELEASE_ANY_ORIGIN.md)
 
+Il correttivo locale del 10 dicembre per il run `48495664594` assegna
+un timeout proprio alla sonda C e al ripiano dello stop. Dopo una
+lettura riuscita A2 verifica il lease corrente anche a finestra di
+rinnovo scaduta. La verifica sul runtime R3 resta pendente.
+
 ## Sprint 03 · rilascio Semantic T2 da una testa avanzata
 
 Il candidato locale aggiunge l'adozione esplicita in A2 delle teste R3
