@@ -14,7 +14,7 @@ from test_mcp_image_swap import bundle
 import mandate
 import store
 from module_release import docker, operation, postgres, return_operation, transport
-from module_release.contract import Held, digest, package
+from module_release.contract import Held, digest, package, validate
 
 
 class Release(unittest.TestCase):
@@ -429,6 +429,41 @@ class Release(unittest.TestCase):
         self.assertNotIn("stop:2", self.rt.events)
         self.assertNotIn("signal:1", self.rt.events)
         self.assertTrue((self.root / "mcp.lock").is_dir())
+
+    def test_d129_plan_publishes_pinned_migrations_without_retention(self):
+        self.p["ci"].update(pullRequest=143, sourceBranch="sprint-03/task-dt7-mcp-table")
+        self.make_artifact()
+        migration = self.p["migration"]
+        migration["database"]["version"] = 29
+        self.db["history"].extend([i, "1" * 64, "UTC"] for i in range(15, 30))
+        migration.update(mode="dedicated", command=[self.p["gate"]["command"][0], "migrate"],
+                         targetSchemaSha256="a" * 64, migrations=[
+                             dict(version=30, checksum="1967fcda39e506d09fac3d3b78565a1daf6eb39d512642541c4a63c182535ccc"),
+                             dict(version=31, checksum="be8660f6f526943ed6c5bbe0ec718477ad30e5e6945195c6a1c3553efac71319"),
+                         ])
+        plan = self.planned()
+        self.assertNotIn("retentionReview", plan)
+        self.assertEqual(plan["databaseReview"]["migrations"], migration["migrations"])
+
+        summary, output = self.root / "summary", self.root / "output"
+        client = runpy.run_path(str(ROOT / "scripts/mcp-retention-release.py"))["main"]
+        env = dict(GITHUB_RUN_ID="1", GITHUB_RUN_ATTEMPT="1", GITHUB_SHA=self.cfg["commit"],
+                   PHASE="plan", DIGEST=self.req["digest"], REVIEW_TOKEN="fixture",
+                   GITHUB_STEP_SUMMARY=str(summary), GITHUB_OUTPUT=str(output))
+        with patch.dict(os.environ, env), patch("subprocess.run", return_value=Mock(stdout=json.dumps(plan))):
+            client()
+        fields = dict(line.split("=", 1) for line in output.read_text().splitlines())
+        self.assertEqual(fields["retention"], "false")
+        self.assertEqual(json.loads(fields["migrations"]), migration["migrations"])
+        self.assertNotIn("mcp-retention-admin-032", summary.read_text(encoding="utf-8"))
+
+        for item in migration["migrations"]:
+            with self.subTest(version=item["version"]), patch.dict(item, checksum="0" * 64):
+                with self.assertRaisesRegex(Held, "^RETENTION_PROFILE_REQUIRED$"):
+                    validate(self.p)
+        with patch.dict(self.p["ci"], sourceBranch="release/d091-t2-mcp"):
+            with self.assertRaisesRegex(Held, "^RETENTION_PROFILE_REQUIRED$"):
+                validate(self.p)
 
     def test_confirmed_migration_failure_returns_when_database_unchanged(self):
         self.dedicated()

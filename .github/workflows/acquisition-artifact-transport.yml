@@ -35,6 +35,15 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with: {persist-credentials: false}
+      - name: Restore full checkout
+        shell: bash
+        run: |
+          if ! git sparse-checkout disable ||
+             [[ ! -f releases/acquisition-read-package-case-20261025.json ||
+                ! -f scripts/transport-acquisition-read-artifacts-20261025.py ]]; then
+            echo 'HELD RUNNER_SPARSE_CHECKOUT' >&2
+            exit 2
+          fi
       - name: Download and checksum only, no sudo or OUF runtime access
         env: {GH_TOKEN: '${{ github.token }}'}
         run: |

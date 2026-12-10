@@ -159,8 +159,8 @@ fi
             now += seconds
 
         def observe(deadline):
-            self.assertEqual(deadline, 1.0)
-            self.assertLess(now, deadline)
+            self.assertEqual(deadline, now + 180)
+            self.assertLess(now, 1.0)
             if now == 0:
                 raise runbooks.Held("C_R3_G3_PUBLICATION_CHANGED")
             raise last_error

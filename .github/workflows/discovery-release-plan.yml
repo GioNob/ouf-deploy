@@ -14,11 +14,28 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Restore full checkout
+        shell: bash
+        run: |
+          if ! git sparse-checkout disable ||
+             [[ ! -f scripts/plan-discovery-release.py ]]; then
+            echo 'HELD RUNNER_SPARSE_CHECKOUT' >&2
+            exit 2
+          fi
       - uses: actions/checkout@v4
         with:
           repository: GioNob/ouf-semantic-registry
           ref: 3422a058bbfc45096f14ac7ea3243054ed437652
           path: semantic-source
           persist-credentials: false
+      - name: Restore full checkout
+        shell: bash
+        run: |
+          if [[ ! -e semantic-source/.git ]] ||
+             ! git -C semantic-source sparse-checkout disable ||
+             [[ ! -d semantic-source/src/main/resources/db/migration ]]; then
+            echo 'HELD RUNNER_SPARSE_CHECKOUT' >&2
+            exit 2
+          fi
       - name: Compare migration bytes without changing the installation
         run: python3 scripts/plan-discovery-release.py

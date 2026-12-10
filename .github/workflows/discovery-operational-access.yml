@@ -14,5 +14,13 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Restore full checkout
+        shell: bash
+        run: |
+          if ! git sparse-checkout disable ||
+             [[ ! -f scripts/read-discovery-operational-access.py ]]; then
+            echo 'HELD RUNNER_SPARSE_CHECKOUT' >&2
+            exit 2
+          fi
       - name: Read current privilege and IAM bindings
         run: python3 scripts/read-discovery-operational-access.py

@@ -77,6 +77,14 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with: {persist-credentials: false}
+      - name: Restore full checkout
+        shell: bash
+        run: |
+          if ! git sparse-checkout disable ||
+             [[ ! -f scripts/stage-source-revision-human-recovery.py ]]; then
+            echo 'HELD RUNNER_SPARSE_CHECKOUT' >&2
+            exit 2
+          fi
       - name: Stage qualified preparation bytes only; never execute preparation or deploy
         env:
           OUF_CODE_DIRECTORY: ${{ runner.workspace }}/ouf-source-revision-human-recovery-code-${{ github.run_id }}

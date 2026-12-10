@@ -12,7 +12,7 @@ from release_review import approval, delta_lines
 
 MIGRATION_FIELDS = ("version", "script", "type", "checksum", "success")
 RETENTION_ADMIN = "mcp-retention-admin-032"
-MCP_RETENTION_SCHEMA_VERSION = 31
+
 
 
 def retention_facts(review):

@@ -19,5 +19,13 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Restore full checkout
+        shell: bash
+        run: |
+          if ! git sparse-checkout disable ||
+             [[ ! -f scripts/compose-semantic-replacement-draft.py ]]; then
+            echo 'HELD RUNNER_SPARSE_CHECKOUT' >&2
+            exit 2
+          fi
       - name: Stable metadata and new private draft only; no imports, mounts or lifecycle
         run: python3 scripts/compose-semantic-replacement-draft.py

@@ -12,6 +12,14 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Restore full checkout
+        shell: bash
+        run: |
+          if ! git sparse-checkout disable ||
+             [[ ! -f scripts/capture-installed-flyway.py ]]; then
+            echo 'HELD RUNNER_SPARSE_CHECKOUT' >&2
+            exit 2
+          fi
       - name: Read exact installed Java package without DB access or lifecycle
         run: python3 scripts/capture-installed-flyway.py
       - uses: actions/upload-artifact@v4

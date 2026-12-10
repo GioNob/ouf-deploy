@@ -143,7 +143,8 @@ al booleano desiderato.
       "enabled": true
     }
   },
-  "r3RenewalWaitSeconds": 15
+  "r3RenewalWaitSeconds": 15,
+  "r3ObservationSeconds": 180
 }
 ```
 
@@ -257,19 +258,24 @@ prima di un altro dispatch.
 
 ### Ripartire dopo uno stop senza effetti
 
-Il preflight della sonda C attende una pubblicazione `LEASE_READY` e
-ripete la lettura se incontra `LEASE_UPDATING`. Impostare
-`r3RenewalWaitSeconds` nel profilo A2 per scegliere una finestra intera
-tra 1 e 60 secondi. Il valore predefinito è 15. La finestra comprende
-le osservazioni native e il controllo della pubblicazione successiva.
-Vale anche per ogni ripiano dello stop dopo una collisione. Un motivo
-riconosciuto come transitorio durante il rinnovo, come `G3_JOURNAL_DENIED`,
-consente un nuovo tentativo anche se G3 ha già ripubblicato lo stesso
-documento `LEASE_READY`. Alla scadenza emerge l'ultima diagnosi nativa
-di rinnovo, se presente. Altrimenti il preflight restituisce
-`R3_ORIGIN_NOT_OPERATING` e il ripiano dello stop `RENEWAL_TIMEOUT`.
-Una diagnosi estranea al rinnovo, come `C_SEMANTIC_CONFIGURATION_DRIFT`,
-emerge subito.
+Il preflight della sonda C e il ripiano dello stop dopo una collisione
+attendono `LEASE_READY` entro `r3RenewalWaitSeconds`. Il profilo A2
+accetta da 1 a 60 secondi interi, con default 15. Ogni osservazione
+nativa ha una propria scadenza, impostata da `r3ObservationSeconds`
+tra 30 e 600 secondi interi, con default 180. Dopo un'osservazione
+riuscita, A2 rilegge il lease anche a finestra di rinnovo scaduta.
+Accetta il risultato se il lease è `LEASE_READY` e autorizzato e se
+il risultato soddisfa i controlli previsti. Un nuovo tentativo richiede
+tempo residuo nella finestra di rinnovo.
+
+Un motivo transitorio come `G3_JOURNAL_DENIED` consente di riprovare
+entro la finestra anche se G3 ha già ripubblicato lo stesso documento
+`LEASE_READY`. Alla scadenza della finestra emerge l'ultima diagnosi
+nativa di rinnovo, se presente. Allo scadere di un'osservazione, o
+della finestra in assenza di una diagnosi di rinnovo, A2 restituisce
+`HELD` con `R3_ORIGIN_NOT_OPERATING` per la sonda C e `RENEWAL_TIMEOUT`
+per il ripiano dello stop. Una diagnosi estranea al rinnovo, come
+`C_SEMANTIC_CONFIGURATION_DRIFT`, emerge subito.
 
 Quando A2 registra `stop-no-effect`, conservare il journal e avviare
 un nuovo dispatch con un nuovo plan e una nuova approvazione A2.

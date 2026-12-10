@@ -14,6 +14,25 @@ il traffico sulla stessa bridge. Apertura e chiusura applicano insieme le
 tabelle `inet` e `bridge`. La prova di diniego sul sito resta al kit #18.
 [Runbook D-104](OUF_D104_MANDATE_INSTALLATION.md#acl-dei-due-ricevitori)
 
+## Sprint 03 · ripristino del checkout sui runner self-hosted
+
+Il candidato locale ripristina il checkout completo in 77 passi su
+71 workflow e verifica i file necessari prima di proseguire. Il run
+`48527519377` aveva ereditato il checkout parziale e il modulo Python
+di trasporto MCP risultava assente. La verifica sul runner resta pendente.
+[Inventario nel log](OUF_M2_CHECKPOINT_LOG.md#10-dicembre-2026--ripristino-del-checkout-sui-runner-self-hosted)
+
+## Sprint 03 · contratto di rilascio MCP D-129
+
+Il candidato locale ammette MCP #143 dalla base 029 con la coppia 030/031
+fissata dal publisher. Il workflow pubblica la review delle migrazioni e
+apre automaticamente i job di retention solo con la review dell'esecutore.
+MCP T2 resta soggetto al profilo `retentionAdmin032`. D-126 rinvia T2 a
+dopo l'E2E, con rinumerazione sopra la 031 di D-129. Il kit operatore resta
+in attesa di una revisione ammessa. Il merge attende la fine della finestra
+Semantic.
+[Contratto operativo](OUF_MODULE_RELEASE.md#mcp-d-129)
+
 ## Sprint 03 · R-081 / D-129
 
 Il candidato locale A2 gestisce il rinnovo del lease nei plan di stop e
@@ -32,6 +51,11 @@ Semantic #81 nello stesso plan A2. La provenienza 43 resta disponibile
 per la sonda C e la ripresa prima della firma. Il kit operatore richiede
 l'aggiornamento dei binding privati e del pin della testa di review.
 [Procedura](OUF_SEMANTIC_T2_RELEASE_ANY_ORIGIN.md)
+
+Il correttivo locale del 10 dicembre per il run `48495664594` assegna
+un timeout proprio alla sonda C e al ripiano dello stop. Dopo una
+lettura riuscita A2 verifica il lease corrente anche a finestra di
+rinnovo scaduta. La verifica sul runtime R3 resta pendente.
 
 ## Sprint 03 · rilascio Semantic T2 da una testa avanzata
 

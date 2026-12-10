@@ -20,6 +20,24 @@
       "siteProofKit": 18
     }
   },
+  "runnerSparseReset": {
+    "dateLocal": "2026-12-10",
+    "observedRun": "48527519377",
+    "status": "LOCAL_CANDIDATE_RUNNER_VERIFICATION_PENDING",
+    "fullCheckouts": 77,
+    "affectedWorkflows": 71,
+    "document": "docs/OUF_M2_CHECKPOINT_LOG.md#10-dicembre-2026--ripristino-del-checkout-sui-runner-self-hosted"
+  },
+  "mcpD129ReleaseContract": {
+    "dateLocal": "2026-12-09",
+    "status": "LOCAL_CANDIDATE_KIT_REVIEW_PENDING",
+    "pullRequest": 143,
+    "baseSchemaVersion": 29,
+    "targetSchemaVersion": 31,
+    "retentionTrigger": "T2_MARKER_WITH_PINNED_D129_EXCEPTION",
+    "t2ResumeCondition": "D126_E2E_THEN_RENUMBER_ABOVE_D129_031",
+    "document": "docs/OUF_MODULE_RELEASE.md#mcp-d-129"
+  },
   "semanticT2R3Windows": {
     "dateLocal": "2026-12-08",
     "decision": "R-081 / D-129",
@@ -29,7 +47,13 @@
       "NATIVE_DIAGNOSIS_PRESERVED", "INSTALLED_PROFILE_DESCRIPTOR_CUSTODY"],
     "reviewRound3": ["IDENTICAL_READY_PUBLICATION_RETRY", "LAST_NATIVE_RENEWAL_ERROR_AT_DEADLINE"],
     "reviewRound4": ["RETURN_44_RETIREMENT_IN_A2_PLAN", "ISSUANCE_43_PROVENANCE_RETAINED",
-      "SEMANTIC_81_PAIR_44_45_WRAPPERS"]
+      "SEMANTIC_81_PAIR_44_45_WRAPPERS"],
+    "probeDeadlineFix": {
+      "dateLocal": "2026-12-10",
+      "observedRun": "48495664594",
+      "status": "LOCAL_CANDIDATE_RUNTIME_VERIFICATION_PENDING",
+      "r3ObservationSecondsDefault": 180
+    }
   },
   "semanticT2ExternalHeadAdoption": {
     "dateLocal": "2026-12-08",

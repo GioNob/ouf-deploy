@@ -21,6 +21,15 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Restore full checkout
+        shell: bash
+        run: |
+          if ! git sparse-checkout disable ||
+             [[ ! -f releases/READ_PROVIDER_V2_ADMISSION_MANIFEST.sh ||
+                ! -f scripts/read_provider_v2_admission_manifest.py ]]; then
+            echo 'HELD RUNNER_SPARSE_CHECKOUT' >&2
+            exit 2
+          fi
       - name: Prepare checked read-only operator command without sudo
         run: |
           /usr/bin/python3 -I -B - <<'PY_PREPARE'

@@ -62,6 +62,17 @@ jobs:
       phase: ${{ steps.call.outputs.phase }}
     steps:
       - *checkout
+      - &restore-checkout
+        name: Restore full checkout
+        shell: bash
+        run: |
+          if ! git sparse-checkout disable ||
+             [[ ! -f .github/scripts/gateway-release.py ||
+                ! -f tools/module_release/profile_options.py ||
+                ! -f tools/privileged_executor/gateway_policy.py ]]; then
+            echo 'HELD RUNNER_SPARSE_CHECKOUT' >&2
+            exit 2
+          fi
       - &invoke
         id: call
         env:
@@ -81,6 +92,7 @@ jobs:
       DIGEST: ${{ needs.intent.outputs.digest }}
     steps:
       - *checkout
+      - *restore-checkout
       - *invoke
 
   apply:
@@ -96,4 +108,5 @@ jobs:
       DIGEST: ${{ needs.plan.outputs.digest }}
     steps:
       - *checkout
+      - *restore-checkout
       - *invoke

@@ -11,5 +11,13 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Restore full checkout
+        shell: bash
+        run: |
+          if ! git sparse-checkout disable ||
+             [[ ! -f scripts/provider-v2-creation-topology.py ]]; then
+            echo 'HELD RUNNER_SPARSE_CHECKOUT' >&2
+            exit 2
+          fi
       - name: Read stopped legacy role and selected network metadata only
         run: /usr/bin/python3 -I -B scripts/provider-v2-creation-topology.py

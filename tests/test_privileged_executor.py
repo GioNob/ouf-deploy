@@ -593,11 +593,18 @@ class Protocol(unittest.TestCase):
         ready = {"state": "LEASE_READY", "leaseAuthorized": True}
         updating = {"state": "LEASE_UPDATING", "leaseAuthorized": False}
         cfg = {"leaseJournal": "fixture", "r3RenewalWaitSeconds": 2}
+        now = 0
+
+        def wait(seconds):
+            nonlocal now
+            now += seconds
+
         with patch.object(runbooks, "read", side_effect=[updating, ready, updating, ready, ready]), \
-                patch.object(runbooks.time, "sleep") as pause:
+                patch.object(runbooks.time, "monotonic", lambda: now), \
+                patch.object(runbooks.time, "sleep", side_effect=wait) as pause:
             observe = Mock(side_effect=["overlapped renewal", "stable"])
             self.assertEqual(runbooks.origin_preflight(cfg, observe), "stable")
-            self.assertEqual(observe.call_count, 2)
+            self.assertEqual([call.args for call in observe.call_args_list], [(180.1,), (180.2,)])
             self.assertEqual(pause.call_count, 2)
         with patch.object(runbooks, "read", return_value=updating), \
                 patch.object(runbooks.time, "monotonic", side_effect=[10, 12]):
@@ -606,21 +613,75 @@ class Protocol(unittest.TestCase):
                 runbooks.origin_preflight(cfg, observe)
             observe.assert_not_called()
 
+    def test_slow_observation_uses_live_lease_and_acceptance_after_renewal_window(self):
+        ready = {"state": "LEASE_READY", "leaseAuthorized": True}
+        updating = {"state": "LEASE_UPDATING", "leaseAuthorized": False}
+        cfg = {"leaseJournal": "fixture", "r3RenewalWaitSeconds": 15}
+        observation = {"planSha256": "a" * 64, "observation": {"lease": ready}}
+        scope = runbooks.stop_scope(observation)
+        books = Mock(cfg=cfg)
+
+        def observe(deadline):
+            nonlocal now
+            self.assertEqual(deadline, 190)
+            now += 50
+            return observation
+
+        for readback, accepted, code in ((ready, True, None), (updating, True, "RENEWAL_TIMEOUT"),
+                                         (ready, False, "RENEWAL_TIMEOUT")):
+            with self.subTest(readback=readback, accepted=accepted):
+                now = 10
+                acceptable = Mock(return_value=accepted)
+                outcome = self.assertRaisesRegex(mandate.Held, f"^{code}$") if code else nullcontext()
+                with patch.object(runbooks, "read", side_effect=[ready, readback]) as read, \
+                        patch.object(runbooks.time, "monotonic", lambda: now), \
+                        patch.object(runbooks.time, "sleep") as pause, outcome:
+                    result = runbooks.replan_stop(books, scope, observe, acceptable)
+                    self.assertIs(result, observation)
+                self.assertEqual(read.call_count, 2)
+                pause.assert_not_called()
+                if readback is ready:
+                    acceptable.assert_called_once_with(observation)
+                else:
+                    acceptable.assert_not_called()
+
+    def test_c_probe_preflight_accepts_50_second_observation(self):
+        now = 10
+        ready = {"state": "LEASE_READY", "leaseAuthorized": True}
+        cfg = dict(leaseJournal="fixture", r3RenewalWaitSeconds=15, queue={}, socket="fixture",
+                   originalProfile={"containerName": "fixture"})
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(store, "sync_dir"))
+        cutover = pipeline.Cutover(cfg, root, {"direction": "forward", "run": "101"})
+        stamp = "a" * 64
+
+        def call(books, op, version, *, deadline):
+            nonlocal now
+            self.assertEqual((op, version, deadline), ("probe", 42, 190))
+            now += 50
+            return {"planSha256": stamp, "secretsRead": 0, "observation": {"semantic": {"containerId": "fixture"}}}
+
+        with patch.object(runbooks, "read", return_value=ready) as read, \
+                patch.object(runbooks.time, "monotonic", lambda: now), \
+                patch.object(runbooks.Books, "call", autospec=True, side_effect=call):
+            self.assertEqual(cutover.probe_preflight(42, "fixture"), stamp)
+        self.assertEqual(read.call_count, 2)
+
     def test_expired_observation_cannot_authorize_preflight_or_stop(self):
         lease = {"state": "LEASE_READY", "leaseAuthorized": True}
         approved = {"planSha256": "a" * 64, "observation": {"lease": lease}}
         fresh = {**approved, "planSha256": "b" * 64}
-        cfg = {"leaseJournal": "fixture", "r3RenewalWaitSeconds": 2}
+        cfg = {"leaseJournal": "fixture", "r3RenewalWaitSeconds": 15, "r3ObservationSeconds": 30}
         for code in ("R3_ORIGIN_NOT_OPERATING", "RENEWAL_TIMEOUT"):
             for timeout in (False, True):
                 with self.subTest(code=code, subprocess_timeout=timeout):
                     now = 10
                     def observe(deadline):
                         nonlocal now
-                        self.assertEqual(deadline, 12)
+                        self.assertEqual(deadline, 40)
+                        now = 41
                         if timeout:
-                            raise subprocess.TimeoutExpired("book", 2)
-                        now = 100
+                            raise subprocess.TimeoutExpired("book", 30)
                         return fresh
 
                     def book_call(*args, deadline=None):
@@ -638,7 +699,17 @@ class Protocol(unittest.TestCase):
                         else:
                             runbooks.origin_preflight(cfg, observe)
                     record.assert_not_called()
-                    self.assertLessEqual(books.call.call_count, 2)
+                    self.assertEqual(books.call.call_count, 2 if code == "RENEWAL_TIMEOUT" else 0)
+
+    def test_observation_profile_requires_bounded_integer(self):
+        for value in (29, 601, True, 30.0, "30", None):
+            with self.subTest(value=value), patch.object(runbooks, "read") as read:
+                cfg = {"leaseJournal": "fixture", "r3ObservationSeconds": value}
+                observe = Mock()
+                with self.assertRaisesRegex(mandate.Held, "^R3_OBSERVATION_PROFILE$"):
+                    runbooks.origin_preflight(cfg, observe)
+                read.assert_not_called()
+                observe.assert_not_called()
 
     def test_stop_retry_waits_for_a_distinct_native_plan(self):
         lease = {"state": "LEASE_READY", "leaseAuthorized": True}
