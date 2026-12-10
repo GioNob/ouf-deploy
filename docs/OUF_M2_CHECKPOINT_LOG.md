@@ -1444,3 +1444,12 @@ platform-restart e la parità delle righe sorgente. In una repository
 temporanea, il passo MCP ha ripristinato `tools/module_release/transport.py`
 da un checkout parziale e ha restituito `HELD RUNNER_SPARSE_CHECKOUT`
 quando Git o il file richiesto mancavano.
+
+## 10 dicembre 2026 · M8 D-131 · Predecessori in custodia
+
+Il candidato B-3 vincola al piano CID e nome dei predecessori. Il
+lettore ne verifica lo stato fermo, senza reti e senza riavvio, e
+mantiene la copertura Docker e degli avvii. Il controllo ENV si applica
+alle repliche operative MCP. Le fixture coprono i frame dopo 11e, 15 e
+19b e i rifiuti di custodia. La qualifica sul sito resta pendente.
+[Contratto del piano](OUF_D131_AUTHORITY_ABSENCE.md#piano-e-custodia)

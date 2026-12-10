@@ -1,5 +1,6 @@
 """D-131 inventory and routing denials, with native readers driven by fixtures."""
 
+from copy import deepcopy
 import importlib.util
 import json
 from pathlib import Path
@@ -9,6 +10,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from tools.analysis_mandate_deploy import activation_window, profile
 from tools.analysis_mandate_deploy import authority_absence as evidence
 from tools.analysis_mandate_deploy import authority_inventory as inventory
 from tools.analysis_mandate_deploy import authority_routes as routing
@@ -30,6 +32,137 @@ def docker_row(name, role):
 def descriptor(row, role):
     return {"role": role, "imageId": row["Image"],
             "commandSha256": inventory.digest([row["Path"], *row["Args"]])}
+
+
+def m8_row(index, name, *, image="ouf-mcp-server:fixture", env=(), parked=False):
+    row = docker_row(name, "service")
+    row.update(Id=f"{index:064x}", Mounts=[], RestartCount=0)
+    row["Config"] = {"Image": image, "Env": list(env)}
+    row["State"] = {"Running": not parked, "Restarting": False, "Status": "exited" if parked else "running",
+                    "Pid": 0 if parked else 123, "StartedAt": "before", "FinishedAt": "after" if parked else ""}
+    row["HostConfig"] = {"RestartPolicy": {"Name": "no" if parked else "unless-stopped"}}
+    row["NetworkSettings"] = {"Networks": {} if parked else {"fixture-net": {}}}
+    return row
+
+
+class RetainedPredecessorTests(unittest.TestCase):
+    def setUp(self):
+        self.off = ["OUF_ANALYSIS_RUN_ENABLED=false"]
+        self.batch = dict.fromkeys(profile.mcp({}, enabled=False), "fixture")
+        self.on = self.off + [f"{key}={value}" for key, value in self.batch.items()]
+        self.before_flag = m8_row(1, "mcp-retained-11e", parked=True)
+        self.after_flag = m8_row(2, "mcp", env=self.off)
+        self.before_opt_in = m8_row(2, "mcp-retained-15", env=self.off, parked=True)
+        self.active = m8_row(3, "mcp", env=self.on)
+        self.before_inverse = m8_row(3, "mcp-retained-19b", env=self.on, parked=True)
+        self.closed = m8_row(4, "mcp", env=self.off)
+        self.onboarding = m8_row(5, "onboarding", image="onboarding:fixture")
+        self.onboarding_parked = m8_row(5, "onboarding-retained-19b", image="onboarding:fixture", parked=True)
+        self.onboarding_closed = m8_row(6, "onboarding", image="onboarding:fixture")
+        self.listener = m8_row(7, "listener", image="listener:fixture")
+        self.listener["Args"][-1] = "analysis-batch"
+        self.proxy = m8_row(8, "proxy", image="apisix:fixture")
+
+    def node(self, rows, retained):
+        return {
+            "machineSha256": inventory.sha(b"fixture-machine"), "transport": None,
+            "containers": {row["Name"][1:]: descriptor(row, inventory.role_for(row)) for row in rows},
+            "retainedPredecessors": {row["Id"]: row["Name"][1:] for row in retained},
+            "apisix": {"proxy": {"mode": "standalone", "configPath": "/usr/local/apisix/conf/config.yaml",
+                                 "routesPath": "/usr/local/apisix/conf/apisix.yaml", "routingSha256": "a" * 64,
+                                 "localRoutes": [], "externalTargets": {}}},
+            "a2Profiles": ["/fixture/a2.json"], "startupPaths": [], "startupSha256": "b" * 64,
+            "bundlePaths": ["/fixture/bundle"], "bundleSha256": inventory.digest([]),
+        }
+
+    def test_batch_env_checks_pass_after_11e_15_and_the_inverses(self):
+        retained_off = [self.before_flag]
+        retained_active = [*retained_off, self.before_opt_in]
+        retained_closed = [*retained_active, self.before_inverse, self.onboarding_parked]
+        self.assertEqual(len(self.batch), 9)
+
+        def frame(service, onboarding, retained):
+            rows = [service, onboarding, self.listener, self.proxy, *retained]
+            return rows, self.node(rows, retained)
+
+        precheck = frame(self.after_flag, self.onboarding, retained_off)
+        active = frame(self.active, self.onboarding, retained_active)
+        closed = frame(self.closed, self.onboarding_closed, retained_closed)
+        plan = {"contract": evidence.PLAN, "profileSha256": "c" * 64, "lockFile": "/fixture/lock",
+                "nodes": {"lab": active[1]}}
+        publication = {key: f"/fixture/{key}" for key in
+                       ("runner", "journal", "fragment", "bootRuleset", "effectiveProfile", "d080Receipt")}
+        publication.update(dict.fromkeys(
+            ("runnerSha256", "bindingsSha256", "closedProfileSha256", "d080ReceiptSha256"), "d" * 64))
+        plan["publication"] = {**publication, "closedNodes": {"lab": closed[1]},
+                               "writer": {"service": "fixture-writer", "systemIdentifier": "1", "databaseOid": "2"}}
+        evidence.validate_plan(plan)
+        for label, (rows, node), service, enabled in (
+            ("11e", precheck, self.after_flag, False), ("15", active, self.active, True),
+            ("19b", closed, self.closed, False),
+        ):
+            with self.subTest(frame=label), patch.object(sys, "platform", "linux"), \
+                    patch.object(inventory.os, "geteuid", create=True, return_value=0), \
+                    patch.object(inventory, "command", return_value=b"inactive"), \
+                    patch.object(inventory, "read", return_value=b"fixture-machine"), \
+                    patch.object(inventory, "container_inspects", return_value=rows), \
+                    patch.object(inventory, "startup_inventory", return_value=("b" * 64, False)) as startup, \
+                    patch.object(inventory, "live_processes", return_value=False), \
+                    patch.object(inventory, "persistent_files", return_value=[]), \
+                    patch.object(routing, "routing_inventory", return_value={"proxy": "a" * 64}):
+                observed = evidence.observations({"nodes": {"lab": node}})
+                evidence.check_live_mcp(observed, self.batch, enabled=enabled)
+                self.assertEqual(observed["lab"]["mcp"].keys(), {service["Id"]})
+                self.assertEqual(observed["lab"]["dockerSha256"], inventory.docker_generation(rows))
+                self.assertEqual(startup.call_args.args[1], {row["Name"][1:]: row for row in rows})
+
+        for change in ("undeclared", "role", "node", "prior-cid"):
+            with self.subTest(change=change):
+                candidate = deepcopy(closed[1])
+                if change == "undeclared":
+                    del candidate["retainedPredecessors"][self.onboarding_parked["Id"]]
+                elif change == "role":
+                    candidate["containers"]["onboarding"]["role"] = "mcp"
+                elif change == "node":
+                    candidate["machineSha256"] = "f" * 64
+                else:
+                    name = candidate["retainedPredecessors"].pop(self.before_flag["Id"])
+                    candidate["retainedPredecessors"]["f" * 64] = name
+                with self.assertRaisesRegex(inventory.Denied, "CLOSURE_TOPOLOGY"):
+                    activation_window.validate({**plan["publication"], "closedNodes": {"lab": candidate}}, plan["nodes"])
+
+    def test_custody_is_held_for_wrong_id_or_nonparked_state(self):
+        retained = self.before_opt_in
+        rows = [self.active, self.proxy, retained]
+        node = self.node(rows, [retained])
+        for change, reason in (
+            ({"State": {"Status": "running", "Running": True}}, "RETAINED_PREDECESSOR_NOT_PARKED"),
+            ({"State": {"Restarting": True}}, "RETAINED_PREDECESSOR_NOT_PARKED"),
+            ({"State": {"Pid": 123}}, "RETAINED_PREDECESSOR_NOT_PARKED"),
+            ({"NetworkSettings": {"Networks": {"fixture-net": {}}}}, "RETAINED_PREDECESSOR_NOT_PARKED"),
+            ({"HostConfig": {"RestartPolicy": {"Name": "always"}}}, "RETAINED_PREDECESSOR_NOT_PARKED"),
+            ({"Id": "f" * 64}, "RETAINED_PREDECESSOR_ID"),
+            ({"Name": "/unexpected-custody"}, "CONTAINER_COVERAGE"),
+            ({"Path": "unexpected-command"}, "CONTAINER_ROLE_OR_COMMAND"),
+            ({"Image": "sha256:" + "f" * 64}, "CONTAINER_ROLE_OR_COMMAND"),
+        ):
+            with self.subTest(change=change):
+                observed = retained | change
+                if "State" in change:
+                    observed["State"] = retained["State"] | change["State"]
+                with self.assertRaisesRegex(inventory.Denied, reason):
+                    inventory.inspect_inventory(node, [*rows[:-1], observed])
+        del node["retainedPredecessors"]
+        with self.assertRaisesRegex(inventory.Denied, "MCP_NOT_RUNNING"):
+            inventory.inspect_inventory(node, rows)
+
+    def test_retained_declaration_requires_full_cid_unique_name_and_eligible_role(self):
+        rows = [self.before_flag, self.proxy]
+        node = self.node(rows, [self.before_flag])
+        for bad in ({"1": "mcp-retained-11e"}, {"1" * 64: "missing"}, {"1" * 64: "proxy"},
+                    {"1" * 64: "mcp-retained-11e", "2" * 64: "mcp-retained-11e"}):
+            with self.subTest(bad=bad), self.assertRaisesRegex(inventory.Denied, "RETAINED_PREDECESSORS"):
+                evidence.validate_node({**node, "retainedPredecessors": bad})
 
 
 class InventoryTests(unittest.TestCase):

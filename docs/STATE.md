@@ -9,6 +9,10 @@ giri D-129. Restano da qualificare lettore e consegna sul sito. L?opt-in
 del laboratorio resta `HELD` fino alla prova di sito.
 [Procedura](OUF_D131_AUTHORITY_ABSENCE.md)
 
+Il candidato B-3 per M8 vincola al piano CID e nomi dei predecessori
+MCP e Onboarding in custodia. Le prove locali coprono i frame dopo 11e,
+15 e 19b. La qualifica sul sito resta pendente.
+
 Il candidato fix4 di Deploy #312 aggiunge il recinto `bridge` a D-104 per
 il traffico sulla stessa bridge. Apertura e chiusura applicano insieme le
 tabelle `inet` e `bridge`. La prova di diniego sul sito resta al kit #18.
