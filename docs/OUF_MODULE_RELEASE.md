@@ -166,6 +166,8 @@ Per successivi rilasci dei servizi privati, completare `oldImage` con l’ID dal
 
 Per il ritorno chiudere dispatch e ammissioni e recintare i worker, mantenendo status e revoca durante la riconciliazione. Usare il digest approvato per il ritorno MCP e la ricevuta del bundle per il ritorno Gateway. Dopo il ripristino delle rotte, isolare le prime installazioni da ritirare con `module-install` e `return_plan`, prima l’autorità e poi l’adattatore. Conservare gli store e verificare il frame ripristinato. La [fixture offline](../tests/test_module_release_t2.py) prova l’ordine delle fasi, la risoluzione dei due placeholder, i delta MCP e il ritorno con Engine e APISIX simulati.
 
+Il listener `gateway-analysis-batch` usa il quarto comando dell’immagine comune Gateway. Seguire il [runbook di laboratorio D-116/D-131](OUF_D104_MANDATE_INSTALLATION.md#laboratorio-d-116-prima-del-pet-c) per la prima installazione con `module-install`, il ritorno con `return_plan` del piano di installazione e l’opt-in del mandato. Per i successivi aggiornamenti usare [il workflow di rilascio del listener](../.github/workflows/gateway-analysis-batch-module-release.yml) e qualificare il ritorno al predecessore secondo il runbook.
+
 ## Adattatore southbound Gateway (D-115, M5–M6)
 
 Il modulo `gateway-source-api` avvia il terzo comando dell'immagine governata del Gateway. Il punto d'uscita verso i verticali è `POST /internal/sources/v1/fetch`. Il percorso seguente usa sempre il branch predefinito protetto del repository deploy e un nuovo dispatch al primo tentativo. Nei comandi Bash impostare `DEPLOY_REF` a quel branch e le variabili `IMAGE_RUN`, `IMAGE_ARTIFACT`, `BUNDLE_RUN`, `BUNDLE_PR`, `BUNDLE_COMMIT` e `BUNDLE_ARTIFACT` alle coordinate revisionate.

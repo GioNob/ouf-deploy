@@ -5,7 +5,7 @@ on:
       module:
         description: Module with a reviewed CI pin
         type: choice
-        options: [udp, ingestion, vertical-mock, gateway-authority, gateway-iam-adapter, gateway-source-api]
+        options: [udp, ingestion, vertical-mock, gateway-authority, gateway-iam-adapter, gateway-source-api, gateway-analysis-batch]
         required: true
       source_run:
         description: Successful pinned PR CI run ID
@@ -45,6 +45,7 @@ jobs:
           GATEWAY_AUTHORITY_PROFILE: ${{ vars.GATEWAY_AUTHORITY_RELEASE_TRANSPORT_PROFILE }}
           GATEWAY_IAM_ADAPTER_PROFILE: ${{ vars.GATEWAY_IAM_ADAPTER_RELEASE_TRANSPORT_PROFILE }}
           GATEWAY_SOURCE_API_PROFILE: ${{ vars.GATEWAY_SOURCE_API_RELEASE_TRANSPORT_PROFILE }}
+          GATEWAY_ANALYSIS_BATCH_PROFILE: ${{ vars.GATEWAY_ANALYSIS_BATCH_RELEASE_TRANSPORT_PROFILE }}
           INBOX: ${{ vars.MODULE_RELEASE_INBOX }}
         run: |
           set -euo pipefail
@@ -56,6 +57,7 @@ jobs:
             gateway-authority) PROFILE="$GATEWAY_AUTHORITY_PROFILE" ;;
             gateway-iam-adapter) PROFILE="$GATEWAY_IAM_ADAPTER_PROFILE" ;;
             gateway-source-api) PROFILE="$GATEWAY_SOURCE_API_PROFILE" ;;
+            gateway-analysis-batch) PROFILE="$GATEWAY_ANALYSIS_BATCH_PROFILE" ;;
             *) exit 1 ;;
           esac
           python3 -B -m tools.module_release.transport --module "$MODULE" "$PROFILE" \

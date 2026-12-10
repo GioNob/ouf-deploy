@@ -73,6 +73,15 @@ MORNING_0712_SOURCE_REFERENCES = {
 }
 
 
+# Deploy #312 (review-312, giri 1-4) approved in-place changes to the D-104
+# receiver tools. Use the reviewed blobs as the line baseline for later edits.
+M8_D104_SOURCE_REFERENCES = {
+    "tools/analysis_mandate_deploy/approval.py": "7a04b9917daf1b2976d805597ea13c3363de37ff",
+    "tools/analysis_mandate_deploy/firewall.py": "7a04b9917daf1b2976d805597ea13c3363de37ff",
+    "tools/analysis_mandate_deploy/profile.py": "7a04b9917daf1b2976d805597ea13c3363de37ff",
+}
+
+
 # Reviewed sources of the D-107 port. Retain the protected lines after
 # re-numbering the books and composing the adapter profile.
 D107_SOURCE_REFERENCES = {
@@ -689,6 +698,7 @@ class NoDeltaParity(unittest.TestCase):
         references.update(NIGHT_0607_SOURCE_REFERENCES)
         references.update(MORNING_0712_SOURCE_REFERENCES)
         references.update(D107_SOURCE_REFERENCES)
+        references.update(M8_D104_SOURCE_REFERENCES)
         paths.update(references)
         for path in sorted(paths):
             with self.subTest(path=path):

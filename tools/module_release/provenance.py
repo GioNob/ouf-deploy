@@ -97,7 +97,7 @@ def verify_tested_tree(ci, receipt, get):
 
 
 LEGACY_MODULES = ("udp", "ingestion", "vertical-mock")
-GATEWAY_MODULES = ("gateway-authority", "gateway-iam-adapter", "gateway-source-api")
+GATEWAY_MODULES = ("gateway-authority", "gateway-iam-adapter", "gateway-source-api", "gateway-analysis-batch")
 PINNED_MODULES = (*LEGACY_MODULES, *GATEWAY_MODULES)
 PUBLISHER_RECEIPT_MODULES = ("vertical-mock", *GATEWAY_MODULES)
 

@@ -1,0 +1,204 @@
+{
+  "schema": "ouf.module-release.v1",
+  "module": "gateway-analysis-batch",
+  "container": "<nome riservato del listener>",
+  "retainedName": "<nome riservato per il predecessore conservato>",
+  "failedName": "<nome riservato per un candidato di rilascio ritirato>",
+  "networks": {
+    "<rete privata dedicata>": {
+      "ipv4": "<IPv4 privata dedicata del listener>",
+      "aliases": [
+        "<alias DNS privato nel certificato listener>"
+      ]
+    }
+  },
+  "install": {
+    "user": "<UID:GID non root del listener>",
+    "failedName": "<nome riservato per la prima installazione isolata>",
+    "readonlyRootfs": true,
+    "bindRoots": [
+      "<radice host in custodia per configurazione e TLS>"
+    ],
+    "binds": [
+      {
+        "source": "<file host profilo JSON D-104>",
+        "target": "<file container profilo JSON D-104>",
+        "mode": "ro",
+        "sha256": "<SHA-256 file profilo JSON D-104>"
+      },
+      {
+        "source": "<file host chiave di firma startKey>",
+        "target": "<file container chiave di firma startKey>",
+        "mode": "ro",
+        "sha256": "<SHA-256 file chiave di firma startKey>"
+      },
+      {
+        "source": "<file host chiave di firma bindingKey>",
+        "target": "<file container chiave di firma bindingKey>",
+        "mode": "ro",
+        "sha256": "<SHA-256 file chiave di firma bindingKey>"
+      },
+      {
+        "source": "<file host chiave di firma semanticReadKey>",
+        "target": "<file container chiave di firma semanticReadKey>",
+        "mode": "ro",
+        "sha256": "<SHA-256 file chiave di firma semanticReadKey>"
+      },
+      {
+        "source": "<file host chiave di firma semanticDiscoveryKey>",
+        "target": "<file container chiave di firma semanticDiscoveryKey>",
+        "mode": "ro",
+        "sha256": "<SHA-256 file chiave di firma semanticDiscoveryKey>"
+      },
+      {
+        "source": "<file host certificato server del listener>",
+        "target": "<file container certificato server del listener>",
+        "mode": "ro",
+        "sha256": "<SHA-256 file certificato server del listener>"
+      },
+      {
+        "source": "<file host chiave server del listener>",
+        "target": "<file container chiave server del listener>",
+        "mode": "ro",
+        "sha256": "<SHA-256 file chiave server del listener>"
+      },
+      {
+        "source": "<file host CA dei client del listener>",
+        "target": "<file container CA dei client del listener>",
+        "mode": "ro",
+        "sha256": "<SHA-256 file CA dei client del listener>"
+      },
+      {
+        "source": "<file host certificato client gateway-to-authorization>",
+        "target": "<file container certificato client gateway-to-authorization>",
+        "mode": "ro",
+        "sha256": "<SHA-256 file certificato client gateway-to-authorization>"
+      },
+      {
+        "source": "<file host chiave client gateway-to-authorization>",
+        "target": "<file container chiave client gateway-to-authorization>",
+        "mode": "ro",
+        "sha256": "<SHA-256 file chiave client gateway-to-authorization>"
+      },
+      {
+        "source": "<file host CA server authorization>",
+        "target": "<file container CA server authorization>",
+        "mode": "ro",
+        "sha256": "<SHA-256 file CA server authorization>"
+      },
+      {
+        "source": "<file host certificato client rights>",
+        "target": "<file container certificato client rights>",
+        "mode": "ro",
+        "sha256": "<SHA-256 file certificato client rights>"
+      },
+      {
+        "source": "<file host chiave client rights>",
+        "target": "<file container chiave client rights>",
+        "mode": "ro",
+        "sha256": "<SHA-256 file chiave client rights>"
+      },
+      {
+        "source": "<file host CA server rights>",
+        "target": "<file container CA server rights>",
+        "mode": "ro",
+        "sha256": "<SHA-256 file CA server rights>"
+      },
+      {
+        "source": "<file host certificato client mcpState>",
+        "target": "<file container certificato client mcpState>",
+        "mode": "ro",
+        "sha256": "<SHA-256 file certificato client mcpState>"
+      },
+      {
+        "source": "<file host chiave client mcpState>",
+        "target": "<file container chiave client mcpState>",
+        "mode": "ro",
+        "sha256": "<SHA-256 file chiave client mcpState>"
+      },
+      {
+        "source": "<file host CA server mcpState>",
+        "target": "<file container CA server mcpState>",
+        "mode": "ro",
+        "sha256": "<SHA-256 file CA server mcpState>"
+      },
+      {
+        "source": "<file host certificato client semantic>",
+        "target": "<file container certificato client semantic>",
+        "mode": "ro",
+        "sha256": "<SHA-256 file certificato client semantic>"
+      },
+      {
+        "source": "<file host chiave client semantic>",
+        "target": "<file container chiave client semantic>",
+        "mode": "ro",
+        "sha256": "<SHA-256 file chiave client semantic>"
+      },
+      {
+        "source": "<file host CA server semantic>",
+        "target": "<file container CA server semantic>",
+        "mode": "ro",
+        "sha256": "<SHA-256 file CA server semantic>"
+      }
+    ],
+    "tmpfs": [
+      {
+        "target": "/tmp",
+        "options": "nosuid,nodev,noexec,size=<dimensione tmpfs>"
+      }
+    ],
+    "env": [
+      {
+        "name": "OUF_ANALYSIS_BATCH_PROFILE",
+        "value": "<file container profilo JSON D-104>"
+      }
+    ]
+  },
+  "gate": {
+    "executable": "python3.13",
+    "command": [
+      "python",
+      "/app/entrypoint.py",
+      "analysis-batch"
+    ]
+  },
+  "migration": {
+    "mode": "none",
+    "rollbackCompatible": false
+  },
+  "readyReturn": true,
+  "readiness": {
+    "path": "/health/live",
+    "port": "<porta HTTPS privata del listener come intero>",
+    "acceptStatus": [
+      204
+    ],
+    "attempts": "<numero tentativi come intero>",
+    "tls": {
+      "address": "<IPv4 privata dedicata del listener>",
+      "serverName": "<alias DNS privato nel certificato listener>",
+      "caFile": "<file host CA server per la sonda>",
+      "clientCertFile": "<file host certificato client per la sonda>",
+      "clientKeyFile": "<file host chiave client per la sonda>"
+    }
+  },
+  "inbox": "<directory inbox comune dei trasporti>",
+  "journal": "<directory journal privato del listener>",
+  "dockerSocket": "<socket Docker host>",
+  "nsenter": "<eseguibile nsenter host>",
+  "ci": {
+    "repository": "<repository publisher Gateway approvato>",
+    "workflow": "ci.yml",
+    "pullRequest": "<numero PR approvata come intero>",
+    "sourceCommit": "<SHA commit sorgente revisionato>",
+    "sourceTree": "<SHA albero sorgente revisionato>",
+    "manifestSchema": "<schema del manifest governato Gateway>",
+    "imageName": "<nome immagine Gateway nel manifest senza tag>",
+    "runId": "<ID run CI come intero>",
+    "runAttempt": "<tentativo CI come intero>",
+    "artifactId": "<ID artefatto come intero>",
+    "zipSha256": "<SHA-256 ZIP artefatto>",
+    "imageId": "sha256:<ID immagine Engine approvato>",
+    "artifactPrefix": "gateway-authority-image"
+  }
+}

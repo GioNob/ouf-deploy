@@ -11,7 +11,7 @@ import re
 import sys
 from urllib.parse import urlsplit
 
-from .pki import private_path
+from . import pki, signing
 
 
 CONTRACT = "ouf.deploy.analysis-mandate.references.v1"
@@ -20,7 +20,7 @@ AUTH_PREFIX = "ouf.authorization.analysis-mandate."
 STATE_PATH = "/internal/analysis-batch/v1/state"
 LINKS = ("gateway", "authorization")
 CHANNELS = ("authorization", "rights", "mcpState", "semantic")
-SIGNING_KEYS = ("startKeyEnv", "bindingKeyEnv", "semanticReadKeyEnv", "semanticDiscoveryKeyEnv")
+SIGNING_KEYS = signing.SIGNING_KEYS
 MCP_STATE = {
     "STATE_LISTEN": "mcpStateListen", "STATE_CA_FILE": "mcpStateClientCaFile",
     "STATE_CERT_FILE": "mcpStateServerCertFile", "STATE_KEY_FILE": "mcpStateServerKeyFile",
@@ -32,11 +32,11 @@ NAMES = {
     "gatewayUrl", "mcpGatewayCaFile", "mcpCertFile", "mcpKeyFile", "mcpCertSha256", "humanRelayCertSha256",
     "authorizationGatewayCertSha256", "authorizationRightsUrl", "authorizationRightsSslBundle",
     "authorizationServerSslBundle",
-    *SIGNING_KEYS, *MCP_STATE.values(), *LISTEN,
+    *MCP_STATE.values(), *LISTEN,
     *(channel + suffix for channel in CHANNELS for suffix in ("Url", "CaFile", "CertFile", "KeyFile")),
     *(link + suffix for link in LINKS for suffix in ("BindIp", "PeerIps", "IngressInterface")),
 }
-ENV_NAME = r"[A-Z][A-Z0-9_]{0,127}"
+FILE_BINDING = r"/[^\x00-\x1f]+"
 PIN = r"[0-9a-f]{64}"
 INTERFACE = r"[A-Za-z0-9_.-]{1,15}"
 DNS_LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
@@ -106,26 +106,26 @@ class Link:
 
 
 def resolve(profile, environ):
-    if (not isinstance(profile, dict) or set(profile) != {"contract", "batchOptIn", "references"}
-            or profile["contract"] != CONTRACT or type(profile["batchOptIn"]) is not bool):
-        raise ValueError("invalid reference profile or opt-in")
-    refs = profile["references"]
-    if not isinstance(refs, dict) or set(refs) != NAMES:
-        raise ValueError("reference fields must match the installation contract")
-    for key, ref in refs.items():
-        matches(ref, ENV_NAME, key)
-    if len(set(refs.values())) != len(refs):
-        raise ValueError("references must have distinct names")
+    """Compile the installation profile using the preparation environment.
+
+    Validate the reference names before looking up any values. The
+    Gateway reads signing ENV references from its own environment, so
+    these bindings retain their names.
+
+    File bindings carry absolute container paths, and certificate pins
+    carry SHA-256 digests.
+    """
+    refs = signing.validate_references(profile, CONTRACT, NAMES)
     values = {}
     for key, ref in refs.items():
-        if key in SIGNING_KEYS:
+        if key in signing.SIGNING_ENV:
             values[key] = ref
             continue
         if ref not in environ:
             raise ValueError(f"binding missing for {key}")
         values[key] = matches(environ[ref], r"[ -~]{1,4096}", key)
         if key.endswith("File"):
-            matches(values[key], r"/[^\x00-\x1f]+", key)
+            matches(values[key], FILE_BINDING, key)
             if any(part in ("", ".", "..") for part in values[key][1:].split("/")):
                 raise ValueError(f"invalid absolute file binding for {key}")
         if key.endswith("Sha256"):
@@ -141,10 +141,10 @@ def resolve(profile, environ):
     if len(set(pins)) != len(pins):
         raise ValueError("leaf certificate pins must be distinct across roles")
     # Workload keys are kept in separate custody and dedicated to their TLS role.
-    keys = [value for key, value in values.items() if key.endswith("KeyFile")]
+    keys = [value for key, value in values.items() if key.endswith("KeyFile") and key not in signing.SIGNING_FILES]
     if len(set(keys)) != len(keys):
         raise ValueError("TLS role key file bindings must be distinct")
-
+    signing.validate_signing_paths(values)
     for key in ("gatewayUrl", "authorizationUrl", "semanticUrl"):
         origin(values[key], key)
     for key in ("rightsUrl", "authorizationRightsUrl"):
@@ -181,7 +181,7 @@ def resolve(profile, environ):
 def gateway(values, link):
     return {
         "contract": "ouf.analysis.batch.installation.v2",
-        **{key: values[key] for key in ("installationId", "issuer", "audience", "workload", *SIGNING_KEYS)},
+        **{key: values[key] for key in ("installationId", "issuer", "audience", "workload", *signing.signing_fields(values))},
         **{channel: {field[0].lower() + field[1:]: values[channel + field]
                      for field in ("Url", "CaFile", "CertFile", "KeyFile")}
            for channel in CHANNELS},
@@ -224,27 +224,38 @@ def table_name(name, installation):
     return f"ouf_d104_{name}_" + hashlib.sha256(installation.encode("ascii")).hexdigest()[:16]
 
 
+def acl_tables(table):
+    return (
+        ("inet", table, ("input", "forward", "output"), "iifname"),
+        ("bridge", f"{table}_bridge", ("forward",), "ibrname"),
+    )
+
+
 def acl(name, link, installation, fenced):
     family = "ip" if link.destination.version == 4 else "ip6"
     target = f"{family} daddr {link.destination} tcp dport {link.port}"
     sources = ", ".join(map(str, link.sources))
     table = table_name(name, installation)
-    # Each file is a complete transaction, compatible with first install and replacement.
-    lines = [f"add table inet {table}", f"delete table inet {table}", f"table inet {table} {{",
-             "  chain peers {"]
-    if not fenced:
-        lines.append(f'    iifname "{link.interface}" {family} saddr {{ {sources} }} return')
-    lines.extend(["    counter drop", "  }"])
-    for hook in ("input", "forward", "output"):
-        decision = "counter drop" if hook == "output" else "jump peers"
-        lines.extend([f"  chain {hook} {{",
-                      f"    type filter hook {hook} priority -5; policy accept;",
-                      f"    {target} {decision}", "  }"])
-    return "\n".join([*lines, "}", ""])
+    # One transaction replaces both families, including on first install.
+    lines = []
+    for nft_family, nft_table, hooks, interface_key in acl_tables(table):
+        qualified = f"{nft_family} {nft_table}"
+        lines.extend([f"add table {qualified}", f"delete table {qualified}", f"table {qualified} {{",
+                      "  chain peers {"])
+        if not fenced:
+            lines.append(f'    meta {interface_key} "{link.interface}" {family} saddr {{ {sources} }} return')
+        lines.extend(["    counter drop", "  }"])
+        for hook in hooks:
+            decision = "counter drop" if hook == "output" else "jump peers"
+            lines.extend([f"  chain {hook} {{",
+                          f"    type filter hook {hook} priority -5; policy accept;",
+                          f"    {target} {decision}", "  }"])
+        lines.append("}")
+    return "\n".join([*lines, ""])
 
 
 def write_private(output, content):
-    directory = private_path(output.parent, directory=True)
+    directory = pki.private_path(output.parent, directory=True)
     with (directory / output.name).open("x", encoding="utf-8", newline="\n") as handle:
         handle.write(content)
 

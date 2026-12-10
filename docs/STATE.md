@@ -1,5 +1,19 @@
 # Stato corrente OUF
 
+## Sprint 03 ? D-104 / D-131
+
+Il candidato Deploy porta il listener D-104 e il precheck di laboratorio
+con due percorsi espliciti. La prova D-131 richiede tutti i nodi approvati
+e una rilettura sotto lock prima dell?apertura MCP?Gateway, per i soli due
+giri D-129. Restano da qualificare lettore e consegna sul sito. L?opt-in
+del laboratorio resta `HELD` fino alla prova di sito.
+[Procedura](OUF_D131_AUTHORITY_ABSENCE.md)
+
+Il candidato fix4 di Deploy #312 aggiunge il recinto `bridge` a D-104 per
+il traffico sulla stessa bridge. Apertura e chiusura applicano insieme le
+tabelle `inet` e `bridge`. La prova di diniego sul sito resta al kit #18.
+[Runbook D-104](OUF_D104_MANDATE_INSTALLATION.md#acl-dei-due-ricevitori)
+
 ## Sprint 03 · ripristino del checkout sui runner self-hosted
 
 Il candidato locale ripristina il checkout completo in 77 passi su

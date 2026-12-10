@@ -20,6 +20,7 @@ HOSTED_LABELS = {"ubuntu-latest", "ubuntu-24.04", "windows-2022"}
 RESTORE_CHECKOUT = "Restore full checkout"
 SPARSE_JOBS = {
     "gateway-authority-module-release": "plan apply migrate rollback",
+    "gateway-analysis-batch-module-release": "plan apply rollback",
     "gateway-iam-adapter-module-release": "plan apply migrate rollback",
     "gateway-source-api-module-release": "plan apply rollback",
     "ingestion-module-release": "plan apply migrate rollback",
@@ -70,7 +71,7 @@ class ManualVpsWorkflows(unittest.TestCase):
         for name in ("onboarding-module-release", "mcp-module-release", "udp-module-release",
                      "ingestion-module-release", "vertical-mock-module-release",
                      "gateway-authority-module-release", "gateway-iam-adapter-module-release",
-                     "gateway-source-api-module-release", "gateway-release",
+                     "gateway-source-api-module-release", "gateway-analysis-batch-module-release", "gateway-release",
                      "semantic-a2-cutover", "semantic-database-migration", "source-api-quota"):
             with self.subTest(workflow=name):
                 jobs = yaml.safe_load((WORKFLOWS / (name + ".yml")).read_bytes())["jobs"]
@@ -94,6 +95,7 @@ class ManualVpsWorkflows(unittest.TestCase):
 
     def test_gateway_source_api_release_and_transport_require_protected_default_branch(self):
         for name, job in (("gateway-source-api-module-release", "intent"),
+                          ("gateway-analysis-batch-module-release", "intent"),
                           ("java-module-artifact-transport", "transport"), ("source-api-quota", "intent")):
             with self.subTest(workflow=name):
                 workflow = yaml.safe_load((WORKFLOWS / (name + ".yml")).read_bytes())
@@ -127,6 +129,26 @@ class ManualVpsWorkflows(unittest.TestCase):
                          "${{ vars.GATEWAY_SOURCE_API_RELEASE_TRANSPORT_PROFILE }}")
         self.assertEqual(step["env"]["INBOX"], "${{ vars.MODULE_RELEASE_INBOX }}")
         self.assertIn('gateway-source-api) PROFILE="$GATEWAY_SOURCE_API_PROFILE" ;;', step["run"])
+        self.assertIn("gateway-analysis-batch", module["options"])
+        self.assertEqual(step["env"]["GATEWAY_ANALYSIS_BATCH_PROFILE"],
+                         "${{ vars.GATEWAY_ANALYSIS_BATCH_RELEASE_TRANSPORT_PROFILE }}")
+        self.assertIn('gateway-analysis-batch) PROFILE="$GATEWAY_ANALYSIS_BATCH_PROFILE" ;;', step["run"])
+
+    def test_gateway_analysis_batch_release_uses_original_digest_for_rollback(self):
+        workflow = yaml.safe_load((WORKFLOWS / "gateway-analysis-batch-module-release.yml").read_bytes())
+        self.assertEqual(event_names(workflow), ["workflow_dispatch"])
+        inputs = workflow.get("on", workflow.get(True))["workflow_dispatch"]["inputs"]
+        self.assertEqual(set(inputs), {"return_plan"})
+        self.assertEqual(workflow["env"]["MODULE"], "gateway-analysis-batch")
+        intent, plan, apply, rollback = (workflow["jobs"][phase] for phase in ("intent", "plan", "apply", "rollback"))
+        self.assertEqual(intent["steps"][0]["env"]["RETURN_PLAN"], "${{ inputs.return_plan }}")
+        self.assertEqual(plan["needs"], "intent")
+        self.assertEqual(plan["if"], "inputs.return_plan == ''")
+        self.assertEqual(apply["needs"], "plan")
+        self.assertEqual(apply["env"]["DIGEST"], "${{ needs.plan.outputs.digest }}")
+        self.assertEqual(rollback["needs"], "intent")
+        self.assertEqual(rollback["if"], "inputs.return_plan != ''")
+        self.assertEqual(rollback["env"], {"PHASE": "rollback", "DIGEST": "${{ needs.intent.outputs.digest }}"})
 
     def test_repository_workflows(self):
         files = sorted([*WORKFLOWS.glob("*.yml"), *WORKFLOWS.glob("*.yaml")])
