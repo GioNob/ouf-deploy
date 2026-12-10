@@ -5,6 +5,14 @@
   "ownerDirection": "MAKE_SEAWEEDFS_WORK_THEN_REPEATABLE_E2E_INDUSTRIALIZE_LATER",
   "document": "docs/OUF_STORAGE_MINIPET.md",
   "status": "F1_PASS_WIDE_COMPONENTS_READY_DISCOVERY_ACTIVATION_PENDING",
+  "d104LaboratoryActivation": {
+    "dateLocal": "2026-12-10",
+    "decision": "D-116 / D-131",
+    "status": "LOCAL_CANDIDATE_SITE_PROOF_PENDING",
+    "document": "docs/OUF_D131_AUTHORITY_ABSENCE.md",
+    "scope": "D129_TWO_CSV",
+    "siteOptIn": "HELD"
+  },
   "semanticT2R3Windows": {
     "dateLocal": "2026-12-08",
     "decision": "R-081 / D-129",

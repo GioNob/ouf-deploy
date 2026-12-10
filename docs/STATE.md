@@ -1,5 +1,14 @@
 # Stato corrente OUF
 
+## Sprint 03 ? D-104 / D-131
+
+Il candidato Deploy porta il listener D-104 e il precheck di laboratorio
+con due percorsi espliciti. La prova D-131 richiede tutti i nodi approvati
+e una rilettura sotto lock prima dell?apertura MCP?Gateway, per i soli due
+giri D-129. Restano da qualificare lettore e consegna sul sito. L?opt-in
+del laboratorio resta `HELD` fino alla prova di sito.
+[Procedura](OUF_D131_AUTHORITY_ABSENCE.md)
+
 ## Sprint 03 · R-081 / D-129
 
 Il candidato locale A2 gestisce il rinnovo del lease nei plan di stop e

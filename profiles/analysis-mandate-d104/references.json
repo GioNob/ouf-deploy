@@ -14,7 +14,7 @@
     "authorizationRightsUrl": "OUF_D104_AUTHORIZATION_RIGHTS_URL",
     "authorizationServerSslBundle": "OUF_D104_AUTHORIZATION_SERVER_SSL_BUNDLE",
     "authorizationUrl": "OUF_D104_AUTHORIZATION_URL",
-    "bindingKeyEnv": "OUF_D104_BINDING_KEY_ENV",
+    "bindingKeyFile": "OUF_D104_BINDING_KEY_FILE",
     "gatewayBindIp": "OUF_D104_GATEWAY_BIND_IP",
     "gatewayClientCaFile": "OUF_D104_GATEWAY_CLIENT_CA_FILE",
     "gatewayIngressInterface": "OUF_D104_GATEWAY_INGRESS_INTERFACE",
@@ -44,11 +44,11 @@
     "rightsUrl": "OUF_D104_RIGHTS_URL",
     "semanticCaFile": "OUF_D104_SEMANTIC_CA_FILE",
     "semanticCertFile": "OUF_D104_SEMANTIC_CERT_FILE",
-    "semanticDiscoveryKeyEnv": "OUF_D104_SEMANTIC_DISCOVERY_KEY_ENV",
+    "semanticDiscoveryKeyFile": "OUF_D104_SEMANTIC_DISCOVERY_KEY_FILE",
     "semanticKeyFile": "OUF_D104_SEMANTIC_KEY_FILE",
-    "semanticReadKeyEnv": "OUF_D104_SEMANTIC_READ_KEY_ENV",
+    "semanticReadKeyFile": "OUF_D104_SEMANTIC_READ_KEY_FILE",
     "semanticUrl": "OUF_D104_SEMANTIC_URL",
-    "startKeyEnv": "OUF_D104_START_KEY_ENV",
+    "startKeyFile": "OUF_D104_START_KEY_FILE",
     "thsClient": "OUF_D104_THS_CLIENT",
     "workload": "OUF_D104_WORKLOAD"
   }

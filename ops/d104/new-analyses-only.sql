@@ -1,4 +1,4 @@
--- Run once on the writer after migration 030, with all BATCH_V1 starts gated.
+-- Run once on the writer after D-104 migrations 025–027, with all BATCH_V1 starts gated.
 BEGIN;
 SET LOCAL lock_timeout = '5s';
 LOCK TABLE ouf_mcp.profile_analysis, ouf_mcp.analysis_batch_mandate IN SHARE ROW EXCLUSIVE MODE;
