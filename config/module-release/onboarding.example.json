@@ -55,15 +55,15 @@
   "ci": {
     "repository": "GioNob/ouf-source-onboarding",
     "workflow": "module-ci.yml",
-    "pullRequest": 82,
-    "sourceCommit": "de982ea18c26d93a59720e06aa1dceb1096cf37f",
-    "sourceTree": "3e33ed884b9c0ad9e2f9fbca780343fa3e77af0b",
+    "pullRequest": 110,
+    "sourceCommit": "a58b515843d5598adec5a5e2c553bee2cdd6c3f7",
+    "sourceTree": "58e8f9f73694ba64885b5a3f552e381b5d698f55",
     "manifestSchema": "ouf.onboarding-tested-image.v1",
     "imageName": "ouf-source-onboarding",
-    "runId": 0,
-    "runAttempt": 0,
-    "artifactId": 0,
-    "zipSha256": "<GitHub artifact SHA-256>",
-    "imageId": "sha256:<approved target engine image ID>"
+    "runId": 48526890856,
+    "runAttempt": 1,
+    "artifactId": 16395242666,
+    "zipSha256": "735b6f986155b3882b51f49876a942295f54fe55301bb975218a410266164086",
+    "imageId": "sha256:a50be3981459a55585dd81c07bd1c2bc7d9edba94256638d10bfa302e835b0d2"
   }
 }
