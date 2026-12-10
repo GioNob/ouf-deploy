@@ -5,6 +5,14 @@
   "ownerDirection": "MAKE_SEAWEEDFS_WORK_THEN_REPEATABLE_E2E_INDUSTRIALIZE_LATER",
   "document": "docs/OUF_STORAGE_MINIPET.md",
   "status": "F1_PASS_WIDE_COMPONENTS_READY_DISCOVERY_ACTIVATION_PENDING",
+  "runnerSparseReset": {
+    "dateLocal": "2026-12-10",
+    "observedRun": "48527519377",
+    "status": "LOCAL_CANDIDATE_RUNNER_VERIFICATION_PENDING",
+    "fullCheckouts": 77,
+    "affectedWorkflows": 71,
+    "document": "docs/OUF_M2_CHECKPOINT_LOG.md#10-dicembre-2026--ripristino-del-checkout-sui-runner-self-hosted"
+  },
   "mcpD129ReleaseContract": {
     "dateLocal": "2026-12-09",
     "status": "LOCAL_CANDIDATE_KIT_REVIEW_PENDING",

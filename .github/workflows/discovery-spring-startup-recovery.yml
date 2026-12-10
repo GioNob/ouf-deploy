@@ -12,6 +12,14 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Restore full checkout
+        shell: bash
+        run: |
+          if ! git sparse-checkout disable ||
+             [[ ! -f scripts/capture-installed-semantic-application.py ]]; then
+            echo 'HELD RUNNER_SPARSE_CHECKOUT' >&2
+            exit 2
+          fi
       - name: Read exact installed JAR without DB, keys, lifecycle or common lock
         run: python3 scripts/capture-installed-semantic-application.py
       - uses: actions/upload-artifact@v4

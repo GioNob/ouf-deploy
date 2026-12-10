@@ -1339,3 +1339,92 @@ finestra di rinnovo. Il correttivo locale usa `r3ObservationSeconds`
 per ogni osservazione nativa e riserva `r3RenewalWaitSeconds` all'attesa
 di `LEASE_READY` e ai nuovi tentativi. La verifica sul runtime R3
 resta pendente. [Procedura](OUF_SEMANTIC_T2_RELEASE_ANY_ORIGIN.md#ripartire-dopo-uno-stop-senza-effetti)
+
+## 10 dicembre 2026 · Ripristino del checkout sui runner self-hosted
+
+Nel run `48527519377` il checkout completo ha ereditato la configurazione
+parziale del runner e il trasporto MCP si è fermato all'import di `tools`.
+Il candidato locale disabilita il checkout parziale dopo 77 checkout
+completi, inclusi quattro checkout in sottodirectory, e verifica i percorsi
+necessari. Un errore di Git o un percorso mancante produce
+`HELD RUNNER_SPARSE_CHECKOUT`. La verifica sul runner resta pendente.
+
+Workflow aggiornati in `.github/workflows/`
+
+- `acquisition-artifact-transport.yml`
+- `acquisition-redaction-artifact-transport.yml`
+- `application-runtime-input-preparation.yml`
+- `candidate-public-roots.yml`
+- `chat-only-recovery-delivery.yml`
+- `chat-only-recovery-installed-read.yml`
+- `chat-recovery-effective-flags-read.yml`
+- `chat-recovery-executor-delivery.yml`
+- `chat-recovery-image-custody.yml`
+- `chat-recovery-migration-contract.yml`
+- `cloud-admission-policy-diagnosis.yml`
+- `csv-functional-stage3-read.yml`
+- `current-r12-custody-read.yml`
+- `discovery-installation-bindings.yml`
+- `discovery-operational-access.yml`
+- `discovery-packaged-flyway-recovery.yml`
+- `discovery-release-plan.yml`
+- `discovery-rollout-topology-read.yml`
+- `discovery-spring-startup-recovery.yml`
+- `durable-v11-target-stage.yml`
+- `gateway-release.yml`
+- `java-module-artifact-transport.yml`
+- `linked-property-config-read.yml`
+- `linked-property-migration-read.yml`
+- `linked-property-runtime-read.yml`
+- `mcp-release-artifact-transport.yml`
+- `mounted-configuration-custody-read.yml`
+- `onboarding-release-artifact-transport.yml`
+- `post-host-network-native-read.yml`
+- `preboot-dns-shape-read.yml`
+- `provider-role-accounts.yml`
+- `provider-role-artifact-plan.yml`
+- `provider-v2-admission-manifest-reader.yml`
+- `provider-v2-creation-topology.yml`
+- `provider-v2-frame-context-read.yml`
+- `provider-v2-image-rootfs.yml`
+- `provider-v2-network-collisions.yml`
+- `provider-v2-network-declarations.yml`
+- `provider-v2-network-handover.yml`
+- `provider-v2-semantic-peer-port.yml`
+- `provider-v2-target-routing-metadata.yml`
+- `r12-public-service-read.yml`
+- `r3-v40-adapter-transport.yml`
+- `release-readiness.yml`
+- `remediated-discovery-release-plan.yml`
+- `remediated-discovery-target-stage.yml`
+- `replacement-configuration-composition.yml`
+- `resilient-worker-target-intake.yml`
+- `retained-network-allocation-read.yml`
+- `retained-network-dependencies-read.yml`
+- `retained-udp-startup-read.yml`
+- `semantic-current-cutover-host.yml`
+- `semantic-current-cutover-inputs-target.yml`
+- `semantic-current-r9-transition-read.yml`
+- `semantic-database-cutover-metadata.yml`
+- `semantic-release-artifact-transport.yml`
+- `semantic-replacement-configuration.yml`
+- `semantic-smoke-quiescence.yml`
+- `semantic-target-backup.yml`
+- `semantic-workload-custody-stage.yml`
+- `signed-discovery-target-stage.yml`
+- `source-revision-authorization.yml`
+- `source-revision-custody.yml`
+- `source-revision-delivery.yml`
+- `source-revision-governed.yml`
+- `source-revision-human-recovery.yml`
+- `source-revision-native-owner.yml`
+- `source-revision-postboot.yml`
+- `source-revision-runtime-inventory.yml`
+- `source-revision-spring-channel-read.yml`
+- `v11-image-import-engine-read.yml`
+
+Le 25 verifiche Python mirate sono passate, incluso il controllo dei pin
+platform-restart e la parità delle righe sorgente. In una repository
+temporanea, il passo MCP ha ripristinato `tools/module_release/transport.py`
+da un checkout parziale e ha restituito `HELD RUNNER_SPARSE_CHECKOUT`
+quando Git o il file richiesto mancavano.

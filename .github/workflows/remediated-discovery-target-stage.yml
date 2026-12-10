@@ -14,11 +14,29 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Restore full checkout
+        shell: bash
+        run: |
+          if ! git sparse-checkout disable ||
+             [[ ! -f scripts/scan-discovery-candidate.py ||
+                ! -f scripts/stage-remediated-discovery.py ]]; then
+            echo 'HELD RUNNER_SPARSE_CHECKOUT' >&2
+            exit 2
+          fi
       - uses: actions/checkout@v4
         with:
           repository: GioNob/ouf-semantic-registry
           ref: 84e91e199892bfda1d116a49f53a9990f61724c7
           path: verification-source
           persist-credentials: false
+      - name: Restore full checkout
+        shell: bash
+        run: |
+          if [[ ! -e verification-source/.git ]] ||
+             ! git -C verification-source sparse-checkout disable ||
+             [[ ! -f verification-source/tools/verify_semantic_image_archive.py ]]; then
+            echo 'HELD RUNNER_SPARSE_CHECKOUT' >&2
+            exit 2
+          fi
       - name: Verify signed exact source archives without importing images
         run: python3 scripts/stage-remediated-discovery.py

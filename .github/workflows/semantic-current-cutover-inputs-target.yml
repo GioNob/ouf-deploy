@@ -15,6 +15,15 @@ jobs:
         with:
           ref: 527710b438fc777428cb9f5e5a6b98c62852231e
           persist-credentials: false
+      - name: Restore full checkout
+        shell: bash
+        run: |
+          if ! git sparse-checkout disable ||
+             [[ ! -f scripts/prepare-current-semantic-cutover-inputs.py ||
+                ! -f tools/semantic_target_review/prepare_application_runtime_inputs.py ]]; then
+            echo 'HELD RUNNER_SPARSE_CHECKOUT' >&2
+            exit 2
+          fi
       - name: Attempt exact qualified isolated preparation with existing noninteractive sudo permission
         shell: bash
         run: |

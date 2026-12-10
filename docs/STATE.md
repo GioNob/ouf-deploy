@@ -1,5 +1,13 @@
 # Stato corrente OUF
 
+## Sprint 03 · ripristino del checkout sui runner self-hosted
+
+Il candidato locale ripristina il checkout completo in 77 passi su
+71 workflow e verifica i file necessari prima di proseguire. Il run
+`48527519377` aveva ereditato il checkout parziale e il modulo Python
+di trasporto MCP risultava assente. La verifica sul runner resta pendente.
+[Inventario nel log](OUF_M2_CHECKPOINT_LOG.md#10-dicembre-2026--ripristino-del-checkout-sui-runner-self-hosted)
+
 ## Sprint 03 · contratto di rilascio MCP D-129
 
 Il candidato locale ammette MCP #143 dalla base 029 con la coppia 030/031

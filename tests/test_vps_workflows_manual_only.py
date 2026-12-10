@@ -17,6 +17,22 @@ COHORT_LABS = {
 # Literal GitHub-hosted labels reviewed for this repository. An expression,
 # private label or runner group must be treated as potentially self-hosted.
 HOSTED_LABELS = {"ubuntu-latest", "ubuntu-24.04", "windows-2022"}
+RESTORE_CHECKOUT = "Restore full checkout"
+SPARSE_JOBS = {
+    "gateway-authority-module-release": "plan apply migrate rollback",
+    "gateway-iam-adapter-module-release": "plan apply migrate rollback",
+    "gateway-source-api-module-release": "plan apply rollback",
+    "ingestion-module-release": "plan apply migrate rollback",
+    "mcp-module-release": "plan apply migrate mcp-retention-admin-032 analysis-retention-once rollback",
+    "module-install": "plan apply rollback",
+    "onboarding-module-release": "plan apply migrate rollback",
+    "semantic-a2-cutover": "plan apply migrate sign proof",
+    "semantic-database-migration": "plan",
+    "source-api-quota": "plan",
+    "udp-module-release": "plan apply migrate rollback",
+    "vertical-mock-admin": "intent",
+    "vertical-mock-module-release": "plan apply",
+}
 
 
 def needs_manual_dispatch(job, local_workflows):
@@ -105,7 +121,8 @@ class ManualVpsWorkflows(unittest.TestCase):
         self.assertIn("gateway-source-api", module["options"])
         job = workflow["jobs"]["transport"]
         self.assertEqual(job["environment"], "ouf-vps-privileged")
-        step = next(s for s in job["steps"] if "run" in s)
+        step = next(s for s in job["steps"] if s.get("name") ==
+                    "Verify publisher, original ZIP and image archive in the installation inbox")
         self.assertEqual(step["env"]["GATEWAY_SOURCE_API_PROFILE"],
                          "${{ vars.GATEWAY_SOURCE_API_RELEASE_TRANSPORT_PROFILE }}")
         self.assertEqual(step["env"]["INBOX"], "${{ vars.MODULE_RELEASE_INBOX }}")
@@ -137,6 +154,57 @@ class ManualVpsWorkflows(unittest.TestCase):
                 if guarded:
                     self.assertEqual(events, ["workflow_dispatch"],
                                      f"{path.name}: jobs {guarded} require workflow_dispatch only")
+
+    def test_self_hosted_checkout_modes(self):
+        sparse_jobs = set()
+        for path in sorted([*WORKFLOWS.glob("*.yml"), *WORKFLOWS.glob("*.yaml")]):
+            workflow = yaml.safe_load(path.read_bytes())
+            for name, job in workflow["jobs"].items():
+                if "runs-on" not in job:
+                    continue
+                self_hosted = needs_manual_dispatch(job, set())
+                with self.subTest(workflow=path.name, job=name):
+                    steps = job.get("steps", [])
+                    expected_restores = []
+                    for index, step in enumerate(steps):
+                        if not step.get("uses", "").lower().startswith("actions/checkout@"):
+                            continue
+                        options = step.get("with", {})
+                        if "sparse-checkout" in options:
+                            sparse_jobs.add((path.stem, name))
+                            expected = {"persist-credentials": False, "sparse-checkout": ".github/scripts"}
+                            if path.stem == "mcp-module-release":
+                                expected.update({
+                                    "sparse-checkout": "/.github/scripts/\n/scripts/mcp-retention-release.py\n",
+                                    "sparse-checkout-cone-mode": False,
+                                })
+                            elif path.stem == "vertical-mock-admin":
+                                expected["sparse-checkout"] = "tools/module_release\ntools/privileged_executor\n"
+                            self.assertEqual(options, expected)
+                        elif self_hosted:
+                            expected_restores.append(index + 1)
+
+                    restores = [index for index, step in enumerate(steps) if step.get("name") == RESTORE_CHECKOUT]
+                    self.assertEqual(restores, expected_restores)
+                    for index in restores:
+                        step = steps[index]
+                        self.assertEqual(set(step), {"name", "shell", "run"})
+                        self.assertEqual(step["shell"], "bash")
+                        checkout_path = steps[index - 1].get("with", {}).get("path")
+                        git = f"git -C {checkout_path}" if checkout_path else "git"
+                        self.assertIn(f"! {git} sparse-checkout disable ||", step["run"])
+                        paths = re.findall(r"! -[fd] ([^\s]+)", step["run"])
+                        self.assertTrue(paths, "Check required paths after restoring the full checkout")
+                        for required in paths:
+                            if checkout_path:
+                                self.assertTrue(required.startswith(f"{checkout_path}/"), required)
+                            else:
+                                self.assertTrue((WORKFLOWS.parents[1] / required).exists(), required)
+                        self.assertIn("echo 'HELD RUNNER_SPARSE_CHECKOUT' >&2\n  exit 2", step["run"])
+
+        self.assertEqual(sparse_jobs, {
+            (workflow, job) for workflow, jobs in SPARSE_JOBS.items() for job in jobs.split()
+        })
 
     def test_cohort_lab_callers(self):
         lab = "storage-452-generation33-runtime-labs.yml"
