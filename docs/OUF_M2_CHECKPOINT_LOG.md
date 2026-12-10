@@ -1323,6 +1323,15 @@ render dal sorgente fissato riproduce i wrapper 44 e aggiunge quelli 45.
 Restano la review della testa finale, l'allineamento del kit privato e
 la prova su sito. [Procedura](OUF_SEMANTIC_T2_RELEASE_ANY_ORIGIN.md#ritirare-il-ritorno-79-e-ammettere-4445-per-81)
 
+## 9 dicembre 2026 · contratto di rilascio MCP D-129
+
+Il candidato ammette dalla 029 le migrazioni 030/031 di MCP #143 con i
+checksum del kit e usa la review dell'esecutore per attivare i job di
+retention. T2 conserva l'obbligo del profilo amministrativo. D-126 rinvia
+T2 a dopo l'E2E. La ripresa richiede migrazioni rinumerate sopra D-129.
+La review del kit e l'applicazione restano pendenti.
+[Contratto operativo](OUF_MODULE_RELEASE.md#mcp-d-129)
+
 ## 10 dicembre 2026 · R-081 / D-129 · Timeout della sonda C
 
 Nel run `48495664594` il preflight della sonda C è scaduto nella

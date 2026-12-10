@@ -29,8 +29,8 @@ def main():
     review = result.get("retentionReview")
     rows = result.get("databaseReview", {}).get("migrations")
     facts = []
-    retention_version = common["MCP_RETENTION_SCHEMA_VERSION"]
-    if phase != "plan" or review is not None or any(row["version"] >= retention_version for row in rows or []):
+    has_retention = "retentionReview" in result
+    if phase != "plan" or has_retention:
         facts = common["retention_facts"](review)
     if phase != "plan" and (stamp != req["digest"] or review.get("status") != "VERIFIED"
                             or review.get("planSha256") != stamp):
@@ -45,7 +45,7 @@ def main():
     with open(env["GITHUB_OUTPUT"], "a") as output:
         print("digest=" + stamp, "status=" + result["status"], sep="\n", file=output)
         if phase == "plan":
-            print("retention=" + ("true" if review else "false"), file=output)
+            print("retention=" + ("true" if has_retention else "false"), file=output)
             if rows is not None:
                 print("migrations=" + json.dumps([{k: row[k] for k in ("version", "checksum")} for row in rows]),
                       file=output)
