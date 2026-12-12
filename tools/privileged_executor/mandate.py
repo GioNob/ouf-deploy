@@ -89,6 +89,18 @@ def validate(req, policy):
     elif req.get("operation") == "gateway-release":
         from gateway_policy import valid_request
         need("gateway" in policy and valid_request(req, common), "GATEWAY_REQUEST_SCOPE")
+    elif req.get("operation") == "apisix-runtime-key":
+        from gateway_policy import valid_profile, valid_start_key
+        gateway = policy.get("gateway")
+        phase = req.get("phase")
+        fields = common | {"operation"}
+        if phase == "return":
+            fields = fields | {"releaseRun"}
+            need(isinstance(req.get("releaseRun"), str)
+                 and re.fullmatch("[1-9][0-9]{0,19}", req["releaseRun"])
+                 and req["releaseRun"] != req.get("run"), "APISIX_KEY_REQUEST_SCOPE")
+        need(set(req) == fields and phase in ("plan", "apply", "verify", "return")
+             and valid_profile(gateway) and valid_start_key(gateway["values"]), "APISIX_KEY_REQUEST_SCOPE")
     elif req.get("operation") == "seaweedfs-cert-renewal":
         need(set(req) == common | {"operation"} and req["phase"] == "apply"
              and req["digest"] == intent(req), "CERT_RENEWAL_REQUEST_SCOPE")
@@ -150,6 +162,8 @@ def authorize(req, policy, get, state):
         "gateway-release", "vertical-mock-admin", "seaweedfs-cert-renewal", *DATABASE_REQUESTS
     ):
         workflow = f".github/workflows/{req['operation']}.yml"
+    if req.get("operation") == "apisix-runtime-key":
+        workflow = ".github/workflows/apisix-runtime-key.yml"
     need(str(run["id"]) == req["run"] and run["run_attempt"] == 1
          and run["event"] == "workflow_dispatch" and run["status"] in ("in_progress", "queued")
          and run["path"] == workflow and run["head_sha"] == req["commit"]
@@ -173,6 +187,10 @@ def authorize(req, policy, get, state):
         need(allowed, "ENVIRONMENT_UNPROTECTED")
         begin_plan(state / req["run"])
         return digest({"mandate": req, "environmentId": env["id"], "approval": "none"})
+    if req.get("operation") == "apisix-runtime-key" and req["phase"] == "verify":
+        from store import read
+        need(allowed and read(state / req["run"] / "approvals") == ["apply"], "EXACT_HUMAN_REVIEW_REQUIRED")
+        return digest({"mandate": req, "environmentId": env["id"], "approval": "verified-apply"})
     approvals = [r["user"]["id"] for r in get(path + "/approvals") if r.get("state") == "approved"
                  and r["user"]["type"] == "User" and r["user"]["id"] in allowed
                  and any(e["id"] == env["id"] and e["name"] == env["name"] for e in r["environments"])]
@@ -258,6 +276,8 @@ def cutover_request_fields(req, common):
 def authorize_protected_ref(req, policy, get, state):
     branch = get("/branches/" + quote(policy["branch"], safe=""))
     need(protected_ref(req, policy, get, branch), "PROTECTED_REF_DRIFT")
+    if req.get("operation") == "apisix-runtime-key":
+        need(get("")["default_branch"] == policy["branch"], "PROTECTED_REF_DRIFT")
     if req.get("operation") != "vertical-mock-admin":
         return None
     need(get("")["default_branch"] == policy["branch"], "PROTECTED_REF_DRIFT")
@@ -283,6 +303,10 @@ def protected_ref(req, policy, get, branch):
 
 
 def consume_direct_approval(req, directory, index, consume):
+    if req.get("operation") == "apisix-runtime-key" and req["phase"] == "apply":
+        from store import read
+        plan = directory / "apisix-key.plan"
+        need(plan.is_file() and digest(read(plan)) == req["digest"], "APPROVED_PLAN_DRIFT")
     if req.get("operation") == "source-api-quota":
         from store import read
         need(index == 1, "EXACT_HUMAN_REVIEW_REQUIRED")

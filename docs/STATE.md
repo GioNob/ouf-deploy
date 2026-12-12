@@ -1,5 +1,21 @@
 # Stato corrente OUF
 
+## Sprint 05 · Deploy #317, prova APISIX D-129
+
+Il secondo log CI identifica `ENDPOINT_DELTA` senza i valori di inspect.
+La prova offline riproduce il blocco se l'hostname ereditato riporta il
+CID breve precedente negli alias. La fixture usa ora il suo alias stabile
+anche come hostname. Prima dello stop si verificano anche gli indirizzi
+già valorizzati e le opzioni aggiunte. Restano da confermare sul motore
+la diagnosi, la firma e il ritorno D-080. In caso di nuovo blocco il test
+nativo riporta il confronto per campo senza valori privati.
+
+## Sprint 03 · Chiave APISIX D-129
+
+Il candidato locale aggiunge il flusso A2 per la chiave batch e il ritorno
+del predecessore. La preparazione del file root e la prova sul sito restano
+pendenti. [Procedura](OUF_APISIX_RUNTIME_KEY.md)
+
 ## Sprint 03 ? D-104 / D-131
 
 Il candidato Deploy porta il listener D-104 e il precheck di laboratorio

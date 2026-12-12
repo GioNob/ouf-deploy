@@ -1444,3 +1444,28 @@ platform-restart e la parità delle righe sorgente. In una repository
 temporanea, il passo MCP ha ripristinato `tools/module_release/transport.py`
 da un checkout parziale e ha restituito `HELD RUNNER_SPARSE_CHECKOUT`
 quando Git o il file richiesto mancavano.
+
+## 10 dicembre 2026 · Chiave APISIX D-129
+
+Il candidato locale aggiunge il dispatch governato per la chiave batch
+in APISIX. Il piano vincola frame, file e stato Admin. La verifica
+interroga il worker via socket Unix. Il ritorno usa il CID trattenuto
+e la configurazione originale. La qualifica sul sito resta pendente.
+[Procedura](OUF_APISIX_RUNTIME_KEY.md)
+
+## 12 dicembre 2026 · Deploy #317, reti della prova APISIX D-129
+
+La fixture usa il nome della rete per il lancio e un IPv4 esplicito nella
+sottorete di prova, separata da quella del gate Semantic. Il log CI iniziale
+non distingue tra rete inattesa e differenza nei parametri dell'endpoint.
+La prova locale di disgiunzione passa. La conferma sul motore resta pendente.
+
+## 12 dicembre 2026 · Deploy #317, confronto degli endpoint APISIX
+
+Il secondo log CI riporta `ENDPOINT_DELTA`. Manca l'inspect del candidato.
+La simulazione della [vista API 1.44](../scripts/cutover-semantic-provider-20261111.py#L356)
+riproduce il blocco quando l'hostname coincide con il CID breve del
+predecessore. Con l'hostname uguale all'alias della fixture, la simulazione
+completa apply, verify e return anche partendo da un IPv4 dinamico.
+Le prove di variazione di rete, alias, indirizzi e opzioni si fermano
+prima dello stop. Il job nativo resta da verificare.
