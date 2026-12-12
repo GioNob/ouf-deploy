@@ -26,6 +26,7 @@ esito, orari, etichette logiche, copertura e digest.
 | `nodes` | Oggetto indicizzato per etichetta logica. Una voce per nodo. Esattamente un nodo coordinatore locale. |
 | `nodes.*.machineSha256`, `transport` | SHA-256 di `/etc/machine-id` senza newline. `transport` è `null` in locale. Per un nodo remoto contiene `sshConfig`, `host`, `python`, `checkout`. Usare un alias SSH verso root, configurazione privata e host key fissata. `python` e `checkout` sono percorsi assoluti. Il nodo esegue gli stessi byte del lettore verificati per digest. |
 | `nodes.*.containers` | Oggetto indicizzato per nome effettivo, senza slash iniziale, con `role`, `imageId` e `commandSha256`. Coprire tutti i container dell’Engine. Ruoli `mcp`, `apisix`, `analysis-batch`, `authority`, `other`. `imageId` è il digest Engine completo. `commandSha256` è `authority_inventory.digest([Path, *Args])` dall’inspect, sulla coppia effettiva di Docker. |
+| `nodes.*.retainedPredecessors` | Oggetto facoltativo da CID Docker completo (64 caratteri esadecimali minuscoli) a nome di custodia senza slash iniziale. Il nome deve comparire una sola volta nella mappa e avere una voce `containers` con ruolo `mcp` oppure `other` (per esempio Onboarding). Ricavare CID e nome dal rilascio governato e riconciliare il nome con il suo `retainedName` o `failedName`. Il digest approvato del piano comprende entrambe le voci. |
 | `nodes.*.startupPaths`, `a2Profiles`, `startupSha256` | Percorsi assoluti delle radici degli avvii di sito e dei profili A2 applicabili, più digest di sorgenti e riferimenti risolti. Acquisire evidenza indipendente per un nodo senza A2. Il lettore integra le radici con unità installate e caricate, drop-in, generatori, cron/at, SysV e configurazione del daemon. |
 | `nodes.*.bundlePaths`, `bundleSha256` | Percorsi assoluti del bundle APISIX installato e digest dei byte osservati. Obbligatori sui nodi APISIX. |
 | `publication` | Binding aggiuntivi obbligatori per aprire la finestra D-131, descritti sotto. |
@@ -41,6 +42,15 @@ comandi dinamici e formati privi di risolutore producono `HELD`. Un
 orchestratore o runtime aggiuntivo richiede un lettore qualificato.
 La presenza contemporanea di più Engine, Swarm, kubelet o conmon blocca
 la prova.
+
+Il lettore verifica ogni predecessore a entrambe le letture Docker.
+Richiede CID e nome esatti, stato `exited` o `created`, `Running=false`,
+`Restarting=false`, PID zero, mappa delle reti vuota e policy di
+riavvio `no`. Il container resta nell’inventario Docker e nella scansione
+degli avvii. Il lettore verifica ruolo, immagine e comando con i pin
+di `containers` e vincola la configurazione al digest Docker del frame.
+Un predecessore che non soddisfa la prova di custodia o un MCP
+fermo privo della dichiarazione produce `HELD`.
 
 Per APISIX usare il percorso effettivo `/usr/local/apisix/conf/config.yaml`
 montato RO e PyYAML sui nodi. La modalità `standalone` usa il provider YAML
@@ -111,9 +121,10 @@ In una shell che interrompe la sequenza su errore, scegliere una sola modalità.
 python3 -m tools.analysis_mandate_deploy.authority_absence "${d104_scope[@]}" >"$D104_ABSENCE_RECEIPT"
 ```
 
-Passare un `--mcp-inspect <file>` per replica in entrambi i casi. Prima
-dell’opt-in `activation_check` richiede `D104_ACTIVATION_PRECHECK_OK`, una
-sola `OUF_ANALYSIS_RUN_ENABLED=false` e tutte le nove ENV batch assenti.
+Passare un `--mcp-inspect <file>` per ogni replica MCP operativa in
+entrambi i casi. Prima dell’opt-in `activation_check` richiede
+`D104_ACTIVATION_PRECHECK_OK`, una sola `OUF_ANALYSIS_RUN_ENABLED=false`
+e tutte le nove ENV batch assenti sulle repliche operative.
 La ricevuta D-131 dura 120 secondi dall’inizio della lettura e vincola boot,
 generazioni Docker, avvii, profilo, routing, bundle e piano.
 
@@ -126,12 +137,21 @@ digest sono SHA-256 esadecimali e i percorsi sono assoluti.
 | --- | --- |
 | `runner`, `runnerSha256` | Eseguibile privato dell’owner del sito e digest dei suoi byte. Collega i comandi governati di PKI, ACL Authorization, apply/rilettura dell’opt-in e D-129. |
 | `effectiveProfile` | File privato effettivo del sito, riletto prima della pubblicazione e dopo la chiusura. Conservare una copia immutabile del profilo attivo per `--profile`, con i byte approvati in `profileSha256`. |
-| `closedProfileSha256`, `closedNodes` | Pin del profilo con gli stessi riferimenti e `batchOptIn=false`, e inventario approvato del frame chiuso. Stessi nodi, trasporti, nomi e ruoli. Usare i pin attesi dopo il ripristino per startup, routing e bundle. |
+| `closedProfileSha256`, `closedNodes` | Pin del profilo con gli stessi riferimenti e `batchOptIn=false`, e inventario approvato del frame chiuso. Conservare identità dei nodi, trasporti, nomi e ruoli dei servizi e i predecessori già dichiarati con i relativi pin. Aggiungere i nuovi predecessori sia a `containers` sia a `retainedPredecessors` del nodo in `closedNodes`. Usare i pin attesi dopo il ripristino per startup, routing e bundle. |
 | `bindingsSha256` | Digest canonico `authority_inventory.digest(values)` dei binding compilati da `profile.resolve` con l’ambiente privato atteso. |
 | `fragment`, `bootRuleset` | Frammento Gateway e ruleset di boot che lo include esplicitamente sul coordinatore ricevente MCP→Gateway. Il frammento iniziale e il kernel devono contenere il diniego. |
 | `writer` | Servizio libpq privato `service`, `systemIdentifier` e `databaseOid` approvati, ultimi due come stringhe decimali. |
 | `d080Receipt`, `d080ReceiptSha256` | Ricevuta privata del ritorno D-080 riuscito per la consegna in apertura e pin dei suoi byte. L’owner riconcilia la prova con le immagini e i binding del frame corrente. |
 | `journal` | Nuovo percorso in directory privata. Conservare journal e piano per il recupero a finestra scaduta. |
+
+Nel precheck dopo 11e dichiarare il predecessore MCP privo del flag.
+Dopo 15 includere nel frame attivo anche i predecessori dei rilasci di
+opt-in, con le loro configurazioni di custodia. Prima dell’approvazione
+del piano attivo ricavare i nuovi CID da trattenere dopo 19b dalle repliche
+vive di MCP e Onboarding. Abbinarli in `closedNodes` ai nomi di custodia
+dei piani inversi. Il gate verifica le nove ENV batch attive sulle sole
+repliche operative MCP in apertura e la loro assenza sulle repliche
+operative dopo gli inversi.
 
 L’eseguibile riceve fase e percorso del piano come argomenti, e JSON con
 `phase`, `planSha256` e `frameSha256` su stdin. Eredita il descrittore

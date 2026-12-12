@@ -33,9 +33,13 @@ def validate(spec, nodes):
     require(evidence.fields(closed, set(nodes)), "CLOSURE_TOPOLOGY")
     for name, node in closed.items():
         evidence.validate_node(node)
-        require(all(node[key] == nodes[name][key] for key in ("machineSha256", "transport"))
-                and {name: item["role"] for name, item in node["containers"].items()} ==
-                {name: item["role"] for name, item in nodes[name]["containers"].items()}, "CLOSURE_TOPOLOGY")
+        active = nodes[name]
+        retained = active.get("retainedPredecessors", {})
+        require(all(node[key] == active[key] for key in ("machineSha256", "transport"))
+                and evidence.service_roles(node) == evidence.service_roles(active)
+                and retained.items() <= node.get("retainedPredecessors", {}).items()
+                and all(node["containers"][name] == active["containers"][name] for name in retained.values()),
+                "CLOSURE_TOPOLOGY")
     writer = spec["writer"]
     require(evidence.fields(writer, {"service", "systemIdentifier", "databaseOid"})
             and evidence.named(writer["service"])
