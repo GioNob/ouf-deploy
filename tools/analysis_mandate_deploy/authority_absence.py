@@ -81,8 +81,9 @@ def proxy_spec(spec):
 
 
 def validate_node(node):
-    require(fields(node, {"machineSha256", "transport", "containers", "apisix", "a2Profiles",
-                          "startupPaths", "startupSha256", "bundlePaths", "bundleSha256"}), "NODE_PLAN")
+    require(isinstance(node, dict) and node.keys() - {"retainedPredecessors"} ==
+            {"machineSha256", "transport", "containers", "apisix", "a2Profiles",
+             "startupPaths", "startupSha256", "bundlePaths", "bundleSha256"}, "NODE_PLAN")
     require(pin(node["machineSha256"]) and pin(node["startupSha256"])
             and pin(node["bundleSha256"]) and paths(node["bundlePaths"])
             and paths(node["startupPaths"]) and paths(node["a2Profiles"]), "NODE_PLAN")
@@ -97,11 +98,20 @@ def validate_node(node):
         require(named(name) and fields(spec, {"role", "imageId", "commandSha256"})
                 and spec["role"] in ROLES and spec["imageId"].startswith("sha256:")
                 and pin(spec["imageId"][7:]) and pin(spec["commandSha256"]), "NODE_CONTAINERS")
+    retained = node.get("retainedPredecessors", {})
+    require(isinstance(retained, dict) and all(
+        pin(cid) and named(name) and name in containers and containers[name]["role"] in {"mcp", "other"}
+        for cid, name in retained.items()) and len(set(retained.values())) == len(retained), "RETAINED_PREDECESSORS")
     require(set(node["apisix"]) == {name for name, spec in containers.items() if spec["role"] == "apisix"},
             "APISIX_COVERAGE")
     require(not node["apisix"] or node["bundlePaths"], "APISIX_BUNDLE_COVERAGE")
     for spec in node["apisix"].values():
         proxy_spec(spec)
+
+
+def service_roles(node):
+    retained = set(node.get("retainedPredecessors", {}).values())
+    return {name: spec["role"] for name, spec in node["containers"].items() if name not in retained}
 
 
 def validate_plan(plan):
@@ -115,7 +125,7 @@ def validate_plan(plan):
         validate_node(node)
     require(sum(node["transport"] is None for node in nodes.values()) == 1
             and len({node["machineSha256"] for node in nodes.values()}) == len(nodes), "TOPOLOGY_IDENTITIES")
-    roles = {item["role"] for node in nodes.values() for item in node["containers"].values()}
+    roles = {role for node in nodes.values() for role in service_roles(node).values()}
     require({"mcp", "apisix", "analysis-batch"} <= roles and any(node["a2Profiles"] for node in nodes.values()),
             "TOPOLOGY_INCOMPLETE")
     if "publication" in plan:
@@ -193,10 +203,13 @@ def observations(plan):
                 and type(row["startupAuthority"]) is bool and row["machineSha256"] == node["machineSha256"]
                 and row["startupSha256"] == node["startupSha256"]
                 and row["bundleSha256"] == node["bundleSha256"], "NODE_COVERAGE")
+        roles = service_roles(node)
+        retained = node.get("retainedPredecessors", {})
         for role in ("mcp", "authority"):
-            expected = sum(spec["role"] == role for spec in node["containers"].values())
+            expected = sum(value == role for value in roles.values())
             found = row[role]
             require(isinstance(found, dict) and len(found) == expected
+                    and not (found.keys() & retained.keys())
                     and all(pin(cid) and pin(value) for cid, value in found.items()), "REPLICA_COVERAGE")
         require(isinstance(row["mcpBatch"], dict) and row["mcpBatch"].keys() == row["mcp"].keys()
                 and all(pin(value) for value in row["mcpBatch"].values()), "MCP_BATCH_ENV_COVERAGE")

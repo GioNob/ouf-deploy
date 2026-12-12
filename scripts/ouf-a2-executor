@@ -20,7 +20,7 @@ from mandate import Held, authorize, github_reader, need, validate
 from store import read, trusted
 from pipeline import Cutover, adopt_cli, install_cert_renewal, prepare_entry_environment
 from module_operation import ModuleInstall, ModuleRelease
-from gateway_operation import GatewayRelease
+from gateway_operation import dispatch_gateway
 from vertical_mock_admin import OPERATION, VerticalMockAdmin
 from source_api_quota import execute as quota
 def dispatch(req, cfg, state, get, source_get=None, *, token=None):
@@ -31,8 +31,8 @@ def dispatch(req, cfg, state, get, source_get=None, *, token=None):
         return Cutover(cfg, state, req).database_operation(review)
     if req.get("operation") == "module-release":
         return ModuleRelease(cfg, state, req).execute(review)
-    if req.get("operation") == "gateway-release":
-        return GatewayRelease(cfg, state, req).execute(review, token)
+    if req.get("operation") in ("gateway-release", "apisix-runtime-key"):
+        return dispatch_gateway(cfg, state, req, review, token)
     return quota(cfg, state, req, review) if req.get("operation") == "source-api-quota" else (VerticalMockAdmin(cfg, req) if req.get("operation") == OPERATION else Cutover(cfg, state, req, source_get)).execute(review)
 
 

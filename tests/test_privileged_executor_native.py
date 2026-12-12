@@ -21,6 +21,9 @@ from semantic_identity_v25 import semantic_configuration
 from store import Journal
 
 
+GATE_SUBNET = ipaddress.ip_network("192.0.2.0/27")
+
+
 class NativeGateFixture(unittest.TestCase):
     def start_baseline(self, *, worker_enabled, aliases=(), extra_env=()):
         self.assertEqual(os.geteuid(), 0)
@@ -34,7 +37,7 @@ class NativeGateFixture(unittest.TestCase):
         # and a long-lived test JAR that needs no credentials or external traffic.
         name = "a2-fixture-" + uuid.uuid4().hex
         net = engine.call("POST", "networks/create", {"Name":name, "Driver":"bridge", "Internal":True,
-                      "IPAM":{"Config":[{"Subnet":"192.0.2.0/27"}]}})["Id"]
+                      "IPAM":{"Config":[{"Subnet":str(GATE_SUBNET)}]}})["Id"]
         self.addCleanup(engine.call, "DELETE", f"networks/{net}")
         network = engine.call("GET", f"networks/{net}")
         subnet = ipaddress.ip_network(network["IPAM"]["Config"][0]["Subnet"])

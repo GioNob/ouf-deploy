@@ -157,7 +157,7 @@ def check_created_networks(old, doc):
         require(actual.get("NetworkID") in ("", ep["NetworkID"])
                 and actual.get("IPAMConfig") == cfg["IPAMConfig"]
                 and set(actual.get("Aliases") or ()) in (names, names | {doc["Id"][:12]})
-                and all(actual.get(k) == cfg[k] for k in ("DriverOpts", "Links", "GwPriority") if k in cfg),
+                and created_addresses_and_options_match(cfg, actual),
                 "ENDPOINT_DELTA")
 
 
@@ -207,3 +207,17 @@ from .public_output import binding, observed_binding as frame_binding
 def bind_frame(doc, recorded, values):
     # A stored frame uses the algorithm selected by its authenticated source plan.
     return binding("frame", values) if recorded else frame_binding("frame", doc, values)
+
+
+def created_addresses_and_options_match(cfg, actual):
+    # Before start, addresses can still be unallocated. IPAM itself is
+    # checked exactly by check_created_networks, including for dynamic origins.
+    for field, key in (("IPAddress", "IPv4Address"), ("GlobalIPv6Address", "IPv6Address")):
+        if actual.get(field, "") not in ("", cfg["IPAMConfig"].get(key, "")):
+            return False
+    for field, empty in (("DriverOpts", {}), ("Links", [])):
+        value = actual.get(field)
+        if (empty if value is None else value) != cfg.get(field, empty):
+            return False
+    priority = actual.get("GwPriority", 0)
+    return type(priority) is int and priority == cfg.get("GwPriority", 0)

@@ -5,6 +5,26 @@
   "ownerDirection": "MAKE_SEAWEEDFS_WORK_THEN_REPEATABLE_E2E_INDUSTRIALIZE_LATER",
   "document": "docs/OUF_STORAGE_MINIPET.md",
   "status": "F1_PASS_WIDE_COMPONENTS_READY_DISCOVERY_ACTIVATION_PENDING",
+  "rowModelProfiles": {
+    "dateLocal": "2026-12-12",
+    "status": "OFFLINE_SYNTHETIC_ONLY",
+    "document": "docs/OUF_ROW_MODEL_PROFILES.md",
+    "plan": "releases/row-model-plan.json",
+    "profile": "profiles/row-model/profile.json",
+    "rollbackCompatible": false,
+    "apply": false
+  },
+  "d129ApisixRuntimeKey": {
+    "dateLocal": "2026-12-10",
+    "status": "LOCAL_CANDIDATE_SITE_PROOF_PENDING",
+    "nativeFixture": {
+      "dateLocal": "2026-12-12",
+      "status": "LOCAL_STABLE_HOSTNAME_NATIVE_CI_PENDING",
+      "lastNativeFailure": "ENDPOINT_DELTA",
+      "candidateInspectCaptured": false
+    },
+    "document": "docs/OUF_APISIX_RUNTIME_KEY.md"
+  },
   "d104LaboratoryActivation": {
     "dateLocal": "2026-12-10",
     "decision": "D-116 / D-131",
@@ -12,6 +32,11 @@
     "document": "docs/OUF_D131_AUTHORITY_ABSENCE.md",
     "scope": "D129_TWO_CSV",
     "siteOptIn": "HELD",
+    "m8RetainedPredecessors": {
+      "finding": "B-3",
+      "status": "LOCAL_CANDIDATE_SITE_PROOF_PENDING",
+      "fixtureFrames": ["11e", "15", "19b"]
+    },
     "d104BridgeFence": {
       "deployReview": 312,
       "finding": "B-2",

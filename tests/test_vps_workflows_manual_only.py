@@ -115,6 +115,20 @@ class ManualVpsWorkflows(unittest.TestCase):
         self.assertEqual(apply["name"], "apply ${{ needs.plan.outputs.digest }}")
         self.assertEqual(apply["env"]["DIGEST"], "${{ needs.plan.outputs.digest }}")
 
+    def test_apisix_runtime_key_uses_one_review_and_checks_out_each_vps_phase(self):
+        workflow = yaml.safe_load((WORKFLOWS / "apisix-runtime-key.yml").read_bytes())
+        self.assertEqual(event_names(workflow), ["workflow_dispatch"])
+        self.assertEqual(workflow["concurrency"]["group"], "ouf-vps-privileged-operations")
+        jobs = workflow["jobs"]
+        self.assertEqual(jobs["verify"]["needs"], ["plan", "apply"])
+        self.assertEqual({name for name, job in jobs.items() if "environment" in job}, {"apply", "return"})
+        for phase in ("plan", "apply", "verify", "return"):
+            job = jobs[phase]
+            self.assertIn("ouf-vps-test", job["runs-on"])
+            self.assertIn("git sparse-checkout disable", job["steps"][1]["run"])
+            self.assertEqual(job["name"], phase + " ${{ needs." + (
+                "intent" if phase in ("plan", "return") else "plan") + ".outputs.digest }}")
+
     def test_gateway_source_api_transport_dispatch(self):
         workflow = yaml.safe_load((WORKFLOWS / "java-module-artifact-transport.yml").read_bytes())
         self.assertEqual(event_names(workflow), ["workflow_dispatch"])

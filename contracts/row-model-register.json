@@ -1,0 +1,60 @@
+{
+  "schema": "ouf.configuration-register.entries.v1",
+  "entries": [
+    {
+      "id": "deploy.row-model.profile",
+      "version": 2,
+      "owner": "ouf-deploy",
+      "class": "configurazione",
+      "archive": "profile.json e delta spento. Per nodo e replica, riferimenti di rete, URL e percorsi, tenant, realm, issuer, audience, sessione trusted e CSRF, limiti, opzioni ed exchange Gateway, matrice RowDraft e row-control, routes-file con sei scope e lookup, pin client/Gateway e decision-path I, workload U, storico e SPRING_FLYWAY_LOCATIONS.",
+      "secrets": false,
+      "capture": "Custode A2. Acquisire H di profilo, matrice estratta, riferimenti client e TLS separati O/Authorization per destinatario e tokenFile per scope. Nessun materiale risolto.",
+      "restore": "Ripristinare per nodo il delta spento e i percorsi approvati. Confrontare prima di ogni avvio le due location UDP, le rotte e i legami IAM. Nessun grant implicito.",
+      "test": "Confrontare matrice dei candidati, pin del profilo, manifest pubblico e nove assenze MCP."
+    },
+    {
+      "id": "deploy.row-model.selection",
+      "version": 2,
+      "owner": "ouf-deploy",
+      "class": "configurazione privata",
+      "archive": "Manifest, release e generation, H regola e source, pairRelations ed evidenza ATTESTED, Classification, righe sintetiche CSV, selezione ordinata e pin units Onboarding/MCP, archivio, preflight, pubblicazione nativa e riserva checksum.",
+      "secrets": false,
+      "capture": "Conservare copie immutabili cifrate, revisione, generation, ricevute dei proprietari e digest senza istanze nelle evidenze pubbliche.",
+      "restore": "Ricollegare versioni approvate e storici su volumi protetti prima di riattivare i consumatori. Rileggere dinieghi correnti.",
+      "test": "Confrontare H della selezione, relazione, contesto, versione, copertura e provenienza per riga. Verificare i pin distinti dei due consumatori."
+    },
+    {
+      "id": "deploy.row-model.keys",
+      "version": 2,
+      "owner": "ouf-deploy",
+      "class": "segreti",
+      "archive": "Chiavi CSV per generazione, chiave avvio APISIX, token-directory I, credenziali IAM, chiavi e certificati client O e Authorization separati per destinatario, token distinti per scope, truststore e profili privati dei driver.",
+      "secrets": true,
+      "capture": "Custode segreti. Conservare versioni cifrate e ACL separatamente, mai ENV risolto o materiale nei report.",
+      "restore": "Ripristinare bind RO e ACL separati. Riemettere token scaduti. Drenare prima di cambiare versione CSV su tutte le repliche e verificare la separazione dalla chiave di avvio.",
+      "test": "Verificare file regolare, 32 byte CSV, cambio replica, rotazione e ritorno. Provare rifiuto del client non fidato."
+    },
+    {
+      "id": "deploy.row-model.state",
+      "version": 2,
+      "owner": "ouf-deploy",
+      "class": "stato applicativo protetto",
+      "archive": "Journal e lock, authority-directory I, feed IAM e audit, outbox V61 e V62 per stream, lookup, ACK e dinieghi, checkpoint CSV, storico Flyway V48/V49, job e viste UDP.",
+      "secrets": true,
+      "capture": "Custodi dei moduli. Acquisire volumi e PostgreSQL con i meccanismi consistenti esistenti, watermark, fencing e ACL.",
+      "restore": "Solo ricostruzione isolata. Rimontare per proprietario e riconciliare revoche, cursori e ACK prima di ammettere letture.",
+      "test": "Controllare prefissi V61, decisioni V62, revoche e assenze provate, ripresa dopo perdita ACK e vista lot_control_ready anche al riavvio."
+    },
+    {
+      "id": "deploy.row-model.qualification",
+      "version": 2,
+      "owner": "ouf-deploy",
+      "class": "piano e ricevute",
+      "archive": "Piano spento e riferimento Lab, quattro vettori pubblici e pin, revisioni e digest del banco, riferimenti A2 e ZIP, prove CI per salto, bundle exchange, profilo load, tracce sintetiche correlate e aggregati.",
+      "secrets": false,
+      "capture": "Custode CI. Acquisire per revisione e digest con origine separata per ricevute I/U, immagini, prove di ritorno e misure. Escludere file privati dei driver, token e valori delle sessioni.",
+      "restore": "Ricaricare per pin, verificare gli artefatti originali, invalidare prove temporali e riqualificare su banco isolato. Nessuna autorizzazione ereditata.",
+      "test": "Ripetere i confronti offline e ricalcolare i percentili dai campioni completati."
+    }
+  ]
+}

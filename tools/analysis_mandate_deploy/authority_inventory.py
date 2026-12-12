@@ -174,6 +174,7 @@ def role_for(row):
 
 def inspect_inventory(node, rows):
     expected = node["containers"]
+    retained = {name: cid for cid, name in node.get("retainedPredecessors", {}).items()}
     by_name = {}
     found_authority = {}
     mcp = {}
@@ -189,9 +190,19 @@ def inspect_inventory(node, rows):
         require(want == {"role": role, "imageId": row["Image"],
                          "commandSha256": digest([row["Path"], *row["Args"]])}, "CONTAINER_ROLE_OR_COMMAND")
         by_name[name] = row
+        if name in retained:
+            require(row["Id"] == retained[name], "RETAINED_PREDECESSOR_ID")
+            state = row["State"]
+            require(state["Status"] in {"created", "exited"}
+                    and state["Running"] is False and state["Restarting"] is False
+                    and type(state["Pid"]) is int and state["Pid"] == 0
+                    and row["NetworkSettings"]["Networks"] == {}
+                    and row["HostConfig"]["RestartPolicy"]["Name"] == "no", "RETAINED_PREDECESSOR_NOT_PARKED")
+            continue
         if role == "mcp":
             env = row["Config"]["Env"] or []
             require(env_values(env, "OUF_ANALYSIS_RUN_ENABLED") == ["false"], "MCP_RUN_NOT_DISABLED")
+            require(row["State"]["Running"] is True and row["State"]["Status"] == "running", "MCP_NOT_RUNNING")
             mcp[row["Id"]] = digest(env)
         if role == "authority":
             values = env_values(row["Config"]["Env"], "OUF_ANALYSIS_CONFIG")

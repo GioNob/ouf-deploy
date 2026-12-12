@@ -1444,3 +1444,41 @@ platform-restart e la parità delle righe sorgente. In una repository
 temporanea, il passo MCP ha ripristinato `tools/module_release/transport.py`
 da un checkout parziale e ha restituito `HELD RUNNER_SPARSE_CHECKOUT`
 quando Git o il file richiesto mancavano.
+
+## 10 dicembre 2026 · Chiave APISIX D-129
+
+Il candidato locale aggiunge il dispatch governato per la chiave batch
+in APISIX. Il piano vincola frame, file e stato Admin. La verifica
+interroga il worker via socket Unix. Il ritorno usa il CID trattenuto
+e la configurazione originale. La qualifica sul sito resta pendente.
+[Procedura](OUF_APISIX_RUNTIME_KEY.md)
+
+## 12 dicembre 2026 · Deploy #317, reti della prova APISIX D-129
+
+La fixture usa il nome della rete per il lancio e un IPv4 esplicito nella
+sottorete di prova, separata da quella del gate Semantic. Il log CI iniziale
+non distingue tra rete inattesa e differenza nei parametri dell'endpoint.
+La prova locale di disgiunzione passa. La conferma sul motore resta pendente.
+
+## 12 dicembre 2026 · Deploy #317, confronto degli endpoint APISIX
+
+Il secondo log CI riporta `ENDPOINT_DELTA`. Manca l'inspect del candidato.
+La simulazione della [vista API 1.44](../scripts/cutover-semantic-provider-20261111.py#L356)
+riproduce il blocco quando l'hostname coincide con il CID breve del
+predecessore. Con l'hostname uguale all'alias della fixture, la simulazione
+completa apply, verify e return anche partendo da un IPv4 dinamico.
+Le prove di variazione di rete, alias, indirizzi e opzioni si fermano
+prima dello stop. Il job nativo resta da verificare.
+
+## 10 dicembre 2026 · M8 D-131 · Predecessori in custodia
+
+Il candidato B-3 vincola al piano CID e nome dei predecessori. Il
+lettore ne verifica lo stato fermo, senza reti e senza riavvio, e
+mantiene la copertura Docker e degli avvii. Il controllo ENV si applica
+alle repliche operative MCP. Le fixture coprono i frame dopo 11e, 15 e
+19b e i rifiuti di custodia. La qualifica sul sito resta pendente.
+[Contratto del piano](OUF_D131_AUTHORITY_ABSENCE.md#piano-e-custodia)
+
+## 12 dicembre 2026 · Sprint 05 · Profili spenti e D-080
+
+Base locale #316/#317. Aggiunti [piano e verifiche offline](OUF_ROW_MODEL_PROFILES.md) per sei moduli e V. Confrontate 51 impronte sintetiche v2 e provati ritorni su ricevute simulate. Mancano esportazioni finali 31–36, prove del predecessore esatto, misure composte e ricevute di esercizio. Nessun apply, reinstallazione, concessione o modifica al sito.

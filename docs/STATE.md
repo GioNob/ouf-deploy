@@ -1,5 +1,29 @@
 # Stato corrente OUF
 
+## Sprint 05 · Task 37 · Profili spenti
+
+[Profili, matrice e ritorni](OUF_ROW_MODEL_PROFILES.md) sulla base locale #316/#317.
+La review 06/06b riporta la CI nativa verde per #317. Le prove locali di
+37 usano esportazioni sintetiche. Restano da congelare i candidati 31–36,
+confrontare gli export reali e qualificare ciascun salto D-080 sul DB
+popolato. Nessuna reinstallazione A2, apply o apertura. V rimane separata.
+
+## Sprint 05 · Deploy #317, prova APISIX D-129
+
+Il secondo log CI identifica `ENDPOINT_DELTA` senza i valori di inspect.
+La prova offline riproduce il blocco se l'hostname ereditato riporta il
+CID breve precedente negli alias. La fixture usa ora il suo alias stabile
+anche come hostname. Prima dello stop si verificano anche gli indirizzi
+già valorizzati e le opzioni aggiunte. Restano da confermare sul motore
+la diagnosi, la firma e il ritorno D-080. In caso di nuovo blocco il test
+nativo riporta il confronto per campo senza valori privati.
+
+## Sprint 03 · Chiave APISIX D-129
+
+Il candidato locale aggiunge il flusso A2 per la chiave batch e il ritorno
+del predecessore. La preparazione del file root e la prova sul sito restano
+pendenti. [Procedura](OUF_APISIX_RUNTIME_KEY.md)
+
 ## Sprint 03 ? D-104 / D-131
 
 Il candidato Deploy porta il listener D-104 e il precheck di laboratorio
@@ -8,6 +32,10 @@ e una rilettura sotto lock prima dell?apertura MCP?Gateway, per i soli due
 giri D-129. Restano da qualificare lettore e consegna sul sito. L?opt-in
 del laboratorio resta `HELD` fino alla prova di sito.
 [Procedura](OUF_D131_AUTHORITY_ABSENCE.md)
+
+Il candidato B-3 per M8 vincola al piano CID e nomi dei predecessori
+MCP e Onboarding in custodia. Le prove locali coprono i frame dopo 11e,
+15 e 19b. La qualifica sul sito resta pendente.
 
 Il candidato fix4 di Deploy #312 aggiunge il recinto `bridge` a D-104 per
 il traffico sulla stessa bridge. Apertura e chiusura applicano insieme le
