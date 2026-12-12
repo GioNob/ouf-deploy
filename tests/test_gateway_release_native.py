@@ -16,6 +16,7 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
+import test_gateway_release_runtime_key as runtime_fixture
 from test_gateway_release import LEGACY_VARS, MARKER, REQ, ROOT, SECRET, artifact, bundle, mandate, operation, obsolete, retirement, row, verify
 from gateway_admin import Admin, AdminRequestError, connect
 from test_privileged_executor_native import GATE_SUBNET, NativeGateFixture
@@ -36,6 +37,7 @@ PUBLISHER = dict(repository="GioNob/ouf-api-gateway", workflow="ci.yml", pullReq
                  zipSha256="ab32a0b2a218b513e0b0827eb8e0ee441e4982a553c30b2a91061d23de39dd28")
 BUNDLE_ZIP = Path(__file__).with_name("fixtures") / "gateway-release-bundle-44815101705.zip"
 GATEWAY_SUBNET = IPv4Network("192.0.2.192/28")
+GATEWAY_ALIAS = "upstream.fixture.test"
 ISSUER = "http://127.0.0.1:9081"
 DISCOVERY_PATH = "/.well-known/openid-configuration"
 VALUES = {
@@ -99,6 +101,67 @@ def docker(*args):
     return result.stdout.decode().strip()
 
 
+def endpoint_diagnostic(before, actual, predecessor, candidate):
+    """Compare only endpoint fields. Never print arbitrary inspect values."""
+    expected = frame.endpoint(before)
+
+    def names(values):
+        labels = {GATEWAY_ALIAS: "fixture", predecessor[:12]: "old-cid", candidate[:12]: "new-cid"}
+        return sorted(labels.get(value, "other") for value in values or [])
+
+    def compare(value, wanted):
+        if value == wanted:
+            return "match"
+        if value in ("", {}):
+            return "empty"
+        return "null" if value is None else "different"
+
+    ipam = actual.get("IPAMConfig")
+    report = {
+        "NetworkID": compare(actual.get("NetworkID"), before["NetworkID"]),
+        "IPAMConfig": compare(ipam, expected["IPAMConfig"]) if "IPAMConfig" in actual else "missing",
+        "IPv4Address": compare(ipam.get("IPv4Address"), before["IPAddress"]) if isinstance(ipam, dict) else "missing",
+        "IPAddress": compare(actual.get("IPAddress"), before["IPAddress"]),
+        "GlobalIPv6Address": compare(actual.get("GlobalIPv6Address", ""), expected["IPAMConfig"].get("IPv6Address", "")),
+        "Aliases": {"requested": names(expected["Aliases"]), "inspect": names(actual.get("Aliases"))},
+        "DNSNames": names(actual.get("DNSNames")),
+    }
+    for field, default in (("DriverOpts", {}), ("Links", []), ("GwPriority", 0)):
+        value = actual.get(field, default)
+        if value is None and field != "GwPriority":
+            value = default
+        report[field] = "match" if value == expected.get(field, default) else "different"
+    return json.dumps(report, sort_keys=True)
+
+
+@contextmanager
+def network_diagnostics(predecessor):
+    check = frame.check_created_networks
+    notes = []
+
+    def diagnose(expected, candidate):
+        # Report the exact inputs to the failed check, without a second inspect.
+        try:
+            check(expected, candidate)
+        except FrameHeld as error:
+            if str(error) in ("NETWORK_SET_CHANGED", "ENDPOINT_DELTA"):
+                notes.append(str(error))
+            if str(error) == "ENDPOINT_DELTA":
+                actual = candidate["NetworkSettings"]["Networks"]
+                for name, ep in expected["NetworkSettings"]["Networks"].items():
+                    notes.append(endpoint_diagnostic(ep, actual[name], predecessor, candidate["Id"]))
+            raise
+
+    with patch.object(frame, "check_created_networks", diagnose):
+        try:
+            yield
+        except mandate.Held as error:
+            if str(error) == "APISIX_CREATED_NETWORK_DELTA":
+                for note in notes:
+                    error.add_note(note)
+            raise
+
+
 def assert_readback(live, desired, *, exact=False):
     paths = operation.field_differences(live, desired, exact=exact)
     if paths:
@@ -147,6 +210,98 @@ class FixtureNetwork(unittest.TestCase):
         created[network_id] = dict(created[name])
         with self.assertRaisesRegex(FrameHeld, "^NETWORK_SET_CHANGED$"):
             frame.check_created_networks(old, candidate)
+
+    def recreate(self, **kwargs):
+        case = runtime_fixture.RuntimeKey()
+        try:
+            case.setUp()
+            self.check_creation(case, **kwargs)
+        finally:
+            case.doCleanups()
+
+    def check_creation(self, case, hostname=GATEWAY_ALIAS, *, change=None, dynamic=False, options=None):
+        # Use the offline D-129 journal and Engine, but model the 1.44
+        # inspect response independently of the request and of frame.endpoint.
+        engine = case.engine
+        old, new = runtime_fixture.OLD, runtime_fixture.NEW
+        ip = str(GATEWAY_SUBNET[3])
+        engine.docs[old]["Config"]["Hostname"] = hostname
+        engine.endpoint.update(IPAddress=ip, GlobalIPv6Address="", IPAMConfig=None if dynamic else {"IPv4Address": ip},
+                               Aliases=[GATEWAY_ALIAS, old[:12]])
+        if options:
+            engine.endpoint["DriverOpts"] = options
+        stamp = case.phase("plan")["digest"]
+        create, start = engine.create, engine.start
+
+        def create_candidate(name, request):
+            settings = request["NetworkingConfig"]["EndpointsConfig"]["fixture-net"]
+            expected = {"IPAMConfig": {"IPv4Address": ip}, "Aliases": [GATEWAY_ALIAS]}
+            if options:
+                expected["DriverOpts"] = options
+            self.assertEqual(settings, expected)
+            self.assertEqual(request["Hostname"], hostname)
+            cid = create(name, request)
+            ep = {"NetworkID": "", "IPAddress": "", "GlobalIPv6Address": "", "EndpointID": "",
+                  "IPAMConfig": {"IPv4Address": ip}, "DriverOpts": options, "Links": None, "GwPriority": 0,
+                  "Aliases": list(dict.fromkeys([GATEWAY_ALIAS, new[:12], hostname]))}
+            nets = {"fixture-net": ep}
+            if change == "network":
+                nets["other"] = dict(ep)
+            elif change:
+                ep.update(change)
+            engine.docs[cid]["NetworkSettings"]["Networks"] = nets
+            return cid
+
+        def start_candidate(cid):
+            ep = engine.docs[cid]["NetworkSettings"]["Networks"]["fixture-net"]
+            ep.update(NetworkID=runtime_fixture.NET, IPAddress=ip)
+            start(cid)
+
+        with patch.object(engine, "create", create_candidate), patch.object(engine, "start", start_candidate):
+            if change or hostname == old[:12]:
+                with self.assertRaisesRegex(mandate.Held, "^APISIX_CREATED_NETWORK_DELTA$") as held, \
+                        network_diagnostics(old):
+                    case.phase("apply", stamp)
+                self.assertEqual(held.exception.__notes__[0],
+                                 "NETWORK_SET_CHANGED" if change == "network" else "ENDPOINT_DELTA")
+                if hostname == old[:12]:
+                    diagnostic = json.loads(held.exception.__notes__[1])
+                    self.assertEqual(diagnostic["Aliases"], {"requested": ["fixture"],
+                                                             "inspect": ["fixture", "new-cid", "old-cid"]})
+                self.assertEqual(engine.effects, ["create"])
+                self.assertTrue(engine.inspect(old)["State"]["Running"])
+                self.assertEqual(case.config.read_bytes(), runtime_fixture.CONFIG)
+                return
+            self.assertEqual(case.phase("apply", stamp)["status"], "APPLIED")
+            self.assertEqual(case.phase("verify", stamp)["status"], "VERIFIED")
+            self.assertEqual(case.phase("return", stamp, run="2", release="1")["status"], "RETURNED")
+
+    def test_created_hostname_echo_and_stable_fixture(self):
+        self.recreate(hostname=runtime_fixture.OLD[:12])
+        self.recreate()
+        self.recreate(dynamic=True)
+
+    def test_created_drift_blocks_before_stop(self):
+        self.recreate(options={"option": "planned"}, change={"DriverOpts": {"option": "changed"}})
+        for change in ("network", {"NetworkID": "9" * 64}, {"Aliases": [runtime_fixture.NEW[:12]]},
+                       {"Aliases": [GATEWAY_ALIAS, runtime_fixture.NEW[:12], "a" * 12]},
+                       {"IPAMConfig": None}, {"IPAMConfig": {}}, {"IPAMConfig": {"IPv4Address": "192.0.2.9"}},
+                       {"IPAddress": "192.0.2.9"}, {"GlobalIPv6Address": "2001:db8::1"},
+                       {"DriverOpts": {"option": "extra"}}, {"Links": ["other"]}, {"GwPriority": 1}):
+            with self.subTest(change=change):
+                self.recreate(change=change)
+
+    def test_endpoint_diagnostic_redacts_unknown_values(self):
+        before = {"NetworkID": runtime_fixture.NET, "Aliases": [GATEWAY_ALIAS], "IPAddress": str(GATEWAY_SUBNET[3])}
+        actual = {"Aliases": [runtime_fixture.OLD[:12], runtime_fixture.NEW[:12], "private-marker"],
+                  "IPAMConfig": {}, "DriverOpts": {"private-marker": "private-marker"},
+                  "DNSNames": ["private-marker"], "Env": ["private-marker"]}
+        note = endpoint_diagnostic(before, actual, runtime_fixture.OLD, runtime_fixture.NEW)
+        self.assertNotIn("private-marker", note)
+        report = json.loads(note)
+        self.assertEqual(report["Aliases"]["inspect"], ["new-cid", "old-cid", "other"])
+        self.assertEqual(report["IPAMConfig"], "empty")
+        self.assertEqual(report["DriverOpts"], "different")
 
 
 class WriteReadiness(unittest.TestCase):
@@ -215,8 +370,10 @@ class NativeRelease(unittest.TestCase):
             "admin": {"admin_listen": {"ip": "127.0.0.1", "port": 9180}, "allow_admin": ["127.0.0.1/32"],
                       "admin_key": [{"name": "admin", "key": key, "role": "admin"}]},
             "etcd": {"host": ["http://" + name + "-etcd:2379"]}}}))
+        # Inspect 1.44 includes the hostname in Aliases. CREATE retains
+        # Config.Hostname, so give it the fixture's existing stable alias.
         cid = docker("run", "-d", "--network", name, "--ip", str(GATEWAY_SUBNET[3]),
-                     "--network-alias", "upstream.fixture.test", "--name", name, "-v",
+                     "--network-alias", GATEWAY_ALIAS, "--hostname", GATEWAY_ALIAS, "--name", name, "-v",
                      str(config)+":/usr/local/apisix/conf/config.yaml:ro",
                      "-v", str(assets / "ouf_json_precision.lua")+":/usr/local/apisix/conf/ouf_json_precision.lua:ro",
                      "-v", str(assets / "jsonschema.lua")+":/usr/local/apisix/deps/share/lua/5.1/jsonschema.lua:ro",
@@ -226,11 +383,13 @@ class NativeRelease(unittest.TestCase):
         self.profile = dict(dockerSocket="/var/run/docker.sock", container=name, host="127.0.0.1",
                             port=9180, adminPath="/apisix/admin", keyFile=str(keyfile), values={"binding": SECRET})
         gateway = Docker(self.profile).inspect(cid)
+        self.assertEqual(gateway["Config"]["Hostname"], GATEWAY_ALIAS)
         self.assertEqual(gateway["HostConfig"]["NetworkMode"], name)
         endpoints = gateway["NetworkSettings"]["Networks"]
         self.assertEqual(set(endpoints), {name})
         self.assertEqual(endpoints[name]["NetworkID"], network_id)
         self.assertEqual(endpoints[name]["IPAddress"], str(GATEWAY_SUBNET[3]))
+        self.assertIn(GATEWAY_ALIAS, endpoints[name]["Aliases"])
         self.route = row("routes", "target", {})
         self.outside = row("routes", "outside", {})
         self.plugins = row("plugin_configs", "settings", {"plugins": {"proxy-rewrite": {"uri": "/changed"}}})
@@ -299,16 +458,8 @@ end
             req = dict(operation="apisix-runtime-key", commit="a" * 40, run=run, attempt="1",
                        phase=phase, **fields)
             req["digest"] = stamp or mandate.intent(req)
-            try:
+            with network_diagnostics(self.cid):
                 return RuntimeKey(profile, self.state, req).execute("b" * 64)
-            except mandate.Held as error:
-                # The executor deliberately hides the inner frame failure.
-                # In CI distinguish the two checks without dumping inspect.
-                if str(error) == "APISIX_CREATED_NETWORK_DELTA" and isinstance(error.__context__, FrameHeld):
-                    reason = str(error.__context__)
-                    if reason in ("NETWORK_SET_CHANGED", "ENDPOINT_DELTA"):
-                        error.add_note(reason)
-                raise
 
         (self.state / "1").mkdir(mode=0o700)
         (self.state / "2").mkdir(mode=0o700)

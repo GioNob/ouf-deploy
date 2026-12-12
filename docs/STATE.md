@@ -2,10 +2,13 @@
 
 ## Sprint 05 · Deploy #317, prova APISIX D-129
 
-La fixture locale usa il nome della rete in modo coerente con la CREATE
-e una sottorete distinta da Semantic. Il controllo prima dello stop e il
-ritorno D-080 restano invariati. La conferma della firma e del ritorno
-su APISIX usa e getta richiede ancora il job nativo.
+Il secondo log CI identifica `ENDPOINT_DELTA` senza i valori di inspect.
+La prova offline riproduce il blocco se l'hostname ereditato riporta il
+CID breve precedente negli alias. La fixture usa ora il suo alias stabile
+anche come hostname. Prima dello stop si verificano anche gli indirizzi
+già valorizzati e le opzioni aggiunte. Restano da confermare sul motore
+la diagnosi, la firma e il ritorno D-080. In caso di nuovo blocco il test
+nativo riporta il confronto per campo senza valori privati.
 
 ## Sprint 03 · Chiave APISIX D-129
 

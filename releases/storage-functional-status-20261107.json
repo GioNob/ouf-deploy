@@ -10,7 +10,9 @@
     "status": "LOCAL_CANDIDATE_SITE_PROOF_PENDING",
     "nativeFixture": {
       "dateLocal": "2026-12-12",
-      "status": "LOCAL_NETWORK_FIX_NATIVE_CI_PENDING"
+      "status": "LOCAL_STABLE_HOSTNAME_NATIVE_CI_PENDING",
+      "lastNativeFailure": "ENDPOINT_DELTA",
+      "candidateInspectCaptured": false
     },
     "document": "docs/OUF_APISIX_RUNTIME_KEY.md"
   },
