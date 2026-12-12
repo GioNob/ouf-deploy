@@ -1452,3 +1452,10 @@ in APISIX. Il piano vincola frame, file e stato Admin. La verifica
 interroga il worker via socket Unix. Il ritorno usa il CID trattenuto
 e la configurazione originale. La qualifica sul sito resta pendente.
 [Procedura](OUF_APISIX_RUNTIME_KEY.md)
+
+## 12 dicembre 2026 · Deploy #317, reti della prova APISIX D-129
+
+La fixture usa il nome della rete per il lancio e un IPv4 esplicito nella
+sottorete di prova, separata da quella del gate Semantic. Il log CI iniziale
+non distingue tra rete inattesa e differenza nei parametri dell'endpoint.
+La prova locale di disgiunzione passa. La conferma sul motore resta pendente.

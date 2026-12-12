@@ -1,6 +1,7 @@
 """Real Admin API in a disposable, labelled GitHub-hosted Docker Engine."""
 from contextlib import contextmanager, nullcontext
 from http.client import HTTPConnection
+from ipaddress import IPv4Network
 import base64
 import hashlib
 import hmac
@@ -17,13 +18,15 @@ from unittest.mock import Mock, patch
 
 from test_gateway_release import LEGACY_VARS, MARKER, REQ, ROOT, SECRET, artifact, bundle, mandate, operation, obsolete, retirement, row, verify
 from gateway_admin import Admin, AdminRequestError, connect
-from test_privileged_executor_native import NativeGateFixture
+from test_privileged_executor_native import GATE_SUBNET, NativeGateFixture
 from pipeline import Cutover, until
 import semantic
 from semantic_dns_policy import SEMANTIC_BINDING
 from store import Journal
 from apisix_runtime_key import RuntimeKey
 from gateway_policy import DELEGATION_ENV, START_ENV, START_FILE
+from module_release import frame
+from module_release.contract import Held as FrameHeld
 from module_release.docker import Docker
 
 
@@ -32,6 +35,7 @@ PUBLISHER = dict(repository="GioNob/ouf-api-gateway", workflow="ci.yml", pullReq
                  runAttempt=1, artifactId=14668284707,
                  zipSha256="ab32a0b2a218b513e0b0827eb8e0ee441e4982a553c30b2a91061d23de39dd28")
 BUNDLE_ZIP = Path(__file__).with_name("fixtures") / "gateway-release-bundle-44815101705.zip"
+GATEWAY_SUBNET = IPv4Network("192.0.2.192/28")
 ISSUER = "http://127.0.0.1:9081"
 DISCOVERY_PATH = "/.well-known/openid-configuration"
 VALUES = {
@@ -129,6 +133,22 @@ def wait_for_writable_route(profile, target):
     raise AssertionError(f"GATEWAY_FIXTURE_WRITE_READINESS {reason}")
 
 
+class FixtureNetwork(unittest.TestCase):
+    def test_gateway_and_semantic_can_coexist(self):
+        self.assertFalse(GATEWAY_SUBNET.overlaps(GATE_SUBNET))
+
+    def test_created_gateway_rejects_second_entry_for_same_network(self):
+        name, network_id = "fixture-net", "3" * 64
+        ep = dict(NetworkID=network_id, IPAddress=str(GATEWAY_SUBNET[3]), Aliases=["upstream.fixture.test"])
+        old = {"NetworkSettings": {"Networks": {name: ep}}}
+        created = {name: dict(frame.endpoint(ep), NetworkID=network_id)}
+        candidate = {"Id": "2" * 64, "NetworkSettings": {"Networks": created}}
+        frame.check_created_networks(old, candidate)
+        created[network_id] = dict(created[name])
+        with self.assertRaisesRegex(FrameHeld, "^NETWORK_SET_CHANGED$"):
+            frame.check_created_networks(old, candidate)
+
+
 class WriteReadiness(unittest.TestCase):
     def test_retries_startup_then_reads_back_same_route(self):
         admin = Mock()
@@ -166,9 +186,11 @@ class NativeRelease(unittest.TestCase):
         self.state.mkdir(mode=0o700)
         self.private = private
         name = "gateway-release-ci-" + str(os.getpid())
-        net = docker("network", "create", "--subnet", "192.0.2.0/28", name)
-        self.addCleanup(docker, "network", "rm", net)
-        etcd = docker("run", "-d", "--name", name+"-etcd", "--network", net, "quay.io/coreos/etcd:v3.5.17",
+        # CREATE copies HostConfig.NetworkMode and keys EndpointsConfig by network
+        # name. Use that same name from the outset, keeping the ID for cleanup.
+        network_id = docker("network", "create", "--subnet", str(GATEWAY_SUBNET), name)
+        self.addCleanup(docker, "network", "rm", network_id)
+        etcd = docker("run", "-d", "--name", name+"-etcd", "--network", name, "quay.io/coreos/etcd:v3.5.17",
                       "etcd", "--listen-client-urls=http://0.0.0.0:2379",
                       "--advertise-client-urls=http://"+name+"-etcd:2379")
         self.addCleanup(docker, "rm", "-f", etcd)
@@ -193,7 +215,8 @@ class NativeRelease(unittest.TestCase):
             "admin": {"admin_listen": {"ip": "127.0.0.1", "port": 9180}, "allow_admin": ["127.0.0.1/32"],
                       "admin_key": [{"name": "admin", "key": key, "role": "admin"}]},
             "etcd": {"host": ["http://" + name + "-etcd:2379"]}}}))
-        cid = docker("run", "-d", "--network", net, "--network-alias", "upstream.fixture.test", "--name", name, "-v",
+        cid = docker("run", "-d", "--network", name, "--ip", str(GATEWAY_SUBNET[3]),
+                     "--network-alias", "upstream.fixture.test", "--name", name, "-v",
                      str(config)+":/usr/local/apisix/conf/config.yaml:ro",
                      "-v", str(assets / "ouf_json_precision.lua")+":/usr/local/apisix/conf/ouf_json_precision.lua:ro",
                      "-v", str(assets / "jsonschema.lua")+":/usr/local/apisix/deps/share/lua/5.1/jsonschema.lua:ro",
@@ -202,6 +225,12 @@ class NativeRelease(unittest.TestCase):
         self.cid = cid
         self.profile = dict(dockerSocket="/var/run/docker.sock", container=name, host="127.0.0.1",
                             port=9180, adminPath="/apisix/admin", keyFile=str(keyfile), values={"binding": SECRET})
+        gateway = Docker(self.profile).inspect(cid)
+        self.assertEqual(gateway["HostConfig"]["NetworkMode"], name)
+        endpoints = gateway["NetworkSettings"]["Networks"]
+        self.assertEqual(set(endpoints), {name})
+        self.assertEqual(endpoints[name]["NetworkID"], network_id)
+        self.assertEqual(endpoints[name]["IPAddress"], str(GATEWAY_SUBNET[3]))
         self.route = row("routes", "target", {})
         self.outside = row("routes", "outside", {})
         self.plugins = row("plugin_configs", "settings", {"plugins": {"proxy-rewrite": {"uri": "/changed"}}})
@@ -270,7 +299,16 @@ end
             req = dict(operation="apisix-runtime-key", commit="a" * 40, run=run, attempt="1",
                        phase=phase, **fields)
             req["digest"] = stamp or mandate.intent(req)
-            return RuntimeKey(profile, self.state, req).execute("b" * 64)
+            try:
+                return RuntimeKey(profile, self.state, req).execute("b" * 64)
+            except mandate.Held as error:
+                # The executor deliberately hides the inner frame failure.
+                # In CI distinguish the two checks without dumping inspect.
+                if str(error) == "APISIX_CREATED_NETWORK_DELTA" and isinstance(error.__context__, FrameHeld):
+                    reason = str(error.__context__)
+                    if reason in ("NETWORK_SET_CHANGED", "ENDPOINT_DELTA"):
+                        error.add_note(reason)
+                raise
 
         (self.state / "1").mkdir(mode=0o700)
         (self.state / "2").mkdir(mode=0o700)

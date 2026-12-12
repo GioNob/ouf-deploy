@@ -1,5 +1,12 @@
 # Stato corrente OUF
 
+## Sprint 05 · Deploy #317, prova APISIX D-129
+
+La fixture locale usa il nome della rete in modo coerente con la CREATE
+e una sottorete distinta da Semantic. Il controllo prima dello stop e il
+ritorno D-080 restano invariati. La conferma della firma e del ritorno
+su APISIX usa e getta richiede ancora il job nativo.
+
 ## Sprint 03 · Chiave APISIX D-129
 
 Il candidato locale aggiunge il flusso A2 per la chiave batch e il ritorno
