@@ -1,5 +1,13 @@
 # Stato corrente OUF
 
+## Sprint 05 · Task 37 · Profili spenti
+
+[Profili, matrice e ritorni](OUF_ROW_MODEL_PROFILES.md) sulla base locale #316/#317.
+La review 06/06b riporta la CI nativa verde per #317. Le prove locali di
+37 usano esportazioni sintetiche. Restano da congelare i candidati 31–36,
+confrontare gli export reali e qualificare ciascun salto D-080 sul DB
+popolato. Nessuna reinstallazione A2, apply o apertura. V rimane separata.
+
 ## Sprint 05 · Deploy #317, prova APISIX D-129
 
 Il secondo log CI identifica `ENDPOINT_DELTA` senza i valori di inspect.

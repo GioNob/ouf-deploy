@@ -1478,3 +1478,7 @@ mantiene la copertura Docker e degli avvii. Il controllo ENV si applica
 alle repliche operative MCP. Le fixture coprono i frame dopo 11e, 15 e
 19b e i rifiuti di custodia. La qualifica sul sito resta pendente.
 [Contratto del piano](OUF_D131_AUTHORITY_ABSENCE.md#piano-e-custodia)
+
+## 12 dicembre 2026 · Sprint 05 · Profili spenti e D-080
+
+Base locale #316/#317. Aggiunti [piano e verifiche offline](OUF_ROW_MODEL_PROFILES.md) per sei moduli e V. Confrontate 51 impronte sintetiche v2 e provati ritorni su ricevute simulate. Mancano esportazioni finali 31–36, prove del predecessore esatto, misure composte e ricevute di esercizio. Nessun apply, reinstallazione, concessione o modifica al sito.

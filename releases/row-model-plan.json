@@ -1,0 +1,28 @@
+{
+  "contract": "ouf.deploy.row-model.plan.v1",
+  "apply": false,
+  "rollbackCompatible": false,
+  "merge": {
+    "gateway": [154, 153, 155, 156, "task-36"],
+    "udp": [73, "task-35"],
+    "ingestion": [71, "task-34"],
+    "semantic": [83, 84, "task-31"],
+    "onboarding-authorization": [115, 116, "task-32"],
+    "mcp": [146, 148, "task-33"],
+    "deploy": [316, 317, "task-37"]
+  },
+  "protected": ["final-ref", "human-A2-once", "receipt-and-zip", "human-approval-per-apply"],
+  "baseline": ["gateway-154-153-lab16", "listener-private", "apisix", "lab18-D129-pair", "close"],
+  "forward": ["udp", "ingestion", "semantic", "onboarding-authorization", "gateway", "mcp"],
+  "states": {
+    "udp": ["candidate-hidden", "promotion", "revoked", "ack"],
+    "ingestion": ["checksum-reserved", "journal", "checkpoint", "ack"],
+    "semantic": ["catalog-generation", "csv-checkpoint", "outbox"],
+    "onboarding-authorization": ["V59-active", "expire", "revoke", "V61-withdrawal", "recipient-acks"],
+    "gateway": ["private-routes", "signed-start-disabled"],
+    "mcp": ["intent", "reconcile", "pinned-practice"]
+  },
+  "beforeReturn": ["stop-starts", "close-mcp-gateway", "disable-opt-in", "preserve-revocations-and-acks", "drain-or-isolate"],
+  "return": ["mcp", "gateway", "onboarding-authorization", "semantic", "ingestion", "udp", "previous-bundle", "previous-listener"],
+  "V": ["csv-pairs", "R-069", "R3", "g3/A4", "lab-3", "T2-off", "mcp-139-140", "onboarding-109", "D117-single-writer", "gateway-147-149", "deploy-252-255", "mock-39", "quota"]
+}

@@ -1,0 +1,60 @@
+{
+  "schema": "ouf.configuration-register.entries.v1",
+  "entries": [
+    {
+      "id": "deploy.row-model.profile",
+      "version": 1,
+      "owner": "ouf-deploy",
+      "class": "configurazione",
+      "archive": "profile.json, bindings e installationRefs di ogni host, delta spento, limiti, rotte, quote, riferimenti IAM e D-104, versione e digest dei profili.",
+      "secrets": false,
+      "capture": "Custode A2. Acquisire profilo approvato, versione, riferimenti e permessi nel deposito privato. Escludere valori e contenuti dei segreti.",
+      "restore": "Risoluzione separata per nodo, senza opt-in, con configurazione storica fissata e grant chiusi.",
+      "test": "Confrontare matrice dei candidati, pin del profilo, manifest pubblico e nove assenze MCP."
+    },
+    {
+      "id": "deploy.row-model.selection",
+      "version": 1,
+      "owner": "ouf-deploy",
+      "class": "configurazione privata",
+      "archive": "Manifest e release, storico, approvazione delle regole, sorgenti e PAIR, mappa units e H indipendente, pubblicazione, riserva checksum, policy e profili worker.",
+      "secrets": false,
+      "capture": "Conservare copie immutabili cifrate, revisione, generation, ricevute dei proprietari e digest senza istanze nelle evidenze pubbliche.",
+      "restore": "Ricollegare versioni approvate e storici su volumi protetti prima di riattivare i consumatori. Rileggere dinieghi correnti.",
+      "test": "Ricalcolare H, controllare terna, attestazioni I e U e diniego alla deriva."
+    },
+    {
+      "id": "deploy.row-model.keys",
+      "version": 1,
+      "owner": "ouf-deploy",
+      "class": "segreti",
+      "archive": "Chiave CSV per generazione, firma APISIX distinta, credenziali workload, token e identità mTLS con catene di fiducia.",
+      "secrets": true,
+      "capture": "Custode segreti. Conservare versioni cifrate e ACL separatamente, mai ENV risolto o materiale nei report.",
+      "restore": "Ripristinare bind RO coerenti su tutte le repliche e riemettere credenziali scadute. Preservare chiave precedente fino a drenaggio.",
+      "test": "Verificare file regolare, 32 byte CSV, cambio replica, rotazione e ritorno. Provare rifiuto del client non fidato."
+    },
+    {
+      "id": "deploy.row-model.state",
+      "version": 1,
+      "owner": "ouf-deploy",
+      "class": "stato applicativo protetto",
+      "archive": "Mount e checkpoint cifrati, journal con lock, proiezioni di autorità, stati V59/V61, outbox, ACK per destinatario e candidate UDP.",
+      "secrets": true,
+      "capture": "Custodi dei moduli. Acquisire volumi e PostgreSQL con i meccanismi consistenti esistenti, watermark, fencing e ACL.",
+      "restore": "Solo ricostruzione isolata. Rimontare per proprietario e riconciliare revoche, cursori e ACK prima di ammettere letture.",
+      "test": "Riconciliare due bundle, ACK perso e retry senza riarmo. Vietato usare restore per D-080."
+    },
+    {
+      "id": "deploy.row-model.qualification",
+      "version": 1,
+      "owner": "ouf-deploy",
+      "class": "piano e ricevute",
+      "archive": "Piano, vettori di ritiro, pin A2, ZIP e prove per salto, topologia minimizzata, profilo load e campioni sintetici.",
+      "secrets": false,
+      "capture": "Archiviare per digest e revisione con le ricevute CI nel deposito privato. Solo identificatori sintetici nelle misure.",
+      "restore": "Ricaricare per digest, invalidare prove temporali e rileggere la topologia. Non riutilizzare autorizzazioni.",
+      "test": "Ripetere i confronti offline e ricalcolare i percentili dai campioni completati."
+    }
+  ]
+}

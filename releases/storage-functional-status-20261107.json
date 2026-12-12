@@ -5,6 +5,15 @@
   "ownerDirection": "MAKE_SEAWEEDFS_WORK_THEN_REPEATABLE_E2E_INDUSTRIALIZE_LATER",
   "document": "docs/OUF_STORAGE_MINIPET.md",
   "status": "F1_PASS_WIDE_COMPONENTS_READY_DISCOVERY_ACTIVATION_PENDING",
+  "rowModelProfiles": {
+    "dateLocal": "2026-12-12",
+    "status": "OFFLINE_SYNTHETIC_ONLY",
+    "document": "docs/OUF_ROW_MODEL_PROFILES.md",
+    "plan": "releases/row-model-plan.json",
+    "profile": "profiles/row-model/profile.json",
+    "rollbackCompatible": false,
+    "apply": false
+  },
   "d129ApisixRuntimeKey": {
     "dateLocal": "2026-12-10",
     "status": "LOCAL_CANDIDATE_SITE_PROOF_PENDING",

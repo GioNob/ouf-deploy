@@ -1,0 +1,13 @@
+{
+  "isolated": true,
+  "synthetic": true,
+  "seed": 37,
+  "processes": 3000,
+  "concurrentUsers": 100,
+  "fields": 1000,
+  "populatedDatabase": true,
+  "controls": ["hardwareRef", "slowNetworkRef", "databaseSnapshotRef", "warmupMs", "pollMs"],
+  "runs": ["v1-off", "v2-on"],
+  "metrics": ["status", "page", "decision", "ack", "visibility"],
+  "outcomes": ["completed", "error", "429", "timeout", "invisible", "incomplete"]
+}

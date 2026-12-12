@@ -1,0 +1,90 @@
+{
+  "contract": "ouf.deploy.row-model.off.v1",
+  "batchOptIn": false,
+  "dispatchEnabled": false,
+  "analysisBatchStart": false,
+  "verticalMock": false,
+  "gateway.rowModel.catalogMethod": "POST",
+  "catalogBodyBytes": 0,
+  "limits": {"human": 65536, "read": 1048576, "csvEvidence": 2097152, "retry": 8192},
+  "routes": {
+    "semantic": ["catalog", "assess", "codelist", "catalog-changed/retry"],
+    "onboarding": ["project", "read", "propose", "attest", "catalog-changed", "csv-evidence", "reconcile"]
+  },
+  "bindings": {
+    "semantic": {
+      "ouf.semantic.row-model.enabled": "OUF_SEM_ROW_MODEL_ENABLED",
+      "ouf.semantic.row-model.remote-enabled": "OUF_SEM_ROW_MODEL_REMOTE_ENABLED",
+      "ouf.semantic.row-model.v2-enabled": "OUF_SEM_ROW_MODEL_V2_ENABLED",
+      "ouf.semantic.row-model.csv-key-file": "OUF_SEM_ROW_MODEL_CSV_KEY_FILE",
+      "ouf.semantic.row-model.catalog-hash": "OUF_SEM_ROW_MODEL_CATALOG_HASH",
+      "ouf.semantic.row-model.remote.catalog-file": "OUF_SEM_ROW_MODEL_CATALOG_FILE",
+      "ouf.semantic.row-model.remote.release-file": "OUF_SEM_ROW_MODEL_RELEASE_FILE",
+      "ouf.semantic.row-model.remote.tenant": "OUF_SEM_ROW_MODEL_TENANT",
+      "ouf.semantic.row-model.remote.onboarding-client": "OUF_SEM_ROW_MODEL_ONBOARDING_CLIENT",
+      "ouf.semantic.row-model.remote.client-id": "OUF_SEM_ROW_MODEL_CLIENT_ID",
+      "ouf.semantic.row-model.remote.client-secret-file": "OUF_SEM_ROW_MODEL_CLIENT_SECRET_FILE",
+      "ouf.semantic.row-model.remote.token-endpoint": "OUF_SEM_ROW_MODEL_TOKEN_ENDPOINT",
+      "ouf.semantic.row-model.remote.attest-uri": "OUF_SEM_ROW_MODEL_ATTEST_URI",
+      "ouf.semantic.row-model.remote.invalidate-uri": "OUF_SEM_ROW_MODEL_INVALIDATE_URI",
+      "OUF_SEM_REVIEW_BATCH_ENABLED": "OUF_SEM_REVIEW_BATCH_ENABLED"
+    },
+    "onboarding": {
+      "ouf.onboarding.row-model.enabled": "OUF_ONB_ROW_MODEL_ENABLED",
+      "ouf.onboarding.row-model.v2-enabled": "OUF_ONB_ROW_MODEL_V2_ENABLED",
+      "ouf.onboarding.row-model.profiles-file": "OUF_ONB_ROW_MODEL_PROFILES_FILE",
+      "ouf.onboarding.row-model.token-file": "OUF_ONB_ROW_MODEL_TOKEN_FILE",
+      "ouf.onboarding.row-model.workload-tenant": "OUF_ONB_ROW_MODEL_WORKLOAD_TENANT",
+      "ouf.onboarding.row-model.semantic-client": "OUF_ONB_ROW_MODEL_SEMANTIC_CLIENT",
+      "ouf.onboarding.row-model.ingestion-client": "OUF_ONB_ROW_MODEL_INGESTION_CLIENT",
+      "ouf.onboarding.row-model.udp-client": "OUF_ONB_ROW_MODEL_UDP_CLIENT",
+      "ouf.onboarding.row-model.catalog-url": "OUF_ONB_ROW_MODEL_CATALOG_URL",
+      "ouf.onboarding.row-model.assess-url": "OUF_ONB_ROW_MODEL_ASSESS_URL",
+      "ouf.onboarding.row-model.codelist-url": "OUF_ONB_ROW_MODEL_CODELIST_URL",
+      "ouf.onboarding.row-model.distinct-url": "OUF_ONB_ROW_MODEL_DISTINCT_URL",
+      "ouf.onboarding.row-model.ingestion-check-url": "OUF_ONB_ROW_MODEL_INGESTION_CHECK_URL",
+      "ouf.onboarding.row-model.udp-check-url": "OUF_ONB_ROW_MODEL_UDP_CHECK_URL"
+    },
+    "mcp": {
+      "OUF_ANALYSIS_ROW_MODEL_ENABLED": "OUF_ANALYSIS_ROW_MODEL_ENABLED",
+      "OUF_ANALYSIS_ROW_MODEL_V2_ENABLED": "OUF_ANALYSIS_ROW_MODEL_V2_ENABLED",
+      "OUF_ANALYSIS_FILE_UNIT_BATCH_ENABLED": "OUF_ANALYSIS_FILE_UNIT_BATCH_ENABLED",
+      "OUF_ANALYSIS_RUN_ENABLED": "OUF_ANALYSIS_RUN_ENABLED",
+      "OUF_ANALYSIS_TABLE_CATALOG_HASH": "OUF_ANALYSIS_TABLE_CATALOG_HASH",
+      "OUF_ANALYSIS_ROW_MODEL_V2_UNITS": "OUF_ANALYSIS_ROW_MODEL_V2_UNITS",
+      "OUF_ANALYSIS_ROW_MODEL_V2_UNITS_HASH": "OUF_ANALYSIS_ROW_MODEL_V2_UNITS_HASH"
+    },
+    "ingestion": {
+      "ouf.ingestion.mapping-bundle.enabled": "ouf.ingestion.mapping-bundle.enabled",
+      "ouf.ingestion.vertical.enabled": "OUF_ING_VERTICAL_ENABLED",
+      "ouf.ingestion.mapping-bundle.directory": "ouf.ingestion.mapping-bundle.directory",
+      "ouf.ingestion.mapping-bundle.publication-checksums": "ouf.ingestion.mapping-bundle.publication-checksums",
+      "ouf.ingestion.mapping-bundle.max-partition-bytes": "ouf.ingestion.mapping-bundle.max-partition-bytes",
+      "ouf.ingestion.mapping-bundle.poll-ms": "ouf.ingestion.mapping-bundle.poll-ms"
+    },
+    "udp": {
+      "ouf.udp.deferred-visibility.enabled": "OUF_UDP_DEFERRED_VISIBILITY_ENABLED",
+      "ouf.udp.materialization-recovery.enabled": "OUF_UDP_MATERIALIZATION_RECOVERY_ENABLED",
+      "ouf.udp.historical-contracts.catalog-path": "OUF_UDP_HISTORICAL_CONTRACT_CATALOG_PATH"
+    },
+    "gateway": {
+      "--include-row-model": "OUF_GATEWAY_INCLUDE_ROW_MODEL",
+      "--include-row-model-v2": "OUF_GATEWAY_INCLUDE_ROW_MODEL_V2",
+      "--include-source-api": "OUF_GATEWAY_INCLUDE_SOURCE_API",
+      "--include-source-api-conversation": "OUF_GATEWAY_INCLUDE_SOURCE_API_CONVERSATION",
+      "--include-schema-change": "OUF_GATEWAY_INCLUDE_SCHEMA_CHANGE",
+      "--include-handoff-outcome-read": "OUF_GATEWAY_INCLUDE_HANDOFF_OUTCOME_READ"
+    }
+  },
+  "installationRefs": {
+    "perHost": ["host", "ip", "cidr", "port", "network", "domain", "container", "url", "trust", "workload", "clientCert", "clientKey", "quota", "registry", "release"],
+    "iam": ["issuer", "realm", "tenant", "ths", "activeReader", "policy"],
+    "semantic": ["mirror", "csvKeyVersion", "checkpoint"],
+    "onboarding": ["approval32", "pairEvidence", "outbox", "authority"],
+    "ingestion": ["tokenFile", "lock", "publication", "authority", "checkpoint"],
+    "udp": ["policy", "history", "changeProfile", "worker"],
+    "gateway": ["startKeyVersion", "listener", "apisix", "privateRoutes", "serviceLimits", "publicManifest"],
+    "mcp": ["state", "mandate", "unitsHash32"],
+    "vertical": ["mock", "fixture", "projection", "sourceQuota", "writer"]
+  }
+}
