@@ -28,40 +28,81 @@ def catalog(manifest, release, semantic, approved):
     return expected["hash"]
 
 
-def check_pair(proof, source, view, tenant):
-    fields(proof, "tenant sourceId unitProfileRef profileHash catalog generation field "
-           "descriptionField propertyIri rangeIri branch level edition period valueMapRef "
-           "sentinels evidenceRef authorized pairs pairsHash")
-    require(proof["authorized"] is True and proof["tenant"] == tenant
-            and proof["sourceId"] == source["sourceId"]
-            and proof["unitProfileRef"] == source["unitProfileRef"]
-            and proof["profileHash"] == H(source)
-            and all(proof[k] == view[k] for k in ("catalog", "generation")), "PAIR_SCOPE")
-    for key in "field descriptionField propertyIri rangeIri branch level edition period valueMapRef evidenceRef".split():
-        identifier(proof[key])
-    require(type(proof["sentinels"]) is list and proof["field"] != proof["descriptionField"],
-            "PAIR_FIELDS")
-    pairs = proof["pairs"]
-    require(type(pairs) is list and pairs and proof["pairsHash"] == H(pairs), "PAIR_HASH")
-    for row in pairs:
-        fields(row, "code description")
-        identifier(row["code"])
-        identifier(row["description"])
-    codes = [p["code"] for p in pairs]
-    require(len(set(codes)) == len(codes), "PAIR_DUPLICATE")
+CONTEXT = ("descriptionField", "evidenceRef", "propertyIri", "rangeIri", "branch",
+           "level", "edition", "period", "sentinels")
+
+
+def check_pair(rule, source, view, leaf, proof):
+    """Compare RowCodelist's relation to Semantic Classification, including evidence bytes."""
+    field = leaf["field"]
+    c = leaf["codelist"]
+    description = c["descriptionField"]
+    require(field != description and leaf["action"] == "INCLUDE" and leaf["reader"] == "VALUE_MAP_V2"
+            and description in leaf["dependsOn"] and c["evidenceRef"] in leaf["evidenceRefs"]
+            and c["propertyIri"] == leaf["target"]["propertyIri"]
+            and all(identifier(c[k]) for k in CONTEXT[:-1]) and type(c["sentinels"]) is list,
+            "PAIR_DEPENDENCY")
+    leaves = rule["plan"]["leaves"]
+    require(any(l["field"] == description and l["action"] == "INCLUDE" for l in leaves), "PAIR_DESCRIPTION")
+    evidence = [e for e in rule["evidence"] if e["id"] == c["evidenceRef"]]
+    require(len(evidence) == 1 and evidence[0]["kind"] == "ATTESTED", "PAIR_ATTESTED")
+    context = dict(field=field, valueMapRef=identifier(leaf["valueMapRef"]), generation=view["generation"],
+                   **{k: c[k] for k in CONTEXT})
     if source["mode"] == "SCHEMA":
+        relation = rule.get("pairRelations", {}).get(field)
+        require(type(relation) is dict, "PAIR_REQUIRED")
+        pairs = relation["values"]
+        expected = dict(context, authorized=True, ref=identifier(evidence[0]["ref"]), catalog=view["catalog"],
+                        profileHash=H(source), unitProfileRef=source["unitProfileRef"],
+                        sourceId=source["sourceId"], values=pairs, pairsHash=H(pairs))
+        require(H(relation) == H(expected), "PAIR_SCOPE")
         props = source["projection"]["document"]["properties"]
+
         def column(pointer):
-            require(pointer.startswith("/") and "/" not in pointer[1:], "PAIR_POINTER")
+            require(pointer.startswith("/") and "/" not in pointer[1:], "PAIR_CONTEXT")
             key = pointer[1:].replace("~1", "/").replace("~0", "~")
             require(key in props, "PAIR_COLUMN")
             return props[key]
 
-        allowed = column(proof["field"])["enum"]
-        require(set(allowed) == set(codes)
-                and column(proof["descriptionField"])["type"] == "string", "PAIR_COVERAGE")
+        allowed = [x for x in column(field)["enum"] if x is not None]
+        labels = column(description)
+        require(labels["type"] == "string" and len(allowed) == len(set(allowed))
+                and set(allowed) == {row["code"] for row in pairs}
+                and ("enum" not in labels or set(labels["enum"]) - {None} ==
+                     {row["description"] for row in pairs}), "PAIR_COVERAGE")
     else:
-        raise ValueError("CSV_PAIR_REQUIRES_SAME_ROW_EVIDENCE")
+        # Only a pinned, ordered same-row export is admissible. Never zip two frequency lists.
+        rows = proof.get("rows")
+        require(type(rows) is list and rows and evidence[0]["ref"] == H(rows), "CSV_ROWS")
+        counts = {}
+        for ordinal, row in enumerate(rows):
+            fields(row, "ordinal profileHash values")
+            require(type(row["ordinal"]) is int and row["ordinal"] == ordinal
+                    and row["profileHash"] == H(source), "CSV_POSITION")
+            cells = row["values"]
+            if cells[field] is not None:
+                key = (identifier(cells[field].strip()), identifier(cells[description].strip()))
+                counts[key] = counts.get(key, 0) + 1
+        pairs = [dict(code=k, description=v) for k, v in
+                 sorted(counts, key=lambda pair: tuple(x.encode("utf-16-be") for x in pair))]
+        require(proof.get("values") == [dict(row, count=counts[row["code"], row["description"]])
+                                       for row in pairs], "CSV_COUNTS")
+        proof = proof["classification"]
+    require(type(pairs) is list and pairs, "PAIR_EMPTY")
+    for item in pairs:
+        fields(item, "code description")
+        identifier(item["description"])
+    codes = [identifier(item["code"]).encode("utf-16-be") for item in pairs]
+    require(codes == sorted(set(codes)), "PAIR_ORDER")
+    classification = dict(context, catalogHash=view["catalog"]["hash"],
+                          relation=dict(values=pairs, pairsHash=H(pairs), evidenceHash=H(evidence[0])))
+    require(H(proof) == H(classification), "PAIR_CLASSIFICATION")
+
+
+def units_env(units, pin):
+    result = {"units": units}
+    require(units and H(result) == digest(pin), "UNITS_HASH")
+    return {UNITS: canonical(result).decode(), UNITS + "_HASH": pin}
 
 
 def project(profiles_file, sources, approval, proofs, view, created, previous):
@@ -76,7 +117,7 @@ def project(profiles_file, sources, approval, proofs, view, created, previous):
         scope = tuple(identifier(rule[k]) for k in
                       ("tenant", "sourceId", "schemaVersion", "schemaHash", "catalogHash"))
         if rule.get("contract", "ouf.row-model.v1") == "ouf.row-model.v1":
-            require("contracts" not in rule and scope not in scopes, "AMBIGUOUS_V1")
+            require("contracts" not in rule and "readers" not in rule and scope not in scopes, "AMBIGUOUS_V1")
             scopes.add(scope)
             continue
         require(rule["contract"] == TRIPLE[0] and rule["contracts"] == TRIPLE
@@ -90,38 +131,31 @@ def project(profiles_file, sources, approval, proofs, view, created, previous):
         fields(ref, "profileId profileVersion unitRef schemaHash")
         uuid(ref["profileId"])
         require(type(ref["profileVersion"]) is int and ref["profileVersion"] > 0, "PROFILE_VERSION")
-        key = (scope[0], H(ref))
-        require(key not in seen and key not in previous, "UNIT_ALREADY_BOUND")
+        key = (scope[0], ref["profileId"])
+        require(key not in seen and key not in previous and (scope[0], H(ref)) not in previous, "UNIT_ALREADY_BOUND")
         seen.add(key)
         index = len(units)
-        require(index < len(approval["selection"]) and index < len(sources), "UNAPPROVED")
+        require(index < min(len(approval["selection"]), len(sources), len(proofs)), "UNAPPROVED")
         pin, source = approval["selection"][index], sources[index]
         require(source["mode"] in ("CSV", "SCHEMA") and ref["unitRef"] ==
                 ("collection:0" if source["mode"] == "SCHEMA" else "table:0"), "UNIT_KIND")
         schema = H({k: source[k] for k in ("schemaVersion", "projection")})
-        require(schema == digest(ref["schemaHash"]) and rule["catalogHash"] == view["catalog"]["hash"]
+        require(schema == digest(ref["schemaHash"]) == rule["schemaHash"] and rule["catalogHash"] == view["catalog"]["hash"]
                 and all(rule[k] == source[k] for k in ("sourceId", "unitProfileRef",
                                                        "schemaHash", "schemaVersion")), "SOURCE_PIN")
-        if source["mode"] == "CSV":
-            require(rule["source"] == source, "CSV_SOURCE")
+        if source["mode"] == "CSV" or "source" in rule:
+            require(rule.get("source") == source, "RULE_SOURCE")
         require(pin == {"ruleHash": H(rule), "profileHash": H(source), "generation": view["generation"],
                         "pairHashes": [H(p) for p in proofs[index]]}, "SELECTION_PIN")
         leaves = rule["plan"]["leaves"]
-        required = {leaf["field"] for leaf in leaves if leaf.get("codelist", {}).get("criterion") == "PAIR"}
-        require(len(proofs[index]) == len({p["field"] for p in proofs[index]})
-                and required == {p["field"] for p in proofs[index]}, "PAIR_REQUIRED")
-        for proof in proofs[index]:
-            check_pair(proof, source, view, scope[0])
-            require(any(leaf["field"] == proof["field"] and leaf["action"] == "INCLUDE"
-                        and leaf["codelist"]["descriptionField"] == proof["descriptionField"]
-                        and proof["descriptionField"] in leaf["dependsOn"]
-                        and proof["evidenceRef"] in leaf["evidenceRefs"]
-                        and leaf["target"]["propertyIri"] == proof["propertyIri"] for leaf in leaves),
-                    "PAIR_EVIDENCE")
-            require(any(leaf["field"] == proof["descriptionField"] and leaf["action"] == "INCLUDE"
-                        for leaf in leaves), "PAIR_DEPENDENCY")
+        required = [leaf for leaf in leaves if leaf.get("codelist", {}).get("criterion") == "PAIR"]
+        require(len(leaves) == len({leaf["field"] for leaf in leaves})
+                and len(proofs[index]) == len(required), "PAIR_REQUIRED")
+        if source["mode"] == "SCHEMA":
+            require(set(rule.get("pairRelations", {})) == {leaf["field"] for leaf in required},
+                    "PAIR_REQUIRED")
+        for leaf, proof in zip(required, proofs[index], strict=True):
+            check_pair(rule, source, view, leaf, proof)
         units.append(dict(tenant=scope[0], unitProfileRef=ref, contracts=CONTRACTS))
-    result = {"units": units}
-    require(units and len(units) == len(sources) == len(proofs) == len(approval["selection"])
-            and H(result) == approval["unitsHash"], "UNITS_HASH")
-    return {UNITS: canonical(result).decode(), UNITS + "_HASH": approval["unitsHash"]}
+    require(units and len(units) == len(sources) == len(proofs) == len(approval["selection"]), "UNITS_COUNT")
+    return units_env(units, approval["unitsHash"])

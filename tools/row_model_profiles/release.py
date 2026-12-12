@@ -8,7 +8,7 @@ from tools.analysis_mandate_deploy import activation_check, authority_absence
 from . import H, ROOT, digest, fields, identifier, load, require
 
 PLAN = ROOT / "releases/row-model-plan.json"
-PLAN_HASH = "sha256:6289eb187f899b8e66313b44ade85d660abd16b0ed1a5b5f4141d64797e43cec"
+PLAN_HASH = "sha256:e0fccfe47edb6bfa7d751c2361c2bd2f358d74816e1ebcc319f8fe3fe5eb2259"
 SQL_TESTS = ["populated-v1", "expand", "candidate-write", "stop-starts", "drain-or-isolate",
              "restart-predecessor", "read", "write", "retry", "denial-persists"]
 FAILURES = ["timeout", "crash-before-commit", "crash-after-commit", "replay", "revocation"]
@@ -46,8 +46,12 @@ def jump(module, approved, proof):
     sql, migrations = approved["sql"], approved["migrations"]
     require(type(sql) is list and type(migrations) is list and all(identifier(s) for s in sql), "SQL")
     for migration in migrations:
-        fields(migration, "digest mode")
+        fields(migration, "digest mode version" if module == "udp" else "digest mode")
         require(digest(migration["digest"]) and migration["mode"] == "additive", "EXPAND_ONLY")
+    if module == "udp":
+        require(migrations == plan()["udpTrain"]
+                and {"ouf_udp.lot_control_ready", "ouf_udp.lot_install_request",
+                     "ouf_udp.lot_control"} <= set(sql), "UDP_MIGRATION")
     if module == "gateway":
         require(approved["database"] is None and not sql and not migrations, "GATEWAY_SQL")
         checks = ["v1", "candidate", "previous-routes", "retry", "denial-persists"]

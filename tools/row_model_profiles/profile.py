@@ -12,6 +12,7 @@ from .selection import UNITS
 
 PROFILE = ROOT / "profiles/row-model/profile.json"
 LEGACY = {
+    "OUF_UDP_IAM_ENABLED", "OUF_ING_IAM_ENABLED",
     "OUF_SEM_REVIEW_BATCH_ENABLED", "OUF_ANALYSIS_FILE_UNIT_BATCH_ENABLED",
     "OUF_ING_VERTICAL_ENABLED", "OUF_UDP_MATERIALIZATION_RECOVERY_ENABLED",
     "OUF_GATEWAY_INCLUDE_SOURCE_API", "OUF_GATEWAY_INCLUDE_SOURCE_API_CONVERSATION",
@@ -53,6 +54,8 @@ def gateway(settings, batch, bundle, manifest_pin):
     if batch:
         options.add("--include-analysis-batch-start")
     require("--include-row-model" not in options or batch, "BATCH_SIGNATURE_REQUIRED")
+    require("--include-row-model-exchange" not in options or "--include-row-model-v2" in options,
+            "EXCHANGE_REQUIRES_V2")
     fields(bundle, "options publicManifestHash privateOnly grant")
     require(type(bundle["options"]) is list and sorted(options) == sorted(bundle["options"])
             and bundle["publicManifestHash"] == digest(manifest_pin)
@@ -61,7 +64,7 @@ def gateway(settings, batch, bundle, manifest_pin):
 
 def render(profile, candidates, refs, existing, supplied):
     """candidates holds the independently extracted property -> binding matrix."""
-    require(H(profile) == "sha256:79b7d8dde83f68318dce2f30065d742050ef90045ada286c1a53925c4bbf04cb",
+    require(H(profile) == "sha256:98c709314c24b4ea8dd1abb0f4ad910d0fbb26c21d7916ed9a860b79a0ec6e9c",
             "OFF_PROFILE")
     matrix = profile["bindings"]
     require(candidates == matrix, "CANDIDATE_BINDINGS")
@@ -77,9 +80,13 @@ def render(profile, candidates, refs, existing, supplied):
             require(row.keys() == set(keys) and all(re.fullmatch("ref:[A-Za-z0-9._/-]+", identifier(v))
                                                     for v in row.values()), "REFERENCE_ONLY")
     require(refs["gateway"]["startKeyVersion"] != refs["semantic"]["csvKeyVersion"], "KEY_REUSE")
+    require(all(refs["authorization"][k] != refs["onboarding"][k] for k in
+                ("client", "sslBundle", "tokenDirectory")), "PRODUCER_IDENTITY")
     delta = off(matrix, existing, supplied)
-    return {owner: {prop: delta[name] for prop, name in bindings.items() if name in delta}
+    result = {owner: {prop: delta[name] for prop, name in bindings.items() if name in delta}
             for owner, bindings in matrix.items()}
+    result["udp"].update(profile["udpCandidate"])
+    return result
 
 
 def parameters(values, catalog_pin, selection, checksums):
@@ -91,12 +98,28 @@ def parameters(values, catalog_pin, selection, checksums):
         identifier(value)
         if name.endswith(("_URL", "_URI", "_ENDPOINT")):
             mandate.origin(value, name, "")
-        if name.endswith(("_FILE", "_PATH", ".directory")):
+        if name.endswith("_ISSUER"):
+            mandate.origin(value, name, "" if "/" in value[8:] else None)
+        if name.endswith(("_FILE", "_PATH", ".directory", "-directory", "-decision-path")):
             require(re.fullmatch(mandate.FILE_BINDING, value)
                     and all(p not in ("", ".", "..") for p in value[1:].split("/")), "BIND_PATH")
-        if name.endswith((".poll-ms", ".max-partition-bytes")):
+        if name.endswith((".poll-ms", ".max-partition-bytes", "_POLL_MS")):
             require(re.fullmatch("[1-9][0-9]*", value) and int(value) < 2**63, "LIMIT")
-    require(values["OUF_SEM_ROW_MODEL_TENANT"] == values["OUF_ONB_ROW_MODEL_WORKLOAD_TENANT"]
+    ing = "ouf.ingestion.mapping-bundle."
+    require(values[ing + "onboarding-decision-path"] == "/api/internal/v1/onboarding/ingestion-decision"
+            and values[ing + "authorization-decision-path"] == "/api/internal/v1/authorization/ingestion-decision"
+            and len({values[ing + k] for k in ("directory", "authority-directory", "token-directory")}) == 3
+            and digest(values[ing + "client-certificate-sha256"]) !=
+            digest(values[ing + "gateway-certificate-sha256"]), "INGESTION_BINDINGS")
+    require(values["SPRING_FLYWAY_LOCATIONS"] == load(PROFILE)["udpCandidate"]["SPRING_FLYWAY_LOCATIONS"]
+            and values["OUF_ONB_ROW_MODEL_V2_UNITS_HASH"] == selection[UNITS + "_HASH"], "BINDING_PIN")
+    require(values["OUF_UDP_ONBOARDING_WORKLOAD"] == values[ing + "withdrawal-client"]
+            == values["OUF_SEM_ROW_MODEL_ONBOARDING_CLIENT"]
+            and values["OUF_UDP_INGESTION_WORKLOAD"] == values["OUF_ONB_ROW_MODEL_INGESTION_CLIENT"]
+            and len({values["OUF_UDP_" + k + "_WORKLOAD"] for k in
+                     ("ONBOARDING", "AUTHORIZATION", "INGESTION")}) == 3, "WORKLOAD")
+    require(values["OUF_SEM_ROW_MODEL_TENANT"] == values["ouf.ingestion.activation.tenant-id"]
+            == values["OUF_UDP_TENANT_ID"] == values["OUF_ONB_ROW_MODEL_WORKLOAD_TENANT"]
             and values["OUF_SEM_ROW_MODEL_CLIENT_ID"] == values["OUF_ONB_ROW_MODEL_SEMANTIC_CLIENT"]
             and len({values[f"OUF_ONB_ROW_MODEL_{owner}_CLIENT"]
                      for owner in ("SEMANTIC", "INGESTION", "UDP")}) == 3, "IAM_BINDING")
@@ -109,11 +132,16 @@ def parameters(values, catalog_pin, selection, checksums):
             "PUBLICATION_CHECKSUM")
 
 
-def csv_mounts(mounts, replicas, version, start_key):
+def csv_mounts(mounts, replicas, version, start_key, start_path):
     """Use only with local synthetic files or an isolated mount verifier."""
     require(mounts and set(mounts) == set(replicas) and len(replicas) == len(mounts)
             and identifier(version) != identifier(start_key), "CSV_COVERAGE")
     previous = None
+    start_path = Path(start_path)
+    require(start_path.is_absolute() and start_path.is_file() and not start_path.is_symlink(), "START_FILE")
+    with start_path.open("rb") as stream:
+        start_material = stream.read(33)
+    require(start_material, "START_FILE")
     for mount in mounts.values():
         fields(mount, "version readOnly path")
         require(mount["version"] == version and mount["readOnly"] is True, "CSV_MOUNT")
@@ -126,4 +154,85 @@ def csv_mounts(mounts, replicas, version, start_key):
             require(os.path.samestat(info, os.fstat(stream.fileno())), "CSV_RACE")
             data = stream.read(33)
         require(len(data) == 32 and (previous is None or hmac.compare_digest(previous, data)), "CSV_KEY")
+        require(not hmac.compare_digest(data, start_material), "START_REUSE")
         previous = data
+
+
+def flyway(captures, replicas):
+    expected = load(PROFILE)["udpCandidate"]
+    require(replicas and len(set(replicas)) == len(replicas) and set(replicas) == captures.keys(), "UDP_REPLICAS")
+    for phases in captures.values():
+        fields(phases, "start restart")
+        for capture in phases.values():
+            fields(capture, "environment history view")
+            require(capture["environment"] == expected
+                    and capture["history"][-2:] == ["48|188485382", "49|989364107"]
+                    and capture["view"] == "ouf_udp.lot_control_ready", "FLYWAY_V49")
+
+
+def control(routes, identities, values, tenant, source, origin):
+    """RowControlGateway route file plus independently pinned IAM/TLS observations."""
+    fields(routes, "routes")
+    mandate.origin(origin, "privateGateway")
+    owners = {"WITHDRAW": "ONBOARDING", "PUBLISH": "ONBOARDING", "MAPPING_READ": "AUTHORIZATION"}
+    targets = {"INGESTION_RUNTIME": "ingestion", "UDP": "udp"}
+    expected = {(recipient, op) for recipient in targets for op in owners}
+    require(len(routes["routes"]) == len(expected) == len(identities), "CONTROL_COVERAGE")
+    unique = {}
+    for route in routes["routes"]:
+        fields(route, "tenant sourceId producer recipient operation url lookupUrl sslBundle tokenFile scope")
+        recipient, op = route["recipient"], route["operation"]
+        require((recipient, op) in expected, "CONTROL_ROUTE")
+        expected.remove((recipient, op))
+        producer = owners[op]
+        target = targets[recipient]
+        kind = "withdrawals" if op == "WITHDRAW" else "decisions"
+        url = f"{origin}/api/internal/v1/{target}/row-model/{producer.lower()}/{kind}"
+        scope = f"ouf.{target}.{producer.lower()}.{kind}.write"
+        token = route["tokenFile"]
+        require(route["producer"] == producer and route["tenant"] == tenant and route["sourceId"] == source
+                and route["url"] == url and route["lookupUrl"] == url + "/lookup" and route["scope"] == scope
+                and re.fullmatch(mandate.FILE_BINDING, token) and all(x not in ("", ".", "..")
+                    for x in token[1:].split("/")), "CONTROL_BINDING")
+        identity = identities[scope]
+        fields(identity, "client certificate boundCertificate sslBundle tokenFile issuer audience tenant sourceId scope")
+        prefix = "OUF_UDP_" if target == "udp" else "OUF_ING_"
+        require(identity["client"] == values["OUF_UDP_" + producer + "_WORKLOAD"]
+                and digest(identity["certificate"]) == identity["boundCertificate"]
+                and identity["issuer"] == values[prefix + "IAM_ISSUER"]
+                and identity["audience"] == values[prefix + "IAM_AUDIENCE"]
+                and all(identity[k] == route[k] for k in ("sslBundle", "tokenFile", "tenant", "sourceId", "scope")),
+                "CERTIFICATE_CLIENT")
+        for k in ("sslBundle", "certificate", "tokenFile"):
+            key = (k, identifier(identity[k]))
+            owner = scope if k == "tokenFile" else (producer, recipient)
+            require(unique.setdefault(key, owner) == owner, "CONTROL_REUSE")
+
+
+def recovery(session, origin):
+    fields(session, "trusted origin cookie header cookieHash headerHash")
+    mandate.origin(origin, "trustedOrigin")
+    config = load(PROFILE)["semanticRecovery"]
+    require(session["trusted"] is True and session["origin"] == origin
+            and session["cookie"] == config["cookie"] and session["header"] == config["header"]
+            and digest(session["cookieHash"]) == session["headerHash"], "SEMANTIC_CSRF")
+
+
+def csv_before_page(rows, replicas, version, start_key):
+    require(rows.keys() == set(replicas) and replicas and len(replicas) == len(set(replicas))
+            and version != start_key, "CSV_COVERAGE")
+    for row in rows.values():
+        fields(row, "version readOnly checkedBeforeFirstPage sameMaterial separateFromStart")
+        require(row["version"] == version and all(row[k] is True for k in row if k != "version"), "CSV_KEY")
+
+
+def packaged(bundle, channels):
+    routes = [r["body"] for r in bundle["resources"] if r["kind"] == "routes"]
+    require(len(channels) >= 16, "CHANNELS")
+    for row in channels[:16]:
+        matched = [r for r in routes if r.get("uri") == row["uri"]]
+        require(len(matched) == 1, "MISSING_EXCHANGE_ROUTE")
+        route = matched[0]
+        require(route["methods"] == ["POST"] and route["labels"]["ouf-exposure"] == "internal"
+                and route["upstream"]["scheme"] == "https" and route["upstream"]["retries"] == 0
+                and route["plugins"]["openid-connect"]["required_scopes"] == [row["scope"]], "EXCHANGE_ROUTE")

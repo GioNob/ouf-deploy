@@ -3,57 +3,57 @@
   "entries": [
     {
       "id": "deploy.row-model.profile",
-      "version": 1,
+      "version": 2,
       "owner": "ouf-deploy",
       "class": "configurazione",
-      "archive": "profile.json, bindings e installationRefs di ogni host, delta spento, limiti, rotte, quote, riferimenti IAM e D-104, versione e digest dei profili.",
+      "archive": "profile.json e delta spento. Per nodo e replica, riferimenti di rete, URL e percorsi, tenant, realm, issuer, audience, sessione trusted e CSRF, limiti, opzioni ed exchange Gateway, matrice RowDraft e row-control, routes-file con sei scope e lookup, pin client/Gateway e decision-path I, workload U, storico e SPRING_FLYWAY_LOCATIONS.",
       "secrets": false,
-      "capture": "Custode A2. Acquisire profilo approvato, versione, riferimenti e permessi nel deposito privato. Escludere valori e contenuti dei segreti.",
-      "restore": "Risoluzione separata per nodo, senza opt-in, con configurazione storica fissata e grant chiusi.",
+      "capture": "Custode A2. Acquisire H di profilo, matrice estratta, riferimenti client e TLS separati O/Authorization per destinatario e tokenFile per scope. Nessun materiale risolto.",
+      "restore": "Ripristinare per nodo il delta spento e i percorsi approvati. Confrontare prima di ogni avvio le due location UDP, le rotte e i legami IAM. Nessun grant implicito.",
       "test": "Confrontare matrice dei candidati, pin del profilo, manifest pubblico e nove assenze MCP."
     },
     {
       "id": "deploy.row-model.selection",
-      "version": 1,
+      "version": 2,
       "owner": "ouf-deploy",
       "class": "configurazione privata",
-      "archive": "Manifest e release, storico, approvazione delle regole, sorgenti e PAIR, mappa units e H indipendente, pubblicazione, riserva checksum, policy e profili worker.",
+      "archive": "Manifest, release e generation, H regola e source, pairRelations ed evidenza ATTESTED, Classification, righe sintetiche CSV, selezione ordinata e pin units Onboarding/MCP, archivio, preflight, pubblicazione nativa e riserva checksum.",
       "secrets": false,
       "capture": "Conservare copie immutabili cifrate, revisione, generation, ricevute dei proprietari e digest senza istanze nelle evidenze pubbliche.",
       "restore": "Ricollegare versioni approvate e storici su volumi protetti prima di riattivare i consumatori. Rileggere dinieghi correnti.",
-      "test": "Ricalcolare H, controllare terna, attestazioni I e U e diniego alla deriva."
+      "test": "Confrontare H della selezione, relazione, contesto, versione, copertura e provenienza per riga. Verificare i pin distinti dei due consumatori."
     },
     {
       "id": "deploy.row-model.keys",
-      "version": 1,
+      "version": 2,
       "owner": "ouf-deploy",
       "class": "segreti",
-      "archive": "Chiave CSV per generazione, firma APISIX distinta, credenziali workload, token e identità mTLS con catene di fiducia.",
+      "archive": "Chiavi CSV per generazione, chiave avvio APISIX, token-directory I, credenziali IAM, chiavi e certificati client O e Authorization separati per destinatario, token distinti per scope, truststore e profili privati dei driver.",
       "secrets": true,
       "capture": "Custode segreti. Conservare versioni cifrate e ACL separatamente, mai ENV risolto o materiale nei report.",
-      "restore": "Ripristinare bind RO coerenti su tutte le repliche e riemettere credenziali scadute. Preservare chiave precedente fino a drenaggio.",
+      "restore": "Ripristinare bind RO e ACL separati. Riemettere token scaduti. Drenare prima di cambiare versione CSV su tutte le repliche e verificare la separazione dalla chiave di avvio.",
       "test": "Verificare file regolare, 32 byte CSV, cambio replica, rotazione e ritorno. Provare rifiuto del client non fidato."
     },
     {
       "id": "deploy.row-model.state",
-      "version": 1,
+      "version": 2,
       "owner": "ouf-deploy",
       "class": "stato applicativo protetto",
-      "archive": "Mount e checkpoint cifrati, journal con lock, proiezioni di autorità, stati V59/V61, outbox, ACK per destinatario e candidate UDP.",
+      "archive": "Journal e lock, authority-directory I, feed IAM e audit, outbox V61 e V62 per stream, lookup, ACK e dinieghi, checkpoint CSV, storico Flyway V48/V49, job e viste UDP.",
       "secrets": true,
       "capture": "Custodi dei moduli. Acquisire volumi e PostgreSQL con i meccanismi consistenti esistenti, watermark, fencing e ACL.",
       "restore": "Solo ricostruzione isolata. Rimontare per proprietario e riconciliare revoche, cursori e ACK prima di ammettere letture.",
-      "test": "Riconciliare due bundle, ACK perso e retry senza riarmo. Vietato usare restore per D-080."
+      "test": "Controllare prefissi V61, decisioni V62, revoche e assenze provate, ripresa dopo perdita ACK e vista lot_control_ready anche al riavvio."
     },
     {
       "id": "deploy.row-model.qualification",
-      "version": 1,
+      "version": 2,
       "owner": "ouf-deploy",
       "class": "piano e ricevute",
-      "archive": "Piano, vettori di ritiro, pin A2, ZIP e prove per salto, topologia minimizzata, profilo load e campioni sintetici.",
+      "archive": "Piano spento e riferimento Lab, quattro vettori pubblici e pin, revisioni e digest del banco, riferimenti A2 e ZIP, prove CI per salto, bundle exchange, profilo load, tracce sintetiche correlate e aggregati.",
       "secrets": false,
-      "capture": "Archiviare per digest e revisione con le ricevute CI nel deposito privato. Solo identificatori sintetici nelle misure.",
-      "restore": "Ricaricare per digest, invalidare prove temporali e rileggere la topologia. Non riutilizzare autorizzazioni.",
+      "capture": "Custode CI. Acquisire per revisione e digest con origine separata per ricevute I/U, immagini, prove di ritorno e misure. Escludere file privati dei driver, token e valori delle sessioni.",
+      "restore": "Ricaricare per pin, verificare gli artefatti originali, invalidare prove temporali e riqualificare su banco isolato. Nessuna autorizzazione ereditata.",
       "test": "Ripetere i confronti offline e ricalcolare i percentili dai campioni completati."
     }
   ]

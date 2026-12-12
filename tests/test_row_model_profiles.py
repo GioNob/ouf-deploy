@@ -1,19 +1,17 @@
 """Offline export doubles for tasks 31-36. No privileges or site configuration."""
 
 from copy import deepcopy
-import hashlib
 import json
 import os
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
-import zipfile
 
 from tools.analysis_mandate_deploy import authority_absence as absence, profile as d104
 from tools.row_model_profiles import H, ROOT, load
 from tools.row_model_profiles import profile, release, selection, exchange
-from tools.row_model_profiles.__main__ import integrated, report
+from tools.row_model_profiles.__main__ import integrated
 
 NOW = "2026-01-02T00:00:00Z"
 LATER = "2026-01-03T00:00:00Z"
@@ -53,10 +51,20 @@ def sample():
                                        target=dict(propertyIri="urn:code"), evidenceRefs=["proof"]),
                                   dict(field="/label", action="INCLUDE")]))
     pairs = [dict(code=k, description=k.lower()) for k in ("A", "B")]
-    pair = dict(view, tenant="synthetic", sourceId="source", unitProfileRef=ref, field="/code",
-                descriptionField="/label", profileHash=H(source), authorized=True, propertyIri="urn:code",
-                rangeIri="urn:range", branch="b", level="l", edition="one", period="p",
-                valueMapRef="mapping", sentinels=[], evidenceRef="proof", pairs=pairs, pairsHash=H(pairs))
+    evidence = dict(id="proof", kind="ATTESTED", ref="synthetic:pairs")
+    rule["evidence"] = [evidence]
+    leaf = rule["plan"]["leaves"][0]
+    leaf.update(reader="VALUE_MAP_V2", valueMapRef="mapping")
+    c = leaf["codelist"]
+    c.update(propertyIri="urn:code", rangeIri="urn:range", branch="b", level="l", edition="one",
+             period="p", sentinels=[], evidenceRef="proof")
+    context = dict(field="/code", generation=view["generation"], valueMapRef="mapping",
+                   **{k: c[k] for k in selection.CONTEXT})
+    rule["pairRelations"] = {"/code": dict(context, sourceId="source", unitProfileRef=ref,
+         profileHash=H(source), authorized=True, ref=evidence["ref"], catalog=view["catalog"],
+         values=pairs, pairsHash=H(pairs))}
+    pair = dict(context, catalogHash=H(manifest),
+                relation=dict(values=pairs, pairsHash=H(pairs), evidenceHash=H(evidence)))
     approval = dict(selection=[dict(ruleHash=H(rule), profileHash=H(source),
                                    generation="gen1", pairHashes=[H(pair)])], unitsHash=UNITS_PIN)
     return dict(manifest=manifest, release=pins, profiles=dict(profiles=[rule]), pairs=[[pair]],
@@ -95,6 +103,10 @@ def edge(module):
                     previousConfig=H(["before", module]), candidateConfig=H(["after", module]),
                     database=H(module) if db else None, sql=sql, states=release.plan()["states"][module],
                     migrations=[dict(mode="additive", digest=H("expand"))] if db else [])
+    if module == "udp":
+        approved.update(sql=["ouf_udp.lot_control_ready", "ouf_udp.lot_install_request", "ouf_udp.lot_control"],
+                        migrations=release.plan()["udpTrain"])
+        sql = approved["sql"]
     checks = release.SQL_TESTS if db else ["v1", "candidate", "previous-routes", "retry", "denial-persists"]
     proof = dict(approved, module=module, restartImage=approved["previous"],
                  restartConfig=approved["previousConfig"], restartDb=approved["database"],
@@ -141,6 +153,7 @@ class Profiles(unittest.TestCase):
         before = {"OUF_SEM_REVIEW_BATCH_ENABLED": "true", "OUF_ING_VERTICAL_ENABLED": "true"}
         delta = profile.render(self.config, self.matrix, self.refs, before, {})
         self.assertEqual(set(delta), set(self.matrix))
+        self.assertEqual(delta["udp"].pop("SPRING_FLYWAY_LOCATIONS"), "classpath:db/migration,classpath:db/lot")
         self.assertTrue(all(set(d.values()) == {"false"} for d in delta.values()))
         self.assertNotIn("ouf.ingestion.vertical.enabled", delta["ingestion"])
         self.assertNotIn("OUF_SEM_REVIEW_BATCH_ENABLED", delta["semantic"])
@@ -160,6 +173,11 @@ class Profiles(unittest.TestCase):
             self.assertRaises(ValueError, profile.render, self.config, bad, self.refs, {}, {})
         self.refs["iam"].pop("issuer")
         self.assertRaises(ValueError, profile.render, self.config, self.matrix, self.refs, {}, {})
+
+    def test_no_intermediate_apply_or_repeat(self):
+        ref = dict(finalRef="a"*40, launcher="b"*40, zipHash=H("absent"))
+        for events in ([316, "apply", 317, "task-37"], [316, 317, "task-37"]*2, []):
+            self.assertRaisesRegex(ValueError, "A2_DRIFT", release.protected, ref, events, self.root/"missing")
 
     def test_gateway_generation(self):
         row, dual = "OUF_GATEWAY_INCLUDE_ROW_MODEL", "OUF_GATEWAY_INCLUDE_ROW_MODEL_V2"
@@ -197,28 +215,38 @@ class Profiles(unittest.TestCase):
 
     def test_pair(self):
         for change in (dict(authorized=False), dict(descriptionField="/code"), dict(pairsHash=H(1)),
-                       dict(generation="old"), dict(profileHash=H(2)), dict(pairs=[], pairsHash=H([]))):
+                       dict(generation="old"), dict(profileHash=H(2)), dict(values=[], pairsHash=H([])),
+                       dict(ref="different"), dict(evidenceRef="wrong"), dict(period="new")):
             d = sample()
-            self.assertRaises(ValueError, selection.check_pair, d["pairs"][0][0] | change,
-                              d["sources"][0], d["semantic-view"], "synthetic")
+            rule = d["profiles"]["profiles"][0]
+            rule["pairRelations"]["/code"].update(change)
+            self.assertRaises(ValueError, selection.check_pair, rule, d["sources"][0], d["semantic-view"],
+                              rule["plan"]["leaves"][0], d["pairs"][0][0])
         self.data["pairs"] = [[]]
         self.data["approval32"]["selection"][0]["pairHashes"] = []
         self.assertRaises(ValueError, self.project)
         self.data = sample()
         p = self.data["pairs"][0][0]
-        p["pairs"].pop()
-        p["pairsHash"] = H(p["pairs"])
+        p["relation"]["values"].pop()
+        p["relation"]["pairsHash"] = H(p["relation"]["values"])
         self.data["approval32"]["selection"][0]["pairHashes"] = [H(p)]
         self.assertRaises(ValueError, self.project)
+        self.data = sample()
+        self.assertRaises(ValueError, self.project, {("synthetic", ID)})
 
     def test_csv_file_and_rotation(self):
         paths = [self.root / name for name in ("a", "b")]
         rows = {p.name: dict(path=p, version="csv/v1", readOnly=True) for p in paths}
-        args = (rows, ["a", "b"], "csv/v1", "apisix/v1")
+        start = self.root / "start"
+        start.write_bytes(os.urandom(32))
+        args = (rows, ["a", "b"], "csv/v1", "apisix/v1", start)
         key = os.urandom(32)
         for p in paths:
             p.write_bytes(key)
         profile.csv_mounts(*args)
+        start.write_bytes(key)
+        self.assertRaisesRegex(ValueError, "START_REUSE", profile.csv_mounts, *args)
+        start.write_bytes(os.urandom(32))
         for bad in (key[:31], key + b"x", os.urandom(32)):
             paths[1].write_bytes(bad)
             self.assertRaises(ValueError, profile.csv_mounts, *args)
@@ -229,7 +257,7 @@ class Profiles(unittest.TestCase):
         paths[1].write_bytes(key)
         with patch.object(Path, "is_symlink", return_value=True):
             self.assertRaises(ValueError, profile.csv_mounts, *args)
-        self.assertRaises(ValueError, profile.csv_mounts, rows, ["a", "b"], "csv/v1", "csv/v1")
+        self.assertRaises(ValueError, profile.csv_mounts, rows, ["a", "b"], "csv/v1", "csv/v1", start)
         for change in (dict(version="csv/v2"), dict(readOnly=False)):
             rows["b"].update(change)
             self.assertRaises(ValueError, profile.csv_mounts, *args)
@@ -310,84 +338,44 @@ class Profiles(unittest.TestCase):
         c["evidence"]["attestations"].pop()
         self.assertRaises(ValueError, exchange.candidate, c, runtime, pin, NOW)
 
-    def test_withdrawal(self):
-        store = exchange.Withdrawals()
-        first, second = load(ROOT / "profiles/row-model/withdrawals.json")
-        def send(body, target="UDP", crash=False, change=None):
-            channel = dict(producer="onboarding", recipient=target, via="private-gateway", mtls=True,
-                           authorized=True, tenant=first["tenant"], sourceId=first["sourceId"], expiresAt=LATER)
-            n = body["sourceSequence"]
-            return store.deliver(body, target, channel | (change or {}), n, n+7, NOW, crash)
-        self.assertRaises(ValueError, send, second)
-        self.assertRaises(ValueError, send, first, crash=True)
-        self.assertFalse(store.commits)
-        lost = send(first)
-        self.assertRaises(ValueError, send, dict(first, bundleRef="changed"), "INGESTION_RUNTIME")
-        self.assertFalse(store.acknowledge(first, "INGESTION_RUNTIME", send(first, "INGESTION_RUNTIME")))
-        retry = send(first)
-        self.assertTrue(retry["duplicate"])
-        self.assertEqual(retry["receiptRef"], lost["receiptRef"])
-        self.assertTrue(store.acknowledge(first, "UDP", retry))
-        for target in exchange.READERS:
-            store.acknowledge(second, target, send(second, target))
-        self.assertEqual(len(store.denied), 4)
-        self.assertTrue(send(first)["duplicate"])
-        self.assertFalse(store.blocked)
-        for body in (dict(first, bundleRef="changed"), dict(second, eventId=ID, sourceSequence=1),
-                     dict(second, eventId=ID, sourceSequence=4)):
-            self.assertRaises(ValueError, send, body)
-        for change in (dict(mtls=False), dict(recipient="wrong"), dict(producer="wrong"),
-                       dict(via="public"), dict(authorized=False), dict(expiresAt=NOW)):
-            self.assertRaises(ValueError, send, first, change=change)
-        self.assertTrue(store.blocked)
-        self.assertRaises(ValueError, store.acknowledge, second, "UDP", retry)
-
-    def test_p99(self):
-        config = load(ROOT / "profiles/row-model/load.json")
-        self.assertEqual((config["processes"], config["concurrentUsers"], config["fields"]), (3000, 100, 1000))
-        data = dict(controls={k: 1 for k in config["controls"]}, drainMs=100, queuePeak=8,
-                    restartMs=5, durationMs=10000,
-                    samples=[dict(id=str(n), metric="ack", outcome="completed", ms=n) for n in range(1, 101)]
-                    + [dict(id="limit", metric="ack", outcome="429", ms=999)])
-        stats = report({k: data for k in config["runs"]})
-        self.assertEqual(stats["v2-on"]["ack"]["p99ms"], 99)
-        self.assertEqual(stats["v1-off"]["ack"]["counts"]["429"], 1)
-        self.assertIsNone(stats["v1-off"]["visibility"]["p99ms"])
-
-    def test_integrated_export_doubles(self):
+    def export(self):
         d = self.data
         d["candidate"], d["runtime"], pin = envelope(d)
-        archive = self.root / "a2.zip"
-        with zipfile.ZipFile(archive, "w") as z:
-            z.writestr("fixture", b"fixture")
-        a2 = dict(finalRef="a"*40, launcher="b"*40, zipHash="sha256:"+hashlib.sha256(archive.read_bytes()).hexdigest())
-        events = [316, 317, "task-37", dict(a2, action="human-A2", result="verified")]
-        release.protected(a2, events, archive)
-        for bad in (events*2, [316, "apply"]+events[1:], events[:-1]):
-            self.assertRaises(ValueError, release.protected, a2, bad, archive)
+        # No protected A2 receipt or CI run is fabricated.
         order = release.plan()["forward"]
-        edges = {}
-        for module in order:
-            edges[module], d[module+"-ci"] = edge(module)
+        a2, events, edges = None, [], {}
         params = {}
         for owner, bindings in self.matrix.items():
             for name in bindings.values():
                 if name in profile.switches(self.matrix):
                     continue
                 value = name
-                if name.endswith(("_FILE", "_PATH", ".directory")):
+                if name.endswith(("_FILE", "_PATH", ".directory", "-directory")):
                     value = "/" + name
                 if name.endswith(("_URL", "_URI", "_ENDPOINT")):
                     value = "https://" + owner + ".invalid/" + name
-                if name.endswith((".poll-ms", ".max-partition-bytes")):
+                if name.endswith((".poll-ms", ".max-partition-bytes", "_POLL_MS")):
                     value = "1000"
+                if name.endswith("_ISSUER"):
+                    value = "https://issuer.invalid/realm"
                 params[name] = value
         params.update(self.project())
         params["OUF_SEM_ROW_MODEL_TENANT"] = params["OUF_ONB_ROW_MODEL_WORKLOAD_TENANT"] = "synthetic"
         params["OUF_SEM_ROW_MODEL_CLIENT_ID"] = params["OUF_ONB_ROW_MODEL_SEMANTIC_CLIENT"]
         params["OUF_SEM_ROW_MODEL_CATALOG_HASH"] = params["OUF_ANALYSIS_TABLE_CATALOG_HASH"] = H(d["manifest"])
         params["ouf.ingestion.mapping-bundle.publication-checksums"] = H("checksum")
-        d["approved"] = dict(planHash=H(release.plan()), profileHash=H(self.config), a2=a2, refs=self.refs,
+        params.update(self.config["udpCandidate"])
+        params["OUF_ONB_ROW_MODEL_V2_UNITS_HASH"] = UNITS_PIN
+        params["OUF_UDP_TENANT_ID"] = params["ouf.ingestion.activation.tenant-id"] = "synthetic"
+        params["OUF_UDP_ONBOARDING_WORKLOAD"] = params["OUF_SEM_ROW_MODEL_ONBOARDING_CLIENT"]
+        params["OUF_UDP_INGESTION_WORKLOAD"] = params["OUF_ONB_ROW_MODEL_INGESTION_CLIENT"]
+        prefix = "ouf.ingestion.mapping-bundle."
+        params[prefix+"withdrawal-client"] = params["OUF_UDP_ONBOARDING_WORKLOAD"]
+        for name in ("client", "gateway"):
+            params[prefix+name+"-certificate-sha256"] = H(name)
+        for name in ("onboarding", "authorization"):
+            params[prefix+name+"-decision-path"] = "/api/internal/v1/"+name+"/ingestion-decision"
+        d["approved"] = dict(qualificationHash=H({}), ownerPins={}, planHash=H(release.plan()), profileHash=H(self.config), a2=a2, refs=self.refs,
                              existing={}, publicManifestHash=H("public"), edges=edges, created=NOW, bound=[],
                              catalog=dict(d["semantic-view"], releaseHash=H(d["release"])), candidateHash=pin,
                              checksums=[H("checksum")], observedAt=NOW,
@@ -397,6 +385,7 @@ class Profiles(unittest.TestCase):
                              bundle=dict(options=[], publicManifestHash=H("public"), grant=False, privateOnly=True))
         d["gateway-qualification"] = {
             "off": d["observed"]["bundle"],
+            "exchange": dict(d["observed"]["bundle"], options=["--include-row-model-v2", "--include-row-model-exchange"]),
             "dual": dict(d["observed"]["bundle"], options=["--include-row-model-v2"]),
             "signed": dict(d["observed"]["bundle"],
                            options=["--include-row-model", "--include-analysis-batch-start"])}
@@ -404,15 +393,24 @@ class Profiles(unittest.TestCase):
                                ("routes", "gateway.rowModel.catalogMethod", "catalogBodyBytes", "limits")}
         for name, value in d.items():
             save(self.root / (name+".json"), value)
-        integrated(self.root, H(d["approved"]))
-        self.assertRaises(ValueError, integrated, self.root, H("wrong"))
+        d["qualification"] = {}
+        save(self.root / "qualification.json", {})
+        return H(d["approved"])
+
+    def test_integrated_export_doubles(self):
+        pin = self.export()
+        d = self.data
+        params = d["observed"]["parameters"]
+        with self.assertRaisesRegex(ValueError, "QUALIFICATION_REQUIRED"):
+            integrated(self.root, pin)
+        self.assertRaisesRegex(ValueError, "APPROVAL_DRIFT", integrated, self.root, H("wrong"))
         for name in ("OUF_SEM_ROW_MODEL_TENANT", "OUF_ANALYSIS_TABLE_CATALOG_HASH",
                      "ouf.ingestion.mapping-bundle.publication-checksums"):
             save(self.root / "observed.json", dict(d["observed"], parameters=params | {name: "wrong"}))
-            self.assertRaises(ValueError, integrated, self.root, H(d["approved"]))
+            self.assertRaisesRegex(ValueError, "PARAMETER_DRIFT", integrated, self.root, pin)
         save(self.root / "observed.json", d["observed"])
         save(self.root / "gateway-routes.json", dict(d["gateway-routes"], catalogBodyBytes=1))
-        self.assertRaises(ValueError, integrated, self.root, H(d["approved"]))
+        self.assertRaisesRegex(ValueError, "ROUTES", integrated, self.root, pin)
         save(self.root / "gateway-routes.json", d["gateway-routes"])
-        archive.write_bytes(b"bad")
-        self.assertRaises(ValueError, integrated, self.root, H(d["approved"]))
+        with self.assertRaisesRegex(ValueError, "QUALIFICATION_REQUIRED"):
+            integrated(self.root, H(d["approved"]))

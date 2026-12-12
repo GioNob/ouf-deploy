@@ -43,7 +43,11 @@
       "ouf.onboarding.row-model.codelist-url": "OUF_ONB_ROW_MODEL_CODELIST_URL",
       "ouf.onboarding.row-model.distinct-url": "OUF_ONB_ROW_MODEL_DISTINCT_URL",
       "ouf.onboarding.row-model.ingestion-check-url": "OUF_ONB_ROW_MODEL_INGESTION_CHECK_URL",
-      "ouf.onboarding.row-model.udp-check-url": "OUF_ONB_ROW_MODEL_UDP_CHECK_URL"
+      "ouf.onboarding.row-model.udp-check-url": "OUF_ONB_ROW_MODEL_UDP_CHECK_URL",
+      "ouf.onboarding.row-model.units-hash": "OUF_ONB_ROW_MODEL_V2_UNITS_HASH",
+      "ouf.onboarding.row-control.enabled": "OUF_ONB_ROW_CONTROL_ENABLED",
+      "ouf.onboarding.row-control.routes-file": "OUF_ONB_ROW_CONTROL_ROUTES_FILE",
+      "ouf.onboarding.row-control.poll-ms": "OUF_ONB_ROW_CONTROL_POLL_MS"
     },
     "mcp": {
       "OUF_ANALYSIS_ROW_MODEL_ENABLED": "OUF_ANALYSIS_ROW_MODEL_ENABLED",
@@ -60,12 +64,31 @@
       "ouf.ingestion.mapping-bundle.directory": "ouf.ingestion.mapping-bundle.directory",
       "ouf.ingestion.mapping-bundle.publication-checksums": "ouf.ingestion.mapping-bundle.publication-checksums",
       "ouf.ingestion.mapping-bundle.max-partition-bytes": "ouf.ingestion.mapping-bundle.max-partition-bytes",
-      "ouf.ingestion.mapping-bundle.poll-ms": "ouf.ingestion.mapping-bundle.poll-ms"
+      "ouf.ingestion.mapping-bundle.poll-ms": "ouf.ingestion.mapping-bundle.poll-ms",
+      "ouf.ingestion.mapping-bundle.authority-directory": "ouf.ingestion.mapping-bundle.authority-directory",
+      "ouf.ingestion.mapping-bundle.token-directory": "ouf.ingestion.mapping-bundle.token-directory",
+      "ouf.ingestion.mapping-bundle.withdrawal-client": "ouf.ingestion.mapping-bundle.withdrawal-client",
+      "ouf.ingestion.mapping-bundle.client-certificate-sha256": "ouf.ingestion.mapping-bundle.client-certificate-sha256",
+      "ouf.ingestion.mapping-bundle.gateway-certificate-sha256": "ouf.ingestion.mapping-bundle.gateway-certificate-sha256",
+      "ouf.ingestion.mapping-bundle.onboarding-decision-path": "ouf.ingestion.mapping-bundle.onboarding-decision-path",
+      "ouf.ingestion.mapping-bundle.authorization-decision-path": "ouf.ingestion.mapping-bundle.authorization-decision-path",
+      "ouf.ingestion.activation.tenant-id": "ouf.ingestion.activation.tenant-id",
+      "ouf.ingestion.iam.enabled": "OUF_ING_IAM_ENABLED",
+      "ouf.ingestion.iam.issuer": "OUF_ING_IAM_ISSUER",
+      "ouf.ingestion.iam.audience": "OUF_ING_IAM_AUDIENCE"
     },
     "udp": {
       "ouf.udp.deferred-visibility.enabled": "OUF_UDP_DEFERRED_VISIBILITY_ENABLED",
       "ouf.udp.materialization-recovery.enabled": "OUF_UDP_MATERIALIZATION_RECOVERY_ENABLED",
-      "ouf.udp.historical-contracts.catalog-path": "OUF_UDP_HISTORICAL_CONTRACT_CATALOG_PATH"
+      "ouf.udp.historical-contracts.catalog-path": "OUF_UDP_HISTORICAL_CONTRACT_CATALOG_PATH",
+      "ouf.udp.iam.enabled": "OUF_UDP_IAM_ENABLED",
+      "ouf.udp.iam.issuer": "OUF_UDP_IAM_ISSUER",
+      "ouf.udp.iam.audience": "OUF_UDP_IAM_AUDIENCE",
+      "ouf.udp.onboarding-workload": "OUF_UDP_ONBOARDING_WORKLOAD",
+      "ouf.udp.authorization-workload": "OUF_UDP_AUTHORIZATION_WORKLOAD",
+      "ouf.udp.ingestion-workload": "OUF_UDP_INGESTION_WORKLOAD",
+      "ouf.udp.lake.tenant-id": "OUF_UDP_TENANT_ID",
+      "spring.flyway.locations": "SPRING_FLYWAY_LOCATIONS"
     },
     "gateway": {
       "--include-row-model": "OUF_GATEWAY_INCLUDE_ROW_MODEL",
@@ -73,18 +96,27 @@
       "--include-source-api": "OUF_GATEWAY_INCLUDE_SOURCE_API",
       "--include-source-api-conversation": "OUF_GATEWAY_INCLUDE_SOURCE_API_CONVERSATION",
       "--include-schema-change": "OUF_GATEWAY_INCLUDE_SCHEMA_CHANGE",
-      "--include-handoff-outcome-read": "OUF_GATEWAY_INCLUDE_HANDOFF_OUTCOME_READ"
+      "--include-handoff-outcome-read": "OUF_GATEWAY_INCLUDE_HANDOFF_OUTCOME_READ",
+      "--include-row-model-exchange": "OUF_GATEWAY_INCLUDE_ROW_MODEL_EXCHANGE"
     }
   },
   "installationRefs": {
     "perHost": ["host", "ip", "cidr", "port", "network", "domain", "container", "url", "trust", "workload", "clientCert", "clientKey", "quota", "registry", "release"],
-    "iam": ["issuer", "realm", "tenant", "ths", "activeReader", "policy"],
+    "iam": ["issuer", "realm", "tenant", "ths", "activeReader", "policy", "audience", "clientBindings", "trustedOrigin", "revocationFeed"],
     "semantic": ["mirror", "csvKeyVersion", "checkpoint"],
-    "onboarding": ["approval32", "pairEvidence", "outbox", "authority"],
-    "ingestion": ["tokenFile", "lock", "publication", "authority", "checkpoint"],
-    "udp": ["policy", "history", "changeProfile", "worker"],
-    "gateway": ["startKeyVersion", "listener", "apisix", "privateRoutes", "serviceLimits", "publicManifest"],
+    "onboarding": ["approval32", "pairEvidence", "outbox", "authority", "routesFile", "client", "sslBundle", "tokenDirectory"],
+    "ingestion": ["tokenFile", "lock", "publication", "authority", "checkpoint", "tokenDirectory", "authorityDirectory", "gatewayCertificate", "clientCertificate", "decisionPaths"],
+    "udp": ["policy", "history", "changeProfile", "worker", "flywayHistory", "lotControlReady", "replicas"],
+    "gateway": ["startKeyVersion", "listener", "apisix", "privateRoutes", "serviceLimits", "publicManifest", "exchangeBundle", "certificateBindings"],
     "mcp": ["state", "mandate", "unitsHash32"],
-    "vertical": ["mock", "fixture", "projection", "sourceQuota", "writer"]
+    "vertical": ["mock", "fixture", "projection", "sourceQuota", "writer"],
+    "authorization": ["client", "sslBundle", "tokenDirectory", "audit", "revocations"]
+  },
+  "udpCandidate": {"SPRING_FLYWAY_LOCATIONS": "classpath:db/migration,classpath:db/lot"},
+  "semanticRecovery": {
+    "cookie": "__Host-OUF-SEM-XSRF",
+    "header": "X-XSRF-TOKEN",
+    "trustedSession": true,
+    "sameOrigin": true
   }
 }
