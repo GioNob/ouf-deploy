@@ -3225,6 +3225,7 @@ def probe_preflight_plan(self, books, version, deadline):
 
 
 def reviewed_original(self, plan):
-    if self.req.get("direction") == "return" and plan.get("head") == 42:
-        need("retiredReturn44" not in self.cfg.get("semanticT2Base", {}), "SEMANTIC_T2_RETURN_RETIRED")
+    if self.req.get("direction") == "return" and "head" in plan:
+        need(f"retiredReturn{plan['head'] + 2}" not in self.cfg.get("semanticT2Base", {}),
+             "SEMANTIC_T2_RETURN_RETIRED")
     return plan

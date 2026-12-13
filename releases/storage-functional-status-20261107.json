@@ -7,11 +7,20 @@
   "status": "F1_PASS_WIDE_COMPONENTS_READY_DISCOVERY_ACTIVATION_PENDING",
   "semanticD080": {
     "dateLocal": "2026-12-13",
-    "status": "OFFLINE_ZIPS_VERIFIED_HOSTED_ABA_PENDING",
+    "status": "HOSTED_ABA_PASSED",
     "pins": "config/semantic-d080/81.json",
     "workflow": ".github/workflows/semantic-t2-d080.yml",
+    "run": "49125992663",
     "decision": "D-136",
     "retirementAuthorizedByThisCheck": false
+  },
+  "semanticT2D136": {
+    "dateLocal": "2026-12-13",
+    "status": "OFFLINE_ONLY",
+    "document": "docs/OUF_SEMANTIC_T2_RELEASE_ANY_ORIGIN.md",
+    "planned": {"origin": 44, "retiredReturn": 45, "forward": 45, "return": 46},
+    "d080": "PASSED",
+    "apply": false
   },
   "rowModelProfiles": {
     "dateLocal": "2026-12-12",

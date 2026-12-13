@@ -40,10 +40,11 @@ def profile_valid(profile):
         with profile_section("semanticBackendAliases"):
             semantic_dns_policy.profile_binding(profile)
     with profile_section("runbooks"):
-        validate_runbooks(profile["runbooks"], semantic_t2="semanticT2Base" in profile, quota="r3QuotaBooks" in profile)
+        validate_runbooks(profile["runbooks"], semantic_t2="semanticT2Base" in profile,
+                          quota="r3QuotaBooks" in profile, releases=profile.get("semanticT2Base", {}).get("releases"))
 
 
-def validate_runbooks(bindings, *, semantic_t2=False, quota=False):
+def validate_runbooks(bindings, *, semantic_t2=False, quota=False, releases=None):
     require(isinstance(bindings, dict))
     versions = {op: set() for op in ("start", "stop", "probe", "issue", "upgrade")}
     for key in bindings:
@@ -53,7 +54,9 @@ def validate_runbooks(bindings, *, semantic_t2=False, quota=False):
     base = versions["start"]
     require(base and len(base) == max(base) - min(base) + 1)
     require(versions["stop"] == versions["probe"] == base)
-    require(versions["issue"] == versions["upgrade"] == issuance_heads(base, semantic_t2, quota))
+    legacy_return = 42 in versions["issue"] and "41" not in (releases or {})
+    require(versions["issue"] == versions["upgrade"] == issuance_heads(
+        base, semantic_t2, quota, releases, legacy_return))
 
 
 def installation_values(bundle, profile):
@@ -111,8 +114,23 @@ def gateway_installation(cap, root, bundle, profile):
         raise Issue("GATEWAY_ROUTE_MISSING", ", ".join(sorted(missing)))
 
 
-def issuance_heads(base, semantic_t2, quota):
+def issuance_heads(base, semantic_t2, quota, releases=None, legacy_return=False):
     expected = base - {min(base)}
+    if semantic_t2 and releases:
+        require(isinstance(releases, dict))
+        # D-115 supplies its own issue/upgrade. Only an explicit release
+        # can supply those roles on a later adapter head.
+        heads = {n for n in expected if n < 42}
+        if legacy_return and not quota:
+            heads.add(42)
+        if quota:
+            heads.update((43, 44))
+        for origin in releases:
+            require(re.fullmatch(r"[1-9][0-9]{1,2}", origin) and 40 < int(origin) <= 254)
+            require(not quota or int(origin) >= 44)
+            heads.update((int(origin) + 1, int(origin) + 2))
+        require(heads <= expected and all(int(origin) in base for origin in releases))
+        return heads
     if quota:
         require(semantic_t2 and max(base) == 44)
         return expected - {42}

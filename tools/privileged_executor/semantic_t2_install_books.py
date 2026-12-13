@@ -7,9 +7,14 @@ from pathlib import Path
 import re
 
 
-RETIREMENT = "retiredReturn44"
 OCCUPIED = "SEMANTIC_T2_RELEASE_BOOK_OCCUPIED"
 HISTORY = "SEMANTIC_T2_RETIREMENT_HISTORY_DRIFT"
+
+
+def retirements(base):
+    """Index the #309 evidence keys by completed issuance N (41 < N <= MAX_CHAIN - 2)."""
+    return {n: base[f"retiredReturn{n + 1}"] for n in range(42, 255)
+            if f"retiredReturn{n + 1}" in base}
 
 
 def digest(document):
@@ -26,56 +31,70 @@ def validate_retirement(cfg, previous, state, check, safe, book_file):
     base = cfg.get("semanticT2Base", {})
     installed = previous.get("semanticT2Base", {})
     releases, old_releases = base.get("releases", {}), installed.get("releases", {})
-    if RETIREMENT not in base:
-        check(RETIREMENT not in installed, HISTORY)
-        check(not ("42" in old_releases and "43" in releases and "42" not in releases),
-              OCCUPIED)
-        return
+    current, prior = retirements(base), retirements(installed)
+    check(all(n in current and current[n] == proof for n, proof in prior.items()), HISTORY)
+    added = current.keys() - prior.keys()
+    check(len(added) <= 1, HISTORY)
+    for origin in old_releases:
+        check(origin in releases or str(int(origin) + 1) not in releases, OCCUPIED)
+        check(origin in releases, HISTORY)
+    if added:
+        n, = added
+        check(releases.keys() - old_releases.keys() == {str(n)} and max(map(int, releases)) == n, HISTORY)
+    for n, evidence in current.items():
+        validate_issuance(cfg, previous, state, check, safe, book_file, n, evidence, n in added)
 
-    evidence = base[RETIREMENT]
+
+def validate_issuance(cfg, previous, state, check, safe, book_file, n, evidence, fresh):
+    releases = cfg["semanticT2Base"].get("releases", {})
+    old_releases = previous.get("semanticT2Base", {}).get("releases", {})
+    origin, retained = str(n - 1), str(n)
     check(isinstance(evidence, dict) and set(evidence) == {
         "completedForwardSha256", "authorizationSha256", "signatureSha256", "inputs", "metadata",
     } and all(isinstance(evidence[key], str) and re.fullmatch(r"[0-9a-f]{64}", evidence[key])
               for key in ("completedForwardSha256", "authorizationSha256", "signatureSha256")),
           "SEMANTIC_T2_RETIREMENT_PROFILE")
-    check("42" in old_releases and "43" in releases and releases.get("42") == old_releases["42"]
+    check(origin in old_releases and retained in releases and releases.get(origin) == old_releases[origin]
           and cfg["installRoot"] == previous["installRoot"], HISTORY)
-    for role in ("issue-43", "upgrade-43", "start-43", "stop-43", "probe-43"):
-        pin = previous["runbooks"][role]
-        check(cfg["runbooks"][role] == {key: value for key, value in pin.items() if key != "path"}, HISTORY)
-    for role in ("issue-44", "upgrade-44"):
-        check(all(cfg["runbooks"][role][key] == previous["runbooks"][role][key]
-                  for key in ("sha256", "sourceCommit")), HISTORY)
-    if RETIREMENT in installed:
-        check(evidence == installed[RETIREMENT] and releases["43"] == old_releases.get("43"), HISTORY)
+    for op in ("issue", "upgrade", "start", "stop", "probe"):
+        role = f"{op}-{n}"
+        pin = previous["runbooks"].get(role)
+        check(pin and cfg["runbooks"].get(role) == {k: v for k, v in pin.items() if k != "path"}, HISTORY)
+    for op in ("issue", "upgrade"):
+        role = f"{op}-{n + 1}"
+        check(role in cfg["runbooks"] and role in previous["runbooks"]
+              and all(cfg["runbooks"][role][key] == previous["runbooks"][role][key]
+                      for key in ("sha256", "sourceCommit")), HISTORY)
+    if not fresh:
+        check(releases[retained] == old_releases.get(retained), HISTORY)
 
     chain = Path(cfg["installRoot"]) / "authorization"
     versions = chain.parent / "versions"
-    old_site = json.loads(Path(releases["42"]["site"]["path"]).read_bytes())
-    new_site = json.loads(Path(releases["43"]["site"]["path"]).read_bytes())
-    work = Path(old_site["custody"]) / "semantic-t2-43"
+    old_site = json.loads(Path(releases[origin]["site"]["path"]).read_bytes())
+    new_site = json.loads(Path(releases[retained]["site"]["path"]).read_bytes())
+    work = Path(old_site["custody"]) / f"semantic-t2-{n}"
     for name in ("inputs", "metadata"):
         binding = evidence[name]
         book_file(binding, HISTORY)
         check(Path(binding["path"]) == work / (name + ".json"), HISTORY)
     inputs = private_file(work / "inputs.json", check, safe)
     meta = json.loads(private_file(work / "metadata.json", check, safe))
-    payload = private_file(chain / "43.json", check, safe)
-    signature = private_file(chain / "43.signature.json", check, safe)
+    payload = private_file(chain / f"{n}.json", check, safe)
+    signature = private_file(chain / f"{n}.signature.json", check, safe)
     head = json.loads(payload)
-    authorization = {"path": str(chain / "43.json"), "sha256": evidence["authorizationSha256"]}
-    check(head["sequence"] == 43 and head["decision"] == "OPERATE"
+    authorization = {"path": str(chain / f"{n}.json"), "sha256": evidence["authorizationSha256"]}
+    check(head["sequence"] == n and head["decision"] == "OPERATE"
           and type(head["issuedAt"]) is int and head["issuedAt"] == meta["issuedAt"]
-          and meta["siteSha256"] == releases["42"]["site"]["sha256"]
+          and meta["siteSha256"] == releases[origin]["site"]["sha256"]
           and meta["inputsSha256"] == evidence["inputs"]["sha256"] == hashlib.sha256(inputs).hexdigest()
           and hashlib.sha256(payload).hexdigest() == authorization["sha256"]
           and signature and hashlib.sha256(signature).hexdigest() == evidence["signatureSha256"]
           and new_site["baseAuthorization"] == authorization
           and new_site["baseInputs"] == evidence["inputs"], HISTORY)
-    if RETIREMENT in installed:
+    if not fresh:
         return
 
-    check("43" not in old_releases and cfg["probe"]["C_R3_INPUTS"] == evidence["inputs"]["path"]
+    check(retained not in old_releases and cfg["probe"]["C_R3_INPUTS"] == evidence["inputs"]["path"]
           and cfg["probe"]["C_R3_INPUTS_SHA256"] == evidence["inputs"]["sha256"], HISTORY)
     for directory in (chain, versions, state):
         safe(directory)
@@ -83,18 +102,18 @@ def validate_retirement(cfg, previous, state, check, safe, book_file):
     check(not any(os.path.lexists(state / name)
                   for name in ("forward", "forward-stage", "return", "return-stage")),
           "SEMANTIC_T2_RETIREMENT_RUN_ACTIVE")
-    for sequence in (44, 45):
+    for sequence in (n + 1, n + 2):
         check(not any(os.path.lexists(path) for path in (
             chain / f"{sequence}.json", chain / f"{sequence}.signature.json",
             versions / str(sequence),
         )), OCCUPIED)
     check({path.name for path in chain.iterdir()} == {
-        f"{n}.{suffix}" for n in range(1, 44) for suffix in ("json", "signature.json")
+        f"{v}.{suffix}" for v in range(1, n + 1) for suffix in ("json", "signature.json")
     }, HISTORY)
-    validate_completed_forward(state, evidence, check, safe)
+    validate_completed_forward(state, evidence, check, safe, n)
 
 
-def validate_completed_forward(state, evidence, check, safe):
+def validate_completed_forward(state, evidence, check, safe, n):
     def document(path):
         return json.loads(private_file(path, check, safe))
 
@@ -109,9 +128,9 @@ def validate_completed_forward(state, evidence, check, safe):
     result = document(stage_run / "result")
     forward = archive["pointers"]["forward"]
     plan = document(run(forward["run"]) / "plan")
-    check(archive["head"] == 43 and pointer["archive"] == evidence["completedForwardSha256"] == digest(archive)
+    check(archive["head"] == n and pointer["archive"] == evidence["completedForwardSha256"] == digest(archive)
           and archive["result"] == digest(result) and result["probe"] == "C_PROBE_PASSED"
-          and forward["plan"] == digest(plan) and plan["head"] == 42 and plan["sequence"] == 43,
+          and forward["plan"] == digest(plan) and plan["head"] == n - 1 and plan["sequence"] == n,
           HISTORY)
     stage_owner = run(archive["pointers"]["forward-stage"]["run"])
     stage_plan = document(stage_owner / "plan")
@@ -119,7 +138,8 @@ def validate_completed_forward(state, evidence, check, safe):
     stage = document(issuing / "stage")
     issue = stage["issue"]
     stamp = issue["planSha256"]
-    check(issue["payload"]["sequence"] == 43 and issue["payloadSha256"] == evidence["authorizationSha256"]
+    check(isinstance(stamp, str) and re.fullmatch("[0-9a-f]{64}", stamp)
+          and issue["payload"]["sequence"] == n and issue["payloadSha256"] == evidence["authorizationSha256"]
           and document(issuing / "sign.review")["request"]["digest"] == stamp
           and document(issuing / "issue.claim") == {"parent": digest(stage), "plan": stamp}, HISTORY)
 
@@ -137,6 +157,7 @@ def validate(cfg, roles, last, stamps, families, manifests, check, safe, book_fi
     quota_window = "r3QuotaBooks" in cfg
     releases = base.get("releases", {})
     check(isinstance(releases, dict), "SEMANTIC_T2_RELEASE_PROFILE")
+    retired = retirements(base)
     legacy_last = last
     if releases:
         legacy_return = "issue-42" in roles and "41" not in releases
@@ -171,8 +192,8 @@ def validate(cfg, roles, last, stamps, families, manifests, check, safe, book_fi
         family = "t2-release-" + origin
         manifests[family] = delivery_pin(books, "SEMANTIC_T2_BOOK_DELIVERY")
         pair = {int(origin) + 1, int(origin) + 2}
-        if origin == "42" and RETIREMENT in base:
-            pair.remove(44)
+        if int(origin) + 1 in retired:
+            pair.remove(int(origin) + 2)
         check(not pair.intersection(reserved | release_versions)
               and (not quota_window or min(pair) > legacy_last), OCCUPIED)
         families.update(dict.fromkeys(pair, family))
@@ -189,21 +210,25 @@ def validate(cfg, roles, last, stamps, families, manifests, check, safe, book_fi
 def review_profile_transition(spec, profile, previous, current, installation_lock, qualify):
     before = json.loads(previous).get("semanticT2Base", {}) if previous is not None else {}
     after = json.loads(current).get("semanticT2Base", {})
-    if "42" in before.get("releases", {}) and "42" not in after.get("releases", {}):
-        raise ValueError("SEMANTIC_T2_RETIREMENT_HISTORY_DRIFT")
-    retirement = after.get("retiredReturn44")
-    if retirement is None or "retiredReturn44" in before:
+    prior, current_retirements = retirements(before), retirements(after)
+    if (before.get("releases", {}).keys() - after.get("releases", {}).keys()
+            or prior.keys() - current_retirements.keys()):
+        raise ValueError(HISTORY)
+    added = current_retirements.keys() - prior.keys()
+    if not added:
         return spec
+    n, = added
+    retirement = current_retirements[n]
     spec[str(profile)]["semanticT2Retirement"] = {
-        "retired": {"origin": 42, "return": 44},
-        "retainedIssuance": 43,
-        "admitted": {"origin": 43, "forward": 44, "return": 45},
+        "retired": {"origin": n - 1, "return": n + 1},
+        "retainedIssuance": n,
+        "admitted": {"origin": n, "forward": n + 1, "return": n + 2},
         "completedForwardSha256": retirement["completedForwardSha256"],
         "authorizationSha256": retirement["authorizationSha256"],
         "signatureSha256": retirement["signatureSha256"],
         "inputsSha256": retirement["inputs"]["sha256"],
         "metadataSha256": retirement["metadata"]["sha256"],
-        "vacant": [44, 45],
+        "vacant": [n + 1, n + 2],
         "activeRun": False,
     }
     if qualify is not None:
