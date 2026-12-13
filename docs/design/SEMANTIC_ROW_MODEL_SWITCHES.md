@@ -1,6 +1,6 @@
 # Semantic R3 in due passi · D-140
 
-Sprint 05 · task 77c · 13 dicembre 2026
+Sprint 05 · task 77d · 13 dicembre 2026
 
 D-140 sostituisce D-139. La prova D-080 con #87 ha prodotto un 409 perché
 l’impronta delle richieste includeva i provider configurati. Al task 80
@@ -11,37 +11,35 @@ qualifiche, pin e custodia. Il progetto iniziale è conservato in Git a `2ae0c27
 
 ## Frame ammessi
 
-| Sequenza | Immagine | ENV rispetto alla 45 | CID |
-|---|---|---|---|
-| 45 | #85 | 000, mirror spento | origine |
-| 46 | artefatto CI task 80 | identica, incluse le chiavi assenti | nuovo |
-| 47 se si torna indietro | #85 | identica | della 45 |
-| 48 | stesso artefatto della 46 | 111, mirror acceso con snapshot e pin | nuovo |
-| 49 | stesso artefatto della 46 | identica, mirror spento | della 46 |
+| Ruolo | Sequenza dalla 45 | Immagine | ENV rispetto alla 45 | CID |
+|---|---|---|---|---|
+| Origine | 45 | #85 | 000, mirror spento | origine |
+| `forward-A` | 46 | artefatto CI task 80 | identica, incluse le chiavi assenti | nuovo |
+| `return-A-to-85` | 47 se A fallisce | #85 | identica | della 45 |
+| `forward-B` | 47 se A è verificata | stesso artefatto di A | 111, mirror acceso con snapshot e pin | nuovo |
+| `return-B-to-A` | 48 se B fallisce | stesso artefatto di A | identica, mirror spento | della 46 |
 
-Un ritorno conclude il percorso. La 47 di ritorno esclude la 48.
-Dopo l’attivazione il solo ritorno ammesso è la 49. Il CID #85 resta
-custodito e non è una destinazione per 48 o 49.
+### Continuità R3
 
-### Continuità R3 da decidere
+R3 firma solo `N+1` con `supersedes` uguale all’hash dell’ultima voce
+firmata `N`. Ogni coppia di book descrive un’andata e un ritorno possibile.
+Il ritorno si firma solo quando serve e chiude il percorso. Dopo la firma
+di A, la posizione successiva può avere un solo ruolo. Se A è verificata
+il custode ritira il ritorno A e assegna a B la posizione ancora libera.
+Una 47 già firmata impedisce questo passaggio. Nessuna voce intermedia.
 
-R3 firma solo `N+1` con `supersedes` uguale all’hash di `N`. D-140 riserva
-47 al ritorno e non specifica come coprire quella posizione quando si
-prosegue. **La sola chiusura della 46 non consente di firmare la 48.**
-La variante condizionale implementata accetta esclusivamente una 47
-già firmata che confermi la 46 senza cambiare CID, profilo, configurazione
-o coorte. La ricomposizione confronta payload e documenti derivati.
-Il book non emette questa conferma. Serve una decisione dell’owner sulla
-sua emissione e sul ritiro della riserva. Fino ad allora fermarsi prima
-del secondo passo. Mai creare una voce fittizia o saltare una firma.
+Il profilo A2 espone `rowRoles` per ogni coppia. Il sito impegna gli stessi
+ruoli in `rowModel.roles` e la selezione vincola `role` alla direzione.
+I numeri si ricavano dalla testa firmata. L’immagine e il delta consentito
+dipendono dal ruolo. Solo il ritorno A può riavviare #85.
 
 ## Delta di configurazione
 
-Solo per la 48 il sito privato e il profilo A2 impegnano `ontopia`.
+Solo per l’andata B il sito privato e il profilo A2 impegnano `ontopia`.
 Le chiavi presenti si sostituiscono in posizione. Le assenti si aggiungono
 nell’ordine seguente.
 
-| Variabile | Valore sulla 48 |
+| Variabile | Valore in B |
 |---|---|
 | `OUF_SEM_ROW_MODEL_ENABLED` | `true` |
 | `OUF_SEM_ROW_MODEL_REMOTE_ENABLED` | `true` |
@@ -64,9 +62,9 @@ invariati. Se un materiale richiede altri delta, fermarsi.
 1. Il trasporto e A2 confrontano il pin CI completo col branch del task 80.
    Il secondo passo riusa identici immagine, archivio, inventario V32 e pin.
 2. Il generatore e l’installer verificano le prove di ritiro, il render dei
-   wrapper e i digest di qualifica. La 48 richiede `completed-forward` su 46,
-   sonda C superata, readiness, ingress, worker, claim e review di firma,
-   più adozione verificata della conferma prima del cutover.
+   wrapper e i digest di qualifica. B richiede `completed-forward` di A,
+   sonda C superata, readiness, ingress, worker, claim e review di firma.
+   Il book parte direttamente dall’autorizzazione e dagli input di A.
 3. Il book confronta il frame vivo con l’origine firmata e calcola il target.
    A2 ripete il calcolo prima e dopo l’ammissione. Si proietta solo l’alias
    breve generato da Docker. Il profilo firmato include l’allocazione effettiva.

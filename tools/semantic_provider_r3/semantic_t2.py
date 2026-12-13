@@ -1,7 +1,7 @@
 """Select the Semantic T2 peer over an authenticated R3 publication."""
 
 from copy import deepcopy
-from tools.privileged_executor.semantic_t2_install_books import row_commitment, row_environment, row_projection
+from tools.privileged_executor.semantic_t2_install_books import LEGACY_EXCLUDED, row_commitment, row_environment, row_projection
 from pathlib import PurePosixPath
 import re
 
@@ -13,7 +13,7 @@ from . import adapter_transition as D115, semantic_identity_v25 as S
 INPUT = 'semanticT2'
 SNAPSHOT = 'semanticOrigin/'
 RELEASE = 'ouf.semantic-provider-r3-semantic-t2.v2'
-ROW_RELEASE = 'ouf.semantic-provider-r3-semantic-t2.v4'
+ROW_RELEASE = 'ouf.semantic-provider-r3-semantic-t2.v5'
 ACTIVATION_BASE = 40
 RUNTIME = 'runtime-configuration.json'
 SUPERVISOR = 'supervisor/configuration.json'
@@ -107,7 +107,7 @@ def selection(raw, document):
 def release_selection(value):
     row = value['schema'] == ROW_RELEASE
     require(row or value['schema'] == RELEASE, DRIFT)
-    extra = ' rowModel direction siteSha256' if row else ''
+    extra = ' rowModel direction role siteSha256' if row else ''
     if row and 'allocationSha256' in value:
         require(D115.hashed(value['allocationSha256']), DRIFT)
         extra += ' allocationSha256'
@@ -115,7 +115,7 @@ def release_selection(value):
                'forwardAuthorization forwardProfile' + extra, DRIFT)
     base = A.validate(canonical(value['base']))
     forward, returning = origin_pair(base)
-    require(row or base['sequence'] not in (45, 46, 47), DRIFT)
+    require(row or base['sequence'] not in LEGACY_EXCLUDED, DRIFT)
     sequence = value['sequence']
     require(type(sequence) is int and sequence in (forward, returning), DRIFT)
     original = S.semantic_profile(value['originalProfile'])
@@ -125,7 +125,8 @@ def release_selection(value):
         require(base['sequence'] == model['origin'] and D115.hashed(value['siteSha256'])
                 and original['image'] == model['sourceImage']
                 and original['configurationSha256'] == model['sourceSha256']
-                and value['direction'] == ('forward' if sequence == forward else 'return'), DRIFT)
+                and value['direction'] == ('forward' if sequence == forward else 'return')
+                and value['role'] == model['roles'][value['direction']], DRIFT)
     provider = {row['containerId'] for row in base['roles'].values()}
     require(all(D115.hashed(value[key]) and value[key] not in provider
                 for key in ('originalCid', 'selectedCid'))

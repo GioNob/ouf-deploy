@@ -121,11 +121,10 @@ La nuova coppia deve rientrare nella catena R3 fino a 256.
 | Deploy #309 | #79 su 43 | 44 | 43 | #81 su 44 / #79 su 45 | `retiredReturn44` |
 | D-136 | #81 su 44 | 45 | 44 | #85 su 45 / #81 su 46 | `retiredReturn45` |
 | D-140, primo passo | #85 su 45, 000 | 46 verso #81 | 45 | task 80 su 46, 000 / CID #85 di 45 su 47, 000 | `retiredReturn46` e `rowModelReplacement` |
-| D-140, secondo passo condizionato | task 80 su 46, 000 | 47 verso #85 | 47 solo con conferma autorizzata | 48, 111 e mirror / CID di 46 su 49, 000 | `retiredReturn47`, `closed46` e adozione |
+| D-140, andata B | task 80 su 46, 000 | 47 verso #85 | 46 | 47, 111 e mirror / CID di 46 su 48, 000 | `retiredReturn47` e `closedA` |
 
-Per il secondo passo seguire la [procedura dedicata](#d-140). La regola
-ordinaria di riassegnazione della riserva descritta sotto non copre il
-passaggio dalla 46 alla 48.
+Per il secondo passo seguire la [procedura dedicata](#d-140).
+La riassegnazione della 47 richiede che la posizione sia ancora libera.
 
 Per D-136 provare gli ZIP esatti #81 e #85 sullo stesso PostgreSQL
 popolato. Dopo le migrazioni e le scritture di #85, riavviare #81
@@ -170,7 +169,7 @@ se manca la prova o se la testa firmata, il CID e l'archivio divergono.
 
 <a id="d-139--andata-46-su-87-e-ritorno-47-su-85"></a>
 <a id="d-140"></a>
-### D-140 · Immagine sulla 46, attivazione sulla 48
+### D-140 · Immagine in A, attivazione in B
 
 D-140 sostituisce D-139. Seguire la [matrice dei frame](design/SEMANTIC_ROW_MODEL_SWITCHES.md).
 **Restare sulla 45** finché mancano artefatto esatto, prove complete per
@@ -196,12 +195,18 @@ prima del caricamento. Usare `flywayMigrations` e l’inventario completo
 della 45 fino a V32, nello stesso ordine e con gli stessi checksum.
 
 **Profilo privato.** Conservare `semantic.reviewBatch`. Preparare una
-custodia distinta per passo. Il sito `ouf.semantic-provider-r3-t2-book-site.v4`
-ha i campi v2, `rowModel` e, solo per il secondo passo, `closed46`.
-La selezione firmata è `ouf.semantic-provider-r3-semantic-t2.v4`.
+custodia distinta per passo. Il sito `ouf.semantic-provider-r3-t2-book-site.v5`
+ha i campi v2, `rowModel` e, solo per il secondo passo, `closedA`.
+La selezione firmata è `ouf.semantic-provider-r3-semantic-t2.v5`.
 
-* `operation` vale `rowModel`. `origin`, `forward`, `return` sono 45/46/47
-  oppure 47/48/49 alle condizioni sotto. `before`, `after`, `present` hanno
+* `operation` vale `rowModel`. Indicare in `rowModel.roles` e nel file
+  `--release-books` sotto `rowRoles` la stessa coppia di ruoli.
+  Per A usare `{"forward":"forward-A","return":"return-A-to-85"}`.
+  Per B usare `{"forward":"forward-B","return":"return-B-to-A"}`.
+  La selezione espone `direction` e il corrispondente `role`.
+  `origin` è la testa firmata, `forward` la posizione successiva e `return`
+  quella dopo l’andata, da firmare solo in caso di ritorno.
+  `before`, `after`, `present` hanno
   i booleani `enabled`, `remoteEnabled`, `v2Enabled`. Origine 000, destinazione
   000 nel primo passo e 111 nel secondo. `present` riporta le presenze
   originali. Il pin riporta `after` in `semantic.rowModel`.
@@ -214,9 +219,9 @@ La selezione firmata è `ouf.semantic-provider-r3-semantic-t2.v4`.
   se i digest differiscono.
 * `sourceCiSha256`, `ciSha256` coprono il JSON canonico A2 dei pin CI,
   esclusi `sourceBranch` e `artifactPrefix`. `sourceArchiveSha256` e
-  `archiveSha256` coprono `image.tar.gz`. Per la 48 le tre coppie di
+  `archiveSha256` coprono `image.tar.gz`. Per B le tre coppie di
   identità immagine, CI e archivio coincidono con la 46 verificata.
-* Solo per la 48 aggiungere a `rowModel` l’oggetto `ontopia` con
+* Solo per B aggiungere a `rowModel` l’oggetto `ontopia` con
   `snapshotDirectory` e `manifestSha256`. Il pin lo riporta in
   `semantic.ontopia`. Custodire i byte originali in `ontopia-manifest.json`.
   Qualificare snapshot leggibile, indice, catalogo e release con lo stesso
@@ -224,7 +229,7 @@ La selezione firmata è `ouf.semantic-provider-r3-semantic-t2.v4`.
 
 **Qualifiche.** `qualificationSha256` vincola `qualification.json`.
 Ripetere le due immagini, i sei digest di configurazione, CI e archivio
-e, per la 48, `ontopia`. Aggiungere i digest SHA-256 esadecimali minuscoli
+e, per B, `ontopia`. Aggiungere i digest SHA-256 esadecimali minuscoli
 dei rapporti revisionati. Le verifiche di struttura e integrità non
 sostituiscono la valutazione degli owner.
 
@@ -237,9 +242,9 @@ sostituiscono la valutazione degli owner.
 | `idempotencySha256` | Impronta indipendente dai provider, compatibilità storica #85, conflitti reali e casi ambigui |
 | `pendingJobsSha256` | Ripresa sicura dei job pendenti e audit dei provider in entrambi i versi |
 | `prerequisitesSha256` | Binding, quiescenza, review e finestra di ritorno |
-| `mirrorMaterialsSha256` | Solo 48, qualificazione dei materiali e corrispondenza del manifest allo snapshot e alla release |
+| `mirrorMaterialsSha256` | Solo B, qualificazione dei materiali e corrispondenza del manifest allo snapshot e alla release |
 
-**46 e ritorno 47.** Dopo review generare i wrapper dalla stessa sorgente
+**Andata A e possibile ritorno a #85.** Dopo review generare i wrapper dalla stessa sorgente
 revisionata, pubblicarli LF in consegna separata. Usare `--origin 45` e
 `--retire-return` con le cinque prove della 45. Conservare `releases["44"]`,
 riusare start/stop/probe 46, aggiungere quelli per 47. Verificare
@@ -249,23 +254,22 @@ L’installer ricontrolla anche alla reinstallazione. Il ritorno verso #81 è
 ritirato all’apply. La 46 cambia solo immagine. Un ritorno 47 riavvia
 il CID #85 della 45 e termina la procedura.
 
-**48 e ritorno 49, condizionati.** La catena non consente 46 → 48 diretto.
-Manca la decisione sulla posizione 47 se il ritorno non viene usato.
-Il codice riconosce solo una conferma 47 già autorizzata e firmata con
-identico peer della 46. Non la emette. Senza questa conferma fermarsi.
-Il book ricalcola integralmente la pubblicazione, rifiuta una 47 di ritorno
-e impone l’adozione del solo passo 46 → 47 con `steps` contenente il
-solo binding `inputs` della testa confermata.
+**Andata B e possibile ritorno ad A.** Procedere solo con la 46 firmata,
+`completed-forward` di A, sonda C superata, readiness UP, ingress VERIFIED,
+worker on, claim di emissione e review di firma coerenti. Verificare che
+non ci siano run attivi. Fermarsi se 47 o 48 sono occupate. Una 47 di
+ritorno a #85 conclude il percorso.
 
-Con `completed-forward` ancora su 46 e nessun run attivo, usare la modalità
-`--installed-receipt` con profilo installato, `--origin 47` e `--retire-return`
-con le cinque prove della **46**. `closed46` lega percorso e SHA-256 del
-`closed-forward` originale. `baseAuthorization` e `baseInputs` riguardano
-la conferma. Riusare consegna e sorgente della prima coppia. Controllare
-`retiredReturn47`, conservazione dei pin storici, famiglia `t2-release-47`,
-disponibilità di 48/49 e adozione verificata prima del plan applicativo.
-La 48 cambia solo le sei variabili dichiarate. La 49 riavvia il CID della
-46 con l’intero ENV della 45. Nessuna via di ritorno a #85 da 48/49.
+Usare `--installed-receipt` con il profilo installato, `--origin 46` e
+`--retire-return` con le cinque prove della **46**. `closedA` lega percorso
+e SHA-256 del `closed-forward` originale. `baseAuthorization`, `baseInputs`
+e `originalCid` provengono direttamente dall’andata A verificata.
+Riusare consegna e sorgente di A e i wrapper della 47 a byte invariati.
+Completare i pin per 48. Verificare nel plan `retiredReturn47`, `rowRoles`,
+famiglia `t2-release-46` e disponibilità di 47/48. L’apply ritira il
+ritorno A prima del cutover B. L’andata B firma la 47 e cambia solo le
+sei variabili dichiarate. In caso di ritorno firmare la 48 e riavviare il
+CID della 46 con l’intero ENV della 45. Da B è escluso il ritorno a #85.
 
 **Esecuzione e arresto.** Seguire la [procedura §4](PROCEDURE_RILASCIO.md)
 e D-072. Attendere `SEMANTIC_T2_ORIGIN_PREPARED` prima dello stop.
@@ -288,7 +292,7 @@ Su deriva tenere chiusi gli ingressi, bloccare nuove callback e conservare
 pratiche legate, checkpoint, outbox e revoche. Prima della firma usare il
 recupero A2 sulla testa di origine. Su esito incerto riconciliare claim, ricevute e
 journal. Dopo firma e installazione dell’andata usare `direction=return` con
-nuove approvazioni per la 47 o 49. Il book verifica la ricevuta e ricompone
+nuove approvazioni per la 47 da A o la 48 da B. Il book verifica la ricevuta e ricompone
 l'andata. Riavviare il CID custodito di origine con la sua ENV originale, incluse
 le assenze. Rileggere `completed-forward` ripristinato sulla testa di ritorno. Nessun replay
 o downgrade SQL. Ingresso pubblico e grant restano separati.
@@ -329,7 +333,7 @@ il CREATE approvato. Il ritorno usa il CID e l'ambiente originali.
    adapter e quota, l'immagine ammessa dal profilo `nextSuccessorImage`,
    la compatibilità Flyway e il tempo di ritorno.
 2. Preparare il sito privato in custodia root con schema
-   `ouf.semantic-provider-r3-t2-book-site.v2` oppure v4 per D-140.
+   `ouf.semantic-provider-r3-t2-book-site.v2` oppure v5 per D-140.
    `baseInputs` lega l'indice dell'origine e `baseAuthorization` i
    byte della sua autorizzazione. `originalCid` è il CID integrale del
    Semantic in esercizio. `image` è l'ID immagine ammesso. Completano
@@ -376,7 +380,7 @@ Riportare il `planSha256` approvato nell'apply.
 ```
 
 Il book verifica l'intera catena, la chiusura di ogni pubblicazione e la
-ricomposizione di ciascun passo con i controlli D-115, D-107 o D-140. Per D-115
+ricomposizione di ciascun passo con i controlli D-115 o D-107. Per D-115
 riusa il controllo del runtime condiviso e verifica le firme distaccate
 dell'acceptance candidata e dell'acceptance precedente indicata da B1.
 Per ciascuna firma valuta il mandato alla data `issuedAt` contenuta

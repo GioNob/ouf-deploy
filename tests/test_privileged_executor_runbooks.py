@@ -557,16 +557,13 @@ class ExternalHeadAdoption(unittest.TestCase):
 
     def test_row_model_activation_excludes_85_and_preserves_46_probe(self):
         first, second = {"name": "first"}, {"name": "second"}
-        cfg = {"semanticT2Base": {"releases": {"45": first, "47": second}, "retiredReturn47": {}}}
-        for n, owner in ((46, first), (47, None), (48, second), (49, second)):
+        cfg = {"semanticT2Base": {"releases": {"45": first, "46": second}, "retiredReturn47": {}}}
+        for n, owner in ((46, first), (47, second), (48, second), (49, None)):
             self.assertIs(runbooks.semantic_t2_release(cfg, n), owner)
         controller = SimpleNamespace(req={"direction": "return"}, cfg=cfg)
         with self.assertRaisesRegex(runbooks.Held, "RETURN_RETIRED"):
             pipeline.reviewed_original(controller, {"head": 45})
-        for op in ("issue", "upgrade"):
-            with self.assertRaisesRegex(runbooks.Held, "RETURN_RETIRED"):
-                runbooks.Books(cfg, None).binding(op, 47)
-        self.assertEqual(pipeline.reviewed_original(controller, {"head": 47}), {"head": 47})
+        self.assertEqual(pipeline.reviewed_original(controller, {"head": 46}), {"head": 46})
 
     def returned_release(self, *, mismatch=False):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))

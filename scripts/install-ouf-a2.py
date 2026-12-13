@@ -102,7 +102,7 @@ def check_book_family(raw, op, version, expected, manifests):
         check(quota_pins == [manifests["quota"]], "R3_QUOTA_BOOK_DELIVERY_DRIFT")
 
 
-def reviewed_delivery(revision, blob):
+def reviewed_delivery(revision, blob, origin):
     # Execute only the reviewed renderer and verify its local dependencies first.
     for name in ("gen_r3_runbook_delivery.py", "stage-r3-v40-adapter-controllers.py",
                  "semantic_t2_book_sources.py"):
@@ -111,7 +111,7 @@ def reviewed_delivery(revision, blob):
         check((REPO / path).read_bytes() == blob(path), "SEMANTIC_T2_RELEASE_SOURCE_DRIFT")
     renderer = types.ModuleType("semantic_pin")
     exec(compile(blob("scripts/pin-semantic-t2-a2.py"), "semantic_pin", "exec"), vars(renderer))
-    return renderer.reviewed_delivery(REPO, revision)
+    return renderer.reviewed_delivery(REPO, revision, origin)
 
 
 def unique_keys(pairs):
@@ -196,16 +196,16 @@ def inspect(profile):
         legacy_last, release_versions = helper.validate(
             cfg, roles, last, stamps, families, manifests, check, safe, book_file, delivery_pin, ROOT, existing)
         if "rowModel" in cfg.get("semantic", {}):
-            releases = base["releases"]
-            books = releases["45"]
+            # The shared wrapper keeps its bytes. The new site changes its role.
+            # Reproduce the displaced pins from the installation or archived proof.
             old = json.loads((ROOT / "profile.json").read_bytes(), object_pairs_hook=unique_keys)
-            proof = books["rowModelReplacement"]
-            fresh = "retiredReturn46" not in old["semanticT2Base"]
-            before = old["runbooks"] if fresh else proof["before"]
             helper.verify_row_books(
-                before, cfg,
+                old,
+                cfg,
                 lambda rev, name: git("cat-file", "blob", rev + ":" + name),
-                lambda rev: reviewed_delivery(rev, blob), check)
+                lambda rev, origin: reviewed_delivery(rev, blob, origin),
+                check,
+            )
         for binding in (base[name] for name in receipts):
             check(isinstance(binding, dict) and set(binding) == {"path", "sha256"}
                   and isinstance(binding["path"], str) and Path(binding["path"]).is_absolute()

@@ -1528,3 +1528,12 @@ rifiuto di un ritorno a #85 dalla 48. Il secondo passo richiede la 46
 chiusa e verificata e la continuità della catena firmata. La copertura
 della posizione 47 resta da decidere. Nessuna emissione o installazione.
 Restano pin CI task 80, qualifiche, D-080, review e approvazioni.
+
+## 13 dicembre 2026 · Sprint 05 · Task 77d · Chiarimento D-140
+
+Risolta la questione della 47 annotata nel task 77c.
+[Ruoli e sequenze](design/SEMANTIC_ROW_MODEL_SWITCHES.md) nel profilo e
+nel book. Dopo A sulla 46 si firma sulla 47 il ritorno a #85 oppure B
+dopo verifica di A e ritiro del ritorno inutilizzato. La 48 serve solo
+per il ritorno da B al CID originale di A. Prove offline, nessuna emissione
+o installazione. Restano pin CI task 80, qualifiche, D-080 e approvazioni.

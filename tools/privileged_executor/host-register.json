@@ -47,14 +47,14 @@
     },
     {
       "id": "deploy.a2.semantic-row-model",
-      "version": 3,
+      "version": 4,
       "owner": "ouf-deploy",
-      "archive": "Profilo A2 semantic.rowModel, ontopia e reviewBatch, releases 44/45/47, ritiri 46/47, rowModelReplacement, wrapper 46–49, siti v4, chiusura 46 e adozione, manifest OntoPiA, qualifiche, ricevute di trasporto, pin CI e ZIP di #85 e task 80.",
+      "archive": "Profilo A2 semantic.rowModel, ontopia e reviewBatch, rowRoles e releases 44/45/46, ritiri 46/47, rowModelReplacement, wrapper 46–48, siti v5, chiusura di A, manifest OntoPiA, qualifiche, ricevute di trasporto, pin CI e ZIP di #85 e task 80.",
       "class": "configurazione",
       "secrets": true,
       "capture": "Cifrare sotto lock profilo, pin storici e nuovi, indici, journal, prove D-080 e di avvio, ricevute issue e catena firmata. Custodire le chiavi separatamente.",
       "restore": "Ripristinare la storia privata dopo codice e ZIP. Verificare hash, CID, profili e testa effettiva prima della ripresa approvata. Non riemettere sequenze.",
-      "test": "Verificare reinstallazione, rifiuto delle riserve ritirate, ritorno 47 al CID #85 di 45 e 49 al CID corretto di 46 su V32."
+      "test": "Verificare reinstallazione, rifiuto delle riserve ritirate, ritorno A su 47 al CID #85 di 45 oppure B su 47 e ritorno su 48 al CID di 46 su V32."
     },
     {
       "id": "deploy.a2.successor-image",

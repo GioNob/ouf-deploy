@@ -18,6 +18,10 @@ ROOT, T2 = historical.ROOT, historical.T2
 AUTH = 'tools/semantic_provider_operation/authorization.py'
 
 
+STEP_A = {"forward": "forward-A", "return": "return-A-to-85"}
+STEP_B = {"forward": "forward-B", "return": "return-B-to-A"}
+
+
 class AnyOrigin(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -498,7 +502,7 @@ class AnyOrigin(unittest.TestCase):
         target['NetworkSettings'] = {'Networks': {'backend': {'Aliases': ['service', '0123456789ab']}}}
         original = dict(image=image, configurationSha256=T2.S.semantic_configuration(old))
         on = dict(enabled=True, remoteEnabled=True, v2Enabled=True)
-        model = dict(operation='rowModel', origin=45, forward=46, **{'return': 47},
+        model = dict(operation='rowModel', roles=STEP_A, origin=45, forward=46, **{'return': 47},
                      before=dict.fromkeys(on, False), after=dict.fromkeys(on, False), present=dict(on, enabled=False, v2Enabled=False),
                      sourceSha256=original['configurationSha256'], targetSha256=T2.S.semantic_configuration(target),
                      sourceImage=image, targetImage=new, sourceCiSha256='1'*64, sourceArchiveSha256='2'*64,
@@ -536,13 +540,14 @@ class AnyOrigin(unittest.TestCase):
             target = {**old, "image": projected["Config"]["Image"],
                       "configurationSha256": T2.S.semantic_configuration(projected)}
             on = dict(enabled=True, remoteEnabled=True, v2Enabled=True)
-            model = dict(operation="rowModel", origin=45, forward=46, **{"return": 47},
+            model = dict(operation="rowModel", roles=STEP_A, origin=45, forward=46, **{"return": 47},
                          before=dict.fromkeys(on, False), after=dict.fromkeys(on, False), present=dict.fromkeys(on, False),
                          sourceSha256=old["configurationSha256"], targetSha256=target["configurationSha256"],
                          sourceImage=old["image"], targetImage=target["image"],
                          sourceCiSha256="1"*64, sourceArchiveSha256="2"*64,
                          ciSha256="4"*64, archiveSha256="5"*64, qualificationSha256="6"*64)
             selection.update(schema=T2.ROW_RELEASE, rowModel=model, siteSha256="8"*64,
+                             role=STEP_A["return" if forward else "forward"],
                              direction="return" if forward else "forward", forwardProfile=target if forward else None)
             if allocated:
                 target["configurationSha256"] = T2.S.semantic_configuration(live)
@@ -557,7 +562,7 @@ class AnyOrigin(unittest.TestCase):
         self.book["check_selection"](site, chosen["siteSha256"], chosen)
         with self.assertRaises(T2.A.OperationDenied):
             self.book["check_selection"](site, "9"*64, chosen)
-        for edit in (dict(direction="return"), dict(selectedCid=chosen["originalCid"]), dict(sequence=48)):
+        for edit in (dict(role=STEP_B["forward"]), dict(direction="return"), dict(selectedCid=chosen["originalCid"]), dict(sequence=48)):
             with self.assertRaises(T2.A.OperationDenied):
                 T2.selection(C.canonical({**chosen, **edit}), C.document)
         with self.assertRaises(T2.A.OperationDenied):
@@ -595,7 +600,7 @@ class AnyOrigin(unittest.TestCase):
             with self.assertRaises(T2.A.OperationDenied):
                 self.issue(data, prior)
 
-    def test_row_model_48_49_requires_unchanged_46_and_returns_to_it(self):
+    def test_forward_b_directly_supersedes_a_and_returns_to_it(self):
         C = self.C
         base, retained = list(self.publications())[-1]
         origin = self.issue(self.selected(base, retained), base)
@@ -605,31 +610,20 @@ class AnyOrigin(unittest.TestCase):
         old = selection["originalProfile"]
         peer = dict(old, image="sha256:"+"7"*64, configurationSha256="3"*64)
         off = dict(enabled=False, remoteEnabled=False, v2Enabled=False)
-        model = dict(operation="rowModel", origin=45, forward=46, **{"return": 47},
+        model = dict(operation="rowModel", roles=STEP_A, origin=45, forward=46, **{"return": 47},
                      before=off, after=off, present=off, sourceSha256=old["configurationSha256"],
                      targetSha256=peer["configurationSha256"], sourceImage=old["image"], targetImage=peer["image"],
                      sourceCiSha256="1"*64, sourceArchiveSha256="2"*64,
                      ciSha256="4"*64, archiveSha256="5"*64, qualificationSha256="6"*64)
         fields[T2.INPUT] = C.canonical(dict(selection, schema=T2.ROW_RELEASE, rowModel=model,
-                                            direction="forward", siteSha256="8"*64))
+                                            direction="forward", role=STEP_A["forward"], siteSha256="8"*64))
         fields["semanticProfile"] = C.canonical(peer)
         issued = self.issue(first, origin)
         auth = C.document(issued["authorization"])
         root = C.document(fields["settings"])["installRoot"]
         docs = T2.publication(root, auth, lambda name, _: issued["documents"]["versions/46/"+name], C.document)
-        raw, confirmed = T2.successor(docs, root, auth, 47, C.sha(issued["authorization"]),
-                                      auth["issuedAt"]+1, peer, peer, C.document)
-        verify = self.book["unchanged_confirmation"]
-        self.assertEqual(verify(root, auth, C.document(raw), docs, confirmed, peer), "D-140")
-        with self.assertRaises(T2.A.OperationDenied):
-            verify(root, auth, C.document(raw), docs, {**confirmed, T2.SOUTHBOUND: b"extra"}, peer)
-        rollback, returned = T2.successor(docs, root, auth, 47, C.sha(issued["authorization"]),
-                                          auth["issuedAt"]+1, peer, old, C.document)
-        with self.assertRaises(T2.A.OperationDenied):
-            verify(root, auth, C.document(rollback), docs, returned, peer)
-        source = dict(issued, authorization=raw, documents={"versions/47/"+k: v for k,v in confirmed.items()})
         active = dict(peer, configurationSha256="9"*64)
-        second = dict(model, origin=47, forward=48, **{"return": 49}, sourceImage=peer["image"],
+        second = dict(model, roles=STEP_B, origin=46, forward=47, **{"return": 48}, sourceImage=peer["image"],
                       sourceSha256=peer["configurationSha256"], targetSha256=active["configurationSha256"],
                       sourceCiSha256=model["ciSha256"], sourceArchiveSha256=model["archiveSha256"],
                       after=dict.fromkeys(off, True), ontopia=dict(snapshotDirectory="/fixture", manifestSha256="a"*64))
@@ -637,37 +631,65 @@ class AnyOrigin(unittest.TestCase):
         plan = dict(head=45, sequence=46, old="1"*64, rowModel=model)
         closure = dict(head=46, result=C.sha(C.canonical(result)), pointers={
             "forward": dict(run="11", plan=C.sha(C.canonical(plan))), "forward-stage": dict(run="12")})
-        site = dict(rowModel=second, originalCid="2"*64, closed46=dict(path="state/12/closed-forward"))
+        # Neither the role nor the permitted image delta depends on the sequence.
+        for pair in (model, second):
+            shifted = dict(pair, origin=60, forward=61, **{"return": 62})
+            T2.row_commitment(shifted, C.require)
+            for edit in (dict(forward=62), {"return": 63}, dict(roles=STEP_A if pair is second else STEP_B)):
+                with self.assertRaises(T2.A.OperationDenied):
+                    T2.row_commitment({**shifted, **edit}, C.require)
+        site = dict(rowModel=second, originalCid="2"*64,
+                    closedA=dict(path="state/12/closed-forward", sha256=C.sha(C.canonical(closure))))
+        stamp = "7"*64
+        stage = dict(cid=site["originalCid"], profile=peer, issue=dict(planSha256=stamp, payload=auth,
+                     payloadSha256=C.sha(issued["authorization"])))
+        review = {"request": {"digest": stamp}}
+        claim = {"parent": C.sha(C.canonical(stage)), "plan": stamp}
+        documents = {"state/12/result": result, "state/11/plan": plan, "state/12/plan": plan,
+                     "state/12/stage": stage, "state/12/sign.review": review, "state/12/issue.claim": claim}
+
+        def custody(path, mode):
+            self.assertEqual(mode, 0o600)
+            return C.canonical(documents[path.as_posix()]), None
+
         def read(path, digest):
-            value = {"state/12/result": result, "state/11/plan": plan}[path.as_posix()]
-            self.assertEqual(digest, C.sha(C.canonical(value)))
-            return C.canonical(value)
+            raw = C.canonical(documents[path.as_posix()])
+            self.assertEqual(digest, C.sha(raw))
+            return raw
+
         reader = SimpleNamespace(bound=lambda _: C.canonical(closure), read=read)
-        self.book["verified_46"](reader, site, C.document(raw))
-        with patch.dict(closure, head=47), self.assertRaises(T2.A.OperationDenied):
-            self.book["verified_46"](reader, site, C.document(raw))
-        with patch.dict(second, ciSha256="9"*64), self.assertRaises(T2.A.OperationDenied):
-            self.book["verified_46"](reader, site, C.document(raw))
+        native = SimpleNamespace(custody=custody)
+        self.book["verified_a"](reader, site, auth, native)
+        for obj, change in ((closure, dict(head=47)), (second, dict(ciSha256="9"*64)),
+                            (claim, dict(parent="8"*64)), (review, dict(request={"digest": "9"*64})),
+                            (site, dict(originalCid="3"*64))):
+            with patch.dict(obj, change), self.assertRaises(T2.A.OperationDenied):
+                self.book["verified_a"](reader, site, auth, native)
 
         def select(forward=None):
-            inputs = self.selected(source, retained, forward)
+            inputs = self.selected(issued, retained, forward)
             files = inputs["files"]
             choice = C.document(files[T2.INPUT])
             choice.update(schema=T2.ROW_RELEASE, rowModel=second, siteSha256="9"*64,
+                          role=STEP_B["return" if forward else "forward"],
                           direction="return" if forward else "forward", originalCid="2"*64,
                           selectedCid=("2" if forward else "3")*64, forwardProfile=active if forward else None)
             files[T2.INPUT] = C.canonical(choice)
             files["semanticProfile"] = C.canonical(peer if forward else active)
             return inputs
         with self.assertRaises(T2.A.OperationDenied):
-            self.issue(self.selected(source, retained), source)  # v2 cannot substitute an image on 48
-        forward = self.issue(select(), source)
+            self.issue(self.selected(issued, retained), issued)  # v2 cannot substitute an image for B
+        forward = self.issue(select(), issued)
         back = self.issue(select(forward), forward)
-        self.assertEqual(back["documents"]["versions/49/"+T2.SOUTHBOUND], docs[T2.SOUTHBOUND])
-        for edit in (dict(targetImage=old["image"]), dict(ontopia=None), dict(after=off),
+        for seq, previous, current in ((47, issued, forward), (48, forward, back)):
+            payload = C.document(current["authorization"])
+            self.assertEqual(payload["sequence"], seq)
+            self.assertEqual(payload["supersedes"], C.sha(previous["authorization"]))
+        self.assertEqual(back["documents"]["versions/48/"+T2.SOUTHBOUND], docs[T2.SOUTHBOUND])
+        for edit in (dict(roles=STEP_A), dict(origin=47), dict(forward=48), dict(targetImage=old["image"]), dict(ontopia=None), dict(after=off),
                      dict(archiveSha256="2"*64), dict(sourceCiSha256="1"*64)):
             with patch.dict(second, edit), self.assertRaises(T2.A.OperationDenied):
-                self.issue(select(), source)
+                self.issue(select(), issued)
         bad = select(forward)
         bad["files"]["semanticProfile"] = C.canonical(old)
         with self.assertRaises(T2.A.OperationDenied):
@@ -871,7 +893,7 @@ class AnyOrigin(unittest.TestCase):
         with generator['git_sources'](revision) as base:
             working = generator['OverlaySources'](base, overrides)
             installer = runpy.run_path(str(ROOT / 'scripts/install-ouf-a2.py'))
-            for origin in (44, 45, 47):
+            for origin in (44, 45, 46):
                 family = f't2-release-{origin}'
                 books, delivery = self.pin['release_delivery'](ROOT, revision, origin, generator, working)
                 digest = self.C.sha(delivery['SHA256SUMS']).encode()

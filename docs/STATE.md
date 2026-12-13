@@ -1,18 +1,18 @@
 # Stato corrente OUF
 
-## Sprint 05 · Task 77c · Semantic R3 D-140
+## Sprint 05 · Task 77d · Semantic R3 D-140
 
 [Book in due passi](OUF_SEMANTIC_T2_RELEASE_ANY_ORIGIN.md#d-140) e
-[frame ammessi](design/SEMANTIC_ROW_MODEL_SWITCHES.md). Sulla 46 cambia
-solo l’immagine. Il ritorno 47 riprende #85 sulla configurazione della 45.
-La 48 abilita i tre flag e il mirror sulla stessa immagine corretta.
-La 49 ripristina il CID della 46, tutto spento. Nessun apply.
+[ruoli e frame ammessi](design/SEMANTIC_ROW_MODEL_SWITCHES.md).
+Si firma solo la posizione successiva. Dalla 45, A firma la 46 e cambia
+solo immagine. Se A fallisce, il ritorno 47 ripristina il CID #85 e chiude
+il percorso. Con A verificata, il custode può riassegnare la 47 ancora
+libera a B. B attiva tripla e mirror sulla stessa immagine. Solo in caso
+di ritorno da B si firma la 48 per riavviare il CID di A con ENV della 45.
 
-Restare sulla 45 fino ai pin CI task 80, alle qualifiche incluse le due
-D-080 su V32, alla review Deploy e alle approvazioni D-072. La catena R3
-è consecutiva. Serve una decisione sulla posizione 47 se si prosegue dalla
-46. La variante offline accetta solo una conferma già firmata con il peer
-della 46 invariato. Un ritorno 47 a #85 esclude la 48.
+Prove offline. Nessun apply. Restare sulla 45 fino ai pin CI task 80,
+alle qualifiche incluse le due D-080 su V32, alla review Deploy e alle
+approvazioni D-072.
 
 ## Sprint 05 · Task 53 · Semantic T2 e D-136
 

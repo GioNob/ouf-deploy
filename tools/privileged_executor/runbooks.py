@@ -87,7 +87,7 @@ class Books:
         self.guard = guard
 
     def binding(self, op, version):
-        check_book_operation(self.cfg, op, version)
+        need(op in SUCCESS and type(version) is int and version >= 27, "UNKNOWN_OPERATION")
         need(f"{op}-{version}" in self.cfg["runbooks"], "RUNBOOK_BINDING_REQUIRED")
         binding = self.cfg["runbooks"][f"{op}-{version}"]
         path = bound(binding)
@@ -137,7 +137,7 @@ class Books:
         t2 = release or (base.get("books") if base and t2_generation else None)
         if op in ("issue", "upgrade") and t2:
             env.update(semantic_t2_env(t2))
-        volatile = volatile_books(base, release, version, t2_generation)
+        volatile = release or (base if version == 40 or t2_generation else None)
         if op == "start" and volatile:
             env.update(OUF_R3_D042_RESULT=str(bound(volatile["d042"])),
                        OUF_R3_D042_SHA256=volatile["d042"]["sha256"],
@@ -495,15 +495,3 @@ def observation_seconds(cfg):
     seconds = cfg.get("r3ObservationSeconds", 180)
     need(type(seconds) is int and 30 <= seconds <= 600, "R3_OBSERVATION_PROFILE")
     return seconds
-
-
-def check_book_operation(cfg, op, version):
-    need(op in SUCCESS and type(version) is int and version >= 27, "UNKNOWN_OPERATION")
-    if version == 47 and op in ("issue", "upgrade"):
-        need("retiredReturn47" not in cfg.get("semanticT2Base", {}), "SEMANTIC_T2_RETURN_RETIRED")
-
-
-def volatile_books(base, release, version, legacy):
-    if version == 47 and base and "retiredReturn47" in base:
-        return base["releases"]["47"]
-    return release or (base if version == 40 or legacy else None)

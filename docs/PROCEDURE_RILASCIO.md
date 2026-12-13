@@ -869,14 +869,15 @@ Prima del ritiro verso #81 seguire il [book D-140](OUF_SEMANTIC_T2_RELEASE_ANY_O
 Passare `-f row_model_ci="$reviewed_ci_json"` al trasporto Semantic con i
 pin completi del task 80, gli stessi ID di run e artefatto e lo ZIP #85
 conservato separatamente. D-136 copre una coppia diversa.
-Qualificare 46/47 e 48/49 su V32 popolata con retry prima e durante
+Qualificare A (46/47) e B (47/48) su V32 popolata con retry prima e durante
 l’andata, batch acceso e continuità dei job pendenti. In assenza delle
 prove e delle approvazioni restare sulla 45.
 
-La 46 mantiene l’ENV della 45. La 47 di ritorno ripristina il CID #85 e
-chiude il percorso. Per proseguire serve la decisione sulla continuità
-firmata della 46. La 48 usa la stessa immagine corretta con tripla e
-mirror accesi. La 49 riavvia il CID della 46. Nessuna retrocessione SQL.
+A firma la 46 e mantiene l’ENV della 45. Se A fallisce il ritorno firma
+la 47, ripristina il CID #85 e chiude il percorso. Con A verificata si
+ritira il ritorno inutilizzato e B firma la 47 sulla stessa immagine con
+tripla e mirror accesi. Solo se B fallisce il ritorno firma la 48 e
+riavvia il CID della 46. Nessuna retrocessione SQL.
 
 #### Approvazioni e comandi di rilascio
 
