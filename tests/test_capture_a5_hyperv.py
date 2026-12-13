@@ -17,8 +17,32 @@ POWERSHELL = shutil.which("powershell.exe")
 
 @unittest.skipUnless(os.name == "nt" and POWERSHELL, "Requires Windows PowerShell")
 class A5HyperVTests(unittest.TestCase):
+    def test_seed_projection_separates_native_stderr_from_result_and_rejection(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        paths = root / "A5-Paths.ps1"
+        shutil.copyfile(SCRIPTS / paths.name, paths)
+        (root / "installer-seed.py").write_text(
+            'import sys\n'
+            'print("SYNTHETIC_DIAGNOSTIC", file=sys.stderr)\n'
+            'mode = sys.argv[1]\n'
+            'if mode != "empty":\n'
+            '    print("invalid" if mode == "invalid" else \'{"result":"synthetic"}\')\n'
+            'sys.exit(1 if mode == "failure" else 0)\n', encoding="utf-8")
+        command = r"""
+            $ErrorActionPreference = 'Stop'
+            . $env:OUF_TEST_A5_SCRIPT
+            try {
+                (Get-A5SeedProjection $env:A5_PYTHON $env:A5_MODE digest core).result
+            } catch { $_.Exception.Message }
+            if ($ErrorActionPreference -ne 'Stop') { throw 'Error preference changed.' }
+        """
+        for mode in ("success", "failure", "empty", "invalid"):
+            with self.subTest(mode=mode):
+                result = self.run_powershell(paths, command, A5_PYTHON=sys.executable, A5_MODE=mode)
+                self.assertEqual(result, "synthetic" if mode == "success" else "Seed input rejected.")
+
     def test_seed_only_checks_image_and_rotates_instance_before_hyperv(self):
-        from test_installer_seed import fixture, c4_bytes, sha, snapshot
+        from test_installer_seed import compile_one, fixture, sha, snapshot
 
         # Keep the compiler at the same depth in this checkout, with the approved blobs.
         scripts = snapshot(Path(self.enterContext(tempfile.TemporaryDirectory(dir=SCRIPTS.parent))))
@@ -28,30 +52,45 @@ class A5HyperVTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder).resolve()
             ctx = fixture(root)
+            # Check the same input and pinned payloads independently of PowerShell.
+            projection = compile_one(root, ctx, scripts=scripts)
             path = root / "context"
-            path.write_bytes(c4_bytes(ctx))
             command = r"""
                 $ErrorActionPreference = 'Stop'
                 function Import-Module { throw 'Unexpected Hyper-V access.' }
                 $params = @{ SeedContext=$env:A5_CONTEXT; SeedSha256=$env:A5_DIGEST;
                     HostId='core'; Python=$env:A5_PYTHON; SeedOnly=$true }
+                if ($env:A5_CASE -eq 'override') { $params.CpuCount = 1 }
                 try {
-                    & $env:OUF_TEST_A5_SCRIPT @params | ConvertTo-Json -Compress
-                } catch { $_.Exception.Message }
+                    $result = & $env:OUF_TEST_A5_SCRIPT @params
+                } catch {
+                    if ($env:A5_EXPECT_ERROR -and $_.Exception.Message.Contains($env:A5_EXPECT_ERROR)) {
+                        'REJECTED'
+                        return
+                    }
+                    $source = [IO.Path]::GetFileName($_.InvocationInfo.ScriptName)
+                    $line = $_.InvocationInfo.ScriptLineNumber
+                    $category = $_.CategoryInfo.Category
+                    throw "Unexpected seed failure ($category, $source line $line)."
+                }
+                $result | ConvertTo-Json -Compress
             """
-            def invoke(code=command):
-                return self.run_powershell(scripts / "New-OufRebuildVm.ps1", code, A5_CONTEXT=str(path),
-                                           A5_DIGEST=sha(ctx), A5_PYTHON=sys.executable)
+            def invoke(case="valid", digest=sha(ctx), expected=""):
+                return self.run_powershell(scripts / "New-OufRebuildVm.ps1", command,
+                                           A5_CONTEXT=str(path), A5_DIGEST=digest, A5_PYTHON=sys.executable,
+                                           A5_CASE=case, A5_EXPECT_ERROR=expected)
 
+            self.assertEqual(invoke(digest="0" * 64, expected="Seed input rejected."), "REJECTED")
             first, second = json.loads(invoke()), json.loads(invoke())
             self.assertNotEqual(first.pop("InstanceId"), second.pop("InstanceId"))
             self.assertEqual(first, second)
             self.assertEqual(first["Status"], "OFFLINE")
+            self.assertEqual(first["UserDataSha256"], projection["userDataSha256"])
             self.assertEqual(first["CpuCount"], 8)
             self.assertFalse((root / "core").exists())
-            self.assertIn("without VM overrides", invoke(command.replace("@params |", "@params -CpuCount 1 |")))
+            self.assertEqual(invoke("override", expected="without VM overrides"), "REJECTED")
             Path(ctx["binding"]["imagePath"]).write_bytes(b"tampered")
-            self.assertIn("SHA-512", invoke())
+            self.assertEqual(invoke(expected="SHA-512"), "REJECTED")
 
     def run_powershell(self, script, command, **settings):
         result = subprocess.run(
