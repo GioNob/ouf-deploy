@@ -38,9 +38,14 @@ def row_profile(cfg, check):
         return model
 
 
+ROW_IMAGES = {"sourceImage", "targetImage"}
+ROW_HASHES = {"sourceSha256", "targetSha256", "sourceCiSha256", "sourceArchiveSha256", "ciSha256", "archiveSha256"}
+ROW_BRANCH = "sprint-05/task-78-semantic-avvio-sicuro"
+
+
 def row_commitment(model, check):
-    hashes = {"sourceSha256", "targetSha256", "ciSha256", "archiveSha256", "qualificationSha256"}
-    check(type(model) is dict and model.keys() == hashes | {
+    hashes = ROW_HASHES | {"qualificationSha256"}
+    check(type(model) is dict and model.keys() == hashes | ROW_IMAGES | {
         "operation", "origin", "forward", "return", "before", "after", "present"}
         and model["operation"] == "rowModel"
         and all(type(model[k]) is int and model[k] == n for k, n in
@@ -48,7 +53,34 @@ def row_commitment(model, check):
         and all(triple(model[k]) for k in ("before", "after", "present"))
         and not any(model["before"].values()) and all(model["after"].values())
         and all(type(model[k]) is str and re.fullmatch("[0-9a-f]{64}", model[k]) for k in hashes)
+        and all(type(model[k]) is str and re.fullmatch("sha256:[0-9a-f]{64}", model[k]) for k in ROW_IMAGES)
+        and model["sourceImage"] != model["targetImage"]
+        and model["sourceCiSha256"] != model["ciSha256"]
+        and model["sourceArchiveSha256"] != model["archiveSha256"]
         and model["sourceSha256"] != model["targetSha256"], ROW_DRIFT)
+
+
+def row_ci(ci, pr, check):
+    check(ci.get("pullRequest") == pr and type(ci["pullRequest"]) is int
+          and ci.get("repository") == "GioNob/ouf-semantic-registry"
+          and ci.get("workflow") == "module-ci.yml" and ci.get("imageName") == "ouf-semantic-registry"
+          and ci.get("manifestSchema") == "ouf.semantic-tested-image.v1", ROW_DRIFT)
+
+
+def row_candidate(model, spec, check):
+    ci = spec["ci"]
+    row_ci(ci, 87, check)
+    check(spec.get("migrationsField") == "flywayMigrations" and ci["imageId"] == model["targetImage"]
+          and digest(ci) == model["ciSha256"], ROW_DRIFT)
+
+
+def row_origin(model, image, spec, check):
+    ci = image["ci"]
+    row_ci(ci, 85, check)
+    check(ci["imageId"] == model["sourceImage"] and digest(ci) == model["sourceCiSha256"]
+          and image.get("archiveSha256") == model["sourceArchiveSha256"]
+          and ci["zipSha256"] != spec["ci"]["zipSha256"]
+          and image["migrations"] == spec["predecessorMigrations"], ROW_DRIFT)
 
 
 def row_environment(env, check, *, defaults=False):
@@ -76,7 +108,7 @@ def row_environment(env, check, *, defaults=False):
 
 
 def qualification(raw, model, check):
-    shared = {"sourceSha256", "targetSha256", "ciSha256", "archiveSha256"}
+    shared = ROW_HASHES | ROW_IMAGES
     reports = {"defaultsSha256", "startupSha256", "returnV32Sha256", "prerequisitesSha256"}
     check(hashlib.sha256(raw).hexdigest() == model["qualificationSha256"], ROW_DRIFT)
     evidence = json.loads(raw, object_pairs_hook=unique)
@@ -89,11 +121,10 @@ def qualification(raw, model, check):
 def check_row_site(site, cfg, check):
     model = site.get("rowModel")
     row_commitment(model, check)
-    ci = cfg["nextSuccessorImage"]["ci"]
+    row_candidate(model, cfg["nextSuccessorImage"], check)
     check(site.keys() == {"schema", "custody", "image", "rowModel", "baseAuthorization", "baseInputs",
                           "originalCid", "authorityProfile", "wrapper", "docker", "systemctl"}
-          and site["schema"] == ROW_SITE and site["image"] == ci["imageId"]
-          and ci["pullRequest"] == 85 and digest(ci) == model["ciSha256"]
+          and site["schema"] == ROW_SITE and site["image"] == model["targetImage"]
           and row_profile(cfg, check) == model["after"]
           and re.fullmatch("[0-9a-f]{64}", site["originalCid"]), ROW_DRIFT)
 
@@ -218,6 +249,8 @@ def validate_issuance(cfg, previous, state, check, safe, book_file, n, evidence,
           and new_site["baseAuthorization"] == authorization
           and new_site["baseInputs"] == evidence["inputs"], HISTORY)
     if replacement is not None:
+        if not fresh:
+            check(previous["nextSuccessorImage"] == cfg["nextSuccessorImage"], HISTORY)
         check(cfg.get("semantic", {}).get("reviewBatch") == previous.get("semantic", {}).get("reviewBatch"), HISTORY)
         for op in ("start", "stop", "probe"):
             role = f"{op}-46"
@@ -251,10 +284,11 @@ def validate_issuance(cfg, previous, state, check, safe, book_file, n, evidence,
     if replacement is not None:
         image = plan["successorImage"]
         spec = cfg["nextSuccessorImage"]
-        check(stage["cid"] == new_site["originalCid"] and stage["profile"]["image"] == new_site["image"]
-              and stage["profile"]["configurationSha256"] == new_site["rowModel"]["sourceSha256"]
-              and image["ci"] == spec["ci"] and image["migrations"] == spec["predecessorMigrations"]
-              and image["archiveSha256"] == new_site["rowModel"]["archiveSha256"], HISTORY)
+        model = new_site["rowModel"]
+        row_origin(model, image, spec, check)
+        check(stage["cid"] == new_site["originalCid"] and stage["profile"]["image"] == model["sourceImage"]
+              and stage["profile"]["configurationSha256"] == model["sourceSha256"]
+              and image["ci"] == previous["nextSuccessorImage"]["ci"], HISTORY)
 
 
 def validate_completed_forward(state, evidence, check, safe, n):
@@ -315,7 +349,7 @@ def validate(cfg, roles, last, stamps, families, manifests, check, safe, book_fi
     if quota_window:
         reserved.update((43, 44))
     release_images = {}
-    row_release = False
+    row_release = None
     release_versions = set()
     for origin, books in releases.items():
         check(re.fullmatch(r"[1-9][0-9]{1,2}", origin) and 40 < int(origin) <= last - 2
@@ -328,7 +362,7 @@ def validate(cfg, roles, last, stamps, families, manifests, check, safe, book_fi
         if "rowModelReplacement" in books:
             check(origin == "45" and 45 in retired and type(books["rowModelReplacement"]) is dict, HISTORY)
             check_row_site(site, cfg, check)
-            row_release = True
+            row_release = site["rowModel"]
         check(site["schema"] == (ROW_SITE if "rowModelReplacement" in books else "ouf.semantic-provider-r3-t2-book-site.v2")
               and re.fullmatch(r"sha256:[0-9a-f]{64}", site["image"]),
               "SEMANTIC_T2_RELEASE_SITE_DRIFT")
@@ -348,9 +382,9 @@ def validate(cfg, roles, last, stamps, families, manifests, check, safe, book_fi
               and (not quota_window or min(pair) > legacy_last), OCCUPIED)
         families.update(dict.fromkeys(pair, family))
         release_versions.update(pair)
-    check(row_release == ("rowModel" in semantic), ROW_DRIFT)
+    check((row_release is not None) == ("rowModel" in semantic), ROW_DRIFT)
     if row_release:
-        check(max(release_images) == 45 and release_images[44] == release_images[45], ROW_DRIFT)
+        check(max(release_images) == 45 and release_images[44] == row_release["sourceImage"], ROW_DRIFT)
     if release_images:
         check(release_images[max(release_images)] == cfg["nextSuccessorImage"]["ci"]["imageId"],
               "SEMANTIC_T2_RELEASE_SITE_DRIFT")

@@ -118,6 +118,7 @@ def release_selection(value):
         model = value['rowModel']
         row_commitment(model, require)
         require(base['sequence'] == model['origin'] and D115.hashed(value['siteSha256'])
+                and original['image'] == model['sourceImage']
                 and original['configurationSha256'] == model['sourceSha256']
                 and value['direction'] == ('forward' if sequence == forward else 'return'), DRIFT)
     provider = {row['containerId'] for row in base['roles'].values()}
@@ -137,18 +138,21 @@ def release_selection(value):
 
 def check_row_frame(frame, original, model):
     row_commitment(model, require)
-    require(frame['Image'] == original['image'] and S.semantic_configuration(frame)
+    require(frame['Config']['Image'] == frame['Image'] == original['image'] == model['sourceImage']
+            and S.semantic_configuration(frame)
             == original['configurationSha256'] == model['sourceSha256'], PEER)
     env, present = row_environment(frame['Config']['Env'], require)
-    expected = {**frame, 'Config': {**frame['Config'], 'Env': env}}
+    expected = {**frame, 'Config': {**frame['Config'], 'Image': model['targetImage'], 'Env': env}}
     require(present == model['present'] and S.semantic_configuration(expected) == model['targetSha256'], PEER)
 
 
 def check_profile(original, profile, *, returning, model=None):
     if model is not None:
         row_commitment(model, require)
-        require(original['configurationSha256'] == model['sourceSha256'] and
-                profile == (original if returning else {**original, 'configurationSha256': model['targetSha256']}), PEER)
+        target = {**original, 'image': model['targetImage'], 'configurationSha256': model['targetSha256']}
+        require(original['image'] == model['sourceImage']
+                and original['configurationSha256'] == model['sourceSha256']
+                and profile == (original if returning else target), PEER)
         return
     stable = original.keys() - {'image', 'configurationSha256'}
     require(all(profile[key] == original[key] for key in stable)

@@ -202,8 +202,7 @@ def inspect(profile):
             proof = books["rowModelReplacement"]
             fresh = "retiredReturn46" not in old["semanticT2Base"]
             before = old["runbooks"] if fresh else proof["before"]
-            check(old["nextSuccessorImage"]["ci"] == cfg["nextSuccessorImage"]["ci"]
-                  and helper.row_replacement(before, cfg["runbooks"], books, releases["44"],
+            check(helper.row_replacement(before, cfg["runbooks"], books, releases["44"],
                       lambda rev, name: git("cat-file", "blob", rev + ":" + name),
                       lambda rev: reviewed_delivery(rev, blob), check) == proof,
                   "SEMANTIC_T2_RETIREMENT_HISTORY_DRIFT")

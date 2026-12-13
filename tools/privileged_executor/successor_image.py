@@ -16,7 +16,7 @@ def inventory(entries):
     return stamps
 
 
-def admit(cfg, journal, source_get):
+def admit(cfg, journal, source_get, *, row_archive=None):
     spec = cfg["successorImage"]
     ci = spec["ci"]
     repo = ci["repository"]
@@ -30,13 +30,13 @@ def admit(cfg, journal, source_get):
              and matches(NAME, ci["manifestSchema"]) and matches(NAME, spec["migrationsField"])
              and Path(spec["inbox"]).is_absolute(), "SEMANTIC_CI_PROFILE_REQUIRED")
         previous = inventory(spec["predecessorMigrations"])
-        selected = select_artifact(ci, ci["runId"], ci["artifactId"], source_get,
+        selected = select_artifact(publisher(ci, row_archive), ci["runId"], ci["artifactId"], source_get,
                                    artifact_prefix="semantic-registry-governed-image")
         need(all(selected[k] == value for k, value in ci.items()), "SEMANTIC_CI_PINS_CHANGED")
         with tempfile.TemporaryFile(dir=journal.path) as archive:
             facts = package(spec, archive, migrations_field=spec["migrationsField"])
             verify_tested_tree(selected, facts, source_get)
-            current = inventory(facts["migrations"])
+            current = admitted_inventory(spec, facts, row_archive)
             need(previous <= current, "PREDECESSOR_MIGRATIONS_CHANGED")
             added = [row for row in facts["migrations"] if digest(row) not in previous]
             approved = {"ci": ci, **facts, "newMigrations": added}
@@ -70,3 +70,18 @@ def live_manifest(cfg, image):
         return package(specs[0], migrations_field="flywayMigrations")["migrations"]
     except ReleaseHeld as exc:
         raise Held(str(exc)) from None
+
+
+def publisher(ci, row_archive):
+    if row_archive is None:
+        return ci
+    from semantic_t2_install_books import ROW_BRANCH, row_ci
+    row_ci(ci, 87, need)
+    return dict(ci, sourceBranch=ROW_BRANCH)
+
+
+def admitted_inventory(spec, facts, row_archive):
+    if row_archive is not None:
+        need(facts["archiveSha256"] == row_archive and facts["migrations"] == spec["predecessorMigrations"],
+             "SEMANTIC_ROW_MODEL_DRIFT")
+    return inventory(facts["migrations"])

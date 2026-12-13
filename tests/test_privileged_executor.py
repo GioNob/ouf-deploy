@@ -260,21 +260,30 @@ class Protocol(unittest.TestCase):
     def test_row_model_drift_before_admission(self):
         old = frame()
         fields = {}
-        ci = dict(imageId=old["Image"], pullRequest=85, artifactId=1)
+        ci = dict(imageId=old["Image"], pullRequest=85, artifactId=1, repository="GioNob/ouf-semantic-registry",
+                  workflow="module-ci.yml", manifestSchema="ouf.semantic-tested-image.v1", imageName="ouf-semantic-registry",
+                  zipSha256="1"*64)
+        candidate = dict(ci, pullRequest=87, imageId="sha256:"+"f"*64, artifactId=2, zipSha256="2"*64)
         predecessor = dict(ci=ci, migrations=["baseline"], archiveSha256="a"*64)
-        spec = dict(ci=ci, predecessorMigrations=predecessor["migrations"])
+        spec = dict(ci=candidate, migrationsField="flywayMigrations", predecessorMigrations=predecessor["migrations"])
         archive = {"head": 45}
         on = dict(enabled=True, remoteEnabled=True, v2Enabled=True)
         model = dict(operation="rowModel", origin=45, forward=46, **{"return": 47},
                      before=dict.fromkeys(on, False), after=on, present=dict.fromkeys(on, False),
                      sourceSha256=semantic.semantic_configuration(old), targetSha256="2"*64,
-                     ciSha256=mandate.digest(ci), archiveSha256="a"*64, qualificationSha256="f"*64)
+                     sourceImage=old["Image"], targetImage=candidate["imageId"],
+                     sourceCiSha256=mandate.digest(ci), sourceArchiveSha256="a"*64,
+                     ciSha256=mandate.digest(candidate), archiveSha256="b"*64, qualificationSha256="f"*64)
         base = dict(releases={"45": {"site": {}}}, retiredReturn46={"completedForwardSha256": mandate.digest(archive)})
         cfg = dict(semanticT2Base=base, semantic=dict(rowModel=on))
-        site = dict(schema=pipeline.ROW_SITE, rowModel=model, originalCid=old["Id"], image=old["Image"])
+        site = dict(schema=pipeline.ROW_SITE, rowModel=model, originalCid=old["Id"], image=candidate["imageId"])
         with patch.object(store, "bound"), patch.object(pipeline, "read", return_value=site), patch.object(
                 pipeline, "row_database") as review:
-            for obj, change in ((site, {"originalCid": "1"*64}), (site, {"schema": "v2"}),
+            pipeline.check_row_origin(cfg, fields, archive, old, predecessor, spec, None)
+            review.reset_mock()
+            for obj, change in ((site, {"image": old["Image"]}), (model, {"targetImage": "latest"}),
+                                (model, {"sourceArchiveSha256": "f"*64}), (candidate, {"zipSha256": "3"*64}),
+                                (site, {"originalCid": "1"*64}), (site, {"schema": "v2"}),
                                 (spec, {"ci": dict(ci, artifactId=2)}), (predecessor, {"ci": {"imageId": old["Image"]}}),
                                 (model, {"sourceSha256": "3"*64}), (model, {"targetSha256": model["sourceSha256"]}),
                                 (model, {"present": on}), (archive, {"head": 47})):
@@ -306,12 +315,17 @@ class Protocol(unittest.TestCase):
             env[0] = semantic.WORKER + "=true"
             env.extend([flags[1] + "=false", *batch, "OTHER=x=y"])
             expected = env[:3] + [flags[1] + "=true", *batch, "OTHER=x=y", flags[0] + "=true", flags[2] + "=true"]
-            def prepare(defaults):
+            def prepare(defaults, image="sha256:" + "f"*64):
                 profile = dict(image=old["Image"], configurationSha256=semantic.semantic_configuration(old),
                                containerName="app")
-                return semantic.prepare(old, profile, old["Image"], defaults, worker_enabled=True, row_model=enabled)
+                return semantic.prepare(old, profile, image, defaults, worker_enabled=True, row_model=enabled)
             request, target = prepare({})
             self.assertEqual(request["Env"], expected)
+            self.assertEqual(request["Image"], "sha256:" + "f"*64)
+            self.assertEqual(target["image"], request["Image"])
+            for invalid in (old["Image"], "fixture:latest", None):
+                with self.assertRaises(mandate.Held):
+                    prepare({}, invalid)
             self.assertNotEqual(target["configurationSha256"], semantic.semantic_configuration(old))
             for defaults in ({"Env": ["OTHER_NEW=true"]}, {"Env": [flags[0] + "=true"]}, {"User": "", "Labels": {"x": "y"}}):
                 with self.assertRaises(mandate.Held):
@@ -1485,7 +1499,7 @@ class RoundTrip(unittest.TestCase):
                 cfg["queue"]["proof"] = {"subject":"fixture"}
             new_image = original["image"]
             if migrations is not None:
-                new_image = original["image"] if source_sequence == 45 else "sha256:" + "f"*64
+                new_image = "sha256:" + "f"*64
                 cfg["successorImage"] = {"ci": {"imageId": new_image, "zipSha256": "1"*64}}
             admission = patches.enter_context(patch.object(pipeline, "admit",
                 return_value={"ci": {"imageId": new_image, "zipSha256": "1"*64},
@@ -1906,21 +1920,28 @@ class RoundTrip(unittest.TestCase):
                     db.db = {"schema": "fixture"}
                     db.history.return_value = {"databaseOid": "1", "history": rows}
                     patches.enter_context(patch.object(pipeline.database, "reviewed", return_value=(rows, {})))
-                    ci = cfg["successorImage"]["ci"]
-                    ci.update(pullRequest=85, sourceCommit="c"*40, sourceTree="d"*40, runId=2,
-                              runAttempt=1, artifactId=3, repository="fixture", workflow="fixture",
-                              manifestSchema="fixture", imageName="fixture")
-                    admission.return_value.update(ci=ci, archiveSha256="a"*64)
-                    previous_plan["successorImage"] = dict(admission.return_value, migrations=baseline_migrations)
+                    candidate = cfg["successorImage"]["ci"]
+                    cfg["successorImage"]["migrationsField"] = "flywayMigrations"
+                    candidate.update(pullRequest=87, sourceCommit="c"*40, sourceTree="d"*40, runId=2,
+                                     runAttempt=1, artifactId=3, repository="GioNob/ouf-semantic-registry",
+                                     workflow="module-ci.yml", manifestSchema="ouf.semantic-tested-image.v1",
+                                     imageName="ouf-semantic-registry")
+                    ci = dict(candidate, imageId=old["Image"], pullRequest=85, zipSha256="0"*64,
+                              sourceCommit="a"*40, sourceTree="b"*40, runId=1, artifactId=1)
+                    admission.return_value.update(ci=candidate, archiveSha256="b"*64)
+                    previous_plan["successorImage"] = dict(ci=ci, archiveSha256="a"*64, migrations=baseline_migrations)
                     on = dict(enabled=True, remoteEnabled=True, v2Enabled=True)
                     cfg["semantic"] = {"rowModel": on}
                     target = copy.deepcopy(old)
+                    target["Image"] = target["Config"]["Image"] = new_image
                     target["Config"]["Env"].extend(["OUF_SEM_ROW_MODEL_" + k + "=true"
                                                    for k in ("ENABLED", "REMOTE_ENABLED", "V2_ENABLED")])
                     model = dict(operation="rowModel", origin=45, forward=46, **{"return": 47},
                                  before=dict.fromkeys(on, False), after=on, present=dict.fromkeys(on, False),
                                  sourceSha256=original["configurationSha256"], targetSha256=semantic.semantic_configuration(target),
-                                 ciSha256=mandate.digest(ci), archiveSha256="a"*64, qualificationSha256="f"*64)
+                                 sourceImage=old["Image"], targetImage=candidate["imageId"],
+                                 sourceCiSha256=mandate.digest(ci), sourceArchiveSha256="a"*64,
+                                 ciSha256=mandate.digest(candidate), archiveSha256="b"*64, qualificationSha256="f"*64)
                     site = root / "site-45"
                     store.save(site, dict(schema="ouf.semantic-provider-r3-t2-book-site.v3", image=new_image,
                                           originalCid=old_id, rowModel=model, baseAuthorization={"sha256": "1"*64}))
@@ -1942,7 +1963,9 @@ class RoundTrip(unittest.TestCase):
                     cfg["semanticT2Base"]["retiredReturn46"]["completedForwardSha256"] = mandate.digest(completed)
                 scenario("105", "forward", forward, new_id, release_next=True)
                 if source_sequence == 45:
-                    self.assertEqual(containers[new_id]["Config"]["Env"], target["Config"]["Env"])
+                    self.assertNotEqual(old["Image"], new_image)
+                    self.assertEqual(containers[new_id]["Config"], dict(target["Config"], Hostname=new_id[:12]))
+                    self.assertEqual(head.profile, dict(original, image=new_image, configurationSha256=model["targetSha256"]))
                 self.assertEqual(containers[old_id]["Name"], f"/saved-v{source_sequence}")
                 self.assertEqual(containers[new_id]["Image"], new_image)
                 scenario("106", "return", back, old_id, release_next=True)
@@ -1962,6 +1985,9 @@ class RoundTrip(unittest.TestCase):
                     restored = store.read(root / "completed-forward")
                     self.assertTrue(restored["restored"])
                     self.assertEqual(restored["run"], "106")
+                    if source_sequence == 45:
+                        closed = store.read(root / restored["run"] / "closed-transaction")
+                        self.assertEqual(closed["restoredImage"], previous_plan["successorImage"])
                 return
 
             scenario("101","forward",28,new_id,stop_at_gate=True)

@@ -296,7 +296,8 @@ def check_selection(site, site_digest, selected):
     if site.get('schema') == ROW_SITE:
         C.require(selected['schema'] == T2.ROW_RELEASE and selected['siteSha256'] == site_digest
                   and selected['rowModel'] == site['rowModel'] and selected['originalCid'] == site['originalCid']
-                  and selected['originalProfile']['image'] == site['image'], SITE_DRIFT)
+                  and selected['originalProfile']['image'] == site['rowModel']['sourceImage']
+                  and site['image'] == site['rowModel']['targetImage'], SITE_DRIFT)
     else:
         C.require(selected['schema'] == T2.RELEASE, SITE_DRIFT)
 
@@ -350,14 +351,15 @@ def freeze_release(args, site, custody, reader, index, base, settings):
     model = site.get('rowModel')
     if model is not None:
         row_commitment(model, C.require)
-        C.require(base['sequence'] == model['origin'] and site['image'] == original['image'], SITE_DRIFT)
+        C.require(base['sequence'] == model['origin'] and site['image'] == model['targetImage']
+                  and original['image'] == model['sourceImage'], SITE_DRIFT)
         stamp['rowModel'] = model
     prepared = custody / 'origin.json'
     if args.operation == 'prepare':
         C.require(args.sequence == base['sequence'], T2.DRIFT)
         require_head(settings, sources, install, base, wrapper)
         available(install, forward, returning)
-        C.require((site['image'] == original['image']) == (model is not None), T2.PEER)
+        C.require(site['image'] != original['image'], T2.PEER)
         frame = observed_peer(original, commands, site['originalCid'])
         if model is not None:
             T2.check_row_frame(frame, original, model)

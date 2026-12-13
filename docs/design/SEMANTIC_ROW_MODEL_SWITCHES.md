@@ -2,6 +2,8 @@
 
 Sprint 05 · task 77 · progetto su `ouf-deploy` a `5b5ad1bb` · 13 dicembre 2026
 
+> **Aggiornamento D-139 del 13 dicembre 2026.** La [procedura vigente](../OUF_SEMANTIC_T2_RELEASE_ANY_ORIGIN.md#d-139--andata-46-su-87-e-ritorno-47-su-85) prevede #87 con 111 sulla 46 e il CID #85 della 45 con 000 sulla 47. D-138 conserva il ritiro verso #81. Le alternative seguenti documentano il progetto iniziale.
+
 **Raccomandazione A — tre cambi di configurazione T2 sulla stessa immagine, con un ritorno qualificato per ogni cambio. Serve una decisione umana prima di riassegnare la 46.** Fino ad allora restano validi la 45 e il ritorno #85 → #81 sulla 46. Si possono sviluppare e provare offline i controlli. Questo documento non prenota sequenze e non autorizza un apply.
 
 ## 1. Punto di partenza e decisione richiesta

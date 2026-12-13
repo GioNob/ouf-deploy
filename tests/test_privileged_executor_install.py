@@ -339,7 +339,9 @@ class Bootstrap(unittest.TestCase):
                 cfg["runbooks"][f"{op}-{n}"] = role
         for n in range(43, origin + 1):
             if n == 45:
-                cfg["nextSuccessorImage"]["ci"]["pullRequest"] = 85
+                cfg["nextSuccessorImage"]["ci"].update(pullRequest=85, repository="GioNob/ouf-semantic-registry",
+                    imageName="ouf-semantic-registry", manifestSchema="ouf.semantic-tested-image.v1")
+                cfg["nextSuccessorImage"]["migrationsField"] = "flywayMigrations"
             # Snapshot the previous installation, including all earlier retirements.
             previous = json.loads(json.dumps(cfg))
             previous["runbooks"] = {role: value for role, value in previous["runbooks"].items()
@@ -395,26 +397,29 @@ class Bootstrap(unittest.TestCase):
         base = cfg["semanticT2Base"]
         books = base["releases"]["45"]
         ci = previous["nextSuccessorImage"]["ci"]
-        ci["pullRequest"] = 85
-        previous["nextSuccessorImage"]["predecessorMigrations"] = ["V32__fixture.sql"]
-        profile.write_text(json.dumps(previous))
+        candidate = dict(ci, pullRequest=87, imageId=cfg["nextSuccessorImage"]["ci"]["imageId"],
+                         runId=7, artifactId=9, zipSha256="b"*64, sourceCommit="c"*40, sourceTree="d"*40)
+        previous["nextSuccessorImage"].update(ci=candidate, predecessorMigrations=["V32__fixture.sql"])
         previous["probe"] = cfg["probe"]
         site = Path(books["site"]["path"])
         on = dict(enabled=True, remoteEnabled=True, v2Enabled=True)
         model = dict(operation="rowModel", origin=45, forward=46, **{"return": 47},
                      before=dict.fromkeys(on, False), after=on, present=dict.fromkeys(on, False),
-                     sourceSha256="1"*64, targetSha256="2"*64, archiveSha256="3"*64,
-                     ciSha256=self.inst.sha(json.dumps(ci, sort_keys=True, separators=(",", ":")).encode()),
+                     sourceSha256="1"*64, targetSha256="2"*64, sourceImage=ci["imageId"],
+                     targetImage=candidate["imageId"], archiveSha256="4"*64, sourceArchiveSha256="3"*64,
+                     sourceCiSha256=self.inst.sha(json.dumps(ci, sort_keys=True, separators=(",", ":")).encode()),
+                     ciSha256=self.inst.sha(json.dumps(candidate, sort_keys=True, separators=(",", ":")).encode()),
                      qualificationSha256="5"*64)
         data = dict(json.loads(site.read_bytes()), authorityProfile={}, docker={}, wrapper="fixture", systemctl={},
                     schema="ouf.semantic-provider-r3-t2-book-site.v3",
-                    image=ci["imageId"], originalCid="e"*64, rowModel=model)
+                    image=candidate["imageId"], originalCid="e"*64, rowModel=model)
         custody = Path(data["custody"])
         custody.mkdir()
         qualification = custody / "qualification.json"
         qualification.touch(mode=0o600)
         qualification.write_text(json.dumps({**{k: model[k] for k in (
-            "sourceSha256", "targetSha256", "ciSha256", "archiveSha256")},
+            "sourceSha256", "targetSha256", "sourceImage", "targetImage", "sourceCiSha256", "sourceArchiveSha256",
+            "ciSha256", "archiveSha256")},
             **dict.fromkeys(("defaultsSha256", "startupSha256", "returnV32Sha256", "prerequisitesSha256"), "6"*64)}))
         self.private_paths.add(qualification)
         model["qualificationSha256"] = self.inst.sha(qualification.read_bytes())
@@ -449,7 +454,19 @@ class Bootstrap(unittest.TestCase):
             def select():
                 return pins(ROOT, previous, roles, cfg["commit"], origin=45, release_books=books,
                             retire_return=base["retiredReturn46"])
+            for patch_ci in (dict(pullRequest=85), dict(repository="fixture/ouf-semantic-registry"),
+                             dict(imageId=ci["imageId"]), dict(imageId="fixture:latest"), dict(zipSha256="f"*64)):
+                with patch.dict(candidate, patch_ci), self.assertRaises(pin["Held"]):
+                    select()
             desired = select()
+            def repeat(retirement):
+                return pins(ROOT, desired, roles, cfg["commit"], origin=45, release_books=books,
+                            retire_return=retirement)
+            self.assertEqual(repeat(base["retiredReturn46"]), desired)
+            with self.assertRaises(pin["Held"]):
+                repeat(dict(base["retiredReturn46"], signatureSha256="0"*64))
+            with patch.dict(roles, {"issue-46": "f"*40}), self.assertRaises(pin["Held"]):
+                repeat(base["retiredReturn46"])
             key = artifact + ":ops/vps/r3-issue-v46.sh"
             with patch.dict(self.artifacts, {key: self.artifacts[key] + b"\n"}), self.assertRaises(pin["Held"]):
                 select()
@@ -488,6 +505,9 @@ class Bootstrap(unittest.TestCase):
             (delivery / "SHA256SUMS").write_bytes(raw)
             profile.write_bytes(files[profile][0])
             self.assertNotIn("semanticT2Retirement", self.inst.manifest(self.inst.inspect(self.path))[str(profile)])
+            with patch.dict(desired["nextSuccessorImage"]["ci"], pullRequest=85), self.assertRaises(ValueError):
+                self.path.write_text(json.dumps(desired))
+                self.inst.inspect(self.path)
 
     def test_retirement_45_binds_only_the_new_transition_and_can_be_reinstalled(self):
         cfg, _ = self.retirement_profile(44)

@@ -5,6 +5,17 @@
   "ownerDirection": "MAKE_SEAWEEDFS_WORK_THEN_REPEATABLE_E2E_INDUSTRIALIZE_LATER",
   "document": "docs/OUF_STORAGE_MINIPET.md",
   "status": "F1_PASS_WIDE_COMPONENTS_READY_DISCOVERY_ACTIVATION_PENDING",
+  "semanticT2D139": {
+    "dateLocal": "2026-12-13",
+    "status": "OFFLINE_ONLY",
+    "document": "docs/OUF_SEMANTIC_T2_RELEASE_ANY_ORIGIN.md",
+    "planned": {"origin": 45, "retiredReturn": 46, "forward": 46, "return": 47},
+    "semanticPr": {"45": 85, "46": 87, "47": 85},
+    "rowModel": {"45": "000", "46": "111", "47": "000"},
+    "exactArtifactQualification": "PENDING",
+    "d080": "PENDING_87_TO_85_V32",
+    "apply": false
+  },
   "semanticD080": {
     "dateLocal": "2026-12-13",
     "status": "HOSTED_ABA_PASSED",

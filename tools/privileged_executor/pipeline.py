@@ -14,7 +14,7 @@ from runbooks import Books, SUCCESS, origin_preflight, quota_transition, stop, s
 from semantic import (Engine, allocated_profile, backend_endpoint, check_compatibility, configuration,
                       dns_owners, installation_dns, never_started, original_networking, prepare,
                       profile_template, review_batch_enabled, row_model, signal_once)
-from semantic_t2_install_books import ROW_SITE, ROW_DRIFT, row_commitment, row_environment
+from semantic_t2_install_books import ROW_SITE, ROW_DRIFT, row_candidate, row_commitment, row_environment, row_origin
 from semantic_identity_v25 import semantic_configuration, semantic_observe, semantic_profile
 import store
 import semantic_database as database
@@ -802,7 +802,7 @@ class Cutover:
                 previous = read(base_stage(self, archive) / "stage")
                 spec = self.cfg.get("nextSuccessorImage")
                 need(spec and previous["profile"] == profile
-                     and previous["cid"] == old["Id"] and (profile["image"] == spec["ci"]["imageId"]) == (model is not None),
+                     and previous["cid"] == old["Id"] and profile["image"] != spec["ci"]["imageId"],
                      "NEXT_RELEASE_BASELINE_DRIFT")
                 predecessor = archived_image(self, archive)
                 need(predecessor and profile["image"] == predecessor["ci"]["imageId"], "NEXT_RELEASE_BASELINE_DRIFT")
@@ -812,7 +812,13 @@ class Cutover:
                 if model is not None:
                     check_row_origin(self.cfg, baseline, archive, old, predecessor, spec, adopted)
             binding = installation_dns(self.cfg)
-            request, target = prepare(old, profile, **semantic_create_options(self, binding))
+            options = semantic_create_options(self, binding)
+            if model is not None:
+                # Project the pinned image before admission. Rebuild with verified defaults below.
+                request, target = prepare(old, profile, spec["ci"]["imageId"], {}, **options)
+                need(target["configurationSha256"] == baseline["rowModel"]["targetSha256"], ROW_DRIFT)
+            else:
+                request, target = prepare(old, profile, **options)
             if spec is None:
                 self.image_binding(request, profile)
             self.ready(old["Id"], profile, self.engine.process(old["Id"], profile, "APPLICATION_RUNNING"))
@@ -833,14 +839,15 @@ class Cutover:
             need(self.engine.inspect(self.retained_name, True) is None, "RETAINED_NAME_IN_USE")
             frame["archivedFailure"] = self.archived_failure()
             if spec is not None:
-                image = admit({**self.cfg, "successorImage": spec}, self.log, self.source_get)
+                admission = {"row_archive": baseline["rowModel"]["archiveSha256"]} if model is not None else {}
+                image = admit({**self.cfg, "successorImage": spec}, self.log, self.source_get, **admission)
                 if model is not None:
-                    need(not image["newMigrations"] and all(image[k] == predecessor[k] for k in
-                         ("ci", "migrations", "archiveSha256")), ROW_DRIFT)
+                    need(image["ci"] == spec["ci"] and image["archiveSha256"] == admission["row_archive"]
+                         and not image["newMigrations"] and image["migrations"] == predecessor["migrations"], ROW_DRIFT)
                 frame["successorImage"] = image
                 frame["request"], frame["target"] = self.prepare_image(old, profile, image)
                 if model is not None:
-                    need(frame["target"]["configurationSha256"] == baseline["rowModel"]["targetSha256"], ROW_DRIFT)
+                    need(frame["request"] == request and frame["target"] == target, ROW_DRIFT)
         else:
             need((self.root / "forward").is_file() or (self.root / "completed-forward").is_file(), "ACTIVE_FORWARD_REQUIRED")
             first = self.original()
@@ -3230,12 +3237,11 @@ def check_row_origin(cfg, fields, archive, old, predecessor, spec, adopted):
     row_commitment(model, need)
     _, present = row_environment(old["Config"]["Env"], need)
     need(site["schema"] == ROW_SITE and site["originalCid"] == old["Id"]
-         and site["image"] == old["Image"] and model["after"] == row_model(cfg)
-         and model["present"] == present and model["sourceSha256"] == semantic_configuration(old)
-         and spec["ci"]["pullRequest"] == 85 and spec["ci"] == predecessor["ci"]
-         and digest(spec["ci"]) == model["ciSha256"]
-         and predecessor.get("archiveSha256") == model["archiveSha256"]
-         and predecessor["migrations"] == spec["predecessorMigrations"], ROW_DRIFT)
+         and site["image"] == model["targetImage"] and model["sourceImage"] == old["Image"]
+         and model["after"] == row_model(cfg) and model["present"] == present
+         and model["sourceSha256"] == semantic_configuration(old), ROW_DRIFT)
+    row_candidate(model, spec, need)
+    row_origin(model, predecessor, spec, need)
     proof = row_database(cfg, old, predecessor["migrations"])
     fields.update(rowModel=model, rowDatabase=proof, predecessorImage=predecessor)
 

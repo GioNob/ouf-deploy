@@ -3,10 +3,13 @@ on:
   workflow_dispatch:
     inputs:
       source_run:
-        description: Successful Semantic module CI run ID for PR 49
+        description: Successful Semantic module CI run ID
         required: true
         type: string
-        default: "44796175289"
+      row_model_ci:
+        description: "For D-139 only, supply the reviewed nextSuccessorImage.ci JSON for PR 87. Empty selects the historical profile."
+        required: false
+        type: string
       source_artifact:
         description: Governed image artifact ID in that run
         required: true
@@ -32,14 +35,19 @@ jobs:
       - name: Verify publisher, original ZIP and image archive in the installation inbox
         env:
           GH_TOKEN: ${{ github.token }}
+          ROW_MODEL_CI: ${{ inputs.row_model_ci }}
           SOURCE_RUN: ${{ inputs.source_run }}
           SOURCE_ARTIFACT: ${{ inputs.source_artifact }}
           INBOX: ${{ vars.MODULE_RELEASE_INBOX }}
         run: |
           set -euo pipefail
           umask 077
-          python3 -B -m tools.module_release.transport config/module-release/semantic-successor.example.json \
-            "$SOURCE_RUN" "$SOURCE_ARTIFACT" "$INBOX" | tee "$RUNNER_TEMP/module-release-$GITHUB_RUN_ID.json"
+          if [[ -n "$ROW_MODEL_CI" ]]; then
+            command=(python3 -B -m tools.semantic_row_transport)
+          else
+            command=(python3 -B -m tools.module_release.transport config/module-release/semantic-successor.example.json)
+          fi
+          "${command[@]}" "$SOURCE_RUN" "$SOURCE_ARTIFACT" "$INBOX" | tee "$RUNNER_TEMP/module-release-$GITHUB_RUN_ID.json"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: semantic-transport-${{ github.run_id }}-${{ github.run_attempt }}

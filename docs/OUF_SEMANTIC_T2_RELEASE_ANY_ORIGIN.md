@@ -120,7 +120,7 @@ La nuova coppia deve rientrare nella catena R3 fino a 256.
 |---|---|---|---|---|---|
 | Deploy #309 | #79 su 43 | 44 | 43 | #81 su 44 / #79 su 45 | `retiredReturn44` |
 | D-136 | #81 su 44 | 45 | 44 | #85 su 45 / #81 su 46 | `retiredReturn45` |
-| D-138 | #85 su 45, 000 | 46 verso #81 | 45 | #85 su 46, 111 / CID di 45 su 47, 000 | `retiredReturn46` e `rowModelReplacement` |
+| D-138 e D-139 | #85 su 45, 000 | 46 verso #81 | 45 | #87 su 46, 111 / CID #85 di 45 su 47, 000 | `retiredReturn46` e `rowModelReplacement` |
 
 Per D-136 provare gli ZIP esatti #81 e #85 sullo stesso PostgreSQL
 popolato. Dopo le migrazioni e le scritture di #85, riavviare #81
@@ -139,7 +139,7 @@ se manca la prova o se la testa firmata, il CID e l'archivio divergono.
    | `inputs`, `metadata` | Due binding `path`, `sha256` per `inputs.json` e `metadata.json` in `semantic-t2-N` nella custodia del sito di `N-1` |
 
 2. Eseguire il render sopra. Fornire i quattro commit di artefatto
-   issue/upgrade di `N+1` e `N+2`. Salvo D-138, per `N+1` verificare identità dei byte e
+   issue/upgrade di `N+1` e `N+2`. Salvo il ritiro 46 di D-138 e D-139, per `N+1` verificare identità dei byte e
    del commit sorgente e riusare i generici start, stop e probe. Per
    `N+2` aggiungere anche i generici. Verificare il manifest della consegna.
 3. Allineare `baseAuthorization` a `N`, `baseInputs` e la sonda C allo
@@ -163,10 +163,10 @@ se manca la prova o se la testa firmata, il CID e l'archivio divergono.
    nuova release usa `N+2`. Una reinstallazione conserva le prove
    storiche senza richiedere che le posizioni già emesse siano libere.
 
-### D-138 · Un solo cambio di configurazione su #85
+### D-139 · Andata 46 su #87 e ritorno 47 su #85
 
-Usare la variante C/A1 del [progetto](design/SEMANTIC_ROW_MODEL_SWITCHES.md).
-La sequenza a tre passi resta una proposta storica. La testa attesa è
+D-139 aggiorna l'immagine prevista da D-138. Il [progetto](design/SEMANTIC_ROW_MODEL_SWITCHES.md)
+conserva le alternative storiche. La testa attesa è
 `OPERATE 45`. Confermare che sia la stessa andata chiusa in `completed-forward`,
 con profilo del supervisor, CID vivo, immagine e digest coincidenti. Niente
 adozione, lease G3 o riuso di versioni emesse in questa finestra.
@@ -178,25 +178,48 @@ callback. Confermare catalogo, manifest, release, mirror, epoch, generation,
 tenant, IAM, recovery trusted e chiave CSV comune RO distinta da #317, su
 tutte le repliche. Bloccare la finestra se occorrono altri cambi al frame.
 
+**Trasporto della 46.** Conservare il profilo storico #85. Ottenere dalla CI
+di `GioNob/ouf-semantic-registry` PR #87 i pin completi dell'artefatto
+`semantic-registry-governed-image-<runId>`. Il solo SHA breve della PR
+è insufficiente. Far rivedere il JSON di `nextSuccessorImage.ci` con
+`repository`, `workflow` (`module-ci.yml`), `pullRequest` (87), `runId`,
+`runAttempt`, `artifactId`, `zipSha256`, `sourceCommit`, `sourceTree`,
+`imageName` (`ouf-semantic-registry`), `imageId` e `manifestSchema`
+(`ouf.semantic-tested-image.v1`). Nessun tag come riferimento Docker.
+
+Nel workflow `semantic-release-artifact-transport.yml` fornire quel solo
+oggetto in `row_model_ci` e gli stessi ID in `source_run` e `source_artifact`.
+L'input vuoto seleziona il profilo storico. Il trasporto impone il branch
+`sprint-05/task-78-semantic-avvio-sicuro`. Confrontare la ricevuta con
+i pin, il commit testato e l'albero, conservare lo ZIP originale per digest
+e verificare `imageId` fra le identità Docker/OCI verificate. A2 ripete
+i controlli di provenienza e legge lo ZIP dall'inbox. Prima del caricamento
+verifica anche il digest dell'archivio interno e l'identità dell'intero
+inventario Flyway con quello ammesso sulla 45, inclusi ordine e checksum.
+
 Il custode prepara `qualification.json` privato nella nuova `custody`.
-Usare solo digest SHA-256 esadecimali minuscoli. I primi quattro campi
-`sourceSha256`, `targetSha256`, `ciSha256`, `archiveSha256` coincidono con
-quelli del sito. I restanti quattro vincolano i rapporti verificati dal revisore.
+Copiare dal modello del sito gli ID `sourceImage`, `targetImage` e i sei
+digest `sourceSha256`, `targetSha256`, `sourceCiSha256`, `sourceArchiveSha256`,
+`ciSha256`, `archiveSha256`. Usare SHA-256 esadecimali minuscoli.
+I restanti quattro campi vincolano i rapporti verificati dal revisore.
 
 | Campo | Evidenza da controllare |
 |---|---|
 | `defaultsSha256` | Origine effettivamente 000, inclusi default #85 per gli assenti, opzioni Java, argomenti, JSON, file Spring e mount. Escludere override concorrenti. |
-| `startupSha256` | Avvio diretto 000 → 111, riavvio, catalogo assente o incoerente e outbox pendente. Nessuna callback prima della validazione locale, v1 invariato. |
-| `returnV32Sha256` | Nuova D-080 sullo stesso DB V32 popolato. Dopo scritture reali in 111 arrestare il candidato, ripristinare #85 in 000 e verificare storia, letture, scritture e retry. |
+| `startupSha256` | Avvio diretto #85 000 → #87 111 con l’immagine esatta della 46, riavvio, catalogo assente o incoerente e outbox pendente. Nessuna callback prima della validazione locale, v1 invariato. |
+| `returnV32Sha256` | Nuova D-080 sullo stesso DB V32 popolato. Dopo scritture reali di #87 in 111 arrestarlo e riavviare il CID #85 della 45 in 000. Verificare storia, letture, scritture, retry v1, assenza di callback e conservazione di outbox, revoche e checkpoint. |
 | `prerequisitesSha256` | Binding precedenti, quiescenza, prova di continuità, finestra sufficiente per il ritorno e review Deploy. |
 
 Conservare i rapporti con la ricevuta. Il codice controlla struttura,
 legami e digest della ricevuta. La valutazione dei risultati spetta agli
-owner. Se la prova di avvio fallisce restare sulla 45 e riaprire la decisione.
+owner. La CI di #87 e la D-080 storica non qualificano il ritorno 47.
+Aggiornare la prova D-080 per questa coppia esatta. Fino alla qualificazione,
+alla review Deploy e alle approvazioni D-072 restare sulla 45.
 
 **Profilo e sito.** Impostare `N=45` nella procedura di pin. Nella bozza
-privata conservare `semantic.reviewBatch` e la CI completa #85 della 45,
-aggiornare `predecessorMigrations` con il suo inventario esatto fino a V32 e
+privata conservare `semantic.reviewBatch`, impostare `nextSuccessorImage.ci`
+ai pin #87 e `migrationsField` a `flywayMigrations`. Copiare in
+`predecessorMigrations` l'inventario esatto di #85 fino a V32 e
 allineare la sonda all'indice di 45. Usare il sito con tutti i campi v2
 descritti sotto, schema `ouf.semantic-provider-r3-t2-book-site.v3` e un
 solo campo aggiuntivo `rowModel` con le seguenti chiavi obbligatorie.
@@ -208,14 +231,20 @@ solo campo aggiuntivo `rowModel` con le seguenti chiavi obbligatorie.
   Il pin riporta `after` in `semantic.rowModel`. Una tripla parziale,
   un no-op o un valore diverso da un booleano JSON fermano la preparazione.
 * Calcolare `sourceSha256` e `targetSha256` con `semantic_configuration`
-  sulla 45 e sulla sua copia modificando soltanto `Config.Env`. Sostituire
+  sulla 45 e sulla sua copia modificando soltanto `Config.Image` e `Config.Env`.
+  Usare l'ID #87 per `Config.Image`. In `Env` sostituire
   in posizione `OUF_SEM_ROW_MODEL_ENABLED`, `OUF_SEM_ROW_MODEL_REMOTE_ENABLED`
   e `OUF_SEM_ROW_MODEL_V2_ENABLED` con valori `true`, aggiungendo in questo
   ordine quelli assenti. Preservare il batch anche se assente, worker,
   provider e alias. Docker assegna le MAC. Fermarsi su ogni deriva del digest.
-* `ciSha256` è il digest del JSON canonico A2 di `nextSuccessorImage.ci`,
-  `archiveSha256` quello dell'archivio ammesso della 45. `qualificationSha256`
-  lega i byte di `qualification.json`.
+* `sourceImage` e `targetImage` sono gli ID distinti `sha256:…` di #85 e #87.
+  Il campo `image` del sito indica `targetImage`. `originalCid` resta quello della 45.
+* Ricavare `sourceCiSha256` e `sourceArchiveSha256` dal piano chiuso di 45.
+  Per la 46 usare `ciSha256` e `archiveSha256` dalla consegna #87.
+  Le impronte CI coprono il JSON canonico A2 di `ci` incluso `zipSha256`,
+  senza i campi di trasporto `sourceBranch` e `artifactPrefix`. Le impronte
+  di archivio coprono `image.tar.gz`. `qualificationSha256` lega i byte
+  di `qualification.json`.
 
 **Unico delta A2.** Dopo review generare i quattro wrapper 46/47 da una
 sola revisione, pubblicarli LF nella consegna separata e usare `--origin 45`
@@ -224,7 +253,9 @@ Conservare `releases["44"]`. Controllare nel manifest `semanticT2Retirement`
 e `rowModelReplacement` con entrambe le terne di pin precedenti e nuove,
 i due manifest e la famiglia `t2-release-45`. La prova rimane in
 `releases["45"]`. L'installer confronta i blob, il render e la consegna anche
-alla reinstallazione. Dopo l'apply A2 rileggere profilo e pin. La 46 verso
+alla reinstallazione. Ripetere il pin sul profilo risultante con identici
+commit, artefatti, binding e ricevuta restituisce lo stesso profilo.
+Dopo l'apply A2 rileggere profilo e pin. La 46 verso
 #81 è ritirata. Un futuro ritorno a #81 richiede nuova consegna e nuova D-080.
 
 **Esecuzione e arresto.** Seguire la [procedura §4](PROCEDURE_RILASCIO.md)
@@ -269,7 +300,7 @@ al booleano desiderato.
 ```
 
 Il preflight segnala `SEMANTIC_REVIEW_BATCH_NOT_CONFIGURED` se manca il
-parametro. Nei rilasci ordinari il lotto è allora spento. In D-138 resta invariato. Controllare `reviewBatch`
+parametro. Nei rilasci ordinari il lotto è allora spento. In D-139 resta invariato. Controllare `reviewBatch`
 nel piano e `OUF_SEM_REVIEW_BATCH_ENABLED` in `request.Env` prima
 dell'apply. L'impronta R3 della configurazione Semantic comprende
 `Config.Env` e la verifica al gate confronta l'ambiente risultante con
@@ -281,8 +312,8 @@ il CREATE approvato. Il ritorno usa il CID e l'ambiente originali.
    generazione applicativa. Confermare la coppia disponibile con gli owner
    adapter e quota, l'immagine ammessa dal profilo `nextSuccessorImage`,
    la compatibilità Flyway e il tempo di ritorno.
-2. Preparare il sito privato con schema
-   `ouf.semantic-provider-r3-t2-book-site.v2`, in custodia root.
+2. Preparare il sito privato in custodia root con schema
+   `ouf.semantic-provider-r3-t2-book-site.v2` oppure v3 per D-139.
    `baseInputs` lega l'indice dell'origine e `baseAuthorization` i
    byte della sua autorizzazione. `originalCid` è il CID integrale del
    Semantic in esercizio. `image` è l'ID immagine ammesso. Completano

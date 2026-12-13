@@ -1499,3 +1499,13 @@ identità Docker e OCI e inventari SQL dei JAR contro i sorgenti.
 Le prove unitarie usano tracce sintetiche. Restano da acquisire esito
 del [dispatch](PROCEDURE_RILASCIO.md#semantic-t2--dispatch-d-080-prima-del-ritiro-della-45)
 e review DBA/owner per D-136. Nessuna modifica al sito.
+
+## 13 dicembre 2026 · Sprint 05 · Task 77b · D-139
+
+Il [book Semantic](OUF_SEMANTIC_T2_RELEASE_ANY_ORIGIN.md#d-139--andata-46-su-87-e-ritorno-47-su-85)
+lega la 46 all'artefatto CI #87 con 111 e la 47 al CID #85 della 45
+con ENV originale. Verificati offline composizione, trasporto sintetico,
+identità delle migrazioni e ritiro ripetibile della riserva verso #81.
+I quattro scostamenti delle righe protette sono presenti anche a 8773e29f.
+Nessuna operazione sul sito. Restano qualificazione esatta e D-080 su V32,
+review Deploy e approvazioni D-072.

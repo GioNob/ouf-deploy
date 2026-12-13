@@ -1,5 +1,16 @@
 # Stato corrente OUF
 
+## Sprint 05 · Task 77b · Semantic R3 D-139
+
+[Book 46/47](OUF_SEMANTIC_T2_RELEASE_ANY_ORIGIN.md#d-139--andata-46-su-87-e-ritorno-47-su-85)
+e prove offline per #85 000 → #87 111 → CID #85 della 45 in 000.
+Il ritiro della riserva verso #81 è previsto nel delta A2. Nessun apply.
+Restare sulla 45 fino ai pin completi del trasporto, alla qualificazione
+dell'immagine esatta, alla nuova D-080 con scritture #87 e ritorno del CID
+#85 su V32, alla review Deploy e alle approvazioni D-072.
+Il controllo delle righe protette richiede una baseline approvata per
+i quattro file di 77a e 77b. I riferimenti storici restano invariati.
+
 ## Sprint 05 · Task 53 · Semantic T2 e D-136
 
 [Procedura di ritiro](OUF_SEMANTIC_T2_RELEASE_ANY_ORIGIN.md#ritirare-il-ritorno-precedente).

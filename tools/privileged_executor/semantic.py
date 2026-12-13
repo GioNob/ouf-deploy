@@ -97,7 +97,10 @@ def prepare(old, profile, successor_image=None, image_config=None, *, worker_ena
         configure_environment(env, keys, review_batch, image_config if successor_image is not None else None)
     else:
         flags = row_profile({"semantic": {"rowModel": row_model}}, need)
-        need(worker_enabled and flags["enabled"] and successor_image in (None, old["Image"]), ROW_DRIFT)
+        need(worker_enabled and flags["enabled"] and cfg["Image"] == old["Image"]
+             and isinstance(successor_image, str) and successor_image.startswith("sha256:")
+             and hex64(successor_image[7:]) and successor_image != old["Image"], ROW_DRIFT)
+        expected["Config"]["Image"] = successor_image
         if review_batch is not None:
             need(REVIEW_BATCH + "=" + str(review_batch).lower() in env, ROW_DRIFT)
         cfg["Env"], _ = row_environment(env, need)

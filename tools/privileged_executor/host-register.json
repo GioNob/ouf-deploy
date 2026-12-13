@@ -47,14 +47,14 @@
     },
     {
       "id": "deploy.a2.semantic-row-model",
-      "version": 1,
+      "version": 2,
       "owner": "ouf-deploy",
-      "archive": "Profilo A2 semantic.rowModel e reviewBatch, releases 44 e 45, retiredReturn46, prova rowModelReplacement, manifest, quattro wrapper, sito v3 e custodia R3 con qualifiche e ricevute.",
+      "archive": "Profilo A2 semantic.rowModel e reviewBatch, releases 44 e 45, retiredReturn46, prova rowModelReplacement, manifest, quattro wrapper, sito v3 e custodia R3 con qualifiche, ricevute di trasporto, pin CI e ZIP di #85 e #87.",
       "class": "configurazione",
       "secrets": true,
       "capture": "Cifrare sotto lock profilo, pin storici e nuovi, indici, journal, prove D-080 e di avvio, ricevute issue e catena firmata. Custodire le chiavi separatamente.",
       "restore": "Ripristinare la storia privata dopo codice e ZIP. Verificare hash, CID, profili e testa effettiva prima della ripresa approvata. Non riemettere sequenze.",
-      "test": "Verificare i pin al secondo install, il rifiuto della riserva ritirata e il ritorno 47 al frame 45 su V32."
+      "test": "Verificare i pin al secondo install, il rifiuto della riserva ritirata e il ritorno 47 da #87 al CID e frame #85 della 45 su V32."
     },
     {
       "id": "deploy.a2.successor-image",

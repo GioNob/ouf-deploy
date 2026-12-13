@@ -491,7 +491,9 @@ class AnyOrigin(unittest.TestCase):
         env = ['KEEP=yes', 'OUF_SEM_ROW_MODEL_REMOTE_ENABLED=false']
         old = dict(Id='a'*64, Image=image, Config=dict(Hostname='fixture', Env=env),
                    HostConfig={}, NetworkSettings={'Networks': {}}, Mounts=[], Path='gate', Args=[])
-        target = {**old, 'Config': dict(Hostname='fixture', Env=[
+        new = 'sha256:' + '8'*64
+        old['Config']['Image'] = image
+        target = {**old, 'Image': new, 'Config': dict(Image=new, Hostname='fixture', Env=[
             'KEEP=yes', 'OUF_SEM_ROW_MODEL_REMOTE_ENABLED=true',
             'OUF_SEM_ROW_MODEL_ENABLED=true', 'OUF_SEM_ROW_MODEL_V2_ENABLED=true'])}
         original = dict(image=image, configurationSha256=T2.S.semantic_configuration(old))
@@ -499,13 +501,15 @@ class AnyOrigin(unittest.TestCase):
         model = dict(operation='rowModel', origin=45, forward=46, **{'return': 47},
                      before=dict.fromkeys(on, False), after=on, present=dict(on, enabled=False, v2Enabled=False),
                      sourceSha256=original['configurationSha256'], targetSha256=T2.S.semantic_configuration(target),
+                     sourceImage=image, targetImage=new, sourceCiSha256='1'*64, sourceArchiveSha256='2'*64,
                      ciSha256='4'*64, archiveSha256='5'*64, qualificationSha256='6'*64)
         T2.check_row_frame(old, original, model)
-        for drift in (dict(present=on), dict(targetSha256='7'*64), dict(after=dict(on, v2Enabled=False))):
+        for drift in (dict(targetImage=image), dict(targetImage='tag:latest'),
+                      dict(present=on), dict(targetSha256='7'*64), dict(after=dict(on, v2Enabled=False))):
             with self.assertRaises(T2.A.OperationDenied):
                 T2.check_row_frame(old, original, {**model, **drift})
         with self.assertRaisesRegex(T2.A.OperationDenied, T2.PEER):
-            T2.check_profile(original, dict(original, configurationSha256=model['targetSha256']), returning=False)
+            T2.check_profile(original, dict(original, configurationSha256=model['targetSha256']), returning=False, model=model)
 
     def test_row_model_signed_pair(self):
         base, retained = list(self.publications())[-1]
@@ -516,11 +520,13 @@ class AnyOrigin(unittest.TestCase):
             files = inputs["files"]
             selection = C.document(files[T2.INPUT])
             old = selection["originalProfile"]
-            target = {**old, "configurationSha256": "7"*64}
+            target = {**old, "image": "sha256:"+"7"*64, "configurationSha256": "7"*64}
             on = dict(enabled=True, remoteEnabled=True, v2Enabled=True)
             model = dict(operation="rowModel", origin=45, forward=46, **{"return": 47},
                          before=dict.fromkeys(on, False), after=on, present=dict.fromkeys(on, False),
                          sourceSha256=old["configurationSha256"], targetSha256=target["configurationSha256"],
+                         sourceImage=old["image"], targetImage=target["image"],
+                         sourceCiSha256="1"*64, sourceArchiveSha256="2"*64,
                          ciSha256="4"*64, archiveSha256="5"*64, qualificationSha256="6"*64)
             selection.update(schema=T2.ROW_RELEASE, rowModel=model, siteSha256="8"*64,
                              direction="return" if forward else "forward", forwardProfile=target if forward else None)
@@ -530,15 +536,23 @@ class AnyOrigin(unittest.TestCase):
         inputs = select()
         chosen = C.document(inputs["files"][T2.INPUT])
         site = dict(schema=self.book["ROW_SITE"], originalCid=chosen["originalCid"],
-                    rowModel=chosen["rowModel"], image=chosen["originalProfile"]["image"])
+                    rowModel=chosen["rowModel"], image=chosen["rowModel"]["targetImage"])
         self.book["check_selection"](site, chosen["siteSha256"], chosen)
         with self.assertRaises(T2.A.OperationDenied):
             self.book["check_selection"](site, "9"*64, chosen)
         for edit in (dict(direction="return"), dict(selectedCid=chosen["originalCid"]), dict(sequence=48)):
             with self.assertRaises(T2.A.OperationDenied):
                 T2.selection(C.canonical({**chosen, **edit}), C.document)
+        with self.assertRaises(T2.A.OperationDenied):
+            self.book["check_selection"](dict(site, image=chosen["originalProfile"]["image"]), chosen["siteSha256"], chosen)
         forward = self.issue(inputs, origin)
         back = self.issue(select(forward), forward)
+        for prior, data in ((origin, select()), (forward, select(forward))):
+            files = data["files"]
+            profile = C.document(files["semanticProfile"])
+            files["semanticProfile"] = C.canonical(dict(profile, image="sha256:"+"9"*64))
+            with self.assertRaises(T2.A.OperationDenied):
+                self.issue(data, prior)
         self.assertEqual(origin["documents"]["versions/45/" + T2.SOUTHBOUND],
                          back["documents"]["versions/47/" + T2.SOUTHBOUND])
         for prior, data in ((origin, inputs), (forward, select(forward))):

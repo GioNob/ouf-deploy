@@ -9,6 +9,7 @@ from test_module_release import ROOT, TESTED, artifact, sha
 from module_release import transport
 from module_release.contract import Held
 from store import Journal
+import mandate
 from successor_image import admit
 
 
@@ -91,6 +92,48 @@ class SemanticTransport(unittest.TestCase):
             result = admit(dict(successorImage=spec, socket="fixture"), Journal(self.root / "run"), self.api.__getitem__)
             engine.return_value.load.assert_called_once()
         self.assertEqual(result["newMigrations"], MIGRATIONS)
+
+    def test_row_model_87_pins_transport_and_admission_before_load(self):
+        from tools.semantic_row_transport import ROW_BRANCH, row_transport_profile
+        self.run["head_branch"] = ROW_BRANCH
+        self.run["pull_requests"] = [{"number": 87, "head": {"sha": HEAD, "ref": ROW_BRANCH}}]
+        pins = dict(self.profile["ci"], pullRequest=87, runId=RUN, runAttempt=2, artifactId=ARTIFACT,
+                    zipSha256=self.zip.stem, imageId=self.target_id)
+        del pins["artifactPrefix"]
+        for changes in (dict(pullRequest=85), dict(repository="fixture/ouf-semantic-registry"), dict(tag="latest")):
+            with self.assertRaises(ValueError):
+                row_transport_profile(json.dumps(dict(pins, **changes)))
+        self.profile = row_transport_profile(json.dumps(pins))
+        ci = self.profile["ci"]
+        self.assertEqual(ci["sourceBranch"], ROW_BRANCH)
+        for changes in (dict(zipSha256="e"*64), dict(runAttempt=1), dict(imageId="sha256:"+"f"*64)):
+            with patch.dict(ci, changes), self.assertRaises(Held):
+                self.deliver()
+            self.assertFalse(list(self.inbox.iterdir()))
+        receipt = self.deliver()
+        self.assertIn(self.target_id, receipt["verifiedImageIds"])
+        self.assertEqual(pins, {k: ci[k] for k in pins})
+        spec = dict(ci=pins, inbox=str(self.inbox), migrationsField="flywayMigrations", predecessorMigrations=MIGRATIONS)
+        cfg = dict(successorImage=spec, socket="fixture")
+        archive = receipt["archiveSha256"]
+        with patch("store.sync_dir"), patch("successor_image.Docker") as engine:
+            journal = Journal(self.root / "run")
+            def check(expected=archive):
+                return admit(cfg, journal, self.api.__getitem__, row_archive=expected)
+            with patch.dict(self.run["pull_requests"][0]["head"], ref="other"), self.assertRaises(mandate.Held):
+                check()
+            with patch.dict(pins, zipSha256="3"*64), self.assertRaises(mandate.Held):
+                check()
+            with self.assertRaises(mandate.Held):
+                check("4"*64)
+            with patch.dict(spec, predecessorMigrations=[]), self.assertRaises(mandate.Held):
+                check()
+            engine.return_value.load.assert_not_called()
+            engine.return_value.load.return_value = self.target_id
+            result = check()
+            self.assertEqual(result["newMigrations"], [])
+            self.assertEqual(result["archiveSha256"], archive)
+            engine.return_value.load.assert_called_once()
 
     def test_refuses_unrelated_heads_trees_and_old_attempt_before_publication(self):
         for obj, changes, error in (

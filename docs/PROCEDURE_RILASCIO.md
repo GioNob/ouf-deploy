@@ -863,6 +863,21 @@ L'andata porta #85 sulla 45. Dopo firma e installazione, il ritorno
 autorizzato ripristina #81 sulla 46 con V32 conservata. Se la testa
 cambia o una posizione risulta occupata, fermarsi e ripianificare.
 
+#### Semantic T2 · D-139 dopo la 45
+
+Prima del ritiro della riserva 46 verso #81 seguire il
+[book D-139](OUF_SEMANTIC_T2_RELEASE_ANY_ORIGIN.md#d-139--andata-46-su-87-e-ritorno-47-su-85).
+Per il solo trasporto di #87 aggiungere al comando Semantic qui sotto
+`-f row_model_ci="$reviewed_ci_json"` con l'oggetto CI completo della 46
+e usare gli stessi ID di run e artefatto. Conservare separatamente lo ZIP #85.
+La D-080 di D-136 documentata più avanti copre una coppia diversa.
+Qualificare avvio e ritorno #85 000 → #87 111 → CID #85 000 su V32
+popolata. In assenza di prove e approvazioni restare sulla 45.
+
+Dopo il ritiro approvato con `--origin 45 --retire-return "$retirement_evidence"`,
+la 46 porta #87 con i tre interruttori accesi. La 47 riavvia il CID della
+45 col suo ambiente originale. Nessuna migrazione o retrocessione SQL.
+
 #### Approvazioni e comandi di rilascio
 
 Prima di approvare `apply` del cutover, confrontare `r3Window.sha256` nel plan custodito dall’esecutore con il digest approvato. Il guard di `migrate` rilegge la finestra, la confronta con quella del plan e ne verifica la validità immediatamente prima di inviare ogni `COMMIT` SQL (D-108). Un `COMMIT` inviato in tempo può completarsi dopo la scadenza. [Guard del cutover](../tools/privileged_executor/pipeline.py) · [Controllo prima del COMMIT](../tools/privileged_executor/semantic_database.py)
