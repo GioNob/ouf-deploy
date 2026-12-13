@@ -11,6 +11,128 @@ OCCUPIED = "SEMANTIC_T2_RELEASE_BOOK_OCCUPIED"
 HISTORY = "SEMANTIC_T2_RETIREMENT_HISTORY_DRIFT"
 
 
+ROW_SITE = "ouf.semantic-provider-r3-t2-book-site.v3"
+ROW_FIELDS = ("enabled", "remoteEnabled", "v2Enabled")
+ROW_KEYS = tuple("OUF_SEM_ROW_MODEL_" + suffix for suffix in ("ENABLED", "REMOTE_ENABLED", "V2_ENABLED"))
+ROW_DRIFT = "SEMANTIC_ROW_MODEL_DRIFT"
+
+
+def unique(pairs):
+    value = dict(pairs)
+    if len(value) != len(pairs):
+        raise ValueError("DUPLICATE_PROFILE_KEY")
+    return value
+
+
+def triple(value):
+    return (type(value) is dict and value.keys() == set(ROW_FIELDS)
+            and all(type(v) is bool for v in value.values()))
+
+
+def row_profile(cfg, check):
+    semantic = cfg.get("semantic", {})
+    check(type(semantic) is dict and semantic.keys() <= {"reviewBatch", "rowModel"}, "SEMANTIC_REVIEW_BATCH_PROFILE")
+    if "rowModel" in semantic:
+        model = semantic["rowModel"]
+        check(triple(model) and len(set(model.values())) == 1, ROW_DRIFT)
+        return model
+
+
+def row_commitment(model, check):
+    hashes = {"sourceSha256", "targetSha256", "ciSha256", "archiveSha256", "qualificationSha256"}
+    check(type(model) is dict and model.keys() == hashes | {
+        "operation", "origin", "forward", "return", "before", "after", "present"}
+        and model["operation"] == "rowModel"
+        and all(type(model[k]) is int and model[k] == n for k, n in
+                (("origin", 45), ("forward", 46), ("return", 47)))
+        and all(triple(model[k]) for k in ("before", "after", "present"))
+        and not any(model["before"].values()) and all(model["after"].values())
+        and all(type(model[k]) is str and re.fullmatch("[0-9a-f]{64}", model[k]) for k in hashes)
+        and model["sourceSha256"] != model["targetSha256"], ROW_DRIFT)
+
+
+def row_environment(env, check, *, defaults=False):
+    """Derive 111 from a qualified 000. Absence and explicit false remain distinguishable."""
+    result = list(env)
+    seen = set()
+    for pos, entry in enumerate(env):
+        key, sep, value = entry.partition("=")
+        normalized = re.sub("[^A-Z0-9]", "", key.upper())
+        check(sep and key and key not in seen, ROW_DRIFT)
+        seen.add(key)
+        if key in ROW_KEYS:
+            check(value == "false", ROW_DRIFT)
+            result[pos] = key + "=true"
+        else:
+            check(normalized not in {"SPRINGAPPLICATIONJSON", "JAVATOOLOPTIONS", "JDKJAVAOPTIONS",
+                                     "JAVAOPTIONS", "JAVAOPTS"}
+                  and not normalized.startswith("SPRINGCONFIG")
+                  and not any(normalized == prefix + field.upper() for field in ROW_FIELDS
+                              for prefix in ("OUFSEMROWMODEL", "OUFSEMANTICROWMODEL")), ROW_DRIFT)
+    present = dict(zip(ROW_FIELDS, (key in seen for key in ROW_KEYS)))
+    if not defaults:
+        result.extend(key + "=true" for key in ROW_KEYS if key not in seen)
+    return result, present
+
+
+def qualification(raw, model, check):
+    shared = {"sourceSha256", "targetSha256", "ciSha256", "archiveSha256"}
+    reports = {"defaultsSha256", "startupSha256", "returnV32Sha256", "prerequisitesSha256"}
+    check(hashlib.sha256(raw).hexdigest() == model["qualificationSha256"], ROW_DRIFT)
+    evidence = json.loads(raw, object_pairs_hook=unique)
+    check(type(evidence) is dict and evidence.keys() == shared | reports
+          and all(evidence[k] == model[k] for k in shared)
+          and all(type(evidence[k]) is str and re.fullmatch("[0-9a-f]{64}", evidence[k]) for k in reports),
+          ROW_DRIFT)
+
+
+def check_row_site(site, cfg, check):
+    model = site.get("rowModel")
+    row_commitment(model, check)
+    ci = cfg["nextSuccessorImage"]["ci"]
+    check(site.keys() == {"schema", "custody", "image", "rowModel", "baseAuthorization", "baseInputs",
+                          "originalCid", "authorityProfile", "wrapper", "docker", "systemctl"}
+          and site["schema"] == ROW_SITE and site["image"] == ci["imageId"]
+          and ci["pullRequest"] == 85 and digest(ci) == model["ciSha256"]
+          and row_profile(cfg, check) == model["after"]
+          and re.fullmatch("[0-9a-f]{64}", site["originalCid"]), ROW_DRIFT)
+
+
+def row_replacement(before, selected, books, old_books, blob, render, check):
+    """Prove both displaced pins and the entire newly sealed pair."""
+    def manifest(release):
+        return hashlib.sha256((Path(release["delivery"]) / "SHA256SUMS").read_bytes()).hexdigest()
+
+    old_manifest, new_manifest = manifest(old_books), manifest(books)
+    check(old_manifest != new_manifest, HISTORY)
+    roles = ("issue-46", "upgrade-46")
+    source = selected["issue-46"]["sourceCommit"]
+    check(re.fullmatch("[0-9a-f]{40}", source) and source != "0"*40, HISTORY)
+    wrappers, delivery = render(source)
+    for name, raw in delivery.items():
+        check((Path(books["delivery"]) / name).read_bytes() == raw, HISTORY)
+    saved = {}
+    for role in roles:
+        op = role.split("-")[0]
+        pin = saved[role] = {k: v for k, v in before[role].items() if k != "path"}
+        check(pin.keys() == {"artifactCommit", "sourceCommit", "sha256"}
+              and all(re.fullmatch("[0-9a-f]{40}", pin[k]) for k in ("artifactCommit", "sourceCommit"))
+              and source != pin["sourceCommit"], HISTORY)
+        raw = blob(pin["artifactCommit"], f"ops/vps/r3-{op}-v46.sh")
+        check(hashlib.sha256(raw).hexdigest() == pin["sha256"]
+              and re.findall(rb"^C=([0-9a-f]{40})$", raw, re.M) == [pin["sourceCommit"].encode()]
+              and re.findall(rb"^manifest=([0-9a-f]{64})$", raw, re.M) == [old_manifest.encode()], HISTORY)
+        for version in (46, 47):
+            name = f"r3-{op}-v{version}.sh"
+            new = selected[f"{op}-{version}"]
+            check(new["sourceCommit"] == source and re.fullmatch("[0-9a-f]{40}", new["artifactCommit"]), HISTORY)
+            wrapper = blob(new["artifactCommit"], "ops/vps/" + name)
+            check(wrapper == wrappers[name] and hashlib.sha256(wrapper).hexdigest() == new["sha256"]
+                  and re.findall(rb"^manifest=([0-9a-f]{64})$", wrapper, re.M) == [new_manifest.encode()], HISTORY)
+    return {"before": saved, "after": {role: dict(selected[role]) for role in roles},
+            "oldManifest": old_manifest, "newManifest": new_manifest, "family": "t2-release-45"}
+
+
 def retirements(base):
     """Index the #309 evidence keys by completed issuance N (41 < N <= MAX_CHAIN - 2)."""
     return {n: base[f"retiredReturn{n + 1}"] for n in range(42, 255)
@@ -60,8 +182,12 @@ def validate_issuance(cfg, previous, state, check, safe, book_file, n, evidence,
         role = f"{op}-{n}"
         pin = previous["runbooks"].get(role)
         check(pin and cfg["runbooks"].get(role) == {k: v for k, v in pin.items() if k != "path"}, HISTORY)
+    replacement = releases[retained].get("rowModelReplacement")
     for op in ("issue", "upgrade"):
         role = f"{op}-{n + 1}"
+        if replacement is not None:
+            check(n == 45 and cfg["runbooks"][role] == replacement["after"][role], HISTORY)
+            continue
         check(role in cfg["runbooks"] and role in previous["runbooks"]
               and all(cfg["runbooks"][role][key] == previous["runbooks"][role][key]
                       for key in ("sha256", "sourceCommit")), HISTORY)
@@ -91,6 +217,17 @@ def validate_issuance(cfg, previous, state, check, safe, book_file, n, evidence,
           and signature and hashlib.sha256(signature).hexdigest() == evidence["signatureSha256"]
           and new_site["baseAuthorization"] == authorization
           and new_site["baseInputs"] == evidence["inputs"], HISTORY)
+    if replacement is not None:
+        check(cfg.get("semantic", {}).get("reviewBatch") == previous.get("semantic", {}).get("reviewBatch"), HISTORY)
+        for op in ("start", "stop", "probe"):
+            role = f"{op}-46"
+            check(cfg["runbooks"][role] == {k: v for k, v in previous["runbooks"][role].items()
+                                            if k != "path"}, HISTORY)
+        custody = Path(new_site["custody"])
+        check(custody.is_absolute() and custody != Path(old_site["custody"]), HISTORY)
+        qualification(private_file(custody / "qualification.json", check, safe), new_site["rowModel"], check)
+        if fresh:
+            check(not any(os.path.lexists(custody / f"semantic-t2-{v}") for v in (46, 47)), OCCUPIED)
     if not fresh:
         return
 
@@ -110,7 +247,14 @@ def validate_issuance(cfg, previous, state, check, safe, book_file, n, evidence,
     check({path.name for path in chain.iterdir()} == {
         f"{v}.{suffix}" for v in range(1, n + 1) for suffix in ("json", "signature.json")
     }, HISTORY)
-    validate_completed_forward(state, evidence, check, safe, n)
+    plan, stage = validate_completed_forward(state, evidence, check, safe, n)
+    if replacement is not None:
+        image = plan["successorImage"]
+        spec = cfg["nextSuccessorImage"]
+        check(stage["cid"] == new_site["originalCid"] and stage["profile"]["image"] == new_site["image"]
+              and stage["profile"]["configurationSha256"] == new_site["rowModel"]["sourceSha256"]
+              and image["ci"] == spec["ci"] and image["migrations"] == spec["predecessorMigrations"]
+              and image["archiveSha256"] == new_site["rowModel"]["archiveSha256"], HISTORY)
 
 
 def validate_completed_forward(state, evidence, check, safe, n):
@@ -142,13 +286,14 @@ def validate_completed_forward(state, evidence, check, safe, n):
           and issue["payload"]["sequence"] == n and issue["payloadSha256"] == evidence["authorizationSha256"]
           and document(issuing / "sign.review")["request"]["digest"] == stamp
           and document(issuing / "issue.claim") == {"parent": digest(stage), "plan": stamp}, HISTORY)
+    return plan, stage
 
 
 def validate(cfg, roles, last, stamps, families, manifests, check, safe, book_file, delivery_pin, root, existing):
     wait = cfg.get("r3RenewalWaitSeconds", 15)
     check(type(wait) is int and 1 <= wait <= 60, "R3_RENEWAL_WAIT_PROFILE")
     semantic = cfg.get("semantic", {})
-    check(type(semantic) is dict and semantic.keys() <= {"reviewBatch"}, "SEMANTIC_REVIEW_BATCH_PROFILE")
+    row_profile(cfg, check)
     if "reviewBatch" in semantic:
         batch = semantic["reviewBatch"]
         check(type(batch) is dict and batch.keys() == {"enabled"} and type(batch["enabled"]) is bool,
@@ -170,16 +315,21 @@ def validate(cfg, roles, last, stamps, families, manifests, check, safe, book_fi
     if quota_window:
         reserved.update((43, 44))
     release_images = {}
+    row_release = False
     release_versions = set()
     for origin, books in releases.items():
         check(re.fullmatch(r"[1-9][0-9]{1,2}", origin) and 40 < int(origin) <= last - 2
               and isinstance(books, dict)
-              and set(books) == {"site", "python", "delivery", "d042", "volatileSource"},
+              and set(books) - {"rowModelReplacement"} == {"site", "python", "delivery", "d042", "volatileSource"},
               "SEMANTIC_T2_RELEASE_PROFILE")
         for name in ("site", "python", "d042"):
             book_file(books[name], "SEMANTIC_T2_BOOK_BINDING")
-        site = json.loads(Path(books["site"]["path"]).read_bytes())
-        check(site["schema"] == "ouf.semantic-provider-r3-t2-book-site.v2"
+        site = json.loads(Path(books["site"]["path"]).read_bytes(), object_pairs_hook=unique)
+        if "rowModelReplacement" in books:
+            check(origin == "45" and 45 in retired and type(books["rowModelReplacement"]) is dict, HISTORY)
+            check_row_site(site, cfg, check)
+            row_release = True
+        check(site["schema"] == (ROW_SITE if "rowModelReplacement" in books else "ouf.semantic-provider-r3-t2-book-site.v2")
               and re.fullmatch(r"sha256:[0-9a-f]{64}", site["image"]),
               "SEMANTIC_T2_RELEASE_SITE_DRIFT")
         release_images[int(origin)] = site["image"]
@@ -198,11 +348,14 @@ def validate(cfg, roles, last, stamps, families, manifests, check, safe, book_fi
               and (not quota_window or min(pair) > legacy_last), OCCUPIED)
         families.update(dict.fromkeys(pair, family))
         release_versions.update(pair)
+    check(row_release == ("rowModel" in semantic), ROW_DRIFT)
+    if row_release:
+        check(max(release_images) == 45 and release_images[44] == release_images[45], ROW_DRIFT)
     if release_images:
         check(release_images[max(release_images)] == cfg["nextSuccessorImage"]["ci"]["imageId"],
               "SEMANTIC_T2_RELEASE_SITE_DRIFT")
     installed = root / "profile.json"
-    previous = json.loads(installed.read_bytes()) if existing(installed) else {}
+    previous = json.loads(installed.read_bytes(), object_pairs_hook=unique) if existing(installed) else {}
     validate_retirement(cfg, previous, root / "state", check, safe, book_file)
     return legacy_last, release_versions
 
@@ -231,6 +384,9 @@ def review_profile_transition(spec, profile, previous, current, installation_loc
         "vacant": [n + 1, n + 2],
         "activeRun": False,
     }
+    replacement = after["releases"][str(n)].get("rowModelReplacement")
+    if replacement:
+        spec[str(profile)]["semanticT2Retirement"]["rowModelReplacement"] = replacement
     if qualify is not None:
         try:
             with installation_lock(nonblocking=True):

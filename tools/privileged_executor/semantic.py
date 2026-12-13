@@ -17,6 +17,7 @@ from semantic_identity_v25 import semantic_configuration
 from mandate import Held, canonical, hex64, need
 from module_release.docker import Docker
 from module_release.frame import merge_image
+from semantic_t2_install_books import ROW_DRIFT, row_environment, row_profile
 
 WORKER = "OUF_DISCOVERY_WORKER_ENABLED"
 PROVIDER = "OUF_SCHEMA_GOV_ENABLED"
@@ -79,7 +80,7 @@ def check_compatibility(cfg, old, dns):
             need(not uses_omitted_host(admin.list_resources(kind)), "SEMANTIC_DNS_COMPATIBILITY_INCOMPLETE")
 
 
-def prepare(old, profile, successor_image=None, image_config=None, *, worker_enabled=False, dns=None, review_batch=None):
+def prepare(old, profile, successor_image=None, image_config=None, *, worker_enabled=False, dns=None, review_batch=None, row_model=None):
     cfg, host = copy.deepcopy(old["Config"]), copy.deepcopy(old["HostConfig"])
     need(old["Image"] == profile["image"] and semantic_configuration(old) == profile["configurationSha256"]
          and old["Name"] == "/" + profile["containerName"], "BASELINE_DRIFT")
@@ -92,13 +93,26 @@ def prepare(old, profile, successor_image=None, image_config=None, *, worker_ena
          "/app/application.jar"] and cfg["User"] == "10001:10001" and not host["AutoRemove"]
          and host["RestartPolicy"]["Name"] == "no" and not host["Privileged"], "GATED_BASELINE")
     expected = copy.deepcopy(old)
-    configure_environment(env, keys, review_batch, image_config if successor_image is not None else None)
+    if row_model is None:
+        configure_environment(env, keys, review_batch, image_config if successor_image is not None else None)
+    else:
+        flags = row_profile({"semantic": {"rowModel": row_model}}, need)
+        need(worker_enabled and flags["enabled"] and successor_image in (None, old["Image"]), ROW_DRIFT)
+        if review_batch is not None:
+            need(REVIEW_BATCH + "=" + str(review_batch).lower() in env, ROW_DRIFT)
+        cfg["Env"], _ = row_environment(env, need)
+        expected["Config"]["Env"] = list(cfg["Env"])
     if successor_image is not None:
         # The request always carries the gate Entrypoint, so the daemon ignores the image's own.
         need(isinstance(image_config, dict), "IMAGE_CONFIG_REQUIRED")
+        if row_model is not None:
+            row_environment(image_config.get("Env") or [], need, defaults=True)
         merge_image(cfg, image_config)
         cfg["Image"] = successor_image
         profile = {**profile, "image": successor_image}
+    if row_model is not None:
+        need(cfg == expected["Config"], ROW_DRIFT)
+        expected_digest = semantic_configuration(expected)
     expected["Config"] = copy.deepcopy(cfg)
     cfg.pop("MacAddress", None)
     if cfg["Hostname"] == old["Id"][:12]:
@@ -135,7 +149,10 @@ def prepare(old, profile, successor_image=None, image_config=None, *, worker_ena
         need(m["Type"] in ("volume", "bind") and declared.get(m["Destination"]) == (m["Type"], src),
              "EXPLICIT_MOUNT_REQUIRED")
     request = {**cfg, "HostConfig": host, "NetworkingConfig": networking}
-    return request, {**profile, "configurationSha256": semantic_configuration(expected)}
+    target = semantic_configuration(expected)
+    if row_model is not None:
+        need(target == expected_digest and target != profile["configurationSha256"], ROW_DRIFT)
+    return request, {**profile, "configurationSha256": target}
 
 
 def profile_template(old):
@@ -173,7 +190,10 @@ def allocated_profile(plan, cid):
             if plan["old"][:12] not in (ep["Aliases"] or []):
                 names.discard(plan["old"][:12])
             ep["DNSNames"] = sorted(names | {cid[:12]})
-    return {**plan["target"], "configurationSha256": semantic_configuration(expected)}
+    stamp = semantic_configuration(expected)
+    if "rowModel" in plan:
+        need(stamp == plan["rowModel"]["targetSha256"] == plan["target"]["configurationSha256"], ROW_DRIFT)
+    return {**plan["target"], "configurationSha256": stamp}
 
 
 def projected_aliases(original, requested, old, cid, name, hostname):
@@ -367,9 +387,13 @@ def signal_once(engine, journal, cid, profile, generation, deadline=None, *, bef
 REVIEW_BATCH = "OUF_SEM_REVIEW_BATCH_ENABLED"
 
 
+def row_model(profile):
+    return row_profile(profile, need)
+
+
 def review_batch_enabled(profile):
     semantic = profile.get("semantic", {})
-    need(type(semantic) is dict and semantic.keys() <= {"reviewBatch"}, "SEMANTIC_REVIEW_BATCH_PROFILE")
+    row_model(profile)
     if "reviewBatch" not in semantic:
         return None
     batch = semantic["reviewBatch"]

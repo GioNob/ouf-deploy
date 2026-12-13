@@ -21,7 +21,7 @@ REPO = Path(__file__).resolve().parents[1]
 LIB = ("mandate", "store", "queue_inventory", "runbooks", "semantic", "ingress", "pipeline", "module_operation", "successor_image")
 LIB += ("gateway_policy", "gateway_bundle", "gateway_admin", "gateway_operation", "semantic_database", "module_receipt")
 LIB += ("semantic_dns_policy", "vertical_mock_admin", "source_api_quota", "r3_namespace_recovery")
-LIB += ("apisix_runtime_key",)
+LIB += ("apisix_runtime_key", "semantic_t2_install_books")
 MODELS = ("transition_journal", "gated_creation_plan", "gated_process_observation")
 QUOTA_DB_FIELDS = {"postgresCid": "postgresCid", "socket": "socket", "user": "adminUser", "database": "database", "schema": "ownerRole"}
 
@@ -102,11 +102,28 @@ def check_book_family(raw, op, version, expected, manifests):
         check(quota_pins == [manifests["quota"]], "R3_QUOTA_BOOK_DELIVERY_DRIFT")
 
 
+def reviewed_delivery(revision, blob):
+    # Execute only the reviewed renderer and verify its local dependencies first.
+    for name in ("gen_r3_runbook_delivery.py", "stage-r3-v40-adapter-controllers.py",
+                 "semantic_t2_book_sources.py"):
+        path = "scripts/" + name
+        safe(REPO / path)
+        check((REPO / path).read_bytes() == blob(path), "SEMANTIC_T2_RELEASE_SOURCE_DRIFT")
+    renderer = types.ModuleType("semantic_pin")
+    exec(compile(blob("scripts/pin-semantic-t2-a2.py"), "semantic_pin", "exec"), vars(renderer))
+    return renderer.reviewed_delivery(REPO, revision)
+
+
+def unique_keys(pairs):
+    check(len(dict(pairs)) == len(pairs), "DUPLICATE_PROFILE_KEY")
+    return dict(pairs)
+
+
 def inspect(profile):
     safe(profile)
     check(profile.is_file() and not profile.stat().st_mode & 0o077, "PRIVATE_PROFILE_REQUIRED")
     raw = profile.read_bytes()
-    cfg = json.loads(raw); check(not (isinstance(cfg, dict) and isinstance(cfg.get("modules"), dict) and any(isinstance(p, dict) and "configDelta" in p and not (isinstance(p["configDelta"], dict) and p["configDelta"]) for p in cfg["modules"].values())), "INVALID_DELTA")
+    cfg = json.loads(raw, object_pairs_hook=unique_keys); check(not (isinstance(cfg, dict) and isinstance(cfg.get("modules"), dict) and any(isinstance(p, dict) and "configDelta" in p and not (isinstance(p["configDelta"], dict) and p["configDelta"]) for p in cfg["modules"].values())), "INVALID_DELTA")
     required = {"runner", "repository", "repositoryId", "environmentId", "reviewerIds", "branch", "commit",
                 "environment", "installRoot", "leaseJournal", "socket", "roleCids", "roleTables", "originalProfile",
                 "retainedName", "failedName", "readinessPort", "runbooks", "probe", "queue", "modules"}
@@ -165,6 +182,8 @@ def inspect(profile):
     check(not quota_window or "semanticT2Base" in cfg, "R3_QUOTA_BASE_REQUIRED")
     manifests, families = {}, {}
     legacy_last, release_versions = last, set()
+    check("semantic" not in cfg or "semanticT2Base" in cfg or
+          (type(cfg["semantic"]) is dict and cfg["semantic"].keys() <= {"reviewBatch"}), "SEMANTIC_ROW_MODEL_DRIFT")
     if "semanticT2Base" in cfg:
         base = cfg["semanticT2Base"]
         receipts, stamps = {"wrapper", "upgradeReceipt", "startReceipt", "d042"}, {"authoritySha256", "returnArchiveSha256"}
@@ -176,6 +195,18 @@ def inspect(profile):
               and "nextSuccessorImage" in cfg, "SEMANTIC_T2_PROFILE")
         legacy_last, release_versions = helper.validate(
             cfg, roles, last, stamps, families, manifests, check, safe, book_file, delivery_pin, ROOT, existing)
+        if "rowModel" in cfg.get("semantic", {}):
+            releases = base["releases"]
+            books = releases["45"]
+            old = json.loads((ROOT / "profile.json").read_bytes(), object_pairs_hook=unique_keys)
+            proof = books["rowModelReplacement"]
+            fresh = "retiredReturn46" not in old["semanticT2Base"]
+            before = old["runbooks"] if fresh else proof["before"]
+            check(old["nextSuccessorImage"]["ci"] == cfg["nextSuccessorImage"]["ci"]
+                  and helper.row_replacement(before, cfg["runbooks"], books, releases["44"],
+                      lambda rev, name: git("cat-file", "blob", rev + ":" + name),
+                      lambda rev: reviewed_delivery(rev, blob), check) == proof,
+                  "SEMANTIC_T2_RETIREMENT_HISTORY_DRIFT")
         for binding in (base[name] for name in receipts):
             check(isinstance(binding, dict) and set(binding) == {"path", "sha256"}
                   and isinstance(binding["path"], str) and Path(binding["path"]).is_absolute()

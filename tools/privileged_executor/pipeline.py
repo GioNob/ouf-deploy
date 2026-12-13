@@ -13,8 +13,9 @@ from queue_inventory import Queue, permit, review_rows
 from runbooks import Books, SUCCESS, origin_preflight, quota_transition, stop, stop_digest_changed, stop_quiesced
 from semantic import (Engine, allocated_profile, backend_endpoint, check_compatibility, configuration,
                       dns_owners, installation_dns, never_started, original_networking, prepare,
-                      profile_template, review_batch_enabled, signal_once)
-from semantic_identity_v25 import semantic_observe, semantic_profile
+                      profile_template, review_batch_enabled, row_model, signal_once)
+from semantic_t2_install_books import ROW_SITE, ROW_DRIFT, row_commitment, row_environment
+from semantic_identity_v25 import semantic_configuration, semantic_observe, semantic_profile
 import store
 import semantic_database as database
 from store import Journal, read, save, trusted
@@ -362,7 +363,7 @@ class Cutover:
         if self.forward:
             baseline = {**first["template"], "Name": "/" + self.name, "Image": first["original"]["image"]}
             request, target = self.prepare_image(baseline, first["original"], first.get("successorImage"))
-            if "semanticDns" in first:
+            if "semanticDns" in first or "rowModel" in first:
                 need(request == first["request"] and target == first["target"], "SUCCESSOR_PLAN_DRIFT")
             if "successorImage" not in first:
                 self.image_binding(request, target)
@@ -383,7 +384,7 @@ class Cutover:
         frame = {k: first[k] for k in ("old", "original", "networks", "template", "head", "authority", "installed")}
         frame.update({k: first[k] for k in ("originalNetworkingConfig", "semanticDns") if k in first})
         if self.forward:
-            frame.update({key: first[key] for key in ("successorImage", "predecessorImage") if key in first})
+            frame.update({key: first[key] for key in ("successorImage", "predecessorImage", "rowModel", "rowDatabase") if key in first})
         sequence = version + 1 if self.forward else version
         for op in ("start", "probe", *(("issue", "upgrade") if self.forward else ())):
             self.books.binding(op, sequence)
@@ -787,6 +788,9 @@ class Cutover:
             profile = semantic_profile(self.cfg["originalProfile"])
             old = self.engine.inspect(self.name)
             spec, baseline, adopted = self.cfg.get("successorImage"), {}, None
+            model = row_model(self.cfg)
+            if model is not None:
+                need(self.next_release and version == 45 and self.req["queue"] == "empty", ROW_DRIFT)
             if self.next_release and version == 40 and "semanticT2Base" in self.cfg:
                 spec = self.cfg.get("nextSuccessorImage")
                 need(spec, "SUCCESSOR_IMAGE_PROFILE")
@@ -798,13 +802,15 @@ class Cutover:
                 previous = read(base_stage(self, archive) / "stage")
                 spec = self.cfg.get("nextSuccessorImage")
                 need(spec and previous["profile"] == profile
-                     and previous["cid"] == old["Id"] and profile["image"] != spec["ci"]["imageId"],
+                     and previous["cid"] == old["Id"] and (profile["image"] == spec["ci"]["imageId"]) == (model is not None),
                      "NEXT_RELEASE_BASELINE_DRIFT")
                 predecessor = archived_image(self, archive)
                 need(predecessor and profile["image"] == predecessor["ci"]["imageId"], "NEXT_RELEASE_BASELINE_DRIFT")
                 prior_migrations = inventory(predecessor["migrations"])
                 need(prior_migrations == inventory(spec["predecessorMigrations"]), "PREDECESSOR_MIGRATIONS_CHANGED")
                 baseline = next_release_fields(self.cfg, version, spec, predecessor, adopted)
+                if model is not None:
+                    check_row_origin(self.cfg, baseline, archive, old, predecessor, spec, adopted)
             binding = installation_dns(self.cfg)
             request, target = prepare(old, profile, **semantic_create_options(self, binding))
             if spec is None:
@@ -828,8 +834,13 @@ class Cutover:
             frame["archivedFailure"] = self.archived_failure()
             if spec is not None:
                 image = admit({**self.cfg, "successorImage": spec}, self.log, self.source_get)
+                if model is not None:
+                    need(not image["newMigrations"] and all(image[k] == predecessor[k] for k in
+                         ("ci", "migrations", "archiveSha256")), ROW_DRIFT)
                 frame["successorImage"] = image
                 frame["request"], frame["target"] = self.prepare_image(old, profile, image)
+                if model is not None:
+                    need(frame["target"]["configurationSha256"] == baseline["rowModel"]["targetSha256"], ROW_DRIFT)
         else:
             need((self.root / "forward").is_file() or (self.root / "completed-forward").is_file(), "ACTIVE_FORWARD_REQUIRED")
             first = self.original()
@@ -845,6 +856,10 @@ class Cutover:
             self.retained(first)
             frame = {**{k: first[k] for k in ("request", "networks", "old", "original")},
                      "source": source, "previous": allocated_profile(first, source), "target": first["original"]}
+            if "rowModel" in first:
+                need(version in (45, 46) and self.req["queue"] == "empty", ROW_DRIFT)
+                frame.update(rowModel=first["rowModel"], rowDatabase=first["rowDatabase"])
+                database.verify(database.Database(self.cfg), first["rowDatabase"])
             frame["forwardOwner"] = self.pointer("forward")
             if quota_return is not None:
                 frame["quotaReturn"] = quota_return
@@ -1002,6 +1017,8 @@ class Cutover:
                 check_compatibility(self.cfg, old, installation_dns(self.cfg))
             if image is None:
                 self.image_binding(request, target)
+        if "rowDatabase" in plan:
+            database.verify(database.Database(self.cfg), plan["rowDatabase"])
         name = (self.retained_name if self.forward else self.cfg["failedName"])
         need(self.engine.inspect(name, True) is None, "RETENTION_NAME_DRIFT")
         rows = self.queue.snapshot()
@@ -1113,6 +1130,8 @@ class Cutover:
                  "SEMANTIC_DNS_CENSUS_DRIFT")
         self.closed(self.supervisor(version))
         if stage["issue"]:
+            if "rowDatabase" in plan:
+                database.verify(database.Database(self.cfg), plan["rowDatabase"])
             if self.next_release and self.forward:
                 self.bind_return(version + 2)
             # The existing issuer revalidates its frozen input bundle, mandate and head under lock.
@@ -1443,6 +1462,8 @@ class Cutover:
                 if "migrationRecovery" in plan:
                     need(rows[:proof["applied"]] == plan["migrationRecovery"]["applied"],
                          "MIGRATION_RECOVERY_HISTORY_DRIFT")
+                if "rowModel" in plan:
+                    need(proof["applied"] == len(rows), "SEMANTIC_ROW_MODEL_PENDING_SQL")
                 stage["databaseMigration"] = proof
             save(self.path / "stage", stage)
             migration = migration_review(plan, stage)
@@ -3191,7 +3212,7 @@ def inactive_forward(self):
 
 def semantic_create_options(self, dns):
     return {"worker_enabled": self.next_release, "dns": dns,
-            "review_batch": review_batch_enabled(self.cfg)}
+            "review_batch": review_batch_enabled(self.cfg), "row_model": row_model(self.cfg)}
 
 
 def semantic_review_plan(cfg):
@@ -3199,7 +3220,41 @@ def semantic_review_plan(cfg):
     return {"reviewBatch": {"enabled": value is True, "configured": value is not None}}
 
 
+def check_row_origin(cfg, fields, archive, old, predecessor, spec, adopted):
+    base = cfg["semanticT2Base"]
+    release = base["releases"].get("45")
+    need(release and not adopted and archive["head"] == 45 and
+         base.get("retiredReturn46", {}).get("completedForwardSha256") == digest(archive), ROW_DRIFT)
+    site = read(store.bound(release["site"]))
+    model = site.get("rowModel")
+    row_commitment(model, need)
+    _, present = row_environment(old["Config"]["Env"], need)
+    need(site["schema"] == ROW_SITE and site["originalCid"] == old["Id"]
+         and site["image"] == old["Image"] and model["after"] == row_model(cfg)
+         and model["present"] == present and model["sourceSha256"] == semantic_configuration(old)
+         and spec["ci"]["pullRequest"] == 85 and spec["ci"] == predecessor["ci"]
+         and digest(spec["ci"]) == model["ciSha256"]
+         and predecessor.get("archiveSha256") == model["archiveSha256"]
+         and predecessor["migrations"] == spec["predecessorMigrations"], ROW_DRIFT)
+    proof = row_database(cfg, old, predecessor["migrations"])
+    fields.update(rowModel=model, rowDatabase=proof, predecessorImage=predecessor)
+
+
+def row_database(cfg, old, migrations):
+    rows, _ = database.reviewed(old, migrations)
+    need(rows and rows[-1]["version"] == "32", "SEMANTIC_ROW_MODEL_V32_REQUIRED")
+    db = database.Database(cfg)
+    # Check the prefix first. No pending SQL may even enter migration review.
+    facts = db.history()
+    marker, count = database.prefix(facts, rows, db.db["schema"])
+    need(count == len(rows), "SEMANTIC_ROW_MODEL_PENDING_SQL")
+    return {"databaseOid": facts["databaseOid"], "marker": marker, "rows": rows, "applied": count}
+
+
 def semantic_review_response(plan, response):
+    if "rowModel" in plan:
+        response["rowModel"] = {**plan["rowModel"],
+                                "direction": "forward" if plan["sequence"] == 46 else "return"}
     if "reviewBatch" in plan:
         import sys
         response["reviewBatch"] = plan["reviewBatch"]

@@ -242,6 +242,86 @@ class Review(unittest.TestCase):
 
 
 class Protocol(unittest.TestCase):
+    def test_row_model_rejects_pending_sql_and_missing_v32(self):
+        db = Mock()
+        db.db = {"schema": "fixture"}
+        rows = [dict(version="32", script="fixture", checksum=1, success=True, type="SQL")]
+        db.history.return_value = {"databaseOid": "1", "history": []}
+        with patch.object(pipeline.database, "Database", return_value=db), patch.object(
+                pipeline.database, "reviewed", return_value=(rows, {})):
+            with self.assertRaisesRegex(mandate.Held, "PENDING_SQL"):
+                pipeline.row_database({}, {}, [])
+            db.history.return_value["history"] = rows
+            self.assertEqual(pipeline.row_database({}, {}, [])["applied"], 1)
+            rows[0]["version"] = "33"
+            with self.assertRaisesRegex(mandate.Held, "V32"):
+                pipeline.row_database({}, {}, [])
+
+    def test_row_model_drift_before_admission(self):
+        old = frame()
+        fields = {}
+        ci = dict(imageId=old["Image"], pullRequest=85, artifactId=1)
+        predecessor = dict(ci=ci, migrations=["baseline"], archiveSha256="a"*64)
+        spec = dict(ci=ci, predecessorMigrations=predecessor["migrations"])
+        archive = {"head": 45}
+        on = dict(enabled=True, remoteEnabled=True, v2Enabled=True)
+        model = dict(operation="rowModel", origin=45, forward=46, **{"return": 47},
+                     before=dict.fromkeys(on, False), after=on, present=dict.fromkeys(on, False),
+                     sourceSha256=semantic.semantic_configuration(old), targetSha256="2"*64,
+                     ciSha256=mandate.digest(ci), archiveSha256="a"*64, qualificationSha256="f"*64)
+        base = dict(releases={"45": {"site": {}}}, retiredReturn46={"completedForwardSha256": mandate.digest(archive)})
+        cfg = dict(semanticT2Base=base, semantic=dict(rowModel=on))
+        site = dict(schema=pipeline.ROW_SITE, rowModel=model, originalCid=old["Id"], image=old["Image"])
+        with patch.object(store, "bound"), patch.object(pipeline, "read", return_value=site), patch.object(
+                pipeline, "row_database") as review:
+            for obj, change in ((site, {"originalCid": "1"*64}), (site, {"schema": "v2"}),
+                                (spec, {"ci": dict(ci, artifactId=2)}), (predecessor, {"ci": {"imageId": old["Image"]}}),
+                                (model, {"sourceSha256": "3"*64}), (model, {"targetSha256": model["sourceSha256"]}),
+                                (model, {"present": on}), (archive, {"head": 47})):
+                with patch.dict(obj, change), self.assertRaises(mandate.Held):
+                    pipeline.check_row_origin(cfg, fields, archive, old, predecessor, spec, None)
+            review.assert_not_called()
+
+    def test_row_model_closed_profile(self):
+        from itertools import product
+        for flags in product((False, True), repeat=3):
+            values = dict(zip(("enabled", "remoteEnabled", "v2Enabled"), flags))
+            cfg = {"semantic": {"rowModel": values}}
+            if len(set(flags)) == 1:
+                self.assertEqual(semantic.row_model(cfg), values)
+            else:
+                with self.assertRaises(mandate.Held):
+                    semantic.review_batch_enabled(cfg)
+        for bad in [None, {}, {"enabled": False}, dict(values, extra=False),
+                    *(dict(values, enabled=v) for v in (1, "true", None))]:
+            with self.assertRaises(mandate.Held):
+                semantic.row_model({"semantic": {"rowModel": bad}})
+
+    def test_row_model_only_exact_env_delta(self):
+        flags = ["OUF_SEM_ROW_MODEL_" + suffix for suffix in ("ENABLED", "REMOTE_ENABLED", "V2_ENABLED")]
+        enabled = dict(enabled=True, remoteEnabled=True, v2Enabled=True)
+        for batch in ([], [semantic.REVIEW_BATCH + "=false"], [semantic.REVIEW_BATCH + "=true"]):
+            old = frame()
+            env = old["Config"]["Env"]
+            env[0] = semantic.WORKER + "=true"
+            env.extend([flags[1] + "=false", *batch, "OTHER=x=y"])
+            expected = env[:3] + [flags[1] + "=true", *batch, "OTHER=x=y", flags[0] + "=true", flags[2] + "=true"]
+            def prepare(defaults):
+                profile = dict(image=old["Image"], configurationSha256=semantic.semantic_configuration(old),
+                               containerName="app")
+                return semantic.prepare(old, profile, old["Image"], defaults, worker_enabled=True, row_model=enabled)
+            request, target = prepare({})
+            self.assertEqual(request["Env"], expected)
+            self.assertNotEqual(target["configurationSha256"], semantic.semantic_configuration(old))
+            for defaults in ({"Env": ["OTHER_NEW=true"]}, {"Env": [flags[0] + "=true"]}, {"User": "", "Labels": {"x": "y"}}):
+                with self.assertRaises(mandate.Held):
+                    prepare(defaults)
+            for entry in ("OUF_SEMANTIC_ROWMODEL_ENABLED=false", "SPRING_APPLICATION_JSON={}",
+                          "JAVA_TOOL_OPTIONS=-Dfoo", flags[1] + "=false", flags[0] + "=1", flags[0] + "=true"):
+                with patch.dict(old["Config"], Env=env + [entry]), self.assertRaises(mandate.Held):
+                    prepare({})
+
+
     def test_review_batch_binds_semantic_create_and_r3_fingerprint(self):
         old = frame()
         profile = dict(image=old["Image"], configurationSha256=semantic.semantic_configuration(old),
@@ -1177,6 +1257,9 @@ class RoundTrip(unittest.TestCase):
                                                  "V26__semantic_review_batch.sql"],
                         source_sequence=36)
 
+    def test_row_model_45_46_47_round_trip(self):
+        self.round_trip(signed=True, migrations=[], source_sequence=45)
+
     def test_semantic_return_on_46_after_retiring_the_previous_return_45(self):
         self.round_trip(signed=True, migrations=["V30__a.sql", "V31__b.sql", "V32__c.sql"], source_sequence=44)
 
@@ -1367,8 +1450,11 @@ class RoundTrip(unittest.TestCase):
             patches.enter_context(patch.object(pipeline, "verified", side_effect=lambda *args: nullcontext(None)))
             old = frame()
             old["Config"]["Image"] = "fixture:original"
-            if source_sequence in (36, 44):
+            if source_sequence in (36, 44, 45):
                 old["Config"]["Env"][0] = "OUF_DISCOVERY_WORKER_ENABLED=true"
+            if source_sequence == 45:
+                old["Config"].update(Image=old["Image"], Labels={"org.opencontainers.image.source": "fixture"})
+                old["Config"]["Env"].extend(["ADDED=yes", semantic.REVIEW_BATCH + "=true"])
             stable = "semantic-registry"
             if backend_dns:
                 endpoint = old["NetworkSettings"]["Networks"]["fixture"]
@@ -1399,7 +1485,7 @@ class RoundTrip(unittest.TestCase):
                 cfg["queue"]["proof"] = {"subject":"fixture"}
             new_image = original["image"]
             if migrations is not None:
-                new_image = "sha256:" + "f"*64
+                new_image = original["image"] if source_sequence == 45 else "sha256:" + "f"*64
                 cfg["successorImage"] = {"ci": {"imageId": new_image, "zipSha256": "1"*64}}
             admission = patches.enter_context(patch.object(pipeline, "admit",
                 return_value={"ci": {"imageId": new_image, "zipSha256": "1"*64},
@@ -1526,7 +1612,7 @@ class RoundTrip(unittest.TestCase):
                 def probe_preflight(version, cid):
                     books = c.source_probe(c.books)
                     if release_next:
-                        self.assertEqual(books.probe_source, root / {28: "103", 29: "202", 36: "100", 44: "100"}[version])
+                        self.assertEqual(books.probe_source, root / {28: "103", 29: "202", 36: "100", 44: "100", 45: "100"}[version])
                     return "preflight"
                 c.probe_preflight = probe_preflight
                 c.queue.snapshot.return_value = []
@@ -1601,6 +1687,9 @@ class RoundTrip(unittest.TestCase):
                         c.initial()
                     self.assertEqual(counts, before)
                 first = c.execute("review-plan")
+                if source_sequence == 45:
+                    self.assertEqual(first["rowModel"]["direction"], direction)
+                    self.assertNotIn("Env", first["rowModel"])
                 if backend_dns:
                     self.assertNotIn("semanticDns", first)
                     self.assertNotIn("r3Window", first)
@@ -1797,7 +1886,7 @@ class RoundTrip(unittest.TestCase):
                     make_cutover=make_cutover, configure_next=configure_next, stop=stop_book, clock=clock,
                     scenario=scenario))
 
-            if source_sequence in (36, 44):
+            if source_sequence in (36, 44, 45):
                 forward, back = source_sequence + 1, source_sequence + 2
                 baseline_migrations = ["V24__baseline.sql" if source_sequence == 36 else "V29__baseline.sql"]
                 if source_sequence == 44:
@@ -1810,6 +1899,34 @@ class RoundTrip(unittest.TestCase):
                 baseline.mkdir()
                 previous_plan = {"successorImage": {"ci": {"imageId": old["Image"]},
                                                     "migrations": baseline_migrations}}
+                if source_sequence == 45:
+                    baseline_migrations[:] = ["V32__fixture.sql"]
+                    rows = [dict(version="32", script="fixture", checksum=1, success=True, type="SQL")]
+                    db = patches.enter_context(patch.object(pipeline.database, "Database")).return_value
+                    db.db = {"schema": "fixture"}
+                    db.history.return_value = {"databaseOid": "1", "history": rows}
+                    patches.enter_context(patch.object(pipeline.database, "reviewed", return_value=(rows, {})))
+                    ci = cfg["successorImage"]["ci"]
+                    ci.update(pullRequest=85, sourceCommit="c"*40, sourceTree="d"*40, runId=2,
+                              runAttempt=1, artifactId=3, repository="fixture", workflow="fixture",
+                              manifestSchema="fixture", imageName="fixture")
+                    admission.return_value.update(ci=ci, archiveSha256="a"*64)
+                    previous_plan["successorImage"] = dict(admission.return_value, migrations=baseline_migrations)
+                    on = dict(enabled=True, remoteEnabled=True, v2Enabled=True)
+                    cfg["semantic"] = {"rowModel": on}
+                    target = copy.deepcopy(old)
+                    target["Config"]["Env"].extend(["OUF_SEM_ROW_MODEL_" + k + "=true"
+                                                   for k in ("ENABLED", "REMOTE_ENABLED", "V2_ENABLED")])
+                    model = dict(operation="rowModel", origin=45, forward=46, **{"return": 47},
+                                 before=dict.fromkeys(on, False), after=on, present=dict.fromkeys(on, False),
+                                 sourceSha256=original["configurationSha256"], targetSha256=semantic.semantic_configuration(target),
+                                 ciSha256=mandate.digest(ci), archiveSha256="a"*64, qualificationSha256="f"*64)
+                    site = root / "site-45"
+                    store.save(site, dict(schema="ouf.semantic-provider-r3-t2-book-site.v3", image=new_image,
+                                          originalCid=old_id, rowModel=model, baseAuthorization={"sha256": "1"*64}))
+                    binding = {"path": str(site), "sha256": hashlib.sha256(site.read_bytes()).hexdigest()}
+                    cfg["semanticT2Base"] = {"releases": {"44": {}, "45": {"site": binding}},
+                                             "retiredReturn46": {"completedForwardSha256": None}}
                 store.save(baseline / "plan", previous_plan)
                 store.save(baseline / "stage", {"cid": old_id, "profile": original})
                 completed = {"head": source_sequence, "pointers": {
@@ -1821,7 +1938,11 @@ class RoundTrip(unittest.TestCase):
                 cfg["nextSuccessorImage"]["predecessorMigrations"] = baseline_migrations
                 admission.return_value["migrations"] = baseline_migrations + migrations
 
+                if source_sequence == 45:
+                    cfg["semanticT2Base"]["retiredReturn46"]["completedForwardSha256"] = mandate.digest(completed)
                 scenario("105", "forward", forward, new_id, release_next=True)
+                if source_sequence == 45:
+                    self.assertEqual(containers[new_id]["Config"]["Env"], target["Config"]["Env"])
                 self.assertEqual(containers[old_id]["Name"], f"/saved-v{source_sequence}")
                 self.assertEqual(containers[new_id]["Image"], new_image)
                 scenario("106", "return", back, old_id, release_next=True)
@@ -1835,7 +1956,9 @@ class RoundTrip(unittest.TestCase):
                                           ("stop", forward), ("issue", back), ("upgrade", back),
                                           ("start", back), ("signal", old_id), ("probe", back)])
                 self.assertEqual(store.read(root / "last-closed")["run"], "106")
-                if source_sequence == 44:
+                if source_sequence == 45:
+                    self.assertEqual(mandate.canonical(containers[old_id]["Config"]), mandate.canonical(old["Config"]))
+                if source_sequence in (44, 45):
                     restored = store.read(root / "completed-forward")
                     self.assertTrue(restored["restored"])
                     self.assertEqual(restored["run"], "106")

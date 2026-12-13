@@ -338,6 +338,8 @@ class Bootstrap(unittest.TestCase):
                     role["sha256"] = self.inst.sha(raw)
                 cfg["runbooks"][f"{op}-{n}"] = role
         for n in range(43, origin + 1):
+            if n == 45:
+                cfg["nextSuccessorImage"]["ci"]["pullRequest"] = 85
             # Snapshot the previous installation, including all earlier retirements.
             previous = json.loads(json.dumps(cfg))
             previous["runbooks"] = {role: value for role, value in previous["runbooks"].items()
@@ -360,6 +362,11 @@ class Bootstrap(unittest.TestCase):
             stage_dir = state / stage_run
             stage_dir.mkdir()
             plan = {"head": n - 1, "sequence": n}
+            peer = {}
+            if n == 45:
+                ci = previous["nextSuccessorImage"]["ci"]
+                plan["successorImage"] = dict(ci=ci, archiveSha256="3"*64, migrations=["V32__fixture.sql"])
+                peer = dict(cid="e"*64, profile=dict(image=ci["imageId"], configurationSha256="1"*64))
             forward = bind(state / run / "plan", plan)
             bind(stage_dir / "plan", plan)
             result = bind(stage_dir / "result", {"probe": "C_PROBE_PASSED"})
@@ -368,7 +375,7 @@ class Bootstrap(unittest.TestCase):
             }})
             bind(state / "completed-forward", {"run": stage_run, "archive": archive["sha256"]})
             stamp = "a" * 64
-            stage = bind(stage_dir / "stage", {"issue": {"payload": {"sequence": n},
+            stage = bind(stage_dir / "stage", {**peer, "issue": {"payload": {"sequence": n},
                                                           "payloadSha256": head["sha256"], "planSha256": stamp}})
             bind(stage_dir / "sign.review", {"request": {"digest": stamp}})
             bind(stage_dir / "issue.claim", {"parent": stage["sha256"], "plan": stamp})
@@ -379,6 +386,108 @@ class Bootstrap(unittest.TestCase):
                                             "inputs": inputs, "metadata": metadata}
             cfg["probe"].update(C_R3_INPUTS=inputs["path"], C_R3_INPUTS_SHA256=inputs["sha256"])
         return cfg, state
+
+    def test_row_model_retirement_and_reinstall(self):
+        cfg, state = self.retirement_profile(45)
+        pin = runpy.run_path(str(ROOT / "scripts/pin-semantic-t2-a2.py"))
+        profile = self.inst.ROOT / "profile.json"
+        previous = json.loads(profile.read_bytes())
+        base = cfg["semanticT2Base"]
+        books = base["releases"]["45"]
+        ci = previous["nextSuccessorImage"]["ci"]
+        ci["pullRequest"] = 85
+        previous["nextSuccessorImage"]["predecessorMigrations"] = ["V32__fixture.sql"]
+        profile.write_text(json.dumps(previous))
+        previous["probe"] = cfg["probe"]
+        site = Path(books["site"]["path"])
+        on = dict(enabled=True, remoteEnabled=True, v2Enabled=True)
+        model = dict(operation="rowModel", origin=45, forward=46, **{"return": 47},
+                     before=dict.fromkeys(on, False), after=on, present=dict.fromkeys(on, False),
+                     sourceSha256="1"*64, targetSha256="2"*64, archiveSha256="3"*64,
+                     ciSha256=self.inst.sha(json.dumps(ci, sort_keys=True, separators=(",", ":")).encode()),
+                     qualificationSha256="5"*64)
+        data = dict(json.loads(site.read_bytes()), authorityProfile={}, docker={}, wrapper="fixture", systemctl={},
+                    schema="ouf.semantic-provider-r3-t2-book-site.v3",
+                    image=ci["imageId"], originalCid="e"*64, rowModel=model)
+        custody = Path(data["custody"])
+        custody.mkdir()
+        qualification = custody / "qualification.json"
+        qualification.touch(mode=0o600)
+        qualification.write_text(json.dumps({**{k: model[k] for k in (
+            "sourceSha256", "targetSha256", "ciSha256", "archiveSha256")},
+            **dict.fromkeys(("defaultsSha256", "startupSha256", "returnV32Sha256", "prerequisitesSha256"), "6"*64)}))
+        self.private_paths.add(qualification)
+        model["qualificationSha256"] = self.inst.sha(qualification.read_bytes())
+        site.write_text(json.dumps(data))
+        books["site"]["sha256"] = self.inst.sha(site.read_bytes())
+        delivery = site.parent / "new-delivery"
+        delivery.mkdir()
+        books["delivery"] = str(delivery)
+        raw = b"new manifest"
+        (delivery / "SHA256SUMS").write_bytes(raw)
+        template = (ROOT / "ops/vps/r3-semantic-t2.sh.in").read_text(encoding="ascii")
+        wrappers = {}
+        roles = {}
+        artifact = "d"*40
+        for n in (46, 47):
+            for op in ("issue", "upgrade"):
+                name = f"r3-{op}-v{n}.sh"
+                wrapper = pin["release_wrapper"](template, "c"*40, self.inst.sha(raw), op, n)
+                wrappers[name] = self.artifacts[f"{artifact}:ops/vps/{name}"] = wrapper
+                roles[f"{op}-{n}"] = artifact
+        for op in ("start", "stop", "probe"):
+            roles[op + "-47"] = artifact
+
+        def git(repo, action, flag, value):
+            return b"commit" if flag == "-t" else self.artifacts.get(value, ("C=" + "f"*40 + "\n").encode())
+
+        def render(*args):
+            return wrappers, {"SHA256SUMS": raw}
+
+        pins = pin["pins"]
+        with patch.dict(pins.__globals__, git=git, reviewed_delivery=render):
+            def select():
+                return pins(ROOT, previous, roles, cfg["commit"], origin=45, release_books=books,
+                            retire_return=base["retiredReturn46"])
+            desired = select()
+            key = artifact + ":ops/vps/r3-issue-v46.sh"
+            with patch.dict(self.artifacts, {key: self.artifacts[key] + b"\n"}), self.assertRaises(pin["Held"]):
+                select()
+        self.assertEqual(desired["semantic"]["rowModel"], on)
+        self.path.write_text(json.dumps(desired))
+        with patch.object(self.inst, "reviewed_delivery", side_effect=render):
+            files = self.inst.inspect(self.path)
+            delta = self.inst.manifest(files)[str(profile)]["semanticT2Retirement"]
+            self.assertEqual(delta["vacant"], [46, 47])
+            proof = delta["rowModelReplacement"]
+            self.assertEqual(set(proof["before"]), {"issue-46", "upgrade-46"})
+            for role in proof["before"]:
+                self.assertEqual(proof["before"][role], previous["runbooks"][role])
+                self.assertEqual(proof["after"][role], desired["runbooks"][role])
+            for role in ("issue-46", "upgrade-46"):
+                with patch.dict(desired["runbooks"], {role: proof["before"][role]}), self.assertRaises(ValueError):
+                    self.path.write_text(json.dumps(desired))
+                    self.inst.inspect(self.path)
+            self.path.write_text(json.dumps(desired))
+            for n in (46, 47):
+                occupied = Path(cfg["installRoot"]) / "versions" / str(n)
+                occupied.mkdir()
+                with self.assertRaisesRegex(ValueError, "OCCUPIED"):
+                    self.inst.inspect(self.path)
+                occupied.rmdir()
+            with patch.object(self.inst, "installation_lock", return_value=nullcontext()), self.assertRaisesRegex(
+                    ValueError, "INSTALL_PLAN_DRIFT"):
+                self.inst.manifest(files, qualify=lambda: {})
+            (state / "forward").touch()
+            with self.assertRaisesRegex(ValueError, "RUN_ACTIVE"):
+                self.inst.inspect(self.path)
+            (state / "forward").unlink()
+            (delivery / "SHA256SUMS").write_bytes(b"drift")
+            with self.assertRaises(ValueError):
+                self.inst.inspect(self.path)
+            (delivery / "SHA256SUMS").write_bytes(raw)
+            profile.write_bytes(files[profile][0])
+            self.assertNotIn("semanticT2Retirement", self.inst.manifest(self.inst.inspect(self.path))[str(profile)])
 
     def test_retirement_45_binds_only_the_new_transition_and_can_be_reinstalled(self):
         cfg, _ = self.retirement_profile(44)

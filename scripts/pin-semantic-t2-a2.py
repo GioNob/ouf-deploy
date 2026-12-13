@@ -67,6 +67,7 @@ def release_delivery(repo, revision, origin, generator, sources):
     template = "ops/vps/r3-semantic-t2.sh.in"
     checked = ("scripts/gen_r3_runbook_delivery.py", "scripts/stage-r3-v40-adapter-controllers.py",
                "scripts/semantic_t2_book_sources.py", "scripts/semantic-t2-r3-book.py",
+               "tools/privileged_executor/semantic_t2_install_books.py",
                "tools/semantic_provider_r3/semantic_t2.py", template, "ops/vps/r3-operate.sh",
                "ops/vps/r3-issue-v40.sh", "ops/vps/r3-upgrade-v40.sh")
     for path in checked:
@@ -79,6 +80,12 @@ def release_delivery(repo, revision, origin, generator, sources):
     books = {f"r3-{op}-v{head}.sh": release_wrapper(body, revision, digest, op, head)
         for op, head in roles.values() if op in ("issue", "upgrade")}
     return books, delivery
+
+
+def reviewed_delivery(repo, revision):
+    generator = runpy.run_path(str(repo / "scripts/gen_r3_runbook_delivery.py"))
+    with generator["git_sources"](revision) as sources:
+        return release_delivery(repo, revision, 45, generator, sources)
 
 
 def render_release(argv):
@@ -112,6 +119,14 @@ def release_roles(origin):
 
 def pins(repo, profile, artifacts, deploy, *, quota=False, adapter_window=False,
          origin=None, release_books=None, retire_return=None):
+    def check(ok, code):
+        if not ok:
+            raise Held(code)
+
+    rules = runpy.run_path(str(Path(__file__).resolve().parents[1] / "tools/privileged_executor/semantic_t2_install_books.py"))
+    model = rules["row_profile"](profile, check)
+    replacing = origin == 45 and retire_return is not None
+    check(replacing or model is None, "SEMANTIC_ROW_MODEL_DRIFT")
     base = profile["semanticT2Base"]
     installed = profile["runbooks"]
     release = origin is not None
@@ -155,6 +170,16 @@ def pins(repo, profile, artifacts, deploy, *, quota=False, adapter_window=False,
         "d042", "volatileSource",
     } or not profile.get("nextSuccessorImage") or not profile.get("semanticDatabase"):
         raise Held("SEMANTIC_T2_PROFILE_REQUIRED")
+    if replacing:
+        binding = release_books["site"]
+        raw = Path(binding["path"]).read_bytes()
+        check(hashlib.sha256(raw).hexdigest() == binding["sha256"], "SEMANTIC_ROW_MODEL_DRIFT")
+        site = json.loads(raw, object_pairs_hook=rules["unique"])
+        rules["row_commitment"](site.get("rowModel"), check)
+        if model is None:
+            profile = {**profile, "semantic": {**profile.get("semantic", {}), "rowModel": site["rowModel"]["after"]}}
+        rules["check_row_site"](site, profile, check)
+        rules["qualification"]((Path(site["custody"]) / "qualification.json").read_bytes(), site["rowModel"], check)
     if release:
         commit(repo, profile["commit"])
     elif profile["commit"] != commit(repo, deploy):
@@ -206,10 +231,16 @@ def pins(repo, profile, artifacts, deploy, *, quota=False, adapter_window=False,
             previous = selected[role]
             if role in retired_roles:
                 previous = {**previous, "artifactCommit": artifact}
-            if previous != pin:
+            if previous != pin and not (replacing and role in retired_roles):
                 raise Held("SEMANTIC_T2_RELEASE_BOOK_OCCUPIED/" + role)
         selected[role] = pin
     if release:
+        if replacing:
+            proof = rules["row_replacement"](
+                installed, selected, release_books, base["releases"]["44"],
+                lambda rev, path: git(repo, "cat-file", "blob", rev + ":" + path),
+                lambda rev: reviewed_delivery(repo, rev), check)
+            release_books = {**release_books, "rowModelReplacement": proof}
         releases = {**base.get("releases", {}), str(origin): release_books}
         return {**profile, "commit": commit(repo, deploy), "runbooks": selected,
                 "semanticT2Base": {**base, **retirement, "releases": releases}}
@@ -247,7 +278,7 @@ def installed_profile(receipt_path, receipt_sha256, path):
         current = public_fingerprint(raw, mode)
     if current != approved:
         raise Held(reason)
-    return json.loads(raw)
+    return json.loads(raw, object_pairs_hook=unique_keys)
 
 
 def read_installed_profile(path, reason):
@@ -282,6 +313,16 @@ def public_fingerprint(raw, mode):
     return {"sha256": hashlib.sha256(raw).hexdigest(), "mode": oct(mode)}
 
 
+def unique_keys(pairs):
+    if len(dict(pairs)) != len(pairs):
+        raise Held("DUPLICATE_PROFILE_KEY")
+    return dict(pairs)
+
+
+def private_json(path):
+    return json.loads(path.read_bytes(), object_pairs_hook=unique_keys)
+
+
 def main():
     parser = Parser(description=__doc__, allow_abbrev=False)
     for name in ("repo", "artifacts", "output"):
@@ -313,13 +354,13 @@ def main():
         if any((args.installed_receipt is None) != (value is None)
                for value in (args.installed_receipt_sha256, args.installed_profile)):
             raise Held("A2_INSTALLATION_RECEIPT_BINDING_REQUIRED")
-        books = json.loads(args.release_books.read_bytes()) if args.release_books else None
-        retirement = json.loads(args.retire_return.read_bytes()) if args.retire_return else None
+        books = private_json(args.release_books) if args.release_books else None
+        retirement = private_json(args.retire_return) if args.retire_return else None
         if args.retire_return and retirement is None:
             raise Held("SEMANTIC_T2_RETIREMENT_PROFILE")
         draft = (installed_profile(args.installed_receipt, args.installed_receipt_sha256, args.installed_profile)
-                 if args.installed_receipt else json.loads(args.draft.read_bytes()))
-        profile = pins(repo, draft, json.loads(args.artifacts.read_bytes()),
+                 if args.installed_receipt else private_json(args.draft))
+        profile = pins(repo, draft, private_json(args.artifacts),
                        args.deploy_commit, quota=args.quota, adapter_window=args.adapter_window,
                        origin=args.origin, release_books=books, retire_return=retirement)
         data = json.dumps(profile, sort_keys=True, separators=(",", ":")).encode()

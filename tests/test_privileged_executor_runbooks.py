@@ -545,6 +545,16 @@ class ExternalHeadAdoption(unittest.TestCase):
         plan = {"head": 44, "sequence": 45}
         self.assertIs(pipeline.reviewed_original(controller, plan), plan)
 
+    def test_row_model_retirement_keeps_45_probe_and_reassigns_46(self):
+        retained, new = {"name": "85"}, {"name": "row"}
+        base = {"releases": {"44": retained, "45": new}, "retiredReturn46": {}}
+        cfg = {"semanticT2Base": base}
+        for n, owner in ((45, retained), (46, new), (47, new)):
+            self.assertIs(runbooks.semantic_t2_release(cfg, n), owner)
+        controller = SimpleNamespace(req={"direction": "return"}, cfg=cfg)
+        with self.assertRaisesRegex(runbooks.Held, "SEMANTIC_T2_RETURN_RETIRED"):
+            pipeline.reviewed_original(controller, {"head": 44})
+
     def returned_release(self, *, mismatch=False):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch.object(store, "sync_dir"))

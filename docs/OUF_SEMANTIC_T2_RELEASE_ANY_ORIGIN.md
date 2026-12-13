@@ -120,6 +120,7 @@ La nuova coppia deve rientrare nella catena R3 fino a 256.
 |---|---|---|---|---|---|
 | Deploy #309 | #79 su 43 | 44 | 43 | #81 su 44 / #79 su 45 | `retiredReturn44` |
 | D-136 | #81 su 44 | 45 | 44 | #85 su 45 / #81 su 46 | `retiredReturn45` |
+| D-138 | #85 su 45, 000 | 46 verso #81 | 45 | #85 su 46, 111 / CID di 45 su 47, 000 | `retiredReturn46` e `rowModelReplacement` |
 
 Per D-136 provare gli ZIP esatti #81 e #85 sullo stesso PostgreSQL
 popolato. Dopo le migrazioni e le scritture di #85, riavviare #81
@@ -138,7 +139,7 @@ se manca la prova o se la testa firmata, il CID e l'archivio divergono.
    | `inputs`, `metadata` | Due binding `path`, `sha256` per `inputs.json` e `metadata.json` in `semantic-t2-N` nella custodia del sito di `N-1` |
 
 2. Eseguire il render sopra. Fornire i quattro commit di artefatto
-   issue/upgrade di `N+1` e `N+2`. Per `N+1` verificare identità dei byte e
+   issue/upgrade di `N+1` e `N+2`. Salvo D-138, per `N+1` verificare identità dei byte e
    del commit sorgente e riusare i generici start, stop e probe. Per
    `N+2` aggiungere anche i generici. Verificare il manifest della consegna.
 3. Allineare `baseAuthorization` a `N`, `baseInputs` e la sonda C allo
@@ -162,6 +163,94 @@ se manca la prova o se la testa firmata, il CID e l'archivio divergono.
    nuova release usa `N+2`. Una reinstallazione conserva le prove
    storiche senza richiedere che le posizioni già emesse siano libere.
 
+### D-138 · Un solo cambio di configurazione su #85
+
+Usare la variante C/A1 del [progetto](design/SEMANTIC_ROW_MODEL_SWITCHES.md).
+La sequenza a tre passi resta una proposta storica. La testa attesa è
+`OPERATE 45`. Confermare che sia la stessa andata chiusa in `completed-forward`,
+con profilo del supervisor, CID vivo, immagine e digest coincidenti. Niente
+adozione, lease G3 o riuso di versioni emesse in questa finestra.
+
+**Prima del ritiro** congelare ingressi, opt-in e produttori, svuotare la
+coda e verificare la sonda C. Conservare v1. Gli owner devono qualificare i
+passi 0–2 del piano, Gateway privato, UDP, Ingestion e destinazioni delle
+callback. Confermare catalogo, manifest, release, mirror, epoch, generation,
+tenant, IAM, recovery trusted e chiave CSV comune RO distinta da #317, su
+tutte le repliche. Bloccare la finestra se occorrono altri cambi al frame.
+
+Il custode prepara `qualification.json` privato nella nuova `custody`.
+Usare solo digest SHA-256 esadecimali minuscoli. I primi quattro campi
+`sourceSha256`, `targetSha256`, `ciSha256`, `archiveSha256` coincidono con
+quelli del sito. I restanti quattro vincolano i rapporti verificati dal revisore.
+
+| Campo | Evidenza da controllare |
+|---|---|
+| `defaultsSha256` | Origine effettivamente 000, inclusi default #85 per gli assenti, opzioni Java, argomenti, JSON, file Spring e mount. Escludere override concorrenti. |
+| `startupSha256` | Avvio diretto 000 → 111, riavvio, catalogo assente o incoerente e outbox pendente. Nessuna callback prima della validazione locale, v1 invariato. |
+| `returnV32Sha256` | Nuova D-080 sullo stesso DB V32 popolato. Dopo scritture reali in 111 arrestare il candidato, ripristinare #85 in 000 e verificare storia, letture, scritture e retry. |
+| `prerequisitesSha256` | Binding precedenti, quiescenza, prova di continuità, finestra sufficiente per il ritorno e review Deploy. |
+
+Conservare i rapporti con la ricevuta. Il codice controlla struttura,
+legami e digest della ricevuta. La valutazione dei risultati spetta agli
+owner. Se la prova di avvio fallisce restare sulla 45 e riaprire la decisione.
+
+**Profilo e sito.** Impostare `N=45` nella procedura di pin. Nella bozza
+privata conservare `semantic.reviewBatch` e la CI completa #85 della 45,
+aggiornare `predecessorMigrations` con il suo inventario esatto fino a V32 e
+allineare la sonda all'indice di 45. Usare il sito con tutti i campi v2
+descritti sotto, schema `ouf.semantic-provider-r3-t2-book-site.v3` e un
+solo campo aggiuntivo `rowModel` con le seguenti chiavi obbligatorie.
+
+* `operation` vale `rowModel`. `origin`, `forward` e `return` valgono 45, 46 e 47.
+* `before`, `after` e `present` sono oggetti chiusi con i tre booleani
+  `enabled`, `remoteEnabled` e `v2Enabled`. `before` è 000, `after` è 111.
+  `present` registra per ciascuna chiave la presenza nel frame 45.
+  Il pin riporta `after` in `semantic.rowModel`. Una tripla parziale,
+  un no-op o un valore diverso da un booleano JSON fermano la preparazione.
+* Calcolare `sourceSha256` e `targetSha256` con `semantic_configuration`
+  sulla 45 e sulla sua copia modificando soltanto `Config.Env`. Sostituire
+  in posizione `OUF_SEM_ROW_MODEL_ENABLED`, `OUF_SEM_ROW_MODEL_REMOTE_ENABLED`
+  e `OUF_SEM_ROW_MODEL_V2_ENABLED` con valori `true`, aggiungendo in questo
+  ordine quelli assenti. Preservare il batch anche se assente, worker,
+  provider e alias. Docker assegna le MAC. Fermarsi su ogni deriva del digest.
+* `ciSha256` è il digest del JSON canonico A2 di `nextSuccessorImage.ci`,
+  `archiveSha256` quello dell'archivio ammesso della 45. `qualificationSha256`
+  lega i byte di `qualification.json`.
+
+**Unico delta A2.** Dopo review generare i quattro wrapper 46/47 da una
+sola revisione, pubblicarli LF nella consegna separata e usare `--origin 45`
+con `--retire-return`. Riusare start/stop/probe 46, aggiungere quelli per 47.
+Conservare `releases["44"]`. Controllare nel manifest `semanticT2Retirement`
+e `rowModelReplacement` con entrambe le terne di pin precedenti e nuove,
+i due manifest e la famiglia `t2-release-45`. La prova rimane in
+`releases["45"]`. L'installer confronta i blob, il render e la consegna anche
+alla reinstallazione. Dopo l'apply A2 rileggere profilo e pin. La 46 verso
+#81 è ritirata. Un futuro ritorno a #81 richiede nuova consegna e nuova D-080.
+
+**Esecuzione e arresto.** Seguire la [procedura §4](PROCEDURE_RILASCIO.md)
+e D-072. Attendere `SEMANTIC_T2_ORIGIN_PREPARED` prima dello stop.
+Coordinatore per dispatch e plan `release=next`, coda vuota, revisore A2
+per apply sul digest, DBA per storia e checksum V32. Nessun SQL pendente.
+Approvare separatamente `migrate` anche a zero se richiesto. Autorità per
+sign sul digest di issue. Dopo upgrade, start e USR1 verificare testa,
+profilo, CID, lease, alias, readiness, `C_PROBE_PASSED` e archivio.
+Provare binding locali, callback controllate, dinieghi, revoche, outbox,
+checkpoint su altra replica, origine, CSRF, v1 e isolamento dei CID trattenuti.
+
+Su deriva tenere chiusi gli ingressi, bloccare nuove callback e conservare
+pratiche legate, checkpoint, outbox e revoche. Prima della firma usare il
+recupero A2 sulla 45. Su esito incerto riconciliare claim, ricevute e
+journal. Dopo firma e installazione della 46 usare `direction=return` con
+nuove approvazioni per la 47. Il book verifica la ricevuta e ricompone
+l'andata. Riavviare il CID custodito di 45 con la sua ENV originale, incluse
+le assenze. Rileggere `completed-forward` ripristinato sulla 47. Nessun replay
+o downgrade SQL. Ingresso pubblico e grant restano separati.
+
+Per D-082 collegare continuità e v1 a `PET-semantic-168`, dipendenze locali
+mancanti a `PET-semantic-287`, arresto e ritorno a `PET-semantic-327`.
+Trasmettere al coordinatore data, revisione ed evidenza CI quando disponibili.
+Restano da qualificare DB, job, PublicationSet e readiness sul banco.
+
 ### Abilitare il lotto di revisione Semantic
 
 Nel profilo A2 da installare, impostare `semantic.reviewBatch.enabled`
@@ -180,7 +269,7 @@ al booleano desiderato.
 ```
 
 Il preflight segnala `SEMANTIC_REVIEW_BATCH_NOT_CONFIGURED` se manca il
-parametro. In quel caso il lotto è spento. Controllare `reviewBatch`
+parametro. Nei rilasci ordinari il lotto è allora spento. In D-138 resta invariato. Controllare `reviewBatch`
 nel piano e `OUF_SEM_REVIEW_BATCH_ENABLED` in `request.Env` prima
 dell'apply. L'impronta R3 della configurazione Semantic comprende
 `Config.Env` e la verifica al gate confronta l'ambiente risultante con

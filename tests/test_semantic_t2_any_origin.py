@@ -486,6 +486,68 @@ class AnyOrigin(unittest.TestCase):
                 self.assertEqual(origin['documents'][f'versions/{n}/{T2.SOUTHBOUND}'],
                                  back['documents'][f'versions/{n + 2}/{T2.SOUTHBOUND}'])
 
+    def test_row_model_book_recomputes_target_before_stop(self):
+        image = 'sha256:' + '3'*64
+        env = ['KEEP=yes', 'OUF_SEM_ROW_MODEL_REMOTE_ENABLED=false']
+        old = dict(Id='a'*64, Image=image, Config=dict(Hostname='fixture', Env=env),
+                   HostConfig={}, NetworkSettings={'Networks': {}}, Mounts=[], Path='gate', Args=[])
+        target = {**old, 'Config': dict(Hostname='fixture', Env=[
+            'KEEP=yes', 'OUF_SEM_ROW_MODEL_REMOTE_ENABLED=true',
+            'OUF_SEM_ROW_MODEL_ENABLED=true', 'OUF_SEM_ROW_MODEL_V2_ENABLED=true'])}
+        original = dict(image=image, configurationSha256=T2.S.semantic_configuration(old))
+        on = dict(enabled=True, remoteEnabled=True, v2Enabled=True)
+        model = dict(operation='rowModel', origin=45, forward=46, **{'return': 47},
+                     before=dict.fromkeys(on, False), after=on, present=dict(on, enabled=False, v2Enabled=False),
+                     sourceSha256=original['configurationSha256'], targetSha256=T2.S.semantic_configuration(target),
+                     ciSha256='4'*64, archiveSha256='5'*64, qualificationSha256='6'*64)
+        T2.check_row_frame(old, original, model)
+        for drift in (dict(present=on), dict(targetSha256='7'*64), dict(after=dict(on, v2Enabled=False))):
+            with self.assertRaises(T2.A.OperationDenied):
+                T2.check_row_frame(old, original, {**model, **drift})
+        with self.assertRaisesRegex(T2.A.OperationDenied, T2.PEER):
+            T2.check_profile(original, dict(original, configurationSha256=model['targetSha256']), returning=False)
+
+    def test_row_model_signed_pair(self):
+        base, retained = list(self.publications())[-1]
+        origin = self.issue(self.selected(base, retained), base)
+        C = self.C
+        def select(forward=None):
+            inputs = self.selected(origin, retained, forward)
+            files = inputs["files"]
+            selection = C.document(files[T2.INPUT])
+            old = selection["originalProfile"]
+            target = {**old, "configurationSha256": "7"*64}
+            on = dict(enabled=True, remoteEnabled=True, v2Enabled=True)
+            model = dict(operation="rowModel", origin=45, forward=46, **{"return": 47},
+                         before=dict.fromkeys(on, False), after=on, present=dict.fromkeys(on, False),
+                         sourceSha256=old["configurationSha256"], targetSha256=target["configurationSha256"],
+                         ciSha256="4"*64, archiveSha256="5"*64, qualificationSha256="6"*64)
+            selection.update(schema=T2.ROW_RELEASE, rowModel=model, siteSha256="8"*64,
+                             direction="return" if forward else "forward", forwardProfile=target if forward else None)
+            files[T2.INPUT] = C.canonical(selection)
+            files["semanticProfile"] = C.canonical(old if forward else target)
+            return inputs
+        inputs = select()
+        chosen = C.document(inputs["files"][T2.INPUT])
+        site = dict(schema=self.book["ROW_SITE"], originalCid=chosen["originalCid"],
+                    rowModel=chosen["rowModel"], image=chosen["originalProfile"]["image"])
+        self.book["check_selection"](site, chosen["siteSha256"], chosen)
+        with self.assertRaises(T2.A.OperationDenied):
+            self.book["check_selection"](site, "9"*64, chosen)
+        for edit in (dict(direction="return"), dict(selectedCid=chosen["originalCid"]), dict(sequence=48)):
+            with self.assertRaises(T2.A.OperationDenied):
+                T2.selection(C.canonical({**chosen, **edit}), C.document)
+        forward = self.issue(inputs, origin)
+        back = self.issue(select(forward), forward)
+        self.assertEqual(origin["documents"]["versions/45/" + T2.SOUTHBOUND],
+                         back["documents"]["versions/47/" + T2.SOUTHBOUND])
+        for prior, data in ((origin, inputs), (forward, select(forward))):
+            selected = C.document(data["files"][T2.INPUT])
+            selected["rowModel"]["targetSha256"] = "9"*64
+            data["files"][T2.INPUT] = C.canonical(selected)
+            with self.assertRaises(T2.A.OperationDenied):
+                self.issue(data, prior)
+
     def test_non_peer_drift_and_unlinked_return_are_refused(self):
         _, (origin, files), _ = self.publications()
         inputs = self.selected(origin, files)
@@ -677,19 +739,22 @@ class AnyOrigin(unittest.TestCase):
         generator = runpy.run_path(str(ROOT / 'scripts/gen_r3_runbook_delivery.py'))
         revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT).decode().strip()
         names = ('scripts/semantic-t2-r3-book.py', 'tools/semantic_provider_r3/semantic_t2.py',
-                 self.C.MANDATES)
+                 'tools/privileged_executor/semantic_t2_install_books.py', self.C.MANDATES)
         overrides = {name: (ROOT / name).read_bytes().replace(b'\r\n', b'\n')
                      for name in (*names, 'scripts/gen_r3_runbook_delivery.py',
                                   'scripts/semantic_t2_book_sources.py')}
         with generator['git_sources'](revision) as base:
             working = generator['OverlaySources'](base, overrides)
-            books, delivery = self.pin['release_delivery'](ROOT, revision, 44, generator, working)
-        digest = self.C.sha(delivery['SHA256SUMS']).encode()
-        installer = runpy.run_path(str(ROOT / 'scripts/install-ouf-a2.py'))
-        for operation, number in (('issue', 45), ('upgrade', 45), ('issue', 46), ('upgrade', 46)):
-            book = books[f'r3-{operation}-v{number}.sh']
-            installer['check_book_family'](book, operation, str(number), 't2-release-44',
-                                            {'t2-release-44': digest})
-        for name in names:
-            self.assertEqual(delivery[name], overrides[name])
+            installer = runpy.run_path(str(ROOT / 'scripts/install-ouf-a2.py'))
+            for origin in (44, 45):
+                family = f't2-release-{origin}'
+                books, delivery = self.pin['release_delivery'](ROOT, revision, origin, generator, working)
+                digest = self.C.sha(delivery['SHA256SUMS']).encode()
+                self.assertEqual(len(books), 4)
+                for number in (origin + 1, origin + 2):
+                    for operation in ('issue', 'upgrade'):
+                        book = books[f'r3-{operation}-v{number}.sh']
+                        installer['check_book_family'](book, operation, str(number), family, {family: digest})
+                for name in names:
+                    self.assertEqual(delivery[name], overrides[name])
 
