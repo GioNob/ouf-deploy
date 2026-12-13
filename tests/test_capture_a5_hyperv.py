@@ -18,7 +18,12 @@ POWERSHELL = shutil.which("powershell.exe")
 @unittest.skipUnless(os.name == "nt" and POWERSHELL, "Requires Windows PowerShell")
 class A5HyperVTests(unittest.TestCase):
     def test_seed_only_checks_image_and_rotates_instance_before_hyperv(self):
-        from test_installer_seed import fixture, c4_bytes, sha
+        from test_installer_seed import fixture, c4_bytes, sha, snapshot
+
+        # Keep the compiler at the same depth in this checkout, with the approved blobs.
+        scripts = snapshot(Path(self.enterContext(tempfile.TemporaryDirectory(dir=SCRIPTS.parent))))
+        for name in ("New-OufRebuildVm.ps1", "A5-Paths.ps1", "installer-seed.py"):
+            shutil.copyfile(SCRIPTS / name, scripts / name)
 
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder).resolve()
@@ -35,7 +40,7 @@ class A5HyperVTests(unittest.TestCase):
                 } catch { $_.Exception.Message }
             """
             def invoke(code=command):
-                return self.run_powershell("New-OufRebuildVm.ps1", code, A5_CONTEXT=str(path),
+                return self.run_powershell(scripts / "New-OufRebuildVm.ps1", code, A5_CONTEXT=str(path),
                                            A5_DIGEST=sha(ctx), A5_PYTHON=sys.executable)
 
             first, second = json.loads(invoke()), json.loads(invoke())

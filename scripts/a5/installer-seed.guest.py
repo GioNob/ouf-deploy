@@ -1,6 +1,7 @@
 """Root-only NoCloud entry point. The boot command never accepts an approval."""
 import base64
 from contextlib import contextmanager
+from datetime import datetime, timedelta
 import hashlib
 import ipaddress
 import json
@@ -99,7 +100,39 @@ def locked():
         os.close(fd)
 
 
-def preflight(seed):
+def check_network(seed, uplink):
+    net = ipaddress.IPv4Network(seed["cidr"])
+    interfaces = json.loads(run("ip", "-j", "-d", "-4", "addr", "show", "up", "scope", "global"))
+    active = [i for i in interfaces if i["addr_info"]]
+
+    def addresses(interface):
+        return [(a["local"], a["prefixlen"]) for a in interface["addr_info"]]
+
+    external = [i for i in active if addresses(i) == [(seed["address"], net.prefixlen)]]
+    check(len(external) == 1 and ipaddress.IPv4Address(seed["address"]) in net, "SEED_NETWORK")
+    name = external[0]["ifname"]
+    check(name and (uplink is None or name == uplink), "SEED_NETWORK")
+    active.remove(external[0])
+    if active:
+        # A5 starts a fresh daemon. No user-defined networks exist at this step.
+        check(uplink is not None and len(active) == 1 and active[0]["ifname"] != name
+              and active[0].get("linkinfo", {}).get("info_kind") == "bridge", "SEED_NETWORK")
+        observed = json.loads(run("docker", "network", "inspect", "bridge"))
+        check(len(observed) == 1, "SEED_NETWORK")
+        bridge = observed[0]
+        options = bridge["Options"]
+        check(bridge["Name"] == bridge["Driver"] == "bridge" and bridge["Scope"] == "local"
+              and options.get("com.docker.network.bridge.default_bridge") == "true"
+              and options.get("com.docker.network.bridge.name") == active[0]["ifname"]
+              and len(bridge["IPAM"]["Config"]) == 1, "SEED_NETWORK")
+        config = bridge["IPAM"]["Config"][0]
+        subnet = ipaddress.IPv4Network(config["Subnet"])
+        check(not subnet.overlaps(net) and ipaddress.IPv4Address(config["Gateway"]) in subnet
+              and addresses(active[0]) == [(config["Gateway"], subnet.prefixlen)], "SEED_NETWORK")
+    return name
+
+
+def preflight(seed, uplink=None):
     cfg = seed["initial"]
     check(sys.platform == "linux" and sys.version_info[:2] == (3, 13)
           and ".".join(map(str, sys.version_info[:3])) == seed["pins"]["python"], "SEED_PYTHON")
@@ -108,13 +141,10 @@ def preflight(seed):
     check(run("timedatectl", "show", "-p", "NTPSynchronized", "--value").strip() == b"yes"
           and seed["validFrom"] <= time.time() < seed["validUntil"], "SEED_TIME")
     check(seed["networkAuthorized"] is True and seed["protected"] is True, "SEED_AUTHORITY")
-    net = ipaddress.IPv4Network(seed["cidr"])
-    interfaces = json.loads(run("ip", "-j", "-4", "addr", "show", "up", "scope", "global"))
-    local = [(a["local"], a["prefixlen"]) for i in interfaces for a in i["addr_info"]]
-    check((seed["address"], net.prefixlen) in local
-          and all(ipaddress.IPv4Address(ip) in net for ip, _ in local), "SEED_NETWORK")
+    interface = check_network(seed, uplink)
     answers = socket.getaddrinfo(cfg["dnsName"], None, socket.AF_INET)
     check({a[4][0] for a in answers} == {seed["address"]}, "SEED_DNS")
+    return interface
 
 
 def tools(seed):
@@ -198,24 +228,34 @@ def native(seed, phase, approved=None):
 
 
 def validate_plan(cfg, plan):
+    check(isinstance(plan, dict), "SEED_PLAN")
     details = {k: v for k, v in plan.items() if k != "planSha256"}
     expected = {k: cfg[k] for k in ("installationId", "revision", "hostId", "a2Ref", "seedRef",
                                    "profileSha256", "manifestSha256", "factsSha256",
                                    "deployCommit", "runnerName")}
     expected.update(step="06", operation="a2-initial", phase="plan", status="PLANNED",
                     operations=["bootstrap-check"], configSha256=digest(canonical(cfg)))
-    if "root" in details or "attempt" in details:
-        check(type(details["attempt"]) is int and details["attempt"] == 1
-              and details["root"]["action"] == "create" and "previousReceiptSha256" not in details,
+    expected.update(attempt=1, root={"path": "/opt/ouf-a2", "action": "create", "before": None,
+                                    "after": {"uid": 0, "mode": "0o700"}})
+    modes = {"/opt/ouf-a2/lock": "0o600", "/opt/ouf-a2/profile.json": "0o600",
+             "/usr/local/sbin/ouf-a2": "0o755", "/etc/sudoers.d/ouf-a2": "0o440"}
+    files = details.get("files")
+    check(isinstance(files, dict) and set(files) == set(modes)
+          and isinstance(details.get("preconditionsSha256"), str)
+          and re.fullmatch("[0-9a-f]{64}", details["preconditionsSha256"]), "SEED_PLAN")
+    for path, mode in modes.items():
+        spec = files[path]
+        check(isinstance(spec, dict) and isinstance(spec.get("after"), dict), "SEED_PLAN")
+        sha = spec["after"].get("sha256")
+        check(isinstance(sha, str) and re.fullmatch("[0-9a-f]{64}", sha)
+              and spec == {"action": "create", "before": None, "after": {"sha256": sha, "mode": mode}},
               "SEED_PLAN")
-    check(plan["planSha256"] == digest(canonical(details))
-          and all(details[k] == v for k, v in expected.items())
-          and re.fullmatch("[0-9a-f]{64}", details["preconditionsSha256"])
-          and details["files"] and all(f["action"] == "create" for f in details["files"].values()),
-          "SEED_PLAN")
+    expected.update(files=files, preconditionsSha256=details["preconditionsSha256"])
+    check(canonical(details) == canonical(expected)
+          and plan.get("planSha256") == digest(canonical(details)), "SEED_PLAN")
 
 
-def review(seed, planned, raw):
+def review(seed, planned, raw, *, historical=False):
     envelope = decode(raw)
     check(set(envelope) == {"review", "signature"}, "SEED_REVIEW")
     proof = envelope["review"]
@@ -232,8 +272,8 @@ def review(seed, planned, raw):
         check(type(proof[key]) is int and proof[key] > 0, "SEED_REVIEW")
         expected[key] = proof[key]
     check(canonical(proof) == canonical(expected)
-          and planned["plannedAt"] <= proof["approvedAt"] <= time.time() < proof["expiresAt"]
-          <= seed["validUntil"], "SEED_REVIEW")
+          and planned["plannedAt"] <= proof["approvedAt"] < proof["expiresAt"] <= seed["validUntil"]
+          and (historical or proof["approvedAt"] <= time.time() < proof["expiresAt"]), "SEED_REVIEW")
     return envelope
 
 
@@ -242,33 +282,53 @@ def private_journal(journal):
     check(journal.is_dir() and stat.S_IMODE(journal.stat().st_mode) == 0o700, "SEED_JOURNAL")
 
 
+def review_receipt(plan, proof):
+    return {"contract": "ouf.a2-initial-review.v1", "decision": "APPROVED",
+            "reviewRef": "ref:review/" + digest(canonical(proof)),
+            **{k: plan[k] for k in ("hostId", "deployCommit", "planSha256")},
+            **{k: proof["review"][k] for k in ("runId", "runAttempt", "jobId")}}
+
+
 def publish_review(cfg, plan, proof):
     journal = Path(cfg["paths"]["journal"])
     private_journal(journal)
-    receipt = {"contract": "ouf.a2-initial-review.v1", "decision": "APPROVED",
-               "reviewRef": "ref:review/" + digest(canonical(proof)),
-               **{k: plan[k] for k in ("hostId", "deployCommit", "planSha256")},
-               **{k: proof["review"][k] for k in ("runId", "runAttempt", "jobId")}}
+    receipt = review_receipt(plan, proof)
     name = "a2-review-" + plan["planSha256"] + ".json"
     record(name, receipt, journal)
-    check(private_record(journal / name) == receipt, "SEED_JOURNAL")
+    check(canonical(private_record(journal / name)) == canonical(receipt), "SEED_JOURNAL")
     return receipt
 
 
+@contextmanager
+def after_intent():
+    try:
+        yield
+    except (Held, OSError, ValueError, KeyError, TypeError, RecursionError, subprocess.SubprocessError):
+        raise Held("SEED_UNCERTAIN") from None
+
+
 def verify_result(cfg, plan, receipt, result):
-    expected = {k: v for k, v in plan.items() if k not in ("files", "root", "phase", "status")}
-    expected.update(phase="apply", readback="VERIFIED")
-    if "attempt" in plan:
+    with after_intent():
+        validate_plan(cfg, plan)
         journal = Path(cfg["paths"]["journal"])
+        private_journal(journal)
+        published = private_record(journal / f"a2-review-{plan['planSha256']}.json")
         intent = private_record(journal / "a2-initial-00000001.intent.json")
         observed = private_record(journal / "a2-initial-00000001.result.json")
-        check(intent == {"plan": plan, "review": receipt, "startedAt": result["startedAt"]}
+        check(canonical(published) == canonical(receipt)
+              and canonical(intent) == canonical({"plan": plan, "review": receipt,
+                                                   "startedAt": result["startedAt"]})
               and canonical(result) == canonical(observed) and type(result["durationMs"]) is int
               and result["durationMs"] >= 0, "SEED_UNCERTAIN")
-        expected.update(status="VERIFIED", intentSha256=digest(canonical(intent)),
+        start, finish = (datetime.fromisoformat(result[k]) for k in ("startedAt", "finishedAt"))
+        check(start.utcoffset() == finish.utcoffset() == timedelta(0) and start <= finish,
+              "SEED_UNCERTAIN")
+        expected = {k: v for k, v in plan.items() if k not in ("files", "root", "phase", "status")}
+        expected.update(phase="apply", readback="VERIFIED", status="VERIFIED",
+                        intentSha256=digest(canonical(intent)),
                         **{k: result[k] for k in ("startedAt", "finishedAt", "durationMs")},
                         **{k: receipt[k] for k in ("reviewRef", "runId", "runAttempt", "jobId")})
-    check(canonical(result) == canonical(expected), "SEED_UNCERTAIN")
+        check(canonical(result) == canonical(expected), "SEED_UNCERTAIN")
 
 
 def cloud_ready():
@@ -284,25 +344,69 @@ def generation():
     return value
 
 
+def saved_plan(cfg, identity):
+    plan = read("plan.json")
+    validate_plan(cfg, plan)
+    planned = read("planned.json")
+    check(isinstance(planned, dict) and isinstance(planned.get("uplink"), str) and planned["uplink"]
+          and type(planned.get("plannedAt")) is int
+          and canonical(planned) == canonical({**identity, "phase": "plan", "planSha256": plan["planSha256"],
+                                              "plannedAt": planned["plannedAt"], "uplink": planned["uplink"]}),
+          "SEED_DRIFT")
+    return plan, planned
+
+
+def final_record(intent, receipt, result):
+    return {"native": result, "reviewRef": receipt["reviewRef"],
+            "previousReceiptSha256": digest(canonical(intent))}
+
+
+def stop_after_intent(seed, identity):
+    # Historical verification never authorizes another apply, even after expiry.
+    with after_intent():
+        cfg = seed["initial"]
+        check(canonical(read("boot.json")) == canonical(identity), "SEED_DRIFT")
+        plan, planned = saved_plan(cfg, identity)
+        intent = read("intent.json")
+        verified = read("verified.json")
+        check(isinstance(intent, dict) and set(intent) == {"reviewProof", "previousReceiptSha256"}
+              and intent["previousReceiptSha256"] == digest(canonical(planned)), "SEED_UNCERTAIN")
+        proof = review(seed, planned, canonical(intent["reviewProof"]), historical=True)
+        receipt = review_receipt(plan, proof)
+        result = verified["native"]
+        check(canonical(verified) == canonical(final_record(intent, receipt, result)), "SEED_UNCERTAIN")
+        verify_result(cfg, plan, receipt, result)
+    raise Held("SEED_CONSUMED")
+
+
 def execute(mode, raw=b""):
     with locked():
         seed = read("seed.json")
         cfg = seed["initial"]
         check(str(ROOT) == seed["seedRoot"], "SEED_ROOT")
         identity = {"instanceId": generation(), "seedSha256": digest(canonical(seed)),
+                    "scriptSha256": seed.get("scriptSha256"),
                     **{k: cfg[k] for k in ("installationId", "revision", "hostId", "seedRef", "deployCommit")}}
-        if os.path.lexists(ROOT / "intent.json"):
-            raise Held("SEED_CONSUMED" if (ROOT / "verified.json").exists() else "SEED_UNCERTAIN")
+        if os.path.lexists(ROOT / "intent.json") or os.path.lexists(ROOT / "verified.json"):
+            stop_after_intent(seed, identity)
+        scripts = {}
+        for name in ("installer-seed.guest.py", "install-docker.sh"):
+            trusted(ROOT / name)
+            scripts[name] = digest((ROOT / name).read_bytes())
+        check(seed.get("scriptSha256") == scripts, "SEED_SCRIPT")
         new = not os.path.lexists(ROOT / "boot.json")
         check(not new or mode == "boot", "SEED_NOT_PLANNED")
         if new:
             ROOT.chmod(0o700)
             record("boot.json", identity)
-        check(read("boot.json") == identity, "SEED_DRIFT")
-        preflight(seed)
+        check(canonical(read("boot.json")) == canonical(identity), "SEED_DRIFT")
         if new:
+            uplink = preflight(seed)
             prepare(seed)
+            check_network(seed, uplink)
         else:
+            plan, planned = saved_plan(cfg, identity)
+            preflight(seed, planned["uplink"])
             tools(seed)
         verify_clone(seed)
         if new:
@@ -310,12 +414,8 @@ def execute(mode, raw=b""):
             validate_plan(cfg, plan)
             record("plan.json", plan)
             record("planned.json", {**identity, "phase": "plan", "planSha256": plan["planSha256"],
-                                    "plannedAt": int(time.time())})
-        plan = read("plan.json")
-        validate_plan(cfg, plan)
-        planned = read("planned.json")
-        check(planned == {**identity, "phase": "plan", "planSha256": plan["planSha256"],
-                          "plannedAt": planned["plannedAt"]}, "SEED_DRIFT")
+                                    "plannedAt": int(time.time()), "uplink": uplink})
+            plan, planned = saved_plan(cfg, identity)
         if mode == "boot":
             return {"status": "AWAITING_REVIEW"}
         cloud_ready()
@@ -323,12 +423,17 @@ def execute(mode, raw=b""):
             return planned
         check(mode == "apply" and raw, "SEED_REVIEW")
         proof = review(seed, planned, raw)
-        record("intent.json", {"reviewProof": proof, "previousReceiptSha256": digest(canonical(planned))})
+        intent = {"reviewProof": proof, "previousReceiptSha256": digest(canonical(planned))}
+        record("intent.json", intent)
+        check(canonical(read("intent.json")) == canonical(intent), "SEED_UNCERTAIN")
         receipt = publish_review(cfg, plan, proof)
         result = native(seed, "apply", plan["planSha256"])
         verify_result(cfg, plan, receipt, result)
-        record("verified.json", {"native": result, "reviewRef": receipt["reviewRef"],
-                                 "previousReceiptSha256": digest(canonical(read("intent.json")))})
+        final = final_record(intent, receipt, result)
+        with after_intent():
+            check(canonical(read("intent.json")) == canonical(intent), "SEED_UNCERTAIN")
+            record("verified.json", final)
+            check(canonical(read("verified.json")) == canonical(final), "SEED_UNCERTAIN")
         return {"readback": "VERIFIED"}
 
 
