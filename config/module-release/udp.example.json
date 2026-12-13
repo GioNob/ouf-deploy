@@ -47,16 +47,16 @@
   "ci": {
     "repository": "GioNob/ouf-udp-object-resolution",
     "workflow": "module-ci.yml",
-    "pullRequest": 71,
-    "sourceCommit": "baad113cdabe101596669441f275ae5df528c579",
-    "sourceTree": "5a3b6225f6e4a6e733f83d333a384fc0021a7cd4",
+    "pullRequest": 74,
+    "sourceCommit": "46ce52ca7f8589335eb01e70421d6df59a0909de",
+    "sourceTree": "e3e43c6db9e558d9d207a43e6db361750361d4ba",
     "manifestSchema": "ouf.udp-tested-image.v1",
     "imageName": "ouf-udp",
-    "runId": 46716110549,
+    "runId": 49040415522,
     "runAttempt": 1,
-    "artifactId": 15525740449,
-    "zipSha256": "5420dba6efb010cf76579d20101de57b80ab6ff440c86ee845b0e0dcce0e1067",
-    "imageId": "sha256:618bf4a7b63503192ea284f76b04fcb0e1895d424f9f6bdc05143abea587df22",
+    "artifactId": 16645500652,
+    "zipSha256": "65c9f7588daf1bb5aebcc91ab8e4ac696cceba1b9d16860bf195dc69231a4ac7",
+    "imageId": "sha256:416faf9327508ebdab9cc6da15eda6b12d4ceb77792e12349c529614674b2fee",
     "artifactPrefix": "udp-governed-image"
   }
 }

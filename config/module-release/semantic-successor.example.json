@@ -2,12 +2,17 @@
   "ci": {
     "repository": "GioNob/ouf-semantic-registry",
     "workflow": "module-ci.yml",
-    "pullRequest": 68,
-    "sourceCommit": "455dd654cedb67c923b1334e784ca100932d8412",
-    "sourceTree": "d166347d223397339d8bafc02a5b62d305b62e78",
+    "pullRequest": 85,
+    "sourceCommit": "6fe26f97a59b585d77bab32e5798b0bd2365dd6b",
+    "sourceTree": "a0b94ce4ff540ede90502fefa99d3267ae889eb9",
     "imageName": "ouf-semantic-registry",
     "manifestSchema": "ouf.semantic-tested-image.v1",
-    "artifactPrefix": "semantic-registry-governed-image"
+    "artifactPrefix": "semantic-registry-governed-image",
+    "runId": 49035049021,
+    "runAttempt": 1,
+    "artifactId": 16642018991,
+    "zipSha256": "d0fd4b2cf118efe8607f9e68ddccac41ec8afb50ea7994f1b7eb5b324f74e194",
+    "imageId": "sha256:d77278efa0844a640aa017b897a827edfe3817e7dc53f23e3c5611b62c556820"
   },
   "migrationsField": "flywayMigrations"
 }
