@@ -11,6 +11,7 @@ from . import H, ROOT, digest, fields, identifier, load, require
 from .selection import UNITS
 
 PROFILE = ROOT / "profiles/row-model/profile.json"
+PROFILE_HASH = "sha256:98c709314c24b4ea8dd1abb0f4ad910d0fbb26c21d7916ed9a860b79a0ec6e9c"
 LEGACY = {
     "OUF_UDP_IAM_ENABLED", "OUF_ING_IAM_ENABLED",
     "OUF_SEM_REVIEW_BATCH_ENABLED", "OUF_ANALYSIS_FILE_UNIT_BATCH_ENABLED",
@@ -64,8 +65,7 @@ def gateway(settings, batch, bundle, manifest_pin):
 
 def render(profile, candidates, refs, existing, supplied):
     """candidates holds the independently extracted property -> binding matrix."""
-    require(H(profile) == "sha256:98c709314c24b4ea8dd1abb0f4ad910d0fbb26c21d7916ed9a860b79a0ec6e9c",
-            "OFF_PROFILE")
+    require(H(profile) == PROFILE_HASH, "OFF_PROFILE")
     matrix = profile["bindings"]
     require(candidates == matrix, "CANDIDATE_BINDINGS")
     require(refs.keys() == profile["installationRefs"].keys(), "REFERENCE_GROUPS")

@@ -136,7 +136,10 @@ class Profiles(unittest.TestCase):
         schema = load(ROOT / "contracts/configuration-register-v1.schema.json")
         self.assertEqual(registry["schema"], schema["properties"]["schema"]["const"])
         required = schema["properties"]["entries"]["items"]["required"]
-        self.assertEqual(len({entry["id"] for entry in registry["entries"]}), 5)
+        expected = {"profile", "selection", "keys", "state", "qualification",
+                    "periodic-profile", "periodic-custody", "periodic-evidence"}
+        self.assertCountEqual([entry["id"] for entry in registry["entries"]],
+                              ["deploy.row-model." + name for name in expected])
         for entry in registry["entries"]:
             self.assertEqual(set(entry), set(required))
             self.assertIs(type(entry["secrets"]), bool)
