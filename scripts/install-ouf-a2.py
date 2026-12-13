@@ -387,7 +387,7 @@ def visudo(*args):
     subprocess.run(["/usr/sbin/visudo", "-c", *args], check=True, stdout=subprocess.DEVNULL)
 
 
-def install(files, spec, *, directories=None, readback=None):
+def install(files, spec, *, directories=None, readback=None, root_action=None):
     changed = [Path(p) for p, row in spec.items() if row["action"] != "unchanged"]
     changed.sort(key=lambda p: p == RULE)
     visudo()
@@ -400,7 +400,7 @@ def install(files, spec, *, directories=None, readback=None):
         renewal = ROOT / "books" / "seaweedfs-cert-renewal"
         for directory in directories or (ROOT, ROOT / "lib", ROOT / "lib/module_release", ROOT / "books",
                                          renewal, renewal / json.loads(profile)["commit"], ROOT / "state", *journals(profile)):
-            if not directory.exists():
+            if root_action == "create" or (root_action is None and not directory.exists()):
                 directory.mkdir(mode=0o700)
                 sync_dir(directory.parent)
             safe(directory)

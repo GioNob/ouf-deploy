@@ -111,7 +111,8 @@ obbligatori. Il comando storico `bootstrap` resta riservato al percorso completo
    `paths.runner` e `paths.inbox` di quell'account e `paths.journal` di root,
    tutte 0700, disgiunte e con antenati in custodia root. Il seed identifica
    l'host tramite `seedRef`. Il piano non registra il runner e non legge dati
-   dall'inbox o dal journal.
+   dall'inbox. Nel journal legge soltanto lo storico riservato al bootstrap
+   iniziale (`a2-initial-*`). Riservare il journal a un solo host e installazione.
 3. Eseguire il solo piano nel contesto privato del custode.
 
 ```sh
@@ -119,24 +120,53 @@ obbligatori. Il comando storico `bootstrap` resta riservato al percorso completo
 ```
 
 Il JSON canonico elenca identità, impronte, capacità e per ogni file azione,
-stato iniziale, SHA-256 e modo attesi. Calcolare `planSha256` sugli stessi
-campi escluso il digest stesso. Conservare il piano in privato. Il custode
-del seed deve verificare fuori dal runner la review protetta sul digest, host
-e commit prima di consegnare il digest all'apply. Il digest da solo non prova
-la review. Nessun comando di installazione è delegato via sudoers.
+stato iniziale, SHA-256 e modo attesi. Include anche `root` con percorso,
+azione, stato iniziale (assente oppure UID e modo) e destinazione root 0700,
+`attempt` progressivo e, dalla seconda applicazione, `previousReceiptSha256`.
+Calcolare `planSha256` su tutti i campi escluso il digest stesso.
+
+Conservare il piano in privato. Dopo aver verificato la review protetta
+del job fuori dal runner, il custode del seed deposita in `paths.journal`
+il file `a2-review-<planSha256>.json` di proprietà root, regolare 0600,
+senza link, in formato canonico C4. Il documento ha esattamente questi campi.
+
+| Campi | Contenuto |
+|---|---|
+| `contract`, `decision` | `ouf.a2-initial-review.v1`, `APPROVED` |
+| `hostId`, `deployCommit`, `planSha256` | Valori esatti del piano sottoposto a review |
+| `reviewRef` | Riferimento privato alla review protetta, stessa sintassi di `seedRef` |
+| `runId`, `runAttempt`, `jobId` | Interi positivi del job operativo approvato |
+
+Il custode garantisce la provenienza del documento mediante il canale
+fidato del seed. L'installer verifica localmente custodia, formato, decisione
+e corrispondenza sotto lock. Non interroga il servizio di review. In assenza
+di evidenza fermarsi al piano. Nessun comando di installazione è delegato via sudoers.
 
 ```sh
 /usr/bin/python3 -I -B scripts/install-ouf-a2.py apply "$A2_PROFILE" --profile-kind initial --plan-sha256 "$APPROVED_PLAN_SHA256"
 ```
 
-Il lock esclusivo non bloccante protegge il secondo calcolo e la pubblicazione.
+Il lock esclusivo non bloccante protegge il secondo calcolo, la verifica
+della review, la pubblicazione e le scritture nel journal.
 Il manifesto contiene solo lock, profilo, eseguibile autonomo ricavato dal blob
 Git di `bootstrap.py` e regola sudoers senza argomenti. L'installer verifica
 sudoers con `visudo`, pubblica la regola per ultima e rilegge file, modi,
-clone e precondizioni prima di rilasciare il lock. La ripetizione parte da
-un nuovo piano con azioni `unchanged`. In caso di installazione parziale,
-estranea o difforme, fermarsi e riconciliare in custodia. Il minimo non
-aggiorna né sostituisce un'installazione esistente difforme.
+clone e precondizioni prima di rilasciare il lock.
+
+Prima di installare, l'installer salva piano originale, review e inizio UTC
+in `a2-initial-<tentativo>.intent.json` nel journal. Il progressivo parte da
+`00000001`. Prima dello stdout salva l'esito in `a2-initial-<tentativo>.result.json`
+con hash dell'intento, digest approvato, fine UTC e durata. Entrambi i file
+sono creati in esclusiva 0600, sincronizzati insieme alla directory e riletti.
+Se si perde lo stdout, recuperare l'esito dal journal. Ogni ripetizione
+richiede la verifica dell'intera catena, una rilettura conforme, un nuovo
+piano con azioni `unchanged` e una review sul suo digest.
+
+In caso di errore dopo l'intento, anche con rollback, l'installer tenta
+di registrare `UNCERTAIN`. Se manca l'esito, la catena è incompleta o i
+file sono privi di prova valida, fermarsi. Conservare i parziali e riconciliare
+con il custode stato effettivo, piano originale e journal prima di una
+ripresa con nuova review. Il minimo non esegue riparazioni o riprese automatiche.
 
 L'unica richiesta via stdin è un oggetto JSON UTF-8 di massimo 8192 byte
 con i tre campi `operation` uguale a `bootstrap-check`, `hostId` e `runnerName`.
@@ -147,11 +177,12 @@ La verifica esterna del job e del runner effettivo resta al passo 08.
 Non sono disponibili adozione, firme, cutover, moduli, comandi liberi o scritture.
 
 **Fatti per 09 e C6.** Conservare separatamente il piano `PLANNED` e
-l'evidenza nativa di rilettura `VERIFIED`, legati da `planSha256`. Entrambi
+l'evidenza nativa di rilettura `VERIFIED` (esito `UNCHANGED` alla ripetizione),
+legati da `planSha256`. Entrambi
 riportano installazione, revisione, host, riferimenti A2 e seed, passo,
 operazione, fase, runner atteso, commit, impronte di profilo, distinta, fatti
-per host, configurazione e precondizioni. L'owner del seed conserva per
-tentativo il job, la review e i tempi effettivi quando esistono. L'owner di 09
+per host, configurazione e precondizioni. L'owner del seed conserva anche
+la prova esterna del job e della review per tentativo. L'owner di 09
 deve riconciliare queste prove con lo stato riletto e ottenere una nuova
 review prima di promuovere capacità. Nessun CID, stato `READY` o ricevuta
 aggregata viene dedotto dal bootstrap. Vedere il [registro D-065](CONFIGURATION_REGISTER.md#bootstrap-a2-iniziale).

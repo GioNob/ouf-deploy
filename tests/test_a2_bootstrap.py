@@ -48,6 +48,7 @@ class Initial(unittest.TestCase):
         self.path.write_bytes(c4_bytes(self.cfg))
         self.path.chmod(0o600)
         self.head = self.cfg["deployCommit"]
+        self.journal = Path(self.cfg["paths"]["journal"])
         self.uid = 1234
         self.hostname = self.cfg["dnsName"]
         self.enterContext(patch.dict(sys.modules, pwd=SimpleNamespace(
@@ -103,6 +104,166 @@ class Initial(unittest.TestCase):
         return {p: (p.stat().st_ino, p.stat().st_mode, p.read_bytes() if p.is_file() else None)
                 for p in self.tmp.rglob("*")}
 
+    def approve(self, plan, **changes):
+        digest = plan["planSha256"]
+        review = {"contract": "ouf.a2-initial-review.v1", "decision": "APPROVED",
+                  "hostId": plan["hostId"], "deployCommit": plan["deployCommit"],
+                  "planSha256": digest, "reviewRef": "ref:review/" + digest,
+                  "runId": 10, "runAttempt": 1, "jobId": 20}
+        path = self.journal / f"a2-review-{digest}.json"
+        path.write_bytes(c4_bytes({**review, **changes}))
+        path.chmod(0o600)
+        return path
+
+    def apply_reviewed(self):
+        plan = self.cli()
+        self.approve(plan)
+        return self.cli("apply", plan["planSha256"])
+
+    def test_digest_alone_never_authorizes_apply(self):
+        digest = self.cli()["planSha256"]
+        before = self.snapshot()
+        with self.assertRaisesRegex(ValueError, "INITIAL_REVIEW"):
+            self.cli("apply", digest)
+        self.assertEqual(self.snapshot(), before)
+        self.visudo.assert_not_called()
+
+    def test_review_bound_to_approved_job_host_commit_and_digest(self):
+        plan = self.cli()
+        for change in ({"hostId": "other"}, {"deployCommit": "d" * 40},
+                       {"planSha256": "0" * 64}, {"decision": "DENIED"},
+                       {"reviewRef": ""}, {"jobId": True}, {"extra": 1}):
+            self.approve(plan, **change)
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "INITIAL_REVIEW"):
+                self.cli("apply", plan["planSha256"])
+        self.visudo.assert_not_called()
+        self.assertFalse(self.inst.RULE.exists())
+
+    def test_review_custody_and_recheck_under_lock(self):
+        plan = self.cli()
+        path = self.approve(plan)
+        digest = plan["planSha256"]
+        for mapping, value in ((self.owners, self.uid), (self.unsafe, 0o040)):
+            with patch.dict(mapping, {path: value}), self.assertRaisesRegex(ValueError, "INITIAL_REVIEW"):
+                self.cli("apply", digest)
+        original = path.read_bytes()
+        path.write_bytes(b'{"decision":"APPROVED",' + original[1:])
+        with self.assertRaisesRegex(ValueError, "INITIAL_REVIEW"):
+            self.cli("apply", digest)
+        path.write_bytes(original)
+
+        @contextmanager
+        def revoke(**kwargs):
+            path.unlink()
+            yield
+        self.lock.side_effect = revoke
+        with self.assertRaisesRegex(ValueError, "INITIAL_REVIEW"):
+            self.cli("apply", digest)
+        self.visudo.assert_not_called()
+        self.assertFalse(list(self.journal.iterdir()))
+
+    def test_v6_intent_sync_failure_prevents_install(self):
+        with patch.object(self.inst, "sync_dir", side_effect=OSError), self.assertRaises(OSError):
+            self.apply_reviewed()
+        self.visudo.assert_not_called()
+        self.assertFalse(self.inst.ROOT.exists())
+        with self.assertRaisesRegex(ValueError, "INITIAL_RECONCILIATION"):
+            self.cli()
+
+    def test_v6_interrupted_result_after_publication_stops_replay(self):
+        native_open = Path.open
+
+        def interrupt(path, *args, **kwargs):
+            if path.name.endswith(".result.json") and args == ("xb",):
+                raise OSError()
+            return native_open(path, *args, **kwargs)
+
+        with patch.object(Path, "open", interrupt), self.assertRaises(OSError):
+            self.apply_reviewed()
+        self.assertTrue(self.inst.RULE.exists())
+        original = self.snapshot()
+        with self.assertRaisesRegex(ValueError, "INITIAL_RECONCILIATION"):
+            self.cli()
+        self.assertEqual(self.snapshot(), original)
+
+    def test_v6_chain_and_private_receipt_checked_before_unchanged(self):
+        self.inst.ROOT.mkdir(mode=0o700)
+        self.apply_reviewed()
+        self.apply_reviewed()
+        path = self.journal / "a2-initial-00000001.result.json"
+        with patch.dict(self.owners, {path: self.uid}), self.assertRaisesRegex(ValueError, "INITIAL_RECONCILIATION"):
+            self.cli()
+        result = json.loads(path.read_bytes())
+        result["durationMs"] += 1
+        path.write_bytes(c4_bytes(result))
+        with self.assertRaisesRegex(ValueError, "INITIAL_RECONCILIATION"):
+            self.cli()
+
+    def test_v6_result_collision_never_overwrites_evidence(self):
+        path = self.journal / "a2-initial-00000001.result.json"
+
+        def collision(*args):
+            if self.inst.RULE.exists():
+                path.write_bytes(b"partial")
+        self.visudo.side_effect = collision
+        with self.assertRaises(FileExistsError):
+            self.apply_reviewed()
+        self.assertEqual(path.read_bytes(), b"partial")
+        with self.assertRaisesRegex(ValueError, "INITIAL_RECONCILIATION"):
+            self.cli()
+
+    def test_v6_intent_precedes_publication_and_receipt_survives_lost_stdout(self):
+        plan = self.cli()
+        self.approve(plan)
+        intent = self.journal / "a2-initial-00000001.intent.json"
+        receipt = self.journal / "a2-initial-00000001.result.json"
+
+        def verify_intent(*args):
+            if self.inst.RULE.exists():
+                self.assertEqual(json.loads(intent.read_bytes())["plan"], plan)
+                self.assertFalse(receipt.exists())
+
+        self.visudo.side_effect = verify_intent
+        with patch("builtins.print", side_effect=BrokenPipeError), self.assertRaises(BrokenPipeError):
+            self.cli("apply", plan["planSha256"])
+        self.assertTrue(self.inst.RULE.exists())
+        result = json.loads(receipt.read_bytes())
+        self.assertEqual(result["intentSha256"], sha(json.loads(intent.read_bytes())))
+        self.assertEqual(result["planSha256"], plan["planSha256"])
+        self.assertEqual(result["readback"], "VERIFIED")
+        self.assertEqual(self.cli()["previousReceiptSha256"], sha(result))
+        receipt.unlink()
+        with self.assertRaisesRegex(ValueError, "INITIAL_RECONCILIATION"):
+            self.cli()
+
+    def test_v6_conforming_files_without_journal_are_not_adopted(self):
+        self.apply_reviewed()
+        for record in self.journal.glob("a2-initial-*"):
+            record.unlink()
+        with self.assertRaisesRegex(ValueError, "INITIAL_RECONCILIATION"):
+            self.cli()
+
+    def test_empty_root_and_absent_root_require_separate_reviews(self):
+        absent = self.cli()
+        self.inst.ROOT.mkdir(mode=0o700)
+        empty = self.cli()
+        self.assertNotEqual(absent["planSha256"], empty["planSha256"])
+        self.assertEqual(empty["root"]["before"], {"uid": 0, "mode": "0o700"})
+        self.assertEqual(absent["root"]["action"], "create")
+        self.approve(empty)
+        self.inst.ROOT.rmdir()
+        with self.assertRaisesRegex(ValueError, "INSTALL_PLAN_DRIFT"):
+            self.cli("apply", empty["planSha256"])
+        self.assertFalse(self.inst.ROOT.exists())
+
+    def test_reviewed_empty_root_never_recreated_during_publication(self):
+        self.inst.ROOT.mkdir(mode=0o700)
+        self.visudo.side_effect = lambda *args: self.inst.ROOT.rmdir() if not args else None
+        with self.assertRaises(FileNotFoundError):
+            self.apply_reviewed()
+        self.assertFalse(self.inst.ROOT.exists())
+        self.assertFalse(self.inst.RULE.exists())
+
     def test_v1_plan_repeat_and_installed_imports(self):
         i = self.inst
         original = self.snapshot()
@@ -116,8 +277,9 @@ class Initial(unittest.TestCase):
                          (i.ENTRY, i.RULE, i.ROOT / "lock", i.ROOT / "profile.json")})
         for key in ("runId", "reviewRef", "cid", "oldImage", "runbooks", "token"):
             self.assertNotIn(f'"{key}"'.encode(), c4_bytes(plan))
-        digest = plan.pop("planSha256")
-        self.assertEqual(digest, sha(plan))
+        digest = plan["planSha256"]
+        self.assertEqual(digest, sha({k: v for k, v in plan.items() if k != "planSha256"}))
+        self.approve(plan)
         self.assertEqual(self.cli("apply", digest)["readback"], "VERIFIED")
         self.lock.assert_called_once_with(nonblocking=True)
         self.assertEqual(self.visudo.call_count, 3)
@@ -130,13 +292,22 @@ class Initial(unittest.TestCase):
                         "assert m['OPERATIONS']==('bootstrap-check',);"
                         "assert not {'pipeline','module_operation','mandate'}.intersection(sys.modules)",
                         str(i.ENTRY)], check=True, cwd=self.tmp)
-        before = self.snapshot()
         repeat = self.cli()
         self.assertTrue(all(v["action"] == "unchanged" for v in repeat["files"].values()))
+        self.approve(repeat)
+        before = self.snapshot()
         with patch.object(os, "replace") as replace:
-            self.cli("apply", repeat["planSha256"])
+            receipt = self.cli("apply", repeat["planSha256"])
             replace.assert_not_called()
-        self.assertEqual(before, self.snapshot())
+        self.assertEqual(receipt["status"], "UNCHANGED")
+        self.assertEqual(receipt["previousReceiptSha256"], repeat["previousReceiptSha256"])
+        after = self.snapshot()
+        self.assertEqual(before, {path: after[path] for path in before})
+        self.assertEqual(set(after) - set(before), {self.journal / f"a2-initial-00000002.{kind}.json"
+                                                   for kind in ("intent", "result")})
+        self.assertEqual(self.cli()["previousReceiptSha256"], sha(receipt))
+        with self.assertRaisesRegex(ValueError, "INSTALL_PLAN_DRIFT"):
+            self.cli("apply", repeat["planSha256"])
 
     def test_v2_v3_per_host_projection_and_predecessor_denial(self):
         for source in v3():
@@ -235,20 +406,29 @@ class Initial(unittest.TestCase):
             self.cli()
         self.assertFalse(self.inst.RULE.exists())
 
-    def test_v6_sudoers_rejection_and_rollback(self):
-        digest = self.cli()["planSha256"]
-        for calls in (2, 3):
-            self.visudo.side_effect = [None] * (calls - 1) + [OSError()]
-            with self.assertRaises(OSError):
-                self.cli("apply", digest)
-            self.assertFalse(self.inst.RULE.exists())
-            self.assertFalse(self.inst.ENTRY.exists())
+    def test_v6_sudoers_rejection_before_publication(self):
+        self.visudo.side_effect = [None, OSError()]
+        with self.assertRaises(OSError):
+            self.apply_reviewed()
+        self.assertFalse(self.inst.RULE.exists())
+        self.assertFalse(self.inst.ENTRY.exists())
+        with self.assertRaisesRegex(ValueError, "INITIAL_RECONCILIATION"):
+            self.cli()
+
+    def test_v6_sudoers_rollback_requires_reconciliation(self):
+        self.visudo.side_effect = [None, None, OSError()]
+        with self.assertRaises(OSError):
+            self.apply_reviewed()
+        self.assertFalse(self.inst.RULE.exists())
+        self.assertFalse(self.inst.ENTRY.exists())
         self.assertFalse(any(self.inst.ROOT.iterdir()))
-        self.visudo.side_effect = None
-        self.assertEqual(self.cli("apply", self.cli()["planSha256"])["readback"], "VERIFIED")
+        result = json.loads((self.journal / "a2-initial-00000001.result.json").read_bytes())
+        self.assertEqual(result["status"], "UNCERTAIN")
+        with self.assertRaisesRegex(ValueError, "INITIAL_RECONCILIATION"):
+            self.cli()
 
     def test_installed_operation_closed_and_rechecks_local_facts(self):
-        evidence = self.cli("apply", self.cli()["planSha256"])
+        evidence = self.apply_reviewed()
         installed = runpy.run_path(str(self.inst.ENTRY))
         request = {"operation": "bootstrap-check", "hostId": "core", "runnerName": self.cfg["runnerName"]}
 
@@ -275,13 +455,12 @@ class Initial(unittest.TestCase):
                 execute()
 
     def test_readback_drift_rolls_back_and_partial_state_is_not_adopted(self):
-        digest = self.cli()["planSha256"]
         def intervene(*args):
             if self.inst.RULE.exists():
                 self.unsafe[self.tmp / "journal"] = 0o022
         self.visudo.side_effect = intervene
         with self.assertRaisesRegex(ValueError, "INITIAL_DIRECTORY"):
-            self.cli("apply", digest)
+            self.apply_reviewed()
         self.assertFalse(self.inst.RULE.exists())
         self.assertFalse(self.inst.ENTRY.exists())
         self.unsafe.clear()
@@ -291,7 +470,7 @@ class Initial(unittest.TestCase):
 
     def test_installed_entry_checks_stdin_lock_and_profile_before_dispatch(self):
         i = self.inst
-        self.cli("apply", self.cli()["planSha256"])
+        self.apply_reviewed()
         raw = c4_bytes({"operation": "bootstrap-check", "hostId": "core", "runnerName": self.cfg["runnerName"]})
         native_open = os.open
         def open_parent(path, flags, *args, **kwargs):
