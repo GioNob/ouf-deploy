@@ -5,6 +5,13 @@
   "ownerDirection": "MAKE_SEAWEEDFS_WORK_THEN_REPEATABLE_E2E_INDUSTRIALIZE_LATER",
   "document": "docs/OUF_STORAGE_MINIPET.md",
   "status": "F1_PASS_WIDE_COMPONENTS_READY_DISCOVERY_ACTIVATION_PENDING",
+  "udpRowModelFlyway": {
+    "dateLocal": "2026-12-13",
+    "status": "OFFLINE_SYNTHETIC_PASS",
+    "binding": "profiles/row-model/udp-module-release.json",
+    "tests": "tests/test_module_release_flyway.py",
+    "scope": "JAR sintetico, storia simulata V47-V49 e ritorno. Nessuna verifica sul sito."
+  },
   "semanticD080": {
     "dateLocal": "2026-12-13",
     "status": "HOSTED_ABA_PASSED",

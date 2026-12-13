@@ -1499,3 +1499,11 @@ identità Docker e OCI e inventari SQL dei JAR contro i sorgenti.
 Le prove unitarie usano tracce sintetiche. Restano da acquisire esito
 del [dispatch](PROCEDURE_RILASCIO.md#semantic-t2--dispatch-d-080-prima-del-ritiro-della-45)
 e review DBA/owner per D-136. Nessuna modifica al sito.
+
+## 13 dicembre 2026 · Sprint 05 · Task 76 · Flyway UDP
+
+Riprodotto `FLYWAY_DATASOURCE_UNPROVEN` con il valore di matrice.
+Il [lettore](../tools/module_release/flyway.py) verifica ora le location dichiarate
+e confronta l’inventario combinato con la storia. [Prove offline](../tests/test_module_release_flyway.py)
+su JAR sintetico, dal piano con V47 al ritorno dopo V48 e V49.
+Nessuna osservazione del database reale.

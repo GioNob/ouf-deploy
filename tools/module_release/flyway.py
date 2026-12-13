@@ -33,17 +33,17 @@ def flyway_checksum(raw):
     return value if value < 2**31 else value-2**32
 
 
-def java_migrations(jar, *, scripts=None):
+def java_migrations(jar, *, scripts=None, locations="classpath:db/migration"):
     """Read migration bytes from the already verified packaged executable JAR."""
     rows = []
     with zipfile.ZipFile(jar) as archive:
-        members = [m for m in archive.infolist() if m.filename.startswith('BOOT-INF/classes/db/migration/') and not m.is_dir()]
+        roots, members = migration_members(archive, locations)
         require(1 <= len(members) <= 256 and sum(m.file_size for m in members) <= 8388608,
                 'BOUNDED_PACKAGED_MIGRATIONS_REQUIRED')
         for member in members:
             name = member.filename.split('/')[-1]
             match = re.fullmatch(r'V([0-9]+(?:[._][0-9]+)*)__([A-Za-z0-9_-]+)\.sql',name)
-            require(match is not None and member.filename == 'BOOT-INF/classes/db/migration/'+name,
+            require(match is not None and member.filename.rpartition('/')[0] in roots,
                     'REPEATABLE_OR_CUSTOM_MIGRATION_REQUIRES_REVIEW')
             raw = archive.read(member)
             if scripts is not None:
@@ -51,11 +51,11 @@ def java_migrations(jar, *, scripts=None):
             rows.append({'version':match[1].replace('_','.'),'script':name,'type':'SQL',
                          'checksum':flyway_checksum(raw),'success':True})
     rows.sort(key=lambda r:tuple(int(v) for v in r['version'].split('.')))
-    require(len({r['version'] for r in rows}) == len(rows), 'DUPLICATE_MIGRATION_VERSION_DENIED')
+    require(len({version_key(r['version']) for r in rows}) == len(rows), 'DUPLICATE_MIGRATION_VERSION_DENIED')
     return rows
 
 
-def inventory(doc, *, scripts=None):
+def inventory(doc, *, scripts=None, locations="classpath:db/migration"):
     # Resolve only fixed regular components in PID 1's pinned root. The gate has
     # not yet exec'd Java. A symlink in the image must never select a host file.
     flags = os.O_RDONLY | os.O_DIRECTORY
@@ -71,7 +71,7 @@ def inventory(doc, *, scripts=None):
     with os.fdopen(fd, "rb") as jar:
         info = os.fstat(fd)
         require(stat.S_ISREG(info.st_mode) and 0 < info.st_size <= 512 << 20, "FLYWAY_JAR_UNPROVEN")
-        return java_migrations(jar, scripts=scripts)
+        return java_migrations(jar, scripts=scripts, locations=locations)
 
 
 def canonical_property(name):
@@ -115,7 +115,7 @@ def datasource(binding, config, *, predecessor):
     values = dict(env)
     require(len(env) == len(values), "FLYWAY_DATASOURCE_UNPROVEN")
     options = [values.get(k, "") for k in ("JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS", "JAVA_OPTS")]
-    allowed = set()
+    allowed = location_keys(binding, config["Env"], values, predecessor)
     args = config["Cmd"]
     if binding.get("effectiveDatasource") == "profile-env":
         allowed.update(("SPRING_CONFIG_ADDITIONAL_LOCATION", "SPRING_APPLICATION_JSON"))
@@ -188,7 +188,7 @@ def baseline(current):
 
 
 def checkpoint(rt, candidate):
-    expected = inventory(candidate)
+    expected = reviewed_inventory(candidate, rt.p["migration"].get("flyway", {}))
     current = observe(rt, candidate)
     rows = current["history"]
     sql = [r for r in rows if r["type"] == "SQL"]
@@ -206,3 +206,63 @@ def verify(rt, candidate, proof, *, predecessor=False):
     require(current["peer"] == proof["peer"] and current["db"] == proof["db"] and
             digest(rows[:proof["count"]]) == proof["before"] and digest(rows) == proof["after"],
             "FLYWAY_HISTORY_UNPROVEN")
+
+
+def classpath_roots(locations):
+    """Only literal, disjoint directories below the packaged application classes."""
+    denied = "FLYWAY_DATASOURCE_UNPROVEN"
+    require(isinstance(locations, str), denied)
+    entries = locations.split(",")
+    require(len(entries) <= 256, denied)
+    roots = set()
+    for entry in entries:
+        require(matches(r"classpath:[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*", entry), denied)
+        root = "BOOT-INF/classes/" + entry.removeprefix("classpath:")
+        require(root not in roots and not any(root.startswith(other + "/") or other.startswith(root + "/")
+                                              for other in roots), denied)
+        roots.add(root)
+    return roots
+
+
+def location_keys(binding, env, values, predecessor):
+    key = "SPRING_FLYWAY_LOCATIONS"
+    denied = "FLYWAY_DATASOURCE_UNPROVEN"
+    require(key not in env, denied)  # A bare key removes an image default.
+    if "locations" not in binding:
+        require(key not in values, denied)
+        return set()
+    require(binding.get("effectiveDatasource") == "profile-env", denied)
+    classpath_roots(binding["locations"])
+    # The retained container may still use the original classpath default.
+    if not predecessor or key in values:
+        require(values.get(key) == binding["locations"], denied)
+    return {key}
+
+
+def migration_members(archive, locations):
+    roots = classpath_roots(locations)
+    prefixes = tuple(root + "/" for root in roots)
+    members = [m for m in archive.infolist() if not m.is_dir() and m.filename.startswith(prefixes)]
+    require(roots <= {m.filename.rpartition("/")[0] for m in members}, "BOUNDED_PACKAGED_MIGRATIONS_REQUIRED")
+    return roots, members
+
+
+def version_key(version):
+    # Flyway compares numeric components and ignores trailing zero components.
+    parts = [int(n) for n in version.split(".")]
+    while len(parts) > 1 and not parts[-1]:
+        parts.pop()
+    return tuple(parts)
+
+
+def reviewed_inventory(candidate, binding):
+    rows = inventory(candidate, locations=binding.get("locations", "classpath:db/migration"))
+    if "expectedTail" in binding:
+        tail = binding["expectedTail"]
+        require(isinstance(tail, list) and 0 < len(tail) <= len(rows), "FLYWAY_INVENTORY_CHANGED")
+        for pin, row in zip(tail, rows[-len(tail):]):
+            require(isinstance(pin, dict) and set(pin) in ({"version"}, {"version", "checksum"})
+                    and pin["version"] == row["version"] and ("checksum" not in pin or
+                    type(pin["checksum"]) is int and pin["checksum"] == row["checksum"]),
+                    "FLYWAY_INVENTORY_CHANGED")
+    return rows

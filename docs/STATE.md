@@ -1,5 +1,14 @@
 # Stato corrente OUF
 
+## Sprint 05 · Task 76 · Flyway e row-model UDP
+
+Il [frammento UDP](../profiles/row-model/udp-module-release.json) vincola il candidato
+alle due directory del JAR e alla sequenza V47 → V48 → V49.
+Verificati offline il piano, il controllo dei checksum e il ritorno simulato.
+Per il rilascio integrare il frammento nel profilo privato e verificare
+[storia e vista per replica](OUF_ROW_MODEL_PROFILES.md#flyway-per-il-candidato-udp).
+Nessuna migrazione eseguita sul sito.
+
 ## Sprint 05 · Task 53 · Semantic T2 e D-136
 
 [Procedura di ritiro](OUF_SEMANTIC_T2_RELEASE_ANY_ORIGIN.md#ritirare-il-ritorno-precedente).
