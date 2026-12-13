@@ -168,10 +168,12 @@ def inspect(profile):
     if "semanticT2Base" in cfg:
         base = cfg["semanticT2Base"]
         receipts, stamps = {"wrapper", "upgradeReceipt", "startReceipt", "d042"}, {"authoritySha256", "returnArchiveSha256"}
-        check(isinstance(base, dict) and set(base) - {"books", "releases", "retiredReturn44"} == receipts | stamps | {"volatileSource"}
-              and "nextSuccessorImage" in cfg, "SEMANTIC_T2_PROFILE")
         helper = sys.modules["semantic_t2_install_books"] = types.ModuleType("semantic_t2_install_books")
         exec(compile(blob("tools/privileged_executor/semantic_t2_install_books.py"), helper.__name__, "exec"), vars(helper))
+        check(isinstance(base, dict), "SEMANTIC_T2_PROFILE")
+        optional = {"books", "releases"} | {f"retiredReturn{n + 1}" for n in helper.retirements(base)}
+        check(set(base) - optional == receipts | stamps | {"volatileSource"}
+              and "nextSuccessorImage" in cfg, "SEMANTIC_T2_PROFILE")
         legacy_last, release_versions = helper.validate(
             cfg, roles, last, stamps, families, manifests, check, safe, book_file, delivery_pin, ROOT, existing)
         for binding in (base[name] for name in receipts):
@@ -335,6 +337,10 @@ def manifest(files, *, qualify=None):
     protected = {ROOT / "state"} | new_journals
     previous = profile.read_bytes() if existing(profile) else None
     protected.update(journals(previous) if previous is not None else ())
+    # A profile without T2 doesn't load the transition helper in inspect().
+    if previous and "semanticT2Base" not in json.loads(files[profile][0]):
+        check(not json.loads(previous).get("semanticT2Base", {}).get("releases"),
+              "SEMANTIC_T2_RETIREMENT_HISTORY_DRIFT")
     check(all(d.exists() or not any(p in d.parents for p in protected) for d in new_journals), "PROTECTED_INSTALL_STATE")
     helper = types.ModuleType("release_fingerprints")
     exec(files[ROOT / "lib/module_release/fingerprints.py"][0], helper.__dict__)

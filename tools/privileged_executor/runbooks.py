@@ -475,15 +475,15 @@ def require_book_result(success, result, row, deadline):
 
 
 def owns_t2_sequence(cfg, origin, version):
-    retired = "retiredReturn44" in cfg.get("semanticT2Base", {})
-    return version - int(origin) in (1, 2) and not (retired and origin == "42" and version == 44)
+    offset = version - int(origin)
+    return offset == 1 or (offset == 2 and f"retiredReturn{version}" not in cfg.get("semanticT2Base", {}))
 
 
 def release_probe_inputs(cfg, custody, root, version, site):
-    retirement = cfg["semanticT2Base"].get("retiredReturn44") if version == 43 else None
+    retirement = cfg["semanticT2Base"].get(f"retiredReturn{version + 1}")
     if retirement:
         metadata = bound(retirement["metadata"])
-        need(metadata == custody / "semantic-t2-43" / "metadata.json", "C_R3_ISSUANCE_UNPROVEN")
+        need(metadata == custody / f"semantic-t2-{version}" / "metadata.json", "C_R3_ISSUANCE_UNPROVEN")
     inputs = semantic_t2_probe_inputs(custody, root, version, site=site)
     if retirement:
         need(retirement["inputs"] == {"path": inputs["C_R3_INPUTS"],
