@@ -55,6 +55,39 @@
       "capture": "Custode CI. Acquisire per revisione e digest con origine separata per ricevute I/U, immagini, prove di ritorno e misure. Escludere file privati dei driver, token e valori delle sessioni.",
       "restore": "Ricaricare per pin, verificare gli artefatti originali, invalidare prove temporali e riqualificare su banco isolato. Nessuna autorizzazione ereditata.",
       "test": "Ripetere i confronti offline e ricalcolare i percentili dai campioni completati."
+    },
+    {
+      "id": "deploy.row-model.periodic-profile",
+      "version": 1,
+      "owner": "ouf-deploy",
+      "class": "configurazione candidata",
+      "archive": "Overlay C7 e inventario approvato. Switch, opzioni e rotte del bundle, riferimento A2 opaco, release, profilo, digest e repliche, binding di rete e IAM, fetchScope, quote, timeout, limiti, pin e riserve.",
+      "secrets": false,
+      "capture": "Custode della linea esporta inventario e H indipendente. I proprietari estraggono bundle e valori effettivi per replica, con soli riferimenti ai materiali.",
+      "restore": "Ricostruire il profilo spento e ricollegare i riferimenti per ruolo. Riconciliare la cattura prima di ogni nuova prova.",
+      "test": "periodic-static, inclusi casi spenti, combinazioni parziali, certificati scambiati e opzioni mancanti."
+    },
+    {
+      "id": "deploy.row-model.periodic-custody",
+      "version": 1,
+      "owner": "ouf-deploy",
+      "class": "binding e stato applicativo protetto",
+      "archive": "Riferimenti a certificati, chiavi, trust e tokenFile per capability in sola lettura. Journal e proiezione durevoli I, ACL, writer, riserve, dinieghi e ACK.",
+      "secrets": true,
+      "capture": "Conservare soltanto riferimenti e digest nelle catture di profilo. Custodi IAM e I conservano separatamente materiali, stato coerente, ACL e fencing.",
+      "restore": "Ricollegare i materiali RO e lo stato solo a I in isolamento. Chiudere gli avvii e drenare prima di verificare dinieghi, ACK e riserve col predecessore esatto.",
+      "test": "periodic-static, casi di materiale RW, volume non durevole, due writer e accesso esterno a I. periodic-bench, confronto del ritorno."
+    },
+    {
+      "id": "deploy.row-model.periodic-evidence",
+      "version": 1,
+      "owner": "ouf-deploy",
+      "class": "vettori e ricevute",
+      "archive": "Copia C8, indici C7, stimoli sintetici 69d e ricevuta DELETE beta; manifest del banco, export pseudonimi per modulo, digest di ritorno e riferimenti minimi per 68.",
+      "secrets": false,
+      "capture": "Custode del banco raccoglie gli originali separati e acquisisce il pin del manifesto dal coordinatore. Conservare il riferimento alla provenienza dei cinque digest V e del DELETE osservato.",
+      "restore": "Verificare origine e digest delle evidenze. Ripetere confronto su nuova integrazione con dati sintetici e riferimenti aggiornati forniti dalla linea.",
+      "test": "periodic-c8, periodic-bench, periodic-driver e periodic-v, senza chiusura dei gate da simulazione."
     }
   ]
 }

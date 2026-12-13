@@ -1,0 +1,57 @@
+{
+  "contract": "ouf.deploy.row-model.periodic-candidate.v1",
+  "defaultEnabled": false,
+  "switches": {
+    "deploy": "OUF_PERIODIC_LOTS_ENABLED",
+    "onboarding": "ouf.onboarding.row-control.periodic-enabled",
+    "authorization": "ouf.authorization.row-control.periodic-enabled",
+    "ingestion": "ouf.ingestion.mapping-bundle.periodic-enabled",
+    "udp": "ouf.udp.deferred-visibility.periodic-enabled",
+    "mcp": "OUF_ANALYSIS_ROW_MODEL_PERIODIC_ENABLED",
+    "gateway": "OUF_GATEWAY_INCLUDE_PERIODIC_LOTS"
+  },
+  "qualificationV": [
+    "OUF_PERIODIC_V_QUALIFICATION",
+    "ouf.ingestion.mapping-bundle.delta-proof-enabled",
+    "ouf.udp.deferred-visibility.delta-proof-enabled"
+  ],
+  "gatewayOptions": [
+    "--include-periodic-lots",
+    "--include-row-model-v2",
+    "--include-row-model-exchange",
+    "--include-handoff-outcome-read",
+    "--include-source-api",
+    "--include-source-api-conversation",
+    "--include-analysis-batch-start"
+  ],
+  "native": {
+    "onboarding": [
+      "ouf.onboarding.row-control.enabled",
+      "OUF_ONB_ROW_MODEL_V2_ENABLED"
+    ],
+    "authorization": [
+      "iam-control"
+    ],
+    "ingestion": [
+      "ouf.ingestion.activation.enabled",
+      "ouf.ingestion.execution.enabled",
+      "OUF_ING_VERTICAL_ENABLED",
+      "ouf.ingestion.mapping-bundle.enabled",
+      "OUF_ING_IAM_ENABLED",
+      "controls"
+    ],
+    "udp": [
+      "OUF_UDP_DEFERRED_VISIBILITY_ENABLED",
+      "OUF_UDP_MATERIALIZATION_RECOVERY_ENABLED",
+      "OUF_UDP_IAM_ENABLED"
+    ],
+    "mcp": [
+      "OUF_ANALYSIS_ROW_MODEL_V2_ENABLED"
+    ]
+  },
+  "limits": {
+    "lookupRequestBytes": 4096,
+    "writeRequestBytes": 65536,
+    "onboardingResponseBytes": 1048576
+  }
+}

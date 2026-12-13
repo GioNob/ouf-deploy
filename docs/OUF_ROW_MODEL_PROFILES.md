@@ -143,3 +143,52 @@ Per il coordinatore di sprint-03/pet-matrix valgono i comandi completi del banco
 | PET-authorization-086 · integrazione | bench iam, test_readers_and_revocation e test_crisis_supersedes in memoria. | Contratto ordinario approvato e autorità ACTIVE esplicita, revocata anche in volo e dopo riavvio. |
 | PET-udp-122 · integrazione | bench ingestion e bench udp, test_withdrawal per il solo ACK di ritiro. | Guasti DB, storage e perdita ACK di handoff, replay, watermark, job, revisione e lineage sul DB popolato. |
 | PET-mcp-068 · esercizio | load e test_p99 sul riduttore. | Traccia di contesa reale del banco, limite di attesa, disponibilità del pool e delle altre richieste durante il carico. |
+
+## Sprint 05 · Task 67 · Candidato C7 per lotti periodici
+
+Base della review `sprint-05/task-37-deploy-profili` a `266e9bf6`. Il [profilo precedente](../profiles/row-model/profile.json) conserva il suo H. Il [candidato](../profiles/row-model/periodic-candidate.json) aggiunge un controllo offline. Tutti gli switch C7 assenti o falsi equivalgono a spento. Un opt-in di prova richiede il valore vero esplicito per Deploy, O, A, I, U, G e M. Il normalizzatore della cattura rappresenta i valori effettivi come booleani JSON e preserva l'assenza. V e l'autorità M8 hanno percorsi autonomi. La presenza di `--include-analysis-batch-start` nel bundle candidato verifica il packaging della via firmata, mentre batchOptIn e dispatchEnabled restano falsi nella cattura del profilo.
+
+```powershell
+python -B -m tools.row_model_profiles periodic-static $Cartella --approval-hash $InventarioH
+python -B -m tools.row_model_profiles periodic-c8
+python -B -m tools.row_model_profiles periodic-driver
+python -B -m tools.row_model_profiles periodic-v $ConfrontoV
+python -B -m tools.row_model_profiles periodic-bench $Cartella --approval-hash $InventarioH --bench-hash $ManifestoH
+```
+
+### Cattura di configurazione attesa
+
+Il custode della linea consegna `inventory.json` e il suo H da un canale indipendente. I custodi delle singole componenti estraggono `observed.json` dal profilo e dagli artefatti candidati. I due file sono JSON canonici C1 senza segreti, con la forma esemplificata da `static_fixture` in [test_row_model_profiles_periodic.py](../tests/test_row_model_profiles_periodic.py). Conservare i digest degli artefatti originari accanto agli originali, presso i proprietari. Usare un inventario distinto per ogni composizione validata. Il confronto non interviene su A2 e ne riceve soltanto il digest opaco.
+
+| Input | Contenuto |
+|---|---|
+| `inventory.json` | `line`, `a2Hash`, `release`, `profileHash`, `overlayHash`, `images` con revisione, digest candidato e coppia immagine/config del predecessore per ruolo, `mock` con numero 7, revisione, digest e profilo, `replicaIds` e `reservations`. `legacyHash`, `parametersHash`, `bundleHash` dell'artefatto, `bundleCaptureHash` della sua proiezione, `publicManifestHash`, `baseOptions` osservate prima dell'overlay e `nativeRoutes` per source-api, conversation e batch-start. |
+| `observed.json` | `switches`, `legacy` con i fatti della linea v1/CSV/ritiri/riconciliazione, `bundle`, `parameters`, `replicas` e `m8`. A profilo spento verificare la cattura precedente delle opzioni, il manifest e l'assenza delle otto nuove rotte. `parameters` e `replicas` possono essere vuoti quando spento. |
+| `observed.bundle` | Proiezione dal bundle **generato**, con `artifactHash`, `publicManifestHash`, `options` riscontrate e `routes`. Normalizzare gli argomenti dinamici con parentesi graffe. Per C1 catturare metodo, URI, scope, chiamante, limiti, chiave, esposizione, TLS, mTLS, no-store, retry, redirect e query. Verificare anche la query letterale delle due GET, RAW con ricevuta v2 e la via legacy senza header, v2 e handoff-outcome-read. Per le tre famiglie native confrontare metodo, URI e H della rotta estratta, attesi dall'inventario. |
+| `observed.parameters` | Riferimenti `ref:…` per host, IP, CIDR, porta, rete, dominio, endpoint, percorso, container e profilo di ogni ruolo. Anche routes file e pubblicazione O, controllo IAM/audit/revoche A, activation/execution/vertical/mapping-bundle/controls I e storico/policy/recovery U. Identità distinte con client e pin del certificato DER, riferimenti a certificato, chiave, trust, issuer, realm, audience e tenant. Ogni capability SERVICE ha il proprio riferimento al token. FetchScope è il nome configurato e distinto dagli scope di controllo. Timeout e quota sono valori positivi per ruolo. IAM può essere esterno. |
+| `observed.replicas` | Pin, checksum riservati, binding effettivo, identità, materiali montati RO, volumi, controlli nativi. Per O e A estrarre rispettivamente row-control e il controllo IAM autonomo. Per I estrarre activation, execution, vertical, mapping-bundle e ricezione controls. Per U osservare deferred visibility, recovery e `classpath:db/migration,classpath:db/lot`. `iam-control` e `controls` in `native` sono fatti proiettati dal custode, senza inventare proprietà applicative. |
+
+Gli `exchangePeers` di O e A distinguono certificato, chiave e trust per I e U e vincolano issuer, audience e tenant del destinatario. Per IAM esterno l'inventario usa una revisione `ref:…` e digest del profilo del peer, con lista di repliche IAM vuota. I parametri IAM contengono i riferimenti di endpoint e profilo, senza identità locale da montare.
+
+I è l'unico titolare di journal e proiezione durevoli. La cattura del banco indica un solo writer effettivo per entrambi e accesso RO per le altre repliche I. O scambia prove e ricevute tramite Gateway e non monta questi volumi. Prima del ritorno chiudere gli avvii, drenare tutto il lavoro pendente e confrontare dinieghi, ACK, riserve, immagine e configurazione del predecessore. La prova D-080 richiede inoltre lettura, scrittura, retry e diniego sullo stesso DB popolato, con il predecessore esatto riavviato dopo le scritture candidate. Task 67 non aggiunge o applica SQL. Raccogliere dai proprietari l'elenco di SQL e i digest delle migrazioni additive candidate per il salto effettivo. Il treno UDP V47 → V48/V49 e le dipendenze documentate sopra valgono per la base 37+45. Verificare il salto reale e i due avvii Flyway sulla nuova linea.
+
+### Ricevute di banco e consegna a 68
+
+`periodic-c8` riproduce 30 H, la catena dei tre slot e il legame della receipt iniziale con l'ACK. La prova usa la [copia C8](../profiles/row-model/periodic-c8.json) e la sola libreria standard. `periodic-bench` richiede una cattura statica candidata completa, due giri indipendenti e un `bench.json` con tipo `isolated-bench`, H dell'intero inventario come contesto, due run ed H di `return.json`. Per ogni run indicare riferimento pseudonimo, pin del profilo sorgente e mappa degli export G/O/A/I/U/M con origine distinta e H. I file si chiamano `round-1/<owner>.json` e `round-2/<owner>.json`. L'intestazione di ogni export conserva tipo, proprietario, origine, runRef, contextHash, sourceProfileHash e digest dell'immagine. I campi di `data` sono esplicitati in `bench_run` e nell'esempio di forma `synthetic_exchange` dei test.
+
+Il coordinatore riceve `$ManifestoH` da chi ha osservato il banco, fuori dalla cartella degli export. Un digest verifica provenienza solo rispetto a questa sorgente fidata. Il comparatore controlla separatamente i due titolari, gli ACK O/U, le basi di U, la continuità delle pagine I, M in ATTESA_LOTTO prima del run, receipt iniziale immutata, revoca e zero avanzamenti dopo la quarta scadenza. La ricevuta del ritorno lega drenaggio e riserve ai predecessori dell'inventario. A 68 consegnare solo l'output con riferimenti hash per release, contesto, profilo sorgente, export, risultato, checkpoint, ACK e ritorno. Conservare gli export integrali presso i custodi.
+
+`periodic-driver` emette gli stimoli sintetici offline ordinati per 69d, incluso il DELETE effettivo atteso di beta per `synthetic-2` revisione 2. Il banco applica gli stimoli e restituisce la sua ricevuta automatica. Per `periodic-v` fornire `rebuilt`, `snapshot` e `deleteBeta`. Il confronto richiede stessa chiave C7, i cinque digest equivalenti e la ricevuta riferita allo stimolo beta. Il risultato resta `V HELD` fino alla qualifica indipendente del lab.
+
+### Riscontro e raccordo PET
+
+Verifiche locali di task 67 su fixture sintetiche. La suite dedicata ha eseguito 11 test e la suite complessiva 37, senza salti. Restano da acquisire inventario della linea corrente, export reali delle controparti 55–66 e osservazioni del banco di 68. Dopo E2E 1 ripetere `periodic-static` e `periodic-bench` contro l'inventario consegnato per la futura base d'integrazione.
+
+Per il coordinatore di `sprint-03/pet-matrix/`, il comando locale per ciascuna riga è `python -B -m unittest discover -s tests -p "test_row_model_profiles_periodic.py"`. Livelli e prove da acquisire seguono la matrice esistente.
+
+| ID | Evidenza locale | Evidenza CI, di esercizio od operativa da acquisire |
+|---|---|---|
+| PET-gateway-005 | `test_bundle_incomplete` e `periodic-c8`. | ID CI delle 18+8 rotte generate e prova mTLS positiva/negativa su APISIX isolato, preservando RAW e vie legacy. |
+| PET-authorization-086 | `test_replicas_roles_and_custody`, `test_independent_comparison_shape_and_continuity` e veto C8. | ID prova D-116 ordinaria, due GET da titolari distinti e prova del diniego persistente dopo riavvio. |
+| PET-ingestion-071 | `test_replicas_roles_and_custody`, `test_return_requires_drain_and_preserves_receipts`, checkpoint e ACK sintetici. | ID CI del writer su DB popolato, riserva prima della discovery, replay e memoria del predecessore su journal e checksum. |
+| PET-udp-122 | `test_independent_comparison_shape_and_continuity` e rifiuto Flyway parziale. | ID CI o verbale della promozione, doppio avvio Flyway, head, perdita ACK, checkpoint e diniego sul DB popolato. |
