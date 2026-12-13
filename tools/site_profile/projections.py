@@ -9,15 +9,15 @@ SPRING = {"udp": "OUF_UDP", "semantic": "OUF_SEM",
           "onboarding": "OUF_ONB", "ingestion": "OUF_ING"}
 
 
-def normalize(value, field=None):
+def normalize(value, path=()):
     """Work on a copy. Binds and Spring profiles are sequences, not sets."""
     if isinstance(value, dict):
-        return {key: normalize(value[key], key) for key in sorted(value)}
+        return {key: normalize(value[key], (*path, key)) for key in sorted(value)}
     if isinstance(value, list):
-        rows = [normalize(item) for item in value]
-        if field == "flows" and rows and isinstance(rows[0], dict):
+        rows = [normalize(item, (*path, index)) for index, item in enumerate(value)]
+        if len(path) == 3 and path[0] == "networks" and path[2] == "flows":
             return sorted(rows, key=lambda row: (row["fromHostId"], row["endpointId"], row["protocol"]))
-        if field in ("binds", "springProfiles"):
+        if len(path) == 3 and path[0] == "modules" and path[2] in ("binds", "springProfiles"):
             return rows
         return sorted(rows)
     return value
@@ -31,6 +31,11 @@ def _lookup(mapping, key, field):
 
 def _endpoint(profile, key):
     return _lookup(profile["endpoints"], key, "$.endpoints.*")
+
+
+def _check_listener(listener, mod):
+    if "listenPort" not in listener or listener.get("hostId") != mod["hostId"]:
+        raise Invalid("INVALID_LISTENER", "$.modules.*.endpointIds.listen")
 
 
 def _url(endpoint):
@@ -133,9 +138,7 @@ def _module(profile, key, mod, package, status):
     host = mod["hostId"]
     paths = profile["hosts"][host]["paths"]
     endpoints = {role: _endpoint(profile, ref) for role, ref in mod["endpointIds"].items()}
-    listen = endpoints["listen"]
-    if "listenPort" not in listen or listen["hostId"] != host:
-        raise Invalid("INVALID_LISTENER", "$.modules.*.endpointIds.listen")
+    _check_listener(endpoints["listen"], mod)
     networks = {}
     for name in mod["networkIds"]:
         network = _lookup(profile["networks"], name, "$.modules.*.networkIds")
@@ -180,9 +183,10 @@ def _gateway(profile, active, mod, bundle):
                  and m["endpointIds"]["gateway"] == mod["endpointIds"]["listen"]]
     if len(consumers) == 1:
         sources["iam.workloadClients.mcpServer"] = ("string", _client(profile, consumers[0])["clientId"])
-    for service, key in bundle["services"].items():
+    for service, key in sorted(bundle["services"].items()):
         target = _lookup(active, key, field + ".services.*")
         listener = _endpoint(profile, target["endpointIds"]["listen"])
+        _check_listener(listener, target)
         sources["services.bindings." + service] = ("string", urlsplit(listener["internalOrigin"]).hostname)
         sources["services.ports." + service] = ("integer", listener["listenPort"])
     values, pending = {}, {}
@@ -201,20 +205,22 @@ def _gateway(profile, active, mod, bundle):
             "limits": mod["limits"], "listener": _endpoint(profile, mod["endpointIds"]["listen"])}
 
 
-def _pki(profile, host):
+def _pki_by_host(profile):
     pki = profile["pki"]
-    result = {k: v for k, v in pki.items() if k != "certificates"}
-    certs = result["certificates"] = {}
+    common = {k: v for k, v in pki.items() if k != "certificates"}
+    result = {host: {**common, "certificates": {}} for host in profile["hosts"]}
     for key, cert in pki["certificates"].items():
-        if cert["hostId"] != host:
-            continue
+        host = cert["hostId"]
         endpoint = _endpoint(profile, key)
-        required = {endpoint["tlsName"], urlsplit(endpoint["internalOrigin"]).hostname}
+        if host not in result or endpoint.get("hostId") != host:
+            raise Invalid("CERTIFICATE_TARGET", "$.pki.certificates.*.hostId")
+        required = {endpoint["tlsName"].lower(), urlsplit(endpoint["internalOrigin"]).hostname}
         if "publicOrigin" in endpoint:
             required.add(urlsplit(endpoint["publicOrigin"]).hostname)
-        if endpoint.get("hostId") != host or not required.issubset(cert["sans"]):
+        if not required.issubset(name.lower() for name in cert["sans"] if name.isascii()):
             raise Invalid("CERTIFICATE_TARGET", "$.pki.certificates.*.sans")
-        certs[key] = {**cert, "requiredSans": sorted(required), "caRef": endpoint["caRef"]}
+        result[host]["certificates"][key] = {
+            **cert, "requiredSans": sorted(required), "caRef": endpoint["caRef"]}
     return result
 
 
@@ -264,6 +270,7 @@ def _pending(mod, status):
 def project(profile, active, manifest, observed):
     if active.keys() != observed.keys():
         raise Invalid("UNRESOLVED_REFERENCE", "$.modules.*.hostId")
+    pki = _pki_by_host(profile)
     hosts = {}
     for host in profile["hosts"]:
         local = {k: m for k, m in active.items() if m["hostId"] == host}
@@ -279,7 +286,7 @@ def project(profile, active, manifest, observed):
         if profile["features"]["r3"]:
             pending.append("26:R3_SEPARATE")
         result = hosts[host] = {
-            "policy": _policy(profile, host), "pki": _pki(profile, host),
+            "policy": _policy(profile, host), "pki": pki[host],
             "iam": {**iam, "clients": clients, "tenants": tenants,
                     "mode": "READ_ONLY" if iam["kind"] == "existing-iam" else "MANAGED"},
             "modules": {}, "gateway": {}, "transport": {}, "release": {}, "restart": {},

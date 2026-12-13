@@ -163,6 +163,7 @@ def _observation(row, host_id, key, module):
 
 def _facts(profile, inputs, active):
     observations, pins = {}, {}
+    seen_receipts, seen_cids = set(), set()
     site = profile["site"]
     for path, expected in inputs:
         doc = _read(path, "$.facts")
@@ -180,12 +181,14 @@ def _facts(profile, inputs, active):
         pins[host] = expected
         local = {key for key, mod in active.items() if mod["hostId"] == host}
         _fields(doc["instances"], local, "$.facts.instances")
-        seen = set()
         for key in sorted(local):
             obs = _observation(doc["instances"][key], host, key, active[key])
             if obs["status"] == "READY":
-                _require(obs["cid"] not in seen, "RESOURCE_REUSED", "$.facts.instances.*.observed.cid")
-                seen.add(obs["cid"])
+                _require(obs["receiptSha256"] not in seen_receipts, "RECEIPT_REUSED",
+                         "$.facts.instances.*.receiptSha256")
+                _require(obs["cid"] not in seen_cids, "RESOURCE_REUSED", "$.facts.instances.*.observed.cid")
+                seen_receipts.add(obs["receiptSha256"])
+                seen_cids.add(obs["cid"])
             observations[key] = obs
     _require(pins.keys() == profile["hosts"].keys(), "MISSING_FACTS", "$.facts")
     return observations, pins
@@ -208,6 +211,9 @@ def build(profile_path, manifest_path, facts):
     try:
         profile = normalize(read_profile(profile_path))
         _check_literals(profile)
+        # In free-form text maps the key can identify a credential on its own.
+        _require(not contract.inline_secret(profile["release"]["versions"]), "INLINE_CREDENTIAL",
+                 "$.release.versions")
         for client in profile["iam"]["clients"].values():
             _require(not contract.inline_secret(client["claims"]), "INLINE_CREDENTIAL",
                      "$.iam.clients.*.claims")
