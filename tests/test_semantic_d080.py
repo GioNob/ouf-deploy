@@ -84,6 +84,11 @@ class PublisherTest(unittest.TestCase):
             d080.select_release("candidate", self.pins, self.api.__getitem__)
 
 
+def switch_dispatch():
+    return {"D080_PREDECESSOR_PR": "85", "D080_CANDIDATE_COMMIT": "99c0de62b738d7832f9911ebe0796485a5e61c05",
+            **{"D080_CANDIDATE_" + field: "auto" for field in ("RUN", "ARTIFACT", "ZIP_SHA256", "IMAGE_ID")}}
+
+
 def dispatch():
     env = {"D080_PREDECESSOR_PR": "81"}
     candidate = d080.profile(env)["candidate"]
@@ -125,6 +130,56 @@ class PinnedReleaseTest(unittest.TestCase):
         ci = d080.select_release("candidate", candidate, self.publisher(candidate, False).__getitem__)
         self.assertEqual((ci["pullRequest"], ci["runId"], ci["artifactId"]), (85, 49035049021, 16642018991))
         self.assertEqual(ci["sourceCommit"], self.spec["fixtureCommit"])
+
+    def test_switch_uses_deployed_open_85_and_only_reviewed_87(self):
+        env = switch_dispatch()
+        spec = d080.profile(env)
+        old = spec["predecessor"]
+        self.assertEqual(old, self.spec["candidate"])
+        d080.select_release("predecessor", old, self.publisher(old, False).__getitem__)
+        pins = d080.candidate_pins(env, spec)
+        self.assertEqual(pins["pullRequest"], 87)
+        api = self.publisher(pins | dict(runId=12, artifactId=13, sourceTree="a"*40, zipSha256="b"*64), False)
+        listing = {"total_count": 1, "artifacts": [api["/actions/artifacts/13"]]}
+        api["/actions/runs/12/artifacts"] = listing
+        runs = {"total_count": 1, "workflow_runs": [api["/actions/runs/12"]]}
+        selected = d080.resolve_candidate(pins, runs, api.__getitem__)
+        self.assertEqual(selected["zipSha256"], "b"*64)
+        self.assertEqual(d080.select_release("candidate", selected, api.__getitem__)["artifactId"], 13)
+        with self.assertRaisesRegex(Held, "RUN"):
+            d080.resolve_candidate(pins, dict(total_count=2, workflow_runs=runs["workflow_runs"]*2), api.__getitem__)
+        listing["artifacts"][0]["expired"] = True
+        with self.assertRaisesRegex(Held, "EXPIRED"):
+            d080.select_release("candidate", selected, api.__getitem__)
+        for key, value in (("CANDIDATE_COMMIT", "0"*40), ("CANDIDATE_RUN", "12"), ("REBUILD_EXPIRED", "true")):
+            bad = env | {"D080_" + key: value}
+            with self.subTest(key=key), self.assertRaises(Held):
+                d080.candidate_pins(bad, d080.profile(bad))
+
+    def test_switch_admits_original_zip_with_verified_tested_tree(self):
+        from test_module_release import TESTED, artifact
+        pins = d080.profile(switch_dispatch())["candidate"]
+        tree = "a" * 40
+        ci = pins | dict(imageName="ouf-semantic-registry", manifestSchema=d080.SEMANTIC_SCHEMA,
+                         repository=d080.REPOSITORY, sourceTree=tree, runId=12, runAttempt=1,
+                         runHead=pins["sourceCommit"])
+        api = self.publisher(ci | dict(artifactId=13, zipSha256="b" * 64), False)
+        api["/git/commits/" + TESTED] = dict(sha=TESTED, tree={"sha": tree}, parents=[{"sha": ci["sourceCommit"]}])
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            artifact({"ci": ci}, root)
+            config = ci["imageId"]
+            artifact({"ci": ci}, root, imageId=config, qualifiedInCiOnly=True, targetApplyAuthorized=False,
+                     humanBudgetGranted=False, releaseAcceptance=False,
+                     flywayMigrations=[dict(name="V1__init.sql", sha256="d" * 64)])
+            del ci["imageId"]
+            facts = d080.verify_package(ci, root, root, api.__getitem__)
+            self.assertEqual(facts["imageId"], config)
+            self.assertEqual(set(facts["verifiedImageIds"]), {config, facts["deployedManifestDigest"]})
+            api["/git/commits/" + TESTED]["parents"] = []
+            (root / "second").mkdir()
+            with self.assertRaisesRegex(Held, "TESTED_TREE_CHANGED"):
+                d080.verify_package(ci, root, root / "second", api.__getitem__)
 
     def test_rejects_unapproved_dispatch(self):
         for bad in ("..", "081", "80", "81/../../75"):
@@ -182,6 +237,7 @@ class PinnedReleaseTest(unittest.TestCase):
 
 class ReceiptFixture(unittest.TestCase):
     row_model = False
+    switches = False
 
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -194,8 +250,14 @@ class ReceiptFixture(unittest.TestCase):
         self.env = {f"GITHUB_{field}": "synthetic" for field in
                     ("REPOSITORY", "WORKFLOW_REF", "SHA", "RUN_ID", "RUN_ATTEMPT")}
         if self.row_model:
-            self.env.update(dispatch())
+            self.env.update(switch_dispatch() if self.switches else dispatch())
         spec = d080.profile(self.env)
+        if self.switches:
+            spec["candidate"].update(runId=12, runAttempt=1, artifactId=13, sourceTree="a"*40, zipSha256="b"*64,
+                                     artifactName="semantic-registry-governed-image-12", expired=False,
+                                     repository=d080.REPOSITORY, workflow=d080.WORKFLOW, runHead="e"*40,
+                                     testedCommit="e"*40, imageId="sha256:"+"b"*64,
+                                     deployedManifestDigest="sha256:"+"c"*64)
         phases = d080.SCENARIOS[spec["scenario"]]
         self.scripts = [f"V{version}__sql.sql" for version in range(1, phases[-1][1] + 1)]
         self.images = {"predecessor": "sha256:" + "a" * 64, "candidate": "sha256:" + "b" * 64}
@@ -234,7 +296,8 @@ class ReceiptFixture(unittest.TestCase):
             for phase in ("candidate", "return"):
                 self.http[phase].pop("v27ReadBack")
                 self.http[phase]["baselineRead"] = self.before
-                d080.dump(self.trace / f"{phase}.row-model.json", dict(catalog="1" * 64, proof="2" * 64, csv="3" * 64))
+                if not self.switches:
+                    d080.dump(self.trace / f"{phase}.row-model.json", dict(catalog="1" * 64, proof="2" * 64, csv="3" * 64))
         (self.trace / "support").write_text(" ".join(self.images.values()), encoding="utf-8")
         count = 0
         for phase, version, role in phases:
@@ -275,7 +338,7 @@ class RowModelReceiptTest(ReceiptFixture):
         update(value)
         path.write_text(json.dumps(value), encoding="utf-8")
 
-    def test_v29_populated_then_v32_preserved_on_return(self):
+    def test_complete_row_model_return(self):
         result = self.seal()
         self.assertEqual([len(s["history"]) for s in result["steps"]], [29, 29, 29, 32, 32, 32])
         self.assertEqual(result["images"]["predecessor"]["artifactId"], 16285532243)
@@ -305,6 +368,81 @@ class RowModelReceiptTest(ReceiptFixture):
     def test_rejects_downgrade(self):
         (self.trace / "return.history").write_text(self.history(29), encoding="utf-8")
         with self.assertRaisesRegex(Held, "HISTORY_TARGET"):
+            self.seal()
+
+
+class SwitchReceiptTest(RowModelReceiptTest):
+    switches = True
+
+    def setUp(self):
+        super().setUp()
+        event = "12345678-1234-4234-8234-123456789abc"
+        for phase in ("baseline", "candidate", "return"):
+            active = phase == "candidate"
+            enabled = str(active).lower()
+            d080.dump(self.trace / f"{phase}.env.json", {k: enabled for k in d080.SWITCHES})
+            events = [] if phase == "baseline" else [event]
+            d080.dump(self.trace / f"{phase}.callbacks.json", dict(requests=len(events)*2, events=events))
+            if phase != "baseline":
+                d080.dump(self.trace / f"{phase}.row-model.json", dict(
+                    catalog="1"*64, proof="2"*64, csv="3"*64, outbox="4"*64, revocations="5"*64,
+                    pages="6"*64, recovery="7"*64, flyway="8"*64, pendingEvent=event, attempts=1, due=True,
+                    counts=dict(baseline=1, pending=1, revoked=1, paused=1, proof=1, pages=1)))
+
+    def test_complete_row_model_return(self):
+        steps = self.seal()["steps"]
+        self.assertEqual([len(s["history"]) for s in steps], [32]*4)
+        self.assertEqual(steps[1]["containerId"], steps[-1]["containerId"])
+        self.assertEqual(steps[-1]["callbacks"], steps[-2]["callbacks"])
+        self.assertEqual(set(steps[-1]["environment"].values()), {"false"})
+
+    def test_switch_rechecks_ci_metadata_before_signing(self):
+        for key, changed in (("artifactName", "other"), ("runHead", "f" * 40), ("expired", True)):
+            path = self.target / "candidate.json"
+            original = path.read_bytes()
+            path.write_text(json.dumps(d080.load(path) | {key: changed}), encoding="utf-8")
+            with self.subTest(key=key), self.assertRaisesRegex(Held, "RECEIPT_PIN"):
+                self.seal()
+            path.write_bytes(original)
+
+    def test_switch_refuses_replaced_cid_or_database(self):
+        for suffix, value, reason in (("app", "a" * 64 + " " + self.images["predecessor"], "PREDECESSOR_REPLACED"),
+                                      ("db", "b" * 64 + " 111 1234", "DATABASE_CHANGED")):
+            path = self.trace / ("return." + suffix)
+            original = path.read_bytes()
+            path.write_text(value, encoding="utf-8")
+            with self.subTest(suffix=suffix), self.assertRaisesRegex(Held, reason):
+                self.seal()
+            path.write_bytes(original)
+
+    def test_no_return_with_wrong_switch_or_delivery(self):
+        for phase in ("baseline", "candidate", "return"):
+            for key in d080.SWITCHES:
+                path = self.trace / f"{phase}.env.json"
+                original = path.read_bytes()
+                self.change(path.name, lambda data: data.pop(key))
+                with self.subTest(phase=phase, key=key), self.assertRaisesRegex(Held, "SWITCH"):
+                    self.seal()
+                path.write_bytes(original)
+        self.change("return.callbacks.json", lambda f: f.update(requests=3))
+        with self.assertRaisesRegex(Held, "CALLBACK"):
+            self.seal()
+
+    def test_requires_pending_work_and_positive_control(self):
+        self.change("candidate.callbacks.json", lambda f: f.update(events=[]))
+        with self.assertRaisesRegex(Held, "CALLBACK"):
+            self.seal()
+
+    def test_rejects_empty_or_changed_snapshots(self):
+        for key in ("outbox", "revocations", "csv", "pages", "flyway", "recovery"):
+            path = self.trace / "return.row-model.json"
+            original = path.read_bytes()
+            self.change(path.name, lambda f: f.update({key: "9"*64}))
+            with self.subTest(key=key), self.assertRaisesRegex(Held, "ROW_MODEL_CHANGED"):
+                self.seal()
+            path.write_bytes(original)
+        self.change("candidate.row-model.json", lambda f: f["counts"].update(revoked=0))
+        with self.assertRaisesRegex(Held, "ROW_MODEL"):
             self.seal()
 
 

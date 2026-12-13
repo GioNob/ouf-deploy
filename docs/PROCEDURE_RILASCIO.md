@@ -1007,6 +1007,41 @@ In caso di `HELD`, esito `COMMIT` incerto o scadenza, sospendere l’avanzamento
 
 Nel verbale registrare orari, mandato, decisioni GO/NO-GO e approvazioni per fase. Per ogni passo riportare `<modulo>`, `<versione>`, SHA Deploy e teste dei treni, run, tentativo, digest di piani e artefatti, riferimenti alle ricevute, CID e image ID, versione e impronta delle teste R3, journal e acceptance, storia delle migrazioni e risultati delle sonde. Riportare binding e quota prima e dopo, esiti MCP/THS, `batchOptIn`, stato finale dei cancelli ed eventuali ritorni. Conservare gli snapshot e i dettagli di installazione nel fascicolo riservato e riportarne nel verbale i riferimenti.
 
+### Semantic T2 · ritorno 47 (D-139)
+
+Dopo la review del commit Deploy su `main`, eseguire il dispatch manuale
+con [questo profilo](../config/semantic-d080/85.json). Lasciare vuoto
+`candidate_tested_commit`. Il checkout della fixture usa la testa di #87.
+
+```bash
+gh workflow run semantic-t2-d080.yml -R GioNob/ouf-deploy --ref main \
+  -f predecessor_pr=85 \
+  -f predecessor_tested_commit=e6d72cdcc59b2846c360d45fc62bc72865a5f338 \
+  -f candidate_commit=99c0de62b738d7832f9911ebe0796485a5e61c05 \
+  -f candidate_run=auto -f candidate_artifact=auto \
+  -f candidate_zip_sha256=auto -f candidate_image_id=auto \
+  -f rebuild_expired=false
+```
+
+#85 conserva i pin del candidato D-136. Il profilo richiede le PR aperte
+#85 sulla base task-13 e #87 sulla base task-31. Per #87 i quattro `auto`
+richiedono un unico run PR verde di `module-ci.yml` per lo SHA indicato e
+un solo archivio governato in quel run. In alternativa fornire insieme ID
+run, ID artefatto, SHA-256 ZIP e ID configurazione Docker approvati.
+In entrambi i casi verificare nella ricevuta firmata run, tentativo, ZIP,
+checkout, albero e identità Docker e OCI rispetto alla qualificazione della 46.
+Se gli ZIP sono scaduti o i riferimenti divergono, fermare la prova.
+
+Il driver migra una sola volta a V32. #85 scrive la baseline v1 con 000.
+Su #87 con 111 il worker osserva due release del catalogo. Il destinatario
+di prova mTLS risponde 503 e registra l'evento. Un helper Java nel CID #87
+usa le classi del JAR verificato per salvare prova, revoca BLOCKED e checkpoint
+PAUSED con pagina cifrata. La sonda SQL legge soltanto. Dopo lo stop di #87
+il driver aspetta che il tentativo sia di nuovo ammesso, poi riavvia #85.
+Confrontare CID, database, storia Flyway, impronte delle righe, contatori
+del destinatario e replay v1 con retry dopo 429. Conservare JSON e bundle
+Sigstore. La prova in CI non autorizza il passaggio alla 46.
+
 ### Semantic T2 · dispatch D-080 prima del ritiro della 45
 
 DBA e owner eseguono `semantic-t2-d080.yml` su GitHub Actions

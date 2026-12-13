@@ -8,25 +8,25 @@ on:
         required: true
         default: '75'
         type: choice
-        options: ['75', '81']
+        options: ['75', '81', '85']
       candidate_commit:
         description: Approved Semantic T2 source commit (full SHA)
         required: true
         type: string
       candidate_run:
-        description: Successful Semantic module-ci.yml run ID
+        description: Successful Semantic module-ci.yml run ID (or auto for predecessor 85)
         required: true
         type: string
       candidate_artifact:
-        description: Semantic image artifact ID in that run
+        description: Semantic image artifact ID in that run (or auto for predecessor 85)
         required: true
         type: string
       candidate_zip_sha256:
-        description: Approved SHA-256 of the original GitHub artifact ZIP
+        description: Approved SHA-256 of the original GitHub artifact ZIP (or auto for predecessor 85)
         required: true
         type: string
       candidate_image_id:
-        description: Approved Docker config ID (sha256:...)
+        description: Approved Docker config ID (sha256:... or auto for predecessor 85)
         required: true
         type: string
       rebuild_expired:
@@ -84,6 +84,12 @@ jobs:
           test "$(git -C semantic-fixture rev-parse HEAD)" = "$FIXTURE"
           git -C semantic-fixture apply --check "$PWD/$PATCH"
           git -C semantic-fixture apply "$PWD/$PATCH"
+          if [[ "${{ steps.profile.outputs.switch }}" == true ]]; then
+            git -C semantic-fixture apply "$PWD/patches/semantic-t2-d080-v32-switch.patch"
+            cp tests/fixtures/semantic-d080-v32/* semantic-fixture/scripts/predecessor-return/
+            bash -n semantic-fixture/scripts/predecessor-return/switch.sh
+            node --check semantic-fixture/scripts/predecessor-return/callbacks.mjs
+          fi
           bash -n semantic-fixture/scripts/predecessor-return/run.sh
           node --check semantic-fixture/scripts/predecessor-return/fixture.mjs
           node --check semantic-fixture/scripts/predecessor-return/scenario.mjs

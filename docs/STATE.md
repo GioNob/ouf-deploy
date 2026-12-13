@@ -1,5 +1,14 @@
 # Stato corrente OUF
 
+## Sprint 05 · Task 79 · Ritorno 47 di Semantic (D-139)
+
+Restare sulla 45. La 46 proposta usa #87 con i tre interruttori accesi.
+La 47 riavvia il CID di #85 con gli interruttori spenti sullo stesso V32.
+Il [dispatch D-080](PROCEDURE_RILASCIO.md#semantic-t2--ritorno-47-d-139)
+è preparato per la CI. Mancano ricevuta firmata, verifica dell'immagine
+destinata alla 46, review Deploy e approvazioni D-072. Il risultato D-136
+qui sotto riguarda la coppia precedente. La riserva verso #81 è ritirata.
+
 ## Sprint 05 · Task 53 · Semantic T2 e D-136
 
 [Procedura di ritiro](OUF_SEMANTIC_T2_RELEASE_ANY_ORIGIN.md#ritirare-il-ritorno-precedente).

@@ -1499,3 +1499,10 @@ identità Docker e OCI e inventari SQL dei JAR contro i sorgenti.
 Le prove unitarie usano tracce sintetiche. Restano da acquisire esito
 del [dispatch](PROCEDURE_RILASCIO.md#semantic-t2--dispatch-d-080-prima-del-ritiro-della-45)
 e review DBA/owner per D-136. Nessuna modifica al sito.
+
+## 13 dicembre 2026 · Sprint 05 · Task 79 · D-139
+
+Preparato il [ritorno 47](PROCEDURE_RILASCIO.md#semantic-t2--ritorno-47-d-139)
+di Semantic #87 → #85 su V32. Test locali con ZIP e tracce sintetiche.
+La prova ospitata, la firma e il confronto con l'immagine destinata alla
+46 restano da eseguire. Conservata la ricevuta storica D-136. Nessun apply.
