@@ -361,7 +361,7 @@ def final_record(intent, receipt, result):
             "previousReceiptSha256": digest(canonical(intent))}
 
 
-def stop_after_intent(seed, identity):
+def verify_completed_seed(seed, identity):
     # Historical verification never authorizes another apply, even after expiry.
     with after_intent():
         cfg = seed["initial"]
@@ -376,7 +376,21 @@ def stop_after_intent(seed, identity):
         result = verified["native"]
         check(canonical(verified) == canonical(final_record(intent, receipt, result)), "SEED_UNCERTAIN")
         verify_result(cfg, plan, receipt, result)
-    raise Held("SEED_CONSUMED")
+
+
+def seed_identity(seed):
+    cfg = seed["initial"]
+    return {"instanceId": generation(), "seedSha256": digest(canonical(seed)),
+            "scriptSha256": seed.get("scriptSha256"),
+            **{k: cfg[k] for k in ("installationId", "revision", "hostId", "seedRef", "deployCommit")}}
+
+
+def verify_scripts(seed):
+    scripts = {}
+    for name in ("installer-seed.guest.py", "install-docker.sh"):
+        trusted(ROOT / name)
+        scripts[name] = digest((ROOT / name).read_bytes())
+    check(seed.get("scriptSha256") == scripts, "SEED_SCRIPT")
 
 
 def execute(mode, raw=b""):
@@ -384,16 +398,11 @@ def execute(mode, raw=b""):
         seed = read("seed.json")
         cfg = seed["initial"]
         check(str(ROOT) == seed["seedRoot"], "SEED_ROOT")
-        identity = {"instanceId": generation(), "seedSha256": digest(canonical(seed)),
-                    "scriptSha256": seed.get("scriptSha256"),
-                    **{k: cfg[k] for k in ("installationId", "revision", "hostId", "seedRef", "deployCommit")}}
+        identity = seed_identity(seed)
         if os.path.lexists(ROOT / "intent.json") or os.path.lexists(ROOT / "verified.json"):
-            stop_after_intent(seed, identity)
-        scripts = {}
-        for name in ("installer-seed.guest.py", "install-docker.sh"):
-            trusted(ROOT / name)
-            scripts[name] = digest((ROOT / name).read_bytes())
-        check(seed.get("scriptSha256") == scripts, "SEED_SCRIPT")
+            verify_completed_seed(seed, identity)
+            raise Held("SEED_CONSUMED")
+        verify_scripts(seed)
         new = not os.path.lexists(ROOT / "boot.json")
         check(not new or mode == "boot", "SEED_NOT_PLANNED")
         if new:
@@ -443,23 +452,10 @@ def start_runner(archive):
     with locked():
         seed = read("seed.json")
         cfg = seed["initial"]
-        boot = read("boot.json")
-        check(str(ROOT) == seed["seedRoot"] and boot["instanceId"] == generation()
-              and boot["seedSha256"] == digest(canonical(seed))
-              and os.uname().nodename == cfg["dnsName"], "SEED_HOST")
+        check(str(ROOT) == seed["seedRoot"] and os.uname().nodename == cfg["dnsName"], "SEED_HOST")
+        verify_scripts(seed)
+        verify_completed_seed(seed, seed_identity(seed))
         verify_clone(seed)
-        plan = read("plan.json")
-        validate_plan(cfg, plan)
-        verified = read("verified.json")
-        planned, intent = read("planned.json"), read("intent.json")
-        receipt = private_record(Path(cfg["paths"]["journal"]) / ("a2-review-" + plan["planSha256"] + ".json"))
-        check(all(planned[k] == v for k, v in boot.items())
-              and planned["planSha256"] == receipt["planSha256"] == plan["planSha256"]
-              and intent["previousReceiptSha256"] == digest(canonical(planned))
-              and verified["previousReceiptSha256"] == digest(canonical(intent))
-              and verified["reviewRef"] == receipt["reviewRef"] == "ref:review/" + digest(canonical(intent["reviewProof"])),
-              "SEED_UNCERTAIN")
-        verify_result(cfg, plan, receipt, verified["native"])
         account = pwd.getpwnam(cfg["runnerAccount"])
         directory = Path(cfg["paths"]["runner"])
         trusted(directory.parent)

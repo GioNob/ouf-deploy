@@ -201,7 +201,7 @@ class Bootstrap(unittest.TestCase):
         start = self.enterContext(patch.object(subprocess, "run"))
         archive = case.root / "archive"
         archive.touch()
-        with self.assertRaises(FileNotFoundError):
+        with self.assertRaisesRegex(guest.Held, "SEED_UNCERTAIN"):
             guest.start_runner(archive)
         start.assert_not_called()
         guest.execute("apply", case.proof())
@@ -212,11 +212,23 @@ class Bootstrap(unittest.TestCase):
         start.assert_not_called()
         uname.return_value.nodename = cfg["dnsName"]
         verified = guest.read("verified.json")
-        (case.root / "verified.json").write_bytes(c4_bytes(dict(verified, reviewRef="other")))
-        with self.assertRaisesRegex(guest.Held, "SEED_UNCERTAIN"):
-            guest.start_runner(archive)
+        for raw in (b"{", c4_bytes(dict(verified, reviewRef="other")), c4_bytes(dict(verified, extra=True))):
+            (case.root / "verified.json").write_bytes(raw)
+            with self.subTest(length=len(raw)), self.assertRaisesRegex(guest.Held, "SEED_UNCERTAIN"):
+                guest.start_runner(archive)
         start.assert_not_called()
         (case.root / "verified.json").write_bytes(c4_bytes(verified))
+        with patch.object(guest, "run", side_effect=subprocess.CalledProcessError(1, "ssh-keygen")) as verify:
+            with self.assertRaisesRegex(guest.Held, "SEED_UNCERTAIN"):
+                guest.start_runner(archive)
+            self.assertEqual(verify.call_args.args[:3], ("ssh-keygen", "-Y", "verify"))
+        payload = case.root / "install-docker.sh"
+        original = payload.read_bytes()
+        payload.write_bytes(b"changed")
+        with self.assertRaisesRegex(guest.Held, "SEED_SCRIPT"):
+            guest.start_runner(archive)
+        payload.write_bytes(original)
+        start.assert_not_called()
         # Simulate the POSIX ownership and path of only the service home.
         real = guest.Path
         service = Mock()
@@ -224,8 +236,11 @@ class Bootstrap(unittest.TestCase):
         user.pw_dir = str(service)
         service.lstat.return_value = SimpleNamespace(st_mode=0o40700, st_uid=user.pw_uid)
         service.iterdir.return_value = []
-        with patch.object(guest, "Path", side_effect=lambda p: service if p == str(home) else real(p)):
+        with (patch.object(guest, "Path", side_effect=lambda p: service if p == str(home) else real(p)),
+              patch.object(guest.time, "time", return_value=case.cfg["validUntil"] + 1)):
             guest.start_runner(archive)
+        self.assertEqual(case.native.call_count, 2)  # Only the original seed plan and apply.
+        start.assert_called_once()
         command, = start.call_args.args
         self.assertIn("--uid=" + cfg["runnerAccount"], command)
         self.assertIn("--unit=" + cfg["runnerUnit"], command)

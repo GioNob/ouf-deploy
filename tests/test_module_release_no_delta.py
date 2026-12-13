@@ -89,8 +89,16 @@ APISIX_KEY_SOURCE_HUNKS = {
     "scripts/install-ouf-a2.py": {(23, 0, 1)},
     "scripts/ouf-a2-executor": {(23, 1, 1), (34, 2, 2)},
     "tools/privileged_executor/gateway_policy.py": {(9, 0, 4), (15, 0, 8), (22, 0, 3)},
-    "tools/privileged_executor/mandate.py": {(91, 0, 12), (152, 0, 2), (175, 0, 4), (260, 0, 2), (285, 0, 4)},
 }
+
+
+# Sprint 04 task 08 changed bootstrap and the A2 mandate in place. Pin the
+# complete sources, including the earlier D-129 branches in mandate.py.
+RUNNER_SOURCE_REFERENCE = "7aac1550e9c8a5f85e0e7e89c44020976355ef4b"
+RUNNER_SOURCE_PATHS = frozenset({
+    "scripts/bootstrap-runner.sh",
+    "tools/privileged_executor/mandate.py",
+})
 
 
 # D-136 (task-53, PR #322) parametrised the T2 return retirement in the
@@ -721,6 +729,7 @@ class NoDeltaParity(unittest.TestCase):
         references.update(M8_D104_SOURCE_REFERENCES)
         references.update(dict.fromkeys(APISIX_KEY_SOURCE_HUNKS, APISIX_KEY_SOURCE_REFERENCE))
         references.update(dict.fromkeys(D136_SOURCE_PATHS, D136_SOURCE_REFERENCE))
+        references.update(dict.fromkeys(RUNNER_SOURCE_PATHS, RUNNER_SOURCE_REFERENCE))
         paths.update(references)
         for path in sorted(paths):
             with self.subTest(path=path):
@@ -728,6 +737,8 @@ class NoDeltaParity(unittest.TestCase):
                 original = git("show", f"{reference}:{path}")
                 diff = git("diff", "--no-renames", "--no-color", "--no-ext-diff", "--no-textconv",
                            "--unified=0", reference, "--", path)
+                if reference == RUNNER_SOURCE_REFERENCE:
+                    self.assertEqual(diff, b"", path)
                 self.assertNotIn(b"Binary files ", diff)
                 for hunk in re.finditer(rb"^@@ -(\d+)(?:,(\d+))? \+\d+(?:,(\d+))? @@", diff, re.M):
                     old, removed, added = (int(n or 1) for n in hunk.groups())
