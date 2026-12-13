@@ -1,5 +1,6 @@
 """Offline regression tests for the Windows A5 VM scripts."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -54,14 +55,23 @@ class A5HyperVTests(unittest.TestCase):
             ctx = fixture(root)
             # Check the same input and pinned payloads independently of PowerShell.
             projection = compile_one(root, ctx, scripts=scripts)
+            image = Path(projection["imagePath"])
+            self.assertEqual(image, Path(ctx["binding"]["imagePath"]))
+            self.assertEqual(hashlib.sha512(image.read_bytes()).hexdigest(), projection["imageSha512"])
             path = root / "context"
             command = r"""
                 $ErrorActionPreference = 'Stop'
                 if ($env:A5_CASE -eq 'cmdlets-only') {
-                    # In Windows PowerShell 5.1 Get-FileHash is a function, unlike the JSON cmdlets.
+                    # -Cmdlet * still allows qualified calls to functions in the loaded module.
+                    # Load only the binary cmdlets, without the 5.1 script function Get-FileHash.
                     Import-Module Microsoft.PowerShell.Management
-                    Import-Module Microsoft.PowerShell.Utility -Cmdlet *
-                    $PSModuleAutoLoadingPreference = 'ModuleQualified'
+                    $utility = (Get-Command ConvertFrom-Json -CommandType Cmdlet).ImplementingType.Assembly
+                    Get-Module Microsoft.PowerShell.Utility | Remove-Module
+                    Import-Module -Assembly $utility
+                    $PSModuleAutoLoadingPreference = 'None'
+                    if (Get-Command Get-FileHash, Microsoft.PowerShell.Utility\Get-FileHash -ErrorAction SilentlyContinue) {
+                        throw 'Expected a session without Get-FileHash.'
+                    }
                 }
                 function Import-Module { throw 'Unexpected Hyper-V access.' }
                 $params = @{ SeedContext=$env:A5_CONTEXT; SeedSha256=$env:A5_DIGEST;
@@ -103,9 +113,13 @@ class A5HyperVTests(unittest.TestCase):
             self.assertEqual(limited, first)
             self.assertFalse((root / "core").exists())
             self.assertEqual(invoke("override", expected="without VM overrides"), "REJECTED")
-            Path(ctx["binding"]["imagePath"]).write_bytes(b"tampered")
-            self.assertEqual(invoke(expected="SHA-512"), "REJECTED")
-            self.assertEqual(invoke("cmdlets-only", expected="SHA-512"), "REJECTED")
+            image.write_bytes(b"tampered")
+            mismatch = "The qcow2 SHA-512 does not match the independently supplied digest."
+            self.assertEqual(invoke(expected=mismatch), "REJECTED")
+            self.assertEqual(invoke("cmdlets-only", expected=mismatch), "REJECTED")
+            image.unlink()
+            self.assertEqual(invoke(expected="Cannot read the qcow2 image for verification."), "REJECTED")
+            self.assertFalse((root / "core").exists())
 
     def run_powershell(self, script, command, **settings):
         result = subprocess.run(
