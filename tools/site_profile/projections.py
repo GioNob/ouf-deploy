@@ -1,0 +1,311 @@
+"""Pure projections of the private site profile. Never materialize private bindings."""
+
+from urllib.parse import urlsplit
+
+from . import Invalid
+
+
+SPRING = {"udp": "OUF_UDP", "semantic": "OUF_SEM",
+          "onboarding": "OUF_ONB", "ingestion": "OUF_ING"}
+
+
+def normalize(value, field=None):
+    """Work on a copy. Binds and Spring profiles are sequences, not sets."""
+    if isinstance(value, dict):
+        return {key: normalize(value[key], key) for key in sorted(value)}
+    if isinstance(value, list):
+        rows = [normalize(item) for item in value]
+        if field == "flows" and rows and isinstance(rows[0], dict):
+            return sorted(rows, key=lambda row: (row["fromHostId"], row["endpointId"], row["protocol"]))
+        if field in ("binds", "springProfiles"):
+            return rows
+        return sorted(rows)
+    return value
+
+
+def _lookup(mapping, key, field):
+    if not isinstance(key, str) or key not in mapping:
+        raise Invalid("UNRESOLVED_REFERENCE", field)
+    return mapping[key]
+
+
+def _endpoint(profile, key):
+    return _lookup(profile["endpoints"], key, "$.endpoints.*")
+
+
+def _url(endpoint):
+    return endpoint["internalOrigin"] + endpoint["path"]
+
+
+def _client(profile, mod):
+    return _lookup(profile["iam"]["clients"], mod["clientId"], "$.modules.*.clientId")
+
+
+def _database(profile, mod):
+    db = _lookup(profile["storage"]["databases"], mod["databaseId"], "$.modules.*.databaseId")
+    endpoint = _endpoint(profile, db["endpointId"])
+    owner = _lookup(profile["hosts"], endpoint.get("hostId"), "$.storage.databases.*.endpointId")
+    return {"databaseId": mod["databaseId"], "name": db["name"], "schema": db["schema"],
+            "appRole": db["appRole"], "secretRef": db["secretRef"], "endpoint": endpoint,
+            "observer": {"hostId": endpoint["hostId"], "a2Ref": owner["a2Ref"]}}
+
+
+def _private_file(mod, *, target=None, reference=None):
+    found = [b for b in mod["binds"] if "secretRef" in b and b["mode"] == "ro"
+             and (target is None or b["target"] == target)
+             and (reference is None or b["secretRef"] == reference)]
+    if len(found) != 1:
+        raise Invalid("PRIVATE_BIND_REQUIRED", "$.modules.*.binds")
+    return found[0]["target"]
+
+
+def _spring(profile, mod, endpoints, db, env, install):
+    name = mod["module"]
+    prefix = SPRING[name]
+    origin = db["endpoint"]["internalOrigin"]
+    if urlsplit(origin).scheme != "postgresql":
+        raise Invalid("POSTGRESQL_REQUIRED", "$.endpoints.*.internalOrigin")
+    env[prefix + "_DB_URL"] = "jdbc:" + origin + "/" + db["name"]
+    env[prefix + "_DB_USER"] = db["appRole"]
+    env["SPRING_PROFILES_ACTIVE"] = ",".join(mod["springProfiles"])
+    properties = {"server.port": endpoints["listen"]["listenPort"],
+                  "spring.datasource.password": {"secretRef": db["secretRef"]}}
+    install["privateProperties"] = properties
+    for key in list(env):
+        if "." in key or "TOKEN" in key:
+            properties[key] = env.pop(key)
+    if name in ("udp", "ingestion"):
+        env[prefix + "_IAM_ISSUER"] = profile["iam"]["issuer"]
+        env[prefix + "_IAM_AUDIENCE"] = _client(profile, mod)["audience"]
+    if name == "udp":
+        if len(mod["tenantIds"]) != 1:
+            raise Invalid("SINGLE_TENANT_REQUIRED", "$.modules.*.tenantIds")
+        lake = _lookup(profile["storage"]["s3"], mod["s3Id"], "$.modules.*.s3Id")
+        endpoint = _endpoint(profile, lake["endpointId"])
+        endpoints["s3"] = endpoint
+        env.update(OUF_UDP_TENANT_ID=mod["tenantIds"][0], OUF_UDP_S3_ENDPOINT=_url(endpoint),
+                   OUF_UDP_S3_BUCKET=lake["bucket"], OUF_UDP_S3_REGION=lake["region"],
+                   OUF_UDP_S3_PATH_STYLE=lake["pathStyle"],
+                   OUF_UDP_S3_CREDENTIALS_FILE=_private_file(mod, reference=lake["secretRef"]))
+    elif name == "semantic":
+        install["mirror"] = env.pop("mirror")
+        if env["OUF_SCHEMA_GOV_ENABLED"]:
+            env["OUF_SCHEMA_GOV_GATEWAY_BASE_URL"] = _url(endpoints["gateway"])
+    elif name == "onboarding":
+        env["OUF_ONB_SEMANTIC_GATEWAY_URL"] = _url(endpoints["semantic"])
+        env["OUF_ONB_UDP_IDENTITY_GATEWAY_URL"] = _url(endpoints["udpIdentity"])
+        properties["ouf.onboarding.object-store.gateway-base-url"] = _url(endpoints["staging"])
+    # A credentials or token file can also have the .properties suffix.
+    assigned = {v for k, v in (env | properties).items() if k.endswith(("_FILE", "-file"))}
+    files = [b["target"] for b in mod["binds"] if "secretRef" in b
+             and b["target"].endswith(".properties") and b["target"] not in assigned]
+    if len(files) != 1:
+        raise Invalid("SPRING_BIND_REQUIRED", "$.modules.*.binds")
+    env["SPRING_CONFIG_ADDITIONAL_LOCATION"] = "file:" + files[0]
+
+
+def _install(profile, mod, endpoints, db):
+    env = dict(mod["settings"])
+    for key, path in env.items():
+        if key.endswith(("_FILE", "-file")):
+            _private_file(mod, target=path)
+    install = {"user": f"{mod['uid']}:{mod['gid']}", "binds": mod["binds"],
+               "bindRoots": profile["hosts"][mod["hostId"]]["paths"]["bindRoots"]}
+    if mod["module"] in SPRING:
+        _spring(profile, mod, endpoints, db, env, install)
+    elif mod["module"] == "mcp":
+        client = _client(profile, mod)
+        if "secretRef" not in client:
+            raise Invalid("MISSING_FIELD", "$.iam.clients.*.secretRef")
+        _private_file(mod, target=env["MCP_OIDC_CLIENT_SECRET_FILE"], reference=client["secretRef"])
+        env.update(MCP_GATEWAY_ENDPOINT=_url(endpoints["gateway"]),
+                   MCP_GATEWAY_RECOVERY_ENDPOINT=_url(endpoints["recovery"]),
+                   MCP_AUTHORIZATION_BUNDLE_ENDPOINT=_url(endpoints["authorizationBundle"]),
+                   MCP_OIDC_CLIENT_ID=client["clientId"])
+        # TOKEN is denied by the native frame grammar. Do not silently drop it.
+        install["deferredEnv"] = {"MCP_OIDC_TOKEN_ENDPOINT": profile["iam"]["tokenEndpoint"]}
+    install["env"] = [{"name": k, "value": str(v).lower() if type(v) is bool else str(v)}
+                      for k, v in sorted(env.items())]
+    return install
+
+
+def _module(profile, key, mod, package, status):
+    host = mod["hostId"]
+    paths = profile["hosts"][host]["paths"]
+    endpoints = {role: _endpoint(profile, ref) for role, ref in mod["endpointIds"].items()}
+    listen = endpoints["listen"]
+    if "listenPort" not in listen or listen["hostId"] != host:
+        raise Invalid("INVALID_LISTENER", "$.modules.*.endpointIds.listen")
+    networks = {}
+    for name in mod["networkIds"]:
+        network = _lookup(profile["networks"], name, "$.modules.*.networkIds")
+        if network["hostId"] != host:
+            raise Invalid("NETWORK_HOST", "$.networks.*.hostId")
+        address = _lookup(network["allocations"], key, "$.networks.*.allocations.*")
+        family = "ipv6" if ":" in address else "ipv4"
+        networks[name] = {family: address, "aliases": network["aliases"].get(key, [])}
+    result = {k: mod[k] for k in ("module", "container", "tenantIds", "dependsOn", "limits", "readiness")}
+    result.update(inbox=paths["inbox"], journal=paths["journal"], endpoints=endpoints,
+                  endpointIds=mod["endpointIds"], networks=networks, predecessor=status,
+                  pending=_pending(mod, status))
+    if any("ipv6" in net for net in networks.values()):
+        result["pending"].append("22:IPV6_FRAME")
+        result["pending"].sort()
+    if package:
+        result["ci"] = package["ci"]
+    if "databaseId" in mod:
+        result["database"] = _database(profile, mod)
+        if mod["module"] == "mcp":
+            db = profile["storage"]["databases"][mod["databaseId"]]
+            result["migration"] = {"role": db["migrationRole"], "secretRef": db["migrationSecretRef"]}
+    phase = "install" if status == "ABSENT" else "desired"
+    result[phase] = _install(profile, mod, endpoints, result.get("database"))
+    return result
+
+
+def _gateway(profile, active, mod, bundle):
+    """Only materialize declared placeholders. Keep unresolved bindings explicit."""
+    iam = profile["iam"]
+    client = _client(profile, mod)
+    field = "$.manifest.gateways.*"
+    sources = {
+        "installationId": ("string", profile["site"]["installationId"]),
+        "revision": ("string", str(profile["site"]["revision"])),
+        "gateway.issuerUrl": ("url", iam["issuer"]),
+        "caddy.oidcDiscoveryUrl": ("url", iam["issuer"].rstrip("/") + "/.well-known/openid-configuration"),
+        "gateway.requiredAudience": ("string", client["audience"]),
+        "gateway.oidcClientSecretRef": ("secret", client.get("secretRef")),
+    }
+    consumers = [m for m in active.values() if m["module"] == "mcp"
+                 and m["endpointIds"]["gateway"] == mod["endpointIds"]["listen"]]
+    if len(consumers) == 1:
+        sources["iam.workloadClients.mcpServer"] = ("string", _client(profile, consumers[0])["clientId"])
+    for service, key in bundle["services"].items():
+        target = _lookup(active, key, field + ".services.*")
+        listener = _endpoint(profile, target["endpointIds"]["listen"])
+        sources["services.bindings." + service] = ("string", urlsplit(listener["internalOrigin"]).hostname)
+        sources["services.ports." + service] = ("integer", listener["listenPort"])
+    values, pending = {}, {}
+    for item in bundle["placeholders"]:
+        key, kind = item["name"], item["type"]
+        if key in values or key in pending:
+            raise Invalid("DUPLICATE_PLACEHOLDER", field + ".placeholders")
+        expected, value = sources.get(key, (kind, None))
+        if kind != expected or (key.startswith("services.ports.") and kind != "integer"):
+            raise Invalid("PLACEHOLDER_TYPE", field + ".placeholders")
+        if value is None:
+            pending[key] = kind
+        else:
+            values[key] = value
+    return {"source": bundle["source"], "values": values, "pending": pending,
+            "limits": mod["limits"], "listener": _endpoint(profile, mod["endpointIds"]["listen"])}
+
+
+def _pki(profile, host):
+    pki = profile["pki"]
+    result = {k: v for k, v in pki.items() if k != "certificates"}
+    certs = result["certificates"] = {}
+    for key, cert in pki["certificates"].items():
+        if cert["hostId"] != host:
+            continue
+        endpoint = _endpoint(profile, key)
+        required = {endpoint["tlsName"], urlsplit(endpoint["internalOrigin"]).hostname}
+        if "publicOrigin" in endpoint:
+            required.add(urlsplit(endpoint["publicOrigin"]).hostname)
+        if endpoint.get("hostId") != host or not required.issubset(cert["sans"]):
+            raise Invalid("CERTIFICATE_TARGET", "$.pki.certificates.*.sans")
+        certs[key] = {**cert, "requiredSans": sorted(required), "caRef": endpoint["caRef"]}
+    return result
+
+
+def _policy(profile, host):
+    storage = profile["storage"]
+    return {
+        "hostId": host, "host": profile["hosts"][host], "site": profile["site"],
+        "features": profile["features"],
+        "release": {k: v for k, v in profile["release"].items()
+                    if k not in ("manifestRef", "manifestSha256")},
+        "networks": {k: v for k, v in profile["networks"].items() if v["hostId"] == host},
+        "volumes": {k: v for k, v in storage["volumes"].items() if v["hostId"] == host},
+        "s3": {k: {**v, "endpoint": _endpoint(profile, v["endpointId"])}
+               for k, v in storage["s3"].items()
+               if _endpoint(profile, v["endpointId"]).get("hostId") == host},
+        "databases": {k: {**v, "endpoint": _endpoint(profile, v["endpointId"])}
+                      for k, v in storage["databases"].items()
+                      if _endpoint(profile, v["endpointId"]).get("hostId") == host},
+    }
+
+
+def _pending(mod, status):
+    pending = ["22:NATIVE_PROFILE"]
+    if status != "READY":
+        pending.append("22:RELEASE_REQUIRES_READY")
+        pending.append("30:READY_REQUIRED")
+    else:
+        pending.append("30:RESTART_PROFILE")
+    if status == "UNKNOWN":
+        pending.append("06:OBSERVATION_REQUIRED")
+    if mod["module"] in SPRING:
+        pending.extend(["22:SPRING_PRIVATE_PROPERTIES", "23:FLYWAY"])
+    if mod["module"] == "onboarding":
+        pending.append("22:TOKEN_PROPERTIES")
+    if mod["module"] == "ingestion":
+        pending.append("22:GATEWAY_LIMITS")
+    if mod["module"] == "udp":
+        pending.append("22:S3_CA_FILE")
+    if mod["module"] == "mcp":
+        pending.extend(["22:MCP_OIDC_TOKEN_ENDPOINT", "24:MCP_PUBLISHER_AND_MIGRATION",
+                        "24:MCP_MIGRATION_FILE"])
+        if "MCP_DATABASE_URL_FILE" not in mod["settings"]:
+            pending.append("24:MCP_DATABASE_URL_FILE")
+    return sorted(pending)
+
+
+def project(profile, active, manifest, observed):
+    if active.keys() != observed.keys():
+        raise Invalid("UNRESOLVED_REFERENCE", "$.modules.*.hostId")
+    hosts = {}
+    for host in profile["hosts"]:
+        local = {k: m for k, m in active.items() if m["hostId"] == host}
+        clients = {m["clientId"]: _client(profile, m) for m in local.values() if "clientId" in m}
+        tenants = {t: _lookup(profile["tenants"], t, "$.modules.*.tenantIds")
+                   for m in local.values() for t in m["tenantIds"]}
+        iam = profile["iam"]
+        pending = ["03:CROSS_VALIDATION", "06:A2_POLICY", "30:RESTART"]
+        if local:
+            pending.append("22:VERIFY_PUBLISHER_ZIP_IMAGE")
+        if profile["features"]["t2"]:
+            pending.append("27:T2_PROFILE")
+        if profile["features"]["r3"]:
+            pending.append("26:R3_SEPARATE")
+        result = hosts[host] = {
+            "policy": _policy(profile, host), "pki": _pki(profile, host),
+            "iam": {**iam, "clients": clients, "tenants": tenants,
+                    "mode": "READ_ONLY" if iam["kind"] == "existing-iam" else "MANAGED"},
+            "modules": {}, "gateway": {}, "transport": {}, "release": {}, "restart": {},
+            "pending": pending,
+        }
+        for key, mod in local.items():
+            obs = observed[key]
+            package = manifest["packages"].get(key)
+            spec = _module(profile, key, mod, package, obs["status"])
+            if package:
+                result["transport"][key] = package
+            else:
+                gateway = _gateway(profile, active, mod, manifest["gateways"][key])
+                result["gateway"][key] = gateway
+                if gateway["pending"]:
+                    pending.append("22:GATEWAY_BINDINGS")
+            if obs["status"] == "READY":
+                resource = {**obs, "containerName": mod["container"]}
+                result["restart"][key] = {**resource, "readiness": mod["readiness"],
+                                          "dependsOn": mod["dependsOn"]}
+                if package:
+                    result["release"][key] = {
+                        **{k: spec[k] for k in ("module", "container", "ci", "networks", "readiness",
+                                                "inbox", "journal")},
+                        "oldImage": obs["imageId"], "predecessor": resource,
+                    }
+            result["modules"][key] = spec
+        result["pending"] = sorted(set(pending))
+    return hosts

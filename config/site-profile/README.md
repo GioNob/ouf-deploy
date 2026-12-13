@@ -108,6 +108,81 @@ record. Gateway e MCP possono stare su host differenti. In `file-first`
 schema.gov, worker e mirror sono spenti. Con R3 spento sono esclusi schema.gov
 e worker. La verticale spenta esclude l'attivazione in Ingestion.
 
+## Generazione locale per host
+
+Il custode seleziona gli ingressi privati e una directory temporanea con
+accesso esclusivo, anche tramite ACL su Windows. Dalla radice del repository
+eseguire il comando seguente con percorsi locali. Ripetere `--facts` per
+ciascun host, compresi quelli senza moduli applicativi.
+
+```console
+python -B -m tools.site_profile generate --profile <profilo> --manifest <distinta> --facts <fatti-host> <sha256-fidato> --output <nuova-directory>
+```
+
+Il [generatore](../../tools/site_profile/generate.py) legge il profilo con
+`read_profile`, poi la distinta e i fatti. Il percorso di uscita deve essere
+libero e il genitore già presente. I file vengono scritti in una directory
+temporanea sorella e pubblicati insieme con una rinomina. Su POSIX i permessi
+massimi sono 0700 per le directory e 0600 per i file. Il comando termina con
+0 in silenzio oppure 2 e un JSON `code` e `field` su stderr. Non interroga
+il sito, non legge valori di credenziali e non esegue operazioni A2.
+
+### Ingressi della generazione
+
+Le due forme seguenti sono documenti locali chiusi per il calcolo C4.
+Le [fixture sintetiche](../../tests/site_profile_fixture.py) mostrano la
+costruzione con `approved`, `facts_by_host` e `ready`. I documenti nuovi
+usano il formato deterministico descritto sopra. SHA-256 si calcola sui
+byte canonici e si esprime con 64 caratteri esadecimali minuscoli. Nel profilo
+si normalizzano gli insiemi, inclusi i flussi per origine, endpoint e protocollo.
+Nella distinta l'elenco delle dichiarazioni conserva l'ordine del bundle.
+Il digest degli oggetti nativi continua a seguire il rispettivo protocollo.
+
+| Documento | Dati e controlli |
+|---|---|
+| Distinta `ouf.site-ci.v1` | `contract`, `manifestRef`, `deployCommit`, `packages`, `gateways`. Il riferimento, il commit e l'impronta coincidono con `release` del profilo approvato. Le due mappe coprono esattamente le istanze attive per tipo. |
+| `packages.<instanceId>` | Solo `module` e `ci`. Per Java si usano `CI_COORDINATES` e `artifactPrefix` (facoltativo per Onboarding). Per MCP si usano `MCP_CI_COORDINATES` e `transportSha256`. Si applicano i controlli del [contratto CI](../../tools/module_release/contract.py). |
+| `gateways.<instanceId>` | Il bundle ha un proprio `source` con `repository`, `workflow`, `pullRequest`, `runId`, `runAttempt`, `artifactId`, `zipSha256` e `sourceCommit`. `placeholders` contiene le dichiarazioni `name` e `type`. `services` associa il suffisso di `services.bindings.*` e `services.ports.*` all'ID di istanza destinatario. |
+| Fatti `ouf.site-facts.v1` | `contract`, `installationId`, `revision`, `deployCommit`, `hostId`, `a2Ref` e `instances`. Un documento per host e una voce per ogni istanza attiva locale. Il pin è acquisito separatamente dalla fonte fidata. Un hash calcolato sul solo file ricevuto non ne prova la provenienza. |
+| `instances.<instanceId>` | Solo `status` per `ABSENT` (assenza accertata) o `UNKNOWN` (osservazione pendente). Per `READY` aggiungere `hostId`, `instanceId`, `container`, `planSha256`, `receiptSha256`, `nativeReceipt` e `observed` con `cid`, `imageId` e `frameSha256`. |
+
+Il pin A2 presuppone che il custode abbia verificato l'origine dei fatti,
+il journal e le eventuali firme. Per il primo READY si conserva in
+`nativeReceipt` il testo UTF-8 esatto della [ricevuta di creazione](../../tools/module_release/install_operation.py).
+Si verifica il digest dei byte originali, poi operazione, stato, esito HTTP,
+piano nativo e corrispondenza delle tre identità osservate. Nessuna
+ricostruzione delle firme o del job. I fatti possono attestare un'immagine
+precedente diversa da quella candidata. La distinta vincola le coordinate
+approvate per il calcolo. Prima dell'uso restano obbligatorie le verifiche
+native dell'editore, del run, dello ZIP e delle immagini.
+
+### Lotto privato e fasi in attesa
+
+`preliminary.json` contiene `hosts` per ID, `plan` e `preliminarySha256`.
+Il piano è sempre `PLANNED` con `applicable=false`. `inputs` lega profilo,
+distinta, commit e impronte A2. `projectionsSha256` individua i singoli
+documenti, anche per istanza. `configSha256` è il digest di questa mappa.
+`preliminarySha256` è il digest di `plan`. Nessuno dei due sostituisce
+il digest del piano nativo approvato. A ogni variazione rigenerare il lotto.
+
+Solo i file `transport/<sha256>.json` sono destinati al runner, uno per
+pacchetto distinto. L'impronta è indicata in `projectionsSha256.<hostId>.transport`.
+Il bundle Gateway segue il proprio percorso di rilascio. Il piano complessivo,
+le proiezioni e i riferimenti di custodia restano al custode.
+
+| Proiezione per host | Significato e limiti |
+|---|---|
+| `policy`, `iam`, `pki` | Inventario, percorsi e A2 locale, reti e storage. Il DB è osservato dall'A2 dell'endpoint DB. Client e tenant dei consumatori locali, modalità `MANAGED` o `READ_ONLY`. I certificati sono indicizzati per ID dell'endpoint servito. I SAN richiesti derivano dal nome TLS e dalle origini. |
+| `modules` | Solo con `ABSENT` si genera `install`. Con `UNKNOWN` o `READY` resta `desired`. Il file Spring è l'unico bind privato ro con suffisso `.properties` libero da altri ruoli. La password resta un riferimento in `privateProperties`. I file dei token Spring restano espliciti. La destinazione OIDC MCP resta in `deferredEnv` in attesa di ammissione nativa. |
+| `gateway` | Per ciascun bundle, `values` contiene solo i parametri dichiarati e derivabili, con porte intere, URL, identità e riferimento al segreto del client. I parametri senza sorgente univoca restano in `pending` con tipo dichiarato. I limiti restano tipizzati accanto ai valori in attesa del raccordo con i parametri del bundle. |
+| `release`, `restart` | Solo per READY confermati. Per l'immagine successiva `oldImage` proviene da `observed.imageId`. `cid` identifica il container. Il riavvio conserva le dipendenze, la sonda e la prova precedente. |
+
+`pending` distingue le verifiche incrociate di 03, la policy A2 di 06,
+i profili nativi e i binding di 22, Flyway di 23, editore e migrazione MCP
+di 24 e riavvio di 30. R3 resta separato. Per T2 si conserva il riferimento
+alla proiezione IAM privata quando previsto. Il generatore non produce una
+ricevuta C6 e non trasferisce autorizzazioni.
+
 ## Limiti della verifica e prove
 
 Lo schema è JSON Schema 2020-12 con soli riferimenti interni. Il lettore
@@ -121,6 +196,8 @@ Dalla radice, con la sola libreria standard di Python, eseguire
 
 ```console
 python -B -m unittest discover -s tests -p "test_site_profile_schema.py"
+python -B -m unittest discover -s tests -p "test_site_profile_generate.py"
+python -B -m unittest discover -s tests -p "test_module_install.py"
 python -B -m unittest discover -s tests -p "test_iam_profile_t2.py"
 ```
 
@@ -152,6 +229,8 @@ if ($LASTEXITCODE -ne 0 -or !$count -or $bad) { throw "Confronto fallito ($bad/$
 ```
 
 Per [D-065](../../docs/CONFIGURATION_REGISTER.md#profilo-privato-di-installazione)
-la rilettura sintetica copre il formato. PET-authorization-033 (SEC-14) richiede
+le prove sintetiche coprono formato e rigenerazione. Il confronto locale
+V5 tra API e CLI integra l'evidenza CI di PET-gateway-081 sulla rigenerazione
+del bundle. PET-authorization-033 (SEC-14) richiede
 in esercizio evidenza depurata congiunta sui riferimenti nel DB e nelle risposte
 di configurazione. Il test locale e la CI del lettore non chiudono il PET.

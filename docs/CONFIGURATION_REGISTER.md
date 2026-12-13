@@ -64,6 +64,20 @@ Il lettore non crea archivi sull'host, non materializza file e non modifica il D
 | `ouf.site-profile.v1`, documento privato per installazione | Custode dell'ente. Inventario, reti, IAM, PKI, storage, moduli, opzioni e riferimenti alla distinta. Nessun segreto. | Conservare nel contesto privato la revisione approvata, i byte originali e la loro impronta insieme alla distinta corrispondente. | Selezionare la stessa revisione per ente e installazione, verificare impronte e rileggere il JSON originale prima di rigenerare il piano. | `test_site_profile_schema.py` verifica la rilettura sintetica V1–V3 e i dinieghi di formato. Il confronto con la cattura effettiva resta operativo. |
 | Binding logici del profilo | Custode e responsabili IAM, PKI, storage e moduli. Riferimenti a identità, chiavi, certificati, credenziali DB e S3, backup, volumi e file privati. Solo riferimenti nel documento. | Acquisire associazioni, destinazioni e modalità con la revisione privata. Materiale riservato in custodia separata secondo D-066, eventuali catture cifrate con chiave fuori host e GitHub. | Ricostituire la custodia, verificare le associazioni e materializzare tramite root sul solo host autorizzato i file privati ammessi in sola lettura. | Prove locali su esclusività della sorgente, modalità e riferimenti. In esercizio verificare destinatari e permessi e allegare per PET-authorization-033 l'esito depurato su DB e risposte di configurazione. |
 
+### Generazione locale per host
+
+Il [generatore](../config/site-profile/README.md#generazione-locale-per-host) produce
+un lotto preliminare privato. Le prove indicate sono locali e sintetiche in
+`test_site_profile_generate.py`. Il ripristino operativo richiede una nuova
+osservazione A2 prima di usare i risultati.
+
+| Tipo | Responsabile, contenuto e segreti | Cattura | Ripristino | Prova |
+|---|---|---|---|---|
+| `ouf.site-ci.v1` | Custode del rilascio. Distinta privata dei pacchetti, provenienza e dichiarazioni del bundle. Nessun segreto. | Conservare documento, riferimento e pin approvato insieme alla revisione del profilo e al commit deploy. | Rileggere la distinta corrispondente e verificare copertura e impronta prima della generazione. Conservare separatamente gli artefatti originali. | Alterazione del digest, commit diverso, formato editore errato e rigenerazione V5. |
+| `ouf.site-facts.v1` | A2 di ciascun host. Osservazioni, identità delle risorse e ricevute native di prima installazione. Dati privati senza segreti. | Conservare byte delle ricevute, riferimenti ai journal, eventuali firme e impronte fidate per host in custodia indipendente. | Verificare custodia, firme previste e journal. Riconciliare installazione, revisione, host, istanza, CID, immagine e frame. | Rifiuto di ricevuta estranea, hash alterato o osservazione incoerente. Separazione CID e immagine precedente. |
+| `ouf.site-plan.v1` e proiezioni per host | Custode dell'ente e responsabili A2, IAM, PKI e moduli. Configurazione rigenerabile, policy, listener, binding di file e servizi, valori Gateway, rilascio e riavvio. Solo riferimenti ai segreti. | Conservare gli ingressi verificati, la versione del generatore e le impronte del lotto in custodia privata. Per i file risolti vale la custodia separata D-066. | Rigenerare in una nuova directory privata, confrontare byte e impronte per host, verificare i binding ro e riesaminare le fasi pendenti. | V1–V3 e V5, compresi cambio di destinazione, rigenerazione e mancata pubblicazione del lotto interrotto. |
+| Trasporto `module/ci` | Custode del rilascio e runner assegnato. Coordinate di un solo pacchetto, senza segreti o configurazione di sito. | Associare l'impronta del file alla voce di distinta e all'istanza. | Rigenerare per digest, controllare i campi e ripetere le verifiche native di provenienza, ZIP e immagine prima dell'uso. | Confronto byte per byte, ammissione del trasporto e prova con sentinella sintetica. |
+
 ## Configurazione IAM T2
 
 | Tipo di archivio | Componente responsabile e segreti | Cattura | Ripristino | Prova |

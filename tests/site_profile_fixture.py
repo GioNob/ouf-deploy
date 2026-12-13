@@ -1,6 +1,8 @@
 """Synthetic C7 cases. No host inspection, files, sockets or credential material."""
 
+import hashlib
 from ipaddress import IPv4Network
+import json
 
 
 def _host(host, domain):
@@ -195,3 +197,72 @@ def v3():
     for count in (1, 2, 3):
         for kind in ("keycloak-ouf", "existing-iam"):
             yield _build(count, kind)
+
+
+def c4_bytes(obj):
+    return json.dumps(obj, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
+
+
+def sha(obj):
+    return hashlib.sha256(c4_bytes(obj)).hexdigest()
+
+
+def approved(profile):
+    """Synthetic CI inventory. Pin it before the test introduces any changes."""
+    release = profile["release"]
+    packages, gateways = {}, {}
+    for key, mod in sorted(profile["modules"].items()):
+        if not mod["enabled"]:
+            continue
+        name = mod["module"]
+        ci = {"repository": "fixture/" + name, "workflow": "ci.yml", "pullRequest": 2,
+              "runId": 3, "runAttempt": 1, "artifactId": 4,
+              "zipSha256": sha(key), "sourceCommit": sha("source-" + key)[:40]}
+        if name == "gateway":
+            ci["repository"] = "fixture/ouf-api-gateway"
+            kinds = {"installationId": "string", "revision": "string", "gateway.issuerUrl": "url",
+                     "gateway.requiredAudience": "string", "caddy.oidcDiscoveryUrl": "url",
+                     "gateway.oidcClientSecretRef": "secret", "gateway.delegationKeyEnv": "secret",
+                     "iam.workloadClients.mcpServer": "string"}
+            services = {"ouf-onboarding": "onboarding", "ouf-semantic-registry": "semantic"}
+            for service in services:
+                kinds["services.bindings." + service] = "string"
+                kinds["services.ports." + service] = "integer"
+            gateways[key] = {"source": ci, "services": services,
+                             "placeholders": [{"name": k, "type": t} for k, t in sorted(kinds.items())]}
+            continue
+        ci.update(sourceTree=sha("tree-" + key)[:40], imageName="fixture-" + name,
+                  imageId="sha256:" + sha("image-" + key))
+        if name != "onboarding":
+            ci["artifactPrefix"] = name + "-image"
+        if name == "mcp":
+            ci.update(publisherFormat="acquisition-mcp", tag="fixture", sourceBranch="fixture/test",
+                      publisherCommit=sha("publisher")[:40], transportSha256=sha("transport"))
+        else:
+            ci["manifestSchema"] = f"ouf.{name}-tested-image.v1"
+        packages[key] = {"module": name, "ci": ci}
+    manifest = {"contract": "ouf.site-ci.v1", "manifestRef": release["manifestRef"],
+                "deployCommit": release["deployCommit"], "packages": packages, "gateways": gateways}
+    release["manifestSha256"] = sha(manifest)
+    return manifest
+
+
+def facts_by_host(profile):
+    return {key: {"contract": "ouf.site-facts.v1", "hostId": key, "a2Ref": host["a2Ref"],
+                  "installationId": profile["site"]["installationId"],
+                  "revision": profile["site"]["revision"],
+                  "deployCommit": profile["release"]["deployCommit"],
+                  "instances": {k: {"status": "ABSENT"} for k, m in profile["modules"].items()
+                                if m["enabled"] and m["hostId"] == key}}
+            for key, host in profile["hosts"].items()}
+
+
+def ready(profile, key, generation="first"):
+    mod = profile["modules"][key]
+    observed = {"cid": sha([key, generation]), "imageId": "sha256:" + sha("previous-" + key),
+                "frameSha256": sha(["frame", key, generation])}
+    native = {"operation": "module-install", "status": "READY", "readyHttp": 204,
+              "planSha256": sha(["native-plan", key, generation]), **observed}
+    return {"status": "READY", "hostId": mod["hostId"], "instanceId": key,
+            "container": mod["container"], "observed": observed, "planSha256": native["planSha256"],
+            "nativeReceipt": c4_bytes(native).decode(), "receiptSha256": sha(native)}
