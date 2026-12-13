@@ -167,16 +167,36 @@ def _observation(row, host_id, key, module):
             "planSha256": row["planSha256"]}
 
 
-def _facts(profile, inputs, active):
-    observations, pins = {}, {}
-    site = profile["site"]
+def _read_facts(inputs, hosts):
+    """Read each input once, before checking any host's provenance or instances."""
+    documents, errors = [], set()
     for path, expected in inputs:
-        doc = _read(path, "$.facts")
+        try:
+            documents.append((_read(path, "$.facts"), expected))
+        except Invalid as error:
+            errors.add(error.code)
+    if errors:
+        # Unreadable inputs take precedence, then JSON errors by public code.
+        raise Invalid("READ_FAILED" if "READ_FAILED" in errors else min(errors), "$.facts")
+    for doc, _ in documents:
         _fields(doc, ("contract", "installationId", "revision", "deployCommit", "hostId",
                       "a2Ref", "instances"), "$.facts")
+    by_host = {}
+    for doc, expected in documents:
         host = doc["hostId"]
-        _require(isinstance(host, str) and host in profile["hosts"] and host not in pins,
+        _require(isinstance(host, str) and host in hosts and host not in by_host,
                  "FACTS_HOST", "$.facts.hostId")
+        by_host[host] = (doc, expected)
+    return by_host
+
+
+def _facts(profile, inputs, active):
+    observations, pins = {}, {}
+    seen_receipts, seen_cids = set(), set()
+    site = profile["site"]
+    documents = _read_facts(inputs, profile["hosts"])
+    for host in sorted(documents):
+        doc, expected = documents[host]
         _require(doc["contract"] == "ouf.site-facts.v1"
                  and doc["installationId"] == site["installationId"]
                  and type(doc["revision"]) is int and doc["revision"] == site["revision"]
@@ -186,12 +206,14 @@ def _facts(profile, inputs, active):
         pins[host] = expected
         local = {key for key, mod in active.items() if mod["hostId"] == host}
         _fields(doc["instances"], local, "$.facts.instances")
-        seen = set()
         for key in sorted(local):
             obs = _observation(doc["instances"][key], host, key, active[key])
             if obs["status"] == "READY":
-                _require(obs["cid"] not in seen, "RESOURCE_REUSED", "$.facts.instances.*.observed.cid")
-                seen.add(obs["cid"])
+                _require(obs["receiptSha256"] not in seen_receipts, "RECEIPT_REUSED",
+                         "$.facts.instances.*.receiptSha256")
+                _require(obs["cid"] not in seen_cids, "RESOURCE_REUSED", "$.facts.instances.*.observed.cid")
+                seen_receipts.add(obs["receiptSha256"])
+                seen_cids.add(obs["cid"])
             observations[key] = obs
     _require(pins.keys() == profile["hosts"].keys(), "MISSING_FACTS", "$.facts")
     return observations, pins
@@ -209,15 +231,26 @@ def _check_literals(value):
         raise Invalid("INLINE_CREDENTIAL")
 
 
+def _check_text_map(mapping, field):
+    _require(not contract.inline_secret(mapping), "INLINE_CREDENTIAL", field)
+    for key in mapping:
+        if ":" in key:
+            # Check compound names and standalone client names such as PGPASSWORD.
+            if (contract.credential_name(key.replace(":", "_"))
+                    or any(contract.credential_name(part) for part in key.split(":"))):
+                raise Invalid("INLINE_CREDENTIAL", field)
+
+
 def build(profile_path, manifest_path, facts, *, phase="preliminary", t2=None):
     """Read immutable inputs once. facts is an iterable of (file, trusted C4 digest)."""
     try:
         source = read_profile(profile_path)
         profile = normalize(source)
         _check_literals(profile)
+        # In free-form text maps the key can identify a credential on its own.
+        _check_text_map(profile["release"]["versions"], "$.release.versions")
         for client in profile["iam"]["clients"].values():
-            _require(not contract.inline_secret(client["claims"]), "INLINE_CREDENTIAL",
-                     "$.iam.clients.*.claims")
+            _check_text_map(client["claims"], "$.iam.clients.*.claims")
         active = {k: m for k, m in profile["modules"].items() if m["enabled"]}
         order = check_source(profile, active)
         manifest = _read(manifest_path, "$.manifest")

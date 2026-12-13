@@ -14,6 +14,7 @@ NETWORK = "$.networks.*."
 ENDPOINT = "$.endpoints.*."
 VOLUME = "$.storage.volumes.*."
 CLIENT = "$.iam.clients.*."
+GATEWAY_SERVICE = "$.manifest.gateways.*.services.*"
 
 
 def require(ok, code, field):
@@ -230,7 +231,19 @@ def _networks(profile, active):
     return subnets, aliases
 
 
-def _listeners(profile, active, subnets):
+def _listener_modules(active, gateways):
+    # Resolve one service at a time so its listener is checked before the next
+    # reference. Multiple services can share the same listener owner.
+    remaining = active.copy()
+    for gateway in sorted(gateways):
+        for _, key in sorted(gateways[gateway]["services"].items()):
+            require(isinstance(key, str) and key in active, "UNRESOLVED_REFERENCE", GATEWAY_SERVICE)
+            if key in remaining:
+                yield key, remaining.pop(key)
+    yield from remaining.items()
+
+
+def _listeners(profile, active, subnets, gateways):
     endpoints = profile["endpoints"]
     certs = profile["pki"]["certificates"]
     for key, cert in certs.items():
@@ -257,7 +270,7 @@ def _listeners(profile, active, subnets):
                          and (address.is_unspecified or address in subnet)}
         listeners[host, ep["internalOrigin"]] = key
         tls_listeners[host, urlsplit(ep["internalOrigin"]).scheme, dns(ep["tlsName"]), port].append(key)
-    for key, mod in active.items():
+    for key, mod in _listener_modules(active, gateways):
         ref = mod["endpointIds"]["listen"]
         field = MODULE + "endpointIds.listen"
         ep = resolve(endpoints, ref, field)
@@ -314,7 +327,7 @@ def _routable(name):
 
 def check_routes(profile, active, manifest, source_networks):
     subnets, aliases = _networks(profile, active)
-    target, networks, owners = _listeners(profile, active, subnets)
+    target, networks, owners = _listeners(profile, active, subnets, manifest["gateways"])
     endpoints, clients = profile["endpoints"], profile["iam"]["clients"]
     host_dns = {dns(host["dnsName"]): key for key, host in profile["hosts"].items()}
     flows = set()
@@ -380,9 +393,7 @@ def check_routes(profile, active, manifest, source_networks):
                         "AUDIENCE_MISMATCH", CLIENT + "audience")
         if mod["module"] == "gateway":
             for _, service in sorted(manifest["gateways"][key]["services"].items()):
-                field = "$.manifest.gateways.*.services.*"
-                peer = resolve(active, service, field)
-                connect(mod, peer["endpointIds"]["listen"], field)
+                connect(mod, active[service]["endpointIds"]["listen"], GATEWAY_SERVICE)
 
 
 def check_source(profile, active):

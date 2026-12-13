@@ -4,6 +4,7 @@ import io
 import json
 import os
 from contextlib import redirect_stderr, redirect_stdout
+from ipaddress import IPv6Address
 from pathlib import Path
 import subprocess
 import sys
@@ -58,10 +59,12 @@ class GenerationTests(unittest.TestCase):
     def build(self):
         return generate.build(*self.inputs())
 
-    def reject(self, code, inputs=None):
+    def reject(self, code, inputs=None, *, field=None):
         with self.assertRaises(Invalid) as caught:
             generate.generate(*(inputs or self.inputs()), self.out)
         self.assertEqual(caught.exception.code, code)
+        if field is not None:
+            self.assertEqual(caught.exception.field, field)
         self.assertNotIn(MARKER, str(caught.exception))
         self.assertFalse(self.out.exists())
 
@@ -173,6 +176,34 @@ class GenerationTests(unittest.TestCase):
         self.profile["release"]["manifestSha256"] = sha(self.manifest)
         self.reject("PLACEHOLDER_TYPE")
 
+    def test_gateway_service_errors_are_stable_across_key_orders(self):
+        endpoint = self.profile["endpoints"]["onboarding"]
+        del endpoint["listenPort"], endpoint["listenAddress"]
+        services = self.manifest["gateways"]["gateway"]["services"]
+        services["ouf-semantic-registry"] = MARKER
+        self.profile["release"]["manifestSha256"] = sha(self.manifest)
+        for reverse in (False, True):
+            with self.subTest(reverse=reverse):
+                self.reject("INVALID_LISTENER", self.inputs(reverse=reverse),
+                            field="$.modules.*.endpointIds.listen")
+        for target in (MARKER, []):
+            services["ouf-onboarding"] = target
+            self.profile["release"]["manifestSha256"] = sha(self.manifest)
+            for reverse in (False, True):
+                with self.subTest(reverse=reverse, target_type=type(target).__name__):
+                    self.reject("UNRESOLVED_REFERENCE", self.inputs(reverse=reverse),
+                                field="$.manifest.gateways.*.services.*")
+
+    def test_shared_gateway_target_does_not_skip_other_listeners(self):
+        services = self.manifest["gateways"]["gateway"]["services"]
+        services["ouf-semantic-registry"] = services["ouf-onboarding"]
+        self.profile["release"]["manifestSha256"] = sha(self.manifest)
+        values = self.build()["hosts"]["core"]["gateway"]["gateway"]["values"]
+        self.assertEqual(values["services.ports.ouf-semantic-registry"], values["services.ports.ouf-onboarding"])
+        endpoint = self.profile["endpoints"]["semantic"]
+        del endpoint["listenPort"], endpoint["listenAddress"]
+        self.reject("INVALID_LISTENER", field="$.modules.*.endpointIds.listen")
+
     def test_file_roles_and_private_binding_ambiguity(self):
         udp = self.profile["modules"]["udp"]
         udp["binds"][-1]["target"] = "/private/lake.properties"
@@ -197,6 +228,48 @@ class GenerationTests(unittest.TestCase):
         self.profile["modules"]["mcp"]["endpointIds"]["recovery"] = MARKER
         self.reject("UNRESOLVED_REFERENCE")
 
+    def test_certificate_requires_known_host_matching_endpoint(self):
+        self.prepare(v2(True))
+        for host in (MARKER, "edge"):
+            with self.subTest(host=host):
+                self.profile["pki"]["certificates"]["gateway"]["hostId"] = host
+                self.reject("CERTIFICATE_TARGET", field="$.pki.certificates.*.hostId")
+
+    def test_required_dns_sans_ignore_case_and_deduplicate(self):
+        endpoint = self.profile["endpoints"]["gateway"]
+        dns = endpoint["tlsName"]
+        endpoint.update(tlsName=dns.upper(), publicOrigin="https://Public.invalid")
+        self.profile["pki"]["certificates"]["gateway"]["sans"] = [dns.upper(), "PUBLIC.invalid"]
+        cert = self.build()["hosts"]["core"]["pki"]["certificates"]["gateway"]
+        self.assertEqual(cert["requiredSans"], sorted([dns, "public.invalid"]))
+
+    def test_equivalent_ipv6_sans_match_and_deduplicate(self):
+        address = IPv6Address((0x20010DB8 << 96) + 1)
+        endpoint = self.profile["endpoints"]["gateway"]
+        endpoint.update(internalOrigin=f"https://[{address.exploded}]:{endpoint['listenPort']}",
+                        publicOrigin=f"https://[{address.compressed}]")
+        sans = self.profile["pki"]["certificates"]["gateway"]["sans"]
+        for spelling in (address.compressed, address.exploded.upper()):
+            with self.subTest(compressed=spelling == address.compressed):
+                sans[:] = [endpoint["tlsName"], spelling]
+                cert = self.build()["hosts"]["core"]["pki"]["certificates"]["gateway"]
+                self.assertEqual(cert["requiredSans"], sorted([endpoint["tlsName"], str(address)]))
+        sans[-1] = str(address + 1)
+        self.reject("CERTIFICATE_TARGET", field="$.pki.certificates.*.sans")
+
+    def test_aliases_are_sets_even_for_instance_ids_named_like_sequences(self):
+        for key in ("binds", "springProfiles"):
+            with self.subTest(key=key):
+                profile = v2()
+                mod = profile["modules"][key] = profile["modules"].pop("mcp")
+                net = profile["networks"][mod["networkIds"][0]]
+                net["allocations"][key] = net["allocations"].pop("mcp")
+                aliases = net["aliases"][key] = net["aliases"].pop("mcp") + ["another"]
+                self.prepare(profile)
+                before = c4_bytes(self.build())
+                aliases.reverse()
+                self.assertTrue(before == c4_bytes(self.build()))
+
     def test_sets_are_sorted_and_bind_order_is_preserved(self):
         self.prepare(v2(True))
         before = self.build()
@@ -207,6 +280,11 @@ class GenerationTests(unittest.TestCase):
         self.assertEqual(before, self.build())
         self.profile["modules"]["udp"]["binds"].reverse()
         self.assertNotEqual(before["preliminarySha256"], self.build()["preliminarySha256"])
+        profiles = self.profile["modules"]["udp"]["springProfiles"]
+        profiles.append("another")
+        first = self.build()
+        profiles.reverse()
+        self.assertNotEqual(first["preliminarySha256"], self.build()["preliminarySha256"])
 
     def test_v5_bytes_hashes_transport_and_cli(self):
         self.prepare(v2(remote_db=True))
@@ -304,6 +382,24 @@ class GenerationTests(unittest.TestCase):
         row.update(nativeReceipt=c4_bytes(native).decode(), receiptSha256=sha(native))
         self.reject("RECEIPT_MISMATCH")
 
+    def test_ready_receipt_and_cid_are_unique_across_hosts(self):
+        self.prepare(v2())
+        mcp = self.facts["edge"]["instances"]["mcp"] = ready(self.profile, "mcp")
+        core = self.facts["core"]["instances"]
+        udp = core["udp"] = ready(self.profile, "udp")
+        self.build()  # Distinct predecessors on two hosts are valid.
+        core["udp"] = {**mcp, "hostId": "core", "instanceId": "udp", "container": udp["container"]}
+        self.reject("RECEIPT_REUSED", field="$.facts.instances.*.receiptSha256")
+
+    def test_distinct_ready_receipts_cannot_share_a_cid(self):
+        self.prepare(v2())
+        mcp = self.facts["edge"]["instances"]["mcp"] = ready(self.profile, "mcp")
+        udp = self.facts["core"]["instances"]["udp"] = ready(self.profile, "udp")
+        udp["observed"]["cid"] = mcp["observed"]["cid"]
+        native = {**json.loads(udp["nativeReceipt"]), **udp["observed"]}
+        udp.update(nativeReceipt=c4_bytes(native).decode(), receiptSha256=sha(native))
+        self.reject("RESOURCE_REUSED", self.inputs(reverse=True), field="$.facts.instances.*.observed.cid")
+
     def test_facts_must_be_pinned_complete_and_from_current_a2(self):
         self.prepare(v2())
         p, m, facts = self.inputs()
@@ -315,6 +411,27 @@ class GenerationTests(unittest.TestCase):
             self.facts = facts_by_host(self.profile)
             self.facts["core"][field] = value
             self.reject("FACTS_SOURCE")
+
+    def test_facts_errors_follow_host_order_and_read_each_input_once(self):
+        self.prepare(v2())
+        self.facts["core"]["revision"] += 1
+        self.facts["edge"]["instances"].clear()
+        p, m, facts = self.inputs()
+        for order in (facts, facts[::-1]):
+            with self.subTest(first=order[0][0].name), patch.object(
+                    generate, "_read", wraps=generate._read) as read:
+                self.reject("FACTS_SOURCE", (p, m, iter(order)), field="$.facts")
+                self.assertCountEqual([c.args[0] for c in read.call_args_list], [m, *(f for f, _ in facts)])
+
+    def test_facts_acquisition_errors_have_stable_precedence(self):
+        self.prepare(v2(True))
+        self.facts["core"]["revision"] += 1
+        p, m, facts = self.inputs()
+        (self.root / "edge").write_bytes(b"{")
+        (self.root / "store").unlink()
+        for order in (facts, facts[::-1], facts[1:] + facts[:1]):
+            with self.subTest(first=order[0][0].name):
+                self.reject("READ_FAILED", (p, m, order), field="$.facts")
 
     def test_manifest_digest_commit_publisher_and_closed_inputs(self):
         self.manifest["packages"]["udp"]["ci"]["zipSha256"] = sha("changed")
@@ -351,6 +468,27 @@ class GenerationTests(unittest.TestCase):
         core = candidate["hosts"]["core"]
         self.assertEqual(core["release"]["udp"]["oldImage"], row["observed"]["imageId"])
         self.assertEqual(core["restart"], original["hosts"]["core"]["restart"])
+
+    def test_release_versions_reject_credential_pairs_before_projection(self):
+        self.prepare(v2(True))
+        self.profile["release"]["versions"]["PGPASSWORD"] = MARKER
+        self.reject("INLINE_CREDENTIAL", field="$.release.versions")
+
+    def test_namespaced_credentials_rejected_before_projection(self):
+        self.prepare(v2(True))
+        for mapping, field in ((self.profile["release"]["versions"], "$.release.versions"),
+                               (self.profile["iam"]["clients"]["mcp"]["claims"], "$.iam.clients.*.claims")):
+            for key in ("db:password", "service:client:Secret", "db:PGPASSWORD"):
+                with self.subTest(field=field, key=key), patch.dict(mapping, {key: MARKER}), \
+                        patch.object(generate, "project", side_effect=AssertionError("unexpected projection")):
+                    self.reject("INLINE_CREDENTIAL", field=field)
+
+    def test_namespaced_noncredential_keys_are_preserved(self):
+        self.profile["release"]["versions"]["db:engine"] = "1.0"
+        self.profile["iam"]["clients"]["mcp"]["claims"]["site:role"] = "reader"
+        host = self.build()["hosts"]["core"]
+        self.assertEqual(host["policy"]["release"]["versions"]["db:engine"], "1.0")
+        self.assertEqual(host["iam"]["clients"]["mcp"]["claims"]["site:role"], "reader")
 
     def test_no_secret_resolution_or_diagnostic_leak(self):
         with patch.dict(os.environ, {"MCP_DATABASE_URL": MARKER, "PGPASSWORD": MARKER}):
