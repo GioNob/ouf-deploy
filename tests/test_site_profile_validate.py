@@ -156,6 +156,73 @@ class ValidationTests(unittest.TestCase):
                 p["iam"]["clients"]["udp"]["claims"]["tenant"] = "tenant-1"
                 self.reject(self.inputs(p), "COLLISION", "storage.databases.*.schema")
 
+    def test_v4_s3_bucket_isolation_follows_listener(self):
+        p = v1()
+        p["tenants"]["separate"] = copy.deepcopy(p["tenants"]["tenant-1"])
+        net = p["networks"]["net-1-core"]
+        address = net["allocations"]["other"] = str(ip_network(net["cidr"])[20])
+        other = p["modules"]["other"] = copy.deepcopy(p["modules"]["udp"])
+        other.update(container="fixture-other", tenantIds=["separate"], endpointIds={"listen": "other"},
+                     databaseId="other", clientId="other", s3Id="other")
+        endpoint = p["endpoints"]["udp"]
+        name = "other.invalid"
+        p["endpoints"]["other"] = dict(endpoint, listenAddress=address, tlsName=name,
+                                       internalOrigin=f"https://{name}:{endpoint['listenPort']}")
+        p["pki"]["certificates"]["other"] = dict(p["pki"]["certificates"]["udp"], sans=[name],
+                                                certRef="ref:cert/other", keyRef="ref:key/other")
+        clients = p["iam"]["clients"]
+        clients["other"] = dict(clients["udp"], clientId="other", claims={"tenant": "separate"},
+                                secretRef="ref:client/other")
+        storage = p["storage"]
+        storage["databases"]["other"] = dict(storage["databases"]["udp"], name="fixture_other",
+                                              secretRef="ref:db/other", migrationSecretRef="ref:migration/other")
+        storage["volumes"]["other"] = dict(storage["volumes"]["catalog"], path="/fixture/core/data/other")
+        other["binds"][0]["secretRef"] = "ref:properties/other"
+        other["binds"][1]["volumeId"] = "other"
+        other["binds"][2]["secretRef"] = "ref:lake/other"
+        lake = p["endpoints"]["lake"]
+        route = p["endpoints"]["other-lake"] = {k: lake[k] for k in ("hostId", "tlsName", "caRef", "path")}
+        bucket = storage["s3"]["other"] = dict(storage["s3"]["lake"], endpointId="other-lake",
+                                               secretRef="ref:lake/other")
+        for alias in (lake["tlsName"].upper(), "alternate.invalid"):
+            with self.subTest(alias=alias):
+                route["internalOrigin"] = f"https://{alias}:{lake['listenPort']}"
+                if alias == "alternate.invalid":
+                    p["pki"]["certificates"]["lake"]["sans"].append(alias)
+                bucket["bucket"] = "separate"
+                generate.build(*self.inputs(p))
+                bucket["bucket"] = storage["s3"]["lake"]["bucket"]
+                self.reject(self.inputs(p), "TENANT_MISMATCH", "modules.*.s3Id")
+
+    def test_v4_s3_duplicate_bucket_even_without_second_consumer(self):
+        for external in (False, True):
+            with self.subTest(external=external):
+                p = v1()
+                lake = p["endpoints"]["lake"]
+                first = p["storage"]["s3"]["lake"]
+                if external:
+                    first["endpointId"] = "external"
+                    lake = p["endpoints"]["external"] = dict(path="/", tlsName="external.invalid",
+                                                             internalOrigin="https://external.invalid", caRef="ref:ca")
+                port = lake.get("listenPort", 443)
+                p["endpoints"]["copy"] = dict(path="/", tlsName=lake["tlsName"], caRef=lake["caRef"],
+                                              internalOrigin=f"https://{lake['tlsName'].upper()}:{port}")
+                p["storage"]["s3"]["copy"] = dict(first, endpointId="copy", secretRef="ref:copy")
+                self.reject(self.inputs(p), "COLLISION", "storage.s3.*.bucket")
+
+    def test_v4_remote_alias_without_host_or_listener_match(self):
+        p = v2()
+        net = p["networks"]["net-2-core"]
+        net["flows"] = [f for f in net["flows"] if f["endpointId"] != "bundle"]
+        route = p["endpoints"]["bundle"]
+        del route["hostId"]
+        alias = "alias.invalid"
+        port = p["endpoints"]["gateway"]["listenPort"]
+        route.update(internalOrigin=f"https://{alias}:{port}", tlsName=alias, caRef="ref:external")
+        generate.build(*self.inputs(p))
+        net["aliases"]["gateway"].append(alias.upper())
+        self.reject(self.inputs(p), "ALIAS_SCOPE", "endpoints.*.internalOrigin")
+
     def test_v4_managed_route_without_host(self):
         for change, code, field in (
                 ("both", "CA_MISMATCH", "endpoints.*.caRef"),
@@ -221,7 +288,7 @@ class ValidationTests(unittest.TestCase):
                 self.reject(self.inputs(p), "ALIAS_SCOPE", "iam.issuer")
 
     def test_v4_infrastructure_listener_address(self):
-        p = v1()
+        p = v1(ipv6=False)  # Includes IPv4 broadcast and wildcard checks.
         subnet = ip_network(p["networks"]["net-1-core"]["cidr"])
         db = p["endpoints"]["db"]
         for label, address, code in (
@@ -235,6 +302,42 @@ class ValidationTests(unittest.TestCase):
         db["listenAddress"] = p["endpoints"]["lake"]["listenAddress"]
         generate.build(*self.inputs(p))  # Infrastructure can share a host address on distinct ports.
         db["listenAddress"] = str(ip_network((0, 0))[0])
+        generate.build(*self.inputs(p))
+
+    def test_v4_literal_origin_must_reach_listener(self):
+        for key, ipv6 in (("db", False), ("db", True), ("semantic", False), ("bundle", True)):
+            for wildcard in (False, True):
+                with self.subTest(key=key, ipv6=ipv6, wildcard=wildcard):
+                    p = v1(ipv6=ipv6)
+                    ref = "gateway" if key == "bundle" else key
+                    listener = p["endpoints"][ref]
+                    route = p["endpoints"][key]
+                    scheme = urlsplit(route["internalOrigin"]).scheme
+                    valid = listener["listenAddress"]
+                    if wildcard:
+                        listener["listenAddress"] = str(ip_network((bytes(16 if ipv6 else 4), 0))[0])
+                    for address in (valid, p["endpoints"]["udp"]["listenAddress"]):
+                        host = f"[{address}]" if ipv6 else address
+                        route["internalOrigin"] = f"{scheme}://{host}:{listener['listenPort']}"
+                        p["pki"]["certificates"][ref]["sans"].append(address)
+                        if address == valid:
+                            generate.build(*self.inputs(p))
+                        else:
+                            self.reject(self.inputs(p), "ORIGIN_ADDRESS", "endpoints.*.internalOrigin")
+
+    def test_v4_wildcard_literal_requires_reachability_on_destination_network(self):
+        p = v1(ipv6=False)
+        subnet = ip_network(p["networks"]["net-1-core"]["cidr"])
+        second = ip_network((int(subnet.network_address) + subnet.num_addresses, subnet.prefixlen))
+        p["networks"]["other"] = dict(hostId="core", cidr=str(second), allocations={}, aliases={}, flows=[])
+        db = p["endpoints"]["db"]
+        address = str(second[20])
+        db.update(listenAddress=str(ip_network((0, 0))[0]),
+                  internalOrigin=f"postgresql://{address}:{db['listenPort']}")
+        p["pki"]["certificates"]["db"]["sans"].append(address)
+        self.reject(self.inputs(p), "NETWORK_UNREACHABLE", "modules.*.databaseId")
+        flow = {"fromHostId": "core", "endpointId": "db", "protocol": "postgresql"}
+        p["networks"]["other"]["flows"].append(flow)
         generate.build(*self.inputs(p))
 
     def test_v4_gateway_checks_first_listener_address_before_next_service(self):
@@ -255,6 +358,19 @@ class ValidationTests(unittest.TestCase):
             with self.assertRaisesRegex(contract.Held, "^MODULE_PROFILE_MISMATCH$"):
                 consumers.transport.transport(package, package["ci"]["runId"], package["ci"]["artifactId"], self.root)
         self.reject(self.inputs(p, manifest), "TRANSPORT_REJECTED", "manifest.packages.*.ci.manifestSchema")
+
+    def test_v4_onboarding_transport_requires_prefix_for_semantic_schema(self):
+        p = v1()
+        manifest = approved(p)
+        package = manifest["packages"]["onboarding"]
+        ci = package["ci"]
+        self.assertNotIn("artifactPrefix", ci)
+        ci["manifestSchema"] = contract.SEMANTIC_SCHEMA
+        p["release"]["manifestSha256"] = sha(manifest)
+        with patch.object(consumers.transport, "github", side_effect=AssertionError):
+            with self.assertRaisesRegex(KeyError, "artifactPrefix"):
+                consumers.transport.transport(package, ci["runId"], ci["artifactId"], self.root)
+        self.reject(self.inputs(p, manifest), "TRANSPORT_REJECTED", "manifest.packages.*.ci.artifactPrefix")
 
     def test_v4_shared_directory_native_custody(self):
         for change in ("uid", "mode"):
@@ -315,7 +431,7 @@ class ValidationTests(unittest.TestCase):
         self.assertFalse(self.out.exists())
 
     def test_v4_listener_bind_scope_and_wildcard(self):
-        for p in (v1(), v2()):
+        for p in (v1(ipv6=False), v2()):
             ep = p["endpoints"]["mcp"]
             port = p["endpoints"]["udp"]["listenPort"]
             ep.update(listenPort=port, internalOrigin=f"https://{ep['tlsName']}:{port}")
@@ -524,7 +640,7 @@ class ValidationTests(unittest.TestCase):
         self.assertEqual(before, snapshot())
 
     def test_mcp_native_publisher_and_token_filters(self):
-        p = v1()
+        p = v1(ipv6=False)  # The native frame requires IPv4 before checking CI pins.
         batch = generate.build(*self.inputs(p))
         spec = batch["hosts"]["core"]["modules"]["mcp"]
         section = spec["install"]

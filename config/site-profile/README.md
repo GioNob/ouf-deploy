@@ -209,7 +209,11 @@ Un rifiuto restituisce solo codice e campo strutturale.
   Un listener infrastrutturale può usare un indirizzo generico o un indirizzo
   utilizzabile della subnet libero da assegnazioni ai moduli. Più listener
   infrastrutturali possono condividere quell'indirizzo su porte diverse.
-  Gli alias Docker sono locali alla rete condivisa. Anche per issuer, JWKS,
+  Un IP letterale in `internalOrigin` deve coincidere con il bind gestito.
+  Con bind generico si verificano l'assegnazione e la raggiungibilità sulla
+  rete dell'IP indicato. Gli alias Docker dichiarati nella topologia valgono
+  solo sulla rete condivisa, anche per rotte senza `hostId`.
+  Anche per issuer, JWKS,
   introspezione e token, ogni modulo con client IAM deve poter risolvere
   l'eventuale alias in una delle sue reti senza ambiguità.
   Dichiarare ogni flusso remoto
@@ -227,7 +231,9 @@ Un rifiuto restituisce solo codice e campo strutturale.
   `tenant` e `tenant_id` nei claim indicano il tenant assegnato, `iss` e
   `aud` devono coincidere con issuer e audience dichiarati. Listener PostgreSQL
   risolto, nome del database e schema identificano la risorsa anche se cambiano
-  l'ID logico o il nome DNS.
+  l'ID logico o il nome DNS. Per S3, isolamento e collisioni usano il bucket
+  insieme al listener risolto o, per destinazioni esterne, all'origine
+  normalizzata con porta effettiva.
   Il produttore di una directory condivisa usa `rw`, UID e GID del volume.
   Per ogni lettore `ro` sullo stesso host si applicano i vincoli di `dirRo`.
   La directory deve appartenere a root o all'UID del lettore, consentirgli
@@ -237,6 +243,8 @@ Un rifiuto restituisce solo codice e campo strutturale.
   La custodia effettiva dei file richiede la verifica locale al momento dell'uso.
 - I controlli nativi coprono trasporto, ambiente e file ro, campi della
   richiesta Gateway, nomi e sonde del riavvio e, se presente, il profilo T2.
+  Per la selezione dell'artefatto il prefisso predefinito è ammesso solo per
+  Onboarding senza `publisherFormat` e con schema diverso da quello Semantic.
   Le proiezioni di 02 non contengono ancora tutti i dati per approvare i
   profili installazione, rilascio, amministrazione Gateway e riavvio.
   Restano differiti il binding OIDC MCP in 22 e l'ammissione del formato
@@ -271,7 +279,8 @@ python -B -m unittest discover -s tests -p "test_module_install.py"
 python -B -m unittest discover -s tests -p "test_iam_profile_t2.py"
 ```
 
-Le [fixture](../../tests/site_profile_fixture.py) costruiscono in memoria V1,
+Le [fixture](../../tests/site_profile_fixture.py) costruiscono in memoria V1
+in IPv6 per i SAN del Gateway e in IPv4 per i controlli nativi del frame,
 V2 con MCP separato e poi anche DB remoto, e V3 con entrambe le modalità IAM.
 `schema_cases()` nei [test](../../tests/test_site_profile_schema.py) espone
 coppie documento ed errore atteso (`None` per i validi) per il confronto con un

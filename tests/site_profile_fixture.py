@@ -1,7 +1,7 @@
 """Synthetic C7 cases. No host inspection, files, sockets or credential material."""
 
 import hashlib
-from ipaddress import IPv4Network
+from ipaddress import IPv4Network, IPv6Network
 import json
 
 
@@ -69,7 +69,7 @@ def _bind(target, reference):
     return {"target": target, "secretRef": reference, "mode": "ro"}
 
 
-def _build(count, kind):
+def _build(count, kind, *, ipv6=False):
     domain = f"site-{count}.invalid"
     tenant = f"tenant-{count}"
     host_ids = ("core", "edge", "store")[:count]
@@ -78,7 +78,8 @@ def _build(count, kind):
     networks = {}
     subnets = {}
     for i, host in enumerate(hosts):
-        subnet = IPv4Network((bytes((10, count, i, 0)), 24))
+        subnet = (IPv6Network(((0x20010DB8 << 96) + (i << 64), 64)) if ipv6
+                  else IPv4Network((bytes((10, count, i, 0)), 24)))
         subnets[host] = subnet
         networks[f"net-{count}-{host}"] = {
             "hostId": host, "cidr": str(subnet), "allocations": {}, "aliases": {}, "flows": [],
@@ -92,7 +93,8 @@ def _build(count, kind):
                   lake="core")
     for index, (name, host) in enumerate(owners.items(), 1):
         dns = f"{name}.{domain}"
-        address = str(subnets[host][index + 1])
+        # The IPv6 SAN case uses the first host address for the Gateway.
+        address = str(subnets[host][1 if ipv6 and name == "gateway" else index + 1])
         port = 10000 + count * 100 + index
         scheme = "postgresql" if name == "db" else "https"
         endpoints[name] = {
@@ -184,8 +186,8 @@ def _build(count, kind):
     }
 
 
-def v1():
-    return _build(1, "keycloak-ouf")
+def v1(*, ipv6=True):
+    return _build(1, "keycloak-ouf", ipv6=ipv6)
 
 
 def v2(remote_db=False):
