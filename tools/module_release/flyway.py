@@ -114,7 +114,7 @@ def datasource(binding, config, *, predecessor):
     env = [v.split("=", 1) for v in config["Env"] if "=" in v]
     values = dict(env)
     require(len(env) == len(values), "FLYWAY_DATASOURCE_UNPROVEN")
-    options = jvm_options(values)
+    options = jvm_options(values, config["Cmd"])
     allowed = location_keys(binding, config["Env"], values, predecessor)
     args = config["Cmd"]
     if binding.get("effectiveDatasource") == "profile-env":
@@ -209,12 +209,22 @@ def verify(rt, candidate, proof, *, predecessor=False):
 
 
 MAX_JAR_BYTES = 512 << 20
+MAX_MANIFEST_MAIN_BYTES = 1 << 20
 
 
-def jvm_options(values):
-    # JVM option parsing joins quoted fragments even inside a -D key. Check
-    # the quote-free form conservatively, without interpreting shell syntax.
-    return [values.get(k, "").replace('"', "").replace("'", "")
+def jvm_options(values, command):
+    def checked(source):
+        # JVM option parsing joins quoted fragments even inside a key.
+        # Check conservatively without expanding files or invoking a shell.
+        plain = source.replace('"', "").replace("'", "")
+        for token in plain.split():
+            require(not token.startswith("@") and token.partition("=")[0] not in
+                    ("-XX:VMOptionsFile", "-XX:Flags"), "FLYWAY_DATASOURCE_UNPROVEN")
+        return plain
+
+    for arg in command:
+        checked(arg)
+    return [checked(values.get(k, ""))
             for k in ("JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS", "JAVA_OPTS")]
 
 
@@ -249,6 +259,22 @@ def location_keys(binding, env, values, predecessor):
     return {key}
 
 
+def check_manifest(archive, member):
+    # Only the main section affects the class path. Bound decompression even
+    # for signed JARs with large per-entry sections after the first blank line.
+    try:
+        with archive.open(member) as stream:
+            data = stream.read(MAX_MANIFEST_MAIN_BYTES + 1)
+    except (zipfile.BadZipFile, OSError, RuntimeError, ValueError, EOFError, zlib.error):
+        raise Held("FLYWAY_JAR_UNPROVEN") from None
+    main, separator, _ = data.replace(b"\r\n", b"\n").replace(b"\r", b"\n").partition(b"\n\n")
+    require(separator or len(data) <= MAX_MANIFEST_MAIN_BYTES, "FLYWAY_JAR_UNPROVEN")
+    # The first space of a continuation line is not part of the value.
+    for line in main.replace(b"\n ", b"").split(b"\n"):
+        name, _, value = line.partition(b":")
+        require(name.lower() != b"class-path" or not value.strip(), "FLYWAY_INVENTORY_CHANGED")
+
+
 def reject_extra_resources(archive, prefixes):
     """Only application classes may contribute files to reviewed locations."""
     for member in archive.infolist():
@@ -256,6 +282,8 @@ def reject_extra_resources(archive, prefixes):
             continue
         path = member.filename
         require(not path.startswith(prefixes), "FLYWAY_INVENTORY_CHANGED")
+        if path.upper() == "META-INF/MANIFEST.MF":
+            check_manifest(archive, member)
         # A multi-release JAR can also expose the unversioned resource name.
         if path.startswith("META-INF/versions/"):
             logical = re.sub(r"^META-INF/versions/[0-9]+/", "", path)

@@ -1515,3 +1515,11 @@ Riprodotti l’alias JVM con virgolette interne e il piano `GATED` con V50 in
 rifiuta l’alias e la [prova UDP](../tests/test_module_release_flyway.py) si ferma
 in `HELD` prima di scrivere il piano di migrazione o inviare il segnale.
 Verifiche locali su archivi in memoria e storia simulata.
+
+## 13 dicembre 2026 · Sprint 05 · Task 76 · Seconda review Flyway
+
+Prima della correzione il lettore accettava file di opzioni JVM e la prova UDP
+raggiungeva `GATED` con `Class-Path: extra.jar`. Le [regressioni offline](../tests/test_module_release_flyway.py)
+verificano ora il rifiuto dei riferimenti in ambiente e nel comando. Con il manifest
+esteso la prova si ferma in `HELD` prima del piano di migrazione e del segnale.
+Verificati anche i valori su più righe nei manifest delle dipendenze.

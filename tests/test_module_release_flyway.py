@@ -89,6 +89,25 @@ class FlywayLocations(unittest.TestCase):
         config = dict(self.config, Env=self.config["Env"] + ['JAVA_TOOL_OPTIONS=-Dlabel="two words"'])
         flyway.datasource(self.binding, config, predecessor=False)
 
+    def test_jvm_option_files_in_environment(self):
+        for key in ("JDK_JAVA_OPTIONS", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JAVA_OPTS"):
+            for option in ("@/app/opts", '"@relative file"', '-XX:VM"Options"File=/app/options',
+                           "-XX:Flags='flags file'"):
+                with self.subTest(key=key, option=option):
+                    self.denied(env=self.config["Env"] + [f"{key}=-Xmx128m\t{option} -ea"])
+
+    def test_jvm_option_files_in_command(self):
+        for option in ("@/app/opts", "@relative file", "-XX:VMOptionsFile=opts", "-XX:Flags=/app/flags",
+                       '"@/app/opts"', "-XX:Fl'ags'=relative"):
+            with self.subTest(option=option), self.assertRaisesRegex(Held, "^FLYWAY_DATASOURCE_UNPROVEN$"):
+                config = dict(self.config, Cmd=["java", "-ea", option, "-jar", "/app/app.jar"])
+                flyway.datasource(self.binding, config, predecessor=False)
+
+    def test_at_sign_in_property_value_is_not_an_option_file(self):
+        config = dict(Env=self.config["Env"] + ["JAVA_TOOL_OPTIONS=-Dlabel=user@example.invalid"],
+                      Cmd=["java", "-Dname=@label", "-jar", "/app/app.jar"])
+        flyway.datasource(self.binding, config, predecessor=False)
+
     def test_other_module_and_locations(self):
         with fixture("ingestion") as (p, rt, _, __):
             p["migration"]["flyway"]["locations"] = "classpath:sql/next"
@@ -98,9 +117,11 @@ class FlywayLocations(unittest.TestCase):
             self.assertNotIn("stop:1", rt.events)
 
 
-def packaged(*entries, libraries=()):
+def packaged(*entries, libraries=(), manifest=None):
     jar = BytesIO()
     with zipfile.ZipFile(jar, "w") as archive:
+        if manifest is not None:
+            archive.writestr("META-INF/MANIFEST.MF", manifest)
         for folder, version in entries:
             archive.writestr(f"BOOT-INF/classes/db/{folder}/V{version}__fixture.sql", f"SELECT {version};")
         for name, data in libraries:
@@ -121,8 +142,16 @@ class MigrationPlan(unittest.TestCase):
         jar = packaged(("migration", 47), ("lot", 48), ("lot", 49),
                        libraries=[("clean.jar", library("other/Class.class")),
                                   ("extra.jar", library("db/lot/V50__extra.sql"))])
+        self.assert_blocked_before_signal(jar)
+
+    def test_manifest_class_path_blocks_review_before_signal(self):
+        jar = packaged(("migration", 47), ("lot", 48), ("lot", 49),
+                       manifest=b"Manifest-Version: 1.0\r\nClass-Path: extra.jar\r\n\r\n")
+        self.assert_blocked_before_signal(jar)
+
+    def assert_blocked_before_signal(self, jar):
         with fixture("udp") as (p, rt, _, history):
-            history[:] = flyway.java_migrations(jar)
+            history[:] = flyway.java_migrations(packaged(("migration", 47)))
             p["migration"]["flyway"].update(locations=LOCATIONS)
             p.update(envAllowlist=DELTA["envAllowlist"], configDelta=DELTA["configDelta"])
             flyway.inventory.side_effect = lambda doc, **kw: flyway.java_migrations(jar, **kw)
@@ -132,6 +161,26 @@ class MigrationPlan(unittest.TestCase):
             self.assertEqual(result["reason"], "FLYWAY_INVENTORY_CHANGED")
             self.assertFalse((Path(p["journal"]) / stamp / "migration-plan.json").exists())
             self.assertNotIn("signal:2", rt.events)
+
+    def test_manifest_class_path_in_dependency_including_continuations(self):
+        for newline in (b"\r\n", b"\n", b"\r"):
+            manifest = newline.join([b"Manifest-Version: 1.0", b"cLaSs-PaTh: ", b" extra.jar", b"", b""])
+            dependency = packaged(manifest=manifest).getvalue()
+            jar = packaged(("migration", 1), libraries=[("lib.jar", dependency)])
+            with self.subTest(newline=newline), self.assertRaisesRegex(Held, "FLYWAY_INVENTORY_CHANGED"):
+                flyway.java_migrations(jar)
+
+    def test_empty_manifest_class_path_and_unrelated_attributes(self):
+        manifest = b"Manifest-Version: 1.0\r\nClass-Path:   \r\nX-Class-Path: info\r\n\r\n"
+        self.assertEqual(len(flyway.java_migrations(packaged(("migration", 1), manifest=manifest))), 1)
+
+    def test_manifest_main_section_must_fit_read_limit(self):
+        main = b"Manifest-Version: 1.0\n"
+        with patch.object(flyway, "MAX_MANIFEST_MAIN_BYTES", 64):
+            with self.assertRaisesRegex(Held, "FLYWAY_JAR_UNPROVEN"):
+                flyway.java_migrations(packaged(("migration", 1), manifest=main + b" continuation\n" * 5))
+            signed = main + b"\nName: other/Class.class\nSHA-256-Digest: " + b"a" * 44 + b"\n"
+            self.assertEqual(len(flyway.java_migrations(packaged(("migration", 1), manifest=signed))), 1)
 
     def test_dependency_location_boundaries_and_default(self):
         clean = library("db/migration/", "db/migration2/V1__other.sql", "db/other/V2__other.sql")
