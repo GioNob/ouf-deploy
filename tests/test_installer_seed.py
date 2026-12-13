@@ -130,6 +130,25 @@ class Projection(unittest.TestCase):
                     self.assertFalse(sentinel in json.dumps(contents(vm)[1]), "credential in seed.json")
                     self.fail("credential accepted")
 
+    def test_v4_github_credentials_rejected_before_projection(self):
+        ctx = fixture(self.root)
+        samples = ["gh" + kind + "_" + "Ab9" * 12 for kind in "psour"]
+        samples.append("github_pat_" + "A" * 22 + "_" + "b" * 59)
+        for index, value in enumerate(samples):
+            with self.subTest(sample=index), self.assertRaisesRegex(ValueError, "^SEED_BINDING$"):
+                compile_one(self.root, dict(ctx, binding=dict(ctx["binding"], environment=value)))
+        for field in ("switchName", "dockerUrl"):
+            binding = dict(ctx["binding"])
+            binding[field] += "-" + samples[0]
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "^SEED_BINDING$"):
+                compile_one(self.root, dict(ctx, binding=binding))
+        cfg = contents(compile_one(self.root, ctx))[1]["initial"]
+        cfg["paths"]["runner"] += "-" + samples[1]
+        with patch.object(seed, "initial_profile", return_value=cfg), patch.object(seed, "approved_scripts") as scripts:
+            with self.assertRaisesRegex(ValueError, "^SEED_BINDING$"):
+                compile_one(self.root, ctx)
+            scripts.assert_not_called()
+
     def test_v5_both_payloads_pinned_and_hashed_in_signed_seed(self):
         ctx = fixture(self.root)
         scripts = snapshot(self.root / "payload")
@@ -395,8 +414,17 @@ class Guest(unittest.TestCase):
         self.enterContext(patch.object(guest, "generation", return_value="a"*32))
         self.enterContext(patch.object(guest, "trusted"))
         self.enterContext(patch.object(guest, "sync_directory"))
-        self.enterContext(patch.object(guest, "private_journal"))
-        self.enterContext(patch.object(guest, "private_record", side_effect=lambda p: guest.decode(p.read_bytes())))
+        self.a2_root = Path(self.plan["root"]["path"])
+        self.closure = root / "a2" / "a2-initial-00000001.closed.json"
+        self.closure.parent.mkdir()
+
+        def read_private(path):
+            if path.parent == self.a2_root:
+                path = self.closure.parent / path.name
+            return guest.decode(path.read_bytes())
+
+        self.private_dir = self.enterContext(patch.object(guest, "private_journal"))
+        self.enterContext(patch.object(guest, "private_record", side_effect=read_private))
         for name in ("preflight", "check_network", "prepare", "tools", "verify_clone", "cloud_ready", "run"):
             setattr(self, name, self.enterContext(patch.object(guest, name)))
         self.preflight.return_value = "uplink"
@@ -418,7 +446,11 @@ class Guest(unittest.TestCase):
                       runId=14, runAttempt=1, jobId=15, reviewRef=receipt["reviewRef"])
         (self.journal / "a2-initial-00000001.intent.json").write_bytes(c4_bytes(intent))
         (self.journal / "a2-initial-00000001.result.json").write_bytes(c4_bytes(result))
+        self.write_closure(result)
         return result
+
+    def write_closure(self, result):
+        self.closure.write_bytes(c4_bytes(dict(attempt=1, receiptSha256=sha(result))))
 
     def proof(self, **changes):
         review = dict(guest.read("planned.json"), phase="apply", decision="approved", runAttempt=1,
@@ -491,6 +523,46 @@ class Guest(unittest.TestCase):
             guest.execute("apply", self.proof())
         self.assertFalse((self.root / "verified.json").exists())
 
+    def test_no_verified_without_native_closure(self):
+        guest.execute("boot")
+        def partial(*args):
+            result = self.invoke(*args)
+            self.closure.unlink()
+            return result
+        self.native.side_effect = partial
+        with self.assertRaisesRegex(guest.Held, "SEED_UNCERTAIN"):
+            guest.execute("apply", self.proof())
+        self.assertFalse((self.root / "verified.json").exists())
+        self.assertEqual(self.native.call_count, 2)
+
+    def test_v6_native_closure_required_on_resume_without_replay(self):
+        guest.execute("boot")
+        guest.execute("apply", self.proof())
+        original = self.closure.read_bytes()
+        seal = json.loads(original)
+        cases = {"truncated": b"{", "noncanonical": original + b"\n", "missing": None,
+                 "boolean": c4_bytes(dict(seal, attempt=True)), "attempt": c4_bytes(dict(seal, attempt=2)),
+                 "digest": c4_bytes(dict(seal, receiptSha256="0"*64)), "extra": c4_bytes(dict(seal, extra=1))}
+        for case, raw in cases.items():
+            if raw is None:
+                self.closure.unlink()
+            else:
+                self.closure.write_bytes(raw)
+            for mode in ("boot", "apply"):
+                with self.subTest(mode=mode, case=case), self.assertRaisesRegex(guest.Held, "SEED_UNCERTAIN"):
+                    guest.execute(mode, self.proof())
+        self.assertEqual(self.native.call_count, 2)
+
+    def test_native_closure_requires_private_a2_directory(self):
+        guest.execute("boot")
+        def check_directory(path):
+            if path == self.a2_root:
+                raise guest.Held("SEED_OWNER")
+        self.private_dir.side_effect = check_directory
+        with self.assertRaisesRegex(guest.Held, "SEED_UNCERTAIN"):
+            guest.execute("apply", self.proof())
+        self.assertFalse((self.root / "verified.json").exists())
+
     def test_native_records_must_match_exactly(self):
         guest.execute("boot")
         guest.execute("apply", self.proof())
@@ -503,12 +575,14 @@ class Guest(unittest.TestCase):
                        dict(finishedAt=None), dict(finishedAt="invalid"), dict(status="UNCERTAIN")):
             altered = dict(result, **change)
             target.write_bytes(c4_bytes(altered))
+            self.write_closure(altered)
             with self.subTest(field=next(iter(change))), self.assertRaisesRegex(guest.Held, "SEED_UNCERTAIN"):
                 guest.verify_result(self.initial, self.plan, receipt, altered)
         changed = dict(intent, review=dict(receipt, runAttempt=True))
         altered = dict(result, intentSha256=sha(changed))
         source.write_bytes(c4_bytes(changed))
         target.write_bytes(c4_bytes(altered))
+        self.write_closure(altered)
         with self.assertRaisesRegex(guest.Held, "SEED_UNCERTAIN"):
             guest.verify_result(self.initial, self.plan, receipt, altered)
 
@@ -539,13 +613,34 @@ class Guest(unittest.TestCase):
     def test_v6_uncertain_apply_retains_intent(self):
         guest.execute("boot")
         self.native.side_effect = InterruptedError
-        with self.assertRaises(InterruptedError):
+        with self.assertRaisesRegex(guest.Held, "SEED_UNCERTAIN"):
+            guest.execute("apply", self.proof())
+        self.assertTrue((self.root / "intent.json").exists())
+        with self.assertRaisesRegex(guest.Held, "SEED_UNCERTAIN"):
+            guest.execute("boot")
+        self.assertEqual(self.native.call_count, 2)
+        self.assertFalse((self.root / "verified.json").exists())
+
+    def test_v6_failed_native_process_is_immediately_uncertain(self):
+        guest.execute("boot")
+        self.native.side_effect = subprocess.CalledProcessError(1, "a2")
+        with self.assertRaisesRegex(guest.Held, "SEED_UNCERTAIN"):
             guest.execute("apply", self.proof())
         for mode in ("boot", "apply"):
             with self.assertRaisesRegex(guest.Held, "SEED_UNCERTAIN"):
                 guest.execute(mode, self.proof())
         self.assertEqual(self.native.call_count, 2)
         self.assertFalse((self.root / "verified.json").exists())
+
+    def test_v6_review_publication_failure_is_immediately_uncertain(self):
+        guest.execute("boot")
+        with patch.object(guest, "publish_review", side_effect=FileExistsError):
+            with self.assertRaisesRegex(guest.Held, "SEED_UNCERTAIN"):
+                guest.execute("apply", self.proof())
+        self.assertTrue((self.root / "intent.json").exists())
+        with self.assertRaisesRegex(guest.Held, "SEED_UNCERTAIN"):
+            guest.execute("boot")
+        self.native.assert_called_once()
 
     def test_review_required_bound_to_instance_host_plan_and_job(self):
         guest.execute("boot")
