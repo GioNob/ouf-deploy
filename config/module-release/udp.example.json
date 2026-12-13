@@ -56,7 +56,7 @@
     "runAttempt": 1,
     "artifactId": 16645500652,
     "zipSha256": "65c9f7588daf1bb5aebcc91ab8e4ac696cceba1b9d16860bf195dc69231a4ac7",
-    "imageId": "sha256:416faf9327508ebdab9cc6da15eda6b12d4ceb77792e12349c529614674b2fee",
+    "imageId": "sha256:c44b0683272e3ba0651a9ced6d28c910ca80ef0a568bc62e8e88558f20a2c0ae",
     "artifactPrefix": "udp-governed-image"
   }
 }
