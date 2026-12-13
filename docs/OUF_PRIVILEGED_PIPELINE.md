@@ -158,15 +158,28 @@ in `a2-initial-<tentativo>.intent.json` nel journal. Il progressivo parte da
 `00000001`. Prima dello stdout salva l'esito in `a2-initial-<tentativo>.result.json`
 con hash dell'intento, digest approvato, fine UTC e durata. Entrambi i file
 sono creati in esclusiva 0600, sincronizzati insieme alla directory e riletti.
-Se si perde lo stdout, recuperare l'esito dal journal. Ogni ripetizione
-richiede la verifica dell'intera catena, una rilettura conforme, un nuovo
-piano con azioni `unchanged` e una review sul suo digest.
+
+Dopo la rilettura conforme e il salvataggio dell'esito, ancora sotto lock,
+l'installer crea nella radice privata A2 un file separato per ogni successo,
+`a2-initial-<tentativo>.closed.json`. Contiene solo `attempt` e `receiptSha256`,
+SHA-256 dei byte canonici dell'esito. Applica la stessa custodia root 0600,
+creazione esclusiva, sincronizzazione e rilettura prima dello stdout.
+Se si perde lo stdout, verificare anche questa chiusura prima di usare l'esito.
+
+Il piano e il ricalcolo sotto lock esigono corrispondenza esatta fra le
+chiusure e la sequenza completa delle coppie nel journal, compresa l'ultima.
+Verificano inizio e fine UTC RFC 3339, ordine temporale e durata non negativa.
+Se la fine precede l'inizio, l'installer registra `UNCERTAIN` senza chiusura.
+Ogni ripetizione richiede una rilettura conforme, un nuovo piano con azioni
+`unchanged` e una review sul suo digest.
 
 In caso di errore dopo l'intento, anche con rollback, l'installer tenta
-di registrare `UNCERTAIN`. Se manca l'esito, la catena è incompleta o i
-file sono privi di prova valida, fermarsi. Conservare i parziali e riconciliare
-con il custode stato effettivo, piano originale e journal prima di una
-ripresa con nuova review. Il minimo non esegue riparazioni o riprese automatiche.
+di registrare `UNCERTAIN`. Se manca l'esito o una chiusura, il journal è
+arretrato o le impronte divergono, fermarsi. Conservare i parziali e
+riconciliare con il custode stato effettivo, piano originale, journal e
+chiusure prima di una ripresa con nuova review. Non ricostruire le chiusure
+dal journal, neppure per uno storico precedente privo di queste prove.
+Il minimo non esegue riparazioni o riprese automatiche.
 
 L'unica richiesta via stdin è un oggetto JSON UTF-8 di massimo 8192 byte
 con i tre campi `operation` uguale a `bootstrap-check`, `hostId` e `runnerName`.

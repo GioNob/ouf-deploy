@@ -1,5 +1,6 @@
 """C7 and isolated initial A2 installation. No host configuration or network."""
 from contextlib import contextmanager, nullcontext, redirect_stdout
+from datetime import datetime
 import importlib.util
 import io
 import json
@@ -199,6 +200,111 @@ class Initial(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "INITIAL_RECONCILIATION"):
             self.cli()
 
+    def test_v6_last_receipt_times_cannot_be_rewritten(self):
+        self.apply_reviewed()
+        result = self.apply_reviewed()
+        path = self.journal / "a2-initial-00000002.result.json"
+        for change in ({"finishedAt": ""}, {"finishedAt": "2099-01-01T00:00:00Z"},
+                       {"durationMs": result["durationMs"] + 1}):
+            with self.subTest(change=change):
+                path.write_bytes(c4_bytes({**result, **change}))
+                with self.assertRaisesRegex(ValueError, "INITIAL_RECONCILIATION"):
+                    self.cli()
+
+    def test_v6_lost_tail_cannot_reuse_retained_review(self):
+        self.apply_reviewed()
+        second = self.apply_reviewed()
+        digest = second["planSha256"]
+        self.assertTrue((self.journal / f"a2-review-{digest}.json").is_file())
+        for kind in ("intent", "result"):
+            (self.journal / f"a2-initial-00000002.{kind}.json").unlink()
+        before = self.snapshot()
+        self.visudo.reset_mock()
+        for mode in ("plan", "apply"):
+            with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, "INITIAL_RECONCILIATION"):
+                self.cli(mode, digest if mode == "apply" else None)
+        self.visudo.assert_not_called()
+        self.assertEqual(self.snapshot(), before)
+
+    def test_v6_times_must_be_utc_even_with_consistent_digests(self):
+        result = self.apply_reviewed()
+        intent_path = self.journal / "a2-initial-00000001.intent.json"
+        result_path = self.journal / "a2-initial-00000001.result.json"
+        seal = self.inst.ROOT / "a2-initial-00000001.closed.json"
+        intent = json.loads(intent_path.read_bytes())
+        start, end = "2026-01-01T00:00:00Z", "2026-01-01T00:00:01.123+00:00"
+
+        def rewrite(begin, finish):
+            updated = dict(intent, startedAt=begin)
+            receipt = dict(result, startedAt=begin, finishedAt=finish, intentSha256=sha(updated))
+            intent_path.write_bytes(c4_bytes(updated))
+            result_path.write_bytes(c4_bytes(receipt))
+            seal.write_bytes(c4_bytes({"attempt": 1, "receiptSha256": sha(receipt)}))
+
+        rewrite(start, end)
+        self.assertEqual(self.cli()["attempt"], 2)
+        for invalid in ("", "2026-02-30T00:00:00Z", "2026-01-01 00:00:00Z",
+                        "2026-01-01T00:00:00", "2026-01-01T00:00:00+01:00"):
+            for begin, finish in ((invalid, end), (start, invalid)):
+                with self.subTest(begin=begin, finish=finish):
+                    rewrite(begin, finish)
+                    with self.assertRaisesRegex(ValueError, "INITIAL_RECONCILIATION"):
+                        self.cli()
+
+    def test_v6_clock_regression_cannot_close_a_success(self):
+        self.apply_reviewed()
+        ticks = iter((1, 0))
+
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz):
+                return cls(2026, 1, 1, second=next(ticks), tzinfo=tz)
+
+        with patch("datetime.datetime", Clock), self.assertRaisesRegex(ValueError, "INITIAL_RECONCILIATION"):
+            self.apply_reviewed()
+        result = json.loads((self.journal / "a2-initial-00000002.result.json").read_bytes())
+        self.assertEqual(result["status"], "UNCERTAIN")
+        self.assertFalse((self.inst.ROOT / "a2-initial-00000002.closed.json").exists())
+
+    def test_v6_seal_checked_under_lock_and_never_rebuilt(self):
+        first = self.apply_reviewed()
+        seal = self.inst.ROOT / "a2-initial-00000001.closed.json"
+        self.assertEqual(seal.read_bytes(), c4_bytes({"attempt": 1, "receiptSha256": sha(first)}))
+        next_plan = self.cli()
+        self.approve(next_plan)
+        self.visudo.reset_mock()
+        for mapping, value in ((self.owners, self.uid), (self.unsafe, 0o040)):
+            with patch.dict(mapping, {seal: value}), self.assertRaisesRegex(ValueError, "INITIAL_RECONCILIATION"):
+                self.cli()
+
+        @contextmanager
+        def truncate(**kwargs):
+            seal.unlink()
+            yield
+        self.lock.side_effect = truncate
+        with self.assertRaisesRegex(ValueError, "INITIAL_RECONCILIATION"):
+            self.cli("apply", next_plan["planSha256"])
+        self.visudo.assert_not_called()
+        self.assertFalse(seal.exists())
+
+    def test_v6_interrupted_seal_prevents_success_and_replay(self):
+        plan = self.cli()
+        self.approve(plan)
+        native_open = Path.open
+
+        def interrupt(path, *args, **kwargs):
+            if path.name.endswith(".closed.json") and args == ("xb",):
+                raise OSError()
+            return native_open(path, *args, **kwargs)
+
+        with patch.object(Path, "open", interrupt), patch("builtins.print") as output:
+            with self.assertRaises(OSError):
+                self.cli("apply", plan["planSha256"])
+            output.assert_not_called()
+        self.assertTrue((self.journal / "a2-initial-00000001.result.json").is_file())
+        with self.assertRaisesRegex(ValueError, "INITIAL_RECONCILIATION"):
+            self.cli()
+
     def test_v6_result_collision_never_overwrites_evidence(self):
         path = self.journal / "a2-initial-00000001.result.json"
 
@@ -303,8 +409,11 @@ class Initial(unittest.TestCase):
         self.assertEqual(receipt["previousReceiptSha256"], repeat["previousReceiptSha256"])
         after = self.snapshot()
         self.assertEqual(before, {path: after[path] for path in before})
-        self.assertEqual(set(after) - set(before), {self.journal / f"a2-initial-00000002.{kind}.json"
-                                                   for kind in ("intent", "result")})
+        self.assertEqual(set(after) - set(before), {
+            self.journal / "a2-initial-00000002.intent.json",
+            self.journal / "a2-initial-00000002.result.json",
+            i.ROOT / "a2-initial-00000002.closed.json",
+        })
         self.assertEqual(self.cli()["previousReceiptSha256"], sha(receipt))
         with self.assertRaisesRegex(ValueError, "INSTALL_PLAN_DRIFT"):
             self.cli("apply", repeat["planSha256"])
