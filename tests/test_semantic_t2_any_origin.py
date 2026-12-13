@@ -490,12 +490,14 @@ class AnyOrigin(unittest.TestCase):
         image = 'sha256:' + '3'*64
         env = ['KEEP=yes', 'OUF_SEM_ROW_MODEL_REMOTE_ENABLED=false']
         old = dict(Id='a'*64, Image=image, Config=dict(Hostname='fixture', Env=env),
-                   HostConfig={}, NetworkSettings={'Networks': {}}, Mounts=[], Path='gate', Args=[])
+                   HostConfig={}, NetworkSettings={'Networks': {'backend': {
+                       'Aliases': ['a'*12, 'service', '0123456789ab']}}}, Mounts=[], Path='gate', Args=[])
         new = 'sha256:' + '8'*64
         old['Config']['Image'] = image
         target = {**old, 'Image': new, 'Config': dict(Image=new, Hostname='fixture', Env=[
             'KEEP=yes', 'OUF_SEM_ROW_MODEL_REMOTE_ENABLED=true',
             'OUF_SEM_ROW_MODEL_ENABLED=true', 'OUF_SEM_ROW_MODEL_V2_ENABLED=true'])}
+        target['NetworkSettings'] = {'Networks': {'backend': {'Aliases': ['service', '0123456789ab']}}}
         original = dict(image=image, configurationSha256=T2.S.semantic_configuration(old))
         on = dict(enabled=True, remoteEnabled=True, v2Enabled=True)
         model = dict(operation='rowModel', origin=45, forward=46, **{'return': 47},
@@ -504,6 +506,13 @@ class AnyOrigin(unittest.TestCase):
                      sourceImage=image, targetImage=new, sourceCiSha256='1'*64, sourceArchiveSha256='2'*64,
                      ciSha256='4'*64, archiveSha256='5'*64, qualificationSha256='6'*64)
         T2.check_row_frame(old, original, model)
+        allocated = dict(target, Id='b'*64)
+        endpoint = allocated['NetworkSettings']['Networks']['backend']
+        endpoint['Aliases'].append('b'*12)
+        T2.check_row_target(allocated, model)
+        for aliases in (['b'*12, 'service'], ['b'*12, 'service', 'a'*12], endpoint['Aliases'] + ['extra']):
+            with patch.dict(endpoint, Aliases=aliases), self.assertRaises(T2.A.OperationDenied):
+                T2.check_row_target(allocated, model)
         for drift in (dict(targetImage=image), dict(targetImage='tag:latest'),
                       dict(present=on), dict(targetSha256='7'*64), dict(after=dict(on, v2Enabled=False))):
             with self.assertRaises(T2.A.OperationDenied):
@@ -515,12 +524,19 @@ class AnyOrigin(unittest.TestCase):
         base, retained = list(self.publications())[-1]
         origin = self.issue(self.selected(base, retained), base)
         C = self.C
-        def select(forward=None):
+        projected = dict(Id="2"*64, Config=dict(Hostname="2"*12, Image="sha256:"+"7"*64),
+                         HostConfig={}, Mounts=[], Path="gate", Args=[],
+                         NetworkSettings={"Networks": {"backend": {"Aliases": ["service"]}}})
+        endpoint = {"Aliases": ["service", "2"*12]}
+        live = dict(projected, NetworkSettings={"Networks": {"backend": endpoint}})
+
+        def select(forward=None, *, allocated=False):
             inputs = self.selected(origin, retained, forward)
             files = inputs["files"]
             selection = C.document(files[T2.INPUT])
             old = selection["originalProfile"]
-            target = {**old, "image": "sha256:"+"7"*64, "configurationSha256": "7"*64}
+            target = {**old, "image": projected["Config"]["Image"],
+                      "configurationSha256": T2.S.semantic_configuration(projected)}
             on = dict(enabled=True, remoteEnabled=True, v2Enabled=True)
             model = dict(operation="rowModel", origin=45, forward=46, **{"return": 47},
                          before=dict.fromkeys(on, False), after=on, present=dict.fromkeys(on, False),
@@ -530,6 +546,9 @@ class AnyOrigin(unittest.TestCase):
                          ciSha256="4"*64, archiveSha256="5"*64, qualificationSha256="6"*64)
             selection.update(schema=T2.ROW_RELEASE, rowModel=model, siteSha256="8"*64,
                              direction="return" if forward else "forward", forwardProfile=target if forward else None)
+            if allocated:
+                target["configurationSha256"] = T2.S.semantic_configuration(live)
+                selection["allocationSha256"] = T2.allocation_stamp(model, target)
             files[T2.INPUT] = C.canonical(selection)
             files["semanticProfile"] = C.canonical(old if forward else target)
             return inputs
@@ -547,6 +566,22 @@ class AnyOrigin(unittest.TestCase):
             self.book["check_selection"](dict(site, image=chosen["originalProfile"]["image"]), chosen["siteSha256"], chosen)
         forward = self.issue(inputs, origin)
         back = self.issue(select(forward), forward)
+        allocated_inputs = select(allocated=True)
+        allocated = self.issue(allocated_inputs, origin)
+        with patch.object(T2.S, "semantic_observe", return_value=({}, live)):
+            T2.observe(allocated, allocated_inputs["files"][T2.INPUT], C.document)
+            with patch.dict(endpoint, Aliases=["extra", "2"*12]), self.assertRaisesRegex(
+                    T2.A.OperationDenied, T2.PEER):
+                T2.observe(allocated, allocated_inputs["files"][T2.INPUT], C.document)
+        returned = self.issue(select(allocated, allocated=True), allocated)
+        self.assertEqual(returned["documents"]["versions/47/" + T2.SOUTHBOUND],
+                         origin["documents"]["versions/45/" + T2.SOUTHBOUND])
+        for prior, data in ((origin, select(allocated=True)), (allocated, select(allocated, allocated=True))):
+            selected = C.document(data["files"][T2.INPUT])
+            selected["allocationSha256"] = "0"*64
+            data["files"][T2.INPUT] = C.canonical(selected)
+            with self.assertRaises(T2.A.OperationDenied):
+                self.issue(data, prior)
         for prior, data in ((origin, select()), (forward, select(forward))):
             files = data["files"]
             profile = C.document(files["semanticProfile"])

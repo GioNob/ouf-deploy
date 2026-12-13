@@ -323,7 +323,8 @@ def forward_emission(native, reader, path, install, site, site_sha256, base):
               and emitted.get('semanticPeer') == {'cid': selected['selectedCid'],
                                                   'inputsSha256': stored['inputsSha256']}, ISSUANCE)
     profile = C.document(reader.bound(sealed['files']['semanticProfile']))
-    T2.check_profile(selected['originalProfile'], profile, returning=False, model=selected.get('rowModel'))
+    T2.check_profile(selected['originalProfile'], profile, returning=False, model=selected.get('rowModel'),
+                     allocation=selected.get('allocationSha256'))
     return selected['selectedCid'], profile, C.A.validate(raw)
 
 
@@ -384,7 +385,12 @@ def freeze_release(args, site, custody, reader, index, base, settings):
     current = inspect_peer(commands, original['containerName'])
     profile = {**original, 'image': current['Image'],
                'configurationSha256': S.semantic_configuration(current)}
-    T2.check_profile(original, profile, returning=is_return, model=model)
+    allocation = None
+    if model is not None:
+        if not is_return:
+            T2.check_row_target(current, model)
+        allocation = T2.allocation_stamp(model, forward_profile if is_return else profile)
+    T2.check_profile(original, profile, returning=is_return, model=model, allocation=allocation)
     C.require((current['Id'] == site['originalCid']) == is_return
               and current['Image'] == (original['image'] if is_return else site['image']), T2.PEER)
     observed_peer(profile, commands, current['Id'])
@@ -395,6 +401,8 @@ def freeze_release(args, site, custody, reader, index, base, settings):
     if model is not None:
         selection.update(schema=T2.ROW_RELEASE, rowModel=model, siteSha256=args.site_sha256,
                          direction='return' if is_return else 'forward')
+        if allocation is not None:
+            selection['allocationSha256'] = allocation
     T2.selection(C.canonical(selection), C.document)
     owner = C.document(reader.bound(fields['coordinator']))
     journal, _ = native.custody(owner['journalFile'], 0o600)

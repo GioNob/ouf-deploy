@@ -13,7 +13,7 @@ from queue_inventory import Queue, permit, review_rows
 from runbooks import Books, SUCCESS, origin_preflight, quota_transition, stop, stop_digest_changed, stop_quiesced
 from semantic import (Engine, allocated_profile, backend_endpoint, check_compatibility, configuration,
                       dns_owners, installation_dns, never_started, original_networking, prepare,
-                      profile_template, review_batch_enabled, row_model, signal_once)
+                      profile_template, review_batch_enabled, row_model, row_projection, signal_once)
 from semantic_t2_install_books import ROW_SITE, ROW_DRIFT, row_candidate, row_commitment, row_environment, row_origin
 from semantic_identity_v25 import semantic_configuration, semantic_observe, semantic_profile
 import store
@@ -383,8 +383,8 @@ class Cutover:
         permit(rows, self.req["queue"], rows)
         frame = {k: first[k] for k in ("old", "original", "networks", "template", "head", "authority", "installed")}
         frame.update({k: first[k] for k in ("originalNetworkingConfig", "semanticDns") if k in first})
-        if self.forward:
-            frame.update({key: first[key] for key in ("successorImage", "predecessorImage", "rowModel", "rowDatabase") if key in first})
+        extra = ("rowModel", "rowDatabase") + (("successorImage", "predecessorImage") if self.forward else ())
+        frame.update({key: first[key] for key in extra if key in first})
         sequence = version + 1 if self.forward else version
         for op in ("start", "probe", *(("issue", "upgrade") if self.forward else ())):
             self.books.binding(op, sequence)
@@ -676,9 +676,9 @@ class Cutover:
         return issue
 
     def committed_plan(self):
-        # The stage owner keeps all one-shot claims across recovery dispatches.
-        directory = self.root / self.owner(self.req["direction"] + "-stage")
-        first, stage = (read(directory / key) for key in ("plan", "stage"))
+        directory = self.root / self.owner(self.req["direction"] + "-stage")  # keeps the one-shot claims
+        first, stage = read(directory / "plan"), read(directory / "stage")
+        verify_row_database(self, first)
         version = self.current_version()
         issued = stage["issue"] is not None
         before = self.source_head + int(not self.forward and issued)
@@ -756,7 +756,7 @@ class Cutover:
             version = self.authorization_version()
             if version <= self.source_head + 1:
                 raise
-        direction = self.req["direction"]
+        direction = checked_queue_direction(self)
         need(not self.forward or not (self.root / "return").exists(), "TRANSACTION_SUPERSEDED")
         source_head = self.source_head
         if self.next_release and (self.forward or version == source_head + 1):
@@ -790,7 +790,7 @@ class Cutover:
             spec, baseline, adopted = self.cfg.get("successorImage"), {}, None
             model = row_model(self.cfg)
             if model is not None:
-                need(self.next_release and version == 45 and self.req["queue"] == "empty", ROW_DRIFT)
+                need(self.next_release and version == 45, ROW_DRIFT)
             if self.next_release and version == 40 and "semanticT2Base" in self.cfg:
                 spec = self.cfg.get("nextSuccessorImage")
                 need(spec, "SUCCESSOR_IMAGE_PROFILE")
@@ -832,7 +832,7 @@ class Cutover:
                 names = [self.name, *(endpoint.get("Aliases") or []), *(endpoint.get("DNSNames") or [])]
                 stable = binding[0].lower() in {name.lower() for name in names}
                 proof = self.dns_before_stop(old, profile, stable=stable)
-                frame.update(originalNetworkingConfig=original_networking(old),
+                frame.update(originalNetworkingConfig=original_networking(row_projection(old) if model else old),
                              semanticDns={**proof, "originalStable": stable})
             if self.next_release:
                 frame["retainedName"] = self.retained_name
@@ -864,7 +864,7 @@ class Cutover:
             frame = {**{k: first[k] for k in ("request", "networks", "old", "original")},
                      "source": source, "previous": allocated_profile(first, source), "target": first["original"]}
             if "rowModel" in first:
-                need(version in (45, 46) and self.req["queue"] == "empty", ROW_DRIFT)
+                need(version in (45, 46), ROW_DRIFT)
                 frame.update(rowModel=first["rowModel"], rowDatabase=first["rowDatabase"])
                 database.verify(database.Database(self.cfg), first["rowDatabase"])
             frame["forwardOwner"] = self.pointer("forward")
@@ -983,7 +983,7 @@ class Cutover:
             stage = read(self.root / plan["committedFrom"] / "stage")
             return {**stage, "parent": digest(plan), "issue": None}
         version = plan["head"]
-        self.verify_composed_return(plan)
+        verify_stage_inputs(self, plan)
         need(version == self.current_version() and plan["authority"] == self.authority()
              and plan["profileSha256"] == digest(self.cfg), "PLAN_DRIFT")
         direction = checked_stage_direction(self, plan, version)
@@ -1024,8 +1024,8 @@ class Cutover:
                 check_compatibility(self.cfg, old, installation_dns(self.cfg))
             if image is None:
                 self.image_binding(request, target)
-        if "rowDatabase" in plan:
-            database.verify(database.Database(self.cfg), plan["rowDatabase"])
+        if self.forward and "rowModel" in plan:
+            check_row_preparation(self.cfg, plan["rowModel"])
         name = (self.retained_name if self.forward else self.cfg["failedName"])
         need(self.engine.inspect(name, True) is None, "RETENTION_NAME_DRIFT")
         rows = self.queue.snapshot()
@@ -1226,7 +1226,7 @@ class Cutover:
                     deadline = until(lambda: ingress.enter_context(verified(sup, profile, cid, seq)),
                                      60, "GATE_RELEASE_HELD", pause=INGRESS_PAUSE)
                     need(self.authority() == chain, "RELEASE_HEAD_DRIFT")
-                    permit(self.queue.snapshot(deadline=deadline), self.req["queue"], plan["queue"])
+                    verify_gate_release(self, plan, deadline)
                     signal_once(self.engine, log, cid, profile, generation, deadline, before_send=recheck_dns)
             until(lambda: self.ready(cid, profile, generation), 120, "READINESS_HELD")
             if self.next_release and not self.forward and needs_source_probe(plan, stage):
@@ -3242,8 +3242,8 @@ def check_row_origin(cfg, fields, archive, old, predecessor, spec, adopted):
          and model["sourceSha256"] == semantic_configuration(old), ROW_DRIFT)
     row_candidate(model, spec, need)
     row_origin(model, predecessor, spec, need)
-    proof = row_database(cfg, old, predecessor["migrations"])
-    fields.update(rowModel=model, rowDatabase=proof, predecessorImage=predecessor)
+    check_row_preparation(cfg, model)
+    fields.update(rowModel=model, rowDatabase=row_database(cfg, old, predecessor["migrations"]), predecessorImage=predecessor)
 
 
 def row_database(cfg, old, migrations):
@@ -3290,3 +3290,55 @@ def reviewed_original(self, plan):
         need(f"retiredReturn{plan['head'] + 2}" not in self.cfg.get("semanticT2Base", {}),
              "SEMANTIC_T2_RETURN_RETIRED")
     return plan
+
+
+def checked_queue_direction(self):
+    if row_model(self.cfg) is not None:
+        need(self.req["queue"] == "empty", ROW_DRIFT)
+    return self.req["direction"]
+
+
+def verify_row_database(self, plan, *, deadline=None):
+    if "rowModel" in plan:
+        need(self.req["queue"] == "empty" and "rowDatabase" in plan, ROW_DRIFT)
+        database.verify(database.Database(self.cfg), plan["rowDatabase"], deadline=deadline)
+
+
+def verify_stage_inputs(self, plan):
+    self.verify_composed_return(plan)
+    verify_row_database(self, plan)
+
+
+def verify_gate_release(self, plan, deadline):
+    # Fail before consuming the one-shot signal claim. Both reads share the ingress deadline.
+    verify_row_database(self, plan, deadline=deadline)
+    permit(self.queue.snapshot(deadline=deadline), self.req["queue"], plan["queue"])
+
+
+def check_row_preparation(cfg, model):
+    """Reproduce the canonical stamp written by the v3 book before stopping 45."""
+    from mandate import canonical
+    base = cfg["semanticT2Base"]
+    binding = base["releases"]["45"]["site"]
+    try:
+        site = read(store.bound(binding))
+        auth = site["baseAuthorization"]
+        need(site["schema"] == ROW_SITE and site["rowModel"] == model
+             and Path(auth["path"]) == Path(cfg["installRoot"]) / "authorization" / "45.json"
+             and auth["sha256"] == base["retiredReturn46"]["authorizationSha256"], ROW_DRIFT)
+        original = read(store.bound(auth))
+        need(original["sequence"] == 45 and original["decision"] == "OPERATE", ROW_DRIFT)
+        stamp = {"siteSha256": binding["sha256"], "originSha256": digest(original), "rowModel": model}
+        prepared = trusted(Path(site["custody"]) / "origin.json", private=True)
+        expected = canonical(stamp)
+
+        def identity():
+            info = prepared.lstat()
+            need(info.st_uid == info.st_gid == 0 and info.st_mode & 0o7777 == 0o600
+                 and info.st_nlink == 1 and info.st_size == len(expected), ROW_DRIFT)
+            return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns
+
+        before = identity()
+        need(prepared.read_bytes() == expected and identity() == before, ROW_DRIFT)
+    except (OSError, KeyError, TypeError, ValueError):
+        raise Held(ROW_DRIFT) from None

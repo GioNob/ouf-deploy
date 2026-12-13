@@ -1,7 +1,7 @@
 """Select the Semantic T2 peer over an authenticated R3 publication."""
 
 from copy import deepcopy
-from tools.privileged_executor.semantic_t2_install_books import row_commitment, row_environment
+from tools.privileged_executor.semantic_t2_install_books import row_commitment, row_environment, row_projection
 from pathlib import PurePosixPath
 import re
 
@@ -107,8 +107,12 @@ def selection(raw, document):
 def release_selection(value):
     row = value['schema'] == ROW_RELEASE
     require(row or value['schema'] == RELEASE, DRIFT)
+    extra = ' rowModel direction siteSha256' if row else ''
+    if row and 'allocationSha256' in value:
+        require(D115.hashed(value['allocationSha256']), DRIFT)
+        extra += ' allocationSha256'
     D115.exact(value, 'schema sequence base originalProfile originalCid selectedCid '
-               'forwardAuthorization forwardProfile' + (' rowModel direction siteSha256' if row else ''), DRIFT)
+               'forwardAuthorization forwardProfile' + extra, DRIFT)
     base = A.validate(canonical(value['base']))
     forward, returning = origin_pair(base)
     sequence = value['sequence']
@@ -132,7 +136,7 @@ def release_selection(value):
         require(prior['sequence'] == forward and prior['supersedes'] == sha(canonical(base)), DRIFT)
         retained_authorization(base, prior)
         check_profile(original, S.semantic_profile(value['forwardProfile']), returning=False,
-                      model=value.get('rowModel'))
+                      model=value.get('rowModel'), allocation=value.get('allocationSha256'))
     return value
 
 
@@ -143,16 +147,31 @@ def check_row_frame(frame, original, model):
             == original['configurationSha256'] == model['sourceSha256'], PEER)
     env, present = row_environment(frame['Config']['Env'], require)
     expected = {**frame, 'Config': {**frame['Config'], 'Image': model['targetImage'], 'Env': env}}
-    require(present == model['present'] and S.semantic_configuration(expected) == model['targetSha256'], PEER)
+    require(present == model['present'], PEER)
+    check_row_target(expected, model)
 
 
-def check_profile(original, profile, *, returning, model=None):
+def check_row_target(frame, model):
+    require(S.semantic_configuration(row_projection(frame)) == model['targetSha256'], PEER)
+
+
+def allocation_stamp(model, profile):
+    """Bind the frozen, full R3 profile to the pre-CREATE delta checked on the live frame."""
+    if profile['configurationSha256'] != model['targetSha256']:
+        return sha(canonical({'targetSha256': model['targetSha256'], 'profile': profile}))
+
+
+def check_profile(original, profile, *, returning, model=None, allocation=None):
     if model is not None:
         row_commitment(model, require)
-        target = {**original, 'image': model['targetImage'], 'configurationSha256': model['targetSha256']}
         require(original['image'] == model['sourceImage']
-                and original['configurationSha256'] == model['sourceSha256']
-                and profile == (original if returning else target), PEER)
+                and original['configurationSha256'] == model['sourceSha256'], PEER)
+        if returning:
+            require(profile == original, PEER)
+        else:
+            require(profile == {**original, 'image': model['targetImage'],
+                                'configurationSha256': profile['configurationSha256']}
+                    and allocation == allocation_stamp(model, profile), PEER)
         return
     stable = original.keys() - {'image', 'configurationSha256'}
     require(all(profile[key] == original[key] for key in stable)
@@ -388,7 +407,8 @@ def compose_release(inputs, selected, version, sequence, supersedes, document):
     docs = publication(root, base, lambda name, _: files[SNAPSHOT + name], document)
     declared = {key.removeprefix(SNAPSHOT) for key in files if key.startswith(SNAPSHOT)}
     require(declared == docs.keys(), DRIFT)
-    check_profile(original, profile, returning=previous is not base, model=selected.get('rowModel'))
+    check_profile(original, profile, returning=previous is not base, model=selected.get('rowModel'),
+                  allocation=selected.get('allocationSha256'))
     if previous is not base:
         forward, _ = successor(docs, root, base, previous['sequence'], previous['supersedes'],
                                previous['issuedAt'], original, selected['forwardProfile'], document)
@@ -417,4 +437,6 @@ def observe(composed, raw, document):
     first, frame = S.semantic_observe(ingress['profile'], ingress['commands'])
     second, _ = S.semantic_observe(ingress['profile'], ingress['commands'])
     require(frame['Id'] == value['selectedCid'] and first == second, PEER)
+    if value.get('direction') == 'forward':
+        check_row_target(frame, value['rowModel'])
     return first

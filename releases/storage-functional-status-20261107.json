@@ -12,6 +12,7 @@
     "planned": {"origin": 45, "retiredReturn": 46, "forward": 46, "return": 47},
     "semanticPr": {"45": 85, "46": 87, "47": 85},
     "rowModel": {"45": "000", "46": "111", "47": "000"},
+    "review77OfflineChecks": ["DOCKER_ALIAS_PROJECTION", "RETIREMENT_REQUIRES_D139", "EMPTY_QUEUE_RESUME", "V32_SIGNED_RESUME", "ORIGIN_BEFORE_STOP"],
     "exactArtifactQualification": "PENDING",
     "d080": "PENDING_87_TO_85_V32",
     "apply": false

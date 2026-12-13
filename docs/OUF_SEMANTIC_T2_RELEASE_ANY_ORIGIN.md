@@ -230,13 +230,24 @@ solo campo aggiuntivo `rowModel` con le seguenti chiavi obbligatorie.
   `present` registra per ciascuna chiave la presenza nel frame 45.
   Il pin riporta `after` in `semantic.rowModel`. Una tripla parziale,
   un no-op o un valore diverso da un booleano JSON fermano la preparazione.
-* Calcolare `sourceSha256` e `targetSha256` con `semantic_configuration`
-  sulla 45 e sulla sua copia modificando soltanto `Config.Image` e `Config.Env`.
+* Conservare `sourceSha256` del profilo R3 firmato della 45. Per `targetSha256`
+  applicare `semantic_configuration(row_projection(frame))` alla copia della 45
+  con le sole modifiche a `Config.Image` e `Config.Env`.
   Usare l'ID #87 per `Config.Image`. In `Env` sostituire
   in posizione `OUF_SEM_ROW_MODEL_ENABLED`, `OUF_SEM_ROW_MODEL_REMOTE_ENABLED`
   e `OUF_SEM_ROW_MODEL_V2_ENABLED` con valori `true`, aggiungendo in questo
   ordine quelli assenti. Preservare il batch anche se assente, worker,
-  provider e alias. Docker assegna le MAC. Fermarsi su ogni deriva del digest.
+  provider e alias funzionali. Docker assegna le MAC e genera il proprio
+  alias breve. La proiezione esclude dagli `Aliases` soltanto il prefisso
+  di 12 caratteri dell’ID del container osservato su ciascuna rete.
+  Un altro alias esadecimale rimane vincolato. Se il backend richiede il
+  CID breve corrente come alias esplicito, risolvere la dipendenza prima
+  della 46. Non copiarlo nella richiesta di creazione o riconnessione.
+  A2 verifica il delta prima e dopo CREATE. R3 verifica il profilo completo
+  dell’allocazione. Se i due digest differiscono, `allocationSha256` nella
+  selezione v3 lega il profilo effettivo alla proiezione attesa. Il book
+  ricalcola la proiezione sul peer della 46 durante issue e upgrade.
+  La 47 ricostruisce la 46 firmata e riprende il profilo della 45.
 * `sourceImage` e `targetImage` sono gli ID distinti `sha256:…` di #85 e #87.
   Il campo `image` del sito indica `targetImage`. `originalCid` resta quello della 45.
 * Ricavare `sourceCiSha256` e `sourceArchiveSha256` dal piano chiuso di 45.
@@ -252,7 +263,9 @@ con `--retire-return`. Riusare start/stop/probe 46, aggiungere quelli per 47.
 Conservare `releases["44"]`. Controllare nel manifest `semanticT2Retirement`
 e `rowModelReplacement` con entrambe le terne di pin precedenti e nuove,
 i due manifest e la famiglia `t2-release-45`. La prova rimane in
-`releases["45"]`. L'installer confronta i blob, il render e la consegna anche
+`releases["45"]`. In presenza di `retiredReturn46` l’installer richiede
+il sito v3, `semantic.rowModel` coerente e la prova `rowModelReplacement`
+anche per un profilo presentato direttamente. Confronta i blob, il render e la consegna anche
 alla reinstallazione. Ripetere il pin sul profilo risultante con identici
 commit, artefatti, binding e ricevuta restituisce lo stesso profilo.
 Dopo l'apply A2 rileggere profilo e pin. La 46 verso
@@ -260,6 +273,13 @@ Dopo l'apply A2 rileggere profilo e pin. La 46 verso
 
 **Esecuzione e arresto.** Seguire la [procedura §4](PROCEDURE_RILASCIO.md)
 e D-072. Attendere `SEMANTIC_T2_ORIGIN_PREPARED` prima dello stop.
+A2 controlla i byte canonici di `origin.json` al plan e di nuovo in apply
+prima dello stop della 45. La ricevuta vincola sito, autorizzazione della
+45 e modello. Ogni ripresa in entrambe le direzioni richiede `queue=empty`.
+Anche dopo la firma A2 confronta OID e storia Flyway con la prova V32
+approvata. Ripete il controllo e legge la coda entro la finestra di
+rilascio prima di registrare il tentativo di USR1.
+
 Coordinatore per dispatch e plan `release=next`, coda vuota, revisore A2
 per apply sul digest, DBA per storia e checksum V32. Nessun SQL pendente.
 Approvare separatamente `migrate` anche a zero se richiesto. Autorità per

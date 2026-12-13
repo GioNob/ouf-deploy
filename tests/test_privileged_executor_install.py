@@ -389,6 +389,12 @@ class Bootstrap(unittest.TestCase):
             cfg["probe"].update(C_R3_INPUTS=inputs["path"], C_R3_INPUTS_SHA256=inputs["sha256"])
         return cfg, state
 
+    def test_row_model_retirement_rejects_direct_v2_install(self):
+        cfg, _ = self.retirement_profile(45)
+        self.path.write_text(json.dumps(cfg))
+        with self.assertRaisesRegex(ValueError, "SEMANTIC_ROW_MODEL_DRIFT"):
+            self.inst.inspect(self.path)
+
     def test_row_model_retirement_and_reinstall(self):
         cfg, state = self.retirement_profile(45)
         pin = runpy.run_path(str(ROOT / "scripts/pin-semantic-t2-a2.py"))
@@ -478,6 +484,14 @@ class Bootstrap(unittest.TestCase):
             self.assertEqual(delta["vacant"], [46, 47])
             proof = delta["rowModelReplacement"]
             self.assertEqual(set(proof["before"]), {"issue-46", "upgrade-46"})
+            release = desired["semanticT2Base"]["releases"]["45"]
+            for replacement in (None, {}, dict(proof, after={})):
+                with patch.dict(release, rowModelReplacement=replacement), self.assertRaises(ValueError):
+                    self.path.write_text(json.dumps(desired))
+                    self.inst.inspect(self.path)
+            with patch.dict(desired, semantic={}), self.assertRaisesRegex(ValueError, "ROW_MODEL"):
+                self.path.write_text(json.dumps(desired))
+                self.inst.inspect(self.path)
             for role in proof["before"]:
                 self.assertEqual(proof["before"][role], previous["runbooks"][role])
                 self.assertEqual(proof["after"][role], desired["runbooks"][role])

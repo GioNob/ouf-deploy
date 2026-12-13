@@ -1509,3 +1509,13 @@ identità delle migrazioni e ritiro ripetibile della riserva verso #81.
 I quattro scostamenti delle righe protette sono presenti anche a 8773e29f.
 Nessuna operazione sul sito. Restano qualificazione esatta e D-080 su V32,
 review Deploy e approvazioni D-072.
+
+## 13 dicembre 2026 · Sprint 05 · Correzioni review 77a/b
+
+Prove offline sui cinque rilievi del [book 46/47](OUF_SEMANTIC_T2_RELEASE_ANY_ORIGIN.md#d-139--andata-46-su-87-e-ritorno-47-su-85).
+A2 distingue l’alias breve Docker dagli alias funzionali, rifiuta il
+ritiro della 46 via sito v2 e verifica la ricevuta prima dello stop.
+Controllati coda vuota, OID e storia V32 nelle riprese. Per le righe
+protette dei quattro percorsi 77a/b la modifica propone il riferimento
+fisso `15365bb6`. Restano da verificare qualificazione reale, D-080 e
+approvazioni. Nessun apply.

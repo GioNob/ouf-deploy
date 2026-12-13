@@ -8,8 +8,11 @@ Il ritiro della riserva verso #81 è previsto nel delta A2. Nessun apply.
 Restare sulla 45 fino ai pin completi del trasporto, alla qualificazione
 dell'immagine esatta, alla nuova D-080 con scritture #87 e ritorno del CID
 #85 su V32, alla review Deploy e alle approvazioni D-072.
-Il controllo delle righe protette richiede una baseline approvata per
-i quattro file di 77a e 77b. I riferimenti storici restano invariati.
+La correzione della review 77 distingue l’alias allocato dal delta,
+impone D-139 per il ritiro della 46 e verifica la preparazione prima
+dello stop. Le riprese richiedono coda vuota e prova V32 anche dopo la
+firma. Verifiche offline. Il controllo delle righe usa `15365bb6` per
+i quattro percorsi di 77a/b, da confermare in review.
 
 ## Sprint 05 · Task 53 · Semantic T2 e D-136
 

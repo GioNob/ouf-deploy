@@ -107,6 +107,17 @@ def row_environment(env, check, *, defaults=False):
     return result, present
 
 
+def row_projection(frame):
+    """Keep the signed R3 frame intact. Only the current Engine short alias is allocation-specific."""
+    short = frame["Id"][:12]
+    networks = {}
+    for name, endpoint in frame["NetworkSettings"]["Networks"].items():
+        aliases = endpoint.get("Aliases") or ()
+        networks[name] = ({**endpoint, "Aliases": [a for a in aliases if a != short]}
+                          if short in aliases else endpoint)
+    return {**frame, "NetworkSettings": {**frame["NetworkSettings"], "Networks": networks}}
+
+
 def qualification(raw, model, check):
     shared = ROW_HASHES | ROW_IMAGES
     reports = {"defaultsSha256", "startupSha256", "returnV32Sha256", "prerequisitesSha256"}
@@ -214,6 +225,7 @@ def validate_issuance(cfg, previous, state, check, safe, book_file, n, evidence,
         pin = previous["runbooks"].get(role)
         check(pin and cfg["runbooks"].get(role) == {k: v for k, v in pin.items() if k != "path"}, HISTORY)
     replacement = releases[retained].get("rowModelReplacement")
+    check((n == 45) == (replacement is not None), ROW_DRIFT)
     for op in ("issue", "upgrade"):
         role = f"{op}-{n + 1}"
         if replacement is not None:
@@ -337,6 +349,12 @@ def validate(cfg, roles, last, stamps, families, manifests, check, safe, book_fi
     releases = base.get("releases", {})
     check(isinstance(releases, dict), "SEMANTIC_T2_RELEASE_PROFILE")
     retired = retirements(base)
+    if 45 in retired:
+        check("rowModel" in semantic and isinstance(releases.get("45"), dict), ROW_DRIFT)
+        proof = releases["45"].get("rowModelReplacement")
+        check(isinstance(proof, dict) and proof.keys() == {"before", "after", "oldManifest", "newManifest", "family"}
+              and all(isinstance(proof[k], dict) and proof[k].keys() == {"issue-46", "upgrade-46"}
+                      for k in ("before", "after")), ROW_DRIFT)
     legacy_last = last
     if releases:
         legacy_return = "issue-42" in roles and "41" not in releases

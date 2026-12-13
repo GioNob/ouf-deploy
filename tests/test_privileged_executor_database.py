@@ -119,6 +119,18 @@ class CommitWindow(unittest.TestCase):
 
 
 class SemanticDatabase(unittest.TestCase):
+    def test_row_model_history_respects_ingress_deadline(self):
+        source = object.__new__(db.Database)
+        source.args = ["fixture"]
+        plan = dict(databaseOid="1", marker=[], rows=[])
+        with patch.object(db.time, "monotonic", return_value=10), patch.object(db.subprocess, "run") as run:
+            run.return_value = Mock(returncode=0, stdout=b'{"databaseOid":"1","history":[]}')
+            with self.assertRaisesRegex(mandate.Held, "INGRESS_WINDOW_EXPIRED"):
+                db.verify(source, plan, deadline=10)
+            run.assert_not_called()
+            db.verify(source, plan, deadline=10.5)
+            self.assertEqual(run.call_args.kwargs["timeout"], .5)
+
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch.object(store, "trusted", side_effect=lambda path, **_: path))
