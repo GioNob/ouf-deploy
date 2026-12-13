@@ -161,17 +161,36 @@ def _observation(row, host_id, key, module):
             "planSha256": row["planSha256"]}
 
 
+def _read_facts(inputs, hosts):
+    """Read each input once, before checking any host's provenance or instances."""
+    documents, errors = [], set()
+    for path, expected in inputs:
+        try:
+            documents.append((_read(path, "$.facts"), expected))
+        except Invalid as error:
+            errors.add(error.code)
+    if errors:
+        # Unreadable inputs take precedence, then JSON errors by public code.
+        raise Invalid("READ_FAILED" if "READ_FAILED" in errors else min(errors), "$.facts")
+    for doc, _ in documents:
+        _fields(doc, ("contract", "installationId", "revision", "deployCommit", "hostId",
+                      "a2Ref", "instances"), "$.facts")
+    by_host = {}
+    for doc, expected in documents:
+        host = doc["hostId"]
+        _require(isinstance(host, str) and host in hosts and host not in by_host,
+                 "FACTS_HOST", "$.facts.hostId")
+        by_host[host] = (doc, expected)
+    return by_host
+
+
 def _facts(profile, inputs, active):
     observations, pins = {}, {}
     seen_receipts, seen_cids = set(), set()
     site = profile["site"]
-    for path, expected in inputs:
-        doc = _read(path, "$.facts")
-        _fields(doc, ("contract", "installationId", "revision", "deployCommit", "hostId",
-                      "a2Ref", "instances"), "$.facts")
-        host = doc["hostId"]
-        _require(isinstance(host, str) and host in profile["hosts"] and host not in pins,
-                 "FACTS_HOST", "$.facts.hostId")
+    documents = _read_facts(inputs, profile["hosts"])
+    for host in sorted(documents):
+        doc, expected = documents[host]
         _require(doc["contract"] == "ouf.site-facts.v1"
                  and doc["installationId"] == site["installationId"]
                  and type(doc["revision"]) is int and doc["revision"] == site["revision"]
@@ -206,17 +225,25 @@ def _check_literals(value):
         raise Invalid("INLINE_CREDENTIAL")
 
 
+def _check_text_map(mapping, field):
+    _require(not contract.inline_secret(mapping), "INLINE_CREDENTIAL", field)
+    for key in mapping:
+        if ":" in key:
+            # Check compound names and standalone client names such as PGPASSWORD.
+            if (contract.credential_name(key.replace(":", "_"))
+                    or any(contract.credential_name(part) for part in key.split(":"))):
+                raise Invalid("INLINE_CREDENTIAL", field)
+
+
 def build(profile_path, manifest_path, facts):
     """Read immutable inputs once. facts is an iterable of (file, trusted C4 digest)."""
     try:
         profile = normalize(read_profile(profile_path))
         _check_literals(profile)
         # In free-form text maps the key can identify a credential on its own.
-        _require(not contract.inline_secret(profile["release"]["versions"]), "INLINE_CREDENTIAL",
-                 "$.release.versions")
+        _check_text_map(profile["release"]["versions"], "$.release.versions")
         for client in profile["iam"]["clients"].values():
-            _require(not contract.inline_secret(client["claims"]), "INLINE_CREDENTIAL",
-                     "$.iam.clients.*.claims")
+            _check_text_map(client["claims"], "$.iam.clients.*.claims")
         active = {k: m for k, m in profile["modules"].items() if m["enabled"]}
         manifest = _read(manifest_path, "$.manifest")
         _manifest(profile, manifest, active)

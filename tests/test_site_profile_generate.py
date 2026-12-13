@@ -4,6 +4,7 @@ import io
 import json
 import os
 from contextlib import redirect_stderr, redirect_stdout
+from ipaddress import IPv6Address
 from pathlib import Path
 import subprocess
 import sys
@@ -228,6 +229,20 @@ class GenerationTests(unittest.TestCase):
         cert = self.build()["hosts"]["core"]["pki"]["certificates"]["gateway"]
         self.assertEqual(cert["requiredSans"], sorted([dns, "public.invalid"]))
 
+    def test_equivalent_ipv6_sans_match_and_deduplicate(self):
+        address = IPv6Address((0x20010DB8 << 96) + 1)
+        endpoint = self.profile["endpoints"]["gateway"]
+        endpoint.update(internalOrigin=f"https://[{address.exploded}]:{endpoint['listenPort']}",
+                        publicOrigin=f"https://[{address.compressed}]")
+        sans = self.profile["pki"]["certificates"]["gateway"]["sans"]
+        for spelling in (address.compressed, address.exploded.upper()):
+            with self.subTest(compressed=spelling == address.compressed):
+                sans[:] = [endpoint["tlsName"], spelling]
+                cert = self.build()["hosts"]["core"]["pki"]["certificates"]["gateway"]
+                self.assertEqual(cert["requiredSans"], sorted([endpoint["tlsName"], str(address)]))
+        sans[-1] = str(address + 1)
+        self.reject("CERTIFICATE_TARGET", field="$.pki.certificates.*.sans")
+
     def test_aliases_are_sets_even_for_instance_ids_named_like_sequences(self):
         for key in ("binds", "springProfiles"):
             with self.subTest(key=key):
@@ -383,6 +398,27 @@ class GenerationTests(unittest.TestCase):
             self.facts["core"][field] = value
             self.reject("FACTS_SOURCE")
 
+    def test_facts_errors_follow_host_order_and_read_each_input_once(self):
+        self.prepare(v2())
+        self.facts["core"]["revision"] += 1
+        self.facts["edge"]["instances"].clear()
+        p, m, facts = self.inputs()
+        for order in (facts, facts[::-1]):
+            with self.subTest(first=order[0][0].name), patch.object(
+                    generate, "_read", wraps=generate._read) as read:
+                self.reject("FACTS_SOURCE", (p, m, iter(order)), field="$.facts")
+                self.assertCountEqual([c.args[0] for c in read.call_args_list], [m, *(f for f, _ in facts)])
+
+    def test_facts_acquisition_errors_have_stable_precedence(self):
+        self.prepare(v2(True))
+        self.facts["core"]["revision"] += 1
+        p, m, facts = self.inputs()
+        (self.root / "edge").write_bytes(b"{")
+        (self.root / "store").unlink()
+        for order in (facts, facts[::-1], facts[1:] + facts[:1]):
+            with self.subTest(first=order[0][0].name):
+                self.reject("READ_FAILED", (p, m, order), field="$.facts")
+
     def test_manifest_digest_commit_publisher_and_closed_inputs(self):
         self.manifest["packages"]["udp"]["ci"]["zipSha256"] = sha("changed")
         self.reject("MANIFEST_DIGEST")
@@ -423,6 +459,22 @@ class GenerationTests(unittest.TestCase):
         self.prepare(v2(True))
         self.profile["release"]["versions"]["PGPASSWORD"] = MARKER
         self.reject("INLINE_CREDENTIAL", field="$.release.versions")
+
+    def test_namespaced_credentials_rejected_before_projection(self):
+        self.prepare(v2(True))
+        for mapping, field in ((self.profile["release"]["versions"], "$.release.versions"),
+                               (self.profile["iam"]["clients"]["mcp"]["claims"], "$.iam.clients.*.claims")):
+            for key in ("db:password", "service:client:Secret", "db:PGPASSWORD"):
+                with self.subTest(field=field, key=key), patch.dict(mapping, {key: MARKER}), \
+                        patch.object(generate, "project", side_effect=AssertionError("unexpected projection")):
+                    self.reject("INLINE_CREDENTIAL", field=field)
+
+    def test_namespaced_noncredential_keys_are_preserved(self):
+        self.profile["release"]["versions"]["db:engine"] = "1.0"
+        self.profile["iam"]["clients"]["mcp"]["claims"]["site:role"] = "reader"
+        host = self.build()["hosts"]["core"]
+        self.assertEqual(host["policy"]["release"]["versions"]["db:engine"], "1.0")
+        self.assertEqual(host["iam"]["clients"]["mcp"]["claims"]["site:role"], "reader")
 
     def test_no_secret_resolution_or_diagnostic_leak(self):
         with patch.dict(os.environ, {"MCP_DATABASE_URL": MARKER, "PGPASSWORD": MARKER}):

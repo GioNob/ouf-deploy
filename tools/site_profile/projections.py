@@ -1,5 +1,6 @@
 """Pure projections of the private site profile. Never materialize private bindings."""
 
+from ipaddress import ip_address
 from urllib.parse import urlsplit
 
 from . import Invalid
@@ -205,6 +206,13 @@ def _gateway(profile, active, mod, bundle):
             "limits": mod["limits"], "listener": _endpoint(profile, mod["endpointIds"]["listen"])}
 
 
+def _canonical_san(name):
+    try:
+        return str(ip_address(name))
+    except ValueError:
+        return name.lower()
+
+
 def _pki_by_host(profile):
     pki = profile["pki"]
     common = {k: v for k, v in pki.items() if k != "certificates"}
@@ -214,10 +222,11 @@ def _pki_by_host(profile):
         endpoint = _endpoint(profile, key)
         if host not in result or endpoint.get("hostId") != host:
             raise Invalid("CERTIFICATE_TARGET", "$.pki.certificates.*.hostId")
-        required = {endpoint["tlsName"].lower(), urlsplit(endpoint["internalOrigin"]).hostname}
-        if "publicOrigin" in endpoint:
-            required.add(urlsplit(endpoint["publicOrigin"]).hostname)
-        if not required.issubset(name.lower() for name in cert["sans"] if name.isascii()):
+        required = {_canonical_san(endpoint["tlsName"])}
+        for origin in ("internalOrigin", "publicOrigin"):
+            if origin in endpoint:
+                required.add(_canonical_san(urlsplit(endpoint[origin]).hostname))
+        if not required.issubset(_canonical_san(name) for name in cert["sans"] if name.isascii()):
             raise Invalid("CERTIFICATE_TARGET", "$.pki.certificates.*.sans")
         result[host]["certificates"][key] = {
             **cert, "requiredSans": sorted(required), "caRef": endpoint["caRef"]}
