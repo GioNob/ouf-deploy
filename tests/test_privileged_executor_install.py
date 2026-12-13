@@ -288,14 +288,13 @@ class Bootstrap(unittest.TestCase):
         self.path.write_text(json.dumps(cfg))
         self.assertIn(self.inst.ROOT / "books" / "upgrade-46", self.inst.inspect(self.path))
 
-    def retirement_profile(self):
+    def retirement_profile(self, origin=43):
         cfg = json.loads(self.path.read_bytes())
         root = self.path.parent
         state = self.inst.ROOT / "state"
         chain = root / "authorization"
         custody = root / "old-custody"
-        work = custody / "semantic-t2-43"
-        for directory in (state / "101", state / "102", root / "versions", chain, work):
+        for directory in (state, root / "versions", chain):
             directory.mkdir(parents=True)
 
         def bind(path, value):
@@ -305,21 +304,17 @@ class Bootstrap(unittest.TestCase):
             self.private_paths.add(path)
             return {"path": str(path), "sha256": self.inst.sha(raw)}
 
-        for number in range(1, 44):
-            head = bind(chain / f"{number}.json", {"sequence": number, "decision": "OPERATE", "issuedAt": number})
-            signature = bind(chain / f"{number}.signature.json", {"fixture": number})
+        for number in range(1, 43):
+            bind(chain / f"{number}.json", {"sequence": number})
+            bind(chain / f"{number}.signature.json", {"fixture": number})
         proof = bind(root / "proof.json", {})
         (root / "SHA256SUMS").write_bytes(b"fixture manifest\n")
         delivery = self.inst.sha((root / "SHA256SUMS").read_bytes())
-        cfg["nextSuccessorImage"] = cfg["successorImage"]
+        cfg["nextSuccessorImage"] = json.loads(json.dumps(cfg["successorImage"]))
         image = cfg["nextSuccessorImage"]["ci"]["imageId"]
         site = {"schema": "ouf.semantic-provider-r3-t2-book-site.v2", "image": image}
         old_site = bind(root / "old-site.json", {**site, "custody": str(custody),
                                                 "baseAuthorization": bind(chain / "42.json", {"sequence": 42})})
-        inputs = bind(work / "inputs.json", {"schema": "ouf.semantic-provider-r3-inputs.v1"})
-        metadata = bind(work / "metadata.json", {"issuedAt": 43, "siteSha256": old_site["sha256"],
-                                                  "inputsSha256": inputs["sha256"]})
-        new_site = bind(root / "new-site.json", {**site, "baseInputs": inputs, "baseAuthorization": head})
         old = {"site": old_site, "python": proof, "delivery": str(root), "d042": proof,
                "volatileSource": str(root)}
         base = {**dict.fromkeys(("wrapper", "upgradeReceipt", "startReceipt", "d042"), proof),
@@ -328,7 +323,7 @@ class Bootstrap(unittest.TestCase):
         cfg["semanticT2Base"] = base
         generic = cfg["runbooks"]["start-29"]
         template = (ROOT / "ops/vps/r3-semantic-t2.sh.in").read_text(encoding="ascii")
-        for n in range(30, 46):
+        for n in range(30, origin + 3):
             for op in ("start", "stop", "probe"):
                 cfg["runbooks"][f"{op}-{n}"] = dict(generic)
             if n == 42:
@@ -342,30 +337,106 @@ class Bootstrap(unittest.TestCase):
                     self.artifacts[f"{role['artifactCommit']}:ops/vps/r3-{op}-v{n}.sh"] = raw
                     role["sha256"] = self.inst.sha(raw)
                 cfg["runbooks"][f"{op}-{n}"] = role
-        previous = json.loads(json.dumps(cfg))
-        previous["runbooks"] = {role: value for role, value in previous["runbooks"].items()
-                                if not role.endswith("-45")}
-        installed = self.inst.ROOT / "profile.json"
-        bind(installed, previous)
-        plan = {"head": 42, "sequence": 43}
-        forward = bind(state / "101/plan", plan)
-        bind(state / "102/plan", plan)
-        result = bind(state / "102/result", {"probe": "C_PROBE_PASSED"})
-        archive = bind(state / "102/closed-forward", {"head": 43, "result": result["sha256"], "pointers": {
-            "forward": {"run": "101", "plan": forward["sha256"]}, "forward-stage": {"run": "102"},
-        }})
-        bind(state / "completed-forward", {"run": "102", "archive": archive["sha256"]})
-        stamp = "a" * 64
-        stage = bind(state / "102/stage", {"issue": {"payload": {"sequence": 43},
-                                                       "payloadSha256": head["sha256"], "planSha256": stamp}})
-        bind(state / "102/sign.review", {"request": {"digest": stamp}})
-        bind(state / "102/issue.claim", {"parent": stage["sha256"], "plan": stamp})
-        base["releases"]["43"] = {**old, "site": new_site}
-        base["retiredReturn44"] = {"completedForwardSha256": archive["sha256"],
-                                   "authorizationSha256": head["sha256"], "signatureSha256": signature["sha256"],
-                                   "inputs": inputs, "metadata": metadata}
-        cfg["probe"].update(C_R3_INPUTS=inputs["path"], C_R3_INPUTS_SHA256=inputs["sha256"])
+        for n in range(43, origin + 1):
+            # Snapshot the previous installation, including all earlier retirements.
+            previous = json.loads(json.dumps(cfg))
+            previous["runbooks"] = {role: value for role, value in previous["runbooks"].items()
+                                    if int(role.split("-")[1]) <= n + 1}
+            bind(self.inst.ROOT / "profile.json", previous)
+            head = bind(chain / f"{n}.json", {"sequence": n, "decision": "OPERATE", "issuedAt": n})
+            signature = bind(chain / f"{n}.signature.json", {"fixture": n})
+            work = custody / f"semantic-t2-{n}"
+            work.mkdir(parents=True)
+            inputs = bind(work / "inputs.json", {"schema": "ouf.semantic-provider-r3-inputs.v1", "head": n})
+            metadata = bind(work / "metadata.json", {"issuedAt": n, "siteSha256": old_site["sha256"],
+                                                       "inputsSha256": inputs["sha256"]})
+            custody = root / f"custody-{n}"
+            image = "sha256:" + self.inst.sha(str(n).encode())
+            cfg["nextSuccessorImage"]["ci"]["imageId"] = image
+            old_site = bind(root / f"site-{n}.json", {**site, "image": image, "custody": str(custody),
+                                                        "baseInputs": inputs, "baseAuthorization": head})
+            run, stage_run = str(101 + 2 * (n - 43)), str(102 + 2 * (n - 43))
+            (state / run).mkdir()
+            stage_dir = state / stage_run
+            stage_dir.mkdir()
+            plan = {"head": n - 1, "sequence": n}
+            forward = bind(state / run / "plan", plan)
+            bind(stage_dir / "plan", plan)
+            result = bind(stage_dir / "result", {"probe": "C_PROBE_PASSED"})
+            archive = bind(stage_dir / "closed-forward", {"head": n, "result": result["sha256"], "pointers": {
+                "forward": {"run": run, "plan": forward["sha256"]}, "forward-stage": {"run": stage_run},
+            }})
+            bind(state / "completed-forward", {"run": stage_run, "archive": archive["sha256"]})
+            stamp = "a" * 64
+            stage = bind(stage_dir / "stage", {"issue": {"payload": {"sequence": n},
+                                                          "payloadSha256": head["sha256"], "planSha256": stamp}})
+            bind(stage_dir / "sign.review", {"request": {"digest": stamp}})
+            bind(stage_dir / "issue.claim", {"parent": stage["sha256"], "plan": stamp})
+            base["releases"][str(n)] = {**old, "site": old_site}
+            base[f"retiredReturn{n + 1}"] = {"completedForwardSha256": archive["sha256"],
+                                            "authorizationSha256": head["sha256"],
+                                            "signatureSha256": signature["sha256"],
+                                            "inputs": inputs, "metadata": metadata}
+            cfg["probe"].update(C_R3_INPUTS=inputs["path"], C_R3_INPUTS_SHA256=inputs["sha256"])
         return cfg, state
+
+    def test_retirement_45_binds_only_the_new_transition_and_can_be_reinstalled(self):
+        cfg, _ = self.retirement_profile(44)
+        base = cfg["semanticT2Base"]
+        profile = self.inst.ROOT / "profile.json"
+        self.path.write_text(json.dumps(cfg))
+        files = self.inst.inspect(self.path)
+        with patch.object(self.inst, "installation_lock", return_value=nullcontext()) as lock:
+            manifest = self.inst.manifest(files, qualify=lambda: self.inst.manifest(self.inst.inspect(self.path)))
+            lock.assert_called_once_with(nonblocking=True)
+        delta = manifest[str(profile)]["semanticT2Retirement"]
+        self.assertEqual(delta["retired"], {"origin": 43, "return": 45})
+        self.assertEqual(delta["retainedIssuance"], 44)
+        self.assertEqual(delta["admitted"], {"origin": 44, "forward": 45, "return": 46})
+        self.assertEqual(delta["vacant"], [45, 46])
+        for key in ("completedForwardSha256", "authorizationSha256", "signatureSha256"):
+            self.assertEqual(delta[key], base["retiredReturn45"][key])
+        self.assertEqual(json.loads(files[profile][0])["semanticT2Base"], base)
+        profile.write_bytes(files[profile][0])
+        (Path(cfg["installRoot"]) / "authorization/45.json").touch()
+        self.assertNotIn("semanticT2Retirement", self.inst.manifest(self.inst.inspect(self.path))[str(profile)])
+
+    def test_retirement_45_rejects_wrong_proofs_and_occupied_positions(self):
+        cfg, state = self.retirement_profile(44)
+        base = cfg["semanticT2Base"]
+        root = Path(cfg["installRoot"])
+
+        def reject(reason):
+            self.path.write_text(json.dumps(cfg))
+            with self.assertRaisesRegex(ValueError, "SEMANTIC_T2_" + reason):
+                self.inst.inspect(self.path)
+
+        evidence = base.pop("retiredReturn45")
+        reject("RELEASE_BOOK_OCCUPIED")
+        base["retiredReturn45"] = evidence
+        for key in evidence:
+            with self.subTest(key=key), patch.dict(evidence, {key: base["retiredReturn44"][key]}):
+                reject("RETIREMENT_HISTORY_DRIFT")
+        with patch.dict(base["retiredReturn44"], signatureSha256="0" * 64):
+            reject("RETIREMENT_HISTORY_DRIFT")
+        with patch.dict(cfg["nextSuccessorImage"]["ci"], imageId="sha256:" + "a" * 64):
+            reject("RELEASE_SITE_DRIFT")
+        for n in (45, 46):
+            for path in (root / f"authorization/{n}.json", root / f"authorization/{n}.signature.json",
+                         root / f"versions/{n}"):
+                with self.subTest(path=path):
+                    path.touch()
+                    reject("RELEASE_BOOK_OCCUPIED")
+                    path.unlink()
+        (state / "forward").touch()
+        reject("RETIREMENT_RUN_ACTIVE")
+        (state / "forward").unlink()
+        for name in ("sign.review", "issue.claim", "result"):
+            path = state / "104" / name
+            raw = path.read_bytes()
+            path.write_bytes(raw.replace(b"aaaa", b"bbbb").replace(b"C_PROBE_PASSED", b"HELD"))
+            reject("RETIREMENT_HISTORY_DRIFT")
+            path.write_bytes(raw)
 
     def test_admits_44_45_only_with_retirement_in_same_install_plan(self):
         cfg, _ = self.retirement_profile()
@@ -436,14 +507,20 @@ class Bootstrap(unittest.TestCase):
             self.inst.inspect(self.path)
 
     def test_retirement_pin_reassigns_only_the_identical_wrappers_44(self):
-        desired, _ = self.retirement_profile()
+        self.check_retirement_pin(43)
+
+    def test_retirement_pin_reassigns_only_the_identical_wrappers_45(self):
+        self.check_retirement_pin(44)
+
+    def check_retirement_pin(self, origin):
+        desired, _ = self.retirement_profile(origin)
         pin = runpy.run_path(str(ROOT / "scripts/pin-semantic-t2-a2.py"))
         base = desired["semanticT2Base"]
         installed = json.loads((self.inst.ROOT / "profile.json").read_bytes())
         artifact = "d" * 40
         roles = {role: artifact for role in desired["runbooks"]
-                 if role.endswith("-45") or role in ("issue-44", "upgrade-44")}
-        old = installed["runbooks"]["issue-44"]
+                 if role.endswith(f"-{origin + 2}") or role in (f"issue-{origin + 1}", f"upgrade-{origin + 1}")}
+        old = installed["runbooks"][f"issue-{origin + 1}"]
 
         def git(repo, action, flag, value):
             if flag == "-t":
@@ -455,13 +532,16 @@ class Bootstrap(unittest.TestCase):
         pins = pin["pins"]
         with patch.dict(pins.__globals__, git=git):
             with self.assertRaisesRegex(pin["Held"], "SEMANTIC_T2_RELEASE_BOOK_OCCUPIED"):
-                pins(ROOT, installed, roles, artifact, origin=43, release_books=base["releases"]["43"])
-            args = {"origin": 43, "release_books": base["releases"]["43"], "retire_return": base["retiredReturn44"]}
+                pins(ROOT, installed, roles, artifact, origin=origin, release_books=base["releases"][str(origin)])
+            args = {"origin": origin, "release_books": base["releases"][str(origin)],
+                    "retire_return": base[f"retiredReturn{origin + 1}"]}
+            with self.assertRaisesRegex(pin["Held"], "SEMANTIC_T2_RETIREMENT_PROFILE"):
+                pins(ROOT, installed, roles, artifact, **{**args, "origin": origin + 1})
             selected = pins(ROOT, installed, roles, artifact, **args)
             self.assertEqual(selected["semanticT2Base"], base)
-            self.assertEqual(selected["runbooks"]["issue-44"], {**old, "artifactCommit": artifact})
-            self.assertEqual(selected["runbooks"]["issue-43"], installed["runbooks"]["issue-43"])
-            self.artifacts[old["artifactCommit"] + ":ops/vps/r3-issue-v44.sh"] += b"\n"
+            self.assertEqual(selected["runbooks"][f"issue-{origin + 1}"], {**old, "artifactCommit": artifact})
+            self.assertEqual(selected["runbooks"][f"issue-{origin}"], installed["runbooks"][f"issue-{origin}"])
+            self.artifacts[old["artifactCommit"] + f":ops/vps/r3-issue-v{origin + 1}.sh"] += b"\n"
             with self.assertRaisesRegex(pin["Held"], "SEMANTIC_T2_RELEASE_BOOK_OCCUPIED"):
                 pins(ROOT, installed, roles, artifact, **args)
 

@@ -844,6 +844,27 @@ Eseguire i comandi in Bash, sostituendo i segnaposto e seguendo i singoli cancel
 | **7 · MCP** | Attestare `batchOptIn=false` e impostazioni effettive MCP, Gateway e Authorization. Approvare `apply`, poi `migrate` con CID, generazione e digest previsti. Da baseline 026 verificare SQL 027–031 nell’ordine, checksum e digest dello schema di arrivo. Attendere `READY`, HTTP `204` su `/health/ready`, storia e immagine attese, legacy verde, diniego batch e zero nuovi invii. Custodire il digest del plan originale. |
 | **8 · Verifica integrata** | Dal chatbot usare fixture autorizzate. Verificare ripresa con `next`, letture e dinieghi attesi, CSV/XLSX e THS dove previsti, retry con un solo effetto e legacy dopo il diniego batch. Confermare alias, quota, testa R3 e corpi APISIX riletti sullo stato finale. |
 
+#### Semantic T2 ? riassegnazione della riserva di ritorno
+
+Quando la testa firmata `N` ? l'andata conclusa della release precedente,
+seguire la [procedura di ritiro](OUF_SEMANTIC_T2_RELEASE_ANY_ORIGIN.md#ritirare-il-ritorno-precedente)
+prima di installare il profilo. Con D-136 verificare `OPERATE 44` e #81,
+la review Deploy e la prova D-080 sugli artefatti esatti. #81 deve
+superare letture, scritture e retry sul database popolato dopo le
+scritture di #85, conservando V30?V32.
+
+Usare `--origin 44 --retire-return "$retirement_evidence"`. Nel solo
+delta A2 per #85 conservare `retiredReturn44`, verificare i wrapper 45
+invariati e aggiungere i 46. Approvare `semanticT2Retirement` solo se
+le prove si riferiscono alla 44 e 45/46 sono libere. Dopo l'apply
+`retiredReturn45` esclude il ritorno #81 ? #79. Preparare l'origine
+44 e attendere `SEMANTIC_T2_ORIGIN_PREPARED` prima del dispatch.
+L'andata porta #85 sulla 45. Dopo firma e installazione, il ritorno
+autorizzato ripristina #81 sulla 46 con V32 conservata. Se la testa
+cambia o una posizione risulta occupata, fermarsi e ripianificare.
+
+#### Approvazioni e comandi di rilascio
+
 Prima di approvare `apply` del cutover, confrontare `r3Window.sha256` nel plan custodito dall’esecutore con il digest approvato. Il guard di `migrate` rilegge la finestra, la confronta con quella del plan e ne verifica la validità immediatamente prima di inviare ogni `COMMIT` SQL (D-108). Un `COMMIT` inviato in tempo può completarsi dopo la scadenza. [Guard del cutover](../tools/privileged_executor/pipeline.py) · [Controllo prima del COMMIT](../tools/privileged_executor/semantic_database.py)
 
 Secondo D-100, dopo lo smoke del singolo treno applicativo unire la sua PR con la testa esatta rilasciata e verificare l’albero risultante prima di passare al treno seguente.

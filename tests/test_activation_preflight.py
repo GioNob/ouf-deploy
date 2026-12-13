@@ -81,6 +81,22 @@ def test_pass(inputs):
     assert all((r["capabilityId"], r["status"], r["code"]) == (CAP, "PASS", "OK") for r in rows)
 
 
+def test_t2_adapter_release_through_46_requires_both_issue_and_upgrade(inputs):
+    path = inputs / "profile.json"
+    profile = read(path)
+    profile["semanticT2Base"] = {"releases": {"42": {}, "43": {}, "44": {}},
+                                 "retiredReturn44": {}, "retiredReturn45": {}}
+    roles = profile["runbooks"] = {f"{op}-{n}": {} for n in range(27, 47)
+                                    for op in ("start", "stop", "probe", "issue", "upgrade")
+                                    if n not in (27, 42) or op in ("start", "stop", "probe")}
+    write(path, profile)
+    assert all(row["status"] == "PASS" for row in report(inputs, strict=True))
+    for n in (43, 44, 45, 46):
+        missing = {role: value for role, value in roles.items() if role not in (f"issue-{n}", f"upgrade-{n}")}
+        write(path, {**profile, "runbooks": missing})
+        single_issue(inputs, "PROFILE_VALID", "PROFILE_INVALID")
+
+
 @pytest.mark.parametrize("separate", [True, False])
 def test_profile_only(inputs, separate):
     path = inputs / "semantic/src/main/resources/application.yml"

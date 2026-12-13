@@ -115,14 +115,24 @@ def pins(repo, profile, artifacts, deploy, *, quota=False, adapter_window=False,
     base = profile["semanticT2Base"]
     installed = profile["runbooks"]
     release = origin is not None
-    if retire_return is not None:
-        if (origin != 43 or not isinstance(retire_return, dict) or set(retire_return) != {
-                "completedForwardSha256", "authorizationSha256", "signatureSha256", "inputs", "metadata",
-        } or set(base.get("releases", {})) & {"42", "43"} != {"42"} or "retiredReturn44" in base
-                or not {"issue-44", "upgrade-44", "issue-43", "upgrade-43"} <= installed.keys()):
-            raise Held("SEMANTIC_T2_RETIREMENT_PROFILE")
+    if retire_return is not None and not release:
+        raise Held("SEMANTIC_T2_RETIREMENT_PROFILE")
+    retired_roles = set()
+    retirement = {}
     if release:
         roles = release_roles(origin)
+        if retire_return is not None:
+            key = f"retiredReturn{origin + 1}"
+            retired_roles = {f"{op}-{origin + 1}" for op in ("issue", "upgrade")}
+            required = retired_roles | {f"{op}-{origin}" for op in ("issue", "upgrade")}
+            stamps = {"completedForwardSha256", "authorizationSha256", "signatureSha256"}
+            if (not isinstance(retire_return, dict) or set(retire_return) != stamps | {"inputs", "metadata"}
+                    or not all(isinstance(retire_return[k], str) and re.fullmatch("[0-9a-f]{64}", retire_return[k])
+                               for k in stamps)
+                    or origin <= ACTIVATION_BASE + 1 or str(origin - 1) not in base.get("releases", {})
+                    or str(origin) in base["releases"] or key in base or not required <= installed.keys()):
+                raise Held("SEMANTIC_T2_RETIREMENT_PROFILE")
+            retirement[key] = retire_return
         expected = set(installed)
         if (not {f"{op}-{origin}" for op in ("start", "stop", "probe")} <= expected
                 or not isinstance(release_books, dict)
@@ -138,7 +148,9 @@ def pins(repo, profile, artifacts, deploy, *, quota=False, adapter_window=False,
              if release and role in installed and op in ("start", "stop", "probe")}
     if not set(roles) - reuse <= set(artifacts) <= set(roles) or set(installed) != expected:
         raise Held("R3_QUOTA_BOOK_SET_REQUIRED" if quota else "SEMANTIC_T2_BOOK_SET_REQUIRED")
-    if set(base) - {"books", "releases", "retiredReturn44"} != {
+    historical = {f"retiredReturn{n + 1}" for n in range(ACTIVATION_BASE + 2, MAX_CHAIN - 1)
+                  if str(n - 1) in base.get("releases", {}) and str(n) in base["releases"]}
+    if set(base) - {"books", "releases"} - historical != {
         "authoritySha256", "returnArchiveSha256", "wrapper", "upgradeReceipt", "startReceipt",
         "d042", "volatileSource",
     } or not profile.get("nextSuccessorImage") or not profile.get("semanticDatabase"):
@@ -156,7 +168,6 @@ def pins(repo, profile, artifacts, deploy, *, quota=False, adapter_window=False,
     if adapter_window:
         # D-115 issue and upgrade use the private site-bound books.
         del selected["issue-42"], selected["upgrade-42"]
-    retired_roles = {"issue-44", "upgrade-44"} if retire_return is not None else set()
     for role, (op, head) in sorted(roles.items()):
         if role not in artifacts:
             continue
@@ -200,7 +211,6 @@ def pins(repo, profile, artifacts, deploy, *, quota=False, adapter_window=False,
         selected[role] = pin
     if release:
         releases = {**base.get("releases", {}), str(origin): release_books}
-        retirement = {"retiredReturn44": retire_return} if retire_return is not None else {}
         return {**profile, "commit": commit(repo, deploy), "runbooks": selected,
                 "semanticT2Base": {**base, **retirement, "releases": releases}}
     return {**profile, "runbooks": selected}
@@ -289,7 +299,7 @@ def main():
     parser.add_argument("--release-books", type=Path,
                         help="private bindings for the Semantic release")
     parser.add_argument("--retire-return", type=Path,
-                        help="private evidence for retiring the return to 44 from origin 42")
+                        help="private evidence for retiring the previous release return at origin + 1")
     try:
         if sys.argv[1:2] == ["render"]:
             return render_release(sys.argv[2:])
