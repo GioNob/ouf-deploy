@@ -1,13 +1,21 @@
 # Stato corrente OUF
 
-## Sprint 05 ? Task 53 ? Semantic T2 e D-136
+## Sprint 05 · Task 53 · Semantic T2 e D-136
 
 [Procedura di ritiro](OUF_SEMANTIC_T2_RELEASE_ANY_ORIGIN.md#ritirare-il-ritorno-precedente).
 Codice e prove offline per conservare il ritiro 44 e riassegnare la 45
 all'andata #85, con ritorno a #81 sulla 46. Nessuna modifica al sito.
 Prima del ritiro servono review Deploy, prova D-080 di #81 dopo
-scritture #85 con V30?V32 e verifica di testa 44 e disponibilit? 45/46.
+scritture #85 con V30–V32 e verifica di testa 44 e disponibilità 45/46.
 Sottoporre al custode un solo delta A2.
+## Sprint 05 · Task 71 · Semantic D-080 prima del ritiro della 45
+
+[Dispatch parametrico](PROCEDURE_RILASCIO.md#semantic-t2--dispatch-d-080-prima-del-ritiro-della-45)
+per #81 → #85 → #81 preparato nella worktree. Verificati offline gli ZIP e le
+migrazioni dei JAR, con V1–V29 identiche e sole aggiunte V30–V32.
+Resta da eseguire il dispatch su runner GitHub ospitato e far verificare a
+DBA e owner la ricevuta firmata del ritorno di #81 su V32 popolata.
+D-136 resta condizionata a questa prova. Nessun ritiro o cutover eseguito.
 
 ## Sprint 05 · Task 37 · Profili spenti
 

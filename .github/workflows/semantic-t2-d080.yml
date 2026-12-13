@@ -3,6 +3,12 @@ name: Qualify Semantic T2 D-080
 on:
   workflow_dispatch:
     inputs:
+      predecessor_pr:
+        description: Approved predecessor PR (selects release pins and scenario)
+        required: true
+        default: '75'
+        type: choice
+        options: ['75', '81']
       candidate_commit:
         description: Approved Semantic T2 source commit (full SHA)
         required: true
@@ -28,7 +34,7 @@ on:
         default: false
         type: boolean
       predecessor_tested_commit:
-        description: Full CI checkout SHA, required only to rebuild expired Semantic #75
+        description: Full CI checkout SHA, optional cross-check, required for legacy rebuild
         type: string
       candidate_tested_commit:
         description: Full CI checkout SHA, required only to rebuild an expired T2
@@ -44,36 +50,46 @@ jobs:
   qualification:
     runs-on: ubuntu-24.04
     timeout-minutes: 75
+    env:
+      D080_PREDECESSOR_PR: ${{ inputs.predecessor_pr }}
+      D080_CANDIDATE_COMMIT: ${{ inputs.candidate_commit }}
+      D080_CANDIDATE_RUN: ${{ inputs.candidate_run }}
+      D080_CANDIDATE_ARTIFACT: ${{ inputs.candidate_artifact }}
+      D080_CANDIDATE_ZIP_SHA256: ${{ inputs.candidate_zip_sha256 }}
+      D080_CANDIDATE_IMAGE_ID: ${{ inputs.candidate_image_id }}
+      D080_REBUILD_EXPIRED: ${{ inputs.rebuild_expired }}
+      D080_PREDECESSOR_TESTED_COMMIT: ${{ inputs.predecessor_tested_commit }}
+      D080_CANDIDATE_TESTED_COMMIT: ${{ inputs.candidate_tested_commit }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
+      - name: Test the driver and select the reviewed fixture
+        id: profile
+        run: |
+          python3 -B -m unittest discover -s tests -p test_semantic_d080.py
+          python3 -B -m tools.semantic_d080 profile >> "$GITHUB_OUTPUT"
       - name: Check out the reviewed HTTP fixture
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           repository: GioNob/ouf-semantic-registry
-          ref: f7c04b61854a818109eef5ad2a32d015a8752c14
+          ref: ${{ steps.profile.outputs.commit }}
           path: semantic-fixture
           persist-credentials: false
-      - name: Test and prepare the driver
+      - name: Prepare the driver
+        env:
+          FIXTURE: ${{ steps.profile.outputs.commit }}
+          PATCH: ${{ steps.profile.outputs.patch }}
         run: |
-          python3 -B -m unittest discover -s tests -p test_semantic_d080.py
-          git -C semantic-fixture apply --check "$PWD/patches/semantic-t2-d080-v27-v28.patch"
-          git -C semantic-fixture apply "$PWD/patches/semantic-t2-d080-v27-v28.patch"
+          test "$(git -C semantic-fixture rev-parse HEAD)" = "$FIXTURE"
+          git -C semantic-fixture apply --check "$PWD/$PATCH"
+          git -C semantic-fixture apply "$PWD/$PATCH"
           bash -n semantic-fixture/scripts/predecessor-return/run.sh
           node --check semantic-fixture/scripts/predecessor-return/fixture.mjs
           node --check semantic-fixture/scripts/predecessor-return/scenario.mjs
       - name: Verify the two admitted release artifacts
         env:
           GH_TOKEN: ${{ github.token }}
-          D080_CANDIDATE_COMMIT: ${{ inputs.candidate_commit }}
-          D080_CANDIDATE_RUN: ${{ inputs.candidate_run }}
-          D080_CANDIDATE_ARTIFACT: ${{ inputs.candidate_artifact }}
-          D080_CANDIDATE_ZIP_SHA256: ${{ inputs.candidate_zip_sha256 }}
-          D080_CANDIDATE_IMAGE_ID: ${{ inputs.candidate_image_id }}
-          D080_REBUILD_EXPIRED: ${{ inputs.rebuild_expired }}
-          D080_PREDECESSOR_TESTED_COMMIT: ${{ inputs.predecessor_tested_commit }}
-          D080_CANDIDATE_TESTED_COMMIT: ${{ inputs.candidate_tested_commit }}
         run: python3 -B -m tools.semantic_d080 acquire semantic-fixture/target
       - name: Exercise A/B/A against one isolated PostgreSQL
         run: |
@@ -83,7 +99,7 @@ jobs:
           node_id="$(docker image inspect --format '{{.Id}}' "${support[1]}")"
           export D080_TRACE_DIR="$RUNNER_TEMP/semantic-d080-trace"
           mkdir "$D080_TRACE_DIR"
-          export D080_SLOT_SQL="$PWD/tests/fixtures/semantic-d080-v27-slot.sql"
+          export D080_SLOT_SQL="$PWD/${{ steps.profile.outputs.slot }}"
           (cd semantic-fixture && bash scripts/predecessor-return/run.sh --offline "$postgres_id" "$node_id")
           mkdir d080-evidence
           python3 -B -m tools.semantic_d080 receipt semantic-fixture/target "$D080_TRACE_DIR" \

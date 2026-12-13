@@ -16,23 +16,14 @@ from tools.module_release.transport import github
 
 
 REPOSITORY = "GioNob/ouf-semantic-registry"
-FIXTURE_COMMIT = "f7c04b61854a818109eef5ad2a32d015a8752c14"
+PIN_DIR = Path(__file__).resolve().parents[1] / "config/semantic-d080"
 RELEASE_BRANCH = "release/d091-t2-semantic"
 CANDIDATE_PR_NUMBER = 68
 CANDIDATE_BASE_BRANCH = "release/d090-t1-semantic"
-PREDECESSOR_PR_NUMBER = 75
 WORKFLOW = ".github/workflows/module-ci.yml"
 SHA = r"[0-9a-f]{64}"
 COMMIT = r"[0-9a-f]{40}"
 IMAGE = r"sha256:" + SHA
-PREDECESSOR = {
-    "sourceCommit": "ffa81696d91c917e8d81a4762888cc4da3ae8196",
-    "runId": 46394630601,
-    "artifactId": 15365885230,
-    "zipSha256": "4bfdfa6d6e7e088856b71b7a349a63ab305047d3c66ec6d32c260e6e3dc8fa02",
-    "imageId": "sha256:6fdacf8def465ee7188b636c4c74967cfe5de7d19f143d18395c6b7648dba025",
-    "deployedManifestDigest": "sha256:c204472a477d8f09893ffb88c45176938929b52a9d8e894720e23f69c0ebfa65",
-}
 PHASES = (
     ("migrate-v26", 26, None),
     ("baseline", 26, "predecessor"),
@@ -44,6 +35,15 @@ PHASES = (
     ("candidate", 28, "candidate"),
     ("return", 28, "predecessor"),
 )
+ROW_MODEL_PHASES = (
+    ("migrate-v29", 29, None),
+    ("baseline", 29, "predecessor"),
+    ("slot-v29", 29, None),
+    ("migrate-v32", 32, None),
+    ("candidate", 32, "candidate"),
+    ("return", 32, "predecessor"),
+)
+SCENARIOS = {"v27-v28": PHASES, "v29-v32": ROW_MODEL_PHASES}
 
 
 def sha256(path):
@@ -61,7 +61,41 @@ def dump(path, value):
         stream.write("\n")
 
 
-def candidate_pins(env):
+def profile(env):
+    number = env.get("D080_PREDECESSOR_PR", "75")
+    require(matches(r"[1-9][0-9]{0,8}", number), "D080_PREDECESSOR_PR")
+    path = PIN_DIR / (number + ".json")
+    require(path.is_file(), "D080_PREDECESSOR_PR")
+    spec = load(path)
+    require(spec.get("scenario") in SCENARIOS and matches(COMMIT, spec.get("fixtureCommit")),
+            "D080_FIXTURE")
+    pinned_pair = spec["scenario"] == "v29-v32"
+    roles = {"predecessor", "candidate"} if pinned_pair else {"predecessor"}
+    require(set(spec) == roles | {"scenario", "fixtureCommit"}, "D080_PROFILE")
+    for role in roles:
+        pins = spec[role]
+        ids = ["pullRequest", "runId", "artifactId"]
+        if pinned_pair:
+            ids.append("runAttempt")
+            require(matches(COMMIT, pins.get("testedCommit")), "D080_TESTED_COMMIT")
+        require(all(type(pins.get(k)) is int and pins[k] > 0 for k in ids)
+                and matches(r"[a-zA-Z0-9_./-]+", pins.get("sourceBranch"))
+                and matches(COMMIT, pins.get("sourceCommit")) and matches(COMMIT, pins.get("sourceTree"))
+                and matches(SHA, pins.get("zipSha256")) and matches(IMAGE, pins.get("imageId"))
+                and matches(IMAGE, pins.get("deployedManifestDigest"))
+                and pins["imageId"] != pins["deployedManifestDigest"], "D080_RELEASE_PIN")
+        tested = env.get(f"D080_{role.upper()}_TESTED_COMMIT")
+        if tested:
+            require(matches(COMMIT, tested) and tested == pins.get("testedCommit", tested), "D080_TESTED_COMMIT")
+    require(spec["predecessor"]["pullRequest"] == int(number), "D080_PREDECESSOR_PR")
+    if pinned_pair:
+        require(matches(r"[a-zA-Z0-9_./-]+", spec["candidate"].get("baseBranch"))
+                and spec["fixtureCommit"] == spec["candidate"]["sourceCommit"], "D080_RELEASE_PIN")
+        require(env.get("D080_REBUILD_EXPIRED", "false") == "false", "D080_ORIGINAL_ZIPS_REQUIRED")
+    return spec
+
+
+def candidate_pins(env, spec):
     fields = {
         "sourceCommit": ("COMMIT", COMMIT),
         "runId": ("RUN", r"[1-9][0-9]*"),
@@ -74,7 +108,10 @@ def candidate_pins(env):
         value = env.get("D080_CANDIDATE_" + suffix)
         require(matches(pattern, value), "D080_INVALID_CANDIDATE_" + suffix)
         pins[key] = int(value) if key in {"runId", "artifactId"} else value
-    require(pins["imageId"] != PREDECESSOR["imageId"], "D080_IMAGES_MUST_DIFFER")
+    require(pins["imageId"] != spec["predecessor"]["imageId"], "D080_IMAGES_MUST_DIFFER")
+    if "candidate" in spec:
+        require(all(spec["candidate"][k] == v for k, v in pins.items()), "D080_CANDIDATE_PIN")
+        pins = spec["candidate"]
     return pins
 
 
@@ -87,15 +124,24 @@ def select_release(role, pins, get):
             and all(run[key]["full_name"] == REPOSITORY for key in ("repository", "head_repository"))
             and type(run["run_attempt"]) is int and run["run_attempt"] >= 1
             and matches(COMMIT, run["head_sha"]), "D080_PUBLISHER_RUN")
-    if role == "predecessor":
-        pr = get(f"/pulls/{PREDECESSOR_PR_NUMBER}")
-        require(event == "pull_request" and pr["number"] == PREDECESSOR_PR_NUMBER and pr["merged"] is True
-                and run["head_branch"] == pr["head"]["ref"] == "release/train-sem"
+    require(run["run_attempt"] == pins.get("runAttempt", run["run_attempt"]), "D080_RUN_ATTEMPT")
+    if "testedCommit" in pins:
+        require(run["head_sha"] in (pins["sourceCommit"], pins["testedCommit"]), "D080_TESTED_COMMIT")
+    if role == "predecessor" or "pullRequest" in pins:
+        number = pins["pullRequest"]
+        pr = get(f"/pulls/{number}")
+        require(event == "pull_request" and pr["number"] == number
+                and (pr["merged"] is True if role == "predecessor"
+                     else pr["merged"] is False and pr["state"] == "open")
+                and run["head_branch"] == pr["head"]["ref"] == pins["sourceBranch"]
                 and pr["head"]["sha"] == pins["sourceCommit"]
-                and pr["base"]["ref"] == "main"
+                and pr["base"]["ref"] == ("main" if role == "predecessor" else pins["baseBranch"])
                 and all(pr[key]["repo"]["full_name"] == REPOSITORY for key in ("head", "base")),
                 "D080_PUBLISHER_PR")
-        release_commit = pr["merge_commit_sha"]
+        require(not run.get("pull_requests") or any(p["number"] == number for p in run["pull_requests"]),
+                "D080_PUBLISHER_PR")
+        if role == "predecessor":
+            release_commit = pr["merge_commit_sha"]
     elif event == "pull_request":
         pr = get(f"/pulls/{CANDIDATE_PR_NUMBER}")
         require(pr["number"] == CANDIDATE_PR_NUMBER, "D080_PUBLISHER_PR")
@@ -112,10 +158,10 @@ def select_release(role, pins, get):
     source = get(f"/git/commits/{pins['sourceCommit']}")
     tree = source["tree"]["sha"]
     require(source["sha"] == pins["sourceCommit"] and matches(COMMIT, tree)
-            and matches(COMMIT, release_commit), "D080_SOURCE_TREE")
+            and tree == pins.get("sourceTree", tree) and matches(COMMIT, release_commit), "D080_SOURCE_TREE")
     artifact = get(f"/actions/artifacts/{pins['artifactId']}")
     name = f"semantic-registry-candidate-{pins['runId']}-{run['run_attempt']}"
-    admitted_names = {name} if role == "candidate" else set()
+    admitted_names = {name} if role == "candidate" and "pullRequest" not in pins else set()
     if event == "pull_request":
         admitted_names.add(f"semantic-registry-governed-image-{pins['runId']}")
     require(artifact["id"] == pins["artifactId"] and artifact["name"] in admitted_names
@@ -123,6 +169,8 @@ def select_release(role, pins, get):
             and artifact["workflow_run"]["head_sha"] == run["head_sha"]
             and artifact["digest"] == "sha256:" + pins["zipSha256"]
             and type(artifact["expired"]) is bool, "D080_PUBLISHER_ARTIFACT")
+    if "runAttempt" in pins:
+        require(not artifact["expired"], "D080_ORIGINAL_ARTIFACT_EXPIRED")
     if run["run_attempt"] > 1:
         require(artifact["created_at"] >= run["run_started_at"], "D080_PUBLISHER_ARTIFACT_ATTEMPT")
     return pins | {
@@ -136,6 +184,7 @@ def verify_package(ci, staging, destination, get):
     zip_path = staging / (ci["zipSha256"] + ".zip")
     with (destination / "image.tar.gz").open("xb") as archive:
         facts = package({"ci": ci, "inbox": staging}, target=archive, migrations_field="flywayMigrations")
+    require(facts["testedCommit"] == ci.get("testedCommit", facts["testedCommit"]), "D080_TESTED_COMMIT")
     verify_tested_tree(ci, facts, get)
     require(facts["publisherImageId"] == ci["imageId"], "D080_PUBLISHER_CONFIG_ID")
     if "deployedManifestDigest" in ci:
@@ -197,16 +246,22 @@ def acquire(target, env):
     def get(path):
         return github("repos/" + REPOSITORY + path)
 
-    pins = {"predecessor": PREDECESSOR, "candidate": candidate_pins(env)}
+    spec = profile(env)
+    pins = {"predecessor": spec["predecessor"], "candidate": candidate_pins(env, spec)}
     for role, expected in pins.items():
+        tested = env.get(f"D080_{role.upper()}_TESTED_COMMIT")
+        if tested:
+            require(matches(COMMIT, tested), "D080_TESTED_COMMIT")
+            expected = expected | {"testedCommit": tested}
         ci = select_release(role, expected, get)
+        if ci["expired"]:
+            require("candidate" not in spec and env.get("D080_REBUILD_EXPIRED") == "true",
+                    "D080_ORIGINAL_ARTIFACT_EXPIRED")
         destination = target / ("predecessor" if role == "predecessor" else "governed-image")
         destination.mkdir(parents=True)
         with tempfile.TemporaryDirectory() as work:
             staging = Path(work)
             if ci["expired"]:
-                require(env.get("D080_REBUILD_EXPIRED") == "true", "D080_ORIGINAL_ARTIFACT_EXPIRED")
-                tested = env.get(f"D080_{role.upper()}_TESTED_COMMIT")
                 facts = rebuild(ci, tested, staging, destination, get)
                 mode = "reconstructed-exact-image"
             else:
@@ -236,40 +291,65 @@ def parse_history(path, inventory, target):
 
 def verify_http(steps):
     observed = {step["step"]: step["http"]["checks"] for step in steps if "http" in step}
-    baseline, v27, t2_v27, t2, returned = (observed[phase] for phase in
-                                          ("baseline", "v27", "candidate-v27", "candidate", "return"))
+    baseline, t2, returned = (observed[phase] for phase in ("baseline", "candidate", "return"))
     require(all(checks["readiness"] == "UP" for checks in observed.values()), "D080_HTTP_READINESS")
-    require(v27["baselineReplay"] == baseline["publication"]
-            and t2_v27["predecessorRead"] == v27["publication"]
-            and t2["v27ReadBack"] == returned["v27ReadBack"] == [v27["publication"], t2_v27["publication"]]
-            and returned["candidateReplay"] == t2["publication"]
+    if "v27" in observed:
+        v27, t2_v27 = observed["v27"], observed["candidate-v27"]
+        require(v27["baselineReplay"] == baseline["publication"]
+                and t2_v27["predecessorRead"] == v27["publication"]
+                and t2["v27ReadBack"] == returned["v27ReadBack"] == [v27["publication"], t2_v27["publication"]],
+                "D080_HTTP_CONTINUITY")
+        discovery_checks = (baseline, v27, t2, returned)
+        retries = (v27, returned)
+    else:
+        require(t2["baselineRead"] == returned["baselineRead"] == baseline["publication"]
+                and all(pub["revisionId"] and pub["publicationSetId"]
+                        for pub in (baseline["publication"], t2["publication"]))
+                and baseline["publication"]["revisionId"] != t2["publication"]["revisionId"]
+                and bool(returned["reviewWrite"]["revisionId"]), "D080_HTTP_READBACK")
+        discovery_checks = (baseline, t2, returned)
+        retries = (returned,)
+    require(returned["candidateReplay"] == t2["publication"]
             and returned["reviewWrite"]["revisionId"] not in
             {baseline["publication"]["revisionId"], t2["publication"]["revisionId"]}
             and bool(returned["reviewWrite"]["challengeId"])
             and t2["candidateWrites"] == ["review batches", "datatype", "value map", "OntoPiA adoption"]
             and t2["retryAfterReplay"] is True and returned["retryAfterReplay"] is True, "D080_HTTP_CONTINUITY")
-    for checks in (baseline, v27, t2, returned):
+    for checks in discovery_checks:
         discovery = checks["discovery"]
-        require(discovery["state"] == "SUCCEEDED" and discovery["requestId"] == discovery["replayRequestId"]
+        require(discovery["state"] == "SUCCEEDED" and bool(discovery["requestId"])
+                and discovery["requestId"] == discovery["replayRequestId"]
                 and bool(discovery["candidateId"]), "D080_HTTP_DISCOVERY")
-    for checks in (v27, returned):
+    for checks in retries:
         require(checks["discovery"]["rateLimited"] is True and checks["discovery"]["attempts"] > 1,
                 "D080_PREDECESSOR_WORKER_RETRY")
 
 
 def make_receipt(target, trace, env):
     images = {role: load(target / (role + ".json")) for role in ("predecessor", "candidate")}
+    spec = profile(env)
+    phases = SCENARIOS[spec["scenario"]]
+    require(images["predecessor"]["imageId"] != images["candidate"]["imageId"], "D080_IMAGES_MUST_DIFFER")
+    for role, facts in images.items():
+        if role in spec:
+            require(all(facts.get(k) == v for k, v in spec[role].items()), "D080_RECEIPT_PIN")
+        if "candidate" in spec:
+            require(facts["originalZipVerified"] is True and facts["acquisition"] == "verified-original-zip"
+                    and facts["publisherImageId"] == facts["imageId"]
+                    and matches(COMMIT, facts["testedCommit"])
+                    and set(facts["verifiedImageIds"]) == {facts["imageId"], facts["deployedManifestDigest"]},
+                    "D080_RECEIPT_PIN")
     inventory = {role: {entry["name"]: entry["sha256"] for entry in facts["migrations"]}
                  for role, facts in images.items()}
-    require(len(inventory["predecessor"]) == 26 and len(inventory["candidate"]) == 28
+    require(len(inventory["predecessor"]) == phases[0][1] and len(inventory["candidate"]) == phases[-1][1]
             and all(inventory["candidate"].get(name) == digest
                     for name, digest in inventory["predecessor"].items()), "D080_IMAGE_MIGRATION_PREFIX")
     support = (trace / "support").read_text(encoding="utf-8").split()
     require(len(support) == 2 and all(matches(IMAGE, item) for item in support), "D080_SUPPORT_IMAGES")
     steps = []
     database = None
-    cids = {}
-    for phase, version, role in PHASES:
+    predecessor = None
+    for phase, version, role in phases:
         db_container, system_id, oid = (trace / (phase + ".db")).read_text(encoding="utf-8").split()
         observed_db = {"containerId": db_container, "systemIdentifier": system_id, "oid": int(oid)}
         require(matches(SHA, db_container) and system_id.isdecimal() and observed_db["oid"] > 0
@@ -281,29 +361,45 @@ def make_receipt(target, trace, env):
             require(history[:len(previous)] == previous, "D080_HISTORY_REWRITTEN")
         population = load(trace / (phase + ".population.json"))
         require(set(population) == {"artifacts", "revisions", "discoveryRequests"}
-                and all(type(value) is int and value >= (0 if phase == "migrate-v26" else 1)
+                and all(type(value) is int and value >= (1 if steps else 0)
                         for value in population.values()), "D080_DATABASE_POPULATION")
-        if phase in {"migrate-v27", "slot-v27", "migrate-v28"}:
+        if steps and role is None:
             require(population == steps[-1]["population"], "D080_FIXTURE_ROWS_CHANGED")
+        if role and "candidate" in spec:
+            require(all(population[k] > steps[-1]["population"][k] for k in population), "D080_WRITES_MISSING")
         step = {"step": phase, "result": "PASS", "database": database, "history": history,
                 "population": population}
         if role:
             cid, image = (trace / (phase + ".app")).read_text(encoding="utf-8").split()
-            require(matches(SHA, cid) and image == images[role]["imageId"], "D080_RUNTIME_IMAGE")
+            allowed = {images[role]["imageId"]}
+            if "candidate" in spec:
+                allowed.add(images[role]["deployedManifestDigest"])
+            require(matches(SHA, cid) and image in allowed, "D080_RUNTIME_IMAGE")
             if role == "predecessor":
-                require(cids.setdefault(role, cid) == cid, "D080_PREDECESSOR_REPLACED")
+                if predecessor is None:
+                    predecessor = (cid, image)
+                require(predecessor == (cid, image), "D080_PREDECESSOR_REPLACED")
+            else:
+                require(cid != predecessor[0], "D080_CANDIDATE_CONTAINER")
             step |= {"containerId": cid, "imageId": image, "http": load(trace / (phase + ".http.json"))}
             require(step["http"]["phase"] == phase, "D080_HTTP_PHASE")
-        if phase == "slot-v27":
-            slot = load(trace / "slot-v27.json")
+        if phase.startswith("slot-"):
+            slot = load(trace / (phase + ".json"))
             require(len(slot) == 3 and slot[0]["admission"] == "ACQUIRED"
                     and slot[1]["admission"] == "WAIT" and slot[1]["remainingMs"] > 0
                     and slot[0]["requestId"] != slot[1]["requestId"]
                     and slot[0]["reservationId"] != slot[1]["reservationId"]
                     and slot[2] == {"occupancy": 1, "firstReservation": slot[0]["reservationId"]},
-                    "D080_V27_SLOT_EVIDENCE")
+                    f"D080_V{version}_SLOT_EVIDENCE")
             step["slot"] = slot
         if phase in {"candidate", "return"}:
+            if "candidate" in spec:
+                state = load(trace / (phase + ".row-model.json"))
+                require(set(state) == {"catalog", "proof", "csv"}
+                        and all(matches(SHA, digest) for digest in state.values()), "D080_ROW_MODEL")
+                if phase == "return":
+                    require(state == steps[-1]["rowModel"], "D080_ROW_MODEL_CHANGED")
+                step["rowModel"] = state
             incident = load(trace / (phase + ".incident.json"))
             require(incident["attempts"] == 1 and incident["code"] == "PROVIDER_HTTP_429"
                     and incident["state"] == "OPEN" and incident["retryNotBefore"] == "infinity"
@@ -317,7 +413,8 @@ def make_receipt(target, trace, env):
         steps.append(step)
     verify_http(steps)
     return {
-        "schema": "ouf.semantic-t2-d080.v1", "result": "PASS", "fixtureCommit": FIXTURE_COMMIT,
+        "schema": "ouf.semantic-t2-d080.v1", "result": "PASS", "fixtureCommit": spec["fixtureCommit"],
+        "scenario": spec["scenario"],
         "job": {key: env["GITHUB_" + suffix] for key, suffix in {
             "repository": "REPOSITORY", "workflowRef": "WORKFLOW_REF", "commit": "SHA",
             "runId": "RUN_ID", "runAttempt": "RUN_ATTEMPT",
@@ -330,12 +427,20 @@ def make_receipt(target, trace, env):
 def main():
     parser = argparse.ArgumentParser()
     commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("profile")
     commands.add_parser("acquire").add_argument("target", type=Path)
     seal = commands.add_parser("receipt")
     for field in ("target", "trace", "output"):
         seal.add_argument(field, type=Path)
     args = parser.parse_args()
-    if args.command == "acquire":
+    if args.command == "profile":
+        spec = profile(os.environ)
+        candidate_pins(os.environ, spec)
+        scenario = spec["scenario"]
+        print("commit=" + spec["fixtureCommit"])
+        print(f"patch=patches/semantic-t2-d080-{scenario}.patch")
+        print(f"slot=tests/fixtures/semantic-d080-{scenario.split('-')[0]}-slot.sql")
+    elif args.command == "acquire":
         acquire(args.target, os.environ)
     else:
         dump(args.output, make_receipt(args.target, args.trace, os.environ))

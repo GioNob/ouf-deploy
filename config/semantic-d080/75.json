@@ -1,0 +1,15 @@
+{
+  "scenario": "v27-v28",
+  "fixtureCommit": "f7c04b61854a818109eef5ad2a32d015a8752c14",
+  "predecessor": {
+    "pullRequest": 75,
+    "sourceBranch": "release/train-sem",
+    "sourceCommit": "ffa81696d91c917e8d81a4762888cc4da3ae8196",
+    "sourceTree": "3cf60ff5440e6927eeee9869cbe76f1469e2e823",
+    "runId": 46394630601,
+    "artifactId": 15365885230,
+    "zipSha256": "4bfdfa6d6e7e088856b71b7a349a63ab305047d3c66ec6d32c260e6e3dc8fa02",
+    "imageId": "sha256:6fdacf8def465ee7188b636c4c74967cfe5de7d19f143d18395c6b7648dba025",
+    "deployedManifestDigest": "sha256:c204472a477d8f09893ffb88c45176938929b52a9d8e894720e23f69c0ebfa65"
+  }
+}

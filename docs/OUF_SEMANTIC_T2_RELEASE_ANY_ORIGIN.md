@@ -112,7 +112,7 @@ intenzionali del profilo, ad esempio un nuovo pin di immagine.
 ### Ritirare il ritorno precedente
 
 Se l'andata da `N-1` ha raggiunto `OPERATE N`, la versione `N+1` resta
-riservata al suo ritorno anche a disco vuoto. Il custode pu? riassegnarla
+riservata al suo ritorno anche a disco vuoto. Il custode può riassegnarla
 solo con una decisione esplicita, dopo la prova D-080 e la review Deploy.
 La nuova coppia deve rientrare nella catena R3 fino a 256.
 
@@ -123,7 +123,7 @@ La nuova coppia deve rientrare nella catena R3 fino a 256.
 
 Per D-136 provare gli ZIP esatti #81 e #85 sullo stesso PostgreSQL
 popolato. Dopo le migrazioni e le scritture di #85, riavviare #81
-con V30?V32 conservate e verificare letture, scritture e retry. Fermarsi
+con V30–V32 conservate e verificare letture, scritture e retry. Fermarsi
 se manca la prova o se la testa firmata, il CID e l'archivio divergono.
 
 1. Partire dall'ultimo profilo installato verificato. Conservare tutti i book
@@ -138,7 +138,7 @@ se manca la prova o se la testa firmata, il CID e l'archivio divergono.
    | `inputs`, `metadata` | Due binding `path`, `sha256` per `inputs.json` e `metadata.json` in `semantic-t2-N` nella custodia del sito di `N-1` |
 
 2. Eseguire il render sopra. Fornire i quattro commit di artefatto
-   issue/upgrade di `N+1` e `N+2`. Per `N+1` verificare identit? dei byte e
+   issue/upgrade di `N+1` e `N+2`. Per `N+1` verificare identità dei byte e
    del commit sorgente e riusare i generici start, stop e probe. Per
    `N+2` aggiungere anche i generici. Verificare il manifest della consegna.
 3. Allineare `baseAuthorization` a `N`, `baseInputs` e la sonda C allo
@@ -156,11 +156,11 @@ se manca la prova o se la testa firmata, il CID e l'archivio divergono.
    catena continua fino a `N`, nessun puntatore forward/return o relativo
    stage e assenza di payload, firme e directory delle versioni `N+1` e
    `N+2`. Su deriva o occupazione fermarsi e riconciliare i journal.
-5. Dopo l'apply il vecchio ritorno ? negato. Per la sonda e lo start
+5. Dopo l'apply il vecchio ritorno è negato. Per la sonda e lo start
    su `N` A2 usa ancora custodia, D-042 e sorgente volatile di `N-1`.
    Solo dopo l'andata firmata e installata su `N+1` il ritorno della
    nuova release usa `N+2`. Una reinstallazione conserva le prove
-   storiche senza richiedere che le posizioni gi? emesse siano libere.
+   storiche senza richiedere che le posizioni già emesse siano libere.
 
 ### Abilitare il lotto di revisione Semantic
 

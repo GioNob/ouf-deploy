@@ -844,20 +844,20 @@ Eseguire i comandi in Bash, sostituendo i segnaposto e seguendo i singoli cancel
 | **7 · MCP** | Attestare `batchOptIn=false` e impostazioni effettive MCP, Gateway e Authorization. Approvare `apply`, poi `migrate` con CID, generazione e digest previsti. Da baseline 026 verificare SQL 027–031 nell’ordine, checksum e digest dello schema di arrivo. Attendere `READY`, HTTP `204` su `/health/ready`, storia e immagine attese, legacy verde, diniego batch e zero nuovi invii. Custodire il digest del plan originale. |
 | **8 · Verifica integrata** | Dal chatbot usare fixture autorizzate. Verificare ripresa con `next`, letture e dinieghi attesi, CSV/XLSX e THS dove previsti, retry con un solo effetto e legacy dopo il diniego batch. Confermare alias, quota, testa R3 e corpi APISIX riletti sullo stato finale. |
 
-#### Semantic T2 ? riassegnazione della riserva di ritorno
+#### Semantic T2 · riassegnazione della riserva di ritorno
 
-Quando la testa firmata `N` ? l'andata conclusa della release precedente,
+Quando la testa firmata `N` è l'andata conclusa della release precedente,
 seguire la [procedura di ritiro](OUF_SEMANTIC_T2_RELEASE_ANY_ORIGIN.md#ritirare-il-ritorno-precedente)
 prima di installare il profilo. Con D-136 verificare `OPERATE 44` e #81,
 la review Deploy e la prova D-080 sugli artefatti esatti. #81 deve
 superare letture, scritture e retry sul database popolato dopo le
-scritture di #85, conservando V30?V32.
+scritture di #85, conservando V30–V32.
 
 Usare `--origin 44 --retire-return "$retirement_evidence"`. Nel solo
 delta A2 per #85 conservare `retiredReturn44`, verificare i wrapper 45
 invariati e aggiungere i 46. Approvare `semanticT2Retirement` solo se
 le prove si riferiscono alla 44 e 45/46 sono libere. Dopo l'apply
-`retiredReturn45` esclude il ritorno #81 ? #79. Preparare l'origine
+`retiredReturn45` esclude il ritorno #81 → #79. Preparare l'origine
 44 e attendere `SEMANTIC_T2_ORIGIN_PREPARED` prima del dispatch.
 L'andata porta #85 sulla 45. Dopo firma e installazione, il ritorno
 autorizzato ripristina #81 sulla 46 con V32 conservata. Se la testa
@@ -1006,6 +1006,54 @@ gh workflow run semantic-a2-cutover.yml -R "$deploy" --ref main \
 In caso di `HELD`, esito `COMMIT` incerto o scadenza, sospendere l’avanzamento. Se la finestra scade prima del `COMMIT`, il guard di `migrate` trattiene la migrazione. Avvisare l’operatore, conservare intenti, journal e snapshot, poi rileggere Flyway o SQL, CID e testa firmata. L’operatore decide fra ripresa e ritorno. A finestra scaduta serve una nuova finestra autorizzata per entrambe le azioni.
 
 Nel verbale registrare orari, mandato, decisioni GO/NO-GO e approvazioni per fase. Per ogni passo riportare `<modulo>`, `<versione>`, SHA Deploy e teste dei treni, run, tentativo, digest di piani e artefatti, riferimenti alle ricevute, CID e image ID, versione e impronta delle teste R3, journal e acceptance, storia delle migrazioni e risultati delle sonde. Riportare binding e quota prima e dopo, esiti MCP/THS, `batchOptIn`, stato finale dei cancelli ed eventuali ritorni. Conservare gli snapshot e i dettagli di installazione nel fascicolo riservato e riportarne nel verbale i riferimenti.
+
+### Semantic T2 · dispatch D-080 prima del ritiro della 45
+
+DBA e owner eseguono `semantic-t2-d080.yml` su GitHub Actions
+(`ubuntu-24.04`, solo dispatch manuale) dopo la review su `main`.
+L'input `predecessor_pr` seleziona un file in `config/semantic-d080/`.
+Verificare il commit Deploy del dispatch e usare la stessa revisione per
+leggere i pin. Per D-136 la coppia è #81 → #85 → #81.
+
+```bash
+pin=config/semantic-d080/81.json
+gh workflow run semantic-t2-d080.yml -R GioNob/ouf-deploy --ref main \
+  -f predecessor_pr="$(jq -r .predecessor.pullRequest "$pin")" \
+  -f predecessor_tested_commit="$(jq -r .predecessor.testedCommit "$pin")" \
+  -f candidate_commit="$(jq -r .candidate.sourceCommit "$pin")" \
+  -f candidate_tested_commit="$(jq -r .candidate.testedCommit "$pin")" \
+  -f candidate_run="$(jq -r .candidate.runId "$pin")" \
+  -f candidate_artifact="$(jq -r .candidate.artifactId "$pin")" \
+  -f candidate_zip_sha256="$(jq -r .candidate.zipSha256 "$pin")" \
+  -f candidate_image_id="$(jq -r .candidate.imageId "$pin")" \
+  -f rebuild_expired=false
+```
+
+Il predecessore deve essere unito a `main` (run `48294134713`, tentativo 4,
+artefatto `16285532243`). Per #85 si verifica la PR aperta dell'ondata 3
+(run `49035049021`, tentativo 1, artefatto `16642018991`). Il campo
+`imageId` indica la configurazione Docker del publisher. Il digest OCI
+`deployedManifestDigest` deve riferirsi alla stessa configurazione.
+Il commit testato è il checkout CI nel manifest dello ZIP originale,
+che può differire dalla testa della PR a parità di albero. Arrestarsi se
+un artefatto è scaduto, irreperibile o discorde. Vietata la ricostruzione
+per questa coppia.
+
+Conservare la ricevuta e il bundle Sigstore di `semantic-t2-d080-<run>-<tentativo>`.
+Prima del ritiro verificare firma, commit Deploy, scenario `v29-v32`,
+`PASS` e `originalZipVerified=true` per entrambi. Controllare nelle sei
+tappe lo stesso PostgreSQL, V29 popolata da #81, la sonda slot con rollback
+dei soli job sintetici, V30–V32 e le scritture di #85. Il CID iniziale
+di #81 deve ripartire con V32 intatta, leggere e ripetere la pubblicazione,
+creare una nuova revisione e completare il retry dopo un 429 transitorio.
+Confrontare incidente esaurito, outbox, prova e checkpoint CSV prima e
+dopo il ritorno. La ricevuta del banco isolato richiede review DBA/owner
+e non autorizza da sola il ritiro, il ritorno governato o il cutover.
+
+Per ripetere la prova storica usare `predecessor_pr=75` (default),
+i cinque campi `candidate_*` della consegna T2 e la
+[procedura V26–V28](OUF_SEMANTIC_T2_GO_20261206.md). Solo questo percorso
+ammette `rebuild_expired=true` con il commit testato del ruolo scaduto.
 
 ### Semantic T2 · riconciliare lo stop parziale prima del ritorno
 
