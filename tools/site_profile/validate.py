@@ -41,6 +41,13 @@ def dns(name):
     return name.rstrip(".").lower()
 
 
+def _origin(value):
+    origin = urlsplit(value)
+    defaults = {"https": 443, "http": 80, "postgresql": 5432}
+    require(origin.scheme in defaults, "INVALID_PROTOCOL", ENDPOINT + "internalOrigin")
+    return origin.scheme, dns(origin.hostname), origin.port or defaults[origin.scheme]
+
+
 def _order(profile, active):
     require(active, "EMPTY_PLAN", "$.modules")
     graph = TopologicalSorter()
@@ -135,6 +142,10 @@ def _binds(profile, mod, claim, writers):
             require(owner and group, "VOLUME_OWNER", field + "volumeId")
             require(rights == 7, "VOLUME_ACCESS", VOLUME + "mode")
         else:
+            # frame_spec.bind_owners and bind_facts for dirRo. Group membership
+            # can grant read access but cannot grant custody or group write.
+            require(vol["uid"] in (0, mod["uid"]), "BIND_SOURCE_CUSTODY", field + "volumeId")
+            require(not mode & 0o022, "BIND_SOURCE_CUSTODY", VOLUME + "mode")
             require((owner or group) and (rights & 5) == 5, "VOLUME_ACCESS", field + "volumeId")
     if mod["module"] == "udp":
         for name in ("OUF_UDP_HISTORICAL_CONTRACT_CATALOG_PATH", "OUF_UDP_GRID_MANIFEST"):
@@ -143,7 +154,7 @@ def _binds(profile, mod, claim, writers):
             require(any(root in path.parents for root in directories), "MISSING_VOLUME", field)
 
 
-def _resources(profile, active):
+def _resources(profile, active, targets):
     domains = set(map(dns, profile["site"]["domains"]))
     for tenant in profile["tenants"].values():
         require(tenant["entityId"] == profile["site"]["entityId"],
@@ -157,15 +168,16 @@ def _resources(profile, active):
             require(client["claims"].get(field, expected) == expected, "IAM_CLAIM", CLIENT + "claims.*")
     storage = profile["storage"]
     resources = set()
+    databases = {}
     for kind in ("databases", "s3"):
-        for item in storage[kind].values():
+        for key, item in storage[kind].items():
             path = "$.storage." + kind + ".*."
             endpoint = resolve(profile["endpoints"], item["endpointId"], path + "endpointId")
             origin = endpoint["internalOrigin"]
             if kind == "databases":
                 require("hostId" in endpoint and urlsplit(origin).scheme == "postgresql",
                         "DATABASE_ENDPOINT", path + "endpointId")
-                unique(resources, (origin, item["name"], item["schema"]), path + "schema")
+                databases[key] = (targets[item["endpointId"]], item["name"], item["schema"])
                 require(item["migrationSecretRef"] != item["secretRef"],
                         "CREDENTIAL_REUSED", path + "migrationSecretRef")
                 require(item["appRole"] not in (item["ownerRole"], item["migrationRole"]),
@@ -184,7 +196,8 @@ def _resources(profile, active):
             if name not in mod:
                 continue
             item = resolve(clients if kind == "clients" else storage[kind], mod[name], MODULE + name)
-            claim(kind, mod[name], MODULE + name)
+            identity = databases[mod[name]] if kind == "databases" else mod[name]
+            claim(kind, identity, MODULE + name)
             for field in ("secretRef", "migrationSecretRef"):
                 if field in item:
                     claim("secret", item[field], MODULE + name)
@@ -193,10 +206,19 @@ def _resources(profile, active):
                     if field in item["claims"]:
                         require(tenants == {item["claims"][field]}, "TENANT_MISMATCH", CLIENT + "claims.*")
         _binds(profile, mod, claim, writers)
+    # Also reject duplicate declarations within a tenant or outside the active graph.
+    for identity in databases.values():
+        unique(resources, identity, "$.storage.databases.*.schema")
+
+
+def _usable(ip, subnet):
+    return (ip in subnet and ip != subnet.network_address
+            and (ip.version != 4 or ip != subnet.broadcast_address)
+            and not (ip.is_multicast or ip.is_loopback or ip.is_unspecified))
 
 
 def _networks(profile, active):
-    subnets, aliases = {}, defaultdict(dict)
+    subnets, aliases, allocations = {}, defaultdict(dict), {}
     for key, net in profile["networks"].items():
         resolve(profile["hosts"], net["hostId"], NETWORK + "hostId")
         require(contract.matches(contract.NAME, key) and key not in ("host", "none", "bridge", "default"),
@@ -206,7 +228,6 @@ def _networks(profile, active):
             if profile["networks"][other]["hostId"] == net["hostId"]:
                 require(not subnet.overlaps(allocated), "SUBNET_OVERLAP", NETWORK + "cidr")
         subnets[key] = subnet
-        ips = set()
         require(net["aliases"].keys() <= net["allocations"].keys(),
                 "ALIAS_WITHOUT_ALLOCATION", NETWORK + "aliases.*")
         for instance, raw in net["allocations"].items():
@@ -214,10 +235,9 @@ def _networks(profile, active):
             mod = resolve(active, instance, field)
             require(key in mod["networkIds"] and mod["hostId"] == net["hostId"], "NETWORK_HOST", field)
             ip = ip_address(raw)
-            require(ip in subnet and ip != subnet.network_address
-                    and (ip.version != 4 or ip != subnet.broadcast_address)
-                    and not (ip.is_multicast or ip.is_loopback or ip.is_unspecified), "INVALID_ALLOCATION", field)
-            unique(ips, ip, field)
+            require(_usable(ip, subnet), "INVALID_ALLOCATION", field)
+            require((key, ip) not in allocations, "COLLISION", field)
+            allocations[key, ip] = instance
             labels = net["aliases"].get(instance, [])
             require(len(set(map(dns, labels))) == len(labels), "INVALID_ALIAS", NETWORK + "aliases.*")
             for alias in [mod["container"], *labels]:
@@ -228,7 +248,7 @@ def _networks(profile, active):
         for key in mod["networkIds"]:
             net = resolve(profile["networks"], key, MODULE + "networkIds")
             resolve(net["allocations"], instance, NETWORK + "allocations.*")
-    return subnets, aliases
+    return subnets, aliases, allocations
 
 
 def _listener_modules(active, gateways):
@@ -243,7 +263,17 @@ def _listener_modules(active, gateways):
     yield from remaining.items()
 
 
-def _listeners(profile, active, subnets, gateways):
+def _listener_address(ep, attached, subnets, allocations, owner):
+    require(attached, "LISTENER_NETWORK", ENDPOINT + "listenAddress")
+    address = ip_address(ep["listenAddress"])
+    # Infrastructure (owner=None) can use unallocated addresses on distinct
+    # ports. A module needs its own allocation. Wildcards still obey socket checks.
+    require(address.is_unspecified or any(
+        _usable(address, subnets[n]) and allocations.get((n, address)) == owner
+        for n in attached), "LISTENER_ADDRESS", ENDPOINT + "listenAddress")
+
+
+def _listeners(profile, active, subnets, allocations, gateways):
     endpoints = profile["endpoints"]
     certs = profile["pki"]["certificates"]
     for key, cert in certs.items():
@@ -251,7 +281,7 @@ def _listeners(profile, active, subnets, gateways):
         require(cert["hostId"] in profile["hosts"] and endpoint.get("hostId") == cert["hostId"],
                 "CERTIFICATE_TARGET", "$.pki.certificates.*.hostId")
     sockets = defaultdict(set)
-    listeners, networks, owners = {}, {}, {}
+    listeners, networks, owners = defaultdict(list), {}, {}
     tls_listeners = defaultdict(list)
     for key, ep in endpoints.items():
         if "hostId" in ep:
@@ -268,8 +298,9 @@ def _listeners(profile, active, subnets, gateways):
         networks[key] = {n for n, subnet in subnets.items()
                          if profile["networks"][n]["hostId"] == host and address.version == subnet.version
                          and (address.is_unspecified or address in subnet)}
-        listeners[host, ep["internalOrigin"]] = key
-        tls_listeners[host, urlsplit(ep["internalOrigin"]).scheme, dns(ep["tlsName"]), port].append(key)
+        identity = _origin(ep["internalOrigin"])
+        listeners[identity].append(key)
+        tls_listeners[host, identity[0], dns(ep["tlsName"]), port].append(key)
     for key, mod in _listener_modules(active, gateways):
         ref = mod["endpointIds"]["listen"]
         field = MODULE + "endpointIds.listen"
@@ -279,29 +310,30 @@ def _listeners(profile, active, subnets, gateways):
         require(urlsplit(ep["internalOrigin"]).scheme in ("http", "https"), "INVALID_PROTOCOL", field)
         owners[ref] = key
         networks[ref].intersection_update(mod["networkIds"])
-        require(networks[ref], "LISTENER_NETWORK", ENDPOINT + "listenAddress")
-        address = ip_address(ep["listenAddress"])
-        require(address.is_unspecified or any(
-            ip_address(profile["networks"][n]["allocations"][key]) == address for n in networks[ref]),
-            "LISTENER_ADDRESS", ENDPOINT + "listenAddress")
+        _listener_address(ep, networks[ref], subnets, allocations, key)
         require(ep["listenPort"] == mod["readiness"]["port"], "READINESS_PORT", MODULE + "readiness.port")
+    for ref, attached in networks.items():
+        if ref not in owners:
+            _listener_address(endpoints[ref], attached, subnets, allocations, None)
     targets = {}
     for key, ep in endpoints.items():
-        origin = urlsplit(ep["internalOrigin"])
-        require(origin.scheme in ("https", "http", "postgresql"), "INVALID_PROTOCOL", ENDPOINT + "internalOrigin")
+        scheme, name, port = _origin(ep["internalOrigin"])
         if "publicOrigin" in ep:
             require(urlsplit(ep["publicOrigin"]).scheme == "https", "TLS_REQUIRED", ENDPOINT + "publicOrigin")
-        if "hostId" not in ep:
+        host = ep.get("hostId")
+        candidates = listeners.get((scheme, name, port), [])
+        if host is None and not candidates:
             continue
-        port = origin.port or {"https": 443, "http": 80, "postgresql": 5432}[origin.scheme]
-        ref = listeners.get((ep["hostId"], ep["internalOrigin"]))
-        if ref is None:
+        if host is not None:
+            candidates = [ref for ref in candidates if endpoints[ref]["hostId"] == host]
+        if not candidates:
             # A second DNS name can reach the same TLS listener only if unambiguous
             # and covered by its certificate (checked below).
-            candidates = tls_listeners[ep["hostId"], origin.scheme, dns(ep["tlsName"]), port]
-            require(origin.scheme != "http" and len(candidates) == 1, "UNRESOLVED_REFERENCE",
+            candidates = tls_listeners[host, scheme, dns(ep["tlsName"]), port]
+            require(scheme != "http" and candidates, "UNRESOLVED_REFERENCE",
                     ENDPOINT + "internalOrigin")
-            ref = candidates[0]
+        require(len(candidates) == 1, "AMBIGUOUS_LISTENER", ENDPOINT + "internalOrigin")
+        ref = candidates[0]
         targets[key] = ref
         listener = endpoints[ref]
         require("listenPort" not in ep or key == ref, "AMBIGUOUS_LISTENER", ENDPOINT + "internalOrigin")
@@ -309,9 +341,9 @@ def _listeners(profile, active, subnets, gateways):
         require(ep["caRef"] == listener["caRef"] == profile["pki"]["caRef"],
                 "CA_MISMATCH", ENDPOINT + "caRef")
         require(dns(ep["tlsName"]) == dns(listener["tlsName"]), "TLS_NAME", ENDPOINT + "tlsName")
-        if origin.scheme != "http" or "publicOrigin" in ep:
+        if scheme != "http" or "publicOrigin" in ep:
             cert = resolve(certs, ref, "$.pki.certificates.*")
-            names = {origin.hostname, ep["tlsName"]}
+            names = {name, ep["tlsName"]}
             if "publicOrigin" in ep:
                 names.add(urlsplit(ep["publicOrigin"]).hostname)
             require(set(map(dns, names)) <= {dns(s) for s in cert["sans"] if s.isascii()},
@@ -325,9 +357,22 @@ def _routable(name):
             and not name.replace(".", "").isdigit())
 
 
+def _iam_aliases(iam, active, aliases):
+    for field in ("issuer", "tokenEndpoint", "jwks", "introspection"):
+        name = dns(urlsplit(iam[field]).hostname)
+        if not any(name in entries for entries in aliases.values()):
+            continue
+        for mod in active.values():
+            if "clientId" in mod:
+                visible = {aliases[n][name] for n in mod["networkIds"] if name in aliases[n]}
+                require(len(visible) == 1, "ALIAS_SCOPE", "$.iam." + field)
+
+
 def check_routes(profile, active, manifest, source_networks):
-    subnets, aliases = _networks(profile, active)
-    target, networks, owners = _listeners(profile, active, subnets, manifest["gateways"])
+    subnets, aliases, allocations = _networks(profile, active)
+    target, networks, owners = _listeners(profile, active, subnets, allocations, manifest["gateways"])
+    _resources(profile, active, target)
+    _iam_aliases(profile["iam"], active, aliases)
     endpoints, clients = profile["endpoints"], profile["iam"]["clients"]
     host_dns = {dns(host["dnsName"]): key for key, host in profile["hosts"].items()}
     flows = set()
@@ -341,7 +386,7 @@ def check_routes(profile, active, manifest, source_networks):
             require(key in target and net_id in networks[target[key]], "FLOW_NETWORK", field + "endpointId")
             require(flow["protocol"] == urlsplit(ep["internalOrigin"]).scheme,
                     "FLOW_PROTOCOL", field + "protocol")
-            if source != ep["hostId"]:
+            if source != endpoints[target[key]]["hostId"]:
                 require(flow["protocol"] in ("https", "postgresql"), "TLS_REQUIRED", ENDPOINT + "internalOrigin")
             unique(flows, (source, key, net_id), field + "endpointId")
 
@@ -351,7 +396,8 @@ def check_routes(profile, active, manifest, source_networks):
         name, source = dns(origin.hostname), mod["hostId"]
         ref = target.get(key)
         owner = owners.get(ref)
-        remote = source != ep.get("hostId")
+        host = endpoints[ref]["hostId"] if ref else None
+        remote = source != host
         visible = {aliases[n][name] for n in mod["networkIds"] if name in aliases[n]}
         if visible or any(name in aliases[n] for n in networks.get(ref, ())):
             require(not remote and visible == {owner}
@@ -362,7 +408,7 @@ def check_routes(profile, active, manifest, source_networks):
             require(_routable(name), "REMOTE_DNS", ENDPOINT + "internalOrigin")
             require(name == dns(ep["tlsName"]), "TLS_NAME", ENDPOINT + "tlsName")
             if ref:
-                require(host_dns.get(name, ep["hostId"]) == ep["hostId"], "REMOTE_DNS", ENDPOINT + "internalOrigin")
+                require(host_dns.get(name, host) == host, "REMOTE_DNS", ENDPOINT + "internalOrigin")
                 require(any((source, key, n) in flows for n in networks[ref]), "MISSING_FLOW", NETWORK + "flows")
         elif not set(mod["networkIds"]).intersection(networks[ref]):
             require(any((source, key, n) in flows for n in networks[ref]), "NETWORK_UNREACHABLE", field)
@@ -374,7 +420,7 @@ def check_routes(profile, active, manifest, source_networks):
         if mod["module"] == "mcp":
             destinations = [resolve(endpoints, ref, MODULE + "endpointIds." + role)
                             for role, ref in mod["endpointIds"].items() if role != "listen"]
-            require(len({(ep["internalOrigin"], ep["path"]) for ep in destinations}) == len(destinations),
+            require(len({(_origin(ep["internalOrigin"]), ep["path"]) for ep in destinations}) == len(destinations),
                     "DUPLICATE_DESTINATION", MODULE + "endpointIds")
         for name, kind in (("databaseId", "databases"), ("s3Id", "s3")):
             if name in mod:
@@ -407,5 +453,4 @@ def check_source(profile, active):
                         and not any(map(contract.credential_name, key.split(":"))), "INLINE_CREDENTIAL", field)
     order = _order(profile, active)
     _roots(profile)
-    _resources(profile, active)
     return order

@@ -9,6 +9,7 @@ from contextlib import redirect_stderr
 from ipaddress import ip_network
 from pathlib import Path
 from unittest.mock import patch
+from urllib.parse import urlsplit
 
 from site_profile_fixture import approved, c4_bytes, facts_by_host, ready, sha, v1, v2, v3
 from tools.iam_profile import profile as iam_profile
@@ -40,11 +41,13 @@ class ValidationTests(unittest.TestCase):
                 [(self.write(k, v), sha(v)) for k, v in facts.items()])
 
     def reject(self, args, code, field, **options):
-        with self.assertRaises(Invalid) as caught:
-            generate.generate(*args, self.out, **options)
+        with tempfile.TemporaryDirectory(dir=self.root) as directory:
+            output = Path(directory) / "next"
+            with self.assertRaises(Invalid) as caught:
+                generate.generate(*args, output, **options)
+            self.assertEqual(list(Path(directory).iterdir()), [])
         self.assertEqual((caught.exception.code, caught.exception.field), (code, "$." + field))
         self.assertNotIn(MARKER, str(caught.exception))
-        self.assertFalse(self.out.exists())
 
     def test_v1_v2_v3_order_checks_and_deferred_phases(self):
         for p in v3():
@@ -126,6 +129,174 @@ class ValidationTests(unittest.TestCase):
                 else:
                     row[name] = value
                 self.reject(self.inputs(changed), code, field)
+
+    def test_v4_database_identity_follows_listener(self):
+        for alternate in (False, True):
+            with self.subTest(alternate=alternate):
+                p = v1()
+                p["tenants"]["separate"] = copy.deepcopy(p["tenants"]["tenant-1"])
+                p["modules"]["udp"]["tenantIds"] = ["separate"]
+                p["iam"]["clients"]["udp"]["claims"]["tenant"] = "separate"
+                db = p["endpoints"]["db"]
+                name = db["tlsName"].upper()
+                if alternate:
+                    name = "alternate.invalid"
+                    p["pki"]["certificates"]["db"]["sans"].append(name)
+                p["endpoints"]["other"] = {
+                    "hostId": db["hostId"], "caRef": db["caRef"], "tlsName": db["tlsName"],
+                    "internalOrigin": f"postgresql://{name}:{db['listenPort']}", "path": "/",
+                }
+                databases = p["storage"]["databases"]
+                udp, peer = databases["udp"], databases["semantic"]
+                udp.update(endpointId="other", name=peer["name"])
+                generate.build(*self.inputs(p))  # Distinct schemas on one listener.
+                udp["schema"] = peer["schema"]
+                self.reject(self.inputs(p), "TENANT_MISMATCH", "modules.*.databaseId")
+                p["modules"]["udp"]["tenantIds"] = ["tenant-1"]
+                p["iam"]["clients"]["udp"]["claims"]["tenant"] = "tenant-1"
+                self.reject(self.inputs(p), "COLLISION", "storage.databases.*.schema")
+
+    def test_v4_managed_route_without_host(self):
+        for change, code, field in (
+                ("both", "CA_MISMATCH", "endpoints.*.caRef"),
+                ("flow", "MISSING_FLOW", "networks.*.flows"),
+                ("ca", "CA_MISMATCH", "endpoints.*.caRef"),
+                ("tls", "TLS_NAME", "endpoints.*.tlsName"),
+                ("san", "CERTIFICATE_TARGET", "pki.certificates.*.sans")):
+            with self.subTest(change=change):
+                p = v2()
+                route = p["endpoints"]["bundle"]
+                del route["hostId"]
+                if change != "both":
+                    route["internalOrigin"] = route["internalOrigin"].replace(
+                        route["tlsName"], route["tlsName"].upper())
+                if change in ("flow", "both"):
+                    net = p["networks"]["net-2-core"]
+                    net["flows"] = [f for f in net["flows"] if f["endpointId"] != "bundle"]
+                if change in ("ca", "both"):
+                    route["caRef"] = "ref:other"
+                elif change == "tls":
+                    route["tlsName"] = "other.invalid"
+                elif change == "san":
+                    route["publicOrigin"] = "https://other.invalid"
+                self.reject(self.inputs(p), code, field)
+
+    def test_v4_external_and_ambiguous_routes_without_host(self):
+        p = v2()
+        route = p["endpoints"]["bundle"]
+        del route["hostId"]
+        generate.build(*self.inputs(p))  # The exact listener and its flow are unambiguous.
+        net = p["networks"]["net-2-core"]
+        net["flows"] = [f for f in net["flows"] if f["endpointId"] != "bundle"]
+        managed = route.copy()
+        route.update(internalOrigin="https://external.invalid", tlsName="external.invalid", caRef="ref:external")
+        generate.build(*self.inputs(p))
+        route.update(managed)
+        address = str(ip_network(p["networks"]["net-2-edge"]["cidr"])[20])
+        p["endpoints"]["second"] = dict(p["endpoints"]["gateway"], hostId="edge", listenAddress=address)
+        p["pki"]["certificates"]["second"] = dict(p["pki"]["certificates"]["gateway"], hostId="edge")
+        self.reject(self.inputs(p), "AMBIGUOUS_LISTENER", "endpoints.*.internalOrigin")
+
+    def test_v4_iam_alias_scope_for_each_destination(self):
+        for field in ("issuer", "tokenEndpoint", "jwks", "introspection"):
+            with self.subTest(field=field):
+                p = v2()
+                iam = p["iam"]
+                alias = "alias.invalid"
+                p["networks"]["net-2-core"]["aliases"]["gateway"].append(alias.upper())
+                iam.update(kind="existing-iam", issuer="https://external.invalid/issuer")
+                del iam["realm"]
+                iam[field] = f"https://{alias}/fixture"
+                self.reject(self.inputs(p), "ALIAS_SCOPE", "iam." + field)
+
+    def test_v4_iam_alias_shared_network_only(self):
+        for p in (v1(), v2()):
+            net = next(iter(p["networks"].values()))
+            net["aliases"]["gateway"].append("alias.invalid")
+            for key in ("issuer", "tokenEndpoint", "jwks", "introspection"):
+                p["iam"][key] = "https://alias.invalid" + urlsplit(p["iam"][key]).path
+            if len(p["hosts"]) == 1:
+                generate.build(*self.inputs(p))
+            else:
+                self.reject(self.inputs(p), "ALIAS_SCOPE", "iam.issuer")
+
+    def test_v4_infrastructure_listener_address(self):
+        p = v1()
+        subnet = ip_network(p["networks"]["net-1-core"]["cidr"])
+        db = p["endpoints"]["db"]
+        for label, address, code in (
+                ("network", subnet.network_address, "LISTENER_ADDRESS"),
+                ("broadcast", subnet.broadcast_address, "LISTENER_ADDRESS"),
+                ("allocated", p["endpoints"]["udp"]["listenAddress"], "LISTENER_ADDRESS"),
+                ("outside", subnet.broadcast_address + 1, "LISTENER_NETWORK")):
+            with self.subTest(label=label):
+                db["listenAddress"] = str(address)
+                self.reject(self.inputs(p), code, "endpoints.*.listenAddress")
+        db["listenAddress"] = p["endpoints"]["lake"]["listenAddress"]
+        generate.build(*self.inputs(p))  # Infrastructure can share a host address on distinct ports.
+        db["listenAddress"] = str(ip_network((0, 0))[0])
+        generate.build(*self.inputs(p))
+
+    def test_v4_gateway_checks_first_listener_address_before_next_service(self):
+        p = v1()
+        p["endpoints"]["onboarding"]["listenAddress"] = p["endpoints"]["udp"]["listenAddress"]
+        manifest = approved(p)
+        manifest["gateways"]["gateway"]["services"]["ouf-semantic-registry"] = MARKER
+        p["release"]["manifestSha256"] = sha(manifest)
+        self.reject(self.inputs(p, manifest), "LISTENER_ADDRESS", "endpoints.*.listenAddress")
+
+    def test_v4_native_transport_publisher(self):
+        p = v1()
+        manifest = approved(p)
+        package = manifest["packages"]["udp"]
+        package["ci"]["manifestSchema"] = contract.VERTICAL_MOCK_SCHEMA
+        p["release"]["manifestSha256"] = sha(manifest)
+        with patch.object(consumers.transport, "select", side_effect=AssertionError):
+            with self.assertRaisesRegex(contract.Held, "^MODULE_PROFILE_MISMATCH$"):
+                consumers.transport.transport(package, package["ci"]["runId"], package["ci"]["artifactId"], self.root)
+        self.reject(self.inputs(p, manifest), "TRANSPORT_REJECTED", "manifest.packages.*.ci.manifestSchema")
+
+    def test_v4_shared_directory_native_custody(self):
+        for change in ("uid", "mode"):
+            with self.subTest(change=change):
+                p = v1()
+                writer = p["modules"]["semantic"]
+                writer["binds"].append({"target": "/export", "volumeId": "catalog", "mode": "rw"})
+                if change == "uid":
+                    p["modules"]["udp"]["uid"] += 1
+                else:
+                    p["storage"]["volumes"]["catalog"]["mode"] = "0770"
+                field = "modules.*.binds[1].volumeId" if change == "uid" else "storage.volumes.*.mode"
+                self.reject(self.inputs(p), "BIND_SOURCE_CUSTODY", field)
+
+    def test_v4_root_owned_directory_requires_reader_group_access(self):
+        p = v1()
+        volume = p["storage"]["volumes"]["catalog"]
+        volume["uid"] = 0
+        generate.build(*self.inputs(p))
+        volume["gid"] += 1
+        self.reject(self.inputs(p), "VOLUME_ACCESS", "modules.*.binds[1].volumeId")
+
+    def test_v4_ready_reserved_restart_names(self):
+        for token in ("retired", "RETAINED", "Before-"):
+            with self.subTest(token=token):
+                p = v2()
+                p["modules"]["mcp"]["container"] = f"fixture-{token}-mcp"
+                facts = facts_by_host(p)
+                facts["edge"]["instances"]["mcp"] = ready(p, "mcp")
+                self.reject(self.inputs(p, facts=facts), "RESTART_REJECTED", "modules.*.container")
+
+    def test_v4_mcp_equivalent_destination(self):
+        p = v1()
+        for key in ("gateway", "bundle", "recovery", "semantic-route", "identity", "staging"):
+            ep = p["endpoints"][key]
+            ep["internalOrigin"] = f"https://{ep['tlsName']}:443"
+        p["endpoints"]["gateway"]["listenPort"] = p["modules"]["gateway"]["readiness"]["port"] = 443
+        recovery = p["endpoints"]["recovery"]
+        recovery["internalOrigin"] = "https://" + recovery["tlsName"].upper()
+        generate.build(*self.inputs(p))
+        recovery["path"] = p["endpoints"]["bundle"]["path"]
+        self.reject(self.inputs(p), "DUPLICATE_DESTINATION", "modules.*.endpointIds")
 
     def test_v4_duplicate_original_bytes_and_cli_redaction(self):
         args = self.inputs(v1())
@@ -231,6 +402,9 @@ class ValidationTests(unittest.TestCase):
             net["flows"].append({"fromHostId": "core", "endpointId": key,
                                  "protocol": "postgresql" if key == "db" else "https"})
         generate.build(*self.inputs(p))
+        net["aliases"]["gateway"].append(urlsplit(p["iam"]["issuer"]).hostname)
+        self.reject(self.inputs(p), "ALIAS_SCOPE", "iam.issuer")
+        net["aliases"]["gateway"].pop()
         net["aliases"]["gateway"].append(p["endpoints"]["gateway"]["tlsName"])
         self.reject(self.inputs(p), "ALIAS_SCOPE", "endpoints.*.internalOrigin")
 

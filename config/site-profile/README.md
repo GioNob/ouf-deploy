@@ -206,19 +206,33 @@ Un rifiuto restituisce solo codice e campo strutturale.
 - Una porta è in conflitto se coincide anche l'host e gli indirizzi di ascolto
   coincidono o uno è generico. Le subnet sullo stesso host sono disgiunte.
   Il listener di un modulo usa la propria assegnazione o un indirizzo generico.
-  Gli alias sono locali alla rete condivisa. Dichiarare ogni flusso remoto
+  Un listener infrastrutturale può usare un indirizzo generico o un indirizzo
+  utilizzabile della subnet libero da assegnazioni ai moduli. Più listener
+  infrastrutturali possono condividere quell'indirizzo su porte diverse.
+  Gli alias Docker sono locali alla rete condivisa. Anche per issuer, JWKS,
+  introspezione e token, ogni modulo con client IAM deve poter risolvere
+  l'eventuale alias in una delle sue reti senza ambiguità.
+  Dichiarare ogni flusso remoto
   sulla rete del listener destinatario, indicando host sorgente, ID della
   singola rotta e protocollo. Le rotte gestite senza listener condividono
   host e origine con il listener oppure usano un nome alternativo coperto
-  dal certificato dello stesso listener TLS univoco. Si verificano DNS,
-  SAN, CA e protocollo dichiarati.
+  dal certificato dello stesso listener TLS univoco. Se manca `hostId` e
+  l'origine coincide con un listener gestito, si richiede una corrispondenza
+  univoca e si verificano host, flusso, DNS, SAN, CA e protocollo.
+  Il confronto usa protocollo, nome normalizzato e porta effettiva. Per
+  distinguere le destinazioni MCP si confronta anche il percorso.
   Risoluzione effettiva, catene TLS e connessioni restano prove operative.
 - Gli ID tenant delle dipendenze devono coprire quelli del consumatore.
   Le risorse condivise richiedono lo stesso insieme di tenant. Quando presenti,
   `tenant` e `tenant_id` nei claim indicano il tenant assegnato, `iss` e
-  `aud` devono coincidere con issuer e audience dichiarati.
+  `aud` devono coincidere con issuer e audience dichiarati. Listener PostgreSQL
+  risolto, nome del database e schema identificano la risorsa anche se cambiano
+  l'ID logico o il nome DNS.
   Il produttore di una directory condivisa usa `rw`, UID e GID del volume.
-  I lettori usano `ro` sullo stesso host con accesso per proprietario o gruppo.
+  Per ogni lettore `ro` sullo stesso host si applicano i vincoli di `dirRo`.
+  La directory deve appartenere a root o all'UID del lettore, consentirgli
+  lettura e attraversamento per proprietario o gruppo e vietare la scrittura
+  a gruppo e altri.
   Le radici sono distinte e i percorsi dei volumi sono loro discendenti.
   La custodia effettiva dei file richiede la verifica locale al momento dell'uso.
 - I controlli nativi coprono trasporto, ambiente e file ro, campi della
