@@ -7,7 +7,7 @@ import re
 import subprocess
 import sys
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools/privileged_executor"))
+sys.path[:0] = [str(Path(__file__).resolve().parents[2] / d) for d in ("tools/privileged_executor", "tools")]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from release_review import approval
 from gateway_policy import ID, KINDS, MAX_CHANGE_PATHS, match
