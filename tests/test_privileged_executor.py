@@ -1177,6 +1177,9 @@ class RoundTrip(unittest.TestCase):
                                                  "V26__semantic_review_batch.sql"],
                         source_sequence=36)
 
+    def test_semantic_return_on_46_after_retiring_the_previous_return_45(self):
+        self.round_trip(signed=True, migrations=["V30__a.sql", "V31__b.sql", "V32__c.sql"], source_sequence=44)
+
     def test_next_release_finishes_partial_pointer_archival(self):
         self.round_trip(signed=True, migrations=["V13.sql"], next_mode="archive")
 
@@ -1364,7 +1367,7 @@ class RoundTrip(unittest.TestCase):
             patches.enter_context(patch.object(pipeline, "verified", side_effect=lambda *args: nullcontext(None)))
             old = frame()
             old["Config"]["Image"] = "fixture:original"
-            if source_sequence == 36:
+            if source_sequence in (36, 44):
                 old["Config"]["Env"][0] = "OUF_DISCOVERY_WORKER_ENABLED=true"
             stable = "semantic-registry"
             if backend_dns:
@@ -1516,14 +1519,14 @@ class RoundTrip(unittest.TestCase):
                 req["digest"] = mandate.intent(req)
                 c = pipeline.Cutover(cfg,root,req)
                 c.engine, c.books, c.queue = engine, Mock(), Mock(spec=queue.Queue)
-                c.current_version = lambda: head.version
+                c.current_version = c.authorization_version = lambda: head.version
                 c.authority = lambda: "signed-chain"
                 c.observe, c.supervisor = observed, supervisor
                 c.ready = Mock()
                 def probe_preflight(version, cid):
                     books = c.source_probe(c.books)
                     if release_next:
-                        self.assertEqual(books.probe_source, root / {28: "103", 29: "202", 36: "100"}[version])
+                        self.assertEqual(books.probe_source, root / {28: "103", 29: "202", 36: "100", 44: "100"}[version])
                     return "preflight"
                 c.probe_preflight = probe_preflight
                 c.queue.snapshot.return_value = []
@@ -1794,15 +1797,22 @@ class RoundTrip(unittest.TestCase):
                     make_cutover=make_cutover, configure_next=configure_next, stop=stop_book, clock=clock,
                     scenario=scenario))
 
-            if source_sequence == 36:
-                baseline_migrations = ["V24__baseline.sql"]
+            if source_sequence in (36, 44):
+                forward, back = source_sequence + 1, source_sequence + 2
+                baseline_migrations = ["V24__baseline.sql" if source_sequence == 36 else "V29__baseline.sql"]
+                if source_sequence == 44:
+                    site = root / "site-44"
+                    store.save(site, {"image": new_image})
+                    binding = {"path": str(site), "sha256": hashlib.sha256(site.read_bytes()).hexdigest()}
+                    cfg["semanticT2Base"] = {"releases": {"42": {}, "43": {}, "44": {"site": binding}},
+                                             "retiredReturn44": {}, "retiredReturn45": {}}
                 baseline = root / "100"
                 baseline.mkdir()
                 previous_plan = {"successorImage": {"ci": {"imageId": old["Image"]},
                                                     "migrations": baseline_migrations}}
                 store.save(baseline / "plan", previous_plan)
                 store.save(baseline / "stage", {"cid": old_id, "profile": original})
-                completed = {"head": 36, "pointers": {
+                completed = {"head": source_sequence, "pointers": {
                     "forward": {"run": baseline.name, "plan": mandate.digest(previous_plan)},
                     "forward-stage": {"run": baseline.name}}}
                 store.save(baseline / "closed-forward", completed)
@@ -1811,19 +1821,24 @@ class RoundTrip(unittest.TestCase):
                 cfg["nextSuccessorImage"]["predecessorMigrations"] = baseline_migrations
                 admission.return_value["migrations"] = baseline_migrations + migrations
 
-                scenario("105", "forward", 37, new_id, release_next=True)
-                self.assertEqual(containers[old_id]["Name"], "/saved-v36")
+                scenario("105", "forward", forward, new_id, release_next=True)
+                self.assertEqual(containers[old_id]["Name"], f"/saved-v{source_sequence}")
                 self.assertEqual(containers[new_id]["Image"], new_image)
-                scenario("106", "return", 38, old_id, release_next=True)
+                scenario("106", "return", back, old_id, release_next=True)
 
                 self.assertEqual(head.profile, original)
                 self.assertEqual((containers[old_id]["Name"], containers[old_id]["Image"]), ("/app", old["Image"]))
                 self.assertTrue(containers[old_id]["State"]["Running"])
                 self.assertEqual(containers[new_id]["State"]["Status"], "exited")
-                self.assertEqual(counts, [("stop", 36), ("issue", 37), ("upgrade", 37), ("start", 37),
-                                          ("signal", new_id), ("probe", 37), ("stop", 37), ("issue", 38),
-                                          ("upgrade", 38), ("start", 38), ("signal", old_id), ("probe", 38)])
+                self.assertEqual(counts, [("stop", source_sequence), ("issue", forward), ("upgrade", forward),
+                                          ("start", forward), ("signal", new_id), ("probe", forward),
+                                          ("stop", forward), ("issue", back), ("upgrade", back),
+                                          ("start", back), ("signal", old_id), ("probe", back)])
                 self.assertEqual(store.read(root / "last-closed")["run"], "106")
+                if source_sequence == 44:
+                    restored = store.read(root / "completed-forward")
+                    self.assertTrue(restored["restored"])
+                    self.assertEqual(restored["run"], "106")
                 return
 
             scenario("101","forward",28,new_id,stop_at_gate=True)

@@ -1,5 +1,14 @@
 # Stato corrente OUF
 
+## Sprint 05 ? Task 53 ? Semantic T2 e D-136
+
+[Procedura di ritiro](OUF_SEMANTIC_T2_RELEASE_ANY_ORIGIN.md#ritirare-il-ritorno-precedente).
+Codice e prove offline per conservare il ritiro 44 e riassegnare la 45
+all'andata #85, con ritorno a #81 sulla 46. Nessuna modifica al sito.
+Prima del ritiro servono review Deploy, prova D-080 di #81 dopo
+scritture #85 con V30?V32 e verifica di testa 44 e disponibilit? 45/46.
+Sottoporre al custode un solo delta A2.
+
 ## Sprint 05 · Task 37 · Profili spenti
 
 [Profili, matrice e ritorni](OUF_ROW_MODEL_PROFILES.md) sulla base locale #316/#317.

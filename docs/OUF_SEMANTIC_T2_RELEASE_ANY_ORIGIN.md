@@ -107,29 +107,60 @@ riuscito. Il profilo prodotto rimane una bozza privata da installare
 con il consueto plan/apply. Usare `--draft` per comporre variazioni
 intenzionali del profilo, ad esempio un nuovo pin di immagine.
 
-### Ritirare il ritorno #79 e ammettere 44/45 per #81
+<a id="ritirare-il-ritorno-79-e-ammettere-4445-per-81"></a>
 
-Per la finestra #81 usare `--origin 43 --retire-return "$retirement_evidence"`
-nel comando di pin. Il file privato contiene `completedForwardSha256`
-(il campo `archive` di `completed-forward`), `authorizationSha256` e
-`signatureSha256` (i digest dei byte del payload OPERATE 43 e della sua
-firma staccata), più i binding `inputs` e `metadata` con `path` e `sha256`
-dei due file nella custodia originale `semantic-t2-43`. Il pin salva le
-prove in `semanticT2Base.retiredReturn44`, conserva `releases["42"]` e
-aggiunge `releases["43"]`. Fornire i commit dei quattro ruoli issue/upgrade
-44 e 45. I wrapper 44 devono riprodurre i byte già fissati. Il render
-produce il `SHA256SUMS` della consegna privata.
+### Ritirare il ritorno precedente
 
-Il sito #81 usa il binding storico `inputs` come `baseInputs` e il probe
-del profilo usa lo stesso indice. L'installer confronta il book storico
-con quello installato e verifica l'archivio, il claim di emissione,
-`issuedAt`, il digest del sito #79 e quello dell'indice. Verifica
-l'assenza di puntatori attivi A2 e di payload, firme e directory R3
-alle sequenze 44 e 45.
-La riga del profilo nel manifest di review include
-`semanticT2Retirement`, che vincola ritiro e ammissione allo stesso
-`planSha256`. L'apply ripete i controlli sotto lock. La sonda e
-`start-43` usano la custodia, D-042 e la sorgente volatile del book #79.
+Se l'andata da `N-1` ha raggiunto `OPERATE N`, la versione `N+1` resta
+riservata al suo ritorno anche a disco vuoto. Il custode pu? riassegnarla
+solo con una decisione esplicita, dopo la prova D-080 e la review Deploy.
+La nuova coppia deve rientrare nella catena R3 fino a 256.
+
+| Decisione | Andata conclusa | Riserva ritirata | Nuova origine | Andata / ritorno | Prove nel profilo |
+|---|---|---|---|---|---|
+| Deploy #309 | #79 su 43 | 44 | 43 | #81 su 44 / #79 su 45 | `retiredReturn44` |
+| D-136 | #81 su 44 | 45 | 44 | #85 su 45 / #81 su 46 | `retiredReturn45` |
+
+Per D-136 provare gli ZIP esatti #81 e #85 sullo stesso PostgreSQL
+popolato. Dopo le migrazioni e le scritture di #85, riavviare #81
+con V30?V32 conservate e verificare letture, scritture e retry. Fermarsi
+se manca la prova o se la testa firmata, il CID e l'archivio divergono.
+
+1. Partire dall'ultimo profilo installato verificato. Conservare tutti i book
+   storici, le prove precedenti e `semantic.reviewBatch`. Preparare un file
+   privato con i cinque campi seguenti.
+
+   | Campo | Provenienza |
+   |---|---|
+   | `completedForwardSha256` | Campo `archive` di `state/completed-forward` per l'andata conclusa su `N` |
+   | `authorizationSha256` | SHA-256 dei byte di `authorization/N.json` |
+   | `signatureSha256` | SHA-256 dei byte di `authorization/N.signature.json` |
+   | `inputs`, `metadata` | Due binding `path`, `sha256` per `inputs.json` e `metadata.json` in `semantic-t2-N` nella custodia del sito di `N-1` |
+
+2. Eseguire il render sopra. Fornire i quattro commit di artefatto
+   issue/upgrade di `N+1` e `N+2`. Per `N+1` verificare identit? dei byte e
+   del commit sorgente e riusare i generici start, stop e probe. Per
+   `N+2` aggiungere anche i generici. Verificare il manifest della consegna.
+3. Allineare `baseAuthorization` a `N`, `baseInputs` e la sonda C allo
+   stesso indice, `image` a `nextSuccessorImage.ci.imageId` e
+   `predecessorMigrations` all'archivio del predecessore (V29 per #81).
+   Comporre un unico delta A2. Aggiungere al comando di pin con
+   `--origin "$N"` l'opzione `--retire-return "$retirement_evidence"`.
+   Per D-136 il pin conserva le origini 42 e 43 e `retiredReturn44`,
+   aggiunge `releases["44"]` e `retiredReturn45`.
+4. Verificare nel plan dell'installer `semanticT2Retirement` con origine
+   ritirata, emissione conservata, nuova coppia e cinque digest. Il
+   `planSha256` vincola entrambi i cambiamenti. L'installer ricontrolla
+   sotto lock archivio, risultato della sonda, claim issue, review di firma,
+   payload, firma, `issuedAt`, sito e indice. Per il nuovo ritiro esige
+   catena continua fino a `N`, nessun puntatore forward/return o relativo
+   stage e assenza di payload, firme e directory delle versioni `N+1` e
+   `N+2`. Su deriva o occupazione fermarsi e riconciliare i journal.
+5. Dopo l'apply il vecchio ritorno ? negato. Per la sonda e lo start
+   su `N` A2 usa ancora custodia, D-042 e sorgente volatile di `N-1`.
+   Solo dopo l'andata firmata e installata su `N+1` il ritorno della
+   nuova release usa `N+2`. Una reinstallazione conserva le prove
+   storiche senza richiedere che le posizioni gi? emesse siano libere.
 
 ### Abilitare il lotto di revisione Semantic
 

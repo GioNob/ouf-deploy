@@ -93,6 +93,15 @@ APISIX_KEY_SOURCE_HUNKS = {
 }
 
 
+# D-136 (task-53, PR #322) parametrised the T2 return retirement in the
+# installer and the activation preflight. Its reviewed blobs are the new baseline.
+D136_SOURCE_REFERENCE = "f9e8fed69577bfe5755c24a5b88617b20ac682a3"
+D136_SOURCE_PATHS = frozenset({
+    "scripts/install-ouf-a2.py",
+    "tools/activation_preflight/installation.py",
+})
+
+
 # Reviewed sources of the D-107 port. Retain the protected lines after
 # re-numbering the books and composing the adapter profile.
 D107_SOURCE_REFERENCES = {
@@ -711,6 +720,7 @@ class NoDeltaParity(unittest.TestCase):
         references.update(D107_SOURCE_REFERENCES)
         references.update(M8_D104_SOURCE_REFERENCES)
         references.update(dict.fromkeys(APISIX_KEY_SOURCE_HUNKS, APISIX_KEY_SOURCE_REFERENCE))
+        references.update(dict.fromkeys(D136_SOURCE_PATHS, D136_SOURCE_REFERENCE))
         paths.update(references)
         for path in sorted(paths):
             with self.subTest(path=path):
@@ -721,7 +731,7 @@ class NoDeltaParity(unittest.TestCase):
                 self.assertNotIn(b"Binary files ", diff)
                 for hunk in re.finditer(rb"^@@ -(\d+)(?:,(\d+))? \+\d+(?:,(\d+))? @@", diff, re.M):
                     old, removed, added = (int(n or 1) for n in hunk.groups())
-                    if path in APISIX_KEY_SOURCE_HUNKS:
+                    if reference == APISIX_KEY_SOURCE_REFERENCE and path in APISIX_KEY_SOURCE_HUNKS:
                         self.assertIn((old, removed, added), APISIX_KEY_SOURCE_HUNKS[path], hunk[0])
                         continue
                     if removed == added:

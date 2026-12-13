@@ -519,6 +519,32 @@ class ExternalHeadAdoption(unittest.TestCase):
                 self.assertEqual(books.call("probe", 43, probe["planSha256"])["status"], "C_PROBE_PASSED")
                 self.assertEqual(native.call_count, 5)
 
+    def test_second_retirement_keeps_44_and_routes_45_46_to_the_new_release(self):
+        old, retained, new = {"name": "79"}, {"name": "81"}, {"name": "85"}
+        base = {"releases": {"42": old, "43": retained, "44": new}, "retiredReturn44": {}}
+        cfg = {"semanticT2Base": base}
+        with self.assertRaisesRegex(runbooks.Held, "SEMANTIC_T2_RELEASE_BOOK_OCCUPIED"):
+            runbooks.semantic_t2_release(cfg, 45)
+        custody = Path("custody-81")
+        work = custody / "semantic-t2-44"
+        inputs = {"path": str(work / "inputs.json"), "sha256": STAMP}
+        base["retiredReturn45"] = {"inputs": inputs, "metadata": {"path": str(work / "metadata.json")}}
+        for version, release in ((43, old), (44, retained), (45, new), (46, new)):
+            self.assertIs(runbooks.semantic_t2_release(cfg, version), release)
+        with (patch.object(runbooks, "bound", return_value=work / "metadata.json"),
+              patch.object(runbooks, "semantic_t2_probe_inputs",
+                           return_value={"C_R3_INPUTS": inputs["path"], "C_R3_INPUTS_SHA256": STAMP})):
+            runbooks.release_probe_inputs(cfg, custody, "root", 44, {})
+            inputs["sha256"] = "0" * 64
+            with self.assertRaisesRegex(runbooks.Held, "C_R3_ISSUANCE_UNPROVEN"):
+                runbooks.release_probe_inputs(cfg, custody, "root", 44, {})
+        controller = SimpleNamespace(req={"direction": "return"}, cfg=cfg)
+        for head in (42, 43):
+            with self.assertRaisesRegex(runbooks.Held, "SEMANTIC_T2_RETURN_RETIRED"):
+                pipeline.reviewed_original(controller, {"head": head})
+        plan = {"head": 44, "sequence": 45}
+        self.assertIs(pipeline.reviewed_original(controller, plan), plan)
+
     def returned_release(self, *, mismatch=False):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch.object(store, "sync_dir"))
