@@ -54,6 +54,16 @@ La voce `deploy.a2.successor-image@1` copre lo ZIP Semantic selezionato, entramb
 Le voci `deploy.a2.executor@2`, `deploy.a2.profile@2` e `deploy.a2.journal@2` registrano sorgenti, custode, cattura, ordine di ripristino e prova. Ripristinare insieme il journal del run e quello del modulo per riconciliare la terza approvazione con il CID al cancello. La configurazione dell’inventario contiene container, socket locale, ruolo, database e mappa IAM. La ricevuta della prova chatbot segue la ricevuta del cutover. [Registro host](../tools/privileged_executor/host-register.json)
 
 
+## Profilo privato di installazione
+
+Il [contratto di sito](../config/site-profile/README.md) descrive il desiderato.
+Il lettore non crea archivi sull'host, non materializza file e non modifica il DB.
+
+| Tipo | Responsabile, contenuto e segreti | Cattura | Ripristino | Prova |
+|---|---|---|---|---|
+| `ouf.site-profile.v1`, documento privato per installazione | Custode dell'ente. Inventario, reti, IAM, PKI, storage, moduli, opzioni e riferimenti alla distinta. Nessun segreto. | Conservare nel contesto privato la revisione approvata, i byte originali e la loro impronta insieme alla distinta corrispondente. | Selezionare la stessa revisione per ente e installazione, verificare impronte e rileggere il JSON originale prima di rigenerare il piano. | `test_site_profile_schema.py` verifica la rilettura sintetica V1–V3 e i dinieghi di formato. Il confronto con la cattura effettiva resta operativo. |
+| Binding logici del profilo | Custode e responsabili IAM, PKI, storage e moduli. Riferimenti a identità, chiavi, certificati, credenziali DB e S3, backup, volumi e file privati. Solo riferimenti nel documento. | Acquisire associazioni, destinazioni e modalità con la revisione privata. Materiale riservato in custodia separata secondo D-066, eventuali catture cifrate con chiave fuori host e GitHub. | Ricostituire la custodia, verificare le associazioni e materializzare tramite root sul solo host autorizzato i file privati ammessi in sola lettura. | Prove locali su esclusività della sorgente, modalità e riferimenti. In esercizio verificare destinatari e permessi e allegare per PET-authorization-033 l'esito depurato su DB e risposte di configurazione. |
+
 ## Configurazione IAM T2
 
 | Tipo di archivio | Componente responsabile e segreti | Cattura | Ripristino | Prova |
