@@ -78,6 +78,13 @@ osservazione A2 prima di usare i risultati.
 | `ouf.site-plan.v1` e proiezioni per host | Custode dell'ente e responsabili A2, IAM, PKI e moduli. Configurazione rigenerabile, policy, listener, binding di file e servizi, valori Gateway, rilascio e riavvio. Solo riferimenti ai segreti. | Conservare gli ingressi verificati, la versione del generatore e le impronte del lotto in custodia privata. Per i file risolti vale la custodia separata D-066. | Rigenerare in una nuova directory privata, confrontare byte e impronte per host, verificare i binding ro e riesaminare le fasi pendenti. | V1–V3 e V5, compresi cambio di destinazione, rigenerazione e mancata pubblicazione del lotto interrotto. |
 | Trasporto `module/ci` | Custode del rilascio e runner assegnato. Coordinate di un solo pacchetto, senza segreti o configurazione di sito. | Associare l'impronta del file alla voce di distinta e all'istanza. | Rigenerare per digest, controllare i campi e ripetere le verifiche native di provenienza, ZIP e immagine prima dell'uso. | Confronto byte per byte, ammissione del trasporto e prova con sentinella sintetica. |
 
+### Verifiche del lotto di sito
+
+| Tipo | Responsabile, contenuto e segreti | Cattura | Ripristino | Prova |
+|---|---|---|---|---|
+| Ordine e verifiche in `ouf.site-plan.v1` | Custode dell'ente e responsabili dei moduli. Grafo ordinato, verifiche superate, fasi differite e impronte T2 eventuali. Nessun segreto. | Conservare il lotto privato con gli ingressi e la versione dei lettori. L'impronta preliminare include gli esiti. | Rigenerare in una nuova directory, confrontare byte e impronte e riesaminare i vincoli pendenti. Nessuna autorizzazione trasferita. | `test_site_profile_validate.py` verifica V1–V5 e l'integrità del lotto precedente al rifiuto finale. `test_site_profile_generate.py` confronta API e CLI. |
+| Binding opzionale sito–IAM T2 | Custode e responsabili IAM e Gateway. Riferimento del profilo privato, audience, scope per azione e impronte dei due documenti. Solo riferimenti ai segreti. | Conservare in custodia privata i documenti originali e i pin fidati insieme alla revisione del sito. Per i segreti vale D-066. | Riselezionare i due documenti e il riferimento, verificare impronte, identità del sito, client, origine e fiducia con il lettore T2. | `test_t2_pins_native_reader_and_site_identity` controlla rilettura e dinieghi sintetici. Qualifica del provider in esercizio separata. |
+
 ## Configurazione IAM T2
 
 | Tipo di archivio | Componente responsabile e segreti | Cattura | Ripristino | Prova |

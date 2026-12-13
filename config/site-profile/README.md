@@ -177,11 +177,66 @@ le proiezioni e i riferimenti di custodia restano al custode.
 | `gateway` | Per ciascun bundle, `values` contiene solo i parametri dichiarati e derivabili, con porte intere, URL, identità e riferimento al segreto del client. I parametri senza sorgente univoca restano in `pending` con tipo dichiarato. I limiti restano tipizzati accanto ai valori in attesa del raccordo con i parametri del bundle. |
 | `release`, `restart` | Solo per READY confermati. Per l'immagine successiva `oldImage` proviene da `observed.imageId`. `cid` identifica il container. Il riavvio conserva le dipendenze, la sonda e la prova precedente. |
 
-`pending` distingue le verifiche incrociate di 03, la policy A2 di 06,
+`pending` distingue la policy A2 di 06,
 i profili nativi e i binding di 22, Flyway di 23, editore e migrazione MCP
 di 24 e riavvio di 30. R3 resta separato. Per T2 si conserva il riferimento
 alla proiezione IAM privata quando previsto. Il generatore non produce una
 ricevuta C6 e non trasferisce autorizzazioni.
+
+### Controlli prima della consegna
+
+Sia `build` sia `generate` applicano i [controlli incrociati](../../tools/site_profile/validate.py)
+e i [controlli dei consumatori](../../tools/site_profile/consumers.py). La fase
+predefinita `--phase preliminary` produce il lotto privato. Chiedere
+`--phase install`, `release` o `restart` termina con `PHASE_DEFERRED` su
+`$.phase`. Nessun errore di validazione apre la directory di staging.
+Per ripetere la verifica scegliere una nuova destinazione e conservare il lotto precedente.
+
+Nel piano, `order` ordina le istanze attive per dipendenze in modo deterministico.
+`checks.crossValidation` vale `VERIFIED` solo se tutte le verifiche applicabili
+riescono. `checks.instances` elenca per istanza i controlli superati in
+`verified` e i vincoli ancora aperti in `deferred`. Restano da consultare anche
+i `pending` degli host e dei bundle. L'impronta preliminare copre ordine ed esiti.
+Un rifiuto restituisce solo codice e campo strutturale.
+
+- Il grafo usa `dependsOn`. Per host si sommano CPU e memoria richieste.
+  Il profilo dichiara la capacità disco ma non quantifica lo spazio richiesto.
+  Etichette e nomi dei runner, nomi DNS degli host e riferimenti A2 sono univoci.
+  La verifica del runner effettivo compete ad A2.
+- Una porta è in conflitto se coincide anche l'host e gli indirizzi di ascolto
+  coincidono o uno è generico. Le subnet sullo stesso host sono disgiunte.
+  Il listener di un modulo usa la propria assegnazione o un indirizzo generico.
+  Gli alias sono locali alla rete condivisa. Dichiarare ogni flusso remoto
+  sulla rete del listener destinatario, indicando host sorgente, ID della
+  singola rotta e protocollo. Le rotte gestite senza listener condividono
+  host e origine con il listener oppure usano un nome alternativo coperto
+  dal certificato dello stesso listener TLS univoco. Si verificano DNS,
+  SAN, CA e protocollo dichiarati.
+  Risoluzione effettiva, catene TLS e connessioni restano prove operative.
+- Gli ID tenant delle dipendenze devono coprire quelli del consumatore.
+  Le risorse condivise richiedono lo stesso insieme di tenant. Quando presenti,
+  `tenant` e `tenant_id` nei claim indicano il tenant assegnato, `iss` e
+  `aud` devono coincidere con issuer e audience dichiarati.
+  Il produttore di una directory condivisa usa `rw`, UID e GID del volume.
+  I lettori usano `ro` sullo stesso host con accesso per proprietario o gruppo.
+  Le radici sono distinte e i percorsi dei volumi sono loro discendenti.
+  La custodia effettiva dei file richiede la verifica locale al momento dell'uso.
+- I controlli nativi coprono trasporto, ambiente e file ro, campi della
+  richiesta Gateway, nomi e sonde del riavvio e, se presente, il profilo T2.
+  Le proiezioni di 02 non contengono ancora tutti i dati per approvare i
+  profili installazione, rilascio, amministrazione Gateway e riavvio.
+  Restano differiti il binding OIDC MCP in 22 e l'ammissione del formato
+  editore MCP e della migrazione in 24. Conservare il formato dell'editore.
+
+Con `features.t2` attivo aggiungere al comando
+`--t2 <ref> <profilo-iam> <sha256-iam> <binding-gateway> <sha256-binding>`.
+Il riferimento coincide con `iam.t2ProfileRef`. Il custode fornisce i due
+documenti privati e le impronte fidate ottenute con `tools.iam_profile.profile.digest`.
+Il secondo documento contiene solo `gatewayAudience` e `scopeByAction`.
+Il lettore IAM verifica anche grant, sessioni e limiti. Si confrontano poi
+installazione, provider, fiducia, origine Gateway e client MCP con il sito.
+`checks.t2` registra le due impronte e l'esito, oppure `DISABLED` senza ingressi.
+Resta pendente la qualifica operativa di 27.
 
 ## Limiti della verifica e prove
 
@@ -195,8 +250,9 @@ native. Una lettura riuscita non autorizza alcuna operazione.
 Dalla radice, con la sola libreria standard di Python, eseguire
 
 ```console
-python -B -m unittest discover -s tests -p "test_site_profile_schema.py"
-python -B -m unittest discover -s tests -p "test_site_profile_generate.py"
+python -B -m unittest discover -s tests -p "test_site_profile_*.py"
+python -B -m unittest discover -s tests -p "test_module_install_frame_spec.py"
+python -B -m unittest discover -s tests -p "test_platform_restart.py"
 python -B -m unittest discover -s tests -p "test_module_install.py"
 python -B -m unittest discover -s tests -p "test_iam_profile_t2.py"
 ```
@@ -229,7 +285,9 @@ if ($LASTEXITCODE -ne 0 -or !$count -or $bad) { throw "Confronto fallito ($bad/$
 ```
 
 Per [D-065](../../docs/CONFIGURATION_REGISTER.md#profilo-privato-di-installazione)
-le prove sintetiche coprono formato e rigenerazione. Il confronto locale
+le prove sintetiche coprono formato e rigenerazione. V4 verifica il rifiuto
+prima della scrittura. V5 documenta localmente la deriva degli ingressi
+per PET-gateway-012, da provare in esercizio. Il confronto locale
 V5 tra API e CLI integra l'evidenza CI di PET-gateway-081 sulla rigenerazione
 del bundle. PET-authorization-033 (SEC-14) richiede
 in esercizio evidenza depurata congiunta sui riferimenti nel DB e nelle risposte

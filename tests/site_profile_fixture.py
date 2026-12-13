@@ -20,14 +20,14 @@ def _host(host, domain):
     }
 
 
-def _iam(kind, domain, clients):
+def _iam(kind, domain, clients, tenant):
     issuer = f"https://iam.{domain}/realms/fixture"
     return {
         "kind": kind, "providerId": "fixture-provider", "realm": "fixture",
         "issuer": issuer, "jwks": issuer + "/keys", "introspection": issuer + "/inspect",
         "tokenEndpoint": issuer + "/token", "caRef": "ref:ca",
         "clients": {name: {"clientId": f"fixture-{name}", "audience": "fixture-api",
-                           "scopes": ["fixture.read"], "claims": {"tenant": "fixture_tenant"},
+                           "scopes": ["fixture.read"], "claims": {"tenant": tenant},
                            "secretRef": f"ref:client/{name}"} for name in clients},
     }
 
@@ -162,7 +162,7 @@ def _build(count, kind):
                  "domains": [domain], "timeZone": "Etc/UTC"},
         "tenants": {tenant: {"entityId": "fixture", "roles": ["reader"], "domains": [domain]}},
         "hosts": hosts, "networks": networks, "endpoints": endpoints,
-        "iam": _iam(kind, domain, clients),
+        "iam": _iam(kind, domain, clients, tenant),
         "pki": {"caRef": "ref:ca", "renewBeforeDays": 10, "certificates": certificates,
                 "installerKeyRef": "ref:installer/key", "attestorKeyRef": "ref:attestor/key",
                 "installerPublicKeyRef": "ref:installer/public",

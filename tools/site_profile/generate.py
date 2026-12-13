@@ -9,8 +9,14 @@ import tempfile
 import time
 
 from tools.module_release import contract
+from tools import site_profile
 from . import Invalid, read_profile
 from .projections import project, normalize
+from .validate import check_source, check_routes
+from . import consumers
+
+# Importing the submodule also sets the package attribute. Keep the v1 reader API.
+site_profile.validate = site_profile.schema.validate
 
 
 def canonical(value):
@@ -203,19 +209,25 @@ def _check_literals(value):
         raise Invalid("INLINE_CREDENTIAL")
 
 
-def build(profile_path, manifest_path, facts):
+def build(profile_path, manifest_path, facts, *, phase="preliminary", t2=None):
     """Read immutable inputs once. facts is an iterable of (file, trusted C4 digest)."""
     try:
-        profile = normalize(read_profile(profile_path))
+        source = read_profile(profile_path)
+        profile = normalize(source)
         _check_literals(profile)
         for client in profile["iam"]["clients"].values():
             _require(not contract.inline_secret(client["claims"]), "INLINE_CREDENTIAL",
                      "$.iam.clients.*.claims")
         active = {k: m for k, m in profile["modules"].items() if m["enabled"]}
+        order = check_source(profile, active)
         manifest = _read(manifest_path, "$.manifest")
         _manifest(profile, manifest, active)
+        _check_literals(manifest)
+        check_routes(profile, active, manifest, source["networks"])
         observed, pins = _facts(profile, facts, active)
         hosts = project(profile, active, manifest, observed)
+        checks = consumers.check(profile, active, hosts, manifest, observed, t2)
+        _require(phase == "preliminary", "PHASE_DEFERRED", "$.phase")
         hashes = {}
         for host, projections in hosts.items():
             hashes[host] = {
@@ -228,7 +240,8 @@ def build(profile_path, manifest_path, facts):
                   "manifestSha256": profile["release"]["manifestSha256"],
                   "deployCommit": profile["release"]["deployCommit"]}
         plan = {"contract": "ouf.site-plan.v1", "status": "PLANNED", "applicable": False,
-                "inputs": inputs, "projectionsSha256": hashes, "configSha256": digest(hashes)}
+                "inputs": inputs, "order": order, "checks": checks,
+                "projectionsSha256": hashes, "configSha256": digest(hashes)}
         return {"plan": plan, "preliminarySha256": digest(plan), "hosts": hosts}
     except Invalid:
         raise
@@ -259,9 +272,9 @@ def _publish(staging, target):
     raise Invalid("OUTPUT_FAILED", "$.output.publish")
 
 
-def generate(profile_path, manifest_path, facts, output):
+def generate(profile_path, manifest_path, facts, output, *, phase="preliminary", t2=None):
     """Publish a new preliminary batch only after every byte has been written."""
-    batch = build(profile_path, manifest_path, facts)
+    batch = build(profile_path, manifest_path, facts, phase=phase, t2=t2)
     field = "$.output"
     try:
         target = Path(output)
