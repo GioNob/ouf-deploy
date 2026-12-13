@@ -1,7 +1,9 @@
 """Profile-bound Flyway locations for Java releases."""
 from io import BytesIO
 import json
+import os
 from pathlib import Path
+import tempfile
 import unittest
 from unittest.mock import patch
 import zipfile
@@ -129,15 +131,137 @@ def packaged(*entries, libraries=(), manifest=None):
     return jar
 
 
-def library(*paths):
+def library(*paths, manifest=None):
     data = BytesIO()
     with zipfile.ZipFile(data, "w") as archive:
+        if manifest is not None:
+            archive.writestr("META-INF/MANIFEST.MF", manifest)
         for path in paths:
             archive.writestr(path, b"")
     return data.getvalue()
 
 
+def manifest(*paths):
+    # Match the 68-character folding in privileged_executor_fixture.sh.
+    line = "Class-Path: " + " ".join(paths)
+    folded = "\r\n ".join(line[i:i+68] for i in range(0, len(line), 68))
+    return ("Manifest-Version: 1.0\r\nMain-Class: FlywayFixture\r\n" + folded + "\r\n\r\n").encode()
+
+
 class MigrationPlan(unittest.TestCase):
+    def application(self, jar, files):
+        from test_module_release_no_delta import ProcessFiles
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (directory / "descriptor").touch()
+        command = ["java", "-jar", "/app/flyway.jar"]
+        proc = ProcessFiles(directory, {"gate": {"command": command}})
+        app = proc.root / "app"
+        for name, data in {"flyway.jar": jar.getvalue(), **files}.items():
+            path = app / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        read = flyway.inventory
+
+        def inventory(doc=None, **kwargs):
+            with patch.object(flyway, "os", proc):
+                return read({"State": {"Pid": 1}, "Config": {"Cmd": command}}, **kwargs)
+
+        return app, inventory
+
+    def test_native_flyway_manifest(self):
+        files = {f"lib/{name}.jar": library("org/fixture/Class.class") for name in
+                 ("flyway-core", "flyway-database-postgresql", "postgresql-42.7.12")}
+        main = manifest(*sorted(files))
+        self.assertIn(b"\r\n ", main)
+        for module, versions in (("udp", (1, 21)), ("ingestion", (1, 21)), ("semantic", (1, 21, 22))):
+            entries = [("migration", v) for v in versions]
+            _, read = self.application(packaged(*entries, manifest=main), files)
+            scripts = {}
+            rows = read(scripts=scripts)
+            self.assertEqual(rows, flyway.java_migrations(packaged(*entries)))
+            self.assertEqual(scripts["V21__fixture.sql"], b"SELECT 21;")
+            if module != "semantic":
+                with self.subTest(module=module), fixture(module) as (p, rt, _, history):
+                    history[:] = rows[:1]
+                    flyway.inventory.side_effect = read
+                    stamp = operation.plan(p, rt)["planSha256"]
+                    stage = operation.apply(p, stamp, rt)
+                    self.assertEqual(stage["status"], "GATED", stage)
+
+    def test_transitive_sibling_is_read_once_and_reviewed(self):
+        jar = packaged(("migration", 47), manifest=manifest("lib/a.jar", "lib/b.jar"))
+        files = {"lib/a.jar": library(manifest=manifest("sub/c.jar")),
+                 "lib/b.jar": library(manifest=manifest("./sub/c.jar")),
+                 "lib/sub/c.jar": packaged(("lot", 48)).getvalue()}
+        _, read = self.application(jar, files)
+        scripts = {}
+        rows = read(scripts=scripts, locations=LOCATIONS)
+        self.assertEqual([r["version"] for r in rows], ["47", "48"])
+        self.assertEqual(scripts["V48__fixture.sql"], b"SELECT 48;")
+        with patch.object(flyway, "inventory", side_effect=read):
+            pin = dict(version="48", checksum=flyway.flyway_checksum(b"SELECT 48;"))
+            binding = dict(locations=LOCATIONS, expectedTail=[pin])
+            self.assertEqual(flyway.reviewed_inventory({}, binding), rows)
+            pin["checksum"] += 1
+            with self.assertRaisesRegex(Held, "FLYWAY_INVENTORY_CHANGED"):
+                flyway.reviewed_inventory({}, binding)
+
+    def test_unsafe_reference_denied_before_lookup(self):
+        for ref in ("/app/lib/a.jar", "../a.jar", "lib/../a.jar", "lib//a.jar", r"lib\a.jar",
+                    "C:/a.jar", "file:/app/a.jar", "//host/a.jar", "https://host/a.jar",
+                    "%2e%2e/a.jar", "a.jar?x", "a.jar#x"):
+            jar = packaged(("migration", 1), manifest=manifest(ref))
+            _, read = self.application(jar, {})
+            with self.subTest(ref=ref), patch.object(flyway, "open_relative") as lookup:
+                with self.assertRaisesRegex(Held, "FLYWAY_INVENTORY_CHANGED"):
+                    read()
+                lookup.assert_not_called()
+
+    def test_missing_corrupt_or_cyclic_reference(self):
+        jar = packaged(("migration", 1), manifest=manifest("lib/a.jar"))
+        for files in ({}, {"lib/a.jar": b"broken"}, {"lib/a.jar": library(manifest=manifest("./a.jar"))},
+                      {"lib/a.jar": library(manifest=manifest("b.jar")),
+                       "lib/b.jar": library(manifest=manifest("a.jar"))}):
+            _, read = self.application(jar, files)
+            with self.subTest(keys=list(files)), self.assertRaises(Held):
+                read()
+
+    @unittest.skipUnless(os.name == "posix", "requires O_NOFOLLOW")
+    def test_symlink_in_directory_or_leaf_is_denied(self):
+        for name in ("lib", "lib/a.jar"):
+            jar = packaged(("migration", 1), manifest=manifest("lib/a.jar"))
+            app, read = self.application(jar, {"lib/a.jar": library()})
+            path = app / name
+            target = app.parent / "outside"
+            path.rename(target)
+            path.symlink_to(target)
+            with self.subTest(name=name), self.assertRaises(Held):
+                read()
+
+    def test_shared_limits_and_duplicate_across_referenced_archives(self):
+        jar = packaged(("migration", 1), manifest=manifest("a.jar"))
+        a = library("A" * 250, manifest=manifest("b.jar"))
+        b = library("B" * 250)
+        _, read = self.application(jar, {"a.jar": a, "b.jar": b})
+        with patch.object(flyway, "MAX_JAR_BYTES", len(a) + len(b) - 1), self.assertRaisesRegex(
+                Held, "FLYWAY_JAR_UNPROVEN"):
+            read()
+        for paths, reason in ((["db/migration/V01__duplicate.sql"], "DUPLICATE_MIGRATION_VERSION_DENIED"),
+                              ([f"db/migration/V{i}__x.sql" for i in range(2, 258)],
+                               "BOUNDED_PACKAGED_MIGRATIONS_REQUIRED")):
+            _, read = self.application(jar, {"a.jar": library(*paths)})
+            with self.assertRaisesRegex(Held, reason):
+                read()
+
+    def test_sql_byte_limit_includes_referenced_scripts_before_decompression(self):
+        jar = packaged(("migration", 1), manifest=manifest("extra.jar"))
+        extra = BytesIO()
+        with zipfile.ZipFile(extra, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("db/migration/V2__large.sql", b" " * (8 << 20))
+        _, read = self.application(jar, {"extra.jar": extra.getvalue()})
+        with self.assertRaisesRegex(Held, "BOUNDED_PACKAGED_MIGRATIONS_REQUIRED"):
+            read()
+
     def test_dependency_blocks_review_before_signal(self):
         jar = packaged(("migration", 47), ("lot", 48), ("lot", 49),
                        libraries=[("clean.jar", library("other/Class.class")),
@@ -146,15 +270,20 @@ class MigrationPlan(unittest.TestCase):
 
     def test_manifest_class_path_blocks_review_before_signal(self):
         jar = packaged(("migration", 47), ("lot", 48), ("lot", 49),
-                       manifest=b"Manifest-Version: 1.0\r\nClass-Path: extra.jar\r\n\r\n")
-        self.assert_blocked_before_signal(jar)
+                       manifest=manifest("extra.jar"))
+        _, read = self.application(jar, {"extra.jar": library("db/lot/V50__extra.sql")})
+        self.assertEqual([r["version"] for r in read(locations=LOCATIONS)], ["47", "48", "49", "50"])
+        self.assert_blocked_before_signal(jar, read)
 
-    def assert_blocked_before_signal(self, jar):
+    def assert_blocked_before_signal(self, jar, read=None):
         with fixture("udp") as (p, rt, _, history):
             history[:] = flyway.java_migrations(packaged(("migration", 47)))
-            p["migration"]["flyway"].update(locations=LOCATIONS)
+            binding = p["migration"]["flyway"]
+            binding.update(locations=LOCATIONS)
+            if read is not None:
+                binding["expectedTail"] = [{"version": str(v)} for v in (47, 48, 49)]
             p.update(envAllowlist=DELTA["envAllowlist"], configDelta=DELTA["configDelta"])
-            flyway.inventory.side_effect = lambda doc, **kw: flyway.java_migrations(jar, **kw)
+            flyway.inventory.side_effect = read or (lambda doc, **kw: flyway.java_migrations(jar, **kw))
             stamp = operation.plan(p, rt)["planSha256"]
             result = operation.apply(p, stamp, rt)
             self.assertEqual(result["status"], "HELD")
@@ -169,6 +298,9 @@ class MigrationPlan(unittest.TestCase):
             jar = packaged(("migration", 1), libraries=[("lib.jar", dependency)])
             with self.subTest(newline=newline), self.assertRaisesRegex(Held, "FLYWAY_INVENTORY_CHANGED"):
                 flyway.java_migrations(jar)
+            jar = packaged(("migration", 1), libraries=[("lib.jar", dependency),
+                           ("extra.jar", library("db/migration/V2__extra.sql"))])
+            self.assertEqual([r["version"] for r in flyway.java_migrations(jar)], ["1", "2"])
 
     def test_empty_manifest_class_path_and_unrelated_attributes(self):
         manifest = b"Manifest-Version: 1.0\r\nClass-Path:   \r\nX-Class-Path: info\r\n\r\n"

@@ -1523,3 +1523,12 @@ raggiungeva `GATED` con `Class-Path: extra.jar`. Le [regressioni offline](../tes
 verificano ora il rifiuto dei riferimenti in ambiente e nel comando. Con il manifest
 esteso la prova si ferma in `HELD` prima del piano di migrazione e del segnale.
 Verificati anche i valori su più righe nei manifest delle dipendenze.
+
+## 13 dicembre 2026 · Sprint 05 · Task 76 · Manifest della fixture native
+
+Il run 49161638429 ha evidenziato il rifiuto del manifest costruito dalla
+[fixture JDBC](../tests/privileged_executor_fixture.sh). Le [prove offline](../tests/test_module_release_flyway.py)
+riproducono la lista di archivi in `lib/` e verificano l’inventario transitivo.
+Con `Class-Path: extra.jar` il lettore trova V50 e la review UDP respinge la
+sequenza difforme da V47–V49 prima del segnale. Restano da eseguire in CI le
+prove native con le dipendenze Maven e PostgreSQL.

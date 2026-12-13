@@ -7,8 +7,11 @@ alle due directory del JAR e alla sequenza V47 → V48 → V49.
 Verificati offline il piano, il controllo dei checksum e il ritorno simulato.
 Le [regressioni della review](../tests/test_module_release_flyway.py) confermano
 il rifiuto degli alias JVM con virgolette interne e dei riferimenti a file di opzioni
-in ambiente e nel comando. La review si ferma prima del segnale se una dipendenza
-aggiunge V50 in `db/lot` o un manifest dichiara un `Class-Path` non vuoto.
+in ambiente e nel comando. Dopo il fallimento di `native` nel run 49161638429,
+il lettore segue i riferimenti locali dei manifest. La simulazione di `flyway.jar`
+con `lib/*.jar` elencati su più righe passa. La review si ferma prima del segnale
+se `extra.jar` aggiunge V50 in `db/lot`. Resta da confermare in CI l’esito di
+`native` per Semantic, Ingestion e UDP.
 Per il rilascio integrare il frammento nel profilo privato e verificare
 [storia e vista per replica](OUF_ROW_MODEL_PROFILES.md#flyway-per-il-candidato-udp).
 Nessuna migrazione eseguita sul sito.

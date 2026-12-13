@@ -10,7 +10,7 @@
     "status": "OFFLINE_SYNTHETIC_PASS",
     "binding": "profiles/row-model/udp-module-release.json",
     "tests": "tests/test_module_release_flyway.py",
-    "scope": "JAR sintetico, storia simulata V47-V49 e ritorno. Rifiutati gli alias JVM con virgolette interne e i riferimenti a file di opzioni in ambiente e nel comando. V50 in una dipendenza o Class-Path non vuoto nel manifest bloccano la review prima del segnale. Nessuna verifica sul sito."
+    "scope": "JAR sintetico, storia simulata V47-V49 e ritorno. Rifiutati gli alias JVM con virgolette interne e i riferimenti a file di opzioni in ambiente e nel comando. Accettato il Class-Path locale su più righe della fixture simulata. Inventariata V50 in extra.jar e bloccata dalla review prima del segnale. Dopo il run 49161638429 resta da ripetere native in CI. Nessuna verifica sul sito."
   },
   "semanticD080": {
     "dateLocal": "2026-12-13",

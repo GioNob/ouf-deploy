@@ -7,7 +7,7 @@ import subprocess
 from urllib.parse import urlsplit
 import zipfile
 import zlib
-
+from contextlib import ExitStack
 from .contract import Held, digest, jar_name, matches, require
 
 
@@ -33,19 +33,19 @@ def flyway_checksum(raw):
     return value if value < 2**31 else value-2**32
 
 
-def java_migrations(jar, *, scripts=None, locations="classpath:db/migration"):
-    """Read migration bytes from the already verified packaged executable JAR."""
+def java_migrations(jar, *, scripts=None, locations="classpath:db/migration", source=None):
+    """Reconcile the executable and its manifest class path as one inventory."""
     rows = []
     with zipfile.ZipFile(jar) as archive:
-        roots, members = migration_members(archive, locations)
-        require(1 <= len(members) <= 256 and sum(m.file_size for m in members) <= 8388608,
-                'BOUNDED_PACKAGED_MIGRATIONS_REQUIRED')
-        for member in members:
+        inventory = MigrationInventory(locations)
+        inventory.collect(archive, source)
+        require(inventory.found == inventory.paths, 'BOUNDED_PACKAGED_MIGRATIONS_REQUIRED')
+        for member, payload in inventory.members:
             name = member.filename.split('/')[-1]
             match = re.fullmatch(r'V([0-9]+(?:[._][0-9]+)*)__([A-Za-z0-9_-]+)\.sql',name)
-            require(match is not None and member.filename.rpartition('/')[0] in roots,
+            require(match is not None,
                     'REPEATABLE_OR_CUSTOM_MIGRATION_REQUIRES_REVIEW')
-            raw = archive.read(member)
+            raw = archive.read(member) if payload is None else payload
             if scripts is not None:
                 scripts[name] = raw
             rows.append({'version':match[1].replace('_','.'),'script':name,'type':'SQL',
@@ -56,22 +56,22 @@ def java_migrations(jar, *, scripts=None, locations="classpath:db/migration"):
 
 
 def inventory(doc, *, scripts=None, locations="classpath:db/migration"):
-    # Resolve only fixed regular components in PID 1's pinned root. The gate has
-    # not yet exec'd Java. A symlink in the image must never select a host file.
-    flags = os.O_RDONLY | os.O_DIRECTORY
-    root = os.open(f"/proc/{doc['State']['Pid']}/root", flags)
-    try:
+    origin = jar_name(doc["Config"]["Cmd"])
+    with ExitStack() as stack:
+        flags = os.O_RDONLY | os.O_DIRECTORY
+        root = os.open(f"/proc/{doc['State']['Pid']}/root", flags)
+        stack.callback(os.close, root)
         app = os.open("app", flags | os.O_NOFOLLOW, dir_fd=root)
-        try:
-            fd = os.open(jar_name(doc["Config"]["Cmd"]), os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=app)
-        finally:
-            os.close(app)
-    finally:
-        os.close(root)
-    with os.fdopen(fd, "rb") as jar:
+        stack.callback(os.close, app)
+        fd = os.open(origin, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=app)
+
+        # Keep /app pinned until all manifest references have been read.
+        # The gate has not yet exec'd Java. Never follow links out of its root.
+        jar = stack.enter_context(os.fdopen(fd, "rb"))
+        source = (app, origin)
         info = os.fstat(fd)
         require(stat.S_ISREG(info.st_mode) and 0 < info.st_size <= MAX_JAR_BYTES, "FLYWAY_JAR_UNPROVEN")
-        return java_migrations(jar, scripts=scripts, locations=locations)
+        return java_migrations(jar, scripts=scripts, locations=locations, source=source)
 
 
 def canonical_property(name):
@@ -259,63 +259,146 @@ def location_keys(binding, env, values, predecessor):
     return {key}
 
 
-def check_manifest(archive, member):
+def manifest_references(archive, member, origin):
     # Only the main section affects the class path. Bound decompression even
     # for signed JARs with large per-entry sections after the first blank line.
-    try:
-        with archive.open(member) as stream:
-            data = stream.read(MAX_MANIFEST_MAIN_BYTES + 1)
-    except (zipfile.BadZipFile, OSError, RuntimeError, ValueError, EOFError, zlib.error):
-        raise Held("FLYWAY_JAR_UNPROVEN") from None
+    with archive.open(member) as stream:
+        data = stream.read(MAX_MANIFEST_MAIN_BYTES + 1)
     main, separator, _ = data.replace(b"\r\n", b"\n").replace(b"\r", b"\n").partition(b"\n\n")
     require(separator or len(data) <= MAX_MANIFEST_MAIN_BYTES, "FLYWAY_JAR_UNPROVEN")
     # The first space of a continuation line is not part of the value.
+    directory = origin[:origin.rfind("/") + 1]
+    references = set()
     for line in main.replace(b"\n ", b"").split(b"\n"):
         name, _, value = line.partition(b":")
-        require(name.lower() != b"class-path" or not value.strip(), "FLYWAY_INVENTORY_CHANGED")
-
-
-def reject_extra_resources(archive, prefixes):
-    """Only application classes may contribute files to reviewed locations."""
-    for member in archive.infolist():
-        if member.is_dir():
+        if name.lower() != b"class-path":
             continue
-        path = member.filename
-        require(not path.startswith(prefixes), "FLYWAY_INVENTORY_CHANGED")
-        if path.upper() == "META-INF/MANIFEST.MF":
-            check_manifest(archive, member)
-        # A multi-release JAR can also expose the unversioned resource name.
-        if path.startswith("META-INF/versions/"):
-            logical = re.sub(r"^META-INF/versions/[0-9]+/", "", path)
-            require(not logical.startswith(prefixes), "FLYWAY_INVENTORY_CHANGED")
+        for token in value.split():
+            # Only literal relative URL paths. No scheme, authority, escapes,
+            # traversal, query or fragment. Canonicalize ./ before cycle checks.
+            parts = token.split(b"/")
+            require(all(re.fullmatch(rb"[A-Za-z0-9._+~-]+", p) and p != b".." for p in parts)
+                    and parts[-1] != b".", "FLYWAY_INVENTORY_CHANGED")
+            relative = "/".join(p.decode("ascii") for p in parts if p != b".")
+            references.add(directory + relative)
+    return references
 
 
-def check_classpath(archive, roots):
-    prefixes = tuple(root + "/" for root in roots)
-    reject_extra_resources(archive, prefixes)
-    # Spring Boot exposes the libraries themselves, not arbitrary archives
-    # inside them. Read their directories without extracting resource bodies.
-    remaining = MAX_JAR_BYTES
-    for member in archive.infolist():
-        if member.is_dir() or not member.filename.startswith("BOOT-INF/lib/"):
-            continue
-        remaining -= member.file_size
-        require(remaining >= 0, "FLYWAY_JAR_UNPROVEN")
+def open_relative(app, name):
+    """Walk validated components under the pinned application, never a host path."""
+    directory = app
+    try:
+        *folders, leaf = name.split("/")
+        for folder in folders:
+            child = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+            if directory != app:
+                os.close(directory)
+            directory = child
+        fd = os.open(leaf, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=directory)
+        return os.fdopen(fd, "rb")
+    finally:
+        if directory != app:
+            os.close(directory)
+
+
+def check_cycles(graph):
+    from graphlib import CycleError, TopologicalSorter
+    try:
+        TopologicalSorter(graph).prepare()
+    except CycleError:
+        raise Held("FLYWAY_INVENTORY_CHANGED") from None
+
+
+class MigrationInventory:
+    """Share script and archive budgets across the entire class path."""
+
+    def __init__(self, locations):
+        self.paths = classpath_roots(locations)
+        self.roots = {path: path for path in self.paths}
+        self.roots.update({"BOOT-INF/classes/" + path: path for path in self.paths})
+        self.prefixes = tuple(root + "/" for root in self.roots)
+        self.plain = tuple(path + "/" for path in self.paths)
+        self.found = set()
+        self.members = []
+        self.sql_bytes = 0
+        self.remaining = MAX_JAR_BYTES
+
+    def scan(self, archive, origin, *, executable=False):
+        references = set()
+        for member in archive.infolist():
+            if member.is_dir():
+                continue
+            path = member.filename
+            if path.upper() == "META-INF/MANIFEST.MF":
+                references.update(manifest_references(archive, member, origin))
+            if path.startswith("META-INF/versions/"):
+                logical = re.sub(r"^META-INF/versions/[0-9]+/", "", path)
+                require(not logical.startswith(self.prefixes), "FLYWAY_INVENTORY_CHANGED")
+            if not path.startswith(self.prefixes):
+                continue
+            require(not (executable and path.startswith(self.plain)), "FLYWAY_INVENTORY_CHANGED")
+            parent = path.rpartition("/")[0]
+            require(parent in self.roots, "FLYWAY_INVENTORY_CHANGED")
+            self.found.add(self.roots[parent])
+            self.sql_bytes += member.file_size
+            require(len(self.members) < 256 and self.sql_bytes <= 8388608, "BOUNDED_PACKAGED_MIGRATIONS_REQUIRED")
+            # Libraries close immediately. Defer executable reads to the legacy
+            # reader, preserving its I/O diagnostics for unchanged releases.
+            self.members.append((member, None if executable else archive.read(member)))
+        return references
+
+    def dependency(self, stream, size, name):
+        self.remaining -= size
+        require(size > 0 and self.remaining >= 0, "FLYWAY_JAR_UNPROVEN")
+        with zipfile.ZipFile(stream) as archive:
+            return self.scan(archive, name)
+
+    def boot_libraries(self, archive):
+        # A nested JAR's siblings live in the enclosing ZIP, not on disk.
+        graph = {}
+        referenced = set()
+        contributors = set()
+        for member in archive.infolist():
+            name = member.filename
+            if member.is_dir() or not name.startswith("BOOT-INF/lib/"):
+                continue
+            require(name not in graph, "FLYWAY_INVENTORY_CHANGED")
+            before = len(self.members)
+            with archive.open(member) as stream:
+                graph[name] = self.dependency(stream, member.file_size, name)
+            referenced.update(graph[name])
+            if len(self.members) != before:
+                contributors.add(name)
+        # Retain the existing prohibition on implicit extra Boot resources.
+        require(contributors <= referenced <= graph.keys(), "FLYWAY_INVENTORY_CHANGED")
+        if referenced:
+            check_cycles(graph)
+
+    def collect(self, archive, source):
         try:
-            with archive.open(member) as stream, zipfile.ZipFile(stream) as dependency:
-                reject_extra_resources(dependency, prefixes)
+            with ExitStack() as stack:
+                filename = archive.filename if isinstance(archive.filename, str) else ""
+                app, origin = source or (None, os.path.basename(filename))
+                pending = self.scan(archive, origin, executable=True)
+                self.boot_libraries(archive)
+                if not pending:
+                    return
+                if app is None:
+                    require(filename and hasattr(os, "O_NOFOLLOW"), "FLYWAY_INVENTORY_CHANGED")
+                    app = os.open(os.path.dirname(filename) or ".", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                    stack.callback(os.close, app)
+                require(origin not in pending, "FLYWAY_INVENTORY_CHANGED")
+                graph = {origin: pending.copy()}
+                while pending:
+                    name = pending.pop()
+                    with open_relative(app, name) as stream:
+                        info = os.fstat(stream.fileno())
+                        require(stat.S_ISREG(info.st_mode), "FLYWAY_JAR_UNPROVEN")
+                        graph[name] = self.dependency(stream, info.st_size, name)
+                    pending.update(graph[name] - graph.keys())
+                check_cycles(graph)
         except (zipfile.BadZipFile, OSError, RuntimeError, ValueError, EOFError, zlib.error):
             raise Held("FLYWAY_JAR_UNPROVEN") from None
-
-
-def migration_members(archive, locations):
-    paths = classpath_roots(locations)
-    check_classpath(archive, paths)
-    roots = {"BOOT-INF/classes/" + path for path in paths}
-    prefixes = tuple(root + "/" for root in roots)
-    members = [m for m in archive.infolist() if not m.is_dir() and m.filename.startswith(prefixes)]
-    require(roots <= {m.filename.rpartition("/")[0] for m in members}, "BOUNDED_PACKAGED_MIGRATIONS_REQUIRED")
-    return roots, members
 
 
 def version_key(version):
