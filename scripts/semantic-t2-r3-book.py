@@ -13,7 +13,7 @@ from types import SimpleNamespace
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from tools.privileged_executor.semantic_t2_install_books import (
-    LEGACY_EXCLUDED, ROW_SITE, STEP_A, STEP_B, qualification, row_commitment, verify_closed_forward)
+    LEGACY_EXCLUDED, ROW_SITE, STEP_B, qualification, row_commitment, verify_activation_source)
 from tools.semantic_authority_mandates import mandates as M
 from tools.semantic_provider_r3 import compose as C, install_common as I
 from tools.semantic_provider_r3 import semantic_identity_v25 as S, semantic_t2 as T2
@@ -245,12 +245,9 @@ def adoption_step(root, previous, current, evidence, old_docs, new_docs, setting
 
 def verified_a(reader, site, base, native):
     """Recheck the original A closure even when a later run owns the current pointer."""
-    model = site['rowModel']
-    row_commitment(model, C.require)
     pin = site['closedA']
     path = Path(pin['path'])
-    C.require(model['roles'] == STEP_B and base['sequence'] == model['origin']
-              and path.name == 'closed-forward', ISSUANCE)
+    C.require(base['sequence'] == site['rowModel']['origin'], ISSUANCE)
 
     def document(source):
         if source == path:
@@ -258,18 +255,7 @@ def verified_a(reader, site, base, native):
         raw, _ = native.custody(source, 0o600)
         return C.document(reader.read(source, C.sha(raw)))
 
-    plan, stage = verify_closed_forward(path.parent.parent, path.parent.name, pin['sha256'],
-                                        C.sha(C.canonical(base)), model['origin'], document, C.require,
-                                        require_a=True)
-    prior = plan['rowModel']
-    row_commitment(prior, C.require)
-    C.require(prior['roles'] == STEP_A and plan['head'] == prior['origin']
-              and plan['sequence'] == prior['forward'] == model['origin']
-              and plan['old'] != site['originalCid'] == stage['cid']
-              and stage['profile']['image'] == prior['targetImage'] == model['sourceImage']
-              and stage['profile']['configurationSha256'] == model['sourceSha256']
-              and prior['ciSha256'] == model['ciSha256'] and prior['archiveSha256'] == model['archiveSha256']
-              and prior['present'] == model['present'], ISSUANCE)
+    verify_activation_source(site, C.sha(C.canonical(base)), document, C.require)
 
 
 def adoption(args, site, reader, index, base, settings):

@@ -14,7 +14,7 @@ from runbooks import Books, SUCCESS, origin_preflight, quota_transition, stop, s
 from semantic import (Engine, allocated_profile, backend_endpoint, check_compatibility, configuration,
                       dns_owners, installation_dns, never_started, original_networking, prepare,
                       profile_template, review_batch_enabled, row_model, row_projection, signal_once)
-from semantic_t2_install_books import ROW_SITE, ROW_DRIFT, STEP_B, row_candidate, row_commitment, row_environment, row_origin
+from semantic_t2_install_books import ROW_SITE, ROW_DRIFT, row_candidate, row_commitment, row_environment, row_origin
 from semantic_identity_v25 import semantic_configuration, semantic_observe, semantic_profile
 import store
 import semantic_database as database
@@ -810,7 +810,7 @@ class Cutover:
                 need(prior_migrations == inventory(spec["predecessorMigrations"]), "PREDECESSOR_MIGRATIONS_CHANGED")
                 baseline = next_release_fields(self.cfg, version, spec, predecessor, adopted)
                 if model is not None:
-                    check_row_origin(self.cfg, baseline, archive, old, predecessor, spec, adopted)
+                    check_row_origin(self, baseline, archive, old, predecessor, spec, adopted)
             binding = installation_dns(self.cfg)
             options = semantic_create_options(self, binding)
             if model is not None:
@@ -864,7 +864,7 @@ class Cutover:
             frame = {**{k: first[k] for k in ("request", "networks", "old", "original")},
                      "source": source, "previous": allocated_profile(first, source), "target": first["original"]}
             if "rowModel" in first:
-                need(version in (first["rowModel"]["origin"], first["rowModel"]["forward"]), ROW_DRIFT)
+                check_row_transition(self, first["rowModel"], first["old"], version)
                 frame.update(rowModel=first["rowModel"], rowDatabase=first["rowDatabase"])
                 database.verify(database.Database(self.cfg), first["rowDatabase"])
             frame["forwardOwner"] = self.pointer("forward")
@@ -1024,8 +1024,8 @@ class Cutover:
                 check_compatibility(self.cfg, old, installation_dns(self.cfg))
             if image is None:
                 self.image_binding(request, target)
-        if self.forward and "rowModel" in plan:
-            check_row_preparation(self.cfg, plan["rowModel"])
+        if row_model(self.cfg) is not None:
+            need("rowModel" in plan, ROW_DRIFT)
         name = (self.retained_name if self.forward else self.cfg["failedName"])
         need(self.engine.inspect(name, True) is None, "RETENTION_NAME_DRIFT")
         rows = self.queue.snapshot()
@@ -1042,14 +1042,14 @@ class Cutover:
             current = self.dns_before_stop(self.engine.inspect(plan["source"]), plan["previous"],
                                            stable=frozen["stable"], scope=frozen["scope"])
             need({**current, "originalStable": frozen["originalStable"]} == frozen, "SEMANTIC_DNS_CENSUS_DRIFT")
-        if self.forward:
-            failed = self.archived_failure()
-            need(failed == plan.get("archivedFailure"), "ARCHIVED_CID_DRIFT")
-            if failed:
-                self.log.effect("remove-archived", {"cid": failed, "parent": digest(plan)},
-                                lambda: self.engine.remove_stopped(failed, self.cfg["failedName"]))
-        else:
-            self.retained(self.original())
+        failed = check_retention(self, plan)
+        # Last read-only gate before cleanup, owner publication and the initial stop.
+        if "rowModel" in plan:
+            check_row_transition(self, plan["rowModel"], plan["old"], version, plan["sequence"])
+        if failed:
+            removal = {"cid": failed, "parent": digest(plan)}
+            self.log.effect("remove-archived", removal,
+                            lambda: self.engine.remove_stopped(failed, self.cfg["failedName"]))
         self.publish(plan, replace)
         if plan["stop"]:
             def record(n, row):
@@ -3227,8 +3227,8 @@ def semantic_review_plan(cfg):
     return {"reviewBatch": {"enabled": value is True, "configured": value is not None}}
 
 
-def check_row_origin(cfg, fields, archive, old, predecessor, spec, adopted):
-    base = cfg["semanticT2Base"]
+def check_row_origin(self, fields, archive, old, predecessor, spec, adopted):
+    cfg, base = self.cfg, self.cfg["semanticT2Base"]
     origin = max(map(int, base["releases"]))
     release = base["releases"].get(str(origin))
     check_row_history(base, origin, release, archive, adopted)
@@ -3242,7 +3242,7 @@ def check_row_origin(cfg, fields, archive, old, predecessor, spec, adopted):
          and model["sourceSha256"] == semantic_configuration(old), ROW_DRIFT)
     row_candidate(model, spec, need)
     row_origin(model, predecessor, spec, need)
-    check_row_preparation(cfg, model)
+    check_row_transition(self, model, old["Id"], origin)
     fields.update(rowModel=model, rowDatabase=row_database(cfg, old, predecessor["migrations"]), predecessorImage=predecessor)
 
 
@@ -3315,28 +3315,68 @@ def verify_gate_release(self, plan, deadline):
     permit(self.queue.snapshot(deadline=deadline), self.req["queue"], plan["queue"])
 
 
-def check_row_preparation(cfg, model):
-    """Reproduce the canonical v5 stamp before either stop."""
+def check_retention(self, plan):
+    if not self.forward:
+        self.retained(self.original())
+        return None
+    failed = self.archived_failure()
+    need(failed == plan.get("archivedFailure"), "ARCHIVED_CID_DRIFT")
+    return failed
+
+
+def row_evidence(path):
+    """Match the book's canonical JSON (with at most one final LF) on private A2 files."""
     from mandate import canonical
+    raw = trusted(path, private=True).read_bytes()
+    need(0 < len(raw) <= 8388608, ROW_DRIFT)
+    value = json.loads(raw)
+    need(isinstance(value, dict) and canonical(value) == raw.removesuffix(b"\n"), ROW_DRIFT)
+    return value
+
+
+def check_row_transition(self, model, old, head, sequence=None):
+    """Use the same role and evidence checks at plan and immediately before cutover."""
+    from mandate import canonical
+    from semantic_t2_install_books import STEP_A, STEP_B, verify_activation_source
+    cfg = self.cfg
+    row_commitment(model, need)
+    role = model["roles"][self.req["direction"]]
     base = cfg["semanticT2Base"]
     origin = model["origin"]
-    binding = base["releases"][str(origin)]["site"]
+    # A return before issuance restores the predecessor without signing a new entry.
+    if role in (STEP_A["forward"], STEP_B["forward"]):
+        need(head == origin, ROW_DRIFT)
+        expected = model["forward"]
+    else:
+        need(role in (STEP_A["return"], STEP_B["return"]) and head in (origin, model["forward"]), ROW_DRIFT)
+        expected = origin if head == origin else model["return"]
+    need(sequence is None or sequence == expected, ROW_DRIFT)
     try:
+        release = base["releases"][str(origin)]
+        binding = release["site"]
         site = read(store.bound(binding))
         auth = site["baseAuthorization"]
         need(site["schema"] == ROW_SITE and site["rowModel"] == model
+             and site["originalCid"] == old and release["rowRoles"] == model["roles"]
              and Path(auth["path"]) == Path(cfg["installRoot"]) / "authorization" / f"{origin}.json", ROW_DRIFT)
         original = read(store.bound(auth))
         need(original["sequence"] == origin and original["decision"] == "OPERATE", ROW_DRIFT)
         proof = base[f"retiredReturn{origin + 1}"]
         need(auth["sha256"] == proof["authorizationSha256"], ROW_DRIFT)
-        if model["roles"] == STEP_B:
+        if role == STEP_A["forward"]:
+            check_row_history(base, origin, release, self.completed_forward(), None)
+        if role in (STEP_B["forward"], STEP_B["return"]):
             manifest = trusted(Path(site["custody"]) / "ontopia-manifest.json", private=True)
+            path = store.bound(site["closedA"])
             need(hashlib.sha256(manifest.read_bytes()).hexdigest() == model["ontopia"]["manifestSha256"]
                  and site["baseInputs"] == proof["inputs"]
                  and original["supersedes"] == base[f"retiredReturn{origin}"]["authorizationSha256"]
                  and site["closedA"]["sha256"] == proof["completedForwardSha256"]
-                 and digest(read(store.bound(site["closedA"]))) == site["closedA"]["sha256"], ROW_DRIFT)
+                 and path.parent.parent == self.root, ROW_DRIFT)
+            if role == STEP_B["forward"]:
+                need(read(self.root / "completed-forward") == {
+                    "run": path.parent.name, "archive": proof["completedForwardSha256"]}, ROW_DRIFT)
+            verify_activation_source(site, digest(original), row_evidence, need)
         stamp = {"siteSha256": binding["sha256"], "originSha256": digest(original), "rowModel": model}
         prepared = trusted(Path(site["custody"]) / "origin.json", private=True)
         expected = canonical(stamp)
@@ -3349,7 +3389,7 @@ def check_row_preparation(cfg, model):
 
         before = identity()
         need(prepared.read_bytes() == expected and identity() == before, ROW_DRIFT)
-    except (OSError, KeyError, TypeError, ValueError):
+    except (Held, OSError, KeyError, TypeError, ValueError):
         raise Held(ROW_DRIFT) from None
 
 

@@ -10,6 +10,11 @@ il percorso. Con A verificata, il custode può riassegnare la 47 ancora
 libera a B. B attiva tripla e mirror sulla stessa immagine. Solo in caso
 di ritorno da B si firma la 48 per riavviare il CID di A con ENV della 45.
 
+Review 77c/d · [Controlli prima dello stop](design/SEMANTIC_ROW_MODEL_SWITCHES.md#controlli-prima-dello-stop).
+A2 verifica i prerequisiti del ruolo al piano e in apply. Per B rilegge
+anche la firma e il claim del run emittente di A, inclusi i casi in cui
+un retry ha concluso lo start in un altro run.
+
 Prove offline. Nessun apply. Restare sulla 45 fino ai pin CI task 80,
 alle qualifiche incluse le due D-080 su V32, alla review Deploy e alle
 approvazioni D-072.

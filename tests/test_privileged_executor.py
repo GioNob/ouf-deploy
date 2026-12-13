@@ -281,9 +281,10 @@ class Protocol(unittest.TestCase):
         base = dict(releases={"45": {"site": {}, "rowRoles": STEP_A}}, retiredReturn46={"completedForwardSha256": mandate.digest(archive)})
         cfg = dict(semanticT2Base=base, semantic=dict(rowModel=model["after"]))
         site = dict(schema=pipeline.ROW_SITE, rowModel=model, originalCid=old["Id"], image=candidate["imageId"])
-        with (patch.object(pipeline, "check_row_preparation"), patch.object(store, "bound"),
+        cutover = Mock(cfg=cfg)
+        with (patch.object(pipeline, "check_row_transition"), patch.object(store, "bound"),
               patch.object(pipeline, "read", return_value=site), patch.object(pipeline, "row_database") as review):
-            pipeline.check_row_origin(cfg, fields, archive, old, predecessor, spec, None)
+            pipeline.check_row_origin(cutover, fields, archive, old, predecessor, spec, None)
             review.reset_mock()
             for obj, change in ((site, {"image": old["Image"]}), (model, {"targetImage": "latest"}),
                                 (model, {"sourceArchiveSha256": "f"*64}), (candidate, {"zipSha256": "3"*64}),
@@ -292,7 +293,7 @@ class Protocol(unittest.TestCase):
                                 (model, {"sourceSha256": "3"*64}), (model, {"targetSha256": model["sourceSha256"]}),
                                 (model, {"present": on}), (archive, {"head": 47})):
                 with patch.dict(obj, change), self.assertRaises(mandate.Held):
-                    pipeline.check_row_origin(cfg, fields, archive, old, predecessor, spec, None)
+                    pipeline.check_row_origin(cutover, fields, archive, old, predecessor, spec, None)
             review.assert_not_called()
 
     def test_row_model_closed_profile(self):
@@ -1337,6 +1338,76 @@ class RoundTrip(unittest.TestCase):
     def test_row_model_b_round_trip_after_verified_a(self):
         self.round_trip(signed=True, migrations=[], source_sequence=46, backend_dns=True)
 
+    def test_row_model_b_requires_original_claim_before_admission(self):
+        def exercise(f):
+            c, _, _ = f.make_cutover("105", "forward", f.new, True)
+            (f.root / "100" / "issue.claim").unlink()
+            with self.assertRaisesRegex(mandate.Held, "ROW_MODEL"):
+                c.execute("review-plan")
+            f.admission.assert_not_called()
+            self.assertEqual(f.counts, [])
+        self.round_trip(signed=True, migrations=[], source_sequence=46, exercise=exercise)
+
+    def test_row_model_a_rechecks_completed_origin_before_stop(self):
+        def exercise(f):
+            c, _, _ = f.make_cutover("105", "forward", f.new, True)
+            first = c.execute("review-plan")
+            path = f.root / "100" / "closed-forward"
+            changed = dict(store.read(path), result="9"*64)
+            store.save(path, changed, replace=True)
+            store.save(f.root / "completed-forward", dict(run="100", archive=mandate.digest(changed)), replace=True)
+            c.req.update(phase="apply", digest=first["digest"])
+            with self.assertRaisesRegex(mandate.Held, "ROW_MODEL"):
+                c.execute("review-apply")
+            self.assertFalse((f.root / "forward").exists())
+            self.assertEqual(f.counts, [])
+        self.round_trip(signed=True, migrations=[], source_sequence=45, exercise=exercise)
+
+    def test_row_model_b_rechecks_a_after_last_queue_read_before_stop(self):
+        def exercise(f):
+            c, _, _ = f.make_cutover("105", "forward", f.new, True)
+            first = c.execute("review-plan")
+
+            def drift():
+                mutate(f.root / "100" / name)
+                return []
+
+            c.queue.snapshot.side_effect = drift
+            c.req.update(phase="apply", digest=first["digest"])
+            with self.assertRaisesRegex(mandate.Held, "ROW_MODEL"):
+                c.execute("review-apply")
+            self.assertFalse((f.root / "forward").exists())
+            self.assertFalse((f.root / "forward-stage").exists())
+            self.assertFalse((c.path / "stop.claim").exists())
+            self.assertEqual(f.counts, [])
+
+        def wrong_run(path):
+            review = store.read(path)
+            review["request"]["run"] = "101"
+            store.save(path, review, replace=True)
+
+        for case, name, mutate in (
+                ("lost", "issue.claim", Path.unlink),
+                ("altered", "issue.claim", lambda p: store.save(p, dict(store.read(p), parent="9"*64), replace=True)),
+                ("noncanonical", "issue.claim", lambda p: p.write_bytes(b" " + p.read_bytes())),
+                ("foreign", "sign.review", wrong_run)):
+            with self.subTest(case=case):
+                self.round_trip(signed=True, migrations=[], source_sequence=46, exercise=exercise)
+
+    def test_row_model_b_return_rechecks_pinned_a_before_stop(self):
+        def exercise(f):
+            f.scenario("105", "forward", 47, f.new, release_next=True)
+            c, _, _ = f.make_cutover("106", "return", f.old, True)
+            first = c.execute("review-plan")
+            before = f.counts.copy()
+            (f.root / "100" / "issue.claim").unlink()
+            c.req.update(phase="apply", digest=first["digest"])
+            with self.assertRaisesRegex(mandate.Held, "ROW_MODEL"):
+                c.execute("review-apply")
+            self.assertFalse((f.root / "return").exists())
+            self.assertEqual(f.counts, before)
+        self.round_trip(signed=True, migrations=[], source_sequence=46, exercise=exercise)
+
     def test_row_model_b_rechecks_manifest_before_stop(self):
         def exercise(f):
             c, _, _ = f.make_cutover("105", "forward", f.new, True)
@@ -2120,6 +2191,10 @@ class RoundTrip(unittest.TestCase):
                     payload = {"sequence": source_sequence, "decision": "OPERATE"}
                     extra = {}
                     if source_sequence == 46:
+                        prior = dict(model, sourceImage="sha256:" + "6"*64, sourceSha256="4"*64,
+                                     targetSha256=original["configurationSha256"])
+                        intent = dict(run=baseline.name, direction="forward", attempt="1", release="next", queue="empty")
+                        previous_plan.update(head=45, sequence=46, old="1"*64, rowModel=prior, intent=mandate.digest(intent))
                         manifest = {"snapshot": "fixture"}
                         store.save(root / "ontopia-manifest.json", manifest)
                         mirror = dict(snapshotDirectory="/fixture/snapshot", manifestSha256=mandate.digest(manifest))
@@ -2155,11 +2230,19 @@ class RoundTrip(unittest.TestCase):
                     cfg["semanticT2Base"] = {"releases": {"44": {}, "45": {"site": binding, "rowRoles": STEP_A}},
                                              "retiredReturn46": {"authorizationSha256": auth_hash, "completedForwardSha256": None}}
                 store.save(baseline / "plan", previous_plan)
-                store.save(baseline / "stage", {"cid": old_id, "profile": original})
+                stage = {"cid": old_id, "profile": original}
                 completed = {"head": source_sequence, "pointers": {
                     "forward": {"run": baseline.name, "plan": mandate.digest(previous_plan)},
                     "forward-stage": {"run": baseline.name}}}
                 if source_sequence == 46:
+                    approved, stamp = mandate.digest(previous_plan), "7"*64
+                    stage.update(parent=approved, issue=dict(planSha256=stamp, payload=payload, payloadSha256=auth_hash))
+                    store.save(baseline / "apply.review", {"request": dict(intent, phase="apply", digest=approved)})
+                    store.save(baseline / "sign.review", {"request": dict(intent, phase="sign", digest=stamp)})
+                    store.save(baseline / "issue.claim", dict(parent=mandate.digest(stage), plan=stamp))
+                    result = dict(worker="on", readiness="UP", ingress="VERIFIED", probe="C_PROBE_PASSED")
+                    store.save(baseline / "result", result)
+                    completed["result"] = mandate.digest(result)
                     extra["closedA"]["sha256"] = mandate.digest(completed)
                     store.save(site, {**store.read(site), **extra}, replace=True)
                     binding["sha256"] = mandate.digest(store.read(site))
@@ -2167,6 +2250,7 @@ class RoundTrip(unittest.TestCase):
                     cfg["semanticT2Base"] = dict(releases={"45": {"rowRoles": STEP_A}, "46": {"site": binding, "rowRoles": STEP_B}},
                         retiredReturn46=dict(authorizationSha256=payload["supersedes"]),
                         retiredReturn47=dict(authorizationSha256=auth_hash, inputs=inputs_a, completedForwardSha256=mandate.digest(completed)))
+                store.save(baseline / "stage", stage)
                 store.save(baseline / "closed-forward", completed)
                 store.save(root / "completed-forward", {"run": baseline.name, "archive": mandate.digest(completed)})
                 cfg["nextSuccessorImage"] = cfg.pop("successorImage")

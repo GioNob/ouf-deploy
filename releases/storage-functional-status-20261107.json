@@ -10,6 +10,11 @@
     "status": "OFFLINE_ONLY",
     "document": "docs/design/SEMANTIC_ROW_MODEL_SWITCHES.md",
     "supersedes": "semanticT2D139",
+    "transitionChecks": {
+      "phases": ["plan", "applyBeforeStop"],
+      "activationSource": "PINNED_FORWARD_A",
+      "issuingRunEvidence": ["plan", "apply.review", "stage", "sign.review", "issue.claim"]
+    },
     "task80Ci": "PENDING",
     "sequence": "LAST_SIGNED_PLUS_ONE",
     "forward-A": {"from": 45, "sequence": 46, "rowModel": "000", "mirror": false},

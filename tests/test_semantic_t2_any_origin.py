@@ -628,7 +628,11 @@ class AnyOrigin(unittest.TestCase):
                       sourceCiSha256=model["ciSha256"], sourceArchiveSha256=model["archiveSha256"],
                       after=dict.fromkeys(off, True), ontopia=dict(snapshotDirectory="/fixture", manifestSha256="a"*64))
         result = dict(worker="on", readiness="UP", ingress="VERIFIED", probe="C_PROBE_PASSED")
-        plan = dict(head=45, sequence=46, old="1"*64, rowModel=model)
+        intent = dict(run="12", direction="forward", attempt="1", release="next", queue="empty")
+        plan = dict(head=45, sequence=46, old="1"*64, rowModel=model,
+                    intent=C.sha(C.canonical(dict(intent, run="11"))))
+        resumed = dict(plan, intent=C.sha(C.canonical(intent)), resume=dict(origin="11"))
+        approved = C.sha(C.canonical(resumed))
         closure = dict(head=46, result=C.sha(C.canonical(result)), pointers={
             "forward": dict(run="11", plan=C.sha(C.canonical(plan))), "forward-stage": dict(run="12")})
         # Neither the role nor the permitted image delta depends on the sequence.
@@ -641,12 +645,14 @@ class AnyOrigin(unittest.TestCase):
         site = dict(rowModel=second, originalCid="2"*64,
                     closedA=dict(path="state/12/closed-forward", sha256=C.sha(C.canonical(closure))))
         stamp = "7"*64
-        stage = dict(cid=site["originalCid"], profile=peer, issue=dict(planSha256=stamp, payload=auth,
+        stage = dict(parent=approved, cid=site["originalCid"], profile=peer, issue=dict(planSha256=stamp, payload=auth,
                      payloadSha256=C.sha(issued["authorization"])))
-        review = {"request": {"digest": stamp}}
+        review = {"request": dict(intent, phase="sign", digest=stamp)}
+        applied = {"request": dict(intent, phase="apply", digest=approved)}
         claim = {"parent": C.sha(C.canonical(stage)), "plan": stamp}
-        documents = {"state/12/result": result, "state/11/plan": plan, "state/12/plan": plan,
-                     "state/12/stage": stage, "state/12/sign.review": review, "state/12/issue.claim": claim}
+        documents = {"state/12/result": result, "state/11/plan": plan, "state/12/plan": resumed,
+                     "state/12/stage": stage, "state/12/sign.review": review, "state/12/issue.claim": claim,
+                     "state/12/apply.review": applied}
 
         def custody(path, mode):
             self.assertEqual(mode, 0o600)
@@ -660,6 +666,18 @@ class AnyOrigin(unittest.TestCase):
         reader = SimpleNamespace(bound=lambda _: C.canonical(closure), read=read)
         native = SimpleNamespace(custody=custody)
         self.book["verified_a"](reader, site, auth, native)
+        # Keep the issue digest valid. A different mandate must never authorize this stage.
+        for edit in (dict(run="11"), dict(phase="apply"), dict(direction="return")):
+            with self.subTest(edit=edit), patch.dict(review["request"], edit), self.assertRaises(T2.A.OperationDenied):
+                self.book["verified_a"](reader, site, auth, native)
+        with (patch.dict(review["request"], queue="preserve"), patch.dict(applied["request"], queue="preserve"),
+              self.assertRaises(T2.A.OperationDenied)):
+            self.book["verified_a"](reader, site, auth, native)
+        with patch.dict(applied["request"], digest="0"*64), self.assertRaises(T2.A.OperationDenied):
+            self.book["verified_a"](reader, site, auth, native)
+        with patch.dict(stage, parent="0"*64), patch.dict(claim, parent=C.sha(C.canonical(stage))), \
+                self.assertRaises(T2.A.OperationDenied):
+            self.book["verified_a"](reader, site, auth, native)
         for obj, change in ((closure, dict(head=47)), (second, dict(ciSha256="9"*64)),
                             (claim, dict(parent="8"*64)), (review, dict(request={"digest": "9"*64})),
                             (site, dict(originalCid="3"*64))):

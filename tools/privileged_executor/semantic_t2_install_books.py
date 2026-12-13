@@ -464,11 +464,41 @@ def verify_closed_forward(state, closed_run, archive_hash, authorization_hash, n
                   and retry["cid"] == stage["cid"], HISTORY)
     issue = stage["issue"]
     stamp = issue["planSha256"]
+    request = document(issuing / "sign.review")["request"]
     check(isinstance(stamp, str) and re.fullmatch("[0-9a-f]{64}", stamp)
           and issue["payload"]["sequence"] == n and issue["payloadSha256"] == authorization_hash
-          and document(issuing / "sign.review")["request"]["digest"] == stamp
+          and request["digest"] == stamp
           and document(issuing / "issue.claim") == {"parent": digest(stage), "plan": stamp}, HISTORY)
+    if require_a:
+        # A gated resume has its own intent. A start retry keeps the original signature.
+        approved = stage_plan if issuing == stage_owner else document(issuing / "plan")
+        parent = digest(approved)
+        check(request.get("run") == issuing.name and request.get("phase") == "sign"
+              and request.get("direction") == "forward" and request.get("attempt") == "1"
+              and approved["intent"] == digest({k: v for k, v in request.items() if k not in ("phase", "digest")})
+              and approved["head"] == plan["head"] and approved["sequence"] == n
+              and approved["rowModel"] == plan["rowModel"] and approved["old"] == plan["old"]
+              and stage.get("parent") == parent, HISTORY)
+        check(document(issuing / "apply.review")["request"] == dict(request, phase="apply", digest=parent), HISTORY)
     return plan, stage
+
+
+def verify_activation_source(site, authorization_hash, document, check):
+    """Both B roles use the pinned A run, even after completed-forward advances to B."""
+    model, pin = site["rowModel"], site["closedA"]
+    row_commitment(model, check)
+    path = Path(pin["path"])
+    check(model["roles"] == STEP_B and path.name == "closed-forward", HISTORY)
+    plan, stage = verify_closed_forward(path.parent.parent, path.parent.name, pin["sha256"],
+                                        authorization_hash, model["origin"], document, check, require_a=True)
+    prior = plan["rowModel"]
+    row_commitment(prior, check)
+    check(plan["head"] == prior["origin"] and prior["forward"] == model["origin"]
+          and plan["old"] != site["originalCid"] == stage["cid"]
+          and stage["profile"]["image"] == prior["targetImage"] == model["sourceImage"]
+          and stage["profile"]["configurationSha256"] == model["sourceSha256"]
+          and prior["ciSha256"] == model["ciSha256"] and prior["archiveSha256"] == model["archiveSha256"]
+          and prior["present"] == model["present"], HISTORY)
 
 
 def validate(cfg, roles, last, stamps, families, manifests, check, safe, book_file, delivery_pin, root, existing):

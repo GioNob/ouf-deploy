@@ -1537,3 +1537,12 @@ nel book. Dopo A sulla 46 si firma sulla 47 il ritorno a #85 oppure B
 dopo verifica di A e ritiro del ritorno inutilizzato. La 48 serve solo
 per il ritorno da B al CID originale di A. Prove offline, nessuna emissione
 o installazione. Restano pin CI task 80, qualifiche, D-080 e approvazioni.
+
+## 13 dicembre 2026 · Sprint 05 · Review 77c/d · Firma di A e stop
+
+Riprodotti offline i due blocchi della review. Il controllo della firma
+riconcilia il run emittente con intent, piano approvato, stage e claim.
+[A2 e book](design/SEMANTIC_ROW_MODEL_SWITCHES.md#controlli-prima-dello-stop)
+verificano la stessa chiusura di A per B. In apply A2 ripete il controllo
+dopo la lettura della coda. La perdita del claim impedisce pubblicazione
+e stop. Restano invariati i ruoli e la numerazione D-140. Nessun apply sul sito.

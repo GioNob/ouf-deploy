@@ -570,7 +570,9 @@ class Bootstrap(unittest.TestCase):
         stage = state / "201"
         stage.mkdir()
         target = dict(image=first["image"], configurationSha256=prior["targetSha256"])
+        intent = dict(run=stage.name, direction="forward", attempt="1", release="next", queue="empty")
         plan = dict(head=45, sequence=46, old=first["originalCid"], target=target, rowModel=prior,
+                    intent=self.inst.sha(json.dumps(intent, sort_keys=True, separators=(",", ":")).encode()),
                     successorImage=dict(ci=spec["ci"], archiveSha256=prior["archiveSha256"],
                                         migrations=spec["predecessorMigrations"]))
         forward = bind(stage / "plan", plan)
@@ -582,9 +584,10 @@ class Bootstrap(unittest.TestCase):
             "forward": dict(run="201", plan=forward["sha256"]), "forward-stage": dict(run="201")}))
         stamp = "7"*64
         cid = "b"*64
-        issued = bind(stage / "stage", dict(cid=cid, profile=target, issue=dict(payload=dict(sequence=46),
+        issued = bind(stage / "stage", dict(parent=forward["sha256"], cid=cid, profile=target, issue=dict(payload=dict(sequence=46),
                       payloadSha256=head["sha256"], planSha256=stamp)))
-        bind(stage / "sign.review", {"request": {"digest": stamp}})
+        bind(stage / "apply.review", {"request": dict(intent, phase="apply", digest=forward["sha256"])})
+        bind(stage / "sign.review", {"request": dict(intent, phase="sign", digest=stamp)})
         bind(stage / "issue.claim", dict(parent=issued["sha256"], plan=stamp))
         retire = dict(completedForwardSha256=closure["sha256"], authorizationSha256=head["sha256"],
                       signatureSha256=sign["sha256"], inputs=inputs, metadata=metadata)
@@ -633,7 +636,7 @@ class Bootstrap(unittest.TestCase):
             bind(tip / "closed-forward", original_archive)
         bind(tip / "result", result)
         bind(state / "completed-forward", dict(run="202", archive=closure["sha256"]))
-        for file in ("sign.review", "issue.claim"):
+        for file in ("sign.review", "apply.review", "issue.claim"):
             path = stage / file
             saved = path.read_bytes()
             bind(path, {"request": {"digest": "9"*64}})

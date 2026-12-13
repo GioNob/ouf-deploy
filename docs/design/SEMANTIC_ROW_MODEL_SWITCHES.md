@@ -33,6 +33,22 @@ ruoli in `rowModel.roles` e la selezione vincola `role` alla direzione.
 I numeri si ricavano dalla testa firmata. L’immagine e il delta consentito
 dipendono dal ruolo. Solo il ritorno A può riavviare #85.
 
+### Controlli prima dello stop
+
+A2 verifica la transizione in `check_row_transition` al piano e di nuovo
+in apply, dopo la lettura della coda e prima di pubblicare i puntatori e
+fermare il predecessore. Un ritorno prima dell’emissione lascia invariata
+la testa firmata. Dopo l’emissione richiede la posizione successiva.
+
+Per `forward-B`, il puntatore corrente deve identificare la chiusura di A
+vincolata dal sito. Per `return-B-to-A` il puntatore può essere già passato
+a B. In entrambi i casi A2 e il book rileggono la chiusura di A, il risultato,
+la catena dei retry e le prove dell’emissione. La richiesta `sign` deve essere
+di andata e appartenere al run emittente. Il suo intent deve coincidere con
+quello del piano approvato in apply, cui rimanda anche lo stage. La
+`issue.claim` lega quello stage al digest dell’emissione. Un retry dello
+start può chiudere il percorso in un run diverso senza trasferire la firma.
+
 ## Delta di configurazione
 
 Solo per l’andata B il sito privato e il profilo A2 impegnano `ontopia`.
