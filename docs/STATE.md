@@ -1,5 +1,14 @@
 # Stato corrente OUF
 
+## Sprint 05 ? Task 71 ? Semantic D-080 prima del ritiro della 45
+
+[Dispatch parametrico](PROCEDURE_RILASCIO.md#semantic-t2--dispatch-d-080-prima-del-ritiro-della-45)
+per #81 ? #85 ? #81 preparato nella worktree. Verificati offline gli ZIP e le
+migrazioni dei JAR, con V1?V29 identiche e sole aggiunte V30?V32.
+Resta da eseguire il dispatch su runner GitHub ospitato e far verificare a
+DBA e owner la ricevuta firmata del ritorno di #81 su V32 popolata.
+D-136 resta condizionata a questa prova. Nessun ritiro o cutover eseguito.
+
 ## Sprint 05 · Task 37 · Profili spenti
 
 [Profili, matrice e ritorni](OUF_ROW_MODEL_PROFILES.md) sulla base locale #316/#317.

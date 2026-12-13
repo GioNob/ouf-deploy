@@ -1,0 +1,31 @@
+{
+  "scenario": "v29-v32",
+  "fixtureCommit": "6fe26f97a59b585d77bab32e5798b0bd2365dd6b",
+  "predecessor": {
+    "pullRequest": 81,
+    "sourceBranch": "sprint-03/task-dt6-sem-assess",
+    "sourceCommit": "134d01771762d849c02fd08b51ee0e1f0e031ab7",
+    "sourceTree": "f4f1b88dfb7778538d9c466ce451cfe021868e80",
+    "testedCommit": "c51f5a151b3beb965e86447b3af65cf261eba3bc",
+    "runId": 48294134713,
+    "runAttempt": 4,
+    "artifactId": 16285532243,
+    "zipSha256": "ddb35cf2155792270df6e0dd5d5cfc7a3f4ddbe525f80c9ab762eea7998e2d82",
+    "imageId": "sha256:80f221920abba02e0d3063ba8dfe4176c19ca33e24dbece75ee954ea42574ec3",
+    "deployedManifestDigest": "sha256:5716a2ed1eda99172103cfc1868848a052ceeef691a5d32a7389e1585f05fa29"
+  },
+  "candidate": {
+    "pullRequest": 85,
+    "sourceBranch": "sprint-05/task-31-semantic-qualifica",
+    "baseBranch": "sprint-05/task-13-semantic-ondata2",
+    "sourceCommit": "6fe26f97a59b585d77bab32e5798b0bd2365dd6b",
+    "sourceTree": "a0b94ce4ff540ede90502fefa99d3267ae889eb9",
+    "testedCommit": "e6d72cdcc59b2846c360d45fc62bc72865a5f338",
+    "runId": 49035049021,
+    "runAttempt": 1,
+    "artifactId": 16642018991,
+    "zipSha256": "d0fd4b2cf118efe8607f9e68ddccac41ec8afb50ea7994f1b7eb5b324f74e194",
+    "imageId": "sha256:d77278efa0844a640aa017b897a827edfe3817e7dc53f23e3c5611b62c556820",
+    "deployedManifestDigest": "sha256:dd208755780e4038da2fb234288ee0bce0508901a153220b428bb5b818a9ae89"
+  }
+}

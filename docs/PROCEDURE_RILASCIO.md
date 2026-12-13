@@ -986,6 +986,54 @@ In caso di `HELD`, esito `COMMIT` incerto o scadenza, sospendere l’avanzamento
 
 Nel verbale registrare orari, mandato, decisioni GO/NO-GO e approvazioni per fase. Per ogni passo riportare `<modulo>`, `<versione>`, SHA Deploy e teste dei treni, run, tentativo, digest di piani e artefatti, riferimenti alle ricevute, CID e image ID, versione e impronta delle teste R3, journal e acceptance, storia delle migrazioni e risultati delle sonde. Riportare binding e quota prima e dopo, esiti MCP/THS, `batchOptIn`, stato finale dei cancelli ed eventuali ritorni. Conservare gli snapshot e i dettagli di installazione nel fascicolo riservato e riportarne nel verbale i riferimenti.
 
+### Semantic T2 · dispatch D-080 prima del ritiro della 45
+
+DBA e owner eseguono `semantic-t2-d080.yml` su GitHub Actions
+(`ubuntu-24.04`, solo dispatch manuale) dopo la review su `main`.
+L'input `predecessor_pr` seleziona un file in `config/semantic-d080/`.
+Verificare il commit Deploy del dispatch e usare la stessa revisione per
+leggere i pin. Per D-136 la coppia è #81 → #85 → #81.
+
+```bash
+pin=config/semantic-d080/81.json
+gh workflow run semantic-t2-d080.yml -R GioNob/ouf-deploy --ref main \
+  -f predecessor_pr="$(jq -r .predecessor.pullRequest "$pin")" \
+  -f predecessor_tested_commit="$(jq -r .predecessor.testedCommit "$pin")" \
+  -f candidate_commit="$(jq -r .candidate.sourceCommit "$pin")" \
+  -f candidate_tested_commit="$(jq -r .candidate.testedCommit "$pin")" \
+  -f candidate_run="$(jq -r .candidate.runId "$pin")" \
+  -f candidate_artifact="$(jq -r .candidate.artifactId "$pin")" \
+  -f candidate_zip_sha256="$(jq -r .candidate.zipSha256 "$pin")" \
+  -f candidate_image_id="$(jq -r .candidate.imageId "$pin")" \
+  -f rebuild_expired=false
+```
+
+Il predecessore deve essere unito a `main` (run `48294134713`, tentativo 4,
+artefatto `16285532243`). Per #85 si verifica la PR aperta dell'ondata 3
+(run `49035049021`, tentativo 1, artefatto `16642018991`). Il campo
+`imageId` indica la configurazione Docker del publisher. Il digest OCI
+`deployedManifestDigest` deve riferirsi alla stessa configurazione.
+Il commit testato è il checkout CI nel manifest dello ZIP originale,
+che può differire dalla testa della PR a parità di albero. Arrestarsi se
+un artefatto è scaduto, irreperibile o discorde. Vietata la ricostruzione
+per questa coppia.
+
+Conservare la ricevuta e il bundle Sigstore di `semantic-t2-d080-<run>-<tentativo>`.
+Prima del ritiro verificare firma, commit Deploy, scenario `v29-v32`,
+`PASS` e `originalZipVerified=true` per entrambi. Controllare nelle sei
+tappe lo stesso PostgreSQL, V29 popolata da #81, la sonda slot con rollback
+dei soli job sintetici, V30–V32 e le scritture di #85. Il CID iniziale
+di #81 deve ripartire con V32 intatta, leggere e ripetere la pubblicazione,
+creare una nuova revisione e completare il retry dopo un 429 transitorio.
+Confrontare incidente esaurito, outbox, prova e checkpoint CSV prima e
+dopo il ritorno. La ricevuta del banco isolato richiede review DBA/owner
+e non autorizza da sola il ritiro, il ritorno governato o il cutover.
+
+Per ripetere la prova storica usare `predecessor_pr=75` (default),
+i cinque campi `candidate_*` della consegna T2 e la
+[procedura V26–V28](OUF_SEMANTIC_T2_GO_20261206.md). Solo questo percorso
+ammette `rebuild_expired=true` con il commit testato del ruolo scaduto.
+
 ### Semantic T2 · riconciliare lo stop parziale prima del ritorno
 
 Per il run `47090705786` mantenere il cutover in `HELD` finché lo stop R3 è riconciliato. Rileggere `r3-status.py`, `r3-epoch-diag.py 38 41` e `r3-supervisor-journal.py`. Correlare gli orari di avvio, diniego e stop con i riscontri disponibili sul lock comune. `COMMON_LOCK_TIMEOUT` lascia indeterminato chi lo deteneva. Confrontare `issue`, `upgrade`, `start` e `failure-stop` in `/opt/ouf-a2/state/47090705786`, inclusi claim, failure, ricevute e risultati `book-*`. `failure-stop.claim` precede la richiesta Docker. Verificare che `failure-stop.failure` leghi il suo digest a `RENEWAL_TIMEOUT` e acquisire con `sha256sum` l'impronta del file `failure-stop.claim` originale.

@@ -1482,3 +1482,13 @@ alle repliche operative MCP. Le fixture coprono i frame dopo 11e, 15 e
 ## 12 dicembre 2026 · Sprint 05 · Profili spenti e D-080
 
 Base locale #316/#317. Aggiunti [piano e verifiche offline](OUF_ROW_MODEL_PROFILES.md) per sei moduli e V. Confrontate 51 impronte sintetiche v2 e provati ritorni su ricevute simulate. Mancano esportazioni finali 31–36, prove del predecessore esatto, misure composte e ricevute di esercizio. Nessun apply, reinstallazione, concessione o modifica al sito.
+
+## 13 dicembre 2026 ? Sprint 05 ? Task 71 ? Semantic D-080
+
+Preparati i [pin #81 e #85](../config/semantic-d080/81.json) e la prova
+V29 ? V32 ? ritorno su V32, mantenendo lo scenario storico #75.
+Nelle copie locali degli ZIP verificati SHA-256, checkout CI dichiarati,
+identit? Docker e OCI e inventari SQL dei JAR contro i sorgenti.
+Le prove unitarie usano tracce sintetiche. Restano da acquisire esito
+del [dispatch](PROCEDURE_RILASCIO.md#semantic-t2--dispatch-d-080-prima-del-ritiro-della-45)
+e review DBA/owner per D-136. Nessuna modifica al sito.
