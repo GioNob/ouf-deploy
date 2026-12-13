@@ -65,7 +65,7 @@
     "runAttempt": 1,
     "artifactId": 16645317139,
     "zipSha256": "a344a43b5ee200a1d06092ad87ed213e0892ded28002e72c1916c1db8b366fde",
-    "imageId": "sha256:dfd24879fcc13f7ba1413232628a534c473b1923cb5e253f1688f878dedabb04",
+    "imageId": "sha256:f5fc6b5c7a1ae5a356114113ebc0b5fe9c595376975cec6eb61f4d4a6177ae38",
     "artifactPrefix": "ingestion-governed-image"
   }
 }
