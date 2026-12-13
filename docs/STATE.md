@@ -1,18 +1,18 @@
 # Stato corrente OUF
 
-## Sprint 05 · Task 77b · Semantic R3 D-139
+## Sprint 05 · Task 77c · Semantic R3 D-140
 
-[Book 46/47](OUF_SEMANTIC_T2_RELEASE_ANY_ORIGIN.md#d-139--andata-46-su-87-e-ritorno-47-su-85)
-e prove offline per #85 000 → #87 111 → CID #85 della 45 in 000.
-Il ritiro della riserva verso #81 è previsto nel delta A2. Nessun apply.
-Restare sulla 45 fino ai pin completi del trasporto, alla qualificazione
-dell'immagine esatta, alla nuova D-080 con scritture #87 e ritorno del CID
-#85 su V32, alla review Deploy e alle approvazioni D-072.
-La correzione della review 77 distingue l’alias allocato dal delta,
-impone D-139 per il ritiro della 46 e verifica la preparazione prima
-dello stop. Le riprese richiedono coda vuota e prova V32 anche dopo la
-firma. Verifiche offline. Il controllo delle righe usa `15365bb6` per
-i quattro percorsi di 77a/b, da confermare in review.
+[Book in due passi](OUF_SEMANTIC_T2_RELEASE_ANY_ORIGIN.md#d-140) e
+[frame ammessi](design/SEMANTIC_ROW_MODEL_SWITCHES.md). Sulla 46 cambia
+solo l’immagine. Il ritorno 47 riprende #85 sulla configurazione della 45.
+La 48 abilita i tre flag e il mirror sulla stessa immagine corretta.
+La 49 ripristina il CID della 46, tutto spento. Nessun apply.
+
+Restare sulla 45 fino ai pin CI task 80, alle qualifiche incluse le due
+D-080 su V32, alla review Deploy e alle approvazioni D-072. La catena R3
+è consecutiva. Serve una decisione sulla posizione 47 se si prosegue dalla
+46. La variante offline accetta solo una conferma già firmata con il peer
+della 46 invariato. Un ritorno 47 a #85 esclude la 48.
 
 ## Sprint 05 · Task 53 · Semantic T2 e D-136
 

@@ -76,7 +76,7 @@ def publisher(ci, row_archive):
     if row_archive is None:
         return ci
     from semantic_t2_install_books import ROW_BRANCH, row_ci
-    row_ci(ci, 87, need)
+    row_ci(ci, None, need)
     return dict(ci, sourceBranch=ROW_BRANCH)
 
 

@@ -1,4 +1,4 @@
-"""D-139 transport using the exact reviewed A2 CI coordinates for Semantic #87."""
+"""D-140 transport using the exact reviewed task-80 CI coordinates."""
 import json
 import os
 from pathlib import Path
@@ -16,7 +16,7 @@ def row_transport_profile(raw):
 
     ci = json.loads(raw, object_pairs_hook=unique)
     check(type(ci) is dict and ci.keys() == set(CI_COORDINATES), "SEMANTIC_CI_PROFILE_REQUIRED")
-    row_ci(ci, 87, check)
+    row_ci(ci, None, check)
     validate_ci(ci)
     return {"ci": dict(ci, sourceBranch=ROW_BRANCH, artifactPrefix="semantic-registry-governed-image"),
             "migrationsField": "flywayMigrations"}

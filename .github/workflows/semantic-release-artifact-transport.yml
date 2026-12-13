@@ -7,7 +7,7 @@ on:
         required: true
         type: string
       row_model_ci:
-        description: "For D-139 only, supply the reviewed nextSuccessorImage.ci JSON for PR 87. Empty selects the historical profile."
+        description: "For D-140, supply the reviewed nextSuccessorImage.ci JSON from task 80. Empty selects the historical profile."
         required: false
         type: string
       source_artifact:

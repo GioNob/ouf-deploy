@@ -263,19 +263,19 @@ class Protocol(unittest.TestCase):
         ci = dict(imageId=old["Image"], pullRequest=85, artifactId=1, repository="GioNob/ouf-semantic-registry",
                   workflow="module-ci.yml", manifestSchema="ouf.semantic-tested-image.v1", imageName="ouf-semantic-registry",
                   zipSha256="1"*64)
-        candidate = dict(ci, pullRequest=87, imageId="sha256:"+"f"*64, artifactId=2, zipSha256="2"*64)
+        candidate = dict(ci, pullRequest=123, imageId="sha256:"+"f"*64, artifactId=2, zipSha256="2"*64)
         predecessor = dict(ci=ci, migrations=["baseline"], archiveSha256="a"*64)
         spec = dict(ci=candidate, migrationsField="flywayMigrations", predecessorMigrations=predecessor["migrations"])
         archive = {"head": 45}
         on = dict(enabled=True, remoteEnabled=True, v2Enabled=True)
         model = dict(operation="rowModel", origin=45, forward=46, **{"return": 47},
-                     before=dict.fromkeys(on, False), after=on, present=dict.fromkeys(on, False),
+                     before=dict.fromkeys(on, False), after=dict.fromkeys(on, False), present=dict.fromkeys(on, False),
                      sourceSha256=semantic.semantic_configuration(old), targetSha256="2"*64,
                      sourceImage=old["Image"], targetImage=candidate["imageId"],
                      sourceCiSha256=mandate.digest(ci), sourceArchiveSha256="a"*64,
                      ciSha256=mandate.digest(candidate), archiveSha256="b"*64, qualificationSha256="f"*64)
         base = dict(releases={"45": {"site": {}}}, retiredReturn46={"completedForwardSha256": mandate.digest(archive)})
-        cfg = dict(semanticT2Base=base, semantic=dict(rowModel=on))
+        cfg = dict(semanticT2Base=base, semantic=dict(rowModel=model["after"]))
         site = dict(schema=pipeline.ROW_SITE, rowModel=model, originalCid=old["Id"], image=candidate["imageId"])
         with (patch.object(pipeline, "check_row_preparation"), patch.object(store, "bound"),
               patch.object(pipeline, "read", return_value=site), patch.object(pipeline, "row_database") as review):
@@ -296,7 +296,7 @@ class Protocol(unittest.TestCase):
         for flags in product((False, True), repeat=3):
             values = dict(zip(("enabled", "remoteEnabled", "v2Enabled"), flags))
             cfg = {"semantic": {"rowModel": values}}
-            if len(set(flags)) == 1:
+            if not any(flags):
                 self.assertEqual(semantic.row_model(cfg), values)
             else:
                 with self.assertRaises(mandate.Held):
@@ -308,13 +308,13 @@ class Protocol(unittest.TestCase):
 
     def test_row_model_only_exact_env_delta(self):
         flags = ["OUF_SEM_ROW_MODEL_" + suffix for suffix in ("ENABLED", "REMOTE_ENABLED", "V2_ENABLED")]
-        enabled = dict(enabled=True, remoteEnabled=True, v2Enabled=True)
+        enabled = dict(enabled=False, remoteEnabled=False, v2Enabled=False)
         for batch in ([], [semantic.REVIEW_BATCH + "=false"], [semantic.REVIEW_BATCH + "=true"]):
             old = frame()
             env = old["Config"]["Env"]
             env[0] = semantic.WORKER + "=true"
             env.extend([flags[1] + "=false", *batch, "OTHER=x=y"])
-            expected = env[:3] + [flags[1] + "=true", *batch, "OTHER=x=y", flags[0] + "=true", flags[2] + "=true"]
+            expected = list(env)
             def prepare(defaults, image="sha256:" + "f"*64):
                 profile = dict(image=old["Image"], configurationSha256=semantic.semantic_configuration(old),
                                containerName="app")
@@ -335,6 +335,34 @@ class Protocol(unittest.TestCase):
                 with patch.dict(old["Config"], Env=env + [entry]), self.assertRaises(mandate.Held):
                     prepare({})
 
+    def test_row_model_activation_is_closed_and_requires_same_image(self):
+        mirror = dict(snapshotDirectory="/fixture/snapshot", manifestSha256="8"*64)
+        on = dict(enabled=True, remoteEnabled=True, v2Enabled=True)
+        old = frame()
+        old["Config"]["Env"][0] = semantic.WORKER + "=true"
+        old["Config"]["Image"] = old["Image"]
+        env = old["Config"]["Env"]
+        env.extend(["OUF_ONTOPIA_MIRROR_ENABLED=false", "PRESERVE=x=y", "OUF_SEM_ROW_MODEL_ENABLED=false"])
+        def prepare(binding=mirror, image=old["Image"], defaults=None):
+            profile = dict(image=old["Image"], configurationSha256=semantic.semantic_configuration(old), containerName="app")
+            return semantic.prepare(old, profile, image, defaults or {}, worker_enabled=True, row_model=on, mirror=binding)
+        request, _ = prepare()
+        self.assertEqual(request["Env"], env[:-3] + ["OUF_ONTOPIA_MIRROR_ENABLED=true", "PRESERVE=x=y",
+            "OUF_SEM_ROW_MODEL_ENABLED=true", "OUF_SEM_ROW_MODEL_REMOTE_ENABLED=true", "OUF_SEM_ROW_MODEL_V2_ENABLED=true",
+            "OUF_ONTOPIA_SNAPSHOT_DIRECTORY=/fixture/snapshot", "OUF_ONTOPIA_MANIFEST_SHA256="+"8"*64])
+        for bad in (None, {}, dict(mirror, manifestSha256="0"*64), dict(mirror, manifestSha256="short"),
+                    dict(mirror, snapshotDirectory="../fixture"), dict(mirror, extra=True)):
+            with self.assertRaises(mandate.Held):
+                prepare(bad)
+        with self.assertRaises(mandate.Held):
+            prepare(image="sha256:"+"f"*64)
+        for key in ("OUF_SEM_DISCOVERY_SOURCE_POLICY=NATIONAL_ONLY", "OUF_ONTOPIA_MIRROR_ENABLED=false",
+                    "OUF_ONTOPIA_MIRRORENABLED=true", "OUF_SEMANTIC_DISCOVERY_SOURCE_POLICY=NATIONAL_ONLY"):
+            with patch.dict(old["Config"], Env=env+[key]), self.assertRaises(mandate.Held):
+                prepare()
+        with self.assertRaises(mandate.Held):
+            prepare(defaults={"Env": ["EXTRA=x"]})
+
     def test_row_model_uses_only_functional_aliases_in_create(self):
         old = frame()
         old["Config"]["Env"][0] = semantic.WORKER + "=true"
@@ -343,7 +371,7 @@ class Protocol(unittest.TestCase):
         ep["DNSNames"] = ["app", *ep["Aliases"]]
         profile = dict(image=old["Image"], containerName="app", networkId=ep["NetworkID"], ipv4=ep["IPAddress"],
                        configurationSha256=semantic.semantic_configuration(old))
-        flags = dict(enabled=True, remoteEnabled=True, v2Enabled=True)
+        flags = dict(enabled=False, remoteEnabled=False, v2Enabled=False)
         request, target = semantic.prepare(old, profile, "sha256:" + "f"*64, {}, worker_enabled=True, row_model=flags)
         aliases = request["NetworkingConfig"]["EndpointsConfig"]["fixture"]["Aliases"]
         self.assertEqual(aliases, ["alias", "0123456789ab"])
@@ -1302,6 +1330,21 @@ class RoundTrip(unittest.TestCase):
     def test_row_model_45_46_47_round_trip(self):
         self.round_trip(signed=True, migrations=[], source_sequence=45)
 
+    def test_row_model_48_49_round_trip_after_verified_46(self):
+        self.round_trip(signed=True, migrations=[], source_sequence=47, backend_dns=True)
+
+    def test_row_model_48_rechecks_manifest_before_stop(self):
+        def exercise(f):
+            c, _, _ = f.make_cutover("105", "forward", f.new, True)
+            first = c.execute("review-plan")
+            store.save(f.root / "ontopia-manifest.json", {"snapshot": "changed"}, replace=True)
+            c.req.update(phase="apply", digest=first["digest"])
+            with self.assertRaisesRegex(mandate.Held, "ROW_MODEL"):
+                c.execute("review-apply")
+            self.assertFalse((f.root / "forward").exists())
+            self.assertEqual(f.counts, [])
+        self.round_trip(signed=True, migrations=[], source_sequence=47, exercise=exercise)
+
     def test_row_model_backend_dns_generated_alias(self):
         self.round_trip(signed=True, migrations=[], source_sequence=45, backend_dns=True)
 
@@ -1578,9 +1621,9 @@ class RoundTrip(unittest.TestCase):
             patches.enter_context(patch.object(pipeline, "verified", side_effect=lambda *args: nullcontext(None)))
             old = frame()
             old["Config"]["Image"] = "fixture:original"
-            if source_sequence in (36, 44, 45):
+            if source_sequence in (36, 44, 45, 47):
                 old["Config"]["Env"][0] = "OUF_DISCOVERY_WORKER_ENABLED=true"
-            if source_sequence == 45:
+            if source_sequence in (45, 47):
                 old["Config"].update(Image=old["Image"], Labels={"org.opencontainers.image.source": "fixture"})
                 old["Config"]["Env"].extend(["ADDED=yes", semantic.REVIEW_BATCH + "=true"])
             stable = "semantic-registry"
@@ -1588,7 +1631,7 @@ class RoundTrip(unittest.TestCase):
                 endpoint = old["NetworkSettings"]["Networks"]["fixture"]
                 endpoint["IPAddress"] = endpoint["IPAMConfig"]["IPv4Address"] = "192.0.2.1"
                 endpoint["Aliases"].append(old["Id"][:12])
-                if source_sequence == 45:
+                if source_sequence in (45, 47):
                     endpoint["Aliases"].extend([stable, "0123456789ab"])
             original = dict(role="semantic", containerName="app", image=old["Image"],
                 configurationSha256=semantic.semantic_configuration(old), network="fixture",
@@ -1601,7 +1644,7 @@ class RoundTrip(unittest.TestCase):
             if backend_dns:
                 cfg.update(semanticBackendAliases=["alias", old_id[:12]],
                            gateway=dict(container="apisix", dockerSocket="socket", values={SEMANTIC_BINDING: stable}))
-                if source_sequence == 45:
+                if source_sequence in (45, 47):
                     cfg["semanticBackendAliases"] = ["alias", "0123456789ab"]
                 window = root / "window"
                 store.save(window, R3_WINDOW)
@@ -1617,7 +1660,7 @@ class RoundTrip(unittest.TestCase):
                 cfg["queue"]["proof"] = {"subject":"fixture"}
             new_image = original["image"]
             if migrations is not None:
-                new_image = "sha256:" + "f"*64
+                new_image = original["image"] if source_sequence == 47 else "sha256:" + "f"*64
                 cfg["successorImage"] = {"ci": {"imageId": new_image, "zipSha256": "1"*64}}
             admission = patches.enter_context(patch.object(pipeline, "admit",
                 return_value={"ci": {"imageId": new_image, "zipSha256": "1"*64},
@@ -1692,7 +1735,7 @@ class RoundTrip(unittest.TestCase):
                 return cid
             def reconnect_frame(cid, endpoints):
                 if backend_dns:
-                    if source_sequence == 45:
+                    if source_sequence in (45, 47):
                         self.assertCountEqual(endpoints["fixture"]["Aliases"], ["alias", stable, "0123456789ab"])
                     else:
                         self.assertEqual(endpoints, semantic.original_networking({"NetworkSettings": detached[cid]})["EndpointsConfig"])
@@ -1746,7 +1789,9 @@ class RoundTrip(unittest.TestCase):
                 c.ready = Mock()
                 def probe_preflight(version, cid):
                     books = c.source_probe(c.books)
-                    if release_next:
+                    if version == 47:
+                        self.assertEqual(books.probe_inputs, inputs47)
+                    elif release_next:
                         self.assertEqual(books.probe_source, root / {28: "103", 29: "202", 36: "100", 44: "100", 45: "100"}[version])
                     return "preflight"
                 c.probe_preflight = probe_preflight
@@ -1775,6 +1820,8 @@ class RoundTrip(unittest.TestCase):
                                "configurationSha256":"bound",
                                "candidates":{r:{"cid":r} for r in cfg["roleCids"]},
                                "tables":{r:{"tableName":r} for r in cfg["roleTables"]}}
+                        if head.version == 47 and source_sequence == 47:
+                            obs["authorization"]["sha256"] = auth_hash
                         value = dict(installRoot=str(root),observation=obs)
                     elif op=="issue":
                         plan = c.record("plan")
@@ -1822,9 +1869,10 @@ class RoundTrip(unittest.TestCase):
                         c.initial()
                     self.assertEqual(counts, before)
                 first = c.execute("review-plan")
-                if source_sequence == 45:
+                if source_sequence in (45, 47):
                     self.assertEqual(first["rowModel"]["direction"], direction)
                     self.assertNotIn("Env", first["rowModel"])
+                    self.assertNotIn("snapshotDirectory", json.dumps(first))
                 if backend_dns:
                     self.assertNotIn("semanticDns", first)
                     self.assertNotIn("r3Window", first)
@@ -2017,13 +2065,13 @@ class RoundTrip(unittest.TestCase):
                 engine.call.return_value["Id"] = new_image
                 return line_c, new_id
 
-            if exercise is not None and source_sequence != 45:
+            if exercise is not None and source_sequence not in (45, 47):
                 return exercise(SimpleNamespace(root=root, cfg=cfg, head=head, engine=engine, counts=counts,
                     containers=containers, process_kinds=process_kinds, old=old_id, new=new_id,
                     make_cutover=make_cutover, configure_next=configure_next, stop=stop_book, clock=clock,
                     scenario=scenario))
 
-            if source_sequence in (36, 44, 45):
+            if source_sequence in (36, 44, 45, 47):
                 forward, back = source_sequence + 1, source_sequence + 2
                 baseline_migrations = ["V24__baseline.sql" if source_sequence == 36 else "V29__baseline.sql"]
                 if source_sequence == 44:
@@ -2036,7 +2084,7 @@ class RoundTrip(unittest.TestCase):
                 baseline.mkdir()
                 previous_plan = {"successorImage": {"ci": {"imageId": old["Image"]},
                                                     "migrations": baseline_migrations}}
-                if source_sequence == 45:
+                if source_sequence in (45, 47):
                     baseline_migrations[:] = ["V32__fixture.sql"]
                     rows = [dict(version="32", script="fixture", checksum=1, success=True, type="SQL")]
                     db = patches.enter_context(patch.object(pipeline.database, "Database")).return_value
@@ -2045,7 +2093,7 @@ class RoundTrip(unittest.TestCase):
                     patches.enter_context(patch.object(pipeline.database, "reviewed", return_value=(rows, {})))
                     candidate = cfg["successorImage"]["ci"]
                     cfg["successorImage"]["migrationsField"] = "flywayMigrations"
-                    candidate.update(pullRequest=87, sourceCommit="c"*40, sourceTree="d"*40, runId=2,
+                    candidate.update(pullRequest=123, sourceCommit="c"*40, sourceTree="d"*40, runId=2,
                                      runAttempt=1, artifactId=3, repository="GioNob/ouf-semantic-registry",
                                      workflow="module-ci.yml", manifestSchema="ouf.semantic-tested-image.v1",
                                      imageName="ouf-semantic-registry")
@@ -2054,27 +2102,42 @@ class RoundTrip(unittest.TestCase):
                     admission.return_value.update(ci=candidate, archiveSha256="b"*64)
                     previous_plan["successorImage"] = dict(ci=ci, archiveSha256="a"*64, migrations=baseline_migrations)
                     on = dict(enabled=True, remoteEnabled=True, v2Enabled=True)
-                    cfg["semantic"] = {"rowModel": on}
+                    cfg["semantic"] = {"rowModel": dict.fromkeys(on, False)}
                     target = copy.deepcopy(old)
                     if backend_dns:
                         target["NetworkSettings"]["Networks"]["fixture"]["Aliases"].remove(old_id[:12])
                     target["Image"] = target["Config"]["Image"] = new_image
-                    target["Config"]["Env"].extend(["OUF_SEM_ROW_MODEL_" + k + "=true"
-                                                   for k in ("ENABLED", "REMOTE_ENABLED", "V2_ENABLED")])
                     model = dict(operation="rowModel", origin=45, forward=46, **{"return": 47},
-                                 before=dict.fromkeys(on, False), after=on, present=dict.fromkeys(on, False),
+                                 before=dict.fromkeys(on, False), after=dict.fromkeys(on, False), present=dict.fromkeys(on, False),
                                  sourceSha256=original["configurationSha256"], targetSha256=semantic.semantic_configuration(target),
                                  sourceImage=old["Image"], targetImage=candidate["imageId"],
                                  sourceCiSha256=mandate.digest(ci), sourceArchiveSha256="a"*64,
                                  ciSha256=mandate.digest(candidate), archiveSha256="b"*64, qualificationSha256="f"*64)
-                    site = root / "site-45"
-                    auth = root / "authorization" / "45.json"
+                    site = root / f"site-{source_sequence}"
+                    auth = root / "authorization" / f"{source_sequence}.json"
                     auth.parent.mkdir()
-                    store.save(auth, {"sequence": 45, "decision": "OPERATE"})
+                    payload = {"sequence": source_sequence, "decision": "OPERATE"}
+                    extra = {}
+                    if source_sequence == 47:
+                        manifest = {"snapshot": "fixture"}
+                        store.save(root / "ontopia-manifest.json", manifest)
+                        mirror = dict(snapshotDirectory="/fixture/snapshot", manifestSha256=mandate.digest(manifest))
+                        cfg["semantic"] = dict(rowModel=on, ontopia=mirror)
+                        previous_plan["successorImage"].update(ci=candidate, archiveSha256="b"*64)
+                        target["Config"]["Env"].extend(["OUF_SEM_ROW_MODEL_" + k + "=true"
+                                                       for k in ("ENABLED", "REMOTE_ENABLED", "V2_ENABLED")])
+                        target["Config"]["Env"].extend(["OUF_ONTOPIA_MIRROR_ENABLED=true",
+                            "OUF_ONTOPIA_SNAPSHOT_DIRECTORY=/fixture/snapshot", "OUF_ONTOPIA_MANIFEST_SHA256="+mirror["manifestSha256"]])
+                        model.update(origin=47, forward=48, after=on, ontopia=mirror, sourceCiSha256=model["ciSha256"],
+                            sourceArchiveSha256="b"*64, targetSha256=semantic.semantic_configuration(target), **{"return": 49})
+                        payload["supersedes"] = "8"*64
+                        inputs47 = {"path": "fixture", "sha256": "3"*64}
+                        extra.update(baseInputs=inputs47, closed46={"path": str(baseline / "closed-forward")})
+                    store.save(auth, payload)
                     auth_hash = hashlib.sha256(auth.read_bytes()).hexdigest()
-                    store.save(site, dict(schema="ouf.semantic-provider-r3-t2-book-site.v3", image=new_image,
+                    store.save(site, dict(schema="ouf.semantic-provider-r3-t2-book-site.v4", image=new_image,
                                           custody=str(root), originalCid=old_id, rowModel=model,
-                                          baseAuthorization={"path": str(auth), "sha256": auth_hash}))
+                                          baseAuthorization={"path": str(auth), "sha256": auth_hash}, **extra))
                     binding = {"path": str(site), "sha256": hashlib.sha256(site.read_bytes()).hexdigest()}
                     prepared = root / "origin.json"
                     store.save(prepared, dict(siteSha256=binding["sha256"], originSha256=auth_hash, rowModel=model))
@@ -2095,20 +2158,34 @@ class RoundTrip(unittest.TestCase):
                 completed = {"head": source_sequence, "pointers": {
                     "forward": {"run": baseline.name, "plan": mandate.digest(previous_plan)},
                     "forward-stage": {"run": baseline.name}}}
+                if source_sequence == 47:
+                    completed["head"] = 46
+                    extra["closed46"]["sha256"] = mandate.digest(completed)
+                    store.save(site, {**store.read(site), **extra}, replace=True)
+                    binding["sha256"] = mandate.digest(store.read(site))
+                    store.save(prepared, dict(siteSha256=binding["sha256"], originSha256=auth_hash, rowModel=model), replace=True)
+                    cfg["semanticT2Base"] = dict(releases={"45": {}, "47": {"site": binding}},
+                        retiredReturn47=dict(authorizationSha256=payload["supersedes"], completedForwardSha256=mandate.digest(completed)))
                 store.save(baseline / "closed-forward", completed)
                 store.save(root / "completed-forward", {"run": baseline.name, "archive": mandate.digest(completed)})
                 cfg["nextSuccessorImage"] = cfg.pop("successorImage")
                 cfg["nextSuccessorImage"]["predecessorMigrations"] = baseline_migrations
                 admission.return_value["migrations"] = baseline_migrations + migrations
 
-                if source_sequence == 45:
-                    cfg["semanticT2Base"]["retiredReturn46"]["completedForwardSha256"] = mandate.digest(completed)
+                if source_sequence in (45, 47):
+                    if source_sequence == 47:
+                        adopted = dict(origin=47, archive=mandate.digest(completed), installation=mandate.digest(cfg),
+                            headSha256=auth_hash, authority="signed-chain", cid=old_id, inputs=inputs47,
+                            steps=[dict(sequence=47, sha256=auth_hash, profile="D-140")])
+                        store.save(root / "adopted-head-47", dict(plan=adopted, planSha256=mandate.digest(adopted)))
+                    else:
+                        cfg["semanticT2Base"]["retiredReturn46"]["completedForwardSha256"] = mandate.digest(completed)
                     if exercise is not None:
                         return exercise(SimpleNamespace(root=root, counts=counts, head=head, db=db, admission=admission,
                             old=old_id, new=new_id, make_cutover=make_cutover, scenario=scenario))
                 scenario("105", "forward", forward, new_id, release_next=True)
-                if source_sequence == 45:
-                    self.assertNotEqual(old["Image"], new_image)
+                if source_sequence in (45, 47):
+                    self.assertEqual(old["Image"] == new_image, source_sequence == 47)
                     self.assertEqual(containers[new_id]["Config"], dict(target["Config"], Hostname=new_id[:12]))
                     self.assertEqual(head.profile, dict(original, image=new_image,
                         configurationSha256=semantic.semantic_configuration(containers[new_id])))
@@ -2129,13 +2206,13 @@ class RoundTrip(unittest.TestCase):
                                           ("stop", forward), ("issue", back), ("upgrade", back),
                                           ("start", back), ("signal", old_id), ("probe", back)])
                 self.assertEqual(store.read(root / "last-closed")["run"], "106")
-                if source_sequence == 45:
+                if source_sequence in (45, 47):
                     self.assertEqual(mandate.canonical(containers[old_id]["Config"]), mandate.canonical(old["Config"]))
-                if source_sequence in (44, 45):
+                if source_sequence in (44, 45, 47):
                     restored = store.read(root / "completed-forward")
                     self.assertTrue(restored["restored"])
                     self.assertEqual(restored["run"], "106")
-                    if source_sequence == 45:
+                    if source_sequence in (45, 47):
                         closed = store.read(root / restored["run"] / "closed-transaction")
                         self.assertEqual(closed["restoredImage"], previous_plan["successorImage"])
                 return

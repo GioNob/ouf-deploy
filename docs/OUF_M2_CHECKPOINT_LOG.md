@@ -1519,3 +1519,12 @@ Controllati coda vuota, OID e storia V32 nelle riprese. Per le righe
 protette dei quattro percorsi 77a/b la modifica propone il riferimento
 fisso `15365bb6`. Restano da verificare qualificazione reale, D-080 e
 approvazioni. Nessun apply.
+
+## 13 dicembre 2026 · Sprint 05 · Task 77c · D-140
+
+[Progetto e vincoli](design/SEMANTIC_ROW_MODEL_SWITCHES.md) delle coppie
+46/47 e 48/49. Prove sintetiche di andata e ritorno, ritiro e reinstallazione,
+rifiuto di un ritorno a #85 dalla 48. Il secondo passo richiede la 46
+chiusa e verificata e la continuità della catena firmata. La copertura
+della posizione 47 resta da decidere. Nessuna emissione o installazione.
+Restano pin CI task 80, qualifiche, D-080, review e approvazioni.

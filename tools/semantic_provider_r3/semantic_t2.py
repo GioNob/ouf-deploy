@@ -13,7 +13,7 @@ from . import adapter_transition as D115, semantic_identity_v25 as S
 INPUT = 'semanticT2'
 SNAPSHOT = 'semanticOrigin/'
 RELEASE = 'ouf.semantic-provider-r3-semantic-t2.v2'
-ROW_RELEASE = 'ouf.semantic-provider-r3-semantic-t2.v3'
+ROW_RELEASE = 'ouf.semantic-provider-r3-semantic-t2.v4'
 ACTIVATION_BASE = 40
 RUNTIME = 'runtime-configuration.json'
 SUPERVISOR = 'supervisor/configuration.json'
@@ -115,6 +115,7 @@ def release_selection(value):
                'forwardAuthorization forwardProfile' + extra, DRIFT)
     base = A.validate(canonical(value['base']))
     forward, returning = origin_pair(base)
+    require(row or base['sequence'] not in (45, 46, 47), DRIFT)
     sequence = value['sequence']
     require(type(sequence) is int and sequence in (forward, returning), DRIFT)
     original = S.semantic_profile(value['originalProfile'])
@@ -145,7 +146,7 @@ def check_row_frame(frame, original, model):
     require(frame['Config']['Image'] == frame['Image'] == original['image'] == model['sourceImage']
             and S.semantic_configuration(frame)
             == original['configurationSha256'] == model['sourceSha256'], PEER)
-    env, present = row_environment(frame['Config']['Env'], require)
+    env, present = row_environment(frame['Config']['Env'], require, mirror=model.get('ontopia'))
     expected = {**frame, 'Config': {**frame['Config'], 'Image': model['targetImage'], 'Env': env}}
     require(present == model['present'], PEER)
     check_row_target(expected, model)

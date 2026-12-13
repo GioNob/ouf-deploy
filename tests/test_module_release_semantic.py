@@ -93,14 +93,14 @@ class SemanticTransport(unittest.TestCase):
             engine.return_value.load.assert_called_once()
         self.assertEqual(result["newMigrations"], MIGRATIONS)
 
-    def test_row_model_87_pins_transport_and_admission_before_load(self):
+    def test_row_model_task80_pins_transport_and_admission_before_load(self):
         from tools.semantic_row_transport import ROW_BRANCH, row_transport_profile
         self.run["head_branch"] = ROW_BRANCH
-        self.run["pull_requests"] = [{"number": 87, "head": {"sha": HEAD, "ref": ROW_BRANCH}}]
-        pins = dict(self.profile["ci"], pullRequest=87, runId=RUN, runAttempt=2, artifactId=ARTIFACT,
+        self.run["pull_requests"] = [{"number": 123, "head": {"sha": HEAD, "ref": ROW_BRANCH}}]
+        pins = dict(self.profile["ci"], pullRequest=123, runId=RUN, runAttempt=2, artifactId=ARTIFACT,
                     zipSha256=self.zip.stem, imageId=self.target_id)
         del pins["artifactPrefix"]
-        for changes in (dict(pullRequest=85), dict(repository="fixture/ouf-semantic-registry"), dict(tag="latest")):
+        for changes in (dict(pullRequest=85), dict(pullRequest=87), dict(repository="fixture/ouf-semantic-registry"), dict(tag="latest")):
             with self.assertRaises(ValueError):
                 row_transport_profile(json.dumps(dict(pins, **changes)))
         self.profile = row_transport_profile(json.dumps(pins))

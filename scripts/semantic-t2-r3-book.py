@@ -4,6 +4,7 @@
 import argparse
 import json
 import os
+import re
 from pathlib import Path
 import sys
 import time
@@ -241,6 +242,39 @@ def adoption_step(root, previous, current, evidence, old_docs, new_docs, setting
     return 'D-115' if adapter else 'D-107'
 
 
+def verified_46(reader, site, base):
+    """The second site must point at the closed 46, never a restored 47."""
+    pin = site['closed46']
+    archive = C.document(reader.bound(pin))
+    path = Path(pin['path'])
+    C.require(base['sequence'] == 47 and archive['head'] == 46 and 'restoredImage' not in archive
+              and path.name == 'closed-forward' and re.fullmatch(r'[1-9][0-9]{0,20}', path.parent.name), ADOPTION)
+    result = C.document(reader.read(path.parent / 'result', archive['result']))
+    C.require(result['probe'] == 'C_PROBE_PASSED' and result['worker'] == 'on'
+              and result['ingress'] == 'VERIFIED' and result['readiness'] == 'UP', ADOPTION)
+    pointer = archive['pointers']['forward']
+    C.require(re.fullmatch(r'[1-9][0-9]{0,20}', pointer['run']), ADOPTION)
+    plan = C.document(reader.read(path.parent.parent / pointer['run'] / 'plan', pointer['plan']))
+    prior = plan['rowModel']
+    row_commitment(prior, C.require)
+    model = site['rowModel']
+    C.require(plan['head'] == 45 and plan['sequence'] == prior['forward'] == 46
+              and plan['old'] != site['originalCid'] and prior['targetImage'] == model['sourceImage']
+              and prior['ciSha256'] == model['ciSha256'] and prior['archiveSha256'] == model['archiveSha256']
+              and prior['present'] == model['present'], ADOPTION)
+
+
+def unchanged_confirmation(root, previous, current, previous_docs, docs, profile):
+    """Only recognize an independently issued 47 that preserves the entire 46 peer."""
+    C.require(previous['sequence'] == 46 and current['sequence'] == 47
+              and previous['decision'] == current['decision'] == 'OPERATE'
+              and current['issuedAt'] >= previous['issuedAt'], ADOPTION)
+    raw, expected = T2.successor(previous_docs, str(root), previous, 47, C.sha(C.canonical(previous)),
+                                 current['issuedAt'], profile, profile, C.document)
+    C.require(raw == C.canonical(current) and expected == docs, ADOPTION)
+    return 'D-140'
+
+
 def adoption(args, site, reader, index, base, settings):
     install = I.V.absolute(settings['installRoot'])
     sources = {key: reader.bound(pin) for key, pin in index['sources'].items()}
@@ -250,6 +284,9 @@ def adoption(args, site, reader, index, base, settings):
     C.require(type(evidence) is list and evidence and len(evidence) < base['sequence'], ADOPTION)
     C.require(evidence[-1]['inputs'] == site['baseInputs'], ADOPTION)
     number = base['sequence'] - len(evidence)
+    row = site.get('schema') == ROW_SITE
+    if row:
+        C.require(number == 46 and len(evidence) == 1 and evidence[0].keys() == {'inputs'}, ADOPTION)
     wrapper, _ = I.native_switch().custody(site['wrapper'], 0o755)
     require_head(settings, sources, install, base, wrapper)
     pair = T2.origin_pair(base)
@@ -273,8 +310,11 @@ def adoption(args, site, reader, index, base, settings):
         C.require(profile == original, ADOPTION)
         if sequence > number:
             sha = C.sha(C.canonical(current))
-            kind = adoption_step(install, previous, current, evidence[sequence - number - 1],
-                                 previous_docs, docs, settings)
+            if row:
+                kind = unchanged_confirmation(install, previous, current, previous_docs, docs, original)
+            else:
+                kind = adoption_step(install, previous, current, evidence[sequence - number - 1],
+                                     previous_docs, docs, settings)
             steps.append({'sequence': sequence, 'sha256': sha, 'profile': kind})
         if sequence < base['sequence']:
             previous, previous_docs = current, docs
@@ -357,14 +397,19 @@ def freeze_release(args, site, custody, reader, index, base, settings):
         stamp['rowModel'] = model
     prepared = custody / 'origin.json'
     if args.operation == 'prepare':
+        if model and forward == 48:
+            prior = C.A.validate(reader.read(install / 'authorization' / '46.json', base['supersedes']))
+            old_docs = T2.publication(str(install), prior, lambda name, sha: reader.read(
+                install / 'versions' / '46' / name, sha), C.document)
+            unchanged_confirmation(install, prior, base, old_docs, docs, original)
         C.require(args.sequence == base['sequence'], T2.DRIFT)
         require_head(settings, sources, install, base, wrapper)
         available(install, forward, returning)
-        C.require(site['image'] != original['image'], T2.PEER)
+        C.require((site['image'] == original['image']) == (model is not None and forward == 48), T2.PEER)
         frame = observed_peer(original, commands, site['originalCid'])
         if model is not None:
             T2.check_row_frame(frame, original, model)
-            C.require(all(not os.path.lexists(custody / f'semantic-t2-{n}') for n in (46, 47)), OCCUPIED)
+            C.require(all(not os.path.lexists(custody / f'semantic-t2-{n}') for n in (forward, returning)), OCCUPIED)
         reader.verify()
         require_head(settings, sources, install, base, native.custody(site['wrapper'], 0o755)[0])
         available(install, forward, returning)
@@ -432,7 +477,10 @@ def command(args):
     extra = {'rowModel'} if site['schema'] == ROW_SITE else set()
     if extra:
         row_commitment(site.get('rowModel'), C.require)
-        C.require(args.mode != 'adopt-plan', SITE_DRIFT)
+        if site['rowModel']['forward'] == 48:
+            extra.add('closed46')
+        else:
+            C.require(args.mode != 'adopt-plan', SITE_DRIFT)
     C.require(site.keys() == (SITE_KEYS | {'custody', 'image'} | extra if release else SITE_KEYS)
               and (release or site['schema'] == 'ouf.semantic-provider-r3-t2-book-site.v1'),
               SITE_DRIFT)
@@ -448,6 +496,7 @@ def command(args):
                                      C.sha(raw_base)), T2.DRIFT)
     if release:
         pair = T2.origin_pair(base)
+        C.require(extra or origin not in (45, 46, 47), SITE_DRIFT)
         C.require(T2.D115.hashed(site['originalCid']) and type(site['image']) is str
                   and T2.D115.IMAGE.fullmatch(site['image']), SITE_DRIFT)
         C.require(args.sequence in ((origin,) if args.operation == 'prepare' else pair), T2.DRIFT)
@@ -460,6 +509,8 @@ def command(args):
                   and args.sequence in (origin + 1, origin + 2)
                   and T2.INPUT not in index['files'] and T2.D115.INPUT in index['files']
                   and C.input_set(index['files'], index['sources']), T2.DRIFT)
+    if 'closed46' in extra:
+        verified_46(reader, site, base)
     if args.mode == 'adopt-plan':
         C.require(release and args.operation == 'issue', ADOPTION)
         return adoption(args, site, reader, index, base, settings)
@@ -469,8 +520,11 @@ def command(args):
         home = I.V.absolute(os.environ['HOME'])
     I.V.private_directory(home)
     if extra:
-        qualification(reader.read(home / 'qualification.json', site['rowModel']['qualificationSha256']),
-                      site['rowModel'], C.require)
+        model = site['rowModel']
+        manifest = (reader.read(home / 'ontopia-manifest.json', model['ontopia']['manifestSha256'])
+                    if model['forward'] == 48 else None)
+        qualification(reader.read(home / 'qualification.json', model['qualificationSha256']),
+                      model, C.require, manifest=manifest)
     work = home / f'semantic-t2-{args.sequence}'
     first_plan = args.operation == 'issue' and args.mode == 'plan' and not os.path.lexists(work)
     if release and (args.operation == 'prepare' or first_plan):

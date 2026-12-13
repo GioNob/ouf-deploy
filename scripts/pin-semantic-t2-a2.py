@@ -75,17 +75,22 @@ def release_delivery(repo, revision, origin, generator, sources):
             raise Held("SEMANTIC_T2_RELEASE_SOURCE_DRIFT")
     delivery = generator["semantic_t2_delivery"](
         sources, {path: sources.read(path) for path in generator["HISTORICAL_T2"]}, release=True)
-    body = sources.read(template).decode("ascii")
+    return release_wrappers(sources, revision, roles, delivery), delivery
+
+
+def release_wrappers(sources, revision, roles, delivery):
+    body = sources.read("ops/vps/r3-semantic-t2.sh.in").decode("ascii")
     digest = hashlib.sha256(delivery["SHA256SUMS"]).hexdigest()
-    books = {f"r3-{op}-v{head}.sh": release_wrapper(body, revision, digest, op, head)
-        for op, head in roles.values() if op in ("issue", "upgrade")}
-    return books, delivery
+    return {f"r3-{op}-v{head}.sh": release_wrapper(body, revision, digest, op, head)
+            for op, head in roles.values() if op in ("issue", "upgrade")}
 
 
 def reviewed_delivery(repo, revision):
     generator = runpy.run_path(str(repo / "scripts/gen_r3_runbook_delivery.py"))
     with generator["git_sources"](revision) as sources:
-        return release_delivery(repo, revision, 45, generator, sources)
+        wrappers, delivery = release_delivery(repo, revision, 45, generator, sources)
+        extra = release_wrappers(sources, revision, release_roles(47), delivery)
+        return {**wrappers, **extra}, delivery
 
 
 def render_release(argv):
@@ -118,7 +123,7 @@ def release_roles(origin):
 
 
 def pins(repo, profile, artifacts, deploy, *, quota=False, adapter_window=False,
-         origin=None, release_books=None, retire_return=None):
+         origin=None, release_books=None, retire_return=None, state=None):
     def check(ok, code):
         if not ok:
             raise Held(code)
@@ -126,10 +131,15 @@ def pins(repo, profile, artifacts, deploy, *, quota=False, adapter_window=False,
     rules = runpy.run_path(str(Path(__file__).resolve().parents[1] / "tools/privileged_executor/semantic_t2_install_books.py"))
     model = rules["row_profile"](profile, check)
     replacing = origin == 45 and retire_return is not None
-    check(replacing or model is None, "SEMANTIC_ROW_MODEL_DRIFT")
+    activating = origin == 47 and retire_return is not None
+    check(replacing or activating or (model is None and origin not in (45, 46, 47)), rules["ROW_DRIFT"])
     base = profile["semanticT2Base"]
     installed = profile["runbooks"]
-    repeat_row = replacing and "retiredReturn46" in base
+    retained = 46 if activating else origin
+    repeat_row = (replacing or activating) and f"retiredReturn{retained + 1}" in base
+    if activating:
+        check(model is not None and model["enabled"] == repeat_row and "retiredReturn46" in base
+              and "46" not in base["releases"] and "rowModelReplacement" in base["releases"]["45"], rules["HISTORY"])
     release = origin is not None
     if retire_return is not None and not release:
         raise Held("SEMANTIC_T2_RETIREMENT_PROFILE")
@@ -138,18 +148,21 @@ def pins(repo, profile, artifacts, deploy, *, quota=False, adapter_window=False,
     if release:
         roles = release_roles(origin)
         if retire_return is not None:
-            key = f"retiredReturn{origin + 1}"
-            retired_roles = {f"{op}-{origin + 1}" for op in ("issue", "upgrade")}
-            required = retired_roles | {f"{op}-{origin}" for op in ("issue", "upgrade")}
+            key = f"retiredReturn{retained + 1}"
+            retired_roles = {f"{op}-{retained + 1}" for op in ("issue", "upgrade")}
+            required = retired_roles | {f"{op}-{retained}" for op in ("issue", "upgrade")}
             stamps = {"completedForwardSha256", "authorizationSha256", "signatureSha256"}
             if (not isinstance(retire_return, dict) or set(retire_return) != stamps | {"inputs", "metadata"}
                     or not all(isinstance(retire_return[k], str) and re.fullmatch("[0-9a-f]{64}", retire_return[k])
                                for k in stamps)
-                    or origin <= ACTIVATION_BASE + 1 or str(origin - 1) not in base.get("releases", {})
+                    or origin <= ACTIVATION_BASE + 1 or str(retained - 1) not in base.get("releases", {})
                     or (not repeat_row and (str(origin) in base["releases"] or key in base))
                     or not required <= installed.keys()):
                 raise Held("SEMANTIC_T2_RETIREMENT_PROFILE")
-            if repeat_row:
+            if repeat_row and activating:
+                check(base["releases"].get("47") == release_books and base[key] == retire_return
+                      and profile["commit"] == deploy and roles.keys() <= installed.keys(), rules["HISTORY"])
+            elif repeat_row:
                 prior = base["releases"].get("45", {})
                 proof = prior.get("rowModelReplacement")
                 check(model is not None and type(proof) is dict and type(release_books) is dict
@@ -174,21 +187,44 @@ def pins(repo, profile, artifacts, deploy, *, quota=False, adapter_window=False,
         raise Held("R3_QUOTA_BOOK_SET_REQUIRED" if quota else "SEMANTIC_T2_BOOK_SET_REQUIRED")
     historical = {f"retiredReturn{n + 1}" for n in range(ACTIVATION_BASE + 2, MAX_CHAIN - 1)
                   if str(n - 1) in base.get("releases", {}) and str(n) in base["releases"]}
+    if repeat_row and activating:
+        historical.add("retiredReturn47")
     if set(base) - {"books", "releases"} - historical != {
         "authoritySha256", "returnArchiveSha256", "wrapper", "upgradeReceipt", "startReceipt",
         "d042", "volatileSource",
     } or not profile.get("nextSuccessorImage") or not profile.get("semanticDatabase"):
         raise Held("SEMANTIC_T2_PROFILE_REQUIRED")
-    if replacing:
+    if replacing or activating:
         binding = release_books["site"]
         raw = Path(binding["path"]).read_bytes()
         check(hashlib.sha256(raw).hexdigest() == binding["sha256"], "SEMANTIC_ROW_MODEL_DRIFT")
         site = json.loads(raw, object_pairs_hook=rules["unique"])
         rules["row_commitment"](site.get("rowModel"), check)
-        if model is None:
+        check(site["rowModel"]["origin"] == origin, rules["ROW_DRIFT"])
+        if activating:
+            def safe(path):
+                check(path.is_absolute() and path.resolve(strict=True) == path, rules["HISTORY"])
+            prior = base["releases"]["45"]["site"]
+            raw = Path(prior["path"]).read_bytes()
+            check(hashlib.sha256(raw).hexdigest() == prior["sha256"], rules["HISTORY"])
+            first = json.loads(raw, object_pairs_hook=rules["unique"])
+            if not repeat_row:
+                check(state is not None and state.is_absolute(), rules["HISTORY"])
+                rules["check_activation"](first, site, retire_return, profile["nextSuccessorImage"], state, check, safe)
+                inputs = retire_return["inputs"]
+                profile = {
+                    **profile,
+                    "probe": {**profile["probe"], "C_R3_INPUTS": inputs["path"], "C_R3_INPUTS_SHA256": inputs["sha256"]},
+                    "semantic": {**profile["semantic"], "rowModel": site["rowModel"]["after"],
+                                 "ontopia": site["rowModel"]["ontopia"]},
+                }
+            rules["confirmation"](site, retire_return, Path(profile["installRoot"]) / "authorization", check, safe)
+        elif model is None:
             profile = {**profile, "semantic": {**profile.get("semantic", {}), "rowModel": site["rowModel"]["after"]}}
         rules["check_row_site"](site, profile, check)
-        rules["qualification"]((Path(site["custody"]) / "qualification.json").read_bytes(), site["rowModel"], check)
+        custody = Path(site["custody"])
+        manifest = (custody / "ontopia-manifest.json").read_bytes() if activating else None
+        rules["qualification"]((custody / "qualification.json").read_bytes(), site["rowModel"], check, manifest=manifest)
     if release:
         commit(repo, profile["commit"])
     elif profile["commit"] != commit(repo, deploy):
@@ -252,6 +288,10 @@ def pins(repo, profile, artifacts, deploy, *, quota=False, adapter_window=False,
                 lambda rev: reviewed_delivery(repo, rev), check)
             check(not repeat_row or replacement == proof, rules["HISTORY"])
             release_books = {**release_books, "rowModelReplacement": replacement}
+        if activating:
+            rules["activation_pins"](base["releases"]["45"], release_books, selected,
+                                     lambda rev, path: git(repo, "cat-file", "blob", rev + ":" + path),
+                                     lambda rev: reviewed_delivery(repo, rev), check)
         releases = {**base.get("releases", {}), str(origin): release_books}
         return {**profile, "commit": commit(repo, deploy), "runbooks": selected,
                 "semanticT2Base": {**base, **retirement, "releases": releases}}
@@ -351,7 +391,7 @@ def main():
     parser.add_argument("--release-books", type=Path,
                         help="private bindings for the Semantic release")
     parser.add_argument("--retire-return", type=Path,
-                        help="private evidence for retiring the previous release return at origin + 1")
+                        help="private evidence for the retained issuance (46 for the D-140 activation)")
     try:
         if sys.argv[1:2] == ["render"]:
             return render_release(sys.argv[2:])
@@ -373,7 +413,8 @@ def main():
                  if args.installed_receipt else private_json(args.draft))
         profile = pins(repo, draft, private_json(args.artifacts),
                        args.deploy_commit, quota=args.quota, adapter_window=args.adapter_window,
-                       origin=args.origin, release_books=books, retire_return=retirement)
+                       origin=args.origin, release_books=books, retire_return=retirement,
+                       state=args.installed_profile.parent / "state" if args.installed_profile else None)
         data = json.dumps(profile, sort_keys=True, separators=(",", ":")).encode()
         with os.fdopen(os.open(output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as stream:
             stream.write(data)

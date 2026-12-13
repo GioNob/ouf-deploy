@@ -202,10 +202,10 @@ def inspect(profile):
             proof = books["rowModelReplacement"]
             fresh = "retiredReturn46" not in old["semanticT2Base"]
             before = old["runbooks"] if fresh else proof["before"]
-            check(helper.row_replacement(before, cfg["runbooks"], books, releases["44"],
-                      lambda rev, name: git("cat-file", "blob", rev + ":" + name),
-                      lambda rev: reviewed_delivery(rev, blob), check) == proof,
-                  "SEMANTIC_T2_RETIREMENT_HISTORY_DRIFT")
+            helper.verify_row_books(
+                before, cfg,
+                lambda rev, name: git("cat-file", "blob", rev + ":" + name),
+                lambda rev: reviewed_delivery(rev, blob), check)
         for binding in (base[name] for name in receipts):
             check(isinstance(binding, dict) and set(binding) == {"path", "sha256"}
                   and isinstance(binding["path"], str) and Path(binding["path"]).is_absolute()

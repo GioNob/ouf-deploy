@@ -494,14 +494,12 @@ class AnyOrigin(unittest.TestCase):
                        'Aliases': ['a'*12, 'service', '0123456789ab']}}}, Mounts=[], Path='gate', Args=[])
         new = 'sha256:' + '8'*64
         old['Config']['Image'] = image
-        target = {**old, 'Image': new, 'Config': dict(Image=new, Hostname='fixture', Env=[
-            'KEEP=yes', 'OUF_SEM_ROW_MODEL_REMOTE_ENABLED=true',
-            'OUF_SEM_ROW_MODEL_ENABLED=true', 'OUF_SEM_ROW_MODEL_V2_ENABLED=true'])}
+        target = {**old, 'Image': new, 'Config': dict(Image=new, Hostname='fixture', Env=list(env))}
         target['NetworkSettings'] = {'Networks': {'backend': {'Aliases': ['service', '0123456789ab']}}}
         original = dict(image=image, configurationSha256=T2.S.semantic_configuration(old))
         on = dict(enabled=True, remoteEnabled=True, v2Enabled=True)
         model = dict(operation='rowModel', origin=45, forward=46, **{'return': 47},
-                     before=dict.fromkeys(on, False), after=on, present=dict(on, enabled=False, v2Enabled=False),
+                     before=dict.fromkeys(on, False), after=dict.fromkeys(on, False), present=dict(on, enabled=False, v2Enabled=False),
                      sourceSha256=original['configurationSha256'], targetSha256=T2.S.semantic_configuration(target),
                      sourceImage=image, targetImage=new, sourceCiSha256='1'*64, sourceArchiveSha256='2'*64,
                      ciSha256='4'*64, archiveSha256='5'*64, qualificationSha256='6'*64)
@@ -539,7 +537,7 @@ class AnyOrigin(unittest.TestCase):
                       "configurationSha256": T2.S.semantic_configuration(projected)}
             on = dict(enabled=True, remoteEnabled=True, v2Enabled=True)
             model = dict(operation="rowModel", origin=45, forward=46, **{"return": 47},
-                         before=dict.fromkeys(on, False), after=on, present=dict.fromkeys(on, False),
+                         before=dict.fromkeys(on, False), after=dict.fromkeys(on, False), present=dict.fromkeys(on, False),
                          sourceSha256=old["configurationSha256"], targetSha256=target["configurationSha256"],
                          sourceImage=old["image"], targetImage=target["image"],
                          sourceCiSha256="1"*64, sourceArchiveSha256="2"*64,
@@ -596,6 +594,84 @@ class AnyOrigin(unittest.TestCase):
             data["files"][T2.INPUT] = C.canonical(selected)
             with self.assertRaises(T2.A.OperationDenied):
                 self.issue(data, prior)
+
+    def test_row_model_48_49_requires_unchanged_46_and_returns_to_it(self):
+        C = self.C
+        base, retained = list(self.publications())[-1]
+        origin = self.issue(self.selected(base, retained), base)
+        first = self.selected(origin, retained)
+        fields = first["files"]
+        selection = C.document(fields[T2.INPUT])
+        old = selection["originalProfile"]
+        peer = dict(old, image="sha256:"+"7"*64, configurationSha256="3"*64)
+        off = dict(enabled=False, remoteEnabled=False, v2Enabled=False)
+        model = dict(operation="rowModel", origin=45, forward=46, **{"return": 47},
+                     before=off, after=off, present=off, sourceSha256=old["configurationSha256"],
+                     targetSha256=peer["configurationSha256"], sourceImage=old["image"], targetImage=peer["image"],
+                     sourceCiSha256="1"*64, sourceArchiveSha256="2"*64,
+                     ciSha256="4"*64, archiveSha256="5"*64, qualificationSha256="6"*64)
+        fields[T2.INPUT] = C.canonical(dict(selection, schema=T2.ROW_RELEASE, rowModel=model,
+                                            direction="forward", siteSha256="8"*64))
+        fields["semanticProfile"] = C.canonical(peer)
+        issued = self.issue(first, origin)
+        auth = C.document(issued["authorization"])
+        root = C.document(fields["settings"])["installRoot"]
+        docs = T2.publication(root, auth, lambda name, _: issued["documents"]["versions/46/"+name], C.document)
+        raw, confirmed = T2.successor(docs, root, auth, 47, C.sha(issued["authorization"]),
+                                      auth["issuedAt"]+1, peer, peer, C.document)
+        verify = self.book["unchanged_confirmation"]
+        self.assertEqual(verify(root, auth, C.document(raw), docs, confirmed, peer), "D-140")
+        with self.assertRaises(T2.A.OperationDenied):
+            verify(root, auth, C.document(raw), docs, {**confirmed, T2.SOUTHBOUND: b"extra"}, peer)
+        rollback, returned = T2.successor(docs, root, auth, 47, C.sha(issued["authorization"]),
+                                          auth["issuedAt"]+1, peer, old, C.document)
+        with self.assertRaises(T2.A.OperationDenied):
+            verify(root, auth, C.document(rollback), docs, returned, peer)
+        source = dict(issued, authorization=raw, documents={"versions/47/"+k: v for k,v in confirmed.items()})
+        active = dict(peer, configurationSha256="9"*64)
+        second = dict(model, origin=47, forward=48, **{"return": 49}, sourceImage=peer["image"],
+                      sourceSha256=peer["configurationSha256"], targetSha256=active["configurationSha256"],
+                      sourceCiSha256=model["ciSha256"], sourceArchiveSha256=model["archiveSha256"],
+                      after=dict.fromkeys(off, True), ontopia=dict(snapshotDirectory="/fixture", manifestSha256="a"*64))
+        result = dict(worker="on", readiness="UP", ingress="VERIFIED", probe="C_PROBE_PASSED")
+        plan = dict(head=45, sequence=46, old="1"*64, rowModel=model)
+        closure = dict(head=46, result=C.sha(C.canonical(result)), pointers={
+            "forward": dict(run="11", plan=C.sha(C.canonical(plan))), "forward-stage": dict(run="12")})
+        site = dict(rowModel=second, originalCid="2"*64, closed46=dict(path="state/12/closed-forward"))
+        def read(path, digest):
+            value = {"state/12/result": result, "state/11/plan": plan}[path.as_posix()]
+            self.assertEqual(digest, C.sha(C.canonical(value)))
+            return C.canonical(value)
+        reader = SimpleNamespace(bound=lambda _: C.canonical(closure), read=read)
+        self.book["verified_46"](reader, site, C.document(raw))
+        with patch.dict(closure, head=47), self.assertRaises(T2.A.OperationDenied):
+            self.book["verified_46"](reader, site, C.document(raw))
+        with patch.dict(second, ciSha256="9"*64), self.assertRaises(T2.A.OperationDenied):
+            self.book["verified_46"](reader, site, C.document(raw))
+
+        def select(forward=None):
+            inputs = self.selected(source, retained, forward)
+            files = inputs["files"]
+            choice = C.document(files[T2.INPUT])
+            choice.update(schema=T2.ROW_RELEASE, rowModel=second, siteSha256="9"*64,
+                          direction="return" if forward else "forward", originalCid="2"*64,
+                          selectedCid=("2" if forward else "3")*64, forwardProfile=active if forward else None)
+            files[T2.INPUT] = C.canonical(choice)
+            files["semanticProfile"] = C.canonical(peer if forward else active)
+            return inputs
+        with self.assertRaises(T2.A.OperationDenied):
+            self.issue(self.selected(source, retained), source)  # v2 cannot substitute an image on 48
+        forward = self.issue(select(), source)
+        back = self.issue(select(forward), forward)
+        self.assertEqual(back["documents"]["versions/49/"+T2.SOUTHBOUND], docs[T2.SOUTHBOUND])
+        for edit in (dict(targetImage=old["image"]), dict(ontopia=None), dict(after=off),
+                     dict(archiveSha256="2"*64), dict(sourceCiSha256="1"*64)):
+            with patch.dict(second, edit), self.assertRaises(T2.A.OperationDenied):
+                self.issue(select(), source)
+        bad = select(forward)
+        bad["files"]["semanticProfile"] = C.canonical(old)
+        with self.assertRaises(T2.A.OperationDenied):
+            self.issue(bad, forward)
 
     def test_non_peer_drift_and_unlinked_return_are_refused(self):
         _, (origin, files), _ = self.publications()
@@ -795,7 +871,7 @@ class AnyOrigin(unittest.TestCase):
         with generator['git_sources'](revision) as base:
             working = generator['OverlaySources'](base, overrides)
             installer = runpy.run_path(str(ROOT / 'scripts/install-ouf-a2.py'))
-            for origin in (44, 45):
+            for origin in (44, 45, 47):
                 family = f't2-release-{origin}'
                 books, delivery = self.pin['release_delivery'](ROOT, revision, origin, generator, working)
                 digest = self.C.sha(delivery['SHA256SUMS']).encode()

@@ -49,15 +49,13 @@ Per R-059 la lista chiusa degli argv `dedicated` contiene una sola voce per `mcp
 
 ## Esecutore privilegiato condiviso
 
-Per [D-139](OUF_SEMANTIC_T2_RELEASE_ANY_ORIGIN.md#d-139--andata-46-su-87-e-ritorno-47-su-85)
-`deploy.a2.semantic-row-model@2` censisce la configurazione privata A2 e la custodia R3.
-Il custode cifra profilo, pin e manifest prima e dopo il ritiro, sito v3,
-qualifiche, indici e ricevute insieme ai journal. Al ripristino confronta
-firma, catena, CID e digest della testa effettiva prima della ripresa.
-Conservare separatamente i pin CI, le ricevute e gli ZIP di #85 e #87.
-La 46 usa #87 con i tre interruttori accesi. La 47 riavvia il CID #85
-con tutta la configurazione della 45, incluse le assenze ENV. La prova D-080 su V32
-popolata rimane obbligatoria.
+Per [D-140](OUF_SEMANTIC_T2_RELEASE_ANY_ORIGIN.md#d-140)
+`deploy.a2.semantic-row-model@3` censisce profilo A2 e custodia R3.
+Cifrare siti v4, pin, wrapper, indici, manifest OntoPiA, ricevute, qualifiche
+e journal prima e dopo ciascun ritiro. Conservare separatamente i due ZIP
+e i pin CI di #85 e del task 80. Al ripristino confrontare catena firmata,
+adozione, CID e digest. Provare su V32 sia il ritorno 47 al CID della 45,
+sia la 49 al CID corretto della 46 con l’ENV originale della 45.
 
 La voce `deploy.a2.successor-image@1` copre lo ZIP Semantic selezionato, entrambi gli image ID, gli inventari Flyway e la review sul CID al cancello. La restituzione del CID originario presuppone la compatibilità dello schema applicato con l’immagine conservata, qualificata nel task-24c. [Custodia e prova di ripristino](../tools/privileged_executor/host-register.json)
 

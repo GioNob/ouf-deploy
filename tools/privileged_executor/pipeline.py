@@ -790,7 +790,7 @@ class Cutover:
             spec, baseline, adopted = self.cfg.get("successorImage"), {}, None
             model = row_model(self.cfg)
             if model is not None:
-                need(self.next_release and version == 45, ROW_DRIFT)
+                need(self.next_release and version == (47 if model["enabled"] else 45), ROW_DRIFT)
             if self.next_release and version == 40 and "semanticT2Base" in self.cfg:
                 spec = self.cfg.get("nextSuccessorImage")
                 need(spec, "SUCCESSOR_IMAGE_PROFILE")
@@ -802,7 +802,7 @@ class Cutover:
                 previous = read(base_stage(self, archive) / "stage")
                 spec = self.cfg.get("nextSuccessorImage")
                 need(spec and previous["profile"] == profile
-                     and previous["cid"] == old["Id"] and profile["image"] != spec["ci"]["imageId"],
+                     and previous["cid"] == old["Id"] and (profile["image"] == spec["ci"]["imageId"]) == bool(model and model["enabled"]),
                      "NEXT_RELEASE_BASELINE_DRIFT")
                 predecessor = archived_image(self, archive)
                 need(predecessor and profile["image"] == predecessor["ci"]["imageId"], "NEXT_RELEASE_BASELINE_DRIFT")
@@ -864,7 +864,7 @@ class Cutover:
             frame = {**{k: first[k] for k in ("request", "networks", "old", "original")},
                      "source": source, "previous": allocated_profile(first, source), "target": first["original"]}
             if "rowModel" in first:
-                need(version in (45, 46), ROW_DRIFT)
+                need(version in (first["rowModel"]["origin"], first["rowModel"]["forward"]), ROW_DRIFT)
                 frame.update(rowModel=first["rowModel"], rowDatabase=first["rowDatabase"])
                 database.verify(database.Database(self.cfg), first["rowDatabase"])
             frame["forwardOwner"] = self.pointer("forward")
@@ -3218,7 +3218,7 @@ def inactive_forward(self):
 
 
 def semantic_create_options(self, dns):
-    return {"worker_enabled": self.next_release, "dns": dns,
+    return {"worker_enabled": self.next_release, "dns": dns, "mirror": self.cfg.get("semantic", {}).get("ontopia"),
             "review_batch": review_batch_enabled(self.cfg), "row_model": row_model(self.cfg)}
 
 
@@ -3229,13 +3229,13 @@ def semantic_review_plan(cfg):
 
 def check_row_origin(cfg, fields, archive, old, predecessor, spec, adopted):
     base = cfg["semanticT2Base"]
-    release = base["releases"].get("45")
-    need(release and not adopted and archive["head"] == 45 and
-         base.get("retiredReturn46", {}).get("completedForwardSha256") == digest(archive), ROW_DRIFT)
+    origin = 47 if row_model(cfg)["enabled"] else 45
+    release = base["releases"].get(str(origin))
+    check_row_history(base, origin, release, archive, adopted, old)
     site = read(store.bound(release["site"]))
     model = site.get("rowModel")
     row_commitment(model, need)
-    _, present = row_environment(old["Config"]["Env"], need)
+    present = row_presence(cfg, old, site, origin, adopted)
     need(site["schema"] == ROW_SITE and site["originalCid"] == old["Id"]
          and site["image"] == model["targetImage"] and model["sourceImage"] == old["Image"]
          and model["after"] == row_model(cfg) and model["present"] == present
@@ -3259,8 +3259,8 @@ def row_database(cfg, old, migrations):
 
 def semantic_review_response(plan, response):
     if "rowModel" in plan:
-        response["rowModel"] = {**plan["rowModel"],
-                                "direction": "forward" if plan["sequence"] == 46 else "return"}
+        response["rowModel"] = {**public_row_model(plan["rowModel"]),
+                                "direction": "forward" if plan["sequence"] == plan["rowModel"]["forward"] else "return"}
     if "reviewBatch" in plan:
         import sys
         response["reviewBatch"] = plan["reviewBatch"]
@@ -3316,18 +3316,26 @@ def verify_gate_release(self, plan, deadline):
 
 
 def check_row_preparation(cfg, model):
-    """Reproduce the canonical stamp written by the v3 book before stopping 45."""
+    """Reproduce the canonical v4 stamp before either stop."""
     from mandate import canonical
     base = cfg["semanticT2Base"]
-    binding = base["releases"]["45"]["site"]
+    origin = model["origin"]
+    binding = base["releases"][str(origin)]["site"]
     try:
         site = read(store.bound(binding))
         auth = site["baseAuthorization"]
         need(site["schema"] == ROW_SITE and site["rowModel"] == model
-             and Path(auth["path"]) == Path(cfg["installRoot"]) / "authorization" / "45.json"
-             and auth["sha256"] == base["retiredReturn46"]["authorizationSha256"], ROW_DRIFT)
+             and Path(auth["path"]) == Path(cfg["installRoot"]) / "authorization" / f"{origin}.json", ROW_DRIFT)
         original = read(store.bound(auth))
-        need(original["sequence"] == 45 and original["decision"] == "OPERATE", ROW_DRIFT)
+        need(original["sequence"] == origin and original["decision"] == "OPERATE", ROW_DRIFT)
+        if origin == 45:
+            need(auth["sha256"] == base["retiredReturn46"]["authorizationSha256"], ROW_DRIFT)
+        else:
+            manifest = trusted(Path(site["custody"]) / "ontopia-manifest.json", private=True)
+            need(hashlib.sha256(manifest.read_bytes()).hexdigest() == model["ontopia"]["manifestSha256"]
+                 and original["supersedes"] == base["retiredReturn47"]["authorizationSha256"]
+                 and site["closed46"]["sha256"] == base["retiredReturn47"]["completedForwardSha256"]
+                 and digest(read(store.bound(site["closed46"]))) == site["closed46"]["sha256"], ROW_DRIFT)
         stamp = {"siteSha256": binding["sha256"], "originSha256": digest(original), "rowModel": model}
         prepared = trusted(Path(site["custody"]) / "origin.json", private=True)
         expected = canonical(stamp)
@@ -3342,3 +3350,30 @@ def check_row_preparation(cfg, model):
         need(prepared.read_bytes() == expected and identity() == before, ROW_DRIFT)
     except (OSError, KeyError, TypeError, ValueError):
         raise Held(ROW_DRIFT) from None
+
+
+def public_row_model(model):
+    if "ontopia" not in model:
+        return model
+    return {**model, "ontopia": {"manifestSha256": model["ontopia"]["manifestSha256"]}}
+
+
+def check_row_history(base, origin, release, archive, adopted, old):
+    activation = origin == 47
+    proof = base.get("retiredReturn47" if activation else "retiredReturn46", {})
+    need(release and archive["head"] == (46 if activation else 45) and "restoredImage" not in archive
+         and proof.get("completedForwardSha256") == digest(archive) and bool(adopted) == activation, ROW_DRIFT)
+    if activation:
+        receipt = adopted["plan"]
+        need(receipt["origin"] == 47 and receipt["archive"] == digest(archive)
+             and receipt["cid"] == old["Id"] and receipt["steps"] == [
+                 {"sequence": 47, "sha256": receipt["headSha256"], "profile": "D-140"}], ROW_DRIFT)
+
+
+def row_presence(cfg, old, site, origin, adopted):
+    model = site["rowModel"]
+    need(model["origin"] == origin and cfg["semantic"].get("ontopia") == model.get("ontopia"), ROW_DRIFT)
+    if adopted:
+        need(site["baseAuthorization"]["sha256"] == adopted["plan"]["headSha256"]
+             and site["baseInputs"] == adopted["plan"]["inputs"], ROW_DRIFT)
+    return row_environment(old["Config"]["Env"], need)[1]

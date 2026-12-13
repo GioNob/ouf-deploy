@@ -403,21 +403,21 @@ class Bootstrap(unittest.TestCase):
         base = cfg["semanticT2Base"]
         books = base["releases"]["45"]
         ci = previous["nextSuccessorImage"]["ci"]
-        candidate = dict(ci, pullRequest=87, imageId=cfg["nextSuccessorImage"]["ci"]["imageId"],
+        candidate = dict(ci, pullRequest=123, imageId=cfg["nextSuccessorImage"]["ci"]["imageId"],
                          runId=7, artifactId=9, zipSha256="b"*64, sourceCommit="c"*40, sourceTree="d"*40)
         previous["nextSuccessorImage"].update(ci=candidate, predecessorMigrations=["V32__fixture.sql"])
         previous["probe"] = cfg["probe"]
         site = Path(books["site"]["path"])
         on = dict(enabled=True, remoteEnabled=True, v2Enabled=True)
         model = dict(operation="rowModel", origin=45, forward=46, **{"return": 47},
-                     before=dict.fromkeys(on, False), after=on, present=dict.fromkeys(on, False),
+                     before=dict.fromkeys(on, False), after=dict.fromkeys(on, False), present=dict.fromkeys(on, False),
                      sourceSha256="1"*64, targetSha256="2"*64, sourceImage=ci["imageId"],
                      targetImage=candidate["imageId"], archiveSha256="4"*64, sourceArchiveSha256="3"*64,
                      sourceCiSha256=self.inst.sha(json.dumps(ci, sort_keys=True, separators=(",", ":")).encode()),
                      ciSha256=self.inst.sha(json.dumps(candidate, sort_keys=True, separators=(",", ":")).encode()),
                      qualificationSha256="5"*64)
         data = dict(json.loads(site.read_bytes()), authorityProfile={}, docker={}, wrapper="fixture", systemctl={},
-                    schema="ouf.semantic-provider-r3-t2-book-site.v3",
+                    schema="ouf.semantic-provider-r3-t2-book-site.v4",
                     image=candidate["imageId"], originalCid="e"*64, rowModel=model)
         custody = Path(data["custody"])
         custody.mkdir()
@@ -426,7 +426,8 @@ class Bootstrap(unittest.TestCase):
         qualification.write_text(json.dumps({**{k: model[k] for k in (
             "sourceSha256", "targetSha256", "sourceImage", "targetImage", "sourceCiSha256", "sourceArchiveSha256",
             "ciSha256", "archiveSha256")},
-            **dict.fromkeys(("defaultsSha256", "startupSha256", "returnV32Sha256", "prerequisitesSha256"), "6"*64)}))
+            **dict.fromkeys(("defaultsSha256", "startupSha256", "returnV32Sha256", "prerequisitesSha256",
+                             "idempotencySha256", "pendingJobsSha256", "batchOnRetriesSha256"), "6"*64)}))
         self.private_paths.add(qualification)
         model["qualificationSha256"] = self.inst.sha(qualification.read_bytes())
         site.write_text(json.dumps(data))
@@ -476,7 +477,7 @@ class Bootstrap(unittest.TestCase):
             key = artifact + ":ops/vps/r3-issue-v46.sh"
             with patch.dict(self.artifacts, {key: self.artifacts[key] + b"\n"}), self.assertRaises(pin["Held"]):
                 select()
-        self.assertEqual(desired["semantic"]["rowModel"], on)
+        self.assertEqual(desired["semantic"]["rowModel"], model["after"])
         self.path.write_text(json.dumps(desired))
         with patch.object(self.inst, "reviewed_delivery", side_effect=render):
             files = self.inst.inspect(self.path)
@@ -522,6 +523,118 @@ class Bootstrap(unittest.TestCase):
             with patch.dict(desired["nextSuccessorImage"]["ci"], pullRequest=85), self.assertRaises(ValueError):
                 self.path.write_text(json.dumps(desired))
                 self.inst.inspect(self.path)
+
+            with patch.dict(pins.__globals__, git=git, reviewed_delivery=render):
+                self.activation_after_46(pin, desired, data, state, wrappers, artifact, template, raw)
+
+    def activation_after_46(self, pin, installed, first, state, wrappers, artifact, template, manifest):
+        root = self.path.parent
+        profile = self.inst.ROOT / "profile.json"
+        def bind(path, value):
+            raw = json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
+            path.touch(mode=0o600)
+            path.write_bytes(raw)
+            self.private_paths.add(path)
+            return {"path": str(path), "sha256": self.inst.sha(raw)}
+        roles = {}
+        for n in (48, 49):
+            for op in pin["OPS"]:
+                roles[f"{op}-{n}"] = artifact
+                if op in ("issue", "upgrade"):
+                    name = f"r3-{op}-v{n}.sh"
+                    wrapper = pin["release_wrapper"](template, "c"*40, self.inst.sha(manifest), op, n)
+                    wrappers[name] = self.artifacts[f"{artifact}:ops/vps/{name}"] = wrapper
+        books = installed["semanticT2Base"]["releases"]["45"]
+        prior = first["rowModel"]
+        spec = installed["nextSuccessorImage"]
+        work = Path(first["custody"]) / "semantic-t2-46"
+        work.mkdir()
+        chain = root / "authorization"
+        head = bind(chain / "46.json", dict(sequence=46, decision="OPERATE", issuedAt=46))
+        sign = bind(chain / "46.signature.json", {"fixture": 46})
+        inputs = bind(work / "inputs.json", {"head": 46})
+        metadata = bind(work / "metadata.json", dict(issuedAt=46, siteSha256=books["site"]["sha256"],
+                                                     inputsSha256=inputs["sha256"]))
+        stage = state / "201"
+        stage.mkdir()
+        target = dict(image=first["image"], configurationSha256=prior["targetSha256"])
+        plan = dict(head=45, sequence=46, old=first["originalCid"], target=target, rowModel=prior,
+                    successorImage=dict(ci=spec["ci"], archiveSha256=prior["archiveSha256"],
+                                        migrations=spec["predecessorMigrations"]))
+        forward = bind(stage / "plan", plan)
+        result = dict(worker="on", readiness="UP", ingress="VERIFIED", probe="C_PROBE_PASSED")
+        tip = state / "202"
+        tip.mkdir()
+        receipt = bind(tip / "result", result)
+        closure = bind(tip / "closed-forward", dict(head=46, result=receipt["sha256"], pointers={
+            "forward": dict(run="201", plan=forward["sha256"]), "forward-stage": dict(run="201")}))
+        stamp = "7"*64
+        cid = "b"*64
+        issued = bind(stage / "stage", dict(cid=cid, profile=target, issue=dict(payload=dict(sequence=46),
+                      payloadSha256=head["sha256"], planSha256=stamp)))
+        bind(stage / "sign.review", {"request": {"digest": stamp}})
+        bind(stage / "issue.claim", dict(parent=issued["sha256"], plan=stamp))
+        retire = dict(completedForwardSha256=closure["sha256"], authorizationSha256=head["sha256"],
+                      signatureSha256=sign["sha256"], inputs=inputs, metadata=metadata)
+        second = root / "custody-47"
+        second.mkdir()
+        manifest_path = second / "ontopia-manifest.json"
+        pin_hash = bind(manifest_path, {"fixture": "snapshot"})["sha256"]
+        mirror = dict(snapshotDirectory="/fixture/snapshot", manifestSha256=pin_hash)
+        model = dict(prior, origin=47, forward=48, after=dict.fromkeys(prior["after"], True),
+                     sourceImage=first["image"], sourceSha256=prior["targetSha256"], targetSha256="8"*64,
+                     sourceArchiveSha256=prior["archiveSha256"], sourceCiSha256=prior["ciSha256"],
+                     ontopia=mirror, **{"return": 49})
+        evidence = json.loads((Path(first["custody"]) / "qualification.json").read_bytes())
+        evidence.update({k: model[k] for k in evidence if k in model})
+        evidence.update(ontopia=mirror, mirrorMaterialsSha256="4"*64)
+        model["qualificationSha256"] = bind(second / "qualification.json", evidence)["sha256"]
+        confirmation = dict(sequence=47, decision="OPERATE", issuedAt=47, supersedes=head["sha256"])
+        new = dict(first, custody=str(second), rowModel=model, originalCid=cid, closed46=closure,
+                   baseAuthorization=bind(chain / "47.json", confirmation),
+                   baseInputs=bind(second / "inputs.json", {"head": 47}))
+        bind(chain / "47.signature.json", {"fixture": 47})
+        bindings = {k: v for k, v in books.items() if k != "rowModelReplacement"}
+        bindings["site"] = bind(root / "site-47.json", new)
+        def select(cfg=installed):
+            return pin["pins"](ROOT, cfg, roles, cfg["commit"], origin=47, release_books=bindings,
+                               retire_return=retire, state=state)
+        with self.assertRaises(pin["Held"]):
+            select()  # still on 45
+        bind(state / "completed-forward", dict(run="202", archive=closure["sha256"]))
+        retry = bind(tip / "plan", {"sequence": 46, "retry": True})
+        bind(stage / "start-retry.claim", dict(run="202", planSha256=retry["sha256"]))
+        resumed = dict(parent=retry["sha256"], issue=None, profile=target, cid=cid)
+        bind(tip / "stage", dict(resumed, cid=first["originalCid"]))
+        with self.assertRaises(pin["Held"]):
+            select()
+        bind(tip / "stage", resumed)
+        bind(tip / "result", dict(result, readiness="DOWN"))
+        with self.assertRaises(pin["Held"]):
+            select()
+        bind(tip / "result", result)
+        bind(manifest_path, {"fixture": "altered"})
+        with self.assertRaises(pin["Held"]):
+            select()
+        bind(manifest_path, {"fixture": "snapshot"})
+        desired = select()
+        self.assertEqual(select(desired), desired)
+        self.assertEqual(desired["semantic"]["ontopia"], mirror)
+        self.path.write_text(json.dumps(desired))
+        files = self.inst.inspect(self.path)
+        delta = self.inst.manifest(files)[str(profile)]["semanticT2Retirement"]
+        self.assertEqual(delta["vacant"], [48, 49])
+        self.assertEqual(delta["retainedIssuance"], 46)
+        self.assertEqual(delta["retired"], {"origin": 45, "return": 47})
+        bind(tip / "result", dict(result, probe="HELD"))
+        with self.assertRaises(ValueError):
+            self.inst.inspect(self.path)
+        bind(tip / "result", result)
+        profile.write_bytes(files[profile][0])
+        self.assertNotIn("semanticT2Retirement", self.inst.manifest(self.inst.inspect(self.path))[str(profile)])
+        with patch.dict(mirror, manifestSha256="1"*64), self.assertRaises(ValueError):
+            self.path.write_text(json.dumps({**desired, "semantic": {**desired["semantic"], "ontopia": mirror}}))
+            self.inst.inspect(self.path)
 
     def test_retirement_45_binds_only_the_new_transition_and_can_be_reinstalled(self):
         cfg, _ = self.retirement_profile(44)

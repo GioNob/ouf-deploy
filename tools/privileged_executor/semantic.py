@@ -80,7 +80,7 @@ def check_compatibility(cfg, old, dns):
             need(not uses_omitted_host(admin.list_resources(kind)), "SEMANTIC_DNS_COMPATIBILITY_INCOMPLETE")
 
 
-def prepare(old, profile, successor_image=None, image_config=None, *, worker_enabled=False, dns=None, review_batch=None, row_model=None):
+def prepare(old, profile, successor_image=None, image_config=None, *, worker_enabled=False, dns=None, review_batch=None, row_model=None, mirror=None):
     cfg, host = copy.deepcopy(old["Config"]), copy.deepcopy(old["HostConfig"])
     need(old["Image"] == profile["image"] and semantic_configuration(old) == profile["configurationSha256"]
          and old["Name"] == "/" + profile["containerName"], "BASELINE_DRIFT")
@@ -93,23 +93,23 @@ def prepare(old, profile, successor_image=None, image_config=None, *, worker_ena
          "/app/application.jar"] and cfg["User"] == "10001:10001" and not host["AutoRemove"]
          and host["RestartPolicy"]["Name"] == "no" and not host["Privileged"], "GATED_BASELINE")
     expected = copy.deepcopy(old)
-    if row_model is None:
+    if row_model is None and mirror is None:
         configure_environment(env, keys, review_batch, image_config if successor_image is not None else None)
     else:
-        flags = row_profile({"semantic": {"rowModel": row_model}}, need)
-        need(worker_enabled and flags["enabled"] and cfg["Image"] == old["Image"]
+        flags = row_profile({"semantic": {"rowModel": row_model, **({"ontopia": mirror} if mirror else {})}}, need)
+        need(worker_enabled and cfg["Image"] == old["Image"]
              and isinstance(successor_image, str) and successor_image.startswith("sha256:")
-             and hex64(successor_image[7:]) and successor_image != old["Image"], ROW_DRIFT)
+             and hex64(successor_image[7:]) and (successor_image == old["Image"]) == flags["enabled"], ROW_DRIFT)
         expected["Config"]["Image"] = successor_image
         if review_batch is not None:
             need(REVIEW_BATCH + "=" + str(review_batch).lower() in env, ROW_DRIFT)
-        cfg["Env"], _ = row_environment(env, need)
+        cfg["Env"], _ = row_environment(env, need, mirror=mirror)
         expected["Config"]["Env"] = list(cfg["Env"])
     if successor_image is not None:
         # The request always carries the gate Entrypoint, so the daemon ignores the image's own.
         need(isinstance(image_config, dict), "IMAGE_CONFIG_REQUIRED")
         if row_model is not None:
-            row_environment(image_config.get("Env") or [], need, defaults=True)
+            row_environment(image_config.get("Env") or [], need)
         merge_image(cfg, image_config)
         cfg["Image"] = successor_image
         profile = {**profile, "image": successor_image}
