@@ -68,7 +68,7 @@ if ($GuestIpAddress -and $GuestIpAddress.AddressFamily -ne [Net.Sockets.AddressF
 $run = Get-A5RunPath -Root $RunRoot -Name $VmName
 if (Test-Path -LiteralPath $run) { throw 'A VM workspace already exists for this name.' }
 $image = (Get-Item -LiteralPath $ImagePath).FullName
-if ((Get-FileHash -LiteralPath $image -Algorithm SHA512).Hash -ne $ExpectedSha512) {
+if ((Microsoft.PowerShell.Utility\Get-FileHash -LiteralPath $image -Algorithm SHA512).Hash -ne $ExpectedSha512) {
     throw 'The qcow2 SHA-512 does not match the independently supplied digest.'
 }
 $id = [guid]::NewGuid().ToString('N')

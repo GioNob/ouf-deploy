@@ -57,6 +57,12 @@ class A5HyperVTests(unittest.TestCase):
             path = root / "context"
             command = r"""
                 $ErrorActionPreference = 'Stop'
+                if ($env:A5_CASE -eq 'cmdlets-only') {
+                    # In Windows PowerShell 5.1 Get-FileHash is a function, unlike the JSON cmdlets.
+                    Import-Module Microsoft.PowerShell.Management
+                    Import-Module Microsoft.PowerShell.Utility -Cmdlet *
+                    $PSModuleAutoLoadingPreference = 'ModuleQualified'
+                }
                 function Import-Module { throw 'Unexpected Hyper-V access.' }
                 $params = @{ SeedContext=$env:A5_CONTEXT; SeedSha256=$env:A5_DIGEST;
                     HostId='core'; Python=$env:A5_PYTHON; SeedOnly=$true }
@@ -71,6 +77,11 @@ class A5HyperVTests(unittest.TestCase):
                     $source = [IO.Path]::GetFileName($_.InvocationInfo.ScriptName)
                     $line = $_.InvocationInfo.ScriptLineNumber
                     $category = $_.CategoryInfo.Category
+                    if ($_.Exception -is [Management.Automation.CommandNotFoundException] -and
+                        $_.Exception.CommandName -in @('Get-FileHash', 'Microsoft.PowerShell.Utility\Get-FileHash',
+                            'Get-A5RunPath', 'Get-A5SeedProjection', 'Get-Item', 'Test-Path', 'Join-Path', 'Select-Object')) {
+                        $source = $_.Exception.CommandName
+                    }
                     throw "Unexpected seed failure ($category, $source line $line)."
                 }
                 $result | ConvertTo-Json -Compress
@@ -87,10 +98,14 @@ class A5HyperVTests(unittest.TestCase):
             self.assertEqual(first["Status"], "OFFLINE")
             self.assertEqual(first["UserDataSha256"], projection["userDataSha256"])
             self.assertEqual(first["CpuCount"], 8)
+            limited = json.loads(invoke("cmdlets-only"))
+            self.assertTrue(limited.pop("InstanceId"))
+            self.assertEqual(limited, first)
             self.assertFalse((root / "core").exists())
             self.assertEqual(invoke("override", expected="without VM overrides"), "REJECTED")
             Path(ctx["binding"]["imagePath"]).write_bytes(b"tampered")
             self.assertEqual(invoke(expected="SHA-512"), "REJECTED")
+            self.assertEqual(invoke("cmdlets-only", expected="SHA-512"), "REJECTED")
 
     def run_powershell(self, script, command, **settings):
         result = subprocess.run(
