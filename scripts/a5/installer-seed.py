@@ -14,6 +14,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1]))
 from tools.privileged_executor.bootstrap import initial_profile
 from tools.site_profile.generate import build, canonical, _json
+from tools.site_profile.runner import binding as runner_binding
 
 
 def require(ok):
@@ -84,6 +85,7 @@ def validate(binding, policy, cfg):
 
 def render(batch, host_id, binding):
     cfg = initial_profile(batch, host_id)
+    runner_binding(cfg)
     policy = batch["hosts"][host_id]["policy"]
     pins = validate(binding, policy, cfg)
     vm = {k: binding[k] for k in ("switchName", "runRoot", "imagePath", "imageSha512")}

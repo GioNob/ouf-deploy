@@ -1,5 +1,6 @@
 """Offline protocol replay and opt-in Linux pidfd exercise (no target service)."""
 import copy
+import hashlib
 from contextlib import contextmanager, nullcontext
 import json
 import os
@@ -68,6 +69,76 @@ class Review(unittest.TestCase):
                 "/branches/protected", "/environments/private"])
         self.effects(review)
         return review
+
+    def install_request(self, run="123", phase="plan", **extra):
+        self.cfg["modules"] = {"mcp": {"install": {}}}
+        self.run.update(id=int(run), path=".github/workflows/module-install.yml")
+        req = dict(run=run, commit=self.cfg["commit"], attempt="1", phase=phase, module="mcp",
+                   operation="module-install", schema="ouf.module-install.v1", **extra)
+        req.setdefault("digest", mandate.intent(req))
+        return req
+
+    def install_call(self, req, *, selected=None, actual=None, count=1, **job_fields):
+        runner = self.cfg["runnerName"]
+        identity = hashlib.sha256((selected or runner).encode()).hexdigest()
+        binding = mandate.digest([identity, req["run"], req["attempt"], req["commit"], req["module"]])
+        job = dict(status="in_progress", runner_name=actual or runner, labels=["label-core"],
+                   name=f"{req['phase']} {req['digest']} {binding}")
+        job.update(job_fields)
+        get = Mock(side_effect=[self.run, {"jobs": [job] * count},
+                                {"protected": True, "commit": {"sha": req["commit"]}}, self.env, self.reviews])
+        return mandate.authorize(req, self.cfg, get, self.state)
+
+    def test_install_runner_name_and_intent_both_required(self):
+        req = self.install_request()
+        for change in (dict(actual="other"), dict(selected="other"), dict(count=2),
+                       dict(status="queued"), dict(name="plan " + req["digest"])):
+            with self.subTest(change=change), self.assertRaisesRegex(mandate.Held, "RUN_NOT_AUTHORIZED"):
+                self.install_call(req, **change)
+        for field, value in (("id", 321), ("run_attempt", 2), ("path", mandate.WORKFLOW),
+                             ("head_sha", "c" * 40), ("repository", {"id": 18})):
+            with self.subTest(field=field), patch.dict(self.run, {field: value}), self.assertRaisesRegex(
+                    mandate.Held, "RUN_NOT_AUTHORIZED"):
+                self.install_call(req)
+        with patch.dict(self.env, id=5), self.assertRaisesRegex(mandate.Held, "ENVIRONMENT_UNPROTECTED"):
+            self.install_call(req)
+        self.assertFalse(any(self.state.iterdir()))
+
+    def test_install_host_survives_review_resume_and_return(self):
+        req = self.install_request()
+        review = self.install_call(req)
+        path = self.state / req["run"]
+        plan = {"module": "mcp"}
+        stamp = mandate.digest(plan)
+        store.save(path / "plan.review", {"request": req, "review": review})
+        store.save(path / "plan", {"status": "PLANNED", "plan": plan, "planSha256": stamp})
+        apply = dict(req, phase="apply", digest=stamp)
+        with patch.dict(self.cfg, runnerName="other"), self.assertRaisesRegex(mandate.Held, "HOST_DRIFT"):
+            self.install_call(apply)
+        with patch.object(self, "reviews", []), self.assertRaisesRegex(mandate.Held, "EXACT_HUMAN_REVIEW"):
+            self.install_call(apply)
+        self.assertFalse((self.state / ("install-host-" + stamp)).exists())
+        self.install_call(apply)
+        for phase, key in (("plan", "resumePlan"), ("rollback", "digest")):
+            run = "124" if phase == "plan" else "125"
+            for value, name in ((stamp, "other"), ("c" * 64, self.cfg["runnerName"])):
+                retry = self.install_request(run, phase, **{key: value})
+                with patch.dict(self.cfg, runnerName=name), self.assertRaisesRegex(mandate.Held, "HOST_DRIFT"):
+                    self.install_call(retry)
+                self.assertFalse((self.state / run).exists())
+            retry = self.install_request(run, phase, **{key: stamp})
+            if phase == "rollback":
+                with patch.object(self, "reviews", []), self.assertRaisesRegex(mandate.Held, "EXACT_HUMAN_REVIEW"):
+                    self.install_call(retry)
+            self.install_call(retry)
+            if phase == "plan":
+                directory = self.state / run
+                store.save(directory / "plan.review", {"request": retry})
+                store.save(directory / "plan", store.read(path / "plan"))
+                resumed = dict(retry, phase="apply", digest=stamp)
+                with patch.object(self, "reviews", []), self.assertRaisesRegex(mandate.Held, "EXACT_HUMAN_REVIEW"):
+                    self.install_call(resumed)
+                self.install_call(resumed)
 
     def test_r3_window_blocks_approval_consumption_at_expiry(self):
         self.cfg["semanticBackendAliases"] = []

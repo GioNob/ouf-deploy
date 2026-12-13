@@ -332,10 +332,66 @@ def execute(mode, raw=b""):
         return {"readback": "VERIFIED"}
 
 
+def start_runner(archive):
+    """Custodian handoff after verified seed. No token in cloud-init or argv."""
+    import pwd
+    with locked():
+        seed = read("seed.json")
+        cfg = seed["initial"]
+        boot = read("boot.json")
+        check(str(ROOT) == seed["seedRoot"] and boot["instanceId"] == generation()
+              and boot["seedSha256"] == digest(canonical(seed))
+              and os.uname().nodename == cfg["dnsName"], "SEED_HOST")
+        verify_clone(seed)
+        plan = read("plan.json")
+        validate_plan(cfg, plan)
+        verified = read("verified.json")
+        planned, intent = read("planned.json"), read("intent.json")
+        receipt = private_record(Path(cfg["paths"]["journal"]) / ("a2-review-" + plan["planSha256"] + ".json"))
+        check(all(planned[k] == v for k, v in boot.items())
+              and planned["planSha256"] == receipt["planSha256"] == plan["planSha256"]
+              and intent["previousReceiptSha256"] == digest(canonical(planned))
+              and verified["previousReceiptSha256"] == digest(canonical(intent))
+              and verified["reviewRef"] == receipt["reviewRef"] == "ref:review/" + digest(canonical(intent["reviewProof"])),
+              "SEED_UNCERTAIN")
+        verify_result(cfg, plan, receipt, verified["native"])
+        account = pwd.getpwnam(cfg["runnerAccount"])
+        directory = Path(cfg["paths"]["runner"])
+        trusted(directory.parent)
+        info = directory.lstat()
+        check(account.pw_uid > 0 and account.pw_shell == "/usr/sbin/nologin"
+              and account.pw_dir == str(directory) and stat.S_ISDIR(info.st_mode)
+              and info.st_uid == account.pw_uid and stat.S_IMODE(info.st_mode) == 0o700
+              and re.fullmatch(r"/[A-Za-z0-9_./@+-]+", str(directory)) and not any(directory.iterdir()),
+              "RUNNER_HOME")
+        trusted(archive)
+        check(archive.is_absolute() and archive.is_file() and str(archive).isprintable(), "RUNNER_ARCHIVE")
+        script = Path(cfg["paths"]["rootClone"]) / "scripts/bootstrap-runner.sh"
+        trusted(script)
+        body = script.read_bytes()
+        check(body == run("/usr/bin/git", "-C", cfg["paths"]["rootClone"], "cat-file", "blob",
+                          cfg["deployCommit"] + ":scripts/bootstrap-runner.sh"), "SEED_CLONE")
+        # A fresh mount namespace per job, including HOME, _diag and the checkout.
+        cmd = ["/usr/bin/systemd-run", "--quiet", "--wait", "--pipe", "--collect", "--expand-environment=no",
+               "--unit=" + cfg["runnerUnit"], "--uid=" + cfg["runnerAccount"],
+               "--working-directory=" + str(directory), "--property=LimitCORE=0",
+               "--property=PrivateTmp=yes", "--property=UMask=0077",
+               f"--property=TemporaryFileSystem={directory}:rw,noswap,mode=0700,uid={account.pw_uid}",
+               "/bin/bash", "-c", body.decode(), "bootstrap-runner",
+               *(cfg[k] for k in ("runnerAccount", "runnerRepository", "runnerUnit", "runnerName", "runnerLabel")),
+               str(directory), str(archive)]
+    subprocess.run(cmd, check=True, env=ENV, cwd="/", stdin=sys.stdin.buffer,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return {"status": "RUNNER_EXITED"}
+
+
 def main():
     try:
         check(sys.flags.isolated and os.geteuid() == 0, "SEED_ROOT")
         os.umask(0o077)
+        if len(sys.argv) == 3 and sys.argv[1] == "runner":
+            print(canonical(start_runner(Path(sys.argv[2]))).decode())
+            return
         mode, = sys.argv[1:]
         check(mode in ("boot", "status", "apply"), "SEED_MODE")
         raw = sys.stdin.buffer.read(16385) if mode == "apply" else b""

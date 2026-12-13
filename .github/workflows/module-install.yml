@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       module:
-        description: Modulo con sezione install nel profilo privato
+        description: ID logico dell'istanza nel profilo privato
         required: true
         type: string
       resume_plan:
@@ -17,7 +17,6 @@ concurrency:
   group: ouf-vps-privileged-operations
   cancel-in-progress: false
 env:
-  MODULE: ${{ inputs.module }}
   RESUME_PLAN: ${{ inputs.resume_plan }}
   RETURN_PLAN: ${{ inputs.return_plan }}
 jobs:
@@ -27,19 +26,62 @@ jobs:
     timeout-minutes: 5
     outputs:
       digest: ${{ steps.intent.outputs.digest }}
+      label: ${{ steps.intent.outputs.label }}
+      module: ${{ steps.intent.outputs.module }}
+      binding: ${{ steps.intent.outputs.binding }}
     steps:
       - id: intent
+        env:
+          INSTANCE: ${{ inputs.module }}
+          ROUTES: ${{ secrets.OUF_INSTALL_ROUTES }}
+          ROUTES_SHA256: ${{ vars.OUF_INSTALL_ROUTES_SHA256 }}
         run: |
           /usr/bin/python3 -I - <<'PY'
           import hashlib, json, os, re
           e = os.environ
-          module, resume, rollback = (e[k] for k in ("MODULE", "RESUME_PLAN", "RETURN_PLAN"))
-          if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,100}", module):
-              raise SystemExit("INVALID_MODULE")
+          instance, resume, rollback = (e[k] for k in ("INSTANCE", "RESUME_PLAN", "RETURN_PLAN"))
+          def check(ok):
+              if not ok:
+                  raise SystemExit("INVALID_RUNNER_BINDING")
+          def unique(pairs):
+              obj = dict(pairs)
+              check(len(obj) == len(pairs))
+              return obj
+          def name(value):
+              return isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,100}", value)
+          def sha(value):
+              return hashlib.sha256(value.encode()).hexdigest()
+          raw = e.pop("ROUTES")
+          check(name(instance) and sha(raw) == e["ROUTES_SHA256"])
+          try:
+              routes = json.loads(raw, object_pairs_hook=unique)
+          except (ValueError, RecursionError):
+              raise SystemExit("INVALID_RUNNER_BINDING") from None
+          check(type(routes) is dict and routes.keys() == {"contract", "repository", "deployCommit", "hosts"}
+                and routes["contract"] == "ouf.install-routes.v1" and routes["repository"] == e["GITHUB_REPOSITORY"]
+                and routes["deployCommit"] == e["GITHUB_SHA"] and type(routes["hosts"]) is list)
+          labels = {"self-hosted", "linux", "windows", "macos", "x64", "x86", "arm", "arm64"}
+          runners, targets = set(), {}
+          for host in routes["hosts"]:
+              check(type(host) is dict and host.keys() == {"label", "runnerSha256", "instances"})
+              label, runner, items = host["label"], host["runnerSha256"], host["instances"]
+              check(name(label) and label.lower() not in labels and isinstance(runner, str)
+                    and re.fullmatch("[0-9a-f]{64}", runner) and runner not in runners and type(items) is dict and items)
+              labels.add(label.lower())
+              runners.add(runner)
+              modules = set()
+              for key, module in items.items():
+                  check(name(key) and name(module) and key not in targets and module not in modules)
+                  targets[key] = label, runner, module
+                  modules.add(module)
+          check(instance in targets)
+          label, runner, module = targets[instance]
           if (resume and rollback) or any(not re.fullmatch("[0-9a-f]{64}", v) for v in (resume, rollback) if v):
               raise SystemExit("INVALID_PLAN")
           scope = dict(run=e["GITHUB_RUN_ID"], attempt=e["GITHUB_RUN_ATTEMPT"], commit=e["GITHUB_SHA"],
                        operation="module-install", schema="ouf.module-install.v1", module=module)
+          binding = sha(json.dumps([runner, scope["run"], scope["attempt"], scope["commit"], module],
+                                   separators=(",", ":")))
           if resume:
               scope["resumePlan"] = resume
           stamp = rollback or hashlib.sha256(json.dumps(scope, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
@@ -49,13 +91,16 @@ jobs:
               with open(e["GITHUB_STEP_SUMMARY"], "a") as out:
                   print(review, file=out)
           with open(e["GITHUB_OUTPUT"], "a") as out:
+              print("label=" + label, file=out)
+              print("module=" + module, file=out)
+              print("binding=" + binding, file=out)
               print("digest=" + stamp, file=out)
           PY
   plan:
     if: inputs.return_plan == ''
     needs: intent
-    name: plan ${{ needs.intent.outputs.digest }}
-    runs-on: &vps [self-hosted, Linux, X64, ouf-vps-test]
+    name: plan ${{ needs.intent.outputs.digest }} ${{ needs.intent.outputs.binding }}
+    runs-on: &host [self-hosted, Linux, X64, "${{ needs.intent.outputs.label }}"]
     permissions: &permissions {contents: read, actions: read, deployments: read}
     timeout-minutes: 40
     env:
@@ -64,6 +109,20 @@ jobs:
     outputs:
       digest: ${{ steps.call.outputs.digest }}
     steps:
+      - &identity
+        name: Verify selected runner
+        env:
+          SELECTED: ${{ needs.intent.outputs.binding }}
+          MODULE: ${{ needs.intent.outputs.module }}
+        run: |
+          /usr/bin/python3 -I -B - <<'PY'
+          import hashlib, json, os
+          e = os.environ
+          name = hashlib.sha256(e["RUNNER_NAME"].encode()).hexdigest()
+          scope = [name, e["GITHUB_RUN_ID"], e["GITHUB_RUN_ATTEMPT"], e["GITHUB_SHA"], e["MODULE"]]
+          if hashlib.sha256(json.dumps(scope, separators=(",", ":")).encode()).hexdigest() != e["SELECTED"]:
+              raise SystemExit("RUNNER_MISMATCH")
+          PY
       - &client
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -72,6 +131,7 @@ jobs:
       - &invoke
         id: call
         env:
+          MODULE: ${{ needs.intent.outputs.module }}
           REVIEW_TOKEN: ${{ github.token }}
         run: |
           /usr/bin/python3 -I -B - <<'PY'
@@ -103,9 +163,9 @@ jobs:
               print("digest=" + stamp, file=out)
           PY
   apply:
-    needs: plan
-    name: apply ${{ needs.plan.outputs.digest }}
-    runs-on: *vps
+    needs: [intent, plan]
+    name: apply ${{ needs.plan.outputs.digest }} ${{ needs.intent.outputs.binding }}
+    runs-on: *host
     permissions: *permissions
     environment: ouf-vps-privileged
     timeout-minutes: 40
@@ -113,13 +173,14 @@ jobs:
       PHASE: apply
       DIGEST: ${{ needs.plan.outputs.digest }}
     steps:
+      - *identity
       - *client
       - *invoke
   rollback:
     if: inputs.return_plan != ''
     needs: intent
-    name: rollback ${{ needs.intent.outputs.digest }}
-    runs-on: *vps
+    name: rollback ${{ needs.intent.outputs.digest }} ${{ needs.intent.outputs.binding }}
+    runs-on: *host
     permissions: *permissions
     environment: ouf-vps-privileged
     timeout-minutes: 40
@@ -127,5 +188,6 @@ jobs:
       PHASE: rollback
       DIGEST: ${{ needs.intent.outputs.digest }}
     steps:
+      - *identity
       - *client
       - *invoke

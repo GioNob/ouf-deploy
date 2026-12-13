@@ -148,8 +148,35 @@ def github_reader(repo, token):
     return get
 
 
+def install_host(req, policy, runner, state):
+    """The runner name is an A2 policy fact. Keep it across fresh recovery runs."""
+    from store import read
+
+    host = {"repositoryId": policy["repositoryId"], "runnerName": runner,
+            "commit": req["commit"], "module": req["module"]}
+    phase = req["phase"]
+    original = req["digest"] if phase == "rollback" else req.get("resumePlan")
+    if original:
+        record = state / ("install-host-" + original)
+        need(record.is_file() and read(record) == host, "MODULE_INSTALL_HOST_DRIFT")
+    if phase == "apply":
+        directory = state / req["run"]
+        record = state / ("install-host-" + req["digest"])
+        need(all((directory / name).is_file() for name in ("plan.host", "plan.review", "plan")),
+             "MODULE_INSTALL_HOST_DRIFT")
+        proposal = read(directory / "plan")
+        need(read(directory / "plan.host") == host
+             and read(directory / "plan.review")["request"] == dict(req, phase="plan", digest=intent(req))
+             and proposal.get("status") == "PLANNED"
+             and proposal.get("planSha256") == req["digest"] == digest(proposal["plan"])
+             and (not original or original == req["digest"])
+             and (not (directory / "apply.review").exists() or record.is_file())
+             and (not record.exists() or read(record) == host), "MODULE_INSTALL_HOST_DRIFT")
+    return host
+
+
 def authorize(req, policy, get, state):
-    from store import begin_plan, consume_approval
+    from store import begin_plan, consume_approval, save
 
     validate(req, policy)
     path = "/actions/runs/" + req["run"]
@@ -170,11 +197,19 @@ def authorize(req, policy, get, state):
          and run["head_branch"] == policy["branch"]
          and run["repository"]["id"] == run["head_repository"]["id"] == policy["repositoryId"],
          "RUN_NOT_AUTHORIZED")
-    jobs = get(path + "/attempts/1/jobs?per_page=100")["jobs"]
+    page = get(path + "/attempts/1/jobs?per_page=100")
+    jobs = page["jobs"]
     runner = policy.get("runnerName") or policy["runner"]
-    need(any(job.get("status") == "in_progress" and job.get("runner_name") == runner
-             and job.get("name") == req["phase"] + " " + req["digest"] for job in jobs),
-         "RUN_NOT_AUTHORIZED")
+    expected = req["phase"] + " " + req["digest"]
+    if installing and "runnerName" in policy:
+        # The protected intent pins the selected name without publishing it.
+        need(isinstance(policy["runnerName"], str) and policy["runnerName"], "RUN_NOT_AUTHORIZED")
+        runner_sha = hashlib.sha256(runner.encode()).hexdigest()
+        expected += " " + digest([runner_sha, req["run"], req["attempt"], req["commit"], req["module"]])
+    matching = [job for job in jobs if job.get("status") == "in_progress" and job.get("name") == expected]
+    if installing:
+        need(page.get("total_count", len(jobs)) == len(jobs) and len(matching) == 1, "RUN_NOT_AUTHORIZED")
+    need(any(job.get("runner_name") == runner for job in matching), "RUN_NOT_AUTHORIZED")
     if (status_review := authorize_protected_ref(req, policy, get, state)) is not None:
         return status_review
     env = get("/environments/" + quote(policy["environment"], safe=""))
@@ -183,9 +218,13 @@ def authorize(req, policy, get, state):
          and len(rules) == 1, "ENVIRONMENT_UNPROTECTED")
     reviewers = {r["reviewer"]["id"] for r in rules[0]["reviewers"] if r["type"] == "User"}
     allowed = reviewers.intersection(policy["reviewerIds"])
+    if installing:
+        host = install_host(req, policy, runner, state)
     if req["phase"] == "plan":
         need(allowed, "ENVIRONMENT_UNPROTECTED")
         begin_plan(state / req["run"])
+        if installing:
+            save(state / req["run"] / "plan.host", host)
         return digest({"mandate": req, "environmentId": env["id"], "approval": "none"})
     if req.get("operation") == "apisix-runtime-key" and req["phase"] == "verify":
         from store import read
@@ -209,6 +248,11 @@ def authorize(req, policy, get, state):
                  and read(previous) == {"request": req, "review": review}, "MODULE_INSTALL_REVIEW_DRIFT")
             return review
     consume_module_approval(req, policy, state, index, review, consume_approval)
+    if installing and req["phase"] == "apply":
+        # Before the native install intent, under the same root lock.
+        record = state / ("install-host-" + req["digest"])
+        if not record.exists():
+            save(record, host)
     return review
 
 
