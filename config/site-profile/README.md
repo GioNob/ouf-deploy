@@ -65,8 +65,14 @@ I nomi pubblici dei campi seguono lo schema, anche quando contengono punti.
   Fra host servono DNS instradabile, TLS e flussi ammessi.
 - `release` vincola la distinta con riferimento e SHA-256 esadecimale
   minuscolo di 64 caratteri e il deploy con commit di 40 caratteri.
-  `versions` associa ID di componenti a versioni fissate di sistema, strumenti
-  e immagini. Il controllo della distinta richiede gli input della generazione.
+  La mappa `versions` richiede le tre chiavi `system` (sistema), `tools`
+  (strumenti) e `image` (immagini infrastrutturali). Può contenere altri ID
+  di componente. Ogni valore indica una versione che inizia con una cifra,
+  eventualmente preceduta da `v` o `V` e qualificata con il nome del componente
+  (per esempio `component:v3.0`), oppure un digest `sha256:` di 64 cifre
+  esadecimali minuscole, anche nella forma `component@sha256:…`. Gli alias
+  come `latest` e `stable` sono esclusi. La generazione deve verificare
+  copertura e corrispondenza dei singoli componenti con la distinta approvata.
 
 ## IAM, PKI e binding
 
@@ -105,14 +111,17 @@ UID/GID, bind, sonda, limiti, ruoli endpoint e `settings`. Tutte richiedono
 I nomi ammessi sono quelli elencati nello schema. Non c'è una mappa libera
 di variabili. Le origini, le identità e le porte si proiettano dai rispettivi
 record. Gateway e MCP possono stare su host differenti. In `file-first`
-schema.gov, worker e mirror sono spenti. Con R3 spento sono esclusi schema.gov
-e worker. La verticale spenta esclude l'attivazione in Ingestion.
+schema.gov e worker sono spenti. Il booleano `mirror` è sempre esplicito nelle
+impostazioni Semantic e ammette entrambi i valori. Con R3 spento sono esclusi
+schema.gov e worker. La verticale spenta esclude l'attivazione in Ingestion.
 
 ## Limiti della verifica e prove
 
-Lo schema è JSON Schema 2020-12 con soli riferimenti interni. Il lettore
-applica il sottoinsieme usato qui e aggiunge i controlli lessicali sui numeri,
-la sintassi IP, CIDR e host delle URL e la distinzione delle chiavi PKI.
+Lo schema è JSON Schema 2020-12 con soli riferimenti interni. Verifica la
+forma degli indirizzi IPv4 e IPv6, i relativi prefissi CIDR e le etichette
+DNS nelle URL. Il lettore ricontrolla indirizzi e URL con la libreria standard,
+rifiuta i CIDR con bit host impostati e verifica la forma lessicale dei numeri
+e la distinzione delle chiavi PKI.
 Il task 03 verifica esistenza e coerenza dei riferimenti, grafo, collisioni,
 isolamento, radici e destinazioni dei bind, TLS e compatibilità delle proiezioni
 native. Una lettura riuscita non autorizza alcuna operazione.
