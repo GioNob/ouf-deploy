@@ -3,15 +3,19 @@ import base64
 import hashlib
 import ipaddress
 import json
+import os
 from pathlib import Path, PurePosixPath
 import re
+import subprocess
 import sys
 import time
 from urllib.parse import urlsplit
 
 
 HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE.parents[1]))
+REPO = HERE.parents[1]
+sys.path.insert(0, str(REPO))
+from tools.module_release.contract import inline_secret
 from tools.privileged_executor.bootstrap import initial_profile
 from tools.site_profile.generate import build, canonical, _json
 from tools.site_profile.runner import binding as runner_binding
@@ -38,6 +42,7 @@ def validate(binding, policy, cfg):
            "reviewerId reviewKey validFrom validUntil cloneUrl dockerUrl dockerSha256 "
            "containerdUrl containerdSha256")
     b = binding
+    require(not any(inline_secret(value) for value in b.values() if isinstance(value, str)))
     require(b["hostId"] == cfg["hostId"] and b["seedRef"] == cfg["seedRef"])
     require(b["networkAuthorized"] is True and b["protected"] is True)
     for k in ("validFrom", "validUntil", "sshPort", "environmentId", "reviewerId"):
@@ -83,6 +88,24 @@ def validate(binding, policy, cfg):
     return pins
 
 
+def approved_scripts(commit):
+    require(re.fullmatch("[0-9a-f]{40}", commit))
+    env = {**os.environ, "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": ""}
+
+    def cat(kind, ref):
+        return subprocess.check_output(["git", "--no-replace-objects", "cat-file", kind, ref],
+                                       cwd=REPO, env=env, stdin=subprocess.DEVNULL,
+                                       stderr=subprocess.DEVNULL)
+
+    require(cat("-t", commit).strip() == b"commit")
+    scripts = {}
+    for name in ("installer-seed.guest.py", "install-docker.sh"):
+        blob = cat("blob", f"{commit}:scripts/a5/{name}")
+        require(blob and (HERE / name).read_bytes().replace(b"\r\n", b"\n") == blob)
+        scripts[name] = blob
+    return scripts
+
+
 def render(batch, host_id, binding):
     cfg = initial_profile(batch, host_id)
     runner_binding(cfg)
@@ -101,7 +124,9 @@ def render(batch, host_id, binding):
                 for item in batch["hosts"].values()) == 1)
     vm["vmName"] = short_name
     guest = {k: v for k, v in binding.items() if k not in vm}
-    guest.update(initial=cfg, pins=pins, bindingSha256=hashlib.sha256(canonical(binding)).hexdigest())
+    scripts = approved_scripts(cfg["deployCommit"])
+    guest.update(initial=cfg, pins=pins, bindingSha256=hashlib.sha256(canonical(binding)).hexdigest(),
+                 scriptSha256={k: hashlib.sha256(v).hexdigest() for k, v in scripts.items()})
     root = binding["seedRoot"]
 
     def file(name, data):
@@ -109,8 +134,7 @@ def render(batch, host_id, binding):
                 "encoding": "b64", "content": base64.b64encode(data).decode("ascii")}
 
     files = [file("seed.json", canonical(guest))]
-    for name in ("installer-seed.guest.py", "install-docker.sh"):
-        files.append(file(name, (HERE / name).read_bytes().replace(b"\r\n", b"\n")))
+    files.extend(file(name, data) for name, data in scripts.items())
     cloud = {
         "fqdn": cfg["dnsName"], "prefer_fqdn_over_hostname": True,
         "disable_root": True, "ssh_pwauth": False, "ssh_deletekeys": True,

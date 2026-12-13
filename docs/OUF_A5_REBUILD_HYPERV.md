@@ -28,6 +28,8 @@ $params = @{
 
 `-SeedOnly` costruisce in memoria i dati cloud-init, controlla il workspace e l'immagine e restituisce `OFFLINE`, capacità, digest dichiarativo e un nuovo ID NoCloud. Non importa Hyper-V. Gli override del profilo sono rifiutati. Il generatore usa la validazione dell'intero lotto e `initial_profile` del passo 06. Il guest riceve solo la proiezione locale. A parità di dati e codice il digest di user-data è stabile. L'ID in meta-data cambia sempre.
 
+Il compilatore rifiuta credenziali riconoscibili in ogni valore testuale del binding. Richiede Git locale e i blob di `installer-seed.guest.py` e `install-docker.sh` al `deployCommit` approvato. Confronta i file locali con quei blob, ammettendo solo la conversione da CRLF a LF. Inserisce in user-data i byte Git verificati e in `seed.json` le due impronte `scriptSha256`. Un oggetto mancante o un file difforme interrompe la generazione offline.
+
 ### Contratto privato del riferimento
 
 JSON UTF-8 senza BOM, campi chiusi, chiavi uniche. L'esempio eseguibile sintetico è `fixture` in [test_installer_seed.py](../tests/test_installer_seed.py). I percorsi di input relativi partono dalla directory del documento.
@@ -47,6 +49,8 @@ Solo nella finestra autorizzata del banco, sostituire `-SeedOnly` con `-QemuImg 
 
 Il comando `boot` di cloud-init verifica Linux, pidfd, Python, nome completo, IP/prefisso, risoluzione e sincronizzazione. Installa e controlla i pacchetti, verifica i due archivi prima dell'estrazione e rilegge le versioni dal daemon. Prepara il clone root e le directory di 06. Il passo 08 trova account senza login, directory runner e inbox 0700, journal di root e identità in `initial.json`. Non avviene registrazione. Non assegnare al runner socket Docker, chiavi o sudo generico.
 
+Al primo controllo deve esserci una sola interfaccia attiva con IPv4 globale, con il solo indirizzo e prefisso autorizzati. Dopo il provisioning e a ogni rilettura il nome dell'interfaccia deve restare uguale. In questa fase A5 avvia un daemon nuovo. L'unico altro indirizzo ammesso è il gateway del bridge predefinito Docker. Il guest confronta tipo e nome dell'interfaccia, gateway e prefisso con `docker network inspect bridge` e rifiuta sovrapposizioni con la rete di provisioning. Le reti applicative si creano nelle fasi successive.
+
 Il custode usa il percorso `seedRoot` selezionato e il canale root autenticato. Eseguire i due comandi in fasi separate.
 
 ```sh
@@ -63,9 +67,11 @@ sudo -n /usr/bin/python3 -I -B "$seedRoot/installer-seed.guest.py" apply < "$pro
 
 Il lock non bloccante del seed protegge rilettura di host, generazione, clone, piano e review. Nessun lock durante l'attesa umana. `boot.json` riserva la generazione prima del provisioning. Un boot ripetuto rilegge il piano conservato. Se incompleto, fermarsi e riconciliare senza rigenerarlo alla cieca.
 
-`intent.json` registra la prova prima dell'applicazione. Solo dopo la verifica della firma il seed deposita una volta in `paths.journal` il file root 0600 `a2-review-<planSha256>.json` del contratto `ouf.a2-initial-review.v1`. Il riferimento `ref:review/<sha256>` identifica i byte canonici della prova completa conservata nell'intento. Il passo 06 ricalcola il piano sotto il proprio lock. Con il formato di 06 che include `attempt`, il seed ammette il primo tentativo e confronta intento e risultato nativi nel journal con piano, job e review. Con il formato precedente verifica la rilettura nativa senza attribuirle un journal di 06.
+La review firmata include `uplink`, `scriptSha256` e `seedSha256` da `planned.json`. Confrontare le impronte con i blob approvati. Il guest ricontrolla i due file prima del provisioning, di `status` e di `apply`. Usare un commit che includa il formato 06 con `attempt`, `root` e journal nativo. Il seed ammette solo il primo tentativo di creazione della radice e dei quattro file previsti.
 
-Dopo l'intento un'interruzione richiede riconciliazione dei file e del journal e nuova review di ripresa. Non cancellare i parziali. `verified.json` conserva la rilettura nativa e il collegamento all'intento. Non equivale a readiness del sito.
+`intent.json` registra la prova prima dell'applicazione. Solo dopo la verifica della firma il seed deposita una volta in `paths.journal` il file root 0600 `a2-review-<planSha256>.json` del contratto `ouf.a2-initial-review.v1`. Il riferimento `ref:review/<sha256>` identifica i byte canonici della prova completa conservata nell'intento. Il passo 06 ricalcola il piano sotto il proprio lock. Prima di dichiarare `VERIFIED`, il seed rilegge la review, `a2-initial-00000001.intent.json` e `a2-initial-00000001.result.json` nel journal privato. Verifica piano, tempi, digest dell'intento, job, review ed esatta corrispondenza del risultato con la risposta di 06.
+
+Alla ripresa `SEED_CONSUMED` richiede la rilettura di `verified.json`, del collegamento all'intento, della firma storica e delle prove native. Una ricevuta assente, troncata o incoerente dopo l'intento produce `SEED_UNCERTAIN`. In entrambi i casi il seed impedisce una seconda applicazione. Per gli esiti incerti riconciliare i file e il journal e richiedere nuova review di ripresa. Conservare i parziali. La verifica del seed non attesta la readiness del sito.
 
 Le prove locali in [test_capture_a5_hyperv.py](../tests/test_capture_a5_hyperv.py), [test_installer_seed.py](../tests/test_installer_seed.py) e [test_a2_bootstrap.py](../tests/test_a2_bootstrap.py) coprono compilazione, firma, dinieghi e ripresa simulata. La prova VM di 31 e la custodia operativa **PET-authorization-033** restano distinte. Vedere il [registro D-065](CONFIGURATION_REGISTER.md#seed-vm-a5).
 

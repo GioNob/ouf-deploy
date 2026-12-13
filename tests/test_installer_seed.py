@@ -1,10 +1,12 @@
 """C7 offline. Synthetic input only, guest effects replaced before invocation."""
 import base64
 from contextlib import contextmanager, nullcontext
+from functools import cache
 import hashlib
 import importlib.util
 import ipaddress
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -19,6 +21,27 @@ from site_profile_fixture import approved, c4_bytes, facts_by_host, sha, v1, v2,
 
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts/a5"
+PAYLOAD = ("installer-seed.guest.py", "install-docker.sh")
+
+
+@cache
+def head():
+    return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=SCRIPTS).strip().decode()
+
+
+@cache
+def blob(name):
+    return subprocess.check_output(["git", "--no-replace-objects", "cat-file",
+                                    "blob", f"{head()}:scripts/a5/{name}"], cwd=SCRIPTS,
+                                   env={**os.environ, "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": ""})
+
+
+def snapshot(folder):
+    # Test the compiler against immutable payloads even during uncommitted guest edits.
+    folder.mkdir(exist_ok=True)
+    for name in PAYLOAD:
+        (folder / name).write_bytes(blob(name))
+    return folder
 
 
 def load(name):
@@ -39,8 +62,9 @@ def key(byte):
     return "ssh-ed25519 " + base64.b64encode(public).decode()
 
 
-def fixture(root, host="core", profile=None):
+def fixture(root, host="core", profile=None, commit=None):
     profile = profile or v2()
+    profile["release"]["deployCommit"] = head() if commit is None else commit
     if "edge" in profile["hosts"]:
         profile["hosts"]["edge"]["capacity"] = dict(cpuMillis=6000, memoryBytes=12 << 30,
                                                      diskBytes=80 << 30)
@@ -73,10 +97,11 @@ def fixture(root, host="core", profile=None):
                 manifest="manifest", facts=facts, binding=binding)
 
 
-def compile_one(root, ctx, host=None):
+def compile_one(root, ctx, host=None, scripts=None):
     path = root / "context"
     path.write_bytes(c4_bytes(ctx))
-    return seed.compile_host(path, sha(ctx), host or ctx["binding"]["hostId"])
+    with patch.object(seed, "HERE", scripts or snapshot(root / "payload")):
+        return seed.compile_host(path, sha(ctx), host or ctx["binding"]["hostId"])
 
 
 def contents(vm):
@@ -90,6 +115,41 @@ def contents(vm):
 class Projection(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+
+    def test_v4_inline_credential_never_reaches_user_data(self):
+        ctx = fixture(self.root)
+        sentinel = "Bearer SYNTHETIC_SENTINEL"
+        for field in ("environment", "switchName"):
+            with self.subTest(field=field):
+                bad = dict(ctx, binding=dict(ctx["binding"], **{field: sentinel}))
+                try:
+                    vm = compile_one(self.root, bad)
+                except ValueError as exc:
+                    self.assertNotIn(sentinel, str(exc))
+                else:
+                    self.assertFalse(sentinel in json.dumps(contents(vm)[1]), "credential in seed.json")
+                    self.fail("credential accepted")
+
+    def test_v5_both_payloads_pinned_and_hashed_in_signed_seed(self):
+        ctx = fixture(self.root)
+        scripts = snapshot(self.root / "payload")
+        for name in PAYLOAD:
+            with self.subTest(script=name):
+                (scripts / name).write_bytes(blob(name) + b"\n# synthetic change\n")
+                with self.assertRaises(ValueError):
+                    compile_one(self.root, ctx, scripts=scripts)
+            (scripts / name).write_bytes(blob(name).replace(b"\n", b"\r\n"))
+        cloud, config = contents(compile_one(self.root, ctx, scripts=scripts))
+        scripts_sent = {Path(f["path"]).name: base64.b64decode(f["content"])
+                        for f in cloud["write_files"] if Path(f["path"]).name in PAYLOAD}
+        self.assertEqual(scripts_sent, {name: blob(name) for name in PAYLOAD})
+        self.assertEqual(config.get("scriptSha256"),
+                         {name: hashlib.sha256(blob(name)).hexdigest() for name in PAYLOAD})
+
+    def test_v5_missing_commit_never_falls_back_to_checkout(self):
+        ctx = fixture(self.root, commit="b" * 40)
+        with self.assertRaises((ValueError, subprocess.CalledProcessError)):
+            compile_one(self.root, ctx)
 
     def test_v2_v5_one_host_at_a_time_reproducible_without_credentials(self):
         result = []
@@ -174,7 +234,7 @@ class Observations(unittest.TestCase):
         self.enterContext(patch.object(guest, "sys", SimpleNamespace(platform="linux", version_info=(3, 13, 1))))
         dns = self.enterContext(patch.object(guest.socket, "getaddrinfo",
                                     return_value=[(0, 0, 0, 0, (cfg["address"], 0))]))
-        addr = c4_bytes([{"addr_info": [{"local": cfg["address"], "prefixlen": 24}]}])
+        addr = c4_bytes([{"ifname": "uplink", "addr_info": [{"local": cfg["address"], "prefixlen": 24}]}])
         cmd = self.enterContext(patch.object(guest, "run", side_effect=[b"yes", addr]))
         guest.preflight(cfg)
         for responses, code in (([b"no"], "TIME"), ([b"yes", b"[]"], "NETWORK"),
@@ -187,6 +247,45 @@ class Observations(unittest.TestCase):
         guest.sys.version_info = (3, 12, 1)
         with self.assertRaisesRegex(guest.Held, "SEED_PYTHON"):
             guest.preflight(cfg)
+
+    def test_only_pinned_uplink_and_docker_default_bridge_after_provisioning(self):
+        cfg = self.cfg
+        os_stub = SimpleNamespace(pidfd_open=lambda pid: 7, getpid=lambda: 1, close=lambda fd: None,
+                                  uname=lambda: SimpleNamespace(nodename=cfg["initial"]["dnsName"]))
+        self.enterContext(patch.object(guest, "os", os_stub))
+        self.enterContext(patch.object(guest, "sys", SimpleNamespace(platform="linux", version_info=(3, 13, 1))))
+        self.enterContext(patch.object(guest.socket, "getaddrinfo",
+                                    return_value=[(0, 0, 0, 0, (cfg["address"], 0))]))
+        uplink = dict(ifname="uplink", addr_info=[dict(local=cfg["address"], prefixlen=24)])
+        subnet = ipaddress.IPv4Network(cfg["cidr"])
+        internal = ipaddress.IPv4Network((int(subnet.network_address) + 256, 24))
+        other = dict(ifname="other", addr_info=[dict(local=str(subnet[2]), prefixlen=25)])
+        bridge = dict(ifname="docker0", linkinfo=dict(info_kind="bridge"),
+                      addr_info=[dict(local=str(internal[1]), prefixlen=24)])
+        docker = dict(Name="bridge", Driver="bridge", Scope="local",
+                      Options={"com.docker.network.bridge.name": "docker0",
+                               "com.docker.network.bridge.default_bridge": "true"},
+                      IPAM=dict(Config=[dict(Subnet=str(internal), Gateway=str(internal[1]))]))
+        cmd = self.enterContext(patch.object(guest, "run"))
+        for extra in (other, bridge):
+            cmd.side_effect = [b"yes", c4_bytes([uplink, extra])]
+            with self.subTest(boot=extra["ifname"]), self.assertRaisesRegex(guest.Held, "SEED_NETWORK"):
+                guest.preflight(cfg)
+        cmd.side_effect = [b"yes", c4_bytes([bridge, uplink]), c4_bytes([docker])]
+        guest.preflight(cfg, "uplink")
+        for invalid in (dict(docker, Driver="other"), dict(docker, Options={}),
+                        dict(docker, IPAM={"Config": []})):
+            cmd.side_effect = [b"yes", c4_bytes([bridge, uplink]), c4_bytes([invalid])]
+            with self.assertRaisesRegex(guest.Held, "SEED_NETWORK"):
+                guest.preflight(cfg, "uplink")
+        for interfaces in ([uplink, other], [uplink, dict(other, addr_info=[dict(local=str(subnet[2]), prefixlen=24)])],
+                           [dict(uplink, ifname="other")], [uplink, dict(bridge, linkinfo={})],
+                           [uplink, dict(bridge, ifname="br-extra")],
+                           [uplink, dict(bridge, addr_info=[dict(local=str(internal[2]), prefixlen=24)])],
+                           [uplink, bridge, other], [dict(uplink, addr_info=uplink["addr_info"] + other["addr_info"])]):
+            cmd.side_effect = [b"yes", c4_bytes(interfaces), c4_bytes([docker])]
+            with self.subTest(names=[i["ifname"] for i in interfaces]), self.assertRaisesRegex(guest.Held, "SEED_NETWORK"):
+                guest.preflight(cfg, "uplink")
 
     def test_pinned_packages_runtime_and_cloud_failure(self):
         pins = self.cfg["pins"]
@@ -274,6 +373,7 @@ class Guest(unittest.TestCase):
         self.root = root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.cfg = contents(compile_one(root, fixture(root, profile=v1())))[1]
         self.cfg["seedRoot"] = str(root)
+        snapshot(root)
         self.journal = root / "journal"
         self.journal.mkdir()
         self.cfg["initial"]["paths"]["journal"] = str(self.journal)
@@ -281,9 +381,14 @@ class Guest(unittest.TestCase):
         self.initial = self.cfg["initial"]
         details = {k: self.initial[k] for k in ("installationId", "revision", "hostId", "a2Ref",
                    "seedRef", "profileSha256", "manifestSha256", "factsSha256", "deployCommit", "runnerName")}
-        details.update(step="06", operation="a2-initial", phase="plan", status="PLANNED",
+        modes = {"/opt/ouf-a2/lock": "0o600", "/opt/ouf-a2/profile.json": "0o600",
+                 "/usr/local/sbin/ouf-a2": "0o755", "/etc/sudoers.d/ouf-a2": "0o440"}
+        details.update(step="06", operation="a2-initial", phase="plan", status="PLANNED", attempt=1,
                        operations=["bootstrap-check"], configSha256=sha(self.initial),
-                       preconditionsSha256="a"*64, files={"entry": {"action": "create"}})
+                       preconditionsSha256="a"*64, root=dict(path="/opt/ouf-a2", action="create",
+                           before=None, after=dict(uid=0, mode="0o700")),
+                       files={path: dict(action="create", before=None, after=dict(mode=mode, sha256="a"*64))
+                              for path, mode in modes.items()})
         self.plan = {**details, "planSha256": sha(details)}
         self.enterContext(patch.object(guest, "ROOT", root))
         self.enterContext(patch.object(guest, "locked", return_value=nullcontext()))
@@ -292,8 +397,9 @@ class Guest(unittest.TestCase):
         self.enterContext(patch.object(guest, "sync_directory"))
         self.enterContext(patch.object(guest, "private_journal"))
         self.enterContext(patch.object(guest, "private_record", side_effect=lambda p: guest.decode(p.read_bytes())))
-        for name in ("preflight", "prepare", "tools", "verify_clone", "cloud_ready", "run"):
+        for name in ("preflight", "check_network", "prepare", "tools", "verify_clone", "cloud_ready", "run"):
             setattr(self, name, self.enterContext(patch.object(guest, name)))
+        self.preflight.return_value = "uplink"
         self.native = self.enterContext(patch.object(guest, "native", side_effect=self.invoke))
 
     def invoke(self, seed, mode, digest=None):
@@ -305,15 +411,14 @@ class Guest(unittest.TestCase):
         self.assertEqual(receipt["contract"], "ouf.a2-initial-review.v1")
         self.assertEqual(receipt["planSha256"], digest)
         result = {k: v for k, v in self.plan.items() if k not in ("files", "root", "phase", "status")}
-        if "attempt" in self.plan:
-            stamp = "2000-01-01T00:00:00+00:00"
-            intent = dict(plan=self.plan, review=receipt, startedAt=stamp)
-            result.update(status="VERIFIED", phase="apply", readback="VERIFIED", startedAt=stamp,
-                          finishedAt=stamp, durationMs=0, intentSha256=sha(intent),
-                          runId=14, runAttempt=1, jobId=15, reviewRef=receipt["reviewRef"])
-            (self.journal / "a2-initial-00000001.intent.json").write_bytes(c4_bytes(intent))
-            (self.journal / "a2-initial-00000001.result.json").write_bytes(c4_bytes(result))
-        return dict(result, phase="apply", readback="VERIFIED")
+        stamp = "2000-01-01T00:00:00+00:00"
+        intent = dict(plan=self.plan, review=receipt, startedAt=stamp)
+        result.update(status="VERIFIED", phase="apply", readback="VERIFIED", startedAt=stamp,
+                      finishedAt=stamp, durationMs=0, intentSha256=sha(intent),
+                      runId=14, runAttempt=1, jobId=15, reviewRef=receipt["reviewRef"])
+        (self.journal / "a2-initial-00000001.intent.json").write_bytes(c4_bytes(intent))
+        (self.journal / "a2-initial-00000001.result.json").write_bytes(c4_bytes(result))
+        return result
 
     def proof(self, **changes):
         review = dict(guest.read("planned.json"), phase="apply", decision="approved", runAttempt=1,
@@ -325,6 +430,10 @@ class Guest(unittest.TestCase):
     def test_v6_reboot_before_review_and_after_verified(self):
         self.assertEqual(guest.execute("boot"), {"status": "AWAITING_REVIEW"})
         first = guest.execute("status")
+        self.assertEqual(first["uplink"], "uplink")
+        self.assertEqual(first["seedSha256"], sha(self.cfg))
+        self.assertEqual(first.get("scriptSha256"), self.cfg["scriptSha256"])
+        self.preflight.assert_called_with(self.cfg, "uplink")
         guest.execute("boot")
         self.assertEqual(first, guest.execute("status"))
         self.prepare.assert_called_once()
@@ -334,9 +443,10 @@ class Guest(unittest.TestCase):
         intent = guest.read("intent.json")
         self.assertEqual(intent["previousReceiptSha256"], sha(first))
         self.assertEqual(guest.read("verified.json")["previousReceiptSha256"], sha(intent))
-        for mode in ("boot", "apply"):
-            with self.assertRaisesRegex(guest.Held, "SEED_CONSUMED"):
-                guest.execute(mode, self.proof())
+        with patch.object(guest.time, "time", return_value=self.cfg["validUntil"] + 1):
+            for mode in ("boot", "apply"):
+                with self.assertRaisesRegex(guest.Held, "SEED_CONSUMED"):
+                    guest.execute(mode, self.proof())
         self.assertEqual(self.native.call_count, 2)
 
     def test_v6_interrupted_plan_or_boot_never_reprepared(self):
@@ -349,9 +459,6 @@ class Guest(unittest.TestCase):
         self.native.assert_called_once()
 
     def test_journal_review_and_readback_for_attempt_bound_a2(self):
-        self.plan.pop("planSha256")
-        self.plan.update(attempt=1, root={"action": "create"})
-        self.plan["planSha256"] = sha(self.plan)
         guest.execute("boot")
         self.assertEqual(list(self.journal.iterdir()), [])
         raw = self.proof()
@@ -367,6 +474,68 @@ class Guest(unittest.TestCase):
         with self.assertRaisesRegex(guest.Held, "SEED_UNCERTAIN"):
             guest.verify_result(self.initial, self.plan, receipt, dict(result, jobId=16))
 
+    def test_legacy_or_incomplete_plan_cannot_reach_review(self):
+        for missing in (("root", "attempt"), ("root",), ("attempt",)):
+            body = {k: v for k, v in self.plan.items() if k not in (*missing, "planSha256")}
+            with self.subTest(missing=missing), self.assertRaisesRegex(guest.Held, "SEED_PLAN"):
+                guest.validate_plan(self.initial, dict(body, planSha256=sha(body)))
+
+    def test_no_verified_without_native_result(self):
+        guest.execute("boot")
+        def partial(*args):
+            result = self.invoke(*args)
+            (self.journal / "a2-initial-00000001.result.json").unlink()
+            return result
+        self.native.side_effect = partial
+        with self.assertRaisesRegex(guest.Held, "SEED_UNCERTAIN"):
+            guest.execute("apply", self.proof())
+        self.assertFalse((self.root / "verified.json").exists())
+
+    def test_native_records_must_match_exactly(self):
+        guest.execute("boot")
+        guest.execute("apply", self.proof())
+        result = guest.read("verified.json")["native"]
+        source = self.journal / "a2-initial-00000001.intent.json"
+        target = self.journal / "a2-initial-00000001.result.json"
+        intent = guest.private_record(source)
+        receipt = intent["review"]
+        for change in (dict(jobId=16), dict(reviewRef="ref:review/other"), dict(durationMs=True),
+                       dict(finishedAt=None), dict(finishedAt="invalid"), dict(status="UNCERTAIN")):
+            altered = dict(result, **change)
+            target.write_bytes(c4_bytes(altered))
+            with self.subTest(field=next(iter(change))), self.assertRaisesRegex(guest.Held, "SEED_UNCERTAIN"):
+                guest.verify_result(self.initial, self.plan, receipt, altered)
+        changed = dict(intent, review=dict(receipt, runAttempt=True))
+        altered = dict(result, intentSha256=sha(changed))
+        source.write_bytes(c4_bytes(changed))
+        target.write_bytes(c4_bytes(altered))
+        with self.assertRaisesRegex(guest.Held, "SEED_UNCERTAIN"):
+            guest.verify_result(self.initial, self.plan, receipt, altered)
+
+    def test_v6_torn_or_unlinked_final_record_is_uncertain_without_replay(self):
+        guest.execute("boot")
+        guest.execute("apply", self.proof())
+        verified = guest.read("verified.json")
+        for raw in (b"", b"{", c4_bytes({}), c4_bytes(dict(verified, previousReceiptSha256="a"*64)),
+                    c4_bytes(dict(verified, native=dict(verified["native"], jobId=16)))):
+            (self.root / "verified.json").write_bytes(raw)
+            with self.subTest(length=len(raw)), self.assertRaisesRegex(guest.Held, "SEED_UNCERTAIN"):
+                guest.execute("boot")
+        (self.root / "verified.json").write_bytes(c4_bytes(verified))
+        (self.journal / "a2-initial-00000001.intent.json").write_bytes(b"")
+        with self.assertRaisesRegex(guest.Held, "SEED_UNCERTAIN"):
+            guest.execute("apply", self.proof())
+        self.assertEqual(self.native.call_count, 2)
+
+    def test_local_payload_drift_blocks_apply(self):
+        guest.execute("boot")
+        for name in PAYLOAD:
+            (self.root / name).write_bytes(b"changed")
+            with self.subTest(script=name), self.assertRaisesRegex(guest.Held, "SEED_SCRIPT"):
+                guest.execute("apply", self.proof())
+            (self.root / name).write_bytes(blob(name))
+        self.native.assert_called_once()
+
     def test_v6_uncertain_apply_retains_intent(self):
         guest.execute("boot")
         self.native.side_effect = InterruptedError
@@ -381,6 +550,7 @@ class Guest(unittest.TestCase):
     def test_review_required_bound_to_instance_host_plan_and_job(self):
         guest.execute("boot")
         for update in ({"hostId": "edge"}, {"instanceId": "b"*32}, {"planSha256": "c"*64},
+                       {"seedSha256": "a"*64}, {"scriptSha256": {}}, {"uplink": "other"},
                        {"deployCommit": "d"*40}, {"environmentId": 1}, {"protected": False},
                        {"reviewerId": 1}, {"decision": "comment"}, {"runAttempt": 2},
                        {"jobId": True}, {"expiresAt": 1}, {"extra": 1}):
