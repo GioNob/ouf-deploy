@@ -13,7 +13,7 @@ from types import SimpleNamespace
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from tools.privileged_executor.semantic_t2_install_books import (
-    LEGACY_EXCLUDED, ROW_SITE, STEP_B, row_stamp, verify_row_transition)
+    LEGACY_EXCLUDED, ROW_FILES, ROW_SITE, ROW_SOURCES, STEP_B, row_stamp, verify_row_transition)
 from tools.semantic_authority_mandates import mandates as M
 from tools.semantic_provider_r3 import compose as C, install_common as I
 from tools.semantic_provider_r3 import semantic_identity_v25 as S, semantic_t2 as T2
@@ -441,16 +441,27 @@ def command(args):
     C.require(site.keys() == (SITE_KEYS | {'custody', 'image'} | extra if release else SITE_KEYS)
               and (release or site['schema'] == 'ouf.semantic-provider-r3-t2-book-site.v1'),
               SITE_DRIFT)
-    index = C.document(reader.bound(site['baseInputs']))
-    C.require(index.keys() == {'schema', 'files', 'sources'}
-              and index['schema'] == 'ouf.semantic-provider-r3-inputs.v1', T2.DRIFT)
-    raw_base = reader.bound(site['baseAuthorization'])
+    if extra:
+        model = site['rowModel']
+        returning = args.sequence == model['return']
+        C.require(ROW_FILES == C.DATA_INPUTS and ROW_SOURCES == {
+            C.MANDATES, 'tools/semantic_provider_operation/authorization.py'}, T2.DRIFT)
+        index, raw_base, settings = verify_row_transition(
+            model['roles']['return' if returning else 'forward'], site, {'path': args.site, 'sha256': args.site_sha256},
+            None, C.require, head=model['forward'] if returning else model['origin'],
+            sequence=args.sequence, preparing=args.operation == 'prepare', hashes=reader.hashes)
+    else:
+        index = C.document(reader.bound(site['baseInputs']))
+        C.require(index.keys() == {'schema', 'files', 'sources'}
+                  and index['schema'] == 'ouf.semantic-provider-r3-inputs.v1', T2.DRIFT)
+        raw_base = reader.bound(site['baseAuthorization'])
+        settings = C.document(reader.bound(index['files']['settings']))
     base = C.A.validate(raw_base)
-    settings = C.document(reader.bound(index['files']['settings']))
     install = Path(settings['installRoot'])
     origin = base['sequence']
-    C.require(raw_base == reader.read(install / 'authorization' / f'{origin}.json',
-                                     C.sha(raw_base)), T2.DRIFT)
+    if not extra:
+        C.require(raw_base == reader.read(install / 'authorization' / f'{origin}.json',
+                                         C.sha(raw_base)), T2.DRIFT)
     if release:
         pair = T2.origin_pair(base)
         C.require(extra or origin not in LEGACY_EXCLUDED, SITE_DRIFT)
@@ -474,11 +485,6 @@ def command(args):
     else:
         home = I.V.absolute(os.environ['HOME'])
     I.V.private_directory(home)
-    if extra:
-        direction = 'return' if args.sequence == pair[1] else 'forward'
-        verify_row_transition(site['rowModel']['roles'][direction], site, args.site_sha256, base,
-                              install, C.require, head=pair[0] if direction == 'return' else origin,
-                              sequence=args.sequence, preparing=args.operation == 'prepare', hashes=reader.hashes)
     work = home / f'semantic-t2-{args.sequence}'
     first_plan = args.operation == 'issue' and args.mode == 'plan' and not os.path.lexists(work)
     if release and (args.operation == 'prepare' or first_plan):

@@ -1555,3 +1555,12 @@ modo `0400`. [A2 e book](design/SEMANTIC_ROW_MODEL_SWITCHES.md#controlli-prima-d
 usano lo stesso verificatore sui quattro ruoli. La prova di parità usa
 gli stessi file per entrambi i percorsi. Il render della coppia 255/256
 non richiede una posizione successiva. Nessuna modifica al sito.
+
+## 14 dicembre 2026 · Sprint 05 · Review 77c/d · Terzo giro
+
+Riprodotti offline il digest di approvazione mancante e la perdita di
+`inputs.json` dopo il piano. Il [verificatore comune](design/SEMANTIC_ROW_MODEL_SWITCHES.md#controlli-prima-dello-stop)
+controlla le review del run emittente e delle riprese, la custodia e
+lo SHA-256 dei byte dell'indice. La prova sui quattro ruoli confronta
+le letture del book con i prerequisiti dichiarati e le riletture di A2
+prima dello stop. Nessun accesso al sito o cambio della sequenza D-140.

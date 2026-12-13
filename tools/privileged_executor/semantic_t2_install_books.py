@@ -460,7 +460,8 @@ def verify_closed_forward(state, closed_run, archive_hash, authorization_hash, n
           and document(issuing / "issue.claim") == {"parent": digest(stage), "plan": stamp}, HISTORY)
     if require_a:
         approved = stage_plan if issuing == stage_owner else document(issuing / "plan")
-        check("committedFrom" not in approved and stage_owner in (issuing, stage_run)
+        check(digest(issue["payload"]) == authorization_hash
+              and "committedFrom" not in approved and stage_owner in (issuing, stage_run)
               and (issuing.name == forward["run"] or approved["resume"]["origin"] == forward["run"]), HISTORY)
         verify_a_stage(issuing, approved, stage, plan, stamp, document, check)
         if issuing != stage_run:
@@ -471,16 +472,31 @@ def verify_closed_forward(state, closed_run, archive_hash, authorization_hash, n
     return plan, stage
 
 
+def evidence_digest(value):
+    return type(value) is str and value != "0"*64 and re.fullmatch("[0-9a-f]{64}", value)
+
+
 def verify_a_stage(owner, approved, stage, plan, signed, document, check):
-    request = document(owner / "sign.review")["request"]
+    def reviewed(phase):
+        record = document(owner / (phase + ".review"))
+        check(type(record) is dict and record.keys() == {"request", "review"}
+              and evidence_digest(record["review"]) and type(record["request"]) is dict, HISTORY)
+        return record["request"]
+
+    request = reviewed("sign")
     parent = digest(approved)
-    check(type(request) is dict and request.get("run") == owner.name and request.get("phase") == "sign"
-          and request.get("direction") == "forward" and request.get("attempt") == "1"
-          and request.get("digest") == signed
+    fields = {"commit", "run", "attempt", "direction", "queue", "release", "phase", "digest"}
+    check(request.keys() in (fields, fields | {"confirmNoReturn"})
+          and type(request.get("confirmNoReturn", False)) is bool
+          and type(request["commit"]) is str and re.fullmatch("[0-9a-f]{40}", request["commit"])
+          and request["release"] == "next" and request["queue"] == "empty"
+          and request["run"] == owner.name and request["phase"] == "sign"
+          and request["direction"] == "forward" and request["attempt"] == "1"
+          and request["digest"] == signed
           and approved["intent"] == digest({k: v for k, v in request.items() if k not in ("phase", "digest")})
           and all(approved[k] == plan[k] for k in ("head", "sequence", "rowModel", "old"))
           and stage.get("parent") == parent, HISTORY)
-    check(document(owner / "apply.review")["request"] == dict(request, phase="apply", digest=parent), HISTORY)
+    check(canonical(reviewed("apply")) == canonical(dict(request, phase="apply", digest=parent)), HISTORY)
 
 
 def verify_a_retries(issuing, closed, closing, stage, plan, run, document, check):
@@ -515,7 +531,15 @@ def verify_a_retries(issuing, closed, closing, stage, plan, run, document, check
         check(owner in visited and link["startRecoveryRun"] == current.name
               and link.get("effectRun", issuing.name) == current.name, HISTORY)
         reconciliation = document(run(owner) / receipt)
-        check(reconciliation["status"] == "RECONCILED" and link[receipt] == digest(reconciliation)
+        check(reconciliation.keys() == {"status", "run", "planSha256", "scope", "authority", "cleanup", "review"}
+              and reconciliation["status"] == "RECONCILED"
+              and type(reconciliation["run"]) is str and re.fullmatch(r"[1-9][0-9]{0,19}", reconciliation["run"])
+              and all(evidence_digest(reconciliation[k]) for k in ("planSha256", "authority", "review"))
+              and reconciliation["cleanup"] is not None, HISTORY)
+        scope = reconciliation["scope"]
+        check(type(scope) is dict and scope.get("run") == owner and scope.get("head") == plan["sequence"]
+              and evidence_digest(scope.get("claimSha256")) and ("zeroEffects" in scope) != ("namespaceCleanup" in scope)
+              and link[receipt] == digest(reconciliation)
               and claim == {"run": child.name, "planSha256": digest(approved),
                             "reconciliation": link[receipt]}, HISTORY)
         visited.add(child.name)
@@ -539,8 +563,8 @@ def verify_activation_source(site, authorization_hash, document, check):
           and prior["present"] == model["present"], HISTORY)
 
 
-def row_bytes(path, check, *, limit=131072):
-    """Same private descriptor contract as native.custody, also in standalone A2."""
+def row_bytes(path, check, *, limit=131072, private=True):
+    """Use native.custody for private modes and the R3 Reader mode for public settings."""
     check(path.is_absolute() and ".." not in path.parts, ROW_DRIFT)
     for parent in path.parents:
         info = os.lstat(parent)
@@ -554,7 +578,8 @@ def row_bytes(path, check, *, limit=131072):
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
         before = os.fstat(fd)
-        check(stat.S_ISREG(before.st_mode) and stat.S_IMODE(before.st_mode) == 0o600
+        check(stat.S_ISREG(before.st_mode)
+              and (stat.S_IMODE(before.st_mode) == 0o600 if private else not before.st_mode & 0o022)
               and before.st_uid == before.st_gid == 0 and before.st_nlink == 1
               and 0 < before.st_size <= limit, ROW_DRIFT)
         raw = os.read(fd, before.st_size + 1)
@@ -569,17 +594,55 @@ def row_stamp(site_sha256, base, model):
     return {"siteSha256": site_sha256, "originSha256": digest(base), "rowModel": model}
 
 
-def verify_row_transition(role, site, site_sha256, base, install, check, *, head, sequence,
+ROW_COMMON = frozenset({"site", "baseAuthorization", "baseInputs", "settings", "qualification.json", "origin.json"})
+ROW_RETRY = frozenset({"start-retry.claim", "start.reconciliation"})
+ROW_ACTIVATION = ROW_COMMON | ROW_RETRY | {
+    "ontopia-manifest.json", "closed-forward", "result", "plan", "stage", "issue.claim", "sign.review", "apply.review"}
+ROW_PREREQUISITES = {
+    STEP_A["forward"]: ROW_COMMON,
+    STEP_A["return"]: ROW_COMMON,
+    STEP_B["forward"]: ROW_ACTIVATION | {"completed-forward"},
+    STEP_B["return"]: ROW_ACTIVATION,
+}
+
+
+def row_prerequisites(role, *, preparing=False, installed=False):
+    """Journal names repeat per run. Retry links exist only for actual start retries."""
+    required = ROW_PREREQUISITES[role]
+    if installed and role == STEP_A["forward"]:
+        required = required | {"completed-forward", "closed-forward"}
+    return required - {"origin.json"} if preparing else required
+
+
+# The standalone A2 package cannot import the R3 controller. The book checks
+# these names against its live compose contract before using the index.
+ROW_FILES = {"settings", "coordinator", "coordinationJournal", "a2Manifest", "successors", "semanticPeer",
+             "rootfs", "acceptance"} | {role + "/" + key for role in ("adapter", "southbound")
+                                       for key in ("historicalTemplate", "template", "launch", "context", "policy")}
+ROW_SOURCES = {"tools/semantic_authority_mandates/mandates.py", "tools/semantic_provider_operation/authorization.py"}
+
+
+def check_row_index(index, check):
+    check(index.keys() == {"schema", "files", "sources"} and index["schema"] == "ouf.semantic-provider-r3-inputs.v1",
+          ROW_DRIFT)
+    for group, keys in (("files", ROW_FILES), ("sources", ROW_SOURCES)):
+        entries = index[group]
+        check(type(entries) is dict and keys <= entries.keys(), ROW_DRIFT)
+        for key in keys:
+            pin = entries[key]
+            check(type(pin) is dict and pin.keys() == {"path", "sha256"}
+                  and type(pin["path"]) is str and Path(pin["path"]).is_absolute() and ".." not in Path(pin["path"]).parts
+                  and type(pin["sha256"]) is str and re.fullmatch("[0-9a-f]{64}", pin["sha256"]), ROW_DRIFT)
+
+
+def verify_row_transition(role, site, binding, install, check, *, head, sequence,
                           preparing=False, hashes=None, installed=None, archive=None):
     """Common admission for A2 plan/pre-stop and book prepare/plan/apply."""
     model = site["rowModel"]
     row_commitment(model, check)
     origin = model["origin"]
     forward = role == model["roles"]["forward"]
-    check(site["schema"] == ROW_SITE and site["image"] == model["targetImage"]
-          and base["sequence"] == origin and base["decision"] == "OPERATE"
-          and site["baseAuthorization"] == {"path": str(install / "authorization" / f"{origin}.json"),
-                                            "sha256": digest(base)}, ROW_DRIFT)
+    check(site["schema"] == ROW_SITE and site["image"] == model["targetImage"], ROW_DRIFT)
     if forward:
         check(head == origin, ROW_DRIFT)
         expected = model["forward"]
@@ -588,29 +651,54 @@ def verify_row_transition(role, site, site_sha256, base, install, check, *, head
         expected = origin if head == origin else model["return"]
     check((forward and sequence == origin) if preparing else sequence in (None, expected), ROW_DRIFT)
 
-    def read(path, limit=131072):
-        raw = row_bytes(path, check, limit=limit)
+    required = row_prerequisites(role, preparing=preparing, installed=installed is not None)
+    seen = set()
+
+    def read(path, limit=131072, *, name=None, pin=None):
+        key = name or path.name
+        check(key in required, ROW_DRIFT)
+        raw = row_bytes(path, check, limit=limit, private=key != "settings")
+        stamp = hashlib.sha256(raw).hexdigest()
+        if pin is not None:
+            check(pin == {"path": str(path), "sha256": stamp}, ROW_DRIFT)
         # Register the same bytes for the book's later Reader.verify() pass.
         if hashes is not None:
-            stamp = hashlib.sha256(raw).hexdigest()
             check(hashes.setdefault(str(path), stamp) == stamp, ROW_DRIFT)
+        seen.add(key)
         return raw
 
-    def document(path):
-        raw = read(path)
-        if "closedA" in site and path == Path(site["closedA"]["path"]):
-            check(hashlib.sha256(raw).hexdigest() == site["closedA"]["sha256"], ROW_DRIFT)
+    def decode(raw):
         body = raw.removesuffix(b"\n")
         value = json.loads(body, object_pairs_hook=unique)
         check(type(value) is dict and canonical(value) == body, ROW_DRIFT)
         return value
+
+    def document(path):
+        return decode(read(path, pin=site.get("closedA") if path.name == "closed-forward" else None))
+
+    def bound(key, pin):
+        check(type(pin) is dict and pin.keys() == {"path", "sha256"} and type(pin["path"]) is str, ROW_DRIFT)
+        return read(Path(pin["path"]), 8388608, name=key, pin=pin)
+
+    check(bound("site", binding).removesuffix(b"\n") == canonical(site), ROW_DRIFT)
+    index = decode(bound("baseInputs", site["baseInputs"]))
+    check_row_index(index, check)
+    settings = decode(bound("settings", index["files"]["settings"]))
+    root = Path(settings["installRoot"])
+    check(root.is_absolute() and (install is None or root == install), ROW_DRIFT)
+    raw_base = bound("baseAuthorization", site["baseAuthorization"])
+    base = decode(raw_base)
+    check(base["sequence"] == origin and base["decision"] == "OPERATE"
+          and site["baseAuthorization"] == {"path": str(root / "authorization" / f"{origin}.json"),
+                                            "sha256": digest(base)}, ROW_DRIFT)
 
     # The book is sealed to the site. A2 additionally binds it to the installed
     # retirement and local state, which are outside the book's delivery.
     if installed is not None:
         releases, state = installed
         proof = releases[f"retiredReturn{origin + 1}"]
-        check(site["baseAuthorization"]["sha256"] == proof["authorizationSha256"], ROW_DRIFT)
+        check(site["baseAuthorization"]["sha256"] == proof["authorizationSha256"]
+              and site["baseInputs"] == proof["inputs"], ROW_DRIFT)
         if archive is not None:
             check(forward and "restoredImage" not in archive
                   and digest(archive) == proof["completedForwardSha256"], ROW_DRIFT)
@@ -622,24 +710,25 @@ def verify_row_transition(role, site, site_sha256, base, install, check, *, head
             check(pointer.keys() == {"run", "archive"} and current["head"] == origin
                   and "restoredImage" not in current and digest(current) == pointer["archive"], ROW_DRIFT)
         if model["roles"] == STEP_B:
-            check(site["baseInputs"] == proof["inputs"]
-                  and base["supersedes"] == releases[f"retiredReturn{origin}"]["authorizationSha256"]
+            check(base["supersedes"] == releases[f"retiredReturn{origin}"]["authorizationSha256"]
                   and site["closedA"]["sha256"] == proof["completedForwardSha256"]
                   and Path(site["closedA"]["path"]).parent.parent == state, ROW_DRIFT)
 
     home = Path(site["custody"])
-    activate = model["roles"] == STEP_B
+    activate = "ontopia-manifest.json" in required
     manifest = read(home / "ontopia-manifest.json", 8388608) if activate else None
     qualification(read(home / "qualification.json", 8388608), model, check, manifest=manifest)
     if activate:
         pin = site["closedA"]
         path = Path(pin["path"])
-        if forward:
+        if "completed-forward" in required:
             check(document(path.parent.parent / "completed-forward") == {
                 "run": path.parent.name, "archive": pin["sha256"]}, ROW_DRIFT)
         verify_activation_source(site, digest(base), document, check)
-    if not preparing:
-        check(read(home / "origin.json") == canonical(row_stamp(site_sha256, base, model)), ROW_DRIFT)
+    if "origin.json" in required:
+        check(read(home / "origin.json") == canonical(row_stamp(binding["sha256"], base, model)), ROW_DRIFT)
+    check(seen == required or (not seen.intersection(ROW_RETRY) and seen == required - ROW_RETRY), ROW_DRIFT)
+    return index, raw_base, settings
 
 
 def validate(cfg, roles, last, stamps, families, manifests, check, safe, book_file, delivery_pin, root, existing):

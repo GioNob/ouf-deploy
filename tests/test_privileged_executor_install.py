@@ -570,7 +570,7 @@ class Bootstrap(unittest.TestCase):
         stage = state / "201"
         stage.mkdir()
         target = dict(image=first["image"], configurationSha256=prior["targetSha256"])
-        intent = dict(run=stage.name, direction="forward", attempt="1", release="next", queue="empty")
+        intent = dict(run=stage.name, direction="forward", attempt="1", release="next", queue="empty", commit="a"*40)
         plan = dict(head=45, sequence=46, old=first["originalCid"], target=target, rowModel=prior,
                     intent=self.inst.sha(json.dumps(intent, sort_keys=True, separators=(",", ":")).encode()),
                     successorImage=dict(ci=spec["ci"], archiveSha256=prior["archiveSha256"],
@@ -584,10 +584,10 @@ class Bootstrap(unittest.TestCase):
             "forward": dict(run="201", plan=forward["sha256"]), "forward-stage": dict(run="201")}))
         stamp = "7"*64
         cid = "b"*64
-        issued = bind(stage / "stage", dict(parent=forward["sha256"], cid=cid, profile=target, issue=dict(payload=dict(sequence=46),
-                      payloadSha256=head["sha256"], planSha256=stamp)))
-        bind(stage / "apply.review", {"request": dict(intent, phase="apply", digest=forward["sha256"])})
-        bind(stage / "sign.review", {"request": dict(intent, phase="sign", digest=stamp)})
+        issue = dict(payload=json.loads((chain / "46.json").read_bytes()), payloadSha256=head["sha256"], planSha256=stamp)
+        issued = bind(stage / "stage", dict(parent=forward["sha256"], cid=cid, profile=target, issue=issue))
+        bind(stage / "apply.review", dict(request=dict(intent, phase="apply", digest=forward["sha256"]), review="a"*64))
+        bind(stage / "sign.review", dict(request=dict(intent, phase="sign", digest=stamp), review="b"*64))
         bind(stage / "issue.claim", dict(parent=issued["sha256"], plan=stamp))
         retire = dict(completedForwardSha256=closure["sha256"], authorizationSha256=head["sha256"],
                       signatureSha256=sign["sha256"], inputs=inputs, metadata=metadata)
@@ -615,7 +615,9 @@ class Bootstrap(unittest.TestCase):
         with self.assertRaises(pin["Held"]):
             select()  # still on 45
         bind(state / "completed-forward", dict(run="202", archive=closure["sha256"]))
-        receipt = bind(stage / "start.reconciliation", dict(run="301", status="RECONCILED"))
+        receipt = bind(stage / "start.reconciliation", dict(run="301", status="RECONCILED",
+                       scope=dict(run="201", head=46, claimSha256="5"*64, zeroEffects={}),
+                       planSha256="4"*64, authority="6"*64, cleanup={}, review="7"*64))
         checkpoint = {"start.reconciliation": receipt["sha256"], "startRecoveryRun": "201",
                       "startReconciliationRun": "201"}
         retry_intent = dict(intent, run="202")
@@ -623,9 +625,9 @@ class Bootstrap(unittest.TestCase):
                      intent=self.inst.sha(json.dumps(retry_intent, sort_keys=True, separators=(",", ":")).encode())))
         bind(stage / "start-retry.claim", dict(run="202", planSha256=retry["sha256"], reconciliation=receipt["sha256"]))
         resumed = dict(parent=retry["sha256"], issue=None, profile=target, cid=cid)
-        bind(tip / "apply.review", {"request": dict(retry_intent, phase="apply", digest=retry["sha256"])})
+        bind(tip / "apply.review", dict(request=dict(retry_intent, phase="apply", digest=retry["sha256"]), review="a"*64))
         signed = self.inst.sha(json.dumps(resumed, sort_keys=True, separators=(",", ":")).encode())
-        bind(tip / "sign.review", {"request": dict(retry_intent, phase="sign", digest=signed)})
+        bind(tip / "sign.review", dict(request=dict(retry_intent, phase="sign", digest=signed), review="b"*64))
         bind(tip / "stage", dict(resumed, cid=first["originalCid"]))
         with self.assertRaises(pin["Held"]):
             select()

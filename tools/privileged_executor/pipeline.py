@@ -3335,9 +3335,8 @@ def check_row_transition(self, model, old, head, sequence=None, *, site=None, ar
             site = read(store.bound(binding))
         need(site["rowModel"] == model and site["originalCid"] == old
              and release["rowRoles"] == model["roles"], ROW_DRIFT)
-        original = read(store.bound(site["baseAuthorization"]))
-        verify_row_transition(model["roles"][self.req["direction"]], site, binding["sha256"],
-                              original, Path(self.cfg["installRoot"]), need, head=head,
+        verify_row_transition(model["roles"][self.req["direction"]], site, binding,
+                              Path(self.cfg["installRoot"]), need, head=head,
                               sequence=sequence, installed=(base, self.root), archive=archive)
     except (Held, OSError, KeyError, TypeError, ValueError):
         raise Held(ROW_DRIFT) from None

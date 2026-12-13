@@ -628,7 +628,7 @@ class AnyOrigin(unittest.TestCase):
                       sourceCiSha256=model["ciSha256"], sourceArchiveSha256=model["archiveSha256"],
                       after=dict.fromkeys(off, True), ontopia=dict(snapshotDirectory="/fixture", manifestSha256="a"*64))
         result = dict(worker="on", readiness="UP", ingress="VERIFIED", probe="C_PROBE_PASSED")
-        intent = dict(run="12", direction="forward", attempt="1", release="next", queue="empty")
+        intent = dict(run="12", direction="forward", attempt="1", release="next", queue="empty", commit="a"*40)
         plan = dict(head=45, sequence=46, old="1"*64, rowModel=model,
                     intent=C.sha(C.canonical(dict(intent, run="11"))))
         resumed = dict(plan, intent=C.sha(C.canonical(intent)), resume=dict(origin="11"))
@@ -647,8 +647,8 @@ class AnyOrigin(unittest.TestCase):
         stamp = "7"*64
         stage = dict(parent=approved, cid=site["originalCid"], profile=peer, issue=dict(planSha256=stamp, payload=auth,
                      payloadSha256=C.sha(issued["authorization"])))
-        review = {"request": dict(intent, phase="sign", digest=stamp)}
-        applied = {"request": dict(intent, phase="apply", digest=approved)}
+        review = dict(request=dict(intent, phase="sign", digest=stamp), review="b"*64)
+        applied = dict(request=dict(intent, phase="apply", digest=approved), review="a"*64)
         claim = {"parent": C.sha(C.canonical(stage)), "plan": stamp}
         documents = {"state/12/result": result, "state/11/plan": plan, "state/12/plan": resumed,
                      "state/12/stage": stage, "state/12/sign.review": review, "state/12/issue.claim": claim,
@@ -663,6 +663,24 @@ class AnyOrigin(unittest.TestCase):
                                      lambda path: documents[path.as_posix()], C.require)
 
         verify()
+        with (patch.dict(stage["issue"], payload={"sequence": 46}),
+              patch.dict(claim, parent=C.sha(C.canonical(stage))), self.assertRaises(T2.A.OperationDenied)):
+            verify()
+        for record in (review, applied):
+            for change in (dict(review=None), dict(review=123), dict(review="A"*64), dict(review="a"*63),
+                           dict(review="0"*64), dict(extra=True), dict(request=None)):
+                with self.subTest(change=change), patch.dict(record, change), self.assertRaises(T2.A.OperationDenied):
+                    verify()
+        for field in ("queue", "commit", "release"):
+            # Re-seal the intent too, so checking its digest alone is insufficient.
+            reduced = {k: v for k, v in intent.items() if k != field}
+            with (patch.dict(resumed, intent=C.sha(C.canonical(reduced))),
+                  patch.dict(stage, parent=C.sha(C.canonical(resumed))),
+                  patch.dict(claim, parent=C.sha(C.canonical(stage))),
+                  patch.dict(review, request=dict(reduced, phase="sign", digest=stamp)),
+                  patch.dict(applied, request=dict(reduced, phase="apply", digest=stage["parent"])),
+                  self.subTest(field=field), self.assertRaises(T2.A.OperationDenied)):
+                verify()
         # Keep the issue digest valid. A different mandate must never authorize this stage.
         for edit in (dict(run="11"), dict(phase="apply"), dict(direction="return")):
             with self.subTest(edit=edit), patch.dict(review["request"], edit), self.assertRaises(T2.A.OperationDenied):

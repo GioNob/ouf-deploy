@@ -62,7 +62,20 @@ def row_files(patches):
     return metadata
 
 
-def close_a_again(f, retries, resume=False):
+def row_inputs(root, origin, book):
+    settings = root / "settings.json"
+    store.save(settings, dict(installRoot=str(root)))
+    pin = dict(path=str(settings), sha256=mandate.digest(store.read(settings)))
+    C = book["C"]
+    index = dict(schema="ouf.semantic-provider-r3-inputs.v1", files=dict.fromkeys(C.DATA_INPUTS, pin),
+                 sources={C.MANDATES: pin, "tools/semantic_provider_operation/authorization.py": pin})
+    path = root / f"semantic-t2-{origin}" / "inputs.json"
+    path.parent.mkdir()
+    store.save(path, index)
+    return dict(path=str(path), sha256=mandate.digest(index))
+
+
+def close_a_again(f, retries, resume=False, omit=None):
     """Reproduce publication of forward-stage *before* close_forward."""
     root = f.root
     issuer = root / "100"
@@ -72,10 +85,14 @@ def close_a_again(f, retries, resume=False):
     for i in range(retries + int(resume)):
         run = root / str(101 + i)
         run.mkdir()
-        intent = dict(run=run.name, direction="forward", attempt="1", release="next", queue="empty")
+        intent = dict(run=run.name, direction="forward", attempt="1", release="next", queue="empty", commit="a"*40)
         checkpoint = {"effectRun": tip.name} if tip != issuer else {}
         if i < retries:
-            receipt = dict(status="RECONCILED", run=str(301+i), scope={"failureRun": tip.name})
+            receipt = dict(status="RECONCILED", run=str(301+i), planSha256="4"*64,
+                           scope=dict(run=tip.name, claimSha256="5"*64, head=46, zeroEffects={}),
+                           authority="6"*64, cleanup={}, review="7"*64)
+            if omit:
+                del receipt[omit]
             store.save(tip / "start.reconciliation", receipt)
             checkpoint.update({"start.reconciliation": mandate.digest(receipt),
                                "startReconciliationRun": tip.name, "startRecoveryRun": tip.name})
@@ -87,8 +104,8 @@ def close_a_again(f, retries, resume=False):
         resumed = dict(stage, issue=None, parent=parent)
         store.save(run / "plan", plan)
         store.save(run / "stage", resumed)
-        store.save(run / "apply.review", {"request": dict(intent, phase="apply", digest=parent)})
-        store.save(run / "sign.review", {"request": dict(intent, phase="sign", digest=mandate.digest(resumed))})
+        store.save(run / "apply.review", dict(request=dict(intent, phase="apply", digest=parent), review="a"*64))
+        store.save(run / "sign.review", dict(request=dict(intent, phase="sign", digest=mandate.digest(resumed)), review="b"*64))
         tip = run
     closure = store.read(issuer / "closed-forward")
     closure["pointers"]["forward-stage"]["run"] = tip.name
@@ -353,17 +370,24 @@ class Protocol(unittest.TestCase):
                      sourceImage=old["Image"], targetImage=candidate["imageId"],
                      sourceCiSha256=mandate.digest(ci), sourceArchiveSha256="a"*64,
                      ciSha256=mandate.digest(candidate), archiveSha256="b"*64, qualificationSha256="f"*64)
-        root = Path("fixture")
+        root = Path("fixture").absolute()
         auth = dict(sequence=45, decision="OPERATE")
-        proof = dict(completedForwardSha256=mandate.digest(archive), authorizationSha256=mandate.digest(auth))
-        binding = dict(sha256="9"*64)
+        settings = dict(installRoot=str(root))
+        pin = dict(path=str(root / "settings.json"), sha256=mandate.digest(settings))
+        index = dict(schema="ouf.semantic-provider-r3-inputs.v1", files=dict.fromkeys(row_rules.ROW_FILES, pin),
+                     sources=dict.fromkeys(row_rules.ROW_SOURCES, pin))
+        inputs = dict(path=str(root / "inputs.json"), sha256=mandate.digest(index))
+        proof = dict(completedForwardSha256=mandate.digest(archive), authorizationSha256=mandate.digest(auth), inputs=inputs)
+        binding = dict(path=str(root / "site"))
         base = dict(releases={"45": {"site": binding, "rowRoles": STEP_A}}, retiredReturn46=proof)
         cfg = dict(installRoot=str(root), semanticT2Base=base, semantic=dict(rowModel=model["after"]))
         site = dict(schema=pipeline.ROW_SITE, rowModel=model, originalCid=old["Id"], image=candidate["imageId"],
-                    custody=str(root), baseAuthorization=dict(path=str(root / "authorization/45.json"),
+                    custody=str(root), baseInputs=inputs, baseAuthorization=dict(path=str(root / "authorization/45.json"),
                                                               sha256=mandate.digest(auth)))
+        binding["sha256"] = mandate.digest(site)
         cutover = Mock(cfg=cfg, root=root, req={"direction": "forward"})
-        docs = {"completed-forward": dict(run="100", archive=mandate.digest(archive)), "closed-forward": archive,
+        docs = {"site": site, "settings.json": settings, "inputs.json": index, "45.json": auth,
+                "completed-forward": dict(run="100", archive=mandate.digest(archive)), "closed-forward": archive,
                 "qualification.json": {}, "origin.json": row_rules.row_stamp(binding["sha256"], auth, model)}
         with (patch.object(store, "bound", side_effect=lambda pin: pin),
               patch.object(pipeline, "read", side_effect=lambda pin: site if pin is binding else auth),
@@ -1480,6 +1504,61 @@ class RoundTrip(unittest.TestCase):
             with self.subTest(case=case):
                 self.round_trip(signed=True, migrations=[], source_sequence=46, exercise=exercise)
 
+    def test_row_model_b_rechecks_complete_reviews_before_stop(self):
+        def exercise(f):
+            if run != "100":
+                close_a_again(f, 2)
+            c, _, _ = f.make_cutover("105", "forward", f.new, True)
+            first = c.execute("review-plan")
+
+            def drift():
+                path = f.root / run / name
+                record = store.read(path)
+                del record["review"]
+                store.save(path, record, replace=True)
+                return []
+
+            c.queue.snapshot.side_effect = drift
+            c.req.update(phase="apply", digest=first["digest"])
+            with self.assertRaisesRegex(mandate.Held, "ROW_MODEL"):
+                c.execute("review-apply")
+            self.assertFalse((c.path / "stop.claim").exists())
+            self.assertFalse((f.root / "forward").exists())
+            self.assertEqual(f.counts, [])
+
+        for run in ("100", "101", "102"):
+            for name in ("sign.review", "apply.review"):
+                with self.subTest(run=run, name=name):
+                    self.round_trip(signed=True, migrations=[], source_sequence=46, exercise=exercise)
+
+    def test_row_model_rechecks_bound_inputs_before_stop(self):
+        def exercise(f):
+            c, _, _ = f.make_cutover("105", "forward", f.new, True)
+            first = c.execute("review-plan")
+
+            def drift():
+                path = f.root / f"semantic-t2-{origin}" / "inputs.json"
+                if case == "lost":
+                    path.unlink()
+                elif case == "bytes":
+                    path.write_bytes(path.read_bytes() + b"\n")
+                else:
+                    f.metadata[path] = {"st_nlink": 2}
+                return []
+
+            c.queue.snapshot.side_effect = drift
+            c.req.update(phase="apply", digest=first["digest"])
+            with self.assertRaisesRegex(mandate.Held, "ROW_MODEL"):
+                c.execute("review-apply")
+            self.assertFalse((c.path / "stop.claim").exists())
+            self.assertFalse((f.root / "forward").exists())
+            self.assertEqual(f.counts, [])
+
+        for origin in (45, 46):
+            for case in ("lost", "bytes", "custody"):
+                with self.subTest(origin=origin, case=case):
+                    self.round_trip(signed=True, migrations=[], source_sequence=origin, exercise=exercise)
+
     def test_row_model_b_return_rechecks_pinned_a_before_stop(self):
         def exercise(f):
             f.scenario("105", "forward", 47, f.new, release_next=True)
@@ -1540,6 +1619,44 @@ class RoundTrip(unittest.TestCase):
             with self.subTest(retries=retries):
                 self.round_trip(signed=True, migrations=[], source_sequence=46, exercise=exercise)
 
+    def test_row_model_b_rejects_incomplete_reconciliation_even_if_resealed(self):
+        def exercise(f):
+            close_a_again(f, 1, omit=field)
+            c, _, _ = f.make_cutover("105", "forward", f.new, True)
+            with self.assertRaisesRegex(mandate.Held, "ROW_MODEL"):
+                c.execute("review-plan")
+            f.admission.assert_not_called()
+        for field in ("run", "planSha256", "scope", "authority", "cleanup", "review"):
+            with self.subTest(field=field):
+                self.round_trip(signed=True, migrations=[], source_sequence=46, exercise=exercise)
+
+    def test_row_model_rejects_incomplete_index_even_if_resealed(self):
+        def exercise(f):
+            c, _, _ = f.make_cutover("105", "forward", f.new, True)
+            base = f.cfg["semanticT2Base"]
+            binding = base["releases"]["46"]["site"]
+            site = Path(binding["path"])
+            spec = store.read(site)
+            path = Path(spec["baseInputs"]["path"])
+            original = store.read(path)
+            for group, key, field in (("files", "coordinator", None), ("files", "settings", "sha256"),
+                                      ("sources", f.book["C"].MANDATES, "path")):
+                index = copy.deepcopy(original)
+                if field:
+                    del index[group][key][field]
+                else:
+                    del index[group][key]
+                store.save(path, index, replace=True)
+                spec["baseInputs"]["sha256"] = mandate.digest(index)
+                base["retiredReturn47"]["inputs"] = spec["baseInputs"]
+                store.save(site, spec, replace=True)
+                binding["sha256"] = mandate.digest(spec)
+                stamp = f.root / "origin.json"
+                store.save(stamp, dict(store.read(stamp), siteSha256=binding["sha256"]), replace=True)
+                with self.subTest(key=key, field=field), self.assertRaisesRegex(mandate.Held, "ROW_MODEL"):
+                    pipeline.check_row_transition(c, f.model, f.old, 46)
+        self.round_trip(signed=True, migrations=[], source_sequence=46, exercise=exercise)
+
     def test_row_model_b_qualification_and_custody_before_stop(self):
         def exercise(f):
             c, _, _ = f.make_cutover("105", "forward", f.new, True)
@@ -1565,6 +1682,12 @@ class RoundTrip(unittest.TestCase):
                 self.round_trip(signed=True, migrations=[], source_sequence=46, exercise=exercise)
 
     def test_row_model_book_and_a2_agree_on_same_files(self):
+        self.compare_row_gates(enumerate_reads=False)
+
+    def test_row_model_prerequisites_cover_every_book_read_by_role(self):
+        self.compare_row_gates(enumerate_reads=True)
+
+    def compare_row_gates(self, *, enumerate_reads):
         class Accepted(Exception):
             pass
 
@@ -1572,18 +1695,18 @@ class RoundTrip(unittest.TestCase):
             book = f.book
             C, I, T2 = book["C"], book["I"], book["T2"]
             site = f.cfg["semanticT2Base"]["releases"][str(origin)]["site"]
-            index = dict(schema="ouf.semantic-provider-r3-inputs.v1", files=dict.fromkeys(C.DATA_INPUTS),
-                         sources={C.MANDATES: None, "tools/semantic_provider_operation/authorization.py": None})
             reader = Mock(hashes={})
+            native = Mock()
             reader.read.side_effect = lambda path, sha: Path(path).read_bytes()
-            reader.bound.side_effect = lambda pin: (mandate.canonical(dict(installRoot=str(f.root))) if pin is None
-                else mandate.canonical(index) if pin["path"] == "fixture" else Path(pin["path"]).read_bytes())
+            reader.bound.side_effect = lambda pin: reader.read(pin["path"], pin["sha256"])
             command = book["command"]
 
             def book_accepts(args):
                 # Stop at the first operation after the gate, before publication.
                 reader.hashes = {}
-                with (patch.object(I, "Reader", return_value=reader), patch.object(I, "native_switch"),
+                reader.reset_mock()
+                native.reset_mock()
+                with (patch.object(I, "Reader", return_value=reader), patch.object(I, "native_switch", return_value=native),
                       patch.object(C.A, "validate", side_effect=json.loads),
                       patch.object(T2, "origin_pair", return_value=(origin+1, origin+2)),
                       patch.object(I, "output_directory", return_value=f.root),
@@ -1598,7 +1721,37 @@ class RoundTrip(unittest.TestCase):
                         return False
                     self.fail("book skipped release")
 
-            cases = [None, "qualification.json", "origin.json"]
+            def compare_reads(args, c, direction):
+                role = f.model["roles"][direction]
+                common = sys.modules["tools.privileged_executor.semantic_t2_install_books"]
+                with (patch.object(common, "row_bytes", wraps=common.row_bytes) as reads,
+                      patch.object(Path, "read_bytes", autospec=True, side_effect=Path.read_bytes) as direct):
+                    self.assertTrue(book_accepts(args))
+                paths = {Path(call.args[0]) for source in (reader.read, native.custody, direct, reads)
+                         for call in source.call_args_list}
+                self.assertEqual(paths, set(map(Path, reader.hashes)))
+                keys = {Path(site["path"]): "site", f.root / "authorization" / f"{origin}.json": "baseAuthorization",
+                        f.root / f"semantic-t2-{origin}" / "inputs.json": "baseInputs",
+                        f.root / "settings.json": "settings"}
+
+                def names(files):
+                    return {keys.get(path, path.name) for path in files}
+
+                declared = row_rules.row_prerequisites(role, preparing=args.operation == "prepare")
+                self.assertTrue(set(keys.values()) <= declared)
+                self.assertEqual(names(paths), declared)
+                if args.operation != "prepare":
+                    with patch.object(row_rules, "row_bytes", wraps=row_rules.row_bytes) as rereads:
+                        pipeline.check_row_transition(c, f.model, f.old, args.sequence - 1, args.sequence)
+                    checked = {call.args[0] for call in rereads.call_args_list}
+                    self.assertEqual(names(checked), row_rules.row_prerequisites(role, installed=True))
+                    self.assertFalse(paths - checked)
+                    if origin == 46:
+                        for run in ("100", "101", "102"):
+                            for proof in ("plan", "stage", "sign.review", "apply.review"):
+                                self.assertIn(f.root / run / proof, paths)
+
+            cases = [None, "qualification.json", "origin.json", f"semantic-t2-{origin}/inputs.json"]
             if origin == 46:
                 close_a_again(f, 2)
                 cases.extend(["100/issue.claim", "101/start-retry.claim", "100/start.reconciliation",
@@ -1607,6 +1760,17 @@ class RoundTrip(unittest.TestCase):
                 c, _, _ = f.make_cutover("105", direction, f.new, True)
                 sequence = f.model[direction]
                 args = SimpleNamespace(site=site["path"], site_sha256=site["sha256"], sequence=sequence)
+                if enumerate_reads:
+                    for operation in ("prepare", "issue", "upgrade"):
+                        if operation == "prepare" and direction == "return":
+                            continue
+                        args.operation = operation
+                        args.sequence = origin if operation == "prepare" else sequence
+                        for mode in (("plan",) if operation == "prepare" else ("plan", "apply")):
+                            args.mode = mode
+                            with self.subTest(role=f.model["roles"][direction], operation=operation, mode=mode):
+                                compare_reads(args, c, direction)
+                    continue
                 for name in cases:
                     f.metadata.clear()
                     if name:
@@ -2395,12 +2559,11 @@ class RoundTrip(unittest.TestCase):
                     auth = root / "authorization" / f"{source_sequence}.json"
                     auth.parent.mkdir()
                     payload = {"sequence": source_sequence, "decision": "OPERATE"}
-                    extra = dict(baseInputs={"path": "fixture", "sha256": "3"*64},
-                                 authorityProfile={}, wrapper="fixture", docker={}, systemctl={})
+                    extra = dict(authorityProfile={}, wrapper="fixture", docker={}, systemctl={})
                     if source_sequence == 46:
                         prior = dict(model, sourceImage="sha256:" + "6"*64, sourceSha256="4"*64,
                                      targetSha256=original["configurationSha256"])
-                        intent = dict(run=baseline.name, direction="forward", attempt="1", release="next", queue="empty")
+                        intent = dict(run=baseline.name, direction="forward", attempt="1", release="next", queue="empty", commit="a"*40)
                         previous_plan.update(head=45, sequence=46, old="1"*64, rowModel=prior, intent=mandate.digest(intent))
                         manifest = {"snapshot": "fixture"}
                         store.save(root / "ontopia-manifest.json", manifest)
@@ -2414,8 +2577,7 @@ class RoundTrip(unittest.TestCase):
                         model.update(roles=STEP_B, origin=46, forward=47, after=on, ontopia=mirror, sourceCiSha256=model["ciSha256"],
                             sourceArchiveSha256="b"*64, targetSha256=semantic.semantic_configuration(target), **{"return": 48})
                         payload["supersedes"] = "8"*64
-                        inputs_a = {"path": "fixture", "sha256": "3"*64}
-                        extra.update(baseInputs=inputs_a, closedA={"path": str(baseline / "closed-forward")})
+                        extra.update(closedA={"path": str(baseline / "closed-forward")})
                     reports = ["defaults", "startup", "returnV32", "prerequisites", "idempotency",
                                "pendingJobs", "batchOnRetries"]
                     if source_sequence == 46:
@@ -2429,6 +2591,7 @@ class RoundTrip(unittest.TestCase):
                     with patch.object(sys, "path", sys.path.copy()):
                         book = runpy.run_path(str(ROOT / "scripts/semantic-t2-r3-book.py"))
                     metadata = row_files(patches)
+                    extra["baseInputs"] = row_inputs(root, source_sequence, book)
                     store.save(auth, payload)
                     auth_hash = hashlib.sha256(auth.read_bytes()).hexdigest()
                     store.save(site, dict(schema="ouf.semantic-provider-r3-t2-book-site.v5", image=new_image,
@@ -2438,7 +2601,8 @@ class RoundTrip(unittest.TestCase):
                     prepared = root / "origin.json"
                     store.save(prepared, dict(siteSha256=binding["sha256"], originSha256=auth_hash, rowModel=model))
                     cfg["semanticT2Base"] = {"releases": {"44": {}, "45": {"site": binding, "rowRoles": STEP_A}},
-                                             "retiredReturn46": {"authorizationSha256": auth_hash, "completedForwardSha256": None}}
+                                             "retiredReturn46": {"authorizationSha256": auth_hash, "inputs": extra["baseInputs"],
+                                                                 "completedForwardSha256": None}}
                 store.save(baseline / "plan", previous_plan)
                 stage = {"cid": old_id, "profile": original}
                 completed = {"head": source_sequence, "pointers": {
@@ -2447,8 +2611,8 @@ class RoundTrip(unittest.TestCase):
                 if source_sequence == 46:
                     approved, stamp = mandate.digest(previous_plan), "7"*64
                     stage.update(parent=approved, issue=dict(planSha256=stamp, payload=payload, payloadSha256=auth_hash))
-                    store.save(baseline / "apply.review", {"request": dict(intent, phase="apply", digest=approved)})
-                    store.save(baseline / "sign.review", {"request": dict(intent, phase="sign", digest=stamp)})
+                    store.save(baseline / "apply.review", dict(request=dict(intent, phase="apply", digest=approved), review="a"*64))
+                    store.save(baseline / "sign.review", dict(request=dict(intent, phase="sign", digest=stamp), review="b"*64))
                     store.save(baseline / "issue.claim", dict(parent=mandate.digest(stage), plan=stamp))
                     result = dict(worker="on", readiness="UP", ingress="VERIFIED", probe="C_PROBE_PASSED")
                     store.save(baseline / "result", result)
@@ -2459,7 +2623,8 @@ class RoundTrip(unittest.TestCase):
                     store.save(prepared, dict(siteSha256=binding["sha256"], originSha256=auth_hash, rowModel=model), replace=True)
                     cfg["semanticT2Base"] = dict(releases={"45": {"rowRoles": STEP_A}, "46": {"site": binding, "rowRoles": STEP_B}},
                         retiredReturn46=dict(authorizationSha256=payload["supersedes"]),
-                        retiredReturn47=dict(authorizationSha256=auth_hash, inputs=inputs_a, completedForwardSha256=mandate.digest(completed)))
+                        retiredReturn47=dict(authorizationSha256=auth_hash, inputs=extra["baseInputs"],
+                                             completedForwardSha256=mandate.digest(completed)))
                 store.save(baseline / "stage", stage)
                 store.save(baseline / "closed-forward", completed)
                 store.save(root / "completed-forward", {"run": baseline.name, "archive": mandate.digest(completed)})
