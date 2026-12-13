@@ -1,6 +1,11 @@
 #requires -Version 5.1
 [CmdletBinding()]
 param(
+    [string]$SeedContext,
+    [string]$SeedSha256,
+    [string]$HostId,
+    [string]$Python,
+    [switch]$SeedOnly,
     [ValidatePattern('^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$')][string]$VmName,
     [string]$RunRoot,
     [string]$SwitchName,
@@ -35,8 +40,25 @@ function Test-A5Ssh {
     $LASTEXITCODE
 }
 
+$projection = $null
+$seedKeys = @('SeedContext', 'SeedSha256', 'HostId', 'Python', 'SeedOnly')
+if ($PSBoundParameters.Keys | Where-Object { $_ -in $seedKeys }) {
+    if (-not $SeedContext -or -not $SeedSha256 -or -not $HostId -or -not $Python -or
+        ($PSBoundParameters.Keys | Where-Object { $_ -notin ($seedKeys + @('QemuImg', 'Oscdimg')) })) {
+        throw 'Use SeedContext, SeedSha256, HostId and Python without VM overrides.'
+    }
+    $projection = Get-A5SeedProjection $Python $SeedContext $SeedSha256 $HostId
+    $VmName = $projection.vmName
+    $RunRoot = $projection.runRoot
+    $SwitchName = $projection.switchName
+    $ImagePath = $projection.imagePath
+    $ExpectedSha512 = $projection.imageSha512
+    $CpuCount = $projection.cpuCount
+    $MemoryGiB = $projection.memoryGiB
+    $DiskGiB = $projection.diskGiB
+}
 if (-not $VmName -or -not $RunRoot -or -not $SwitchName -or -not $ImagePath -or
-    -not $ExpectedSha512 -or -not $QemuImg -or -not $Oscdimg) {
+    -not $ExpectedSha512 -or (-not $SeedOnly -and (-not $QemuImg -or -not $Oscdimg))) {
     throw 'Supply VmName, RunRoot, SwitchName, ImagePath, ExpectedSha512, QemuImg and Oscdimg.'
 }
 if ($GuestUser -in @('root', 'nobody')) { throw 'Choose a dedicated unprivileged login name.' }
@@ -49,12 +71,22 @@ $image = (Get-Item -LiteralPath $ImagePath).FullName
 if ((Get-FileHash -LiteralPath $image -Algorithm SHA512).Hash -ne $ExpectedSha512) {
     throw 'The qcow2 SHA-512 does not match the independently supplied digest.'
 }
+$id = [guid]::NewGuid().ToString('N')
+$hostname = $VmName.ToLowerInvariant()
+$metadata = "instance-id: $id$([char]10)local-hostname: $hostname$([char]10)"
+if ($SeedOnly) {
+    return [pscustomobject]@{ Status = 'OFFLINE'; InstanceId = $id; UserDataSha256 = $projection.userDataSha256
+        CpuCount = $CpuCount; MemoryGiB = $MemoryGiB; DiskGiB = $DiskGiB }
+}
 $QemuImg = (Get-Command -Name $QemuImg -CommandType Application).Source
 $Oscdimg = (Get-Command -Name $Oscdimg -CommandType Application).Source
-$Ssh = (Get-Command -Name $Ssh -CommandType Application | Select-Object -First 1).Source
-$SshKeygen = (Get-Command -Name $SshKeygen -CommandType Application | Select-Object -First 1).Source
+if (-not $projection) {
+    $Ssh = (Get-Command -Name $Ssh -CommandType Application | Select-Object -First 1).Source
+    $SshKeygen = (Get-Command -Name $SshKeygen -CommandType Application | Select-Object -First 1).Source
+}
 Import-Module Hyper-V
-$null = Get-VMSwitch -Name $SwitchName
+$switches = @(Get-VMSwitch -Name $SwitchName)
+if ($switches.Count -ne 1 -or $switches[0].Name -cne $SwitchName) { throw 'Switch mismatch.' }
 if (Get-VM | Where-Object Name -eq $VmName) { throw 'Hyper-V already has a VM with this name.' }
 
 $security = [Security.AccessControl.DirectorySecurity]::new()
@@ -70,7 +102,6 @@ $workspace = [IO.Directory]::CreateDirectory($run, $security)
 if ($workspace.Attributes -band [IO.FileAttributes]::ReparsePoint) {
     throw 'The VM workspace is a reparse point.'
 }
-$id = [guid]::NewGuid().ToString('N')
 $alias = "a5-$id"
 $marker = Join-Path $run 'a5-vm.json'
 $state = [ordered]@{ RunId = $id; VmName = $VmName; VmId = $null; GuestAddress = $null }
@@ -91,15 +122,18 @@ $sshConfig = Join-Path $run 'ssh_config'
 $null = New-Item -ItemType Directory -Path $seedDirectory
 
 try {
-    Invoke-A5Native $SshKeygen @('-q', '-t', 'ed25519', '-N', '""', '-f', $clientKey)
-    Invoke-A5Native $SshKeygen @('-q', '-t', 'ed25519', '-N', '""', '-f', $hostKey)
-    $clientPublic = (Get-Content -LiteralPath "$clientKey.pub" -Raw).Trim()
-    $hostPublic = ((Get-Content -LiteralPath "$hostKey.pub" -Raw).Trim() -split '\s+')[0..1] -join ' '
-    $hostPrivate = ((Get-Content -LiteralPath $hostKey | ForEach-Object { "    $_" }) -join [char]10)
-    $installer = ((Get-Content -LiteralPath "$PSScriptRoot\install-docker.sh" | ForEach-Object { "      $_" }) -join [char]10)
-    $hostname = $VmName.ToLowerInvariant()
-    Write-A5Text (Join-Path $seedDirectory 'meta-data') "instance-id: $id$([char]10)local-hostname: $hostname$([char]10)"
-    $userData = @"
+    Write-A5Text (Join-Path $seedDirectory 'meta-data') $metadata
+    if ($projection) {
+        [IO.File]::WriteAllBytes((Join-Path $seedDirectory 'user-data'),
+            [Convert]::FromBase64String($projection.userData))
+    } else {
+        Invoke-A5Native $SshKeygen @('-q', '-t', 'ed25519', '-N', '""', '-f', $clientKey)
+        Invoke-A5Native $SshKeygen @('-q', '-t', 'ed25519', '-N', '""', '-f', $hostKey)
+        $clientPublic = (Get-Content -LiteralPath "$clientKey.pub" -Raw).Trim()
+        $hostPublic = ((Get-Content -LiteralPath "$hostKey.pub" -Raw).Trim() -split '\s+')[0..1] -join ' '
+        $hostPrivate = ((Get-Content -LiteralPath $hostKey | ForEach-Object { "    $_" }) -join [char]10)
+        $installer = ((Get-Content -LiteralPath "$PSScriptRoot\install-docker.sh" | ForEach-Object { "      $_" }) -join [char]10)
+        $userData = @"
 #cloud-config
 users:
   - name: "$GuestUser"
@@ -123,10 +157,10 @@ $installer
 runcmd:
   - [/usr/local/sbin/a5-install-docker]
 "@
-    Write-A5Text (Join-Path $seedDirectory 'user-data') $userData
-    Write-A5Text $knownHosts "$alias $hostPublic$([char]10)"
-    # Forward slashes preserve Windows paths with spaces in OpenSSH configuration files.
-    $config = @"
+        Write-A5Text (Join-Path $seedDirectory 'user-data') $userData
+        Write-A5Text $knownHosts "$alias $hostPublic$([char]10)"
+        # Forward slashes preserve Windows paths with spaces in OpenSSH configuration files.
+        $config = @"
 Host $alias
     User $GuestUser
     IdentityFile "$($clientKey.Replace('\', '/'))"
@@ -144,7 +178,8 @@ Host $alias
     ServerAliveInterval 3
     ServerAliveCountMax 1
 "@
-    Write-A5Text $sshConfig $config
+        Write-A5Text $sshConfig $config
+    }
     Invoke-A5Native $Oscdimg @('-j1', '-lCIDATA', $seedDirectory, $seed)
 } finally {
     foreach ($path in @($hostKey, "$hostKey.pub", (Join-Path $seedDirectory 'user-data'), (Join-Path $seedDirectory 'meta-data'))) {
@@ -174,6 +209,11 @@ Set-VMProcessor -VM $vm -Count $CpuCount
 $dvd = Add-VMDvdDrive -VM $vm -Path $seed -PassThru
 Set-VMFirmware -VM $vm -EnableSecureBoot On -SecureBootTemplate MicrosoftUEFICertificateAuthority -FirstBootDevice (Get-VMHardDiskDrive -VM $vm)
 Start-VM -VM $vm
+if ($projection) {
+    # Guest-generated SSH host keys are authenticated separately by the custodian.
+    return [pscustomobject]@{ Status = 'BOOT_PENDING'; VmId = $state.VmId; InstanceId = $id
+        UserDataSha256 = $projection.userDataSha256 }
+}
 
 $deadline = [Diagnostics.Stopwatch]::StartNew()
 while ($deadline.Elapsed.TotalSeconds -lt $SshTimeoutSeconds) {

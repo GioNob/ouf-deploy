@@ -1,6 +1,9 @@
 function Get-A5RunPath {
     param([string]$Root, [string]$Name)
 
+    if ($Name -cnotmatch '^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$') {
+        throw 'Invalid VM workspace name.'
+    }
     $directory = Get-Item -LiteralPath $Root -ErrorAction Stop
     if ($directory -isnot [IO.DirectoryInfo] -or $directory.FullName.StartsWith('\\')) {
         throw 'Use an existing local directory for the VM workspace.'
@@ -12,6 +15,16 @@ function Get-A5RunPath {
         }
     }
     Join-Path $directory.FullName $Name
+}
+
+function Get-A5SeedProjection {
+    param([string]$Python, [string]$Context, [string]$Digest, [string]$HostId)
+
+    $compiler = Join-Path $PSScriptRoot 'installer-seed.py'
+    $exe = (Get-Command -Name $Python -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+    $json = & $exe -I -B $compiler $Context $Digest $HostId 2>$null
+    if ($LASTEXITCODE -ne 0 -or -not $json) { throw 'Seed input rejected.' }
+    $json | ConvertFrom-Json
 }
 
 function Write-A5Text {

@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -16,6 +17,37 @@ POWERSHELL = shutil.which("powershell.exe")
 
 @unittest.skipUnless(os.name == "nt" and POWERSHELL, "Requires Windows PowerShell")
 class A5HyperVTests(unittest.TestCase):
+    def test_seed_only_checks_image_and_rotates_instance_before_hyperv(self):
+        from test_installer_seed import fixture, c4_bytes, sha
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            ctx = fixture(root)
+            path = root / "context"
+            path.write_bytes(c4_bytes(ctx))
+            command = r"""
+                $ErrorActionPreference = 'Stop'
+                function Import-Module { throw 'Unexpected Hyper-V access.' }
+                $params = @{ SeedContext=$env:A5_CONTEXT; SeedSha256=$env:A5_DIGEST;
+                    HostId='core'; Python=$env:A5_PYTHON; SeedOnly=$true }
+                try {
+                    & $env:OUF_TEST_A5_SCRIPT @params | ConvertTo-Json -Compress
+                } catch { $_.Exception.Message }
+            """
+            def invoke(code=command):
+                return self.run_powershell("New-OufRebuildVm.ps1", code, A5_CONTEXT=str(path),
+                                           A5_DIGEST=sha(ctx), A5_PYTHON=sys.executable)
+
+            first, second = json.loads(invoke()), json.loads(invoke())
+            self.assertNotEqual(first.pop("InstanceId"), second.pop("InstanceId"))
+            self.assertEqual(first, second)
+            self.assertEqual(first["Status"], "OFFLINE")
+            self.assertEqual(first["CpuCount"], 8)
+            self.assertFalse((root / "core").exists())
+            self.assertIn("without VM overrides", invoke(command.replace("@params |", "@params -CpuCount 1 |")))
+            Path(ctx["binding"]["imagePath"]).write_bytes(b"tampered")
+            self.assertIn("SHA-512", invoke())
+
     def run_powershell(self, script, command, **settings):
         result = subprocess.run(
             [

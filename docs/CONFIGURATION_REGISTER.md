@@ -1,5 +1,19 @@
 # Registro della configurazione dell'host
 
+## Seed VM A5
+
+Il [seed per host](OUF_A5_REBUILD_HYPERV.md#seed-di-un-host-da-inventario) integra la sezione A2 iniziale. Conservare le catture private cifrate secondo D-066 con chiavi separate. Nessuna modifica SQL.
+
+| Tipo e responsabile | Contenuto e segreti | Cattura | Ripristino e prova |
+|---|---|---|---|
+| Profilo e binding di avvio · custode A5 | Contesto privato, pin di profilo, immagine e archivi, capacità, switch, DHCP, DNS, accesso, ambiente e pubbliche. Nessun segreto. | Conservare byte approvati, digest indipendenti, inventario e sorgenti al commit. | Riconvalidare l'intero lotto e le autorizzazioni. Ripetere offline con nuova identità NoCloud, confrontare digest e rifiutare immagine difforme. |
+| Workspace VM e accesso · custode del banco | Ricevuta A5, ISO e cache cloud-init private senza segreti nel percorso installer. Il disco guest contiene chiavi host segrete. Le private del custode e di firma restano esterne. | Conservare ricevuta e pin del seed. Escludere ISO, disco grezzo, chiavi private e materiale di registrazione. Gestire l'accesso tramite il custode delle chiavi. | Rigenerare da immagine verificata con ACL ristrette. Verificare nuova chiave host per canale indipendente, porta SSH, IP, DNS, orologio ed esito cloud-init. |
+| Binding di sistema · root del guest | Drop-in SSH, versioni pacchetti, unità e binari Docker e containerd, clone root, account e percorsi di 06/08. Configurazione senza segreti. | Censire versioni, commit, file, proprietari e modi. Escludere cache e credenziali runner. | Preparare su VM nuova, rileggere daemon, blob, UID e modi. Provare diniego per pin, tool o clone errati. |
+| Journal e prove · custode del seed | In `seedRoot` configurazione, script, profilo iniziale, riserva, piano nativo, correlazione, intento con review firmata e rilettura. Nessun segreto. | A processo fermo acquisire anche parziali, firma, digest e modi in un insieme coerente con le evidenze 06. | Rileggere in isolamento, verificare generazione, catena, firma e stato effettivo. Non trasferire approvazioni tra VM. Provare l'arresto dopo intento interrotto e il rifiuto del riuso. |
+| Binding della review A2 · custode root | In `paths.journal` documento `ouf.a2-initial-review.v1` per digest, job e riferimento alla prova. Nessun segreto. | Acquisire in modo coerente con la prova firmata e gli eventuali intenti e risultati nativi del tentativo. | Ripristinare in isolamento con file regolari 0600 e directory 0700. Confrontare digest, job e riferimento. Provare il rifiuto di sovrascrittura e di risultato difforme. |
+
+Prove sintetiche in `tests/test_installer_seed.py` e `tests/test_capture_a5_hyperv.py`. Verifica di custodia sul banco da collegare a PET-authorization-033.
+
 ## Bootstrap A2 iniziale
 
 Per il [primo avvio](OUF_PRIVILEGED_PIPELINE.md#primo-avvio-di-un-host-senza-predecessori)

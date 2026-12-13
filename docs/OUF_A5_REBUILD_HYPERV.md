@@ -10,7 +10,66 @@ L'umano aggiunge una tantum il proprio account al gruppo locale Hyper-V Administ
 
 Claude prepara i binari locali, verifica immagine e pacchetto di backup, crea la VM, ricostruisce con i meccanismi di installazione esistenti, raccoglie gli esiti e distrugge la VM dopo la prova. I riferimenti a chiavi, configurazioni e ricevute private puntano a directory esterne al worktree.
 
-## Preparare la VM
+## Seed di un host da inventario
+
+Per una nuova installazione usare il percorso seguente, una volta per host. Il percorso di ricostruzione D-120 descritto più sotto conserva i propri default di laboratorio. Entrambi controllano lo SHA-512 del qcow2 e usano NoCloud su CIDATA.
+
+Il custode seleziona il profilo [C1](../config/site-profile/README.md), la distinta approvata, i fatti iniziali e il documento privato che risolve il singolo `seedRef`. Trasmette l'impronta SHA-256 dei byte di quest'ultimo sul canale fidato dopo aver verificato rete, uscite necessarie e protezione dell'ambiente GitHub con il reviewer richiesto. Usare strumenti e sorgenti A5 del commit approvato. Non archiviare il documento o gli output nel repository pubblico.
+
+```powershell
+$params = @{
+    SeedContext = $PrivateContext
+    SeedSha256 = $ApprovedContextSha256
+    HostId = $SelectedHost
+    Python = $LocalPython
+}
+& .\scripts\a5\New-OufRebuildVm.ps1 @params -SeedOnly
+```
+
+`-SeedOnly` costruisce in memoria i dati cloud-init, controlla il workspace e l'immagine e restituisce `OFFLINE`, capacità, digest dichiarativo e un nuovo ID NoCloud. Non importa Hyper-V. Gli override del profilo sono rifiutati. Il generatore usa la validazione dell'intero lotto e `initial_profile` del passo 06. Il guest riceve solo la proiezione locale. A parità di dati e codice il digest di user-data è stabile. L'ID in meta-data cambia sempre.
+
+### Contratto privato del riferimento
+
+JSON UTF-8 senza BOM, campi chiusi, chiavi uniche. L'esempio eseguibile sintetico è `fixture` in [test_installer_seed.py](../tests/test_installer_seed.py). I percorsi di input relativi partono dalla directory del documento.
+
+| Gruppo | Campi e controlli |
+|---|---|
+| Radice | `contract` uguale a `ouf.a5-seed.v1`, `profile`, `profileSha256` normalizzato C4, `manifest`, `facts` elenco di oggetti con `path` e `sha256`, `binding`. Solo per T2 aggiungere `t2` con i cinque valori ordinati riferimento, file, digest, file binding, digest binding. |
+| VM in `binding` | `hostId`, `seedRef`, `switchName`, `runRoot` locale esistente fuori Git, `imagePath` locale e `imageSha512` indipendente. Il nome breve DNS identifica la VM e deve essere univoco. CPU, RAM e disco derivano da `capacity` con conversione esatta a core e GiB nei limiti A5. |
+| Accesso in `binding` | `custodian`, `custodianKey` pubblica SSH Ed25519 senza commenti, `sshPort`, `seedRoot` directory dedicata sotto `/opt`, disgiunta dai percorsi di A2 e dai bind. Il custode ha sudo. L'account runner è distinto. |
+| Fiducia in `binding` | `address` IPv4 riservato da DHCP, `cidr` del segmento di provisioning, `networkAuthorized` e `protected` veri, `environment`, `environmentId`, `reviewerId`, `reviewKey` pubblica SSH Ed25519 distinta, `validFrom` e `validUntil` in secondi Unix UTC. Il pin del custode vincola queste attestazioni iniziali. Il seed non interroga le API GitHub. |
+| Provenienza in `binding` | `cloneUrl` HTTPS leggibile senza credenziali con percorso corrispondente a `runnerRepository`, `dockerUrl`, `dockerSha256`, `containerdUrl`, `containerdSha256`. URL HTTPS senza credenziali, query o frammenti. Archivi statici Linux amd64 nel formato A5. |
+| Pin del profilo C1 | In `release.versions` fornire `python` 3.13 con patch esatta, `git`, `gh`, `openssl`, `sudo` e `util-linux` nelle versioni complete dei pacchetti Debian, `docker` e `containerd` nelle versioni a tre componenti. `release.deployCommit` identifica il checkout. |
+
+### Avvio e arresto per review
+
+Solo nella finestra autorizzata del banco, sostituire `-SeedOnly` con `-QemuImg $QemuImgPath -Oscdimg $OscdimgPath`. Il risultato `BOOT_PENDING` identifica la VM e la generazione. Richiede ancora la verifica del boot. Usare un'immagine Debian con cloud-init, Python, OpenSSH, iproute2, sincronizzazione oraria e sorgenti APT firmate. Predisporre DHCP, DNS A per il nome completo e regole di uscita per i repository autorizzati. Verificare la chiave host generata nel guest sul canale indipendente del custode prima dell'accesso SSH con pin. Nessuna chiave privata in questo seed.
+
+Il comando `boot` di cloud-init verifica Linux, pidfd, Python, nome completo, IP/prefisso, risoluzione e sincronizzazione. Installa e controlla i pacchetti, verifica i due archivi prima dell'estrazione e rilegge le versioni dal daemon. Prepara il clone root e le directory di 06. Il passo 08 trova account senza login, directory runner e inbox 0700, journal di root e identità in `initial.json`. Non avviene registrazione. Non assegnare al runner socket Docker, chiavi o sudo generico.
+
+Il custode usa il percorso `seedRoot` selezionato e il canale root autenticato. Eseguire i due comandi in fasi separate.
+
+```sh
+sudo -n /usr/bin/python3 -I -B "$seedRoot/installer-seed.guest.py" status
+```
+
+`status` richiede il marcatore di fine boot e un esito cloud-init pulito. Confrontare `instanceId` con il risultato A5. Scollegare il DVD e rimuovere l'ISO privata dopo la verifica. Presentare al reviewer il piano nativo `plan.json` e la correlazione `planned.json`. L'attestatore fidato dell'ambiente deve verificare il job autorizzato al commit indicato, il tentativo e l'approvazione umana sul digest esatto. Non accettare commenti. Il produttore della prova resta esterno al seed.
+
+La prova è un oggetto JSON canonico C4, senza newline finale, fino a 16 KiB, con i soli campi `review` e `signature`. Copiare nella review i campi di `planned.json`, impostare `phase` a `apply` e aggiungere `decision` uguale ad `approved`, `repository`, `environment`, `environmentId`, `protected` vero, `reviewerId`, `runId`, `runAttempt` pari a 1, `jobId`, `approvedAt` ed `expiresAt`. ID numerici e tempi Unix sono interi positivi. Firmare i byte C4 della sola review in formato SSHSIG con namespace `ouf-a2-initial`. `signature` è la codifica base64 del file di firma ASCII. Custodire la privata fuori dal guest. Consegnare la prova su stdin solo dopo la review.
+
+```sh
+sudo -n /usr/bin/python3 -I -B "$seedRoot/installer-seed.guest.py" apply < "$proofFile"
+```
+
+Il lock non bloccante del seed protegge rilettura di host, generazione, clone, piano e review. Nessun lock durante l'attesa umana. `boot.json` riserva la generazione prima del provisioning. Un boot ripetuto rilegge il piano conservato. Se incompleto, fermarsi e riconciliare senza rigenerarlo alla cieca.
+
+`intent.json` registra la prova prima dell'applicazione. Solo dopo la verifica della firma il seed deposita una volta in `paths.journal` il file root 0600 `a2-review-<planSha256>.json` del contratto `ouf.a2-initial-review.v1`. Il riferimento `ref:review/<sha256>` identifica i byte canonici della prova completa conservata nell'intento. Il passo 06 ricalcola il piano sotto il proprio lock. Con il formato di 06 che include `attempt`, il seed ammette il primo tentativo e confronta intento e risultato nativi nel journal con piano, job e review. Con il formato precedente verifica la rilettura nativa senza attribuirle un journal di 06.
+
+Dopo l'intento un'interruzione richiede riconciliazione dei file e del journal e nuova review di ripresa. Non cancellare i parziali. `verified.json` conserva la rilettura nativa e il collegamento all'intento. Non equivale a readiness del sito.
+
+Le prove locali in [test_capture_a5_hyperv.py](../tests/test_capture_a5_hyperv.py), [test_installer_seed.py](../tests/test_installer_seed.py) e [test_a2_bootstrap.py](../tests/test_a2_bootstrap.py) coprono compilazione, firma, dinieghi e ripresa simulata. La prova VM di 31 e la custodia operativa **PET-authorization-033** restano distinte. Vedere il [registro D-065](CONFIGURATION_REGISTER.md#seed-vm-a5).
+
+## Preparare la VM di ricostruzione D-120
 
 Usare Windows PowerShell 5.1 a 64 bit, i cmdlet Hyper-V, OpenSSH Client, `qemu-img.exe` e `oscdimg.exe` (Windows ADK Deployment Tools). Precreare la cache e la directory locale delle VM. Scegliere uno switch con DHCP e accesso host→guest e con l'uscita necessaria ai repository dei pacchetti durante il provisioning. Prima di introdurre i dati OUF, usare un segmento di laboratorio con accesso dal solo host e le destinazioni di prova previste dal profilo.
 
