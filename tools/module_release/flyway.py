@@ -70,7 +70,7 @@ def inventory(doc, *, scripts=None, locations="classpath:db/migration"):
         os.close(root)
     with os.fdopen(fd, "rb") as jar:
         info = os.fstat(fd)
-        require(stat.S_ISREG(info.st_mode) and 0 < info.st_size <= 512 << 20, "FLYWAY_JAR_UNPROVEN")
+        require(stat.S_ISREG(info.st_mode) and 0 < info.st_size <= MAX_JAR_BYTES, "FLYWAY_JAR_UNPROVEN")
         return java_migrations(jar, scripts=scripts, locations=locations)
 
 
@@ -114,7 +114,7 @@ def datasource(binding, config, *, predecessor):
     env = [v.split("=", 1) for v in config["Env"] if "=" in v]
     values = dict(env)
     require(len(env) == len(values), "FLYWAY_DATASOURCE_UNPROVEN")
-    options = [values.get(k, "") for k in ("JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS", "JAVA_OPTS")]
+    options = jvm_options(values)
     allowed = location_keys(binding, config["Env"], values, predecessor)
     args = config["Cmd"]
     if binding.get("effectiveDatasource") == "profile-env":
@@ -208,6 +208,16 @@ def verify(rt, candidate, proof, *, predecessor=False):
             "FLYWAY_HISTORY_UNPROVEN")
 
 
+MAX_JAR_BYTES = 512 << 20
+
+
+def jvm_options(values):
+    # JVM option parsing joins quoted fragments even inside a -D key. Check
+    # the quote-free form conservatively, without interpreting shell syntax.
+    return [values.get(k, "").replace('"', "").replace("'", "")
+            for k in ("JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS", "JAVA_OPTS")]
+
+
 def classpath_roots(locations):
     """Only literal, disjoint directories below the packaged application classes."""
     denied = "FLYWAY_DATASOURCE_UNPROVEN"
@@ -217,7 +227,7 @@ def classpath_roots(locations):
     roots = set()
     for entry in entries:
         require(matches(r"classpath:[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*", entry), denied)
-        root = "BOOT-INF/classes/" + entry.removeprefix("classpath:")
+        root = entry.removeprefix("classpath:")
         require(root not in roots and not any(root.startswith(other + "/") or other.startswith(root + "/")
                                               for other in roots), denied)
         roots.add(root)
@@ -239,8 +249,41 @@ def location_keys(binding, env, values, predecessor):
     return {key}
 
 
+def reject_extra_resources(archive, prefixes):
+    """Only application classes may contribute files to reviewed locations."""
+    for member in archive.infolist():
+        if member.is_dir():
+            continue
+        path = member.filename
+        require(not path.startswith(prefixes), "FLYWAY_INVENTORY_CHANGED")
+        # A multi-release JAR can also expose the unversioned resource name.
+        if path.startswith("META-INF/versions/"):
+            logical = re.sub(r"^META-INF/versions/[0-9]+/", "", path)
+            require(not logical.startswith(prefixes), "FLYWAY_INVENTORY_CHANGED")
+
+
+def check_classpath(archive, roots):
+    prefixes = tuple(root + "/" for root in roots)
+    reject_extra_resources(archive, prefixes)
+    # Spring Boot exposes the libraries themselves, not arbitrary archives
+    # inside them. Read their directories without extracting resource bodies.
+    remaining = MAX_JAR_BYTES
+    for member in archive.infolist():
+        if member.is_dir() or not member.filename.startswith("BOOT-INF/lib/"):
+            continue
+        remaining -= member.file_size
+        require(remaining >= 0, "FLYWAY_JAR_UNPROVEN")
+        try:
+            with archive.open(member) as stream, zipfile.ZipFile(stream) as dependency:
+                reject_extra_resources(dependency, prefixes)
+        except (zipfile.BadZipFile, OSError, RuntimeError, ValueError, EOFError, zlib.error):
+            raise Held("FLYWAY_JAR_UNPROVEN") from None
+
+
 def migration_members(archive, locations):
-    roots = classpath_roots(locations)
+    paths = classpath_roots(locations)
+    check_classpath(archive, paths)
+    roots = {"BOOT-INF/classes/" + path for path in paths}
     prefixes = tuple(root + "/" for root in roots)
     members = [m for m in archive.infolist() if not m.is_dir() and m.filename.startswith(prefixes)]
     require(roots <= {m.filename.rpartition("/")[0] for m in members}, "BOUNDED_PACKAGED_MIGRATIONS_REQUIRED")

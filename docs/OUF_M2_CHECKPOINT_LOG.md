@@ -1507,3 +1507,11 @@ Il [lettore](../tools/module_release/flyway.py) verifica ora le location dichiar
 e confronta l’inventario combinato con la storia. [Prove offline](../tests/test_module_release_flyway.py)
 su JAR sintetico, dal piano con V47 al ritorno dopo V48 e V49.
 Nessuna osservazione del database reale.
+
+## 13 dicembre 2026 · Sprint 05 · Task 76 · Correzioni dopo la review
+
+Riprodotti l’alias JVM con virgolette interne e il piano `GATED` con V50 in
+`BOOT-INF/lib/extra.jar`. Dopo la correzione il [lettore](../tools/module_release/flyway.py)
+rifiuta l’alias e la [prova UDP](../tests/test_module_release_flyway.py) si ferma
+in `HELD` prima di scrivere il piano di migrazione o inviare il segnale.
+Verifiche locali su archivi in memoria e storia simulata.

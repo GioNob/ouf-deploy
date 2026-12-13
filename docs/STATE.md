@@ -5,6 +5,9 @@
 Il [frammento UDP](../profiles/row-model/udp-module-release.json) vincola il candidato
 alle due directory del JAR e alla sequenza V47 → V48 → V49.
 Verificati offline il piano, il controllo dei checksum e il ritorno simulato.
+Le [regressioni della review](../tests/test_module_release_flyway.py) confermano
+il rifiuto degli alias JVM con virgolette interne e il blocco prima del segnale
+quando una dipendenza aggiunge V50 in `db/lot`.
 Per il rilascio integrare il frammento nel profilo privato e verificare
 [storia e vista per replica](OUF_ROW_MODEL_PROFILES.md#flyway-per-il-candidato-udp).
 Nessuna migrazione eseguita sul sito.

@@ -81,6 +81,14 @@ class FlywayLocations(unittest.TestCase):
             self.assertEqual(operation.plan(p, rt)["reason"], "FLYWAY_DATASOURCE_UNPROVEN")
             self.assertNotIn("stop:1", rt.events)
 
+    def test_jvm_quotes_inside_property_names(self):
+        for key in ("JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS", "JAVA_OPTS"):
+            for name in ('spr"ing".flyway.locations', "spr'ing'.flyway.locations", 'SPR"ING"_FLYWAY_LOCATIONS'):
+                with self.subTest(key=key, name=name):
+                    self.denied(env=self.config["Env"] + [f"{key}=-Xmx128m -D{name}=classpath:db/test"])
+        config = dict(self.config, Env=self.config["Env"] + ['JAVA_TOOL_OPTIONS=-Dlabel="two words"'])
+        flyway.datasource(self.binding, config, predecessor=False)
+
     def test_other_module_and_locations(self):
         with fixture("ingestion") as (p, rt, _, __):
             p["migration"]["flyway"]["locations"] = "classpath:sql/next"
@@ -90,15 +98,77 @@ class FlywayLocations(unittest.TestCase):
             self.assertNotIn("stop:1", rt.events)
 
 
-def packaged(*entries):
+def packaged(*entries, libraries=()):
     jar = BytesIO()
     with zipfile.ZipFile(jar, "w") as archive:
         for folder, version in entries:
             archive.writestr(f"BOOT-INF/classes/db/{folder}/V{version}__fixture.sql", f"SELECT {version};")
+        for name, data in libraries:
+            archive.writestr("BOOT-INF/lib/" + name, data)
     return jar
 
 
+def library(*paths):
+    data = BytesIO()
+    with zipfile.ZipFile(data, "w") as archive:
+        for path in paths:
+            archive.writestr(path, b"")
+    return data.getvalue()
+
+
 class MigrationPlan(unittest.TestCase):
+    def test_dependency_blocks_review_before_signal(self):
+        jar = packaged(("migration", 47), ("lot", 48), ("lot", 49),
+                       libraries=[("clean.jar", library("other/Class.class")),
+                                  ("extra.jar", library("db/lot/V50__extra.sql"))])
+        with fixture("udp") as (p, rt, _, history):
+            history[:] = flyway.java_migrations(jar)
+            p["migration"]["flyway"].update(locations=LOCATIONS)
+            p.update(envAllowlist=DELTA["envAllowlist"], configDelta=DELTA["configDelta"])
+            flyway.inventory.side_effect = lambda doc, **kw: flyway.java_migrations(jar, **kw)
+            stamp = operation.plan(p, rt)["planSha256"]
+            result = operation.apply(p, stamp, rt)
+            self.assertEqual(result["status"], "HELD")
+            self.assertEqual(result["reason"], "FLYWAY_INVENTORY_CHANGED")
+            self.assertFalse((Path(p["journal"]) / stamp / "migration-plan.json").exists())
+            self.assertNotIn("signal:2", rt.events)
+
+    def test_dependency_location_boundaries_and_default(self):
+        clean = library("db/migration/", "db/migration2/V1__other.sql", "db/other/V2__other.sql")
+        jar = packaged(("migration", 1), libraries=[("clean.jar", clean)])
+        self.assertEqual(len(flyway.java_migrations(jar)), 1)
+        for path in ("db/migration/sub/V2__extra.sql", "db/migration/R__repeat.sql",
+                     "META-INF/versions/17/db/migration/V2__extra.sql"):
+            with self.subTest(path=path), self.assertRaisesRegex(Held, "FLYWAY_INVENTORY_CHANGED"):
+                flyway.java_migrations(packaged(("migration", 1), libraries=[("extra.jar", library(path))]))
+
+    def test_unreadable_dependency_cannot_prove_inventory(self):
+        jar = packaged(("migration", 1), libraries=[("broken.jar", b"invalid")])
+        with self.assertRaisesRegex(Held, "FLYWAY_JAR_UNPROVEN"):
+            flyway.java_migrations(jar)
+
+    def test_dependency_size_budget_is_shared(self):
+        data = library("other/Class.class")
+        jar = packaged(("migration", 1), libraries=[("a.jar", data), ("b.jar", data)])
+        with patch.object(flyway, "MAX_JAR_BYTES", 2 * len(data) - 1), self.assertRaisesRegex(
+                Held, "FLYWAY_JAR_UNPROVEN"):
+            flyway.java_migrations(jar)
+
+    def test_executable_jar_root_cannot_add_migrations(self):
+        jar = packaged(("migration", 1))
+        with zipfile.ZipFile(jar, "a") as archive:
+            archive.writestr("db/migration/V2__extra.sql", b"")
+        with self.assertRaisesRegex(Held, "FLYWAY_INVENTORY_CHANGED"):
+            flyway.java_migrations(jar)
+
+    def test_versioned_path_also_checked_as_literal_location(self):
+        root = "META-INF/versions/17/sql"
+        jar = BytesIO(library("BOOT-INF/classes/" + root + "/V1__base.sql"))
+        with zipfile.ZipFile(jar, "a") as archive:
+            archive.writestr("BOOT-INF/lib/extra.jar", library(root + "/V2__extra.sql"))
+        with self.assertRaisesRegex(Held, "FLYWAY_INVENTORY_CHANGED"):
+            flyway.java_migrations(jar, locations="classpath:" + root)
+
     def test_combined_inventory_and_review(self):
         jar = packaged(("lot", 49), ("migration", 47), ("other", 50), ("lot", 48))
         base = flyway.java_migrations(jar)
