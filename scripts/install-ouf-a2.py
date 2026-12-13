@@ -102,57 +102,57 @@ def check_book_family(raw, op, version, expected, manifests):
         check(quota_pins == [manifests["quota"]], "R3_QUOTA_BOOK_DELIVERY_DRIFT")
 
 
-def inspect(profile):
+def inspect(profile, *, initial=False):
     safe(profile)
     check(profile.is_file() and not profile.stat().st_mode & 0o077, "PRIVATE_PROFILE_REQUIRED")
     raw = profile.read_bytes()
-    cfg = json.loads(raw); check(not (isinstance(cfg, dict) and isinstance(cfg.get("modules"), dict) and any(isinstance(p, dict) and "configDelta" in p and not (isinstance(p["configDelta"], dict) and p["configDelta"]) for p in cfg["modules"].values())), "INVALID_DELTA")
-    required = {"runner", "repository", "repositoryId", "environmentId", "reviewerIds", "branch", "commit",
-                "environment", "installRoot", "leaseJournal", "socket", "roleCids", "roleTables", "originalProfile",
-                "retainedName", "failedName", "readinessPort", "runbooks", "probe", "queue", "modules"}
-    optional = {"successorImage", "nextSuccessorImage", "gateway", "runnerName", "semanticDatabase", "semantic",
-                "semanticBackendAliases", "fingerprintKeyFile", "sourceApiQuota", "semanticT2Base", "r3QuotaBooks", "r3RenewalWaitSeconds", "r3ObservationSeconds"}
-    check(required <= set(cfg) <= required | optional and all(type(cfg[k]) is int and cfg[k] > 0 for k in ("repositoryId","environmentId"))
-          and type(cfg["readinessPort"]) is int and 0 < cfg["readinessPort"] < 65536, "INSTALL_PROFILE_FIELDS")
-    check(type(seconds := cfg.get("r3ObservationSeconds", 180)) is int and 30 <= seconds <= 600, "R3_OBSERVATION_PROFILE")
-    check(re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", cfg["repository"]) and cfg["branch"] and all(
-        Path(cfg[k]).is_absolute() for k in ("installRoot", "leaseJournal", "socket")), "INSTALL_PROFILE_BINDINGS")
-    queue = cfg["queue"]
-    required_queue = {"container", "socket", "role", "database", "subjectTenants"}
-    check(set(queue) in (required_queue, required_queue | {"proof", "proofWaitSeconds"})
-          and all(re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*", queue[k]) for k in ("container", "role", "database"))
-          and re.fullmatch(r"/[A-Za-z0-9_./-]+", queue["socket"]) and ".." not in Path(queue["socket"]).parts
-          and isinstance(queue["subjectTenants"], dict)
-          and all(isinstance(v, str) and v for v in queue["subjectTenants"].values()), "QUEUE_PROFILE")
-    if "proof" in queue:
-        proof = queue["proof"]
-        check(type(queue["proofWaitSeconds"]) is int and queue["proofWaitSeconds"] > 0
-              and set(proof) == {"subject","keyHash","fingerprint","provider","uri"}
-              and proof["subject"] in queue["subjectTenants"] and all(isinstance(v,str) and v for v in proof.values())
-              and all(re.fullmatch("[0-9a-f]{64}", proof[k]) for k in ("keyHash","fingerprint")),
-              "WORKER_PROOF_PROFILE")
-    check(set(cfg["probe"]) == {"C_R3_INPUTS","C_R3_INPUTS_SHA256","C_INSTALLATION_PROFILE",
-                                "C_INSTALLATION_PROFILE_SHA256"}, "PROBE_BINDINGS")
-    import pwd
-    user = cfg["runner"]
-    check(re.fullmatch("[a-z_][a-z0-9_-]{0,30}", user) and pwd.getpwnam(user).pw_uid != 0, "RUNNER_ACCOUNT")
-    check(isinstance(cfg.get("runnerName", user), str) and cfg.get("runnerName", user).strip(), "RUNNER_NAME")
-    check(cfg["environment"] == "ouf-vps-privileged" and isinstance(cfg["reviewerIds"], list)
-          and cfg["reviewerIds"] and all(type(i) is int and i > 0 for i in cfg["reviewerIds"]),
-          "REVIEW_POLICY")
-    check(re.fullmatch("[0-9a-f]{40}", cfg["commit"]), "COMMIT_REQUIRED")
-    # Read blobs from the trusted commit, including on hosts with checkout filters.
+    cfg = json.loads(raw)
+    if not initial:
+        check(not (isinstance(cfg, dict) and isinstance(cfg.get("modules"), dict) and any(isinstance(p, dict) and "configDelta" in p and not (isinstance(p["configDelta"], dict) and p["configDelta"]) for p in cfg["modules"].values())), "INVALID_DELTA")
+        required = {"runner", "repository", "repositoryId", "environmentId", "reviewerIds", "branch", "commit",
+                    "environment", "installRoot", "leaseJournal", "socket", "roleCids", "roleTables", "originalProfile",
+                    "retainedName", "failedName", "readinessPort", "runbooks", "probe", "queue", "modules"}
+        optional = {"successorImage", "nextSuccessorImage", "gateway", "runnerName", "semanticDatabase", "semantic",
+                    "semanticBackendAliases", "fingerprintKeyFile", "sourceApiQuota", "semanticT2Base", "r3QuotaBooks", "r3RenewalWaitSeconds", "r3ObservationSeconds"}
+        check(required <= set(cfg) <= required | optional and all(type(cfg[k]) is int and cfg[k] > 0 for k in ("repositoryId","environmentId"))
+              and type(cfg["readinessPort"]) is int and 0 < cfg["readinessPort"] < 65536, "INSTALL_PROFILE_FIELDS")
+        check(type(seconds := cfg.get("r3ObservationSeconds", 180)) is int and 30 <= seconds <= 600, "R3_OBSERVATION_PROFILE")
+        check(re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", cfg["repository"]) and cfg["branch"] and all(
+            Path(cfg[k]).is_absolute() for k in ("installRoot", "leaseJournal", "socket")), "INSTALL_PROFILE_BINDINGS")
+        queue = cfg["queue"]
+        required_queue = {"container", "socket", "role", "database", "subjectTenants"}
+        check(set(queue) in (required_queue, required_queue | {"proof", "proofWaitSeconds"})
+              and all(re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*", queue[k]) for k in ("container", "role", "database"))
+              and re.fullmatch(r"/[A-Za-z0-9_./-]+", queue["socket"]) and ".." not in Path(queue["socket"]).parts
+              and isinstance(queue["subjectTenants"], dict)
+              and all(isinstance(v, str) and v for v in queue["subjectTenants"].values()), "QUEUE_PROFILE")
+        if "proof" in queue:
+            proof = queue["proof"]
+            check(type(queue["proofWaitSeconds"]) is int and queue["proofWaitSeconds"] > 0
+                  and set(proof) == {"subject","keyHash","fingerprint","provider","uri"}
+                  and proof["subject"] in queue["subjectTenants"] and all(isinstance(v,str) and v for v in proof.values())
+                  and all(re.fullmatch("[0-9a-f]{64}", proof[k]) for k in ("keyHash","fingerprint")),
+                  "WORKER_PROOF_PROFILE")
+        check(set(cfg["probe"]) == {"C_R3_INPUTS","C_R3_INPUTS_SHA256","C_INSTALLATION_PROFILE",
+                                    "C_INSTALLATION_PROFILE_SHA256"}, "PROBE_BINDINGS")
+        import pwd
+        check(re.fullmatch("[a-z_][a-z0-9_-]{0,30}", user := cfg["runner"]) and pwd.getpwnam(user).pw_uid != 0, "RUNNER_ACCOUNT")
+        check(isinstance(cfg.get("runnerName", user), str) and cfg.get("runnerName", user).strip(), "RUNNER_NAME")
+        check(cfg["environment"] == "ouf-vps-privileged" and isinstance(cfg["reviewerIds"], list)
+              and cfg["reviewerIds"] and all(type(i) is int and i > 0 for i in cfg["reviewerIds"]), "REVIEW_POLICY")
+    commit = cfg["deployCommit" if initial else "commit"]
+    check(re.fullmatch("[0-9a-f]{40}", commit), "COMMIT_REQUIRED")
     safe(REPO)
-    safe(REPO / ".git")
-    check((REPO / ".git").is_dir(), "ROOT_OWNED_CLONE_REQUIRED")
+    safe(metadata := REPO / ".git")
+    check(metadata.is_dir(), "ROOT_OWNED_CLONE_REQUIRED")
     def git(*args):
         return subprocess.check_output(["/usr/bin/git", "-C", str(REPO), *args], stderr=subprocess.DEVNULL,
                                        env={"PATH": "/usr/bin:/bin", "GIT_NO_REPLACE_OBJECTS": "1", "GIT_NO_LAZY_FETCH": "1"})
-    check(git("rev-parse", "HEAD").decode().strip() == cfg["commit"], "CHECKOUT_COMMIT_DRIFT")
-    def blob(name):
-        return git("cat-file", "blob", cfg["commit"] + ":" + name)
-    safe(Path(__file__).absolute())
-    check(Path(__file__).read_bytes() == blob("scripts/install-ouf-a2.py"), "BOOTSTRAP_DRIFT")
+    check(git("rev-parse", "HEAD").strip() == commit.encode("ascii"), "CHECKOUT_COMMIT_DRIFT")
+    def blob(name): return git("cat-file", "blob", commit + ":" + name)
+    safe(installer := Path(__file__).absolute())
+    check(installer.read_bytes() == blob("scripts/install-ouf-a2.py"), "BOOTSTRAP_DRIFT")
+    if initial: return blob("tools/privileged_executor/bootstrap.py"), raw
     files = {ROOT / "lock": (b"", 0o600),
              ENTRY: (blob("scripts/ouf-a2-executor"), 0o755),
              RULE: (f'{user} ALL=(root) NOPASSWD: NOSETENV: {ENTRY} ""\n'.encode(), 0o440)}
@@ -387,7 +387,7 @@ def visudo(*args):
     subprocess.run(["/usr/sbin/visudo", "-c", *args], check=True, stdout=subprocess.DEVNULL)
 
 
-def install(files, spec):
+def install(files, spec, *, directories=None, readback=None):
     changed = [Path(p) for p, row in spec.items() if row["action"] != "unchanged"]
     changed.sort(key=lambda p: p == RULE)
     visudo()
@@ -398,8 +398,8 @@ def install(files, spec):
             visudo("-f", str(staged[RULE]))
         profile = files[ROOT / "profile.json"][0]
         renewal = ROOT / "books" / "seaweedfs-cert-renewal"
-        for directory in (ROOT, ROOT / "lib", ROOT / "lib/module_release", ROOT / "books",
-                          renewal, renewal / json.loads(profile)["commit"], ROOT / "state", *journals(profile)):
+        for directory in directories or (ROOT, ROOT / "lib", ROOT / "lib/module_release", ROOT / "books",
+                                         renewal, renewal / json.loads(profile)["commit"], ROOT / "state", *journals(profile)):
             if not directory.exists():
                 directory.mkdir(mode=0o700)
                 sync_dir(directory.parent)
@@ -424,7 +424,7 @@ def install(files, spec):
                 published.append(path)
                 sync_dir(path.parent)
             visudo()
-            check(all(row["action"] == "unchanged" for row in manifest(files).values()), "INSTALL_READBACK")
+            check(all(row["action"] == "unchanged" for row in (readback or manifest)(files).values()), "INSTALL_READBACK")
         except BaseException:
             while published:
                 path = published[-1]
@@ -460,30 +460,30 @@ def installation_lock(*, nonblocking=False):
         os.close(fd)
 
 
-class Arguments(argparse.ArgumentParser):
-    def error(self, message):
-        raise ValueError("INSTALL_ARGUMENTS_REQUIRED")
-
-
-def main(argv=None):
-    parser = Arguments(description=__doc__, allow_abbrev=False)
-    parser.add_argument("mode", choices=("bootstrap", "plan", "apply"))
-    parser.add_argument("profile")
-    parser.add_argument("--plan-sha256")
-    args = parser.parse_args(argv)
-    check(args.profile, "INSTALL_ARGUMENTS_REQUIRED")
-    check(args.mode == "plan" or re.fullmatch("[0-9a-f]{64}", args.plan_sha256 or ""), "INSTALL_PLAN_SHA256_REQUIRED")
-    check(hasattr(os, "geteuid") and os.geteuid() == 0 and sys.flags.isolated, "ROOT_ISOLATED_REQUIRED")
-    os.umask(0o077)
-    files = inspect(Path(args.profile))
-    spec = manifest(files, qualify=(lambda: manifest(inspect(Path(args.profile)))) if args.mode == "plan" else None)
-    stamp = sha(json.dumps(spec, sort_keys=True, separators=(",", ":")).encode())
-    print(json.dumps({"files": spec, "planSha256": stamp}, indent=2))
-    if args.mode == "plan":
-        return
-    check(args.plan_sha256 == stamp, "INSTALL_PLAN_DRIFT")
+def main(argv=None) -> None:
+    class Arguments(argparse.ArgumentParser):
+        def error(self, message): raise ValueError("INSTALL_ARGUMENTS_REQUIRED")
+    cli = Arguments(description=__doc__, allow_abbrev=False)
+    cli.add_argument("mode", choices=("bootstrap", "plan", "apply"))
+    cli.add_argument("profile", type=Path)
+    cli.add_argument("--profile-kind", choices=("initial", "complete"), default="complete")
+    cli.add_argument("--plan-sha256")
+    args = cli.parse_args(argv)
+    check(args.mode == "plan" or re.fullmatch(r"[0-9a-f]{64}", args.plan_sha256 or ""), "INSTALL_PLAN_SHA256_REQUIRED")
+    check(sys.flags.isolated and hasattr(os, "geteuid") and os.geteuid() == 0, "ROOT_ISOLATED_REQUIRED")
+    os.umask(0o077)  # Both profiles require private staging.
+    if args.profile_kind == "initial":
+        source, raw = inspect(args.profile, initial=True)
+        exec(compile(source, "bootstrap.py", "exec"), helper := {"__name__": "a2_bootstrap"})
+        return helper["run"](types.SimpleNamespace(**globals()), args, source, raw)
+    files = inspect(args.profile)
+    spec = manifest(files, qualify=(lambda: manifest(inspect(args.profile))) if args.mode == "plan" else None)
+    digest = sha(json.dumps(spec, sort_keys=True, separators=(",", ":")).encode())
+    print(json.dumps({"files": spec, "planSha256": digest}, indent=2))
+    if args.mode == "plan": return
+    check(args.plan_sha256 == digest, "INSTALL_PLAN_DRIFT")
     with installation_lock():
-        files = inspect(Path(args.profile))
+        files = inspect(args.profile)
         check(manifest(files) == spec, "INSTALL_PLAN_DRIFT")
         install(files, spec)
     print("OUF_A2_INSTALLED")
@@ -492,9 +492,9 @@ def main(argv=None):
 if __name__ == "__main__":
     try:
         main()
-    except (OSError, KeyError, TypeError, ValueError, subprocess.CalledProcessError) as error:
+    except (OSError, KeyError, TypeError, ValueError, RecursionError, subprocess.CalledProcessError) as error:
         reason = str(error) if isinstance(error, ValueError) else ""
         reason = reason if re.fullmatch("[A-Z][A-Z0-9_]+", reason) else "INSTALL_INPUT_OR_IO_UNPROVEN"
         usage = {"INSTALL_ARGUMENTS_REQUIRED": "ARGUMENTS_REQUIRED_OR_INVALID", "INSTALL_PLAN_SHA256_REQUIRED": "APPROVED_PLAN_SHA256_REQUIRED"}
-        print(json.dumps({"state" if reason in usage else "status": "HELD", "reason": usage.get(reason, reason)}))
+        print(json.dumps(getattr(error, "initial_error", None) or {"state" if reason in usage else "status": "HELD", "reason": usage.get(reason, reason)}))
         sys.exit(2)

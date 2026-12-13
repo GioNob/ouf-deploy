@@ -23,6 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 def load_tests(loader, tests, _pattern):
     # The existing executor CI discovers test_privileged_executor*.py.
     tests.addTests(loader.discover(str(ROOT / "tests"), pattern="test_source_api_quota.py"))
+    tests.addTests(loader.discover(str(ROOT / "tests"), pattern="test_a2_bootstrap.py"))
     return tests
 
 
@@ -128,9 +129,20 @@ class Bootstrap(unittest.TestCase):
                 return result
             stack.enter_context(patch.object(Path, "stat", stat))
 
+    def test_missing_full_requirements_never_select_initial(self):
+        complete = json.loads(self.path.read_bytes())
+        for field in ("queue", "probe", "runbooks", "roleCids", "modules"):
+            with self.subTest(field=field):
+                self.path.write_text(json.dumps({k: v for k, v in complete.items() if k != field}))
+                with self.assertRaisesRegex(ValueError, "INSTALL_PROFILE_FIELDS"):
+                    self.inst.inspect(self.path)
+        self.assertFalse(self.inst.RULE.exists())
+
     def test_one_manifest_supplies_both_owners(self):
         inst = self.inst
         files = inst.inspect(self.path)
+        self.assertEqual(files[inst.ENTRY][0], (ROOT / "scripts/ouf-a2-executor").read_bytes())
+        self.assertNotIn(inst.ROOT / "lib/bootstrap.py", files)
         self.assertEqual(files[inst.RULE], ((f'runner ALL=(root) NOPASSWD: NOSETENV: {inst.ENTRY} ""\n').encode(), 0o440))
         cfg = json.loads(files[inst.ROOT / "profile.json"][0])
         self.assertNotIn("proof", cfg["queue"])

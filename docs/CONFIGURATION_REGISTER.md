@@ -1,5 +1,21 @@
 # Registro della configurazione dell'host
 
+## Bootstrap A2 iniziale
+
+Per il [primo avvio](OUF_PRIVILEGED_PIPELINE.md#primo-avvio-di-un-host-senza-predecessori)
+il custode conserva le catture nel contesto privato dell'installazione.
+Il passo 06 non introduce un archivio applicativo né modifica dati SQL.
+
+| Tipo e responsabile | Contenuto e segreti | Cattura | Ripristino e prova |
+|---|---|---|---|
+| Configurazione e provenienza · custode del seed | Profilo iniziale, riferimenti seed e A2, identità host e runner, clone e pin C4. Nessun segreto. | Conservare profilo canonico, distinta, fatti e commit approvati con impronte e modi. | Ricostruire il clone root e rigenerare il profilo 0600 per host. Confrontare i digest e provare il rifiuto di host, UID o commit diversi. |
+| Binding locali · custode host e runner | Directory runner e inbox del runner, journal di root. Il binding non contiene segreti. Contenuti esclusi dalla cattura di 06. | Registrare percorsi, proprietari e modi. Conservare separatamente dati e ricevute con i rispettivi owner, senza acquisire materiale di registrazione. | Ripristinare gli stessi binding disgiunti 0700, riconciliare il journal in custodia e verificare il diniego con directory scrivibile da terzi. |
+| Eseguibile, lock e delega sudoers · root dell'host | Entrypoint autonomo 0755, lock 0600, profilo installato 0600 nella radice 0700 e regola 0440. Nessun segreto. | Conservare manifesto, blob Git e impronte con modi. Il lock in uso non è trasferibile. | A dispatch sospesi rigenerare su radice vuota con nuova review, validare sudoers e rileggere. Verificare che un secondo piano non sostituisca file e che una pubblicazione interrotta non abiliti nuovi privilegi. |
+| Evidenze native · custode del seed | Piano e rilettura per host e tentativo, riferimenti esterni a job e review. Nessun segreto. | Conservare separatamente i byte originali con hash indipendenti e correlazione al journal privato. | Rileggere e confrontare identità, pin C4, piano e impronta delle precondizioni prima di 09. Rifiutare digest o stato parziale difformi. |
+
+Le prove sintetiche in `tests/test_a2_bootstrap.py` coprono ricostruzione
+locale, ripetizione e dinieghi. La prova di ripristino su host resta operativa.
+
 ## Cattura e ricostruzione D-065
 
 Il registro macchina aggiunge le voci `capture.*` alle otto voci storiche.

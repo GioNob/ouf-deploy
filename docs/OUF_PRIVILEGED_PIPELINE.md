@@ -91,6 +91,71 @@ Tutti e quattro i workflow partono solo con `workflow_dispatch`. Il plan usa il 
 | Gateway | Verifica il bundle, legge le risorse APISIX con GET e calcola creazioni, aggiornamenti e risorse invariate. Le scritture APISIX appartengono ai job protetti `apply` e `return`. |
 | Semantic A2 | Osserva coda, generazione e ingresso. Invoca i runbook in modalità `plan`, che prepara fotografie e stato privato. Se il profilo forward prevede un’immagine successore, ne verifica i byte e la carica nello store Docker. Questi effetti additivi lasciano invariate la configurazione viva e i container in esercizio. Anche nel verso di ritorno il fermo e il ricollegamento richiedono `apply`. |
 
+## Primo avvio di un host senza predecessori
+
+Il custode esegue il bootstrap dal clone root. Il profilo `initial` è esplicito.
+Il selettore omesso equivale a `--profile-kind complete`, anche quando mancano campi
+obbligatori. Il comando storico `bootstrap` resta riservato al percorso completo.
+
+1. Partire dal risultato in memoria di `tools.site_profile.generate.build` con
+   profilo, distinta approvata e fatti C4 verificati per tutti gli host.
+   `tools.privileged_executor.bootstrap.initial_profile(batch, host_id)` estrae
+   `ouf.a2-initial.v1` per il singolo host. Richiede `ABSENT` esplicito per le
+   istanze locali e nessun rilascio o riavvio precedente. Il piano preliminare
+   resta inapplicabile. Il custode salva i byte restituiti da `canonical` sul
+   profilo estratto in un file privato root 0600. Nessuna proiezione IAM o di
+   modulo entra nella policy. Ripetere per ciascun host, anche con IAM esistente.
+2. Verificare che il nome locale del kernel coincida con `dnsName` e che
+   `paths.rootClone` sia il clone root fissato a `deployCommit`. Preparare
+   l'account Unix non root indicato da `runnerAccount`, le directory
+   `paths.runner` e `paths.inbox` di quell'account e `paths.journal` di root,
+   tutte 0700, disgiunte e con antenati in custodia root. Il seed identifica
+   l'host tramite `seedRef`. Il piano non registra il runner e non legge dati
+   dall'inbox o dal journal.
+3. Eseguire il solo piano nel contesto privato del custode.
+
+```sh
+/usr/bin/python3 -I -B scripts/install-ouf-a2.py plan "$A2_PROFILE" --profile-kind initial
+```
+
+Il JSON canonico elenca identità, impronte, capacità e per ogni file azione,
+stato iniziale, SHA-256 e modo attesi. Calcolare `planSha256` sugli stessi
+campi escluso il digest stesso. Conservare il piano in privato. Il custode
+del seed deve verificare fuori dal runner la review protetta sul digest, host
+e commit prima di consegnare il digest all'apply. Il digest da solo non prova
+la review. Nessun comando di installazione è delegato via sudoers.
+
+```sh
+/usr/bin/python3 -I -B scripts/install-ouf-a2.py apply "$A2_PROFILE" --profile-kind initial --plan-sha256 "$APPROVED_PLAN_SHA256"
+```
+
+Il lock esclusivo non bloccante protegge il secondo calcolo e la pubblicazione.
+Il manifesto contiene solo lock, profilo, eseguibile autonomo ricavato dal blob
+Git di `bootstrap.py` e regola sudoers senza argomenti. L'installer verifica
+sudoers con `visudo`, pubblica la regola per ultima e rilegge file, modi,
+clone e precondizioni prima di rilasciare il lock. La ripetizione parte da
+un nuovo piano con azioni `unchanged`. In caso di installazione parziale,
+estranea o difforme, fermarsi e riconciliare in custodia. Il minimo non
+aggiorna né sostituisce un'installazione esistente difforme.
+
+L'unica richiesta via stdin è un oggetto JSON UTF-8 di massimo 8192 byte
+con i tre campi `operation` uguale a `bootstrap-check`, `hostId` e `runnerName`.
+L'eseguibile rilegge sotto lock il profilo fissato e verifica account sudo,
+UID, host, clone e directory. Restituisce solo operazione, esito di verifica e
+impronta delle precondizioni. Il nome dichiarato non attesta un job Actions.
+La verifica esterna del job e del runner effettivo resta al passo 08.
+Non sono disponibili adozione, firme, cutover, moduli, comandi liberi o scritture.
+
+**Fatti per 09 e C6.** Conservare separatamente il piano `PLANNED` e
+l'evidenza nativa di rilettura `VERIFIED`, legati da `planSha256`. Entrambi
+riportano installazione, revisione, host, riferimenti A2 e seed, passo,
+operazione, fase, runner atteso, commit, impronte di profilo, distinta, fatti
+per host, configurazione e precondizioni. L'owner del seed conserva per
+tentativo il job, la review e i tempi effettivi quando esistono. L'owner di 09
+deve riconciliare queste prove con lo stato riletto e ottenere una nuova
+review prima di promuovere capacità. Nessun CID, stato `READY` o ricevuta
+aggregata viene dedotto dal bootstrap. Vedere il [registro D-065](CONFIGURATION_REGISTER.md#bootstrap-a2-iniziale).
+
 ## Installazione e aggiornamento in sito
 
 Il pacchetto di consegna comprende un clone dedicato di root con gli oggetti Git delle revisioni approvate e un JSON privato del profilo in modalità 0600. Servono Linux con pidfd, Python di sistema 3.11+, Docker CLI, psql nel container PostgreSQL, nsenter, Git, sudo/visudo e i prerequisiti dei runbook fissati. La directory del clone e i suoi antenati devono essere protetti dalle scritture del runner. Prima dell’aggiornamento portare il checkout e il campo `commit` del profilo alla revisione approvata. Se il nome del runner nelle impostazioni GitHub Actions differisce dall’account Unix `runner`, impostare `runnerName` nel profilo. L’installatore verifica il proprio blob Git e legge i file da consegnare dai commit fissati.
@@ -100,7 +165,7 @@ sudo /usr/bin/python3 -I -B scripts/install-ouf-a2.py plan "$A2_PROFILE"
 sudo /usr/bin/python3 -I -B scripts/install-ouf-a2.py apply "$A2_PROFILE" --plan-sha256 '<planSha256>'
 ```
 
-Eseguire i comandi dalla radice del clone. Per il primo aggiornamento da un esecutore precedente, attendere la fine dei job privilegiati e tenere sospesi i nuovi dispatch durante l’apply. Leggere per ogni file l’azione e i campi `before` e `after` con SHA-256 e modo Unix. Il valore `null` indica un file assente. Sostituire `<planSha256>` nel secondo comando con il digest del plan appena esaminato. In caso di `INSTALL_PLAN_DRIFT`, rileggere il plan e verificare la differenza. Per l’installazione interattiva, `bootstrap "$A2_PROFILE"` chiede il digest e segue la stessa procedura.
+Eseguire i comandi dalla radice del clone. Per il primo aggiornamento da un esecutore precedente, attendere la fine dei job privilegiati e tenere sospesi i nuovi dispatch durante l’apply. Leggere per ogni file l’azione e i campi `before` e `after` con SHA-256 e modo Unix. Il valore `null` indica un file assente. Sostituire `<planSha256>` nel secondo comando con il digest del plan appena esaminato. In caso di `INSTALL_PLAN_DRIFT`, rileggere il plan e verificare la differenza. Anche il comando storico `bootstrap` richiede `--plan-sha256` senza prompt.
 
 L’apply ricalcola il plan sotto lock e valida la regola sudoers candidata con `visudo` prima della prima sostituzione. Pubblica ogni file da un temporaneo sincronizzato nella sua directory e sostituisce sudoers per ultima. In caso di errore durante la pubblicazione ripristina i file già modificati. Il primo aggiornamento registra i percorsi consegnati in `/opt/ouf-a2/managed-files.json`. I successivi plan dichiarano `delete` per i percorsi registrati e poi ritirati da `lib` o `books`. Lo stato delle run, i contatori, `gateway-head` e i journal dei moduli restano nella loro sede.
 
