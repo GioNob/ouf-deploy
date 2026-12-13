@@ -12,7 +12,12 @@
     "supersedes": "semanticT2D139",
     "transitionChecks": {
       "phases": ["plan", "applyBeforeStop"],
+      "verifier": "semantic_t2_install_books.verify_row_transition",
+      "callers": ["A2", "semantic-t2-r3-book"],
       "activationSource": "PINNED_FORWARD_A",
+      "qualification": ["qualification.json", "ontopia-manifest.json for B"],
+      "journalCustody": {"uid": 0, "gid": 0, "mode": "0600", "links": 1, "maxBytes": 131072},
+      "retryEvidence": ["start-retry.claim", "start.reconciliation", "plan", "apply.review", "stage", "sign.review"],
       "issuingRunEvidence": ["plan", "apply.review", "stage", "sign.review", "issue.claim"]
     },
     "task80Ci": "PENDING",

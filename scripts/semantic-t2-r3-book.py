@@ -13,7 +13,7 @@ from types import SimpleNamespace
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from tools.privileged_executor.semantic_t2_install_books import (
-    LEGACY_EXCLUDED, ROW_SITE, STEP_B, qualification, row_commitment, verify_activation_source)
+    LEGACY_EXCLUDED, ROW_SITE, STEP_B, row_stamp, verify_row_transition)
 from tools.semantic_authority_mandates import mandates as M
 from tools.semantic_provider_r3 import compose as C, install_common as I
 from tools.semantic_provider_r3 import semantic_identity_v25 as S, semantic_t2 as T2
@@ -243,21 +243,6 @@ def adoption_step(root, previous, current, evidence, old_docs, new_docs, setting
     return 'D-115' if adapter else 'D-107'
 
 
-def verified_a(reader, site, base, native):
-    """Recheck the original A closure even when a later run owns the current pointer."""
-    pin = site['closedA']
-    path = Path(pin['path'])
-    C.require(base['sequence'] == site['rowModel']['origin'], ISSUANCE)
-
-    def document(source):
-        if source == path:
-            return C.document(reader.bound(pin))
-        raw, _ = native.custody(source, 0o600)
-        return C.document(reader.read(source, C.sha(raw)))
-
-    verify_activation_source(site, C.sha(C.canonical(base)), document, C.require)
-
-
 def adoption(args, site, reader, index, base, settings):
     install = I.V.absolute(settings['installRoot'])
     sources = {key: reader.bound(pin) for key, pin in index['sources'].items()}
@@ -366,13 +351,12 @@ def freeze_release(args, site, custody, reader, index, base, settings):
               == base['lease']['ownerConfigurationSha256'], T2.DRIFT)
     forward, returning = T2.origin_pair(base)
     wrapper, _ = native.custody(site['wrapper'], 0o755)
-    stamp = {'siteSha256': args.site_sha256, 'originSha256': C.sha(C.canonical(base))}
     model = site.get('rowModel')
-    if model is not None:
-        row_commitment(model, C.require)
-        C.require(base['sequence'] == model['origin'] and site['image'] == model['targetImage']
-                  and original['image'] == model['sourceImage'], SITE_DRIFT)
-        stamp['rowModel'] = model
+    if model is None:
+        stamp = {'siteSha256': args.site_sha256, 'originSha256': C.sha(C.canonical(base))}
+    else:
+        C.require(original['image'] == model['sourceImage'], SITE_DRIFT)
+        stamp = row_stamp(args.site_sha256, base, model)
     prepared = custody / 'origin.json'
     if args.operation == 'prepare':
         C.require(args.sequence == base['sequence'], T2.DRIFT)
@@ -389,7 +373,8 @@ def freeze_release(args, site, custody, reader, index, base, settings):
         I.write_once(prepared, C.canonical(stamp), {})
         return
 
-    C.require(native.custody(prepared, 0o600)[0] == C.canonical(stamp), T2.DRIFT)
+    if model is None:
+        C.require(native.custody(prepared, 0o600)[0] == C.canonical(stamp), T2.DRIFT)
     is_return = args.sequence == returning
     previous, forward_profile = base, None
     retired = site['originalCid']
@@ -450,7 +435,6 @@ def command(args):
     release = site['schema'] in (SITE, ROW_SITE)
     extra = {'rowModel'} if site['schema'] == ROW_SITE else set()
     if extra:
-        row_commitment(site.get('rowModel'), C.require)
         C.require(args.mode != 'adopt-plan', SITE_DRIFT)
         if site['rowModel']['roles'] == STEP_B:
             extra.add('closedA')
@@ -482,8 +466,6 @@ def command(args):
                   and args.sequence in (origin + 1, origin + 2)
                   and T2.INPUT not in index['files'] and T2.D115.INPUT in index['files']
                   and C.input_set(index['files'], index['sources']), T2.DRIFT)
-    if 'closedA' in extra:
-        verified_a(reader, site, base, native)
     if args.mode == 'adopt-plan':
         C.require(release and args.operation == 'issue', ADOPTION)
         return adoption(args, site, reader, index, base, settings)
@@ -493,11 +475,10 @@ def command(args):
         home = I.V.absolute(os.environ['HOME'])
     I.V.private_directory(home)
     if extra:
-        model = site['rowModel']
-        manifest = (reader.read(home / 'ontopia-manifest.json', model['ontopia']['manifestSha256'])
-                    if model['roles'] == STEP_B else None)
-        qualification(reader.read(home / 'qualification.json', model['qualificationSha256']),
-                      model, C.require, manifest=manifest)
+        direction = 'return' if args.sequence == pair[1] else 'forward'
+        verify_row_transition(site['rowModel']['roles'][direction], site, args.site_sha256, base,
+                              install, C.require, head=pair[0] if direction == 'return' else origin,
+                              sequence=args.sequence, preparing=args.operation == 'prepare', hashes=reader.hashes)
     work = home / f'semantic-t2-{args.sequence}'
     first_plan = args.operation == 'issue' and args.mode == 'plan' and not os.path.lexists(work)
     if release and (args.operation == 'prepare' or first_plan):

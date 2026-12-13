@@ -88,9 +88,7 @@ def release_wrappers(sources, revision, roles, delivery):
 def reviewed_delivery(repo, revision, origin):
     generator = runpy.run_path(str(repo / "scripts/gen_r3_runbook_delivery.py"))
     with generator["git_sources"](revision) as sources:
-        wrappers, delivery = release_delivery(repo, revision, origin, generator, sources)
-        extra = release_wrappers(sources, revision, release_roles(origin + 1), delivery)
-        return {**wrappers, **extra}, delivery
+        return release_delivery(repo, revision, origin, generator, sources)
 
 
 def render_release(argv):
@@ -300,7 +298,7 @@ def pins(repo, profile, artifacts, deploy, *, quota=False, adapter_window=False,
         if activating:
             rules["activation_pins"](origin, base["releases"][str(origin - 1)], release_books, selected,
                                      lambda rev, path: git(repo, "cat-file", "blob", rev + ":" + path),
-                                     lambda rev: reviewed_delivery(repo, rev, origin - 1), check)
+                                     lambda rev: reviewed_delivery(repo, rev, origin), check)
         releases = {**base.get("releases", {}), str(origin): release_books}
         return {**profile, "commit": commit(repo, deploy), "runbooks": selected,
                 "semanticT2Base": {**base, **retirement, "releases": releases}}

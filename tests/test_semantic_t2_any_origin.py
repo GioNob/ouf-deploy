@@ -654,35 +654,32 @@ class AnyOrigin(unittest.TestCase):
                      "state/12/stage": stage, "state/12/sign.review": review, "state/12/issue.claim": claim,
                      "state/12/apply.review": applied}
 
-        def custody(path, mode):
-            self.assertEqual(mode, 0o600)
-            return C.canonical(documents[path.as_posix()]), None
+        from tools.privileged_executor.semantic_t2_install_books import verify_activation_source
 
-        def read(path, digest):
-            raw = C.canonical(documents[path.as_posix()])
-            self.assertEqual(digest, C.sha(raw))
-            return raw
+        documents["state/12/closed-forward"] = closure
 
-        reader = SimpleNamespace(bound=lambda _: C.canonical(closure), read=read)
-        native = SimpleNamespace(custody=custody)
-        self.book["verified_a"](reader, site, auth, native)
+        def verify():
+            verify_activation_source(site, C.sha(C.canonical(auth)),
+                                     lambda path: documents[path.as_posix()], C.require)
+
+        verify()
         # Keep the issue digest valid. A different mandate must never authorize this stage.
         for edit in (dict(run="11"), dict(phase="apply"), dict(direction="return")):
             with self.subTest(edit=edit), patch.dict(review["request"], edit), self.assertRaises(T2.A.OperationDenied):
-                self.book["verified_a"](reader, site, auth, native)
+                verify()
         with (patch.dict(review["request"], queue="preserve"), patch.dict(applied["request"], queue="preserve"),
               self.assertRaises(T2.A.OperationDenied)):
-            self.book["verified_a"](reader, site, auth, native)
+            verify()
         with patch.dict(applied["request"], digest="0"*64), self.assertRaises(T2.A.OperationDenied):
-            self.book["verified_a"](reader, site, auth, native)
+            verify()
         with patch.dict(stage, parent="0"*64), patch.dict(claim, parent=C.sha(C.canonical(stage))), \
                 self.assertRaises(T2.A.OperationDenied):
-            self.book["verified_a"](reader, site, auth, native)
+            verify()
         for obj, change in ((closure, dict(head=47)), (second, dict(ciSha256="9"*64)),
                             (claim, dict(parent="8"*64)), (review, dict(request={"digest": "9"*64})),
                             (site, dict(originalCid="3"*64))):
             with patch.dict(obj, change), self.assertRaises(T2.A.OperationDenied):
-                self.book["verified_a"](reader, site, auth, native)
+                verify()
 
         def select(forward=None):
             inputs = self.selected(issued, retained, forward)
@@ -899,6 +896,20 @@ class AnyOrigin(unittest.TestCase):
             with self.assertRaisesRegex(tool['Held'], 'BOOK_OCCUPIED'):
                 pins(ROOT, profile, dict.fromkeys(tool['release_roles'](42), artifact),
                      artifact, origin=42, release_books=books)
+
+    def test_reviewed_delivery_renders_only_requested_pair_at_chain_limit(self):
+        from contextlib import nullcontext
+        review = self.pin['reviewed_delivery']
+        generator = {'git_sources': lambda _: nullcontext(None)}
+        def delivery(repo, revision, origin, generator, sources):
+            return self.pin['release_roles'](origin), {}
+
+        with patch.object(runpy, 'run_path', return_value=generator), \
+                patch.dict(review.__globals__, release_delivery=delivery):
+            wrappers, _ = review(ROOT, 'a'*40, 254)
+            self.assertEqual(wrappers, self.pin['release_roles'](254))
+            with self.assertRaises(self.pin['Held']):
+                review(ROOT, 'a'*40, 255)
 
     def test_delivery_seals_new_books_at_the_two_selected_sequences(self):
         generator = runpy.run_path(str(ROOT / 'scripts/gen_r3_runbook_delivery.py'))

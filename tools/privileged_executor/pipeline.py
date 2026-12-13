@@ -14,7 +14,7 @@ from runbooks import Books, SUCCESS, origin_preflight, quota_transition, stop, s
 from semantic import (Engine, allocated_profile, backend_endpoint, check_compatibility, configuration,
                       dns_owners, installation_dns, never_started, original_networking, prepare,
                       profile_template, review_batch_enabled, row_model, row_projection, signal_once)
-from semantic_t2_install_books import ROW_SITE, ROW_DRIFT, row_candidate, row_commitment, row_environment, row_origin
+from semantic_t2_install_books import ROW_SITE, ROW_DRIFT, row_candidate, row_environment, row_origin
 from semantic_identity_v25 import semantic_configuration, semantic_observe, semantic_profile
 import store
 import semantic_database as database
@@ -3231,18 +3231,18 @@ def check_row_origin(self, fields, archive, old, predecessor, spec, adopted):
     cfg, base = self.cfg, self.cfg["semanticT2Base"]
     origin = max(map(int, base["releases"]))
     release = base["releases"].get(str(origin))
-    check_row_history(base, origin, release, archive, adopted)
+    need(release and adopted is None and archive["head"] == origin, ROW_DRIFT)
     site = read(store.bound(release["site"]))
     model = site.get("rowModel")
-    row_commitment(model, need)
-    present = row_presence(cfg, old, site, origin, release)
-    need(site["schema"] == ROW_SITE and site["originalCid"] == old["Id"]
-         and site["image"] == model["targetImage"] and model["sourceImage"] == old["Image"]
+    check_row_transition(self, model, old["Id"], origin, site=site, archive=archive)
+    present = row_environment(old["Config"]["Env"], need)[1]
+    need(model["origin"] == origin and model["sourceImage"] == old["Image"]
+         and cfg["semantic"].get("ontopia") == model.get("ontopia")
          and model["after"] == row_model(cfg) and model["present"] == present
          and model["sourceSha256"] == semantic_configuration(old), ROW_DRIFT)
     row_candidate(model, spec, need)
     row_origin(model, predecessor, spec, need)
-    check_row_transition(self, model, old["Id"], origin)
+    # Freeze the database evidence only after verifying the transition and live frame.
     fields.update(rowModel=model, rowDatabase=row_database(cfg, old, predecessor["migrations"]), predecessorImage=predecessor)
 
 
@@ -3324,71 +3324,21 @@ def check_retention(self, plan):
     return failed
 
 
-def row_evidence(path):
-    """Match the book's canonical JSON (with at most one final LF) on private A2 files."""
-    from mandate import canonical
-    raw = trusted(path, private=True).read_bytes()
-    need(0 < len(raw) <= 8388608, ROW_DRIFT)
-    value = json.loads(raw)
-    need(isinstance(value, dict) and canonical(value) == raw.removesuffix(b"\n"), ROW_DRIFT)
-    return value
-
-
-def check_row_transition(self, model, old, head, sequence=None):
-    """Use the same role and evidence checks at plan and immediately before cutover."""
-    from mandate import canonical
-    from semantic_t2_install_books import STEP_A, STEP_B, verify_activation_source
-    cfg = self.cfg
-    row_commitment(model, need)
-    role = model["roles"][self.req["direction"]]
-    base = cfg["semanticT2Base"]
-    origin = model["origin"]
-    # A return before issuance restores the predecessor without signing a new entry.
-    if role in (STEP_A["forward"], STEP_B["forward"]):
-        need(head == origin, ROW_DRIFT)
-        expected = model["forward"]
-    else:
-        need(role in (STEP_A["return"], STEP_B["return"]) and head in (origin, model["forward"]), ROW_DRIFT)
-        expected = origin if head == origin else model["return"]
-    need(sequence is None or sequence == expected, ROW_DRIFT)
+def check_row_transition(self, model, old, head, sequence=None, *, site=None, archive=None):
+    """Supply the sealed site for this A2 plan or reload it before stop."""
+    from semantic_t2_install_books import verify_row_transition
     try:
-        release = base["releases"][str(origin)]
+        base = self.cfg["semanticT2Base"]
+        release = base["releases"][str(model["origin"])]
         binding = release["site"]
-        site = read(store.bound(binding))
-        auth = site["baseAuthorization"]
-        need(site["schema"] == ROW_SITE and site["rowModel"] == model
-             and site["originalCid"] == old and release["rowRoles"] == model["roles"]
-             and Path(auth["path"]) == Path(cfg["installRoot"]) / "authorization" / f"{origin}.json", ROW_DRIFT)
-        original = read(store.bound(auth))
-        need(original["sequence"] == origin and original["decision"] == "OPERATE", ROW_DRIFT)
-        proof = base[f"retiredReturn{origin + 1}"]
-        need(auth["sha256"] == proof["authorizationSha256"], ROW_DRIFT)
-        if role == STEP_A["forward"]:
-            check_row_history(base, origin, release, self.completed_forward(), None)
-        if role in (STEP_B["forward"], STEP_B["return"]):
-            manifest = trusted(Path(site["custody"]) / "ontopia-manifest.json", private=True)
-            path = store.bound(site["closedA"])
-            need(hashlib.sha256(manifest.read_bytes()).hexdigest() == model["ontopia"]["manifestSha256"]
-                 and site["baseInputs"] == proof["inputs"]
-                 and original["supersedes"] == base[f"retiredReturn{origin}"]["authorizationSha256"]
-                 and site["closedA"]["sha256"] == proof["completedForwardSha256"]
-                 and path.parent.parent == self.root, ROW_DRIFT)
-            if role == STEP_B["forward"]:
-                need(read(self.root / "completed-forward") == {
-                    "run": path.parent.name, "archive": proof["completedForwardSha256"]}, ROW_DRIFT)
-            verify_activation_source(site, digest(original), row_evidence, need)
-        stamp = {"siteSha256": binding["sha256"], "originSha256": digest(original), "rowModel": model}
-        prepared = trusted(Path(site["custody"]) / "origin.json", private=True)
-        expected = canonical(stamp)
-
-        def identity():
-            info = prepared.lstat()
-            need(info.st_uid == info.st_gid == 0 and info.st_mode & 0o7777 == 0o600
-                 and info.st_nlink == 1 and info.st_size == len(expected), ROW_DRIFT)
-            return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns
-
-        before = identity()
-        need(prepared.read_bytes() == expected and identity() == before, ROW_DRIFT)
+        if site is None:
+            site = read(store.bound(binding))
+        need(site["rowModel"] == model and site["originalCid"] == old
+             and release["rowRoles"] == model["roles"], ROW_DRIFT)
+        original = read(store.bound(site["baseAuthorization"]))
+        verify_row_transition(model["roles"][self.req["direction"]], site, binding["sha256"],
+                              original, Path(self.cfg["installRoot"]), need, head=head,
+                              sequence=sequence, installed=(base, self.root), archive=archive)
     except (Held, OSError, KeyError, TypeError, ValueError):
         raise Held(ROW_DRIFT) from None
 
@@ -3398,16 +3348,3 @@ def public_row_model(model, direction):
     if "ontopia" in model:
         public["ontopia"] = {"manifestSha256": model["ontopia"]["manifestSha256"]}
     return public
-
-
-def check_row_history(base, origin, release, archive, adopted):
-    proof = base.get(f"retiredReturn{origin + 1}", {})
-    need(release and archive["head"] == origin and "restoredImage" not in archive
-         and proof.get("completedForwardSha256") == digest(archive) and adopted is None, ROW_DRIFT)
-
-
-def row_presence(cfg, old, site, origin, release):
-    model = site["rowModel"]
-    need(model["origin"] == origin and model["roles"] == release.get("rowRoles")
-         and cfg["semantic"].get("ontopia") == model.get("ontopia"), ROW_DRIFT)
-    return row_environment(old["Config"]["Env"], need)[1]

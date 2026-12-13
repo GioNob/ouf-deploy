@@ -11,9 +11,10 @@ libera a B. B attiva tripla e mirror sulla stessa immagine. Solo in caso
 di ritorno da B si firma la 48 per riavviare il CID di A con ENV della 45.
 
 Review 77c/d · [Controlli prima dello stop](design/SEMANTIC_ROW_MODEL_SWITCHES.md#controlli-prima-dello-stop).
-A2 verifica i prerequisiti del ruolo al piano e in apply. Per B rilegge
-anche la firma e il claim del run emittente di A, inclusi i casi in cui
-un retry ha concluso lo start in un altro run.
+Al secondo giro A2 e book usano un unico verificatore per i quattro ruoli.
+Prima dello stop A2 rilegge le prove in custodia, la qualifica e, per B,
+il manifest e tutti i retry di A dal run emittente. La ripresa dopo firma
+senza nuovo start conserva le prove dei tentativi precedenti.
 
 Prove offline. Nessun apply. Restare sulla 45 fino ai pin CI task 80,
 alle qualifiche incluse le due D-080 su V32, alla review Deploy e alle

@@ -35,10 +35,21 @@ dipendono dal ruolo. Solo il ritorno A può riavviare #85.
 
 ### Controlli prima dello stop
 
-A2 verifica la transizione in `check_row_transition` al piano e di nuovo
-in apply, dopo la lettura della coda e prima di pubblicare i puntatori e
-fermare il predecessore. Un ritorno prima dell’emissione lascia invariata
-la testa firmata. Dopo l’emissione richiede la posizione successiva.
+A2 e book chiamano [`verify_row_transition`](../../tools/privileged_executor/semantic_t2_install_books.py)
+per i quattro ruoli. A2 passa il sito e i vincoli del profilo installato al
+piano e di nuovo in apply, dopo la lettura della coda e prima di pubblicare
+i puntatori e fermare il predecessore. Il book esegue il controllo in
+`prepare` e a ogni plan e apply di `issue` e `upgrade`. Solo `prepare` crea
+`origin.json`. Le altre chiamate ne confrontano i byte. Un ritorno prima
+dell’emissione lascia invariata la testa firmata. Dopo l’emissione richiede
+la posizione successiva.
+
+Il lettore comune verifica proprietario e gruppo root, modo `0600`,
+link unico e identità del file prima e dopo la lettura. Il limite è
+128 KiB per ciascuna prova del journal e per `origin.json`, 8 MiB per
+la qualifica e il manifest. Ogni ruolo verifica `qualification.json` contro
+`qualificationSha256`. Entrambi i ruoli di B richiedono anche i byte del
+manifest e il legame della qualifica con il mirror.
 
 Per `forward-B`, il puntatore corrente deve identificare la chiusura di A
 vincolata dal sito. Per `return-B-to-A` il puntatore può essere già passato
@@ -48,6 +59,13 @@ di andata e appartenere al run emittente. Il suo intent deve coincidere con
 quello del piano approvato in apply, cui rimanda anche lo stage. La
 `issue.claim` lega quello stage al digest dell’emissione. Un retry dello
 start può chiudere il percorso in un run diverso senza trasferire la firma.
+
+Anche quando `forward-stage` indica già il run di chiusura, il controllo
+parte dal run emittente indicato da `committedFrom`. Ogni `start-retry.claim`
+lega il piano del figlio a `start.reconciliation`. Si verificano anche le
+review e lo stage del figlio. Una ripresa dopo firma senza nuovo start
+conserva gli effetti del run indicato da `effectRun` o, se assente, del
+run emittente. In quel caso si verificano tutti i retry fino a quel run.
 
 ## Delta di configurazione
 

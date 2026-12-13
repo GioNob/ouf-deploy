@@ -1546,3 +1546,12 @@ riconcilia il run emittente con intent, piano approvato, stage e claim.
 verificano la stessa chiusura di A per B. In apply A2 ripete il controllo
 dopo la lettura della coda. La perdita del claim impedisce pubblicazione
 e stop. Restano invariati i ruoli e la numerazione D-140. Nessun apply sul sito.
+
+## 13 dicembre 2026 · Sprint 05 · Review 77c/d · Secondo giro
+
+Riprodotti offline la perdita di un claim dopo l’avanzamento di
+`forward-stage`, la deriva della qualifica e il diverso trattamento del
+modo `0400`. [A2 e book](design/SEMANTIC_ROW_MODEL_SWITCHES.md#controlli-prima-dello-stop)
+usano lo stesso verificatore sui quattro ruoli. La prova di parità usa
+gli stessi file per entrambi i percorsi. Il render della coppia 255/256
+non richiede una posizione successiva. Nessuna modifica al sito.

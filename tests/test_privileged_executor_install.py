@@ -615,9 +615,17 @@ class Bootstrap(unittest.TestCase):
         with self.assertRaises(pin["Held"]):
             select()  # still on 45
         bind(state / "completed-forward", dict(run="202", archive=closure["sha256"]))
-        retry = bind(tip / "plan", {"sequence": 46, "retry": True})
-        bind(stage / "start-retry.claim", dict(run="202", planSha256=retry["sha256"]))
+        receipt = bind(stage / "start.reconciliation", dict(run="301", status="RECONCILED"))
+        checkpoint = {"start.reconciliation": receipt["sha256"], "startRecoveryRun": "201",
+                      "startReconciliationRun": "201"}
+        retry_intent = dict(intent, run="202")
+        retry = bind(tip / "plan", dict(plan, committedFrom="201", checkpoint=checkpoint,
+                     intent=self.inst.sha(json.dumps(retry_intent, sort_keys=True, separators=(",", ":")).encode())))
+        bind(stage / "start-retry.claim", dict(run="202", planSha256=retry["sha256"], reconciliation=receipt["sha256"]))
         resumed = dict(parent=retry["sha256"], issue=None, profile=target, cid=cid)
+        bind(tip / "apply.review", {"request": dict(retry_intent, phase="apply", digest=retry["sha256"])})
+        signed = self.inst.sha(json.dumps(resumed, sort_keys=True, separators=(",", ":")).encode())
+        bind(tip / "sign.review", {"request": dict(retry_intent, phase="sign", digest=signed)})
         bind(tip / "stage", dict(resumed, cid=first["originalCid"]))
         with self.assertRaises(pin["Held"]):
             select()
