@@ -2,6 +2,7 @@ import copy
 import json
 import tempfile
 import unittest
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from tools.row_model_profiles import H, load
@@ -31,11 +32,11 @@ def static_fixture(enabled=True):
                     reservations=reservations, publicManifestHash=H("manifest"), bundleHash=H("apkg"))
     frozen = load(DIRECTORY / "row-model-exchange.json")["channels"]
     routes = []
-    for row in frozen[:18] + [r for r in frozen if r["uri"].startswith("/api/internal/v2/")
+    for row in frozen[:20] + [r for r in frozen if r["uri"].startswith("/api/internal/v2/")
                               or r["uri"] in ("/api/internal/v1/lake/objects",
                                              "/api/internal/v1/handoffs/{handoffId}",
                                              "/api/internal/v1/handoff-outcomes")]:
-        routes.append(dict(row, private=True, tls=True, mtls=True, retries=0))
+        routes.append(dict(row, private=True, tls=True, mtls=True, retries=0, noStore=True, redirects=False))
         if row.get("query") == ["scopeHash"]:
             routes[-1]["query"] = "scopeHash=[0-9a-f]{64}"
     approved["nativeRoutes"] = {}
@@ -72,7 +73,7 @@ def static_fixture(enabled=True):
                     certificateFile=root + "cert", keyFile=root + "key", trust=root + "trust",
                     **{k: identities[target][k] for k in ("issuer", "audience", "tenant")})
         fetch = "test.fetch"
-        for row in channels(overlay) + frozen[:18]:
+        for row in channels(overlay) + frozen[:20]:
             identities[row["caller"]]["tokens"][row["scope"]] = f"ref:token/{row['scope']}"
         for name in ("ouf.onboarding.configuration.read", "ouf.onboarding.mapping-evidence.read", fetch,
                      "datalake.write", "udp.candidate.write", "ouf.udp.lot-outcome.write",
@@ -105,23 +106,84 @@ def static_fixture(enabled=True):
     return approved, capture
 
 
-def synthetic_exchange():
+def synthetic_exchange(round_no=None, *, reuse=(), step=60, regression=None, synthetic_pins=()):
     v = load(C8)["vectors"]
+
+    # Keep C8 shapes, but generate independent identities and recompute all downstream hashes.
+    def instance(key):
+        return 1 if key in reuse else round_no
+
+    def replace(old, new):
+        nonlocal v
+        v = json.loads(json.dumps(v).replace(old, new))
+
+    if round_no:
+        first_request = v["first"]["request"]
+        replace(v["P"]["scope"]["sourceId"], f"source-{instance('sourceId')}")
+        for key in ("publicationId", "scopeId", "receiptId"):
+            old = first_request[key]
+            replace(old, str(instance(key) + 1) + old[1:])
+        for name in SLOTS:
+            for key in ("lotId", "ingestionRunId"):
+                old = v[name]["request"]["lot"][key]
+                replace(old, str(instance(key) + 1) + old[1:])
+        if "publicationChecksum" not in synthetic_pins:
+            replace(v["P"]["scope"]["bundleRef"].split(":", 2)[2], H(["publication", round_no]))
+        for key in ("candidateHash", "bundleHash", "evidenceHash", "gatewayCertificateSha256"):
+            if key not in synthetic_pins:
+                old = v["P"][key]
+                pin = H("gateway:cert") if key == "gatewayCertificateSha256" else H([key, round_no])
+                replace(old[7:], pin[7:])
+        replace(v["P"]["onboardingClient"], "ref:onboarding/client")
     slots = []
     first = v["first"]
+    t0 = datetime.fromisoformat(first["request"]["dueAt"])
+
+    def at(seconds):
+        return (t0 + timedelta(seconds=seconds)).isoformat().replace("+00:00", "Z")
+
     for seq, key in enumerate(SLOTS, 1):
         request = v[key]["request"]
-        grant = first["grant"] | request
-        slots.append(dict(request=request, grant=grant, command={"lot": request["lot"]},
+        request["dueAt"] = at((seq - 1) * step)
+        if slots:
+            request["base"] = slots[-1]["result"]
+            request["lot"]["baseVisibleHash"] = request["base"]["visibleHash"]
+        command = {"lot": dict(request["lot"])}
+        if regression == "bool" and seq == 1:
+            command["lot"]["sequenceNo"] = True
+        request["commandHash"] = H(command)
+        grant = copy.deepcopy(first["grant"]) | request
+        if regression == "withdrawal" and seq == 1:
+            grant["withdrawalSequence"] = 7
+        events = grant["events"]["AUTHORIZATION"]
+        if regression == "version" and seq == 2:
+            events[0]["version"] = 1
+        if regression == "extend" and seq >= 2:
+            events.append(dict(events[0], eventId="10000000-0000-4000-8000-000000000008",
+                               sequence=2, version=12, effectiveAt=at(step)))
+            v["deny"].update(sequence=3, version=13)
+        outcome = H(["result", round_no, seq])
+        if not round_no or f"outcome-{seq}" in synthetic_pins:
+            outcome = H(f"outcome-{seq}")
+        slots.append(dict(request=request, grant=grant, command=command,
                           O=dict(first["O"], grantHash=H(grant)), A=dict(first["A"], grantHash=H(grant)),
-                          result=result(v["Q"], request["lot"], H(f"outcome-{seq}"))))
-    acks = [dict(onboarding=H(f"O-{seq}"), udp=H(f"U-{seq}")) for seq in range(3)]
+                          result=result(v["Q"], request["lot"], outcome)))
+        slots[-1]["A"].update({k: events[-1][k] for k in ("sequence", "version", "effectiveAt")})
+    v["deny"].update(grantHash=slots[-1]["A"]["grantHash"], effectiveAt=at(2.75 * step))
+
+    def projections(owner):
+        return [dict(receiptRef=H([owner, round_no, n]), lotId=s["result"]["lotId"],
+                     ingestionRunId=s["result"]["ingestionRunId"], outcomeHash=s["result"]["outcomeHash"])
+                for n, s in enumerate(slots)]
+
+    onboarding, udp = projections("O"), projections("U")
+    acks = [dict(onboarding=H(o), udp=H(u)) for o, u in zip(onboarding, udp)]
     return dict(
         gateway=dict(preflightHash=H(v["P"]), requests=[H(s["request"]) for s in slots],
                      grants=[H(s["grant"]) for s in slots], decisions=[[H(s["O"]), H(s["A"])] for s in slots],
                      packHash=H("apkg")),
         onboarding=dict(preflight=v["P"], installed=v["proof"], grants=[s["grant"] for s in slots],
-                        commands=[s["command"] for s in slots], outcomeAcks=[a["onboarding"] for a in acks],
+                        commands=[s["command"] for s in slots], outcomeAcks=onboarding,
                         ack=dict(runId=v["receipt"]["runId"], publicationId=v["receipt"]["publicationId"],
                                  positionConfirmed=True)),
         authorization=dict(installed=v["proof"], decisions=[s["A"] for s in slots], deny=v["deny"]),
@@ -130,11 +192,11 @@ def synthetic_exchange():
                        checkpoints=[dict(runId=s["request"]["lot"]["ingestionRunId"], fromPage=2*n+1,
                                          throughPage=2*n+2, visibleHash=s["result"]["visibleHash"],
                                          definitiveHash=H(f"definitive:{n}")) for n, s in enumerate(slots)],
-                       acks=acks, postVeto=dict(observedUntil="2026-01-15T09:05:00Z", newRuns=0, newItems=0,
+                       acks=acks, postVeto=dict(observedUntil=at(5 * step), newRuns=0, newItems=0,
                                                newPromotions=0, newCheckpoints=0, denyHash=H(v["deny"]))),
         udp=dict(installed=dict(query=v["query"], proof=v["proof"], headQuery=v["Q"]),
                  heads=[s["request"]["base"] for s in slots], results=[s["result"] for s in slots],
-                 handoffAcks=[a["udp"] for a in acks]),
+                 handoffAcks=udp),
         mcp=dict(openBefore="ATTESA_LOTTO", itemsBefore=0, runsBefore=0,
                  states=["TIME_ZERO_COMPLETE", "DELTA_COMPLETE", "DELTA_COMPLETE"],
                  initialReceiptHash=H(v["receipt"])),
@@ -148,7 +210,117 @@ def returning(approved):
     return dict(startsClosed=True, pending=0, before=state, predecessor=dict(state, images=previous))
 
 
+def compare_pair(*, reuse=(), synthetic_pins=(), omit=None, mismatch=None, poll_seconds=60):
+    approved, observed = static_fixture()
+    parameters = observed["parameters"]
+    pair = [synthetic_exchange(n, reuse=reuse, synthetic_pins=synthetic_pins) for n in (1, 2)]
+    preflights = [data["onboarding"]["preflight"] for data in pair]
+    reservations = sorted({p["scope"]["bundleRef"].split(":", 2)[2] for p in preflights})
+    approved["reservations"] = parameters["reservations"] = reservations
+    parameters["identities"]["gateway"]["certificate"] = preflights[0]["gatewayCertificateSha256"]
+    for role, replicas in observed["replicas"].items():
+        for row in replicas.values():
+            row.update(reservations=reservations, identity=parameters["identities"][role])
+    approved["parametersHash"] = H(parameters)
+    check_static(approved, H(approved), observed)
+    capture = returning(approved)
+    acks = {H(d["onboarding"]["ack"]) for d in pair}
+    acks.update(pin for d in pair for ack in d["ingestion"]["acks"] for pin in ack.values())
+    denials = {H(d["authorization"]["deny"]) for d in pair}
+    for state in (capture["before"], capture["predecessor"]):
+        state.update(acks=sorted(acks), denials=sorted(denials))
+        if omit in state:
+            state[omit] = []
+        elif omit == "initial":
+            state["acks"].remove(H(pair[1]["onboarding"]["ack"]))
+        elif omit == "udp":
+            state["acks"].remove(pair[1]["ingestion"]["acks"][-1]["udp"])
+        elif omit == "veto":
+            state["denials"].remove(H(pair[1]["authorization"]["deny"]))
+    manifest = dict(kind="isolated-bench", contextHash=H(approved), runs=[], returnHash=H(capture))
+    with tempfile.TemporaryDirectory() as temp:
+        folder = Path(temp)
+        for n, data in enumerate(pair, 1):
+            profile = H(["profile", 1 if "profile" in reuse else n])
+            candidate = dict(publicationChecksum=H(["publication", n]), candidateHash=H(["candidateHash", n]),
+                             bundleHash=H(["bundleHash", n]), evidenceHash=H(["evidenceHash", n]))
+            for key, label in (("publicationChecksum", "native"), ("candidateHash", "candidate"),
+                               ("bundleHash", "mapping"), ("evidenceHash", "evidence")):
+                if key in synthetic_pins:
+                    candidate[key] = H(label)
+            if mismatch and n == 2:
+                candidate[mismatch] = H("other capture")
+            run = dict(runRef=f"ref:round-{n}", sourceProfileHash=profile, artifacts={},
+                       candidatePins=candidate, pollIntervalSeconds=poll_seconds)
+            manifest["runs"].append(run)
+            path = folder / f"round-{n}"
+            path.mkdir()
+            for owner, payload in data.items():
+                origin = f"ref:{owner}-{n}"
+                row = dict(kind=manifest["kind"], owner=owner, origin=origin, runRef=run["runRef"],
+                           contextHash=H(approved), sourceProfileHash=profile,
+                           image=approved["images"][owner]["digest"], data=payload)
+                run["artifacts"][owner] = dict(origin=origin, hash=H(row))
+                (path / (owner + ".json")).write_text(json.dumps(row), encoding="utf-8")
+        (folder / "bench.json").write_text(json.dumps(manifest), encoding="utf-8")
+        (folder / "return.json").write_text(json.dumps(capture), encoding="utf-8")
+        return compare_bench(folder, approved, H(approved), H(manifest), parameters)
+
+
 class StaticPeriodic(unittest.TestCase):
+    def test_b5_native_constraints(self):
+        for suffix, key, value in (
+                ("lake/objects", "mtls", False), ("lake/objects", "retries", 5),
+                ("lake/objects", "maxRequestBytes", 1), ("lake/objects", "redirects", True),
+                ("lake/objects", "noStore", False), ("lake/objects", "query", ["extra"]),
+                ("reconcile", "caller", "other"), ("reconcile", "alsoRequire", []),
+                ("reconcile", "maxResponseBytes", 1), ("handoff-outcomes", "query", []),
+                ("handoff-outcomes", "afterMin", False), ("handoffs/{handoffId}", "selector", ".*"),
+                ("withdrawals", "maxResponseBytes", 1), ("withdrawals", "identityKey", "other")):
+            approved, observed = static_fixture()
+            bundle = observed["bundle"]
+            route = next(r for r in bundle["routes"] if r["uri"].endswith(suffix))
+            route[key] = value
+            approved["bundleCaptureHash"] = H(bundle)
+            with self.subTest(route=suffix, key=key), self.assertRaisesRegex(ValueError, "NATIVE_ROUTE"):
+                check_static(approved, H(approved), observed)
+
+    def test_b6_mapping_checks(self):
+        for owner in ("ingestion", "udp"):
+            for missing in ("route", "token"):
+                approved, observed = static_fixture()
+                scope = f"ouf.{owner}.mapping.check"
+                if missing == "route":
+                    routes = observed["bundle"]["routes"]
+                    routes.remove(next(r for r in routes if r["scope"] == scope))
+                    approved["bundleCaptureHash"] = H(observed["bundle"])
+                else:
+                    identity = observed["parameters"]["identities"]["onboarding"]
+                    token = identity["tokens"].pop(scope)
+                    for row in observed["replicas"]["onboarding"].values():
+                        row["identity"] = identity
+                        row["mounts"].pop(token)
+                    approved["parametersHash"] = H(observed["parameters"])
+                reason = "MISSING_NATIVE_ROUTE" if missing == "route" else "TOKEN_COVERAGE"
+                with self.subTest(owner=owner, missing=missing), self.assertRaisesRegex(ValueError, reason):
+                    check_static(approved, H(approved), observed)
+
+    def test_b7_protected_volumes_disjoint_from_mounts(self):
+        for store in ("journal", "projection"):
+            for kind in ("keyFile", "certificateFile", "trust", "token", "peer"):
+                approved, observed = static_fixture()
+                params = observed["parameters"]
+                identity = params["identities"]["onboarding"]
+                refs = dict(identity, token=next(iter(identity["tokens"].values())),
+                            peer=identity["exchangePeers"]["udp"]["trust"])
+                volume = params["stores"][store]
+                old, volume["volume"] = volume["volume"], refs[kind]
+                for row in observed["replicas"]["ingestion"].values():
+                    row["stores"][refs[kind]] = row["stores"].pop(old)
+                approved["parametersHash"] = H(params)
+                with self.subTest(store=store, kind=kind), self.assertRaisesRegex(ValueError, "CUSTODY"):
+                    check_static(approved, H(approved), observed)
+
     def test_off_and_no_legacy_drift(self):
         approved, observed = static_fixture(False)
         approved["reservations"] = []
@@ -184,7 +356,9 @@ class StaticPeriodic(unittest.TestCase):
             elif case == "public":
                 bundle["publicManifestHash"] = H("drift")
             else:
-                del bundle["routes"][{"exchange": 17, "periodic": -1, "RAW": 20}[case]]
+                suffix = {"exchange": "authorization/ingestion-decision", "periodic": "ingestion/lot-preflights",
+                          "RAW": "lake/objects"}[case]
+                bundle["routes"].remove(next(r for r in bundle["routes"] if r["uri"].endswith(suffix)))
             approved["bundleCaptureHash"] = H(bundle)
             with self.subTest(case=case), self.assertRaises((ValueError, KeyError)):
                 check_static(approved, H(approved), observed)
@@ -254,6 +428,62 @@ class StaticPeriodic(unittest.TestCase):
 
 
 class PeriodicEvidence(unittest.TestCase):
+    def test_pair_shape(self):
+        self.assertEqual(len(compare_pair()["rounds"]), 2)
+
+    def test_b1_relabelled_synthetic_pins(self):
+        pins = ("publicationChecksum", "candidateHash", "bundleHash", "evidenceHash",
+                "gatewayCertificateSha256", "outcome-1", "outcome-2", "outcome-3")
+        for subset in [pins] + [(pin,) for pin in pins]:
+            with self.subTest(pins=subset), self.assertRaisesRegex(ValueError, "SYNTHETIC"):
+                compare_pair(synthetic_pins=subset)
+
+    def test_b1_independent_candidate_capture(self):
+        for key in ("publicationChecksum", "candidateHash", "bundleHash", "evidenceHash"):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "CANDIDATE_PIN"):
+                compare_pair(mismatch=key)
+
+    def test_b2_independent_rounds(self):
+        for key in ("profile", "sourceId", "publicationId", "lotId", "ingestionRunId"):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "REUSE"):
+                compare_pair(reuse={key})
+
+    def test_b3_return_covers_both_rounds(self):
+        for key in ("acks", "denials", "initial", "udp", "veto"):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "RETURN_STATE"):
+                compare_pair(omit=key)
+
+    def test_b4_matching_replayed_acks(self):
+        data = synthetic_exchange()
+        for rows in (data["ingestion"]["acks"], data["onboarding"]["outcomeAcks"], data["udp"]["handoffAcks"]):
+            rows[1] = rows[0]
+        with self.assertRaisesRegex(ValueError, "ACK"):
+            bench_run(data, "test.fetch")
+
+    def test_b4_ack_projection_matches_promoted_lot(self):
+        for key in ("lotId", "ingestionRunId", "outcomeHash", "receiptRef"):
+            data = synthetic_exchange()
+            rows = data["udp"]["handoffAcks"]
+            rows[1][key] = rows[0][key]
+            data["ingestion"]["acks"][1]["udp"] = H(rows[1])
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "ACK"):
+                bench_run(data, "test.fetch")
+
+    def test_b8_approved_interval(self):
+        with self.assertRaisesRegex(ValueError, "CADENCE"):
+            compare_pair(poll_seconds=120)
+
+    def test_b8_grant_continuity(self):
+        bench_run(synthetic_exchange(regression="extend", step=90), "test.fetch", 90)
+        for change, step in (("withdrawal", 60), ("version", 60), ("cadence", 1), ("fraction", 60.5)):
+            data = synthetic_exchange(regression=change, step=step)
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "GRANT|EVENTS|CADENCE"):
+                bench_run(data, "test.fetch")
+
+    def test_n1_command_exact_types(self):
+        with self.assertRaisesRegex(ValueError, "COMMAND"):
+            bench_run(synthetic_exchange(regression="bool"), "test.fetch")
+
     def test_c8_and_receipt(self):
         report = c8()
         self.assertEqual(report["hashes"], 30)

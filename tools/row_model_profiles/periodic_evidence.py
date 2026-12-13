@@ -47,7 +47,7 @@ def receipt_ack(receipt, first, checkpoint):
     return dict(runId=receipt["runId"], publicationId=receipt["publicationId"], positionConfirmed=True)
 
 
-def chain(p, query, proof, q, slots, deny, fetch):
+def chain(p, query, proof, q, slots, deny, fetch, poll_seconds=None):
     fields(p, PREFLIGHT)
     fields(p["scope"], "tenant sourceId typeCode bundleRef bundleVersion")
     for value in p["scope"].values():
@@ -72,6 +72,8 @@ def chain(p, query, proof, q, slots, deny, fetch):
     require(len(slots) == 3, "PERIODIC_THREE_SLOTS")
     base = dict(q, sequenceNo=0, lotId=None, ingestionRunId=None, outcomeHash=None, visibleHash=None)
     ids, times = set(), []
+    withdrawal = p["withdrawalSequence"]
+    history = {"ONBOARDING": [], "AUTHORIZATION": []}
     first = slots[0]["request"]
     for seq, slot in enumerate(slots, 1):
         fields(slot, "request command grant O A result")
@@ -92,17 +94,18 @@ def chain(p, query, proof, q, slots, deny, fetch):
             require(object_id(request[key]) == first[key], "PERIODIC_SCOPE_DRIFT")
         due = utc(request["dueAt"])
         times.append(due)
-        require(slot["command"] == {"lot": lot} and request["commandHash"] == H(slot["command"]),
+        require(H({"lot": lot}) == H(slot["command"]) == request["commandHash"],
                 "PERIODIC_COMMAND")
         fields(grant, PREFLIGHT + " " + REQUEST + " attestationRefs udpInstalled events "
                "capabilities sourceCapability lakeCapability listChanges")
         core = {k: v for k, v in p.items() if k != "expiresAt" and k != "withdrawalSequence"}
         require(all(H(grant[k]) == H(v) for k, v in (core | request).items())
                 and type(grant["withdrawalSequence"]) is int
-                and grant["withdrawalSequence"] >= p["withdrawalSequence"]
+                and grant["withdrawalSequence"] >= withdrawal
                 and due < utc(grant["expiresAt"]) <= utc(p["attestationExpiresAt"])
                 and grant["udpInstalled"] is True and type(grant["listChanges"]) is dict,
                 "PERIODIC_GRANT")
+        withdrawal = grant["withdrawalSequence"]
         require(grant["attestationRefs"] == {"INGESTION_RUNTIME": "ingestion:" + p["candidateHash"][7:],
                                              "UDP": query["attestationRef"]}
                 and grant["sourceCapability"] == fetch and grant["lakeCapability"] == "datalake.write"
@@ -114,11 +117,16 @@ def chain(p, query, proof, q, slots, deny, fetch):
             response = slot[key]
             fields(response, DECISION)
             events = grant["events"][producer]
-            require(type(events) is list and events, "PERIODIC_EVENTS")
+            previous = history[producer]
+            require(type(events) is list and events and H(events[:len(previous)]) == H(previous),
+                    "PERIODIC_EVENTS")
+            history[producer] = events
             version = 0
+            event_ids = set()
             for index, event in enumerate(events, 1):
                 fields(event, "eventId tenant sourceId sequence version revoked effectiveAt scope")
-                object_id(event["eventId"])
+                require(object_id(event["eventId"]) not in event_ids, "PERIODIC_EVENTS")
+                event_ids.add(event["eventId"])
                 require(positive(event["sequence"]) == index and positive(event["version"]) > version
                         and type(event["revoked"]) is bool and event["scope"] == q["scope"]
                         and all(event[k] == q["scope"][k] for k in ("tenant", "sourceId")),
@@ -135,7 +143,10 @@ def chain(p, query, proof, q, slots, deny, fetch):
         base = result(q, lot, slot["result"]["outcomeHash"])
         require(H(slot["result"]) == H(base), "PERIODIC_VISIBLE_RESULT")
     step = times[1] - times[0]
-    require(timedelta(0) < step == times[2] - times[1], "PERIODIC_CADENCE")
+    require(step == times[2] - times[1] and not step.microseconds
+            and 60 <= step.total_seconds() <= 2678400, "PERIODIC_CADENCE")
+    if poll_seconds is not None:
+        require(type(poll_seconds) is int and step.total_seconds() == poll_seconds, "PERIODIC_CADENCE")
     fields(deny, DECISION)
     last = slots[-1]["A"]
     require(all(deny[k] == last[k] for k in ("producer", "recipient", "grantHash", "scope"))
@@ -146,7 +157,12 @@ def chain(p, query, proof, q, slots, deny, fetch):
     return times[2] + 2 * step
 
 
-def c8(path=C8):
+def source_pins(p):
+    return dict(publicationChecksum=p["scope"]["bundleRef"].split(":", 2)[2],
+                candidateHash=p["candidateHash"], bundleHash=p["bundleHash"], evidenceHash=p["evidenceHash"])
+
+
+def verified_c8(path):
     fixture = load(path)
     fields(fixture, "vectors pins")
     pins, v = fixture["pins"], fixture["vectors"]
@@ -170,10 +186,17 @@ def c8(path=C8):
     chain(v["P"], v["query"], v["proof"], v["Q"], slots, v["deny"], first["grant"]["sourceCapability"])
     first_request = first["request"]
     ack = receipt_ack(v["receipt"], first_request, "api-position:" + first_request["scopeId"] + "/2")
-    return {"hashes": len(pins), "receiptHash": H(v["receipt"]), "ackHash": H(ack)}
+    synthetic = set(source_pins(v["P"]).values())
+    synthetic.add(v["P"]["gatewayCertificateSha256"])
+    synthetic.update(slot["result"]["outcomeHash"] for slot in slots)
+    return {"hashes": len(pins), "receiptHash": H(v["receipt"]), "ackHash": H(ack)}, synthetic
 
 
-def bench_run(data, fetch):
+def c8(path=C8):
+    return verified_c8(path)[0]
+
+
+def bench_run(data, fetch, poll_seconds=None):
     """Reconcile artifacts owned by distinct modules, preserving the initial receipt."""
     g, o, a, i, u, m = (data[key] for key in
                        ("gateway", "onboarding", "authorization", "ingestion", "udp", "mcp"))
@@ -198,8 +221,9 @@ def bench_run(data, fetch):
             and g["decisions"] == [[H(s["O"]), H(s["A"])] for s in slots]
             and u["heads"] == [s["request"]["base"] for s in slots], "PERIODIC_TRANSPORT_MATCH")
     cutoff = chain(o["preflight"], u["installed"]["query"], u["installed"]["proof"],
-                   u["installed"]["headQuery"], slots, a["deny"], fetch)
+                   u["installed"]["headQuery"], slots, a["deny"], fetch, poll_seconds)
     page = 0
+    receipts = set()
     acks = zip(i["acks"], o["outcomeAcks"], u["handoffAcks"])
     for slot, checkpoint, (ack, onb_ack, udp_ack) in zip(slots, i["checkpoints"], acks):
         fields(checkpoint, "runId fromPage throughPage visibleHash definitiveHash")
@@ -209,10 +233,14 @@ def bench_run(data, fetch):
                 and checkpoint["visibleHash"] == slot["result"]["visibleHash"]
                 and positive(checkpoint["fromPage"]) == page + 1
                 and positive(checkpoint["throughPage"]) >= checkpoint["fromPage"]
-                and digest(checkpoint["definitiveHash"])
-                and digest(ack["onboarding"]) == digest(onb_ack)
-                and ack["onboarding"] != digest(ack["udp"]) == digest(udp_ack),
+                and digest(checkpoint["definitiveHash"]),
                 "PERIODIC_CHECKPOINT")
+        for owner, projection in (("onboarding", onb_ack), ("udp", udp_ack)):
+            fields(projection, "receiptRef lotId ingestionRunId outcomeHash")
+            require(identifier(projection["receiptRef"]) not in receipts
+                    and all(projection[k] == slot["result"][k] for k in ("lotId", "ingestionRunId", "outcomeHash"))
+                    and ack[owner] == H(projection), "PERIODIC_OUTCOME_ACK")
+            receipts.add(projection["receiptRef"])
         page = checkpoint["throughPage"]
     checkpoint_ref = "api-position:" + i["requests"][0]["scopeId"] + "/" + str(i["checkpoints"][0]["throughPage"])
     require(H(o["ack"]) == H(receipt_ack(i["receipt"], i["requests"][0], checkpoint_ref))
@@ -234,7 +262,7 @@ def bench_run(data, fetch):
 
 def compare_bench(folder, approved, inventory_hash, bench_hash, parameters):
     inventory(approved, inventory_hash)
-    c8()
+    _, synthetic = verified_c8(C8)
     manifest = load(folder / "bench.json")
     fields(manifest, "kind contextHash runs returnHash")
     require(manifest["kind"] == "isolated-bench" and H(manifest) == digest(bench_hash)
@@ -243,10 +271,11 @@ def compare_bench(folder, approved, inventory_hash, bench_hash, parameters):
     require(type(manifest["runs"]) is list and len(manifest["runs"]) == 2, "PERIODIC_TWO_RUNS")
     return_capture = load(folder / "return.json")
     require(H(return_capture) == manifest["returnHash"], "PERIODIC_RETURN_PIN")
-    rollback(approved, return_capture)
-    origins, run_refs, scope_ids, briefs = set(), set(), set(), []
+    require(H(parameters) == approved["parametersHash"], "PERIODIC_PARAMETERS_PIN")
+    origins, run_refs, briefs = set(), set(), []
+    seen, acks, denials = set(), set(), set()
     for index, run in enumerate(manifest["runs"], 1):
-        fields(run, "runRef sourceProfileHash artifacts")
+        fields(run, "runRef sourceProfileHash candidatePins pollIntervalSeconds artifacts")
         require(ref(run["runRef"]) not in run_refs and run["artifacts"].keys() == EXPORTERS,
                 "PERIODIC_BENCH_ORIGIN")
         run_refs.add(run["runRef"])
@@ -267,14 +296,28 @@ def compare_bench(folder, approved, inventory_hash, bench_hash, parameters):
             references[owner] = pin["hash"]
         require(data["gateway"]["packHash"] == approved["bundleHash"], "PERIODIC_BUNDLE_PIN")
         p = data["onboarding"]["preflight"]
+        pins = source_pins(p)
+        require(pins == run["candidatePins"], "PERIODIC_CANDIDATE_PIN")
+        outcomes = {row["outcomeHash"] for row in data["udp"]["results"]}
+        require(synthetic.isdisjoint([*pins.values(), p["gatewayCertificateSha256"], *outcomes]),
+                "PERIODIC_SYNTHETIC_PIN")
         require(p["gatewayCertificateSha256"] == parameters["identities"]["gateway"]["certificate"]
                 and p["onboardingClient"] == parameters["identities"]["onboarding"]["client"]
-                and p["scope"]["bundleRef"].split(":", 2)[2] in approved["reservations"],
+                and pins["publicationChecksum"] in approved["reservations"],
                 "PERIODIC_BENCH_BINDINGS")
-        scope, summaries = bench_run(data, parameters["fetchScope"])
-        require(scope not in scope_ids, "PERIODIC_SCOPE_REUSE")
-        scope_ids.add(scope)
+        scope, summaries = bench_run(data, parameters["fetchScope"], positive(run["pollIntervalSeconds"]))
+        requests = data["ingestion"]["requests"]
+        identities = {("scope", scope), ("profile", run["sourceProfileHash"]), ("source", p["scope"]["sourceId"]),
+                      ("publication", requests[0]["publicationId"]), ("receipt", requests[0]["receiptId"])}
+        identities.update(("outcome", pin) for pin in outcomes)
+        identities.update(("execution", r["lot"][k]) for r in requests for k in ("lotId", "ingestionRunId"))
+        require(seen.isdisjoint(identities), "PERIODIC_ROUND_REUSE")
+        seen.update(identities)
+        acks.add(H(data["onboarding"]["ack"]))
+        acks.update(pin for pair in data["ingestion"]["acks"] for pin in pair.values())
+        denials.add(H(data["authorization"]["deny"]))
         briefs.append({"round": index, "profileHash": run["sourceProfileHash"], "exports": references,
                        "slots": summaries})
+    rollback(approved, return_capture, acks=acks, denials=denials)
     return {"kind": "isolated-bench-export-match", "releaseRef": approved["release"],
             "contextRef": manifest["contextHash"], "rounds": briefs, "returnRef": manifest["returnHash"]}

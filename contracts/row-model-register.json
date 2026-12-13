@@ -63,7 +63,7 @@
       "class": "configurazione candidata",
       "archive": "Overlay C7 e inventario approvato. Switch, opzioni e rotte del bundle, riferimento A2 opaco, release, profilo, digest e repliche, binding di rete e IAM, fetchScope, quote, timeout, limiti, pin e riserve.",
       "secrets": false,
-      "capture": "Custode della linea esporta inventario e H indipendente. I proprietari estraggono bundle e valori effettivi per replica, con soli riferimenti ai materiali.",
+      "capture": "Il custode della linea esporta inventario e H indipendente. I proprietari estraggono vincoli nativi del bundle, entrambi i CHECK, riferimenti ai token O e valori effettivi per replica.",
       "restore": "Ricostruire il profilo spento e ricollegare i riferimenti per ruolo. Riconciliare la cattura prima di ogni nuova prova.",
       "test": "periodic-static, inclusi casi spenti, combinazioni parziali, certificati scambiati e opzioni mancanti."
     },
@@ -75,7 +75,7 @@
       "archive": "Riferimenti a certificati, chiavi, trust e tokenFile per capability in sola lettura. Journal e proiezione durevoli I, ACL, writer, riserve, dinieghi e ACK.",
       "secrets": true,
       "capture": "Conservare soltanto riferimenti e digest nelle catture di profilo. Custodi IAM e I conservano separatamente materiali, stato coerente, ACL e fencing.",
-      "restore": "Ricollegare i materiali RO e lo stato solo a I in isolamento. Chiudere gli avvii e drenare prima di verificare dinieghi, ACK e riserve col predecessore esatto.",
+      "restore": "Separare tutti i mount di identità RO dai volumi esclusivi di I. Chiudere gli avvii e drenare. Riconciliare dinieghi e ACK dei due giri con lo stato precedente al ritorno e verificarne la conservazione con le riserve sul predecessore esatto.",
       "test": "periodic-static, casi di materiale RW, volume non durevole, due writer e accesso esterno a I. periodic-bench, confronto del ritorno."
     },
     {
@@ -83,9 +83,9 @@
       "version": 1,
       "owner": "ouf-deploy",
       "class": "vettori e ricevute",
-      "archive": "Copia C8, indici C7, stimoli sintetici 69d e ricevuta DELETE beta; manifest del banco, export pseudonimi per modulo, digest di ritorno e riferimenti minimi per 68.",
+      "archive": "Copia C8, indici C7, stimoli sintetici 69d e ricevuta DELETE beta. Manifesto del banco con pin del candidato e cadenza per giro, export pseudonimi per modulo, proiezioni degli ACK per lotto, digest di ritorno e riferimenti minimi per 68.",
       "secrets": false,
-      "capture": "Custode del banco raccoglie gli originali separati e acquisisce il pin del manifesto dal coordinatore. Conservare il riferimento alla provenienza dei cinque digest V e del DELETE osservato.",
+      "capture": "Il custode del banco rileva separatamente i pin C2 e la cadenza approvata, raccoglie gli originali dei titolari e consegna al coordinatore H del manifesto fuori banda. Conservare la provenienza dei cinque digest V e del DELETE osservato.",
       "restore": "Verificare origine e digest delle evidenze. Ripetere confronto su nuova integrazione con dati sintetici e riferimenti aggiornati forniti dalla linea.",
       "test": "periodic-c8, periodic-bench, periodic-driver e periodic-v, senza chiusura dei gate da simulazione."
     }

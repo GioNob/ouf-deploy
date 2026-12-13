@@ -102,6 +102,12 @@ def channels(overlay):
     return rows
 
 
+def exchange_and_checks(frozen):
+    checks = [row for row in frozen if row["uri"].endswith("/mapping-compatibility")]
+    require(len(checks) == 2, "PERIODIC_MAPPING_CHECKS")
+    return frozen[:18] + checks
+
+
 def bundle(value, approved, enabled, overlay):
     """Compare the normalized capture of the generated bundle and its exact artifact pin."""
     fields(value, "artifactHash publicManifestHash options routes")
@@ -130,35 +136,27 @@ def bundle(value, approved, enabled, overlay):
         route = actual[key]
         fields(route, "uri method scope caller maxRequestBytes maxResponseBytes idempotency "
                "private tls mtls noStore retries redirects query")
-        require(route == dict(expected, private=True, tls=True, mtls=True, noStore=True,
-                              retries=0, redirects=False, query=None)
-                and type(route["retries"]) is int
-                and type(route["maxRequestBytes"]) is int, "PERIODIC_ROUTE")
+        require(H(route) == H(dict(expected, private=True, tls=True, mtls=True, noStore=True,
+                                  retries=0, redirects=False, query=None)), "PERIODIC_ROUTE")
     if not enabled:
         return
     frozen = load(DIRECTORY / "row-model-exchange.json")["channels"]
-    exchange = frozen[:18]
-    required = exchange + [row for row in frozen if row["uri"].startswith("/api/internal/v2/")
-                           or row["uri"] in ("/api/internal/v1/lake/objects",
-                                            "/api/internal/v1/handoffs/{handoffId}",
-                                            "/api/internal/v1/handoff-outcomes")]
+    required = exchange_and_checks(frozen)
+    required.extend(row for row in frozen if row["uri"].startswith("/api/internal/v2/")
+                    or row["uri"] in ("/api/internal/v1/lake/objects",
+                                      "/api/internal/v1/handoffs/{handoffId}",
+                                      "/api/internal/v1/handoff-outcomes"))
     for row in required:
         key = (row["method"], row["uri"])
         require(key in actual, "PERIODIC_MISSING_NATIVE_ROUTE")
         route = actual[key]
-        require(route["scope"] == row["scope"] and route["private"] is True and route["tls"] is True,
-                "PERIODIC_NATIVE_ROUTE")
-        if row in exchange:
-            require(route["mtls"] is True and type(route["retries"]) is int and route["retries"] == 0
-                    and route["caller"] == row["caller"] and type(route["maxRequestBytes"]) is int
-                    and route["maxRequestBytes"] == row["maxRequestBytes"],
-                    "PERIODIC_EXCHANGE_ROUTE")
+        # The vector also names example payloads that are not Gateway settings.
+        expected = {k: v for k, v in row.items() if k not in ("request", "successBody")}
+        expected.update(private=True, tls=True, mtls=True, noStore=True, retries=0, redirects=False)
         if row.get("query") == ["scopeHash"]:
-            require(route["query"] == "scopeHash=[0-9a-f]{64}" and route["maxRequestBytes"] == 0,
-                    "PERIODIC_SCOPE_QUERY")
-        if "lotHeader" in row:
-            require(route["lotHeader"] == row["lotHeader"] and route["legacyWithoutHeader"] is True,
-                    "PERIODIC_RAW")
+            expected["query"] = "scopeHash=[0-9a-f]{64}"
+        observed = {k: v for k, v in route.items() if k not in ("request", "successBody")}
+        require(H(observed) == H(expected), "PERIODIC_NATIVE_ROUTE")
     require(approved["nativeRoutes"].keys() == SOURCE_FORMS, "PERIODIC_ROUTE_FAMILIES")
     families = set()
     for routes in approved["nativeRoutes"].values():
@@ -192,7 +190,7 @@ def bindings(parameters, approved, overlay):
     capabilities = {role: set() for role in ROLES}
     for row in channels(overlay):
         capabilities[row["caller"]].add(row["scope"])
-    for row in load(DIRECTORY / "row-model-exchange.json")["channels"][:18]:
+    for row in exchange_and_checks(load(DIRECTORY / "row-model-exchange.json")["channels"]):
         capabilities[row["caller"]].add(row["scope"])
     capabilities["ingestion"].update(GRANT_CAPABILITIES)
     require(not any(fetch in scopes for scopes in capabilities.values()), "PERIODIC_FETCH_SCOPE")
@@ -237,6 +235,7 @@ def bindings(parameters, approved, overlay):
 
 def replicas(rows, parameters, approved, overlay):
     require(rows.keys() == ROLES, "PERIODIC_REPLICAS")
+    protected = {store["volume"] for store in parameters["stores"].values()}
     for role, captures in rows.items():
         require(set(captures) == set(approved["replicaIds"][role]), "PERIODIC_REPLICAS")
         if role == "iam" and external_iam(approved):
@@ -247,6 +246,7 @@ def replicas(rows, parameters, approved, overlay):
         mounts = {identity[name]: "ro" for name in names} | dict.fromkeys(identity["tokens"].values(), "ro")
         for peer in identity["exchangePeers"].values():
             mounts.update({peer[name]: "ro" for name in names})
+        require(protected.isdisjoint(mounts), "PERIODIC_CUSTODY")
         for replica, row in captures.items():
             fields(row, "image pins reservations identity mounts stores native settingsHash")
             require(row["image"] == approved["images"][role]["digest"]
@@ -287,21 +287,19 @@ def check_static(approved, approval, observed):
     return enabled
 
 
-def rollback(approved, capture):
+def rollback(approved, capture, *, acks=(), denials=()):
     """Check a return receipt after the candidate has stopped taking new work."""
     fields(capture, "startsClosed pending before predecessor")
     require(capture["startsClosed"] is True and type(capture["pending"]) is int and capture["pending"] == 0,
             "PERIODIC_DRAIN_REQUIRED")
     fields(capture["before"], "denials acks reservations")
     fields(capture["predecessor"], "denials acks reservations images")
-    for key in ("denials", "acks", "reservations"):
+    for key, observed in (("denials", denials), ("acks", acks), ("reservations", approved["reservations"])):
         before, previous = capture["before"][key], capture["predecessor"][key]
         require(type(before) is list and type(previous) is list
                 and len(set(before)) == len(before) and len(set(previous)) == len(previous)
                 and all(digest(x) for x in before + previous)
-                and set(before) <= set(previous), "PERIODIC_RETURN_STATE")
-    require(set(approved["reservations"]) <= set(capture["before"]["reservations"]),
-            "PERIODIC_RETURN_RESERVATIONS")
+                and set(observed) <= set(before) <= set(previous), "PERIODIC_RETURN_STATE")
     require(capture["predecessor"]["images"] == {
         role: {"image": pins["predecessor"], "config": pins["predecessorConfig"]}
         for role, pins in approved["images"].items()
