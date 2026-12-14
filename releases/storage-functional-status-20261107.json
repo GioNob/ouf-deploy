@@ -12,7 +12,7 @@
     "candidateCommit": "2f3c3a8187feb2ef8684a9899316082d991caef0",
     "profiles": ["config/semantic-d080/88a.json", "config/semantic-d080/88b.json"],
     "workflow": ".github/workflows/semantic-t2-d080.yml",
-    "report": "docs/report-79c.md",
+    "report": "docs/PROCEDURE_RILASCIO.md#semantic-t2-d080-88-dispatch",
     "urgentReturnRequired": 47,
     "applyAuthorized": false
   },
