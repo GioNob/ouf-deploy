@@ -6,6 +6,8 @@ import re
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from tools.module_release import contract
+
 
 _SCHEMA_FILE = Path(__file__).resolve().parents[2] / "config/site-profile/profile.schema.json"
 SCHEMA = json.loads(_SCHEMA_FILE.read_text(encoding="utf-8"))
@@ -134,6 +136,17 @@ def _matches(value, rule):
     return True
 
 
+def check_credential_keys(mapping, field):
+    """Recognize compound names and standalone client names inside namespaces."""
+    for key, value in mapping.items():
+        if ":" in key:
+            if (contract.credential_name(key.replace(":", "_"))
+                    or any(contract.credential_name(part) for part in key.split(":"))):
+                raise Invalid("INLINE_CREDENTIAL", field)
+        elif contract.credential_name(key) and not contract.env_reference(key, value):
+            raise Invalid("INLINE_CREDENTIAL", field)
+
+
 def _object(value, rule, field):
     for name in rule.get("required", ()):
         if name not in value:
@@ -148,6 +161,9 @@ def _object(value, rule, field):
     if "propertyNames" in rule:
         if any(not _matches(key, rule["propertyNames"]) for key in value):
             raise Invalid("INVALID_KEY", field + ".*")
+        # A credential key identifies the violation even if its value is not a version.
+        if field in ("$.release.versions", "$.iam.clients.*.claims"):
+            check_credential_keys(value, field)
         for key in sorted(value):
             _check(value[key], rule["additionalProperties"], field + ".*")
         return

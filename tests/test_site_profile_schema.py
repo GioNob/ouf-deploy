@@ -2,12 +2,16 @@
 
 import io
 import json
+import re
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from ipaddress import IPv6Network
 from unittest.mock import patch
+from urllib.parse import urlsplit
 
 from site_profile_fixture import v1, v2, v3
 from tools.site_profile import Invalid, loads, read_profile, validate
+from tools.site_profile.credential_schema import credential_patterns
 from tools.site_profile.schema import SCHEMA
 
 
@@ -31,6 +35,27 @@ def schema_cases():
     del profile["hosts"]["core"]["seedRef"]
     del profile["iam"]["clients"]["udp"]["secretRef"]
     profile["modules"]["spare"] = {"module": "udp", "enabled": False}
+    yield profile, None
+    profile = v1()
+    profile["modules"]["spare"] = {"module": "semantic", "enabled": False,
+                                   "endpointIds": {"listen": "semantic"}}
+    yield profile, None
+    profile = v1()
+    profile["modules"]["semantic"]["settings"]["mirror"] = True
+    yield profile, None
+    profile = v1()
+    subnet = IPv6Network((bytes.fromhex("20010db8") + bytes(12), 64))
+    profile["networks"]["net-1-core"]["cidr"] = str(subnet)
+    profile["endpoints"]["mcp"]["listenAddress"] = str(subnet[1])
+    profile["endpoints"]["mcp"]["internalOrigin"] = f"https://[{subnet[1]}]:65535"
+    profile["iam"]["issuer"] = f"https://[{subnet[2]}]/fixture"
+    profile["release"]["versions"]["image"] = "component:3.0"
+    yield profile, None
+    profile = v1(ipv6=False)
+    address = profile["endpoints"]["mcp"]["listenAddress"]
+    cidr = profile["networks"]["net-1-core"]["cidr"]
+    profile["endpoints"]["mcp"]["internalOrigin"] = f"https://{address}:1"
+    profile["release"]["versions"]["image"] = "component@sha256:" + "c" * 64
     yield profile, None
     for missing, expected in (
         (None, None),
@@ -68,6 +93,21 @@ def schema_cases():
         ("hosts/core/a2Ref", "", "INVALID_FORMAT", "hosts.*.a2Ref"),
         ("networks/net-1-core/flows", [{}], "MISSING_FIELD", "networks.*.flows[0].fromHostId"),
         ("networks/net-1-core/aliases/udp", "alias", "WRONG_TYPE", "networks.*.aliases.*"),
+        ("networks/net-1-core/cidr", "ab/150", "INVALID_FORMAT", "networks.*.cidr"),
+        ("networks/net-1-core/cidr", cidr.split("/")[0] + "/33", "INVALID_FORMAT", "networks.*.cidr"),
+        ("networks/net-1-core/cidr", f"{subnet.network_address}/129", "INVALID_FORMAT",
+         "networks.*.cidr"),
+        ("networks/net-1-core/allocations/mcp", "ab", "INVALID_FORMAT", "networks.*.allocations.*"),
+        ("endpoints/mcp/listenAddress", "ab", "INVALID_FORMAT", "endpoints.*.listenAddress"),
+        ("endpoints/db/internalOrigin", "https://bad..name", "INVALID_FORMAT",
+         "endpoints.*.internalOrigin"),
+        ("endpoints/db/internalOrigin", "postgresql://bad..name", "INVALID_FORMAT",
+         "endpoints.*.internalOrigin"),
+        ("endpoints/mcp/publicOrigin", "https://-bad.invalid", "INVALID_FORMAT",
+         "endpoints.*.publicOrigin"),
+        ("iam/issuer", "https://bad..name/fixture", "INVALID_FORMAT", "iam.issuer"),
+        ("iam/issuer", f"https://[ab]/[{subnet[1]}]", "INVALID_FORMAT", "iam.issuer"),
+        ("iam/issuer", f"https://999/https://{address}", "INVALID_FORMAT", "iam.issuer"),
         ("endpoints/mcp/listenPort", 65536, "OUT_OF_RANGE", "endpoints.*.listenPort"),
         ("endpoints/mcp/listenPort", 0, "OUT_OF_RANGE", "endpoints.*.listenPort"),
         ("endpoints/mcp/listenPort", "80", "WRONG_TYPE", "endpoints.*.listenPort"),
@@ -120,11 +160,21 @@ def schema_cases():
          "modules.*.settings.MCP_OIDC_CLIENT_SECRET_FILE"),
         ("modules/semantic/settings/OUF_DISCOVERY_WORKER_ENABLED", True, "INVALID_VALUE",
          "modules.*.settings.OUF_DISCOVERY_WORKER_ENABLED"),
+        ("modules/semantic/settings/mirror", _DELETE, "MISSING_FIELD", "modules.*.settings.mirror"),
+        ("modules/semantic/settings/mirror", 1, "WRONG_TYPE", "modules.*.settings.mirror"),
         ("modules/onboarding/settings/OUF_ONBOARDING_FILES_CSV_MAX_BYTES", False, "WRONG_TYPE",
          "modules.*.settings.OUF_ONBOARDING_FILES_CSV_MAX_BYTES"),
         ("release/manifestSha256", "F" * 64, "INVALID_FORMAT", "release.manifestSha256"),
         ("release/deployCommit", "main", "INVALID_FORMAT", "release.deployCommit"),
+        ("release/versions", {"system": "1.0"}, "MISSING_FIELD", "release.versions.tools"),
+        ("release/versions/system", _DELETE, "MISSING_FIELD", "release.versions.system"),
+        ("release/versions/tools", _DELETE, "MISSING_FIELD", "release.versions.tools"),
+        ("release/versions/image", _DELETE, "MISSING_FIELD", "release.versions.image"),
         ("release/versions/image", "latest", "INVALID_FORMAT", "release.versions.*"),
+        ("release/versions/image", "component:latest", "INVALID_FORMAT", "release.versions.*"),
+        ("release/versions/tools", "tool:Latest", "INVALID_FORMAT", "release.versions.*"),
+        ("release/versions/image", "component:stable", "INVALID_FORMAT", "release.versions.*"),
+        ("release/versions/image", "sha256:1", "INVALID_FORMAT", "release.versions.*"),
         ("release/maxElapsedSeconds", 0, "OUT_OF_RANGE", "release.maxElapsedSeconds"),
         (_MARKER, _MARKER, "UNKNOWN_FIELD", "?"),
     ):
@@ -146,6 +196,38 @@ def schema_cases():
         profile = v1()
         profile["modules"][module]["settings"]["secretRef"] = "ref:forbidden"
         yield profile, ("UNKNOWN_FIELD", "$.modules.*.settings.?")
+    profile = v1(ipv6=True)
+    profile["networks"]["net-1-core"]["cidr"] = f"{subnet.network_address}/33"
+    yield profile, None
+    profile = v1(ipv6=True)
+    profile["endpoints"]["mcp"]["internalOrigin"] = f"https://{subnet[1]}:1"
+    yield profile, ("INVALID_FORMAT", "$.endpoints.*.internalOrigin")
+    # Use a valid version so that only the key can cause rejection in either map.
+    for key in ("PGPASSWORD", "db:PGPASSWORD", "service:client:Secret", "db:password"):
+        profile = v1(ipv6=False)
+        profile["release"]["versions"][key] = "1.0"
+        yield profile, ("INLINE_CREDENTIAL", "$.release.versions")
+        profile = v1(ipv6=False)
+        profile["iam"]["clients"]["mcp"]["claims"][key] = "1.0"
+        yield profile, ("INLINE_CREDENTIAL", "$.iam.clients.*.claims")
+    for key in ("dbPassword", "APIKeyId", "connection:string:mode", "db:Key:role",
+                "sslpassword", "snmp:community", "db:REDISCLI_AUTH", "docker_auth_config",
+                "token:configFile", "secretFile:role", "db:passwordEnv"):
+        profile = v1()
+        profile["iam"]["clients"]["mcp"]["claims"][key] = "SYNTHETIC_ENV"
+        yield profile, ("INLINE_CREDENTIAL", "$.iam.clients.*.claims")
+    profile = v1()
+    profile["iam"]["clients"]["mcp"]["claims"]["passwordEnv"] = "1.0"
+    yield profile, ("INLINE_CREDENTIAL", "$.iam.clients.*.claims")
+    profile = v1()
+    profile["release"]["versions"]["passwordEnv"] = "SYNTHETIC_ENV"
+    yield profile, ("INVALID_FORMAT", "$.release.versions.*")
+    profile = v1()
+    profile["iam"]["clients"]["mcp"]["claims"]["passwordEnv"] = "SYNTHETIC_ENV"
+    profile["release"]["versions"]["passwordEnv"] = "V1"
+    for key in ("db:engine", "tokenizer", "publicKeyId", "db:passwordFile", "secretFile:configFile"):
+        profile["release"]["versions"][key] = "1.0"
+    yield profile, None
 
 
 class SiteProfileTest(unittest.TestCase):
@@ -170,6 +252,46 @@ class SiteProfileTest(unittest.TestCase):
                     self.assertIs(validate(profile), profile)
                     self.assertTrue(loads(raw) == profile)
 
+    def test_schema_corpus_without_reader_network_checks(self):
+        # A Python-only rejection would hide an overly broad JSON Schema pattern.
+        with patch("tools.site_profile.schema._network_value", return_value=True):
+            for index, (profile, expected) in enumerate(schema_cases()):
+                with self.subTest(case=index):
+                    if expected:
+                        self.assert_invalid(validate, profile, expected)
+                    else:
+                        validate(profile)
+
+    def test_credential_keys_precede_value_format(self):
+        profile = v1()
+        versions = profile["release"]["versions"]
+        claims = profile["iam"]["clients"]["mcp"]["claims"]
+        for mapping, field in ((versions, "$.release.versions"), (claims, "$.iam.clients.*.claims")):
+            for key in ("PGPASSWORD", "db:PGPASSWORD", "service:client:Secret"):
+                with self.subTest(field=field, key=key), patch.dict(mapping, {key: _MARKER}):
+                    expected = ("INLINE_CREDENTIAL", field)
+                    self.assert_invalid(validate, profile, expected)
+                    self.assert_invalid(loads, json.dumps(profile), expected)
+
+    def test_schema_credential_rules_without_reader(self):
+        # Exercise the schema even when the reader's early diagnostic masks a missing rule.
+        definitions = SCHEMA["$defs"]
+        for owner, name in (("release", "versions"), ("client", "claims")):
+            rule = definitions[owner]["properties"][name]
+            self.assertIn({"$ref": "#/$defs/credentialKeys"}, rule.get("allOf", []))
+        patterns = definitions["credentialKeys"]["patternProperties"]
+        self.assertEqual(patterns, credential_patterns())
+        for index, (profile, expected) in enumerate(schema_cases()):
+            if expected and expected[0] != "INLINE_CREDENTIAL":
+                continue
+            with self.subTest(case=index):
+                maps = [profile["release"]["versions"]]
+                maps.extend(client["claims"] for client in profile["iam"]["clients"].values())
+                rejected = any(rule is False or not re.search(rule["pattern"], value)
+                               for mapping in maps for key, value in mapping.items()
+                               for pattern, rule in patterns.items() if re.search(pattern, key))
+                self.assertEqual(rejected, expected is not None)
+
     def test_c7_topologies_and_iam(self):
         single, remote, split = v1(), v2(), v2(remote_db=True)
         for count, profile in enumerate((single, remote, split), 1):
@@ -178,8 +300,21 @@ class SiteProfileTest(unittest.TestCase):
             gateway = profile["modules"]["gateway"]["hostId"]
             self.assertEqual(profile["modules"]["mcp"]["hostId"] != gateway, count >= 2)
             self.assertEqual(profile["endpoints"]["db"]["hostId"] != gateway, count == 3)
-        for section in ("networks", "tenants", "endpoints"):
-            self.assertTrue(single[section] != remote[section] != split[section])
+        for before, after in ((single, remote), (remote, split)):
+            self.assertEqual(before["modules"].keys(), after["modules"].keys())
+            for name, module in before["modules"].items():
+                if before is single and name == "mcp":
+                    continue
+                self.assertEqual(module["hostId"], after["modules"][name]["hostId"])
+            self.assertNotEqual(before["hosts"]["core"]["dnsName"], after["hosts"]["core"]["dnsName"])
+            old, new = (p["endpoints"]["gateway"] for p in (before, after))
+            self.assertNotEqual(urlsplit(old["internalOrigin"]).hostname,
+                                urlsplit(new["internalOrigin"]).hostname)
+            self.assertNotEqual(old["listenPort"], new["listenPort"])
+            self.assertNotEqual(before["tenants"].keys(), after["tenants"].keys())
+            old_net, new_net = (p["modules"]["gateway"]["networkIds"][0] for p in (before, after))
+            self.assertNotEqual(old_net, new_net)
+            self.assertNotEqual(before["networks"][old_net]["cidr"], after["networks"][new_net]["cidr"])
         self.assertEqual({(len(p["hosts"]), p["iam"]["kind"]) for p in v3()},
                          {(n, k) for n in (1, 2, 3) for k in ("existing-iam", "keycloak-ouf")})
 
@@ -212,12 +347,9 @@ class SiteProfileTest(unittest.TestCase):
     def test_local_checks_only(self):
         profile = v1()
         profile["modules"]["mcp"]["dependsOn"] = ["unresolved"]
-        profile["endpoints"]["db"]["internalOrigin"] = "postgresql://bad..name"
-        self.assert_invalid(validate, profile, ("INVALID_FORMAT", "$.endpoints.*.internalOrigin"))
-        profile["endpoints"]["db"] = v1()["endpoints"]["db"]
         with patch("socket.getaddrinfo", side_effect=AssertionError):
             validate(profile)  # Reference resolution belongs to task 03.
-        profile["networks"]["net-1-core"]["cidr"] = "ab/150"
+        profile["networks"]["net-1-core"]["cidr"] = profile["endpoints"]["mcp"]["listenAddress"] + "/24"
         self.assert_invalid(validate, profile, ("INVALID_FORMAT", "$.networks.*.cidr"))
         profile = v1()
         profile["pki"]["attestorPublicKeyRef"] = profile["pki"]["installerKeyRef"]

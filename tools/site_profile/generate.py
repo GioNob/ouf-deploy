@@ -231,26 +231,12 @@ def _check_literals(value):
         raise Invalid("INLINE_CREDENTIAL")
 
 
-def _check_text_map(mapping, field):
-    _require(not contract.inline_secret(mapping), "INLINE_CREDENTIAL", field)
-    for key in mapping:
-        if ":" in key:
-            # Check compound names and standalone client names such as PGPASSWORD.
-            if (contract.credential_name(key.replace(":", "_"))
-                    or any(contract.credential_name(part) for part in key.split(":"))):
-                raise Invalid("INLINE_CREDENTIAL", field)
-
-
 def build(profile_path, manifest_path, facts, *, phase="preliminary", t2=None):
     """Read immutable inputs once. facts is an iterable of (file, trusted C4 digest)."""
     try:
         source = read_profile(profile_path)
         profile = normalize(source)
         _check_literals(profile)
-        # In free-form text maps the key can identify a credential on its own.
-        _check_text_map(profile["release"]["versions"], "$.release.versions")
-        for client in profile["iam"]["clients"].values():
-            _check_text_map(client["claims"], "$.iam.clients.*.claims")
         active = {k: m for k, m in profile["modules"].items() if m["enabled"]}
         order = check_source(profile, active)
         manifest = _read(manifest_path, "$.manifest")
