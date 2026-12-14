@@ -559,9 +559,14 @@ class Protocol(unittest.TestCase):
                 with self.subTest(char=char, quote=quote):
                     escaped = b"\\" + char if quote and char in (quote, b"\\") else char
                     args.write_bytes(prefix + quote + b"a" + escaped + b"b" + quote)
+                    if char == b"#" and not quote:
+                        # Unquoted, it would open a mid-token comment: refused.
+                        with self.assertRaises(mandate.Held):
+                            row_rules.check_java_keys(args, mandate.need)
+                        continue
                     row_rules.check_java_keys(args, mandate.need)
         for data in (
-            b"  # @ignored\r\n-Da=v#literal\t# -Xmx1g\n-Dkey\f-Dend=",
+            b"  # @ignored\r\n-Da=v\t# -Xmx1g\n-Dkey\f-Dend=", b"-Da='v#quoted' -Db=\"#\"",
             b"""'-Dfoo=one two' "-Dbar= -Dspring.config.import=x @nested" """,
             b"-Dfoo=\"x\\\ny\" -Dbar='x\\\r\n   y'",
             b"-Dfoo='one\\' two' -Dbar=\"one\\\" two\"",
@@ -580,7 +585,9 @@ class Protocol(unittest.TestCase):
                       b"-Dfoo='ends here\n-Dspring.application.json=x",
                       # A mid-token '#' comments out the rest of the line, quotes included.
                       b'-Dfoo=x#"\\\n-Douf.semantic.row-model.enabled=true',
-                      b"-Dfoo=x#'\\\n-Xmx1g", b'-Dfoo=x#"\\\n@nested', b"-Dspring.config#.import=x"):
+                      b"-Dfoo=x#'\\\n-Xmx1g", b'-Dfoo=x#"\\\n@nested', b"-Dspring.config#.import=x",
+                      b'-Douf.semantic.row-mo""x=1#\n-Del.enabled=true', b'"-"Dfoo=x#\n-Dbar=b',
+                      b"-Da=v#literal", b"-Dpad=" + b"x" * 4096):
             args.write_bytes(b"-Dfoo=opaque " + token)
             with self.subTest(token=token), self.assertRaises(mandate.Held) as denial:
                 row_rules.check_java_keys(args, mandate.need)

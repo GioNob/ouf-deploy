@@ -222,14 +222,9 @@ def check_java_arguments(data, check):
             if quote is None and char in b"\"'":
                 quote = char
                 continue
-            # Like the launcher, an unquoted '#' opens a comment anywhere, even
-            # inside a token: it runs to the end of the line, which ends the
-            # token. A name never contains it, so one before '=' is refused.
-            if quote is None and char == ord("#"):
-                check(value, ROW_DRIFT)
-                while pos < len(data) and data[pos] not in b"\r\n":
-                    pos += 1
-                break
+            # The launcher joins the pieces of a token around a mid-token
+            # comment in ways that depend on its read buffer: refuse them.
+            check(quote is not None or char != ord("#"), ROW_DRIFT)
             if quote is not None and char == ord("\\"):
                 check(pos < len(data), ROW_DRIFT)
                 char = data[pos]
@@ -249,7 +244,8 @@ def check_java_arguments(data, check):
 
 def check_java_keys(path, check):
     before = path.lstat()
-    check(stat.S_ISREG(before.st_mode) and 0 < before.st_size <= 131072, ROW_DRIFT)
+    # One launcher read buffer (4096 bytes): no token can straddle a refill.
+    check(stat.S_ISREG(before.st_mode) and 0 < before.st_size < 4096, ROW_DRIFT)
     fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
     try:
         check(os.path.samestat(before, os.fstat(fd)), ROW_DRIFT)
