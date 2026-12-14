@@ -78,16 +78,38 @@ class Review(unittest.TestCase):
         req.setdefault("digest", mandate.intent(req))
         return req
 
-    def install_call(self, req, *, selected=None, actual=None, count=1, **job_fields):
-        runner = self.cfg["runnerName"]
+    def install_call(self, req, *, selected=None, actual=None, count=1, omit_id=False, **job_fields):
+        runner = self.cfg.get("runnerName") or self.cfg["runner"]
         identity = hashlib.sha256((selected or runner).encode()).hexdigest()
         binding = mandate.digest([identity, req["run"], req["attempt"], req["commit"], req["module"]])
         job = dict(status="in_progress", runner_name=actual or runner, labels=["label-core"],
                    name=f"{req['phase']} {req['digest']} {binding}")
+        if not omit_id:
+            job["id"] = int(req["run"]) * 10 + ("plan", "apply", "rollback").index(req["phase"])
         job.update(job_fields)
         get = Mock(side_effect=[self.run, {"jobs": [job] * count},
                                 {"protected": True, "commit": {"sha": req["commit"]}}, self.env, self.reviews])
         return mandate.authorize(req, self.cfg, get, self.state)
+
+    def test_install_rejects_local_account_without_expected_name(self):
+        req = self.install_request()
+        del self.cfg["runnerName"]
+        with self.assertRaisesRegex(mandate.Held, "RUN_NOT_AUTHORIZED"):
+            self.install_call(req, actual=self.cfg["runner"], name="plan " + req["digest"])
+        self.assertFalse(any(self.state.iterdir()))
+
+    def test_install_requires_positive_integer_job_id_before_reservation(self):
+        for i, fields in enumerate([{"omit_id": True}] + [{"id": x} for x in (None, True, 0, -1, 1.5, "12")]):
+            req = self.install_request(str(200 + i))
+            with self.subTest(fields=fields), self.assertRaisesRegex(mandate.Held, "RUN_NOT_AUTHORIZED"):
+                self.install_call(req, **fields)
+        self.assertFalse(any(self.state.iterdir()))
+
+    def assert_install_execution(self, req, review, job_id):
+        receipt = self.state / req["run"] / (req["phase"] + ".execution")
+        self.assertTrue(receipt.is_file())
+        self.assertEqual(store.read(receipt), dict(runId=req["run"], runAttempt=req["attempt"],
+                         jobId=job_id, runnerName=self.cfg["runnerName"], phase=req["phase"], reviewRef=review))
 
     def test_install_runner_name_and_intent_both_required(self):
         req = self.install_request()
@@ -107,6 +129,7 @@ class Review(unittest.TestCase):
     def test_install_host_survives_review_resume_and_return(self):
         req = self.install_request()
         review = self.install_call(req)
+        self.assert_install_execution(req, review, 1230)
         path = self.state / req["run"]
         plan = {"module": "mcp"}
         stamp = mandate.digest(plan)
@@ -118,7 +141,17 @@ class Review(unittest.TestCase):
         with patch.object(self, "reviews", []), self.assertRaisesRegex(mandate.Held, "EXACT_HUMAN_REVIEW"):
             self.install_call(apply)
         self.assertFalse((self.state / ("install-host-" + stamp)).exists())
-        self.install_call(apply)
+        with self.assertRaisesRegex(mandate.Held, "RUN_NOT_AUTHORIZED"):
+            self.install_call(apply, omit_id=True)
+        self.assertEqual(store.read(path / "approvals"), [])
+        self.assertFalse((path / "apply.execution").exists())
+        review = self.install_call(apply)
+        self.assert_install_execution(apply, review, 1231)
+        store.save(path / "apply.review", {"request": apply, "review": review})
+        self.assertEqual(self.install_call(apply), review)
+        with self.assertRaisesRegex(mandate.Held, "MODULE_INSTALL_REVIEW_DRIFT"):
+            self.install_call(apply, id=9001)
+        self.assert_install_execution(apply, review, 1231)
         for phase, key in (("plan", "resumePlan"), ("rollback", "digest")):
             run = "124" if phase == "plan" else "125"
             for value, name in ((stamp, "other"), ("c" * 64, self.cfg["runnerName"])):
@@ -130,15 +163,21 @@ class Review(unittest.TestCase):
             if phase == "rollback":
                 with patch.object(self, "reviews", []), self.assertRaisesRegex(mandate.Held, "EXACT_HUMAN_REVIEW"):
                     self.install_call(retry)
-            self.install_call(retry)
+            review = self.install_call(retry)
+            self.assert_install_execution(retry, review, 1240 if phase == "plan" else 1252)
             if phase == "plan":
                 directory = self.state / run
-                store.save(directory / "plan.review", {"request": retry})
+                store.save(directory / "plan.review", {"request": retry, "review": review})
                 store.save(directory / "plan", store.read(path / "plan"))
                 resumed = dict(retry, phase="apply", digest=stamp)
                 with patch.object(self, "reviews", []), self.assertRaisesRegex(mandate.Held, "EXACT_HUMAN_REVIEW"):
                     self.install_call(resumed)
-                self.install_call(resumed)
+                self.assert_install_execution(resumed, self.install_call(resumed), 1241)
+            else:
+                store.save(self.state / run / "rollback.review", {"request": retry, "review": review})
+                with self.assertRaisesRegex(mandate.Held, "MODULE_INSTALL_REVIEW_DRIFT"):
+                    self.install_call(retry, id=9002)
+                self.assert_install_execution(retry, review, 1252)
 
     def test_r3_window_blocks_approval_consumption_at_expiry(self):
         self.cfg["semanticBackendAliases"] = []

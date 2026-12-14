@@ -7,7 +7,8 @@ from . import Invalid
 from .generate import canonical, digest
 
 
-RESERVED = {"self-hosted", "linux", "windows", "macos", "x64", "x86", "arm", "arm64"}
+# Reserved for installation across the seed, bootstrap and hosted intent.
+INSTALL_LABEL = r"label-[a-z0-9][a-z0-9-]{0,94}"
 
 
 def require(ok, field="$"):
@@ -17,9 +18,8 @@ def require(ok, field="$"):
 
 def binding(host):
     """Common to the C4 projection and the custodian's single-host seed."""
-    for key in ("runnerLabel", "runnerName"):
-        require(contract.matches(contract.NAME, host[key]), "$.hosts.*." + key)
-    require(host["runnerLabel"].lower() not in RESERVED, "$.hosts.*.runnerLabel")
+    require(contract.matches(INSTALL_LABEL, host["runnerLabel"]), "$.hosts.*.runnerLabel")
+    require(contract.matches(contract.NAME, host["runnerName"]), "$.hosts.*.runnerName")
     require(contract.valid_repository(host["runnerRepository"]), "$.hosts.*.runnerRepository")
     require(re.fullmatch(r"[a-z_][a-z0-9_-]{0,30}", host["runnerAccount"])
             and host["runnerAccount"] not in ("root", "nobody"), "$.hosts.*.runnerAccount")
@@ -50,8 +50,8 @@ def routes(batch, preliminary_sha256):
             require({"runner", "a2"} <= set(host["roles"]), "$.hosts.*.roles")
             cfg = binding(host)
             label, name = cfg["runnerLabel"], cfg["runnerName"]
-            require(label.lower() not in labels and name.lower() not in names, "$.hosts")
-            labels.add(label.lower())
+            require(label not in labels and name.lower() not in names, "$.hosts")
+            labels.add(label)
             names.add(name.lower())
             repositories.add(cfg["runnerRepository"])
             local_ids = {}

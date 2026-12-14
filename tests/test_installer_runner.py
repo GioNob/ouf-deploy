@@ -20,7 +20,8 @@ from site_profile_fixture import approved, c4_bytes, facts_by_host, sha, v1, v2,
 import test_installer_seed as seed_test
 from tools.site_profile import Invalid
 from tools.site_profile.generate import build
-from tools.site_profile.runner import binding, routes
+from tools.site_profile.runner import INSTALL_LABEL, binding, routes
+from tools.module_release.contract import matches
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -28,6 +29,14 @@ WORKFLOW = yaml.safe_load((ROOT / ".github/workflows/module-install.yml").read_b
 JOBS = WORKFLOW["jobs"]
 SCRIPT = ROOT / "scripts/bootstrap-runner.sh"
 MARKER = "SYNTHETIC_PRIVATE_INPUT"
+
+
+def label_cases():
+    admin = yaml.safe_load((ROOT / ".github/workflows/vertical-mock-admin.yml").read_bytes())["jobs"]
+    target = admin["apply"]["runs-on"][-1]
+    return (("label-core", True), ("label-" + "a" * 95, True), ("label-" + "a" * 96, False),
+            (target, False), (target.upper(), False), ("other-target", False), ("label-", False),
+            ("label-!", False), ("label-a,b", False), ("LABEL-CORE", False))
 
 
 def script(step):
@@ -153,7 +162,7 @@ class Routing(unittest.TestCase):
             reject(raw, **change)
         reject(raw.replace(b'"label":', b'"label":"duplicate","label":'))
         for label in (["self-hosted"], "${{ inputs.module }}", "x\nlabel=" + MARKER, "a,b",
-                      "self-hosted", "Linux", "LABEL-CORE", ""):
+                      "self-hosted", "Linux", "label-core", "LABEL-CORE", ""):
             data = json.loads(raw)
             data["hosts"][1]["label"] = label
             reject(c4_bytes(data))
@@ -170,8 +179,48 @@ class Routing(unittest.TestCase):
         with self.assertRaises(SystemExit):
             self.select(c4_bytes(data), "proxy-2")
 
+    def test_reserved_install_labels_in_projection_and_intent(self):
+        routes_doc = json.loads(self.project(v1()))
+        for i, (label, accepted) in enumerate(label_cases()):
+            profile = v1()
+            profile["hosts"]["core"]["runnerLabel"] = label
+            if accepted:
+                self.assertEqual(self.select(self.project(profile))["label"], label)
+                continue
+            with self.subTest(case=i, stage="projection"), self.assertRaises(Invalid):
+                self.project(profile)
+            routes_doc["hosts"][0]["label"] = label
+            with self.subTest(case=i, stage="intent"):
+                with self.assertRaisesRegex(SystemExit, "INVALID_RUNNER_BINDING"):
+                    self.select(c4_bytes(routes_doc))
+                self.assertEqual((self.root / "output").read_bytes(), b"")
+
+    def test_other_self_hosted_jobs_require_a_distinct_label(self):
+        defaults = {"self-hosted", "linux", "x64"}
+        for path in (ROOT / ".github/workflows").glob("*.yml"):
+            raw = path.read_bytes()
+            if path.name == "module-install.yml" or b"self-hosted" not in raw:
+                continue
+            for name, job in yaml.safe_load(raw)["jobs"].items():
+                target = job.get("runs-on", [])
+                if isinstance(target, list) and "self-hosted" in target:
+                    with self.subTest(workflow=path.name, job=name):
+                        extra = {label.lower() for label in target} - defaults
+                        self.assertTrue(any(not matches(INSTALL_LABEL, label) for label in extra))
+
 
 class Bootstrap(unittest.TestCase):
+    def test_registration_label_guard(self):
+        # Execute only the name and label guards, without host probes or registration.
+        text = SCRIPT.read_text()
+        guards = text[text.index("LC_ALL=C"):text.index("[[ $repository =~")]
+        code = 'fail() { exit 1; }\nname=runner-core\nlabel=$1\n' + guards
+        for i, (label, accepted) in enumerate(label_cases()):
+            with self.subTest(case=i):
+                result = subprocess.run([shutil.which("bash"), "-c", code, "test", label],
+                                        stdin=subprocess.DEVNULL, capture_output=True)
+                self.assertEqual(result.returncode, 0 if accepted else 1)
+
     def test_seed_rejects_ambiguous_or_executable_parameters(self):
         host = v1()["hosts"]["core"]
         for key, value in (("runnerLabel", "X64"), ("runnerLabel", "label,other"),

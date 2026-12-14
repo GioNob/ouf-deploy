@@ -11,8 +11,8 @@ account=$1 repository=$2 unit=$3 name=$4 label=$5 directory=$6 archive=$7
 [[ $(pwd -P) == "$directory" && $HOME == "$directory" && ! -L $directory ]] || fail
 [[ $(findmnt -n -M "$directory" -o FSTYPE) == tmpfs ]] || fail
 grep -Fqx "0::/system.slice/$unit" /proc/self/cgroup || fail
-[[ $name =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,100}$ && $label =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,100}$ ]] || fail
-case ${label,,} in self-hosted|linux|windows|macos|x64|x86|arm|arm64) fail ;; esac
+LC_ALL=C
+[[ $name =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,100}$ && $label =~ ^label-[a-z0-9][a-z0-9-]{0,94}$ ]] || fail
 [[ $repository =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*/[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] || fail
 [[ -z $(ls -A) ]] || fail
 export TMPDIR="$directory"
