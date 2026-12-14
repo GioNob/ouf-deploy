@@ -26,7 +26,8 @@
     "statusSource": "ouf_sem.discovery_drain_status",
     "calculator": "tools/semantic_discovery_digest/DiscoveryDigest.java",
     "digestEvidence": ["databaseConfigurationDigest", "localConfigurationDigest", "materialsSha256"],
-    "materialInputs": ["sideImage", "harnessSha256", "completeEnv", "user", "workingDir", "allMountsAndRecursiveContents"],
+    "materialInputs": ["sideImage", "harnessSha256", "completeEnv", "postUsr1Env", "entrypoint", "cmd", "user", "workingDir", "allMountsAndRecursiveContents"],
+    "placeholderPolicy": "ouf.discovery.closed-env.v1",
     "calculatorFrameCheck": "inspectBeforeStart",
     "drainedChecks": ["beforeStop", "beforeWorkerAdmissionSameGeneration"],
     "quietConfirmation": {

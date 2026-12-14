@@ -1781,6 +1781,10 @@ class RoundTrip(unittest.TestCase):
             jar = root / "calc.jar"
             jar.write_bytes(b"harness")
             config, mounts, _ = self.discovery_frame(root)
+            config["Entrypoint"] = d.ENTRY
+            config["Env"].append("OUF_APPLICATION_GATE=0")
+            (root / "run/launch.args").write_bytes(
+                b"-Douf.semantic.discovery-worker.frame-id=${OUF_APPLICATION_GATE:fallback}")
             mounts[-1].update(RW=True, Mode="rw")
             engine = docker.return_value
             engine.api.return_value = dict(Id=cid)
@@ -1790,7 +1794,9 @@ class RoundTrip(unittest.TestCase):
                 self.assertEqual(identity, cid)
                 request = copy.deepcopy(engine.api.call_args.args[2])
                 host = request.pop("HostConfig")
-                self.assertEqual({k: v for k, v in request.items() if k not in ("Entrypoint", "Cmd")}, config)
+                self.assertEqual({k: v for k, v in request.items() if k != "Cmd"},
+                                 dict(config, Env=[*config["Env"][:-1], "OUF_APPLICATION_GATE=1"],
+                                      Entrypoint=[*d.RELEASED_ENTRY, "java"]))
                 self.assertEqual(host, dict(NetworkMode="none", ReadonlyRootfs=True, CapDrop=["ALL"],
                     SecurityOpt=["no-new-privileges"], LogConfig={"Type": "none"}, Mounts=[
                         dict(Type="bind", Source=m["Source"], Target=m["Destination"], ReadOnly=True,
@@ -1805,16 +1811,23 @@ class RoundTrip(unittest.TestCase):
 
             args = ("/engine", config["Image"], jar, config, mounts)
             engine.inspect.side_effect = inspect
-            run.return_value = SimpleNamespace(returncode=0, stdout=b"D144=" + b"a"*64 + b"\n")
+            success = b"D144-CLOSED\nD144=" + b"a"*64 + b"\n"
+            run.return_value = SimpleNamespace(returncode=0, stdout=success)
             mutate = lambda doc: None
             self.assertEqual(d.calculate(*args), "a"*64)
             self.assertEqual(run.call_args.args[0], ["/usr/bin/docker", "--host", "unix:///engine", "start", "-a", cid])
             self.assertEqual(original, (config, mounts))
-            run.return_value.stdout *= 2
-            with self.assertRaises(mandate.Held):
-                d.calculate(*args)
+            for output in (success * 2, success.removeprefix(b"D144-CLOSED\n"), b"D144-DENIED\n" + success,
+                           b"D144-REF=" + hashlib.sha256(b"HOSTNAME").hexdigest().encode() + b"\n" + success):
+                run.return_value.stdout = output
+                with self.assertRaises(mandate.Held):
+                    d.calculate(*args)
+            run.return_value.stdout = b"D144-CLOSED\n"
+            d.calculate(*args, inputs_only=True)
+            self.assertIn("DiscoveryDigest$Inputs", " ".join(engine.api.call_args_list[-2].args[2]["Cmd"]))
             run.reset_mock()
             for mutate in (lambda doc: doc["Config"]["Env"].pop(2),
+                           lambda doc: doc["Config"]["Env"].__setitem__(-1, "OUF_APPLICATION_GATE=0"),
                            lambda doc: doc["Config"]["Env"].append("UNREVIEWED=value"),
                            lambda doc: doc["Config"].update(User="0"),
                            lambda doc: doc["Config"].update(WorkingDir="/work"),
@@ -1827,6 +1840,51 @@ class RoundTrip(unittest.TestCase):
                     d.calculate(*args)
                 engine.api.assert_called_with("DELETE", "/containers/" + cid + "?force=1&v=1")
             run.assert_not_called()
+
+    def test_discovery_closed_placeholders_at_plan_and_gate_even_with_matching_hashes(self):
+        d = pipeline.discovery
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            config, mounts, _ = self.discovery_frame(root)
+            image, pin = config["Image"], "7"*64
+            config["Env"].extend(["OUF_APPLICATION_GATE=0", "loader.path=pretend", "JAVA_TOOL_OPTIONS=-Dfoo=literal",
+                                  "SPRING_CONFIG_IMPORT=configtree:/misc/nested/"])
+            args = root / "run/launch.args"
+            leaf = root / "misc/nested/any"
+            option = "-Douf.semantic.discovery-worker.frame-id="
+            valid = "${SITE_FRAME:${OUF_APPLICATION_GATE:fallback}}"
+            args.write_text(option + valid)
+            leaf.write_text(valid)
+            sha = d.materials(config, mounts, image, pin)
+            changed = dict(config, Env=[entry.replace("GATE=0", "GATE=1") for entry in config["Env"]])
+            self.assertNotEqual(d.materials(changed, mounts, image, pin), sha)
+
+            def reject(frame):
+                with patch.object(d, "check_placeholders"):
+                    bad = d.materials(frame, mounts, image, pin)
+                profile = dict(DRAIN, harnessSha256=pin, targetMaterialsSha256=bad)
+                plan = dict(rowModel=dict(targetImage=image, discoveryDrain=profile),
+                            discoveryCalculations=dict(target=dict(materialsSha256=bad)))
+                doc = dict(Id="cid", Config=frame, Mounts=mounts, Image=image)
+                with self.assertRaisesRegex(mandate.Held, "MATERIALS_DRIFT"):
+                    d.material_frame(frame, mounts, image, pin)
+                with self.assertRaisesRegex(mandate.Held, "MATERIALS_DRIFT"):
+                    d.verify_materials(plan, "target", doc, "cid")
+
+            for value in ("${loader.path:siteA}", "${SITE_FRAME:${java.home}}",
+                          "${SITE_FRAME:${MISSING:default}}", "${${SITE_FRAME}}", "${sun.java.command}",
+                          '"$"{user.dir:siteA}'):
+                with self.subTest(value=value):
+                    args.write_text(option + value)
+                    reject(config)
+            args.write_text(option + valid)
+            reject(dict(config, Cmd=["java", option + "${loader.main}"]))
+            for key in ("SITE_FRAME", "JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS"):
+                env = [key + "=" + option + "${absent:siteA}" if e.startswith(key + "=") else e
+                       for e in config["Env"]]
+                reject(dict(config, Env=env))
+            leaf.write_text("${SITE_FRAME:${loader.path}}")
+            reject(config)
 
     def test_discovery_gate_rechecks_profile_argfile_and_arbitrary_inputs(self):
         d = pipeline.discovery
@@ -1892,7 +1950,8 @@ class RoundTrip(unittest.TestCase):
                     d.reviewed_calculations(cfg, plan)
                 java.return_value = "a"*64
                 plan["discoveryCalculations"] = d.reviewed_calculations(cfg, plan)
-                self.assertEqual([call.args[1] for call in java.call_args_list], [image]*3)
+                self.assertEqual([(call.args[1], call.kwargs) for call in java.call_args_list],
+                                 [(source["Image"], {"inputs_only": True}), (image, {})]*2 + [(image, {})])
                 self.assertEqual(plan["discoveryCalculations"], {
                     side: dict(materialsSha256=value, localConfigurationDigest="a"*64)
                     for side, value in (("source", prior), ("target", sha))})

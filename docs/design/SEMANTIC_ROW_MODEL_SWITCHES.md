@@ -31,7 +31,7 @@ resta il divieto dei canali esterni, anche durante il merge dell’immagine.
   con slash finale. Il controllo compone i nomi delle proprietà dai percorsi
   relativi, incluse le sottodirectory, senza aprire i file.
 * `JDK_JAVA_OPTIONS` accetta un solo `@` seguito dal percorso assoluto di
-  un file regolare. Il parser scorre fino a 128 KiB in sola lettura, estrae
+  un file regolare. In ammissione il parser legge meno di 4096 byte, estrae
   esclusivamente i nomi da opzioni `-Dchiave[=valore]` e salta i valori.
   Gli spazi separano gli argomenti fuori dalle virgolette singole o doppie.
   Dentro le virgolette il backslash introduce un escape o continua la riga.
@@ -136,6 +136,43 @@ due osservazioni, anche quando il digest locale cambia.
   rapporti del kit 46. I vecchi profili e le prove con un solo digest
   non soddisfano il nuovo contratto.
 
+### Vincolo del sito per D-144
+
+Sono ammessi valori letterali o riferimenti all'ENV revisionato che arriva
+alla JVM dopo USR1. La [definizione del gate](../../tools/semantic_application_cutover/gated_creation_plan.py)
+genera dalla stessa tabella le assegnazioni della trap e l'ENV del
+calcolatore. La shell conserva l'attributo di export delle variabili
+ereditate. Ad esempio `OUF_APPLICATION_GATE=0` diventa `1`. Se la chiave
+mancava, l'assegnazione resta locale alla shell. Per i CID con gate anche
+il calcolatore passa da `/bin/sh` dell'immagine, direttamente alla fase
+`exec`. La fixture con ingresso Java diretto conserva il proprio ingresso.
+
+Ogni `${NOME}` o `${NOME:default}` deve usare un nome statico presente
+esattamente nell'ENV effettivo, anche dentro un default inutilizzato.
+Sono vietati nomi dinamici, proprietà di sistema della JVM e del launcher
+(incluse `loader.*`, `java.*`, `sun.*` e `user.*`), anche se omonimi di
+variabili dichiarate. Un default letterale non autorizza un nome assente.
+Anche i riferimenti indiretti nei valori ENV sono soggetti alla regola.
+
+A2 verifica ENV, opzioni Java, valori decodificati dell'argfile e foglie
+del configtree. Le restrizioni R3 sui canali restano valide. Prima del
+binding dei bean, l'harness esamina le chiavi e i valori grezzi delle
+sorgenti enumerabili caricate da Spring, comprese le proprietà JVM e i
+documenti attivi montati o inclusi nell'immagine, anche se coperti da
+un'altra sorgente. La selezione dei profili e la decodifica di YAML e
+properties spettano a Boot. Ogni nome deve esistere in `System.getenv()`
+e superare il confronto per SHA-256 con i nomi revisionati in A2.
+Così una variabile aggiunta da Docker non basta. Nessun nome o valore
+privato entra nella ricevuta. Per #85 si esegue anche la sola verifica
+delle sorgenti nella sua immagine, prima della proiezione su #88.
+
+Per qualificare il sito occorre verificare anche `application.yml`
+dell'artefatto. In #88 richiede, tra gli altri, `PORT` e il nome esatto
+`spring.application.name`. Se la shell non trasmette un nome necessario,
+il piano si ferma. A2 non aggiunge default al sito e conserva il vincolo
+di ENV invariato in A. Rigenerare i pin del JAR e dei materiali per
+`ouf.discovery.closed-env.v1`. Un piano precedente non prova la chiusura.
+
 ### Calcolo prima dello stop
 
 1. D-080 compila il solo [harness Java](../../tools/semantic_discovery_digest/DiscoveryDigest.java)
@@ -151,7 +188,8 @@ due osservazioni, anche quando il digest locale cambia.
    sul Config firmato e sulla proiezione CREATE, con gli stessi mount,
    l'ID Docker completo di ciascun lato e il JAR verificato. `materials`
    calcola SHA-256 del JSON canonico A2 con immagine del lato, pin JAR,
-   lista ENV completa in ordine, utente, directory di lavoro e tutti i
+   versione del vincolo, Entrypoint, Cmd, liste ENV Docker ed effettiva
+   complete in ordine, utente, directory di lavoro e tutti i
    record Mounts ordinati per destinazione, inclusi origine, tipo, modo
    e RW. Per ogni sorgente l'impronta comprende modo, UID, GID e SHA-256
    dei byte per i file, dei nomi e delle impronte dei figli per gli alberi.
@@ -167,7 +205,7 @@ due osservazioni, anche quando il digest locale cambia.
    calcola il digest. Il servizio rimane fuori dal ciclo di vita Spring,
    senza inizializzazione frame, datasource, worker o traffico applicativo.
 4. Prima dello START, A2 confronta l'inspect del calcolatore con il frame
-   di configurazione. Il JSON della CREATE conserva ogni voce di `Config.Env`,
+   di configurazione. Il JSON della CREATE conserva ogni voce dell'ENV post-USR1,
    anche multilinea, e ogni mount. Nessuna selezione per nome di variabile,
    profilo, estensione o destinazione. L'argfile indicato da `JDK_JAVA_OPTIONS`
    è coperto sia dall'ENV sia dai byte del mount. Le regole di ammissione
@@ -181,8 +219,11 @@ due osservazioni, anche quando il digest locale cambia.
    | Entrypoint e comando Java con il solo bind aggiuntivo del JAR verificato | Invocare il costruttore #88 fuori dal bootstrap applicativo |
    | Logging Docker disabilitato, output letto in memoria | Evitare persistenza di valori e messaggi della JVM |
 
-   D-080 fornisce il frame A da `application-prod.properties` con profilo
-   attivo e il frame B da un argfile con `${SITE_FRAME:fallback}`. La prova
+   D-080 rende espliciti nell'ENV dei controlli i default letterali dello
+   YAML fissato per la prova. Il profilo attivo di A fornisce il frame da
+   `application-prod.properties` con `${SITE_FRAME:${OTHER_FRAME}}`. Una
+   prova isolata toglie `OTHER_FRAME` e deve essere rifiutata. B usa
+   un argfile con `${SITE_FRAME:fallback}`. La prova
    hosted confronta il digest col GET dello stesso CID e conserva il pin
    storico di A. La fixture legge anche i file root del gruppo 10001.
 5. Confrontare impronte prima e dopo il calcolo e risultato con i pin
@@ -192,7 +233,12 @@ due osservazioni, anche quando il digest locale cambia.
    ingress, confrontare ID, immagine del lato, PID, ENV, utente, directory
    di lavoro e tutti i mount con i rispettivi byte
    attraverso la radice del processo entrante, anche per un bind rimasto
-   su un inode precedente. Una divergenza blocca l'attivazione. La scrittura
+   su un inode precedente. A2 ripete i controlli locali dei placeholder.
+   Per le sorgenti Spring riusa la verifica del piano solo se coincidono
+   l'immagine immutabile e l'intera impronta degli input validati, inclusi
+   i profili. Questo evita una JVM aggiuntiva nella finestra di ingress.
+   Una divergenza (`SEMANTIC_DISCOVERY_MATERIALS_DRIFT`) blocca
+   l'attivazione prima di USR1. La scrittura
    del digest nel DB non fornisce alcuna prova del calcolo.
 
 ### Conferma della quiete in A2

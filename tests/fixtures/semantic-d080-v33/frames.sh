@@ -326,17 +326,34 @@ snapshot_frame_jobs() {
 }
 common=(-e OUF_SEM_REVIEW_BATCH_ENABLED=true -e OUF_SEM_DISCOVERY_SOURCE_POLICY=MIRROR_THEN_NATIONAL
         -e "OUF_SEM_DISCOVERY_RECOVERY_BUDGET=${D080_RECOVERY_BUDGET_SECONDS}s")
-off=(-e OUF_ONTOPIA_MIRROR_ENABLED=false -e OUF_SEM_ROW_MODEL_ENABLED=false
-     -e OUF_SEM_ROW_MODEL_REMOTE_ENABLED=false -e OUF_SEM_ROW_MODEL_V2_ENABLED=false)
+rows_off=(-e OUF_SEM_ROW_MODEL_ENABLED=false -e OUF_SEM_ROW_MODEL_REMOTE_ENABLED=false
+          -e OUF_SEM_ROW_MODEL_V2_ENABLED=false)
+off=(-e OUF_ONTOPIA_MIRROR_ENABLED=false "${rows_off[@]}")
 worker=(-e OUF_DISCOVERY_WORKER_ENABLED=true)
 off_frame=(-e OUF_DISCOVERY_WORKER_FRAME_ID=ci-88-off "${common[@]}" "${off[@]}")
 create_app "$previous" "$old_id" "${common[@]}" "${off[@]}" "${worker[@]}"
+# Supply the pinned YAML defaults only for names not already set by create_app
+# and the scenario. Keep the controls free of duplicate Docker ENV entries.
+docker inspect --format '{{json .Config.Env}}' "$previous" | jq -r '.[] | split("=")[0]' > "$tmp/explicit"
+python3 -B - "$root/src/main/resources/application.yml" "$tmp/explicit" > "$tmp/control.env" <<'PY'
+from pathlib import Path
+import re
+import sys
+
+yaml = Path(sys.argv[1]).read_text()
+explicit = set(Path(sys.argv[2]).read_text().splitlines())
+print("spring.application.name=ouf-semantic-registry")
+for key, value in re.findall(r"\$\{([A-Z_0-9]+):([^{}]*)\}", yaml):
+    if key not in explicit:
+        print(key + "=" + value)
+PY
 # Only the active profile supplies the historical off frame. The mirror below
 # must resolve a non-OUF placeholder from the mounted JVM argument file.
-printf '%s\n' 'ouf.semantic.discovery-worker.frame-id=ci-88-off' > "$tmp/application-prod.properties"
+printf '%s\n' 'ouf.semantic.discovery-worker.frame-id=${SITE_FRAME:${OTHER_FRAME}}' > "$tmp/application-prod.properties"
 printf '%s\n' '-Douf.semantic.discovery-worker.frame-id=${SITE_FRAME:fallback}' > "$tmp/launch.args"
 chmod 0644 "$tmp/application-prod.properties" "$tmp/launch.args"
 create_app "$db-control" "$new_id" "${common[@]}" "${off[@]}" -e OUF_DISCOVERY_WORKER_ENABLED=false \
+  --env-file "$tmp/control.env" -e SITE_FRAME=ci-88-off -e OTHER_FRAME=unused \
   -e SPRING_PROFILES_ACTIVE=prod -v "$tmp/application-prod.properties:/app/application-prod.properties:ro"
 create_app "$db-poller" "$new_id" "${off_frame[@]}" "${worker[@]}"
 seed=baseline
@@ -344,7 +361,9 @@ if [[ "$step" == 88b ]]; then
   seed=seed
   source "$here/row-model.sh"
   create_app "$db-off" "$new_id" "${off_frame[@]}" "${worker[@]}"
-  create_app "$db-mirror" "$new_id" "${common[@]}" -e SITE_FRAME=ci-88-on \
+  grep -vE '^OUF_ONTOPIA_(SNAPSHOT_DIRECTORY|MANIFEST_SHA256)=' "$tmp/control.env" > "$tmp/mirror.env"
+  create_app "$db-mirror" "$new_id" "${common[@]}" "${rows_off[@]}" -e SITE_FRAME=ci-88-on \
+    --env-file "$tmp/mirror.env" \
     -e JDK_JAVA_OPTIONS=@/run/launch.args -v "$tmp/launch.args:/run/launch.args:ro" \
     -e OUF_DISCOVERY_WORKER_ENABLED=false -v "$switch_dir:/switch:ro" \
     -e OUF_ONTOPIA_MIRROR_ENABLED=true -e OUF_ONTOPIA_SNAPSHOT_DIRECTORY=/switch/mirror \
@@ -369,15 +388,16 @@ if [[ "$urgent" == true ]]; then
 else
   cp "$jar" "$D144_JAR"
 fi
-digest_driver() { PYTHONPATH="$D144_TOOLS/privileged_executor:$D144_TOOLS" python3 -B "$here/digest.py" "$@"; }
+digest_path="$D144_TOOLS/privileged_executor:$D144_TOOLS/semantic_application_cutover:$D144_TOOLS"
+digest_driver() { PYTHONPATH="$digest_path" python3 -B "$here/digest.py" "$@"; }
 drain_query="$(digest_driver sql "${database##* }")"
 # Hash the entire fixture, including root:10001 files, without changing permissions.
 digest_endpoint="$(docker context inspect --format '{{.Endpoints.docker.Host}}')"
 digest_frame() {
-  sudo -n env PYTHONPATH="$D144_TOOLS/privileged_executor:$D144_TOOLS" \
+  sudo -n env PYTHONPATH="$digest_path" \
     python3 -B "$here/digest.py" "$digest_endpoint" "$@"
 }
-digest_frame "$db-control" "$new_id" "$jar" > "$tmp/$db-control.digest"
+digest_frame "$db-control" "$new_id" "$jar" "$old_id" > "$tmp/$db-control.digest"
 if [[ "$step" == 88b ]]; then
   digest_frame "$db-mirror" "$new_id" "$jar" > "$tmp/$db-mirror.digest"
 fi

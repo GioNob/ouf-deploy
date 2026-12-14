@@ -2,9 +2,11 @@
 
 14 dicembre 2026 · Task 91. [D-144](design/SEMANTIC_ROW_MODEL_SWITCHES.md#stato-sql-e-digest-locale-d-144)
 sostituisce i controlli remoti di D-141 con due letture SQL V33 e il
-calcolo isolato con #88. Dopo la review A2 confronta tutto l'ENV e tutti
-i mount prima dello START del calcolatore e ricontrolla i contenuti sul
-CID entrante. I pin dei materiali distinguono le immagini anche in A.
+calcolo isolato con #88. Il [vincolo 91-b](design/SEMANTIC_ROW_MODEL_SWITCHES.md#vincolo-del-sito-per-d-144)
+richiede placeholder chiusi sull'ENV post-USR1 anche nei profili attivi
+delle immagini #85 e #88. A2 vincola ENV Docker ed effettivo e tutti i
+mount, poi ricontrolla i materiali sul CID entrante. Per il sito verificare
+anche i nomi con default e `spring.application.name` prima di rifare i pin.
 Solo verifica offline. Restano D-080 hosted
 88a/88b con confronto HTTP e ritorno urgente, qualifica PostgreSQL della
 transazione A2, pin del JAR e materiali del sito, rigenerazione e

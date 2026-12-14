@@ -1732,3 +1732,12 @@ attraverso la radice del processo. In A i pin distinguono le immagini e
 la proiezione su #88 deve coincidere. Aggiunte regressioni per profilo
 Spring, placeholder nell'argfile e deriva di una variabile arbitraria.
 Prove offline. D-080 hosted e verifica sul sito ancora da eseguire.
+
+## 14 dicembre 2026 · Task 91-b · ENV dopo USR1 e placeholder Spring
+
+La trap e il calcolatore condividono le assegnazioni di rilascio. Il piano
+verifica i riferimenti all'ENV anche nei default annidati e nelle sorgenti
+caricate da Spring sulle due immagini. Il gate ricontrolla gli input
+vincolati dal piano. D-080 aggiunge una prova di rifiuto sul profilo attivo
+e conserva il confronto col GET dello stesso CID e col digest storico di A.
+Verifiche locali soltanto. Restano la prova hosted e i nuovi pin del sito.

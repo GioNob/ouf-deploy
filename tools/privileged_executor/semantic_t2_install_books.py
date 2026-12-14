@@ -188,8 +188,8 @@ JAVA_SPACE = b" \t\r\n\f"
 JAVA_ESCAPES = dict(zip(b"nrtf", b"\n\r\t\f"))
 
 
-def check_java_arguments(data, check):
-    """Scan launcher tokens in place, retaining only the part before the first '='."""
+def check_java_arguments(data, check, *, inspect_value=None):
+    """Keep only keys for admission. D-144 also checks decoded -D values in memory."""
     check(data.find(b"\0") < 0, ROW_DRIFT)
     pos = 0
     while pos < len(data):
@@ -202,6 +202,7 @@ def check_java_arguments(data, check):
             continue
 
         name = bytearray()
+        decoded = bytearray()
         value = False
         quote = None
         while pos < len(data):
@@ -228,15 +229,20 @@ def check_java_arguments(data, check):
                         pos += 1
                     continue
                 char = JAVA_ESCAPES.get(char, char)
-            if char == ord("="):
+            if value:
+                if inspect_value is not None:
+                    decoded.append(char)
+            elif char == ord("="):
                 value = True
-            elif not value:
+            else:
                 name.append(char)
         check(re.fullmatch(rb"-D[A-Za-z0-9_.-]+", name), ROW_DRIFT)
         check(not competing_property(name[2:].decode("ascii")), ROW_DRIFT)
+        if inspect_value is not None:
+            inspect_value(decoded.decode("utf-8", "surrogateescape"))
 
 
-def check_java_keys(path, check):
+def check_java_keys(path, check, *, inspect_value=None):
     before = path.lstat()
     # One launcher read buffer (4096 bytes): no token can straddle a refill.
     check(stat.S_ISREG(before.st_mode) and 0 < before.st_size < 4096, ROW_DRIFT)
@@ -244,7 +250,7 @@ def check_java_keys(path, check):
     try:
         check(os.path.samestat(before, os.fstat(fd)), ROW_DRIFT)
         with mmap.mmap(fd, before.st_size, access=mmap.ACCESS_READ) as data:
-            check_java_arguments(data, check)
+            check_java_arguments(data, check, inspect_value=inspect_value)
         after = path.lstat()
         check(os.path.samestat(before, after) and before.st_ctime_ns == after.st_ctime_ns
               and before.st_size == after.st_size and before.st_mtime_ns == after.st_mtime_ns, ROW_DRIFT)

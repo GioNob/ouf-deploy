@@ -9,12 +9,13 @@ import stat
 import subprocess
 import time
 
+from gated_creation_plan import ENTRY, RELEASED_ENTRY, released_environment
 from mandate import Held, digest, need
 from module_release.contract import Held as EngineHeld
 from module_release.docker import Docker
 import semantic_database as database
-from semantic_t2_install_books import (STEP_A, check_drain_observation, drain_profile, drained_file,
-                                       evidence_digest, row_bytes, unique)
+from semantic_t2_install_books import (STEP_A, channel_source, check_drain_observation, check_java_keys,
+                                       drain_profile, drained_file, evidence_digest, row_bytes, unique)
 from store import read, save
 
 
@@ -29,19 +30,61 @@ BEGIN_FILES = {"discovery-begin.claim", "discovery-begin.receipt"}
 MATERIALS = "SEMANTIC_DISCOVERY_MATERIALS_DRIFT"
 CALCULATOR = "SEMANTIC_DISCOVERY_CALCULATION_HELD"
 HARNESS = "discovery-digest.jar"
+INPUT_POLICY = "ouf.discovery.closed-env.v1"
+ENV_REFERENCE = re.compile(r"([A-Za-z_][A-Za-z0-9_.-]*)(?=[:}])")
 
 
-def content_identity(path):
+def material_check(condition, _code):
+    need(condition, MATERIALS)
+
+
+def check_placeholders(value, names):
+    """Every opener, including an unused default, must start a static ENV reference."""
+    for start in re.finditer(r"\$\{", value):
+        key = ENV_REFERENCE.match(value, start.end())
+        need(key and key[1] in names and value.find("}", key.end()) >= 0, MATERIALS)
+
+
+def allowed_names(env):
+    # Also reject runtime-specific system properties dynamically in the JVM.
+    return {entry.partition("=")[0] for entry in env
+            if not entry.startswith(("loader.", "java.", "javax.", "jdk.", "sun.", "user.", "os.",
+                                     "file.", "path.", "line.", "native."))}
+
+
+def check_inputs(config, env, mounts):
+    names = allowed_names(env)
+
+    def inspect(value):
+        check_placeholders(value, names)
+
+    for entry in env:
+        key, _, value = entry.partition("=")
+        inspect(value)
+        if key == "JDK_JAVA_OPTIONS" and value.startswith("@"):
+            path = channel_source(value, False, mounts, material_check)
+            check_java_keys(path, material_check, inspect_value=inspect)
+    for token in (config.get("Entrypoint") or []) + (config.get("Cmd") or []):
+        inspect(token)
+
+
+def content_identity(path, *, tree=None, tree_names=None):
     """Fingerprint a regular file or a complete tree, without following links."""
     before = path.lstat()
     if stat.S_ISDIR(before.st_mode):
-        result = digest({child.name: content_identity(child) for child in sorted(path.iterdir())})
+        result = digest({child.name: content_identity(child, tree=tree, tree_names=tree_names)
+                         for child in sorted(path.iterdir())})
     else:
         need(stat.S_ISREG(before.st_mode), MATERIALS)
         flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
         with os.fdopen(os.open(path, flags), "rb") as stream:
             need(os.path.samestat(before, os.fstat(stream.fileno())), MATERIALS)
-            result = hashlib.file_digest(stream, "sha256").hexdigest()
+            if tree is None or tree not in path.parents:
+                result = hashlib.file_digest(stream, "sha256").hexdigest()
+            else:
+                data = stream.read()
+                check_placeholders(data.decode("utf-8", "surrogateescape"), tree_names)
+                result = hashlib.sha256(data).hexdigest()
     after = path.lstat()
     need(os.path.samestat(before, after) and before.st_ctime_ns == after.st_ctime_ns
          and before.st_mtime_ns == after.st_mtime_ns and before.st_size == after.st_size, MATERIALS)
@@ -70,21 +113,29 @@ def configuration_frame(config, mounts, image):
             need(dest != jar and dest not in jar.parents and jar not in dest.parents, MATERIALS)
         destinations.add(dest)
     need(all(destinations.isdisjoint(dest.parents) for dest in destinations), MATERIALS)
-    return dict(Image=image, Env=list(env), WorkingDir=config["WorkingDir"], User=config["User"],
+    effective = released_environment(env)
+    check_inputs(config, effective, mounts)
+    return dict(Image=image, Env=effective, WorkingDir=config["WorkingDir"], User=config["User"],
                 Mounts=sorted(mounts, key=lambda mount: mount["Destination"]))
 
 
 def material_frame(config, mounts, image, harness_sha, *, root=None):
     frame = configuration_frame(config, mounts, image)
     contents = {}
+    imports = dict(entry.split("=", 1) for entry in frame["Env"]).get("SPRING_CONFIG_IMPORT", "")
+    tree = channel_source(imports, True, mounts, material_check) if imports.startswith("configtree:") else None
+    names = allowed_names(frame["Env"])
     for mount in frame["Mounts"]:
         dest = mount["Destination"]
-        contents[dest] = content_identity(Path(mount["Source"]))
+        source = Path(mount["Source"])
+        contents[dest] = content_identity(source, tree=tree, tree_names=names)
         if root is not None:
             # Docker inspect alone cannot detect an old inode retained by a bind.
             live = root.joinpath(*PurePosixPath(dest).parts[1:])
             need(content_identity(live) == contents[dest], MATERIALS)
-    return {"frame": frame, "harnessSha256": harness_sha, "contents": contents}
+    return {"policy": INPUT_POLICY, "dockerEnv": list(config["Env"]), "frame": frame,
+            "entrypoint": config.get("Entrypoint"), "cmd": config.get("Cmd"),
+            "harnessSha256": harness_sha, "contents": contents}
 
 
 def materials(config, mounts, image, harness_sha, *, root=None):
@@ -101,15 +152,19 @@ def readonly_mount(mount):
     return spec
 
 
-def calculator_request(runtime, harness):
+def calculator_request(runtime, harness, *, inputs_only=False, gated=False):
     frame = dict(runtime)
     jar = "/" + HARNESS
     bindings = [readonly_mount(m) for m in frame.pop("Mounts")]
     bindings.append(dict(Type="bind", Source=str(harness), Target=jar, ReadOnly=True))
     # Engine JSON preserves even multiline ENV and never exposes it in argv.
-    return dict(frame, Entrypoint=["java"], Cmd=[
+    # Use the image's own /bin/sh for gated launches (e.g. PWD and export
+    # handling). No wait or signal in the isolated calculator.
+    entry = [*RELEASED_ENTRY, "java"] if gated else ["java"]
+    return dict(frame, Entrypoint=entry, Cmd=[
         "-XX:MaxRAMPercentage=75", "-Dloader.path=" + jar,
-        "-Dloader.main=it.comune.trieste.ouf.semantic.adapters.discovery.DiscoveryDigest",
+        "-Dloader.main=it.comune.trieste.ouf.semantic.adapters.discovery.DiscoveryDigest"
+        + ("$Inputs" if inputs_only else ""),
         "-cp", "/app/application.jar", "org.springframework.boot.loader.launch.PropertiesLauncher"],
         HostConfig=dict(NetworkMode="none", ReadonlyRootfs=True, CapDrop=["ALL"],
                         SecurityOpt=["no-new-privileges"], LogConfig={"Type": "none"}, Mounts=bindings))
@@ -136,11 +191,11 @@ def check_calculator(doc, request, runtime, harness):
     need(actual == expected, CALCULATOR)
 
 
-def calculate(socket, image, harness, config, mounts):
+def calculate(socket, image, harness, config, mounts, *, inputs_only=False):
     """Only START the checked, local image ID. Attach without retaining Java logs."""
     need(re.fullmatch(r"sha256:[0-9a-f]{64}", image) and harness.is_absolute(), CALCULATOR)
     runtime = configuration_frame(config, mounts, image)
-    request = calculator_request(runtime, harness)
+    request = calculator_request(runtime, harness, inputs_only=inputs_only, gated=config.get("Entrypoint") == ENTRY)
     engine = Docker({"dockerSocket": socket})
     try:
         created = engine.api("POST", "/containers/create", request)
@@ -156,8 +211,17 @@ def calculate(socket, image, harness, config, mounts):
             engine.api("DELETE", "/containers/" + cid + "?force=1&v=1")
     except (EngineHeld, OSError, subprocess.TimeoutExpired, KeyError, TypeError, ValueError):
         raise Held(CALCULATOR) from None
-    lines = [line for line in result.stdout.splitlines() if line.startswith(b"D144=")]
-    need(result.returncode == 0 and len(lines) == 1 and re.fullmatch(rb"D144=[0-9a-f]{64}", lines[0]), CALCULATOR)
+    output = result.stdout.splitlines()
+    need(b"D144-DENIED" not in output, MATERIALS)
+    need(result.returncode == 0 and output.count(b"D144-CLOSED") == 1, CALCULATOR)
+    allowed = {b"D144-REF=" + hashlib.sha256(name.encode()).hexdigest().encode()
+               for name in allowed_names(runtime["Env"])}
+    need(all(line in allowed for line in output if line.startswith(b"D144-REF=")), MATERIALS)
+    lines = [line for line in output if line.startswith(b"D144=")]
+    if inputs_only:
+        need(not lines, CALCULATOR)
+        return
+    need(len(lines) == 1 and re.fullmatch(rb"D144=[0-9a-f]{64}", lines[0]), CALCULATOR)
     return lines[0][5:].decode("ascii")
 
 
@@ -186,6 +250,9 @@ def reviewed_calculations(cfg, frame):
                 projected = dict(inputs, frame=dict(inputs["frame"], Image=image))
                 need(digest(projected) == profile["targetMaterialsSha256"], MATERIALS)
             need(hashlib.sha256(row_bytes(harness, need, private=False)).hexdigest() == pin, CALCULATOR)
+            if runtime_image != image:
+                # The #88 projection cannot attest to the embedded #85 profile files.
+                calculate(cfg["socket"], runtime_image, harness, config, mounts, inputs_only=True)
             local = calculate(cfg["socket"], image, harness, config, mounts)
             need(local == profile[side + "Digest"], CALCULATOR)
             need(sha == materials(config, mounts, runtime_image, pin)
