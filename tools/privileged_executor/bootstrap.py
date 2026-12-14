@@ -1,4 +1,5 @@
 """Initial A2 policy, installed without the full executor or its dependencies."""
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -7,6 +8,7 @@ import re
 import stat
 import subprocess
 import sys
+import time
 
 
 CONTRACT = "ouf.a2-initial.v1"
@@ -178,7 +180,7 @@ def entrypoint(root, config_sha, preconditions_sha):
         sys.exit("INITIAL_REQUEST_DENIED")
 
 
-def plan(inst, profile, source, raw):
+def inspect_target(inst, profile, source, raw):
     cfg = decode(raw)
     facts = observe(cfg, inst.ROOT, inst.ENTRY)
     require(Path(cfg["paths"]["rootClone"]) == inst.REPO, "CHECKOUT_PATH_DRIFT", "$.paths.rootClone")
@@ -198,19 +200,29 @@ def plan(inst, profile, source, raw):
         inst.ENTRY: (b"#!/usr/bin/python3 -I\n" + source + call.encode(), 0o755),
         inst.RULE: (f'{cfg["runnerAccount"]} ALL=(root) NOPASSWD: NOSETENV: {inst.ENTRY} ""\n'.encode(), 0o440),
     }
-    spec = inventory(inst, files)
+    root, spec, closed = inventory(inst, files)
     details = {**{k: cfg[k] for k in (*IDENTITY, *PINS, "deployCommit", "runnerName")},
                "step": "06", "operation": "a2-initial", "phase": "plan", "status": "PLANNED",
                "preconditionsSha256": preconditions_sha, "configSha256": sha(config),
-               "operations": list(OPERATIONS), "files": spec}
-    return files, {**details, "planSha256": sha(canonical(details))}
+               "operations": list(OPERATIONS), "root": root, "files": spec}
+    return files, details, Path(cfg["paths"]["journal"]), closed
 
 
 def inventory(inst, files):
     # Never adopt, update, repair or downgrade another installation in this phase.
-    if os.path.lexists(inst.ROOT):
+    closed = set()
+    try:
+        info = inst.ROOT.lstat()
+    except FileNotFoundError:
+        before = None
+    else:
         private_dir(inst.ROOT, 0)
-        require(set(inst.ROOT.iterdir()) <= set(files), "INITIAL_ROOT_OCCUPIED")
+        closed = {p.name for p in inst.ROOT.iterdir() if p not in files}
+        require(all(re.fullmatch(r"a2-initial-[0-9]{8,}\.closed\.json", name)
+                    for name in closed), "INITIAL_ROOT_OCCUPIED")
+        before = {"uid": info.st_uid, "mode": oct(stat.S_IMODE(info.st_mode))}
+    root = {"path": str(inst.ROOT), "action": "unchanged" if before else "create",
+            "before": before, "after": {"uid": 0, "mode": "0o700"}}
     spec = {}
     for path, (data, mode) in files.items():
         exists = inst.existing(path)
@@ -221,29 +233,167 @@ def inventory(inst, files):
         spec[str(path)] = {"action": "unchanged" if exists else "create",
                            "before": after if exists else None, "after": after}
     require(len({row["action"] for row in spec.values()}) == 1, "INITIAL_PARTIAL_INSTALL")
-    return spec
+    return root, spec, closed
+
+
+RECONCILE = "INITIAL_RECONCILIATION_REQUIRED"
+
+
+def private_record(path, code):
+    try:
+        info = path.lstat()
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and info.st_nlink == 1
+                and stat.S_IMODE(info.st_mode) == 0o600, code)
+        raw = path.read_bytes()
+        record = decode(raw)
+        require(isinstance(record, dict) and canonical(record) == raw, code)
+        return record
+    except (OSError, ValueError, RecursionError):
+        raise Invalid(code, "$.paths.journal") from None
+
+
+def verify_review(review, proposed, code):
+    bindings = ("hostId", "deployCommit", "planSha256")
+    job = ("runId", "runAttempt", "jobId")
+    require(isinstance(review, dict) and set(review) == {
+                "contract", "decision", "reviewRef", *bindings, *job}
+            and review["contract"] == "ouf.a2-initial-review.v1"
+            and review["decision"] == "APPROVED"
+            and all(review[k] == proposed[k] for k in bindings)
+            and all(type(review[k]) is int and review[k] > 0 for k in job)
+            and isinstance(review["reviewRef"], str)
+            and re.fullmatch(r"ref:[A-Za-z0-9][A-Za-z0-9_.-]*(?:/[A-Za-z0-9][A-Za-z0-9_.-]*)*",
+                             review["reviewRef"]), code, "$.review")
+
+
+def append_record(inst, path, record):
+    # Exclusive creation preserves even a torn record for reconciliation.
+    private_dir(path.parent, 0)
+    raw = canonical(record)
+    with path.open("xb") as stream:
+        os.fchmod(stream.fileno(), 0o600)
+        stream.write(raw)
+        stream.flush()
+        os.fsync(stream.fileno())
+    inst.sync_dir(path.parent)
+    require(canonical(private_record(path, RECONCILE)) == raw, RECONCILE)
+
+
+def bind_attempt(details, attempt, previous):
+    body = {**details, "attempt": attempt}
+    if previous:
+        body["previousReceiptSha256"] = previous
+    return {**body, "planSha256": sha(canonical(body))}
+
+
+def utc_timestamp(value):
+    # fromisoformat alone accepts naive dates and arbitrary separators.
+    require(isinstance(value, str) and re.fullmatch(
+        r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:Z|\+00:00)",
+        value), RECONCILE)
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        raise Invalid(RECONCILE, "$.paths.journal") from None
+
+
+def closure(attempt, digest):
+    return {"attempt": attempt, "receiptSha256": digest}
+
+
+def outcome(intent, finished, elapsed, verified):
+    approved = intent["plan"]
+    evidence = {k: v for k, v in approved.items() if k not in ("files", "root", "phase", "status")}
+    review = intent["review"]
+    evidence.update({k: review[k] for k in ("reviewRef", "runId", "runAttempt", "jobId")})
+    evidence.update(phase="apply", intentSha256=sha(canonical(intent)),
+                    startedAt=intent["startedAt"], finishedAt=finished, durationMs=elapsed)
+    if verified:
+        evidence.update(readback="VERIFIED", status="UNCHANGED" if approved["attempt"] > 1 else "VERIFIED")
+    else:
+        evidence.update(status="UNCERTAIN", reasonCode=RECONCILE)
+    return evidence
+
+
+def plan(inst, profile, source, raw):
+    files, details, journal, closed = inspect_target(inst, profile, source, raw)
+    records = {p.name for p in journal.iterdir() if p.name.startswith("a2-initial-")}
+    unchanged = all(row["action"] == "unchanged" for row in details["files"].values())
+    require(unchanged == bool(records), RECONCILE)
+    previous = None
+    attempt = 1
+    while records or closed:
+        stem = f"a2-initial-{attempt:08d}"
+        names = {stem + ".intent.json", stem + ".result.json"}
+        seal = stem + ".closed.json"
+        require(names <= records and seal in closed, RECONCILE)
+        records -= names
+        closed.remove(seal)
+        intent = private_record(journal / (stem + ".intent.json"), RECONCILE)
+        result = private_record(journal / (stem + ".result.json"), RECONCILE)
+        require(set(intent) == {"plan", "review", "startedAt"}
+                and utc_timestamp(intent["startedAt"]) <= utc_timestamp(result.get("finishedAt"))
+                and type(result.get("durationMs")) is int and result["durationMs"] >= 0, RECONCILE)
+        # Reconstruct the approved plan from today's verified target. Only the
+        # first attempt could have created files, with or without an empty root.
+        candidates = [details]
+        if attempt == 1:
+            created = {path: dict(row, action="create", before=None)
+                       for path, row in details["files"].items()}
+            candidates = [dict(details, files=created, root=root) for root in
+                          (details["root"], dict(details["root"], action="create", before=None))]
+        require(any(canonical(intent["plan"]) == canonical(bind_attempt(candidate, attempt, previous))
+                    for candidate in candidates), RECONCILE)
+        verify_review(intent["review"], intent["plan"], RECONCILE)
+        expected = outcome(intent, result["finishedAt"], result["durationMs"], True)
+        require(canonical(expected) == canonical(result), RECONCILE)
+        previous = sha(canonical(result))
+        require(canonical(private_record(inst.ROOT / seal, RECONCILE))
+                == canonical(closure(attempt, previous)), RECONCILE)
+        attempt += 1
+    return files, bind_attempt(details, attempt, previous), journal
 
 
 def run(inst, args, source, raw):
     require(args.mode in ("plan", "apply"), "INSTALL_ARGUMENTS_REQUIRED")
-    _, proposed = plan(inst, args.profile, source, raw)
+    _, proposed, _ = plan(inst, args.profile, source, raw)
     if args.mode == "plan":
         print(canonical(proposed).decode())
         return
     require(args.plan_sha256 == proposed["planSha256"], "INSTALL_PLAN_DRIFT", "$.planSha256")
     with inst.installation_lock(nonblocking=True):
         current, raw = inst.inspect(args.profile, initial=True)
-        files, approved = plan(inst, args.profile, current, raw)
+        files, approved, journal = plan(inst, args.profile, current, raw)
         require(approved == proposed and approved["planSha256"] == args.plan_sha256,
                 "INSTALL_PLAN_DRIFT", "$.planSha256")
 
         def readback(target):
             final_source, final_raw = inst.inspect(args.profile, initial=True)
-            actual, result = plan(inst, args.profile, final_source, final_raw)
-            require(actual == target, "INITIAL_INSTALL_DRIFT")
+            actual, result, _, closed = inspect_target(inst, args.profile, final_source, final_raw)
+            require(closed == {f"a2-initial-{n:08d}.closed.json"
+                               for n in range(1, approved["attempt"])}, RECONCILE)
+            require(actual == target and result["root"]["action"] == "unchanged", "INITIAL_INSTALL_DRIFT")
             return result["files"]
 
-        inst.install(files, approved["files"], directories=(inst.ROOT,), readback=readback)
-    # Native evidence for the seed owner. Job, review and attempt belong to that owner.
-    evidence = {k: v for k, v in approved.items() if k not in ("files", "phase", "status")}
-    print(canonical({**evidence, "phase": "apply", "readback": "VERIFIED"}).decode())
+        review = private_record(journal / f"a2-review-{args.plan_sha256}.json", "INITIAL_REVIEW_REQUIRED")
+        verify_review(review, approved, "INITIAL_REVIEW_INVALID")
+        stem = f"a2-initial-{approved['attempt']:08d}"
+        start = time.monotonic_ns()
+        started = datetime.now(timezone.utc)
+        intent = {"plan": approved, "review": review, "startedAt": started.isoformat()}
+        append_record(inst, journal / (stem + ".intent.json"), intent)
+        verified = False
+        try:
+            inst.install(files, approved["files"], directories=(inst.ROOT,), readback=readback,
+                         root_action=approved["root"]["action"])
+            verified = True
+        finally:
+            finished = datetime.now(timezone.utc)
+            result = outcome(intent, finished.isoformat(),
+                             (time.monotonic_ns() - start) // 1_000_000, verified and finished >= started)
+            append_record(inst, journal / (stem + ".result.json"), result)
+        require(result["status"] != "UNCERTAIN", RECONCILE)
+        # The next plan must also prove the tail, even after journal loss.
+        append_record(inst, inst.ROOT / (stem + ".closed.json"),
+                      closure(approved["attempt"], sha(canonical(result))))
+    print(canonical(result).decode())
