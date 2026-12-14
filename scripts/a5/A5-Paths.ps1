@@ -22,9 +22,16 @@ function Get-A5SeedProjection {
 
     $compiler = Join-Path $PSScriptRoot 'installer-seed.py'
     $exe = (Get-Command -Name $Python -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
-    $json = & $exe -I -B $compiler $Context $Digest $HostId 2>$null
-    if ($LASTEXITCODE -ne 0 -or -not $json) { throw 'Seed input rejected.' }
-    $json | ConvertFrom-Json
+    $json = & {
+        # Windows PowerShell 5.1 can turn redirected native stderr into a
+        # terminating error under Stop, before we can check the exit code.
+        $ErrorActionPreference = 'Continue'
+        & $exe -I -B $compiler $Context $Digest $HostId 2>$null
+        if ($LASTEXITCODE -ne 0) { throw 'Seed input rejected.' }
+    }
+    if ($json -isnot [string] -or [string]::IsNullOrWhiteSpace($json)) { throw 'Seed input rejected.' }
+    try { ConvertFrom-Json -InputObject $json -ErrorAction Stop }
+    catch { throw 'Seed input rejected.' }
 }
 
 function Write-A5Text {

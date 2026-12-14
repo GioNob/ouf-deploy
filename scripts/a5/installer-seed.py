@@ -21,6 +21,9 @@ from tools.site_profile.generate import build, canonical, _json
 from tools.site_profile.runner import binding as runner_binding
 
 
+GITHUB_TOKEN = re.compile(rb"(?:gh[pousr]|github_pat)_[A-Za-z0-9_]{36}")
+
+
 def require(ok):
     if not ok:
         raise ValueError("SEED_BINDING")
@@ -43,6 +46,8 @@ def validate(binding, policy, cfg):
            "containerdUrl containerdSha256")
     b = binding
     require(not any(inline_secret(value) for value in b.values() if isinstance(value, str)))
+    # Include nested profile paths and tokens embedded in otherwise valid names or URLs.
+    require(not GITHUB_TOKEN.search(canonical([b, cfg])))
     require(b["hostId"] == cfg["hostId"] and b["seedRef"] == cfg["seedRef"])
     require(b["networkAuthorized"] is True and b["protected"] is True)
     for k in ("validFrom", "validUntil", "sshPort", "environmentId", "reviewerId"):

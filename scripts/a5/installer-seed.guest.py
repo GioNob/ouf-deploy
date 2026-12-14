@@ -315,6 +315,13 @@ def verify_result(cfg, plan, receipt, result):
         published = private_record(journal / f"a2-review-{plan['planSha256']}.json")
         intent = private_record(journal / "a2-initial-00000001.intent.json")
         observed = private_record(journal / "a2-initial-00000001.result.json")
+        # A2 seals the attempt outside the journal, under the root pinned by validate_plan.
+        root = Path(plan["root"]["path"])
+        private_journal(root)
+        closed = private_record(root / "a2-initial-00000001.closed.json")
+        check(canonical(closed) == canonical({"attempt": plan["attempt"],
+                                              "receiptSha256": digest(canonical(observed))}),
+              "SEED_UNCERTAIN")
         check(canonical(published) == canonical(receipt)
               and canonical(intent) == canonical({"plan": plan, "review": receipt,
                                                    "startedAt": result["startedAt"]})
@@ -434,12 +441,12 @@ def execute(mode, raw=b""):
         proof = review(seed, planned, raw)
         intent = {"reviewProof": proof, "previousReceiptSha256": digest(canonical(planned))}
         record("intent.json", intent)
-        check(canonical(read("intent.json")) == canonical(intent), "SEED_UNCERTAIN")
-        receipt = publish_review(cfg, plan, proof)
-        result = native(seed, "apply", plan["planSha256"])
-        verify_result(cfg, plan, receipt, result)
-        final = final_record(intent, receipt, result)
         with after_intent():
+            check(canonical(read("intent.json")) == canonical(intent), "SEED_UNCERTAIN")
+            receipt = publish_review(cfg, plan, proof)
+            result = native(seed, "apply", plan["planSha256"])
+            verify_result(cfg, plan, receipt, result)
+            final = final_record(intent, receipt, result)
             check(canonical(read("intent.json")) == canonical(intent), "SEED_UNCERTAIN")
             record("verified.json", final)
             check(canonical(read("verified.json")) == canonical(final), "SEED_UNCERTAIN")

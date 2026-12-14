@@ -67,8 +67,20 @@ if ($GuestIpAddress -and $GuestIpAddress.AddressFamily -ne [Net.Sockets.AddressF
 }
 $run = Get-A5RunPath -Root $RunRoot -Name $VmName
 if (Test-Path -LiteralPath $run) { throw 'A VM workspace already exists for this name.' }
-$image = (Get-Item -LiteralPath $ImagePath).FullName
-if ((Get-FileHash -LiteralPath $image -Algorithm SHA512).Hash -ne $ExpectedSha512) {
+# Windows PowerShell 5.1 can expose the Utility cmdlets without the Get-FileHash function.
+$sha512 = [Security.Cryptography.SHA512]::Create()
+$imageStream = $null
+try {
+    $image = (Get-Item -LiteralPath $ImagePath).FullName
+    $imageStream = [IO.File]::OpenRead($image)
+    $actualSha512 = [BitConverter]::ToString($sha512.ComputeHash($imageStream)).Replace('-', '')
+} catch {
+    throw 'Cannot read the qcow2 image for verification.'
+} finally {
+    if ($null -ne $imageStream) { $imageStream.Dispose() }
+    $sha512.Dispose()
+}
+if ($actualSha512 -ne $ExpectedSha512) {
     throw 'The qcow2 SHA-512 does not match the independently supplied digest.'
 }
 $id = [guid]::NewGuid().ToString('N')
