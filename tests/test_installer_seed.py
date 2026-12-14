@@ -10,13 +10,14 @@ import os
 from pathlib import Path
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from site_profile_fixture import approved, c4_bytes, facts_by_host, sha, v1, v2, v3
 
@@ -307,6 +308,192 @@ class Projection(unittest.TestCase):
         self.assertNotIn(b"SYNTHETIC", run.stderr)
 
 
+LINK_DNS = b"Link 2 (uplink): 192.0.2.53\n"
+
+
+def dns_rr(address, owner=b"\xc0\x0c", kind=1):
+    data = ipaddress.IPv4Address(address).packed if kind == 1 else b"\x05alias\x07invalid\0"
+    return owner + struct.pack("!HHIH", kind, 1, 60, len(data)) + data
+
+
+def dns_reply(query, *answers, flags=0x8180):
+    return (query[:2] + struct.pack("!5H", flags, 1, len(answers), 0, 0)
+            + query[12:] + b"".join(answers))
+
+
+def dns_socket(test, reply):
+    """Connected datagrams and length-prefixed streams, with fragmented TCP reads."""
+    factory = test.enterContext(patch.object(socket, "socket"))
+    connections = []
+
+    def connect(family, kind):
+        test.assertEqual(family, socket.AF_INET)
+        sock = MagicMock()
+        sock.__enter__.return_value = sock
+        connections.append(sock)
+        stream = kind == socket.SOCK_STREAM
+        pending = bytearray()
+
+        def send(data):
+            if stream:
+                test.assertEqual(int.from_bytes(data[:2], "big"), len(data) - 2)
+                data = data[2:]
+            response = reply(data, stream)
+            if stream:
+                pending.extend(struct.pack("!H", len(response)))
+            pending.extend(response)
+
+        def receive(size):
+            count = min(3, size) if stream else size
+            chunk = bytes(pending[:count])
+            del pending[:count]
+            return chunk
+
+        sock.sendall.side_effect = send
+        sock.recv.side_effect = receive
+        return sock
+
+    factory.side_effect = connect
+    return connections
+
+
+class DirectDNS(unittest.TestCase):
+    def setUp(self):
+        self.run = self.enterContext(patch.object(guest, "run", return_value=LINK_DNS))
+        self.file = self.enterContext(patch.object(Path, "read_text", autospec=True, side_effect=FileNotFoundError))
+        self.enterContext(patch.object(socket, "getaddrinfo", side_effect=AssertionError))
+        self.address = "192.0.2.1"
+        self.good = dns_rr(self.address)
+        self.reply = lambda query, tcp: dns_reply(query, self.good)
+        self.connections = dns_socket(self, lambda query, tcp: self.reply(query, tcp))
+
+    def check_dns(self):
+        guest.check_dns("node.invalid", self.address, "uplink", 7)
+
+    def test_numeric_server_and_direct_question_without_nss_or_resolved_query(self):
+        self.check_dns()
+        self.run.assert_called_once()
+        self.assertEqual(self.run.call_args.args, ("resolvectl", "dns", "uplink"))
+        self.file.assert_not_called()
+        sock, = self.connections
+        sock.connect.assert_called_once_with(("192.0.2.53", 53))
+        question, = sock.sendall.call_args.args
+        self.assertEqual(question[2:], struct.pack("!5H", 0x0100, 1, 0, 0, 0)
+                         + b"\x04node\x07invalid\0\0\1\0\1")
+
+    def test_exact_address_set_and_owner(self):
+        for records in ((self.good, self.good), (dns_rr(self.address, b"\x04NODE\xc0\x11"),)):
+            self.reply = lambda q, tcp: dns_reply(q, *records)
+            self.check_dns()
+        other = dns_rr("192.0.2.2")
+        for records in ((), (other,), (self.good, other), (dns_rr(None, kind=5), self.good),
+                        (dns_rr(self.address, b"\x05other\x07invalid\0"),)):
+            self.reply = lambda q, tcp: dns_reply(q, *records)
+            with self.subTest(records=records), self.assertRaisesRegex(guest.Held, "^SEED_DNS$"):
+                self.check_dns()
+
+    def test_invalid_header_question_compression_and_lengths(self):
+        for alter in (lambda q: dns_reply(q, self.good, flags=0x8183),
+                      lambda q: dns_reply(q, self.good, flags=0x0100),
+                      lambda q: dns_reply(bytes([q[0] ^ 1]) + q[1:], self.good),
+                      lambda q: dns_reply(q.replace(b"node", b"else"), self.good),
+                      lambda q: dns_reply(q[:-3] + b"\x1c\0\1", self.good),
+                      lambda q: dns_reply(q, dns_rr(self.address, bytes([192, len(q)]))),
+                      lambda q: dns_reply(q, dns_rr(self.address, b"\xff\xff")),
+                      lambda q: dns_reply(q, self.good)[:-1],
+                      lambda q: dns_reply(q, self.good) + b"x",
+                      lambda q: b"\0"):
+            self.reply = lambda q, tcp: alter(q)
+            with self.subTest(line=alter.__code__.co_firstlineno), self.assertRaisesRegex(guest.Held, "^SEED_DNS$"):
+                self.check_dns()
+
+    def test_truncated_udp_retries_same_question_over_tcp(self):
+        self.reply = lambda q, tcp: dns_reply(q, self.good) if tcp else dns_reply(q, flags=0x8380)
+        self.check_dns()
+        udp, tcp = self.connections
+        self.assertEqual(udp.connect.call_args, tcp.connect.call_args)
+        self.assertEqual(udp.sendall.call_args.args[0], tcp.sendall.call_args.args[0][2:])
+        self.reply = lambda q, tcp: dns_reply(q, flags=0x8380)
+        with self.assertRaisesRegex(guest.Held, "^SEED_DNS$"):
+            self.check_dns()
+
+    def test_missing_servers_or_only_loopback(self):
+        for raw in (b"", b"Link 2 (uplink):", b"Link 2 (uplink): invalid 127.0.0.53 127.0.0.1 ::1",
+                    b"Link 2 (uplink): ::ffff:127.0.0.1", FileNotFoundError()):
+            self.run.side_effect = [raw]
+            with self.subTest(raw=raw), self.assertRaisesRegex(guest.Held, "^SEED_DNS_UNAVAILABLE$"):
+                self.check_dns()
+        self.assertFalse(self.connections)
+
+    def test_fallback_only_numeric_non_loopback_nameservers(self):
+        self.run.side_effect = subprocess.CalledProcessError(1, "resolvectl")
+        self.file.side_effect = None
+        self.file.return_value = "nameserver 127.0.0.53\nsearch site.invalid\nnameserver 192.0.2.54 # uplink\n"
+        self.check_dns()
+        self.assertEqual(self.file.call_args.args[0], Path("/run/systemd/resolve/resolv.conf"))
+        sock, = self.connections
+        sock.connect.assert_called_once_with(("192.0.2.54", 53))
+
+    def test_timeout_budget_and_failover(self):
+        self.run.return_value = b"Link 2 (uplink): 192.0.2.53 192.0.2.54 192.0.2.53"
+
+        def timeout(query, tcp):
+            raise TimeoutError
+
+        self.reply = timeout
+        with self.assertRaisesRegex(guest.Held, "^SEED_DNS_UNAVAILABLE$"):
+            self.check_dns()
+        self.assertEqual(len(self.connections), 2)
+        for sock in self.connections:
+            self.assertTrue(0 < sock.settimeout.call_args.args[0] <= 7)
+        self.reply = lambda q, tcp: timeout(q, tcp) if len(self.connections) == 3 else dns_reply(q, self.good)
+        self.check_dns()
+        self.connections[-1].connect.assert_called_once_with(("192.0.2.54", 53))
+
+    def test_bad_reply_stops_before_next_server(self):
+        self.run.return_value = b"Link 2 (uplink): 192.0.2.53 192.0.2.54"
+        self.reply = lambda q, tcp: dns_reply(q, dns_rr("192.0.2.2"))
+        with self.assertRaisesRegex(guest.Held, "^SEED_DNS$"):
+            self.check_dns()
+        self.assertEqual(len(self.connections), 1)
+
+    def test_server_discovery_and_tcp_share_monotonic_deadline(self):
+        now = 0
+
+        def discovery(*args, timeout):
+            nonlocal now
+            self.assertEqual(timeout, 7)
+            now += 2
+            return LINK_DNS
+
+        def answer(q, tcp):
+            nonlocal now
+            if tcp:
+                raise TimeoutError
+            now += 3
+            return dns_reply(q, flags=0x8380)
+
+        self.run.side_effect = discovery
+        self.reply = answer
+        with patch.object(guest.time, "monotonic", side_effect=lambda: now), \
+                self.assertRaisesRegex(guest.Held, "^SEED_DNS_UNAVAILABLE$"):
+            self.check_dns()
+        udp, tcp = self.connections
+        self.assertEqual(udp.settimeout.call_args_list[0].args, (5,))
+        self.assertEqual(tcp.settimeout.call_args_list[0].args, (2,))
+
+    def test_extended_dns_error_or_malformed_additional_record(self):
+        for extra in (b"\0" + struct.pack("!HHIH", 41, 4096, 1 << 24, 0),
+                      b"\0" + struct.pack("!HHIH", 1, 1, 60, 1) + b"x"):
+            def reply(q, tcp):
+                packet = dns_reply(q, self.good)
+                return packet[:10] + b"\0\1" + packet[12:] + extra
+
+            self.reply = reply
+            with self.subTest(extra=extra), self.assertRaisesRegex(guest.Held, "^SEED_DNS$"):
+                self.check_dns()
+
+
 class Observations(unittest.TestCase):
     def setUp(self):
         self.root = root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
@@ -324,11 +511,13 @@ class Observations(unittest.TestCase):
         addr = c4_bytes([{"ifname": "uplink", "address": cfg["macAddress"],
                           "addr_info": [{"local": cfg["address"], "prefixlen": 24}]}])
         cmd = self.enterContext(patch.object(guest, "run"))
+        self.enterContext(patch.object(Path, "read_text", side_effect=FileNotFoundError))
+        self.enterContext(patch.object(socket, "socket", side_effect=AssertionError))
         for responses, code in (([b"yes", b"[]"], "NETWORK"),
-                                ([b"yes", addr, addr, b""], "DNS"),
+                                ([b"yes", addr, addr, b""], "DNS_UNAVAILABLE"),
                                 ([b"yes", addr, addr, FileNotFoundError()], "DNS_UNAVAILABLE"),
                                 ([b"yes", addr, addr, subprocess.CalledProcessError(1, "resolvectl")], "DNS_UNAVAILABLE"),
-                                ([b"yes", addr, addr, b"invalid"], "DNS")):
+                                ([b"yes", addr, addr, b"invalid"], "DNS_UNAVAILABLE")):
             cmd.side_effect = responses
             with self.assertRaisesRegex(guest.Held, "^SEED_" + code + "$"):
                 guest.preflight(cfg)
@@ -343,13 +532,13 @@ class Observations(unittest.TestCase):
                                   uname=lambda: SimpleNamespace(nodename=cfg["initial"]["dnsName"]))
         self.enterContext(patch.object(guest, "os", os_stub))
         self.enterContext(patch.object(guest, "sys", SimpleNamespace(platform="linux", version_info=(3, 13, 1))))
+        subnet, internal = ipaddress.IPv4Network(cfg["cidr"]).subnets()
+        cfg["cidr"] = str(subnet)
         uplink = dict(ifname="uplink", address=cfg["macAddress"],
-                      addr_info=[dict(local=cfg["address"], prefixlen=24)])
-        subnet = ipaddress.IPv4Network(cfg["cidr"])
-        internal = ipaddress.IPv4Network((int(subnet.network_address) + 256, 24))
-        other = dict(ifname="other", addr_info=[dict(local=str(subnet[2]), prefixlen=25)])
+                      addr_info=[dict(local=cfg["address"], prefixlen=25)])
+        other = dict(ifname="other", addr_info=[dict(local=str(subnet[2]), prefixlen=26)])
         bridge = dict(ifname="docker0", linkinfo=dict(info_kind="bridge"),
-                      addr_info=[dict(local=str(internal[1]), prefixlen=24)])
+                      addr_info=[dict(local=str(internal[1]), prefixlen=25)])
         docker = dict(Name="bridge", Driver="bridge", Scope="local",
                       Options={"com.docker.network.bridge.name": "docker0",
                                "com.docker.network.bridge.default_bridge": "true"},
@@ -360,23 +549,18 @@ class Observations(unittest.TestCase):
             cmd.side_effect = [b"yes", c4_bytes([uplink, extra]), link]
             with self.subTest(boot=extra["ifname"]), self.assertRaisesRegex(guest.Held, "SEED_NETWORK"):
                 guest.preflight(cfg)
-        fqdn = cfg["initial"]["dnsName"]
-        answer = f"{fqdn}: {cfg['address']}  -- link: uplink\n".encode()
-        details = b"\n-- Information acquired via protocol DNS in 3ms.\n-- Data from: network\n"
-        mixed = answer + f"    {internal[1]}  -- link: docker0\n".encode()
+        good = dns_rr(cfg["address"])
+        dns_socket(self, lambda query, tcp: dns_reply(query, *answers))
         local = [(0, 0, 0, 0, (ip, 0)) for ip in (cfg["address"], str(internal[1]))]
         with patch.object(socket, "getaddrinfo", return_value=local) as nss:
             for saved, network in ((None, [c4_bytes([uplink]), link]),
                                    ("uplink", [c4_bytes([bridge, uplink]), link, c4_bytes([docker])])):
-                cmd.side_effect = [b"yes", *network, answer + details]
+                answers = [good]
+                cmd.side_effect = [b"yes", *network, LINK_DNS]
                 self.assertEqual(guest.preflight(cfg, saved), "uplink")
-                query = cmd.call_args.args
-                self.assertEqual(query[:3], ("resolvectl", "query", "-4"))
-                for option in ("--protocol=dns", "--synthesize=no", "--cache=no", fqdn):
-                    self.assertIn(option, query)
-                for bad in (mixed + details, answer + details.replace(b"network", b"local"),
-                            answer.replace(cfg["address"].encode(), str(subnet[2]).encode()) + details):
-                    cmd.side_effect = [b"yes", *network, bad]
+                self.assertEqual(cmd.call_args.args, ("resolvectl", "dns", "uplink"))
+                for answers in ([good, dns_rr(internal[1])], [dns_rr(subnet[2])]):
+                    cmd.side_effect = [b"yes", *network, LINK_DNS]
                     with self.assertRaisesRegex(guest.Held, "^SEED_DNS$"):
                         guest.preflight(cfg, saved)
             nss.assert_not_called()
@@ -389,10 +573,10 @@ class Observations(unittest.TestCase):
             cmd.side_effect = [b"yes", c4_bytes([bridge, uplink]), link, c4_bytes([invalid])]
             with self.assertRaisesRegex(guest.Held, "SEED_NETWORK"):
                 guest.preflight(cfg, "uplink")
-        for interfaces in ([uplink, other], [uplink, dict(other, addr_info=[dict(local=str(subnet[2]), prefixlen=24)])],
+        for interfaces in ([uplink, other], [uplink, dict(other, addr_info=[dict(local=str(subnet[2]), prefixlen=25)])],
                            [dict(uplink, ifname="other")], [uplink, dict(bridge, linkinfo={})],
                            [uplink, dict(bridge, ifname="br-extra")],
-                           [uplink, dict(bridge, addr_info=[dict(local=str(internal[2]), prefixlen=24)])],
+                           [uplink, dict(bridge, addr_info=[dict(local=str(internal[2]), prefixlen=25)])],
                            [uplink, bridge, other], [dict(uplink, addr_info=uplink["addr_info"] + other["addr_info"])]):
             cmd.side_effect = [b"yes", c4_bytes(interfaces), link, c4_bytes([docker])]
             with self.subTest(names=[i["ifname"] for i in interfaces]), self.assertRaisesRegex(guest.Held, "SEED_NETWORK"):
@@ -521,6 +705,7 @@ class Guest(unittest.TestCase):
         for name in ("preflight", "check_network", "prepare", "tools", "verify_clone", "cloud_ready", "run"):
             setattr(self, name, self.enterContext(patch.object(guest, name)))
         self.preflight.return_value = "uplink"
+        self.run.return_value = c4_bytes(dict(status="running", errors=[]))
         self.native = self.enterContext(patch.object(guest, "native", side_effect=self.invoke))
 
     def invoke(self, seed, mode, digest=None):
@@ -574,7 +759,39 @@ class Guest(unittest.TestCase):
                     guest.execute(mode, self.proof())
         self.assertEqual(self.native.call_count, 2)
 
-    def test_ntp_timeout_then_retry_without_reserving_or_replaying(self):
+    def test_boot_refuses_failed_cloud_before_preflight_or_writes(self):
+        for result in (c4_bytes(dict(status="error", errors=["synthetic"])),
+                       subprocess.CalledProcessError(1, "cloud-init"),
+                       c4_bytes(dict(status="done", errors=["synthetic"]))):
+            self.run.side_effect = [result]
+            with self.subTest(result=result), self.assertRaisesRegex(guest.Held, "^SEED_CLOUD$"):
+                guest.execute("boot")
+            self.assertEqual(self.run.call_args.args, ("cloud-init", "status", "--format", "json"))
+            self.preflight.assert_not_called()
+            self.assertFalse((self.root / "boot.json").exists())
+            self.prepare.assert_not_called()
+            self.native.assert_not_called()
+
+    def test_boot_during_runcmd_and_clean_reboot(self):
+        self.assertEqual(guest.execute("boot"), {"status": "AWAITING_REVIEW"})
+        self.run.assert_called_once_with("cloud-init", "status", "--format", "json")
+        self.run.return_value = c4_bytes(dict(status="done", errors=[]))
+        self.assertEqual(guest.execute("boot"), {"status": "AWAITING_REVIEW"})
+        self.prepare.assert_called_once()
+        self.cloud_ready.assert_not_called()
+
+    def test_ntp_timeout_then_cloud_error_blocks_manual_boot(self):
+        self.preflight.side_effect = guest.Held("SEED_TIME")
+        with self.assertRaisesRegex(guest.Held, "^SEED_TIME$"):
+            guest.execute("boot")
+        self.run.return_value = c4_bytes(dict(status="error", errors=["runcmd"]))
+        with self.assertRaisesRegex(guest.Held, "^SEED_CLOUD$"):
+            guest.execute("boot")
+        self.preflight.assert_called_once()
+        self.assertFalse((self.root / "boot.json").exists())
+        self.prepare.assert_not_called()
+
+    def test_ntp_budget_and_dns_in_boot_status_apply(self):
         self.cfg["timeSyncSeconds"] = 5
         (self.root / "seed.json").write_bytes(c4_bytes(self.cfg))
         self.preflight.side_effect = self.real_preflight
@@ -589,16 +806,20 @@ class Guest(unittest.TestCase):
             self.assertLessEqual(now, deadline)
 
         def query(*args, timeout=None, data=b""):
+            if args[0] == "cloud-init":
+                return c4_bytes(dict(status="running", errors=[]))
             if args[0] == "timedatectl":
                 self.assertGreater(timeout, 0)
                 self.assertEqual(timeout, deadline - now)
                 return b"yes" if sync_at is not None and now >= sync_at else b"no"
             if args[0] == "ssh-keygen":
                 return b""
-            self.assertEqual(args[0], "resolvectl")
-            return f"{self.initial['dnsName']}: {self.cfg['address']}\n\n-- Data from: network".encode()
+            self.assertEqual(args, ("resolvectl", "dns", "uplink"))
+            self.assertTrue(0 < timeout <= self.cfg["timeSyncSeconds"])
+            return LINK_DNS
 
         self.run.side_effect = query
+        sockets = dns_socket(self, lambda q, tcp: dns_reply(q, dns_rr(self.cfg["address"])))
         self.enterContext(patch.object(guest, "sys", SimpleNamespace(platform="linux", version_info=(3, 13, 1))))
         self.enterContext(patch.object(guest.os, "pidfd_open", return_value=7, create=True))
         self.enterContext(patch.object(guest.os, "close"))
@@ -608,7 +829,7 @@ class Guest(unittest.TestCase):
         self.enterContext(patch.object(guest.time, "monotonic", side_effect=lambda: now))
         self.enterContext(patch.object(guest.time, "sleep", side_effect=sleep))
         with self.assertRaisesRegex(guest.Held, "^SEED_TIME$"):
-            guest.execute("boot")
+            self.real_preflight(self.cfg)
         self.assertEqual(now, 5)
         self.assertFalse((self.root / "boot.json").exists())
         self.prepare.assert_not_called()
@@ -622,6 +843,7 @@ class Guest(unittest.TestCase):
         self.assertEqual(guest.execute("status")["uplink"], "uplink")
         self.assertEqual(guest.execute("apply", self.proof()), {"readback": "VERIFIED"})
         self.prepare.assert_called_once()
+        self.assertEqual(len(sockets), 3)
         self.assertEqual(sum(call.args[0] == "resolvectl" for call in self.run.call_args_list), 3)
 
     def test_v6_interrupted_plan_or_boot_never_reprepared(self):
