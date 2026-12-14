@@ -163,6 +163,9 @@ def _database(profile, hosts, mod, spec):
 
 def _restart(mod, spec, row, observed):
     ready = mod["readiness"]
+    # load_profile enforces these exclusions in addition to name().
+    require(not any(token in spec["container"].lower() for token in ("retained", "retired", "before-")),
+            "RESTART_REJECTED", MODULE + "container")
     try:
         restart.name(spec["container"])
         restart.integer(ready["port"], 65535)
@@ -226,8 +229,19 @@ def check(profile, active, hosts, manifest, observed, t2):
                 package = host["transport"][key]
                 require(package == manifest["packages"][key] and spec["ci"] == package["ci"],
                         "TRANSPORT_MISMATCH", "$.manifest.packages.*")
+                ci = package["ci"]
+                require(ci.get("manifestSchema") != contract.VERTICAL_MOCK_SCHEMA
+                        or package["module"] == "vertical-mock",
+                        "TRANSPORT_REJECTED", "$.manifest.packages.*.ci.manifestSchema")
+                # transport.select can default the prefix only for legacy Onboarding.
+                if "artifactPrefix" not in ci:
+                    require(package["module"] == "onboarding" and not ci.get("publisherFormat")
+                            and ci.get("manifestSchema") != contract.SEMANTIC_SCHEMA,
+                            "TRANSPORT_REJECTED", "$.manifest.packages.*.ci.artifactPrefix")
                 try:
                     transport.admitted_profile(package)
+                    if package["module"] in transport.PUBLISHER_RECEIPT_MODULES:
+                        transport.validate_transport_publisher(package)
                     if key in ready:
                         release = host["release"][key]
                         contract.validate_profile_options(release)
