@@ -94,7 +94,7 @@ APISIX_KEY_SOURCE_HUNKS = {
 
 # Sprint 04 task 08 changed bootstrap and the A2 mandate in place. Pin the
 # complete sources, including the earlier D-129 branches in mandate.py.
-RUNNER_SOURCE_REFERENCE = "7aac1550e9c8a5f85e0e7e89c44020976355ef4b"
+RUNNER_SOURCE_REFERENCE = "216833295763a4e810edc6e41e458181e42941fc"
 RUNNER_SOURCE_PATHS = frozenset({
     "scripts/bootstrap-runner.sh",
     "tools/privileged_executor/mandate.py",
