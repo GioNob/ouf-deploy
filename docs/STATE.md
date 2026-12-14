@@ -1,5 +1,12 @@
 # Stato corrente OUF
 
+14 dicembre 2026 · Task 91. [D-144](design/SEMANTIC_ROW_MODEL_SWITCHES.md#stato-sql-e-digest-locale-d-144)
+sostituisce i controlli remoti di D-141 con due letture SQL V33 e il
+calcolo isolato con #88. Solo verifica offline. Restano D-080 hosted
+88a/88b con confronto HTTP e ritorno urgente, qualifica PostgreSQL della
+transazione A2, pin del JAR e materiali del sito, rigenerazione e
+riqualifica del kit 46. Nessun cambio sul sito.
+
 14 dicembre 2026 · Task 90. [Drain discovery D-141](design/SEMANTIC_ROW_MODEL_SWITCHES.md#conferma-della-quiete-in-a2)
 verificato offline con il motore simulato per 45 → 46 → 47. A2 conferma
 la quiete V33 sotto lock durante l’apertura. Lasciare #85 su `ACTIVE/LEGACY`

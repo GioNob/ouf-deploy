@@ -1715,3 +1715,11 @@ per andata A e ritorno 47. A2 applica la [conferma V33](design/SEMANTIC_ROW_MODE
 nella transazione di apertura. Conservati doppio GET, stop della coorte,
 gate e attivazione prima del segnale. La prova D-080 con poller separato
 resta distinta. Nessuna prova su PostgreSQL o sul sito.
+
+## 14 dicembre 2026 · Task 91 · D-144
+
+Aggiornato il [contratto D-141](design/SEMANTIC_ROW_MODEL_SWITCHES.md#stato-sql-e-digest-locale-d-144).
+A2 osserva la vista V33 e vincola i digest locali del piano alle classi #88
+e ai materiali dei due lati. La fixture D-080 confronta la prova SQL e il
+calcolo con le osservazioni HTTP. Prove locali simulate. Restano qualifica
+hosted, transazione PostgreSQL reale, kit 46 e sito. Nessun effetto runtime.

@@ -32,8 +32,8 @@ from semantic_dns_policy import SEMANTIC_BINDING
 R3_WINDOW = {"schema": mandate.R3_WINDOW_SCHEMA, "opensAt": 100, "closesAt": 110}
 
 
-DRAIN = dict(maxSeconds=17, operationsTenant="fixture", capability="ouf.semantic.discovery.operations.read",
-             sourceHost="source.invalid", targetHost="target.invalid", sourceDigest="a"*64, targetDigest="a"*64,
+DRAIN = dict(maxSeconds=17, harnessSha256="7"*64, sourceMaterialsSha256="5"*64,
+             targetMaterialsSha256="5"*64, sourceDigest="a"*64, targetDigest="a"*64,
              v33Sha256="3"*64, v33Checksum=33)
 V33_PIN = dict(name="V33__discovery_frame.sql", sha256=DRAIN["v33Sha256"])
 
@@ -1556,6 +1556,24 @@ class Protocol(unittest.TestCase):
                     exec(compile(code, "intent", "exec"), {})
 
 
+def sql_frame(root, row):
+    """Simulate V33's immutable events from the one-shot journal in the replay."""
+    active = row["state"] == "ACTIVE"
+    initial = None if active else store.read(sorted(root.glob("*/discovery-begin.claim"))[-1])["initial"]
+    return dict({"beginDecision": initial and initial["decision"], "deadlineUs": None if active else 123,
+                 "urgentEvent": None}, **row)
+
+
+def sql_rows(root, *rows):
+    sequence = iter(rows)
+    def read_row(db, oid, deadline):
+        row = next(sequence)
+        if isinstance(row, Exception):
+            raise row
+        return sql_frame(root, row)
+    return patch.object(pipeline.discovery, "status", side_effect=read_row)
+
+
 class RoundTrip(unittest.TestCase):
     """Run the actual phase machine and disk journal against in-memory host boundaries."""
 
@@ -1737,30 +1755,92 @@ class RoundTrip(unittest.TestCase):
                                                  "V26__semantic_review_batch.sql"],
                         source_sequence=36)
 
-    def test_row_model_operations_read_requires_scoped_grant_and_uncached_https(self):
-        grant = dict(tenant=DRAIN["operationsTenant"], capability=row_rules.DISCOVERY_READ, accessToken="fixture")
-        with patch.object(pipeline.discovery, "row_bytes") as raw, patch(
-                "http.client.HTTPSConnection") as https:
-            response = https.return_value.getresponse.return_value
-            response.status = 200
-            response.getheader.side_effect = {"Cache-Control": "no-store", "Content-Type": "application/json"}.get
-            response.read.return_value = b'{"state":"DRAINED"}'
-            for bad in (dict(tenant="other"), dict(capability="other")):
-                raw.return_value = mandate.canonical({**grant, **bad})
-                with self.assertRaises(mandate.Held):
-                    pipeline.discovery.status(Path("fixture"), DRAIN, "target", None)
-            https.assert_not_called()
-            raw.return_value = mandate.canonical(grant)
-            self.assertEqual(pipeline.discovery.status(Path("fixture"), DRAIN, "target", None), {"state":"DRAINED"})
-            self.assertEqual(https.call_args.args, (DRAIN["targetHost"],))
-            call = https.return_value.request.call_args
-            self.assertEqual(call.args, ("GET", "/api/semantic/v1/operations/discovery/drain"))
-            self.assertEqual(call.kwargs["headers"]["Authorization"], "Bearer fixture")
-            for code, cache in ((403, "no-store"), (302, "no-store"), (200, "public")):
-                response.status = code
-                response.getheader.side_effect = {"Cache-Control": cache, "Content-Type": "application/json"}.get
-                with self.assertRaises(mandate.Held):
-                    pipeline.discovery.status(Path("fixture"), DRAIN, "source", None)
+    def test_discovery_calculator_uses_only_admitted_image_and_discovery_inputs(self):
+        image = "sha256:" + "3"*64
+        config = dict(WorkingDir="/app", Env=["OUF_SEM_DB_USER=excluded", "OUF_DISCOVERY_WORKER_FRAME_ID=reviewed"])
+        with tempfile.TemporaryDirectory() as folder, patch.object(subprocess, "run") as run:
+            jar = Path(folder) / "calc.jar"
+            run.return_value = SimpleNamespace(returncode=0, stdout=b"D144=" + b"a"*64 + b"\n")
+            self.assertEqual(pipeline.discovery.calculate(["docker"], image, jar, config, []), "a"*64)
+            args = run.call_args.args[0]
+            self.assertEqual(args[args.index("--network")+1], "none")
+            self.assertIn("--pull=never", args)
+            self.assertIn("--read-only", args)
+            self.assertIn(image, args)
+            self.assertNotIn("reviewed", " ".join(args))
+            self.assertEqual(run.call_args.kwargs["input"], b"OUF_DISCOVERY_WORKER_FRAME_ID=reviewed\n")
+            run.return_value.stdout *= 2
+            with self.assertRaises(mandate.Held):
+                pipeline.discovery.calculate(["docker"], image, jar, config, [])
+
+    def test_discovery_rejects_wrong_calculation_and_material_drift_on_cid(self):
+        d = pipeline.discovery
+        image = "sha256:" + "3"*64
+        ci = dict(imageId=image, pullRequest=88, sourceCommit="2f3c3a8187feb2ef8684a9899316082d991caef0")
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            tree = root / "bindings"
+            tree.mkdir()
+            leaf = tree / "ouf.semantic.discovery-worker.frame-id"
+            leaf.write_bytes(b"one")
+            config = dict(WorkingDir="/app", Env=["SPRING_CONFIG_IMPORT=configtree:/settings/"])
+            mounts = [dict(Source=str(tree), Destination="/settings", Type="bind", RW=False)]
+            pin = hashlib.sha256(b"harness").hexdigest()
+            sha = d.materials(config, mounts, image, pin)
+            profile = dict(DRAIN, harnessSha256=pin, sourceMaterialsSha256=sha, targetMaterialsSha256=sha)
+            model = dict(origin=45, targetImage=image, discoveryDrain=profile)
+            doc = dict(Id="cid", Image=image, Config=config, Mounts=mounts, State=dict(Pid=45))
+            plan = dict(template=doc, request=config, rowModel=model, successorImage=dict(ci=ci))
+            cfg = dict(socket="fixture", semanticT2Base=dict(releases={"45": dict(site=dict(path=str(root/"site")))}))
+            with patch.object(d, "row_bytes", return_value=b"harness"), patch.object(d, "calculate") as java:
+                java.return_value = "b"*64
+                with self.assertRaisesRegex(mandate.Held, "CALCULATION_HELD"):
+                    d.reviewed_calculations(cfg, plan)
+                java.return_value = "a"*64
+                plan["discoveryCalculations"] = d.reviewed_calculations(cfg, plan)
+                self.assertEqual(java.call_count, 2)  # equal A inputs share a single calculation
+            d.verify_materials(plan, "target", doc, "cid")
+            with self.assertRaisesRegex(mandate.Held, "MATERIALS_DRIFT"):
+                d.verify_materials(plan, "target", doc, "wrong")
+            with self.assertRaisesRegex(mandate.Held, "MATERIALS_DRIFT"):
+                d.verify_materials(plan, "target", dict(doc, Config=dict(config, Env=[])), "cid")
+            with patch.object(d, "content_identity", side_effect=["host", "stale-bind"]):
+                with self.assertRaisesRegex(mandate.Held, "MATERIALS_DRIFT"):
+                    d.verify_materials(plan, "target", doc, "cid", pid=45)
+            leaf.write_bytes(b"two")
+            with self.assertRaisesRegex(mandate.Held, "MATERIALS_DRIFT"):
+                d.verify_materials(plan, "target", doc, "cid")
+
+    def test_row_model_incoming_material_drift_prevents_activation(self):
+        def exercise(f):
+            def verify(plan, side, doc, cid, *, pid=None):
+                if pid is not None:
+                    self.assertEqual((side, cid), ("target", f.new))
+                    raise mandate.Held(pipeline.discovery.MATERIALS)
+            pipeline.discovery.verify_materials.side_effect = verify
+            with self.assertRaisesRegex(mandate.Held, "MATERIALS_DRIFT"):
+                f.scenario("105", "forward", 46, f.new, release_next=True)
+            f.db.guarded_commit.assert_called_once()
+            self.assertFalse((f.root / "105" / "discovery-activate.claim").exists())
+            pipeline.signal_once.assert_not_called()
+        self.round_trip(signed=True, migrations=[], source_sequence=45, exercise=exercise)
+
+    def test_row_model_sql_status_and_closed_profile(self):
+        db = Mock()
+        db.psql.return_value = {"state": "DRAIN_FAILED"}
+        self.assertEqual(pipeline.discovery.status(db, "17", 123), db.psql.return_value)
+        sql = db.psql.call_args.args[0]
+        self.assertEqual(db.psql.call_args.kwargs, {"observe": True, "deadline": 123})
+        for item in ("ouf_sem.discovery_drain_status s", "s.state", "s.deadline", "s.generation",
+                     "s.urgent", "f.configuration_digest", "b.decision_ref", "u.decision_ref", "='17'"):
+            self.assertIn(item, sql)
+        self.assertNotIn("f.state", sql)
+        for key in ("operationsTenant", "capability", "sourceHost", "targetHost", "other"):
+            with self.assertRaises(mandate.Held):
+                row_rules.drain_profile(dict(DRAIN, **{key: "x"}), mandate.need)
+        source = Path(pipeline.discovery.__file__).read_text()
+        for item in ("http.client", "operations-token.json", "sourceHost", "targetHost"):
+            self.assertNotIn(item, source)
 
     def test_row_model_return_before_issue_preserves_forward_drain(self):
         def exercise(f):
@@ -1895,34 +1975,34 @@ class RoundTrip(unittest.TestCase):
 
     def test_row_model_interrupted_poll_rejects_regressions_and_resumes_begun(self):
         def exercise(f):
-            active = dict(state="ACTIVE", generation=7, urgent=False, configurationDigest="a"*64)
+            active = dict(state="ACTIVE", generation=7, urgent=False, databaseConfigurationDigest="a"*64)
             polling = dict(active, state="DRAINING")
             drained = dict(active, state="DRAINED")
-            with patch.object(pipeline.discovery, "status", side_effect=[active, mandate.Held("HTTP_LOST")]):
-                with self.assertRaisesRegex(mandate.Held, "HTTP_LOST"):
+            with sql_rows(f.root, active, mandate.Held("SQL_LOST")):
+                with self.assertRaisesRegex(mandate.Held, "SQL_LOST"):
                     f.scenario("105", "forward", 46, f.new, release_next=True)
             # Resume a drain opened by the previous executor without replaying BEGIN.
             receipt = f.root / "105" / "discovery-begin.receipt"
             store.save(receipt, dict(store.read(receipt), result=dict(generation=7, state="DRAINING")), replace=True)
             for run, row in enumerate((active, dict(drained, generation=8), dict(drained, urgent=True),
-                                       dict(drained, configurationDigest="c"*64)), 106):
-                with patch.object(pipeline.discovery, "status", return_value=row), self.assertRaises(mandate.Held):
+                                       dict(drained, databaseConfigurationDigest="c"*64)), 106):
+                with sql_rows(f.root, row), self.assertRaises(mandate.Held):
                     f.scenario(str(run), "forward", 46, f.new, release_next=True)
             self.assertFalse(f.counts)
             f.db.guarded_commit.assert_called_once()
-            with patch.object(pipeline.discovery, "status", side_effect=[polling, drained, drained]), patch("time.sleep"):
+            with sql_rows(f.root, polling, drained, drained), patch("time.sleep"):
                 f.scenario("110", "forward", 46, f.new, release_next=True)
             self.assertEqual(f.db.guarded_commit.call_count, 2)
             self.assertIn(mandate.digest(store.read(f.root / "105" / "plan")), f.db.guarded_commit.call_args.args[0])
         self.round_trip(signed=True, migrations=[], source_sequence=45, exercise=exercise)
 
     def test_row_model_drain_quiet_without_worker_poll(self):
-        """V33 BEGIN only freezes admission. Neither control GET advances the frame."""
+        """V33 BEGIN only freezes admission. Neither SQL observation advances the frame."""
         def exercise(f):
             if returning:
-                initial = dict(state="ACTIVE", generation=0, urgent=False, configurationDigest=DRAIN["sourceDigest"])
+                initial = dict(state="ACTIVE", generation=0, urgent=False, databaseConfigurationDigest=DRAIN["sourceDigest"])
                 quiet = dict(initial, state="DRAINED")
-                with patch.object(pipeline.discovery, "status", side_effect=[initial, quiet, quiet]):
+                with sql_rows(f.root, initial, quiet, quiet):
                     f.scenario("105", "forward", 46, f.new, release_next=True)
             g = int(returning)
             source, target = ("target", "source") if returning else ("source", "target")
@@ -1932,14 +2012,15 @@ class RoundTrip(unittest.TestCase):
             offset = len(f.counts)
             reads = []
 
-            def observe(home, profile, side, deadline):
+            def observe(db, oid, deadline):
+                side = source if len(reads) < 2 else target
                 reads.append((side, state))
                 if side == source:
                     self.assertEqual(f.counts[offset:], [])
                 else:
                     self.assertEqual(f.counts[offset], ("stop", 45 + g))
                     self.assertEqual(f.counts[-1], ("start", 46 + g))
-                return dict(state=state, generation=g, urgent=False, configurationDigest=profile[side + "Digest"])
+                return sql_frame(f.root, dict(state=state, generation=g, urgent=False, databaseConfigurationDigest=current))
 
             def expire(_):
                 nonlocal state
@@ -1966,6 +2047,9 @@ class RoundTrip(unittest.TestCase):
                     state = "DRAINED"
                 if "activate_discovery_frame" in sql:
                     self.assertEqual(state, "DRAINED")
+                    self.assertLess(sql.index("FOR UPDATE"), sql.index("ouf_sem.discovery_drain_status"))
+                    self.assertLess(sql.index("ouf_sem.discovery_drain_status"), sql.index("activate_discovery_frame"))
+                    self.assertIn(f"configuration_digest='{current}'", sql)
                     self.assertIn(f"activate_discovery_frame({g},'{destination}'", sql)
                     self.assertEqual(reads[-2:], [(source, "DRAINED"), (target, "DRAINED")])
                     self.assertNotIn(("signal", cid), f.counts[offset:])
@@ -1977,6 +2061,9 @@ class RoundTrip(unittest.TestCase):
                 f.scenario("106", "return" if returning else "forward", 46 + g, cid, release_next=True)
             self.assertEqual(state, "ACTIVE")
             self.assertEqual(f.counts[-2], ("signal", cid))
+            observation = store.read(f.root / "106" / "discovery-outgoing")
+            self.assertEqual(observation["databaseConfigurationDigest"], current)
+            self.assertEqual(observation["localConfigurationDigest"], DRAIN[source+"Digest"])
             receipt = store.read(f.root / "106" / "discovery-begin.receipt")
             self.assertEqual(receipt["result"], {"action": "BEGIN", "generation": g})
         for returning in (False, True):
@@ -2017,15 +2104,15 @@ class RoundTrip(unittest.TestCase):
         def exercise(f):
             trail = []
             states = iter(["ACTIVE", "DRAINING", "DRAINED", "DRAINED"])
-            def status(home, profile, side, deadline):
+            def status(db, oid, deadline):
+                side = "target" if len(trail) == 4 else "source"
                 state = next(states)
                 trail.append((state, side))
                 if side == "source":
                     self.assertFalse(f.counts)
                 else:
                     self.assertEqual(f.counts[-1], ("start", 47))
-                return dict(state=state, generation=9, urgent=False, deadline=None,
-                            configurationDigest=profile[side + "Digest"])
+                return sql_frame(f.root, dict(state=state, generation=9, urgent=False, databaseConfigurationDigest="a"*64))
             def commit(sql, guard):
                 self.assertIn("ISOLATION LEVEL READ COMMITTED", sql)
                 self.assertIn("IS DISTINCT FROM true", sql)
@@ -2050,7 +2137,7 @@ class RoundTrip(unittest.TestCase):
                                      ("DRAINED", "source"), ("DRAINED", "target"), "activate"])
             first = store.read(f.root / "105" / "discovery-outgoing")
             activation = store.read(f.root / "105" / "discovery-activate.claim")
-            self.assertEqual((first["generation"], first["configurationDigest"]), (9, "a"*64))
+            self.assertEqual((first["generation"], first["localConfigurationDigest"]), (9, "a"*64))
             self.assertGreater(first["observedAtNs"], 0)
             self.assertEqual(activation["first"], mandate.digest(first))
             self.assertEqual(activation["target"], "b"*64)
@@ -2059,10 +2146,10 @@ class RoundTrip(unittest.TestCase):
 
     def test_row_model_second_drain_denies_worker_and_activation(self):
         def exercise(f):
-            initial = dict(state="ACTIVE", generation=3, configurationDigest="a"*64, urgent=False, deadline=None)
+            initial = dict(state="ACTIVE", generation=3, databaseConfigurationDigest="a"*64, urgent=False)
             first = dict(initial, state="DRAINED")
             second = dict(first, **change)
-            with patch.object(pipeline.discovery, "status", side_effect=[initial, first, second]):
+            with sql_rows(f.root, initial, first, second):
                 with self.assertRaises(mandate.Held):
                     f.scenario("105", "forward", 46, f.new, release_next=True)
             self.assertNotIn(("signal", f.new), f.counts)
@@ -2072,7 +2159,8 @@ class RoundTrip(unittest.TestCase):
                 self.assertEqual(store.read(f.root / "105" / receipt)["generation"], second["generation"])
         for change, receipt in ((dict(generation=4), "discovery-generation-drift"),
                                 (dict(state="DRAIN_FAILED"), "discovery-failed"),
-                                (dict(urgent=True), None), (dict(configurationDigest="c"*64), None)):
+                                (dict(urgent=True), None), (dict(databaseConfigurationDigest="c"*64), None),
+                                (dict(deadlineUs=124), None), (dict(beginDecision="d"*64), None)):
             with self.subTest(change=change):
                 self.round_trip(signed=True, migrations=[], source_sequence=45, exercise=exercise)
 
@@ -2080,15 +2168,15 @@ class RoundTrip(unittest.TestCase):
         def exercise(f):
             f.scenario("105", "forward", 46, f.new, release_next=True)
             before = list(f.counts)
-            initial = dict(state="ACTIVE", generation=8, configurationDigest="a"*64, urgent=False, deadline=None)
+            initial = dict(state="ACTIVE", generation=8, databaseConfigurationDigest="a"*64, urgent=False)
             failed = dict(initial, state="DRAIN_FAILED")
             if interrupted:
-                with patch.object(pipeline.discovery, "status", side_effect=[initial, mandate.Held("HTTP_LOST")]):
-                    with self.assertRaisesRegex(mandate.Held, "HTTP_LOST"):
+                with sql_rows(f.root, initial, mandate.Held("SQL_LOST")):
+                    with self.assertRaisesRegex(mandate.Held, "SQL_LOST"):
                         f.scenario("106", "return", 47, f.old, release_next=True)
                 self.assertTrue((f.root / "106" / "discovery-begin.receipt").is_file())
             failed_run = "107" if interrupted else "106"
-            with patch.object(pipeline.discovery, "status", side_effect=[failed] if interrupted else [initial, failed]):
+            with sql_rows(f.root, *([failed] if interrupted else [initial, failed])):
                 with self.assertRaisesRegex(mandate.Held, "URGENT_RETURN_REQUIRED"):
                     f.scenario(failed_run, "return", 47, f.old, release_next=True)
             self.assertEqual(f.counts, before)
@@ -2100,6 +2188,7 @@ class RoundTrip(unittest.TestCase):
             store.save(f.root / "urgent-return.json", dict(failedRun=failed_run, stopProofSha256="4"*64))
             drained = dict(initial, state="DRAINED", urgent=True)
             ref = mandate.digest(dict(failure=failure, stopProofSha256="4"*64))
+            drained["urgentEvent"] = ref
             def authorized(sql, *, observe):
                 self.assertTrue(observe)
                 self.assertIn("ouf_sem.discovery_frame_event", sql)
@@ -2108,13 +2197,17 @@ class RoundTrip(unittest.TestCase):
                 return granted
             f.db.psql.side_effect = authorized
             granted = False
-            with patch.object(pipeline.discovery, "status", side_effect=[drained, drained, drained]) as control:
+            with sql_rows(f.root, drained, drained, drained) as control:
                 with self.assertRaises(mandate.Held):
                     f.scenario("108", "return", 47, f.old, release_next=True)
                 self.assertEqual(f.counts, before)
                 granted = True
                 f.scenario("109", "return", 47, f.old, release_next=True)
-            self.assertEqual([c.args[2] for c in control.call_args_list], ["target", "target", "source"])
+            self.assertEqual(control.call_count, 3)
+            claim = store.read(f.root / "109" / "discovery-activate.claim")
+            self.assertEqual(claim["second"]["decision"], decision)
+            self.assertEqual(claim["second"]["urgentEvent"], ref)
+            self.assertEqual(claim["target"], "LEGACY")
             self.assertIn("activate_discovery_frame(8,'LEGACY'", f.db.guarded_commit.call_args.args[0])
             self.assertEqual(store.read(f.root / "109" / "discovery-urgent"),
                              dict(failedRun=failed_run, stopProofSha256="4"*64, event=ref))
@@ -2447,7 +2540,9 @@ class RoundTrip(unittest.TestCase):
                 side = "source" if direction == "forward" else "target"
                 receipt = row_rules.drained_file(role)
                 store.save(f.root / receipt, dict(role=role, run="105", state="DRAINED", generation=7, decision="1"*64,
-                           configurationDigest=f.model["discoveryDrain"][side+"Digest"], urgent=False,
+                           databaseConfigurationDigest=f.model["discoveryDrain"][side+"Digest"], urgent=False,
+                           localConfigurationDigest=f.model["discoveryDrain"][side+"Digest"],
+                           materialsSha256=f.model["discoveryDrain"][side+"MaterialsSha256"], deadlineUs=123, urgentEvent=None,
                            observedAtNs=42, siteSha256=site["sha256"]))
                 args = SimpleNamespace(site=site["path"], site_sha256=site["sha256"], sequence=sequence)
                 if enumerate_reads:
@@ -3230,13 +3325,21 @@ class RoundTrip(unittest.TestCase):
                     patches.enter_context(patch.object(pipeline.database, "reviewed", side_effect=reviewed))
                     if source_sequence == 46:
                         baseline_migrations.append(V33_PIN)
-                    def observe_frame(home, profile, side, deadline):
-                        began = len(list(home.glob("*/discovery-begin.receipt")))
-                        activated = len(list(home.glob("*/discovery-activate.receipt")))
+                    def observe_frame(db, oid, deadline):
+                        began = len(list(root.glob("*/discovery-begin.receipt")))
+                        activated = len(list(root.glob("*/discovery-activate.receipt")))
                         current = "DRAINED" if began > activated else "ACTIVE"
-                        return dict(state=current, generation=7 + activated, urgent=False, deadline=None,
-                                    configurationDigest=profile[side + "Digest"])
+                        side = "target" if activated else "source"
+                        return sql_frame(root, dict(state=current, generation=7 + activated, urgent=False,
+                                         databaseConfigurationDigest=model["discoveryDrain"][side + "Digest"]))
                     patches.enter_context(patch.object(pipeline.discovery, "status", side_effect=observe_frame))
+                    def simulated_calculations(cfg, frame):
+                        profile = frame["rowModel"]["discoveryDrain"]
+                        return {k: dict(localConfigurationDigest=profile[k+"Digest"],
+                                        materialsSha256=profile[k+"MaterialsSha256"]) for k in ("source", "target")}
+                    patches.enter_context(patch.object(pipeline.discovery, "reviewed_calculations",
+                                                       side_effect=simulated_calculations))
+                    patches.enter_context(patch.object(pipeline.discovery, "verify_materials"))
                     candidate = cfg["successorImage"]["ci"]
                     cfg["successorImage"]["migrationsField"] = "flywayMigrations"
                     candidate.update(pullRequest=123, sourceCommit="c"*40, sourceTree="d"*40, runId=2,
@@ -3278,7 +3381,7 @@ class RoundTrip(unittest.TestCase):
                                                        for k in ("ENABLED", "REMOTE_ENABLED", "V2_ENABLED")])
                         target["Config"]["Env"].extend(["OUF_ONTOPIA_MIRROR_ENABLED=true",
                             "OUF_ONTOPIA_SNAPSHOT_DIRECTORY=/fixture/snapshot", "OUF_ONTOPIA_MANIFEST_SHA256="+mirror["manifestSha256"]])
-                        model.update(roles=STEP_B, discoveryDrain=dict(DRAIN, targetDigest="b"*64), origin=46, forward=47, after=on, ontopia=mirror, sourceCiSha256=model["ciSha256"],
+                        model.update(roles=STEP_B, discoveryDrain=dict(DRAIN, targetDigest="b"*64, targetMaterialsSha256="6"*64), origin=46, forward=47, after=on, ontopia=mirror, sourceCiSha256=model["ciSha256"],
                             sourceArchiveSha256="b"*64, targetSha256=semantic.semantic_configuration(target), **{"return": 48})
                         payload["supersedes"] = "8"*64
                         extra.update(closedA={"path": str(baseline / "closed-forward")})

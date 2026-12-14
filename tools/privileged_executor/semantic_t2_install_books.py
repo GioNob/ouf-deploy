@@ -23,22 +23,15 @@ ROW_FIELDS = ("enabled", "remoteEnabled", "v2Enabled")
 ROW_KEYS = tuple("OUF_SEM_ROW_MODEL_" + suffix for suffix in ("ENABLED", "REMOTE_ENABLED", "V2_ENABLED"))
 ROW_DRIFT = "SEMANTIC_ROW_MODEL_DRIFT"
 V33 = "V33__discovery_frame.sql"
-DISCOVERY_READ = "ouf.semantic.discovery.operations.read"
 
 
 def drain_profile(value, check):
     check(type(value) is dict and value.keys() == {
-        "maxSeconds", "operationsTenant", "capability", "sourceHost", "targetHost",
-        "sourceDigest", "targetDigest", "v33Sha256", "v33Checksum"}
+        "maxSeconds", "sourceDigest", "targetDigest", "sourceMaterialsSha256",
+        "targetMaterialsSha256", "harnessSha256", "v33Sha256", "v33Checksum"}
         and type(value["maxSeconds"]) is int and 0 < value["maxSeconds"] < 2**31
         and type(value["v33Checksum"]) is int and -2**31 <= value["v33Checksum"] < 2**31
-        and value["capability"] == DISCOVERY_READ
-        and type(value["operationsTenant"]) is str
-        and re.fullmatch(r"[a-zA-Z0-9._:-]{1,128}", value["operationsTenant"])
-        and all(type(value[k]) is str and re.fullmatch(r"[a-z0-9][a-z0-9.-]{0,252}", value[k])
-                for k in ("sourceHost", "targetHost"))
-        and all(type(value[k]) is str and re.fullmatch("[0-9a-f]{64}", value[k]) and value[k] != "0"*64
-                for k in ("sourceDigest", "targetDigest", "v33Sha256")), ROW_DRIFT)
+        and all(evidence_digest(value[k]) for k in value.keys() - {"maxSeconds", "v33Checksum"}), ROW_DRIFT)
 
 
 def predecessor_migrations(spec, drain, legacy, check):
@@ -101,7 +94,8 @@ def row_commitment(model, check):
     activate = model["roles"] == STEP_B
     drain = model.get("discoveryDrain")
     drain_profile(drain, check)
-    check((drain["sourceDigest"] != drain["targetDigest"]) == activate, ROW_DRIFT)
+    check((drain["sourceDigest"] != drain["targetDigest"]) == activate
+          and (drain["sourceMaterialsSha256"] != drain["targetMaterialsSha256"]) == activate, ROW_DRIFT)
     if activate:
         mirror_binding(model.get("ontopia"), check)
     hashes = ROW_HASHES | {"qualificationSha256"}
@@ -712,7 +706,8 @@ def verify_a_retries(issuing, closed, closing, stage, plan, run, document, check
 def check_drain_chain(prior, model, check):
     a, b = prior["discoveryDrain"], model["discoveryDrain"]
     check(a["targetDigest"] == b["sourceDigest"]
-          and all(a[k] == b[k] for k in ("operationsTenant", "v33Sha256", "v33Checksum")), HISTORY)
+          and a["targetMaterialsSha256"] == b["sourceMaterialsSha256"]
+          and all(a[k] == b[k] for k in ("harnessSha256", "v33Sha256", "v33Checksum")), HISTORY)
 
 
 def verify_activation_source(site, authorization_hash, document, check):
@@ -784,7 +779,8 @@ def check_drain_observation(proof, role, model, site_hash, state, check):
     drain = model["discoveryDrain"]
     source = "source" if role == model["roles"]["forward"] else "target"
     check(type(proof) is dict and proof.keys() == {"role", "siteSha256", "state", "generation",
-          "configurationDigest", "urgent", "observedAtNs", "decision", "run"}
+          "localConfigurationDigest", "databaseConfigurationDigest", "materialsSha256", "deadlineUs",
+          "urgentEvent", "urgent", "observedAtNs", "decision", "run"}
           and type(proof["run"]) is str and re.fullmatch("[1-9][0-9]{0,20}", proof["run"])
           and proof["role"] == role and proof["siteSha256"] == site_hash
           and proof["state"] == state and type(proof["urgent"]) is bool
@@ -792,7 +788,17 @@ def check_drain_observation(proof, role, model, site_hash, state, check):
           and type(proof["generation"]) is int and 0 <= proof["generation"] < 2**63 - 1
           and type(proof["observedAtNs"]) is int and proof["observedAtNs"] > 0
           and evidence_digest(proof["decision"])
-          and proof["configurationDigest"] == drain[source + "Digest"], ROW_DRIFT)
+          and (evidence_digest(proof["urgentEvent"]) if proof["urgent"] else proof["urgentEvent"] is None)
+          and (proof["deadlineUs"] is None if state == "ACTIVE"
+               else type(proof["deadlineUs"]) is int and proof["deadlineUs"] > 0)
+          and proof["localConfigurationDigest"] == drain[source + "Digest"]
+          and proof["materialsSha256"] == drain[source + "MaterialsSha256"]
+          and (proof["databaseConfigurationDigest"] == drain[source + "Digest"]
+               or (role == STEP_A["forward"] and proof["databaseConfigurationDigest"] == "LEGACY")
+               # An unactivated forward may lend its original BEGIN to the return.
+               or (role == model["roles"]["return"] and state == "DRAINED" and not proof["urgent"]
+                   and proof["databaseConfigurationDigest"] in
+                   (drain["sourceDigest"], "LEGACY" if model["roles"] == STEP_A else drain["sourceDigest"]))), ROW_DRIFT)
 
 
 def row_prerequisites(role, *, preparing=False, installed=False, drained=False):

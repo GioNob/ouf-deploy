@@ -1,6 +1,6 @@
-# Semantic R3 in due passi · D-140 e D-141
+# Semantic R3 in due passi · D-140, D-141 e D-144
 
-Sprint 05 · task 77e · 14 dicembre 2026
+Sprint 05 · task 77e, 90 e 91 · 14 dicembre 2026
 
 D-140 sostituisce D-139. La prova D-080 con #87 ha prodotto un 409 perché
 l’impronta delle richieste includeva i provider configurati. Al task 80
@@ -73,23 +73,27 @@ stabile. Prima del rilascio qualificare i due D-080 e la procedura di
 [ritorno urgente](#ritorno-urgente-a-85) su DB popolato. Restare sulla 45
 fino alle prove di integrazione, alla nuova review e alle approvazioni D-072.
 
-| Ruolo | Primo GET | Secondo GET | Target SQL |
-|---|---|---|---|
-| forward-A | controllo aggiornato per #85 | controllo A | digest A |
-| return-A-to-85 | A | controllo aggiornato per #85 | `LEGACY` |
-| forward-B | A | controllo B | digest B |
-| return-B-to-A | B | controllo A | digest A |
+### Stato SQL e digest locale (D-144)
 
-Il GET descrive il digest **locale** dell'istanza interrogata. #85 non ha
-l'endpoint. Per A i due controlli hanno il digest qualificato di A. In B
-il digest sorgente coincide con quello di A e differisce dal digest B.
-Per ciascun lato predisporre un accesso HTTPS alle sole operazioni sullo
-stesso DB, senza bilanciamento fra configurazioni. Le repliche di controllo
-hanno `ouf.semantic.discovery-worker.enabled=false`, senza ingressi applicativi.
-Devono essere già disponibili al rispettivo GET. A2 avvia il CID entrante
-al gate R3. In `GATE_WAITING` la shell PID 1 attende USR1 e la JVM è ferma.
-Il GET di controllo passa per la replica separata. Il sito qualifica questo
-instradamento, il digest effettivo con gli stessi materiali e l'isolamento.
+La vista V33 decide lo stato effettivo, inclusi scadenza in `DRAINING` e
+perdita di quiete in `DRAINED`. Le repliche di controllo avrebbero letto
+la stessa vista aggiungendo soltanto il digest della propria JVM. Sul sito
+queste repliche sono assenti. D-144 separa le due prove ed elimina tale dipendenza.
+A2 usa soltanto psql per lo stato. Il confronto HTTP rimane un riscontro indipendente
+nella fixture isolata D-080. In `GATE_WAITING` la JVM entrante è ferma.
+
+| Ruolo | DB prima del cambio | Locale uscente → entrante, calcolato con #88 | Target SQL |
+|---|---|---|---|
+| forward-A | `LEGACY` oppure A | A → A | A |
+| return-A-to-85 | A | A → A | `LEGACY` |
+| forward-B | A | A → B | B |
+| return-B-to-A | B | B → A | A |
+
+Se l'andata non è stata attivata, il ritorno può ereditare esclusivamente
+il suo frame congelato, col digest DB originale e la prova di stop.
+`LEGACY` è un valore DB. Su #85 il valore locale è la proiezione degli
+stessi materiali nell'immagine #88. Il digest DB rimane identico fra le
+due osservazioni, anche quando il digest locale cambia.
 
 ### Prerequisiti
 
@@ -119,35 +123,79 @@ instradamento, il digest effettivo con gli stessi materiali e l'isolamento.
   registro dei rischi (check R3 46 del 14/12).
 * Impegnare lo stesso oggetto `discoveryDrain` in `rowModel` del sito,
   `qualification.json` e `semantic` del profilo generato. Sono obbligatori
-  `maxSeconds` (intero positivo PostgreSQL, senza default), `operationsTenant`,
-  `capability` uguale a `ouf.semantic.discovery.operations.read`,
-  `sourceHost` e `targetHost` (nomi DNS HTTPS), `sourceDigest` e
-  `targetDigest` (SHA-256 delle configurazioni discovery, distinti dai
-  digest Docker), `v33Sha256` e `v33Checksum` (CRC32 Flyway con segno).
-  In ritorno si invertono i lati. Il profilo fissa il tenant configurato
-  da Semantic. Il gestore dei grant espone in custodia privata root 0600
-  `operations-token.json` con `tenant`, `capability` e `accessToken` corrente.
-  Escluderlo da consegna, prove e report. Semantic verifica il principal
-  e la capability. Un diniego, redirect, errore TLS o risposta non valida
-  chiude il passaggio.
+  esattamente otto campi. `maxSeconds` è un intero positivo PostgreSQL
+  senza default, `v33Checksum` il CRC32 Flyway con segno. Sono SHA-256
+  esadecimali minuscoli non nulli `v33Sha256`, `harnessSha256`,
+  `sourceDigest`, `targetDigest`, `sourceMaterialsSha256` e
+  `targetMaterialsSha256`. I due lati coincidono in A e differiscono in B.
+  In ritorno si invertono. Il lato uscente di B eredita digest, materiali
+  e harness del lato entrante di A. Rigenerare profilo, book, pin e
+  rapporti del kit 46. I vecchi profili e le prove con un solo digest
+  non soddisfano il nuovo contratto.
+
+### Calcolo prima dello stop
+
+1. D-080 compila il solo [harness Java](../../tools/semantic_discovery_digest/DiscoveryDigest.java)
+   con JDK 21, classi e librerie estratte dal candidato ammesso. Il JAR
+   prodotto ha timestamp fisso. Verificare firma della ricevuta hosted,
+   identità dell'immagine, sorgenti e `calculation.harnessSha256` prima
+   di consegnare `discovery-digest.jar` accanto al file del sito, fuori
+   dalla custodia dei book. File ordinario root, leggibile da UID 10001
+   nel bind, senza link o scrittura di gruppo/altri. Conservare il pin
+   approvato. Le ricevute pregresse attestano soltanto la prova originale.
+2. Ricavare i pin del sito sul nodo dai materiali revisionati prima di
+   approvare il piano. Usare [`materials` e `calculate`](../../tools/privileged_executor/semantic_discovery_drain.py)
+   sul Config firmato e sulla proiezione CREATE, con gli stessi mount,
+   l'ID Docker completo del candidato e il JAR verificato. Il primo
+   calcola SHA-256 del JSON canonico A2 con immagine, pin JAR, ENV ordinato
+   come nel frame, directory di lavoro, bind dichiarati e impronte ricorsive
+   dei canali letti. Il secondo esegue il codice #88. Approvare solo gli
+   hash aggregati. Nessun valore privato nei rapporti. Il riferimento
+   `52e4c639…` appartiene alla sola fixture.
+3. Al piano, dopo ammissione dell'immagine PR #88 (`2f3c3a81`), A2
+   ripete il calcolo in un container temporaneo per ogni insieme distinto
+   di materiali, con `--pull=never --network none --read-only`, senza
+   capability, sul socket configurato. `PropertiesLauncher` carica JAR,
+   build-info, application.yml e dipendenze originali. Spring risolve
+   frame-id, policy, capacità, recovery, Jackson 2, entrambi i provider e
+   il verificatore di origine. Il costruttore completo di `DiscoveryService`
+   calcola il digest. Il servizio rimane fuori dal ciclo di vita Spring,
+   senza inizializzazione frame, datasource, worker o traffico applicativo.
+4. Si trasferiscono tramite stdin le famiglie ENV discovery, provider,
+   Jackson e profili, insieme ai canali Spring e JVM ammessi. Si montano
+   in sola lettura agli stessi percorsi il configtree, l'argfile e lo
+   snapshot OntoPiA se abilitato. Il file aggiuntivo della fixture è solo
+   per D-080. I controlli R3 sui nomi restano separati. La verifica D-144
+   legge anche i byte per vincolarli, rifiuta link e file speciali ed
+   esclude i mount estranei. Conservare riferimenti letterali e qualificare
+   i canali effettivi sul sito. I riferimenti alle credenziali del gateway
+   contribuiscono all'identità senza chiamare il provider.
+5. Confrontare impronte prima e dopo il calcolo e risultato con i pin
+   della review. Il piano impegna `discoveryCalculations` per entrambi i
+   lati. Il ritorno usa il piano approvato dell'andata. Prima dello stop
+   si ricontrollano i materiali uscenti. Al gate, sotto la scadenza di
+   ingress, confrontare ID, immagine del lato, PID, ENV, mount e byte
+   attraverso la radice del processo entrante, anche per un bind rimasto
+   su un inode precedente. Una divergenza blocca l'attivazione. La scrittura
+   del digest nel DB non fornisce alcuna prova del calcolo.
 
 ### Conferma della quiete in A2
 
-Il GET e `discovery_frame_state` osservano il frame. V33 (righe 210–255)
+La vista SQL applica `discovery_frame_state` al frame. V33 (righe 210–255)
 definisce `discovery_quiescent()` e il comando di apertura, senza una
 funzione di conferma. In #88 (`2f3c3a81`, `DiscoveryWorker.java` e
 `DiscoveryService.java:427-440`) spegnere il worker disabilita anche la
 manutenzione periodica. Il poller separato di
-[D-080](../../tests/fixtures/semantic-d080-v33/frames.sh#L244-L257)
+[D-080](../../tests/fixtures/semantic-d080-v33/frames.sh#L255-L269)
 operava a #85 già fermo. A2 mantiene l'ordine della pipeline reale.
 
 | Stato e condizione | Azione | Esito |
 |---|---|---|
 | `ACTIVE`, andata A, base occupata | Prima del claim A2 interroga `discovery_quiescent()` | `SEMANTIC_DISCOVERY_LEGACY_NOT_QUIESCENT`. Lasciare #85 attivo, verificare i residui e ripianificare. |
 | `ACTIVE`, apertura approvata | A2 blocca il frame e invoca `begin_discovery_drain` | `DRAINING` a generazione invariata, evento `BEGIN` e termine DB. |
-| `DRAINING`, ordinario, quiete completa entro il termine | A2 cambia solo `state` sotto lo stesso lock | `DRAINED` al commit. Sono ancora necessari entrambi i GET. |
+| `DRAINING`, ordinario, quiete completa entro il termine | A2 cambia solo `state` sotto lo stesso lock | `DRAINED` al commit. Servono ancora entrambe le letture SQL. |
 | Conferma mancata in andata A | Annullare la transazione, incluso `BEGIN` | Nessuno stop. Conservare il claim e riconciliare il fallimento prima di procedere. |
-| Conferma mancata con #88 uscente (47 verso #85, B o ritorno B) | Il poller uscente completa il lavoro entro il termine originario | GET su `DRAINING` fino a `DRAINED` o `DRAIN_FAILED`. |
+| Conferma mancata con #88 uscente (47 verso #85, B o ritorno B) | Il poller uscente completa il lavoro entro il termine originario | Polling SQL su `DRAINING` fino a `DRAINED` o `DRAIN_FAILED`. |
 | `DRAINED` confermato, coorte fermata e seconda prova valida | A2 invoca `activate_discovery_frame` prima di USR1 | `ACTIVE` a generazione successiva, digest di destinazione della tabella sopra. |
 
 Per tutti i ruoli, dopo il successo di `begin_discovery_drain` una nuova
@@ -164,26 +212,30 @@ i residui, sospendere l'andata e concordare lo smaltimento con l'owner.
 1. Il piano espone l'inventario uscente. Con `queue=empty` il revisore
    autorizza il passaggio solo a coda svuotata. Apply ricontrolla lo stesso
    inventario prima del drain. Il [controllore](../../tools/privileged_executor/semantic_discovery_drain.py)
-   legge `GET /api/semantic/v1/operations/discovery/drain` senza cache.
+   legge `ouf_sem.discovery_drain_status` con OID atteso e identità SQL
+   verificata. La stessa istruzione legge il digest DB e gli eventi,
+   collegando il BEGIN a generazione, deadline e digest del frame.
    Da `ACTIVE` registra `discovery-begin.claim` e invoca
    `ouf_sem.begin_discovery_drain(g,maxSeconds,decision)`. La decisione
    è il digest del piano approvato. PostgreSQL congela i produttori.
 2. La ricevuta del commit registra `action=BEGIN` e la generazione.
-   Le ricevute precedenti con `state=DRAINING` restano verificabili.
+   È ammesso anche `state=DRAINING` per un BEGIN con prove D-144 complete.
    Nessuna delle due prova la quiete. Durante un `DRAINING` persistente
    lasciare operativo il poller uscente #88. Rispettare lease, attese e budget originali.
-   Alla prima risposta `DRAINED` registrare generazione, digest, istante Unix
-   in ns, urgenza, decisione, run, sito e ruolo in `discovery-outgoing` e in
+   Alla prima risposta `DRAINED` registrare `databaseConfigurationDigest`,
+   `localConfigurationDigest`, `materialsSha256`, `deadlineUs`, generazione,
+   istante Unix in ns, urgenza, riferimento URGENT, decisione BEGIN, run, sito e ruolo in `discovery-outgoing` e in
    `drained-<ruolo>.json` nella custodia del book. A2 riconferma la coda
    vuota, lo storico e le prove prima dello stop. Il book richiede la
    ricevuta per issue e upgrade. La preparazione precede il drain.
 3. Fermare la coorte e il peer, conservare il CID e avviare il successore
    al gate. Lo stage impegna il digest della ricevuta. Dopo firma, upgrade
    e start R3, verificare ancora database, coda vuota e ingress. Prima
-   del segnale richiedere al controllo entrante `DRAINED`, medesimi
-   `g` e `urgent`, digest locale atteso. `discovery-activate.claim`
-   collega la seconda lettura alla prima. Sotto lock controllare anche
-   l'evento BEGIN e invocare `ouf_sem.activate_discovery_frame(g,target,decision)`.
+   del segnale rileggere la vista SQL ed esigere `DRAINED`, stessa generazione,
+   urgenza, decisione, evento urgente, scadenza e digest DB. Verificare il
+   digest locale del lato entrante. `discovery-activate.claim`
+   collega la seconda lettura alla prima. Dopo FOR UPDATE ricontrollare
+   vista V33, generazione, deadline, digest DB ed eventi prima di invocare `ouf_sem.activate_discovery_frame(g,target,decision)`.
    Solo `true` e commit confermato producono `discovery-activate.receipt`
    e consentono USR1. La generazione attiva diventa `g+1`.
    Se l'andata si è fermata al gate prima dell'attivazione, il ritorno
@@ -210,7 +262,7 @@ la generazione. Ogni nuovo apply richiede la propria review.
 | `NOT_STARTED` | Su `ACTIVE` aprire una sola volta. Per il ritorno prima dell’attivazione verificare invece lo stop dell’andata e il suo `BEGIN` ancora valido. |
 | `BEGUN` | Verificare claim, ricevuta, piano originale ed evento SQL. Continuare il polling entro il termine originario o acquisire l’esito DB già osservabile. Un claim incerto blocca la ripresa. |
 | `DRAIN_FAILED` | Conservare la prima osservazione. Solo il ritorno a #85 può passare a `DRAINED` con urgenza e riconciliazione verificata. |
-| `DRAINED` | Rileggere il controllo uscente e il frame SQL con la stessa generazione, digest, decisione ed eventi. Conservare la prima ricevuta del book e registrare la nuova osservazione nel run corrente. |
+| `DRAINED` | Rileggere la vista SQL con la stessa generazione, digest, decisione ed eventi. Conservare la prima ricevuta del book e registrare la nuova osservazione nel run corrente. |
 | `STOPPED` | Dopo la verifica di quiescenza e coorte ferma riprendere dal percorso R3 successivo allo stop. Nessun altro drain del ruolo. |
 
 Se fallisce una verifica prima dello stop, ripianificare a parità di sito,

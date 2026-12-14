@@ -636,8 +636,13 @@ class FrameFixture(ReceiptFixture):
                 replay[phase] = dict(requestId=phase, keyHash=key, changedIntent=409)
             population = d080.load(trace / (phase+".population.json"))
             write(phase+".population", population | {"discoveryRequests":len(jobs)})
-        for role, record in records.items():
-            write(role, record)
+        for g, (role, record) in enumerate(records.items()):
+            sql = dict(state="DRAINED", generation=g, urgent=record["first"]["urgent"],
+                       deadlineUs=record["timing"]["deadlineUs"], databaseConfigurationDigest=record["source"],
+                       beginDecision=record["events"]["BEGIN"], urgentEvent=record["events"].get("URGENT"))
+            calc = dict(cid=record["control"], image=self.images["candidate"], harnessSha256="7"*64,
+                        materialsSha256="5"*64, localConfigurationDigest=record["second"]["configurationDigest"])
+            write(role, dict(record, firstSQL=sql, secondSQL=sql, calculation=calc))
 
     def corrupt(self, name, mutate, reason):
         path = self.trace / (name+".json")
@@ -651,6 +656,13 @@ class FrameFixture(ReceiptFixture):
 
 
 class FrameReceiptTest(FrameFixture):
+    def test_isolated_digest_and_two_sql_observations_are_required(self):
+        self.corrupt("46", lambda v: v["calculation"].update(localConfigurationDigest="e"*64), "LOCAL_DIGEST")
+        self.corrupt("46", lambda v: v["calculation"].update(cid="e"*64), "LOCAL_DIGEST")
+        self.corrupt("47", lambda v: v["firstSQL"].update(databaseConfigurationDigest="LEGACY"), "SQL_OBSERVATION")
+        self.corrupt("urgent/47", lambda v: v["secondSQL"].update(urgentEvent=None), "SQL_OBSERVATION")
+
+
     def test_retry_binds_exact_delegated_subject_request_and_live_budget(self):
         # Run 49247806962 has two different 429 jobs in generation 1.
         agent = "mcp-discovery-v1:c9cd586bb63ce4db3c4a9fe21871d3c5267a1dfa0c398a19faf4262d092a4266"

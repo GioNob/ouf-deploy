@@ -535,6 +535,16 @@ def verify_transitions(trace, spec, steps, urgent):
             require(record["callsAfter"] is None, "D080_FRAME_UNEXPECTED_URGENT")
             check_freeze(record, generation, outgoing, by_phase[phase]["http"]["checks"]["discovery"])
         require(record["events"] == events, "D080_FRAME_EVENTS")
+        sql = dict(state="DRAINED", generation=generation, urgent=failed, deadlineUs=record["timing"]["deadlineUs"],
+                   databaseConfigurationDigest=source, beginDecision=events["BEGIN"], urgentEvent=events.get("URGENT"))
+        require(all(json.dumps(record.get(key), sort_keys=True) == json.dumps(sql, sort_keys=True)
+                    for key in ("firstSQL", "secondSQL")), "D080_SQL_OBSERVATION")
+        calc = record.get("calculation")
+        require(type(calc) is dict and calc.keys() == {"cid", "image", "harnessSha256", "materialsSha256",
+                                                       "localConfigurationDigest"}
+                and calc["cid"] == record["control"] and calc["image"] == by_phase["candidate"]["imageId"]
+                and matches(SHA, calc["harnessSha256"]) and matches(SHA, calc["materialsSha256"])
+                and calc["localConfigurationDigest"] == incoming, "D080_LOCAL_DIGEST")
         result[role] = record
         source = target
     return result

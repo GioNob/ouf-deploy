@@ -1,16 +1,17 @@
 """D-141. A2 confirms an already quiet frame. Only Semantic reconciles unfinished work."""
 from enum import Enum, auto
 import hashlib
-import http.client
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
+import stat
+import subprocess
 import time
 
 from mandate import Held, digest, need
 import semantic_database as database
-from semantic_t2_install_books import (STEP_A, check_drain_observation, drain_profile, drained_file,
+from semantic_t2_install_books import (STEP_A, channel_source, check_drain_observation, drain_profile, drained_file,
                                        evidence_digest, row_bytes, unique)
 from store import read, save
 
@@ -18,10 +19,157 @@ from store import read, save
 HELD = "SEMANTIC_DISCOVERY_DRAIN_HELD"
 URGENT = "SEMANTIC_DISCOVERY_URGENT_RETURN_REQUIRED"
 GENERATION = "SEMANTIC_DISCOVERY_GENERATION_DRIFT"
-PATH = "/api/semantic/v1/operations/discovery/drain"
 
 
 BEGIN_FILES = {"discovery-begin.claim", "discovery-begin.receipt"}
+
+
+MATERIALS = "SEMANTIC_DISCOVERY_MATERIALS_DRIFT"
+CALCULATOR = "SEMANTIC_DISCOVERY_CALCULATION_HELD"
+HARNESS = "discovery-digest.jar"
+
+
+def content_identity(path):
+    """Fingerprint a regular file or a complete tree, without following links."""
+    before = path.lstat()
+    if stat.S_ISDIR(before.st_mode):
+        result = {child.name: content_identity(child) for child in sorted(path.iterdir())}
+    else:
+        need(stat.S_ISREG(before.st_mode), MATERIALS)
+        with os.fdopen(os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)), "rb") as stream:
+            need(os.path.samestat(before, os.fstat(stream.fileno())), MATERIALS)
+            result = hashlib.file_digest(stream, "sha256").hexdigest()
+    after = path.lstat()
+    need(os.path.samestat(before, after) and before.st_ctime_ns == after.st_ctime_ns
+         and before.st_mtime_ns == after.st_mtime_ns and before.st_size == after.st_size, MATERIALS)
+    return result
+
+
+def bindings(config, mounts):
+    """Project the actual Spring channels. Do not mount unrelated credentials or sockets."""
+    env = dict(item.split("=", 1) for item in config["Env"])
+    need(len(env) == len(config["Env"]), MATERIALS)
+    paths = {}
+    for key in ("JDK_JAVA_OPTIONS", "SPRING_CONFIG_IMPORT", "SPRING_CONFIG_ADDITIONAL_LOCATION"):
+        if key in env:
+            value = env[key]
+            if key == "SPRING_CONFIG_ADDITIONAL_LOCATION":  # explicit file in the CI fixture
+                need(value.startswith("file:/"), MATERIALS)
+                value = "@" + value[5:]
+            tree = key == "SPRING_CONFIG_IMPORT"
+            dest = value[len("configtree:"):-1] if tree else value[1:]
+            paths[dest] = channel_source(value, tree, mounts, need)
+    if env.get("OUF_ONTOPIA_MIRROR_ENABLED") == "true":
+        dest = env["OUF_ONTOPIA_SNAPSHOT_DIRECTORY"]
+        paths[dest] = channel_source("@" + dest, False, mounts, need)
+    # Neither the application archive nor implicit Boot config locations may
+    # be shadowed in the application and absent in the calculator.
+    work = PurePosixPath(config["WorkingDir"])
+    need(work.is_absolute(), MATERIALS)
+    for mount in mounts:
+        dest = PurePosixPath(mount["Destination"])
+        need(dest != work and dest not in work.parents and dest != PurePosixPath("/app/application.jar")
+             and not (work in dest.parents and dest.relative_to(work).parts[0].startswith(("config", "application."))),
+             MATERIALS)
+    return paths
+
+
+def materials(config, mounts, image, harness_sha, *, root=None):
+    paths = bindings(config, mounts)
+    contents = {}
+    for dest, path in paths.items():
+        contents[dest] = content_identity(path)
+        if root is not None:
+            # Docker inspect alone cannot detect an old inode retained by a bind.
+            live = root.joinpath(*PurePosixPath(dest).parts[1:])
+            need(content_identity(live) == contents[dest], MATERIALS)
+    declared = sorted(({k: m[k] for k in ("Type", "Source", "Destination", "RW")} for m in mounts),
+                      key=lambda m: m["Destination"])
+    return digest({"image": image, "harnessSha256": harness_sha, "env": config["Env"],
+                   "workdir": config["WorkingDir"], "mounts": declared, "contents": contents})
+
+
+def calculate(docker, image, harness, config, mounts):
+    """Run only the digest entry point in the admitted image. No values in argv or logs."""
+    need(re.fullmatch(r"sha256:[0-9a-f]{64}", image), CALCULATOR)
+    jar = "/" + HARNESS
+    args = [*docker, "run", "--rm", "--pull=never", "--network", "none", "--read-only",
+            "--cap-drop=ALL", "--security-opt=no-new-privileges", "--user", "10001:10001",
+            "--tmpfs", "/tmp:rw,noexec,nosuid,nodev", "--env-file", "/dev/stdin",
+            "--workdir", config["WorkingDir"], "--entrypoint", "java"]
+    paths = bindings(config, mounts)
+    need(jar not in paths, CALCULATOR)
+    for dest, path in [*paths.items(), (jar, harness)]:
+        need(path.is_absolute() and not any(c in str(path) + dest for c in ',\"\r\n'), CALCULATOR)
+        args.extend(["--mount", f"type=bind,src={path},dst={dest},readonly"])
+    args.extend([image, "-XX:MaxRAMPercentage=75", "-Dloader.path=" + jar,
+                 "-Dloader.main=it.comune.trieste.ouf.semantic.adapters.discovery.DiscoveryDigest",
+                 "-cp", "/app/application.jar", "org.springframework.boot.loader.launch.PropertiesLauncher"])
+    # The original application.yml binds discovery through these ENV families.
+    # Preserve relaxed Spring aliases too. No datasource or launcher overrides.
+    values = []
+    for item in config["Env"]:
+        key, _, value = item.partition("=")
+        name = re.sub("[^A-Z0-9]", "", key.upper())
+        if name.startswith(("OUFDISCOVERY", "OUFSEMDISCOVERY", "OUFSCHEMAGOV", "OUFONTOPIA",
+                            "OUFSEMANTICDISCOVERY", "OUFSEMANTICPROVIDERS", "SPRINGJACKSON",
+                            "SPRINGCONFIG", "SPRINGPROFILES")) or key == "JDK_JAVA_OPTIONS":
+            need(not any(c in item for c in "\r\n\0") and "${" not in value, CALCULATOR)
+            values.append(item)
+    try:
+        result = subprocess.run(args, input=("\n".join(values) + "\n").encode(),
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=90)
+    except (OSError, subprocess.TimeoutExpired):
+        raise Held(CALCULATOR) from None
+    lines = [line for line in result.stdout.splitlines() if line.startswith(b"D144=")]
+    need(result.returncode == 0 and len(lines) == 1 and re.fullmatch(rb"D144=[0-9a-f]{64}", lines[0]), CALCULATOR)
+    return lines[0][5:].decode("ascii")
+
+
+def reviewed_calculations(cfg, frame):
+    model = frame["rowModel"]
+    profile = model["discoveryDrain"]
+    image = model["targetImage"]  # #88 also computes the local projection of #85
+    ci = frame["successorImage"]["ci"]
+    need(ci["pullRequest"] == 88 and ci["sourceCommit"] == "2f3c3a8187feb2ef8684a9899316082d991caef0"
+         and ci["imageId"] == image, CALCULATOR)
+    pin = profile["harnessSha256"]
+    site = cfg["semanticT2Base"]["releases"][str(model["origin"])]["site"]
+    harness = Path(site["path"]).with_name(HARNESS)
+    docker = ["/usr/bin/docker", "--host", "unix://" + cfg["socket"]]
+    result = {}
+    mounts = frame["template"]["Mounts"]
+    try:
+        for side, config in (("source", frame["template"]["Config"]), ("target", frame["request"])):
+            sha = materials(config, mounts, image, pin)
+            need(sha == profile[side + "MaterialsSha256"], MATERIALS)
+            need(hashlib.sha256(row_bytes(harness, need, private=False)).hexdigest() == pin, CALCULATOR)
+            if side == "target" and sha == result["source"]["materialsSha256"]:
+                result[side] = result["source"]
+                continue
+            local = calculate(docker, image, harness, config, mounts)
+            need(local == profile[side + "Digest"], CALCULATOR)
+            need(sha == materials(config, mounts, image, pin)
+                 and hashlib.sha256(row_bytes(harness, need, private=False)).hexdigest() == pin, MATERIALS)
+            result[side] = {"localConfigurationDigest": local, "materialsSha256": sha}
+    except (OSError, KeyError, TypeError, ValueError, RuntimeError):
+        raise Held(MATERIALS) from None
+    return result
+
+
+def verify_materials(plan, side, doc, cid, *, pid=None):
+    model = plan["rowModel"]
+    profile = model["discoveryDrain"]
+    try:
+        need(doc["Id"] == cid and doc["Image"] == model[side + "Image"], MATERIALS)
+        if pid is not None:
+            need(type(pid) is int and pid > 0 and doc["State"]["Pid"] == pid, MATERIALS)
+        root = Path("/proc") / str(pid) / "root" if pid is not None else None
+        sha = materials(doc["Config"], doc["Mounts"], model["targetImage"], profile["harnessSha256"], root=root)
+        need(sha == profile[side + "MaterialsSha256"] == plan["discoveryCalculations"][side]["materialsSha256"],
+             MATERIALS)
+    except (OSError, KeyError, TypeError, ValueError, RuntimeError):
+        raise Held(MATERIALS) from None
 
 
 class State(Enum):
@@ -59,7 +207,7 @@ class History:
         direction = "forward" if "successorImage" in plan else "return"
         claim = {"initial": initial, "maxSeconds": self.model["discoveryDrain"]["maxSeconds"]}
         # Older BEGIN receipts recorded the intermediate state. Neither format
-        # proves DRAINED: that always requires the independent control reads.
+        # proves DRAINED: that always requires the independent SQL reads.
         receipt = run / "discovery-begin.receipt"
         committed = {"planSha256": digest(claim), "result": {"generation": initial["generation"], "action": "BEGIN"}}
         previous = {**committed, "result": {"generation": initial["generation"], "state": "DRAINING"}}
@@ -77,6 +225,7 @@ class History:
         check_drain_observation(failed, self.role, self.model, self.site, "DRAIN_FAILED", need)
         run = observation_run(self.root, failed)
         need(failed["decision"] == initial["decision"] and failed["generation"] == initial["generation"]
+             and failed["databaseConfigurationDigest"] == initial["databaseConfigurationDigest"]
              and read(run / "discovery-failed") == failed, HELD)
         return failed
 
@@ -105,10 +254,12 @@ class History:
         need(read(run / "discovery-outgoing") == proof, HELD)
         initial = self.origin() if self.begin.exists() else self.inherited()
         need(proof["generation"] == initial["generation"] and proof["decision"] == initial["decision"]
+             and proof["databaseConfigurationDigest"] == initial["databaseConfigurationDigest"]
              and proof["urgent"] == self.failure.exists(), HELD)
         if proof["urgent"]:
             urgent = read(run / "discovery-urgent")
-            need(urgent == self.authorization(initial, {k: urgent[k] for k in ("failedRun", "stopProofSha256")}), HELD)
+            receipt = {k: urgent[k] for k in ("failedRun", "stopProofSha256")}
+            need(urgent["event"] == proof["urgentEvent"] and urgent == self.authorization(initial, receipt), HELD)
         return initial
 
 
@@ -132,10 +283,9 @@ def stop_evidence(directory, plan):
 
 
 def frame_condition(initial):
-    source = initial["configurationDigest"]
-    need(evidence_digest(source), HELD)
-    legacy = ",'LEGACY'" if initial["role"] == STEP_A["forward"] else ""
-    return f"configuration_digest IN ('{source}'{legacy})"
+    source = initial["databaseConfigurationDigest"]
+    need(source == "LEGACY" or evidence_digest(source), HELD)
+    return f"configuration_digest='{source}'"
 
 
 def events(g, ref, urgent=None):
@@ -147,30 +297,22 @@ def events(g, ref, urgent=None):
     return exists("BEGIN", ref) + (" AND " + exists("URGENT", urgent) if urgent else "")
 
 
-def status(home, profile, side, deadline):
-    """Use only the private, rotating operations grant. No redirect, proxy or HTTP fallback."""
-    try:
-        grant = json.loads(row_bytes(home / "operations-token.json", need, limit=32768),
-                           object_pairs_hook=unique)
-        need(grant.keys() == {"tenant", "capability", "accessToken"}
-             and grant["tenant"] == profile["operationsTenant"]
-             and grant["capability"] == profile["capability"]
-             and re.fullmatch(r"[a-zA-Z0-9._~+/-]+=*", grant["accessToken"]), HELD)
-        conn = http.client.HTTPSConnection(profile[side + "Host"], timeout=database.observation_timeout(deadline))
-        try:
-            conn.request("GET", PATH, headers={"Authorization": "Bearer " + grant["accessToken"],
-                                              "Cache-Control": "no-cache", "Accept": "application/json"})
-            response = conn.getresponse()
-            cache = {v.strip().lower() for v in response.getheader("Cache-Control", "").split(",")}
-            need(response.status == 200 and "no-store" in cache
-                 and response.getheader("Content-Type", "").partition(";")[0] == "application/json", HELD)
-            raw = response.read(8193)
-            need(len(raw) <= 8192, HELD)
-            return json.loads(raw, object_pairs_hook=unique)
-        finally:
-            conn.close()
-    except (OSError, ValueError, TypeError, KeyError, AttributeError, http.client.HTTPException):
-        raise Held(HELD) from None
+def status(db, oid, deadline):
+    """One snapshot. Only V33 decides effective state, even when the poller has stopped."""
+    need(re.fullmatch("[0-9]+", oid), HELD)
+    return db.psql(f"""SELECT json_build_object(
+        'state',s.state,'generation',s.generation,'urgent',s.urgent,
+        'deadlineUs',(extract(epoch FROM s.deadline)*1000000)::bigint,
+        'databaseConfigurationDigest',f.configuration_digest,
+        'beginDecision',b.decision_ref,'urgentEvent',u.decision_ref)
+      FROM ouf_sem.discovery_drain_status s
+      JOIN ouf_sem.discovery_frame f ON f.generation=s.generation
+      LEFT JOIN ouf_sem.discovery_frame_event b ON b.generation=s.generation AND b.action='BEGIN'
+      LEFT JOIN ouf_sem.discovery_frame_event u ON u.generation=s.generation AND u.action='URGENT'
+     WHERE (SELECT oid::text FROM pg_database WHERE datname=current_database())='{oid}'
+       AND session_user=current_user
+       AND (s.state='ACTIVE' OR (b.deadline=s.deadline AND b.configuration_digest=f.configuration_digest));""",
+                   observe=True, deadline=deadline)
 
 
 def confirm_if_quiet(proof):
@@ -189,16 +331,24 @@ def confirm_if_quiet(proof):
 
 
 def command(db, oid, proof, argument, guard, *, activation=None, urgent_event=None):
-    """Fixed invoker SQL, no interpolation of HTTP text, host names or decision text."""
+    """Fixed invoker SQL. Only checked integers and digests enter the commands."""
     g, ref = proof["generation"], proof["decision"]
     need(type(g) is int and 0 <= g < 2**63 - 1 and evidence_digest(ref)
          and re.fullmatch("[0-9]+", oid), HELD)
+    locked = ""
     if activation is not None:
         need(evidence_digest(activation) and (argument == "LEGACY" or evidence_digest(argument)), HELD)
         call = f"activate_discovery_frame({g},'{argument}','{activation}')"
         urgent = "true" if proof["urgent"] else "false"
         need(proof["urgent"] == (urgent_event is not None), HELD)
-        condition = f"urgent={urgent} AND {events(g, ref, urgent_event)}"
+        limit = proof["deadlineUs"]
+        need(type(limit) is int and limit > 0 and proof["urgentEvent"] == urgent_event, HELD)
+        condition = f"urgent={urgent} AND {frame_condition(proof)}"
+        # Separate statement after FOR UPDATE for a fresh READ COMMITTED view.
+        locked = f"""IF NOT EXISTS (SELECT FROM ouf_sem.discovery_drain_status
+    WHERE generation={g} AND state='DRAINED' AND urgent={urgent}
+      AND (extract(epoch FROM deadline)*1000000)::bigint={limit}
+      AND {events(g, ref, urgent_event)}) THEN RAISE EXCEPTION 'drain drift'; END IF;"""
     else:
         need(type(argument) is int and 0 < argument < 2**31, HELD)
         call = f"begin_discovery_drain({g},{argument},'{ref}')"
@@ -212,6 +362,7 @@ DO $drain$ BEGIN
     OR session_user <> current_user THEN RAISE EXCEPTION 'database drift'; END IF;
  PERFORM FROM ouf_sem.discovery_frame WHERE generation={g} AND {condition} FOR UPDATE;
  IF NOT FOUND THEN RAISE EXCEPTION 'frame drift'; END IF;
+ {locked}
  IF ouf_sem.{call} IS DISTINCT FROM true THEN RAISE EXCEPTION 'transition denied'; END IF;
  {confirm_if_quiet(proof) if activation is None else ""}
 END $drain$;
@@ -219,6 +370,11 @@ END $drain$;
     if activation is None:
         return {"generation": g, "action": "BEGIN"}
     return {"generation": g + 1, "state": "ACTIVE"}
+
+
+def same_drain(first, second):
+    need(all(first[k] == second[k] for k in ("generation", "decision", "urgent", "urgentEvent",
+                                             "deadlineUs", "databaseConfigurationDigest")), HELD)
 
 
 class Drain:
@@ -237,6 +393,7 @@ class Drain:
         self.home = Path(site["custody"])
         self.scope = {"role": self.role, "siteSha256": binding["sha256"]}
         self.source, self.target = ("source", "target") if executor.forward else ("target", "source")
+        self.calculations = plan["discoveryCalculations"]
         self.decision = digest(plan)
         self.db = database.Database(executor.cfg)
         self.oid = plan["rowDatabase"]["databaseOid"]
@@ -252,15 +409,26 @@ class Drain:
 
     def observe(self, side, deadline=None, expected=None):
         self.guard(deadline)
-        row = status(self.home, self.profile, side, deadline)
-        need(type(row) is dict and row.keys() - {"deadline"} == {"state", "generation", "configurationDigest", "urgent"}
+        row = status(self.db, self.oid, deadline)
+        need(type(row) is dict and row.keys() == {"state", "generation", "urgent", "deadlineUs",
+             "databaseConfigurationDigest", "beginDecision", "urgentEvent"}
              and row["state"] in ("ACTIVE", "DRAINING", "DRAINED", "DRAIN_FAILED")
              and type(row["generation"]) is int and 0 <= row["generation"] < 2**63 - 1
-             and type(row["urgent"]) is bool and evidence_digest(row["configurationDigest"]), HELD)
-        proof = {**self.scope, "run": self.log.path.name, "decision": self.decision, "observedAtNs": time.time_ns(),
-                 **{k: row[k] for k in ("state", "generation", "configurationDigest", "urgent")}}
+             and type(row["urgent"]) is bool, HELD)
+        local = self.calculations[side]
+        need(local == {"localConfigurationDigest": self.profile[side + "Digest"],
+                       "materialsSha256": self.profile[side + "MaterialsSha256"]}, HELD)
+        decision = row["beginDecision"]
+        proof = {**self.scope, "run": self.log.path.name, "decision": decision, "observedAtNs": time.time_ns(),
+                 **local, **{k: row[k] for k in row if k != "beginDecision"}}
         self.match_generation(proof, expected)
-        need(row["configurationDigest"] == self.profile[side + "Digest"], HELD)
+        if proof["state"] == "ACTIVE":
+            need(decision is None and proof["deadlineUs"] is None and not proof["urgent"], HELD)
+            proof["decision"] = self.decision
+            check_drain_observation(proof, self.role, self.model, self.scope["siteSha256"], "ACTIVE", need)
+        else:
+            need(evidence_digest(decision) and type(proof["deadlineUs"]) is int and proof["deadlineUs"] > 0
+                 and (evidence_digest(proof["urgentEvent"]) if proof["urgent"] else proof["urgentEvent"] is None), HELD)
         self.guard(deadline)
         return proof
 
@@ -334,13 +502,18 @@ class Drain:
             self.verify_frame(initial)
             elapsed = max(0, time.time_ns() - initial["observedAtNs"]) / 1e9
             deadline = time.monotonic() + self.profile["maxSeconds"] - elapsed
+            limit = row["deadlineUs"]
             while row["state"] == "DRAINING":
-                need(not row["urgent"], HELD)
+                need(not row["urgent"] and row["decision"] == initial["decision"]
+                     and row["databaseConfigurationDigest"] == initial["databaseConfigurationDigest"], HELD)
                 remaining = deadline - time.monotonic()
                 need(remaining > 0, "DISCOVERY_TIMEOUT_UNCONFIRMED")
                 time.sleep(min(1, remaining))
                 row = self.observe(self.source, expected=initial["generation"])
-        proof = dict(row, decision=initial["decision"])
+                need(row["deadlineUs"] == limit, HELD)
+        need(row["decision"] == initial["decision"]
+             and row["databaseConfigurationDigest"] == initial["databaseConfigurationDigest"], HELD)
+        proof = row
         if row["state"] == "DRAIN_FAILED":
             need(state in (State.BEGUN, State.DRAIN_FAILED) and not row["urgent"], HELD)
             self.verify_frame(initial)
@@ -350,7 +523,7 @@ class Drain:
             raise Held(URGENT)
         need(row["state"] == "DRAINED" and row["urgent"] == self.history.failure.exists(), HELD)
         if frozen:
-            need(row["urgent"] == frozen["urgent"], HELD)
+            same_drain(frozen, row)
         self.publish(proof, initial, frozen)
 
     def publish(self, proof, initial, frozen):
@@ -360,6 +533,7 @@ class Drain:
             urgent = self.history.authorization(initial, receipt)
             if frozen:
                 need(urgent == read(observation_run(self.log.path.parent, frozen) / "discovery-urgent"), HELD)
+        need(proof["urgentEvent"] == (urgent and urgent["event"]), HELD)
         self.verify_frame(initial, urgent and urgent["event"])
         if urgent:
             save(self.log.path / "discovery-urgent", urgent)
@@ -388,11 +562,12 @@ class Drain:
         first = self.frozen()
         need(read(self.history.stop) == first and digest(first) == stamp, HELD)
         second = self.observe(self.target, deadline, first["generation"])
+        same_drain(first, second)
         if second["state"] == "DRAIN_FAILED":
-            save(self.log.path / "discovery-failed", dict(second, decision=first["decision"]))
+            save(self.log.path / "discovery-failed", second)
             raise Held(URGENT)
         need(second["state"] == "DRAINED" and second["urgent"] == first["urgent"], HELD)
-        target = "LEGACY" if self.role == STEP_A["return"] else second["configurationDigest"]
+        target = "LEGACY" if self.role == STEP_A["return"] else second["localConfigurationDigest"]
         claim = {"first": stamp, "second": second, "target": target}
         urgent = read(observation_run(self.log.path.parent, first) / "discovery-urgent") if first["urgent"] else None
         self.log.effect("discovery-activate", claim,
