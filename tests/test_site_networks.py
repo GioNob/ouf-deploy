@@ -5,6 +5,7 @@ from ipaddress import ip_network, IPv4Address
 import io
 import json
 import os
+from pathlib import PurePosixPath
 from pathlib import Path
 import sys
 import tempfile
@@ -359,6 +360,31 @@ class Topology(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "VOLUME_IN_USE|VOLUME_FOREIGN"):
                         owner.observe(spec, machine)
                     machine.directories[mirror] = dict(leaf, dev=leaf["dev"] + 1)
+                    self.assertEqual(owner.observe(spec, machine)[0]["pending"], [["volume", "catalog"]])
+
+    def test_foreign_bind_of_an_ancestor_exposes_the_leaf(self):
+        # review-gpt-10-w: /fixture/mirror bind of an ancestor of the catalog leaf.
+        spec = compile_site(v1(ipv6=False))
+        machine = Machine(spec)
+        machine.prepare()
+        machine.live["volumes"].clear()
+        doc = {"name": "other", "id": sha("other"), "mounts": [], "ports": {}, "networks": {}}
+        machine.live["containers"].append(doc)
+        leaf = PurePosixPath(spec["volumes"]["catalog"]["path"])
+        for depth, ancestor in enumerate(list(leaf.parents)[:-1]):
+            machine.directories.setdefault(str(ancestor), {"dev": 7, "ino": 1000 + depth})
+        mirror = "/fixture/mirror"
+        for field in ("Source", "device", "Mountpoint"):
+            for ancestor in list(leaf.parents)[:-1]:
+                with self.subTest(field=field, ancestor=str(ancestor)):
+                    doc["mounts"] = [{"Type": "bind", "Source": mirror}] if field == "Source" else []
+                    machine.live["volumes"] = [] if field == "Source" else [
+                        {"Name": "other", "Options": {"device": mirror} if field == "device" else None,
+                         "Mountpoint": mirror if field == "Mountpoint" else None}]
+                    machine.directories[mirror] = machine.directories[str(ancestor)]
+                    with self.assertRaisesRegex(ValueError, "VOLUME_IN_USE|VOLUME_FOREIGN"):
+                        owner.observe(spec, machine)
+                    machine.directories[mirror] = {"dev": 99, "ino": 1}
                     self.assertEqual(owner.observe(spec, machine)[0]["pending"], [["volume", "catalog"]])
 
     @unittest.skipUnless(os.name == "posix", "POSIX symlinks")

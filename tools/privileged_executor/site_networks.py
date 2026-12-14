@@ -633,6 +633,14 @@ def storage_facts(spec, live, adapter, resources):
             leaves.add(identity)
         resources["directory:" + path] = row
 
+    ancestors = []
+
+    def leaf_ancestors():
+        if not ancestors:
+            ancestors.append({adapter.source_identity(parent) for source in sources
+                              for parent in source.parents} - {None})
+        return ancestors[0]
+
     def foreign_source(raw, code):
         path = resolved(raw)
         require(frame_spec.disjoint(path, sources), code)
@@ -643,6 +651,8 @@ def storage_facts(spec, live, adapter, resources):
             require(adapter.source_identity(path) not in identities, code)
             if leaves:
                 require(all(adapter.source_identity(p) not in leaves for p in path.parents), code)
+                # A bind alias of an ANCESTOR of a volume leaf also exposes the leaf.
+                require(adapter.source_identity(path) not in leaf_ancestors(), code)
 
     for doc in live["containers"]:
         for mount in doc["mounts"]:
