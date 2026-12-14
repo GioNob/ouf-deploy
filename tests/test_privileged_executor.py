@@ -1795,7 +1795,8 @@ class RoundTrip(unittest.TestCase):
                 request = copy.deepcopy(engine.api.call_args.args[2])
                 host = request.pop("HostConfig")
                 self.assertEqual({k: v for k, v in request.items() if k != "Cmd"},
-                                 dict(config, Env=[*config["Env"][:-1], "OUF_APPLICATION_GATE=1"],
+                                 dict({k: v for k, v in config.items() if k != "Cmd"},
+                                      Env=[*config["Env"][:-1], "OUF_APPLICATION_GATE=1"],
                                       Entrypoint=[*d.RELEASED_ENTRY, "java"]))
                 self.assertEqual(host, dict(NetworkMode="none", ReadonlyRootfs=True, CapDrop=["ALL"],
                     SecurityOpt=["no-new-privileges"], LogConfig={"Type": "none"}, Mounts=[
@@ -1819,6 +1820,20 @@ class RoundTrip(unittest.TestCase):
             self.assertEqual(original, (config, mounts))
             run.return_value.stdout = b"D144-DEFAULT=" + hashlib.sha256(b"OPTIONAL").hexdigest().encode() + b"\n" + success
             self.assertEqual(d.calculate(*args), "a"*64)
+            # Only Boot sees the embedded YAML. Require its confirmation even
+            # for a reference inside a nested default in the runtime ENV.
+            config["Env"].insert(-1, "FALLBACK=${SITE_FRAME:${spring.application.name}}")
+            with self.assertRaisesRegex(mandate.Held, "MATERIALS_DRIFT"):
+                d.calculate(*args)
+            tag = b"D144-CONFIG=" + hashlib.sha256(b"spring.application.name").hexdigest().encode() + b"\n"
+            run.return_value.stdout = tag + success
+            self.assertEqual(d.calculate(*args), "a"*64)
+            config["Env"].pop(-2)
+            # A -D exclusive to the application command is invisible to the calculator JVM.
+            config["Cmd"] = ["-Dspring.application.name=runtime"]
+            with self.assertRaisesRegex(mandate.Held, "MATERIALS_DRIFT"):
+                d.calculate(*args)
+            del config["Cmd"]
             for output in (success * 2, success.removeprefix(b"D144-CLOSED\n"), b"D144-DENIED\n" + success,
                            b"D144-DEFAULT=" + hashlib.sha256(b"SITE_FRAME").hexdigest().encode() + b"\n" + success,
                            b"D144-REF=" + hashlib.sha256(b"HOSTNAME").hexdigest().encode() + b"\n" + success):
@@ -1905,14 +1920,15 @@ class RoundTrip(unittest.TestCase):
         config["Env"].append("SPRING_CONFIG_IMPORT=configtree:/misc/nested/")
         tree = root / "misc/nested"
         (tree / "OUF_SEM_DB_PASSWORD").write_text("fixture")
-        (tree / "spring.application.name").write_text("ouf-semantic-registry")
-        (root / "run/launch.args").write_text("-DD144_OPTION=fixture")
+        (root / "run/launch.args").write_text("-DD144_OPTION=fixture -Dd144.option=fixture")
         env, _ = row_rules.row_environment(config["Env"], mandate.need, origin=dict(Config=config, Mounts=mounts))
         _, names, properties = d.check_inputs(config, d.released_environment(env), mounts)
-        cases = runpy.run_path(str(ROOT / "tests/fixtures/semantic-d080-v33/digest.py"))["CASES"]
-        for value, expected in cases:
+        fixture = runpy.run_path(str(ROOT / "tests/fixtures/semantic-d080-v33/digest.py"))
+        self.assertNotIn("spring.application.name", names)
+        active = names | {"spring.application.name"} | fixture["PROFILE_KEYS"]
+        for value, expected in fixture["CASES"]:
             with self.subTest(value=value), nullcontext() if expected else self.assertRaises(mandate.Held):
-                d.check_placeholders(value, names, properties)
+                d.check_placeholders(value, active, properties)
         for suffix in ("CSV_KEY_FILE", "CATALOG_HASH", "TENANT", "ONBOARDING_CLIENT", "RELEASE_FILE",
                        "CATALOG_FILE", "ATTEST_URI", "INVALIDATE_URI", "TOKEN_ENDPOINT", "CLIENT_ID",
                        "CLIENT_SECRET_FILE"):
@@ -1922,8 +1938,62 @@ class RoundTrip(unittest.TestCase):
         self.assertIn("OUF_SEM_DB_PASSWORD", names)
         self.assertFalse(any(e.startswith("OUF_SEM_DB_PASSWORD=") for e in env))
         with self.assertRaisesRegex(mandate.Held, "MATERIALS_DRIFT"):
-            d.check_placeholders("${spring.application.name}", names - {"spring.application.name"}, properties)
+            d.check_placeholders("${spring.application.name}", names, properties)
         d.check_placeholders("${D144_OPTION:}", names | {"D144_OPTION"}, properties)
+
+    def test_discovery_dotted_definitions_require_config_and_no_system_override(self):
+        d = pipeline.discovery
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        config, mounts, _ = self.discovery_frame(root)
+        env = config["Env"] + ["SPRING_CONFIG_IMPORT=configtree:/misc/nested/",
+                               "site.name=env", "REFERENCE=${site.name}"]
+        with self.assertRaisesRegex(mandate.Held, "MATERIALS_DRIFT"):
+            d.check_inputs(config, env, mounts)
+        (root / "misc/nested/site.name").write_text("from-tree")
+        d.check_inputs(config, env, mounts)
+        option = "-Dsite.name=override"
+        for field in ("Cmd", "Entrypoint", "JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS"):
+            frame = dict(config)
+            trial = [e for e in env if not e.startswith(field + "=")]
+            if field in ("Cmd", "Entrypoint"):
+                frame[field] = [option]
+            else:
+                trial.append(field + "=" + option)
+            with self.subTest(field=field), self.assertRaisesRegex(mandate.Held, "MATERIALS_DRIFT"):
+                d.check_inputs(frame, trial, mounts)
+        (root / "run/launch.args").write_text('-Dsite."name"=argfile')
+        with self.assertRaisesRegex(mandate.Held, "MATERIALS_DRIFT"):
+            d.check_inputs(config, env, mounts)
+
+    def test_d080_controls_preserve_origin_env_order_and_reject_drift(self):
+        control = runpy.run_path(str(ROOT / "tests/fixtures/semantic-d080-v33/digest.py"))["control_frame"]
+        pin = "f"*64
+        switches = [*row_rules.ROW_KEYS, row_rules.MIRROR_KEYS[0]]
+        env = ["SITE_FRAME=ci-88-on", "OUF_ONTOPIA_MANIFEST_SHA256=" + pin,
+               "OUF_APPLICATION_GATE=0", "OUF_ONTOPIA_SNAPSHOT_DIRECTORY=/switch/mirror",
+               *(key + "=false" for key in reversed(switches)), "EXTRA=a=b"]
+        host = dict(Binds=["/tmp/fixture:/fixture:ro"], NetworkMode="container:db")
+        origin = dict(Id="origin", Image="image", State=dict(Status="created"),
+                      Config=dict(Env=env), HostConfig=host)
+        engine = Mock()
+        engine.inspect.return_value = origin
+        self.assertIs(control(engine, "control", "image", ["old"]), origin)
+        engine.api.assert_not_called()
+        for bad in (env + ["OUF_SEM_DB_PASSWORD=value"], env + [env[0]], env[:-2],
+                    [e.replace("=false", "=true") for e in env]):
+            engine.inspect.return_value = dict(origin, Config=dict(Env=bad))
+            with self.assertRaises(mandate.Held):
+                control(engine, "control", "image", ["old"])
+        expected = [e.replace("=false", "=true") for e in env]
+        engine.api.return_value = dict(Id="target")
+        for actual in (expected, expected[::-1], expected[:-1], expected + [expected[0]],
+                       [*expected[:-1], "EXTRA=changed"], env, [e.replace("GATE=0", "GATE=1") for e in expected]):
+            target = dict(origin, Id="target", Config=dict(Env=actual))
+            engine.inspect.side_effect = [origin, target]
+            with self.subTest(actual=actual), nullcontext() if actual == expected else self.assertRaises(mandate.Held):
+                self.assertIs(control(engine, "mirror", "image", ["origin", pin]), target)
+            engine.api.assert_called_with("POST", "/containers/create?name=mirror",
+                                          dict(Image="image", Env=expected, HostConfig=host))
 
     def test_discovery_gate_rechecks_profile_argfile_and_arbitrary_inputs(self):
         d = pipeline.discovery
@@ -1964,7 +2034,7 @@ class RoundTrip(unittest.TestCase):
             tree = root / "bindings"
             tree.mkdir()
             leaf = tree / "ouf.semantic.discovery-worker.frame-id"
-            leaf.write_bytes(b"one")
+            leaf.write_bytes(b"${spring.application.name}")
             config = dict(Image=image, WorkingDir="/app", User="10001:10001",
                           Env=["SPRING_CONFIG_IMPORT=configtree:/settings/"])
             mounts = [dict(Source=str(tree), Destination="/settings", Type="bind", RW=False)]
@@ -1989,8 +2059,9 @@ class RoundTrip(unittest.TestCase):
                     d.reviewed_calculations(cfg, plan)
                 java.return_value = "a"*64
                 plan["discoveryCalculations"] = d.reviewed_calculations(cfg, plan)
+                refs = {"required": ["spring.application.name"]}
                 self.assertEqual([(call.args[1], call.kwargs) for call in java.call_args_list],
-                                 [(source["Image"], {"inputs_only": True}), (image, {})]*2 + [(image, {})])
+                                 [(source["Image"], dict(refs, inputs_only=True)), (image, refs)]*2 + [(image, refs)])
                 self.assertEqual(plan["discoveryCalculations"], {
                     side: dict(materialsSha256=value, localConfigurationDigest="a"*64)
                     for side, value in (("source", prior), ("target", sha))})

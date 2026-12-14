@@ -15,7 +15,7 @@
     "pending": ["review", "a2JointSourceReference", "sitePreflight46"]
   },
   "semanticT2D141": {
-    "dateLocal": "2026-12-14",
+    "dateLocal": "2026-12-15",
     "status": "OFFLINE_ONLY",
     "document": "docs/design/SEMANTIC_ROW_MODEL_SWITCHES.md",
     "extends": "semanticT2D140",
@@ -27,7 +27,7 @@
     "calculator": "tools/semantic_discovery_digest/DiscoveryDigest.java",
     "digestEvidence": ["databaseConfigurationDigest", "localConfigurationDigest", "materialsSha256"],
     "materialInputs": ["sideImage", "harnessSha256", "completeEnv", "postUsr1Env", "entrypoint", "cmd", "user", "workingDir", "allMountsAndRecursiveContents"],
-    "placeholderPolicy": "ouf.discovery.placeholders.v2",
+    "placeholderPolicy": "ouf.discovery.placeholders.v3",
     "calculatorFrameCheck": "inspectBeforeStart",
     "drainedChecks": ["beforeStop", "beforeWorkerAdmissionSameGeneration"],
     "quietConfirmation": {

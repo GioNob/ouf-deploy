@@ -25,6 +25,8 @@ import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.context.annotation.ImportCandidates;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.boot.info.BuildProperties;
+import org.springframework.boot.origin.OriginLookup;
+import org.springframework.boot.origin.TextResourceOrigin;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Import;
@@ -41,10 +43,13 @@ public class DiscoveryDigest {
    * This entry point also works on the predecessor without loading #88's beans. */
   public static class Inputs {
     private static final Pattern NAME = Pattern.compile("[A-Za-z_][A-Za-z0-9_.-]*(?=[:}])");
+    private static final List<String> RESERVED = List.of("java.", "jdk.", "sun.", "user.", "os.",
+        "file.", "line.", "path.", "loader.", "spring.boot.loader.");
 
     // D-144, Vincolo del sito. A2 also compares these sets to the reviewed
     // post-USR1 ENV, mounted configtree and runtime-only launcher arguments.
     private final Set<String> supplied = new TreeSet<>(System.getenv().keySet());
+    private final Set<String> configured = new TreeSet<>();
     private final Set<String> properties = new TreeSet<>();
     private final Set<String> names = new TreeSet<>();
 
@@ -54,7 +59,10 @@ public class DiscoveryDigest {
         var match = NAME.matcher(value).region(i + 2, value.length());
         if (!match.lookingAt() || value.indexOf('}', match.end()) < 0) throw new IllegalStateException();
         String name = match.group();
-        if (!supplied.contains(name) && (name.contains(".") || properties.contains(name))) {
+        if (name.contains(".")) {
+          if (!configured.contains(name) || properties.contains(name)
+              || RESERVED.stream().anyMatch(name::startsWith)) throw new IllegalStateException();
+        } else if (!supplied.contains(name) && properties.contains(name)) {
           throw new IllegalStateException();
         }
         names.add(name);
@@ -71,14 +79,32 @@ public class DiscoveryDigest {
           && Files.readString(Path.of(argfile.substring(1)), StandardCharsets.ISO_8859_1).contains("#{")) {
         throw new IllegalStateException();
       }
-      // Only the literal configtree import admitted by A2 supplies names.
+      // Collect all active definitions before checking even the first reference.
+      // System properties, ENV and synthetic sources cannot attest a dotted name.
+      for (var source : environment.getPropertySources()) {
+        if (source instanceof EnumerablePropertySource<?> entries) {
+          for (String key : entries.getPropertyNames()) {
+            if (key.contains(".") && OriginLookup.getOrigin(entries, key) instanceof TextResourceOrigin origin
+                && origin.getResource() != null) {
+              String file = origin.getResource().getFilename();
+              if (file != null && (file.endsWith(".yml") || file.endsWith(".yaml") || file.endsWith(".properties"))) {
+                configured.add(key);
+              }
+            }
+          }
+        }
+      }
       String tree = System.getenv("SPRING_CONFIG_IMPORT");
       if (tree != null) {
         if (!tree.startsWith("configtree:")) throw new IllegalStateException();
         Path root = Path.of(tree.substring("configtree:".length()));
         try (var paths = Files.walk(root)) {
           var files = paths.filter(Files::isRegularFile).toList();
-          for (Path file : files) supplied.add(root.relativize(file).toString().replace('/', '.'));
+          for (Path file : files) {
+            String key = root.relativize(file).toString().replace('/', '.');
+            supplied.add(key);
+            configured.add(key);
+          }
           for (Path file : files) collect(new String(Files.readAllBytes(file), StandardCharsets.UTF_8));
         }
       }
@@ -98,7 +124,7 @@ public class DiscoveryDigest {
       }
       var sha = MessageDigest.getInstance("SHA-256");
       for (String name : names) {
-        String tag = supplied.contains(name) ? "D144-REF=" : "D144-DEFAULT=";
+        String tag = name.contains(".") ? "D144-CONFIG=" : supplied.contains(name) ? "D144-REF=" : "D144-DEFAULT=";
         System.out.println(tag + HexFormat.of().formatHex(sha.digest(name.getBytes(StandardCharsets.UTF_8))));
       }
     }

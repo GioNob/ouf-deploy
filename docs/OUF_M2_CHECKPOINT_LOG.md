@@ -1749,3 +1749,13 @@ Il controllo Python ammette gli YAML originali #85 e #88 con password e
 assenti dall'ENV. D-080 confronta la regola Python e Java sul profilo
 attivo, incluso il rifiuto di SpEL, e applica l'ammissione A2 agli ENV
 dei controlli. Verifica Java e Docker ancora da eseguire in CI hosted.
+
+## 15 dicembre 2026 · Task 91-d · Configurazione attiva e ordine ENV
+
+Il controllo Python ammette gli YAML originali #85 e #88 con la sola
+password nel configtree. D-080 verifica i medesimi casi con Boot.
+Il [run 88b](https://github.com/GioNob/ouf-deploy/actions/runs/49414332687)
+si è fermato al confronto ENV. La CLI Docker 29.5.3 locale ha inviato
+ordini diversi a parità di chiavi. La fixture usa la CREATE Engine per B
+e verifica la lista completa contro A2. Restano da provare in CI la
+compilazione Java e le transizioni con i CID reali.

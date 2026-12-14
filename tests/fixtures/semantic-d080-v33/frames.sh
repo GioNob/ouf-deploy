@@ -335,9 +335,8 @@ create_app "$previous" "$old_id" "${common[@]}" "${off[@]}" "${worker[@]}"
 # The digest controls use the A2 channels, including the mandatory file secret.
 mkdir "$tmp/tree"
 printf '%s' ci-only > "$tmp/tree/OUF_SEM_DB_PASSWORD"
-printf '%s' ouf-semantic-registry > "$tmp/tree/spring.application.name"
 printf '%s\n' '-Djavax.net.ssl.trustStore=/fixture/trust.p12' \
-  '-Djavax.net.ssl.trustStorePassword=fixture-only' '-DD144_OPTION=fixture' > "$tmp/control.args"
+  '-Djavax.net.ssl.trustStorePassword=fixture-only' '-DD144_OPTION=fixture' '-Dd144.option=fixture' > "$tmp/control.args"
 control_channels=(-e OUF_SEM_DB_URL=jdbc:postgresql://127.0.0.1:5432/semantic -e OUF_SEM_DB_USER=semantic
   -e SPRING_CONFIG_IMPORT=configtree:/run/tree/ -v "$tmp/tree:/run/tree:ro"
   -e JDK_JAVA_OPTIONS=@/run/launch.args
@@ -373,8 +372,7 @@ EOF
     -e OUF_DISCOVERY_WORKER_ENABLED=false -v "$switch_dir:/switch:ro"
     -e OUF_ONTOPIA_SNAPSHOT_DIRECTORY=/switch/mirror -e OUF_ONTOPIA_MANIFEST_SHA256="$mirror_pin")
   create_app "$db-mirror-origin" "$new_id" "${mirror_control[@]}" "${off[@]}"
-  create_app "$db-mirror" "$new_id" "${mirror_control[@]}" -e OUF_ONTOPIA_MIRROR_ENABLED=true \
-    -e OUF_SEM_ROW_MODEL_ENABLED=true -e OUF_SEM_ROW_MODEL_REMOTE_ENABLED=true -e OUF_SEM_ROW_MODEL_V2_ENABLED=true
+  # digest.py creates the mirror via the Engine, preserving the origin's ENV order.
   create_app "$candidate" "$new_id" "${common[@]}" -e OUF_DISCOVERY_WORKER_FRAME_ID=ci-88-on \
     "${worker[@]}" "${row_args[@]}"
 else

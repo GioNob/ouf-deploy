@@ -1,11 +1,10 @@
 # Stato corrente OUF
 
-14 dicembre 2026 · Task 91. [D-144](design/SEMANTIC_ROW_MODEL_SWITCHES.md#stato-sql-e-digest-locale-d-144)
+15 dicembre 2026 · Task 91-d. [D-144](design/SEMANTIC_ROW_MODEL_SWITCHES.md#stato-sql-e-digest-locale-d-144)
 sostituisce i controlli remoti di D-141 con due letture SQL V33 e il
-calcolo isolato con #88. Il [vincolo 91-c](design/SEMANTIC_ROW_MODEL_SWITCHES.md#vincolo-del-sito-per-d-144)
-ammette ENV post-USR1, configtree revisionato e default fuori dallo spazio
-delle proprietà JVM. Vieta SpEL. A2 ricontrolla i materiali sul CID entrante.
-Verificare il binding di `spring.application.name` prima di rifare i pin.
+calcolo isolato con #88. Il [vincolo v3](design/SEMANTIC_ROW_MODEL_SWITCHES.md#vincolo-del-sito-per-d-144)
+ammette `spring.application.name` dagli YAML attivi #85/#88. D-080
+conserva l'ordine ENV dell'origine nella CREATE del mirror B.
 Solo verifica offline. Restano D-080 hosted
 88a/88b con confronto HTTP e ritorno urgente, qualifica PostgreSQL della
 transazione A2, pin del JAR e materiali del sito, rigenerazione e

@@ -148,15 +148,22 @@ il calcolatore passa da `/bin/sh` dell'immagine, direttamente alla fase
 
 La regola D-144 per Python e Java vale per ogni riferimento `${NOME}`
 o `${NOME:default}`, anche nei default annidati inutilizzati. Il nome
-deve essere statico. Basta che soddisfi una di queste condizioni.
+deve essere statico. Per i nomi senza punti basta una di queste condizioni.
 
 1. È presente con quel nome esatto nell'ENV effettivo post-USR1.
-2. È fornito dal configtree montato revisionato. I percorsi relativi
-   delle foglie formano i nomi, con un punto fra i componenti.
-3. È assente da entrambi, non contiene punti e nessuna opzione `-D` del
+2. È fornito dal configtree montato revisionato.
+3. È assente da entrambi e nessuna opzione `-D` del
    runtime o del calcolatore lo definisce, inclusi gli argfile. In questo
    caso Spring risolve lo stesso default nei due processi, anche quando
    è vuoto. L'ammissione non assegna valori ai riferimenti senza default.
+
+Un nome con punti richiede una definizione esatta nei documenti YAML o
+properties attivi oppure nel configtree revisionato, che unisce con punti
+i componenti dei percorsi relativi. La sola ENV e il default non bastano.
+Sono vietati i prefissi `java.`, `jdk.`, `sun.`, `user.`, `os.`, `file.`,
+`line.`, `path.`, `loader.` e `spring.boot.loader.` e ogni nome definito
+con `-D` dal runtime o dal calcolatore, anche tramite argfile,
+`JAVA_TOOL_OPTIONS` o `JDK_JAVA_OPTIONS`.
 
 La sequenza `#{` è vietata per impedire la valutazione di SpEL. A2 controlla
 ENV, opzioni JVM, argfile anche dopo decodifica e configtree. Restano
@@ -167,15 +174,20 @@ sorgenti. Boot seleziona i profili e decodifica YAML e properties.
 A2 rifiuta il segnale di diniego. Confronta in memoria gli SHA-256 dei
 nomi forniti e assenti con i propri insiemi, così rileva aggiunte di
 Docker, export persi dalla shell o `-D` esclusivi del runtime. Nessun
-nome o valore privato entra nella ricevuta. Su #85 si esegue anche la
+nome o valore privato entra nella ricevuta. Per i riferimenti puntati
+che A2 non trova nel configtree, il piano richiede la conferma di Boot
+tramite `D144-CONFIG` e vincola l'elenco al digest dei materiali.
+Su #85 si esegue anche la
 sola verifica delle sorgenti prima della proiezione su #88.
 
 I due `application.yml` ammettono gli undici default vuoti del modello
 senza aggiunte all'ENV. La password `OUF_SEM_DB_PASSWORD` proviene dal
-configtree. Anche `${spring.application.name}` richiede un nome revisionato
-nei casi 1 o 2, perché contiene punti. D-080 lo fornisce nel configtree.
-Verificare il binding del sito prima di rigenerare i pin del JAR e dei
-materiali per `ouf.discovery.placeholders.v2`.
+configtree. Entrambi gli YAML definiscono `spring.application.name` e lo
+richiamano alla riga 17. D-080 lascia la sola password nel configtree.
+Per B la fixture crea il mirror via Engine mantenendo l'ordine dell'ENV
+dell'origine e confronta l'intera lista con la proiezione A2 prima di
+applicare le assegnazioni post-USR1. Rigenerare i pin del JAR e dei
+materiali per `ouf.discovery.placeholders.v3` dopo la qualifica hosted.
 
 L'equivalenza degli input tutela la disponibilità. L'integrità è garantita
 da [DiscoveryFrame.enter() di #88](https://github.com/GioNob/ouf-semantic-registry/blob/2f3c3a8187feb2ef8684a9899316082d991caef0/src/main/java/it/comune/trieste/ouf/semantic/application/DiscoveryFrame.java#L60-L73).

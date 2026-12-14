@@ -31,7 +31,8 @@ BEGIN_FILES = {"discovery-begin.claim", "discovery-begin.receipt"}
 MATERIALS = "SEMANTIC_DISCOVERY_MATERIALS_DRIFT"
 CALCULATOR = "SEMANTIC_DISCOVERY_CALCULATION_HELD"
 HARNESS = "discovery-digest.jar"
-INPUT_POLICY = "ouf.discovery.placeholders.v2"
+INPUT_POLICY = "ouf.discovery.placeholders.v3"
+RESERVED = ("java.", "jdk.", "sun.", "user.", "os.", "file.", "line.", "path.", "loader.", "spring.boot.loader.")
 ENV_REFERENCE = re.compile(r"([A-Za-z_][A-Za-z0-9_.-]*)(?=[:}])")
 
 
@@ -39,13 +40,21 @@ def material_check(condition, _code):
     need(condition, MATERIALS)
 
 
-def check_placeholders(value, names, properties):
+def check_placeholders(value, names, properties, *, pending=None):
     """D-144, Vincolo del sito. Check even unused defaults before resolution."""
     need("#{" not in value, MATERIALS)
     for start in re.finditer(r"\$\{", value):
         key = ENV_REFERENCE.match(value, start.end())
         need(key and value.find("}", key.end()) >= 0, MATERIALS)
-        need(key[1] in names or ("." not in key[1] and key[1] not in properties), MATERIALS)
+        name = key[1]
+        if "." in name:
+            need(not name.startswith(RESERVED) and name not in properties, MATERIALS)
+            if name not in names:
+                # Only Boot can select active documents inside the pinned image.
+                need(pending is not None, MATERIALS)
+                pending.add(name)
+        else:
+            need(name in names or name not in properties, MATERIALS)
 
 
 def calculator_command(inputs_only):
@@ -55,9 +64,10 @@ def calculator_command(inputs_only):
             "-cp", "/app/application.jar", "org.springframework.boot.loader.launch.PropertiesLauncher"]
 
 
-def check_inputs(config, env, mounts):
+def check_inputs(config, env, mounts, *, pending=None):
     entries = dict(entry.split("=", 1) for entry in env)
-    names = set(entries)
+    # A dotted ENV key is never a configuration definition.
+    names = {key for key in entries if "." not in key}
     tree = None
     if "SPRING_CONFIG_IMPORT" in entries:
         tree = channel_source(entries["SPRING_CONFIG_IMPORT"], True, mounts, material_check)
@@ -84,15 +94,16 @@ def check_inputs(config, env, mounts):
         elif token.startswith("-D"):
             properties.add(token[2:].partition("=")[0])
     for value in [*env, *options, *names, *decoded]:
-        check_placeholders(value, names, properties)
+        check_placeholders(value, names, properties, pending=pending)
     return tree, names, properties
 
 
-def content_identity(path, *, tree=None, tree_names=None, properties=None):
+def content_identity(path, *, tree=None, tree_names=None, properties=None, pending=None):
     """Fingerprint a regular file or a complete tree, without following links."""
     before = path.lstat()
     if stat.S_ISDIR(before.st_mode):
-        result = digest({child.name: content_identity(child, tree=tree, tree_names=tree_names, properties=properties)
+        result = digest({child.name: content_identity(child, tree=tree, tree_names=tree_names,
+                                                      properties=properties, pending=pending)
                          for child in sorted(path.iterdir())})
     else:
         need(stat.S_ISREG(before.st_mode), MATERIALS)
@@ -103,7 +114,7 @@ def content_identity(path, *, tree=None, tree_names=None, properties=None):
                 result = hashlib.file_digest(stream, "sha256").hexdigest()
             else:
                 data = stream.read()
-                check_placeholders(data.decode("utf-8", "surrogateescape"), tree_names, properties)
+                check_placeholders(data.decode("utf-8", "surrogateescape"), tree_names, properties, pending=pending)
                 result = hashlib.sha256(data).hexdigest()
     after = path.lstat()
     need(os.path.samestat(before, after) and before.st_ctime_ns == after.st_ctime_ns
@@ -115,7 +126,7 @@ def configuration_frame(config, mounts, image):
     return checked_configuration(config, mounts, image)[0]
 
 
-def checked_configuration(config, mounts, image):
+def checked_configuration(config, mounts, image, *, pending=None):
     """The same complete Docker inputs for review, calculation and the incoming gate."""
     env = config["Env"]
     names = set()
@@ -140,27 +151,28 @@ def checked_configuration(config, mounts, image):
     effective = released_environment(env)
     frame = dict(Image=image, Env=effective, WorkingDir=config["WorkingDir"], User=config["User"],
                  Mounts=sorted(mounts, key=lambda mount: mount["Destination"]))
-    return frame, check_inputs(config, effective, mounts)
+    return frame, check_inputs(config, effective, mounts, pending=pending)
 
 
-def material_frame(config, mounts, image, harness_sha, *, root=None):
-    frame, (tree, names, properties) = checked_configuration(config, mounts, image)
+def material_frame(config, mounts, image, harness_sha, *, root=None, pending=None):
+    frame, (tree, names, properties) = checked_configuration(config, mounts, image, pending=pending)
     contents = {}
     for mount in frame["Mounts"]:
         dest = mount["Destination"]
         source = Path(mount["Source"])
-        contents[dest] = content_identity(source, tree=tree, tree_names=names, properties=properties)
+        contents[dest] = content_identity(source, tree=tree, tree_names=names, properties=properties, pending=pending)
         if root is not None:
             # Docker inspect alone cannot detect an old inode retained by a bind.
             live = root.joinpath(*PurePosixPath(dest).parts[1:])
             need(content_identity(live) == contents[dest], MATERIALS)
-    return {"policy": INPUT_POLICY, "dockerEnv": list(config["Env"]), "frame": frame,
+    return {"policy": INPUT_POLICY, "activeReferences": sorted(pending or ()),
+            "dockerEnv": list(config["Env"]), "frame": frame,
             "entrypoint": config.get("Entrypoint"), "cmd": config.get("Cmd"),
             "harnessSha256": harness_sha, "contents": contents}
 
 
 def materials(config, mounts, image, harness_sha, *, root=None):
-    return digest(material_frame(config, mounts, image, harness_sha, root=root))
+    return digest(material_frame(config, mounts, image, harness_sha, root=root, pending=set()))
 
 
 def readonly_mount(mount):
@@ -208,10 +220,11 @@ def check_calculator(doc, request, runtime, harness):
     need(actual == expected, CALCULATOR)
 
 
-def calculate(socket, image, harness, config, mounts, *, inputs_only=False):
+def calculate(socket, image, harness, config, mounts, *, inputs_only=False, required=()):
     """Only START the checked, local image ID. Attach without retaining Java logs."""
     need(re.fullmatch(r"sha256:[0-9a-f]{64}", image) and harness.is_absolute(), CALCULATOR)
-    runtime, (_, names, properties) = checked_configuration(config, mounts, image)
+    pending = set(required)
+    runtime, (_, names, properties) = checked_configuration(config, mounts, image, pending=pending)
     request = calculator_request(runtime, harness, inputs_only=inputs_only, gated=config.get("Entrypoint") == ENTRY)
     engine = Docker({"dockerSocket": socket})
     try:
@@ -233,13 +246,19 @@ def calculate(socket, image, harness, config, mounts, *, inputs_only=False):
     need(result.returncode == 0 and output.count(b"D144-CLOSED") == 1, CALCULATOR)
     # Reject Docker additions, exports lost in the shell and runtime-only -D names.
     supplied = {hashlib.sha256(name.encode()).hexdigest().encode() for name in names}
-    reserved = supplied | {hashlib.sha256(name.encode()).hexdigest().encode() for name in properties}
+    system = {hashlib.sha256(name.encode()).hexdigest().encode() for name in properties}
+    configured = set()
     for line in output:
         if line.startswith(b"D144-REF="):
             need(line.removeprefix(b"D144-REF=") in supplied, MATERIALS)
         if line.startswith(b"D144-DEFAULT="):
             key = line.removeprefix(b"D144-DEFAULT=")
-            need(re.fullmatch(rb"[0-9a-f]{64}", key) and key not in reserved, MATERIALS)
+            need(re.fullmatch(rb"[0-9a-f]{64}", key) and key not in supplied and key not in system, MATERIALS)
+        if line.startswith(b"D144-CONFIG="):
+            key = line.removeprefix(b"D144-CONFIG=")
+            need(re.fullmatch(rb"[0-9a-f]{64}", key) and key not in system, MATERIALS)
+            configured.add(key)
+    need(all(hashlib.sha256(name.encode()).hexdigest().encode() in configured for name in pending), MATERIALS)
     lines = [line for line in output if line.startswith(b"D144=")]
     if inputs_only:
         need(not lines, CALCULATOR)
@@ -264,7 +283,8 @@ def reviewed_calculations(cfg, frame):
         for side, config in (("source", frame["template"]["Config"]), ("target", frame["request"])):
             runtime_image = model[side + "Image"]
             need(config["Image"] == runtime_image, MATERIALS)
-            inputs = material_frame(config, mounts, runtime_image, pin)
+            inputs = material_frame(config, mounts, runtime_image, pin, pending=set())
+            required = inputs["activeReferences"]
             sha = digest(inputs)
             need(sha == profile[side + "MaterialsSha256"], MATERIALS)
             if side == "source" and model["roles"] == STEP_A:
@@ -275,8 +295,8 @@ def reviewed_calculations(cfg, frame):
             need(hashlib.sha256(row_bytes(harness, need, private=False)).hexdigest() == pin, CALCULATOR)
             if runtime_image != image:
                 # The #88 projection cannot attest to the embedded #85 profile files.
-                calculate(cfg["socket"], runtime_image, harness, config, mounts, inputs_only=True)
-            local = calculate(cfg["socket"], image, harness, config, mounts)
+                calculate(cfg["socket"], runtime_image, harness, config, mounts, inputs_only=True, required=required)
+            local = calculate(cfg["socket"], image, harness, config, mounts, required=required)
             need(local == profile[side + "Digest"], CALCULATOR)
             need(sha == materials(config, mounts, runtime_image, pin)
                  and hashlib.sha256(row_bytes(harness, need, private=False)).hexdigest() == pin, MATERIALS)
