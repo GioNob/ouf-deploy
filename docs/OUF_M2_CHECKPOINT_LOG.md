@@ -1707,3 +1707,11 @@ La guardia A2 rileva ancora il primo inserimento dopo la riga 204 di
 Nessun intervento sul sito.
 
 14 dicembre 2026 - Task 89. Riprodotto offline su `62f13046` il rifiuto del ruolo condiviso nel passaggio 45 a 46. A2 ora lo accetta e mantiene `SEMANTIC_DATABASE_PROFILE_REQUIRED` per `semanticDatabase` assente, di tipo diverso da dizionario o con schema diverso da `ouf_sem`.
+
+## 14 dicembre 2026 · Task 90 · Drain discovery D-141
+
+Riprodotta la scadenza con GET passivi e base quieta nel motore simulato
+per andata A e ritorno 47. A2 applica la [conferma V33](design/SEMANTIC_ROW_MODEL_SWITCHES.md#conferma-della-quiete-in-a2)
+nella transazione di apertura. Conservati doppio GET, stop della coorte,
+gate e attivazione prima del segnale. La prova D-080 con poller separato
+resta distinta. Nessuna prova su PostgreSQL o sul sito.

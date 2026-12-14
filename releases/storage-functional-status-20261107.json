@@ -23,6 +23,14 @@
     "roles": ["forward-A", "return-A-to-85", "forward-B", "return-B-to-A"],
     "requiredTimeout": "semantic.discoveryDrain.maxSeconds",
     "drainedChecks": ["beforeStop", "beforeWorkerAdmissionSameGeneration"],
+    "quietConfirmation": {
+      "owner": "A2",
+      "transaction": "begin_discovery_drain",
+      "predicate": "ouf_sem.discovery_quiescent()",
+      "legacyRequiresQuietBeforeBegin": true,
+      "unfinishedWorkOwner": "Semantic #88",
+      "offlineSequences": [45, 46, 47]
+    },
     "drainResume": {
       "scope": ["siteSha256", "role", "generation", "configurationDigest", "decision"],
       "states": ["NOT_STARTED", "BEGUN", "DRAIN_FAILED", "DRAINED", "STOPPED"],
