@@ -17,6 +17,21 @@ class State(Enum):
     ACTIVATED = auto()
 
 
+# Only changes of state are edges. Re-reading an immutable proof is not a transition.
+TRANSITIONS = {
+    State.NOT_STARTED: {State.BEGUN, State.DRAIN_FAILED},
+    State.BEGUN: {State.DRAINED, State.DRAIN_FAILED},
+    State.DRAINED: {State.STOPPED, State.DRAIN_FAILED},
+    State.DRAIN_FAILED: set(),
+    State.URGENT: {State.STOPPED, State.DRAIN_FAILED},
+    State.STOPPED: {State.SUCCESSOR_ISOLATED},
+    State.SUCCESSOR_ISOLATED: {State.SECOND_PROOF, State.DRAIN_FAILED},
+    State.SECOND_PROOF: {State.ACTIVATED},
+    State.ACTIVATED: set(),
+}
+RETURN_ONLY = {(State.NOT_STARTED, State.DRAINED), (State.DRAIN_FAILED, State.URGENT)}
+
+
 class Ledger:
     """Immutable files. The executor supplies private read, exclusive save and claim-before-effect."""
     def __init__(self, change, log, read, save, *, prefix=None):
@@ -26,9 +41,12 @@ class Ledger:
         self.root = log.path.parent
         self.change = change
         self.record("begin")  # Validate the run before publishing any locator.
-        base = f"{self.prefix}-{change.site}-{change.role}-"
+        self.site_prefix = f"{self.prefix}-{change.site}-"
+        base = self.site_prefix + change.role + "-"
         self.begin = self.root / (base + "begin")
         self.failure = self.root / (base + "failed")
+        self.reconciled = self.root / (base + "reconciled")
+        self.relapse = self.root / (base + "relapse")
         self.stop = self.root / (base + "stopped")
         self.activation = self.root / (base + "activation")
         self.first = self.root / (base + "drained")
@@ -53,6 +71,13 @@ class Ledger:
 
     def inherited(self):
         raise ValueError("no inherited fence")
+
+    def generation_failed(self, generation):
+        # Roles share a generation. Check only site locators, never infer order
+        # from run numbers or import another role's proof as authorization.
+        return any(self.read(path)["generation"] == generation
+                   for path in self.root.iterdir()
+                   if path.name.startswith(self.site_prefix) and path.name.endswith("-failed"))
 
     def failed(self, initial):
         failure = self.read(self.failure)
@@ -86,6 +111,10 @@ class Engine:
     def check(self, condition):
         if not condition:
             raise self.error(self.held)
+
+    def transition(self, source, target):
+        self.check(target in TRANSITIONS.get(source, ())
+                   or (self.change.returning and (source, target) in RETURN_ONLY))
 
     def scope(self):
         c = self.change
@@ -130,6 +159,7 @@ class Engine:
         return initial
 
     def failure(self, initial):
+        self.check(self.book.record("failed", self.book.read(self.book.failure)).is_file())
         failed = self.book.failed(initial)
         self.validate(failed, initial=initial)
         self.check(failed["state"] == "DRAIN_FAILED" and not failed["urgent"])
@@ -142,26 +172,38 @@ class Engine:
                    and receipt["failedRun"] == failed["run"] and pin(receipt["stopProofSha256"])
                    and receipt["event"] == digest({"failure": failed, "stopProofSha256": receipt["stopProofSha256"]}))
 
+    def failure_pending(self):
+        b = self.book
+        # A failed second proof supersedes even a signed stop. Never reopen it.
+        if b.relapse.exists():
+            return True
+        if not b.failure.exists() or b.reconciled.exists():
+            return False
+        return not b.first.exists() or not b.read_first()["urgent"]
+
     def frozen(self):
-        first = self.book.read_first()
+        b = self.book
+        self.check(not self.failure_pending() and b.first.is_file())
+        first = b.read(b.reconciled) if b.reconciled.exists() else b.read_first()
         initial = self.initial(first)
         self.validate(first, initial=initial)
         self.check(first["state"] == "DRAINED" and first["urgent"] == self.book.failure.exists())
         if first["urgent"]:
-            self.check_urgent(initial, self.book.urgent(first))
+            self.check_urgent(initial, b.urgent(first))
+        else:
+            self.check(not b.generation_failed(first["generation"]))
         return first
 
     def state(self):
         b = self.book
+        if self.failure_pending():
+            return State.DRAIN_FAILED
         if b.stop.exists():
             first = self.frozen()
             self.check(b.read(b.stop) == first)
             return self.activation_state(first)
         if b.first.exists():
             return State.URGENT if self.frozen()["urgent"] else State.DRAINED
-        if b.failure.exists():
-            self.failure(self.initial())
-            return State.DRAIN_FAILED
         if b.begin.exists():
             self.initial()
             return State.BEGUN
@@ -169,6 +211,8 @@ class Engine:
 
     def _start(self, initial):
         self.check(initial["state"] == "ACTIVE" and not initial["urgent"])
+        self.check(not self.book.generation_failed(initial["generation"]))
+        self.transition(State.NOT_STARTED, State.BEGUN)
         seconds = self.change.max_seconds
 
         def begin():
@@ -190,11 +234,30 @@ class Engine:
             row = self.observe(expected=initial["generation"])
         return row
 
+    def _fail(self, state, row, initial):
+        b = self.book
+        if state == State.DRAIN_FAILED:
+            self.check(not row["urgent"] and self.adapter.verifyFrame(initial, None) is True)
+            raise self.error(self.urgent_required)
+        self.transition(state, State.DRAIN_FAILED)
+        proof = dict(row, decision=initial["decision"])
+        # Publish the veto before any fallible check or per-run write. Only a
+        # complete, verified pair can later authorize an urgent return.
+        b.save(b.relapse if b.failure.exists() else b.failure, proof)
+        if state not in (State.NOT_STARTED, State.SUCCESSOR_ISOLATED):
+            self.check(not row["urgent"] and self.adapter.verifyFrame(initial, None) is True)
+        b.save(b.record("failed"), proof)
+        raise self.error(self.urgent_required)
+
     def outgoing(self, *, already_drained=False):
         b, state = self.book, self.state()
         self.check(state in (State.NOT_STARTED, State.BEGUN, State.DRAIN_FAILED, State.DRAINED, State.URGENT))
+        if state == State.DRAIN_FAILED:
+            self.check(b.begin.exists() and not b.stop.exists() and not b.relapse.exists())
         row = self.observe()
-        if already_drained:
+        if state == State.NOT_STARTED and row["state"] == "DRAIN_FAILED":
+            self._fail(state, row, row)
+        if already_drained and row["state"] != "DRAIN_FAILED":
             self.check(row["state"] == "DRAINED" and not row["urgent"])
         if state == State.NOT_STARTED and row["state"] == "ACTIVE":
             self._start(row)
@@ -212,15 +275,12 @@ class Engine:
         self.match_generation(row, initial["generation"])
         if state == State.BEGUN and row["state"] == "DRAINING":
             row = self.poll(initial, row)
-        proof = dict(row, decision=initial["decision"])
         if row["state"] == "DRAIN_FAILED":
-            self.check(state in (State.BEGUN, State.DRAIN_FAILED) and not row["urgent"])
-            self.check(self.adapter.verifyFrame(initial, None) is True)
-            if state == State.BEGUN:
-                b.save(b.record("failed"), proof)
-                b.save(b.failure, proof)
-            raise self.error(self.urgent_required)
+            self._fail(state, row, initial)
+        proof = dict(row, decision=initial["decision"])
         self.check(row["state"] == "DRAINED" and row["urgent"] == b.failure.exists())
+        if not frozen:
+            self.transition(state, State.URGENT if row["urgent"] else State.DRAINED)
         urgent = None
         if row["urgent"]:
             self.check(self.change.returning)
@@ -228,13 +288,16 @@ class Engine:
             self.check_urgent(initial, urgent)
             if frozen:
                 self.check(urgent == b.urgent(frozen))
+        else:
+            self.check(not b.generation_failed(proof["generation"]))
         self.check(self.adapter.proveQuiet(proof) is True)
         self.check(self.adapter.verifyFrame(initial, urgent and urgent["event"]) is True)
         if urgent:
             b.save(b.record("urgent"), urgent)
         b.save(b.record("outgoing"), proof)
         if not frozen:
-            b.save(b.first, proof)
+            # Keep the original book proof immutable after a failed reconfirmation.
+            b.save(b.reconciled if b.first.exists() else b.first, proof)
 
     def stopped(self):
         # The caller has verified the exited cohort and its quiescence.
@@ -242,6 +305,7 @@ class Engine:
         if self.book.stop.exists():
             self.check(self.book.read(self.book.stop) == first)
         else:
+            self.transition(State.URGENT if first["urgent"] else State.DRAINED, State.STOPPED)
             self.book.save(self.book.stop, first)
         return first
 
@@ -288,6 +352,7 @@ class Engine:
         self.check(not b.activation.exists())
         marker = self.isolated(first, stage_digest)
         if state == State.STOPPED:
+            self.transition(state, State.SUCCESSOR_ISOLATED)
             b.save(b.record("isolated"), marker)
         else:
             self.check(state == State.SUCCESSOR_ISOLATED and b.read(b.record("isolated")) == marker)
@@ -298,13 +363,17 @@ class Engine:
         first, marker = self.successor_isolated(stamp, stage_digest)
         second = self.observe(True, deadline, first["generation"])
         if second["state"] == "DRAIN_FAILED":
-            b.save(b.record("failed"), dict(second, decision=first["decision"]))
-            raise self.error(self.urgent_required)
+            self._fail(State.SUCCESSOR_ISOLATED, second, first)
         self.check(second["state"] == "DRAINED" and second["urgent"] == first["urgent"])
         self.check(self.adapter.proveQuiet(second) is True)
         claim, urgent = self.claim(first, second), b.urgent(first)
+        self.transition(State.SUCCESSOR_ISOLATED, State.SECOND_PROOF)
         # Reserve across runs before the per-run claim. Neither can be replayed.
         b.save(b.activation, self.activation_link(marker, claim))
-        b.log.effect(b.prefix + "-activate", claim, lambda: self.adapter.activateFrame(
-            first, claim["target"], urgent and urgent["event"], deadline))
+
+        def activate():
+            self.transition(State.SECOND_PROOF, State.ACTIVATED)
+            return self.adapter.activateFrame(first, claim["target"], urgent and urgent["event"], deadline)
+
+        b.log.effect(b.prefix + "-activate", claim, activate)
         self.check(self.activation_state(first) == State.ACTIVATED)

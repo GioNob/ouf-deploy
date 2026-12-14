@@ -1589,3 +1589,12 @@ Semantic V33. Provati offline il ritorno urgente tra run distinti, la ripresa
 dopo DRAINED senza nuovo BEGIN e il blocco del replay di un'attivazione
 incerta. Il profilo vincola la coppia di rilasci allo schema evoluto.
 Nessuna installazione o modifica dei dati sul sito.
+
+## 14 dicembre 2026 · Sprint 05 · Task 81 · Correzione D-142
+
+Il [motore](../tools/change_frame/README.md#fallimento-della-generazione)
+pubblica il blocco della generazione prima della ricevuta del run. Provati
+offline il fallimento alla riconferma e alla seconda prova, l'interruzione
+fra le scritture e tutte le coppie di stati in entrambe le direzioni.
+Il ritorno urgente richiede la prova riconciliata. Dopo uno stop già
+registrato il fallimento lascia il gate chiuso.

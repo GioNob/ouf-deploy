@@ -4,6 +4,9 @@
 
 [ouf-change-frame](../tools/change_frame/README.md) estrae da 77e il
 motore di svuotamento e ritorno. Semantic resta il primo adattatore.
+`DRAIN_FAILED` blocca l'attivazione ordinaria della generazione anche
+nei run successivi. Solo il ritorno riconciliato con evento `URGENT`
+può riprendere prima dello stop. Dopo lo stop mantenere chiuso il gate.
 CLI e prove solo offline. Prima dell'adozione servono review e qualifica
 dell'adattatore. Restare sulla 45 secondo D-141.
 

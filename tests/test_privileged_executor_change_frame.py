@@ -76,7 +76,7 @@ class Offline(unittest.TestCase):
 
 class Transitions(unittest.TestCase):
     def setUp(self):
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.new_journal()
         self.enterContext(patch.object(store, "trusted", side_effect=lambda path, **_: path))
         self.enterContext(patch.object(store, "sync_dir"))
         self.adapter = Mock(contract=VERSION, module="fixture")
@@ -90,6 +90,9 @@ class Transitions(unittest.TestCase):
         self.assertEqual(initial["decision"], failed["decision"])
         return dict(failedRun=failed["run"], stopProofSha256="6"*64,
                     event=digest(dict(failure=failed, stopProofSha256="6"*64)))
+
+    def new_journal(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
 
     def engine(self, run, *states, returning=True):
         p = profile()
@@ -179,12 +182,209 @@ class Transitions(unittest.TestCase):
             store.save(path, first, replace=True)
         engine.stopped()
         for run, change in enumerate((dict(generation=8), dict(urgent=True), dict(configurationDigest="e"*64),
-                                     dict(state="ACTIVE"), dict(state="DRAIN_FAILED")), 2):
+                                     dict(state="ACTIVE")), 2):
             retry = self.engine(run, change)
             with self.subTest(change=change), self.assertRaises(ValueError):
                 retry.activate(digest(first), STAGE, time.monotonic()+10)
             self.assertEqual(retry.state(), State.SUCCESSOR_ISOLATED)
         self.adapter.activateFrame.assert_not_called()
+
+    def test_all_state_pairs_both_directions(self):
+        edges = {
+            State.NOT_STARTED: {State.BEGUN, State.DRAIN_FAILED},
+            State.BEGUN: {State.DRAINED, State.DRAIN_FAILED},
+            State.DRAINED: {State.STOPPED, State.DRAIN_FAILED},
+            State.DRAIN_FAILED: set(),
+            State.URGENT: {State.STOPPED, State.DRAIN_FAILED},
+            State.STOPPED: {State.SUCCESSOR_ISOLATED},
+            State.SUCCESSOR_ISOLATED: {State.SECOND_PROOF, State.DRAIN_FAILED},
+            State.SECOND_PROOF: {State.ACTIVATED},
+            State.ACTIVATED: set(),
+        }
+        self.assertEqual(set(edges), set(State))
+        for returning in (False, True):
+            engine = self.engine(1, returning=returning)
+            if returning:
+                edges[State.NOT_STARTED].add(State.DRAINED)  # inherited stop
+                edges[State.DRAIN_FAILED].add(State.URGENT)
+            for source in State:
+                for target in State:
+                    with self.subTest(returning=returning, source=source, target=target):
+                        if target in edges[source]:
+                            engine.transition(source, target)
+                        else:
+                            with self.assertRaisesRegex(ValueError, "FRAME_HELD"):
+                                engine.transition(source, target)
+
+    def assert_latched(self, failed, stamp, returning):
+        for run in (2, 3, 4):
+            with self.subTest(run=run):
+                retry = failed if run == 2 else self.engine(run, "DRAINED", "DRAINED", returning=returning)
+                with self.assertRaises(ValueError):
+                    retry.activate(stamp, STAGE, time.monotonic()+10)
+                with self.assertRaises(ValueError):
+                    retry.stopped()
+                with self.assertRaises(ValueError):
+                    retry.outgoing()
+                self.assertEqual(retry.state(), State.DRAIN_FAILED)
+                self.assertFalse(retry.book.activation.exists())
+        self.adapter.activateFrame.assert_not_called()
+        self.adapter.authorizeUrgentReturn.assert_not_called()
+
+    def test_failed_second_proof_invalidates_stop_across_runs(self):
+        for returning in (False, True):
+            with self.subTest(returning=returning):
+                self.new_journal()
+                start = self.engine(1, "ACTIVE", "DRAINED", returning=returning)
+                start.outgoing()
+                first = start.stopped()
+                failed = self.engine(2, "DRAIN_FAILED", "DRAINED", returning=returning)
+                with self.assertRaisesRegex(ValueError, "URGENT_RETURN_REQUIRED"):
+                    failed.activate(digest(first), STAGE, time.monotonic()+10)
+                self.assert_latched(failed, digest(first), returning)
+                self.assertEqual(store.read(start.book.stop), first)
+                failure = store.read(failed.book.failure)
+                self.assertEqual(failure, store.read(failed.book.record("failed")))
+                self.assertEqual(failure["configurationDigest"], failed.change.target_digest)
+                self.assertEqual(failure["decision"], digest(1))
+
+    def test_failed_reconfirmation_invalidates_first_across_runs(self):
+        for returning in (False, True):
+            with self.subTest(returning=returning):
+                self.new_journal()
+                start = self.engine(1, "ACTIVE", "DRAINED", returning=returning)
+                start.outgoing()
+                first = start.frozen()
+                failed = self.engine(2, "DRAIN_FAILED", "DRAINED", returning=returning)
+                with self.assertRaises(ValueError):
+                    failed.outgoing()
+                self.assert_latched(failed, digest(first), returning)
+                self.assertEqual(store.read(start.book.first), first)
+                self.assertFalse(start.book.stop.exists())
+
+    def test_interrupted_failure_publication_blocks_later_drain(self):
+        def interrupt(path, value):
+            store.save(path, value)
+            if value.get("state") == "DRAIN_FAILED":
+                raise OSError("lost after first write")
+
+        for returning in (False, True):
+            for point in ("begin", "reconfirm", "second"):
+                with self.subTest(returning=returning, point=point):
+                    self.new_journal()
+                    stamp = digest("absent")
+                    if point == "begin":
+                        failed = self.engine(2, "ACTIVE", "DRAIN_FAILED", "DRAINED", returning=returning)
+                    else:
+                        start = self.engine(1, "ACTIVE", "DRAINED", returning=returning)
+                        start.outgoing()
+                        stamp = digest(start.stopped() if point == "second" else start.frozen())
+                        failed = self.engine(2, "DRAIN_FAILED", "DRAINED", returning=returning)
+                    with patch.object(failed.book, "save", interrupt), self.assertRaisesRegex(OSError, "lost"):
+                        if point == "second":
+                            failed.activate(stamp, STAGE, time.monotonic()+10)
+                        else:
+                            failed.outgoing()
+                    self.assertTrue(failed.book.failure.exists())
+                    self.assertFalse(failed.book.record("failed").exists())
+                    self.assert_latched(failed, stamp, returning)
+                    with self.assertRaises(ValueError):
+                        self.engine(5, dict(urgent=True), returning=returning).outgoing()
+
+    def test_changing_role_cannot_activate_same_failed_generation(self):
+        for returning in (False, True):
+            with self.subTest(returning=returning):
+                self.new_journal()
+                old = self.engine(1, "ACTIVE", "DRAINED", returning=not returning)
+                old.outgoing()
+                stamp = digest(old.stopped())
+                with self.assertRaisesRegex(ValueError, "URGENT_RETURN_REQUIRED"):
+                    self.engine(2, "ACTIVE", "DRAIN_FAILED", returning=returning).outgoing()
+                with self.assertRaises(ValueError):
+                    self.engine(3, "DRAINED", returning=not returning).activate(stamp, STAGE, time.monotonic()+10)
+        self.adapter.activateFrame.assert_not_called()
+
+    def test_other_role_failure_only_blocks_its_generation(self):
+        self.adapter.beginDrain.return_value = {"generation": 6, "state": "DRAINING"}
+        with self.assertRaisesRegex(ValueError, "URGENT_RETURN_REQUIRED"):
+            self.engine(1, dict(state="ACTIVE", generation=6),
+                        dict(state="DRAIN_FAILED", generation=6), returning=False).outgoing()
+        self.adapter.beginDrain.return_value = {"generation": 7, "state": "DRAINING"}
+        current = self.engine(2, "ACTIVE", "DRAINED", "DRAINED")
+        current.outgoing()
+        current.activate(digest(current.stopped()), STAGE, time.monotonic()+10)
+        self.assertEqual(current.state(), State.ACTIVATED)
+
+    def test_failure_precedes_initial_and_already_drained_guards(self):
+        for returning in (False, True):
+            with self.subTest(returning=returning):
+                self.new_journal()
+                failed = self.engine(1, "DRAIN_FAILED", returning=returning)
+                with self.assertRaises(ValueError):
+                    failed.outgoing(already_drained=returning)
+                retry = self.engine(2, "ACTIVE", "DRAINED", returning=returning)
+                with self.assertRaises(ValueError):
+                    retry.outgoing()
+                self.assertEqual(retry.state(), State.DRAIN_FAILED)
+        self.adapter.beginDrain.assert_not_called()
+
+    def test_failure_during_poll_survives_failed_frame_check(self):
+        failed = self.engine(1, "ACTIVE", "DRAINING", "DRAIN_FAILED")
+        self.adapter.verifyFrame.side_effect = [True, False]
+        with patch("time.sleep"), self.assertRaises(ValueError):
+            failed.outgoing()
+        self.adapter.verifyFrame.side_effect = None
+        retry = self.engine(2, "DRAINED")
+        with self.assertRaises(ValueError):
+            retry.outgoing()
+        self.assertEqual(retry.state(), State.DRAIN_FAILED)
+
+    def test_relapse_cannot_reuse_old_urgent_event(self):
+        with self.assertRaises(ValueError):
+            self.engine(1, "ACTIVE", "DRAIN_FAILED").outgoing()
+        self.engine(2, dict(urgent=True)).outgoing()
+        with self.assertRaises(ValueError):
+            self.engine(3, "DRAIN_FAILED").outgoing()
+        retry = self.engine(4, dict(urgent=True))
+        with self.assertRaises(ValueError):
+            retry.stopped()
+        with self.assertRaises(ValueError):
+            retry.outgoing()
+        self.assertEqual(retry.state(), State.DRAIN_FAILED)
+
+    def test_runtime_checks_edges_before_effects(self):
+        engine = self.engine(1, "ACTIVE", "DRAINED", "DRAINED")
+        with patch.object(engine, "transition", wraps=engine.transition) as guard:
+            engine.outgoing()
+            engine.activate(digest(engine.stopped()), STAGE, time.monotonic()+10)
+        path = [State.NOT_STARTED, State.BEGUN, State.DRAINED, State.STOPPED,
+                State.SUCCESSOR_ISOLATED, State.SECOND_PROOF, State.ACTIVATED]
+        self.assertEqual([call.args for call in guard.call_args_list], list(zip(path, path[1:])))
+
+    def test_only_fresh_reconciled_urgent_proof_can_replace_failed_reconfirmation(self):
+        start = self.engine(1, "ACTIVE", "DRAINED")
+        start.outgoing()
+        old = start.frozen()
+        with self.assertRaisesRegex(ValueError, "URGENT_RETURN_REQUIRED"):
+            self.engine(2, "DRAIN_FAILED").outgoing()
+        self.adapter.verifyFrame.return_value = False
+        with self.assertRaises(ValueError):
+            self.engine(3, dict(urgent=True)).outgoing()
+        self.assertEqual(start.state(), State.DRAIN_FAILED)
+        self.adapter.verifyFrame.return_value = True
+        self.engine(4, dict(urgent=True)).outgoing()
+        retry = self.engine(5, dict(urgent=True))
+        self.assertEqual(retry.state(), State.URGENT)
+        first = retry.stopped()
+        self.assertTrue(first["urgent"])
+        self.assertEqual(store.read(start.book.first), old)
+        with self.assertRaises(ValueError):
+            retry.activate(digest(old), STAGE, time.monotonic()+10)
+        retry.activate(digest(first), STAGE, time.monotonic()+10)
+        event = retry.book.urgent(first)
+        self.assertEqual(event["failedRun"], "2")
+        self.assertEqual(self.adapter.activateFrame.call_args.args[2], event["event"])
+        self.adapter.beginDrain.assert_called_once()
 
     def test_isolation_and_module_proof_required_before_activation(self):
         engine = self.engine(1, "ACTIVE", "DRAINED")

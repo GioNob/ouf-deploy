@@ -12,6 +12,7 @@
     "document": "tools/change_frame/README.md",
     "adapter": "semantic",
     "extends": "semanticT2D141",
+    "drainFailure": "GENERATION_BLOCKED_EXCEPT_RECONCILED_URGENT_RETURN",
     "dataRestore": false
   },
   "semanticT2D141": {

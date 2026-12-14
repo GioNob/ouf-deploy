@@ -73,6 +73,22 @@ arresto, isolamento, finestra e autorizzazioni. Le ricevute generiche legano
 modulo, sito, ruolo, cambio, generazione, digest, run e decisione. Lo stato
 viene ricostruito dalle evidenze immutabili.
 
+Il [motore](engine.py) ammette solo le transizioni della tabella. Ogni
+passaggio richiede anche le prove descritte sotto. Rileggere uno stato o
+riconfermare una prova immutabile non costituisce un cambio di stato.
+
+| Stato di partenza | Destinazioni ammesse | Ulteriori destinazioni solo al ritorno |
+|---|---|---|
+| `NOT_STARTED` | `BEGUN`, `DRAIN_FAILED` | `DRAINED` con stop ereditato e verificato |
+| `BEGUN` | `DRAINED`, `DRAIN_FAILED` | — |
+| `DRAINED` | `STOPPED`, `DRAIN_FAILED` | — |
+| `DRAIN_FAILED` | Nessuna | `URGENT` con riconciliazione verificata |
+| `URGENT` | `STOPPED`, `DRAIN_FAILED` | — |
+| `STOPPED` | `SUCCESSOR_ISOLATED` | — |
+| `SUCCESSOR_ISOLATED` | `SECOND_PROOF`, `DRAIN_FAILED` | — |
+| `SECOND_PROOF` | `ACTIVATED` | — |
+| `ACTIVATED` | Nessuna | — |
+
 1. `outgoing()` passa da `NOT_STARTED` a `BEGUN` una sola volta.
    La ripresa verifica claim e ricevuta originali. Il polling sconta il tempo
    trascorso dal primo rilievo. Un timeout locale lascia il cambio sospeso.
@@ -92,6 +108,23 @@ viene ricostruito dalle evidenze immutabili.
    impedisce di ritentare un'attivazione incerta. Riconciliare manualmente
    le evidenze incomplete. Solo la ricevuta verificata porta ad `ACTIVATED`
    e consente all'esecutore di sbloccare i worker.
+
+### Fallimento della generazione
+
+Ogni osservazione valida di `DRAIN_FAILED` blocca l'attivazione ordinaria
+per quella generazione del modulo e sito, anche cambiando run o ruolo
+nello stesso journal. Il motore pubblica prima il marcatore condiviso
+`failed` e poi la ricevuta del run. Il solo marcatore basta per bloccare
+il cambio. Per il ritorno urgente servono entrambe le copie concordanti,
+il `BEGIN` originale e l'evento `URGENT` legato al fallimento e alla prova
+di arresto. Conservare le pubblicazioni incomplete per la riconciliazione.
+
+Se fallisce la riconferma prima dello stop, la prima prova ordinaria resta
+in archivio. Il ritorno urgente verificato registra la nuova prova in
+`reconciled`. Lo stop e la seconda prova usano solo quella nuova.
+Se manca il `BEGIN`, se fallisce la seconda prova dopo lo stop o se si
+osserva un altro fallimento dopo `URGENT` (`relapse`), il gate resta chiuso.
+Riconciliare con l'owner senza riutilizzare eventi, stop o firme precedenti.
 
 ### Semantic e moduli successivi
 
@@ -121,7 +154,8 @@ python -m unittest discover -s tests -p test_module_release_no_delta.py
 ```
 
 La suite A2 completa richiede anche PyYAML. La guardia richiede la cronologia
-Git di riferimento. Le regressioni coprono il ritorno urgente fra run
-distinti e la ripresa da `DRAINED` in entrambe le direzioni. Il motore
+Git di riferimento. Le regressioni enumerano tutte le coppie di stati e
+provano in entrambe le direzioni i fallimenti fra run, le interruzioni
+fra le due scritture e la ripresa da `DRAINED`. Il motore
 sostituisce la sequenza interna di 77e. Restano validi i file del book,
 le guardie, gli strumenti storici di rilascio e le responsabilità HUMAN.
