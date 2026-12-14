@@ -26,6 +26,11 @@ urgent="${D080_URGENT:-false}"
 [[ "$step" == 88a || ( "$step" == 88b && "$urgent" == false ) ]]
 [[ "$D080_DRAIN_SECONDS" =~ ^[1-9][0-9]{0,8}$ ]]
 [[ "$D080_TEST_TIMEOUT_SECONDS" =~ ^[1-9][0-9]{0,8}$ ]]
+[[ "$D080_RECOVERY_BUDGET_SECONDS" =~ ^[1-9][0-9]{0,4}$ ]]
+[[ "$D080_RETRY_AFTER_SECONDS" =~ ^[1-9][0-9]{0,4}$ && "$D080_DISCOVERY_RETRY_AFTER_SECONDS" =~ ^[1-9][0-9]?$ ]]
+(( D080_DISCOVERY_RETRY_AFTER_SECONDS < D080_RECOVERY_BUDGET_SECONDS &&
+   5 < D080_RETRY_AFTER_SECONDS && D080_RETRY_AFTER_SECONDS < D080_RECOVERY_BUDGET_SECONDS &&
+   D080_RETRY_AFTER_SECONDS < D080_DRAIN_SECONDS ))
 if [[ "$urgent" == true ]]; then
   [[ "$D080_URGENT_SECONDS" =~ ^[1-3]$ && "$D080_URGENT_TEST_TIMEOUT_SECONDS" =~ ^[1-9][0-9]{0,8}$ ]]
   [[ "$D080_RECONCILE_SECONDS" =~ ^[1-9][0-9]{0,8}$ ]]
@@ -90,20 +95,24 @@ quiet() {
 # Use the same transient provider as the normal phase, but leave enough time
 # to perform the replay and admission check before the second attempt.
 pending_retry() {
-  local phase=pending subject=agent limit now
-  if [[ "$failed" == true ]]; then phase=urgent; subject=urgent-agent; fi
+  local phase=pending subject="$D080_PENDING_SUBJECT" limit now
+  if [[ "$failed" == true ]]; then phase=urgent; subject="$D080_URGENT_SUBJECT"; fi
+  [[ "$subject" =~ ^mcp-discovery-v1:[0-9a-f]{64}$ ]]
   scenario "$phase"
   job="$(docker exec "$fixture" node -p "require('/state/pending.json').requestId")"
-  [[ "$job" =~ ^[0-9a-f-]{36}$ ]]
+  [[ "$job" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]
+  note "D-141 $role waiting for RETRY_WAIT request_id=$job created_by_subject=$subject"
   now="$(pg_now)"
   limit=$(( now + test_timeout * 1000000 ))
   while :; do
     retry="$(sql "select jsonb_build_object('requestId',request_id,'state',state,
+      'subject',created_by_subject,'budgetUs',(extract(epoch from budget_deadline)*1000000)::bigint,
       'recovery',recovery_state,'code',last_error_code,'attempts',attempt_count,
       'dueUs',(extract(epoch from next_attempt_at)*1000000)::bigint)
       from ouf_sem.discovery_request where request_id='$job' and created_by_subject='$subject'
       and state='PENDING' and recovery_state='RETRY_WAIT' and last_error_code='PROVIDER_HTTP_429'
-      and attempt_count=1 and next_attempt_at>clock_timestamp()+interval '5 seconds'")"
+      and attempt_count=1 and next_attempt_at<budget_deadline
+      and next_attempt_at>clock_timestamp()+interval '5 seconds'")"
     now="$(pg_now)"
     (( now <= limit )) || return 1
     if [[ -n "$retry" ]]; then break; fi
@@ -297,7 +306,8 @@ legacy_empty() {
 snapshot_frame_jobs() {
   sql "$(cat "$here/jobs.sql")"
 }
-common=(-e OUF_SEM_REVIEW_BATCH_ENABLED=true -e OUF_SEM_DISCOVERY_SOURCE_POLICY=MIRROR_THEN_NATIONAL)
+common=(-e OUF_SEM_REVIEW_BATCH_ENABLED=true -e OUF_SEM_DISCOVERY_SOURCE_POLICY=MIRROR_THEN_NATIONAL
+        -e "OUF_SEM_DISCOVERY_RECOVERY_BUDGET=${D080_RECOVERY_BUDGET_SECONDS}s")
 off=(-e OUF_ONTOPIA_MIRROR_ENABLED=false -e OUF_SEM_ROW_MODEL_ENABLED=false
      -e OUF_SEM_ROW_MODEL_REMOTE_ENABLED=false -e OUF_SEM_ROW_MODEL_V2_ENABLED=false)
 worker=(-e OUF_DISCOVERY_WORKER_ENABLED=true)

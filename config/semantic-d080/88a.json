@@ -27,6 +27,9 @@
     "candidate": "000"
   },
   "drain": {
+    "recoveryBudgetSeconds": 3600,
+    "discoveryRetryAfterSeconds": 4,
+    "retryAfterSeconds": 12,
     "maxSeconds": 120,
     "testTimeoutSeconds": 150,
     "urgentDrainSeconds": 1,

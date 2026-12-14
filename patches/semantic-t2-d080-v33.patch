@@ -40,7 +40,7 @@ diff --git a/scripts/predecessor-return/fixture.mjs b/scripts/predecessor-return
      const query = form.get('query');
      if (req.method === 'POST' && url.pathname === '/search' && query?.includes('SELECT')) {
 +      if (query.includes('urgentd080')) {
-+        res.writeHead(429, {'retry-after': '12'});
++        res.writeHead(429, {'retry-after': process.env.D080_RETRY_AFTER_SECONDS});
 +        return res.end();
 +      }
        if (query.includes(retryAfterIntent)) {
@@ -49,7 +49,7 @@ diff --git a/scripts/predecessor-return/fixture.mjs b/scripts/predecessor-return
             !query.includes('ORDER BY DESC(?score)')))
          return reply(400, {error: 'Unexpected scoped D-080 search query'});
 +      if (existsSync('/state/transient-429')) {
-+        const delay = readFileSync('/state/transient-429', 'utf8') || '4';
++        const delay = readFileSync('/state/transient-429', 'utf8');
 +        unlinkSync('/state/transient-429');
 +        res.writeHead(429, {'retry-after': delay});
 +        return res.end();
@@ -207,7 +207,8 @@ diff --git a/scripts/predecessor-return/run.sh b/scripts/predecessor-return/run.
 +sudo -n chown root:root "$tmp/fixture"
 +sudo -n chmod 0755 "$tmp/fixture"
 +sudo -n chmod 0644 "$tmp/fixture"/{bundle.json,application.properties,trust.p12}
- docker run -d "${shared[@]}" --name "$fixture" "${fixture_mounts[@]}" \
+-docker run -d "${shared[@]}" --name "$fixture" "${fixture_mounts[@]}" \
++docker run -d "${shared[@]}" --name "$fixture" "${fixture_mounts[@]}" -e D080_RETRY_AFTER_SECONDS -e D080_DISCOVERY_RETRY_AFTER_SECONDS \
    -v "$tmp/fixture:/fixture:ro" -v "$tmp/private:/private:ro" -v "$tmp/state:/state" \
 @@ -84,5 +78,5 @@
      -e SPRING_FLYWAY_ENABLED=false -e MANAGEMENT_ENDPOINT_HEALTH_GROUP_CUTOVER_INCLUDE=livenessState,readinessState,db \
@@ -439,7 +440,7 @@ diff --git a/scripts/predecessor-return/scenario.mjs b/scripts/predecessor-retur
  async function discover(uri) {
 -  const args = {requestedArtifactType: 'CLASS', intent: 'punto di interesse', preferredLanguages: ['it'], idempotencyKey: randomUUID()};
 -  const {requestId} = await requestDiscovery(args);
-+  writeFileSync('/state/transient-429', '');
++  writeFileSync('/state/transient-429', process.env.D080_DISCOVERY_RETRY_AFTER_SECONDS);
 +  const intent = 'punto di interesse';
 +  let rateLimited = false;
 +  const args = {requestedArtifactType: 'CLASS', intent,
@@ -537,7 +538,7 @@ diff --git a/scripts/predecessor-return/scenario.mjs b/scripts/predecessor-retur
 +}
 +if (phase === 'urgent' || phase === 'pending') {
 +  const urgent = phase === 'urgent';
-+  if (!urgent) writeFileSync('/state/transient-429', '12');
++  if (!urgent) writeFileSync('/state/transient-429', process.env.D080_RETRY_AFTER_SECONDS);
 +  const args = {requestedArtifactType:'CLASS', intent:urgent ? 'urgentd080' : 'punto di interesse',
 +    preferredLanguages:['it'], idempotencyKey:randomUUID()};
 +  const {requestId} = await delegated('discovery', 'discovery/request', 'discovery', cap('discovery'), args,

@@ -107,6 +107,11 @@ jobs:
         run: python3 -B -m tools.semantic_d080 acquire semantic-fixture/target
       - name: Exercise A/B/A against one isolated PostgreSQL
         env:
+          D080_PENDING_SUBJECT: ${{ steps.profile.outputs.pending_subject }}
+          D080_URGENT_SUBJECT: ${{ steps.profile.outputs.urgent_subject }}
+          D080_RECOVERY_BUDGET_SECONDS: ${{ steps.profile.outputs.recovery_budget }}
+          D080_DISCOVERY_RETRY_AFTER_SECONDS: ${{ steps.profile.outputs.discovery_retry_after }}
+          D080_RETRY_AFTER_SECONDS: ${{ steps.profile.outputs.retry_after }}
           D080_DRAIN_SECONDS: ${{ steps.profile.outputs.seconds }}
           D080_TEST_TIMEOUT_SECONDS: ${{ steps.profile.outputs.timeout }}
           D080_URGENT_SECONDS: ${{ steps.profile.outputs.urgent }}

@@ -79,6 +79,32 @@ def dump(path, value):
         stream.write("\n")
 
 
+def job_subject(actor):
+    # SemanticDiscoveryDelegation.jobSubject over the fixture's delegated principal.
+    identity = json.dumps(["https://127.0.0.1:9443", "tenant-a", actor], separators=(",", ":"), ensure_ascii=False)
+    return "mcp-discovery-v1:" + hashlib.sha256(identity.encode("utf-8")).hexdigest()
+
+
+def check_drain_limits(drain, urgent):
+    limits = {"maxSeconds", "testTimeoutSeconds", "recoveryBudgetSeconds",
+              "discoveryRetryAfterSeconds", "retryAfterSeconds"}
+    if urgent:
+        limits.update(("urgentDrainSeconds", "urgentTestTimeoutSeconds", "retryObservationSeconds", "reconcileSeconds"))
+    require(type(drain) is dict and drain.keys() == limits
+            and all(type(v) is int and 0 < v < 10**9 for v in drain.values()), "D080_TIMEOUT")
+    budget = drain["recoveryBudgetSeconds"]
+    retry = drain["retryAfterSeconds"]
+    # discover() polls for 60 s. pending_retry needs >5 s left to prove the fence.
+    require(budget <= 86400 and drain["discoveryRetryAfterSeconds"] < min(60, budget)
+            and 5 < retry < budget and retry < drain["maxSeconds"] < drain["testTimeoutSeconds"],
+            "D080_TIMEOUT")
+    if urgent:
+        # Observe DRAIN_FAILED before the retry, then check for sends until due + 2 s.
+        require(drain["urgentDrainSeconds"] <= 3
+                and drain["urgentDrainSeconds"] < drain["urgentTestTimeoutSeconds"] < retry
+                and retry + 2 < drain["retryObservationSeconds"], "D080_TIMEOUT")
+
+
 def profile(env):
     number = env.get("D080_PREDECESSOR_PR", "75")
     frame = number in FRAME_PROFILES
@@ -104,14 +130,7 @@ def profile(env):
                 and matches(COMMIT, candidate["sourceTree"]), "D080_RELEASE_PIN")
         require(spec["switches"] == {"predecessor": "000", "candidate": "000" if number == "88a" else "111"},
                 "D080_SWITCHES")
-        limits = {"maxSeconds", "testTimeoutSeconds"}
-        if number == "88a":
-            limits.update(("urgentDrainSeconds", "urgentTestTimeoutSeconds", "retryObservationSeconds", "reconcileSeconds"))
-        require(type(drain) is dict and drain.keys() == limits
-                and all(type(v) is int and 0 < v < 10**9 for v in drain.values())
-                and drain["maxSeconds"] < drain["testTimeoutSeconds"]
-                and (number == "88b" or (drain["urgentDrainSeconds"] <= 3 < drain["maxSeconds"]
-                     and drain["urgentDrainSeconds"] < drain["urgentTestTimeoutSeconds"])), "D080_TIMEOUT")
+        check_drain_limits(drain, number == "88a")
         roles = {"predecessor"}
     elif switch:
         require(spec["switches"] == {"predecessor": "000", "candidate": "111"}, "D080_SWITCHES")
@@ -571,7 +590,10 @@ def verify_jobs(trace, steps, transitions, urgent):
         generation = record["initial"]["generation"]
         retry = record["retry"]
         request = retry.get("requestId")
+        actor = "urgent-agent" if "urgentReturn" in record else "agent"
         require(request in jobs and request not in expected and retry.get("state") == "PENDING"
+                and retry.get("subject") == job_subject(actor) == jobs[request]["subject"]
+                and type(retry.get("budgetUs")) is int and retry["dueUs"] < retry["budgetUs"]
                 and retry.get("recovery") == "RETRY_WAIT" and retry.get("code") == "PROVIDER_HTTP_429"
                 and type(retry.get("attempts")) is int and retry["attempts"] == 1, "D080_FRAME_RETRY")
         if "urgentReturn" not in record:
@@ -613,7 +635,7 @@ def verify_jobs(trace, steps, transitions, urgent):
         args = ["CLASS", intent, ["it"]]
         modern = generation is not None
         providers = ["ONTOPIA_MIRROR", *national] if generation == 2 else national
-        require(row["subject"] == actor and row["intent"] == intent and matches(SHA, row["keyHash"])
+        require(row["subject"] == job_subject(actor) and row["intent"] == intent and matches(SHA, row["keyHash"])
                 and matches(SHA, row["rowHash"]) and row["legacy"] == fingerprint([*args, national])
                 and row["generation"] == generation and row["digest"] == frames.get(generation)
                 and row["providers"] == (providers if modern else None)
@@ -810,6 +832,11 @@ def main():
         if scenario in FRAME_PROFILES.values():
             print("patch=patches/semantic-t2-d080-v33.patch")
             print("frames=true")
+            print("pending_subject=" + job_subject("agent"))
+            print("urgent_subject=" + job_subject("urgent-agent"))
+            print("recovery_budget=" + str(spec["drain"]["recoveryBudgetSeconds"]))
+            print("discovery_retry_after=" + str(spec["drain"]["discoveryRetryAfterSeconds"]))
+            print("retry_after=" + str(spec["drain"]["retryAfterSeconds"]))
             print("seconds=" + str(spec["drain"]["maxSeconds"]))
             print("timeout=" + str(spec["drain"]["testTimeoutSeconds"]))
             print("urgent=" + str(spec["drain"].get("urgentDrainSeconds", "")))

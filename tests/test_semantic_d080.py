@@ -213,6 +213,23 @@ class PinnedReleaseTest(unittest.TestCase):
             with self.assertRaisesRegex(Held, "ORIGINAL_ZIPS"):
                 d080.profile(env | {"D080_REBUILD_EXPIRED": "true"})
 
+    def test_frame_delays_fit_recovery_drain_and_observation_windows(self):
+        for step in ("88a", "88b"):
+            env = frame_dispatch(step)
+            spec = d080.profile(env)
+            limits = spec["drain"]
+            delay = limits["retryAfterSeconds"]
+            self.assertGreater(delay, 5)
+            invalid = [dict(retryAfterSeconds=5), dict(recoveryBudgetSeconds=delay),
+                       dict(maxSeconds=delay), dict(discoveryRetryAfterSeconds=60),
+                       dict(discoveryRetryAfterSeconds=True)]
+            if step == "88a":
+                invalid += [dict(urgentTestTimeoutSeconds=delay), dict(retryObservationSeconds=delay+2)]
+            d080.check_drain_limits(limits | dict(retryAfterSeconds=delay+1), step == "88a")
+            for changes in invalid:
+                with self.subTest(step=step, changes=changes), self.assertRaisesRegex(Held, "D080_TIMEOUT"):
+                    d080.check_drain_limits(limits | changes, step == "88a")
+
     def test_frame_proof_binds_generation_configuration_deadline_and_stop(self):
         digest = "a"*64
         first = dict(state="DRAINED", generation=3, configurationDigest=digest, urgent=False, deadline=123)
@@ -566,7 +583,8 @@ class FrameFixture(ReceiptFixture):
             base = '["CLASS","' + intent + '",["it"]'
             terminal = None if not prior else dict(generation=gen or 0, incidentId="i", provider="SCHEMA_GOV_IT",
                                                   code="PROVIDER_HTTP_429", **{"from": prior})
-            jobs[request] = dict(state="FAILED" if prior else "SUCCEEDED", subject=actor, intent=intent,
+            subject = "mcp-discovery-v1:" + sha('["https://127.0.0.1:9443","tenant-a","' + actor + '"]')
+            jobs[request] = dict(state="FAILED" if prior else "SUCCEEDED", subject=subject, intent=intent,
                                  recovery="BLOCKED" if prior == "RETRY_WAIT" else prior, terminal=terminal,
                                  mirrorResult="NO_CREDIBLE_CANDIDATE" if gen == 2 else None,
                                  generation=gen, digest=None if not gen else on if gen == 2 else off,
@@ -604,6 +622,8 @@ class FrameFixture(ReceiptFixture):
                         add("urgent", "urgent-agent", "urgentd080", 1, "RETRY_WAIT")
                     else:
                         add(transition["retry"]["requestId"], "agent", "punto di interesse", generation)
+                    retry = transition["retry"]
+                    retry.update(subject=jobs[retry["requestId"]]["subject"], budgetUs=retry["dueUs"]+3_500_000_000)
                     transition["preDrain"] = dict(atUs=transition["timing"]["beforeUs"]-1000,
                         generation=generation, state="ACTIVE", jobs={
                             k: {f: row[f] for f in ("keyHash", "legacy", "v2", "rollback", "generation", "digest")}
@@ -631,6 +651,20 @@ class FrameFixture(ReceiptFixture):
 
 
 class FrameReceiptTest(FrameFixture):
+    def test_retry_binds_exact_delegated_subject_request_and_live_budget(self):
+        # Run 49247806962 has two different 429 jobs in generation 1.
+        agent = "mcp-discovery-v1:c9cd586bb63ce4db3c4a9fe21871d3c5267a1dfa0c398a19faf4262d092a4266"
+        paused = "mcp-discovery-v1:3eed57f178f5dcacf304e1f0486f2c0d5cb532e71e786df40116f839811d9f1f"
+        self.assertEqual(d080.job_subject("agent"), agent)
+        self.assertEqual(d080.job_subject("retry-after-agent"), paused)
+        self.seal()
+        for name, wrong in (("47", "agent"), ("47", paused), ("urgent/47", agent)):
+            self.corrupt(name, lambda v: v["retry"].update(subject=wrong), "FRAME_RETRY")
+        self.corrupt("47", lambda v: v["retry"].update(requestId="q"), "FRAME_RETRY")
+        self.corrupt("47", lambda v: v["retry"].update(budgetUs=v["retry"]["dueUs"]), "FRAME_RETRY")
+        for wrong in ("agent", paused):
+            self.corrupt("return.jobs", lambda v: v["return"].update(subject=wrong), "FRAME_FINGERPRINT")
+
     def test_freeze_is_bracketed_by_draining_with_retry_still_pending(self):
         record = self.seal()["transitions"]["47"]
         self.assertEqual(record["freeze"]["requestId"], "candidate")
