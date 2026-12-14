@@ -1547,4 +1547,4 @@ Aggiunti i profili 88a e 88b per D-140 e D-141. A include due giri,
 ordinario e urgente, per il rientro a #85 sulla 47. B verifica i replay
 fra #88 con mirror spento, acceso e di nuovo spento. Controlli locali
 su provenienza, patch e tracce sintetiche superati. Nessun dispatch o
-cambio sul sito. [Report e input](report-79c.md). Restare sulla 45.
+cambio sul sito. [Report e input](PROCEDURE_RILASCIO.md#semantic-t2-d080-88-dispatch). Restare sulla 45.

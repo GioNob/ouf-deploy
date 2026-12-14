@@ -1009,7 +1009,27 @@ Nel verbale registrare orari, mandato, decisioni GO/NO-GO e approvazioni per fas
 
 ### Semantic T2 · D-080 con #88 (D-140 e D-141)
 
-Dopo la review su `main` usare i [comandi di dispatch](report-79c.md#note-per-il-reviewer).
+<a id="semantic-t2-d080-88-dispatch"></a>Dopo la review lanciare prima `88a`, poi `88b`, dal ref approvato (il workflow
+gira su runner GitHub, nessun deploy). Con `auto` serve un unico run PR verde di
+`module-ci.yml` per lo SHA del candidato e un unico archivio governato; in caso
+di ambiguità passare insieme le quattro coordinate verificate.
+
+```bash
+deploy=<owner>/ouf-deploy; ref=<ref-approvato>
+predecessor_tested=<testedCommit-di-#85>; candidate=<commit-approvato-di-#88>
+for profile in 88a 88b; do
+  gh workflow run semantic-t2-d080.yml -R "$deploy" --ref "$ref" \
+    -f predecessor_pr="$profile" \
+    -f predecessor_tested_commit="$predecessor_tested" \
+    -f candidate_commit="$candidate" \
+    -f candidate_run=auto -f candidate_artifact=auto \
+    -f candidate_zip_sha256=auto -f candidate_image_id=auto \
+    -f rebuild_expired=false
+done
+```
+
+Per `88a` verificare nel JSON anche `urgent47`; per `88b` le transizioni 46,
+48 e 49, confrontando run, tentativo, ZIP e immagine #88 con `88a`.
 Conservare il JSON e il bundle Sigstore di entrambi i run. Confrontare i pin
 di #85 e le identità verificate di #88 tra ricevute e con la release prevista.
 
