@@ -1,5 +1,13 @@
 # Stato corrente OUF
 
+## Sprint 04 · Task 09 · Ordine dei dinieghi A2
+
+L'executor verifica il profilo completo prima dello stdin e valida la
+richiesta prima del lock operativo. Le prove locali sui dinieghi passano.
+Per chiudere `DEP_58LO_03` il coordinatore deve registrare dopo review i
+riferimenti approvati di `scripts/install-ouf-a2.py` e `scripts/ouf-a2-executor`,
+poi rieseguire la CI Linux. Nessuna modifica al sito.
+
 ## Sprint 05 · Task 53 · Semantic T2 e D-136
 
 [Procedura di ritiro](OUF_SEMANTIC_T2_RELEASE_ANY_ORIGIN.md#ritirare-il-ritorno-precedente).

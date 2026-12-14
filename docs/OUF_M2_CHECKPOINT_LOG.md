@@ -1499,3 +1499,12 @@ identità Docker e OCI e inventari SQL dei JAR contro i sorgenti.
 Le prove unitarie usano tracce sintetiche. Restano da acquisire esito
 del [dispatch](PROCEDURE_RILASCIO.md#semantic-t2--dispatch-d-080-prima-del-ritiro-della-45)
 e review DBA/owner per D-136. Nessuna modifica al sito.
+
+## 14 dicembre 2026 · Sprint 04 · Task 09 · Executor A2
+
+Riprodotta su `8254d099` la mancata lettura del profilo con lock operativo
+occupato. Ripristinate la lettura unica sotto lock condiviso di installazione
+e la validazione prima del lock operativo. Verificati offline i dinieghi,
+la diagnostica alle righe 49 e 54 e il blocco della pipeline completa su
+seed o promozioni. Restano da approvare i riferimenti dei due script A2
+per `DEP_58LO_03`. Nessun intervento sul runtime.

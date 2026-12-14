@@ -3083,8 +3083,8 @@ def copy_probe_source(reader, books):
 
 
 def complete_policy(root):
-    """The legacy pipeline and root-only adoption require a complete installation."""
-    cfg = read(root / "profile.json")
+    """The shared installation lock protects this check even before the operation lock."""
+    cfg = store.read(root / "profile.json")
     need("contract" not in cfg and not any(root.glob("a2-initial-*"))
          and not any(root.glob("a2-capabilities-*")), "COMPLETE_INSTALLATION_REQUIRED")
     return cfg

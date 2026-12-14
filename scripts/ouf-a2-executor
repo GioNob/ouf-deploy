@@ -43,15 +43,15 @@ def main():
     # The runner sudoers rule permits only the argument-free dispatch.
     if len(sys.argv) != 1:
         return adopt_cli(ROOT, sys.argv[1:])
+    cfg = complete_policy(ROOT)
     raw = sys.stdin.buffer.read(8193)
     need(0 < len(raw) <= 8192, "REQUEST_LIMIT")
     envelope = json.loads(raw)
     need(set(envelope) == {"request", "token"}, "REQUEST_FIELDS")
     req = envelope["request"]
+    validate(req, cfg)
     with trusted(ROOT / "lock", private=True).open("rb") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        cfg = complete_policy(ROOT)
-        validate(req, cfg)
         token = envelope["token"]
         source_get = None
         image_key = "nextSuccessorImage" if req.get("release") == "next" else "successorImage"
