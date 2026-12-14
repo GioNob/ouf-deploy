@@ -6,7 +6,10 @@ Restare sulla 45. I [due dispatch D-080](PROCEDURE_RILASCIO.md#semantic-t2-d080-
 sono pronti per la review. Il profilo 88a prova 46 e 47, con un secondo
 giro obbligatorio per il ritorno urgente a #85. Il profilo 88b prepara
 V32 con #85 e prova 48 e 49 con #88 e cambio dei provider. Batch acceso.
-Le verifiche locali usano tracce sintetiche. Mancano esecuzione hosted,
+La correzione della review 79c richiede replay e rifiuto durante DRAINING,
+fotografia delle impronte in ACTIVE prima dello svuotamento di #88 e tempi
+PostgreSQL nella ricevuta. I 48 test D-080 e i 4 test del rilascio Semantic
+sono passati in locale con dati sintetici. Mancano esecuzione hosted,
 ricevute firmate, confronto delle immagini, review Deploy e approvazioni D-072.
 Il caso D-139 sotto resta storico.
 

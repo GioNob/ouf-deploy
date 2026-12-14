@@ -14,6 +14,11 @@
     "workflow": ".github/workflows/semantic-t2-d080.yml",
     "report": "docs/PROCEDURE_RILASCIO.md#semantic-t2-d080-88-dispatch",
     "urgentReturnRequired": 47,
+    "localReviewChecks": {
+      "semanticD080TestsPassed": 48,
+      "moduleReleaseSemanticTestsPassed": 4,
+      "requiredEvidence": ["DRAINING_REPLAY_AND_REFUSAL", "POSTGRESQL_TIMING", "ACTIVE_FINGERPRINTS"]
+    },
     "applyAuthorized": false
   },
   "semanticD080Return47": {

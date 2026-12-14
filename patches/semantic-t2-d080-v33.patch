@@ -45,12 +45,13 @@ diff --git a/scripts/predecessor-return/fixture.mjs b/scripts/predecessor-return
 +      }
        if (query.includes(retryAfterIntent)) {
          res.writeHead(429, {'retry-after': '9223372036854775807'});
-@@ -135,4 +144,9 @@
+@@ -135,4 +144,10 @@
             !query.includes('ORDER BY DESC(?score)')))
          return reply(400, {error: 'Unexpected scoped D-080 search query'});
 +      if (existsSync('/state/transient-429')) {
++        const delay = readFileSync('/state/transient-429', 'utf8') || '4';
 +        unlinkSync('/state/transient-429');
-+        res.writeHead(429, {'retry-after': '4'});
++        res.writeHead(429, {'retry-after': delay});
 +        return res.end();
 +      }
        const vars = ['resource', 'label'];
@@ -498,7 +499,7 @@ diff --git a/scripts/predecessor-return/scenario.mjs b/scripts/predecessor-retur
 +    return {revisionId, challengeId: review.challengeId};
    }
    const decision = await ths(path + '/decision', {decision: 'APPROVED'});
-@@ -344,19 +357,55 @@
+@@ -344,19 +357,60 @@
    throw error;
  }
 -console.log(phase + ': release readiness and cutover UP');
@@ -530,13 +531,18 @@ diff --git a/scripts/predecessor-return/scenario.mjs b/scripts/predecessor-retur
 +  const args = {requestedArtifactType:'CLASS', intent:'punto di interesse', preferredLanguages:['it'], idempotencyKey:randomUUID()};
 +  await assert.rejects(delegated('discovery', 'discovery/request', 'discovery', cap('discovery'), args,
 +    {operation:'COMMAND'}), /HTTP 409 SEM_DISCOVERY_FRAME_NOT_DRAINED\b/);
++  writeFileSync('/state/freeze.json', JSON.stringify({...evidence.checks.replays[process.argv[3]],
++    refused:'SEM_DISCOVERY_FRAME_NOT_DRAINED'}));
 +  process.exit(0);
 +}
-+if (phase === 'urgent') {
-+  const args = {requestedArtifactType:'CLASS', intent:'urgentd080', preferredLanguages:['it'], idempotencyKey:randomUUID()};
++if (phase === 'urgent' || phase === 'pending') {
++  const urgent = phase === 'urgent';
++  if (!urgent) writeFileSync('/state/transient-429', '12');
++  const args = {requestedArtifactType:'CLASS', intent:urgent ? 'urgentd080' : 'punto di interesse',
++    preferredLanguages:['it'], idempotencyKey:randomUUID()};
 +  const {requestId} = await delegated('discovery', 'discovery/request', 'discovery', cap('discovery'), args,
-+    {subject:'urgent-agent', operation:'COMMAND'});
-+  writeFileSync('/state/urgent.json', JSON.stringify({requestId}));
++    {subject:urgent ? 'urgent-agent' : 'agent', operation:'COMMAND'});
++  writeFileSync('/state/pending.json', JSON.stringify({requestId}));
 +  process.exit(0);
 +}
 +evidence.checks.readiness = 'UP';
@@ -564,7 +570,7 @@ diff --git a/scripts/predecessor-return/scenario.mjs b/scripts/predecessor-retur
 +    evidence.checks.batchId = load('batches').held.id;
      await publishDatatype();
      await publishValueMap();
-@@ -366,9 +415,11 @@
+@@ -366,9 +420,11 @@
    writeFileSync('/state/' + phase + '.json', JSON.stringify(record));
    console.log(phase + ': published and resolved ' + record.semanticId + ' revision ' + record.revisionId);
 -  if (phase === 'candidate') await seedRetryAfter();
@@ -581,14 +587,14 @@ diff --git a/scripts/predecessor-return/scenario.mjs b/scripts/predecessor-retur
 +  }
  } else if (phase === 'return') {
    assert.ok(Number.isInteger(predecessorSchema) && predecessorSchema > 0);
-@@ -377,5 +428,5 @@
+@@ -377,5 +433,5 @@
    assert.equal(status.requestId, limited.requestId);
    assert.equal(millis(status.budgetDeadline), millis(limited.budgetDeadline));
 -  await checkRetryAfter(limited.args, status, predecessorSchema, 'FAILED');
 +  await checkRetryAfter(limited.args, status, predecessorSchema);
    console.log('return: exhausted Retry-After job remains readable and replayable');
    const batches = load('batches');
-@@ -405,10 +456,8 @@
+@@ -405,10 +461,8 @@
      assert.equal(returnedCard.row_version, 1);
    }
 -  const reviewContextRef = batches.held.args.reviewContextRef;
@@ -603,7 +609,7 @@ diff --git a/scripts/predecessor-return/scenario.mjs b/scripts/predecessor-retur
 +  evidence.checks.batchReplay = held.reviewBatchId;
    const candidate = load('candidate');
    const datatype = load('datatype');
-@@ -446,5 +495,10 @@
+@@ -446,5 +500,10 @@
    assert.equal(retry.revisionId, candidate.revisionId);
    assert.equal(retry.publicationSetId, candidate.publicationSetId);
 -  await adoptAndReview(classes[2], false);

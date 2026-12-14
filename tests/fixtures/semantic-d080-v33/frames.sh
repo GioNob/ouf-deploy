@@ -5,7 +5,12 @@ step="$D080_PREDECESSOR_PR"
 urgent="${D080_URGENT:-false}"
 [[ "$step" == 88a || ( "$step" == 88b && "$urgent" == false ) ]]
 [[ "$D080_DRAIN_SECONDS" =~ ^[1-9][0-9]{0,8}$ ]]
-if [[ "$urgent" == true ]]; then [[ "$D080_URGENT_SECONDS" =~ ^[1-3]$ ]]; fi
+[[ "$D080_TEST_TIMEOUT_SECONDS" =~ ^[1-9][0-9]{0,8}$ ]]
+if [[ "$urgent" == true ]]; then
+  [[ "$D080_URGENT_SECONDS" =~ ^[1-3]$ && "$D080_URGENT_TEST_TIMEOUT_SECONDS" =~ ^[1-9][0-9]{0,8}$ ]]
+  [[ "$D080_RECONCILE_SECONDS" =~ ^[1-9][0-9]{0,8}$ ]]
+  [[ "$D080_RETRY_OBSERVATION_SECONDS" =~ ^[1-9][0-9]{0,8}$ ]]
+fi
 
 scenario() { docker exec "$fixture" node /driver/scenario.mjs "$@"; }
 stopped() { [[ "$(docker inspect --format '{{.State.Status}}' "$1")" == exited ]]; }
@@ -38,51 +43,119 @@ observe() {
     exhausted_retry_after > "$trace/$phase.incident.json"
   fi
 }
+# Epoch microseconds stay exact through PostgreSQL, jq and the receipt.
+epoch_us="(extract(epoch from clock_timestamp())*1000000)::bigint"
+pg_now() { sql "select $epoch_us"; }
 read_frame() {
-  docker exec "$fixture" node /driver/drain.mjs "$1" "$g" "$2" "$D080_DRAIN_SECONDS"
+  docker exec "$fixture" node /driver/drain.mjs "$1" "$g" "$2"
+}
+# Stop even when the first matching GET is late. The HTTP transport also has
+# a per-request abort, independent of all PostgreSQL acceptance bounds.
+wait_frame() {
+  local expected="$1" urgent_flag="$2" limit="$3" state
+  while :; do
+    observation="$(read_frame "$expected" "$urgent_flag")"
+    observed_us="$(pg_now)"
+    (( observed_us <= limit )) || { echo "D-141 $expected timeout" >&2; return 1; }
+    state="$(jq -er .state <<<"$observation")"
+    if [[ "$state" == "$expected" ]]; then return 0; fi
+    sleep 0.35
+  done
 }
 calls() { docker exec "$fixture" sh -ec 'wc -l < /state/provider-calls'; }
 quiet() {
   [[ "$(db_identity)" == "$database" && "$(sql "select ouf_sem.discovery_quiescent()
     from ouf_sem.discovery_drain_status where generation=$g and state='DRAINED' and urgent=$failed")" == t ]]
 }
-# One genuinely retryable request. Its next attempt becomes due with the failed poller still running.
+# Use the same transient provider as the normal phase, but leave enough time
+# to perform the replay and admission check before the second attempt.
 pending_retry() {
-  scenario urgent
-  job="$(docker exec "$fixture" node -p "require('/state/urgent.json').requestId")"
+  local phase=pending subject=agent limit now
+  if [[ "$failed" == true ]]; then phase=urgent; subject=urgent-agent; fi
+  scenario "$phase"
+  job="$(docker exec "$fixture" node -p "require('/state/pending.json').requestId")"
   [[ "$job" =~ ^[0-9a-f-]{36}$ ]]
-  for ((i=0;i<60;i++)); do
-    if [[ "$(sql "select count(*) from ouf_sem.discovery_request where request_id='$job'
-      and created_by_subject='urgent-agent' and state='PENDING' and recovery_state='RETRY_WAIT'
-      and last_error_code='PROVIDER_HTTP_429' and attempt_count=1 and next_attempt_at>clock_timestamp()+interval '5 seconds'")" == 1 ]]; then
-      before="$(calls)"
-      return
-    fi
+  now="$(pg_now)"
+  limit=$(( now + test_timeout * 1000000 ))
+  while :; do
+    retry="$(sql "select jsonb_build_object('requestId',request_id,'state',state,
+      'recovery',recovery_state,'code',last_error_code,'attempts',attempt_count,
+      'dueUs',(extract(epoch from next_attempt_at)*1000000)::bigint)
+      from ouf_sem.discovery_request where request_id='$job' and created_by_subject='$subject'
+      and state='PENDING' and recovery_state='RETRY_WAIT' and last_error_code='PROVIDER_HTTP_429'
+      and attempt_count=1 and next_attempt_at>clock_timestamp()+interval '5 seconds'")"
+    now="$(pg_now)"
+    (( now <= limit )) || return 1
+    if [[ -n "$retry" ]]; then break; fi
     sleep 0.3
   done
-  return 1
+  due_us="$(jq -er .dueUs <<<"$retry")"
+  [[ "$due_us" =~ ^[1-9][0-9]+$ ]]
+  if [[ "$failed" == true ]]; then before="$(calls)"; fi
+  # Only immutable fields: the pending attempt and paused rows will change.
+  pre="$(sql "select jsonb_build_object('atUs',$epoch_us,'generation',generation,'state',state,
+    'jobs',(select jsonb_object_agg(request_id,jsonb_build_object(
+      'keyHash',idempotency_key_hash,'legacy',request_fingerprint,
+      'v2',provider_policy->'requestFingerprint','rollback',provider_policy->'legacyProviderIds',
+      'generation',provider_policy->'frameGeneration','digest',provider_policy->'frameDigest'))
+      from ouf_sem.discovery_request))
+    from ouf_sem.discovery_frame where generation=$g and configuration_digest='$source' and state='ACTIVE'")"
+  jq -e --arg id "$job" '.jobs[$id] != null' <<<"$pre" >/dev/null
+}
+freeze_draining() {
+  local start end checked condition=true
+  start="$(read_frame DRAINING false)"
+  scenario freeze "$origin"
+  end="$(read_frame DRAINING false)"
+  if [[ "$role" != 46 ]]; then
+    condition="exists(select from ouf_sem.discovery_request where request_id='$job' and state='PENDING'
+      and recovery_state='RETRY_WAIT' and attempt_count=1
+      and (extract(epoch from next_attempt_at)*1000000)::bigint=$due_us)"
+  fi
+  checked="$(sql "select $epoch_us from ouf_sem.discovery_drain_status
+    where generation=$g and state='DRAINING' and not urgent and $condition")"
+  [[ "$checked" =~ ^[1-9][0-9]+$ ]]
+  if [[ "$role" != 46 ]]; then (( checked < due_us )); fi
+  freeze="$(docker exec "$fixture" cat /state/freeze.json |
+    jq -ce --argjson start "$start" --argjson finish "$end" --argjson checked "$checked" \
+      '. + {before:$start,after:$finish,checkedUs:$checked}')"
 }
 urgent_return() {
-  local failure due
-  failure="$(read_frame DRAIN_FAILED false)"
+  local failure due_checked reconcile_start
+  wait_frame DRAIN_FAILED false "$test_limit"
+  failure="$observation"
+  local failed_us="$observed_us"
+  local observation_limit=$(( failed_us + D080_RETRY_OBSERVATION_SECONDS * 1000000 ))
+  (( deadline_us <= failed_us && failed_us < due_us ))
+  (( due_us + 2000000 <= observation_limit ))
   [[ "$(sql "select deadline<=clock_timestamp() from ouf_sem.discovery_drain_status
     where generation=$g and state='DRAIN_FAILED' and not urgent")" == t ]]
   scenario freeze "$origin"
   [[ "$(sql "select ouf_sem.activate_discovery_frame($g,'LEGACY','ci-premature')")" == f ]]
-  for ((i=0;i<45;i++)); do
-    due="$(sql "select next_attempt_at+interval '2 seconds'<=clock_timestamp() from ouf_sem.discovery_request
-      where request_id='$job' and state='PENDING' and recovery_state='RETRY_WAIT' and attempt_count=1")"
-    [[ "$due" == t ]] && break
-    sleep 1
+  while :; do
+    due_checked="$(sql "select $epoch_us from ouf_sem.discovery_request
+      where request_id='$job' and state='PENDING' and recovery_state='RETRY_WAIT' and attempt_count=1
+      and (extract(epoch from next_attempt_at)*1000000)::bigint=$due_us")"
+    [[ "$due_checked" =~ ^[1-9][0-9]+$ ]]
+    (( due_checked <= observation_limit ))
+    if (( due_checked >= due_us + 2000000 )); then break; fi
+    sleep 0.5
   done
-  [[ "$due" == t && "$(read_frame DRAIN_FAILED false)" == "$failure" ]]
+  [[ "$(read_frame DRAIN_FAILED false)" == "$failure" ]]
   stop_app "$out"
   [[ "$(docker inspect --format '{{.Id}}' "$out")" == "$cid" ]]
   [[ "$before" == "$(calls)" ]]
   jq -e --argjson deadline "$deadline" --arg digest "$source" \
     '.deadline == $deadline and .configurationDigest == $digest' <<<"$failure" >/dev/null
   proof="$(printf 'ci-only:%s:%s:%s:%s:%s' "$g" "$deadline" "$source" "$cid" "$job" | sha256sum | cut -d' ' -f1)"
+  reconcile_start="$(pg_now)"
   [[ "$(sql "select ouf_sem.authorize_discovery_return($g,'$proof')")" == t ]]
+  first_limit=$(( reconcile_start + D080_RECONCILE_SECONDS * 1000000 ))
+  urgent_timing="$(jq -n --argjson failed "$failed_us" --argjson checked "$due_checked" \
+    --argjson start "$reconcile_start" --argjson seconds "$D080_RECONCILE_SECONDS" \
+    --argjson window "$D080_RETRY_OBSERVATION_SECONDS" \
+    '{failedUs:$failed,dueCheckedUs:$checked,retryObservationSeconds:$window,
+      reconcileStartUs:$start,reconcileSeconds:$seconds}')"
   # Same isolated poller, no new producers. The service alone reconciles the job.
   control "$out" true
   jq -n --argjson failure "$failure" --arg proof "$proof" --arg job "$job" --argjson calls "$before" \
@@ -101,30 +174,54 @@ transition() {
   initial="$(read_frame ACTIVE false)"
   source="$(jq -er .configurationDigest <<<"$initial")"
   if [[ "$role" == 46 ]]; then source=LEGACY; fi
+  local test_timeout="$D080_TEST_TIMEOUT_SECONDS" test_limit first_limit first_us second_us
+  local before_us after_us deadline_us due_us observed_us observation freeze=null urgent_timing='{}'
+  local retry=null pre=null stamps
   if [[ "$role" == 47 && "$urgent" == true ]]; then
     failed=true
     seconds="$D080_URGENT_SECONDS"
-    pending_retry
+    test_timeout="$D080_URGENT_TEST_TIMEOUT_SECONDS"
   fi
   [[ "$(db_identity)" == "$database" ]]
   if [[ "$role" != 46 ]]; then
     local previous_role=46
     if [[ "$role" == 49 ]]; then previous_role=48; fi
     [[ "$source" == "$(jq -r .target "$trace/$previous_role.json")" ]]
+    pending_retry
   fi
-  [[ "$(sql "select ouf_sem.begin_discovery_drain($g,$seconds,'ci-$role')
-    from ouf_sem.discovery_frame where generation=$g and configuration_digest='$source' and state='ACTIVE'")" == t ]]
-  deadline="$(sql "select floor(extract(epoch from deadline)*1000)::bigint from ouf_sem.discovery_frame where generation=$g")"
+  # The same psql command brackets BEGIN on the server, excluding client latency.
+  stamps="$(sql "select (extract(epoch from statement_timestamp())*1000000)::bigint;
+    select ouf_sem.begin_discovery_drain($g,$seconds,'ci-$role')
+      from ouf_sem.discovery_frame where generation=$g and configuration_digest='$source' and state='ACTIVE';
+    select $epoch_us;
+    select (extract(epoch from deadline)*1000000)::bigint
+      from ouf_sem.discovery_frame where generation=$g and configuration_digest='$source'")"
+  local -a lines
+  mapfile -t lines <<<"$stamps"
+  [[ "${#lines[@]}" == 4 && "${lines[1]}" == t ]]
+  before_us="${lines[0]}"
+  after_us="${lines[2]}"
+  deadline_us="${lines[3]}"
+  (( before_us + seconds * 1000000 <= deadline_us && deadline_us <= after_us + seconds * 1000000 ))
+  deadline=$(( deadline_us / 1000 ))
+  test_limit=$(( before_us + test_timeout * 1000000 ))
+  if [[ "$failed" == true ]]; then
+    urgent_return
+  else
+    first_limit=$deadline_us
+    if (( test_limit < first_limit )); then first_limit=$test_limit; fi
+    freeze_draining
+  fi
   if [[ "$role" == 46 ]]; then
-    # V33 has installed the fence before the maintenance poller can start.
-    [[ "$(sql "select count(*) from ouf_sem.discovery_drain_status where generation=0 and state='DRAINING'")" == 1 ]]
+    # The LEGACY pause keeps the generation open until the maintenance poller starts.
     stop_app "$out"
     out="$db-poller"
     control "$out" true
     cid="$(docker inspect --format '{{.Id}}' "$out")"
   fi
-  if [[ "$failed" == true ]]; then urgent_return; fi
-  first="$(read_frame DRAINED "$failed")"
+  wait_frame DRAINED "$failed" "$first_limit"
+  first="$observation"
+  first_us="$observed_us"
   quiet
   scenario freeze "$origin"
   stop_app "$out"
@@ -132,6 +229,9 @@ transition() {
   control_id="$(docker inspect --format '{{.Id}}' "$incoming")"
   [[ "$control_id" != "$cid" ]]
   second="$(read_frame DRAINED "$failed")"
+  second_us="$(pg_now)"
+  if [[ "$failed" == false ]]; then (( second_us <= test_limit )); fi
+  jq -e '.state == "DRAINED"' <<<"$second" >/dev/null
   quiet
   jq -e --argjson first "$first" --argjson deadline "$deadline" --argjson initial "$initial" \
     '.deadline == $deadline and $first.deadline == $deadline and
@@ -160,7 +260,12 @@ transition() {
   jq -n --argjson initial "$initial" --argjson first "$first" --argjson second "$second" \
     --argjson deadline "$deadline" --argjson seconds "$seconds" --argjson events "$events" \
     --arg source "$source" --arg target "$target" --arg stopped "$cid" --arg control "$control_id" --argjson callsAfter "$after" \
+    --argjson start "$before_us" --argjson finish "$after_us" --argjson deadlineUs "$deadline_us" \
+    --argjson timeout "$test_timeout" --argjson firstUs "$first_us" --argjson secondUs "$second_us" \
+    --argjson urgentTiming "$urgent_timing" --argjson freeze "$freeze" --argjson retry "$retry" --argjson pre "$pre" \
     '{initial:$initial,first:$first,second:$second,deadline:$deadline,maxSeconds:$seconds,events:$events,
+      timing:({beforeUs:$start,afterUs:$finish,deadlineUs:$deadlineUs,testTimeoutSeconds:$timeout,
+        firstUs:$firstUs,secondUs:$secondUs} + $urgentTiming),freeze:$freeze,retry:$retry,preDrain:$pre,
       source:$source,target:$target,stopped:$stopped,control:$control,callsAfter:$callsAfter}' > "$trace/$role.json"
   note "D-141 $role generation $g DRAINED twice, urgent=$failed, successor activated"
 }

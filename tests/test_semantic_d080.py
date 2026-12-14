@@ -521,21 +521,41 @@ class FrameFixture(ReceiptFixture):
 
         def gate(state, g, digest, failure=False):
             return dict(state=state, generation=g, configurationDigest=digest, urgent=failure,
-                        deadline=None if state == "ACTIVE" else 123)
+                        deadline=None if state == "ACTIVE" else deadline)
 
         source = "LEGACY"
+        records = {}
         for g, (role, target) in enumerate([("46", off)] + ([("48", on), ("49", off)] if b else [("47", "LEGACY")])):
             digest = source if g else off
             failed = urgent and role == "47"
+            start = (g + 1) * 200_000_000
+            seconds = 1 if failed else 120
+            deadline = start // 1000 + seconds * 1000
+            timing = dict(beforeUs=start, afterUs=start+800, deadlineUs=deadline*1000+500,
+                          testTimeoutSeconds=8 if failed else 150, firstUs=start+20_000_000,
+                          secondUs=start+30_000_000)
+            origin = ("seed" if b else "baseline") if not g else "baseline" if role == "48" else "candidate"
+            freeze = None
             events = dict(BEGIN="ci-"+role, ACTIVATE="ci-"+role)
             if failed:
-                events["URGENT"] = hashlib.sha256(f"ci-only:1:123:{off}:{'f'*64}:urgent".encode()).hexdigest()
+                timing.update(failedUs=start+1_500_000, dueCheckedUs=start+14_000_000, retryObservationSeconds=45,
+                              reconcileStartUs=start+15_000_000, reconcileSeconds=60)
+                events["URGENT"] = hashlib.sha256(f"ci-only:1:{deadline}:{off}:{'f'*64}:urgent".encode()).hexdigest()
                 write("failure", dict(failure=gate("DRAIN_FAILED", g, digest), callsBefore=7,
                                       requestId="urgent", stopProof=events["URGENT"]))
-            write(role, dict(source=source, target=target, control="5"*64, stopped=("8" if role == "48" else "f")*64,
-                             maxSeconds=1 if failed else 120, events=events, callsAfter=7 if failed else None,
+            else:
+                freeze = dict(before=gate("DRAINING", g, digest), after=gate("DRAINING", g, digest),
+                              checkedUs=start+2_000_000, requestId=origin,
+                              keyHash=hashlib.sha256(origin.encode()).hexdigest(), changedIntent=409,
+                              refused="SEM_DISCOVERY_FRAME_NOT_DRAINED")
+            records[role] = dict(source=source, target=target, control="5"*64, stopped=("8" if role == "48" else "f")*64,
+                             maxSeconds=seconds, timing=timing, freeze=freeze, events=events, callsAfter=7 if failed else None,
                              initial=gate("ACTIVE", g, digest), first=gate("DRAINED", g, digest, failed),
-                             second=gate("DRAINED", g, on if role == "48" else off, failed), deadline=123))
+                             second=gate("DRAINED", g, on if role == "48" else off, failed), deadline=deadline)
+            if g:
+                records[role]["retry"] = dict(requestId="urgent" if failed else "retry"+role,
+                                              dueUs=start+11_500_000, state="PENDING", recovery="RETRY_WAIT",
+                                              attempts=1, code="PROVIDER_HTTP_429")
             source = target
 
         jobs, replay = {}, {}
@@ -578,8 +598,16 @@ class FrameFixture(ReceiptFixture):
                     add("paused", "legacy-agent", "retryafterd080", None, "PAUSED_EXHAUSTED")
                 if phase == "candidate":
                     add("q", "retry-after-agent", "retryafterd080", generation, "PAUSED_EXHAUSTED")
-                    if urgent:
+                if phase == "candidate" or (b and phase == "baseline"):
+                    transition = records["48" if phase == "baseline" else "49" if b else "47"]
+                    if urgent and phase == "candidate":
                         add("urgent", "urgent-agent", "urgentd080", 1, "RETRY_WAIT")
+                    else:
+                        add(transition["retry"]["requestId"], "agent", "punto di interesse", generation)
+                    transition["preDrain"] = dict(atUs=transition["timing"]["beforeUs"]-1000,
+                        generation=generation, state="ACTIVE", jobs={
+                            k: {f: row[f] for f in ("keyHash", "legacy", "v2", "rollback", "generation", "digest")}
+                            for k, row in jobs.items()})
                 if phase == "return":
                     http["checks"]["batchReplay"] = "candidate"
                 if phase in ("candidate", "return"):
@@ -588,6 +616,8 @@ class FrameFixture(ReceiptFixture):
                 replay[phase] = dict(requestId=phase, keyHash=key, changedIntent=409)
             population = d080.load(trace / (phase+".population.json"))
             write(phase+".population", population | {"discoveryRequests":len(jobs)})
+        for role, record in records.items():
+            write(role, record)
 
     def corrupt(self, name, mutate, reason):
         path = self.trace / (name+".json")
@@ -601,6 +631,71 @@ class FrameFixture(ReceiptFixture):
 
 
 class FrameReceiptTest(FrameFixture):
+    def test_freeze_is_bracketed_by_draining_with_retry_still_pending(self):
+        record = self.seal()["transitions"]["47"]
+        self.assertEqual(record["freeze"]["requestId"], "candidate")
+        for side in ("before", "after"):
+            self.corrupt("47", lambda v: v["freeze"][side].update(state="DRAINED"), "OBSERVATION")
+        self.corrupt("46", lambda v: v.pop("freeze"), "FREEZE")
+        self.corrupt("47", lambda v: v["freeze"].update(requestId="baseline"), "FREEZE")
+        self.corrupt("47", lambda v: v["freeze"].update(refused=None), "FREEZE")
+        self.corrupt("47", lambda v: v["retry"].update(dueUs=v["freeze"]["checkedUs"]), "RETRY")
+        self.corrupt("47", lambda v: v["retry"].update(recovery="PAUSED_EXHAUSTED"), "RETRY")
+        self.corrupt("return.jobs", lambda v: v["retry47"].update(attempts=1), "RETRY")
+
+    def test_postgres_bounds_for_duration_and_ordinary_success(self):
+        def late(v):
+            v["timing"].update(firstUs=v["timing"]["deadlineUs"]+1, secondUs=v["timing"]["deadlineUs"]+2)
+        self.corrupt("47", late, "TIMING")
+        self.corrupt("46", lambda v: v["timing"].update(afterUs=v["timing"]["beforeUs"]+499), "TIMING")
+        self.corrupt("47", lambda v: v["timing"].update(testTimeoutSeconds=120), "TIMING")
+        self.corrupt("47", lambda v: v.pop("timing"), "TIMING")
+        self.corrupt("47", lambda v: v["timing"].update(secondUs=v["timing"]["firstUs"]-1), "TIMING")
+        self.corrupt("47", lambda v: v["timing"].update(secondUs=v["timing"]["beforeUs"]+150_000_001), "TIMING")
+
+    def test_only_first_ordinary_read_is_due_by_drain_deadline(self):
+        path = self.trace / "47.json"
+        record = d080.load(path)
+        deadline = record["timing"]["deadlineUs"]
+        record["timing"].update(firstUs=deadline, secondUs=deadline+1)
+        path.write_text(json.dumps(record), encoding="utf-8")
+        timing = self.seal()["transitions"]["47"]["timing"]
+        self.assertGreater(timing["secondUs"], timing["deadlineUs"])
+
+    def test_urgent_four_second_deadline_rejected_even_when_all_readings_agree(self):
+        path = self.trace / "urgent"
+        record, failure = (d080.load(path / name) for name in ("47.json", "failure.json"))
+        record["timing"]["deadlineUs"] += 3_000_000
+        record["timing"]["failedUs"] += 3_000_000
+        for row in (record, record["first"], record["second"], failure["failure"]):
+            row["deadline"] += 3000
+        stop = f"ci-only:1:{record['deadline']}:{record['source']}:{record['stopped']}:urgent"
+        record["events"]["URGENT"] = failure["stopProof"] = hashlib.sha256(stop.encode()).hexdigest()
+        for name, value in (("47.json", record), ("failure.json", failure)):
+            (path / name).write_text(json.dumps(value), encoding="utf-8")
+        with self.assertRaisesRegex(Held, "TIMING"):
+            self.seal()
+
+    def test_urgent_failure_and_reconciliation_have_independent_clocks(self):
+        timing = self.seal()["urgent47"]["transitions"]["47"]["timing"]
+        self.assertGreater(timing["firstUs"] - timing["beforeUs"], timing["testTimeoutSeconds"] * 1_000_000)
+        for field, value in (("failedUs", timing["deadlineUs"]-1), ("testTimeoutSeconds", 120),
+                             ("failedUs", timing["beforeUs"]+8_000_001), ("reconcileSeconds", 120),
+                             ("dueCheckedUs", timing["beforeUs"]+10_000_000),
+                             ("reconcileStartUs", timing["failedUs"])):
+            self.corrupt("urgent/47", lambda v: v["timing"].update({field:value}), "TIMING")
+        self.corrupt("urgent/47", lambda v: v["timing"].update(
+            firstUs=timing["reconcileStartUs"]+60_000_001, secondUs=timing["reconcileStartUs"]+61_000_000), "TIMING")
+        self.corrupt("urgent/47", lambda v: v["timing"].update(
+            dueCheckedUs=timing["failedUs"]+45_000_001, reconcileStartUs=timing["failedUs"]+46_000_000,
+            firstUs=timing["failedUs"]+50_000_000, secondUs=timing["failedUs"]+55_000_000), "TIMING")
+
+    def test_pre_drain_fingerprints_are_required_on_both_returns(self):
+        for role in ("47", "urgent/47"):
+            self.corrupt(role, lambda v: v["preDrain"]["jobs"]["candidate"].update(legacy=None), "PRE_DRAIN")
+            self.corrupt(role, lambda v: v["preDrain"].update(atUs=v["timing"]["afterUs"]), "PRE_DRAIN")
+            self.corrupt(role, lambda v: v.pop("preDrain"), "PRE_DRAIN")
+
     def test_return_and_urgent_must_both_pass(self):
         receipt = self.seal()
         self.assertEqual(list(receipt["transitions"]), ["46", "47"])
@@ -621,6 +716,13 @@ class FrameReceiptTest(FrameFixture):
 
 class MirrorReceiptTest(FrameFixture):
     frame = "88b"
+
+    def test_fence_and_fingerprints_for_each_provider_change(self):
+        for role, origin in (("48", "baseline"), ("49", "candidate")):
+            self.corrupt(role, lambda v: v["preDrain"]["jobs"][origin].update(v2=None), "PRE_DRAIN")
+            self.corrupt(role, lambda v: v["preDrain"]["jobs"].pop(origin), "PRE_DRAIN")
+            self.corrupt(role, lambda v: v["freeze"]["after"].update(generation=0), "OBSERVATION")
+            self.corrupt(role, lambda v: v["retry"].update(requestId=origin), "RETRY")
 
     def test_mirror_on_and_off(self):
         receipt = self.seal()

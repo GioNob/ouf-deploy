@@ -1015,8 +1015,10 @@ gira su runner GitHub, nessun deploy). Con `auto` serve un unico run PR verde di
 di ambiguità passare insieme le quattro coordinate verificate.
 
 ```bash
-deploy=<owner>/ouf-deploy; ref=<ref-approvato>
-predecessor_tested=<testedCommit-di-#85>; candidate=<commit-approvato-di-#88>
+deploy=GioNob/ouf-deploy
+ref=sprint-05/task-79-d080-ritorno-85
+predecessor_tested=e6d72cdcc59b2846c360d45fc62bc72865a5f338
+candidate=2f3c3a8187feb2ef8684a9899316082d991caef0
 for profile in 88a 88b; do
   gh workflow run semantic-t2-d080.yml -R "$deploy" --ref "$ref" \
     -f predecessor_pr="$profile" \
@@ -1041,7 +1043,24 @@ di #85 e le identità verificate di #88 tra ricevute e con la release prevista.
    Verificare i replay su entrambi i cambi di provider e le righe dell’outbox.
 
 Per ciascuna transizione controllare i due DRAINED sulla stessa generazione,
-la scadenza, i digest e gli eventi. Le sonde batch restano attive. Il profilo
+la scadenza, i digest e gli eventi. In ogni passaggio ordinario `freeze`
+racchiude replay e rifiuto della nuova richiesta tra due GET DRAINING.
+Sulla 46 il poller parte solo dopo questa prova. Sulle 47, 48 e 49
+controllare `preDrain` in ACTIVE, le impronte storica e v2 e il retry
+ancora pendente durante il blocco, poi riuscito. Nella 47 urgente il retry
+resta fermo oltre la data prevista e viene riconciliato dopo l'autorizzazione.
+
+I campi `*Us` di `timing` sono istanti PostgreSQL in microsecondi Unix.
+Sottraendo `maxSeconds` da `deadlineUs`, a parità di unità, si deve ricadere
+fra `beforeUs` e `afterUs`. Nel giro ordinario il primo DRAINED deve arrivare
+entro la scadenza di 120 s e la seconda lettura entro 150 s dall'inizio.
+Nella 47 urgente verificare la scadenza di 1 s e DRAIN_FAILED entro 8 s.
+Da DRAIN_FAILED il driver ha 45 s per verificare che il retry resti
+pendente almeno fino a due secondi dopo il momento previsto per l'invio.
+Il limite di 60 s per il primo DRAINED urgente parte da `reconcileStartUs`,
+prima dell'autorizzazione e dopo aver osservato il retry scaduto senza invii.
+
+Le sonde batch restano attive. Il profilo
 85 conserva la prova storica con batch spento al ritorno. Il suo comando
 sotto non qualifica #88. Nessun dispatch autorizza l’installazione.
 

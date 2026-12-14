@@ -1548,3 +1548,11 @@ ordinario e urgente, per il rientro a #85 sulla 47. B verifica i replay
 fra #88 con mirror spento, acceso e di nuovo spento. Controlli locali
 su provenienza, patch e tracce sintetiche superati. Nessun dispatch o
 cambio sul sito. [Report e input](PROCEDURE_RILASCIO.md#semantic-t2-d080-88-dispatch). Restare sulla 45.
+
+## 14 dicembre 2026 · Task 79c · Correzione della prova D-141
+
+Riprodotta sulle tracce sintetiche l'accettazione di una scadenza urgente di
+quattro secondi a fronte di uno richiesto. Il driver misura ora i tempi in
+PostgreSQL, verifica il blocco durante DRAINING e fotografa le impronte di
+#88 in ACTIVE prima di iniziare il drain. Verifiche locali superate con
+48 test D-080 e 4 di rilascio Semantic. Nessun dispatch. Restare sulla 45.

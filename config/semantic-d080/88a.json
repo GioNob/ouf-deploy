@@ -28,6 +28,10 @@
   },
   "drain": {
     "maxSeconds": 120,
-    "urgentTestSeconds": 1
+    "testTimeoutSeconds": 150,
+    "urgentDrainSeconds": 1,
+    "urgentTestTimeoutSeconds": 8,
+    "retryObservationSeconds": 45,
+    "reconcileSeconds": 60
   }
 }

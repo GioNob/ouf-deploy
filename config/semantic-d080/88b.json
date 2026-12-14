@@ -27,6 +27,7 @@
     "candidate": "111"
   },
   "drain": {
-    "maxSeconds": 120
+    "maxSeconds": 120,
+    "testTimeoutSeconds": 150
   }
 }

@@ -104,9 +104,14 @@ def profile(env):
                 and matches(COMMIT, candidate["sourceTree"]), "D080_RELEASE_PIN")
         require(spec["switches"] == {"predecessor": "000", "candidate": "000" if number == "88a" else "111"},
                 "D080_SWITCHES")
-        require(type(drain["maxSeconds"]) is int and 0 < drain["maxSeconds"] < 10**9
-                and (number == "88b" or type(drain["urgentTestSeconds"]) is int
-                     and 0 < drain["urgentTestSeconds"] <= 3 < drain["maxSeconds"]), "D080_TIMEOUT")
+        limits = {"maxSeconds", "testTimeoutSeconds"}
+        if number == "88a":
+            limits.update(("urgentDrainSeconds", "urgentTestTimeoutSeconds", "retryObservationSeconds", "reconcileSeconds"))
+        require(type(drain) is dict and drain.keys() == limits
+                and all(type(v) is int and 0 < v < 10**9 for v in drain.values())
+                and drain["maxSeconds"] < drain["testTimeoutSeconds"]
+                and (number == "88b" or (drain["urgentDrainSeconds"] <= 3 < drain["maxSeconds"]
+                     and drain["urgentDrainSeconds"] < drain["urgentTestTimeoutSeconds"])), "D080_TIMEOUT")
         roles = {"predecessor"}
     elif switch:
         require(spec["switches"] == {"predecessor": "000", "candidate": "111"}, "D080_SWITCHES")
@@ -419,6 +424,52 @@ def check_observation(row, state, generation, digest, urgent, deadline):
             and row["urgent"] is urgent and row.get("deadline") == deadline, "D080_FRAME_OBSERVATION")
 
 
+def check_drain_timing(record, limits, failed):
+    timing = record.get("timing")
+    timeout = limits["urgentTestTimeoutSeconds" if failed else "testTimeoutSeconds"]
+    fields = {"beforeUs", "afterUs", "deadlineUs", "firstUs", "secondUs", "testTimeoutSeconds"}
+    if failed:
+        fields.update(("failedUs", "dueCheckedUs", "retryObservationSeconds", "reconcileStartUs", "reconcileSeconds"))
+    require(type(timing) is dict and timing.keys() == fields
+            and all(type(v) is int and v > 0 for v in timing.values())
+            and timing["testTimeoutSeconds"] == timeout, "D080_FRAME_TIMING")
+    start, end = timing["beforeUs"], timing["afterUs"]
+    deadline, first = timing["deadlineUs"], timing["firstUs"]
+    duration = record["maxSeconds"] * 1_000_000
+    limit = start + timeout * 1_000_000
+    require(start <= deadline - duration <= end < deadline
+            and deadline // 1000 == record["deadline"] and end <= first <= timing["secondUs"],
+            "D080_FRAME_TIMING")
+    if failed:
+        retry = record.get("retry")
+        require(type(retry) is dict and type(retry.get("dueUs")) is int, "D080_FRAME_RETRY")
+        require(deadline <= timing["failedUs"] <= limit and timing["failedUs"] < retry["dueUs"]
+                and timing["retryObservationSeconds"] == limits["retryObservationSeconds"]
+                and timing["dueCheckedUs"] <= timing["failedUs"] + limits["retryObservationSeconds"] * 1_000_000
+                and retry["dueUs"] + 2_000_000 <= timing["dueCheckedUs"] <= timing["reconcileStartUs"]
+                and timing["reconcileSeconds"] == limits["reconcileSeconds"]
+                and timing["reconcileStartUs"] <= first <= timing["reconcileStartUs"] + limits["reconcileSeconds"] * 1_000_000,
+                "D080_FRAME_TIMING")
+    else:
+        require(first <= deadline and timing["secondUs"] <= limit, "D080_FRAME_TIMING")
+
+
+def check_freeze(record, generation, digest, discovery):
+    freeze = record.get("freeze")
+    timing = record["timing"]
+    require(type(freeze) is dict and freeze.get("requestId") == discovery["requestId"]
+            and freeze.get("keyHash") == discovery["keyHash"] and freeze.get("changedIntent") == 409
+            and freeze.get("refused") == "SEM_DISCOVERY_FRAME_NOT_DRAINED"
+            and type(freeze.get("checkedUs")) is int
+            and timing["afterUs"] <= freeze["checkedUs"] <= timing["firstUs"], "D080_FRAME_FREEZE")
+    for side in ("before", "after"):
+        check_observation(freeze.get(side), "DRAINING", generation, digest, False, record["deadline"])
+    if generation:
+        retry = record.get("retry")
+        require(type(retry) is dict and type(retry.get("dueUs")) is int
+                and freeze["checkedUs"] < retry["dueUs"] <= timing["firstUs"], "D080_FRAME_RETRY")
+
+
 def verify_transitions(trace, spec, steps, urgent):
     by_phase = {step["step"]: step for step in steps}
     roles = ("46", "47") if spec["scenario"] == STEP_A else ("46", "48", "49")
@@ -427,7 +478,7 @@ def verify_transitions(trace, spec, steps, urgent):
     for generation, role in enumerate(roles):
         record = load(trace / (role + ".json"))
         failed = urgent and role == "47"
-        seconds = spec["drain"]["urgentTestSeconds" if failed else "maxSeconds"]
+        seconds = spec["drain"]["urgentDrainSeconds" if failed else "maxSeconds"]
         deadline = record["deadline"]
         target = record["target"]
         outgoing = record["initial"]["configurationDigest"] if role == "46" else source
@@ -438,6 +489,7 @@ def verify_transitions(trace, spec, steps, urgent):
         require(matches(SHA, record["control"]) and record["control"] != record["stopped"]
                 and all(record["control"] != step.get("containerId") for step in steps), "D080_FRAME_CONTROL")
         if role == "46":
+            phase = "seed" if "seed" in by_phase else "baseline"
             require(target == outgoing, "D080_FRAME_BOOT")
         else:
             phase = "baseline" if role == "48" else "candidate"
@@ -447,9 +499,11 @@ def verify_transitions(trace, spec, steps, urgent):
         check_observation(record["initial"], "ACTIVE", generation, outgoing, False, None)
         check_observation(record["first"], "DRAINED", generation, outgoing, failed, deadline)
         check_observation(record["second"], "DRAINED", generation, incoming, failed, deadline)
+        check_drain_timing(record, spec["drain"], failed)
         events = dict(BEGIN="ci-" + role, ACTIVATE="ci-" + role)
         if failed:
             failure = load(trace / "failure.json")
+            require(record["retry"].get("requestId") == failure["requestId"], "D080_FRAME_RETRY")
             check_observation(failure["failure"], "DRAIN_FAILED", generation, outgoing, False, deadline)
             stop = f"ci-only:{generation}:{deadline}:{source}:{record['stopped']}:{failure['requestId']}"
             require(failure["stopProof"] == hashlib.sha256(stop.encode()).hexdigest(), "D080_FRAME_STOP")
@@ -460,6 +514,7 @@ def verify_transitions(trace, spec, steps, urgent):
             record["urgentReturn"] = failure
         else:
             require(record["callsAfter"] is None, "D080_FRAME_UNEXPECTED_URGENT")
+            check_freeze(record, generation, outgoing, by_phase[phase]["http"]["checks"]["discovery"])
         require(record["events"] == events, "D080_FRAME_EVENTS")
         result[role] = record
         source = target
@@ -508,6 +563,33 @@ def verify_jobs(trace, steps, transitions, urgent):
                 and terminal["generation"] == (generation or 0) and terminal["provider"] == "SCHEMA_GOV_IT"
                 and terminal["code"] == "PROVIDER_HTTP_429"
                 and (generation is None or terminal["incidentId"] == limited["incidentId"]), "D080_FRAME_PAUSE")
+    returned = checks["return"]["discovery"]["requestId"]
+    before_return = set(expected) - {returned}
+    for role, record in transitions.items():
+        if role == "46":
+            continue
+        generation = record["initial"]["generation"]
+        retry = record["retry"]
+        request = retry.get("requestId")
+        require(request in jobs and request not in expected and retry.get("state") == "PENDING"
+                and retry.get("recovery") == "RETRY_WAIT" and retry.get("code") == "PROVIDER_HTTP_429"
+                and type(retry.get("attempts")) is int and retry["attempts"] == 1, "D080_FRAME_RETRY")
+        if "urgentReturn" not in record:
+            row = jobs[request]
+            require(row["state"] == "SUCCEEDED" and row["attempts"] > 1, "D080_FRAME_RETRY")
+            expected[request] = ("agent", "punto di interesse", generation)
+        before_return.add(request)
+        ids = before_return if role != "48" else {
+            checks[seed]["discovery"]["requestId"], phases[seed]["http"]["legacyPause"],
+            checks["baseline"]["discovery"]["requestId"], request}
+        snapshot = record.get("preDrain")
+        require(type(snapshot) is dict and snapshot.get("state") == "ACTIVE"
+                and snapshot.get("generation") == generation and type(snapshot.get("atUs")) is int
+                and transitions["46" if generation == 1 else "48"]["timing"]["secondUs"]
+                <= snapshot["atUs"] <= record["timing"]["beforeUs"]
+                and snapshot.get("jobs") == {k: {field: jobs[k][field] for field in
+                    ("keyHash", "legacy", "v2", "rollback", "generation", "digest")} for k in ids},
+                "D080_FRAME_PRE_DRAIN")
     if urgent:
         request = transitions["47"]["urgentReturn"]["requestId"]
         expected[request] = ("urgent-agent", "urgentd080", 1)
@@ -517,8 +599,7 @@ def verify_jobs(trace, steps, transitions, urgent):
                 and terminal and terminal["generation"] == 1 and terminal["from"] == "RETRY_WAIT"
                 and terminal["provider"] == "SCHEMA_GOV_IT" and terminal["code"] == "PROVIDER_HTTP_429",
                 "D080_URGENT_RECONCILIATION")
-    returned = checks["return"]["discovery"]["requestId"]
-    require(len(expected) == len(phases) + 2 + int(urgent) and jobs.keys() == expected.keys()
+    require(len(expected) == len(phases) + 2 + len(transitions) - 1 and jobs.keys() == expected.keys()
             and previous == {k: v for k, v in jobs.items() if k != returned}
             and len(previous) == phases["candidate"]["population"]["discoveryRequests"]
             and len(jobs) == phases["return"]["population"]["discoveryRequests"], "D080_FRAME_JOBS_CHANGED")
@@ -730,7 +811,11 @@ def main():
             print("patch=patches/semantic-t2-d080-v33.patch")
             print("frames=true")
             print("seconds=" + str(spec["drain"]["maxSeconds"]))
-            print("urgent=" + str(spec["drain"].get("urgentTestSeconds", "")))
+            print("timeout=" + str(spec["drain"]["testTimeoutSeconds"]))
+            print("urgent=" + str(spec["drain"].get("urgentDrainSeconds", "")))
+            print("urgent_timeout=" + str(spec["drain"].get("urgentTestTimeoutSeconds", "")))
+            print("retry_observation=" + str(spec["drain"].get("retryObservationSeconds", "")))
+            print("reconcile=" + str(spec["drain"].get("reconcileSeconds", "")))
             return
         if scenario == SWITCH_SCENARIO:
             # Reuse the reviewed HTTP scenario and image loader, replace the V29 driver tail.

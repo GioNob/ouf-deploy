@@ -108,7 +108,11 @@ jobs:
       - name: Exercise A/B/A against one isolated PostgreSQL
         env:
           D080_DRAIN_SECONDS: ${{ steps.profile.outputs.seconds }}
+          D080_TEST_TIMEOUT_SECONDS: ${{ steps.profile.outputs.timeout }}
           D080_URGENT_SECONDS: ${{ steps.profile.outputs.urgent }}
+          D080_URGENT_TEST_TIMEOUT_SECONDS: ${{ steps.profile.outputs.urgent_timeout }}
+          D080_RETRY_OBSERVATION_SECONDS: ${{ steps.profile.outputs.retry_observation }}
+          D080_RECONCILE_SECONDS: ${{ steps.profile.outputs.reconcile }}
         run: |
           support=(postgres:17-alpine node:22-alpine)
           for image in "${support[@]}"; do docker pull "$image"; done
