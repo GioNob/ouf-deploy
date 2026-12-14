@@ -61,8 +61,7 @@ def identity(cfg, site, owner):
             "runnerRepository": host["runnerRepository"]}
 
 
-def current(doc, start, code):
-    now = datetime.now(timezone.utc)
+def current(doc, start, code, now):
     try:
         require(bootstrap.utc_timestamp(doc.get(start)) <= now
                 < bootstrap.utc_timestamp(doc.get("validUntil")), code)
@@ -106,18 +105,25 @@ def observation(journal, cfg, site, subject):
     require(all(type(fact[k]) is int and fact[k] > 0 for k in jobs)
             and all(isinstance(fact[k], str) and re.fullmatch("[0-9a-f]{64}", fact[k])
                     for k in pins), FACT)
-    current(fact, "observedAt", FACT)
-    # Native bytes are opaque here. Signature and owner-specific semantics
-    # belong to the exporting custodian, never to a runner or an aggregate.
+    return fact
+
+
+def verify_readback(journal, operation, subject, fact):
+    # Only the producing A2's read-only checks are supported in 09. Hash
+    # the original bytes and decode that same read, without re-serialization.
     proof = journal / ("a2-proof-" + fact["receiptSha256"])
     try:
         info = proof.lstat()
         require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and info.st_nlink == 1
-                and stat.S_IMODE(info.st_mode) == 0o600 and info.st_size > 0
-                and bootstrap.sha(proof.read_bytes()) == fact["receiptSha256"], FACT)
-    except OSError:
+                and stat.S_IMODE(info.st_mode) == 0o600 and info.st_size > 0, FACT)
+        raw = proof.read_bytes()
+        require(bootstrap.sha(raw) == fact["receiptSha256"], FACT)
+        require(bootstrap.decode(raw) == {
+            "contract": "ouf.a2-readback.v1", "operation": operation, "native": subject,
+            "status": fact["status"], "cid": fact["cid"], "frameSha256": fact["frameSha256"],
+        }, FACT)
+    except (OSError, ValueError, RecursionError):
         raise bootstrap.Invalid(FACT, "$.receiptSha256") from None
-    return digest(fact)
 
 
 def capability(cfg, journal, seed, operation, target):
@@ -129,7 +135,8 @@ def capability(cfg, journal, seed, operation, target):
     local = site["hosts"][cfg["hostId"]]
     require(all(local[k] == cfg[k] for k in (*bootstrap.RUNNER, "a2Ref", "seedRef")), SCOPE)
     subject = resource(site, cfg["hostId"], operation, target)
-    facts = observation(journal, cfg, site, subject) if subject else seed
+    fact = observation(journal, cfg, site, subject) if subject else None
+    facts = digest(fact) if fact is not None else seed
     scope = {"operation": operation, "targetId": target}
     mandate = record(journal / f"a2-mandate-{digest(scope)}.json", MANDATE)
     expected = {"contract": "ouf.a2-capability-mandate.v1", "decision": "APPROVED",
@@ -137,8 +144,15 @@ def capability(cfg, journal, seed, operation, target):
                 "factsSha256": facts, "seedReceiptSha256": seed,
                 "validFrom": mandate.get("validFrom"), "validUntil": mandate.get("validUntil")}
     matches(mandate, expected, MANDATE)
-    current(mandate, "validFrom", MANDATE)
-    return {**scope, "phase": "proof", "factsSha256": facts, "mandateSha256": digest(mandate)}
+    if fact is not None:
+        verify_readback(journal, operation, subject, fact)
+    grant = {**scope, "phase": "proof", "factsSha256": facts, "mandateSha256": digest(mandate)}
+    # No evidence I/O between this single admission instant and the decision.
+    now = datetime.now(timezone.utc)
+    if fact is not None:
+        current(fact, "observedAt", FACT, now)
+    current(mandate, "validFrom", MANDATE, now)
+    return grant
 
 
 def base(root, entry, rule, cfg, source):
@@ -275,8 +289,8 @@ def run(inst, args, source, cfg):
     bootstrap.append_record(inst, intent_path, intent)
     # Every partial prefix blocks further use. Never overwrite an earlier
     # generation or repair an ambiguous attempt by repeating the command.
-    matches(capability(cfg, journal, seed, operation, target), grant, "PROMOTION_DRIFT")
     matches(review(journal, proposal), approval, REVIEW)
+    matches(capability(cfg, journal, seed, operation, target), grant, "PROMOTION_DRIFT")
     finished = datetime.now(timezone.utc)
     require(finished >= started, RECONCILE)
     result = receipt(intent, finished.isoformat(), (time.monotonic_ns() - start) // 1_000_000)
@@ -284,8 +298,8 @@ def run(inst, args, source, cfg):
     # A generation is unusable until the exact result pinned in it exists.
     require(inst.inspect(args.profile, initial=True) == (source, canonical(cfg))
             and base(root, inst.ENTRY, inst.RULE, cfg, source) == (journal, seed, initial), RECONCILE)
-    matches(capability(cfg, journal, seed, operation, target), grant, "PROMOTION_DRIFT")
     matches(review(journal, proposal), approval, REVIEW)
+    matches(capability(cfg, journal, seed, operation, target), grant, "PROMOTION_DRIFT")
     bootstrap.append_record(inst, result_path, result)
     checked, _ = history(root, journal, cfg, seed, initial)
     admitted(root, journal, cfg, checked, operation, target, args.plan_sha256)

@@ -226,9 +226,11 @@ Il profilo contiene soltanto riferimenti alle credenziali.
 Il gruppo di identità di un host comprende `installationId`, `revision`,
 `deployCommit`, `profileSha256`, `manifestSha256`, `hostId`, `a2Ref`,
 `runnerName` e `runnerRepository`. Risolvere gli ultimi quattro dal profilo
-per l'host responsabile. L'ora di verifica deve appartenere all'intervallo
-UTC RFC 3339 indicato, con estremo finale escluso. Il tempo corrente resta
-fuori dal calcolo del digest.
+per l'host responsabile. A ogni ammissione, dopo aver letto le prove, A2
+campiona una sola volta l'ora UTC. Lo stesso istante deve rientrare sia
+nell'intervallo del mandato sia in quello del fatto, se richiesto. Per
+entrambi gli intervalli RFC 3339 l'inizio è incluso e la fine esclusa.
+Il tempo corrente resta fuori dal calcolo del digest.
 
 * Il custode verifica alla fonte provenienza, job, firma quando prevista,
   ricevuta nativa, journal e rilettura corrente. Conserva i byte originali
@@ -239,10 +241,19 @@ fuori dal calcolo del digest.
   del produttore, `contract` uguale a `ouf.a2-observation.v1`, `status`
   uguale a `READY`, `cid`, `frameSha256`, `receiptSha256`, `observedAt`,
   `validUntil`, `runId`, `runAttempt` e `jobId`. I tre ID del job sono
-  interi positivi. Il check locale confronta il digest dei byte nativi e
-  il vincolo indipendente sul fatto. La custodia root attesta la provenienza
-  come in 06. Il check non contatta il servizio remoto né verifica le firme
-  specifiche di owner futuri.
+  interi positivi.
+* Per le sole riletture di 09 il formato ammesso del produttore A2 è un
+  oggetto JSON UTF-8 con sei campi esatti. `contract` vale
+  `ouf.a2-readback.v1`, `operation` vale `database-check` o `gateway-check`
+  secondo l'operazione richiesta e `native` è il soggetto risolto dal
+  profilo. `status` deve essere `READY`, `cid` e `frameSha256` devono
+  coincidere con il fatto. A2 calcola il digest sui byte originali e
+  verifica il contenuto della stessa lettura. Rifiuta anche chiavi
+  duplicate, campi mancanti e ricevute di altri formati, pure se il
+  mandato vincola il fatto. Il formato è provato con produttori sintetici.
+  Per integrare altri owner occorre verificare i rispettivi contratti
+  nativi. La verifica di provenienza e delle firme alla fonte resta al
+  custode. Il controllo locale non contatta il servizio remoto.
 * Per l'ambito formato da `operation` e `targetId`, il custode pubblica
   `a2-mandate-<H(ambito)>.json`. Contiene l'ambito, l'identità locale,
   `contract` uguale a `ouf.a2-capability-mandate.v1`, `decision` uguale
@@ -326,6 +337,8 @@ le installazioni complete indipendenti e gli aggiornamenti di quelle esistenti.
   `test_a2_promotion.py` tramite `load_tests`. Il workflow
   `privileged-executor-native.yml` raccoglie `test_privileged_executor*.py`.
   Per isolare 09 usare `python -B -m unittest discover -s tests -p "test_a2_promotion.py"`.
+  Le prove A2 includono lo scambio di ricevute tra DB e Gateway, la
+  verifica dei singoli campi e la scadenza durante la lettura al dispatch.
   Conservare separatamente il risultato del run CI sulla revisione approvata.
 * **PET-gateway-012, esercizio**. Solo la deriva del Gateway è pertinente.
   `Promotion.test_gateway_drift_and_missing_proof_block_use` simula il

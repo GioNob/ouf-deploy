@@ -1,5 +1,6 @@
 """Private C7 fixtures. Exercise the seed, locked installer and installed entry."""
 from contextlib import contextmanager, redirect_stdout
+from datetime import datetime, timedelta, timezone
 import io
 import json
 import os
@@ -61,17 +62,23 @@ class Promotion(unittest.TestCase):
         path.chmod(0o600)
         return path
 
-    def prepare(self, op, **changes):
+    def prepare(self, op, *, proof_bytes=None, **changes):
         operation, target = op
         facts = sha(self.seed)
         subject = promotion.resource(self.site, "edge", operation, target)
         if subject:
             owner = subject["hostId"]
-            proof = {"native": subject, "cid": sha(subject)}
-            self.write(self.journal / ("a2-proof-" + sha(proof)), proof)
+            cid, frame = sha(subject), changes.get("frameSha256", sha("frame"))
+            if proof_bytes is None:
+                proof_bytes = c4_bytes({"contract": "ouf.a2-readback.v1", "operation": operation,
+                                       "native": subject, "status": "READY", "cid": cid, "frameSha256": frame})
+            receipt = bootstrap.sha(proof_bytes)
+            path = self.journal / ("a2-proof-" + receipt)
+            path.write_bytes(proof_bytes)
+            path.chmod(0o600)
             fact = {"contract": "ouf.a2-observation.v1", **promotion.identity(self.cfg, self.site, owner),
                     **subject, "status": "READY", "observedAt": START, "validUntil": END,
-                    "cid": proof["cid"], "frameSha256": sha("frame"), "receiptSha256": sha(proof),
+                    "cid": cid, "frameSha256": frame, "receiptSha256": receipt,
                     "runId": 2, "runAttempt": 1, "jobId": 3, **changes}
             self.proofs[op] = self.write(self.journal / f"a2-fact-{sha(subject)}.json", fact)
             facts = sha(fact)
@@ -160,6 +167,74 @@ class Promotion(unittest.TestCase):
             self.prepare(DB, **change)
             with self.subTest(field=next(iter(change))), self.assertRaisesRegex(ValueError, "PROMOTION_FACT"):
                 self.cli(DB)
+
+    def native_path(self, op):
+        fact = json.loads(self.proofs[op].read_bytes())
+        return self.journal / ("a2-proof-" + fact["receiptSha256"])
+
+    def test_swapped_native_receipts_refused_even_with_matching_mandate(self):
+        db, gateway = (self.native_path(op).read_bytes() for op in (DB, GATEWAY))
+        for op, raw in ((GATEWAY, db), (DB, gateway)):
+            self.prepare(op, proof_bytes=raw)
+            with self.subTest(operation=op[0]), self.assertRaisesRegex(ValueError, "PROMOTION_FACT"):
+                self.cli(op)
+        self.assertFalse(list(self.journal.glob("a2-promotion-*")))
+
+    def test_native_receipt_must_prove_each_binding(self):
+        proof = json.loads(self.native_path(GATEWAY).read_bytes())
+        for key, value in (("contract", "unknown"), ("operation", DB[0]), ("status", "ROLLED_BACK"),
+                           ("cid", sha("other")), ("frameSha256", sha("other")),
+                           ("kind", "database"), ("resourceId", "other"), ("hostId", "edge")):
+            change = {"native": {**proof["native"], key: value}} if key in proof["native"] else {key: value}
+            self.prepare(GATEWAY, proof_bytes=c4_bytes({**proof, **change}))
+            with self.subTest(field=key), self.assertRaisesRegex(ValueError, "PROMOTION_FACT"):
+                self.cli(GATEWAY)
+
+    def test_native_receipt_exact_bytes_and_closed_shape(self):
+        raw = self.native_path(DB).read_bytes()
+        proof = json.loads(raw)
+        for invalid in (b"opaque", b'{"status":"READY",' + raw[1:], c4_bytes({**proof, "extra": 1}),
+                        c4_bytes({"native": proof["native"], "cid": proof["cid"]})):
+            self.prepare(DB, proof_bytes=invalid)
+            with self.subTest(size=len(invalid)), self.assertRaisesRegex(ValueError, "PROMOTION_FACT"):
+                self.cli(DB)
+        self.prepare(DB, proof_bytes=raw + b"\n")
+        result = self.promote(DB)
+        path = self.native_path(DB)
+        self.assertEqual(self.use(DB, result)["status"], "VERIFIED")
+        path.write_bytes(raw)
+        with self.assertRaisesRegex(ValueError, "PROMOTION_FACT"):
+            self.use(DB, result)
+
+    def test_fact_expiring_during_read_denies_installed_dispatch(self):
+        deadline = datetime(2050, 1, 1, tzinfo=timezone.utc)
+        mandate = self.prepare(GATEWAY, validUntil=deadline.isoformat())
+        result = self.promote(GATEWAY)
+        read = Path.read_bytes
+
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz):
+                return instant.astimezone(tz)
+
+        def delayed(path):
+            nonlocal instant
+            raw = read(path)
+            if path == delayed_path:
+                instant = deadline
+            return raw
+
+        for delayed_path in (self.native_path(GATEWAY), mandate):
+            instant = deadline - timedelta(microseconds=1)
+            with self.subTest(document=delayed_path.name.split("-")[1]), patch("datetime.datetime", Clock), \
+                    patch.object(Path, "read_bytes", delayed), self.assertRaisesRegex(ValueError, "PROMOTION_FACT"):
+                self.use(GATEWAY, result)
+            self.assertEqual(instant, deadline)
+
+    def test_fact_and_mandate_share_one_utc_instant(self):
+        with patch.object(promotion, "datetime", wraps=datetime) as clock:
+            promotion.capability(self.cfg, self.journal, sha(self.seed), *DB)
+            clock.now.assert_called_once_with(timezone.utc)
 
     def test_gateway_drift_and_missing_proof_block_use(self):
         result = self.promote(GATEWAY)
