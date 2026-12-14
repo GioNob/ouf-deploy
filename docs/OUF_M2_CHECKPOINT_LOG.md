@@ -1696,3 +1696,12 @@ canali di fixture. Il controllo ammette i riferimenti invariati dell’origine
 firmata e respinge override nei nomi del configtree e nelle opzioni Java.
 Verificate offline le proiezioni A e B e le riprese. Nessun accesso al sito.
 [Regola e limiti del controllo](design/SEMANTIC_ROW_MODEL_SWITCHES.md#canali-di-configurazione).
+
+## 14 dicembre 2026 · Task 88 · Correzioni della review #340
+
+Riprodotti offline i falsi rifiuti degli argfile Java e la mancata verifica
+di `ReadOnly` nella richiesta. I test ora coprono i quattro caratteri con
+e senza virgolette e il rifiuto prima del journal e del motore simulato.
+La guardia A2 rileva ancora il primo inserimento dopo la riga 204 di
+`pipeline.py`. Riferimento `e24be8f0` invariato in attesa della review.
+Nessun intervento sul sito.

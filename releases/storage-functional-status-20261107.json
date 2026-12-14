@@ -11,7 +11,8 @@
     "document": "docs/design/SEMANTIC_ROW_MODEL_SWITCHES.md#canali-di-configurazione",
     "origin": 45,
     "inheritedOnly": ["SPRING_CONFIG_IMPORT", "JDK_JAVA_OPTIONS"],
-    "pending": ["review", "sitePreflight46"]
+    "offlineChecks": ["javaArgfilePropertyNames", "createRequestMounts"],
+    "pending": ["review", "a2JointSourceReference", "sitePreflight46"]
   },
   "semanticT2D141": {
     "dateLocal": "2026-12-14",

@@ -3324,6 +3324,12 @@ def verify_row_request(self, plan):
     model = plan["rowModel"]
     origin = plan["template"] if self.forward else self.original()["template"]
     need(semantic_configuration(origin) == model["sourceSha256"], ROW_DRIFT)
+    # Both directions copy the signed Docker declarations verbatim. Compare
+    # their JSON types too (in Python, ReadOnly=True compares equal to 1).
+    host = plan["request"].get("HostConfig")
+    need(type(host) is dict, ROW_DRIFT)
+    for field in ("Mounts", "Binds", "VolumesFrom", "Tmpfs"):
+        need(digest(host.get(field)) == digest(origin["HostConfig"].get(field)), ROW_DRIFT)
     mirror = model.get("ontopia") if self.forward else None
     expected, _ = row_environment(origin["Config"]["Env"], need, origin=origin, mirror=mirror)
     need(plan["request"]["Env"] == expected, ROW_DRIFT)

@@ -190,9 +190,53 @@ def check_configtree(directory, check, prefix=""):
     check(os.path.samestat(before, after) and before.st_ctime_ns == after.st_ctime_ns, ROW_DRIFT)
 
 
-# A closed subset of the launcher grammar. Skip opaque values in place, capturing
-# only property names. No quotes, escapes, nested argument files or other options.
-JAVA_PROPERTY = re.compile(rb"""-D([A-Za-z0-9_.-]+)(?:=[^\x00-\x20"'\\#]*)?(?:[ \t\r\n\f]+|\Z)""")
+JAVA_SPACE = b" \t\r\n\f"
+JAVA_ESCAPES = dict(zip(b"nrtf", b"\n\r\t\f"))
+
+
+def check_java_arguments(data, check):
+    """Scan launcher tokens in place, retaining only the part before the first '='."""
+    check(data.find(b"\0") < 0, ROW_DRIFT)
+    pos = 0
+    while pos < len(data):
+        if data[pos] in JAVA_SPACE:
+            pos += 1
+            continue
+        if data[pos] == ord("#"):
+            while pos < len(data) and data[pos] not in b"\r\n":
+                pos += 1
+            continue
+
+        name = bytearray()
+        value = False
+        quote = None
+        while pos < len(data):
+            char = data[pos]
+            pos += 1
+            # A physical newline ends even an open quote, unless continued.
+            if char in b"\r\n" or (quote is None and char in JAVA_SPACE):
+                break
+            if char == quote:
+                quote = None
+                continue
+            if quote is None and char in b"\"'":
+                quote = char
+                continue
+            if quote is not None and char == ord("\\"):
+                check(pos < len(data), ROW_DRIFT)
+                char = data[pos]
+                pos += 1
+                if char in b"\r\n":
+                    while pos < len(data) and data[pos] in JAVA_SPACE:
+                        pos += 1
+                    continue
+                char = JAVA_ESCAPES.get(char, char)
+            if char == ord("="):
+                value = True
+            elif not value:
+                name.append(char)
+        check(re.fullmatch(rb"-D[A-Za-z0-9_.-]+", name), ROW_DRIFT)
+        check(not competing_property(name[2:].decode("ascii")), ROW_DRIFT)
 
 
 def check_java_keys(path, check):
@@ -202,11 +246,7 @@ def check_java_keys(path, check):
     try:
         check(os.path.samestat(before, os.fstat(fd)), ROW_DRIFT)
         with mmap.mmap(fd, before.st_size, access=mmap.ACCESS_READ) as data:
-            pos = re.match(rb"[ \t\r\n\f]*", data).end()
-            while pos < len(data):
-                token = JAVA_PROPERTY.match(data, pos)
-                check(token and not competing_property(token[1].decode("ascii")), ROW_DRIFT)
-                pos = token.end()
+            check_java_arguments(data, check)
         after = path.lstat()
         check(os.path.samestat(before, after) and before.st_ctime_ns == after.st_ctime_ns
               and before.st_size == after.st_size and before.st_mtime_ns == after.st_mtime_ns, ROW_DRIFT)

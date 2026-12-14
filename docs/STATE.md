@@ -6,7 +6,11 @@ Riprodotto e corretto offline il rifiuto del configtree e del file Java
 ereditati dalla 45. Il [book R3](OUF_SEMANTIC_T2_RELEASE_ANY_ORIGIN.md#d-140)
 e A2 controllano l’origine firmata e le chiavi esposte dai bind. Le fixture
 coprono la proiezione della 46 e il delta di B. Nessun cambio sul sito.
-Resta da verificare il preflight della 46 con il kit aggiornato dopo review.
+La correzione della PR #340 gestisce quoting, escape e commenti negli
+argfile Java e ricontrolla i mount della richiesta prima della CREATE.
+La guardia congiunta A2 resta rossa su `pipeline.py` rispetto a `e24be8f0`.
+Il coordinatore aggiornerà il riferimento dopo la review. Resta da
+verificare il preflight della 46 con il kit aggiornato.
 
 ## Sprint 05 · Integrazione congiunta A2 · 14 dicembre 2026
 

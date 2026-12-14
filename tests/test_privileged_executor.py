@@ -550,6 +550,72 @@ class Protocol(unittest.TestCase):
             with self.assertRaises(mandate.Held):
                 semantic.row_model({"semantic": {"rowModel": bad, "discoveryDrain": DRAIN}})
 
+    def test_row_java_values_and_launcher_syntax(self):
+        args = Path(self.enterContext(tempfile.TemporaryDirectory())) / "launch.args"
+        prefix = (b"-Djavax.net.ssl.trustStore=/fixture/store\n"
+                  b"-Djavax.net.ssl.trustStoreType=PKCS12\n-Djavax.net.ssl.trustStorePassword=")
+        for char in (b"#", b"'", b'"', b"\\"):
+            for quote in (b"", b"'", b'"'):
+                with self.subTest(char=char, quote=quote):
+                    escaped = b"\\" + char if quote and char in (quote, b"\\") else char
+                    args.write_bytes(prefix + quote + b"a" + escaped + b"b" + quote)
+                    row_rules.check_java_keys(args, mandate.need)
+        for data in (
+            b"  # @ignored\r\n-Da=v#literal\t# -Xmx1g\n-Dkey\f-Dend=",
+            b"""'-Dfoo=one two' "-Dbar= -Dspring.config.import=x @nested" """,
+            b"-Dfoo=\"x\\\ny\" -Dbar='x\\\r\n   y'",
+            b"-Dfoo='one\\' two' -Dbar=\"one\\\" two\"",
+            b"-Dfoo=one\\ -Dbar=two -Dbaz=\xff",
+            b"-Dfoo='ends at newline\n-Dbar=\"ends at eof",
+        ):
+            args.write_bytes(data)
+            row_rules.check_java_keys(args, mandate.need)
+
+    def test_row_java_denies_competing_names_and_non_properties(self):
+        args = Path(self.enterContext(tempfile.TemporaryDirectory())) / "launch.args"
+        for token in (b"@nested", b"'@nested'", b"-XX:Flags=/more", b"'-jar'", b'""', b"-D",
+                      b"-D=bad", b"-Dfoo=ok\x00", b"-Dfoo=one\\ -Xmx1g",
+                      b"-Dspring.'config'.import=value", b"'-Douf.semantic.row-model.enabled=true'",
+                      b'-D"ouf.ontopia.mi\\\r\n   rror.enabled"=true',
+                      b"-Dfoo='ends here\n-Dspring.application.json=x"):
+            args.write_bytes(b"-Dfoo=opaque#marker " + token)
+            with self.subTest(token=token), self.assertRaises(mandate.Held) as denial:
+                row_rules.check_java_keys(args, mandate.need)
+            self.assertEqual(denial.exception.args, (row_rules.ROW_DRIFT,))
+            self.assertIsNone(denial.exception.__context__)
+
+    def test_row_request_rechecks_mounts_before_create(self):
+        db = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        old = frame()
+        old["Config"]["Env"].append("SPRING_CONFIG_IMPORT=configtree:/fixture/db/")
+        old["Mounts"] = [dict(Type="bind", Source=str(db), Destination="/fixture/db", RW=False)]
+        host = old["HostConfig"]
+        host["Mounts"] = [dict(Type="bind", Source=str(db), Target="/fixture/db", ReadOnly=True)]
+        plan = dict(template=semantic.profile_template(old),
+                    rowModel=dict(sourceSha256=semantic.semantic_configuration(old)),
+                    request=dict(Env=old["Config"]["Env"].copy(), HostConfig=copy.deepcopy(host)),
+                    target=dict(image=old["Image"]))
+        forward = SimpleNamespace(forward=True, name="app", engine=Mock())
+        rollback = SimpleNamespace(forward=False, original=lambda: plan)
+        journal = Mock()
+        journal.effect.side_effect = lambda operation, evidence, create: create()
+        mount = plan["request"]["HostConfig"]["Mounts"][0]
+        for direction in (forward, rollback):
+            pipeline.verify_row_request(direction, plan)
+            for change in (dict(ReadOnly=False), dict(ReadOnly=1), dict(Type="volume"),
+                           dict(Source="/other"), dict(Target="/other")):
+                with self.subTest(forward=direction.forward, change=change), patch.dict(mount, change):
+                    with self.assertRaisesRegex(mandate.Held, row_rules.ROW_DRIFT):
+                        pipeline.verify_row_request(direction, plan)
+            for mounts in ([], [mount, mount]):
+                with patch.dict(plan["request"]["HostConfig"], Mounts=mounts):
+                    with self.assertRaisesRegex(mandate.Held, row_rules.ROW_DRIFT):
+                        pipeline.verify_row_request(direction, plan)
+        with patch.dict(mount, ReadOnly=False), self.assertRaisesRegex(mandate.Held, row_rules.ROW_DRIFT):
+            pipeline.Cutover.create_successor(forward, plan, journal)
+        journal.effect.assert_not_called()
+        forward.engine.create.assert_not_called()
+
     def test_row_model_inherited_channels(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         db, args = root / "db", root / "launch.args"
@@ -579,7 +645,8 @@ class Protocol(unittest.TestCase):
         with patch.object(row_rules.os, "open", wraps=os.open) as opened:
             self.assertEqual(prepare(), env)
             self.assertEqual([call.args[0] for call in opened.call_args_list], [args])
-        plan = dict(template=semantic.profile_template(old), request=dict(Env=env.copy()),
+        plan = dict(template=semantic.profile_template(old),
+                    request=dict(Env=env.copy(), HostConfig=copy.deepcopy(old["HostConfig"])),
                     rowModel=dict(sourceSha256=profile["configurationSha256"]))
         forward = SimpleNamespace(forward=True)
         pipeline.verify_row_request(forward, plan)
@@ -608,7 +675,7 @@ class Protocol(unittest.TestCase):
                     prepare()
                 (db / key).unlink()
         for bad in (b"@/nested", b"-Dfoo=ok\t-Douf.semantic.row-model.enabled",
-                    b"'-Douf.ontopia.mirror.enabled=true'", b"-Dfoo=\"x\\\ny\"", b"-XX:Flags=/more"):
+                    b"'-Douf.ontopia.mirror.enabled=true'", b"-XX:Flags=/more"):
             args.write_bytes(bad)
             with self.assertRaisesRegex(mandate.Held, row_rules.ROW_DRIFT):
                 prepare()
