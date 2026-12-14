@@ -1,5 +1,13 @@
 # Stato corrente OUF
 
+14 dicembre 2026 · Task 90. [Drain discovery D-141](design/SEMANTIC_ROW_MODEL_SWITCHES.md#conferma-della-quiete-in-a2)
+verificato offline con il motore simulato per 45 → 46 → 47. A2 conferma
+la quiete V33 sotto lock durante l’apertura. Lasciare #85 su `ACTIVE/LEGACY`
+finché il lavoro residuo è risolto. Restano la verifica PostgreSQL e la
+qualifica della sequenza sul sito. Nessun intervento sul runtime.
+
+14 dicembre 2026 - Task 89. Verificata offline la guardia row-model con `queue.role == semanticDatabase.user` (`ouf_semantic`). Resta da ripetere sul sito il check R3 46 con il kit aggiornato.
+
 ## Sprint 05 · b01d · DNS del seed · 14 dicembre 2026
 
 Corretto il [parser DNS del seed](OUF_A5_REBUILD_HYPERV.md) della PR #343.

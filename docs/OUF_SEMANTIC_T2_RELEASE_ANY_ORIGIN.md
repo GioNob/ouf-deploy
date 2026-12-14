@@ -299,8 +299,11 @@ e D-072. Attendere `SEMANTIC_T2_ORIGIN_PREPARED` prima dello stop.
 A2 controlla i byte canonici di `origin.json` al plan e di nuovo in apply
 prima dello stop di ciascuna origine. La ricevuta vincola sito, autorizzazione di
 origine e modello. Ogni ripresa in entrambe le direzioni richiede `queue=empty`.
-Esaminare l'inventario iniziale. Il poller uscente deve svuotarlo prima
-dello stop. Conservare `drained-<ruolo>.json` nella custodia per issue e upgrade.
+Per la 46 chiudere gli ingressi e far smaltire a #85 il lavoro prima del
+drain. A2 [conferma la quiete](design/SEMANTIC_ROW_MODEL_SWITCHES.md#conferma-della-quiete-in-a2)
+sotto lock. Nessun poller #88 accanto a #85. Con #88 uscente, incluso il
+ritorno 47, lasciare il suo poller operativo fino alla prima prova.
+Conservare `drained-<ruolo>.json` nella custodia per issue e upgrade.
 Anche dopo la firma A2 confronta OID e storia Flyway con la prova V33
 approvata. Ripete il controllo e legge la coda entro la finestra di
 rilascio prima di registrare il tentativo di USR1.

@@ -1901,6 +1901,9 @@ class RoundTrip(unittest.TestCase):
             with patch.object(pipeline.discovery, "status", side_effect=[active, mandate.Held("HTTP_LOST")]):
                 with self.assertRaisesRegex(mandate.Held, "HTTP_LOST"):
                     f.scenario("105", "forward", 46, f.new, release_next=True)
+            # Resume a drain opened by the previous executor without replaying BEGIN.
+            receipt = f.root / "105" / "discovery-begin.receipt"
+            store.save(receipt, dict(store.read(receipt), result=dict(generation=7, state="DRAINING")), replace=True)
             for run, row in enumerate((active, dict(drained, generation=8), dict(drained, urgent=True),
                                        dict(drained, configurationDigest="c"*64)), 106):
                 with patch.object(pipeline.discovery, "status", return_value=row), self.assertRaises(mandate.Held):
@@ -1911,6 +1914,103 @@ class RoundTrip(unittest.TestCase):
                 f.scenario("110", "forward", 46, f.new, release_next=True)
             self.assertEqual(f.db.guarded_commit.call_count, 2)
             self.assertIn(mandate.digest(store.read(f.root / "105" / "plan")), f.db.guarded_commit.call_args.args[0])
+        self.round_trip(signed=True, migrations=[], source_sequence=45, exercise=exercise)
+
+    def test_row_model_drain_quiet_without_worker_poll(self):
+        """V33 BEGIN only freezes admission. Neither control GET advances the frame."""
+        def exercise(f):
+            if returning:
+                initial = dict(state="ACTIVE", generation=0, urgent=False, configurationDigest=DRAIN["sourceDigest"])
+                quiet = dict(initial, state="DRAINED")
+                with patch.object(pipeline.discovery, "status", side_effect=[initial, quiet, quiet]):
+                    f.scenario("105", "forward", 46, f.new, release_next=True)
+            g = int(returning)
+            source, target = ("target", "source") if returning else ("source", "target")
+            current = DRAIN["sourceDigest"] if returning else "LEGACY"
+            destination = "LEGACY" if returning else DRAIN["targetDigest"]
+            state = "ACTIVE"
+            offset = len(f.counts)
+            reads = []
+
+            def observe(home, profile, side, deadline):
+                reads.append((side, state))
+                if side == source:
+                    self.assertEqual(f.counts[offset:], [])
+                else:
+                    self.assertEqual(f.counts[offset], ("stop", 45 + g))
+                    self.assertEqual(f.counts[-1], ("start", 46 + g))
+                return dict(state=state, generation=g, urgent=False, configurationDigest=profile[side + "Digest"])
+
+            def expire(_):
+                nonlocal state
+                if state == "DRAINING":
+                    state = "DRAIN_FAILED"
+
+            def commit(sql, guard):
+                nonlocal state
+                guard()
+                if "begin_discovery_drain" in sql:
+                    self.assertEqual(state, "ACTIVE")
+                    self.assertIn(f"begin_discovery_drain({g},17,", sql)
+                    self.assertIn(f"'{current}'", sql)
+                    state = "DRAINING"
+                if "SET state='DRAINED'" in sql:
+                    self.assertEqual(state, "DRAINING")
+                    self.assertIn("ISOLATION LEVEL READ COMMITTED", sql)
+                    self.assertLess(sql.index("FOR UPDATE"), sql.index("begin_discovery_drain"))
+                    self.assertLess(sql.index("begin_discovery_drain"), sql.index("ouf_sem.discovery_quiescent()"))
+                    self.assertLess(sql.index("ouf_sem.discovery_quiescent()"), sql.index("deadline>clock_timestamp()"))
+                    self.assertIn("UPDATE ouf_sem.discovery_frame SET state='DRAINED'", sql)
+                    self.assertIn(f"generation={g} AND state='DRAINING' AND NOT urgent", sql)
+                    self.assertIn("deadline>clock_timestamp()", sql)
+                    state = "DRAINED"
+                if "activate_discovery_frame" in sql:
+                    self.assertEqual(state, "DRAINED")
+                    self.assertIn(f"activate_discovery_frame({g},'{destination}'", sql)
+                    self.assertEqual(reads[-2:], [(source, "DRAINED"), (target, "DRAINED")])
+                    self.assertNotIn(("signal", cid), f.counts[offset:])
+                    state = "ACTIVE"
+
+            cid = f.old if returning else f.new
+            f.db.guarded_commit.side_effect = commit
+            with patch.object(pipeline.discovery, "status", side_effect=observe), patch("time.sleep", side_effect=expire):
+                f.scenario("106", "return" if returning else "forward", 46 + g, cid, release_next=True)
+            self.assertEqual(state, "ACTIVE")
+            self.assertEqual(f.counts[-2], ("signal", cid))
+            receipt = store.read(f.root / "106" / "discovery-begin.receipt")
+            self.assertEqual(receipt["result"], {"action": "BEGIN", "generation": g})
+        for returning in (False, True):
+            with self.subTest(returning=returning):
+                self.round_trip(signed=True, migrations=[], source_sequence=45, exercise=exercise)
+
+    def test_row_model_drain_legacy_busy_despite_empty_queue(self):
+        def exercise(f):
+            f.db.psql.return_value = False  # e.g. an unresolved provider slot
+            with self.assertRaisesRegex(mandate.Held, "LEGACY_NOT_QUIESCENT"):
+                f.scenario("105", "forward", 46, f.new, release_next=True)
+            self.assertIn("ouf_sem.discovery_quiescent()", f.db.psql.call_args.args[0])
+            self.assertFalse((f.root / "105" / "discovery-begin.claim").exists())
+            f.db.guarded_commit.assert_not_called()
+            self.assertEqual(f.counts, [])
+            f.db.psql.return_value = True
+            f.scenario("106", "forward", 46, f.new, release_next=True)
+            begin = f.db.guarded_commit.call_args_list[0].args[0]
+            self.assertIn("IF NOT FOUND THEN RAISE EXCEPTION 'legacy drain unconfirmed'", begin)
+            self.assertNotIn("discovery_quiescent()", f.db.guarded_commit.call_args.args[0])
+        self.round_trip(signed=True, migrations=[], source_sequence=45, exercise=exercise)
+
+    def test_row_model_drain_unconfirmed_begin_blocks_stop_and_replay(self):
+        def exercise(f):
+            f.db.guarded_commit.side_effect = mandate.Held("SEMANTIC_DATABASE_MIGRATION_HELD")
+            with self.assertRaisesRegex(mandate.Held, "DATABASE_MIGRATION_HELD"):
+                f.scenario("105", "forward", 46, f.new, release_next=True)
+            self.assertTrue((f.root / "105" / "discovery-begin.failure").is_file())
+            self.assertFalse((f.root / "105" / "discovery-begin.receipt").exists())
+            with self.assertRaisesRegex(mandate.Held, "DISCOVERY_DRAIN_HELD"):
+                f.scenario("106", "forward", 46, f.new, release_next=True)
+            f.db.guarded_commit.assert_called_once()
+            self.assertFalse((f.root / row_rules.drained_file(STEP_A["forward"])).exists())
+            self.assertEqual(f.counts, [])
         self.round_trip(signed=True, migrations=[], source_sequence=45, exercise=exercise)
 
     def test_row_model_drain_poll_and_release_order(self):
@@ -1929,6 +2029,7 @@ class RoundTrip(unittest.TestCase):
             def commit(sql, guard):
                 self.assertIn("ISOLATION LEVEL READ COMMITTED", sql)
                 self.assertIn("IS DISTINCT FROM true", sql)
+                self.assertNotIn("legacy drain unconfirmed", sql)
                 self.assertNotIn(("signal", f.new), f.counts)
                 guard()
                 trail.append("begin" if "begin_discovery_drain(9,17," in sql else "activate")

@@ -93,11 +93,12 @@ instradamento, il digest effettivo con gli stessi materiali e l'isolamento.
 
 ### Prerequisiti
 
-* Applicare prima V33 nella finestra DBA autorizzata. Smaltire il lavoro
-  eseguibile di #85 e fermare i suoi ingressi prima dell'upgrade. Se resta
-  lavoro storico V33 registra `ACTIVE/LEGACY`. A base quieta il servizio
-  aggiornato inizializza la generazione zero. Predisporre il poller aggiornato
-  per la manutenzione storica senza sovrapporre worker di due versioni.
+* Applicare prima V33 nella finestra DBA autorizzata. Sul sito della 45
+  il blocco DBA predispone `ACTIVE/LEGACY` a generazione zero anche a base
+  quieta. V33 da sola inserisce `LEGACY` solo se resta lavoro storico.
+  Su una base vuota senza riga, il bootstrap di #88 può invece inizializzare
+  il digest di A. Chiudere gli ingressi di #85 e lasciargli completare
+  il lavoro prima di `forward-A`. Tenere spenti i worker delle altre versioni.
   Nessun avvio di #85 con un digest attivo diverso da `LEGACY`.
 * `nextSuccessorImage.predecessorMigrations` contiene l'inventario già
   applicato fino a `V33__discovery_frame.sql`, identico al manifest CI.
@@ -110,8 +111,12 @@ instradamento, il digest effettivo con gli stessi materiali e l'isolamento.
   il proprietario l'identità nominativa e i diritti effettivi. V33 revoca
   `EXECUTE` a PUBLIC. Le funzioni usano i diritti dell'invocante.
   A2 riusa `semantic_database.Database` e psql sul socket locale, in
-  READ COMMITTED, con guardia prima del commit. Il lettore `queue.role`
-  resta in sola lettura. Nessun grant implicito.
+  READ COMMITTED, con guardia prima del commit. Nessun grant implicito.
+  Sul sito `queue.role` coincide con `semanticDatabase.user`
+  (`ouf_semantic`, proprietario di `ouf_sem`): la guardia lo ammette,
+  perché lo svuotamento non dipende da ruoli distinti. Un ruolo di sola
+  lettura dedicato alla coda è una condizione di chiusura registrata nel
+  registro dei rischi (check R3 46 del 14/12).
 * Impegnare lo stesso oggetto `discoveryDrain` in `rowModel` del sito,
   `qualification.json` e `semantic` del profilo generato. Sono obbligatori
   `maxSeconds` (intero positivo PostgreSQL, senza default), `operationsTenant`,
@@ -126,6 +131,34 @@ instradamento, il digest effettivo con gli stessi materiali e l'isolamento.
   e la capability. Un diniego, redirect, errore TLS o risposta non valida
   chiude il passaggio.
 
+### Conferma della quiete in A2
+
+Il GET e `discovery_frame_state` osservano il frame. V33 (righe 210–255)
+definisce `discovery_quiescent()` e il comando di apertura, senza una
+funzione di conferma. In #88 (`2f3c3a81`, `DiscoveryWorker.java` e
+`DiscoveryService.java:427-440`) spegnere il worker disabilita anche la
+manutenzione periodica. Il poller separato di
+[D-080](../../tests/fixtures/semantic-d080-v33/frames.sh#L244-L257)
+operava a #85 già fermo. A2 mantiene l'ordine della pipeline reale.
+
+| Stato e condizione | Azione | Esito |
+|---|---|---|
+| `ACTIVE`, andata A, base occupata | Prima del claim A2 interroga `discovery_quiescent()` | `SEMANTIC_DISCOVERY_LEGACY_NOT_QUIESCENT`. Lasciare #85 attivo, verificare i residui e ripianificare. |
+| `ACTIVE`, apertura approvata | A2 blocca il frame e invoca `begin_discovery_drain` | `DRAINING` a generazione invariata, evento `BEGIN` e termine DB. |
+| `DRAINING`, ordinario, quiete completa entro il termine | A2 cambia solo `state` sotto lo stesso lock | `DRAINED` al commit. Sono ancora necessari entrambi i GET. |
+| Conferma mancata in andata A | Annullare la transazione, incluso `BEGIN` | Nessuno stop. Conservare il claim e riconciliare il fallimento prima di procedere. |
+| Conferma mancata con #88 uscente (47 verso #85, B o ritorno B) | Il poller uscente completa il lavoro entro il termine originario | GET su `DRAINING` fino a `DRAINED` o `DRAIN_FAILED`. |
+| `DRAINED` confermato, coorte fermata e seconda prova valida | A2 invoca `activate_discovery_frame` prima di USR1 | `ACTIVE` a generazione successiva, digest di destinazione della tabella sopra. |
+
+Per tutti i ruoli, dopo il successo di `begin_discovery_drain` una nuova
+istruzione READ COMMITTED riprende il controllo finale ordinario di
+#88 (`DiscoveryFrame.java:101-122`). Sotto il lock esclusivo verifica la
+generazione, `DRAINING`, `urgent=false`, la quiete V33 e infine
+`deadline > clock_timestamp()`. La coda vuota da sola non basta.
+La conferma non modifica job, lease, slot o incidenti. Solo #88 può
+riconciliare lavoro storico o un ritorno urgente. Se #85 non può eliminare
+i residui, sospendere l'andata e concordare lo smaltimento con l'owner.
+
 ### Transizioni A2 e ricevute
 
 1. Il piano espone l'inventario uscente. Con `queue=empty` il revisore
@@ -135,8 +168,10 @@ instradamento, il digest effettivo con gli stessi materiali e l'isolamento.
    Da `ACTIVE` registra `discovery-begin.claim` e invoca
    `ouf_sem.begin_discovery_drain(g,maxSeconds,decision)`. La decisione
    è il digest del piano approvato. PostgreSQL congela i produttori.
-2. Durante `DRAINING` lasciare operativo il poller uscente. Solo PostgreSQL
-   certifica quiete e scadenza. Rispettare lease, attese e budget originali.
+2. La ricevuta del commit registra `action=BEGIN` e la generazione.
+   Le ricevute precedenti con `state=DRAINING` restano verificabili.
+   Nessuna delle due prova la quiete. Durante un `DRAINING` persistente
+   lasciare operativo il poller uscente #88. Rispettare lease, attese e budget originali.
    Alla prima risposta `DRAINED` registrare generazione, digest, istante Unix
    in ns, urgenza, decisione, run, sito e ruolo in `discovery-outgoing` e in
    `drained-<ruolo>.json` nella custodia del book. A2 riconferma la coda

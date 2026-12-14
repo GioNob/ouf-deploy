@@ -1,4 +1,4 @@
-"""D-141. A2 owns the SQL transitions. Only the outgoing poller can certify quiet."""
+"""D-141. A2 confirms an already quiet frame. Only Semantic reconciles unfinished work."""
 from enum import Enum, auto
 import hashlib
 import http.client
@@ -58,13 +58,17 @@ class History:
         plan = read(run / "plan")
         direction = "forward" if "successorImage" in plan else "return"
         claim = {"initial": initial, "maxSeconds": self.model["discoveryDrain"]["maxSeconds"]}
-        receipt = {"planSha256": digest(claim), "result": {"generation": initial["generation"], "state": "DRAINING"}}
+        # Older BEGIN receipts recorded the intermediate state. Neither format
+        # proves DRAINED: that always requires the independent control reads.
+        receipt = run / "discovery-begin.receipt"
+        committed = {"planSha256": digest(claim), "result": {"generation": initial["generation"], "action": "BEGIN"}}
+        previous = {**committed, "result": {"generation": initial["generation"], "state": "DRAINING"}}
         need(plan["rowModel"] == self.model and plan["rowSiteSha256"] == self.site
              and plan["old"] == self.plan["old"] and plan["rowDatabase"] == self.plan["rowDatabase"]
              and self.roles[direction] == self.role and initial["decision"] == digest(plan)
-             and (run / "discovery-begin.receipt").is_file()
+             and receipt.is_file() and (run / "discovery-begin.claim").is_file()
              and read(run / "discovery-begin.claim") == claim
-             and read(run / "discovery-begin.receipt") == receipt
+             and read(receipt) in (committed, previous)
              and not (run / "discovery-begin.failure").exists(), HELD)
         return initial
 
@@ -169,6 +173,21 @@ def status(home, profile, side, deadline):
         raise Held(HELD) from None
 
 
+def confirm_if_quiet(proof):
+    """Run after BEGIN under its exclusive fence, in a fresh READ COMMITTED statement."""
+    # DiscoveryFrame.progress's ordinary final step. Evaluate the clock *after*
+    # the full V33 predicate. No slot, job, lease or urgent recovery writes.
+    sql = f"""UPDATE ouf_sem.discovery_frame SET state='DRAINED'
+ WHERE generation={proof["generation"]} AND state='DRAINING' AND NOT urgent
+   AND CASE WHEN ouf_sem.discovery_quiescent() THEN deadline>clock_timestamp() ELSE false END;"""
+    if proof["role"] == STEP_A["forward"]:
+        # #85 cannot progress a frozen frame. Roll back BEGIN too if quiet
+        # was lost between preflight and the fence, or the deadline elapsed.
+        sql += """
+ IF NOT FOUND THEN RAISE EXCEPTION 'legacy drain unconfirmed'; END IF;"""
+    return sql
+
+
 def command(db, oid, proof, argument, guard, *, activation=None, urgent_event=None):
     """Fixed invoker SQL, no interpolation of HTTP text, host names or decision text."""
     g, ref = proof["generation"], proof["decision"]
@@ -194,9 +213,12 @@ DO $drain$ BEGIN
  PERFORM FROM ouf_sem.discovery_frame WHERE generation={g} AND {condition} FOR UPDATE;
  IF NOT FOUND THEN RAISE EXCEPTION 'frame drift'; END IF;
  IF ouf_sem.{call} IS DISTINCT FROM true THEN RAISE EXCEPTION 'transition denied'; END IF;
+ {confirm_if_quiet(proof) if activation is None else ""}
 END $drain$;
 """, guard)
-    return {"generation": g + int(activation is not None), "state": "ACTIVE" if activation else "DRAINING"}
+    if activation is None:
+        return {"generation": g, "action": "BEGIN"}
+    return {"generation": g + 1, "state": "ACTIVE"}
 
 
 class Drain:
@@ -274,6 +296,12 @@ class Drain:
 
     def start(self, initial):
         need(initial["state"] == "ACTIVE" and not initial["urgent"], HELD)
+        if self.role == STEP_A["forward"]:
+            # Keep #85 ACTIVE and the one-shot claim available until it has
+            # finished. This advisory read never substitutes for the locked check.
+            self.guard(None)
+            need(self.db.psql("SELECT to_json(ouf_sem.discovery_quiescent());", observe=True) is True,
+                 "SEMANTIC_DISCOVERY_LEGACY_NOT_QUIESCENT")
         seconds = self.profile["maxSeconds"]
         def begin():
             # Publish the locator before committing. An uncertain claim cannot be replayed.
