@@ -1623,3 +1623,11 @@ dopo perdita del polling e dopo quiete raggiunta in entrambe le direzioni.
 Il ritorno urgente 47 → #85 collega il fallimento al primo `BEGIN` e alla
 prova di arresto tramite l’evento `URGENT`. Le verifiche dello stop senza
 effetto includono le ricevute validate. Nessun cambiamento sul sito.
+
+## 14 dicembre 2026 · Sprint 05 · Integrazione A2 · Chiavi duplicate
+
+Riprodotti su `63480e56` i quattro dinieghi errati di `initial` e `promotion`.
+Le [prove sul seed](../tests/test_a2_bootstrap.py) verificano ora la precedenza
+di `COMMIT_REQUIRED` e la diagnostica `INITIAL_DUPLICATE_KEY` sul campo `$`.
+Sul [profilo completo](../tests/test_privileged_executor_install.py) il duplicato
+precede `INVALID_DELTA`. Prove offline, riferimenti di `DEP_58LO_03` invariati.

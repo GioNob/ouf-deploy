@@ -431,6 +431,31 @@ class Initial(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "INITIAL_PREDECESSOR"):
                 bootstrap.initial_profile(batch, "core")
 
+    def duplicate_revision_plans(self, commit):
+        self.inst.ROOT.mkdir(mode=0o700)
+        profile = self.inst.ROOT / "profile.json"
+        profile.write_bytes(b'{"revision":1,' + c4_bytes({**self.cfg, "deployCommit": commit})[1:])
+        profile.chmod(0o600)
+        for kind in ("initial", "promotion"):
+            args = ["plan", str(profile), "--profile-kind", kind]
+            if kind == "promotion":
+                args.extend(["--operation", "host-inventory", "--target-id", "core"])
+            yield kind, args
+
+    def test_duplicate_revision_reports_initial_code_and_field(self):
+        for kind, args in self.duplicate_revision_plans(self.head):
+            with self.subTest(kind=kind):
+                with self.assertRaises(ValueError) as caught:
+                    self.inst.main(args)
+                self.assertEqual(getattr(caught.exception, "initial_error", None),
+                                 {"status": "HELD", "code": "INITIAL_DUPLICATE_KEY", "field": "$"})
+
+    def test_invalid_commit_precedes_duplicate_revision(self):
+        for kind, args in self.duplicate_revision_plans("invalid"):
+            with self.subTest(kind=kind), self.assertRaisesRegex(ValueError, "^COMMIT_REQUIRED$"):
+                self.inst.main(args)
+        self.git.assert_not_called()
+
     def test_closed_profile_no_inference_or_duplicate(self):
         with self.assertRaisesRegex(ValueError, "INSTALL_PROFILE_FIELDS"):
             self.inst.main(["plan", str(self.path)])

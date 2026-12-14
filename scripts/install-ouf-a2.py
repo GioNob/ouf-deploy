@@ -114,8 +114,8 @@ def reviewed_delivery(revision, blob, origin):
     return renderer.reviewed_delivery(REPO, revision, origin)
 
 
-def unique_keys(pairs, *, initial=False):
-    check(len(dict(pairs)) == len(pairs), "INITIAL_DUPLICATE_KEY" if initial else "DUPLICATE_PROFILE_KEY")
+def unique_keys(pairs):
+    check(len(dict(pairs)) == len(pairs), "DUPLICATE_PROFILE_KEY")
     return dict(pairs)
 
 
@@ -123,7 +123,7 @@ def inspect(profile, *, initial=False):
     safe(profile)
     check(profile.is_file() and not profile.stat().st_mode & 0o077, "PRIVATE_PROFILE_REQUIRED")
     raw = profile.read_bytes()
-    cfg = json.loads(raw, object_pairs_hook=lambda pairs: unique_keys(pairs, initial=initial))
+    cfg = json.loads(raw, object_pairs_hook=None if initial else unique_keys)
     if not initial:
         check(not (isinstance(cfg, dict) and isinstance(cfg.get("modules"), dict) and any(isinstance(p, dict) and "configDelta" in p and not (isinstance(p["configDelta"], dict) and p["configDelta"]) for p in cfg["modules"].values())), "INVALID_DELTA")
         required = {"runner", "repository", "repositoryId", "environmentId", "reviewerIds", "branch", "commit",

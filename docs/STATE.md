@@ -10,6 +10,10 @@ di sito, il seed, la scelta del runner e la promozione A2 per operazione.
 Per Semantic vale la sequenza D-140 con il drain D-141 su V33.
 D-139 resta nel registro per tracciabilità. La posizione di riferimento
 rimane la 45. Le prove sono offline, senza interventi sul sito.
+Con chiavi duplicate, `initial` e `promotion` verificano il commit prima
+di delegare il diniego a `bootstrap.decode`. Il profilo completo mantiene
+i controlli del task 77. Restano da verificare gli hunk di installer e
+pipeline prima che il coordinatore aggiorni i riferimenti di `DEP_58LO_03`.
 
 ## Sprint 05 · Task 77e · D-141
 

@@ -140,6 +140,16 @@ class Bootstrap(unittest.TestCase):
                 return result
             stack.enter_context(patch.object(Path, "stat", stat))
 
+    def test_complete_duplicate_profile_key_precedes_invalid_delta(self):
+        self.path.write_bytes(b'{"modules":{"mcp":{"configDelta":{},"configDelta":null}}}')
+        with self.assertRaisesRegex(ValueError, "^DUPLICATE_PROFILE_KEY$"):
+            self.inst.inspect(self.path)
+
+    def test_complete_invalid_delta_without_duplicate(self):
+        self.path.write_bytes(b'{"modules":{"mcp":{"configDelta":null}}}')
+        with self.assertRaisesRegex(ValueError, "^INVALID_DELTA$"):
+            self.inst.inspect(self.path)
+
     def test_missing_full_requirements_never_select_initial(self):
         complete = json.loads(self.path.read_bytes())
         for field in ("queue", "probe", "runbooks", "roleCids", "modules"):
