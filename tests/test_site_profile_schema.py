@@ -231,6 +231,16 @@ def schema_cases():
 
 
 class SiteProfileTest(unittest.TestCase):
+    def test_debian_package_versions(self):
+        profile = v1()
+        versions = profile["release"]["versions"]
+        versions.update(openssl="3.5.10-1~deb13u1", git="1:2.47.3-0+deb13u1")
+        self.assertEqual(loads(json.dumps(profile)), profile)
+        for char in (" ", "/", "$", ";", "|", "&", chr(96), "\n"):
+            versions["openssl"] = "3.5.10-1~deb13u1" + char
+            with self.subTest(char=char):
+                self.assert_invalid(validate, profile, ("INVALID_FORMAT", "$.release.versions.*"))
+
     def assert_invalid(self, function, data, expected):
         out = io.StringIO()
         with redirect_stdout(out), redirect_stderr(out), self.assertRaises(Invalid) as caught:

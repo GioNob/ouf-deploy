@@ -8,7 +8,6 @@ import json
 import os
 from pathlib import Path
 import re
-import socket
 import stat
 import subprocess
 import sys
@@ -47,9 +46,9 @@ def decode(raw):
     return value
 
 
-def run(*args, data=b""):
+def run(*args, data=b"", timeout=None):
     return subprocess.run(args, check=True, input=data, stdout=subprocess.PIPE,
-                          stderr=subprocess.DEVNULL, env=ENV, cwd="/").stdout
+                          stderr=subprocess.DEVNULL, env=ENV, cwd="/", timeout=timeout).stdout
 
 
 def trusted(path):
@@ -112,6 +111,10 @@ def check_network(seed, uplink):
     check(len(external) == 1 and ipaddress.IPv4Address(seed["address"]) in net, "SEED_NETWORK")
     name = external[0]["ifname"]
     check(name and (uplink is None or name == uplink), "SEED_NETWORK")
+    # ip -4 may omit link-layer attributes. Query the selected device explicitly.
+    links = json.loads(run("ip", "-j", "link", "show", "dev", name))
+    check(len(links) == 1 and links[0].get("ifname") == name
+          and links[0].get("address") == seed["macAddress"], "SEED_MAC")
     active.remove(external[0])
     if active:
         # A5 starts a fresh daemon. No user-defined networks exist at this step.
@@ -132,18 +135,53 @@ def check_network(seed, uplink):
     return name
 
 
+def wait_for_sync(seconds):
+    check(type(seconds) is int and 1 <= seconds <= 600, "SEED_TIME")
+    deadline = time.monotonic() + seconds
+    while True:
+        remaining = deadline - time.monotonic()
+        check(remaining > 0, "SEED_TIME")
+        try:
+            state = run("timedatectl", "show", "-p", "NTPSynchronized", "--value",
+                        timeout=remaining).strip()
+        except (OSError, subprocess.SubprocessError):
+            raise Held("SEED_TIME") from None
+        remaining = deadline - time.monotonic()
+        check(remaining >= 0, "SEED_TIME")
+        if state == b"yes":
+            return
+        check(state == b"no", "SEED_TIME")
+        time.sleep(min(1, remaining))
+
+
+def check_dns(name, address):
+    # Bypass NSS entirely. Require unicast DNS and a fresh network answer from resolved.
+    try:
+        raw = run("resolvectl", "query", "-4", "--protocol=dns", "--synthesize=no",
+                  "--cache=no", "--zone=no", "--search=no", "--cname=no", name)
+    except (OSError, subprocess.SubprocessError):
+        raise Held("SEED_DNS_UNAVAILABLE") from None
+    records, _, details = raw.partition(b"\n\n")
+    check(b"-- Data from: network" in details.splitlines(), "SEED_DNS")
+    owner, sep, values = records.partition(b":")
+    check(sep and owner.lower() == name.lower().encode(), "SEED_DNS")
+    lines = values.splitlines()
+    check(lines and all(re.fullmatch(rb"\s*" + re.escape(address.encode())
+                                     + rb"(?:\s+-- link: \S+)?\s*", line)
+                        for line in lines), "SEED_DNS")
+
+
 def preflight(seed, uplink=None):
     cfg = seed["initial"]
     check(sys.platform == "linux" and sys.version_info[:2] == (3, 13)
           and ".".join(map(str, sys.version_info[:3])) == seed["pins"]["python"], "SEED_PYTHON")
     os.close(os.pidfd_open(os.getpid()))
     check(os.uname().nodename == cfg["dnsName"], "SEED_HOST")
-    check(run("timedatectl", "show", "-p", "NTPSynchronized", "--value").strip() == b"yes"
-          and seed["validFrom"] <= time.time() < seed["validUntil"], "SEED_TIME")
+    wait_for_sync(seed["timeSyncSeconds"])
+    check(seed["validFrom"] <= time.time() < seed["validUntil"], "SEED_TIME")
     check(seed["networkAuthorized"] is True and seed["protected"] is True, "SEED_AUTHORITY")
     interface = check_network(seed, uplink)
-    answers = socket.getaddrinfo(cfg["dnsName"], None, socket.AF_INET)
-    check({a[4][0] for a in answers} == {seed["address"]}, "SEED_DNS")
+    check_dns(cfg["dnsName"], seed["address"])
     return interface
 
 
@@ -413,11 +451,14 @@ def execute(mode, raw=b""):
         new = not os.path.lexists(ROOT / "boot.json")
         check(not new or mode == "boot", "SEED_NOT_PLANNED")
         if new:
+            uplink = preflight(seed)
             ROOT.chmod(0o700)
             record("boot.json", identity)
+        else:
+            check((ROOT / "plan.json").is_file() and (ROOT / "planned.json").is_file(),
+                  "SEED_INCOMPLETE")
         check(canonical(read("boot.json")) == canonical(identity), "SEED_DRIFT")
         if new:
-            uplink = preflight(seed)
             prepare(seed)
             check_network(seed, uplink)
         else:

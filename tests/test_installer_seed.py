@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -62,7 +63,7 @@ def key(byte):
     return "ssh-ed25519 " + base64.b64encode(public).decode()
 
 
-def fixture(root, host="core", profile=None, commit=None):
+def fixture(root, host="core", profile=None, commit=None, versions=None):
     profile = profile or v2()
     profile["release"]["deployCommit"] = head() if commit is None else commit
     if "edge" in profile["hosts"]:
@@ -70,7 +71,7 @@ def fixture(root, host="core", profile=None, commit=None):
                                                      diskBytes=80 << 30)
     profile["release"]["versions"].update(
         {**dict.fromkeys(guest.PACKAGES, "1.2.3"), "python": "3.13.1",
-         "docker": "1.2.3", "containerd": "4.5.6"})
+         "docker": "1.2.3", "containerd": "4.5.6", **(versions or {})})
     manifest = approved(profile)
     facts = []
     for name, value in facts_by_host(profile).items():
@@ -82,19 +83,22 @@ def fixture(root, host="core", profile=None, commit=None):
     image.write_bytes(b"synthetic qcow")
     net = ipaddress.IPv4Network((int.from_bytes(bytes([192, 0, 2, 0]), "big"), 24))
     now = int(time.time())
+    macs = {name: f"02:00:00:00:ab:{i:02x}" for i, name in enumerate(sorted(profile["hosts"]))}
     binding = dict(hostId=host, seedRef=profile["hosts"][host]["seedRef"], switchName="fixture",
                    runRoot=str(root), imagePath=str(image),
                    imageSha512=hashlib.sha512(image.read_bytes()).hexdigest(),
                    custodian="operator", custodianKey=key(b"a"), reviewKey=key(b"b"),
                    seedRoot="/opt/fixture-seed", sshPort=2222, cidr=str(net),
                    address=str(net[1 + sorted(profile["hosts"]).index(host)]),
+                   macAddress=macs[host], timeSyncSeconds=90,
                    networkAuthorized=True, protected=True, environment="fixture",
                    environmentId=12, reviewerId=13, validFrom=now-60, validUntil=now+3600,
                    cloneUrl="https://git.invalid/fixture/deploy.git",
                    dockerUrl="https://archive.invalid/docker", dockerSha256="a"*64,
                    containerdUrl="https://archive.invalid/runtime", containerdSha256="b"*64)
     return dict(contract="ouf.a5-seed.v1", profile="site", profileSha256=sha(normalize(profile)),
-                manifest="manifest", facts=facts, binding=binding)
+                manifest="manifest", facts=facts, binding=binding,
+                **({"macAddresses": macs} if len(macs) > 1 else {}))
 
 
 def compile_one(root, ctx, host=None, scripts=None):
@@ -115,6 +119,70 @@ def contents(vm):
 class Projection(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+
+    def test_debian_pins_preserved_and_metacharacters_denied(self):
+        pins = dict(openssl="3.5.10-1~deb13u1", git="1:2.47.3-0+deb13u1")
+        ctx = fixture(self.root, versions=pins)
+        cfg = contents(compile_one(self.root, ctx))[1]
+        for k, v in pins.items():
+            self.assertEqual(cfg["pins"][k], v)
+        for suffix in (" ", "/", "$", ";", "|", "&", chr(96), "\n", "_"):
+            policy = json.loads((self.root / "site").read_bytes())
+            policy["host"] = {"paths": {"bindRoots": []}}
+            policy["release"]["versions"]["openssl"] += suffix
+            with self.subTest(suffix=suffix), self.assertRaises(ValueError):
+                seed.validate(ctx["binding"], policy, cfg["initial"])
+
+    def test_required_time_and_mac_bound_to_host_and_batch(self):
+        ctx = fixture(self.root)
+        b, macs = ctx["binding"], ctx["macAddresses"]
+        vm = compile_one(self.root, ctx)
+        cfg = contents(vm)[1]
+        self.assertEqual(vm["macAddress"], cfg["macAddress"])
+        self.assertEqual(cfg["macAddress"], b["macAddress"])
+        self.assertNotIn(macs["edge"], json.dumps(cfg))
+        self.assertEqual(cfg["timeSyncSeconds"], 90)
+        for name in ("timeSyncSeconds", "macAddress"):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                compile_one(self.root, dict(ctx, binding={k: v for k, v in b.items() if k != name}))
+        for table in (None, {}, dict(macs, edge=b["macAddress"]), dict(macs, core="02:00:00:00:ab:ff")):
+            bad = dict(ctx, macAddresses=table)
+            if table is None:
+                del bad["macAddresses"]
+            with self.subTest(table=table), self.assertRaises(ValueError):
+                compile_one(self.root, bad)
+        single = fixture(self.root, profile=v1())
+        for value in (0, True, 601, "30"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                compile_one(self.root, dict(single, binding=dict(single["binding"], timeSyncSeconds=value)))
+        for mac in ("00:00:00:00:00:00", "03:00:00:00:ab:01", "02000000ab01",
+                    "02:00:00:00:AB:01", "02:00:00:00:00", None):
+            with self.subTest(mac=mac), self.assertRaises(ValueError):
+                compile_one(self.root, dict(single, binding=dict(single["binding"], macAddress=mac)))
+
+    def test_cli_reports_public_paths_only(self):
+        ctx = fixture(self.root)
+        path = self.root / "context"
+
+        def rejected(context, code, field):
+            path.write_bytes(c4_bytes(context))
+            result = subprocess.run([sys.executable, "-I", "-B", seed.__file__, str(path),
+                                     sha(context), "core"], capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(result.stdout)
+            self.assertEqual(json.loads(result.stderr), dict(status="HELD", code=code, field=field))
+
+        for key in ("address", "cidr", "macAddress", "timeSyncSeconds", "reviewKey"):
+            rejected(dict(ctx, binding=dict(ctx["binding"], **{key: "SYNTHETIC_PRIVATE_INPUT"})),
+                     "SEED_BINDING", "$.binding." + key)
+        rejected(dict(ctx, binding=dict(ctx["binding"], SYNTHETIC_PRIVATE_INPUT=True)),
+                 "SEED_BINDING", "$.binding")
+        for key, path_end in (("openssl", "openssl"), ("privateLabel", "*")):
+            profile = json.loads((self.root / "site").read_bytes())
+            profile["release"]["versions"][key] = "3~$SYNTHETIC_PRIVATE_INPUT"
+            (self.root / "site").write_bytes(c4_bytes(profile))
+            rejected(ctx, "INVALID_FORMAT", "$.release.versions." + path_end)
+            ctx = fixture(self.root)
 
     def test_v4_inline_credential_never_reaches_user_data(self):
         ctx = fixture(self.root)
@@ -221,8 +289,9 @@ class Projection(unittest.TestCase):
             del p["release"]["versions"][pin]
             ctx["profileSha256"] = sha(normalize(p))
             (self.root / "site").write_bytes(c4_bytes(p))
-            with self.assertRaises(KeyError):
+            with self.assertRaises(seed.SeedError) as error:
                 compile_one(self.root, ctx)
+            self.assertEqual(error.exception.field, "$.release.versions." + pin)
             ctx = fixture(self.root)
 
     def test_duplicate_and_sentinel_redacted_by_cli(self):
@@ -234,7 +303,7 @@ class Projection(unittest.TestCase):
                               hashlib.sha256(raw).hexdigest(), "core"], capture_output=True)
         self.assertNotEqual(run.returncode, 0)
         self.assertFalse(run.stdout)
-        self.assertEqual(json.loads(run.stderr)["code"], "SEED_INPUT")
+        self.assertEqual(json.loads(run.stderr)["code"], "DUPLICATE_KEY")
         self.assertNotIn(b"SYNTHETIC", run.stderr)
 
 
@@ -251,16 +320,17 @@ class Observations(unittest.TestCase):
                                   uname=lambda: SimpleNamespace(nodename=cfg["initial"]["dnsName"]))
         self.enterContext(patch.object(guest, "os", os_stub))
         self.enterContext(patch.object(guest, "sys", SimpleNamespace(platform="linux", version_info=(3, 13, 1))))
-        dns = self.enterContext(patch.object(guest.socket, "getaddrinfo",
-                                    return_value=[(0, 0, 0, 0, (cfg["address"], 0))]))
-        addr = c4_bytes([{"ifname": "uplink", "addr_info": [{"local": cfg["address"], "prefixlen": 24}]}])
-        cmd = self.enterContext(patch.object(guest, "run", side_effect=[b"yes", addr]))
-        guest.preflight(cfg)
-        for responses, code in (([b"no"], "TIME"), ([b"yes", b"[]"], "NETWORK"),
-                                ([b"yes", addr], "DNS")):
+        self.enterContext(patch.object(socket, "getaddrinfo", side_effect=AssertionError))
+        addr = c4_bytes([{"ifname": "uplink", "address": cfg["macAddress"],
+                          "addr_info": [{"local": cfg["address"], "prefixlen": 24}]}])
+        cmd = self.enterContext(patch.object(guest, "run"))
+        for responses, code in (([b"yes", b"[]"], "NETWORK"),
+                                ([b"yes", addr, addr, b""], "DNS"),
+                                ([b"yes", addr, addr, FileNotFoundError()], "DNS_UNAVAILABLE"),
+                                ([b"yes", addr, addr, subprocess.CalledProcessError(1, "resolvectl")], "DNS_UNAVAILABLE"),
+                                ([b"yes", addr, addr, b"invalid"], "DNS")):
             cmd.side_effect = responses
-            dns.return_value = []
-            with self.assertRaisesRegex(guest.Held, "SEED_" + code):
+            with self.assertRaisesRegex(guest.Held, "^SEED_" + code + "$"):
                 guest.preflight(cfg)
         os_stub.pidfd_open = lambda pid: self.fail("unsupported Python accepted")
         guest.sys.version_info = (3, 12, 1)
@@ -273,9 +343,8 @@ class Observations(unittest.TestCase):
                                   uname=lambda: SimpleNamespace(nodename=cfg["initial"]["dnsName"]))
         self.enterContext(patch.object(guest, "os", os_stub))
         self.enterContext(patch.object(guest, "sys", SimpleNamespace(platform="linux", version_info=(3, 13, 1))))
-        self.enterContext(patch.object(guest.socket, "getaddrinfo",
-                                    return_value=[(0, 0, 0, 0, (cfg["address"], 0))]))
-        uplink = dict(ifname="uplink", addr_info=[dict(local=cfg["address"], prefixlen=24)])
+        uplink = dict(ifname="uplink", address=cfg["macAddress"],
+                      addr_info=[dict(local=cfg["address"], prefixlen=24)])
         subnet = ipaddress.IPv4Network(cfg["cidr"])
         internal = ipaddress.IPv4Network((int(subnet.network_address) + 256, 24))
         other = dict(ifname="other", addr_info=[dict(local=str(subnet[2]), prefixlen=25)])
@@ -286,15 +355,38 @@ class Observations(unittest.TestCase):
                                "com.docker.network.bridge.default_bridge": "true"},
                       IPAM=dict(Config=[dict(Subnet=str(internal), Gateway=str(internal[1]))]))
         cmd = self.enterContext(patch.object(guest, "run"))
+        link = c4_bytes([uplink])
         for extra in (other, bridge):
-            cmd.side_effect = [b"yes", c4_bytes([uplink, extra])]
+            cmd.side_effect = [b"yes", c4_bytes([uplink, extra]), link]
             with self.subTest(boot=extra["ifname"]), self.assertRaisesRegex(guest.Held, "SEED_NETWORK"):
                 guest.preflight(cfg)
-        cmd.side_effect = [b"yes", c4_bytes([bridge, uplink]), c4_bytes([docker])]
-        guest.preflight(cfg, "uplink")
+        fqdn = cfg["initial"]["dnsName"]
+        answer = f"{fqdn}: {cfg['address']}  -- link: uplink\n".encode()
+        details = b"\n-- Information acquired via protocol DNS in 3ms.\n-- Data from: network\n"
+        mixed = answer + f"    {internal[1]}  -- link: docker0\n".encode()
+        local = [(0, 0, 0, 0, (ip, 0)) for ip in (cfg["address"], str(internal[1]))]
+        with patch.object(socket, "getaddrinfo", return_value=local) as nss:
+            for saved, network in ((None, [c4_bytes([uplink]), link]),
+                                   ("uplink", [c4_bytes([bridge, uplink]), link, c4_bytes([docker])])):
+                cmd.side_effect = [b"yes", *network, answer + details]
+                self.assertEqual(guest.preflight(cfg, saved), "uplink")
+                query = cmd.call_args.args
+                self.assertEqual(query[:3], ("resolvectl", "query", "-4"))
+                for option in ("--protocol=dns", "--synthesize=no", "--cache=no", fqdn):
+                    self.assertIn(option, query)
+                for bad in (mixed + details, answer + details.replace(b"network", b"local"),
+                            answer.replace(cfg["address"].encode(), str(subnet[2]).encode()) + details):
+                    cmd.side_effect = [b"yes", *network, bad]
+                    with self.assertRaisesRegex(guest.Held, "^SEED_DNS$"):
+                        guest.preflight(cfg, saved)
+            nss.assert_not_called()
+        for mac in (None, "02:00:00:00:ab:ff"):
+            cmd.side_effect = [b"yes", link, c4_bytes([dict(uplink, address=mac)])]
+            with self.assertRaisesRegex(guest.Held, "^SEED_MAC$"):
+                guest.preflight(cfg)
         for invalid in (dict(docker, Driver="other"), dict(docker, Options={}),
                         dict(docker, IPAM={"Config": []})):
-            cmd.side_effect = [b"yes", c4_bytes([bridge, uplink]), c4_bytes([invalid])]
+            cmd.side_effect = [b"yes", c4_bytes([bridge, uplink]), link, c4_bytes([invalid])]
             with self.assertRaisesRegex(guest.Held, "SEED_NETWORK"):
                 guest.preflight(cfg, "uplink")
         for interfaces in ([uplink, other], [uplink, dict(other, addr_info=[dict(local=str(subnet[2]), prefixlen=24)])],
@@ -302,7 +394,7 @@ class Observations(unittest.TestCase):
                            [uplink, dict(bridge, ifname="br-extra")],
                            [uplink, dict(bridge, addr_info=[dict(local=str(internal[2]), prefixlen=24)])],
                            [uplink, bridge, other], [dict(uplink, addr_info=uplink["addr_info"] + other["addr_info"])]):
-            cmd.side_effect = [b"yes", c4_bytes(interfaces), c4_bytes([docker])]
+            cmd.side_effect = [b"yes", c4_bytes(interfaces), link, c4_bytes([docker])]
             with self.subTest(names=[i["ifname"] for i in interfaces]), self.assertRaisesRegex(guest.Held, "SEED_NETWORK"):
                 guest.preflight(cfg, "uplink")
 
@@ -425,6 +517,7 @@ class Guest(unittest.TestCase):
 
         self.private_dir = self.enterContext(patch.object(guest, "private_journal"))
         self.enterContext(patch.object(guest, "private_record", side_effect=read_private))
+        self.real_preflight = guest.preflight
         for name in ("preflight", "check_network", "prepare", "tools", "verify_clone", "cloud_ready", "run"):
             setattr(self, name, self.enterContext(patch.object(guest, name)))
         self.preflight.return_value = "uplink"
@@ -481,12 +574,63 @@ class Guest(unittest.TestCase):
                     guest.execute(mode, self.proof())
         self.assertEqual(self.native.call_count, 2)
 
+    def test_ntp_timeout_then_retry_without_reserving_or_replaying(self):
+        self.cfg["timeSyncSeconds"] = 5
+        (self.root / "seed.json").write_bytes(c4_bytes(self.cfg))
+        self.preflight.side_effect = self.real_preflight
+        self.check_network.return_value = "uplink"
+        now = 0
+        deadline = self.cfg["timeSyncSeconds"]
+        sync_at = None
+
+        def sleep(delay):
+            nonlocal now
+            now += delay
+            self.assertLessEqual(now, deadline)
+
+        def query(*args, timeout=None, data=b""):
+            if args[0] == "timedatectl":
+                self.assertGreater(timeout, 0)
+                self.assertEqual(timeout, deadline - now)
+                return b"yes" if sync_at is not None and now >= sync_at else b"no"
+            if args[0] == "ssh-keygen":
+                return b""
+            self.assertEqual(args[0], "resolvectl")
+            return f"{self.initial['dnsName']}: {self.cfg['address']}\n\n-- Data from: network".encode()
+
+        self.run.side_effect = query
+        self.enterContext(patch.object(guest, "sys", SimpleNamespace(platform="linux", version_info=(3, 13, 1))))
+        self.enterContext(patch.object(guest.os, "pidfd_open", return_value=7, create=True))
+        self.enterContext(patch.object(guest.os, "close"))
+        self.enterContext(patch.object(socket, "getaddrinfo", side_effect=AssertionError))
+        self.enterContext(patch.object(guest.os, "uname", create=True,
+                                       return_value=SimpleNamespace(nodename=self.initial["dnsName"])))
+        self.enterContext(patch.object(guest.time, "monotonic", side_effect=lambda: now))
+        self.enterContext(patch.object(guest.time, "sleep", side_effect=sleep))
+        with self.assertRaisesRegex(guest.Held, "^SEED_TIME$"):
+            guest.execute("boot")
+        self.assertEqual(now, 5)
+        self.assertFalse((self.root / "boot.json").exists())
+        self.prepare.assert_not_called()
+        with self.assertRaisesRegex(guest.Held, "SEED_NOT_PLANNED"):
+            guest.execute("apply", b"blind")
+        deadline = now + self.cfg["timeSyncSeconds"]
+        sync_at = now + 3
+        self.assertEqual(guest.execute("boot"), {"status": "AWAITING_REVIEW"})
+        self.assertEqual(now, sync_at)
+        deadline = now + self.cfg["timeSyncSeconds"]
+        self.assertEqual(guest.execute("status")["uplink"], "uplink")
+        self.assertEqual(guest.execute("apply", self.proof()), {"readback": "VERIFIED"})
+        self.prepare.assert_called_once()
+        self.assertEqual(sum(call.args[0] == "resolvectl" for call in self.run.call_args_list), 3)
+
     def test_v6_interrupted_plan_or_boot_never_reprepared(self):
         self.native.side_effect = InterruptedError
         with self.assertRaises(InterruptedError):
             guest.execute("boot")
-        with self.assertRaises(FileNotFoundError):
-            guest.execute("boot")
+        for mode in ("boot", "status", "apply"):
+            with self.assertRaisesRegex(guest.Held, "^SEED_INCOMPLETE$"):
+                guest.execute(mode)
         self.prepare.assert_called_once()
         self.native.assert_called_once()
 

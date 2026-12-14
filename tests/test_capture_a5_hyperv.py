@@ -42,6 +42,12 @@ class A5HyperVTests(unittest.TestCase):
                 result = self.run_powershell(paths, command, A5_PYTHON=sys.executable, A5_MODE=mode)
                 self.assertEqual(result, "synthetic" if mode == "success" else "Seed input rejected.")
 
+    def test_static_mac_only_for_seed_before_start(self):
+        source = (SCRIPTS / "New-OufRebuildVm.ps1").read_text(encoding="utf-8")
+        setup = source[source.index("$vm = New-VM"):source.index("Start-VM -VM")]
+        self.assertRegex(setup, r"if \(\$projection\) \{\s+Set-VMNetworkAdapter -VM \$vm -StaticMacAddress ")
+        self.assertIn("$projection.macAddress.Replace(':', '')", setup)
+
     def test_seed_only_checks_image_and_rotates_instance_before_hyperv(self):
         from test_installer_seed import compile_one, fixture, sha, snapshot
 
@@ -102,6 +108,10 @@ class A5HyperVTests(unittest.TestCase):
                                            A5_CASE=case, A5_EXPECT_ERROR=expected)
 
             self.assertEqual(invoke(digest="0" * 64, expected="Seed input rejected."), "REJECTED")
+            bad = dict(ctx, binding=dict(ctx["binding"], address="SYNTHETIC_PRIVATE_INPUT"))
+            path.write_bytes(json.dumps(bad, sort_keys=True, separators=(",", ":")).encode())
+            self.assertEqual(invoke(digest=sha(bad), expected="SEED_BINDING $.binding.address"), "REJECTED")
+            compile_one(root, ctx, scripts=scripts)
             first, second = json.loads(invoke()), json.loads(invoke())
             self.assertNotEqual(first.pop("InstanceId"), second.pop("InstanceId"))
             self.assertEqual(first, second)
