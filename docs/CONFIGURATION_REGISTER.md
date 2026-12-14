@@ -234,3 +234,20 @@ Il prefisso `label-` è riservato ai runner di installazione nel repository. Il 
 L’input `module` del dispatch identifica l’istanza. L’intento inoltra la chiave del modulo nativo ad A2. La policy dell’host promosso deve specificare `runnerName`. A2 verifica il nome effettivo e il digest di binding del job. Una label individua il destinatario del job e non conferisce autorità. La ricevuta di autorizzazione precede gli effetti. Il loro esito si verifica nel risultato nativo.
 
 Le prove offline in `test_installer_runner.py` e `test_privileged_executor.py` verificano selezione, mandato e registrazione simulata. La prova operativa di assenza di credenziali persistenti resta a carico del banco per PET-authorization-033.
+
+## Reti e volumi per host
+
+Per il [passo 10](OUF_PRIVILEGED_PIPELINE.md#reti-e-volumi-per-host)
+conservare gli originali privati in custodia cifrata D-066 insieme al
+lotto 03 e alle prove di 06 e 09. Sospendere scrittori e dispatch e fissare
+l'impronta della testa anche fuori dall'host. Nessuna modifica SQL.
+
+| Tipo e responsabile | Contenuto e segreti | Cattura | Ripristino e prova |
+|---|---|---|---|
+| Configurazione e autorità del custode | Profilo normalizzato, distinta `a2-site-ci.json`, mandato locale, riferimento al socket e all'inventario, review del job. Solo riferimenti, senza credenziali. | Conservare byte C4, impronte, custodia, validità e prove del job con la revisione del clone. | Ripristinare in isolamento, confrontare con il seed, verificare revoche, mandato e job. Provare il diniego su host diverso e review riutilizzata. |
+| Binding di rete dell'A2 locale | Bridge, subnet, gateway, allocazioni, alias, interfacce, listener, flussi DNS e TCP. Configurazione privata senza segreti. | Conservare piano, etichette, identificativi Engine e riscontri delle interfacce e delle sonde. Escludere dump dei container. | Rileggere e confrontare col frame. Provare deriva di NetworkID, alias fuori rete e porta occupata. Un nuovo ID richiede un nuovo piano dei consumatori. |
+| Directory e volumi del responsabile del servizio sul rispettivo host | Path, volume locale a bind, utenti, permessi, dispositivo e inode. I dati successivi possono contenere segreti. | Seguire `backupRef` di ciascun volume con copia coerente a scrittori fermi, metadati, identità e impronte. Nessun contenuto nel journal. | Ripristinare separatamente sotto la radice ammessa, verificare dati, UID, GID, modo e identità comune di produttore e lettori. Provare rifiuto di link, proprietario discordante e volume estraneo. Qualificare eventuali nuove identità con piano dedicato. |
+| Journal C6 dell'A2 locale | Intenti, marcatori di effetto e ricevute `site-networks-*`, inclusi i parziali. Nessun segreto. | Archiviare originali 0600 in ordine, collegamenti alle review e impronte esterne con lo stato Engine e delle directory. | Rileggere catena e stato effettivo prima di riprendere. Provare interruzione, arresto su effetto ignoto, ripresa con nuova review senza duplicazioni e secondo passaggio senza scritture. |
+
+Le prove di `test_site_networks.py` usano dati sintetici. Il ripristino
+dei contenuti e la qualifica degli host restano prove di banco.

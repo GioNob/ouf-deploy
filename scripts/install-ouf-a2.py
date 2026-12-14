@@ -500,7 +500,11 @@ def main(argv=None) -> None:
     cli.add_argument("--operation")
     cli.add_argument("--target-id")
     cli.add_argument("--plan-sha256")
+    cli.add_argument("--resume-plan-sha256")
     args = cli.parse_args(argv)
+    if args.resume_plan_sha256 is not None:
+        check(args.profile_kind == "promotion" and args.operation == "site-networks"
+              and re.fullmatch(r"[0-9a-f]{64}", args.resume_plan_sha256), "INSTALL_ARGUMENTS_REQUIRED")
     check(args.mode == "plan" or re.fullmatch(r"[0-9a-f]{64}", args.plan_sha256 or ""), "INSTALL_PLAN_SHA256_REQUIRED")
     check(sys.flags.isolated and hasattr(os, "geteuid") and os.geteuid() == 0, "ROOT_ISOLATED_REQUIRED")
     os.umask(0o077)  # Both profiles require private staging.
@@ -515,7 +519,20 @@ def main(argv=None) -> None:
             cfg = helper["decode"](raw)
             helper["validate"](cfg)
             check(Path(cfg["paths"]["rootClone"]) == REPO, "CHECKOUT_PATH_DRIFT")
-            return helper["promotion"](cfg).run(types.SimpleNamespace(**globals()), args, source, cfg)
+            owner = helper["promotion"](cfg)
+            if args.operation == "site-networks":
+                # Only a promoted local inventory can enter the creator.
+                journal, seed, reviews = owner.base(ROOT, ENTRY, RULE, cfg, source)
+                manifest, _ = owner.history(ROOT, journal, cfg, seed, reviews)
+                check(args.target_id == cfg["hostId"] and any(
+                    grant["operation"] == "host-inventory" and grant["targetId"] == args.target_id
+                    for grant in manifest["grants"]), "PROMOTION_SCOPE")
+                module = types.ModuleType("a2_site_networks")
+                module.promotion = owner
+                exec(compile(helper["pinned_blob"](cfg, "site_networks"), "site_networks.py", "exec"),
+                     vars(module))
+                owner = module
+            return owner.run(types.SimpleNamespace(**globals()), args, source, cfg)
     check(args.operation is None and args.target_id is None, "INSTALL_ARGUMENTS_REQUIRED")
     if args.profile_kind == "initial":
         source, raw = inspect(args.profile, initial=True)

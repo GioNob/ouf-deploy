@@ -348,6 +348,92 @@ le installazioni complete indipendenti e gli aggiornamenti di quelle esistenti.
 
 Vedere il [registro D-065](CONFIGURATION_REGISTER.md#promozione-a2-per-operazione).
 
+## Reti e volumi per host
+
+Il passo 10 prepara un host prima dei servizi. Il custode usa il ramo
+`promotion` dell'installer isolato con profilo 06 già installato. Il solo
+slot `site-networks` usa il blob del commit fissato e i due lock di 09.
+Il dispatch sudo del runner e il manifesto completo restano invariati.
+La promozione `host-inventory` dello stesso host deve essere valida e
+rileggibile. Il mandato di inventario da solo non autorizza creazioni.
+
+### Piano e applicazione
+
+Nel journal privato di 09 conservare anche `a2-site-ci.json`, la distinta
+C4 del lotto 03 con impronta `manifestSha256`. Il mandato nel file
+`a2-mandate-<H(scope)>.json` ha lo scope composto da `operation` uguale a
+`site-networks` e `targetId` uguale all'ID locale. Deve contenere esattamente
+lo scope, il gruppo di identità 09, `contract` uguale a
+`ouf.a2-capability-mandate.v1`, `decision` uguale a `APPROVED`, `phase`
+uguale ad `apply`, `seedReceiptSha256`, `inventoryPlanSha256` dell'ultima
+promozione locale di inventario, `validFrom`, `validUntil` e `dockerSocket`
+assoluto, canonico e in custodia root. Conservare output e documenti
+nel contesto privato. Il piano contiene percorsi e coordinate di rete.
+
+```sh
+/usr/bin/python3 -I -B scripts/install-ouf-a2.py plan "$A2_PROFILE" --profile-kind promotion --operation site-networks --target-id "$HOST_ID"
+```
+
+Verificare il delta `before.pending` contro `target`. Il custode verifica
+il job protetto e deposita `a2-review-<planSha256>.json` nel formato
+della review 09 con contratto `ouf.site-networks-review.v1`, riferimento e
+terna del job nuovi. Il piano e le sonde non creano risorse. Applicare
+solo il digest confermato dal job.
+
+```sh
+/usr/bin/python3 -I -B scripts/install-ouf-a2.py apply "$A2_PROFILE" --profile-kind promotion --operation site-networks --target-id "$HOST_ID" --plan-sha256 "$APPROVED_PLAN_SHA256"
+```
+
+* Il profilo v1 descrive un solo dominio di routing. Il nome della rete
+  è la chiave C2. A2 sceglie la prima IPv4 utilizzabile libera da
+  allocazioni e listener e deriva il nome del bridge dall'impronta di
+  installazione, host, owner e rete. Verifica Engine locale API 1.44,
+  IPAM, interfacce, rotte, porte TCP anche pubblicate, nomi, endpoint,
+  alias, mount e volumi esistenti. IPv6 resta in attesa di
+  `22:IPV6_FRAME`. Docker assegna le MAC.
+* Ogni volume C2 è una directory sotto una radice autorizzata. Il volume
+  Docker locale con nome `volumeId` usa un bind della stessa directory.
+  Per il frame si usa il percorso host. Gli antenati sopra la radice
+  devono esistere. Dalla radice inclusa A2 crea solo gli antenati
+  necessari mancanti, root 0700, e la foglia con UID, GID e modo C2.
+  Verifica i componenti senza seguire link, confronta dispositivo e inode,
+  applica i permessi solo su directory appena create e conserva i dati.
+* La rete di destinazione dichiara il flusso. Solo il mittente locale
+  risolve il DNS e prova TCP verso indirizzo e porta ammessi. Predisporre
+  destinazioni di prova raggiungibili prima di eseguire il piano.
+  Il passo non cambia DNS, firewall, reti estranee o IAM. Gli alias
+  rimangono nella rete Docker. La sonda non scambia dati applicativi.
+  La verifica dei certificati e TLS spetta al passo 11.
+
+### Rilettura e ripresa
+
+Nel journal `site-networks-<tentativo>.intent.json` conserva piano,
+review e avvio. Ogni `.effect-<indice>.json` precede una sola creazione.
+I progressivi hanno almeno otto cifre, a partire da uno per il tentativo
+e da zero per l'effetto. La rilettura deve mostrare esattamente l'aggiunta
+prevista. La ricevuta privata C6 `.result.json` lega l'intento a risorse,
+flussi e sonde. Solo con `READY` usare `networks` come inventario per
+`frame_spec.validate_networks` con `target.bindings` dell'istanza. Prima
+del CREATE del modulo rileggere le occupazioni. `UNCHANGED` rinvia alla
+ricevuta verificata senza scrivere. Il risultato riguarda solo l'host.
+
+Se l'intento resta aperto o la ricevuta indica `UNCERTAIN`, sospendere i
+dipendenti, preservare i parziali e confrontare journal, Engine e filesystem.
+Per riconciliare aggiungere a entrambi i comandi
+`--resume-plan-sha256 "$ORIGINAL_PLAN_SHA256"`. Il piano di ripresa lega
+l'intento precedente, la ricevuta se presente e le sole creazioni residue.
+Serve una nuova review del nuovo digest. Se un effetto iniziato manca,
+l'identità diverge o la catena è incompleta, isolare e conservare i dati.
+Nessuna riparazione automatica o rimozione.
+
+**D-082**. Per PET-gateway-012, livello esercizio, il caso
+`Governed.test_gateway_network_drift_under_lock` della suite
+`python -B -m unittest discover -s tests -p "test_site_networks.py"`
+simula la deriva di interfaccia dell'host Gateway e verifica il diniego
+prima dell'intento. La prova sul banco resta aperta. Non si introduce
+un PET autonomo di provisioning. Vedere il
+[registro D-065](CONFIGURATION_REGISTER.md#reti-e-volumi-per-host).
+
 ## Installazione e aggiornamento in sito
 
 Il pacchetto di consegna comprende un clone dedicato di root con gli oggetti Git delle revisioni approvate e un JSON privato del profilo in modalità 0600. Servono Linux con pidfd, Python di sistema 3.11+, Docker CLI, psql nel container PostgreSQL, nsenter, Git, sudo/visudo e i prerequisiti dei runbook fissati. La directory del clone e i suoi antenati devono essere protetti dalle scritture del runner. Prima dell’aggiornamento portare il checkout e il campo `commit` del profilo alla revisione approvata. Se il nome del runner nelle impostazioni GitHub Actions differisce dall’account Unix `runner`, impostare `runnerName` nel profilo. L’installatore verifica il proprio blob Git e legge i file da consegnare dai commit fissati.
