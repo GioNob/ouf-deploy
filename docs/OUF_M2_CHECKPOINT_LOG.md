@@ -1598,3 +1598,11 @@ offline il fallimento alla riconferma e alla seconda prova, l'interruzione
 fra le scritture e tutte le coppie di stati in entrambe le direzioni.
 Il ritorno urgente richiede la prova riconciliata. Dopo uno stop già
 registrato il fallimento lascia il gate chiuso.
+
+## 14 dicembre 2026 · Sprint 05 · Task 81 · Seconda correzione D-142
+
+Riprodotti offline i due bloccanti della verifica sul [motore](../tools/change_frame/README.md#fallimento-della-generazione).
+Una prova attesa sulla 6 che rileva `DRAIN_FAILED` sulla 7 ora blocca la 7
+in entrambi i ruoli, sia alla riconferma sia alla seconda prova. Un nuovo
+fallimento sull'altro ruolo dopo l'isolamento impedisce il riuso dell'evento
+`URGENT`. Superati i 25 test del motore. Tabella delle transizioni invariata.

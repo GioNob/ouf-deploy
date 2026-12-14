@@ -119,6 +119,14 @@ il cambio. Per il ritorno urgente servono entrambe le copie concordanti,
 il `BEGIN` originale e l'evento `URGENT` legato al fallimento e alla prova
 di arresto. Conservare le pubblicazioni incomplete per la riconciliazione.
 
+Se la generazione osservata diverge da quella attesa, il motore registra
+il veto `@<generazione>-failed` per la generazione osservata prima di
+rifiutare la prova. Il veto è condiviso fra i ruoli e non può autorizzare
+un ritorno urgente. A ogni verifica di `URGENT` il motore esclude dal
+controllo solo il fallimento del ruolo coperto dall'evento. Qualsiasi
+altro fallimento della stessa generazione blocca anche l'attivazione
+del successore già isolato.
+
 Se fallisce la riconferma prima dello stop, la prima prova ordinaria resta
 in archivio. Il ritorno urgente verificato registra la nuova prova in
 `reconciled`. Lo stop e la seconda prova usano solo quella nuova.

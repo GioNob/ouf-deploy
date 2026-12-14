@@ -72,12 +72,19 @@ class Ledger:
     def inherited(self):
         raise ValueError("no inherited fence")
 
-    def generation_failed(self, generation):
+    def veto_drift(self, row):
+        # A drift is a site veto only. It must never supply a role's urgent proof.
+        path = self.root / f"{self.site_prefix}@{row['generation']}-failed"
+        if not path.exists():
+            self.save(path, row)
+
+    def generation_failed(self, generation, *, reconciled=False):
         # Roles share a generation. Check only site locators, never infer order
         # from run numbers or import another role's proof as authorization.
         return any(self.read(path)["generation"] == generation
                    for path in self.root.iterdir()
-                   if path.name.startswith(self.site_prefix) and path.name.endswith("-failed"))
+                   if path.name.startswith(self.site_prefix) and path.name.endswith(("-failed", "-relapse"))
+                   and not (reconciled and path == self.failure))
 
     def failed(self, initial):
         failure = self.read(self.failure)
@@ -138,14 +145,19 @@ class Engine:
     def match_generation(self, row, generation):
         self.check(row["generation"] == generation)
 
+    def match_observation(self, row, expected):
+        if row["state"] == "DRAIN_FAILED" and row["generation"] != expected:
+            self.book.veto_drift(row)
+        self.match_generation(row, expected)
+
     def observe(self, successor=False, deadline=None, expected=None):
         status = self.adapter.status(successor=successor, deadline=deadline)
         self.check(type(status) is dict and status.keys() == {"state", "generation", "configurationDigest", "urgent"})
         row = {**self.scope(), "run": self.book.log.path.name, "decision": self.decision,
                "observedAtNs": time.time_ns(), **status}
-        if expected is not None:
-            self.match_generation(row, expected)
         self.validate(row, successor=successor)
+        if expected is not None:
+            self.match_observation(row, expected)
         return row
 
     def initial(self, first=None):
@@ -163,6 +175,7 @@ class Engine:
         failed = self.book.failed(initial)
         self.validate(failed, initial=initial)
         self.check(failed["state"] == "DRAIN_FAILED" and not failed["urgent"])
+        self.check(not self.book.generation_failed(failed["generation"], reconciled=True))
         return failed
 
     def check_urgent(self, initial, receipt):
@@ -272,7 +285,7 @@ class Engine:
             initial = self.initial(frozen)
         else:
             initial = self.initial()
-        self.match_generation(row, initial["generation"])
+        self.match_observation(row, initial["generation"])
         if state == State.BEGUN and row["state"] == "DRAINING":
             row = self.poll(initial, row)
         if row["state"] == "DRAIN_FAILED":

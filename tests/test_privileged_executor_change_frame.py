@@ -304,6 +304,60 @@ class Transitions(unittest.TestCase):
                     self.engine(3, "DRAINED", returning=not returning).activate(stamp, STAGE, time.monotonic()+10)
         self.adapter.activateFrame.assert_not_called()
 
+    def test_drifted_failure_vetoes_observed_generation_in_other_role(self):
+        for returning in (False, True):
+            for point in ("reconfirm", "second"):
+                with self.subTest(returning=returning, point=point):
+                    self.new_journal()
+                    self.adapter.beginDrain.return_value = {"generation": 6, "state": "DRAINING"}
+                    old = self.engine(1, dict(state="ACTIVE", generation=6), dict(generation=6),
+                                      returning=returning)
+                    old.outgoing()
+                    first = old.stopped() if point == "second" else old.frozen()
+                    self.adapter.beginDrain.return_value = {"generation": 7, "state": "DRAINING"}
+                    current = self.engine(2, "ACTIVE", "DRAINED", returning=not returning)
+                    current.outgoing()
+                    stamp = digest(current.stopped())
+
+                    drift = self.engine(3, "DRAIN_FAILED", returning=returning)
+                    with self.assertRaisesRegex(ValueError, "FRAME_HELD"):
+                        if point == "second":
+                            drift.activate(digest(first), STAGE, time.monotonic()+10)
+                        else:
+                            drift.outgoing()
+                    retry = self.engine(4, "DRAINED", returning=not returning)
+                    with self.assertRaisesRegex(ValueError, "FRAME_HELD"):
+                        retry.activate(stamp, STAGE, time.monotonic()+10)
+                    self.assertFalse(retry.book.activation.exists())
+                    self.assertTrue(drift.book.generation_failed(7))
+                    self.assertFalse(drift.book.generation_failed(6))
+                    self.assertFalse(drift.book.record("failed").exists())
+        self.adapter.authorizeUrgentReturn.assert_not_called()
+        self.adapter.activateFrame.assert_not_called()
+
+    def test_other_role_failure_after_isolation_invalidates_urgent_event(self):
+        with self.assertRaisesRegex(ValueError, "URGENT_RETURN_REQUIRED"):
+            self.engine(1, "ACTIVE", "DRAIN_FAILED").outgoing()
+        urgent = self.engine(2, dict(urgent=True))
+        urgent.outgoing()
+        stamp = digest(urgent.stopped())
+        urgent.successor_isolated(stamp, STAGE)
+        self.assertEqual(urgent.state(), State.SUCCESSOR_ISOLATED)
+
+        other = self.engine(3, "DRAIN_FAILED", returning=False)
+        with self.assertRaisesRegex(ValueError, "URGENT_RETURN_REQUIRED"):
+            other.outgoing()
+        self.assertEqual(store.read(other.book.failure)["configurationDigest"], urgent.change.target_digest)
+        for run in (2, 4):
+            with self.subTest(run=run):
+                retry = self.engine(run, dict(urgent=True))
+                with self.assertRaisesRegex(ValueError, "FRAME_HELD"):
+                    retry.activate(stamp, STAGE, time.monotonic()+10)
+                self.assertFalse(retry.book.activation.exists())
+                self.assertFalse(retry.book.record("activate.claim").exists())
+        self.adapter.authorizeUrgentReturn.assert_called_once()
+        self.adapter.activateFrame.assert_not_called()
+
     def test_other_role_failure_only_blocks_its_generation(self):
         self.adapter.beginDrain.return_value = {"generation": 6, "state": "DRAINING"}
         with self.assertRaisesRegex(ValueError, "URGENT_RETURN_REQUIRED"):

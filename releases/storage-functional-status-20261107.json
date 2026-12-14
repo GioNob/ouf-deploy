@@ -13,6 +13,8 @@
     "adapter": "semantic",
     "extends": "semanticT2D141",
     "drainFailure": "GENERATION_BLOCKED_EXCEPT_RECONCILED_URGENT_RETURN",
+    "failureScope": "OBSERVED_GENERATION_ACROSS_ROLES",
+    "urgentReturn": "ONLY_RECONCILED_FAILURE_ALLOWED",
     "dataRestore": false
   },
   "semanticT2D141": {
