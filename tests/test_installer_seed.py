@@ -332,14 +332,14 @@ DNS_WIRE = bytes.fromhex("""
         00000001 00000e10 00000384 00093a80 0000012c
     c03a 0001 0001 0000003c 0004 c0000235
     c068 001c 0001 0000003c 0010 20010db8000000000000000000000053
-    c011 ff00 0001 0000003c 0003 017800
+    c011 0002 0001 0000003c 0003 017800
     c011 000c 0001 0000003c 0002 c03a
     00 0029 04d0 00000000 0006 000c00020000
 """)
 
 # PTR target at 175. Only completed suffixes, including the root and previous
-# compression pointers, are legal. Opaque RDATA at 160 is not.
-DNS_SUFFIXES = {12, 17, 25, 30, 46, 58, 61, 63, 75, 77, 82, 104, 120, 148, 163}
+# compression pointers, are legal, as is the NS name in RDATA at 160.
+DNS_SUFFIXES = {12, 17, 25, 30, 46, 58, 61, 63, 75, 77, 82, 104, 120, 148, 160, 162, 163}
 
 
 def dns_ptr_target(target):
@@ -356,6 +356,16 @@ def dns_mutations():
         for delta in (-1, 1):
             yield (field, delta), (DNS_WIRE[:field] + struct.pack("!H", value + delta)
                                    + DNS_WIRE[field + 2:])
+    # Every record: a type outside the allowlist, or a class other than IN (OPT excepted).
+    for rdlength in (40, 56, 73, 114, 130, 158, 173, 186):  # RDLENGTH of each RR
+        kind = struct.unpack_from("!H", DNS_WIRE, rdlength - 8)[0]
+        for other in (0, 13, 14, 15, 16, 99, 255):
+            yield ("type", rdlength, other), (DNS_WIRE[:rdlength - 8] + struct.pack("!H", other)
+                                              + DNS_WIRE[rdlength - 6:])
+        if kind != 41:
+            for cls in (0, 3, 255):
+                yield ("class", rdlength, cls), (DNS_WIRE[:rdlength - 6] + struct.pack("!H", cls)
+                                                 + DNS_WIRE[rdlength - 4:])
     for target in range(1 << 14):
         if target not in DNS_SUFFIXES:
             yield ("pointer", target), dns_ptr_target(target)

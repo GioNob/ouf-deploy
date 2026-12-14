@@ -299,7 +299,8 @@ def check_dns_rdata(packet, kind, offset, end, suffixes):
             _, length = struct.unpack_from("!HH", packet, offset)
             offset += 4 + length
             check(offset <= end, "SEED_DNS")
-    # Unknown RDATA is opaque and cannot introduce compression targets.
+    else:  # Allowlist: an address answer needs no other record type.
+        check(False, "SEED_DNS")
 
 
 def dns_answers(packet, query, labels):
@@ -324,6 +325,7 @@ def dns_answers(packet, query, labels):
         kind, cls, ttl, size = struct.unpack_from("!HHIH", packet, offset)
         offset += 10
         end = offset + size
+        check(kind == 41 or cls == 1, "SEED_DNS")  # IN only; OPT carries the UDP size.
         check_dns_rdata(packet, kind, offset, end, suffixes)
         check(kind != 5, "SEED_DNS")  # Seed policy forbids even well-formed aliases.
         if kind == 41:  # EDNS OPT carries the upper RCODE bits in the TTL field.
