@@ -171,7 +171,9 @@ se manca la prova o se la testa firmata, il CID e l'archivio divergono.
 <a id="d-140"></a>
 ### D-140 · Immagine in A, attivazione in B
 
-D-140 sostituisce D-139. Seguire la [matrice dei frame](design/SEMANTIC_ROW_MODEL_SWITCHES.md).
+D-140 sostituisce D-139. Seguire la [matrice dei frame](design/SEMANTIC_ROW_MODEL_SWITCHES.md)
+e il [drain D-141](design/SEMANTIC_ROW_MODEL_SWITCHES.md#svuotamento-della-discovery-d-141)
+in entrambe le direzioni di A e B.
 **Restare sulla 45** finché mancano artefatto esatto, prove complete per
 entrambi i passi, review Deploy o approvazioni D-072. Verificare testa
 `OPERATE`, lease supportato, CID, profilo del supervisor e archivio.
@@ -192,9 +194,13 @@ In `semantic-release-artifact-transport.yml` passare questo JSON come
 vuoto seleziona il percorso storico. Conservare ricevuta e ZIP, confrontare
 commit testato, albero e ID Docker/OCI. A2 riverifica l’archivio interno
 prima del caricamento. Usare `flywayMigrations` e l’inventario completo
-della 45 fino a V32, nello stesso ordine e con gli stessi checksum.
+della 45 fino a V32, nello stesso ordine e con gli stessi checksum, più
+`V33__discovery_frame.sql` già applicata dal DBA e vincolata al manifest.
+Conservare lo stesso `predecessorMigrations` fino a V33 in entrambi i passi.
 
-**Profilo privato.** Conservare `semantic.reviewBatch`. Preparare una
+**Profilo privato.** Conservare `semantic.reviewBatch`. Impegnare
+`rowModel.discoveryDrain` con i [campi obbligatori](design/SEMANTIC_ROW_MODEL_SWITCHES.md#prerequisiti).
+Il generatore lo trasferisce in `semantic.discoveryDrain`. Preparare una
 custodia distinta per passo. Il sito `ouf.semantic-provider-r3-t2-book-site.v5`
 ha i campi v2, `rowModel` e, solo per il secondo passo, `closedA`.
 La selezione firmata è `ouf.semantic-provider-r3-semantic-t2.v5`.
@@ -229,7 +235,7 @@ La selezione firmata è `ouf.semantic-provider-r3-semantic-t2.v5`.
 
 **Qualifiche.** `qualificationSha256` vincola `qualification.json`.
 Ripetere le due immagini, i sei digest di configurazione, CI e archivio
-e, per B, `ontopia`. Aggiungere i digest SHA-256 esadecimali minuscoli
+e `discoveryDrain`, più `ontopia` per B. Aggiungere i digest SHA-256 esadecimali minuscoli
 dei rapporti revisionati. Le verifiche di struttura e integrità non
 sostituiscono la valutazione degli owner.
 
@@ -237,10 +243,11 @@ sostituiscono la valutazione degli owner.
 |---|---|
 | `defaultsSha256` | Assenze, default immagine, batch, file Spring, argomenti, mount e configurazione effettiva |
 | `startupSha256` | Avvio e riavvio, nessuna callback senza catalogo locale valido, v1 conservato |
-| `returnV32Sha256` | D-080 del passo su DB popolato dopo scritture, CID originale riavviato, letture, scritture, outbox, revoche e checkpoint |
+| `returnV33Sha256` | D-080 del passo su DB popolato dopo scritture, CID originale riavviato, letture, scritture, outbox, revoche e checkpoint |
 | `batchOnRetriesSha256` | Batch attivo in entrambe le fasi, retry riusciti per richieste nate prima e durante l’andata. Conservare separatamente il caso batch spento |
 | `idempotencySha256` | Impronta indipendente dai provider, compatibilità storica #85, conflitti reali e casi ambigui |
-| `pendingJobsSha256` | Ripresa sicura dei job pendenti e audit dei provider in entrambi i versi |
+| `drainSha256` | Svuotamento con due prove sulla stessa generazione, isolamento dei controlli e ripresa solo a configurazione stabile |
+| `urgentReturnSha256` | Fallimento, prova dello stop, decisione HUMAN, riconciliazione e ritorno sicuro, inclusa la prova 47 verso #85 per A |
 | `prerequisitesSha256` | Binding, quiescenza, review e finestra di ritorno |
 | `mirrorMaterialsSha256` | Solo B, qualificazione dei materiali e corrispondenza del manifest allo snapshot e alla release |
 
@@ -276,18 +283,22 @@ e D-072. Attendere `SEMANTIC_T2_ORIGIN_PREPARED` prima dello stop.
 A2 controlla i byte canonici di `origin.json` al plan e di nuovo in apply
 prima dello stop di ciascuna origine. La ricevuta vincola sito, autorizzazione di
 origine e modello. Ogni ripresa in entrambe le direzioni richiede `queue=empty`.
-Anche dopo la firma A2 confronta OID e storia Flyway con la prova V32
+Esaminare l'inventario iniziale. Il poller uscente deve svuotarlo prima
+dello stop. Conservare `drained-<ruolo>.json` nella custodia per issue e upgrade.
+Anche dopo la firma A2 confronta OID e storia Flyway con la prova V33
 approvata. Ripete il controllo e legge la coda entro la finestra di
 rilascio prima di registrare il tentativo di USR1.
 
-Coordinatore per dispatch e plan `release=next`, coda vuota, revisore A2
-per apply sul digest, DBA per storia e checksum V32. Nessun SQL pendente.
+Coordinatore per dispatch e plan `release=next`, revisore A2
+per apply sul digest, DBA per storia e checksum V33. Nessun SQL pendente.
 Approvare separatamente `migrate` anche a zero se richiesto. Autorità per
 sign sul digest di issue. Dopo upgrade, start e USR1 verificare testa,
 profilo, CID, lease, alias, readiness, `C_PROBE_PASSED` e archivio.
 Provare binding locali, callback controllate, dinieghi, revoche, outbox,
 checkpoint su altra replica, origine, CSRF, v1 e isolamento dei CID trattenuti.
 
+Su `DRAIN_FAILED` o generazione diversa conservare la ricevuta e seguire il
+[ritorno urgente](design/SEMANTIC_ROW_MODEL_SWITCHES.md#ritorno-urgente-a-85).
 Su deriva tenere chiusi gli ingressi, bloccare nuove callback e conservare
 pratiche legate, checkpoint, outbox e revoche. Prima della firma usare il
 recupero A2 sulla testa di origine. Su esito incerto riconciliare claim, ricevute e

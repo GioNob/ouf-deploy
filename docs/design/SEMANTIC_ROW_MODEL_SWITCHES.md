@@ -1,6 +1,6 @@
-# Semantic R3 in due passi · D-140
+# Semantic R3 in due passi · D-140 e D-141
 
-Sprint 05 · task 77d · 13 dicembre 2026
+Sprint 05 · task 77e · 14 dicembre 2026
 
 D-140 sostituisce D-139. La prova D-080 con #87 ha prodotto un 409 perché
 l’impronta delle richieste includeva i provider configurati. Al task 80
@@ -32,6 +32,136 @@ Il profilo A2 espone `rowRoles` per ogni coppia. Il sito impegna gli stessi
 ruoli in `rowModel.roles` e la selezione vincola `role` alla direzione.
 I numeri si ricavano dalla testa firmata. L’immagine e il delta consentito
 dipendono dal ruolo. Solo il ritorno A può riavviare #85.
+
+## Svuotamento della discovery (D-141)
+
+La generazione PostgreSQL `g` è indipendente dalla sequenza R3. Il cambio
+è autorizzato per ruolo. La ripresa dei job è ammessa solo a configurazione
+stabile. Prima del rilascio qualificare i due D-080 e la procedura di
+[ritorno urgente](#ritorno-urgente-a-85) su DB popolato. Restare sulla 45
+fino alle prove di integrazione, alla nuova review e alle approvazioni D-072.
+
+| Ruolo | Primo GET | Secondo GET | Target SQL |
+|---|---|---|---|
+| forward-A | controllo aggiornato per #85 | controllo A | digest A |
+| return-A-to-85 | A | controllo aggiornato per #85 | `LEGACY` |
+| forward-B | A | controllo B | digest B |
+| return-B-to-A | B | controllo A | digest A |
+
+Il GET descrive il digest **locale** dell'istanza interrogata. #85 non ha
+l'endpoint. Per A i due controlli hanno il digest qualificato di A. In B
+il digest sorgente coincide con quello di A e differisce dal digest B.
+Per ciascun lato predisporre un accesso HTTPS alle sole operazioni sullo
+stesso DB, senza bilanciamento fra configurazioni. Le repliche di controllo
+hanno `ouf.semantic.discovery-worker.enabled=false`, senza ingressi applicativi.
+Devono essere già disponibili al rispettivo GET. A2 avvia il CID entrante
+al gate R3. In `GATE_WAITING` la shell PID 1 attende USR1 e la JVM è ferma.
+Il GET di controllo passa per la replica separata. Il sito qualifica questo
+instradamento, il digest effettivo con gli stessi materiali e l'isolamento.
+
+### Prerequisiti
+
+* Applicare prima V33 nella finestra DBA autorizzata. Smaltire il lavoro
+  eseguibile di #85 e fermare i suoi ingressi prima dell'upgrade. Se resta
+  lavoro storico V33 registra `ACTIVE/LEGACY`. A base quieta il servizio
+  aggiornato inizializza la generazione zero. Predisporre il poller aggiornato
+  per la manutenzione storica senza sovrapporre worker di due versioni.
+  Nessun avvio di #85 con un digest attivo diverso da `LEGACY`.
+* `nextSuccessorImage.predecessorMigrations` contiene l'inventario già
+  applicato fino a `V33__discovery_frame.sql`, identico al manifest CI.
+  Solo il JAR #85 ha il prefisso V32. A2 verifica OID, storico completo,
+  checksum Flyway e SHA-256, e rilegge il JAR entrante al gate in andata.
+  Non applicare SQL pendente durante il cambio e non retrocedere lo schema.
+* Il [profilo SQL A2](../OUF_PRIVILEGED_PIPELINE.md) usa
+  `semanticDatabase.user` (esempio documentato `ouf_semantic`),
+  `postgresCid`, `socket`, `database` e schema `ouf_sem`. Verificare con
+  il proprietario l'identità nominativa e i diritti effettivi. V33 revoca
+  `EXECUTE` a PUBLIC. Le funzioni usano i diritti dell'invocante.
+  A2 riusa `semantic_database.Database` e psql sul socket locale, in
+  READ COMMITTED, con guardia prima del commit. Il lettore `queue.role`
+  resta in sola lettura. Nessun grant implicito.
+* Impegnare lo stesso oggetto `discoveryDrain` in `rowModel` del sito,
+  `qualification.json` e `semantic` del profilo generato. Sono obbligatori
+  `maxSeconds` (intero positivo PostgreSQL, senza default), `operationsTenant`,
+  `capability` uguale a `ouf.semantic.discovery.operations.read`,
+  `sourceHost` e `targetHost` (nomi DNS HTTPS), `sourceDigest` e
+  `targetDigest` (SHA-256 delle configurazioni discovery, distinti dai
+  digest Docker), `v33Sha256` e `v33Checksum` (CRC32 Flyway con segno).
+  In ritorno si invertono i lati. Il profilo fissa il tenant configurato
+  da Semantic. Il gestore dei grant espone in custodia privata root 0600
+  `operations-token.json` con `tenant`, `capability` e `accessToken` corrente.
+  Escluderlo da consegna, prove e report. Semantic verifica il principal
+  e la capability. Un diniego, redirect, errore TLS o risposta non valida
+  chiude il passaggio.
+
+### Transizioni A2 e ricevute
+
+1. Il piano espone l'inventario uscente. Con `queue=empty` il revisore
+   autorizza il passaggio solo a coda svuotata. Apply ricontrolla lo stesso
+   inventario prima del drain. Il [controllore](../../tools/privileged_executor/semantic_discovery_drain.py)
+   legge `GET /api/semantic/v1/operations/discovery/drain` senza cache.
+   Da `ACTIVE` registra `discovery-begin.claim` e invoca
+   `ouf_sem.begin_discovery_drain(g,maxSeconds,decision)`. La decisione
+   è il digest del piano approvato. PostgreSQL congela i produttori.
+2. Durante `DRAINING` lasciare operativo il poller uscente. Solo PostgreSQL
+   certifica quiete e scadenza. Rispettare lease, attese e budget originali.
+   Alla prima risposta `DRAINED` registrare generazione, digest, istante Unix
+   in ns, urgenza, decisione, run, sito e ruolo in `discovery-outgoing` e in
+   `drained-<ruolo>.json` nella custodia del book. A2 riconferma la coda
+   vuota, lo storico e le prove prima dello stop. Il book richiede la
+   ricevuta per issue e upgrade. La preparazione precede il drain.
+3. Fermare la coorte e il peer, conservare il CID e avviare il successore
+   al gate. Lo stage impegna il digest della ricevuta. Dopo firma, upgrade
+   e start R3, verificare ancora database, coda vuota e ingress. Prima
+   del segnale richiedere al controllo entrante `DRAINED`, medesimi
+   `g` e `urgent`, digest locale atteso. `discovery-activate.claim`
+   collega la seconda lettura alla prima. Sotto lock controllare anche
+   l'evento BEGIN e invocare `ouf_sem.activate_discovery_frame(g,target,decision)`.
+   Solo `true` e commit confermato producono `discovery-activate.receipt`
+   e consentono USR1. La generazione attiva diventa `g+1`.
+   Se l'andata si è fermata al gate prima dell'attivazione, il ritorno
+   verifica il `DRAINED` ancora in vigore contro la ricevuta dell'andata.
+   Conserva il riferimento BEGIN e usa la nuova decisione per l'attivazione.
+   Non apre un secondo drain sulla stessa generazione.
+4. Su esito incerto conservare claim e parziali. Riconciliare
+   `discovery_frame_event`, stato e journal prima di decidere.
+   Non reiterare comandi né prolungare il termine. Una generazione diversa
+   produce `discovery-generation-drift` e blocca il segnale. Identificare
+   il proprietario della generazione osservata prima di qualsiasi ritorno.
+   Una scadenza locale senza conferma DB non autorizza il ritorno urgente.
+
+### Ritorno urgente a #85
+
+Seguire anche la sezione «Ritorno urgente 47 → #85» di
+`ouf-semantic-registry/docs/DISCOVERY_RECOVERY.md` (PR #88).
+
+1. `DRAIN_FAILED` produce `discovery-failed` nel run e blocca il passaggio.
+   Confermare scadenza DB e generazione originale, mantenere chiusi i
+   produttori, fermare e verificare tutte le repliche di lavoro anche
+   in caso di partizione. Una lease scaduta è insufficiente. Ottenere
+   decisione HUMAN e prova di arresto. Per gli altri ruoli sospendere
+   il cambio e riconciliare nel frame di origine senza cambiare la
+   destinazione autorizzata o riaprire un ritorno ritirato.
+2. Per il drain fallito prima dello stop di `return-A-to-85`, custodire
+   `urgent-return.json` con `failedRun` (stringa) e `stopProofSha256`
+   della decisione e prova di arresto. Calcolare `ref` come SHA-256 del
+   JSON canonico A2 con `failure` uguale al documento `discovery-failed`
+   e `stopProofSha256` uguale al pin. Il DBA con l'identità governata
+   esegue una sola volta `select ouf_sem.authorize_discovery_return(g,ref)`
+   in READ COMMITTED. Esigere true, commit ed evento URGENT.
+3. Riavviare solo il poller aggiornato dello stesso frame, isolato dagli
+   ingressi. Attendere la riconciliazione V27 senza claim o invii.
+   Conservare token, tentativi, checkpoint, contatori, incidenti V28
+   e prove terminali. Vietati reset, cancellazioni, ripristini e modifiche
+   manuali. Verificare impronta storica e assenza di job selezionabili
+   dalle firme di claim di #85.
+4. Solo con `DRAINED` e `urgent=true` avviare un nuovo ritorno approvato.
+   A2 verifica fallimento, generazione, sito, digest ed evento URGENT e
+   salva `discovery-urgent`. Fermare il poller al passaggio di stop.
+   Restano obbligatori seconda prova e attivazione `LEGACY` prima di #85.
+   Se la quiete viene meno **dopo** lo stop, tenere il gate chiuso,
+   conservare la testa firmata e riconciliare con l'owner. Non rifirmare
+   la posizione né simulare una nuova prima prova.
 
 ### Controlli prima dello stop
 
@@ -114,7 +244,7 @@ invariati. Se un materiale richiede altri delta, fermarsi.
 ## Verifiche
 
 1. Il trasporto e A2 confrontano il pin CI completo col branch del task 80.
-   Il secondo passo riusa identici immagine, archivio, inventario V32 e pin.
+   Il secondo passo riusa identici immagine, archivio, inventario V33 e pin.
 2. Il generatore e l’installer verificano le prove di ritiro, il render dei
    wrapper e i digest di qualifica. B richiede `completed-forward` di A,
    sonda C superata, readiness, ingress, worker, claim e review di firma.
@@ -123,5 +253,5 @@ invariati. Se un materiale richiede altri delta, fermarsi.
    A2 ripete il calcolo prima e dopo l’ammissione. Si proietta solo l’alias
    breve generato da Docker. Il profilo firmato include l’allocazione effettiva.
 4. Al ritorno si ricompone l’andata firmata, poi si riavvia esattamente il CID
-   conservato. Verificare anche la storia V32, la coda e il puntatore finale.
+   conservato. Verificare anche la storia V33, la coda e il puntatore finale.
    Le prove offline non attestano né D-080 né l’esercizio.

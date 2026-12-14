@@ -14,13 +14,13 @@ from runbooks import Books, SUCCESS, origin_preflight, quota_transition, stop, s
 from semantic import (Engine, allocated_profile, backend_endpoint, check_compatibility, configuration,
                       dns_owners, installation_dns, never_started, original_networking, prepare,
                       profile_template, review_batch_enabled, row_model, row_projection, signal_once)
-from semantic_t2_install_books import ROW_SITE, ROW_DRIFT, row_candidate, row_environment, row_origin
+from semantic_t2_install_books import ROW_SITE, ROW_DRIFT, V33, predecessor_migrations, row_candidate, row_environment, row_origin
 from semantic_identity_v25 import semantic_configuration, semantic_observe, semantic_profile
 import store
 import semantic_database as database
 from store import Journal, read, save, trusted
 from successor_image import admit, inventory, live_manifest, migration_review
-
+import semantic_discovery_drain as discovery
 
 INGRESS_PAUSE = 2.0
 D107_QUOTA_ROOT = Path("/etc/ouf/deploy-snapshots/semantic-provider-quota-d107")
@@ -349,7 +349,7 @@ class Cutover:
         if not (origin / "detach.receipt").exists():
             save(origin / "detach.receipt", {"planSha256": digest(claim), "result": cid,
                                              "observedBy": self.req["run"]})
-        self.publish(plan, replace=self.forward)
+        publish_creation(self, plan)
         if self.forward:
             cid = self.create_successor(first, journal)
         return self.launch_stage(plan, cid, sup)
@@ -807,7 +807,7 @@ class Cutover:
                 predecessor = archived_image(self, archive)
                 need(predecessor and profile["image"] == predecessor["ci"]["imageId"], "NEXT_RELEASE_BASELINE_DRIFT")
                 prior_migrations = inventory(predecessor["migrations"])
-                need(prior_migrations == inventory(spec["predecessorMigrations"]), "PREDECESSOR_MIGRATIONS_CHANGED")
+                check_predecessor_inventory(self.cfg, spec, model, prior_migrations)
                 baseline = next_release_fields(self.cfg, version, spec, predecessor, adopted)
                 if model is not None:
                     check_row_origin(self, baseline, archive, old, predecessor, spec, adopted)
@@ -843,7 +843,7 @@ class Cutover:
                 image = admit({**self.cfg, "successorImage": spec}, self.log, self.source_get, **admission)
                 if model is not None:
                     need(image["ci"] == spec["ci"] and image["archiveSha256"] == admission["row_archive"]
-                         and not image["newMigrations"] and image["migrations"] == predecessor["migrations"], ROW_DRIFT)
+                         and not image["newMigrations"] and image["migrations"] == spec["predecessorMigrations"], ROW_DRIFT)
                 frame["successorImage"] = image
                 frame["request"], frame["target"] = self.prepare_image(old, profile, image)
                 if model is not None:
@@ -932,7 +932,7 @@ class Cutover:
         for op in ("start", "probe", *(("issue", "upgrade") if sequence != version else ())):
             self.books.binding(op, sequence)
         rows = self.queue.snapshot()
-        need(self.req["queue"] != "empty" or not rows, "QUEUE_NOT_EMPTY")
+        need("rowModel" in frame or self.req["queue"] != "empty" or not rows, "QUEUE_NOT_EMPTY")
         return {**frame, **reconciled, "prior": prior, "intent": intent(self.req), "profileSha256": digest(self.cfg), "head": version,
                 "sequence": sequence, "installed": installed, "reconcileUpgrade": reconciliation,
                 "authority": self.authority(), "stop": r3 if kind == "stop" else None, "queue": rows,
@@ -1008,7 +1008,7 @@ class Cutover:
                                 lambda: cid)
             else:
                 need(self.engine.inspect(self.cfg["failedName"], True) is None, "RETURN_NAME_IN_USE")
-            self.publish(plan, replace=self.forward)
+            publish_creation(self, plan)
             if not self.forward:
                 self.log.effect("remove-created", {"cid": cid, "parent": digest(plan)},
                                 lambda: self.engine.remove_stopped(cid, self.name, created=True))
@@ -1029,7 +1029,7 @@ class Cutover:
         name = (self.retained_name if self.forward else self.cfg["failedName"])
         need(self.engine.inspect(name, True) is None, "RETENTION_NAME_DRIFT")
         rows = self.queue.snapshot()
-        permit(rows, self.req["queue"], plan["queue"])
+        verify_before_drain(self, plan, rows)
         replace = plan["prior"] is not None
         if replace:
             need(self.owner(direction) == plan["prior"] and (stop_no_effect(self.root / plan["prior"])
@@ -1043,9 +1043,9 @@ class Cutover:
                                            stable=frozen["stable"], scope=frozen["scope"])
             need({**current, "originalStable": frozen["originalStable"]} == frozen, "SEMANTIC_DNS_CENSUS_DRIFT")
         failed = check_retention(self, plan)
-        # Last read-only gate before cleanup, owner publication and the initial stop.
+        # Last gate before cleanup, owner publication and the initial stop.
         if "rowModel" in plan:
-            check_row_transition(self, plan["rowModel"], plan["old"], version, plan["sequence"])
+            drain_before_stop(self, plan, version, sup)
         if failed:
             removal = {"cid": failed, "parent": digest(plan)}
             self.log.effect("remove-archived", removal,
@@ -1105,7 +1105,7 @@ class Cutover:
         dns = self.dns_after_start(plan, cid, target)
         epoch = self.observe(cid, target, sup)
         need(epoch == self.observe(cid, target, sup), "GATED_EPOCH_DRIFT")
-        issue = None
+        issue, proof = None, gated_drain_proof(self, plan, cid)
         if seq != version:
             need(seq == version + 1, "ISSUANCE_SCOPE_DRIFT")
             issue = self.books.call("issue", seq)
@@ -1116,7 +1116,7 @@ class Cutover:
             if "quotaReturn" in plan:
                 need(issue["previousHead"]["sha256"] == plan["quotaReturn"]["head"], "RETURN_HEAD_DRIFT")
         return {"cid": cid, "profile": target, "generation": generation, "epoch": epoch,
-                "issue": issue, "parent": digest(plan), **dns}
+                "issue": issue, "parent": digest(plan), **proof, **dns}
 
     def finish(self, plan, stage):
         if "committedFrom" in plan:
@@ -1217,7 +1217,7 @@ class Cutover:
                 time_floor = read(log.path / "proof-since")
             else:
                 recheck_dns()
-                permit(self.queue.snapshot(), self.req["queue"], plan["queue"])
+                permit(self.queue.snapshot(), self.req["queue"], required_queue(plan))
                 # PostgreSQL on the local Engine shares the host realtime clock.
                 time_floor = time.time_ns() // 1000
                 if self.next_release or netns.dispatch_lock_options():
@@ -1226,7 +1226,7 @@ class Cutover:
                     deadline = until(lambda: ingress.enter_context(verified(sup, profile, cid, seq)),
                                      60, "GATE_RELEASE_HELD", pause=INGRESS_PAUSE)
                     need(self.authority() == chain, "RELEASE_HEAD_DRIFT")
-                    verify_gate_release(self, plan, deadline)
+                    verify_gate_release(self, plan, deadline, stage)
                     signal_once(self.engine, log, cid, profile, generation, deadline, before_send=recheck_dns)
             until(lambda: self.ready(cid, profile, generation), 120, "READINESS_HELD")
             if self.next_release and not self.forward and needs_source_probe(plan, stage):
@@ -3248,7 +3248,7 @@ def check_row_origin(self, fields, archive, old, predecessor, spec, adopted):
 
 def row_database(cfg, old, migrations):
     rows, _ = database.reviewed(old, migrations)
-    need(rows and rows[-1]["version"] == "32", "SEMANTIC_ROW_MODEL_V32_REQUIRED")
+    rows = reviewed_frame_rows(cfg, rows)
     db = database.Database(cfg)
     # Check the prefix first. No pending SQL may even enter migration review.
     facts = db.history()
@@ -3309,10 +3309,12 @@ def verify_stage_inputs(self, plan):
     verify_row_database(self, plan)
 
 
-def verify_gate_release(self, plan, deadline):
+def verify_gate_release(self, plan, deadline, stage):
     # Fail before consuming the one-shot signal claim. Both reads share the ingress deadline.
     verify_row_database(self, plan, deadline=deadline)
-    permit(self.queue.snapshot(deadline=deadline), self.req["queue"], plan["queue"])
+    permit(self.queue.snapshot(deadline=deadline), self.req["queue"], required_queue(plan))
+    if "rowModel" in plan:
+        discovery.Drain(self, plan).activate(stage["discoveryDrained"], deadline)
 
 
 def check_retention(self, plan):
@@ -3324,7 +3326,7 @@ def check_retention(self, plan):
     return failed
 
 
-def check_row_transition(self, model, old, head, sequence=None, *, site=None, archive=None):
+def check_row_transition(self, model, old, head, sequence=None, *, site=None, archive=None, drained=False):
     """Supply the sealed site for this A2 plan or reload it before stop."""
     from semantic_t2_install_books import verify_row_transition
     try:
@@ -3334,16 +3336,76 @@ def check_row_transition(self, model, old, head, sequence=None, *, site=None, ar
         if site is None:
             site = read(store.bound(binding))
         need(site["rowModel"] == model and site["originalCid"] == old
-             and release["rowRoles"] == model["roles"], ROW_DRIFT)
+             and release["rowRoles"] == model["roles"]
+             and self.cfg["semantic"]["discoveryDrain"] == model["discoveryDrain"], ROW_DRIFT)
         verify_row_transition(model["roles"][self.req["direction"]], site, binding,
                               Path(self.cfg["installRoot"]), need, head=head,
-                              sequence=sequence, installed=(base, self.root), archive=archive)
+                              sequence=sequence, installed=(base, self.root), archive=archive, drained=drained)
     except (Held, OSError, KeyError, TypeError, ValueError):
         raise Held(ROW_DRIFT) from None
 
 
 def public_row_model(model, direction):
     public = {**model, "direction": direction, "role": model["roles"][direction]}
+    public["discoveryDrain"] = {k: v for k, v in model["discoveryDrain"].items() if not k.endswith("Host")}
     if "ontopia" in model:
         public["ontopia"] = {"manifestSha256": model["ontopia"]["manifestSha256"]}
     return public
+
+
+def verify_before_drain(self, plan, rows):
+    if "rowModel" in plan:
+        # Approve the outgoing inventory. Its only allowed successor is an empty queue.
+        need(self.req["queue"] == "empty" and rows == plan["queue"], "QUEUE_APPROVAL_DRIFT")
+    else:
+        permit(rows, self.req["queue"], plan["queue"])
+
+
+def required_queue(plan):
+    return [] if "rowModel" in plan else plan["queue"]
+
+
+def check_predecessor_inventory(cfg, spec, model, prior):
+    expected = spec["predecessorMigrations"]
+    if model is not None:
+        expected = predecessor_migrations(spec, cfg["semantic"]["discoveryDrain"], not model["enabled"], need)
+    need(prior == inventory(expected), "PREDECESSOR_MIGRATIONS_CHANGED")
+
+
+def drain_before_stop(self, plan, version, sup):
+    check_row_transition(self, plan["rowModel"], plan["old"], version, plan["sequence"])
+    discovery.Drain(self, plan).outgoing()
+    # Draining may outlive the queue snapshot, installed evidence or source epoch.
+    permit(self.queue.snapshot(), self.req["queue"], required_queue(plan))
+    verify_row_database(self, plan)
+    need(self.observe(plan["source"], plan["previous"], sup) == plan["sourceEpoch"]
+         and self.authority() == plan["authority"], ROW_DRIFT)
+    check_row_transition(self, plan["rowModel"], plan["old"], version, plan["sequence"], drained=True)
+
+
+def gated_drain_proof(self, plan, cid):
+    if "rowModel" not in plan:
+        return {}
+    check_row_transition(self, plan["rowModel"], plan["old"], plan["head"], plan["sequence"], drained=True)
+    if self.forward:
+        rows, _ = database.reviewed(self.engine.inspect(cid), plan["successorImage"]["migrations"])
+        need(rows == plan["rowDatabase"]["rows"], "SEMANTIC_ROW_MODEL_V33_REQUIRED")
+    return {"discoveryDrained": digest(discovery.Drain(self, plan).frozen())}
+
+
+def reviewed_frame_rows(cfg, rows):
+    drain = cfg["semantic"]["discoveryDrain"]
+    expected = dict(version="33", script=V33, checksum=drain["v33Checksum"], success=True, type="SQL")
+    if not cfg["semantic"]["rowModel"]["enabled"]:
+        need(rows and rows[-1]["version"] == "32", "SEMANTIC_ROW_MODEL_V32_REQUIRED")
+        rows = [*rows, expected]
+    need(len(rows) >= 2 and rows[-2]["version"] == "32" and rows[-1] == expected,
+         "SEMANTIC_ROW_MODEL_V33_REQUIRED")
+    return rows
+
+
+def publish_creation(self, plan):
+    if "rowModel" in plan and not self.forward:
+        check_row_transition(self, plan["rowModel"], plan["old"], plan["head"], plan["sequence"])
+        discovery.Drain(self, plan).outgoing(already_drained=True)
+    self.publish(plan, replace=self.forward)

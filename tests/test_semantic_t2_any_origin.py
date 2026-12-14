@@ -18,6 +18,11 @@ ROOT, T2 = historical.ROOT, historical.T2
 AUTH = 'tools/semantic_provider_operation/authorization.py'
 
 
+DRAIN = dict(maxSeconds=17, operationsTenant="fixture", capability="ouf.semantic.discovery.operations.read",
+             sourceHost="source.invalid", targetHost="target.invalid", sourceDigest="a"*64, targetDigest="a"*64,
+             v33Sha256="3"*64, v33Checksum=33)
+
+
 STEP_A = {"forward": "forward-A", "return": "return-A-to-85"}
 STEP_B = {"forward": "forward-B", "return": "return-B-to-A"}
 
@@ -502,7 +507,7 @@ class AnyOrigin(unittest.TestCase):
         target['NetworkSettings'] = {'Networks': {'backend': {'Aliases': ['service', '0123456789ab']}}}
         original = dict(image=image, configurationSha256=T2.S.semantic_configuration(old))
         on = dict(enabled=True, remoteEnabled=True, v2Enabled=True)
-        model = dict(operation='rowModel', roles=STEP_A, origin=45, forward=46, **{'return': 47},
+        model = dict(operation='rowModel', roles=STEP_A, discoveryDrain=DRAIN, origin=45, forward=46, **{'return': 47},
                      before=dict.fromkeys(on, False), after=dict.fromkeys(on, False), present=dict(on, enabled=False, v2Enabled=False),
                      sourceSha256=original['configurationSha256'], targetSha256=T2.S.semantic_configuration(target),
                      sourceImage=image, targetImage=new, sourceCiSha256='1'*64, sourceArchiveSha256='2'*64,
@@ -540,7 +545,7 @@ class AnyOrigin(unittest.TestCase):
             target = {**old, "image": projected["Config"]["Image"],
                       "configurationSha256": T2.S.semantic_configuration(projected)}
             on = dict(enabled=True, remoteEnabled=True, v2Enabled=True)
-            model = dict(operation="rowModel", roles=STEP_A, origin=45, forward=46, **{"return": 47},
+            model = dict(operation="rowModel", roles=STEP_A, discoveryDrain=DRAIN, origin=45, forward=46, **{"return": 47},
                          before=dict.fromkeys(on, False), after=dict.fromkeys(on, False), present=dict.fromkeys(on, False),
                          sourceSha256=old["configurationSha256"], targetSha256=target["configurationSha256"],
                          sourceImage=old["image"], targetImage=target["image"],
@@ -610,7 +615,7 @@ class AnyOrigin(unittest.TestCase):
         old = selection["originalProfile"]
         peer = dict(old, image="sha256:"+"7"*64, configurationSha256="3"*64)
         off = dict(enabled=False, remoteEnabled=False, v2Enabled=False)
-        model = dict(operation="rowModel", roles=STEP_A, origin=45, forward=46, **{"return": 47},
+        model = dict(operation="rowModel", roles=STEP_A, discoveryDrain=DRAIN, origin=45, forward=46, **{"return": 47},
                      before=off, after=off, present=off, sourceSha256=old["configurationSha256"],
                      targetSha256=peer["configurationSha256"], sourceImage=old["image"], targetImage=peer["image"],
                      sourceCiSha256="1"*64, sourceArchiveSha256="2"*64,
@@ -623,7 +628,7 @@ class AnyOrigin(unittest.TestCase):
         root = C.document(fields["settings"])["installRoot"]
         docs = T2.publication(root, auth, lambda name, _: issued["documents"]["versions/46/"+name], C.document)
         active = dict(peer, configurationSha256="9"*64)
-        second = dict(model, roles=STEP_B, origin=46, forward=47, **{"return": 48}, sourceImage=peer["image"],
+        second = dict(model, roles=STEP_B, discoveryDrain=dict(DRAIN, targetDigest="b"*64), origin=46, forward=47, **{"return": 48}, sourceImage=peer["image"],
                       sourceSha256=peer["configurationSha256"], targetSha256=active["configurationSha256"],
                       sourceCiSha256=model["ciSha256"], sourceArchiveSha256=model["archiveSha256"],
                       after=dict.fromkeys(off, True), ontopia=dict(snapshotDirectory="/fixture", manifestSha256="a"*64))

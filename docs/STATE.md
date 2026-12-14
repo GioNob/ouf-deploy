@@ -1,5 +1,13 @@
 # Stato corrente OUF
 
+## Sprint 05 · Task 77e · D-141
+
+Restare sulla 45. Il [drain R3](design/SEMANTIC_ROW_MODEL_SWITCHES.md#svuotamento-della-discovery-d-141)
+richiede V33 già applicata, timeout esplicito, grant operazioni e controllo
+aggiornato separato. Doppia prova prima dello stop e del rilascio del gate.
+Per #85 verificare la procedura urgente e l'attivazione `LEGACY`.
+Solo fixture offline. Restano integrazione, D-080 per A e B, review e D-072.
+
 ## Sprint 05 · Task 77d · Semantic R3 D-140
 
 [Book in due passi](OUF_SEMANTIC_T2_RELEASE_ANY_ORIGIN.md#d-140) e
@@ -18,7 +26,7 @@ chiusura di A e review complete di apply e firma dal run emittente
 fino all'ultimo retry, anche nella ripresa senza nuovo start.
 
 Prove offline. Nessun apply. Restare sulla 45 fino ai pin CI task 80,
-alle qualifiche incluse le due D-080 su V32, alla review Deploy e alle
+alle qualifiche incluse le due D-080 ora su V33, alla review Deploy e alle
 approvazioni D-072.
 
 ## Sprint 05 · Task 53 · Semantic T2 e D-136

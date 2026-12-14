@@ -221,10 +221,12 @@ def pins(repo, profile, artifacts, deploy, *, quota=False, adapter_window=False,
                     **profile,
                     "probe": {**profile["probe"], "C_R3_INPUTS": inputs["path"], "C_R3_INPUTS_SHA256": inputs["sha256"]},
                     "semantic": {**profile["semantic"], "rowModel": site["rowModel"]["after"],
+                                 "discoveryDrain": site["rowModel"]["discoveryDrain"],
                                  "ontopia": site["rowModel"]["ontopia"]},
                 }
         elif model is None:
-            profile = {**profile, "semantic": {**profile.get("semantic", {}), "rowModel": site["rowModel"]["after"]}}
+            profile = {**profile, "semantic": {**profile.get("semantic", {}), "rowModel": site["rowModel"]["after"],
+                                               "discoveryDrain": site["rowModel"]["discoveryDrain"]}}
         rules["check_row_site"](site, profile, check)
         chain = Path(profile["installRoot"]) / "authorization"
         rules["check_signed_origin"](site, retire_return, chain, check, safe, previous=first)

@@ -1564,3 +1564,12 @@ controlla le review del run emittente e delle riprese, la custodia e
 lo SHA-256 dei byte dell'indice. La prova sui quattro ruoli confronta
 le letture del book con i prerequisiti dichiarati e le riletture di A2
 prima dello stop. Nessun accesso al sito o cambio della sequenza D-140.
+
+## 14 dicembre 2026 · Sprint 05 · Task 77e · D-141
+
+Esteso ai quattro ruoli il [controllo di drain](design/SEMANTIC_ROW_MODEL_SWITCHES.md#svuotamento-della-discovery-d-141).
+A2 verifica V33 e registra la quiete prima dello stop. Il book controlla
+la ricevuta a issue e upgrade. Prima di USR1 A2 richiede la stessa
+generazione e il digest entrante. Provati offline il blocco su errore
+e il ritorno urgente verso #85 dopo riconciliazione. Nessuna prova live,
+nuova firma o installazione. Testa operativa di riferimento 45.

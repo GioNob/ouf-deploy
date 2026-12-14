@@ -96,7 +96,7 @@ def prepare(old, profile, successor_image=None, image_config=None, *, worker_ena
     if row_model is None and mirror is None:
         configure_environment(env, keys, review_batch, image_config if successor_image is not None else None)
     else:
-        flags = row_profile({"semantic": {"rowModel": row_model, **({"ontopia": mirror} if mirror else {})}}, need)
+        flags = row_profile({"semantic": {"rowModel": row_model, **({"ontopia": mirror} if mirror else {})}}, need, projection=True)
         need(worker_enabled and cfg["Image"] == old["Image"]
              and isinstance(successor_image, str) and successor_image.startswith("sha256:")
              and hex64(successor_image[7:]) and (successor_image == old["Image"]) == flags["enabled"], ROW_DRIFT)

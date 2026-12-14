@@ -20,6 +20,12 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 
 
+DRAIN = dict(maxSeconds=17, operationsTenant="fixture", capability="ouf.semantic.discovery.operations.read",
+             sourceHost="source.invalid", targetHost="target.invalid", sourceDigest="a"*64, targetDigest="a"*64,
+             v33Sha256="3"*64, v33Checksum=33)
+V33_PIN = dict(name="V33__discovery_frame.sql", sha256=DRAIN["v33Sha256"])
+
+
 STEP_A = {"forward": "forward-A", "return": "return-A-to-85"}
 STEP_B = {"forward": "forward-B", "return": "return-B-to-A"}
 
@@ -410,11 +416,11 @@ class Bootstrap(unittest.TestCase):
         ci = previous["nextSuccessorImage"]["ci"]
         candidate = dict(ci, pullRequest=123, imageId=cfg["nextSuccessorImage"]["ci"]["imageId"],
                          runId=7, artifactId=9, zipSha256="b"*64, sourceCommit="c"*40, sourceTree="d"*40)
-        previous["nextSuccessorImage"].update(ci=candidate, predecessorMigrations=["V32__fixture.sql"])
+        previous["nextSuccessorImage"].update(ci=candidate, predecessorMigrations=["V32__fixture.sql", V33_PIN])
         previous["probe"] = cfg["probe"]
         site = Path(books["site"]["path"])
         on = dict(enabled=True, remoteEnabled=True, v2Enabled=True)
-        model = dict(operation="rowModel", roles=STEP_A, origin=45, forward=46, **{"return": 47},
+        model = dict(operation="rowModel", roles=STEP_A, discoveryDrain=DRAIN, origin=45, forward=46, **{"return": 47},
                      before=dict.fromkeys(on, False), after=dict.fromkeys(on, False), present=dict.fromkeys(on, False),
                      sourceSha256="1"*64, targetSha256="2"*64, sourceImage=ci["imageId"],
                      targetImage=candidate["imageId"], archiveSha256="4"*64, sourceArchiveSha256="3"*64,
@@ -430,9 +436,9 @@ class Bootstrap(unittest.TestCase):
         qualification.touch(mode=0o600)
         qualification.write_text(json.dumps({**{k: model[k] for k in (
             "sourceSha256", "targetSha256", "sourceImage", "targetImage", "sourceCiSha256", "sourceArchiveSha256",
-            "ciSha256", "archiveSha256")},
-            **dict.fromkeys(("defaultsSha256", "startupSha256", "returnV32Sha256", "prerequisitesSha256",
-                             "idempotencySha256", "pendingJobsSha256", "batchOnRetriesSha256"), "6"*64)}))
+            "ciSha256", "archiveSha256", "discoveryDrain")},
+            **dict.fromkeys(("defaultsSha256", "startupSha256", "returnV33Sha256", "prerequisitesSha256",
+                             "idempotencySha256", "drainSha256", "urgentReturnSha256", "batchOnRetriesSha256"), "6"*64)}))
         self.private_paths.add(qualification)
         model["qualificationSha256"] = self.inst.sha(qualification.read_bytes())
         site.write_text(json.dumps(data))
@@ -596,7 +602,7 @@ class Bootstrap(unittest.TestCase):
         manifest_path = second / "ontopia-manifest.json"
         pin_hash = bind(manifest_path, {"fixture": "snapshot"})["sha256"]
         mirror = dict(snapshotDirectory="/fixture/snapshot", manifestSha256=pin_hash)
-        model = dict(prior, roles=STEP_B, origin=46, forward=47, after=dict.fromkeys(prior["after"], True),
+        model = dict(prior, roles=STEP_B, discoveryDrain=dict(DRAIN, targetDigest="b"*64), origin=46, forward=47, after=dict.fromkeys(prior["after"], True),
                      sourceImage=first["image"], sourceSha256=prior["targetSha256"], targetSha256="8"*64,
                      sourceArchiveSha256=prior["archiveSha256"], sourceCiSha256=prior["ciSha256"],
                      ontopia=mirror, **{"return": 48})

@@ -21,6 +21,31 @@ LEGACY_EXCLUDED = range(45, 48)
 ROW_FIELDS = ("enabled", "remoteEnabled", "v2Enabled")
 ROW_KEYS = tuple("OUF_SEM_ROW_MODEL_" + suffix for suffix in ("ENABLED", "REMOTE_ENABLED", "V2_ENABLED"))
 ROW_DRIFT = "SEMANTIC_ROW_MODEL_DRIFT"
+V33 = "V33__discovery_frame.sql"
+DISCOVERY_READ = "ouf.semantic.discovery.operations.read"
+
+
+def drain_profile(value, check):
+    check(type(value) is dict and value.keys() == {
+        "maxSeconds", "operationsTenant", "capability", "sourceHost", "targetHost",
+        "sourceDigest", "targetDigest", "v33Sha256", "v33Checksum"}
+        and type(value["maxSeconds"]) is int and 0 < value["maxSeconds"] < 2**31
+        and type(value["v33Checksum"]) is int and -2**31 <= value["v33Checksum"] < 2**31
+        and value["capability"] == DISCOVERY_READ
+        and type(value["operationsTenant"]) is str
+        and re.fullmatch(r"[a-zA-Z0-9._:-]{1,128}", value["operationsTenant"])
+        and all(type(value[k]) is str and re.fullmatch(r"[a-z0-9][a-z0-9.-]{0,252}", value[k])
+                for k in ("sourceHost", "targetHost"))
+        and all(type(value[k]) is str and re.fullmatch("[0-9a-f]{64}", value[k]) and value[k] != "0"*64
+                for k in ("sourceDigest", "targetDigest", "v33Sha256")), ROW_DRIFT)
+
+
+def predecessor_migrations(spec, drain, legacy, check):
+    # One reviewed CI inventory for both steps. V33 is already installed on the DB.
+    rows = spec["predecessorMigrations"]
+    pin = {"name": V33, "sha256": drain["v33Sha256"]}
+    check(type(rows) is list and len(rows) >= 2 and rows.count(pin) == 1, ROW_DRIFT)
+    return [row for row in rows if row != pin] if legacy else rows
 
 
 def unique(pairs):
@@ -35,9 +60,13 @@ def triple(value):
             and all(type(v) is bool for v in value.values()))
 
 
-def row_profile(cfg, check):
+def row_profile(cfg, check, *, projection=False):
     semantic = cfg.get("semantic", {})
-    check(type(semantic) is dict and semantic.keys() <= {"reviewBatch", "rowModel", "ontopia"}, "SEMANTIC_REVIEW_BATCH_PROFILE")
+    check(type(semantic) is dict and semantic.keys() <= {"reviewBatch", "rowModel", "ontopia", "discoveryDrain"}, "SEMANTIC_REVIEW_BATCH_PROFILE")
+    if not projection:
+        check(("discoveryDrain" in semantic) == ("rowModel" in semantic), ROW_DRIFT)
+        if "discoveryDrain" in semantic:
+            drain_profile(semantic["discoveryDrain"], check)
     if "ontopia" in semantic:
         mirror_binding(semantic["ontopia"], check)
         check("rowModel" in semantic, ROW_DRIFT)
@@ -69,11 +98,14 @@ def row_commitment(model, check):
           and model.get("roles") in (STEP_A, STEP_B), ROW_DRIFT)
     origin = model["origin"]
     activate = model["roles"] == STEP_B
+    drain = model.get("discoveryDrain")
+    drain_profile(drain, check)
+    check((drain["sourceDigest"] != drain["targetDigest"]) == activate, ROW_DRIFT)
     if activate:
         mirror_binding(model.get("ontopia"), check)
     hashes = ROW_HASHES | {"qualificationSha256"}
     check(model.keys() == hashes | ROW_IMAGES | ({"ontopia"} if activate else set()) | {
-        "operation", "roles", "origin", "forward", "return", "before", "after", "present"}
+        "operation", "roles", "origin", "forward", "return", "before", "after", "present", "discoveryDrain"}
         and model["operation"] == "rowModel"
         and all(type(model[k]) is int and model[k] == n for k, n in
                 (("forward", origin + 1), ("return", origin + 2)))
@@ -108,7 +140,7 @@ def row_origin(model, image, spec, check):
     check(ci["imageId"] == model["sourceImage"] and digest(ci) == model["sourceCiSha256"]
           and image.get("archiveSha256") == model["sourceArchiveSha256"]
           and (ci == spec["ci"] if activate else ci["zipSha256"] != spec["ci"]["zipSha256"])
-          and image["migrations"] == spec["predecessorMigrations"], ROW_DRIFT)
+          and image["migrations"] == predecessor_migrations(spec, model["discoveryDrain"], not activate, check), ROW_DRIFT)
 
 
 def row_environment(env, check, *, mirror=None):
@@ -155,9 +187,9 @@ def row_projection(frame):
 
 
 def qualification(raw, model, check, *, manifest=None):
-    shared = ROW_HASHES | ROW_IMAGES
-    reports = {"defaultsSha256", "startupSha256", "returnV32Sha256", "prerequisitesSha256"}
-    reports.update({"idempotencySha256", "pendingJobsSha256", "batchOnRetriesSha256"})
+    shared = ROW_HASHES | ROW_IMAGES | {"discoveryDrain"}
+    reports = {"defaultsSha256", "startupSha256", "returnV33Sha256", "prerequisitesSha256"}
+    reports.update({"idempotencySha256", "drainSha256", "urgentReturnSha256", "batchOnRetriesSha256"})
     if model["roles"] == STEP_B:
         shared = shared | {"ontopia"}
         reports.add("mirrorMaterialsSha256")
@@ -174,11 +206,13 @@ def check_row_site(site, cfg, check, *, active=True):
     model = site.get("rowModel")
     row_commitment(model, check)
     row_candidate(model, cfg["nextSuccessorImage"], check)
+    predecessor_migrations(cfg["nextSuccessorImage"], model["discoveryDrain"], model["roles"] == STEP_A, check)
     extra = {"closedA"} if model["roles"] == STEP_B else set()
     check(site.keys() == extra | {"schema", "custody", "image", "rowModel", "baseAuthorization", "baseInputs",
                           "originalCid", "authorityProfile", "wrapper", "docker", "systemctl"}
           and site["schema"] == ROW_SITE and site["image"] == model["targetImage"]
           and (not active or (row_profile(cfg, check) == model["after"]
+                               and cfg["semantic"].get("discoveryDrain") == model["discoveryDrain"]
                                and cfg["semantic"].get("ontopia") == model.get("ontopia")))
           and re.fullmatch("[0-9a-f]{64}", site["originalCid"]), ROW_DRIFT)
 
@@ -258,6 +292,7 @@ def check_activation(first, site, evidence, spec, state, check, safe):
     prior, model = first["rowModel"], site["rowModel"]
     row_commitment(prior, check)
     row_commitment(model, check)
+    check_drain_chain(prior, model, check)
     check(first["schema"] == ROW_SITE and prior["roles"] == STEP_A and model["roles"] == STEP_B
           and prior["forward"] == model["origin"]
           and prior["targetImage"] == model["sourceImage"] == first["image"]
@@ -546,6 +581,12 @@ def verify_a_retries(issuing, closed, closing, stage, plan, run, document, check
         current = child
 
 
+def check_drain_chain(prior, model, check):
+    a, b = prior["discoveryDrain"], model["discoveryDrain"]
+    check(a["targetDigest"] == b["sourceDigest"]
+          and all(a[k] == b[k] for k in ("operationsTenant", "v33Sha256", "v33Checksum")), HISTORY)
+
+
 def verify_activation_source(site, authorization_hash, document, check):
     """Both B roles use the pinned A run, even after completed-forward advances to B."""
     model, pin = site["rowModel"], site["closedA"]
@@ -555,6 +596,7 @@ def verify_activation_source(site, authorization_hash, document, check):
                                         authorization_hash, model["origin"], document, check, require_a=True)
     prior = plan["rowModel"]
     row_commitment(prior, check)
+    check_drain_chain(prior, model, check)
     check(plan["head"] == prior["origin"] and prior["forward"] == model["origin"]
           and plan["old"] != site["originalCid"] == stage["cid"]
           and stage["profile"]["image"] == prior["targetImage"] == model["sourceImage"]
@@ -606,9 +648,30 @@ ROW_PREREQUISITES = {
 }
 
 
-def row_prerequisites(role, *, preparing=False, installed=False):
+def drained_file(role):
+    return "drained-" + role + ".json"
+
+
+def check_drained(proof, role, model, site_hash, check):
+    drain = model["discoveryDrain"]
+    source = "source" if role == model["roles"]["forward"] else "target"
+    check(type(proof) is dict and proof.keys() == {"role", "siteSha256", "state", "generation",
+          "configurationDigest", "urgent", "observedAtNs", "decision", "run"}
+          and type(proof["run"]) is str and re.fullmatch("[1-9][0-9]{0,20}", proof["run"])
+          and proof["role"] == role and proof["siteSha256"] == site_hash
+          and proof["state"] == "DRAINED" and type(proof["urgent"]) is bool
+          and (not proof["urgent"] or role == STEP_A["return"])
+          and type(proof["generation"]) is int and 0 <= proof["generation"] < 2**63 - 1
+          and type(proof["observedAtNs"]) is int and proof["observedAtNs"] > 0
+          and evidence_digest(proof["decision"])
+          and proof["configurationDigest"] == drain[source + "Digest"], ROW_DRIFT)
+
+
+def row_prerequisites(role, *, preparing=False, installed=False, drained=False):
     """Journal names repeat per run. Retry links exist only for actual start retries."""
     required = ROW_PREREQUISITES[role]
+    if drained:
+        required = required | {drained_file(role)}
     if installed and role == STEP_A["forward"]:
         required = required | {"completed-forward", "closed-forward"}
     return required - {"origin.json"} if preparing else required
@@ -636,7 +699,7 @@ def check_row_index(index, check):
 
 
 def verify_row_transition(role, site, binding, install, check, *, head, sequence,
-                          preparing=False, hashes=None, installed=None, archive=None):
+                          preparing=False, hashes=None, installed=None, archive=None, drained=False):
     """Common admission for A2 plan/pre-stop and book prepare/plan/apply."""
     model = site["rowModel"]
     row_commitment(model, check)
@@ -651,7 +714,7 @@ def verify_row_transition(role, site, binding, install, check, *, head, sequence
         expected = origin if head == origin else model["return"]
     check((forward and sequence == origin) if preparing else sequence in (None, expected), ROW_DRIFT)
 
-    required = row_prerequisites(role, preparing=preparing, installed=installed is not None)
+    required = row_prerequisites(role, preparing=preparing, installed=installed is not None, drained=drained)
     seen = set()
 
     def read(path, limit=131072, *, name=None, pin=None):
@@ -715,6 +778,8 @@ def verify_row_transition(role, site, binding, install, check, *, head, sequence
                   and Path(site["closedA"]["path"]).parent.parent == state, ROW_DRIFT)
 
     home = Path(site["custody"])
+    if drained:
+        check_drained(document(home / drained_file(role)), role, model, binding["sha256"], check)
     activate = "ontopia-manifest.json" in required
     manifest = read(home / "ontopia-manifest.json", 8388608) if activate else None
     qualification(read(home / "qualification.json", 8388608), model, check, manifest=manifest)
@@ -748,6 +813,9 @@ def validate(cfg, roles, last, stamps, families, manifests, check, safe, book_fi
     row_steps = {int(k): b["rowRoles"] for k, b in releases.items() if isinstance(b, dict) and "rowRoles" in b}
     check(bool(row_steps) == ("rowModel" in semantic), ROW_DRIFT)
     if row_steps:
+        db = cfg.get("semanticDatabase")
+        check(isinstance(db, dict) and db.get("schema") == "ouf_sem"
+              and db.get("user") != cfg["queue"]["role"], "SEMANTIC_DATABASE_PROFILE_REQUIRED")
         first = min(row_steps)
         check(row_steps in ({first: STEP_A}, {first: STEP_A, first + 1: STEP_B})
               and row_steps.keys() <= retired.keys() and max(row_steps) == max(map(int, releases)), ROW_DRIFT)

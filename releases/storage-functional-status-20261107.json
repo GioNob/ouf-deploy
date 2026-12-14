@@ -5,6 +5,18 @@
   "ownerDirection": "MAKE_SEAWEEDFS_WORK_THEN_REPEATABLE_E2E_INDUSTRIALIZE_LATER",
   "document": "docs/OUF_STORAGE_MINIPET.md",
   "status": "F1_PASS_WIDE_COMPONENTS_READY_DISCOVERY_ACTIVATION_PENDING",
+  "semanticT2D141": {
+    "dateLocal": "2026-12-14",
+    "status": "OFFLINE_ONLY",
+    "document": "docs/design/SEMANTIC_ROW_MODEL_SWITCHES.md",
+    "extends": "semanticT2D140",
+    "requiredSchema": "V33__discovery_frame.sql",
+    "roles": ["forward-A", "return-A-to-85", "forward-B", "return-B-to-A"],
+    "requiredTimeout": "semantic.discoveryDrain.maxSeconds",
+    "drainedChecks": ["beforeStop", "beforeWorkerAdmissionSameGeneration"],
+    "legacyTarget": "LEGACY",
+    "pending": ["drainIntegration", "urgentReturnIntegration", "D-080-A", "D-080-B", "review", "D-072"]
+  },
   "semanticT2D140": {
     "dateLocal": "2026-12-14",
     "status": "OFFLINE_ONLY",

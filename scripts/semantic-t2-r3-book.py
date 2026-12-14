@@ -449,7 +449,8 @@ def command(args):
         index, raw_base, settings = verify_row_transition(
             model['roles']['return' if returning else 'forward'], site, {'path': args.site, 'sha256': args.site_sha256},
             None, C.require, head=model['forward'] if returning else model['origin'],
-            sequence=args.sequence, preparing=args.operation == 'prepare', hashes=reader.hashes)
+            sequence=args.sequence, preparing=args.operation == 'prepare', hashes=reader.hashes,
+            drained=args.operation != 'prepare')
     else:
         index = C.document(reader.bound(site['baseInputs']))
         C.require(index.keys() == {'schema', 'files', 'sources'}
