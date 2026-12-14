@@ -179,6 +179,18 @@ class R3Runbooks(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertEqual(hashlib.sha256(blob("HEAD", path)).hexdigest(), digest)
 
+    def test_semantic_t2_forward_a_and_return_to_85_match_reviewed_wrappers(self):
+        source = "0ea7e86d1e13dbe67f3734f7a06224ec6ecce205"
+        manifest = "4cb315149d2141407cc14f6a3b23a0853724152576ca18221823da636a7b54cc"
+        template = blob(source, "ops/vps/r3-semantic-t2.sh.in").decode("ascii")
+        pin = runpy.run_path(str(ROOT / "scripts/pin-semantic-t2-a2.py"))
+        for sequence in (46, 47):
+            for operation in ("issue", "upgrade"):
+                path = RUNBOOK_DIR / f"r3-{operation}-v{sequence}.sh"
+                with self.subTest(wrapper=path.name):
+                    expected = pin["release_wrapper"](template, source, manifest, operation, sequence)
+                    self.assertEqual(path.read_bytes(), expected)
+
     def test_d115_template_pins_its_own_candidate(self):
         stage = runpy.run_path(str(ROOT / "scripts/stage-r3-v40-adapter-controllers.py"))
         candidates = stage["candidate_sources"]()
