@@ -79,6 +79,10 @@ def read(name):
 
 def record(name, value, directory=None):
     # Reserve once, sync before the next effect. Even a torn file blocks replay.
+    # A record attests every earlier effect (clone, checkout, SSH host keys from
+    # cloud-init, runtime files): make them all durable first, or a forced reset
+    # can leave a valid record over empty files (banco 15/12, R1 and R2).
+    os.sync()
     directory = directory or ROOT
     with (directory / name).open("xb") as stream:
         stream.write(canonical(value))

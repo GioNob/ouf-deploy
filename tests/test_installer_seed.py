@@ -953,6 +953,7 @@ class Guest(unittest.TestCase):
         self.enterContext(patch.object(guest, "generation", return_value="a"*32))
         self.enterContext(patch.object(guest, "trusted"))
         self.enterContext(patch.object(guest, "sync_directory"))
+        self.syncs = self.enterContext(patch.object(guest.os, "sync", create=True))
         self.a2_root = Path(self.plan["root"]["path"])
         self.closure = root / "a2" / "a2-initial-00000001.closed.json"
         self.closure.parent.mkdir()
@@ -989,6 +990,18 @@ class Guest(unittest.TestCase):
         with self.assertRaisesRegex(guest.Held, "^SEED_INCOMPLETE$"):
             guest.execute("boot")
         self.prepare.assert_called_once()
+
+    def test_record_makes_earlier_effects_durable_first(self):
+        # Banco 15/12 R1/R2: a forced reset left a valid plan over a zero-byte clone.
+        order = []
+        self.syncs.side_effect = lambda: order.append("sync")
+        real = Path.open
+        def opened(path, *args, **kwargs):
+            order.append("open " + path.name)
+            return real(path, *args, **kwargs)
+        with patch.object(Path, "open", opened):
+            guest.record("probe.json", {"a": 1})
+        self.assertEqual(order[:2], ["sync", "open probe.json"])
 
     def test_damaged_binary_before_boot_record(self):
         self.binaries[0].write_bytes(b"")
