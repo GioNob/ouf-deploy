@@ -503,7 +503,7 @@ def main(argv=None) -> None:
     cli.add_argument("--resume-plan-sha256")
     args = cli.parse_args(argv)
     if args.resume_plan_sha256 is not None:
-        check(args.profile_kind == "promotion" and args.operation == "site-networks"
+        check(args.profile_kind == "promotion" and args.operation in ("site-networks", "site-pki")
               and re.fullmatch(r"[0-9a-f]{64}", args.resume_plan_sha256), "INSTALL_ARGUMENTS_REQUIRED")
     check(args.mode == "plan" or re.fullmatch(r"[0-9a-f]{64}", args.plan_sha256 or ""), "INSTALL_PLAN_SHA256_REQUIRED")
     check(sys.flags.isolated and hasattr(os, "geteuid") and os.geteuid() == 0, "ROOT_ISOLATED_REQUIRED")
@@ -520,17 +520,22 @@ def main(argv=None) -> None:
             helper["validate"](cfg)
             check(Path(cfg["paths"]["rootClone"]) == REPO, "CHECKOUT_PATH_DRIFT")
             owner = helper["promotion"](cfg)
-            if args.operation == "site-networks":
+            if args.operation in ("site-networks", "site-pki"):
                 # Only a promoted local inventory can enter the creator.
                 journal, seed, reviews = owner.base(ROOT, ENTRY, RULE, cfg, source)
-                manifest, _ = owner.history(ROOT, journal, cfg, seed, reviews)
+                capabilities, _ = owner.history(ROOT, journal, cfg, seed, reviews)
                 check(args.target_id == cfg["hostId"] and any(
                     grant["operation"] == "host-inventory" and grant["targetId"] == args.target_id
-                    for grant in manifest["grants"]), "PROMOTION_SCOPE")
+                    for grant in capabilities["grants"]), "PROMOTION_SCOPE")
                 module = types.ModuleType("a2_site_networks")
                 module.promotion = owner
                 exec(compile(helper["pinned_blob"](cfg, "site_networks"), "site_networks.py", "exec"),
                      vars(module))
+                if args.operation == "site-pki":
+                    pki = types.ModuleType("a2_site_pki")
+                    pki.networks = module
+                    exec(compile(helper["pinned_blob"](cfg, "site_pki"), "site_pki.py", "exec"), vars(pki))
+                    module = pki
                 owner = module
             return owner.run(types.SimpleNamespace(**globals()), args, source, cfg)
     check(args.operation is None and args.target_id is None, "INSTALL_ARGUMENTS_REQUIRED")

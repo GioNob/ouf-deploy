@@ -252,3 +252,21 @@ l'impronta della testa anche fuori dall'host. Nessuna modifica SQL.
 
 Le prove di `test_site_networks.py` usano dati sintetici. Il ripristino
 dei contenuti e la qualifica degli host restano prove di banco.
+
+## Prima emissione TLS per host · passo 11
+
+Il [contratto operativo](../tools/cert_autorenew/README.md#prima-emissione-per-host-con-a2)
+usa le custodie di 09 e 10. Catture private cifrate secondo D-066,
+con chiave di recupero separata, scrittori e dispatch sospesi e impronte
+esterne. Ripristinare prima in isolamento. Nessuna modifica SQL.
+
+| Tipo e responsabile | Contenuto e segreti | Cattura | Ripristino e prova |
+|---|---|---|---|
+| Mandato e binding del custode PKI | Riferimenti, impronte, CA e leaf remoti pubblici, strumenti Java, identità, review e vincolo alla ricevuta di rete. Nessuna chiave privata. | Conservare originali, profilo, distinta, bytecode e impronte autorizzate con le prove del job. | Confrontare con seed, mandato corrente e ricevute degli owner. Provare CA estranea, identità mutata e diniego su review fuori custodia. |
+| Connettore Unix del firmatario | Binding root locale, CSR e risposta pubblica. Chiave CA segreta solo in custodia del firmatario. | Conservare politica, riferimento CA ed evidenza della firma. Escludere socket e chiave dalle copie A2. Recupero della CA affidato al custode emittente. | Ripristinare il binding sotto la stessa autorità, controllare peer e diritti e confrontare CA e risposta con una richiesta sintetica autorizzata. Non ritrasmettere richieste incerte. |
+| Lotto locale del servizio, gestito da A2 | Alberi di preparazione e pubblicazione, coppia TLS **segreta** per listener, CA pubblica e binding ro. | Copia coerente cifrata del lotto e degli eventuali parziali per host, con proprietari, modi e identità. Escludere chiavi da ricevute e log. | Ripristinare in area separata, verificare chiave pubblica, SAN, uso, scadenze e permessi. Provare diniego della coppia errata e pubblicazione interrotta. Nuove identità richiedono piano separato. |
+| Trust store e binding dei client locali | CA PEM e PKCS12 di soli certificati pubblici. Nessun segreto. Responsabile del client con A2. | Conservare file, metadati, inventario degli anchor e digest del lotto per istanza. | Rileggere permessi e anchor. Verificare catena, nome e impronta dal client, anche Java. Provare il diniego su nome diverso. |
+| Journal C6 del responsabile A2 | Intenti, sigillo di staging, ricevute e collegamenti alle review. Solo impronte pubbliche ed esiti per TLS. | Acquisire in ordine i record privati 0600, anche incompleti, con la testa esterna e lo stato delle directory. | Riconciliare la catena con la generazione riletta. Provare perdita della chiusura, nuova review, assenza di doppia firma o pubblicazione e secondo passaggio conforme. |
+
+Le prove locali in `test_site_pki.py` non certificano la custodia operativa,
+il recupero sul banco o la chiusura di PET-authorization-033.

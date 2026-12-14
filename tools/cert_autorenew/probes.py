@@ -177,3 +177,35 @@ def accept(ctx, ca, leaf, opaque, use_jvm=False, after_restart=False):
         if not await_startup(ctx, row["label"], checks):
             return False
     return True
+
+
+def initial_peer(address, port, name, ca, protocol, expected):
+    """Client-host check before the renewal owner has a container PID."""
+    from ipaddress import ip_address
+
+    endpoint = f"[{address}]:{port}" if ip_address(address).version == 6 else f"{address}:{port}"
+    try:
+        ip_address(name)
+        verify = ("-verify_ip", name)
+    except ValueError:
+        verify = ("-servername", name, "-verify_hostname", name)
+    need(protocol in ("postgresql", "https"), "TLS_PROTOCOL")
+    start = ("-starttls", "postgres") if protocol == "postgresql" else ()
+    peer = run("TLS_HANDSHAKE", binary("/usr/bin/openssl"), "s_client", *start,
+               "-connect", endpoint, *verify, "-verify_return_error", "-showcerts",
+               "-CAfile", ca, *NO_DEFAULT_CA, timeout=12)
+    need(fingerprint(peer.stdout) == expected, "TLS_LEAF_FINGERPRINT")
+
+
+def initial_java_peer(java, code, store, address, port, name, expected):
+    """Check the client-host store with the pinned JSSE probe before container startup."""
+    from java_tls import verify_probe
+
+    verify_probe(code)
+    peer = run("JSSE_HANDSHAKE", binary(java), "-XX:-UsePerfData",
+               "-Djavax.net.ssl.trustStore=" + str(store),
+               "-Djavax.net.ssl.trustStoreType=PKCS12",
+               "-Djavax.net.ssl.trustStorePassword=changeit",  # public-only store convention
+               "-cp", code, "TlsProbe", "self", store, "PKCS12", name, str(port), address,
+               timeout=20)
+    need(peer.stdout.decode("ascii").strip() == expected, "TLS_LEAF_FINGERPRINT")
