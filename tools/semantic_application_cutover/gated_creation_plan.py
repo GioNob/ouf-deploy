@@ -7,9 +7,22 @@ needs fresh private plan/HUMAN/source authority; old intake59… is not reused.
 import copy,re
 from transition_journal import digest,require
 
-GATE='OUF_APPLICATION_GATE=0; trap "OUF_APPLICATION_GATE=1" USR1; while [ "$OUF_APPLICATION_GATE" = 0 ]; do sleep 1 & wait "$!"; done; exec "$@"'
+# Plain shell assignments retain the export attribute of inherited variables.
+# Keep the deployed shell bytes and the calculator projection on one source.
+USR1_ASSIGNMENTS = {"OUF_APPLICATION_GATE": "1"}
+_release = "; ".join(f"{key}={value}" for key, value in USR1_ASSIGNMENTS.items())
+_exec = 'exec "$@"'
+GATE=f'OUF_APPLICATION_GATE=0; trap "{_release}" USR1; while [ "$OUF_APPLICATION_GATE" = 0 ]; do sleep 1 & wait "$!"; done; {_exec}'
 ENTRY=['/bin/sh','-c',GATE,'ouf-gated-application']
+RELEASED_ENTRY = [*ENTRY[:2], _exec, ENTRY[3]]
 PROFILE='ouf.semantic-preapplication-gate.v2'
+
+def released_environment(env):
+    result = []
+    for entry in env:
+        key, _, value = entry.partition("=")
+        result.append(key + "=" + USR1_ASSIGNMENTS.get(key, value))
+    return result
 
 def compile_gate(parent_request,parent_request_hash,image_configuration):
     require(type(parent_request) is dict and digest(parent_request)==parent_request_hash,'EXACT_PARENT_CREATION_REQUEST_REQUIRED')

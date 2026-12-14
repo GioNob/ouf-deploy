@@ -385,7 +385,7 @@ class Cutover:
         permit(rows, self.req["queue"], rows)
         frame = {k: first[k] for k in ("old", "original", "networks", "template", "head", "authority", "installed")}
         frame.update({k: first[k] for k in ("originalNetworkingConfig", "semanticDns") if k in first})
-        extra = ("rowModel", "rowDatabase", "rowSiteSha256") + (("successorImage", "predecessorImage") if self.forward else ())
+        extra = ("rowModel", "rowDatabase", "rowSiteSha256", "discoveryCalculations") + (("successorImage", "predecessorImage") if self.forward else ())
         frame.update({key: first[key] for key in extra if key in first})
         sequence = version + 1 if self.forward else version
         for op in ("start", "probe", *(("issue", "upgrade") if self.forward else ())):
@@ -850,6 +850,7 @@ class Cutover:
                 frame["request"], frame["target"] = self.prepare_image(old, profile, image)
                 if model is not None:
                     need(frame["request"] == request and frame["target"] == target, ROW_DRIFT)
+                    frame["discoveryCalculations"] = discovery.reviewed_calculations(self.cfg, frame)
         else:
             need((self.root / "forward").is_file() or (self.root / "completed-forward").is_file(), "ACTIVE_FORWARD_REQUIRED")
             first = self.original()
@@ -867,7 +868,7 @@ class Cutover:
                      "source": source, "previous": allocated_profile(first, source), "target": first["original"]}
             if "rowModel" in first:
                 check_row_transition(self, first["rowModel"], first["old"], version)
-                frame.update({k: first[k] for k in ("rowModel", "rowDatabase", "rowSiteSha256")})
+                frame.update({k: first[k] for k in ("rowModel", "rowDatabase", "rowSiteSha256", "discoveryCalculations")})
                 database.verify(database.Database(self.cfg), first["rowDatabase"])
             frame["forwardOwner"] = self.pointer("forward")
             if quota_return is not None:
@@ -3341,7 +3342,10 @@ def verify_gate_release(self, plan, deadline, stage):
     permit(self.queue.snapshot(deadline=deadline), self.req["queue"], required_queue(plan))
     if "rowModel" in plan:
         verify_row_request(self, plan)
-        discovery.Drain(self, plan).activate(stage["discoveryDrained"], deadline)
+        drain = discovery.Drain(self, plan)
+        cid = stage["cid"]
+        discovery.verify_materials(plan, drain.target, self.engine.inspect(cid), cid, pid=stage["generation"]["pid"])
+        drain.activate(stage["discoveryDrained"], deadline)
 
 
 def check_retention(self, plan):
@@ -3374,7 +3378,6 @@ def check_row_transition(self, model, old, head, sequence=None, *, site=None, ar
 
 def public_row_model(model, direction):
     public = {**model, "direction": direction, "role": model["roles"][direction]}
-    public["discoveryDrain"] = {k: v for k, v in model["discoveryDrain"].items() if not k.endswith("Host")}
     if "ontopia" in model:
         public["ontopia"] = {"manifestSha256": model["ontopia"]["manifestSha256"]}
     return public
@@ -3402,7 +3405,9 @@ def check_predecessor_inventory(cfg, spec, model, prior):
 def drain_before_stop(self, plan, version, sup):
     check_row_transition(self, plan["rowModel"], plan["old"], version, plan["sequence"])
     verify_row_request(self, plan)
-    discovery.Drain(self, plan).outgoing()
+    drain = discovery.Drain(self, plan)
+    discovery.verify_materials(plan, drain.source, self.engine.inspect(plan["source"]), plan["source"])
+    drain.outgoing()
     # Draining may outlive the queue snapshot, installed evidence or source epoch.
     permit(self.queue.snapshot(), self.req["queue"], required_queue(plan))
     verify_row_database(self, plan)

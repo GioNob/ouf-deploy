@@ -1715,3 +1715,47 @@ per andata A e ritorno 47. A2 applica la [conferma V33](design/SEMANTIC_ROW_MODE
 nella transazione di apertura. Conservati doppio GET, stop della coorte,
 gate e attivazione prima del segnale. La prova D-080 con poller separato
 resta distinta. Nessuna prova su PostgreSQL o sul sito.
+
+## 14 dicembre 2026 · Task 91 · D-144
+
+Aggiornato il [contratto D-141](design/SEMANTIC_ROW_MODEL_SWITCHES.md#stato-sql-e-digest-locale-d-144).
+A2 osserva la vista V33 e vincola i digest locali del piano alle classi #88
+e ai materiali dei due lati. La fixture D-080 confronta la prova SQL e il
+calcolo con le osservazioni HTTP. Prove locali simulate. Restano qualifica
+hosted, transazione PostgreSQL reale, kit 46 e sito. Nessun effetto runtime.
+
+## 14 dicembre 2026 · Task 91 · Correzione della review D-144
+
+A2 trasferisce l'ENV intero e tutti i mount al calcolatore e confronta
+l'inspect prima dello START. Il gate confronta anche gli alberi montati
+attraverso la radice del processo. In A i pin distinguono le immagini e
+la proiezione su #88 deve coincidere. Aggiunte regressioni per profilo
+Spring, placeholder nell'argfile e deriva di una variabile arbitraria.
+Prove offline. D-080 hosted e verifica sul sito ancora da eseguire.
+
+## 14 dicembre 2026 · Task 91-b · ENV dopo USR1 e placeholder Spring
+
+La trap e il calcolatore condividono le assegnazioni di rilascio. Il piano
+verifica i riferimenti all'ENV anche nei default annidati e nelle sorgenti
+caricate da Spring sulle due immagini. Il gate ricontrolla gli input
+vincolati dal piano. D-080 aggiunge una prova di rifiuto sul profilo attivo
+e conserva il confronto col GET dello stesso CID e col digest storico di A.
+Verifiche locali soltanto. Restano la prova hosted e i nuovi pin del sito.
+
+## 14 dicembre 2026 · Task 91-c · Placeholder e SpEL
+
+Il controllo Python ammette gli YAML originali #85 e #88 con password e
+`spring.application.name` nel configtree e gli undici default del modello
+assenti dall'ENV. D-080 confronta la regola Python e Java sul profilo
+attivo, incluso il rifiuto di SpEL, e applica l'ammissione A2 agli ENV
+dei controlli. Verifica Java e Docker ancora da eseguire in CI hosted.
+
+## 15 dicembre 2026 · Task 91-d · Configurazione attiva e ordine ENV
+
+Il controllo Python ammette gli YAML originali #85 e #88 con la sola
+password nel configtree. D-080 verifica i medesimi casi con Boot.
+Il [run 88b](https://github.com/GioNob/ouf-deploy/actions/runs/49414332687)
+si è fermato al confronto ENV. La CLI Docker 29.5.3 locale ha inviato
+ordini diversi a parità di chiavi. La fixture usa la CREATE Engine per B
+e verifica la lista completa contro A2. Restano da provare in CI la
+compilazione Java e le transizioni con i CID reali.

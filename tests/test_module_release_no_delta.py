@@ -149,6 +149,14 @@ A2_JOINT_SOURCE_PATHS = frozenset({
     "tools/privileged_executor/pipeline.py",
 })
 
+# D-144, task 91 (review-gpt-91 … 91-y APPROVATO): drain from SQL and the #88 digest
+# calculator move the reviewed baseline of these files to the approved head.
+D144_SOURCE_REFERENCE = "36fb31d0baf3a1841d0ac562893264c055d43caa"
+D144_SOURCE_PATHS = frozenset({
+    "tools/privileged_executor/pipeline.py",
+    "tools/semantic_application_cutover/gated_creation_plan.py",
+})
+
 
 def installer_plan(root, profile, fail_read=0):
     # Supply private, root-owned metadata for the temporary profile on unprivileged hosts.
@@ -762,6 +770,7 @@ class NoDeltaParity(unittest.TestCase):
         references.update(dict.fromkeys(RUNNER_SOURCE_PATHS, RUNNER_SOURCE_REFERENCE))
         references.update(dict.fromkeys(INSTALLER_09_SOURCE_PATHS, INSTALLER_09_SOURCE_REFERENCE))
         references.update(dict.fromkeys(A2_JOINT_SOURCE_PATHS, A2_JOINT_SOURCE_REFERENCE))
+        references.update(dict.fromkeys(D144_SOURCE_PATHS, D144_SOURCE_REFERENCE))
         paths.update(references)
         checks = {(path, references.get(path, T2_SOURCE_REFERENCE)) for path in paths}
         for path, reference in sorted(checks):

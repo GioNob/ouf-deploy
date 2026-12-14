@@ -1,27 +1,324 @@
 """D-141. A2 confirms an already quiet frame. Only Semantic reconciles unfinished work."""
 from enum import Enum, auto
 import hashlib
-import http.client
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
+import shlex
+import stat
+import subprocess
 import time
 
+from gated_creation_plan import ENTRY, RELEASED_ENTRY, released_environment
 from mandate import Held, digest, need
+from module_release.contract import Held as EngineHeld
+from module_release.docker import Docker
 import semantic_database as database
-from semantic_t2_install_books import (STEP_A, check_drain_observation, drain_profile, drained_file,
-                                       evidence_digest, row_bytes, unique)
+from semantic_t2_install_books import (STEP_A, channel_source, check_configtree, check_drain_observation, check_java_keys,
+                                       drain_profile, drained_file, evidence_digest, row_bytes, unique)
 from store import read, save
 
 
 HELD = "SEMANTIC_DISCOVERY_DRAIN_HELD"
 URGENT = "SEMANTIC_DISCOVERY_URGENT_RETURN_REQUIRED"
 GENERATION = "SEMANTIC_DISCOVERY_GENERATION_DRIFT"
-PATH = "/api/semantic/v1/operations/discovery/drain"
 
 
 BEGIN_FILES = {"discovery-begin.claim", "discovery-begin.receipt"}
+
+
+MATERIALS = "SEMANTIC_DISCOVERY_MATERIALS_DRIFT"
+CALCULATOR = "SEMANTIC_DISCOVERY_CALCULATION_HELD"
+HARNESS = "discovery-digest.jar"
+INPUT_POLICY = "ouf.discovery.placeholders.v3"
+RESERVED = ("java.", "jdk.", "sun.", "user.", "os.", "file.", "line.", "path.", "loader.", "spring.boot.loader.")
+ENV_REFERENCE = re.compile(r"([A-Za-z_][A-Za-z0-9_.-]*)(?=[:}])")
+
+
+def material_check(condition, _code):
+    need(condition, MATERIALS)
+
+
+def check_placeholders(value, names, properties, *, pending=None):
+    """D-144, Vincolo del sito. Check even unused defaults before resolution."""
+    need("#{" not in value, MATERIALS)
+    for start in re.finditer(r"\$\{", value):
+        key = ENV_REFERENCE.match(value, start.end())
+        need(key and value.find("}", key.end()) >= 0, MATERIALS)
+        name = key[1]
+        if "." in name:
+            need(not name.startswith(RESERVED) and name not in properties, MATERIALS)
+            if name not in names:
+                # Only Boot can select active documents inside the pinned image.
+                need(pending is not None, MATERIALS)
+                pending.add(name)
+        else:
+            need(name in names or name not in properties, MATERIALS)
+
+
+def calculator_command(inputs_only):
+    return ["-XX:MaxRAMPercentage=75", "-Dloader.path=/" + HARNESS,
+            "-Dloader.main=it.comune.trieste.ouf.semantic.adapters.discovery.DiscoveryDigest"
+            + ("$Inputs" if inputs_only else ""),
+            "-cp", "/app/application.jar", "org.springframework.boot.loader.launch.PropertiesLauncher"]
+
+
+def check_inputs(config, env, mounts, *, pending=None):
+    entries = dict(entry.split("=", 1) for entry in env)
+    # A dotted ENV key is never a configuration definition.
+    names = {key for key in entries if "." not in key}
+    tree = None
+    if "SPRING_CONFIG_IMPORT" in entries:
+        tree = channel_source(entries["SPRING_CONFIG_IMPORT"], True, mounts, material_check)
+        check_configtree(tree, material_check, names=names)
+    # Collect the entire -D namespace first, including definitions after a reference.
+    options = (config.get("Entrypoint") or []) + (config.get("Cmd") or []) + calculator_command(False)
+    properties = set()
+    decoded = []
+
+    def remember(key, value):
+        properties.add(key)
+        decoded.append(value)
+
+    for key in ("JDK_JAVA_OPTIONS", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS"):
+        value = entries.get(key, "")
+        try:
+            options.extend(shlex.split(value))
+        except ValueError:
+            raise Held(MATERIALS) from None
+    for token in options:
+        if token.startswith("@"):
+            path = channel_source(token, False, mounts, material_check)
+            check_java_keys(path, material_check, inspect_property=remember)
+        elif token.startswith("-D"):
+            properties.add(token[2:].partition("=")[0])
+    for value in [*env, *options, *names, *decoded]:
+        check_placeholders(value, names, properties, pending=pending)
+    return tree, names, properties
+
+
+def content_identity(path, *, tree=None, tree_names=None, properties=None, pending=None):
+    """Fingerprint a regular file or a complete tree, without following links."""
+    before = path.lstat()
+    if stat.S_ISDIR(before.st_mode):
+        result = digest({child.name: content_identity(child, tree=tree, tree_names=tree_names,
+                                                      properties=properties, pending=pending)
+                         for child in sorted(path.iterdir())})
+    else:
+        need(stat.S_ISREG(before.st_mode), MATERIALS)
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        with os.fdopen(os.open(path, flags), "rb") as stream:
+            need(os.path.samestat(before, os.fstat(stream.fileno())), MATERIALS)
+            if tree is None or tree not in path.parents:
+                result = hashlib.file_digest(stream, "sha256").hexdigest()
+            else:
+                data = stream.read()
+                check_placeholders(data.decode("utf-8", "surrogateescape"), tree_names, properties, pending=pending)
+                result = hashlib.sha256(data).hexdigest()
+    after = path.lstat()
+    need(os.path.samestat(before, after) and before.st_ctime_ns == after.st_ctime_ns
+         and before.st_mtime_ns == after.st_mtime_ns and before.st_size == after.st_size, MATERIALS)
+    return digest([before.st_mode, before.st_uid, before.st_gid, result])
+
+
+def configuration_frame(config, mounts, image):
+    return checked_configuration(config, mounts, image)[0]
+
+
+def checked_configuration(config, mounts, image, *, pending=None):
+    """The same complete Docker inputs for review, calculation and the incoming gate."""
+    env = config["Env"]
+    names = set()
+    for entry in env:
+        name, sep, _ = entry.partition("=")
+        need(name and sep and name not in names and "\0" not in entry, MATERIALS)
+        names.add(name)
+    need(PurePosixPath(config["WorkingDir"]).is_absolute() and config["User"], MATERIALS)
+    destinations = set()
+    for mount in mounts:
+        dest = PurePosixPath(mount["Destination"])
+        source = Path(mount["Source"])
+        need(dest.root == "/" and str(dest) == mount["Destination"] and ".." not in dest.parts
+             and dest not in destinations and source.is_absolute() and ".." not in source.parts
+             and source.resolve(strict=True) == source and type(mount["RW"]) is bool
+             and mount["Type"] in ("bind", "volume"), MATERIALS)
+        # A mount cannot replace either executable or hide another reviewed tree.
+        for jar in (PurePosixPath("/app/application.jar"), PurePosixPath("/" + HARNESS)):
+            need(dest != jar and dest not in jar.parents and jar not in dest.parents, MATERIALS)
+        destinations.add(dest)
+    need(all(destinations.isdisjoint(dest.parents) for dest in destinations), MATERIALS)
+    effective = released_environment(env)
+    frame = dict(Image=image, Env=effective, WorkingDir=config["WorkingDir"], User=config["User"],
+                 Mounts=sorted(mounts, key=lambda mount: mount["Destination"]))
+    return frame, check_inputs(config, effective, mounts, pending=pending)
+
+
+def material_frame(config, mounts, image, harness_sha, *, root=None, pending=None):
+    frame, (tree, names, properties) = checked_configuration(config, mounts, image, pending=pending)
+    contents = {}
+    for mount in frame["Mounts"]:
+        dest = mount["Destination"]
+        source = Path(mount["Source"])
+        contents[dest] = content_identity(source, tree=tree, tree_names=names, properties=properties, pending=pending)
+        if root is not None:
+            # Docker inspect alone cannot detect an old inode retained by a bind.
+            live = root.joinpath(*PurePosixPath(dest).parts[1:])
+            need(content_identity(live) == contents[dest], MATERIALS)
+    return {"policy": INPUT_POLICY, "activeReferences": sorted(pending or ()),
+            "dockerEnv": list(config["Env"]), "frame": frame,
+            "entrypoint": config.get("Entrypoint"), "cmd": config.get("Cmd"),
+            "harnessSha256": harness_sha, "contents": contents}
+
+
+def materials(config, mounts, image, harness_sha, *, root=None):
+    return digest(material_frame(config, mounts, image, harness_sha, root=root, pending=set()))
+
+
+def readonly_mount(mount):
+    # Recreate named volumes by name, never populate them from the calculator image.
+    spec = dict(Type=mount["Type"], Source=mount["Source"], Target=mount["Destination"], ReadOnly=True)
+    if mount["Type"] == "volume":
+        spec.update(Source=mount["Name"], VolumeOptions={"NoCopy": True})
+    elif mount.get("Propagation"):
+        spec["BindOptions"] = {"Propagation": mount["Propagation"]}
+    return spec
+
+
+def calculator_request(runtime, harness, *, inputs_only=False, gated=False):
+    frame = dict(runtime)
+    jar = "/" + HARNESS
+    bindings = [readonly_mount(m) for m in frame.pop("Mounts")]
+    bindings.append(dict(Type="bind", Source=str(harness), Target=jar, ReadOnly=True))
+    # Engine JSON preserves even multiline ENV and never exposes it in argv.
+    # Use the image's own /bin/sh for gated launches (e.g. PWD and export
+    # handling). No wait or signal in the isolated calculator.
+    entry = [*RELEASED_ENTRY, "java"] if gated else ["java"]
+    return dict(frame, Entrypoint=entry, Cmd=calculator_command(inputs_only),
+        HostConfig=dict(NetworkMode="none", ReadonlyRootfs=True, CapDrop=["ALL"],
+                        SecurityOpt=["no-new-privileges"], LogConfig={"Type": "none"}, Mounts=bindings))
+
+
+def check_calculator(doc, request, runtime, harness):
+    """Compare CREATE's actual result directly with the reviewed inputs before START."""
+    cfg, host = doc["Config"], doc["HostConfig"]
+    need(doc["State"]["Status"] == "created" and cfg["Image"] == doc["Image"]
+         and cfg["Entrypoint"] == request["Entrypoint"] and cfg["Cmd"] == request["Cmd"]
+         and host["NetworkMode"] == "none" and host["ReadonlyRootfs"] is True
+         and host["CapDrop"] == ["ALL"] and not host.get("CapAdd") and not host["Privileged"]
+         and host["SecurityOpt"] == ["no-new-privileges"] and host["LogConfig"]["Type"] == "none",
+         CALCULATOR)
+    # Docker reports access separately as RW. Mode can be empty for API Mounts.
+    # Only the read-only harness may be added to the runtime mount set.
+    jar = dict(Type="bind", Source=str(harness), Destination="/" + HARNESS, RW=False, Propagation="rprivate")
+    expected = dict(runtime, Mounts=sorted([*runtime["Mounts"], jar], key=lambda m: m["Destination"]))
+    actual = dict(Image=doc["Image"], Env=cfg["Env"], WorkingDir=cfg["WorkingDir"], User=cfg["User"],
+                  Mounts=sorted(doc["Mounts"], key=lambda m: m["Destination"]))
+    need(all(m["RW"] is False and m.get("Mode", "") in ("", "ro") for m in actual["Mounts"]), CALCULATOR)
+    expected["Mounts"] = [dict(m, RW=False, Mode="ro") for m in expected["Mounts"]]
+    actual["Mounts"] = [dict(m, Mode="ro") for m in actual["Mounts"]]
+    need(actual == expected, CALCULATOR)
+
+
+def calculate(socket, image, harness, config, mounts, *, inputs_only=False, required=()):
+    """Only START the checked, local image ID. Attach without retaining Java logs."""
+    need(re.fullmatch(r"sha256:[0-9a-f]{64}", image) and harness.is_absolute(), CALCULATOR)
+    pending = set(required)
+    runtime, (_, names, properties) = checked_configuration(config, mounts, image, pending=pending)
+    request = calculator_request(runtime, harness, inputs_only=inputs_only, gated=config.get("Entrypoint") == ENTRY)
+    engine = Docker({"dockerSocket": socket})
+    try:
+        created = engine.api("POST", "/containers/create", request)
+        cid = created["Id"]
+        need(re.fullmatch("[0-9a-f]{64}", cid), CALCULATOR)
+        try:
+            doc = engine.inspect(cid)
+            need(doc["Id"] == cid and not created.get("Warnings"), CALCULATOR)
+            check_calculator(doc, request, runtime, harness)
+            result = subprocess.run(["/usr/bin/docker", "--host", "unix://" + socket, "start", "-a", cid],
+                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=90)
+        finally:
+            engine.api("DELETE", "/containers/" + cid + "?force=1&v=1")
+    except (EngineHeld, OSError, subprocess.TimeoutExpired, KeyError, TypeError, ValueError):
+        raise Held(CALCULATOR) from None
+    output = result.stdout.splitlines()
+    need(b"D144-DENIED" not in output, MATERIALS)
+    need(result.returncode == 0 and output.count(b"D144-CLOSED") == 1, CALCULATOR)
+    # Reject Docker additions, exports lost in the shell and runtime-only -D names.
+    supplied = {hashlib.sha256(name.encode()).hexdigest().encode() for name in names}
+    system = {hashlib.sha256(name.encode()).hexdigest().encode() for name in properties}
+    configured = set()
+    for line in output:
+        if line.startswith(b"D144-REF="):
+            need(line.removeprefix(b"D144-REF=") in supplied, MATERIALS)
+        if line.startswith(b"D144-DEFAULT="):
+            key = line.removeprefix(b"D144-DEFAULT=")
+            need(re.fullmatch(rb"[0-9a-f]{64}", key) and key not in supplied and key not in system, MATERIALS)
+        if line.startswith(b"D144-CONFIG="):
+            key = line.removeprefix(b"D144-CONFIG=")
+            need(re.fullmatch(rb"[0-9a-f]{64}", key) and key not in system, MATERIALS)
+            configured.add(key)
+    need(all(hashlib.sha256(name.encode()).hexdigest().encode() in configured for name in pending), MATERIALS)
+    lines = [line for line in output if line.startswith(b"D144=")]
+    if inputs_only:
+        need(not lines, CALCULATOR)
+        return
+    need(len(lines) == 1 and re.fullmatch(rb"D144=[0-9a-f]{64}", lines[0]), CALCULATOR)
+    return lines[0][5:].decode("ascii")
+
+
+def reviewed_calculations(cfg, frame):
+    model = frame["rowModel"]
+    profile = model["discoveryDrain"]
+    image = model["targetImage"]  # #88 also computes the local projection of #85
+    ci = frame["successorImage"]["ci"]
+    need(ci["pullRequest"] == 88 and ci["sourceCommit"] == "2f3c3a8187feb2ef8684a9899316082d991caef0"
+         and ci["imageId"] == image, CALCULATOR)
+    pin = profile["harnessSha256"]
+    site = cfg["semanticT2Base"]["releases"][str(model["origin"])]["site"]
+    harness = Path(site["path"]).with_name(HARNESS)
+    result = {}
+    mounts = frame["template"]["Mounts"]
+    try:
+        for side, config in (("source", frame["template"]["Config"]), ("target", frame["request"])):
+            runtime_image = model[side + "Image"]
+            need(config["Image"] == runtime_image, MATERIALS)
+            inputs = material_frame(config, mounts, runtime_image, pin, pending=set())
+            required = inputs["activeReferences"]
+            sha = digest(inputs)
+            need(sha == profile[side + "MaterialsSha256"], MATERIALS)
+            if side == "source" and model["roles"] == STEP_A:
+                # Only the image changes in A. The #85 projection must equal
+                # the entire #88 input commitment, even across two reads.
+                projected = dict(inputs, frame=dict(inputs["frame"], Image=image))
+                need(digest(projected) == profile["targetMaterialsSha256"], MATERIALS)
+            need(hashlib.sha256(row_bytes(harness, need, private=False)).hexdigest() == pin, CALCULATOR)
+            if runtime_image != image:
+                # The #88 projection cannot attest to the embedded #85 profile files.
+                calculate(cfg["socket"], runtime_image, harness, config, mounts, inputs_only=True, required=required)
+            local = calculate(cfg["socket"], image, harness, config, mounts, required=required)
+            need(local == profile[side + "Digest"], CALCULATOR)
+            need(sha == materials(config, mounts, runtime_image, pin)
+                 and hashlib.sha256(row_bytes(harness, need, private=False)).hexdigest() == pin, MATERIALS)
+            result[side] = {"localConfigurationDigest": local, "materialsSha256": sha}
+    except (OSError, KeyError, TypeError, ValueError, RuntimeError):
+        raise Held(MATERIALS) from None
+    return result
+
+
+def verify_materials(plan, side, doc, cid, *, pid=None):
+    model = plan["rowModel"]
+    profile = model["discoveryDrain"]
+    try:
+        need(doc["Id"] == cid and doc["Image"] == doc["Config"]["Image"] == model[side + "Image"], MATERIALS)
+        if pid is not None:
+            need(type(pid) is int and pid > 0 and doc["State"]["Pid"] == pid, MATERIALS)
+        root = Path("/proc") / str(pid) / "root" if pid is not None else None
+        sha = materials(doc["Config"], doc["Mounts"], doc["Image"], profile["harnessSha256"], root=root)
+        need(sha == profile[side + "MaterialsSha256"] == plan["discoveryCalculations"][side]["materialsSha256"],
+             MATERIALS)
+    except (OSError, KeyError, TypeError, ValueError, RuntimeError):
+        raise Held(MATERIALS) from None
 
 
 class State(Enum):
@@ -59,7 +356,7 @@ class History:
         direction = "forward" if "successorImage" in plan else "return"
         claim = {"initial": initial, "maxSeconds": self.model["discoveryDrain"]["maxSeconds"]}
         # Older BEGIN receipts recorded the intermediate state. Neither format
-        # proves DRAINED: that always requires the independent control reads.
+        # proves DRAINED: that always requires the independent SQL reads.
         receipt = run / "discovery-begin.receipt"
         committed = {"planSha256": digest(claim), "result": {"generation": initial["generation"], "action": "BEGIN"}}
         previous = {**committed, "result": {"generation": initial["generation"], "state": "DRAINING"}}
@@ -77,6 +374,7 @@ class History:
         check_drain_observation(failed, self.role, self.model, self.site, "DRAIN_FAILED", need)
         run = observation_run(self.root, failed)
         need(failed["decision"] == initial["decision"] and failed["generation"] == initial["generation"]
+             and failed["databaseConfigurationDigest"] == initial["databaseConfigurationDigest"]
              and read(run / "discovery-failed") == failed, HELD)
         return failed
 
@@ -105,10 +403,12 @@ class History:
         need(read(run / "discovery-outgoing") == proof, HELD)
         initial = self.origin() if self.begin.exists() else self.inherited()
         need(proof["generation"] == initial["generation"] and proof["decision"] == initial["decision"]
+             and proof["databaseConfigurationDigest"] == initial["databaseConfigurationDigest"]
              and proof["urgent"] == self.failure.exists(), HELD)
         if proof["urgent"]:
             urgent = read(run / "discovery-urgent")
-            need(urgent == self.authorization(initial, {k: urgent[k] for k in ("failedRun", "stopProofSha256")}), HELD)
+            receipt = {k: urgent[k] for k in ("failedRun", "stopProofSha256")}
+            need(urgent["event"] == proof["urgentEvent"] and urgent == self.authorization(initial, receipt), HELD)
         return initial
 
 
@@ -132,10 +432,9 @@ def stop_evidence(directory, plan):
 
 
 def frame_condition(initial):
-    source = initial["configurationDigest"]
-    need(evidence_digest(source), HELD)
-    legacy = ",'LEGACY'" if initial["role"] == STEP_A["forward"] else ""
-    return f"configuration_digest IN ('{source}'{legacy})"
+    source = initial["databaseConfigurationDigest"]
+    need(source == "LEGACY" or evidence_digest(source), HELD)
+    return f"configuration_digest='{source}'"
 
 
 def events(g, ref, urgent=None):
@@ -147,30 +446,22 @@ def events(g, ref, urgent=None):
     return exists("BEGIN", ref) + (" AND " + exists("URGENT", urgent) if urgent else "")
 
 
-def status(home, profile, side, deadline):
-    """Use only the private, rotating operations grant. No redirect, proxy or HTTP fallback."""
-    try:
-        grant = json.loads(row_bytes(home / "operations-token.json", need, limit=32768),
-                           object_pairs_hook=unique)
-        need(grant.keys() == {"tenant", "capability", "accessToken"}
-             and grant["tenant"] == profile["operationsTenant"]
-             and grant["capability"] == profile["capability"]
-             and re.fullmatch(r"[a-zA-Z0-9._~+/-]+=*", grant["accessToken"]), HELD)
-        conn = http.client.HTTPSConnection(profile[side + "Host"], timeout=database.observation_timeout(deadline))
-        try:
-            conn.request("GET", PATH, headers={"Authorization": "Bearer " + grant["accessToken"],
-                                              "Cache-Control": "no-cache", "Accept": "application/json"})
-            response = conn.getresponse()
-            cache = {v.strip().lower() for v in response.getheader("Cache-Control", "").split(",")}
-            need(response.status == 200 and "no-store" in cache
-                 and response.getheader("Content-Type", "").partition(";")[0] == "application/json", HELD)
-            raw = response.read(8193)
-            need(len(raw) <= 8192, HELD)
-            return json.loads(raw, object_pairs_hook=unique)
-        finally:
-            conn.close()
-    except (OSError, ValueError, TypeError, KeyError, AttributeError, http.client.HTTPException):
-        raise Held(HELD) from None
+def status(db, oid, deadline):
+    """One snapshot. Only V33 decides effective state, even when the poller has stopped."""
+    need(re.fullmatch("[0-9]+", oid), HELD)
+    return db.psql(f"""SELECT json_build_object(
+        'state',s.state,'generation',s.generation,'urgent',s.urgent,
+        'deadlineUs',(extract(epoch FROM s.deadline)*1000000)::bigint,
+        'databaseConfigurationDigest',f.configuration_digest,
+        'beginDecision',b.decision_ref,'urgentEvent',u.decision_ref)
+      FROM ouf_sem.discovery_drain_status s
+      JOIN ouf_sem.discovery_frame f ON f.generation=s.generation
+      LEFT JOIN ouf_sem.discovery_frame_event b ON b.generation=s.generation AND b.action='BEGIN'
+      LEFT JOIN ouf_sem.discovery_frame_event u ON u.generation=s.generation AND u.action='URGENT'
+     WHERE (SELECT oid::text FROM pg_database WHERE datname=current_database())='{oid}'
+       AND session_user=current_user
+       AND (s.state='ACTIVE' OR (b.deadline=s.deadline AND b.configuration_digest=f.configuration_digest));""",
+                   observe=True, deadline=deadline)
 
 
 def confirm_if_quiet(proof):
@@ -189,16 +480,24 @@ def confirm_if_quiet(proof):
 
 
 def command(db, oid, proof, argument, guard, *, activation=None, urgent_event=None):
-    """Fixed invoker SQL, no interpolation of HTTP text, host names or decision text."""
+    """Fixed invoker SQL. Only checked integers and digests enter the commands."""
     g, ref = proof["generation"], proof["decision"]
     need(type(g) is int and 0 <= g < 2**63 - 1 and evidence_digest(ref)
          and re.fullmatch("[0-9]+", oid), HELD)
+    locked = ""
     if activation is not None:
         need(evidence_digest(activation) and (argument == "LEGACY" or evidence_digest(argument)), HELD)
         call = f"activate_discovery_frame({g},'{argument}','{activation}')"
         urgent = "true" if proof["urgent"] else "false"
         need(proof["urgent"] == (urgent_event is not None), HELD)
-        condition = f"urgent={urgent} AND {events(g, ref, urgent_event)}"
+        limit = proof["deadlineUs"]
+        need(type(limit) is int and limit > 0 and proof["urgentEvent"] == urgent_event, HELD)
+        condition = f"urgent={urgent} AND {frame_condition(proof)}"
+        # Separate statement after FOR UPDATE for a fresh READ COMMITTED view.
+        locked = f"""IF NOT EXISTS (SELECT FROM ouf_sem.discovery_drain_status
+    WHERE generation={g} AND state='DRAINED' AND urgent={urgent}
+      AND (extract(epoch FROM deadline)*1000000)::bigint={limit}
+      AND {events(g, ref, urgent_event)}) THEN RAISE EXCEPTION 'drain drift'; END IF;"""
     else:
         need(type(argument) is int and 0 < argument < 2**31, HELD)
         call = f"begin_discovery_drain({g},{argument},'{ref}')"
@@ -212,6 +511,7 @@ DO $drain$ BEGIN
     OR session_user <> current_user THEN RAISE EXCEPTION 'database drift'; END IF;
  PERFORM FROM ouf_sem.discovery_frame WHERE generation={g} AND {condition} FOR UPDATE;
  IF NOT FOUND THEN RAISE EXCEPTION 'frame drift'; END IF;
+ {locked}
  IF ouf_sem.{call} IS DISTINCT FROM true THEN RAISE EXCEPTION 'transition denied'; END IF;
  {confirm_if_quiet(proof) if activation is None else ""}
 END $drain$;
@@ -219,6 +519,11 @@ END $drain$;
     if activation is None:
         return {"generation": g, "action": "BEGIN"}
     return {"generation": g + 1, "state": "ACTIVE"}
+
+
+def same_drain(first, second):
+    need(all(first[k] == second[k] for k in ("generation", "decision", "urgent", "urgentEvent",
+                                             "deadlineUs", "databaseConfigurationDigest")), HELD)
 
 
 class Drain:
@@ -237,6 +542,7 @@ class Drain:
         self.home = Path(site["custody"])
         self.scope = {"role": self.role, "siteSha256": binding["sha256"]}
         self.source, self.target = ("source", "target") if executor.forward else ("target", "source")
+        self.calculations = plan["discoveryCalculations"]
         self.decision = digest(plan)
         self.db = database.Database(executor.cfg)
         self.oid = plan["rowDatabase"]["databaseOid"]
@@ -252,15 +558,26 @@ class Drain:
 
     def observe(self, side, deadline=None, expected=None):
         self.guard(deadline)
-        row = status(self.home, self.profile, side, deadline)
-        need(type(row) is dict and row.keys() - {"deadline"} == {"state", "generation", "configurationDigest", "urgent"}
+        row = status(self.db, self.oid, deadline)
+        need(type(row) is dict and row.keys() == {"state", "generation", "urgent", "deadlineUs",
+             "databaseConfigurationDigest", "beginDecision", "urgentEvent"}
              and row["state"] in ("ACTIVE", "DRAINING", "DRAINED", "DRAIN_FAILED")
              and type(row["generation"]) is int and 0 <= row["generation"] < 2**63 - 1
-             and type(row["urgent"]) is bool and evidence_digest(row["configurationDigest"]), HELD)
-        proof = {**self.scope, "run": self.log.path.name, "decision": self.decision, "observedAtNs": time.time_ns(),
-                 **{k: row[k] for k in ("state", "generation", "configurationDigest", "urgent")}}
+             and type(row["urgent"]) is bool, HELD)
+        local = self.calculations[side]
+        need(local == {"localConfigurationDigest": self.profile[side + "Digest"],
+                       "materialsSha256": self.profile[side + "MaterialsSha256"]}, HELD)
+        decision = row["beginDecision"]
+        proof = {**self.scope, "run": self.log.path.name, "decision": decision, "observedAtNs": time.time_ns(),
+                 **local, **{k: row[k] for k in row if k != "beginDecision"}}
         self.match_generation(proof, expected)
-        need(row["configurationDigest"] == self.profile[side + "Digest"], HELD)
+        if proof["state"] == "ACTIVE":
+            need(decision is None and proof["deadlineUs"] is None and not proof["urgent"], HELD)
+            proof["decision"] = self.decision
+            check_drain_observation(proof, self.role, self.model, self.scope["siteSha256"], "ACTIVE", need)
+        else:
+            need(evidence_digest(decision) and type(proof["deadlineUs"]) is int and proof["deadlineUs"] > 0
+                 and (evidence_digest(proof["urgentEvent"]) if proof["urgent"] else proof["urgentEvent"] is None), HELD)
         self.guard(deadline)
         return proof
 
@@ -334,13 +651,18 @@ class Drain:
             self.verify_frame(initial)
             elapsed = max(0, time.time_ns() - initial["observedAtNs"]) / 1e9
             deadline = time.monotonic() + self.profile["maxSeconds"] - elapsed
+            limit = row["deadlineUs"]
             while row["state"] == "DRAINING":
-                need(not row["urgent"], HELD)
+                need(not row["urgent"] and row["decision"] == initial["decision"]
+                     and row["databaseConfigurationDigest"] == initial["databaseConfigurationDigest"], HELD)
                 remaining = deadline - time.monotonic()
                 need(remaining > 0, "DISCOVERY_TIMEOUT_UNCONFIRMED")
                 time.sleep(min(1, remaining))
                 row = self.observe(self.source, expected=initial["generation"])
-        proof = dict(row, decision=initial["decision"])
+                need(row["deadlineUs"] == limit, HELD)
+        need(row["decision"] == initial["decision"]
+             and row["databaseConfigurationDigest"] == initial["databaseConfigurationDigest"], HELD)
+        proof = row
         if row["state"] == "DRAIN_FAILED":
             need(state in (State.BEGUN, State.DRAIN_FAILED) and not row["urgent"], HELD)
             self.verify_frame(initial)
@@ -350,7 +672,7 @@ class Drain:
             raise Held(URGENT)
         need(row["state"] == "DRAINED" and row["urgent"] == self.history.failure.exists(), HELD)
         if frozen:
-            need(row["urgent"] == frozen["urgent"], HELD)
+            same_drain(frozen, row)
         self.publish(proof, initial, frozen)
 
     def publish(self, proof, initial, frozen):
@@ -360,6 +682,7 @@ class Drain:
             urgent = self.history.authorization(initial, receipt)
             if frozen:
                 need(urgent == read(observation_run(self.log.path.parent, frozen) / "discovery-urgent"), HELD)
+        need(proof["urgentEvent"] == (urgent and urgent["event"]), HELD)
         self.verify_frame(initial, urgent and urgent["event"])
         if urgent:
             save(self.log.path / "discovery-urgent", urgent)
@@ -388,11 +711,12 @@ class Drain:
         first = self.frozen()
         need(read(self.history.stop) == first and digest(first) == stamp, HELD)
         second = self.observe(self.target, deadline, first["generation"])
+        same_drain(first, second)
         if second["state"] == "DRAIN_FAILED":
-            save(self.log.path / "discovery-failed", dict(second, decision=first["decision"]))
+            save(self.log.path / "discovery-failed", second)
             raise Held(URGENT)
         need(second["state"] == "DRAINED" and second["urgent"] == first["urgent"], HELD)
-        target = "LEGACY" if self.role == STEP_A["return"] else second["configurationDigest"]
+        target = "LEGACY" if self.role == STEP_A["return"] else second["localConfigurationDigest"]
         claim = {"first": stamp, "second": second, "target": target}
         urgent = read(observation_run(self.log.path.parent, first) / "discovery-urgent") if first["urgent"] else None
         self.log.effect("discovery-activate", claim,
