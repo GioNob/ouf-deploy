@@ -1713,3 +1713,13 @@ corruzione dei binari. Verificati il blocco prima della disponibilità e
 il rifiuto alla ripresa senza ripetere il provisioning. Superati 60 test
 seed, 75 profilo, 5 Hyper-V e 31 bootstrap A2. Sincronizzazione e servizi
 simulati, nessuna prova di reset reale.
+
+## 14 dicembre 2026 · b01d · DNS del seed della PR #343
+
+Riprodotti su `85a36ebb` il puntatore a QTYPE e gli NS malformati in
+Authority. Il guest ora registra solo i suffissi dei nomi già decodificati
+e verifica ogni RDATA entro il limite dichiarato. Per ciascun trasporto
+simulato ha rifiutato 194 troncamenti, 16.369 destinazioni illegali e
+24 variazioni di conteggi e lunghezze. Ha accettato tutte le 15 destinazioni
+valide del PTR nella fixture. Superati offline 65 test del seed e 75 del
+profilo, senza rete o VPS.

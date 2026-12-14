@@ -249,70 +249,93 @@ def dns_exchange(server, query, deadline, *, tcp=False):
         return exact(length)
 
 
-def dns_name(packet, offset):
-    # Compression can only refer to an earlier name. Each jump lowers the bound.
-    limit = len(packet)
+def dns_name(packet, offset, limit, suffixes):
+    # Only completed names publish suffixes. A pointer can reuse a previous
+    # suffix (even a compressed one) but cannot enter this name or a fixed field.
     start = offset
-    end = None
-    labels = []
-    size = 1
+    prefix = []
     while True:
         check(offset < limit, "SEED_DNS")
         length = packet[offset]
         if length == 0:
-            return labels, end or offset + 1
+            labels, size = (), 1
+            end = offset + 1
+            break
         if length >= 192:
             check(offset + 2 <= limit, "SEED_DNS")
             target = ((length & 63) << 8) | packet[offset + 1]
-            check(12 <= target < start, "SEED_DNS")
-            end = end or offset + 2
-            limit, start, offset = start, target, target
-            continue
-        size += length + 1
-        offset += 1
-        check(length <= 63 and size <= 255 and offset + length <= limit, "SEED_DNS")
-        labels.append(packet[offset:offset + length].lower())
-        offset += length
+            check(target < offset and target in suffixes, "SEED_DNS")
+            labels, size = suffixes[target]
+            end = offset + 2
+            break
+        end = offset + 1 + length
+        check(length <= 63 and end <= limit and end - start < 255, "SEED_DNS")
+        prefix.append((offset, packet[offset + 1:end].lower()))
+        offset = end
+
+    check(offset - start + size <= 255, "SEED_DNS")
+    suffixes[offset] = labels, size
+    for position, label in reversed(prefix):
+        labels = (label,) + labels
+        size += 1 + len(label)
+        suffixes[position] = labels, size
+    return labels, end
 
 
-def check_edns_options(packet, offset, end):
-    while offset < end:
-        check(offset + 4 <= end, "SEED_DNS")
-        _, length = struct.unpack_from("!HH", packet, offset)
-        offset += 4 + length
-        check(offset <= end, "SEED_DNS")
+def check_dns_rdata(packet, kind, offset, end, suffixes):
+    check(end <= len(packet), "SEED_DNS")
+    if kind in (1, 28):  # A, AAAA
+        check(end - offset == (4 if kind == 1 else 16), "SEED_DNS")
+    elif kind in (2, 5, 12):  # NS, CNAME, PTR
+        _, offset = dns_name(packet, offset, end, suffixes)
+        check(offset == end, "SEED_DNS")
+    elif kind == 6:  # SOA: MNAME, RNAME and five unsigned 32-bit fields
+        _, offset = dns_name(packet, offset, end, suffixes)
+        _, offset = dns_name(packet, offset, end, suffixes)
+        check(end - offset == struct.calcsize("!5I"), "SEED_DNS")
+    elif kind == 41:  # OPT
+        while offset < end:
+            check(offset + 4 <= end, "SEED_DNS")
+            _, length = struct.unpack_from("!HH", packet, offset)
+            offset += 4 + length
+            check(offset <= end, "SEED_DNS")
+    # Unknown RDATA is opaque and cannot introduce compression targets.
 
 
 def dns_answers(packet, query, labels):
-    check(len(packet) >= len(query), "SEED_DNS")
+    check(len(packet) >= len(query) >= 17, "SEED_DNS")
     ident, flags, questions, answers, authority, additional = struct.unpack_from("!6H", packet)
     # Require QR, standard opcode, zero reserved bit and NOERROR. AA is optional
     # because the link DNS can be a recursive resolver.
     check(ident == int.from_bytes(query[:2], "big") and flags & 0xF840 == 0x8000
-          and flags & 0x000F == 0
-          and questions == 1 and packet[12:len(query)] == query[12:], "SEED_DNS")
+          and flags & 0x000F == 0 and questions == 1, "SEED_DNS")
+    suffixes = {}
+    labels = tuple(labels)
+    question, offset = dns_name(packet, 12, len(query), suffixes)
+    check(question == labels and offset + 4 == len(query)
+          and struct.unpack_from("!HH", packet, offset) == (1, 1)
+          and packet[12:len(query)] == query[12:], "SEED_DNS")
+    offset += 4
     addresses = set()
     seen_opt = False
-    offset = len(query)
     for index in range(answers + authority + additional):
-        owner, offset = dns_name(packet, offset)
+        owner, offset = dns_name(packet, offset, len(packet), suffixes)
         check(offset + 10 <= len(packet), "SEED_DNS")
         kind, cls, ttl, size = struct.unpack_from("!HHIH", packet, offset)
         offset += 10
-        check(offset + size <= len(packet) and kind != 5, "SEED_DNS")
+        end = offset + size
+        check_dns_rdata(packet, kind, offset, end, suffixes)
+        check(kind != 5, "SEED_DNS")  # Seed policy forbids even well-formed aliases.
         if kind == 41:  # EDNS OPT carries the upper RCODE bits in the TTL field.
             check(index >= answers + authority and not owner and not seen_opt
                   and ttl >> 24 == 0, "SEED_DNS")
-            check_edns_options(packet, offset, offset + size)
             seen_opt = True
-        if kind in (1, 28):
-            check(size == (4 if kind == 1 else 16), "SEED_DNS")
         if index < answers:
             check(owner == labels and kind == cls == 1, "SEED_DNS")
         if kind == 1 and owner == labels:
             check(cls == 1, "SEED_DNS")
-            addresses.add(str(ipaddress.IPv4Address(packet[offset:offset + size])))
-        offset += size
+            addresses.add(str(ipaddress.IPv4Address(packet[offset:end])))
+        offset = end
     check(offset == len(packet) and len(addresses) <= 1, "SEED_DNS")
     if flags & 0x0200:
         return None
@@ -325,6 +348,7 @@ def check_dns(name, address, uplink, seconds):
     labels = name.lower().encode("ascii").split(b".")
     check(all(1 <= len(label) <= 63 for label in labels), "SEED_DNS")
     qname = b"".join(bytes([len(label)]) + label for label in labels) + b"\0"
+    check(len(qname) <= 255, "SEED_DNS")
     question = qname + struct.pack("!HH", 1, 1)  # A, IN
     servers = dns_servers(uplink, deadline)
     for index, server in enumerate(servers):

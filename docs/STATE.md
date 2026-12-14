@@ -1,5 +1,12 @@
 # Stato corrente OUF
 
+## Sprint 05 · b01d · DNS del seed · 14 dicembre 2026
+
+Corretto il [parser DNS del seed](OUF_A5_REBUILD_HYPERV.md) della PR #343.
+Su UDP e TCP simulati tutte le 16.587 mutazioni per trasporto producono
+`SEED_DNS`. Superati 65 test del seed e 75 del profilo. Le risposte valide
+sono fixture binarie sintetiche. Resta la prova del reset su una nuova VM.
+
 ## Sprint 05 · b01c · Seed VM · 14 dicembre 2026
 
 Corretti offline i due blocchi DNS della review #343 e la verifica dei

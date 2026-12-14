@@ -321,6 +321,46 @@ def dns_reply(query, *answers, flags=0x8180):
             + query[12:] + b"".join(answers))
 
 
+# Wire fixture independent of the decoder. Offsets include the 12-byte header.
+# node.invalid A, zone NS + SOA, dual-stack glue, opaque RR, PTR and OPT.
+DNS_WIRE = bytes.fromhex("""
+    abcd 8580 0001 0001 0002 0005
+    046e6f6465 07696e76616c6964 00 0001 0001
+    c00c 0001 0001 0000003c 0004 c0000201
+    c011 0002 0001 0000003c 0005 026e73 c011
+    c011 0006 0001 0000003c 001d c03a 04686f7374 c011
+        00000001 00000e10 00000384 00093a80 0000012c
+    c03a 0001 0001 0000003c 0004 c0000235
+    c068 001c 0001 0000003c 0010 20010db8000000000000000000000053
+    c011 ff00 0001 0000003c 0003 017800
+    c011 000c 0001 0000003c 0002 c03a
+    00 0029 04d0 00000000 0006 000c00020000
+""")
+
+# PTR target at 175. Only completed suffixes, including the root and previous
+# compression pointers, are legal. Opaque RDATA at 160 is not.
+DNS_SUFFIXES = {12, 17, 25, 30, 46, 58, 61, 63, 75, 77, 82, 104, 120, 148, 163}
+
+
+def dns_ptr_target(target):
+    return DNS_WIRE[:175] + struct.pack("!H", 0xc000 | target) + DNS_WIRE[177:]
+
+
+def dns_mutations():
+    for stop in range(len(DNS_WIRE)):
+        yield ("truncate", stop), DNS_WIRE[:stop]
+    counts = (4, 6, 8, 10)
+    rdlengths = (42, 56, 73, 114, 130, 158, 173, 186)
+    for field in counts + rdlengths:
+        value = struct.unpack_from("!H", DNS_WIRE, field)[0]
+        for delta in (-1, 1):
+            yield (field, delta), (DNS_WIRE[:field] + struct.pack("!H", value + delta)
+                                   + DNS_WIRE[field + 2:])
+    for target in range(1 << 14):
+        if target not in DNS_SUFFIXES:
+            yield ("pointer", target), dns_ptr_target(target)
+
+
 def dns_socket(test, reply):
     """Connected datagrams and length-prefixed streams, with fragmented TCP reads."""
     factory = test.enterContext(patch.object(socket, "socket"))
@@ -381,6 +421,87 @@ class DirectDNS(unittest.TestCase):
 
     def check_dns(self):
         guest.check_dns("node.invalid", self.address, "uplink", 7)
+
+    def test_compressed_wire_and_mutations_udp_and_tcp(self):
+        # Pin the ID so even short prefixes are exact. Stub only the transport
+        # for the 14-bit sweep. The socket tests also cover fragmented reads.
+        def exchange(server, query, deadline, *, tcp=False):
+            if use_tcp and not tcp:
+                return dns_reply(query, flags=0x8380)
+            return packet
+
+        self.enterContext(patch.object(guest, "dns_exchange", exchange))
+        self.enterContext(patch.object(guest, "dns_servers", lambda *_: [None]))
+        self.enterContext(patch.object(guest.secrets, "token_bytes", lambda _: DNS_WIRE[:2]))
+        for use_tcp in (False, True):
+            for mutation, packet in dns_mutations():
+                with self.subTest(tcp=use_tcp, mutation=mutation), \
+                        self.assertRaisesRegex(guest.Held, "^SEED_DNS$"):
+                    self.check_dns()
+
+    def test_all_previous_suffixes_over_datagrams_and_fragmented_tcp(self):
+        def reply(q, tcp):
+            if use_tcp and not tcp:
+                return dns_reply(q, flags=0x8380)
+            return q[:2] + dns_ptr_target(target)[2:]
+
+        self.reply = reply
+        for use_tcp in (False, True):
+            for target in sorted(DNS_SUFFIXES):
+                with self.subTest(tcp=use_tcp, target=target):
+                    self.check_dns()
+
+    def test_invalid_authority_names_udp_and_tcp(self):
+        def reply(q, tcp):
+            if use_tcp and not tcp:
+                return dns_reply(q, flags=0x8380)
+            rr = owner + struct.pack("!HHIH", kind, 1, 60, len(data)) + data
+            return (q[:2] + struct.pack("!5H", 0x8180, 1, 1, 1, 0)
+                    + q[12:] + self.good + rr)
+
+        self.reply = reply
+        ns = b"\xc0\x11"
+        soa = ns * 2 + bytes(20)
+        for use_tcp in (False, True):
+            owner, kind, data = b"\xc0\x1a", 2, ns  # QTYPE starts at 26
+            with self.subTest(tcp=use_tcp, owner=owner), \
+                    self.assertRaisesRegex(guest.Held, "^SEED_DNS$"):
+                self.check_dns()
+            owner = ns
+            for kind in (2, 5, 12, 6):
+                samples = [b"", b"\xc0", b"\xff\xff", b"\xc0\x1a", b"\x01x\xc0\x3a",
+                           b"\x40" + b"x"*64 + b"\0", b"\x80", ns + b"\0"]
+                if kind == 5:
+                    samples.append(ns)  # Even a complete alias violates seed policy.
+                elif kind == 6:
+                    samples = [soa[:-1], soa + b"x", ns + b"\xc0\x1a" + bytes(20)]
+                for data in samples:
+                    with self.subTest(tcp=use_tcp, kind=kind, data=data), \
+                            self.assertRaisesRegex(guest.Held, "^SEED_DNS$"):
+                        self.check_dns()
+
+    def test_expanded_name_limit_and_compressed_suffixes(self):
+        def reply(q, tcp):
+            rr = b"\xc0\x11" + struct.pack("!HHIH", 2, 1, 60, len(data)) + data
+            return q[:2] + struct.pack("!5H", 0x8180, 1, 1, 1, 0) + q[12:] + self.good + rr
+
+        self.reply = reply
+        for length in (53, 54):
+            # 3 * 64 + (1 + length) + 9 bytes for invalid.
+            data = (b"\x3f" + b"a"*63)*3 + bytes([length]) + b"b"*length + b"\xc0\x11"
+            with self.subTest(length=length), (nullcontext() if length == 53 else
+                                              self.assertRaisesRegex(guest.Held, "^SEED_DNS$")):
+                self.check_dns()
+
+    def test_question_must_itself_be_a_valid_name(self):
+        for name in (b"\xc0\x0c", b"\x40" + b"x"*64 + b"\0", b"\x04node\0\0"):
+            query = DNS_WIRE[:2] + struct.pack("!5H", 0x0100, 1, 0, 0, 0) + name + b"\0\1\0\1"
+            packet = dns_reply(query, dns_rr(self.address, b"\x04node\x07invalid\0"))
+            with self.subTest(name=name), self.assertRaisesRegex(guest.Held, "^SEED_DNS$"):
+                guest.dns_answers(packet, query, [b"node", b"invalid"])
+        with self.assertRaisesRegex(guest.Held, "^SEED_DNS$"):
+            guest.check_dns(".".join(["a"*63]*4), self.address, "uplink", 7)
+        self.run.assert_not_called()
 
     def test_numeric_server_and_direct_question_without_nss_or_resolved_query(self):
         self.check_dns()
