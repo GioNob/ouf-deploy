@@ -78,6 +78,38 @@
     },
     "pendingReview": {"DEP_58LO_03": ["scripts/install-ouf-a2.py", "tools/privileged_executor/pipeline.py"]}
   },
+  "semanticD080Frames": {
+    "dateLocal": "2026-12-14",
+    "decisions": ["D-140", "D-141"],
+    "status": "LOCAL_TESTS_PASSED_HOSTED_RECEIPTS_PENDING",
+    "candidateCommit": "2f3c3a8187feb2ef8684a9899316082d991caef0",
+    "profiles": ["config/semantic-d080/88a.json", "config/semantic-d080/88b.json"],
+    "workflow": ".github/workflows/semantic-t2-d080.yml",
+    "report": "docs/PROCEDURE_RILASCIO.md#semantic-t2-d080-88-dispatch",
+    "urgentReturnRequired": 47,
+    "localReviewChecks": {
+      "semanticD080TestsPassed": 48,
+      "moduleReleaseSemanticTestsPassed": 4,
+      "requiredEvidence": ["DRAINING_REPLAY_AND_REFUSAL", "POSTGRESQL_TIMING", "ACTIVE_FINGERPRINTS"]
+    },
+    "applyAuthorized": false
+  },
+  "semanticD080Return47": {
+    "dateLocal": "2026-12-13",
+    "decision": "D-139",
+    "status": "HOSTED_RETURN_FAILED",
+    "run": "49157174481",
+    "returnError": "SEM_DISCOVERY_IDEMPOTENCY_CONFLICT",
+    "frameReview": {
+      "report": "docs/report-fix-79b.md",
+      "origin45MirrorPolicyAndBatch": "UNVERIFIED",
+      "fixtureProviderAndBatchChanges": ["ONTOPIA_MIRROR", "REVIEW_BATCH"],
+      "catalogRequiresEnabledMirror": true
+    },
+    "profile": "config/semantic-d080/85.json",
+    "workflow": ".github/workflows/semantic-t2-d080.yml",
+    "applyAuthorized": false
+  },
   "semanticD080": {
     "dateLocal": "2026-12-13",
     "status": "HOSTED_ABA_PASSED",

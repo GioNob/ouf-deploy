@@ -72,6 +72,36 @@ rispetto a `52c37abb` e `15365bb6`, e in `tools/privileged_executor/pipeline.py`
 rispetto a `15365bb6`. L'executor coincide con `52c37abb`.
 Restano la review degli scostamenti e la CI Linux. Nessuna modifica al sito.
 
+## Sprint 05 · Task 79c · Semantic #88, D-140 e D-141
+
+Restare sulla 45. I [due dispatch D-080](PROCEDURE_RILASCIO.md#semantic-t2-d080-88-dispatch)
+sono pronti per la review. Il profilo 88a prova 46 e 47, con un secondo
+giro obbligatorio per il ritorno urgente a #85. Il profilo 88b prepara
+V32 con #85 e prova 48 e 49 con #88 e cambio dei provider. Batch acceso.
+La correzione della review 79c richiede replay e rifiuto durante DRAINING,
+fotografia delle impronte in ACTIVE prima dello svuotamento di #88 e tempi
+PostgreSQL nella ricevuta. I 48 test D-080 e i 4 test del rilascio Semantic
+sono passati in locale con dati sintetici. Mancano esecuzione hosted,
+ricevute firmate, confronto delle immagini, review Deploy e approvazioni D-072.
+Il caso D-139 sotto resta storico.
+
+## Sprint 05 · Task 79 · Ritorno 47 di Semantic (D-139)
+
+Restare sulla 45. Il [dispatch D-080](PROCEDURE_RILASCIO.md#semantic-t2--ritorno-47-d-139)
+49157174481 ha superato baseline #85 e candidato #87. Al ritorno su #85
+la readiness è UP, ma il replay identico della discovery riceve HTTP 409
+`SEM_DISCOVERY_IDEMPOTENCY_CONFLICT`. Semantic include nell'impronta il
+mirror OntoPiA, abilitato solo sul candidato nella fixture.
+
+Il [confronto con Deploy 77b](report-fix-79b.md) precisa il blocco della 47.
+Prima di ripetere la prova, verificare sulla 45 mirror, policy e batch
+effettivi. La 46 li conserva. Senza mirror #87 non valida il catalogo.
+Aggiungerlo solo sulla 46 riprodurrebbe il 409 con la policy predefinita.
+Se è già attivo, la sola tripla non cambia l'impronta. Anche la prova batch
+ereditata richiede un cambio estraneo a D-139. Mancano ricevuta firmata,
+verifica dell'immagine destinata alla 46, review Deploy e approvazioni D-072.
+Il risultato D-136 riguarda la coppia precedente. La riserva verso #81 è ritirata.
+
 ## Sprint 05 · Task 53 · Semantic T2 e D-136
 
 [Procedura di ritiro](OUF_SEMANTIC_T2_RELEASE_ANY_ORIGIN.md#ritirare-il-ritorno-precedente).
