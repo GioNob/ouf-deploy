@@ -5,7 +5,8 @@
 [ouf-change-frame](../tools/change_frame/README.md) estrae da 77e il
 motore di svuotamento e ritorno. Semantic resta il primo adattatore.
 `DRAIN_FAILED` blocca l'attivazione ordinaria della generazione osservata
-anche nei run successivi e in caso di divergenza da quella attesa.
+anche nei run successivi e quando divergono insieme generazione e digest.
+Semantic conserva `discovery-generation-drift` anche in questo caso.
 Solo il ritorno riconciliato con evento `URGENT` può riprendere prima
 dello stop. Un altro fallimento sulla stessa generazione, anche in un
 ruolo diverso, invalida l'evento. Dopo lo stop mantenere chiuso il gate.

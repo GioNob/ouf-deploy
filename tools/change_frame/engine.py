@@ -128,16 +128,24 @@ class Engine:
         return {"contract": VERSION, "module": c.module, "siteSha256": c.site, "role": c.role,
                 "changeSha256": digest(vars(c))}
 
-    def validate(self, row, *, successor=False, initial=None):
-        expected = self.change.target_digest if successor else self.change.source_digest
+    def validate_structure(self, row):
         scope = self.scope()
         self.check(type(row) is dict and row.keys() == scope.keys() | {
             "run", "decision", "observedAtNs", "generation", "configurationDigest", "urgent", "state"}
             and all(row[k] == v for k, v in scope.items())
             and type(row["generation"]) is int and 0 <= row["generation"] < 2**63 - 1
-            and type(row["urgent"]) is bool and row["configurationDigest"] == expected
+            and type(row["urgent"]) is bool and pin(row["configurationDigest"])
             and type(row["observedAtNs"]) is int and row["observedAtNs"] > 0
             and pin(row["decision"]) and row["state"] in ("ACTIVE", "DRAINING", "DRAINED", "DRAIN_FAILED"))
+
+    def matches_digest(self, row, successor):
+        expected = self.change.target_digest if successor else self.change.source_digest
+        return row["configurationDigest"] == expected
+
+    def validate(self, row, *, successor=False, initial=None):
+        # Re-reading a stored proof must never publish an observation.
+        self.validate_structure(row)
+        self.check(self.matches_digest(row, successor))
         if initial is not None:
             self.match_generation(row, initial["generation"])
             self.check(row["decision"] == initial["decision"])
@@ -145,19 +153,23 @@ class Engine:
     def match_generation(self, row, generation):
         self.check(row["generation"] == generation)
 
-    def match_observation(self, row, expected):
-        if row["state"] == "DRAIN_FAILED" and row["generation"] != expected:
+    def match_observation(self, row, expected, successor):
+        digest_matches = self.matches_digest(row, successor)
+        generation_drift = expected is not None and row["generation"] != expected
+        if row["state"] == "DRAIN_FAILED" and (generation_drift or not digest_matches):
             self.book.veto_drift(row)
-        self.match_generation(row, expected)
+        # The adapter records generation drift even when the digest also differs.
+        if expected is not None:
+            self.match_generation(row, expected)
+        self.check(digest_matches)
 
     def observe(self, successor=False, deadline=None, expected=None):
         status = self.adapter.status(successor=successor, deadline=deadline)
         self.check(type(status) is dict and status.keys() == {"state", "generation", "configurationDigest", "urgent"})
         row = {**self.scope(), "run": self.book.log.path.name, "decision": self.decision,
                "observedAtNs": time.time_ns(), **status}
-        self.validate(row, successor=successor)
-        if expected is not None:
-            self.match_observation(row, expected)
+        self.validate_structure(row)
+        self.match_observation(row, expected, successor)
         return row
 
     def initial(self, first=None):
@@ -267,7 +279,9 @@ class Engine:
         self.check(state in (State.NOT_STARTED, State.BEGUN, State.DRAIN_FAILED, State.DRAINED, State.URGENT))
         if state == State.DRAIN_FAILED:
             self.check(b.begin.exists() and not b.stop.exists() and not b.relapse.exists())
-        row = self.observe()
+        frozen = self.frozen() if state in (State.DRAINED, State.URGENT) else None
+        initial = self.initial(frozen) if state != State.NOT_STARTED else None
+        row = self.observe(expected=initial["generation"] if initial is not None else None)
         if state == State.NOT_STARTED and row["state"] == "DRAIN_FAILED":
             self._fail(state, row, row)
         if already_drained and row["state"] != "DRAIN_FAILED":
@@ -275,17 +289,13 @@ class Engine:
         if state == State.NOT_STARTED and row["state"] == "ACTIVE":
             self._start(row)
             state = State.BEGUN
-            row = self.observe(expected=row["generation"])
-        frozen = None
-        if state == State.NOT_STARTED:
+            initial = self.initial()
+            self.check(initial == row)
+            row = self.observe(expected=initial["generation"])
+        elif state == State.NOT_STARTED:
             self.check(self.change.returning and row["state"] == "DRAINED" and not row["urgent"])
             initial = b.inherited()
-        elif state in (State.DRAINED, State.URGENT):
-            frozen = self.frozen()
-            initial = self.initial(frozen)
-        else:
-            initial = self.initial()
-        self.match_observation(row, initial["generation"])
+            self.match_generation(row, initial["generation"])
         if state == State.BEGUN and row["state"] == "DRAINING":
             row = self.poll(initial, row)
         if row["state"] == "DRAIN_FAILED":

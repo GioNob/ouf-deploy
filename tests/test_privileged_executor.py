@@ -1691,6 +1691,28 @@ class RoundTrip(unittest.TestCase):
             with self.subTest(change=change):
                 self.round_trip(signed=True, migrations=[], source_sequence=45, exercise=exercise)
 
+    def test_row_model_double_drift_keeps_generation_receipt_46_to_47(self):
+        def exercise(f):
+            initial = dict(state="ACTIVE", generation=6, configurationDigest="a"*64, urgent=False)
+            first = dict(initial, state="DRAINED")
+            failed = dict(initial, state="DRAIN_FAILED", generation=7)
+            with patch.object(pipeline.discovery, "status", side_effect=[initial, first, failed]):
+                with self.assertRaisesRegex(mandate.Held, "SEMANTIC_DISCOVERY_GENERATION_DRIFT"):
+                    f.scenario("105", "forward", 47, f.new, release_next=True)
+            run = f.root / "105"
+            plan = store.read(run / "plan")
+            self.assertEqual(plan["rowModel"]["discoveryDrain"]["targetDigest"], "b"*64)
+            site = plan["rowSiteSha256"]
+            veto = store.read(f.root / f"discovery-{site}-@7-failed")
+            self.assertEqual(veto, dict(failed, role=STEP_B["forward"], siteSha256=site, run="105",
+                                        decision=mandate.digest(plan), observedAtNs=veto["observedAtNs"]))
+            self.assertEqual(store.read(run / "discovery-generation-drift"), dict(veto, expected=6))
+            self.assertFalse((run / "discovery-failed").exists())
+            self.assertFalse((run / "discovery-activate.claim").exists())
+            f.db.guarded_commit.assert_called_once()
+            pipeline.signal_once.assert_not_called()
+        self.round_trip(signed=True, migrations=[], source_sequence=46, exercise=exercise)
+
     def test_row_model_urgent_47_to_85_requires_reconciliation_and_second_proof(self):
         def exercise(f):
             f.scenario("105", "forward", 46, f.new, release_next=True)

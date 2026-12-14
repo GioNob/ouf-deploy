@@ -119,13 +119,22 @@ il cambio. Per il ritorno urgente servono entrambe le copie concordanti,
 il `BEGIN` originale e l'evento `URGENT` legato al fallimento e alla prova
 di arresto. Conservare le pubblicazioni incomplete per la riconciliazione.
 
-Se la generazione osservata diverge da quella attesa, il motore registra
-il veto `@<generazione>-failed` per la generazione osservata prima di
-rifiutare la prova. Il veto è condiviso fra i ruoli e non può autorizzare
-un ritorno urgente. A ogni verifica di `URGENT` il motore esclude dal
+Il motore verifica prima la struttura dell'osservazione, compreso il
+formato SHA-256 del digest. Se `DRAIN_FAILED` ha generazione o digest
+diversi da quelli attesi, pubblica il veto `@<generazione>-failed` per la
+generazione osservata prima di rifiutare la prova. Un digest malformato
+non produce alcun veto. Il veto è condiviso fra i ruoli e non può
+autorizzare un ritorno urgente. A ogni verifica di `URGENT` il motore esclude dal
 controllo solo il fallimento del ruolo coperto dall'evento. Qualsiasi
 altro fallimento della stessa generazione blocca anche l'attivazione
 del successore già isolato.
+
+Per esempio, se la seconda prova attesa sulla 6 con digest B rileva
+`DRAIN_FAILED` sulla 7 con digest A, il veto blocca la 7. Anche un evento
+`URGENT` già autorizzato sulla 7 non consente il passaggio da
+`SUCCESSOR_ISOLATED` a `SECOND_PROOF`. Semantic conserva la ricevuta
+`discovery-generation-drift` con generazione attesa 6 e osservata 7
+e restituisce `SEMANTIC_DISCOVERY_GENERATION_DRIFT`.
 
 Se fallisce la riconferma prima dello stop, la prima prova ordinaria resta
 in archivio. Il ritorno urgente verificato registra la nuova prova in

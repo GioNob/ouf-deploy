@@ -1606,3 +1606,15 @@ Una prova attesa sulla 6 che rileva `DRAIN_FAILED` sulla 7 ora blocca la 7
 in entrambi i ruoli, sia alla riconferma sia alla seconda prova. Un nuovo
 fallimento sull'altro ruolo dopo l'isolamento impedisce il riuso dell'evento
 `URGENT`. Superati i 25 test del motore. Tabella delle transizioni invariata.
+
+## 14 dicembre 2026 · Sprint 05 · Task 81 · Terza correzione D-142
+
+Quattro regressioni fallite su `f0699da8` prima della modifica al
+[motore](../tools/change_frame/README.md#fallimento-della-generazione).
+Se la seconda prova attesa sulla 6 con digest B rileva `DRAIN_FAILED`
+sulla 7 con digest A, il veto blocca la 7 anche dopo l'isolamento.
+L'evento urgente precedente non consente l'attivazione. Semantic 46→47
+conserva `discovery-generation-drift` e restituisce
+`SEMANTIC_DISCOVERY_GENERATION_DRIFT`. Verificata anche la riconferma
+prima dello stop. Superati offline 28 test del motore e 38 test
+`row or drain`. Tabella delle transizioni invariata.
