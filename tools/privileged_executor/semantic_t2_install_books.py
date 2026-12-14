@@ -222,6 +222,14 @@ def check_java_arguments(data, check):
             if quote is None and char in b"\"'":
                 quote = char
                 continue
+            # Like the launcher, an unquoted '#' opens a comment anywhere, even
+            # inside a token: it runs to the end of the line, which ends the
+            # token. A name never contains it, so one before '=' is refused.
+            if quote is None and char == ord("#"):
+                check(value, ROW_DRIFT)
+                while pos < len(data) and data[pos] not in b"\r\n":
+                    pos += 1
+                break
             if quote is not None and char == ord("\\"):
                 check(pos < len(data), ROW_DRIFT)
                 char = data[pos]

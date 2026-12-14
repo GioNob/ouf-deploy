@@ -577,8 +577,11 @@ class Protocol(unittest.TestCase):
                       b"-D=bad", b"-Dfoo=ok\x00", b"-Dfoo=one\\ -Xmx1g",
                       b"-Dspring.'config'.import=value", b"'-Douf.semantic.row-model.enabled=true'",
                       b'-D"ouf.ontopia.mi\\\r\n   rror.enabled"=true',
-                      b"-Dfoo='ends here\n-Dspring.application.json=x"):
-            args.write_bytes(b"-Dfoo=opaque#marker " + token)
+                      b"-Dfoo='ends here\n-Dspring.application.json=x",
+                      # A mid-token '#' comments out the rest of the line, quotes included.
+                      b'-Dfoo=x#"\\\n-Douf.semantic.row-model.enabled=true',
+                      b"-Dfoo=x#'\\\n-Xmx1g", b'-Dfoo=x#"\\\n@nested', b"-Dspring.config#.import=x"):
+            args.write_bytes(b"-Dfoo=opaque " + token)
             with self.subTest(token=token), self.assertRaises(mandate.Held) as denial:
                 row_rules.check_java_keys(args, mandate.need)
             self.assertEqual(denial.exception.args, (row_rules.ROW_DRIFT,))
