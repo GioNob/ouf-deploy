@@ -2,11 +2,14 @@
 
 ## Sprint 05 · Integrazione congiunta A2 · 14 dicembre 2026
 
-Su `origin/main` confluiscono `sprint-05/task-76-flyway-locations` per UDP
-e `sprint-05/task-77a-semantic-rowmodel-r3` per Semantic (77a–77e).
+Il ramo di integrazione parte da `origin/main` e comprende
+`sprint-05/task-76-flyway-locations` per UDP e
+`sprint-05/task-77a-semantic-rowmodel-r3` per Semantic (77a–77e).
+Si integra anche `sprint-04/task-09-promozione-a2` per il profilo
+di sito, il seed, la scelta del runner e la promozione A2 per operazione.
 Per Semantic vale la sequenza D-140 con il drain D-141 su V33.
 D-139 resta nel registro per tracciabilità. La posizione di riferimento
-rimane la 45. Entrambi i rami riportano prove offline, senza interventi sul sito.
+rimane la 45. Le prove sono offline, senza interventi sul sito.
 
 ## Sprint 05 · Task 77e · D-141
 
@@ -54,6 +57,16 @@ se `extra.jar` aggiunge V50 in `db/lot`. Resta da confermare in CI l’esito di
 Per il rilascio integrare il frammento nel profilo privato e verificare
 [storia e vista per replica](OUF_ROW_MODEL_PROFILES.md#flyway-per-il-candidato-udp).
 Nessuna migrazione eseguita sul sito.
+
+## Sprint 04 · Task 09 · Ordine dei dinieghi A2
+
+L'executor verifica il profilo completo prima dello stdin e valida la
+richiesta prima del lock operativo. Le prove locali sui dinieghi passano.
+Il task 09 ha fissato il riferimento `52c37abb` per i due script A2.
+Nell'integrazione `DEP_58LO_03` segnala scostamenti nell'installer
+rispetto a `52c37abb` e `15365bb6`, e in `tools/privileged_executor/pipeline.py`
+rispetto a `15365bb6`. L'executor coincide con `52c37abb`.
+Restano la review degli scostamenti e la CI Linux. Nessuna modifica al sito.
 
 ## Sprint 05 · Task 53 · Semantic T2 e D-136
 

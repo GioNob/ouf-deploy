@@ -1598,6 +1598,15 @@ lo SHA-256 dei byte dell'indice. La prova sui quattro ruoli confronta
 le letture del book con i prerequisiti dichiarati e le riletture di A2
 prima dello stop. Nessun accesso al sito o cambio della sequenza D-140.
 
+## 14 dicembre 2026 · Sprint 04 · Task 09 · Executor A2
+
+Riprodotta su `8254d099` la mancata lettura del profilo con lock operativo
+occupato. Ripristinate la lettura unica sotto lock condiviso di installazione
+e la validazione prima del lock operativo. Verificati offline i dinieghi,
+la diagnostica alle righe 49 e 54 e il blocco della pipeline completa su
+seed o promozioni. Restano da approvare i riferimenti dei due script A2
+per `DEP_58LO_03`. Nessun intervento sul runtime.
+
 ## 14 dicembre 2026 · Sprint 05 · Task 77e · D-141
 
 Esteso ai quattro ruoli il [controllo di drain](design/SEMANTIC_ROW_MODEL_SWITCHES.md#svuotamento-della-discovery-d-141).

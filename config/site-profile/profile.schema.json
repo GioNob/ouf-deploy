@@ -1,0 +1,726 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ouf.site-profile.v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "contract",
+    "site",
+    "tenants",
+    "hosts",
+    "networks",
+    "endpoints",
+    "iam",
+    "pki",
+    "storage",
+    "modules",
+    "features",
+    "release"
+  ],
+  "properties": {
+    "contract": {"const": "ouf.site-profile.v1"},
+    "site": {"$ref": "#/$defs/site"},
+    "tenants": {
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": {"$ref": "#/$defs/mapKey"},
+      "additionalProperties": {"$ref": "#/$defs/tenant"}
+    },
+    "hosts": {
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": {"$ref": "#/$defs/mapKey"},
+      "additionalProperties": {"$ref": "#/$defs/host"}
+    },
+    "networks": {
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": {"$ref": "#/$defs/mapKey"},
+      "additionalProperties": {"$ref": "#/$defs/network"}
+    },
+    "endpoints": {
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": {"$ref": "#/$defs/mapKey"},
+      "additionalProperties": {"$ref": "#/$defs/endpoint"}
+    },
+    "iam": {"$ref": "#/$defs/iam"},
+    "pki": {"$ref": "#/$defs/pki"},
+    "storage": {"$ref": "#/$defs/storage"},
+    "modules": {
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": {"$ref": "#/$defs/mapKey"},
+      "additionalProperties": {"$ref": "#/$defs/module"}
+    },
+    "features": {"$ref": "#/$defs/features"},
+    "release": {"$ref": "#/$defs/release"}
+  },
+  "if": {"properties": {"features": {"properties": {"t2": {"const": true}}}}},
+  "then": {"properties": {"iam": {"required": ["t2ProfileRef"]}}},
+  "else": {"properties": {"iam": {"properties": {"t2ProfileRef": false}}}},
+  "allOf": [
+    {
+      "if": {"properties": {"features": {"properties": {"r3": {"const": false}}}}},
+      "then": {
+        "properties": {
+          "modules": {
+            "type": "object",
+            "propertyNames": {"$ref": "#/$defs/mapKey"},
+            "additionalProperties": {
+              "if": {"properties": {"module": {"const": "semantic"}}},
+              "then": {
+                "properties": {
+                  "settings": {
+                    "properties": {
+                      "OUF_SCHEMA_GOV_ENABLED": {"const": false},
+                      "OUF_DISCOVERY_WORKER_ENABLED": {"const": false}
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {"properties": {"features": {"properties": {"vertical": {"const": false}}}}},
+      "then": {
+        "properties": {
+          "modules": {
+            "type": "object",
+            "propertyNames": {"$ref": "#/$defs/mapKey"},
+            "additionalProperties": {
+              "if": {"properties": {"module": {"const": "ingestion"}}},
+              "then": {
+                "properties": {"settings": {"properties": {"OUF_ING_VERTICAL_ENABLED": {"const": false}}}}
+              }
+            }
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "mapKey": {
+      "type": "string",
+      "pattern": "^(?!secretRef(?![\\s\\S]))(?!ref:)[A-Za-z0-9][A-Za-z0-9_.:-]*(?![\\s\\S])"
+    },
+    "id": {"type": "string", "pattern": "^(?!ref:)[A-Za-z0-9][A-Za-z0-9_.:-]*(?![\\s\\S])"},
+    "text": {"type": "string", "pattern": "^(?!ref:)(?!.*[\\u0000-\\u001f\\u007f])\\S(?:.*\\S)?(?![\\s\\S])"},
+    "reference": {
+      "type": "string",
+      "pattern": "^ref:[A-Za-z0-9][A-Za-z0-9_.-]*(?:/[A-Za-z0-9][A-Za-z0-9_.-]*)*(?![\\s\\S])"
+    },
+    "path": {"type": "string", "pattern": "^/(?!/)[^\\s\\\\?#\\u0000-\\u001f\\u007f]*(?![\\s\\S])"},
+    "positive": {"type": "integer", "minimum": 1},
+    "port": {"type": "integer", "minimum": 1,"maximum": 65535},
+    "dns": {
+      "type": "string",
+      "pattern": "^(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\\.)*[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\\.?(?![\\s\\S])"
+    },
+    "address": {"type": "string", "pattern": "^[0-9a-fA-F:.]+(?![\\s\\S])"},
+    "cidr": {"type": "string", "pattern": "^[0-9a-fA-F:.]+/[0-9]{1,3}(?![\\s\\S])"},
+    "origin": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9+.-]*://(?:[A-Za-z0-9.-]+|\\[[0-9a-fA-F:.]+\\])(?::(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?(?![\\s\\S])"
+    },
+    "https": {
+      "type": "string",
+      "pattern": "^https://(?:[A-Za-z0-9.-]+|\\[[0-9a-fA-F:.]+\\])(?::(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?(?:/[^\\s\\\\?#@\\u0000-\\u001f\\u007f]*)?(?![\\s\\S])"
+    },
+    "site": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["installationId", "entityId", "revision", "domains", "timeZone"],
+      "properties": {
+        "installationId": {"$ref": "#/$defs/id"},
+        "entityId": {"$ref": "#/$defs/id"},
+        "revision": {"$ref": "#/$defs/positive"},
+        "domains": {"type": "array", "minItems": 1,"uniqueItems": true,"items": {"$ref": "#/$defs/dns"}},
+        "timeZone": {"$ref": "#/$defs/text"}
+      }
+    },
+    "tenant": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["entityId", "roles", "domains"],
+      "properties": {
+        "entityId": {"$ref": "#/$defs/id"},
+        "roles": {"type": "array", "minItems": 1,"uniqueItems": true,"items": {"$ref": "#/$defs/id"}},
+        "domains": {"type": "array", "minItems": 1,"uniqueItems": true,"items": {"$ref": "#/$defs/dns"}}
+      }
+    },
+    "host": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "dnsName",
+        "roles",
+        "runnerLabel",
+        "runnerName",
+        "runnerAccount",
+        "runnerUnit",
+        "runnerRepository",
+        "a2Ref",
+        "paths",
+        "capacity"
+      ],
+      "properties": {
+        "dnsName": {"$ref": "#/$defs/dns"},
+        "roles": {"type": "array", "minItems": 1,"uniqueItems": true,"items": {"$ref": "#/$defs/id"}},
+        "runnerLabel": {"$ref": "#/$defs/text"},
+        "runnerName": {"$ref": "#/$defs/text"},
+        "runnerAccount": {"$ref": "#/$defs/text"},
+        "runnerUnit": {"$ref": "#/$defs/text"},
+        "runnerRepository": {"$ref": "#/$defs/text"},
+        "a2Ref": {"$ref": "#/$defs/reference"},
+        "paths": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["rootClone", "runner", "inbox", "journal", "bindRoots"],
+          "properties": {
+            "rootClone": {"$ref": "#/$defs/path"},
+            "runner": {"$ref": "#/$defs/path"},
+            "inbox": {"$ref": "#/$defs/path"},
+            "journal": {"$ref": "#/$defs/path"},
+            "bindRoots": {"type": "array", "minItems": 1,"uniqueItems": true,"items": {"$ref": "#/$defs/path"}}
+          }
+        },
+        "capacity": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["cpuMillis", "memoryBytes", "diskBytes"],
+          "properties": {
+            "cpuMillis": {"$ref": "#/$defs/positive"},
+            "memoryBytes": {"$ref": "#/$defs/positive"},
+            "diskBytes": {"$ref": "#/$defs/positive"}
+          }
+        },
+        "seedRef": {"$ref": "#/$defs/reference"}
+      }
+    },
+    "network": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["hostId", "cidr", "allocations", "aliases", "flows"],
+      "properties": {
+        "hostId": {"$ref": "#/$defs/id"},
+        "cidr": {"$ref": "#/$defs/cidr"},
+        "allocations": {
+          "type": "object",
+          "propertyNames": {"$ref": "#/$defs/mapKey"},
+          "additionalProperties": {"$ref": "#/$defs/address"}
+        },
+        "aliases": {
+          "type": "object",
+          "propertyNames": {"$ref": "#/$defs/mapKey"},
+          "additionalProperties": {"type": "array", "minItems": 1,"uniqueItems": true,"items": {"$ref": "#/$defs/dns"}}
+        },
+        "flows": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["fromHostId", "endpointId", "protocol"],
+            "properties": {
+              "fromHostId": {"$ref": "#/$defs/id"},
+              "endpointId": {"$ref": "#/$defs/id"},
+              "protocol": {"$ref": "#/$defs/id"}
+            }
+          }
+        }
+      }
+    },
+    "endpoint": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["internalOrigin", "tlsName", "caRef", "path"],
+      "properties": {
+        "hostId": {"$ref": "#/$defs/id"},
+        "listenAddress": {"$ref": "#/$defs/address"},
+        "listenPort": {"$ref": "#/$defs/port"},
+        "internalOrigin": {"$ref": "#/$defs/origin"},
+        "publicOrigin": {"$ref": "#/$defs/origin"},
+        "tlsName": {"$ref": "#/$defs/dns"},
+        "caRef": {"$ref": "#/$defs/reference"},
+        "path": {"$ref": "#/$defs/path"}
+      },
+      "dependentRequired": {"listenAddress": ["listenPort", "hostId"],"listenPort": ["listenAddress", "hostId"]}
+    },
+    "client": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["clientId", "audience", "scopes", "claims"],
+      "properties": {
+        "clientId": {"$ref": "#/$defs/id"},
+        "audience": {"$ref": "#/$defs/text"},
+        "scopes": {"type": "array", "minItems": 1,"uniqueItems": true,"items": {"$ref": "#/$defs/id"}},
+        "claims": {
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": {"$ref": "#/$defs/mapKey"},
+          "additionalProperties": {"$ref": "#/$defs/text"}
+        },
+        "secretRef": {"$ref": "#/$defs/reference"}
+      }
+    },
+    "iam": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "providerId", "issuer", "jwks", "introspection", "tokenEndpoint", "caRef", "clients"],
+      "properties": {
+        "kind": {"enum": ["keycloak-ouf", "existing-iam"]},
+        "providerId": {"$ref": "#/$defs/id"},
+        "realm": {"$ref": "#/$defs/id"},
+        "issuer": {"$ref": "#/$defs/https"},
+        "jwks": {"$ref": "#/$defs/https"},
+        "introspection": {"$ref": "#/$defs/https"},
+        "tokenEndpoint": {"$ref": "#/$defs/https"},
+        "caRef": {"$ref": "#/$defs/reference"},
+        "clients": {
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": {"$ref": "#/$defs/mapKey"},
+          "additionalProperties": {"$ref": "#/$defs/client"}
+        },
+        "t2ProfileRef": {"$ref": "#/$defs/reference"}
+      },
+      "if": {"properties": {"kind": {"const": "keycloak-ouf"}}},
+      "then": {"required": ["realm"]}
+    },
+    "pki": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "caRef",
+        "renewBeforeDays",
+        "certificates",
+        "installerKeyRef",
+        "attestorKeyRef",
+        "installerPublicKeyRef",
+        "attestorPublicKeyRef"
+      ],
+      "properties": {
+        "caRef": {"$ref": "#/$defs/reference"},
+        "renewBeforeDays": {"$ref": "#/$defs/positive"},
+        "certificates": {
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": {"$ref": "#/$defs/mapKey"},
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["hostId", "sans", "certRef", "keyRef"],
+            "properties": {
+              "hostId": {"$ref": "#/$defs/id"},
+              "sans": {"type": "array", "minItems": 1,"uniqueItems": true,"items": {"$ref": "#/$defs/text"}},
+              "certRef": {"$ref": "#/$defs/reference"},
+              "keyRef": {"$ref": "#/$defs/reference"}
+            }
+          }
+        },
+        "installerKeyRef": {"$ref": "#/$defs/reference"},
+        "attestorKeyRef": {"$ref": "#/$defs/reference"},
+        "installerPublicKeyRef": {"$ref": "#/$defs/reference"},
+        "attestorPublicKeyRef": {"$ref": "#/$defs/reference"}
+      }
+    },
+    "database": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "endpointId",
+        "name",
+        "schema",
+        "ownerRole",
+        "migrationRole",
+        "migrationSecretRef",
+        "appRole",
+        "secretRef",
+        "extensions",
+        "backupRef"
+      ],
+      "properties": {
+        "endpointId": {"$ref": "#/$defs/id"},
+        "name": {"$ref": "#/$defs/id"},
+        "schema": {"$ref": "#/$defs/id"},
+        "ownerRole": {"$ref": "#/$defs/id"},
+        "migrationRole": {"$ref": "#/$defs/id"},
+        "migrationSecretRef": {"$ref": "#/$defs/reference"},
+        "appRole": {"$ref": "#/$defs/id"},
+        "secretRef": {"$ref": "#/$defs/reference"},
+        "extensions": {"type": "array", "uniqueItems": true,"items": {"$ref": "#/$defs/id"}},
+        "backupRef": {"$ref": "#/$defs/reference"}
+      }
+    },
+    "volume": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["hostId", "path", "uid", "gid", "mode", "backupRef"],
+      "properties": {
+        "hostId": {"$ref": "#/$defs/id"},
+        "path": {"$ref": "#/$defs/path"},
+        "uid": {"type": "integer", "minimum": 0},
+        "gid": {"type": "integer", "minimum": 0},
+        "mode": {"type": "string", "pattern": "^[0-7]{3,4}(?![\\s\\S])"},
+        "backupRef": {"$ref": "#/$defs/reference"}
+      }
+    },
+    "s3": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["endpointId", "bucket", "region", "pathStyle", "secretRef", "backupRef"],
+      "properties": {
+        "endpointId": {"$ref": "#/$defs/id"},
+        "bucket": {"$ref": "#/$defs/text"},
+        "region": {"$ref": "#/$defs/text"},
+        "pathStyle": {"type": "boolean"},
+        "secretRef": {"$ref": "#/$defs/reference"},
+        "backupRef": {"$ref": "#/$defs/reference"}
+      }
+    },
+    "storage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["databases", "volumes", "s3"],
+      "properties": {
+        "databases": {
+          "type": "object",
+          "propertyNames": {"$ref": "#/$defs/mapKey"},
+          "additionalProperties": {"$ref": "#/$defs/database"}
+        },
+        "volumes": {
+          "type": "object",
+          "propertyNames": {"$ref": "#/$defs/mapKey"},
+          "additionalProperties": {"$ref": "#/$defs/volume"}
+        },
+        "s3": {
+          "type": "object",
+          "propertyNames": {"$ref": "#/$defs/mapKey"},
+          "additionalProperties": {"$ref": "#/$defs/s3"}
+        }
+      }
+    },
+    "bind": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["target", "mode"],
+      "properties": {
+        "volumeId": {"$ref": "#/$defs/id"},
+        "secretRef": {"$ref": "#/$defs/reference"},
+        "target": {"$ref": "#/$defs/path"},
+        "mode": {"enum": ["ro", "rw"]}
+      },
+      "if": {"required": ["secretRef"]},
+      "then": {"properties": {"volumeId": false,"mode": {"const": "ro"}}},
+      "else": {"required": ["volumeId"]}
+    },
+    "features": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["r3", "t2", "batch", "vertical"],
+      "properties": {
+        "r3": {"type": "boolean"},
+        "t2": {"type": "boolean"},
+        "batch": {"type": "boolean"},
+        "vertical": {"type": "boolean"}
+      }
+    },
+    "release": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "manifestRef",
+        "manifestSha256",
+        "deployCommit",
+        "concurrency",
+        "timeoutSeconds",
+        "maxAttempts",
+        "maxElapsedSeconds",
+        "versions"
+      ],
+      "properties": {
+        "manifestRef": {"$ref": "#/$defs/reference"},
+        "manifestSha256": {"type": "string", "pattern": "^[a-f0-9]{64}(?![\\s\\S])"},
+        "deployCommit": {"type": "string", "pattern": "^[a-f0-9]{40}(?![\\s\\S])"},
+        "concurrency": {"$ref": "#/$defs/positive"},
+        "timeoutSeconds": {"$ref": "#/$defs/positive"},
+        "maxAttempts": {"$ref": "#/$defs/positive"},
+        "maxElapsedSeconds": {"$ref": "#/$defs/positive"},
+        "versions": {
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": {"$ref": "#/$defs/mapKey"},
+          "additionalProperties": {
+            "type": "string",
+            "pattern": "^(?!ref:)(?!latest(?![\\s\\S]))[A-Za-z0-9][A-Za-z0-9_.+@:-]*(?![\\s\\S])"
+          }
+        }
+      }
+    },
+    "module": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["module", "enabled"],
+      "properties": {
+        "module": {"enum": ["udp", "semantic", "onboarding", "ingestion", "gateway", "mcp"]},
+        "enabled": {"type": "boolean"},
+        "hostId": {"$ref": "#/$defs/id"},
+        "tenantIds": {"type": "array", "minItems": 1,"uniqueItems": true,"items": {"$ref": "#/$defs/id"}},
+        "networkIds": {"type": "array", "minItems": 1,"uniqueItems": true,"items": {"$ref": "#/$defs/id"}},
+        "dependsOn": {"type": "array", "uniqueItems": true,"items": {"$ref": "#/$defs/id"}},
+        "endpointIds": {"type": "object"},
+        "container": {"$ref": "#/$defs/id"},
+        "uid": {"type": "integer", "minimum": 0},
+        "gid": {"type": "integer", "minimum": 0},
+        "binds": {"type": "array", "items": {"$ref": "#/$defs/bind"}},
+        "readiness": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["port", "path", "attempts"],
+          "properties": {
+            "port": {"$ref": "#/$defs/port"},
+            "path": {"$ref": "#/$defs/path"},
+            "attempts": {"$ref": "#/$defs/positive"}
+          }
+        },
+        "limits": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["cpuMillis", "memoryBytes", "maxInFlight"],
+          "properties": {
+            "cpuMillis": {"$ref": "#/$defs/positive"},
+            "memoryBytes": {"$ref": "#/$defs/positive"},
+            "maxInFlight": {"$ref": "#/$defs/positive"}
+          }
+        },
+        "settings": {"type": "object"},
+        "databaseId": {"$ref": "#/$defs/id"},
+        "s3Id": {"$ref": "#/$defs/id"},
+        "clientId": {"$ref": "#/$defs/id"},
+        "springProfiles": {"type": "array", "minItems": 1,"uniqueItems": true,"items": {"$ref": "#/$defs/id"}}
+      },
+      "if": {"properties": {"enabled": {"const": true}}},
+      "then": {
+        "required": [
+          "hostId",
+          "tenantIds",
+          "networkIds",
+          "dependsOn",
+          "endpointIds",
+          "container",
+          "uid",
+          "gid",
+          "binds",
+          "readiness",
+          "limits",
+          "settings"
+        ]
+      },
+      "allOf": [
+        {
+          "if": {"properties": {"module": {"const": "udp"}}},
+          "then": {
+            "properties": {
+              "endpointIds": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["listen"],
+                "properties": {"listen": {"$ref": "#/$defs/id"}}
+              },
+              "settings": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["OUF_UDP_HISTORICAL_CONTRACT_CATALOG_PATH", "OUF_UDP_GRID_MANIFEST"],
+                "properties": {
+                  "OUF_UDP_HISTORICAL_CONTRACT_CATALOG_PATH": {"$ref": "#/$defs/path"},
+                  "OUF_UDP_GRID_MANIFEST": {"$ref": "#/$defs/path"}
+                }
+              }
+            },
+            "if": {"properties": {"enabled": {"const": true}}},
+            "then": {"required": ["databaseId", "s3Id", "clientId", "springProfiles"]}
+          }
+        },
+        {
+          "if": {"properties": {"module": {"const": "semantic"}}},
+          "then": {
+            "properties": {
+              "endpointIds": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["listen"],
+                "properties": {"listen": {"$ref": "#/$defs/id"},"gateway": {"$ref": "#/$defs/id"}}
+              },
+              "settings": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["OUF_SCHEMA_GOV_ENABLED", "OUF_DISCOVERY_WORKER_ENABLED", "mirror"],
+                "properties": {
+                  "OUF_SCHEMA_GOV_ENABLED": {"type": "boolean"},
+                  "OUF_DISCOVERY_WORKER_ENABLED": {"type": "boolean"},
+                  "mirror": {"type": "boolean"},
+                  "OUF_SCHEMA_GOV_CLIENT_SECRET_FILE": {"$ref": "#/$defs/path"}
+                },
+                "if": {"properties": {"OUF_SCHEMA_GOV_ENABLED": {"const": true}}},
+                "then": {"required": ["OUF_SCHEMA_GOV_CLIENT_SECRET_FILE"]},
+                "else": {"properties": {"OUF_SCHEMA_GOV_CLIENT_SECRET_FILE": false}}
+              },
+              "s3Id": false,
+              "clientId": false
+            },
+            "if": {"properties": {"enabled": {"const": true}}},
+            "then": {"required": ["databaseId", "springProfiles"]},
+            "allOf": [
+              {
+                "if": {
+                  "properties": {"settings": {"properties": {"OUF_SCHEMA_GOV_ENABLED": {"const": true}}}}
+                },
+                "then": {"properties": {"endpointIds": {"required": ["gateway"]}}}
+              },
+              {
+                "if": {"properties": {"springProfiles": {"contains": {"const": "file-first"}}}},
+                "then": {
+                  "properties": {
+                    "settings": {
+                      "properties": {
+                        "OUF_SCHEMA_GOV_ENABLED": {"const": false},
+                        "OUF_DISCOVERY_WORKER_ENABLED": {"const": false},
+                        "mirror": {"const": false}
+                      }
+                    }
+                  }
+                }
+              }
+            ]
+          }
+        },
+        {
+          "if": {"properties": {"module": {"const": "onboarding"}}},
+          "then": {
+            "properties": {
+              "endpointIds": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["listen", "staging", "semantic", "udpIdentity"],
+                "properties": {
+                  "listen": {"$ref": "#/$defs/id"},
+                  "staging": {"$ref": "#/$defs/id"},
+                  "semantic": {"$ref": "#/$defs/id"},
+                  "udpIdentity": {"$ref": "#/$defs/id"}
+                }
+              },
+              "settings": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "OUF_ONB_SEMANTIC_TOKEN_FILE",
+                  "OUF_ONB_UDP_IDENTITY_TOKEN_FILE",
+                  "OUF_ONB_PREVIEW_CURSOR_KEY_FILE",
+                  "OUF_ONBOARDING_FILES_CSV_MAX_BYTES",
+                  "ouf.onboarding.object-store.read-path",
+                  "ouf.onboarding.object-store.token-file"
+                ],
+                "properties": {
+                  "OUF_ONB_SEMANTIC_TOKEN_FILE": {"$ref": "#/$defs/path"},
+                  "OUF_ONB_UDP_IDENTITY_TOKEN_FILE": {"$ref": "#/$defs/path"},
+                  "OUF_ONB_PREVIEW_CURSOR_KEY_FILE": {"$ref": "#/$defs/path"},
+                  "OUF_ONBOARDING_FILES_CSV_MAX_BYTES": {"$ref": "#/$defs/positive"},
+                  "ouf.onboarding.object-store.read-path": {"$ref": "#/$defs/path"},
+                  "ouf.onboarding.object-store.token-file": {"$ref": "#/$defs/path"}
+                }
+              },
+              "s3Id": false,
+              "clientId": false
+            },
+            "if": {"properties": {"enabled": {"const": true}}},
+            "then": {"required": ["databaseId", "springProfiles"]}
+          }
+        },
+        {
+          "if": {"properties": {"module": {"const": "ingestion"}}},
+          "then": {
+            "properties": {
+              "endpointIds": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["listen", "gateway"],
+                "properties": {"listen": {"$ref": "#/$defs/id"},"gateway": {"$ref": "#/$defs/id"}}
+              },
+              "settings": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "OUF_ING_GATEWAY_READ_KEY_FILE",
+                  "ouf.ingestion.activation.token-file",
+                  "OUF_ING_VERTICAL_ENABLED"
+                ],
+                "properties": {
+                  "OUF_ING_GATEWAY_READ_KEY_FILE": {"$ref": "#/$defs/path"},
+                  "ouf.ingestion.activation.token-file": {"$ref": "#/$defs/path"},
+                  "OUF_ING_VERTICAL_ENABLED": {"type": "boolean"}
+                }
+              },
+              "s3Id": false
+            },
+            "if": {"properties": {"enabled": {"const": true}}},
+            "then": {"required": ["databaseId", "clientId", "springProfiles"]}
+          }
+        },
+        {
+          "if": {"properties": {"module": {"const": "gateway"}}},
+          "then": {
+            "properties": {
+              "endpointIds": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["listen"],
+                "properties": {"listen": {"$ref": "#/$defs/id"}}
+              },
+              "settings": {"type": "object", "additionalProperties": false,"properties": {}},
+              "databaseId": false,
+              "s3Id": false,
+              "springProfiles": false
+            },
+            "if": {"properties": {"enabled": {"const": true}}},
+            "then": {"required": ["clientId"]}
+          }
+        },
+        {
+          "if": {"properties": {"module": {"const": "mcp"}}},
+          "then": {
+            "properties": {
+              "endpointIds": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["listen", "gateway", "recovery", "authorizationBundle"],
+                "properties": {
+                  "listen": {"$ref": "#/$defs/id"},
+                  "gateway": {"$ref": "#/$defs/id"},
+                  "recovery": {"$ref": "#/$defs/id"},
+                  "authorizationBundle": {"$ref": "#/$defs/id"}
+                }
+              },
+              "settings": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["MCP_OIDC_CLIENT_SECRET_FILE", "MCP_FINGERPRINT_KEY_FILE"],
+                "properties": {
+                  "MCP_OIDC_CLIENT_SECRET_FILE": {"$ref": "#/$defs/path"},
+                  "MCP_FINGERPRINT_KEY_FILE": {"$ref": "#/$defs/path"},
+                  "MCP_DATABASE_URL_FILE": {"$ref": "#/$defs/path"}
+                }
+              },
+              "s3Id": false,
+              "springProfiles": false
+            },
+            "if": {"properties": {"enabled": {"const": true}}},
+            "then": {"required": ["databaseId", "clientId"]}
+          }
+        }
+      ]
+    }
+  }
+}

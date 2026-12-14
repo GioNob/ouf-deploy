@@ -303,7 +303,8 @@ class ReleaseTest(unittest.TestCase):
         import store
         dispatch = runpy.run_path(str(ROOT / "scripts/ouf-a2-executor"))["dispatch"]
         cfg = dict(repositoryId=10, environmentId=20, branch="protected", environment="test",
-                   reviewerIds=[30], commit="a"*40, runner="fixture", fingerprintKeyFile=self.p.get("fingerprintKeyFile"), modules={self.p["module"]: self.p})
+                   reviewerIds=[30], commit="a"*40, runner="fixture", runnerName="fixture-host",
+                   fingerprintKeyFile=self.p.get("fingerprintKeyFile"), modules={self.p["module"]: self.p})
         req = dict(run="1", attempt="1", commit=cfg["commit"], operation="module-release",
                    module=self.p["module"], phase="plan")
         req["digest"] = mandate.intent(req)
@@ -317,7 +318,13 @@ class ReleaseTest(unittest.TestCase):
                        reviewers=[{"type":"User", "reviewer":user}])])
             approval = dict(state="approved", comment="",
                             user=user, environments=[env])
-            jobs = {"jobs": [dict(status="in_progress", runner_name="fixture", name=req["phase"] + " " + req["digest"])]}
+            job = dict(status="in_progress", runner_name=cfg["runnerName"], name=f"{req['phase']} {req['digest']}")
+            if req["operation"] == "module-install":
+                identity = sha(cfg["runnerName"].encode())
+                binding = mandate.digest([identity, req["run"], req["attempt"], req["commit"], req["module"]])
+                job["name"] += " " + binding
+                job["id"] = int(req["run"]) * 10 + ("plan", "apply", "rollback").index(req["phase"])
+            jobs = {"jobs": [job]}
             with patch.object(self.rt, "client", InstalledDocker):
                 return dispatch(req, cfg, self.root, Mock(side_effect=[run, jobs, dict(protected=True,
                                 commit={"sha":cfg["commit"]}), env, [approval] * approval_count]))

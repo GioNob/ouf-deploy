@@ -294,9 +294,10 @@ class Workflow(unittest.TestCase):
         self.assertEqual(jobs["intent"]["if"], "github.ref_type == 'branch' && " + module_install["jobs"]["intent"]["if"])
         self.assertEqual(jobs["status"]["if"], "inputs.command == 'status'")
         self.assertEqual(jobs["apply"]["if"], "inputs.command != 'status'")
+        # Administration stays on the test host regardless of the module install route.
         for phase in ("status", "apply"):
             self.assertEqual(jobs[phase]["needs"], "intent")
-            self.assertEqual(jobs[phase]["runs-on"], module_install["jobs"]["plan"]["runs-on"])
+            self.assertEqual(jobs[phase]["runs-on"], ["self-hosted", "Linux", "X64", "ouf-vps-test"])
         self.assertNotIn("environment", jobs["status"])
         self.assertEqual(jobs["apply"]["environment"], "ouf-vps-privileged")
         intent_source = jobs["intent"]["steps"][1]["run"].splitlines()[1:-1]

@@ -68,6 +68,12 @@
     "tests": "tests/test_module_release_flyway.py",
     "scope": "JAR sintetico, storia simulata V47-V49 e ritorno. Rifiutati gli alias JVM con virgolette interne e i riferimenti a file di opzioni in ambiente e nel comando. Accettato il Class-Path locale su più righe della fixture simulata. Inventariata V50 in extra.jar e bloccata dalla review prima del segnale. Dopo il run 49161638429 resta da ripetere native in CI. Nessuna verifica sul sito."
   },
+  "a2PromotionDenials": {
+    "dateLocal": "2026-12-14",
+    "status": "OFFLINE_ONLY",
+    "passed": ["DEP_58LJ_01", "DEP_58LJ_04", "DEP_58LK_01", "DEP_58LM_02", "DEP_58QI_02"],
+    "pendingReview": {"DEP_58LO_03": ["scripts/install-ouf-a2.py", "scripts/ouf-a2-executor"]}
+  },
   "semanticD080": {
     "dateLocal": "2026-12-13",
     "status": "HOSTED_ABA_PASSED",
