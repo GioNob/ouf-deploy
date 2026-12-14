@@ -2,6 +2,7 @@
 
 import io
 import json
+import re
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from ipaddress import IPv6Network
@@ -10,6 +11,7 @@ from urllib.parse import urlsplit
 
 from site_profile_fixture import v1, v2, v3
 from tools.site_profile import Invalid, loads, read_profile, validate
+from tools.site_profile.credential_schema import credential_patterns
 from tools.site_profile.schema import SCHEMA
 
 
@@ -200,6 +202,32 @@ def schema_cases():
     profile = v1(ipv6=True)
     profile["endpoints"]["mcp"]["internalOrigin"] = f"https://{subnet[1]}:1"
     yield profile, ("INVALID_FORMAT", "$.endpoints.*.internalOrigin")
+    # Use a valid version so that only the key can cause rejection in either map.
+    for key in ("PGPASSWORD", "db:PGPASSWORD", "service:client:Secret", "db:password"):
+        profile = v1(ipv6=False)
+        profile["release"]["versions"][key] = "1.0"
+        yield profile, ("INLINE_CREDENTIAL", "$.release.versions")
+        profile = v1(ipv6=False)
+        profile["iam"]["clients"]["mcp"]["claims"][key] = "1.0"
+        yield profile, ("INLINE_CREDENTIAL", "$.iam.clients.*.claims")
+    for key in ("dbPassword", "APIKeyId", "connection:string:mode", "db:Key:role",
+                "sslpassword", "snmp:community", "db:REDISCLI_AUTH", "docker_auth_config",
+                "token:configFile", "secretFile:role", "db:passwordEnv"):
+        profile = v1()
+        profile["iam"]["clients"]["mcp"]["claims"][key] = "SYNTHETIC_ENV"
+        yield profile, ("INLINE_CREDENTIAL", "$.iam.clients.*.claims")
+    profile = v1()
+    profile["iam"]["clients"]["mcp"]["claims"]["passwordEnv"] = "1.0"
+    yield profile, ("INLINE_CREDENTIAL", "$.iam.clients.*.claims")
+    profile = v1()
+    profile["release"]["versions"]["passwordEnv"] = "SYNTHETIC_ENV"
+    yield profile, ("INVALID_FORMAT", "$.release.versions.*")
+    profile = v1()
+    profile["iam"]["clients"]["mcp"]["claims"]["passwordEnv"] = "SYNTHETIC_ENV"
+    profile["release"]["versions"]["passwordEnv"] = "V1"
+    for key in ("db:engine", "tokenizer", "publicKeyId", "db:passwordFile", "secretFile:configFile"):
+        profile["release"]["versions"][key] = "1.0"
+    yield profile, None
 
 
 class SiteProfileTest(unittest.TestCase):
@@ -244,6 +272,25 @@ class SiteProfileTest(unittest.TestCase):
                     expected = ("INLINE_CREDENTIAL", field)
                     self.assert_invalid(validate, profile, expected)
                     self.assert_invalid(loads, json.dumps(profile), expected)
+
+    def test_schema_credential_rules_without_reader(self):
+        # Exercise the schema even when the reader's early diagnostic masks a missing rule.
+        definitions = SCHEMA["$defs"]
+        for owner, name in (("release", "versions"), ("client", "claims")):
+            rule = definitions[owner]["properties"][name]
+            self.assertIn({"$ref": "#/$defs/credentialKeys"}, rule.get("allOf", []))
+        patterns = definitions["credentialKeys"]["patternProperties"]
+        self.assertEqual(patterns, credential_patterns())
+        for index, (profile, expected) in enumerate(schema_cases()):
+            if expected and expected[0] != "INLINE_CREDENTIAL":
+                continue
+            with self.subTest(case=index):
+                maps = [profile["release"]["versions"]]
+                maps.extend(client["claims"] for client in profile["iam"]["clients"].values())
+                rejected = any(rule is False or not re.search(rule["pattern"], value)
+                               for mapping in maps for key, value in mapping.items()
+                               for pattern, rule in patterns.items() if re.search(pattern, key))
+                self.assertEqual(rejected, expected is not None)
 
     def test_c7_topologies_and_iam(self):
         single, remote, split = v1(), v2(), v2(remote_db=True)

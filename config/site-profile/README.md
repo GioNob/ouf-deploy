@@ -33,12 +33,20 @@ sconosciuta `?`, un indice parte da zero. Per esempio `OUT_OF_RANGE` su
 e JSON malformato usano `READ_FAILED` e `INVALID_JSON` sulla radice.
 I nomi pubblici dei campi seguono lo schema, anche quando contengono punti.
 
-Nelle mappe `release.versions` e `iam.clients.*.claims` il lettore controlla
-anche i nomi delle credenziali, compresi quelli composti con `:`. Dopo la
+Nelle mappe `release.versions` e `iam.clients.*.claims` lo schema e il lettore
+controllano i nomi delle credenziali, compresi quelli composti con `:`. Dopo la
 verifica delle chiavi obbligatorie e della sintassi dei nomi, una chiave
 di credenziale produce `INLINE_CREDENTIAL` sul percorso della mappa prima
 del controllo dei valori. Per una normale chiave di componente con versione
 malformata resta `INVALID_FORMAT` su `$.release.versions.*`.
+
+Il controllo considera sia il nome composto sia ogni segmento separato da
+`:`. L'ultimo termine `FILE` esenta solo il nome in esame. Per le chiavi
+senza namespace che terminano in `Env`, il riferimento a una variabile
+d'ambiente deve rispettare anche il formato del valore della mappa.
+Il comando `python -B -m tools.site_profile.credential_schema` stampa
+`$defs.credentialKeys.patternProperties` a partire dal vocabolario del
+contratto. I test verificano che lo schema pubblicato sia allineato.
 
 ## Dati e ordine
 
