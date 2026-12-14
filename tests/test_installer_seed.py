@@ -1003,6 +1003,15 @@ class Guest(unittest.TestCase):
             guest.record("probe.json", {"a": 1})
         self.assertEqual(order[:2], ["sync", "open probe.json"])
 
+    def test_execute_syncs_before_preflight(self):
+        order = []
+        self.syncs.side_effect = lambda: order.append("sync")
+        with patch.object(guest, "locked", side_effect=lambda: order.append("lock") or nullcontext()), \
+             patch.object(guest, "read", side_effect=guest.Held("STOP")):
+            with self.assertRaises(guest.Held):
+                guest.execute("status")
+        self.assertEqual(order[:2], ["sync", "lock"])
+
     def test_damaged_binary_before_boot_record(self):
         self.binaries[0].write_bytes(b"")
         with self.assertRaisesRegex(guest.Held, "^SEED_RUNTIME_DIGEST$"):

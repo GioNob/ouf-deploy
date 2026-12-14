@@ -693,6 +693,9 @@ def verify_scripts(seed):
 
 
 def execute(mode, raw=b""):
+    # Effects before the seed (cloud-init SSH host keys) must survive a reset during
+    # the preflight, which can wait for NTP before the first record (banco R2b).
+    os.sync()
     with locked():
         if mode == "boot":
             check_boot_cloud()
