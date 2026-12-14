@@ -1688,3 +1688,11 @@ quattro secondi a fronte di uno richiesto. Il driver misura ora i tempi in
 PostgreSQL, verifica il blocco durante DRAINING e fotografa le impronte di
 #88 in ACTIVE prima di iniziare il drain. Verifiche locali superate con
 48 test D-080 e 4 di rilascio Semantic. Nessun dispatch. Restare sulla 45.
+
+## 14 dicembre 2026 · Task 88 · Guardia ENV del row-model
+
+Riprodotto `SEMANTIC_ROW_MODEL_DRIFT` nel book e nella CREATE con due
+canali di fixture. Il controllo ammette i riferimenti invariati dell’origine
+firmata e respinge override nei nomi del configtree e nelle opzioni Java.
+Verificate offline le proiezioni A e B e le riprese. Nessun accesso al sito.
+[Regola e limiti del controllo](design/SEMANTIC_ROW_MODEL_SWITCHES.md#canali-di-configurazione).

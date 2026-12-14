@@ -103,7 +103,7 @@ def prepare(old, profile, successor_image=None, image_config=None, *, worker_ena
         expected["Config"]["Image"] = successor_image
         if review_batch is not None:
             need(REVIEW_BATCH + "=" + str(review_batch).lower() in env, ROW_DRIFT)
-        cfg["Env"], _ = row_environment(env, need, mirror=mirror)
+        cfg["Env"], _ = row_environment(env, need, origin=old, mirror=mirror)
         expected["Config"]["Env"] = list(cfg["Env"])
     if successor_image is not None:
         # The request always carries the gate Entrypoint, so the daemon ignores the image's own.

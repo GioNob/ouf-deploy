@@ -147,7 +147,7 @@ def check_row_frame(frame, original, model):
     require(frame['Config']['Image'] == frame['Image'] == original['image'] == model['sourceImage']
             and S.semantic_configuration(frame)
             == original['configurationSha256'] == model['sourceSha256'], PEER)
-    env, present = row_environment(frame['Config']['Env'], require, mirror=model.get('ontopia'))
+    env, present = row_environment(frame['Config']['Env'], require, origin=frame, mirror=model.get('ontopia'))
     expected = {**frame, 'Config': {**frame['Config'], 'Image': model['targetImage'], 'Env': env}}
     require(present == model['present'], PEER)
     check_row_target(expected, model)

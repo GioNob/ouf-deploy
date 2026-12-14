@@ -475,6 +475,9 @@ class Protocol(unittest.TestCase):
 
     def test_row_model_drift_before_admission(self):
         old = frame()
+        db = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        old["Config"]["Env"].append("SPRING_CONFIG_IMPORT=configtree:/fixture/db/")
+        old["Mounts"].append(dict(Type="bind", Source=str(db), Destination="/fixture/db", RW=False))
         fields = {}
         ci = dict(imageId=old["Image"], pullRequest=85, artifactId=1, repository="GioNob/ouf-semantic-registry",
                   workflow="module-ci.yml", manifestSchema="ouf.semantic-tested-image.v1", imageName="ouf-semantic-registry",
@@ -515,6 +518,11 @@ class Protocol(unittest.TestCase):
               patch.object(row_rules, "qualification"), patch.object(pipeline, "row_database") as review):
             pipeline.check_row_origin(cutover, fields, archive, old, predecessor, spec, None)
             review.reset_mock()
+            override = db / "ouf.semantic.discovery.sourcePolicy"
+            override.touch()
+            with self.assertRaisesRegex(mandate.Held, row_rules.ROW_DRIFT):
+                pipeline.check_row_origin(cutover, fields, archive, old, predecessor, spec, None)
+            override.unlink()
             for obj, change in ((site, {"image": old["Image"]}), (model, {"targetImage": "latest"}),
                                 (model, {"sourceArchiveSha256": "f"*64}), (candidate, {"zipSha256": "3"*64}),
                                 (site, {"originalCid": "1"*64}), (site, {"schema": "v2"}),
@@ -541,6 +549,95 @@ class Protocol(unittest.TestCase):
                     *(dict(values, enabled=v) for v in (1, "true", None))]:
             with self.assertRaises(mandate.Held):
                 semantic.row_model({"semantic": {"rowModel": bad, "discoveryDrain": DRAIN}})
+
+    def test_row_model_inherited_channels(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        db, args = root / "db", root / "launch.args"
+        db.mkdir()
+        (db / "spring.datasource.password").touch()
+        safe = b"-Djavax.net.ssl.trustStore=/fixture/store\n-Djavax.net.ssl.trustStoreType=PKCS12\n"
+        args.write_bytes(safe)
+        channels = ["SPRING_CONFIG_IMPORT=configtree:/fixture/db/", "JDK_JAVA_OPTIONS=@/fixture/java/launch.args"]
+        old = frame()
+        env = old["Config"]["Env"]
+        env[0] = semantic.WORKER + "=true"
+        env.extend(channels)
+        mounts = old["Mounts"] = [
+            dict(Type="bind", Source=str(db), Destination="/fixture/db", RW=False),
+            dict(Type="bind", Source=str(args), Destination="/fixture/java/launch.args", RW=False)]
+        old["HostConfig"]["Mounts"] = [dict(Type="bind", Source=m["Source"], Target=m["Destination"],
+                                               ReadOnly=True) for m in mounts]
+        profile = dict(image=old["Image"], configurationSha256=semantic.semantic_configuration(old),
+                       containerName="app")
+
+        def prepare(defaults=(), mirror=None):
+            switches = dict.fromkeys(row_rules.ROW_FIELDS, mirror is not None)
+            image = old["Image"] if mirror else "sha256:" + "f"*64
+            return semantic.prepare(old, profile, image, {"Env": list(defaults)}, worker_enabled=True,
+                                    row_model=switches, mirror=mirror)[0]["Env"]
+
+        with patch.object(row_rules.os, "open", wraps=os.open) as opened:
+            self.assertEqual(prepare(), env)
+            self.assertEqual([call.args[0] for call in opened.call_args_list], [args])
+        plan = dict(template=semantic.profile_template(old), request=dict(Env=env.copy()),
+                    rowModel=dict(sourceSha256=profile["configurationSha256"]))
+        forward = SimpleNamespace(forward=True)
+        pipeline.verify_row_request(forward, plan)
+        with patch.dict(plan["request"], Env=env[:-1]), self.assertRaisesRegex(mandate.Held, row_rules.ROW_DRIFT):
+            pipeline.verify_row_request(forward, plan)
+        mirror = dict(snapshotDirectory="/fixture/snap", manifestSha256="a"*64)
+        self.assertEqual(prepare(mirror=mirror)[:-6], env)
+        for channel in channels:
+            with self.assertRaisesRegex(mandate.Held, row_rules.ROW_DRIFT):
+                prepare([channel])
+        for changed in (env[:-1], env + [channels[0]], env[:-1] + ["JDK_JAVA_OPTIONS=@/other"]):
+            with self.assertRaisesRegex(mandate.Held, row_rules.ROW_DRIFT):
+                row_rules.row_environment(changed, mandate.need, origin=old)
+        for key in ("ouf.semantic.row-model.remoteEnabled", "OUF_SEM_ROW_MODEL_V2_ENABLED",
+                    "Ouf.Sem.RowModel.ENABLED", "ouf.ontopia.mirror-enabled",
+                    "ouf.ontopia.snapshotDirectory", "OUF_ONTOPIA_MANIFEST_SHA256",
+                    "ouf.semantic.discovery.source-policy", "OUF_SEM_DISCOVERY_SOURCE_POLICY",
+                    "spring.application.json", "spring.config.import"):
+            with self.subTest(key=key):
+                args.write_bytes(safe + b" -D" + key.encode() + b"=opaque")
+                with self.assertRaisesRegex(mandate.Held, "^" + row_rules.ROW_DRIFT + "$"):
+                    prepare()
+                args.write_bytes(safe)
+                (db / key).touch()
+                with self.assertRaisesRegex(mandate.Held, row_rules.ROW_DRIFT):
+                    prepare()
+                (db / key).unlink()
+        for bad in (b"@/nested", b"-Dfoo=ok\t-Douf.semantic.row-model.enabled",
+                    b"'-Douf.ontopia.mirror.enabled=true'", b"-Dfoo=\"x\\\ny\"", b"-XX:Flags=/more"):
+            args.write_bytes(bad)
+            with self.assertRaisesRegex(mandate.Held, row_rules.ROW_DRIFT):
+                prepare()
+        args.write_bytes(safe)
+        for blocked in ([], mounts + [mounts[0]], mounts + [dict(mounts[1], Destination="/fixture/db/key")]):
+            with patch.dict(old, Mounts=blocked), self.assertRaisesRegex(mandate.Held, row_rules.ROW_DRIFT):
+                row_rules.row_environment(env, mandate.need, origin=old)
+        for change in (dict(RW=True), dict(Type="volume"), dict(Source=str(root / "absent"))):
+            with patch.dict(mounts[1], change), self.assertRaisesRegex(mandate.Held, row_rules.ROW_DRIFT):
+                row_rules.row_environment(env, mandate.need, origin=old)
+        nested = db / "ouf.semantic.row-model"
+        nested.mkdir()
+        (nested / "enabled").touch()
+        with self.assertRaisesRegex(mandate.Held, row_rules.ROW_DRIFT):
+            prepare()
+        for direction in (forward, SimpleNamespace(forward=False, original=lambda: plan)):
+            with self.assertRaisesRegex(mandate.Held, row_rules.ROW_DRIFT):
+                pipeline.verify_row_request(direction, plan)
+
+    def test_row_model_refuses_indirect_or_noncanonical_channels(self):
+        for entry in ("SPRING_CONFIG_IMPORT=configtree:relative/", "SPRING_CONFIG_IMPORT=configtree:/missing-slash",
+                      "SPRING_CONFIG_IMPORT=optional:configtree:/one/", "SPRING_CONFIG_IMPORT=configtree:/one/,file:/two/",
+                      "SPRING_CONFIG_IMPORT=configtree:/a/../b/", "SPRING_CONFIG_IMPORT=configtree:/a/*/",
+                      "JDK_JAVA_OPTIONS=@relative", "JDK_JAVA_OPTIONS=@/file -Dx=1", "JDK_JAVA_OPTIONS=@/file/",
+                      "JDK_JAVA_OPTIONS=@//file", "JDK_JAVA_OPTIONS=-Dfoo=bar", "jdk.java.options=@/file",
+                      "spring.config.import=configtree:/one/", "SPRING_CONFIG_LOCATION=/other"):
+            with self.subTest(entry=entry), self.assertRaisesRegex(mandate.Held, row_rules.ROW_DRIFT):
+                mounts = Mock(__iter__=Mock(side_effect=AssertionError("unexpected mount lookup")))
+                row_rules.row_environment([entry], mandate.need, origin={"Config": {"Env": [entry]}, "Mounts": mounts})
 
     def test_row_model_only_exact_env_delta(self):
         flags = ["OUF_SEM_ROW_MODEL_" + suffix for suffix in ("ENABLED", "REMOTE_ENABLED", "V2_ENABLED")]

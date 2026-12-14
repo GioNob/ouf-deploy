@@ -1,5 +1,13 @@
 # Stato corrente OUF
 
+## Sprint 05 · Task 88 · ENV di origine Semantic · 14 dicembre 2026
+
+Riprodotto e corretto offline il rifiuto del configtree e del file Java
+ereditati dalla 45. Il [book R3](OUF_SEMANTIC_T2_RELEASE_ANY_ORIGIN.md#d-140)
+e A2 controllano l’origine firmata e le chiavi esposte dai bind. Le fixture
+coprono la proiezione della 46 e il delta di B. Nessun cambio sul sito.
+Resta da verificare il preflight della 46 con il kit aggiornato dopo review.
+
 ## Sprint 05 · Integrazione congiunta A2 · 14 dicembre 2026
 
 Il ramo di integrazione parte da `origin/main` e comprende

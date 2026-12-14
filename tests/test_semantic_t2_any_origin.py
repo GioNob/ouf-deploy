@@ -497,10 +497,19 @@ class AnyOrigin(unittest.TestCase):
 
     def test_row_model_book_recomputes_target_before_stop(self):
         image = 'sha256:' + '3'*64
-        env = ['KEEP=yes', 'OUF_SEM_ROW_MODEL_REMOTE_ENABLED=false']
+        env = ['KEEP=yes', 'OUF_SEM_ROW_MODEL_REMOTE_ENABLED=false',
+               'SPRING_CONFIG_IMPORT=configtree:/fixture/db/',
+               'JDK_JAVA_OPTIONS=@/fixture/trust/launch.args']
+        root = Path(self.enterContext(TemporaryDirectory()))
+        db, args = root / 'db', root / 'launch.args'
+        db.mkdir()
+        (db / 'spring.datasource.password').touch()
+        args.write_bytes(b'-Djavax.net.ssl.trustStore=/fixture/store\n')
         old = dict(Id='a'*64, Image=image, Config=dict(Hostname='fixture', Env=env),
                    HostConfig={}, NetworkSettings={'Networks': {'backend': {
                        'Aliases': ['a'*12, 'service', '0123456789ab']}}}, Mounts=[], Path='gate', Args=[])
+        old['Mounts'] = [dict(Type='bind', Source=str(db), Destination='/fixture/db', RW=False),
+                         dict(Type='bind', Source=str(args), Destination='/fixture/trust/launch.args', RW=False)]
         new = 'sha256:' + '8'*64
         old['Config']['Image'] = image
         target = {**old, 'Image': new, 'Config': dict(Image=new, Hostname='fixture', Env=list(env))}
@@ -513,6 +522,12 @@ class AnyOrigin(unittest.TestCase):
                      sourceImage=image, targetImage=new, sourceCiSha256='1'*64, sourceArchiveSha256='2'*64,
                      ciSha256='4'*64, archiveSha256='5'*64, qualificationSha256='6'*64)
         T2.check_row_frame(old, original, model)
+        with patch.dict(old['Config'], Env=env[:-1]), self.assertRaisesRegex(T2.A.OperationDenied, T2.PEER):
+            T2.check_row_frame(old, original, model)
+        args.write_bytes(b'-Douf.semantic.row-model.v2-enabled=false')
+        with self.assertRaisesRegex(T2.A.OperationDenied, 'SEMANTIC_ROW_MODEL_DRIFT'):
+            T2.check_row_frame(old, original, model)
+        args.write_bytes(b'-Djavax.net.ssl.trustStore=/fixture/store\n')
         allocated = dict(target, Id='b'*64)
         endpoint = allocated['NetworkSettings']['Networks']['backend']
         endpoint['Aliases'].append('b'*12)

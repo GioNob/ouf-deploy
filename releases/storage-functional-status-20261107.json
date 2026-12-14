@@ -5,6 +5,14 @@
   "ownerDirection": "MAKE_SEAWEEDFS_WORK_THEN_REPEATABLE_E2E_INDUSTRIALIZE_LATER",
   "document": "docs/OUF_STORAGE_MINIPET.md",
   "status": "F1_PASS_WIDE_COMPONENTS_READY_DISCOVERY_ACTIVATION_PENDING",
+  "semanticT2RowEnvironment": {
+    "dateLocal": "2026-12-14",
+    "status": "OFFLINE_ONLY",
+    "document": "docs/design/SEMANTIC_ROW_MODEL_SWITCHES.md#canali-di-configurazione",
+    "origin": 45,
+    "inheritedOnly": ["SPRING_CONFIG_IMPORT", "JDK_JAVA_OPTIONS"],
+    "pending": ["review", "sitePreflight46"]
+  },
   "semanticT2D141": {
     "dateLocal": "2026-12-14",
     "status": "OFFLINE_ONLY",
