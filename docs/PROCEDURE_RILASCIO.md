@@ -1007,6 +1007,24 @@ In caso di `HELD`, esito `COMMIT` incerto o scadenza, sospendere l’avanzamento
 
 Nel verbale registrare orari, mandato, decisioni GO/NO-GO e approvazioni per fase. Per ogni passo riportare `<modulo>`, `<versione>`, SHA Deploy e teste dei treni, run, tentativo, digest di piani e artefatti, riferimenti alle ricevute, CID e image ID, versione e impronta delle teste R3, journal e acceptance, storia delle migrazioni e risultati delle sonde. Riportare binding e quota prima e dopo, esiti MCP/THS, `batchOptIn`, stato finale dei cancelli ed eventuali ritorni. Conservare gli snapshot e i dettagli di installazione nel fascicolo riservato e riportarne nel verbale i riferimenti.
 
+### Semantic T2 · D-080 con #88 (D-140 e D-141)
+
+Dopo la review su `main` usare i [comandi di dispatch](report-79c.md#note-per-il-reviewer).
+Conservare il JSON e il bundle Sigstore di entrambi i run. Confrontare i pin
+di #85 e le identità verificate di #88 tra ricevute e con la release prevista.
+
+1. [88a](../config/semantic-d080/88a.json) prova 46 e 47 con tripla 000.
+   Verificare anche `urgent47`, con timeout breve, DRAIN_FAILED, arresto
+   prima dell’autorizzazione, contatore degli invii invariato e ritorno su #85.
+2. [88b](../config/semantic-d080/88b.json) prepara V32, ripete 46, poi
+   prova 48 con mirror e 111 e ritorna al CID #88 con 000 sulla 49.
+   Verificare i replay su entrambi i cambi di provider e le righe dell’outbox.
+
+Per ciascuna transizione controllare i due DRAINED sulla stessa generazione,
+la scadenza, i digest e gli eventi. Le sonde batch restano attive. Il profilo
+85 conserva la prova storica con batch spento al ritorno. Il suo comando
+sotto non qualifica #88. Nessun dispatch autorizza l’installazione.
+
 ### Semantic T2 · ritorno 47 (D-139)
 
 Dopo la review del commit Deploy su `main`, eseguire il dispatch manuale

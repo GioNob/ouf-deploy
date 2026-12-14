@@ -1,5 +1,15 @@
 # Stato corrente OUF
 
+## Sprint 05 · Task 79c · Semantic #88, D-140 e D-141
+
+Restare sulla 45. I [due dispatch D-080](report-79c.md#note-per-il-reviewer)
+sono pronti per la review. Il profilo 88a prova 46 e 47, con un secondo
+giro obbligatorio per il ritorno urgente a #85. Il profilo 88b prepara
+V32 con #85 e prova 48 e 49 con #88 e cambio dei provider. Batch acceso.
+Le verifiche locali usano tracce sintetiche. Mancano esecuzione hosted,
+ricevute firmate, confronto delle immagini, review Deploy e approvazioni D-072.
+Il caso D-139 sotto resta storico.
+
 ## Sprint 05 · Task 79 · Ritorno 47 di Semantic (D-139)
 
 Restare sulla 45. Il [dispatch D-080](PROCEDURE_RILASCIO.md#semantic-t2--ritorno-47-d-139)

@@ -1540,3 +1540,11 @@ il conflitto. Con mirror già attivo sulla 45 quel cambio non avviene.
 La fixture esercita anche batch acceso → spento, estraneo a D-139.
 Conservate tutte le verifiche. 36 test locali superati. Nessun nuovo
 dispatch o accesso al sito. Resta da attestare la configurazione della 45.
+
+## 14 dicembre 2026 · Task 79c · D-080 con Semantic #88
+
+Aggiunti i profili 88a e 88b per D-140 e D-141. A include due giri,
+ordinario e urgente, per il rientro a #85 sulla 47. B verifica i replay
+fra #88 con mirror spento, acceso e di nuovo spento. Controlli locali
+su provenienza, patch e tracce sintetiche superati. Nessun dispatch o
+cambio sul sito. [Report e input](report-79c.md). Restare sulla 45.

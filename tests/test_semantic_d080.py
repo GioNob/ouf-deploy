@@ -1,5 +1,7 @@
 import copy
+import hashlib
 import json
+import shutil
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -89,6 +91,11 @@ def switch_dispatch():
             **{"D080_CANDIDATE_" + field: "auto" for field in ("RUN", "ARTIFACT", "ZIP_SHA256", "IMAGE_ID")}}
 
 
+def frame_dispatch(step="88a"):
+    return switch_dispatch() | {"D080_PREDECESSOR_PR": step,
+                                "D080_CANDIDATE_COMMIT": "2f3c3a8187feb2ef8684a9899316082d991caef0"}
+
+
 def dispatch():
     env = {"D080_PREDECESSOR_PR": "81"}
     candidate = d080.profile(env)["candidate"]
@@ -157,9 +164,15 @@ class PinnedReleaseTest(unittest.TestCase):
                 d080.candidate_pins(bad, d080.profile(bad))
 
     def test_switch_admits_original_zip_with_verified_tested_tree(self):
+        self.admit_zip(switch_dispatch())
+
+    def test_frame_admits_original_zip_with_verified_tested_tree(self):
+        self.admit_zip(frame_dispatch())
+
+    def admit_zip(self, env):
         from test_module_release import TESTED, artifact
-        pins = d080.profile(switch_dispatch())["candidate"]
-        tree = "a" * 40
+        pins = d080.profile(env)["candidate"]
+        tree = pins.get("sourceTree", "a" * 40)
         ci = pins | dict(imageName="ouf-semantic-registry", manifestSchema=d080.SEMANTIC_SCHEMA,
                          repository=d080.REPOSITORY, sourceTree=tree, runId=12, runAttempt=1,
                          runHead=pins["sourceCommit"])
@@ -180,6 +193,35 @@ class PinnedReleaseTest(unittest.TestCase):
             (root / "second").mkdir()
             with self.assertRaisesRegex(Held, "TESTED_TREE_CHANGED"):
                 d080.verify_package(ci, root, root / "second", api.__getitem__)
+
+    def test_frames_use_only_approved_88_with_original_85_seed(self):
+        for step in ("88a", "88b"):
+            env = frame_dispatch(step)
+            spec = d080.profile(env)
+            self.assertEqual(spec["predecessor"], self.spec["candidate"])
+            self.assertEqual(spec["switches"]["candidate"], "000" if step == "88a" else "111")
+            pins = d080.candidate_pins(env, spec)
+            self.assertEqual(pins["pullRequest"], 88)
+            api = self.publisher(pins | dict(runId=12, artifactId=13, zipSha256="b"*64), False)
+            coords = pins | dict(runId=12, artifactId=13, zipSha256="b"*64)
+            d080.select_release("candidate", coords, api.__getitem__)
+            api["/actions/artifacts/13"]["expired"] = True
+            with self.assertRaisesRegex(Held, "EXPIRED"):
+                d080.select_release("candidate", coords, api.__getitem__)
+            with self.assertRaisesRegex(Held, "CANDIDATE_PIN"):
+                d080.candidate_pins(switch_dispatch(), spec)
+            with self.assertRaisesRegex(Held, "ORIGINAL_ZIPS"):
+                d080.profile(env | {"D080_REBUILD_EXPIRED": "true"})
+
+    def test_frame_proof_binds_generation_configuration_deadline_and_stop(self):
+        digest = "a"*64
+        first = dict(state="DRAINED", generation=3, configurationDigest=digest, urgent=False, deadline=123)
+        second = first | dict(configurationDigest="b"*64)
+        d080.check_observation(second, "DRAINED", 3, "b"*64, False, 123)
+        for field, value in (("generation", 4), ("urgent", True), ("deadline", 124),
+                             ("configurationDigest", digest), ("state", "DRAIN_FAILED")):
+            with self.subTest(field=field), self.assertRaisesRegex(Held, "D080_FRAME"):
+                d080.check_observation(second | {field: value}, "DRAINED", 3, "b"*64, False, 123)
 
     def test_rejects_unapproved_dispatch(self):
         for bad in ("..", "081", "80", "81/../../75"):
@@ -238,6 +280,7 @@ class PinnedReleaseTest(unittest.TestCase):
 class ReceiptFixture(unittest.TestCase):
     row_model = False
     switches = False
+    frame = None
 
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -249,11 +292,14 @@ class ReceiptFixture(unittest.TestCase):
         self.trace.mkdir()
         self.env = {f"GITHUB_{field}": "synthetic" for field in
                     ("REPOSITORY", "WORKFLOW_REF", "SHA", "RUN_ID", "RUN_ATTEMPT")}
-        if self.row_model:
+        if self.frame:
+            self.env.update(frame_dispatch(self.frame))
+        elif self.row_model:
             self.env.update(switch_dispatch() if self.switches else dispatch())
         spec = d080.profile(self.env)
         if self.switches:
-            spec["candidate"].update(runId=12, runAttempt=1, artifactId=13, sourceTree="a"*40, zipSha256="b"*64,
+            spec["candidate"].update(runId=12, runAttempt=1, artifactId=13, sourceTree=spec["candidate"].get("sourceTree", "a"*40),
+                                     zipSha256="b"*64,
                                      artifactName="semantic-registry-governed-image-12", expired=False,
                                      repository=d080.REPOSITORY, workflow=d080.WORKFLOW, runHead="e"*40,
                                      testedCommit="e"*40, imageId="sha256:"+"b"*64,
@@ -270,6 +316,7 @@ class ReceiptFixture(unittest.TestCase):
         discovery = {"requestId": "d", "replayRequestId": "d", "candidateId": "c", "state": "SUCCEEDED"}
         recovered = discovery | {"attempts": 2, "rateLimited": True}
         self.http = {
+            "seed": {},
             "baseline": {"publication": self.before, "discovery": discovery},
             "v27": {"publication": self.at_v27, "baselineReplay": self.before, "discovery": recovered},
             "candidate-v27": {"publication": self.t2_v27, "predecessorRead": self.at_v27},
@@ -321,6 +368,20 @@ class ReceiptFixture(unittest.TestCase):
                          "legacyNextAttemptAt": "2026-12-06T09:00:00Z", "budgetDeadline": "2026-12-06T09:00:00Z"}
         for phase in ("candidate", "return"):
             d080.dump(self.trace / f"{phase}.incident.json", self.incident)
+
+    def row_snapshots(self):
+        event = "12345678-1234-4234-8234-123456789abc"
+        for phase in ("baseline", "candidate", "return"):
+            active = phase == "candidate"
+            enabled = str(active).lower()
+            d080.dump(self.trace / f"{phase}.env.json", {k: enabled for k in d080.SWITCHES})
+            events = [] if phase == "baseline" else [event]
+            d080.dump(self.trace / f"{phase}.callbacks.json", dict(requests=len(events)*2, events=events))
+            if phase != "baseline":
+                d080.dump(self.trace / f"{phase}.row-model.json", dict(
+                    catalog="1"*64, proof="2"*64, csv="3"*64, outbox="4"*64, revocations="5"*64,
+                    pages="6"*64, recovery="7"*64, flyway="8"*64, pendingEvent=event, attempts=1, due=True,
+                    counts=dict(baseline=1, pending=1, revoked=1, paused=1, proof=1, pages=1)))
 
     def history(self, version):
         return "".join(f"{n}:{script}:{-n}:true\n" for n, script in enumerate(self.scripts[:version], 1))
@@ -376,18 +437,7 @@ class SwitchReceiptTest(RowModelReceiptTest):
 
     def setUp(self):
         super().setUp()
-        event = "12345678-1234-4234-8234-123456789abc"
-        for phase in ("baseline", "candidate", "return"):
-            active = phase == "candidate"
-            enabled = str(active).lower()
-            d080.dump(self.trace / f"{phase}.env.json", {k: enabled for k in d080.SWITCHES})
-            events = [] if phase == "baseline" else [event]
-            d080.dump(self.trace / f"{phase}.callbacks.json", dict(requests=len(events)*2, events=events))
-            if phase != "baseline":
-                d080.dump(self.trace / f"{phase}.row-model.json", dict(
-                    catalog="1"*64, proof="2"*64, csv="3"*64, outbox="4"*64, revocations="5"*64,
-                    pages="6"*64, recovery="7"*64, flyway="8"*64, pendingEvent=event, attempts=1, due=True,
-                    counts=dict(baseline=1, pending=1, revoked=1, paused=1, proof=1, pages=1)))
+        self.row_snapshots()
 
     def test_complete_row_model_return(self):
         steps = self.seal()["steps"]
@@ -444,6 +494,148 @@ class SwitchReceiptTest(RowModelReceiptTest):
         self.change("candidate.row-model.json", lambda f: f["counts"].update(revoked=0))
         with self.assertRaisesRegex(Held, "ROW_MODEL"):
             self.seal()
+
+
+class FrameFixture(ReceiptFixture):
+    row_model = switches = True
+    frame = "88a"
+
+    def setUp(self):
+        super().setUp()
+        if self.frame == "88b":
+            self.row_snapshots()
+        self.populate(self.trace, False)
+        if self.frame == "88a":
+            emergency = self.trace / "urgent"
+            shutil.copytree(self.trace, self.root / "second")
+            (self.root / "second").rename(emergency)
+            self.populate(emergency, True)
+
+    def populate(self, trace, urgent):
+        b = self.frame == "88b"
+        spec = d080.profile(self.env)
+        off, on = "1"*64, "2"*64
+
+        def write(name, value):
+            (trace / (name + ".json")).write_text(json.dumps(value), encoding="utf-8")
+
+        def gate(state, g, digest, failure=False):
+            return dict(state=state, generation=g, configurationDigest=digest, urgent=failure,
+                        deadline=None if state == "ACTIVE" else 123)
+
+        source = "LEGACY"
+        for g, (role, target) in enumerate([("46", off)] + ([("48", on), ("49", off)] if b else [("47", "LEGACY")])):
+            digest = source if g else off
+            failed = urgent and role == "47"
+            events = dict(BEGIN="ci-"+role, ACTIVATE="ci-"+role)
+            if failed:
+                events["URGENT"] = hashlib.sha256(f"ci-only:1:123:{off}:{'f'*64}:urgent".encode()).hexdigest()
+                write("failure", dict(failure=gate("DRAIN_FAILED", g, digest), callsBefore=7,
+                                      requestId="urgent", stopProof=events["URGENT"]))
+            write(role, dict(source=source, target=target, control="5"*64, stopped=("8" if role == "48" else "f")*64,
+                             maxSeconds=1 if failed else 120, events=events, callsAfter=7 if failed else None,
+                             initial=gate("ACTIVE", g, digest), first=gate("DRAINED", g, digest, failed),
+                             second=gate("DRAINED", g, on if role == "48" else off, failed), deadline=123))
+            source = target
+
+        jobs, replay = {}, {}
+
+        def add(request, actor, intent, gen, prior=None):
+            def sha(value):
+                return hashlib.sha256(value.encode()).hexdigest()
+            base = '["CLASS","' + intent + '",["it"]'
+            terminal = None if not prior else dict(generation=gen or 0, incidentId="i", provider="SCHEMA_GOV_IT",
+                                                  code="PROVIDER_HTTP_429", **{"from": prior})
+            jobs[request] = dict(state="FAILED" if prior else "SUCCEEDED", subject=actor, intent=intent,
+                                 recovery="BLOCKED" if prior == "RETRY_WAIT" else prior, terminal=terminal,
+                                 mirrorResult="NO_CREDIBLE_CANDIDATE" if gen == 2 else None,
+                                 generation=gen, digest=None if not gen else on if gen == 2 else off,
+                                 attempts=1 if prior else 2, keyHash=sha(request), rowHash=sha("row"+request),
+                                 legacy=sha(base + ',["SCHEMA_GOV_IT"]]'),
+                                 v2=dict(version=2, sha256=sha(base + ']')) if gen else None,
+                                 providers=(["ONTOPIA_MIRROR"] if gen == 2 else []) + ["SCHEMA_GOV_IT"] if gen else None,
+                                 rollback=["SCHEMA_GOV_IT"] if gen else None)
+
+        for phase, version, role in d080.SCENARIOS[spec["scenario"]]:
+            if urgent:
+                (trace / (phase+".db")).write_text("7"*64 + " 111 1234", encoding="utf-8")
+            if role:
+                if b and phase in ("baseline", "return"):
+                    (trace / (phase+".app")).write_text("8"*64+" "+self.images[role], encoding="utf-8")
+                mirror = b and phase == "candidate"
+                env = {k: str(mirror).lower() for k in d080.SWITCHES}
+                write(phase+".env", dict(env, OUF_SEM_REVIEW_BATCH_ENABLED="true", OUF_DISCOVERY_WORKER_ENABLED="true",
+                      OUF_SCHEMA_GOV_ENABLED="true", OUF_ONTOPIA_MIRROR_ENABLED=str(mirror).lower(),
+                      OUF_SEM_DISCOVERY_SOURCE_POLICY="MIRROR_THEN_NATIONAL"))
+                generation = None if role == "predecessor" else {"baseline":1, "candidate":2 if b else 1, "return":3}[phase]
+                add(phase, "agent", "punto di interesse", generation)
+                http = d080.load(trace / (phase+".http.json"))
+                key = jobs[phase]["keyHash"]
+                http["checks"].update(batchId=phase, replays=replay, discovery=dict(requestId=phase, keyHash=key,
+                    replayRequestId=phase, rateLimited=True, attempts=2, state="SUCCEEDED", candidateId="c"))
+                if version == 32:
+                    http["legacyPause"] = "paused"
+                    add("paused", "legacy-agent", "retryafterd080", None, "PAUSED_EXHAUSTED")
+                if phase == "candidate":
+                    add("q", "retry-after-agent", "retryafterd080", generation, "PAUSED_EXHAUSTED")
+                    if urgent:
+                        add("urgent", "urgent-agent", "urgentd080", 1, "RETRY_WAIT")
+                if phase == "return":
+                    http["checks"]["batchReplay"] = "candidate"
+                if phase in ("candidate", "return"):
+                    write(phase+".jobs", jobs)
+                write(phase+".http", http)
+                replay[phase] = dict(requestId=phase, keyHash=key, changedIntent=409)
+            population = d080.load(trace / (phase+".population.json"))
+            write(phase+".population", population | {"discoveryRequests":len(jobs)})
+
+    def corrupt(self, name, mutate, reason):
+        path = self.trace / (name+".json")
+        original = path.read_bytes()
+        value = d080.load(path)
+        mutate(value)
+        path.write_text(json.dumps(value), encoding="utf-8")
+        with self.subTest(name=name), self.assertRaisesRegex(Held, reason):
+            self.seal()
+        path.write_bytes(original)
+
+
+class FrameReceiptTest(FrameFixture):
+    def test_return_and_urgent_must_both_pass(self):
+        receipt = self.seal()
+        self.assertEqual(list(receipt["transitions"]), ["46", "47"])
+        self.assertTrue(receipt["urgent47"]["transitions"]["47"]["second"]["urgent"])
+        self.corrupt("urgent/failure", lambda v: v.update(stopProof="7"*64), "FRAME_STOP")
+        self.corrupt("urgent/47", lambda v: v.update(callsAfter=8), "URGENT_SEND")
+        self.corrupt("urgent/47", lambda v: v["events"].pop("URGENT"), "FRAME_EVENTS")
+        self.corrupt("urgent/failure", lambda v: v["failure"].update(state="DRAINING"), "OBSERVATION")
+        self.corrupt("urgent/return.jobs", lambda v: v["urgent"].update(attempts=2), "RECONCILIATION")
+        self.corrupt("47", lambda v: v.update(control=v["stopped"]), "FRAME_CONTROL")
+        self.corrupt("47", lambda v: v["second"].update(generation=2), "OBSERVATION")
+        self.corrupt("46", lambda v: v["first"].update(state="DRAINING"), "OBSERVATION")
+        self.corrupt("return.jobs", lambda v: v["paused"].update(terminal=None), "FRAME_PAUSE")
+        (self.trace / "urgent/failure.json").unlink()
+        with self.assertRaises(FileNotFoundError):
+            self.seal()
+
+
+class MirrorReceiptTest(FrameFixture):
+    frame = "88b"
+
+    def test_mirror_on_and_off(self):
+        receipt = self.seal()
+        self.assertEqual(list(receipt["transitions"]), ["46", "48", "49"])
+        self.assertEqual(receipt["steps"][-1]["containerId"], "8"*64)
+        self.corrupt("candidate.http", lambda v: v["checks"]["replays"].pop("baseline"), "FRAME_REPLAY")
+        self.corrupt("return.http", lambda v: v["checks"].update(batchReplay="other"), "FRAME_BATCH")
+        self.corrupt("return.env", lambda v: v.update(OUF_SEM_REVIEW_BATCH_ENABLED="false"), "SWITCHES")
+        self.corrupt("candidate.env", lambda v: v.update(OUF_ONTOPIA_MIRROR_ENABLED="false"), "SWITCHES")
+        self.corrupt("49", lambda v: v.update(stopped="0"*64), "FRAME_STOP")
+        self.corrupt("48", lambda v: v["second"].update(configurationDigest="1"*64), "OBSERVATION")
+        self.corrupt("return.jobs", lambda v: v["return"].update(v2=None), "FRAME_FINGERPRINT")
+        self.corrupt("return.jobs", lambda v: v["return"].update(legacy="f"*64), "FRAME_FINGERPRINT")
+        self.corrupt("return.jobs", lambda v: v["candidate"].update(rowHash="f"*64), "JOBS_CHANGED")
+        self.corrupt("return.callbacks", lambda v: v.update(requests=4), "CALLBACK_ON_RETURN")
 
 
 class ReceiptTest(ReceiptFixture):

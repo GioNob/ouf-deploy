@@ -1,6 +1,7 @@
 """Verify the Semantic release inputs and seal a complete hosted D-080 result."""
 
 import argparse
+import hashlib
 import gzip
 import json
 import os
@@ -51,7 +52,16 @@ SWITCH_PHASES = (
     ("candidate", 32, "candidate"),
     ("return", 32, "predecessor"),
 )
-SCENARIOS = {"v27-v28": PHASES, "v29-v32": ROW_MODEL_PHASES, SWITCH_SCENARIO: SWITCH_PHASES}
+STEP_A, STEP_B = "v33-46-47", "v33-48-49"
+FRAME_PROFILES = {"88a": STEP_A, "88b": STEP_B}
+AUTO = (SWITCH_SCENARIO, STEP_A, STEP_B)
+SCENARIOS = {
+    "v27-v28": PHASES, "v29-v32": ROW_MODEL_PHASES, SWITCH_SCENARIO: SWITCH_PHASES,
+    STEP_A: (("migrate-v32", 32, None), ("baseline", 32, "predecessor"), ("migrate-v33", 33, None),
+             ("candidate", 33, "candidate"), ("return", 33, "predecessor")),
+    STEP_B: (("migrate-v32", 32, None), ("seed", 32, "predecessor"), ("migrate-v33", 33, None),
+             ("baseline", 33, "candidate"), ("candidate", 33, "candidate"), ("return", 33, "candidate")),
+}
 
 
 def sha256(path):
@@ -71,17 +81,34 @@ def dump(path, value):
 
 def profile(env):
     number = env.get("D080_PREDECESSOR_PR", "75")
-    require(matches(r"[1-9][0-9]{0,8}", number), "D080_PREDECESSOR_PR")
+    frame = number in FRAME_PROFILES
+    require(frame or matches(r"[1-9][0-9]{0,8}", number), "D080_PREDECESSOR_PR")
     path = PIN_DIR / (number + ".json")
     require(path.is_file(), "D080_PREDECESSOR_PR")
     spec = load(path)
     require(spec.get("scenario") in SCENARIOS and matches(COMMIT, spec.get("fixtureCommit")),
             "D080_FIXTURE")
-    switch = spec["scenario"] == SWITCH_SCENARIO
+    switch = spec["scenario"] in AUTO
     pinned_pair = switch or spec["scenario"] == "v29-v32"
     roles = {"predecessor", "candidate"} if pinned_pair else {"predecessor"}
-    require(set(spec) == roles | {"scenario", "fixtureCommit"} | ({"switches"} if switch else set()), "D080_PROFILE")
-    if switch:
+    keys = roles | {"scenario", "fixtureCommit"} | ({"switches"} if switch else set())
+    require(set(spec) == keys | ({"drain"} if frame else set()), "D080_PROFILE")
+    if frame:
+        candidate = spec["candidate"]
+        drain = spec["drain"]
+        require(spec["scenario"] == FRAME_PROFILES[number]
+                and spec["predecessor"] == load(PIN_DIR / "81.json")["candidate"]
+                and candidate["pullRequest"] == 88
+                and candidate["baseBranch"] == load(PIN_DIR / "85.json")["candidate"]["sourceBranch"]
+                and candidate["sourceBranch"] == "sprint-05/task-80-idempotenza-discovery"
+                and matches(COMMIT, candidate["sourceTree"]), "D080_RELEASE_PIN")
+        require(spec["switches"] == {"predecessor": "000", "candidate": "000" if number == "88a" else "111"},
+                "D080_SWITCHES")
+        require(type(drain["maxSeconds"]) is int and 0 < drain["maxSeconds"] < 10**9
+                and (number == "88b" or type(drain["urgentTestSeconds"]) is int
+                     and 0 < drain["urgentTestSeconds"] <= 3 < drain["maxSeconds"]), "D080_TIMEOUT")
+        roles = {"predecessor"}
+    elif switch:
         require(spec["switches"] == {"predecessor": "000", "candidate": "111"}, "D080_SWITCHES")
         require(number == "85" and spec["predecessor"] == load(PIN_DIR / "81.json")["candidate"]
                 and spec["candidate"]["pullRequest"] == 87
@@ -103,7 +130,7 @@ def profile(env):
         tested = env.get(f"D080_{role.upper()}_TESTED_COMMIT")
         if tested:
             require(matches(COMMIT, tested) and tested == pins.get("testedCommit", tested), "D080_TESTED_COMMIT")
-    require(spec["predecessor"]["pullRequest"] == int(number), "D080_PREDECESSOR_PR")
+    require(spec["predecessor"]["pullRequest"] == (85 if frame else int(number)), "D080_PREDECESSOR_PR")
     if pinned_pair:
         require(matches(r"[a-zA-Z0-9_./-]+", spec["candidate"].get("baseBranch"))
                 and spec["fixtureCommit"] == spec["candidate"]["sourceCommit"], "D080_RELEASE_PIN")
@@ -119,7 +146,7 @@ def candidate_pins(env, spec):
         "zipSha256": ("ZIP_SHA256", SHA),
         "imageId": ("IMAGE_ID", IMAGE),
     }
-    if spec["scenario"] == SWITCH_SCENARIO:
+    if spec["scenario"] in AUTO:
         require(env.get("D080_CANDIDATE_COMMIT") == spec["fixtureCommit"], "D080_CANDIDATE_PIN")
         tested = env.get("D080_CANDIDATE_TESTED_COMMIT")
         reviewed = spec["candidate"]
@@ -134,7 +161,7 @@ def candidate_pins(env, spec):
         require(matches(pattern, value), "D080_INVALID_CANDIDATE_" + suffix)
         pins[key] = int(value) if key in {"runId", "artifactId"} else value
     require(pins["imageId"] != spec["predecessor"]["imageId"], "D080_IMAGES_MUST_DIFFER")
-    if spec["scenario"] == SWITCH_SCENARIO:
+    if spec["scenario"] in AUTO:
         return reviewed | pins
     if "candidate" in spec:
         require(all(spec["candidate"][k] == v for k, v in pins.items()), "D080_CANDIDATE_PIN")
@@ -214,7 +241,7 @@ def select_release(role, pins, get):
             and artifact["workflow_run"]["head_sha"] == run["head_sha"]
             and artifact["digest"] == "sha256:" + pins["zipSha256"]
             and type(artifact["expired"]) is bool, "D080_PUBLISHER_ARTIFACT")
-    if "runAttempt" in pins or pins.get("pullRequest") == 87:
+    if "runAttempt" in pins or pins.get("pullRequest") in (87, 88):
         require(not artifact["expired"], "D080_ORIGINAL_ARTIFACT_EXPIRED")
     if run["run_attempt"] > 1:
         require(artifact["created_at"] >= run["run_started_at"], "D080_PUBLISHER_ARTIFACT_ATTEMPT")
@@ -229,10 +256,10 @@ def verify_package(ci, staging, destination, get):
     zip_path = staging / (ci["zipSha256"] + ".zip")
     with (destination / "image.tar.gz").open("xb") as archive:
         facts = package({"ci": ci, "inbox": staging}, target=archive, migrations_field="flywayMigrations",
-                        transport="imageId" not in ci and ci.get("pullRequest") == 87)
+                        transport="imageId" not in ci and ci.get("pullRequest") in (87, 88))
     require(facts["testedCommit"] == ci.get("testedCommit", facts["testedCommit"]), "D080_TESTED_COMMIT")
     verify_tested_tree(ci, facts, get)
-    if ci.get("pullRequest") == 87:
+    if ci.get("pullRequest") in (87, 88):
         config = facts["publisherImageId"]
         manifests = set(facts["verifiedImageIds"]) - {config}
         require(len(manifests) == 1 and config == ci.get("imageId", config), "D080_PUBLISHER_CONFIG_ID")
@@ -300,7 +327,7 @@ def acquire(target, env):
 
     spec = profile(env)
     pins = {"predecessor": spec["predecessor"], "candidate": candidate_pins(env, spec)}
-    if spec["scenario"] == SWITCH_SCENARIO and "runId" not in pins["candidate"]:
+    if spec["scenario"] in AUTO and "runId" not in pins["candidate"]:
         query = (f"repos/{REPOSITORY}/actions/workflows/module-ci.yml/runs?"
                  f"head_sha={spec['fixtureCommit']}&event=pull_request&status=success")
         runs = json.loads(subprocess.check_output(["gh", "api", query], text=True))
@@ -326,7 +353,7 @@ def acquire(target, env):
                     github(f"repos/{REPOSITORY}/actions/artifacts/{ci['artifactId']}/zip", archive)
                 facts = verify_package(ci, staging, destination, get)
                 mode = "verified-original-zip"
-        if role == "candidate" and spec["scenario"] == SWITCH_SCENARIO:
+        if role == "candidate" and spec["scenario"] in AUTO:
             require(set(facts["verifiedImageIds"]).isdisjoint(load(target / "predecessor.json")["verifiedImageIds"]),
                     "D080_IMAGES_MUST_DIFFER")
         dump(target / (role + ".json"),
@@ -385,13 +412,152 @@ def verify_http(steps):
                 "D080_PREDECESSOR_WORKER_RETRY")
 
 
+def check_observation(row, state, generation, digest, urgent, deadline):
+    require(type(row) is dict and set(row) - {"deadline"} == {"state", "generation", "configurationDigest", "urgent"}
+            and row["state"] == state and type(row["generation"]) is int and row["generation"] == generation
+            and matches(SHA, digest) and row["configurationDigest"] == digest
+            and row["urgent"] is urgent and row.get("deadline") == deadline, "D080_FRAME_OBSERVATION")
+
+
+def verify_transitions(trace, spec, steps, urgent):
+    by_phase = {step["step"]: step for step in steps}
+    roles = ("46", "47") if spec["scenario"] == STEP_A else ("46", "48", "49")
+    result = {}
+    source = "LEGACY"
+    for generation, role in enumerate(roles):
+        record = load(trace / (role + ".json"))
+        failed = urgent and role == "47"
+        seconds = spec["drain"]["urgentTestSeconds" if failed else "maxSeconds"]
+        deadline = record["deadline"]
+        target = record["target"]
+        outgoing = record["initial"]["configurationDigest"] if role == "46" else source
+        incoming = outgoing if role == "47" else target
+        require(record["source"] == source and type(deadline) is int and deadline > 0
+                and type(record["maxSeconds"]) is int and record["maxSeconds"] == seconds
+                and matches(SHA, record["stopped"]) and target != source, "D080_FRAME_TRANSITION")
+        require(matches(SHA, record["control"]) and record["control"] != record["stopped"]
+                and all(record["control"] != step.get("containerId") for step in steps), "D080_FRAME_CONTROL")
+        if role == "46":
+            require(target == outgoing, "D080_FRAME_BOOT")
+        else:
+            phase = "baseline" if role == "48" else "candidate"
+            require(record["stopped"] == by_phase[phase]["containerId"], "D080_FRAME_STOP")
+        if role in ("47", "49"):
+            require(target == ("LEGACY" if role == "47" else result["46"]["target"]), "D080_FRAME_RETURN")
+        check_observation(record["initial"], "ACTIVE", generation, outgoing, False, None)
+        check_observation(record["first"], "DRAINED", generation, outgoing, failed, deadline)
+        check_observation(record["second"], "DRAINED", generation, incoming, failed, deadline)
+        events = dict(BEGIN="ci-" + role, ACTIVATE="ci-" + role)
+        if failed:
+            failure = load(trace / "failure.json")
+            check_observation(failure["failure"], "DRAIN_FAILED", generation, outgoing, False, deadline)
+            stop = f"ci-only:{generation}:{deadline}:{source}:{record['stopped']}:{failure['requestId']}"
+            require(failure["stopProof"] == hashlib.sha256(stop.encode()).hexdigest(), "D080_FRAME_STOP")
+            require(type(failure["callsBefore"]) is int
+                    and type(record["callsAfter"]) is int and record["callsAfter"] == failure["callsBefore"] > 0,
+                    "D080_URGENT_SEND")
+            events["URGENT"] = failure["stopProof"]
+            record["urgentReturn"] = failure
+        else:
+            require(record["callsAfter"] is None, "D080_FRAME_UNEXPECTED_URGENT")
+        require(record["events"] == events, "D080_FRAME_EVENTS")
+        result[role] = record
+        source = target
+    return result
+
+
+def verify_jobs(trace, steps, transitions, urgent):
+    previous = load(trace / "candidate.jobs.json")
+    jobs = load(trace / "return.jobs.json")
+    phases = {step["step"]: step for step in steps if "http" in step}
+    checks = {phase: step["http"]["checks"] for phase, step in phases.items()}
+    seed = next(iter(phases))
+    b = "48" in transitions
+    frames = {1: transitions["46"]["target"]}
+    if b:
+        frames.update({2: transitions["48"]["target"], 3: transitions["49"]["target"]})
+    expected = {}
+    replays = {}
+    batches = set()
+    for phase, http in checks.items():
+        discovery = http["discovery"]
+        key = discovery["keyHash"]
+        request = discovery["requestId"]
+        require(discovery["state"] == "SUCCEEDED" and request == discovery["replayRequestId"]
+                and discovery["rateLimited"] is True and discovery["attempts"] > 1
+                and matches(SHA, key) and http["replays"] == replays, "D080_FRAME_REPLAY")
+        replays[phase] = dict(requestId=request, keyHash=key, changedIntent=409)
+        generation = {"seed": None, "baseline": 1 if b else None, "candidate": 2 if b else 1,
+                      "return": 3 if b else None}[phase]
+        expected[request] = ("agent", "punto di interesse", generation)
+        require(jobs[request]["keyHash"] == key and jobs[request]["attempts"] == discovery["attempts"]
+                and jobs[request]["state"] == "SUCCEEDED", "D080_FRAME_JOB")
+        require(http["batchId"] and http["batchId"] not in batches, "D080_FRAME_BATCH")
+        batches.add(http["batchId"])
+    require(checks["return"]["batchReplay"] == checks["candidate"]["batchId"], "D080_FRAME_BATCH")
+    limited = phases["candidate"]["incident"]
+    for request, actor, generation in (
+        (phases[seed]["http"]["legacyPause"], "legacy-agent", None),
+        (limited["requestId"], "retry-after-agent", 2 if b else 1),
+    ):
+        expected[request] = (actor, "retryafterd080", generation)
+        row = jobs[request]
+        terminal = row["terminal"]
+        require(row["state"] == "FAILED" and row["recovery"] == "PAUSED_EXHAUSTED"
+                and row["attempts"] == 1 and terminal and terminal["from"] == "PAUSED_EXHAUSTED"
+                and terminal["generation"] == (generation or 0) and terminal["provider"] == "SCHEMA_GOV_IT"
+                and terminal["code"] == "PROVIDER_HTTP_429"
+                and (generation is None or terminal["incidentId"] == limited["incidentId"]), "D080_FRAME_PAUSE")
+    if urgent:
+        request = transitions["47"]["urgentReturn"]["requestId"]
+        expected[request] = ("urgent-agent", "urgentd080", 1)
+        row = jobs[request]
+        terminal = row["terminal"]
+        require(row["state"] == "FAILED" and row["recovery"] == "BLOCKED" and row["attempts"] == 1
+                and terminal and terminal["generation"] == 1 and terminal["from"] == "RETRY_WAIT"
+                and terminal["provider"] == "SCHEMA_GOV_IT" and terminal["code"] == "PROVIDER_HTTP_429",
+                "D080_URGENT_RECONCILIATION")
+    returned = checks["return"]["discovery"]["requestId"]
+    require(len(expected) == len(phases) + 2 + int(urgent) and jobs.keys() == expected.keys()
+            and previous == {k: v for k, v in jobs.items() if k != returned}
+            and len(previous) == phases["candidate"]["population"]["discoveryRequests"]
+            and len(jobs) == phases["return"]["population"]["discoveryRequests"], "D080_FRAME_JOBS_CHANGED")
+
+    def fingerprint(args):
+        return hashlib.sha256(json.dumps(args, separators=(",", ":")).encode()).hexdigest()
+
+    national = ["SCHEMA_GOV_IT"]
+    for request, (actor, intent, generation) in expected.items():
+        row = jobs[request]
+        args = ["CLASS", intent, ["it"]]
+        modern = generation is not None
+        providers = ["ONTOPIA_MIRROR", *national] if generation == 2 else national
+        require(row["subject"] == actor and row["intent"] == intent and matches(SHA, row["keyHash"])
+                and matches(SHA, row["rowHash"]) and row["legacy"] == fingerprint([*args, national])
+                and row["generation"] == generation and row["digest"] == frames.get(generation)
+                and row["providers"] == (providers if modern else None)
+                and row["mirrorResult"] == ("NO_CREDIBLE_CANDIDATE" if generation == 2 else None)
+                and row["rollback"] == (national if modern else None)
+                and row["v2"] == (dict(version=2, sha256=fingerprint(args)) if modern else None),
+                "D080_FRAME_FINGERPRINT")
+    return jobs
+
+
 def switch_evidence(trace, phase, role, spec, step, previous):
     observed = load(trace / (phase + ".env.json"))
-    expected = {key: "true" if bit == "1" else "false" for key, bit in zip(SWITCHES, spec["switches"][role])}
+    bits = spec["switches"][role if phase == "candidate" else "predecessor"]
+    expected = {key: "true" if bit == "1" else "false" for key, bit in zip(SWITCHES, bits)}
+    if spec["scenario"] in FRAME_PROFILES.values():
+        expected.update(OUF_SEM_REVIEW_BATCH_ENABLED="true", OUF_DISCOVERY_WORKER_ENABLED="true",
+                        OUF_SCHEMA_GOV_ENABLED="true", OUF_SEM_DISCOVERY_SOURCE_POLICY="MIRROR_THEN_NATIONAL",
+                        OUF_ONTOPIA_MIRROR_ENABLED="true" if bits == "111" else "false")
     require(observed == expected, "D080_SWITCHES")
+    step["environment"] = observed
+    if spec["scenario"] == STEP_A or phase == "seed":
+        return
     calls = load(trace / (phase + ".callbacks.json"))
     require(set(calls) == {"requests", "events"} and type(calls["requests"]) is int, "D080_CALLBACKS")
-    step.update(environment=observed, callbacks=calls)
+    step["callbacks"] = calls
     if phase == "baseline":
         require(calls == {"requests": 0, "events": []}, "D080_CALLBACKS")
         return
@@ -414,10 +580,20 @@ def switch_evidence(trace, phase, role, spec, step, previous):
 
 
 def make_receipt(target, trace, env):
+    receipt = qualify(target, trace, env, urgent=False)
+    if receipt["scenario"] == STEP_A:
+        emergency = qualify(target, trace / "urgent", env, urgent=True)
+        require(emergency["images"] == receipt["images"] and emergency["supportImages"] == receipt["supportImages"]
+                and emergency["database"]["containerId"] != receipt["database"]["containerId"], "D080_URGENT_RUN")
+        receipt["urgent47"] = {key: emergency[key] for key in ("database", "steps", "transitions", "jobs")}
+    return receipt
+
+
+def qualify(target, trace, env, *, urgent):
     images = {role: load(target / (role + ".json")) for role in ("predecessor", "candidate")}
     spec = profile(env)
     phases = SCENARIOS[spec["scenario"]]
-    switch = spec["scenario"] == SWITCH_SCENARIO
+    switch = spec["scenario"] in AUTO
     if switch:
         candidate = images["candidate"]
         require(all(candidate.get(k) == v for k, v in candidate_pins(env, spec).items())
@@ -515,7 +691,16 @@ def make_receipt(target, trace, env):
                 require(incident == steps[-1]["incident"], "D080_V28_INCIDENT_CHANGED")
         steps.append(step)
     verify_http(steps)
+    frame = {}
+    if spec["scenario"] in FRAME_PROFILES.values():
+        if spec["scenario"] == STEP_B:
+            baseline, candidate, returned = steps[-3:]
+            require(baseline["containerId"] == returned["containerId"] != candidate["containerId"]
+                    and baseline["imageId"] == candidate["imageId"] == returned["imageId"], "D080_FRAME_CONTAINER")
+        transitions = verify_transitions(trace, spec, steps, urgent)
+        frame = {"transitions": transitions, "jobs": verify_jobs(trace, steps, transitions, urgent)}
     return {
+        **frame,
         "schema": "ouf.semantic-t2-d080.v1", "result": "PASS", "fixtureCommit": spec["fixtureCommit"],
         "scenario": spec["scenario"],
         "job": {key: env["GITHUB_" + suffix] for key, suffix in {
@@ -541,6 +726,12 @@ def main():
         candidate_pins(os.environ, spec)
         scenario = spec["scenario"]
         print("commit=" + spec["fixtureCommit"])
+        if scenario in FRAME_PROFILES.values():
+            print("patch=patches/semantic-t2-d080-v33.patch")
+            print("frames=true")
+            print("seconds=" + str(spec["drain"]["maxSeconds"]))
+            print("urgent=" + str(spec["drain"].get("urgentTestSeconds", "")))
+            return
         if scenario == SWITCH_SCENARIO:
             # Reuse the reviewed HTTP scenario and image loader, replace the V29 driver tail.
             print("patch=patches/semantic-t2-d080-v29-v32.patch")

@@ -4,29 +4,29 @@ on:
   workflow_dispatch:
     inputs:
       predecessor_pr:
-        description: Approved predecessor PR (selects release pins and scenario)
+        description: Scenario (88a and 88b both seed V32 with PR 85)
         required: true
         default: '75'
         type: choice
-        options: ['75', '81', '85']
+        options: ['75', '81', '85', '88a', '88b']
       candidate_commit:
         description: Approved Semantic T2 source commit (full SHA)
         required: true
         type: string
       candidate_run:
-        description: Successful Semantic module-ci.yml run ID (or auto for predecessor 85)
+        description: Successful Semantic module-ci.yml run ID (or auto for 85, 88a or 88b)
         required: true
         type: string
       candidate_artifact:
-        description: Semantic image artifact ID in that run (or auto for predecessor 85)
+        description: Semantic image artifact ID in that run (or auto for 85, 88a or 88b)
         required: true
         type: string
       candidate_zip_sha256:
-        description: Approved SHA-256 of the original GitHub artifact ZIP (or auto for predecessor 85)
+        description: Approved SHA-256 of the original GitHub artifact ZIP (or auto for 85, 88a or 88b)
         required: true
         type: string
       candidate_image_id:
-        description: Approved Docker config ID (sha256:... or auto for predecessor 85)
+        description: Approved Docker config ID (sha256:... or auto for 85, 88a or 88b)
         required: true
         type: string
       rebuild_expired:
@@ -90,6 +90,14 @@ jobs:
             bash -n semantic-fixture/scripts/predecessor-return/switch.sh
             node --check semantic-fixture/scripts/predecessor-return/callbacks.mjs
           fi
+          if [[ "${{ steps.profile.outputs.frames }}" == true ]]; then
+            cp tests/fixtures/semantic-d080-v{32,33}/* semantic-fixture/scripts/predecessor-return/
+            node --check semantic-fixture/scripts/predecessor-return/drain.mjs
+            for script in frames switch row-model; do
+              bash -n "semantic-fixture/scripts/predecessor-return/$script.sh"
+            done
+            node --check semantic-fixture/scripts/predecessor-return/callbacks.mjs
+          fi
           bash -n semantic-fixture/scripts/predecessor-return/run.sh
           node --check semantic-fixture/scripts/predecessor-return/fixture.mjs
           node --check semantic-fixture/scripts/predecessor-return/scenario.mjs
@@ -98,6 +106,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python3 -B -m tools.semantic_d080 acquire semantic-fixture/target
       - name: Exercise A/B/A against one isolated PostgreSQL
+        env:
+          D080_DRAIN_SECONDS: ${{ steps.profile.outputs.seconds }}
+          D080_URGENT_SECONDS: ${{ steps.profile.outputs.urgent }}
         run: |
           support=(postgres:17-alpine node:22-alpine)
           for image in "${support[@]}"; do docker pull "$image"; done
@@ -107,6 +118,11 @@ jobs:
           mkdir "$D080_TRACE_DIR"
           export D080_SLOT_SQL="$PWD/${{ steps.profile.outputs.slot }}"
           (cd semantic-fixture && bash scripts/predecessor-return/run.sh --offline "$postgres_id" "$node_id")
+          if [[ -n "$D080_URGENT_SECONDS" ]]; then
+            mkdir "$D080_TRACE_DIR/urgent"
+            (cd semantic-fixture && D080_TRACE_DIR="$D080_TRACE_DIR/urgent" D080_URGENT=true \
+              bash scripts/predecessor-return/run.sh --offline "$postgres_id" "$node_id")
+          fi
           mkdir d080-evidence
           python3 -B -m tools.semantic_d080 receipt semantic-fixture/target "$D080_TRACE_DIR" \
             d080-evidence/semantic-t2-d080.json
