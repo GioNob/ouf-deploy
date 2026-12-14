@@ -9,6 +9,7 @@ import stat
 import subprocess
 import sys
 import time
+import types
 
 
 CONTRACT = "ouf.a2-initial.v1"
@@ -136,10 +137,30 @@ def observe(cfg, root, entry):
             "paths": cfg["paths"], "runnerName": cfg["runnerName"]}
 
 
-def dispatch(raw, cfg, root, entry, preconditions_sha):
+def pinned_blob(cfg, name):
+    return subprocess.check_output(
+        ["/usr/bin/git", "-C", cfg["paths"]["rootClone"], "cat-file", "blob",
+         cfg["deployCommit"] + ":tools/privileged_executor/" + name + ".py"],
+        env={"PATH": "/usr/bin:/bin", "GIT_NO_REPLACE_OBJECTS": "1", "GIT_NO_LAZY_FETCH": "1"},
+        stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def promotion(cfg):
+    # Isolated entry and installer use the same reviewed code. No checkout
+    # imports, site-selected module names or runner-supplied Python paths.
+    module = types.ModuleType("a2_promotion")
+    module.bootstrap = types.SimpleNamespace(**globals())
+    exec(compile(pinned_blob(cfg, "promotion"), "promotion.py", "exec"), vars(module))
+    return module
+
+
+def dispatch(raw, cfg, root, entry, preconditions_sha, rule=None):
     request = decode(raw)
-    require(isinstance(request, dict) and set(request) == {"operation", "hostId", "runnerName"}
-            and request["operation"] in OPERATIONS and request["hostId"] == cfg["hostId"]
+    fields = {"operation", "hostId", "runnerName"}
+    initial = isinstance(request, dict) and request.get("operation") in OPERATIONS
+    require(isinstance(request, dict)
+            and set(request) == (fields if initial else fields | {"targetId", "planSha256"})
+            and request["hostId"] == cfg["hostId"]
             and request["runnerName"] == cfg["runnerName"], "INITIAL_REQUEST")
     facts = observe(cfg, root, entry)
     require(sha(canonical(facts)) == preconditions_sha, "INITIAL_PRECONDITIONS_DRIFT")
@@ -150,11 +171,14 @@ def dispatch(raw, cfg, root, entry, preconditions_sha):
         env={"PATH": "/usr/bin:/bin", "GIT_NO_REPLACE_OBJECTS": "1", "GIT_NO_LAZY_FETCH": "1"},
         stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     require(head.strip() == cfg["deployCommit"].encode("ascii"), "CHECKOUT_COMMIT_DRIFT")
+    if not initial:
+        require(rule is not None, "INITIAL_REQUEST")
+        return promotion(cfg).dispatch(request, cfg, root, entry, rule)
     return {"operation": request["operation"], "status": "VERIFIED",
             "preconditionsSha256": preconditions_sha}
 
 
-def entrypoint(root, config_sha, preconditions_sha):
+def entrypoint(root, config_sha, preconditions_sha, rule):
     import fcntl
     try:
         require(sys.flags.isolated and os.geteuid() == 0 and len(sys.argv) == 1, "INITIAL_ENTRY")
@@ -175,7 +199,7 @@ def entrypoint(root, config_sha, preconditions_sha):
             require(sha(policy) == config_sha, "INITIAL_POLICY_DRIFT")
             raw = sys.stdin.buffer.read(8193)
             require(0 < len(raw) <= 8192, "REQUEST_LIMIT")
-            print(canonical(dispatch(raw, decode(policy), root, entry, preconditions_sha)).decode())
+            print(canonical(dispatch(raw, decode(policy), root, entry, preconditions_sha, rule)).decode())
     except Exception:
         sys.exit("INITIAL_REQUEST_DENIED")
 
@@ -191,9 +215,10 @@ def inspect_target(inst, profile, source, raw):
     config = canonical(cfg)
     preconditions_sha = sha(canonical(facts))
     # The executable is the verified, self-contained module plus a fixed invocation.
-    # No imports from the clone, runner directory or full installation.
+    # Bootstrap-check needs no imports from the clone or full installation.
     call = ('\nif __name__ == "__main__":\n'
-            f'    entrypoint(Path({str(inst.ROOT)!r}), {sha(config)!r}, {preconditions_sha!r})\n')
+            f'    entrypoint(Path({str(inst.ROOT)!r}), {sha(config)!r}, {preconditions_sha!r}, '
+            f'Path({str(inst.RULE)!r}))\n')
     files = {
         inst.ROOT / "lock": (b"", 0o600),
         inst.ROOT / "profile.json": (config, 0o600),
@@ -218,6 +243,8 @@ def inventory(inst, files):
     else:
         private_dir(inst.ROOT, 0)
         closed = {p.name for p in inst.ROOT.iterdir() if p not in files}
+        if getattr(inst, "promoting", False):
+            closed = {name for name in closed if not re.fullmatch(r"a2-capabilities-[0-9]{8,}\.json", name)}
         require(all(re.fullmatch(r"a2-initial-[0-9]{8,}\.closed\.json", name)
                     for name in closed), "INITIAL_ROOT_OCCUPIED")
         before = {"uid": info.st_uid, "mode": oct(stat.S_IMODE(info.st_mode))}
@@ -252,12 +279,12 @@ def private_record(path, code):
         raise Invalid(code, "$.paths.journal") from None
 
 
-def verify_review(review, proposed, code):
+def verify_review(review, proposed, code, *, contract="ouf.a2-initial-review.v1"):
     bindings = ("hostId", "deployCommit", "planSha256")
     job = ("runId", "runAttempt", "jobId")
     require(isinstance(review, dict) and set(review) == {
                 "contract", "decision", "reviewRef", *bindings, *job}
-            and review["contract"] == "ouf.a2-initial-review.v1"
+            and review["contract"] == contract
             and review["decision"] == "APPROVED"
             and all(review[k] == proposed[k] for k in bindings)
             and all(type(review[k]) is int and review[k] > 0 for k in job)
@@ -317,6 +344,8 @@ def outcome(intent, finished, elapsed, verified):
 
 def plan(inst, profile, source, raw):
     files, details, journal, closed = inspect_target(inst, profile, source, raw)
+    if not getattr(inst, "promoting", False):
+        require(not any(journal.glob("a2-promotion-*")), RECONCILE)
     records = {p.name for p in journal.iterdir() if p.name.startswith("a2-initial-")}
     unchanged = all(row["action"] == "unchanged" for row in details["files"].values())
     require(unchanged == bool(records), RECONCILE)
@@ -345,6 +374,10 @@ def plan(inst, profile, source, raw):
         require(any(canonical(intent["plan"]) == canonical(bind_attempt(candidate, attempt, previous))
                     for candidate in candidates), RECONCILE)
         verify_review(intent["review"], intent["plan"], RECONCILE)
+        if getattr(inst, "promoting", False):
+            review_path = journal / ("a2-review-" + intent["plan"]["planSha256"] + ".json")
+            require(canonical(private_record(review_path, RECONCILE)) == canonical(intent["review"]), RECONCILE)
+            inst.seed_reviews.append(intent["review"])
         expected = outcome(intent, result["finishedAt"], result["durationMs"], True)
         require(canonical(expected) == canonical(result), RECONCILE)
         previous = sha(canonical(result))

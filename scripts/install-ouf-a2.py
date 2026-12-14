@@ -466,12 +466,27 @@ def main(argv=None) -> None:
     cli = Arguments(description=__doc__, allow_abbrev=False)
     cli.add_argument("mode", choices=("bootstrap", "plan", "apply"))
     cli.add_argument("profile", type=Path)
-    cli.add_argument("--profile-kind", choices=("initial", "complete"), default="complete")
+    cli.add_argument("--profile-kind", choices=("initial", "promotion", "complete"), default="complete")
+    cli.add_argument("--operation")
+    cli.add_argument("--target-id")
     cli.add_argument("--plan-sha256")
     args = cli.parse_args(argv)
     check(args.mode == "plan" or re.fullmatch(r"[0-9a-f]{64}", args.plan_sha256 or ""), "INSTALL_PLAN_SHA256_REQUIRED")
     check(sys.flags.isolated and hasattr(os, "geteuid") and os.geteuid() == 0, "ROOT_ISOLATED_REQUIRED")
     os.umask(0o077)  # Both profiles require private staging.
+    if args.profile_kind == "promotion":
+        check(args.mode in ("plan", "apply") and args.operation and args.target_id,
+              "INSTALL_ARGUMENTS_REQUIRED")
+        # Inspect the installed seed, never a caller-selected policy overlay.
+        check(args.profile == ROOT / "profile.json", "PROMOTION_PROFILE_REQUIRED")
+        with installation_lock(nonblocking=True):
+            source, raw = inspect(args.profile, initial=True)
+            exec(compile(source, "bootstrap.py", "exec"), helper := {"__name__": "a2_bootstrap"})
+            cfg = helper["decode"](raw)
+            helper["validate"](cfg)
+            check(Path(cfg["paths"]["rootClone"]) == REPO, "CHECKOUT_PATH_DRIFT")
+            return helper["promotion"](cfg).run(types.SimpleNamespace(**globals()), args, source, cfg)
+    check(args.operation is None and args.target_id is None, "INSTALL_ARGUMENTS_REQUIRED")
     if args.profile_kind == "initial":
         source, raw = inspect(args.profile, initial=True)
         exec(compile(source, "bootstrap.py", "exec"), helper := {"__name__": "a2_bootstrap"})
@@ -485,6 +500,12 @@ def main(argv=None) -> None:
     with installation_lock():
         files = inspect(args.profile)
         check(manifest(files) == spec, "INSTALL_PLAN_DRIFT")
+        # Native qualification is available for comparison, never a shortcut
+        # from a seed to all privileges of an established installation.
+        current = ROOT / "profile.json"
+        check(not any(ROOT.glob("a2-initial-*")) and not any(ROOT.glob("a2-capabilities-*"))
+              and not (existing(current) and json.loads(current.read_bytes()).get("contract") == "ouf.a2-initial.v1"),
+              "PROMOTION_REQUIRED")
         install(files, spec)
     print("OUF_A2_INSTALLED")
 

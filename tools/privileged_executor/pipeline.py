@@ -3082,6 +3082,14 @@ def copy_probe_source(reader, books):
     reader.probe_inputs = books.probe_inputs
 
 
+def complete_policy(root):
+    """The legacy pipeline and root-only adoption require a complete installation."""
+    cfg = read(root / "profile.json")
+    need("contract" not in cfg and not any(root.glob("a2-initial-*"))
+         and not any(root.glob("a2-capabilities-*")), "COMPLETE_INSTALLATION_REQUIRED")
+    return cfg
+
+
 def prepare_entry_environment():
     os.umask(0o077)
     os.chdir("/")
@@ -3095,9 +3103,9 @@ def adopt_cli(root, args):
     plan = len(args) == 3 and args[:2] == ["adopt", "plan"]
     apply = len(args) == 4 and args[:2] == ["adopt", "apply"] and hex64(args[3])
     need(plan or apply, "ROOT_ADOPTION_ARGUMENTS")
-    cfg = read(root / "profile.json")
     with trusted(root / "lock", private=True).open("rb") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        cfg = complete_policy(root)
         request = {"run": "adoption-observations", "release": "next", "direction": "forward",
                    "phase": "plan"}
         controller = Cutover(cfg, root / "state", request)

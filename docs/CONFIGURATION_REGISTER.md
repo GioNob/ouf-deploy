@@ -14,6 +14,25 @@ Il [seed per host](OUF_A5_REBUILD_HYPERV.md#seed-di-un-host-da-inventario) integ
 
 Prove sintetiche in `tests/test_installer_seed.py` e `tests/test_capture_a5_hyperv.py`. Verifica di custodia sul banco da collegare a PET-authorization-033.
 
+## Promozione A2 per operazione
+
+Per la [promozione 09](OUF_PRIVILEGED_PIPELINE.md#promozione-di-a2-per-operazione)
+sospendere dispatch e pubblicazioni, catturare insieme la base 06 e
+le generazioni successive, inclusi i parziali. Conservare byte originali,
+modi, proprietari e impronte in custodia privata cifrata D-066. Verificare
+la testa rispetto alla cattura esterna per escludere un arretramento
+simultaneo di journal e manifesti. Nessun nuovo archivio SQL.
+
+| Tipo e responsabile | Contenuto e segreti | Cattura | Ripristino e prova |
+|---|---|---|---|
+| Codice e binding di dispatch · root dell'host | Entrypoint di 06 con percorso della regola, blob di bootstrap e promozione al commit fissato, separazione dal profilo completo. Nessun segreto. | Acquisire clone con oggetti Git, manifesto originale e file di 06. | Ristabilire lo stesso clone e i quattro file con la custodia di 06. Verificare il rifiuto con regola alterata e il blocco della sostituzione con l'installer completo. |
+| Profilo normalizzato e osservazioni · custode del sito e A2 produttore | Nel journal, `a2-site.json`, `a2-fact-*` e `a2-proof-*`. Riferimenti, identità, job, scadenze, impronte e ricevute native prive di segreti. | Catturare per host le versioni correnti e precedenti, insieme a prove di provenienza, firme e journal del produttore. | Ripristinare gli originali root 0600, verificare firme, profilo, digest e runner alla fonte. Rinnovare i fatti scaduti con nuova review. Provare il diniego per CID mutato, runner DB errato o ricevuta assente. |
+| Mandati e review · custode della pipeline | `a2-mandate-*` e `a2-review-*` root 0600, ambito, intervallo, decisione, digest e riferimenti ai job. Nessun segreto. | Conservare ogni versione con evidenza esterna di approvazione e revoca. | Riconciliare prima le revoche correnti, ripristinare solo le autorizzazioni ancora valide. Provare il diniego per scadenza, revoca, riuso del job e digest diverso. |
+| Journal e manifesti · root A2 dell'host | Coppie `a2-promotion-*` nel journal e `a2-capabilities-*` nella radice A2. File 0600 immutabili, intenti, esiti e impronte concatenate. Nessun segreto. | Acquisire tutti i progressivi e una copia indipendente delle chiusure, senza modificare inbox e dati dei moduli. | In isolamento ripristinare le due serie della medesima generazione. Rileggere la catena dal seed. Verificare `UNCHANGED` senza scritture, diniego su coda persa o troncata e conservazione della generazione precedente. |
+
+`tests/test_a2_promotion.py` e `tests/test_privileged_executor_install.py`
+provano localmente rilettura e dinieghi. Il ripristino su host resta da provare.
+
 ## Bootstrap A2 iniziale
 
 Per il [primo avvio](OUF_PRIVILEGED_PIPELINE.md#primo-avvio-di-un-host-senza-predecessori)

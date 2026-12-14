@@ -200,6 +200,141 @@ deve riconciliare queste prove con lo stato riletto e ottenere una nuova
 review prima di promuovere capacità. Nessun CID, stato `READY` o ricevuta
 aggregata viene dedotto dal bootstrap. Vedere il [registro D-065](CONFIGURATION_REGISTER.md#bootstrap-a2-iniziale).
 
+## Promozione di A2 per operazione
+
+Dopo 06, il custode può aggiungere **una coppia di operazione e destinazione**
+per piano. La destinazione è un ID logico C1. Il runner conserva lo stesso
+comando sudoers senza argomenti. La promozione lascia intatti eseguibile,
+profilo, lock, delega, inbox e cronologia del seed. Le nuove verifiche in
+lettura rispondono solo con operazione, stato `VERIFIED` e digest approvato.
+
+| Capacità 09 | Host esecutore e `targetId` | Evidenza richiesta a ogni uso |
+|---|---|---|
+| `host-inventory` | A2 dell'host indicato | Inventario locale di 06 riletto, clone, account, directory e ultima ricevuta chiusa. Nessun CID richiesto. |
+| `database-check` | A2 del modulo consumatore abilitato, ID dell'istanza | Da `databaseId` al database e al suo endpoint. Prova di lettura dell'A2 dell'host DB, anche remoto. |
+| `gateway-check` | A2 del modulo consumatore abilitato, ID dell'istanza | Da `endpointIds.gateway` al listener di un Gateway abilitato. Prova del suo A2, anche quando MCP è su un altro host. |
+
+### Documenti privati di 09
+
+Usare `paths.journal` di 06 e file regolari root 0600 senza link. Per i
+nuovi JSON usare byte canonici C4 e chiavi esatte. `H(x)` indica SHA-256
+esadecimale minuscolo dei byte canonici. La sorgente `a2-site.json` è il
+profilo normalizzato da `tools.site_profile.projections.normalize` nel lotto
+verificato da 03. Il digest deve coincidere con `profileSha256` già installato.
+Il profilo contiene soltanto riferimenti alle credenziali.
+
+Il gruppo di identità di un host comprende `installationId`, `revision`,
+`deployCommit`, `profileSha256`, `manifestSha256`, `hostId`, `a2Ref`,
+`runnerName` e `runnerRepository`. Risolvere gli ultimi quattro dal profilo
+per l'host responsabile. L'ora di verifica deve appartenere all'intervallo
+UTC RFC 3339 indicato, con estremo finale escluso. Il tempo corrente resta
+fuori dal calcolo del digest.
+
+* Il custode verifica alla fonte provenienza, job, firma quando prevista,
+  ricevuta nativa, journal e rilettura corrente. Conserva i byte originali
+  senza segreti in `a2-proof-<receiptSha256>`. Non ricodificare la ricevuta.
+  Deposita `a2-fact-<H(soggetto)>.json` dove il soggetto contiene `kind`
+  (`database` o `gateway`), `resourceId` (ID database o endpoint Gateway)
+  e `hostId` del produttore. Il documento contiene questi campi, l'identità
+  del produttore, `contract` uguale a `ouf.a2-observation.v1`, `status`
+  uguale a `READY`, `cid`, `frameSha256`, `receiptSha256`, `observedAt`,
+  `validUntil`, `runId`, `runAttempt` e `jobId`. I tre ID del job sono
+  interi positivi. Il check locale confronta il digest dei byte nativi e
+  il vincolo indipendente sul fatto. La custodia root attesta la provenienza
+  come in 06. Il check non contatta il servizio remoto né verifica le firme
+  specifiche di owner futuri.
+* Per l'ambito formato da `operation` e `targetId`, il custode pubblica
+  `a2-mandate-<H(ambito)>.json`. Contiene l'ambito, l'identità locale,
+  `contract` uguale a `ouf.a2-capability-mandate.v1`, `decision` uguale
+  a `APPROVED`, `phase` uguale a `proof`, `validFrom`, `validUntil`,
+  `seedReceiptSha256` dell'ultimo risultato chiuso di 06 e `factsSha256`
+  del fatto autorizzato. Per l'inventario locale l'ultimo campo coincide
+  con il digest della ricevuta di 06.
+* Aggiornare le proiezioni correnti con la stessa esclusione dei dispatch,
+  conservando le versioni precedenti in custodia. Ritirare subito la prova
+  o il mandato quando manca un prerequisito. Il diniego opera dalla revoca
+  locale o dalla scadenza. La freschezza fra due osservazioni dipende
+  dal canale fidato del custode. Una ricevuta aggregata non concede accesso.
+
+### Piano, approvazione e uso
+
+Sul clone root fissato, `A2_PROFILE` identifica esattamente il `profile.json`
+installato da 06. Usare il percorso protetto dell'installer per il piano.
+
+```sh
+/usr/bin/python3 -I -B scripts/install-ouf-a2.py plan "$A2_PROFILE" --profile-kind promotion --operation "$OPERATION" --target-id "$TARGET_ID"
+```
+
+Per un piano `PLANNED`, verificare `beforeSha256`, `previousReceiptSha256`
+e il singolo oggetto `add`. La review protetta sul nuovo `planSha256` segue
+lo schema e la collocazione di 06 con `contract` uguale a
+`ouf.a2-promotion-review.v1`. Serve un riferimento di review distinto e
+una nuova terna di run, tentativo e job. Il custode verifica anche la
+selezione del runner effettivo di 08. Il digest da solo non basta.
+
+```sh
+/usr/bin/python3 -I -B scripts/install-ouf-a2.py apply "$A2_PROFILE" --profile-kind promotion --operation "$OPERATION" --target-id "$TARGET_ID" --plan-sha256 "$APPROVED_PLAN_SHA256"
+```
+
+Piano e applicazione acquisiscono il lock esclusivo di installazione e
+quello locale. A2 ricalcola il delta dalla catena installata e verifica
+sotto lock le prove di 06, inclusi i documenti originali di review.
+Un altro promotore deve ripianificare se la base cambia. La ripetizione
+identica restituisce `UNCHANGED` dopo la verifica, senza scritture.
+
+Ogni nuovo tentativo crea in esclusiva `a2-promotion-<n>.intent.json` nel
+journal, poi `a2-capabilities-<n>.json` nella radice A2 e infine
+`a2-promotion-<n>.result.json` nel journal. Il progressivo parte da
+`00000001`. Il manifesto contiene la sequenza cumulativa e vincola il digest
+del risultato. Ogni file viene sincronizzato e riletto. Solo la catena intera
+è utilizzabile. Qualsiasi parziale blocca tutte le capacità aggiunte.
+Conservare le prove e riconciliare in isolamento prima della ripresa.
+Non rigenerare un elemento mancante o ripetere una pubblicazione incerta.
+
+Per l'uso, inviare su stdin i tre campi di 06 più `targetId` e
+`planSha256` della promozione. L'entrypoint risolve il codice dal blob Git
+fissato di `promotion.py` e verifica nuovamente host, account Unix, catena,
+review, mandato e fatti della coppia. Vale soltanto l'ultima autorizzazione
+di ciascuna coppia. Il nome dichiarato non prova da solo un job Actions.
+Nessun parametro di shell, percorso di prova o token è ammesso.
+
+### Registrazioni successive e manifesto completo
+
+`RESERVED` in `promotion.py` descrive i passi futuri. Resta separato dalle
+operazioni eseguibili. Ogni owner deve integrare il proprio validatore,
+la selezione dell'host, le fasi protette e la rilettura nativa prima
+dell'ammissione. Nessuna promozione di 09 abilita mutazioni dei servizi.
+
+| Passo | Host, documenti e prerequisiti per l'owner |
+|---|---|
+| 10–11 | Inventario locale per creare reti e volumi, reti osservate per la PKI dell'host del certificato. Review distinta per la firma. |
+| 12–13 | Reti e PKI sul proprietario dell'endpoint DB o S3. Solo dopo la creazione i consumatori richiedono le prove DB o S3. |
+| 14–15 | Creazione IAM solo con `keycloak-ouf` e DB pronto. Con `existing-iam` sola verifica. Ingresso sul Gateway con PKI, DB e IAM verificati. |
+| 22–24 | Profilo d'installazione e CI sull'host dell'istanza, senza predecessore inventato. Migrazione separata con nuova review su istanza trattenuta e DB osservato dal suo A2. Formato editore MCP distinto. |
+| 25–27 | PKI e Gateway per l'autorità. Firma separata. Il primo R3 richiede opzione attiva, Semantic e autorità, senza CID del futuro R3. T2 e verticale richiedono opzioni esplicite e prove dei servizi coinvolti. |
+
+Quando tutti i dati del profilo completo sono disponibili, eseguire il
+`plan` completo descritto sotto. L'installer applica i controlli nativi di
+runbook, moduli, binding e manifesto. Il piano non trasferisce permessi.
+Sopra un seed o una catena di promozioni, `apply` e `bootstrap` completi
+sono bloccati, come il dispatch della pipeline completa. Restano disponibili
+le installazioni complete indipendenti e gli aggiornamenti di quelle esistenti.
+
+### Evidenza per D-082
+
+* **A2, CI**. La suite `test_privileged_executor_install.py` include
+  `test_a2_promotion.py` tramite `load_tests`. Il workflow
+  `privileged-executor-native.yml` raccoglie `test_privileged_executor*.py`.
+  Per isolare 09 usare `python -B -m unittest discover -s tests -p "test_a2_promotion.py"`.
+  Conservare separatamente il risultato del run CI sulla revisione approvata.
+* **PET-gateway-012, esercizio**. Solo la deriva del Gateway è pertinente.
+  `Promotion.test_gateway_drift_and_missing_proof_block_use` simula il
+  cambio di CID e la perdita della ricevuta. L'esercizio resta aperto fino
+  alla prova sul banco con release, data e ricevuta di diniego. Nessuna
+  chiusura PET dalla simulazione.
+
+Vedere il [registro D-065](CONFIGURATION_REGISTER.md#promozione-a2-per-operazione).
+
 ## Installazione e aggiornamento in sito
 
 Il pacchetto di consegna comprende un clone dedicato di root con gli oggetti Git delle revisioni approvate e un JSON privato del profilo in modalità 0600. Servono Linux con pidfd, Python di sistema 3.11+, Docker CLI, psql nel container PostgreSQL, nsenter, Git, sudo/visudo e i prerequisiti dei runbook fissati. La directory del clone e i suoi antenati devono essere protetti dalle scritture del runner. Prima dell’aggiornamento portare il checkout e il campo `commit` del profilo alla revisione approvata. Se il nome del runner nelle impostazioni GitHub Actions differisce dall’account Unix `runner`, impostare `runnerName` nel profilo. L’installatore verifica il proprio blob Git e legge i file da consegnare dai commit fissati.

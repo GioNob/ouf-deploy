@@ -24,6 +24,7 @@ def load_tests(loader, tests, _pattern):
     # The existing executor CI discovers test_privileged_executor*.py.
     tests.addTests(loader.discover(str(ROOT / "tests"), pattern="test_source_api_quota.py"))
     tests.addTests(loader.discover(str(ROOT / "tests"), pattern="test_a2_bootstrap.py"))
+    tests.addTests(loader.discover(str(ROOT / "tests"), pattern="test_a2_promotion.py"))
     return tests
 
 
@@ -138,6 +139,33 @@ class Bootstrap(unittest.TestCase):
                     self.inst.inspect(self.path)
         self.assertFalse(self.inst.RULE.exists())
 
+    def test_complete_plan_uses_native_pins_but_cannot_replace_seed(self):
+        inst = self.inst
+        self.native = False
+        self.prepare_installer_cli()
+        self.addCleanup(os.umask, os.umask(0o077))
+        inst.ROOT.mkdir(mode=0o700)
+        profile = inst.ROOT / "profile.json"
+        profile.write_bytes(b'{"contract":"ouf.a2-initial.v1"}')
+        (inst.ROOT / "a2-initial-00000001.closed.json").write_bytes(b"{}")
+        # Only the OS lock is simulated. Inspect and manifest must still
+        # qualify books, modules and the HMAC of the existing private file.
+        with patch.object(inst, "installation_lock", nullcontext), patch.object(inst, "install") as install:
+            with redirect_stdout(io.StringIO()) as out:
+                inst.main(["plan", str(self.path)])
+            plan = json.loads(out.getvalue())
+            self.assertIn("hmacSha256", plan["files"][str(profile)]["before"])
+            self.assertIn(str(inst.ROOT / "books/start-27"), plan["files"])
+            for mode in ("apply", "bootstrap"):
+                with redirect_stdout(io.StringIO()), self.assertRaisesRegex(ValueError, "PROMOTION_REQUIRED"):
+                    inst.main([mode, str(self.path), "--plan-sha256", plan["planSha256"]])
+            install.assert_not_called()
+        cfg = json.loads(self.path.read_bytes())
+        cfg["runbooks"]["start-27"]["sha256"] = "0" * 64
+        self.path.write_text(json.dumps(cfg))
+        with self.assertRaisesRegex(ValueError, "RUNBOOK_PIN_DRIFT"):
+            inst.main(["plan", str(self.path)])
+
     def test_one_manifest_supplies_both_owners(self):
         inst = self.inst
         files = inst.inspect(self.path)
@@ -163,7 +191,7 @@ class Bootstrap(unittest.TestCase):
                 file.write_bytes(data)
         probe = ("import sys;sys.path.insert(0,sys.argv[1]);"
                  "from successor_image import admit;from module_release.mcp_artifact import verify;"
-                 "from pipeline import Cutover;from module_operation import ModuleRelease;"
+                 "from pipeline import Cutover, complete_policy;from module_operation import ModuleRelease;"
                  "from module_release.operation import migrate;from gateway_operation import GatewayRelease;"
                  "from vertical_mock_admin import VerticalMockAdmin;from source_api_quota import execute")
         subprocess.run([sys.executable, "-I", "-B", "-c", probe, str(lib)], check=True)
