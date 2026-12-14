@@ -1,6 +1,26 @@
 #!/usr/bin/env bash
 # Sourced after the isolated database, provider, issuer and both admitted images are ready.
-set -euo pipefail
+set -Eeuo pipefail
+# Any failure prints where it happened and the observed frame, drain and request
+# state, so a red run is diagnosable from its log alone (no silent exit 1).
+d080_diagnose() {
+  local rc=$? line=$1 cmd=$2 query
+  trap - ERR; set +e
+  echo "::error::D-080 frames.sh line $line (rc $rc): $cmd" >&2
+  if declare -F sql >/dev/null; then
+    for query in \
+      "select row_to_json(f) from ouf_sem.discovery_frame f" \
+      "select row_to_json(s) from ouf_sem.discovery_drain_status s" \
+      "select jsonb_build_object('id',request_id,'subject',created_by_subject,'state',state,
+         'recovery',recovery_state,'code',last_error_code,'attempts',attempt_count,
+         'next',next_attempt_at) from ouf_sem.discovery_request"; do
+      echo "-- $query" >&2; sql "$query" >&2 2>&1
+    done
+  fi
+  docker ps -a --format '{{.Names}} {{.Image}} {{.Status}}' >&2
+  exit "$rc"
+}
+trap 'd080_diagnose "$LINENO" "$BASH_COMMAND"' ERR
 step="$D080_PREDECESSOR_PR"
 urgent="${D080_URGENT:-false}"
 [[ "$step" == 88a || ( "$step" == 88b && "$urgent" == false ) ]]
