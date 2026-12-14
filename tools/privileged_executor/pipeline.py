@@ -3314,7 +3314,7 @@ def verify_gate_release(self, plan, deadline, stage):
     verify_row_database(self, plan, deadline=deadline)
     permit(self.queue.snapshot(deadline=deadline), self.req["queue"], required_queue(plan))
     if "rowModel" in plan:
-        discovery.Drain(self, plan).activate(stage["discoveryDrained"], deadline)
+        discovery.Drain(self, plan).activate(stage["discoveryDrained"], digest(stage), deadline)
 
 
 def check_retention(self, plan):
