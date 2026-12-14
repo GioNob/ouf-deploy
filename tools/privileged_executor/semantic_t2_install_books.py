@@ -652,15 +652,15 @@ def drained_file(role):
     return "drained-" + role + ".json"
 
 
-def check_drained(proof, role, model, site_hash, check):
+def check_drain_observation(proof, role, model, site_hash, state, check):
     drain = model["discoveryDrain"]
     source = "source" if role == model["roles"]["forward"] else "target"
     check(type(proof) is dict and proof.keys() == {"role", "siteSha256", "state", "generation",
           "configurationDigest", "urgent", "observedAtNs", "decision", "run"}
           and type(proof["run"]) is str and re.fullmatch("[1-9][0-9]{0,20}", proof["run"])
           and proof["role"] == role and proof["siteSha256"] == site_hash
-          and proof["state"] == "DRAINED" and type(proof["urgent"]) is bool
-          and (not proof["urgent"] or role == STEP_A["return"])
+          and proof["state"] == state and type(proof["urgent"]) is bool
+          and (not proof["urgent"] or (state == "DRAINED" and role == STEP_A["return"]))
           and type(proof["generation"]) is int and 0 <= proof["generation"] < 2**63 - 1
           and type(proof["observedAtNs"]) is int and proof["observedAtNs"] > 0
           and evidence_digest(proof["decision"])
@@ -779,7 +779,7 @@ def verify_row_transition(role, site, binding, install, check, *, head, sequence
 
     home = Path(site["custody"])
     if drained:
-        check_drained(document(home / drained_file(role)), role, model, binding["sha256"], check)
+        check_drain_observation(document(home / drained_file(role)), role, model, binding["sha256"], "DRAINED", check)
     activate = "ontopia-manifest.json" in required
     manifest = read(home / "ontopia-manifest.json", 8388608) if activate else None
     qualification(read(home / "qualification.json", 8388608), model, check, manifest=manifest)

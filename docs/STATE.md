@@ -5,7 +5,9 @@
 Restare sulla 45. Il [drain R3](design/SEMANTIC_ROW_MODEL_SWITCHES.md#svuotamento-della-discovery-d-141)
 richiede V33 già applicata, timeout esplicito, grant operazioni e controllo
 aggiornato separato. Doppia prova prima dello stop e del rilascio del gate.
-Per #85 verificare la procedura urgente e l'attivazione `LEGACY`.
+La [ripresa per ruolo](design/SEMANTIC_ROW_MODEL_SWITCHES.md#ripresa-dello-stesso-ruolo)
+conserva il primo `BEGIN` anche se il polling o le verifiche prima dello
+stop si interrompono. Per #85 verificare la procedura urgente e l'attivazione `LEGACY`.
 Solo fixture offline. Restano integrazione, D-080 per A e B, review e D-072.
 
 ## Sprint 05 · Task 77d · Semantic R3 D-140

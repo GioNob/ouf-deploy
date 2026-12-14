@@ -1,14 +1,16 @@
 """D-141. A2 owns the SQL transitions. Only the outgoing poller can certify quiet."""
+from enum import Enum, auto
 import hashlib
 import http.client
 import json
+import os
 from pathlib import Path
 import re
 import time
 
 from mandate import Held, digest, need
 import semantic_database as database
-from semantic_t2_install_books import (STEP_A, check_drained, drain_profile, drained_file,
+from semantic_t2_install_books import (STEP_A, check_drain_observation, drain_profile, drained_file,
                                        evidence_digest, row_bytes, unique)
 from store import read, save
 
@@ -17,6 +19,128 @@ HELD = "SEMANTIC_DISCOVERY_DRAIN_HELD"
 URGENT = "SEMANTIC_DISCOVERY_URGENT_RETURN_REQUIRED"
 GENERATION = "SEMANTIC_DISCOVERY_GENERATION_DRIFT"
 PATH = "/api/semantic/v1/operations/discovery/drain"
+
+
+BEGIN_FILES = {"discovery-begin.claim", "discovery-begin.receipt"}
+
+
+class State(Enum):
+    NOT_STARTED = auto()
+    BEGUN = auto()
+    DRAIN_FAILED = auto()
+    DRAINED = auto()
+    STOPPED = auto()
+
+
+def observation_run(root, proof):
+    run = proof["run"]
+    need(type(run) is str and re.fullmatch("[1-9][0-9]{0,20}", run), HELD)
+    return root / run
+
+
+class History:
+    """Immutable milestones under the entrypoint lock. Run numbers only locate evidence."""
+    def __init__(self, root, plan, role, *, home=None):
+        self.root, self.plan, self.role = root, plan, role
+        self.home = home
+        self.model, self.site = plan["rowModel"], plan["rowSiteSha256"]
+        self.roles = self.model["roles"]
+        need(evidence_digest(self.site) and role in self.roles.values(), HELD)
+        prefix = f"discovery-{self.site}-{role}-"
+        self.begin = root / (prefix + "begin")
+        self.failure = root / (prefix + "failed")
+        self.stop = root / (prefix + "stopped")
+
+    def origin(self):
+        initial = read(self.begin)
+        check_drain_observation(initial, self.role, self.model, self.site, "ACTIVE", need)
+        run = observation_run(self.root, initial)
+        plan = read(run / "plan")
+        direction = "forward" if "successorImage" in plan else "return"
+        claim = {"initial": initial, "maxSeconds": self.model["discoveryDrain"]["maxSeconds"]}
+        receipt = {"planSha256": digest(claim), "result": {"generation": initial["generation"], "state": "DRAINING"}}
+        need(plan["rowModel"] == self.model and plan["rowSiteSha256"] == self.site
+             and plan["old"] == self.plan["old"] and plan["rowDatabase"] == self.plan["rowDatabase"]
+             and self.roles[direction] == self.role and initial["decision"] == digest(plan)
+             and (run / "discovery-begin.receipt").is_file()
+             and read(run / "discovery-begin.claim") == claim
+             and read(run / "discovery-begin.receipt") == receipt
+             and not (run / "discovery-begin.failure").exists(), HELD)
+        return initial
+
+    def failed(self, initial):
+        failed = read(self.failure)
+        check_drain_observation(failed, self.role, self.model, self.site, "DRAIN_FAILED", need)
+        run = observation_run(self.root, failed)
+        need(failed["decision"] == initial["decision"] and failed["generation"] == initial["generation"]
+             and read(run / "discovery-failed") == failed, HELD)
+        return failed
+
+    def authorization(self, initial, receipt):
+        failed = self.failed(initial)
+        need(self.role == STEP_A["return"] and type(receipt) is dict
+             and receipt.keys() == {"failedRun", "stopProofSha256"} and receipt["failedRun"] == failed["run"]
+             and evidence_digest(receipt["stopProofSha256"]), HELD)
+        return {**receipt, "event": digest({"failure": failed, "stopProofSha256": receipt["stopProofSha256"]})}
+
+    def inherited(self):
+        need(self.role == self.roles["return"] and not self.begin.exists(), HELD)
+        owner = History(self.root, self.plan, self.roles["forward"])
+        need(owner.stop.is_file(), HELD)
+        stopped = read(owner.stop)
+        # Offline stop accounting has only the journal. Live transitions also
+        # require the original book proof, even after a return was interrupted.
+        if self.home is not None:
+            raw = row_bytes(self.home / drained_file(owner.role), need)
+            need(json.loads(raw, object_pairs_hook=unique) == stopped, HELD)
+        return owner.validate(stopped)
+
+    def validate(self, proof):
+        check_drain_observation(proof, self.role, self.model, self.site, "DRAINED", need)
+        run = observation_run(self.root, proof)
+        need(read(run / "discovery-outgoing") == proof, HELD)
+        initial = self.origin() if self.begin.exists() else self.inherited()
+        need(proof["generation"] == initial["generation"] and proof["decision"] == initial["decision"]
+             and proof["urgent"] == self.failure.exists(), HELD)
+        if proof["urgent"]:
+            urgent = read(run / "discovery-urgent")
+            need(urgent == self.authorization(initial, {k: urgent[k] for k in ("failedRun", "stopProofSha256")}), HELD)
+        return initial
+
+
+def stop_evidence(directory, plan):
+    """Only account for a complete BEGIN pair in its own run, including on replan."""
+    files = {name for name in BEGIN_FILES if os.path.lexists(directory / name)}
+    if "rowModel" not in plan:
+        return None if files else {}
+    try:
+        direction = "forward" if "successorImage" in plan else "return"
+        history = History(directory.parent, plan, plan["rowModel"]["roles"][direction])
+        proof = read(directory / "discovery-outgoing")
+        initial = history.validate(proof)
+        need(proof["run"] == directory.name and files == (BEGIN_FILES if initial["run"] == directory.name else set()), HELD)
+        evidence = {"begin": initial, "outgoing": proof}
+        if proof["urgent"]:
+            evidence["urgent"] = read(directory / "discovery-urgent")
+        return {"discovery": evidence}
+    except (Held, OSError, KeyError, ValueError, TypeError):
+        return None
+
+
+def frame_condition(initial):
+    source = initial["configurationDigest"]
+    need(evidence_digest(source), HELD)
+    legacy = ",'LEGACY'" if initial["role"] == STEP_A["forward"] else ""
+    return f"configuration_digest IN ('{source}'{legacy})"
+
+
+def events(g, ref, urgent=None):
+    need(type(g) is int and 0 <= g < 2**63 - 1 and evidence_digest(ref)
+         and (urgent is None or evidence_digest(urgent)), HELD)
+    def exists(action, decision):
+        return f"""EXISTS (SELECT FROM ouf_sem.discovery_frame_event
+            WHERE generation={g} AND action='{action}' AND decision_ref='{decision}')"""
+    return exists("BEGIN", ref) + (" AND " + exists("URGENT", urgent) if urgent else "")
 
 
 def status(home, profile, side, deadline):
@@ -45,7 +169,7 @@ def status(home, profile, side, deadline):
         raise Held(HELD) from None
 
 
-def command(db, oid, proof, argument, guard, *, activation=None):
+def command(db, oid, proof, argument, guard, *, activation=None, urgent_event=None):
     """Fixed invoker SQL, no interpolation of HTTP text, host names or decision text."""
     g, ref = proof["generation"], proof["decision"]
     need(type(g) is int and 0 <= g < 2**63 - 1 and evidence_digest(ref)
@@ -54,16 +178,12 @@ def command(db, oid, proof, argument, guard, *, activation=None):
         need(evidence_digest(activation) and (argument == "LEGACY" or evidence_digest(argument)), HELD)
         call = f"activate_discovery_frame({g},'{argument}','{activation}')"
         urgent = "true" if proof["urgent"] else "false"
-        condition = f"""urgent={urgent} AND EXISTS (
-          SELECT FROM ouf_sem.discovery_frame_event
-          WHERE generation={g} AND action='BEGIN' AND decision_ref='{ref}')"""
+        need(proof["urgent"] == (urgent_event is not None), HELD)
+        condition = f"urgent={urgent} AND {events(g, ref, urgent_event)}"
     else:
         need(type(argument) is int and 0 < argument < 2**31, HELD)
         call = f"begin_discovery_drain({g},{argument},'{ref}')"
-        source = proof["configurationDigest"]
-        need(evidence_digest(source), HELD)
-        legacy = ",'LEGACY'" if proof["role"] == STEP_A["forward"] else ""
-        condition = f"NOT urgent AND configuration_digest IN ('{source}'{legacy})"
+        condition = "NOT urgent AND " + frame_condition(proof)
     db.guarded_commit(f"""BEGIN ISOLATION LEVEL READ COMMITTED;
 SET LOCAL search_path=pg_catalog,ouf_sem;
 SET LOCAL lock_timeout='5s';
@@ -100,6 +220,8 @@ class Drain:
         self.oid = plan["rowDatabase"]["databaseOid"]
         self.first = self.home / drained_file(self.role)
         self.forward = executor.forward
+        need(plan["rowSiteSha256"] == binding["sha256"], HELD)
+        self.history = History(self.log.path.parent, plan, self.role, home=self.home)
 
     def guard(self, deadline):
         if self.log.guard is not None:
@@ -115,89 +237,136 @@ class Drain:
              and type(row["urgent"]) is bool and evidence_digest(row["configurationDigest"]), HELD)
         proof = {**self.scope, "run": self.log.path.name, "decision": self.decision, "observedAtNs": time.time_ns(),
                  **{k: row[k] for k in ("state", "generation", "configurationDigest", "urgent")}}
-        if expected is not None and row["generation"] != expected:
-            save(self.log.path / "discovery-generation-drift", {**proof, "expected": expected})
-            raise Held(GENERATION)
-        if row["state"] == "DRAIN_FAILED":
-            save(self.log.path / "discovery-failed", proof)
-            raise Held(URGENT)
+        self.match_generation(proof, expected)
         need(row["configurationDigest"] == self.profile[side + "Digest"], HELD)
         self.guard(deadline)
         return proof
 
+    def match_generation(self, proof, expected):
+        if expected is not None and proof["generation"] != expected:
+            save(self.log.path / "discovery-generation-drift", {**proof, "expected": expected})
+            raise Held(GENERATION)
+
+    def state(self):
+        history = self.history
+        if history.stop.exists():
+            need(read(history.stop) == self.frozen(), HELD)
+            return State.STOPPED
+        if self.first.exists():
+            return State.DRAINED
+        if history.failure.exists():
+            need(history.begin.is_file(), HELD)
+            return State.DRAIN_FAILED
+        if history.begin.exists():
+            return State.BEGUN
+        return State.NOT_STARTED
+
+    def verify_frame(self, initial, urgent=None):
+        g = initial["generation"]
+        need(re.fullmatch("[0-9]+", self.oid), HELD)
+        condition = events(g, initial["decision"], urgent)
+        self.guard(None)
+        need(self.db.psql(f"""SELECT to_json(EXISTS(SELECT FROM ouf_sem.discovery_frame
+            WHERE generation={g} AND urgent={'true' if urgent else 'false'} AND {frame_condition(initial)}
+            AND (SELECT oid::text FROM pg_database WHERE datname=current_database())='{self.oid}'
+            AND {condition}));""", observe=True) is True, HELD)
+        self.guard(None)
+
+    def start(self, initial):
+        need(initial["state"] == "ACTIVE" and not initial["urgent"], HELD)
+        seconds = self.profile["maxSeconds"]
+        def begin():
+            # Publish the locator before committing. An uncertain claim cannot be replayed.
+            save(self.history.begin, initial)
+            return command(self.db, self.oid, initial, seconds, lambda: self.guard(None))
+        self.log.effect("discovery-begin", {"initial": initial, "maxSeconds": seconds}, begin)
+
     def outgoing(self, *, already_drained=False):
-        initial = self.observe(self.source)
+        state = self.state()
+        need(state != State.STOPPED, HELD)
+        row = self.observe(self.source)
         if already_drained:
-            need(initial["state"] == "DRAINED" and not initial["urgent"], HELD)
-        if initial["state"] == "DRAINED" and initial["urgent"]:
-            proof = self.reconciled(initial)
-        elif initial["state"] == "DRAINED" and not self.forward:
-            # The signed or gated forward never activated. Preserve its BEGIN fence.
-            forward = self.frozen(self.model["roles"]["forward"])
-            if initial["generation"] != forward["generation"]:
-                save(self.log.path / "discovery-generation-drift", {**initial, "expected": forward["generation"]})
-                raise Held(GENERATION)
-            proof = {**initial, "decision": forward["decision"]}
+            need(row["state"] == "DRAINED" and not row["urgent"], HELD)
+        frozen = None
+        if state == State.NOT_STARTED and row["state"] == "ACTIVE":
+            self.start(row)
+            state = State.BEGUN
+            row = self.observe(self.source, expected=row["generation"])
+        if state == State.NOT_STARTED:
+            # Only a stopped, unactivated forward can supply a pre-existing fence.
+            need(not self.forward and row["state"] == "DRAINED" and not row["urgent"], HELD)
+            initial = self.history.inherited()
+        elif state == State.DRAINED:
+            frozen = self.read_first()
+            initial = self.history.validate(frozen)
         else:
-            need(initial["state"] == "ACTIVE" and not initial["urgent"], HELD)
-            seconds = self.profile["maxSeconds"]
-            self.log.effect("discovery-begin", {"initial": initial, "maxSeconds": seconds},
-                            lambda: command(self.db, self.oid, initial, seconds, lambda: self.guard(None)))
-            deadline = time.monotonic() + seconds
-            while True:
-                # The DB clock alone decides DRAIN_FAILED, including on the final GET.
-                proof = self.observe(self.source, expected=initial["generation"])
-                need(not proof["urgent"] and proof["state"] in ("DRAINING", "DRAINED"), HELD)
-                if proof["state"] == "DRAINED":
-                    break
+            initial = self.history.origin()
+        self.match_generation(row, initial["generation"])
+        if state == State.BEGUN and row["state"] == "DRAINING":
+            self.verify_frame(initial)
+            elapsed = max(0, time.time_ns() - initial["observedAtNs"]) / 1e9
+            deadline = time.monotonic() + self.profile["maxSeconds"] - elapsed
+            while row["state"] == "DRAINING":
+                need(not row["urgent"], HELD)
                 remaining = deadline - time.monotonic()
                 need(remaining > 0, "DISCOVERY_TIMEOUT_UNCONFIRMED")
                 time.sleep(min(1, remaining))
+                row = self.observe(self.source, expected=initial["generation"])
+        proof = dict(row, decision=initial["decision"])
+        if row["state"] == "DRAIN_FAILED":
+            need(state in (State.BEGUN, State.DRAIN_FAILED) and not row["urgent"], HELD)
+            self.verify_frame(initial)
+            if state == State.BEGUN:
+                save(self.log.path / "discovery-failed", proof)
+                save(self.history.failure, proof)
+            raise Held(URGENT)
+        need(row["state"] == "DRAINED" and row["urgent"] == self.history.failure.exists(), HELD)
+        if frozen:
+            need(row["urgent"] == frozen["urgent"], HELD)
+        self.publish(proof, initial, frozen)
+
+    def publish(self, proof, initial, frozen):
+        urgent = None
+        if proof["urgent"]:
+            receipt = json.loads(row_bytes(self.home / "urgent-return.json", need), object_pairs_hook=unique)
+            urgent = self.history.authorization(initial, receipt)
+            if frozen:
+                need(urgent == read(observation_run(self.log.path.parent, frozen) / "discovery-urgent"), HELD)
+        self.verify_frame(initial, urgent and urgent["event"])
+        if urgent:
+            save(self.log.path / "discovery-urgent", urgent)
         save(self.log.path / "discovery-outgoing", proof)
-        save(self.first, proof)
+        if not frozen:
+            save(self.first, proof)
 
-    def reconciled(self, proof):
-        # Only a new reviewed return may consume the DBA's completed urgent recovery.
-        need(self.role == STEP_A["return"], HELD)
-        receipt = json.loads(row_bytes(self.home / "urgent-return.json", need), object_pairs_hook=unique)
-        need(type(receipt) is dict and receipt.keys() == {"failedRun", "stopProofSha256"}
-             and type(receipt["failedRun"]) is str and re.fullmatch("[1-9][0-9]{0,20}", receipt["failedRun"])
-             and evidence_digest(receipt["stopProofSha256"]), HELD)
-        run = self.log.path.parent / receipt["failedRun"]
-        failed = read(run / "discovery-failed")
-        g = proof["generation"]
-        begin = read(run / "discovery-begin.claim")
-        if failed["generation"] != g:
-            save(self.log.path / "discovery-generation-drift", {**proof, "expected": failed["generation"]})
-            raise Held(GENERATION)
-        need(read(run / "discovery-begin.receipt") == {
-             "planSha256": digest(begin), "result": {"generation": g, "state": "DRAINING"}}
-             and begin["initial"]["decision"] == failed["decision"]
-             and begin["initial"]["generation"] == g and failed["run"] == run.name
-             and failed["state"] == "DRAIN_FAILED" and failed["urgent"] is False
-             and all(failed[k] == v for k, v in self.scope.items())
-             and failed["decision"] == digest(read(run / "plan"))
-             and failed["configurationDigest"] == proof["configurationDigest"], HELD)
-        ref = digest({"failure": failed, "stopProofSha256": receipt["stopProofSha256"]})
-        need(self.db.psql(f"""SELECT to_json(EXISTS(SELECT FROM ouf_sem.discovery_frame_event
-              WHERE generation={g} AND action='URGENT' AND decision_ref='{ref}'));""", observe=True) is True, HELD)
-        save(self.log.path / "discovery-urgent", {**receipt, "event": ref})
-        return {**proof, "decision": failed["decision"]}
+    def read_first(self):
+        return json.loads(row_bytes(self.first, need), object_pairs_hook=unique)
 
-    def frozen(self, role=None):
-        role = role or self.role
-        raw = row_bytes(self.home / drained_file(role), need)
-        proof = json.loads(raw, object_pairs_hook=unique)
-        check_drained(proof, role, self.model, self.scope["siteSha256"], need)
-        need(read(self.log.path.parent / proof["run"] / "discovery-outgoing") == proof, HELD)
+    def frozen(self):
+        proof = self.read_first()
+        self.history.validate(proof)
+        return proof
+
+    def stopped(self):
+        # Called only after the pipeline verifies quiescence and the exited cohort.
+        proof = self.frozen()
+        if self.history.stop.exists():
+            need(read(self.history.stop) == proof, HELD)
+        else:
+            save(self.history.stop, proof)
         return proof
 
     def activate(self, stamp, deadline):
         first = self.frozen()
-        need(digest(first) == stamp, HELD)
+        need(read(self.history.stop) == first and digest(first) == stamp, HELD)
         second = self.observe(self.target, deadline, first["generation"])
+        if second["state"] == "DRAIN_FAILED":
+            save(self.log.path / "discovery-failed", dict(second, decision=first["decision"]))
+            raise Held(URGENT)
         need(second["state"] == "DRAINED" and second["urgent"] == first["urgent"], HELD)
         target = "LEGACY" if self.role == STEP_A["return"] else second["configurationDigest"]
         claim = {"first": stamp, "second": second, "target": target}
+        urgent = read(observation_run(self.log.path.parent, first) / "discovery-urgent") if first["urgent"] else None
         self.log.effect("discovery-activate", claim,
-                        lambda: command(self.db, self.oid, first, target, lambda: self.guard(deadline), activation=self.decision))
+                        lambda: command(self.db, self.oid, first, target, lambda: self.guard(deadline), activation=self.decision,
+                                        urgent_event=urgent and urgent["event"]))

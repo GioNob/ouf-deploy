@@ -1481,7 +1481,14 @@ class RoundTrip(unittest.TestCase):
     def test_row_model_return_before_issue_preserves_forward_drain(self):
         def exercise(f):
             f.scenario("105", "forward", 46, f.new, stop_at_gate=True, release_next=True)
-            f.scenario("106", "return", 45, f.old, release_next=True)
+            path = f.root / row_rules.drained_file(STEP_A["forward"])
+            first = store.read(path)
+            store.save(path, dict(first, decision="c"*64), replace=True)
+            with self.assertRaises(mandate.Held):
+                f.scenario("106", "return", 45, f.old, release_next=True)
+            self.assertFalse((f.root / "return").exists())
+            store.save(path, first, replace=True)
+            f.scenario("107", "return", 45, f.old, release_next=True)
             sql = [call.args[0] for call in f.db.guarded_commit.call_args_list]
             self.assertEqual(len(sql), 2)
             self.assertIn("begin_discovery_drain(7,17,", sql[0])
@@ -1526,7 +1533,101 @@ class RoundTrip(unittest.TestCase):
             self.assertTrue((c.path / "discovery-outgoing").is_file())
             self.assertFalse((c.path / "stop.claim").exists())
             self.assertFalse(f.counts)
+            f.scenario("106", "forward", 47, f.new, release_next=True)
+            self.assertEqual(f.db.guarded_commit.call_count, 2)
+            self.assertIn(mandate.digest(c.record("plan")), f.db.guarded_commit.call_args.args[0])
         self.round_trip(signed=True, migrations=[], source_sequence=46, exercise=exercise)
+
+    def test_row_model_resume_before_stop_in_both_directions(self):
+        def exercise(f):
+            if direction == "return":
+                f.scenario("105", "forward", 46, f.new, release_next=True)
+            cid, seq = (f.new, 46) if direction == "forward" else (f.old, 47)
+            before = list(f.counts)
+            c, _, call = f.make_cutover("106", direction, cid, True)
+
+            def propose(*args):
+                proposal = call(*args)
+                if args[0] == "stop" and len(args) == 2:
+                    proposal["outputDirectory"] = str(c.path / "native-stop")
+                return proposal
+
+            c.books.call.side_effect = propose
+            c.req.update(phase="apply", digest=c.execute("review-plan")["digest"])
+            if direction == "forward":
+                c.log.effect("load-image", c.record("plan")["successorImage"], lambda: None)
+            if outcome == "queue":
+                c.queue.snapshot.side_effect = [[], [{"state": "RUNNING"}]]
+                error = "QUEUE_APPROVAL_DRIFT"
+                interrupt = nullcontext()
+            elif outcome == "unattempted":
+                error = "INTERRUPTED"
+                interrupt = patch.object(pipeline, "submit_initial_stop", side_effect=mandate.Held(error))
+            else:
+                error = "RENEWAL_TIMEOUT"
+                interrupt = patch.object(pipeline, "stop", side_effect=mandate.Held(error))
+            with interrupt, self.assertRaisesRegex(mandate.Held, error):
+                c.execute("review-apply")
+            self.assertEqual(before, f.counts)
+            decision = mandate.digest(c.record("plan"))
+            first = c.record("discovery-outgoing")
+            self.assertEqual(first["decision"], decision)
+            if outcome != "queue":
+                def safe():
+                    return (c.stop_unattempted("106") if outcome == "unattempted"
+                            else pipeline.stop_no_effect(c.path))
+                self.assertTrue(safe())
+                original = c.record("discovery-begin.receipt")
+                store.save(c.path / "discovery-begin.receipt", dict(original, planSha256="0"*64), replace=True)
+                if outcome == "unattempted":
+                    self.assertFalse(safe())
+                else:
+                    with self.assertRaisesRegex(mandate.Held, "STOP_NO_EFFECT_UNPROVEN"):
+                        safe()
+                store.save(c.path / "discovery-begin.receipt", original, replace=True)
+            commits = f.db.guarded_commit.call_count
+            f.db.psql.return_value = False
+            with self.assertRaisesRegex(mandate.Held, "DISCOVERY_DRAIN_HELD"):
+                f.scenario("107", direction, seq, cid, release_next=True)
+            self.assertEqual(before, f.counts)
+            f.db.psql.assert_called()
+            self.assertIn("action='BEGIN'", f.db.psql.call_args.args[0])
+            self.assertIn(decision, f.db.psql.call_args.args[0])
+            f.db.psql.return_value = True
+            f.scenario("108", direction, seq, cid, release_next=True)
+            self.assertEqual(f.db.guarded_commit.call_count, commits + 1)
+            self.assertIn(decision, f.db.guarded_commit.call_args.args[0])
+            self.assertEqual(store.read(f.root / row_rules.drained_file(first["role"])), first)
+            self.assertIn(("signal", cid), f.counts)
+            drain = pipeline.discovery.Drain(c, c.record("plan"))
+            self.assertEqual(drain.state(), pipeline.discovery.State.STOPPED)
+            with self.assertRaises(mandate.Held):
+                drain.outgoing()
+
+        for direction in ("forward", "return"):
+            for outcome in ("queue", "unattempted", "no_effect"):
+                with self.subTest(direction=direction, outcome=outcome):
+                    self.round_trip(signed=True, migrations=[], source_sequence=45, exercise=exercise)
+
+    def test_row_model_interrupted_poll_rejects_regressions_and_resumes_begun(self):
+        def exercise(f):
+            active = dict(state="ACTIVE", generation=7, urgent=False, configurationDigest="a"*64)
+            polling = dict(active, state="DRAINING")
+            drained = dict(active, state="DRAINED")
+            with patch.object(pipeline.discovery, "status", side_effect=[active, mandate.Held("HTTP_LOST")]):
+                with self.assertRaisesRegex(mandate.Held, "HTTP_LOST"):
+                    f.scenario("105", "forward", 46, f.new, release_next=True)
+            for run, row in enumerate((active, dict(drained, generation=8), dict(drained, urgent=True),
+                                       dict(drained, configurationDigest="c"*64)), 106):
+                with patch.object(pipeline.discovery, "status", return_value=row), self.assertRaises(mandate.Held):
+                    f.scenario(str(run), "forward", 46, f.new, release_next=True)
+            self.assertFalse(f.counts)
+            f.db.guarded_commit.assert_called_once()
+            with patch.object(pipeline.discovery, "status", side_effect=[polling, drained, drained]), patch("time.sleep"):
+                f.scenario("110", "forward", 46, f.new, release_next=True)
+            self.assertEqual(f.db.guarded_commit.call_count, 2)
+            self.assertIn(mandate.digest(store.read(f.root / "105" / "plan")), f.db.guarded_commit.call_args.args[0])
+        self.round_trip(signed=True, migrations=[], source_sequence=45, exercise=exercise)
 
     def test_row_model_drain_poll_and_release_order(self):
         def exercise(f):
@@ -1596,26 +1697,48 @@ class RoundTrip(unittest.TestCase):
             before = list(f.counts)
             initial = dict(state="ACTIVE", generation=8, configurationDigest="a"*64, urgent=False, deadline=None)
             failed = dict(initial, state="DRAIN_FAILED")
-            with patch.object(pipeline.discovery, "status", side_effect=[initial, failed]):
+            if interrupted:
+                with patch.object(pipeline.discovery, "status", side_effect=[initial, mandate.Held("HTTP_LOST")]):
+                    with self.assertRaisesRegex(mandate.Held, "HTTP_LOST"):
+                        f.scenario("106", "return", 47, f.old, release_next=True)
+                self.assertTrue((f.root / "106" / "discovery-begin.receipt").is_file())
+            failed_run = "107" if interrupted else "106"
+            with patch.object(pipeline.discovery, "status", side_effect=[failed] if interrupted else [initial, failed]):
                 with self.assertRaisesRegex(mandate.Held, "URGENT_RETURN_REQUIRED"):
-                    f.scenario("106", "return", 47, f.old, release_next=True)
+                    f.scenario(failed_run, "return", 47, f.old, release_next=True)
             self.assertEqual(f.counts, before)
-            failure = store.read(f.root / "106" / "discovery-failed")
+            failure = store.read(f.root / failed_run / "discovery-failed")
+            decision = mandate.digest(store.read(f.root / "106" / "plan"))
+            self.assertEqual(failure["decision"], decision)
             self.assertEqual(failure["generation"], 8)
             self.assertFalse((f.root / "return").exists())
-            store.save(f.root / "urgent-return.json", dict(failedRun="106", stopProofSha256="4"*64))
+            store.save(f.root / "urgent-return.json", dict(failedRun=failed_run, stopProofSha256="4"*64))
             drained = dict(initial, state="DRAINED", urgent=True)
-            f.db.psql.side_effect = [False, True]
+            ref = mandate.digest(dict(failure=failure, stopProofSha256="4"*64))
+            def authorized(sql, *, observe):
+                self.assertTrue(observe)
+                self.assertIn("ouf_sem.discovery_frame_event", sql)
+                self.assertIn(f"generation=8 AND action='BEGIN' AND decision_ref='{decision}'", sql)
+                self.assertIn(f"generation=8 AND action='URGENT' AND decision_ref='{ref}'", sql)
+                return granted
+            f.db.psql.side_effect = authorized
+            granted = False
             with patch.object(pipeline.discovery, "status", side_effect=[drained, drained, drained]) as control:
                 with self.assertRaises(mandate.Held):
-                    f.scenario("107", "return", 47, f.old, release_next=True)
+                    f.scenario("108", "return", 47, f.old, release_next=True)
                 self.assertEqual(f.counts, before)
-                f.scenario("108", "return", 47, f.old, release_next=True)
+                granted = True
+                f.scenario("109", "return", 47, f.old, release_next=True)
             self.assertEqual([c.args[2] for c in control.call_args_list], ["target", "target", "source"])
             self.assertIn("activate_discovery_frame(8,'LEGACY'", f.db.guarded_commit.call_args.args[0])
-            self.assertEqual(store.read(f.root / "108" / "discovery-urgent")["failedRun"], "106")
+            self.assertEqual(store.read(f.root / "109" / "discovery-urgent"),
+                             dict(failedRun=failed_run, stopProofSha256="4"*64, event=ref))
+            self.assertEqual(f.db.guarded_commit.call_count, 4)
+            self.assertIn(decision, f.db.guarded_commit.call_args.args[0])
             self.assertEqual(f.counts[-2], ("signal", f.old))
-        self.round_trip(signed=True, migrations=[], source_sequence=45, exercise=exercise)
+        for interrupted in (False, True):
+            with self.subTest(interrupted=interrupted):
+                self.round_trip(signed=True, migrations=[], source_sequence=45, exercise=exercise)
 
     def test_row_model_45_46_47_round_trip(self):
         self.round_trip(signed=True, migrations=[], source_sequence=45)
@@ -2716,6 +2839,7 @@ class RoundTrip(unittest.TestCase):
                     full_rows = rows + [dict(rows[0], version="33", script=row_rules.V33, checksum=33)]
                     db.history.return_value = {"databaseOid": "1", "history": full_rows}
                     db.guarded_commit.side_effect = lambda sql, guard: guard()
+                    db.psql.return_value = True
                     def reviewed(doc, manifest):
                         return (full_rows if manifest[-1] == V33_PIN else rows), {}
                     patches.enter_context(patch.object(pipeline.database, "reviewed", side_effect=reviewed))

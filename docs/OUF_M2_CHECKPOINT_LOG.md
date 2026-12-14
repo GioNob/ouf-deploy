@@ -1573,3 +1573,11 @@ la ricevuta a issue e upgrade. Prima di USR1 A2 richiede la stessa
 generazione e il digest entrante. Provati offline il blocco su errore
 e il ritorno urgente verso #85 dopo riconciliazione. Nessuna prova live,
 nuova firma o installazione. Testa operativa di riferimento 45.
+
+## 14 dicembre 2026 · Sprint 05 · Task 77e · Correzione D-141
+
+Provata offline la [ripresa del drain](design/SEMANTIC_ROW_MODEL_SWITCHES.md#ripresa-dello-stesso-ruolo)
+dopo perdita del polling e dopo quiete raggiunta in entrambe le direzioni.
+Il ritorno urgente 47 → #85 collega il fallimento al primo `BEGIN` e alla
+prova di arresto tramite l’evento `URGENT`. Le verifiche dello stop senza
+effetto includono le ricevute validate. Nessun cambiamento sul sito.

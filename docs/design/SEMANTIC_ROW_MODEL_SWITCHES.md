@@ -130,6 +130,28 @@ instradamento, il digest effettivo con gli stessi materiali e l'isolamento.
    il proprietario della generazione osservata prima di qualsiasi ritorno.
    Una scadenza locale senza conferma DB non autorizza il ritorno urgente.
 
+### Ripresa dello stesso ruolo
+
+Il piano impegna il sito con `rowSiteSha256`. Nel journal A2 conservare
+insieme ai run i marcatori `discovery-<sha256 del sito>-<ruolo>-` con
+suffissi `begin`, `failed` e `stopped`. Il numero di run permette di trovare
+la prova. La decisione del drain resta il digest del piano che ha aperto
+la generazione. Ogni nuovo apply richiede la propria review.
+
+| Stato registrato | Verifica e passo ammesso |
+|---|---|
+| `NOT_STARTED` | Su `ACTIVE` aprire una sola volta. Per il ritorno prima dell’attivazione verificare invece lo stop dell’andata e il suo `BEGIN` ancora valido. |
+| `BEGUN` | Verificare claim, ricevuta, piano originale ed evento SQL. Continuare il polling entro il termine originario o acquisire l’esito DB già osservabile. Un claim incerto blocca la ripresa. |
+| `DRAIN_FAILED` | Conservare la prima osservazione. Solo il ritorno a #85 può passare a `DRAINED` con urgenza e riconciliazione verificata. |
+| `DRAINED` | Rileggere il controllo uscente e il frame SQL con la stessa generazione, digest, decisione ed eventi. Conservare la prima ricevuta del book e registrare la nuova osservazione nel run corrente. |
+| `STOPPED` | Dopo la verifica di quiescenza e coorte ferma riprendere dal percorso R3 successivo allo stop. Nessun altro drain del ruolo. |
+
+Se fallisce una verifica prima dello stop, ripianificare a parità di sito,
+ruolo e generazione. Se il proprietario era già pubblicato, A2 verifica
+anche che lo stop non sia stato inviato o sia documentato senza effetti.
+Il digest della prova di stop senza effetto include le evidenze del drain.
+Una coppia di claim e ricevuta incompleta o incoerente blocca il riuso.
+
 ### Ritorno urgente a #85
 
 Seguire anche la sezione «Ritorno urgente 47 → #85» di
@@ -144,7 +166,9 @@ Seguire anche la sezione «Ritorno urgente 47 → #85» di
    destinazione autorizzata o riaprire un ritorno ritirato.
 2. Per il drain fallito prima dello stop di `return-A-to-85`, custodire
    `urgent-return.json` con `failedRun` (stringa) e `stopProofSha256`
-   della decisione e prova di arresto. Calcolare `ref` come SHA-256 del
+   della decisione e prova di arresto. `failedRun` indica il run che ha
+   osservato il fallimento, anche quando il commit di `BEGIN` appartiene
+   a un run precedente. Calcolare `ref` come SHA-256 del
    JSON canonico A2 con `failure` uguale al documento `discovery-failed`
    e `stopProofSha256` uguale al pin. Il DBA con l'identità governata
    esegue una sola volta `select ouf_sem.authorize_discovery_return(g,ref)`

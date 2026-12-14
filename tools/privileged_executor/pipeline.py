@@ -383,7 +383,7 @@ class Cutover:
         permit(rows, self.req["queue"], rows)
         frame = {k: first[k] for k in ("old", "original", "networks", "template", "head", "authority", "installed")}
         frame.update({k: first[k] for k in ("originalNetworkingConfig", "semanticDns") if k in first})
-        extra = ("rowModel", "rowDatabase") + (("successorImage", "predecessorImage") if self.forward else ())
+        extra = ("rowModel", "rowDatabase", "rowSiteSha256") + (("successorImage", "predecessorImage") if self.forward else ())
         frame.update({key: first[key] for key in extra if key in first})
         sequence = version + 1 if self.forward else version
         for op in ("start", "probe", *(("issue", "upgrade") if self.forward else ())):
@@ -739,10 +739,10 @@ class Cutover:
                                  or plan["sequence"] != self.source_head + 2 or "returnFrom" in plan):
             return False
         return (self.pointer(self.req["direction"]) == {"run": run, "plan": digest(plan)}
-                and stop_admission_evidence(path, plan) is not None
-                and stop_dispatch_unattempted(path)
+                and stop_dispatch_unattempted(path, plan)
+                and "createdFrom" not in plan
                 and (not self.forward or not (self.root / "return").exists())
-                and "beforeCreate" not in plan and "createdFrom" not in plan)
+                and "beforeCreate" not in plan)
 
     def initial(self):
         self.close_return()
@@ -865,7 +865,7 @@ class Cutover:
                      "source": source, "previous": allocated_profile(first, source), "target": first["original"]}
             if "rowModel" in first:
                 check_row_transition(self, first["rowModel"], first["old"], version)
-                frame.update(rowModel=first["rowModel"], rowDatabase=first["rowDatabase"])
+                frame.update({k: first[k] for k in ("rowModel", "rowDatabase", "rowSiteSha256")})
                 database.verify(database.Database(self.cfg), first["rowDatabase"])
             frame["forwardOwner"] = self.pointer("forward")
             if quota_return is not None:
@@ -1061,7 +1061,7 @@ class Cutover:
                 if proof is not None:
                     save(self.path / "stop-no-effect", proof)
                 raise
-        self.closed(sup)
+        verify_stopped(self, plan, sup)
         if plan["reconcileUpgrade"]:
             book = Books(self.cfg, self.issuing_run(self.owner("forward-stage")), guard=self.window_guard)
             upgrade = plan["reconcileUpgrade"]
@@ -3133,8 +3133,8 @@ def adopt_cli(root, args):
     print(json.dumps(result, separators=(",", ":")))
 
 
-def stop_dispatch_unattempted(directory):
-    return (not dispatch_effect_files(directory, allowed={"load-image.claim", "load-image.receipt"})
+def stop_dispatch_unattempted(directory, plan):
+    return (no_other_effects(directory, stop_admission_evidence(directory, plan))
             and not dispatch_invocations(directory)
             and not any((directory / name).exists() for name in ("result", "stage")))
 
@@ -3148,15 +3148,15 @@ def stop_admission_evidence(directory, plan):
     # Image admission is journaled at plan time. A complete, plan-bound pair
     # accounts for the image load, while an incomplete pair still blocks.
     claim, receipt = (directory / name for name in ("load-image.claim", "load-image.receipt"))
-    image = plan.get("successorImage")
+    image, drain = plan.get("successorImage"), discovery.stop_evidence(directory, plan)
     if image is None:
-        return {} if not any(os.path.lexists(path) for path in (claim, receipt)) else None
+        return drain if not any(os.path.lexists(path) for path in (claim, receipt)) else None
     if not (claim.is_file() and receipt.is_file() and read(claim) == image):
         return None
     row = read(receipt)
     if row != {"planSha256": digest(image), "result": None}:
         return None
-    return {"imageAdmission": row}
+    return None if drain is None else {"imageAdmission": row, **drain}
 
 
 def stop_no_effect_proof(directory, plan, reason):
@@ -3169,8 +3169,8 @@ def stop_no_effect_proof(directory, plan, reason):
     if (not claim.is_file() or not failure.is_file() or read(claim) != expected
             or read(failure) != {"planSha256": digest(expected), "reason": reason}
             or admission is None
-            or dispatch_effect_files(directory, allowed={"stop.claim", "stop.failure",
-                                                         "load-image.claim", "load-image.receipt"})
+            or not no_other_effects(directory, admission,
+                                    allowed={"stop.claim", "stop.failure"})
             or (directory / "result").exists()
             or (directory / "stage").exists()):
         return None
@@ -3199,7 +3199,7 @@ def stop_no_effect(directory):
         return None
     receipt = read(path)
     proof = stop_no_effect_proof(directory, read(directory / "plan"), receipt["reason"])
-    need(proof is not None and receipt in (proof, {k: proof[k] for k in ("plan", "reason")}),
+    need(proof is not None and (receipt == proof or legacy_stop_receipt(directory, receipt, proof)),
          "STOP_NO_EFFECT_UNPROVEN")
     return proof
 
@@ -3242,8 +3242,8 @@ def check_row_origin(self, fields, archive, old, predecessor, spec, adopted):
          and model["sourceSha256"] == semantic_configuration(old), ROW_DRIFT)
     row_candidate(model, spec, need)
     row_origin(model, predecessor, spec, need)
-    # Freeze the database evidence only after verifying the transition and live frame.
-    fields.update(rowModel=model, rowDatabase=row_database(cfg, old, predecessor["migrations"]), predecessorImage=predecessor)
+    fields.update(rowModel=model, rowSiteSha256=release["site"]["sha256"], predecessorImage=predecessor,
+                  rowDatabase=row_database(cfg, old, predecessor["migrations"]))
 
 
 def row_database(cfg, old, migrations):
@@ -3390,7 +3390,7 @@ def gated_drain_proof(self, plan, cid):
     if self.forward:
         rows, _ = database.reviewed(self.engine.inspect(cid), plan["successorImage"]["migrations"])
         need(rows == plan["rowDatabase"]["rows"], "SEMANTIC_ROW_MODEL_V33_REQUIRED")
-    return {"discoveryDrained": digest(discovery.Drain(self, plan).frozen())}
+    return {"discoveryDrained": digest(discovery.Drain(self, plan).stopped())}
 
 
 def reviewed_frame_rows(cfg, rows):
@@ -3409,3 +3409,23 @@ def publish_creation(self, plan):
         check_row_transition(self, plan["rowModel"], plan["old"], plan["head"], plan["sequence"])
         discovery.Drain(self, plan).outgoing(already_drained=True)
     self.publish(plan, replace=self.forward)
+
+
+def legacy_stop_receipt(directory, receipt, proof):
+    return "rowModel" not in read(directory / "plan") and receipt == {k: proof[k] for k in ("plan", "reason")}
+
+
+def verify_stopped(self, plan, sup):
+    self.closed(sup)
+    if "rowModel" in plan:
+        discovery.Drain(self, plan).stopped()
+
+
+def no_other_effects(directory, admission, allowed=frozenset()):
+    if admission is None:
+        return False
+    if "imageAdmission" in admission:
+        allowed = allowed | {"load-image.claim", "load-image.receipt"}
+    if "discovery" in admission and admission["discovery"]["begin"]["run"] == directory.name:
+        allowed = allowed | discovery.BEGIN_FILES
+    return not dispatch_effect_files(directory, allowed=allowed)
