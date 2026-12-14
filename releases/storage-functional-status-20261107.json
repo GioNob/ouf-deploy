@@ -101,7 +101,7 @@
     "run": "49157174481",
     "returnError": "SEM_DISCOVERY_IDEMPOTENCY_CONFLICT",
     "frameReview": {
-      "report": "docs/report-fix-79b.md",
+      "report": "PRIVATE_WORK_RECORD",
       "origin45MirrorPolicyAndBatch": "UNVERIFIED",
       "fixtureProviderAndBatchChanges": ["ONTOPIA_MIRROR", "REVIEW_BATCH"],
       "catalogRequiresEnabledMirror": true

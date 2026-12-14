@@ -93,7 +93,7 @@ la readiness è UP, ma il replay identico della discovery riceve HTTP 409
 `SEM_DISCOVERY_IDEMPOTENCY_CONFLICT`. Semantic include nell'impronta il
 mirror OntoPiA, abilitato solo sul candidato nella fixture.
 
-Il [confronto con Deploy 77b](report-fix-79b.md) precisa il blocco della 47.
+Il confronto con Deploy 77b (registro di lavoro riservato) precisa il blocco della 47.
 Prima di ripetere la prova, verificare sulla 45 mirror, policy e batch
 effettivi. La 46 li conserva. Senza mirror #87 non valida il catalogo.
 Aggiungerlo solo sulla 46 riprodurrebbe il 409 con la policy predefinita.

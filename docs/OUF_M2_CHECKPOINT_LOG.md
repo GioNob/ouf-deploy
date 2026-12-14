@@ -1660,7 +1660,7 @@ modifica allo scenario o alle immagini. D-139 resta bloccata.
 
 ## 13 dicembre 2026 · Sprint 05 · Task 79 · Confronto con il book 46/47
 
-Il [riesame del run 49157174481](report-fix-79b.md) limita la conclusione
+Il riesame del run 49157174481 (registro di lavoro riservato) limita la conclusione
 precedente sul fix Semantic. Deploy 77b conserva mirror, policy e batch
 della 45. La funzione `row_environment` ha preservato i valori e le assenze
 in 72 casi sintetici. Il codice non attesta i binding del sito.
