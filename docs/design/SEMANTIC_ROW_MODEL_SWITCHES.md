@@ -19,6 +19,38 @@ qualifiche, pin e custodia. Il progetto iniziale è conservato in Git a `2ae0c27
 | `forward-B` | 47 se A è verificata | stesso artefatto di A | 111, mirror acceso con snapshot e pin | nuovo |
 | `return-B-to-A` | 48 se B fallisce | stesso artefatto di A | identica, mirror spento | della 46 |
 
+### Canali di configurazione
+
+Il digest R3 dell’origine copre l’intera lista ENV e i mount. Il book
+`prepare` e A2 verificano il digest prima di risolvere percorsi sull’host.
+La proiezione parte da quella lista esatta. A e i ritorni la conservano,
+B modifica solo i sei binding previsti. In assenza di origine verificata
+resta il divieto dei canali esterni, anche durante il merge dell’immagine.
+
+* `SPRING_CONFIG_IMPORT` accetta un solo `configtree:` su directory assoluta
+  con slash finale. Il controllo compone i nomi delle proprietà dai percorsi
+  relativi, incluse le sottodirectory, senza aprire i file.
+* `JDK_JAVA_OPTIONS` accetta un solo `@` seguito dal percorso assoluto di
+  un file regolare. Il parser scorre fino a 128 KiB in sola lettura, estrae
+  esclusivamente i nomi da opzioni `-Dchiave[=valore]` e salta i valori.
+  Gli spazi separano gli argomenti fuori dalle virgolette singole o doppie.
+  Dentro le virgolette il backslash introduce un escape o continua la riga.
+  Un `#` a inizio argomento apre un commento fino a fine riga. Sono vietati
+  gli altri tipi di opzioni e i rinvii ad altri file.
+* Entrambi richiedono un percorso canonico e un unico bind in sola lettura
+  senza link o mount figli. Un file non verificabile blocca il passo.
+  Il confronto ignora maiuscole e separatori e riconosce le forme `sem` e
+  `semantic`. Anche un override che ribadisce il valore atteso è vietato
+  per row-model, mirror e source policy. Restano vietati altri import
+  Spring, JSON applicativo e canali alternativi di opzioni Java.
+
+I controlli offline sui soli metadati di rilascio non attestano il contenuto
+dei bind. A2 lo ricontrolla sul nodo prima del drain, della CREATE e del
+rilascio del gate, ricalcolando anche l’ENV atteso per la direzione scelta.
+A ogni verifica confronta le dichiarazioni `Mounts`, `Binds`, `VolumesFrom`
+e `Tmpfs` della richiesta con quelle di `HostConfig` nell’origine firmata.
+Anche una sola modifica a `ReadOnly` blocca la CREATE prima del journal.
+
 ### Continuità R3
 
 R3 firma solo `N+1` con `supersedes` uguale all’hash dell’ultima voce
@@ -261,7 +293,7 @@ per i quattro interruttori. Preservare l’eventuale directory e pin storici
 nel frame spento. Nessun cambio della policy di discovery. Sono ammessi il
 default verificato o `MIRROR_THEN_NATIONAL` esplicito. `NATIONAL_ONLY`,
 alias concorrenti, duplicati, default immagine che aggiungono variabili,
-argomenti Java esterni e override Spring non qualificati bloccano la prova.
+opzioni Java e import Spring fuori dai [canali verificati](#canali-di-configurazione) bloccano la prova.
 Batch, worker, Schema.gov, catalogo, release, IAM, mount e rete rimangono
 invariati. Se un materiale richiede altri delta, fermarsi.
 

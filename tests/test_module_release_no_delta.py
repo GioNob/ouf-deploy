@@ -141,8 +141,9 @@ D139_SOURCE_PATHS = frozenset({
 
 # Joint A2 reinstallation (2026-12-14): tasks 09 and 77 both edited the installer
 # and the pipeline. The reviewed combination (review-gpt-a2int-v) supersedes the
-# two separate baselines for these files.
-A2_JOINT_SOURCE_REFERENCE = "e24be8f016e9974e71886ec949a9dc042e276f21"
+# two separate baselines for these files. Task 88 (row-model ENV guard, reviewed
+# in review-gpt-88 and its fix) moves the reference to its own commit.
+A2_JOINT_SOURCE_REFERENCE = "bb24fdbabf14b3bade17794bb2df851a4a825ff4"
 A2_JOINT_SOURCE_PATHS = frozenset({
     "scripts/install-ouf-a2.py",
     "tools/privileged_executor/pipeline.py",

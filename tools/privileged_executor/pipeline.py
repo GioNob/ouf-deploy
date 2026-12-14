@@ -202,6 +202,8 @@ class Cutover:
             check_compatibility(self.cfg, plan["template"], binding)
             proof = dns_owners(self.cfg, plan["original"], binding, scope=plan["semanticDns"]["scope"])
             save(self.path / "semantic-dns-before-create", {"parent": digest(plan), **proof})
+        if "rowModel" in plan:
+            verify_row_request(self, plan)
         return journal.effect("create", {"request": digest(plan["request"]), "parent": digest(plan)},
                               lambda: self.engine.create(self.name, plan["request"], plan["target"]["image"]))
 
@@ -3243,11 +3245,11 @@ def check_row_origin(self, fields, archive, old, predecessor, spec, adopted):
     site = read(store.bound(release["site"]))
     model = site.get("rowModel")
     check_row_transition(self, model, old["Id"], origin, site=site, archive=archive)
-    present = row_environment(old["Config"]["Env"], need)[1]
+    need(model["sourceSha256"] == semantic_configuration(old), ROW_DRIFT)
+    present = row_environment(old["Config"]["Env"], need, origin=old)[1]
     need(model["origin"] == origin and model["sourceImage"] == old["Image"]
          and cfg["semantic"].get("ontopia") == model.get("ontopia")
-         and model["after"] == row_model(cfg) and model["present"] == present
-         and model["sourceSha256"] == semantic_configuration(old), ROW_DRIFT)
+         and model["after"] == row_model(cfg) and model["present"] == present, ROW_DRIFT)
     row_candidate(model, spec, need)
     row_origin(model, predecessor, spec, need)
     fields.update(rowModel=model, rowSiteSha256=release["site"]["sha256"], predecessorImage=predecessor,
@@ -3317,11 +3319,28 @@ def verify_stage_inputs(self, plan):
     verify_row_database(self, plan)
 
 
+def verify_row_request(self, plan):
+    # The signed template pins paths and ENV, not the contents of the host binds.
+    model = plan["rowModel"]
+    origin = plan["template"] if self.forward else self.original()["template"]
+    need(semantic_configuration(origin) == model["sourceSha256"], ROW_DRIFT)
+    # Both directions copy the signed Docker declarations verbatim. Compare
+    # their JSON types too (in Python, ReadOnly=True compares equal to 1).
+    host = plan["request"].get("HostConfig")
+    need(type(host) is dict, ROW_DRIFT)
+    for field in ("Mounts", "Binds", "VolumesFrom", "Tmpfs"):
+        need(digest(host.get(field)) == digest(origin["HostConfig"].get(field)), ROW_DRIFT)
+    mirror = model.get("ontopia") if self.forward else None
+    expected, _ = row_environment(origin["Config"]["Env"], need, origin=origin, mirror=mirror)
+    need(plan["request"]["Env"] == expected, ROW_DRIFT)
+
+
 def verify_gate_release(self, plan, deadline, stage):
     # Fail before consuming the one-shot signal claim. Both reads share the ingress deadline.
     verify_row_database(self, plan, deadline=deadline)
     permit(self.queue.snapshot(deadline=deadline), self.req["queue"], required_queue(plan))
     if "rowModel" in plan:
+        verify_row_request(self, plan)
         discovery.Drain(self, plan).activate(stage["discoveryDrained"], deadline)
 
 
@@ -3382,6 +3401,7 @@ def check_predecessor_inventory(cfg, spec, model, prior):
 
 def drain_before_stop(self, plan, version, sup):
     check_row_transition(self, plan["rowModel"], plan["old"], version, plan["sequence"])
+    verify_row_request(self, plan)
     discovery.Drain(self, plan).outgoing()
     # Draining may outlive the queue snapshot, installed evidence or source epoch.
     permit(self.queue.snapshot(), self.req["queue"], required_queue(plan))

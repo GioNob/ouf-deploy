@@ -179,12 +179,13 @@ class R3Runbooks(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertEqual(hashlib.sha256(blob("HEAD", path)).hexdigest(), digest)
 
-    def test_semantic_t2_forward_a_and_return_to_85_match_reviewed_wrappers(self):
-        source = "0ea7e86d1e13dbe67f3734f7a06224ec6ecce205"
-        manifest = "4cb315149d2141407cc14f6a3b23a0853724152576ca18221823da636a7b54cc"
+    def test_semantic_t2_windows_a_and_b_match_reviewed_wrappers(self):
+        # Rendered from task 88 (row-model ENV guard): the sealed delivery carries its books.
+        source = "78b2d3074bb3ff92f1c78cd1ecfcea49fd5b8d51"
+        manifest = "8002bddba0499ff328b895dd08317141e7cfbee9398fa49509ab22ad2309f985"
         template = blob(source, "ops/vps/r3-semantic-t2.sh.in").decode("ascii")
         pin = runpy.run_path(str(ROOT / "scripts/pin-semantic-t2-a2.py"))
-        for sequence in (46, 47):
+        for sequence in (46, 47, 48):
             for operation in ("issue", "upgrade"):
                 path = RUNBOOK_DIR / f"r3-{operation}-v{sequence}.sh"
                 with self.subTest(wrapper=path.name):

@@ -251,6 +251,22 @@ sostituiscono la valutazione degli owner.
 | `prerequisitesSha256` | Binding, quiescenza, review e finestra di ritorno |
 | `mirrorMaterialsSha256` | Solo B, qualificazione dei materiali e corrispondenza del manifest allo snapshot e alla release |
 
+**Canali di configurazione ereditati.** In `prepare` il book verifica il CID
+e l’impronta del frame di origine, inclusi ENV e mount. Sono ammessi solo
+`SPRING_CONFIG_IMPORT=configtree:/<directory>/` e
+`JDK_JAVA_OPTIONS=@/<file>` già presenti con la stessa grafia e lo stesso
+valore. Ciascun canale può essere assente. I default dell’immagine candidata
+non possono dichiararli, neppure con lo stesso valore.
+
+Il book e A2 risolvono ogni percorso nel bind in sola lettura registrato
+nel frame. In caso di `SEMANTIC_ROW_MODEL_DRIFT`, verificare il percorso
+assoluto, l’assenza di link o mount sovrapposti e i soli nomi delle proprietà
+secondo la [regola ENV](design/SEMANTIC_ROW_MODEL_SWITCHES.md#canali-di-configurazione).
+Non copiare credenziali, contenuti del configtree o argomenti Java nei log.
+A2 ripete il controllo prima del drain, della CREATE e del rilascio del gate,
+anche in ripresa. L’impronta del frame vincola i percorsi, mentre i file
+sull’host possono cambiare. Mantenerli stabili durante il passaggio.
+
 **Andata A e possibile ritorno a #85.** Dopo review generare i wrapper dalla stessa sorgente
 revisionata, pubblicarli LF in consegna separata. Usare `--origin 45` e
 `--retire-return` con le cinque prove della 45. Conservare `releases["44"]`,

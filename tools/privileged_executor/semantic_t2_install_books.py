@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import mmap
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -143,8 +144,139 @@ def row_origin(model, image, spec, check):
           and image["migrations"] == predecessor_migrations(spec, model["discoveryDrain"], not activate, check), ROW_DRIFT)
 
 
-def row_environment(env, check, *, mirror=None):
-    """Preserve the exact off frame. Only forward-B can set the six named bindings."""
+def competing_property(key):
+    # Apply the same relaxed spelling rules to ENV, configtree paths and JVM properties.
+    name = re.sub("[^A-Z0-9]", "", key.upper())
+    return (name in {"SPRINGAPPLICATIONJSON", "JAVATOOLOPTIONS", "JDKJAVAOPTIONS", "JAVAOPTIONS", "JAVAOPTS"}
+            or name.startswith(("SPRINGCONFIG", "OUFSEMROWMODEL", "OUFSEMANTICROWMODEL"))
+            or re.fullmatch(r"OUF(?:SEM(?:ANTIC)?)?(?:DISCOVERY)?ONTOPIA(?:MIRROR.*|SNAPSHOTDIRECTORY|MANIFESTSHA256)",
+                            name) is not None
+            or name in {"OUFSEMDISCOVERYSOURCEPOLICY", "OUFSEMANTICDISCOVERYSOURCEPOLICY"})
+
+
+def channel_source(value, tree, mounts, check):
+    # Only a single literal container path, never a host path supplied by ENV.
+    pattern = r"configtree:(/[A-Za-z0-9_./-]+)/" if tree else r"@(/[A-Za-z0-9_./-]+)"
+    match = re.fullmatch(pattern, value)
+    check(match, ROW_DRIFT)
+    target = PurePosixPath(match[1])
+    check(str(target) == match[1] and target.root == "/" and ".." not in target.parts, ROW_DRIFT)
+    bindings = []
+    for mount in mounts:
+        dest = PurePosixPath(mount["Destination"])
+        check(target not in dest.parents, ROW_DRIFT)  # a child mount would mask host names
+        if dest == target or dest in target.parents:
+            bindings.append((mount, dest))
+    check(len(bindings) == 1, ROW_DRIFT)
+    mount, dest = bindings[0]
+    check(mount["Type"] == "bind" and mount.get("RW") is False, ROW_DRIFT)
+    source = Path(mount["Source"]).joinpath(*target.relative_to(dest).parts)
+    check(source.is_absolute() and ".." not in source.parts and source.resolve(strict=True) == source, ROW_DRIFT)
+    return source
+
+
+def check_configtree(directory, check, prefix=""):
+    # Spring flattens subdirectories into dotted keys. Never open a configtree leaf.
+    before = directory.lstat()
+    check(stat.S_ISDIR(before.st_mode), ROW_DRIFT)
+    for child in directory.iterdir():
+        name = prefix + child.name
+        info = child.lstat()
+        if stat.S_ISDIR(info.st_mode):
+            check_configtree(child, check, name + ".")
+        else:
+            check(stat.S_ISREG(info.st_mode) and not competing_property(name), ROW_DRIFT)
+    after = directory.lstat()
+    check(os.path.samestat(before, after) and before.st_ctime_ns == after.st_ctime_ns, ROW_DRIFT)
+
+
+JAVA_SPACE = b" \t\r\n\f"
+JAVA_ESCAPES = dict(zip(b"nrtf", b"\n\r\t\f"))
+
+
+def check_java_arguments(data, check):
+    """Scan launcher tokens in place, retaining only the part before the first '='."""
+    check(data.find(b"\0") < 0, ROW_DRIFT)
+    pos = 0
+    while pos < len(data):
+        if data[pos] in JAVA_SPACE:
+            pos += 1
+            continue
+        if data[pos] == ord("#"):
+            while pos < len(data) and data[pos] not in b"\r\n":
+                pos += 1
+            continue
+
+        name = bytearray()
+        value = False
+        quote = None
+        while pos < len(data):
+            char = data[pos]
+            pos += 1
+            # A physical newline ends even an open quote, unless continued.
+            if char in b"\r\n" or (quote is None and char in JAVA_SPACE):
+                break
+            if char == quote:
+                quote = None
+                continue
+            if quote is None and char in b"\"'":
+                quote = char
+                continue
+            # The launcher joins the pieces of a token around a mid-token
+            # comment in ways that depend on its read buffer: refuse them.
+            check(quote is not None or char != ord("#"), ROW_DRIFT)
+            if quote is not None and char == ord("\\"):
+                check(pos < len(data), ROW_DRIFT)
+                char = data[pos]
+                pos += 1
+                if char in b"\r\n":
+                    while pos < len(data) and data[pos] in JAVA_SPACE:
+                        pos += 1
+                    continue
+                char = JAVA_ESCAPES.get(char, char)
+            if char == ord("="):
+                value = True
+            elif not value:
+                name.append(char)
+        check(re.fullmatch(rb"-D[A-Za-z0-9_.-]+", name), ROW_DRIFT)
+        check(not competing_property(name[2:].decode("ascii")), ROW_DRIFT)
+
+
+def check_java_keys(path, check):
+    before = path.lstat()
+    # One launcher read buffer (4096 bytes): no token can straddle a refill.
+    check(stat.S_ISREG(before.st_mode) and 0 < before.st_size < 4096, ROW_DRIFT)
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    try:
+        check(os.path.samestat(before, os.fstat(fd)), ROW_DRIFT)
+        with mmap.mmap(fd, before.st_size, access=mmap.ACCESS_READ) as data:
+            check_java_arguments(data, check)
+        after = path.lstat()
+        check(os.path.samestat(before, after) and before.st_ctime_ns == after.st_ctime_ns
+              and before.st_size == after.st_size and before.st_mtime_ns == after.st_mtime_ns, ROW_DRIFT)
+    finally:
+        os.close(fd)
+
+
+def check_row_channel(key, value, mounts, check):
+    tree = key == "SPRING_CONFIG_IMPORT"
+    try:
+        path = channel_source(value, tree, mounts, check)
+        if tree:
+            check_configtree(path, check)
+        else:
+            check_java_keys(path, check)
+        return
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+        pass
+    # Drop the exception context, including paths, before reporting a denial.
+    check(False, ROW_DRIFT)
+
+
+def row_environment(env, check, *, origin=None, mirror=None):
+    """Only callers that verified the signed frame may provide origin. Image defaults never do."""
+    if origin is not None:
+        check(env == origin["Config"]["Env"], ROW_DRIFT)
     changes = {}
     if mirror is not None:
         mirror_binding(mirror, check)
@@ -154,21 +286,17 @@ def row_environment(env, check, *, mirror=None):
     seen = set()
     for pos, entry in enumerate(env):
         key, sep, value = entry.partition("=")
-        normalized = re.sub("[^A-Z0-9]", "", key.upper())
         check(sep and key and key not in seen, ROW_DRIFT)
         seen.add(key)
         if key in ROW_KEYS or key == MIRROR_KEYS[0]:
             check(value == "false", ROW_DRIFT)
         elif key == SOURCE_POLICY:
             check(value == "MIRROR_THEN_NATIONAL", ROW_DRIFT)
+        elif key in ("SPRING_CONFIG_IMPORT", "JDK_JAVA_OPTIONS"):
+            check(origin is not None, ROW_DRIFT)
+            check_row_channel(key, value, origin["Mounts"], check)
         elif key not in MIRROR_KEYS:
-            check(normalized not in {"SPRINGAPPLICATIONJSON", "JAVATOOLOPTIONS", "JDKJAVAOPTIONS",
-                                     "JAVAOPTIONS", "JAVAOPTS"}
-                  and not normalized.startswith("SPRINGCONFIG")
-                  and normalized not in {k.replace("_", "") for k in (*MIRROR_KEYS, SOURCE_POLICY)}
-                  and normalized != "OUFSEMANTICDISCOVERYSOURCEPOLICY"
-                  and not any(normalized == prefix + field.upper() for field in ROW_FIELDS
-                              for prefix in ("OUFSEMROWMODEL", "OUFSEMANTICROWMODEL")), ROW_DRIFT)
+            check(not competing_property(key), ROW_DRIFT)
         if key in changes:
             result[pos] = key + "=" + changes.pop(key)
     result.extend(key + "=" + value for key, value in changes.items())
