@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import shlex
 import stat
 import subprocess
 import time
@@ -14,7 +15,7 @@ from mandate import Held, digest, need
 from module_release.contract import Held as EngineHeld
 from module_release.docker import Docker
 import semantic_database as database
-from semantic_t2_install_books import (STEP_A, channel_source, check_drain_observation, check_java_keys,
+from semantic_t2_install_books import (STEP_A, channel_source, check_configtree, check_drain_observation, check_java_keys,
                                        drain_profile, drained_file, evidence_digest, row_bytes, unique)
 from store import read, save
 
@@ -30,7 +31,7 @@ BEGIN_FILES = {"discovery-begin.claim", "discovery-begin.receipt"}
 MATERIALS = "SEMANTIC_DISCOVERY_MATERIALS_DRIFT"
 CALCULATOR = "SEMANTIC_DISCOVERY_CALCULATION_HELD"
 HARNESS = "discovery-digest.jar"
-INPUT_POLICY = "ouf.discovery.closed-env.v1"
+INPUT_POLICY = "ouf.discovery.placeholders.v2"
 ENV_REFERENCE = re.compile(r"([A-Za-z_][A-Za-z0-9_.-]*)(?=[:}])")
 
 
@@ -38,41 +39,60 @@ def material_check(condition, _code):
     need(condition, MATERIALS)
 
 
-def check_placeholders(value, names):
-    """Every opener, including an unused default, must start a static ENV reference."""
+def check_placeholders(value, names, properties):
+    """D-144, Vincolo del sito. Check even unused defaults before resolution."""
+    need("#{" not in value, MATERIALS)
     for start in re.finditer(r"\$\{", value):
         key = ENV_REFERENCE.match(value, start.end())
-        need(key and key[1] in names and value.find("}", key.end()) >= 0, MATERIALS)
+        need(key and value.find("}", key.end()) >= 0, MATERIALS)
+        need(key[1] in names or ("." not in key[1] and key[1] not in properties), MATERIALS)
 
 
-def allowed_names(env):
-    # Also reject runtime-specific system properties dynamically in the JVM.
-    return {entry.partition("=")[0] for entry in env
-            if not entry.startswith(("loader.", "java.", "javax.", "jdk.", "sun.", "user.", "os.",
-                                     "file.", "path.", "line.", "native."))}
+def calculator_command(inputs_only):
+    return ["-XX:MaxRAMPercentage=75", "-Dloader.path=/" + HARNESS,
+            "-Dloader.main=it.comune.trieste.ouf.semantic.adapters.discovery.DiscoveryDigest"
+            + ("$Inputs" if inputs_only else ""),
+            "-cp", "/app/application.jar", "org.springframework.boot.loader.launch.PropertiesLauncher"]
 
 
 def check_inputs(config, env, mounts):
-    names = allowed_names(env)
+    entries = dict(entry.split("=", 1) for entry in env)
+    names = set(entries)
+    tree = None
+    if "SPRING_CONFIG_IMPORT" in entries:
+        tree = channel_source(entries["SPRING_CONFIG_IMPORT"], True, mounts, material_check)
+        check_configtree(tree, material_check, names=names)
+    # Collect the entire -D namespace first, including definitions after a reference.
+    options = (config.get("Entrypoint") or []) + (config.get("Cmd") or []) + calculator_command(False)
+    properties = set()
+    decoded = []
 
-    def inspect(value):
-        check_placeholders(value, names)
+    def remember(key, value):
+        properties.add(key)
+        decoded.append(value)
 
-    for entry in env:
-        key, _, value = entry.partition("=")
-        inspect(value)
-        if key == "JDK_JAVA_OPTIONS" and value.startswith("@"):
-            path = channel_source(value, False, mounts, material_check)
-            check_java_keys(path, material_check, inspect_value=inspect)
-    for token in (config.get("Entrypoint") or []) + (config.get("Cmd") or []):
-        inspect(token)
+    for key in ("JDK_JAVA_OPTIONS", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS"):
+        value = entries.get(key, "")
+        try:
+            options.extend(shlex.split(value))
+        except ValueError:
+            raise Held(MATERIALS) from None
+    for token in options:
+        if token.startswith("@"):
+            path = channel_source(token, False, mounts, material_check)
+            check_java_keys(path, material_check, inspect_property=remember)
+        elif token.startswith("-D"):
+            properties.add(token[2:].partition("=")[0])
+    for value in [*env, *options, *names, *decoded]:
+        check_placeholders(value, names, properties)
+    return tree, names, properties
 
 
-def content_identity(path, *, tree=None, tree_names=None):
+def content_identity(path, *, tree=None, tree_names=None, properties=None):
     """Fingerprint a regular file or a complete tree, without following links."""
     before = path.lstat()
     if stat.S_ISDIR(before.st_mode):
-        result = digest({child.name: content_identity(child, tree=tree, tree_names=tree_names)
+        result = digest({child.name: content_identity(child, tree=tree, tree_names=tree_names, properties=properties)
                          for child in sorted(path.iterdir())})
     else:
         need(stat.S_ISREG(before.st_mode), MATERIALS)
@@ -83,7 +103,7 @@ def content_identity(path, *, tree=None, tree_names=None):
                 result = hashlib.file_digest(stream, "sha256").hexdigest()
             else:
                 data = stream.read()
-                check_placeholders(data.decode("utf-8", "surrogateescape"), tree_names)
+                check_placeholders(data.decode("utf-8", "surrogateescape"), tree_names, properties)
                 result = hashlib.sha256(data).hexdigest()
     after = path.lstat()
     need(os.path.samestat(before, after) and before.st_ctime_ns == after.st_ctime_ns
@@ -92,6 +112,10 @@ def content_identity(path, *, tree=None, tree_names=None):
 
 
 def configuration_frame(config, mounts, image):
+    return checked_configuration(config, mounts, image)[0]
+
+
+def checked_configuration(config, mounts, image):
     """The same complete Docker inputs for review, calculation and the incoming gate."""
     env = config["Env"]
     names = set()
@@ -114,21 +138,18 @@ def configuration_frame(config, mounts, image):
         destinations.add(dest)
     need(all(destinations.isdisjoint(dest.parents) for dest in destinations), MATERIALS)
     effective = released_environment(env)
-    check_inputs(config, effective, mounts)
-    return dict(Image=image, Env=effective, WorkingDir=config["WorkingDir"], User=config["User"],
-                Mounts=sorted(mounts, key=lambda mount: mount["Destination"]))
+    frame = dict(Image=image, Env=effective, WorkingDir=config["WorkingDir"], User=config["User"],
+                 Mounts=sorted(mounts, key=lambda mount: mount["Destination"]))
+    return frame, check_inputs(config, effective, mounts)
 
 
 def material_frame(config, mounts, image, harness_sha, *, root=None):
-    frame = configuration_frame(config, mounts, image)
+    frame, (tree, names, properties) = checked_configuration(config, mounts, image)
     contents = {}
-    imports = dict(entry.split("=", 1) for entry in frame["Env"]).get("SPRING_CONFIG_IMPORT", "")
-    tree = channel_source(imports, True, mounts, material_check) if imports.startswith("configtree:") else None
-    names = allowed_names(frame["Env"])
     for mount in frame["Mounts"]:
         dest = mount["Destination"]
         source = Path(mount["Source"])
-        contents[dest] = content_identity(source, tree=tree, tree_names=names)
+        contents[dest] = content_identity(source, tree=tree, tree_names=names, properties=properties)
         if root is not None:
             # Docker inspect alone cannot detect an old inode retained by a bind.
             live = root.joinpath(*PurePosixPath(dest).parts[1:])
@@ -161,11 +182,7 @@ def calculator_request(runtime, harness, *, inputs_only=False, gated=False):
     # Use the image's own /bin/sh for gated launches (e.g. PWD and export
     # handling). No wait or signal in the isolated calculator.
     entry = [*RELEASED_ENTRY, "java"] if gated else ["java"]
-    return dict(frame, Entrypoint=entry, Cmd=[
-        "-XX:MaxRAMPercentage=75", "-Dloader.path=" + jar,
-        "-Dloader.main=it.comune.trieste.ouf.semantic.adapters.discovery.DiscoveryDigest"
-        + ("$Inputs" if inputs_only else ""),
-        "-cp", "/app/application.jar", "org.springframework.boot.loader.launch.PropertiesLauncher"],
+    return dict(frame, Entrypoint=entry, Cmd=calculator_command(inputs_only),
         HostConfig=dict(NetworkMode="none", ReadonlyRootfs=True, CapDrop=["ALL"],
                         SecurityOpt=["no-new-privileges"], LogConfig={"Type": "none"}, Mounts=bindings))
 
@@ -194,7 +211,7 @@ def check_calculator(doc, request, runtime, harness):
 def calculate(socket, image, harness, config, mounts, *, inputs_only=False):
     """Only START the checked, local image ID. Attach without retaining Java logs."""
     need(re.fullmatch(r"sha256:[0-9a-f]{64}", image) and harness.is_absolute(), CALCULATOR)
-    runtime = configuration_frame(config, mounts, image)
+    runtime, (_, names, properties) = checked_configuration(config, mounts, image)
     request = calculator_request(runtime, harness, inputs_only=inputs_only, gated=config.get("Entrypoint") == ENTRY)
     engine = Docker({"dockerSocket": socket})
     try:
@@ -214,9 +231,15 @@ def calculate(socket, image, harness, config, mounts, *, inputs_only=False):
     output = result.stdout.splitlines()
     need(b"D144-DENIED" not in output, MATERIALS)
     need(result.returncode == 0 and output.count(b"D144-CLOSED") == 1, CALCULATOR)
-    allowed = {b"D144-REF=" + hashlib.sha256(name.encode()).hexdigest().encode()
-               for name in allowed_names(runtime["Env"])}
-    need(all(line in allowed for line in output if line.startswith(b"D144-REF=")), MATERIALS)
+    # Reject Docker additions, exports lost in the shell and runtime-only -D names.
+    supplied = {hashlib.sha256(name.encode()).hexdigest().encode() for name in names}
+    reserved = supplied | {hashlib.sha256(name.encode()).hexdigest().encode() for name in properties}
+    for line in output:
+        if line.startswith(b"D144-REF="):
+            need(line.removeprefix(b"D144-REF=") in supplied, MATERIALS)
+        if line.startswith(b"D144-DEFAULT="):
+            key = line.removeprefix(b"D144-DEFAULT=")
+            need(re.fullmatch(rb"[0-9a-f]{64}", key) and key not in reserved, MATERIALS)
     lines = [line for line in output if line.startswith(b"D144=")]
     if inputs_only:
         need(not lines, CALCULATOR)

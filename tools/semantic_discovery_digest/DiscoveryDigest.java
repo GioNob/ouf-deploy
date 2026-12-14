@@ -6,11 +6,15 @@ import it.comune.trieste.ouf.semantic.application.DiscoveryService;
 import it.comune.trieste.ouf.semantic.application.DiscoverySourcePolicy;
 import it.comune.trieste.ouf.semantic.application.ProviderCapacityProfile;
 import it.comune.trieste.ouf.semantic.ports.SemanticDiscoveryProvider;
+import java.lang.management.ManagementFactory;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Set;
 import java.util.TreeSet;
 import java.util.regex.Pattern;
 import org.springframework.beans.factory.annotation.Value;
@@ -38,36 +42,70 @@ public class DiscoveryDigest {
   public static class Inputs {
     private static final Pattern NAME = Pattern.compile("[A-Za-z_][A-Za-z0-9_.-]*(?=[:}])");
 
-    private static void collect(String value, TreeSet<String> names) {
+    // D-144, Vincolo del sito. A2 also compares these sets to the reviewed
+    // post-USR1 ENV, mounted configtree and runtime-only launcher arguments.
+    private final Set<String> supplied = new TreeSet<>(System.getenv().keySet());
+    private final Set<String> properties = new TreeSet<>();
+    private final Set<String> names = new TreeSet<>();
+
+    private void collect(String value) {
+      if (value.contains("#{")) throw new IllegalStateException();
       for (int i = value.indexOf("${"); i >= 0; i = value.indexOf("${", i + 2)) {
         var match = NAME.matcher(value).region(i + 2, value.length());
-        if (!match.lookingAt() || value.indexOf('}', match.end()) < 0
-            || System.getProperties().containsKey(match.group()) || System.getenv(match.group()) == null) {
+        if (!match.lookingAt() || value.indexOf('}', match.end()) < 0) throw new IllegalStateException();
+        String name = match.group();
+        if (!supplied.contains(name) && (name.contains(".") || properties.contains(name))) {
           throw new IllegalStateException();
         }
-        names.add(match.group());
+        names.add(name);
+      }
+    }
+
+    private void inspect(ConfigurableEnvironment environment) throws Exception {
+      var options = ManagementFactory.getRuntimeMXBean().getInputArguments();
+      for (String option : options) {
+        if (option.startsWith("-D")) properties.add(option.substring(2).split("=", 2)[0]);
+      }
+      String argfile = System.getenv("JDK_JAVA_OPTIONS");
+      if (argfile != null && argfile.startsWith("@")
+          && Files.readString(Path.of(argfile.substring(1)), StandardCharsets.ISO_8859_1).contains("#{")) {
+        throw new IllegalStateException();
+      }
+      // Only the literal configtree import admitted by A2 supplies names.
+      String tree = System.getenv("SPRING_CONFIG_IMPORT");
+      if (tree != null) {
+        if (!tree.startsWith("configtree:")) throw new IllegalStateException();
+        Path root = Path.of(tree.substring("configtree:".length()));
+        try (var paths = Files.walk(root)) {
+          var files = paths.filter(Files::isRegularFile).toList();
+          for (Path file : files) supplied.add(root.relativize(file).toString().replace('/', '.'));
+          for (Path file : files) collect(new String(Files.readAllBytes(file), StandardCharsets.UTF_8));
+        }
+      }
+      supplied.forEach(this::collect);
+      System.getenv().values().forEach(this::collect);
+      options.forEach(this::collect);
+      // Inspect every loaded source, including shadowed values, -D options and the
+      // individual documents behind the non-enumerable configurationProperties facade.
+      for (var source : environment.getPropertySources()) {
+        if (source instanceof EnumerablePropertySource<?> properties) {
+          for (String key : properties.getPropertyNames()) {
+            collect(key);
+            Object raw = properties.getProperty(key);
+            if (raw != null) collect(raw.toString());
+          }
+        }
+      }
+      var sha = MessageDigest.getInstance("SHA-256");
+      for (String name : names) {
+        String tag = supplied.contains(name) ? "D144-REF=" : "D144-DEFAULT=";
+        System.out.println(tag + HexFormat.of().formatHex(sha.digest(name.getBytes(StandardCharsets.UTF_8))));
       }
     }
 
     static void validate(ConfigurableEnvironment environment) {
-      var names = new TreeSet<String>();
       try {
-        // Inspect every loaded source, including shadowed values, -D options and the
-        // individual documents behind the non-enumerable configurationProperties facade.
-        for (var source : environment.getPropertySources()) {
-          if (source instanceof EnumerablePropertySource<?> properties) {
-            for (String key : properties.getPropertyNames()) {
-              collect(key, names);
-              Object raw = properties.getProperty(key);
-              if (raw != null) collect(raw.toString(), names);
-            }
-          }
-        }
-        var sha = MessageDigest.getInstance("SHA-256");
-        for (String name : names) {
-          // A2 checks exact membership against reviewed ENV, excluding Docker additions.
-          System.out.println("D144-REF=" + HexFormat.of().formatHex(sha.digest(name.getBytes(StandardCharsets.UTF_8))));
-        }
+        new Inputs().inspect(environment);
         System.out.println("D144-CLOSED");
       } catch (Exception denied) {
         System.out.println("D144-DENIED");

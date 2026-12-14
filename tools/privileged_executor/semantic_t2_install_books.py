@@ -169,7 +169,7 @@ def channel_source(value, tree, mounts, check):
     return source
 
 
-def check_configtree(directory, check, prefix=""):
+def check_configtree(directory, check, prefix="", *, names=None):
     # Spring flattens subdirectories into dotted keys. Never open a configtree leaf.
     before = directory.lstat()
     check(stat.S_ISDIR(before.st_mode), ROW_DRIFT)
@@ -177,9 +177,11 @@ def check_configtree(directory, check, prefix=""):
         name = prefix + child.name
         info = child.lstat()
         if stat.S_ISDIR(info.st_mode):
-            check_configtree(child, check, name + ".")
+            check_configtree(child, check, name + ".", names=names)
         else:
             check(stat.S_ISREG(info.st_mode) and not competing_property(name), ROW_DRIFT)
+            if names is not None:
+                names.add(name)
     after = directory.lstat()
     check(os.path.samestat(before, after) and before.st_ctime_ns == after.st_ctime_ns, ROW_DRIFT)
 
@@ -188,9 +190,11 @@ JAVA_SPACE = b" \t\r\n\f"
 JAVA_ESCAPES = dict(zip(b"nrtf", b"\n\r\t\f"))
 
 
-def check_java_arguments(data, check, *, inspect_value=None):
+def check_java_arguments(data, check, *, inspect_property=None):
     """Keep only keys for admission. D-144 also checks decoded -D values in memory."""
     check(data.find(b"\0") < 0, ROW_DRIFT)
+    if inspect_property is not None:
+        check(data.find(b"#{") < 0, ROW_DRIFT)
     pos = 0
     while pos < len(data):
         if data[pos] in JAVA_SPACE:
@@ -230,19 +234,20 @@ def check_java_arguments(data, check, *, inspect_value=None):
                     continue
                 char = JAVA_ESCAPES.get(char, char)
             if value:
-                if inspect_value is not None:
+                if inspect_property is not None:
                     decoded.append(char)
             elif char == ord("="):
                 value = True
             else:
                 name.append(char)
         check(re.fullmatch(rb"-D[A-Za-z0-9_.-]+", name), ROW_DRIFT)
-        check(not competing_property(name[2:].decode("ascii")), ROW_DRIFT)
-        if inspect_value is not None:
-            inspect_value(decoded.decode("utf-8", "surrogateescape"))
+        key = name[2:].decode("ascii")
+        check(not competing_property(key), ROW_DRIFT)
+        if inspect_property is not None:
+            inspect_property(key, decoded.decode("utf-8", "surrogateescape"))
 
 
-def check_java_keys(path, check, *, inspect_value=None):
+def check_java_keys(path, check, *, inspect_property=None):
     before = path.lstat()
     # One launcher read buffer (4096 bytes): no token can straddle a refill.
     check(stat.S_ISREG(before.st_mode) and 0 < before.st_size < 4096, ROW_DRIFT)
@@ -250,7 +255,7 @@ def check_java_keys(path, check, *, inspect_value=None):
     try:
         check(os.path.samestat(before, os.fstat(fd)), ROW_DRIFT)
         with mmap.mmap(fd, before.st_size, access=mmap.ACCESS_READ) as data:
-            check_java_arguments(data, check, inspect_value=inspect_value)
+            check_java_arguments(data, check, inspect_property=inspect_property)
         after = path.lstat()
         check(os.path.samestat(before, after) and before.st_ctime_ns == after.st_ctime_ns
               and before.st_size == after.st_size and before.st_mtime_ns == after.st_mtime_ns, ROW_DRIFT)

@@ -138,8 +138,7 @@ due osservazioni, anche quando il digest locale cambia.
 
 ### Vincolo del sito per D-144
 
-Sono ammessi valori letterali o riferimenti all'ENV revisionato che arriva
-alla JVM dopo USR1. La [definizione del gate](../../tools/semantic_application_cutover/gated_creation_plan.py)
+La [definizione del gate](../../tools/semantic_application_cutover/gated_creation_plan.py)
 genera dalla stessa tabella le assegnazioni della trap e l'ENV del
 calcolatore. La shell conserva l'attributo di export delle variabili
 ereditate. Ad esempio `OUF_APPLICATION_GATE=0` diventa `1`. Se la chiave
@@ -147,31 +146,42 @@ mancava, l'assegnazione resta locale alla shell. Per i CID con gate anche
 il calcolatore passa da `/bin/sh` dell'immagine, direttamente alla fase
 `exec`. La fixture con ingresso Java diretto conserva il proprio ingresso.
 
-Ogni `${NOME}` o `${NOME:default}` deve usare un nome statico presente
-esattamente nell'ENV effettivo, anche dentro un default inutilizzato.
-Sono vietati nomi dinamici, proprietà di sistema della JVM e del launcher
-(incluse `loader.*`, `java.*`, `sun.*` e `user.*`), anche se omonimi di
-variabili dichiarate. Un default letterale non autorizza un nome assente.
-Anche i riferimenti indiretti nei valori ENV sono soggetti alla regola.
+La regola D-144 per Python e Java vale per ogni riferimento `${NOME}`
+o `${NOME:default}`, anche nei default annidati inutilizzati. Il nome
+deve essere statico. Basta che soddisfi una di queste condizioni.
 
-A2 verifica ENV, opzioni Java, valori decodificati dell'argfile e foglie
-del configtree. Le restrizioni R3 sui canali restano valide. Prima del
-binding dei bean, l'harness esamina le chiavi e i valori grezzi delle
-sorgenti enumerabili caricate da Spring, comprese le proprietà JVM e i
-documenti attivi montati o inclusi nell'immagine, anche se coperti da
-un'altra sorgente. La selezione dei profili e la decodifica di YAML e
-properties spettano a Boot. Ogni nome deve esistere in `System.getenv()`
-e superare il confronto per SHA-256 con i nomi revisionati in A2.
-Così una variabile aggiunta da Docker non basta. Nessun nome o valore
-privato entra nella ricevuta. Per #85 si esegue anche la sola verifica
-delle sorgenti nella sua immagine, prima della proiezione su #88.
+1. È presente con quel nome esatto nell'ENV effettivo post-USR1.
+2. È fornito dal configtree montato revisionato. I percorsi relativi
+   delle foglie formano i nomi, con un punto fra i componenti.
+3. È assente da entrambi, non contiene punti e nessuna opzione `-D` del
+   runtime o del calcolatore lo definisce, inclusi gli argfile. In questo
+   caso Spring risolve lo stesso default nei due processi, anche quando
+   è vuoto. L'ammissione non assegna valori ai riferimenti senza default.
 
-Per qualificare il sito occorre verificare anche `application.yml`
-dell'artefatto. In #88 richiede, tra gli altri, `PORT` e il nome esatto
-`spring.application.name`. Se la shell non trasmette un nome necessario,
-il piano si ferma. A2 non aggiunge default al sito e conserva il vincolo
-di ENV invariato in A. Rigenerare i pin del JAR e dei materiali per
-`ouf.discovery.closed-env.v1`. Un piano precedente non prova la chiusura.
+La sequenza `#{` è vietata per impedire la valutazione di SpEL. A2 controlla
+ENV, opzioni JVM, argfile anche dopo decodifica e configtree. Restano
+i vincoli R3 sui canali. Prima del binding l'harness controlla anche
+i documenti Spring attivi, inclusi quelli nell'immagine, tramite le chiavi
+e i valori grezzi delle sorgenti enumerabili, anche se coperti da altre
+sorgenti. Boot seleziona i profili e decodifica YAML e properties.
+A2 rifiuta il segnale di diniego. Confronta in memoria gli SHA-256 dei
+nomi forniti e assenti con i propri insiemi, così rileva aggiunte di
+Docker, export persi dalla shell o `-D` esclusivi del runtime. Nessun
+nome o valore privato entra nella ricevuta. Su #85 si esegue anche la
+sola verifica delle sorgenti prima della proiezione su #88.
+
+I due `application.yml` ammettono gli undici default vuoti del modello
+senza aggiunte all'ENV. La password `OUF_SEM_DB_PASSWORD` proviene dal
+configtree. Anche `${spring.application.name}` richiede un nome revisionato
+nei casi 1 o 2, perché contiene punti. D-080 lo fornisce nel configtree.
+Verificare il binding del sito prima di rigenerare i pin del JAR e dei
+materiali per `ouf.discovery.placeholders.v2`.
+
+L'equivalenza degli input tutela la disponibilità. L'integrità è garantita
+da [DiscoveryFrame.enter() di #88](https://github.com/GioNob/ouf-semantic-registry/blob/2f3c3a8187feb2ef8684a9899316082d991caef0/src/main/java/it/comune/trieste/ouf/semantic/application/DiscoveryFrame.java#L60-L73).
+Se `configuration_digest` del frame `ACTIVE` diverge dal digest locale
+della JVM, #88 nega la produzione con `SEM_DISCOVERY_FRAME_NOT_DRAINED`.
+La discovery si ferma in sicurezza e non produce dati nel frame errato.
 
 ### Calcolo prima dello stop
 
@@ -219,11 +229,11 @@ di ENV invariato in A. Rigenerare i pin del JAR e dei materiali per
    | Entrypoint e comando Java con il solo bind aggiuntivo del JAR verificato | Invocare il costruttore #88 fuori dal bootstrap applicativo |
    | Logging Docker disabilitato, output letto in memoria | Evitare persistenza di valori e messaggi della JVM |
 
-   D-080 rende espliciti nell'ENV dei controlli i default letterali dello
-   YAML fissato per la prova. Il profilo attivo di A fornisce il frame da
-   `application-prod.properties` con `${SITE_FRAME:${OTHER_FRAME}}`. Una
-   prova isolata toglie `OTHER_FRAME` e deve essere rifiutata. B usa
-   un argfile con `${SITE_FRAME:fallback}`. La prova
+   D-080 verifica l'ENV dei controlli con `row_environment()`, inclusa la
+   proiezione B da un'origine separata. Il profilo attivo di A usa
+   `${SITE_FRAME:${OTHER_FRAME:}}`. B usa `${SITE_FRAME:fallback}` in un
+   argfile. La fixture confronta Python e Java sugli stessi casi tramite
+   un profilo attivo temporaneo nel solo calcolatore. La prova
    hosted confronta il digest col GET dello stesso CID e conserva il pin
    storico di A. La fixture legge anche i file root del gruppo 10001.
 5. Confrontare impronte prima e dopo il calcolo e risultato con i pin

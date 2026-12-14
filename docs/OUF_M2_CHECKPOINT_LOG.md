@@ -1741,3 +1741,11 @@ caricate da Spring sulle due immagini. Il gate ricontrolla gli input
 vincolati dal piano. D-080 aggiunge una prova di rifiuto sul profilo attivo
 e conserva il confronto col GET dello stesso CID e col digest storico di A.
 Verifiche locali soltanto. Restano la prova hosted e i nuovi pin del sito.
+
+## 14 dicembre 2026 · Task 91-c · Placeholder e SpEL
+
+Il controllo Python ammette gli YAML originali #85 e #88 con password e
+`spring.application.name` nel configtree e gli undici default del modello
+assenti dall'ENV. D-080 confronta la regola Python e Java sul profilo
+attivo, incluso il rifiuto di SpEL, e applica l'ammissione A2 agli ENV
+dei controlli. Verifica Java e Docker ancora da eseguire in CI hosted.

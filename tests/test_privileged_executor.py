@@ -1817,7 +1817,10 @@ class RoundTrip(unittest.TestCase):
             self.assertEqual(d.calculate(*args), "a"*64)
             self.assertEqual(run.call_args.args[0], ["/usr/bin/docker", "--host", "unix:///engine", "start", "-a", cid])
             self.assertEqual(original, (config, mounts))
+            run.return_value.stdout = b"D144-DEFAULT=" + hashlib.sha256(b"OPTIONAL").hexdigest().encode() + b"\n" + success
+            self.assertEqual(d.calculate(*args), "a"*64)
             for output in (success * 2, success.removeprefix(b"D144-CLOSED\n"), b"D144-DENIED\n" + success,
+                           b"D144-DEFAULT=" + hashlib.sha256(b"SITE_FRAME").hexdigest().encode() + b"\n" + success,
                            b"D144-REF=" + hashlib.sha256(b"HOSTNAME").hexdigest().encode() + b"\n" + success):
                 run.return_value.stdout = output
                 with self.assertRaises(mandate.Held):
@@ -1847,12 +1850,12 @@ class RoundTrip(unittest.TestCase):
             root = Path(folder).resolve()
             config, mounts, _ = self.discovery_frame(root)
             image, pin = config["Image"], "7"*64
-            config["Env"].extend(["OUF_APPLICATION_GATE=0", "loader.path=pretend", "JAVA_TOOL_OPTIONS=-Dfoo=literal",
+            config["Env"].extend(["OUF_APPLICATION_GATE=0", "JAVA_TOOL_OPTIONS=-Dfoo=literal",
                                   "SPRING_CONFIG_IMPORT=configtree:/misc/nested/"])
             args = root / "run/launch.args"
             leaf = root / "misc/nested/any"
             option = "-Douf.semantic.discovery-worker.frame-id="
-            valid = "${SITE_FRAME:${OUF_APPLICATION_GATE:fallback}}"
+            valid = "${SITE_FRAME:${OUF_APPLICATION_GATE:${MISSING:default}}}"
             args.write_text(option + valid)
             leaf.write_text(valid)
             sha = d.materials(config, mounts, image, pin)
@@ -1872,19 +1875,55 @@ class RoundTrip(unittest.TestCase):
                     d.verify_materials(plan, "target", doc, "cid")
 
             for value in ("${loader.path:siteA}", "${SITE_FRAME:${java.home}}",
-                          "${SITE_FRAME:${MISSING:default}}", "${${SITE_FRAME}}", "${sun.java.command}",
-                          '"$"{user.dir:siteA}'):
+                          "${SITE_FRAME:${foo:default}}", "${${SITE_FRAME}}", "${sun.java.command}",
+                          '"$"{user.dir:siteA}', '"#"{expression}', '${LATER:ok} -D"LAT"ER=defined'):
                 with self.subTest(value=value):
                     args.write_text(option + value)
                     reject(config)
             args.write_text(option + valid)
             reject(dict(config, Cmd=["java", option + "${loader.main}"]))
+            reject(dict(config, Cmd=["java", option + "${runtime:siteA}", "-Druntime"]))
+            reject(dict(config, Entrypoint=["java", "-Dkey=#{expression}"]))
             for key in ("SITE_FRAME", "JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS"):
-                env = [key + "=" + option + "${absent:siteA}" if e.startswith(key + "=") else e
-                       for e in config["Env"]]
-                reject(dict(config, Env=env))
+                for bad in ("${absent.property:siteA}", "#{systemProperties['loader.path'] ?: 'siteA'}"):
+                    env = [key + "=" + option + bad if e.startswith(key + "=") else e for e in config["Env"]]
+                    reject(dict(config, Env=env))
+            leaf.write_text("#{systemProperties['loader.path']}")
+            reject(config)
             leaf.write_text("${SITE_FRAME:${loader.path}}")
             reject(config)
+            leaf.write_text(valid)
+            for bad in ("# #{comment}\n-Dkey=ok", '-Dkey="#{expression}"'):
+                args.write_text(bad)
+                with self.assertRaisesRegex(mandate.Held, "MATERIALS_DRIFT"):
+                    d.material_frame(config, mounts, image, pin)
+
+    def test_discovery_admits_original_model_defaults_and_configtree_through_a2(self):
+        d = pipeline.discovery
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        config, mounts, _ = self.discovery_frame(root)
+        config["Env"].append("SPRING_CONFIG_IMPORT=configtree:/misc/nested/")
+        tree = root / "misc/nested"
+        (tree / "OUF_SEM_DB_PASSWORD").write_text("fixture")
+        (tree / "spring.application.name").write_text("ouf-semantic-registry")
+        (root / "run/launch.args").write_text("-DD144_OPTION=fixture")
+        env, _ = row_rules.row_environment(config["Env"], mandate.need, origin=dict(Config=config, Mounts=mounts))
+        _, names, properties = d.check_inputs(config, d.released_environment(env), mounts)
+        cases = runpy.run_path(str(ROOT / "tests/fixtures/semantic-d080-v33/digest.py"))["CASES"]
+        for value, expected in cases:
+            with self.subTest(value=value), nullcontext() if expected else self.assertRaises(mandate.Held):
+                d.check_placeholders(value, names, properties)
+        for suffix in ("CSV_KEY_FILE", "CATALOG_HASH", "TENANT", "ONBOARDING_CLIENT", "RELEASE_FILE",
+                       "CATALOG_FILE", "ATTEST_URI", "INVALIDATE_URI", "TOKEN_ENDPOINT", "CLIENT_ID",
+                       "CLIENT_SECRET_FILE"):
+            key = "OUF_SEM_ROW_MODEL_" + suffix
+            self.assertNotIn(key, names)
+            d.check_placeholders("${" + key + ":}", names, properties)
+        self.assertIn("OUF_SEM_DB_PASSWORD", names)
+        self.assertFalse(any(e.startswith("OUF_SEM_DB_PASSWORD=") for e in env))
+        with self.assertRaisesRegex(mandate.Held, "MATERIALS_DRIFT"):
+            d.check_placeholders("${spring.application.name}", names - {"spring.application.name"}, properties)
+        d.check_placeholders("${D144_OPTION:}", names | {"D144_OPTION"}, properties)
 
     def test_discovery_gate_rechecks_profile_argfile_and_arbitrary_inputs(self):
         d = pipeline.discovery
