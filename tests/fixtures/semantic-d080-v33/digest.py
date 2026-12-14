@@ -2,7 +2,6 @@
 import hashlib
 import json
 from pathlib import Path
-import subprocess
 import sys
 
 import semantic_discovery_drain as drain
@@ -17,14 +16,16 @@ if __name__ == "__main__":
     if sys.argv[1] == "sql":
         drain.status(Query(), sys.argv[2], None)
     else:
-        _, name, image, jar = sys.argv
-        doc, = json.loads(subprocess.check_output(["docker", "inspect", name]))
+        _, endpoint, name, image, jar = sys.argv
+        drain.need(endpoint.startswith("unix:///"), drain.CALCULATOR)
+        socket = endpoint.removeprefix("unix://")
+        doc = drain.Docker({"dockerSocket": socket}).inspect(name)
         drain.need(doc["Image"] == image, drain.CALCULATOR)
         path = Path(jar)
         pin = hashlib.sha256(path.read_bytes()).hexdigest()
         config, mounts = doc["Config"], doc["Mounts"]
         sha = drain.materials(config, mounts, image, pin)
-        local = drain.calculate(["docker"], image, path, config, mounts)
+        local = drain.calculate(socket, image, path, config, mounts)
         drain.need(drain.materials(config, mounts, image, pin) == sha, drain.MATERIALS)
         print(json.dumps(dict(cid=doc["Id"], image=image, harnessSha256=pin,
                               materialsSha256=sha, localConfigurationDigest=local)))

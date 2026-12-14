@@ -331,14 +331,21 @@ off=(-e OUF_ONTOPIA_MIRROR_ENABLED=false -e OUF_SEM_ROW_MODEL_ENABLED=false
 worker=(-e OUF_DISCOVERY_WORKER_ENABLED=true)
 off_frame=(-e OUF_DISCOVERY_WORKER_FRAME_ID=ci-88-off "${common[@]}" "${off[@]}")
 create_app "$previous" "$old_id" "${common[@]}" "${off[@]}" "${worker[@]}"
-create_app "$db-control" "$new_id" "${off_frame[@]}" -e OUF_DISCOVERY_WORKER_ENABLED=false
+# Only the active profile supplies the historical off frame. The mirror below
+# must resolve a non-OUF placeholder from the mounted JVM argument file.
+printf '%s\n' 'ouf.semantic.discovery-worker.frame-id=ci-88-off' > "$tmp/application-prod.properties"
+printf '%s\n' '-Douf.semantic.discovery-worker.frame-id=${SITE_FRAME:fallback}' > "$tmp/launch.args"
+chmod 0644 "$tmp/application-prod.properties" "$tmp/launch.args"
+create_app "$db-control" "$new_id" "${common[@]}" "${off[@]}" -e OUF_DISCOVERY_WORKER_ENABLED=false \
+  -e SPRING_PROFILES_ACTIVE=prod -v "$tmp/application-prod.properties:/app/application-prod.properties:ro"
 create_app "$db-poller" "$new_id" "${off_frame[@]}" "${worker[@]}"
 seed=baseline
 if [[ "$step" == 88b ]]; then
   seed=seed
   source "$here/row-model.sh"
   create_app "$db-off" "$new_id" "${off_frame[@]}" "${worker[@]}"
-  create_app "$db-mirror" "$new_id" "${common[@]}" -e OUF_DISCOVERY_WORKER_FRAME_ID=ci-88-on \
+  create_app "$db-mirror" "$new_id" "${common[@]}" -e SITE_FRAME=ci-88-on \
+    -e JDK_JAVA_OPTIONS=@/run/launch.args -v "$tmp/launch.args:/run/launch.args:ro" \
     -e OUF_DISCOVERY_WORKER_ENABLED=false -v "$switch_dir:/switch:ro" \
     -e OUF_ONTOPIA_MIRROR_ENABLED=true -e OUF_ONTOPIA_SNAPSHOT_DIRECTORY=/switch/mirror \
     -e OUF_ONTOPIA_MANIFEST_SHA256="$mirror_pin"
@@ -364,9 +371,15 @@ else
 fi
 digest_driver() { PYTHONPATH="$D144_TOOLS/privileged_executor:$D144_TOOLS" python3 -B "$here/digest.py" "$@"; }
 drain_query="$(digest_driver sql "${database##* }")"
-digest_driver "$db-control" "$new_id" "$jar" > "$tmp/$db-control.digest"
+# Hash the entire fixture, including root:10001 files, without changing permissions.
+digest_endpoint="$(docker context inspect --format '{{.Endpoints.docker.Host}}')"
+digest_frame() {
+  sudo -n env PYTHONPATH="$D144_TOOLS/privileged_executor:$D144_TOOLS" \
+    python3 -B "$here/digest.py" "$digest_endpoint" "$@"
+}
+digest_frame "$db-control" "$new_id" "$jar" > "$tmp/$db-control.digest"
 if [[ "$step" == 88b ]]; then
-  digest_driver "$db-mirror" "$new_id" "$jar" > "$tmp/$db-mirror.digest"
+  digest_frame "$db-mirror" "$new_id" "$jar" > "$tmp/$db-mirror.digest"
 fi
 
 migrate "$tmp/old-sql" "$old_id"

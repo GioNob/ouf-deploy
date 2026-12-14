@@ -10,8 +10,10 @@ import subprocess
 import time
 
 from mandate import Held, digest, need
+from module_release.contract import Held as EngineHeld
+from module_release.docker import Docker
 import semantic_database as database
-from semantic_t2_install_books import (STEP_A, channel_source, check_drain_observation, drain_profile, drained_file,
+from semantic_t2_install_books import (STEP_A, check_drain_observation, drain_profile, drained_file,
                                        evidence_digest, row_bytes, unique)
 from store import read, save
 
@@ -33,93 +35,126 @@ def content_identity(path):
     """Fingerprint a regular file or a complete tree, without following links."""
     before = path.lstat()
     if stat.S_ISDIR(before.st_mode):
-        result = {child.name: content_identity(child) for child in sorted(path.iterdir())}
+        result = digest({child.name: content_identity(child) for child in sorted(path.iterdir())})
     else:
         need(stat.S_ISREG(before.st_mode), MATERIALS)
-        with os.fdopen(os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)), "rb") as stream:
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        with os.fdopen(os.open(path, flags), "rb") as stream:
             need(os.path.samestat(before, os.fstat(stream.fileno())), MATERIALS)
             result = hashlib.file_digest(stream, "sha256").hexdigest()
     after = path.lstat()
     need(os.path.samestat(before, after) and before.st_ctime_ns == after.st_ctime_ns
          and before.st_mtime_ns == after.st_mtime_ns and before.st_size == after.st_size, MATERIALS)
-    return result
+    return digest([before.st_mode, before.st_uid, before.st_gid, result])
 
 
-def bindings(config, mounts):
-    """Project the actual Spring channels. Do not mount unrelated credentials or sockets."""
-    env = dict(item.split("=", 1) for item in config["Env"])
-    need(len(env) == len(config["Env"]), MATERIALS)
-    paths = {}
-    for key in ("JDK_JAVA_OPTIONS", "SPRING_CONFIG_IMPORT", "SPRING_CONFIG_ADDITIONAL_LOCATION"):
-        if key in env:
-            value = env[key]
-            if key == "SPRING_CONFIG_ADDITIONAL_LOCATION":  # explicit file in the CI fixture
-                need(value.startswith("file:/"), MATERIALS)
-                value = "@" + value[5:]
-            tree = key == "SPRING_CONFIG_IMPORT"
-            dest = value[len("configtree:"):-1] if tree else value[1:]
-            paths[dest] = channel_source(value, tree, mounts, need)
-    if env.get("OUF_ONTOPIA_MIRROR_ENABLED") == "true":
-        dest = env["OUF_ONTOPIA_SNAPSHOT_DIRECTORY"]
-        paths[dest] = channel_source("@" + dest, False, mounts, need)
-    # Neither the application archive nor implicit Boot config locations may
-    # be shadowed in the application and absent in the calculator.
-    work = PurePosixPath(config["WorkingDir"])
-    need(work.is_absolute(), MATERIALS)
+def configuration_frame(config, mounts, image):
+    """The same complete Docker inputs for review, calculation and the incoming gate."""
+    env = config["Env"]
+    names = set()
+    for entry in env:
+        name, sep, _ = entry.partition("=")
+        need(name and sep and name not in names and "\0" not in entry, MATERIALS)
+        names.add(name)
+    need(PurePosixPath(config["WorkingDir"]).is_absolute() and config["User"], MATERIALS)
+    destinations = set()
     for mount in mounts:
         dest = PurePosixPath(mount["Destination"])
-        need(dest != work and dest not in work.parents and dest != PurePosixPath("/app/application.jar")
-             and not (work in dest.parents and dest.relative_to(work).parts[0].startswith(("config", "application."))),
-             MATERIALS)
-    return paths
+        source = Path(mount["Source"])
+        need(dest.root == "/" and str(dest) == mount["Destination"] and ".." not in dest.parts
+             and dest not in destinations and source.is_absolute() and ".." not in source.parts
+             and source.resolve(strict=True) == source and type(mount["RW"]) is bool
+             and mount["Type"] in ("bind", "volume"), MATERIALS)
+        # A mount cannot replace either executable or hide another reviewed tree.
+        for jar in (PurePosixPath("/app/application.jar"), PurePosixPath("/" + HARNESS)):
+            need(dest != jar and dest not in jar.parents and jar not in dest.parents, MATERIALS)
+        destinations.add(dest)
+    need(all(destinations.isdisjoint(dest.parents) for dest in destinations), MATERIALS)
+    return dict(Image=image, Env=list(env), WorkingDir=config["WorkingDir"], User=config["User"],
+                Mounts=sorted(mounts, key=lambda mount: mount["Destination"]))
 
 
-def materials(config, mounts, image, harness_sha, *, root=None):
-    paths = bindings(config, mounts)
+def material_frame(config, mounts, image, harness_sha, *, root=None):
+    frame = configuration_frame(config, mounts, image)
     contents = {}
-    for dest, path in paths.items():
-        contents[dest] = content_identity(path)
+    for mount in frame["Mounts"]:
+        dest = mount["Destination"]
+        contents[dest] = content_identity(Path(mount["Source"]))
         if root is not None:
             # Docker inspect alone cannot detect an old inode retained by a bind.
             live = root.joinpath(*PurePosixPath(dest).parts[1:])
             need(content_identity(live) == contents[dest], MATERIALS)
-    declared = sorted(({k: m[k] for k in ("Type", "Source", "Destination", "RW")} for m in mounts),
-                      key=lambda m: m["Destination"])
-    return digest({"image": image, "harnessSha256": harness_sha, "env": config["Env"],
-                   "workdir": config["WorkingDir"], "mounts": declared, "contents": contents})
+    return {"frame": frame, "harnessSha256": harness_sha, "contents": contents}
 
 
-def calculate(docker, image, harness, config, mounts):
-    """Run only the digest entry point in the admitted image. No values in argv or logs."""
-    need(re.fullmatch(r"sha256:[0-9a-f]{64}", image), CALCULATOR)
+def materials(config, mounts, image, harness_sha, *, root=None):
+    return digest(material_frame(config, mounts, image, harness_sha, root=root))
+
+
+def readonly_mount(mount):
+    # Recreate named volumes by name, never populate them from the calculator image.
+    spec = dict(Type=mount["Type"], Source=mount["Source"], Target=mount["Destination"], ReadOnly=True)
+    if mount["Type"] == "volume":
+        spec.update(Source=mount["Name"], VolumeOptions={"NoCopy": True})
+    elif mount.get("Propagation"):
+        spec["BindOptions"] = {"Propagation": mount["Propagation"]}
+    return spec
+
+
+def calculator_request(runtime, harness):
+    frame = dict(runtime)
     jar = "/" + HARNESS
-    args = [*docker, "run", "--rm", "--pull=never", "--network", "none", "--read-only",
-            "--cap-drop=ALL", "--security-opt=no-new-privileges", "--user", "10001:10001",
-            "--tmpfs", "/tmp:rw,noexec,nosuid,nodev", "--env-file", "/dev/stdin",
-            "--workdir", config["WorkingDir"], "--entrypoint", "java"]
-    paths = bindings(config, mounts)
-    need(jar not in paths, CALCULATOR)
-    for dest, path in [*paths.items(), (jar, harness)]:
-        need(path.is_absolute() and not any(c in str(path) + dest for c in ',\"\r\n'), CALCULATOR)
-        args.extend(["--mount", f"type=bind,src={path},dst={dest},readonly"])
-    args.extend([image, "-XX:MaxRAMPercentage=75", "-Dloader.path=" + jar,
-                 "-Dloader.main=it.comune.trieste.ouf.semantic.adapters.discovery.DiscoveryDigest",
-                 "-cp", "/app/application.jar", "org.springframework.boot.loader.launch.PropertiesLauncher"])
-    # The original application.yml binds discovery through these ENV families.
-    # Preserve relaxed Spring aliases too. No datasource or launcher overrides.
-    values = []
-    for item in config["Env"]:
-        key, _, value = item.partition("=")
-        name = re.sub("[^A-Z0-9]", "", key.upper())
-        if name.startswith(("OUFDISCOVERY", "OUFSEMDISCOVERY", "OUFSCHEMAGOV", "OUFONTOPIA",
-                            "OUFSEMANTICDISCOVERY", "OUFSEMANTICPROVIDERS", "SPRINGJACKSON",
-                            "SPRINGCONFIG", "SPRINGPROFILES")) or key == "JDK_JAVA_OPTIONS":
-            need(not any(c in item for c in "\r\n\0") and "${" not in value, CALCULATOR)
-            values.append(item)
+    bindings = [readonly_mount(m) for m in frame.pop("Mounts")]
+    bindings.append(dict(Type="bind", Source=str(harness), Target=jar, ReadOnly=True))
+    # Engine JSON preserves even multiline ENV and never exposes it in argv.
+    return dict(frame, Entrypoint=["java"], Cmd=[
+        "-XX:MaxRAMPercentage=75", "-Dloader.path=" + jar,
+        "-Dloader.main=it.comune.trieste.ouf.semantic.adapters.discovery.DiscoveryDigest",
+        "-cp", "/app/application.jar", "org.springframework.boot.loader.launch.PropertiesLauncher"],
+        HostConfig=dict(NetworkMode="none", ReadonlyRootfs=True, CapDrop=["ALL"],
+                        SecurityOpt=["no-new-privileges"], LogConfig={"Type": "none"}, Mounts=bindings))
+
+
+def check_calculator(doc, request, runtime, harness):
+    """Compare CREATE's actual result directly with the reviewed inputs before START."""
+    cfg, host = doc["Config"], doc["HostConfig"]
+    need(doc["State"]["Status"] == "created" and cfg["Image"] == doc["Image"]
+         and cfg["Entrypoint"] == request["Entrypoint"] and cfg["Cmd"] == request["Cmd"]
+         and host["NetworkMode"] == "none" and host["ReadonlyRootfs"] is True
+         and host["CapDrop"] == ["ALL"] and not host.get("CapAdd") and not host["Privileged"]
+         and host["SecurityOpt"] == ["no-new-privileges"] and host["LogConfig"]["Type"] == "none",
+         CALCULATOR)
+    # Docker reports access separately as RW. Mode can be empty for API Mounts.
+    # Only the read-only harness may be added to the runtime mount set.
+    jar = dict(Type="bind", Source=str(harness), Destination="/" + HARNESS, RW=False, Propagation="rprivate")
+    expected = dict(runtime, Mounts=sorted([*runtime["Mounts"], jar], key=lambda m: m["Destination"]))
+    actual = dict(Image=doc["Image"], Env=cfg["Env"], WorkingDir=cfg["WorkingDir"], User=cfg["User"],
+                  Mounts=sorted(doc["Mounts"], key=lambda m: m["Destination"]))
+    need(all(m["RW"] is False and m.get("Mode", "") in ("", "ro") for m in actual["Mounts"]), CALCULATOR)
+    expected["Mounts"] = [dict(m, RW=False, Mode="ro") for m in expected["Mounts"]]
+    actual["Mounts"] = [dict(m, Mode="ro") for m in actual["Mounts"]]
+    need(actual == expected, CALCULATOR)
+
+
+def calculate(socket, image, harness, config, mounts):
+    """Only START the checked, local image ID. Attach without retaining Java logs."""
+    need(re.fullmatch(r"sha256:[0-9a-f]{64}", image) and harness.is_absolute(), CALCULATOR)
+    runtime = configuration_frame(config, mounts, image)
+    request = calculator_request(runtime, harness)
+    engine = Docker({"dockerSocket": socket})
     try:
-        result = subprocess.run(args, input=("\n".join(values) + "\n").encode(),
-                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=90)
-    except (OSError, subprocess.TimeoutExpired):
+        created = engine.api("POST", "/containers/create", request)
+        cid = created["Id"]
+        need(re.fullmatch("[0-9a-f]{64}", cid), CALCULATOR)
+        try:
+            doc = engine.inspect(cid)
+            need(doc["Id"] == cid and not created.get("Warnings"), CALCULATOR)
+            check_calculator(doc, request, runtime, harness)
+            result = subprocess.run(["/usr/bin/docker", "--host", "unix://" + socket, "start", "-a", cid],
+                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=90)
+        finally:
+            engine.api("DELETE", "/containers/" + cid + "?force=1&v=1")
+    except (EngineHeld, OSError, subprocess.TimeoutExpired, KeyError, TypeError, ValueError):
         raise Held(CALCULATOR) from None
     lines = [line for line in result.stdout.splitlines() if line.startswith(b"D144=")]
     need(result.returncode == 0 and len(lines) == 1 and re.fullmatch(rb"D144=[0-9a-f]{64}", lines[0]), CALCULATOR)
@@ -136,20 +171,24 @@ def reviewed_calculations(cfg, frame):
     pin = profile["harnessSha256"]
     site = cfg["semanticT2Base"]["releases"][str(model["origin"])]["site"]
     harness = Path(site["path"]).with_name(HARNESS)
-    docker = ["/usr/bin/docker", "--host", "unix://" + cfg["socket"]]
     result = {}
     mounts = frame["template"]["Mounts"]
     try:
         for side, config in (("source", frame["template"]["Config"]), ("target", frame["request"])):
-            sha = materials(config, mounts, image, pin)
+            runtime_image = model[side + "Image"]
+            need(config["Image"] == runtime_image, MATERIALS)
+            inputs = material_frame(config, mounts, runtime_image, pin)
+            sha = digest(inputs)
             need(sha == profile[side + "MaterialsSha256"], MATERIALS)
+            if side == "source" and model["roles"] == STEP_A:
+                # Only the image changes in A. The #85 projection must equal
+                # the entire #88 input commitment, even across two reads.
+                projected = dict(inputs, frame=dict(inputs["frame"], Image=image))
+                need(digest(projected) == profile["targetMaterialsSha256"], MATERIALS)
             need(hashlib.sha256(row_bytes(harness, need, private=False)).hexdigest() == pin, CALCULATOR)
-            if side == "target" and sha == result["source"]["materialsSha256"]:
-                result[side] = result["source"]
-                continue
-            local = calculate(docker, image, harness, config, mounts)
+            local = calculate(cfg["socket"], image, harness, config, mounts)
             need(local == profile[side + "Digest"], CALCULATOR)
-            need(sha == materials(config, mounts, image, pin)
+            need(sha == materials(config, mounts, runtime_image, pin)
                  and hashlib.sha256(row_bytes(harness, need, private=False)).hexdigest() == pin, MATERIALS)
             result[side] = {"localConfigurationDigest": local, "materialsSha256": sha}
     except (OSError, KeyError, TypeError, ValueError, RuntimeError):
@@ -161,11 +200,11 @@ def verify_materials(plan, side, doc, cid, *, pid=None):
     model = plan["rowModel"]
     profile = model["discoveryDrain"]
     try:
-        need(doc["Id"] == cid and doc["Image"] == model[side + "Image"], MATERIALS)
+        need(doc["Id"] == cid and doc["Image"] == doc["Config"]["Image"] == model[side + "Image"], MATERIALS)
         if pid is not None:
             need(type(pid) is int and pid > 0 and doc["State"]["Pid"] == pid, MATERIALS)
         root = Path("/proc") / str(pid) / "root" if pid is not None else None
-        sha = materials(doc["Config"], doc["Mounts"], model["targetImage"], profile["harnessSha256"], root=root)
+        sha = materials(doc["Config"], doc["Mounts"], doc["Image"], profile["harnessSha256"], root=root)
         need(sha == profile[side + "MaterialsSha256"] == plan["discoveryCalculations"][side]["materialsSha256"],
              MATERIALS)
     except (OSError, KeyError, TypeError, ValueError, RuntimeError):

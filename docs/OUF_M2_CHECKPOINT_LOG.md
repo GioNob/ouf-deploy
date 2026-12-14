@@ -1723,3 +1723,12 @@ A2 osserva la vista V33 e vincola i digest locali del piano alle classi #88
 e ai materiali dei due lati. La fixture D-080 confronta la prova SQL e il
 calcolo con le osservazioni HTTP. Prove locali simulate. Restano qualifica
 hosted, transazione PostgreSQL reale, kit 46 e sito. Nessun effetto runtime.
+
+## 14 dicembre 2026 · Task 91 · Correzione della review D-144
+
+A2 trasferisce l'ENV intero e tutti i mount al calcolatore e confronta
+l'inspect prima dello START. Il gate confronta anche gli alberi montati
+attraverso la radice del processo. In A i pin distinguono le immagini e
+la proiezione su #88 deve coincidere. Aggiunte regressioni per profilo
+Spring, placeholder nell'argfile e deriva di una variabile arbitraria.
+Prove offline. D-080 hosted e verifica sul sito ancora da eseguire.

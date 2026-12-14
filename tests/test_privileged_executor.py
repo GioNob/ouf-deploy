@@ -32,9 +32,11 @@ from semantic_dns_policy import SEMANTIC_BINDING
 R3_WINDOW = {"schema": mandate.R3_WINDOW_SCHEMA, "opensAt": 100, "closesAt": 110}
 
 
-DRAIN = dict(maxSeconds=17, harnessSha256="7"*64, sourceMaterialsSha256="5"*64,
+DRAIN = dict(maxSeconds=17, harnessSha256="7"*64, sourceMaterialsSha256="4"*64,
              targetMaterialsSha256="5"*64, sourceDigest="a"*64, targetDigest="a"*64,
              v33Sha256="3"*64, v33Checksum=33)
+DRAIN_B = dict(DRAIN, sourceMaterialsSha256=DRAIN["targetMaterialsSha256"],
+               targetMaterialsSha256="6"*64, targetDigest="b"*64)
 V33_PIN = dict(name="V33__discovery_frame.sql", sha256=DRAIN["v33Sha256"])
 
 
@@ -1755,23 +1757,106 @@ class RoundTrip(unittest.TestCase):
                                                  "V26__semantic_review_batch.sql"],
                         source_sequence=36)
 
-    def test_discovery_calculator_uses_only_admitted_image_and_discovery_inputs(self):
-        image = "sha256:" + "3"*64
-        config = dict(WorkingDir="/app", Env=["OUF_SEM_DB_USER=excluded", "OUF_DISCOVERY_WORKER_FRAME_ID=reviewed"])
-        with tempfile.TemporaryDirectory() as folder, patch.object(subprocess, "run") as run:
-            jar = Path(folder) / "calc.jar"
+    def discovery_frame(self, root):
+        config = dict(Image="sha256:" + "3"*64, WorkingDir="/app", User="222:333",
+                      Env=["OUF_SEM_DB_USER=private", "SPRING_PROFILES_ACTIVE=prod", "SITE_FRAME=siteA",
+                           "JDK_JAVA_OPTIONS=@/run/launch.args", "ANY=a=b\nsecond", "EMPTY="])
+        files = {"app/application-prod.properties": b"ouf.semantic.discovery-worker.frame-id=diverso",
+                 "run/launch.args": b"-Douf.semantic.discovery-worker.frame-id=${SITE_FRAME:fallback}",
+                 "misc/nested/any": b"arbitrary"}
+        for name, data in files.items():
+            (root / name).parent.mkdir(parents=True)
+            (root / name).write_bytes(data)
+        mounts = [dict(Type="bind", Source=str(root / name), Destination="/" + name,
+                       Propagation="rprivate", RW=False, Mode="ro")
+                  for name in ("app/application-prod.properties", "run/launch.args", "misc")]
+        row_rules.check_row_channel("JDK_JAVA_OPTIONS", "@/run/launch.args", mounts, mandate.need)
+        return config, mounts, files
+
+    def test_discovery_calculator_compares_complete_docker_frame_before_start(self):
+        d, cid = pipeline.discovery, "c"*64
+        with tempfile.TemporaryDirectory() as folder, patch.object(d, "Docker") as docker, \
+                patch.object(subprocess, "run") as run:
+            root = Path(folder).resolve()
+            jar = root / "calc.jar"
+            jar.write_bytes(b"harness")
+            config, mounts, _ = self.discovery_frame(root)
+            mounts[-1].update(RW=True, Mode="rw")
+            engine = docker.return_value
+            engine.api.return_value = dict(Id=cid)
+            original = copy.deepcopy((config, mounts))
+
+            def inspect(identity):
+                self.assertEqual(identity, cid)
+                request = copy.deepcopy(engine.api.call_args.args[2])
+                host = request.pop("HostConfig")
+                self.assertEqual({k: v for k, v in request.items() if k not in ("Entrypoint", "Cmd")}, config)
+                self.assertEqual(host, dict(NetworkMode="none", ReadonlyRootfs=True, CapDrop=["ALL"],
+                    SecurityOpt=["no-new-privileges"], LogConfig={"Type": "none"}, Mounts=[
+                        dict(Type="bind", Source=m["Source"], Target=m["Destination"], ReadOnly=True,
+                             BindOptions={"Propagation": "rprivate"}) for m in sorted(mounts, key=lambda x: x["Destination"])]
+                        + [dict(Type="bind", Source=str(jar), Target="/" + d.HARNESS, ReadOnly=True)]))
+                doc = dict(Id=cid, Image=config["Image"], Config=request, State=dict(Status="created"),
+                           HostConfig=dict(host, Privileged=False),
+                           Mounts=[dict(Type="bind", Source=m["Source"], Destination=m["Target"], Mode="",
+                                        RW=not m["ReadOnly"], Propagation="rprivate") for m in host["Mounts"]])
+                mutate(doc)
+                return doc
+
+            args = ("/engine", config["Image"], jar, config, mounts)
+            engine.inspect.side_effect = inspect
             run.return_value = SimpleNamespace(returncode=0, stdout=b"D144=" + b"a"*64 + b"\n")
-            self.assertEqual(pipeline.discovery.calculate(["docker"], image, jar, config, []), "a"*64)
-            args = run.call_args.args[0]
-            self.assertEqual(args[args.index("--network")+1], "none")
-            self.assertIn("--pull=never", args)
-            self.assertIn("--read-only", args)
-            self.assertIn(image, args)
-            self.assertNotIn("reviewed", " ".join(args))
-            self.assertEqual(run.call_args.kwargs["input"], b"OUF_DISCOVERY_WORKER_FRAME_ID=reviewed\n")
+            mutate = lambda doc: None
+            self.assertEqual(d.calculate(*args), "a"*64)
+            self.assertEqual(run.call_args.args[0], ["/usr/bin/docker", "--host", "unix:///engine", "start", "-a", cid])
+            self.assertEqual(original, (config, mounts))
             run.return_value.stdout *= 2
             with self.assertRaises(mandate.Held):
-                pipeline.discovery.calculate(["docker"], image, jar, config, [])
+                d.calculate(*args)
+            run.reset_mock()
+            for mutate in (lambda doc: doc["Config"]["Env"].pop(2),
+                           lambda doc: doc["Config"]["Env"].append("UNREVIEWED=value"),
+                           lambda doc: doc["Config"].update(User="0"),
+                           lambda doc: doc["Config"].update(WorkingDir="/work"),
+                           lambda doc: doc["HostConfig"].update(NetworkMode="default"),
+                           lambda doc: doc["Mounts"].pop(0),
+                           lambda doc: doc["Mounts"][0].update(RW=True),
+                           lambda doc: doc["Mounts"][1].update(Source=str(jar)),
+                           lambda doc: doc["Mounts"].append(dict(doc["Mounts"][0]))):
+                with self.assertRaisesRegex(mandate.Held, "CALCULATION_HELD"):
+                    d.calculate(*args)
+                engine.api.assert_called_with("DELETE", "/containers/" + cid + "?force=1&v=1")
+            run.assert_not_called()
+
+    def test_discovery_gate_rechecks_profile_argfile_and_arbitrary_inputs(self):
+        d = pipeline.discovery
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            config, mounts, files = self.discovery_frame(root)
+            image, pin = config["Image"], "7"*64
+            sha = d.materials(config, mounts, image, pin)
+            profile = dict(DRAIN, harnessSha256=pin, targetMaterialsSha256=sha)
+            plan = dict(rowModel=dict(targetImage=image, discoveryDrain=profile),
+                        discoveryCalculations=dict(target=dict(materialsSha256=sha)))
+            doc = dict(Id="cid", Image=image, Config=config, Mounts=mounts, State=dict(Pid=45))
+            view = root / "proc" / "45" / "root"
+            self.discovery_frame(view)
+            with patch.object(d, "Path", side_effect=lambda path: root / "proc" if path == "/proc" else Path(path)):
+                d.verify_materials(plan, "target", doc, "cid", pid=45)
+                for name, data in files.items():
+                    for location in (view, root):
+                        (location / name).write_bytes(b"changed")
+                        with self.assertRaisesRegex(mandate.Held, "MATERIALS_DRIFT"):
+                            d.verify_materials(plan, "target", doc, "cid", pid=45)
+                        (location / name).write_bytes(data)
+                for change in (dict(Env=config["Env"][:-2] + ["ANY=changed", "EMPTY="]),
+                               dict(User="0"), dict(WorkingDir="/work")):
+                    with self.assertRaisesRegex(mandate.Held, "MATERIALS_DRIFT"):
+                        d.verify_materials(plan, "target", dict(doc, Config=dict(config, **change)), "cid", pid=45)
+            for change in (dict(Mode="rw"), dict(RW=True), dict(Destination="/other"),
+                           dict(Source=str(view / "app/application-prod.properties"))):
+                with self.assertRaisesRegex(mandate.Held, "MATERIALS_DRIFT"):
+                    d.verify_materials(plan, "target", dict(doc, Mounts=[dict(mounts[0], **change), *mounts[1:]]), "cid")
 
     def test_discovery_rejects_wrong_calculation_and_material_drift_on_cid(self):
         d = pipeline.discovery
@@ -1783,22 +1868,34 @@ class RoundTrip(unittest.TestCase):
             tree.mkdir()
             leaf = tree / "ouf.semantic.discovery-worker.frame-id"
             leaf.write_bytes(b"one")
-            config = dict(WorkingDir="/app", Env=["SPRING_CONFIG_IMPORT=configtree:/settings/"])
+            config = dict(Image=image, WorkingDir="/app", User="10001:10001",
+                          Env=["SPRING_CONFIG_IMPORT=configtree:/settings/"])
             mounts = [dict(Source=str(tree), Destination="/settings", Type="bind", RW=False)]
             pin = hashlib.sha256(b"harness").hexdigest()
             sha = d.materials(config, mounts, image, pin)
-            profile = dict(DRAIN, harnessSha256=pin, sourceMaterialsSha256=sha, targetMaterialsSha256=sha)
-            model = dict(origin=45, targetImage=image, discoveryDrain=profile)
+            source = dict(config, Image="sha256:" + "4"*64)
+            prior = d.materials(source, mounts, source["Image"], pin)
+            self.assertNotEqual(prior, sha)
+            profile = dict(DRAIN, harnessSha256=pin, sourceMaterialsSha256=prior, targetMaterialsSha256=sha)
+            model = dict(origin=45, roles=STEP_A, sourceImage=source["Image"], targetImage=image, discoveryDrain=profile)
             doc = dict(Id="cid", Image=image, Config=config, Mounts=mounts, State=dict(Pid=45))
-            plan = dict(template=doc, request=config, rowModel=model, successorImage=dict(ci=ci))
+            plan = dict(template=dict(doc, Config=source), request=config, rowModel=model, successorImage=dict(ci=ci))
             cfg = dict(socket="fixture", semanticT2Base=dict(releases={"45": dict(site=dict(path=str(root/"site")))}))
             with patch.object(d, "row_bytes", return_value=b"harness"), patch.object(d, "calculate") as java:
+                drift = dict(config, Env=[*config["Env"], "ARBITRARY=other"])
+                changed = dict(profile, targetMaterialsSha256=d.materials(drift, mounts, image, pin))
+                with self.assertRaisesRegex(mandate.Held, "MATERIALS_DRIFT"):
+                    d.reviewed_calculations(cfg, dict(plan, rowModel=dict(model, discoveryDrain=changed), request=drift))
+                java.assert_not_called()
                 java.return_value = "b"*64
                 with self.assertRaisesRegex(mandate.Held, "CALCULATION_HELD"):
                     d.reviewed_calculations(cfg, plan)
                 java.return_value = "a"*64
                 plan["discoveryCalculations"] = d.reviewed_calculations(cfg, plan)
-                self.assertEqual(java.call_count, 2)  # equal A inputs share a single calculation
+                self.assertEqual([call.args[1] for call in java.call_args_list], [image]*3)
+                self.assertEqual(plan["discoveryCalculations"], {
+                    side: dict(materialsSha256=value, localConfigurationDigest="a"*64)
+                    for side, value in (("source", prior), ("target", sha))})
             d.verify_materials(plan, "target", doc, "cid")
             with self.assertRaisesRegex(mandate.Held, "MATERIALS_DRIFT"):
                 d.verify_materials(plan, "target", doc, "wrong")
@@ -3381,7 +3478,7 @@ class RoundTrip(unittest.TestCase):
                                                        for k in ("ENABLED", "REMOTE_ENABLED", "V2_ENABLED")])
                         target["Config"]["Env"].extend(["OUF_ONTOPIA_MIRROR_ENABLED=true",
                             "OUF_ONTOPIA_SNAPSHOT_DIRECTORY=/fixture/snapshot", "OUF_ONTOPIA_MANIFEST_SHA256="+mirror["manifestSha256"]])
-                        model.update(roles=STEP_B, discoveryDrain=dict(DRAIN, targetDigest="b"*64, targetMaterialsSha256="6"*64), origin=46, forward=47, after=on, ontopia=mirror, sourceCiSha256=model["ciSha256"],
+                        model.update(roles=STEP_B, discoveryDrain=dict(DRAIN_B), origin=46, forward=47, after=on, ontopia=mirror, sourceCiSha256=model["ciSha256"],
                             sourceArchiveSha256="b"*64, targetSha256=semantic.semantic_configuration(target), **{"return": 48})
                         payload["supersedes"] = "8"*64
                         extra.update(closedA={"path": str(baseline / "closed-forward")})

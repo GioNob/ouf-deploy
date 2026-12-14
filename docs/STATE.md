@@ -2,7 +2,10 @@
 
 14 dicembre 2026 · Task 91. [D-144](design/SEMANTIC_ROW_MODEL_SWITCHES.md#stato-sql-e-digest-locale-d-144)
 sostituisce i controlli remoti di D-141 con due letture SQL V33 e il
-calcolo isolato con #88. Solo verifica offline. Restano D-080 hosted
+calcolo isolato con #88. Dopo la review A2 confronta tutto l'ENV e tutti
+i mount prima dello START del calcolatore e ricontrolla i contenuti sul
+CID entrante. I pin dei materiali distinguono le immagini anche in A.
+Solo verifica offline. Restano D-080 hosted
 88a/88b con confronto HTTP e ritorno urgente, qualifica PostgreSQL della
 transazione A2, pin del JAR e materiali del sito, rigenerazione e
 riqualifica del kit 46. Nessun cambio sul sito.

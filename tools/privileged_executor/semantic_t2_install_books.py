@@ -95,7 +95,7 @@ def row_commitment(model, check):
     drain = model.get("discoveryDrain")
     drain_profile(drain, check)
     check((drain["sourceDigest"] != drain["targetDigest"]) == activate
-          and (drain["sourceMaterialsSha256"] != drain["targetMaterialsSha256"]) == activate, ROW_DRIFT)
+          and drain["sourceMaterialsSha256"] != drain["targetMaterialsSha256"], ROW_DRIFT)
     if activate:
         mirror_binding(model.get("ontopia"), check)
     hashes = ROW_HASHES | {"qualificationSha256"}

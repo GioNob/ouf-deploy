@@ -127,7 +127,10 @@ due osservazioni, anche quando il digest locale cambia.
   senza default, `v33Checksum` il CRC32 Flyway con segno. Sono SHA-256
   esadecimali minuscoli non nulli `v33Sha256`, `harnessSha256`,
   `sourceDigest`, `targetDigest`, `sourceMaterialsSha256` e
-  `targetMaterialsSha256`. I due lati coincidono in A e differiscono in B.
+  `targetMaterialsSha256`. I digest Java coincidono in A e differiscono
+  in B. I pin dei materiali sono distinti in entrambi i passi. In A cambia
+  solo l'immagine del lato, da #85 a #88. A2 verifica che sostituendo
+  unicamente questo ID nel frame sorgente si ottenga il pin destinazione.
   In ritorno si invertono. Il lato uscente di B eredita digest, materiali
   e harness del lato entrante di A. Rigenerare profilo, book, pin e
   rapporti del kit 46. I vecchi profili e le prove con un solo digest
@@ -146,35 +149,48 @@ due osservazioni, anche quando il digest locale cambia.
 2. Ricavare i pin del sito sul nodo dai materiali revisionati prima di
    approvare il piano. Usare [`materials` e `calculate`](../../tools/privileged_executor/semantic_discovery_drain.py)
    sul Config firmato e sulla proiezione CREATE, con gli stessi mount,
-   l'ID Docker completo del candidato e il JAR verificato. Il primo
-   calcola SHA-256 del JSON canonico A2 con immagine, pin JAR, ENV ordinato
-   come nel frame, directory di lavoro, bind dichiarati e impronte ricorsive
-   dei canali letti. Il secondo esegue il codice #88. Approvare solo gli
+   l'ID Docker completo di ciascun lato e il JAR verificato. `materials`
+   calcola SHA-256 del JSON canonico A2 con immagine del lato, pin JAR,
+   lista ENV completa in ordine, utente, directory di lavoro e tutti i
+   record Mounts ordinati per destinazione, inclusi origine, tipo, modo
+   e RW. Per ogni sorgente l'impronta comprende modo, UID, GID e SHA-256
+   dei byte per i file, dei nomi e delle impronte dei figli per gli alberi.
+   `calculate` esegue sempre il codice #88. Approvare solo gli
    hash aggregati. Nessun valore privato nei rapporti. Il riferimento
    `52e4c639…` appartiene alla sola fixture.
 3. Al piano, dopo ammissione dell'immagine PR #88 (`2f3c3a81`), A2
-   ripete il calcolo in un container temporaneo per ogni insieme distinto
-   di materiali, con `--pull=never --network none --read-only`, senza
-   capability, sul socket configurato. `PropertiesLauncher` carica JAR,
+   ripete il calcolo per ogni lato. Invia la CREATE all'Engine locale
+   via socket con l'ID esatto, senza pull. `PropertiesLauncher` carica JAR,
    build-info, application.yml e dipendenze originali. Spring risolve
    frame-id, policy, capacità, recovery, Jackson 2, entrambi i provider e
    il verificatore di origine. Il costruttore completo di `DiscoveryService`
    calcola il digest. Il servizio rimane fuori dal ciclo di vita Spring,
    senza inizializzazione frame, datasource, worker o traffico applicativo.
-4. Si trasferiscono tramite stdin le famiglie ENV discovery, provider,
-   Jackson e profili, insieme ai canali Spring e JVM ammessi. Si montano
-   in sola lettura agli stessi percorsi il configtree, l'argfile e lo
-   snapshot OntoPiA se abilitato. Il file aggiuntivo della fixture è solo
-   per D-080. I controlli R3 sui nomi restano separati. La verifica D-144
-   legge anche i byte per vincolarli, rifiuta link e file speciali ed
-   esclude i mount estranei. Conservare riferimenti letterali e qualificare
-   i canali effettivi sul sito. I riferimenti alle credenziali del gateway
-   contribuiscono all'identità senza chiamare il provider.
+4. Prima dello START, A2 confronta l'inspect del calcolatore con il frame
+   di configurazione. Il JSON della CREATE conserva ogni voce di `Config.Env`,
+   anche multilinea, e ogni mount. Nessuna selezione per nome di variabile,
+   profilo, estensione o destinazione. L'argfile indicato da `JDK_JAVA_OPTIONS`
+   è coperto sia dall'ENV sia dai byte del mount. Le regole di ammissione
+   R3 restano separate. Percorsi ambigui, mount sovrapposti, JAR coperti,
+   link, socket, file speciali e materiali illeggibili fermano il piano.
+
+   | Differenza ammessa nel calcolatore | Motivo |
+   |---|---|
+   | Rete `none`, nessun datasource, worker o servizio esterno | Isolamento del calcolo |
+   | Radice e ogni mount in sola lettura, nessuna capability, privilegi non elevabili | Impedire scritture e privilegi aggiuntivi |
+   | Entrypoint e comando Java con il solo bind aggiuntivo del JAR verificato | Invocare il costruttore #88 fuori dal bootstrap applicativo |
+   | Logging Docker disabilitato, output letto in memoria | Evitare persistenza di valori e messaggi della JVM |
+
+   D-080 fornisce il frame A da `application-prod.properties` con profilo
+   attivo e il frame B da un argfile con `${SITE_FRAME:fallback}`. La prova
+   hosted confronta il digest col GET dello stesso CID e conserva il pin
+   storico di A. La fixture legge anche i file root del gruppo 10001.
 5. Confrontare impronte prima e dopo il calcolo e risultato con i pin
    della review. Il piano impegna `discoveryCalculations` per entrambi i
    lati. Il ritorno usa il piano approvato dell'andata. Prima dello stop
    si ricontrollano i materiali uscenti. Al gate, sotto la scadenza di
-   ingress, confrontare ID, immagine del lato, PID, ENV, mount e byte
+   ingress, confrontare ID, immagine del lato, PID, ENV, utente, directory
+   di lavoro e tutti i mount con i rispettivi byte
    attraverso la radice del processo entrante, anche per un bind rimasto
    su un inode precedente. Una divergenza blocca l'attivazione. La scrittura
    del digest nel DB non fornisce alcuna prova del calcolo.

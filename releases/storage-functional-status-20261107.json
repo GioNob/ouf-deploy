@@ -26,6 +26,8 @@
     "statusSource": "ouf_sem.discovery_drain_status",
     "calculator": "tools/semantic_discovery_digest/DiscoveryDigest.java",
     "digestEvidence": ["databaseConfigurationDigest", "localConfigurationDigest", "materialsSha256"],
+    "materialInputs": ["sideImage", "harnessSha256", "completeEnv", "user", "workingDir", "allMountsAndRecursiveContents"],
+    "calculatorFrameCheck": "inspectBeforeStart",
     "drainedChecks": ["beforeStop", "beforeWorkerAdmissionSameGeneration"],
     "quietConfirmation": {
       "owner": "A2",
