@@ -101,7 +101,13 @@ Ogni apply richiede `--plan-sha256 <digest>` e la propria review privata
 `ouf.site-pki-review.v1` secondo 09. Ripetere il piano per la fase successiva.
 L'azione è determinata dal journal.
 
-1. `issue` richiede la review di firma. Prepara e rilegge l'intero lotto
+Prima di procedere, A2 rilegge la catena e i sigilli del passo 10, confronta
+reti, endpoint e osservatori e ripete DNS e TCP dai namespace sorgente
+autorizzati. Le porte dei servizi possono essere già in ascolto.
+
+1. `issue` richiede la review di firma. Registra l'impronta SHA-256 di ogni
+   risposta PEM prima della verifica della coppia e l'identità delle
+   directory e dei file prima della rilettura. Prepara e rilegge l'intero lotto
    in `.pki-pending` e vincola l'identità della generazione nel journal.
 2. `install` pubblica con un unico rename Linux senza sostituzione in
    `pki` sotto la radice dichiarata. Entrambe le fasi restano ISOLATED.
@@ -118,11 +124,25 @@ L'azione è determinata dal journal.
    nel container, dei mount e del GET S3 resta al collaudo del servizio.
    Un nuovo passaggio rilegge file e sonde e rinvia alla ricevuta valida.
 
+Ogni ricevuta, anche `UNCERTAIN`, ha un sigillo root 0600 indipendente
+`<root>-site-pki-<tentativo a 8 cifre>.closed.json` accanto alla radice
+di A2. Se manca una delle due parti o il digest diverge, la ripresa si ferma.
 Dopo un'interruzione conservare tutti i parziali. Usare
 `--resume-plan-sha256 <digest originale>` per il piano di ripresa e la
 relativa applicazione con nuova review. Una pubblicazione già osservata
 viene solo riconciliata. Senza prova della firma completata o con materiale
 estraneo serve riconciliazione del custode. Non ripetere una firma incerta.
+
+Se il lotto completo supera i controlli PKI ma la sua identità riletta
+diverge da quella restituita, il custode deve depositare nel journal
+`a2-reconcile-<intentSha256>.json` root 0600 prima della nuova review.
+Il documento C4 contiene `contract=ouf.site-pki-reconciliation.v1`,
+`decision=ACCEPT_OBSERVED`, `hostId`, `planSha256` originale, `effect`
+con entrambe le identità come in `lastEffect` e `receiptSha256` della
+ricevuta incerta (null se la chiusura non è mai avvenuta). La decisione
+entra nel piano di ripresa. Restano obbligatori il sigillo di staging,
+la corrispondenza esatta alla pubblicazione e tutti i controlli TLS.
+
 Il rinnovo successivo mantiene il proprio profilo, le verifiche di
 predecessore e il proprio processo di rotazione.
 

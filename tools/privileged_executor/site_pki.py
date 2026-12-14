@@ -146,13 +146,17 @@ def desired(site, ci, host):
                      "caRef": pki["caRef"], "renewBeforeDays": pki["renewBeforeDays"]}
 
 
+def identity(info):
+    return [info.st_dev, info.st_ino]
+
+
 def metadata(path, mode, owner=(0, 0), kind=stat.S_ISREG):
     info = path.lstat()
     require(kind(info.st_mode) and stat.S_IMODE(info.st_mode) == mode
             and (info.st_uid, info.st_gid) == tuple(owner)
             and (kind == stat.S_ISDIR or info.st_nlink == 1)
             and (kind != stat.S_ISREG or 0 < info.st_size <= 65536), CUSTODY)
-    return [info.st_dev, info.st_ino]
+    return identity(info)
 
 
 def write_file(path, data):
@@ -244,7 +248,7 @@ class Material:
                 + timedelta(days=self.spec["renewBeforeDays"]), TLS)
         return fingerprint
 
-    def sign(self, path, key, plan):
+    def sign(self, path, key, plan, record):
         row = self.spec["servers"][key]
         private = path / "server.key"
         ssl = self.book.common.ssl
@@ -262,29 +266,35 @@ class Material:
         request = {"contract": "ouf.site-pki-csr.v1", "caRef": self.spec["caRef"], "endpointId": key,
                    "csr": csr.decode("ascii"), "leafDays": self.policy["leafDays"],
                    **{k: plan[k] for k in ("installationId", "revision", "hostId", "planSha256")}}
-        write_file(path / "server.pem", issuer(self.signer, request))
+        reply = issuer(self.signer, request)
+        record(key, bootstrap.sha(reply))
+        write_file(path / "server.pem", reply)
 
-    def issue(self, plan):
+    def issue(self, plan, record):
         self.stage.mkdir(mode=0o700)
+        identities = [identity(self.stage.lstat())]
         for role, key, owner, names in files(self.spec):
             path = folder(self.stage, role, key)
             path.mkdir(mode=0o700)
+            identities.append(identity(path.lstat()))
             write_file(path / "ca.pem", self.ca.read_bytes())
             if role == "server":
-                self.sign(path, key, plan)
+                self.sign(path, key, plan, record)
                 self.check_pair(path, key)
             elif "trust.p12" in names:
                 self.keytool(path / "trust.p12", "-importcert", "-noprompt", "-alias", "site",
                              "-file", path / "ca.pem")
-            for name in names:
+            for name in sorted(names):
                 with (path / name).open("r+b") as stream:
                     fd = stream.fileno()
+                    identities.append(identity(os.fstat(fd)))
                     os.fchown(fd, *owner)
                     os.fchmod(fd, 0o600 if role == "server" else 0o400)
                     os.fsync(fd)
             self.inst.sync_dir(path)
         self.inst.sync_dir(self.stage)
         self.inst.sync_dir(self.base)
+        return digest(identities)
 
     def read(self):
         present = []
@@ -312,6 +322,7 @@ class Material:
             row = {"caSha256": ca}
             if role == "server":
                 row["leafSha256"] = self.check_pair(path, key)
+                row["pemSha256"] = self.book.common.sha(path / "server.pem")
             elif "trust.p12" in names:
                 store = path / "trust.p12"
                 listed = self.book.stores.listed(self.keytool(store, "-list", "-rfc"))
@@ -348,7 +359,7 @@ class Material:
         return results
 
 
-def network_proof(journal, pins, spec, adapter, used):
+def network_proof(root, journal, pins, spec, adapter, used):
     """Replay 10's journal. Services may now occupy their planned ports."""
     results = sorted(journal.glob("site-networks-*.result.json"))
     require(results, SCOPE)
@@ -357,16 +368,23 @@ def network_proof(journal, pins, spec, adapter, used):
     before = promotion.record(networks.journal_path(journal, 1, "intent"), SCOPE)["plan"]["before"]
     state = {"inventorySha256": before["inventorySha256"], "resources": closed["resources"],
              "flows": closed["flows"], "pending": []}
-    _, ready = networks.history(journal, pins, spec, state, used, None)
+    _, ready = networks.history(root, journal, pins, spec, state, used, None)
     promotion.matches(ready, closed, SCOPE)
     live, observed = adapter.inventory(), {}
     frame, _ = networks.network_facts(spec, live, observed)
+    require(frame.keys() == spec["networks"].keys(), DRIFT)
+    for key, row in frame.items():
+        require(row["NetworkID"] == closed["networks"][key]["NetworkID"], DRIFT)
+    # Port availability belongs to step 10. The entire sealed endpoint frame,
+    # including the observer and its host-side veth, must still match.
+    _, pending = networks.check_consumers(dict(spec, listeners={}), live, frame, observed)
+    require(not pending, DRIFT)
+    flows, probes = networks.probe_flows(spec, adapter, live["interfaces"], frame, pending, observed)
+    require(all(p["status"] == "VERIFIED" for p in probes), DRIFT)
     for key, row in frame.items():
         observed["network:" + key].update(row)
-    require(frame.keys() == spec["networks"].keys(), DRIFT)
     promotion.matches(observed, {k: v for k, v in state["resources"].items()
-                                 if k.startswith("network:")}, DRIFT)
-    flows, _ = networks.probe_flows(spec, adapter, live["interfaces"])
+                                 if k.startswith(("network:", "observer:"))}, DRIFT)
     promotion.matches(flows, closed["flows"], DRIFT)
     return digest(closed), live["socket"]
 
@@ -377,9 +395,15 @@ def authorize(inst, args, source, cfg):
             and promotion.RESERVED[OP] == ("11", "certificate", ("networks",), ("plan", "apply", "sign")),
             SCOPE)
     prior = types.SimpleNamespace(**{**vars(args), "operation": networks.OP, "mode": "plan"})
-    journal, site, ci, path, pins, used = networks.authorize(inst, cfg, source, prior)
+    journal, site, ci, path, pins, used, observers = networks.authorize(inst, cfg, source, prior)
     net, spec = desired(site, ci, host)
-    proof, engine = network_proof(journal, pins, net, networks.Linux(path), used)
+    networks.bind_observers(net, observers)
+    try:
+        proof, engine = network_proof(inst.ROOT, journal, pins, net, networks.Linux(path), used)
+    except bootstrap.Invalid:
+        raise
+    except Exception:
+        raise bootstrap.Invalid(networks.INVENTORY, "$.networks.*") from None
     scope = {"operation": OP, "targetId": host}
     policy = promotion.record(journal / f"a2-mandate-{digest(scope)}.json", promotion.MANDATE)
     identity = promotion.identity(cfg, site, host)
@@ -430,7 +454,7 @@ def proposal(pins, action, before, inputs, attempt, previous, recovery):
     return bootstrap.bind_attempt(doc, attempt, previous)
 
 
-def receipt(intent, state, probes, status, finished, duration):
+def receipt(intent, state, probes, status, finished, duration, effect=None):
     plan = intent["plan"]
     result = {**{k: v for k, v in plan.items() if k not in ("inputs", "before", "protectedPhase")},
               **{k: intent["review"][k] for k in ("reviewRef", "runId", "runAttempt", "jobId")},
@@ -440,6 +464,8 @@ def receipt(intent, state, probes, status, finished, duration):
               "resources": state["resources"], "probes": probes, "artifacts": [], "migrations": []}
     if status == "UNCERTAIN":
         result["reasonCode"] = RECONCILE
+        if effect:
+            result["lastEffect"] = effect
     elif status == "ISOLATED":
         result["reasonCode"] = "PKI_PUBLICATION_PENDING" if plan["action"].endswith("issue") else "PKI_TLS_PENDING"
     return result
@@ -447,6 +473,34 @@ def receipt(intent, state, probes, status, finished, duration):
 
 def path_for(journal, attempt, kind):
     return journal / f"site-pki-{attempt:08d}.{kind}.json"
+
+
+def seal_path(root, attempt):
+    return root.with_name(f"{root.name}-site-pki-{attempt:08d}.closed.json")
+
+
+def close_result(inst, journal, attempt, result):
+    try:
+        bootstrap.append_record(inst, path_for(journal, attempt, "result"), result)
+        path = seal_path(inst.ROOT, attempt)
+        bootstrap.root_tree(path.parent)
+        seal = bootstrap.closure(attempt, digest(result))
+        write_file(path, canonical(seal))
+        inst.sync_dir(path.parent)
+        promotion.matches(promotion.record(path, RECONCILE), seal, RECONCILE)
+    except OSError:
+        raise bootstrap.Invalid(RECONCILE, "$.paths.journal") from None
+
+
+def issue_identity(state):
+    return {"identitySha256": state["identitySha256"],
+            "certificates": {k.partition(":")[2]: row["pemSha256"]
+                             for k, row in state["resources"].items() if k.startswith("server:")}}
+
+
+def check_decision(journal, decision):
+    path = journal / ("a2-reconcile-" + decision["effect"]["intentSha256"] + ".json")
+    promotion.matches(promotion.record(path, RECONCILE), decision, RECONCILE)
 
 
 def transition(action, before, after):
@@ -471,15 +525,15 @@ def verify_probes(spec, state, inputs, rows):
                                 "leafSha256": leaf, "status": "VERIFIED", "durationMs": row["durationMs"]}, TLS)
 
 
-def history(journal, pins, spec, state, used, resume):
+def history(root, journal, pins, spec, state, used, resume):
     """Each protected attempt has at most one effect. A lost close never authorizes a replay."""
-    pending = set(journal.glob("site-pki-*"))
+    pending = set(journal.glob("site-pki-*")) | set(root.parent.glob(root.name + "-site-pki-*"))
     previous, recovery, attempt, action = None, {}, 1, "issue"
     expected = {"location": "absent", "resources": {}}
     last = None
 
     def take(kind):
-        path = path_for(journal, attempt, kind)
+        path = seal_path(root, attempt) if kind == "closed" else path_for(journal, attempt, kind)
         require(path in pending, RECONCILE)
         pending.remove(path)
         return promotion.record(path, RECONCILE)
@@ -495,14 +549,36 @@ def history(journal, pins, spec, state, used, resume):
         used.update(promotion.review_keys(approval))
         started = bootstrap.utc_timestamp(intent["startedAt"])
         result = take("result") if path_for(journal, attempt, "result") in pending else None
+        if result is not None:
+            promotion.matches(take("closed"), bootstrap.closure(attempt, digest(result)), RECONCILE)
         following = path_for(journal, attempt + 1, "intent")
         after = (promotion.record(following, RECONCILE)["plan"]["before"]
                  if following in pending else state)
         transition(action, expected, after)
+        effect = decision = None
         if action == "issue":
             # Unknown or partially signed staging trees cannot be adopted.
             promotion.matches(take("sealed"), {"intentSha256": digest(intent),
                                                "readbackSha256": digest(after)}, RECONCILE)
+            certificates = {}
+            for key in spec["servers"]:
+                marker = take("signed-" + digest(key))
+                certificates[key] = marker["pemSha256"]
+                promotion.matches(marker, {"intentSha256": digest(intent), "endpointId": key,
+                                           "pemSha256": certificates[key]}, RECONCILE)
+            response = take("returned")
+            returned = response["returned"]
+            promotion.matches(response, {"intentSha256": digest(intent), "action": action,
+                                         "returned": {"identitySha256": returned["identitySha256"],
+                                                      "certificates": certificates}}, RECONCILE)
+            observed = issue_identity(after)
+            effect = {**response, "observed": observed}
+            if canonical(returned) != canonical(observed):
+                require(result is None or result["status"] == "UNCERTAIN", RECONCILE)
+                decision = {"contract": "ouf.site-pki-reconciliation.v1", "decision": "ACCEPT_OBSERVED",
+                            "hostId": pins["hostId"], "planSha256": plan["planSha256"],
+                            "effect": effect, "receiptSha256": digest(result) if result else None}
+                check_decision(journal, decision)
         if result is not None:
             duration = result["durationMs"]
             require(type(duration) is int and duration >= 0
@@ -513,11 +589,15 @@ def history(journal, pins, spec, state, used, resume):
             if status == "READY":
                 verify_probes(spec, after, plan["inputs"], probes)
             promotion.matches(result, receipt(intent, expected if uncertain else after, probes,
-                                              status, result["finishedAt"], duration), RECONCILE)
+                                              status, result["finishedAt"], duration, effect), RECONCILE)
             previous = digest(result)
+        else:
+            previous = None
         if result is None or result["status"] == "UNCERTAIN":
             recovery = {"resume_plan": recovery.get("resume_plan", plan["planSha256"]),
                         "previousIntentSha256": digest(intent)}
+            if decision:
+                recovery["reconciliation"] = decision
             if action != "verify":
                 action = "reconcile-" + action.removeprefix("reconcile-")
         else:
@@ -543,7 +623,7 @@ def execute(inst, args, source, cfg, book):
     base = material.inputs("inspect")
     state = material.read()
     action, attempt, previous, recovery, last = history(
-        journal, pins, spec, state, used, args.resume_plan_sha256)
+        inst.ROOT, journal, pins, spec, state, used, args.resume_plan_sha256)
     retry = last and args.mode == "apply" and args.plan_sha256 == last["planSha256"] and not recovery
     if args.resume_plan_sha256 and not recovery:
         require(retry or action == "ready", RECONCILE)
@@ -571,6 +651,8 @@ def execute(inst, args, source, cfg, book):
         promotion.matches(material.inputs(action), inputs, DRIFT)
         promotion.matches(material.read(), expected, DRIFT)
         promotion.matches(reviewed(journal, plan, used), review, REVIEW)
+        if "reconciliation" in plan:
+            check_decision(journal, plan["reconciliation"])
         promotion.matches(authorize(inst, args, source, cfg)[1], pins, DRIFT)
 
     verify(state)
@@ -578,34 +660,53 @@ def execute(inst, args, source, cfg, book):
     started = datetime.now(timezone.utc)
     intent = {"plan": plan, "review": review, "startedAt": started.isoformat()}
     bootstrap.append_record(inst, path_for(journal, attempt, "intent"), intent)
+    certificates = {}
+
+    def signed(key, fingerprint):
+        marker = {"intentSha256": digest(intent), "endpointId": key, "pemSha256": fingerprint}
+        bootstrap.append_record(inst, path_for(journal, attempt, "signed-" + digest(key)), marker)
+        certificates[key] = fingerprint
+
+    effect = None
     try:
         verify(state)
         probes = []
         if action == "issue":
-            material.issue(plan)
+            created = material.issue(plan, signed)
+            response = {"intentSha256": digest(intent), "action": action,
+                        "returned": {"identitySha256": created, "certificates": certificates}}
+            effect = {**response, "observed": None}
+            bootstrap.append_record(inst, path_for(journal, attempt, "returned"), response)
         elif action == "install":
             material.install()
         elif action == "verify":
             probes = material.probe(state, inputs)
             verify_probes(spec, state, inputs, probes)
         after = material.read()
+        if effect:
+            effect["observed"] = issue_identity(after)
         transition(action, state, after)
         verify(after)
         promotion.matches(promotion.record(path_for(journal, attempt, "intent"), RECONCILE), intent, RECONCILE)
         if action == "issue":
             bootstrap.append_record(inst, path_for(journal, attempt, "sealed"),
                                     {"intentSha256": digest(intent), "readbackSha256": digest(after)})
+            promotion.matches(effect["observed"], effect["returned"], RECONCILE)
+        history(inst.ROOT, journal, pins, spec, after, set(), plan.get("resume_plan", plan["planSha256"]))
         status = "READY" if action == "verify" else "ISOLATED"
     except Exception:
+        if certificates and effect is None:
+            effect = {"intentSha256": digest(intent), "action": action,
+                      "returned": {"certificates": certificates}, "observed": None}
         result = receipt(intent, state, [], "UNCERTAIN", datetime.now(timezone.utc).isoformat(),
-                         (time.monotonic_ns() - clock) // 1_000_000)
-        bootstrap.append_record(inst, path_for(journal, attempt, "result"), result)
+                         (time.monotonic_ns() - clock) // 1_000_000, effect)
+        close_result(inst, journal, attempt, result)
         raise bootstrap.Invalid(RECONCILE, "$.paths.journal") from None
     finished = datetime.now(timezone.utc)
     require(finished >= started, RECONCILE)
     result = receipt(intent, after, probes, status, finished.isoformat(),
                      (time.monotonic_ns() - clock) // 1_000_000)
-    bootstrap.append_record(inst, path_for(journal, attempt, "result"), result)
+    close_result(inst, journal, attempt, result)
     return result
 
 

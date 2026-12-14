@@ -106,13 +106,17 @@ class SimulatedMaterial:
     def read(self):
         return deepcopy(self.state)
 
-    def issue(self, plan):
+    def issue(self, plan, record):
         self.events.append("issue")
+        for key in self.spec["servers"]:
+            record(key, sha("pem:" + key))
         if self.failure == "issue":
             raise OSError("SYNTHETIC_PRIVATE_INPUT")
         self.state = {"location": "staged", "identitySha256": sha("inode"),
-                      "resources": {"server:" + k: {"leafSha256": sha(k), "caSha256": self.ca}
+                      "resources": {"server:" + k: {"leafSha256": sha(k), "caSha256": self.ca,
+                                                     "pemSha256": sha("pem:" + k)}
                                     for k in self.spec["servers"]}}
+        return sha("other" if self.failure == "conflict" else "inode")
 
     def install(self):
         self.events.append("install")
@@ -154,6 +158,7 @@ class Governed(unittest.TestCase):
         def execute(source, namespace):
             original(source, namespace)
             if namespace["__name__"] == "a2_site_pki":
+                self.invalid = namespace["bootstrap"].Invalid
                 def factory(inst, journal, spec, policy, book):
                     self.machine.spec = spec
                     return self.machine
@@ -241,6 +246,84 @@ class Governed(unittest.TestCase):
         net["Id"] = sha("other")
         with self.assertRaisesRegex(ValueError, pki.DRIFT):
             self.cli(plan)
+        self.assertFalse(self.machine.events)
+
+    def test_network_seal_and_source_namespace_are_mandatory(self):
+        machine = self.prior.machine
+        machine.live["ports"] = list(machine.spec["listeners"].values())
+        network, observer = next(iter(machine.spec["dnsObservers"].items()))
+        with patch.object(machine, "probe_network", wraps=machine.probe_network) as probe:
+            plan = self.cli()
+            probe.assert_called_once_with(machine.spec["peers"]["db"], network,
+                                          machine.live["networks"][network]["Id"], observer)
+        self.approve(plan)
+        def unreachable(*args):
+            raise self.invalid("FLOW_ROUTE", "$.networks.*.flows")
+
+        with patch.object(machine, "probe_network", side_effect=unreachable):
+            with self.assertRaisesRegex(ValueError, "FLOW_ROUTE"):
+                self.cli(plan)
+        seal = prior.owner.seal_path(self.f.inst.ROOT, 1)
+        seal.rename(seal.with_name("saved"))
+        with self.assertRaisesRegex(ValueError, prior.owner.RECONCILE):
+            self.cli(plan)
+        self.assertFalse(self.machine.events)
+
+    def test_independent_seals_protect_every_receipt_and_missing_tail(self):
+        for action in ("issue", "install", "verify"):
+            result = self.step(action)
+            attempt = result["attempt"]
+            seal = pki.seal_path(self.f.inst.ROOT, attempt)
+            self.assertNotEqual(seal.parent, self.journal)
+            self.assertEqual(json.loads(seal.read_bytes()), prior.bootstrap.closure(attempt, sha(result)))
+            path = pki.path_for(self.journal, attempt, "result")
+            self.prior.write(path.name, dict(result, durationMs=result["durationMs"] + 1))
+            with self.assertRaisesRegex(ValueError, pki.RECONCILE):
+                self.cli()
+            self.prior.write(path.name, result)
+            saved = seal.with_name("saved")
+            seal.rename(saved)
+            with self.assertRaisesRegex(ValueError, pki.RECONCILE):
+                self.cli()
+            saved.rename(seal)
+        for entry in self.journal.glob("site-pki-00000003.*"):
+            entry.rename(entry.with_name("saved-" + entry.name))
+        with self.assertRaisesRegex(ValueError, pki.RECONCILE):
+            self.cli()
+        self.assertEqual(self.machine.events, ["issue", "install", "verify"])
+
+    def test_conflicting_issue_requires_bound_decision_then_new_review(self):
+        plan = self.cli()
+        self.approve(plan)
+        self.machine.failure = "conflict"
+        with self.assertRaisesRegex(ValueError, pki.RECONCILE):
+            self.cli(plan)
+        result = json.loads(pki.path_for(self.journal, 1, "result").read_bytes())
+        self.assertEqual(result["status"], "UNCERTAIN")
+        seal = pki.seal_path(self.f.inst.ROOT, 1)
+        self.assertEqual(json.loads(seal.read_bytes()), prior.bootstrap.closure(1, sha(result)))
+        effect = result["lastEffect"]
+        self.assertEqual(effect["returned"]["identitySha256"], sha("other"))
+        self.assertEqual(effect["observed"]["identitySha256"], sha("inode"))
+        old = plan["planSha256"]
+        name = "a2-reconcile-" + result["intentSha256"] + ".json"
+        decision = {"contract": "ouf.site-pki-reconciliation.v1", "decision": "ACCEPT_OBSERVED",
+                    "hostId": "core", "planSha256": old, "effect": effect, "receiptSha256": sha(result)}
+        with self.assertRaisesRegex(ValueError, pki.RECONCILE):
+            self.cli(resume=old)
+        self.prior.write(name, dict(decision, receiptSha256=sha("wrong")))
+        with self.assertRaisesRegex(ValueError, pki.RECONCILE):
+            self.cli(resume=old)
+        self.prior.write(name, decision)
+        resume = self.cli(resume=old)
+        self.assertEqual(resume["reconciliation"], decision)
+        with self.assertRaisesRegex(ValueError, pki.REVIEW):
+            self.cli(resume, old)
+        self.approve(resume)
+        self.assertEqual(self.cli(resume, old)["status"], "ISOLATED")
+        self.step("install")
+        self.assertEqual(self.step("verify")["status"], "READY")
+        self.assertEqual(self.machine.events, ["issue", "install", "verify"])
 
     def test_pet_authorization_033_review_custody_and_redaction(self):
         plan = self.cli()
@@ -252,6 +335,11 @@ class Governed(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, pki.RECONCILE) as exc:
             self.cli(plan)
         self.assertNotIn("SYNTHETIC_PRIVATE_INPUT", str(exc.exception))
+        result = json.loads(pki.path_for(self.journal, 1, "result").read_bytes())
+        for key in self.machine.spec["servers"]:
+            marker = pki.path_for(self.journal, 1, "signed-" + sha(key))
+            self.assertEqual(json.loads(marker.read_bytes())["pemSha256"], sha("pem:" + key))
+            self.assertEqual(result["lastEffect"]["returned"]["certificates"][key], sha("pem:" + key))
         for path in self.journal.glob("site-pki-*"):
             self.assertNotIn(b"SYNTHETIC_PRIVATE_INPUT", path.read_bytes())
         with self.assertRaisesRegex(ValueError, pki.RECONCILE):
@@ -281,6 +369,28 @@ class Governed(unittest.TestCase):
         self.assertEqual(self.machine.events, ["issue", "install", "verify"])
 
     def test_lost_sign_result_reconciles_only_a_sealed_tree(self):
+        plan = self.lose_sign_result()
+        self.step("reconcile-issue", plan["planSha256"])
+        self.step("install")
+        self.assertEqual(self.machine.events, ["issue", "install"])
+
+    def test_lost_result_does_not_hide_conflicting_identity(self):
+        self.machine.failure = "conflict"
+        self.lose_sign_result()
+        intent = json.loads(pki.path_for(self.journal, 1, "intent").read_bytes())
+        old = intent["plan"]["planSha256"]
+        response = json.loads(pki.path_for(self.journal, 1, "returned").read_bytes())
+        self.assertEqual(response["returned"]["identitySha256"], sha("other"))
+        with self.assertRaisesRegex(ValueError, pki.RECONCILE):
+            self.cli(resume=old)
+        decision = {"contract": "ouf.site-pki-reconciliation.v1", "decision": "ACCEPT_OBSERVED",
+                    "hostId": "core", "planSha256": old, "receiptSha256": None,
+                    "effect": {**response, "observed": pki.issue_identity(self.machine.state)}}
+        self.prior.write("a2-reconcile-" + sha(intent) + ".json", decision)
+        self.step("reconcile-issue", old)
+        self.assertEqual(self.machine.events, ["issue"])
+
+    def lose_sign_result(self):
         plan = self.cli()
         self.approve(plan)
         original = Path.open
@@ -290,11 +400,11 @@ class Governed(unittest.TestCase):
                 raise OSError()
             return original(path, *args, **kwargs)
 
-        with patch.object(Path, "open", lose_close), self.assertRaises(ValueError):
+        with patch.object(Path, "open", lose_close), self.assertRaisesRegex(ValueError, pki.RECONCILE):
             self.cli(plan)
-        self.step("reconcile-issue", plan["planSha256"])
-        self.step("install")
-        self.assertEqual(self.machine.events, ["issue", "install"])
+        self.assertFalse(pki.path_for(self.journal, 1, "result").exists())
+        self.assertFalse(pki.seal_path(self.f.inst.ROOT, 1).exists())
+        return plan
 
     def test_bad_peer_never_ready_and_requires_reviewed_reprobe(self):
         self.step("issue")
@@ -401,8 +511,10 @@ class Native(unittest.TestCase):
         self.enterContext(patch.object(pki, "issuer", self.sign))
         if os.name == "nt":
             self.enterContext(patch.object(os, "fchmod", create=True))
-        self.material.sign(self.pair, "gateway", self.plan)
+        self.signatures = {}
+        self.material.sign(self.pair, "gateway", self.plan, self.signatures.__setitem__)
         self.leaf = self.pair / "server.pem"
+        self.assertEqual(self.signatures["gateway"], prior.bootstrap.sha(self.leaf.read_bytes()))
 
     def sign(self, path, request, days=15, usage="serverAuth", names=None):
         self.assertEqual(request["caRef"], self.spec["caRef"])
@@ -502,8 +614,10 @@ class Native(unittest.TestCase):
         if os.name == "nt":
             self.enterContext(patch.object(os, "fchown", create=True))
             self.enterContext(patch.object(pki, "publish", lambda a, b: a.rename(b)))
-        self.material.issue(self.plan)
+        created = self.material.issue(self.plan, self.signatures.__setitem__)
         staged = self.material.read()
+        self.assertEqual(pki.issue_identity(staged), {"identitySha256": created,
+                                                       "certificates": self.signatures})
         private = pki.folder(self.material.stage, "server", "gateway") / "server.key"
         unsafe.add(private)
         with self.assertRaisesRegex(ValueError, pki.CUSTODY):
