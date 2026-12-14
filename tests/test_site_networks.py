@@ -46,6 +46,11 @@ class Machine:
     def resolve(self, name, port):
         return {p["address"] for p in self.spec["peers"].values() if (p["dns"], p["port"]) == (name, port)}
 
+    def resolve_network(self, name, network, network_id, observer):
+        assert self.live["networks"][network]["Id"] == network_id
+        return {p["address"] for p in self.spec["peers"].values()
+                if p["dns"] == name and network in p["sources"]}, (100, 2)
+
     def connect(self, address, port):
         self.connections.append((address, port))
         return {"source": self.source, "interface": "out"}
@@ -64,6 +69,12 @@ class Machine:
             result = sha(request)
             self.live["networks"][name] = dict(request, Scope="local", Id=result, Internal=False,
                                                 EnableIPv6=False, Containers={})
+        elif kind == "observer":
+            result = spec["dnsObservers"][name]
+            self.attach(name, ip=result["ipv4"])
+            self.live["containers"][0].update(running=True, dns=None)
+            bridge = spec["networks"][name]["Options"]["com.docker.network.bridge.name"]
+            self.live["interfaces"]["pair"] = {"index": 100, "peer": 2, "master": bridge, "addresses": []}
         elif kind == "directory":
             policy = owner.directory_specs(spec)[name] or {"uid": 0, "gid": 0, "mode": 0o700}
             result = self.directories[name] = dict(policy, dev=1, ino=len(self.actions))
@@ -81,6 +92,19 @@ class Machine:
         for action in before["pending"]:
             self.create(action, self.spec)
         return owner.observe(self.spec, self)[0]
+
+    def attach(self, key, alias="other", ip=None):
+        net = self.live["networks"][key]
+        subnet = ip_network(self.spec["subnets"][key])
+        ip = ip or str(subnet[90])
+        cid, eid = sha("other"), sha("endpoint")
+        endpoint = {"NetworkID": net["Id"], "EndpointID": eid, "IPAddress": ip,
+                    "IPPrefixLen": subnet.prefixlen, "IPAMConfig": None, "Aliases": [alias]}
+        member = {"Name": "other", "EndpointID": eid, "IPv4Address": f"{ip}/{subnet.prefixlen}"}
+        net["Containers"][cid] = member
+        self.live["containers"] = [{"name": "other", "id": cid, "mounts": [], "ports": {},
+                                    "networks": {key: endpoint}}]
+        return endpoint, member
 
 
 class Topology(unittest.TestCase):
@@ -164,6 +188,32 @@ class Topology(unittest.TestCase):
             owner.observe(spec, machine)
         self.assertEqual(machine.actions, [])
 
+    def test_dns_must_be_verified_from_service_network(self):
+        spec = compile_site(v2(), "edge")
+        machine = Machine(spec)
+        key, = spec["networks"]
+        gateway = spec["peers"]["gateway"]
+        self.assertEqual(gateway["sources"], [key])
+        self.assertTrue(all(p["status"] == "PREFLIGHT" for p in owner.observe(spec, machine)[1]))
+        machine.prepare()
+        machine.connections.clear()
+        with patch.object(machine, "resolve_network", return_value=({machine.source}, None)) as query, \
+                self.assertRaisesRegex(ValueError, "FLOW_DNS"):
+            owner.observe(spec, machine)
+        self.assertEqual(query.call_args.args[1:3], (key, machine.live["networks"][key]["Id"]))
+        self.assertEqual(machine.connections, [])
+        for field in ("Aliases", "DNSNames", "Name"):
+            endpoint, member = machine.attach(key)
+            shadow = gateway["dns"].upper() + "."
+            if field == "Name":
+                member["Name"] = machine.live["containers"][0]["name"] = shadow
+            else:
+                endpoint[field] = [shadow]
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "FLOW_DNS"):
+                owner.observe(spec, machine)
+        machine.attach(key)
+        self.assertTrue(all(p["status"] == "VERIFIED" for p in owner.observe(spec, machine)[1]))
+
     def test_shared_volume_and_paths(self):
         site = v2()
         vol = site["storage"]["volumes"]["catalog"]
@@ -180,6 +230,22 @@ class Topology(unittest.TestCase):
         for path in ("/fixture/core/data-other/catalog", "/fixture/core/data/../catalog", "/fixture/core/data//x"):
             with patch.dict(vol, path=path), self.assertRaises(ValueError):
                 compile_site(site)
+
+    def test_dns_observer_requires_scoped_mandate(self):
+        spec = compile_site(v2(), "edge")
+        key, = spec["networks"]
+        row = {"cid": sha("other"), "ipv4": str(ip_network(spec["subnets"][key])[90]), "connect": False}
+        for observers in ({}, {"other": row}, {key: dict(row, connect=1)},
+                          {key: dict(row, ipv4=spec["bindings"]["mcp"][key]["ipv4"])}):
+            with self.assertRaisesRegex(ValueError, promotion.MANDATE):
+                owner.bind_observers(spec, observers)
+        owner.bind_observers(spec, {key: row})
+        machine = Machine(spec)
+        machine.live["containers"] = [{"name": "other", "id": row["cid"], "running": True, "dns": None,
+                                       "mounts": [], "ports": {}, "networks": {}}]
+        with self.assertRaisesRegex(ValueError, owner.SCOPE):
+            owner.observe(spec, machine)
+        self.assertEqual(machine.actions, [])
 
     def test_cross_host_overlap_in_one_routing_domain(self):
         site = v2()
@@ -210,17 +276,73 @@ class Topology(unittest.TestCase):
         machine = Machine(spec)
         machine.prepare()
         key, = spec["networks"]
-        net = machine.live["networks"][key]
-        net["Containers"][sha("other")] = {}
         binding = spec["bindings"]["gateway"][key]
         for ip, alias in (("", binding["aliases"][0].upper()), ("", spec["containerNames"]["gateway"]),
                           (binding["ipv4"], "other")):
-            endpoint = {"NetworkID": net["Id"], "IPAddress": ip or str(ip_network(spec["subnets"][key])[90]),
-                        "IPAMConfig": None, "Aliases": [alias]}
-            machine.live["containers"] = [{"name": "other", "id": sha("other"), "mounts": [], "ports": {},
-                                           "networks": {key: endpoint}}]
+            machine.attach(key, alias, ip)
             with self.assertRaisesRegex(ValueError, "ALIAS_UNAVAILABLE|IPV4_OCCUPIED"):
                 owner.observe(spec, machine)
+
+    def test_inventory_must_agree_per_endpoint(self):
+        spec = compile_site(v1(ipv6=False))
+        machine = Machine(spec)
+        machine.prepare()
+        key, = spec["networks"]
+        endpoint, member = machine.attach(key)
+        owner.observe(spec, machine)
+        address = spec["bindings"]["gateway"][key]["ipv4"]
+        for field, value in (("Name", "different"), ("EndpointID", sha("different")),
+                             ("IPv4Address", address + "/" + str(endpoint["IPPrefixLen"])),
+                             ("Aliases", ["different"]), ("DNSNames", ["different"])):
+            with self.subTest(field=field), patch.dict(member, {field: value}), self.assertRaisesRegex(
+                    ValueError, owner.INVENTORY):
+                owner.observe(spec, machine)
+        for change in ({"id": sha("different")}, {"networks": {}}):
+            with patch.dict(machine.live["containers"][0], change), self.assertRaisesRegex(ValueError, owner.INVENTORY):
+                owner.observe(spec, machine)
+        with patch.dict(endpoint, IPAMConfig={"IPv4Address": address}), self.assertRaisesRegex(
+                ValueError, owner.INVENTORY):
+            owner.observe(spec, machine)
+
+    def test_foreign_paths_resolved_before_overlap_checks(self):
+        spec = compile_site(v1(ipv6=False))
+        machine = Machine(spec)
+        machine.prepare()
+        machine.live["volumes"].clear()
+        doc = {"name": "other", "id": sha("other"), "mounts": [], "ports": {}, "networks": {}}
+        machine.live["containers"].append(doc)
+        vol = spec["volumes"]["catalog"]
+        for source in (vol["root"] + "/../data/catalog", "/" + vol["path"],
+                       vol["path"] + "/./sub", vol["path"] + "/.."):
+            for field in ("device", "Mountpoint", "Source"):
+                with self.subTest(source=source, field=field), self.assertRaisesRegex(ValueError, "VOLUME_"):
+                    machine.live["volumes"] = [] if field == "Source" else [
+                        {"Name": "other", "Options": {"device": source} if field == "device" else None,
+                         "Mountpoint": source if field == "Mountpoint" else None}]
+                    doc["mounts"] = [{"Source": source}] if field == "Source" else []
+                    owner.observe(spec, machine)
+        doc["mounts"] = [{"Source": vol["path"] + "-other"}]
+        self.assertEqual(owner.observe(spec, machine)[0]["pending"], [["volume", "catalog"]])
+
+    def test_socket_requires_canonical_disjoint_path(self):
+        root = "/fixture/core/data"
+        for path in ("/" + root + "/engine.sock", root + "/engine.sock",
+                     "/fixture/core/../core/data/engine.sock", "//fixture/elsewhere"):
+            with self.subTest(path=path), self.assertRaisesRegex(ValueError, promotion.MANDATE):
+                owner.socket_path(path, [root])
+        self.assertEqual(owner.socket_path(root + "-sibling/engine.sock", [root]),
+                         Path(root + "-sibling/engine.sock"))
+
+    @unittest.skipUnless(os.name == "posix", "POSIX symlinks")
+    def test_resolve_link_before_dotdot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / "data" / "sub").mkdir(parents=True)
+            (root / "link").symlink_to(root / "data" / "sub")
+            self.assertEqual(str(owner.resolved(str(root / "link" / ".." / "catalog"))),
+                             str(root / "data" / "catalog"))
+            with self.assertRaisesRegex(ValueError, promotion.MANDATE):
+                owner.socket_path(str(root / "link" / "engine.sock"), [str(root / "data")])
 
     def test_wrong_mode_identity_or_volume_labels_never_repaired(self):
         spec = compile_site(v1(ipv6=False))
@@ -268,6 +390,12 @@ class Governed(unittest.TestCase):
         f.path.write_bytes(c4_bytes(cfg))
         self.seed = f.apply_reviewed()
         self.machine = Machine(owner.desired(self.site, self.ci, "core"))
+        network, = self.machine.spec["networks"]
+        observers = {network: {"cid": sha("other"), "connect": True,
+                               "ipv4": str(ip_network(self.machine.spec["subnets"][network])[90])}}
+        owner.bind_observers(self.machine.spec, observers)
+        self.machine.live["containers"] = [{"name": "other", "id": sha("other"), "running": True, "dns": None,
+                                           "mounts": [], "ports": {}, "networks": {}}]
         self.journal = f.journal
         schema = "config/site-profile/profile.schema.json"
         (f.inst.REPO / schema).parent.mkdir(parents=True)
@@ -303,7 +431,8 @@ class Governed(unittest.TestCase):
         f.approve(inventory, contract=promotion.REVIEW_CONTRACT, jobId=21)
         self.cli(inventory, operation="host-inventory")
         self.mandate = self.install_mandate(owner.OP, phase="apply",
-            inventoryPlanSha256=inventory["planSha256"], dockerSocket=str(f.tmp / "engine"))
+            inventoryPlanSha256=inventory["planSha256"], dockerSocket="/fixture/core/engine.sock",
+            dnsObservers=observers)
 
     def write(self, name, obj):
         path = self.journal / name
@@ -393,6 +522,7 @@ class Governed(unittest.TestCase):
         self.cli(plan)
         net, = self.machine.live["networks"].values()
         net["Id"] = sha("replacement")
+        self.machine.live["containers"][0]["networks"][net["Name"]]["NetworkID"] = net["Id"]
         with self.assertRaisesRegex(ValueError, owner.RECONCILE):
             self.cli()
         self.assertEqual(self.machine.actions, plan["before"]["pending"])
@@ -447,6 +577,86 @@ class Governed(unittest.TestCase):
         self.assertEqual(self.cli(resume, resume=old)["status"], "READY")
         self.assertEqual(self.machine.actions, plan["before"]["pending"])
 
+    def test_conflicting_create_requires_specific_decision_and_review(self):
+        plan = self.cli()
+        self.approve(plan)
+        create = self.machine.create
+        returned = sha("different")
+
+        def conflict(action, spec):
+            create(action, spec)
+            return returned
+
+        with patch.object(self.machine, "create", side_effect=conflict), self.assertRaisesRegex(
+                ValueError, owner.RECONCILE):
+            self.cli(plan)
+        result = json.loads(owner.journal_path(self.journal, 1, "result").read_bytes())
+        self.assertEqual(result["status"], "UNCERTAIN")
+        observed = next(iter(self.machine.live["networks"].values()))["Id"]
+        self.assertEqual(result["lastEffect"]["returned"], returned)
+        self.assertEqual(result["lastEffect"]["observed"], observed)
+        original = plan["planSha256"]
+        with self.assertRaisesRegex(ValueError, owner.RECONCILE):
+            self.cli(resume=original)
+        name = "a2-reconcile-" + result["intentSha256"] + ".json"
+        decision = {"contract": "ouf.site-networks-reconciliation.v1", "decision": "ACCEPT_OBSERVED",
+                    "hostId": "core", "planSha256": original, "effect": result["lastEffect"],
+                    "receiptSha256": sha(result)}
+        self.write(name, dict(decision, receiptSha256=sha("other")))
+        with self.assertRaisesRegex(ValueError, owner.RECONCILE):
+            self.cli(resume=original)
+        self.write(name, decision)
+        resume = self.cli(resume=original)
+        self.assertEqual(resume["reconciliation"], decision)
+        with self.assertRaisesRegex(ValueError, owner.REVIEW):
+            self.cli(resume, resume=original)
+        self.approve(resume)
+        self.assertEqual(self.cli(resume, resume=original)["status"], "READY")
+        self.assertEqual(self.cli()["status"], "UNCHANGED")
+        self.assertEqual(self.machine.actions, plan["before"]["pending"])
+
+    def test_independent_seal_rejects_rewritten_or_missing_tail(self):
+        plan = self.cli()
+        self.approve(plan)
+        result = self.cli(plan)
+        path = owner.journal_path(self.journal, 1, "result")
+        seal = owner.seal_path(self.fixture.inst.ROOT, 1)
+        self.assertNotEqual(seal.parent, self.journal)
+        self.assertEqual(json.loads(seal.read_bytes()), bootstrap.closure(1, sha(result)))
+        self.write(path.name, dict(result, durationMs=result["durationMs"] + 1))
+        with self.assertRaisesRegex(ValueError, owner.RECONCILE):
+            self.cli()
+        self.write(path.name, result)
+        seal.rename(seal.with_name("saved"))
+        with self.assertRaisesRegex(ValueError, owner.RECONCILE):
+            self.cli()
+        seal.with_name("saved").rename(seal)
+        for entry in self.journal.glob("site-networks-*"):
+            entry.rename(entry.with_name("saved-" + entry.name))
+        with self.assertRaisesRegex(ValueError, owner.RECONCILE):
+            self.cli()
+
+    def test_lost_result_does_not_erase_returned_identity(self):
+        plan = self.cli()
+        self.approve(plan)
+        create, native = self.machine.create, Path.open
+
+        def wrong_id(action, spec):
+            create(action, spec)
+            return sha("other network")
+
+        def interrupt(path, *args, **kwargs):
+            if path == owner.journal_path(self.journal, 1, "result") and args == ("xb",):
+                raise OSError()
+            return native(path, *args, **kwargs)
+
+        with patch.object(self.machine, "create", side_effect=wrong_id), patch.object(
+                Path, "open", interrupt), self.assertRaises(ValueError):
+            self.cli(plan)
+        with self.assertRaisesRegex(ValueError, owner.RECONCILE):
+            self.cli(resume=plan["planSha256"])
+        self.assertEqual(len(self.machine.actions), 1)
+
     def test_unobserved_effect_never_replayed(self):
         plan = self.cli()
         self.approve(plan)
@@ -482,6 +692,106 @@ class Governed(unittest.TestCase):
 
 
 class LocalAdapter(unittest.TestCase):
+    def test_scoped_connect_and_namespace_readback(self):
+        spec = compile_site(v2(), "edge")
+        key, = spec["networks"]
+        gateway = spec["peers"]["gateway"]
+        machine = Machine(spec)
+        machine.prepare()
+        endpoint, _ = machine.attach(key)
+        cid = sha("other")
+        observer = {"cid": cid, "ipv4": endpoint["IPAddress"], "connect": True}
+        owner.bind_observers(spec, {key: observer})
+        adapter = owner.Linux.__new__(owner.Linux)
+        adapter.engine = Mock()
+        adapter.network_ids = {key: endpoint["NetworkID"]}
+        adapter.create(["observer", key], spec)
+        adapter.engine.api.assert_called_once_with("POST", "/networks/" + endpoint["NetworkID"] + "/connect",
+            {"Container": cid, "EndpointConfig": {"IPAMConfig": {"IPv4Address": observer["ipv4"]}}})
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp).resolve() / cid / "resolv.conf"
+            config.parent.mkdir()
+            resolver = str(IPv4Address(bytes((127, 0, 0, 11))))
+            config.write_text(f"nameserver {resolver}\n", encoding="ascii")
+            doc = {"Id": cid, "ResolvConfPath": str(config), "HostConfig": {},
+                   "State": {"Running": True, "Pid": 42}, "NetworkSettings": {
+                       "Networks": {key: endpoint}, "SandboxID": sha("sandbox"), "SandboxKey": str(config)}}
+            adapter.engine.inspect.return_value = doc
+            addresses = {gateway["address"]}
+            links = [{"link_index": 100, "ifindex": 2, "addr_info": [{"local": observer["ipv4"]}]}]
+            native = os.stat
+
+            def metadata(path, *args, **kwargs):
+                return native(tmp if path == "/proc/self/ns/net" else path, *args, **kwargs)
+
+            with patch.object(os, "stat", side_effect=metadata), patch.object(os, "open", return_value=19), \
+                    patch.object(os, "fstat", return_value=config.stat()), patch.object(os, "close"), \
+                    patch.object(owner.subprocess, "check_output", return_value=c4_bytes(links)), \
+                    patch.object(owner, "docker_dns", return_value=addresses) as query:
+                args = (gateway["dns"], key, endpoint["NetworkID"], observer)
+                self.assertEqual(adapter.resolve_network(*args), (addresses, (100, 2)))
+                query.assert_called_once_with(19, resolver, gateway["dns"])
+                changed = deepcopy(doc)
+                changed["NetworkSettings"]["Networks"][key]["EndpointID"] = sha("replaced")
+                adapter.engine.inspect.side_effect = [doc, changed]
+                with self.assertRaisesRegex(ValueError, owner.INVENTORY):
+                    adapter.resolve_network(*args)
+
+    def test_namespace_queries_both_families_and_rejects_failure(self):
+        spec = compile_site(v2(), "edge")
+        peer = spec["peers"]["gateway"]
+        ip = peer["address"]
+        resolver = str(IPv4Address(bytes((127, 0, 0, 11))))
+        header = b";; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 1\n"
+        answer = header + f"{peer['dns']}. 10 IN A {ip}\n".encode()
+        with patch.object(owner.subprocess, "check_output", side_effect=[answer, header]) as run:
+            self.assertEqual(owner.docker_dns(19, resolver, peer["dns"]), {ip})
+        self.assertEqual(run.call_count, 2)
+        for call, kind in zip(run.call_args_list, ("A", "AAAA")):
+            args, = call.args
+            self.assertEqual(args[:3], ["/usr/bin/nsenter", "--net=/proc/self/fd/19", "/usr/bin/dig"])
+            self.assertIn("@" + resolver, args)
+            self.assertEqual(args[-4:], ["-t", kind, "-q", peer["dns"] + "."])
+            self.assertEqual(call.kwargs["pass_fds"], (19,))
+        with patch.object(owner.subprocess, "check_output", side_effect=[answer, b";; status: SERVFAIL,"]), \
+                self.assertRaisesRegex(ValueError, "FLOW_DNS"):
+            owner.docker_dns(19, resolver, peer["dns"])
+
+    def test_network_summary_cross_checks_names_and_addresses(self):
+        spec = compile_site(v2(), "edge")
+        key, = spec["networks"]
+        machine = Machine(spec)
+        machine.prepare()
+        endpoint, _ = machine.attach(key)
+        for change in ({"NetworkID": sha("different")}, {"EndpointID": sha("different")},
+                       {"IPAddress": machine.source}, {"Aliases": ["extra"]}, {"DNSNames": ["extra"]}):
+            with self.subTest(field=next(iter(change))), self.assertRaisesRegex(ValueError, owner.INVENTORY):
+                owner.check_summary({key: dict(endpoint, **change)}, {key: endpoint})
+        owner.check_summary({key: dict(endpoint, Aliases=["OTHER."])}, {key: endpoint})
+
+    def test_effective_tcp_publications_without_userspace_listener(self):
+        spec = compile_site(v1(ipv6=False))
+        address, port = spec["listeners"]["gateway"]
+        adapter = owner.Linux.__new__(owner.Linux)
+        adapter.identity, adapter.engine = [1, 2], Mock()
+        row = {"Id": sha("other")}
+        doc = {**row, "Name": "/other", "Mounts": [], "State": {"Running": True},
+               "NetworkSettings": {"Networks": {}, "Ports": {}},
+               "HostConfig": {"PublishAllPorts": True, "PortBindings": {}}}
+        adapter.engine.inspect.return_value = doc
+        for source in ("Ports", "PortBindings", "summary"):
+            for ip in (address, "", str(IPv4Address(0)), "::", "::ffff:" + address):
+                entry = {f"{port}/tcp": [{"HostIp": ip, "HostPort": str(port)}]}
+                doc["NetworkSettings"]["Ports"] = entry if source == "Ports" else {}
+                doc["HostConfig"]["PortBindings"] = entry if source == "PortBindings" else {}
+                row["Ports"] = [{"IP": ip, "Type": "tcp", "PublicPort": port}] if source == "summary" else []
+                adapter.engine.api.side_effect = [[], [row], {"Volumes": None, "Warnings": None}]
+                with self.subTest(source=source, ip=ip), patch.object(owner, "ip_json", return_value=[]), \
+                        patch.object(owner, "listening_ports", return_value=[]), self.assertRaisesRegex(
+                            ValueError, "PORT_OCCUPIED"):
+                    owner.observe(spec, adapter)
+        self.assertEqual(list(owner.published_ports({f"{port}/udp": entry[f"{port}/tcp"]}, assigned=True)), [])
+
     def test_linux_engine_inventory_and_closed_create_requests(self):
         spec = compile_site(v1(ipv6=False))
         machine = Machine(spec)

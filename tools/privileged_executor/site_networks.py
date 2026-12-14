@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 from ipaddress import ip_address, ip_network
 import os
 from pathlib import Path, PurePosixPath
+import posixpath
 import socket
 import stat
 import subprocess
@@ -27,6 +28,42 @@ SCOPE = "PROMOTION_SCOPE"
 INVENTORY = "NETWORK_INVENTORY_UNPROVEN"
 REVIEW = "NETWORK_REVIEW_REQUIRED"
 REVIEW_CONTRACT = "ouf.site-networks-review.v1"
+
+
+def resolved(raw, *, policy=None):
+    """Resolve Linux paths, including links *before* .. and not-yet-created leaves."""
+    code = policy or INVENTORY
+    require(isinstance(raw, str) and raw.startswith("/") and "\0" not in raw, code)
+    path = "/" + raw.lstrip("/")
+    try:
+        if hasattr(posixpath, "ALLOW_MISSING"):
+            path = posixpath.realpath(path, strict=posixpath.ALLOW_MISSING)
+        else:
+            # Older Python: resolve each existing prefix strictly. Do not
+            # interpret dangling symlinks, loops or access errors as absence.
+            current = "/"
+            for part in PurePosixPath(path).parts[1:]:
+                if part == "..":
+                    current = posixpath.dirname(current)
+                    continue
+                current = posixpath.join(current, part)
+                try:
+                    current = posixpath.realpath(current, strict=True)
+                except FileNotFoundError:
+                    require(not posixpath.lexists(current), code)
+            path = current
+    except OSError:
+        raise bootstrap.Invalid(code, "$.paths") from None
+    result = PurePosixPath("/" + path.lstrip("/"))
+    require(not policy or str(result) == raw, code)
+    return result
+
+
+def socket_path(raw, roots):
+    path = resolved(raw, policy=promotion.MANDATE)
+    require(frame_spec.disjoint(path, [resolved(r, policy=promotion.MANDATE) for r in roots]),
+            promotion.MANDATE)
+    return Path(str(path))
 
 
 @contextmanager
@@ -76,12 +113,36 @@ def dependencies(inst, cfg):
                 sys.modules[key] = old
 
 
+def source_networks(site, manifest, local, key):
+    """Include indirect references used by the profile's route validator."""
+    networks = set()
+    for instance, mod in local.items():
+        refs = {ref for role, ref in mod["endpointIds"].items() if role != "listen"}
+        for field, kind in (("databaseId", "databases"), ("s3Id", "s3")):
+            if field in mod:
+                refs.add(site["storage"][kind][mod[field]]["endpointId"])
+        if mod["module"] == "gateway":
+            refs.update(site["modules"][service]["endpointIds"]["listen"]
+                        for service in manifest["gateways"][instance]["services"].values())
+        if key in refs:
+            networks.update(mod["networkIds"])
+    require(networks, "FLOW_SOURCE", "$.networks.*.flows")
+    return sorted(networks)
+
+
 def desired(site, manifest, host):
     """Compile the pinned source. A flow belongs to the destination network."""
     require(host in site["hosts"] and digest(manifest) == site["release"]["manifestSha256"], SCOPE)
     active = {k: m for k, m in site["modules"].items() if m["enabled"]}
     try:
         schema.validate(site)
+        # 03 checks the syntax for all hosts. Only this host can resolve its paths.
+        paths = site["hosts"][host]["paths"]
+        for raw in [*paths["bindRoots"], *(paths[k] for k in bootstrap.PATHS)]:
+            resolved(raw, policy="INVALID_PATH")
+        for vol in site["storage"]["volumes"].values():
+            if vol["hostId"] == host:
+                resolved(vol["path"], policy="INVALID_PATH")
         check_source(site, active)
         check_routes(site, active, manifest, site["networks"])
     except schema.Invalid as exc:
@@ -127,6 +188,7 @@ def desired(site, manifest, host):
                 require(len(owners) == 1, "FLOW_DESTINATION", "$.endpoints.*.listenAddress")
                 address = net["allocations"][owners[0]]
             peers[key] = {"network": name, "hostId": net["hostId"], "cidr": str(subnet),
+                          "sources": source_networks(site, manifest, local, key),
                           "dns": origin.hostname, "port": listener["listenPort"],
                           "address": address, "protocol": origin.scheme,
                           "endpoint": ep["internalOrigin"] + ep["path"]}
@@ -147,8 +209,8 @@ def desired(site, manifest, host):
             continue
         require(contract.matches(contract.NAME, key) and len(key) >= 2,
                 "VOLUME_POLICY", "$.storage.volumes.*")
-        path = PurePosixPath(vol["path"])
-        root, = (r for r in site["hosts"][host]["paths"]["bindRoots"] if PurePosixPath(r) in path.parents)
+        path = resolved(vol["path"], policy="INVALID_PATH")
+        root, = (r for r in paths["bindRoots"] if resolved(r, policy="INVALID_PATH") in path.parents)
         users = {k: b["mode"] for k, m in local.items() for b in m["binds"] if b.get("volumeId") == key}
         volumes[key] = {"path": str(path), "root": root, "users": users, "uid": vol["uid"],
                         "gid": vol["gid"], "mode": int(vol["mode"], 8),
@@ -163,9 +225,11 @@ def desired(site, manifest, host):
 def directory_specs(spec):
     result = {}
     for vol in spec["volumes"].values():
-        path = PurePosixPath(vol["path"])
+        path = resolved(vol["path"], policy="INVALID_PATH")
+        root = resolved(vol["root"], policy="INVALID_PATH")
+        require(root in path.parents, "BIND_SOURCE_DENIED")
         for parent in reversed(path.parents):
-            if parent.is_relative_to(vol["root"]):
+            if parent.is_relative_to(root):
                 result[str(parent)] = None  # root-only structural ancestor
         result[str(path)] = {k: vol[k] for k in ("uid", "gid", "mode")}
     return result
@@ -234,6 +298,62 @@ def listening_ports():
     return ports
 
 
+def published_ports(bindings, *, assigned):
+    for key, entries in (bindings or {}).items():
+        if key.endswith("/tcp"):
+            for entry in entries or []:
+                port = int(entry["HostPort"] or 0)
+                require(0 <= port <= 65535 and (port or not assigned), INVENTORY)
+                if port:
+                    yield [entry["HostIp"], port]
+
+
+def dns_name(name):
+    require(isinstance(name, str) and name.rstrip("."), INVENTORY)
+    return name.rstrip(".").lower()
+
+
+def names(row, field):
+    values = row.get(field) or []
+    require(isinstance(values, list), INVENTORY)
+    return {dns_name(v) for v in values}
+
+
+def docker_dns(fd, resolver, name):
+    """Use only the network namespace. The binary and filesystem remain A2's."""
+    addresses = set()
+    for kind in ("A", "AAAA"):
+        answer = subprocess.check_output(
+            ["/usr/bin/nsenter", f"--net=/proc/self/fd/{fd}", "/usr/bin/dig", "-r",
+             "+time=2", "+tries=1", "+noall", "+comments", "+answer", "@" + resolver,
+             "-t", kind, "-q", dns_name(name) + "."],
+            env={"PATH": "/usr/bin:/bin"}, pass_fds=(fd,), timeout=5,
+            stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL).decode("ascii")
+        require("status: NOERROR," in answer, "FLOW_DNS")
+        for line in answer.splitlines():
+            if line and not line.startswith(";"):
+                fields = line.split()
+                require(len(fields) == 5 and fields[2:4] == ["IN", kind], "FLOW_DNS")
+                addresses.add(str(ip_address(fields[4])))
+    return addresses
+
+
+def check_summary(summary, endpoints):
+    require(summary.keys() == endpoints.keys(), INVENTORY)
+    for key, row in summary.items():
+        endpoint = endpoints[key]
+        for field in ("NetworkID", "EndpointID", "IPAddress", "IPPrefixLen",
+                      "GlobalIPv6Address", "GlobalIPv6PrefixLen"):
+            if field in row:
+                require(row[field] == endpoint[field], INVENTORY)
+        for field in ("Aliases", "DNSNames"):
+            if field in row:
+                require(names(row, field) == names(endpoint, field), INVENTORY)
+        if row.get("IPAMConfig"):
+            for field in ("IPv4Address", "IPv6Address"):
+                require(row["IPAMConfig"].get(field) == (endpoint["IPAMConfig"] or {}).get(field), INVENTORY)
+
+
 class Linux:
     def __init__(self, path):
         bootstrap.root_tree(path.parent)
@@ -248,18 +368,29 @@ class Linux:
         for row in api("GET", "/networks"):
             require(contract.matches(contract.SHA, row["Id"]), INVENTORY)
             net = api("GET", "/networks/" + row["Id"])
-            require(net["Id"] == row["Id"] and net["Name"] not in networks, INVENTORY)
+            require(net["Id"] == row["Id"] and net["Name"] == row["Name"]
+                    and net["Name"] not in networks, INVENTORY)
             networks[net["Name"]] = net
+        self.network_ids = {name: net["Id"] for name, net in networks.items()}
         for row in api("GET", "/containers/json?all=1"):
             doc = self.engine.inspect(row["Id"])
-            require(doc["Id"] == row["Id"], INVENTORY)
+            require(doc["Id"] == row["Id"] and contract.matches(contract.SHA, doc["Id"])
+                    and ("Names" not in row or doc["Name"] in row["Names"]), INVENTORY)
+            settings = doc["NetworkSettings"]
+            if "NetworkSettings" in row:
+                check_summary(row["NetworkSettings"]["Networks"] or {}, settings["Networks"] or {})
+            reported = [[p.get("IP", ""), int(p["PublicPort"])] for p in row.get("Ports") or []
+                        if p["Type"] == "tcp" and p.get("PublicPort")]
             containers.append({"name": doc["Name"].lstrip("/"), "id": doc["Id"],
-                               "networks": doc["NetworkSettings"]["Networks"],
+                               "running": doc["State"]["Running"], "dns": doc["HostConfig"].get("Dns"),
+                               "networks": settings["Networks"], "published": settings["Ports"],
+                               "reported": reported,
                                "ports": doc["HostConfig"]["PortBindings"], "mounts": doc["Mounts"]})
         volumes = api("GET", "/volumes")
         require(not volumes["Warnings"] and (volumes["Volumes"] is None
                                              or isinstance(volumes["Volumes"], list)), INVENTORY)
-        interfaces = {row["ifname"]: {"index": row["ifindex"],
+        interfaces = {row["ifname"]: {"index": row["ifindex"], "master": row.get("master"),
+                                      "peer": row.get("link_index"),
                                       "addresses": sorted(a["local"] + "/" + str(a["prefixlen"])
                                                           for a in row["addr_info"] if a["family"] == "inet")}
                       for row in ip_json("address", "show")}
@@ -271,6 +402,44 @@ class Linux:
 
     def resolve(self, name, port):
         return {row[4][0] for row in socket.getaddrinfo(name, port, type=socket.SOCK_STREAM)}
+
+    def resolve_network(self, name, network, network_id, observer):
+        cid = observer["cid"]
+        doc = self.engine.inspect(cid)
+        endpoint = doc["NetworkSettings"]["Networks"][network]
+        require(doc["Id"] == cid and endpoint["NetworkID"] == network_id and not doc["HostConfig"].get("Dns")
+                and set(doc["NetworkSettings"]["Networks"]) <= {"bridge", network}
+                and endpoint["IPAddress"] == observer["ipv4"] and doc["State"]["Running"], INVENTORY)
+        config = Path(doc["ResolvConfPath"])
+        require(config.is_absolute() and config.name == "resolv.conf" and config.parent.name == cid
+                and config.resolve(strict=True) == config and config.is_file(), INVENTORY)
+        raw = config.read_text(encoding="ascii")
+        resolver, = [line.split()[1] for line in raw.splitlines()
+                     if line.split()[:1] == ["nameserver"]]
+        require(ip_address(resolver).is_loopback, "FLOW_DNS")
+        pid = doc["State"]["Pid"]
+        require(type(pid) is int and pid > 1, INVENTORY)
+        fd = os.open(f"/proc/{pid}/ns/net", os.O_RDONLY)
+        try:
+            require(not os.path.samestat(os.fstat(fd), os.stat("/proc/self/ns/net"))
+                    and os.path.samestat(os.fstat(fd), os.stat(doc["NetworkSettings"]["SandboxKey"])), INVENTORY)
+            links = bootstrap.decode(subprocess.check_output(
+                ["/usr/bin/nsenter", f"--net=/proc/self/fd/{fd}", "/usr/sbin/ip", "-j", "address", "show"],
+                env={"PATH": "/usr/sbin:/usr/bin:/bin"}, pass_fds=(fd,), timeout=5,
+                stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+            link, = [row for row in links if observer["ipv4"] in {a["local"] for a in row["addr_info"]}]
+            addresses = docker_dns(fd, resolver, name)
+        finally:
+            os.close(fd)
+        current = self.engine.inspect(cid)
+        check_summary(doc["NetworkSettings"]["Networks"], current["NetworkSettings"]["Networks"])
+        require(current["Id"] == cid and current["State"]["Running"]
+                and current["State"]["Pid"] == pid
+                and current["NetworkSettings"]["SandboxID"] == doc["NetworkSettings"]["SandboxID"]
+                and not current["HostConfig"].get("Dns")
+                and current["ResolvConfPath"] == str(config) and config.read_text(encoding="ascii") == raw,
+                INVENTORY)
+        return addresses, (link["link_index"], link["ifindex"])
 
     def connect(self, address, port):
         route, = ip_json("-4", "route", "get", address)
@@ -294,6 +463,13 @@ class Linux:
                                      dict(spec["networks"][name], CheckDuplicate=True))
             require(not result.get("Warning") and contract.matches(contract.SHA, result["Id"]), RECONCILE)
             return result["Id"]
+        if kind == "observer":
+            observer = spec["dnsObservers"][name]
+            require(observer["connect"] is True, SCOPE)
+            self.engine.api("POST", "/networks/" + self.network_ids[name] + "/connect",
+                            {"Container": observer["cid"], "EndpointConfig": {
+                                "IPAMConfig": {"IPv4Address": observer["ipv4"]}}})
+            return observer
         require(kind == "volume", SCOPE)
         result = self.engine.api("POST", "/volumes/create", spec["volumes"][name]["engine"])
         return volume_id(result)
@@ -303,13 +479,37 @@ def volume_id(row):
     # Local volumes have no network-style UUID. Pin their native identity.
     fields = ("Name", "Driver", "Mountpoint", "CreatedAt")
     require(all(isinstance(row[k], str) and row[k] for k in fields), INVENTORY)
+    resolved(row["Mountpoint"], policy=INVENTORY)
     return {k: row[k] for k in fields}
 
 
-def probe_flows(spec, adapter, interfaces):
+def probe_flows(spec, adapter, interfaces, frame, pending, resources):
     facts, probes = {}, []
     for key, peer in sorted(spec["peers"].items()):
         start = time.monotonic_ns()
+        verified = []
+        for network in peer["sources"]:
+            if network not in frame:
+                continue
+            # Docker resolves local names before forwarding to upstream DNS.
+            # Check all sources even if a different sandbox answers correctly.
+            dns = dns_name(peer["dns"])
+            require(not {dns, dns.removesuffix("." + dns_name(network))}.intersection(frame[network]["aliases"]),
+                    "FLOW_DNS")
+            if ["observer", network] in pending:
+                continue
+            answers, veth = adapter.resolve_network(peer["dns"], network, frame[network]["NetworkID"],
+                                                    spec.get("dnsObservers", {}).get(network))
+            require(answers == {peer["address"]}, "FLOW_DNS", "$.endpoints.*.internalOrigin")
+            if "observer:" + network in resources:
+                # Account for exactly the veth pair created by the approved CONNECT.
+                bridge = resources["network:" + network]["interface"]
+                dev, = [dev for dev, link in interfaces.items() if link.get("master") == bridge
+                        and not link["addresses"] and (link["index"], link["peer"]) == veth]
+                proof = {"device": dev, **interfaces[dev]}
+                row = resources["observer:" + network]
+                require(row.setdefault("link", proof) == proof, INVENTORY)
+            verified.append(network)
         addresses = adapter.resolve(peer["dns"], peer["port"])
         require(len(addresses) == 1, "FLOW_DNS", "$.endpoints.*.internalOrigin")
         address, = addresses
@@ -322,7 +522,8 @@ def probe_flows(spec, adapter, interfaces):
         link = interfaces[route["interface"]]
         require(route["source"] in {a.split("/")[0] for a in link["addresses"]}, "FLOW_ROUTE")
         facts[key] = dict(route, address=address, port=peer["port"], ifindex=link["index"])
-        probes.append({"name": "dns-tcp", "endpointId": key, "status": "VERIFIED",
+        probes.append({"name": "dns-tcp", "endpointId": key, "sources": verified,
+                       "status": "VERIFIED" if verified == peer["sources"] else "PREFLIGHT",
                        "durationMs": (time.monotonic_ns() - start) // 1_000_000})
     return facts, probes
 
@@ -378,7 +579,7 @@ def network_facts(spec, live, resources):
     return frame, bridges
 
 
-def storage_facts(spec, live, adapter, resources):
+def storage_facts(spec, live, adapter, resources, sources):
     paths = directory_specs(spec)
     missing, identities = set(), set()
     for path, policy in paths.items():
@@ -399,12 +600,17 @@ def storage_facts(spec, live, adapter, resources):
         require(key not in seen, INVENTORY)
         seen.add(key)
         if key not in spec["volumes"]:
-            device = (row["Options"] or {}).get("device")
-            if device and device.startswith("/"):
-                require(frame_spec.disjoint(PurePosixPath(device), [PurePosixPath(v["path"])
-                        for v in spec["volumes"].values()]), "VOLUME_FOREIGN")
+            options = row["Options"] or {}
+            device = options.get("device")
+            if {"bind", "rbind"}.intersection((options.get("o") or "").split(",")) or (
+                    device and device.startswith(("/", "./", "../"))):
+                require(frame_spec.disjoint(resolved(device), sources), "VOLUME_FOREIGN")
+            if row.get("Mountpoint"):
+                require(frame_spec.disjoint(resolved(row["Mountpoint"]), sources), "VOLUME_FOREIGN")
             continue
         vol = spec["volumes"][key]
+        require(resolved((row.get("Options") or {}).get("device"), policy="VOLUME_FOREIGN")
+                == resolved(vol["path"], policy="VOLUME_FOREIGN"), "VOLUME_FOREIGN")
         require(vol["path"] not in missing and row["Scope"] == "local"
                 and all(row[k] == v for k, v in vol["engine"].items()), "VOLUME_FOREIGN")
         resources["volume:" + key] = volume_id(row)
@@ -412,39 +618,86 @@ def storage_facts(spec, live, adapter, resources):
         ["volume", key] for key in spec["volumes"] if key not in seen]
 
 
-def check_consumers(spec, live, frame):
+def endpoint_facts(doc, endpoint, member, subnet):
+    """Network inspect omits Aliases/DNSNames on some Engine versions."""
+    address = endpoint["IPAddress"]
+    require(member.get("Name") == doc["name"] and member.get("EndpointID") == endpoint.get("EndpointID")
+            and member.get("EndpointID")
+            and contract.matches(contract.SHA, member["EndpointID"])
+            and member["IPv4Address"] == f"{address}/{subnet.prefixlen}"
+            and endpoint["IPPrefixLen"] == subnet.prefixlen and ip_address(address) in subnet
+            and not member.get("IPv6Address") and not endpoint.get("GlobalIPv6Address"), INVENTORY)
+    for field in ("Aliases", "DNSNames"):
+        if field in member:
+            require(names(member, field) == names(endpoint, field), INVENTORY)
+    return {"endpoint": member["EndpointID"], "address": address, "name": doc["name"],
+            "aliases": sorted(names(endpoint, "Aliases")), "dns": sorted(names(endpoint, "DNSNames"))}
+
+
+def host_ip(address):
+    ip = ip_address(address)
+    return getattr(ip, "ipv4_mapped", None) or ip
+
+
+def check_consumers(spec, live, frame, sources, resources):
     ports = list(live["ports"])
-    sources = [PurePosixPath(v["path"]) for v in spec["volumes"].values()]
-    attached = {key: set() for key in frame}
+    attached = {key: {} for key in frame}
+    observers = {v["cid"]: k for k, v in spec.get("dnsObservers", {}).items()}
+    pending = []
+    seen = set()
     for doc in live["containers"]:
+        cid = doc["id"]
+        require(contract.matches(contract.SHA, cid) and cid not in seen, INVENTORY)
+        seen.add(cid)
+        if cid in observers:
+            target = observers[cid]
+            observer = spec["dnsObservers"][target]
+            require(doc["running"] and not doc["dns"] and set(doc["networks"]) <= {"bridge", target},
+                    INVENTORY)
+            if target not in doc["networks"]:
+                require(observer["connect"] is True, SCOPE)
+                pending.append(["observer", target])
         require(doc["name"] not in spec["containerNames"].values(), "CONTAINER_OCCUPIED")
         for mount in doc["mounts"]:
             require(mount.get("Name") not in spec["volumes"] and
-                    (not mount.get("Source") or frame_spec.disjoint(PurePosixPath(mount["Source"]), sources)),
+                    (frame_spec.disjoint(resolved(mount["Source"]), sources) if mount.get("Source")
+                     else mount.get("Type") not in ("bind", "volume")),
                     "VOLUME_IN_USE")
-        for key, bindings in (doc["ports"] or {}).items():
-            if key.endswith("/tcp"):
-                ports.extend([b["HostIp"], int(b["HostPort"])] for b in bindings or [] if b["HostPort"])
+        ports.extend(published_ports(doc["ports"], assigned=False))
+        ports.extend(published_ports(doc.get("published"), assigned=True))
+        ports.extend(doc.get("reported", []))
         for key, endpoint in (doc["networks"] or {}).items():
             if key not in spec["networks"]:
                 continue
             require(key in frame and endpoint["NetworkID"] == frame[key]["NetworkID"], INVENTORY)
-            if endpoint["IPAddress"]:
-                attached[key].add(doc["id"])
-                frame[key]["ips"].append(endpoint["IPAddress"])
+            member = live["networks"][key]["Containers"].get(cid)
+            address = endpoint["IPAddress"]
+            require(bool(address) == (member is not None), INVENTORY)
+            if address:
+                require(address not in frame[key]["ips"], INVENTORY)
+                attached[key][cid] = endpoint_facts(doc, endpoint, member, ip_network(spec["subnets"][key]))
+                frame[key]["ips"].append(address)
+            if cid in observers:
+                require(address == observer["ipv4"], INVENTORY)
+                resources["observer:" + key] = {"binding": observer, "endpoint": attached[key][cid]}
             fixed = (endpoint["IPAMConfig"] or {}).get("IPv4Address")
             if fixed:
+                require(not address or fixed == address, INVENTORY)
                 frame[key]["ips"].append(fixed)
-            frame[key]["aliases"].extend([doc["name"], *(endpoint["Aliases"] or []),
-                                          *(endpoint.get("DNSNames") or [])])
+            frame[key]["aliases"].extend({dns_name(doc["name"]), *names(endpoint, "Aliases"),
+                                          *names(endpoint, "DNSNames")})
+    require(observers.keys() <= seen, INVENTORY)
     for address, port in ports:
         for ip, requested in spec["listeners"].values():
             if requested == port:
-                require(address and not ip_address(address).is_unspecified
-                        and not ip_address(ip).is_unspecified and ip_address(address) != ip_address(ip),
+                require(address and not host_ip(address).is_unspecified
+                        and not host_ip(ip).is_unspecified and host_ip(address) != host_ip(ip),
                         "PORT_OCCUPIED", "$.endpoints.*.listenPort")
     for key, facts in frame.items():
-        require(set(live["networks"][key]["Containers"]) == attached[key], INVENTORY)
+        require(live["networks"][key]["Containers"].keys() == attached[key].keys(), INVENTORY)
+        facts["endpointsSha256"] = digest({c: e for c, e in attached[key].items() if c not in observers})
+        if ["observer", key] in pending:
+            require(spec["dnsObservers"][key]["ipv4"] not in facts["ips"], "IPV4_OCCUPIED")
         for field in ("ips", "aliases"):
             facts[field] = sorted(set(facts[field]))
         require(not set(facts["ips"]).intersection(ip for ip, _ in spec["listeners"].values()),
@@ -459,25 +712,30 @@ def check_consumers(spec, live, frame):
                 frame_spec.validate_networks(existing, frame)
             except frame_spec.SpecHeld as exc:
                 raise bootstrap.Invalid(exc.code, "$.networks.*") from None
+    return sorted(ports), sorted(pending)
 
 
 def observe(spec, adapter):
     resources = {}
     live = adapter.inventory()
     frame, bridges = network_facts(spec, live, resources)
-    check_consumers(spec, live, frame)
+    sources = [resolved(v["path"], policy="INVALID_PATH") for v in spec["volumes"].values()]
+    ports, observers = check_consumers(spec, live, frame, sources, resources)
     pending = [["network", key] for key in spec["networks"] if key not in frame]
-    pending.extend(storage_facts(spec, live, adapter, resources))
-    flows, probes = probe_flows(spec, adapter, live["interfaces"])
+    pending.extend(observers)
+    pending.extend(storage_facts(spec, live, adapter, resources, sources))
+    flows, probes = probe_flows(spec, adapter, live["interfaces"], frame, pending, resources)
+    observer_links = {v["link"]["device"] for k, v in resources.items() if k.startswith("observer:")}
     for key, facts in frame.items():
         resources["network:" + key].update(facts)
     # Exclude only the expected effects of our own CREATEs. No raw inventory
     # (container configuration, unrelated mounts etc.) goes into the journal.
     baseline = {"socket": live["socket"],
-                "interfaces": {k: v for k, v in live["interfaces"].items() if k not in bridges},
+                "interfaces": {k: v for k, v in live["interfaces"].items()
+                               if k not in bridges and k not in observer_links},
                 "routes": sorted((r for r in live["routes"] if r.get("dev") not in bridges), key=canonical),
-                "ports": sorted(live["ports"]),
-                "containers": sorted(c["id"] for c in live["containers"]),
+                "ports": ports,
+                "containers": sorted([c["id"], c["name"]] for c in live["containers"]),
                 "networks": {k: n["Id"] for k, n in live["networks"].items() if k not in frame},
                 "volumes": sorted(v["Name"] for v in live["volumes"] if v["Name"] not in spec["volumes"])}
     state = {"inventorySha256": digest(baseline), "resources": resources,
@@ -507,45 +765,98 @@ def authorize(inst, cfg, source, args):
     expected = {"contract": "ouf.a2-capability-mandate.v1", "decision": "APPROVED",
                 **identity, **scope, "phase": "apply", "seedReceiptSha256": seed,
                 **{k: mandate.get(k) for k in ("inventoryPlanSha256", "validFrom", "validUntil", "dockerSocket")}}
+    if "dnsObservers" in mandate:
+        expected["dnsObservers"] = mandate["dnsObservers"]
     promotion.matches(mandate, expected, promotion.MANDATE)
-    path = Path(mandate["dockerSocket"])
-    require(path.is_absolute() and ".." not in path.parts and str(path) == mandate["dockerSocket"]
-            and all(not path.is_relative_to(Path(p)) for p in site["hosts"][host]["paths"]["bindRoots"]),
-            promotion.MANDATE)
+    path = socket_path(mandate["dockerSocket"], site["hosts"][host]["paths"]["bindRoots"])
     promotion.admitted(root, journal, cfg, manifest, "host-inventory", host, mandate["inventoryPlanSha256"])
     promotion.current(mandate, "validFrom", promotion.MANDATE, datetime.now(timezone.utc))
     pins = {**identity, **scope, "step": "10", "seedRef": cfg["seedRef"],
             "configSha256": digest(cfg), "mandateSha256": digest(mandate),
             "inventoryPlanSha256": mandate["inventoryPlanSha256"], "promotionSha256": digest(manifest)}
-    return journal, site, ci, path, pins, reviews
+    return journal, site, ci, path, pins, reviews, mandate.get("dnsObservers", {})
 
 
-def after_one(before, after, created=None):
+def bind_observers(spec, observers):
+    sources = {n for peer in spec["peers"].values() for n in peer["sources"]}
+    require(isinstance(observers, dict) and observers.keys() == sources, promotion.MANDATE)
+    seen = set()
+    for key, row in observers.items():
+        require(set(row) == {"cid", "ipv4", "connect"} and type(row["connect"]) is bool
+                and contract.matches(contract.SHA, row["cid"]) and row["cid"] not in seen, promotion.MANDATE)
+        seen.add(row["cid"])
+        subnet = ip_network(spec["subnets"][key])
+        ip = ip_address(row["ipv4"])
+        reserved = {net[key]["ipv4"] for net in spec["bindings"].values() if key in net}
+        reserved.update(ip for ip, _ in spec["listeners"].values())
+        reserved.add(spec["networks"][key]["IPAM"]["Config"][0]["Gateway"])
+        require(ip in subnet and ip not in (subnet.network_address, subnet.broadcast_address)
+                and str(ip) == row["ipv4"] and str(ip) not in reserved, promotion.MANDATE)
+    if sources:
+        spec["dnsObservers"] = observers
+
+
+def effect_identity(action, state):
+    kind, name = action
+    row = state["resources"].get(kind + ":" + name)
+    if row and kind == "observer":
+        return row["binding"]
+    return row["NetworkID"] if row and kind == "network" else row
+
+
+def after_one(before, after):
     kind, name = before["pending"][0]
     key = kind + ":" + name
     row = after["resources"].get(key)
     require(row and key not in before["resources"], RECONCILE)
     expected = {**before, "pending": before["pending"][1:],
                 "resources": {**before["resources"], key: row}}
+    if kind == "observer":
+        network = "network:" + name
+        prior = before["resources"][network]
+        endpoint = row["endpoint"]
+        expected["resources"][network] = dict(prior,
+            ips=sorted({*prior["ips"], endpoint["address"]}),
+            aliases=sorted({*prior["aliases"], dns_name(endpoint["name"]),
+                            *endpoint["aliases"], *endpoint["dns"]}))
     promotion.matches(after, expected, RECONCILE)
-    if created is not None:
-        promotion.matches(row["NetworkID"] if kind == "network" else row, created, RECONCILE)
 
 
 def journal_path(journal, attempt, suffix):
     return journal / f"site-networks-{attempt:08d}.{suffix}.json"
 
 
-def proposal(pins, spec, state, attempt, previous=None, original=None, prior_intent=None):
+def seal_path(root, attempt):
+    # 06 has a closed allowlist inside ROOT. Use its separately locked,
+    # root-owned parent, independent of the recoverable journal.
+    return root.with_name(f"{root.name}-site-networks-{attempt:08d}.closed.json")
+
+
+def close_result(inst, attempt, result):
+    path = seal_path(inst.ROOT, attempt)
+    bootstrap.root_tree(path.parent)
+    seal = bootstrap.closure(attempt, digest(result))
+    with path.open("xb") as stream:
+        os.fchmod(stream.fileno(), 0o600)
+        stream.write(canonical(seal))
+        stream.flush()
+        os.fsync(stream.fileno())
+    inst.sync_dir(path.parent)
+    promotion.matches(promotion.record(path, RECONCILE), seal, RECONCILE)
+
+
+def proposal(pins, spec, state, attempt, previous=None, original=None, prior_intent=None, decision=None):
     plan = {"contract": "ouf.site-networks-plan.v1", **pins, "phase": "plan", "status": "PLANNED",
             "desiredSha256": digest(spec), "target": spec, "factsSha256": digest(state), "before": state}
     if original:
         plan["resume_plan"] = original
         plan["previousIntentSha256"] = prior_intent
+        if decision:
+            plan["reconciliation"] = decision
     return bootstrap.bind_attempt(plan, attempt, previous)
 
 
-def receipt(intent, state, probes, status, finished, duration):
+def receipt(intent, state, probes, status, finished, duration, effect=None):
     plan = intent["plan"]
     resources = state["resources"]
     networks = {key.partition(":")[2]: {k: row[k] for k in ("NetworkID", "ips", "aliases")}
@@ -559,6 +870,8 @@ def receipt(intent, state, probes, status, finished, duration):
               "probes": probes, "artifacts": [], "migrations": []}
     if status == "UNCERTAIN":
         result["reasonCode"] = RECONCILE
+        if effect:
+            result["lastEffect"] = effect
     return result
 
 
@@ -569,10 +882,10 @@ def reviewed(journal, plan, used):
     return review
 
 
-def history(journal, pins, spec, state, used, resume):
+def history(root, journal, pins, spec, state, used, resume):
     """Match every started effect to one observed addition, including after a crash."""
-    files = set(journal.glob("site-networks-*"))
-    previous = original = prior_intent = None
+    files = set(journal.glob("site-networks-*")) | set(root.parent.glob(root.name + "-site-networks-*"))
+    previous = original = prior_intent = decision = None
     attempt = 1
 
     def take(path):
@@ -583,7 +896,8 @@ def history(journal, pins, spec, state, used, resume):
     while files:
         intent = take(journal_path(journal, attempt, "intent"))
         before = intent["plan"]["before"]
-        plan = proposal(pins, spec, before, attempt, previous, original, prior_intent)
+        plan = proposal(pins, spec, before, attempt, previous, original, prior_intent, decision)
+        decision = None
         require(set(intent) == {"plan", "review", "startedAt"}, RECONCILE)
         promotion.matches(intent["plan"], plan, RECONCILE)
         approval = reviewed(journal, plan, used)
@@ -593,6 +907,8 @@ def history(journal, pins, spec, state, used, resume):
         original = original or plan["planSha256"]
         result_path = journal_path(journal, attempt, "result")
         result = take(result_path) if result_path in files else None
+        if result is not None:
+            promotion.matches(take(seal_path(root, attempt)), bootstrap.closure(attempt, digest(result)), RECONCILE)
         following = journal_path(journal, attempt + 1, "intent")
         final = (promotion.record(following, RECONCILE)["plan"]["before"]
                  if following in files else state)
@@ -606,8 +922,32 @@ def history(journal, pins, spec, state, used, resume):
             checkpoints.append(marker["before"])
         chain = [*checkpoints, final]
         promotion.matches(before, chain[0], RECONCILE)
-        for old, new in zip(chain, chain[1:]):
+        effect = None
+        for i, (old, new) in enumerate(zip(chain, chain[1:])):
             after_one(old, new)
+            path = journal_path(journal, attempt, f"returned-{i:08d}")
+            effect = None
+            if path not in files:
+                # Only a final, interrupted CREATE may have lost its response.
+                require(i == len(checkpoints) - 1 and (result is None or result["status"] == "UNCERTAIN"),
+                        RECONCILE)
+                continue
+            response = take(path)
+            action = old["pending"][0]
+            promotion.matches(response, {"intentSha256": digest(intent), "action": action,
+                                         "returned": response["returned"]}, RECONCILE)
+            observed = effect_identity(action, new)
+            effect = {**response, "observed": observed}
+            if canonical(observed) != canonical(response["returned"]):
+                require(i == len(checkpoints) - 1 and (result is None or result["status"] == "UNCERTAIN"),
+                        RECONCILE)
+                # A normal job review cannot implicitly adopt another identity.
+                decision = {"contract": "ouf.site-networks-reconciliation.v1",
+                            "decision": "ACCEPT_OBSERVED", "hostId": pins["hostId"],
+                            "planSha256": plan["planSha256"], "effect": effect,
+                            "receiptSha256": digest(result) if result else None}
+                path = journal / f"a2-reconcile-{digest(intent)}.json"
+                promotion.matches(promotion.record(path, RECONCILE), decision, RECONCILE)
         if result is not None:
             duration = result["durationMs"]
             require(type(duration) is int and duration >= 0
@@ -620,14 +960,15 @@ def history(journal, pins, spec, state, used, resume):
                 require([p["endpointId"] for p in result["probes"]] == sorted(spec["peers"])
                         and all(type(p["durationMs"]) is int and p["durationMs"] >= 0
                                 and p == {"name": "dns-tcp", "status": "VERIFIED",
+                                          "sources": spec["peers"][p["endpointId"]]["sources"],
                                           "durationMs": p["durationMs"], "endpointId": p["endpointId"]}
                                 for p in result["probes"]), RECONCILE)
                 return None, result
-            # UNCERTAIN records only the last *verified* state. The final effect
-            # may have completed before its readback or before process death.
+            # Never substitute today's observation for a different recorded one.
+            effects = [effect, dict(effect, observed=None)] if effect else [None]
             require(any(canonical(result) == canonical(receipt(
-                intent, observed, [], "UNCERTAIN", result["finishedAt"], duration))
-                for observed in chain[-2:]), RECONCILE)
+                intent, observed, [], "UNCERTAIN", result["finishedAt"], duration, last))
+                for observed in chain[-2:] for last in effects), RECONCILE)
             previous = digest(result)
         else:
             # No closed result after abrupt termination. Bind the exact open
@@ -636,16 +977,17 @@ def history(journal, pins, spec, state, used, resume):
         prior_intent = digest(intent)
         attempt += 1
     require(resume == original, RECONCILE)
-    return proposal(pins, spec, state, attempt, previous, original, prior_intent), None
+    return proposal(pins, spec, state, attempt, previous, original, prior_intent, decision), None
 
 
 def execute(inst, args, source, cfg, adapter_factory):
-    journal, site, ci, path, pins, reviews = authorize(inst, cfg, source, args)
+    journal, site, ci, path, pins, reviews, observers = authorize(inst, cfg, source, args)
     spec = desired(site, ci, cfg["hostId"])
+    bind_observers(spec, observers)
     adapter = adapter_factory(path)
     state, _ = observe(spec, adapter)
     promotion.matches(authorize(inst, cfg, source, args)[4], pins, DRIFT)
-    plan, ready = history(journal, pins, spec, state, reviews, args.resume_plan_sha256)
+    plan, ready = history(inst.ROOT, journal, pins, spec, state, reviews, args.resume_plan_sha256)
     if ready:
         require(args.mode == "plan" or args.plan_sha256 == ready["planSha256"], DRIFT)
         return {"status": "UNCHANGED", "planSha256": ready["planSha256"],
@@ -659,6 +1001,9 @@ def execute(inst, args, source, cfg, adapter_factory):
         fresh, checks = observe(spec, adapter_factory(path))
         promotion.matches(fresh, state, DRIFT)
         promotion.matches(reviewed(journal, plan, reviews), review, REVIEW)
+        if "reconciliation" in plan:
+            decision = journal / ("a2-reconcile-" + plan["previousIntentSha256"] + ".json")
+            promotion.matches(promotion.record(decision, RECONCILE), plan["reconciliation"], RECONCILE)
         # Recheck both grants after the potentially slow flow probes.
         current = authorize(inst, cfg, source, args)
         promotion.matches(current[4], pins, DRIFT)
@@ -671,20 +1016,27 @@ def execute(inst, args, source, cfg, adapter_factory):
     intent = {"plan": plan, "review": review, "startedAt": started.isoformat()}
     bootstrap.append_record(inst, journal_path(journal, attempt, "intent"), intent)
     status = "UNCERTAIN"
+    effect = None
     try:
         for index, action in enumerate(plan["before"]["pending"]):
             verify()
             marker = {"intentSha256": digest(intent), "before": state}
             bootstrap.append_record(inst, journal_path(journal, attempt, f"effect-{index:08d}"), marker)
+            effect = None
             created = adapter.create(action, spec)
+            response = {"intentSha256": digest(intent), "action": action, "returned": created}
+            effect = {**response, "observed": None}
+            bootstrap.append_record(inst, journal_path(journal, attempt, f"returned-{index:08d}"), response)
             observed, _ = observe(spec, adapter)
-            after_one(state, observed, created)
+            effect["observed"] = effect_identity(action, observed)
+            promotion.matches(effect["observed"], created, RECONCILE)
+            after_one(state, observed)
             state = observed
         probes = verify()
-        require(not state["pending"], RECONCILE)
+        require(not state["pending"] and all(p["status"] == "VERIFIED" for p in probes), RECONCILE)
         # Reread the exact prefix before closing. Reconciliation may observe
         # the last addition, but can never infer a missing CREATE from a retry.
-        history(journal, pins, spec, state, set(), plan.get("resume_plan", plan["planSha256"]))
+        history(inst.ROOT, journal, pins, spec, state, set(), plan.get("resume_plan", plan["planSha256"]))
         status = "READY"
     except Exception:
         raise bootstrap.Invalid(RECONCILE, "$.paths.journal") from None
@@ -692,8 +1044,9 @@ def execute(inst, args, source, cfg, adapter_factory):
         finished = datetime.now(timezone.utc)
         require(finished >= started, RECONCILE)
         result = receipt(intent, state, probes if status == "READY" else [], status,
-                         finished.isoformat(), (time.monotonic_ns() - clock) // 1_000_000)
+                         finished.isoformat(), (time.monotonic_ns() - clock) // 1_000_000, effect)
         bootstrap.append_record(inst, journal_path(journal, attempt, "result"), result)
+        close_result(inst, attempt, result)
     return result
 
 

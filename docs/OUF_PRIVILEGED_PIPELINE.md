@@ -370,6 +370,17 @@ promozione locale di inventario, `validFrom`, `validUntil` e `dockerSocket`
 assoluto, canonico e in custodia root. Conservare output e documenti
 nel contesto privato. Il piano contiene percorsi e coordinate di rete.
 
+Per i flussi verso altri host includere nel mandato anche `dnsObservers`.
+Per ogni rete sorgente dei consumatori locali indicare un osservatore
+dedicato già in esecuzione con `cid` completo, `ipv4` libera nella subnet
+e `connect` booleano. Il custode prepara gli osservatori senza override DNS,
+uno per rete, senza altre reti oltre all'eventuale bridge predefinito.
+Con `connect: false` l'osservatore deve essere già collegato. Solo con
+`connect: true` il piano può includere l'azione `observer`, che collega quel
+CID all'ID verificato della rete locale sull'IPv4 indicata. Il collegamento
+rimane disponibile per le riletture. A2 non crea, esegue comandi dentro
+o rimuove container. Servono `nsenter`, `ip` e `dig` sull'host.
+
 ```sh
 /usr/bin/python3 -I -B scripts/install-ouf-a2.py plan "$A2_PROFILE" --profile-kind promotion --operation site-networks --target-id "$HOST_ID"
 ```
@@ -388,8 +399,10 @@ solo il digest confermato dal job.
   è la chiave C2. A2 sceglie la prima IPv4 utilizzabile libera da
   allocazioni e listener e deriva il nome del bridge dall'impronta di
   installazione, host, owner e rete. Verifica Engine locale API 1.44,
-  IPAM, interfacce, rotte, porte TCP anche pubblicate, nomi, endpoint,
-  alias, mount e volumi esistenti. IPv6 resta in attesa di
+  IPAM, interfacce, rotte, listener TCP, pubblicazioni configurate e
+  assegnazioni effettive anche dinamiche. Incrocia CID, identità degli
+  endpoint, nomi, indirizzi e prefissi. Confronta alias e nomi DNS fra
+  le viste che li espongono. IPv6 resta in attesa di
   `22:IPV6_FRAME`. Docker assegna le MAC.
 * Ogni volume C2 è una directory sotto una radice autorizzata. Il volume
   Docker locale con nome `volumeId` usa un bind della stessa directory.
@@ -398,17 +411,27 @@ solo il digest confermato dal job.
   necessari mancanti, root 0700, e la foglia con UID, GID e modo C2.
   Verifica i componenti senza seguire link, confronta dispositivo e inode,
   applica i permessi solo su directory appena create e conserva i dati.
+  I percorsi di policy devono coincidere con la forma assoluta risolta.
+  Per le collisioni si risolvono anche le sorgenti estranee di bind e
+  volumi, inclusi link, risalite e barre iniziali multiple.
 * La rete di destinazione dichiara il flusso. Solo il mittente locale
   risolve il DNS e prova TCP verso indirizzo e porta ammessi. Predisporre
   destinazioni di prova raggiungibili prima di eseguire il piano.
   Il passo non cambia DNS, firewall, reti estranee o IAM. Gli alias
-  rimangono nella rete Docker. La sonda non scambia dati applicativi.
+  rimangono nella rete Docker. Per ciascuna rete del consumatore A2 esclude
+  i nomi già occupati, compresi quelli dei container estranei. Interroga
+  il resolver Docker per A e AAAA dal namespace di rete dell'osservatore
+  e verifica la coppia di interfacce e l'unico indirizzo ammesso.
+  Finché manca la rete o il collegamento autorizzato, il controllo
+  DNS/TCP dall'host è solo `PREFLIGHT`. Per `READY` e `UNCHANGED` tutte
+  le reti sorgenti devono superare la sonda. Nessun dato applicativo.
   La verifica dei certificati e TLS spetta al passo 11.
 
 ### Rilettura e ripresa
 
 Nel journal `site-networks-<tentativo>.intent.json` conserva piano,
-review e avvio. Ogni `.effect-<indice>.json` precede una sola creazione.
+review e avvio. Ogni `.effect-<indice>.json` precede un solo effetto.
+Il record `.returned-<indice>.json` fissa la risposta prima della rilettura.
 I progressivi hanno almeno otto cifre, a partire da uno per il tentativo
 e da zero per l'effetto. La rilettura deve mostrare esattamente l'aggiunta
 prevista. La ricevuta privata C6 `.result.json` lega l'intento a risorse,
@@ -416,6 +439,12 @@ flussi e sonde. Solo con `READY` usare `networks` come inventario per
 `frame_spec.validate_networks` con `target.bindings` dell'istanza. Prima
 del CREATE del modulo rileggere le occupazioni. `UNCHANGED` rinvia alla
 ricevuta verificata senza scrivere. Il risultato riguarda solo l'host.
+
+Ogni ricevuta, anche `UNCERTAIN`, richiede un sigillo separato in
+`<ROOT>-site-networks-<tentativo>.closed.json`, accanto alla directory
+privata di A2 sotto il lock del padre. Il formato di 06 vincola
+`attempt` e `receiptSha256`. Assenza, alterazione o sigillo orfano
+bloccano la catena. Preservare anche i file parziali.
 
 Se l'intento resta aperto o la ricevuta indica `UNCERTAIN`, sospendere i
 dipendenti, preservare i parziali e confrontare journal, Engine e filesystem.
@@ -425,6 +454,18 @@ l'intento precedente, la ricevuta se presente e le sole creazioni residue.
 Serve una nuova review del nuovo digest. Se un effetto iniziato manca,
 l'identità diverge o la catena è incompleta, isolare e conservare i dati.
 Nessuna riparazione automatica o rimozione.
+
+Se `lastEffect.returned` e `lastEffect.observed` divergono, il solo
+digest originale non abilita la ripresa. Dopo il riscontro indipendente
+del custode, per accettare esattamente l'identità riletta depositare
+nel journal privato `a2-reconcile-<intentSha256>.json` in C4, root 0600.
+I soli campi sono `contract` uguale a `ouf.site-networks-reconciliation.v1`,
+`decision` uguale ad `ACCEPT_OBSERVED`, `hostId`, `planSha256` del tentativo
+incerto, `receiptSha256` della ricevuta ed `effect` con `intentSha256`,
+`action`, `returned` e `observed` esatti. Se il processo si è interrotto
+prima della ricevuta usare `receiptSha256` nullo e il record della risposta
+con l'identità riletta. La nuova review vincola anche questa decisione.
+In assenza di decisione mantenere l'isolamento.
 
 **D-082**. Per PET-gateway-012, livello esercizio, il caso
 `Governed.test_gateway_network_drift_under_lock` della suite
