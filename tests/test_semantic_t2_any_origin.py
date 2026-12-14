@@ -18,6 +18,15 @@ ROOT, T2 = historical.ROOT, historical.T2
 AUTH = 'tools/semantic_provider_operation/authorization.py'
 
 
+DRAIN = dict(maxSeconds=17, operationsTenant="fixture", capability="ouf.semantic.discovery.operations.read",
+             sourceHost="source.invalid", targetHost="target.invalid", sourceDigest="a"*64, targetDigest="a"*64,
+             v33Sha256="3"*64, v33Checksum=33)
+
+
+STEP_A = {"forward": "forward-A", "return": "return-A-to-85"}
+STEP_B = {"forward": "forward-B", "return": "return-B-to-A"}
+
+
 class AnyOrigin(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -486,6 +495,244 @@ class AnyOrigin(unittest.TestCase):
                 self.assertEqual(origin['documents'][f'versions/{n}/{T2.SOUTHBOUND}'],
                                  back['documents'][f'versions/{n + 2}/{T2.SOUTHBOUND}'])
 
+    def test_row_model_book_recomputes_target_before_stop(self):
+        image = 'sha256:' + '3'*64
+        env = ['KEEP=yes', 'OUF_SEM_ROW_MODEL_REMOTE_ENABLED=false']
+        old = dict(Id='a'*64, Image=image, Config=dict(Hostname='fixture', Env=env),
+                   HostConfig={}, NetworkSettings={'Networks': {'backend': {
+                       'Aliases': ['a'*12, 'service', '0123456789ab']}}}, Mounts=[], Path='gate', Args=[])
+        new = 'sha256:' + '8'*64
+        old['Config']['Image'] = image
+        target = {**old, 'Image': new, 'Config': dict(Image=new, Hostname='fixture', Env=list(env))}
+        target['NetworkSettings'] = {'Networks': {'backend': {'Aliases': ['service', '0123456789ab']}}}
+        original = dict(image=image, configurationSha256=T2.S.semantic_configuration(old))
+        on = dict(enabled=True, remoteEnabled=True, v2Enabled=True)
+        model = dict(operation='rowModel', roles=STEP_A, discoveryDrain=DRAIN, origin=45, forward=46, **{'return': 47},
+                     before=dict.fromkeys(on, False), after=dict.fromkeys(on, False), present=dict(on, enabled=False, v2Enabled=False),
+                     sourceSha256=original['configurationSha256'], targetSha256=T2.S.semantic_configuration(target),
+                     sourceImage=image, targetImage=new, sourceCiSha256='1'*64, sourceArchiveSha256='2'*64,
+                     ciSha256='4'*64, archiveSha256='5'*64, qualificationSha256='6'*64)
+        T2.check_row_frame(old, original, model)
+        allocated = dict(target, Id='b'*64)
+        endpoint = allocated['NetworkSettings']['Networks']['backend']
+        endpoint['Aliases'].append('b'*12)
+        T2.check_row_target(allocated, model)
+        for aliases in (['b'*12, 'service'], ['b'*12, 'service', 'a'*12], endpoint['Aliases'] + ['extra']):
+            with patch.dict(endpoint, Aliases=aliases), self.assertRaises(T2.A.OperationDenied):
+                T2.check_row_target(allocated, model)
+        for drift in (dict(targetImage=image), dict(targetImage='tag:latest'),
+                      dict(present=on), dict(targetSha256='7'*64), dict(after=dict(on, v2Enabled=False))):
+            with self.assertRaises(T2.A.OperationDenied):
+                T2.check_row_frame(old, original, {**model, **drift})
+        with self.assertRaisesRegex(T2.A.OperationDenied, T2.PEER):
+            T2.check_profile(original, dict(original, configurationSha256=model['targetSha256']), returning=False, model=model)
+
+    def test_row_model_signed_pair(self):
+        base, retained = list(self.publications())[-1]
+        origin = self.issue(self.selected(base, retained), base)
+        C = self.C
+        projected = dict(Id="2"*64, Config=dict(Hostname="2"*12, Image="sha256:"+"7"*64),
+                         HostConfig={}, Mounts=[], Path="gate", Args=[],
+                         NetworkSettings={"Networks": {"backend": {"Aliases": ["service"]}}})
+        endpoint = {"Aliases": ["service", "2"*12]}
+        live = dict(projected, NetworkSettings={"Networks": {"backend": endpoint}})
+
+        def select(forward=None, *, allocated=False):
+            inputs = self.selected(origin, retained, forward)
+            files = inputs["files"]
+            selection = C.document(files[T2.INPUT])
+            old = selection["originalProfile"]
+            target = {**old, "image": projected["Config"]["Image"],
+                      "configurationSha256": T2.S.semantic_configuration(projected)}
+            on = dict(enabled=True, remoteEnabled=True, v2Enabled=True)
+            model = dict(operation="rowModel", roles=STEP_A, discoveryDrain=DRAIN, origin=45, forward=46, **{"return": 47},
+                         before=dict.fromkeys(on, False), after=dict.fromkeys(on, False), present=dict.fromkeys(on, False),
+                         sourceSha256=old["configurationSha256"], targetSha256=target["configurationSha256"],
+                         sourceImage=old["image"], targetImage=target["image"],
+                         sourceCiSha256="1"*64, sourceArchiveSha256="2"*64,
+                         ciSha256="4"*64, archiveSha256="5"*64, qualificationSha256="6"*64)
+            selection.update(schema=T2.ROW_RELEASE, rowModel=model, siteSha256="8"*64,
+                             role=STEP_A["return" if forward else "forward"],
+                             direction="return" if forward else "forward", forwardProfile=target if forward else None)
+            if allocated:
+                target["configurationSha256"] = T2.S.semantic_configuration(live)
+                selection["allocationSha256"] = T2.allocation_stamp(model, target)
+            files[T2.INPUT] = C.canonical(selection)
+            files["semanticProfile"] = C.canonical(old if forward else target)
+            return inputs
+        inputs = select()
+        chosen = C.document(inputs["files"][T2.INPUT])
+        site = dict(schema=self.book["ROW_SITE"], originalCid=chosen["originalCid"],
+                    rowModel=chosen["rowModel"], image=chosen["rowModel"]["targetImage"])
+        self.book["check_selection"](site, chosen["siteSha256"], chosen)
+        with self.assertRaises(T2.A.OperationDenied):
+            self.book["check_selection"](site, "9"*64, chosen)
+        for edit in (dict(role=STEP_B["forward"]), dict(direction="return"), dict(selectedCid=chosen["originalCid"]), dict(sequence=48)):
+            with self.assertRaises(T2.A.OperationDenied):
+                T2.selection(C.canonical({**chosen, **edit}), C.document)
+        with self.assertRaises(T2.A.OperationDenied):
+            self.book["check_selection"](dict(site, image=chosen["originalProfile"]["image"]), chosen["siteSha256"], chosen)
+        forward = self.issue(inputs, origin)
+        back = self.issue(select(forward), forward)
+        allocated_inputs = select(allocated=True)
+        allocated = self.issue(allocated_inputs, origin)
+        with patch.object(T2.S, "semantic_observe", return_value=({}, live)):
+            T2.observe(allocated, allocated_inputs["files"][T2.INPUT], C.document)
+            with patch.dict(endpoint, Aliases=["extra", "2"*12]), self.assertRaisesRegex(
+                    T2.A.OperationDenied, T2.PEER):
+                T2.observe(allocated, allocated_inputs["files"][T2.INPUT], C.document)
+        returned = self.issue(select(allocated, allocated=True), allocated)
+        self.assertEqual(returned["documents"]["versions/47/" + T2.SOUTHBOUND],
+                         origin["documents"]["versions/45/" + T2.SOUTHBOUND])
+        for prior, data in ((origin, select(allocated=True)), (allocated, select(allocated, allocated=True))):
+            selected = C.document(data["files"][T2.INPUT])
+            selected["allocationSha256"] = "0"*64
+            data["files"][T2.INPUT] = C.canonical(selected)
+            with self.assertRaises(T2.A.OperationDenied):
+                self.issue(data, prior)
+        for prior, data in ((origin, select()), (forward, select(forward))):
+            files = data["files"]
+            profile = C.document(files["semanticProfile"])
+            files["semanticProfile"] = C.canonical(dict(profile, image="sha256:"+"9"*64))
+            with self.assertRaises(T2.A.OperationDenied):
+                self.issue(data, prior)
+        self.assertEqual(origin["documents"]["versions/45/" + T2.SOUTHBOUND],
+                         back["documents"]["versions/47/" + T2.SOUTHBOUND])
+        for prior, data in ((origin, inputs), (forward, select(forward))):
+            selected = C.document(data["files"][T2.INPUT])
+            selected["rowModel"]["targetSha256"] = "9"*64
+            data["files"][T2.INPUT] = C.canonical(selected)
+            with self.assertRaises(T2.A.OperationDenied):
+                self.issue(data, prior)
+
+    def test_forward_b_directly_supersedes_a_and_returns_to_it(self):
+        C = self.C
+        base, retained = list(self.publications())[-1]
+        origin = self.issue(self.selected(base, retained), base)
+        first = self.selected(origin, retained)
+        fields = first["files"]
+        selection = C.document(fields[T2.INPUT])
+        old = selection["originalProfile"]
+        peer = dict(old, image="sha256:"+"7"*64, configurationSha256="3"*64)
+        off = dict(enabled=False, remoteEnabled=False, v2Enabled=False)
+        model = dict(operation="rowModel", roles=STEP_A, discoveryDrain=DRAIN, origin=45, forward=46, **{"return": 47},
+                     before=off, after=off, present=off, sourceSha256=old["configurationSha256"],
+                     targetSha256=peer["configurationSha256"], sourceImage=old["image"], targetImage=peer["image"],
+                     sourceCiSha256="1"*64, sourceArchiveSha256="2"*64,
+                     ciSha256="4"*64, archiveSha256="5"*64, qualificationSha256="6"*64)
+        fields[T2.INPUT] = C.canonical(dict(selection, schema=T2.ROW_RELEASE, rowModel=model,
+                                            direction="forward", role=STEP_A["forward"], siteSha256="8"*64))
+        fields["semanticProfile"] = C.canonical(peer)
+        issued = self.issue(first, origin)
+        auth = C.document(issued["authorization"])
+        root = C.document(fields["settings"])["installRoot"]
+        docs = T2.publication(root, auth, lambda name, _: issued["documents"]["versions/46/"+name], C.document)
+        active = dict(peer, configurationSha256="9"*64)
+        second = dict(model, roles=STEP_B, discoveryDrain=dict(DRAIN, targetDigest="b"*64), origin=46, forward=47, **{"return": 48}, sourceImage=peer["image"],
+                      sourceSha256=peer["configurationSha256"], targetSha256=active["configurationSha256"],
+                      sourceCiSha256=model["ciSha256"], sourceArchiveSha256=model["archiveSha256"],
+                      after=dict.fromkeys(off, True), ontopia=dict(snapshotDirectory="/fixture", manifestSha256="a"*64))
+        result = dict(worker="on", readiness="UP", ingress="VERIFIED", probe="C_PROBE_PASSED")
+        intent = dict(run="12", direction="forward", attempt="1", release="next", queue="empty", commit="a"*40)
+        plan = dict(head=45, sequence=46, old="1"*64, rowModel=model,
+                    intent=C.sha(C.canonical(dict(intent, run="11"))))
+        resumed = dict(plan, intent=C.sha(C.canonical(intent)), resume=dict(origin="11"))
+        approved = C.sha(C.canonical(resumed))
+        closure = dict(head=46, result=C.sha(C.canonical(result)), pointers={
+            "forward": dict(run="11", plan=C.sha(C.canonical(plan))), "forward-stage": dict(run="12")})
+        # Neither the role nor the permitted image delta depends on the sequence.
+        for pair in (model, second):
+            shifted = dict(pair, origin=60, forward=61, **{"return": 62})
+            T2.row_commitment(shifted, C.require)
+            for edit in (dict(forward=62), {"return": 63}, dict(roles=STEP_A if pair is second else STEP_B)):
+                with self.assertRaises(T2.A.OperationDenied):
+                    T2.row_commitment({**shifted, **edit}, C.require)
+        site = dict(rowModel=second, originalCid="2"*64,
+                    closedA=dict(path="state/12/closed-forward", sha256=C.sha(C.canonical(closure))))
+        stamp = "7"*64
+        stage = dict(parent=approved, cid=site["originalCid"], profile=peer, issue=dict(planSha256=stamp, payload=auth,
+                     payloadSha256=C.sha(issued["authorization"])))
+        review = dict(request=dict(intent, phase="sign", digest=stamp), review="b"*64)
+        applied = dict(request=dict(intent, phase="apply", digest=approved), review="a"*64)
+        claim = {"parent": C.sha(C.canonical(stage)), "plan": stamp}
+        documents = {"state/12/result": result, "state/11/plan": plan, "state/12/plan": resumed,
+                     "state/12/stage": stage, "state/12/sign.review": review, "state/12/issue.claim": claim,
+                     "state/12/apply.review": applied}
+
+        from tools.privileged_executor.semantic_t2_install_books import verify_activation_source
+
+        documents["state/12/closed-forward"] = closure
+
+        def verify():
+            verify_activation_source(site, C.sha(C.canonical(auth)),
+                                     lambda path: documents[path.as_posix()], C.require)
+
+        verify()
+        with (patch.dict(stage["issue"], payload={"sequence": 46}),
+              patch.dict(claim, parent=C.sha(C.canonical(stage))), self.assertRaises(T2.A.OperationDenied)):
+            verify()
+        for record in (review, applied):
+            for change in (dict(review=None), dict(review=123), dict(review="A"*64), dict(review="a"*63),
+                           dict(review="0"*64), dict(extra=True), dict(request=None)):
+                with self.subTest(change=change), patch.dict(record, change), self.assertRaises(T2.A.OperationDenied):
+                    verify()
+        for field in ("queue", "commit", "release"):
+            # Re-seal the intent too, so checking its digest alone is insufficient.
+            reduced = {k: v for k, v in intent.items() if k != field}
+            with (patch.dict(resumed, intent=C.sha(C.canonical(reduced))),
+                  patch.dict(stage, parent=C.sha(C.canonical(resumed))),
+                  patch.dict(claim, parent=C.sha(C.canonical(stage))),
+                  patch.dict(review, request=dict(reduced, phase="sign", digest=stamp)),
+                  patch.dict(applied, request=dict(reduced, phase="apply", digest=stage["parent"])),
+                  self.subTest(field=field), self.assertRaises(T2.A.OperationDenied)):
+                verify()
+        # Keep the issue digest valid. A different mandate must never authorize this stage.
+        for edit in (dict(run="11"), dict(phase="apply"), dict(direction="return")):
+            with self.subTest(edit=edit), patch.dict(review["request"], edit), self.assertRaises(T2.A.OperationDenied):
+                verify()
+        with (patch.dict(review["request"], queue="preserve"), patch.dict(applied["request"], queue="preserve"),
+              self.assertRaises(T2.A.OperationDenied)):
+            verify()
+        with patch.dict(applied["request"], digest="0"*64), self.assertRaises(T2.A.OperationDenied):
+            verify()
+        with patch.dict(stage, parent="0"*64), patch.dict(claim, parent=C.sha(C.canonical(stage))), \
+                self.assertRaises(T2.A.OperationDenied):
+            verify()
+        for obj, change in ((closure, dict(head=47)), (second, dict(ciSha256="9"*64)),
+                            (claim, dict(parent="8"*64)), (review, dict(request={"digest": "9"*64})),
+                            (site, dict(originalCid="3"*64))):
+            with patch.dict(obj, change), self.assertRaises(T2.A.OperationDenied):
+                verify()
+
+        def select(forward=None):
+            inputs = self.selected(issued, retained, forward)
+            files = inputs["files"]
+            choice = C.document(files[T2.INPUT])
+            choice.update(schema=T2.ROW_RELEASE, rowModel=second, siteSha256="9"*64,
+                          role=STEP_B["return" if forward else "forward"],
+                          direction="return" if forward else "forward", originalCid="2"*64,
+                          selectedCid=("2" if forward else "3")*64, forwardProfile=active if forward else None)
+            files[T2.INPUT] = C.canonical(choice)
+            files["semanticProfile"] = C.canonical(peer if forward else active)
+            return inputs
+        with self.assertRaises(T2.A.OperationDenied):
+            self.issue(self.selected(issued, retained), issued)  # v2 cannot substitute an image for B
+        forward = self.issue(select(), issued)
+        back = self.issue(select(forward), forward)
+        for seq, previous, current in ((47, issued, forward), (48, forward, back)):
+            payload = C.document(current["authorization"])
+            self.assertEqual(payload["sequence"], seq)
+            self.assertEqual(payload["supersedes"], C.sha(previous["authorization"]))
+        self.assertEqual(back["documents"]["versions/48/"+T2.SOUTHBOUND], docs[T2.SOUTHBOUND])
+        for edit in (dict(roles=STEP_A), dict(origin=47), dict(forward=48), dict(targetImage=old["image"]), dict(ontopia=None), dict(after=off),
+                     dict(archiveSha256="2"*64), dict(sourceCiSha256="1"*64)):
+            with patch.dict(second, edit), self.assertRaises(T2.A.OperationDenied):
+                self.issue(select(), issued)
+        bad = select(forward)
+        bad["files"]["semanticProfile"] = C.canonical(old)
+        with self.assertRaises(T2.A.OperationDenied):
+            self.issue(bad, forward)
+
     def test_non_peer_drift_and_unlinked_return_are_refused(self):
         _, (origin, files), _ = self.publications()
         inputs = self.selected(origin, files)
@@ -673,23 +920,40 @@ class AnyOrigin(unittest.TestCase):
                 pins(ROOT, profile, dict.fromkeys(tool['release_roles'](42), artifact),
                      artifact, origin=42, release_books=books)
 
+    def test_reviewed_delivery_renders_only_requested_pair_at_chain_limit(self):
+        from contextlib import nullcontext
+        review = self.pin['reviewed_delivery']
+        generator = {'git_sources': lambda _: nullcontext(None)}
+        def delivery(repo, revision, origin, generator, sources):
+            return self.pin['release_roles'](origin), {}
+
+        with patch.object(runpy, 'run_path', return_value=generator), \
+                patch.dict(review.__globals__, release_delivery=delivery):
+            wrappers, _ = review(ROOT, 'a'*40, 254)
+            self.assertEqual(wrappers, self.pin['release_roles'](254))
+            with self.assertRaises(self.pin['Held']):
+                review(ROOT, 'a'*40, 255)
+
     def test_delivery_seals_new_books_at_the_two_selected_sequences(self):
         generator = runpy.run_path(str(ROOT / 'scripts/gen_r3_runbook_delivery.py'))
         revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT).decode().strip()
         names = ('scripts/semantic-t2-r3-book.py', 'tools/semantic_provider_r3/semantic_t2.py',
-                 self.C.MANDATES)
+                 'tools/privileged_executor/semantic_t2_install_books.py', self.C.MANDATES)
         overrides = {name: (ROOT / name).read_bytes().replace(b'\r\n', b'\n')
                      for name in (*names, 'scripts/gen_r3_runbook_delivery.py',
                                   'scripts/semantic_t2_book_sources.py')}
         with generator['git_sources'](revision) as base:
             working = generator['OverlaySources'](base, overrides)
-            books, delivery = self.pin['release_delivery'](ROOT, revision, 44, generator, working)
-        digest = self.C.sha(delivery['SHA256SUMS']).encode()
-        installer = runpy.run_path(str(ROOT / 'scripts/install-ouf-a2.py'))
-        for operation, number in (('issue', 45), ('upgrade', 45), ('issue', 46), ('upgrade', 46)):
-            book = books[f'r3-{operation}-v{number}.sh']
-            installer['check_book_family'](book, operation, str(number), 't2-release-44',
-                                            {'t2-release-44': digest})
-        for name in names:
-            self.assertEqual(delivery[name], overrides[name])
+            installer = runpy.run_path(str(ROOT / 'scripts/install-ouf-a2.py'))
+            for origin in (44, 45, 46):
+                family = f't2-release-{origin}'
+                books, delivery = self.pin['release_delivery'](ROOT, revision, origin, generator, working)
+                digest = self.C.sha(delivery['SHA256SUMS']).encode()
+                self.assertEqual(len(books), 4)
+                for number in (origin + 1, origin + 2):
+                    for operation in ('issue', 'upgrade'):
+                        book = books[f'r3-{operation}-v{number}.sh']
+                        installer['check_book_family'](book, operation, str(number), family, {family: digest})
+                for name in names:
+                    self.assertEqual(delivery[name], overrides[name])
 

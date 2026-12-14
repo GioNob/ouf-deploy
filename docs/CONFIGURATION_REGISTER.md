@@ -49,6 +49,16 @@ Per R-059 la lista chiusa degli argv `dedicated` contiene una sola voce per `mcp
 
 ## Esecutore privilegiato condiviso
 
+Per [D-140 e D-141](OUF_SEMANTIC_T2_RELEASE_ANY_ORIGIN.md#d-140)
+`deploy.a2.semantic-row-model@5` censisce profilo A2 e custodia R3.
+Cifrare siti v5, pin, wrapper, indici, manifest OntoPiA, ricevute, qualifiche
+e journal prima e dopo ciascun ritiro. Conservare separatamente i due ZIP
+e i pin CI di #85 e del task 80. Al ripristino confrontare catena firmata,
+ruoli, chiusura di A, CID e digest. Conservare le due prove di drain e gli
+eventi PostgreSQL. Escludere `operations-token.json` dalla cattura.
+Provare su V33 il ritorno 47 al CID della 45 con `LEGACY` e la 48 al CID
+della 46 con l’ENV originale della 45.
+
 La voce `deploy.a2.successor-image@1` copre lo ZIP Semantic selezionato, entrambi gli image ID, gli inventari Flyway e la review sul CID al cancello. La restituzione del CID originario presuppone la compatibilità dello schema applicato con l’immagine conservata, qualificata nel task-24c. [Custodia e prova di ripristino](../tools/privileged_executor/host-register.json)
 
 Le voci `deploy.a2.executor@2`, `deploy.a2.profile@2` e `deploy.a2.journal@2` registrano sorgenti, custode, cattura, ordine di ripristino e prova. Ripristinare insieme il journal del run e quello del modulo per riconciliare la terza approvazione con il CID al cancello. La configurazione dell’inventario contiene container, socket locale, ruolo, database e mappa IAM. La ricevuta della prova chatbot segue la ricevuta del cutover. [Registro host](../tools/privileged_executor/host-register.json)

@@ -113,6 +113,16 @@ D107_SOURCE_REFERENCES = {
 }
 
 
+# Fixed pre-review locations after tasks 77a and 77b. Keep both release oracles unchanged.
+D139_SOURCE_REFERENCE = "15365bb6a7fc3f9420d1f05981030f8ef609acf1"
+D139_SOURCE_PATHS = frozenset({
+    "scripts/install-ouf-a2.py",
+    "tools/privileged_executor/host-register.json",
+    "tools/privileged_executor/pipeline.py",
+    "tools/privileged_executor/semantic.py",
+})
+
+
 def installer_plan(root, profile, fail_read=0):
     # Supply private, root-owned metadata for the temporary profile on unprivileged hosts.
     launcher = dedent("""\
@@ -721,6 +731,7 @@ class NoDeltaParity(unittest.TestCase):
         references.update(M8_D104_SOURCE_REFERENCES)
         references.update(dict.fromkeys(APISIX_KEY_SOURCE_HUNKS, APISIX_KEY_SOURCE_REFERENCE))
         references.update(dict.fromkeys(D136_SOURCE_PATHS, D136_SOURCE_REFERENCE))
+        references.update(dict.fromkeys(D139_SOURCE_PATHS, D139_SOURCE_REFERENCE))
         paths.update(references)
         for path in sorted(paths):
             with self.subTest(path=path):

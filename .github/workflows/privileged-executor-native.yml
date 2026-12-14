@@ -4,6 +4,7 @@ on:
     paths:
       - 'tools/privileged_executor/**'
       - 'tools/module_release/**'
+      - 'tools/semantic_row_transport.py'
       - 'tools/analysis_mandate_deploy/**'
       - 'tools/platform_restart/**'
       - 'scripts/platform-restart.py'

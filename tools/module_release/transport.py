@@ -91,7 +91,7 @@ def transport(profile, run_id, artifact_id, inbox):
     if module in PUBLISHER_RECEIPT_MODULES:
         validate_transport_publisher(profile)
     ci = select(spec, run_id, artifact_id, github)
-    pinned = module in PINNED_MODULES
+    pinned = module in PINNED_MODULES or (spec.get("manifestSchema") == SEMANTIC_SCHEMA and "sourceBranch" in spec)
     if pinned:
         validate_ci(profile["ci"])
         require(all(ci[k] == profile["ci"][k] for k in ("runId", "runAttempt", "artifactId", "zipSha256")),

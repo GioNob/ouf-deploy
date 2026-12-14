@@ -4,12 +4,14 @@ from contextlib import contextmanager, nullcontext
 import json
 import os
 from pathlib import Path
+import runpy
 import signal
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -21,11 +23,111 @@ import pipeline
 import queue_inventory as queue
 import runbooks
 import semantic
+import semantic_t2_install_books as row_rules
 import store
 from semantic_dns_policy import SEMANTIC_BINDING
 
 
 R3_WINDOW = {"schema": mandate.R3_WINDOW_SCHEMA, "opensAt": 100, "closesAt": 110}
+
+
+DRAIN = dict(maxSeconds=17, operationsTenant="fixture", capability="ouf.semantic.discovery.operations.read",
+             sourceHost="source.invalid", targetHost="target.invalid", sourceDigest="a"*64, targetDigest="a"*64,
+             v33Sha256="3"*64, v33Checksum=33)
+V33_PIN = dict(name="V33__discovery_frame.sql", sha256=DRAIN["v33Sha256"])
+
+
+STEP_A = {"forward": "forward-A", "return": "return-A-to-85"}
+STEP_B = {"forward": "forward-B", "return": "return-B-to-A"}
+
+
+def row_files(patches):
+    """Supply POSIX ownership on Windows, preserving actual file identity, size and links."""
+    metadata = {}
+    paths = {}
+    def info(path, actual):
+        fields = {k: getattr(actual, k) for k in (
+            "st_dev", "st_ino", "st_nlink", "st_size", "st_mtime_ns", "st_ctime_ns")}
+        fields.update(st_uid=0, st_gid=0, st_mode=0o40700 if path.is_dir() else 0o100600)
+        if os.name == "nt":  # Windows lstat reports creation time instead of the link change.
+            fields["st_ctime_ns"] = path.lstat().st_ctime_ns
+        fields.update(metadata.get(path, {}))
+        return SimpleNamespace(**fields)
+
+    def opened(path, flags):
+        fd = os.open(path, flags | getattr(os, "O_BINARY", 0))
+        paths[fd] = path
+        return fd
+
+    for module in (row_rules, sys.modules["tools.privileged_executor.semantic_t2_install_books"]):
+        fs = patches.enter_context(patch.object(module, "os", wraps=os))
+        fs.O_RDONLY, fs.O_NOFOLLOW, fs.O_NONBLOCK = os.O_RDONLY, 0, 0
+        fs.open.side_effect = opened
+        fs.fstat.side_effect = lambda fd: info(paths[fd], os.fstat(fd))
+        fs.lstat.side_effect = lambda path: info(path, path.lstat())
+    return metadata
+
+
+def row_inputs(root, origin, book):
+    settings = root / "settings.json"
+    store.save(settings, dict(installRoot=str(root)))
+    pin = dict(path=str(settings), sha256=mandate.digest(store.read(settings)))
+    C = book["C"]
+    index = dict(schema="ouf.semantic-provider-r3-inputs.v1", files=dict.fromkeys(C.DATA_INPUTS, pin),
+                 sources={C.MANDATES: pin, "tools/semantic_provider_operation/authorization.py": pin})
+    path = root / f"semantic-t2-{origin}" / "inputs.json"
+    path.parent.mkdir()
+    store.save(path, index)
+    return dict(path=str(path), sha256=mandate.digest(index))
+
+
+def close_a_again(f, retries, resume=False, omit=None):
+    """Reproduce publication of forward-stage *before* close_forward."""
+    root = f.root
+    issuer = root / "100"
+    original = store.read(issuer / "plan")
+    stage = store.read(issuer / "stage")
+    tip = issuer
+    for i in range(retries + int(resume)):
+        run = root / str(101 + i)
+        run.mkdir()
+        intent = dict(run=run.name, direction="forward", attempt="1", release="next", queue="empty", commit="a"*40)
+        checkpoint = {"effectRun": tip.name} if tip != issuer else {}
+        if i < retries:
+            receipt = dict(status="RECONCILED", run=str(301+i), planSha256="4"*64,
+                           scope=dict(run=tip.name, claimSha256="5"*64, head=46, zeroEffects={}),
+                           authority="6"*64, cleanup={}, review="7"*64)
+            if omit:
+                del receipt[omit]
+            store.save(tip / "start.reconciliation", receipt)
+            checkpoint.update({"start.reconciliation": mandate.digest(receipt),
+                               "startReconciliationRun": tip.name, "startRecoveryRun": tip.name})
+        plan = dict(original, committedFrom=issuer.name, checkpoint=checkpoint, intent=mandate.digest(intent))
+        parent = mandate.digest(plan)
+        if i < retries:
+            store.save(tip / "start-retry.claim", dict(run=run.name, planSha256=parent,
+                                                       reconciliation=mandate.digest(receipt)))
+        resumed = dict(stage, issue=None, parent=parent)
+        store.save(run / "plan", plan)
+        store.save(run / "stage", resumed)
+        store.save(run / "apply.review", dict(request=dict(intent, phase="apply", digest=parent), review="a"*64))
+        store.save(run / "sign.review", dict(request=dict(intent, phase="sign", digest=mandate.digest(resumed)), review="b"*64))
+        tip = run
+    closure = store.read(issuer / "closed-forward")
+    closure["pointers"]["forward-stage"]["run"] = tip.name
+    store.save(tip / "result", store.read(issuer / "result"))
+    store.save(tip / "closed-forward", closure)
+    pin = mandate.digest(closure)
+    store.save(root / "completed-forward", dict(run=tip.name, archive=pin), replace=True)
+    base = f.cfg["semanticT2Base"]
+    base["retiredReturn47"]["completedForwardSha256"] = pin
+    binding = base["releases"]["46"]["site"]
+    site = Path(binding["path"])
+    updated = dict(store.read(site), closedA=dict(path=str(tip / "closed-forward"), sha256=pin))
+    store.save(site, updated, replace=True)
+    binding["sha256"] = mandate.digest(updated)
+    stamp = root / "origin.json"
+    store.save(stamp, dict(store.read(stamp), siteSha256=binding["sha256"]), replace=True)
 
 
 def frame():
@@ -242,6 +344,180 @@ class Review(unittest.TestCase):
 
 
 class Protocol(unittest.TestCase):
+    def test_row_model_rejects_pending_sql_and_missing_v32(self):
+        cfg = dict(semantic=dict(discoveryDrain=DRAIN, rowModel=dict(enabled=False)))
+        db = Mock()
+        db.db = {"schema": "fixture"}
+        rows = [dict(version="32", script="fixture", checksum=1, success=True, type="SQL")]
+        db.history.return_value = {"databaseOid": "1", "history": []}
+        with patch.object(pipeline.database, "Database", return_value=db), patch.object(
+                pipeline.database, "reviewed", return_value=(rows, {})):
+            with self.assertRaisesRegex(mandate.Held, "PENDING_SQL"):
+                pipeline.row_database(cfg, {}, [])
+            db.history.return_value["history"] = rows
+            with self.assertRaisesRegex(mandate.Held, "PENDING_SQL"):
+                pipeline.row_database(cfg, {}, [])
+            db.history.return_value["history"] = rows + [dict(rows[0], version="33", checksum=33, script=row_rules.V33)]
+            self.assertEqual(pipeline.row_database(cfg, {}, [])["applied"], 2)
+            rows[0]["version"] = "33"
+            with self.assertRaisesRegex(mandate.Held, "V32"):
+                pipeline.row_database(cfg, {}, [])
+
+    def test_row_model_drift_before_admission(self):
+        old = frame()
+        fields = {}
+        ci = dict(imageId=old["Image"], pullRequest=85, artifactId=1, repository="GioNob/ouf-semantic-registry",
+                  workflow="module-ci.yml", manifestSchema="ouf.semantic-tested-image.v1", imageName="ouf-semantic-registry",
+                  zipSha256="1"*64)
+        candidate = dict(ci, pullRequest=123, imageId="sha256:"+"f"*64, artifactId=2, zipSha256="2"*64)
+        predecessor = dict(ci=ci, migrations=["baseline"], archiveSha256="a"*64)
+        spec = dict(ci=candidate, migrationsField="flywayMigrations", predecessorMigrations=predecessor["migrations"] + [V33_PIN])
+        archive = {"head": 45}
+        on = dict(enabled=True, remoteEnabled=True, v2Enabled=True)
+        model = dict(operation="rowModel", roles=STEP_A, discoveryDrain=DRAIN, origin=45, forward=46, **{"return": 47},
+                     before=dict.fromkeys(on, False), after=dict.fromkeys(on, False), present=dict.fromkeys(on, False),
+                     sourceSha256=semantic.semantic_configuration(old), targetSha256="2"*64,
+                     sourceImage=old["Image"], targetImage=candidate["imageId"],
+                     sourceCiSha256=mandate.digest(ci), sourceArchiveSha256="a"*64,
+                     ciSha256=mandate.digest(candidate), archiveSha256="b"*64, qualificationSha256="f"*64)
+        root = Path("fixture").absolute()
+        auth = dict(sequence=45, decision="OPERATE")
+        settings = dict(installRoot=str(root))
+        pin = dict(path=str(root / "settings.json"), sha256=mandate.digest(settings))
+        index = dict(schema="ouf.semantic-provider-r3-inputs.v1", files=dict.fromkeys(row_rules.ROW_FILES, pin),
+                     sources=dict.fromkeys(row_rules.ROW_SOURCES, pin))
+        inputs = dict(path=str(root / "inputs.json"), sha256=mandate.digest(index))
+        proof = dict(completedForwardSha256=mandate.digest(archive), authorizationSha256=mandate.digest(auth), inputs=inputs)
+        binding = dict(path=str(root / "site"))
+        base = dict(releases={"45": {"site": binding, "rowRoles": STEP_A}}, retiredReturn46=proof)
+        cfg = dict(installRoot=str(root), semanticT2Base=base, semantic=dict(rowModel=model["after"], discoveryDrain=DRAIN))
+        site = dict(schema=pipeline.ROW_SITE, rowModel=model, originalCid=old["Id"], image=candidate["imageId"],
+                    custody=str(root), baseInputs=inputs, baseAuthorization=dict(path=str(root / "authorization/45.json"),
+                                                              sha256=mandate.digest(auth)))
+        binding["sha256"] = mandate.digest(site)
+        cutover = Mock(cfg=cfg, root=root, req={"direction": "forward"})
+        docs = {"site": site, "settings.json": settings, "inputs.json": index, "45.json": auth,
+                "completed-forward": dict(run="100", archive=mandate.digest(archive)), "closed-forward": archive,
+                "qualification.json": {}, "origin.json": row_rules.row_stamp(binding["sha256"], auth, model)}
+        with (patch.object(store, "bound", side_effect=lambda pin: pin),
+              patch.object(pipeline, "read", side_effect=lambda pin: site if pin is binding else auth),
+              patch.object(row_rules, "row_bytes", side_effect=lambda path, *_a, **_kw: mandate.canonical(docs[path.name])),
+              patch.object(row_rules, "qualification"), patch.object(pipeline, "row_database") as review):
+            pipeline.check_row_origin(cutover, fields, archive, old, predecessor, spec, None)
+            review.reset_mock()
+            for obj, change in ((site, {"image": old["Image"]}), (model, {"targetImage": "latest"}),
+                                (model, {"sourceArchiveSha256": "f"*64}), (candidate, {"zipSha256": "3"*64}),
+                                (site, {"originalCid": "1"*64}), (site, {"schema": "v2"}),
+                                (spec, {"ci": dict(ci, artifactId=2)}), (predecessor, {"ci": {"imageId": old["Image"]}}),
+                                (model, {"sourceSha256": "3"*64}), (model, {"targetSha256": model["sourceSha256"]}),
+                                (model, {"present": on}), (archive, {"head": 47})):
+                with patch.dict(obj, change), self.assertRaises(mandate.Held):
+                    pipeline.check_row_origin(cutover, fields, archive, old, predecessor, spec, None)
+            review.assert_not_called()
+
+    def test_row_model_closed_profile(self):
+        from itertools import product
+        for flags in product((False, True), repeat=3):
+            values = dict(zip(("enabled", "remoteEnabled", "v2Enabled"), flags))
+            cfg = {"semantic": {"rowModel": values, "discoveryDrain": DRAIN}}
+            if not any(flags):
+                self.assertEqual(semantic.row_model(cfg), values)
+            else:
+                with self.assertRaises(mandate.Held):
+                    semantic.review_batch_enabled(cfg)
+        with self.assertRaises(mandate.Held):
+            semantic.row_model({"semantic": {"rowModel": dict.fromkeys(values, False)}})
+        for bad in [None, {}, {"enabled": False}, dict(values, extra=False),
+                    *(dict(values, enabled=v) for v in (1, "true", None))]:
+            with self.assertRaises(mandate.Held):
+                semantic.row_model({"semantic": {"rowModel": bad, "discoveryDrain": DRAIN}})
+
+    def test_row_model_only_exact_env_delta(self):
+        flags = ["OUF_SEM_ROW_MODEL_" + suffix for suffix in ("ENABLED", "REMOTE_ENABLED", "V2_ENABLED")]
+        enabled = dict(enabled=False, remoteEnabled=False, v2Enabled=False)
+        for batch in ([], [semantic.REVIEW_BATCH + "=false"], [semantic.REVIEW_BATCH + "=true"]):
+            old = frame()
+            env = old["Config"]["Env"]
+            env[0] = semantic.WORKER + "=true"
+            env.extend([flags[1] + "=false", *batch, "OTHER=x=y"])
+            expected = list(env)
+            def prepare(defaults, image="sha256:" + "f"*64):
+                profile = dict(image=old["Image"], configurationSha256=semantic.semantic_configuration(old),
+                               containerName="app")
+                return semantic.prepare(old, profile, image, defaults, worker_enabled=True, row_model=enabled)
+            request, target = prepare({})
+            self.assertEqual(request["Env"], expected)
+            self.assertEqual(request["Image"], "sha256:" + "f"*64)
+            self.assertEqual(target["image"], request["Image"])
+            for invalid in (old["Image"], "fixture:latest", None):
+                with self.assertRaises(mandate.Held):
+                    prepare({}, invalid)
+            self.assertNotEqual(target["configurationSha256"], semantic.semantic_configuration(old))
+            for defaults in ({"Env": ["OTHER_NEW=true"]}, {"Env": [flags[0] + "=true"]}, {"User": "", "Labels": {"x": "y"}}):
+                with self.assertRaises(mandate.Held):
+                    prepare(defaults)
+            for entry in ("OUF_SEMANTIC_ROWMODEL_ENABLED=false", "SPRING_APPLICATION_JSON={}",
+                          "JAVA_TOOL_OPTIONS=-Dfoo", flags[1] + "=false", flags[0] + "=1", flags[0] + "=true"):
+                with patch.dict(old["Config"], Env=env + [entry]), self.assertRaises(mandate.Held):
+                    prepare({})
+
+    def test_row_model_activation_is_closed_and_requires_same_image(self):
+        mirror = dict(snapshotDirectory="/fixture/snapshot", manifestSha256="8"*64)
+        on = dict(enabled=True, remoteEnabled=True, v2Enabled=True)
+        old = frame()
+        old["Config"]["Env"][0] = semantic.WORKER + "=true"
+        old["Config"]["Image"] = old["Image"]
+        env = old["Config"]["Env"]
+        env.extend(["OUF_ONTOPIA_MIRROR_ENABLED=false", "PRESERVE=x=y", "OUF_SEM_ROW_MODEL_ENABLED=false"])
+        def prepare(binding=mirror, image=old["Image"], defaults=None):
+            profile = dict(image=old["Image"], configurationSha256=semantic.semantic_configuration(old), containerName="app")
+            return semantic.prepare(old, profile, image, defaults or {}, worker_enabled=True, row_model=on, mirror=binding)
+        request, _ = prepare()
+        self.assertEqual(request["Env"], env[:-3] + ["OUF_ONTOPIA_MIRROR_ENABLED=true", "PRESERVE=x=y",
+            "OUF_SEM_ROW_MODEL_ENABLED=true", "OUF_SEM_ROW_MODEL_REMOTE_ENABLED=true", "OUF_SEM_ROW_MODEL_V2_ENABLED=true",
+            "OUF_ONTOPIA_SNAPSHOT_DIRECTORY=/fixture/snapshot", "OUF_ONTOPIA_MANIFEST_SHA256="+"8"*64])
+        for bad in (None, {}, dict(mirror, manifestSha256="0"*64), dict(mirror, manifestSha256="short"),
+                    dict(mirror, snapshotDirectory="../fixture"), dict(mirror, extra=True)):
+            with self.assertRaises(mandate.Held):
+                prepare(bad)
+        with self.assertRaises(mandate.Held):
+            prepare(image="sha256:"+"f"*64)
+        for key in ("OUF_SEM_DISCOVERY_SOURCE_POLICY=NATIONAL_ONLY", "OUF_ONTOPIA_MIRROR_ENABLED=false",
+                    "OUF_ONTOPIA_MIRRORENABLED=true", "OUF_SEMANTIC_DISCOVERY_SOURCE_POLICY=NATIONAL_ONLY"):
+            with patch.dict(old["Config"], Env=env+[key]), self.assertRaises(mandate.Held):
+                prepare()
+        with self.assertRaises(mandate.Held):
+            prepare(defaults={"Env": ["EXTRA=x"]})
+
+    def test_row_model_uses_only_functional_aliases_in_create(self):
+        old = frame()
+        old["Config"]["Env"][0] = semantic.WORKER + "=true"
+        ep = old["NetworkSettings"]["Networks"]["fixture"]
+        ep["Aliases"].extend(["0123456789ab", old["Id"][:12]])
+        ep["DNSNames"] = ["app", *ep["Aliases"]]
+        profile = dict(image=old["Image"], containerName="app", networkId=ep["NetworkID"], ipv4=ep["IPAddress"],
+                       configurationSha256=semantic.semantic_configuration(old))
+        flags = dict(enabled=False, remoteEnabled=False, v2Enabled=False)
+        request, target = semantic.prepare(old, profile, "sha256:" + "f"*64, {}, worker_enabled=True, row_model=flags)
+        aliases = request["NetworkingConfig"]["EndpointsConfig"]["fixture"]["Aliases"]
+        self.assertEqual(aliases, ["alias", "0123456789ab"])
+        plan = dict(old=old["Id"], request=request, template=semantic.profile_template(old), target=target,
+                    rowModel=dict(targetSha256=target["configurationSha256"]))
+        for cid in ("c"*64, "d"*64):
+            allocated = semantic.allocated_profile(plan, cid)
+            actual = copy.deepcopy(old)
+            actual.update(Id=cid, Config=dict(semantic.configuration(request), Hostname=cid[:12]))
+            actual["NetworkSettings"]["Networks"]["fixture"].update(
+                Aliases=[*aliases, cid[:12]], DNSNames=["app", *aliases, cid[:12]])
+            self.assertEqual(allocated["configurationSha256"], semantic.semantic_configuration(actual))
+        aliases.remove("0123456789ab")
+        with self.assertRaisesRegex(mandate.Held, "ROW_MODEL"):
+            semantic.allocated_profile(plan, "e"*64)
+        with self.assertRaisesRegex(mandate.Held, "ROW_MODEL"):
+            semantic.prepare(old, profile, "sha256:" + "f"*64, {}, worker_enabled=True, row_model=flags,
+                             dns=("alias", ["0123456789ab", old["Id"][:12]]))
+
+
     def test_review_batch_binds_semantic_create_and_r3_fingerprint(self):
         old = frame()
         profile = dict(image=old["Image"], configurationSha256=semantic.semantic_configuration(old),
@@ -1177,6 +1453,735 @@ class RoundTrip(unittest.TestCase):
                                                  "V26__semantic_review_batch.sql"],
                         source_sequence=36)
 
+    def test_row_model_operations_read_requires_scoped_grant_and_uncached_https(self):
+        grant = dict(tenant=DRAIN["operationsTenant"], capability=row_rules.DISCOVERY_READ, accessToken="fixture")
+        with patch.object(pipeline.discovery, "row_bytes") as raw, patch(
+                "http.client.HTTPSConnection") as https:
+            response = https.return_value.getresponse.return_value
+            response.status = 200
+            response.getheader.side_effect = {"Cache-Control": "no-store", "Content-Type": "application/json"}.get
+            response.read.return_value = b'{"state":"DRAINED"}'
+            for bad in (dict(tenant="other"), dict(capability="other")):
+                raw.return_value = mandate.canonical({**grant, **bad})
+                with self.assertRaises(mandate.Held):
+                    pipeline.discovery.status(Path("fixture"), DRAIN, "target", None)
+            https.assert_not_called()
+            raw.return_value = mandate.canonical(grant)
+            self.assertEqual(pipeline.discovery.status(Path("fixture"), DRAIN, "target", None), {"state":"DRAINED"})
+            self.assertEqual(https.call_args.args, (DRAIN["targetHost"],))
+            call = https.return_value.request.call_args
+            self.assertEqual(call.args, ("GET", "/api/semantic/v1/operations/discovery/drain"))
+            self.assertEqual(call.kwargs["headers"]["Authorization"], "Bearer fixture")
+            for code, cache in ((403, "no-store"), (302, "no-store"), (200, "public")):
+                response.status = code
+                response.getheader.side_effect = {"Cache-Control": cache, "Content-Type": "application/json"}.get
+                with self.assertRaises(mandate.Held):
+                    pipeline.discovery.status(Path("fixture"), DRAIN, "source", None)
+
+    def test_row_model_return_before_issue_preserves_forward_drain(self):
+        def exercise(f):
+            f.scenario("105", "forward", 46, f.new, stop_at_gate=True, release_next=True)
+            path = f.root / row_rules.drained_file(STEP_A["forward"])
+            first = store.read(path)
+            store.save(path, dict(first, decision="c"*64), replace=True)
+            with self.assertRaises(mandate.Held):
+                f.scenario("106", "return", 45, f.old, release_next=True)
+            self.assertFalse((f.root / "return").exists())
+            store.save(path, first, replace=True)
+            f.scenario("107", "return", 45, f.old, release_next=True)
+            sql = [call.args[0] for call in f.db.guarded_commit.call_args_list]
+            self.assertEqual(len(sql), 2)
+            self.assertIn("begin_discovery_drain(7,17,", sql[0])
+            self.assertIn("activate_discovery_frame(7,'LEGACY'", sql[1])
+            self.assertNotIn(("signal", f.new), f.counts)
+            self.assertIn(("signal", f.old), f.counts)
+        self.round_trip(signed=True, migrations=[], source_sequence=45, exercise=exercise)
+
+    def test_row_model_activation_without_commit_never_signals(self):
+        def exercise(f):
+            f.db.guarded_commit.side_effect = [None, mandate.Held("COMMIT_DENIED")]
+            with self.assertRaisesRegex(mandate.Held, "COMMIT_DENIED"):
+                f.scenario("105", "forward", 46, f.new, release_next=True)
+            self.assertTrue((f.root / "105" / "discovery-activate.failure").is_file())
+            self.assertFalse((f.root / "105" / "discovery-activate.receipt").exists())
+            pipeline.signal_once.assert_not_called()
+        self.round_trip(signed=True, migrations=[], source_sequence=45, exercise=exercise)
+
+    def test_row_model_drain_timeout_required_before_any_effect(self):
+        def exercise(f):
+            for value in (None, False, 0, -1, "17", 2**31):
+                invalid = dict(DRAIN, maxSeconds=value)
+                if value is None:
+                    invalid.pop("maxSeconds")
+                with self.subTest(value=value), patch.dict(f.cfg["semantic"], discoveryDrain=invalid):
+                    with self.assertRaises(mandate.Held):
+                        f.make_cutover("105", "forward", f.new, True)[0].initial()
+                    with self.assertRaises(mandate.Held):
+                        row_rules.row_commitment(dict(f.model, discoveryDrain=invalid), mandate.need)
+            f.db.guarded_commit.assert_not_called()
+            self.assertEqual(f.counts, [])
+        self.round_trip(signed=True, migrations=[], source_sequence=45, exercise=exercise)
+
+    def test_row_model_queue_must_be_empty_after_drain(self):
+        def exercise(f):
+            c, _, _ = f.make_cutover("105", "forward", f.new, True)
+            plan = c.execute("review-plan")
+            c.queue.snapshot.side_effect = [[], [{"state": "RUNNING"}]]
+            c.req.update(phase="apply", digest=plan["digest"])
+            with self.assertRaisesRegex(mandate.Held, "QUEUE_APPROVAL_DRIFT"):
+                c.execute("review-apply")
+            self.assertTrue((c.path / "discovery-outgoing").is_file())
+            self.assertFalse((c.path / "stop.claim").exists())
+            self.assertFalse(f.counts)
+            f.scenario("106", "forward", 47, f.new, release_next=True)
+            self.assertEqual(f.db.guarded_commit.call_count, 2)
+            self.assertIn(mandate.digest(c.record("plan")), f.db.guarded_commit.call_args.args[0])
+        self.round_trip(signed=True, migrations=[], source_sequence=46, exercise=exercise)
+
+    def test_row_model_resume_before_stop_in_both_directions(self):
+        def exercise(f):
+            if direction == "return":
+                f.scenario("105", "forward", 46, f.new, release_next=True)
+            cid, seq = (f.new, 46) if direction == "forward" else (f.old, 47)
+            before = list(f.counts)
+            c, _, call = f.make_cutover("106", direction, cid, True)
+
+            def propose(*args):
+                proposal = call(*args)
+                if args[0] == "stop" and len(args) == 2:
+                    proposal["outputDirectory"] = str(c.path / "native-stop")
+                return proposal
+
+            c.books.call.side_effect = propose
+            c.req.update(phase="apply", digest=c.execute("review-plan")["digest"])
+            if direction == "forward":
+                c.log.effect("load-image", c.record("plan")["successorImage"], lambda: None)
+            if outcome == "queue":
+                c.queue.snapshot.side_effect = [[], [{"state": "RUNNING"}]]
+                error = "QUEUE_APPROVAL_DRIFT"
+                interrupt = nullcontext()
+            elif outcome == "unattempted":
+                error = "INTERRUPTED"
+                interrupt = patch.object(pipeline, "submit_initial_stop", side_effect=mandate.Held(error))
+            else:
+                error = "RENEWAL_TIMEOUT"
+                interrupt = patch.object(pipeline, "stop", side_effect=mandate.Held(error))
+            with interrupt, self.assertRaisesRegex(mandate.Held, error):
+                c.execute("review-apply")
+            self.assertEqual(before, f.counts)
+            decision = mandate.digest(c.record("plan"))
+            first = c.record("discovery-outgoing")
+            self.assertEqual(first["decision"], decision)
+            if outcome != "queue":
+                def safe():
+                    return (c.stop_unattempted("106") if outcome == "unattempted"
+                            else pipeline.stop_no_effect(c.path))
+                self.assertTrue(safe())
+                original = c.record("discovery-begin.receipt")
+                store.save(c.path / "discovery-begin.receipt", dict(original, planSha256="0"*64), replace=True)
+                if outcome == "unattempted":
+                    self.assertFalse(safe())
+                else:
+                    with self.assertRaisesRegex(mandate.Held, "STOP_NO_EFFECT_UNPROVEN"):
+                        safe()
+                store.save(c.path / "discovery-begin.receipt", original, replace=True)
+            commits = f.db.guarded_commit.call_count
+            f.db.psql.return_value = False
+            with self.assertRaisesRegex(mandate.Held, "DISCOVERY_DRAIN_HELD"):
+                f.scenario("107", direction, seq, cid, release_next=True)
+            self.assertEqual(before, f.counts)
+            f.db.psql.assert_called()
+            self.assertIn("action='BEGIN'", f.db.psql.call_args.args[0])
+            self.assertIn(decision, f.db.psql.call_args.args[0])
+            f.db.psql.return_value = True
+            f.scenario("108", direction, seq, cid, release_next=True)
+            self.assertEqual(f.db.guarded_commit.call_count, commits + 1)
+            self.assertIn(decision, f.db.guarded_commit.call_args.args[0])
+            self.assertEqual(store.read(f.root / row_rules.drained_file(first["role"])), first)
+            self.assertIn(("signal", cid), f.counts)
+            drain = pipeline.discovery.Drain(c, c.record("plan"))
+            self.assertEqual(drain.state(), pipeline.discovery.State.STOPPED)
+            with self.assertRaises(mandate.Held):
+                drain.outgoing()
+
+        for direction in ("forward", "return"):
+            for outcome in ("queue", "unattempted", "no_effect"):
+                with self.subTest(direction=direction, outcome=outcome):
+                    self.round_trip(signed=True, migrations=[], source_sequence=45, exercise=exercise)
+
+    def test_row_model_interrupted_poll_rejects_regressions_and_resumes_begun(self):
+        def exercise(f):
+            active = dict(state="ACTIVE", generation=7, urgent=False, configurationDigest="a"*64)
+            polling = dict(active, state="DRAINING")
+            drained = dict(active, state="DRAINED")
+            with patch.object(pipeline.discovery, "status", side_effect=[active, mandate.Held("HTTP_LOST")]):
+                with self.assertRaisesRegex(mandate.Held, "HTTP_LOST"):
+                    f.scenario("105", "forward", 46, f.new, release_next=True)
+            for run, row in enumerate((active, dict(drained, generation=8), dict(drained, urgent=True),
+                                       dict(drained, configurationDigest="c"*64)), 106):
+                with patch.object(pipeline.discovery, "status", return_value=row), self.assertRaises(mandate.Held):
+                    f.scenario(str(run), "forward", 46, f.new, release_next=True)
+            self.assertFalse(f.counts)
+            f.db.guarded_commit.assert_called_once()
+            with patch.object(pipeline.discovery, "status", side_effect=[polling, drained, drained]), patch("time.sleep"):
+                f.scenario("110", "forward", 46, f.new, release_next=True)
+            self.assertEqual(f.db.guarded_commit.call_count, 2)
+            self.assertIn(mandate.digest(store.read(f.root / "105" / "plan")), f.db.guarded_commit.call_args.args[0])
+        self.round_trip(signed=True, migrations=[], source_sequence=45, exercise=exercise)
+
+    def test_row_model_drain_poll_and_release_order(self):
+        def exercise(f):
+            trail = []
+            states = iter(["ACTIVE", "DRAINING", "DRAINED", "DRAINED"])
+            def status(home, profile, side, deadline):
+                state = next(states)
+                trail.append((state, side))
+                if side == "source":
+                    self.assertFalse(f.counts)
+                else:
+                    self.assertEqual(f.counts[-1], ("start", 47))
+                return dict(state=state, generation=9, urgent=False, deadline=None,
+                            configurationDigest=profile[side + "Digest"])
+            def commit(sql, guard):
+                self.assertIn("ISOLATION LEVEL READ COMMITTED", sql)
+                self.assertIn("IS DISTINCT FROM true", sql)
+                self.assertNotIn(("signal", f.new), f.counts)
+                guard()
+                trail.append("begin" if "begin_discovery_drain(9,17," in sql else "activate")
+            f.db.guarded_commit.side_effect = commit
+            c, _, _ = f.make_cutover("105", "forward", f.new, True)
+            pending = [dict(tenant="fixture", requestId="job", state="RUNNING", recoveryState="ACTIVE",
+                            attempts=1, claimGeneration=2, leaseUntil=None, nextAttemptAt=None,
+                            budgetStartedAt=None, budgetDeadline=None)]
+            c.queue.snapshot.side_effect = [pending, pending, [], [], []]
+            with patch.object(pipeline.discovery, "status", side_effect=status), patch("time.sleep"):
+                plan = c.execute("review-plan")
+                self.assertEqual(plan["queueCount"], 1)
+                c.req.update(phase="apply", digest=plan["digest"])
+                stage = c.execute("review-apply")
+                c.req.update(phase="sign", digest=stage["digest"])
+                c.execute("review-sign")
+            self.assertEqual(trail, [("ACTIVE", "source"), "begin", ("DRAINING", "source"),
+                                     ("DRAINED", "source"), ("DRAINED", "target"), "activate"])
+            first = store.read(f.root / "105" / "discovery-outgoing")
+            activation = store.read(f.root / "105" / "discovery-activate.claim")
+            self.assertEqual((first["generation"], first["configurationDigest"]), (9, "a"*64))
+            self.assertGreater(first["observedAtNs"], 0)
+            self.assertEqual(activation["first"], mandate.digest(first))
+            self.assertEqual(activation["target"], "b"*64)
+            self.assertIn(("signal", f.new), f.counts)
+        self.round_trip(signed=True, migrations=[], source_sequence=46, exercise=exercise)
+
+    def test_row_model_second_drain_denies_worker_and_activation(self):
+        def exercise(f):
+            initial = dict(state="ACTIVE", generation=3, configurationDigest="a"*64, urgent=False, deadline=None)
+            first = dict(initial, state="DRAINED")
+            second = dict(first, **change)
+            with patch.object(pipeline.discovery, "status", side_effect=[initial, first, second]):
+                with self.assertRaises(mandate.Held):
+                    f.scenario("105", "forward", 46, f.new, release_next=True)
+            self.assertNotIn(("signal", f.new), f.counts)
+            pipeline.signal_once.assert_not_called()
+            f.db.guarded_commit.assert_called_once()
+            if receipt:
+                self.assertEqual(store.read(f.root / "105" / receipt)["generation"], second["generation"])
+        for change, receipt in ((dict(generation=4), "discovery-generation-drift"),
+                                (dict(state="DRAIN_FAILED"), "discovery-failed"),
+                                (dict(urgent=True), None), (dict(configurationDigest="c"*64), None)):
+            with self.subTest(change=change):
+                self.round_trip(signed=True, migrations=[], source_sequence=45, exercise=exercise)
+
+    def test_row_model_urgent_47_to_85_requires_reconciliation_and_second_proof(self):
+        def exercise(f):
+            f.scenario("105", "forward", 46, f.new, release_next=True)
+            before = list(f.counts)
+            initial = dict(state="ACTIVE", generation=8, configurationDigest="a"*64, urgent=False, deadline=None)
+            failed = dict(initial, state="DRAIN_FAILED")
+            if interrupted:
+                with patch.object(pipeline.discovery, "status", side_effect=[initial, mandate.Held("HTTP_LOST")]):
+                    with self.assertRaisesRegex(mandate.Held, "HTTP_LOST"):
+                        f.scenario("106", "return", 47, f.old, release_next=True)
+                self.assertTrue((f.root / "106" / "discovery-begin.receipt").is_file())
+            failed_run = "107" if interrupted else "106"
+            with patch.object(pipeline.discovery, "status", side_effect=[failed] if interrupted else [initial, failed]):
+                with self.assertRaisesRegex(mandate.Held, "URGENT_RETURN_REQUIRED"):
+                    f.scenario(failed_run, "return", 47, f.old, release_next=True)
+            self.assertEqual(f.counts, before)
+            failure = store.read(f.root / failed_run / "discovery-failed")
+            decision = mandate.digest(store.read(f.root / "106" / "plan"))
+            self.assertEqual(failure["decision"], decision)
+            self.assertEqual(failure["generation"], 8)
+            self.assertFalse((f.root / "return").exists())
+            store.save(f.root / "urgent-return.json", dict(failedRun=failed_run, stopProofSha256="4"*64))
+            drained = dict(initial, state="DRAINED", urgent=True)
+            ref = mandate.digest(dict(failure=failure, stopProofSha256="4"*64))
+            def authorized(sql, *, observe):
+                self.assertTrue(observe)
+                self.assertIn("ouf_sem.discovery_frame_event", sql)
+                self.assertIn(f"generation=8 AND action='BEGIN' AND decision_ref='{decision}'", sql)
+                self.assertIn(f"generation=8 AND action='URGENT' AND decision_ref='{ref}'", sql)
+                return granted
+            f.db.psql.side_effect = authorized
+            granted = False
+            with patch.object(pipeline.discovery, "status", side_effect=[drained, drained, drained]) as control:
+                with self.assertRaises(mandate.Held):
+                    f.scenario("108", "return", 47, f.old, release_next=True)
+                self.assertEqual(f.counts, before)
+                granted = True
+                f.scenario("109", "return", 47, f.old, release_next=True)
+            self.assertEqual([c.args[2] for c in control.call_args_list], ["target", "target", "source"])
+            self.assertIn("activate_discovery_frame(8,'LEGACY'", f.db.guarded_commit.call_args.args[0])
+            self.assertEqual(store.read(f.root / "109" / "discovery-urgent"),
+                             dict(failedRun=failed_run, stopProofSha256="4"*64, event=ref))
+            self.assertEqual(f.db.guarded_commit.call_count, 4)
+            self.assertIn(decision, f.db.guarded_commit.call_args.args[0])
+            self.assertEqual(f.counts[-2], ("signal", f.old))
+        for interrupted in (False, True):
+            with self.subTest(interrupted=interrupted):
+                self.round_trip(signed=True, migrations=[], source_sequence=45, exercise=exercise)
+
+    def test_row_model_45_46_47_round_trip(self):
+        self.round_trip(signed=True, migrations=[], source_sequence=45)
+
+    def test_row_model_b_round_trip_after_verified_a(self):
+        self.round_trip(signed=True, migrations=[], source_sequence=46, backend_dns=True)
+
+    def test_row_model_b_requires_original_claim_before_admission(self):
+        def exercise(f):
+            c, _, _ = f.make_cutover("105", "forward", f.new, True)
+            (f.root / "100" / "issue.claim").unlink()
+            with self.assertRaisesRegex(mandate.Held, "ROW_MODEL"):
+                c.execute("review-plan")
+            f.admission.assert_not_called()
+            self.assertEqual(f.counts, [])
+        self.round_trip(signed=True, migrations=[], source_sequence=46, exercise=exercise)
+
+    def test_row_model_a_rechecks_completed_origin_before_stop(self):
+        def exercise(f):
+            c, _, _ = f.make_cutover("105", "forward", f.new, True)
+            first = c.execute("review-plan")
+            path = f.root / "100" / "closed-forward"
+            changed = dict(store.read(path), result="9"*64)
+            store.save(path, changed, replace=True)
+            store.save(f.root / "completed-forward", dict(run="100", archive=mandate.digest(changed)), replace=True)
+            c.req.update(phase="apply", digest=first["digest"])
+            with self.assertRaisesRegex(mandate.Held, "ROW_MODEL"):
+                c.execute("review-apply")
+            self.assertFalse((f.root / "forward").exists())
+            self.assertEqual(f.counts, [])
+        self.round_trip(signed=True, migrations=[], source_sequence=45, exercise=exercise)
+
+    def test_row_model_b_rechecks_a_after_last_queue_read_before_stop(self):
+        def exercise(f):
+            c, _, _ = f.make_cutover("105", "forward", f.new, True)
+            first = c.execute("review-plan")
+
+            def drift():
+                mutate(f.root / "100" / name)
+                return []
+
+            c.queue.snapshot.side_effect = drift
+            c.req.update(phase="apply", digest=first["digest"])
+            with self.assertRaisesRegex(mandate.Held, "ROW_MODEL"):
+                c.execute("review-apply")
+            self.assertFalse((f.root / "forward").exists())
+            self.assertFalse((f.root / "forward-stage").exists())
+            self.assertFalse((c.path / "stop.claim").exists())
+            self.assertEqual(f.counts, [])
+
+        def wrong_run(path):
+            review = store.read(path)
+            review["request"]["run"] = "101"
+            store.save(path, review, replace=True)
+
+        for case, name, mutate in (
+                ("lost", "issue.claim", Path.unlink),
+                ("altered", "issue.claim", lambda p: store.save(p, dict(store.read(p), parent="9"*64), replace=True)),
+                ("noncanonical", "issue.claim", lambda p: p.write_bytes(b" " + p.read_bytes())),
+                ("raw pin", "closed-forward", lambda p: p.write_bytes(p.read_bytes() + b"\n")),
+                ("foreign", "sign.review", wrong_run)):
+            with self.subTest(case=case):
+                self.round_trip(signed=True, migrations=[], source_sequence=46, exercise=exercise)
+
+    def test_row_model_b_rechecks_complete_reviews_before_stop(self):
+        def exercise(f):
+            if run != "100":
+                close_a_again(f, 2)
+            c, _, _ = f.make_cutover("105", "forward", f.new, True)
+            first = c.execute("review-plan")
+
+            def drift():
+                path = f.root / run / name
+                record = store.read(path)
+                del record["review"]
+                store.save(path, record, replace=True)
+                return []
+
+            c.queue.snapshot.side_effect = drift
+            c.req.update(phase="apply", digest=first["digest"])
+            with self.assertRaisesRegex(mandate.Held, "ROW_MODEL"):
+                c.execute("review-apply")
+            self.assertFalse((c.path / "stop.claim").exists())
+            self.assertFalse((f.root / "forward").exists())
+            self.assertEqual(f.counts, [])
+
+        for run in ("100", "101", "102"):
+            for name in ("sign.review", "apply.review"):
+                with self.subTest(run=run, name=name):
+                    self.round_trip(signed=True, migrations=[], source_sequence=46, exercise=exercise)
+
+    def test_row_model_rechecks_bound_inputs_before_stop(self):
+        def exercise(f):
+            c, _, _ = f.make_cutover("105", "forward", f.new, True)
+            first = c.execute("review-plan")
+
+            def drift():
+                path = f.root / f"semantic-t2-{origin}" / "inputs.json"
+                if case == "lost":
+                    path.unlink()
+                elif case == "bytes":
+                    path.write_bytes(path.read_bytes() + b"\n")
+                else:
+                    f.metadata[path] = {"st_nlink": 2}
+                return []
+
+            c.queue.snapshot.side_effect = drift
+            c.req.update(phase="apply", digest=first["digest"])
+            with self.assertRaisesRegex(mandate.Held, "ROW_MODEL"):
+                c.execute("review-apply")
+            self.assertFalse((c.path / "stop.claim").exists())
+            self.assertFalse((f.root / "forward").exists())
+            self.assertEqual(f.counts, [])
+
+        for origin in (45, 46):
+            for case in ("lost", "bytes", "custody"):
+                with self.subTest(origin=origin, case=case):
+                    self.round_trip(signed=True, migrations=[], source_sequence=origin, exercise=exercise)
+
+    def test_row_model_b_return_rechecks_pinned_a_before_stop(self):
+        def exercise(f):
+            f.scenario("105", "forward", 47, f.new, release_next=True)
+            c, _, _ = f.make_cutover("106", "return", f.old, True)
+            first = c.execute("review-plan")
+            before = f.counts.copy()
+            (f.root / "100" / "issue.claim").unlink()
+            c.req.update(phase="apply", digest=first["digest"])
+            with self.assertRaisesRegex(mandate.Held, "ROW_MODEL"):
+                c.execute("review-apply")
+            self.assertFalse((f.root / "return").exists())
+            self.assertEqual(f.counts, before)
+        self.round_trip(signed=True, migrations=[], source_sequence=46, exercise=exercise)
+
+    def test_row_model_b_rechecks_manifest_before_stop(self):
+        def exercise(f):
+            c, _, _ = f.make_cutover("105", "forward", f.new, True)
+            first = c.execute("review-plan")
+            store.save(f.root / "ontopia-manifest.json", {"snapshot": "changed"}, replace=True)
+            c.req.update(phase="apply", digest=first["digest"])
+            with self.assertRaisesRegex(mandate.Held, "ROW_MODEL"):
+                c.execute("review-apply")
+            self.assertFalse((f.root / "forward").exists())
+            self.assertEqual(f.counts, [])
+        self.round_trip(signed=True, migrations=[], source_sequence=46, exercise=exercise)
+
+    def test_row_model_b_retry_chain_after_stage_pointer_advanced(self):
+        def exercise(f):
+            close_a_again(f, 2)
+            c, _, _ = f.make_cutover("105", "forward", f.new, True)
+            first = c.execute("review-plan")
+            for name in ("100/start-retry.claim", "101/start-retry.claim", "100/start.reconciliation",
+                         "101/start.reconciliation", "101/stage", "102/stage", "101/plan", "102/plan"):
+                path = f.root / name
+                raw = path.read_bytes()
+                path.write_bytes(mandate.canonical(dict(store.read(path), drift=True)))
+                with self.subTest(name=name), self.assertRaisesRegex(mandate.Held, "ROW_MODEL"):
+                    pipeline.check_row_transition(c, f.model, f.old, 46)
+                path.write_bytes(raw)
+            (f.root / "100/start-retry.claim").unlink()
+            c.req.update(phase="apply", digest=first["digest"])
+            with self.assertRaisesRegex(mandate.Held, "ROW_MODEL"):
+                c.execute("review-apply")
+            self.assertFalse((c.path / "stop.claim").exists())
+            self.assertEqual(f.counts, [])
+        self.round_trip(signed=True, migrations=[], source_sequence=46, exercise=exercise)
+
+    def test_row_model_b_signed_resume_without_another_start(self):
+        def exercise(f):
+            close_a_again(f, retries, resume=True)
+            c, _, _ = f.make_cutover("105", "forward", f.new, True)
+            c.execute("review-plan")
+            if retries:
+                (f.root / "100/start-retry.claim").unlink()
+                with self.assertRaisesRegex(mandate.Held, "ROW_MODEL"):
+                    pipeline.check_row_transition(c, f.model, f.old, 46)
+        for retries in (0, 1):
+            with self.subTest(retries=retries):
+                self.round_trip(signed=True, migrations=[], source_sequence=46, exercise=exercise)
+
+    def test_row_model_b_rejects_incomplete_reconciliation_even_if_resealed(self):
+        def exercise(f):
+            close_a_again(f, 1, omit=field)
+            c, _, _ = f.make_cutover("105", "forward", f.new, True)
+            with self.assertRaisesRegex(mandate.Held, "ROW_MODEL"):
+                c.execute("review-plan")
+            f.admission.assert_not_called()
+        for field in ("run", "planSha256", "scope", "authority", "cleanup", "review"):
+            with self.subTest(field=field):
+                self.round_trip(signed=True, migrations=[], source_sequence=46, exercise=exercise)
+
+    def test_row_model_rejects_incomplete_index_even_if_resealed(self):
+        def exercise(f):
+            c, _, _ = f.make_cutover("105", "forward", f.new, True)
+            base = f.cfg["semanticT2Base"]
+            binding = base["releases"]["46"]["site"]
+            site = Path(binding["path"])
+            spec = store.read(site)
+            path = Path(spec["baseInputs"]["path"])
+            original = store.read(path)
+            for group, key, field in (("files", "coordinator", None), ("files", "settings", "sha256"),
+                                      ("sources", f.book["C"].MANDATES, "path")):
+                index = copy.deepcopy(original)
+                if field:
+                    del index[group][key][field]
+                else:
+                    del index[group][key]
+                store.save(path, index, replace=True)
+                spec["baseInputs"]["sha256"] = mandate.digest(index)
+                base["retiredReturn47"]["inputs"] = spec["baseInputs"]
+                store.save(site, spec, replace=True)
+                binding["sha256"] = mandate.digest(spec)
+                stamp = f.root / "origin.json"
+                store.save(stamp, dict(store.read(stamp), siteSha256=binding["sha256"]), replace=True)
+                with self.subTest(key=key, field=field), self.assertRaisesRegex(mandate.Held, "ROW_MODEL"):
+                    pipeline.check_row_transition(c, f.model, f.old, 46)
+        self.round_trip(signed=True, migrations=[], source_sequence=46, exercise=exercise)
+
+    def test_row_model_b_qualification_and_custody_before_stop(self):
+        def exercise(f):
+            c, _, _ = f.make_cutover("105", "forward", f.new, True)
+            first = c.execute("review-plan")
+            def drift():
+                if case == "missing":
+                    (f.root / "qualification.json").unlink()
+                elif case == "altered":
+                    store.save(f.root / "qualification.json", {}, replace=True)
+                else:
+                    f.metadata[f.root / "100/issue.claim"] = case
+                return []
+            c.queue.snapshot.side_effect = drift
+            c.req.update(phase="apply", digest=first["digest"])
+            with self.assertRaisesRegex(mandate.Held, "ROW_MODEL"):
+                c.execute("review-apply")
+            self.assertFalse((f.root / "forward").exists())
+            self.assertFalse((c.path / "stop.claim").exists())
+            self.assertEqual(f.counts, [])
+        for case in ("missing", "altered", dict(st_mode=0o100400), dict(st_gid=1), dict(st_nlink=2),
+                     dict(st_size=131073)):
+            with self.subTest(case=case):
+                self.round_trip(signed=True, migrations=[], source_sequence=46, exercise=exercise)
+
+    def test_row_model_book_and_a2_agree_on_same_files(self):
+        self.compare_row_gates(enumerate_reads=False)
+
+    def test_row_model_prerequisites_cover_every_book_read_by_role(self):
+        self.compare_row_gates(enumerate_reads=True)
+
+    def compare_row_gates(self, *, enumerate_reads):
+        class Accepted(Exception):
+            pass
+
+        def exercise(f):
+            book = f.book
+            C, I, T2 = book["C"], book["I"], book["T2"]
+            site = f.cfg["semanticT2Base"]["releases"][str(origin)]["site"]
+            reader = Mock(hashes={})
+            native = Mock()
+            reader.read.side_effect = lambda path, sha: Path(path).read_bytes()
+            reader.bound.side_effect = lambda pin: reader.read(pin["path"], pin["sha256"])
+            command = book["command"]
+
+            def book_accepts(args):
+                # Stop at the first operation after the gate, before publication.
+                reader.hashes = {}
+                reader.reset_mock()
+                native.reset_mock()
+                with (patch.object(I, "Reader", return_value=reader), patch.object(I, "native_switch", return_value=native),
+                      patch.object(C.A, "validate", side_effect=json.loads),
+                      patch.object(T2, "origin_pair", return_value=(origin+1, origin+2)),
+                      patch.object(I, "output_directory", return_value=f.root),
+                      patch.object(I.V, "private_directory", side_effect=[None, Accepted]),
+                      patch.dict(command.__globals__, freeze_release=Mock(side_effect=Accepted),
+                                 available=Mock(side_effect=Accepted))):
+                    try:
+                        command(args)
+                    except Accepted:
+                        return True
+                    except C.A.OperationDenied:
+                        return False
+                    self.fail("book skipped release")
+
+            def compare_reads(args, c, direction):
+                role = f.model["roles"][direction]
+                common = sys.modules["tools.privileged_executor.semantic_t2_install_books"]
+                with (patch.object(common, "row_bytes", wraps=common.row_bytes) as reads,
+                      patch.object(Path, "read_bytes", autospec=True, side_effect=Path.read_bytes) as direct):
+                    self.assertTrue(book_accepts(args))
+                paths = {Path(call.args[0]) for source in (reader.read, native.custody, direct, reads)
+                         for call in source.call_args_list}
+                self.assertEqual(paths, set(map(Path, reader.hashes)))
+                keys = {Path(site["path"]): "site", f.root / "authorization" / f"{origin}.json": "baseAuthorization",
+                        f.root / f"semantic-t2-{origin}" / "inputs.json": "baseInputs",
+                        f.root / "settings.json": "settings"}
+
+                def names(files):
+                    return {keys.get(path, path.name) for path in files}
+
+                declared = row_rules.row_prerequisites(role, preparing=args.operation == "prepare", drained=args.operation != "prepare")
+                self.assertTrue(set(keys.values()) <= declared)
+                self.assertEqual(names(paths), declared)
+                if args.operation != "prepare":
+                    with patch.object(row_rules, "row_bytes", wraps=row_rules.row_bytes) as rereads:
+                        pipeline.check_row_transition(c, f.model, f.old, args.sequence - 1, args.sequence, drained=True)
+                    checked = {call.args[0] for call in rereads.call_args_list}
+                    self.assertEqual(names(checked), row_rules.row_prerequisites(role, installed=True, drained=True))
+                    self.assertFalse(paths - checked)
+                    if origin == 46:
+                        for run in ("100", "101", "102"):
+                            for proof in ("plan", "stage", "sign.review", "apply.review"):
+                                self.assertIn(f.root / run / proof, paths)
+
+            cases = [None, "qualification.json", "origin.json", f"semantic-t2-{origin}/inputs.json"]
+            if origin == 46:
+                close_a_again(f, 2)
+                cases.extend(["100/issue.claim", "101/start-retry.claim", "100/start.reconciliation",
+                              "ontopia-manifest.json", "102/closed-forward"])
+            for direction in ("forward", "return"):
+                c, _, _ = f.make_cutover("105", direction, f.new, True)
+                sequence = f.model[direction]
+                role = f.model["roles"][direction]
+                side = "source" if direction == "forward" else "target"
+                receipt = row_rules.drained_file(role)
+                store.save(f.root / receipt, dict(role=role, run="105", state="DRAINED", generation=7, decision="1"*64,
+                           configurationDigest=f.model["discoveryDrain"][side+"Digest"], urgent=False,
+                           observedAtNs=42, siteSha256=site["sha256"]))
+                args = SimpleNamespace(site=site["path"], site_sha256=site["sha256"], sequence=sequence)
+                if enumerate_reads:
+                    for operation in ("prepare", "issue", "upgrade"):
+                        if operation == "prepare" and direction == "return":
+                            continue
+                        args.operation = operation
+                        args.sequence = origin if operation == "prepare" else sequence
+                        for mode in (("plan",) if operation == "prepare" else ("plan", "apply")):
+                            args.mode = mode
+                            with self.subTest(role=f.model["roles"][direction], operation=operation, mode=mode):
+                                compare_reads(args, c, direction)
+                    continue
+                for name in cases + [receipt]:
+                    f.metadata.clear()
+                    if name:
+                        f.metadata[f.root / name] = {"st_mode": 0o100400}
+                    for mode in ("plan", "apply"):
+                        with self.subTest(role=f.model["roles"][direction], mode=mode, drift=name):
+                            try:
+                                pipeline.check_row_transition(c, f.model, f.old, sequence-1,
+                                                              sequence if mode == "apply" else None, drained=True)
+                                a2 = True
+                            except mandate.Held:
+                                a2 = False
+                            args.mode = mode
+                            for operation in ("issue", "upgrade"):
+                                args.operation = operation
+                                self.assertEqual((a2, book_accepts(args)), (name is None, name is None))
+
+        for origin in (45, 46):
+            self.round_trip(signed=True, migrations=[], source_sequence=origin, exercise=exercise)
+
+    def test_row_model_backend_dns_generated_alias(self):
+        self.round_trip(signed=True, migrations=[], source_sequence=45, backend_dns=True)
+
+    def test_row_model_origin_before_plan_and_apply(self):
+        def exercise(f):
+            c, _, _ = f.make_cutover("105", "forward", f.new, True)
+            path = f.root / "origin.json"
+            raw = path.read_bytes()
+            for key in ("siteSha256", "originSha256", "rowModel"):
+                path.write_bytes(mandate.canonical(dict(json.loads(raw), **{key: "9"*64})))
+                with self.assertRaisesRegex(mandate.Held, "ROW_MODEL"):
+                    c.initial()
+            path.unlink()
+            with self.assertRaisesRegex(mandate.Held, "ROW_MODEL"):
+                c.initial()
+            path.write_bytes(raw)
+            alias = f.root / "invalid-link"
+            os.link(path, alias)
+            with self.assertRaisesRegex(mandate.Held, "ROW_MODEL"):
+                c.initial()
+            alias.unlink()
+            f.admission.assert_not_called()
+            first = c.execute("review-plan")
+            path.write_bytes(raw + b"\n")
+            c.req.update(phase="apply", digest=first["digest"])
+            with self.assertRaisesRegex(mandate.Held, "ROW_MODEL"):
+                c.execute("review-apply")
+            self.assertFalse((f.root / "forward").exists())
+            self.assertEqual(f.counts, [])
+        self.round_trip(signed=True, migrations=[], source_sequence=45, exercise=exercise)
+
+    def test_row_model_gated_resume_requires_empty_queue(self):
+        for direction in ("forward", "return"):
+            def exercise(f):
+                if direction == "return":
+                    f.scenario("105", "forward", 46, f.new, release_next=True)
+                cid = f.new if direction == "forward" else f.old
+                f.scenario("106", direction, f.head.version + 1, cid, stop_at_gate=True, release_next=True)
+                c, _, _ = f.make_cutover("107", direction, cid, True)
+                self.assertEqual(c.initial()["resume"]["cid"], cid)
+                c.queue.snapshot.return_value = [{"state": "PENDING"}]
+                with self.assertRaisesRegex(mandate.Held, "QUEUE_APPROVAL_DRIFT"):
+                    c.initial()
+                c.req["queue"] = "inventory"
+                for rows in ([{"state": "PENDING"}], []):
+                    c.queue.snapshot.return_value = rows
+                    with self.assertRaisesRegex(mandate.Held, "ROW_MODEL"):
+                        c.initial()
+            with self.subTest(direction=direction):
+                self.round_trip(signed=True, migrations=[], source_sequence=45, exercise=exercise)
+
+    def test_row_model_signed_resume_checks_database(self):
+        for direction in ("forward", "return"):
+            def exercise(f):
+                if direction == "return":
+                    f.scenario("105", "forward", 46, f.new, release_next=True)
+                cid = f.new if direction == "forward" else f.old
+                f.scenario("106", direction, f.head.version + 1, cid, release_next=True)
+                self.assertEqual(f.counts[-1], ("issue", f.head.version))
+                c, _, _ = f.make_cutover("107", direction, cid, True)
+                plan = c.initial()
+                self.assertEqual(plan["committedFrom"], "106")
+                stage = c.prepare_stage(plan)
+                for change in (dict(databaseOid="2"), dict(history=[])):
+                    with patch.dict(f.db.history.return_value, change):
+                        for action in (c.initial, lambda: c.prepare_stage(plan), lambda: c.finish(plan, stage)):
+                            with self.subTest(change=change, action=action), self.assertRaisesRegex(
+                                    mandate.Held, "SEMANTIC_MIGRATION_INCOMPLETE"):
+                                action()
+                self.assertEqual(f.counts[-1], ("issue", f.head.version))
+            with self.subTest(direction=direction):
+                self.round_trip(signed=True, migrations=[], source_sequence=45, next_mode="row-signed", exercise=exercise)
+
+    def test_row_model_last_check_before_signal(self):
+        def exercise(f):
+            @contextmanager
+            def drift(*args):
+                with patch.dict(f.db.history.return_value, databaseOid="2"):
+                    yield None
+            with patch.object(pipeline, "verified", drift), self.assertRaisesRegex(
+                    mandate.Held, "SEMANTIC_MIGRATION_INCOMPLETE"):
+                f.scenario("105", "forward", 46, f.new, release_next=True)
+            self.assertNotIn(("signal", f.new), f.counts)
+            pipeline.signal_once.assert_not_called()
+        self.round_trip(signed=True, migrations=[], source_sequence=45, exercise=exercise)
+
     def test_semantic_return_on_46_after_retiring_the_previous_return_45(self):
         self.round_trip(signed=True, migrations=["V30__a.sql", "V31__b.sql", "V32__c.sql"], source_sequence=44)
 
@@ -1358,7 +2363,6 @@ class RoundTrip(unittest.TestCase):
     def round_trip(self, signed, prove=False, migrations=None, interrupted=False, restart=False, next_mode=None,
                    exercise=None, backend_dns=False, dns_collision_after_sign=False, source_sequence=27):
         from contextlib import ExitStack
-        from types import SimpleNamespace
         with tempfile.TemporaryDirectory() as d, ExitStack() as patches:
             root = Path(d)
             patches.enter_context(patch.object(store, "trusted", side_effect=lambda p, **_: Path(p)))
@@ -1367,13 +2371,18 @@ class RoundTrip(unittest.TestCase):
             patches.enter_context(patch.object(pipeline, "verified", side_effect=lambda *args: nullcontext(None)))
             old = frame()
             old["Config"]["Image"] = "fixture:original"
-            if source_sequence in (36, 44):
+            if source_sequence in (36, 44, 45, 46):
                 old["Config"]["Env"][0] = "OUF_DISCOVERY_WORKER_ENABLED=true"
+            if source_sequence in (45, 46):
+                old["Config"].update(Image=old["Image"], Labels={"org.opencontainers.image.source": "fixture"})
+                old["Config"]["Env"].extend(["ADDED=yes", semantic.REVIEW_BATCH + "=true"])
             stable = "semantic-registry"
             if backend_dns:
                 endpoint = old["NetworkSettings"]["Networks"]["fixture"]
                 endpoint["IPAddress"] = endpoint["IPAMConfig"]["IPv4Address"] = "192.0.2.1"
                 endpoint["Aliases"].append(old["Id"][:12])
+                if source_sequence in (45, 46):
+                    endpoint["Aliases"].extend([stable, "0123456789ab"])
             original = dict(role="semantic", containerName="app", image=old["Image"],
                 configurationSha256=semantic.semantic_configuration(old), network="fixture",
                 networkId="c"*64, bridge="fixture", direction="semantic-to-southbound",
@@ -1385,6 +2394,8 @@ class RoundTrip(unittest.TestCase):
             if backend_dns:
                 cfg.update(semanticBackendAliases=["alias", old_id[:12]],
                            gateway=dict(container="apisix", dockerSocket="socket", values={SEMANTIC_BINDING: stable}))
+                if source_sequence in (45, 46):
+                    cfg["semanticBackendAliases"] = ["alias", "0123456789ab"]
                 window = root / "window"
                 store.save(window, R3_WINDOW)
                 patches.enter_context(patch.object(mandate, "R3_WINDOW_PATH", window))
@@ -1399,7 +2410,7 @@ class RoundTrip(unittest.TestCase):
                 cfg["queue"]["proof"] = {"subject":"fixture"}
             new_image = original["image"]
             if migrations is not None:
-                new_image = "sha256:" + "f"*64
+                new_image = original["image"] if source_sequence == 46 else "sha256:" + "f"*64
                 cfg["successorImage"] = {"ci": {"imageId": new_image, "zipSha256": "1"*64}}
             admission = patches.enter_context(patch.object(pipeline, "admit",
                 return_value={"ci": {"imageId": new_image, "zipSha256": "1"*64},
@@ -1474,7 +2485,10 @@ class RoundTrip(unittest.TestCase):
                 return cid
             def reconnect_frame(cid, endpoints):
                 if backend_dns:
-                    self.assertEqual(endpoints, semantic.original_networking({"NetworkSettings": detached[cid]})["EndpointsConfig"])
+                    if source_sequence in (45, 46):
+                        self.assertCountEqual(endpoints["fixture"]["Aliases"], ["alias", stable, "0123456789ab"])
+                    else:
+                        self.assertEqual(endpoints, semantic.original_networking({"NetworkSettings": detached[cid]})["EndpointsConfig"])
                 return copy.deepcopy(detached[cid] if backend_dns else old["NetworkSettings"])
             def remove(cid, name, *, created=False):
                 self.assertEqual(containers[cid]["Name"], "/"+name)
@@ -1526,7 +2540,7 @@ class RoundTrip(unittest.TestCase):
                 def probe_preflight(version, cid):
                     books = c.source_probe(c.books)
                     if release_next:
-                        self.assertEqual(books.probe_source, root / {28: "103", 29: "202", 36: "100", 44: "100"}[version])
+                        self.assertEqual(books.probe_source, root / {28: "103", 29: "202", 36: "100", 44: "100", 45: "100", 46: "100"}[version])
                     return "preflight"
                 c.probe_preflight = probe_preflight
                 c.queue.snapshot.return_value = []
@@ -1601,6 +2615,11 @@ class RoundTrip(unittest.TestCase):
                         c.initial()
                     self.assertEqual(counts, before)
                 first = c.execute("review-plan")
+                if source_sequence in (45, 46):
+                    self.assertEqual(first["rowModel"]["direction"], direction)
+                    self.assertEqual(first["rowModel"]["role"], (STEP_A if source_sequence == 45 else STEP_B)[direction])
+                    self.assertNotIn("Env", first["rowModel"])
+                    self.assertNotIn("snapshotDirectory", json.dumps(first))
                 if backend_dns:
                     self.assertNotIn("semanticDns", first)
                     self.assertNotIn("r3Window", first)
@@ -1721,10 +2740,12 @@ class RoundTrip(unittest.TestCase):
                     self.assertNotIn(("start", seq), counts)
                     self.assertNotIn(("signal", cid), counts)
                     return
-                if (run == "202" and next_mode in ("signed", "signal", "before-upgrade")) or (run == "210" and next_mode in ("return-signed", "return-signal")):
+                if ((run == "202" and next_mode in ("signed", "signal", "before-upgrade"))
+                        or (run == "210" and next_mode in ("return-signed", "return-signal"))
+                        or (run == "106" and next_mode == "row-signed")):
                     class Interrupted(BaseException):
                         pass
-                    stop_before_upgrade = next_mode in ("signed", "return-signed", "before-upgrade")
+                    stop_before_upgrade = next_mode in ("signed", "return-signed", "before-upgrade", "row-signed")
                     if stop_before_upgrade:
                         def halt(op, version, approved=None):
                             if op == "upgrade":
@@ -1791,13 +2812,13 @@ class RoundTrip(unittest.TestCase):
                 engine.call.return_value["Id"] = new_image
                 return line_c, new_id
 
-            if exercise is not None:
+            if exercise is not None and source_sequence not in (45, 46):
                 return exercise(SimpleNamespace(root=root, cfg=cfg, head=head, engine=engine, counts=counts,
                     containers=containers, process_kinds=process_kinds, old=old_id, new=new_id,
                     make_cutover=make_cutover, configure_next=configure_next, stop=stop_book, clock=clock,
                     scenario=scenario))
 
-            if source_sequence in (36, 44):
+            if source_sequence in (36, 44, 45, 46):
                 forward, back = source_sequence + 1, source_sequence + 2
                 baseline_migrations = ["V24__baseline.sql" if source_sequence == 36 else "V29__baseline.sql"]
                 if source_sequence == 44:
@@ -1810,18 +2831,146 @@ class RoundTrip(unittest.TestCase):
                 baseline.mkdir()
                 previous_plan = {"successorImage": {"ci": {"imageId": old["Image"]},
                                                     "migrations": baseline_migrations}}
+                if source_sequence in (45, 46):
+                    baseline_migrations[:] = ["V32__fixture.sql"]
+                    rows = [dict(version="32", script="fixture", checksum=1, success=True, type="SQL")]
+                    db = patches.enter_context(patch.object(pipeline.database, "Database")).return_value
+                    db.db = {"schema": "fixture"}
+                    full_rows = rows + [dict(rows[0], version="33", script=row_rules.V33, checksum=33)]
+                    db.history.return_value = {"databaseOid": "1", "history": full_rows}
+                    db.guarded_commit.side_effect = lambda sql, guard: guard()
+                    db.psql.return_value = True
+                    def reviewed(doc, manifest):
+                        return (full_rows if manifest[-1] == V33_PIN else rows), {}
+                    patches.enter_context(patch.object(pipeline.database, "reviewed", side_effect=reviewed))
+                    if source_sequence == 46:
+                        baseline_migrations.append(V33_PIN)
+                    def observe_frame(home, profile, side, deadline):
+                        began = len(list(home.glob("*/discovery-begin.receipt")))
+                        activated = len(list(home.glob("*/discovery-activate.receipt")))
+                        current = "DRAINED" if began > activated else "ACTIVE"
+                        return dict(state=current, generation=7 + activated, urgent=False, deadline=None,
+                                    configurationDigest=profile[side + "Digest"])
+                    patches.enter_context(patch.object(pipeline.discovery, "status", side_effect=observe_frame))
+                    candidate = cfg["successorImage"]["ci"]
+                    cfg["successorImage"]["migrationsField"] = "flywayMigrations"
+                    candidate.update(pullRequest=123, sourceCommit="c"*40, sourceTree="d"*40, runId=2,
+                                     runAttempt=1, artifactId=3, repository="GioNob/ouf-semantic-registry",
+                                     workflow="module-ci.yml", manifestSchema="ouf.semantic-tested-image.v1",
+                                     imageName="ouf-semantic-registry")
+                    ci = dict(candidate, imageId=old["Image"], pullRequest=85, zipSha256="0"*64,
+                              sourceCommit="a"*40, sourceTree="b"*40, runId=1, artifactId=1)
+                    admission.return_value.update(ci=candidate, archiveSha256="b"*64)
+                    previous_plan["successorImage"] = dict(ci=ci, archiveSha256="a"*64, migrations=baseline_migrations)
+                    on = dict(enabled=True, remoteEnabled=True, v2Enabled=True)
+                    cfg["semantic"] = {"rowModel": dict.fromkeys(on, False)}
+                    target = copy.deepcopy(old)
+                    if backend_dns:
+                        target["NetworkSettings"]["Networks"]["fixture"]["Aliases"].remove(old_id[:12])
+                    target["Image"] = target["Config"]["Image"] = new_image
+                    model = dict(operation="rowModel", roles=STEP_A, discoveryDrain=DRAIN, origin=45, forward=46, **{"return": 47},
+                                 before=dict.fromkeys(on, False), after=dict.fromkeys(on, False), present=dict.fromkeys(on, False),
+                                 sourceSha256=original["configurationSha256"], targetSha256=semantic.semantic_configuration(target),
+                                 sourceImage=old["Image"], targetImage=candidate["imageId"],
+                                 sourceCiSha256=mandate.digest(ci), sourceArchiveSha256="a"*64,
+                                 ciSha256=mandate.digest(candidate), archiveSha256="b"*64, qualificationSha256="f"*64)
+                    site = root / f"site-{source_sequence}"
+                    auth = root / "authorization" / f"{source_sequence}.json"
+                    auth.parent.mkdir()
+                    payload = {"sequence": source_sequence, "decision": "OPERATE"}
+                    extra = dict(authorityProfile={}, wrapper="fixture", docker={}, systemctl={})
+                    if source_sequence == 46:
+                        prior = dict(model, sourceImage="sha256:" + "6"*64, sourceSha256="4"*64,
+                                     targetSha256=original["configurationSha256"])
+                        intent = dict(run=baseline.name, direction="forward", attempt="1", release="next", queue="empty", commit="a"*40)
+                        previous_plan.update(head=45, sequence=46, old="1"*64, rowModel=prior, intent=mandate.digest(intent))
+                        manifest = {"snapshot": "fixture"}
+                        store.save(root / "ontopia-manifest.json", manifest)
+                        mirror = dict(snapshotDirectory="/fixture/snapshot", manifestSha256=mandate.digest(manifest))
+                        cfg["semantic"] = dict(rowModel=on, ontopia=mirror)
+                        previous_plan["successorImage"].update(ci=candidate, archiveSha256="b"*64)
+                        target["Config"]["Env"].extend(["OUF_SEM_ROW_MODEL_" + k + "=true"
+                                                       for k in ("ENABLED", "REMOTE_ENABLED", "V2_ENABLED")])
+                        target["Config"]["Env"].extend(["OUF_ONTOPIA_MIRROR_ENABLED=true",
+                            "OUF_ONTOPIA_SNAPSHOT_DIRECTORY=/fixture/snapshot", "OUF_ONTOPIA_MANIFEST_SHA256="+mirror["manifestSha256"]])
+                        model.update(roles=STEP_B, discoveryDrain=dict(DRAIN, targetDigest="b"*64), origin=46, forward=47, after=on, ontopia=mirror, sourceCiSha256=model["ciSha256"],
+                            sourceArchiveSha256="b"*64, targetSha256=semantic.semantic_configuration(target), **{"return": 48})
+                        payload["supersedes"] = "8"*64
+                        extra.update(closedA={"path": str(baseline / "closed-forward")})
+                    cfg["semantic"]["discoveryDrain"] = model["discoveryDrain"]
+                    reports = ["defaults", "startup", "returnV33", "prerequisites", "idempotency",
+                               "drain", "urgentReturn", "batchOnRetries"]
+                    if source_sequence == 46:
+                        reports.append("mirrorMaterials")
+                    qualification = {k: model[k] for k in row_rules.ROW_HASHES | row_rules.ROW_IMAGES | {"discoveryDrain"}}
+                    qualification.update({k+"Sha256": "4"*64 for k in reports})
+                    if "ontopia" in model:
+                        qualification["ontopia"] = model["ontopia"]
+                    store.save(root / "qualification.json", qualification)
+                    model["qualificationSha256"] = mandate.digest(qualification)
+                    with patch.object(sys, "path", sys.path.copy()):
+                        book = runpy.run_path(str(ROOT / "scripts/semantic-t2-r3-book.py"))
+                    metadata = row_files(patches)
+                    extra["baseInputs"] = row_inputs(root, source_sequence, book)
+                    store.save(auth, payload)
+                    auth_hash = hashlib.sha256(auth.read_bytes()).hexdigest()
+                    store.save(site, dict(schema="ouf.semantic-provider-r3-t2-book-site.v5", image=new_image,
+                                          custody=str(root), originalCid=old_id, rowModel=model,
+                                          baseAuthorization={"path": str(auth), "sha256": auth_hash}, **extra))
+                    binding = {"path": str(site), "sha256": hashlib.sha256(site.read_bytes()).hexdigest()}
+                    prepared = root / "origin.json"
+                    store.save(prepared, dict(siteSha256=binding["sha256"], originSha256=auth_hash, rowModel=model))
+                    cfg["semanticT2Base"] = {"releases": {"44": {}, "45": {"site": binding, "rowRoles": STEP_A}},
+                                             "retiredReturn46": {"authorizationSha256": auth_hash, "inputs": extra["baseInputs"],
+                                                                 "completedForwardSha256": None}}
                 store.save(baseline / "plan", previous_plan)
-                store.save(baseline / "stage", {"cid": old_id, "profile": original})
+                stage = {"cid": old_id, "profile": original}
                 completed = {"head": source_sequence, "pointers": {
                     "forward": {"run": baseline.name, "plan": mandate.digest(previous_plan)},
                     "forward-stage": {"run": baseline.name}}}
+                if source_sequence == 46:
+                    approved, stamp = mandate.digest(previous_plan), "7"*64
+                    stage.update(parent=approved, issue=dict(planSha256=stamp, payload=payload, payloadSha256=auth_hash))
+                    store.save(baseline / "apply.review", dict(request=dict(intent, phase="apply", digest=approved), review="a"*64))
+                    store.save(baseline / "sign.review", dict(request=dict(intent, phase="sign", digest=stamp), review="b"*64))
+                    store.save(baseline / "issue.claim", dict(parent=mandate.digest(stage), plan=stamp))
+                    result = dict(worker="on", readiness="UP", ingress="VERIFIED", probe="C_PROBE_PASSED")
+                    store.save(baseline / "result", result)
+                    completed["result"] = mandate.digest(result)
+                    extra["closedA"]["sha256"] = mandate.digest(completed)
+                    store.save(site, {**store.read(site), **extra}, replace=True)
+                    binding["sha256"] = mandate.digest(store.read(site))
+                    store.save(prepared, dict(siteSha256=binding["sha256"], originSha256=auth_hash, rowModel=model), replace=True)
+                    cfg["semanticT2Base"] = dict(releases={"45": {"rowRoles": STEP_A}, "46": {"site": binding, "rowRoles": STEP_B}},
+                        retiredReturn46=dict(authorizationSha256=payload["supersedes"]),
+                        retiredReturn47=dict(authorizationSha256=auth_hash, inputs=extra["baseInputs"],
+                                             completedForwardSha256=mandate.digest(completed)))
+                store.save(baseline / "stage", stage)
                 store.save(baseline / "closed-forward", completed)
                 store.save(root / "completed-forward", {"run": baseline.name, "archive": mandate.digest(completed)})
                 cfg["nextSuccessorImage"] = cfg.pop("successorImage")
                 cfg["nextSuccessorImage"]["predecessorMigrations"] = baseline_migrations
-                admission.return_value["migrations"] = baseline_migrations + migrations
+                if source_sequence == 45:
+                    cfg["nextSuccessorImage"]["predecessorMigrations"] = baseline_migrations + [V33_PIN]
+                admission.return_value["migrations"] = cfg["nextSuccessorImage"]["predecessorMigrations"] + migrations
 
+                if source_sequence in (45, 46):
+                    if source_sequence == 45:
+                        cfg["semanticT2Base"]["retiredReturn46"]["completedForwardSha256"] = mandate.digest(completed)
+                    if exercise is not None:
+                        return exercise(SimpleNamespace(root=root, counts=counts, head=head, db=db, admission=admission,
+                            old=old_id, new=new_id, make_cutover=make_cutover, scenario=scenario,
+                            cfg=cfg, model=model, metadata=metadata, book=book))
                 scenario("105", "forward", forward, new_id, release_next=True)
+                if source_sequence in (45, 46):
+                    self.assertEqual(old["Image"] == new_image, source_sequence == 46)
+                    self.assertEqual(containers[new_id]["Config"], dict(target["Config"], Hostname=new_id[:12]))
+                    self.assertEqual(head.profile, dict(original, image=new_image,
+                        configurationSha256=semantic.semantic_configuration(containers[new_id])))
+                    if backend_dns:
+                        aliases = containers[new_id]["NetworkSettings"]["Networks"]["fixture"]["Aliases"]
+                        self.assertCountEqual(aliases, ["alias", "0123456789ab", stable, new_id[:12]])
+                        self.assertEqual(store.read(root / "105" / "plan")["target"]["configurationSha256"], model["targetSha256"])
                 self.assertEqual(containers[old_id]["Name"], f"/saved-v{source_sequence}")
                 self.assertEqual(containers[new_id]["Image"], new_image)
                 scenario("106", "return", back, old_id, release_next=True)
@@ -1835,10 +2984,15 @@ class RoundTrip(unittest.TestCase):
                                           ("stop", forward), ("issue", back), ("upgrade", back),
                                           ("start", back), ("signal", old_id), ("probe", back)])
                 self.assertEqual(store.read(root / "last-closed")["run"], "106")
-                if source_sequence == 44:
+                if source_sequence in (45, 46):
+                    self.assertEqual(mandate.canonical(containers[old_id]["Config"]), mandate.canonical(old["Config"]))
+                if source_sequence in (44, 45, 46):
                     restored = store.read(root / "completed-forward")
                     self.assertTrue(restored["restored"])
                     self.assertEqual(restored["run"], "106")
+                    if source_sequence in (45, 46):
+                        closed = store.read(root / restored["run"] / "closed-transaction")
+                        self.assertEqual(closed["restoredImage"], previous_plan["successorImage"])
                 return
 
             scenario("101","forward",28,new_id,stop_at_gate=True)

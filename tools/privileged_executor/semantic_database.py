@@ -109,11 +109,11 @@ class Database:
                      "psql", "-X", "-wqAt", "-v", "ON_ERROR_STOP=1", "-h", db["socket"], "-U", db["user"],
                      "-d", db["database"], "-v", "schema=" + db["schema"]]
 
-    def psql(self, sql, *, observe=False):
+    def psql(self, sql, *, observe=False, deadline=None):
         try:
             result = subprocess.run(self.args, input=sql.encode(), stderr=subprocess.DEVNULL,
                                     stdout=subprocess.PIPE if observe else subprocess.DEVNULL,
-                                    timeout=12 if observe else 75)
+                                    timeout=observation_timeout(deadline) if observe else 75)
         except (OSError, subprocess.TimeoutExpired):
             raise Held("SEMANTIC_DATABASE_OUTCOME_UNPROVEN") from None
         need(result.returncode == 0, "SEMANTIC_DATABASE_READ_FAILED" if observe else "SEMANTIC_DATABASE_MIGRATION_HELD")
@@ -121,8 +121,8 @@ class Database:
             need(0 < len(result.stdout) <= 1 << 20, "FLYWAY_HISTORY_UNPROVEN")
             return json.loads(result.stdout)
 
-    def history(self):
-        return self.psql(flyway.SQL, observe=True)
+    def history(self, *, deadline=None):
+        return self.psql(flyway.SQL, observe=True, deadline=deadline)
 
     def guarded_commit(self, sql, guard):
         ready = b"OUF_MIGRATION_READY\n"
@@ -266,6 +266,16 @@ def apply(root, run, database, plan, rows, scripts, guard, *, effect_guard=None)
     guard()
 
 
-def verify(database, plan):
-    need(database.history() == {"databaseOid": plan["databaseOid"], "history": plan["marker"] + plan["rows"]},
+def verify(database, plan, *, deadline=None):
+    need(current_history(database, deadline) == {"databaseOid": plan["databaseOid"], "history": plan["marker"] + plan["rows"]},
          "SEMANTIC_MIGRATION_INCOMPLETE")
+
+
+def current_history(database, deadline):
+    return database.history() if deadline is None else database.history(deadline=deadline)
+
+
+def observation_timeout(deadline):
+    timeout = 12 if deadline is None else min(12, deadline - time.monotonic())
+    need(timeout > 0, "INGRESS_WINDOW_EXPIRED")
+    return timeout

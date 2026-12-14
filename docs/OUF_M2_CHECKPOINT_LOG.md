@@ -1508,6 +1508,16 @@ e confronta l’inventario combinato con la storia. [Prove offline](../tests/tes
 su JAR sintetico, dal piano con V47 al ritorno dopo V48 e V49.
 Nessuna osservazione del database reale.
 
+## 13 dicembre 2026 · Sprint 05 · Task 77b · D-139
+
+Il [book Semantic](OUF_SEMANTIC_T2_RELEASE_ANY_ORIGIN.md#d-139--andata-46-su-87-e-ritorno-47-su-85)
+lega la 46 all'artefatto CI #87 con 111 e la 47 al CID #85 della 45
+con ENV originale. Verificati offline composizione, trasporto sintetico,
+identità delle migrazioni e ritiro ripetibile della riserva verso #81.
+I quattro scostamenti delle righe protette sono presenti anche a 8773e29f.
+Nessuna operazione sul sito. Restano qualificazione esatta e D-080 su V32,
+review Deploy e approvazioni D-072.
+
 ## 13 dicembre 2026 · Sprint 05 · Task 76 · Correzioni dopo la review
 
 Riprodotti l’alias JVM con virgolette interne e il piano `GATED` con V50 in
@@ -1515,6 +1525,16 @@ Riprodotti l’alias JVM con virgolette interne e il piano `GATED` con V50 in
 rifiuta l’alias e la [prova UDP](../tests/test_module_release_flyway.py) si ferma
 in `HELD` prima di scrivere il piano di migrazione o inviare il segnale.
 Verifiche locali su archivi in memoria e storia simulata.
+
+## 13 dicembre 2026 · Sprint 05 · Correzioni review 77a/b
+
+Prove offline sui cinque rilievi del [book 46/47](OUF_SEMANTIC_T2_RELEASE_ANY_ORIGIN.md#d-139--andata-46-su-87-e-ritorno-47-su-85).
+A2 distingue l’alias breve Docker dagli alias funzionali, rifiuta il
+ritiro della 46 via sito v2 e verifica la ricevuta prima dello stop.
+Controllati coda vuota, OID e storia V32 nelle riprese. Per le righe
+protette dei quattro percorsi 77a/b la modifica propone il riferimento
+fisso `15365bb6`. Restano da verificare qualificazione reale, D-080 e
+approvazioni. Nessun apply.
 
 ## 13 dicembre 2026 · Sprint 05 · Task 76 · Seconda review Flyway
 
@@ -1524,6 +1544,33 @@ verificano ora il rifiuto dei riferimenti in ambiente e nel comando. Con il mani
 esteso la prova si ferma in `HELD` prima del piano di migrazione e del segnale.
 Verificati anche i valori su più righe nei manifest delle dipendenze.
 
+## 13 dicembre 2026 · Sprint 05 · Task 77c · D-140
+
+[Progetto e vincoli](design/SEMANTIC_ROW_MODEL_SWITCHES.md) delle coppie
+46/47 e 48/49. Prove sintetiche di andata e ritorno, ritiro e reinstallazione,
+rifiuto di un ritorno a #85 dalla 48. Il secondo passo richiede la 46
+chiusa e verificata e la continuità della catena firmata. La copertura
+della posizione 47 resta da decidere. Nessuna emissione o installazione.
+Restano pin CI task 80, qualifiche, D-080, review e approvazioni.
+
+## 13 dicembre 2026 · Sprint 05 · Task 77d · Chiarimento D-140
+
+Risolta la questione della 47 annotata nel task 77c.
+[Ruoli e sequenze](design/SEMANTIC_ROW_MODEL_SWITCHES.md) nel profilo e
+nel book. Dopo A sulla 46 si firma sulla 47 il ritorno a #85 oppure B
+dopo verifica di A e ritiro del ritorno inutilizzato. La 48 serve solo
+per il ritorno da B al CID originale di A. Prove offline, nessuna emissione
+o installazione. Restano pin CI task 80, qualifiche, D-080 e approvazioni.
+
+## 13 dicembre 2026 · Sprint 05 · Review 77c/d · Firma di A e stop
+
+Riprodotti offline i due blocchi della review. Il controllo della firma
+riconcilia il run emittente con intent, piano approvato, stage e claim.
+[A2 e book](design/SEMANTIC_ROW_MODEL_SWITCHES.md#controlli-prima-dello-stop)
+verificano la stessa chiusura di A per B. In apply A2 ripete il controllo
+dopo la lettura della coda. La perdita del claim impedisce pubblicazione
+e stop. Restano invariati i ruoli e la numerazione D-140. Nessun apply sul sito.
+
 ## 13 dicembre 2026 · Sprint 05 · Task 76 · Manifest della fixture native
 
 Il run 49161638429 ha evidenziato il rifiuto del manifest costruito dalla
@@ -1532,3 +1579,38 @@ riproducono la lista di archivi in `lib/` e verificano l’inventario transitivo
 Con `Class-Path: extra.jar` il lettore trova V50 e la review UDP respinge la
 sequenza difforme da V47–V49 prima del segnale. Restano da eseguire in CI le
 prove native con le dipendenze Maven e PostgreSQL.
+
+## 13 dicembre 2026 · Sprint 05 · Review 77c/d · Secondo giro
+
+Riprodotti offline la perdita di un claim dopo l’avanzamento di
+`forward-stage`, la deriva della qualifica e il diverso trattamento del
+modo `0400`. [A2 e book](design/SEMANTIC_ROW_MODEL_SWITCHES.md#controlli-prima-dello-stop)
+usano lo stesso verificatore sui quattro ruoli. La prova di parità usa
+gli stessi file per entrambi i percorsi. Il render della coppia 255/256
+non richiede una posizione successiva. Nessuna modifica al sito.
+
+## 14 dicembre 2026 · Sprint 05 · Review 77c/d · Terzo giro
+
+Riprodotti offline il digest di approvazione mancante e la perdita di
+`inputs.json` dopo il piano. Il [verificatore comune](design/SEMANTIC_ROW_MODEL_SWITCHES.md#controlli-prima-dello-stop)
+controlla le review del run emittente e delle riprese, la custodia e
+lo SHA-256 dei byte dell'indice. La prova sui quattro ruoli confronta
+le letture del book con i prerequisiti dichiarati e le riletture di A2
+prima dello stop. Nessun accesso al sito o cambio della sequenza D-140.
+
+## 14 dicembre 2026 · Sprint 05 · Task 77e · D-141
+
+Esteso ai quattro ruoli il [controllo di drain](design/SEMANTIC_ROW_MODEL_SWITCHES.md#svuotamento-della-discovery-d-141).
+A2 verifica V33 e registra la quiete prima dello stop. Il book controlla
+la ricevuta a issue e upgrade. Prima di USR1 A2 richiede la stessa
+generazione e il digest entrante. Provati offline il blocco su errore
+e il ritorno urgente verso #85 dopo riconciliazione. Nessuna prova live,
+nuova firma o installazione. Testa operativa di riferimento 45.
+
+## 14 dicembre 2026 · Sprint 05 · Task 77e · Correzione D-141
+
+Provata offline la [ripresa del drain](design/SEMANTIC_ROW_MODEL_SWITCHES.md#ripresa-dello-stesso-ruolo)
+dopo perdita del polling e dopo quiete raggiunta in entrambe le direzioni.
+Il ritorno urgente 47 → #85 collega il fallimento al primo `BEGIN` e alla
+prova di arresto tramite l’evento `URGENT`. Le verifiche dello stop senza
+effetto includono le ricevute validate. Nessun cambiamento sul sito.

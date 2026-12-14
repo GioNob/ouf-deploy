@@ -4,6 +4,7 @@
 import argparse
 import json
 import os
+import re
 from pathlib import Path
 import sys
 import time
@@ -11,6 +12,8 @@ from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+from tools.privileged_executor.semantic_t2_install_books import (
+    LEGACY_EXCLUDED, ROW_FILES, ROW_SITE, ROW_SOURCES, STEP_B, row_stamp, verify_row_transition)
 from tools.semantic_authority_mandates import mandates as M
 from tools.semantic_provider_r3 import compose as C, install_common as I
 from tools.semantic_provider_r3 import semantic_identity_v25 as S, semantic_t2 as T2
@@ -112,6 +115,7 @@ def observed_peer(profile, commands, cid):
     first, frame = S.semantic_observe(profile, commands)
     second, _ = S.semantic_observe(profile, commands)
     C.require(frame['Id'] == first['containerId'] == cid and first == second, T2.PEER)
+    return frame
 
 
 def require_head(settings, sources, install, expected, wrapper):
@@ -248,6 +252,7 @@ def adoption(args, site, reader, index, base, settings):
     C.require(type(evidence) is list and evidence and len(evidence) < base['sequence'], ADOPTION)
     C.require(evidence[-1]['inputs'] == site['baseInputs'], ADOPTION)
     number = base['sequence'] - len(evidence)
+    C.require(site.get('schema') != ROW_SITE, ADOPTION)
     wrapper, _ = I.native_switch().custody(site['wrapper'], 0o755)
     require_head(settings, sources, install, base, wrapper)
     pair = T2.origin_pair(base)
@@ -290,12 +295,23 @@ def adoption(args, site, reader, index, base, settings):
             'installRoot': str(install), 'inputs': site['baseInputs']}
 
 
+def check_selection(site, site_digest, selected):
+    if site.get('schema') == ROW_SITE:
+        C.require(selected['schema'] == T2.ROW_RELEASE and selected['siteSha256'] == site_digest
+                  and selected['rowModel'] == site['rowModel'] and selected['originalCid'] == site['originalCid']
+                  and selected['originalProfile']['image'] == site['rowModel']['sourceImage']
+                  and site['image'] == site['rowModel']['targetImage'], SITE_DRIFT)
+    else:
+        C.require(selected['schema'] == T2.RELEASE, SITE_DRIFT)
+
+
 def forward_emission(native, reader, path, install, site, site_sha256, base):
     number, _ = T2.origin_pair(base)
     stored = C.document(native.custody(path / 'metadata.json', 0o600)[0])
     C.require(stored['siteSha256'] == site_sha256, SITE_DRIFT)
     sealed = C.document(reader.read(path / 'inputs.json', stored['inputsSha256']))
     selected = T2.selection(reader.bound(sealed['files'][T2.INPUT]), C.document)
+    check_selection(site, site_sha256, selected)
     C.require(selected['base'] == base and selected['sequence'] == number
               and selected['originalCid'] == site['originalCid'], T2.DRIFT)
     receipt = path / 'issue' / 'result.json'
@@ -310,6 +326,8 @@ def forward_emission(native, reader, path, install, site, site_sha256, base):
               and emitted.get('semanticPeer') == {'cid': selected['selectedCid'],
                                                   'inputsSha256': stored['inputsSha256']}, ISSUANCE)
     profile = C.document(reader.bound(sealed['files']['semanticProfile']))
+    T2.check_profile(selected['originalProfile'], profile, returning=False, model=selected.get('rowModel'),
+                     allocation=selected.get('allocationSha256'))
     return selected['selectedCid'], profile, C.A.validate(raw)
 
 
@@ -333,21 +351,30 @@ def freeze_release(args, site, custody, reader, index, base, settings):
               == base['lease']['ownerConfigurationSha256'], T2.DRIFT)
     forward, returning = T2.origin_pair(base)
     wrapper, _ = native.custody(site['wrapper'], 0o755)
-    stamp = {'siteSha256': args.site_sha256, 'originSha256': C.sha(C.canonical(base))}
+    model = site.get('rowModel')
+    if model is None:
+        stamp = {'siteSha256': args.site_sha256, 'originSha256': C.sha(C.canonical(base))}
+    else:
+        C.require(original['image'] == model['sourceImage'], SITE_DRIFT)
+        stamp = row_stamp(args.site_sha256, base, model)
     prepared = custody / 'origin.json'
     if args.operation == 'prepare':
         C.require(args.sequence == base['sequence'], T2.DRIFT)
         require_head(settings, sources, install, base, wrapper)
         available(install, forward, returning)
-        C.require(site['image'] != original['image'], T2.PEER)
-        observed_peer(original, commands, site['originalCid'])
+        C.require((site['image'] == original['image']) == (model is not None and model['roles'] == STEP_B), T2.PEER)
+        frame = observed_peer(original, commands, site['originalCid'])
+        if model is not None:
+            T2.check_row_frame(frame, original, model)
+            C.require(all(not os.path.lexists(custody / f'semantic-t2-{n}') for n in (forward, returning)), OCCUPIED)
         reader.verify()
         require_head(settings, sources, install, base, native.custody(site['wrapper'], 0o755)[0])
         available(install, forward, returning)
         I.write_once(prepared, C.canonical(stamp), {})
         return
 
-    C.require(native.custody(prepared, 0o600)[0] == C.canonical(stamp), T2.DRIFT)
+    if model is None:
+        C.require(native.custody(prepared, 0o600)[0] == C.canonical(stamp), T2.DRIFT)
     is_return = args.sequence == returning
     previous, forward_profile = base, None
     retired = site['originalCid']
@@ -361,7 +388,12 @@ def freeze_release(args, site, custody, reader, index, base, settings):
     current = inspect_peer(commands, original['containerName'])
     profile = {**original, 'image': current['Image'],
                'configurationSha256': S.semantic_configuration(current)}
-    T2.check_profile(original, profile, returning=is_return)
+    allocation = None
+    if model is not None:
+        if not is_return:
+            T2.check_row_target(current, model)
+        allocation = T2.allocation_stamp(model, forward_profile if is_return else profile)
+    T2.check_profile(original, profile, returning=is_return, model=model, allocation=allocation)
     C.require((current['Id'] == site['originalCid']) == is_return
               and current['Image'] == (original['image'] if is_return else site['image']), T2.PEER)
     observed_peer(profile, commands, current['Id'])
@@ -369,6 +401,12 @@ def freeze_release(args, site, custody, reader, index, base, settings):
                  'originalProfile': original, 'originalCid': site['originalCid'],
                  'selectedCid': current['Id'], 'forwardProfile': forward_profile,
                  'forwardAuthorization': previous if is_return else None}
+    if model is not None:
+        direction = 'return' if is_return else 'forward'
+        selection.update(schema=T2.ROW_RELEASE, rowModel=model, siteSha256=args.site_sha256,
+                         direction=direction, role=model['roles'][direction])
+        if allocation is not None:
+            selection['allocationSha256'] = allocation
     T2.selection(C.canonical(selection), C.document)
     owner = C.document(reader.bound(fields['coordinator']))
     journal, _ = native.custody(owner['journalFile'], 0o600)
@@ -394,22 +432,40 @@ def command(args):
     native = I.native_switch()
     reader = I.Reader()
     site = C.document(reader.read(args.site, args.site_sha256))
-    release = site['schema'] == SITE
-    C.require(site.keys() == (SITE_KEYS | {'custody', 'image'} if release else SITE_KEYS)
+    release = site['schema'] in (SITE, ROW_SITE)
+    extra = {'rowModel'} if site['schema'] == ROW_SITE else set()
+    if extra:
+        C.require(args.mode != 'adopt-plan', SITE_DRIFT)
+        if site['rowModel']['roles'] == STEP_B:
+            extra.add('closedA')
+    C.require(site.keys() == (SITE_KEYS | {'custody', 'image'} | extra if release else SITE_KEYS)
               and (release or site['schema'] == 'ouf.semantic-provider-r3-t2-book-site.v1'),
               SITE_DRIFT)
-    index = C.document(reader.bound(site['baseInputs']))
-    C.require(index.keys() == {'schema', 'files', 'sources'}
-              and index['schema'] == 'ouf.semantic-provider-r3-inputs.v1', T2.DRIFT)
-    raw_base = reader.bound(site['baseAuthorization'])
+    if extra:
+        model = site['rowModel']
+        returning = args.sequence == model['return']
+        C.require(ROW_FILES == C.DATA_INPUTS and ROW_SOURCES == {
+            C.MANDATES, 'tools/semantic_provider_operation/authorization.py'}, T2.DRIFT)
+        index, raw_base, settings = verify_row_transition(
+            model['roles']['return' if returning else 'forward'], site, {'path': args.site, 'sha256': args.site_sha256},
+            None, C.require, head=model['forward'] if returning else model['origin'],
+            sequence=args.sequence, preparing=args.operation == 'prepare', hashes=reader.hashes,
+            drained=args.operation != 'prepare')
+    else:
+        index = C.document(reader.bound(site['baseInputs']))
+        C.require(index.keys() == {'schema', 'files', 'sources'}
+                  and index['schema'] == 'ouf.semantic-provider-r3-inputs.v1', T2.DRIFT)
+        raw_base = reader.bound(site['baseAuthorization'])
+        settings = C.document(reader.bound(index['files']['settings']))
     base = C.A.validate(raw_base)
-    settings = C.document(reader.bound(index['files']['settings']))
     install = Path(settings['installRoot'])
     origin = base['sequence']
-    C.require(raw_base == reader.read(install / 'authorization' / f'{origin}.json',
-                                     C.sha(raw_base)), T2.DRIFT)
+    if not extra:
+        C.require(raw_base == reader.read(install / 'authorization' / f'{origin}.json',
+                                         C.sha(raw_base)), T2.DRIFT)
     if release:
         pair = T2.origin_pair(base)
+        C.require(extra or origin not in LEGACY_EXCLUDED, SITE_DRIFT)
         C.require(T2.D115.hashed(site['originalCid']) and type(site['image']) is str
                   and T2.D115.IMAGE.fullmatch(site['image']), SITE_DRIFT)
         C.require(args.sequence in ((origin,) if args.operation == 'prepare' else pair), T2.DRIFT)
@@ -447,6 +503,10 @@ def command(args):
     raw = native.custody(path, 0o600)[0]
     if release:
         C.require(C.sha(raw) == stored['inputsSha256'], T2.DRIFT)
+        if extra:
+            selection = T2.selection(reader.bound(C.document(raw)['files'][T2.INPUT]), C.document)
+            check_selection(site, args.site_sha256, selection)
+            C.require(selection['base'] == base and selection['sequence'] == args.sequence, SITE_DRIFT)
         if args.sequence == pair[1] and not first_plan:
             _, profile, previous = forward_emission(native, reader, home / f'semantic-t2-{pair[0]}',
                                                       install, site, args.site_sha256, base)

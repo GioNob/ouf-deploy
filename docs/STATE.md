@@ -1,5 +1,44 @@
 # Stato corrente OUF
 
+## Sprint 05 · Integrazione congiunta A2 · 14 dicembre 2026
+
+Su `origin/main` confluiscono `sprint-05/task-76-flyway-locations` per UDP
+e `sprint-05/task-77a-semantic-rowmodel-r3` per Semantic (77a–77e).
+Per Semantic vale la sequenza D-140 con il drain D-141 su V33.
+D-139 resta nel registro per tracciabilità. La posizione di riferimento
+rimane la 45. Entrambi i rami riportano prove offline, senza interventi sul sito.
+
+## Sprint 05 · Task 77e · D-141
+
+Restare sulla 45. Il [drain R3](design/SEMANTIC_ROW_MODEL_SWITCHES.md#svuotamento-della-discovery-d-141)
+richiede V33 già applicata, timeout esplicito, grant operazioni e controllo
+aggiornato separato. Doppia prova prima dello stop e del rilascio del gate.
+La [ripresa per ruolo](design/SEMANTIC_ROW_MODEL_SWITCHES.md#ripresa-dello-stesso-ruolo)
+conserva il primo `BEGIN` anche se il polling o le verifiche prima dello
+stop si interrompono. Per #85 verificare la procedura urgente e l'attivazione `LEGACY`.
+Solo fixture offline. Restano integrazione, D-080 per A e B, review e D-072.
+
+## Sprint 05 · Task 77d · Semantic R3 D-140
+
+[Book in due passi](OUF_SEMANTIC_T2_RELEASE_ANY_ORIGIN.md#d-140) e
+[ruoli e frame ammessi](design/SEMANTIC_ROW_MODEL_SWITCHES.md).
+Si firma solo la posizione successiva. Dalla 45, A firma la 46 e cambia
+solo immagine. Se A fallisce, il ritorno 47 ripristina il CID #85 e chiude
+il percorso. Con A verificata, il custode può riassegnare la 47 ancora
+libera a B. B attiva tripla e mirror sulla stessa immagine. Solo in caso
+di ritorno da B si firma la 48 per riavviare il CID di A con ENV della 45.
+
+Review 77c/d · [Controlli prima dello stop](design/SEMANTIC_ROW_MODEL_SWITCHES.md#controlli-prima-dello-stop).
+Al terzo giro A2 e book usano l'elenco dei prerequisiti di ciascun ruolo
+nel verificatore comune. Prima dello stop A2 riconferma anche i byte
+dell'indice degli input e le impostazioni. Per B controlla manifest,
+chiusura di A e review complete di apply e firma dal run emittente
+fino all'ultimo retry, anche nella ripresa senza nuovo start.
+
+Prove offline. Nessun apply. Restare sulla 45 fino ai pin CI task 80,
+alle qualifiche incluse le due D-080 ora su V33, alla review Deploy e alle
+approvazioni D-072.
+
 ## Sprint 05 · Task 76 · Flyway e row-model UDP
 
 Il [frammento UDP](../profiles/row-model/udp-module-release.json) vincola il candidato
