@@ -1705,3 +1705,11 @@ e senza virgolette e il rifiuto prima del journal e del motore simulato.
 La guardia A2 rileva ancora il primo inserimento dopo la riga 204 di
 `pipeline.py`. Riferimento `e24be8f0` invariato in attesa della review.
 Nessun intervento sul sito.
+
+## 14 dicembre 2026 · b01c · Seed VM della PR #343
+
+Riprodotti offline i resolver locali, le risposte DNS incoerenti e la
+corruzione dei binari. Verificati il blocco prima della disponibilità e
+il rifiuto alla ripresa senza ripetere il provisioning. Superati 60 test
+seed, 75 profilo, 5 Hyper-V e 31 bootstrap A2. Sincronizzazione e servizi
+simulati, nessuna prova di reset reale.

@@ -1,5 +1,12 @@
 # Stato corrente OUF
 
+## Sprint 05 · b01c · Seed VM · 14 dicembre 2026
+
+Corretti offline i due blocchi DNS della review #343 e la verifica dei
+binari Docker e containerd prima dell’avvio. Il [contratto del seed](OUF_A5_REBUILD_HYPERV.md)
+distingue la riserva dalla conferma del boot. Superati 171 test locali.
+Resta da provare il reset forzato su una nuova VM con i blob approvati.
+
 ## Sprint 05 · Task 88 · ENV di origine Semantic · 14 dicembre 2026
 
 Riprodotto e corretto offline il rifiuto del configtree e del file Java

@@ -359,7 +359,19 @@ def dns_socket(test, reply):
 
 class DirectDNS(unittest.TestCase):
     def setUp(self):
-        self.run = self.enterContext(patch.object(guest, "run", return_value=LINK_DNS))
+        self.run = MagicMock(return_value=LINK_DNS)
+        self.inventory = MagicMock(return_value=c4_bytes([
+            dict(ifname="uplink", addr_info=[dict(local="192.0.2.1"), dict(local="2001:db8::1")]),
+            dict(ifname="docker0", addr_info=[dict(local="198.51.100.1")]),
+            dict(ifname="other", addr_info=[dict(local="fe80::1")])]))
+
+        def commands(*args, timeout):
+            if args[0] == "ip":
+                self.assertEqual(args, ("ip", "-j", "addr", "show"))
+                return self.inventory(timeout=timeout)
+            return self.run(*args, timeout=timeout)
+
+        self.enterContext(patch.object(guest, "run", side_effect=commands))
         self.file = self.enterContext(patch.object(Path, "read_text", autospec=True, side_effect=FileNotFoundError))
         self.enterContext(patch.object(socket, "getaddrinfo", side_effect=AssertionError))
         self.address = "192.0.2.1"
@@ -417,18 +429,48 @@ class DirectDNS(unittest.TestCase):
         with self.assertRaisesRegex(guest.Held, "^SEED_DNS$"):
             self.check_dns()
 
-    def test_missing_servers_or_only_loopback(self):
-        for raw in (b"", b"Link 2 (uplink):", b"Link 2 (uplink): invalid 127.0.0.53 127.0.0.1 ::1",
-                    b"Link 2 (uplink): ::ffff:127.0.0.1", FileNotFoundError()):
+    def test_bad_udp_counts_cannot_be_hidden_by_tcp_retry(self):
+        self.reply = lambda q, tcp: (dns_reply(q, self.good) if tcp else
+                                     dns_reply(q, self.good, flags=0x8380)[:-1])
+        with self.assertRaisesRegex(guest.Held, "^SEED_DNS$"):
+            self.check_dns()
+        self.assertEqual(len(self.connections), 1)
+
+    def test_missing_servers(self):
+        for raw in (b"", b"Link 2 (uplink):", b"Link 2 (uplink): invalid", FileNotFoundError()):
             self.run.side_effect = [raw]
             with self.subTest(raw=raw), self.assertRaisesRegex(guest.Held, "^SEED_DNS_UNAVAILABLE$"):
                 self.check_dns()
         self.assertFalse(self.connections)
 
-    def test_fallback_only_numeric_non_loopback_nameservers(self):
+    def test_all_local_resolvers_rejected_before_socket(self):
+        with patch.object(socket, "if_nametoindex", return_value=2, create=True):
+            for ip in ("192.0.2.1", "::ffff:192.0.2.1", "198.51.100.1", "2001:db8::1",
+                       "fe80::1%uplink", "127.0.0.53", "::1", "::ffff:127.0.0.1"):
+                self.run.return_value = b"Link 2 (uplink): " + ip.encode()
+                with self.subTest(ip=ip), self.assertRaisesRegex(guest.Held, "^SEED_DNS$"):
+                    self.check_dns()
+        self.assertFalse(self.connections)
+
+    def test_local_resolver_in_fallback(self):
+        self.run.side_effect = FileNotFoundError
+        self.file.side_effect = None
+        self.file.return_value = "nameserver 198.51.100.1\n"
+        with self.assertRaisesRegex(guest.Held, "^SEED_DNS$"):
+            self.check_dns()
+        self.assertFalse(self.connections)
+
+    def test_inventory_failure_cannot_authorize_dns(self):
+        for result in (FileNotFoundError(), b"invalid", b"[]", b"[{}]"):
+            self.inventory.side_effect = [result]
+            with self.subTest(result=result), self.assertRaisesRegex(guest.Held, "^SEED_DNS$"):
+                self.check_dns()
+        self.assertFalse(self.connections)
+
+    def test_fallback_only_numeric_nameservers(self):
         self.run.side_effect = subprocess.CalledProcessError(1, "resolvectl")
         self.file.side_effect = None
-        self.file.return_value = "nameserver 127.0.0.53\nsearch site.invalid\nnameserver 192.0.2.54 # uplink\n"
+        self.file.return_value = "nameserver invalid\nsearch site.invalid\nnameserver 192.0.2.54 # uplink\n"
         self.check_dns()
         self.assertEqual(self.file.call_args.args[0], Path("/run/systemd/resolve/resolv.conf"))
         sock, = self.connections
@@ -493,6 +535,96 @@ class DirectDNS(unittest.TestCase):
             with self.subTest(extra=extra), self.assertRaisesRegex(guest.Held, "^SEED_DNS$"):
                 self.check_dns()
 
+    def test_sections_and_edns_udp_and_tcp(self):
+        def rr(kind, data):
+            owner = b"\0" if kind == 41 else b"\xc0\x0c"
+            return owner + struct.pack("!HHIH", kind, 4096 if kind == 41 else 1, 0, len(data)) + data
+
+        def reply(q, tcp):
+            if use_tcp and not tcp:
+                return dns_reply(q, flags=0x8380)
+            return (q[:2] + struct.pack("!5H", 0x8180, 1, *counts)
+                    + q[12:] + self.good + extra)
+
+        self.reply = reply
+        other = dns_rr("192.0.2.2", b"\x04NODE\xc0\x11")
+        option = struct.pack("!HH", 12, 2) + b"\0\0"
+        for use_tcp in (False, True):
+            for counts in ((2, 0, 0), (1, 1, 0), (1, 0, 1)):
+                for extra in (other, rr(1, b"x"*3), rr(1, b"x"*5), rr(28, b"x"),
+                              rr(28, b"x"*17), b""):
+                    with self.subTest(use_tcp=use_tcp, counts=counts, extra=extra), \
+                            self.assertRaisesRegex(guest.Held, "^SEED_DNS$"):
+                        self.check_dns()
+            counts = (1, 0, 1)
+            for extra in (rr(41, option + b"x"), rr(41, option[:-1]), self.good + b"x"):
+                with self.subTest(use_tcp=use_tcp, extra=extra), \
+                        self.assertRaisesRegex(guest.Held, "^SEED_DNS$"):
+                    self.check_dns()
+            counts = (1, 1, 3)
+            extra = (self.good + dns_rr("192.0.2.2", b"\x05other\xc0\x11")
+                     + rr(28, bytes(16)) + rr(41, option * 2))
+            self.check_dns()
+            counts, extra = (0, 0, 2), self.good
+            with self.assertRaisesRegex(guest.Held, "^SEED_DNS$"):
+                self.check_dns()
+
+
+class RuntimeInstaller(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("bash"), "requires Bash and coreutils")
+    def test_install_checks_extracted_bytes_and_sync_failures(self):
+        # Exercise only the local post-extraction steps in a temporary tree.
+        script = (SCRIPTS / "install-docker.sh").read_text(encoding="utf-8")
+        tail = script.split('tar -xzf "$runtime"\n', 1)[1]
+        for prefix in ("/usr/", "/etc/", "/run/"):
+            tail = tail.replace(prefix, "." + prefix)
+        harness = """
+docker_version=docker-test
+runtime_version=runtime-test
+sync() {
+    echo sync >>events
+    if [ "$scenario" = bad-copy ]; then : >./usr/local/bin/containerd; fi
+    if [ "$scenario" = sync-error ]; then return 1; fi
+    if [ "$scenario" = link-error ] && [ -f enabled ]; then return 1; fi
+}
+systemctl() {
+    echo "$1" >>events
+    if [ "$1" = enable ]; then : >enabled; fi
+}
+docker() {
+    case "$3" in *Components*) echo "$runtime_version";; *) echo "$docker_version";; esac
+}
+"""
+        for scenario in ("ok", "bad-copy", "sync-error", "link-error"):
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                for directory in ("docker", "bin", "usr/bin", "usr/local/bin", "etc/systemd/system", "run"):
+                    (root / directory).mkdir(parents=True)
+                expected = b""
+                for binary in guest.RUNTIME_BINARIES:
+                    src = "docker" if binary.parent == Path("/usr/bin") else "bin"
+                    raw = binary.name.encode()
+                    (root / src / binary.name).write_bytes(raw)
+                    expected += f"{guest.digest(raw)}  .{binary.as_posix()}\n".encode()
+                run = subprocess.run([shutil.which("bash"), "--noprofile", "--norc", "-eu"], cwd=root,
+                                     input=(harness + tail).encode(), capture_output=True,
+                                     env={**os.environ, "scenario": scenario})
+                ready = (root / "run/a5-docker-ready").exists()
+                self.assertTrue((root / "events").is_file(), run)
+                events = (root / "events").read_text().splitlines()
+                if scenario == "ok":
+                    self.assertEqual(run.returncode, 0, run.stderr)
+                    self.assertTrue(ready)
+                    self.assertEqual(events, ["sync", "daemon-reload", "enable", "sync", "start"])
+                    self.assertEqual((root / "etc/a5-runtime.sha256").read_bytes(), expected)
+                    self.assertEqual(run.stdout.splitlines()[-1], guest.digest(expected).encode())
+                else:
+                    self.assertNotEqual(run.returncode, 0)
+                    self.assertFalse(ready)
+                    self.assertNotIn("start", events)
+                    if scenario == "bad-copy":
+                        self.assertEqual(run.returncode, 65)
+
 
 class Observations(unittest.TestCase):
     def setUp(self):
@@ -556,11 +688,11 @@ class Observations(unittest.TestCase):
             for saved, network in ((None, [c4_bytes([uplink]), link]),
                                    ("uplink", [c4_bytes([bridge, uplink]), link, c4_bytes([docker])])):
                 answers = [good]
-                cmd.side_effect = [b"yes", *network, LINK_DNS]
+                cmd.side_effect = [b"yes", *network, LINK_DNS, c4_bytes([uplink, bridge])]
                 self.assertEqual(guest.preflight(cfg, saved), "uplink")
-                self.assertEqual(cmd.call_args.args, ("resolvectl", "dns", "uplink"))
+                self.assertEqual(cmd.call_args.args, ("ip", "-j", "addr", "show"))
                 for answers in ([good, dns_rr(internal[1])], [dns_rr(subnet[2])]):
-                    cmd.side_effect = [b"yes", *network, LINK_DNS]
+                    cmd.side_effect = [b"yes", *network, LINK_DNS, c4_bytes([uplink, bridge])]
                     with self.assertRaisesRegex(guest.Held, "^SEED_DNS$"):
                         guest.preflight(cfg, saved)
             nss.assert_not_called()
@@ -707,6 +839,88 @@ class Guest(unittest.TestCase):
         self.preflight.return_value = "uplink"
         self.run.return_value = c4_bytes(dict(status="running", errors=[]))
         self.native = self.enterContext(patch.object(guest, "native", side_effect=self.invoke))
+        self.manifest = root / "runtime.sha256"
+        self.binaries = [root / name for name in ("docker", "containerd")]
+        for path in self.binaries:
+            path.write_bytes(path.name.encode())
+        self.manifest.write_bytes(b"".join(
+            f"{guest.digest(path.read_bytes())}  {path.as_posix()}\n".encode() for path in self.binaries))
+        self.prepare.return_value = guest.digest(self.manifest.read_bytes())
+        self.enterContext(patch.object(guest, "RUNTIME_MANIFEST", self.manifest, create=True))
+        self.enterContext(patch.object(guest, "RUNTIME_BINARIES", self.binaries, create=True))
+
+    def test_failed_install_keeps_only_reservation_and_never_replays(self):
+        self.prepare.side_effect = subprocess.CalledProcessError(1, "install-docker")
+        with self.assertRaises(subprocess.CalledProcessError):
+            guest.execute("boot")
+        self.assertFalse((self.root / "boot.json").exists())
+        self.assertFalse((self.root / "plan.json").exists())
+        with self.assertRaisesRegex(guest.Held, "^SEED_INCOMPLETE$"):
+            guest.execute("boot")
+        self.prepare.assert_called_once()
+
+    def test_damaged_binary_before_boot_record(self):
+        self.binaries[0].write_bytes(b"")
+        with self.assertRaisesRegex(guest.Held, "^SEED_RUNTIME_DIGEST$"):
+            guest.execute("boot")
+        self.assertFalse((self.root / "boot.json").exists())
+        self.native.assert_not_called()
+
+    def test_boot_cannot_adopt_changed_installer_pin(self):
+        self.prepare.return_value = "0"*64
+        with self.assertRaisesRegex(guest.Held, "^SEED_RUNTIME_DIGEST$"):
+            guest.execute("boot")
+        self.assertFalse((self.root / "boot.json").exists())
+
+    def test_torn_boot_after_intent_is_uncertain(self):
+        guest.execute("boot")
+        guest.execute("apply", self.proof())
+        (self.root / "boot.json").write_bytes(b"{")
+        with self.assertRaisesRegex(guest.Held, "^SEED_UNCERTAIN$"):
+            guest.execute("status")
+        self.prepare.assert_called_once()
+
+    def test_runtime_drift_before_review_and_after_consumption(self):
+        guest.execute("boot")
+        binary = self.binaries[1]
+        original = binary.read_bytes()
+        for consumed in (False, True):
+            if consumed:
+                guest.execute("apply", self.proof())
+            binary.write_bytes(original[:2])
+            self.preflight.reset_mock()
+            for mode in ("boot", "status", "apply"):
+                with self.subTest(consumed=consumed, mode=mode), \
+                        self.assertRaisesRegex(guest.Held, "^SEED_RUNTIME_DIGEST$"):
+                    guest.execute(mode)
+            self.preflight.assert_not_called()
+            self.prepare.assert_called_once()
+            self.assertEqual(self.native.call_count, 1 + consumed)
+            binary.write_bytes(original)
+
+    def test_manifest_cannot_repin_modified_binary_or_drop_entry(self):
+        guest.execute("boot")
+        old = self.manifest.read_bytes()
+        binary = self.binaries[0]
+        pin = guest.digest(binary.read_bytes()).encode()
+        binary.write_bytes(b"changed")
+        for raw in (old.replace(pin, guest.digest(b"changed").encode()), old.split(b"\n", 1)[1], None):
+            if raw is None:
+                self.manifest.unlink()
+            else:
+                self.manifest.write_bytes(raw)
+            with self.assertRaisesRegex(guest.Held, "^SEED_RUNTIME_DIGEST$"):
+                guest.execute("status")
+
+    def test_installer_guards_both_units_and_syncs_before_ready(self):
+        script = (SCRIPTS / "install-docker.sh").read_text(encoding="utf-8")
+        self.assertEqual(script.count("ExecCondition=/usr/bin/sha256sum"), 2)
+        first_sync = script.index("sync -f")
+        self.assertLess(script.index("cat >/etc/systemd/system/docker.service"), first_sync)
+        self.assertLess(first_sync, script.index("systemctl enable"))
+        self.assertLess(script.index("systemctl enable"), script.rindex("sync -f"))
+        self.assertLess(script.rindex("sync -f"), script.index("systemctl start"))
+        self.assertLess(script.index("systemctl start"), script.index("/run/a5-docker-ready"))
 
     def invoke(self, seed, mode, digest=None):
         if mode == "plan":
@@ -814,6 +1028,8 @@ class Guest(unittest.TestCase):
                 return b"yes" if sync_at is not None and now >= sync_at else b"no"
             if args[0] == "ssh-keygen":
                 return b""
+            if args[0] == "ip":
+                return c4_bytes([dict(addr_info=[dict(local=self.cfg["address"])])])
             self.assertEqual(args, ("resolvectl", "dns", "uplink"))
             self.assertTrue(0 < timeout <= self.cfg["timeSyncSeconds"])
             return LINK_DNS

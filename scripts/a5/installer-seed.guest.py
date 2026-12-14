@@ -20,6 +20,11 @@ import time
 
 ROOT = Path(__file__).absolute().parent
 PACKAGES = ("git", "gh", "openssl", "sudo", "util-linux")
+RUNTIME_MANIFEST = Path("/etc/a5-runtime.sha256")
+RUNTIME_BINARIES = (
+    *(Path("/usr/bin") / name for name in ("docker", "dockerd", "docker-init", "docker-proxy", "runc")),
+    *(Path("/usr/local/bin") / name for name in ("containerd", "containerd-shim-runc-v2", "ctr")),
+)
 ENV = {"PATH": "/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C.UTF-8",
        "GIT_NO_REPLACE_OBJECTS": "1", "GIT_NO_LAZY_FETCH": "1", "GIT_TERMINAL_PROMPT": "0",
        "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
@@ -164,6 +169,23 @@ def dns_remaining(deadline):
     return remaining
 
 
+def local_addresses(deadline):
+    # Include down interfaces, bridges and all scopes. Compare IPv6 without zone IDs.
+    try:
+        interfaces = json.loads(run("ip", "-j", "addr", "show", timeout=dns_remaining(deadline)))
+        addresses = set()
+        for interface in interfaces:
+            for entry in interface["addr_info"]:
+                ip = ipaddress.ip_address(entry["local"])
+                if isinstance(ip, ipaddress.IPv6Address):
+                    ip = ip.ipv4_mapped or ipaddress.IPv6Address(ip.packed)
+                addresses.add(ip)
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError):
+        raise Held("SEED_DNS") from None
+    check(addresses, "SEED_DNS")
+    return addresses
+
+
 def dns_servers(uplink, deadline):
     # Only use resolved for link configuration. An empty link list is definitive.
     try:
@@ -182,7 +204,8 @@ def dns_servers(uplink, deadline):
             ip = ipaddress.ip_address(token)
             if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
                 ip = ip.ipv4_mapped
-            if ip.is_loopback or ip.is_unspecified or ip.is_multicast:
+            check(not ip.is_loopback, "SEED_DNS")
+            if ip.is_unspecified or ip.is_multicast:
                 continue
             if ip.version == 4:
                 server = (socket.AF_INET, (str(ip), 53))
@@ -194,6 +217,10 @@ def dns_servers(uplink, deadline):
         except (ValueError, OSError):
             continue
         servers.append(server)
+    if servers:
+        local = local_addresses(deadline)
+        check(all(ipaddress.ip_address(endpoint[0]) not in local for _, endpoint in servers),
+              "SEED_DNS")
     return list(dict.fromkeys(servers))
 
 
@@ -248,6 +275,14 @@ def dns_name(packet, offset):
         offset += length
 
 
+def check_edns_options(packet, offset, end):
+    while offset < end:
+        check(offset + 4 <= end, "SEED_DNS")
+        _, length = struct.unpack_from("!HH", packet, offset)
+        offset += 4 + length
+        check(offset <= end, "SEED_DNS")
+
+
 def dns_answers(packet, query, labels):
     check(len(packet) >= len(query), "SEED_DNS")
     ident, flags, questions, answers, authority, additional = struct.unpack_from("!6H", packet)
@@ -256,8 +291,6 @@ def dns_answers(packet, query, labels):
     check(ident == int.from_bytes(query[:2], "big") and flags & 0xF840 == 0x8000
           and flags & 0x000F == 0
           and questions == 1 and packet[12:len(query)] == query[12:], "SEED_DNS")
-    if flags & 0x0200:
-        return None
     addresses = set()
     seen_opt = False
     offset = len(query)
@@ -270,14 +303,20 @@ def dns_answers(packet, query, labels):
         if kind == 41:  # EDNS OPT carries the upper RCODE bits in the TTL field.
             check(index >= answers + authority and not owner and not seen_opt
                   and ttl >> 24 == 0, "SEED_DNS")
+            check_edns_options(packet, offset, offset + size)
             seen_opt = True
-        if kind == 1 and cls == 1:
-            check(size == 4, "SEED_DNS")
+        if kind in (1, 28):
+            check(size == (4 if kind == 1 else 16), "SEED_DNS")
         if index < answers:
             check(owner == labels and kind == cls == 1, "SEED_DNS")
+        if kind == 1 and owner == labels:
+            check(cls == 1, "SEED_DNS")
             addresses.add(str(ipaddress.IPv4Address(packet[offset:offset + size])))
         offset += size
-    check(offset == len(packet) and addresses, "SEED_DNS")
+    check(offset == len(packet) and len(addresses) <= 1, "SEED_DNS")
+    if flags & 0x0200:
+        return None
+    check(answers > 0, "SEED_DNS")
     return addresses
 
 
@@ -339,6 +378,26 @@ def tools(seed):
           and runtime == [pins["containerd"]], "SEED_RUNTIME")
 
 
+def verify_runtime(pin):
+    # Reconstruct the entire manifest from fixed paths. Never let a damaged
+    # manifest select which files to check, or supply paths to a root process.
+    code = "SEED_RUNTIME_DIGEST"
+    try:
+        trusted(RUNTIME_MANIFEST)
+        expected = RUNTIME_MANIFEST.read_bytes()
+        check(digest(expected) == pin, code)
+        observed = bytearray()
+        for path in RUNTIME_BINARIES:
+            trusted(path)
+            check(path.is_file(), code)
+            with path.open("rb") as binary:
+                sha = hashlib.file_digest(binary, "sha256").hexdigest()
+            observed.extend(f"{sha}  {path.as_posix()}\n".encode())
+        check(observed == expected, code)
+    except (OSError, Held):
+        raise Held(code) from None
+
+
 def prepare(seed):
     import pwd
     cfg, pins = seed["initial"], seed["pins"]
@@ -351,9 +410,16 @@ def prepare(seed):
             trusted(parent)
         check(not os.path.lexists(path), "SEED_OCCUPIED")
     trusted(ROOT / "install-docker.sh")
-    run("/bin/sh", ROOT / "install-docker.sh", pins["docker"], seed["dockerUrl"],
-        seed["dockerSha256"], pins["containerd"], seed["containerdUrl"], seed["containerdSha256"],
-        *(pins[k] for k in PACKAGES))
+    try:
+        output = run("/bin/sh", ROOT / "install-docker.sh", pins["docker"], seed["dockerUrl"],
+                     seed["dockerSha256"], pins["containerd"], seed["containerdUrl"],
+                     seed["containerdSha256"], *(pins[k] for k in PACKAGES))
+    except subprocess.CalledProcessError as error:
+        if error.returncode == 65:
+            raise Held("SEED_RUNTIME_DIGEST") from None
+        raise
+    pin = output.removesuffix(b"\n").rpartition(b"\n")[2]
+    check(re.fullmatch(b"[0-9a-f]{64}", pin), "SEED_RUNTIME_DIGEST")
     tools(seed)
     ssh = Path("/etc/ssh/sshd_config.d/00-ouf-seed.conf")
     trusted(ssh.parent)
@@ -376,6 +442,7 @@ def prepare(seed):
         "clone", "--no-checkout", "--", seed["cloneUrl"], clone)
     run("/usr/bin/git", "-C", clone, "checkout", "--detach", cfg["deployCommit"])
     record("initial.json", cfg)
+    return pin.decode("ascii")
 
 
 def verify_clone(seed):
@@ -553,11 +620,20 @@ def final_record(intent, receipt, result):
             "previousReceiptSha256": digest(canonical(intent))}
 
 
+def boot_pin(identity):
+    check(canonical(read("reserved.json")) == canonical(identity), "SEED_DRIFT")
+    boot = read("boot.json")
+    check(isinstance(boot, dict), "SEED_DRIFT")
+    pin = boot.pop("runtimeSha256", None)
+    check(canonical(boot) == canonical(identity), "SEED_DRIFT")
+    return pin
+
+
 def verify_completed_seed(seed, identity):
     # Historical verification never authorizes another apply, even after expiry.
     with after_intent():
+        pin = boot_pin(identity)
         cfg = seed["initial"]
-        check(canonical(read("boot.json")) == canonical(identity), "SEED_DRIFT")
         plan, planned = saved_plan(cfg, identity)
         intent = read("intent.json")
         verified = read("verified.json")
@@ -568,6 +644,7 @@ def verify_completed_seed(seed, identity):
         result = verified["native"]
         check(canonical(verified) == canonical(final_record(intent, receipt, result)), "SEED_UNCERTAIN")
         verify_result(cfg, plan, receipt, result)
+    verify_runtime(pin)
 
 
 def seed_identity(seed):
@@ -597,20 +674,24 @@ def execute(mode, raw=b""):
             verify_completed_seed(seed, identity)
             raise Held("SEED_CONSUMED")
         verify_scripts(seed)
-        new = not os.path.lexists(ROOT / "boot.json")
+        new = not any(os.path.lexists(ROOT / name) for name in
+                      ("reserved.json", "boot.json", "plan.json", "planned.json"))
         check(not new or mode == "boot", "SEED_NOT_PLANNED")
         if new:
             uplink = preflight(seed)
             ROOT.chmod(0o700)
-            record("boot.json", identity)
-        else:
-            check((ROOT / "plan.json").is_file() and (ROOT / "planned.json").is_file(),
-                  "SEED_INCOMPLETE")
-        check(canonical(read("boot.json")) == canonical(identity), "SEED_DRIFT")
-        if new:
-            prepare(seed)
+            record("reserved.json", identity)
+            check(canonical(read("reserved.json")) == canonical(identity), "SEED_DRIFT")
+            pin = prepare(seed)
+            verify_runtime(pin)
+            record("boot.json", {**identity, "runtimeSha256": pin})
+            check(boot_pin(identity) == pin, "SEED_DRIFT")
             check_network(seed, uplink)
         else:
+            check((ROOT / "boot.json").is_file(), "SEED_INCOMPLETE")
+            verify_runtime(boot_pin(identity))
+            check((ROOT / "plan.json").is_file() and (ROOT / "planned.json").is_file(),
+                  "SEED_INCOMPLETE")
             plan, planned = saved_plan(cfg, identity)
             preflight(seed, planned["uplink"])
             tools(seed)
