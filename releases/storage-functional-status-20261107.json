@@ -8,7 +8,15 @@
   "semanticD080Return47": {
     "dateLocal": "2026-12-13",
     "decision": "D-139",
-    "status": "OFFLINE_TESTED_HOSTED_PENDING",
+    "status": "HOSTED_RETURN_FAILED",
+    "run": "49157174481",
+    "returnError": "SEM_DISCOVERY_IDEMPOTENCY_CONFLICT",
+    "frameReview": {
+      "report": "docs/report-fix-79b.md",
+      "origin45MirrorPolicyAndBatch": "UNVERIFIED",
+      "fixtureProviderAndBatchChanges": ["ONTOPIA_MIRROR", "REVIEW_BATCH"],
+      "catalogRequiresEnabledMirror": true
+    },
     "profile": "config/semantic-d080/85.json",
     "workflow": ".github/workflows/semantic-t2-d080.yml",
     "applyAuthorized": false

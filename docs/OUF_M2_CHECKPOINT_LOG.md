@@ -1506,3 +1506,37 @@ Preparato il [ritorno 47](PROCEDURE_RILASCIO.md#semantic-t2--ritorno-47-d-139)
 di Semantic #87 → #85 su V32. Test locali con ZIP e tracce sintetiche.
 La prova ospitata, la firma e il confronto con l'immagine destinata alla
 46 restano da eseguire. Conservata la ricevuta storica D-136. Nessun apply.
+
+## 13 dicembre 2026 · Sprint 05 · Task 79 · Diagnosi D-080, run 49157174481
+
+L'estratto del run conferma il successo di baseline #85 e candidato #87.
+Sul ritorno #85 la readiness è UP. Il POST di replay a `scenario.mjs:133`,
+chiamato da riga 389, fallisce con 409 `SEM_DISCOVERY_IDEMPOTENCY_CONFLICT`.
+Ricostruito offline il driver del [profilo 85](../config/semantic-d080/85.json)
+con entrambe le patch. Con risposte simulate, invio originale, replay immediato
+e replay dopo rilettura di `retry-after.json` hanno stesso soggetto, chiave e
+corpo di 301 byte. Il 429 transitorio di `discover` riguarda una prova successiva.
+
+`DiscoveryJobService.java:44–51,66–72` è identico nei due sorgenti. A parità
+di soggetto e chiave, confronta l'impronta salvata con quella ricalcolata sui
+provider correnti. In `tests/fixtures/semantic-d080-v32/switch.sh:42–48` solo
+#87 abilita `ONTOPIA_MIRROR` oltre a `SCHEMA_GOV_IT`. Con il solo provider
+nazionale al ritorno cambia l'impronta e la riga 71 rifiuta il replay.
+Serve un intervento Semantic che distingua gli argomenti del chiamante dalla
+configurazione di esecuzione e gestisca le impronte già persistite. Nessuna
+modifica allo scenario o alle immagini. D-139 resta bloccata.
+
+## 13 dicembre 2026 · Sprint 05 · Task 79 · Confronto con il book 46/47
+
+Il [riesame del run 49157174481](report-fix-79b.md) limita la conclusione
+precedente sul fix Semantic. Deploy 77b conserva mirror, policy e batch
+della 45. La funzione `row_environment` ha preservato i valori e le assenze
+in 72 casi sintetici. Il codice non attesta i binding del sito.
+
+In #87 `RowModelCatalog.load` richiede il mirror prima di registrare
+la release. Con mirror spento sulla 45 la sola tripla non basta. Accenderlo
+solo sulla 46 cambia l'impronta v1 con la policy predefinita e riproduce
+il conflitto. Con mirror già attivo sulla 45 quel cambio non avviene.
+La fixture esercita anche batch acceso → spento, estraneo a D-139.
+Conservate tutte le verifiche. 36 test locali superati. Nessun nuovo
+dispatch o accesso al sito. Resta da attestare la configurazione della 45.

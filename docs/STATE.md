@@ -2,12 +2,20 @@
 
 ## Sprint 05 · Task 79 · Ritorno 47 di Semantic (D-139)
 
-Restare sulla 45. La 46 proposta usa #87 con i tre interruttori accesi.
-La 47 riavvia il CID di #85 con gli interruttori spenti sullo stesso V32.
-Il [dispatch D-080](PROCEDURE_RILASCIO.md#semantic-t2--ritorno-47-d-139)
-è preparato per la CI. Mancano ricevuta firmata, verifica dell'immagine
-destinata alla 46, review Deploy e approvazioni D-072. Il risultato D-136
-qui sotto riguarda la coppia precedente. La riserva verso #81 è ritirata.
+Restare sulla 45. Il [dispatch D-080](PROCEDURE_RILASCIO.md#semantic-t2--ritorno-47-d-139)
+49157174481 ha superato baseline #85 e candidato #87. Al ritorno su #85
+la readiness è UP, ma il replay identico della discovery riceve HTTP 409
+`SEM_DISCOVERY_IDEMPOTENCY_CONFLICT`. Semantic include nell'impronta il
+mirror OntoPiA, abilitato solo sul candidato nella fixture.
+
+Il [confronto con Deploy 77b](report-fix-79b.md) precisa il blocco della 47.
+Prima di ripetere la prova, verificare sulla 45 mirror, policy e batch
+effettivi. La 46 li conserva. Senza mirror #87 non valida il catalogo.
+Aggiungerlo solo sulla 46 riprodurrebbe il 409 con la policy predefinita.
+Se è già attivo, la sola tripla non cambia l'impronta. Anche la prova batch
+ereditata richiede un cambio estraneo a D-139. Mancano ricevuta firmata,
+verifica dell'immagine destinata alla 46, review Deploy e approvazioni D-072.
+Il risultato D-136 riguarda la coppia precedente. La riserva verso #81 è ritirata.
 
 ## Sprint 05 · Task 53 · Semantic T2 e D-136
 
