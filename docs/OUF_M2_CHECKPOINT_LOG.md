@@ -1705,3 +1705,5 @@ e senza virgolette e il rifiuto prima del journal e del motore simulato.
 La guardia A2 rileva ancora il primo inserimento dopo la riga 204 di
 `pipeline.py`. Riferimento `e24be8f0` invariato in attesa della review.
 Nessun intervento sul sito.
+
+14 dicembre 2026 - Task 89. Riprodotto offline su `62f13046` il rifiuto del ruolo condiviso nel passaggio 45 a 46. A2 ora lo accetta e mantiene `SEMANTIC_DATABASE_PROFILE_REQUIRED` per `semanticDatabase` assente, di tipo diverso da dizionario o con schema diverso da `ouf_sem`.

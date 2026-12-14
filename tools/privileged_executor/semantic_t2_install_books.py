@@ -942,8 +942,9 @@ def validate(cfg, roles, last, stamps, families, manifests, check, safe, book_fi
     check(bool(row_steps) == ("rowModel" in semantic), ROW_DRIFT)
     if row_steps:
         db = cfg.get("semanticDatabase")
-        check(isinstance(db, dict) and db.get("schema") == "ouf_sem"
-              and db.get("user") != cfg["queue"]["role"], "SEMANTIC_DATABASE_PROFILE_REQUIRED")
+        # The site reads the queue with the same role that owns ouf_sem: the drain
+        # does not depend on distinct roles (see SEMANTIC_ROW_MODEL_SWITCHES).
+        check(isinstance(db, dict) and db.get("schema") == "ouf_sem", "SEMANTIC_DATABASE_PROFILE_REQUIRED")
         first = min(row_steps)
         check(row_steps in ({first: STEP_A}, {first: STEP_A, first + 1: STEP_B})
               and row_steps.keys() <= retired.keys() and max(row_steps) == max(map(int, releases)), ROW_DRIFT)

@@ -110,8 +110,12 @@ instradamento, il digest effettivo con gli stessi materiali e l'isolamento.
   il proprietario l'identità nominativa e i diritti effettivi. V33 revoca
   `EXECUTE` a PUBLIC. Le funzioni usano i diritti dell'invocante.
   A2 riusa `semantic_database.Database` e psql sul socket locale, in
-  READ COMMITTED, con guardia prima del commit. Il lettore `queue.role`
-  resta in sola lettura. Nessun grant implicito.
+  READ COMMITTED, con guardia prima del commit. Nessun grant implicito.
+  Sul sito `queue.role` coincide con `semanticDatabase.user`
+  (`ouf_semantic`, proprietario di `ouf_sem`): la guardia lo ammette,
+  perché lo svuotamento non dipende da ruoli distinti. Un ruolo di sola
+  lettura dedicato alla coda è una condizione di chiusura registrata nel
+  registro dei rischi (check R3 46 del 14/12).
 * Impegnare lo stesso oggetto `discoveryDrain` in `rowModel` del sito,
   `qualification.json` e `semantic` del profilo generato. Sono obbligatori
   `maxSeconds` (intero positivo PostgreSQL, senza default), `operationsTenant`,
