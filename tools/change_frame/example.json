@@ -1,0 +1,34 @@
+{
+  "contract": "ouf.change-frame.v1",
+  "module": "semantic",
+  "siteSha256": "5555555555555555555555555555555555555555555555555555555555555555",
+  "maxSeconds": 17,
+  "current": "previous",
+  "releases": {
+    "previous": {
+      "image": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+      "configurationSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "switches": {
+        "enabled": false
+      },
+      "expectedSchema": "V33"
+    },
+    "next": {
+      "image": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+      "configurationSha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "switches": {
+        "enabled": false
+      },
+      "expectedSchema": "V33"
+    }
+  },
+  "qualification": {
+    "module": "semantic",
+    "predecessor": "a29a33b0388cb2b05faf4eb29ad8dab30cabb3c6c80b80448172c1a61aeff340",
+    "successor": "ccf30f0245f7d0292620f4c40155bd12d5eb34b0325ecb79a2aa29716e4c2a25",
+    "forwardRole": "forward-A",
+    "returnRole": "return-A-to-85",
+    "compatibilitySha256": "3333333333333333333333333333333333333333333333333333333333333333",
+    "urgentReturnSha256": "4444444444444444444444444444444444444444444444444444444444444444"
+  }
+}

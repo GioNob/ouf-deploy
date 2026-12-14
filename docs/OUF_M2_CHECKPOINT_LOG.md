@@ -1581,3 +1581,11 @@ dopo perdita del polling e dopo quiete raggiunta in entrambe le direzioni.
 Il ritorno urgente 47 → #85 collega il fallimento al primo `BEGIN` e alla
 prova di arresto tramite l’evento `URGENT`. Le verifiche dello stop senza
 effetto includono le ricevute validate. Nessun cambiamento sul sito.
+
+## 14 dicembre 2026 · Sprint 05 · Task 81 · D-142
+
+Estratto [ouf-change-frame](../tools/change_frame/README.md) con adattatore
+Semantic V33. Provati offline il ritorno urgente tra run distinti, la ripresa
+dopo DRAINED senza nuovo BEGIN e il blocco del replay di un'attivazione
+incerta. Il profilo vincola la coppia di rilasci allo schema evoluto.
+Nessuna installazione o modifica dei dati sul sito.

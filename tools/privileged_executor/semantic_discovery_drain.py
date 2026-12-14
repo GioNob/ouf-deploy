@@ -1,5 +1,6 @@
 """D-141. A2 owns the SQL transitions. Only the outgoing poller can certify quiet."""
-from enum import Enum, auto
+from change_frame.contract import Change, VERSION, release_pin
+from change_frame.engine import Engine, Ledger, State
 import hashlib
 import http.client
 import json
@@ -22,14 +23,6 @@ PATH = "/api/semantic/v1/operations/discovery/drain"
 
 
 BEGIN_FILES = {"discovery-begin.claim", "discovery-begin.receipt"}
-
-
-class State(Enum):
-    NOT_STARTED = auto()
-    BEGUN = auto()
-    DRAIN_FAILED = auto()
-    DRAINED = auto()
-    STOPPED = auto()
 
 
 def observation_run(root, proof):
@@ -199,7 +192,34 @@ END $drain$;
     return {"generation": g + int(activation is not None), "state": "ACTIVE" if activation else "DRAINING"}
 
 
-class Drain:
+class SemanticLedger(Ledger):
+    """Retain the V33 book, journal paths and site custody checks."""
+    def __init__(self, change, log, plan, home):
+        super().__init__(change, log, read, save, prefix="discovery")
+        self.history = History(self.root, plan, change.role, home=home)
+        self.first = home / drained_file(change.role)
+
+    def origin(self):
+        return self.history.origin()
+
+    def inherited(self):
+        return self.history.inherited()
+
+    def validate(self, proof):
+        return self.history.validate(proof)
+
+    def failed(self, initial):
+        return self.history.failed(initial)
+
+    def read_first(self):
+        return json.loads(row_bytes(self.first, need), object_pairs_hook=unique)
+
+
+class Drain(Engine):
+    """V33 adapter. The existing row transition binds both releases and qualification.json."""
+    contract, module = VERSION, "semantic"
+    held, urgent_required, timeout, error = HELD, URGENT, "DISCOVERY_TIMEOUT_UNCONFIRMED", Held
+
     def __init__(self, executor, plan):
         self.log = executor.log
         self.model = model = plan["rowModel"]
@@ -213,55 +233,50 @@ class Drain:
         site = json.loads(raw, object_pairs_hook=unique)
         need(site["rowModel"] == model and site["originalCid"] == plan["old"], HELD)
         self.home = Path(site["custody"])
-        self.scope = {"role": self.role, "siteSha256": binding["sha256"]}
         self.source, self.target = ("source", "target") if executor.forward else ("target", "source")
         self.decision = digest(plan)
         self.db = database.Database(executor.cfg)
         self.oid = plan["rowDatabase"]["databaseOid"]
-        self.first = self.home / drained_file(self.role)
-        self.forward = executor.forward
         need(plan["rowSiteSha256"] == binding["sha256"], HELD)
-        self.history = History(self.log.path.parent, plan, self.role, home=self.home)
+
+        def release(side):
+            return release_pin({"image": model[side + "Image"], "configurationSha256": model[side + "Sha256"],
+                                "switches": model["before" if side == "source" else "after"],
+                                "expectedSchema": "V33"})
+        try:
+            change = Change(self.module, binding["sha256"], self.role, profile["maxSeconds"],
+                            release(self.source), release(self.target), profile[self.source + "Digest"],
+                            profile[self.target + "Digest"], model["qualificationSha256"], not executor.forward)
+        except ValueError:
+            raise Held(HELD) from None
+        super().__init__(change, self.decision, self, SemanticLedger(change, self.log, plan, self.home))
+
+    def scope(self):
+        # The closed V33 wire format has an implicit module (discovery-* and rowModel).
+        return {"role": self.role, "siteSha256": self.change.site}
 
     def guard(self, deadline):
         if self.log.guard is not None:
             self.log.guard()
         need(deadline is None or time.monotonic() < deadline, "DISCOVERY_WINDOW_EXPIRED")
 
-    def observe(self, side, deadline=None, expected=None):
+    def status(self, *, successor, deadline):
+        side = self.target if successor else self.source
         self.guard(deadline)
         row = status(self.home, self.profile, side, deadline)
         need(type(row) is dict and row.keys() - {"deadline"} == {"state", "generation", "configurationDigest", "urgent"}
              and row["state"] in ("ACTIVE", "DRAINING", "DRAINED", "DRAIN_FAILED")
              and type(row["generation"]) is int and 0 <= row["generation"] < 2**63 - 1
              and type(row["urgent"]) is bool and evidence_digest(row["configurationDigest"]), HELD)
-        proof = {**self.scope, "run": self.log.path.name, "decision": self.decision, "observedAtNs": time.time_ns(),
-                 **{k: row[k] for k in ("state", "generation", "configurationDigest", "urgent")}}
-        self.match_generation(proof, expected)
-        need(row["configurationDigest"] == self.profile[side + "Digest"], HELD)
         self.guard(deadline)
-        return proof
+        return {k: row[k] for k in ("state", "generation", "configurationDigest", "urgent")}
 
     def match_generation(self, proof, expected):
         if expected is not None and proof["generation"] != expected:
             save(self.log.path / "discovery-generation-drift", {**proof, "expected": expected})
             raise Held(GENERATION)
 
-    def state(self):
-        history = self.history
-        if history.stop.exists():
-            need(read(history.stop) == self.frozen(), HELD)
-            return State.STOPPED
-        if self.first.exists():
-            return State.DRAINED
-        if history.failure.exists():
-            need(history.begin.is_file(), HELD)
-            return State.DRAIN_FAILED
-        if history.begin.exists():
-            return State.BEGUN
-        return State.NOT_STARTED
-
-    def verify_frame(self, initial, urgent=None):
+    def verifyFrame(self, initial, urgent=None):
         g = initial["generation"]
         need(re.fullmatch("[0-9]+", self.oid), HELD)
         condition = events(g, initial["decision"], urgent)
@@ -271,102 +286,23 @@ class Drain:
             AND (SELECT oid::text FROM pg_database WHERE datname=current_database())='{self.oid}'
             AND {condition}));""", observe=True) is True, HELD)
         self.guard(None)
+        return True
 
-    def start(self, initial):
-        need(initial["state"] == "ACTIVE" and not initial["urgent"], HELD)
-        seconds = self.profile["maxSeconds"]
-        def begin():
-            # Publish the locator before committing. An uncertain claim cannot be replayed.
-            save(self.history.begin, initial)
-            return command(self.db, self.oid, initial, seconds, lambda: self.guard(None))
-        self.log.effect("discovery-begin", {"initial": initial, "maxSeconds": seconds}, begin)
+    def beginDrain(self, initial, seconds):
+        return command(self.db, self.oid, initial, seconds, lambda: self.guard(None))
 
-    def outgoing(self, *, already_drained=False):
-        state = self.state()
-        need(state != State.STOPPED, HELD)
-        row = self.observe(self.source)
-        if already_drained:
-            need(row["state"] == "DRAINED" and not row["urgent"], HELD)
-        frozen = None
-        if state == State.NOT_STARTED and row["state"] == "ACTIVE":
-            self.start(row)
-            state = State.BEGUN
-            row = self.observe(self.source, expected=row["generation"])
-        if state == State.NOT_STARTED:
-            # Only a stopped, unactivated forward can supply a pre-existing fence.
-            need(not self.forward and row["state"] == "DRAINED" and not row["urgent"], HELD)
-            initial = self.history.inherited()
-        elif state == State.DRAINED:
-            frozen = self.read_first()
-            initial = self.history.validate(frozen)
-        else:
-            initial = self.history.origin()
-        self.match_generation(row, initial["generation"])
-        if state == State.BEGUN and row["state"] == "DRAINING":
-            self.verify_frame(initial)
-            elapsed = max(0, time.time_ns() - initial["observedAtNs"]) / 1e9
-            deadline = time.monotonic() + self.profile["maxSeconds"] - elapsed
-            while row["state"] == "DRAINING":
-                need(not row["urgent"], HELD)
-                remaining = deadline - time.monotonic()
-                need(remaining > 0, "DISCOVERY_TIMEOUT_UNCONFIRMED")
-                time.sleep(min(1, remaining))
-                row = self.observe(self.source, expected=initial["generation"])
-        proof = dict(row, decision=initial["decision"])
-        if row["state"] == "DRAIN_FAILED":
-            need(state in (State.BEGUN, State.DRAIN_FAILED) and not row["urgent"], HELD)
-            self.verify_frame(initial)
-            if state == State.BEGUN:
-                save(self.log.path / "discovery-failed", proof)
-                save(self.history.failure, proof)
-            raise Held(URGENT)
-        need(row["state"] == "DRAINED" and row["urgent"] == self.history.failure.exists(), HELD)
-        if frozen:
-            need(row["urgent"] == frozen["urgent"], HELD)
-        self.publish(proof, initial, frozen)
+    def authorizeUrgentReturn(self, initial, failure):
+        # HUMAN/DBA owns authorization. verifyFrame additionally requires the SQL URGENT event.
+        receipt = json.loads(row_bytes(self.home / "urgent-return.json", need), object_pairs_hook=unique)
+        return self.book.history.authorization(initial, receipt)
 
-    def publish(self, proof, initial, frozen):
-        urgent = None
-        if proof["urgent"]:
-            receipt = json.loads(row_bytes(self.home / "urgent-return.json", need), object_pairs_hook=unique)
-            urgent = self.history.authorization(initial, receipt)
-            if frozen:
-                need(urgent == read(observation_run(self.log.path.parent, frozen) / "discovery-urgent"), HELD)
-        self.verify_frame(initial, urgent and urgent["event"])
-        if urgent:
-            save(self.log.path / "discovery-urgent", urgent)
-        save(self.log.path / "discovery-outgoing", proof)
-        if not frozen:
-            save(self.first, proof)
+    def proveQuiet(self, observation):
+        # Only the private module poller certifies quiet. A queue snapshot cannot replace it.
+        return observation["state"] == "DRAINED" and (not observation["urgent"] or self.role == STEP_A["return"])
 
-    def read_first(self):
-        return json.loads(row_bytes(self.first, need), object_pairs_hook=unique)
+    def activation_target(self, second):
+        return "LEGACY" if self.role == STEP_A["return"] else second["configurationDigest"]
 
-    def frozen(self):
-        proof = self.read_first()
-        self.history.validate(proof)
-        return proof
-
-    def stopped(self):
-        # Called only after the pipeline verifies quiescence and the exited cohort.
-        proof = self.frozen()
-        if self.history.stop.exists():
-            need(read(self.history.stop) == proof, HELD)
-        else:
-            save(self.history.stop, proof)
-        return proof
-
-    def activate(self, stamp, deadline):
-        first = self.frozen()
-        need(read(self.history.stop) == first and digest(first) == stamp, HELD)
-        second = self.observe(self.target, deadline, first["generation"])
-        if second["state"] == "DRAIN_FAILED":
-            save(self.log.path / "discovery-failed", dict(second, decision=first["decision"]))
-            raise Held(URGENT)
-        need(second["state"] == "DRAINED" and second["urgent"] == first["urgent"], HELD)
-        target = "LEGACY" if self.role == STEP_A["return"] else second["configurationDigest"]
-        claim = {"first": stamp, "second": second, "target": target}
-        urgent = read(observation_run(self.log.path.parent, first) / "discovery-urgent") if first["urgent"] else None
-        self.log.effect("discovery-activate", claim,
-                        lambda: command(self.db, self.oid, first, target, lambda: self.guard(deadline), activation=self.decision,
-                                        urgent_event=urgent and urgent["event"]))
+    def activateFrame(self, first, target, urgent_event, deadline):
+        return command(self.db, self.oid, first, target, lambda: self.guard(deadline),
+                       activation=self.decision, urgent_event=urgent_event)

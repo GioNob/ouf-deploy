@@ -35,9 +35,9 @@ def library_sources():
         yield name, f"tools/privileged_executor/{name}"
     release_modules = ("__init__ contract docker flyway frame mcp_artifact operation postgres provenance recovery retention return_operation "
                        "transport frame_spec install_contract install_operation persistent_paths profile_options config_delta reviewed public_output fingerprints")
-    for module in release_modules.split():
-        name = f"module_release/{module}.py"
-        yield name, f"tools/{name}"
+    for package, modules in (("module_release", release_modules), ("change_frame", "__init__ contract engine")):
+        for name in (f"{package}/{module}.py" for module in modules.split()):
+            yield name, f"tools/{name}"
 
 
 def check(ok, code):
@@ -428,7 +428,7 @@ def install(files, spec):
             visudo("-f", str(staged[RULE]))
         profile = files[ROOT / "profile.json"][0]
         renewal = ROOT / "books" / "seaweedfs-cert-renewal"
-        for directory in (ROOT, ROOT / "lib", ROOT / "lib/module_release", ROOT / "books",
+        for directory in (ROOT, ROOT / "lib", ROOT / "lib/module_release", ROOT / "lib/change_frame", ROOT / "books",
                           renewal, renewal / json.loads(profile)["commit"], ROOT / "state", *journals(profile)):
             if not directory.exists():
                 directory.mkdir(mode=0o700)

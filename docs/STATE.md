@@ -1,5 +1,12 @@
 # Stato corrente OUF
 
+## Sprint 05 · Task 81 · D-142
+
+[ouf-change-frame](../tools/change_frame/README.md) estrae da 77e il
+motore di svuotamento e ritorno. Semantic resta il primo adattatore.
+CLI e prove solo offline. Prima dell'adozione servono review e qualifica
+dell'adattatore. Restare sulla 45 secondo D-141.
+
 ## Sprint 05 · Task 77e · D-141
 
 Restare sulla 45. Il [drain R3](design/SEMANTIC_ROW_MODEL_SWITCHES.md#svuotamento-della-discovery-d-141)
