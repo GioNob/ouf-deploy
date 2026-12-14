@@ -43,16 +43,20 @@ class Machine:
             owner.require(all(row[k] == v for k, v in policy.items()), "VOLUME_PERMISSIONS")
         return row
 
+    def source_identity(self, path):
+        row = self.directories.get(str(path))
+        return (row["dev"], row["ino"]) if row else None
+
     def resolve(self, name, port):
         return {p["address"] for p in self.spec["peers"].values() if (p["dns"], p["port"]) == (name, port)}
 
-    def resolve_network(self, name, network, network_id, observer):
+    def probe_network(self, peer, network, network_id, observer):
         assert self.live["networks"][network]["Id"] == network_id
-        return {p["address"] for p in self.spec["peers"].values()
-                if p["dns"] == name and network in p["sources"]}, (100, 2)
+        assert network in peer["sources"]
+        self.connections.append((peer["address"], peer["port"]))
+        return 100, 2
 
-    def connect(self, address, port):
-        self.connections.append((address, port))
+    def route(self, address):
         return {"source": self.source, "interface": "out"}
 
     def create(self, action, spec):
@@ -69,6 +73,7 @@ class Machine:
             result = sha(request)
             self.live["networks"][name] = dict(request, Scope="local", Id=result, Internal=False,
                                                 EnableIPv6=False, Containers={})
+            result = {"Id": result}
         elif kind == "observer":
             result = spec["dnsObservers"][name]
             self.attach(name, ip=result["ipv4"])
@@ -82,7 +87,7 @@ class Machine:
             row = dict(spec["volumes"][name]["engine"], Scope="local", CreatedAt="fixture",
                        Mountpoint="/fixture/engine/" + name)
             self.live["volumes"].append(row)
-            result = owner.volume_id(row)
+            result = row
         if self.failure == kind:
             raise OSError("SYNTHETIC_PRIVATE_INPUT")
         return result
@@ -178,13 +183,13 @@ class Topology(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 compile_site(site, "edge")
 
-    def test_dns_or_tcp_failure_before_create(self):
+    def test_dns_or_route_failure_before_create(self):
         spec = compile_site(v2(), "edge")
         machine = Machine(spec)
         with patch.object(machine, "resolve", return_value={machine.source}), self.assertRaisesRegex(ValueError, "FLOW_DNS"):
             owner.observe(spec, machine)
         self.assertEqual(machine.connections, [])
-        with patch.object(machine, "connect", side_effect=OSError()), self.assertRaises(OSError):
+        with patch.object(machine, "route", side_effect=OSError()), self.assertRaises(OSError):
             owner.observe(spec, machine)
         self.assertEqual(machine.actions, [])
 
@@ -195,9 +200,10 @@ class Topology(unittest.TestCase):
         gateway = spec["peers"]["gateway"]
         self.assertEqual(gateway["sources"], [key])
         self.assertTrue(all(p["status"] == "PREFLIGHT" for p in owner.observe(spec, machine)[1]))
+        self.assertEqual(machine.connections, [])
         machine.prepare()
         machine.connections.clear()
-        with patch.object(machine, "resolve_network", return_value=({machine.source}, None)) as query, \
+        with patch.object(machine, "probe_network", side_effect=ValueError("FLOW_DNS")) as query, \
                 self.assertRaisesRegex(ValueError, "FLOW_DNS"):
             owner.observe(spec, machine)
         self.assertEqual(query.call_args.args[1:3], (key, machine.live["networks"][key]["Id"]))
@@ -332,6 +338,28 @@ class Topology(unittest.TestCase):
                 owner.socket_path(path, [root])
         self.assertEqual(owner.socket_path(root + "-sibling/engine.sock", [root]),
                          Path(root + "-sibling/engine.sock"))
+
+    def test_foreign_bind_identity_even_when_realpaths_are_disjoint(self):
+        spec = compile_site(v1(ipv6=False))
+        machine = Machine(spec)
+        machine.prepare()
+        machine.live["volumes"].clear()
+        doc = {"name": "other", "id": sha("other"), "mounts": [], "ports": {}, "networks": {}}
+        machine.live["containers"].append(doc)
+        mirror = "/fixture/mirror/catalog"
+        leaf = machine.directories[spec["volumes"]["catalog"]["path"]]
+        for field in ("Source", "device", "Mountpoint"):
+            for path in (mirror, mirror + "/sub"):
+                with self.subTest(field=field, path=path):
+                    doc["mounts"] = [{"Type": "bind", "Source": path}] if field == "Source" else []
+                    machine.live["volumes"] = [] if field == "Source" else [
+                        {"Name": "other", "Options": {"device": path} if field == "device" else None,
+                         "Mountpoint": path if field == "Mountpoint" else None}]
+                    machine.directories[mirror] = leaf
+                    with self.assertRaisesRegex(ValueError, "VOLUME_IN_USE|VOLUME_FOREIGN"):
+                        owner.observe(spec, machine)
+                    machine.directories[mirror] = dict(leaf, dev=leaf["dev"] + 1)
+                    self.assertEqual(owner.observe(spec, machine)[0]["pending"], [["volume", "catalog"]])
 
     @unittest.skipUnless(os.name == "posix", "POSIX symlinks")
     def test_resolve_link_before_dotdot(self):
@@ -516,6 +544,40 @@ class Governed(unittest.TestCase):
         self.assertEqual(self.machine.actions, [])
         self.assertFalse(list(self.journal.glob("site-networks-*")))
 
+    def test_disconnected_observer_cannot_shadow_remote_dns_or_planned_names(self):
+        spec = self.machine.spec
+        key, = spec["networks"]
+        doc, = self.machine.live["containers"]
+        alias = next(b[key]["aliases"][0] for b in spec["bindings"].values() if b[key]["aliases"])
+        for name, code in ((spec["peers"]["db"]["dns"], "FLOW_DNS"),
+                           (alias, "ALIAS_UNAVAILABLE"),
+                           (next(iter(spec["containerNames"].values())), "ALIAS_UNAVAILABLE")):
+            doc["name"] = name.upper() + "."
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, code):
+                self.cli()
+            self.assertFalse(self.machine.actions)
+            self.assertFalse(list(self.journal.glob("site-networks-*")))
+        doc.update(name="other", hostname=spec["peers"]["db"]["dns"])
+        with self.assertRaisesRegex(ValueError, "FLOW_DNS"):
+            self.cli()
+        self.assertFalse(self.machine.actions)
+
+    def test_pending_observer_conflicts_with_existing_endpoint_alias(self):
+        key, = self.machine.spec["networks"]
+        observer, = self.machine.live["containers"]
+        self.machine.create(["network", key], self.machine.spec)
+        _, member = self.machine.attach(key, alias=observer["name"].upper() + ".",
+                                        ip=str(ip_network(self.machine.spec["subnets"][key])[91]))
+        foreign, = self.machine.live["containers"]
+        foreign["id"] = sha("foreign")
+        foreign["name"] = member["Name"] = "foreign"
+        self.machine.live["networks"][key]["Containers"] = {foreign["id"]: member}
+        self.machine.live["containers"].append(observer)
+        self.machine.actions.clear()
+        with self.assertRaisesRegex(ValueError, "ALIAS_UNAVAILABLE"):
+            self.cli()
+        self.assertFalse(self.machine.actions)
+
     def test_readback_identity_drift_after_success(self):
         plan = self.cli()
         self.approve(plan)
@@ -578,14 +640,62 @@ class Governed(unittest.TestCase):
         self.assertEqual(self.machine.actions, plan["before"]["pending"])
 
     def test_conflicting_create_requires_specific_decision_and_review(self):
+        self.check_conflicting_create("")
+
+    def test_warning_cannot_hide_conflicting_create(self):
+        self.check_conflicting_create("SYNTHETIC_PRIVATE_INPUT")
+
+    def test_warning_with_matching_identity_still_stops_apply(self):
+        plan = self.cli()
+        self.approve(plan)
+        create = self.machine.create
+
+        def warn(action, spec):
+            return dict(create(action, spec), Warning="SYNTHETIC_PRIVATE_INPUT")
+
+        with patch.object(self.machine, "create", side_effect=warn), self.assertRaisesRegex(
+                ValueError, owner.RECONCILE):
+            self.cli(plan)
+        result = json.loads(owner.journal_path(self.journal, 1, "result").read_bytes())
+        self.assertEqual(result["status"], "UNCERTAIN")
+        effect = result["lastEffect"]
+        self.assertEqual(effect["returned"], effect["observed"])
+        self.assertEqual(len(self.machine.actions), 1)
+
+    def test_incomplete_volume_reply_is_recorded_before_validation(self):
+        plan = self.cli()
+        self.approve(plan)
+        create = self.machine.create
+        adapter = owner.Linux.__new__(owner.Linux)
+        adapter.engine = Mock()
+        adapter.engine.api.return_value = {"Name": "catalog", "Mountpoint": "/fixture/different"}
+
+        def incomplete(action, spec):
+            result = create(action, spec)
+            return adapter.create(action, spec) if action[0] == "volume" else result
+
+        with patch.object(self.machine, "create", side_effect=incomplete), self.assertRaisesRegex(
+                ValueError, owner.RECONCILE):
+            self.cli(plan)
+        result = json.loads(owner.journal_path(self.journal, 1, "result").read_bytes())
+        effect = result["lastEffect"]
+        self.assertEqual(effect["returned"], dict(adapter.engine.api.return_value, Driver=None, CreatedAt=None))
+        self.assertEqual(effect["observed"], owner.volume_id(self.machine.live["volumes"][0]))
+        with self.assertRaisesRegex(ValueError, owner.RECONCILE):
+            self.cli(resume=plan["planSha256"])
+
+    def check_conflicting_create(self, warning):
         plan = self.cli()
         self.approve(plan)
         create = self.machine.create
         returned = sha("different")
+        adapter = owner.Linux.__new__(owner.Linux)
+        adapter.engine = Mock()
+        adapter.engine.api.return_value = {"Id": returned, "Warning": warning}
 
         def conflict(action, spec):
             create(action, spec)
-            return returned
+            return adapter.create(action, spec)
 
         with patch.object(self.machine, "create", side_effect=conflict), self.assertRaisesRegex(
                 ValueError, owner.RECONCILE):
@@ -595,6 +705,9 @@ class Governed(unittest.TestCase):
         observed = next(iter(self.machine.live["networks"].values()))["Id"]
         self.assertEqual(result["lastEffect"]["returned"], returned)
         self.assertEqual(result["lastEffect"]["observed"], observed)
+        self.assertNotIn("SYNTHETIC_PRIVATE_INPUT", json.dumps(result))
+        marker = json.loads(owner.journal_path(self.journal, 1, "returned-00000000").read_bytes())
+        self.assertEqual(marker["returned"], returned)
         original = plan["planSha256"]
         with self.assertRaisesRegex(ValueError, owner.RECONCILE):
             self.cli(resume=original)
@@ -643,7 +756,7 @@ class Governed(unittest.TestCase):
 
         def wrong_id(action, spec):
             create(action, spec)
-            return sha("other network")
+            return {"Id": sha("other network")}
 
         def interrupt(path, *args, **kwargs):
             if path == owner.journal_path(self.journal, 1, "result") and args == ("xb",):
@@ -669,14 +782,14 @@ class Governed(unittest.TestCase):
     def test_revocation_during_second_probe_prevents_intent(self):
         plan = self.cli()
         self.approve(plan)
-        native = self.machine.connect
+        native = self.machine.route
 
         def revoke(*args):
             doc = json.loads(self.mandate.read_bytes())
             self.write(self.mandate.name, dict(doc, decision="REVOKED"))
             return native(*args)
 
-        with patch.object(self.machine, "connect", side_effect=revoke), self.assertRaisesRegex(
+        with patch.object(self.machine, "route", side_effect=revoke), self.assertRaisesRegex(
                 ValueError, promotion.MANDATE):
             self.cli(plan)
         self.assertEqual(self.machine.actions, [])
@@ -718,7 +831,8 @@ class LocalAdapter(unittest.TestCase):
                        "Networks": {key: endpoint}, "SandboxID": sha("sandbox"), "SandboxKey": str(config)}}
             adapter.engine.inspect.return_value = doc
             addresses = {gateway["address"]}
-            links = [{"link_index": 100, "ifindex": 2, "addr_info": [{"local": observer["ipv4"]}]}]
+            links = [{"link_index": 100, "ifindex": 2, "ifname": "eth1",
+                      "addr_info": [{"local": observer["ipv4"]}]}]
             native = os.stat
 
             def metadata(path, *args, **kwargs):
@@ -727,15 +841,59 @@ class LocalAdapter(unittest.TestCase):
             with patch.object(os, "stat", side_effect=metadata), patch.object(os, "open", return_value=19), \
                     patch.object(os, "fstat", return_value=config.stat()), patch.object(os, "close"), \
                     patch.object(owner.subprocess, "check_output", return_value=c4_bytes(links)), \
+                    patch.object(owner.subprocess, "run") as tcp, \
                     patch.object(owner, "docker_dns", return_value=addresses) as query:
-                args = (gateway["dns"], key, endpoint["NetworkID"], observer)
-                self.assertEqual(adapter.resolve_network(*args), (addresses, (100, 2)))
+                args = (gateway, key, endpoint["NetworkID"], observer)
+                self.assertEqual(adapter.probe_network(*args), (100, 2))
                 query.assert_called_once_with(19, resolver, gateway["dns"])
+                command, = tcp.call_args.args
+                self.assertEqual(command[:3], ["/usr/bin/nsenter", "--net=/proc/self/fd/19", "/usr/bin/python3"])
+                self.assertEqual(command[-4:], ["eth1", observer["ipv4"], gateway["address"], str(gateway["port"])])
+                self.assertEqual(tcp.call_args.kwargs["pass_fds"], (19,))
+                self.assertTrue(tcp.call_args.kwargs["check"])
+                query.return_value = {machine.source}
+                with self.assertRaisesRegex(ValueError, "FLOW_DNS"):
+                    adapter.probe_network(*args)
+                tcp.assert_called_once()
+                query.return_value = addresses
                 changed = deepcopy(doc)
                 changed["NetworkSettings"]["Networks"][key]["EndpointID"] = sha("replaced")
                 adapter.engine.inspect.side_effect = [doc, changed]
                 with self.assertRaisesRegex(ValueError, owner.INVENTORY):
-                    adapter.resolve_network(*args)
+                    adapter.probe_network(*args)
+
+                # The host has a working route to all peers. Only the Gateway
+                # is unreachable via the observer's network namespace.
+                adapter.engine.inspect.side_effect = None
+                machine.live["containers"][0].update(running=True, dns=None)
+                bridge = spec["networks"][key]["Options"]["com.docker.network.bridge.name"]
+                machine.live["interfaces"]["pair"] = {"index": 100, "peer": 2, "master": bridge, "addresses": []}
+                query.side_effect = lambda fd, dns, name: {
+                    p["address"] for p in spec["peers"].values() if p["dns"] == name}
+
+                def unreachable(command, **kwargs):
+                    if command[-2:] == [gateway["address"], str(gateway["port"])]:
+                        raise owner.subprocess.CalledProcessError(1, command)
+
+                tcp.side_effect = unreachable
+                with patch.object(machine, "probe_network", adapter.probe_network), \
+                        self.assertRaisesRegex(ValueError, "FLOW_ROUTE"):
+                    owner.observe(spec, machine)
+
+    def test_namespace_tcp_socket_is_bound_to_source_and_device(self):
+        peer = compile_site(v2(), "edge")["peers"]["gateway"]
+        source = str(IPv4Address(bytes((192, 0, 2, 8))))
+        target = (peer["address"], peer["port"])
+        with patch.object(owner.socket, "socket") as factory, \
+                patch.object(owner.socket, "SO_BINDTODEVICE", 25, create=True), \
+                patch.object(sys, "argv", ["-c", "eth1", source, target[0], str(target[1])]):
+            probe = factory.return_value.__enter__.return_value
+            probe.getpeername.return_value = target
+            probe.getsockname.return_value = (source, 12345)
+            exec(owner.TCP_PROBE, {})
+            probe.setsockopt.assert_called_once_with(owner.socket.SOL_SOCKET, 25, b"eth1\0")
+            probe.bind.assert_called_once_with((source, 0))
+            probe.connect.assert_called_once_with(target)
 
     def test_namespace_queries_both_families_and_rejects_failure(self):
         spec = compile_site(v2(), "edge")
@@ -809,7 +967,7 @@ class LocalAdapter(unittest.TestCase):
         self.assertTrue(all(call.args[0] == "GET" for call in adapter.engine.api.call_args_list))
         machine.prepare()
         adapter.engine.api.side_effect = [{"Id": sha("created")}, machine.live["volumes"][0]]
-        self.assertEqual(adapter.create(["network", key], spec), sha("created"))
+        self.assertEqual(adapter.create(["network", key], spec), {"Id": sha("created")})
         adapter.engine.api.assert_called_with("POST", "/networks/create",
             dict(spec["networks"][key], CheckDuplicate=True))
         adapter.create(["volume", "catalog"], spec)

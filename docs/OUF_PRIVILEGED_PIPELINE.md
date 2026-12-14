@@ -413,25 +413,35 @@ solo il digest confermato dal job.
   applica i permessi solo su directory appena create e conserva i dati.
   I percorsi di policy devono coincidere con la forma assoluta risolta.
   Per le collisioni si risolvono anche le sorgenti estranee di bind e
-  volumi, inclusi link, risalite e barre iniziali multiple.
+  volumi, inclusi link, risalite e barre iniziali multiple. A2 confronta
+  dispositivo e inode di `Mounts.Source`, `Options.device` e `Mountpoint`
+  con le directory gestite, anche se un bind espone un percorso diverso.
 * La rete di destinazione dichiara il flusso. Solo il mittente locale
   risolve il DNS e prova TCP verso indirizzo e porta ammessi. Predisporre
   destinazioni di prova raggiungibili prima di eseguire il piano.
   Il passo non cambia DNS, firewall, reti estranee o IAM. Gli alias
-  rimangono nella rete Docker. Per ciascuna rete del consumatore A2 esclude
-  i nomi già occupati, compresi quelli dei container estranei. Interroga
-  il resolver Docker per A e AAAA dal namespace di rete dell'osservatore
-  e verifica la coppia di interfacce e l'unico indirizzo ammesso.
-  Finché manca la rete o il collegamento autorizzato, il controllo
-  DNS/TCP dall'host è solo `PREFLIGHT`. Per `READY` e `UNCHANGED` tutte
-  le reti sorgenti devono superare la sonda. Nessun dato applicativo.
+  rimangono nella rete Docker. Prima di ogni creazione il piano confronta
+  per rete i nomi e gli alias dei moduli, dei container presenti e
+  dell'osservatore anche se ancora scollegato. Esclude le collisioni con
+  il DNS remoto anche nella forma `alias.rete`.
+  L'host verifica DNS e rotta. Finché manca la rete o il collegamento
+  autorizzato il flusso resta `PREFLIGHT`. A2 interroga il resolver Docker
+  per A e AAAA dal namespace di rete dell'osservatore. Verificato l'unico
+  indirizzo ammesso, usa lo stesso descrittore di namespace per aprire
+  la connessione TCP sull'interfaccia e sull'IPv4 della rete sorgente.
+  Per `READY` e `UNCHANGED` tutte le reti sorgenti devono superare la
+  sonda e la verifica della coppia di interfacce. Nessun dato applicativo.
   La verifica dei certificati e TLS spetta al passo 11.
 
 ### Rilettura e ripresa
 
 Nel journal `site-networks-<tentativo>.intent.json` conserva piano,
 review e avvio. Ogni `.effect-<indice>.json` precede un solo effetto.
-Il record `.returned-<indice>.json` fissa la risposta prima della rilettura.
+Il record `.returned-<indice>.json` fissa l'identità restituita dalla CREATE
+prima dei controlli, anche per risposte incomplete o con avvisi. Un avviso
+interrompe l'applicazione dopo la rilettura. La ricevuta `UNCERTAIN`
+conserva in `lastEffect` l'identità restituita e quella osservata, se
+disponibile, senza il testo diagnostico di Engine.
 I progressivi hanno almeno otto cifre, a partire da uno per il tentativo
 e da zero per l'effetto. La rilettura deve mostrare esattamente l'aggiunta
 prevista. La ricevuta privata C6 `.result.json` lega l'intento a risorse,

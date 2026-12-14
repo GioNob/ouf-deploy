@@ -28,6 +28,7 @@ SCOPE = "PROMOTION_SCOPE"
 INVENTORY = "NETWORK_INVENTORY_UNPROVEN"
 REVIEW = "NETWORK_REVIEW_REQUIRED"
 REVIEW_CONTRACT = "ouf.site-networks-review.v1"
+VOLUME_ID_FIELDS = ("Name", "Driver", "Mountpoint", "CreatedAt")
 
 
 def resolved(raw, *, policy=None):
@@ -338,6 +339,35 @@ def docker_dns(fd, resolver, name):
     return addresses
 
 
+# The observer may also have the default bridge. Pin both the interface
+# and source IP so the kernel cannot select that bridge for this flow.
+TCP_PROBE = """
+import socket
+import sys
+
+device, source, address, port = sys.argv[1:]
+peer = (address, int(port))
+with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+    probe.settimeout(4)
+    probe.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, device.encode() + bytes(1))
+    probe.bind((source, 0))
+    probe.connect(peer)
+    if probe.getpeername() != peer or probe.getsockname()[0] != source:
+        sys.exit(1)
+"""
+
+
+def docker_tcp(fd, device, source, peer):
+    try:
+        subprocess.run(
+            ["/usr/bin/nsenter", f"--net=/proc/self/fd/{fd}", "/usr/bin/python3", "-I", "-B", "-S",
+             "-c", TCP_PROBE, device, source, peer["address"], str(peer["port"])],
+            env={"PATH": "/usr/bin:/bin"}, pass_fds=(fd,), timeout=6, check=True,
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        raise bootstrap.Invalid("FLOW_ROUTE", "$.networks.*.flows") from None
+
+
 def check_summary(summary, endpoints):
     require(summary.keys() == endpoints.keys(), INVENTORY)
     for key, row in summary.items():
@@ -382,6 +412,7 @@ class Linux:
             reported = [[p.get("IP", ""), int(p["PublicPort"])] for p in row.get("Ports") or []
                         if p["Type"] == "tcp" and p.get("PublicPort")]
             containers.append({"name": doc["Name"].lstrip("/"), "id": doc["Id"],
+                               "hostname": (doc.get("Config") or {}).get("Hostname"),
                                "running": doc["State"]["Running"], "dns": doc["HostConfig"].get("Dns"),
                                "networks": settings["Networks"], "published": settings["Ports"],
                                "reported": reported,
@@ -403,7 +434,7 @@ class Linux:
     def resolve(self, name, port):
         return {row[4][0] for row in socket.getaddrinfo(name, port, type=socket.SOCK_STREAM)}
 
-    def resolve_network(self, name, network, network_id, observer):
+    def probe_network(self, peer, network, network_id, observer):
         cid = observer["cid"]
         doc = self.engine.inspect(cid)
         endpoint = doc["NetworkSettings"]["Networks"][network]
@@ -428,7 +459,9 @@ class Linux:
                 env={"PATH": "/usr/sbin:/usr/bin:/bin"}, pass_fds=(fd,), timeout=5,
                 stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
             link, = [row for row in links if observer["ipv4"] in {a["local"] for a in row["addr_info"]}]
-            addresses = docker_dns(fd, resolver, name)
+            addresses = docker_dns(fd, resolver, peer["dns"])
+            require(addresses == {peer["address"]}, "FLOW_DNS", "$.endpoints.*.internalOrigin")
+            docker_tcp(fd, link["ifname"], observer["ipv4"], peer)
         finally:
             os.close(fd)
         current = self.engine.inspect(cid)
@@ -439,30 +472,31 @@ class Linux:
                 and not current["HostConfig"].get("Dns")
                 and current["ResolvConfPath"] == str(config) and config.read_text(encoding="ascii") == raw,
                 INVENTORY)
-        return addresses, (link["link_index"], link["ifindex"])
+        return link["link_index"], link["ifindex"]
 
-    def connect(self, address, port):
+    def route(self, address):
         route, = ip_json("-4", "route", "get", address)
         require(route["dev"] != "lo" and route.get("type", "unicast") == "unicast", "FLOW_ROUTE")
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-            probe.settimeout(4)
-            probe.connect((address, port))
-            require(probe.getpeername() == (address, port)
-                    and probe.getsockname()[0] == route["prefsrc"], "FLOW_ROUTE")
         return {"interface": route["dev"], "source": route["prefsrc"]}
 
     def read_directory(self, path, policy):
         return directory(path, policy)
+
+    def source_identity(self, path):
+        # A foreign bind may be a file and has no profile custody policy.
+        try:
+            info = os.stat(path)
+        except FileNotFoundError:
+            return None
+        return info.st_dev, info.st_ino
 
     def create(self, action, spec):
         kind, name = action
         if kind == "directory":
             return directory(name, directory_specs(spec)[name], create=True)
         if kind == "network":
-            result = self.engine.api("POST", "/networks/create",
-                                     dict(spec["networks"][name], CheckDuplicate=True))
-            require(not result.get("Warning") and contract.matches(contract.SHA, result["Id"]), RECONCILE)
-            return result["Id"]
+            return self.engine.api("POST", "/networks/create",
+                                   dict(spec["networks"][name], CheckDuplicate=True))
         if kind == "observer":
             observer = spec["dnsObservers"][name]
             require(observer["connect"] is True, SCOPE)
@@ -471,36 +505,49 @@ class Linux:
                                 "IPAMConfig": {"IPv4Address": observer["ipv4"]}}})
             return observer
         require(kind == "volume", SCOPE)
-        result = self.engine.api("POST", "/volumes/create", spec["volumes"][name]["engine"])
-        return volume_id(result)
+        return self.engine.api("POST", "/volumes/create", spec["volumes"][name]["engine"])
+
+
+def returned_identity(action, reply):
+    """Project even incomplete replies without validating or logging Engine diagnostics."""
+    kind, _ = action
+    fields = reply if isinstance(reply, dict) else {}
+    if kind == "network":
+        return fields.get("Id")
+    if kind == "volume":
+        return {key: fields.get(key) for key in VOLUME_ID_FIELDS}
+    return reply
 
 
 def volume_id(row):
     # Local volumes have no network-style UUID. Pin their native identity.
-    fields = ("Name", "Driver", "Mountpoint", "CreatedAt")
-    require(all(isinstance(row[k], str) and row[k] for k in fields), INVENTORY)
+    require(all(isinstance(row[k], str) and row[k] for k in VOLUME_ID_FIELDS), INVENTORY)
     resolved(row["Mountpoint"], policy=INVENTORY)
-    return {k: row[k] for k in fields}
+    return {k: row[k] for k in VOLUME_ID_FIELDS}
 
 
 def probe_flows(spec, adapter, interfaces, frame, pending, resources):
     facts, probes = {}, []
     for key, peer in sorted(spec["peers"].items()):
         start = time.monotonic_ns()
+        addresses = adapter.resolve(peer["dns"], peer["port"])
+        require(len(addresses) == 1, "FLOW_DNS", "$.endpoints.*.internalOrigin")
+        address, = addresses
+        ip, subnet = ip_address(address), ip_network(peer["cidr"])
+        require(ip in subnet and ip not in (subnet.network_address, subnet.broadcast_address)
+                and not (ip.is_loopback or ip.is_multicast or ip.is_link_local or ip.is_unspecified)
+                and address == peer["address"],
+                "FLOW_DNS", "$.endpoints.*.internalOrigin")
+        route = adapter.route(address)
+        link = interfaces[route["interface"]]
+        require(route["source"] in {a.split("/")[0] for a in link["addresses"]}, "FLOW_ROUTE")
+        facts[key] = dict(route, address=address, port=peer["port"], ifindex=link["index"])
         verified = []
         for network in peer["sources"]:
-            if network not in frame:
+            if network not in frame or ["observer", network] in pending:
                 continue
-            # Docker resolves local names before forwarding to upstream DNS.
-            # Check all sources even if a different sandbox answers correctly.
-            dns = dns_name(peer["dns"])
-            require(not {dns, dns.removesuffix("." + dns_name(network))}.intersection(frame[network]["aliases"]),
-                    "FLOW_DNS")
-            if ["observer", network] in pending:
-                continue
-            answers, veth = adapter.resolve_network(peer["dns"], network, frame[network]["NetworkID"],
-                                                    spec.get("dnsObservers", {}).get(network))
-            require(answers == {peer["address"]}, "FLOW_DNS", "$.endpoints.*.internalOrigin")
+            veth = adapter.probe_network(peer, network, frame[network]["NetworkID"],
+                                         spec.get("dnsObservers", {}).get(network))
             if "observer:" + network in resources:
                 # Account for exactly the veth pair created by the approved CONNECT.
                 bridge = resources["network:" + network]["interface"]
@@ -510,18 +557,6 @@ def probe_flows(spec, adapter, interfaces, frame, pending, resources):
                 row = resources["observer:" + network]
                 require(row.setdefault("link", proof) == proof, INVENTORY)
             verified.append(network)
-        addresses = adapter.resolve(peer["dns"], peer["port"])
-        require(len(addresses) == 1, "FLOW_DNS", "$.endpoints.*.internalOrigin")
-        address, = addresses
-        ip, subnet = ip_address(address), ip_network(peer["cidr"])
-        require(ip in subnet and ip not in (subnet.network_address, subnet.broadcast_address)
-                and not (ip.is_loopback or ip.is_multicast or ip.is_link_local or ip.is_unspecified)
-                and address == peer["address"],
-                "FLOW_DNS", "$.endpoints.*.internalOrigin")
-        route = adapter.connect(address, peer["port"])
-        link = interfaces[route["interface"]]
-        require(route["source"] in {a.split("/")[0] for a in link["addresses"]}, "FLOW_ROUTE")
-        facts[key] = dict(route, address=address, port=peer["port"], ifindex=link["index"])
         probes.append({"name": "dns-tcp", "endpointId": key, "sources": verified,
                        "status": "VERIFIED" if verified == peer["sources"] else "PREFLIGHT",
                        "durationMs": (time.monotonic_ns() - start) // 1_000_000})
@@ -579,9 +614,10 @@ def network_facts(spec, live, resources):
     return frame, bridges
 
 
-def storage_facts(spec, live, adapter, resources, sources):
+def storage_facts(spec, live, adapter, resources):
     paths = directory_specs(spec)
-    missing, identities = set(), set()
+    missing, identities, leaves = set(), set(), set()
+    sources = [resolved(v["path"], policy="INVALID_PATH") for v in spec["volumes"].values()]
     for path, policy in paths.items():
         if str(PurePosixPath(path).parent) in missing:
             missing.add(path)
@@ -593,7 +629,28 @@ def storage_facts(spec, live, adapter, resources, sources):
         identity = row["dev"], row["ino"]
         require(identity not in identities, "DIRECTORY_ALIAS")
         identities.add(identity)
+        if policy:
+            leaves.add(identity)
         resources["directory:" + path] = row
+
+    def foreign_source(raw, code):
+        path = resolved(raw)
+        require(frame_spec.disjoint(path, sources), code)
+        # realpath cannot reveal a bind mount. Check the source against
+        # every managed directory and its ancestors against volume leaves
+        # only, so siblings under the same approved root remain disjoint.
+        if identities:
+            require(adapter.source_identity(path) not in identities, code)
+            if leaves:
+                require(all(adapter.source_identity(p) not in leaves for p in path.parents), code)
+
+    for doc in live["containers"]:
+        for mount in doc["mounts"]:
+            require(mount.get("Name") not in spec["volumes"], "VOLUME_IN_USE")
+            if mount.get("Source"):
+                foreign_source(mount["Source"], "VOLUME_IN_USE")
+            else:
+                require(mount.get("Type") not in ("bind", "volume"), "VOLUME_IN_USE")
     seen = set()
     for row in live["volumes"]:
         key = row["Name"]
@@ -604,9 +661,9 @@ def storage_facts(spec, live, adapter, resources, sources):
             device = options.get("device")
             if {"bind", "rbind"}.intersection((options.get("o") or "").split(",")) or (
                     device and device.startswith(("/", "./", "../"))):
-                require(frame_spec.disjoint(resolved(device), sources), "VOLUME_FOREIGN")
+                foreign_source(device, "VOLUME_FOREIGN")
             if row.get("Mountpoint"):
-                require(frame_spec.disjoint(resolved(row["Mountpoint"]), sources), "VOLUME_FOREIGN")
+                foreign_source(row["Mountpoint"], "VOLUME_FOREIGN")
             continue
         vol = spec["volumes"][key]
         require(resolved((row.get("Options") or {}).get("device"), policy="VOLUME_FOREIGN")
@@ -639,30 +696,33 @@ def host_ip(address):
     return getattr(ip, "ipv4_mapped", None) or ip
 
 
-def check_consumers(spec, live, frame, sources, resources):
+def check_consumers(spec, live, frame, resources):
     ports = list(live["ports"])
     attached = {key: {} for key in frame}
     observers = {v["cid"]: k for k, v in spec.get("dnsObservers", {}).items()}
+    # Keep projected DNS names separate from the observed endpoint frame.
+    # A pending CONNECT can publish these even on a future network.
+    projected = {key: set() for key in spec["networks"]}
+    observer_names = {}
     pending = []
     seen = set()
     for doc in live["containers"]:
         cid = doc["id"]
         require(contract.matches(contract.SHA, cid) and cid not in seen, INVENTORY)
         seen.add(cid)
+        automatic = {dns_name(doc["name"]), cid[:12]}
+        if doc.get("hostname"):
+            automatic.add(dns_name(doc["hostname"]))
         if cid in observers:
             target = observers[cid]
             observer = spec["dnsObservers"][target]
             require(doc["running"] and not doc["dns"] and set(doc["networks"]) <= {"bridge", target},
                     INVENTORY)
+            observer_names[target] = automatic
             if target not in doc["networks"]:
                 require(observer["connect"] is True, SCOPE)
                 pending.append(["observer", target])
         require(doc["name"] not in spec["containerNames"].values(), "CONTAINER_OCCUPIED")
-        for mount in doc["mounts"]:
-            require(mount.get("Name") not in spec["volumes"] and
-                    (frame_spec.disjoint(resolved(mount["Source"]), sources) if mount.get("Source")
-                     else mount.get("Type") not in ("bind", "volume")),
-                    "VOLUME_IN_USE")
         ports.extend(published_ports(doc["ports"], assigned=False))
         ports.extend(published_ports(doc.get("published"), assigned=True))
         ports.extend(doc.get("reported", []))
@@ -684,8 +744,12 @@ def check_consumers(spec, live, frame, sources, resources):
             if fixed:
                 require(not address or fixed == address, INVENTORY)
                 frame[key]["ips"].append(fixed)
-            frame[key]["aliases"].extend({dns_name(doc["name"]), *names(endpoint, "Aliases"),
-                                          *names(endpoint, "DNSNames")})
+            labels = {dns_name(doc["name"]), *names(endpoint, "Aliases"), *names(endpoint, "DNSNames")}
+            frame[key]["aliases"].extend(labels)
+            if cid in observers:
+                observer_names[key].update(labels)
+            else:
+                projected[key].update(automatic, labels)
     require(observers.keys() <= seen, INVENTORY)
     for address, port in ports:
         for ip, requested in spec["listeners"].values():
@@ -702,16 +766,25 @@ def check_consumers(spec, live, frame, sources, resources):
             facts[field] = sorted(set(facts[field]))
         require(not set(facts["ips"]).intersection(ip for ip, _ in spec["listeners"].values()),
                 "IPV4_OCCUPIED")
+    for key, labels in observer_names.items():
+        require(projected[key].isdisjoint(labels), "ALIAS_UNAVAILABLE")
+        projected[key].update(labels)
     for instance, bindings in spec["bindings"].items():
+        for key, binding in bindings.items():
+            labels = {dns_name(spec["containerNames"][instance]), *names(binding, "aliases")}
+            require(projected[key].isdisjoint(labels), "ALIAS_UNAVAILABLE", "$.networks.*.aliases")
+            projected[key].update(labels)
         existing = {key: binding for key, binding in bindings.items() if key in frame}
-        for key in existing:
-            require(spec["containerNames"][instance].lower() not in {a.lower() for a in frame[key]["aliases"]},
-                    "ALIAS_UNAVAILABLE", "$.networks.*.aliases")
         if existing:
             try:
                 frame_spec.validate_networks(existing, frame)
             except frame_spec.SpecHeld as exc:
                 raise bootstrap.Invalid(exc.code, "$.networks.*") from None
+    for peer in spec["peers"].values():
+        dns = dns_name(peer["dns"])
+        for key in peer["sources"]:
+            # Docker also looks up <alias>.<network> before forwarding.
+            require(projected[key].isdisjoint({dns, dns.removesuffix("." + dns_name(key))}), "FLOW_DNS")
     return sorted(ports), sorted(pending)
 
 
@@ -719,11 +792,10 @@ def observe(spec, adapter):
     resources = {}
     live = adapter.inventory()
     frame, bridges = network_facts(spec, live, resources)
-    sources = [resolved(v["path"], policy="INVALID_PATH") for v in spec["volumes"].values()]
-    ports, observers = check_consumers(spec, live, frame, sources, resources)
+    ports, observers = check_consumers(spec, live, frame, resources)
     pending = [["network", key] for key in spec["networks"] if key not in frame]
     pending.extend(observers)
-    pending.extend(storage_facts(spec, live, adapter, resources, sources))
+    pending.extend(storage_facts(spec, live, adapter, resources))
     flows, probes = probe_flows(spec, adapter, live["interfaces"], frame, pending, resources)
     observer_links = {v["link"]["device"] for k, v in resources.items() if k.startswith("observer:")}
     for key, facts in frame.items():
@@ -1023,13 +1095,18 @@ def execute(inst, args, source, cfg, adapter_factory):
             marker = {"intentSha256": digest(intent), "before": state}
             bootstrap.append_record(inst, journal_path(journal, attempt, f"effect-{index:08d}"), marker)
             effect = None
-            created = adapter.create(action, spec)
-            response = {"intentSha256": digest(intent), "action": action, "returned": created}
+            reply = adapter.create(action, spec)
+            created = returned_identity(action, reply)
+            response = {"intentSha256": marker["intentSha256"], "action": action, "returned": created}
             effect = {**response, "observed": None}
             bootstrap.append_record(inst, journal_path(journal, attempt, f"returned-{index:08d}"), response)
             observed, _ = observe(spec, adapter)
             effect["observed"] = effect_identity(action, observed)
+            # Readback validates the native network/volume identity. Record
+            # both sides even when Engine also returned a warning.
             promotion.matches(effect["observed"], created, RECONCILE)
+            if action[0] in ("network", "volume"):
+                require(not reply.get("Warning") and not reply.get("Warnings"), RECONCILE)
             after_one(state, observed)
             state = observed
         probes = verify()
