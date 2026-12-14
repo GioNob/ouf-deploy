@@ -139,6 +139,16 @@ D139_SOURCE_PATHS = frozenset({
 })
 
 
+# Joint A2 reinstallation (2026-12-14): tasks 09 and 77 both edited the installer
+# and the pipeline. The reviewed combination (review-gpt-a2int-v) supersedes the
+# two separate baselines for these files.
+A2_JOINT_SOURCE_REFERENCE = "e24be8f016e9974e71886ec949a9dc042e276f21"
+A2_JOINT_SOURCE_PATHS = frozenset({
+    "scripts/install-ouf-a2.py",
+    "tools/privileged_executor/pipeline.py",
+})
+
+
 def installer_plan(root, profile, fail_read=0):
     # Supply private, root-owned metadata for the temporary profile on unprivileged hosts.
     launcher = dedent("""\
@@ -750,10 +760,9 @@ class NoDeltaParity(unittest.TestCase):
         references.update(dict.fromkeys(D139_SOURCE_PATHS, D139_SOURCE_REFERENCE))
         references.update(dict.fromkeys(RUNNER_SOURCE_PATHS, RUNNER_SOURCE_REFERENCE))
         references.update(dict.fromkeys(INSTALLER_09_SOURCE_PATHS, INSTALLER_09_SOURCE_REFERENCE))
+        references.update(dict.fromkeys(A2_JOINT_SOURCE_PATHS, A2_JOINT_SOURCE_REFERENCE))
         paths.update(references)
         checks = {(path, references.get(path, T2_SOURCE_REFERENCE)) for path in paths}
-        # The shared installer must satisfy both independently reviewed baselines.
-        checks.update((path, D139_SOURCE_REFERENCE) for path in D139_SOURCE_PATHS & INSTALLER_09_SOURCE_PATHS)
         for path, reference in sorted(checks):
             with self.subTest(path=path, reference=reference):
                 original = git("show", f"{reference}:{path}")
