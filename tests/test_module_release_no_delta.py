@@ -101,6 +101,14 @@ RUNNER_SOURCE_PATHS = frozenset({
 })
 
 
+# Sprint 04 task 09 changed the A2 installer and executor in place (operation
+# promotion, review-gpt-09/-c). Pin the complete reviewed sources.
+INSTALLER_09_SOURCE_REFERENCE = "52c37abbec18bed18bed73401637f9e6332cdc8b"
+INSTALLER_09_SOURCE_PATHS = frozenset({
+    "scripts/install-ouf-a2.py",
+    "scripts/ouf-a2-executor",
+})
+
 # D-136 (task-53, PR #322) parametrised the T2 return retirement in the
 # installer and the activation preflight. Its reviewed blobs are the new baseline.
 D136_SOURCE_REFERENCE = "f9e8fed69577bfe5755c24a5b88617b20ac682a3"
@@ -730,6 +738,7 @@ class NoDeltaParity(unittest.TestCase):
         references.update(dict.fromkeys(APISIX_KEY_SOURCE_HUNKS, APISIX_KEY_SOURCE_REFERENCE))
         references.update(dict.fromkeys(D136_SOURCE_PATHS, D136_SOURCE_REFERENCE))
         references.update(dict.fromkeys(RUNNER_SOURCE_PATHS, RUNNER_SOURCE_REFERENCE))
+        references.update(dict.fromkeys(INSTALLER_09_SOURCE_PATHS, INSTALLER_09_SOURCE_REFERENCE))
         paths.update(references)
         for path in sorted(paths):
             with self.subTest(path=path):
