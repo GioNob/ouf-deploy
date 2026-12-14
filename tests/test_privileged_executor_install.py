@@ -544,8 +544,26 @@ class Bootstrap(unittest.TestCase):
             with patch.dict(self.artifacts, {key: self.artifacts[key] + b"\n"}), self.assertRaises(pin["Held"]):
                 select()
         self.assertEqual(desired["semantic"]["rowModel"], model["after"])
-        self.path.write_text(json.dumps(desired))
         with patch.object(self.inst, "reviewed_delivery", side_effect=render):
+            db = desired["semanticDatabase"]
+            with self.subTest(queue_role="shared"), patch.dict(desired["queue"], role=db["user"]):
+                self.path.write_text(json.dumps(desired))
+                planned = json.loads(self.inst.inspect(self.path)[profile][0])
+                self.assertEqual(planned["queue"]["role"], db["user"])
+
+            missing = desired.copy()
+            del missing["semanticDatabase"]
+            for case, invalid in (
+                ("missing", missing),
+                ("not a dict", dict(desired, semanticDatabase=[])),
+                ("wrong schema", dict(desired, semanticDatabase=dict(db, schema="public"))),
+            ):
+                with self.subTest(semanticDatabase=case):
+                    self.path.write_text(json.dumps(invalid))
+                    with self.assertRaisesRegex(ValueError, "^SEMANTIC_DATABASE_PROFILE_REQUIRED$"):
+                        self.inst.inspect(self.path)
+
+            self.path.write_text(json.dumps(desired))
             files = self.inst.inspect(self.path)
             delta = self.inst.manifest(files)[str(profile)]["semanticT2Retirement"]
             self.assertEqual(delta["vacant"], [46, 47])

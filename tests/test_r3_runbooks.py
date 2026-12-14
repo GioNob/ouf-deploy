@@ -181,8 +181,8 @@ class R3Runbooks(unittest.TestCase):
 
     def test_semantic_t2_windows_a_and_b_match_reviewed_wrappers(self):
         # Rendered from task 88 (row-model ENV guard): the sealed delivery carries its books.
-        source = "78b2d3074bb3ff92f1c78cd1ecfcea49fd5b8d51"
-        manifest = "8002bddba0499ff328b895dd08317141e7cfbee9398fa49509ab22ad2309f985"
+        source = "e8457fa7d2ffde18ffd1e2361376dbaab76a3f06"
+        manifest = "c31cadfaa09cfc7c48c0e71bd83b4f7f302ba50b258d63098c90f94ddc309d62"
         template = blob(source, "ops/vps/r3-semantic-t2.sh.in").decode("ascii")
         pin = runpy.run_path(str(ROOT / "scripts/pin-semantic-t2-a2.py"))
         for sequence in (46, 47, 48):

@@ -1,5 +1,7 @@
 # Stato corrente OUF
 
+14 dicembre 2026 - Task 89. Verificata offline la guardia row-model con `queue.role == semanticDatabase.user` (`ouf_semantic`). Resta da ripetere sul sito il check R3 46 con il kit aggiornato.
+
 ## Sprint 05 · Task 88 · ENV di origine Semantic · 14 dicembre 2026
 
 Riprodotto e corretto offline il rifiuto del configtree e del file Java
