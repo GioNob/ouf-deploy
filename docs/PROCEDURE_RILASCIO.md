@@ -863,6 +863,22 @@ L'andata porta #85 sulla 45. Dopo firma e installazione, il ritorno
 autorizzato ripristina #81 sulla 46 con V32 conservata. Se la testa
 cambia o una posizione risulta occupata, fermarsi e ripianificare.
 
+#### Semantic T2 · D-140 dopo la 45
+
+Prima del ritiro verso #81 seguire il [book D-140](OUF_SEMANTIC_T2_RELEASE_ANY_ORIGIN.md#d-140).
+Passare `-f row_model_ci="$reviewed_ci_json"` al trasporto Semantic con i
+pin completi del task 80, gli stessi ID di run e artefatto e lo ZIP #85
+conservato separatamente. D-136 copre una coppia diversa.
+Qualificare A (46/47) e B (47/48) su V32 popolata con retry prima e durante
+l’andata, batch acceso e continuità dei job pendenti. In assenza delle
+prove e delle approvazioni restare sulla 45.
+
+A firma la 46 e mantiene l’ENV della 45. Se A fallisce il ritorno firma
+la 47, ripristina il CID #85 e chiude il percorso. Con A verificata si
+ritira il ritorno inutilizzato e B firma la 47 sulla stessa immagine con
+tripla e mirror accesi. Solo se B fallisce il ritorno firma la 48 e
+riavvia il CID della 46. Nessuna retrocessione SQL.
+
 #### Approvazioni e comandi di rilascio
 
 Prima di approvare `apply` del cutover, confrontare `r3Window.sha256` nel plan custodito dall’esecutore con il digest approvato. Il guard di `migrate` rilegge la finestra, la confronta con quella del plan e ne verifica la validità immediatamente prima di inviare ogni `COMMIT` SQL (D-108). Un `COMMIT` inviato in tempo può completarsi dopo la scadenza. [Guard del cutover](../tools/privileged_executor/pipeline.py) · [Controllo prima del COMMIT](../tools/privileged_executor/semantic_database.py)
@@ -1006,6 +1022,98 @@ gh workflow run semantic-a2-cutover.yml -R "$deploy" --ref main \
 In caso di `HELD`, esito `COMMIT` incerto o scadenza, sospendere l’avanzamento. Se la finestra scade prima del `COMMIT`, il guard di `migrate` trattiene la migrazione. Avvisare l’operatore, conservare intenti, journal e snapshot, poi rileggere Flyway o SQL, CID e testa firmata. L’operatore decide fra ripresa e ritorno. A finestra scaduta serve una nuova finestra autorizzata per entrambe le azioni.
 
 Nel verbale registrare orari, mandato, decisioni GO/NO-GO e approvazioni per fase. Per ogni passo riportare `<modulo>`, `<versione>`, SHA Deploy e teste dei treni, run, tentativo, digest di piani e artefatti, riferimenti alle ricevute, CID e image ID, versione e impronta delle teste R3, journal e acceptance, storia delle migrazioni e risultati delle sonde. Riportare binding e quota prima e dopo, esiti MCP/THS, `batchOptIn`, stato finale dei cancelli ed eventuali ritorni. Conservare gli snapshot e i dettagli di installazione nel fascicolo riservato e riportarne nel verbale i riferimenti.
+
+### Semantic T2 · D-080 con #88 (D-140 e D-141)
+
+<a id="semantic-t2-d080-88-dispatch"></a>Dopo la review lanciare prima `88a`, poi `88b`, dal ref approvato (il workflow
+gira su runner GitHub, nessun deploy). Con `auto` serve un unico run PR verde di
+`module-ci.yml` per lo SHA del candidato e un unico archivio governato; in caso
+di ambiguità passare insieme le quattro coordinate verificate.
+
+```bash
+deploy=GioNob/ouf-deploy
+ref=sprint-05/task-79-d080-ritorno-85
+predecessor_tested=e6d72cdcc59b2846c360d45fc62bc72865a5f338
+candidate=2f3c3a8187feb2ef8684a9899316082d991caef0
+for profile in 88a 88b; do
+  gh workflow run semantic-t2-d080.yml -R "$deploy" --ref "$ref" \
+    -f predecessor_pr="$profile" \
+    -f predecessor_tested_commit="$predecessor_tested" \
+    -f candidate_commit="$candidate" \
+    -f candidate_run=auto -f candidate_artifact=auto \
+    -f candidate_zip_sha256=auto -f candidate_image_id=auto \
+    -f rebuild_expired=false
+done
+```
+
+Per `88a` verificare nel JSON anche `urgent47`; per `88b` le transizioni 46,
+48 e 49, confrontando run, tentativo, ZIP e immagine #88 con `88a`.
+Conservare il JSON e il bundle Sigstore di entrambi i run. Confrontare i pin
+di #85 e le identità verificate di #88 tra ricevute e con la release prevista.
+
+1. [88a](../config/semantic-d080/88a.json) prova 46 e 47 con tripla 000.
+   Verificare anche `urgent47`, con timeout breve, DRAIN_FAILED, arresto
+   prima dell’autorizzazione, contatore degli invii invariato e ritorno su #85.
+2. [88b](../config/semantic-d080/88b.json) prepara V32, ripete 46, poi
+   prova 48 con mirror e 111 e ritorna al CID #88 con 000 sulla 49.
+   Verificare i replay su entrambi i cambi di provider e le righe dell’outbox.
+
+Per ciascuna transizione controllare i due DRAINED sulla stessa generazione,
+la scadenza, i digest e gli eventi. In ogni passaggio ordinario `freeze`
+racchiude replay e rifiuto della nuova richiesta tra due GET DRAINING.
+Sulla 46 il poller parte solo dopo questa prova. Sulle 47, 48 e 49
+controllare `preDrain` in ACTIVE, le impronte storica e v2 e il retry
+ancora pendente durante il blocco, poi riuscito. Nella 47 urgente il retry
+resta fermo oltre la data prevista e viene riconciliato dopo l'autorizzazione.
+
+I campi `*Us` di `timing` sono istanti PostgreSQL in microsecondi Unix.
+Sottraendo `maxSeconds` da `deadlineUs`, a parità di unità, si deve ricadere
+fra `beforeUs` e `afterUs`. Nel giro ordinario il primo DRAINED deve arrivare
+entro la scadenza di 120 s e la seconda lettura entro 150 s dall'inizio.
+Nella 47 urgente verificare la scadenza di 1 s e DRAIN_FAILED entro 8 s.
+Da DRAIN_FAILED il driver ha 45 s per verificare che il retry resti
+pendente almeno fino a due secondi dopo il momento previsto per l'invio.
+Il limite di 60 s per il primo DRAINED urgente parte da `reconcileStartUs`,
+prima dell'autorizzazione e dopo aver osservato il retry scaduto senza invii.
+
+Le sonde batch restano attive. Il profilo
+85 conserva la prova storica con batch spento al ritorno. Il suo comando
+sotto non qualifica #88. Nessun dispatch autorizza l’installazione.
+
+### Semantic T2 · ritorno 47 (D-139)
+
+Dopo la review del commit Deploy su `main`, eseguire il dispatch manuale
+con [questo profilo](../config/semantic-d080/85.json). Lasciare vuoto
+`candidate_tested_commit`. Il checkout della fixture usa la testa di #87.
+
+```bash
+gh workflow run semantic-t2-d080.yml -R GioNob/ouf-deploy --ref main \
+  -f predecessor_pr=85 \
+  -f predecessor_tested_commit=e6d72cdcc59b2846c360d45fc62bc72865a5f338 \
+  -f candidate_commit=99c0de62b738d7832f9911ebe0796485a5e61c05 \
+  -f candidate_run=auto -f candidate_artifact=auto \
+  -f candidate_zip_sha256=auto -f candidate_image_id=auto \
+  -f rebuild_expired=false
+```
+
+#85 conserva i pin del candidato D-136. Il profilo richiede le PR aperte
+#85 sulla base task-13 e #87 sulla base task-31. Per #87 i quattro `auto`
+richiedono un unico run PR verde di `module-ci.yml` per lo SHA indicato e
+un solo archivio governato in quel run. In alternativa fornire insieme ID
+run, ID artefatto, SHA-256 ZIP e ID configurazione Docker approvati.
+In entrambi i casi verificare nella ricevuta firmata run, tentativo, ZIP,
+checkout, albero e identità Docker e OCI rispetto alla qualificazione della 46.
+Se gli ZIP sono scaduti o i riferimenti divergono, fermare la prova.
+
+Il driver migra una sola volta a V32. #85 scrive la baseline v1 con 000.
+Su #87 con 111 il worker osserva due release del catalogo. Il destinatario
+di prova mTLS risponde 503 e registra l'evento. Un helper Java nel CID #87
+usa le classi del JAR verificato per salvare prova, revoca BLOCKED e checkpoint
+PAUSED con pagina cifrata. La sonda SQL legge soltanto. Dopo lo stop di #87
+il driver aspetta che il tentativo sia di nuovo ammesso, poi riavvia #85.
+Confrontare CID, database, storia Flyway, impronte delle righe, contatori
+del destinatario e replay v1 con retry dopo 429. Conservare JSON e bundle
+Sigstore. La prova in CI non autorizza il passaggio alla 46.
 
 ### Semantic T2 · dispatch D-080 prima del ritiro della 45
 

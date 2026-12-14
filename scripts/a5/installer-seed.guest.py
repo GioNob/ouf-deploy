@@ -1,0 +1,514 @@
+"""Root-only NoCloud entry point. The boot command never accepts an approval."""
+import base64
+from contextlib import contextmanager
+from datetime import datetime, timedelta
+import hashlib
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+
+ROOT = Path(__file__).absolute().parent
+PACKAGES = ("git", "gh", "openssl", "sudo", "util-linux")
+ENV = {"PATH": "/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C.UTF-8",
+       "GIT_NO_REPLACE_OBJECTS": "1", "GIT_NO_LAZY_FETCH": "1", "GIT_TERMINAL_PROMPT": "0",
+       "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
+
+
+class Held(Exception):
+    pass
+
+
+def check(ok, code):
+    if not ok:
+        raise Held(code)
+
+
+def canonical(value):
+    return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"),
+                      allow_nan=False).encode()
+
+
+def digest(raw):
+    return hashlib.sha256(raw).hexdigest()
+
+
+def decode(raw):
+    value = json.loads(raw.decode("utf-8"))
+    check(canonical(value) == raw, "SEED_ENCODING")
+    return value
+
+
+def run(*args, data=b""):
+    return subprocess.run(args, check=True, input=data, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, env=ENV, cwd="/").stdout
+
+
+def trusted(path):
+    for node in (*reversed(path.parents), path):
+        info = node.lstat()
+        check(info.st_uid == 0 and not stat.S_ISLNK(info.st_mode)
+              and not info.st_mode & 0o022, "SEED_OWNER")
+
+
+def private_record(path):
+    trusted(path)
+    check(path.is_file() and path.stat().st_nlink == 1
+          and stat.S_IMODE(path.stat().st_mode) == 0o600, "SEED_MODE")
+    return decode(path.read_bytes())
+
+
+def read(name):
+    return private_record(ROOT / name)
+
+
+def record(name, value, directory=None):
+    # Reserve once, sync before the next effect. Even a torn file blocks replay.
+    directory = directory or ROOT
+    with (directory / name).open("xb") as stream:
+        stream.write(canonical(value))
+        stream.flush()
+        os.fsync(stream.fileno())
+    sync_directory(directory)
+
+
+def sync_directory(directory):
+    fd = os.open(directory, os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def locked():
+    import fcntl
+    trusted(ROOT)
+    fd = os.open(ROOT, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+    finally:
+        os.close(fd)
+
+
+def check_network(seed, uplink):
+    net = ipaddress.IPv4Network(seed["cidr"])
+    interfaces = json.loads(run("ip", "-j", "-d", "-4", "addr", "show", "up", "scope", "global"))
+    active = [i for i in interfaces if i["addr_info"]]
+
+    def addresses(interface):
+        return [(a["local"], a["prefixlen"]) for a in interface["addr_info"]]
+
+    external = [i for i in active if addresses(i) == [(seed["address"], net.prefixlen)]]
+    check(len(external) == 1 and ipaddress.IPv4Address(seed["address"]) in net, "SEED_NETWORK")
+    name = external[0]["ifname"]
+    check(name and (uplink is None or name == uplink), "SEED_NETWORK")
+    active.remove(external[0])
+    if active:
+        # A5 starts a fresh daemon. No user-defined networks exist at this step.
+        check(uplink is not None and len(active) == 1 and active[0]["ifname"] != name
+              and active[0].get("linkinfo", {}).get("info_kind") == "bridge", "SEED_NETWORK")
+        observed = json.loads(run("docker", "network", "inspect", "bridge"))
+        check(len(observed) == 1, "SEED_NETWORK")
+        bridge = observed[0]
+        options = bridge["Options"]
+        check(bridge["Name"] == bridge["Driver"] == "bridge" and bridge["Scope"] == "local"
+              and options.get("com.docker.network.bridge.default_bridge") == "true"
+              and options.get("com.docker.network.bridge.name") == active[0]["ifname"]
+              and len(bridge["IPAM"]["Config"]) == 1, "SEED_NETWORK")
+        config = bridge["IPAM"]["Config"][0]
+        subnet = ipaddress.IPv4Network(config["Subnet"])
+        check(not subnet.overlaps(net) and ipaddress.IPv4Address(config["Gateway"]) in subnet
+              and addresses(active[0]) == [(config["Gateway"], subnet.prefixlen)], "SEED_NETWORK")
+    return name
+
+
+def preflight(seed, uplink=None):
+    cfg = seed["initial"]
+    check(sys.platform == "linux" and sys.version_info[:2] == (3, 13)
+          and ".".join(map(str, sys.version_info[:3])) == seed["pins"]["python"], "SEED_PYTHON")
+    os.close(os.pidfd_open(os.getpid()))
+    check(os.uname().nodename == cfg["dnsName"], "SEED_HOST")
+    check(run("timedatectl", "show", "-p", "NTPSynchronized", "--value").strip() == b"yes"
+          and seed["validFrom"] <= time.time() < seed["validUntil"], "SEED_TIME")
+    check(seed["networkAuthorized"] is True and seed["protected"] is True, "SEED_AUTHORITY")
+    interface = check_network(seed, uplink)
+    answers = socket.getaddrinfo(cfg["dnsName"], None, socket.AF_INET)
+    check({a[4][0] for a in answers} == {seed["address"]}, "SEED_DNS")
+    return interface
+
+
+def tools(seed):
+    pins = seed["pins"]
+    for name in PACKAGES:
+        check(run("dpkg-query", "-W", "-f=${Version}", name).decode() == pins[name],
+              "SEED_PACKAGE")
+    for binary in ("git", "gh", "openssl", "sudo", "visudo", "nsenter"):
+        run(binary, "version" if binary == "openssl" else "--version")
+    run("visudo", "-c")
+    run("systemctl", "is-active", "--quiet", "docker.service")
+    run("systemctl", "is-active", "--quiet", "containerd.service")
+    info = json.loads(run("docker", "version", "--format", "{{json .}}"))
+    runtime = [part["Version"].removeprefix("v") for part in info["Server"]["Components"]
+               if part["Name"] == "containerd"]
+    check(info["Server"]["Version"] == info["Client"]["Version"] == pins["docker"]
+          and runtime == [pins["containerd"]], "SEED_RUNTIME")
+
+
+def prepare(seed):
+    import pwd
+    cfg, pins = seed["initial"], seed["pins"]
+    paths = {k: Path(v) for k, v in cfg["paths"].items()}
+    for path in paths.values():
+        for parent in reversed(path.parents):
+            if not parent.exists():
+                parent.mkdir(mode=0o755)
+                parent.chmod(0o755)
+            trusted(parent)
+        check(not os.path.lexists(path), "SEED_OCCUPIED")
+    trusted(ROOT / "install-docker.sh")
+    run("/bin/sh", ROOT / "install-docker.sh", pins["docker"], seed["dockerUrl"],
+        seed["dockerSha256"], pins["containerd"], seed["containerdUrl"], seed["containerdSha256"],
+        *(pins[k] for k in PACKAGES))
+    tools(seed)
+    ssh = Path("/etc/ssh/sshd_config.d/00-ouf-seed.conf")
+    trusted(ssh.parent)
+    with ssh.open("x") as stream:
+        stream.write(f"Port {seed['sshPort']}\n")
+    check([s for s in run("/usr/sbin/sshd", "-T").decode().splitlines() if s.startswith("port ")]
+          == [f"port {seed['sshPort']}"], "SEED_SSH")
+    run("systemctl", "restart", "ssh.service")
+    run("useradd", "--system", "--user-group", "--no-create-home", "--home-dir", paths["runner"],
+        "--shell", "/usr/sbin/nologin", cfg["runnerAccount"])
+    runner = pwd.getpwnam(cfg["runnerAccount"])
+    check(runner.pw_uid > 0 and runner.pw_uid != pwd.getpwnam(seed["custodian"]).pw_uid,
+          "SEED_ACCOUNT")
+    for name in ("runner", "inbox", "journal"):
+        paths[name].mkdir(mode=0o700)
+        if name != "journal":
+            os.chown(paths[name], runner.pw_uid, runner.pw_gid)
+    clone = paths["rootClone"]
+    run("/usr/bin/git", "-c", "http.followRedirects=false", "-c", "fetch.fsckObjects=true",
+        "clone", "--no-checkout", "--", seed["cloneUrl"], clone)
+    run("/usr/bin/git", "-C", clone, "checkout", "--detach", cfg["deployCommit"])
+    record("initial.json", cfg)
+
+
+def verify_clone(seed):
+    cfg = seed["initial"]
+    clone = Path(cfg["paths"]["rootClone"])
+    trusted(clone / ".git")
+    installer = "scripts/install-ouf-a2.py"
+    trusted(clone / installer)
+    git = ("/usr/bin/git", "-C", clone)
+    commit = cfg["deployCommit"]
+    check((clone / ".git").is_dir() and run(*git, "rev-parse", "HEAD").strip() == commit.encode()
+          and run(*git, "remote", "get-url", "origin").strip() == seed["cloneUrl"].encode()
+          and (clone / installer).read_bytes() == run(*git, "cat-file", "blob", commit + ":" + installer)
+          and not run(*git, "status", "--porcelain", "--untracked-files=all"), "SEED_CLONE")
+    check(read("initial.json") == cfg, "SEED_PROFILE")
+
+
+def native(seed, phase, approved=None):
+    clone = Path(seed["initial"]["paths"]["rootClone"])
+    cmd = ["/usr/bin/python3", "-I", "-B", clone / "scripts/install-ouf-a2.py",
+           phase, ROOT / "initial.json", "--profile-kind", "initial"]
+    if approved:
+        cmd.extend(["--plan-sha256", approved])
+    return decode(run(*cmd).removesuffix(b"\n"))
+
+
+def validate_plan(cfg, plan):
+    check(isinstance(plan, dict), "SEED_PLAN")
+    details = {k: v for k, v in plan.items() if k != "planSha256"}
+    expected = {k: cfg[k] for k in ("installationId", "revision", "hostId", "a2Ref", "seedRef",
+                                   "profileSha256", "manifestSha256", "factsSha256",
+                                   "deployCommit", "runnerName")}
+    expected.update(step="06", operation="a2-initial", phase="plan", status="PLANNED",
+                    operations=["bootstrap-check"], configSha256=digest(canonical(cfg)))
+    expected.update(attempt=1, root={"path": "/opt/ouf-a2", "action": "create", "before": None,
+                                    "after": {"uid": 0, "mode": "0o700"}})
+    modes = {"/opt/ouf-a2/lock": "0o600", "/opt/ouf-a2/profile.json": "0o600",
+             "/usr/local/sbin/ouf-a2": "0o755", "/etc/sudoers.d/ouf-a2": "0o440"}
+    files = details.get("files")
+    check(isinstance(files, dict) and set(files) == set(modes)
+          and isinstance(details.get("preconditionsSha256"), str)
+          and re.fullmatch("[0-9a-f]{64}", details["preconditionsSha256"]), "SEED_PLAN")
+    for path, mode in modes.items():
+        spec = files[path]
+        check(isinstance(spec, dict) and isinstance(spec.get("after"), dict), "SEED_PLAN")
+        sha = spec["after"].get("sha256")
+        check(isinstance(sha, str) and re.fullmatch("[0-9a-f]{64}", sha)
+              and spec == {"action": "create", "before": None, "after": {"sha256": sha, "mode": mode}},
+              "SEED_PLAN")
+    expected.update(files=files, preconditionsSha256=details["preconditionsSha256"])
+    check(canonical(details) == canonical(expected)
+          and plan.get("planSha256") == digest(canonical(details)), "SEED_PLAN")
+
+
+def review(seed, planned, raw, *, historical=False):
+    envelope = decode(raw)
+    check(set(envelope) == {"review", "signature"}, "SEED_REVIEW")
+    proof = envelope["review"]
+    with tempfile.TemporaryDirectory(dir=ROOT) as folder:
+        allowed, signature = Path(folder) / "allowed", Path(folder) / "signature"
+        allowed.write_text("review " + seed["reviewKey"] + "\n", encoding="ascii")
+        signature.write_bytes(base64.b64decode(envelope["signature"], validate=True))
+        run("ssh-keygen", "-Y", "verify", "-f", allowed, "-I", "review", "-n", "ouf-a2-initial",
+            "-s", signature, data=canonical(proof))
+    expected = {**planned, "phase": "apply", "decision": "approved", "runAttempt": 1,
+                "repository": seed["initial"]["runnerRepository"], "protected": True,
+                **{k: seed[k] for k in ("environmentId", "environment", "reviewerId")}}
+    for key in ("runId", "jobId", "approvedAt", "expiresAt"):
+        check(type(proof[key]) is int and proof[key] > 0, "SEED_REVIEW")
+        expected[key] = proof[key]
+    check(canonical(proof) == canonical(expected)
+          and planned["plannedAt"] <= proof["approvedAt"] < proof["expiresAt"] <= seed["validUntil"]
+          and (historical or proof["approvedAt"] <= time.time() < proof["expiresAt"]), "SEED_REVIEW")
+    return envelope
+
+
+def private_journal(journal):
+    trusted(journal)
+    check(journal.is_dir() and stat.S_IMODE(journal.stat().st_mode) == 0o700, "SEED_JOURNAL")
+
+
+def review_receipt(plan, proof):
+    return {"contract": "ouf.a2-initial-review.v1", "decision": "APPROVED",
+            "reviewRef": "ref:review/" + digest(canonical(proof)),
+            **{k: plan[k] for k in ("hostId", "deployCommit", "planSha256")},
+            **{k: proof["review"][k] for k in ("runId", "runAttempt", "jobId")}}
+
+
+def publish_review(cfg, plan, proof):
+    journal = Path(cfg["paths"]["journal"])
+    private_journal(journal)
+    receipt = review_receipt(plan, proof)
+    name = "a2-review-" + plan["planSha256"] + ".json"
+    record(name, receipt, journal)
+    check(canonical(private_record(journal / name)) == canonical(receipt), "SEED_JOURNAL")
+    return receipt
+
+
+@contextmanager
+def after_intent():
+    try:
+        yield
+    except (Held, OSError, ValueError, KeyError, TypeError, RecursionError, subprocess.SubprocessError):
+        raise Held("SEED_UNCERTAIN") from None
+
+
+def verify_result(cfg, plan, receipt, result):
+    with after_intent():
+        validate_plan(cfg, plan)
+        journal = Path(cfg["paths"]["journal"])
+        private_journal(journal)
+        published = private_record(journal / f"a2-review-{plan['planSha256']}.json")
+        intent = private_record(journal / "a2-initial-00000001.intent.json")
+        observed = private_record(journal / "a2-initial-00000001.result.json")
+        # A2 seals the attempt outside the journal, under the root pinned by validate_plan.
+        root = Path(plan["root"]["path"])
+        private_journal(root)
+        closed = private_record(root / "a2-initial-00000001.closed.json")
+        check(canonical(closed) == canonical({"attempt": plan["attempt"],
+                                              "receiptSha256": digest(canonical(observed))}),
+              "SEED_UNCERTAIN")
+        check(canonical(published) == canonical(receipt)
+              and canonical(intent) == canonical({"plan": plan, "review": receipt,
+                                                   "startedAt": result["startedAt"]})
+              and canonical(result) == canonical(observed) and type(result["durationMs"]) is int
+              and result["durationMs"] >= 0, "SEED_UNCERTAIN")
+        start, finish = (datetime.fromisoformat(result[k]) for k in ("startedAt", "finishedAt"))
+        check(start.utcoffset() == finish.utcoffset() == timedelta(0) and start <= finish,
+              "SEED_UNCERTAIN")
+        expected = {k: v for k, v in plan.items() if k not in ("files", "root", "phase", "status")}
+        expected.update(phase="apply", readback="VERIFIED", status="VERIFIED",
+                        intentSha256=digest(canonical(intent)),
+                        **{k: result[k] for k in ("startedAt", "finishedAt", "durationMs")},
+                        **{k: receipt[k] for k in ("reviewRef", "runId", "runAttempt", "jobId")})
+        check(canonical(result) == canonical(expected), "SEED_UNCERTAIN")
+
+
+def cloud_ready():
+    check(Path("/var/lib/cloud/instance/boot-finished").is_file(), "SEED_CLOUD")
+    status = json.loads(run("cloud-init", "status", "--format", "json"))
+    check(status["status"] == "done" and status["errors"] == []
+          and not status.get("recoverable_errors"), "SEED_CLOUD")
+
+
+def generation():
+    value = Path("/var/lib/cloud/data/instance-id").read_text().strip()
+    check(re.fullmatch("[a-f0-9]{32}", value), "SEED_INSTANCE")
+    return value
+
+
+def saved_plan(cfg, identity):
+    plan = read("plan.json")
+    validate_plan(cfg, plan)
+    planned = read("planned.json")
+    check(isinstance(planned, dict) and isinstance(planned.get("uplink"), str) and planned["uplink"]
+          and type(planned.get("plannedAt")) is int
+          and canonical(planned) == canonical({**identity, "phase": "plan", "planSha256": plan["planSha256"],
+                                              "plannedAt": planned["plannedAt"], "uplink": planned["uplink"]}),
+          "SEED_DRIFT")
+    return plan, planned
+
+
+def final_record(intent, receipt, result):
+    return {"native": result, "reviewRef": receipt["reviewRef"],
+            "previousReceiptSha256": digest(canonical(intent))}
+
+
+def verify_completed_seed(seed, identity):
+    # Historical verification never authorizes another apply, even after expiry.
+    with after_intent():
+        cfg = seed["initial"]
+        check(canonical(read("boot.json")) == canonical(identity), "SEED_DRIFT")
+        plan, planned = saved_plan(cfg, identity)
+        intent = read("intent.json")
+        verified = read("verified.json")
+        check(isinstance(intent, dict) and set(intent) == {"reviewProof", "previousReceiptSha256"}
+              and intent["previousReceiptSha256"] == digest(canonical(planned)), "SEED_UNCERTAIN")
+        proof = review(seed, planned, canonical(intent["reviewProof"]), historical=True)
+        receipt = review_receipt(plan, proof)
+        result = verified["native"]
+        check(canonical(verified) == canonical(final_record(intent, receipt, result)), "SEED_UNCERTAIN")
+        verify_result(cfg, plan, receipt, result)
+
+
+def seed_identity(seed):
+    cfg = seed["initial"]
+    return {"instanceId": generation(), "seedSha256": digest(canonical(seed)),
+            "scriptSha256": seed.get("scriptSha256"),
+            **{k: cfg[k] for k in ("installationId", "revision", "hostId", "seedRef", "deployCommit")}}
+
+
+def verify_scripts(seed):
+    scripts = {}
+    for name in ("installer-seed.guest.py", "install-docker.sh"):
+        trusted(ROOT / name)
+        scripts[name] = digest((ROOT / name).read_bytes())
+    check(seed.get("scriptSha256") == scripts, "SEED_SCRIPT")
+
+
+def execute(mode, raw=b""):
+    with locked():
+        seed = read("seed.json")
+        cfg = seed["initial"]
+        check(str(ROOT) == seed["seedRoot"], "SEED_ROOT")
+        identity = seed_identity(seed)
+        if os.path.lexists(ROOT / "intent.json") or os.path.lexists(ROOT / "verified.json"):
+            verify_completed_seed(seed, identity)
+            raise Held("SEED_CONSUMED")
+        verify_scripts(seed)
+        new = not os.path.lexists(ROOT / "boot.json")
+        check(not new or mode == "boot", "SEED_NOT_PLANNED")
+        if new:
+            ROOT.chmod(0o700)
+            record("boot.json", identity)
+        check(canonical(read("boot.json")) == canonical(identity), "SEED_DRIFT")
+        if new:
+            uplink = preflight(seed)
+            prepare(seed)
+            check_network(seed, uplink)
+        else:
+            plan, planned = saved_plan(cfg, identity)
+            preflight(seed, planned["uplink"])
+            tools(seed)
+        verify_clone(seed)
+        if new:
+            plan = native(seed, "plan")
+            validate_plan(cfg, plan)
+            record("plan.json", plan)
+            record("planned.json", {**identity, "phase": "plan", "planSha256": plan["planSha256"],
+                                    "plannedAt": int(time.time()), "uplink": uplink})
+            plan, planned = saved_plan(cfg, identity)
+        if mode == "boot":
+            return {"status": "AWAITING_REVIEW"}
+        cloud_ready()
+        if mode == "status":
+            return planned
+        check(mode == "apply" and raw, "SEED_REVIEW")
+        proof = review(seed, planned, raw)
+        intent = {"reviewProof": proof, "previousReceiptSha256": digest(canonical(planned))}
+        record("intent.json", intent)
+        with after_intent():
+            check(canonical(read("intent.json")) == canonical(intent), "SEED_UNCERTAIN")
+            receipt = publish_review(cfg, plan, proof)
+            result = native(seed, "apply", plan["planSha256"])
+            verify_result(cfg, plan, receipt, result)
+            final = final_record(intent, receipt, result)
+            check(canonical(read("intent.json")) == canonical(intent), "SEED_UNCERTAIN")
+            record("verified.json", final)
+            check(canonical(read("verified.json")) == canonical(final), "SEED_UNCERTAIN")
+        return {"readback": "VERIFIED"}
+
+
+def start_runner(archive):
+    """Custodian handoff after verified seed. No token in cloud-init or argv."""
+    import pwd
+    with locked():
+        seed = read("seed.json")
+        cfg = seed["initial"]
+        check(str(ROOT) == seed["seedRoot"] and os.uname().nodename == cfg["dnsName"], "SEED_HOST")
+        verify_scripts(seed)
+        verify_completed_seed(seed, seed_identity(seed))
+        verify_clone(seed)
+        account = pwd.getpwnam(cfg["runnerAccount"])
+        directory = Path(cfg["paths"]["runner"])
+        trusted(directory.parent)
+        info = directory.lstat()
+        check(account.pw_uid > 0 and account.pw_shell == "/usr/sbin/nologin"
+              and account.pw_dir == str(directory) and stat.S_ISDIR(info.st_mode)
+              and info.st_uid == account.pw_uid and stat.S_IMODE(info.st_mode) == 0o700
+              and re.fullmatch(r"/[A-Za-z0-9_./@+-]+", str(directory)) and not any(directory.iterdir()),
+              "RUNNER_HOME")
+        trusted(archive)
+        check(archive.is_absolute() and archive.is_file() and str(archive).isprintable(), "RUNNER_ARCHIVE")
+        script = Path(cfg["paths"]["rootClone"]) / "scripts/bootstrap-runner.sh"
+        trusted(script)
+        body = script.read_bytes()
+        check(body == run("/usr/bin/git", "-C", cfg["paths"]["rootClone"], "cat-file", "blob",
+                          cfg["deployCommit"] + ":scripts/bootstrap-runner.sh"), "SEED_CLONE")
+        # A fresh mount namespace per job, including HOME, _diag and the checkout.
+        cmd = ["/usr/bin/systemd-run", "--quiet", "--wait", "--pipe", "--collect", "--expand-environment=no",
+               "--unit=" + cfg["runnerUnit"], "--uid=" + cfg["runnerAccount"],
+               "--working-directory=" + str(directory), "--property=LimitCORE=0",
+               "--property=PrivateTmp=yes", "--property=UMask=0077",
+               f"--property=TemporaryFileSystem={directory}:rw,noswap,mode=0700,uid={account.pw_uid}",
+               "/bin/bash", "-c", body.decode(), "bootstrap-runner",
+               *(cfg[k] for k in ("runnerAccount", "runnerRepository", "runnerUnit", "runnerName", "runnerLabel")),
+               str(directory), str(archive)]
+    subprocess.run(cmd, check=True, env=ENV, cwd="/", stdin=sys.stdin.buffer,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return {"status": "RUNNER_EXITED"}
+
+
+def main():
+    try:
+        check(sys.flags.isolated and os.geteuid() == 0, "SEED_ROOT")
+        os.umask(0o077)
+        if len(sys.argv) == 3 and sys.argv[1] == "runner":
+            print(canonical(start_runner(Path(sys.argv[2]))).decode())
+            return
+        mode, = sys.argv[1:]
+        check(mode in ("boot", "status", "apply"), "SEED_MODE")
+        raw = sys.stdin.buffer.read(16385) if mode == "apply" else b""
+        check(len(raw) <= 16384, "SEED_REVIEW")
+        print(canonical(execute(mode, raw)).decode())
+    except Exception as error:
+        code = str(error) if isinstance(error, Held) else "SEED_HELD"
+        sys.exit(json.dumps({"status": "HELD", "code": code, "field": "$"}))
+
+
+if __name__ == "__main__":
+    main()

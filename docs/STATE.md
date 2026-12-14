@@ -1,5 +1,107 @@
 # Stato corrente OUF
 
+## Sprint 05 · Integrazione congiunta A2 · 14 dicembre 2026
+
+Il ramo di integrazione parte da `origin/main` e comprende
+`sprint-05/task-76-flyway-locations` per UDP e
+`sprint-05/task-77a-semantic-rowmodel-r3` per Semantic (77a–77e).
+Si integra anche `sprint-04/task-09-promozione-a2` per il profilo
+di sito, il seed, la scelta del runner e la promozione A2 per operazione.
+Per Semantic vale la sequenza D-140 con il drain D-141 su V33.
+D-139 resta nel registro per tracciabilità. La posizione di riferimento
+rimane la 45. Le prove sono offline, senza interventi sul sito.
+Con chiavi duplicate, `initial` e `promotion` verificano il commit prima
+di delegare il diniego a `bootstrap.decode`. Il profilo completo mantiene
+i controlli del task 77. Restano da verificare gli hunk di installer e
+pipeline prima che il coordinatore aggiorni i riferimenti di `DEP_58LO_03`.
+
+## Sprint 05 · Task 77e · D-141
+
+Restare sulla 45. Il [drain R3](design/SEMANTIC_ROW_MODEL_SWITCHES.md#svuotamento-della-discovery-d-141)
+richiede V33 già applicata, timeout esplicito, grant operazioni e controllo
+aggiornato separato. Doppia prova prima dello stop e del rilascio del gate.
+La [ripresa per ruolo](design/SEMANTIC_ROW_MODEL_SWITCHES.md#ripresa-dello-stesso-ruolo)
+conserva il primo `BEGIN` anche se il polling o le verifiche prima dello
+stop si interrompono. Per #85 verificare la procedura urgente e l'attivazione `LEGACY`.
+Solo fixture offline. Restano integrazione, D-080 per A e B, review e D-072.
+
+## Sprint 05 · Task 77d · Semantic R3 D-140
+
+[Book in due passi](OUF_SEMANTIC_T2_RELEASE_ANY_ORIGIN.md#d-140) e
+[ruoli e frame ammessi](design/SEMANTIC_ROW_MODEL_SWITCHES.md).
+Si firma solo la posizione successiva. Dalla 45, A firma la 46 e cambia
+solo immagine. Se A fallisce, il ritorno 47 ripristina il CID #85 e chiude
+il percorso. Con A verificata, il custode può riassegnare la 47 ancora
+libera a B. B attiva tripla e mirror sulla stessa immagine. Solo in caso
+di ritorno da B si firma la 48 per riavviare il CID di A con ENV della 45.
+
+Review 77c/d · [Controlli prima dello stop](design/SEMANTIC_ROW_MODEL_SWITCHES.md#controlli-prima-dello-stop).
+Al terzo giro A2 e book usano l'elenco dei prerequisiti di ciascun ruolo
+nel verificatore comune. Prima dello stop A2 riconferma anche i byte
+dell'indice degli input e le impostazioni. Per B controlla manifest,
+chiusura di A e review complete di apply e firma dal run emittente
+fino all'ultimo retry, anche nella ripresa senza nuovo start.
+
+Prove offline. Nessun apply. Restare sulla 45 fino ai pin CI task 80,
+alle qualifiche incluse le due D-080 ora su V33, alla review Deploy e alle
+approvazioni D-072.
+
+## Sprint 05 · Task 76 · Flyway e row-model UDP
+
+Il [frammento UDP](../profiles/row-model/udp-module-release.json) vincola il candidato
+alle due directory del JAR e alla sequenza V47 → V48 → V49.
+Verificati offline il piano, il controllo dei checksum e il ritorno simulato.
+Le [regressioni della review](../tests/test_module_release_flyway.py) confermano
+il rifiuto degli alias JVM con virgolette interne e dei riferimenti a file di opzioni
+in ambiente e nel comando. Dopo il fallimento di `native` nel run 49161638429,
+il lettore segue i riferimenti locali dei manifest. La simulazione di `flyway.jar`
+con `lib/*.jar` elencati su più righe passa. La review si ferma prima del segnale
+se `extra.jar` aggiunge V50 in `db/lot`. Resta da confermare in CI l’esito di
+`native` per Semantic, Ingestion e UDP.
+Per il rilascio integrare il frammento nel profilo privato e verificare
+[storia e vista per replica](OUF_ROW_MODEL_PROFILES.md#flyway-per-il-candidato-udp).
+Nessuna migrazione eseguita sul sito.
+
+## Sprint 04 · Task 09 · Ordine dei dinieghi A2
+
+L'executor verifica il profilo completo prima dello stdin e valida la
+richiesta prima del lock operativo. Le prove locali sui dinieghi passano.
+Il task 09 ha fissato il riferimento `52c37abb` per i due script A2.
+Nell'integrazione `DEP_58LO_03` segnala scostamenti nell'installer
+rispetto a `52c37abb` e `15365bb6`, e in `tools/privileged_executor/pipeline.py`
+rispetto a `15365bb6`. L'executor coincide con `52c37abb`.
+Restano la review degli scostamenti e la CI Linux. Nessuna modifica al sito.
+
+## Sprint 05 · Task 79c · Semantic #88, D-140 e D-141
+
+Restare sulla 45. I [due dispatch D-080](PROCEDURE_RILASCIO.md#semantic-t2-d080-88-dispatch)
+sono pronti per la review. Il profilo 88a prova 46 e 47, con un secondo
+giro obbligatorio per il ritorno urgente a #85. Il profilo 88b prepara
+V32 con #85 e prova 48 e 49 con #88 e cambio dei provider. Batch acceso.
+La correzione della review 79c richiede replay e rifiuto durante DRAINING,
+fotografia delle impronte in ACTIVE prima dello svuotamento di #88 e tempi
+PostgreSQL nella ricevuta. I 48 test D-080 e i 4 test del rilascio Semantic
+sono passati in locale con dati sintetici. Mancano esecuzione hosted,
+ricevute firmate, confronto delle immagini, review Deploy e approvazioni D-072.
+Il caso D-139 sotto resta storico.
+
+## Sprint 05 · Task 79 · Ritorno 47 di Semantic (D-139)
+
+Restare sulla 45. Il [dispatch D-080](PROCEDURE_RILASCIO.md#semantic-t2--ritorno-47-d-139)
+49157174481 ha superato baseline #85 e candidato #87. Al ritorno su #85
+la readiness è UP, ma il replay identico della discovery riceve HTTP 409
+`SEM_DISCOVERY_IDEMPOTENCY_CONFLICT`. Semantic include nell'impronta il
+mirror OntoPiA, abilitato solo sul candidato nella fixture.
+
+Il confronto con Deploy 77b (registro di lavoro riservato) precisa il blocco della 47.
+Prima di ripetere la prova, verificare sulla 45 mirror, policy e batch
+effettivi. La 46 li conserva. Senza mirror #87 non valida il catalogo.
+Aggiungerlo solo sulla 46 riprodurrebbe il 409 con la policy predefinita.
+Se è già attivo, la sola tripla non cambia l'impronta. Anche la prova batch
+ereditata richiede un cambio estraneo a D-139. Mancano ricevuta firmata,
+verifica dell'immagine destinata alla 46, review Deploy e approvazioni D-072.
+Il risultato D-136 riguarda la coppia precedente. La riserva verso #81 è ritirata.
+
 ## Sprint 05 · Task 53 · Semantic T2 e D-136
 
 [Procedura di ritiro](OUF_SEMANTIC_T2_RELEASE_ANY_ORIGIN.md#ritirare-il-ritorno-precedente).

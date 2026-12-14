@@ -1,0 +1,33 @@
+{
+  "migration": {
+    "flyway": {
+      "effectiveDatasource": "profile-env",
+      "locations": "classpath:db/migration,classpath:db/lot",
+      "expectedTail": [
+        {
+          "version": "47"
+        },
+        {
+          "version": "48",
+          "checksum": 188485382
+        },
+        {
+          "version": "49",
+          "checksum": 989364107
+        }
+      ]
+    }
+  },
+  "envAllowlist": [
+    "SPRING_FLYWAY_LOCATIONS"
+  ],
+  "configDelta": {
+    "env": [
+      {
+        "name": "SPRING_FLYWAY_LOCATIONS",
+        "before": null,
+        "after": "classpath:db/migration,classpath:db/lot"
+      }
+    ]
+  }
+}

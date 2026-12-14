@@ -1,0 +1,151 @@
+diff --git a/scripts/predecessor-return/run.sh b/scripts/predecessor-return/run.sh
+--- a/scripts/predecessor-return/run.sh
++++ b/scripts/predecessor-return/run.sh
+@@ -8,5 +8,5 @@
+   exit 2
+ fi
+-[[ -d "$D080_TRACE_DIR" && -r "$D080_SLOT_SQL" ]]
++[[ -d "$D080_TRACE_DIR" ]]
+ trace="$D080_TRACE_DIR"
+ postgres_image="$2"
+@@ -137,113 +137,5 @@
+ }
+ 
+-create_app "$previous" "$old_id" -e OUF_SEM_REVIEW_BATCH_ENABLED=false
+-create_app "$candidate" "$new_id" -e OUF_SEM_REVIEW_BATCH_ENABLED=true
+-migrate "$tmp/old-sql" "$old_id"
+-old_history="$(history)"
+-[[ -n "$old_history" ]]
+-old_last_migration="$(tail -1 <<<"$old_history")"
+-[[ "$old_last_migration" == 29:V29__table_discovery_assessment.sql:*:true ]]
+-checkpoint migrate-v29 "" "$old_history"
+-exercise "$previous" "$old_id" baseline
+-docker stop "$previous" >/dev/null
+-[[ "$(history)" == "$old_history" ]]
+-checkpoint baseline "$previous" "$old_history"
+-docker exec -i -e PGPASSWORD=ci-only "$db" psql -XwAtq -h localhost -U semantic -d semantic \
+-  -v ON_ERROR_STOP=1 -f - < "$D080_SLOT_SQL" > "$trace/slot-v29.json"
+-checkpoint slot-v29 "" "$old_history"
+-
+-migrate "$tmp/new-sql" "$new_id"
+-new_history="$(history)"
+-[[ "$new_history" == "$old_history"* ]]
+-grep -Eq '^19:V19__adoption_description.sql:-?[0-9]+:true$' <<<"$new_history"
+-grep -Eq '^20:V20__structured_datatypes.sql:-?[0-9]+:true$' <<<"$new_history"
+-grep -Eq '^21:V21__published_component_vocabulary.sql:-?[0-9]+:true$' <<<"$new_history"
+-grep -Eq '^22:V22__published_value_maps.sql:-?[0-9]+:true$' <<<"$new_history"
+-grep -Eq '^23:V23__published_batch_terms.sql:-?[0-9]+:true$' <<<"$new_history"
+-grep -Eq '^24:V24__discovery_traffic\.sql:-?[0-9]+:true$' <<<"$new_history"
+-grep -Eq '^25:V25__discovery_candidate_pages\.sql:-?[0-9]+:true$' <<<"$new_history"
+-grep -Eq '^26:V26__semantic_review_batch\.sql:-?[0-9]+:true$' <<<"$new_history"
+-grep -Eq '^27:V27__discovery_provider_slots\.sql:-?[0-9]+:true$' <<<"$new_history"
+-grep -Eq '^28:V28__governed_discovery_recovery\.sql:-?[0-9]+:true$' <<<"$new_history"
+-grep -Eq '^29:V29__table_discovery_assessment\.sql:-?[0-9]+:true$' <<<"$new_history" || {
+-  echo "::error::Flyway history is missing a successful V29 table discovery assessment migration with a checksum"
+-  exit 1
+-}
+-grep -Eq '^30:V30__row_model_catalog_outbox\.sql:-?[0-9]+:true$' <<<"$new_history"
+-grep -Eq '^31:V31__row_model_proofs_and_recovery\.sql:-?[0-9]+:true$' <<<"$new_history"
+-grep -Eq '^32:V32__row_model_csv_checkpoint\.sql:-?[0-9]+:true$' <<<"$new_history"
+-actual_versions="$(cut -d: -f1 <<<"$new_history" | paste -sd,)"
+-expected_versions="$(seq -s, 1 32)"
+-[[ "$actual_versions" == "$expected_versions" ]] || {
+-  echo "::error::Expected Flyway SQL versions $expected_versions, found $actual_versions"
+-  exit 1
+-}
+-checkpoint migrate-v32 "" "$new_history"
+-exercise "$candidate" "$new_id" candidate
+-[[ "$(sql 'select count(*) from ouf_sem.row_model_catalog_outbox')" == 0 ]]
+-# No callbacks. Retain the identity and finite budget of a paused notification across predecessor return.
+-catalog_checkpoint="$(sql "insert into ouf_sem.row_model_catalog_outbox
+-  (tenant_id,epoch,event_id,catalog_version,publication_set_id,catalog_hash,generation,
+-   destination_hash,state,attempts,deadline,next_at)
+-  values(gen_random_uuid()::text,2,gen_random_uuid(),'fixture',gen_random_uuid(),'sha256:'||repeat('a',64),
+-         repeat('b',64),repeat('c',64),'READY',3,now()+interval '1 hour',now()+interval '5 minutes')
+-  returning event_id::text")"
+-catalog_state() { sql "select to_jsonb(o) from ouf_sem.row_model_catalog_outbox o where event_id='$catalog_checkpoint'"; }
+-candidate_classes="$tmp/new-sql"
+-"$JAVA_HOME_21_X64/bin/javac" -proc:none -cp "$candidate_classes/classes:$candidate_classes/lib/*" \
+-  -d "$candidate_classes/classes" "$here/RowModelCandidate.java"
+-docker run --rm "${shared[@]}" -v "$candidate_classes:/migration:ro" \
+-  -v "$root/contracts/ouf.row-model.v2:/vectors:ro" \
+-  "${test_db[@]}" \
+-  --entrypoint java "$new_id" -cp '/migration/classes:/migration/lib/*' \
+-  it.comune.trieste.ouf.semantic.application.RowModelCandidate /vectors
+-proof_state() { sql "select to_jsonb(p) from ouf_sem.row_model_codelist_proof p"; }
+-csv_state() {
+-  sql "select to_jsonb(c) from ouf_sem.row_model_csv_checkpoint c
+-    where c.scope_hash='denied' and c.state='BLOCKED' and c.attempt=1
+-      and not exists(select 1 from ouf_sem.row_model_csv_page)
+-      and not exists(select 1 from ouf_sem.row_model_csv_checkpoint where state in ('READING','PAUSED'))"
+-}
+-[[ "$(sql 'select count(*) from ouf_sem.row_model_codelist_proof')" == 1 ]]
+-note "Candidate wrote a deduplicated V31 proof, resumed and drained V32, preserved a blocked scope."
+-csv_before="$(csv_state)"
+-[[ -n "$csv_before" ]]
+-proof_before="$(proof_state)"
+-[[ -n "$proof_before" ]]
+-catalog_before="$(catalog_state)"
+-[[ -n "$catalog_before" ]]
+-retry_after_request="$(docker exec "$fixture" node -p "require('/state/retry-after.json').requestId")"
+-[[ "$retry_after_request" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]
+-retry_after_checkpoint="$(exhausted_retry_after)"
+-[[ -n "$retry_after_checkpoint" ]] || { echo "::error::V28 did not persist the exhausted Retry-After hold"; exit 1; }
+-[[ "$(sql "select string_agg(state,',' order by state) from ouf_sem.review_batch")" == COLLECTING,DECIDED,UNDER_REVIEW ]]
+-docker stop "$candidate" >/dev/null
+-[[ "$(history)" == "$new_history" ]]
+-
+-row_model() {
+-  local catalog proof csv
+-  catalog="$(catalog_state)"
+-  proof="$(proof_state)"
+-  csv="$(csv_state)"
+-  [[ -n "$catalog" && -n "$proof" && -n "$csv" ]]
+-  printf '{"catalog":"%s","proof":"%s","csv":"%s"}\n' \
+-    "$(sha256sum <<<"$catalog" | cut -d' ' -f1)" \
+-    "$(sha256sum <<<"$proof" | cut -d' ' -f1)" \
+-    "$(sha256sum <<<"$csv" | cut -d' ' -f1)"
+-}
+-checkpoint candidate "$candidate" "$new_history"
+-row_model > "$trace/candidate.row-model.json"
+-printf '%s\n' "$retry_after_checkpoint" > "$trace/candidate.incident.json"
+-
+-# Restart the same container. No migration, clean, snapshot restore or SQL repair.
+-exercise "$previous" "$old_id" return "${old_last_migration%%:*}"
+-[[ "$(csv_state)" == "$csv_before" ]]
+-[[ "$(proof_state)" == "$proof_before" ]]
+-[[ "$(catalog_state)" == "$catalog_before" ]]
+-[[ "$(history)" == "$new_history" && "$(db_identity)" == "$database" ]]
+-[[ "$(exhausted_retry_after)" == "$retry_after_checkpoint" ]] || {
+-  echo "::error::The exhausted Retry-After hold changed after predecessor return"
+-  exit 1
+-}
++source "$here/switch.sh"
+ [[ "$(sql "select count(*) from ouf_sem.approval_challenge where created_by_subject='agent'")" == 10 ]]
+ [[ "$(sql "select count(*) from ouf_sem.semantic_artifact a join ouf_sem.artifact_active_revision r using (artifact_id) where a.artifact_type='VALUE_MAP'")" == 1 ]]
+@@ -256,6 +148,2 @@
+   where a.local_name='POIState' and r.lifecycle_status='UNDER_REVIEW'
+     and t.kind='LOCAL' and t.term=convert_to('poistate','UTF8')")" == 1 ]]
+-checkpoint return "$previous" "$new_history"
+-row_model > "$trace/return.row-model.json"
+-exhausted_retry_after > "$trace/return.incident.json"
+-note "D-080 passed through $(tail -1 <<<"$new_history") with three adoptions, four native publications, ten review challenges including three batch rows, and the same exhausted Retry-After hold."
+diff --git a/scripts/predecessor-return/images.py b/scripts/predecessor-return/images.py
+--- a/scripts/predecessor-return/images.py
++++ b/scripts/predecessor-return/images.py
+@@ -54,6 +54,13 @@
+         verify_deployed_image(archive, deployed_image, image)
+     subprocess.run(["docker", "load", "-i", archive], check=True, stdout=sys.stderr)
+-    image = output("docker", "image", "inspect", manifest["imageTag"], "--format", "{{.Id}}")
+-    require(image in facts["verifiedImageIds"], "Docker loaded another image")
++    # Resolve only the IDs proven by the ZIP, never a mutable tag.
++    for ident in (facts["deployedManifestDigest"], facts["imageId"]):
++        found = subprocess.run(["docker", "image", "inspect", "--format", "{{.Id}}", ident],
++                               capture_output=True, text=True)
++        if found.returncode == 0 and found.stdout.strip() == ident:
++            image = ident
++            break
++    else:
++        raise SystemExit("Neither verified Docker identity was loaded")
+     label = output("docker", "image", "inspect", image, "--format",
+                    '{{index .Config.Labels "org.opencontainers.image.revision"}}')

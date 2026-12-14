@@ -1,0 +1,281 @@
+# Semantic R3 in due passi · D-140 e D-141
+
+Sprint 05 · task 77e · 14 dicembre 2026
+
+D-140 sostituisce D-139. La prova D-080 con #87 ha prodotto un 409 perché
+l’impronta delle richieste includeva i provider configurati. Al task 80
+è affidata la correzione dell’idempotenza. Il primo passo cambia l’immagine mantenendo i
+provider. Il secondo abilita il modello e il mirror sulla stessa immagine.
+Il [book operativo](../OUF_SEMANTIC_T2_RELEASE_ANY_ORIGIN.md#d-140) descrive
+qualifiche, pin e custodia. Il progetto iniziale è conservato in Git a `2ae0c27b`.
+
+## Frame ammessi
+
+| Ruolo | Sequenza dalla 45 | Immagine | ENV rispetto alla 45 | CID |
+|---|---|---|---|---|
+| Origine | 45 | #85 | 000, mirror spento | origine |
+| `forward-A` | 46 | artefatto CI task 80 | identica, incluse le chiavi assenti | nuovo |
+| `return-A-to-85` | 47 se A fallisce | #85 | identica | della 45 |
+| `forward-B` | 47 se A è verificata | stesso artefatto di A | 111, mirror acceso con snapshot e pin | nuovo |
+| `return-B-to-A` | 48 se B fallisce | stesso artefatto di A | identica, mirror spento | della 46 |
+
+### Continuità R3
+
+R3 firma solo `N+1` con `supersedes` uguale all’hash dell’ultima voce
+firmata `N`. Ogni coppia di book descrive un’andata e un ritorno possibile.
+Il ritorno si firma solo quando serve e chiude il percorso. Dopo la firma
+di A, la posizione successiva può avere un solo ruolo. Se A è verificata
+il custode ritira il ritorno A e assegna a B la posizione ancora libera.
+Una 47 già firmata impedisce questo passaggio. Nessuna voce intermedia.
+
+Il profilo A2 espone `rowRoles` per ogni coppia. Il sito impegna gli stessi
+ruoli in `rowModel.roles` e la selezione vincola `role` alla direzione.
+I numeri si ricavano dalla testa firmata. L’immagine e il delta consentito
+dipendono dal ruolo. Solo il ritorno A può riavviare #85.
+
+## Svuotamento della discovery (D-141)
+
+La generazione PostgreSQL `g` è indipendente dalla sequenza R3. Il cambio
+è autorizzato per ruolo. La ripresa dei job è ammessa solo a configurazione
+stabile. Prima del rilascio qualificare i due D-080 e la procedura di
+[ritorno urgente](#ritorno-urgente-a-85) su DB popolato. Restare sulla 45
+fino alle prove di integrazione, alla nuova review e alle approvazioni D-072.
+
+| Ruolo | Primo GET | Secondo GET | Target SQL |
+|---|---|---|---|
+| forward-A | controllo aggiornato per #85 | controllo A | digest A |
+| return-A-to-85 | A | controllo aggiornato per #85 | `LEGACY` |
+| forward-B | A | controllo B | digest B |
+| return-B-to-A | B | controllo A | digest A |
+
+Il GET descrive il digest **locale** dell'istanza interrogata. #85 non ha
+l'endpoint. Per A i due controlli hanno il digest qualificato di A. In B
+il digest sorgente coincide con quello di A e differisce dal digest B.
+Per ciascun lato predisporre un accesso HTTPS alle sole operazioni sullo
+stesso DB, senza bilanciamento fra configurazioni. Le repliche di controllo
+hanno `ouf.semantic.discovery-worker.enabled=false`, senza ingressi applicativi.
+Devono essere già disponibili al rispettivo GET. A2 avvia il CID entrante
+al gate R3. In `GATE_WAITING` la shell PID 1 attende USR1 e la JVM è ferma.
+Il GET di controllo passa per la replica separata. Il sito qualifica questo
+instradamento, il digest effettivo con gli stessi materiali e l'isolamento.
+
+### Prerequisiti
+
+* Applicare prima V33 nella finestra DBA autorizzata. Smaltire il lavoro
+  eseguibile di #85 e fermare i suoi ingressi prima dell'upgrade. Se resta
+  lavoro storico V33 registra `ACTIVE/LEGACY`. A base quieta il servizio
+  aggiornato inizializza la generazione zero. Predisporre il poller aggiornato
+  per la manutenzione storica senza sovrapporre worker di due versioni.
+  Nessun avvio di #85 con un digest attivo diverso da `LEGACY`.
+* `nextSuccessorImage.predecessorMigrations` contiene l'inventario già
+  applicato fino a `V33__discovery_frame.sql`, identico al manifest CI.
+  Solo il JAR #85 ha il prefisso V32. A2 verifica OID, storico completo,
+  checksum Flyway e SHA-256, e rilegge il JAR entrante al gate in andata.
+  Non applicare SQL pendente durante il cambio e non retrocedere lo schema.
+* Il [profilo SQL A2](../OUF_PRIVILEGED_PIPELINE.md) usa
+  `semanticDatabase.user` (esempio documentato `ouf_semantic`),
+  `postgresCid`, `socket`, `database` e schema `ouf_sem`. Verificare con
+  il proprietario l'identità nominativa e i diritti effettivi. V33 revoca
+  `EXECUTE` a PUBLIC. Le funzioni usano i diritti dell'invocante.
+  A2 riusa `semantic_database.Database` e psql sul socket locale, in
+  READ COMMITTED, con guardia prima del commit. Il lettore `queue.role`
+  resta in sola lettura. Nessun grant implicito.
+* Impegnare lo stesso oggetto `discoveryDrain` in `rowModel` del sito,
+  `qualification.json` e `semantic` del profilo generato. Sono obbligatori
+  `maxSeconds` (intero positivo PostgreSQL, senza default), `operationsTenant`,
+  `capability` uguale a `ouf.semantic.discovery.operations.read`,
+  `sourceHost` e `targetHost` (nomi DNS HTTPS), `sourceDigest` e
+  `targetDigest` (SHA-256 delle configurazioni discovery, distinti dai
+  digest Docker), `v33Sha256` e `v33Checksum` (CRC32 Flyway con segno).
+  In ritorno si invertono i lati. Il profilo fissa il tenant configurato
+  da Semantic. Il gestore dei grant espone in custodia privata root 0600
+  `operations-token.json` con `tenant`, `capability` e `accessToken` corrente.
+  Escluderlo da consegna, prove e report. Semantic verifica il principal
+  e la capability. Un diniego, redirect, errore TLS o risposta non valida
+  chiude il passaggio.
+
+### Transizioni A2 e ricevute
+
+1. Il piano espone l'inventario uscente. Con `queue=empty` il revisore
+   autorizza il passaggio solo a coda svuotata. Apply ricontrolla lo stesso
+   inventario prima del drain. Il [controllore](../../tools/privileged_executor/semantic_discovery_drain.py)
+   legge `GET /api/semantic/v1/operations/discovery/drain` senza cache.
+   Da `ACTIVE` registra `discovery-begin.claim` e invoca
+   `ouf_sem.begin_discovery_drain(g,maxSeconds,decision)`. La decisione
+   è il digest del piano approvato. PostgreSQL congela i produttori.
+2. Durante `DRAINING` lasciare operativo il poller uscente. Solo PostgreSQL
+   certifica quiete e scadenza. Rispettare lease, attese e budget originali.
+   Alla prima risposta `DRAINED` registrare generazione, digest, istante Unix
+   in ns, urgenza, decisione, run, sito e ruolo in `discovery-outgoing` e in
+   `drained-<ruolo>.json` nella custodia del book. A2 riconferma la coda
+   vuota, lo storico e le prove prima dello stop. Il book richiede la
+   ricevuta per issue e upgrade. La preparazione precede il drain.
+3. Fermare la coorte e il peer, conservare il CID e avviare il successore
+   al gate. Lo stage impegna il digest della ricevuta. Dopo firma, upgrade
+   e start R3, verificare ancora database, coda vuota e ingress. Prima
+   del segnale richiedere al controllo entrante `DRAINED`, medesimi
+   `g` e `urgent`, digest locale atteso. `discovery-activate.claim`
+   collega la seconda lettura alla prima. Sotto lock controllare anche
+   l'evento BEGIN e invocare `ouf_sem.activate_discovery_frame(g,target,decision)`.
+   Solo `true` e commit confermato producono `discovery-activate.receipt`
+   e consentono USR1. La generazione attiva diventa `g+1`.
+   Se l'andata si è fermata al gate prima dell'attivazione, il ritorno
+   verifica il `DRAINED` ancora in vigore contro la ricevuta dell'andata.
+   Conserva il riferimento BEGIN e usa la nuova decisione per l'attivazione.
+   Non apre un secondo drain sulla stessa generazione.
+4. Su esito incerto conservare claim e parziali. Riconciliare
+   `discovery_frame_event`, stato e journal prima di decidere.
+   Non reiterare comandi né prolungare il termine. Una generazione diversa
+   produce `discovery-generation-drift` e blocca il segnale. Identificare
+   il proprietario della generazione osservata prima di qualsiasi ritorno.
+   Una scadenza locale senza conferma DB non autorizza il ritorno urgente.
+
+### Ripresa dello stesso ruolo
+
+Il piano impegna il sito con `rowSiteSha256`. Nel journal A2 conservare
+insieme ai run i marcatori `discovery-<sha256 del sito>-<ruolo>-` con
+suffissi `begin`, `failed` e `stopped`. Il numero di run permette di trovare
+la prova. La decisione del drain resta il digest del piano che ha aperto
+la generazione. Ogni nuovo apply richiede la propria review.
+
+| Stato registrato | Verifica e passo ammesso |
+|---|---|
+| `NOT_STARTED` | Su `ACTIVE` aprire una sola volta. Per il ritorno prima dell’attivazione verificare invece lo stop dell’andata e il suo `BEGIN` ancora valido. |
+| `BEGUN` | Verificare claim, ricevuta, piano originale ed evento SQL. Continuare il polling entro il termine originario o acquisire l’esito DB già osservabile. Un claim incerto blocca la ripresa. |
+| `DRAIN_FAILED` | Conservare la prima osservazione. Solo il ritorno a #85 può passare a `DRAINED` con urgenza e riconciliazione verificata. |
+| `DRAINED` | Rileggere il controllo uscente e il frame SQL con la stessa generazione, digest, decisione ed eventi. Conservare la prima ricevuta del book e registrare la nuova osservazione nel run corrente. |
+| `STOPPED` | Dopo la verifica di quiescenza e coorte ferma riprendere dal percorso R3 successivo allo stop. Nessun altro drain del ruolo. |
+
+Se fallisce una verifica prima dello stop, ripianificare a parità di sito,
+ruolo e generazione. Se il proprietario era già pubblicato, A2 verifica
+anche che lo stop non sia stato inviato o sia documentato senza effetti.
+Il digest della prova di stop senza effetto include le evidenze del drain.
+Una coppia di claim e ricevuta incompleta o incoerente blocca il riuso.
+
+### Ritorno urgente a #85
+
+Seguire anche la sezione «Ritorno urgente 47 → #85» di
+`ouf-semantic-registry/docs/DISCOVERY_RECOVERY.md` (PR #88).
+
+1. `DRAIN_FAILED` produce `discovery-failed` nel run e blocca il passaggio.
+   Confermare scadenza DB e generazione originale, mantenere chiusi i
+   produttori, fermare e verificare tutte le repliche di lavoro anche
+   in caso di partizione. Una lease scaduta è insufficiente. Ottenere
+   decisione HUMAN e prova di arresto. Per gli altri ruoli sospendere
+   il cambio e riconciliare nel frame di origine senza cambiare la
+   destinazione autorizzata o riaprire un ritorno ritirato.
+2. Per il drain fallito prima dello stop di `return-A-to-85`, custodire
+   `urgent-return.json` con `failedRun` (stringa) e `stopProofSha256`
+   della decisione e prova di arresto. `failedRun` indica il run che ha
+   osservato il fallimento, anche quando il commit di `BEGIN` appartiene
+   a un run precedente. Calcolare `ref` come SHA-256 del
+   JSON canonico A2 con `failure` uguale al documento `discovery-failed`
+   e `stopProofSha256` uguale al pin. Il DBA con l'identità governata
+   esegue una sola volta `select ouf_sem.authorize_discovery_return(g,ref)`
+   in READ COMMITTED. Esigere true, commit ed evento URGENT.
+3. Riavviare solo il poller aggiornato dello stesso frame, isolato dagli
+   ingressi. Attendere la riconciliazione V27 senza claim o invii.
+   Conservare token, tentativi, checkpoint, contatori, incidenti V28
+   e prove terminali. Vietati reset, cancellazioni, ripristini e modifiche
+   manuali. Verificare impronta storica e assenza di job selezionabili
+   dalle firme di claim di #85.
+4. Solo con `DRAINED` e `urgent=true` avviare un nuovo ritorno approvato.
+   A2 verifica fallimento, generazione, sito, digest ed evento URGENT e
+   salva `discovery-urgent`. Fermare il poller al passaggio di stop.
+   Restano obbligatori seconda prova e attivazione `LEGACY` prima di #85.
+   Se la quiete viene meno **dopo** lo stop, tenere il gate chiuso,
+   conservare la testa firmata e riconciliare con l'owner. Non rifirmare
+   la posizione né simulare una nuova prima prova.
+
+### Controlli prima dello stop
+
+A2 e book chiamano [`verify_row_transition`](../../tools/privileged_executor/semantic_t2_install_books.py)
+per i quattro ruoli. A2 passa il sito e i vincoli del profilo installato al
+piano e di nuovo in apply, dopo la lettura della coda e prima di pubblicare
+i puntatori e fermare il predecessore. Il book esegue il controllo in
+`prepare` e a ogni plan e apply di `issue` e `upgrade`. Solo `prepare` crea
+`origin.json`. Le altre chiamate ne confrontano i byte. Un ritorno prima
+dell’emissione lascia invariata la testa firmata. Dopo l’emissione richiede
+la posizione successiva.
+
+L'elenco `row_prerequisites` dichiara le prove per ruolo. Il verificatore
+rifiuta letture fuori elenco e controlla la copertura al termine. Per ogni
+ruolo rilegge sito, autorizzazione di base, indice `baseInputs`, impostazioni
+`settings`, qualifica e, dopo `prepare`, `origin.json`. A2 confronta anche
+il pin dell'indice con il ritiro installato. Lo SHA-256 copre i byte esatti
+di `inputs.json`, compreso un eventuale LF finale. L'indice deve contenere
+i binding dei file e delle sorgenti richiesti dal book. Le impostazioni
+devono indicare la stessa radice d'installazione di A2.
+
+Il lettore comune verifica proprietario e gruppo root, link unico e
+identità del file prima e dopo la lettura. Richiede modo `0600` per le prove
+private. Per `settings` vale il contratto degli input pubblici R3 che vieta
+la scrittura a gruppo e altri. Il limite è 128 KiB per ciascuna prova del
+journal e per `origin.json`, 8 MiB per gli input del book, la qualifica e
+il manifest. Ogni ruolo verifica `qualification.json` contro
+`qualificationSha256`. Entrambi i ruoli di B richiedono anche i byte del
+manifest e il legame della qualifica con il mirror.
+
+Per `forward-A`, A2 controlla anche `completed-forward` e la chiusura
+dell'origine nel proprio stato locale. Il ritorno a #85 conserva il pin
+degli input senza richiedere quel puntatore corrente.
+
+Per `forward-B`, il puntatore corrente deve identificare la chiusura di A
+vincolata dal sito. Per `return-B-to-A` il puntatore può essere già passato
+a B. In entrambi i casi A2 e il book rileggono la chiusura di A, il risultato,
+la catena dei retry e le prove dell’emissione. La richiesta `sign` deve essere
+di andata e appartenere al run emittente. Il suo intent deve coincidere con
+quello del piano approvato in apply, cui rimanda anche lo stage. La
+`issue.claim` lega quello stage al digest dell’emissione. Un retry dello
+start può chiudere il percorso in un run diverso senza trasferire la firma.
+
+Anche quando `forward-stage` indica già il run di chiusura, il controllo
+parte dal run emittente indicato da `committedFrom`. Ogni `start-retry.claim`
+lega il piano del figlio a `start.reconciliation`. Si verificano anche le
+review e lo stage del figlio. Sul run emittente e su ciascuna ripresa,
+`sign.review` e `apply.review` devono contenere esattamente `request` e
+`review`. La richiesta completa vincola anche commit, release e coda.
+Il digest di approvazione deve avere 64 cifre esadecimali minuscole e
+valore diverso da zero. La verifica offline ne controlla il formato.
+Una ripresa dopo firma senza nuovo start
+conserva gli effetti del run indicato da `effectRun` o, se assente, del
+run emittente. In quel caso si verificano tutti i retry fino a quel run.
+
+## Delta di configurazione
+
+Solo per l’andata B il sito privato e il profilo A2 impegnano `ontopia`.
+Le chiavi presenti si sostituiscono in posizione. Le assenti si aggiungono
+nell’ordine seguente.
+
+| Variabile | Valore in B |
+|---|---|
+| `OUF_SEM_ROW_MODEL_ENABLED` | `true` |
+| `OUF_SEM_ROW_MODEL_REMOTE_ENABLED` | `true` |
+| `OUF_SEM_ROW_MODEL_V2_ENABLED` | `true` |
+| `OUF_ONTOPIA_MIRROR_ENABLED` | `true` |
+| `OUF_ONTOPIA_SNAPSHOT_DIRECTORY` | `ontopia.snapshotDirectory` assoluta e qualificata |
+| `OUF_ONTOPIA_MANIFEST_SHA256` | `ontopia.manifestSha256` verificato sui byte custoditi |
+
+La configurazione spenta accetta assenza qualificata o `false` letterale
+per i quattro interruttori. Preservare l’eventuale directory e pin storici
+nel frame spento. Nessun cambio della policy di discovery. Sono ammessi il
+default verificato o `MIRROR_THEN_NATIONAL` esplicito. `NATIONAL_ONLY`,
+alias concorrenti, duplicati, default immagine che aggiungono variabili,
+argomenti Java esterni e override Spring non qualificati bloccano la prova.
+Batch, worker, Schema.gov, catalogo, release, IAM, mount e rete rimangono
+invariati. Se un materiale richiede altri delta, fermarsi.
+
+## Verifiche
+
+1. Il trasporto e A2 confrontano il pin CI completo col branch del task 80.
+   Il secondo passo riusa identici immagine, archivio, inventario V33 e pin.
+2. Il generatore e l’installer verificano le prove di ritiro, il render dei
+   wrapper e i digest di qualifica. B richiede `completed-forward` di A,
+   sonda C superata, readiness, ingress, worker, claim e review di firma.
+   Il book parte direttamente dall’autorizzazione e dagli input di A.
+3. Il book confronta il frame vivo con l’origine firmata e calcola il target.
+   A2 ripete il calcolo prima e dopo l’ammissione. Si proietta solo l’alias
+   breve generato da Docker. Il profilo firmato include l’allocazione effettiva.
+4. Al ritorno si ricompone l’andata firmata, poi si riavvia esattamente il CID
+   conservato. Verificare anche la storia V33, la coda e il puntatore finale.
+   Le prove offline non attestano né D-080 né l’esercizio.

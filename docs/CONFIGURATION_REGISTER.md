@@ -1,5 +1,56 @@
 # Registro della configurazione dell'host
 
+## Seed VM A5
+
+Il [seed per host](OUF_A5_REBUILD_HYPERV.md#seed-di-un-host-da-inventario) integra la sezione A2 iniziale. Conservare le catture private cifrate secondo D-066 con chiavi separate. Nessuna modifica SQL.
+
+| Tipo e responsabile | Contenuto e segreti | Cattura | Ripristino e prova |
+|---|---|---|---|
+| Profilo e binding di avvio · custode A5 | Contesto privato, pin di profilo, immagine e archivi, capacità, switch, DHCP, DNS, accesso, ambiente e pubbliche. Nessun segreto. | Conservare byte approvati, digest indipendenti, inventario e sorgenti al commit. | Riconvalidare l'intero lotto e le autorizzazioni. Ripetere offline con nuova identità NoCloud, confrontare digest e rifiutare immagine difforme. |
+| Workspace VM e accesso · custode del banco | Ricevuta A5, ISO e cache cloud-init private senza segreti nel percorso installer. Il disco guest contiene chiavi host segrete. Le private del custode e di firma restano esterne. | Conservare ricevuta e pin del seed. Escludere ISO, disco grezzo, chiavi private e materiale di registrazione. Gestire l'accesso tramite il custode delle chiavi. | Rigenerare da immagine verificata con ACL ristrette. Verificare nuova chiave host per canale indipendente, porta SSH, IP, DNS, orologio ed esito cloud-init. |
+| Binding di sistema · root del guest | Drop-in SSH, versioni pacchetti, unità e binari Docker e containerd, clone root, account e percorsi di 06/08. Configurazione senza segreti. | Censire versioni, commit, file, proprietari e modi. Escludere cache e credenziali runner. | Preparare su VM nuova, rileggere daemon, blob, UID e modi. Provare diniego per pin, tool o clone errati. |
+| Journal e prove · custode del seed | In `seedRoot` configurazione, script, profilo iniziale, riserva, piano nativo, interfaccia di provisioning e impronte degli script nella correlazione firmata, intento e rilettura. Nessun segreto. | A processo fermo acquisire anche parziali, firma, digest e modi in un insieme coerente con le evidenze 06. | In isolamento confrontare i blob al commit approvato, interfaccia, bridge Docker, generazione, catena e firma. Provare il blocco con script difforme e l'esito incerto con ricevuta finale troncata. Non trasferire approvazioni tra VM. |
+| Binding della review A2 · custode root | In `paths.journal` documento `ouf.a2-initial-review.v1` per digest, job e riferimento alla prova, intento e risultato nativi di 06. In `/opt/ouf-a2/a2-initial-00000001.closed.json` numero del tentativo e digest del risultato. Nessun segreto. | Acquisire insieme alla prova firmata i documenti originali del primo tentativo e la chiusura esterna al journal. Conservare anche i parziali. | Ripristinare in isolamento con file regolari 0600 e directory 0700. Confrontare piano, tempi, digest, job, review e rilettura. Provare il rifiuto di sovrascrittura e riuso. Verificare che un risultato o una chiusura assenti o difformi diano `SEED_UNCERTAIN` anche alla ripresa. |
+
+Prove sintetiche in `tests/test_installer_seed.py` e `tests/test_capture_a5_hyperv.py`. Verifica di custodia sul banco da collegare a PET-authorization-033.
+
+## Promozione A2 per operazione
+
+Per la [promozione 09](OUF_PRIVILEGED_PIPELINE.md#promozione-di-a2-per-operazione)
+sospendere dispatch e pubblicazioni, catturare insieme la base 06 e
+le generazioni successive, inclusi i parziali. Conservare byte originali,
+modi, proprietari e impronte in custodia privata cifrata D-066. Verificare
+la testa rispetto alla cattura esterna per escludere un arretramento
+simultaneo di journal e manifesti. Nessun nuovo archivio SQL.
+
+| Tipo e responsabile | Contenuto e segreti | Cattura | Ripristino e prova |
+|---|---|---|---|
+| Codice e binding di dispatch · root dell'host | Entrypoint di 06 con percorso della regola, blob di bootstrap e promozione al commit fissato, separazione dal profilo completo. Nessun segreto. | Acquisire clone con oggetti Git, manifesto originale e file di 06. | Ristabilire lo stesso clone e i quattro file con la custodia di 06. Verificare il rifiuto con regola alterata e il blocco della sostituzione con l'installer completo. |
+| Profilo normalizzato e osservazioni · custode del sito e A2 produttore | Nel journal, `a2-site.json`, `a2-fact-*` e `a2-proof-*`. Riferimenti, identità, job, scadenze, impronte e ricevute di rilettura `ouf.a2-readback.v1` prive di segreti. | Catturare per host le versioni correnti e precedenti, insieme a prove di provenienza, firme e journal del produttore. | Ripristinare gli originali root 0600, verificare firme, profilo, digest e runner alla fonte. Riconciliare operazione, soggetto, esito, CID e impronta del frame. Rinnovare i fatti scaduti con nuova review. Provare il diniego per scambio o perdita della ricevuta, CID mutato, runner DB errato e scadenza durante la lettura. |
+| Mandati e review · custode della pipeline | `a2-mandate-*` e `a2-review-*` root 0600, ambito, intervallo, decisione, digest e riferimenti ai job. Nessun segreto. | Conservare ogni versione con evidenza esterna di approvazione e revoca. | Riconciliare prima le revoche correnti, ripristinare solo le autorizzazioni ancora valide. Provare il diniego per scadenza, revoca, riuso del job e digest diverso. |
+| Journal e manifesti · root A2 dell'host | Coppie `a2-promotion-*` nel journal e `a2-capabilities-*` nella radice A2. File 0600 immutabili, intenti, esiti e impronte concatenate. Nessun segreto. | Acquisire tutti i progressivi e una copia indipendente delle chiusure, senza modificare inbox e dati dei moduli. | In isolamento ripristinare le due serie della medesima generazione. Rileggere la catena dal seed. Verificare `UNCHANGED` senza scritture, diniego su coda persa o troncata e conservazione della generazione precedente. |
+
+`tests/test_a2_promotion.py` e `tests/test_privileged_executor_install.py`
+provano localmente rilettura e dinieghi. Il ripristino su host resta da provare.
+
+## Bootstrap A2 iniziale
+
+Per il [primo avvio](OUF_PRIVILEGED_PIPELINE.md#primo-avvio-di-un-host-senza-predecessori)
+il custode conserva le catture nel contesto privato dell'installazione.
+Il passo 06 non introduce un archivio applicativo né modifica dati SQL.
+
+| Tipo e responsabile | Contenuto e segreti | Cattura | Ripristino e prova |
+|---|---|---|---|
+| Configurazione e provenienza · custode del seed | Profilo iniziale, riferimenti seed e A2, identità host e runner, clone e pin C4. Nessun segreto. | Conservare profilo canonico, distinta, fatti e commit approvati con impronte e modi. | Ricostruire il clone root e rigenerare il profilo 0600 per host. Confrontare i digest e provare il rifiuto di host, UID o commit diversi. |
+| Binding locali · custode host e runner | Directory runner e inbox del runner, journal di root. Il binding non contiene segreti. Contenuti esclusi dalla cattura di 06. | Registrare percorsi, proprietari e modi. Conservare separatamente dati e ricevute con i rispettivi owner, senza acquisire materiale di registrazione. | Ripristinare gli stessi binding disgiunti 0700, riconciliare il journal in custodia e verificare il diniego con directory scrivibile da terzi. |
+| Eseguibile, lock e delega sudoers · root dell'host | Entrypoint autonomo 0755, lock 0600, profilo installato 0600 nella radice 0700 e regola 0440. Nessun segreto. | Conservare manifesto, blob Git e impronte con modi. Il lock in uso non è trasferibile. | A dispatch sospesi rigenerare su radice vuota con nuova review, validare sudoers e rileggere. Verificare che un secondo piano non sostituisca file e che una pubblicazione interrotta non abiliti nuovi privilegi. |
+| Evidenza di review · custode del seed | File root 0600 `a2-review-<planSha256>.json` nel journal privato, decisione, host, commit, digest, riferimento alla review e job operativo. Nessun segreto. | Conservare in privato i byte canonici e la prova esterna di approvazione con hash indipendenti. | Ristabilire la custodia root e verificare la provenienza prima dell'uso. Provare il diniego per review mancante, revocata prima del lock, di altro host o con permessi difformi. |
+| Journal nativo di 06 · root dell'host e custode del seed | Coppie `a2-initial-<tentativo>.intent.json` e `.result.json` root 0600. Piano, review, tempi, esito di rilettura e impronte concatenate. Nessun segreto. | A pubblicazione sospesa catturare in privato tutta la sequenza, inclusi parziali, modi e hash dei byte originali. | Ripristinare con il profilo e il manifesto corrispondenti prima di 09. Riconciliare risorse, catena, review e precondizioni. Provare la perdita dello stdout, il rifiuto di esito assente, alterato o incerto e la ripetizione conforme con nuova review. |
+| Chiusure di 06 · root dell'host e custode del seed | File immutabili `a2-initial-<tentativo>.closed.json` root 0600 nella radice privata A2. Progressivo e SHA-256 della ricevuta verificata. Nessun segreto. | A pubblicazione sospesa conservare l'intera serie con modi e hash in custodia separata dal journal. | Ripristinare dalla cattura indipendente della stessa generazione. Verificare la corrispondenza con tutte le coppie prima della ripresa. Provare il diniego per ultima coppia persa, tempi alterati o chiusura assente. Un arretramento simultaneo di entrambe le copie richiede il confronto con la cattura esterna. |
+
+Le prove sintetiche in `tests/test_a2_bootstrap.py` coprono ricostruzione
+locale, ripetizione e dinieghi. La prova di ripristino su host resta operativa.
+
 ## Cattura e ricostruzione D-065
 
 Il registro macchina aggiunge le voci `capture.*` alle otto voci storiche.
@@ -49,10 +100,51 @@ Per R-059 la lista chiusa degli argv `dedicated` contiene una sola voce per `mcp
 
 ## Esecutore privilegiato condiviso
 
+Per [D-140 e D-141](OUF_SEMANTIC_T2_RELEASE_ANY_ORIGIN.md#d-140)
+`deploy.a2.semantic-row-model@5` censisce profilo A2 e custodia R3.
+Cifrare siti v5, pin, wrapper, indici, manifest OntoPiA, ricevute, qualifiche
+e journal prima e dopo ciascun ritiro. Conservare separatamente i due ZIP
+e i pin CI di #85 e del task 80. Al ripristino confrontare catena firmata,
+ruoli, chiusura di A, CID e digest. Conservare le due prove di drain e gli
+eventi PostgreSQL. Escludere `operations-token.json` dalla cattura.
+Provare su V33 il ritorno 47 al CID della 45 con `LEGACY` e la 48 al CID
+della 46 con l’ENV originale della 45.
+
 La voce `deploy.a2.successor-image@1` copre lo ZIP Semantic selezionato, entrambi gli image ID, gli inventari Flyway e la review sul CID al cancello. La restituzione del CID originario presuppone la compatibilità dello schema applicato con l’immagine conservata, qualificata nel task-24c. [Custodia e prova di ripristino](../tools/privileged_executor/host-register.json)
 
 Le voci `deploy.a2.executor@2`, `deploy.a2.profile@2` e `deploy.a2.journal@2` registrano sorgenti, custode, cattura, ordine di ripristino e prova. Ripristinare insieme il journal del run e quello del modulo per riconciliare la terza approvazione con il CID al cancello. La configurazione dell’inventario contiene container, socket locale, ruolo, database e mappa IAM. La ricevuta della prova chatbot segue la ricevuta del cutover. [Registro host](../tools/privileged_executor/host-register.json)
 
+
+## Profilo privato di installazione
+
+Il [contratto di sito](../config/site-profile/README.md) descrive il desiderato.
+Il lettore non crea archivi sull'host, non materializza file e non modifica il DB.
+
+| Tipo | Responsabile, contenuto e segreti | Cattura | Ripristino | Prova |
+|---|---|---|---|---|
+| `ouf.site-profile.v1`, documento privato per installazione | Custode dell'ente. Inventario, reti, IAM, PKI, storage, moduli, opzioni e riferimenti alla distinta. Nessun segreto. | Conservare nel contesto privato la revisione approvata, i byte originali e la loro impronta insieme alla distinta corrispondente. | Selezionare la stessa revisione per ente e installazione, verificare impronte e rileggere il JSON originale prima di rigenerare il piano. | `test_site_profile_schema.py` verifica la rilettura sintetica V1–V3 e i dinieghi di formato. Il confronto con la cattura effettiva resta operativo. |
+| Binding logici del profilo | Custode e responsabili IAM, PKI, storage e moduli. Riferimenti a identità, chiavi, certificati, credenziali DB e S3, backup, volumi e file privati. Solo riferimenti nel documento. | Acquisire associazioni, destinazioni e modalità con la revisione privata. Materiale riservato in custodia separata secondo D-066, eventuali catture cifrate con chiave fuori host e GitHub. | Ricostituire la custodia, verificare le associazioni e materializzare tramite root sul solo host autorizzato i file privati ammessi in sola lettura. | Prove locali su esclusività della sorgente, modalità e riferimenti. In esercizio verificare destinatari e permessi e allegare per PET-authorization-033 l'esito depurato su DB e risposte di configurazione. |
+
+### Generazione locale per host
+
+Il [generatore](../config/site-profile/README.md#generazione-locale-per-host) produce
+un lotto preliminare privato. Le prove indicate sono locali e sintetiche in
+`test_site_profile_generate.py`. Il ripristino operativo richiede una nuova
+osservazione A2 prima di usare i risultati.
+
+| Tipo | Responsabile, contenuto e segreti | Cattura | Ripristino | Prova |
+|---|---|---|---|---|
+| `ouf.site-ci.v1` | Custode del rilascio. Distinta privata dei pacchetti, provenienza e dichiarazioni del bundle. Nessun segreto. | Conservare documento, riferimento e pin approvato insieme alla revisione del profilo e al commit deploy. | Rileggere la distinta corrispondente e verificare copertura e impronta prima della generazione. Conservare separatamente gli artefatti originali. | Alterazione del digest, commit diverso, formato editore errato e rigenerazione V5. |
+| `ouf.site-facts.v1` | A2 di ciascun host. Osservazioni, identità delle risorse e ricevute native di prima installazione. Dati privati senza segreti. | Conservare byte delle ricevute, riferimenti ai journal, eventuali firme e impronte fidate per host in custodia indipendente. | Verificare custodia, firme previste e journal. Riconciliare installazione, revisione, host, istanza, CID, immagine e frame. | Rifiuto di ricevuta estranea, hash alterato o osservazione incoerente. Separazione CID e immagine precedente. |
+| `ouf.site-plan.v1` e proiezioni per host | Custode dell'ente e responsabili A2, IAM, PKI e moduli. Configurazione rigenerabile, policy, listener, binding di file e servizi, valori Gateway, rilascio e riavvio. Solo riferimenti ai segreti. | Conservare gli ingressi verificati, la versione del generatore e le impronte del lotto in custodia privata. Per i file risolti vale la custodia separata D-066. | Rigenerare in una nuova directory privata, confrontare byte e impronte per host, verificare i binding ro e riesaminare le fasi pendenti. | V1–V3 e V5, compresi cambio di destinazione, rigenerazione e mancata pubblicazione del lotto interrotto. |
+| Trasporto `module/ci` | Custode del rilascio e runner assegnato. Coordinate di un solo pacchetto, senza segreti o configurazione di sito. | Associare l'impronta del file alla voce di distinta e all'istanza. | Rigenerare per digest, controllare i campi e ripetere le verifiche native di provenienza, ZIP e immagine prima dell'uso. | Confronto byte per byte, ammissione del trasporto e prova con sentinella sintetica. |
+
+### Verifiche del lotto di sito
+
+| Tipo | Responsabile, contenuto e segreti | Cattura | Ripristino | Prova |
+|---|---|---|---|---|
+| Ordine e verifiche in `ouf.site-plan.v1` | Custode dell'ente e responsabili dei moduli. Grafo ordinato, verifiche superate, fasi differite e impronte T2 eventuali. Nessun segreto. | Conservare il lotto privato con gli ingressi e la versione dei lettori. L'impronta preliminare include gli esiti. | Rigenerare in una nuova directory, confrontare byte e impronte e riesaminare i vincoli pendenti. Nessuna autorizzazione trasferita. | `test_site_profile_validate.py` verifica V1–V5 e l'integrità del lotto precedente al rifiuto finale. `test_site_profile_generate.py` confronta API e CLI. |
+| Binding opzionale sito–IAM T2 | Custode e responsabili IAM e Gateway. Riferimento del profilo privato, audience, scope per azione e impronte dei due documenti. Solo riferimenti ai segreti. | Conservare in custodia privata i documenti originali e i pin fidati insieme alla revisione del sito. Per i segreti vale D-066. | Riselezionare i due documenti e il riferimento, verificare impronte, identità del sito, client, origine e fiducia con il lettore T2. | `test_t2_pins_native_reader_and_site_identity` controlla rilettura e dinieghi sintetici. Qualifica del provider in esercizio separata. |
 
 ## Configurazione IAM T2
 
@@ -128,3 +220,17 @@ Il [registro D-065 dei profili](../contracts/row-model-register.json) completa i
 | `deploy.row-model.keys@2` | Segreti. Chiavi CSV e avvio, certificati e chiavi O/Authorization separati per destinatario, token per scope, token-directory I, trust e file privati dei driver. | Custode dei segreti, versioni e ACL cifrate separatamente. Nessun valore negli export. | Bind RO, rotazione con drenaggio, verifica tra repliche prima della prima pagina e riemissione dei token scaduti. |
 | `deploy.row-model.state@2` | Stato protetto con segreti. Journal I, authority-directory, V61/V62, revoche e audit IAM, ACK, lookup, checkpoint, storico V48/V49 e job U. | Snapshot coerenti dei volumi e PostgreSQL, lock, watermark e fencing. | Solo in isolamento, riconciliare teste, lacune e dinieghi prima delle letture. Mai restore come ritorno D-080. |
 | `deploy.row-model.qualification@2` | Prove senza segreti. Quattro vettori, piano e stato Lab, digest del banco, riferimenti CI/A2, bundle exchange e campioni sintetici con code, riavvio e pool. | Custode CI conserva artefatti originali e pin indipendenti per revisione. | Rileggere per digest, invalidare prove temporali e ripetere il confronto offline con la medesima topologia sintetica. |
+
+## Installazione · Runner per host
+
+| Binding D-065 | Tipo, responsabile, contenuto e segreti | Cattura | Ripristino e prova |
+|---|---|---|---|
+| `ouf.install-routes.v1` | Configurazione privata del custode dell’installazione. Repository, commit, label logiche, impronte dei nomi e corrispondenze istanza/modulo. Nessuna credenziale. | Nella custodia del profilo conservare il lotto verificato da 03, l’impronta approvata del preliminare e i byte canonici con SHA-256 indipendente. | Rigenerare con `tools.site_profile.runner.routes(batch, preliminary_sha256)`. Verificare byte, repository e testa protetta. Fornire a `intent` i byte nel secret Actions `OUF_INSTALL_ROUTES` e l’impronta esadecimale nella variabile `OUF_INSTALL_ROUTES_SHA256`. Provare V1/V2 e il rifiuto di duplicati e deriva prima del dispatch. |
+| Runner locale | Binding del custode VM. Il seed privato conserva account senza shell, directory, unità, repository, nome e label. Token di registrazione e credenziali di sessione sono segreti effimeri. | Conservare proiezione iniziale, script e journal del seed 07 con le prove firmate e le ricevute native di 06, oltre all’archivio software con pin. Escludere token, home, diagnostica e checkout del job da log e backup. | Verificare identità della VM, impronte degli script, clone, firma storica e catena completa delle ricevute senza ripetere l’apply. Provare il blocco con firma invalida o ricevuta troncata. Per ciascun job il custode invoca `installer-seed.guest.py runner <archivio>` in modalità Python isolata come root con un nuovo token di registrazione su stdin. Il servizio transitorio usa l’account del seed e una home tmpfs senza swap. Dopo un arresto riconciliare la registrazione precedente. Provare nome effettivo, assenza di accesso Docker e shell root, smontaggio e assenza di credenziali anche in errore. |
+| Journal A2 di installazione | Stato privato root di A2, senza segreti nelle voci di correlazione. `<run>/plan.host` e `install-host-<digest>` legano repository, nome del runner, commit e modulo al piano. Per plan, apply e rollback la ricevuta immutabile `<run>/<fase>.execution` registra `phase`, `runId`, `runAttempt`, `jobId`, `runnerName` e `reviewRef` del mandato. | A scrittori fermi acquisire insieme al journal cifrato, incluse richieste, piani, review, ricevute di autorizzazione e risultati nativi. Conservare permessi e impronte. | Sul solo host originale verificare policy, piano e corrispondenza di `reviewRef` con `review` di `<fase>.review`. Fermarsi e riconciliare voci mancanti o discordanti. Provare il diniego al cambio di job o host e la nuova review per ripresa o ritorno. |
+
+Il prefisso `label-` è riservato ai runner di installazione nel repository. Il custode assegna a ogni host una `runnerLabel` univoca conforme a `label-[a-z0-9][a-z0-9-]{0,94}` per intero. Proiezione, intento e bootstrap applicano lo stesso vincolo. Prima del dispatch verificare la separazione dalle destinazioni amministrative e rigenerare mappa e impronta se cambia il profilo.
+
+L’input `module` del dispatch identifica l’istanza. L’intento inoltra la chiave del modulo nativo ad A2. La policy dell’host promosso deve specificare `runnerName`. A2 verifica il nome effettivo e il digest di binding del job. Una label individua il destinatario del job e non conferisce autorità. La ricevuta di autorizzazione precede gli effetti. Il loro esito si verifica nel risultato nativo.
+
+Le prove offline in `test_installer_runner.py` e `test_privileged_executor.py` verificano selezione, mandato e registrazione simulata. La prova operativa di assenza di credenziali persistenti resta a carico del banco per PET-authorization-033.
