@@ -49,8 +49,9 @@ def schema_cases():
     profile["iam"]["issuer"] = f"https://[{subnet[2]}]/fixture"
     profile["release"]["versions"]["image"] = "component:3.0"
     yield profile, None
-    profile = v1()
+    profile = v1(ipv6=False)
     address = profile["endpoints"]["mcp"]["listenAddress"]
+    cidr = profile["networks"]["net-1-core"]["cidr"]
     profile["endpoints"]["mcp"]["internalOrigin"] = f"https://{address}:1"
     profile["release"]["versions"]["image"] = "component@sha256:" + "c" * 64
     yield profile, None
@@ -76,7 +77,6 @@ def schema_cases():
         profile = v1()
         del profile[name]
         yield profile, ("MISSING_FIELD", "$." + name)
-    cidr = v1()["networks"]["net-1-core"]["cidr"]
     for path, replacement, code, field in (
         ("contract", "ouf.site-profile.v2", "INVALID_VALUE", "contract"),
         ("site/revision", True, "WRONG_TYPE", "site.revision"),
@@ -194,6 +194,12 @@ def schema_cases():
         profile = v1()
         profile["modules"][module]["settings"]["secretRef"] = "ref:forbidden"
         yield profile, ("UNKNOWN_FIELD", "$.modules.*.settings.?")
+    profile = v1(ipv6=True)
+    profile["networks"]["net-1-core"]["cidr"] = f"{subnet.network_address}/33"
+    yield profile, None
+    profile = v1(ipv6=True)
+    profile["endpoints"]["mcp"]["internalOrigin"] = f"https://{subnet[1]}:1"
+    yield profile, ("INVALID_FORMAT", "$.endpoints.*.internalOrigin")
 
 
 class SiteProfileTest(unittest.TestCase):
@@ -227,6 +233,17 @@ class SiteProfileTest(unittest.TestCase):
                         self.assert_invalid(validate, profile, expected)
                     else:
                         validate(profile)
+
+    def test_credential_keys_precede_value_format(self):
+        profile = v1()
+        versions = profile["release"]["versions"]
+        claims = profile["iam"]["clients"]["mcp"]["claims"]
+        for mapping, field in ((versions, "$.release.versions"), (claims, "$.iam.clients.*.claims")):
+            for key in ("PGPASSWORD", "db:PGPASSWORD", "service:client:Secret"):
+                with self.subTest(field=field, key=key), patch.dict(mapping, {key: _MARKER}):
+                    expected = ("INLINE_CREDENTIAL", field)
+                    self.assert_invalid(validate, profile, expected)
+                    self.assert_invalid(loads, json.dumps(profile), expected)
 
     def test_c7_topologies_and_iam(self):
         single, remote, split = v1(), v2(), v2(remote_db=True)

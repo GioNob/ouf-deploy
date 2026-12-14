@@ -474,6 +474,19 @@ class GenerationTests(unittest.TestCase):
         self.profile["release"]["versions"]["PGPASSWORD"] = MARKER
         self.reject("INLINE_CREDENTIAL", field="$.release.versions")
 
+    def test_version_key_and_value_diagnostics(self):
+        versions = self.profile["release"]["versions"]
+        for key, value, code, field in (
+            ("PGPASSWORD", "1.0", "INLINE_CREDENTIAL", "$.release.versions"),
+            ("db:PGPASSWORD", "1.0", "INLINE_CREDENTIAL", "$.release.versions"),
+            ("db:engine", "component:latest", "INVALID_FORMAT", "$.release.versions.*"),
+            ("db:engine", MARKER, "INVALID_FORMAT", "$.release.versions.*"),
+        ):
+            with self.subTest(key=key, code=code), patch.dict(versions, {key: value}), \
+                    patch.object(generate, "project", side_effect=AssertionError("unexpected projection")):
+                for reverse in (False, True):
+                    self.reject(code, self.inputs(reverse), field=field)
+
     def test_namespaced_credentials_rejected_before_projection(self):
         self.prepare(v2(True))
         for mapping, field in ((self.profile["release"]["versions"], "$.release.versions"),

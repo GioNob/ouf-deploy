@@ -6,7 +6,7 @@ from ipaddress import ip_address, ip_network
 from urllib.parse import urlsplit
 
 from tools.module_release import contract, frame_spec
-from .schema import Invalid
+from .schema import Invalid, check_credential_keys
 
 
 MODULE = "$.modules.*."
@@ -467,12 +467,9 @@ def check_routes(profile, active, manifest, source_networks):
 def check_source(profile, active):
     maps = [(profile["release"]["versions"], "$.release.versions")]
     maps.extend((c["claims"], CLIENT + "claims") for c in profile["iam"]["clients"].values())
-    require(not contract.inline_secret(profile["release"]["versions"]), "INLINE_CREDENTIAL", "$.release.versions")
     for mapping, field in maps:
-        for key in mapping:
-            if ":" in key:
-                require(not contract.credential_name(key.replace(":", "_"))
-                        and not any(map(contract.credential_name, key.split(":"))), "INLINE_CREDENTIAL", field)
+        check_credential_keys(mapping, field)
+        require(not contract.inline_secret(mapping), "INLINE_CREDENTIAL", field)
     order = _order(profile, active)
     _roots(profile)
     return order
