@@ -366,7 +366,8 @@ def freeze_release(args, site, custody, reader, index, base, settings):
         C.require(args.sequence == base['sequence'], T2.DRIFT)
         require_head(settings, sources, install, base, wrapper)
         available(install, forward, returning)
-        C.require((site['image'] == original['image']) == (model is not None and model['roles'] == STEP_B), T2.PEER)
+        C.require((site['image'] == original['image']) == (model is not None and model['roles'] == STEP_B
+                  and 'imageChange' not in model), T2.PEER)
         frame = observed_peer(original, commands, site['originalCid'])
         if model is not None:
             T2.check_row_frame(frame, original, model)

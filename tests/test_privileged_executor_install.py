@@ -429,7 +429,7 @@ class Bootstrap(unittest.TestCase):
             peer = {}
             if n == 45:
                 ci = previous["nextSuccessorImage"]["ci"]
-                plan["successorImage"] = dict(ci=ci, archiveSha256="3"*64, migrations=["V32__fixture.sql"])
+                plan["successorImage"] = dict(ci=ci, archiveSha256="3"*64, migrations=[getattr(self, "row_sql", "V32__fixture.sql")])
                 peer = dict(cid="e"*64, profile=dict(image=ci["imageId"], configurationSha256="1"*64))
             forward = bind(state / run / "plan", plan)
             bind(stage_dir / "plan", plan)
@@ -458,6 +458,13 @@ class Bootstrap(unittest.TestCase):
             self.inst.inspect(self.path)
 
     def test_row_model_retirement_and_reinstall(self):
+        self.row_install(False)
+
+    def test_image_change_retirement_and_reinstall(self):
+        self.row_install(True)
+
+    def row_install(self, change):
+        self.row_sql = dict(name="V32__fixture.sql", sha256="2"*64) if change else "V32__fixture.sql"
         cfg, state = self.retirement_profile(45)
         pin = runpy.run_path(str(ROOT / "scripts/pin-semantic-t2-a2.py"))
         profile = self.inst.ROOT / "profile.json"
@@ -468,7 +475,7 @@ class Bootstrap(unittest.TestCase):
         ci = previous["nextSuccessorImage"]["ci"]
         candidate = dict(ci, pullRequest=123, imageId=cfg["nextSuccessorImage"]["ci"]["imageId"],
                          runId=7, artifactId=9, zipSha256="b"*64, sourceCommit="c"*40, sourceTree="d"*40)
-        previous["nextSuccessorImage"].update(ci=candidate, predecessorMigrations=["V32__fixture.sql", V33_PIN])
+        previous["nextSuccessorImage"].update(ci=candidate, predecessorMigrations=[self.row_sql, V33_PIN])
         previous["probe"] = cfg["probe"]
         site = Path(books["site"]["path"])
         on = dict(enabled=True, remoteEnabled=True, v2Enabled=True)
@@ -616,9 +623,9 @@ class Bootstrap(unittest.TestCase):
                 self.inst.inspect(self.path)
 
             with patch.dict(pins.__globals__, git=git, reviewed_delivery=render):
-                self.activation_after_46(pin, desired, data, state, second_wrappers, "9"*40, template, b"second manifest")
+                self.activation_after_46(pin, desired, data, state, second_wrappers, "9"*40, template, b"second manifest", change)
 
-    def activation_after_46(self, pin, installed, first, state, wrappers, artifact, template, manifest):
+    def activation_after_46(self, pin, installed, first, state, wrappers, artifact, template, manifest, change):
         root = self.path.parent
         profile = self.inst.ROOT / "profile.json"
         def bind(path, value):
@@ -657,6 +664,13 @@ class Bootstrap(unittest.TestCase):
                     intent=self.inst.sha(json.dumps(intent, sort_keys=True, separators=(",", ":")).encode()),
                     successorImage=dict(ci=spec["ci"], archiveSha256=prior["archiveSha256"],
                                         migrations=spec["predecessorMigrations"]))
+        if change:
+            rules = runpy.run_path(str(ROOT / "tools/privileged_executor/semantic_t2_install_books.py"))
+            prefix = [dict(item, checksum=n) for n, item in zip((32, 33), spec["predecessorMigrations"])]
+            source = dict(ci=spec["ci"], archiveSha256=prior["archiveSha256"], harnessSha256=DRAIN["harnessSha256"],
+                          sourceBranch="previous", testedCommit="e"*40, migrations=prefix)
+            plan.update(rowDatabase=dict(rows=rules["sql_rows"](source)))
+            plan["successorImage"]["testedCommit"] = source["testedCommit"]
         forward = bind(stage / "plan", plan)
         result = dict(worker="on", readiness="UP", ingress="VERIFIED", probe="C_PROBE_PASSED")
         tip = state / "202"
@@ -686,12 +700,31 @@ class Bootstrap(unittest.TestCase):
                      sourceArchiveSha256=prior["archiveSha256"], sourceCiSha256=prior["ciSha256"],
                      ontopia=mirror, programs=programs, additions=additions, **{"return": 48})
         stamp_fn = runpy.run_path(str(ROOT / "tools/privileged_executor/semantic_t2_install_books.py"))["program_stamp"]
+        if change:
+            for suffix in ("ONBOARDING_CLIENT", "RELEASE_FILE", "CATALOG_FILE", "ATTEST_URI",
+                           "INVALIDATE_URI", "TOKEN_ENDPOINT", "CLIENT_ID", "CLIENT_SECRET_FILE", "CSV_KEY_FILE"):
+                additions["env"]["OUF_SEM_ROW_MODEL_" + suffix] = "/fixture/" + suffix
+                callback = "https://example.test/api/internal/v2/onboarding/row-model/"
+                additions["env"].update(OUF_SEM_ROW_MODEL_ATTEST_URI=callback+"attest",
+                                        OUF_SEM_ROW_MODEL_INVALIDATE_URI=callback+"catalog-changed",
+                                        OUF_SEM_ROW_MODEL_TOKEN_ENDPOINT="https://issuer.test/token")
+            candidate = dict(spec["ci"], pullRequest=132, imageId="sha256:" + "f"*64,
+                             runId=25, artifactId=26, zipSha256="4"*64, sourceCommit="a"*40, sourceTree="b"*40)
+            target_side = dict(source, ci=candidate, archiveSha256="5"*64, harnessSha256="8"*64,
+                               testedCommit="6"*40, sourceBranch="next",
+                               migrations=prefix + [dict(name="V34__fixture.sql", checksum=34, sha256="6"*64)])
+            model.update(imageChange=dict(source=source, target=target_side), ciSha256=rules["digest"](candidate),
+                         archiveSha256=target_side["archiveSha256"], targetImage=candidate["imageId"])
         additions["env"][programs["binding"]] = stamp_fn(model, cid)
         evidence = json.loads((Path(first["custody"]) / "qualification.json").read_bytes())
         evidence.update({k: model[k] for k in evidence if k in model})
         evidence.update(ontopia=mirror, programs=programs, additions=additions, mirrorMaterialsSha256="4"*64)
+        if change:
+            evidence.pop("returnV33Sha256")
+            evidence.update(imageChange=model["imageChange"], returnAdvancedSha256="1"*64, d080Sha256="2"*64,
+                            missingMaterialsSha256="3"*64, corruptMaterialsSha256="4"*64)
         model["qualificationSha256"] = bind(second / "qualification.json", evidence)["sha256"]
-        new = dict(first, custody=str(second), rowModel=model, originalCid=cid, closedA=closure,
+        new = dict(first, image=model["targetImage"], custody=str(second), rowModel=model, originalCid=cid, closedA=closure,
                    baseAuthorization=head, baseInputs=inputs)
         bindings = {k: v for k, v in books.items() if k != "rowModelReplacement"}
         bindings["rowRoles"] = STEP_B
@@ -770,6 +803,10 @@ class Bootstrap(unittest.TestCase):
             path.unlink()
         self.assertEqual(delta["vacant"], [47, 48])
         self.assertEqual(delta["rowRoles"], STEP_B)
+        if change:
+            self.assertEqual(delta["imageChangeSha256"], rules["digest"](model["imageChange"]))
+            self.assertEqual(desired["nextSuccessorImage"]["ci"], candidate)
+            self.assertEqual(desired["nextSuccessorImage"]["predecessorMigrations"], spec["predecessorMigrations"])
         self.assertEqual(delta["retainedIssuance"], 46)
         self.assertEqual(delta["retired"], {"origin": 45, "return": 47})
         bind(tip / "result", dict(result, probe="HELD"))

@@ -81,7 +81,7 @@ def check_compatibility(cfg, old, dns):
 
 
 def prepare(old, profile, successor_image=None, image_config=None, *, worker_enabled=False, dns=None,
-            review_batch=None, row_model=None, mirror=None, additions=None):
+            review_batch=None, row_model=None, mirror=None, additions=None, image_change=None):
     cfg, host = copy.deepcopy(old["Config"]), copy.deepcopy(old["HostConfig"])
     need(old["Image"] == profile["image"] and semantic_configuration(old) == profile["configurationSha256"]
          and old["Name"] == "/" + profile["containerName"], "BASELINE_DRIFT")
@@ -101,7 +101,7 @@ def prepare(old, profile, successor_image=None, image_config=None, *, worker_ena
         host = expected["HostConfig"]
         need(worker_enabled and cfg["Image"] == old["Image"]
              and isinstance(successor_image, str) and successor_image.startswith("sha256:")
-             and hex64(successor_image[7:]) and (successor_image == old["Image"]) == row_model["enabled"], ROW_DRIFT)
+             and hex64(successor_image[7:]) and row_images(old["Image"], successor_image, row_model, image_change), ROW_DRIFT)
         if review_batch is not None:
             need(REVIEW_BATCH + "=" + str(review_batch).lower() in env, ROW_DRIFT)
         cfg["Env"] = list(expected["Config"]["Env"])
@@ -432,3 +432,10 @@ def requested_aliases(old, alias, aliases, row_model):
         # A compatibility requirement on the retiring CID conflicts with an allocation-free delta.
         need(old["Id"][:12] not in {a.lower() for a in requested}, ROW_DRIFT)
     return requested
+
+
+def row_images(source, target, flags, change):
+    if change is None:
+        return (source == target) == flags["enabled"]
+    return (flags["enabled"] and source != target and source == change["source"]["ci"]["imageId"]
+            and target == change["target"]["ci"]["imageId"])

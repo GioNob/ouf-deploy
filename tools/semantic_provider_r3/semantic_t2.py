@@ -154,6 +154,8 @@ def check_row_frame(frame, original, model):
 
 
 def check_row_target(frame, model):
+    if 'imageChange' in model:
+        require(frame['Config']['Image'] == model['imageChange']['target']['ci']['imageId'], PEER)
     if 'programs' in model:
         key = model['programs']['binding']
         require([v for v in frame['Config']['Env'] if v.startswith(key + '=')]
