@@ -1,0 +1,298 @@
+import io
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+from datasets.generate import generate
+from fake_server import BASE, TRAP, StrictServer, step
+from tools.composed_csv.driver.__main__ import main
+from tools.composed_csv.driver.common import Divergence, canonical, config, parse
+from tools.composed_csv.driver.decisions import Decisions
+from tools.composed_csv.driver.evidence import Report
+from tools.composed_csv.driver.mcp import Gateway, https
+from tools.composed_csv.driver.review_flow import run
+
+
+class DriverTests(unittest.TestCase):
+    def setUp(self):
+        self.sleep = self.enterContext(patch("tools.composed_csv.driver.review_flow.time.sleep"))
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.files = self.root / "datasets"
+        generate(self.files, 12)
+        self.doc = dict(gateway=BASE, model="test", caFile="unused", bearerFile="bearer",
+                        reviewCookieFile="review", upload={"pickerCookieFile": "picker"},
+                        limits=dict(requests=60, seconds=60, timeout=5, responseBytes=1000000,
+                                    lineBytes=32768, csvBytes=10485760))
+        self.view = io.BytesIO()
+        self.load("A")
+
+    def load(self, stem):
+        self.oracle = parse((self.files / (stem + ".oracle.json")).read_bytes())
+        self.raw = (self.files / (stem + ".csv")).read_bytes()
+        self.notes = parse((self.files / (stem + ".human.json")).read_bytes())
+        self.lines = (self.files / (stem + ".jsonl")).read_bytes()
+        self.server = StrictServer(self.raw, "," if "comma" in stem else ";")
+
+    def cfg(self):
+        path = self.root / "cfg.json"
+        path.write_text(json.dumps(self.doc), encoding="utf-8")
+        return config(path)
+
+    def fake_material(self, path):
+        return {"picker": "picker=" + TRAP, "review": "review=" + TRAP, "bearer": TRAP,
+                "url": "https://attachment.invalid/" + TRAP}[path.name]
+
+    def drive(self, transport=None, external=False):
+        decisions = Decisions(io.BytesIO(self.lines), self.view if external else None)
+        outcome = Mock()
+        outcome.read_bytes.side_effect = lambda: json.dumps(self.server.outcome).encode()
+        with patch("tools.composed_csv.driver.mcp.material", self.fake_material):
+            steps = run(self.cfg(), "test.csv", self.raw, decisions, self.notes, transport or self.server,
+                        oracle=self.oracle, outcome_file=getattr(self, "proof", outcome))
+        self.assertNotIn(TRAP, json.dumps(steps))
+        self.assertNotIn(TRAP.encode(), self.view.getvalue())
+        return steps
+
+    def test_roundtrip(self):
+        for case in ("A", "B", "C", "B-lotto-bom", "A-semi", "A-comma", "A-semi-bom", "A-comma-bom"):
+            with self.subTest(case=case):
+                self.load(case)
+                steps = self.drive()
+                self.assertEqual([s["outcome"] for s in steps], ["PASS"] * 5,
+                                 [s["firstDivergence"] for s in steps])
+                self.assertEqual(steps[1]["difference"]["identityChanged"], case == "A")
+                self.assertEqual(len(set(self.server.commands)), 2)
+                self.assertEqual(self.server.posts, 1)
+                self.assertEqual(self.server.calls.count("source.analysis.plan"), 1)
+                self.assertEqual(self.server.calls.count("urban.object.search"), 1)
+                self.assertEqual(steps[4]["observed"][0]["count"], self.oracle["count"])
+                for key in ("profileHash", "schemaHash", "model", "fileHash", "practice", "batch"):
+                    self.assertEqual(steps[0]["fingerprints"][key], steps[1]["fingerprints"][key])
+                for key in ("basisHash", "planHash", "command", "receipt", "challenge"):
+                    self.assertNotEqual(steps[0]["fingerprints"][key], steps[1]["fingerprints"][key])
+
+    def test_external_attachment(self):
+        self.doc["upload"] = {"fileId": "file_fake", "downloadUrlFile": "url"}
+        self.server = StrictServer(self.raw, attachment=True)
+        steps = self.drive(external=True)
+        self.assertEqual(steps[1]["outcome"], "PASS")
+        prompts = list(map(parse, self.view.getvalue().splitlines()))
+        self.assertEqual([p["event"] for p in prompts], ["class", "plan", "plan"])
+        self.assertEqual(prompts[-1]["feedback"], self.notes)
+        self.assertEqual(len(prompts[1]["columns"]), 6)
+        self.assertEqual(self.server.posts, 0)
+
+    def test_unknown_field_refused_by_server(self):
+        gateway = Gateway(self.cfg(), Report(), self.server)
+        with patch("tools.composed_csv.driver.mcp.material", self.fake_material):
+            with self.assertRaisesRegex(Divergence, "JSON-RPC"):
+                gateway.rpc("tools/call", name="source.file.upload", arguments={"unexpected": 1})
+
+    def test_unavailable_manifest_does_not_create_another_practice(self):
+        def replace(*args):
+            res = self.server(*args)
+            body = res.get("result", {}).get("structuredContent", {})
+            if body.get("analysisId") and not self.server.chosen:
+                body["next"] = step("CALL_TOOL", tool="source.onboarding.create", arguments={})
+            return res
+        steps = self.drive(replace)
+        self.assertEqual(steps[0]["outcome"], "ERROR")
+        self.assertNotIn("source.onboarding.create", self.server.calls)
+        self.assertEqual(self.server.calls.count("source.analysis.plan"), 1)
+
+    def test_untrusted_next(self):
+        def replace(*args):
+            res = self.server(*args)
+            body = res["result"].get("structuredContent")
+            if body:
+                body["next"]["human"]["reviewUrl"] = "https://untrusted.invalid/?challenge=" + TRAP
+            return res
+        steps = self.drive(replace)
+        self.assertEqual(steps[0]["outcome"], "ERROR")
+        self.assertEqual(self.server.posts, 0)
+        self.assertEqual(steps[0]["firstDivergence"]["producer"], "MCP")
+
+    def test_transport_failure_and_budget(self):
+        def fail(*args):
+            raise TimeoutError(TRAP)
+        steps = self.drive(fail)
+        self.assertEqual(steps[0]["outcome"], "ERROR")
+        self.assertEqual(steps[0]["firstDivergence"]["operation"], "tools/list")
+        self.doc["limits"]["requests"] = 2
+        steps = self.drive()
+        self.assertEqual(steps[0]["outcome"], "ERROR")
+        self.assertEqual(self.server.posts, 0)
+
+    def test_motivated_block_only(self):
+        for codes in ([], [{"reasonCode": "RANGE_MISMATCH"}]):
+            self.load("A")
+            original = self.server.station
+
+            def station(status):
+                result = original(status)
+                from fake_server import call, BATCH
+                result["station"] = "PROPOSE"
+                result["next"] = call("analysis.read", analysisId=BATCH, view="TABLE_DRAFT")
+                result["data"].update(status="BLOCKED", items=codes)
+                return result
+
+            self.server.station = station
+            steps = self.drive()
+            self.assertEqual(steps[0]["outcome"], "BLOCKED" if codes else "ERROR")
+            self.assertEqual(steps[1]["outcome"], "NON ESEGUITO")
+            self.assertFalse(self.server.cards)
+
+    def test_never_infer_next(self):
+        def stop(*args):
+            res = self.server(*args)
+            body = res.get("result", {}).get("structuredContent", {})
+            if body.get("state") == "IN_REVIEW":
+                body["next"] = step("DONE")
+            return res
+        steps = self.drive(stop)
+        self.assertEqual(steps[1]["outcome"], "ERROR")
+        self.assertFalse(self.server.cards)
+
+    def test_wrong_column_and_injected_approval(self):
+        for replace in (lambda p: p.update(key=["missing"]), lambda p: p.update(approval={})):
+            self.load("A")
+            choices = list(map(parse, self.lines.splitlines()))
+            replace(choices[1]["csvPlan"])
+            self.lines = b"".join(json.dumps(c).encode() + b"\n" for c in choices)
+            steps = self.drive()
+            self.assertEqual(steps[0]["outcome"], "ERROR")
+            self.assertEqual(steps[0]["firstDivergence"]["producer"], "chatbot")
+            self.assertFalse(self.server.commands)
+
+    def test_ambiguous(self):
+        original = self.server.page
+
+        def page(args):
+            result = original(args)
+            if not self.server.chosen:
+                from copy import deepcopy
+                other = deepcopy(result["next"]["alternatives"][-1])
+                other["arguments"]["rowClassChoice"]["classRef"] = "urn:fixture:other"
+                result["next"]["alternatives"].append(other)
+            return result
+        self.server.page = page
+        self.assertEqual(self.drive()[0]["outcome"], "ERROR")
+        self.assertFalse(self.server.chosen)
+
+    def test_divergence_r2(self):
+        for field in ("previousPlan", "previousFeedback", "receiptRef", "generation", "basisHash"):
+            with self.subTest(field=field):
+                self.load("A")
+
+                def stale(*args):
+                    result = self.server(*args)
+                    if "card" in result and self.server.revision == 2:
+                        card = result["card"]
+                        if field.startswith("previous"):
+                            card[field] = []
+                        else:
+                            card["progress"][field] = self.server.cards[0]["progress"].get(field, "different")
+                    return result
+
+                steps = self.drive(stale)
+                self.assertEqual(steps[1]["outcome"], "ERROR")
+                self.assertEqual(steps[1]["firstDivergence"]["operation"], "review.card")
+                self.assertEqual(steps[1]["firstDivergence"]["producer"], "THS")
+
+    def test_config_and_json(self):
+        for invalid in ("http://example.invalid", "https://a@b", "https://b/other"):
+            self.doc["gateway"] = invalid
+            with self.assertRaises(Divergence):
+                self.cfg()
+        self.doc["gateway"] = BASE
+        self.doc["bearer"] = TRAP
+        with self.assertRaises(Divergence):
+            self.cfg()
+        with self.assertRaises(Divergence):
+            parse('{"a":1,"a":2}')
+        for item in (1.0, 2**53):
+            with self.assertRaises(Divergence):
+                canonical(item)
+        self.assertEqual(canonical({"\ue000": 1, "\U00010000": 0}), '{"\U00010000":0,"\ue000":1}'.encode())
+
+    def test_cli_writes_only_redacted_report(self):
+        self.cfg()
+        path = self.root / "result.json"
+        argv = ["driver", str(self.root / "cfg.json"), str(self.files / "A.csv"),
+                str(self.files / "A.human.json"), str(path), "--registry", str(self.files / "A.jsonl")]
+        with patch("sys.argv", argv), patch("tools.composed_csv.driver.mcp.material", self.fake_material), \
+                patch("tools.composed_csv.driver.__main__.run", side_effect=lambda *a, **k: run(*a, transport=self.server, **k)):
+            self.assertEqual(main(), 1)
+            with self.assertRaises(FileExistsError):
+                main()
+        body = path.read_bytes()
+        self.assertNotIn(TRAP.encode(), body)
+        self.assertEqual(parse(body)["steps"][1]["outcome"], "PASS")
+        self.assertEqual(parse(body)["steps"][4]["outcome"], "NON ESEGUITO IN PARTE")
+        self.load("A")
+        path = self.root / "complete.json"
+        proof = self.root / "proof.json"
+        argv[4] = str(path)
+        argv.extend(["--outcome", str(proof)])
+        def transport(*args):
+            res = self.server(*args)
+            if res.get("state") == "APPROVED":
+                proof.write_bytes(json.dumps(self.server.outcome).encode())
+            return res
+        with patch("sys.argv", argv), patch("tools.composed_csv.driver.mcp.material", self.fake_material), \
+                patch("tools.composed_csv.driver.__main__.run", side_effect=lambda *a, **k: run(*a, transport=transport, **k)):
+            self.assertEqual(main(), 0)
+        self.assertTrue(parse(path.read_bytes())["steps"][4]["outcomeCompared"])
+
+    def test_altered_impact_and_file(self):
+        for fault in ("recheck", "file"):
+            with self.subTest(fault=fault):
+                self.load("A")
+                original = self.server.build
+
+                def build(plan):
+                    original(plan)
+                    doc = self.server.document
+                    if fault == "file":
+                        doc["source"]["observed"]["fileHash"] = "sha256:" + "f" * 64
+                    elif self.server.revision == 2:
+                        doc["plan"]["change"]["recheck"] = []
+                    # A new, internally consistent binding cannot justify a different file
+                    # or the omission of a dependent field.
+                    from fake_server import h
+                    result = doc.pop("result")
+                    self.server.basis = h(doc)
+                    result["binding"].update(planHash=h(doc["plan"]), basisHash=h(doc), profileHash=h(doc["source"]))
+                    doc["result"] = result
+
+                self.server.build = build
+                steps = self.drive()
+                self.assertEqual(steps[1]["outcome"], "ERROR")
+                self.assertEqual(steps[1]["firstDivergence"]["operation"], "review.card")
+                self.assertEqual(len(self.server.cards), 1 if fault == "file" else 2)
+
+    def test_repeated_cursor_stops_before_proposal(self):
+        original = self.server.page
+
+        def page(args):
+            result = original(args)
+            if args.get("cursor"):
+                result["tableDraft"]["nextCursor"] = args["cursor"]
+                result["next"] = step("CALL_TOOL", tool="source.analysis.read", arguments=args)
+            return result
+        self.server.page = page
+        steps = self.drive()
+        self.assertEqual(steps[0]["outcome"], "ERROR")
+        self.assertFalse(self.server.commands)
+
+    def test_sse_no_socket(self):
+        with patch("ssl.create_default_context"), patch("http.client.HTTPSConnection") as conn:
+            response = conn.return_value.getresponse.return_value
+            response.status = 200
+            response.headers.get_content_type.return_value = "text/event-stream"
+            response.readline.side_effect = [b":alive\n", b"\n", b'data: {"id":"a",\n', b'data: "result":{}}\n', b"\n"]
+            self.assertEqual(https(self.cfg(), "POST", "/mcp", {}, b"", 2), {"id": "a", "result": {}})

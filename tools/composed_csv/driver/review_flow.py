@@ -1,0 +1,434 @@
+"""Passi 1–5. Solo l'upload è un ingresso spontaneo nel workflow MCP."""
+import csv
+import http.client
+import re
+import time
+from datetime import datetime
+
+from .common import Divergence, digest, fingerprint, require, sha, uuid
+from .decisions import proposal, row_class
+from .evidence import Report, challenge_expiry, check_feedback, compare, inspect_card, reasons, same_notes
+from .publication import Publication
+from .mcp import COMMANDS, DECIDE, PLAN, PREPARE, PREVIEW, PROFILE, READ, SEARCH, UPLOAD, WAIT, Gateway, https
+
+
+def instant(date):
+    when = datetime.fromisoformat(date)
+    require(when.tzinfo, "scadenza senza fuso")
+    return when.timestamp()
+
+
+class Flow:
+    def __init__(self, gateway, filename, raw, decisions, notes, oracle, outcome_file):
+        self.gateway, self.report = gateway, gateway.report
+        self.filename, self.raw, self.decisions, self.notes = filename, raw, decisions, notes
+        self.refs = {"fileHash": digest(raw)}
+        self.proposal_key = None
+        self.bases = {}
+        self.unit = self.identity = self.station = self.catalog = None
+        self.first = self.prepared = self.handoff = None
+        self.draft = self.reading = self.chosen = self.draft_revision = None
+        self.items, self.fragments, self.feedback, self.recheck = [], [], [], []
+        self.revision = self.version = 0
+        self.keys, self.cycles = set(), {}
+        self.started_upload = self.checking_first = False
+        self.publication = Publication(self.report, oracle, outcome_file)
+
+    @property
+    def step(self):
+        return self.report.current
+
+    def bind(self, obj):
+        # Anche una proiezione parziale può smentire un'identità già acquisita.
+        for key in ("assetId", "fileHash", "jobId", "profileId", "profileVersion", "unitRef",
+                    "handoffId", "analysisId", "sourceId", "practiceRef", "modelId", "publicationRef",
+                    "lotId", "visibleHash"):
+            if key in obj:
+                value = obj[key]
+                require(value and self.refs.setdefault(key, value) == value, key + " discordante")
+        if "onboardingVersionId" in obj:
+            self.bind({"practiceRef": obj["onboardingVersionId"]})
+        if "unitProfileRef" in obj:
+            self.bind(obj["unitProfileRef"])
+        if self.unit and "unitProfileRef" in obj:
+            require(obj["unitProfileRef"] == self.unit, "unità diversa dal piano")
+        if self.revision and "basisHash" in obj:
+            require(self.bases.setdefault(self.revision, obj["basisHash"]) == obj["basisHash"],
+                    "base cambiata sulla stessa revisione")
+        if self.prepared:
+            for k in ("challengeId", "configurationHash", "profileHash", "receiptRef"):
+                require(k not in obj or obj[k] == self.prepared[k], "ricevuta o sfida discordante")
+
+    def before(self, tool, args):
+        if tool in (PROFILE, PLAN):
+            require(args["assetId"] == self.refs.get("assetId"), "asset diverso dal caricamento")
+        self.bind(args)
+        projected = args.get("resumeArguments", args)
+        if projected is not args:
+            self.bind(projected)
+        if projected.get("view") == "ROW_MODEL":
+            require(projected.get("expectedRevision", self.revision) == self.revision, "altra revisione ROW_MODEL")
+        if tool == SEARCH:
+            self.publication.search(args, self.identity)
+        if tool not in COMMANDS or self.gateway.resuming:
+            return
+        if tool == UPLOAD:
+            require(not self.started_upload, "secondo caricamento vietato")
+            self.started_upload = True
+            return
+        key = args.get("commandKey")
+        require(key and key not in self.keys, "commandKey mancante o già consumata")
+        self.keys.add(key)
+        if tool == PROFILE:
+            require(not self.unit, "profilazione dopo il piano")
+        if tool == PLAN:
+            require(not self.unit, "piano ripetuto")
+            self.unit = args["unitProfileRef"]
+            require(self.unit["schemaHash"] == self.refs.get("unitSchema", self.unit["schemaHash"]),
+                    "schema unità cambiato")
+        if tool == PREPARE:
+            require(self.station and self.station["revision"] == self.revision
+                    and args["analysisId"] == self.refs["analysisId"] and args["unitProfileRef"] == self.unit
+                    and (args["sourceId"], args["onboardingVersionId"]) == self.identity[:2]
+                    and args["expectedVersion"] == self.version and not self.publication.approved,
+                    "preparazione THS di altra pratica o versione")
+        if tool == DECIDE:
+            require(args["analysisId"] == self.refs["analysisId"] and args["expectedRevision"] == self.draft_revision,
+                    "decisione di altra revisione")
+            if "rowClassChoice" in args:
+                require(not self.revision and args["batchId"] == self.refs["review"], "scelta di altra bozza")
+                self.chosen = args["rowClassChoice"].get("classRef")
+            else:
+                require(self.reading and key == self.proposal_key and args.get("csvPlan") == self.reading
+                        and args.get("rowAction") == "PROPOSE",
+                        "decisione non richiesta al chatbot")
+                self.step["fingerprints"]["command"] = fingerprint(key)
+
+    def page(self, obs, args):
+        draft = obs["tableDraft"]
+        self.bind(draft)
+        review = draft["tableReviewId"]
+        require(self.refs.setdefault("review", review) == review
+                and draft["revision"] == obs["revision"] and draft["profileRef"] == self.unit,
+                "pagina della bozza incoerente")
+        catalog = sha("sha256:" + draft["catalogHash"])
+        require(self.catalog in (None, catalog), "catalogo cambiato nella discovery")
+        self.catalog = catalog
+        if not args.get("cursor"):
+            self.items = []
+        else:
+            require(self.draft["revision"] == draft["revision"]
+                    and self.draft["rowClass"].get("classRef") == draft["rowClass"].get("classRef"),
+                    "bozza cambiata fra pagine")
+        self.draft = draft
+        for item in draft.get("items") or []:
+            self.report.record(item.get("disposition", {}))
+            self.items.append(item)
+
+    def model(self, obs, args, step):
+        require(self.revision and type(obs["revision"]) is int and obs["revision"] == self.revision
+                and obs["analysisId"] == self.refs["analysisId"], "osservazione di altra revisione")
+        data = obs.get("data")
+        status = (data or obs).get("status")
+        if data is not None:
+            self.bind(data)
+            identity = data["sourceId"], uuid(data["practiceRef"]), uuid(data["modelId"])
+            require(self.identity in (None, identity) and data["batchId"] == obs["analysisId"]
+                    and type(data["version"]) is int and data["version"] >= self.version,
+                    "pratica, modello, batch o versione discordante")
+            self.identity, self.version = identity, data["version"]
+            if self.revision == 2:
+                require(obs["basisHash"] != self.first["progress"]["basisHash"], "base R1 riutilizzata")
+            offset = args.get("offset", 0)
+            if not offset:
+                self.fragments = []
+            require(offset == len(self.fragments), "pagina ROW_MODEL incompleta")
+            self.station = obs
+            self.fragments.extend(data.get("items", []))
+            for item in data.get("items", []):
+                self.report.record(item)
+        if step.get("tool") == PREPARE and not self.prepared:
+            if not data:
+                version = step["arguments"]["expectedVersion"]
+                require(type(version) is int and version >= self.version, "versione THS regredita")
+                self.version = version
+            self.verdict()
+        if not data or data.get("hasMore") or step.get("tool") == WAIT:
+            return
+        if status == "BLOCKED" and step.get("arguments", {}).get("view") == "TABLE_DRAFT":
+            self.step["semanticReasons"] = reasons(self.fragments)
+            self.report.finish("BLOCKED", "R2 bloccata dalla verifica" if self.revision == 2 else None)
+        elif self.first and self.revision == 1 and any("section" in item for item in self.fragments):
+            self.changes_read()
+
+    def changes_read(self):
+        feedback = [f for f in self.fragments if "section" in f]
+        require(len(feedback) == len(self.notes) and all(
+            f["section"] == n["section"] and f["target"] == n["target"] and f["comment"].strip()
+            and (not n.get("comment", "").strip() or f["comment"] == n["comment"])
+            for f, n in zip(feedback, self.notes)), "segnalazione MCP discordante")
+        self.feedback = feedback
+        self.recheck = [f["field"] for f in self.fragments if "field" in f]
+        check_feedback(self.first, self.notes, self.recheck)
+        self.report.passed("rettifica e riesame")
+
+    def verdict(self):
+        require(self.station and self.station["revision"] == self.revision, "base della revisione assente")
+        self.step["fingerprints"].update(basisHash=sha(self.station["basisHash"]), model=fingerprint(self.identity[2]),
+                                         fileHash=self.refs["fileHash"], catalogHash=self.catalog,
+                                         asset=fingerprint(self.refs["assetId"]), unit=fingerprint(self.unit),
+                                         practice=fingerprint(self.identity[1]), batch=fingerprint(self.refs["analysisId"]))
+        if self.revision == 1 and self.step["step"] == 1:
+            self.report.finish()
+            self.report.start(2)
+
+    def observe(self, obs, step, args):
+        self.bind(obs)
+        self.bind(obs.get("origin", {}))
+        if obs.get("unitSummary", {}).get("singleReadyUnitRef"):
+            self.bind({"unitRef": obs["unitSummary"]["singleReadyUnitRef"]})
+        if self.revision and "tableDraft" not in obs and "phase" not in obs:
+            self.publication.observe(obs)
+        if self.prepared and obs is not self.prepared and obs.get("challengeId"):
+            key = self.prepared["challengeId"]
+            self.gateway.expiries[key] = challenge_expiry(obs, previous=self.gateway.expiries[key])
+        if "unitRef" in obs and "schemaHash" in obs:
+            require(self.refs.setdefault("unitSchema", obs["schemaHash"]) == obs["schemaHash"], "schema unità cambiato")
+        if "tableDraft" in obs or ("phase" in obs and "revision" in obs and "station" not in obs):
+            if args.get("cursor") or (self.draft_revision is not None and "tableDraft" in obs and not self.draft):
+                require(obs["revision"] == self.draft_revision, "rilettura di altra revisione")
+            self.draft_revision = obs["revision"]
+            if "tableDraft" in obs:
+                self.page(obs, args)
+            else:
+                self.draft = None
+        elif "station" in obs or ("revision" in obs and "analysisId" in obs and self.revision):
+            self.model(obs, args, step)
+        elif "revision" in obs:
+            require(obs["revision"] == self.revision, "pratica di altra revisione")
+        if "batchId" in obs:
+            expected = self.refs.get("review") if "tableDraft" in obs or "phase" in obs else self.refs["analysisId"]
+            require(obs["batchId"] == expected, "batch discordante")
+
+    def preparation(self, body):
+        challenge = uuid(body["challengeId"])
+        require(body["lockVersion"] == self.version + 1
+                and (body["sourceId"], body["onboardingVersionId"]) == self.identity[:2]
+                and body["basisHash"] == self.station["basisHash"] and body["revision"] == self.revision
+                and challenge not in self.gateway.expiries, "ricevuta review.prepare negativa o incoerente")
+        if self.prepared:
+            require(all(body[k] == self.prepared[k] for k in ("receiptRef", "configurationHash", "profileHash")),
+                    "rinnovo su altra ricevuta")
+        self.version = body["lockVersion"]
+        self.prepared = body
+        self.gateway.expiries[challenge] = challenge_expiry(body)
+
+    def propose(self, plans):
+        require(self.revision == int(bool(self.feedback)), "manca la rilettura ROW_MODEL della rettifica")
+        selected = self.draft["rowClass"]["classRef"]
+        require(selected and (not self.chosen or selected == self.chosen), "classe discordante")
+        self.revision += 1
+        self.reading = proposal(self.gateway, self.decisions, self.items, selected,
+                                self.revision, self.feedback, self.recheck)
+        matching = [args for args in plans if args.get("csvPlan", self.reading) == self.reading]
+        require(len(matching) == 1, "proposta assente o ambigua")
+        args = matching[0]
+        self.proposal_key = self.draft.get("proposalKey", args["commandKey"])
+        if self.revision == 1:
+            self.report.passed("profilo e proposta")
+        return DECIDE, dict(args, csvPlan=self.reading)
+
+    def choose(self, options):
+        calls = [(a["tool"], a["arguments"]) for a in options if a.get("tool") in self.gateway.tools]
+        choices = [args for tool, args in calls if tool == DECIDE and "rowClassChoice" in args]
+        if choices:
+            row = (self.draft or {}).get("rowClass", {})
+            return DECIDE, row_class(self.gateway, self.decisions, choices, row, [i["name"] for i in self.items])
+        plans = [args for tool, args in calls if tool == DECIDE and args.get("rowAction") == "PROPOSE"]
+        if self.draft and self.items and not self.draft.get("nextCursor"):
+            if self.draft.get("proposalKey") and not plans and any(
+                    tool == READ and a.get("view") == "TABLE_DRAFT" for tool, a in calls):
+                plans.append(dict(analysisId=self.draft["analysisId"], commandKey=self.draft["proposalKey"],
+                                  expectedRevision=self.draft["revision"], rowAction="PROPOSE"))
+            if plans:
+                return self.propose(plans)
+        reads = [(tool, args) for tool, args in calls if tool not in COMMANDS]
+        if len(reads) > 1:
+            view = "ROW_MODEL" if self.first and not self.feedback else "TABLE_DRAFT"
+            reads = [(t, a) for t, a in reads if (t == READ and a.get("view") == view)
+                     or (t == PREVIEW and a.get("unitRef") == self.refs.get("unitRef"))]
+        require(len(reads) == 1, "alternativa next assente o ambigua")
+        return reads[0]
+
+    def review(self, challenge, deadline):
+        require(self.prepared and challenge == self.prepared["challengeId"]
+                and self.version == self.prepared["lockVersion"], "THS senza preparazione coerente")
+        self.checking_first = not self.first
+        session = self.gateway.card(challenge)
+        card = session["card"]
+        expiry = self.gateway.expiries[challenge]
+        if deadline is not None:
+            expiry = min(expiry, deadline) if expiry is not None else deadline
+        self.gateway.expiries[challenge] = challenge_expiry(card["progress"], card, previous=expiry)
+        self.gateway.require_live(challenge)
+        self.bind(card["progress"])
+        self.bind(card["reviewSnapshot"]["file"])
+        self.report.record(*card["rowModel"]["result"].get("rules", []))
+        details = inspect_card(card, self.raw, self.refs["assetId"], self.unit, self.station, challenge,
+                               self.reading, self.items, self.version)
+        require(details["catalogHash"] == self.catalog
+                and card["rowModel"]["plan"]["roots"]["record"] == self.draft["rowClass"]["classRef"],
+                "revisione, catalogo o classe discordante dalla preparazione")
+        self.checking_first = False
+        target = self.report.steps[self.revision - 1]
+        target["receiptEvidence"] = "ricevuta Onboarding riletta in THS"
+        target["fingerprints"].update(details)
+        if self.first:
+            self.step["difference"] = compare(self.first, card, self.notes, self.reading["answer"], self.feedback)
+            require(set(self.recheck) <= set(card["rowModel"]["plan"]["change"]["recheck"]),
+                    "riesame MCP non conservato")
+            self.report.passed("confronto R2")
+            self.step["observed"].append("R2 confrontata in THS")
+            reply = self.publication.confirm(self.gateway, challenge, session, self.raw)
+            self.bind(reply)
+            self.version = reply["lockVersion"]
+            return
+        self.report.passed("verifica R1", 1)
+        self.report.passed("scheda R1")
+        self.first = card
+        self.step["observed"].append("R1 verificata in THS")
+        self.report.exchange("feedback", "revisore", "driver")
+        groups = {g["id"] for g in card["rowModel"]["plan"]["groups"]}
+        header = card["rowModel"]["source"]["projection"]["header"]
+        require(self.notes and all(
+            (n["section"] == "IDENTITY" and n["target"] in groups)
+            or (n["section"] == "FIELD" and n["target"] in header) for n in self.notes),
+            "segnalazione non applicabile alla scheda")
+        result = self.gateway.changes(challenge, session, self.notes)
+        self.bind(result)
+        require(result.get("revision", 1) == 1 and result["state"] == "CHANGES_REQUESTED"
+                and same_notes(result["reviewFeedback"], self.notes)
+                and result["onboardingVersionId"] == self.identity[1] and result["sourceId"] == self.identity[0]
+                and result["lockVersion"] == card["lockVersion"] + 1
+                and result["basisHash"] == self.station["basisHash"], "richiesta modifiche non registrata")
+        self.version = result["lockVersion"]
+        self.step["fingerprints"]["feedback"] = fingerprint(self.notes)
+        # Rilettura senza ripetere il comando umano.
+        closed = self.gateway.card(challenge)["card"]
+        self.bind(closed)
+        progress = closed.get("progress", {})
+        self.bind(progress)
+        require(progress.get("revision", 1) == 1 and progress.get("lockVersion", self.version) == self.version,
+                "ricevuta di modifica di altra revisione")
+        require(closed.get("source_id", self.identity[0]) == self.identity[0]
+                and closed.get("onboarding_version_id", self.identity[1]) == self.identity[1]
+                and closed["challenge_id"] == challenge and closed["status"] == "CANCELLED"
+                and closed["onboardingState"] == "CHANGES_REQUESTED", "sfida R1 ancora valida")
+
+        self.prepared = None
+        self.draft = None
+        self.draft_revision = None
+
+    def human(self, human, deadline):
+        self.report.record(human)
+        self.bind(human)
+        if human["decisionKind"] == "CHOOSE_FILE":
+            handoff = self.gateway.challenge(human["reviewUrl"], True)
+            self.bind({"handoffId": handoff})
+            if self.handoff is None:
+                require("assetId" not in self.refs and (deadline is None or deadline > time.time()),
+                        "asset già caricato o selettore scaduto")
+                receipt = self.gateway.upload(handoff, self.filename, self.raw)
+                self.bind(receipt)
+                self.handoff = handoff
+        else:
+            require(human["decisionKind"] == "APPROVE_OR_REJECT" and not self.publication.approved,
+                    "richiesta HUMAN fuori perimetro")
+            self.review(self.gateway.challenge(human["reviewUrl"]), deadline)
+
+    def guard(self, tool, args, obs, step):
+        # I token, le chiavi e i codici diagnostici non rappresentano progressi.
+        state = {k: obs[k] for k in ("phase", "revision", "counts", "station", "status", "state") if k in obs}
+        state.update(owner=self.version, modelState=obs.get("data", {}).get("status"), changes=bool(self.feedback),
+                     proposals=self.revision, human=bool(self.first), approved=self.publication.approved)
+        page = {k: args[k] for k in ("view", "offset", "jobId", "unitRef") if k in args}
+        page["columns"] = [i.get("ordinal") for i in obs.get("tableDraft", {}).get("items") or []]
+        key = fingerprint([tool, page, state, step.get("tool")])
+        self.cycles[key] = self.cycles.get(key, 0) + 1
+        require(self.cycles[key] <= 4, "ciclo next senza progressi dopo " + tool)
+
+    def follow(self, step):
+        options = step.get("alternatives", [])
+        human = step.get("human")
+        dates = [step.get("deadline")]
+        if options:
+            humans = [opt for opt in options if opt.get("human")]
+            if humans:
+                require(len(humans) == 1, "sfida THS ambigua")
+                human = humans[0]["human"]
+                dates.append(humans[0].get("deadline"))
+                options = [opt for opt in options if not opt.get("human")] or humans
+            tool, args = self.choose(options)
+            step = next((opt for opt in options if opt.get("arguments") is args), step)
+        else:
+            tool, args = step.get("tool"), step.get("arguments")
+        require(tool in self.gateway.tools and isinstance(args, dict), "next senza strumento pubblicato o argomenti")
+        dates.extend([step.get("deadline"), (human or {}).get("expiresAt")])
+        deadline = min((instant(t) for t in dates if t), default=None)
+        if human:
+            require(tool not in COMMANDS, "continuazione THS con comando estraneo")
+            self.bind(args)
+            self.bind(args.get("resumeArguments", {}))
+            self.human(human, deadline)
+        elif "pollAfterSeconds" in step:
+            delay = step.get("pollAfterSeconds", 0)
+            require(0 <= delay < self.gateway.end - time.monotonic(), "tempo di attesa esaurito")
+            if delay:
+                time.sleep(delay)
+        if not human and deadline is not None and tool in COMMANDS | {WAIT}:
+            require(deadline > time.time(), "attesa scaduta")
+        return tool, args
+
+    def run(self):
+        tool, args = UPLOAD, self.gateway.discover()
+        while True:
+            self.before(tool, args)
+            obs, step, error = self.gateway.call(tool, args)
+            if tool == WAIT:
+                self.bind(self.gateway.envelope)
+            self.guard(tool, args, obs, step)
+            if tool == PREPARE and not error:
+                self.preparation(obs)
+            self.observe(obs, step, self.gateway.read_args)
+            if self.step["outcome"] == "BLOCKED":
+                return
+            if step.get("action") == "DONE":
+                require(not error and self.publication.selector and tool in (SEARCH, WAIT),
+                        "next terminato prima della lettura UDP")
+                self.publication.receipt(obs, step)
+                return
+            tool, args = self.follow(step)
+
+
+def run(cfg, filename, raw, decisions, notes, transport=https, *, oracle=None, outcome_file=None):
+    report = Report()
+    flow = None
+    try:
+        require(0 < len(raw) <= cfg["limits"]["csvBytes"], "dimensione CSV fuori limite")
+        report.current["fingerprints"]["fileHash"] = digest(raw)
+        gateway = Gateway(cfg, report, transport)
+        flow = Flow(gateway, filename, raw, decisions, notes, oracle, outcome_file)
+        flow.run()
+        require(time.monotonic() <= gateway.end, "tempo esaurito")
+    except Divergence as error:
+        report.finish("ERROR", str(error))
+    except (OSError, http.client.HTTPException):
+        report.finish("ERROR", "trasporto o materiale di sessione indisponibile")
+    except (csv.Error, re.error, ValueError, KeyError, TypeError, IndexError, AttributeError,
+            StopIteration, RecursionError, OverflowError):
+        report.finish("ERROR", "documento non conforme")
+    if flow and flow.checking_first:
+        report.steps[0]["checks"]["verifica R1"] = "FAIL"
+        report.steps[0].update(outcome="ERROR", firstDivergence=report.current["firstDivergence"],
+                               receiptEvidence="ricevuta R1 non valida")
+    return report.steps

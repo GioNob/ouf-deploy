@@ -1,0 +1,291 @@
+"""Verifiche indipendenti sui dati visibili, senza serializzare risposte private."""
+import csv
+import io
+import re
+import time
+from collections import Counter
+from datetime import datetime
+
+from .common import digest, fingerprint, require, sha, uuid
+
+# Unicode White_Space di CellWhitespace, senza i separatori U+001C–001F di str.strip().
+WHITESPACE = ("\t\n\v\f\r \x85\xa0\u1680\u2028\u2029\u202f\u205f\u3000"
+              + "".join(map(chr, range(0x2000, 0x200b))))
+
+
+CHECKS = (
+    ("profilo e proposta", "verifica R1"),
+    ("scheda R1", "rettifica e riesame", "confronto R2", "righe del piano"),
+    ("approvazione", "installazione"),
+    ("visibilità", "selettore della pubblicazione"),
+    ("ricevuta UDP", "esecuzione ed esclusioni effettive", "generazione"),
+)
+
+
+class Report:
+    def __init__(self):
+        self.steps = [dict(step=i, expected=goal, observed=[], outcome="NON ESEGUITO",
+                           fingerprints={}, decisions=[], exchanges=[], firstDivergence=None)
+                      for i, goal in enumerate((
+                          "CSV e modello v2 con PASS o BLOCKED motivato",
+                          "Rettifica THS, R2 verificata e confronto con R1",
+                          "Pubblicazione", "Esecuzione", "Lettura UDP"), 1)]
+        for step, names in zip(self.steps, CHECKS, strict=True):
+            step["checks"] = dict.fromkeys(names, "NON ESEGUITO")
+        self.start(1)
+
+    def start(self, number):
+        self.current = self.steps[number - 1]
+        self.started = time.monotonic()
+        self.exchange("input", "banco", "driver")
+
+    def exchange(self, name, producer, consumer, rpc_id=None):
+        entry = dict(operation=name, producer=producer, consumer=consumer)
+        if rpc_id:
+            entry["rpcId"] = rpc_id
+        self.current["exchanges"].append(entry)
+
+    def record(self, *objects):
+        # Solo etichette tecniche. Testi liberi, link, token e valori CSV non vanno nel rapporto.
+        entry = self.current["exchanges"][-1]
+        for obj in objects:
+            for key in ("workflowState", "state", "status", "phase", "station", "code", "reasonCode",
+                        "decisionKind", "unitKind", "challengeStatus", "action", "outcome", "kind", "verdict"):
+                if key in obj:
+                    value = obj[key]
+                    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]{0,95}", value):
+                        value = fingerprint(value)
+                    pair = {key: value}
+                    seen = entry.setdefault("observations", [])
+                    if pair not in seen:
+                        seen.append(pair)
+
+    def passed(self, name, number=None):
+        step = self.steps[number - 1] if number else self.current
+        require(name in step["checks"], "verifica sconosciuta")
+        step["checks"][name] = "PASS"
+        if all(v == "PASS" for v in step["checks"].values()):
+            step["outcome"] = "PASS"
+
+    def finish(self, status=None, failure=None):
+        checks = self.current["checks"]
+        missing = next((k for k, v in checks.items() if v == "NON ESEGUITO"), None)
+        if status in ("ERROR", "BLOCKED"):
+            checks[missing or next(reversed(checks))] = "FAIL"
+        else:
+            status = "PASS" if all(v == "PASS" for v in checks.values()) else "NON ESEGUITO IN PARTE"
+        self.current.update(outcome=status, elapsedMs=int(1000 * (time.monotonic() - self.started)))
+        if failure:
+            self.current["firstDivergence"] = dict(self.current["exchanges"][-1], reason=failure)
+
+
+def csv_rows(raw, delimiter):
+    require(len(delimiter) == 1, "separatore inatteso")
+    reader = csv.reader(io.StringIO(raw.decode("utf-8-sig"), newline=""), delimiter=delimiter, strict=True)
+    header = next(reader)
+    require(header and all(header) and len(set(header)) == len(header), "intestazioni ambigue")
+
+    def records():
+        while True:
+            line = reader.line_num + 1
+            row = next(reader, None)
+            if row is None:
+                return
+            if not row or (len(header) > 1 and not any(cell.strip(WHITESPACE) for cell in row)):
+                continue
+            require(len(row) >= len(header) and not any(cell.strip(WHITESPACE) for cell in row[len(header):]),
+                    f"numero di celle errato alla riga {line}")
+            yield dict(zip(header, row))
+    return header, records()
+
+
+def profile(raw, delimiter):
+    header, rows = csv_rows(raw, delimiter)
+    counts = {name: Counter() for name in header}
+    n = 0
+    for n, row in enumerate(rows, 1):
+        for field, cell in row.items():
+            if cell:
+                counts[field][cell] += 1
+    require(n, "CSV vuoto")
+    stats = {k: dict(nullCount=n - sum(v.values()), distinctCount=len(v), frequenciesHash=fingerprint(v))
+             for k, v in counts.items()}
+    return header, dict(fileHash=digest(raw), rowCount=n, columns=stats)
+
+
+def challenge_expiry(progress, card=None, previous=None):
+    flags = {"challengeExpired": False, "challengeStatus": "CREATED", "humanReviewPending": True}
+    dates = [] if previous is None else [previous]
+    for obj in (progress, card or {}):
+        for key, expected in flags.items():
+            if key in obj:
+                require(type(obj[key]) is type(expected) and obj[key] == expected, "sfida THS scaduta o non pendente")
+        for name in ("challengeExpiresAt", "expiresAt", "expires_at", "challenge_expires_at"):
+            if name in obj:
+                instant = datetime.fromisoformat(obj[name])
+                require(instant.tzinfo, "scadenza THS senza fuso")
+                dates.append(instant.timestamp())
+    return min(dates, default=None)
+
+
+def inspect_card(card, raw, asset, unit, station, challenge, proposal, items, owner_version):
+    data = station["data"]
+    model, progress = card["rowModel"], card["progress"]
+    version = card["lockVersion"]
+    revision = station["revision"]
+    require(card["csvPractice"] is True and card["challenge_id"] == progress["challengeId"] == challenge
+            and card["status"] == "CREATED" and card["onboardingState"] == progress["state"] == "IN_REVIEW"
+            and card["onboarding_version_id"] == progress["onboardingVersionId"] == data["practiceRef"]
+            and card["source_id"] == progress["sourceId"] == data["sourceId"]
+            and card["reviewSnapshot"]["file"]["assetId"] == asset
+            and progress["humanReviewPending"] is True and progress["challengeExpired"] is False
+            and progress["challengeStatus"] == "CREATED"
+            and version == progress["lockVersion"] == owner_version
+            and sha(card["configuration_hash"]) == progress["configurationHash"], "scheda THS discordante")
+    require(model["analysisId"] == data["modelId"]
+            and model["revision"] == progress["revision"] == revision and model["result"]["status"] == "PASS"
+            and "approval" not in model["result"], "modello non verificato o già approvato")
+    source, plan = model["source"], model["plan"]
+    projection = source["projection"]
+    header, observed = profile(raw, projection["delimiter"])
+    require(source["mode"] == "CSV" and source["sourceId"] == data["sourceId"]
+            and source["unitProfileRef"] == unit and projection["header"] == header
+            and all(source["observed"][k] == v for k, v in observed.items()) and set(projection["columns"]) == set(header),
+            "profilo o file discordante")
+    schema = fingerprint(dict(schemaVersion=source["schemaVersion"], projection=projection))
+    require(source["schemaHash"] == schema, "schemaHash discordante")
+    binding = dict(planHash=fingerprint(plan), profileHash=fingerprint(source),
+                   basisHash=fingerprint({k: v for k, v in model.items() if k != "result"}))
+    require(all(model["result"]["binding"][k] == v for k, v in binding.items())
+            and binding["basisHash"] == progress["basisHash"]
+            == station["basisHash"] and binding["profileHash"] == progress["profileHash"], "binding discordante")
+    rules = model["result"]["rules"]
+    require(rules and all(r["status"] == "PASS" for r in rules)
+            and any(r.get("owner") == "SEMANTIC" for r in rules), "verifica Semantic non positiva")
+    require([leaf["field"] for leaf in plan["leaves"]] == [i["name"] for i in items] == header
+            and plan["grain"] == proposal["grain"] and plan["roots"]["dataset"] == proposal["dataset"],
+            "copertura o interpretazione discordante")
+    keys = [g["key"] for g in plan["groups"] if g["action"] == "INCLUDE"]
+    if "key" in proposal:
+        require(keys == [proposal["key"]], "chiave discordante")
+    else:
+        require(plan["groups"] == proposal["groups"], "gruppi discordanti")
+    abstained = 0
+    for leaf, item in zip(plan["leaves"], items, strict=True):
+        field = leaf["field"]
+        spec = proposal["fields"].get(field, {})
+        require(leaf["dependsOn"] == spec.get("dependsOn", [])
+                and all(leaf.get(k) == spec[k] for k in ("reader", "transformations") if k in spec),
+                "lettura del campo diversa dalla proposta")
+        disp = item["disposition"]
+        if leaf["action"] == "EXCLUDE":
+            require(not disp.get("publicationRef"),
+                    "esclusione inattesa")
+            abstained += 1
+        else:
+            require(leaf["action"] == "INCLUDE" and leaf["target"]["propertyIri"] == disp["publicationRef"]["semanticId"]
+                    and (leaf["target"]["role"] == "IDENTITY") == any(field in key for key in keys),
+                    "proprietà o ruolo discordante")
+    catalog = model["catalog"]
+    return dict(**binding, fileHash=digest(raw), schemaHash=schema, unitSchemaHash=unit["schemaHash"], rulesHash=fingerprint(rules),
+                catalogHash=sha(catalog["hash"]), receipt=fingerprint(uuid(progress["receiptRef"])),
+                challenge=fingerprint(challenge), configurationHash=card["configuration_hash"],
+                coverage=[len(header), len(header)], abstentions=abstained, ownerVersion=version)
+
+
+def same_notes(received, notes):
+    # La serializzazione del record Java può esplicitare il null.
+    def normalize(note):
+        return {k: v for k, v in note.items() if k != "comment" or v is not None}
+    return list(map(normalize, received)) == list(map(normalize, notes))
+
+
+def compare(first, second, notes, answer, feedback):
+    a, b = first["rowModel"], second["rowModel"]
+    old, new = a["plan"], b["plan"]
+    change = new["change"]
+    require(a["source"] == b["source"] and a["tenant"] == b["tenant"] and a["catalog"] == b["catalog"]
+            and first["progress"].get("generation") == second["progress"].get("generation")
+            and first["progress"]["receiptRef"] != second["progress"]["receiptRef"]
+            and first["configuration_hash"] != second["configuration_hash"]
+            and first["challenge_id"] != second["challenge_id"], "continuità o nuova attestazione assente")
+    require(second["previousPlan"] == old and same_notes(second["previousFeedback"], notes)
+            and change["previousRevision"] == a["revision"] == b["revision"] - 1
+            and change["previousBasisHash"] == first["progress"]["basisHash"]
+            and change["event"] == "CHANGES_REQUESTED" and change["channel"] == "THS"
+            and change["question"] == " ".join(n["comment"] for n in feedback)
+            and change["answer"] == answer, "storico o risposta THS discordante")
+    header = a["source"]["projection"]["header"]
+    fields = set(header)
+    def substance(leaf):
+        return {k: sorted(v) if k == "dependsOn" else v for k, v in leaf.items()
+                if k in {"action", "target", "reader", "constructor", "transformations", "dependsOn",
+                         "nativeList", "codelist", "valueMapRef", "accessLabel"}}
+
+    changed = {x["field"] for x, y in zip(old["leaves"], new["leaves"], strict=True)
+               if substance(x) != substance(y)}
+    old_keys, new_keys = ({g["id"]: g.get("key") for g in p["groups"]} for p in (old, new))
+    for note in notes:
+        target = note["target"]
+        if note["section"] == "IDENTITY":
+            require(target in old_keys and target in new_keys and old_keys[target] != new_keys[target],
+                    "identità segnalata non rettificata")
+        else:
+            require(target in changed, "nessuna rettifica sostanziale sul campo segnalato")
+    declared = targets(notes, fields)
+    if any(old[k] != new[k] for k in ("nodes", "groups", "grain", "roots", "valueMaps")):
+        declared = fields.copy()
+    require(change["fields"] == [name for name in header if name in declared],
+            "campi di rettifica discordanti")
+    # Anche una motivazione diversa invalida la verifica della foglia intera.
+    affected = declared | {x["field"] for x, y in zip(old["leaves"], new["leaves"], strict=True)
+                           if fingerprint(x) != fingerprint(y)}
+    check_recheck(fields, (old, new), affected, change["recheck"])
+    return dict(identityChanged=old_keys != new_keys, leavesChanged=len(changed),
+                generationCompared="generation" in first["progress"],
+                changedOrdinals=[i for i, leaf in enumerate(new["leaves"]) if leaf["field"] in changed],
+                rechecked=len(set(change["recheck"])), answerHash=fingerprint(answer))
+
+
+def targets(notes, fields):
+    if any(n["section"] != "FIELD" for n in notes):
+        return fields.copy()
+    return {n["target"] for n in notes}
+
+
+def check_feedback(first, notes, recheck):
+    plan = first["rowModel"]["plan"]
+    fields = {leaf["field"] for leaf in plan["leaves"]}
+    check_recheck(fields, (plan,), targets(notes, fields), recheck)
+
+
+def check_recheck(fields, plans, affected, recheck):
+    adjacency = {field: set() for field in fields}
+    keys = set()
+    for plan in plans:
+        for group in plan["groups"]:
+            keys.update(group.get("key", []))
+        for node in plan["nodes"]:
+            for part in node["path"]:
+                keys.update(part.get("key", []))
+        for leaf in plan["leaves"]:
+            field = leaf["field"]
+            for other in leaf["dependsOn"]:
+                adjacency[field].add(other)
+                adjacency[other].add(field)
+    pending = list(affected)
+    while pending:
+        for neighbor in adjacency[pending.pop()] - affected:
+            affected.add(neighbor)
+            pending.append(neighbor)
+    if affected & keys:
+        affected = fields
+    require(recheck == [leaf["field"] for leaf in plans[0]["leaves"] if leaf["field"] in affected],
+            "riesame delle dipendenze incompleto o discordante")
+
+
+def reasons(items):
+    codes = [item["reasonCode"] for item in items if "reasonCode" in item]
+    require(codes, "BLOCKED senza motivazioni")
+    return [c if isinstance(c, str) and re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]{0,95}", c)
+            else fingerprint(c) for c in codes]

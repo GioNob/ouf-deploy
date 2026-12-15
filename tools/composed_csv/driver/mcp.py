@@ -1,0 +1,231 @@
+"""Streamable HTTP stateless e API browser THS. Nessun redirect o retry."""
+import http.client
+import json
+import re
+import ssl
+import time
+from urllib.parse import quote, urlsplit
+from uuid import uuid4
+
+from .common import digest, fingerprint, parse, require, uuid
+
+
+PROTOCOL = "2026-07-28"
+PREFIX = "io.modelcontextprotocol/"
+PICKER = "/trusted-human/managed-files/"
+REVIEW = "/trusted-human/onboarding/"
+UPLOAD = "source.file.upload"
+PROFILE = "source.file.profile"
+PREVIEW = "source.file.preview"
+PLAN = "source.analysis.plan"
+READ = "source.analysis.read"
+DECIDE = "source.analysis.decide"
+PREPARE = "source.onboarding.review.prepare"
+SEARCH = "urban.object.search"
+WAIT = "ouf.wait"
+COMMANDS = {UPLOAD, PROFILE, PLAN, DECIDE, PREPARE}
+TOOLS = COMMANDS | {UPLOAD + ".status", PREVIEW, READ, "source.onboarding.read", SEARCH, WAIT}
+
+
+def material(path):
+    value = path.read_text(encoding="utf-8").strip()
+    require(value and value.isprintable(), "materiale di sessione non valido")
+    return value
+
+
+def wire(value):
+    return json.dumps(value, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode()
+
+
+def https(cfg, method, path, headers, body, timeout):
+    target = urlsplit(cfg["gateway"])
+    tls = ssl.create_default_context(cafile=str(cfg["caFile"]))
+    conn = http.client.HTTPSConnection(target.hostname, target.port, context=tls, timeout=timeout)
+    try:
+        conn.request(method, path, body=body, headers=headers)
+        response = conn.getresponse()
+        require(response.status == 200 or (path != "/mcp" and response.status == 201),
+                f"Gateway HTTP {response.status}")
+        limit = cfg["limits"]["responseBytes"]
+        mime = response.headers.get_content_type()
+        if mime == "text/event-stream" and path == "/mcp":
+            # Stateless MCP: una risposta, senza dover attendere EOF.
+            data = []
+            while limit > 0:
+                line = response.readline(limit + 1)
+                limit -= len(line)
+                require(line and limit >= 0, "SSE incompleto o troppo grande")
+                if line.startswith(b"data:"):
+                    data.append(line[5:].strip())
+                elif not line.strip() and data:
+                    event = parse(b"\n".join(data))
+                    if "id" in event:
+                        return event
+                    data.clear()
+            require(False, "limite SSE")
+        require(mime == "application/json", "tipo di risposta inatteso")
+        raw = response.read(limit + 1)
+        require(len(raw) <= limit, "limite risposta")
+        return parse(raw)
+    finally:
+        conn.close()
+
+
+class Gateway:
+    def __init__(self, cfg, report, transport=https):
+        self.cfg, self.report, self.transport = cfg, report, transport
+        self.limits = cfg["limits"]
+        self.end = time.monotonic() + self.limits["seconds"]
+        self.tools = set()
+        self.count = 0
+        self.pending = None
+        self.read_args = {}
+        self.expiries = {}
+        self.resuming = False
+
+    def request(self, method, path, headers, body=None):
+        self.count += 1
+        left = self.end - time.monotonic()
+        require(self.count <= self.limits["requests"] and left > 0, "budget esaurito")
+        result = self.transport(self.cfg, method, path, headers, body, min(left, self.limits["timeout"]))
+        require(time.monotonic() <= self.end, "tempo esaurito")
+        return result
+
+    def rpc(self, method, **params):
+        rid = str(uuid4())
+        params["_meta"] = {PREFIX + "protocolVersion": PROTOCOL, PREFIX + "clientCapabilities": {},
+                           PREFIX + "clientInfo": {"name": "ouf-composed-csv", "version": "1"}}
+        msg = {"jsonrpc": "2.0", "id": rid, "method": method, "params": params}
+        headers = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json",
+                   "Mcp-Protocol-Version": PROTOCOL, "Mcp-Method": method,
+                   "Authorization": "Bearer " + material(self.cfg["bearerFile"])}
+        if "name" in params:
+            headers["Mcp-Name"] = params["name"]
+        self.report.exchange(params.get("name", method), "MCP", "driver", rid)
+        res = self.request("POST", "/mcp", headers, wire(msg))
+        require(res["jsonrpc"] == "2.0" and res["id"] == rid and "error" not in res
+                and isinstance(res.get("result"), dict), "risposta JSON-RPC non valida")
+        return res["result"]
+
+    def discover(self):
+        seen = set()
+        args = {}
+        while True:
+            page = self.rpc("tools/list", **args)
+            for tool in page["tools"]:
+                name = tool["name"]
+                if name in TOOLS:
+                    self.tools.add(name)
+                    if name == UPLOAD:
+                        attachment = "file" in tool["inputSchema"].get("properties", {})
+            if "nextCursor" not in page:
+                break
+            cursor = page["nextCursor"]
+            require(cursor and cursor not in seen, "cursore manifesto invalido")
+            seen.add(cursor)
+            args = {"cursor": cursor}
+        require(UPLOAD in self.tools, "upload assente dal manifesto")
+        supplied = self.cfg["upload"]
+        if attachment:
+            require("fileId" in supplied, "allegato richiesto dal manifesto")
+            link = material(supplied["downloadUrlFile"])
+            require(urlsplit(link).scheme == "https", "allegato non HTTPS")
+            return {"file": {"file_id": supplied["fileId"], "download_url": link, "mime_type": "text/csv"}}
+        require("pickerCookieFile" in supplied, "sessione picker richiesta")
+        return {}
+
+    def call(self, name, args):
+        require(name in self.tools, "strumento assente o fuori perimetro")
+        if name != WAIT:
+            self.read_args = args
+        elif "resumeArguments" in args:
+            self.read_args = args["resumeArguments"]
+        result = self.rpc("tools/call", name=name, arguments=args)
+        body = result.get("structuredContent")
+        if body is None:
+            body = parse(result["content"][0]["text"])
+        step = body.get("next")
+        require(isinstance(step, dict), "next mancante")
+        obs = (body.get("observation") or {}) if name == WAIT else body
+        self.report.record(body, obs, obs.get("data", {}), step)
+        self.envelope = body
+        error = result.get("isError", False)
+        self.resuming = False
+        if error:
+            # Una lettura può proseguire con una nuova proiezione. Un comando
+            # incerto si riprende solo su indicazione esplicita, senza modificarlo.
+            if name in COMMANDS:
+                require(step.get("tool") not in COMMANDS, "ripetizione diretta del comando")
+                if step.get("tool") == WAIT:
+                    self.pending = (name, fingerprint(args))
+            if self.pending:
+                require(body.get("retryable") is True and step.get("tool") == WAIT,
+                        "comando senza attesa autorizzata")
+            if "resumeArguments" in step.get("arguments", {}):
+                require(step["arguments"]["resumeArguments"] == self.read_args,
+                        "argomenti di ripresa diversi dalla richiesta")
+        if self.pending:
+            offered = step.get("arguments", {})
+            if step.get("tool") == WAIT:
+                if "resumeArguments" in offered:
+                    require(fingerprint(offered["resumeArguments"]) == self.pending[1],
+                            "ripresa con argomenti diversi")
+            else:
+                require(name == WAIT and (step.get("tool"), fingerprint(offered)) == self.pending,
+                        "ripresa di un comando diverso")
+                self.pending = None
+                self.resuming = True
+        return obs, step, error
+
+    def challenge(self, link, picker=False):
+        prefix, key = (PICKER, "handoff") if picker else (REVIEW, "challenge")
+        start = self.cfg["gateway"] + prefix + "?" + key + "="
+        require(link.startswith(start), "link THS estraneo al Gateway")
+        return uuid(link[len(start):])
+
+    def require_live(self, challenge):
+        expiry = self.expiries[challenge]
+        require(expiry is not None and expiry > time.time(), "sfida THS scaduta o senza scadenza")
+
+    def browser(self, route, path, csrf=None, data=None, filename=None):
+        picker = path.startswith(PICKER)
+        cookie = self.cfg["upload"]["pickerCookieFile"] if picker else self.cfg["reviewCookieFile"]
+        self.report.exchange(route, "THS", "driver")
+        headers = {"Cookie": material(cookie), "Accept": "application/json", "Cache-Control": "no-store"}
+        if csrf is not None:
+            header = csrf["csrfHeader"]
+            require(re.fullmatch("X-(X?CSRF)-TOKEN", header, re.I) and csrf["csrfToken"], "CSRF non valido")
+            headers[header] = csrf["csrfToken"]
+            headers["Origin"] = self.cfg["gateway"]
+            if filename:
+                headers.update({"Content-Type": "text/csv", "X-OUF-File-Name": quote(filename, safe=""),
+                                "X-Content-SHA256": digest(data)})
+            else:
+                headers["Content-Type"] = "application/json"
+                data = wire(data)
+        if csrf and not picker:
+            self.require_live(csrf["card"]["challenge_id"])
+        result = self.request("POST" if csrf else "GET", path, headers, data)
+        require(isinstance(result, dict), "risposta THS non valida")
+        self.report.record(result, result.get("card", {}), result.get("card", {}).get("progress", {}))
+        return result
+
+    def upload(self, handoff, filename, raw):
+        csrf = self.browser("picker.session", PICKER + "session")
+        result = self.browser("picker.upload", PICKER + "upload?handoff=" + handoff, csrf, raw, filename)
+        uuid(result["assetId"])
+        return result
+
+    def card(self, challenge):
+        return self.browser("review.card", REVIEW + "api/" + challenge)
+
+    def changes(self, challenge, session, notes):
+        card = session["card"]
+        return self.browser("review.changes", REVIEW + "api/" + challenge + "/changes", session,
+                            dict(configurationHash=card["configuration_hash"],
+                                 expectedVersion=card["lockVersion"], reviewFeedback=notes))
+
+    def confirm(self, challenge, session):
+        card = session["card"]
+        return self.browser("review.confirm", REVIEW + "api/" + challenge + "/confirm", session,
+                            dict(configurationHash=card["configuration_hash"], expectedVersion=card["lockVersion"]))
