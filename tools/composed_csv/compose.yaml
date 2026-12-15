@@ -1,0 +1,264 @@
+# Banco composto CSV. Le variabili arrivano da <dati>/generati/compose.env:
+# si avvia con `python banco.py accendi`, non direttamente.
+name: ${BANCO}
+
+x-materiale: &materiale
+  - orologio:/orologio:ro
+  - materiale:/materiale:ro
+  - ${GENERATI}:/generati:ro
+  - token:/token:ro
+# Chiavi e certificati: di root, sola lettura, leggibili solo da questo gruppo (custodia verificata dai moduli).
+x-custodia: &custodia ["10990"]
+x-java: &java
+  JAVA_TOOL_OPTIONS: >-
+    -Djavax.net.ssl.trustStore=/materiale/tls/fiducia.p12 -Djavax.net.ssl.trustStoreType=PKCS12
+    -Djavax.net.ssl.trustStorePassword=${TRUSTSTORE} -Djavax.net.ssl.keyStoreType=PKCS12
+    -Djavax.net.ssl.keyStorePassword=${TRUSTSTORE}
+x-apisix: &apisix
+  image: ${IMG_APISIX}
+  group_add: *custodia
+  env_file: ["${GENERATI}/gateway.env"]
+  environment: {APISIX_STAND_ALONE: "true"}
+  entrypoint: [bash, -c, "cp /usr/local/apisix/conf-banco/*.yaml /usr/local/apisix/conf/ && exec /docker-entrypoint.sh docker-start"]
+x-postgres: &postgres
+  image: ${IMG_POSTGRES}
+  healthcheck: {test: [CMD-SHELL, 'pg_isready -h 127.0.0.1 -U "$$POSTGRES_USER"'], interval: 2s, timeout: 3s, retries: 60}
+
+services:
+  pg-iam:
+    <<: *postgres
+    environment: {POSTGRES_USER: iam, POSTGRES_DB: iam, POSTGRES_PASSWORD_FILE: /run/password}
+    volumes: ["${MATERIALE}/password/pg-iam:/run/password:ro"]
+    tmpfs: [/var/lib/postgresql/data]  # il realm nasce per intero dal file importato; i soggetti sono fissati lì
+    networks: {rete: {aliases: ["pg-iam.${DOMINIO}"]}}
+  pg-mcp:
+    <<: *postgres
+    environment: {POSTGRES_USER: mcp, POSTGRES_DB: mcp, POSTGRES_PASSWORD_FILE: /run/password}
+    volumes: ["${MATERIALE}/password/pg-mcp:/run/password:ro", "pg-mcp:/var/lib/postgresql/data"]
+    networks: {rete: {aliases: ["pg-mcp.${DOMINIO}"]}}
+  pg-onboarding:
+    <<: *postgres
+    environment: {POSTGRES_USER: onboarding, POSTGRES_DB: onboarding, POSTGRES_PASSWORD_FILE: /run/password}
+    volumes: ["${MATERIALE}/password/pg-onboarding:/run/password:ro", "pg-onboarding:/var/lib/postgresql/data"]
+    networks: {rete: {aliases: ["pg-onboarding.${DOMINIO}"]}}
+  pg-semantic:
+    <<: *postgres
+    environment: {POSTGRES_USER: semantic, POSTGRES_DB: semantic, POSTGRES_PASSWORD_FILE: /run/password}
+    volumes: ["${MATERIALE}/password/pg-semantic:/run/password:ro", "pg-semantic:/var/lib/postgresql/data"]
+    networks: {rete: {aliases: ["pg-semantic.${DOMINIO}"]}}
+  pg-ingestion:
+    <<: *postgres
+    environment: {POSTGRES_USER: ingestion, POSTGRES_DB: ingestion, POSTGRES_PASSWORD_FILE: /run/password}
+    volumes: ["${MATERIALE}/password/pg-ingestion:/run/password:ro", "pg-ingestion:/var/lib/postgresql/data"]
+    networks: {rete: {aliases: ["pg-ingestion.${DOMINIO}"]}}
+  pg-udp:
+    <<: *postgres
+    image: ${IMG_POSTGIS}
+    environment: {POSTGRES_USER: udp, POSTGRES_DB: udp, POSTGRES_PASSWORD_FILE: /run/password}
+    volumes: ["${MATERIALE}/password/pg-udp:/run/password:ro", "pg-udp:/var/lib/postgresql/data"]
+    networks: {rete: {aliases: ["pg-udp.${DOMINIO}"]}}
+
+  custodia:
+    image: ${IMG_PYTHON}
+    command: [sh, -c, "rm -rf /d/* && cp -r /o/. /d/ && chown -R 0:10990 /d && find /d -type d -exec chmod 0755 {} + && find /d -type f -exec chmod 0440 {} + && mkdir -p /s/giornale /s/autorita && chown -R 10002:10002 /s && chmod -R go-rwx /s"]
+    volumes: ["${MATERIALE}:/o:ro", "materiale:/d", "stato-ingestion:/s"]
+    network_mode: none
+
+  oggetti:
+    image: ${IMG_MINIO}
+    command: [server, /data]
+    environment: {MINIO_ROOT_USER: "${S3_ACCESSO}", MINIO_ROOT_PASSWORD: "${S3_SEGRETO}"}
+    volumes: ["oggetti:/data"]
+    networks: {rete: {aliases: ["oggetti.${DOMINIO}"]}}
+
+  iam:
+    image: ${IMG_KEYCLOAK}
+    group_add: *custodia
+    command:
+      - start
+      - --import-realm
+      - --https-port=${PORTA_IAM}
+      - --hostname=https://iam.${DOMINIO}:${PORTA_IAM}
+      - --https-certificate-file=/materiale/tls/iam.pem
+      - --https-certificate-key-file=/materiale/tls/iam.key
+    environment:
+      KC_DB: postgres
+      KC_DB_URL: jdbc:postgresql://pg-iam.${DOMINIO}:5432/iam
+      KC_DB_USERNAME: iam
+      KC_DB_PASSWORD: ${PW_IAM}
+      KC_BOOTSTRAP_ADMIN_USERNAME: amministratore-iam
+      KC_BOOTSTRAP_ADMIN_PASSWORD: ${PW_IAM_ADMIN}
+    volumes: ["materiale:/materiale:ro", "${GENERATI}/realm:/opt/keycloak/data/import:ro"]
+    ports: ["127.0.0.1:${PORTA_IAM}:${PORTA_IAM}"]
+    depends_on: {pg-iam: {condition: service_healthy}}
+    networks: {rete: {aliases: ["iam.${DOMINIO}"]}}
+
+  credenziali:
+    image: ${IMG_PYTHON}
+    command: [python, -u, /servizi/credenziali.py, /generati/credenziali.json]
+    volumes: ["materiale:/materiale:ro", "${GENERATI}:/generati:ro", "${SERVIZI}:/servizi:ro", "token:/token"]
+    networks: [rete]
+
+  diritti:
+    image: ${IMG_PYTHON}
+    command: [python, -u, /servizi/diritti.py, /generati/diritti.json]
+    volumes: ["materiale:/materiale:ro", "${GENERATI}:/generati:ro", "${SERVIZI}:/servizi:ro"]
+    networks: {rete: {aliases: ["diritti.${DOMINIO}"]}}
+
+  orologio:
+    image: ${IMG_PYTHON}
+    command: [python, -u, /servizi/orologio.py]
+    volumes: ["${SERVIZI}:/servizi:ro", "orologio:/orologio"]
+    networks: [rete]
+
+  onboarding: &onboarding
+    image: ${IMG_ONBOARDING}
+    group_add: *custodia
+    environment:
+      <<: *java
+      SPRING_CONFIG_ADDITIONAL_LOCATION: file:/generati/onboarding/application.yml
+      JDK_JAVA_OPTIONS: -Djavax.net.ssl.keyStore=/materiale/tls/onboarding.p12 -XX:MaxRAMPercentage=70
+    volumes: *materiale
+    mem_limit: 2g
+    depends_on: {pg-onboarding: {condition: service_healthy}}
+    networks: {rete: {aliases: ["onboarding-http.${DOMINIO}"]}}
+  # Stessa immagine e stesso database: ingresso HTTPS per le rotte private e per i mandati.
+  onboarding-tls:
+    <<: *onboarding
+    environment:
+      <<: *java
+      SPRING_CONFIG_ADDITIONAL_LOCATION: file:/generati/onboarding-tls/application.yml
+      JDK_JAVA_OPTIONS: -Djavax.net.ssl.keyStore=/materiale/tls/onboarding.p12 -XX:MaxRAMPercentage=70
+    networks: {rete: {aliases: ["onboarding.${DOMINIO}", "authorization.${DOMINIO}"]}}
+
+  semantic: &semantic
+    image: ${IMG_SEMANTIC}
+    group_add: *custodia
+    environment:
+      <<: *java
+      SPRING_CONFIG_ADDITIONAL_LOCATION: file:/generati/semantic/application.yml
+      JDK_JAVA_OPTIONS: -Djavax.net.ssl.keyStore=/materiale/tls/semantic.p12
+    volumes:
+      - materiale:/materiale:ro
+      - ${GENERATI}:/generati:ro
+      - token:/token:ro
+      - ${ONTOPIA}:/ontopia:ro
+    mem_limit: 6g
+    depends_on: {pg-semantic: {condition: service_healthy}}
+    networks: {rete: {aliases: ["semantic-http.${DOMINIO}"]}}
+  semantic-tls:
+    <<: *semantic
+    environment:
+      <<: *java
+      SPRING_CONFIG_ADDITIONAL_LOCATION: file:/generati/semantic-tls/application.yml
+      JDK_JAVA_OPTIONS: -Djavax.net.ssl.keyStore=/materiale/tls/semantic.p12
+    networks: {rete: {aliases: ["semantic.${DOMINIO}"]}}
+
+  ingestion: &ingestion
+    image: ${IMG_INGESTION}
+    group_add: *custodia
+    environment: &ambiente-ingestion
+      <<: *java
+      SPRING_CONFIG_ADDITIONAL_LOCATION: file:/generati/ingestion/application.yml
+      JDK_JAVA_OPTIONS: -Djavax.net.ssl.keyStore=/materiale/tls/ingestion.p12 -XX:MaxRAMPercentage=70
+    volumes: *materiale
+    mem_limit: 1536m
+    depends_on: {pg-ingestion: {condition: service_healthy}}
+    networks: {rete: {aliases: ["ingestion-http.${DOMINIO}"]}}
+  ingestion-tls:
+    <<: *ingestion
+    environment:
+      <<: *ambiente-ingestion
+      SPRING_CONFIG_ADDITIONAL_LOCATION: file:/generati/ingestion-tls/application.yml
+    # Il giornale dei lotti ammette un solo processo: lo monta soltanto questa istanza.
+    volumes: ["materiale:/materiale:ro", "${GENERATI}:/generati:ro", "token:/token:ro", "stato-ingestion:/stato"]
+    networks: {rete: {aliases: ["ingestion.${DOMINIO}"]}}
+
+  udp: &udp
+    image: ${IMG_UDP}
+    group_add: *custodia
+    environment: &ambiente-udp
+      <<: *java
+      SPRING_CONFIG_ADDITIONAL_LOCATION: file:/generati/udp/application.yml
+      JDK_JAVA_OPTIONS: -Djavax.net.ssl.keyStore=/materiale/tls/udp.p12 -XX:MaxRAMPercentage=70
+      AWS_ACCESS_KEY_ID: ${S3_ACCESSO}
+      AWS_SECRET_ACCESS_KEY: ${S3_SEGRETO}
+    volumes: *materiale
+    mem_limit: 1536m
+    depends_on: {pg-udp: {condition: service_healthy}}
+    networks: {rete: {aliases: ["udp-http.${DOMINIO}"]}}
+  udp-tls:
+    <<: *udp
+    environment:
+      <<: *ambiente-udp
+      SPRING_CONFIG_ADDITIONAL_LOCATION: file:/generati/udp-tls/application.yml
+    networks: {rete: {aliases: ["udp.${DOMINIO}"]}}
+
+  gateway:
+    <<: *apisix
+    volumes: ["materiale:/materiale:ro", "${GENERATI}/gateway:/usr/local/apisix/conf-banco:ro"]
+    ports: ["127.0.0.1:${PORTA_PUBBLICA}:${PORTA_PUBBLICA}"]
+    networks: {rete: {aliases: ["api.${DOMINIO}"]}}
+  gateway-privato:
+    <<: *apisix
+    volumes: ["materiale:/materiale:ro", "${GENERATI}/gateway-privato:/usr/local/apisix/conf-banco:ro"]
+    networks: {rete: {aliases: ["interno.${DOMINIO}", "scambio.${DOMINIO}"]}}
+
+  m8:
+    image: ${IMG_GATEWAY}
+    group_add: *custodia
+    command: [analysis-batch]
+    environment: {OUF_ANALYSIS_BATCH_PROFILE: /generati/m8.json}
+    volumes: ["materiale:/materiale:ro", "${GENERATI}:/generati:ro"]
+    networks: {rete: {aliases: ["m8.${DOMINIO}"]}}
+
+  mcp-migrazione:
+    image: ${IMG_MCP}
+    group_add: *custodia
+    command: [migrate]
+    env_file: ["${GENERATI}/mcp.env"]
+    volumes: *materiale
+    depends_on: {pg-mcp: {condition: service_healthy}}
+    networks: [rete]
+  mcp: &mcp
+    image: ${IMG_MCP}
+    group_add: *custodia
+    command: [server]
+    env_file: ["${GENERATI}/mcp.env"]
+    volumes: *materiale
+    depends_on: {mcp-migrazione: {condition: service_completed_successfully}}
+    networks: {rete: {aliases: ["mcp-http.${DOMINIO}", "mcp.${DOMINIO}"]}}
+  mcp-manutenzione:
+    <<: *mcp
+    command: [maintenance-worker]
+    networks: [rete]
+
+  # Programmi a termine lanciati da banco.py, dentro la rete del banco.
+  strumenti:
+    image: ${IMG_PYTHON}
+    profiles: [strumenti]
+    entrypoint: [python, -u]
+    volumes: ["materiale:/materiale:ro", "${GENERATI}:/generati", "${SERVIZI}:/servizi:ro", "${SESSIONI}:/sessioni", "token:/token:ro"]
+    networks: [rete]
+
+  driver:
+    image: ${IMG_PYTHON}
+    profiles: [strumenti]
+    entrypoint: [python, -B, -u]
+    working_dir: /driver
+    volumes: ["${DRIVER}:/driver:ro", "${SESSIONI}:/sessioni"]
+    networks: [rete]
+
+networks:
+  rete: {}
+volumes:
+  pg-mcp:
+  pg-onboarding:
+  pg-semantic:
+  pg-ingestion:
+  pg-udp:
+  stato-ingestion:
+  orologio:
+  materiale:
+  oggetti:
+  token:

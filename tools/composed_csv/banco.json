@@ -1,0 +1,32 @@
+{
+  "progetto": "ouf-banco-csv",
+  "dati": "../../../_corsie/banco",
+  "moduli": {
+    "mcp": {"sorgente": "../../../wt-105", "rif": "lavoro"},
+    "gateway": {"sorgente": "../../../wt-106", "rif": "a5ab877"},
+    "onboarding": {"sorgente": "../../../wt-107", "rif": "d8580db"},
+    "semantic": {"sorgente": "../../../wt-108", "rif": "lavoro"},
+    "ingestion": {"sorgente": "../../../wt-109", "rif": "lavoro"},
+    "udp": {"sorgente": "../../../wt-110", "rif": "25d5042"}
+  },
+  "ontopia": "../../../wt-101/target/ontopia-696a5b5-v101-default",
+  "driver": "../../../wt-113",
+  "diritti": "servizio",
+  "porte": {"pubblica": 18443, "iam": 18446},
+  "dominio": "banco.test",
+  "installazione": "banco-csv",
+  "tenant": "ente-di-prova",
+  "realm": "ouf",
+  "udienza": "ouf-api-gateway",
+  "immagini": {
+    "postgres": "postgres:17-alpine",
+    "postgis": "postgis/postgis:17-3.5-alpine",
+    "apisix": "apache/apisix:3.18.0-debian",
+    "keycloak": "quay.io/keycloak/keycloak@sha256:82a77884f3af238beab1e7afd63b5f530e1b5c0590bd7aa60b40a40463e29b2c",
+    "python": "python:3.12-slim"
+  },
+  "minio": {
+    "url": "https://github.com/minio/minio/releases/download/RELEASE.2025-09-07T16-13-09Z/minio.linux-amd64.RELEASE.2025-09-07T16-13-09Z",
+    "sha256": "7c5bd8512c6e966455b1d198209358b2d191c77a83ab377c4073281065fb855f"
+  }
+}
