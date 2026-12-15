@@ -1,7 +1,7 @@
 """C7. Pinned installer with simulated hosts, plus temporary OpenSSL and JSSE clients."""
 from contextlib import contextmanager
 from copy import deepcopy
-from ipaddress import IPv4Address
+from ipaddress import IPv4Address, ip_network
 import json
 import os
 from pathlib import Path
@@ -106,9 +106,10 @@ class SimulatedMaterial:
     def read(self):
         return deepcopy(self.state)
 
-    def issue(self, plan, record):
+    def issue(self, plan, record, before_sign):
         self.events.append("issue")
         for key in self.spec["servers"]:
+            before_sign()
             record(key, sha("pem:" + key))
         if self.failure == "issue":
             raise OSError("SYNTHETIC_PRIVATE_INPUT")
@@ -145,10 +146,13 @@ class Governed(unittest.TestCase):
         fixture.approve(plan)
         self.network = fixture.cli(plan)
         self.machine = SimulatedMaterial()
+        self.bind_root = "/fixture/core/private"
+        fixture.machine.directories[self.bind_root] = {"dev": 7, "ino": 20}
+        self.issuer = None
         self.mandate = fixture.install_mandate(
             pki.OP, phases=["sign", "apply"], networksReceiptSha256=sha(self.network),
             caRef=fixture.site["pki"]["caRef"], caSha256=self.machine.ca, leafDays=30,
-            owners={"lake": [1001, 1002]}, bindRoot="/fixture/core/private",
+            owners={"lake": [1001, 1002]}, bindRoot=self.bind_root,
             tools={k: {"path": "/fixture/" + k, "sha256": sha(k)} for k in ("java", "keytool")})
         code = self.f.inst.REPO / "tools/cert_autorenew"
         code.mkdir(parents=True)
@@ -159,8 +163,22 @@ class Governed(unittest.TestCase):
             original(source, namespace)
             if namespace["__name__"] == "a2_site_pki":
                 self.invalid = namespace["bootstrap"].Invalid
+                material = namespace["Material"]
+
                 def factory(inst, journal, spec, policy, book):
                     self.machine.spec = spec
+                    if self.issuer:
+                        # Exercise the real batch and CSR dispatch with a local fake signer.
+                        def ssl(label, *args):
+                            if label == "KEY_GENERATION":
+                                args[-1].write_bytes(b"fixture")
+                            return SimpleNamespace(stdout=b"CSR")
+                        book.common.ssl = ssl
+                        namespace["issuer"] = self.issuer
+                        batch = material(inst, journal, spec, dict(policy, bindRoot=self.tmp), book)
+                        batch.ca = self.tmp / "ca.pem"
+                        batch.check_pair = lambda path, key: None
+                        self.machine.issue = batch.issue
                     return self.machine
                 namespace["Material"] = factory
         self.enterContext(patch.object(self.f.inst, "exec", execute))
@@ -247,6 +265,111 @@ class Governed(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, pki.DRIFT):
             self.cli(plan)
         self.assertFalse(self.machine.events)
+
+    def test_foreign_pki_mounts_before_issue_and_install(self):
+        machine = self.prior.machine
+        root = self.bind_root
+        machine.directories["/fixture/core"] = {"dev": 7, "ino": 19}
+        machine.directories["/mirror"] = machine.directories[root]
+        machine.directories["/parent"] = machine.directories["/fixture/core"]
+        foreign = {"name": "outsider", "id": sha("outsider"), "ports": {}, "networks": {}, "mounts": []}
+        machine.live["containers"].append(foreign)
+        volume = {"Name": "foreign", "Options": None}
+        machine.live["volumes"].append(volume)
+        for action in ("issue", "install"):
+            plan = self.cli()
+            self.assertEqual(plan["action"], action)
+            self.approve(plan)
+            for field, path in (("Source", root), ("device", root + "/pki"),
+                                ("Mountpoint", "/fixture/core"), ("Source", "/mirror/sub"),
+                                ("device", "/parent"), ("Mountpoint", "/mirror")):
+                mounts = [{"Type": "bind", "Source": path, "RW": False}] if field == "Source" else []
+                with self.subTest(action=action, field=field, path=path), \
+                        patch.dict(foreign, mounts=mounts), \
+                        patch.dict(volume, Options={"device": path} if field == "device" else None,
+                                   Mountpoint=path if field == "Mountpoint" else None), \
+                        self.assertRaisesRegex(ValueError, pki.CUSTODY):
+                    self.cli(plan)
+            self.assertNotIn(action, self.machine.events)
+            with patch.dict(foreign, mounts=[{"Type": "bind", "Source": root + "-sibling"}]):
+                self.assertEqual(self.cli(plan)["status"], "ISOLATED")
+
+    def test_installed_gateway_tls_and_foreign_endpoints(self):
+        self.step("issue")
+        self.step("install")
+        machine = self.prior.machine
+        key, = machine.spec["networks"]
+        network = machine.live["networks"][key]
+        binding = machine.spec["bindings"]["gateway"][key]
+        name = machine.spec["containerNames"]["gateway"]
+        ip, aliases = binding["ipv4"], binding["aliases"]
+        cid, eid = sha(name), sha("gateway-endpoint")
+        prefix = ip_network(machine.spec["subnets"][key]).prefixlen
+        endpoint = {"NetworkID": network["Id"], "EndpointID": eid, "IPAddress": ip,
+                    "IPPrefixLen": prefix, "IPAMConfig": None, "Aliases": aliases,
+                    "DNSNames": [name, cid[:12], *aliases]}
+        member = {"Name": name, "EndpointID": eid, "IPv4Address": f"{ip}/{prefix}"}
+        network["Containers"][cid] = member
+        published = self.bind_root + "/pki"
+        machine.directories[published] = {"dev": 7, "ino": 21}
+        private = f"{published}/server-{sha('gateway')}/server.key"
+        mount = {"Type": "bind", "Source": private, "RW": False}
+        doc = {"name": name, "id": cid, "running": True, "mounts": [mount], "ports": {},
+               "networks": {key: endpoint}}
+        machine.live["containers"].append(doc)
+        machine.live["ports"] = list(machine.spec["listeners"].values())
+        with self.assertRaisesRegex(ValueError, "CONTAINER_OCCUPIED"):
+            prior.owner.observe(machine.spec, machine)
+        plan = self.cli()
+        self.approve(plan)
+        for change in ({"RW": True}, {"Source": published},
+                       {"Source": f"{published}/server-{sha('udp')}/server.key"}):
+            with self.subTest(mount=change), patch.dict(mount, change), \
+                    self.assertRaisesRegex(ValueError, pki.CUSTODY):
+                self.cli(plan)
+        wrong = str(IPv4Address(ip) + 1)
+        for changes, peer, container in [
+                ({"Aliases": []}, {}, {}), ({"Aliases": [*aliases, "extra"]}, {}, {}),
+                ({"DNSNames": ["foreign"]}, {}, {}), ({"NetworkID": sha("foreign")}, {}, {}),
+                ({"IPAddress": wrong}, {"IPv4Address": f"{wrong}/{prefix}"}, {}),
+                ({}, {"EndpointID": sha("other")}, {}),
+                ({}, {"Name": "foreign"}, {"name": "foreign"})]:
+            with self.subTest(changes=changes, peer=peer), patch.dict(endpoint, changes), \
+                    patch.dict(member, peer), patch.dict(doc, container, mounts=[]), self.assertRaises(ValueError):
+                self.cli(plan)
+        self.assertNotIn("verify", self.machine.events)
+        proof = self.cli(plan)
+        self.assertEqual(proof["status"], "READY")
+        self.assertEqual({p["name"] for p in proof["probes"]}, {"tls", "tls-jsse"})
+        self.assertEqual(self.cli()["status"], "UNCHANGED")
+
+    def test_revocation_after_first_signature_stops_batch(self):
+        plan = self.cli()
+        self.approve(plan)
+        self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (self.tmp / "ca.pem").write_bytes(b"fixture")
+        requests = []
+
+        def revoke(path, request):
+            requests.append(request["endpointId"])
+            policy = json.loads(self.mandate.read_bytes())
+            self.prior.write(self.mandate.name, dict(policy, decision="REVOKED"))
+            return b"signed"
+
+        self.issuer = revoke
+        with patch.object(os, "fchown", create=True), patch.object(os, "fchmod", create=True), \
+                self.assertRaisesRegex(ValueError, pki.RECONCILE):
+            self.cli(plan)
+        self.assertGreater(len(self.machine.spec["servers"]), 1)
+        self.assertEqual(requests, [next(iter(self.machine.spec["servers"]))])
+        result = json.loads(pki.path_for(self.journal, 1, "result").read_bytes())
+        self.assertEqual(result["status"], "UNCERTAIN")
+        self.assertEqual(result["lastEffect"]["returned"],
+                         {"certificates": {requests[0]: prior.bootstrap.sha(b"signed")}})
+        self.assertEqual(len(list(self.journal.glob("site-pki-*.signed-*.json"))), 1)
+        for kind in ("returned", "sealed"):
+            self.assertFalse(pki.path_for(self.journal, 1, kind).exists())
+        self.assertTrue(pki.seal_path(self.f.inst.ROOT, 1).exists())
 
     def test_network_seal_and_source_namespace_are_mandatory(self):
         machine = self.prior.machine
@@ -512,7 +635,7 @@ class Native(unittest.TestCase):
         if os.name == "nt":
             self.enterContext(patch.object(os, "fchmod", create=True))
         self.signatures = {}
-        self.material.sign(self.pair, "gateway", self.plan, self.signatures.__setitem__)
+        self.material.sign(self.pair, "gateway", self.plan, self.signatures.__setitem__, lambda: None)
         self.leaf = self.pair / "server.pem"
         self.assertEqual(self.signatures["gateway"], prior.bootstrap.sha(self.leaf.read_bytes()))
 
@@ -614,7 +737,7 @@ class Native(unittest.TestCase):
         if os.name == "nt":
             self.enterContext(patch.object(os, "fchown", create=True))
             self.enterContext(patch.object(pki, "publish", lambda a, b: a.rename(b)))
-        created = self.material.issue(self.plan, self.signatures.__setitem__)
+        created = self.material.issue(self.plan, self.signatures.__setitem__, lambda: None)
         staged = self.material.read()
         self.assertEqual(pki.issue_identity(staged), {"identitySha256": created,
                                                        "certificates": self.signatures})

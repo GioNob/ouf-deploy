@@ -633,6 +633,20 @@ def storage_facts(spec, live, adapter, resources):
             leaves.add(identity)
         resources["directory:" + path] = row
 
+    managed = check_mounts(live, adapter, sources, identities, leaves, managed=spec["volumes"])
+    for key, row in managed.items():
+        vol = spec["volumes"][key]
+        require(resolved((row.get("Options") or {}).get("device"), policy="VOLUME_FOREIGN")
+                == resolved(vol["path"], policy="VOLUME_FOREIGN"), "VOLUME_FOREIGN")
+        require(vol["path"] not in missing and row["Scope"] == "local"
+                and all(row[k] == v for k, v in vol["engine"].items()), "VOLUME_FOREIGN")
+        resources["volume:" + key] = volume_id(row)
+    return [["directory", path] for path in paths if path in missing] + [
+        ["volume", key] for key in spec["volumes"] if key not in managed]
+
+
+def check_mounts(live, adapter, sources, identities, leaves, *, managed=(), readonly=(), denial=None):
+    """Reject Docker access to protected trees. Return owned volumes for owner validation."""
     ancestors = []
 
     def leaf_ancestors():
@@ -654,35 +668,34 @@ def storage_facts(spec, live, adapter, resources):
                 # A bind alias of an ANCESTOR of a volume leaf also exposes the leaf.
                 require(adapter.source_identity(path) not in leaf_ancestors(), code)
 
+    in_use = denial or "VOLUME_IN_USE"
+    foreign = denial or "VOLUME_FOREIGN"
     for doc in live["containers"]:
         for mount in doc["mounts"]:
-            require(mount.get("Name") not in spec["volumes"], "VOLUME_IN_USE")
+            require(mount.get("Name") not in managed, in_use)
+            if (mount.get("Type") == "bind" and mount.get("RW") is False
+                    and (doc["name"], mount.get("Source")) in readonly):
+                continue
             if mount.get("Source"):
-                foreign_source(mount["Source"], "VOLUME_IN_USE")
+                foreign_source(mount["Source"], in_use)
             else:
-                require(mount.get("Type") not in ("bind", "volume"), "VOLUME_IN_USE")
-    seen = set()
+                require(mount.get("Type") not in ("bind", "volume"), in_use)
+    seen, owned = set(), {}
     for row in live["volumes"]:
         key = row["Name"]
         require(key not in seen, INVENTORY)
         seen.add(key)
-        if key not in spec["volumes"]:
-            options = row["Options"] or {}
-            device = options.get("device")
-            if {"bind", "rbind"}.intersection((options.get("o") or "").split(",")) or (
-                    device and device.startswith(("/", "./", "../"))):
-                foreign_source(device, "VOLUME_FOREIGN")
-            if row.get("Mountpoint"):
-                foreign_source(row["Mountpoint"], "VOLUME_FOREIGN")
+        if key in managed:
+            owned[key] = row
             continue
-        vol = spec["volumes"][key]
-        require(resolved((row.get("Options") or {}).get("device"), policy="VOLUME_FOREIGN")
-                == resolved(vol["path"], policy="VOLUME_FOREIGN"), "VOLUME_FOREIGN")
-        require(vol["path"] not in missing and row["Scope"] == "local"
-                and all(row[k] == v for k, v in vol["engine"].items()), "VOLUME_FOREIGN")
-        resources["volume:" + key] = volume_id(row)
-    return [["directory", path] for path in paths if path in missing] + [
-        ["volume", key] for key in spec["volumes"] if key not in seen]
+        options = row["Options"] or {}
+        device = options.get("device")
+        if {"bind", "rbind"}.intersection((options.get("o") or "").split(",")) or (
+                device and device.startswith(("/", "./", "../"))):
+            foreign_source(device, foreign)
+        if row.get("Mountpoint"):
+            foreign_source(row["Mountpoint"], foreign)
+    return owned
 
 
 def endpoint_facts(doc, endpoint, member, subnet):
@@ -706,10 +719,14 @@ def host_ip(address):
     return getattr(ip, "ipv4_mapped", None) or ip
 
 
-def check_consumers(spec, live, frame, resources):
+def consumer_facts(spec, live, frame, resources, *, installed=False):
+    """Cross-check both Engine views and reconstruct the pre-installation endpoint frame."""
     ports = list(live["ports"])
     attached = {key: {} for key in frame}
     observers = {v["cid"]: k for k, v in spec.get("dnsObservers", {}).items()}
+    instances = {name: key for key, name in spec["containerNames"].items()}
+    services = {}
+    service_labels = {key: set() for key in frame}
     # Keep projected DNS names separate from the observed endpoint frame.
     # A pending CONNECT can publish these even on a future network.
     projected = {key: set() for key in spec["networks"]}
@@ -732,7 +749,13 @@ def check_consumers(spec, live, frame, resources):
             if target not in doc["networks"]:
                 require(observer["connect"] is True, SCOPE)
                 pending.append(["observer", target])
-        require(doc["name"] not in spec["containerNames"].values(), "CONTAINER_OCCUPIED")
+        instance = instances.get(doc["name"])
+        if instance is not None:
+            require(installed, "CONTAINER_OCCUPIED")
+            bindings = spec["bindings"][instance]
+            require(cid not in observers and instance not in services.values()
+                    and bindings and bindings.keys() == doc["networks"].keys(), INVENTORY)
+            services[cid] = instance
         ports.extend(published_ports(doc["ports"], assigned=False))
         ports.extend(published_ports(doc.get("published"), assigned=True))
         ports.extend(doc.get("reported", []))
@@ -743,6 +766,23 @@ def check_consumers(spec, live, frame, resources):
             member = live["networks"][key]["Containers"].get(cid)
             address = endpoint["IPAddress"]
             require(bool(address) == (member is not None), INVENTORY)
+            fixed = (endpoint["IPAMConfig"] or {}).get("IPv4Address")
+            if fixed:
+                require(not address or fixed == address, INVENTORY)
+            if instance is not None:
+                binding = bindings[key]
+                aliases = names(binding, "aliases")
+                require(address == binding["ipv4"]
+                        and names(endpoint, "Aliases") in (aliases, aliases | {cid[:12]})
+                        and names(endpoint, "DNSNames") <= aliases | {dns_name(doc["name"]), cid[:12]},
+                        INVENTORY)
+                attached[key][cid] = endpoint_facts(doc, endpoint, member, ip_network(spec["subnets"][key]))
+                labels = automatic | aliases
+                require(service_labels[key].isdisjoint(labels), "ALIAS_UNAVAILABLE")
+                service_labels[key].update(labels)
+                # Only the sealed, pre-existing endpoints contribute to step 10's digest.
+                continue
+            require(not installed or address, INVENTORY)
             if address:
                 require(address not in frame[key]["ips"], INVENTORY)
                 attached[key][cid] = endpoint_facts(doc, endpoint, member, ip_network(spec["subnets"][key]))
@@ -750,9 +790,7 @@ def check_consumers(spec, live, frame, resources):
             if cid in observers:
                 require(address == observer["ipv4"], INVENTORY)
                 resources["observer:" + key] = {"binding": observer, "endpoint": attached[key][cid]}
-            fixed = (endpoint["IPAMConfig"] or {}).get("IPv4Address")
             if fixed:
-                require(not address or fixed == address, INVENTORY)
                 frame[key]["ips"].append(fixed)
             labels = {dns_name(doc["name"]), *names(endpoint, "Aliases"), *names(endpoint, "DNSNames")}
             frame[key]["aliases"].extend(labels)
@@ -761,15 +799,10 @@ def check_consumers(spec, live, frame, resources):
             else:
                 projected[key].update(automatic, labels)
     require(observers.keys() <= seen, INVENTORY)
-    for address, port in ports:
-        for ip, requested in spec["listeners"].values():
-            if requested == port:
-                require(address and not host_ip(address).is_unspecified
-                        and not host_ip(ip).is_unspecified and host_ip(address) != host_ip(ip),
-                        "PORT_OCCUPIED", "$.endpoints.*.listenPort")
     for key, facts in frame.items():
         require(live["networks"][key]["Containers"].keys() == attached[key].keys(), INVENTORY)
-        facts["endpointsSha256"] = digest({c: e for c, e in attached[key].items() if c not in observers})
+        facts["endpointsSha256"] = digest({c: e for c, e in attached[key].items()
+                                           if c not in observers and c not in services})
         if ["observer", key] in pending:
             require(spec["dnsObservers"][key]["ipv4"] not in facts["ips"], "IPV4_OCCUPIED")
         for field in ("ips", "aliases"):
@@ -779,6 +812,21 @@ def check_consumers(spec, live, frame, resources):
     for key, labels in observer_names.items():
         require(projected[key].isdisjoint(labels), "ALIAS_UNAVAILABLE")
         projected[key].update(labels)
+    for key, labels in service_labels.items():
+        require(projected[key].isdisjoint(labels), "ALIAS_UNAVAILABLE")
+        projected[key].update(labels)
+    return sorted(ports), sorted(pending), projected
+
+
+def check_consumers(spec, live, frame, resources):
+    """Step 10 preflight: every planned binding must still be free."""
+    ports, pending, projected = consumer_facts(spec, live, frame, resources)
+    for address, port in ports:
+        for ip, requested in spec["listeners"].values():
+            if requested == port:
+                require(address and not host_ip(address).is_unspecified
+                        and not host_ip(ip).is_unspecified and host_ip(address) != host_ip(ip),
+                        "PORT_OCCUPIED", "$.endpoints.*.listenPort")
     for instance, bindings in spec["bindings"].items():
         for key, binding in bindings.items():
             labels = {dns_name(spec["containerNames"][instance]), *names(binding, "aliases")}
@@ -790,12 +838,16 @@ def check_consumers(spec, live, frame, resources):
                 frame_spec.validate_networks(existing, frame)
             except frame_spec.SpecHeld as exc:
                 raise bootstrap.Invalid(exc.code, "$.networks.*") from None
+    check_flow_dns(spec, projected)
+    return ports, pending
+
+
+def check_flow_dns(spec, projected):
     for peer in spec["peers"].values():
         dns = dns_name(peer["dns"])
         for key in peer["sources"]:
             # Docker also looks up <alias>.<network> before forwarding.
             require(projected[key].isdisjoint({dns, dns.removesuffix("." + dns_name(key))}), "FLOW_DNS")
-    return sorted(ports), sorted(pending)
 
 
 def observe(spec, adapter):

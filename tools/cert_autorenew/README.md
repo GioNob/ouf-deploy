@@ -103,9 +103,20 @@ L'azione è determinata dal journal.
 
 Prima di procedere, A2 rilegge la catena e i sigilli del passo 10, confronta
 reti, endpoint e osservatori e ripete DNS e TCP dai namespace sorgente
-autorizzati. Le porte dei servizi possono essere già in ascolto.
+autorizzati. Le porte dei servizi possono essere già in ascolto. Per ogni
+nuovo servizio sulle reti del passo 10, A2 confronta nome, reti, IP e alias
+con il profilo e il NetworkID con la ricevuta. Verifica anche la coerenza
+tra le due viste Docker dell'endpoint.
 
-1. `issue` richiede la review di firma. Registra l'impronta SHA-256 di ogni
+Prima dell'emissione e della pubblicazione A2 rifiuta i mount Docker
+sovrapposti alla radice PKI, anche in sola lettura. Controlla percorsi,
+dispositivo e inode, inclusi gli antenati. Dopo la pubblicazione consente
+a ogni servizio solo i bind in sola lettura dei singoli file di sua competenza.
+
+1. `issue` richiede la review di firma. A2 ricontrolla l'autorizzazione
+   prima di inviare ogni CSR. Se il mandato viene revocato durante il lotto,
+   interrompe le richieste e conserva le impronte già ricevute in `UNCERTAIN`.
+   Registra l'impronta SHA-256 di ogni
    risposta PEM prima della verifica della coppia e l'identità delle
    directory e dei file prima della rilettura. Prepara e rilegge l'intero lotto
    in `.pki-pending` e vincola l'identità della generazione nel journal.

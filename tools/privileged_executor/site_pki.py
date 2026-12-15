@@ -248,7 +248,7 @@ class Material:
                 + timedelta(days=self.spec["renewBeforeDays"]), TLS)
         return fingerprint
 
-    def sign(self, path, key, plan, record):
+    def sign(self, path, key, plan, record, before_sign):
         row = self.spec["servers"][key]
         private = path / "server.key"
         ssl = self.book.common.ssl
@@ -266,11 +266,12 @@ class Material:
         request = {"contract": "ouf.site-pki-csr.v1", "caRef": self.spec["caRef"], "endpointId": key,
                    "csr": csr.decode("ascii"), "leafDays": self.policy["leafDays"],
                    **{k: plan[k] for k in ("installationId", "revision", "hostId", "planSha256")}}
+        before_sign()
         reply = issuer(self.signer, request)
         record(key, bootstrap.sha(reply))
         write_file(path / "server.pem", reply)
 
-    def issue(self, plan, record):
+    def issue(self, plan, record, before_sign):
         self.stage.mkdir(mode=0o700)
         identities = [identity(self.stage.lstat())]
         for role, key, owner, names in files(self.spec):
@@ -279,7 +280,7 @@ class Material:
             identities.append(identity(path.lstat()))
             write_file(path / "ca.pem", self.ca.read_bytes())
             if role == "server":
-                self.sign(path, key, plan, record)
+                self.sign(path, key, plan, record, before_sign)
                 self.check_pair(path, key)
             elif "trust.p12" in names:
                 self.keytool(path / "trust.p12", "-importcert", "-noprompt", "-alias", "site",
@@ -359,7 +360,20 @@ class Material:
         return results
 
 
-def network_proof(root, journal, pins, spec, adapter, used):
+def published_mounts(site, net, spec, base):
+    """Only the owning service can bind its individual published files read-only."""
+    listeners = {site["modules"][key]["endpointIds"].get("listen"): key
+                 for key in net["containerNames"]}
+    allowed = set()
+    for role, key, _, names in files(spec):
+        instance = listeners.get(key) if role == "server" else key
+        if instance is not None:
+            path = folder(base, role, key)
+            allowed.update((net["containerNames"][instance], str(path / name)) for name in names)
+    return allowed
+
+
+def network_proof(root, journal, pins, spec, adapter, used, bind_root, readonly):
     """Replay 10's journal. Services may now occupy their planned ports."""
     results = sorted(journal.glob("site-networks-*.result.json"))
     require(results, SCOPE)
@@ -371,14 +385,20 @@ def network_proof(root, journal, pins, spec, adapter, used):
     _, ready = networks.history(root, journal, pins, spec, state, used, None)
     promotion.matches(ready, closed, SCOPE)
     live, observed = adapter.inventory(), {}
+    tree = networks.resolved(bind_root, policy=CUSTODY)
+    tree_id = adapter.source_identity(tree)
+    require(tree_id is not None, CUSTODY)
+    published = adapter.source_identity(tree / "pki") is not None
+    networks.check_mounts(live, adapter, [tree], {tree_id}, {tree_id}, denial=CUSTODY,
+                          readonly=readonly if published else ())
     frame, _ = networks.network_facts(spec, live, observed)
     require(frame.keys() == spec["networks"].keys(), DRIFT)
     for key, row in frame.items():
         require(row["NetworkID"] == closed["networks"][key]["NetworkID"], DRIFT)
-    # Port availability belongs to step 10. The entire sealed endpoint frame,
-    # including the observer and its host-side veth, must still match.
-    _, pending = networks.check_consumers(dict(spec, listeners={}), live, frame, observed)
+    # Validate installed services separately from the sealed observer and baseline.
+    _, pending, projected = networks.consumer_facts(spec, live, frame, observed, installed=True)
     require(not pending, DRIFT)
+    networks.check_flow_dns(spec, projected)
     flows, probes = networks.probe_flows(spec, adapter, live["interfaces"], frame, pending, observed)
     require(all(p["status"] == "VERIFIED" for p in probes), DRIFT)
     for key, row in frame.items():
@@ -398,14 +418,23 @@ def authorize(inst, args, source, cfg):
     journal, site, ci, path, pins, used, observers = networks.authorize(inst, cfg, source, prior)
     net, spec = desired(site, ci, host)
     networks.bind_observers(net, observers)
+    scope = {"operation": OP, "targetId": host}
+    mandate = journal / f"a2-mandate-{digest(scope)}.json"
+    policy = promotion.record(mandate, promotion.MANDATE)
+    require(policy["bindRoot"] in site["hosts"][host]["paths"]["bindRoots"], CUSTODY)
+    root = PurePosixPath(policy["bindRoot"])
+    missing = {key for key, server in spec["servers"].items() if "owner" not in server}
+    require(set(policy["owners"]) == missing, CUSTODY)
+    for key, pair in policy["owners"].items():
+        spec["servers"][key]["owner"] = pair
+    readonly = published_mounts(site, net, spec, root / "pki")
     try:
-        proof, engine = network_proof(inst.ROOT, journal, pins, net, networks.Linux(path), used)
+        proof, engine = network_proof(inst.ROOT, journal, pins, net, networks.Linux(path), used,
+                                      policy["bindRoot"], readonly)
     except bootstrap.Invalid:
         raise
     except Exception:
         raise bootstrap.Invalid(networks.INVENTORY, "$.networks.*") from None
-    scope = {"operation": OP, "targetId": host}
-    policy = promotion.record(journal / f"a2-mandate-{digest(scope)}.json", promotion.MANDATE)
     identity = promotion.identity(cfg, site, host)
     prior_scope = {"operation": networks.OP, "targetId": host}
     grant = promotion.record(journal / f"a2-mandate-{digest(prior_scope)}.json", promotion.MANDATE)
@@ -416,16 +445,9 @@ def authorize(inst, args, source, cfg):
                 **{k: policy[k] for k in ("validFrom", "validUntil", "caSha256", "leafDays",
                                           "bindRoot", "owners", "tools")}}
     promotion.matches(policy, expected, promotion.MANDATE)
-    root = PurePosixPath(policy["bindRoot"])
-    require(str(root) in site["hosts"][host]["paths"]["bindRoots"]
-            and str(root) == policy["bindRoot"] and root.is_absolute()
-            and not any(root in PurePosixPath(v["path"]).parents for v in net["volumes"].values())
+    require(not any(root in PurePosixPath(v["path"]).parents for v in net["volumes"].values())
             and type(policy["leafDays"]) is int and policy["leafDays"] > spec["renewBeforeDays"]
             and re.fullmatch("[0-9a-f]{64}", policy["caSha256"]), CUSTODY)
-    missing = {key for key, server in spec["servers"].items() if "owner" not in server}
-    require(set(policy["owners"]) == missing, CUSTODY)
-    for key, pair in policy["owners"].items():
-        spec["servers"][key]["owner"] = pair
     for _, _, pair, _ in files(spec):
         require(isinstance(pair, list) and len(pair) == 2 and
                 all(type(n) is int and 0 <= n < 2**32 - 1 for n in pair), CUSTODY)
@@ -433,6 +455,8 @@ def authorize(inst, args, source, cfg):
     require(set(policy["tools"]) == ({"java", "keytool"} if java else set())
             and all(set(t) == {"path", "sha256"} and re.fullmatch("[0-9a-f]{64}", t["sha256"])
                     for t in policy["tools"].values()), CUSTODY)
+    # Network probes may take time. Re-read the grant at the point of use.
+    promotion.matches(promotion.record(mandate, promotion.MANDATE), policy, promotion.MANDATE)
     promotion.current(policy, "validFrom", promotion.MANDATE, datetime.now(timezone.utc))
     bindings = {**identity, **scope, "step": "11", "seedRef": cfg["seedRef"],
                 "configSha256": digest(cfg), "mandateSha256": digest(policy), "desiredSha256": digest(spec),
@@ -647,9 +671,11 @@ def execute(inst, args, source, cfg, book):
     require(args.plan_sha256 == plan["planSha256"], DRIFT)
     review = reviewed(journal, plan, used)
 
-    def verify(expected):
+    def verify(expected=None):
         promotion.matches(material.inputs(action), inputs, DRIFT)
-        promotion.matches(material.read(), expected, DRIFT)
+        # Between signatures the staging tree is intentionally incomplete.
+        if expected is not None:
+            promotion.matches(material.read(), expected, DRIFT)
         promotion.matches(reviewed(journal, plan, used), review, REVIEW)
         if "reconciliation" in plan:
             check_decision(journal, plan["reconciliation"])
@@ -672,7 +698,7 @@ def execute(inst, args, source, cfg, book):
         verify(state)
         probes = []
         if action == "issue":
-            created = material.issue(plan, signed)
+            created = material.issue(plan, signed, verify)
             response = {"intentSha256": digest(intent), "action": action,
                         "returned": {"identitySha256": created, "certificates": certificates}}
             effect = {**response, "observed": None}
