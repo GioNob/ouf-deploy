@@ -288,3 +288,19 @@ scrittori, job e accessi applicativi. I record incompleti restano acquisiti.
 Il riavvio con volume conservato e la riconciliazione del journal non
 certificano il recupero da backup. La prova di ripristino operativo resta
 da acquisire separatamente.
+
+## Ingresso interno del passo 15
+
+Il custode conserva il materiale privato in catture cifrate secondo D-066,
+con chiavi di recupero separate. Il piano non concede accesso pubblico.
+L'operazione non include migrazioni SQL. Le prove locali sono descritte in
+`tests/test_site_ingress.py`. Il recupero operativo rimane da collaudare.
+
+| Tipo e responsabile | Contenuto e segreti | Cattura | Ripristino e prova |
+|---|---|---|---|
+| Cluster etcd e volumi per membro · amministratore etcd | Dati persistenti e WAL, identità, prefisso APISIX e marcatore. Trattare lo snapshot come segreto. | Salvare uno snapshot coerente del cluster con revisione e impronta, distinta dei membri, URL, versione, `backupRef` e riferimenti PKI. Non copiare a caldo directory di membri diversi. | Ripristinare offline su volumi separati con un piano dedicato. Riconciliare le identità nuove e verificare leader, quorum, letture lineari, marcatore unico e persistenza al riavvio. La prova di riavvio non dimostra il ripristino dello snapshot. |
+| Binding TLS client e peer · custode PKI | CA, nomi, endpoint e file privati. Chiavi segrete con ruoli distinti. | Cattura PKI di 11 e inventario degli usi dei certificati. Tenere separata la credenziale client di amministrazione. | Ripristinare i file con proprietari originali e accessi in sola lettura. Provare mTLS, uso client e server dei peer, rifiuto di CA o nome estraneo e corrispondenza dei membri. |
+| Lettori, collector e owner · responsabile Gateway | Tre store dedicati. Dati operativi, eventi, permessi e stato di lettura privati, potenzialmente sensibili. Nessuna chiave nei binding di configurazione. | Fermare i produttori e acquisire ciascun archivio con `backupRef`, metadati e journal correlati. Per SQLite usare backup coerente comprensivo delle scritture WAL. | Ripristinare separatamente e aprire prima il collector. Verificare che l'owner acceda in sola lettura allo store del collector, controllare continuità degli eventi, isolamento tenant e diniego senza autorizzazione. |
+| APISIX e Caddy · amministratore ingresso | Volumi separati, endpoint privati, listener, prefisso, policy di diniego, immagini e riferimenti ai file. Possibile materiale riservato nei volumi. | Conservare i due `backupRef`, configurazioni approvate, digest delle immagini, ZIP originale, distinta CI e proiezioni private. Catturare a parte le chiavi. | Ripristinare senza porte pubblicate. Riconvalidare manifest, selettori, TLS e flussi per ogni destinazione, inventario rotte e assenza di doppioni. Vietata la pubblicazione implicita del bundle durante il recupero. |
+| File amministrativo e runtime · custode A2 | Due oggetti segreti distinti in file regolari root 0600, derivati dai riferimenti tramite `a2-ingress-key-<digest>` nel journal privato. | Escludere entrambi dai log e dalle copie del journal. Salvare separatamente i due oggetti nella custodia cifrata con versioni, riferimenti e impronte. | Rimaterializzare senza alias, verificare proprietario, modo e contenuti distinti. Ripianificare a ogni cambio di identità. Verificare separatamente Admin API e lettura runtime dai file prima dell'integrazione. |
+| Binding e journal C6 · custode A2 | Mandato, prove 09–12 e 14, ZIP, descrittori per unità, review, intenti, esiti e sigilli esterni. Metadati privati privi dei valori delle chiavi. | Conservare i byte originali con identità dei file, pin e catena completa, inclusi i tentativi incerti. | Rileggere in isolamento, verificare sigilli e identità osservate. Provare diniego per deriva e ripresa con digest dell'intento originale e nuova review. Mai ricreare automaticamente una risorsa incerta. |

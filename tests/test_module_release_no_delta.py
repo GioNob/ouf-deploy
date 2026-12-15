@@ -149,9 +149,9 @@ A2_JOINT_SOURCE_PATHS = frozenset({
     "tools/privileged_executor/pipeline.py",
 })
 
-# Installer chain (sprint-04): reviewed head of task 12
+# Installer chain (sprint-04): reviewed head of task 15
 # moves the baseline of the A2 installer entry point (operation dispatch).
-INSTALLER_CHAIN_SOURCE_REFERENCE = "6b578c767f4137ed463eb4885cc64cf31a78ef22"
+INSTALLER_CHAIN_SOURCE_REFERENCE = "5d8294beab48f2345c88fb57745a6c89461d6bd3"
 INSTALLER_CHAIN_SOURCE_PATHS = frozenset({"scripts/install-ouf-a2.py"})
 
 
