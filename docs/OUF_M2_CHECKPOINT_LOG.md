@@ -1767,3 +1767,30 @@ e credenziali usate durante le richieste. A2 vincola la politica v4
 ai pin dei materiali. Le prove locali coprono sostituzione atomica,
 calcolo simulato, deriva dei materiali e confronto con la vista del
 processo entrante. Restano il nuovo pin del kit e la prova sul sito.
+
+## 15 dicembre 2026 · Task 94 · Correzione della PR #354
+
+D-144 passa alla politica v5. La raccolta termina prima della classificazione
+di ogni mount. Le prove sintetiche riproducono gli alias, i mount sovrapposti
+sull'host, la sostituzione di un materiale in una directory mista e la
+pubblicazione atomica durante la scansione. A2 richiede due letture complete
+consecutive uguali, anche al gate. Dopo il merge rigenerare pin e ricevuta
+di calcolo e rifissare il kit. Nessuna operazione sul sito.
+
+## 15 dicembre 2026 · Task 94-b · Impronta dei materiali
+
+La v5 distingue gli URL remoti e i percorsi dell'immagine dai riferimenti
+ai mount. Un antenato vincola tutti i file dei mount sottostanti. Le prove
+locali coprono il lancio a sette mount e il temporaneo visibile per 200 ms
+al calcolo iniziale. Il [design](design/SEMANTIC_ROW_MODEL_SWITCHES.md#materiali-e-credenziali-runtime-task-94)
+riporta le attese per chiamante e il limite dei 700 ms condivisi del gate v27.
+Nessuna installazione o modifica delle scadenze.
+
+## 15 dicembre 2026 · Task 94-c · Conferma al gate
+
+Il gate usa la scadenza di ingress per rileggere i materiali e accetta
+subito la prima osservazione completa che conferma il pin. La coppia a
+250 ms resta per il calcolo iniziale. I test simulano il rinnovo fra
+150 e 350 ms, la scadenza e una sostituzione prima della validazione
+del materiale. Gli URL `file:` ambigui mantengono tutti i byte vincolati.
+Il design precisa il limite della validazione sequenziale. Solo prove locali.

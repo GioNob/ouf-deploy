@@ -3344,7 +3344,7 @@ def verify_gate_release(self, plan, deadline, stage):
         verify_row_request(self, plan)
         drain = discovery.Drain(self, plan)
         cid = stage["cid"]
-        discovery.verify_materials(plan, drain.target, self.engine.inspect(cid), cid, pid=stage["generation"]["pid"])
+        discovery.verify_materials(plan, drain.target, self.engine.inspect(cid), cid, pid=stage["generation"]["pid"], deadline=deadline)
         drain.activate(stage["discoveryDrained"], deadline)
 
 
