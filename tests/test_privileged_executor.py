@@ -71,6 +71,16 @@ def row_files(patches):
     return metadata
 
 
+def row_delivery(root, variant=b""):
+    entry = "scripts/semantic-t2-r3-book.py"
+    path = root / entry
+    path.parent.mkdir(parents=True)
+    path.write_bytes((ROOT / entry).read_bytes() + variant)
+    listing = f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {entry}\n".encode()
+    (root / "SHA256SUMS").write_bytes(listing)
+    return hashlib.sha256(listing).hexdigest()
+
+
 def row_inputs(root, origin, book):
     settings = root / "settings.json"
     store.save(settings, dict(installRoot=str(root)))
@@ -652,7 +662,8 @@ class Protocol(unittest.TestCase):
             switches = dict.fromkeys(row_rules.ROW_FIELDS, mirror is not None)
             image = old["Image"] if mirror else "sha256:" + "f"*64
             return semantic.prepare(old, profile, image, {"Env": list(defaults)}, worker_enabled=True,
-                                    row_model=switches, mirror=mirror)[0]["Env"]
+                                    row_model=switches, mirror=mirror,
+                                    additions=dict(env={}, mounts=[]) if mirror else None)[0]["Env"]
 
         with patch.object(row_rules.os, "open", wraps=os.open) as opened:
             self.assertEqual(prepare(), env)
@@ -664,7 +675,7 @@ class Protocol(unittest.TestCase):
         pipeline.verify_row_request(forward, plan)
         with patch.dict(plan["request"], Env=env[:-1]), self.assertRaisesRegex(mandate.Held, row_rules.ROW_DRIFT):
             pipeline.verify_row_request(forward, plan)
-        mirror = dict(snapshotDirectory="/fixture/snap", manifestSha256="a"*64)
+        mirror = dict(enabled=True, snapshotDirectory="/fixture/snap", manifestSha256="a"*64)
         self.assertEqual(prepare(mirror=mirror)[:-6], env)
         for channel in channels:
             with self.assertRaisesRegex(mandate.Held, row_rules.ROW_DRIFT):
@@ -747,8 +758,88 @@ class Protocol(unittest.TestCase):
                 with patch.dict(old["Config"], Env=env + [entry]), self.assertRaises(mandate.Held):
                     prepare({})
 
+    def test_d146_closed_request_and_allocation(self):
+        old = frame()
+        old["Config"]["Env"][0] = semantic.WORKER + "=true"
+        old["Config"]["WorkingDir"] = "/app"
+        profile = dict(image=old["Image"], configurationSha256=semantic.semantic_configuration(old), containerName="app")
+        switches = dict.fromkeys(row_rules.ROW_FIELDS, True)
+        mirror = dict(enabled=True, snapshotDirectory="/data/snapshot", manifestSha256="8"*64)
+        mount = dict(source="/srv/sample", target="/data", readOnly=True, sha256="7"*64)
+        extra = dict(env={"OUF_SEM_ROW_MODEL_TENANT": "test"}, mounts=[mount])
+        def prepare(additions=extra, flags=switches, binding=mirror):
+            return semantic.prepare(old, profile, old["Image"], {}, worker_enabled=True,
+                                    row_model=flags, mirror=binding, additions=additions)
+        for bad in (dict(mount, readOnly=1), dict(mount, readOnly=False), dict(mount, source="relative"),
+                    dict(mount, target="/data/../a"), dict(mount, sha256="0"*64), dict(mount, extra=True)):
+            with self.subTest(bad=bad), self.assertRaises(mandate.Held):
+                prepare(dict(extra, mounts=[bad]))
+        for bad in (dict(extra, mounts=[mount, dict(mount, target="/data/x")]),
+                    dict(extra, env={"KEEP": "changed"}), dict(extra, env={"JAVA_TOOL_OPTIONS": "x"}),
+                    dict(extra, env={"OUF_SEM_ROW_MODEL_CLIENT_SECRET": "hidden"}),
+                    dict(extra, env={"OUF_SEM_ROW_MODEL_V2_ENABLED": "true"})):
+            with self.assertRaises(mandate.Held):
+                prepare(bad)
+        for flags, binding in ((dict(switches, enabled=False), mirror), (switches, dict(mirror, enabled=False))):
+            with self.assertRaisesRegex(mandate.Held, "UNQUALIFIED"):
+                prepare(flags=flags, binding=binding)
+        with patch.object(row_rules, "channel_source", return_value=Path("same")), patch.object(
+                row_rules, "check_java_keys") as read_secret, self.assertRaises(mandate.Held):
+            prepare(dict(extra, env={"JDK_JAVA_OPTIONS": "@/data/launch", "SITE_SECRET_FILE": "/data/key"}))
+        read_secret.assert_not_called()
+        request, target = prepare()
+        self.assertEqual(request["HostConfig"]["Binds"], ["/srv/sample:/data:ro"])
+        self.assertEqual(request["Env"][-1], "OUF_SEM_ROW_MODEL_TENANT=test")
+        with patch.dict(old, Mounts=[dict(Destination="/data/nested")]), self.assertRaises(mandate.Held):
+            row_rules.row_mounts(old, extra, mandate.need)
+        model = dict(sourceSha256=profile["configurationSha256"], targetSha256=target["configurationSha256"],
+                     targetImage=old["Image"], ontopia=mirror, additions=extra, after=switches, roles=STEP_B)
+        plan = dict(template=semantic.profile_template(old), old=old["Id"], request=request, rowModel=model,
+                    target=target, original=profile)
+        self.assertEqual(semantic.allocated_profile(plan, "e"*64), target)
+        forward = SimpleNamespace(forward=True, engine=Mock())
+        pipeline.verify_row_request(forward, plan)
+        for obj, change in ((request, dict(Env=request["Env"]+["MORE=x"])), (request, dict(User="0")),
+                            (request["HostConfig"], dict(Binds=["/srv/sample:/data:rw"])),
+                            (request["HostConfig"], dict(Privileged=True)),
+                            (request, dict(NetworkingConfig={}))):
+            with patch.dict(obj, change), self.assertRaises(mandate.Held):
+                pipeline.Cutover.create_successor(forward, plan, Mock())
+        forward.engine.create.assert_not_called()
+        back = pipeline.Cutover.return_request(plan)
+        self.assertEqual(back["Env"], old["Config"]["Env"])
+        self.assertEqual(back["HostConfig"], old["HostConfig"])
+        pipeline.verify_row_request(SimpleNamespace(forward=False, original=lambda: plan), dict(plan, request=back))
+
+    def test_d146_inherited_argfile_must_not_open_a_credential(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        args = root / "old.args"
+        args.write_bytes(b"-Dexample=fixture")
+        old = frame()
+        old["Config"]["Env"][0] = semantic.WORKER + "=true"
+        old["Config"]["Env"].append("JDK_JAVA_OPTIONS=@/data/old.args")
+        old["Mounts"] = [dict(Type="bind", Source=str(root), Destination="/data", RW=False)]
+        flags = dict.fromkeys(row_rules.ROW_FIELDS, True)
+        mirror = dict(enabled=True, snapshotDirectory="/data/snapshot", manifestSha256="8"*64)
+        for secret in (args, root / "alias"):
+            if secret != args:
+                secret.hardlink_to(args)
+            extra = dict(env={"OUF_SEM_ROW_MODEL_CLIENT_SECRET_FILE": "/data/" + secret.name}, mounts=[])
+            with self.subTest(secret=secret.name), patch.object(row_rules, "check_java_keys") as reader:
+                with self.assertRaisesRegex(mandate.Held, row_rules.ROW_DRIFT):
+                    row_rules.row_target(old, old["Image"], flags, mirror, extra, mandate.need)
+                reader.assert_not_called()
+        (root / "tree").mkdir()
+        (root / "tree/key").touch()
+        old["Config"]["Env"].append("SPRING_CONFIG_IMPORT=configtree:/data/tree/")
+        extra = dict(env={"OUF_SEM_ROW_MODEL_CSV_KEY_FILE": "/data/tree/key"}, mounts=[])
+        with patch.object(row_rules, "check_java_keys") as reader:
+            with self.assertRaisesRegex(mandate.Held, row_rules.ROW_DRIFT):
+                row_rules.row_target(old, old["Image"], flags, mirror, extra, mandate.need)
+            reader.assert_not_called()
+
     def test_row_model_activation_is_closed_and_requires_same_image(self):
-        mirror = dict(snapshotDirectory="/fixture/snapshot", manifestSha256="8"*64)
+        mirror = dict(enabled=True, snapshotDirectory="/fixture/snapshot", manifestSha256="8"*64)
         on = dict(enabled=True, remoteEnabled=True, v2Enabled=True)
         old = frame()
         old["Config"]["Env"][0] = semantic.WORKER + "=true"
@@ -757,7 +848,8 @@ class Protocol(unittest.TestCase):
         env.extend(["OUF_ONTOPIA_MIRROR_ENABLED=false", "PRESERVE=x=y", "OUF_SEM_ROW_MODEL_ENABLED=false"])
         def prepare(binding=mirror, image=old["Image"], defaults=None):
             profile = dict(image=old["Image"], configurationSha256=semantic.semantic_configuration(old), containerName="app")
-            return semantic.prepare(old, profile, image, defaults or {}, worker_enabled=True, row_model=on, mirror=binding)
+            return semantic.prepare(old, profile, image, defaults or {}, worker_enabled=True, row_model=on, mirror=binding,
+                                    additions=dict(env={}, mounts=[]))
         request, _ = prepare()
         self.assertEqual(request["Env"], env[:-3] + ["OUF_ONTOPIA_MIRROR_ENABLED=true", "PRESERVE=x=y",
             "OUF_SEM_ROW_MODEL_ENABLED=true", "OUF_SEM_ROW_MODEL_REMOTE_ENABLED=true", "OUF_SEM_ROW_MODEL_V2_ENABLED=true",
@@ -1974,7 +2066,7 @@ class RoundTrip(unittest.TestCase):
                *(key + "=false" for key in reversed(switches)), "EXTRA=a=b"]
         host = dict(Binds=["/tmp/fixture:/fixture:ro"], NetworkMode="container:db")
         origin = dict(Id="origin", Image="image", State=dict(Status="created"),
-                      Config=dict(Env=env), HostConfig=host)
+                      Config=dict(Env=env), HostConfig=host, Mounts=[])
         engine = Mock()
         engine.inspect.return_value = origin
         self.assertIs(control(engine, "control", "image", ["old"]), origin)
@@ -1984,14 +2076,19 @@ class RoundTrip(unittest.TestCase):
             engine.inspect.return_value = dict(origin, Config=dict(Env=bad))
             with self.assertRaises(mandate.Held):
                 control(engine, "control", "image", ["old"])
-        expected = [e.replace("=false", "=true") for e in env]
+        site = dict(rowModel=dict.fromkeys(row_rules.ROW_FIELDS, True),
+                    ontopia=dict(enabled=True, snapshotDirectory="/switch/mirror", manifestSha256=pin),
+                    additions=dict(env={"OUF_SEM_ROW_MODEL_TENANT": "tenant"}, mounts=[]))
+        expected = [e.replace("=false", "=true") for e in env] + ["OUF_SEM_ROW_MODEL_TENANT=tenant"]
+        self.enterContext(patch.object(pipeline.discovery, "material_frame", return_value={"frame": {"Mounts": []}}))
+        self.enterContext(patch.object(pipeline.discovery, "materials"))
         engine.api.return_value = dict(Id="target")
         for actual in (expected, expected[::-1], expected[:-1], expected + [expected[0]],
                        [*expected[:-1], "EXTRA=changed"], env, [e.replace("GATE=0", "GATE=1") for e in expected]):
             target = dict(origin, Id="target", Config=dict(Env=actual))
             engine.inspect.side_effect = [origin, target]
             with self.subTest(actual=actual), nullcontext() if actual == expected else self.assertRaises(mandate.Held):
-                self.assertIs(control(engine, "mirror", "image", ["origin", pin]), target)
+                self.assertIs(control(engine, "mirror", "image", ["origin", site]), target)
             engine.api.assert_called_with("POST", "/containers/create?name=mirror",
                                           dict(Image="image", Env=expected, HostConfig=host))
 
@@ -2606,6 +2703,148 @@ class RoundTrip(unittest.TestCase):
                 with self.subTest(origin=origin, case=case):
                     self.round_trip(signed=True, migrations=[], source_sequence=origin, exercise=exercise)
 
+    def test_d146_return_does_not_read_b_materials(self):
+        def exercise(f):
+            f.scenario("105", "forward", 47, f.new, release_next=True)
+            (f.root / "ontopia-manifest.json").unlink()
+            def verify(plan, side, doc, cid, **kwargs):
+                self.assertEqual((side, cid), ("source", f.old))
+                self.assertEqual(doc["Mounts"], [])
+                self.assertNotIn("OUF_SEM_ROW_MODEL_TENANT=test", doc["Config"]["Env"])
+            with patch.object(pipeline.discovery, "verify_materials", side_effect=verify) as seen:
+                f.scenario("106", "return", 48, f.old, release_next=True)
+                self.assertTrue(seen.called)
+        self.round_trip(signed=True, migrations=[], source_sequence=46, exercise=exercise)
+
+    def test_d146_return_after_issue_before_upgrade(self):
+        def exercise(f):
+            f.scenario("105", "forward", 47, f.new, release_next=True)
+            origin = f.root / "105"
+            self.assertTrue((origin / "issue.receipt").exists())
+            for suffix in ("claim", "receipt"):
+                self.assertFalse((origin / ("upgrade." + suffix)).exists())
+            manifest = f.root / "ontopia-manifest.json"
+            if missing:
+                manifest.unlink()
+            else:
+                manifest.write_bytes(b"corrupt")
+            issue = store.read(origin / "stage")["issue"]
+            site = f.cfg["semanticT2Base"]["releases"]["46"]["site"]
+            C, I, command = (f.book[k] for k in ("C", "I", "command"))
+            reader = Mock(hashes={})
+            reader.read.side_effect = lambda path, sha: Path(path).read_bytes()
+            args = SimpleNamespace(site=site["path"], site_sha256=site["sha256"], sequence=47,
+                                   operation="upgrade", mode="plan", digest=None)
+            upgrade = dict(versionBefore=46, versionAfter=47, authorization={"sha256": issue["payloadSha256"]},
+                           compositionInputHashes=issue["compositionInputHashes"])
+
+            def invoke(path, argv, env, approved, **kwargs):
+                args.mode, args.digest = argv[0], approved
+                with patch.dict(os.environ, env, clear=True):
+                    command(args)
+                if approved:
+                    f.head.profile = store.read(origin / "stage")["profile"]
+                    f.counts.append(("upgrade", 47))
+                result = dict(upgrade, status=runbooks.SUCCESS["upgrade"] if approved else "PLAN_READY",
+                              planSha256=mandate.digest(upgrade))
+                return SimpleNamespace(returncode=0, stdout=mandate.canonical(result))
+
+            work = f.root / "semantic-t2-47"
+            work.mkdir()
+            raw = mandate.canonical({"files": {f.book["T2"].INPUT: {}, "semanticProfile": {}}})
+            (work / "inputs.json").write_bytes(raw)
+            store.save(work / "metadata.json", dict(siteSha256=site["sha256"], inputsSha256=C.sha(raw),
+                                                    issuedAt=1, wrapperSha256="a"*64))
+            (work / "issue").mkdir()
+            receipt = work / "issue/result.json"
+            emitted = dict(status=runbooks.SUCCESS["issue"], sequence=47, decision="OPERATE",
+                           authorizationRoot=str(f.root / "authorization"), payloadSha256=issue["payloadSha256"],
+                           semanticPeer=dict(cid=f.new, inputsSha256=C.sha(raw)))
+            store.save(receipt, emitted)
+            selected = dict(schema=f.book["T2"].ROW_RELEASE, siteSha256=site["sha256"], rowModel=f.model,
+                            originalCid=f.old, selectedCid=f.new, originalProfile=dict(image=f.model["sourceImage"]),
+                            base=store.read(f.root / "authorization/46.json"), sequence=47)
+            native = Mock()
+            native.custody.side_effect = lambda path, mode: (Path(path).read_bytes(), None)
+            reader.bound.return_value = b'{"commonLockFile":"lock"}'
+            with (patch.object(runbooks.Books, "binding"), patch.object(runbooks.Books, "invoke", side_effect=invoke),
+                  patch.object(runbooks, "semantic_t2_env", return_value={}),
+                  patch.object(I, "Reader", return_value=reader), patch.object(I, "native_switch", return_value=native),
+                  patch.object(I, "output_directory", return_value=f.root), patch.object(I.V, "private_directory"),
+                  patch.object(C.A, "validate", side_effect=lambda raw: issue["payload"] if raw == b"payload" else json.loads(raw)),
+                  patch.object(C, "ROLES", ()), patch.object(f.book["T2"], "check_profile"),
+                  patch.object(f.book["T2"], "origin_pair", return_value=(47, 48)),
+                  patch.object(f.book["T2"], "selection", return_value=selected),
+                  patch.dict(command.__globals__, pinned=Mock(return_value=[]))):
+                with self.assertRaises((C.A.OperationDenied, FileNotFoundError)):
+                    command(args)
+                key = "OUF_R3_T2_RETURN_AUTHORIZATION_SHA256"
+                with patch.dict(os.environ, {key: "9"*64}), self.assertRaisesRegex(C.A.OperationDenied, "ISSUANCE_UNPROVEN"):
+                    command(args)
+                store.save(receipt, dict(emitted, semanticPeer=dict(cid=f.old, inputsSha256=C.sha(raw))), replace=True)
+                with patch.dict(os.environ, {key: issue["payloadSha256"]}), self.assertRaisesRegex(
+                        C.A.OperationDenied, "ISSUANCE_UNPROVEN"):
+                    command(args)
+                store.save(receipt, emitted, replace=True)
+                f.scenario("106", "return", 48, f.old, release_next=True)
+            self.assertEqual(f.counts.count(("upgrade", 47)), 1)
+            self.assertNotIn(("signal", f.new), f.counts)
+            self.assertIn(("signal", f.old), f.counts)
+            self.assertEqual(store.read(f.root / "106/stage")["cid"], f.old)
+        for missing in (True, False):
+            with self.subTest(missing=missing):
+                self.round_trip(signed=True, migrations=[], source_sequence=46, next_mode="b-issued", exercise=exercise)
+
+    def test_d146_prepare_refuses_another_delivery_before_publication(self):
+        def exercise(f):
+            book = f.book
+            C, I, command = (book[k] for k in ("C", "I", "command"))
+            site = f.cfg["semanticT2Base"]["releases"]["46"]["site"]
+            args = SimpleNamespace(site=site["path"], site_sha256=site["sha256"], sequence=46,
+                                   operation="prepare", mode="plan")
+            prepared = f.root / "origin.json"
+            prepared.unlink()
+            other = f.root / "other"
+            self.assertNotEqual(row_delivery(other, b"\n# other\n"), f.model["programs"]["manifestSha256"])
+            reader = Mock(hashes={})
+            reader.read.side_effect = lambda path, sha: Path(path).read_bytes()
+            reader.bound.return_value = b"fixture"
+            native = Mock()
+            native.custody.return_value = (b"wrapper", None)
+            base = store.read(f.root / "authorization/46.json")
+            base.update(acceptanceSha256=C.sha(b"fixture"), lease=dict(ownerConfigurationSha256=C.sha(b"fixture")))
+            with (patch.object(I, "Reader", return_value=reader), patch.object(I, "native_switch", return_value=native),
+                  patch.object(I, "output_directory", return_value=f.root), patch.object(I.V, "private_directory"),
+                  patch.object(I.V, "absolute", side_effect=Path), patch.object(I, "write_once") as publish,
+                  patch.object(C.A, "validate", return_value=base),
+                  patch.object(book["T2"], "origin_pair", return_value=(47, 48)),
+                  patch.object(book["T2"], "publication"), patch.object(book["T2"], "check_row_frame"),
+                  patch.dict(command.__globals__, ROOT=other, require_head=Mock(), observed_peer=Mock(),
+                             release_commands=Mock(return_value=({"image": f.model["sourceImage"]}, {})))):
+                for case in ("another", "replaced", "extra", "valid"):
+                    root = f.root / "delivery"
+                    entry = root / "scripts/semantic-t2-r3-book.py"
+                    if case == "replaced":
+                        entry.write_bytes(b"changed")
+                    if case == "extra":
+                        entry.write_bytes((ROOT / "scripts/semantic-t2-r3-book.py").read_bytes())
+                        (root / "extra").touch()
+                    if case == "valid":
+                        (root / "extra").unlink()
+                    with self.subTest(case=case), patch.dict(command.__globals__, ROOT=other if case == "another" else root):
+                        publish.reset_mock()
+                        if case == "valid":
+                            command(args)
+                            publish.assert_called_once()
+                            stamp = json.loads(publish.call_args.args[1])
+                            self.assertEqual(stamp["preparedManifestSha256"], f.model["programs"]["manifestSha256"])
+                        else:
+                            with self.assertRaises(C.A.OperationDenied):
+                                command(args)
+                            publish.assert_not_called()
+                            self.assertFalse(prepared.exists())
+        self.round_trip(signed=True, migrations=[], source_sequence=46, exercise=exercise)
+
     def test_row_model_b_return_rechecks_pinned_a_before_stop(self):
         def exercise(f):
             f.scenario("105", "forward", 47, f.new, release_next=True)
@@ -2841,7 +3080,8 @@ class RoundTrip(unittest.TestCase):
                             args.mode = mode
                             for operation in ("issue", "upgrade"):
                                 args.operation = operation
-                                self.assertEqual((a2, book_accepts(args)), (name is None, name is None))
+                                allowed = name is None or (direction == "return" and name == "ontopia-manifest.json")
+                                self.assertEqual((a2, book_accepts(args)), (allowed, allowed))
 
         for origin in (45, 46):
             self.round_trip(signed=True, migrations=[], source_sequence=origin, exercise=exercise)
@@ -3220,6 +3460,12 @@ class RoundTrip(unittest.TestCase):
                         config["Env"].append("ADDED=yes")
                 containers[new_id] = {**copy.deepcopy(old), "Id": new_id, "Image": image, "Config": config,
                     "State": {"Running": False, "Pid": 0, "Status": "created", "StartedAt": "0001-01-01T00:00:00Z"}}
+                if request["HostConfig"].get("Binds"):
+                    containers[new_id]["HostConfig"] = copy.deepcopy(request["HostConfig"])
+                    for bind in request["HostConfig"]["Binds"]:
+                        source, dest, mode = bind.split(":")
+                        containers[new_id]["Mounts"].append(dict(Type="bind", Source=source, Destination=dest,
+                            Mode=mode, RW=mode != "ro", Propagation="rprivate"))
                 if backend_dns:
                     ep = request["NetworkingConfig"]["EndpointsConfig"]["fixture"]
                     containers[new_id]["NetworkSettings"]["Networks"]["fixture"]["Aliases"] = [*ep["Aliases"], new_id[:12]]
@@ -3492,10 +3738,11 @@ class RoundTrip(unittest.TestCase):
                     return
                 if ((run == "202" and next_mode in ("signed", "signal", "before-upgrade"))
                         or (run == "210" and next_mode in ("return-signed", "return-signal"))
-                        or (run == "106" and next_mode == "row-signed")):
+                        or (run == "106" and next_mode == "row-signed")
+                        or (run == "105" and next_mode == "b-issued")):
                     class Interrupted(BaseException):
                         pass
-                    stop_before_upgrade = next_mode in ("signed", "return-signed", "before-upgrade", "row-signed")
+                    stop_before_upgrade = next_mode in ("signed", "return-signed", "before-upgrade", "row-signed", "b-issued")
                     if stop_before_upgrade:
                         def halt(op, version, approved=None):
                             if op == "upgrade":
@@ -3610,6 +3857,7 @@ class RoundTrip(unittest.TestCase):
                     patches.enter_context(patch.object(pipeline.discovery, "reviewed_calculations",
                                                        side_effect=simulated_calculations))
                     patches.enter_context(patch.object(pipeline.discovery, "verify_materials"))
+                    patches.enter_context(patch.object(pipeline.discovery, "verify_target_materials"))
                     candidate = cfg["successorImage"]["ci"]
                     cfg["successorImage"]["migrationsField"] = "flywayMigrations"
                     candidate.update(pullRequest=123, sourceCommit="c"*40, sourceTree="d"*40, runId=2,
@@ -3644,17 +3892,29 @@ class RoundTrip(unittest.TestCase):
                         previous_plan.update(head=45, sequence=46, old="1"*64, rowModel=prior, intent=mandate.digest(intent))
                         manifest = {"snapshot": "fixture"}
                         store.save(root / "ontopia-manifest.json", manifest)
-                        mirror = dict(snapshotDirectory="/fixture/snapshot", manifestSha256=mandate.digest(manifest))
-                        cfg["semantic"] = dict(rowModel=on, ontopia=mirror)
+                        mirror = dict(enabled=True, snapshotDirectory="/fixture/snapshot", manifestSha256=mandate.digest(manifest))
+                        additions = dict(env={"OUF_SEM_ROW_MODEL_TENANT": "test"}, mounts=[
+                            dict(source="/site/b", target="/fixture", readOnly=True, sha256="d"*64)])
+                        target["HostConfig"]["Binds"] = ["/site/b:/fixture:ro"]
+                        target["Mounts"].append(dict(Type="bind", Source="/site/b", Destination="/fixture",
+                                                     Mode="ro", RW=False, Propagation="rprivate"))
+                        cfg["semantic"] = dict(rowModel=on, ontopia=mirror, additions=additions)
                         previous_plan["successorImage"].update(ci=candidate, archiveSha256="b"*64)
                         target["Config"]["Env"].extend(["OUF_SEM_ROW_MODEL_" + k + "=true"
                                                        for k in ("ENABLED", "REMOTE_ENABLED", "V2_ENABLED")])
                         target["Config"]["Env"].extend(["OUF_ONTOPIA_MIRROR_ENABLED=true",
                             "OUF_ONTOPIA_SNAPSHOT_DIRECTORY=/fixture/snapshot", "OUF_ONTOPIA_MANIFEST_SHA256="+mirror["manifestSha256"]])
-                        model.update(roles=STEP_B, discoveryDrain=dict(DRAIN_B), origin=46, forward=47, after=on, ontopia=mirror, sourceCiSha256=model["ciSha256"],
+                        target["Config"]["Env"].append("OUF_SEM_ROW_MODEL_TENANT=test")
+                        programs = dict(sourceCommit="c"*40, manifestSha256=row_delivery(root / "delivery"),
+                                        binding="SITE_RELEASE_SHA256")
+                        model.update(roles=STEP_B, additions=additions, programs=programs,
+                            discoveryDrain=dict(DRAIN_B), origin=46, forward=47, after=on, ontopia=mirror, sourceCiSha256=model["ciSha256"],
                             sourceArchiveSha256="b"*64, targetSha256=semantic.semantic_configuration(target), **{"return": 48})
+                        additions["env"][programs["binding"]] = row_rules.program_stamp(model, old_id)
+                        target["Config"]["Env"].append("SITE_RELEASE_SHA256=" + additions["env"][programs["binding"]])
+                        model["targetSha256"] = semantic.semantic_configuration(target)
                         payload["supersedes"] = "8"*64
-                        extra.update(closedA={"path": str(baseline / "closed-forward")})
+                        extra.update(closedA={"path": str(baseline / "closed-forward")}, docker={"socket": "fixture"})
                     cfg["semantic"]["discoveryDrain"] = model["discoveryDrain"]
                     reports = ["defaults", "startup", "returnV33", "prerequisites", "idempotency",
                                "drain", "urgentReturn", "batchOnRetries"]
@@ -3663,7 +3923,7 @@ class RoundTrip(unittest.TestCase):
                     qualification = {k: model[k] for k in row_rules.ROW_HASHES | row_rules.ROW_IMAGES | {"discoveryDrain"}}
                     qualification.update({k+"Sha256": "4"*64 for k in reports})
                     if "ontopia" in model:
-                        qualification["ontopia"] = model["ontopia"]
+                        qualification.update({k: model[k] for k in ("ontopia", "additions", "programs")})
                     store.save(root / "qualification.json", qualification)
                     model["qualificationSha256"] = mandate.digest(qualification)
                     with patch.object(sys, "path", sys.path.copy()):
@@ -3677,7 +3937,7 @@ class RoundTrip(unittest.TestCase):
                                           baseAuthorization={"path": str(auth), "sha256": auth_hash}, **extra))
                     binding = {"path": str(site), "sha256": hashlib.sha256(site.read_bytes()).hexdigest()}
                     prepared = root / "origin.json"
-                    store.save(prepared, dict(siteSha256=binding["sha256"], originSha256=auth_hash, rowModel=model))
+                    store.save(prepared, row_rules.row_stamp(binding["sha256"], payload, model))
                     cfg["semanticT2Base"] = {"releases": {"44": {}, "45": {"site": binding, "rowRoles": STEP_A}},
                                              "retiredReturn46": {"authorizationSha256": auth_hash, "inputs": extra["baseInputs"],
                                                                  "completedForwardSha256": None}}
@@ -3698,7 +3958,7 @@ class RoundTrip(unittest.TestCase):
                     extra["closedA"]["sha256"] = mandate.digest(completed)
                     store.save(site, {**store.read(site), **extra}, replace=True)
                     binding["sha256"] = mandate.digest(store.read(site))
-                    store.save(prepared, dict(siteSha256=binding["sha256"], originSha256=auth_hash, rowModel=model), replace=True)
+                    store.save(prepared, row_rules.row_stamp(binding["sha256"], payload, model), replace=True)
                     cfg["semanticT2Base"] = dict(releases={"45": {"rowRoles": STEP_A}, "46": {"site": binding, "rowRoles": STEP_B}},
                         retiredReturn46=dict(authorizationSha256=payload["supersedes"]),
                         retiredReturn47=dict(authorizationSha256=auth_hash, inputs=extra["baseInputs"],

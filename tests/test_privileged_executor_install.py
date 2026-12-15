@@ -517,7 +517,11 @@ class Bootstrap(unittest.TestCase):
             return b"commit" if flag == "-t" else self.artifacts.get(value, ("C=" + "f"*40 + "\n").encode())
 
         def render(*args):
+            if "e"*40 in args:
+                return second_wrappers, {"SHA256SUMS": b"second manifest"}
             return wrappers, {"SHA256SUMS": raw}
+
+        second_wrappers = {}
 
         pins = pin["pins"]
         with patch.dict(pins.__globals__, git=git, reviewed_delivery=render):
@@ -612,7 +616,7 @@ class Bootstrap(unittest.TestCase):
                 self.inst.inspect(self.path)
 
             with patch.dict(pins.__globals__, git=git, reviewed_delivery=render):
-                self.activation_after_46(pin, desired, data, state, wrappers, artifact, template, raw)
+                self.activation_after_46(pin, desired, data, state, second_wrappers, "9"*40, template, b"second manifest")
 
     def activation_after_46(self, pin, installed, first, state, wrappers, artifact, template, manifest):
         root = self.path.parent
@@ -626,10 +630,12 @@ class Bootstrap(unittest.TestCase):
         roles = {}
         for n in (47, 48):
             for op in pin["OPS"]:
+                if n == 47 and op not in ("issue", "upgrade"):
+                    continue
                 roles[f"{op}-{n}"] = artifact
                 if op in ("issue", "upgrade"):
                     name = f"r3-{op}-v{n}.sh"
-                    wrapper = pin["release_wrapper"](template, "c"*40, self.inst.sha(manifest), op, n)
+                    wrapper = pin["release_wrapper"](template, "e"*40, self.inst.sha(manifest), op, n)
                     wrappers[name] = self.artifacts[f"{artifact}:ops/vps/{name}"] = wrapper
         books = installed["semanticT2Base"]["releases"]["45"]
         prior = first["rowModel"]
@@ -671,19 +677,28 @@ class Bootstrap(unittest.TestCase):
         second.mkdir()
         manifest_path = second / "ontopia-manifest.json"
         pin_hash = bind(manifest_path, {"fixture": "snapshot"})["sha256"]
-        mirror = dict(snapshotDirectory="/fixture/snapshot", manifestSha256=pin_hash)
+        mirror = dict(enabled=True, snapshotDirectory="/fixture/snapshot", manifestSha256=pin_hash)
+        programs = dict(sourceCommit="e"*40, manifestSha256=self.inst.sha(manifest), binding="SITE_RELEASE_SHA256")
+        additions = dict(env={"OUF_SEM_ROW_MODEL_TENANT": "test"}, mounts=[
+            dict(source="/host/data", target="/fixture", readOnly=True, sha256="a"*64)])
         model = dict(prior, roles=STEP_B, discoveryDrain=dict(DRAIN_B), origin=46, forward=47, after=dict.fromkeys(prior["after"], True),
                      sourceImage=first["image"], sourceSha256=prior["targetSha256"], targetSha256="8"*64,
                      sourceArchiveSha256=prior["archiveSha256"], sourceCiSha256=prior["ciSha256"],
-                     ontopia=mirror, **{"return": 48})
+                     ontopia=mirror, programs=programs, additions=additions, **{"return": 48})
+        stamp_fn = runpy.run_path(str(ROOT / "tools/privileged_executor/semantic_t2_install_books.py"))["program_stamp"]
+        additions["env"][programs["binding"]] = stamp_fn(model, cid)
         evidence = json.loads((Path(first["custody"]) / "qualification.json").read_bytes())
         evidence.update({k: model[k] for k in evidence if k in model})
-        evidence.update(ontopia=mirror, mirrorMaterialsSha256="4"*64)
+        evidence.update(ontopia=mirror, programs=programs, additions=additions, mirrorMaterialsSha256="4"*64)
         model["qualificationSha256"] = bind(second / "qualification.json", evidence)["sha256"]
         new = dict(first, custody=str(second), rowModel=model, originalCid=cid, closedA=closure,
                    baseAuthorization=head, baseInputs=inputs)
         bindings = {k: v for k, v in books.items() if k != "rowModelReplacement"}
         bindings["rowRoles"] = STEP_B
+        delivery = root / "second-delivery"
+        delivery.mkdir()
+        (delivery / "SHA256SUMS").write_bytes(manifest)
+        bindings["delivery"] = str(delivery)
         bindings["site"] = bind(root / "site-b.json", new)
         def select(cfg=installed):
             return pin["pins"](ROOT, cfg, roles, cfg["commit"], origin=46, release_books=bindings,
@@ -738,6 +753,11 @@ class Bootstrap(unittest.TestCase):
         desired = select()
         self.assertEqual(select(desired), desired)
         self.assertEqual(desired["semantic"]["ontopia"], mirror)
+        self.assertEqual(desired["semantic"]["additions"], additions)
+        self.assertEqual(desired["runbooks"]["issue-46"], installed["runbooks"]["issue-46"])
+        self.assertEqual(desired["runbooks"]["issue-47"]["sourceCommit"], programs["sourceCommit"])
+        with patch.dict(roles, {"issue-47": "d"*40}), self.assertRaises(pin["Held"]):
+            select()
         self.path.write_text(json.dumps(desired))
         files = self.inst.inspect(self.path)
         delta = self.inst.manifest(files)[str(profile)]["semanticT2Retirement"]

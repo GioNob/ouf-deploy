@@ -56,19 +56,18 @@ def triple(value):
 
 def row_profile(cfg, check, *, projection=False):
     semantic = cfg.get("semantic", {})
-    check(type(semantic) is dict and semantic.keys() <= {"reviewBatch", "rowModel", "ontopia", "discoveryDrain"}, "SEMANTIC_REVIEW_BATCH_PROFILE")
+    check(type(semantic) is dict and semantic.keys() <= {"reviewBatch", "rowModel", "ontopia", "additions", "discoveryDrain"}, "SEMANTIC_REVIEW_BATCH_PROFILE")
     if not projection:
         check(("discoveryDrain" in semantic) == ("rowModel" in semantic), ROW_DRIFT)
         if "discoveryDrain" in semantic:
             drain_profile(semantic["discoveryDrain"], check)
-    if "ontopia" in semantic:
-        mirror_binding(semantic["ontopia"], check)
-        check("rowModel" in semantic, ROW_DRIFT)
     if "rowModel" in semantic:
         model = semantic["rowModel"]
-        check(triple(model) and len(set(model.values())) == 1
-              and model["enabled"] == ("ontopia" in semantic), ROW_DRIFT)
+        check("ontopia" not in semantic or semantic["ontopia"] is not None, UNQUALIFIED)
+        check("additions" not in semantic or semantic["additions"] is not None, ROW_DRIFT)
+        row_settings(model, semantic.get("ontopia"), semantic.get("additions"), check)
         return model
+    check(not {"ontopia", "additions"}.intersection(semantic), ROW_DRIFT)
 
 
 ROW_IMAGES = {"sourceImage", "targetImage"}
@@ -78,40 +77,93 @@ MIRROR_KEYS = ("OUF_ONTOPIA_MIRROR_ENABLED", "OUF_ONTOPIA_SNAPSHOT_DIRECTORY", "
 SOURCE_POLICY = "OUF_SEM_DISCOVERY_SOURCE_POLICY"
 
 
-def mirror_binding(value, check):
-    check(type(value) is dict and value.keys() == {"snapshotDirectory", "manifestSha256"}, ROW_DRIFT)
-    path, pin = value["snapshotDirectory"], value["manifestSha256"]
-    check(type(path) is str and path.startswith("/") and not path.startswith("//") and path != "/"
-          and str(PurePosixPath(path)) == path and ".." not in PurePosixPath(path).parts
-          and all(c.isprintable() for c in path)
-          and type(pin) is str and re.fullmatch("[0-9a-f]{64}", pin) and pin != "0"*64, ROW_DRIFT)
+UNQUALIFIED = "SEMANTIC_ROW_MODEL_UNQUALIFIED_SWITCHES_OR_MIRROR"
 
 
-def row_commitment(model, check):
+def absolute_path(value):
+    return (type(value) is str and re.fullmatch(r"/[A-Za-z0-9_./-]+", value)
+            and PurePosixPath(value).root == "/" and str(PurePosixPath(value)) == value
+            and ".." not in PurePosixPath(value).parts)
+
+
+def row_settings(flags, mirror, additions, check):
+    check(triple(flags) and len(set(flags.values())) == 1, UNQUALIFIED)
+    if not flags["enabled"]:
+        check(mirror is None and additions is None, UNQUALIFIED)
+        return
+    check(type(mirror) is dict and mirror.get("enabled") is True, UNQUALIFIED)
+    check(mirror.keys() == {"enabled", "snapshotDirectory", "manifestSha256"}
+          and absolute_path(mirror["snapshotDirectory"]) and evidence_digest(mirror["manifestSha256"]), ROW_DRIFT)
+    check(type(additions) is dict and additions.keys() == {"env", "mounts"}
+          and type(additions["env"]) is dict and type(additions["mounts"]) is list, ROW_DRIFT)
+    for key, value in additions["env"].items():
+        check(type(key) is str and re.fullmatch("[A-Z][A-Z0-9_]*", key)
+              and type(value) is str and value and all(c.isprintable() for c in value)
+              and not any(token in value for token in ("${", "#{")), ROW_DRIFT)
+        # Reject relaxed aliases of the switches and competing launch channels.
+        name = key.replace("_", "")
+        if key == "JDK_JAVA_OPTIONS":
+            check(value.startswith("@") and absolute_path(value[1:]), ROW_DRIFT)
+            continue
+        check(not name.startswith(("OUFSEMREVIEWBATCH", "OUFSCHEMAGOV", "OUFDISCOVERYWORKER", "SPRING", "LD"))
+              and not re.fullmatch(r"OUFSEM(?:ANTIC)?ROWMODEL(?:REMOTE|V2)?ENABLED", name)
+              and (not competing_property(key) or key.startswith(("OUF_SEM_ROW_MODEL_", "OUF_SEMANTIC_ROWMODEL_")))
+              and not key.endswith(("_PASSWORD", "_SECRET", "_TOKEN", "_KEY", "_CREDENTIAL")), ROW_DRIFT)
+        if key.endswith(("_FILE", "_DIRECTORY")):
+            check(absolute_path(value), ROW_DRIFT)
+    targets = set()
+    for mount in additions["mounts"]:
+        check(type(mount) is dict and mount.keys() == {"source", "target", "readOnly", "sha256"}
+              and mount["readOnly"] is True and evidence_digest(mount["sha256"])
+              and absolute_path(mount["source"]) and absolute_path(mount["target"]), ROW_DRIFT)
+        target = PurePosixPath(mount["target"])
+        check(target not in targets and target.parts[1] not in ("dev", "proc", "sys"), ROW_DRIFT)
+        targets.add(target)
+    check(all(targets.isdisjoint(path.parents) for path in targets), ROW_DRIFT)
+
+
+def program_stamp(model, original_cid):
+    """Commit the B delivery and site delta through the signed R3 Config.Env."""
+    programs, additions = model["programs"], model["additions"]
+    env = {k: v for k, v in additions["env"].items() if k != programs["binding"]}
+    return digest(dict(programs=programs, originalCid=original_cid, sourceSha256=model["sourceSha256"],
+                       after=model["after"], ontopia=model["ontopia"], env=env, mounts=additions["mounts"]))
+
+
+def row_commitment(model, check, *, original_cid=None):
     check(type(model) is dict and type(model.get("origin")) is int and 40 < model["origin"] <= 254
           and model.get("roles") in (STEP_A, STEP_B), ROW_DRIFT)
     origin = model["origin"]
     activate = model["roles"] == STEP_B
     drain = model.get("discoveryDrain")
     drain_profile(drain, check)
+    check(triple(model.get("before")) and not any(model["before"].values())
+          and triple(model.get("after")) and all(v == activate for v in model["after"].values()), UNQUALIFIED)
     check((drain["sourceDigest"] != drain["targetDigest"]) == activate
           and drain["sourceMaterialsSha256"] != drain["targetMaterialsSha256"], ROW_DRIFT)
+    row_settings(model.get("after"), model.get("ontopia"), model.get("additions"), check)
     if activate:
-        mirror_binding(model.get("ontopia"), check)
+        programs = model.get("programs")
+        check(type(programs) is dict and programs.keys() == {"sourceCommit", "manifestSha256", "binding"}
+              and type(programs["binding"]) is str
+              and evidence_digest(model["additions"]["env"].get(programs["binding"]))
+              and type(programs["sourceCommit"]) is str and re.fullmatch("[0-9a-f]{40}", programs["sourceCommit"])
+              and programs["sourceCommit"] != "0"*40 and evidence_digest(programs["manifestSha256"]), HISTORY)
     hashes = ROW_HASHES | {"qualificationSha256"}
-    check(model.keys() == hashes | ROW_IMAGES | ({"ontopia"} if activate else set()) | {
+    check(model.keys() == hashes | ROW_IMAGES | ({"ontopia", "programs", "additions"} if activate else set()) | {
         "operation", "roles", "origin", "forward", "return", "before", "after", "present", "discoveryDrain"}
         and model["operation"] == "rowModel"
         and all(type(model[k]) is int and model[k] == n for k, n in
                 (("forward", origin + 1), ("return", origin + 2)))
-        and all(triple(model[k]) for k in ("before", "after", "present"))
-        and not any(model["before"].values()) and all(v == activate for v in model["after"].values())
+        and triple(model["present"])
         and all(type(model[k]) is str and re.fullmatch("[0-9a-f]{64}", model[k]) for k in hashes)
         and all(type(model[k]) is str and re.fullmatch("sha256:[0-9a-f]{64}", model[k]) for k in ROW_IMAGES)
         and (model["sourceImage"] == model["targetImage"]) == activate
         and (model["sourceCiSha256"] == model["ciSha256"]) == activate
         and (model["sourceArchiveSha256"] == model["archiveSha256"]) == activate
         and model["sourceSha256"] != model["targetSha256"], ROW_DRIFT)
+    if activate and original_cid is not None:
+        check(model["additions"]["env"][programs["binding"]] == program_stamp(model, original_cid), HISTORY)
 
 
 def row_ci(ci, pr, check):
@@ -263,10 +315,25 @@ def check_java_keys(path, check, *, inspect_property=None):
         os.close(fd)
 
 
-def check_row_channel(key, value, mounts, check):
+def credential_file(key):
+    return key.endswith(("_TOKEN_FILE", "_SECRET_FILE", "_CREDENTIAL_FILE")) or key == "OUF_SEM_ROW_MODEL_CSV_KEY_FILE"
+
+
+def check_credential_paths(protected, argfiles, tree, check):
+    # A second hard link could expose a credential under a different name.
+    for path in protected:
+        check(path not in argfiles and (tree is None or not path.is_relative_to(tree)), ROW_DRIFT)
+        info = path.lstat()
+        check(stat.S_ISREG(info.st_mode) and info.st_nlink == 1, ROW_DRIFT)
+
+
+def check_row_channel(key, value, mounts, check, *, credentials=(), credential_mounts=None, protected=()):
     tree = key == "SPRING_CONFIG_IMPORT"
     try:
         path = channel_source(value, tree, mounts, check)
+        bindings = mounts if credential_mounts is None else credential_mounts
+        secrets = {channel_source("@" + secret, False, bindings, check) for secret in credentials}
+        check_credential_paths(secrets.union(protected), () if tree else {path}, path if tree else None, check)
         if tree:
             check_configtree(path, check)
         else:
@@ -278,15 +345,16 @@ def check_row_channel(key, value, mounts, check):
     check(False, ROW_DRIFT)
 
 
-def row_environment(env, check, *, origin=None, mirror=None):
+def row_environment(env, check, *, origin=None, flags=None, mirror=None, additions=None, protected=()):
     """Only callers that verified the signed frame may provide origin. Image defaults never do."""
     if origin is not None:
         check(env == origin["Config"]["Env"], ROW_DRIFT)
     changes = {}
+    if flags is not None or mirror is not None or additions is not None:
+        row_settings(flags, mirror, additions, check)
     if mirror is not None:
-        mirror_binding(mirror, check)
-        changes = dict.fromkeys(ROW_KEYS, "true")
-        changes.update(zip(MIRROR_KEYS, ("true", mirror["snapshotDirectory"], mirror["manifestSha256"])))
+        changes = {key: str(flags[field]).lower() for key, field in zip(ROW_KEYS, ROW_FIELDS)}
+        changes.update(zip(MIRROR_KEYS, (str(mirror["enabled"]).lower(), mirror["snapshotDirectory"], mirror["manifestSha256"])))
     result = list(env)
     seen = set()
     for pos, entry in enumerate(env):
@@ -299,13 +367,52 @@ def row_environment(env, check, *, origin=None, mirror=None):
             check(value == "MIRROR_THEN_NATIONAL", ROW_DRIFT)
         elif key in ("SPRING_CONFIG_IMPORT", "JDK_JAVA_OPTIONS"):
             check(origin is not None, ROW_DRIFT)
-            check_row_channel(key, value, origin["Mounts"], check)
         elif key not in MIRROR_KEYS:
             check(not competing_property(key), ROW_DRIFT)
         if key in changes:
             result[pos] = key + "=" + changes.pop(key)
+    if additions is not None:
+        check(seen.isdisjoint(additions["env"]), ROW_DRIFT)
+        changes.update(sorted(additions["env"].items()))
     result.extend(key + "=" + value for key, value in changes.items())
+    entries = dict(entry.split("=", 1) for entry in result)
+    if "SPRING_CONFIG_IMPORT" in entries or "JDK_JAVA_OPTIONS" in entries:
+        check(origin is not None, ROW_DRIFT)
+        mounts = row_mounts(origin, additions, check)[1] if additions and additions["mounts"] else origin["Mounts"]
+        credentials = [v for k, v in entries.items() if credential_file(k)]
+        # Validate the tree before opening Java arguments. An inherited
+        # channel must still resolve on A, even if B supplies a new bind.
+        for key in ("SPRING_CONFIG_IMPORT", "JDK_JAVA_OPTIONS"):
+            if key in entries:
+                check_row_channel(key, entries[key], origin["Mounts"] if key in seen else mounts, check,
+                                  credentials=credentials, credential_mounts=mounts, protected=protected)
     return result, dict(zip(ROW_FIELDS, (key in seen for key in ROW_KEYS)))
+
+
+def row_mounts(origin, additions, check):
+    """Project the exact API 1.44 Binds request and its inspect representation."""
+    host, mounts = origin["HostConfig"], origin["Mounts"]
+    if not additions or not additions["mounts"]:
+        return host, mounts
+    binds = list(host.get("Binds") or [])
+    mounts = list(mounts)
+    occupied = {PurePosixPath(m["Destination"]) for m in mounts}
+    occupied.update(map(PurePosixPath, host.get("Tmpfs") or {}))
+    for item in additions["mounts"]:
+        source, target = item["source"], item["target"]
+        path = PurePosixPath(target)
+        check(all(not (path.is_relative_to(p) or p.is_relative_to(path)) for p in occupied), ROW_DRIFT)
+        occupied.add(path)
+        binds.append(f"{source}:{target}:ro")
+        mounts.append(dict(Type="bind", Source=source, Destination=target, Mode="ro", RW=False, Propagation="rprivate"))
+    return dict(host, Binds=binds), mounts
+
+
+def row_target(origin, image, flags, mirror, additions, check):
+    env, present = row_environment(origin["Config"]["Env"], check, origin=origin,
+                                   flags=flags, mirror=mirror, additions=additions)
+    host, mounts = row_mounts(origin, additions, check)
+    return dict(origin, Config=dict(origin["Config"], Image=image, Env=env), HostConfig=host, Mounts=mounts), present
 
 
 def row_projection(frame):
@@ -319,25 +426,26 @@ def row_projection(frame):
     return {**frame, "NetworkSettings": {**frame["NetworkSettings"], "Networks": networks}}
 
 
-def qualification(raw, model, check, *, manifest=None):
+def qualification(raw, model, check, *, manifest=None, returning=False):
     shared = ROW_HASHES | ROW_IMAGES | {"discoveryDrain"}
     reports = {"defaultsSha256", "startupSha256", "returnV33Sha256", "prerequisitesSha256"}
     reports.update({"idempotencySha256", "drainSha256", "urgentReturnSha256", "batchOnRetriesSha256"})
     if model["roles"] == STEP_B:
-        shared = shared | {"ontopia"}
+        shared = shared | {"ontopia", "programs", "additions"}
         reports.add("mirrorMaterialsSha256")
-        check(manifest and hashlib.sha256(manifest).hexdigest() == model["ontopia"]["manifestSha256"], ROW_DRIFT)
+        if not returning:
+            check(manifest and hashlib.sha256(manifest).hexdigest() == model["ontopia"]["manifestSha256"], ROW_DRIFT)
     check(hashlib.sha256(raw).hexdigest() == model["qualificationSha256"], ROW_DRIFT)
     evidence = json.loads(raw, object_pairs_hook=unique)
     check(type(evidence) is dict and evidence.keys() == shared | reports
-          and all(evidence[k] == model[k] for k in shared)
+          and all(canonical(evidence[k]) == canonical(model[k]) for k in shared)
           and all(type(evidence[k]) is str and re.fullmatch("[0-9a-f]{64}", evidence[k]) and evidence[k] != "0"*64 for k in reports),
           ROW_DRIFT)
 
 
 def check_row_site(site, cfg, check, *, active=True):
     model = site.get("rowModel")
-    row_commitment(model, check)
+    row_commitment(model, check, original_cid=site.get("originalCid"))
     row_candidate(model, cfg["nextSuccessorImage"], check)
     predecessor_migrations(cfg["nextSuccessorImage"], model["discoveryDrain"], model["roles"] == STEP_A, check)
     extra = {"closedA"} if model["roles"] == STEP_B else set()
@@ -346,6 +454,7 @@ def check_row_site(site, cfg, check, *, active=True):
           and site["schema"] == ROW_SITE and site["image"] == model["targetImage"]
           and (not active or (row_profile(cfg, check) == model["after"]
                                and cfg["semantic"].get("discoveryDrain") == model["discoveryDrain"]
+                               and cfg["semantic"].get("additions") == model.get("additions")
                                and cfg["semantic"].get("ontopia") == model.get("ontopia")))
           and re.fullmatch("[0-9a-f]{64}", site["originalCid"]), ROW_DRIFT)
 
@@ -385,10 +494,15 @@ def row_replacement(origin, before, selected, books, old_books, blob, render, ch
             "oldManifest": old_manifest, "newManifest": new_manifest, "family": f"t2-release-{origin}"}
 
 
-def activation_pins(origin, first, books, selected, blob, render, check):
-    source = selected[f"issue-{origin}"]["sourceCommit"]
+def retired_pins(origin, installed):
+    roles = (f"issue-{origin + 1}", f"upgrade-{origin + 1}")
+    return {role: {k: v for k, v in installed[role].items() if k != "path"} for role in roles}
+
+
+def activation_pins(origin, programs, books, selected, blob, render, check):
+    source = programs["sourceCommit"]
     wrappers, delivery = render(source)
-    check(books["delivery"] == first["delivery"], HISTORY)
+    check(hashlib.sha256(delivery["SHA256SUMS"]).hexdigest() == programs["manifestSha256"], HISTORY)
     for name, raw in delivery.items():
         check((Path(books["delivery"]) / name).read_bytes() == raw, HISTORY)
     for op in ("issue", "upgrade"):
@@ -424,7 +538,7 @@ def check_activation(first, site, evidence, spec, state, check, safe):
     """Bind B to the completed forward A, including its allocated Docker frame."""
     prior, model = first["rowModel"], site["rowModel"]
     row_commitment(prior, check)
-    row_commitment(model, check)
+    row_commitment(model, check, original_cid=site["originalCid"])
     check_drain_chain(prior, model, check)
     check(first["schema"] == ROW_SITE and prior["roles"] == STEP_A and model["roles"] == STEP_B
           and prior["forward"] == model["origin"]
@@ -506,8 +620,12 @@ def validate_issuance(cfg, previous, state, check, safe, book_file, n, evidence,
     roles = releases[retained].get("rowRoles")
     activation = roles == STEP_B
     check((roles == STEP_A) == (replacement is not None), ROW_DRIFT)
+    if activation and fresh:
+        check(releases[retained]["retiredPins"] == retired_pins(n, previous["runbooks"]), HISTORY)
     for op in ("issue", "upgrade"):
         role = f"{op}-{n + 1}"
+        if activation and fresh:
+            continue  # Both B roles are re-rendered against the signed programs below.
         if replacement is not None:
             check(cfg["runbooks"][role] == replacement["after"][role], HISTORY)
             continue
@@ -739,7 +857,7 @@ def verify_activation_source(site, authorization_hash, document, check):
           and prior["present"] == model["present"], HISTORY)
 
 
-def row_bytes(path, check, *, limit=131072, private=True):
+def row_bytes(path, check, *, limit=131072, private=True, allow_empty=False):
     """Use native.custody for private modes and the R3 Reader mode for public settings."""
     check(path.is_absolute() and ".." not in path.parts, ROW_DRIFT)
     for parent in path.parents:
@@ -757,7 +875,7 @@ def row_bytes(path, check, *, limit=131072, private=True):
         check(stat.S_ISREG(before.st_mode)
               and (stat.S_IMODE(before.st_mode) == 0o600 if private else not before.st_mode & 0o022)
               and before.st_uid == before.st_gid == 0 and before.st_nlink == 1
-              and 0 < before.st_size <= limit, ROW_DRIFT)
+              and (allow_empty or before.st_size > 0) and before.st_size <= limit, ROW_DRIFT)
         raw = os.read(fd, before.st_size + 1)
         check(len(raw) == before.st_size and identity(before) == identity(os.fstat(fd))
               == identity(os.lstat(path)), ROW_DRIFT)
@@ -766,8 +884,32 @@ def row_bytes(path, check, *, limit=131072, private=True):
         os.close(fd)
 
 
+def verify_preparation_delivery(root, expected, check):
+    """Direct prepare has no wrapper. Check its own sealed tree before publication."""
+    manifest = root / "SHA256SUMS"
+    raw = row_bytes(manifest, check, private=False)
+    check(hashlib.sha256(raw).hexdigest() == expected, HISTORY)
+    files = {}
+    for path in root.rglob("*"):
+        info = os.lstat(path)
+        check(info.st_uid == info.st_gid == 0 and not info.st_mode & 0o022, HISTORY)
+        if stat.S_ISDIR(info.st_mode) or path == manifest:
+            continue
+        check(stat.S_ISREG(info.st_mode), HISTORY)
+        files[path.relative_to(root).as_posix()] = path
+    check("scripts/semantic-t2-r3-book.py" in files and len(files) == raw.count(b"\n"), HISTORY)
+    for name, line in zip(sorted(files), raw.splitlines(), strict=True):
+        pin, sep, entry = line.partition(b"  ")
+        check(sep and entry == name.encode("ascii"), HISTORY)
+        data = row_bytes(files[name], check, private=False, limit=8388608, allow_empty=True)
+        check(hashlib.sha256(data).hexdigest().encode() == pin, HISTORY)
+
+
 def row_stamp(site_sha256, base, model):
-    return {"siteSha256": site_sha256, "originSha256": digest(base), "rowModel": model}
+    stamp = {"siteSha256": site_sha256, "originSha256": digest(base), "rowModel": model}
+    if model["roles"] == STEP_B:
+        stamp["preparedManifestSha256"] = model["programs"]["manifestSha256"]
+    return stamp
 
 
 ROW_COMMON = frozenset({"site", "baseAuthorization", "baseInputs", "settings", "qualification.json", "origin.json"})
@@ -778,7 +920,7 @@ ROW_PREREQUISITES = {
     STEP_A["forward"]: ROW_COMMON,
     STEP_A["return"]: ROW_COMMON,
     STEP_B["forward"]: ROW_ACTIVATION | {"completed-forward"},
-    STEP_B["return"]: ROW_ACTIVATION,
+    STEP_B["return"]: ROW_ACTIVATION - {"ontopia-manifest.json"},
 }
 
 
@@ -844,10 +986,10 @@ def check_row_index(index, check):
 
 
 def verify_row_transition(role, site, binding, install, check, *, head, sequence,
-                          preparing=False, hashes=None, installed=None, archive=None, drained=False):
+                          preparing=False, hashes=None, installed=None, archive=None, drained=False, reconciling=False):
     """Common admission for A2 plan/pre-stop and book prepare/plan/apply."""
     model = site["rowModel"]
-    row_commitment(model, check)
+    row_commitment(model, check, original_cid=site["originalCid"])
     origin = model["origin"]
     forward = role == model["roles"]["forward"]
     check(site["schema"] == ROW_SITE and site["image"] == model["targetImage"], ROW_DRIFT)
@@ -860,6 +1002,9 @@ def verify_row_transition(role, site, binding, install, check, *, head, sequence
     check((forward and sequence == origin) if preparing else sequence in (None, expected), ROW_DRIFT)
 
     required = row_prerequisites(role, preparing=preparing, installed=installed is not None, drained=drained)
+    if reconciling:
+        check(role == STEP_B["forward"] and drained and not preparing and sequence == model["forward"], ROW_DRIFT)
+        required = required - {"ontopia-manifest.json"}
     seen = set()
 
     def read(path, limit=131072, *, name=None, pin=None):
@@ -927,8 +1072,9 @@ def verify_row_transition(role, site, binding, install, check, *, head, sequence
         check_drain_observation(document(home / drained_file(role)), role, model, binding["sha256"], "DRAINED", check)
     activate = "ontopia-manifest.json" in required
     manifest = read(home / "ontopia-manifest.json", 8388608) if activate else None
-    qualification(read(home / "qualification.json", 8388608), model, check, manifest=manifest)
-    if activate:
+    qualification(read(home / "qualification.json", 8388608), model, check,
+                  manifest=manifest, returning=not forward or reconciling)
+    if model["roles"] == STEP_B:
         pin = site["closedA"]
         path = Path(pin["path"])
         if "completed-forward" in required:
@@ -985,7 +1131,8 @@ def validate(cfg, roles, last, stamps, families, manifests, check, safe, book_fi
     for origin, books in releases.items():
         check(re.fullmatch(r"[1-9][0-9]{1,2}", origin) and 40 < int(origin) <= last - 2
               and isinstance(books, dict)
-              and set(books) - {"rowModelReplacement", "rowRoles"} == {"site", "python", "delivery", "d042", "volatileSource"},
+              and ("retiredPins" in books) == (books.get("rowRoles") == STEP_B)
+              and set(books) - {"rowModelReplacement", "rowRoles", "retiredPins"} == {"site", "python", "delivery", "d042", "volatileSource"},
               "SEMANTIC_T2_RELEASE_PROFILE")
         for name in ("site", "python", "d042"):
             book_file(books[name], "SEMANTIC_T2_BOOK_BINDING")
@@ -1056,6 +1203,8 @@ def review_profile_transition(spec, profile, previous, current, installation_loc
     books = after["releases"][str(n)]
     if "rowRoles" in books:
         spec[str(profile)]["semanticT2Retirement"]["rowRoles"] = books["rowRoles"]
+    if books.get("rowRoles") == STEP_B:
+        spec[str(profile)]["semanticT2Retirement"]["retiredPins"] = books["retiredPins"]
     replacement = books.get("rowModelReplacement")
     if replacement:
         spec[str(profile)]["semanticT2Retirement"]["rowModelReplacement"] = replacement
@@ -1076,8 +1225,15 @@ def verify_row_books(previous, cfg, blob, render, check):
     proof = books["rowModelReplacement"]
     fresh = str(origin) not in previous["semanticT2Base"]["releases"]
     before = previous["runbooks"] if fresh else proof["before"]
-    check(row_replacement(origin, before, cfg["runbooks"], books, releases[str(origin - 1)], blob,
+    active = releases.get(str(origin + 1))
+    original = cfg["runbooks"]
+    if active:
+        retired = active["retiredPins"]
+        check(retired.keys() == {f"{op}-{origin + 2}" for op in ("issue", "upgrade")}, HISTORY)
+        original = {**original, **retired}
+    check(row_replacement(origin, before, original, books, releases[str(origin - 1)], blob,
                           lambda source: render(source, origin), check) == proof, HISTORY)
-    if str(origin + 1) in releases:
-        activation_pins(origin + 1, books, releases[str(origin + 1)], cfg["runbooks"], blob,
+    if active:
+        site = json.loads(Path(active["site"]["path"]).read_bytes(), object_pairs_hook=unique)
+        activation_pins(origin + 1, site["rowModel"]["programs"], active, cfg["runbooks"], blob,
                         lambda source: render(source, origin + 1), check)

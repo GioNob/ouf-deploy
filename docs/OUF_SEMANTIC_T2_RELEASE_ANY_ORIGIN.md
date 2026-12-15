@@ -143,8 +143,9 @@ se manca la prova o se la testa firmata, il CID e l'archivio divergono.
    | `inputs`, `metadata` | Due binding `path`, `sha256` per `inputs.json` e `metadata.json` in `semantic-t2-N` nella custodia del sito di `N-1` |
 
 2. Eseguire il render sopra. Fornire i quattro commit di artefatto
-   issue/upgrade di `N+1` e `N+2`. Salvo il ritiro 46 di D-140, per `N+1` verificare identità dei byte e
-   del commit sorgente e riusare i generici start, stop e probe. Per
+   issue/upgrade di `N+1` e `N+2`. Per `N+1` riusare i generici start,
+   stop e probe. Verificare anche l’identità dei byte e del commit sorgente
+   dei due wrapper salvo i ritiri espliciti di A e B descritti sotto. Per
    `N+2` aggiungere anche i generici. Verificare il manifest della consegna.
 3. Allineare `baseAuthorization` a `N`, `baseInputs` e la sonda C allo
    stesso indice, `image` a `nextSuccessorImage.ci.imageId` e
@@ -174,8 +175,9 @@ se manca la prova o se la testa firmata, il CID e l'archivio divergono.
 D-140 sostituisce D-139. Seguire la [matrice dei frame](design/SEMANTIC_ROW_MODEL_SWITCHES.md)
 e il [drain D-141](design/SEMANTIC_ROW_MODEL_SWITCHES.md#svuotamento-della-discovery-d-141)
 in entrambe le direzioni di A e B.
-**Restare sulla 45** finché mancano artefatto esatto, prove complete per
-entrambi i passi, review Deploy o approvazioni D-072. Verificare testa
+D-146 separa le finestre. Per ogni passo servono artefatto esatto, prove
+del passo, review Deploy e approvazioni D-072. Il limite di 120 secondi
+e la finestra di D-145 riguardano la sola andata A del 15 dicembre. Verificare testa
 `OPERATE`, lease supportato, CID, profilo del supervisor e archivio.
 Congelare ingressi, opt-in e produttori, svuotare la coda, verificare la
 sonda C e preservare v1. Confermare i passi 0–2, Gateway privato, UDP,
@@ -227,15 +229,27 @@ La selezione firmata è `ouf.semantic-provider-r3-semantic-t2.v5`.
   esclusi `sourceBranch` e `artifactPrefix`. `sourceArchiveSha256` e
   `archiveSha256` coprono `image.tar.gz`. Per B le tre coppie di
   identità immagine, CI e archivio coincidono con la 46 verificata.
-* Solo per B aggiungere a `rowModel` l’oggetto `ontopia` con
-  `snapshotDirectory` e `manifestSha256`. Il pin lo riporta in
-  `semantic.ontopia`. Custodire i byte originali in `ontopia-manifest.json`.
-  Qualificare snapshot leggibile, indice, catalogo e release con lo stesso
-  pin nei mount esistenti. Escludere `NATIONAL_ONLY` anche nei default.
+* Solo per B aggiungere tre oggetti a `rowModel`. In `programs` fissare
+  `sourceCommit` della consegna Deploy e `manifestSha256` dei byte di
+  `SHA256SUMS`. Scegliere in `programs.binding` il nome di una variabile nuova
+  riservata all’impronta di B. In `ontopia` dichiarare separatamente `enabled: true`,
+  `snapshotDirectory` e `manifestSha256`. Custodire il manifesto originale
+  in `ontopia-manifest.json`. Escludere `NATIONAL_ONLY` anche nei default.
+* In `additions.env` elencare le sole variabili nuove come mappa di stringhe.
+  In `additions.mounts` elencare in ordine i bind con `source` assoluta host,
+  `target` assoluta nel contenitore, `readOnly: true` e `sha256` uguale a
+  `material_frame(..., pending=set())["contents"][target]` del lato B.
+  Dopo i digest dei bind e prima del digest complessivo, inserire in
+  `additions.env[programs.binding]` il valore di `program_stamp(rowModel, originalCid)`
+  del modulo `semantic_t2_install_books.py`. Il pin copia `ontopia` e `additions`
+  in `semantic`. Usare soltanto percorsi
+  per i segreti. [Regole di proiezione](design/SEMANTIC_ROW_MODEL_SWITCHES.md#delta-di-configurazione).
+  Qualificare sul sito snapshot, indice, catalogo, release, identità, callback,
+  fonti CSV e chiave. Conservare separatamente i materiali di A.
 
 **Qualifiche.** `qualificationSha256` vincola `qualification.json`.
 Ripetere le due immagini, i sei digest di configurazione, CI e archivio
-e `discoveryDrain`, più `ontopia` per B. Aggiungere i digest SHA-256 esadecimali minuscoli
+e `discoveryDrain`, più `ontopia`, `programs` e `additions` per B. Aggiungere i digest SHA-256 esadecimali minuscoli
 dei rapporti revisionati. Le verifiche di struttura e integrità non
 sostituiscono la valutazione degli owner.
 
@@ -255,7 +269,12 @@ sostituiscono la valutazione degli owner.
 e l’impronta del frame di origine, inclusi ENV e mount. Sono ammessi solo
 `SPRING_CONFIG_IMPORT=configtree:/<directory>/` e
 `JDK_JAVA_OPTIONS=@/<file>` già presenti con la stessa grafia e lo stesso
-valore. Ciascun canale può essere assente. I default dell’immagine candidata
+valore. Ciascun canale può essere assente. B può dichiarare un argfile
+nuovo in `additions.env` se il canale JDK era assente. Anche questo file
+deve superare gli stessi controlli. Prima di leggere gli argfile, verificare
+che nessuna credenziale del profilo risultante coincida con un argfile o
+ricada nel configtree. Considerare anche i percorsi host condivisi fra bind.
+I default dell’immagine candidata
 non possono dichiararli, neppure con lo stesso valore.
 
 Il book e A2 risolvono ogni percorso nel bind in sola lettura registrato
@@ -287,18 +306,27 @@ Usare `--installed-receipt` con il profilo installato, `--origin 46` e
 `--retire-return` con le cinque prove della **46**. `closedA` lega percorso
 e SHA-256 del `closed-forward` originale. `baseAuthorization`, `baseInputs`
 e `originalCid` provengono direttamente dall’andata A verificata.
-Riusare consegna e sorgente di A e i wrapper della 47 a byte invariati.
-Completare i pin per 48. Verificare nel plan `retiredReturn47`, `rowRoles`,
-famiglia `t2-release-46` e disponibilità di 47/48. L’apply ritira il
-ritorno A prima del cutover B. L’andata B firma la 47 e cambia solo le
-sei variabili dichiarate. In caso di ritorno firmare la 48 e riavviare il
-CID della 46 con l’intero ENV della 45. Da B è escluso il ritorno a #85.
+D-146 ammette una consegna propria di B. Eseguire il render dalla sua
+sorgente per entrambe le posizioni. Il pin conserva in `retiredPins` i
+due wrapper di ritorno di A tramite commit artefatto, sorgente e digest.
+L’installer riproduce A dai suoi pin storici e B dai suoi `programs`.
+Controllare `retiredReturn47`, `retiredPins`, `rowRoles`, famiglia
+`t2-release-46` e disponibilità di 47/48. Ottenere la decisione esplicita
+sul ritiro del ritorno a #85 prima della finestra B. L’apply effettua il
+ritiro. L’andata B firma la 47 con il profilo completo. Per il ritorno
+firmare la 48 e riavviare il CID della 46 con ENV e mount originali.
+Il ritorno verifica i materiali di A anche se quelli aggiunti in B sono
+assenti o corrotti. Conservare le prove firmate e la qualifica di B.
 
 **Esecuzione e arresto.** Seguire la [procedura §4](PROCEDURE_RILASCIO.md)
 e D-072. Attendere `SEMANTIC_T2_ORIGIN_PREPARED` prima dello stop.
 A2 controlla i byte canonici di `origin.json` al plan e di nuovo in apply
 prima dello stop di ciascuna origine. La ricevuta vincola sito, autorizzazione di
-origine e modello. Ogni ripresa in entrambe le direzioni richiede `queue=empty`.
+origine e modello. Solo per B, `prepare` verifica il proprio `SHA256SUMS`
+contro `programs.manifestSha256`, controlla i file della consegna e registra
+l’impronta in `preparedManifestSha256`. Una ricevuta B priva del campo non
+è valida. Il formato di A resta invariato.
+Ogni ripresa in entrambe le direzioni richiede `queue=empty`.
 Per la 46 chiudere gli ingressi e far smaltire a #85 il lavoro prima del
 drain. A2 [conferma la quiete](design/SEMANTIC_ROW_MODEL_SWITCHES.md#conferma-della-quiete-in-a2)
 sotto lock. Nessun poller #88 accanto a #85. Con #88 uscente, incluso il
@@ -321,7 +349,12 @@ Su `DRAIN_FAILED` o generazione diversa conservare la ricevuta e seguire il
 Su deriva tenere chiusi gli ingressi, bloccare nuove callback e conservare
 pratiche legate, checkpoint, outbox e revoche. Prima della firma usare il
 recupero A2 sulla testa di origine. Su esito incerto riconciliare claim, ricevute e
-journal. Dopo firma e installazione dell’andata usare `direction=return` con
+journal. Se B ha già firmato la 47 e mancano sia `upgrade.claim` sia
+`upgrade.receipt`, usare `direction=return`. Conservare l’indice congelato,
+la selezione, il profilo, la ricevuta di emissione e le prove del drain.
+A2 riconcilia la 47 con queste prove anche se manca il manifesto OntoPiA
+o se i suoi byte sono corrotti. La ripresa dell’andata richiede ancora
+il manifesto integro. Dopo l’installazione usare `direction=return` con
 nuove approvazioni per la 47 da A o la 48 da B. Il book verifica la ricevuta e ricompone
 l'andata. Riavviare il CID custodito di origine con la sua ENV originale, incluse
 le assenze. Rileggere `completed-forward` ripristinato sulla testa di ritorno. Nessun replay

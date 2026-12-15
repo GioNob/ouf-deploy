@@ -350,31 +350,24 @@ seed=baseline
 if [[ "$step" == 88b ]]; then
   seed=seed
   source "$here/row-model.sh"
-  create_app "$db-off" "$new_id" "${off_frame[@]}" "${worker[@]}"
-  # B projects the six switches from a real, stopped origin. Supply the
-  # remote callback bindings needed by the enabled model in the active profile.
-  cp "$tmp/control.args" "$tmp/mirror.args"
-  printf '%s\n' '-Douf.semantic.discovery-worker.frame-id=${SITE_FRAME:fallback}' >> "$tmp/mirror.args"
-  cat > "$tmp/application-mirror.properties" <<EOF
-ouf.semantic.row-model.remote.tenant=tenant-a
-ouf.semantic.row-model.remote.onboarding-client=onboarding-fixture
-ouf.semantic.row-model.remote.release-file=/switch/release
-ouf.semantic.row-model.remote.catalog-file=/switch/catalog
-ouf.semantic.row-model.remote.attest-uri=$callback/attest
-ouf.semantic.row-model.remote.invalidate-uri=$callback/catalog-changed
-ouf.semantic.row-model.remote.token-endpoint=$endpoint/token
-ouf.semantic.row-model.remote.client-id=semantic-ci
-ouf.semantic.row-model.remote.client-secret-file=/fixture/provider
-EOF
-  mirror_control=("${common[@]}" -e SITE_FRAME=ci-88-on -e SPRING_PROFILES_ACTIVE=mirror
-    -v "$tmp/mirror.args:/run/launch.args:ro"
-    -v "$tmp/application-mirror.properties:/app/application-mirror.properties:ro"
-    -e OUF_DISCOVERY_WORKER_ENABLED=false -v "$switch_dir:/switch:ro"
-    -e OUF_ONTOPIA_SNAPSHOT_DIRECTORY=/switch/mirror -e OUF_ONTOPIA_MANIFEST_SHA256="$mirror_pin")
-  create_app "$db-mirror-origin" "$new_id" "${mirror_control[@]}" "${off[@]}"
-  # digest.py creates the mirror via the Engine, preserving the origin's ENV order.
-  create_app "$candidate" "$new_id" "${common[@]}" -e OUF_DISCOVERY_WORKER_FRAME_ID=ci-88-on \
-    "${worker[@]}" "${row_args[@]}"
+  # Both origins have the same baseline channels. The JVM trusts the lab
+  # issuer before B, without reserving the optional B client argfile on A.
+  java_home="$(docker image inspect "$new_id" | jq -er '.[0].Config.Env[] | select(startswith("JAVA_HOME=")) | split("=")[1]')"
+  [[ "$java_home" == /* ]]
+  "$keytool" -importcert -noprompt -alias fixture -storetype JKS -storepass fixture-only \
+    -file "$tmp/private/tls.crt" -keystore "$tmp/jssecacerts" >/dev/null
+  printf '%s\n' '-Djavax.net.ssl.keyStore=/switch/sender.p12' \
+    '-Djavax.net.ssl.keyStorePassword=fixture-only' > "$switch_dir/client.args"
+  mkdir "$tmp/base-tree"
+  "$JAVA_HOME_21_X64/bin/java" "$here/FixtureTree.java" "$tmp/fixture/application.properties" "$tmp/base-tree"
+  cp "$tmp/tree/OUF_SEM_DB_PASSWORD" "$tmp/base-tree/"
+  control_channels=(-e OUF_SEM_DB_URL=jdbc:postgresql://127.0.0.1:5432/semantic -e OUF_SEM_DB_USER=semantic
+    -e SPRING_CONFIG_IMPORT=configtree:/run/tree/ -v "$tmp/base-tree:/run/tree:ro"
+    -v "$tmp/jssecacerts:$java_home/lib/security/jssecacerts:ro")
+  # create_app selects the control channels by name in the upstream fixture.
+  create_app "$db-mirror-origin" "$new_id" "${off_frame[@]}" "${worker[@]}"
+  docker rename "$db-mirror-origin" "$db-off"
+  create_app "$db-mirror-origin" "$new_id" "${off_frame[@]}" -e OUF_DISCOVERY_WORKER_ENABLED=false
 else
   create_app "$candidate" "$new_id" "${off_frame[@]}" "${worker[@]}"
 fi
@@ -404,7 +397,8 @@ digest_frame() {
 }
 digest_frame "$db-control" "$new_id" "$jar" "$old_id" > "$tmp/$db-control.digest"
 if [[ "$step" == 88b ]]; then
-  digest_frame "$db-mirror" "$new_id" "$jar" "$db-mirror-origin" "$mirror_pin" > "$tmp/$db-mirror.digest"
+  digest_frame "$db-mirror" "$new_id" "$jar" "$db-mirror-origin" "$db-off" "$candidate" \
+    "$switch_dir" "$classes" "$endpoint" "$mirror_pin" > "$tmp/$db-mirror.digest"
 fi
 
 migrate "$tmp/old-sql" "$old_id"
@@ -434,7 +428,12 @@ incident="$(exhausted_retry_after)"
 [[ -n "$incident" ]]
 if [[ "$step" == 88b ]]; then
   wait_for_one "select count(*) from ouf_sem.row_model_catalog_outbox where epoch=1 and state='BASELINE'"
-  docker exec "$candidate" java "${writer[@]}"
+  # The auxiliary writer expects the DB password in its process environment.
+  docker exec "$candidate" /bin/sh -ec '
+    OUF_SEM_DB_PASSWORD="$(cat /run/tree/OUF_SEM_DB_PASSWORD)"
+    export OUF_SEM_DB_PASSWORD
+    exec java "$@"
+  ' sh "${writer[@]}"
   publish_catalog 2
   wait_for_one "select count(*) from ouf_sem.row_model_catalog_outbox where epoch=2 and state='READY' and attempts>0"
   transition 49 2 "$candidate" "$db-control"
@@ -447,6 +446,8 @@ fi
 observe candidate "$candidate" "$new_history"
 snapshot_frame_jobs > "$trace/candidate.jobs.json"
 if [[ "$step" == 88b ]]; then
+  # Leave the B material unavailable for the entire restart of the retained CID.
+  mv "$switch_dir" "$tmp/unavailable"
   exercise "$db-off" "$new_id" return 33
   sleep 11
   stop_app "$db-off"

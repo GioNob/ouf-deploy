@@ -65,10 +65,10 @@ def release_delivery(repo, revision, origin, generator, sources):
     """Render new dispatches over the existing sealed T2 delivery format."""
     roles = release_roles(origin)
     template = "ops/vps/r3-semantic-t2.sh.in"
+    # Check the renderer and its working-tree inputs. Payload modules
+    # come entirely from the pinned revision, including historical A.
     checked = ("scripts/gen_r3_runbook_delivery.py", "scripts/stage-r3-v40-adapter-controllers.py",
-               "scripts/semantic_t2_book_sources.py", "scripts/semantic-t2-r3-book.py",
-               "tools/privileged_executor/semantic_t2_install_books.py",
-               "tools/semantic_provider_r3/semantic_t2.py", template, "ops/vps/r3-operate.sh",
+               "scripts/semantic_t2_book_sources.py", template, "ops/vps/r3-operate.sh",
                "ops/vps/r3-issue-v40.sh", "ops/vps/r3-upgrade-v40.sh")
     for path in checked:
         if (repo / path).read_bytes().replace(b"\r\n", b"\n") != sources.read(path):
@@ -164,7 +164,8 @@ def pins(repo, profile, artifacts, deploy, *, quota=False, adapter_window=False,
                     or not required <= installed.keys()):
                 raise Held("SEMANTIC_T2_RETIREMENT_PROFILE")
             if repeat_row and activating:
-                check(base["releases"].get(str(origin)) == release_books and base[key] == retire_return
+                displaced = base["releases"][str(origin)]["retiredPins"]
+                check(base["releases"][str(origin)] == {**release_books, "retiredPins": displaced} and base[key] == retire_return
                       and profile["commit"] == deploy and roles.keys() <= installed.keys(), rules["HISTORY"])
             elif repeat_row:
                 prior = base["releases"].get(str(origin), {})
@@ -222,7 +223,7 @@ def pins(repo, profile, artifacts, deploy, *, quota=False, adapter_window=False,
                     "probe": {**profile["probe"], "C_R3_INPUTS": inputs["path"], "C_R3_INPUTS_SHA256": inputs["sha256"]},
                     "semantic": {**profile["semantic"], "rowModel": site["rowModel"]["after"],
                                  "discoveryDrain": site["rowModel"]["discoveryDrain"],
-                                 "ontopia": site["rowModel"]["ontopia"]},
+                                 "ontopia": site["rowModel"]["ontopia"], "additions": site["rowModel"]["additions"]},
                 }
         elif model is None:
             profile = {**profile, "semantic": {**profile.get("semantic", {}), "rowModel": site["rowModel"]["after"],
@@ -285,7 +286,7 @@ def pins(repo, profile, artifacts, deploy, *, quota=False, adapter_window=False,
             previous = selected[role]
             if role in retired_roles and not repeat_row:
                 previous = {**previous, "artifactCommit": artifact}
-            if previous != pin and not (replacing and not repeat_row and role in retired_roles):
+            if previous != pin and not (step and not repeat_row and role in retired_roles):
                 raise Held("SEMANTIC_T2_RELEASE_BOOK_OCCUPIED/" + role)
         selected[role] = pin
     if release:
@@ -298,7 +299,10 @@ def pins(repo, profile, artifacts, deploy, *, quota=False, adapter_window=False,
             check(not repeat_row or replacement == proof, rules["HISTORY"])
             release_books = {**release_books, "rowModelReplacement": replacement}
         if activating:
-            rules["activation_pins"](origin, base["releases"][str(origin - 1)], release_books, selected,
+            if not repeat_row:
+                displaced = rules["retired_pins"](origin, installed)
+            release_books = {**release_books, "retiredPins": displaced}
+            rules["activation_pins"](origin, site["rowModel"]["programs"], release_books, selected,
                                      lambda rev, path: git(repo, "cat-file", "blob", rev + ":" + path),
                                      lambda rev: reviewed_delivery(repo, rev, origin), check)
         releases = {**base.get("releases", {}), str(origin): release_books}

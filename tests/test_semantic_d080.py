@@ -642,6 +642,9 @@ class FrameFixture(ReceiptFixture):
                        beginDecision=record["events"]["BEGIN"], urgentEvent=record["events"].get("URGENT"))
             calc = dict(cid=record["control"], image=self.images["candidate"], harnessSha256="7"*64,
                         materialsSha256="5"*64, localConfigurationDigest=record["second"]["configurationDigest"])
+            if record["target"] == on:
+                calc["projection"] = dict(profileSha256="a"*64, sourceCid="8"*64, targetCid="f"*64,
+                                          targetMaterialsSha256="b"*64)
             write(role, dict(record, firstSQL=sql, secondSQL=sql, calculation=calc))
 
     def corrupt(self, name, mutate, reason):
@@ -779,6 +782,8 @@ class MirrorReceiptTest(FrameFixture):
         self.corrupt("return.env", lambda v: v.update(OUF_SEM_REVIEW_BATCH_ENABLED="false"), "SWITCHES")
         self.corrupt("candidate.env", lambda v: v.update(OUF_ONTOPIA_MIRROR_ENABLED="false"), "SWITCHES")
         self.corrupt("49", lambda v: v.update(stopped="0"*64), "FRAME_STOP")
+        self.corrupt("48", lambda v: v["calculation"].pop("projection"), "LOCAL_DIGEST")
+        self.corrupt("48", lambda v: v["calculation"]["projection"].update(targetCid="9"*64), "PROJECTION")
         self.corrupt("48", lambda v: v["second"].update(configurationDigest="1"*64), "OBSERVATION")
         self.corrupt("return.jobs", lambda v: v["return"].update(v2=None), "FRAME_FINGERPRINT")
         self.corrupt("return.jobs", lambda v: v["return"].update(legacy="f"*64), "FRAME_FINGERPRINT")

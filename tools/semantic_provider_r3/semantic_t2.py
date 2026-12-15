@@ -1,7 +1,7 @@
 """Select the Semantic T2 peer over an authenticated R3 publication."""
 
 from copy import deepcopy
-from tools.privileged_executor.semantic_t2_install_books import LEGACY_EXCLUDED, row_commitment, row_environment, row_projection
+from tools.privileged_executor.semantic_t2_install_books import LEGACY_EXCLUDED, row_commitment, row_projection, row_target
 from pathlib import PurePosixPath
 import re
 
@@ -121,7 +121,7 @@ def release_selection(value):
     original = S.semantic_profile(value['originalProfile'])
     if row:
         model = value['rowModel']
-        row_commitment(model, require)
+        row_commitment(model, require, original_cid=value['originalCid'])
         require(base['sequence'] == model['origin'] and D115.hashed(value['siteSha256'])
                 and original['image'] == model['sourceImage']
                 and original['configurationSha256'] == model['sourceSha256']
@@ -143,17 +143,21 @@ def release_selection(value):
 
 
 def check_row_frame(frame, original, model):
-    row_commitment(model, require)
+    row_commitment(model, require, original_cid=frame['Id'])
     require(frame['Config']['Image'] == frame['Image'] == original['image'] == model['sourceImage']
             and S.semantic_configuration(frame)
             == original['configurationSha256'] == model['sourceSha256'], PEER)
-    env, present = row_environment(frame['Config']['Env'], require, origin=frame, mirror=model.get('ontopia'))
-    expected = {**frame, 'Config': {**frame['Config'], 'Image': model['targetImage'], 'Env': env}}
+    expected, present = row_target(frame, model['targetImage'], model['after'], model.get('ontopia'),
+                                   model.get('additions'), require)
     require(present == model['present'], PEER)
     check_row_target(expected, model)
 
 
 def check_row_target(frame, model):
+    if 'programs' in model:
+        key = model['programs']['binding']
+        require([v for v in frame['Config']['Env'] if v.startswith(key + '=')]
+                == [key + '=' + model['additions']['env'][key]], PEER)
     require(S.semantic_configuration(row_projection(frame)) == model['targetSha256'], PEER)
 
 

@@ -648,7 +648,15 @@ class AnyOrigin(unittest.TestCase):
         second = dict(model, roles=STEP_B, discoveryDrain=dict(DRAIN_B), origin=46, forward=47, **{"return": 48}, sourceImage=peer["image"],
                       sourceSha256=peer["configurationSha256"], targetSha256=active["configurationSha256"],
                       sourceCiSha256=model["ciSha256"], sourceArchiveSha256=model["archiveSha256"],
-                      after=dict.fromkeys(off, True), ontopia=dict(snapshotDirectory="/fixture", manifestSha256="a"*64))
+                      after=dict.fromkeys(off, True), ontopia=dict(enabled=True, snapshotDirectory="/fixture", manifestSha256="a"*64),
+                      additions=dict(env={}, mounts=[]), programs=dict(sourceCommit="d"*40, manifestSha256="e"*64, binding="SITE_RELEASE_SHA256"))
+        from tools.privileged_executor.semantic_t2_install_books import program_stamp
+        second["additions"]["env"]["SITE_RELEASE_SHA256"] = program_stamp(second, "2"*64)
+        # Even a resealed target hash cannot omit the commitment from the live ENV.
+        frame = dict(Id="3"*64, Config=dict(Env=[], Image=peer["image"], Hostname="fixture"),
+                     Mounts=[], HostConfig={}, NetworkSettings={"Networks": {}}, Path="gate", Args=[])
+        with self.assertRaises(T2.A.OperationDenied):
+            T2.check_row_target(frame, dict(second, targetSha256=T2.S.semantic_configuration(frame)))
         result = dict(worker="on", readiness="UP", ingress="VERIFIED", probe="C_PROBE_PASSED")
         intent = dict(run="12", direction="forward", attempt="1", release="next", queue="empty", commit="a"*40)
         plan = dict(head=45, sequence=46, old="1"*64, rowModel=model,
@@ -735,6 +743,9 @@ class AnyOrigin(unittest.TestCase):
         with self.assertRaises(T2.A.OperationDenied):
             self.issue(self.selected(issued, retained), issued)  # v2 cannot substitute an image for B
         forward = self.issue(select(), issued)
+        for change in (dict(sourceCommit="f"*40), dict(manifestSha256="f"*64)):
+            with patch.dict(second["programs"], change), self.assertRaises(T2.A.OperationDenied):
+                self.issue(select(), issued)
         back = self.issue(select(forward), forward)
         for seq, previous, current in ((47, issued, forward), (48, forward, back)):
             payload = C.document(current["authorization"])
@@ -950,6 +961,22 @@ class AnyOrigin(unittest.TestCase):
             self.assertEqual(wrappers, self.pin['release_roles'](254))
             with self.assertRaises(self.pin['Held']):
                 review(ROOT, 'a'*40, 255)
+
+    def test_sealed_a_delivery_and_wrappers_are_byte_identical(self):
+        import hashlib
+        import re
+        original = ROOT / "ops/vps/r3-issue-v46.sh"
+        revision = re.search(rb"^C=([0-9a-f]{40})$", original.read_bytes(), re.M)[1].decode()
+        books, delivery = self.pin["reviewed_delivery"](ROOT, revision, 45)
+        self.assertEqual(hashlib.sha256(delivery["SHA256SUMS"]).hexdigest(),
+                         "eee55979d141fd6e35808d0f01de55158022b0f37ae3a9c0162ea4ee94cc19c5")
+        for line in delivery["SHA256SUMS"].decode().splitlines():
+            pin, path = line.split("  ")
+            self.assertEqual(hashlib.sha256(delivery[path]).hexdigest(), pin)
+        for n in (46, 47):
+            for op in ("issue", "upgrade"):
+                name = f"r3-{op}-v{n}.sh"
+                self.assertEqual(books[name], (original.parent / name).read_bytes())
 
     def test_delivery_seals_new_books_at_the_two_selected_sequences(self):
         generator = runpy.run_path(str(ROOT / 'scripts/gen_r3_runbook_delivery.py'))

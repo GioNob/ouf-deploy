@@ -13,7 +13,8 @@ from types import SimpleNamespace
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from tools.privileged_executor.semantic_t2_install_books import (
-    LEGACY_EXCLUDED, ROW_FILES, ROW_SITE, ROW_SOURCES, STEP_B, row_stamp, verify_row_transition)
+    LEGACY_EXCLUDED, ROW_FILES, ROW_SITE, ROW_SOURCES, STEP_B, row_stamp, verify_preparation_delivery,
+    verify_row_transition)
 from tools.semantic_authority_mandates import mandates as M
 from tools.semantic_provider_r3 import compose as C, install_common as I
 from tools.semantic_provider_r3 import semantic_identity_v25 as S, semantic_t2 as T2
@@ -305,7 +306,7 @@ def check_selection(site, site_digest, selected):
         C.require(selected['schema'] == T2.RELEASE, SITE_DRIFT)
 
 
-def forward_emission(native, reader, path, install, site, site_sha256, base):
+def forward_emission(native, reader, path, install, site, site_sha256, base, *, authorization=None):
     number, _ = T2.origin_pair(base)
     stored = C.document(native.custody(path / 'metadata.json', 0o600)[0])
     C.require(stored['siteSha256'] == site_sha256, SITE_DRIFT)
@@ -323,6 +324,7 @@ def forward_emission(native, reader, path, install, site, site_sha256, base):
               and emitted.get('sequence') == number and emitted.get('decision') == 'OPERATE'
               and emitted.get('authorizationRoot') == str(chain)
               and emitted.get('payloadSha256') == C.sha(raw)
+              and (authorization is None or authorization == emitted['payloadSha256'])
               and emitted.get('semanticPeer') == {'cid': selected['selectedCid'],
                                                   'inputsSha256': stored['inputsSha256']}, ISSUANCE)
     profile = C.document(reader.bound(sealed['files']['semanticProfile']))
@@ -332,6 +334,9 @@ def forward_emission(native, reader, path, install, site, site_sha256, base):
 
 
 def freeze_release(args, site, custody, reader, index, base, settings):
+    model = site.get('rowModel')
+    if args.operation == 'prepare' and model and model['roles'] == STEP_B:
+        verify_preparation_delivery(ROOT, model['programs']['manifestSha256'], C.require)
     native = I.native_switch()
     install = I.V.absolute(settings['installRoot'])
     fields = index['files']
@@ -351,7 +356,6 @@ def freeze_release(args, site, custody, reader, index, base, settings):
               == base['lease']['ownerConfigurationSha256'], T2.DRIFT)
     forward, returning = T2.origin_pair(base)
     wrapper, _ = native.custody(site['wrapper'], 0o755)
-    model = site.get('rowModel')
     if model is None:
         stamp = {'siteSha256': args.site_sha256, 'originSha256': C.sha(C.canonical(base))}
     else:
@@ -433,6 +437,11 @@ def command(args):
     reader = I.Reader()
     site = C.document(reader.read(args.site, args.site_sha256))
     release = site['schema'] in (SITE, ROW_SITE)
+    reconciliation = os.environ.get('OUF_R3_T2_RETURN_AUTHORIZATION_SHA256')
+    if reconciliation is not None:
+        C.require(site['schema'] == ROW_SITE and site['rowModel']['roles'] == STEP_B
+                  and args.operation == 'upgrade' and args.sequence == site['rowModel']['forward']
+                  and T2.D115.hashed(reconciliation), ISSUANCE)
     extra = {'rowModel'} if site['schema'] == ROW_SITE else set()
     if extra:
         C.require(args.mode != 'adopt-plan', SITE_DRIFT)
@@ -450,7 +459,7 @@ def command(args):
             model['roles']['return' if returning else 'forward'], site, {'path': args.site, 'sha256': args.site_sha256},
             None, C.require, head=model['forward'] if returning else model['origin'],
             sequence=args.sequence, preparing=args.operation == 'prepare', hashes=reader.hashes,
-            drained=args.operation != 'prepare')
+            drained=args.operation != 'prepare', reconciling=reconciliation is not None)
     else:
         index = C.document(reader.bound(site['baseInputs']))
         C.require(index.keys() == {'schema', 'files', 'sources'}
@@ -487,6 +496,10 @@ def command(args):
         home = I.V.absolute(os.environ['HOME'])
     I.V.private_directory(home)
     work = home / f'semantic-t2-{args.sequence}'
+    if reconciliation is not None:
+        forward_emission(native, reader, work, install, site, args.site_sha256, base,
+                         authorization=reconciliation)
+        reader.verify()
     first_plan = args.operation == 'issue' and args.mode == 'plan' and not os.path.lexists(work)
     if release and (args.operation == 'prepare' or first_plan):
         freeze_release(args, site, home, reader, index, base, settings)
