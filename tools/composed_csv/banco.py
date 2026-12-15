@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import argparse
+import codecs
+import hashlib
 import json
 import re
 import secrets
@@ -9,22 +11,29 @@ import shutil
 import subprocess
 import sys
 import time
+import uuid
 from pathlib import Path
 
+import catena
 import configura
 import materiale
+import mappe
 import sorgenti
 from config import MODULI, QUI, Banco, esegui
 
 # Ogni gruppo parte quando il precedente è pronto.
 GRUPPI = (
     ("pg-iam", "pg-mcp", "pg-onboarding", "pg-semantic", "pg-ingestion", "pg-udp", "oggetti", "iam"),
-    ("onboarding", "gateway", "credenziali"),
-    ("semantic", "diritti"),
-    ("onboarding-tls", "semantic-tls", "ingestion", "udp", "gateway-privato", "m8"),
+    ("credenziali",),  # Onboarding pretende i token dei comandi già all'avvio
+    ("onboarding", "gateway"),
+    ("semantic",),
+    ("onboarding-tls", "semantic-tls", "ingestion", "udp", "gateway-privato"),
     ("ingestion-tls", "udp-tls"),
-    ("mcp", "mcp-manutenzione"),
+    ("mcp", "mcp-manutenzione", "m8"),  # M8 v3 è pronto solo se raggiunge MCP
 )
+SERVIZI_DEL_MODULO = {
+    "mcp": [("mcp", "mcp-manutenzione")], "gateway": [("gateway", "gateway-privato", "m8")],
+    **{m: [(m,), (m + "-tls",)] for m in ("onboarding", "semantic", "ingestion", "udp")}}
 # Sonde eseguite dentro la rete del banco, con la CA del banco e i nomi veri.
 SONDE = {
     "iam": "{iam}/.well-known/openid-configuration", "oggetti": "http://oggetti:9000/minio/health/ready",
@@ -35,7 +44,7 @@ SONDE = {
     "semantic-tls": "https://semantic.{dominio}:8443/actuator/health/readiness",
     **{s + suffisso: f"{base}/actuator/health/readiness" for s in ("ingestion", "udp") for suffisso, base in (
         ("", f"http://{s}:8080"), ("-tls", f"https://{s}.{{dominio}}:8443"))},
-    "diritti": "https://diritti.{dominio}:19446/", "gateway-privato": "https://interno.{dominio}:19443/",
+    "gateway-privato": "https://interno.{dominio}:19443/",
     "m8": "https://m8.{dominio}:19444/health/ready", "mcp": "http://mcp:8080/health/ready",
 }
 
@@ -90,12 +99,10 @@ def accendi(banco: Banco) -> None:
     precedente = realm.read_bytes() if realm.exists() else None
     configura.tutto(banco)
     if precedente not in (None, realm.read_bytes()):  # realm cambiato: si importa in un archivio nuovo
-        compose(banco, "--progress", "quiet", "rm", "-sf", "iam", "pg-iam")
+        compose(banco, "--progress", "quiet", "rm", "-sf", "iam", "keycloak", "pg-iam")
     if compose(banco, "--progress", "quiet", "run", "--rm", "custodia").returncode:
         raise SystemExit("custodia del materiale non riuscita")
     for indice, gruppo in enumerate(GRUPPI):
-        if banco.diritti_locali:
-            gruppo = tuple(s for s in gruppo if s != "diritti") + (("orologio",) if indice == 0 else ())
         # I moduli rinascono sempre: leggono la configurazione appena generata. I dati restano nei volumi.
         opzioni = ["--no-deps", "--force-recreate"] if indice else ["--quiet-pull"]
         if compose(banco, "--progress", "quiet", "up", "-d", *opzioni, *gruppo).returncode:
@@ -104,12 +111,43 @@ def accendi(banco: Banco) -> None:
         if indice == 0:
             _passo(banco, "/servizi/prepara.py", "oggetti")
             _passo(banco, "/servizi/prepara.py", "emittente")
-        if indice == 1:
+        if indice == 2:
             _passo(banco, "/servizi/prepara.py", "permessi")
-        if indice == 3 and compose(banco, "run", "--rm", "-T", "mcp-migrazione").returncode:
+        if indice == 4 and compose(banco, "run", "--rm", "-T", "mcp-migrazione").returncode:
             raise SystemExit("migrazione di MCP fallita")
-    _passo(banco, "/servizi/prova.py", "regola")
-    _passo(banco, "/servizi/private.py", "scalda")
+    _passo(banco, "/servizi/prova.py", "regole")
+
+
+def sostituisci(banco: Banco, moduli: list[str]) -> None:
+    """Riavvia con immagine e configurazione nuove i soli servizi dei moduli indicati. Permessi e realm non cambiano."""
+    configura.tutto(banco)
+    for modulo in moduli:
+        servizi = SERVIZI_DEL_MODULO[modulo]
+        for gruppo in servizi:
+            if compose(banco, "--progress", "quiet", "up", "-d", "--no-deps", "--force-recreate", *gruppo).returncode:
+                raise SystemExit("avvio non riuscito: " + ", ".join(gruppo))
+            attendi(banco, gruppo, 300)
+
+
+def catalogo(banco: Banco, stato: str) -> None:
+    """Porta il catalogo Semantic a uno stato noto. Eccezione del banco: vedi servizi/catalogo.py."""
+    scelto = banco.generati / "semantic/pubblicato.json"
+    precedente = json.loads(scelto.read_text()) if scelto.exists() else {
+        "epoch": 1, "publicationSetId": str(uuid.uuid4())}
+    if scelto.exists():  # gli insiemi sono cumulativi: si riparte da un archivio vuoto
+        compose(banco, "--progress", "quiet", "rm", "-sf", "semantic", "semantic-tls", "pg-semantic")
+        esegui("docker", "volume", "rm", f"{banco.progetto}_pg-semantic")
+        scelto.unlink()
+        compose(banco, "--progress", "quiet", "up", "-d", "--no-deps", "pg-semantic")
+        sostituisci(banco, ["semantic"])
+    scelto.write_text(json.dumps(precedente))  # una pubblicazione interrotta lascia comunque traccia
+    _passo(banco, "/servizi/catalogo.py", stato)
+    insieme = json.loads((banco.dati / "sessioni/catalogo.json").read_text(encoding="utf-8"))["publicationSetId"]
+    scelto.write_text(json.dumps({"stato": stato, "epoch": precedente["epoch"] + 1, "publicationSetId": insieme}))
+    configura.tutto(banco)  # Semantic rilegge il rilascio da sé; MCP lo riceve nell'ambiente
+    _passo(banco, "/servizi/catalogo.py", "attendi",
+           json.loads((banco.generati / "semantic/rilascio.json").read_text())["catalogHash"])
+    sostituisci(banco, ["mcp"])
 
 
 def spegni(banco: Banco, tutto: bool) -> None:
@@ -129,13 +167,65 @@ def giro(banco: Banco, argomenti) -> int:
     _passo(banco, "/servizi/prova.py", "sessioni", argomenti.modello)
     nome = f"{argomenti.csv.stem}-{time.strftime('%H%M%S')}"
     (cartella / nome).mkdir()
-    for origine, copia in ((argomenti.csv, "dati.csv"), (argomenti.umano, "umano.json"), (argomenti.registro, "registro.jsonl")):
+    for origine, copia in ((argomenti.csv, "dati.csv"), (argomenti.umano, "umano.json"), (argomenti.registro, "registro.jsonl"),
+                          (argomenti.csv.with_suffix(".oracle.json"), "dati.oracle.json")):
         shutil.copy(origine, cartella / nome / copia)
     print("rapporto:", cartella / nome / "esito.json", flush=True)
     interno = f"/sessioni/{nome}/"
     return compose(banco, "--progress", "quiet", "run", "--rm", "--no-deps", "-T", "driver", "-m", "tools.composed_csv.driver",
                    "/sessioni/driver.json", interno + "dati.csv", interno + "umano.json", interno + "esito.json",
                    "--registry", interno + "registro.jsonl").returncode
+
+
+def percorso(banco: Banco, argomenti) -> int:
+    """Giro con il driver, poi due prove indipendenti: nessun estraneo legge la pratica, ogni riga è pubblicata intera."""
+    esito = giro(banco, argomenti)
+    ultima = max((banco.dati / "sessioni").glob(argomenti.csv.stem + "-*/esito.json"), key=lambda p: p.stat().st_mtime)
+    passi = json.loads(ultima.read_text(encoding="utf-8"))["steps"]
+    unita = next((p["unit"] for p in passi if "unit" in p), None)
+    classe = next((p["canonicalType"] for p in passi if "canonicalType" in p), None)
+    if unita:
+        esito |= strumento(banco, "/servizi/estraneo.py", unita["profileId"], str(unita["profileVersion"])).returncode
+    if classe:
+        esito |= strumento(banco, "/servizi/righe.py", f"/sessioni/{ultima.parent.name}", classe).returncode
+    return esito
+
+
+def dati_sintetici(banco: Banco, seme: int, righe: int) -> Path:
+    """CSV mai visti di domini diversi. A porta anche il BOM: il suo oracolo segue i nuovi byte."""
+    dati = banco.dati / "verifiche" / f"dati-{seme}-{righe}"
+    if not dati.exists():
+        esegui(sys.executable, "-B", banco.parametri["driver"] / "tests/composed_csv/datasets/generate.py", dati,
+               "--seed", seme, "--rows", righe)
+        contenuto = codecs.BOM_UTF8 + (dati / "A.csv").read_bytes()
+        (dati / "A.csv").write_bytes(contenuto)
+        oracolo = json.loads((dati / "A.oracle.json").read_text(encoding="utf-8"))
+        oracolo["fileHash"] = "sha256:" + hashlib.sha256(contenuto).hexdigest()
+        (dati / "A.oracle.json").write_text(json.dumps(oracolo), encoding="utf-8")
+    return dati
+
+
+def esame(banco: Banco, argomenti) -> int:
+    """Percorso intero con il driver per ogni CSV richiesto."""
+    dati = dati_sintetici(banco, argomenti.seme, argomenti.righe)
+    esiti = {}
+    for nome in argomenti.csv:
+        esiti[nome] = percorso(banco, argparse.Namespace(csv=dati / f"{nome}.csv", umano=dati / f"{nome}.human.json",
+                                                     registro=dati / f"{nome}.jsonl", modello="registro"))
+    print("esito per CSV (0 superato, 2 blocco semantico motivato):", esiti)
+    return int(any(esiti.values()))
+
+
+def contratti(banco: Banco) -> int:
+    """Risposte vere di Semantic lette dal codice di MCP in uso nel banco, compilato dalla sua copia dei sorgenti."""
+    if codice := strumento(banco, "/servizi/risposte.py", "/sessioni/contratti").returncode:
+        return codice
+    return subprocess.run([
+        "docker", "run", "--rm", "--memory", "2g", "-v", f"{banco.dati / 'sorgenti' / 'mcp'}:/copia:ro",
+        "-v", f"{QUI / 'contratti'}:/prove:ro", "-v", f"{banco.dati / 'sessioni' / 'contratti'}:/risposte:ro",
+        "-v", "ouf-banco-csv-go:/go/pkg", "-e", "GOCACHE=/go/pkg/compilati", "golang:1.27.5-alpine", "sh", "-c",
+        "cp -r /copia /src && cp /prove/banco_test.go /src/internal/analysis/ && cd /src && "
+        "go test -count=1 -run TestBanco -v ./internal/analysis"]).returncode
 
 
 def verifica(banco: Banco, seme: int) -> int:
@@ -196,6 +286,17 @@ def main() -> None:
     comando.add_argument("--seme", type=int, default=None, help="dati sintetici; se manca, sempre nuovi")
     comando = comandi.add_parser("ciclo", help="costruisci, accendi e verifica in un solo comando")
     comando.add_argument("moduli", nargs="*", default=list(MODULI), choices=[*MODULI, []])
+    comando = comandi.add_parser("esame", help="percorso intero con il driver, da CSV mai visti a VISIBLE")
+    comando.add_argument("csv", nargs="+", choices=["A", "B", "C"])
+    comando.add_argument("--seme", type=int, default=secrets.randbelow(10**6))
+    comando.add_argument("--righe", type=int, default=240)
+    comando = comandi.add_parser("sostituisci", help="riavvia i servizi dei moduli appena ricostruiti, senza toccare il resto")
+    comando.add_argument("moduli", nargs="+", choices=MODULI)
+    comando = comandi.add_parser("catalogo", help="pubblica i termini OntoPiA con titolare e revisore sintetici")
+    comando.add_argument("stato", choices=["sito", "ontopia"], help="i sette termini del sito, oppure l'intero mirror")
+    comando = comandi.add_parser("contratti", help="fa parlare fra loro i moduli senza accendere il banco: da eseguire prima di costruisci")
+    comando.add_argument("--rif", action="append", default=[], metavar="MODULO=COMMIT", help="versione da provare al posto di quella in banco.json")
+    comando.add_argument("--csv130", type=Path, metavar="CARTELLA", help="prova anche gli esempi comuni csv-130, con le opzioni nuove accese")
     comandi.add_parser("salute", help="interroga ogni servizio")
     comando = comandi.add_parser("spegni", help="ferma i contenitori del banco")
     comando.add_argument("--tutto", action="store_true", help="elimina anche volumi, chiavi e configurazioni")
@@ -213,8 +314,19 @@ def main() -> None:
             if argomenti.rif:
                 banco.moduli[modulo]["rif"] = argomenti.rif
         sorgenti.costruisci(banco, list(argomenti.moduli or MODULI))
+    elif argomenti.comando == "contratti":
+        for scelta in argomenti.rif:
+            modulo, _, rif = scelta.partition("=")
+            if modulo not in catena.COPIE or not rif:
+                analisi.error(f"--rif {scelta}: atteso MODULO=COMMIT con un modulo fra {', '.join(catena.COPIE)}")
+            banco.moduli[modulo].update(rif=rif, intatto=True)
+        raise SystemExit(catena.prova(banco, argomenti.csv130))
     elif argomenti.comando == "accendi":
         accendi(banco)
+    elif argomenti.comando == "sostituisci":
+        sostituisci(banco, argomenti.moduli)
+    elif argomenti.comando == "catalogo":
+        catalogo(banco, argomenti.stato)
     elif argomenti.comando == "ciclo":
         sorgenti.costruisci(banco, list(argomenti.moduli or MODULI))
         accendi(banco)
@@ -222,17 +334,22 @@ def main() -> None:
     elif argomenti.comando == "verifica":
         raise SystemExit(verifica(banco, argomenti.seme if argomenti.seme is not None else secrets.randbelow(10**6)))
     elif argomenti.comando == "salute":
-        stato = sonda(banco, [s for s in SONDE if not (banco.diritti_locali and s == "diritti")])
+        stato = sonda(banco, SONDE)
         print(json.dumps(stato, indent=1, ensure_ascii=False))
         raise SystemExit(any(v != "pronto" for v in stato.values()))
     elif argomenti.comando == "spegni":
         spegni(banco, argomenti.tutto)
+    elif argomenti.comando == "esame":
+        raise SystemExit(esame(banco, argomenti))
     elif argomenti.comando == "giro":
-        raise SystemExit(giro(banco, argomenti))
-    elif argomenti.argomenti == ["identita"]:
-        raise SystemExit(strumento(banco, "/servizi/identita.py").returncode)
-    elif argomenti.argomenti == ["private"]:
-        raise SystemExit(strumento(banco, "/servizi/private.py").returncode)
+        raise SystemExit(percorso(banco, argomenti))
+    elif argomenti.argomenti == ["contratti"]:
+        raise SystemExit(contratti(banco))
+    elif argomenti.argomenti[:1] == ["mappe"]:
+        raise SystemExit(mappe.prova(banco, (argomenti.argomenti[1:] or [None])[0], strumento))
+    elif argomenti.argomenti[:1] and argomenti.argomenti[0] in ("identita", "private", "estraneo", "righe"):
+        nome, *resto = argomenti.argomenti
+        raise SystemExit(strumento(banco, f"/servizi/{nome}.py", *resto).returncode)
     else:
         # I file dell'utente entrano nella rete del banco attraverso la cartella delle sessioni.
         for indice, valore in enumerate(argomenti.argomenti[1:], 1):

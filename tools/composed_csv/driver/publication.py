@@ -155,6 +155,7 @@ class Publication:
             self.report.current["fingerprints"]["outcomeHash"] = outcome["outcomeHash"]
             self.report.passed("outcome fornito")
         self.report.current["fingerprints"]["publication"] = fingerprint(args["publicationRef"])
+        self.report.current["canonicalType"] = args["canonicalType"]
         self.report.finish()
         self.report.start(5)
         self.report.current.update(expectedCount=self.oracle["count"], outcomeCompared=False)

@@ -3,7 +3,7 @@
 strumenti                     elenco degli strumenti MCP con il token di una persona
 chiama NOME JSON              un solo strumento
 caricamento FILE              CSV -> caricamento dalla THS -> profilo, seguendo `next`
-regola                        attiva la regola delle bozze CSV, come amministratore sintetico
+regole                        attiva le due regole dei CSV, come amministratore sintetico
 sessioni [MODELLO]            configurazione e sessioni per il driver del task 113
 negative                      dinieghi attesi all'ingresso
 """
@@ -119,28 +119,39 @@ def caricamento(percorso):
         "azione": passo.get("action"), "motivo": passo.get("reasonCode"), "attore": passo.get("actor")}))
 
 
-def regola():
-    """D-147: una sola regola per le bozze CSV, proposta dal chatbot e confermata dalla THS.
+# Identificatore -> capability guida, risorsa e stato della fonte. Authorization compila da sé le concessioni.
+REGOLE = {"csv-draft-v2": ("ouf.semantic.row-model.assess", "semantic.row-model", "DRAFT"),
+          "csv-execution-v2": ("ouf.ingestion.lot-preflight.write", "source", "APPROVED")}
+
+
+def regole():
+    """Le due regole dei CSV (D-147 e convenzione 48), proposte dal chatbot e confermate dalla THS.
 
     La conferma è di un amministratore sintetico: prova il meccanismo, non la decisione di una persona vera.
     """
     admin = Persona("admin")
     attiva = admin.apri(P["pubblica"] + "/api/trusted-human/v1/authorization/policies/active", None, {
         "Authorization": "Bearer " + admin.token("authorization.policy.admin")})
-    if any(g["grantId"].startswith("csv-draft-v2:") for g in json.loads(attiva.read())["policy"]["grants"]):
-        print("regola delle bozze CSV già attiva")
-        return
+    concesse = [g["grantId"] for g in json.loads(attiva.read())["policy"]["grants"]]
+    for nome, (capability, risorsa, stato) in REGOLE.items():
+        if any(g.startswith(nome + ":") for g in concesse):
+            print(f"regola {nome} già attiva")
+        else:
+            _regola(admin, nome, capability, risorsa, stato)
+
+
+def _regola(admin, nome, capability, risorsa, stato):
     inizio = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
     forma = lambda quando: quando.strftime("%Y-%m-%dT%H:%M:%SZ")
     _, corpo = Mcp(admin).chiama("authorization.permissions.propose", {
-        "operation": "UPSERT", "grantId": "csv-draft-v2", "reason": "Verifica delle bozze CSV nel banco",
+        "operation": "UPSERT", "grantId": nome, "reason": "Verifica del percorso CSV nel banco",
         "commandKey": str(uuid.uuid4()), "grant": {
-            "grantId": "csv-draft-v2", "capabilityId": "ouf.semantic.row-model.assess", "tenantId": P["tenant"],
+            "grantId": nome, "capabilityId": capability, "tenantId": P["tenant"],
             "servicePrincipalId": "ouf-onboarding", "validFrom": forma(inizio),
             "validUntil": forma(inizio + datetime.timedelta(days=90)), "constraints": {
-                "effect": "ALLOW", "resourceType": "semantic.row-model",
-                "resourceAttributes": {"sourceMode": "CSV", "sourceState": "DRAFT"}}}})
-    mostra("proposta della regola", corpo, 1200)
+                "effect": "ALLOW", "resourceType": risorsa,
+                "resourceAttributes": {"sourceMode": "CSV", "sourceState": stato}}}})
+    mostra("proposta di " + nome, corpo, 1200)
     trovata = re.search(r"[?]proposal=([0-9a-f-]{36})", json.dumps(corpo))
     if not trovata:
         raise SystemExit(1)
@@ -152,13 +163,14 @@ def regola():
         raise SystemExit(f"scheda THS: HTTP {risposta.status} {testo[:400]}")
     vista = json.loads(testo)
     scheda = vista["card"]
-    for voce in scheda["csvDraft"]["after"]:
+    for voce in (scheda.get("csvExecution") or scheda["csvDraft"])["after"]:
         print("  concede", voce["capabilityId"], "a", voce["servicePrincipalId"])
     risposta = admin.apri(base + "/confirm", json.dumps({"expectedHash": scheda["proposedHash"]}).encode(), {
         **cookie, vista["csrfHeader"]: vista["csrfToken"], "Origin": P["pubblica"], "Content-Type": "application/json",
         "If-Match": f'"{scheda["revision"]}"'})
-    mostra(f"conferma dalla THS: HTTP {risposta.status}", risposta.read().decode("utf-8", "replace"))
-    raise SystemExit(risposta.status != 200)
+    mostra(f"conferma sintetica dalla THS: HTTP {risposta.status}", risposta.read().decode("utf-8", "replace"))
+    if risposta.status != 200:
+        raise SystemExit(1)
 
 
 def sessioni(modello="registro"):
@@ -183,13 +195,14 @@ def negative():
     raise SystemExit((risposta.status, stato) != (401, 401))
 
 
-comando, *resto = sys.argv[1:] or ["strumenti"]
-if comando == "strumenti":
-    nomi = sorted(s["name"] for s in Mcp(Persona("titolare")).strumenti())
-    print(len(nomi), "strumenti:", ", ".join(nomi))
-elif comando == "chiama":
-    ammesso, corpo = Mcp(Persona("titolare")).chiama(resto[0], json.loads(resto[1] if len(resto) > 1 else "{}"))
-    mostra("ok" if ammesso else "ERRORE", corpo, 6000)
-    raise SystemExit(not ammesso)
-else:
-    {"caricamento": caricamento, "regola": regola, "sessioni": sessioni, "negative": negative}[comando](*resto)
+if __name__ == "__main__":
+    comando, *resto = sys.argv[1:] or ["strumenti"]
+    if comando == "strumenti":
+        nomi = sorted(s["name"] for s in Mcp(Persona("titolare")).strumenti())
+        print(len(nomi), "strumenti:", ", ".join(nomi))
+    elif comando == "chiama":
+        ammesso, corpo = Mcp(Persona("titolare")).chiama(resto[0], json.loads(resto[1] if len(resto) > 1 else "{}"))
+        mostra("ok" if ammesso else "ERRORE", corpo, 6000)
+        raise SystemExit(not ammesso)
+    else:
+        {"caricamento": caricamento, "regole": regole, "sessioni": sessioni, "negative": negative}[comando](*resto)

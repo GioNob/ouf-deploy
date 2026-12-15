@@ -33,11 +33,6 @@ IDENTITA = {
     "semantic": ["semantic"],
     "ingestion": ["ingestion"],
     "udp": ["udp"],
-    "diritti": ["diritti"],
-    # UDP distingue chi ha chiamato il Gateway dal certificato con cui il Gateway si presenta.
-    "gateway-udp-onboarding": [],
-    "gateway-udp-authorization": [],
-    "gateway-udp-ingestion": [],
 }
 # Chiavi HMAC fra Gateway e titolari: 64 cifre esadecimali, una per dominio di firma.
 CHIAVI = ("delega", "titolare-onboarding", "titolare-proposte", "titolare-scoperta", "titolare-lettura-semantic",
@@ -46,7 +41,7 @@ CHIAVI = ("delega", "titolare-onboarding", "titolare-proposte", "titolare-scoper
 PASSWORD = ("pg-mcp", "pg-onboarding", "pg-semantic", "pg-ingestion", "pg-udp", "pg-iam", "iam-admin", "truststore",
             "utente-titolare", "utente-revisore", "utente-admin")
 CLIENT = ("ouf-mcp-server", "ouf-onboarding", "ouf-authorization", "ouf-semantic", "ouf-ingestion", "ouf-udp",
-          "ouf-api-gateway", "ouf-chatbot", "ouf-authorization-ths", "ouf-diritti", "ouf-identita")
+          "ouf-api-gateway", "ouf-chatbot", "ouf-authorization-ths", "ouf-identita")
 UTENTI = ("titolare", "revisore", "admin")
 
 

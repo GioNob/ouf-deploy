@@ -82,6 +82,7 @@ class Gateway:
         self.read_args = {}
         self.expiries = {}
         self.resuming = False
+        self.paused = None
 
     def request(self, method, path, headers, body=None):
         self.count += 1
@@ -151,6 +152,11 @@ class Gateway:
         self.envelope = body
         error = result.get("isError", False)
         self.resuming = False
+        if name in COMMANDS:
+            # Un comando rinviato senza errore può tornare dopo l'attesa, identico e con la stessa chiave.
+            self.paused = (name, fingerprint(args)) if step.get("tool") == WAIT else None
+        elif name == WAIT and not self.pending and self.paused == (step.get("tool"), fingerprint(step.get("arguments", {}))):
+            self.resuming, self.paused = True, None
         if error:
             # Una lettura può proseguire con una nuova proiezione. Un comando
             # incerto si riprende solo su indicazione esplicita, senza modificarlo.

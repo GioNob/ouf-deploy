@@ -3,13 +3,13 @@
 name: ${BANCO}
 
 x-materiale: &materiale
-  - orologio:/orologio:ro
   - materiale:/materiale:ro
   - ${GENERATI}:/generati:ro
   - token:/token:ro
 # Chiavi e certificati: di root, sola lettura, leggibili solo da questo gruppo (custodia verificata dai moduli).
 x-custodia: &custodia ["10990"]
 x-java: &java
+  LOGGING_PATTERN_CONSOLE: '%d{HH:mm:ss.SSS} %-5p %c{0} %m %kvp %mdc%n%ex'  # con stato e codice di ogni richiesta
   JAVA_TOOL_OPTIONS: >-
     -Djavax.net.ssl.trustStore=/materiale/tls/fiducia.p12 -Djavax.net.ssl.trustStoreType=PKCS12
     -Djavax.net.ssl.trustStorePassword=${TRUSTSTORE} -Djavax.net.ssl.keyStoreType=PKCS12
@@ -60,7 +60,7 @@ services:
 
   custodia:
     image: ${IMG_PYTHON}
-    command: [sh, -c, "rm -rf /d/* && cp -r /o/. /d/ && chown -R 0:10990 /d && find /d -type d -exec chmod 0755 {} + && find /d -type f -exec chmod 0440 {} + && mkdir -p /s/giornale /s/autorita && chown -R 10002:10002 /s && chmod -R go-rwx /s"]
+    command: [sh, -c, "rm -rf /d/* && cp -r /o/. /d/ && chown -R 0:10990 /d && find /d -type d -exec chmod 0755 {} + && find /d -type f -exec chmod 0440 {} + && chgrp 10001 /d/client/ouf-semantic && mkdir -p /s/giornale /s/autorita && chown -R 10002:10002 /s && chmod -R go-rwx /s"]
     volumes: ["${MATERIALE}:/o:ro", "materiale:/d", "stato-ingestion:/s"]
     network_mode: none
 
@@ -71,16 +71,14 @@ services:
     volumes: ["oggetti:/data"]
     networks: {rete: {aliases: ["oggetti.${DOMINIO}"]}}
 
-  iam:
+  keycloak:
     image: ${IMG_KEYCLOAK}
-    group_add: *custodia
     command:
       - start
       - --import-realm
-      - --https-port=${PORTA_IAM}
+      - --http-enabled=true
+      - --proxy-headers=xforwarded
       - --hostname=https://iam.${DOMINIO}:${PORTA_IAM}
-      - --https-certificate-file=/materiale/tls/iam.pem
-      - --https-certificate-key-file=/materiale/tls/iam.key
     environment:
       KC_DB: postgres
       KC_DB_URL: jdbc:postgresql://pg-iam.${DOMINIO}:5432/iam
@@ -88,27 +86,23 @@ services:
       KC_DB_PASSWORD: ${PW_IAM}
       KC_BOOTSTRAP_ADMIN_USERNAME: amministratore-iam
       KC_BOOTSTRAP_ADMIN_PASSWORD: ${PW_IAM_ADMIN}
-    volumes: ["materiale:/materiale:ro", "${GENERATI}/realm:/opt/keycloak/data/import:ro"]
-    ports: ["127.0.0.1:${PORTA_IAM}:${PORTA_IAM}"]
+    volumes: ["${GENERATI}/realm:/opt/keycloak/data/import:ro"]
     depends_on: {pg-iam: {condition: service_healthy}}
+    networks: {rete: {aliases: ["keycloak.${DOMINIO}"]}}
+
+  iam:
+    image: ${IMG_CADDY}
+    group_add: *custodia
+    environment: {DOMINIO: "${DOMINIO}", PORTA: "${PORTA_IAM}"}
+    volumes: ["materiale:/materiale:ro", "${SERVIZI}/Caddyfile:/etc/caddy/Caddyfile:ro"]
+    ports: ["127.0.0.1:${PORTA_IAM}:${PORTA_IAM}"]
+    depends_on: [keycloak]
     networks: {rete: {aliases: ["iam.${DOMINIO}"]}}
 
   credenziali:
     image: ${IMG_PYTHON}
     command: [python, -u, /servizi/credenziali.py, /generati/credenziali.json]
     volumes: ["materiale:/materiale:ro", "${GENERATI}:/generati:ro", "${SERVIZI}:/servizi:ro", "token:/token"]
-    networks: [rete]
-
-  diritti:
-    image: ${IMG_PYTHON}
-    command: [python, -u, /servizi/diritti.py, /generati/diritti.json]
-    volumes: ["materiale:/materiale:ro", "${GENERATI}:/generati:ro", "${SERVIZI}:/servizi:ro"]
-    networks: {rete: {aliases: ["diritti.${DOMINIO}"]}}
-
-  orologio:
-    image: ${IMG_PYTHON}
-    command: [python, -u, /servizi/orologio.py]
-    volumes: ["${SERVIZI}:/servizi:ro", "orologio:/orologio"]
     networks: [rete]
 
   onboarding: &onboarding
@@ -119,7 +113,7 @@ services:
       SPRING_CONFIG_ADDITIONAL_LOCATION: file:/generati/onboarding/application.yml
       JDK_JAVA_OPTIONS: -Djavax.net.ssl.keyStore=/materiale/tls/onboarding.p12 -XX:MaxRAMPercentage=70
     volumes: *materiale
-    mem_limit: 2g
+    mem_limit: 1536m
     depends_on: {pg-onboarding: {condition: service_healthy}}
     networks: {rete: {aliases: ["onboarding-http.${DOMINIO}"]}}
   # Stessa immagine e stesso database: ingresso HTTPS per le rotte private e per i mandati.
@@ -137,13 +131,13 @@ services:
     environment:
       <<: *java
       SPRING_CONFIG_ADDITIONAL_LOCATION: file:/generati/semantic/application.yml
-      JDK_JAVA_OPTIONS: -Djavax.net.ssl.keyStore=/materiale/tls/semantic.p12
+      JDK_JAVA_OPTIONS: -Djavax.net.ssl.keyStore=/materiale/tls/semantic.p12 -XX:MaxRAMPercentage=55
     volumes:
       - materiale:/materiale:ro
       - ${GENERATI}:/generati:ro
       - token:/token:ro
       - ${ONTOPIA}:/ontopia:ro
-    mem_limit: 6g
+    mem_limit: 3g
     depends_on: {pg-semantic: {condition: service_healthy}}
     networks: {rete: {aliases: ["semantic-http.${DOMINIO}"]}}
   semantic-tls:
@@ -151,7 +145,7 @@ services:
     environment:
       <<: *java
       SPRING_CONFIG_ADDITIONAL_LOCATION: file:/generati/semantic-tls/application.yml
-      JDK_JAVA_OPTIONS: -Djavax.net.ssl.keyStore=/materiale/tls/semantic.p12
+      JDK_JAVA_OPTIONS: -Djavax.net.ssl.keyStore=/materiale/tls/semantic.p12 -XX:MaxRAMPercentage=55
     networks: {rete: {aliases: ["semantic.${DOMINIO}"]}}
 
   ingestion: &ingestion
@@ -238,7 +232,7 @@ services:
     image: ${IMG_PYTHON}
     profiles: [strumenti]
     entrypoint: [python, -u]
-    volumes: ["materiale:/materiale:ro", "${GENERATI}:/generati", "${SERVIZI}:/servizi:ro", "${SESSIONI}:/sessioni", "token:/token:ro"]
+    volumes: ["materiale:/materiale:ro", "${GENERATI}:/generati", "${SERVIZI}:/servizi:ro", "${SESSIONI}:/sessioni", "token:/token:ro", "${ONTOPIA}:/ontopia:ro"]
     networks: [rete]
 
   driver:
@@ -258,7 +252,6 @@ volumes:
   pg-ingestion:
   pg-udp:
   stato-ingestion:
-  orologio:
   materiale:
   oggetti:
   token:

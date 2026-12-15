@@ -1,11 +1,13 @@
 """Una persona con il browser: accesso Keycloak, token del chatbot e sessione della THS."""
 import base64
 import hashlib
+import hmac
 import html
 import http.cookiejar
 import json
 import re
 import secrets
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -87,3 +89,27 @@ class Persona:
 def conserva(nome, valore):
     SESSIONI.mkdir(exist_ok=True)
     (SESSIONI / nome).write_text(valore)
+
+
+def _base64(dati):
+    return base64.urlsafe_b64encode(dati).rstrip(b"=").decode()
+
+
+def carico(token):
+    parte = token.split(".")[1]
+    return json.loads(base64.urlsafe_b64decode(parte + "=" * (-len(parte) % 4)))
+
+
+def delega(token, udienza):
+    """Quella che il Gateway firma per ogni persona: stessi campi di issue_delegation.lua, presi dal token vero.
+
+    La chiave è quella sintetica del banco. Nessun permesso aggiunto.
+    """
+    c, adesso = carico(token), int(time.time())
+    prova = _base64(json.dumps({
+        "v": 1, "purpose": "mcp-execute", "aud": udienza, "iss": c["iss"], "workload": "ouf-mcp-server", "iat": adesso,
+        "exp": min(c["exp"], adesso + 60), "principal": c["sub"], "tenant": c["tenant_id"], "actor": c["ouf_actor_type"],
+        "acr": c["acr"], "client": c.get("azp"), "scope": c["scope"],
+        "roles": " ".join(sorted(c.get("externalRoleRefs") or []))}).encode())
+    chiave = Path("/materiale/chiavi/delega").read_text().strip().encode()
+    return prova + "." + _base64(hmac.new(chiave, b"ouf-mcp-delegation-v1." + prova.encode(), hashlib.sha256).digest())

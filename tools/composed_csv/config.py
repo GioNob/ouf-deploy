@@ -44,11 +44,6 @@ class Banco:
         return self.parametri["moduli"]
 
     @property
-    def diritti_locali(self) -> bool:
-        """Profilo M8 v3 (parere 121): richiede Authorization e Gateway dei task 122 e 123."""
-        return self.parametri["diritti"] == "locali"
-
-    @property
     def porte(self) -> dict:
         return self.parametri["porte"]
 

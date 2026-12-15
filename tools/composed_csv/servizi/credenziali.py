@@ -13,7 +13,9 @@ from comune import token_servizio
 
 profilo = json.loads(Path(sys.argv[1]).read_text())
 cartella = Path(profilo["cartella"])
-(cartella / "verifiche").mkdir(parents=True, exist_ok=True)
+# Ingestion pretende la cartella dei token delle fonti API anche quando non ne esistono: resta vuota.
+for nome in ("verifiche", "ingestion/api"):
+    (cartella / nome).mkdir(parents=True, exist_ok=True)
 scadenze = {}
 while True:
     for voce in profilo["voci"]:

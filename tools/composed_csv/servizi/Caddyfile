@@ -1,0 +1,10 @@
+# Ingresso IAM, come nell'installazione reale: TLS qui, Keycloak dietro. Il proxy aggiunge Date, che Onboarding pretende.
+{
+	admin off
+	auto_https off
+}
+
+https://iam.{$DOMINIO}:{$PORTA} {
+	tls /materiale/tls/iam.pem /materiale/tls/iam.key
+	reverse_proxy keycloak.{$DOMINIO}:8080
+}

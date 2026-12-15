@@ -2,20 +2,19 @@
   "progetto": "ouf-banco-csv",
   "dati": "../../../_corsie/banco",
   "moduli": {
-    "mcp": {"sorgente": "../../../wt-105", "rif": "lavoro"},
-    "gateway": {"sorgente": "../../../wt-106", "rif": "a5ab877"},
-    "onboarding": {"sorgente": "../../../wt-107", "rif": "d8580db"},
-    "semantic": {"sorgente": "../../../wt-108", "rif": "lavoro"},
-    "ingestion": {"sorgente": "../../../wt-109", "rif": "lavoro"},
-    "udp": {"sorgente": "../../../wt-110", "rif": "25d5042"}
+    "mcp": {"sorgente": "../../../wt-128m", "rif": "bf9c442"},
+    "gateway": {"sorgente": "../../../wt-128g", "rif": "3677ad1"},
+    "onboarding": {"sorgente": "../../../wt-128o", "rif": "781a365"},
+    "semantic": {"sorgente": "../../../wt-128s", "rif": "33860eb"},
+    "ingestion": {"sorgente": "../../../wt-128i", "rif": "749a50a7"},
+    "udp": {"sorgente": "../../../wt-128u", "rif": "1104aac"}
   },
   "ontopia": "../../../wt-101/target/ontopia-696a5b5-v101-default",
-  "driver": "../../../wt-113",
-  "diritti": "servizio",
+  "driver": "../..",
   "porte": {"pubblica": 18443, "iam": 18446},
   "dominio": "banco.test",
   "installazione": "banco-csv",
-  "tenant": "ente-di-prova",
+  "tenant": "ente-prova",
   "realm": "ouf",
   "udienza": "ouf-api-gateway",
   "immagini": {
@@ -23,6 +22,7 @@
     "postgis": "postgis/postgis:17-3.5-alpine",
     "apisix": "apache/apisix:3.18.0-debian",
     "keycloak": "quay.io/keycloak/keycloak@sha256:82a77884f3af238beab1e7afd63b5f530e1b5c0590bd7aa60b40a40463e29b2c",
+    "caddy": "caddy:2.11.4",
     "python": "python:3.12-slim"
   },
   "minio": {

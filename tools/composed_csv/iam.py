@@ -59,13 +59,10 @@ def realm(banco: Banco, voci: list, risorse: list) -> dict:
         "claim.name": "resource_access.${client_id}.roles", "multivalued": "true", "jsonType.label": "String"})
     client = []
     for nome, elenco in catalogo.servizi(risorse, voci).items():
-        # Predefinita solo la lettura dei permessi: ogni altra chiamata di servizio chiede il proprio scope esatto.
-        predefiniti = ["authorization.bundle.read"] if nome == "ouf-mcp-server" else []
-        facoltativi = {richiesti[c] for c in elenco} | set(catalogo.scope_csv(risorse, nome)) | (set(di_mcp) if nome == "ouf-mcp-server" else set())
+        # Nessuno scope predefinito: ogni chiamata di servizio chiede il proprio scope esatto.
+        facoltativi = {richiesti[c] for c in elenco} | set(catalogo.scope_csv(risorse, nome)) | ({*di_mcp, catalogo.RECUPERO} if nome == "ouf-mcp-server" else set())
         client.append(_client(
-            banco, nome, [*di_servizio, *([ruoli] if nome == "ouf-diritti" else [])], serviceAccountsEnabled=True,
-            fullScopeAllowed=nome == "ouf-diritti", defaultClientScopes=predefiniti,
-            optionalClientScopes=sorted(facoltativi - set(predefiniti))))
+            banco, nome, [*di_servizio], serviceAccountsEnabled=True, optionalClientScopes=sorted(facoltativi)))
     client += [
         # Profilo M8 v3: Authorization rilegge persona e ruoli e introspeziona il token. Nessuno scope di ouf.
         _client(banco, "ouf-identita", [ruoli], serviceAccountsEnabled=True, fullScopeAllowed=True),
@@ -85,7 +82,7 @@ def realm(banco: Banco, voci: list, risorse: list) -> dict:
                "credentials": [{"type": "password", "value": password(banco, f"utente-{nome}")}]}
               for nome, soggetto in soggetti(banco).items()]
     utenti += [{"username": f"service-account-{nome}", "enabled": True, "serviceAccountClientId": nome,
-                "clientRoles": {"realm-management": ["view-users"]}} for nome in ("ouf-diritti", "ouf-identita")]
+                "clientRoles": {"realm-management": ["view-users"]}} for nome in ("ouf-identita",)]
     attributo = lambda nome: {"name": nome, "displayName": nome, "multivalued": False,
                               "permissions": {"view": ["admin"], "edit": ["admin"]}}
     anagrafica = lambda nome: {"name": nome, "displayName": nome, "multivalued": False,
@@ -96,7 +93,7 @@ def realm(banco: Banco, voci: list, risorse: list) -> dict:
         "clientScopes": [
             {"name": s, "protocol": "openid-connect", "attributes": {
                 "include.in.token.scope": "true", "display.on.consent.screen": "false"}}
-            for s in sorted({*umani, *servizi, *(s for elenco in catalogo.CONFERME_CSV.values() for s in elenco)})],
+            for s in sorted({*umani, *servizi, catalogo.RECUPERO})],
         "components": {"org.keycloak.userprofile.UserProfileProvider": [{
             "providerId": "declarative-user-profile", "config": {"kc.user.profile.config": [json.dumps({
                 "attributes": [anagrafica("username"), anagrafica("email"), anagrafica("firstName"),

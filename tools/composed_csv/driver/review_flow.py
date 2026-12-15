@@ -84,6 +84,8 @@ class Flow:
         if tool == PLAN:
             require(not self.unit, "piano ripetuto")
             self.unit = args["unitProfileRef"]
+            # Identificatori opachi: servono alle prove successive del banco.
+            self.report.current["unit"] = {k: self.unit[k] for k in ("profileId", "profileVersion")}
             require(self.unit["schemaHash"] == self.refs.get("unitSchema", self.unit["schemaHash"]),
                     "schema unità cambiato")
         if tool == PREPARE:

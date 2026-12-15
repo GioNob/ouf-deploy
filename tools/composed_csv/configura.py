@@ -24,7 +24,8 @@ from materiale import impronta, leggi, password, soggetti
 TLS, CHIAVI, SEGRETI = "/materiale/tls", "/materiale/chiavi", "/materiale/client"
 TOKEN, GENERATI = "/token", "/generati"
 MANDATO_V3 = "ouf.analysis.batch.installation.v3"
-P_HTTP, P_TLS, P_PRIVATA, P_M8, P_STATO, P_DIRITTI = 8080, 8443, 19443, 19444, 19445, 19446
+CONTRATTI_CSV = "ouf.row-model.v2,ouf.mapping-bundle.v1,ouf.lot-outcome.v1"
+P_HTTP, P_TLS, P_PRIVATA, P_M8, P_STATO = 8080, 8443, 19443, 19444, 19445
 # Nome della variabile nel data plane -> file della chiave.
 CHIAVI_GATEWAY = {
     "DELEGATION_KEY": "delega", "ONBOARDING_OWNER_KEY": "titolare-onboarding", "PROPOSAL_OWNER_KEY": "titolare-proposte",
@@ -60,7 +61,7 @@ def bundle(banco: Banco) -> dict:
     programma = ("import pathlib,sys;sys.path.insert(0,'.');from tools.gateway_release_bundle import generate;"
                  "generate(pathlib.Path(sys.argv[1]),sys.argv[2],'.github/workflows/ci.yml','1',"
                  "include_analysis_batch_start=True,include_row_model=True,include_row_model_v2=True,"
-                 "include_row_model_exchange=True" + (f",analysis_batch_contract={MANDATO_V3!r}" if banco.diritti_locali else "") + ")")
+                 "include_row_model_exchange=True" + f",analysis_batch_contract={MANDATO_V3!r})")
     esegui(sys.executable, "-c", programma, uscita, (sorgente.parent / "gateway.base").read_text(), cwd=sorgente)
     return json.loads((uscita / "bundle.json").read_text(encoding="utf-8"))
 
@@ -141,20 +142,14 @@ def gateway(banco: Banco, documento: dict) -> None:
             # Il modulo ha un solo indirizzo per titolare, ma qui convivono rotte HTTP (storiche) e HTTPS (v2).
             rotte = [tls if tls.get("upstream", {}).get("scheme") == "https" else storica
                      for storica, tls in zip(rotte, risolvi(documento, profilo(banco, True)))]
-        for rotta in rotte if privato else []:
-            if rotta.get("upstream", {}).get("upstream_host") == banco.nome("udp"):
-                # Per rotta, non per variabile NGINX: così le connessioni riusate non scambiano identità.
-                identita = "gateway-udp-" + rotta["labels"]["ouf-caller"]
-                rotta["upstream"]["tls"] = {"client_cert": leggi(banco, "tls", identita + ".pem"),
-                                            "client_key": leggi(banco, "tls", identita + ".key")}
         plugin = sorted({p for r in rotte for p in r["plugins"]})
         configurazione = {
-            "apisix": {"node_listen": [9080], "enable_admin": False,
+            "apisix": {"node_listen": [9080], "dns_resolver_valid": 5, "enable_admin": False,
                        "ssl": {"enable": True, "ssl_trusted_certificate": f"{TLS}/ca.pem",
                                "listen": [{"port": P_PRIVATA if privato else banco.porte["pubblica"]}]}},
             "plugins": plugin, "stream_plugins": [],
             "deployment": {"role": "data_plane", "role_data_plane": {"config_provider": "yaml"}},
-            "nginx_config": {"error_log_level": "warn", "envs": ["OIDC_SECRET", *CHIAVI_GATEWAY]}}
+            "nginx_config": {"worker_processes": 4, "error_log_level": "warn", "envs": ["OIDC_SECRET", *CHIAVI_GATEWAY]}}
         if privato:
             configurazione["nginx_config"]["http_server_location_configuration_snippet"] = "\n".join(tls_monte)
         certificato = {"id": nome, "cert": leggi(banco, "tls", nome + ".pem"), "key": leggi(banco, "tls", nome + ".key"),
@@ -181,19 +176,33 @@ def _ssl(banco: Banco, nome: str, identita: str) -> dict:
 
 
 def _diritti_di_authorization(banco: Banco) -> dict:
-    """Profilo v2: servizio esterno dei diritti. Profilo v3: Authorization interroga l'IAM e legge l'orologio del nodo."""
-    if not banco.diritti_locali:
-        return {"rights-ssl-bundle": "diritti", "rights-uri": f"https://{banco.nome('diritti')}:{P_DIRITTI}/v1/diritti"}
+    """Profilo M8 v3: Authorization interroga l'IAM e legge dal kernel la sincronizzazione dell'orologio."""
     return {"mode": "LOCAL", "clock-skew-ms": 2000, "local": {
         "tenant": banco.parametri["tenant"], "plan-client": "ouf-chatbot", "audience": banco.parametri["udienza"],
-        "operator-role": iam.RUOLO_REVOCA, "revoke-scope": "authorization.policy.admin", "probe": "file",
-        "sync-file": "/orologio/utc.json", "sync-max-age-ms": 5000, "freshness-ms": 10000, "keycloak": {
+        "operator-role": iam.RUOLO_REVOCA, "revoke-scope": "authorization.policy.admin", "probe": "kernel",
+        "freshness-ms": 10000, "keycloak": {
             "realm": banco.parametri["realm"], "token-uri": banco.emittente + "/protocol/openid-connect/token",
             "introspection-uri": banco.emittente + "/protocol/openid-connect/token/introspect",
             "users-uri": banco.emittente.replace("/realms/", "/admin/realms/") + "/users",
-            "client-id": "ouf-identita", "secret-file": f"{SEGRETI}/ouf-identita", "ssl-bundle": "diritti",
+            "client-id": "ouf-identita", "secret-file": f"{SEGRETI}/ouf-identita", "ssl-bundle": "authorization",
             "tenant-attribute": "tenant_id", "actor-attribute": "ouf_actor_type", "scopes-attribute": "ouf_scopes",
             "tenant-claim": "tenant_id", "timeout-ms": 2000, "max-bytes": 65536}}}
+
+
+def rotte_di_controllo(banco: Banco) -> dict:
+    """Comandi verso Ingestion e UDP: l'esempio del modulo con i valori dell'installazione, una voce modello per ogni CSV."""
+    documento = json.loads((banco.sorgente("onboarding") / "contracts/row-control-routes.example.json").read_text(encoding="utf-8"))
+    privata = f"https://{banco.nome('interno')}:{P_PRIVATA}"
+    for rotta in documento["routes"]:
+        servizio = rotta["producer"].lower()
+        rotta |= {c: privata + rotta[c][rotta[c].index("/api/"):] for c in ("url", "lookupUrl") if c in rotta}
+        rotta |= {"tenant": banco.parametri["tenant"], "clientId": "ouf-" + servizio,
+                  "sslBundle": {"onboarding": "ingresso", "authorization": "authorization"}[servizio],
+                  "tokenFile": f"{TOKEN}/{servizio}/csv/{rotta['scope']}"}
+        if "policyUntil" in rotta:
+            rotta |= {"gatewayCertificateSha256": "sha256:" + impronta(banco, "gateway-privato"),
+                      "policyUntil": f"{dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=60):%Y-%m-%dT%H:%M:%SZ}"}
+    return documento
 
 
 def onboarding(banco: Banco, voci: list) -> None:
@@ -205,7 +214,7 @@ def onboarding(banco: Banco, voci: list) -> None:
         "spring": {
             "datasource": {"url": f"jdbc:postgresql://{banco.nome('pg-onboarding')}:5432/onboarding", "username": "onboarding",
                            "password": password(banco, "pg-onboarding")},
-            "ssl": {"bundle": {"jks": {**_ssl(banco, "ingresso", "onboarding"), **_ssl(banco, "diritti", "authorization")}}},
+            "ssl": {"bundle": {"jks": {**_ssl(banco, "ingresso", "onboarding"), **_ssl(banco, "authorization", "authorization")}}},
             "security": {"oauth2": {"client": {
                 "registration": {"ouf-ths": {
                     "client-id": "ouf-authorization-ths", "client-secret": leggi(banco, "client", "ouf-authorization-ths"),
@@ -223,6 +232,7 @@ def onboarding(banco: Banco, voci: list) -> None:
                 "analysis-mandate": {
                     **_diritti_di_authorization(banco), "enabled": True, "installation": banco.parametri["installazione"], "issuer": banco.emittente,
                     "mcp-workload": "ouf-mcp-server", "ths-client": "ouf-authorization-ths",
+                    # M8 e il data plane hanno certificati diversi e due controlli separati.
                     "gateway-cert-sha256": impronta(banco, "m8")}},
             "workflow": {"ths": {"gateway-base-url": banco.pubblica}},
             "resolution": {"ths": {"gateway-base-url": banco.pubblica}},
@@ -234,9 +244,15 @@ def onboarding(banco: Banco, voci: list) -> None:
                             "access-key-file": f"{CHIAVI}/s3-accesso", "secret-key-file": f"{CHIAVI}/s3-segreto"},
                 "semantic": {"gateway-url": banco.pubblica, "token-file": f"{TOKEN}/onboarding-semantic"},
                 "preview": {"cursor-key-file": f"{CHIAVI}/cursori"},
+                "row-control": {
+                    "enabled": True, "routes-file": f"{GENERATI}/onboarding/rotte.json", "issuer": banco.emittente,
+                    "audience": udienza, "issuer-public-key": f"{GENERATI}/emittente.pem",
+                    "csv-gateway-cert-sha256": impronta(banco, "gateway-privato"),
+                    "periodic-gateway-sha256": "sha256:" + impronta(banco, "gateway-privato")},
                 "row-model": {
                     "enabled": True, "v2-enabled": True, "csv-schema-version": "banco-1", "csv-policy-version": "banco-1",
-                    "csv-eligible-from": "2026-01-01T00:00:00Z", "ingestion-readers": "ouf-ingestion", "udp-readers": "ouf-udp",
+                    "csv-environment": banco.parametri["installazione"],
+                    "csv-eligible-from": "2026-01-01T00:00:00Z", "ingestion-readers": CONTRATTI_CSV, "udp-readers": CONTRATTI_CSV,
                     "ingestion-client": "ouf-ingestion", "udp-client": "ouf-udp", "semantic-client": "ouf-semantic",
                     "workload-client": "ouf-onboarding", "workload-tenant": tenant,
                     "gateway-audience": udienza, "gateway-issuer": banco.emittente,
@@ -246,6 +262,7 @@ def onboarding(banco: Banco, voci: list) -> None:
                     "assess-url": f"{interno}/api/internal/v1/semantic/row-model/assess",
                     "terms-url": f"{interno}/api/internal/v1/semantic/row-model/terms",
                     "codelist-url": f"{interno}/api/internal/v1/semantic/row-model/codelist"}}}}
+    _json(banco.generati / "onboarding/rotte.json", rotte_di_controllo(banco))
     _json(banco.generati / "onboarding/application.yml", comune)
     _json(banco.generati / "onboarding-tls/application.yml", {**comune, "server": {
         **comune["server"], "port": P_TLS, "ssl": {"bundle": "ingresso", "client-auth": "want"}}})
@@ -255,12 +272,15 @@ def semantic(banco: Banco) -> None:
     udienza, mcp = banco.parametri["udienza"], "ouf-mcp-server"
     interno = f"https://{banco.nome('interno')}:{P_PRIVATA}/api/internal/v2/onboarding/row-model/"
     manifesto = hashlib.sha256((banco.parametri["ontopia"] / "manifest.json").read_bytes()).hexdigest()
-    # Catalogo dell'installazione appena nata: nessuna codifica locale pubblicata.
-    vuoto = {"publicationSetId": str(uuid.uuid5(uuid.NAMESPACE_URL, banco.emittente)), "valueMaps": [], "version": "1"}
-    canonico = json.dumps(vuoto, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+    # Appena nata, l'installazione non ha termini pubblicati: li aggiunge `banco.py catalogo`.
+    scelto = banco.generati / "semantic/pubblicato.json"
+    scelto = json.loads(scelto.read_text()) if scelto.exists() else {
+        "epoch": 1, "publicationSetId": str(uuid.uuid5(uuid.NAMESPACE_URL, banco.emittente))}
+    catalogo = {"publicationSetId": scelto["publicationSetId"], "valueMaps": [], "version": str(scelto["epoch"])}
+    canonico = json.dumps(catalogo, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
     _scrivi(banco.generati / "semantic/catalogo.json", canonico.decode())
     _json(banco.generati / "semantic/rilascio.json", {
-        "epoch": 1, "catalogHash": "sha256:" + hashlib.sha256(canonico).hexdigest(), "mirrorManifestSha256": manifesto})
+        "epoch": scelto["epoch"], "catalogHash": "sha256:" + hashlib.sha256(canonico).hexdigest(), "mirrorManifestSha256": manifesto})
     comune = {
         "spring": {"ssl": {"bundle": {"jks": _ssl(banco, "ingresso", "semantic")}}, "datasource": {"url": f"jdbc:postgresql://{banco.nome('pg-semantic')}:5432/semantic",
                                   "username": "semantic", "password": password(banco, "pg-semantic")}},
@@ -277,6 +297,7 @@ def semantic(banco: Banco) -> None:
                 "providers": {"source-policy": "MIRROR_ONLY", "ontopia-mirror": {
                     "enabled": True, "snapshot-directory": "/ontopia", "manifest-sha256": manifesto,
                     "provenance-base-url": "https://schema.gov.it"}},
+                "review-batch": {"enabled": True},
                 "row-model": {
                     "enabled": True, "v2-enabled": True, "remote-enabled": True, "csv-key-file": f"{CHIAVI}/csv-semantic",
                     "remote": {"tenant": banco.parametri["tenant"], "onboarding-client": "ouf-onboarding",
@@ -320,7 +341,8 @@ def ingestion(banco: Banco) -> None:
         "execution": {"enabled": True},
         "mapping-bundle": {
             "enabled": True, "controls-enabled": True, "directory": "/stato/giornale", "authority-directory": "/stato/autorita",
-            "token-directory": f"{TOKEN}/ingestion/csv", "client-certificate-sha256": sha("ingestion"),
+            "token-directory": f"{TOKEN}/ingestion/api", "csv-token-directory": f"{TOKEN}/ingestion/csv",
+            "exchange-gateway-url": f"https://{banco.nome('scambio')}:{P_PRIVATA}", "client-certificate-sha256": sha("ingestion"),
             "gateway-certificate-sha256": sha("gateway-privato"), "ingestion-reader": "ouf-ingestion", "udp-reader": "ouf-udp",
             "onboarding-client": "ouf-onboarding", "authorization-client": "ouf-authorization",
             "onboarding-decision-path": "/api/internal/v1/onboarding/ingestion-decision",
@@ -328,8 +350,6 @@ def ingestion(banco: Banco) -> None:
 
 
 def udp(banco: Banco) -> None:
-    pin = {f"periodic-{c}-certificate-sha256": "sha256:" + impronta(banco, "gateway-udp-" + c)
-           for c in ("onboarding", "authorization", "ingestion")}
     # Come da LOT_QUALIFICATION.md: le tabelle dei lotti stanno in una seconda cartella, da attivare in installazione.
     base = {**_base(banco, "udp"), "flyway": {"locations": "classpath:db/migration,classpath:db/lot"}}
     _due_ingressi(banco, "udp", {"spring": base, "ouf": {"udp": {
@@ -340,9 +360,11 @@ def udp(banco: Banco) -> None:
         "search": {"tenant-id": banco.parametri["tenant"], "issuer": banco.emittente, "audience": banco.parametri["udienza"],
                    "workload": "ouf-mcp-server", "owner-key-file": f"{CHIAVI}/titolare-udp"}}}}, {
         "execution": {"enabled": True, "gateway-url": f"https://{banco.nome('interno')}:{P_PRIVATA}",
-                      "token-file": f"{TOKEN}/udp/csv/ouf.onboarding.configuration.read"},
+                      "token-file": f"{TOKEN}/udp/csv/ouf.onboarding.configuration.read",
+                      "csv-token-directory": f"{TOKEN}/udp/csv",
+                      "gateway-certificate-sha256": "sha256:" + impronta(banco, "gateway-privato")},
         "mapping-reader": "ouf-udp", "onboarding-workload": "ouf-onboarding", "authorization-workload": "ouf-authorization",
-        "ingestion-workload": "ouf-ingestion", "deferred-visibility": {"enabled": True, **pin},
+        "ingestion-workload": "ouf-ingestion", "deferred-visibility": {"enabled": True},
         "materialization-recovery": {"enabled": True}})
 
 
@@ -376,10 +398,9 @@ def mcp(banco: Banco) -> None:
 
 def m8(banco: Banco) -> None:
     tls = lambda nome: {"caFile": f"{TLS}/ca.pem", "certFile": f"{TLS}/{nome}.pem", "keyFile": f"{TLS}/{nome}.key"}
-    orologio = {"localClock": {"mode": "linux-adjtimex", "maxErrorMs": 1000}} if banco.diritti_locali else {
-        "rights": {"url": f"https://{banco.nome('diritti')}:{P_DIRITTI}/v1/diritti", **tls("m8")}}
     _json(banco.generati / "m8.json", {
-        "contract": MANDATO_V3 if banco.diritti_locali else "ouf.analysis.batch.installation.v2", **orologio, "installationId": banco.parametri["installazione"],
+        "contract": MANDATO_V3, "localClock": {"mode": "linux-adjtimex", "maxErrorMs": 1000},
+        "installationId": banco.parametri["installazione"],
         "issuer": banco.emittente, "audience": banco.parametri["udienza"], "workload": "ouf-mcp-server",
         "authorization": {"url": f"https://{banco.nome('onboarding')}:{P_TLS}", **tls("m8")},
         "mcpState": {"url": f"https://{banco.nome('mcp')}:{P_STATO}/internal/analysis-batch/v1/state", **tls("m8")},
@@ -396,7 +417,6 @@ def credenziali(banco: Banco, risorse: list) -> None:
     _json(banco.generati / "credenziali.json", {
         "token": banco.emittente + "/protocol/openid-connect/token", "cartella": TOKEN, "segreti": SEGRETI, "voci": [
             {"file": "semantic-policy", "client": "ouf-semantic", "scope": "authorization.bundle.read"},
-            {"file": "diritti-policy", "client": "ouf-diritti", "scope": "authorization.bundle.read"},
             {"file": "onboarding-oggetti", "client": "ouf-onboarding", "scope": "ouf.internal.object-storage.read"},
             {"file": "onboarding-semantic", "client": "ouf-onboarding", "scope": "ouf.semantic.read"},
             {"file": "onboarding-catalogo", "client": "ouf-onboarding", "scope": "ouf.semantic.row-model.read"},
@@ -406,21 +426,6 @@ def credenziali(banco: Banco, risorse: list) -> None:
             # `<workload>/api`, con un token per fonte: il banco non ha fonti API e non lo crea.
             *({"file": f"{c.removeprefix('ouf-')}/csv/{s}", "client": c, "scope": s}
               for c in catalogo.WORKLOAD_CSV for s in catalogo.scope_csv(risorse, c))]})
-
-
-def diritti(banco: Banco) -> None:
-    manifesto = json.loads((banco.sorgente("mcp") / "internal/manifest/capabilities.json").read_text(encoding="utf-8"))
-    operazioni = ["semantic.search.batch", "semantic.discovery.request", "semantic.discovery.status",
-                  "semantic.discovery.candidates"]  # AnalysisMandate.OPERATIONS
-    tabella = [*operazioni, "semantic.discovery.row-classes", "semantic.discovery.assess"]
-    _json(banco.generati / "diritti.json", {
-        "porta": P_DIRITTI, "orologio": banco.pubblica + "/.well-known/oauth-protected-resource", "installazione": banco.parametri["installazione"], "emittente": banco.emittente,
-        "token": banco.emittente + "/protocol/openid-connect/token", "acr": "1",
-        "amministrazione": banco.emittente.replace("/realms/", "/admin/realms/"),
-        "policy": f"http://{banco.nome('onboarding-http')}:{P_HTTP}/api/internal/v1/authorization/policy-bundle/active",
-        "operazioni": operazioni, "operazioniTabella": tabella,
-        "capability": {c["toolName"]: [c["requiredAuthorizationCapability"], c["operationClass"]]
-                       for c in manifesto["capabilities"] if c.get("toolName") in tabella}})
 
 
 def strumenti(banco: Banco) -> None:
@@ -464,6 +469,5 @@ def tutto(banco: Banco) -> None:
     mcp(banco)
     m8(banco)
     credenziali(banco, documento["resources"])
-    diritti(banco)
     strumenti(banco)
     compose(banco)

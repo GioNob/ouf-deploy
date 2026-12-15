@@ -12,6 +12,7 @@ from config import Banco
 
 AVVIO = [("authorization.policy.admin", "EXECUTE", "HUMAN"), ("authorization.bundle.read", "READ", "SERVICE")]
 TRASPORTO = "mcp.connect"
+RECUPERO = "mcp.attempt.recover"  # chiesto dalla manutenzione di MCP per la ripresa generica
 # Permessi dei workload fuori dalle rotte private; quelli delle rotte private si leggono dal Gateway (`scope_privati`).
 SERVIZI = {
     "ouf-mcp-server": ["authorization.bundle.read"],
@@ -20,7 +21,6 @@ SERVIZI = {
     "ouf-authorization": [],
     "ouf-ingestion": ["authorization.bundle.read"],
     "ouf-udp": ["authorization.bundle.read"],
-    "ouf-diritti": ["authorization.bundle.read"],
 }
 # Separazione fra chi propone, chi rivede la semantica e chi amministra i permessi.
 AMMINISTRAZIONE = {"authorization.policy.admin"}
@@ -72,12 +72,21 @@ def _scope_rotte(risorse: list) -> dict:
     return esito
 
 
-# Concesse solo dalla regola THS delle bozze CSV (D-147), mai dai permessi iniziali.
-DELLA_REGOLA = {"ouf.semantic.row-model.assess", "ouf.onboarding.row-model.pin.read", "ouf.onboarding.row-model.evidence.read",
-                "ouf.onboarding.row-model.attest"}
+# Concesse ai servizi solo dalle due regole THS dei CSV, mai dai permessi iniziali: così la prova dimostra le regole.
+DELLE_BOZZE = {"ouf.semantic.row-model.assess", "ouf.onboarding.row-model.pin.read", "ouf.onboarding.row-model.evidence.read",
+               "ouf.onboarding.row-model.attest"}  # csv-draft-v2 (D-147)
+DELL_ESECUZIONE = {  # csv-execution-v2 (convenzione 48)
+    "ouf.ingestion.lot-preflight.write", "ouf.ingestion.mapping.check", "ouf.ingestion.onboarding.decisions.write",
+    "ouf.ingestion.onboarding.withdrawals.write", "ouf.udp.mapping.check", "ouf.udp.onboarding.decisions.write",
+    "ouf.udp.onboarding.withdrawals.write", "ouf.udp.lot.onboarding.install", "ouf.udp.lot.onboarding.installed.read",
+    "ouf.udp.lot.onboarding.head.read", "ouf.ingestion.authorization.decisions.write", "ouf.udp.authorization.decisions.write",
+    "ouf.udp.lot.authorization.installed.read", "ouf.udp.lot.authorization.head.read", "ouf.onboarding.configuration.read",
+    "ouf.onboarding.lot-candidate.read", "ouf.onboarding.lot-run.read", "ouf.object-storage.content.read",
+    "ouf.onboarding.mapping-evidence.read", "ouf.onboarding.lot-outcome.write", "ouf.onboarding.lot-grant.request",
+    "ouf.onboarding.ingestion-decision.read", "ouf.authorization.ingestion-decision.read"}
+DELLE_REGOLE = DELLE_BOZZE | DELL_ESECUZIONE
 WORKLOAD_CSV = ("ouf-onboarding", "ouf-authorization", "ouf-ingestion", "ouf-udp")
-# Convenzione 48, in attesa di decisione: l'identità è pronta, il permesso nascerà dalla regola THS `csv-execution-v2`.
-CONFERME_CSV = {"ouf-ingestion": ["ouf.onboarding.lot-candidate.read"], "ouf-udp": ["ouf.onboarding.lot-run.read"]}
+LETTURA_FILE = "ouf.internal.object-storage.read"  # rotta storica, senza l'etichetta del chiamante
 
 
 def scope_privati(risorse: list, client: str) -> list[str]:
@@ -88,14 +97,14 @@ def scope_privati(risorse: list, client: str) -> list[str]:
 
 
 def scope_csv(risorse: list, client: str) -> list[str]:
-    """Scope del ramo CSV dopo la conferma: le rotte private più le due conferme della convenzione 48."""
-    return sorted({*scope_privati(risorse, client), *CONFERME_CSV.get(client, ())})
+    """Scope del ramo CSV: le rotte private del workload e, per Ingestion, la lettura del file originale."""
+    return sorted({*scope_privati(risorse, client), *([LETTURA_FILE] if client == "ouf-ingestion" else [])})
 
 
 def servizi(risorse: list, voci: list) -> dict[str, list[str]]:
     """Capability concesse a ogni workload."""
     per_scope = {v["descriptor"]["requiredScope"]: v["descriptor"]["capabilityId"] for v in voci}
-    return {client: sorted({*elenco, *(per_scope[s] for s in scope_privati(risorse, client))} - DELLA_REGOLA)
+    return {client: sorted({*elenco, *({per_scope[s] for s in scope_privati(risorse, client)} - DELLE_REGOLE)})
             for client, elenco in SERVIZI.items()}
 
 

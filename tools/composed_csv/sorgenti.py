@@ -31,11 +31,11 @@ def _git(origine: Path, *argomenti: str) -> bytes:
                           capture_output=True).stdout
 
 
-def copia(banco: Banco, modulo: str) -> str:
-    """Copia il modulo in <dati>/sorgenti/<modulo> e ne restituisce l'impronta."""
+def copia(banco: Banco, modulo: str, cartella: str = "sorgenti") -> str:
+    """Copia il modulo in <dati>/<cartella>/<modulo> e ne restituisce l'impronta."""
     origine = banco.moduli[modulo]["sorgente"]
     rif = banco.moduli[modulo]["rif"]
-    destinazione = banco.dati / "sorgenti" / modulo
+    destinazione = banco.dati / cartella / modulo
     if destinazione.exists():
         shutil.rmtree(destinazione)
     destinazione.mkdir(parents=True)
@@ -61,6 +61,15 @@ def copia(banco: Banco, modulo: str) -> str:
         impronta.update(archivio)
         with tarfile.open(fileobj=io.BytesIO(archivio)) as tar:
             tar.extractall(destinazione, filter="data")
+    # Le correzioni valgono per la versione di banco.json: una versione scelta con --rif si prova com'è.
+    correzioni = [] if banco.moduli[modulo].get("intatto") else sorted((banco.dati / "correzioni" / modulo).glob("*.patch"))
+    for correzione in correzioni:
+        # Dichiarate in difetti-banco.md: superano un difetto nella sola copia, in attesa della correzione nel modulo.
+        esito = subprocess.run(["git", "apply", "--verbose", str(correzione)], cwd=destinazione, capture_output=True, text=True)
+        if esito.returncode or "Skipped" in esito.stderr:
+            raise SystemExit(f"{modulo}: {correzione.name} non si applica più: {esito.stderr[-400:]}")
+        impronta.update(correzione.read_bytes())
+        print(f"{modulo}: corretto nella copia con {correzione.name}", flush=True)
     base = impronta.hexdigest()[:40] if rif == "copia" else _git(origine, "rev-parse", "HEAD" if rif == "lavoro" else rif).decode().strip()
     (destinazione.parent / f"{modulo}.base").write_text(base)
     return impronta.hexdigest()[:16]

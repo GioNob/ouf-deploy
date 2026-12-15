@@ -53,8 +53,8 @@ def emittente():
     print("chiave pubblica dell'emittente scritta")
 
 
-# Concessioni compilate dalla regola delle bozze CSV (D-147): si cambiano solo con la conferma nella THS.
-_DELLA_REGOLA = "csv-draft-v2:"
+# Concessioni compilate dalle due regole dei CSV: si cambiano solo con la conferma nella THS.
+_DELLE_REGOLE = ("csv-draft-v2:", "csv-execution-v2:")
 
 
 def _sostanza(bundle):
@@ -63,7 +63,7 @@ def _sostanza(bundle):
     livelli = lambda g: tuple((g.get("constraints") or {}).get("allowedDetailLevels") or ())
     return descrittori, sorted((g["capabilityId"], g.get("subjectId") or "", g.get("servicePrincipalId") or "", livelli(g))
                                for g in bundle["grants"]
-                               if not g["grantId"].startswith(_DELLA_REGOLA))
+                               if not g["grantId"].startswith(_DELLE_REGOLE))
 
 
 def permessi():
@@ -95,7 +95,7 @@ def permessi():
             print("permessi già pubblicati, versione", attivo["version"])
             return
         atteso["version"] = attivo["version"] + 1
-        atteso["grants"] += [g for g in attivo["grants"] if g["grantId"].startswith(_DELLA_REGOLA)]
+        atteso["grants"] += [g for g in attivo["grants"] if g["grantId"].startswith(_DELLE_REGOLE)]
     for voce in documento["capability"]:
         stato, testo = invia("/capabilities", voce)
         if stato not in (200, 201, 409):
