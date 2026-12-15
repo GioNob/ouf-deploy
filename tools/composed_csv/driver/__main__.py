@@ -1,0 +1,51 @@
+"""Un processo per CSV. stdout è riservato al canale JSONL."""
+import argparse
+import json
+import sys
+from contextlib import nullcontext
+from pathlib import Path
+
+from .common import Divergence, config, parse, require
+from .decisions import Decisions
+from .evidence import Report
+from .review_flow import run
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("config", type=Path)
+    parser.add_argument("csv", type=Path)
+    parser.add_argument("feedback", type=Path)
+    parser.add_argument("report", type=Path)
+    parser.add_argument("--oracle", type=Path, help="default <csv>.oracle.json")
+    parser.add_argument("--outcome", type=Path, help="outcome del lotto per la verifica indipendente")
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument("--registry", type=Path)
+    group.add_argument("--external", action="store_true")
+    args = parser.parse_args()
+    with args.report.open("x", encoding="utf-8") as output:
+        result = {"mode": "external" if args.external else "registry"}
+        try:
+            cfg = config(args.config)
+            result["model"] = cfg["model"]
+            require(args.csv.suffix.lower() == ".csv", "estensione non valida")
+            with args.csv.open("rb") as stream:
+                raw = stream.read(cfg["limits"]["csvBytes"] + 1)
+            notes = parse(args.feedback.read_bytes())
+            with (args.registry.open("rb") if args.registry else nullcontext(sys.stdin.buffer.raw)) as reader:
+                decisions = Decisions(reader, sys.stdout.buffer if args.external else None)
+                oracle = parse((args.oracle or args.csv.with_suffix(".oracle.json")).read_bytes())
+                steps = run(cfg, args.csv.name, raw, decisions, notes, oracle=oracle, outcome_file=args.outcome)
+        except (OSError, ValueError, KeyError, TypeError, RecursionError, Divergence):
+            report = Report()
+            report.finish("ERROR", "input o configurazione non validi")
+            steps = report.steps
+        result["steps"] = steps
+        json.dump(result, output, ensure_ascii=False, indent=2)
+    if any(s["outcome"] == "BLOCKED" for s in steps):
+        return 2
+    return 0 if all(s["outcome"] == "PASS" for s in steps) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

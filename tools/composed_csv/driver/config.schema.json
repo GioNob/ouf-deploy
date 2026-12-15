@@ -1,0 +1,110 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "gateway",
+    "caFile",
+    "bearerFile",
+    "reviewCookieFile",
+    "upload",
+    "limits",
+    "model"
+  ],
+  "properties": {
+    "gateway": {
+      "type": "string",
+      "minLength": 1
+    },
+    "caFile": {
+      "type": "string",
+      "minLength": 1
+    },
+    "bearerFile": {
+      "type": "string",
+      "minLength": 1
+    },
+    "reviewCookieFile": {
+      "type": "string",
+      "minLength": 1
+    },
+    "model": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_./:-]{1,100}$",
+      "minLength": 1
+    },
+    "upload": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "pickerCookieFile"
+          ],
+          "properties": {
+            "pickerCookieFile": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "fileId",
+            "downloadUrlFile"
+          ],
+          "properties": {
+            "fileId": {
+              "type": "string",
+              "pattern": "^file_[A-Za-z0-9_-]{1,128}$"
+            },
+            "downloadUrlFile": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        }
+      ]
+    },
+    "limits": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "requests",
+        "seconds",
+        "timeout",
+        "responseBytes",
+        "csvBytes",
+        "lineBytes"
+      ],
+      "properties": {
+        "requests": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "seconds": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "timeout": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "responseBytes": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "csvBytes": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "lineBytes": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    }
+  }
+}
