@@ -157,6 +157,14 @@ D144_SOURCE_PATHS = frozenset({
     "tools/semantic_application_cutover/gated_creation_plan.py",
 })
 
+# D-146, task 104 (review-gpt-104-c APPROVATO): the configuration release for R3 47 moves
+# the reviewed baseline of these files to the approved head.
+D146_SOURCE_REFERENCE = "984fecfaa3c0fb5a069a4c1778c9c0c9bc31d510"
+D146_SOURCE_PATHS = frozenset({
+    "tools/privileged_executor/pipeline.py",
+    "tools/privileged_executor/semantic.py",
+})
+
 
 def installer_plan(root, profile, fail_read=0):
     # Supply private, root-owned metadata for the temporary profile on unprivileged hosts.
@@ -771,6 +779,7 @@ class NoDeltaParity(unittest.TestCase):
         references.update(dict.fromkeys(INSTALLER_09_SOURCE_PATHS, INSTALLER_09_SOURCE_REFERENCE))
         references.update(dict.fromkeys(A2_JOINT_SOURCE_PATHS, A2_JOINT_SOURCE_REFERENCE))
         references.update(dict.fromkeys(D144_SOURCE_PATHS, D144_SOURCE_REFERENCE))
+        references.update(dict.fromkeys(D146_SOURCE_PATHS, D146_SOURCE_REFERENCE))
         paths.update(references)
         checks = {(path, references.get(path, T2_SOURCE_REFERENCE)) for path in paths}
         for path, reference in sorted(checks):
