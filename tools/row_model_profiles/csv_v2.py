@@ -4,6 +4,8 @@ from datetime import datetime, timezone
 import re
 from urllib.parse import urlsplit
 
+from tools.analysis_mandate_deploy import local
+from tools.analysis_mandate_deploy.profile import AUTH_PREFIX
 from tools.module_release.frame_spec import SpecHeld, directory_mount, disjoint, path
 
 from . import H, ROOT, load
@@ -62,8 +64,10 @@ def upload_network(value, synthetic):
     return "true"
 
 
-def references(values, synthetic):
-    keys = "tenant issuer oidc audience installation thsClient ths publicGateway host exchange batch rights listen manifest picker upload"
+def references(values, synthetic, *, use_local=False):
+    keys = "tenant issuer oidc audience installation thsClient ths publicGateway host exchange batch listen manifest picker upload"
+    if not use_local:
+        keys += " rights"
     keys += " onboardingBundle authorizationBundle csvEnvironment csvPartition semanticOrigin"
     peers = "ingestionPeer csvGatewayPeer udpGatewayPeer stateLeaf authorizationPeer onboardingPeer relayLeaf".split()
     leaves = [role + "Leaf" for role in ROLES]
@@ -319,7 +323,7 @@ def credential_files(export, matrix):
     # Private keys and client secrets have a dedicated purpose, not an OAuth scope.
     for module, fields in props.items():
         for key in sorted(fields):
-            if key.endswith(("_KEY_FILE", "_SECRET_FILE", ".key-file")):
+            if key.endswith(("_KEY_FILE", "_SECRET_FILE", ".key-file", ".secret-file")):
                 bind(fields[key], (module, key), key)
 
 
@@ -328,15 +332,52 @@ def changes(before, after):
             for key in sorted(before.keys() | after.keys()) if before.get(key) != after.get(key)]
 
 
+def installation_options(export, modules, refs, use_local):
+    # Only the freshly loaded contract changes. Require independent observations
+    # for both ends of each optional channel.
+    if export.get("liveCatalog", False):
+        modules["semantic"]["ouf.semantic.row-model.live-catalog"] = ("switch", "true")
+        modules["mcp"]["OUF_ANALYSIS_CSV_MISSING_TERMS_ENABLED"] = ("switch", "true")
+    if not use_local:
+        return
+    modules["gateway"].update({
+        "--analysis-batch-contract": ("activate", local.V3),
+        "contract": ("activate", local.V3),
+        "localClock.mode": ("activate", local.CLOCK["mode"]),
+        "localClock.maxErrorMs": ("activate", str(local.CLOCK["maxErrorMs"])),
+    })
+    bindings = modules["onboarding"]
+    for key in local.EXTERNAL:
+        del bindings[AUTH_PREFIX + key]
+    bindings[AUTH_PREFIX + "mode"] = ("activate", "LOCAL")
+    auth = export["properties"]["onboarding"]
+    check(type(auth) is dict, "onboarding")
+    fields = local.REQUIRED | {key for key in local.OPTIONAL if AUTH_PREFIX + key in auth}
+    settings = {key: auth.get(AUTH_PREFIX + key) for key in fields}
+    try:
+        local.validate(settings, issuer=refs["issuer"], workload=refs["mcp"], ths=refs["thsClient"],
+                       installation=refs["installation"], server_bundle=auth.get("server.ssl.bundle"))
+    except ValueError as exc:
+        raise Mismatch(AUTH_PREFIX + str(exc)) from None
+    check(settings["local.tenant"] == refs["tenant"], AUTH_PREFIX + "local.tenant")
+    for key in sorted(fields):
+        bindings[AUTH_PREFIX + key] = ("activate", "validatedLocal")
+
+
 def prepare(export, *, now=None, synthetic=False):
     """Produce property deltas. Only pre_apply can admit a phase."""
     profile = load(PROFILE)
     check(H(profile) == PIN, "profile")
-    closed(export, ("contract owners properties before directories routes delegatedScopes scopes "
-                    "identities credentials grantCapabilities rowControlRoutes").split(), "export")
+    check(type(export) is dict, "export")
+    keys = ("contract owners properties before directories routes delegatedScopes scopes "
+            "identities credentials grantCapabilities rowControlRoutes").split()
+    closed(export, keys + [k for k in ("mandateMode", "liveCatalog") if k in export], "export")
+    check(export.get("mandateMode", "EXTERNAL") in ("EXTERNAL", "LOCAL"), "mandateMode")
+    check(type(export.get("liveCatalog", False)) is bool, "liveCatalog")
+    use_local = export.get("mandateMode") == "LOCAL"
     check(export["contract"] == profile["contract"], "contract")
     matrix = profile["routes"]
-    refs = references(export["owners"], synthetic)
+    refs = references(export["owners"], synthetic, use_local=use_local)
     for endpoint in ("picker", "upload"):
         check(urlsplit(refs[endpoint]).path == matrix[endpoint][3], "owners." + endpoint)
     routes(profile, export["routes"], export["delegatedScopes"], export["scopes"], refs)
@@ -351,6 +392,7 @@ def prepare(export, *, now=None, synthetic=False):
     modules = profile["modules"]
     closed(export["properties"], modules, "properties")
     closed(export["before"], modules, "before")
+    installation_options(export, modules, refs, use_local)
     result = {}
     now = now or datetime.now(timezone.utc)
     for module, bindings in modules.items():
@@ -363,7 +405,8 @@ def prepare(export, *, now=None, synthetic=False):
         off = {}
         for key, (stage, rule) in bindings.items():
             value = target[key]
-            validate_value(key, value, rule, refs, matrix, now, synthetic)
+            if rule != "validatedLocal":
+                validate_value(key, value, rule, refs, matrix, now, synthetic)
             if stage == "inherit":
                 check(old.get(key) == value, key)
                 off[key] = value
@@ -383,8 +426,8 @@ def prepare(export, *, now=None, synthetic=False):
         if rule == "envName" and key != "gateway.delegationKeyEnv":
             check(gateway[key] != delegation, key)
     onboarding = export["properties"]["onboarding"]
-    check(onboarding["server.ssl.bundle"] != onboarding["ouf.authorization.analysis-mandate.rights-ssl-bundle"],
-          "server.ssl.bundle")
+    if not use_local:
+        check(onboarding["server.ssl.bundle"] != onboarding[AUTH_PREFIX + "rights-ssl-bundle"], "server.ssl.bundle")
     # Public pre-practice reads and API controls have their own credentials.
     csv_scopes = {role: sorted({row[4] for key, row in matrix.items()
                                if role in row[0].split("-or-") and key not in profile["apiOnly"]
@@ -428,12 +471,15 @@ def offline(args):
 
 def gateway_delivery(rows):
     # The listener consumes JSON. Build/CI switches remain textual.
-    def native(value):
+    def native(key, value):
+        if key == "localClock.maxErrorMs":
+            check(value in (None, str(local.CLOCK["maxErrorMs"])), key)
+            return None if value is None else int(value)
         check(value in (None, "true", "false"), "gateway.listener")
         return None if value is None else value == "true"
 
-    return [dict(row, before=native(row["before"]), after=native(row["after"]))
-            if row["name"] in LISTENER else row for row in rows]
+    return [dict(row, before=native(row["name"], row["before"]), after=native(row["name"], row["after"]))
+            if row["name"] in LISTENER or row["name"] == "localClock.maxErrorMs" else row for row in rows]
 
 
 def environment(key):

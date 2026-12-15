@@ -17,7 +17,7 @@ from .authority_inventory import (
 )
 from .pki import private_path
 from .profile import CONTRACT as PROFILE_CONTRACT, NAMES
-from .signing import validate_references
+from .local import validate_references
 
 
 PLAN = "ouf.deploy.analysis-mandate.activation-plan.v1"
@@ -168,7 +168,7 @@ def context(plan_path, approval_path, profile_path, *, closing=False):
 def source_pin():
     root = Path(__file__).parent
     files = ("authority_absence.py", "authority_inventory.py", "authority_routes.py", "startup_references.py", "approval.py",
-             "pki.py", "profile.py", "signing.py")
+             "pki.py", "profile.py", "signing.py", "local.py")
     return digest([sha(read(root / filename)) for filename in files])
 
 

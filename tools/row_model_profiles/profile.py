@@ -259,6 +259,9 @@ def csv_delivery(export, phase, proposed, *, now=None):
         if module == "mcp":
             for key in csv_v2.PRIVATE:
                 projected.setdefault(key, None)
+        if module == "onboarding" and export.get("mandateMode") == "LOCAL":
+            for key in sorted(csv_v2.local.EXTERNAL | csv_v2.local.OPTIONAL):
+                projected.setdefault(csv_v2.environment(csv_v2.AUTH_PREFIX + key), None)
         proof = {"phase": phase, "export": H(export), "module": module, "expected": projected,
                  "delta": release_digest(delta), "retained": [] if rows else directories}
         # A repeat from the off baseline is a proof only. No configuration
