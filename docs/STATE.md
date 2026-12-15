@@ -1,10 +1,5 @@
 # Stato corrente OUF
 
-15 dicembre 2026 · Task 113-e. L’[autista CSV](../tools/composed_csv/driver/README.md)
-segue le continuazioni MCP e verifica identità, decisioni THS, rettifica
-e lotto sui dati osservati. Le sei sequenze della review 113-d sono
-coperte da prove offline. Resta da eseguire il giro sul banco composto.
-
 15 dicembre 2026 · Task 94-c. L'[impronta v5 di D-144](design/SEMANTIC_ROW_MODEL_SWITCHES.md#materiali-e-credenziali-runtime-task-94)
 conserva i byte della configurazione e verifica le credenziali opache
 tramite struttura e metadati stabili, anche sul CID entrante. Gli URL
