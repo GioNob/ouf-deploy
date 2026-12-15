@@ -1,0 +1,36 @@
+--- a/scripts/predecessor-return/images.py
++++ b/scripts/predecessor-return/images.py
+@@ -38,5 +38,5 @@
+     require(re.fullmatch(r"sha256:[a-f0-9]{64}", image) and re.fullmatch(r"[a-f0-9]{40}", revision),
+             "Invalid candidate or predecessor identity")
+-    role = "predecessor" if predecessor else "candidate"
++    role = "predecessor" if predecessor else ("baseline" if directory.name == "baseline" else "candidate")
+     facts = json.loads((directory.parent / (role + ".json")).read_text())
+     expected = {
+--- a/scripts/predecessor-return/images.py
++++ b/scripts/predecessor-return/images.py
+@@ -55,5 +55,5 @@
+     subprocess.run(["docker", "load", "-i", archive], check=True, stdout=sys.stderr)
+     # Resolve only the IDs proven by the ZIP, never a mutable tag.
+-    for ident in (facts["deployedManifestDigest"], facts["imageId"]):
++    for ident in ((facts["runtimeImageId"],) if "runtimeImageId" in facts else (facts["deployedManifestDigest"], facts["imageId"])):
+         found = subprocess.run(["docker", "image", "inspect", "--format", "{{.Id}}", ident],
+                                capture_output=True, text=True)
+--- a/scripts/predecessor-return/scenario.mjs
++++ b/scripts/predecessor-return/scenario.mjs
+@@ -392,5 +392,5 @@
+ evidence.checks.readiness = 'UP';
+ evidence.checks.replays = {};
+-if (!legacy && process.env.D080_STEP === '88b') await replay('seed');
++if (!legacy && process.env.D080_STEP === 'pair') await replay('seed');
+ if (phase === 'candidate' || phase === 'return') await replay('baseline');
+ if (phase === 'return') await replay('candidate');
+--- a/scripts/predecessor-return/SwitchWrites.java
++++ b/scripts/predecessor-return/SwitchWrites.java
+@@ -49,5 +49,5 @@
+         csv.append(paused, paused.cursor(), 1, "synthetic-page".getBytes(UTF_8));
+         csv.pause(paused, Duration.ofHours(5));
+-        csv.discard(csv.open("revoked", "snapshot"), "BLOCKED");
++        csv.block(csv.open("revoked", "snapshot"));
+         var generation = db.queryForObject(
+             "select generation from ouf_sem.row_model_catalog_outbox where epoch=1", String.class);

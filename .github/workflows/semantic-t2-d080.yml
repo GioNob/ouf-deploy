@@ -8,7 +8,7 @@ on:
         required: true
         default: '75'
         type: choice
-        options: ['75', '81', '85', '88a', '88b']
+        options: ['75', '81', '85', '88a', '88b', 'pair']
       candidate_commit:
         description: Approved Semantic T2 source commit (full SHA)
         required: true
@@ -26,7 +26,7 @@ on:
         required: true
         type: string
       candidate_image_id:
-        description: Approved Docker config ID (sha256:... or auto for 85, 88a or 88b)
+        description: Docker config ID published as imageId in the ZIP (required for pair, auto allowed for 85, 88a or 88b)
         required: true
         type: string
       rebuild_expired:
@@ -92,6 +92,9 @@ jobs:
           fi
           if [[ "${{ steps.profile.outputs.frames }}" == true ]]; then
             cp tests/fixtures/semantic-d080-v{32,33}/* semantic-fixture/scripts/predecessor-return/
+            if [[ "$D080_PREDECESSOR_PR" == pair ]]; then
+              git -C semantic-fixture apply "$PWD/patches/semantic-t2-d080-pair.patch"
+            fi
             node --check semantic-fixture/scripts/predecessor-return/drain.mjs
             for script in frames switch row-model; do
               bash -n "semantic-fixture/scripts/predecessor-return/$script.sh"
@@ -125,11 +128,18 @@ jobs:
           node_id="$(docker image inspect --format '{{.Id}}' "${support[1]}")"
           export D144_SOURCE="$PWD/tools/semantic_discovery_digest/DiscoveryDigest.java"
           export D144_TOOLS="$PWD/tools"
+          export D144_SOURCE_JAR="$RUNNER_TEMP/source-discovery-digest.jar"
+          export D080_MATERIALS=missing
           export D144_JAR="$RUNNER_TEMP/discovery-digest.jar"
           export D080_TRACE_DIR="$RUNNER_TEMP/semantic-d080-trace"
           mkdir "$D080_TRACE_DIR"
           export D080_SLOT_SQL="$PWD/${{ steps.profile.outputs.slot }}"
           (cd semantic-fixture && bash scripts/predecessor-return/run.sh --offline "$postgres_id" "$node_id")
+          if [[ "$D080_PREDECESSOR_PR" == pair ]]; then
+            mkdir "$D080_TRACE_DIR/corrupt"
+            (cd semantic-fixture && D080_TRACE_DIR="$D080_TRACE_DIR/corrupt" D080_MATERIALS=corrupt \
+              bash scripts/predecessor-return/run.sh --offline "$postgres_id" "$node_id")
+          fi
           if [[ -n "$D080_URGENT_SECONDS" ]]; then
             mkdir "$D080_TRACE_DIR/urgent"
             (cd semantic-fixture && D080_TRACE_DIR="$D080_TRACE_DIR/urgent" D080_URGENT=true \
@@ -141,6 +151,16 @@ jobs:
       - name: Verify isolated Java digest against the same Semantic HTTP observations
         if: steps.profile.outputs.frames == 'true'
         run: |
+          if [[ "$D080_PREDECESSOR_PR" == pair ]]; then
+            cp "$RUNNER_TEMP/discovery-digest.jar" d080-evidence/target-discovery-digest.jar
+            cp "$RUNNER_TEMP/source-discovery-digest.jar" d080-evidence/
+            for side in source target; do
+              pin="$(sha256sum "d080-evidence/$side-discovery-digest.jar" | cut -d' ' -f1)"
+              jq -e --arg pin "$pin" --arg side "$side" \
+                '.imageChange[$side].harnessSha256 == $pin' d080-evidence/semantic-t2-d080.json
+            done
+            exit 0
+          fi
           cp "$RUNNER_TEMP/discovery-digest.jar" d080-evidence/
           pin="$(sha256sum d080-evidence/discovery-digest.jar | cut -d' ' -f1)"
           jq -e --arg pin "$pin" --arg expected "52e4c639b60f0647e15aab7d0fab260274e8c872ac8d4462026ab776e04d68bd" '

@@ -1,5 +1,94 @@
 # Rilascio applicativo Semantic T2 da una testa R3
 
+## Opzione B con cambio immagine
+
+Solo preparazione offline, subordinata a decisione umana. Senza
+`rowModel.imageChange` il percorso B resta D-146 a immagine invariata.
+Non valorizzare il campo con `null`. Non esiste un profilo preapprovato.
+
+### Compilazione dopo la pubblicazione Semantic
+
+1. Recuperare dalla chiusura di A il CID originale, la consegna e i pin
+   CI dell'immagine spenta. Conservare `closedA` e `retiredPins`. Verificare
+   anche la disponibilità delle posizioni di andata e ritorno e il ritiro
+   autorizzato del vecchio ritorno prima di riutilizzare la posizione.
+2. Preparare `imageChange` con due oggetti `source` (A) e `target` (B).
+   In ciascuno inserire `sourceBranch`, `testedCommit`, `archiveSha256`
+   di image.tar.gz, `harnessSha256`, `migrations` e `ci`. Quest'ultimo
+   contiene `repository`, `workflow`, `imageName`, `manifestSchema`,
+   `pullRequest`, `sourceCommit`, `sourceTree`, `runId`, `runAttempt`,
+   `artifactId`, `zipSha256` e `imageId` (digest del manifesto OCI usato
+   a runtime, con prefisso `sha256:`). Distinguere il commit testato
+   dall'head della PR e l'archivio immagine dallo ZIP originale.
+3. Per ciascun JAR elencare tutti gli SQL in ordine numerico, ciascuno
+   con `name`, `sha256` dei byte e `checksum` Flyway intero con segno.
+   Il prefisso deve coincidere integralmente. Approvare esplicitamente
+   ogni voce della coda prima di firmare. Non derivare la coda dai file
+   presenti nel worktree. Il trasporto CI conserva l'ordine lessicografico.
+4. Compilare il calcolatore contro ciascuna immagine e vincolare i due
+   JAR `source-discovery-digest.jar` e `target-discovery-digest.jar`
+   accanto al site. I campi storici `discoveryDrain.harnessSha256`,
+   `v33Sha256` e `v33Checksum` descrivono A e il suo ultimo SQL.
+5. Nella ref Deploy revisionata preparare `config/semantic-d080/pair.json`
+   con i soli campi `fixture` (`88b`), `imageChange`, `baseBranches`
+   (rami base `source` e `target`) e `drain` (limiti in secondi come in
+   `88b.json`). Usare `predecessor_pr=pair`, i cinque input `candidate_*`
+   di commit, run, artefatto, ZIP e immagine esatti e `rebuild_expired=false`.
+   Per `pair`, `candidate_image_id` è il **Docker config ID** pubblicato
+   come `imageId` nel manifest dello ZIP. D-080 verifica il suo SHA-256
+   sui byte della configurazione e verifica separatamente il digest
+   runtime `imageChange.target.ci.imageId` sul manifesto OCI collegato
+   a quella configurazione. Il controllo vale anche per lo ZIP di A.
+   Nella ricevuta sono rispettivamente `publisherImageId` e `runtimeImageId`.
+   La fixture storica popola il DB prima di A. Ogni prova usa un solo DB
+   per A, migrazione, B e riavvio del CID A. La seconda ripete il ciclo
+   su un DB indipendente. Verificare l'attestazione della ricevuta e
+   confrontare la coppia con quella destinata alla firma.
+6. Nel trasporto riga usare il solo involucro `{"imageChange": ...}`.
+   Riportare la stessa coppia nel modello di sito e nel profilo A2
+   derivato da A. Aggiornare CI, archivio, consegna Deploy, configurazione,
+   programmi, binding, digest di quiete e materiali per B. Servono tutti
+   i canali remoti, compresa la chiave CSV anche senza fonti statiche.
+   In `qualification.json` riportare anche `imageChange` e sostituire
+   `returnV33Sha256` con `returnAdvancedSha256`, `d080Sha256`,
+   `missingMaterialsSha256` e `corruptMaterialsSha256`. Riportare nel
+   modello l'hash del file finale. Le evidenze restano in custodia.
+
+### Ripresa e ritorno della coda SQL
+
+Il profilo firmato include gli inventari completi degli artefatti pubblicati.
+Per la coppia D-080 legge le versioni dai nomi delle risorse in ordine
+numerico strettamente crescente, anche con salti. Controlla ogni nome,
+checksum Flyway, hash SQL, posizione e numero di righe di ogni fase.
+
+Sia **N** il numero di SQL di B dopo il prefisso comune con A e **k** il
+numero di questi SQL già presenti. Con Flyway automatico disabilitato,
+A2 congela nel piano il prefisso osservato e mostra `sqlQueue` con
+`applied` e `total`. Il conteggio esclude il marker e la storia di A.
+Il confronto include OID, marker, storia ordinata e riuscita, checksum
+e claim legato ai byte SQL e alla storia precedente. Solo la prima riga
+mancante può avere un claim ancora senza commit. Una ricevuta discordante,
+una riga della coda senza claim o una storia estranea fermano la procedura
+prima di modificare il sito. Conservare le prove e verificare la discordanza.
+
+| Stato accertato | Ripresa verso B | Ritorno al CID originale di A |
+|---|---|---|
+| k = 0, anche con primo tentativo interrotto | Approvare le N migrazioni | Direttamente sulla 46 |
+| 0 < k < N | Approvare solo le N − k mancanti | Compatibilità intermedia non provata. Completare la coda e tornare prima della firma |
+| k = N, prima di `migrate.complete` o della firma | Nuova verifica con zero SQL pendenti, poi firma | Direttamente sulla 46 con schema completo qualificato |
+| Commit con ricevuta persa, per qualsiasi k | Ricostruire la ricevuta dal claim e dallo stato verificato durante `migrate`, poi proseguire da k | Stessa regola del relativo k. Nel ritorno diretto `apply` ricostruisce la ricevuta |
+| B già firmata | Riconciliare la firma esistente, con storia completa | Ritorno alla configurazione della 46 tramite la 48, anche senza materiali applicativi B |
+
+Aprire un nuovo run di `semantic-a2-cutover` nella finestra R3 con
+`release=next` e coda applicativa vuota. In caso di
+`SEMANTIC_RETURN_PREFIX_NOT_QUALIFIED` il tentativo di ritorno non
+occupa il puntatore. Scegliere `forward`, verificare k e la lista residua,
+approvare `apply` e `migrate`, **rifiutare il job sign** e aprire un nuovo
+run `return`. Se si interrompe di nuovo, ripartire dallo stato osservato.
+Nessun rollback SQL, riuso di approvazioni o avvio di B nel percorso
+di completamento per il ritorno. La qualifica del ritorno a schema completo
+resta subordinata alla D-080 della coppia e alla custodia della catena.
+
 ## Sequenze e custodia
 
 La testa R3 `OPERATE` autenticata determina l'origine `N`. L'andata

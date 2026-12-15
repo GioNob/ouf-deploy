@@ -6,7 +6,7 @@ import sys
 
 from tools.module_release.contract import CI_COORDINATES, Held, validate_ci
 from tools.module_release.transport import transport
-from tools.privileged_executor.semantic_t2_install_books import ROW_BRANCH, row_ci, unique
+from tools.privileged_executor.semantic_t2_install_books import ROW_BRANCH, image_pair, row_ci, unique
 
 
 def row_transport_profile(raw):
@@ -15,10 +15,16 @@ def row_transport_profile(raw):
             raise ValueError(reason)
 
     ci = json.loads(raw, object_pairs_hook=unique)
-    check(type(ci) is dict and ci.keys() == set(CI_COORDINATES), "SEMANTIC_CI_PROFILE_REQUIRED")
-    row_ci(ci, None, check)
+    branch = ROW_BRANCH
+    if type(ci) is dict and ci.keys() == {"imageChange"}:
+        image_pair(ci["imageChange"], check)
+        target = ci["imageChange"]["target"]
+        ci, branch = target["ci"], target["sourceBranch"]
+    else:
+        check(type(ci) is dict and ci.keys() == set(CI_COORDINATES), "SEMANTIC_CI_PROFILE_REQUIRED")
+        row_ci(ci, None, check)
     validate_ci(ci)
-    return {"ci": dict(ci, sourceBranch=ROW_BRANCH, artifactPrefix="semantic-registry-governed-image"),
+    return {"ci": dict(ci, sourceBranch=branch, artifactPrefix="semantic-registry-governed-image"),
             "migrationsField": "flywayMigrations"}
 
 

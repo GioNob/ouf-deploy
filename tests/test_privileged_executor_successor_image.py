@@ -63,6 +63,49 @@ class SemanticArtifact(unittest.TestCase):
             live_manifest(self.cfg, "sha256:" + "9"*64)
         self.engine.assert_not_called()
 
+    def test_image_change_checks_branch_archive_and_exact_manifest_before_load(self):
+        from hashlib import sha256
+        from semantic_t2_install_books import ci_inventory
+        ci = self.spec["ci"]
+        ci.update(repository="GioNob/ouf-semantic-registry", imageName="ouf-semantic-registry",
+                  manifestSchema=SEMANTIC_SCHEMA, pullRequest=205, runAttempt=1, sourceCommit="c"*40,
+                  sourceTree="a"*40)
+        rows = [dict(name=f"V{v}__step.sql", checksum=v, sha256=str(v%10)*64) for v in (9, 11)]
+        target = dict(ci=ci, migrations=rows, testedCommit=TESTED, sourceBranch="candidate", harnessSha256="a"*64)
+        self.spec.update(migrationsField="flywayMigrations", predecessorMigrations=ci_inventory(dict(migrations=rows[:1])))
+        from module_release.contract import package
+        artifact(self.spec, self.root)
+        config = ci["imageId"]
+        self.blob = artifact(self.spec, self.root, imageId=config, flywayMigrations=ci_inventory(target),
+                             qualifiedInCiOnly=True, targetApplyAuthorized=False, humanBudgetGranted=False,
+                             releaseAcceptance=False)
+        ci["imageId"], = set(package(self.spec)["verifiedImageIds"]) - {config}
+        archive = target["archiveSha256"] = sha256(self.blob).hexdigest()
+        source = dict(target, ci=dict(ci, imageId="sha256:"+"5"*64, sourceCommit="8"*40, sourceTree="9"*40,
+                                      runId=11, artifactId=12, zipSha256="3"*64), sourceBranch="previous",
+                      migrations=rows[:1], archiveSha256="b"*64, testedCommit="6"*40)
+        repo = dict(full_name=ci["repository"])
+        head = dict(ref=target["sourceBranch"], sha=ci["sourceCommit"])
+        self.run.update(repository=repo, head_repository=repo, head_sha=head["sha"], run_attempt=1,
+                        pull_requests=[dict(number=ci["pullRequest"], head=head)])
+        self.obj.update(digest="sha256:"+ci["zipSha256"], workflow_run=dict(id=42, head_sha=head["sha"]))
+        def get(path):
+            if path.startswith("/git/commits/"):
+                return dict(sha=path.split("/")[-1], tree={"sha":ci["sourceTree"]}, parents=[{"sha":head["sha"]}])
+            return self.get(path)
+        def run():
+            return admit(self.cfg, self.journal, get, row_archive=archive,
+                         image_change=dict(source=source, target=target))
+        for bad in (dict(sourceBranch="other"), dict(testedCommit="7"*40), dict(archiveSha256="f"*64),
+                    dict(migrations=[rows[0], dict(rows[1], name="V11__foreign.sql")])):
+            with self.subTest(bad=bad), patch.dict(target, bad), self.assertRaises(Held):
+                run()
+            self.engine.assert_not_called()
+        with patch.dict(ci, imageId=config), self.assertRaisesRegex(Held, "RUNTIME_MANIFEST"):
+            run()
+        self.engine.assert_not_called()
+        self.assertEqual(run()["newMigrations"], [ci_inventory(target)[0]])
+
     def test_load_exact_publisher_bytes_into_approved_store_identity(self):
         result = self.run_plan()
         self.assertEqual(result["ci"], self.spec["ci"])
