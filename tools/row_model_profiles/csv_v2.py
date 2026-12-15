@@ -22,6 +22,20 @@ PRIVATE = {"MCP_GATEWAY_PRIVATE_" + key for key in ("ENDPOINT", "CA_FILE", "CERT
 LISTENER = {"rowModelEnabled", "rowModelV2Enabled"}
 LIVE_CATALOG = {"semantic": "ouf.semantic.row-model.live-catalog",
                 "mcp": "OUF_ANALYSIS_CSV_MISSING_TERMS_ENABLED"}
+COLUMN_ACCESS = "ouf.onboarding.row-model.csv-column-access-v1"
+SWITCH_GROUPS = {
+    "liveCatalog": LIVE_CATALOG,
+    "localKey": {
+        # OUF_GATEWAY_INCLUDE_ROW_MODEL_V2 is already mandatory in the pinned profile.
+        "gateway": "--csv-local-key",
+        "udp": "ouf.udp.deferred-visibility.csv-local-key-enabled",
+        "ingestion": I + "csv-local-key-enabled",
+        "semantic": "ouf.semantic.row-model.csv-local-key-enabled",
+        "onboarding": "ouf.onboarding.row-model.csv-local-key-enabled",
+        "mcp": "OUF_ANALYSIS_CSV_LOCAL_KEY_ENABLED",
+    },
+    "columnAccess": {"onboarding": COLUMN_ACCESS},
+}
 
 
 class Mismatch(ValueError):
@@ -345,11 +359,11 @@ def changes(before, after):
 
 
 def installation_options(export, modules, refs, use_local):
-    # Only the freshly loaded contract changes. Require independent observations
-    # for both ends of each optional channel.
-    if export.get("liveCatalog", False):
-        for module, key in LIVE_CATALOG.items():
-            modules[module][key] = ("switch", "true")
+    # Extend only the freshly loaded contract. Each selected group is indivisible.
+    for selector, switches in SWITCH_GROUPS.items():
+        if export.get(selector, False):
+            for module, key in switches.items():
+                modules[module][key] = ("switch", "true")
     if not use_local:
         return
     modules["gateway"].update({
@@ -383,9 +397,10 @@ def prepare(export, *, now=None, synthetic=False):
     check(type(export) is dict, "export")
     keys = ("contract owners properties before directories routes delegatedScopes scopes "
             "identities credentials grantCapabilities rowControlRoutes").split()
-    closed(export, keys + [k for k in ("mandateMode", "liveCatalog") if k in export], "export")
+    closed(export, keys + [k for k in ("mandateMode", *SWITCH_GROUPS) if k in export], "export")
     check(export.get("mandateMode", "EXTERNAL") in ("EXTERNAL", "LOCAL"), "mandateMode")
-    check(type(export.get("liveCatalog", False)) is bool, "liveCatalog")
+    for selector in SWITCH_GROUPS:
+        check(type(export.get(selector, False)) is bool, selector)
     use_local = export.get("mandateMode") == "LOCAL"
     check(export["contract"] == profile["contract"], "contract")
     matrix = profile["routes"]
@@ -414,12 +429,12 @@ def prepare(export, *, now=None, synthetic=False):
             bindings = {k: v for k, v in bindings.items() if k not in PRIVATE}
         closed(target, bindings, module)
         check(type(old) is dict, "before." + module)
-        if module in LIVE_CATALOG and not export.get("liveCatalog", False):
-            # Preserve explicit false values left by rollback without emitting a delta.
-            key = LIVE_CATALOG[module]
-            if key in old:
+        # Preserve explicit false values left by rollback without emitting a delta.
+        old = old.copy()
+        for switches in SWITCH_GROUPS.values():
+            key = switches.get(module)
+            if key is not None and key not in bindings and key in old:
                 check(old[key] == "false", key)
-                old = old.copy()
                 del old[key]
         check(old.keys() <= bindings.keys(), "before." + module)
         off = {}
@@ -504,6 +519,8 @@ def gateway_delivery(rows):
 
 def environment(key):
     """Spring canonical property to environment, with explicit YAML overrides."""
+    if key == COLUMN_ACCESS:
+        return O + "CSV_COLUMN_ACCESS_V1"
     if key == "ouf.onboarding.row-control.csv-gateway-cert-sha256":
         return "OUF_ONB_ROW_CONTROL_CSV_GATEWAY_CERT_SHA256"
     if key == "OUF_ONB_ROW_MODEL_ISSUER_PUBLIC_KEY":

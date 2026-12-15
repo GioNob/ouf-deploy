@@ -959,11 +959,19 @@ def spring_value(sources, key, reason):
 # Omitted options still constrain CREATE. Keep these rules out of the
 # serialized projection so existing default proofs retain their exact bytes.
 CSV_OFF = {
+    "semantic": {"OUF_SEMANTIC_ROWMODEL_CSVLOCALKEYENABLED": (None, "false")},
+    "ingestion": {"OUF_INGESTION_MAPPINGBUNDLE_CSVLOCALKEYENABLED": (None, "false")},
+    "udp": {"OUF_UDP_DEFERREDVISIBILITY_CSVLOCALKEYENABLED": (None, "false")},
     "onboarding": {
+        "OUF_ONBOARDING_ROWMODEL_CSVLOCALKEYENABLED": (None, "false"),
+        "OUF_ONB_ROW_MODEL_CSV_COLUMN_ACCESS_V1": (None, "false"),
         "OUF_AUTHORIZATION_ANALYSISMANDATE_MODE": (None, "EXTERNAL"),
         "OUF_AUTHORIZATION_ANALYSISMANDATE_LOCAL_*": (None,),
     },
-    "mcp": {"OUF_ANALYSIS_CSV_MISSING_TERMS_ENABLED": (None, "false")},
+    "mcp": {
+        "OUF_ANALYSIS_CSV_MISSING_TERMS_ENABLED": (None, "false"),
+        "OUF_ANALYSIS_CSV_LOCAL_KEY_ENABLED": (None, "false"),
+    },
 }
 
 
@@ -1003,6 +1011,9 @@ def check_csv_projection(p, request, defaults):
     allowed = off.copy()
     for key, expected in proof["expected"].items():
         require(matches("[A-Z_][A-Z0-9_]*", key), "CSV_ENV_NAME")
+        # An explicit switch in an install/rollback proof may only narrow the off rule.
+        if key in off:
+            require(expected in off[key], "CSV_PROPERTY/" + key)
         allowed[key] = (expected,)
     for key, values in allowed.items():
         reason = "CSV_PROPERTY/" + key

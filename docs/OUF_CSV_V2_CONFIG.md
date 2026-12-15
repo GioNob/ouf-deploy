@@ -1,6 +1,6 @@
 # CSV v2 dinamico · Configurazione permanente
 
-Sprint 05, task 120-g, fotografia dei sorgenti locali del 15 dicembre 2026. **Solo offline.** La versione installata, i diritti THS, la PKI e i volumi del sito non sono stati rilevati. La fotografia dei nomi del sito precede la 46. L'elenco sotto distingue gli input di Deploy dalle operazioni dei moduli.
+Sprint 05, task 120-i, fotografia dei sorgenti locali del 16 dicembre 2026. **Solo offline.** La versione installata, i diritti THS, la PKI e i volumi del sito non sono stati rilevati. La fotografia dei nomi del sito precede la 46. L'elenco sotto distingue gli input di Deploy dalle operazioni dei moduli.
 
 ## Due ingressi
 
@@ -18,9 +18,9 @@ Nessun identificativo di fonte, profilo, lotto o file dati, elenco di unità pre
 - Attivare insieme i flag Gateway `OUF_GATEWAY_INCLUDE_ROW_MODEL`, `OUF_GATEWAY_INCLUDE_ROW_MODEL_V2` e `OUF_GATEWAY_INCLUDE_ROW_MODEL_EXCHANGE`. La firma CSV di avvio richiede i primi due. Allineare issuer, audience e workload fra Gateway, M8 e moduli. I campi `*KeyEnv` contengono esclusivamente nomi di variabili. Predisporli nella base e conservarli al ritorno. La custodia e la verifica delle chiavi competono ai rispettivi titolari.
 - Con entrambi i flag row-model attivi Onboarding esige `ouf.onboarding.row-control.csv-gateway-cert-sha256` (`OUF_ONB_ROW_CONTROL_CSV_GATEWAY_CERT_SHA256`). Usare la foglia del Gateway sul data plane, **64 cifre esadecimali minuscole senza prefisso**, distinta dalla foglia M8 in `ouf.authorization.analysis-mandate.gateway-cert-sha256`. Restano i pin propri del canale Onboarding e delle revoche. Per UDP con `OWNER` impostare `ouf.udp.execution.gateway-certificate-sha256` con prefisso `sha256:`. I tre pin periodici restano nel percorso API.
 
-## Due scelte in attesa di decisione umana
+## Quattro scelte in attesa di decisione umana
 
-Entrambe sono **spente**. Senza nuovi parametri restano M8 v2 `EXTERNAL` e il rilascio Semantic fissato da file. I profili e l'esempio predefiniti restano identici. Le scelte sono indipendenti. Si dichiarano alla radice dell'esportazione CSV, accanto a `contract`. Il compilatore M8 riceve solo la scelta sui mandati, alla radice della copia privata del [profilo di riferimenti](../profiles/analysis-mandate-d104/references.json). Non aggiungere valori al profilo distribuito.
+Tutte sono **spente**. Senza nuovi parametri restano M8 v2 `EXTERNAL` e il rilascio Semantic fissato da file. I profili e l'esempio predefiniti restano identici. I selettori si dichiarano alla radice dell'esportazione CSV, accanto a `contract`. Il compilatore M8 riceve solo la scelta sui mandati, alla radice della copia privata del [profilo di riferimenti](../profiles/analysis-mandate-d104/references.json). Non aggiungere valori al profilo distribuito.
 
 La scelta prepara il piano. L'installazione lascia gli interruttori spenti. Restano necessari l'approvazione umana, i controlli sulle sei proposte e quelli di attivazione descritti sotto. Le prove offline verificano i parametri e i percorsi dichiarati. Disponibilità dei servizi, contenuto dei file e permessi effettivi si verificano nell'installazione.
 
@@ -70,6 +70,39 @@ La scelta prepara il piano. L'installazione lascia gli interruttori spenti. Rest
 
 **Ritorno.** Sospendere gli ingressi, riconciliare i lotti e le notifiche e applicare `rollback` a entrambi i moduli. Verificare entrambi i valori a `false` e il rilascio fissato da file prima di riaprire. Riesaminare le bozze incompatibili. Conservare pubblicazioni, riferimenti delle pratiche confermate e cronologia. Per i successivi piani predefiniti omettere il selettore e le due proprietà.
 
+### Accesso per colonna (`columnAccess`)
+
+**Per la persona.** Le proprietà di una nuova pratica partono riservate. Nella scheda THS la persona autorizzata può aprire singole proprietà ammesse, rivedere la scelta e confermare la revisione aggiornata. Può anche lasciare tutto riservato. Il RAW rimane riservato. La lettura delle proprietà riservate richiede un permesso esplicito. Il chatbot riceve solo il conteggio autorizzato. Esclusioni e codici tecnici restano fuori dalla selezione.
+
+**Prerequisiti.** Qualificare insieme la politica `urn:ouf:csv:access:v1`, i permessi THS e i controlli di lettura. Provare una pratica interamente riservata e una mista con e senza permesso. Fermarsi davanti a dati personali o sensibili da chiarire. Il riferimento alla politica viene congelato nella pratica. I consumatori devono già riconoscerlo prima che Onboarding crei la prima pratica idonea.
+
+**Ordine di accensione dopo l'approvazione.**
+
+1. Sospendere le nuove pratiche. Verificare nel Gateway la rotta THS `api/{challengeId}/access` e gli schemi CSV v2. Qualificare UDP per la lettura filtrata per proprietà e Ingestion per la corrispondenza fra etichette, RAW e consegna.
+2. Verificare che Semantic accetti la classificazione riservata nel contesto CSV e che MCP riconosca `accessPolicyRef` nel pin e riprenda la revisione THS. Questi moduli non richiedono un altro interruttore per la politica.
+3. Selezionare `"columnAccess": true` e fornire `ouf.onboarding.row-model.csv-column-access-v1` con valore testuale `"true"` in `properties.onboarding`. Solo Onboarding produce il nuovo formato. Il piano installa `OUF_ONB_ROW_MODEL_CSV_COLUMN_ACCESS_V1=false` come previsto da `application.yml`. Accendere il produttore dopo la verifica dei lettori e riaprire a cambio completo.
+
+**Ritorno.** Sospendere le nuove pratiche, riconciliare le revisioni THS e completare o sospendere le pratiche dipendenti, comprese quelle con chiave tecnica. Applicare `rollback` e verificare il valore effettivo `false` in Onboarding. Mantenere i lettori compatibili, i pin e le restrizioni sui lotti esistenti. Nessuna riclassificazione retroattiva.
+
+### Codice tecnico della riga (`localKey`)
+
+**Per la persona.** Un codice può distinguere le righe del CSV senza diventare una proprietà pubblicata. La scheda distingue l'uso tecnico `LOCAL_KEY` dall'identificatore con significato verificato `IDENTITY`. La persona conferma il piano. Il codice tecnico non viene esposto come proprietà né usato per collegare oggetti.
+
+**Prerequisiti.** Qualificare la stessa grammatica CSV v2, il manifesto MCP, la ripresa dei lotti e la compatibilità con i documenti storici. I selettori si possono pianificare separatamente. Per **usare** la chiave tecnica serve anche `columnAccess` su una pratica idonea. Onboarding verifica entrambi gli interruttori e l'idoneità registrata alla creazione (`RowCsvPractice`). MCP verifica la politica nel pin (`CSVBinding.allowsLocal`). Se si preparano entrambi i gruppi, qualificare prima tutti i lettori della politica a ingressi chiusi.
+
+**Ordine di accensione dopo l'approvazione.** Sospendere le ammissioni e riconciliare i batch in corso. Selezionare `"localKey": true` e fornire le sei voci sotto in `properties`, tutte con valore testuale `"true"`. Il piano le installa a `"false"`. L'accensione richiede un unico cambio completo. Una proposta parziale si ferma. Verificare nell'ordine indicato e riaprire solo dopo MCP.
+
+| Ordine e modulo | Voce | Verifica |
+|---|---|---|
+| 1. `gateway` | `--csv-local-key` | Generare il pacchetto con `--include-row-model-v2` (`OUF_GATEWAY_INCLUDE_ROW_MODEL_V2`). Verificare grammatica CSV e compatibilità API. A spento omettere `--csv-local-key` dal comando. |
+| 2. `udp` | `ouf.udp.deferred-visibility.csv-local-key-enabled` | Verificare CHECK, INSTALL, consegna, promozione e lettura. |
+| 3. `ingestion` | `ouf.ingestion.mapping-bundle.csv-local-key-enabled` | Verificare compilazione, qualità, RAW e consegna. |
+| 4. `semantic` | `ouf.semantic.row-model.csv-local-key-enabled` | Verificare valutazione e callback con il titolare del rilascio. |
+| 5. `onboarding` | `ouf.onboarding.row-model.csv-local-key-enabled` | Verificare compilazione, THS, pubblicazione e recupero. |
+| 6. `mcp` | `OUF_ANALYSIS_CSV_LOCAL_KEY_ENABLED` | Esporre la scelta solo a catena pronta. |
+
+**Ritorno.** Fermare le nuove scelte, riconciliare gli esiti incerti e completare o sospendere i lavori pendenti. Se letture, pubblicazioni o riprese dipendono ancora dalla grammatica, conservare i lettori abilitati e rinviare il ritorno completo. Applicare `rollback` in ordine inverso, da MCP a Onboarding, Semantic, Ingestion, UDP e Gateway. Verificare lo spento e le impronte storiche. Conservare documenti, ricevute e decisioni senza convertire le chiavi. Per i successivi piani predefiniti omettere il selettore e le proprietà del gruppo tornato a spento.
+
 ## Riproduzione e fasi
 
 Dalla radice del repository, con Python 3.11 o successivo, senza lettura dell'ambiente dei moduli.
@@ -101,7 +134,7 @@ def checked_delivery(request):
 In esercizio la richiesta va costruita da esportazioni indipendenti e revisionate. Non ricavare le osservazioni dal contratto. `python -B -m tools.row_model_profiles csv-check richiesta.json` confronta la richiesta chiusa `{export,phase,proposed}`. La funzione `checked_delivery` ripete il controllo prima di produrre qualsiasi frammento. I delta contengono esclusivamente righe ordinate `{name,before,after}`, con `null` per l'assenza. Ogni mismatch riporta il nome fidato della proprietà o la sezione chiusa. Custodire in privato le proiezioni, senza credenziali in chiaro.
 
 1. **Installazione**. Rilevare la preimmagine effettiva del sottoinsieme gestito, compresi i default. `inherit` resta identico, `fixed` viene fissato al valore prescritto, `switch` è falso, `activate` è assente. Una funzione CSV già accesa ferma il piano. I nove campi MCP del mandato sono assenti, RUN rimane falso. Restano i servizi preesistenti, fra cui IAM, recovery ed execution UDP e firma di avvio Gateway. Predisporre i volumi permanenti. Conservare migrazioni e compatibilità di ritorno nei percorsi di rilascio titolari.
-2. **Accensione**. Nuovo confronto di tutti e sei i delta dalla base spenta, stesso contratto e stesse attestazioni. I campi di attivazione entrano insieme agli interruttori. Il blocco `pending` elenca le conferme comuni ai profili CSV. Le due scelte facoltative restano separate. Finché è popolato, `pre_apply` nega questa fase anche se tutte le proposte coincidono. Anche A2 respinge una prova CSV in fase `activate` presentata direttamente. Dopo la decisione umana occorrerà riesaminare insieme il blocco A2, le conferme residue e il pin.
+2. **Accensione**. Nuovo confronto di tutti e sei i delta dalla base spenta, stesso contratto e stesse attestazioni. I campi di attivazione entrano insieme agli interruttori. Il blocco `pending` elenca le conferme comuni ai profili CSV. Finché il blocco è popolato, `pre_apply` nega questa fase anche se tutte le proposte coincidono. Anche A2 respinge una prova CSV in fase `activate` presentata direttamente con l’errore `CSV_EXECUTION_APPROVAL_REQUIRED`. Dopo la decisione umana occorrerà riesaminare insieme il blocco A2, le conferme residue e il pin.
 3. **Ritorno**. Invertire solo il delta di accensione, con controllo della preimmagine per ogni proprietà. Restano i dati e i mount permanenti. Il ritorno al CID precedente a un rilascio usa il journal A2 e la compatibilità DB del piano originale. Non si rimuovono journal, autorità, credenziali o file creati dal modulo.
 
 Per MCP, Onboarding, Ingestion e UDP unire al profilo privato A2 la prova `csvV2` e il `configDelta` solo se presente. Se la base spenta coincide, non richiedere un rilascio di configurazione. Il solo cambio immagine conserva la prova e le eventuali directory in `csvV2.retained`. Un mount mancante o diverso ferma il piano. I delta vuoti restano vietati. Conservare allowlist e radici del sito indipendenti.
