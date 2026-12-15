@@ -490,6 +490,19 @@ class Linux:
             return None
         return info.st_dev, info.st_ino
 
+    def tree_identities(self, root):
+        """Identities of root and of every entry below it, links not followed."""
+        found = set()
+        top = self.source_identity(root)
+        if top is None:
+            return found
+        found.add(top)
+        for base, dirs, names in os.walk(root, followlinks=False):
+            for name in dirs + names:
+                info = os.lstat(os.path.join(base, name))
+                found.add((info.st_dev, info.st_ino))
+        return found
+
     def create(self, action, spec):
         kind, name = action
         if kind == "directory":

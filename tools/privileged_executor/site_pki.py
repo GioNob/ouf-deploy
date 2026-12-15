@@ -389,7 +389,9 @@ def network_proof(root, journal, pins, spec, adapter, used, bind_root, readonly)
     tree_id = adapter.source_identity(tree)
     require(tree_id is not None, CUSTODY)
     published = adapter.source_identity(tree / "pki") is not None
-    networks.check_mounts(live, adapter, [tree], {tree_id}, {tree_id}, denial=CUSTODY,
+    # Every existing PKI directory and file is protected by identity, not only the root.
+    protected = adapter.tree_identities(tree) | {tree_id}
+    networks.check_mounts(live, adapter, [tree], protected, protected, denial=CUSTODY,
                           readonly=readonly if published else ())
     frame, _ = networks.network_facts(spec, live, observed)
     require(frame.keys() == spec["networks"].keys(), DRIFT)

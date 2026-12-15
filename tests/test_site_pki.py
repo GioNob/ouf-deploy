@@ -294,6 +294,27 @@ class Governed(unittest.TestCase):
             with patch.dict(foreign, mounts=[{"Type": "bind", "Source": root + "-sibling"}]):
                 self.assertEqual(self.cli(plan)["status"], "ISOLATED")
 
+    def test_foreign_alias_of_pki_subtree_by_identity(self):
+        # review-gpt-11-v: /mirror aliases .pki-pending or pki by device and inode.
+        machine = self.prior.machine
+        root = self.bind_root
+        foreign = {"name": "outsider", "id": sha("outsider"), "ports": {}, "networks": {}, "mounts": []}
+        machine.live["containers"].append(foreign)
+        plan = self.cli()
+        self.approve(plan)
+        for depth, sub in enumerate((".pki-pending", "pki", "pki/certs")):
+            machine.directories.setdefault(root + "/" + sub, {"dev": 11, "ino": 500 + depth})
+        for sub in (".pki-pending", "pki", "pki/certs"):
+            machine.directories["/mirror"] = machine.directories[root + "/" + sub]
+            for source in ("/mirror", "/mirror/inner"):
+                with self.subTest(sub=sub, source=source), \
+                        patch.dict(foreign, mounts=[{"Type": "bind", "Source": source, "RW": False}]), \
+                        self.assertRaisesRegex(ValueError, pki.CUSTODY):
+                    self.cli(plan)
+        machine.directories["/mirror"] = {"dev": 99, "ino": 1}
+        with patch.dict(foreign, mounts=[{"Type": "bind", "Source": "/mirror"}]):
+            self.assertNotEqual(self.cli(plan).get("reasonCode"), pki.CUSTODY)
+
     def test_installed_gateway_tls_and_foreign_endpoints(self):
         self.step("issue")
         self.step("install")
