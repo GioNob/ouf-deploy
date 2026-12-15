@@ -36,6 +36,40 @@ ROLES = ("ownerRole", "migrationRole", "appRole")
 LOGINS = {"migrationRole": "migrationSecretRef", "appRole": "secretRef"}
 
 
+def database_consumers(site, active, host, policy):
+    for instance, mod in sorted(active.items()):
+        module = mod["module"]
+        if module not in SCHEMAS:
+            require("databaseId" not in mod, SCOPE)
+            continue
+        addresses = [site["networks"][n]["allocations"][instance] for n in mod["networkIds"]]
+        yield mod["databaseId"], module, instance, mod["hostId"], addresses
+
+    # C3 declares both objects. Only an explicit local grant may pair a dedicated
+    # database with a non-module service, never opt in an unused DB by default.
+    reserved = {m.get("databaseId") for m in site["modules"].values()}
+    listeners = {m["endpointIds"].get("listen") for m in site["modules"].values()}
+    for key, listener in sorted(policy.get("infrastructure", {}).items()):
+        require(key in site["storage"]["databases"] and key not in reserved
+                and listener in site["pki"]["certificates"] and listener not in listeners, SCOPE)
+        row = site["storage"]["databases"][key]
+        ep = site["endpoints"][listener]
+        source = ep["hostId"]
+        address = ip_address(ep["listenAddress"])
+        require(row["endpointId"] == policy["endpointId"] and listener != row["endpointId"]
+                and policy["schemaCreation"].get(key) == "prepare"
+                and re.fullmatch("[a-z_][a-z0-9_]{0,62}", row["schema"])
+                and not row["schema"].startswith("pg_") and row["schema"] not in ("information_schema", "public")
+                and address.version == 4 and not address.is_unspecified
+                and ep["caRef"] == site["pki"]["caRef"]
+                and any(n["hostId"] == source and address in ip_network(n["cidr"])
+                        for n in site["networks"].values()), SCOPE)
+        flow = {"fromHostId": source, "endpointId": row["endpointId"], "protocol": "postgresql"}
+        require(source == host or any(n["hostId"] == host and flow in n["flows"]
+                                      for n in site["networks"].values()), SCOPE)
+        yield key, None, listener, source, [str(address)]
+
+
 def desired(site, net, host, policy):
     """C2 fixes service inputs. The local mandate associates the cluster and its volume."""
     storage = site["storage"]
@@ -44,12 +78,7 @@ def desired(site, net, host, policy):
     refs.update(b.get("secretRef") for m in active.values() for b in m["binds"])
     roles, names = set(), set()
     dbs, extensions = {}, set()
-    for instance, mod in sorted(active.items()):
-        module = mod["module"]
-        if module not in SCHEMAS:
-            require("databaseId" not in mod, SCOPE)
-            continue
-        key = mod["databaseId"]
+    for key, module, instance, source, addresses in database_consumers(site, active, host, policy):
         row = storage["databases"][key]
         ep = site["endpoints"][row["endpointId"]]
         for field in LOGINS.values():
@@ -58,7 +87,7 @@ def desired(site, net, host, policy):
         if ep["hostId"] != host:
             continue
         require(row["endpointId"] == policy["endpointId"], SCOPE, DB + "endpointId")
-        require(row["schema"] == SCHEMAS[module], SCOPE, DB + "schema")
+        require(module is None or row["schema"] == SCHEMAS[module], SCOPE, DB + "schema")
         for field in (*ROLES, "name"):
             name = row[field]
             seen = names if field == "name" else roles
@@ -72,8 +101,7 @@ def desired(site, net, host, policy):
         extensions.update(required)
         mode = policy["schemaCreation"][key]
         require(mode in ("migration", "prepare"), SCOPE, DB + "schema")
-        addresses = [site["networks"][n]["allocations"][instance] for n in mod["networkIds"]]
-        dbs[key] = {**row, "module": module, "instanceId": instance, "clientHostId": mod["hostId"],
+        dbs[key] = {**row, "module": module, "instanceId": instance, "clientHostId": source,
                     "addresses": sorted(addresses), "schemaCreation": mode}
     require(dbs and policy["schemaCreation"].keys() == dbs.keys(), SCOPE)
     key, vol = policy["endpointId"], policy["volumeId"]
@@ -402,7 +430,7 @@ def hba(spec):
     for row in spec["databases"].values():
         for field in LOGINS:
             addresses = {spec["gateway"]}
-            if field == "appRole":
+            if field == "appRole" or row["module"] is None:
                 addresses.update(row["addresses"])
             rows.extend(f'hostssl "{row["name"]}" "{row[field]}" {addr}/32 scram-sha-256'
                         for addr in sorted(addresses))
@@ -563,6 +591,77 @@ def mandate(journal, scope):
     return promotion.record(journal / f"a2-mandate-{digest(scope)}.json", promotion.MANDATE)
 
 
+def publication(root, journal, policy, issuance):
+    installs = [promotion.record(p, CUSTODY) for p in journal.glob("site-pki-*.result.json")]
+    installed, = [r for r in installs if r["action"] in ("install", "reconcile-install")
+                  and r["status"] == "ISOLATED"]
+    require(policy["pkiReceiptSha256"] == digest(installed) and
+            installed["mandateSha256"] == digest(issuance), CUSTODY)
+    matches(promotion.record(pki.seal_path(root, installed["attempt"]), CUSTODY),
+            bootstrap.closure(installed["attempt"], digest(installed)), CUSTODY)
+    return installed
+
+
+def check_address(spec, live):
+    address = spec["endpoint"]["listenAddress"]
+    for doc in live["containers"]:
+        if doc["name"] == spec["container"]:
+            continue
+        endpoint = doc["networks"].get(spec["network"])
+        if endpoint:
+            require(spec["container"] not in (networks.names(endpoint, "Aliases") |
+                    networks.names(endpoint, "DNSNames")) and
+                    (endpoint.get("IPAMConfig") or {}).get("IPv4Address") != address, DRIFT)
+
+
+def volume_facts(journal, spec, net, adapter, live, proof):
+    vol = spec["volumeId"]
+    volume = {}
+    require(not networks.storage_facts(dict(net, volumes={vol: net["volumes"][vol]}), live, adapter, volume),
+            CUSTODY)
+    closed = promotion.record(sorted(journal.glob("site-networks-*.result.json"))[-1], DRIFT)
+    require(digest(closed) == proof, DRIFT)
+    matches(volume, {k: closed["resources"][k] for k in volume}, DRIFT)
+    tree = PurePosixPath(spec["volume"]["path"])
+    ids = adapter.tree_identities(tree)
+    networks.check_mounts(live, adapter, [tree], ids, ids, managed={vol}, denial=CUSTODY)
+    return volume
+
+
+def database_pins(cfg, identity, scope, policy, spec, proof, installed, binding):
+    return {**identity, **scope, "step": "12", "seedRef": cfg["seedRef"],
+            "configSha256": digest(cfg), "mandateSha256": digest(policy), "desiredSha256": digest(spec),
+            "networksReceiptSha256": proof, "pkiReceiptSha256": digest(installed),
+            "bindingsSha256": binding}
+
+
+def project_installed(root, journal, cfg, site, net, issuance, adapter, live, proof, used):
+    """Project only a sealed READY cluster, using the same snapshot as step 11."""
+    rows = prefix(root, journal)
+    require(rows and rows[-1][1] and rows[-1][1]["status"] == "READY", RECONCILE)
+    host = cfg["hostId"]
+    scope = {"operation": OP, "targetId": host}
+    policy = mandate(journal, scope)
+    installed = publication(root, journal, policy, issuance)
+    require(proof == policy["networksReceiptSha256"] == issuance["networksReceiptSha256"], DRIFT)
+    spec = desired(site, net, host, policy)
+    key = spec["endpointId"]
+    spec.update(installed["resources"]["server:" + key])
+    # Replay the sealed credential commitment without reopening SQL passwords.
+    pins = database_pins(cfg, promotion.identity(cfg, site, host), scope, policy, spec,
+                         proof, installed, rows[-1][1]["bindingsSha256"])
+    done, state, recovery, _, last = history(journal, pins, spec, used, rows, None)
+    require(done == actions(spec) and not recovery and last["status"] == "READY", RECONCILE)
+    check_address(spec, live)
+    pair = pki.folder(PurePosixPath(issuance["bindRoot"]) / "pki", "server", key)
+    request = frame(spec, pair, live["networks"][spec["network"]]["Id"])
+    engine = engine_facts(adapter, live, spec, request, True)
+    matches(engine, state["engine"], DRIFT)
+    if rows[0][2]:
+        require(rows[0][2] == engine["cid"], DRIFT)
+    volume_facts(journal, spec, net, adapter, live, proof)
+
+
 def foundation(inst, cfg, source, args, book, done):
     """Replay 09, then 10 and the installed publication of 11. Full client TLS follows startup."""
     host = cfg["hostId"]
@@ -582,6 +681,8 @@ def foundation(inst, cfg, source, args, book, done):
                 **{k: policy[k] for k in ("validFrom", "validUntil", "networksReceiptSha256",
                                           "pkiReceiptSha256", "endpointId", "volumeId", "container",
                                           "mount", "schemaCreation", "tools")}}
+    if "infrastructure" in policy:
+        expected["infrastructure"] = policy["infrastructure"]
     matches(policy, expected, promotion.MANDATE)
     require(set(policy["tools"]) == {"docker", "psql"} and all(
         set(t) == {"path", "sha256"} and re.fullmatch("[a-f0-9]{64}", t["sha256"])
@@ -589,7 +690,7 @@ def foundation(inst, cfg, source, args, book, done):
     cert_scope = dict(scope, operation=pki.OP)
     issuance = mandate(journal, cert_scope)
     spec = desired(site, net, host, policy)
-    key, vol = spec["endpointId"], spec["volumeId"]
+    key = spec["endpointId"]
     root = issuance["bindRoot"]
     require(root in site["hosts"][host]["paths"]["bindRoots"] and key in certs["servers"]
             and issuance["owners"][key] == [spec["volume"]["uid"], spec["volume"]["gid"]], CUSTODY)
@@ -600,13 +701,7 @@ def foundation(inst, cfg, source, args, book, done):
     # Do not execute tool paths from a changed issuance mandate before replay.
     issued = promotion.record(pki.path_for(journal, 1, "intent"), CUSTODY)["plan"]
     require(issued["mandateSha256"] == digest(issuance) and issued["desiredSha256"] == digest(certs), CUSTODY)
-    installs = [promotion.record(p, CUSTODY) for p in journal.glob("site-pki-*.result.json")]
-    installed, = [r for r in installs if r["action"] in ("install", "reconcile-install")
-                  and r["status"] == "ISOLATED"]
-    require(policy["pkiReceiptSha256"] == digest(installed) and
-            installed["mandateSha256"] == digest(issuance), CUSTODY)
-    matches(promotion.record(pki.seal_path(inst.ROOT, installed["attempt"]), CUSTODY),
-            bootstrap.closure(installed["attempt"], digest(installed)), CUSTODY)
+    installed = publication(inst.ROOT, journal, policy, issuance)
     material = pki.Material(inst, journal, certs, issuance, book)
     material.inputs("inspect")
     state = material.read()
@@ -625,15 +720,7 @@ def foundation(inst, cfg, source, args, book, done):
 
     client = Local(journal, spec, policy, adapter, path, pair, book, recheck)
     live = adapter.inventory()
-    address = spec["endpoint"]["listenAddress"]
-    for doc in live["containers"]:
-        if doc["name"] == spec["container"]:
-            continue
-        endpoint = doc["networks"].get(spec["network"])
-        if endpoint:
-            require(spec["container"] not in (networks.names(endpoint, "Aliases") |
-                    networks.names(endpoint, "DNSNames")) and
-                    (endpoint.get("IPAMConfig") or {}).get("IPv4Address") != address, DRIFT)
+    check_address(spec, live)
     engine = client.engine(live, done)
     # engine() has verified the one new endpoint and its three mounts. All
     # other consumers, including bind aliases, remain subject to 10 and 11.
@@ -643,24 +730,14 @@ def foundation(inst, cfg, source, args, book, done):
     readonly = pki.published_mounts(site, net, certs, PurePosixPath(root) / "pki")
     proof, socket_id = pki.network_proof(inst.ROOT, journal, pins, net, view, used, root, readonly)
     require(proof == policy["networksReceiptSha256"] == issuance["networksReceiptSha256"], DRIFT)
-    volume = {}
-    require(not networks.storage_facts(dict(net, volumes={vol: net["volumes"][vol]}), live, adapter, volume),
-            CUSTODY)
-    closed = promotion.record(sorted(journal.glob("site-networks-*.result.json"))[-1], DRIFT)
-    require(digest(closed) == proof, DRIFT)
-    matches(volume, {k: closed["resources"][k] for k in volume}, DRIFT)
-    tree = PurePosixPath(spec["volume"]["path"])
-    ids = adapter.tree_identities(tree)
-    networks.check_mounts(live, adapter, [tree], ids, ids, managed={vol}, denial=CUSTODY)
+    volume = volume_facts(journal, spec, net, adapter, live, proof)
     cert_pins = {**identity, **cert_scope, "step": "11", "seedRef": cfg["seedRef"],
                  "configSha256": digest(cfg), "mandateSha256": digest(issuance), "desiredSha256": digest(certs),
                  "networksReceiptSha256": proof, "networkInputsSha256": digest([pins, socket_id])}
     action, _, _, _, last = pki.history(inst.ROOT, journal, cert_pins, certs, state, used, None)
     require(action in ("verify", "ready") and last, CUSTODY)
-    bindings = {**identity, **scope, "step": "12", "seedRef": cfg["seedRef"],
-                "configSha256": digest(cfg), "mandateSha256": digest(policy), "desiredSha256": digest(spec),
-                "networksReceiptSha256": proof, "pkiReceiptSha256": digest(installed),
-                "bindingsSha256": digest([volume, cert_pins, client.binding])}
+    bindings = database_pins(cfg, identity, scope, policy, spec, proof, installed,
+                             digest([volume, cert_pins, client.binding]))
     return journal, bindings, used, spec, client, engine, recheck
 
 
@@ -871,7 +948,7 @@ def observe(inst, cfg, source, args, book, rows, *, after=None):
         state["backupRef"] = spec["volume"]["backupRef"]
         state["capacity"] = {"extensions": spec["extensions"], "primary": True,
                              "migrationSteps": sorted({"24" if d["module"] == "mcp" else "23"
-                                                       for d in spec["databases"].values()})}
+                                                       for d in spec["databases"].values() if d["module"]})}
     if pending:
         check_recovery(rows[-1], prior, state, predicted[-1])
     elif after:
