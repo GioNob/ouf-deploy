@@ -503,7 +503,7 @@ def main(argv=None) -> None:
     cli.add_argument("--resume-plan-sha256")
     args = cli.parse_args(argv)
     if args.resume_plan_sha256 is not None:
-        check(args.profile_kind == "promotion" and args.operation in ("site-networks", "site-pki", "site-postgresql", "site-ingress")
+        check(args.profile_kind == "promotion" and args.operation in ("site-networks", "site-pki", "site-postgresql", "site-iam", "site-ingress")
               and re.fullmatch(r"[0-9a-f]{64}", args.resume_plan_sha256), "INSTALL_ARGUMENTS_REQUIRED")
     check(args.mode == "plan" or re.fullmatch(r"[0-9a-f]{64}", args.plan_sha256 or ""), "INSTALL_PLAN_SHA256_REQUIRED")
     check(sys.flags.isolated and hasattr(os, "geteuid") and os.geteuid() == 0, "ROOT_ISOLATED_REQUIRED")
@@ -520,7 +520,7 @@ def main(argv=None) -> None:
             helper["validate"](cfg)
             check(Path(cfg["paths"]["rootClone"]) == REPO, "CHECKOUT_PATH_DRIFT")
             owner = helper["promotion"](cfg)
-            if args.operation in ("site-networks", "site-pki", "site-postgresql", "site-ingress"):
+            if args.operation in ("site-networks", "site-pki", "site-postgresql", "site-iam", "site-ingress"):
                 # Only a promoted local inventory can enter the creator.
                 journal, seed, reviews = owner.base(ROOT, ENTRY, RULE, cfg, source)
                 # Not "manifest": that name is the module-level function used below.
@@ -532,23 +532,23 @@ def main(argv=None) -> None:
                 module.promotion = owner
                 exec(compile(helper["pinned_blob"](cfg, "site_networks"), "site_networks.py", "exec"),
                      vars(module))
-                if args.operation in ("site-pki", "site-postgresql", "site-ingress"):
+                if args.operation in ("site-pki", "site-postgresql", "site-iam", "site-ingress"):
                     pki = types.ModuleType("a2_site_pki")
                     pki.networks = module
                     exec(compile(helper["pinned_blob"](cfg, "site_pki"), "site_pki.py", "exec"), vars(pki))
                     module = pki
-                if args.operation == "site-postgresql":
-                    postgres = types.ModuleType("a2_site_postgres")
-                    postgres.pki = module
-                    exec(compile(helper["pinned_blob"](cfg, "site_postgres"), "site_postgres.py", "exec"),
-                         vars(postgres))
-                    module = postgres
-                if args.operation == "site-ingress":
-                    ingress = types.ModuleType("a2_site_ingress")
-                    ingress.pki = module
-                    exec(compile(helper["pinned_blob"](cfg, "site_ingress"), "site_ingress.py", "exec"),
-                         vars(ingress))
-                    module = ingress
+                def pinned(name):
+                    child = types.ModuleType("a2_" + name)
+                    child.pki = pki
+                    exec(compile(helper["pinned_blob"](cfg, name), name + ".py", "exec"), vars(child))
+                    return child
+                owners = {"site-postgresql": "site_postgres",
+                          "site-iam": "site_iam",
+                          "site-ingress": "site_ingress"}
+                if args.operation in owners:
+                    module = pinned(owners[args.operation])
+                    if args.operation == "site-ingress":
+                        module.iam_owner = pinned("site_iam")
                 owner = module
             return owner.run(types.SimpleNamespace(**globals()), args, source, cfg)
     check(args.operation is None and args.target_id is None, "INSTALL_ARGUMENTS_REQUIRED")
