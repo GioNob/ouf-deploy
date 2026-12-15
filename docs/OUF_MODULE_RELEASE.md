@@ -190,19 +190,40 @@ al commit, all'host e al digest. Non riutilizzare i job dei predecessori.
 
 ### Interfaccia di custodia e prove
 
-Il connettore richiesto sul socket Unix privato `a2-seaweedfs.sock` del
-journal, root 0600 con peer root, è un prerequisito da integrare.
-Il chiamante invia un documento C4 `ouf.site-seaweedfs-control.v1`
-con `pins`, `spec` e `action`. Per `[inspect]` richiede inventario esplicito.
-Per `[start]`, `[create, id]` e `[policy, id]` richiede anche il confronto
-atomico con `ifStateSha256`, il piano e l'intento approvati. Il custode
-deve verificare il binario locale, i volumi, l'esclusività della scrittura,
-la generazione, la proprietà e le policy effettive. Restituisce
-`requestSha256` e `state` con runtime e bucket secondo `control_state`.
-Ogni nuova risorsa riporta in `createdBy` il digest dell'intento. Solo
-`ABSENT` esplicito permette una creazione. Non sostituire una policy.
-Senza tale servizio l'operazione si arresta. Le prove locali simulano
-questo peer e non qualificano l'avvio del servizio sul banco.
+Sul nodo Linux predisporre `sessionRoot/weed` root 0555 con il digest
+del profilo. Servono Python con `os.unshare`, procfs e la possibilità di
+creare un namespace di rete e attivarne il loopback con `/usr/sbin/ip`.
+Il piano a freddo verifica binario e volumi vuoti. Non crea il socket.
+Con volumi occupati, directory privata preesistente o socket non
+raggiungibile conservare lo stato per la riconciliazione.
+
+Lo `start` approvato crea il custode locale e il socket Unix
+`a2-seaweedfs.sock` nel journal, root 0600 con verifica del peer root in
+entrambe le direzioni. Il listener TLS usa l'IP riservato da 10 in un
+namespace separato. Una coppia veth lo collega al bridge verificato del
+profilo senza aggiungere indirizzi al bridge. Nome del link, bridge,
+prefisso e gateway sono vincolati nel digest della configurazione.
+Nel namespace isolato avvia `weed server` come UID e GID dei volumi e
+passa il binario verificato, certificato e chiave tramite descrittori.
+Master, filer LevelDB e volume hanno directory distinte. La configurazione
+privata `sessionRoot/a2-seaweedfs-private/s3.json` contiene chiavi interne
+generate localmente e policy IAM per la coppia client e bucket. Il custode
+usa l'identità di bootstrap solo sul backend privato.
+
+Il protocollo C4 `ouf.site-seaweedfs-control.v1` confronta lo stato atteso
+con l'inventario e lega ogni effetto a mandato, review, intento e marcatore.
+Il custode serializza le richieste. `create` richiede assenza confermata da
+HeadBucket e rilegge il bucket dopo la creazione. `policy` attiva il
+collegamento tra sessione e identità IAM del solo bucket posseduto.
+Ogni risorsa conserva in `createdBy` il digest dell'intento. Il custode
+verifica la configurazione nativa e rifiuta sostituzioni o adozioni.
+
+Il listener verifica token, scadenza, firma SigV4 e hash del corpo prima
+di firmare la richiesta interna con l'identità confinata. Supporta GET,
+HEAD, PUT e DELETE su oggetto e le letture di bucket per UDP. La prima
+implementazione accetta PUT a corpo singolo fino a 64 MiB, chiavi con
+caratteri URI non riservati e slash, senza multipart o firma streaming.
+Verificare sul banco la compatibilità con le richieste dei client reali.
 
 Per ogni effetto rileggere i vincoli sotto lock e registrare il marcatore
 prima della richiesta. Su S3 usare SigV4 e TLS con CA, nome e leaf verificati
@@ -222,14 +243,22 @@ le risorse e rinvia alla ricevuta senza ripetere il PUT.
 Su interruzione conservare journal, sigilli e oggetti. Per piano e
 applicazione di ripresa usare `--resume-plan-sha256` con il digest originale
 e nuova review sul piano residuo. Accettare solo la transizione prevista.
+La catena ricostruisce ogni tentativo con il suo `sessionsSha256` approvato.
+Il piano residuo vincola le sessioni correnti anche dopo una riemissione.
+Le identità di risorsa e sonda dipendono dal profilo e dalla configurazione
+stabile. Un cambiamento delle sessioni tra piano e apply blocca l'effetto.
+La ricevuta `UNCERTAIN` distingue rilettura completa, solo controllo
+amministrativo e ultimo stato confermato. Conservare anche i sigilli.
 Se un PUT ha perso la risposta, rileggere contenuto e metadati prima di
 proseguire. Identità ambigua, effetto mancante dopo il marcatore o risposta
 incompatibile richiedono riconciliazione del custode. Nessun retry cieco.
 
-La suite `test_site_seaweedfs.py` distingue il doppio HTTPS su loopback dal
-test facoltativo con binario locale `weed`, identità sintetiche statiche e
-volume temporaneo. Il riavvio sullo stesso volume non certifica il recupero
-congiunto. Vedere il [registro D-065](CONFIGURATION_REGISTER.md).
+La suite `test_site_seaweedfs.py` esegue piano, review, applicazione,
+custode e listener su loopback con backend simulato e, se presente,
+con `weed` locale e gli stessi grant. In entrambi i casi simula il confine
+privilegiato del sistema operativo. Il riavvio nativo del solo backend
+su volumi temporanei lascia aperta la prova di ripristino congiunto.
+Vedere il [registro D-065](CONFIGURATION_REGISTER.md).
 
 ## MCP D-129
 

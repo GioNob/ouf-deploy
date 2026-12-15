@@ -1,5 +1,12 @@
 # Stato corrente OUF
 
+15 dicembre 2026 · Sprint 04, task 13. [Provisioning locale SeaweedFS](OUF_MODULE_RELEASE.md#interfaccia-di-custodia-e-prove)
+e ripresa con sessioni rinnovate verificati offline su backend simulato.
+Il fix 13-b verifica su loopback le coppie di porte base e gRPC anche
+quando Windows assegna porte effimere consecutive sopra 55535.
+Restano da provare il binario `weed`, i namespace Linux e il riavvio nativo
+sui tre volumi. Nessuna modifica al sito.
+
 15 dicembre 2026 · Sprint 04, task 11. Corretti offline i tre rilievi su
 [custodia PKI, verifica TLS e revoca](../tools/cert_autorenew/README.md#prima-emissione-per-host-con-a2).
 Restano da qualificare il firmatario e i servizi sul sito.

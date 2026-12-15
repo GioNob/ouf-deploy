@@ -59,14 +59,19 @@ def san(value):
         return name
 
 
-def desired(site, ci, host):
+def listener_targets(site, active, gateways):
     """Use 03's route-to-listener resolution, including cross-host flows and gateway routes."""
     from tools.site_profile.validate import _networks, _listeners
 
+    subnets, _, allocations = _networks(site, active)
+    targets, _, owners = _listeners(site, active, subnets, allocations, gateways)
+    return targets, owners
+
+
+def desired(site, ci, host):
     network = networks.desired(site, ci, host)
     active = {k: m for k, m in site["modules"].items() if m["enabled"]}
-    subnets, _, allocations = _networks(site, active)
-    targets, _, owners = _listeners(site, active, subnets, allocations, ci["gateways"])
+    targets, owners = listener_targets(site, active, ci["gateways"])
     pki, endpoints = site["pki"], site["endpoints"]
     refs = [pki[k] for k in ("caRef", "installerKeyRef", "attestorKeyRef",
                              "installerPublicKeyRef", "attestorPublicKeyRef")]
@@ -458,18 +463,22 @@ def authorize(inst, args, source, cfg):
             and all(set(t) == {"path", "sha256"} and re.fullmatch("[0-9a-f]{64}", t["sha256"])
                     for t in policy["tools"].values()), CUSTODY)
     # Network probes may take time. Re-read the grant at the point of use.
-    promotion.matches(promotion.record(mandate, promotion.MANDATE), policy, promotion.MANDATE)
-    promotion.current(policy, "validFrom", promotion.MANDATE, datetime.now(timezone.utc))
+    recheck_mandate(mandate, policy)
     bindings = {**identity, **scope, "step": "11", "seedRef": cfg["seedRef"],
                 "configSha256": digest(cfg), "mandateSha256": digest(policy), "desiredSha256": digest(spec),
                 "networksReceiptSha256": proof, "networkInputsSha256": digest([pins, engine])}
     return journal, bindings, policy, spec, used
 
 
-def reviewed(journal, plan, used):
-    review = promotion.record(journal / ("a2-review-" + plan["planSha256"] + ".json"), REVIEW)
-    bootstrap.verify_review(review, plan, REVIEW, contract=REVIEW_CONTRACT)
-    require(used.isdisjoint(promotion.review_keys(review)), REVIEW)
+def recheck_mandate(path, policy):
+    promotion.matches(promotion.record(path, promotion.MANDATE), policy, promotion.MANDATE)
+    promotion.current(policy, "validFrom", promotion.MANDATE, datetime.now(timezone.utc))
+
+
+def reviewed(journal, plan, used, *, contract=REVIEW_CONTRACT, denial=REVIEW):
+    review = promotion.record(journal / ("a2-review-" + plan["planSha256"] + ".json"), denial)
+    bootstrap.verify_review(review, plan, denial, contract=contract)
+    require(used.isdisjoint(promotion.review_keys(review)), denial)
     return review
 
 
@@ -506,16 +515,20 @@ def seal_path(root, attempt):
 
 
 def close_result(inst, journal, attempt, result):
+    seal_result(inst, path_for(journal, attempt, "result"), seal_path(inst.ROOT, attempt),
+                attempt, result, RECONCILE)
+
+
+def seal_result(inst, destination, path, attempt, result, denial):
     try:
-        bootstrap.append_record(inst, path_for(journal, attempt, "result"), result)
-        path = seal_path(inst.ROOT, attempt)
+        bootstrap.append_record(inst, destination, result)
         bootstrap.root_tree(path.parent)
         seal = bootstrap.closure(attempt, digest(result))
         write_file(path, canonical(seal))
         inst.sync_dir(path.parent)
-        promotion.matches(promotion.record(path, RECONCILE), seal, RECONCILE)
+        promotion.matches(promotion.record(path, denial), seal, denial)
     except OSError:
-        raise bootstrap.Invalid(RECONCILE, "$.paths.journal") from None
+        raise bootstrap.Invalid(denial, "$.paths.journal") from None
 
 
 def issue_identity(state):
