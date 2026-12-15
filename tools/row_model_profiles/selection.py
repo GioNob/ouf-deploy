@@ -140,7 +140,7 @@ def project(profiles_file, sources, approval, proofs, view, created, previous):
         require(source["mode"] in ("CSV", "SCHEMA") and ref["unitRef"] ==
                 ("collection:0" if source["mode"] == "SCHEMA" else "table:0"), "UNIT_KIND")
         schema = H({k: source[k] for k in ("schemaVersion", "projection")})
-        require(schema == digest(ref["schemaHash"]) == rule["schemaHash"] and rule["catalogHash"] == view["catalog"]["hash"]
+        require(schema_matches(source, rule, ref, schema) and rule["catalogHash"] == view["catalog"]["hash"]
                 and all(rule[k] == source[k] for k in ("sourceId", "unitProfileRef",
                                                        "schemaHash", "schemaVersion")), "SOURCE_PIN")
         if source["mode"] == "CSV" or "source" in rule:
@@ -159,3 +159,25 @@ def project(profiles_file, sources, approval, proofs, view, created, previous):
         units.append(dict(tenant=scope[0], unitProfileRef=ref, contracts=CONTRACTS))
     require(units and len(units) == len(sources) == len(proofs) == len(approval["selection"]), "UNITS_COUNT")
     return units_env(units, approval["unitsHash"])
+
+
+def schema_matches(source, rule, ref, schema):
+    native = digest(ref["schemaHash"])
+    return schema == rule["schemaHash"] and (source["mode"] == "CSV" or schema == native)
+
+
+def csv_selection(pin, source):
+    """Runtime evidence only. No selection, catalog or publication at deploy time."""
+    if pin is None and source is None:
+        return {}
+    require(type(pin) is dict and type(source) is dict and source.get("mode") == "CSV", "CSV_SOURCE")
+    unit = source.get("unitProfileRef")
+    require(type(unit) is dict and unit.get("unitRef") == "table:0" and unit == pin.get("unitProfileRef")
+            and identifier(source.get("sourceId")) == pin.get("sourceId"), "CSV_UNIT")
+    observed = source.get("observed")
+    require(type(observed) is dict and digest(observed.get("fileHash")) == pin.get("fileHash"), "CSV_FILE_PIN")
+    native = digest(unit.get("schemaHash"))
+    model = H({key: source.get(key) for key in ("schemaVersion", "projection")})
+    require(source.get("schemaVersion") and source.get("projection") and model == source.get("schemaHash")
+            and H(source) == pin.get("profileHash"), "CSV_MODEL_PIN")
+    return {"nativeSchemaHash": native, "modelSchemaHash": model}

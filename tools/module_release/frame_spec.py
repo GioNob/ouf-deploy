@@ -237,6 +237,10 @@ def create_request(spec, image_facts, plan_sha256):
 
 def create_with_custody(spec, image_facts, plan_sha256):
     request = create_request(spec, image_facts, plan_sha256)
+    return request, install_custody(spec)
+
+
+def install_custody(spec):
     section = install_section(spec["install"])
     uid = int(section["user"].split(":")[0])
     groups = set(map(int, section["groupAdd"] + section["user"].split(":")[1:]))
@@ -245,7 +249,7 @@ def create_with_custody(spec, image_facts, plan_sha256):
                    for row in section["binds"]]
     except OSError:
         raise SpecHeld("BIND_CUSTODY_UNPROVEN") from None
-    return request, custody
+    return custody
 
 
 _build_create = build_create
@@ -272,3 +276,35 @@ def bind_owners(entry, mount, info, writable_uid):
         check(writable_uid is not None and stat.S_ISDIR(info.st_mode), "BIND_SHARED_RO_DIRECTORY_REQUIRED")
         owners.add(writable_uid)
     return owners
+
+
+def directory_mount(row, profile):
+    """Dynamic directories are never admitted by the immutable file grammar."""
+    check(isinstance(row, dict) and set(row) == {
+        "root", "source", "target", "mode", "uid", "gid", "permissions"
+    }, "INVALID_DIRECTORY")
+    root, source, target = (path(row[k]) for k in ("root", "source", "target"))
+    check(isinstance(profile.get("bindRoots"), list) and row["root"] in profile["bindRoots"]
+          and root in source.parents and disjoint(root, SYSTEM)
+          and disjoint(source, map(PurePosixPath, ("/tmp", "/var/tmp"))), "DIRECTORY_ROOT_DENIED")
+    check(disjoint(target, SYSTEM) or PurePosixPath("/run") in target.parents
+          and disjoint(target, [PurePosixPath("/run/docker.sock")]), "DIRECTORY_TARGET_DENIED")
+    check(row["mode"] in ("rw", "dirRo") and
+          all(type(row[k]) is int and 0 <= row[k] < 2**32 - 1 for k in ("uid", "gid"))
+          and matches(r"07[05]0", row["permissions"]), "INVALID_DIRECTORY_ACCESS")
+    base = {k: row[k] for k in ("source", "target", "mode")}
+    mount = bind_shape(base, profile.get("bindRoots"), profile)
+    mount["BindOptions"] = {"NonRecursive": True}
+    return mount
+
+
+def directory_facts(row, profile):
+    directory_mount(row, profile)
+    base = {k: row[k] for k in ("source", "target", "mode")}
+    try:
+        _, facts = bind_facts(base, profile["bindRoots"], profile=profile, writable_uid=row["uid"])
+    except OSError:
+        raise SpecHeld("DIRECTORY_CUSTODY_UNPROVEN") from None
+    check(stat.S_ISDIR(facts["mode"]) and stat.S_IMODE(facts["mode"]) == int(row["permissions"], 8)
+          and all(facts[k] == row[k] for k in ("uid", "gid")), "DIRECTORY_ACCESS_CHANGED")
+    return facts

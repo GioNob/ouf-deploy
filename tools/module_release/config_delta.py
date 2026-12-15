@@ -8,7 +8,7 @@ from .contract import digest
 from .public_output import fingerprint, run_fields
 from .profile_options import INLINE_SECRET, credential_name, delta_has_inline_secret, inline_secret
 from .contract import NAME, matches
-from .frame_spec import SpecHeld, check_file_env, disjoint, validate_bind, validate_env
+from .frame_spec import directory_mount, SpecHeld, check_file_env, disjoint, validate_bind, validate_env
 
 
 def check(ok, code):
@@ -16,9 +16,9 @@ def check(ok, code):
         raise SpecHeld(code)
 
 
-def file_references(env, mounts):
+def file_references(env, mounts, directories=()):
     refs = [f"{row['name']}={row['after']}" for row in env if row["after"] is not None]
-    check_file_env(refs, mounts)
+    check_file_env(*renewable_refs(refs, mounts, directories))
 
 
 def inspect_binds(mounts):
@@ -46,10 +46,10 @@ def validate_delta(delta, policy, module, *, predecessor_mounts=()):
     """policy is the installed profile for this module, outside configDelta."""
     check(policy.get("module") == module, "DELTA_POLICY_MODULE")
     check(not delta_has_inline_secret(dict(policy, configDelta=delta)), INLINE_SECRET)
-    check(isinstance(delta, dict) and set(delta) <= {"env", "binds", "aliases"}, "INVALID_DELTA")
+    check(isinstance(delta, dict) and set(delta) <= {"env", "binds", "aliases", "directories"}, "INVALID_DELTA")
     env, binds, aliases = delta.get("env", []), delta.get("binds", []), delta.get("aliases", {})
     check(isinstance(env, list) and isinstance(binds, list) and isinstance(aliases, dict), "INVALID_DELTA")
-    check(env or binds or any(aliases.values()), "EMPTY_DELTA")
+    check(env or binds or delta.get("directories") or any(aliases.values()), "EMPTY_DELTA")
     allowed, shown = policy.get("envAllowlist", []), policy.get("showValues", [])
     check(all(isinstance(v, list) and all(matches(r"[A-Z_][A-Z0-9_]*", k) for k in v)
               for v in (allowed, shown)) and set(shown) <= set(allowed), "INVALID_ENV_ALLOWLIST")
@@ -71,7 +71,7 @@ def validate_delta(delta, policy, module, *, predecessor_mounts=()):
         check(disjoint(target, targets), "MOUNT_TARGET_OVERLAP")
         targets.append(target)
         mounts.append(mount)
-    file_references(env, mounts)
+    validate_directories(delta, policy, predecessor_mounts, targets, mounts, env, binds)
     for network, additions in aliases.items():
         check(network in policy["networks"] and isinstance(additions, list) and additions
               and all(matches(NAME, alias) and not matches(r"[a-f0-9]{12}", alias) for alias in additions),
@@ -116,7 +116,7 @@ def overlay(create_body, delta, predecessor_env):
     body = deepcopy(create_body)
     if delta.get("env"):
         body["Env"] = changed_env(body.get("Env"), delta["env"], predecessor_env)
-    host = body["HostConfig"]
+    host = directory_overlay(body["HostConfig"], delta)
     if delta.get("binds"):
         existing = list(host.get("Binds") or ())
         host["Binds"] = existing + [f"{b['source']}:{b['target']}:ro" for b in delta["binds"]]
@@ -151,7 +151,7 @@ def expected_after(predecessor_inspect, delta):
         occupied.append(target)
         doc["Mounts"].append({"Type": "bind", "Source": bind["source"], "Destination": bind["target"],
                               "Mode": "ro", "RW": False, "Propagation": "rprivate"})
-    file_references(delta.get("env", []), inspect_binds(doc["Mounts"]))
+    project_directories(delta, doc, predecessor_inspect, occupied)
     return doc
 
 
@@ -160,7 +160,7 @@ def approval_lines(delta, show_values=()):
     check(not delta_has_inline_secret(profile), INLINE_SECRET)
     env = delta.get("env", [])
 
-    private = bool(run_fields() or delta.get("binds") or any(r["name"].endswith("_FILE") for r in env))
+    private = bool(run_fields() or delta.get("directories") or delta.get("binds") or any(r["name"].endswith("_FILE") for r in env))
     algorithm = "hmac-sha256" if private else "sha256"
 
     def mark(field, value):
@@ -173,7 +173,7 @@ def approval_lines(delta, show_values=()):
             return "assente" if value is None else json.dumps(value)
         return algorithm + " " + mark(["env", name, side], value)
 
-    lines = []
+    lines = directory_lines(delta)
     for row in env:
         name = row["name"]
         check(matches(r"[A-Z_][A-Z0-9_]*", name), "INVALID_ENV")
@@ -187,4 +187,77 @@ def approval_lines(delta, show_values=()):
         net = mark("alias.network", network)
         for alias in additions:
             lines.append(f"Alias {algorithm} {mark(['alias', network], alias)} · rete {algorithm} {net}")
+    return lines
+
+
+def renewable_refs(refs, mounts, directories):
+    # Only a direct child of an explicitly reviewed renewable directory.
+    roots = {PurePosixPath(d["target"]) for d in directories if d["mode"] == "dirRo"}
+    return ([ref for ref in refs if not roots or PurePosixPath(ref.partition("=")[2]).parent not in roots],
+                   [mount for mount in mounts if PurePosixPath(mount["Target"]) not in roots])
+
+
+def validate_directories(delta, policy, predecessor_mounts, targets, mounts, env, binds):
+    directories = delta.get("directories", [])
+    check(isinstance(directories, list), "INVALID_DIRECTORY")
+    sources = [PurePosixPath(b["source"]) for b in binds]
+    for row in directories:
+        mount = directory_mount(row, policy)
+        source, target = PurePosixPath(row["source"]), PurePosixPath(row["target"])
+        check(disjoint(source, sources), "DIRECTORY_SOURCE_OVERLAP")
+        sources.append(source)
+        existing = [m for m in predecessor_mounts if m["Destination"] == row["target"]]
+        if existing:
+            check(len(existing) == 1 and same_directory(existing[0], row), "DIRECTORY_MOUNT_CHANGED")
+            targets.remove(target)
+        check(disjoint(target, targets), "MOUNT_TARGET_OVERLAP")
+        targets.append(target)
+        mounts.append(mount)
+    file_references(env, mounts, directories)
+
+
+def same_directory(mount, row):
+    return (mount["Type"] == "bind" and mount.get("Source") == row["source"]
+            and mount.get("RW") is (row["mode"] == "rw")
+            and mount.get("Propagation") == "rprivate"
+            and mount.get("Mode") in ("", "rw" if row["mode"] == "rw" else "ro"))
+
+
+def directory_overlay(host, delta):
+    for row in delta.get("directories", []):
+        mounts = host.get("Mounts") or []
+        expected = {"Type": "bind", "Source": row["source"], "Target": row["target"],
+                    "ReadOnly": row["mode"] == "dirRo", "BindOptions": {"NonRecursive": True}}
+        existing = [m for m in mounts if m["Target"] == row["target"]]
+        if existing:
+            check(len(existing) == 1 and {"ReadOnly": False, **existing[0]} == expected,
+                  "DIRECTORY_MOUNT_CHANGED")
+        else:
+            host["Mounts"] = [*mounts, expected]
+    return host
+
+
+def project_directories(delta, doc, predecessor_inspect, occupied):
+    directories = delta.get("directories", [])
+    for row in directories:
+        target = PurePosixPath(row["target"])
+        existing = [m for m in doc["Mounts"] if m["Destination"] == str(target)]
+        if existing:
+            check(len(existing) == 1 and same_directory(existing[0], row)
+                  and any(m["Target"] == str(target) for m in predecessor_inspect["HostConfig"].get("Mounts") or ()),
+                  "DIRECTORY_MOUNT_CHANGED")
+            occupied.remove(target)
+        check(disjoint(target, occupied), "MOUNT_TARGET_OVERLAP")
+        occupied.append(target)
+        if not existing:
+            doc["Mounts"].append({"Type": "bind", "Source": row["source"], "Destination": row["target"],
+                                  "Mode": "", "RW": row["mode"] == "rw", "Propagation": "rprivate"})
+    file_references(delta.get("env", []), inspect_binds(doc["Mounts"]), directories)
+
+
+def directory_lines(delta):
+    lines = []
+    for row in delta.get("directories", []):
+        check(row["mode"] in ("rw", "dirRo"), "INVALID_DIRECTORY")
+        lines.append("Directory " + row["mode"] + " hmac-sha256 " + fingerprint("directory", row))
     return lines

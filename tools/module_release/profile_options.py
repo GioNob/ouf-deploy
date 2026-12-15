@@ -47,6 +47,9 @@ def reviewed(profile):
     if not isinstance(profile, Mapping):
         return False
     migration = profile.get("migration")
+    proof = profile.get("csvV2")
+    if isinstance(proof, Mapping) and proof.get("retained"):
+        return True  # Preserve directory pins on a configuration-neutral image update.
     return "configDelta" in profile or (profile.get("readyReturn") is True and isinstance(migration, Mapping)
             and migration.get("mode") == "none" and not {"database", "flyway"}.intersection(migration))
 

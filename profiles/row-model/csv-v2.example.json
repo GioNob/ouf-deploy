@@ -1,0 +1,2659 @@
+{
+  "contract": "ouf.deploy.csv.dynamic.v2",
+  "owners": {
+    "tenant": "00000000-0000-4000-8000-000000000001",
+    "issuer": "https://<issuer>/realm",
+    "oidc": "https://<issuer>/realm/token",
+    "audience": "fixture-audience",
+    "installation": "fixture-install",
+    "mandateIssuer": "fixture-mandate",
+    "thsClient": "fixture-ths",
+    "ths": "https://<ths>",
+    "host": "gateway.example.invalid",
+    "exchange": "<exchange>",
+    "batch": "https://<batch>",
+    "rights": "https://<rights>/rights",
+    "listen": "<state>:8443",
+    "manifest": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    "mcp": "fixture-mcp",
+    "mcpLeaf": "1111111111111111111111111111111111111111111111111111111111111111",
+    "onboarding": "fixture-onboarding",
+    "onboardingLeaf": "2222222222222222222222222222222222222222222222222222222222222222",
+    "authorization": "fixture-authorization",
+    "authorizationLeaf": "3333333333333333333333333333333333333333333333333333333333333333",
+    "semantic": "fixture-semantic",
+    "semanticLeaf": "4444444444444444444444444444444444444444444444444444444444444444",
+    "ingestion": "fixture-ingestion",
+    "ingestionLeaf": "5555555555555555555555555555555555555555555555555555555555555555",
+    "udp": "fixture-udp",
+    "udpLeaf": "6666666666666666666666666666666666666666666666666666666666666666",
+    "ingestionPeer": "7777777777777777777777777777777777777777777777777777777777777777",
+    "onboardingUdpPeer": "8888888888888888888888888888888888888888888888888888888888888888",
+    "authorizationUdpPeer": "9999999999999999999999999999999999999999999999999999999999999999",
+    "ingestionUdpPeer": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "stateLeaf": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "authorizationPeer": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "onboardingPeer": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+    "relayLeaf": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    "picker": "https://<picker>/trusted-human/managed-files/",
+    "upload": "https://<upload>/api/managed-sources/v1/files",
+    "publicGateway": "<public>",
+    "onboardingBundle": "onboarding-mtls",
+    "authorizationBundle": "authorization-mtls",
+    "csvEnvironment": "fixture"
+  },
+  "properties": {
+    "mcp": {
+      "OUF_ANALYSIS_ROW_MODEL_ENABLED": "true",
+      "OUF_ANALYSIS_ROW_MODEL_V2_ENABLED": "true",
+      "OUF_ANALYSIS_FILE_UNIT_BATCH_ENABLED": "true",
+      "OUF_ANALYSIS_RUN_ENABLED": "false",
+      "MCP_TABLE_REVIEW_ORIGIN": "https://<ths>",
+      "MCP_OIDC_CLIENT_ID": "fixture-mcp",
+      "MCP_OIDC_TOKEN_ENDPOINT": "https://<issuer>/realm/token",
+      "MCP_OIDC_CLIENT_SECRET_FILE": "/materials/mcp_oidc_client_secret_file",
+      "MCP_GATEWAY_ENDPOINT": "https://<public>/internal/capabilities/v1/execute",
+      "MCP_MANAGED_UPLOAD_ENABLED": "picker",
+      "MCP_MANAGED_FILE_PICKER_URL": "https://<picker>/trusted-human/managed-files/",
+      "MCP_ANALYSIS_BATCH_GATEWAY_ENDPOINT": "https://<batch>",
+      "MCP_ANALYSIS_BATCH_GATEWAY_CA_FILE": "/materials/mcp_analysis_batch_gateway_ca_file",
+      "MCP_ANALYSIS_BATCH_WORKLOAD_CERT_FILE": "/materials/mcp_analysis_batch_workload_cert_file",
+      "MCP_ANALYSIS_BATCH_WORKLOAD_KEY_FILE": "/materials/mcp_analysis_batch_workload_key_file",
+      "MCP_ANALYSIS_BATCH_STATE_LISTEN": "<state>:8443",
+      "MCP_ANALYSIS_BATCH_STATE_CA_FILE": "/materials/mcp_analysis_batch_state_ca_file",
+      "MCP_ANALYSIS_BATCH_STATE_CERT_FILE": "/materials/mcp_analysis_batch_state_cert_file",
+      "MCP_ANALYSIS_BATCH_STATE_KEY_FILE": "/materials/mcp_analysis_batch_state_key_file",
+      "MCP_ANALYSIS_BATCH_STATE_GATEWAY_CERT_SHA256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "MCP_GATEWAY_PRIVATE_ENDPOINT": "https://gateway.example.invalid",
+      "MCP_GATEWAY_PRIVATE_CA_FILE": "/materials/mcp_gateway_private_ca_file",
+      "MCP_GATEWAY_PRIVATE_CERT_FILE": "/materials/mcp_gateway_private_cert_file",
+      "MCP_GATEWAY_PRIVATE_KEY_FILE": "/materials/mcp_gateway_private_key_file"
+    },
+    "gateway": {
+      "OUF_GATEWAY_INCLUDE_ROW_MODEL_V2": "true",
+      "OUF_GATEWAY_INCLUDE_ROW_MODEL_EXCHANGE": "true",
+      "OUF_ANALYSIS_BATCH_PROFILE": "/materials/ouf_analysis_batch_profile",
+      "gateway.sourceApi.internalHost": "gateway.example.invalid",
+      "gateway.rowModel.exchangeHost": "<exchange>",
+      "gateway.sourceApi.fetchScope": "ouf.source.api.fetch",
+      "gateway.rateLimits.rowModel.count": "20",
+      "gateway.rateLimits.rowModel.timeWindowSeconds": "20",
+      "iam.workloadClients.mcpServer": "fixture-mcp",
+      "gateway.rowModel.clientCertSha256.mcp": "1111111111111111111111111111111111111111111111111111111111111111",
+      "iam.workloadClients.onboarding": "fixture-onboarding",
+      "gateway.rowModel.clientCertSha256.onboarding": "2222222222222222222222222222222222222222222222222222222222222222",
+      "iam.workloadClients.authorization": "fixture-authorization",
+      "gateway.rowModel.clientCertSha256.authorization": "3333333333333333333333333333333333333333333333333333333333333333",
+      "iam.workloadClients.semantic": "fixture-semantic",
+      "gateway.rowModel.clientCertSha256.semantic": "4444444444444444444444444444444444444444444444444444444444444444",
+      "iam.workloadClients.ingestion": "fixture-ingestion",
+      "gateway.rowModel.clientCertSha256.ingestion": "5555555555555555555555555555555555555555555555555555555555555555",
+      "iam.workloadClients.udp": "fixture-udp",
+      "gateway.rowModel.clientCertSha256.udp": "6666666666666666666666666666666666666666666666666666666666666666",
+      "services.bindings.ouf-onboarding": "<ouf-onboarding>",
+      "services.ports.ouf-onboarding": "8443",
+      "services.bindings.ouf-semantic-registry": "<ouf-semantic-registry>",
+      "services.ports.ouf-semantic-registry": "8443",
+      "services.bindings.ouf-ingestion-runtime": "<ouf-ingestion-runtime>",
+      "services.ports.ouf-ingestion-runtime": "8443",
+      "services.bindings.ouf-udp-object-resolution": "<ouf-udp-object-resolution>",
+      "services.ports.ouf-udp-object-resolution": "8443",
+      "--include-analysis-batch-start": "true",
+      "installationId": "fixture-install",
+      "issuer": "fixture-mandate",
+      "workload": "fixture-mcp",
+      "listen.mcpCertSha256": "1111111111111111111111111111111111111111111111111111111111111111",
+      "listen.humanRelayCertSha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "rowModelEnabled": "true",
+      "rowModelV2Enabled": "true"
+    },
+    "onboarding": {
+      "OUF_ONB_ROW_MODEL_ENABLED": "true",
+      "OUF_ONB_ROW_MODEL_V2_ENABLED": "true",
+      "OUF_ONB_ROW_MODEL_CSV_SCHEMA_VERSION": "fixture-OUF_ONB_ROW_MODEL_CSV_SCHEMA_VERSION",
+      "OUF_ONB_ROW_MODEL_CSV_POLICY_VERSION": "fixture-OUF_ONB_ROW_MODEL_CSV_POLICY_VERSION",
+      "OUF_ONB_ROW_MODEL_CSV_ELIGIBLE_FROM": "2026-01-01T00:00:00Z",
+      "OUF_ONB_ROW_MODEL_INGESTION_READERS": "ouf.row-model.v2,ouf.mapping-bundle.v1,ouf.lot-outcome.v1",
+      "OUF_ONB_ROW_MODEL_UDP_READERS": "ouf.row-model.v2,ouf.mapping-bundle.v1,ouf.lot-outcome.v1",
+      "OUF_ONB_ROW_MODEL_WORKLOAD_CLIENT": "fixture-onboarding",
+      "OUF_ONB_ROW_MODEL_GATEWAY_AUDIENCE": "fixture-audience",
+      "OUF_ONB_ROW_MODEL_GATEWAY_ISSUER": "https://<issuer>/realm",
+      "OUF_ONB_ROW_MODEL_ISSUER_PUBLIC_KEY": "/materials/ouf_onb_row_model_issuer_public_key",
+      "OUF_ONB_ROW_MODEL_INGESTION_CLIENT": "fixture-ingestion",
+      "OUF_ONB_ROW_MODEL_UDP_CLIENT": "fixture-udp",
+      "OUF_ONB_ROW_MODEL_SEMANTIC_CLIENT": "fixture-semantic",
+      "OUF_ONB_ROW_MODEL_WORKLOAD_TENANT": "00000000-0000-4000-8000-000000000001",
+      "OUF_ONB_ROW_MODEL_CATALOG_TOKEN_FILE": "/run/scopes/ouf.semantic.row-model.read",
+      "OUF_ONB_ROW_MODEL_ASSESS_TOKEN_FILE": "/run/scopes/ouf.semantic.row-model.assess",
+      "OUF_ONB_ROW_MODEL_CATALOG_URL": "https://gateway.example.invalid/api/internal/v1/semantic/row-model/catalog",
+      "OUF_ONB_ROW_MODEL_ASSESS_URL": "https://gateway.example.invalid/api/internal/v1/semantic/row-model/assess",
+      "OUF_ONB_ROW_MODEL_TERMS_URL": "https://gateway.example.invalid/api/internal/v1/semantic/row-model/terms",
+      "OUF_ONB_ROW_MODEL_CODELIST_URL": "https://gateway.example.invalid/api/internal/v1/semantic/row-model/codelist",
+      "OUF_ONB_ROW_CONTROL_ENABLED": "true",
+      "OUF_ONB_ROW_CONTROL_ROUTES_FILE": "/materials/ouf_onb_row_control_routes_file",
+      "ouf.onboarding.row-control.issuer": "https://<issuer>/realm",
+      "ouf.onboarding.row-control.audience": "fixture-audience",
+      "ouf.onboarding.row-control.issuer-public-key": "/materials/ouf-onboarding-row-control-issuer-public-key",
+      "ouf.authorization.ths.public-origin": "https://<ths>",
+      "OUF_RUNTIME_PUBLICATIONS_TENANT_ID": "00000000-0000-4000-8000-000000000001",
+      "ouf.onboarding.row-control.periodic-enabled": "false",
+      "ouf.authorization.row-control.periodic-enabled": "false",
+      "ouf.authorization.analysis-mandate.enabled": "true",
+      "ouf.authorization.analysis-mandate.installation": "fixture-install",
+      "ouf.authorization.analysis-mandate.issuer": "fixture-mandate",
+      "ouf.authorization.analysis-mandate.mcp-workload": "fixture-mcp",
+      "ouf.authorization.analysis-mandate.ths-client": "fixture-ths",
+      "ouf.authorization.analysis-mandate.gateway-cert-sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "ouf.authorization.analysis-mandate.rights-uri": "https://<rights>/rights",
+      "ouf.authorization.analysis-mandate.rights-ssl-bundle": "fixture-ouf-authorization-analysis-mandate-rights-ssl-bundle",
+      "ouf.onboarding.row-control.periodic-gateway-sha256": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "server.ssl.enabled": "true",
+      "server.ssl.client-auth": "need",
+      "server.ssl.bundle": "fixture-server-ssl-bundle",
+      "ouf.managed-file-picker.gateway-upload-url": "https://<upload>/api/managed-sources/v1/files",
+      "ouf.managed-file-picker.internal-network": "false",
+      "ouf.onboarding.row-model.csv-environment": "fixture"
+    },
+    "semantic": {
+      "OUF_SEM_ROW_MODEL_ENABLED": "true",
+      "OUF_SEM_ROW_MODEL_REMOTE_ENABLED": "true",
+      "OUF_SEM_ROW_MODEL_V2_ENABLED": "true",
+      "OUF_ONTOPIA_MIRROR_ENABLED": "true",
+      "OUF_ONTOPIA_SNAPSHOT_DIRECTORY": "/materials/ouf_ontopia_snapshot_directory",
+      "OUF_ONTOPIA_MANIFEST_SHA256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "OUF_SEM_ROW_MODEL_RELEASE_FILE": "/materials/ouf_sem_row_model_release_file",
+      "OUF_SEM_ROW_MODEL_CATALOG_FILE": "/materials/ouf_sem_row_model_catalog_file",
+      "OUF_SEM_ROW_MODEL_CSV_KEY_FILE": "/materials/ouf_sem_row_model_csv_key_file",
+      "OUF_SEM_ROW_MODEL_TENANT": "00000000-0000-4000-8000-000000000001",
+      "OUF_SEM_ROW_MODEL_ONBOARDING_CLIENT": "fixture-onboarding",
+      "OUF_SEM_ROW_MODEL_TOKEN_ENDPOINT": "https://<issuer>/realm/token",
+      "OUF_SEM_ROW_MODEL_CLIENT_ID": "fixture-semantic",
+      "OUF_SEM_ROW_MODEL_CLIENT_SECRET_FILE": "/materials/ouf_sem_row_model_client_secret_file",
+      "OUF_SEM_ROW_MODEL_ATTEST_URI": "https://gateway.example.invalid/api/internal/v2/onboarding/row-model/attest",
+      "OUF_SEM_ROW_MODEL_INVALIDATE_URI": "https://gateway.example.invalid/api/internal/v2/onboarding/row-model/catalog-changed",
+      "OUF_SEM_REVIEW_BATCH_ENABLED": "true",
+      "OUF_DISCOVERY_WORKER_ENABLED": "true",
+      "OUF_IAM_ENABLED": "true",
+      "OUF_IAM_ISSUER": "https://<issuer>/realm",
+      "OUF_IAM_AUDIENCE": "fixture-audience",
+      "OUF_SEMANTIC_DELEGATION_WORKLOAD": "fixture-mcp",
+      "OUF_SEMANTIC_DISCOVERY_DELEGATION_WORKLOAD": "fixture-mcp",
+      "OUF_SEMANTIC_DELEGATION_KEY_FILE": "/materials/ouf_semantic_delegation_key_file",
+      "OUF_SEMANTIC_DISCOVERY_DELEGATION_KEY_FILE": "/materials/ouf_semantic_discovery_delegation_key_file"
+    },
+    "ingestion": {
+      "ouf.ingestion.mapping-bundle.enabled": "true",
+      "ouf.ingestion.mapping-bundle.controls-enabled": "true",
+      "ouf.ingestion.activation.enabled": "true",
+      "ouf.ingestion.execution.enabled": "true",
+      "OUF_ING_VERTICAL_ENABLED": "false",
+      "ouf.ingestion.mapping-bundle.periodic-enabled": "false",
+      "OUF_ING_IAM_ENABLED": "true",
+      "OUF_ING_IAM_ISSUER": "https://<issuer>/realm",
+      "OUF_ING_IAM_AUDIENCE": "fixture-audience",
+      "ouf.ingestion.activation.gateway-url": "https://gateway.example.invalid",
+      "ouf.ingestion.activation.token-file": "/run/lot/ouf.onboarding.configuration.read",
+      "ouf.ingestion.activation.tenant-id": "00000000-0000-4000-8000-000000000001",
+      "ouf.ingestion.mapping-bundle.directory": "/data/journal",
+      "ouf.ingestion.mapping-bundle.authority-directory": "/data/authority",
+      "ouf.ingestion.mapping-bundle.token-directory": "/run/lot",
+      "ouf.ingestion.mapping-bundle.client-certificate-sha256": "sha256:5555555555555555555555555555555555555555555555555555555555555555",
+      "ouf.ingestion.mapping-bundle.gateway-certificate-sha256": "sha256:7777777777777777777777777777777777777777777777777777777777777777",
+      "ouf.ingestion.mapping-bundle.onboarding-client": "fixture-onboarding",
+      "ouf.ingestion.mapping-bundle.authorization-client": "fixture-authorization",
+      "ouf.ingestion.mapping-bundle.ingestion-reader": "fixture-ingestion",
+      "ouf.ingestion.mapping-bundle.udp-reader": "fixture-udp",
+      "ouf.ingestion.mapping-bundle.onboarding-decision-path": "/api/internal/v1/onboarding/ingestion-decision",
+      "ouf.ingestion.mapping-bundle.authorization-decision-path": "/api/internal/v1/authorization/ingestion-decision",
+      "ouf.ingestion.mapping-bundle.exchange-gateway-url": "https://<exchange>"
+    },
+    "udp": {
+      "OUF_UDP_DEFERRED_VISIBILITY_ENABLED": "true",
+      "ouf.udp.deferred-visibility.periodic-enabled": "false",
+      "ouf.udp.deferred-visibility.draining": "false",
+      "OUF_UDP_IAM_ENABLED": "true",
+      "OUF_UDP_IAM_ISSUER": "https://<issuer>/realm",
+      "OUF_UDP_IAM_AUDIENCE": "fixture-audience",
+      "OUF_UDP_TENANT_ID": "00000000-0000-4000-8000-000000000001",
+      "OUF_UDP_SEARCH_TENANT_ID": "00000000-0000-4000-8000-000000000001",
+      "OUF_UDP_MATERIALIZATION_RECOVERY_ENABLED": "true",
+      "OUF_UDP_EXECUTION_ENABLED": "true",
+      "OUF_UDP_EXECUTION_GATEWAY_URL": "https://gateway.example.invalid",
+      "OUF_UDP_EXECUTION_TOKEN_FILE": "/materials/ouf_udp_execution_token_file",
+      "OUF_UDP_ONBOARDING_WORKLOAD": "fixture-onboarding",
+      "OUF_UDP_AUTHORIZATION_WORKLOAD": "fixture-authorization",
+      "OUF_UDP_INGESTION_WORKLOAD": "fixture-ingestion",
+      "ouf.udp.mapping-reader": "fixture-udp",
+      "ouf.udp.deferred-visibility.periodic-onboarding-certificate-sha256": "sha256:8888888888888888888888888888888888888888888888888888888888888888",
+      "ouf.udp.deferred-visibility.periodic-authorization-certificate-sha256": "sha256:9999999999999999999999999999999999999999999999999999999999999999",
+      "ouf.udp.deferred-visibility.periodic-ingestion-certificate-sha256": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "SPRING_FLYWAY_LOCATIONS": "classpath:db/migration,classpath:db/lot",
+      "OUF_UDP_SEARCH_ISSUER": "https://<issuer>/realm",
+      "OUF_UDP_SEARCH_AUDIENCE": "fixture-audience",
+      "OUF_UDP_SEARCH_WORKLOAD": "fixture-mcp",
+      "OUF_UDP_SEARCH_OWNER_KEY_FILE": "/materials/ouf_udp_search_owner_key_file",
+      "ouf.udp.execution.csv-token-directory": "/run/csv-udp"
+    }
+  },
+  "before": {
+    "mcp": {
+      "MCP_OIDC_CLIENT_ID": "fixture-mcp",
+      "MCP_OIDC_TOKEN_ENDPOINT": "https://<issuer>/realm/token",
+      "MCP_OIDC_CLIENT_SECRET_FILE": "/materials/mcp_oidc_client_secret_file",
+      "MCP_GATEWAY_ENDPOINT": "https://<public>/internal/capabilities/v1/execute",
+      "MCP_MANAGED_UPLOAD_ENABLED": "picker",
+      "MCP_MANAGED_FILE_PICKER_URL": "https://<picker>/trusted-human/managed-files/",
+      "OUF_ANALYSIS_FILE_UNIT_BATCH_ENABLED": "false"
+    },
+    "gateway": {
+      "--include-analysis-batch-start": "true"
+    },
+    "onboarding": {
+      "ouf.authorization.ths.public-origin": "https://<ths>",
+      "OUF_RUNTIME_PUBLICATIONS_TENANT_ID": "00000000-0000-4000-8000-000000000001",
+      "ouf.managed-file-picker.gateway-upload-url": "https://<upload>/api/managed-sources/v1/files"
+    },
+    "semantic": {
+      "OUF_SEM_REVIEW_BATCH_ENABLED": "true",
+      "OUF_DISCOVERY_WORKER_ENABLED": "true",
+      "OUF_IAM_ENABLED": "true",
+      "OUF_IAM_ISSUER": "https://<issuer>/realm",
+      "OUF_IAM_AUDIENCE": "fixture-audience",
+      "OUF_SEMANTIC_DELEGATION_WORKLOAD": "fixture-mcp",
+      "OUF_SEMANTIC_DISCOVERY_DELEGATION_WORKLOAD": "fixture-mcp",
+      "OUF_SEMANTIC_DELEGATION_KEY_FILE": "/materials/ouf_semantic_delegation_key_file",
+      "OUF_SEMANTIC_DISCOVERY_DELEGATION_KEY_FILE": "/materials/ouf_semantic_discovery_delegation_key_file"
+    },
+    "ingestion": {},
+    "udp": {
+      "OUF_UDP_IAM_ENABLED": "true",
+      "OUF_UDP_IAM_ISSUER": "https://<issuer>/realm",
+      "OUF_UDP_IAM_AUDIENCE": "fixture-audience",
+      "OUF_UDP_TENANT_ID": "00000000-0000-4000-8000-000000000001",
+      "OUF_UDP_SEARCH_TENANT_ID": "00000000-0000-4000-8000-000000000001",
+      "OUF_UDP_MATERIALIZATION_RECOVERY_ENABLED": "true",
+      "OUF_UDP_EXECUTION_ENABLED": "true",
+      "OUF_UDP_EXECUTION_GATEWAY_URL": "https://gateway.example.invalid",
+      "OUF_UDP_EXECUTION_TOKEN_FILE": "/materials/ouf_udp_execution_token_file",
+      "OUF_UDP_SEARCH_ISSUER": "https://<issuer>/realm",
+      "OUF_UDP_SEARCH_AUDIENCE": "fixture-audience",
+      "OUF_UDP_SEARCH_WORKLOAD": "fixture-mcp",
+      "OUF_UDP_SEARCH_OWNER_KEY_FILE": "/materials/ouf_udp_search_owner_key_file"
+    }
+  },
+  "directories": {
+    "ingestion": [
+      {
+        "root": "/srv/example",
+        "source": "/srv/example/directory",
+        "target": "/data/journal",
+        "mode": "rw",
+        "uid": 2001,
+        "gid": 2001,
+        "permissions": "0700"
+      },
+      {
+        "root": "/srv/example",
+        "source": "/srv/example/authority-directory",
+        "target": "/data/authority",
+        "mode": "rw",
+        "uid": 2001,
+        "gid": 2001,
+        "permissions": "0700"
+      },
+      {
+        "root": "/srv/example",
+        "source": "/srv/example/token-directory",
+        "target": "/run/lot",
+        "mode": "dirRo",
+        "uid": 0,
+        "gid": 2001,
+        "permissions": "0750"
+      },
+      {
+        "root": "/srv/example",
+        "source": "/srv/example/csv-ingestion",
+        "target": "/run/csv-ingestion",
+        "mode": "dirRo",
+        "uid": 0,
+        "gid": 2001,
+        "permissions": "0750"
+      }
+    ],
+    "onboarding": [
+      {
+        "root": "/srv/example",
+        "source": "/srv/example/scopes",
+        "target": "/run/scopes",
+        "mode": "dirRo",
+        "uid": 0,
+        "gid": 2001,
+        "permissions": "0750"
+      },
+      {
+        "root": "/srv/example",
+        "source": "/srv/example/csv-authorization",
+        "target": "/run/csv-authorization",
+        "mode": "dirRo",
+        "uid": 0,
+        "gid": 2001,
+        "permissions": "0750"
+      }
+    ],
+    "udp": [
+      {
+        "root": "/srv/example",
+        "source": "/srv/example/csv-udp",
+        "target": "/run/csv-udp",
+        "mode": "dirRo",
+        "uid": 0,
+        "gid": 2001,
+        "permissions": "0750"
+      }
+    ]
+  },
+  "routes": {
+    "caller": {
+      "pin": [
+        "mcp-or-semantic",
+        "onboarding",
+        "GET",
+        "/api/internal/v2/onboarding/row-model/pin",
+        "ouf.onboarding.row-model.pin.read"
+      ],
+      "source": [
+        "mcp",
+        "onboarding",
+        "GET",
+        "/api/internal/v2/onboarding/row-model/source",
+        "ouf.onboarding.row-model.pin.read"
+      ],
+      "read": [
+        "mcp",
+        "onboarding",
+        "POST",
+        "/api/internal/v2/onboarding/row-model/read",
+        "ouf.managed-source.onboarding.read"
+      ],
+      "reconcile": [
+        "mcp",
+        "onboarding",
+        "POST",
+        "/api/internal/v2/onboarding/row-model/reconcile",
+        "ouf.managed-source.onboarding.read"
+      ],
+      "propose": [
+        "mcp",
+        "onboarding",
+        "POST",
+        "/api/internal/v2/onboarding/row-model/propose",
+        "ouf.managed-source.onboarding.review.prepare"
+      ],
+      "terms": [
+        "onboarding",
+        "semantic",
+        "POST",
+        "/api/internal/v1/semantic/row-model/terms",
+        "ouf.semantic.row-model.read"
+      ],
+      "catalog": [
+        "onboarding",
+        "semantic",
+        "POST",
+        "/api/internal/v1/semantic/row-model/catalog",
+        "ouf.semantic.row-model.read"
+      ],
+      "codelist": [
+        "onboarding",
+        "semantic",
+        "POST",
+        "/api/internal/v1/semantic/row-model/codelist",
+        "ouf.semantic.row-model.assess"
+      ],
+      "assess": [
+        "onboarding",
+        "semantic",
+        "POST",
+        "/api/internal/v1/semantic/row-model/assess",
+        "ouf.semantic.row-model.assess"
+      ],
+      "attest": [
+        "semantic",
+        "onboarding",
+        "POST",
+        "/api/internal/v2/onboarding/row-model/attest",
+        "ouf.onboarding.row-model.attest"
+      ],
+      "catalog-changed": [
+        "semantic",
+        "onboarding",
+        "POST",
+        "/api/internal/v2/onboarding/row-model/catalog-changed",
+        "ouf.onboarding.row-model.invalidate"
+      ],
+      "csv-evidence": [
+        "semantic",
+        "onboarding",
+        "POST",
+        "/api/internal/v2/onboarding/row-model/csv-evidence",
+        "ouf.onboarding.row-model.evidence.read"
+      ],
+      "catalog-changed-retry": [
+        "human",
+        "semantic",
+        "POST",
+        "/trusted-human/v1/semantic/row-model/catalog-changed/retry",
+        "ouf.semantic.row-model.retry"
+      ],
+      "create": [
+        "mcp",
+        "onboarding",
+        "POST",
+        "/internal/capabilities/v1/execute/managed.file/create",
+        "ouf.managed-source.onboarding.create"
+      ],
+      "managed-review-prepare": [
+        "mcp",
+        "onboarding",
+        "POST",
+        "/internal/capabilities/v1/execute/managed.file/review-prepare",
+        "ouf.managed-source.onboarding.review.prepare"
+      ],
+      "get": [
+        "mcp",
+        "semantic",
+        "POST",
+        "/internal/capabilities/v1/execute/semantic/get",
+        "ouf.semantic.consultation.read"
+      ],
+      "adopt": [
+        "mcp",
+        "semantic",
+        "POST",
+        "/internal/capabilities/v1/execute/semantic/discovery/adopt",
+        "ouf.semantic.discovery"
+      ],
+      "discovery-assess": [
+        "mcp",
+        "semantic",
+        "POST",
+        "/internal/capabilities/v1/execute/semantic/discovery/assess",
+        "ouf.semantic.discovery"
+      ],
+      "profile": [
+        "mcp",
+        "onboarding",
+        "POST",
+        "/internal/capabilities/v1/execute/managed.file/profile",
+        "ouf.managed-source.file.profile"
+      ],
+      "preview": [
+        "mcp",
+        "onboarding",
+        "POST",
+        "/internal/capabilities/v1/execute/managed.file/preview",
+        "ouf.managed-source.preview"
+      ],
+      "search": [
+        "mcp",
+        "udp",
+        "POST",
+        "/internal/capabilities/v1/execute/urban.object.search",
+        "urban.object.search"
+      ],
+      "publication": [
+        "ingestion-or-udp",
+        "onboarding",
+        "GET",
+        "/api/onboarding/v1/runtime/publications/resolve",
+        "ouf.onboarding.configuration.read"
+      ],
+      "publication-active": [
+        "ingestion-or-udp",
+        "onboarding",
+        "GET",
+        "/api/onboarding/v1/runtime/publications/*",
+        "ouf.onboarding.configuration.read"
+      ],
+      "mapping-bundle": [
+        "ingestion-or-udp",
+        "onboarding",
+        "GET",
+        "/api/internal/v1/onboarding/mapping-bundles/resolve",
+        "ouf.onboarding.configuration.read",
+        "gateway.example.invalid"
+      ],
+      "mapping-evidence": [
+        "ingestion",
+        "onboarding",
+        "GET",
+        "/api/internal/v1/onboarding/mapping-evidence/resolve",
+        "ouf.onboarding.mapping-evidence.read",
+        "gateway.example.invalid"
+      ],
+      "ingestion-mapping-compatibility": [
+        "onboarding",
+        "ingestion",
+        "POST",
+        "/api/internal/v1/ingestion/mapping-compatibility",
+        "ouf.ingestion.mapping.check"
+      ],
+      "ingestion-onboarding-decisions": [
+        "onboarding",
+        "ingestion",
+        "POST",
+        "/api/internal/v1/ingestion/row-model/onboarding/decisions",
+        "ouf.ingestion.onboarding.decisions.write"
+      ],
+      "ingestion-onboarding-decisions-lookup": [
+        "onboarding",
+        "ingestion",
+        "POST",
+        "/api/internal/v1/ingestion/row-model/onboarding/decisions/lookup",
+        "ouf.ingestion.onboarding.decisions.write"
+      ],
+      "ingestion-onboarding-withdrawals": [
+        "onboarding",
+        "ingestion",
+        "POST",
+        "/api/internal/v1/ingestion/row-model/onboarding/withdrawals",
+        "ouf.ingestion.onboarding.withdrawals.write"
+      ],
+      "ingestion-onboarding-withdrawals-lookup": [
+        "onboarding",
+        "ingestion",
+        "POST",
+        "/api/internal/v1/ingestion/row-model/onboarding/withdrawals/lookup",
+        "ouf.ingestion.onboarding.withdrawals.write"
+      ],
+      "ingestion-authorization-decisions": [
+        "authorization",
+        "ingestion",
+        "POST",
+        "/api/internal/v1/ingestion/row-model/authorization/decisions",
+        "ouf.ingestion.authorization.decisions.write"
+      ],
+      "ingestion-authorization-decisions-lookup": [
+        "authorization",
+        "ingestion",
+        "POST",
+        "/api/internal/v1/ingestion/row-model/authorization/decisions/lookup",
+        "ouf.ingestion.authorization.decisions.write"
+      ],
+      "udp-mapping-compatibility": [
+        "onboarding",
+        "udp",
+        "POST",
+        "/api/internal/v1/udp/mapping-compatibility",
+        "ouf.udp.mapping.check"
+      ],
+      "udp-onboarding-decisions": [
+        "onboarding",
+        "udp",
+        "POST",
+        "/api/internal/v1/udp/row-model/onboarding/decisions",
+        "ouf.udp.onboarding.decisions.write"
+      ],
+      "udp-onboarding-decisions-lookup": [
+        "onboarding",
+        "udp",
+        "POST",
+        "/api/internal/v1/udp/row-model/onboarding/decisions/lookup",
+        "ouf.udp.onboarding.decisions.write"
+      ],
+      "udp-onboarding-withdrawals": [
+        "onboarding",
+        "udp",
+        "POST",
+        "/api/internal/v1/udp/row-model/onboarding/withdrawals",
+        "ouf.udp.onboarding.withdrawals.write"
+      ],
+      "udp-onboarding-withdrawals-lookup": [
+        "onboarding",
+        "udp",
+        "POST",
+        "/api/internal/v1/udp/row-model/onboarding/withdrawals/lookup",
+        "ouf.udp.onboarding.withdrawals.write"
+      ],
+      "udp-authorization-decisions": [
+        "authorization",
+        "udp",
+        "POST",
+        "/api/internal/v1/udp/row-model/authorization/decisions",
+        "ouf.udp.authorization.decisions.write"
+      ],
+      "udp-authorization-decisions-lookup": [
+        "authorization",
+        "udp",
+        "POST",
+        "/api/internal/v1/udp/row-model/authorization/decisions/lookup",
+        "ouf.udp.authorization.decisions.write"
+      ],
+      "lot-distinct": [
+        "onboarding",
+        "ingestion",
+        "POST",
+        "/api/internal/v1/ingestion/lot-distinct/resolve",
+        "ouf.ingestion.lot-distinct.read"
+      ],
+      "udp-onboarding-install": [
+        "onboarding",
+        "udp",
+        "POST",
+        "/api/internal/v1/udp/lot-control/ONBOARDING/install",
+        "ouf.udp.lot.onboarding.install"
+      ],
+      "udp-onboarding-install-lookup": [
+        "onboarding",
+        "udp",
+        "POST",
+        "/api/internal/v1/udp/lot-control/ONBOARDING/install/lookup",
+        "ouf.udp.lot.onboarding.install"
+      ],
+      "onboarding-ingestion-decision": [
+        "ingestion",
+        "onboarding",
+        "GET",
+        "/api/internal/v1/onboarding/ingestion-decision",
+        "ouf.onboarding.ingestion-decision.read"
+      ],
+      "udp-installed-onboarding": [
+        "onboarding",
+        "udp",
+        "POST",
+        "/api/internal/v1/udp/mapping-compatibility/installed/ONBOARDING",
+        "ouf.udp.lot.onboarding.installed.read"
+      ],
+      "udp-authorization-decision": [
+        "authorization",
+        "udp",
+        "POST",
+        "/api/internal/v1/udp/lot-control/AUTHORIZATION/decision",
+        "ouf.udp.lot.authorization.decision"
+      ],
+      "udp-authorization-decision-lookup": [
+        "authorization",
+        "udp",
+        "POST",
+        "/api/internal/v1/udp/lot-control/AUTHORIZATION/decision/lookup",
+        "ouf.udp.lot.authorization.decision"
+      ],
+      "authorization-ingestion-decision": [
+        "ingestion",
+        "authorization",
+        "GET",
+        "/api/internal/v1/authorization/ingestion-decision",
+        "ouf.authorization.ingestion-decision.read"
+      ],
+      "udp-installed-authorization": [
+        "authorization",
+        "udp",
+        "POST",
+        "/api/internal/v1/udp/mapping-compatibility/installed/AUTHORIZATION",
+        "ouf.udp.lot.authorization.installed.read"
+      ],
+      "udp-lot-head-onboarding": [
+        "onboarding",
+        "udp",
+        "POST",
+        "/api/internal/v1/udp/lot-head/ONBOARDING",
+        "ouf.udp.lot.onboarding.head.read"
+      ],
+      "udp-lot-head-authorization": [
+        "authorization",
+        "udp",
+        "POST",
+        "/api/internal/v1/udp/lot-head/AUTHORIZATION",
+        "ouf.udp.lot.authorization.head.read"
+      ],
+      "udp-lot-head-ingestion": [
+        "ingestion",
+        "udp",
+        "POST",
+        "/api/internal/v1/udp/lot-head/INGESTION",
+        "ouf.udp.lot.ingestion.head.read"
+      ],
+      "lot-preflight": [
+        "onboarding",
+        "ingestion",
+        "POST",
+        "/api/internal/v1/ingestion/lot-preflights",
+        "ouf.ingestion.lot-preflight.write"
+      ],
+      "lot-grant": [
+        "ingestion",
+        "onboarding",
+        "POST",
+        "/api/internal/v1/onboarding/lot-grants",
+        "ouf.onboarding.lot-grant.request",
+        "gateway.example.invalid"
+      ],
+      "content": [
+        "ingestion",
+        "onboarding",
+        "GET",
+        "/internal/object-storage/v1/content",
+        "ouf.internal.object-storage.read",
+        "gateway.example.invalid"
+      ],
+      "raw": [
+        "ingestion",
+        "udp",
+        "POST",
+        "/api/internal/v1/lake/objects",
+        "datalake.write",
+        "gateway.example.invalid"
+      ],
+      "lot-handoffs": [
+        "ingestion",
+        "udp",
+        "POST",
+        "/api/internal/v1/udp/lot-handoffs",
+        "udp.candidate.write",
+        "gateway.example.invalid"
+      ],
+      "handoff-outcomes": [
+        "ingestion",
+        "udp",
+        "GET",
+        "/api/internal/v1/handoff-outcomes",
+        "udp.candidate.write",
+        "gateway.example.invalid"
+      ],
+      "handoff-read": [
+        "ingestion",
+        "udp",
+        "GET",
+        "/api/internal/v1/handoffs/*",
+        "udp.candidate.write",
+        "<exchange>"
+      ],
+      "onboarding-lot-outcomes": [
+        "ingestion",
+        "onboarding",
+        "POST",
+        "/api/internal/v1/onboarding/lot-outcomes",
+        "ouf.onboarding.lot-outcome.write",
+        "gateway.example.invalid"
+      ],
+      "udp-lot-outcomes": [
+        "ingestion",
+        "udp",
+        "POST",
+        "/api/internal/v1/udp/lot-outcomes",
+        "ouf.udp.lot-outcome.write",
+        "gateway.example.invalid"
+      ],
+      "batch-prepare": [
+        "mcp",
+        "gateway",
+        "POST",
+        "/internal/analysis-batch/v1/prepare",
+        null
+      ],
+      "batch-issue": [
+        "mcp",
+        "gateway",
+        "POST",
+        "/internal/analysis-batch/v1/issue",
+        null
+      ],
+      "batch-dispatch": [
+        "mcp",
+        "gateway",
+        "POST",
+        "/internal/analysis-batch/v1/dispatch",
+        null
+      ],
+      "batch-expire": [
+        "mcp",
+        "gateway",
+        "POST",
+        "/internal/analysis-batch/v1/expire",
+        null
+      ],
+      "batch-revoke": [
+        "mcp",
+        "gateway",
+        "POST",
+        "/internal/analysis-batch/v1/revoke",
+        null
+      ],
+      "batch-read": [
+        "mcp",
+        "gateway",
+        "POST",
+        "/internal/analysis-batch/v1/read",
+        null
+      ],
+      "mandate-issue": [
+        "gateway",
+        "authorization",
+        "POST",
+        "/api/internal/v1/authorization/analysis-mandates/issue",
+        null
+      ],
+      "mandate-admit": [
+        "gateway",
+        "authorization",
+        "POST",
+        "/api/internal/v1/authorization/analysis-mandates/admit",
+        null
+      ],
+      "mandate-expire": [
+        "gateway",
+        "authorization",
+        "POST",
+        "/api/internal/v1/authorization/analysis-mandates/expire",
+        null
+      ],
+      "mandate-revoke": [
+        "gateway",
+        "authorization",
+        "POST",
+        "/api/internal/v1/authorization/analysis-mandates/revoke",
+        null
+      ],
+      "mandate-read": [
+        "gateway",
+        "authorization",
+        "POST",
+        "/api/internal/v1/authorization/analysis-mandates/read",
+        null
+      ],
+      "batch-semantic-request": [
+        "gateway",
+        "semantic",
+        "POST",
+        "/api/internal/v1/semantic/discovery/request",
+        "ouf.semantic.discovery"
+      ],
+      "batch-semantic-status": [
+        "gateway",
+        "semantic",
+        "POST",
+        "/api/internal/v1/semantic/discovery/status",
+        "ouf.semantic.discovery"
+      ],
+      "batch-semantic-candidates": [
+        "gateway",
+        "semantic",
+        "POST",
+        "/api/internal/v1/semantic/discovery/candidates",
+        "ouf.semantic.discovery"
+      ],
+      "batch-semantic-row-classes": [
+        "gateway",
+        "semantic",
+        "POST",
+        "/api/internal/v1/semantic/discovery/row-classes",
+        "ouf.semantic.discovery"
+      ],
+      "batch-semantic-assess": [
+        "gateway",
+        "semantic",
+        "POST",
+        "/api/internal/v1/semantic/discovery/assess",
+        "ouf.semantic.discovery"
+      ],
+      "batch-semantic-search-batch": [
+        "gateway",
+        "semantic",
+        "POST",
+        "/api/internal/v1/semantic/consultation/search-batch",
+        "ouf.semantic.search"
+      ],
+      "batch-state": [
+        "gateway",
+        "mcp",
+        "POST",
+        "/internal/analysis-batch/v1/state",
+        null
+      ],
+      "picker": [
+        "human",
+        "onboarding",
+        "GET",
+        "/trusted-human/managed-files/",
+        "ouf.managed-source.file.upload"
+      ],
+      "picker-js": [
+        "human",
+        "onboarding",
+        "GET",
+        "/trusted-human/managed-files/picker.js",
+        "ouf.managed-source.file.upload"
+      ],
+      "picker-session": [
+        "human",
+        "onboarding",
+        "GET",
+        "/trusted-human/managed-files/session",
+        "ouf.managed-source.file.upload"
+      ],
+      "picker-rejection": [
+        "human",
+        "onboarding",
+        "POST",
+        "/trusted-human/managed-files/rejection",
+        "ouf.managed-source.file.upload"
+      ],
+      "picker-upload": [
+        "human",
+        "onboarding",
+        "POST",
+        "/trusted-human/managed-files/upload",
+        "ouf.managed-source.file.upload"
+      ],
+      "upload": [
+        "human",
+        "onboarding",
+        "POST",
+        "/api/managed-sources/v1/files",
+        "ouf.managed-source.file.upload"
+      ],
+      "lot-candidate": [
+        "ingestion-or-udp",
+        "onboarding",
+        "POST",
+        "/api/internal/v1/onboarding/lot-candidates/resolve",
+        "ouf.onboarding.lot-candidate.read",
+        "gateway.example.invalid"
+      ],
+      "lot-run": [
+        "udp",
+        "onboarding",
+        "POST",
+        "/api/internal/v1/onboarding/lot-runs/resolve",
+        "ouf.onboarding.lot-run.read",
+        "gateway.example.invalid"
+      ]
+    },
+    "gateway": {
+      "pin": [
+        "mcp-or-semantic",
+        "onboarding",
+        "GET",
+        "/api/internal/v2/onboarding/row-model/pin",
+        "ouf.onboarding.row-model.pin.read"
+      ],
+      "source": [
+        "mcp",
+        "onboarding",
+        "GET",
+        "/api/internal/v2/onboarding/row-model/source",
+        "ouf.onboarding.row-model.pin.read"
+      ],
+      "read": [
+        "mcp",
+        "onboarding",
+        "POST",
+        "/api/internal/v2/onboarding/row-model/read",
+        "ouf.managed-source.onboarding.read"
+      ],
+      "reconcile": [
+        "mcp",
+        "onboarding",
+        "POST",
+        "/api/internal/v2/onboarding/row-model/reconcile",
+        "ouf.managed-source.onboarding.read"
+      ],
+      "propose": [
+        "mcp",
+        "onboarding",
+        "POST",
+        "/api/internal/v2/onboarding/row-model/propose",
+        "ouf.managed-source.onboarding.review.prepare"
+      ],
+      "terms": [
+        "onboarding",
+        "semantic",
+        "POST",
+        "/api/internal/v1/semantic/row-model/terms",
+        "ouf.semantic.row-model.read"
+      ],
+      "catalog": [
+        "onboarding",
+        "semantic",
+        "POST",
+        "/api/internal/v1/semantic/row-model/catalog",
+        "ouf.semantic.row-model.read"
+      ],
+      "codelist": [
+        "onboarding",
+        "semantic",
+        "POST",
+        "/api/internal/v1/semantic/row-model/codelist",
+        "ouf.semantic.row-model.assess"
+      ],
+      "assess": [
+        "onboarding",
+        "semantic",
+        "POST",
+        "/api/internal/v1/semantic/row-model/assess",
+        "ouf.semantic.row-model.assess"
+      ],
+      "attest": [
+        "semantic",
+        "onboarding",
+        "POST",
+        "/api/internal/v2/onboarding/row-model/attest",
+        "ouf.onboarding.row-model.attest"
+      ],
+      "catalog-changed": [
+        "semantic",
+        "onboarding",
+        "POST",
+        "/api/internal/v2/onboarding/row-model/catalog-changed",
+        "ouf.onboarding.row-model.invalidate"
+      ],
+      "csv-evidence": [
+        "semantic",
+        "onboarding",
+        "POST",
+        "/api/internal/v2/onboarding/row-model/csv-evidence",
+        "ouf.onboarding.row-model.evidence.read"
+      ],
+      "catalog-changed-retry": [
+        "human",
+        "semantic",
+        "POST",
+        "/trusted-human/v1/semantic/row-model/catalog-changed/retry",
+        "ouf.semantic.row-model.retry"
+      ],
+      "create": [
+        "mcp",
+        "onboarding",
+        "POST",
+        "/internal/capabilities/v1/execute/managed.file/create",
+        "ouf.managed-source.onboarding.create"
+      ],
+      "managed-review-prepare": [
+        "mcp",
+        "onboarding",
+        "POST",
+        "/internal/capabilities/v1/execute/managed.file/review-prepare",
+        "ouf.managed-source.onboarding.review.prepare"
+      ],
+      "get": [
+        "mcp",
+        "semantic",
+        "POST",
+        "/internal/capabilities/v1/execute/semantic/get",
+        "ouf.semantic.consultation.read"
+      ],
+      "adopt": [
+        "mcp",
+        "semantic",
+        "POST",
+        "/internal/capabilities/v1/execute/semantic/discovery/adopt",
+        "ouf.semantic.discovery"
+      ],
+      "discovery-assess": [
+        "mcp",
+        "semantic",
+        "POST",
+        "/internal/capabilities/v1/execute/semantic/discovery/assess",
+        "ouf.semantic.discovery"
+      ],
+      "profile": [
+        "mcp",
+        "onboarding",
+        "POST",
+        "/internal/capabilities/v1/execute/managed.file/profile",
+        "ouf.managed-source.file.profile"
+      ],
+      "preview": [
+        "mcp",
+        "onboarding",
+        "POST",
+        "/internal/capabilities/v1/execute/managed.file/preview",
+        "ouf.managed-source.preview"
+      ],
+      "search": [
+        "mcp",
+        "udp",
+        "POST",
+        "/internal/capabilities/v1/execute/urban.object.search",
+        "urban.object.search"
+      ],
+      "publication": [
+        "ingestion-or-udp",
+        "onboarding",
+        "GET",
+        "/api/onboarding/v1/runtime/publications/resolve",
+        "ouf.onboarding.configuration.read"
+      ],
+      "publication-active": [
+        "ingestion-or-udp",
+        "onboarding",
+        "GET",
+        "/api/onboarding/v1/runtime/publications/*",
+        "ouf.onboarding.configuration.read"
+      ],
+      "mapping-bundle": [
+        "ingestion-or-udp",
+        "onboarding",
+        "GET",
+        "/api/internal/v1/onboarding/mapping-bundles/resolve",
+        "ouf.onboarding.configuration.read",
+        "gateway.example.invalid"
+      ],
+      "mapping-evidence": [
+        "ingestion",
+        "onboarding",
+        "GET",
+        "/api/internal/v1/onboarding/mapping-evidence/resolve",
+        "ouf.onboarding.mapping-evidence.read",
+        "gateway.example.invalid"
+      ],
+      "ingestion-mapping-compatibility": [
+        "onboarding",
+        "ingestion",
+        "POST",
+        "/api/internal/v1/ingestion/mapping-compatibility",
+        "ouf.ingestion.mapping.check"
+      ],
+      "ingestion-onboarding-decisions": [
+        "onboarding",
+        "ingestion",
+        "POST",
+        "/api/internal/v1/ingestion/row-model/onboarding/decisions",
+        "ouf.ingestion.onboarding.decisions.write"
+      ],
+      "ingestion-onboarding-decisions-lookup": [
+        "onboarding",
+        "ingestion",
+        "POST",
+        "/api/internal/v1/ingestion/row-model/onboarding/decisions/lookup",
+        "ouf.ingestion.onboarding.decisions.write"
+      ],
+      "ingestion-onboarding-withdrawals": [
+        "onboarding",
+        "ingestion",
+        "POST",
+        "/api/internal/v1/ingestion/row-model/onboarding/withdrawals",
+        "ouf.ingestion.onboarding.withdrawals.write"
+      ],
+      "ingestion-onboarding-withdrawals-lookup": [
+        "onboarding",
+        "ingestion",
+        "POST",
+        "/api/internal/v1/ingestion/row-model/onboarding/withdrawals/lookup",
+        "ouf.ingestion.onboarding.withdrawals.write"
+      ],
+      "ingestion-authorization-decisions": [
+        "authorization",
+        "ingestion",
+        "POST",
+        "/api/internal/v1/ingestion/row-model/authorization/decisions",
+        "ouf.ingestion.authorization.decisions.write"
+      ],
+      "ingestion-authorization-decisions-lookup": [
+        "authorization",
+        "ingestion",
+        "POST",
+        "/api/internal/v1/ingestion/row-model/authorization/decisions/lookup",
+        "ouf.ingestion.authorization.decisions.write"
+      ],
+      "udp-mapping-compatibility": [
+        "onboarding",
+        "udp",
+        "POST",
+        "/api/internal/v1/udp/mapping-compatibility",
+        "ouf.udp.mapping.check"
+      ],
+      "udp-onboarding-decisions": [
+        "onboarding",
+        "udp",
+        "POST",
+        "/api/internal/v1/udp/row-model/onboarding/decisions",
+        "ouf.udp.onboarding.decisions.write"
+      ],
+      "udp-onboarding-decisions-lookup": [
+        "onboarding",
+        "udp",
+        "POST",
+        "/api/internal/v1/udp/row-model/onboarding/decisions/lookup",
+        "ouf.udp.onboarding.decisions.write"
+      ],
+      "udp-onboarding-withdrawals": [
+        "onboarding",
+        "udp",
+        "POST",
+        "/api/internal/v1/udp/row-model/onboarding/withdrawals",
+        "ouf.udp.onboarding.withdrawals.write"
+      ],
+      "udp-onboarding-withdrawals-lookup": [
+        "onboarding",
+        "udp",
+        "POST",
+        "/api/internal/v1/udp/row-model/onboarding/withdrawals/lookup",
+        "ouf.udp.onboarding.withdrawals.write"
+      ],
+      "udp-authorization-decisions": [
+        "authorization",
+        "udp",
+        "POST",
+        "/api/internal/v1/udp/row-model/authorization/decisions",
+        "ouf.udp.authorization.decisions.write"
+      ],
+      "udp-authorization-decisions-lookup": [
+        "authorization",
+        "udp",
+        "POST",
+        "/api/internal/v1/udp/row-model/authorization/decisions/lookup",
+        "ouf.udp.authorization.decisions.write"
+      ],
+      "lot-distinct": [
+        "onboarding",
+        "ingestion",
+        "POST",
+        "/api/internal/v1/ingestion/lot-distinct/resolve",
+        "ouf.ingestion.lot-distinct.read"
+      ],
+      "udp-onboarding-install": [
+        "onboarding",
+        "udp",
+        "POST",
+        "/api/internal/v1/udp/lot-control/ONBOARDING/install",
+        "ouf.udp.lot.onboarding.install"
+      ],
+      "udp-onboarding-install-lookup": [
+        "onboarding",
+        "udp",
+        "POST",
+        "/api/internal/v1/udp/lot-control/ONBOARDING/install/lookup",
+        "ouf.udp.lot.onboarding.install"
+      ],
+      "onboarding-ingestion-decision": [
+        "ingestion",
+        "onboarding",
+        "GET",
+        "/api/internal/v1/onboarding/ingestion-decision",
+        "ouf.onboarding.ingestion-decision.read"
+      ],
+      "udp-installed-onboarding": [
+        "onboarding",
+        "udp",
+        "POST",
+        "/api/internal/v1/udp/mapping-compatibility/installed/ONBOARDING",
+        "ouf.udp.lot.onboarding.installed.read"
+      ],
+      "udp-authorization-decision": [
+        "authorization",
+        "udp",
+        "POST",
+        "/api/internal/v1/udp/lot-control/AUTHORIZATION/decision",
+        "ouf.udp.lot.authorization.decision"
+      ],
+      "udp-authorization-decision-lookup": [
+        "authorization",
+        "udp",
+        "POST",
+        "/api/internal/v1/udp/lot-control/AUTHORIZATION/decision/lookup",
+        "ouf.udp.lot.authorization.decision"
+      ],
+      "authorization-ingestion-decision": [
+        "ingestion",
+        "authorization",
+        "GET",
+        "/api/internal/v1/authorization/ingestion-decision",
+        "ouf.authorization.ingestion-decision.read"
+      ],
+      "udp-installed-authorization": [
+        "authorization",
+        "udp",
+        "POST",
+        "/api/internal/v1/udp/mapping-compatibility/installed/AUTHORIZATION",
+        "ouf.udp.lot.authorization.installed.read"
+      ],
+      "udp-lot-head-onboarding": [
+        "onboarding",
+        "udp",
+        "POST",
+        "/api/internal/v1/udp/lot-head/ONBOARDING",
+        "ouf.udp.lot.onboarding.head.read"
+      ],
+      "udp-lot-head-authorization": [
+        "authorization",
+        "udp",
+        "POST",
+        "/api/internal/v1/udp/lot-head/AUTHORIZATION",
+        "ouf.udp.lot.authorization.head.read"
+      ],
+      "udp-lot-head-ingestion": [
+        "ingestion",
+        "udp",
+        "POST",
+        "/api/internal/v1/udp/lot-head/INGESTION",
+        "ouf.udp.lot.ingestion.head.read"
+      ],
+      "lot-preflight": [
+        "onboarding",
+        "ingestion",
+        "POST",
+        "/api/internal/v1/ingestion/lot-preflights",
+        "ouf.ingestion.lot-preflight.write"
+      ],
+      "lot-grant": [
+        "ingestion",
+        "onboarding",
+        "POST",
+        "/api/internal/v1/onboarding/lot-grants",
+        "ouf.onboarding.lot-grant.request",
+        "gateway.example.invalid"
+      ],
+      "content": [
+        "ingestion",
+        "onboarding",
+        "GET",
+        "/internal/object-storage/v1/content",
+        "ouf.internal.object-storage.read",
+        "gateway.example.invalid"
+      ],
+      "raw": [
+        "ingestion",
+        "udp",
+        "POST",
+        "/api/internal/v1/lake/objects",
+        "datalake.write",
+        "gateway.example.invalid"
+      ],
+      "lot-handoffs": [
+        "ingestion",
+        "udp",
+        "POST",
+        "/api/internal/v1/udp/lot-handoffs",
+        "udp.candidate.write",
+        "gateway.example.invalid"
+      ],
+      "handoff-outcomes": [
+        "ingestion",
+        "udp",
+        "GET",
+        "/api/internal/v1/handoff-outcomes",
+        "udp.candidate.write",
+        "gateway.example.invalid"
+      ],
+      "handoff-read": [
+        "ingestion",
+        "udp",
+        "GET",
+        "/api/internal/v1/handoffs/*",
+        "udp.candidate.write",
+        "<exchange>"
+      ],
+      "onboarding-lot-outcomes": [
+        "ingestion",
+        "onboarding",
+        "POST",
+        "/api/internal/v1/onboarding/lot-outcomes",
+        "ouf.onboarding.lot-outcome.write",
+        "gateway.example.invalid"
+      ],
+      "udp-lot-outcomes": [
+        "ingestion",
+        "udp",
+        "POST",
+        "/api/internal/v1/udp/lot-outcomes",
+        "ouf.udp.lot-outcome.write",
+        "gateway.example.invalid"
+      ],
+      "batch-prepare": [
+        "mcp",
+        "gateway",
+        "POST",
+        "/internal/analysis-batch/v1/prepare",
+        null
+      ],
+      "batch-issue": [
+        "mcp",
+        "gateway",
+        "POST",
+        "/internal/analysis-batch/v1/issue",
+        null
+      ],
+      "batch-dispatch": [
+        "mcp",
+        "gateway",
+        "POST",
+        "/internal/analysis-batch/v1/dispatch",
+        null
+      ],
+      "batch-expire": [
+        "mcp",
+        "gateway",
+        "POST",
+        "/internal/analysis-batch/v1/expire",
+        null
+      ],
+      "batch-revoke": [
+        "mcp",
+        "gateway",
+        "POST",
+        "/internal/analysis-batch/v1/revoke",
+        null
+      ],
+      "batch-read": [
+        "mcp",
+        "gateway",
+        "POST",
+        "/internal/analysis-batch/v1/read",
+        null
+      ],
+      "mandate-issue": [
+        "gateway",
+        "authorization",
+        "POST",
+        "/api/internal/v1/authorization/analysis-mandates/issue",
+        null
+      ],
+      "mandate-admit": [
+        "gateway",
+        "authorization",
+        "POST",
+        "/api/internal/v1/authorization/analysis-mandates/admit",
+        null
+      ],
+      "mandate-expire": [
+        "gateway",
+        "authorization",
+        "POST",
+        "/api/internal/v1/authorization/analysis-mandates/expire",
+        null
+      ],
+      "mandate-revoke": [
+        "gateway",
+        "authorization",
+        "POST",
+        "/api/internal/v1/authorization/analysis-mandates/revoke",
+        null
+      ],
+      "mandate-read": [
+        "gateway",
+        "authorization",
+        "POST",
+        "/api/internal/v1/authorization/analysis-mandates/read",
+        null
+      ],
+      "batch-semantic-request": [
+        "gateway",
+        "semantic",
+        "POST",
+        "/api/internal/v1/semantic/discovery/request",
+        "ouf.semantic.discovery"
+      ],
+      "batch-semantic-status": [
+        "gateway",
+        "semantic",
+        "POST",
+        "/api/internal/v1/semantic/discovery/status",
+        "ouf.semantic.discovery"
+      ],
+      "batch-semantic-candidates": [
+        "gateway",
+        "semantic",
+        "POST",
+        "/api/internal/v1/semantic/discovery/candidates",
+        "ouf.semantic.discovery"
+      ],
+      "batch-semantic-row-classes": [
+        "gateway",
+        "semantic",
+        "POST",
+        "/api/internal/v1/semantic/discovery/row-classes",
+        "ouf.semantic.discovery"
+      ],
+      "batch-semantic-assess": [
+        "gateway",
+        "semantic",
+        "POST",
+        "/api/internal/v1/semantic/discovery/assess",
+        "ouf.semantic.discovery"
+      ],
+      "batch-semantic-search-batch": [
+        "gateway",
+        "semantic",
+        "POST",
+        "/api/internal/v1/semantic/consultation/search-batch",
+        "ouf.semantic.search"
+      ],
+      "batch-state": [
+        "gateway",
+        "mcp",
+        "POST",
+        "/internal/analysis-batch/v1/state",
+        null
+      ],
+      "picker": [
+        "human",
+        "onboarding",
+        "GET",
+        "/trusted-human/managed-files/",
+        "ouf.managed-source.file.upload"
+      ],
+      "picker-js": [
+        "human",
+        "onboarding",
+        "GET",
+        "/trusted-human/managed-files/picker.js",
+        "ouf.managed-source.file.upload"
+      ],
+      "picker-session": [
+        "human",
+        "onboarding",
+        "GET",
+        "/trusted-human/managed-files/session",
+        "ouf.managed-source.file.upload"
+      ],
+      "picker-rejection": [
+        "human",
+        "onboarding",
+        "POST",
+        "/trusted-human/managed-files/rejection",
+        "ouf.managed-source.file.upload"
+      ],
+      "picker-upload": [
+        "human",
+        "onboarding",
+        "POST",
+        "/trusted-human/managed-files/upload",
+        "ouf.managed-source.file.upload"
+      ],
+      "upload": [
+        "human",
+        "onboarding",
+        "POST",
+        "/api/managed-sources/v1/files",
+        "ouf.managed-source.file.upload"
+      ],
+      "lot-candidate": [
+        "ingestion-or-udp",
+        "onboarding",
+        "POST",
+        "/api/internal/v1/onboarding/lot-candidates/resolve",
+        "ouf.onboarding.lot-candidate.read",
+        "gateway.example.invalid"
+      ],
+      "lot-run": [
+        "udp",
+        "onboarding",
+        "POST",
+        "/api/internal/v1/onboarding/lot-runs/resolve",
+        "ouf.onboarding.lot-run.read",
+        "gateway.example.invalid"
+      ]
+    },
+    "receiver": {
+      "pin": [
+        "mcp-or-semantic",
+        "onboarding",
+        "GET",
+        "/api/internal/v2/onboarding/row-model/pin",
+        "ouf.onboarding.row-model.pin.read"
+      ],
+      "source": [
+        "mcp",
+        "onboarding",
+        "GET",
+        "/api/internal/v2/onboarding/row-model/source",
+        "ouf.onboarding.row-model.pin.read"
+      ],
+      "read": [
+        "mcp",
+        "onboarding",
+        "POST",
+        "/api/internal/v2/onboarding/row-model/read",
+        "ouf.managed-source.onboarding.read"
+      ],
+      "reconcile": [
+        "mcp",
+        "onboarding",
+        "POST",
+        "/api/internal/v2/onboarding/row-model/reconcile",
+        "ouf.managed-source.onboarding.read"
+      ],
+      "propose": [
+        "mcp",
+        "onboarding",
+        "POST",
+        "/api/internal/v2/onboarding/row-model/propose",
+        "ouf.managed-source.onboarding.review.prepare"
+      ],
+      "terms": [
+        "onboarding",
+        "semantic",
+        "POST",
+        "/api/internal/v1/semantic/row-model/terms",
+        "ouf.semantic.row-model.read"
+      ],
+      "catalog": [
+        "onboarding",
+        "semantic",
+        "POST",
+        "/api/internal/v1/semantic/row-model/catalog",
+        "ouf.semantic.row-model.read"
+      ],
+      "codelist": [
+        "onboarding",
+        "semantic",
+        "POST",
+        "/api/internal/v1/semantic/row-model/codelist",
+        "ouf.semantic.row-model.assess"
+      ],
+      "assess": [
+        "onboarding",
+        "semantic",
+        "POST",
+        "/api/internal/v1/semantic/row-model/assess",
+        "ouf.semantic.row-model.assess"
+      ],
+      "attest": [
+        "semantic",
+        "onboarding",
+        "POST",
+        "/api/internal/v2/onboarding/row-model/attest",
+        "ouf.onboarding.row-model.attest"
+      ],
+      "catalog-changed": [
+        "semantic",
+        "onboarding",
+        "POST",
+        "/api/internal/v2/onboarding/row-model/catalog-changed",
+        "ouf.onboarding.row-model.invalidate"
+      ],
+      "csv-evidence": [
+        "semantic",
+        "onboarding",
+        "POST",
+        "/api/internal/v2/onboarding/row-model/csv-evidence",
+        "ouf.onboarding.row-model.evidence.read"
+      ],
+      "catalog-changed-retry": [
+        "human",
+        "semantic",
+        "POST",
+        "/trusted-human/v1/semantic/row-model/catalog-changed/retry",
+        "ouf.semantic.row-model.retry"
+      ],
+      "create": [
+        "mcp",
+        "onboarding",
+        "POST",
+        "/internal/capabilities/v1/execute/managed.file/create",
+        "ouf.managed-source.onboarding.create"
+      ],
+      "managed-review-prepare": [
+        "mcp",
+        "onboarding",
+        "POST",
+        "/internal/capabilities/v1/execute/managed.file/review-prepare",
+        "ouf.managed-source.onboarding.review.prepare"
+      ],
+      "get": [
+        "mcp",
+        "semantic",
+        "POST",
+        "/internal/capabilities/v1/execute/semantic/get",
+        "ouf.semantic.consultation.read"
+      ],
+      "adopt": [
+        "mcp",
+        "semantic",
+        "POST",
+        "/internal/capabilities/v1/execute/semantic/discovery/adopt",
+        "ouf.semantic.discovery"
+      ],
+      "discovery-assess": [
+        "mcp",
+        "semantic",
+        "POST",
+        "/internal/capabilities/v1/execute/semantic/discovery/assess",
+        "ouf.semantic.discovery"
+      ],
+      "profile": [
+        "mcp",
+        "onboarding",
+        "POST",
+        "/internal/capabilities/v1/execute/managed.file/profile",
+        "ouf.managed-source.file.profile"
+      ],
+      "preview": [
+        "mcp",
+        "onboarding",
+        "POST",
+        "/internal/capabilities/v1/execute/managed.file/preview",
+        "ouf.managed-source.preview"
+      ],
+      "search": [
+        "mcp",
+        "udp",
+        "POST",
+        "/internal/capabilities/v1/execute/urban.object.search",
+        "urban.object.search"
+      ],
+      "publication": [
+        "ingestion-or-udp",
+        "onboarding",
+        "GET",
+        "/api/onboarding/v1/runtime/publications/resolve",
+        "ouf.onboarding.configuration.read"
+      ],
+      "publication-active": [
+        "ingestion-or-udp",
+        "onboarding",
+        "GET",
+        "/api/onboarding/v1/runtime/publications/*",
+        "ouf.onboarding.configuration.read"
+      ],
+      "mapping-bundle": [
+        "ingestion-or-udp",
+        "onboarding",
+        "GET",
+        "/api/internal/v1/onboarding/mapping-bundles/resolve",
+        "ouf.onboarding.configuration.read",
+        "gateway.example.invalid"
+      ],
+      "mapping-evidence": [
+        "ingestion",
+        "onboarding",
+        "GET",
+        "/api/internal/v1/onboarding/mapping-evidence/resolve",
+        "ouf.onboarding.mapping-evidence.read",
+        "gateway.example.invalid"
+      ],
+      "ingestion-mapping-compatibility": [
+        "onboarding",
+        "ingestion",
+        "POST",
+        "/api/internal/v1/ingestion/mapping-compatibility",
+        "ouf.ingestion.mapping.check"
+      ],
+      "ingestion-onboarding-decisions": [
+        "onboarding",
+        "ingestion",
+        "POST",
+        "/api/internal/v1/ingestion/row-model/onboarding/decisions",
+        "ouf.ingestion.onboarding.decisions.write"
+      ],
+      "ingestion-onboarding-decisions-lookup": [
+        "onboarding",
+        "ingestion",
+        "POST",
+        "/api/internal/v1/ingestion/row-model/onboarding/decisions/lookup",
+        "ouf.ingestion.onboarding.decisions.write"
+      ],
+      "ingestion-onboarding-withdrawals": [
+        "onboarding",
+        "ingestion",
+        "POST",
+        "/api/internal/v1/ingestion/row-model/onboarding/withdrawals",
+        "ouf.ingestion.onboarding.withdrawals.write"
+      ],
+      "ingestion-onboarding-withdrawals-lookup": [
+        "onboarding",
+        "ingestion",
+        "POST",
+        "/api/internal/v1/ingestion/row-model/onboarding/withdrawals/lookup",
+        "ouf.ingestion.onboarding.withdrawals.write"
+      ],
+      "ingestion-authorization-decisions": [
+        "authorization",
+        "ingestion",
+        "POST",
+        "/api/internal/v1/ingestion/row-model/authorization/decisions",
+        "ouf.ingestion.authorization.decisions.write"
+      ],
+      "ingestion-authorization-decisions-lookup": [
+        "authorization",
+        "ingestion",
+        "POST",
+        "/api/internal/v1/ingestion/row-model/authorization/decisions/lookup",
+        "ouf.ingestion.authorization.decisions.write"
+      ],
+      "udp-mapping-compatibility": [
+        "onboarding",
+        "udp",
+        "POST",
+        "/api/internal/v1/udp/mapping-compatibility",
+        "ouf.udp.mapping.check"
+      ],
+      "udp-onboarding-decisions": [
+        "onboarding",
+        "udp",
+        "POST",
+        "/api/internal/v1/udp/row-model/onboarding/decisions",
+        "ouf.udp.onboarding.decisions.write"
+      ],
+      "udp-onboarding-decisions-lookup": [
+        "onboarding",
+        "udp",
+        "POST",
+        "/api/internal/v1/udp/row-model/onboarding/decisions/lookup",
+        "ouf.udp.onboarding.decisions.write"
+      ],
+      "udp-onboarding-withdrawals": [
+        "onboarding",
+        "udp",
+        "POST",
+        "/api/internal/v1/udp/row-model/onboarding/withdrawals",
+        "ouf.udp.onboarding.withdrawals.write"
+      ],
+      "udp-onboarding-withdrawals-lookup": [
+        "onboarding",
+        "udp",
+        "POST",
+        "/api/internal/v1/udp/row-model/onboarding/withdrawals/lookup",
+        "ouf.udp.onboarding.withdrawals.write"
+      ],
+      "udp-authorization-decisions": [
+        "authorization",
+        "udp",
+        "POST",
+        "/api/internal/v1/udp/row-model/authorization/decisions",
+        "ouf.udp.authorization.decisions.write"
+      ],
+      "udp-authorization-decisions-lookup": [
+        "authorization",
+        "udp",
+        "POST",
+        "/api/internal/v1/udp/row-model/authorization/decisions/lookup",
+        "ouf.udp.authorization.decisions.write"
+      ],
+      "lot-distinct": [
+        "onboarding",
+        "ingestion",
+        "POST",
+        "/api/internal/v1/ingestion/lot-distinct/resolve",
+        "ouf.ingestion.lot-distinct.read"
+      ],
+      "udp-onboarding-install": [
+        "onboarding",
+        "udp",
+        "POST",
+        "/api/internal/v1/udp/lot-control/ONBOARDING/install",
+        "ouf.udp.lot.onboarding.install"
+      ],
+      "udp-onboarding-install-lookup": [
+        "onboarding",
+        "udp",
+        "POST",
+        "/api/internal/v1/udp/lot-control/ONBOARDING/install/lookup",
+        "ouf.udp.lot.onboarding.install"
+      ],
+      "onboarding-ingestion-decision": [
+        "ingestion",
+        "onboarding",
+        "GET",
+        "/api/internal/v1/onboarding/ingestion-decision",
+        "ouf.onboarding.ingestion-decision.read"
+      ],
+      "udp-installed-onboarding": [
+        "onboarding",
+        "udp",
+        "POST",
+        "/api/internal/v1/udp/mapping-compatibility/installed/ONBOARDING",
+        "ouf.udp.lot.onboarding.installed.read"
+      ],
+      "udp-authorization-decision": [
+        "authorization",
+        "udp",
+        "POST",
+        "/api/internal/v1/udp/lot-control/AUTHORIZATION/decision",
+        "ouf.udp.lot.authorization.decision"
+      ],
+      "udp-authorization-decision-lookup": [
+        "authorization",
+        "udp",
+        "POST",
+        "/api/internal/v1/udp/lot-control/AUTHORIZATION/decision/lookup",
+        "ouf.udp.lot.authorization.decision"
+      ],
+      "authorization-ingestion-decision": [
+        "ingestion",
+        "authorization",
+        "GET",
+        "/api/internal/v1/authorization/ingestion-decision",
+        "ouf.authorization.ingestion-decision.read"
+      ],
+      "udp-installed-authorization": [
+        "authorization",
+        "udp",
+        "POST",
+        "/api/internal/v1/udp/mapping-compatibility/installed/AUTHORIZATION",
+        "ouf.udp.lot.authorization.installed.read"
+      ],
+      "udp-lot-head-onboarding": [
+        "onboarding",
+        "udp",
+        "POST",
+        "/api/internal/v1/udp/lot-head/ONBOARDING",
+        "ouf.udp.lot.onboarding.head.read"
+      ],
+      "udp-lot-head-authorization": [
+        "authorization",
+        "udp",
+        "POST",
+        "/api/internal/v1/udp/lot-head/AUTHORIZATION",
+        "ouf.udp.lot.authorization.head.read"
+      ],
+      "udp-lot-head-ingestion": [
+        "ingestion",
+        "udp",
+        "POST",
+        "/api/internal/v1/udp/lot-head/INGESTION",
+        "ouf.udp.lot.ingestion.head.read"
+      ],
+      "lot-preflight": [
+        "onboarding",
+        "ingestion",
+        "POST",
+        "/api/internal/v1/ingestion/lot-preflights",
+        "ouf.ingestion.lot-preflight.write"
+      ],
+      "lot-grant": [
+        "ingestion",
+        "onboarding",
+        "POST",
+        "/api/internal/v1/onboarding/lot-grants",
+        "ouf.onboarding.lot-grant.request",
+        "gateway.example.invalid"
+      ],
+      "content": [
+        "ingestion",
+        "onboarding",
+        "GET",
+        "/internal/object-storage/v1/content",
+        "ouf.internal.object-storage.read",
+        "gateway.example.invalid"
+      ],
+      "raw": [
+        "ingestion",
+        "udp",
+        "POST",
+        "/api/internal/v1/lake/objects",
+        "datalake.write",
+        "gateway.example.invalid"
+      ],
+      "lot-handoffs": [
+        "ingestion",
+        "udp",
+        "POST",
+        "/api/internal/v1/udp/lot-handoffs",
+        "udp.candidate.write",
+        "gateway.example.invalid"
+      ],
+      "handoff-outcomes": [
+        "ingestion",
+        "udp",
+        "GET",
+        "/api/internal/v1/handoff-outcomes",
+        "udp.candidate.write",
+        "gateway.example.invalid"
+      ],
+      "handoff-read": [
+        "ingestion",
+        "udp",
+        "GET",
+        "/api/internal/v1/handoffs/*",
+        "udp.candidate.write",
+        "<exchange>"
+      ],
+      "onboarding-lot-outcomes": [
+        "ingestion",
+        "onboarding",
+        "POST",
+        "/api/internal/v1/onboarding/lot-outcomes",
+        "ouf.onboarding.lot-outcome.write",
+        "gateway.example.invalid"
+      ],
+      "udp-lot-outcomes": [
+        "ingestion",
+        "udp",
+        "POST",
+        "/api/internal/v1/udp/lot-outcomes",
+        "ouf.udp.lot-outcome.write",
+        "gateway.example.invalid"
+      ],
+      "batch-prepare": [
+        "mcp",
+        "gateway",
+        "POST",
+        "/internal/analysis-batch/v1/prepare",
+        null
+      ],
+      "batch-issue": [
+        "mcp",
+        "gateway",
+        "POST",
+        "/internal/analysis-batch/v1/issue",
+        null
+      ],
+      "batch-dispatch": [
+        "mcp",
+        "gateway",
+        "POST",
+        "/internal/analysis-batch/v1/dispatch",
+        null
+      ],
+      "batch-expire": [
+        "mcp",
+        "gateway",
+        "POST",
+        "/internal/analysis-batch/v1/expire",
+        null
+      ],
+      "batch-revoke": [
+        "mcp",
+        "gateway",
+        "POST",
+        "/internal/analysis-batch/v1/revoke",
+        null
+      ],
+      "batch-read": [
+        "mcp",
+        "gateway",
+        "POST",
+        "/internal/analysis-batch/v1/read",
+        null
+      ],
+      "mandate-issue": [
+        "gateway",
+        "authorization",
+        "POST",
+        "/api/internal/v1/authorization/analysis-mandates/issue",
+        null
+      ],
+      "mandate-admit": [
+        "gateway",
+        "authorization",
+        "POST",
+        "/api/internal/v1/authorization/analysis-mandates/admit",
+        null
+      ],
+      "mandate-expire": [
+        "gateway",
+        "authorization",
+        "POST",
+        "/api/internal/v1/authorization/analysis-mandates/expire",
+        null
+      ],
+      "mandate-revoke": [
+        "gateway",
+        "authorization",
+        "POST",
+        "/api/internal/v1/authorization/analysis-mandates/revoke",
+        null
+      ],
+      "mandate-read": [
+        "gateway",
+        "authorization",
+        "POST",
+        "/api/internal/v1/authorization/analysis-mandates/read",
+        null
+      ],
+      "batch-semantic-request": [
+        "gateway",
+        "semantic",
+        "POST",
+        "/api/internal/v1/semantic/discovery/request",
+        "ouf.semantic.discovery"
+      ],
+      "batch-semantic-status": [
+        "gateway",
+        "semantic",
+        "POST",
+        "/api/internal/v1/semantic/discovery/status",
+        "ouf.semantic.discovery"
+      ],
+      "batch-semantic-candidates": [
+        "gateway",
+        "semantic",
+        "POST",
+        "/api/internal/v1/semantic/discovery/candidates",
+        "ouf.semantic.discovery"
+      ],
+      "batch-semantic-row-classes": [
+        "gateway",
+        "semantic",
+        "POST",
+        "/api/internal/v1/semantic/discovery/row-classes",
+        "ouf.semantic.discovery"
+      ],
+      "batch-semantic-assess": [
+        "gateway",
+        "semantic",
+        "POST",
+        "/api/internal/v1/semantic/discovery/assess",
+        "ouf.semantic.discovery"
+      ],
+      "batch-semantic-search-batch": [
+        "gateway",
+        "semantic",
+        "POST",
+        "/api/internal/v1/semantic/consultation/search-batch",
+        "ouf.semantic.search"
+      ],
+      "batch-state": [
+        "gateway",
+        "mcp",
+        "POST",
+        "/internal/analysis-batch/v1/state",
+        null
+      ],
+      "picker": [
+        "human",
+        "onboarding",
+        "GET",
+        "/trusted-human/managed-files/",
+        "ouf.managed-source.file.upload"
+      ],
+      "picker-js": [
+        "human",
+        "onboarding",
+        "GET",
+        "/trusted-human/managed-files/picker.js",
+        "ouf.managed-source.file.upload"
+      ],
+      "picker-session": [
+        "human",
+        "onboarding",
+        "GET",
+        "/trusted-human/managed-files/session",
+        "ouf.managed-source.file.upload"
+      ],
+      "picker-rejection": [
+        "human",
+        "onboarding",
+        "POST",
+        "/trusted-human/managed-files/rejection",
+        "ouf.managed-source.file.upload"
+      ],
+      "picker-upload": [
+        "human",
+        "onboarding",
+        "POST",
+        "/trusted-human/managed-files/upload",
+        "ouf.managed-source.file.upload"
+      ],
+      "upload": [
+        "human",
+        "onboarding",
+        "POST",
+        "/api/managed-sources/v1/files",
+        "ouf.managed-source.file.upload"
+      ],
+      "lot-candidate": [
+        "ingestion-or-udp",
+        "onboarding",
+        "POST",
+        "/api/internal/v1/onboarding/lot-candidates/resolve",
+        "ouf.onboarding.lot-candidate.read",
+        "gateway.example.invalid"
+      ],
+      "lot-run": [
+        "udp",
+        "onboarding",
+        "POST",
+        "/api/internal/v1/onboarding/lot-runs/resolve",
+        "ouf.onboarding.lot-run.read",
+        "gateway.example.invalid"
+      ]
+    }
+  },
+  "scopes": {
+    "mcp": [
+      "ouf.managed-source.file.profile",
+      "ouf.managed-source.onboarding.create",
+      "ouf.managed-source.onboarding.read",
+      "ouf.managed-source.onboarding.review.prepare",
+      "ouf.managed-source.preview",
+      "ouf.onboarding.row-model.pin.read",
+      "ouf.semantic.consultation.read",
+      "ouf.semantic.discovery",
+      "urban.object.search"
+    ],
+    "semantic": [
+      "ouf.onboarding.row-model.attest",
+      "ouf.onboarding.row-model.evidence.read",
+      "ouf.onboarding.row-model.invalidate",
+      "ouf.onboarding.row-model.pin.read"
+    ],
+    "onboarding": [
+      "ouf.ingestion.lot-distinct.read",
+      "ouf.ingestion.lot-preflight.write",
+      "ouf.ingestion.mapping.check",
+      "ouf.ingestion.onboarding.decisions.write",
+      "ouf.ingestion.onboarding.withdrawals.write",
+      "ouf.semantic.row-model.assess",
+      "ouf.semantic.row-model.read",
+      "ouf.udp.lot.onboarding.head.read",
+      "ouf.udp.lot.onboarding.install",
+      "ouf.udp.lot.onboarding.installed.read",
+      "ouf.udp.mapping.check",
+      "ouf.udp.onboarding.decisions.write",
+      "ouf.udp.onboarding.withdrawals.write"
+    ],
+    "human": [
+      "ouf.managed-source.file.upload",
+      "ouf.semantic.row-model.retry"
+    ],
+    "ingestion": [
+      "datalake.write",
+      "ouf.authorization.ingestion-decision.read",
+      "ouf.internal.object-storage.read",
+      "ouf.onboarding.configuration.read",
+      "ouf.onboarding.ingestion-decision.read",
+      "ouf.onboarding.lot-candidate.read",
+      "ouf.onboarding.lot-grant.request",
+      "ouf.onboarding.lot-outcome.write",
+      "ouf.onboarding.mapping-evidence.read",
+      "ouf.udp.lot-outcome.write",
+      "ouf.udp.lot.ingestion.head.read",
+      "udp.candidate.write"
+    ],
+    "udp": [
+      "ouf.onboarding.configuration.read",
+      "ouf.onboarding.lot-candidate.read",
+      "ouf.onboarding.lot-run.read"
+    ],
+    "authorization": [
+      "ouf.ingestion.authorization.decisions.write",
+      "ouf.udp.authorization.decisions.write",
+      "ouf.udp.lot.authorization.decision",
+      "ouf.udp.lot.authorization.head.read",
+      "ouf.udp.lot.authorization.installed.read"
+    ],
+    "gateway": [
+      "ouf.semantic.discovery",
+      "ouf.semantic.search"
+    ]
+  },
+  "identities": {
+    "mcp": {
+      "tenant": "00000000-0000-4000-8000-000000000001",
+      "client": "fixture-mcp",
+      "issuer": "https://<issuer>/realm",
+      "audience": "fixture-audience",
+      "certificate": "1111111111111111111111111111111111111111111111111111111111111111"
+    },
+    "onboarding": {
+      "tenant": "00000000-0000-4000-8000-000000000001",
+      "client": "fixture-onboarding",
+      "issuer": "https://<issuer>/realm",
+      "audience": "fixture-audience",
+      "certificate": "2222222222222222222222222222222222222222222222222222222222222222"
+    },
+    "authorization": {
+      "tenant": "00000000-0000-4000-8000-000000000001",
+      "client": "fixture-authorization",
+      "issuer": "https://<issuer>/realm",
+      "audience": "fixture-audience",
+      "certificate": "3333333333333333333333333333333333333333333333333333333333333333"
+    },
+    "semantic": {
+      "tenant": "00000000-0000-4000-8000-000000000001",
+      "client": "fixture-semantic",
+      "issuer": "https://<issuer>/realm",
+      "audience": "fixture-audience",
+      "certificate": "4444444444444444444444444444444444444444444444444444444444444444"
+    },
+    "ingestion": {
+      "tenant": "00000000-0000-4000-8000-000000000001",
+      "client": "fixture-ingestion",
+      "issuer": "https://<issuer>/realm",
+      "audience": "fixture-audience",
+      "certificate": "5555555555555555555555555555555555555555555555555555555555555555"
+    },
+    "udp": {
+      "tenant": "00000000-0000-4000-8000-000000000001",
+      "client": "fixture-udp",
+      "issuer": "https://<issuer>/realm",
+      "audience": "fixture-audience",
+      "certificate": "6666666666666666666666666666666666666666666666666666666666666666"
+    }
+  },
+  "grantCapabilities": {
+    "content": "ouf.object-storage.content.read"
+  },
+  "credentials": {
+    "ingestion": {
+      "apiDirectory": "/run/lot",
+      "csvDirectory": "/run/csv-ingestion",
+      "client": "fixture-ingestion",
+      "tokens": [
+        {
+          "file": "/run/csv-ingestion/datalake.write",
+          "scope": "datalake.write"
+        },
+        {
+          "file": "/run/csv-ingestion/ouf.authorization.ingestion-decision.read",
+          "scope": "ouf.authorization.ingestion-decision.read"
+        },
+        {
+          "file": "/run/csv-ingestion/ouf.internal.object-storage.read",
+          "scope": "ouf.internal.object-storage.read"
+        },
+        {
+          "file": "/run/csv-ingestion/ouf.onboarding.configuration.read",
+          "scope": "ouf.onboarding.configuration.read"
+        },
+        {
+          "file": "/run/csv-ingestion/ouf.onboarding.ingestion-decision.read",
+          "scope": "ouf.onboarding.ingestion-decision.read"
+        },
+        {
+          "file": "/run/csv-ingestion/ouf.onboarding.lot-candidate.read",
+          "scope": "ouf.onboarding.lot-candidate.read"
+        },
+        {
+          "file": "/run/csv-ingestion/ouf.onboarding.lot-grant.request",
+          "scope": "ouf.onboarding.lot-grant.request"
+        },
+        {
+          "file": "/run/csv-ingestion/ouf.onboarding.lot-outcome.write",
+          "scope": "ouf.onboarding.lot-outcome.write"
+        },
+        {
+          "file": "/run/csv-ingestion/ouf.onboarding.mapping-evidence.read",
+          "scope": "ouf.onboarding.mapping-evidence.read"
+        },
+        {
+          "file": "/run/csv-ingestion/ouf.udp.lot-outcome.write",
+          "scope": "ouf.udp.lot-outcome.write"
+        },
+        {
+          "file": "/run/csv-ingestion/ouf.udp.lot.ingestion.head.read",
+          "scope": "ouf.udp.lot.ingestion.head.read"
+        },
+        {
+          "file": "/run/csv-ingestion/udp.candidate.write",
+          "scope": "udp.candidate.write"
+        }
+      ]
+    },
+    "udp": {
+      "apiDirectory": "/materials",
+      "csvDirectory": "/run/csv-udp",
+      "client": "fixture-udp",
+      "tokens": [
+        {
+          "file": "/run/csv-udp/ouf.onboarding.configuration.read",
+          "scope": "ouf.onboarding.configuration.read"
+        },
+        {
+          "file": "/run/csv-udp/ouf.onboarding.lot-candidate.read",
+          "scope": "ouf.onboarding.lot-candidate.read"
+        },
+        {
+          "file": "/run/csv-udp/ouf.onboarding.lot-run.read",
+          "scope": "ouf.onboarding.lot-run.read"
+        }
+      ]
+    },
+    "onboarding": {
+      "apiDirectory": "/run/api-onboarding",
+      "csvDirectory": "/run/scopes",
+      "client": "fixture-onboarding",
+      "tokens": [
+        {
+          "file": "/run/scopes/ouf.ingestion.lot-preflight.write",
+          "scope": "ouf.ingestion.lot-preflight.write"
+        },
+        {
+          "file": "/run/scopes/ouf.ingestion.mapping.check",
+          "scope": "ouf.ingestion.mapping.check"
+        },
+        {
+          "file": "/run/scopes/ouf.ingestion.onboarding.decisions.write",
+          "scope": "ouf.ingestion.onboarding.decisions.write"
+        },
+        {
+          "file": "/run/scopes/ouf.ingestion.onboarding.withdrawals.write",
+          "scope": "ouf.ingestion.onboarding.withdrawals.write"
+        },
+        {
+          "file": "/run/scopes/ouf.semantic.row-model.assess",
+          "scope": "ouf.semantic.row-model.assess"
+        },
+        {
+          "file": "/run/scopes/ouf.semantic.row-model.read",
+          "scope": "ouf.semantic.row-model.read"
+        },
+        {
+          "file": "/run/scopes/ouf.udp.lot.onboarding.head.read",
+          "scope": "ouf.udp.lot.onboarding.head.read"
+        },
+        {
+          "file": "/run/scopes/ouf.udp.lot.onboarding.install",
+          "scope": "ouf.udp.lot.onboarding.install"
+        },
+        {
+          "file": "/run/scopes/ouf.udp.lot.onboarding.installed.read",
+          "scope": "ouf.udp.lot.onboarding.installed.read"
+        },
+        {
+          "file": "/run/scopes/ouf.udp.mapping.check",
+          "scope": "ouf.udp.mapping.check"
+        },
+        {
+          "file": "/run/scopes/ouf.udp.onboarding.decisions.write",
+          "scope": "ouf.udp.onboarding.decisions.write"
+        },
+        {
+          "file": "/run/scopes/ouf.udp.onboarding.withdrawals.write",
+          "scope": "ouf.udp.onboarding.withdrawals.write"
+        }
+      ]
+    },
+    "authorization": {
+      "apiDirectory": "/run/api-authorization",
+      "csvDirectory": "/run/csv-authorization",
+      "client": "fixture-authorization",
+      "tokens": [
+        {
+          "file": "/run/csv-authorization/ouf.ingestion.authorization.decisions.write",
+          "scope": "ouf.ingestion.authorization.decisions.write"
+        },
+        {
+          "file": "/run/csv-authorization/ouf.udp.authorization.decisions.write",
+          "scope": "ouf.udp.authorization.decisions.write"
+        },
+        {
+          "file": "/run/csv-authorization/ouf.udp.lot.authorization.head.read",
+          "scope": "ouf.udp.lot.authorization.head.read"
+        },
+        {
+          "file": "/run/csv-authorization/ouf.udp.lot.authorization.installed.read",
+          "scope": "ouf.udp.lot.authorization.installed.read"
+        }
+      ]
+    }
+  },
+  "rowControlRoutes": {
+    "path": "/materials/ouf_onb_row_control_routes_file",
+    "document": {
+      "routes": [
+        {
+          "tenant": "00000000-0000-4000-8000-000000000001",
+          "sourceId": "$CSV",
+          "producer": "ONBOARDING",
+          "recipient": "INGESTION_RUNTIME",
+          "operation": "PREFLIGHT",
+          "url": "https://gateway.example.invalid/api/internal/v1/ingestion/lot-preflights",
+          "clientId": "fixture-onboarding",
+          "sslBundle": "onboarding-mtls",
+          "tokenFile": "/run/scopes/ouf.ingestion.lot-preflight.write",
+          "scope": "ouf.ingestion.lot-preflight.write",
+          "gatewayCertificateSha256": "sha256:7777777777777777777777777777777777777777777777777777777777777777",
+          "fetchScope": "ouf.object-storage.content.read",
+          "policyUntil": "2030-01-01T00:00:00Z"
+        },
+        {
+          "tenant": "00000000-0000-4000-8000-000000000001",
+          "sourceId": "$CSV",
+          "producer": "ONBOARDING",
+          "recipient": "INGESTION_RUNTIME",
+          "operation": "CHECK",
+          "url": "https://gateway.example.invalid/api/internal/v1/ingestion/mapping-compatibility",
+          "clientId": "fixture-onboarding",
+          "sslBundle": "onboarding-mtls",
+          "tokenFile": "/run/scopes/ouf.ingestion.mapping.check",
+          "scope": "ouf.ingestion.mapping.check"
+        },
+        {
+          "tenant": "00000000-0000-4000-8000-000000000001",
+          "sourceId": "$CSV",
+          "producer": "ONBOARDING",
+          "recipient": "INGESTION_RUNTIME",
+          "operation": "PUBLISH",
+          "url": "https://gateway.example.invalid/api/internal/v1/ingestion/row-model/onboarding/decisions",
+          "clientId": "fixture-onboarding",
+          "sslBundle": "onboarding-mtls",
+          "tokenFile": "/run/scopes/ouf.ingestion.onboarding.decisions.write",
+          "scope": "ouf.ingestion.onboarding.decisions.write",
+          "lookupUrl": "https://gateway.example.invalid/api/internal/v1/ingestion/row-model/onboarding/decisions/lookup"
+        },
+        {
+          "tenant": "00000000-0000-4000-8000-000000000001",
+          "sourceId": "$CSV",
+          "producer": "ONBOARDING",
+          "recipient": "INGESTION_RUNTIME",
+          "operation": "WITHDRAW",
+          "url": "https://gateway.example.invalid/api/internal/v1/ingestion/row-model/onboarding/withdrawals",
+          "clientId": "fixture-onboarding",
+          "sslBundle": "onboarding-mtls",
+          "tokenFile": "/run/scopes/ouf.ingestion.onboarding.withdrawals.write",
+          "scope": "ouf.ingestion.onboarding.withdrawals.write",
+          "lookupUrl": "https://gateway.example.invalid/api/internal/v1/ingestion/row-model/onboarding/withdrawals/lookup"
+        },
+        {
+          "tenant": "00000000-0000-4000-8000-000000000001",
+          "sourceId": "$CSV",
+          "producer": "ONBOARDING",
+          "recipient": "UDP",
+          "operation": "CHECK",
+          "url": "https://gateway.example.invalid/api/internal/v1/udp/mapping-compatibility",
+          "clientId": "fixture-onboarding",
+          "sslBundle": "onboarding-mtls",
+          "tokenFile": "/run/scopes/ouf.udp.mapping.check",
+          "scope": "ouf.udp.mapping.check"
+        },
+        {
+          "tenant": "00000000-0000-4000-8000-000000000001",
+          "sourceId": "$CSV",
+          "producer": "ONBOARDING",
+          "recipient": "UDP",
+          "operation": "PUBLISH",
+          "url": "https://gateway.example.invalid/api/internal/v1/udp/row-model/onboarding/decisions",
+          "clientId": "fixture-onboarding",
+          "sslBundle": "onboarding-mtls",
+          "tokenFile": "/run/scopes/ouf.udp.onboarding.decisions.write",
+          "scope": "ouf.udp.onboarding.decisions.write",
+          "lookupUrl": "https://gateway.example.invalid/api/internal/v1/udp/row-model/onboarding/decisions/lookup"
+        },
+        {
+          "tenant": "00000000-0000-4000-8000-000000000001",
+          "sourceId": "$CSV",
+          "producer": "ONBOARDING",
+          "recipient": "UDP",
+          "operation": "WITHDRAW",
+          "url": "https://gateway.example.invalid/api/internal/v1/udp/row-model/onboarding/withdrawals",
+          "clientId": "fixture-onboarding",
+          "sslBundle": "onboarding-mtls",
+          "tokenFile": "/run/scopes/ouf.udp.onboarding.withdrawals.write",
+          "scope": "ouf.udp.onboarding.withdrawals.write",
+          "lookupUrl": "https://gateway.example.invalid/api/internal/v1/udp/row-model/onboarding/withdrawals/lookup"
+        },
+        {
+          "tenant": "00000000-0000-4000-8000-000000000001",
+          "sourceId": "$CSV",
+          "producer": "ONBOARDING",
+          "recipient": "UDP",
+          "operation": "INSTALL",
+          "url": "https://gateway.example.invalid/api/internal/v1/udp/lot-control/ONBOARDING/install",
+          "clientId": "fixture-onboarding",
+          "sslBundle": "onboarding-mtls",
+          "tokenFile": "/run/scopes/ouf.udp.lot.onboarding.install",
+          "scope": "ouf.udp.lot.onboarding.install",
+          "lookupUrl": "https://gateway.example.invalid/api/internal/v1/udp/lot-control/ONBOARDING/install/lookup"
+        },
+        {
+          "tenant": "00000000-0000-4000-8000-000000000001",
+          "sourceId": "$CSV",
+          "producer": "ONBOARDING",
+          "recipient": "UDP",
+          "operation": "INSTALLED",
+          "url": "https://gateway.example.invalid/api/internal/v1/udp/mapping-compatibility/installed/ONBOARDING",
+          "clientId": "fixture-onboarding",
+          "sslBundle": "onboarding-mtls",
+          "tokenFile": "/run/scopes/ouf.udp.lot.onboarding.installed.read",
+          "scope": "ouf.udp.lot.onboarding.installed.read"
+        },
+        {
+          "tenant": "00000000-0000-4000-8000-000000000001",
+          "sourceId": "$CSV",
+          "producer": "ONBOARDING",
+          "recipient": "UDP",
+          "operation": "HEAD",
+          "url": "https://gateway.example.invalid/api/internal/v1/udp/lot-head/ONBOARDING",
+          "clientId": "fixture-onboarding",
+          "sslBundle": "onboarding-mtls",
+          "tokenFile": "/run/scopes/ouf.udp.lot.onboarding.head.read",
+          "scope": "ouf.udp.lot.onboarding.head.read"
+        },
+        {
+          "tenant": "00000000-0000-4000-8000-000000000001",
+          "sourceId": "$CSV",
+          "producer": "AUTHORIZATION",
+          "recipient": "INGESTION_RUNTIME",
+          "operation": "MAPPING_READ",
+          "url": "https://gateway.example.invalid/api/internal/v1/ingestion/row-model/authorization/decisions",
+          "clientId": "fixture-authorization",
+          "sslBundle": "authorization-mtls",
+          "tokenFile": "/run/csv-authorization/ouf.ingestion.authorization.decisions.write",
+          "scope": "ouf.ingestion.authorization.decisions.write",
+          "lookupUrl": "https://gateway.example.invalid/api/internal/v1/ingestion/row-model/authorization/decisions/lookup"
+        },
+        {
+          "tenant": "00000000-0000-4000-8000-000000000001",
+          "sourceId": "$CSV",
+          "producer": "AUTHORIZATION",
+          "recipient": "UDP",
+          "operation": "MAPPING_READ",
+          "url": "https://gateway.example.invalid/api/internal/v1/udp/row-model/authorization/decisions",
+          "clientId": "fixture-authorization",
+          "sslBundle": "authorization-mtls",
+          "tokenFile": "/run/csv-authorization/ouf.udp.authorization.decisions.write",
+          "scope": "ouf.udp.authorization.decisions.write",
+          "lookupUrl": "https://gateway.example.invalid/api/internal/v1/udp/row-model/authorization/decisions/lookup"
+        },
+        {
+          "tenant": "00000000-0000-4000-8000-000000000001",
+          "sourceId": "$CSV",
+          "producer": "AUTHORIZATION",
+          "recipient": "UDP",
+          "operation": "INSTALLED",
+          "url": "https://gateway.example.invalid/api/internal/v1/udp/mapping-compatibility/installed/AUTHORIZATION",
+          "clientId": "fixture-authorization",
+          "sslBundle": "authorization-mtls",
+          "tokenFile": "/run/csv-authorization/ouf.udp.lot.authorization.installed.read",
+          "scope": "ouf.udp.lot.authorization.installed.read"
+        },
+        {
+          "tenant": "00000000-0000-4000-8000-000000000001",
+          "sourceId": "$CSV",
+          "producer": "AUTHORIZATION",
+          "recipient": "UDP",
+          "operation": "HEAD",
+          "url": "https://gateway.example.invalid/api/internal/v1/udp/lot-head/AUTHORIZATION",
+          "clientId": "fixture-authorization",
+          "sslBundle": "authorization-mtls",
+          "tokenFile": "/run/csv-authorization/ouf.udp.lot.authorization.head.read",
+          "scope": "ouf.udp.lot.authorization.head.read"
+        }
+      ]
+    }
+  }
+}

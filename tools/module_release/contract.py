@@ -605,7 +605,7 @@ def private_profile(profile):
         return True
     # A pin in an operator-supplied mount has no CI provenance.
     return (structured_secret(inputs) or structured_secret(install) or structured_secret(delta)
-            or bool(delta.get("binds"))
+            or bool(delta.get("binds") or delta.get("directories"))
             or any(private_field(row["name"]) for row in delta.get("env", []))
             or any("sha256" in row for row in install.get("binds", []))
             or any(private_field(row["name"]) for row in install.get("env", [])))

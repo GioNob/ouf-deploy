@@ -1,5 +1,11 @@
 # Stato corrente OUF
 
+15 dicembre 2026 · Task 120-c. [CSV v2 dinamico](OUF_CSV_V2_CONFIG.md) verificato offline.
+Ingestion e UDP confermano il candidato, solo UDP conferma il run. Validato il
+documento 125o con 14 rotte CSV. Accensione sospesa in attesa di approvazione
+di `csv-execution-v2` e delle verifiche di integrazione Ingestion e OWNER.
+Nessuna modifica sul sito.
+
 15 dicembre 2026 · Task 94-c. L'[impronta v5 di D-144](design/SEMANTIC_ROW_MODEL_SWITCHES.md#materiali-e-credenziali-runtime-task-94)
 conserva i byte della configurazione e verifica le credenziali opache
 tramite struttura e metadati stabili, anche sul CID entrante. Gli URL

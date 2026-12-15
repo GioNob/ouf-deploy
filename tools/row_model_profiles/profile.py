@@ -236,3 +236,34 @@ def packaged(bundle, channels):
         require(route["methods"] == ["POST"] and route["labels"]["ouf-exposure"] == "internal"
                 and route["upstream"]["scheme"] == "https" and route["upstream"]["retries"] == 0
                 and route["plugins"]["openid-connect"]["required_scopes"] == [row["scope"]], "EXCHANGE_ROUTE")
+
+
+def csv_delivery(export, phase, proposed, *, now=None):
+    """Compile the approved property delta into private A2 fragments and owner inputs."""
+    from . import csv_v2
+    from tools.module_release.contract import digest as release_digest
+
+    checked = csv_v2.pre_apply(export, phase, proposed, now=now)
+    result = {"semantic": checked["semantic"], "gateway": csv_v2.gateway_delivery(checked["gateway"])}
+    plans = csv_v2.prepare(export, now=now)["modules"]
+    for module in ("onboarding", "ingestion", "udp", "mcp"):
+        rows = [dict(row, name=csv_v2.environment(row["name"])) for row in checked[module]]
+        directories = export["directories"].get(module, [])
+        delta = {"env": rows, "directories": directories}
+        # Freeze the entire projected ENV subset, including inherited switches
+        # and absent M8 settings. A2 compares this again against the real CREATE.
+        projected = {csv_v2.environment(k): v for k, v in export["properties"][module].items()}
+        if phase != "activate":
+            for row in plans[module]["rollback"]:
+                projected[csv_v2.environment(row["name"])] = row["after"]
+        if module == "mcp":
+            for key in csv_v2.PRIVATE:
+                projected.setdefault(key, None)
+        proof = {"phase": phase, "export": H(export), "module": module, "expected": projected,
+                 "delta": release_digest(delta), "retained": [] if rows else directories}
+        # A repeat from the off baseline is a proof only. No configuration
+        # release is requested. An image update must preserve the same mounts.
+        result[module] = {"csvV2": proof}
+        if rows:
+            result[module]["configDelta"] = delta
+    return result

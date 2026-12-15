@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import zipfile
 
-from . import H, fields, load, require
+from . import H, fields, load, require, csv_v2
 from .exchange import candidate, installation
 from .measurements import report
 from .vectors import DIRECTORY, verify
@@ -102,7 +102,7 @@ def integrated(folder, approval_hash, vectors=DIRECTORY):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=["reference", "integrated", "load", "vectors"])
+    parser.add_argument("mode", choices=["reference", "integrated", "load", "vectors", "csv-example", "csv-check"])
     parser.add_argument("path", type=Path)
     parser.add_argument("--approval-hash")
     parser.add_argument("--vectors", type=Path, default=DIRECTORY)
@@ -117,7 +117,7 @@ def main():
             reference(args.path)
             print("51 H OK")
         else:
-            integrated(args.path, args.approval_hash, args.vectors)
+            csv_v2.offline(args) if args.mode.startswith("csv-") else integrated(args.path, args.approval_hash, args.vectors)
             print("OFFLINE MATCH / NO APPLY")
     except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError,
             RuntimeError, zipfile.BadZipFile) as exc:

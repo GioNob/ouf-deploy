@@ -179,6 +179,27 @@ class InstallTest(unittest.TestCase):
         self.assertEqual(self.apply(stamp)["status"], "READY")
         self.assertEqual(self.rt.events.count("create"), 1)
 
+    def test_release_directories_cannot_bypass_install_gate(self):
+        self.p["csvV2"] = {"retained": [dict(target="/unproven", source="/srv/example")]}
+        stamp = self.plan()
+        result = self.apply(stamp)
+        self.assertNotIn("signal:1", self.rt.events)
+        self.assertEqual(result["status"], "HELD", result)
+
+    def test_directory_changed_while_waiting_at_gate(self):
+        stamp = self.plan()
+        process = self.rt.process
+
+        def drift(doc, gated):
+            frame_spec.bind_facts.return_value = ({}, {"ino": 43})
+            return process(doc, gated)
+
+        with patch.object(self.rt, "process", side_effect=drift):
+            result = self.apply(stamp)
+        self.assertIn("gate:1", self.rt.events)
+        self.assertNotIn("signal:1", self.rt.events)
+        self.assertEqual(result["status"], "HELD", result)
+
     def test_gate_resumes_once(self):
         stamp = self.interrupt("at-gate")
         self.assertEqual(self.apply(stamp)["status"], "READY")
