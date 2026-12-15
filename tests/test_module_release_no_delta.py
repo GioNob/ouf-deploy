@@ -149,6 +149,11 @@ A2_JOINT_SOURCE_PATHS = frozenset({
     "tools/privileged_executor/pipeline.py",
 })
 
+# Installer chain (sprint-04): reviewed head of task 12
+# moves the baseline of the A2 installer entry point (operation dispatch).
+INSTALLER_CHAIN_SOURCE_REFERENCE = "6b578c767f4137ed463eb4885cc64cf31a78ef22"
+INSTALLER_CHAIN_SOURCE_PATHS = frozenset({"scripts/install-ouf-a2.py"})
+
 
 def installer_plan(root, profile, fail_read=0):
     # Supply private, root-owned metadata for the temporary profile on unprivileged hosts.
@@ -762,6 +767,7 @@ class NoDeltaParity(unittest.TestCase):
         references.update(dict.fromkeys(RUNNER_SOURCE_PATHS, RUNNER_SOURCE_REFERENCE))
         references.update(dict.fromkeys(INSTALLER_09_SOURCE_PATHS, INSTALLER_09_SOURCE_REFERENCE))
         references.update(dict.fromkeys(A2_JOINT_SOURCE_PATHS, A2_JOINT_SOURCE_REFERENCE))
+        references.update(dict.fromkeys(INSTALLER_CHAIN_SOURCE_PATHS, INSTALLER_CHAIN_SOURCE_REFERENCE))
         paths.update(references)
         checks = {(path, references.get(path, T2_SOURCE_REFERENCE)) for path in paths}
         for path, reference in sorted(checks):
