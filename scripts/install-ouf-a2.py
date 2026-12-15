@@ -523,10 +523,11 @@ def main(argv=None) -> None:
             if args.operation in ("site-networks", "site-pki", "site-seaweedfs"):
                 # Only a promoted local inventory can enter the creator.
                 journal, seed, reviews = owner.base(ROOT, ENTRY, RULE, cfg, source)
-                capabilities, _ = owner.history(ROOT, journal, cfg, seed, reviews)
+                # Not "manifest": that name is the module-level function used below.
+                promoted, _ = owner.history(ROOT, journal, cfg, seed, reviews)
                 check(args.target_id == cfg["hostId"] and any(
                     grant["operation"] == "host-inventory" and grant["targetId"] == args.target_id
-                    for grant in capabilities["grants"]), "PROMOTION_SCOPE")
+                    for grant in promoted["grants"]), "PROMOTION_SCOPE")
                 module = types.ModuleType("a2_site_networks")
                 module.promotion = owner
                 exec(compile(helper["pinned_blob"](cfg, "site_networks"), "site_networks.py", "exec"),
