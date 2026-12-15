@@ -4,6 +4,9 @@
 e ripresa con sessioni rinnovate verificati offline su backend simulato.
 Il fix 13-b verifica su loopback le coppie di porte base e gRPC anche
 quando Windows assegna porte effimere consecutive sopra 55535.
+Il fix 13-c copre l'avvio del custode e il passaggio del listener con
+primitive Linux simulate. Se HEAD e la rilettura falliscono dopo il grant,
+la ricevuta conserva la policy confermata e la ripresa evita di riapplicarla.
 Restano da provare il binario `weed`, i namespace Linux e il riavvio nativo
 sui tre volumi. Nessuna modifica al sito.
 

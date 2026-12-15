@@ -4,6 +4,7 @@ import errno
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from ipaddress import IPv4Address
 import json
+import os
 from pathlib import Path
 import secrets
 import shutil
@@ -15,7 +16,7 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import test_site_pki as prior
 from site_profile_fixture import approved, sha, v2, v3
@@ -155,6 +156,113 @@ class Projection(unittest.TestCase):
         wrong = sw.canonical({"requestSha256": sha("different"), "state": state})
         with patch.object(sw.pki, "issuer", return_value=wrong), self.assertRaises(ValueError):
             adapter.control(["inspect"], {})
+
+
+class Listener(unittest.TestCase):
+    def setUp(self):
+        self.spec = {"endpoint": {"listenAddress": LOOP, "listenPort": 0},
+                     "attachment": {"link": "sw-test", "prefix": 24, "gateway": LOOP, "bridge": "br-test"}}
+        self.commands = []
+        self.checks = []
+        self.enterContext(patch.object(sw.os, "CLONE_NEWNET", 123, create=True))
+        self.unshare = self.enterContext(patch.object(sw.os, "unshare", create=True))
+        self.fork = self.enterContext(patch.object(sw.os, "fork", return_value=42, create=True))
+        self.wait = self.enterContext(patch.object(sw.os, "waitpid", return_value=(42, 0)))
+        def exit_child(code):
+            raise SystemExit(code)
+
+        self.enterContext(patch.object(sw.os, "_exit", side_effect=exit_child))
+        self.send = self.enterContext(patch.object(socket, "send_fds", create=True, return_value=1))
+        self.recv = self.enterContext(patch.object(socket, "recv_fds", create=True))
+        self.ip = self.enterContext(patch.object(subprocess, "run", side_effect=self.run_ip))
+        # Keep both real endpoints alive so GC cannot hide a missing close.
+        pair = socket.socketpair
+        self.pairs = []
+
+        def capture():
+            endpoints = pair()
+            self.pairs.append(endpoints)
+            return endpoints
+
+        self.enterContext(patch.object(socket, "socketpair", capture))
+
+    def run_ip(self, argv, **kwargs):
+        self.commands.append(argv[1:])
+        self.assertEqual(argv[0], "/usr/sbin/ip")
+        self.assertTrue(kwargs["check"])
+        self.assertEqual(self.checks, list(range(len(self.commands))))
+
+    def listen(self):
+        try:
+            return sw.listener_socket(self.spec, lambda: self.checks.append(len(self.commands)))
+        finally:
+            self.assertEqual([s.fileno() for s in self.pairs[-1]], [-1, -1])
+
+    def test_namespace_child_binds_and_passes_listener(self):
+        self.fork.return_value = 0
+
+        def send(child, msg, fds):
+            self.assertIs(child, self.pairs[-1][1])
+            self.assertEqual(self.pairs[-1][0].fileno(), -1)
+            self.assertEqual(msg, [b"S"])
+            fd, = fds
+            listener = socket.socket(fileno=fd)
+            try:
+                self.assertEqual(listener.getsockname()[0], LOOP)
+                self.assertTrue(listener.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN))
+            finally:
+                listener.detach()
+            return 1
+
+        self.send.side_effect = send
+        with self.assertRaises(SystemExit) as exited:
+            self.listen()
+        self.assertEqual(exited.exception.code, 0)
+        self.unshare.assert_called_once_with(123)
+        self.send.assert_called_once()
+        self.assertEqual(self.commands, [
+            ["link", "add", "ep-test", "type", "veth", "peer", "name", "sw-test", "netns", str(sw.os.getpid())],
+            ["address", "add", LOOP + "/24", "dev", "ep-test"],
+            ["link", "set", "dev", "ep-test", "up"],
+            ["route", "add", "default", "via", LOOP]])
+
+    def test_parent_owns_only_received_listener(self):
+        with socket.socket() as source:
+            source.bind((LOOP, 0))
+            source.listen()
+            self.recv.side_effect = lambda *args: (b"S", [source.dup().detach()], 0, None)
+            with self.listen() as listener:
+                self.assertEqual(listener.getsockname(), source.getsockname())
+            self.wait.assert_called_once_with(42, 0)
+            self.assertEqual(self.commands, [["link", "set", "dev", "sw-test", "master", "br-test", "up"]])
+
+    def test_failed_fork_wait_and_transfer_close_both_ends(self):
+        for primitive in (self.fork, self.wait, self.recv):
+            with self.subTest(primitive=primitive):
+                primitive.side_effect = OSError()
+                with self.assertRaises(OSError):
+                    self.listen()
+                primitive.side_effect = None
+        self.assertFalse(self.commands)
+
+    def test_bad_message_and_failed_bridge_release_received_descriptor(self):
+        for message in (b"?", b"S"):
+            with self.subTest(message=message), socket.socket() as source:
+                fd = source.dup().detach()
+                self.recv.return_value = (message, [fd], 0, None)
+                self.ip.side_effect = OSError()
+                with self.assertRaises(ValueError if message == b"?" else OSError):
+                    self.listen()
+                with self.assertRaises(OSError):
+                    socket.close(fd)
+
+    def test_namespace_failure_closes_child_before_exit(self):
+        self.fork.return_value = 0
+        self.ip.side_effect = OSError()
+        with self.assertRaises(SystemExit) as exited:
+            self.listen()
+        self.assertEqual(exited.exception.code, 1)
+        self.send.assert_not_called()
 
 
 class BackendPorts(unittest.TestCase):
@@ -516,6 +624,52 @@ class Governed(unittest.TestCase):
         self.owner.request = request
         self.resume(plan)
 
+    def test_confirmed_grant_survives_failed_head_and_lost_control(self):
+        plan = self.cli()
+        self.approve(plan)
+        control = self.owner.control
+        failures = []
+
+        def inspect(*args):
+            if failures:
+                failures.append(args[0])
+                raise OSError()
+            return control(*args)
+
+        def unavailable(actor, target, method, *args, **kwargs):
+            failures.append([method, target])
+            raise OSError()
+
+        with patch.object(self.owner, "control", inspect), patch.object(self.owner, "request", unavailable):
+            with self.assertRaisesRegex(ValueError, sw.RECONCILE):
+                self.cli(plan)
+        self.assertEqual(failures, [["HEAD", "lake"], ["inspect"]])
+        self.assertEqual(self.owner.events[-1], ["policy", "lake"])
+        result = json.loads(sw.path_for(self.journal, 1, "result").read_bytes())
+        self.assertEqual(result["status"], "UNCERTAIN")
+        self.assertEqual(result["observation"], "LAST_CONFIRMED")
+        self.assertEqual(result["resources"], self.owner.state)
+        self.assertEqual(result["readbackSha256"], sha({"control": self.owner.state, "objects": {}}))
+        self.resume(plan)
+
+    def test_create_reply_is_confirmed_before_first_inspection(self):
+        plan = self.cli()
+        self.approve(plan)
+        control = self.owner.control
+
+        def disconnected(action, *args):
+            if action == ["inspect"] and self.owner.events[-1:] == [["create", "stage"]]:
+                raise OSError()
+            return control(action, *args)
+
+        with patch.object(self.owner, "control", disconnected), self.assertRaisesRegex(ValueError, sw.RECONCILE):
+            self.cli(plan)
+        result = json.loads(sw.path_for(self.journal, 1, "result").read_bytes())
+        self.assertEqual(result["observation"], "LAST_CONFIRMED")
+        self.assertEqual(result["resources"], self.owner.state)
+        retry = self.cli(resume=plan["planSha256"])
+        self.assertEqual(retry["pending"][0], ["policy", "stage"])
+
     def test_only_missing_bucket_and_policy(self):
         self.cli()
         spec = self.owner.spec
@@ -712,23 +866,88 @@ class Loopback(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, sw.CUSTODY):
                 sw.sessions(self.spec, self.tmp)
 
+    def launch_host(self, module, listener):
+        """Run the daemon branch inline. Only the test module sees the simulated Linux primitives."""
+        system = sw.SimpleNamespace(**vars(os))
+        system.fork = Mock(side_effect=[0, 42])
+        system.waitpid = Mock(return_value=(42, 0))
+        system.CLONE_NEWNET = 123
+        system.listdir = Mock(return_value=["3"])
+        system.O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+        for name in ("chown", "setsid", "umask", "chdir", "close", "open", "fsync", "unshare",
+                     "setgroups", "setgid", "setuid", "_exit"):
+            setattr(system, name, Mock())
+        module["os"] = system
+        module["subprocess"] = sw.SimpleNamespace(**vars(subprocess))
+        module["subprocess"].run = Mock()
+
+        # Windows has no AF_UNIX or SCM_RIGHTS in Python. Use actual loopback
+        # sockets and hand ownership of a listening descriptor to the parent.
+        fixture = self
+
+        class Channel(socket.socket):
+            def bind(self, path):
+                Path(path).touch()
+                super().bind((LOOP, 0))
+                fixture.address = self.getsockname()
+
+            def connect(self, path):
+                super().connect(fixture.address)
+
+            def accept(self):
+                conn, peer = super().accept()
+                return Channel(fileno=conn.detach()), peer
+
+            def getsockopt(self, level, option, *args):
+                if option is sockets.SO_PEERCRED:
+                    return sw.struct.pack("3i", os.getpid(), 0, 0)
+                return super().getsockopt(level, option, *args)
+
+        sockets = sw.SimpleNamespace(**vars(socket))
+        sockets.AF_UNIX = object()
+        sockets.SO_PEERCRED = object()
+        sockets.socket = lambda *a, **kw: Channel() if a == (sockets.AF_UNIX,) else socket.socket(*a, **kw)
+
+        def receive(*args):
+            return b"S", [listener.dup().detach()], 0, None
+
+        sockets.recv_fds = receive
+        module["socket"] = sockets
+        module["pki"].metadata = lambda path, *args, **kw: sw.pki.identity(path.lstat())
+
+        def issuer(path, req):
+            with socket.create_connection(self.address, timeout=20) as conn:
+                conn.sendall(sw.canonical(req))
+                conn.shutdown(socket.SHUT_WR)
+                with conn.makefile("rb") as stream:
+                    return stream.read(65537)
+
+        module["pki"].issuer = issuer
+
     def governed_service(self, native):
         """Use pinned Local, controller, dispatch guard, IAM and session TLS listener in both cases."""
-        def handle(sock, peer, server):
-            service = self.service
-            sw.SessionRequest(sock, peer, (dict(service.spec, endpoint=self.spec["endpoint"]),
-                                           service.state["buckets"], self.private, service.backend))
-
-        self.start(handle)
         run = Governed()
         self.addCleanup(run.doCleanups)
         run.setUp()
+        endpoint = self.enterContext(socket.socket())
+        endpoint.bind((LOOP, 0))
+        endpoint.listen()
+        self.spec["endpoint"]["listenPort"] = endpoint.getsockname()[1]
         for name in ("master", "volume", "filer"):
             (self.tmp / name).mkdir()
-        events, present = [], set()
-        work = self.tmp / "private"
-        work.mkdir()
-        self.enterContext(patch.object(sw.os, "chown", create=True))
+        present = set()
+        binary = run.f.tmp / "weed"
+        if native:
+            shutil.copyfile(WEED, binary)
+        else:
+            binary.write_bytes(sw.canonical("fixture"))
+        with binary.open("rb") as stream:
+            os.fchmod(stream.fileno(), 0o555)
+            version = "sha256:" + sw.hashlib.file_digest(stream, "sha256").hexdigest()
+        directory = sw.pki.folder(self.tmp / "pki", "server", "lake")
+        directory.mkdir(parents=True)
+        for name, src in (("ca.pem", self.ca), ("server.pem", self.ca), ("server.key", self.key)):
+            shutil.copyfile(src, directory / name)
 
         def stop():
             proc = self.service.backend.process
@@ -736,15 +955,23 @@ class Loopback(unittest.TestCase):
                 proc.terminate()
                 proc.wait(timeout=30)
 
-        def launch(journal, spec, path, binary, request):
-            backend = sw.Weed(dict(spec, endpoint=self.spec["endpoint"], leafSha256=self.leaf),
-                              work, binary, (self.ca, self.ca, self.key))
+        def spawn(argv, **kwargs):
+            fd, cert, key = kwargs["pass_fds"]
+            self.assertEqual(argv[0], f"/proc/self/fd/{fd}")
+            self.assertEqual(argv[-2:], [f"-s3.cert.file=/proc/self/fd/{cert}", f"-s3.key.file=/proc/self/fd/{key}"])
+            self.assertEqual((kwargs["user"], kwargs["group"], kwargs["extra_groups"]), (1001, 1002, []))
             if native:
-                backend.spawn = lambda args: subprocess.Popen(
-                    [WEED, *args, "-s3.cert.file=" + str(self.ca), "-s3.key.file=" + str(self.key)],
-                    cwd=work, stdin=subprocess.DEVNULL,
+                return subprocess.Popen(
+                    [str(binary), *argv[1:-2], "-s3.cert.file=" + str(self.ca), "-s3.key.file=" + str(self.key)],
+                    cwd=kwargs["cwd"], stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            else:
+            return sw.SimpleNamespace(poll=lambda: None, terminate=lambda: None, wait=lambda timeout: None)
+
+        def serve(module, original, journal, spec, channel, listener, tls, backend):
+            self.assertTrue(channel.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN))
+            self.assertTrue(listener.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN))
+            backend.spec = dict(spec, leafSha256=self.leaf)
+            if not native:
                 storage_api = Owner()
                 storage_api.spec = spec
 
@@ -760,11 +987,44 @@ class Loopback(unittest.TestCase):
                     return storage_api.request(actor, target, method, key, body, extra)
 
                 backend.request = request
-                backend.spawn = lambda args: sw.SimpleNamespace(poll=lambda: None, terminate=lambda: None,
-                                                                wait=lambda timeout: None)
-            self.service = sw.Custodian(spec, backend, lambda action, state: events.append(action))
+            # Run the real control loop on duplicated descriptors in lieu of a daemon process.
+            done = threading.Event()
+            control, public = channel.dup(), listener.dup()
+            system = module["os"]
+            # Run each TLS child inline. Its closes and dropped bootstrap key
+            # must affect only its own copy of the daemon's state.
+            admin = backend.admin
+            system.fork.side_effect = None
+            system.fork.return_value = 0
+            system._exit.side_effect = lambda status: setattr(backend, "admin", admin)
+
+            def select(read, write, error, timeout):
+                if done.is_set():
+                    raise SystemExit
+                return sw.select.select(read, write, error, 0.1)
+
+            def worker():
+                with control, public:
+                    try:
+                        original(journal, spec, Mock(wraps=control, close=Mock()),
+                                 Mock(wraps=public, close=Mock()), tls, backend)
+                    except SystemExit:
+                        if not done.is_set():
+                            raise
+
+            def shutdown():
+                done.set()
+                thread.join(5)
+                self.assertFalse(thread.is_alive())
+                system.setgroups.assert_called_with([])
+                system.setgid.assert_called_with(1002)
+                system.setuid.assert_called_with(1001)
+
+            module["select"] = sw.SimpleNamespace(select=select)
+            thread = threading.Thread(target=worker, daemon=True)
             self.addCleanup(stop)
-            path.touch()
+            self.addCleanup(shutdown)
+            thread.start()
 
         def host(module):
             # Only replace host paths, peer transport, PKI/session files and process boundary.
@@ -772,17 +1032,33 @@ class Loopback(unittest.TestCase):
 
             def projected(*args):
                 spec = desired(*args)
+                spec["endpoint"] = dict(spec["endpoint"], internalOrigin="https://" + LOOP,
+                                        listenPort=endpoint.getsockname()[1])
+                if native:
+                    spec["version"] = version
                 for name, row in spec["volumes"].items():
                     row["path"] = str(self.tmp / name)
                 return spec
 
             module["desired"] = projected
-            module["Local"].check_binary = lambda local: None
-            module["launch"] = launch
+            self.launch_host(module, endpoint)
+            local = module["Local"]
+            module["Local"] = lambda journal, spec, root, ca, leaf: local(journal, spec, binary.parent, ca, leaf)
+            module["pki"].folder = lambda base, role, key: sw.pki.folder(
+                self.tmp / "pki" if role == "server" else base, role, key)
+            module["subprocess"].Popen = spawn
+            original = module["serve_private"]
+            module["serve_private"] = lambda *args: serve(module, original, *args)
+            custodian = module["Custodian"]
+
+            def capture(*args):
+                self.service = custodian(*args)
+                return self.service
+
+            module["Custodian"] = capture
             module["sessions"] = lambda spec, root: ({"private": sha(self.private)}, self.private)
             module["S3"] = lambda spec, ca, leaf, private: sw.S3(
                 dict(spec, endpoint=self.spec["endpoint"]), self.ca, self.leaf, private)
-            module["pki"].issuer = lambda path, req: module["respond"](self.service, path.parent, req)
 
         run.host = host
         plan = run.cli()
@@ -791,7 +1067,8 @@ class Loopback(unittest.TestCase):
         run.approve(plan)
         result = run.cli(plan)
         self.assertEqual(result["status"], "READY")
-        self.assertEqual(events, plan["pending"][:5])
+        effects = {run.journal / ("a2-seaweedfs-" + sha(action) + ".json") for action in plan["pending"][:5]}
+        self.assertEqual(set(run.journal.glob("a2-seaweedfs-*.json")), effects)
         backend = self.service.backend
         config = json.loads(backend.configuration())
         for key, client in self.service.spec["clients"].items():
@@ -812,7 +1089,7 @@ class Loopback(unittest.TestCase):
         self.assertEqual(self.api.request("stage", "lake", "PUT", "other", b"x")[0], 403)
         self.assertEqual(self.api.request("lake", "lake", "DELETE", "original")[0], 403)
         self.assertEqual(run.cli()["status"], "UNCHANGED")
-        self.assertEqual(events, plan["pending"][:5])
+        self.assertEqual(set(run.journal.glob("a2-seaweedfs-*.json")), effects)
         return run, stop
 
     def test_governed_provisioning_without_preinstalled_socket(self):

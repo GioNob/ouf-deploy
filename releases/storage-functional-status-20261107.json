@@ -9,7 +9,8 @@
     "dateLocal": "2026-12-15",
     "status": "OFFLINE_ONLY",
     "document": "docs/OUF_MODULE_RELEASE.md#interfaccia-di-custodia-e-prove",
-    "offlineChecks": ["simulatedBackend", "sessionDrift", "uncertainReadback", "renewedSessionResume", "gatewayAlias", "loopbackPortPairs"],
+    "offlineChecks": ["simulatedBackend", "sessionDrift", "uncertainReadback", "renewedSessionResume", "gatewayAlias", "loopbackPortPairs",
+                      "custodianLaunch", "listenerDescriptorCleanup", "lastConfirmedGrant"],
     "pending": ["nativeWeed", "linuxNamespaces", "jointRestore"]
   },
   "sitePkiTask11": {

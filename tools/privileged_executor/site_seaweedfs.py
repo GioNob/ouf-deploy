@@ -682,9 +682,11 @@ def listener_socket(spec, verify):
                        env={"PATH": "/usr/sbin:/usr/bin:/bin"})
 
     host = os.getpid()
-    with socket.socketpair() as (parent, child):
+    parent, child = socket.socketpair()
+    with parent, child:
         pid = os.fork()
         if not pid:
+            status = 1
             try:
                 parent.close()
                 os.unshare(os.CLONE_NEWNET)
@@ -696,26 +698,33 @@ def listener_socket(spec, verify):
                 with socket.socket() as listener:
                     listener.bind((ep["listenAddress"], ep["listenPort"]))
                     listener.listen()
-                    socket.send_fds(child, [b"S"], [listener.fileno()])
-                os._exit(0)
+                    require(socket.send_fds(child, [b"S"], [listener.fileno()]) == 1, CUSTODY)
+                status = 0
             finally:
-                os._exit(1)
+                # _exit bypasses context manager cleanup in the namespace child.
+                child.close()
+                os._exit(status)
         child.close()
         _, status = os.waitpid(pid, 0)
         require(status == 0, CUSTODY)
-        msg, fds, _, _ = socket.recv_fds(parent, 1, 1)
-        require(msg == b"S" and len(fds) == 1, CUSTODY)
-        listener = socket.socket(fileno=fds[0])
+        msg, fds, flags, _ = socket.recv_fds(parent, 1, 1)
+        try:
+            require(msg == b"S" and len(fds) == 1 and not flags & getattr(socket, "MSG_CTRUNC", 0), CUSTODY)
+            listener = socket.socket(fileno=fds[0])
+        except BaseException:
+            for fd in fds:
+                socket.close(fd)
+            raise
         try:
             ip("link", "set", "dev", link["link"], "master", link["bridge"], "up")
             return listener
-        except Exception:
+        except BaseException:
             listener.close()
             raise
 
 
 def launch(journal, spec, path, binary, request):
-    """Bind only the TLS listener in the host namespace. Never inherit the installer lock."""
+    """Keep the TLS listener and backend in separate namespaces. Never inherit the installer lock."""
     work = binary.parent / "a2-seaweedfs-private"
     work.mkdir(mode=0o700)
     os.chown(work, 0, spec["volumes"]["volume"]["gid"])
@@ -1143,7 +1152,9 @@ def history(root, journal, pins, spec, state, used, resume):
             if observation == "CONTROL_ONLY":
                 snapshot = {"control": current["control"], "objects": {}}
             if observation == "LAST_CONFIRMED" and result["readbackSha256"] != digest(current):
-                snapshot = last_before
+                # The administrative reply can precede the first successful object read.
+                confirmed = {"control": current["control"], "objects": {}}
+                snapshot = confirmed if result["readbackSha256"] == digest(confirmed) else last_before
             promotion.matches(result, receipt(intent, spec, snapshot, probes, "UNCERTAIN", finished, duration,
                                                observation),
                               RECONCILE)
@@ -1217,6 +1228,7 @@ def execute(inst, args, source, cfg, book):
 
     append("intent", intent)
     probes = list(plan["verified"])
+    confirmed = {}
     try:
         for i, action in enumerate(plan["pending"]):
             marker = {"intentSha256": digest(intent), "action": action, "before": state}
@@ -1225,11 +1237,18 @@ def execute(inst, args, source, cfg, book):
                 marker["probe"] = verify_object(adapter.api, spec, pins, key, state["objects"][key])
             adapter = verify()
             returned = mutate(adapter, action, state, pins, intent, dispatch)
-            append(f"returned-{i:08d}", {"markerSha256": digest(marker), "stateSha256": digest(returned)})
-            after = observe(adapter, spec, pins)
+            try:
+                if action[0] in ("start", "create", "policy"):
+                    control_state(spec, returned)
+                    confirmed.update(control=returned, objects={})
+            finally:
+                # Preserve even an incompatible reply so replay cannot treat it as lost.
+                append(f"returned-{i:08d}", {"markerSha256": digest(marker), "stateSha256": digest(returned)})
+            after = observe(adapter, spec, pins, confirmed)
             promotion.matches(returned, after["control"], RECONCILE)
             check_transition(action, state, after, intent, spec)
             state = after
+            confirmed.clear()
         verify()
         _, final_pins, _, prior_reviews, _ = authorized()
         promotion.matches(final_pins, pins, DRIFT)
@@ -1242,7 +1261,8 @@ def execute(inst, args, source, cfg, book):
         try:
             observed = observe(adapter, spec, pins, partial)
         except Exception:
-            close("UNCERTAIN", partial or state, probes, "CONTROL_ONLY" if partial else "LAST_CONFIRMED")
+            close("UNCERTAIN", partial or confirmed or state, probes,
+                  "CONTROL_ONLY" if partial else "LAST_CONFIRMED")
         else:
             close("UNCERTAIN", observed, probes, "READBACK")
         raise bootstrap.Invalid(RECONCILE, "$.paths.journal") from None

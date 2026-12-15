@@ -1741,3 +1741,12 @@ effimere consecutive da 60000. A2 sollevava `S3_RECONCILIATION_REQUIRED`
 prima di inviare richieste S3. Il backend ora prova il bind della porta
 base e della corrispondente porta gRPC a +10000. Superata la prova offline
 di provisioning senza socket preinstallato. Nessun intervento sul sito.
+
+## 15 dicembre 2026 · Sprint 04 · Task 13-c · Avvio e ricevuta SeaweedFS
+
+Riprodotti il TypeError su `socketpair()` e la perdita del grant `lake`
+dopo il fallimento di HEAD e della rilettura amministrativa. Verificati
+offline i due rami del passaggio del listener, la chiusura dei descrittori
+anche su errore e la ripresa da `LAST_CONFIRMED` senza ripetere la policy.
+Il test su loopback usa `launch` e il ciclo del custode con primitive Linux
+simulate. Restano da provare i namespace Linux e il binario `weed` sul sito.
