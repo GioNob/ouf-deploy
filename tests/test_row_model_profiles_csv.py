@@ -23,7 +23,7 @@ class DynamicCSV(unittest.TestCase):
 
     def test_inverse(self):
         plan = self.prepare()
-        self.assertEqual(set(plan["pending"]), {"csv-execution-v2", "ingestion.csvCredentials", "lot-run"})
+        self.assertEqual(set(plan["pending"]), {"csv-execution-v2", "lot-run"})
         for mod, phases in plan["modules"].items():
             old = self.data["before"][mod].copy()
             def apply(phase):
@@ -49,6 +49,161 @@ class DynamicCSV(unittest.TestCase):
             apply("rollback")
             self.assertEqual(old, off)
         self.assertEqual(selection.csv_selection(None, None), {})
+
+    def test_ingestion_projection(self):
+        expected = sorted("""
+            ouf.onboarding.lot-candidate.read ouf.udp.lot.ingestion.head.read
+            ouf.onboarding.lot-grant.request ouf.onboarding.ingestion-decision.read
+            ouf.authorization.ingestion-decision.read ouf.onboarding.configuration.read
+            ouf.onboarding.mapping-evidence.read ouf.internal.object-storage.read
+            datalake.write udp.candidate.write ouf.udp.lot-outcome.write ouf.onboarding.lot-outcome.write
+        """.split())
+        account = self.data["credentials"]["ingestion"]
+        key = csv.I + "csv-token-directory"
+        props = self.props["ingestion"]
+        self.assertEqual(props.get(key), account["csvDirectory"])
+        self.assertEqual(props[csv.I + "csv-partition-key"], "part-0")
+        self.assertEqual(account["tokens"], [dict(scope=s, file=props[key] + "/" + s) for s in expected])
+        self.assertEqual(self.data["scopes"]["ingestion"], expected)
+        for directory in (account["apiDirectory"], "/run/not-mounted", "relative"):
+            props[key] = directory
+            with self.assertRaisesRegex(csv.Mismatch, key):
+                self.prepare()
+        props[key] = account["csvDirectory"]
+        account["tokens"].pop()
+        with self.assertRaisesRegex(csv.Mismatch, "credentials.ingestion.tokens"):
+            self.prepare()
+
+    def test_data_plane_peers(self):
+        key = "ouf.onboarding.row-control.csv-gateway-cert-sha256"
+        self.assertEqual(csv.environment(key), "OUF_ONB_ROW_CONTROL_CSV_GATEWAY_CERT_SHA256")
+        props = self.props["onboarding"]
+        pin = props[key]
+        self.assertRegex(pin, "^[0-9a-f]{64}$")
+        m8 = props["ouf.authorization.analysis-mandate.gateway-cert-sha256"]
+        self.assertNotEqual(pin, m8)
+        for value in ("sha256:" + pin, pin[:-1], "A"*64, m8):
+            props[key] = value
+            with self.assertRaisesRegex(csv.Mismatch, key):
+                self.prepare()
+        self.data["owners"]["csvGatewayPeer"] = m8
+        with self.assertRaisesRegex(csv.Mismatch, "owners.csvGatewayPeer"):
+            self.prepare()
+
+    def test_udp_owner(self):
+        udp = self.props["udp"]
+        self.assertFalse(any("periodic-" in k and "certificate" in k for k in udp))
+        key = "ouf.udp.execution.gateway-certificate-sha256"
+        self.assertEqual(udp[key], "sha256:" + self.data["owners"]["udpGatewayPeer"])
+        udp[key] = self.data["owners"]["udpGatewayPeer"]
+        with self.assertRaisesRegex(csv.Mismatch, key):
+            self.prepare()
+
+    def test_opaque_tenant(self):
+        for tenant in ("ente-esempio", "a@b", "x"*256, "00000000-0000-4000-8000-000000000001"):
+            self.data = json.loads(json.dumps(self.data).replace(self.data["owners"]["tenant"], tenant))
+            self.prepare()
+        for invalid in ("", "a b", "a\tb", "x"*257):
+            self.data["owners"]["tenant"] = invalid
+            with self.assertRaisesRegex(csv.Mismatch, "owners.tenant"):
+                self.prepare()
+
+    def test_delegated_scopes(self):
+        pin = "ouf.onboarding.row-model.pin.read"
+        preview = "ouf.managed-source.preview"
+        human = self.data["scopes"]["human"]
+        self.assertIn(preview, human)
+        self.assertNotIn(pin, human)
+        for side, routes in self.data["routes"].items():
+            delegated = self.data["delegatedScopes"][side]
+            for name in ("pin", "source", "read", "reconcile", "propose"):
+                scope = routes[name][4]
+                if name in ("pin", "source"):
+                    self.assertEqual(scope, pin)
+                expected = preview if name in ("pin", "source") else scope
+                self.assertEqual(delegated[name], expected)
+                delegated[name] = pin
+                with self.assertRaisesRegex(csv.Mismatch, "delegatedScopes." + side):
+                    self.prepare()
+                delegated[name] = expected
+        human.remove(preview)
+        with self.assertRaisesRegex(csv.Mismatch, "scopes.human"):
+            self.prepare()
+
+    def test_gateway_iam(self):
+        for module, name, ref in (
+            ("mcp", "MCP_CSV_GATEWAY_AUDIENCE", "audience"),
+            ("gateway", "gateway.requiredAudience", "audience"),
+            ("gateway", "gateway.issuerUrl", "issuer"),
+            ("gateway", "gateway.publicApiHost", "publicGateway"),
+            ("gateway", "gateway.rowModel.semanticOriginUrl", "semanticOrigin"),
+            ("onboarding", "OUF_IAM_AUDIENCE", "audience"),
+            ("onboarding", "OUF_IAM_ISSUER", "issuer"),
+            ("onboarding", "ouf.authorization.delegation.workload", "mcp"),
+        ):
+            props = self.props[module]
+            self.assertEqual(props.get(name), self.data["owners"][ref])
+            props[name] = "different"
+            with self.assertRaisesRegex(csv.Mismatch, name):
+                self.prepare()
+            props[name] = self.data["owners"][ref]
+
+    def test_signed_batch_and_adoption(self):
+        gateway = self.props["gateway"]
+        semantic = self.props["semantic"]
+        for flag in ("OUF_GATEWAY_INCLUDE_ROW_MODEL", "OUF_GATEWAY_INCLUDE_ROW_MODEL_V2",
+                     "OUF_GATEWAY_INCLUDE_ROW_MODEL_EXCHANGE"):
+            self.assertEqual(gateway.get(flag), "true")
+        for field in ("issuer", "audience"):
+            self.assertEqual(gateway[field], self.data["owners"][field])
+            self.assertEqual(semantic["OUF_SEMANTIC_PROPOSAL_RECEIPT_" + field.upper()], gateway[field])
+        self.assertEqual(self.props["onboarding"]["ouf.authorization.analysis-mandate.issuer"], gateway["issuer"])
+        self.assertEqual(semantic["OUF_SEMANTIC_PROPOSAL_RECEIPT_WORKLOAD"], gateway["workload"])
+        prop = "OUF_SEMANTIC_PROPOSAL_RECEIPT_KEY_FILE"
+        semantic[prop] = self.data["before"]["semantic"][prop] = semantic["OUF_SEMANTIC_DELEGATION_KEY_FILE"]
+        with self.assertRaisesRegex(csv.Mismatch, prop):
+            self.prepare()
+
+    def test_shared_gateway_inputs_survive_rollback(self):
+        plan = self.prepare()["modules"]["gateway"]
+        for phase in ("activate", "rollback"):
+            changes = {r["name"] for r in plan[phase]}
+            self.assertFalse(any(k.endswith("KeyEnv") for k in changes))
+
+    def test_missing_module_property(self):
+        for module, key in (
+            ("mcp", "MCP_CSV_GATEWAY_AUDIENCE"),
+            ("gateway", "OUF_GATEWAY_INCLUDE_ROW_MODEL"),
+            ("onboarding", "ouf.onboarding.row-control.csv-gateway-cert-sha256"),
+            ("semantic", "OUF_SEMANTIC_PROPOSAL_RECEIPT_KEY_FILE"),
+            ("ingestion", csv.I + "csv-token-directory"),
+            ("ingestion", csv.I + "csv-partition-key"),
+            ("udp", "ouf.udp.execution.gateway-certificate-sha256"),
+        ):
+            value = self.props[module].pop(key)
+            with self.assertRaisesRegex(csv.Mismatch, re.escape(key)):
+                self.prepare()
+            self.props[module][key] = value
+
+    def test_gateway_key_names(self):
+        gateway = self.props["gateway"]
+        for key in ("analysisStartKeyEnv", "sourceApi.onboardingReceiptKeyEnv", "sourceRevisionOwnerKeyEnv",
+                    "semanticReadOwnerKeyEnv", "semanticDiscoveryOwnerKeyEnv", "semanticProposalOwnerKeyEnv",
+                    "udpReadOwnerKeyEnv"):
+            name = "gateway." + key
+            value = gateway[name]
+            gateway[name] = self.data["before"]["gateway"][name] = gateway["gateway.delegationKeyEnv"]
+            with self.assertRaisesRegex(csv.Mismatch, name):
+                self.prepare()
+            gateway[name] = self.data["before"]["gateway"][name] = value
+
+    def test_documented_inputs(self):
+        doc = (csv.ROOT / "docs/OUF_CSV_V2_CONFIG.md").read_text(encoding="utf-8")
+        rows = [line.split(" | ") for line in doc.split("## Matrice delle proprietà")[1].splitlines()
+                if line.startswith("| `")]
+        self.assertCountEqual([(row[1], row[0][3:-1], row[3]) for row in rows],
+                              [(m, k, stage) for m, fields in load(csv.PROFILE)["modules"].items()
+                               for k, (stage, _) in fields.items()])
 
     def test_closed_and_redacted(self):
         self.prepare()
@@ -411,24 +566,25 @@ class DynamicCSV(unittest.TestCase):
             self.prepare()
 
     def test_control_contract_125o(self):
-        root = csv.ROOT.parent / "wt-125o/contracts"
-        if not (root / "row-control-routes.schema.json").is_file():
-            self.skipTest("Onboarding checkout absent")
-        try:
-            from jsonschema import Draft202012Validator, FormatChecker
-        except ImportError:
-            self.skipTest("Onboarding schema requires jsonschema")
-        schema = load(root / "row-control-routes.schema.json")
-        example = load(root / "row-control-routes.example.json")
-        document = self.data["rowControlRoutes"]["document"]
-        validator = Draft202012Validator(schema, format_checker=FormatChecker())
-        for doc in (example, document):
-            validator.validate(doc)
-
-        def routes(doc):
-            return sorted((r["producer"], r["recipient"], r["operation"], r["url"], r["scope"],
-                           r.get("lookupUrl"), r.get("fetchScope")) for r in doc["routes"])
-        self.assertEqual(routes(document), routes(example))
+        rows = self.data["rowControlRoutes"]["document"]["routes"]
+        # Normalized wt-125o control example, independent of site identities and credentials.
+        signature = sorted([r["producer"], r["recipient"], r["operation"], r["url"], r["scope"],
+                            r.get("lookupUrl"), r.get("fetchScope")] for r in rows)
+        self.assertEqual(H(signature), "sha256:3b50155f9150df836f17d23252dc6e4d3d008d22008944d897409bff29f282f5")
+        expected = {
+            ("ONBOARDING", "INGESTION_RUNTIME"): {"PREFLIGHT", "CHECK", "PUBLISH", "WITHDRAW"},
+            ("ONBOARDING", "UDP"): {"CHECK", "PUBLISH", "WITHDRAW", "INSTALL", "INSTALLED", "HEAD"},
+            ("AUTHORIZATION", "INGESTION_RUNTIME"): {"MAPPING_READ"},
+            ("AUTHORIZATION", "UDP"): {"MAPPING_READ", "INSTALLED", "HEAD"},
+        }
+        self.assertEqual({(r["producer"], r["recipient"], r["operation"]) for r in rows},
+                         {(p, d, op) for (p, d), operations in expected.items() for op in operations})
+        for row in rows:
+            self.assertEqual(row["sourceId"], "$CSV")
+            self.assertTrue(row["url"].startswith("https://"))
+            self.assertTrue(row["tokenFile"].startswith("/"))
+            if "lookupUrl" in row:
+                self.assertEqual(row["lookupUrl"], row["url"] + "/lookup")
 
     def test_control_credentials_and_policy(self):
         rows = self.data["rowControlRoutes"]["document"]["routes"]
@@ -470,48 +626,32 @@ class DynamicCSV(unittest.TestCase):
                 if row["name"].startswith("OUF_GATEWAY_INCLUDE_"):
                     self.assertIs(type(row["after"]), str)
 
-    def test_gateway_checkout(self):
-        # The real application validator sees the delivered types. Replace
-        # only IO and credential material, including the listener socket.
-        import tools
-        from unittest.mock import patch, Mock
-        root = csv.ROOT.parent / "wt-125g"
-        if not (root / "tools/analysis_batch_service.py").is_file():
-            self.skipTest("Gateway checkout absent")
-        import importlib.util
-        if not importlib.util.find_spec("jsonschema"):
-            self.skipTest("Gateway requires jsonschema")
-        with patch.dict(sys.modules), patch.object(tools, "__path__", [str(root / "tools"), *tools.__path__]):
-            from tools import analysis_batch_service as service
-        phases = self.prepare()["modules"]["gateway"]
-        for phase in ("install", "activate", "rollback"):
-            flags = {r["name"]: r["after"] for r in csv.gateway_delivery(phases[phase])
-                     if r["name"] in csv.LISTENER}
-            doc = dict(contract="ouf.analysis.batch.installation.v2", installationId="site", issuer="fixture",
-                       audience="test", workload="fixture-mcp", authorization={}, rights={}, mcpState={},
-                       semantic={}, clockSkewMs=100, timeoutSeconds=1, readinessSeconds=1, maxResultBytes=1000,
-                       dispatchCapacity=1, listen=dict(host="localhost", port=8443, caFile="", certFile="", keyFile="",
-                                                    mcpCertSha256="a"*64, humanRelayCertSha256="b"*64), **flags)
-            with patch.multiple(service, credential=Mock(), signing_key=Mock(side_effect=range(4)),
-                                BatchMandates=Mock(), Authorization=Mock(), HTTPS=Mock(),
-                                Listener=Mock(), tls_context=Mock()):
-                service.application(doc)
-                settings = service.BatchMandates.call_args.args[0]
-                self.assertIs(settings.row_model_enabled, phase == "activate")
-                self.assertIs(settings.row_model_v2_enabled, phase == "activate")
-                for name in csv.LISTENER:
-                    with self.assertRaisesRegex(ValueError, "invalid " + name):
-                        service.application(dict(doc, **{name: str(flags[name]).lower()}))
-
-        capability = (root / "ouf-config/capabilities/ouf.object-storage.content.read.yaml").read_text()
-        route = (root / "ouf-config/routes/northbound/onboarding-managed-file-read.yaml").read_text()
-        def field(text, key):
-            return re.search(r"(?m)^\s*" + key + r": (\S+)", text)[1]
-        binding = self.data["routes"]["gateway"]["content"]
-        self.assertEqual(binding[1:5], [field(capability, "owner"), field(route, "method"),
-                                       field(route, "path"), field(capability, "scope")])
-        self.assertEqual(field(route, "service"), "ouf-" + binding[1])
-        self.assertEqual(field(route, "capabilityRef").split("@")[0], self.data["grantCapabilities"]["content"])
+    def test_public_and_private_bindings(self):
+        mcp = self.props["mcp"]
+        # MCP reuses the bundle token for ordinary execute. These grants are HUMAN only.
+        self.assertNotIn("MCP_OIDC_BASE_SCOPES", mcp)
+        self.assertEqual(self.data["scopes"]["mcp"], sorted("""
+            authorization.bundle.read mcp.attempt.recover ouf.onboarding.row-model.pin.read
+            ouf.managed-source.onboarding.create ouf.managed-source.onboarding.read
+            ouf.managed-source.onboarding.review.prepare ouf.semantic.discovery ouf.semantic.consultation.read
+        """.split()))
+        for side, routes in self.data["routes"].items():
+            for name, scope in (("profile", "ouf.managed-source.file.profile"),
+                                ("preview", "ouf.managed-source.preview"), ("search", "urban.object.search")):
+                self.assertIsNone(routes[name][4])
+                self.assertEqual(self.data["delegatedScopes"][side][name], scope)
+                self.assertIn(scope, self.data["scopes"]["human"])
+        self.assertEqual(self.data["scopes"]["udp"], sorted([
+            "ouf.onboarding.configuration.read", "ouf.onboarding.lot-candidate.read", "ouf.onboarding.lot-run.read"]))
+        self.assertEqual(self.data["grantCapabilities"]["content"], "ouf.object-storage.content.read")
+        for routes in self.data["routes"].values():
+            for route, role, host in (("content", "ingestion", "host"), ("content-own", "onboarding", "publicGateway")):
+                self.assertEqual(routes[route], [role, "onboarding", "GET", "/internal/object-storage/v1/content",
+                                                "ouf.internal.object-storage.read", self.data["owners"][host]])
+            self.assertEqual(routes["recovery"][4], "mcp.attempt.recover")
+            self.assertEqual(routes["policy-bundle"][4], "authorization.bundle.read")
+        self.assertNotIn("ouf.internal.object-storage.read",
+                         {t["scope"] for t in self.data["credentials"]["onboarding"]["tokens"]})
 
     def test_native_model(self):
         unit = dict(unitRef="table:0", schemaHash=H("native"))

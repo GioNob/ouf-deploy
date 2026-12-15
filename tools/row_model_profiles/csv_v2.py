@@ -3,7 +3,6 @@ from copy import deepcopy
 from datetime import datetime, timezone
 import re
 from urllib.parse import urlsplit
-from uuid import UUID
 
 from tools.module_release.frame_spec import SpecHeld, directory_mount, disjoint, path
 
@@ -11,7 +10,7 @@ from . import H, ROOT, load
 from .selection import TRIPLE, instant
 
 PROFILE = ROOT / "profiles/row-model/csv-v2.json"
-PIN = "sha256:3400f0b0feeb69fdc385ab2950deb2e11ae6161270bf30f21b559d8f6451f49b"
+PIN = "sha256:482b15a42c6c096352787cf14d2efc6dac5044a687096d9bcbba4cd3fd7907ce"
 ROLES = ("mcp", "semantic", "onboarding", "authorization", "ingestion", "udp")
 O = "OUF_ONB_ROW_MODEL_"
 I = "ouf.ingestion.mapping-bundle."
@@ -64,47 +63,57 @@ def upload_network(value, synthetic):
 
 
 def references(values, synthetic):
-    keys = "tenant issuer oidc audience installation mandateIssuer thsClient ths publicGateway host exchange batch rights listen manifest picker upload"
-    keys += " onboardingBundle authorizationBundle csvEnvironment"
-    peers = "ingestionPeer onboardingUdpPeer authorizationUdpPeer ingestionUdpPeer stateLeaf authorizationPeer onboardingPeer relayLeaf".split()
+    keys = "tenant issuer oidc audience installation thsClient ths publicGateway host exchange batch rights listen manifest picker upload"
+    keys += " onboardingBundle authorizationBundle csvEnvironment csvPartition semanticOrigin"
+    peers = "ingestionPeer csvGatewayPeer udpGatewayPeer stateLeaf authorizationPeer onboardingPeer relayLeaf".split()
     leaves = [role + "Leaf" for role in ROLES]
     closed(values, [*keys.split(), *ROLES, *leaves, *peers], "owners")
     for key, value in values.items():
         name = "owners." + key
+        if key == "tenant":
+            # PeriodicPreflight measures Java UTF-16 code units. No normalization.
+            check(type(value) is str and re.fullmatch(r"[^\s\x00-\x1f\x7f]+", value)
+                  and len(value.encode("utf-16-le", "surrogatepass")) <= 512, name)
+            continue
         check(type(value) is str and re.fullmatch(r"[^\s\\?#@]+", value), name)
         try:
             if key in ("publicGateway", "host", "exchange"):
                 check(host(value, synthetic), name)
             elif key == "upload":
                 upload_network(value, synthetic)
-            elif key in ("issuer", "oidc", "ths", "batch", "rights", "picker"):
-                check(url(value, synthetic, key in ("ths", "batch")), name)
+            elif key in ("issuer", "oidc", "ths", "batch", "rights", "picker", "semanticOrigin"):
+                check(url(value, synthetic, key in ("ths", "batch", "semanticOrigin")), name)
             elif key == "listen":
                 hostname, _, port = value.rpartition(":")
                 check(host(hostname, synthetic) and 0 < int(port) <= 65535, name)
             elif key in leaves + peers + ["manifest"]:
                 check(re.fullmatch("[0-9a-f]{64}", value), name)
-            elif key == "tenant":
-                check(str(UUID(value)) == value and UUID(value).int, name)
             else:
                 check(re.fullmatch(r"[A-Za-z0-9._:-]+", value), name)
         except ValueError:
             raise Mismatch(name) from None
-    for group in (ROLES, leaves, peers[1:4], ("ingestionLeaf", "ingestionPeer"), ("mcpLeaf", "relayLeaf"), ("host", "exchange", "publicGateway")):
+    for group in (ROLES, leaves, ("authorizationPeer", "csvGatewayPeer"),
+                  ("ingestionLeaf", "ingestionPeer"), ("mcpLeaf", "relayLeaf"),
+                  ("host", "exchange", "publicGateway")):
         seen = set()
         for key in group:
             check(values[key].lower() not in seen, "owners." + key)
             seen.add(values[key].lower())
     check(values["onboardingBundle"] != values["authorizationBundle"], "owners.authorizationBundle")
     origin = "https://" + values["host"]
-    return dict(values, origin=origin, exchangeOrigin="https://" + values["exchange"],
+    return dict(values, origin=origin, publicOrigin="https://" + values["publicGateway"],
+                exchangeOrigin="https://" + values["exchange"],
                 execute="https://" + values["publicGateway"] + "/internal/capabilities/v1/execute")
 
 
-def routes(matrix, observed, scopes, refs):
+def routes(profile, observed, delegated, scopes, refs):
+    matrix = profile["routes"]
+    human = profile["delegatedScopes"]
+    closed(delegated, ("caller", "gateway", "receiver"), "delegatedScopes")
     closed(observed, ("caller", "gateway", "receiver"), "routes")
-    expected = {}
+    expected = {"human": set(human.values())}
     for side, rows in observed.items():
+        check(delegated[side] == human, "delegatedScopes." + side)
         prefix = "routes." + side
         closed(rows, matrix, prefix)
         for key, route in matrix.items():
@@ -125,6 +134,9 @@ def routes(matrix, observed, scopes, refs):
 
 
 def validate_value(name, value, rule, refs, matrix, now, synthetic):
+    if rule == "@tenant":
+        check(value == refs["tenant"], name)
+        return
     check(type(value) is str and re.fullmatch(r"[^\s\\?#@]+", value), name)
     kind, _, key = rule.partition(":")
     try:
@@ -134,6 +146,8 @@ def validate_value(name, value, rule, refs, matrix, now, synthetic):
             valid = value == upload_network(refs["upload"], synthetic)
         elif kind == "pin":
             valid = value == "sha256:" + refs[key]
+        elif kind == "public":
+            valid = value == refs["publicOrigin"] + matrix[key][3]
         elif kind in ("route", "path"):
             valid = value == (refs["origin"] if kind == "route" else "") + matrix[key][3]
         elif rule in ("rw", "dirRo", "file"):
@@ -150,6 +164,8 @@ def validate_value(name, value, rule, refs, matrix, now, synthetic):
             valid = value.isdecimal() and 0 < int(value) <= (65535 if rule == "port" else 2**31 - 1)
         elif rule == "scope":
             valid = re.fullmatch(r"[a-z][a-z0-9.-]+", value) and value not in {r[4] for r in matrix.values()}
+        elif rule == "envName":
+            valid = re.fullmatch(r"[A-Z][A-Z0-9_]{0,127}", value)
         elif rule == "id":
             valid = re.fullmatch(r"[A-Za-z0-9_.:-]+", value)
         else:
@@ -203,7 +219,8 @@ def volumes(values, declared, matrix, credentials, scopes, refs):
                   label + ".tokens")
             if role == "ingestion":
                 check(api == path(props[I + "token-directory"]), I + "token-directory")
-            if role == "udp":
+                check(csv == path(props[I + "csv-token-directory"]), I + "csv-token-directory")
+            elif role == "udp":
                 check(api == path(props["OUF_UDP_EXECUTION_TOKEN_FILE"]).parent, "OUF_UDP_EXECUTION_TOKEN_FILE")
                 key = "ouf.udp.execution.csv-token-directory"
                 check(csv == path(props[key]), key)
@@ -285,13 +302,14 @@ def prepare(export, *, now=None, synthetic=False):
     """Produce property deltas. Only pre_apply can admit a phase."""
     profile = load(PROFILE)
     check(H(profile) == PIN, "profile")
-    closed(export, "contract owners properties before directories routes scopes identities credentials grantCapabilities rowControlRoutes".split(), "export")
+    closed(export, ("contract owners properties before directories routes delegatedScopes scopes "
+                    "identities credentials grantCapabilities rowControlRoutes").split(), "export")
     check(export["contract"] == profile["contract"], "contract")
     matrix = profile["routes"]
     refs = references(export["owners"], synthetic)
     for endpoint in ("picker", "upload"):
         check(urlsplit(refs[endpoint]).path == matrix[endpoint][3], "owners." + endpoint)
-    routes(matrix, export["routes"], export["scopes"], refs)
+    routes(profile, export["routes"], export["delegatedScopes"], export["scopes"], refs)
     check(export["grantCapabilities"] == profile["grantCapabilities"], "grantCapabilities.content")
     closed(export["identities"], ROLES, "identities")
     for role, identity in export["identities"].items():
@@ -329,14 +347,24 @@ def prepare(export, *, now=None, synthetic=False):
                 check(key not in old, key)
         result[module] = dict(install=changes(old, off), activate=changes(off, target),
                               rollback=changes(target, off))
+    gateway = export["properties"]["gateway"]
+    delegation = gateway["gateway.delegationKeyEnv"]
+    for key, (_, rule) in modules["gateway"].items():
+        if rule == "envName" and key != "gateway.delegationKeyEnv":
+            check(gateway[key] != delegation, key)
     semantic = export["properties"]["semantic"]
     discovery = "OUF_SEMANTIC_DISCOVERY_DELEGATION_KEY_FILE"
     check(semantic[discovery] != semantic["OUF_SEMANTIC_DELEGATION_KEY_FILE"], discovery)
+    proposal = "OUF_SEMANTIC_PROPOSAL_RECEIPT_KEY_FILE"
+    check(semantic[proposal] not in (semantic[discovery], semantic["OUF_SEMANTIC_DELEGATION_KEY_FILE"]), proposal)
     onboarding = export["properties"]["onboarding"]
     check(onboarding["server.ssl.bundle"] != onboarding["ouf.authorization.analysis-mandate.rights-ssl-bundle"],
           "server.ssl.bundle")
-    api_scopes = {matrix[key][4] for key in profile["apiOnly"]}
-    csv_scopes = {role: sorted(set(scopes) - api_scopes) for role, scopes in export["scopes"].items()}
+    # Public pre-practice reads and API controls have their own credentials.
+    csv_scopes = {role: sorted({row[4] for key, row in matrix.items()
+                               if role in row[0].split("-or-") and key not in profile["apiOnly"]
+                               and row[-1] != "@publicGateway"})
+                  for role in ("onboarding", "authorization", "ingestion", "udp")}
     volumes(export["properties"], export["directories"], matrix, export["credentials"], csv_scopes, refs)
     control_routes(export, profile, refs, now)
     return {"modules": result, "pending": profile["pending"]}
@@ -384,6 +412,8 @@ def gateway_delivery(rows):
 
 def environment(key):
     """Spring canonical property to environment, with explicit YAML overrides."""
+    if key == "ouf.onboarding.row-control.csv-gateway-cert-sha256":
+        return "OUF_ONB_ROW_CONTROL_CSV_GATEWAY_CERT_SHA256"
     if key == "OUF_ONB_ROW_MODEL_ISSUER_PUBLIC_KEY":
         return "OUF_ONBOARDING_ROWMODEL_ISSUERPUBLICKEY"
     if key == "ouf.ingestion.activation.token-file":

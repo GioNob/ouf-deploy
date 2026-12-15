@@ -6,7 +6,6 @@
     "oidc": "https://<issuer>/realm/token",
     "audience": "fixture-audience",
     "installation": "fixture-install",
-    "mandateIssuer": "fixture-mandate",
     "thsClient": "fixture-ths",
     "ths": "https://<ths>",
     "host": "gateway.example.invalid",
@@ -28,9 +27,6 @@
     "udp": "fixture-udp",
     "udpLeaf": "6666666666666666666666666666666666666666666666666666666666666666",
     "ingestionPeer": "7777777777777777777777777777777777777777777777777777777777777777",
-    "onboardingUdpPeer": "8888888888888888888888888888888888888888888888888888888888888888",
-    "authorizationUdpPeer": "9999999999999999999999999999999999999999999999999999999999999999",
-    "ingestionUdpPeer": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     "stateLeaf": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
     "authorizationPeer": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
     "onboardingPeer": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
@@ -40,7 +36,11 @@
     "publicGateway": "<public>",
     "onboardingBundle": "onboarding-mtls",
     "authorizationBundle": "authorization-mtls",
-    "csvEnvironment": "fixture"
+    "csvEnvironment": "fixture",
+    "csvGatewayPeer": "abababababababababababababababababababababababababababababababab",
+    "udpGatewayPeer": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+    "semanticOrigin": "https://<semantic-ths>",
+    "csvPartition": "part-0"
   },
   "properties": {
     "mcp": {
@@ -52,6 +52,9 @@
       "MCP_OIDC_CLIENT_ID": "fixture-mcp",
       "MCP_OIDC_TOKEN_ENDPOINT": "https://<issuer>/realm/token",
       "MCP_OIDC_CLIENT_SECRET_FILE": "/materials/mcp_oidc_client_secret_file",
+      "MCP_CSV_GATEWAY_AUDIENCE": "fixture-audience",
+      "MCP_AUTHORIZATION_BUNDLE_ENDPOINT": "https://<public>/internal/capabilities/v1/authorization/policy-bundle/active",
+      "MCP_GATEWAY_RECOVERY_ENDPOINT": "https://<public>/internal/capabilities/v1/recovery",
       "MCP_GATEWAY_ENDPOINT": "https://<public>/internal/capabilities/v1/execute",
       "MCP_MANAGED_UPLOAD_ENABLED": "picker",
       "MCP_MANAGED_FILE_PICKER_URL": "https://<picker>/trusted-human/managed-files/",
@@ -70,9 +73,22 @@
       "MCP_GATEWAY_PRIVATE_KEY_FILE": "/materials/mcp_gateway_private_key_file"
     },
     "gateway": {
+      "OUF_GATEWAY_INCLUDE_ROW_MODEL": "true",
       "OUF_GATEWAY_INCLUDE_ROW_MODEL_V2": "true",
       "OUF_GATEWAY_INCLUDE_ROW_MODEL_EXCHANGE": "true",
       "OUF_ANALYSIS_BATCH_PROFILE": "/materials/ouf_analysis_batch_profile",
+      "gateway.publicApiHost": "<public>",
+      "gateway.issuerUrl": "https://<issuer>/realm",
+      "gateway.requiredAudience": "fixture-audience",
+      "gateway.rowModel.semanticOriginUrl": "https://<semantic-ths>",
+      "gateway.delegationKeyEnv": "SYNTHETIC_DELEGATION_KEY",
+      "gateway.analysisStartKeyEnv": "SYNTHETIC_ANALYSIS_START_KEY",
+      "gateway.sourceApi.onboardingReceiptKeyEnv": "SYNTHETIC_SOURCE_API_ONBOARDING_RECEIPT_KEY",
+      "gateway.sourceRevisionOwnerKeyEnv": "SYNTHETIC_SOURCE_REVISION_OWNER_KEY",
+      "gateway.semanticReadOwnerKeyEnv": "SYNTHETIC_SEMANTIC_READ_OWNER_KEY",
+      "gateway.semanticDiscoveryOwnerKeyEnv": "SYNTHETIC_SEMANTIC_DISCOVERY_OWNER_KEY",
+      "gateway.semanticProposalOwnerKeyEnv": "SYNTHETIC_SEMANTIC_PROPOSAL_OWNER_KEY",
+      "gateway.udpReadOwnerKeyEnv": "SYNTHETIC_UDP_READ_OWNER_KEY",
       "gateway.sourceApi.internalHost": "gateway.example.invalid",
       "gateway.rowModel.exchangeHost": "<exchange>",
       "gateway.sourceApi.fetchScope": "ouf.source.api.fetch",
@@ -100,7 +116,8 @@
       "services.ports.ouf-udp-object-resolution": "8443",
       "--include-analysis-batch-start": "true",
       "installationId": "fixture-install",
-      "issuer": "fixture-mandate",
+      "issuer": "https://<issuer>/realm",
+      "audience": "fixture-audience",
       "workload": "fixture-mcp",
       "listen.mcpCertSha256": "1111111111111111111111111111111111111111111111111111111111111111",
       "listen.humanRelayCertSha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
@@ -110,6 +127,7 @@
     "onboarding": {
       "OUF_ONB_ROW_MODEL_ENABLED": "true",
       "OUF_ONB_ROW_MODEL_V2_ENABLED": "true",
+      "ouf.onboarding.row-model.csv-environment": "fixture",
       "OUF_ONB_ROW_MODEL_CSV_SCHEMA_VERSION": "fixture-OUF_ONB_ROW_MODEL_CSV_SCHEMA_VERSION",
       "OUF_ONB_ROW_MODEL_CSV_POLICY_VERSION": "fixture-OUF_ONB_ROW_MODEL_CSV_POLICY_VERSION",
       "OUF_ONB_ROW_MODEL_CSV_ELIGIBLE_FROM": "2026-01-01T00:00:00Z",
@@ -130,17 +148,25 @@
       "OUF_ONB_ROW_MODEL_TERMS_URL": "https://gateway.example.invalid/api/internal/v1/semantic/row-model/terms",
       "OUF_ONB_ROW_MODEL_CODELIST_URL": "https://gateway.example.invalid/api/internal/v1/semantic/row-model/codelist",
       "OUF_ONB_ROW_CONTROL_ENABLED": "true",
+      "ouf.onboarding.row-control.csv-gateway-cert-sha256": "abababababababababababababababababababababababababababababababab",
       "OUF_ONB_ROW_CONTROL_ROUTES_FILE": "/materials/ouf_onb_row_control_routes_file",
       "ouf.onboarding.row-control.issuer": "https://<issuer>/realm",
       "ouf.onboarding.row-control.audience": "fixture-audience",
       "ouf.onboarding.row-control.issuer-public-key": "/materials/ouf-onboarding-row-control-issuer-public-key",
+      "OUF_IAM_ENABLED": "true",
+      "OUF_IAM_ISSUER": "https://<issuer>/realm",
+      "OUF_IAM_AUDIENCE": "fixture-audience",
+      "ouf.authorization.delegation.workload": "fixture-mcp",
+      "ouf.authorization.delegation.key-file": "/materials/onboarding_delegation_file",
+      "ouf.onboarding.object-store.gateway-base-url": "https://<public>",
+      "ouf.onboarding.object-store.token-file": "/materials/onboarding_object_store_token_file",
       "ouf.authorization.ths.public-origin": "https://<ths>",
       "OUF_RUNTIME_PUBLICATIONS_TENANT_ID": "00000000-0000-4000-8000-000000000001",
       "ouf.onboarding.row-control.periodic-enabled": "false",
       "ouf.authorization.row-control.periodic-enabled": "false",
       "ouf.authorization.analysis-mandate.enabled": "true",
       "ouf.authorization.analysis-mandate.installation": "fixture-install",
-      "ouf.authorization.analysis-mandate.issuer": "fixture-mandate",
+      "ouf.authorization.analysis-mandate.issuer": "https://<issuer>/realm",
       "ouf.authorization.analysis-mandate.mcp-workload": "fixture-mcp",
       "ouf.authorization.analysis-mandate.ths-client": "fixture-ths",
       "ouf.authorization.analysis-mandate.gateway-cert-sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
@@ -151,8 +177,7 @@
       "server.ssl.client-auth": "need",
       "server.ssl.bundle": "fixture-server-ssl-bundle",
       "ouf.managed-file-picker.gateway-upload-url": "https://<upload>/api/managed-sources/v1/files",
-      "ouf.managed-file-picker.internal-network": "false",
-      "ouf.onboarding.row-model.csv-environment": "fixture"
+      "ouf.managed-file-picker.internal-network": "false"
     },
     "semantic": {
       "OUF_SEM_ROW_MODEL_ENABLED": "true",
@@ -176,6 +201,10 @@
       "OUF_IAM_ENABLED": "true",
       "OUF_IAM_ISSUER": "https://<issuer>/realm",
       "OUF_IAM_AUDIENCE": "fixture-audience",
+      "OUF_SEMANTIC_PROPOSAL_RECEIPT_WORKLOAD": "fixture-mcp",
+      "OUF_SEMANTIC_PROPOSAL_RECEIPT_ISSUER": "https://<issuer>/realm",
+      "OUF_SEMANTIC_PROPOSAL_RECEIPT_AUDIENCE": "fixture-audience",
+      "OUF_SEMANTIC_PROPOSAL_RECEIPT_KEY_FILE": "/materials/semantic_proposal_receipt_file",
       "OUF_SEMANTIC_DELEGATION_WORKLOAD": "fixture-mcp",
       "OUF_SEMANTIC_DISCOVERY_DELEGATION_WORKLOAD": "fixture-mcp",
       "OUF_SEMANTIC_DELEGATION_KEY_FILE": "/materials/ouf_semantic_delegation_key_file",
@@ -197,6 +226,8 @@
       "ouf.ingestion.mapping-bundle.directory": "/data/journal",
       "ouf.ingestion.mapping-bundle.authority-directory": "/data/authority",
       "ouf.ingestion.mapping-bundle.token-directory": "/run/lot",
+      "ouf.ingestion.mapping-bundle.csv-token-directory": "/run/csv-ingestion",
+      "ouf.ingestion.mapping-bundle.csv-partition-key": "part-0",
       "ouf.ingestion.mapping-bundle.client-certificate-sha256": "sha256:5555555555555555555555555555555555555555555555555555555555555555",
       "ouf.ingestion.mapping-bundle.gateway-certificate-sha256": "sha256:7777777777777777777777777777777777777777777777777777777777777777",
       "ouf.ingestion.mapping-bundle.onboarding-client": "fixture-onboarding",
@@ -224,14 +255,12 @@
       "OUF_UDP_AUTHORIZATION_WORKLOAD": "fixture-authorization",
       "OUF_UDP_INGESTION_WORKLOAD": "fixture-ingestion",
       "ouf.udp.mapping-reader": "fixture-udp",
-      "ouf.udp.deferred-visibility.periodic-onboarding-certificate-sha256": "sha256:8888888888888888888888888888888888888888888888888888888888888888",
-      "ouf.udp.deferred-visibility.periodic-authorization-certificate-sha256": "sha256:9999999999999999999999999999999999999999999999999999999999999999",
-      "ouf.udp.deferred-visibility.periodic-ingestion-certificate-sha256": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       "SPRING_FLYWAY_LOCATIONS": "classpath:db/migration,classpath:db/lot",
       "OUF_UDP_SEARCH_ISSUER": "https://<issuer>/realm",
       "OUF_UDP_SEARCH_AUDIENCE": "fixture-audience",
       "OUF_UDP_SEARCH_WORKLOAD": "fixture-mcp",
       "OUF_UDP_SEARCH_OWNER_KEY_FILE": "/materials/ouf_udp_search_owner_key_file",
+      "ouf.udp.execution.gateway-certificate-sha256": "sha256:cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
       "ouf.udp.execution.csv-token-directory": "/run/csv-udp"
     }
   },
@@ -243,15 +272,35 @@
       "MCP_GATEWAY_ENDPOINT": "https://<public>/internal/capabilities/v1/execute",
       "MCP_MANAGED_UPLOAD_ENABLED": "picker",
       "MCP_MANAGED_FILE_PICKER_URL": "https://<picker>/trusted-human/managed-files/",
-      "OUF_ANALYSIS_FILE_UNIT_BATCH_ENABLED": "false"
+      "OUF_ANALYSIS_FILE_UNIT_BATCH_ENABLED": "false",
+      "MCP_AUTHORIZATION_BUNDLE_ENDPOINT": "https://<public>/internal/capabilities/v1/authorization/policy-bundle/active",
+      "MCP_GATEWAY_RECOVERY_ENDPOINT": "https://<public>/internal/capabilities/v1/recovery"
     },
     "gateway": {
-      "--include-analysis-batch-start": "true"
+      "--include-analysis-batch-start": "true",
+      "gateway.publicApiHost": "<public>",
+      "gateway.issuerUrl": "https://<issuer>/realm",
+      "gateway.requiredAudience": "fixture-audience",
+      "gateway.delegationKeyEnv": "SYNTHETIC_DELEGATION_KEY",
+      "gateway.analysisStartKeyEnv": "SYNTHETIC_ANALYSIS_START_KEY",
+      "gateway.sourceApi.onboardingReceiptKeyEnv": "SYNTHETIC_SOURCE_API_ONBOARDING_RECEIPT_KEY",
+      "gateway.sourceRevisionOwnerKeyEnv": "SYNTHETIC_SOURCE_REVISION_OWNER_KEY",
+      "gateway.semanticReadOwnerKeyEnv": "SYNTHETIC_SEMANTIC_READ_OWNER_KEY",
+      "gateway.semanticDiscoveryOwnerKeyEnv": "SYNTHETIC_SEMANTIC_DISCOVERY_OWNER_KEY",
+      "gateway.semanticProposalOwnerKeyEnv": "SYNTHETIC_SEMANTIC_PROPOSAL_OWNER_KEY",
+      "gateway.udpReadOwnerKeyEnv": "SYNTHETIC_UDP_READ_OWNER_KEY"
     },
     "onboarding": {
       "ouf.authorization.ths.public-origin": "https://<ths>",
       "OUF_RUNTIME_PUBLICATIONS_TENANT_ID": "00000000-0000-4000-8000-000000000001",
-      "ouf.managed-file-picker.gateway-upload-url": "https://<upload>/api/managed-sources/v1/files"
+      "ouf.managed-file-picker.gateway-upload-url": "https://<upload>/api/managed-sources/v1/files",
+      "OUF_IAM_ENABLED": "true",
+      "OUF_IAM_ISSUER": "https://<issuer>/realm",
+      "OUF_IAM_AUDIENCE": "fixture-audience",
+      "ouf.authorization.delegation.workload": "fixture-mcp",
+      "ouf.authorization.delegation.key-file": "/materials/onboarding_delegation_file",
+      "ouf.onboarding.object-store.gateway-base-url": "https://<public>",
+      "ouf.onboarding.object-store.token-file": "/materials/onboarding_object_store_token_file"
     },
     "semantic": {
       "OUF_SEM_REVIEW_BATCH_ENABLED": "true",
@@ -262,7 +311,11 @@
       "OUF_SEMANTIC_DELEGATION_WORKLOAD": "fixture-mcp",
       "OUF_SEMANTIC_DISCOVERY_DELEGATION_WORKLOAD": "fixture-mcp",
       "OUF_SEMANTIC_DELEGATION_KEY_FILE": "/materials/ouf_semantic_delegation_key_file",
-      "OUF_SEMANTIC_DISCOVERY_DELEGATION_KEY_FILE": "/materials/ouf_semantic_discovery_delegation_key_file"
+      "OUF_SEMANTIC_DISCOVERY_DELEGATION_KEY_FILE": "/materials/ouf_semantic_discovery_delegation_key_file",
+      "OUF_SEMANTIC_PROPOSAL_RECEIPT_WORKLOAD": "fixture-mcp",
+      "OUF_SEMANTIC_PROPOSAL_RECEIPT_ISSUER": "https://<issuer>/realm",
+      "OUF_SEMANTIC_PROPOSAL_RECEIPT_AUDIENCE": "fixture-audience",
+      "OUF_SEMANTIC_PROPOSAL_RECEIPT_KEY_FILE": "/materials/semantic_proposal_receipt_file"
     },
     "ingestion": {},
     "udp": {
@@ -485,21 +538,21 @@
         "onboarding",
         "POST",
         "/internal/capabilities/v1/execute/managed.file/profile",
-        "ouf.managed-source.file.profile"
+        null
       ],
       "preview": [
         "mcp",
         "onboarding",
         "POST",
         "/internal/capabilities/v1/execute/managed.file/preview",
-        "ouf.managed-source.preview"
+        null
       ],
       "search": [
         "mcp",
         "udp",
         "POST",
         "/internal/capabilities/v1/execute/urban.object.search",
-        "urban.object.search"
+        null
       ],
       "publication": [
         "ingestion-or-udp",
@@ -727,6 +780,30 @@
         "/api/internal/v1/onboarding/lot-grants",
         "ouf.onboarding.lot-grant.request",
         "gateway.example.invalid"
+      ],
+      "policy-bundle": [
+        "mcp",
+        "authorization",
+        "GET",
+        "/internal/capabilities/v1/authorization/policy-bundle/active",
+        "authorization.bundle.read",
+        "<public>"
+      ],
+      "recovery": [
+        "mcp",
+        "gateway",
+        "POST",
+        "/internal/capabilities/v1/recovery",
+        "mcp.attempt.recover",
+        "<public>"
+      ],
+      "content-own": [
+        "onboarding",
+        "onboarding",
+        "GET",
+        "/internal/object-storage/v1/content",
+        "ouf.internal.object-storage.read",
+        "<public>"
       ],
       "content": [
         "ingestion",
@@ -1101,21 +1178,21 @@
         "onboarding",
         "POST",
         "/internal/capabilities/v1/execute/managed.file/profile",
-        "ouf.managed-source.file.profile"
+        null
       ],
       "preview": [
         "mcp",
         "onboarding",
         "POST",
         "/internal/capabilities/v1/execute/managed.file/preview",
-        "ouf.managed-source.preview"
+        null
       ],
       "search": [
         "mcp",
         "udp",
         "POST",
         "/internal/capabilities/v1/execute/urban.object.search",
-        "urban.object.search"
+        null
       ],
       "publication": [
         "ingestion-or-udp",
@@ -1343,6 +1420,30 @@
         "/api/internal/v1/onboarding/lot-grants",
         "ouf.onboarding.lot-grant.request",
         "gateway.example.invalid"
+      ],
+      "policy-bundle": [
+        "mcp",
+        "authorization",
+        "GET",
+        "/internal/capabilities/v1/authorization/policy-bundle/active",
+        "authorization.bundle.read",
+        "<public>"
+      ],
+      "recovery": [
+        "mcp",
+        "gateway",
+        "POST",
+        "/internal/capabilities/v1/recovery",
+        "mcp.attempt.recover",
+        "<public>"
+      ],
+      "content-own": [
+        "onboarding",
+        "onboarding",
+        "GET",
+        "/internal/object-storage/v1/content",
+        "ouf.internal.object-storage.read",
+        "<public>"
       ],
       "content": [
         "ingestion",
@@ -1717,21 +1818,21 @@
         "onboarding",
         "POST",
         "/internal/capabilities/v1/execute/managed.file/profile",
-        "ouf.managed-source.file.profile"
+        null
       ],
       "preview": [
         "mcp",
         "onboarding",
         "POST",
         "/internal/capabilities/v1/execute/managed.file/preview",
-        "ouf.managed-source.preview"
+        null
       ],
       "search": [
         "mcp",
         "udp",
         "POST",
         "/internal/capabilities/v1/execute/urban.object.search",
-        "urban.object.search"
+        null
       ],
       "publication": [
         "ingestion-or-udp",
@@ -1959,6 +2060,30 @@
         "/api/internal/v1/onboarding/lot-grants",
         "ouf.onboarding.lot-grant.request",
         "gateway.example.invalid"
+      ],
+      "policy-bundle": [
+        "mcp",
+        "authorization",
+        "GET",
+        "/internal/capabilities/v1/authorization/policy-bundle/active",
+        "authorization.bundle.read",
+        "<public>"
+      ],
+      "recovery": [
+        "mcp",
+        "gateway",
+        "POST",
+        "/internal/capabilities/v1/recovery",
+        "mcp.attempt.recover",
+        "<public>"
+      ],
+      "content-own": [
+        "onboarding",
+        "onboarding",
+        "GET",
+        "/internal/object-storage/v1/content",
+        "ouf.internal.object-storage.read",
+        "<public>"
       ],
       "content": [
         "ingestion",
@@ -2204,15 +2329,14 @@
   },
   "scopes": {
     "mcp": [
-      "ouf.managed-source.file.profile",
+      "authorization.bundle.read",
+      "mcp.attempt.recover",
       "ouf.managed-source.onboarding.create",
       "ouf.managed-source.onboarding.read",
       "ouf.managed-source.onboarding.review.prepare",
-      "ouf.managed-source.preview",
       "ouf.onboarding.row-model.pin.read",
       "ouf.semantic.consultation.read",
-      "ouf.semantic.discovery",
-      "urban.object.search"
+      "ouf.semantic.discovery"
     ],
     "semantic": [
       "ouf.onboarding.row-model.attest",
@@ -2226,6 +2350,7 @@
       "ouf.ingestion.mapping.check",
       "ouf.ingestion.onboarding.decisions.write",
       "ouf.ingestion.onboarding.withdrawals.write",
+      "ouf.internal.object-storage.read",
       "ouf.semantic.row-model.assess",
       "ouf.semantic.row-model.read",
       "ouf.udp.lot.onboarding.head.read",
@@ -2236,8 +2361,16 @@
       "ouf.udp.onboarding.withdrawals.write"
     ],
     "human": [
+      "ouf.managed-source.file.profile",
       "ouf.managed-source.file.upload",
-      "ouf.semantic.row-model.retry"
+      "ouf.managed-source.onboarding.create",
+      "ouf.managed-source.onboarding.read",
+      "ouf.managed-source.onboarding.review.prepare",
+      "ouf.managed-source.preview",
+      "ouf.semantic.consultation.read",
+      "ouf.semantic.discovery",
+      "ouf.semantic.row-model.retry",
+      "urban.object.search"
     ],
     "ingestion": [
       "datalake.write",
@@ -2654,6 +2787,53 @@
           "scope": "ouf.udp.lot.authorization.head.read"
         }
       ]
+    }
+  },
+  "delegatedScopes": {
+    "caller": {
+      "pin": "ouf.managed-source.preview",
+      "source": "ouf.managed-source.preview",
+      "read": "ouf.managed-source.onboarding.read",
+      "reconcile": "ouf.managed-source.onboarding.read",
+      "propose": "ouf.managed-source.onboarding.review.prepare",
+      "create": "ouf.managed-source.onboarding.create",
+      "managed-review-prepare": "ouf.managed-source.onboarding.review.prepare",
+      "get": "ouf.semantic.consultation.read",
+      "profile": "ouf.managed-source.file.profile",
+      "preview": "ouf.managed-source.preview",
+      "search": "urban.object.search",
+      "adopt": "ouf.semantic.discovery",
+      "discovery-assess": "ouf.semantic.discovery"
+    },
+    "gateway": {
+      "pin": "ouf.managed-source.preview",
+      "source": "ouf.managed-source.preview",
+      "read": "ouf.managed-source.onboarding.read",
+      "reconcile": "ouf.managed-source.onboarding.read",
+      "propose": "ouf.managed-source.onboarding.review.prepare",
+      "create": "ouf.managed-source.onboarding.create",
+      "managed-review-prepare": "ouf.managed-source.onboarding.review.prepare",
+      "get": "ouf.semantic.consultation.read",
+      "profile": "ouf.managed-source.file.profile",
+      "preview": "ouf.managed-source.preview",
+      "search": "urban.object.search",
+      "adopt": "ouf.semantic.discovery",
+      "discovery-assess": "ouf.semantic.discovery"
+    },
+    "receiver": {
+      "pin": "ouf.managed-source.preview",
+      "source": "ouf.managed-source.preview",
+      "read": "ouf.managed-source.onboarding.read",
+      "reconcile": "ouf.managed-source.onboarding.read",
+      "propose": "ouf.managed-source.onboarding.review.prepare",
+      "create": "ouf.managed-source.onboarding.create",
+      "managed-review-prepare": "ouf.managed-source.onboarding.review.prepare",
+      "get": "ouf.semantic.consultation.read",
+      "profile": "ouf.managed-source.file.profile",
+      "preview": "ouf.managed-source.preview",
+      "search": "urban.object.search",
+      "adopt": "ouf.semantic.discovery",
+      "discovery-assess": "ouf.semantic.discovery"
     }
   }
 }
