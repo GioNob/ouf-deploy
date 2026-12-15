@@ -7,6 +7,7 @@ import unittest
 
 from tests.test_analysis_mandate_deploy import fixture
 from tools.analysis_mandate_deploy import profile as m8
+from tools.module_release import config_delta, contract, reviewed
 from tools.row_model_profiles import csv_v2 as csv, profile
 
 
@@ -69,7 +70,85 @@ def proposed(plan, phase):
     return {m: rows[phase] for m, rows in plan["modules"].items()}
 
 
+def projection(data, module):
+    install = proposed(csv.prepare(data), "install")
+    entry = dict(profile.csv_delivery(data, "install", install)[module], module=module)
+    before = [csv.environment(k) + "=" + v for k, v in data["before"][module].items()]
+
+    def check(previous=(), image=()):
+        old = [*before, *previous]
+        env = config_delta.changed_env(old, entry.get("configDelta", {}).get("env", []), old)
+        return reviewed.check_csv_projection(entry, {"Env": env}, {"Env": list(image)})
+
+    return check
+
+
 class InstallationOptions(unittest.TestCase):
+    def test_external_effective_settings(self):
+        check = projection(export(), "onboarding")
+        for key, value in (("mode", "LOCAL"), ("local.tenant", "foreign"),
+                           ("local.probe", "kernel"), ("local.keycloak.scopes-attribute", "scopes")):
+            name = csv.environment(AUTH + key)
+            setting = name + "=" + value
+            nested = {"ouf": {"authorization": {"analysisMandate": {key: value}}}}
+            for source in (dict(previous=[setting]), dict(image=[setting]),
+                           dict(previous=["SPRING_APPLICATION_JSON=" + json.dumps(nested)])):
+                with self.subTest(key=key, source=source), self.assertRaisesRegex(contract.Held, "CSV_PROPERTY/"):
+                    check(**source)
+        mode = csv.environment(AUTH + "mode")
+        check(previous=[mode + "=EXTERNAL"], image=[mode + "=LOCAL"])
+        check(previous=[mode + "=LOCAL", "SPRING_APPLICATION_JSON=" + json.dumps({AUTH + "mode": "EXTERNAL"})])
+
+    def test_catalog_off_effective_settings(self):
+        for data in (export(), dict(export(), liveCatalog=False)):
+            check = projection(data, "mcp")
+            setting = TERMS + "=true"
+            for source in (dict(previous=[setting]), dict(image=[setting]),
+                           dict(image=["SPRING_APPLICATION_JSON=" + json.dumps({TERMS: True})]),
+                           dict(previous=[setting, "SPRING_APPLICATION_JSON=" + json.dumps({TERMS: False})])):
+                with self.subTest(source=source), self.assertRaisesRegex(contract.Held, "CSV_PROPERTY/" + TERMS):
+                    check(**source)
+            check(previous=[TERMS + "=false"], image=[setting])
+
+    def test_default_after_live_rollback(self):
+        data = dict(export(), liveCatalog=True)
+        pair = (("semantic", LIVE), ("mcp", TERMS))
+        for module, key in pair:
+            data["properties"][module][key] = "true"
+        plan = csv.prepare(data)
+        del data["liveCatalog"]
+        for module, key in pair:
+            del data["properties"][module][key]
+            old = data["before"][module]
+            for phase in ("install", "activate", "rollback"):
+                for row in plan["modules"][module][phase]:
+                    if row["after"] is None:
+                        del old[row["name"]]
+                    else:
+                        old[row["name"]] = row["after"]
+            self.assertEqual(old[key], "false")
+        for module, key in pair:
+            bad = deepcopy(data)
+            bad["before"][module][key] = "true"
+            with self.subTest(module=module), self.assertRaises(csv.Mismatch):
+                csv.prepare(bad)
+            self.assertEqual(csv.prepare(data)["modules"][module]["install"], [])
+        projection(data, "mcp")()
+
+    def test_local_iam_file_conflicts(self):
+        data = local_export()
+        auth = data["properties"]["onboarding"]
+        key = AUTH + "local.keycloak.secret-file"
+        install = proposed(csv.prepare(data), "install")
+        directories = [data["credentials"][role][field] for role in ("onboarding", "authorization")
+                       for field in ("csvDirectory", "apiDirectory")]
+        for path in (*directories, data["rowControlRoutes"]["path"], auth[csv.O + "ISSUER_PUBLIC_KEY"]):
+            auth[key] = path
+            with self.subTest(path=path), self.assertRaisesRegex(csv.Mismatch, re.escape(key)):
+                csv.prepare(data)
+            with self.subTest(delivery=path), self.assertRaisesRegex(csv.Mismatch, re.escape(key)):
+                profile.csv_delivery(data, "install", install)
+
     def test_default_bytes(self):
         # SHA-256 of exact UTF-8 bytes at 2113fba2, preserving key order and final LF.
         def verify(obj, expected):

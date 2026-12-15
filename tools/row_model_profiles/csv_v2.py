@@ -20,6 +20,8 @@ I = "ouf.ingestion.mapping-bundle."
 
 PRIVATE = {"MCP_GATEWAY_PRIVATE_" + key for key in ("ENDPOINT", "CA_FILE", "CERT_FILE", "KEY_FILE")}
 LISTENER = {"rowModelEnabled", "rowModelV2Enabled"}
+LIVE_CATALOG = {"semantic": "ouf.semantic.row-model.live-catalog",
+                "mcp": "OUF_ANALYSIS_CSV_MISSING_TERMS_ENABLED"}
 
 
 class Mismatch(ValueError):
@@ -299,7 +301,7 @@ def control_routes(export, profile, refs, now):
     check({key for source, key in seen if source == "$CSV"} == required, name)
 
 
-def credential_files(export, matrix):
+def credential_files(export, matrix, modules):
     """Compare validated file references only, without opening site material."""
     channels = {}
 
@@ -320,6 +322,16 @@ def credential_files(export, matrix):
     for row in export["rowControlRoutes"]["document"]["routes"]:
         bind(row["tokenFile"], row["scope"], "OUF_ONB_ROW_CONTROL_ROUTES_FILE")
 
+    iam = AUTH_PREFIX + local.KC + "secret-file"
+    if iam in props["onboarding"]:
+        # Include non-credential documents (notably the routes file) and
+        # directory targets, even when no token currently occupies them.
+        reserved = {fields[key] for module, fields in props.items() for key in fields
+                    if modules[module][key][1] in ("file", "dirRo", "rw")}
+        reserved.update(account[key] for account in export["credentials"].values()
+                        for key in ("apiDirectory", "csvDirectory"))
+        check(props["onboarding"][iam] not in reserved, iam)
+
     # Private keys and client secrets have a dedicated purpose, not an OAuth scope.
     for module, fields in props.items():
         for key in sorted(fields):
@@ -336,8 +348,8 @@ def installation_options(export, modules, refs, use_local):
     # Only the freshly loaded contract changes. Require independent observations
     # for both ends of each optional channel.
     if export.get("liveCatalog", False):
-        modules["semantic"]["ouf.semantic.row-model.live-catalog"] = ("switch", "true")
-        modules["mcp"]["OUF_ANALYSIS_CSV_MISSING_TERMS_ENABLED"] = ("switch", "true")
+        for module, key in LIVE_CATALOG.items():
+            modules[module][key] = ("switch", "true")
     if not use_local:
         return
     modules["gateway"].update({
@@ -401,7 +413,15 @@ def prepare(export, *, now=None, synthetic=False):
         if module == "mcp" and isinstance(target, dict) and PRIVATE.isdisjoint(target):
             bindings = {k: v for k, v in bindings.items() if k not in PRIVATE}
         closed(target, bindings, module)
-        check(type(old) is dict and old.keys() <= bindings.keys(), "before." + module)
+        check(type(old) is dict, "before." + module)
+        if module in LIVE_CATALOG and not export.get("liveCatalog", False):
+            # Preserve explicit false values left by rollback without emitting a delta.
+            key = LIVE_CATALOG[module]
+            if key in old:
+                check(old[key] == "false", key)
+                old = old.copy()
+                del old[key]
+        check(old.keys() <= bindings.keys(), "before." + module)
         off = {}
         for key, (stage, rule) in bindings.items():
             value = target[key]
@@ -435,7 +455,7 @@ def prepare(export, *, now=None, synthetic=False):
                   for role in ("onboarding", "authorization", "ingestion", "udp")}
     volumes(export["properties"], export["directories"], matrix, export["credentials"], csv_scopes, refs)
     control_routes(export, profile, refs, now)
-    credential_files(export, matrix)
+    credential_files(export, matrix, modules)
     return {"modules": result, "pending": profile["pending"]}
 
 

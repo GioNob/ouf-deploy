@@ -922,7 +922,8 @@ def spring_value(sources, key, reason):
     def dotted(name):
         return tuple(op.flyway.canonical_property(part) for part in name.split("."))
 
-    target = spring_target(key)
+    subtree = key.endswith("_*")
+    target = spring_target(key.removesuffix("_*"))
     segments = dotted(target)
     # Environment variables support both Boot and @Value spellings.
     env_name = op.flyway.canonical_property(target)
@@ -930,8 +931,16 @@ def spring_value(sources, key, reason):
         values = []
         for name, value in source:
             base, index, _ = name.partition("[")
-            if ("." in base and dotted(base) == segments
-                    or source is sources[-1] and "_" in base and op.flyway.canonical_property(base) == env_name):
+            if subtree:
+                # Match a whole property group, including future optional
+                # fields. Respect the boundary between LOCAL and LOCALITY.
+                prefix, sep, _ = (base.lower() + "_").partition("_" + segments[-1] + "_")
+                matched = ("." in base and dotted(base)[:len(segments)] == segments
+                           or sep and op.flyway.canonical_property(prefix) == "".join(segments[:-1]))
+            else:
+                matched = ("." in base and dotted(base) == segments
+                           or source is sources[-1] and "_" in base and op.flyway.canonical_property(base) == env_name)
+            if matched:
                 require(not index, reason)
                 values.append(value)
         if values:
@@ -945,6 +954,17 @@ def spring_value(sources, key, reason):
             require(len(values) == 1 and values[0] is not None, reason)
             return values[0]
     return None
+
+
+# Omitted options still constrain CREATE. Keep these rules out of the
+# serialized projection so existing default proofs retain their exact bytes.
+CSV_OFF = {
+    "onboarding": {
+        "OUF_AUTHORIZATION_ANALYSISMANDATE_MODE": (None, "EXTERNAL"),
+        "OUF_AUTHORIZATION_ANALYSISMANDATE_LOCAL_*": (None,),
+    },
+    "mcp": {"OUF_ANALYSIS_CSV_MISSING_TERMS_ENABLED": (None, "false")},
+}
 
 
 def check_csv_projection(p, request, defaults):
@@ -975,12 +995,24 @@ def check_csv_projection(p, request, defaults):
         seen.add(key)
         if sep:
             env[key] = value
-    spring = None if p["module"] == "mcp" else spring_sources(env, config)
+    module = p["module"]
+    spring = None if module == "mcp" else spring_sources(env, config)
+    off = CSV_OFF.get(module, {})
+    native_json = (application_properties(env["SPRING_APPLICATION_JSON"])
+                   if spring is None and "SPRING_APPLICATION_JSON" in env else [])
+    allowed = off.copy()
     for key, expected in proof["expected"].items():
         require(matches("[A-Z_][A-Z0-9_]*", key), "CSV_ENV_NAME")
+        allowed[key] = (expected,)
+    for key, values in allowed.items():
         reason = "CSV_PROPERTY/" + key
-        actual = env.get(key) if spring is None else spring_value(spring, key, reason)
-        require(actual == expected, reason)
+        actual = [env.get(key) if spring is None else spring_value(spring, key, reason)]
+        if native_json and key in off:
+            # Native MCP reads ENV directly. JSON cannot mask an active switch.
+            override = spring_value([native_json], key, reason)
+            if override is not None:
+                actual.append(override)
+        require(all(value in values for value in actual), reason)
     return request
 
 
