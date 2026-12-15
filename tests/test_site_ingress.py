@@ -780,3 +780,9 @@ class Isolated(unittest.TestCase):
                 finally:
                     process.terminate()
                     process.wait(timeout=10)
+
+class SharedSchema(unittest.TestCase):
+    def test_gateway_source_schema_matches_generator(self):
+        from tools.site_profile import generate
+        from tools.privileged_executor import site_ingress
+        self.assertEqual(site_ingress.GATEWAY_CI_COORDINATES, generate.GATEWAY_CI_COORDINATES)

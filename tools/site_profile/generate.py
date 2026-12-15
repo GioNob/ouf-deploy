@@ -64,8 +64,22 @@ def _read(path, field):
     raise Invalid("READ_FAILED", field)
 
 
+# Gateway bundle provenance (shared with the A2 ingress step). Kept here, not in
+# module_release.contract, whose bytes are pinned by the platform-restart delivery.
+GATEWAY_CI_COORDINATES = ("repository", "workflow", "pullRequest", "runId", "runAttempt", "artifactId",
+                          "zipSha256", "sourceCommit")
+
+
+def valid_publisher(ci):
+    return (contract.valid_repository(ci["repository"]) and contract.matches(contract.NAME, ci["workflow"])
+            and all(type(ci[k]) is int and ci[k] > 0
+                    for k in ("pullRequest", "runId", "runAttempt", "artifactId"))
+            and contract.matches(contract.SHA, ci["zipSha256"])
+            and contract.matches("[a-f0-9]{40}", ci["sourceCommit"]))
+
+
 def _publisher(ci, field):
-    _require(contract.valid_publisher(ci), "INVALID_PROVENANCE", field)
+    _require(valid_publisher(ci), "INVALID_PROVENANCE", field)
 
 
 def _package(package, module):
@@ -117,7 +131,7 @@ def _manifest(profile, manifest, active):
         bundle = manifest["gateways"][key]
         path = field + ".gateways.*"
         _fields(bundle, ("source", "placeholders", "services"), path)
-        _fields(bundle["source"], contract.GATEWAY_CI_COORDINATES, path + ".source")
+        _fields(bundle["source"], GATEWAY_CI_COORDINATES, path + ".source")
         _publisher(bundle["source"], path + ".source")
         _require(bundle["source"]["repository"].endswith("/ouf-api-gateway")
                  and isinstance(bundle["services"], dict)

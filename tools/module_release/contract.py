@@ -64,9 +64,8 @@ SHA = r"[0-9a-f]{64}"
 IMAGE = "sha256:" + SHA
 SEMANTIC_SCHEMA = "ouf.semantic-tested-image.v1"
 VERTICAL_MOCK_SCHEMA = "ouf.vertical-mock-tested-image.v1"
-GATEWAY_CI_COORDINATES = ("repository", "workflow", "pullRequest", "runId", "runAttempt", "artifactId",
-                          "zipSha256", "sourceCommit")
-COMMON_CI_COORDINATES = GATEWAY_CI_COORDINATES + ("sourceTree", "imageName", "imageId")
+COMMON_CI_COORDINATES = ("repository", "workflow", "pullRequest", "runId", "runAttempt", "artifactId", "zipSha256",
+                         "sourceCommit", "sourceTree", "imageName", "imageId")
 CI_COORDINATES = COMMON_CI_COORDINATES + ("manifestSchema",)
 MCP_CI_COORDINATES = COMMON_CI_COORDINATES + ("publisherFormat", "artifactPrefix", "sourceBranch", "publisherCommit", "tag")
 # Historical retention floor for T2 and unclassified MCP histories.
@@ -219,13 +218,6 @@ def jar_name(command):
 
 def valid_repository(value):
     return matches(NAME + "/" + NAME, value) and ".." not in value
-
-
-def valid_publisher(ci):
-    return (valid_repository(ci["repository"]) and matches(NAME, ci["workflow"])
-            and all(type(ci[k]) is int and ci[k] > 0
-                    for k in ("pullRequest", "runId", "runAttempt", "artifactId"))
-            and matches(SHA, ci["zipSha256"]) and matches("[a-f0-9]{40}", ci["sourceCommit"]))
 
 
 def validate_ci(ci):

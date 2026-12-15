@@ -217,12 +217,27 @@ def key_files(journal, refs):
     return facts
 
 
+# Same closed schema as tools/site_profile/generate.py (GATEWAY_CI_COORDINATES and
+# valid_publisher); the A2 runtime only loads pinned blobs, so the rule is restated
+# here and a test keeps the two in step.
+GATEWAY_CI_COORDINATES = ("repository", "workflow", "pullRequest", "runId", "runAttempt", "artifactId",
+                          "zipSha256", "sourceCommit")
+
+
+def valid_publisher(contract, ci):
+    return (contract.valid_repository(ci["repository"]) and contract.matches(contract.NAME, ci["workflow"])
+            and all(type(ci[k]) is int and ci[k] > 0
+                    for k in ("pullRequest", "runId", "runAttempt", "artifactId"))
+            and contract.matches(contract.SHA, ci["zipSha256"])
+            and contract.matches("[a-f0-9]{40}", ci["sourceCommit"]))
+
+
 def gateway_source(distribution):
     contract = networks.contract
     require(isinstance(distribution, dict) and set(distribution) == {"source", "services", "placeholders"}, BUNDLE)
     source = distribution["source"]
-    require(isinstance(source, dict) and source.keys() == set(contract.GATEWAY_CI_COORDINATES)
-            and contract.valid_publisher(source), BUNDLE, "$.manifest.gateways.*.source")
+    require(isinstance(source, dict) and source.keys() == set(GATEWAY_CI_COORDINATES)
+            and valid_publisher(contract, source), BUNDLE, "$.manifest.gateways.*.source")
     return source
 
 
