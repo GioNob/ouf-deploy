@@ -82,3 +82,32 @@ ritorno. Il rilascio e il ritorno usano l’Admin API in sola lettura.
 Se le rotte sono cambiate dopo il piano, la rilettura
 segnala la differenza e richiede una decisione sulla configurazione live.
 
+## Prima preparazione interna con A2
+
+Il passo `site-ingress` è distinto dal rilascio su una generazione esistente.
+Usa lo slot 15 dell'installer di promozione, sotto il lock di installazione.
+Il mandato del custode seleziona il Gateway e associa i membri etcd agli
+endpoint client e peer e ai volumi del profilo. Le unità `readers`,
+`collector`, `owner`, `apisix` e `caddy` hanno ciascuna un endpoint, un nome
+di container, un'immagine fissata e un volume separato. Il riferimento
+del volume indica il piano di cattura nel [registro](CONFIGURATION_REGISTER.md#ingresso-interno-del-passo-15).
+
+Il piano vincola i due file privati mediante identità e impronta. I nomi
+dei binding nel bundle sono solo identificatori. Il percorso storico con
+valori nell'ambiente Docker non soddisfa C1 per la prima installazione.
+Resta da qualificare la lettura da file dei consumatori del bundle. La
+preparazione non usa il workflow di rotazione per risolvere questo punto.
+
+Le prove di 12 provengono dall'A2 del DB. L'integrazione sul sito resta
+bloccata fino alla disponibilità del verificatore nativo di 14 e degli
+adattatori dei servizi. Le proiezioni di prova delle due modalità IAM
+esistono soltanto nei test. Nessun campo del mandato abilita la simulazione.
+
+Ogni effetto richiede digest e review propri. Un intento senza esito
+o un esito `UNCERTAIN` interrompe la sequenza. La riconciliazione richiede
+`--resume-plan-sha256` con il digest originale e una nuova review della
+rilettura. L'esito locale massimo è `ISOLATED`. Il piano finale espone
+i candidati interni dopo le sonde. Non invia un dispatch né scrive rotte.
+Se il pacchetto contiene altre risorse o ritiri, resta esclusa anche la
+richiesta di piano per l'intero ZIP. Dichiarare un endpoint di recupero
+MCP non materializza la rotta, che resta in attesa dell'owner competente.
