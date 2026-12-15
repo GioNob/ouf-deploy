@@ -99,7 +99,7 @@ def desired(site, ci, host):
         require(not any(r.get(k) in refs for r in items.values() for k in ("secretRef", "migrationSecretRef")),
                 CUSTODY)
 
-    def connect(client, key, java=False):
+    def connect(client, key, java=False, *, host_listener=None):
         ep = endpoints[key]
         origin = urlsplit(ep["internalOrigin"])
         if origin.scheme == "http":
@@ -123,10 +123,16 @@ def desired(site, ci, host):
             require(name in certificates[listener]["names"], SCOPE)
             check = {"listener": listener, "client": client, "name": name, "address": address,
                      "port": server["listenPort"], "protocol": origin.scheme, "java": java}
+            if host_listener:
+                require(host_listener in servers, SCOPE)
+                check["hostListener"] = host_listener
             checks[digest(check)] = check
 
     for key in servers:
         connect("", key)
+    for key, peer in network["peers"].items():
+        if "hostListener" in peer:
+            connect("", key, host_listener=peer["hostListener"])
     issuer = networks.iam_listener(site)
     for client, mod in sorted(active.items()):
         if mod["hostId"] != host:
@@ -347,7 +353,7 @@ class Material:
             expected = (inputs["peer:" + listener] if listener in self.spec["peers"]
                         else state["resources"]["server:" + listener]["leafSha256"])
             path = (folder(self.live, "client", client) if client
-                    else folder(self.live, "server", listener))
+                    else folder(self.live, "server", row.get("hostListener", listener)))
             address, port, name = row["address"], row["port"], row["name"]
             start = time.monotonic_ns()
             if listener in self.spec["peers"]:

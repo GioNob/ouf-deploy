@@ -1748,3 +1748,11 @@ C7, gli scambi di mandato prima e dopo la revoca, l'identità degli account,
 la ripresa dopo una revoca del mandato e il caricamento isolato.
 La [procedura](OUF_SITE_IAM.md) distingue prove simulate e qualifica
 su banco ancora aperta. Nessuna operazione sul sito.
+
+## 15 dicembre 2026 · Sprint 04 · Task 14-b · Binding IAM
+
+Riprodotti su `faf9dab7` l'assenza dell'IP JDBC dall'inventario e
+`FLOW_SOURCE` con il solo DB IAM remoto. Verificati gateway, listener e
+HBA nelle tre topologie gestite. Con pgJDBC 42.7.12 su loopback osservati
+la sorgente e il messaggio iniziale PostgreSQL su TLS. Il server di prova
+si ferma prima dell'autenticazione. Nessuna operazione sul sito.

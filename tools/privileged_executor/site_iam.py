@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 from ipaddress import ip_address
 from pathlib import Path
 import re
+import socket
 import ssl
 import subprocess
 import time
@@ -91,6 +92,7 @@ def desired(site, host, policy):
                 and endpoint["listenPort"] == (issuer.port or 443)
                 and not ip_address(endpoint["listenAddress"]).is_unspecified
                 and issuer.path == "/realms/" + iam["realm"], "IAM_TLS")
+        require(networks.iam_bridge(site, server["endpointId"]), "IAM_TLS")
         remote = {m["hostId"] for m in site["modules"].values() if m["enabled"] and "clientId" in m} - {host}
         require(all(any(n["hostId"] == host and {"fromHostId": source, "endpointId": server["endpointId"],
                     "protocol": "https"} in n["flows"] for n in site["networks"].values())
@@ -124,13 +126,30 @@ def private(journal, reference):
     return value.decode("ascii")
 
 
+def jdbc_source(server):
+    return str(ip_address(server["endpoint"]["listenAddress"]))
+
+
+def probe_jdbc(server, timeout):
+    """Exercise the host TCP bind used by pgJDBC before systemd starts the unit."""
+    peer = server["peer"]
+    address, port = peer["listenAddress"], peer["listenPort"]
+    try:
+        answers = socket.getaddrinfo(peer["tlsName"], port, type=socket.SOCK_STREAM)
+        require({row[4][0] for row in answers} == {address}, DB)
+        with socket.create_connection((address, port), timeout, source_address=(jdbc_source(server), 0)):
+            pass
+    except OSError:
+        raise bootstrap.Invalid(DB, FIELD) from None
+
+
 def service_bytes(server, pair, credential, owner):
     """The custodian stages this exact unit. A2 starts only the reviewed binary."""
     ep, db, peer = server["endpoint"], server["database"], server["peer"]
     require(all(re.fullmatch(r"[/A-Za-z0-9_.-]+", str(path)) for path in (pair, credential))
             and all(n > 0 for n in owner) and re.fullmatch("[A-Za-z0-9.-]+", peer["tlsName"]), CUSTODY)
     url = f"jdbc:{peer['internalOrigin']}/{db['name']}?sslmode=verify-full&sslrootcert=%d/ca.pem"
-    url += f"&localSocketAddress={ip_address(ep['listenAddress'])}"
+    url += f"&localSocketAddress={jdbc_source(server)}"
     return ("\n".join([
         "[Service]", "Type=exec", f"User={owner[0]}", f"Group={owner[1]}", "Restart=no",
         "NoNewPrivileges=yes", "PrivateTmp=yes", "UMask=0077",
@@ -192,6 +211,7 @@ class Local:
         require("server" in self.spec and action in ("start", "create"), "IAM_READ_ONLY")
         if action == "start":
             require(not self.service(), DRIFT)
+            probe_jdbc(self.spec["server"], self.spec["timeout"])
             guard()
             self.control("start")
         else:

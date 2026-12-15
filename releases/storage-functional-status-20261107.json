@@ -10,7 +10,8 @@
     "status": "OFFLINE_ONLY",
     "document": "docs/OUF_SITE_IAM.md",
     "offlineChecks": ["infrastructureDatabase", "sealedProducerMounts", "allC7Hosts", "mandateTenantMatrix",
-                      "uncertainReadback", "serviceAccountIdentity", "isolatedLoader"]
+                      "uncertainReadback", "serviceAccountIdentity", "isolatedLoader",
+                      "managedBridgeGateway", "iamOnlyRemoteDatabase", "pgjdbcLoopbackTlsStartup"]
   },
   "siteIngressTask15": {
     "dateLocal": "2026-12-15",

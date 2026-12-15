@@ -1,11 +1,16 @@
 """C7, isolated installer entry. Only service, host and IdP primitives are simulated."""
 from copy import deepcopy
-from ipaddress import ip_network
+from ipaddress import ip_address, ip_network
 import json
+import os
 from pathlib import Path, PurePosixPath
+import socket
+import ssl
+import subprocess
 from types import ModuleType, SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
+from urllib.parse import parse_qs, quote, urlsplit
 from uuid import UUID
 
 import test_site_pki as prior
@@ -36,6 +41,21 @@ def provision(site):
         next(n for n in site["networks"].values() if n["hostId"] == "core")["flows"].append(
             {"fromHostId": host, "endpointId": "auth", "protocol": "https"})
     return config
+
+
+def remote_iam_database():
+    site = postgres.split_site()
+    for row in site["storage"]["databases"].values():
+        row["endpointId"] = "data"
+    config = provision(site)
+    databases = site["storage"]["databases"]
+    databases["directory"] = databases.pop("auth")
+    config["server"]["databaseId"] = "directory"
+    flows = site["networks"]["net-3-store"]["flows"]
+    flows.remove({"fromHostId": "edge", "endpointId": "db", "protocol": "postgresql"})
+    site["storage"]["volumes"]["remote"] = dict(site["storage"]["volumes"]["cluster"],
+                                                hostId="store", path="/fixture/store/data/remote")
+    return site, config
 
 
 class Runtime:
@@ -413,6 +433,107 @@ class Governed(unittest.TestCase):
 
 
 class Projection(unittest.TestCase):
+    def exercise_jdbc(self, site, config, net, database):
+        machine = prior.prior.Machine(net)
+        machine.prepare()
+        server = iam.desired(site, net["hostId"], {"bindings": config})["server"]
+        unit = iam.service_bytes(server, "/pair", "/secret", (1, 2)).decode()
+        options = dict(arg.split("=", 1) for arg in unit.split() if arg.startswith("--") and "=" in arg)
+        url = urlsplit(options["--db-url"].removeprefix("jdbc:"))
+        params = parse_qs(url.query, strict_parsing=True)
+        source, = params["localSocketAddress"]
+        self.assertEqual(source, options["--http-host"])
+        self.assertEqual(params["sslmode"], ["verify-full"])
+        endpoint = database["endpoint"]
+        self.assertEqual((url.hostname, url.port), (endpoint["tlsName"], endpoint["listenPort"]))
+        self.assertIn(f'hostssl "{url.path[1:]}" "{options["--db-username"]}" {source}/32 scram-sha-256',
+                      pg.hba(database))
+
+        # Map only the inventoried bridge address to the local test namespace.
+        network, = net["networks"].values()
+        bridge = network["Options"]["com.docker.network.bridge.name"]
+        link = machine.live["interfaces"][bridge]
+        cidr, = link["addresses"]
+        self.assertEqual(source, cidr.split("/")[0])
+        with patch.dict(link, addresses=[]), self.assertRaisesRegex(ValueError, "INTERFACE_DRIFT"):
+            iam.networks.observe(net, machine)
+        local = str(ip_address(prior.LOOP) + 1)
+        with socket.socket() as db, socket.socket() as https:
+            https.bind((local, 0))
+            https.listen()
+            db.bind((prior.LOOP, 0))
+            db.listen()
+            db.settimeout(2)
+
+            loop = dict(server, endpoint=dict(server["endpoint"], listenAddress=local),
+                        peer=dict(endpoint, listenAddress=prior.LOOP, listenPort=db.getsockname()[1],
+                                  tlsName=prior.LOOP))
+            iam.probe_jdbc(loop, 2)
+            with db.accept()[0] as accepted:
+                self.assertEqual(accepted.getpeername()[0], local)
+        with patch.object(socket, "getaddrinfo", return_value=[]), self.assertRaisesRegex(ValueError, iam.DB):
+            iam.probe_jdbc(server, 2)
+
+    def test_jdbc_binding_uses_inventoried_host_in_all_managed_topologies(self):
+        for site in v3():
+            if site["iam"]["kind"] != "keycloak-ouf":
+                continue
+            with self.subTest(hosts=len(site["hosts"])):
+                postgres.profile(site)
+                config = provision(site)
+                manifest = approved(site)
+                net, _ = iam.pki.desired(site, manifest, "core")
+                host = site["endpoints"]["db"]["hostId"]
+                policy = postgres.policy(site)
+                policy.update(infrastructure={"auth": "auth"})
+                policy["schemaCreation"]["auth"] = "prepare"
+                db_net, _ = iam.pki.desired(site, manifest, host)
+                self.exercise_jdbc(site, config, net, pg.desired(site, db_net, host, policy))
+                if host == "core":
+                    with patch.dict(site["endpoints"]["auth"], listenAddress=site["endpoints"]["db"]["listenAddress"]), \
+                            self.assertRaisesRegex(ValueError, "IAM_HOST_ADDRESS"):
+                        iam.pki.desired(site, manifest, "core")
+
+    def test_only_infrastructure_database_remote(self):
+        site, config = remote_iam_database()
+        flows = site["networks"]["net-3-store"]["flows"]
+        manifest = approved(site)
+        plans = {h: iam.pki.desired(site, manifest, h) for h in site["hosts"]}
+        net, certs = plans["core"]
+        self.assertEqual(net["peers"]["db"]["sources"], ["net-3-core"])
+        machine = prior.prior.Machine(net)
+        self.assertEqual(machine.prepare()["flows"]["db"]["address"], site["endpoints"]["db"]["listenAddress"])
+        self.assertIn("db", certs["peers"])
+        check, = [c for c in certs["checks"].values() if c["listener"] == "db"]
+        material = iam.pki.Material(None, Path("/journal"), dict(certs, checks={sha(check): check}),
+                                    {"bindRoot": "/private"}, Mock())
+        dns = [(None,) * 4 + ((check["address"], check["port"]),)]
+        with patch.object(socket, "getaddrinfo", return_value=dns):
+            probes = material.probe({}, {"peer:db": sha("leaf")})
+        iam.pki.verify_probes(material.spec, {}, {"peer:db": sha("leaf")}, probes)
+        ca = iam.pki.folder(material.live, "server", "auth") / "ca.pem"
+        material.book.probes.initial_peer.assert_called_once_with(
+            check["address"], check["port"], site["endpoints"]["db"]["tlsName"], ca, "postgresql", sha("leaf"))
+        policy = dict(postgres.policy(site), volumeId="remote", infrastructure={"directory": "auth"},
+                      schemaCreation={"directory": "prepare"})
+        db = pg.desired(site, plans["store"][0], "store", policy)
+        self.assertEqual(set(db["databases"]), {"directory"})
+        self.exercise_jdbc(site, config, net, db)
+        with patch.object(machine, "resolve", return_value={machine.source}), self.assertRaisesRegex(
+                ValueError, "FLOW_DNS"):
+            iam.networks.observe(net, machine)
+        with patch.dict(site["iam"], kind="existing-iam"), self.assertRaisesRegex(ValueError, "FLOW_SOURCE"):
+            iam.pki.desired(site, manifest, "core")
+        with patch.dict(flows[0], protocol="https"), self.assertRaisesRegex(ValueError, "FLOW_PROTOCOL"):
+            iam.pki.desired(site, manifest, "core")
+        flows.clear()
+        with self.assertRaisesRegex(ValueError, "MISSING_FLOW"):
+            iam.pki.desired(site, manifest, "core")
+        with self.assertRaisesRegex(ValueError, iam.DB):
+            iam.desired(site, "core", {"bindings": config})
+        with self.assertRaisesRegex(ValueError, pg.SCOPE):
+            pg.desired(site, plans["store"][0], "store", policy)
+
     def test_topologies(self):
         for site in v3():
             bindings = provision(site)
@@ -548,6 +669,65 @@ class Projection(unittest.TestCase):
 
 
 class NativeBoundary(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get("PGJDBC_JAR") and prior.OPENSSL, "local pgJDBC jar and OpenSSL required")
+    def test_native_jdbc_binds_gateway_and_sends_startup_over_tls(self):
+        site, config = remote_iam_database()
+        net, _ = iam.pki.desired(site, approved(site), "core")
+        machine = prior.prior.Machine(net)
+        machine.prepare()
+        server = iam.desired(site, "core", {"bindings": config})["server"]
+        unit = iam.service_bytes(server, "/pair", "/secret", (1, 2)).decode()
+        url = unit.split("--db-url=", 1)[1].split()[0]
+        source, = parse_qs(urlsplit(url.removeprefix("jdbc:")).query)["localSocketAddress"]
+        bridge = net["networks"]["net-3-core"]["Options"]["com.docker.network.bridge.name"]
+        cidr, = machine.inventory()["interfaces"][bridge]["addresses"]
+        self.assertEqual(source, cidr.split("/")[0])
+
+        # Reuse step 11's temporary CA. Translate the two synthetic hosts to
+        # distinct loopback addresses so an unbound Java socket fails the test.
+        native = prior.Native()
+        self.addCleanup(native.doCleanups)
+        native.setUp()
+        native.leaf.write_bytes(native.sign(None, native.request, names="IP:" + prior.LOOP))
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.load_cert_chain(native.leaf, native.pair / "server.key")
+        local = str(ip_address(prior.LOOP) + 1)
+        db = self.enterContext(socket.socket())
+        db.bind((prior.LOOP, 0))
+        db.listen()
+        db.settimeout(10)
+        url = url.replace(server["peer"]["internalOrigin"], f"postgresql://{prior.LOOP}:{db.getsockname()[1]}")
+        url = url.replace("%d/ca.pem", quote(str(native.ca)))
+        url = url.replace("localSocketAddress=" + source, "localSocketAddress=" + local)
+        url += "&user=" + server["database"]["migrationRole"]
+        jar = os.environ["PGJDBC_JAR"]
+        jjs = prior.java_tool("jjs")
+        if jjs:
+            script = native.tmp / "Bind.js"
+            script.write_text('new org.postgresql.Driver().connect(arguments[0], new java.util.Properties());')
+            cmd = [jjs, "-cp", jar, str(script), "--", url]
+        else:
+            script = native.tmp / "Bind.java"
+            script.write_text("class Bind { public static void main(String[] args) throws Exception { "
+                              "java.sql.DriverManager.getConnection(args[0]); } }")
+            cmd = ["java", "-cp", jar, str(script), url]
+        with subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL) as client:
+            try:
+                raw, remote = db.accept()
+                with raw:
+                    self.assertEqual(remote[0], local)
+                    raw.settimeout(20)
+                    with raw.makefile("rb") as stream:
+                        self.assertEqual(stream.read(8), bytes.fromhex("0000000804d2162f"))
+                    raw.sendall(b"S")
+                    with tls.wrap_socket(raw, server_side=True) as secure, secure.makefile("rb") as stream:
+                        size = int.from_bytes(stream.read(4), "big")
+                        self.assertTrue(8 < size < 10000)
+                        self.assertIn(b"database\0" + server["database"]["name"].encode() + b"\0",
+                                      stream.read(size - 4))
+            finally:
+                client.kill()  # Stop before authentication. No credentials or SQL.
+
     def test_service_and_confidential_import_with_simulated_system_calls(self):
         site = v2()
         config = provision(site)
@@ -599,8 +779,9 @@ class NativeBoundary(unittest.TestCase):
                 self.assertIn(b"sslmode=verify-full", unit)
                 self.assertNotIn(b"db-password", unit)
                 build.side_effect = lambda *a: unit
-                runtime.mutate("start", sha("plan"), lambda: events.append("guard"))
-                self.assertEqual(events, ["show", "guard", "start"])
+                with patch.object(iam, "probe_jdbc", side_effect=lambda *a: events.append("bind")):
+                    runtime.mutate("start", sha("plan"), lambda: events.append("guard"))
+                self.assertEqual(events, ["show", "bind", "guard", "start"])
                 self.assertEqual(runtime.service()["invocationId"], "a" * 32)
                 with patch.dict(data, DropInPaths="unexpected"), self.assertRaisesRegex(ValueError, iam.RECONCILE):
                     runtime.service()

@@ -1,10 +1,11 @@
 # Stato corrente OUF
 
-15 dicembre 2026 · Sprint 04, task 14. Corretti offline i sette rilievi
-su [IAM di sito](OUF_SITE_IAM.md), compresi i raccordi con rete, PKI
-e PostgreSQL. Il passo 15 può verificare la ricevuta IAM nella prova
-sintetica. Restano da qualificare sul banco l'avvio JDBC e l'importazione
-Keycloak con gli UUID attesi. Il runtime del passo 15 resta separato.
+15 dicembre 2026 · Sprint 04, task 14-b. Per [IAM di sito](OUF_SITE_IAM.md)
+il gateway del bridge ospita il listener gestito e la sorgente JDBC.
+Verificati offline il flusso con il solo DB IAM remoto e il binding
+pgJDBC su loopback fino al messaggio iniziale cifrato. Restano da
+qualificare sul banco la rete reale, l'avvio Keycloak con autenticazione
+SQL e l'importazione con gli UUID attesi. Il runtime del passo 15 resta separato.
 
 15 dicembre 2026 · Sprint 04, task 15. Corretti offline i cinque rilievi
 sull'[ingresso interno](OUF_APISIX_RUNTIME_KEY.md#prima-preparazione-interna-con-a2).
