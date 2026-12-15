@@ -80,3 +80,58 @@ def prepare_pair(window, renew_ca):
     expected = {"X509v3 Subject Alternative Name:": f"DNS:{site.HOST}",
                 "X509v3 Extended Key Usage:": "TLS Web Server Authentication"}
     need(len(lines) == 4 and dict(zip(lines[::2], lines[1::2])) == expected, "LEAF_SAN_OR_EKU")
+
+
+def single_certificate(path):
+    data = path.read_bytes()
+    need(PEM.fullmatch(data.strip()) and len(PEM.findall(data)) == 1, "TLS_SINGLE_CERTIFICATE")
+    return fingerprint(data)
+
+
+def initial_certificate(ca, expected_ca, leaf=None, names=(), key=None):
+    """First install. No host globals, system anchors, CN fallback or CA generation."""
+    from ipaddress import ip_address
+
+    need(single_certificate(ca) == expected_ca, "TLS_CA_DRIFT")
+    if leaf is None:
+        ssl("CA_VALIDITY", "verify", *NO_DEFAULT_CA, "-check_ss_sig", "-x509_strict",
+            "-CAfile", ca, ca)
+        fields = ssl("CA_EXTENSIONS", "x509", "-in", ca, "-noout", "-ext",
+                     "basicConstraints,keyUsage").stdout.decode("ascii")
+        lines = [line.strip() for line in fields.splitlines()]
+        ext = dict(zip(lines[::2], lines[1::2]))
+        need(len(lines) == 4 and ext.get("X509v3 Basic Constraints: critical", "").split(",")[0] == "CA:TRUE"
+             and "Certificate Sign" in ext.get("X509v3 Key Usage: critical", "").split(", "), "TLS_CA_USAGE")
+        return expected_ca
+    result = single_certificate(leaf)
+    expected = []
+    for name in names:
+        try:
+            ip = ip_address(name)
+        except ValueError:
+            expected.append("DNS:" + name)
+            option = "-verify_hostname"
+        else:
+            expected.append("IP Address:" + str(ip))
+            option = "-verify_ip"
+        ssl("CERT_CHAIN_VALIDITY", "verify", *NO_DEFAULT_CA, "-check_ss_sig", "-x509_strict",
+            "-purpose", "sslserver", option, name, "-CAfile", ca, leaf)
+    need(expected and dates(leaf.read_bytes())[1] <= dates(ca.read_bytes())[1], "TLS_LIFETIME")
+    fields = ssl("LEAF_EXTENSIONS", "x509", "-in", leaf, "-noout", "-ext",
+                 "subjectAltName,extendedKeyUsage,basicConstraints,keyUsage").stdout.decode("ascii")
+    lines = [line.strip() for line in fields.splitlines()]
+    ext = dict(zip(lines[::2], lines[1::2]))
+    actual = ext.get("X509v3 Subject Alternative Name:", "").split(", ")
+    actual = ["IP Address:" + str(ip_address(s[11:])) if s.startswith("IP Address:") else s for s in actual]
+    need(len(lines) == 8 and ext.get("X509v3 Basic Constraints: critical") == "CA:FALSE"
+         and ext.get("X509v3 Key Usage: critical") in ("Digital Signature",
+                                                       "Digital Signature, Key Encipherment")
+         and ext.get("X509v3 Extended Key Usage:") == "TLS Web Server Authentication"
+         and sorted(actual) == sorted(expected),
+         "LEAF_SAN_OR_EKU")
+    if key is not None:
+        need(re.fullmatch(rb"-----BEGIN PRIVATE KEY-----\s+[a-zA-Z0-9+/=\s]+-----END PRIVATE KEY-----\s*",
+                          key.read_bytes()), "TLS_SINGLE_PRIVATE_KEY")
+        ssl("PRIVATE_KEY_CHECK", "pkey", "-in", key, "-passin", "pass:", "-check", "-noout")
+        check_key(leaf, key)
+    return result

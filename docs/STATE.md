@@ -1,5 +1,9 @@
 # Stato corrente OUF
 
+15 dicembre 2026 · Sprint 04, task 11. Corretti offline i tre rilievi su
+[custodia PKI, verifica TLS e revoca](../tools/cert_autorenew/README.md#prima-emissione-per-host-con-a2).
+Restano da qualificare il firmatario e i servizi sul sito.
+
 14 dicembre 2026 · Task 90. [Drain discovery D-141](design/SEMANTIC_ROW_MODEL_SWITCHES.md#conferma-della-quiete-in-a2)
 verificato offline con il motore simulato per 45 → 46 → 47. A2 conferma
 la quiete V33 sotto lock durante l’apertura. Lasciare #85 su `ACTIVE/LEGACY`

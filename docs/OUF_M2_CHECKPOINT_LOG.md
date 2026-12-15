@@ -1715,3 +1715,12 @@ per andata A e ritorno 47. A2 applica la [conferma V33](design/SEMANTIC_ROW_MODE
 nella transazione di apertura. Conservati doppio GET, stop della coorte,
 gate e attivazione prima del segnale. La prova D-080 con poller separato
 resta distinta. Nessuna prova su PostgreSQL o sul sito.
+
+## 15 dicembre 2026 · Sprint 04 · Task 11 · Prima emissione PKI
+
+Riprodotti su V2 il bind estraneo accettato, il rifiuto del Gateway previsto
+e le richieste di firma successive alla revoca. A2 riusa il controllo dei
+mount del passo 10, verifica i servizi rispetto al profilo e alla ricevuta
+di rete e rilegge l'autorizzazione prima di ogni CSR. Nella prova di revoca
+la ricevuta `UNCERTAIN` conserva la sola risposta ottenuta. Nessun intervento
+sul sito.

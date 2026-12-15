@@ -48,6 +48,11 @@ class Machine:
         row = self.directories.get(str(path))
         return (row["dev"], row["ino"]) if row else None
 
+    def tree_identities(self, root):
+        root = str(root)
+        return {(row["dev"], row["ino"]) for path, row in self.directories.items()
+                if path == root or path.startswith(root.rstrip("/") + "/")}
+
     def resolve(self, name, port):
         return {p["address"] for p in self.spec["peers"].values() if (p["dns"], p["port"]) == (name, port)}
 
