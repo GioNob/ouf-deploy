@@ -140,9 +140,9 @@ def check_body(old, doc, image, config_image, *, created=False, labels=None, ima
     host = dict(old["HostConfig"])
     if created and host.get("OomKillDisable") is None:
         host["OomKillDisable"] = False
-    mounts = lambda d: sorted(d["Mounts"], key=lambda m: m["Destination"])
+    observed, mounts = normalized_directory_mounts(host, old, doc)
     require(digest(configuration(doc)) == digest(cfg) and doc["Image"] == image
-            and digest(doc["HostConfig"]) == digest(host) and mounts(doc) == mounts(old)
+            and digest(observed) == digest(host) and mounts == sorted(old["Mounts"], key=destination)
             and [doc["Path"], *doc["Args"]] == cfg["Entrypoint"] + cfg["Cmd"], "CONFIGURATION_DELTA")
 
 
@@ -221,3 +221,25 @@ def created_addresses_and_options_match(cfg, actual):
             return False
     priority = actual.get("GwPriority", 0)
     return type(priority) is int and priority == cfg.get("GwPriority", 0)
+
+
+def destination(item):
+    return item["Destination"]
+
+
+def normalized_directory_mounts(host, old, doc):
+    # Engine omits false on --mount and may materialize its implicit mode.
+    # Limit normalization to explicitly non-recursive directory mounts.
+    observed = deepcopy(doc["HostConfig"])
+    mounts = deepcopy(doc["Mounts"])
+    for spec in host.get("Mounts") or ():
+        if spec.get("BindOptions") != {"NonRecursive": True} or "ReadOnly" not in spec:
+            continue
+        for item in observed.get("Mounts") or ():
+            if item.get("Target") == spec["Target"]:
+                item.setdefault("ReadOnly", False)
+        for item in mounts:
+            if item["Destination"] == spec["Target"] and item.get("Mode") == ("ro" if spec["ReadOnly"] else "rw"):
+                if any(m["Destination"] == spec["Target"] and m.get("Mode") == "" for m in old["Mounts"]):
+                    item["Mode"] = ""
+    return observed, sorted(mounts, key=destination)

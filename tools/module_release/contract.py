@@ -270,7 +270,7 @@ def image_metadata(archive, verify_blobs):
     return metadata, blob_sizes
 
 
-def image_ids(archive, tag, repository, tested, *, publisher_config=None, image_defaults=None):
+def image_ids(archive, tag, repository, tested, *, publisher_config=None, image_defaults=None, config_id=None):
     """Bind both Docker store identities to the single CI image, without extracting files."""
     metadata, blob_sizes = image_metadata(archive, verify_blobs=publisher_config is not None)
     entry, = json.loads(metadata["manifest.json"])
@@ -285,7 +285,7 @@ def image_ids(archive, tag, repository, tested, *, publisher_config=None, image_
     verify_labels(labels, repository, tested, optional=publisher_config is not None)
     if publisher_config is not None:
         require(all(publisher_config.get(k) == v for k, v in config.items() if v), "ARCHIVED_DEFAULTS_CHANGED")
-    ids = {"sha256:" + config_hash}
+    ids = {verified_config_id(config_hash, config_id)}
     if "index.json" in metadata:
         descriptor, = json.loads(metadata["index.json"])["manifests"]
         ident = descriptor["digest"]
@@ -337,7 +337,7 @@ def vertical_mock_manifest(raw):
     return manifest
 
 
-def package(p, target=None, *, transport=False, migrations_field=None, image_defaults=None):
+def package(p, target=None, *, transport=False, migrations_field=None, image_defaults=None, semantic_pair=False):
     """Hash the exact open ZIP and inner payload. Only copy verified bytes to private custody."""
     ci = p["ci"]
     path = Path(p["inbox"]) / (ci["zipSha256"] + ".zip")
@@ -382,7 +382,7 @@ def package(p, target=None, *, transport=False, migrations_field=None, image_def
             require(manifest["archiveSha256"] == archive_hash and
                     z.read("SHA256SUMS") == (archive_hash + "  image.tar.gz\n").encode(), "IMAGE_ARCHIVE_DIGEST_CHANGED")
             with z.open("image.tar.gz") as archive:
-                ids = image_ids(archive, tag, ci["repository"], tested, image_defaults=image_defaults)
+                ids = package_image_ids(archive, ci, manifest, image_defaults, semantic_pair, transport)
             require(manifest["imageId"] in ids and (transport or ci["imageId"] in ids), "IMAGE_ID_CHANGED")
             require(os.fstat(stream.fileno()).st_ctime_ns == info.st_ctime_ns, "ARTIFACT_CHANGED_DURING_READ")
             facts = {"archiveSha256": archive_hash, "imageTag": tag, "testedCommit": tested,
@@ -535,9 +535,9 @@ def validate(p):
     return _validate(p)
 
 
-def package(p, target=None, *, transport=False, migrations_field=None, image_defaults=None):
+def package(p, target=None, *, transport=False, migrations_field=None, image_defaults=None, semantic_pair=False):
     validate_profile_options(p)
-    return _package(p, target, transport=transport, migrations_field=migrations_field, image_defaults=image_defaults)
+    return _package(p, target, transport=transport, migrations_field=migrations_field, image_defaults=image_defaults, semantic_pair=semantic_pair)
 
 
 def structured_secret(value):
@@ -605,7 +605,7 @@ def private_profile(profile):
         return True
     # A pin in an operator-supplied mount has no CI provenance.
     return (structured_secret(inputs) or structured_secret(install) or structured_secret(delta)
-            or bool(delta.get("binds"))
+            or bool(delta.get("binds") or delta.get("directories"))
             or any(private_field(row["name"]) for row in delta.get("env", []))
             or any("sha256" in row for row in install.get("binds", []))
             or any(private_field(row["name"]) for row in install.get("env", [])))
@@ -635,3 +635,19 @@ def mcp_retention_required(ci, base_version, items):
     crossing = [row for row in inventory if row[0] <= MCP_T2_RETENTION_MIN_SCHEMA]
     return not (ci.get("publisherFormat") == "acquisition-mcp"
                 and crossing == [row for row in MCP_D129_MIGRATIONS if row[0] > base_version])
+
+
+def verified_config_id(config_hash, expected):
+    ident = "sha256:" + config_hash
+    require(expected is None or expected == ident, "PUBLISHER_CONFIG_ID_CHANGED")
+    return ident
+
+
+def package_image_ids(archive, ci, manifest, image_defaults, semantic_pair, transport):
+    config_id = manifest["imageId"] if semantic_pair else None
+    ids = image_ids(archive, manifest["imageTag"], ci["repository"], manifest["testedCommit"],
+                    image_defaults=image_defaults, config_id=config_id)
+    if semantic_pair:
+        runtime = ci["runtimeImageId"] if transport else ci["imageId"]
+        require(ids - {config_id} == {runtime}, "SEMANTIC_RUNTIME_MANIFEST_CHANGED")
+    return ids

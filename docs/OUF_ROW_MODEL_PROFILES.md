@@ -1,5 +1,8 @@
 # Sprint 05 · 45 · Profili spenti e prova composta
 
+Per le pratiche CSV dinamiche seguire il [profilo CSV v2](OUF_CSV_V2_CONFIG.md).
+Questa procedura conserva il profilo delle fonti API.
+
 ## Perimetro e riproduzione
 
 Preparazione offline per sei moduli e V. Nessun ingresso nell'esecutore, nessun invio al sito. Il [profilo](../profiles/row-model/profile.json) elenca proprietà esatte, sorgenti e riferimenti per installazione. Il [piano](../releases/row-model-plan.json) è chiuso con `apply=false` e `rollbackCompatible=false`. Il [registro D-065](../contracts/row-model-register.json) usa il formato del registro di configurazione. Il profilo host operativo rimane invariato.

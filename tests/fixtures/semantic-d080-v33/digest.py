@@ -52,12 +52,12 @@ def compare_inputs(socket, image, jar, config, mounts):
                     drain.need(expected, drain.CALCULATOR)
 
 
-def projection(origin, site):
+def projection(origin, site, image):
     flags = row_profile({"semantic": site}, drain.need, projection=True)
-    return row_target(origin, origin["Image"], flags, site["ontopia"], site["additions"], drain.need)[0]
+    return row_target(origin, image, flags, site["ontopia"], site["additions"], drain.need)[0]
 
 
-def fixture_profile(origin, pin, switch, classes, endpoint, manifest):
+def fixture_profile(origin, image, pin, switch, classes, endpoint, manifest):
     # The disposable site supplies paths and values. Compute the per-bind pins
     # once on the projected worker and reuse this exact declaration for both CIDs.
     callback = endpoint + "/api/internal/v2/onboarding/row-model"
@@ -67,6 +67,8 @@ def fixture_profile(origin, pin, switch, classes, endpoint, manifest):
                OUF_SEM_ROW_MODEL_TOKEN_ENDPOINT=endpoint + "/token", OUF_SEM_ROW_MODEL_CLIENT_ID="semantic-ci",
                OUF_SEM_ROW_MODEL_CLIENT_SECRET_FILE="/fixture/provider", OUF_SEM_ROW_MODEL_CSV_KEY_FILE="/switch/csv.key",
                OUF_SEMANTIC_ROWMODEL_SOURCES_0_UNITREF="table:0", JDK_JAVA_OPTIONS="@/switch/client.args")
+    if image != origin["Image"]:
+        del env["OUF_SEMANTIC_ROWMODEL_SOURCES_0_UNITREF"]
     mounts = [dict(source=src, target=dest, readOnly=True) for src, dest in
               ((switch, "/switch"), (classes, "/migration"))]
     site = dict(rowModel=dict.fromkeys(ROW_FIELDS, True),
@@ -76,8 +78,8 @@ def fixture_profile(origin, pin, switch, classes, endpoint, manifest):
     _, bindings = row_mounts(origin, site["additions"], drain.need)
     projected, _ = row_environment(origin["Config"]["Env"], drain.need, origin=dict(origin, Mounts=bindings), flags=site["rowModel"],
                                    mirror=site["ontopia"], additions=dict(env=env, mounts=[]))
-    config = dict(origin["Config"], Env=projected)
-    inputs = drain.material_frame(config, bindings, origin["Image"], pin, pending=set())
+    config = dict(origin["Config"], Image=image, Env=projected)
+    inputs = drain.material_frame(config, bindings, image, pin, pending=set())
     for item in mounts:
         item["sha256"] = inputs["contents"][item["target"]]
     return site
@@ -87,7 +89,8 @@ def control_frame(engine, name, image, source, pin=None):
     drain.need(len(source) in (1, 2), drain.CALCULATOR)
     base, site = source if len(source) == 2 else (name, None)
     origin = engine.inspect(base)
-    drain.need(origin["Image"] == image and origin["State"]["Status"] == "created", drain.CALCULATOR)
+    drain.need((site is not None or origin["Image"] == image) and origin["State"]["Status"] == "created",
+               drain.CALCULATOR)
     env = origin["Config"]["Env"]
     switches = {"OUF_ONTOPIA_MIRROR_ENABLED", "OUF_SEM_ROW_MODEL_ENABLED",
                 "OUF_SEM_ROW_MODEL_REMOTE_ENABLED", "OUF_SEM_ROW_MODEL_V2_ENABLED"}
@@ -96,7 +99,7 @@ def control_frame(engine, name, image, source, pin=None):
     if site is None:
         row_environment(env, drain.need, origin=origin)
         return origin
-    expected = projection(origin, site)
+    expected = projection(origin, site, image)
     config, mounts = expected["Config"], expected["Mounts"]
     inputs = drain.material_frame(config, mounts, image, pin, pending=set())
     drain.check_added_materials(site, inputs)
@@ -131,7 +134,8 @@ if __name__ == "__main__":
         if len(source) > 1:
             control, base, candidate, *values = source
             origin = engine.inspect(base)
-            site = fixture_profile(origin, pin, *values)
+            drain.need(engine.inspect(control)["Image"] == origin["Image"], drain.CALCULATOR)
+            site = fixture_profile(origin, image, pin, *values)
             worker = control_frame(engine, candidate, image, [base, site], pin)
             proof["projection"] = dict(profileSha256=drain.digest(site), sourceCid=origin["Id"], targetCid=worker["Id"],
                 targetMaterialsSha256=drain.materials(worker["Config"], worker["Mounts"], image, pin))

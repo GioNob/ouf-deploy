@@ -313,8 +313,8 @@ def finish(p, rt, root, req, defaults, networks, cid):
             rt.pause()
         else:
             raise GateFailure("GATE_NOT_PROVEN", generation)
-        record(root, "signal.json", signal)
-        require(rt.process(live(), gated=True), "GATE_CHANGED")
+        # Recheck custody on both sides of the durable signal claim.
+        claim_install_signal(p, rt, live, root, signal)
         try:
             rt.signal(cid)
         except Exception as exc:
@@ -571,8 +571,8 @@ def public_pin(row, facts):
 def approved_custody(profile, facts, defaults):
     body, custody = frame_spec.create_with_custody(profile, facts, EMPTY_LABEL)
     public_output.begin(profile, {}, defaults)
-    binds = profile["install"].get("binds", [])
-    return body, [public_pin(row, observed) for row, observed in zip(binds, custody, strict=True)]
+    operation.reviewed.check_csv_projection(profile, body, defaults)
+    return body, public_custody(profile, custody)
 
 
 def public_ci(ci):
@@ -585,3 +585,23 @@ def public_ci(ci):
 def public_review(plan):
     # Keep the journaled plan intact for digest verification and resume.
     return {key: value for key, value in plan["review"].items() if key != "networks"}
+
+
+def public_custody(profile, custody):
+    binds = profile["install"].get("binds", [])
+    return [public_pin(row, observed) for row, observed in zip(binds, custody, strict=True)]
+
+
+def verify_signal_mounts(p, rt, live, root):
+    if operation.directories(p):
+        operation.verified_frame(p, rt, live(), root)
+    if p["install"].get("binds"):
+        custody = public_custody(p, frame_spec.install_custody(p))
+        require(custody == read(root, "plan.json")["preconditions"]["bindCustody"], "INSTALL_MOUNTS_CHANGED")
+
+
+def claim_install_signal(p, rt, live, root, signal):
+    verify_signal_mounts(p, rt, live, root)
+    record(root, "signal.json", signal)
+    require(rt.process(live(), gated=True), "GATE_CHANGED")
+    verify_signal_mounts(p, rt, live, root)

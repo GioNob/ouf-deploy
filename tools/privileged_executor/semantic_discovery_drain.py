@@ -19,7 +19,7 @@ from module_release.docker import Docker
 import semantic_database as database
 from semantic_t2_install_books import (STEP_A, STEP_B, channel_source, check_configtree, check_drain_observation,
                                        check_credential_paths, check_java_keys, competing_property, credential_file, drain_profile, drained_file,
-                                       evidence_digest, row_bytes, row_mounts, unique)
+                                       check_image_side, evidence_digest, image_pair, row_bytes, row_mounts, sql_rows, unique)
 from store import read, save
 
 
@@ -572,6 +572,12 @@ def check_added_materials(model, inputs):
         need(inputs["contents"][item["target"]] == item["sha256"], MATERIALS)
 
 
+def harness_pin(model, side):
+    if "imageChange" in model:
+        return model["imageChange"][side]["harnessSha256"]
+    return model["discoveryDrain"]["harnessSha256"]
+
+
 def verify_target_materials(plan):
     """Repeat the B pin on the reviewed request just before drain and CREATE."""
     model = plan["rowModel"]
@@ -580,7 +586,7 @@ def verify_target_materials(plan):
     profile = model["discoveryDrain"]
     try:
         inputs = material_frame(plan["request"], target_mounts(plan), model["targetImage"],
-                                profile["harnessSha256"], pending=set(), expected=profile["targetMaterialsSha256"])
+                                harness_pin(model, "target"), pending=set(), expected=profile["targetMaterialsSha256"])
         check_added_materials(model, inputs)
     except (OSError, KeyError, TypeError, ValueError, RuntimeError):
         raise Held(MATERIALS) from None
@@ -589,18 +595,25 @@ def verify_target_materials(plan):
 def reviewed_calculations(cfg, frame):
     model = frame["rowModel"]
     profile = model["discoveryDrain"]
-    image = model["targetImage"]  # #88 also computes the local projection of #85
-    ci = frame["successorImage"]["ci"]
-    need(ci["pullRequest"] == 88 and ci["sourceCommit"] == "2f3c3a8187feb2ef8684a9899316082d991caef0"
-         and ci["imageId"] == image, CALCULATOR)
-    pin = profile["harnessSha256"]
+    pair = model.get("imageChange")
+    if pair is not None:
+        image_pair(pair, need)
+        for side, field in (("source", "predecessorImage"), ("target", "successorImage")):
+            check_image_side(frame[field], pair[side], need)
+            need(pair[side]["ci"]["imageId"] == model[side + "Image"], CALCULATOR)
+    else:
+        ci = frame["successorImage"]["ci"]
+        need(ci["pullRequest"] == 88 and ci["sourceCommit"] == "2f3c3a8187feb2ef8684a9899316082d991caef0"
+             and ci["imageId"] == model["targetImage"], CALCULATOR)
     site = cfg["semanticT2Base"]["releases"][str(model["origin"])]["site"]
-    harness = Path(site["path"]).with_name(HARNESS)
     result = {}
     try:
         for side, config, mounts in (("source", frame["template"]["Config"], frame["template"]["Mounts"]),
                                      ("target", frame["request"], target_mounts(frame))):
             runtime_image = model[side + "Image"]
+            image = runtime_image if pair else model["targetImage"]
+            pin = harness_pin(model, side)
+            harness = Path(site["path"]).with_name(side + "-" + HARNESS if pair else HARNESS)
             need(config["Image"] == runtime_image, MATERIALS)
             protected = source_credentials(model, config, mounts) if side == "source" else ()
             inputs = material_frame(config, mounts, runtime_image, pin, pending=set(),
@@ -638,7 +651,7 @@ def verify_materials(plan, side, doc, cid, *, pid=None, deadline=None):
             need(type(pid) is int and pid > 0 and doc["State"]["Pid"] == pid, MATERIALS)
         root = Path("/proc") / str(pid) / "root" if pid is not None else None
         protected = source_credentials(model, doc["Config"], doc["Mounts"]) if side == "source" else ()
-        sha = materials(doc["Config"], doc["Mounts"], doc["Image"], profile["harnessSha256"],
+        sha = materials(doc["Config"], doc["Mounts"], doc["Image"], harness_pin(model, side),
                         root=root, expected=profile[side + "MaterialsSha256"], deadline=deadline, protected=protected)
         need(sha == profile[side + "MaterialsSha256"] == plan["discoveryCalculations"][side]["materialsSha256"],
              MATERIALS)
@@ -685,8 +698,18 @@ class History:
         receipt = run / "discovery-begin.receipt"
         committed = {"planSha256": digest(claim), "result": {"generation": initial["generation"], "action": "BEGIN"}}
         previous = {**committed, "result": {"generation": initial["generation"], "state": "DRAINING"}}
+        expected = plan["rowDatabase"]
+        if ("imageChange" in self.model and direction == "forward" and expected != self.plan["rowDatabase"]):
+            # A gated resume or a return can inherit the same pre-migration fence.
+            pair = self.model["imageChange"]
+            need(expected["rows"] == sql_rows(pair["source"]) and expected["applied"] == len(expected["rows"]), HELD)
+            rows = sql_rows(pair["target"])
+            count = self.plan["rowDatabase"]["applied"]
+            need(type(count) is int and expected["applied"] <= count <= len(rows)
+                 and ("successorImage" in self.plan or count == len(rows)), HELD)
+            expected = dict(expected, rows=rows[:count], applied=count)
         need(plan["rowModel"] == self.model and plan["rowSiteSha256"] == self.site
-             and plan["old"] == self.plan["old"] and plan["rowDatabase"] == self.plan["rowDatabase"]
+             and plan["old"] == self.plan["old"] and expected == self.plan["rowDatabase"]
              and self.roles[direction] == self.role and initial["decision"] == digest(plan)
              and receipt.is_file() and (run / "discovery-begin.claim").is_file()
              and read(run / "discovery-begin.claim") == claim

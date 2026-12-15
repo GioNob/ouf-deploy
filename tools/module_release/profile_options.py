@@ -47,7 +47,7 @@ def reviewed(profile):
     if not isinstance(profile, Mapping):
         return False
     migration = profile.get("migration")
-    return "configDelta" in profile or (profile.get("readyReturn") is True and isinstance(migration, Mapping)
+    return has_reviewed_changes(profile) or (profile.get("readyReturn") is True and isinstance(migration, Mapping)
             and migration.get("mode") == "none" and not {"database", "flyway"}.intersection(migration))
 
 
@@ -78,3 +78,9 @@ def validate_policy_profiles(policy, *, check=require):
         for profile in modules.values():
             if isinstance(profile, Mapping):
                 validate_profile_options(profile, check=check)
+
+
+def has_reviewed_changes(profile):
+    # Preserve directory pins even on a configuration-neutral image update.
+    proof = profile.get("csvV2")
+    return "configDelta" in profile or (isinstance(proof, Mapping) and bool(proof.get("retained")))
