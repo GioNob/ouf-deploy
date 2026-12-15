@@ -97,7 +97,9 @@ def sample(provider: Provider, iam, cases, *, active=None, clock=time.time):
     tenants = {case["tenant"] for case in cases.values()}
     check(len(tenants) >= 2, "IAM_TENANT")
     keys = provider.keys()
-    evidence, tokens, mandates = [], set(), set()
+    mandates = sorted(user["mandate"] for case in cases.values() for user in case["users"])
+    check(len(mandates) == len(set(mandates)), "IAM_CASES")
+    evidence, tokens = [], set()
     for key, case in sorted(cases.items()):
         client, users, tenant = iam["clients"][key], case["users"], case["tenant"]
         check(len(users) == 2 and users[0]["sub"] != users[1]["sub"]
@@ -105,9 +107,8 @@ def sample(provider: Provider, iam, cases, *, active=None, clock=time.time):
         for index, user in enumerate(users):
             token = provider.bearer(user["tokenRef"])
             mandate = user["mandate"]
-            check(token not in tokens and mandate not in mandates, "IAM_CASES")
+            check(token not in tokens, "IAM_CASES")
             tokens.add(token)
-            mandates.add(mandate)
             jwt, signing = signed(token, keys)
             claims(jwt, iam, client, user["sub"], tenant, clock())
             live = provider.introspect(client, token)
@@ -116,16 +117,16 @@ def sample(provider: Provider, iam, cases, *, active=None, clock=time.time):
             if not revoked:
                 claims(live, iam, client, user["sub"], tenant, clock())
                 check(jwt["exp"] == live["exp"], "IAM_EXPIRY")
-            for permission in client["scopes"]:
-                check(provider.permits(token, mandate, tenant, permission) is (not revoked), "IAM_PERMISSION")
-                check(provider.permits(token, users[1-index]["mandate"], tenant, permission) is False,
-                      "IAM_MANDATE_SWAP")
-                for other in sorted(tenants - {tenant}):
-                    check(provider.permits(token, mandate, other, permission) is False, "IAM_TENANT_SWAP")
-                    peer = next(c for c in cases.values() if c["tenant"] == other)
-                    foreign = peer["users"][1-index]["mandate"]
-                    check(provider.permits(token, foreign, other, permission) is False, "IAM_MANDATE_SWAP")
-            check(provider.permits(token, mandate, tenant, case["denied"]) is False, "IAM_EXCESS")
+            for permission in [*client["scopes"], case["denied"]]:
+                denied = permission == case["denied"]
+                check(provider.permits(token, mandate, tenant, permission) is (not revoked and not denied),
+                      "IAM_EXCESS" if denied else "IAM_PERMISSION")
+                for target in sorted(tenants):
+                    if target != tenant:
+                        check(provider.permits(token, mandate, target, permission) is False, "IAM_TENANT_SWAP")
+                    for other in mandates:
+                        if other != mandate:
+                            check(provider.permits(token, other, target, permission) is False, "IAM_MANDATE_SWAP")
             evidence.append((key, index, signing, digest(token), jwt["exp"]))
     check(all(row[-1] > clock() for row in evidence), "IAM_EXPIRY")
     facts = {"contract": "ouf.iam-conformance.v1", "clients": len(cases), "tenants": len(tenants),

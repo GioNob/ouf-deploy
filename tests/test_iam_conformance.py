@@ -48,6 +48,9 @@ def existing_ids(site, config):
         ids.update({kind + "/" + r["name"]: r["id"] for r in group})
     for key, client in zip(sorted(site["iam"]["clients"]), model["clients"]):
         ids["client/" + key] = client["id"]
+        if client["serviceAccountsEnabled"]:
+            ids["service/" + key] = next(u["id"] for u in model["users"]
+                                         if u["serviceAccountClientId"] == client["clientId"])
         ids.update({"mapper/" + key + "/" + m["name"]: m["id"] for m in client["protocolMappers"]})
     config["ids"] = ids
 
@@ -155,6 +158,39 @@ class Conformance(unittest.TestCase):
             with self.subTest(fault=fault), self.assertRaisesRegex(ValueError, "IAM_" + code):
                 self.sample(first if self.p.revoked else None)
 
+    def test_every_subject_mandate_tenant_in_both_phases(self):
+        first = self.sample()
+        users = [user for case in self.cases.values() for user in case["users"]]
+        tenants = {case["tenant"] for case in self.cases.values()}
+        for active in (None, first):
+            self.p.revoked = bool(active)
+            for cases in (self.cases, dict(reversed(self.cases.items()))):
+                with patch.object(self.p, "permits", wraps=self.p.permits) as decisions:
+                    suite.sample(self.p, self.iam, cases, active=active)
+                expected = {(self.p.bearer(u["tokenRef"]), other["mandate"], tenant, permission)
+                            for key, case in cases.items() for u in case["users"] for other in users
+                            for tenant in tenants for permission in [*self.iam["clients"][key]["scopes"], case["denied"]]}
+                self.assertEqual(len(decisions.call_args_list), len(expected))
+                self.assertEqual({call.args for call in decisions.call_args_list}, expected)
+
+    def test_same_index_foreign_grant_is_denied(self):
+        first = self.sample()
+        peer = self.cases["peer"]
+        permits = self.p.permits
+
+        def faulty(token, mandate, tenant, permission):
+            _, index, user = self.p.docs[token]
+            if (user == self.cases["mcp"]["users"][index] and tenant == peer["tenant"]
+                    and mandate == peer["users"][index]["mandate"]):
+                return True
+            return permits(token, mandate, tenant, permission)
+
+        with patch.object(self.p, "permits", faulty):
+            for active in (None, first):
+                self.p.revoked = bool(active)
+                with self.subTest(revoked=bool(active)), self.assertRaisesRegex(ValueError, "IAM_MANDATE_SWAP"):
+                    self.sample(active)
+
     def test_interface_uses_verified_https_and_no_write(self):
         self.iam["kind"] = "existing-iam"
         existing_ids(self.site, self.config)
@@ -215,7 +251,7 @@ class Admin(unittest.TestCase):
             path = prefix + "/clients/" + client["id"]
             self.rows[path] = dict(client, protocolMappers=list(reversed(client["protocolMappers"])))
             if client["serviceAccountsEnabled"]:
-                uid = str(UUID(sha("service")[:32]))
+                uid = model["users"][0]["id"]
                 self.rows[path + "/service-account-user"] = dict(model["users"][0], id=uid)
                 self.rows[prefix + "/users/" + uid + "/role-mappings/realm/composite"] = model["roles"]["realm"]
 
@@ -229,6 +265,17 @@ class Admin(unittest.TestCase):
                 self.adapter.inventory()
             self.rows[""] = []
             self.assertEqual(self.adapter.inventory(), {})
+
+    def test_replaced_service_account_with_same_roles(self):
+        self.populate()
+        path = next(k for k in self.rows if k.endswith("/service-account-user"))
+        user = self.rows[path]
+        roles = next(k for k in self.rows if "/users/" in k)
+        replacement = str(UUID(int=92))
+        self.rows[roles.replace(user["id"], replacement)] = self.rows[roles]
+        user["id"] = replacement
+        with patch.object(self.adapter, "request", self.read), self.assertRaisesRegex(ValueError, "IAM_SERVICE_ACCOUNT"):
+            self.adapter.inventory()
 
     def test_single_import_after_guard(self):
         wire = Mock()

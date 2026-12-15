@@ -127,9 +127,12 @@ def desired(site, ci, host):
 
     for key in servers:
         connect("", key)
+    issuer = networks.iam_listener(site)
     for client, mod in sorted(active.items()):
         if mod["hostId"] != host:
             continue
+        if issuer and "clientId" in mod:
+            connect(client, issuer)
         for role, key in mod["endpointIds"].items():
             if role != "listen":
                 connect(client, key, role == "staging")
@@ -373,7 +376,7 @@ def published_mounts(site, net, spec, base):
     return allowed
 
 
-def network_proof(root, journal, pins, spec, adapter, used, bind_root, readonly):
+def network_proof(root, journal, pins, spec, adapter, used, bind_root, readonly, *, project=None):
     """Replay 10's journal. Services may now occupy their planned ports."""
     results = sorted(journal.glob("site-networks-*.result.json"))
     require(results, SCOPE)
@@ -385,6 +388,8 @@ def network_proof(root, journal, pins, spec, adapter, used, bind_root, readonly)
     _, ready = networks.history(root, journal, pins, spec, state, used, None)
     promotion.matches(ready, closed, SCOPE)
     live, observed = adapter.inventory(), {}
+    if project:
+        project(adapter, live, digest(closed))
     tree = networks.resolved(bind_root, policy=CUSTODY)
     tree_id = adapter.source_identity(tree)
     require(tree_id is not None, CUSTODY)
@@ -430,9 +435,19 @@ def authorize(inst, args, source, cfg):
     for key, pair in policy["owners"].items():
         spec["servers"][key]["owner"] = pair
     readonly = published_mounts(site, net, spec, root / "pki")
+
+    def project(adapter, live, proof):
+        if not (any(journal.glob("site-postgresql-*")) or
+                any(inst.ROOT.parent.glob(inst.ROOT.name + "-site-postgresql-*"))):
+            return
+        owner = types.ModuleType("a2_site_postgres")
+        owner.pki = types.SimpleNamespace(**globals())
+        exec(compile(bootstrap.pinned_blob(cfg, "site_postgres"), "site_postgres.py", "exec"), vars(owner))
+        owner.project_installed(inst.ROOT, journal, cfg, site, net, policy, adapter, live, proof, used)
+
     try:
         proof, engine = network_proof(inst.ROOT, journal, pins, net, networks.Linux(path), used,
-                                      policy["bindRoot"], readonly)
+                                      policy["bindRoot"], readonly, project=project)
     except bootstrap.Invalid:
         raise
     except Exception:

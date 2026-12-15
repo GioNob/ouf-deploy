@@ -26,8 +26,8 @@ def representation(site, bindings):
 
     def identity(kind, *keys):
         key = "/".join((kind, *keys))
-        value = str(uuid5(namespace, key)) if managed else ids[key]
-        check(str(UUID(value)) == value and value not in seen.values(), "IAM_IDENTITY")
+        value = str(uuid5(namespace, key)) if managed else ids.get(key)
+        check(isinstance(value, str) and str(UUID(value)) == value and value not in seen.values(), "IAM_IDENTITY")
         seen[key] = value
         return value
 
@@ -73,7 +73,7 @@ def representation(site, bindings):
                "defaultClientScopes": sorted(client["scopes"]), "optionalClientScopes": [], "protocolMappers": mappers}
         clients.append(row)
         if service:
-            users.append({"serviceAccountClientId": row["clientId"], "enabled": True,
+            users.append({"id": identity("service", key), "serviceAccountClientId": row["clientId"], "enabled": True,
                           "username": "service-account-" + row["clientId"], "realmRoles": sorted(assigned)})
     realm = {"id": identity("realm"), "realm": name, "enabled": True, "sslRequired": "all",
              "clientScopes": list(scopes.values()), "roles": {"realm": list(roles.values())},
@@ -207,9 +207,8 @@ class Keycloak:
                 compare(mappers.get(mapper["id"], {}), mapper, "IAM_MAPPER")
             if name in users:
                 account = read(path + "/service-account-user")
-                check(account["enabled"] is True and account["serviceAccountClientId"] == name,
-                      "IAM_SERVICE_ACCOUNT")
-                uid = str(UUID(account["id"]))
+                compare(account, users[name], "IAM_SERVICE_ACCOUNT", ("realmRoles",))
+                uid = users[name]["id"]
                 assigned = read("/users/" + uid + "/role-mappings/realm/composite")
                 roles = indexed(realm["roles"]["realm"], "name")
                 expected = sorted((k, roles[k]["id"]) for k in users[name]["realmRoles"])

@@ -114,9 +114,28 @@ def dependencies(inst, cfg):
                 sys.modules[key] = old
 
 
+def iam_listener(site):
+    """Only a declared HTTPS listener at the exact issuer origin is a site peer."""
+    iam = site["iam"]
+    issuer = urlsplit(iam["issuer"])
+    origin = "https://" + issuer.netloc
+    listeners = [key for key, ep in site["endpoints"].items()
+                 if "listenPort" in ep and ep["internalOrigin"] == origin]
+    if not listeners:
+        return None
+    require(len(listeners) == 1, "FLOW_DESTINATION", "$.iam.issuer")
+    key, = listeners
+    ep = site["endpoints"][key]
+    require(issuer.scheme == "https" and issuer.hostname == ep["tlsName"]
+            and ep["listenPort"] == (issuer.port or 443)
+            and ep["caRef"] == iam["caRef"] == site["pki"]["caRef"], "FLOW_DESTINATION", "$.iam.issuer")
+    return key
+
+
 def source_networks(site, manifest, local, key):
     """Include indirect references used by the profile's route validator."""
     networks = set()
+    listener = iam_listener(site)
     for instance, mod in local.items():
         refs = {ref for role, ref in mod["endpointIds"].items() if role != "listen"}
         for field, kind in (("databaseId", "databases"), ("s3Id", "s3")):
@@ -125,7 +144,7 @@ def source_networks(site, manifest, local, key):
         if mod["module"] == "gateway":
             refs.update(site["modules"][service]["endpointIds"]["listen"]
                         for service in manifest["gateways"][instance]["services"].values())
-        if key in refs:
+        if key in refs or (key == listener and mod["enabled"] and mod.get("clientId") in site["iam"]["clients"]):
             networks.update(mod["networkIds"])
     require(networks, "FLOW_SOURCE", "$.networks.*.flows")
     return sorted(networks)
@@ -205,6 +224,9 @@ def desired(site, manifest, host):
         for instance, ip in net["allocations"].items():
             bindings.setdefault(instance, {})[name] = {
                 "ipv4": ip, "aliases": sorted(net["aliases"].get(instance, []))}
+    listener = iam_listener(site)
+    if listener and endpoints[listener]["hostId"] != host and any("clientId" in mod for mod in local.values()):
+        require(listener in peers, "MISSING_FLOW", "$.networks.*.flows")
     for key, vol in sorted(site["storage"]["volumes"].items()):
         if vol["hostId"] != host:
             continue

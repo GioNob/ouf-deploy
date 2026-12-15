@@ -99,12 +99,16 @@ def desired(site, host, policy):
         databases = site["storage"]["databases"]
         db = databases[db_id]
         peer = site["endpoints"][db["endpointId"]]
+        roles = ("ownerRole", "migrationRole", "appRole")
+        secrets = ("migrationSecretRef", "secretRef")
         require(all(m.get("databaseId") != db_id for m in site["modules"].values())
-                and all(db["name"] != row["name"] and db["appRole"] != row["appRole"] and
-                        db["secretRef"] != row["secretRef"] for k, row in databases.items() if k != db_id)
-                and db["secretRef"] not in refs and peer["caRef"] == iam["caRef"]
+                and all(len({db[k] for k in group}) == len(group) for group in (roles, secrets))
+                and all(db["name"] != row["name"] and
+                        all({db[k] for k in group}.isdisjoint(row[k] for k in group) for group in (roles, secrets))
+                        for key, row in databases.items() if key != db_id)
+                and all(db[k] not in refs for k in secrets) and peer["caRef"] == iam["caRef"]
                 and peer["internalOrigin"] == f"postgresql://{peer['tlsName']}:{peer['listenPort']}"
-                and all(re.fullmatch("[a-z_][a-z0-9_]{0,62}", db[k]) for k in ("name", "schema", "appRole"))
+                and all(re.fullmatch("[a-z_][a-z0-9_]{0,62}", db[k]) for k in ("name", "schema", *roles))
                 and (peer["hostId"] == host or any(
                     n["hostId"] == peer["hostId"] and {"fromHostId": host, "endpointId": db["endpointId"],
                     "protocol": "postgresql"} in n["flows"] for n in site["networks"].values())), DB)
@@ -126,13 +130,14 @@ def service_bytes(server, pair, credential, owner):
     require(all(re.fullmatch(r"[/A-Za-z0-9_.-]+", str(path)) for path in (pair, credential))
             and all(n > 0 for n in owner) and re.fullmatch("[A-Za-z0-9.-]+", peer["tlsName"]), CUSTODY)
     url = f"jdbc:{peer['internalOrigin']}/{db['name']}?sslmode=verify-full&sslrootcert=%d/ca.pem"
+    url += f"&localSocketAddress={ip_address(ep['listenAddress'])}"
     return ("\n".join([
         "[Service]", "Type=exec", f"User={owner[0]}", f"Group={owner[1]}", "Restart=no",
         "NoNewPrivileges=yes", "PrivateTmp=yes", "UMask=0077",
         *(f"LoadCredential={name}:{pair}/{name}" for name in ("ca.pem", "server.key", "server.pem")),
         f"LoadCredential=private.conf:{credential}",
         f"ExecStart={server['binary']} --config-file=%d/private.conf start --optimized --db=postgres "
-        f"--db-url={url} --db-username={db['appRole']} --db-schema={db['schema']} "
+        f"--db-url={url} --db-username={db['migrationRole']} --db-schema={db['schema']} "
         f"--hostname={ep['internalOrigin']} --http-enabled=false --http-host={ep['listenAddress']} "
         f"--https-port={ep['listenPort']} --https-certificate-file=%d/server.pem "
         "--https-certificate-key-file=%d/server.key", ""])).encode()
@@ -162,7 +167,7 @@ class Local:
             bootstrap.root_tree(file)
             require(file.is_file(), CUSTODY)
         pair = pki.folder(Path(self.grant["bindRoot"]) / "pki", "server", key)
-        password = self.journal / ("a2-iam-db-" + digest(row["database"]["secretRef"]))
+        password = self.journal / ("a2-iam-db-" + digest(row["database"]["migrationSecretRef"]))
         pki.metadata(password, 0o600)
         require(re.fullmatch(rb"db-password=[A-Za-z0-9_~-]+\n?", password.read_bytes()), CUSTODY)
         expected = service_bytes(row, pair, password, self.grant["owners"][key])
@@ -203,7 +208,7 @@ def credential_bindings(journal, spec):
     """Pin the private objects used for provisioning without exporting secret bytes."""
     refs = sorted(c["secretRef"] for c in spec["iam"]["clients"].values() if "secretRef" in c)
     files = [journal / ("a2-iam-key-" + digest(ref)) for ref in refs]
-    files.append(journal / ("a2-iam-db-" + digest(spec["server"]["database"]["secretRef"])))
+    files.append(journal / ("a2-iam-db-" + digest(spec["server"]["database"]["migrationSecretRef"])))
     return digest([[pki.metadata(path, 0o600), bootstrap.sha(path.read_bytes())] for path in files])
 
 
@@ -228,6 +233,15 @@ def authority(journal, cfg, site, seed, installed, used):
         subject = {"kind": "database", "resourceId": server["databaseId"], "hostId": server["peer"]["hostId"]}
         fact = promotion.observation(journal, cfg, site, subject)
         promotion.verify_readback(journal, "database-check", subject, fact)
+        if subject["hostId"] == host:
+            # PKI has just replayed this producer against the live Engine.
+            results = sorted(journal.glob("site-postgresql-*.result.json"))
+            require(results, DB)
+            producer = promotion.record(results[-1], DB)
+            key = server["databaseId"]
+            require(producer["status"] == "READY" and key in producer["readbacks"]
+                    and digest(producer["readbacks"][key]) == fact["receiptSha256"]
+                    and producer["resources"]["catalog"]["databases"][key]["instanceId"] == server["endpointId"], DB)
         expected["databaseProofSha256"] = digest(fact)
         used.add((fact["runId"], fact["runAttempt"], fact["jobId"]))
     matches(policy, expected, promotion.MANDATE)
@@ -286,10 +300,8 @@ def reviewed(journal, plan, used):
 
 def validate_realm(spec, row, origin):
     realm = spec["realm"]
-    services = row["services"]
-    require(services.keys() == {c["id"] for c in realm["clients"] if c["serviceAccountsEnabled"]}
-            and len(set(services.values())) == len(services)
-            and all(re.fullmatch("[a-f0-9-]{36}", uid) for uid in services.values()), DRIFT)
+    accounts = {user["serviceAccountClientId"]: user["id"] for user in realm["users"]}
+    services = {c["id"]: accounts[c["clientId"]] for c in realm["clients"] if c["serviceAccountsEnabled"]}
     matches(row, {"id": realm["id"], "planSha256": origin, "configurationSha256": digest(realm),
                   "services": services}, DRIFT)
 
@@ -384,22 +396,23 @@ def history(root, journal, pins, spec, used):
         started = bootstrap.utc_timestamp(intent["startedAt"])
         result = take(end) if end in pending else None
         uncertain = result is None or result["status"] == "UNCERTAIN"
+        observed = before
         if result is not None:
             matches(take(seal), bootstrap.closure(attempt, digest(result)), RECONCILE)
             elapsed, finish = result["durationMs"], result["finishedAt"]
             require(type(elapsed) is int and elapsed >= 0 and bootstrap.utc_timestamp(finish) >= started, RECONCILE)
             observed = result["resources"]
-            if uncertain or plan["effect"] != "ABSENT":
+            if plan["effect"] != "ABSENT":
                 matches(observed, before, DRIFT)
-            if not uncertain:
+            if not uncertain or canonical(observed) != canonical(before):
                 transition(spec, state, observed, action, plan.get("resume_plan", plan["planSha256"]))
             matches(result, receipt(intent, observed, finish, elapsed, uncertain), RECONCILE)
             previous = digest(result)
         if uncertain:
             recovery = {"resume_plan": plan.get("resume_plan", plan["planSha256"]),
                         "previousIntentSha256": digest(intent)}
-            if plan["effect"] == "CONFIRMED":
-                recovery["confirmedSha256"] = digest(before)
+            if plan["effect"] == "CONFIRMED" or canonical(observed) != canonical(before):
+                recovery["confirmedSha256"] = digest(observed)
         else:
             state, last, recovery = observed, result, {}
             index += 1
@@ -474,6 +487,7 @@ def execute(inst, args, source, cfg, book):
         matches(reviewed(journal, plan, used), review, REVIEW)
         recheck()
 
+    observed = before
     try:
         origin = plan.get("resume_plan", plan["planSha256"])
         if plan["effect"] == "ABSENT":
@@ -484,14 +498,15 @@ def execute(inst, args, source, cfg, book):
                 guard()
 
             runtime.mutate(action, origin, before_write)
-        observed = observe(runtime, spec, prior, action)
-        transition(spec, prior, observed, action, origin)
+        candidate = observe(runtime, spec, prior, action)
+        transition(spec, prior, candidate, action, origin)
         if plan["effect"] != "ABSENT":
-            matches(observed, before, DRIFT)
+            matches(candidate, before, DRIFT)
+        observed = candidate
         guard()
         uncertain = False
     except Exception:
-        uncertain, observed = True, before
+        uncertain = True
     finished = datetime.now(timezone.utc)
     require(finished >= started, RECONCILE)
     result = receipt(intent, observed, finished.isoformat(), (time.monotonic_ns() - tick) // 1_000_000, uncertain)
@@ -525,6 +540,9 @@ def run(inst, args, source, cfg):
 
     try:
         load(blob)
+    except Exception:
+        raise bootstrap.Invalid(SCOPE, FIELD) from None
+    try:
         with networks.dependencies(inst, cfg), pki.renewal(
                 inst.REPO / "tools/cert_autorenew", lambda name: blob("cert_autorenew/" + name)) as book:
             result = execute(inst, args, source, cfg, book)

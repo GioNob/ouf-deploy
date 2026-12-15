@@ -1739,3 +1739,12 @@ Riprodotti su `3d764f05` i cinque rilievi con prove locali. A2 verifica
 unità e mount sullo stesso inventario e richiede una nuova review per
 riprendere un intento. Le prove coprono anche i listener MCP riservati,
 le riscritture di rotta e i campi CI estranei. Nessun intervento sul sito.
+
+## 15 dicembre 2026 · Sprint 04 · Task 14 · IAM di sito
+
+Riprodotti offline i sette rilievi della review su `728c9e9e`. Le prove
+coprono la catena locale PostgreSQL–PKI–IAM, le reti di tutti gli host
+C7, gli scambi di mandato prima e dopo la revoca, l'identità degli account,
+la ripresa dopo una revoca del mandato e il caricamento isolato.
+La [procedura](OUF_SITE_IAM.md) distingue prove simulate e qualifica
+su banco ancora aperta. Nessuna operazione sul sito.

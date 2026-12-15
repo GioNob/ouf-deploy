@@ -2,16 +2,18 @@
 from copy import deepcopy
 from ipaddress import ip_network
 import json
-from pathlib import Path
-from types import SimpleNamespace
+from pathlib import Path, PurePosixPath
+from types import ModuleType, SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 from uuid import UUID
 
 import test_site_pki as prior
-from site_profile_fixture import _database, sha, v2, v3
+import test_site_postgres as postgres
+from site_profile_fixture import _database, approved, sha, v2, v3
 from test_iam_conformance import bindings, existing_ids, Probe
 from tools.privileged_executor import site_iam as iam, site_ingress as ingress
+from tools.privileged_executor import site_postgres as pg
 
 
 def provision(site):
@@ -51,8 +53,9 @@ class Runtime:
 
     def imported(self, origin):
         model = self.spec["realm"]
+        accounts = {u["serviceAccountClientId"]: u["id"] for u in model["users"]}
         return {"id": model["id"], "configurationSha256": sha(model), "planSha256": origin,
-                "services": {c["id"]: str(UUID(sha(c["id"])[:32])) for c in model["clients"]
+                "services": {c["id"]: accounts[c["clientId"]] for c in model["clients"]
                              if c["serviceAccountsEnabled"]}}
 
     def inventory(self):
@@ -80,6 +83,8 @@ class Runtime:
 class Governed(unittest.TestCase):
     def prepare(self, site):
         config = provision(site)
+        if "data" in site["endpoints"] and "server" in config:
+            site["storage"]["databases"]["auth"]["endpointId"] = "data"
         fixture = prior.Governed()
         self.addCleanup(fixture.doCleanups)
         with patch.object(prior.prior, "v2", return_value=site):
@@ -93,6 +98,7 @@ class Governed(unittest.TestCase):
         base.write(fixture.mandate.name, policy)
         fixture.step("issue")
         last = fixture.step("install")
+        local = self.install_database(fixture, last, config) if "cluster" in site["storage"]["volumes"] else None
         extra = {}
         if "server" in config:
             for client in site["iam"]["clients"].values():
@@ -100,13 +106,14 @@ class Governed(unittest.TestCase):
                 path.write_bytes(b"synthetic-client")
                 path.chmod(0o600)
             db = site["storage"]["databases"]["auth"]
-            self.db_password = self.journal / ("a2-iam-db-" + sha(db["secretRef"]))
+            self.db_password = self.journal / ("a2-iam-db-" + sha(db["migrationSecretRef"]))
             self.db_password.write_bytes(b"db-password=synthetic")
             self.db_password.chmod(0o600)
-            host = site["endpoints"]["db"]["hostId"]
+            host = site["endpoints"][db["endpointId"]]["hostId"]
             subject = {"kind": "database", "resourceId": "auth", "hostId": host}
-            proof = {"contract": "ouf.a2-readback.v1", "operation": "database-check", "native": subject,
-                     "status": "READY", "cid": sha("db"), "frameSha256": sha("frame")}
+            proof = local["readbacks"]["auth"] if local else {
+                "contract": "ouf.a2-readback.v1", "operation": "database-check", "native": subject,
+                "status": "READY", "cid": sha("db"), "frameSha256": sha("frame")}
             base.write("a2-proof-" + sha(proof), proof)
             fact = {"contract": "ouf.a2-observation.v1", **iam.promotion.identity(self.f.cfg, site, host),
                     **subject, "status": "READY", "cid": proof["cid"], "frameSha256": proof["frameSha256"],
@@ -125,6 +132,89 @@ class Governed(unittest.TestCase):
             if namespace["__name__"] == "a2_site_iam":
                 namespace["Local"] = lambda *a: self.runtime
         self.enterContext(patch.object(self.f.inst, "exec", execute))
+
+    def install_database(self, fixture, installed, config):
+        policy = postgres.policy(self.base.site, "data")
+        if "server" in config:
+            policy["infrastructure"] = {"auth": "auth"}
+            policy["schemaCreation"]["auth"] = "prepare"
+        self.base.install_mandate(pg.OP, phase="apply", networksReceiptSha256=sha(fixture.network),
+                                   pkiReceiptSha256=sha(installed), **policy)
+        machine = self.base.machine
+        machine.directories[fixture.bind_root + "/pki"] = {"dev": 7, "ino": 21}
+        double, original = postgres.Double(), self.f.inst.exec
+
+        def execute(source, namespace):
+            original(source, namespace)
+            if namespace["__name__"] == "a2_site_postgres":
+                def local(journal, spec, *args):
+                    double.spec = spec
+                    return double
+                namespace["Local"] = local
+
+        # Use the step-12 catalog double and its real journal, with the three
+        # native mounts and both Engine views from the step-12 frame fixture.
+        with patch.object(self.f.inst, "exec", execute):
+            plan = self.base.cli(operation=pg.OP)
+            spec = double.spec
+            network = machine.live["networks"][spec["network"]]
+            pair = iam.pki.folder(PurePosixPath(fixture.bind_root) / "pki", "server", spec["endpointId"])
+            request = pg.frame(spec, pair, network["Id"])
+            engine = postgres.Engine()
+            with patch.object(postgres, "compile_site", return_value=spec), patch.object(pg, "frame", return_value=request):
+                engine.setUp()
+            engine.endpoint["NetworkID"] = network["Id"]
+            engine.live["networks"][spec["network"]]["Id"] = network["Id"]
+            facts = engine.observe()
+            double.cid = facts["cid"]
+            machine.engine = engine.adapter.engine
+            self.native = engine.native
+
+            def observe(live, done):
+                pg.require(list(done) == double.done, pg.DRIFT)
+                return facts if done else {}
+            double.engine = observe
+            for index, action in enumerate(pg.actions(spec), 1):
+                if index > 1:
+                    plan = self.base.cli(operation=pg.OP)
+                self.assertEqual(plan["action"], action)
+                self.f.approve(plan, contract=pg.REVIEW_CONTRACT, jobId=120 + index)
+                result = self.base.cli(plan, pg.OP)
+        self.assertEqual(result["status"], "READY")
+        machine.live["containers"].extend(engine.live["containers"])
+        network["Containers"].update(engine.live["networks"][spec["network"]]["Containers"])
+        return result
+
+    def test_local_producer_mounts_and_native_database_proof(self):
+        self.prepare(postgres.split_site())
+        self.assertEqual(self.cli()["action"], "start")
+        with patch.dict(self.native["Mounts"][1], RW=True), self.assertRaisesRegex(ValueError, pg.CUSTODY):
+            self.cli()
+        with patch.dict(self.native["Config"], Env=["foreign"]), self.assertRaisesRegex(ValueError, pg.DRIFT):
+            self.cli()
+        with patch.dict(self.native, Id=sha("foreign")), self.assertRaisesRegex(ValueError, pg.DRIFT):
+            self.cli()
+        fact = json.loads(self.db.read_bytes())
+        other = {"contract": "ouf.a2-readback.v1", "operation": "database-check", "status": "READY",
+                 "native": {"kind": "database", "resourceId": "auth", "hostId": "core"},
+                 "cid": sha("foreign"), "frameSha256": fact["frameSha256"]}
+        self.base.write("a2-proof-" + sha(other), other)
+        self.base.write(self.db.name, dict(fact, receiptSha256=sha(other), cid=other["cid"]))
+        with self.assertRaisesRegex(ValueError, iam.DB):
+            self.cli()
+        self.base.write(self.db.name, fact)
+        self.assertEqual(self.step("start")["status"], "ISOLATED")
+
+    def test_existing_iam_with_local_producer_requires_sealed_postgres(self):
+        site = postgres.split_site()
+        site["iam"]["kind"] = "existing-iam"
+        self.prepare(site)
+        self.assertEqual(self.cli()["action"], "active")
+        seal = sorted(self.f.inst.ROOT.parent.glob("*-site-postgresql-*.closed.json"))[-1]
+        seal.write_bytes(b"{}")
+        with self.assertRaisesRegex(ValueError, pg.RECONCILE):
+            self.cli()
+        self.assertEqual(self.runtime.actions, [])
 
     def cli(self, plan=None, resume=None):
         return self.base.cli(plan, iam.OP, resume=resume)
@@ -257,6 +347,32 @@ class Governed(unittest.TestCase):
         self.finish()
         self.assertEqual(self.runtime.actions, ["start", "create"])
 
+    def test_revoked_after_verified_import_never_recreates_realm(self):
+        self.prepare(v2(True))
+        self.step("start")
+        plan = self.cli()
+        self.approve(plan)
+        inventory = self.runtime.inventory
+
+        def revoke_after_import():
+            observed = inventory()
+            if observed:
+                self.base.write(self.path.name, dict(self.policy, decision="DENIED"))
+            return observed
+
+        with patch.object(self.runtime.provider, "inventory", revoke_after_import), self.assertRaisesRegex(
+                ValueError, iam.RECONCILE):
+            self.cli(plan)
+        result = json.loads(iam.paths(self.f.inst.ROOT, self.journal, plan["attempt"])[1].read_bytes())
+        self.assertEqual(result["status"], "UNCERTAIN")
+        self.assertEqual(result["resources"], dict(plan["before"], realm=inventory()))
+        self.base.write(self.path.name, self.policy)
+        resume = plan["planSha256"]
+        with patch.dict(self.runtime.realm, clear=True), self.assertRaisesRegex(ValueError, iam.RECONCILE):
+            self.cli(resume=resume)
+        self.assertEqual(self.step("create", resume)["effect"], "CONFIRMED")
+        self.assertEqual(self.runtime.actions, ["start", "create"])
+
     def test_review_drift_db_and_revocation_during_probe(self):
         self.prepare(v2(True))
         plan = self.cli()
@@ -307,7 +423,107 @@ class Projection(unittest.TestCase):
                 self.assertEqual("server" in spec, site["iam"]["kind"] == "keycloak-ouf")
                 if "server" in spec:
                     self.assertEqual(spec["server"]["peer"], site["endpoints"]["db"])
-                self.assertEqual(prior.compile_site(site)["caRef"], site["iam"]["caRef"])
+                for host in site["hosts"]:
+                    net, certs = iam.pki.desired(site, approved(site), host)
+                    self.assertEqual(certs["caRef"], site["iam"]["caRef"])
+                    if "server" in spec and host == site["modules"]["mcp"]["hostId"] != "core":
+                        self.assertEqual(net["peers"]["auth"]["sources"], site["modules"]["mcp"]["networkIds"])
+                        self.assertIn("auth", certs["peers"])
+
+    def test_remote_iam_requires_exact_listener_flow_and_enabled_client(self):
+        site = v2()
+        provision(site)
+        ep = site["endpoints"]["auth"]
+        manifest = approved(site)
+        mod = site["modules"]["mcp"]
+        for change in ({"enabled": False}, {"clientId": "unknown"}):
+            with patch.dict(mod, change), self.assertRaisesRegex(ValueError, "FLOW_SOURCE"):
+                iam.networks.source_networks(site, manifest, {"mcp": mod}, "auth")
+        with patch.dict(ep, caRef="ref:wrong"), self.assertRaises(ValueError):
+            iam.pki.desired(site, manifest, "edge")
+        with patch.dict(ep, internalOrigin="https://other.invalid"), self.assertRaises(ValueError):
+            iam.pki.desired(site, manifest, "edge")
+        flows = site["networks"]["net-2-core"]["flows"]
+        flows.remove({"fromHostId": "edge", "endpointId": "auth", "protocol": "https"})
+        with self.assertRaisesRegex(ValueError, "MISSING_FLOW"):
+            iam.pki.desired(site, manifest, "edge")
+
+    def test_service_identity_in_first_reconciliation(self):
+        for site in v3():
+            config = provision(site)
+            spec = iam.desired(site, "core", {"bindings": config})
+            origin = sha("origin") if "server" in spec else "external"
+            row = Runtime(spec).imported(origin)
+            row["services"][next(iter(row["services"]))] = str(UUID(int=46))
+            with self.assertRaisesRegex(ValueError, iam.DRIFT):
+                iam.validate_realm(spec, row, origin)
+
+    def test_infrastructure_database_and_delegated_proof(self):
+        for site in v3():
+            postgres.profile(site)
+            config = provision(site)
+            manifest = approved(site)
+            for host in site["hosts"]:
+                net, _ = iam.pki.desired(site, manifest, host)
+                if host != site["endpoints"]["db"]["hostId"]:
+                    continue
+                policy = postgres.policy(site)
+                if "server" not in config:
+                    self.assertEqual(len(pg.desired(site, net, host, policy)["databases"]), 5)
+                    continue
+                policy.update(infrastructure={"auth": "auth"})
+                policy["schemaCreation"]["auth"] = "prepare"
+                spec = pg.desired(site, net, host, policy)
+                row = spec["databases"]["auth"]
+                self.assertEqual(row["clientHostId"], "core")
+                self.assertIn(f'AUTHORIZATION "{row["migrationRole"]}"', pg.prepare_sql(spec, row))
+                address = site["endpoints"]["auth"]["listenAddress"]
+                self.assertIn(f'hostssl "{row["name"]}" "{row["migrationRole"]}" {address}/32 scram-sha-256',
+                              pg.hba(spec))
+                double = postgres.Double()
+                double.spec, double.done = spec, pg.actions(spec)
+                catalog, probes = pg.sql_facts(spec, double, double.done)
+                pg.check_probes(spec, probes)
+                self.assertEqual(catalog["databases"]["auth"]["schemaOwner"], row["migrationRole"])
+                server = iam.desired(site, "core", {"bindings": config})["server"]
+                unit = iam.service_bytes(server, "/pair", "/secret", (1, 2)).decode()
+                self.assertIn("--db-username=" + row["migrationRole"], unit)
+                self.assertIn("sslmode=verify-full", unit)
+                self.assertNotIn(row["appRole"], unit)
+
+    def test_infrastructure_requires_distinct_profile_objects_roles_and_grant(self):
+        site = postgres.profile(v2(True))
+        config = provision(site)
+        databases = site["storage"]["databases"]
+        databases["directory"] = db = databases.pop("auth")
+        config["server"]["databaseId"] = "directory"
+        policy = postgres.policy(site)
+        policy["schemaCreation"]["directory"] = "prepare"
+        net, _ = iam.pki.desired(site, approved(site), "store")
+
+        def compile_database():
+            return pg.desired(site, net, "store", policy)
+
+        with self.assertRaisesRegex(ValueError, pg.SCOPE):
+            compile_database()
+        policy["infrastructure"] = {"directory": "auth"}
+        self.assertIn("directory", compile_database()["databases"])
+        for change in ({"migrationRole": db["appRole"]}, {"migrationRole": "migration_mcp"},
+                       {"migrationSecretRef": db["secretRef"]}, {"migrationSecretRef": "ref:db/udp"}):
+            with patch.dict(db, change), self.assertRaises(ValueError):
+                compile_database()
+            with patch.dict(db, change), self.assertRaisesRegex(ValueError, iam.DB):
+                iam.desired(site, "core", {"bindings": config})
+        for change in ({"schema": "public"}, {"schema": "pg_catalog"}, {"schema": "a;b"},
+                       {"extensions": ["pgcrypto"]}):
+            with patch.dict(db, change), self.assertRaises(ValueError):
+                compile_database()
+        for change in ({"mcp": "auth"}, {"directory": "gateway"}, {"directory": "undeclared"}):
+            with patch.dict(policy["infrastructure"], change), self.assertRaisesRegex(ValueError, pg.SCOPE):
+                compile_database()
+        site["networks"]["net-3-store"]["flows"].clear()
+        with self.assertRaisesRegex(ValueError, pg.SCOPE):
+            compile_database()
 
     def test_existing_explicit_provider_and_realm_without_issuer_inference(self):
         site = v2()
@@ -348,7 +564,7 @@ class NativeBoundary(unittest.TestCase):
                 "NeedDaemonReload": "no", "InvocationID": "", "Job": "", "Result": "success",
                 "ExecMainStartTimestampMonotonic": "0"}
         pair = iam.pki.folder(Path(grant["bindRoot"]) / "pki", "server", "auth")
-        password = journal / ("a2-iam-db-" + sha(server["database"]["secretRef"]))
+        password = journal / ("a2-iam-db-" + sha(server["database"]["migrationSecretRef"]))
         server["binarySha256"] = iam.bootstrap.sha(b"binary")
         events = []
 
@@ -398,9 +614,13 @@ class NativeBoundary(unittest.TestCase):
 
     def test_isolated_errors_do_not_include_raw_input(self):
         cfg = {"deployCommit": "a" * 40}
+        isolated = ModuleType("a2_site_iam")
+        isolated.pki = iam.pki
+        exec(compile(Path(iam.__file__).read_bytes(), iam.__file__, "exec"), vars(isolated))
+        self.assertNotIn("suite", vars(isolated))
         with patch.object(iam.subprocess, "check_output", side_effect=OSError("private-canary")), \
-                self.assertRaisesRegex(ValueError, iam.SCOPE):
-            iam.run(SimpleNamespace(REPO=Path(".")), None, b"", cfg)
+                self.assertRaisesRegex(ValueError, "^" + iam.SCOPE + "$"):
+            isolated.run(SimpleNamespace(REPO=Path(".")), None, b"", cfg)
 
 
 
