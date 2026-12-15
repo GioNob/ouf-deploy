@@ -14,7 +14,8 @@ from runbooks import Books, SUCCESS, origin_preflight, quota_transition, stop, s
 from semantic import (Engine, allocated_profile, backend_endpoint, check_compatibility, configuration,
                       dns_owners, installation_dns, never_started, original_networking, prepare,
                       profile_template, review_batch_enabled, row_model, row_projection, signal_once)
-from semantic_t2_install_books import ROW_SITE, ROW_DRIFT, V33, predecessor_migrations, row_candidate, row_environment, row_origin
+from semantic_t2_install_books import (ROW_SITE, ROW_DRIFT, STEP_B, V33, predecessor_migrations,
+                                       row_candidate, row_environment, row_origin)
 from semantic_identity_v25 import semantic_configuration, semantic_observe, semantic_profile
 import store
 import semantic_database as database
@@ -24,6 +25,20 @@ import semantic_discovery_drain as discovery
 
 INGRESS_PAUSE = 2.0
 D107_QUOTA_ROOT = Path("/etc/ouf/deploy-snapshots/semantic-provider-quota-d107")
+
+
+def return_upgrade_book(cfg, origin, frame, authorization, *, guard=None):
+    if frame.get("rowModel", {}).get("roles") != STEP_B:
+        return Books(cfg, origin, guard=guard)
+
+    # Scope the extra binding to the interrupted forward upgrade only. A
+    # normal upgrade (including a resumed forward) still needs all materials.
+    class ReconcileUpgrade(Books):
+        def invoke(self, path, argv, env, approved, **kwargs):
+            env["OUF_R3_T2_RETURN_AUTHORIZATION_SHA256"] = authorization
+            return super().invoke(path, argv, env, approved, **kwargs)
+
+    return ReconcileUpgrade(cfg, origin, guard=guard)
 
 
 def until(fn, seconds, code, pause=.25):
@@ -204,6 +219,7 @@ class Cutover:
             save(self.path / "semantic-dns-before-create", {"parent": digest(plan), **proof})
         if "rowModel" in plan:
             verify_row_request(self, plan)
+            discovery.verify_target_materials(plan)
         return journal.effect("create", {"request": digest(plan["request"]), "parent": digest(plan)},
                               lambda: self.engine.create(self.name, plan["request"], plan["target"]["image"]))
 
@@ -889,9 +905,12 @@ class Cutover:
                 self.book_result(origin, "upgrade", claim)
             elif not (origin / "upgrade.receipt").exists():
                 issue = self.approved_issue(origin, read(origin / "stage"), version)
-                reconciliation = Books(self.cfg, origin).call("upgrade", version)
+                book = return_upgrade_book(self.cfg, origin, frame, issue["payloadSha256"])
+                reconciliation = book.call("upgrade", version)
                 need(reconciliation["versionBefore"] == source_head and reconciliation["versionAfter"] == version
                      and reconciliation["authorization"]["sha256"] == issue["payloadSha256"]
+                     and (frame.get("rowModel", {}).get("roles") != STEP_B
+                          or reconciliation["compositionInputHashes"] == issue["compositionInputHashes"])
                      and reconciliation["compositionInputHashes"]["semanticProfile"] == digest(frame["previous"]),
                      "RETURN_UPGRADE_DRIFT")
                 installed = source_head
@@ -1066,8 +1085,9 @@ class Cutover:
                 raise
         verify_stopped(self, plan, sup)
         if plan["reconcileUpgrade"]:
-            book = Books(self.cfg, self.issuing_run(self.owner("forward-stage")), guard=self.window_guard)
             upgrade = plan["reconcileUpgrade"]
+            book = return_upgrade_book(self.cfg, self.issuing_run(self.owner("forward-stage")), plan,
+                                       upgrade["authorization"]["sha256"], guard=self.window_guard)
             self.log.effect("reconcile-upgrade", upgrade,
                             lambda: book.call("upgrade", version, upgrade["planSha256"]))
             sup = self.supervisor(version)
@@ -3230,6 +3250,7 @@ def inactive_forward(self):
 
 def semantic_create_options(self, dns):
     return {"worker_enabled": self.next_release, "dns": dns, "mirror": self.cfg.get("semantic", {}).get("ontopia"),
+            "additions": self.cfg.get("semantic", {}).get("additions"),
             "review_batch": review_batch_enabled(self.cfg), "row_model": row_model(self.cfg)}
 
 
@@ -3246,11 +3267,14 @@ def check_row_origin(self, fields, archive, old, predecessor, spec, adopted):
     site = read(store.bound(release["site"]))
     model = site.get("rowModel")
     check_row_transition(self, model, old["Id"], origin, site=site, archive=archive)
-    need(model["sourceSha256"] == semantic_configuration(old), ROW_DRIFT)
-    present = row_environment(old["Config"]["Env"], need, origin=old)[1]
-    need(model["origin"] == origin and model["sourceImage"] == old["Image"]
+    need(model["sourceSha256"] == semantic_configuration(old)
+         and model["origin"] == origin and model["sourceImage"] == old["Image"]
          and cfg["semantic"].get("ontopia") == model.get("ontopia")
-         and model["after"] == row_model(cfg) and model["present"] == present, ROW_DRIFT)
+         and cfg["semantic"].get("additions") == model.get("additions")
+         and model["after"] == row_model(cfg), ROW_DRIFT)
+    present = row_environment(old["Config"]["Env"], need, origin=old, flags=model["after"],
+                              mirror=model.get("ontopia"), additions=model.get("additions"))[1]
+    need(model["present"] == present, ROW_DRIFT)
     row_candidate(model, spec, need)
     row_origin(model, predecessor, spec, need)
     fields.update(rowModel=model, rowSiteSha256=release["site"]["sha256"], predecessorImage=predecessor,
@@ -3325,15 +3349,21 @@ def verify_row_request(self, plan):
     model = plan["rowModel"]
     origin = plan["template"] if self.forward else self.original()["template"]
     need(semantic_configuration(origin) == model["sourceSha256"], ROW_DRIFT)
-    # Both directions copy the signed Docker declarations verbatim. Compare
-    # their JSON types too (in Python, ReadOnly=True compares equal to 1).
-    host = plan["request"].get("HostConfig")
-    need(type(host) is dict, ROW_DRIFT)
-    for field in ("Mounts", "Binds", "VolumesFrom", "Tmpfs"):
-        need(digest(host.get(field)) == digest(origin["HostConfig"].get(field)), ROW_DRIFT)
-    mirror = model.get("ontopia") if self.forward else None
-    expected, _ = row_environment(origin["Config"]["Env"], need, origin=origin, mirror=mirror)
-    need(plan["request"]["Env"] == expected, ROW_DRIFT)
+    request = plan["request"]
+    if self.forward and model.get("roles") == STEP_B:
+        profile = plan["original"]
+        baseline = dict(origin, Image=profile["image"], Name="/" + profile["containerName"])
+        expected, target = prepare(baseline, profile, model["targetImage"], {}, worker_enabled=True,
+                                   dns=installation_dns(self.cfg) if "semanticDns" in plan else None,
+                                   row_model=model["after"], mirror=model["ontopia"], additions=model["additions"])
+        need(digest(request) == digest(expected) and target["configurationSha256"] == model["targetSha256"], ROW_DRIFT)
+    else:
+        row_environment(origin["Config"]["Env"], need, origin=origin,
+                        protected=discovery.source_credentials(model, origin["Config"], origin["Mounts"]))
+        need(request["Env"] == origin["Config"]["Env"]
+             and digest(request.get("HostConfig")) == digest(origin["HostConfig"]), ROW_DRIFT)
+        if model.get("roles") == STEP_B:
+            need(digest(request) == digest(Cutover.return_request(self.original())), ROW_DRIFT)
 
 
 def verify_gate_release(self, plan, deadline, stage):
@@ -3380,6 +3410,8 @@ def public_row_model(model, direction):
     public = {**model, "direction": direction, "role": model["roles"][direction]}
     if "ontopia" in model:
         public["ontopia"] = {"manifestSha256": model["ontopia"]["manifestSha256"]}
+    if "additions" in model:
+        public["additionsSha256"] = digest(public.pop("additions"))
     return public
 
 
@@ -3406,7 +3438,12 @@ def drain_before_stop(self, plan, version, sup):
     check_row_transition(self, plan["rowModel"], plan["old"], version, plan["sequence"])
     verify_row_request(self, plan)
     drain = discovery.Drain(self, plan)
-    discovery.verify_materials(plan, drain.source, self.engine.inspect(plan["source"]), plan["source"])
+    if not self.forward and plan["rowModel"]["roles"] == STEP_B:
+        # B may be unusable. Verify the retained A before stopping B and again at its gate.
+        discovery.verify_materials(plan, drain.target, self.engine.inspect(plan["old"]), plan["old"])
+    else:
+        discovery.verify_materials(plan, drain.source, self.engine.inspect(plan["source"]), plan["source"])
+        discovery.verify_target_materials(plan)
     drain.outgoing()
     # Draining may outlive the queue snapshot, installed evidence or source epoch.
     permit(self.queue.snapshot(), self.req["queue"], required_queue(plan))

@@ -540,11 +540,19 @@ def verify_transitions(trace, spec, steps, urgent):
         require(all(json.dumps(record.get(key), sort_keys=True) == json.dumps(sql, sort_keys=True)
                     for key in ("firstSQL", "secondSQL")), "D080_SQL_OBSERVATION")
         calc = record.get("calculation")
-        require(type(calc) is dict and calc.keys() == {"cid", "image", "harnessSha256", "materialsSha256",
-                                                       "localConfigurationDigest"}
+        activation = spec["scenario"] == STEP_B and phase == "baseline"
+        fields = {"cid", "image", "harnessSha256", "materialsSha256", "localConfigurationDigest"}
+        require(type(calc) is dict and calc.keys() == fields | ({"projection"} if activation else set())
                 and calc["cid"] == record["control"] and calc["image"] == by_phase["candidate"]["imageId"]
                 and matches(SHA, calc["harnessSha256"]) and matches(SHA, calc["materialsSha256"])
                 and calc["localConfigurationDigest"] == incoming, "D080_LOCAL_DIGEST")
+        if activation:
+            proof = calc["projection"]
+            require(type(proof) is dict and proof.keys() == {
+                    "profileSha256", "sourceCid", "targetCid", "targetMaterialsSha256"}
+                    and matches(SHA, proof["profileSha256"]) and matches(SHA, proof["targetMaterialsSha256"])
+                    and proof["sourceCid"] == record["stopped"]
+                    and proof["targetCid"] == by_phase["candidate"]["containerId"], "D080_PROJECTION")
         result[role] = record
         source = target
     return result
@@ -663,7 +671,7 @@ def switch_evidence(trace, phase, role, spec, step, previous):
     if spec["scenario"] in FRAME_PROFILES.values():
         expected.update(OUF_SEM_REVIEW_BATCH_ENABLED="true", OUF_DISCOVERY_WORKER_ENABLED="true",
                         OUF_SCHEMA_GOV_ENABLED="true", OUF_SEM_DISCOVERY_SOURCE_POLICY="MIRROR_THEN_NATIONAL",
-                        OUF_ONTOPIA_MIRROR_ENABLED="true" if bits == "111" else "false")
+                        OUF_ONTOPIA_MIRROR_ENABLED="true" if spec["scenario"] == STEP_B and phase == "candidate" else "false")
     require(observed == expected, "D080_SWITCHES")
     step["environment"] = observed
     if spec["scenario"] == STEP_A or phase == "seed":

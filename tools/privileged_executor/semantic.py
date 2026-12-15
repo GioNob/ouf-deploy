@@ -17,7 +17,7 @@ from semantic_identity_v25 import semantic_configuration
 from mandate import Held, canonical, hex64, need
 from module_release.docker import Docker
 from module_release.frame import merge_image
-from semantic_t2_install_books import ROW_DRIFT, row_environment, row_profile, row_projection
+from semantic_t2_install_books import ROW_DRIFT, row_environment, row_mounts, row_profile, row_projection, row_target
 
 WORKER = "OUF_DISCOVERY_WORKER_ENABLED"
 PROVIDER = "OUF_SCHEMA_GOV_ENABLED"
@@ -80,7 +80,8 @@ def check_compatibility(cfg, old, dns):
             need(not uses_omitted_host(admin.list_resources(kind)), "SEMANTIC_DNS_COMPATIBILITY_INCOMPLETE")
 
 
-def prepare(old, profile, successor_image=None, image_config=None, *, worker_enabled=False, dns=None, review_batch=None, row_model=None, mirror=None):
+def prepare(old, profile, successor_image=None, image_config=None, *, worker_enabled=False, dns=None,
+            review_batch=None, row_model=None, mirror=None, additions=None):
     cfg, host = copy.deepcopy(old["Config"]), copy.deepcopy(old["HostConfig"])
     need(old["Image"] == profile["image"] and semantic_configuration(old) == profile["configurationSha256"]
          and old["Name"] == "/" + profile["containerName"], "BASELINE_DRIFT")
@@ -93,18 +94,17 @@ def prepare(old, profile, successor_image=None, image_config=None, *, worker_ena
          "/app/application.jar"] and cfg["User"] == "10001:10001" and not host["AutoRemove"]
          and host["RestartPolicy"]["Name"] == "no" and not host["Privileged"], "GATED_BASELINE")
     expected = copy.deepcopy(old)
-    if row_model is None and mirror is None:
+    if row_model is None and mirror is None and additions is None:
         configure_environment(env, keys, review_batch, image_config if successor_image is not None else None)
     else:
-        flags = row_profile({"semantic": {"rowModel": row_model, **({"ontopia": mirror} if mirror else {})}}, need, projection=True)
+        expected, _ = row_target(expected, successor_image, row_model, mirror, additions, need)
+        host = expected["HostConfig"]
         need(worker_enabled and cfg["Image"] == old["Image"]
              and isinstance(successor_image, str) and successor_image.startswith("sha256:")
-             and hex64(successor_image[7:]) and (successor_image == old["Image"]) == flags["enabled"], ROW_DRIFT)
-        expected["Config"]["Image"] = successor_image
+             and hex64(successor_image[7:]) and (successor_image == old["Image"]) == row_model["enabled"], ROW_DRIFT)
         if review_batch is not None:
             need(REVIEW_BATCH + "=" + str(review_batch).lower() in env, ROW_DRIFT)
-        cfg["Env"], _ = row_environment(env, need, origin=old, mirror=mirror)
-        expected["Config"]["Env"] = list(cfg["Env"])
+        cfg["Env"] = list(expected["Config"]["Env"])
     if successor_image is not None:
         # The request always carries the gate Entrypoint, so the daemon ignores the image's own.
         need(isinstance(image_config, dict), "IMAGE_CONFIG_REQUIRED")
@@ -147,7 +147,7 @@ def prepare(old, profile, successor_image=None, image_config=None, *, worker_ena
         declared[parts[1]] = ("bind" if parts[0].startswith("/") else "volume", parts[0])
     need(endpoints and not host.get("VolumesFrom"), "EXPLICIT_BINDINGS_REQUIRED")
     need(set(cfg.get("Volumes") or {}) <= set(declared), "EXPLICIT_MOUNT_REQUIRED")
-    for m in old["Mounts"]:
+    for m in expected["Mounts"]:
         src = m["Name"] if m["Type"] == "volume" else m["Source"]
         need(m["Type"] in ("volume", "bind") and declared.get(m["Destination"]) == (m["Type"], src),
              "EXPLICIT_MOUNT_REQUIRED")
@@ -175,6 +175,9 @@ def allocated_profile(plan, cid):
     need(hex64(cid) and cid != plan["old"], "CREATE_CID_REQUIRED")
     expected = copy.deepcopy(plan["template"])
     need(expected["Id"] == plan["old"], "TEMPLATE_CID_DRIFT")
+    if "rowModel" in plan:
+        expected["HostConfig"], expected["Mounts"] = row_mounts(expected, plan["rowModel"].get("additions"), need)
+        need(canonical(expected["HostConfig"]) == canonical(plan["request"]["HostConfig"]), ROW_DRIFT)
     expected["Id"] = cid
     cfg = expected["Config"] = configuration(plan["request"])
     cfg.pop("MacAddress", None)

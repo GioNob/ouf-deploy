@@ -1,6 +1,6 @@
-# Semantic R3 in due passi · D-140, D-141 e D-144
+# Semantic R3 in due passi · D-140, D-141, D-144 e D-146
 
-Sprint 05 · task 77e, 90 e 91 · 14 dicembre 2026
+Sprint 05 · task 77e, 90, 91, 94 e 104 · 15 dicembre 2026
 
 D-140 sostituisce D-139. La prova D-080 con #87 ha prodotto un 409 perché
 l’impronta delle richieste includeva i provider configurati. Al task 80
@@ -24,7 +24,7 @@ qualifiche, pin e custodia. Il progetto iniziale è conservato in Git a `2ae0c27
 Il digest R3 dell’origine copre l’intera lista ENV e i mount. Il book
 `prepare` e A2 verificano il digest prima di risolvere percorsi sull’host.
 La proiezione parte da quella lista esatta. A e i ritorni la conservano,
-B modifica solo i sei binding previsti. In assenza di origine verificata
+B applica i sei binding e le [aggiunte firmate](#delta-di-configurazione). In assenza di origine verificata
 resta il divieto dei canali esterni, anche durante il merge dell’immagine.
 
 * `SPRING_CONFIG_IMPORT` accetta un solo `configtree:` su directory assoluta
@@ -48,7 +48,8 @@ I controlli offline sui soli metadati di rilascio non attestano il contenuto
 dei bind. A2 lo ricontrolla sul nodo prima del drain, della CREATE e del
 rilascio del gate, ricalcolando anche l’ENV atteso per la direzione scelta.
 A ogni verifica confronta le dichiarazioni `Mounts`, `Binds`, `VolumesFrom`
-e `Tmpfs` della richiesta con quelle di `HostConfig` nell’origine firmata.
+e `Tmpfs` con la proiezione di `HostConfig` dall’origine firmata. Per B
+ricostruisce anche la richiesta completa, inclusi utente, comando e rete.
 Anche una sola modifica a `ReadOnly` blocca la CREATE prima del journal.
 
 ### Continuità R3
@@ -70,8 +71,9 @@ dipendono dal ruolo. Solo il ritorno A può riavviare #85.
 La generazione PostgreSQL `g` è indipendente dalla sequenza R3. Il cambio
 è autorizzato per ruolo. La ripresa dei job è ammessa solo a configurazione
 stabile. Prima del rilascio qualificare i due D-080 e la procedura di
-[ritorno urgente](#ritorno-urgente-a-85) su DB popolato. Restare sulla 45
-fino alle prove di integrazione, alla nuova review e alle approvazioni D-072.
+[ritorno urgente](#ritorno-urgente-a-85) su DB popolato. D-146 distingue le
+qualifiche e le approvazioni D-072 dei due passi. B richiede anche la
+prova con i dati del sito e la decisione esplicita sul ritiro del ritorno A.
 
 ### Stato SQL e digest locale (D-144)
 
@@ -183,10 +185,14 @@ sola verifica delle sorgenti prima della proiezione su #88.
 I due `application.yml` ammettono gli undici default vuoti del modello
 senza aggiunte all'ENV. La password `OUF_SEM_DB_PASSWORD` proviene dal
 configtree. Entrambi gli YAML definiscono `spring.application.name` e lo
-richiamano alla riga 17. D-080 lascia la sola password nel configtree.
-Per B la fixture crea il mirror via Engine mantenendo l'ordine dell'ENV
-dell'origine e confronta l'intera lista con la proiezione A2 prima di
-applicare le assegnazioni post-USR1.
+richiamano alla riga 17. Il controllo A di D-080 lascia la password nel configtree.
+Per B la fixture trasferisce nel configtree anche le proprietà comuni
+del banco. Applica la stessa dichiarazione ai due CID di origine, worker
+e controllo, tramite `row_profile` e `row_target`. Confronta ENV ordinata,
+bind e mount osservati con la proiezione prima di avviare i processi.
+La ricevuta lega l’impronta del profilo ai CID del worker spento e acceso
+e ai materiali del candidato. La fixture rende indisponibile la directory
+aggiunta prima di riavviare il CID di A.
 
 #### Materiali e credenziali runtime (task 94)
 
@@ -238,7 +244,14 @@ per byte. Per decisione del coordinatore (94-b) valgono le seguenti regole.
 In una directory montata disgiunta da questi input, A2 vincola i nomi,
 il tipo, il mode, UID e GID senza aprire i file. Per un file montato
 singolarmente o in una directory mista serve anche un riferimento ENV
-esplicito di credenziale (`*_TOKEN_FILE`, `*_SECRET_FILE`, `*_CREDENTIAL_FILE`).
+esplicito di credenziale (`*_TOKEN_FILE`, `*_SECRET_FILE`, `*_CREDENTIAL_FILE`
+e la chiave CSV `OUF_SEM_ROW_MODEL_CSV_KEY_FILE`). In B un riferimento
+a credenziale deve risolversi in un file opaco su bind RO. Se la classificazione
+è ambigua, il controllo si ferma prima di calcolare l’hash del contenuto.
+Prima di aprire il primo argfile, A2 risolve tutti gli argfile e confronta
+i percorsi host con le credenziali ereditate e aggiunte. Rifiuta anche le
+credenziali con più link o sotto il configtree. La verifica dei materiali
+di A protegge i file che B indica su un bind già presente in A.
 Un uso come configurazione prevale sempre. La sostituzione atomica di una
 credenziale opaca può cambiare inode, dimensione e tempi senza invalidare
 la ricevuta. Anche la vista del processo deve conservare struttura e
@@ -277,7 +290,8 @@ programmate, esclusi I/O, calcolo e ritardi dello scheduler.
 | `material_frame`, `materials` o `verify_materials` con pin, senza scadenza | 1 | 0 ms | 2 s |
 | Kit 46, `discovery_inputs` | 3 | 750 ms | 6 s |
 | Piano, `reviewed_calculations` | 4 (prima e dopo per lato) | 0 ms | 8 s |
-| `drain_before_stop` prima di `outgoing` | 1 | 0 ms | 2 s |
+| `drain_before_stop` prima di `outgoing` | 2 in andata B, altrimenti 1 | 0 ms | 4 s o 2 s |
+| Prima della CREATE di B | 1 | 0 ms | 2 s |
 | `verify_gate_release` con vista del processo | 1 | 0 ms | Entro il residuo della scadenza condivisa |
 
 Il piano esegue le osservazioni fuori dal timeout di 90 s di ciascun
@@ -314,7 +328,7 @@ La discovery si ferma in sicurezza e non produce dati nel frame errato.
    approvato. Le ricevute pregresse attestano soltanto la prova originale.
 2. Ricavare i pin del sito sul nodo dai materiali revisionati prima di
    approvare il piano. Usare [`materials` e `calculate`](../../tools/privileged_executor/semantic_discovery_drain.py)
-   sul Config firmato e sulla proiezione CREATE, con gli stessi mount,
+   sul Config firmato e sulla proiezione CREATE, con i mount di ciascun lato,
    l'ID Docker completo di ciascun lato e il JAR verificato. `materials`
    calcola SHA-256 del JSON canonico A2 con immagine del lato, pin JAR,
    versione del vincolo, Entrypoint, Cmd, liste ENV Docker ed effettiva
@@ -348,17 +362,17 @@ La discovery si ferma in sicurezza e non produce dati nel frame errato.
    | Entrypoint e comando Java con il solo bind aggiuntivo del JAR verificato | Invocare il costruttore #88 fuori dal bootstrap applicativo |
    | Logging Docker disabilitato, output letto in memoria | Evitare persistenza di valori e messaggi della JVM |
 
-   D-080 verifica l'ENV dei controlli con `row_environment()`, inclusa la
-   proiezione B da un'origine separata. Il profilo attivo di A usa
-   `${SITE_FRAME:${OTHER_FRAME:}}`. B usa `${SITE_FRAME:fallback}` in un
-   argfile. La fixture confronta Python e Java sugli stessi casi tramite
+   D-080 verifica l'ENV di origine e la proiezione di B. Il profilo
+   di A esercita i placeholder annidati. La fixture confronta Python e Java sugli stessi casi tramite
    un profilo attivo temporaneo nel solo calcolatore. La prova
    hosted confronta il digest col GET dello stesso CID e conserva il pin
    storico di A. La fixture legge anche i file root del gruppo 10001.
 5. Confrontare impronte prima e dopo il calcolo e risultato con i pin
    della review. Il piano impegna `discoveryCalculations` per entrambi i
    lati. Il ritorno usa il piano approvato dell'andata. Prima dello stop
-   si ricontrollano i materiali uscenti. Al gate, sotto la scadenza di
+   si ricontrollano i materiali di A e, in andata B, anche quelli di B.
+   Il ritorno B usa il digest uscente già qualificato e lo stato SQL.
+   Ricontrolla i materiali del CID conservato di A. Al gate, sotto la scadenza di
    ingress, confrontare ID, immagine del lato, PID, ENV, utente, directory
    di lavoro e tutti i mount, inclusi i byte dei materiali di configurazione,
    attraverso la radice del processo entrante, anche per un bind rimasto
@@ -523,8 +537,13 @@ private. Per `settings` vale il contratto degli input pubblici R3 che vieta
 la scrittura a gruppo e altri. Il limite è 128 KiB per ciascuna prova del
 journal e per `origin.json`, 8 MiB per gli input del book, la qualifica e
 il manifest. Ogni ruolo verifica `qualification.json` contro
-`qualificationSha256`. Entrambi i ruoli di B richiedono anche i byte del
-manifest e il legame della qualifica con il mirror.
+`qualificationSha256`. Entrambi i ruoli di B verificano il legame della
+qualifica con il mirror. Solo l’andata B richiede i byte del manifesto.
+Per riconciliare in ritorno un’andata B firmata prima dell’upgrade, A2
+passa al book l’impronta dell’autorizzazione firmata. Il book confronta
+la ricevuta di emissione con autorizzazione, indice congelato e CID
+selezionato in plan e apply. In questo caso omette il solo manifesto
+OntoPiA dai requisiti di `forward-B`.
 
 Per `forward-A`, A2 controlla anche `completed-forward` e la chiusura
 dell'origine nel proprio stato locale. Il ritorno a #85 conserva il pin
@@ -553,7 +572,27 @@ run emittente. In quel caso si verificano tutti i retry fino a quel run.
 
 ## Delta di configurazione
 
-Solo per l’andata B il sito privato e il profilo A2 impegnano `ontopia`.
+A conserva la codifica storica 000 con mirror assente. B dichiara
+`after` 111 e, separatamente, `ontopia.enabled` vero. Ogni altro abbinamento
+produce `SEMANTIC_ROW_MODEL_UNQUALIFIED_SWITCHES_OR_MIRROR`.
+Il profilo firmato di B conserva `programs.sourceCommit` e
+`programs.manifestSha256`. Il pin verifica i quattro wrapper di B contro
+questa consegna e conserva in `retiredPins` quelli ritirati da A.
+Per B `prepare` controlla il manifesto della consegna in esecuzione e tutti
+i file elencati, rifiuta file estranei e vincola `origin.json` al manifesto
+verificato mediante `preparedManifestSha256`.
+`closedA`, origine firmata, CID, immagine e configurazione allocata di A
+restano obbligatori anche al ritorno.
+
+Il sito riserva una variabile nuova indicata da `programs.binding` in
+`additions.env`. Il valore è SHA-256 del JSON canonico prodotto da
+`program_stamp` con `programs`, `originalCid`, `sourceSha256`, `after`,
+`ontopia`, `env` e `mounts`. Gli ultimi due campi provengono da `additions`,
+escludendo da `env` la sola variabile di impronta. Calcolarla dopo i digest
+dei singoli mount e prima del digest di destinazione. R3 verifica anche
+la presenza esatta della variabile nel frame osservato. La firma della
+configurazione R3 copre così consegna, origine e aggiunte tramite `Config.Env`.
+
 Le chiavi presenti si sostituiscono in posizione. Le assenti si aggiungono
 nell’ordine seguente.
 
@@ -572,8 +611,23 @@ nel frame spento. Nessun cambio della policy di discovery. Sono ammessi il
 default verificato o `MIRROR_THEN_NATIONAL` esplicito. `NATIONAL_ONLY`,
 alias concorrenti, duplicati, default immagine che aggiungono variabili,
 opzioni Java e import Spring fuori dai [canali verificati](#canali-di-configurazione) bloccano la prova.
-Batch, worker, Schema.gov, catalogo, release, IAM, mount e rete rimangono
-invariati. Se un materiale richiede altri delta, fermarsi.
+Batch, worker, Schema.gov e rete restano invariati.
+
+Dopo i sei binding, `additions.env` aggiunge in ordine lessicografico
+le variabili assenti dall’origine. I valori sono stringhe letterali.
+Il sito dichiara nomi, percorsi e valori pubblici di configurazione. Per
+le credenziali dichiara solo riferimenti a file. Se il canale JDK manca
+può aggiungere un solo argfile verificato. Il piano pubblico espone
+`additionsSha256`. Il profilo, la selezione e la qualifica restano privati.
+
+Ogni voce di `additions.mounts` contiene `source`, `target`, `readOnly`
+vero e `sha256`. I due percorsi sono assoluti, canonici e senza alias.
+I bind entrano in ordine di dichiarazione come `source:target:ro`. La
+proiezione inspect richiede tipo bind, modo ro, RW falso e propagazione
+rprivate. Le destinazioni devono essere disgiunte anche da quelle di A.
+Il digest per voce è `contents[target]` di v5, calcolato sul frame B
+completo. L’impronta aggregata include tutti i mount di quel lato.
+Nessuna aggiunta entra nel template di A o nella sua richiesta di ritorno.
 
 ## Verifiche
 
