@@ -5,13 +5,6 @@
   "ownerDirection": "MAKE_SEAWEEDFS_WORK_THEN_REPEATABLE_E2E_INDUSTRIALIZE_LATER",
   "document": "docs/OUF_STORAGE_MINIPET.md",
   "status": "F1_PASS_WIDE_COMPONENTS_READY_DISCOVERY_ACTIVATION_PENDING",
-  "composedCsvDriver113e": {
-    "dateLocal": "2026-12-15",
-    "status": "OFFLINE_ONLY",
-    "document": "tools/composed_csv/driver/README.md",
-    "regressions": "tests/composed_csv/test_sequences.py",
-    "pending": ["composedE2E"]
-  },
   "semanticT2RowEnvironment": {
     "dateLocal": "2026-12-14",
     "status": "OFFLINE_ONLY",

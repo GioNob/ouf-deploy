@@ -1794,11 +1794,3 @@ subito la prima osservazione completa che conferma il pin. La coppia a
 150 e 350 ms, la scadenza e una sostituzione prima della validazione
 del materiale. Gli URL `file:` ambigui mantengono tutti i byte vincolati.
 Il design precisa il limite della validazione sequenziale. Solo prove locali.
-
-## 15 dicembre 2026 · Task 113-e · Autista CSV
-
-Rimosse le copie degli schemi e delle regole di avanzamento dei servizi.
-La suite locale ha superato 77 prove, comprese le sequenze della review
-113-d su anteprima UNIT, scelte di classe e proposta, pagine di riesame,
-job di profilazione e scadenza THS prima e dopo la decisione. Il confronto
-del lotto usa anche le distribuzioni dei campi inclusi. Nessuna prova sul sito.
