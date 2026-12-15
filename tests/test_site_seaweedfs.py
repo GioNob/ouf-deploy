@@ -652,6 +652,34 @@ class Governed(unittest.TestCase):
         self.assertEqual(result["readbackSha256"], sha({"control": self.owner.state, "objects": {}}))
         self.resume(plan)
 
+    def test_confirmed_object_survives_later_read_failure(self):
+        # review-gpt-13-w: GET lake confirms the PUT, then GET stage and the admin reread fail.
+        plan = self.cli()
+        self.approve(plan)
+        control, request = self.owner.control, self.owner.request
+        broken = []
+
+        def inspect(*args):
+            if broken:
+                raise OSError()
+            return control(*args)
+
+        def flaky(actor, target, method, *args, **kwargs):
+            if self.owner.events[-1:] == [["put", "lake"]] and method == "GET" and target == "stage":
+                broken.append(True)
+                raise OSError()
+            return request(actor, target, method, *args, **kwargs)
+
+        with patch.object(self.owner, "control", inspect), patch.object(self.owner, "request", flaky):
+            with self.assertRaisesRegex(ValueError, sw.RECONCILE):
+                self.cli(plan)
+        self.assertTrue(broken)
+        result = json.loads(sw.path_for(self.journal, 1, "result").read_bytes())
+        self.assertEqual(result["status"], "UNCERTAIN")
+        self.assertEqual(result["observation"], "LAST_CONFIRMED")
+        self.assertNotEqual(result["readbackSha256"], sha({"control": self.owner.state, "objects": {}}))
+        self.resume(plan)
+
     def test_create_reply_is_confirmed_before_first_inspection(self):
         plan = self.cli()
         self.approve(plan)

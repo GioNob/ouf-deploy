@@ -945,6 +945,9 @@ def observe(adapter, spec, pins, partial=None):
             require(status == 200 and headers.get("x-amz-bucket-region") == spec["clients"][key]["region"],
                     PROBE)
         objects[key] = read_sample(adapter.api, pins, key)
+        if partial is not None:
+            # Record each confirmed object at once: a later failure must not erase it.
+            partial["objects"][key] = objects[key]
     return {"control": state, "objects": objects}
 
 
@@ -1152,9 +1155,12 @@ def history(root, journal, pins, spec, state, used, resume):
             if observation == "CONTROL_ONLY":
                 snapshot = {"control": current["control"], "objects": {}}
             if observation == "LAST_CONFIRMED" and result["readbackSha256"] != digest(current):
-                # The administrative reply can precede the first successful object read.
-                confirmed = {"control": current["control"], "objects": {}}
-                snapshot = confirmed if result["readbackSha256"] == digest(confirmed) else last_before
+                # The administrative reply can precede some object reads. observe() records
+                # objects one by one in key order, so a confirmed state is a prefix of them.
+                keys = sorted(current["objects"])
+                prefixes = [{"control": current["control"], "objects": {k: current["objects"][k] for k in keys[:n]}}
+                            for n in range(len(keys))]
+                snapshot = next((p for p in prefixes if digest(p) == result["readbackSha256"]), last_before)
             promotion.matches(result, receipt(intent, spec, snapshot, probes, "UNCERTAIN", finished, duration,
                                                observation),
                               RECONCILE)
