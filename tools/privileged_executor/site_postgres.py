@@ -265,6 +265,14 @@ def actions(spec):
             *("prepare:" + k for k in spec["databases"]), "login"]
 
 
+def completed_status(spec, action):
+    """Only the final transition of the host's sequence can publish readbacks."""
+    step = action.removeprefix("reconcile:")
+    sequence = actions(spec)
+    require(step in sequence, RECONCILE)
+    return "READY" if step == sequence[-1] else "ISOLATED"
+
+
 def sql_facts(spec, client, done):
     cluster = client.admin("postgres", CLUSTER)
     require(cluster["primary"] is True and cluster["version"] == 170000 + int(spec["version"][3:])
@@ -310,9 +318,9 @@ def sql_facts(spec, client, done):
 
 def effect_sql(spec, action, client):
     kind, _, key = action.partition(":")
-    if kind == "roles":
+    if action == "roles":
         return client.admin("postgres", role_sql(spec), write=True)
-    if kind == "login":
+    if action == "login":
         return client.admin("postgres", login_sql(spec, client.password), write=True)
     row = spec["databases"][key]
     if kind == "database":
@@ -444,9 +452,14 @@ def engine_facts(adapter, live, spec, request, must_run):
         matches(cfg[key], request[key], DRIFT)
     for key in ("NetworkMode", "ReadonlyRootfs", "CapDrop", "SecurityOpt"):
         matches(host[key], request["HostConfig"][key], DRIFT)
-    mounts = {m["Destination"]: m for m in actual["Mounts"]}
-    require(len(mounts) == len(actual["Mounts"]) == 3 and doc["mounts"] == actual["Mounts"], DRIFT)
-    for m in request["HostConfig"]["Mounts"]:
+    # Docker can enumerate mounts in a different order at every inspect.
+    records = sorted(actual["Mounts"], key=canonical)
+    matches(sorted(doc["mounts"], key=canonical), records, DRIFT)
+    mounts = {m["Destination"]: m for m in records}
+    requested = request["HostConfig"]["Mounts"]
+    require(len(mounts) == len(records) == len(requested)
+            and mounts.keys() == {m["Target"] for m in requested}, DRIFT)
+    for m in requested:
         got = mounts[m["Target"]]
         require(got["Type"] == m["Type"] and got["RW"] is (m["Type"] == "volume")
                 and got["Name" if m["Type"] == "volume" else "Source"] == m["Source"], CUSTODY)
@@ -458,8 +471,10 @@ def engine_facts(adapter, live, spec, request, must_run):
     network = live["networks"][net]
     require(set(actual["NetworkSettings"]["Networks"]) == {net}, DRIFT)
     fresh = actual["NetworkSettings"]["Networks"][net]
-    for key in ("NetworkID", "IPAddress", "IPAMConfig", "Aliases", "DNSNames", "EndpointID"):
+    for key in ("NetworkID", "IPAddress", "IPAMConfig", "EndpointID"):
         matches(fresh.get(key), endpoint.get(key), DRIFT)
+    for key in ("Aliases", "DNSNames"):
+        require(networks.names(fresh, key) == networks.names(endpoint, key), DRIFT)
     if must_run:
         require(endpoint["NetworkID"] == network["Id"] and endpoint["IPAddress"] == address, DRIFT)
         networks.endpoint_facts(doc, endpoint, network["Containers"].pop(cid),
@@ -469,13 +484,20 @@ def engine_facts(adapter, live, spec, request, must_run):
     live["containers"].remove(doc)
     # Pin all static native settings across the start and restart, excluding virtual MACs.
     config = {k: v for k, v in cfg.items() if k != "MacAddress"}
-    return {"cid": cid, "frameSha256": digest([config, host, actual["Mounts"], request]),
+    def static_host(settings):
+        if "Mounts" not in settings:
+            return settings
+        return dict(settings, Mounts=sorted(settings["Mounts"], key=canonical))
+
+    frame_request = dict(request, HostConfig=static_host(request["HostConfig"]))
+    return {"cid": cid, "frameSha256": digest([config, static_host(host), records, frame_request]),
             "imageId": spec["imageId"]}
 
 
 class Local:
-    def __init__(self, journal, spec, policy, adapter, path, pair, book):
+    def __init__(self, journal, spec, policy, adapter, path, pair, book, recheck):
         self.spec, self.journal, self.pair, self.book = spec, journal, pair, book
+        self.recheck = recheck
         self.adapter, self.path, self.tools = adapter, path, policy["tools"]
         for tool in self.tools.values():
             binary = Path(tool["path"])
@@ -512,6 +534,9 @@ class Local:
         args = [self.tools["docker"]["path"], "--host", "unix://" + str(self.path), "exec", "-i",
                 self.cid, "psql", "-h", self.spec["mount"], "-p", str(self.spec["endpoint"]["listenPort"]),
                 "-U", "postgres", "-d", db]
+        if write:
+            # Building the login transaction reads credentials and derives SCRAM verifiers.
+            self.recheck()
         return run_psql(args, statement, write=write)
 
     def password(self, row, field):
@@ -576,7 +601,8 @@ def foundation(inst, cfg, source, args, book, done):
     issued = promotion.record(pki.path_for(journal, 1, "intent"), CUSTODY)["plan"]
     require(issued["mandateSha256"] == digest(issuance) and issued["desiredSha256"] == digest(certs), CUSTODY)
     installs = [promotion.record(p, CUSTODY) for p in journal.glob("site-pki-*.result.json")]
-    installed, = [r for r in installs if r["action"].endswith("install") and r["status"] == "ISOLATED"]
+    installed, = [r for r in installs if r["action"] in ("install", "reconcile-install")
+                  and r["status"] == "ISOLATED"]
     require(policy["pkiReceiptSha256"] == digest(installed) and
             installed["mandateSha256"] == digest(issuance), CUSTODY)
     matches(promotion.record(pki.seal_path(inst.ROOT, installed["attempt"]), CUSTODY),
@@ -588,7 +614,16 @@ def foundation(inst, cfg, source, args, book, done):
     pair = pki.folder(Path(root) / "pki", "server", key)
     spec.update(state["resources"]["server:" + key])
     adapter = networks.Linux(path)
-    client = Local(journal, spec, policy, adapter, path, pair, book)
+
+    def recheck():
+        # Replay 09/10, then reread the exact 11/12 mandates after slow probes.
+        matches(networks.authorize(inst, cfg, source, prior)[4], pins, DRIFT)
+        for target, expected in ((cert_scope, issuance), (scope, policy)):
+            current = mandate(journal, target)
+            matches(current, expected, promotion.MANDATE)
+            promotion.current(current, "validFrom", promotion.MANDATE, datetime.now(timezone.utc))
+
+    client = Local(journal, spec, policy, adapter, path, pair, book, recheck)
     live = adapter.inventory()
     address = spec["endpoint"]["listenAddress"]
     for doc in live["containers"]:
@@ -626,7 +661,7 @@ def foundation(inst, cfg, source, args, book, done):
                 "configSha256": digest(cfg), "mandateSha256": digest(policy), "desiredSha256": digest(spec),
                 "networksReceiptSha256": proof, "pkiReceiptSha256": digest(installed),
                 "bindingsSha256": digest([volume, cert_pins, client.binding])}
-    return journal, bindings, used, spec, client, engine, policy
+    return journal, bindings, used, spec, client, engine, recheck
 
 
 def path_for(journal, attempt, kind):
@@ -712,6 +747,16 @@ def prefix(root, journal):
     return rows
 
 
+def check_recovery(row, state, observed, action):
+    """A completed readback pins the effect even if the final grant check failed."""
+    intent, result, _ = row
+    plan = intent["plan"]
+    if "resume_plan" in plan or (result and canonical(state) != canonical(plan["before"])):
+        matches(observed, state, RECONCILE)
+    else:
+        continuity(state, observed, action)
+
+
 def history(journal, pins, spec, used, rows, resume):
     done, recovery, previous, last = [], {}, None, None
     sequence = actions(spec)
@@ -734,22 +779,19 @@ def history(journal, pins, spec, used, rows, resume):
         used.update(promotion.review_keys(approval))
         started = bootstrap.utc_timestamp(intent["startedAt"])
         if recovery:
-            if rows[attempt - 2][0]["plan"]["action"].startswith("reconcile:"):
-                matches(before, state, RECONCILE)
-            else:
-                continuity(state, before, sequence[len(done)])
+            check_recovery(rows[attempt - 2], state, before, sequence[len(done)])
         if result is not None:
             duration = result["durationMs"]
             require(type(duration) is int and duration >= 0 and
                     bootstrap.utc_timestamp(result["finishedAt"]) >= started, RECONCILE)
             uncertain = result["status"] == "UNCERTAIN"
-            status = "UNCERTAIN" if uncertain else "READY" if action.endswith("login") else "ISOLATED"
-            state = before if uncertain or recovery else result["resources"]
+            status = "UNCERTAIN" if uncertain else completed_status(spec, action)
+            state = before if recovery else result["resources"]
             matches(result, receipt(intent, state, result["probes"] if status == "READY" else [],
                                     status, result["finishedAt"], duration, returned), RECONCILE)
             if action == "create" and not uncertain:
                 require(state["engine"]["cid"] == returned, RECONCILE)
-            if not uncertain and not recovery:
+            if not recovery and (not uncertain or canonical(state) != canonical(before)):
                 continuity(before, state, action)
             if status == "READY":
                 check_probes(spec, result["probes"])
@@ -757,7 +799,8 @@ def history(journal, pins, spec, used, rows, resume):
         if result is None or result["status"] == "UNCERTAIN":
             recovery = {"resume_plan": recovery.get("resume_plan", plan["planSha256"]),
                         "previousIntentSha256": digest(intent)}
-            state = before
+            if result is None:
+                state = before
         else:
             done.append(sequence[len(done)])
             last, recovery = result, {}
@@ -808,7 +851,7 @@ def observe(inst, cfg, source, args, book, rows, *, after=None):
         predicted.append(rows[-1][0]["plan"]["action"].removeprefix("reconcile:"))
     if after and not pending:
         predicted.append(after["action"])
-    journal, pins, used, spec, client, engine, policy = foundation(inst, cfg, source, args, book, predicted)
+    journal, pins, used, spec, client, engine, recheck = foundation(inst, cfg, source, args, book, predicted)
     done, prior, recovery, previous, last = history(journal, pins, spec, used, rows, args.resume_plan_sha256)
     sequence = actions(spec)
     require(predicted == sequence[:len(predicted)], DRIFT)
@@ -829,20 +872,19 @@ def observe(inst, cfg, source, args, book, rows, *, after=None):
         state["capacity"] = {"extensions": spec["extensions"], "primary": True,
                              "migrationSteps": sorted({"24" if d["module"] == "mcp" else "23"
                                                        for d in spec["databases"].values()})}
-    if pending and rows[-1][0]["plan"]["action"].startswith("reconcile:"):
-        matches(prior, state, RECONCILE)
-    elif pending or after:
-        continuity(prior if pending else after["before"], state, predicted[-1])
+    if pending:
+        check_recovery(rows[-1], prior, state, predicted[-1])
+    elif after:
+        continuity(after["before"], state, predicted[-1])
     elif done == ["create", "start"]:
         matches(prior["engine"], engine, DRIFT)
     else:
         matches(prior, state, DRIFT)
-    promotion.current(policy, "validFrom", promotion.MANDATE, datetime.now(timezone.utc))
     if len(done) == len(sequence):
-        return None, last, state, probes, client, used
+        return None, last, state, probes, client, used, recheck
     action = ("reconcile:" if pending else "") + sequence[len(done)]
     plan = proposal(pins, state, action, len(rows) + 1, previous, recovery)
-    return plan, last, state, probes, client, used
+    return plan, last, state, probes, client, used, recheck
 
 
 def execute(inst, args, source, cfg, book):
@@ -853,7 +895,8 @@ def execute(inst, args, source, cfg, book):
     def inspect(after=None):
         return observe(inst, cfg, source, args, book, rows, after=after)
 
-    plan, last, state, _, _, used = inspect()
+    plan, last, state, _, _, used, recheck = inspect()
+    recheck()
     if args.resume_plan_sha256 and plan and "resume_plan" not in plan:
         require(args.mode == "apply" and last and args.plan_sha256 == last["planSha256"], RECONCILE)
     if not plan or (args.mode == "apply" and last and args.plan_sha256 == last["planSha256"]
@@ -868,42 +911,44 @@ def execute(inst, args, source, cfg, book):
     attempt = plan["attempt"]
     intent_path = path_for(journal, attempt, "intent")
 
-    def verify():
-        fresh, _, _, _, local, seen = inspect()
+    def verify(expected_rows):
+        fresh, _, _, _, local, seen, authorize = inspect()
         matches(fresh, plan, DRIFT)
         matches(reviewed(journal, plan, seen), review, REVIEW)
+        matches(prefix(inst.ROOT, journal), expected_rows, RECONCILE)
+        authorize()
         return local
 
-    verify()
-    matches(prefix(inst.ROOT, journal), rows, DRIFT)
+    verify(rows)
     clock = time.monotonic_ns()
     started = datetime.now(timezone.utc)
     intent = {"plan": plan, "review": review, "startedAt": started.isoformat()}
     bootstrap.append_record(inst, intent_path, intent)
     created = None
+    observed = state
     try:
-        client = verify()
-        matches(prefix(inst.ROOT, journal), [*rows, (intent, None, None)], RECONCILE)
-        if not plan["action"].startswith("reconcile:"):
+        client = verify([*rows, (intent, None, None)])
+        if "resume_plan" not in plan:
             created = client.mutate(plan["action"])
             if plan["action"] == "create":
                 require(isinstance(created, str) and re.fullmatch("[a-f0-9]{64}", created), RECONCILE)
                 bootstrap.append_record(inst, path_for(journal, attempt, "returned"),
                                         {"intentSha256": digest(intent), "cid": created})
-        fresh, _, observed, probes, _, seen = inspect(plan)
+        fresh, _, observed, probes, _, seen, recheck = inspect(plan)
         if created:
             require(observed["engine"]["cid"] == created, RECONCILE)
-        if plan["action"].startswith("reconcile:"):
+        if "resume_plan" in plan:
             matches(observed, state, DRIFT)
         for key in plan.keys() - {"planSha256", "before", "factsSha256"}:
             matches(fresh[key], plan[key], DRIFT)
         matches(reviewed(journal, plan, seen), review, REVIEW)
         matches(prefix(inst.ROOT, journal), [*rows, (intent, None, created)], RECONCILE)
-        status = "READY" if plan["action"].endswith("login") else "ISOLATED"
+        status = completed_status(client.spec, plan["action"])
         if status == "READY":
             check_probes(client.spec, probes)
+        recheck()
     except Exception:
-        result = receipt(intent, state, [], "UNCERTAIN", datetime.now(timezone.utc).isoformat(),
+        result = receipt(intent, observed, [], "UNCERTAIN", datetime.now(timezone.utc).isoformat(),
                          (time.monotonic_ns() - clock) // 1_000_000, created)
         close(inst, journal, attempt, result)
         raise bootstrap.Invalid(RECONCILE, "$.paths.journal") from None

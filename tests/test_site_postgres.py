@@ -213,11 +213,13 @@ def split_site(**kwargs):
     return site
 
 
-class Governed(unittest.TestCase):
+class GovernedFixture(unittest.TestCase):
+    site_factory = staticmethod(split_site)
+
     def setUp(self):
         fixture = self.prior = prior.Governed()
         self.addCleanup(fixture.doCleanups)
-        with patch.object(prior.prior, "v2", split_site):
+        with patch.object(prior.prior, "v2", self.site_factory):
             fixture.setUp()
         self.site = fixture.prior.site
         issuance = json.loads(fixture.mandate.read_bytes())
@@ -254,6 +256,43 @@ class Governed(unittest.TestCase):
         self.approve(plan)
         return self.cli(plan, resume)
 
+class DatabaseIds(GovernedFixture):
+    @staticmethod
+    def site_factory(**kwargs):
+        site = split_site(**kwargs)
+        dbs = site["storage"]["databases"]
+        for module, key in (("mcp", "login"), ("udp", "prelogin")):
+            dbs[key] = dbs.pop(module)
+            site["modules"][module]["databaseId"] = key
+        return site
+
+    def test_only_login_completes_setup_in_apply_and_replay(self):
+        self.cli()
+        sequence = pg.actions(self.db.spec)
+        for action in sequence:
+            if action in ("database:prelogin", "prepare:prelogin", "login"):
+                plan = self.cli()
+                self.approve(plan)
+                self.db.failure = "crash:" + action
+                with self.assertRaises(KeyboardInterrupt):
+                    self.cli(plan)
+                result = self.step(plan["planSha256"])
+                self.assertEqual(result["action"], "reconcile:" + action)
+            else:
+                result = self.step()
+                self.assertEqual(result["action"], action)
+            if action != "login":
+                self.assertEqual(result["status"], "ISOLATED")
+                self.assertEqual(result["probes"], [])
+                self.assertNotIn("readbacks", result)
+        self.assertEqual(result["status"], "READY")
+        self.assertEqual(set(result["readbacks"]), {"login", "prelogin", "semantic"})
+        self.assertEqual(len(result["probes"]), 6)
+        self.assertEqual(self.cli()["status"], "UNCHANGED")
+        self.assertEqual(self.db.done, sequence)
+
+
+class Governed(GovernedFixture):
     def test_pet_semantic_139_udp_035_prerequisites_and_restart_double(self):
         self.cli()
         last = None
@@ -369,6 +408,47 @@ class Governed(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, pg.CUSTODY):
             self.cli(plan)
         self.assertEqual(self.db.done, ["create", "start"])
+
+    def test_revocation_in_last_tls_probe_prevents_ddl(self):
+        self.step()
+        self.step()
+        plan = self.cli()
+        self.approve(plan)
+        intent = pg.path_for(self.journal, plan["attempt"], "intent")
+        policy = json.loads(self.mandate.read_bytes())
+
+        def revoke():
+            if intent.exists():
+                self.prior.prior.write(self.mandate.name, dict(policy, decision="REVOKED"))
+
+        with patch.object(self.db, "tls", revoke), self.assertRaisesRegex(ValueError, pg.RECONCILE):
+            self.cli(plan)
+        self.assertEqual(self.db.done, ["create", "start"])
+        result = json.loads(pg.path_for(self.journal, plan["attempt"], "result").read_bytes())
+        self.assertEqual(result["status"], "UNCERTAIN")
+        self.assertEqual(result["resources"], plan["before"])
+        self.assertEqual(result["probes"], [])
+
+    def test_revocation_during_readback_preserves_observed_roles(self):
+        self.step()
+        self.step()
+        plan = self.cli()
+        self.approve(plan)
+        policy = json.loads(self.mandate.read_bytes())
+
+        def revoke():
+            if "roles" in self.db.done:
+                self.prior.prior.write(self.mandate.name, dict(policy, decision="REVOKED"))
+
+        with patch.object(self.db, "tls", revoke), self.assertRaisesRegex(ValueError, pg.RECONCILE):
+            self.cli(plan)
+        result = json.loads(pg.path_for(self.journal, plan["attempt"], "result").read_bytes())
+        self.assertEqual(result["status"], "UNCERTAIN")
+        self.assertEqual(len(result["resources"]["catalog"]["roles"]), 9)
+        self.assertEqual(result["readbackSha256"], sha(result["resources"]))
+        self.prior.prior.write(self.mandate.name, policy)
+        self.assertEqual(self.step(plan["planSha256"])["action"], "reconcile:roles")
+        self.assertEqual(self.db.done, ["create", "start", "roles"])
 
     def test_kill_after_roles_and_tampered_seal(self):
         self.step()
@@ -534,6 +614,18 @@ class Engine(unittest.TestCase):
 
     def observe(self):
         return pg.engine_facts(self.adapter, deepcopy(self.live), self.spec, self.request, True)
+
+    def test_docker_list_order_does_not_change_frame(self):
+        initial = self.observe()
+        self.native = deepcopy(self.native)
+        for records in (self.native["Mounts"], self.live["containers"][0]["mounts"],
+                        self.native["HostConfig"]["Mounts"],
+                        self.native["NetworkSettings"]["Networks"][self.spec["network"]]["DNSNames"]):
+            records.reverse()
+            self.assertEqual(self.observe(), initial)
+        self.native["Mounts"][0]["RW"] = True
+        with self.assertRaisesRegex(ValueError, pg.DRIFT):
+            self.observe()
 
     def test_virtual_mac_is_not_an_identity(self):
         self.assertNotIn("MacAddress", str(self.request))

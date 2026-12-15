@@ -86,6 +86,14 @@ i singoli DB e i loro prerequisiti. L'ultima transazione abilita i login.
 Lo stato intermedio rimane `ISOLATED`. Attendere fuori dal lock la
 disponibilità SQL prima del piano dei ruoli.
 
+A2 rilegge i mandati dopo le sonde e prima di ogni mutazione. Se la revoca
+interviene durante la verifica di un effetto già eseguito, la ricevuta
+`UNCERTAIN` conserva l'ultima lettura completa. La riconciliazione verifica
+che quella lettura coincida con lo stato corrente. Il confronto e l'impronta
+dei mount Docker prescindono dall'ordine e conservano i record completi.
+Solo `login` e `reconcile:login` consentono il passaggio a `READY` dopo le
+sonde per ruolo, qualunque sia l'identificativo dei database.
+
 La ricevuta privata C6 `READY` conserva CID, immagine, impronta del frame,
 volume e backup, endpoint, impronta TLS, system identifier, capacità,
 OID e proprietà di DB, ruoli e schemi, versioni e sonde SQL/TLS per ruolo.
