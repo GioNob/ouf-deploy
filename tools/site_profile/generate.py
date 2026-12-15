@@ -65,13 +65,7 @@ def _read(path, field):
 
 
 def _publisher(ci, field):
-    _require(contract.valid_repository(ci["repository"])
-             and contract.matches(contract.NAME, ci["workflow"])
-             and all(type(ci[k]) is int and ci[k] > 0
-                     for k in ("pullRequest", "runId", "runAttempt", "artifactId"))
-             and contract.matches(contract.SHA, ci["zipSha256"])
-             and contract.matches("[a-f0-9]{40}", ci["sourceCommit"]),
-             "INVALID_PROVENANCE", field)
+    _require(contract.valid_publisher(ci), "INVALID_PROVENANCE", field)
 
 
 def _package(package, module):
@@ -123,8 +117,7 @@ def _manifest(profile, manifest, active):
         bundle = manifest["gateways"][key]
         path = field + ".gateways.*"
         _fields(bundle, ("source", "placeholders", "services"), path)
-        _fields(bundle["source"], ("repository", "workflow", "pullRequest", "runId", "runAttempt",
-                                   "artifactId", "zipSha256", "sourceCommit"), path + ".source")
+        _fields(bundle["source"], contract.GATEWAY_CI_COORDINATES, path + ".source")
         _publisher(bundle["source"], path + ".source")
         _require(bundle["source"]["repository"].endswith("/ouf-api-gateway")
                  and isinstance(bundle["services"], dict)

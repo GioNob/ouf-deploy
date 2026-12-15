@@ -105,8 +105,20 @@ esistono soltanto nei test. Nessun campo del mandato abilita la simulazione.
 
 Ogni effetto richiede digest e review propri. Un intento senza esito
 o un esito `UNCERTAIN` interrompe la sequenza. La riconciliazione richiede
-`--resume-plan-sha256` con il digest originale e una nuova review della
-rilettura. L'esito locale massimo è `ISOLATED`. Il piano finale espone
+`--resume-plan-sha256` con il digest originale e una nuova review. Se
+l'inventario Docker o la lettura concorde del marker dimostrano l'assenza
+dell'effetto, `retry:` esegue l'azione una volta e conserva l'eventuale
+binding originale verificato. Se l'effetto è confermato, `reconcile:`
+attesta la rilettura senza ripetere l'azione. Una prova incompleta o
+discordante blocca la ripresa.
+
+Lo stesso inventario associa ogni volume al nome e al CID dell'unità.
+Solo `owner` può anche leggere il volume di `collector`, in sola lettura.
+Le destinazioni MCP sono vincolate ai listener risolti. La rotta interna
+ammette un solo nodo HTTP `roundrobin` sul relay autorizzato, senza plugin
+né riscritture. Le coordinate CI seguono lo schema chiuso del passo 03.
+
+L'esito locale massimo è `ISOLATED`. Il piano finale espone
 i candidati interni dopo le sonde. Non invia un dispatch né scrive rotte.
 Se il pacchetto contiene altre risorse o ritiri, resta esclusa anche la
 richiesta di piano per l'intero ZIP. Dichiarare un endpoint di recupero

@@ -85,7 +85,7 @@ def package(site, extra=False, edit=None):
         kinds.update({host: "string", port: "integer"})
         node = {"host": {"$installation": host}, "port": {"$installation": port}, "weight": 1}
         rows.append(row("routes", key, {"uri": "/internal/" + key, "methods": ["POST"],
-                    "upstream": {"type": "roundrobin", "nodes": [node]}, "plugins": {"fixture": common}}))
+                    "upstream": {"type": "roundrobin", "nodes": [node]}, "plugins": {}, "labels": common}))
     if extra:
         rows.append(row("routes", "outside", {"uri": "/outside"}))
     if edit:
@@ -103,6 +103,55 @@ def project(site, policy, ci, raw):
 
 
 class Projection(unittest.TestCase):
+    def test_route_alias_to_etcd_is_not_a_bundle_listener(self):
+        site = v2()
+        policy = profile(site)
+        client = site["endpoints"][policy["members"]["node-0"]["client"]]
+        site["endpoints"]["bundle"] = {k: client[k] for k in ("hostId", "internalOrigin", "tlsName", "caRef")}
+        site["endpoints"]["bundle"]["path"] = "/bundle"
+        del site["pki"]["certificates"]["bundle"]
+        with self.assertRaisesRegex(ValueError, ingress.SCOPE):
+            project(site, policy, *package(site))
+
+    def test_reserved_listener_cannot_be_an_mcp_destination(self):
+        for site in v3():
+            policy = profile(site)
+            ci, raw = package(site)
+            for role in ("authorizationBundle", "recovery"):
+                for ref in (policy["members"]["node-0"]["client"], "apisix", "semantic", "lake"):
+                    bad = deepcopy(site)
+                    ids = bad["modules"]["mcp"]["endpointIds"]
+                    for net in bad["networks"].values():
+                        for flow in net["flows"]:
+                            if flow["endpointId"] == ids[role]:
+                                flow["endpointId"] = ref
+                    ids[role] = ref
+                    with self.subTest(role=role, ref=ref), self.assertRaisesRegex(ValueError, ingress.SCOPE):
+                        project(bad, policy, ci, raw)
+
+    def test_bundle_rejects_rewrites_unknown_plugins_and_upstreams(self):
+        site = v2()
+        policy = profile(site)
+        for change in (lambda body: body["plugins"].update({"proxy-rewrite": {"uri": "/outside"}}),
+                       lambda body: body["plugins"].update({"unknown": {}}),
+                       lambda body: body["upstream"].update(type="unknown"),
+                       lambda body: body["upstream"].update(pass_host="rewrite"),
+                       lambda body: body["upstream"]["nodes"].append(body["upstream"]["nodes"][0])):
+            ci, raw = package(site, edit=lambda rows: change(rows[0]["body"]))
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, ingress.BUNDLE):
+                project(site, policy, ci, raw)
+
+    def test_ci_source_closed_before_projection(self):
+        site = v2()
+        policy = profile(site)
+        for extra in ({"password": "private-canary"}, {"runAttempt": True}, {"pullRequest": "123"}):
+            ci, raw = package(site)
+            ci["gateways"]["gateway"]["source"].update(extra)
+            site["release"]["manifestSha256"] = sha(ci)
+            with self.subTest(extra=extra), self.assertRaisesRegex(ValueError, ingress.BUNDLE) as error:
+                project(site, policy, ci, raw)
+            self.assertNotIn("private-canary", str(error.exception))
+
     def test_pet_gateway_081_v1_v2_v3_same_bundle_both_iam_modes(self):
         base, raw = package(v2())
         for site in v3():
@@ -201,14 +250,17 @@ class ClusterDouble(ingress.Etcd):
 
 
 class Runtime:
-    def __init__(self, journal):
-        self.units, self.actions = {}, []
+    def __init__(self, journal, machine):
+        self.actions = []
+        self.machine = machine
         self.failure = None
         self.etcd = ClusterDouble(journal / "fixture-store")
         self.journal = journal
 
-    def inventory(self):
-        units = deepcopy(self.units)
+    def inventory(self, live):
+        names = {u["container"]: k for k, u in self.spec["units"].items()}
+        units = {names[doc["name"]]: deepcopy(doc["proof"]) for doc in live["containers"]
+                 if doc["name"] in names}
         if self.failure == "owner" and "owner" in units:
             units["owner"]["healthy"] = False
         proofs = {k: v["sha256"] for k, v in ingress.key_files(self.journal, self.policy["keys"]).items()}
@@ -222,12 +274,21 @@ class Runtime:
 
     def prepare(self, name, plan):
         unit = self.spec["units"][name]
-        if name in self.units:
+        if any(doc["name"] == unit["container"] for doc in self.machine.live["containers"]):
             raise AssertionError("DUPLICATE")
         self.actions.append(name)
-        self.units[name] = {"cid": sha([name, plan]), "frameSha256": sha([unit, plan]), "configSha256": sha(unit),
-                            "imageId": unit["imageId"], "volumeId": unit["volumeId"],
-                            "healthy": True, "verifiedTls": True, "planSha256": plan}
+        proof = {"cid": sha([name, plan]), "frameSha256": sha([unit, plan]), "configSha256": sha(unit),
+                 "imageId": unit["imageId"], "volumeId": unit["volumeId"],
+                 "healthy": True, "verifiedTls": True, "planSha256": plan}
+        mounts = []
+        for field in ("volumeId", "collectorReadOnly"):
+            if field in unit:
+                key = unit[field]
+                volume = next(v for v in self.machine.live["volumes"] if v["Name"] == key)
+                mounts.append({"Type": "volume", "Name": key, "Source": volume["Mountpoint"],
+                               "Destination": self.machine.spec["volumes"][key]["path"], "RW": field == "volumeId"})
+        self.machine.live["containers"].append({"name": unit["container"], "id": proof["cid"], "proof": proof,
+            "running": True, "networks": {}, "ports": {}, "mounts": mounts})
         if self.failure == "crash":
             raise KeyboardInterrupt
         if self.failure == "uncertain":
@@ -295,7 +356,7 @@ class GovernedFixture(unittest.TestCase):
             path = self.files[key] = self.journal / ("a2-ingress-key-" + sha(ref))
             path.write_bytes(secrets.token_hex(32).encode())
             path.chmod(0o600)
-        self.runtime = Runtime(self.journal)
+        self.runtime = Runtime(self.journal, base.machine)
         self.simulate = True
         original = self.f.inst.exec
 
@@ -337,6 +398,64 @@ class ExistingIam(GovernedFixture):
 
 
 class Governed(GovernedFixture):
+    def test_volume_is_exclusive_to_the_verified_container(self):
+        result = self.step()
+        self.assertEqual(self.cli()["action"], "marker")
+        doc = self.base.machine.live["containers"][-1]
+        self.assertEqual(doc["id"], result["resources"]["units"]["etcd:node-0"]["cid"])
+        for change in ({"id": sha("foreign")}, {"name": "other-name"}, {"mounts": []},
+                       {"mounts": doc["mounts"] * 2}):
+            with patch.dict(doc, change), self.assertRaises(ValueError):
+                self.cli()
+        for change in ({"RW": False}, {"Type": "bind"}, {"Name": "owner"}, {"Source": "/unexpected"}):
+            with patch.dict(doc["mounts"][0], change), self.assertRaises(ValueError):
+                self.cli()
+        self.base.machine.live["containers"].append(dict(doc, name="foreign", id=sha("foreign")))
+        with self.assertRaisesRegex(ValueError, "VOLUME_IN_USE"):
+            self.cli()
+
+    def test_resume_before_effect_with_and_without_binding(self):
+        for action in ("etcd:node-0", "marker", "readers"):
+            plan = self.cli()
+            self.assertEqual(plan["action"], action)
+            self.approve(plan)
+            resume = plan["planSha256"]
+            if action == "etcd:node-0":
+                original = self.runtime.inventory
+
+                def stop_after_intent(*args):
+                    if ingress.paths(self.f.inst.ROOT, self.journal, plan["attempt"])[0].exists():
+                        raise KeyboardInterrupt
+                    return original(*args)
+
+                fault = patch.object(self.runtime, "inventory", stop_after_intent)
+            elif action == "marker":
+                fault = patch.object(self.runtime.etcd, "mark", side_effect=KeyboardInterrupt)
+            else:
+                fault = patch.object(self.runtime, "prepare", side_effect=OSError)
+            with fault, self.assertRaises(ValueError if action == "readers" else KeyboardInterrupt):
+                self.cli(plan)
+            path = ingress.binding_path(self.journal, action)
+            self.assertEqual(path.exists(), action == "readers")
+            if path.exists():
+                original_binding = path.read_bytes()
+                path.write_bytes(b"{}")
+                with self.assertRaisesRegex(ValueError, ingress.DRIFT):
+                    self.cli(resume=resume)
+                path.write_bytes(original_binding)
+            retry = self.cli(resume=resume)
+            self.assertEqual(retry["action"], "retry:" + action)
+            self.assertEqual(retry["effect"], "ABSENT")
+            with self.assertRaisesRegex(ValueError, ingress.REVIEW):
+                self.cli(retry, resume)
+            self.approve(retry)
+            result = self.cli(retry, resume)
+            if action != "marker":
+                self.assertEqual(result["resources"]["units"][action]["planSha256"], resume)
+            self.assertEqual(self.cli(retry, resume)["status"], "UNCHANGED")
+        self.assertEqual(self.runtime.actions, ["etcd:node-0", "readers"])
+        self.assertEqual(self.runtime.etcd.transactions, 1)
+
     def test_missing_native_iam_even_with_synthetic_assertion(self):
         self.simulate = False
         self.base.write("a2-iam.json", self.iam)
@@ -432,8 +551,13 @@ class Governed(GovernedFixture):
             with self.assertRaisesRegex(ValueError, ingress.RECONCILE):
                 self.cli(plan)
             resume = plan["planSha256"]
+            if fault == "crash":
+                doc = self.base.machine.live["containers"][-1]
+                with patch.dict(doc, running=False), self.assertRaisesRegex(ValueError, ingress.DRIFT):
+                    self.cli(resume=resume)
             recovery = self.cli(resume=resume)
             self.assertEqual(recovery["resume_plan"], resume)
+            self.assertEqual(recovery["effect"], "CONFIRMED")
             with self.assertRaisesRegex(ValueError, ingress.REVIEW):
                 self.cli(recovery, resume)
             self.approve(recovery)
@@ -575,6 +699,16 @@ class Isolated(unittest.TestCase):
         client = ClusterDouble(self.root / "kv")
         client.cluster = ingress.cluster_spec(site, "core", policy["members"])
         self.assertEqual(len(client.read(False)["memberIds"]), 3)
+        original = client.post
+
+        def partial(name, method, data):
+            reply = original(name, method, data)
+            if name == "node-1" and method == "kv/range":
+                reply["count"] = "1"
+            return reply
+
+        with patch.object(client, "post", partial), self.assertRaisesRegex(ValueError, ingress.DRIFT):
+            client.read(None)
         for fault in ("member", "quorum"):
             client.failure = fault
             with self.assertRaisesRegex(ValueError, ingress.QUORUM):

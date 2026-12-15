@@ -1,5 +1,10 @@
 # Stato corrente OUF
 
+15 dicembre 2026 · Sprint 04, task 15. Corretti offline i cinque rilievi
+sull'[ingresso interno](OUF_APISIX_RUNTIME_KEY.md#prima-preparazione-interna-con-a2).
+La ripresa distingue l'assenza accertata dall'effetto confermato e si
+ferma se la prova è incerta. Resta il blocco sul verificatore IAM del passo 14.
+
 15 dicembre 2026 · Sprint 04, task 12. Corretto offline il [provisioning
 PostgreSQL](OUF_MODULE_RELEASE.md#ricevute-e-ripresa) per revoca durante
 le sonde, ordine dei mount e avanzamento per azione esatta. Resta aperta

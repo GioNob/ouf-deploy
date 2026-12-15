@@ -179,6 +179,11 @@ class Etcd:
                 header = doc["header"]
                 require(header["cluster_id"] == cluster_id and header["member_id"] == ids[name], QUORUM)
             rows = result.get("kvs", [])
+            require(isinstance(rows, list) and not result.get("more")
+                    and ("count" not in result or str(result["count"]) == str(len(rows))), DRIFT)
+            if marked is None:
+                # Recovery discovers the marker once. All members must agree.
+                marked = bool(rows)
             require(len(rows) == int(marked) and (not marked or
                     (rows[0]["key"] == self.key and rows[0]["value"] == self.value
                      and rows[0]["version"] == "1")), DRIFT)
@@ -212,11 +217,20 @@ def key_files(journal, refs):
     return facts
 
 
+def gateway_source(distribution):
+    contract = networks.contract
+    require(isinstance(distribution, dict) and set(distribution) == {"source", "services", "placeholders"}, BUNDLE)
+    source = distribution["source"]
+    require(isinstance(source, dict) and source.keys() == set(contract.GATEWAY_CI_COORDINATES)
+            and contract.valid_publisher(source), BUNDLE, "$.manifest.gateways.*.source")
+    return source
+
+
 def release_plan(site, gateway, distribution, raw, policy, native):
     """Check all bytes. Never submit a subset under the digest of the whole ZIP."""
     active = {k: m for k, m in site["modules"].items() if m["enabled"]}
     mod = active[gateway]
-    source = distribution["source"]
+    source = gateway_source(distribution)
     request = {"operation": "gateway-release", "phase": "plan", "sourceCommit": source["sourceCommit"],
                "sourcePr": str(source["pullRequest"]), "sourceRun": str(source["runId"]),
                "artifact": str(source["artifactId"])}
@@ -281,16 +295,49 @@ def release_plan(site, gateway, distribution, raw, policy, native):
             selector = body["uri"], verb
             require(verb in {"GET", "POST", "PUT", "DELETE", "PATCH"} and selector not in selectors, BUNDLE)
             selectors.add(selector)
-        upstream = body["upstream"]
-        require(upstream.get("scheme", "http") == "http" and set(upstream) <= {"scheme", "type", "nodes"},
-                BUNDLE)
-        node, = upstream["nodes"]
-        matches(node, {"host": listener["tlsName"], "port": listener["listenPort"], "weight": 1}, BUNDLE)
+        # No route plugin is authorized by the private relay contract.
+        matches(body.get("plugins", {}), {}, BUNDLE)
+        upstream = body.get("upstream")
+        require(isinstance(upstream, dict), BUNDLE)
+        node = {"host": listener["tlsName"], "port": listener["listenPort"], "weight": 1}
+        matches({"scheme": "http", **upstream},
+                {"scheme": "http", "type": "roundrobin", "nodes": [node]}, BUNDLE)
         candidates[key] = {"service": service, "bodySha256": digest(body)}
     require(candidates, BUNDLE)
     complete = len(candidates) == len(verified["resources"]) and not verified["retired"]
     return {"source": source, "candidates": candidates, "relays": relays, "valuesSha256": digest(values),
             "request": request if complete else {}, "bundleSha256": native.bundle.digest(document)}
+
+
+def mcp_destinations(site, ci, host, gateway, reserved, relays):
+    from tools.site_profile.validate import _networks, _listeners
+
+    active = {k: m for k, m in site["modules"].items() if m["enabled"]}
+    subnets, _, allocations = _networks(site, active)
+    targets, _, owners = _listeners(site, active, subnets, allocations, ci["gateways"])
+    reserved = reserved.union(owners)
+    for kind in ("databases", "s3"):
+        reserved.update(targets.get(row["endpointId"]) for row in site["storage"][kind].values())
+    destinations, roles = {}, {}
+    for key, mod in active.items():
+        ids = mod["endpointIds"]
+        if mod["module"] != "mcp" or owners.get(targets[ids["gateway"]]) != gateway:
+            continue
+        resolved = {}
+        for role in ("gateway", "recovery", "authorizationBundle"):
+            ref = ids[role]
+            listener = targets[ref]
+            if role != "gateway":
+                require(listener not in reserved and roles.setdefault(listener, role) == role, SCOPE)
+            ep = site["endpoints"][ref]
+            require(ep["hostId"] == host and ep["internalOrigin"].startswith("https://")
+                    and "publicOrigin" not in ep and "publicOrigin" not in site["endpoints"][listener], TLS)
+            resolved[role] = {**ep, "endpointId": ref, "listenerId": listener}
+        # Recovery is a declared dependency only. Its route is not supplied by 20.
+        require(all(relay["path"] != resolved["recovery"]["path"] for relay in relays.values()), BUNDLE)
+        destinations[key] = {k: resolved[k] for k in ("gateway", "authorizationBundle")}
+    require(destinations, SCOPE)
+    return destinations
 
 
 def desired(site, ci, net, host, policy, native, raw):
@@ -310,20 +357,6 @@ def desired(site, ci, net, host, policy, native, raw):
     public_closed = endpoint(site, listener, host)
     distribution = ci["gateways"][gateway]
     release = release_plan(site, gateway, distribution, raw, policy, native)
-    destinations = {}
-    for key, mod in site["modules"].items():
-        if mod["module"] != "mcp" or not mod["enabled"] or mod["endpointIds"]["gateway"] != listener:
-            continue
-        targets = {role: site["endpoints"][mod["endpointIds"][role]]
-                   for role in ("gateway", "recovery", "authorizationBundle")}
-        require(all(ep["hostId"] == host and ep["internalOrigin"].startswith("https://")
-                    and "publicOrigin" not in ep for ep in targets.values())
-                and len({ep["internalOrigin"] for ep in targets.values()}) == 3, TLS)
-        # Recovery is a declared dependency only. Its route is not supplied by 20.
-        require(all(relay["path"] != targets["recovery"]["path"]
-                    for relay in release["relays"].values()), BUNDLE)
-        destinations[key] = {k: targets[k] for k in ("gateway", "authorizationBundle")}
-    require(destinations, SCOPE)
     cluster = cluster_spec(site, host, policy["members"])
     units, stores = {}, set()
     names = set(net["containerNames"].values())
@@ -352,7 +385,10 @@ def desired(site, ci, net, host, policy, native, raw):
     require(units["caddy"]["listener"] == public_closed, CLOSED)
     endpoints = [u["listener"] for u in units.values() if "listener" in u]
     endpoints.extend(ep for pair in cluster["members"].values() for ep in pair.values())
-    require(len({ep["endpointId"] for ep in endpoints}) == len(endpoints), SCOPE)
+    reserved = {ep["endpointId"] for ep in endpoints}
+    require(len(reserved) == len(endpoints), SCOPE)
+    reserved.update(r["endpointId"] for r in policy["relays"].values())
+    destinations = mcp_destinations(site, ci, host, gateway, reserved, release["relays"])
     for ep in endpoints + [r["listen"] for r in release["relays"].values()]:
         require(any(ip_address(ep["listenAddress"]) in ip_network(net["subnets"][n])
                     for n in module["networkIds"]), SCOPE)
@@ -368,6 +404,50 @@ def desired(site, ci, net, host, policy, native, raw):
 def site_runtime(journal, site, cfg, policy, spec):
     """No step-14 native verifier in this revision. A JSON assertion is never authority."""
     raise bootstrap.Invalid(IAM, "$.iam")
+
+
+def inventory(adapter, runtime, spec, storage, sealed):
+    """Use one Engine snapshot for unit proofs and step 10's volume checks."""
+    live = adapter.inventory()
+    require(isinstance(live["containers"], list), networks.INVENTORY)
+    observed = runtime.inventory(live)
+    units = observed["units"]
+    require(isinstance(units, dict), networks.INVENTORY)
+    names = {u["container"]: k for k, u in spec["units"].items()}
+    cids = {row["cid"] for row in units.values()}
+    require(len(cids) == len(units), DRIFT)
+    seen, containers = set(), []
+    for doc in live["containers"]:
+        key = names.get(doc["name"])
+        if key is None:
+            require(doc["id"] not in cids, DRIFT)
+            containers.append(doc)
+            continue
+        require(key in units and key not in seen and doc["id"] == units[key]["cid"]
+                and doc["running"] is True, DRIFT)
+        seen.add(key)
+        unit = spec["units"][key]
+        expected = {unit["volumeId"]: True}
+        if "collectorReadOnly" in unit:
+            expected[unit["collectorReadOnly"]] = False
+        other = []
+        for mount in doc["mounts"]:
+            volume = mount.get("Name")
+            if volume not in expected:
+                other.append(mount)
+                continue
+            writable = expected.pop(volume)
+            require(mount["Type"] == "volume" and mount["RW"] is writable
+                    and mount["Source"] == sealed["volume:" + volume]["Mountpoint"]
+                    and mount["Destination"] == storage["volumes"][volume]["path"], CUSTODY)
+        require(not expected, CUSTODY)
+        # Leave every other mount, including duplicates and bind aliases, to check_mounts.
+        containers.append(dict(doc, mounts=other))
+    require(seen == units.keys(), DRIFT)
+    facts = {}
+    require(not networks.storage_facts(storage, dict(live, containers=containers), adapter, facts), CUSTODY)
+    matches(facts, sealed, DRIFT)
+    return observed
 
 
 def foundation(inst, args, source, cfg, book, native):
@@ -398,8 +478,7 @@ def foundation(inst, args, source, cfg, book, native):
     matches(policy, expected, promotion.MANDATE)
     promotion.current(policy, "validFrom", promotion.MANDATE, datetime.now(timezone.utc))
     net = networks.desired(site, ci, host)
-    artifact = ci["gateways"][policy["gateway"]]["source"]
-    require(re.fullmatch(SHA, artifact["zipSha256"]), BUNDLE)
+    artifact = gateway_source(ci["gateways"][policy["gateway"]])
     raw, file_id = private_bytes(journal / ("a2-ingress-" + artifact["zipSha256"] + ".zip"), native.bundle.LIMIT)
     spec = desired(site, ci, net, host, policy, native, raw)
     # 10's volume identities survive preparation. Recheck the selected stores only.
@@ -407,12 +486,12 @@ def foundation(inst, args, source, cfg, book, native):
     _, _, _, socket_path, net_pins, _, _ = networks.authorize(inst, cfg, source, network_args)
     adapter = networks.Linux(socket_path)
     stores = {u["volumeId"]: net["volumes"][u["volumeId"]] for u in spec["units"].values()}
-    volume_facts = {}
-    require(not networks.storage_facts(dict(net, volumes=stores), adapter.inventory(), adapter, volume_facts),
-            CUSTODY)
+    storage = dict(net, volumes=stores)
     closed = promotion.record(sorted(journal.glob("site-networks-*.result.json"))[-1], DRIFT)
     require(digest(closed) == policy["networksReceiptSha256"], DRIFT)
-    matches(volume_facts, {k: closed["resources"][k] for k in volume_facts}, DRIFT)
+    resources = {"volume:" + v for v in stores}
+    resources.update("directory:" + d for d in networks.directory_specs(storage))
+    volume_facts = {k: closed["resources"][k] for k in resources}
     for name, pair in spec["cluster"]["members"].items():
         unit = spec["units"]["etcd:" + name]
         base = Path(grant["bindRoot"]) / "pki"
@@ -439,6 +518,7 @@ def foundation(inst, args, source, cfg, book, native):
             and iam["operation"] == {"keycloak-ouf": "iam-create", "existing-iam": "iam-check"}[site["iam"]["kind"]]
             and iam["iamSha256"] == digest(site["iam"]) and digest(iam) == policy["iamReceiptSha256"], IAM)
     matches({k: iam[k] for k in identity}, identity, IAM)
+    live = inventory(adapter, runtime, spec, storage, volume_facts)
     used.update(promotion.review_keys(iam))
     pins = {**identity, **scope, "step": "15", "instanceId": policy["gateway"], "seedRef": cfg["seedRef"],
             "configSha256": digest(cfg), "mandateSha256": digest(policy), "desiredSha256": digest(spec),
@@ -449,10 +529,7 @@ def foundation(inst, args, source, cfg, book, native):
     def recheck():
         matches(networks.authorize(inst, cfg, source, network_args)[4], net_pins, DRIFT)
         matches(material.read(), state, TLS)
-        fresh_volumes = {}
-        require(not networks.storage_facts(dict(net, volumes=stores), adapter.inventory(), adapter, fresh_volumes),
-                CUSTODY)
-        matches(fresh_volumes, volume_facts, CUSTODY)
+        matches(inventory(adapter, runtime, spec, storage, volume_facts), live, DRIFT)
         matches(promotion.record(path, promotion.MANDATE), policy, promotion.MANDATE)
         cert_scope = dict(scope, operation=pki.OP)
         matches(promotion.record(journal / f"a2-mandate-{digest(cert_scope)}.json", promotion.MANDATE),
@@ -474,7 +551,7 @@ def foundation(inst, args, source, cfg, book, native):
         for doc in (policy, grant):
             promotion.current(doc, "validFrom", promotion.MANDATE, now)
 
-    return pins, used, spec, runtime, keys, recheck
+    return pins, used, spec, runtime, keys, recheck, live
 
 
 def binding_path(journal, key):
@@ -486,14 +563,24 @@ def binding(spec, key, plan_sha):
             "planSha256": plan_sha, "configuration": spec["units"][key]}
 
 
-def observe(journal, spec, runtime, keys, completed, origins):
+def observe(journal, spec, runtime, keys, completed, origins, live, recovering=None):
     """An explicit empty inventory is required on first installation. No adoption."""
     began = time.monotonic_ns()
-    live = runtime.inventory()
     require(live["public"] is False and live["publishedPorts"] == [] and live["routes"] == [], CLOSED)
+    if recovering is not None and recovering in live["units"]:
+        completed = [*completed, recovering]
     expected = [k for k in completed if k in spec["units"]]
-    require(set(live["units"]) == set(expected) == set(origins), DRIFT)
-    require(set(journal.glob("a2-ingress-binding-*")) == {binding_path(journal, k) for k in expected}, DRIFT)
+    require(set(live["units"]) == set(expected), DRIFT)
+    files = set(journal.glob("a2-ingress-binding-*"))
+    bound = None
+    if recovering in spec["units"] and recovering not in expected:
+        path = binding_path(journal, recovering)
+        if path in files:
+            document = promotion.record(path, CUSTODY)
+            matches(document, binding(spec, recovering, origins[recovering]), DRIFT)
+            bound = digest(document)
+            files.remove(path)
+    require(files == {binding_path(journal, k) for k in expected}, DRIFT)
     resources = {"public": False, "units": {}}
     seen = set()
     for key in expected:
@@ -511,7 +598,7 @@ def observe(journal, spec, runtime, keys, completed, origins):
             "cid", "imageId", "frameSha256", "configSha256", "volumeId", "planSha256")}
         resources["units"][key]["bindingSha256"] = digest(document)
     if all("etcd:" + name in completed for name in spec["cluster"]["members"]):
-        resources["etcd"] = runtime.etcd.read("marker" in completed)
+        resources["etcd"] = runtime.etcd.read(None if recovering == "marker" else "marker" in completed)
     if "apisix" in completed:
         matches(live["keyProofs"], {k: v["sha256"] for k, v in keys.items()}, CUSTODY)
     if "caddy" in completed:
@@ -531,7 +618,7 @@ def observe(journal, spec, runtime, keys, completed, origins):
             resources["upstreams"][service] = proof["receiptSha256"]
     probes = [{"name": "private-ingress-readback", "status": "VERIFIED",
                "durationMs": (time.monotonic_ns() - began) // 1_000_000}]
-    return resources, probes
+    return resources, probes, bound
 
 
 def transition(before, after, action):
@@ -549,6 +636,30 @@ def transition(before, after, action):
             for key in ("listeners", "destinations", "upstreams"):
                 expected[key] = after[key]
     matches(after, expected, DRIFT)
+
+
+def recovery_step(spec, action, prior, observed, recovery, bound):
+    """Only proven absence permits a new effect. Confirmed effects are read-only."""
+    if not recovery:
+        matches(observed, prior, DRIFT)
+        return action, {}
+    effect = "UNCERTAIN"
+    if canonical(observed) == canonical(prior) and action != "gateway-plan":
+        if "confirmedSha256" not in recovery:
+            effect = "ABSENT"
+    else:
+        transition(prior, observed, action)
+        if "confirmedSha256" not in recovery or digest(observed) == recovery["confirmedSha256"]:
+            effect = "CONFIRMED"
+    require(effect != "UNCERTAIN", RECONCILE)
+    details = dict(recovery, effect=effect)
+    if effect == "ABSENT" and action in spec["units"]:
+        expected = digest(binding(spec, action, recovery["resume_plan"]))
+        require(bound == expected or (bound is None and not recovery.get("bindingRequired")), RECONCILE)
+        details["bindingSha256"] = bound
+    else:
+        require(bound is None, RECONCILE)
+    return ("retry:" if effect == "ABSENT" else "reconcile:") + action, details
 
 
 def proposal(pins, spec, before, action, attempt, previous, recovery):
@@ -608,12 +719,9 @@ def history(root, journal, pins, spec, used, resume, pending=None):
         require(set(intent) == {"plan", "review", "startedAt"} and len(done) < len(spec["sequence"]), RECONCILE)
         action = spec["sequence"][len(done)]
         before = intent["plan"]["before"]
-        if recovery:
-            transition(state, before, action)
-        else:
-            matches(before, state, DRIFT)
-        proposed = proposal(pins, spec, before, ("reconcile:" if recovery else "") + action,
-                            attempt, previous, recovery)
+        operation, details = recovery_step(spec, action, state, before, recovery,
+                                           intent["plan"].get("bindingSha256"))
+        proposed = proposal(pins, spec, before, operation, attempt, previous, details)
         matches(intent["plan"], proposed, RECONCILE)
         if not recovery and action in spec["units"]:
             origins[action] = proposed["planSha256"]
@@ -636,7 +744,11 @@ def history(root, journal, pins, spec, used, resume, pending=None):
                 require(type(duration) is int and duration >= 0, RECONCILE)
                 probes = [{"name": "private-ingress-readback", "status": "VERIFIED", "durationMs": duration}]
                 transition(state, observed, action)
-                if recovery:
+                if action in spec["units"]:
+                    row = observed["units"][action]
+                    require(row["planSha256"] == origins[action] and row["bindingSha256"] ==
+                            digest(binding(spec, action, origins[action])), RECONCILE)
+                if details.get("effect") == "CONFIRMED":
                     matches(observed, before, DRIFT)
                 state = observed
             matches(result, receipt(intent, observed, probes, finished, elapsed, uncertain), RECONCILE)
@@ -644,6 +756,10 @@ def history(root, journal, pins, spec, used, resume, pending=None):
         if uncertain:
             recovery = {"resume_plan": recovery.get("resume_plan", proposed["planSha256"]),
                         "previousIntentSha256": digest(intent)}
+            if details.get("effect") == "CONFIRMED":
+                recovery["confirmedSha256"] = digest(before)
+            if details.get("bindingSha256"):
+                recovery["bindingRequired"] = True
         else:
             done.append(action)
             last, recovery = result, {}
@@ -658,23 +774,28 @@ def execute(inst, args, source, cfg, book, native):
     bootstrap.private_dir(journal, 0)
 
     def inspect(pending=None, after=False):
-        pins, used, spec, runtime, keys, recheck = foundation(inst, args, source, cfg, book, native)
+        pins, used, spec, runtime, keys, recheck, live = foundation(inst, args, source, cfg, book, native)
         done, prior, attempt, recovery, previous, last, origins = history(
             inst.ROOT, journal, pins, spec, used, args.resume_plan_sha256, pending)
         sequence = spec["sequence"]
-        predicted = sequence[:len(done) + int(bool(recovery) or after)]
-        if after and not recovery and predicted[-1] in spec["units"]:
-            origins[predicted[-1]] = pending["plan"]["planSha256"]
-        state, probes = observe(journal, spec, runtime, keys, predicted, origins)
+        action = sequence[len(done)] if len(done) < len(sequence) else None
+        if after and not recovery and action in spec["units"]:
+            origins[action] = pending["plan"]["planSha256"]
+        state, probes, bound = observe(journal, spec, runtime, keys, done + ([action] if after else []),
+                                       origins, live, action if recovery and not after else None)
         recheck()
-        if recovery or after:
-            transition(prior, state, sequence[len(done)])
-        else:
+        if action is None:
             matches(state, prior, DRIFT)
-        if len(done) == len(sequence):
             return None, last, runtime, state, probes, used, spec, recheck
-        action = ("reconcile:" if recovery else "") + sequence[len(done)]
-        plan = proposal(pins, spec, state if recovery else prior, action, attempt, previous, recovery)
+        before = state
+        if after:
+            transition(prior, state, action)
+            before = pending["plan"]["before"]
+            bound = pending["plan"].get("bindingSha256")
+            if pending["plan"].get("effect") == "CONFIRMED":
+                matches(state, before, DRIFT)
+        operation, details = recovery_step(spec, action, prior, before, recovery, bound)
+        plan = proposal(pins, spec, before, operation, attempt, previous, details)
         return plan, last, runtime, state, probes, used, spec, recheck
 
     plan, last, _, state, _, used, spec, _ = inspect()
@@ -709,14 +830,19 @@ def execute(inst, args, source, cfg, book, native):
     bootstrap.append_record(inst, start, intent)
     try:
         runtime, _, _, guard = verify(intent)
-        action = plan["action"]
+        action = plan["action"].removeprefix("retry:")
         if action == "marker":
             runtime.etcd.mark(state["etcd"]["clusterId"], guard)
-        elif "resume_plan" not in plan and action != "gateway-plan":
+        elif action in spec["units"]:
             # The installation adapter consumes only the sealed, private binding.
-            bootstrap.append_record(inst, binding_path(journal, action), binding(spec, action, plan["planSha256"]))
+            origin = plan.get("resume_plan", plan["planSha256"])
+            path = binding_path(journal, action)
+            document = binding(spec, action, origin)
+            if not plan.get("bindingSha256"):
+                bootstrap.append_record(inst, path, document)
             guard()
-            runtime.prepare(action, plan["planSha256"])
+            matches(promotion.record(path, CUSTODY), document, CUSTODY)
+            runtime.prepare(action, origin)
         _, observed, probes, _ = verify(intent, True)
         uncertain = False
     except Exception:
