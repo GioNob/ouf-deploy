@@ -1,5 +1,11 @@
 # Stato corrente OUF
 
+15 dicembre 2026 · Task 94. L'[impronta v4 di D-144](design/SEMANTIC_ROW_MODEL_SWITCHES.md#materiali-e-credenziali-runtime-task-94)
+conserva i byte della configurazione e verifica le credenziali opache
+tramite struttura e metadati stabili, anche sul CID entrante. Prove locali
+con fixture sintetiche. Dopo la review rifissare il kit 46, rigenerare
+i pin dei materiali e la ricevuta di calcolo. Nessun intervento sul sito.
+
 15 dicembre 2026 · Task 91-d. [D-144](design/SEMANTIC_ROW_MODEL_SWITCHES.md#stato-sql-e-digest-locale-d-144)
 sostituisce i controlli remoti di D-141 con due letture SQL V33 e il
 calcolo isolato con #88. Il [vincolo v3](design/SEMANTIC_ROW_MODEL_SWITCHES.md#vincolo-del-sito-per-d-144)

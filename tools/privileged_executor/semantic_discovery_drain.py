@@ -16,7 +16,7 @@ from module_release.contract import Held as EngineHeld
 from module_release.docker import Docker
 import semantic_database as database
 from semantic_t2_install_books import (STEP_A, channel_source, check_configtree, check_drain_observation, check_java_keys,
-                                       drain_profile, drained_file, evidence_digest, row_bytes, unique)
+                                       competing_property, drain_profile, drained_file, evidence_digest, row_bytes, unique)
 from store import read, save
 
 
@@ -31,9 +31,10 @@ BEGIN_FILES = {"discovery-begin.claim", "discovery-begin.receipt"}
 MATERIALS = "SEMANTIC_DISCOVERY_MATERIALS_DRIFT"
 CALCULATOR = "SEMANTIC_DISCOVERY_CALCULATION_HELD"
 HARNESS = "discovery-digest.jar"
-INPUT_POLICY = "ouf.discovery.placeholders.v3"
+INPUT_POLICY = "ouf.discovery.materials.v4"
 RESERVED = ("java.", "jdk.", "sun.", "user.", "os.", "file.", "line.", "path.", "loader.", "spring.boot.loader.")
 ENV_REFERENCE = re.compile(r"([A-Za-z_][A-Za-z0-9_.-]*)(?=[:}])")
+JAVA_OPTIONS = ("JDK_JAVA_OPTIONS", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS")
 
 
 def material_check(condition, _code):
@@ -64,7 +65,7 @@ def calculator_command(inputs_only):
             "-cp", "/app/application.jar", "org.springframework.boot.loader.launch.PropertiesLauncher"]
 
 
-def check_inputs(config, env, mounts, *, pending=None):
+def check_inputs(config, env, mounts, *, pending=None, references=None):
     entries = dict(entry.split("=", 1) for entry in env)
     # A dotted ENV key is never a configuration definition.
     names = {key for key in entries if "." not in key}
@@ -73,7 +74,8 @@ def check_inputs(config, env, mounts, *, pending=None):
         tree = channel_source(entries["SPRING_CONFIG_IMPORT"], True, mounts, material_check)
         check_configtree(tree, material_check, names=names)
     # Collect the entire -D namespace first, including definitions after a reference.
-    options = (config.get("Entrypoint") or []) + (config.get("Cmd") or []) + calculator_command(False)
+    entry = config.get("Entrypoint") or []
+    options = entry + (config.get("Cmd") or [])
     properties = set()
     decoded = []
 
@@ -81,30 +83,142 @@ def check_inputs(config, env, mounts, *, pending=None):
         properties.add(key)
         decoded.append(value)
 
-    for key in ("JDK_JAVA_OPTIONS", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS"):
+    for key in JAVA_OPTIONS:
         value = entries.get(key, "")
         try:
             options.extend(shlex.split(value))
         except ValueError:
             raise Held(MATERIALS) from None
+    if references is not None:
+        references.launch(config, entries, options[len(ENTRY):] if entry == ENTRY else options, mounts)
+    options.extend(calculator_command(False))
     for token in options:
         if token.startswith("@"):
             path = channel_source(token, False, mounts, material_check)
+            if references is not None:
+                # The subsequent byte commitment must cover this very parse.
+                references.argfiles.setdefault(path, path.lstat())
             check_java_keys(path, material_check, inspect_property=remember)
         elif token.startswith("-D"):
             properties.add(token[2:].partition("=")[0])
     for value in [*env, *options, *names, *decoded]:
         check_placeholders(value, names, properties, pending=pending)
+    if references is not None:
+        for value in decoded:
+            references.include(value)
     return tree, names, properties
 
 
-def content_identity(path, *, tree=None, tree_names=None, properties=None, pending=None):
+class MaterialReferences:
+    """Prove disjointness in the container namespace, never by host basename or file content."""
+
+    def __init__(self):
+        self.paths = set()
+        self.credentials = set()
+        self.argfiles = {}
+        self.closed = False
+
+    def include(self, value):
+        # Relative paths are covered by the working directory. Do not guess at
+        # interpolated paths, escapes, parent traversal or encoded file URIs.
+        if ("${" in value or "\\" in value or re.search(r"(^|[/:=])\.\.(/|$)", value)
+                or ("file:" in value and "%" in value)):
+            self.closed = False
+        if "/" not in value:
+            return
+        if any(c in value for c in "%*?[]") or any(char.isspace() for char in value.strip()):
+            self.closed = False
+        # Keep the whole literal too, since separators can occur in POSIX paths.
+        for part in [value.strip(), *re.split(r"[:,;=]", value.strip())]:
+            if part.startswith("/"):
+                self.paths.add(PurePosixPath("/" + part.lstrip("/")))
+
+    def launch(self, config, entries, java, mounts):
+        self.closed = bool(java and java[0] == "java" and "-jar" in java)
+        # Boot can discover additional profiles and transitive imports under
+        # the working directory. We cannot prove their closure from inspect.
+        cwd = PurePosixPath(config["WorkingDir"])
+        if ".." in cwd.parts or any(PurePosixPath(m["Destination"]).is_relative_to(cwd)
+                                    or not re.fullmatch(r"/[A-Za-z0-9_./-]+", m["Destination"]) for m in mounts):
+            self.closed = False
+        self.paths.add(cwd)
+        for key, value in entries.items():
+            if key == "SPRING_CONFIG_IMPORT":
+                self.include(value)
+            elif key in JAVA_OPTIONS:
+                continue  # parsed below, including quoted and decoded -D values
+            elif re.sub("[^A-Z0-9]", "", key.upper()).startswith(("SPRINGCONFIG", "SPRINGAPPLICATIONJSON")):
+                self.closed = False
+            elif key.endswith(("_TOKEN_FILE", "_SECRET_FILE", "_CREDENTIAL_FILE")):
+                # Env binds the locator. It cannot override a configuration use.
+                if re.fullmatch(r"/[A-Za-z0-9_./-]+", value) and ".." not in PurePosixPath(value).parts:
+                    self.credentials.add(PurePosixPath(value))
+                elif value:
+                    self.closed = False
+            else:
+                self.include(value)
+        for option in java[1:]:
+            if option.startswith("@"):
+                self.include(option[1:])
+            elif option.startswith("-D"):
+                name, _, value = option[2:].partition("=")
+                if competing_property(name):
+                    self.closed = False
+                self.include(value)
+            elif option.startswith("/"):
+                self.include(option)
+            elif option != "-jar" and not option.startswith("-XX:MaxRAMPercentage="):
+                self.closed = False
+
+    def opaque(self, dest, mount, directory):
+        if not self.closed or any(dest.is_relative_to(path) for path in self.paths):
+            return False
+        # A mixed mount needs a positive credential locator for the individual
+        # leaf. An isolated directory is disjoint as a whole. A lone bind with
+        # unknown purpose remains byte-bound.
+        if not any(path.is_relative_to(mount) for path in self.paths):
+            return directory or dest != mount or dest in self.credentials
+        if directory:
+            return any(path.parent == dest and self.opaque(path, mount, False) for path in self.credentials)
+        return dest in self.credentials
+
+
+def stable_metadata(info):
+    return info.st_mode, info.st_uid, info.st_gid
+
+
+def unchanged(before, after):
+    return (os.path.samestat(before, after) and before.st_ctime_ns == after.st_ctime_ns
+            and before.st_mtime_ns == after.st_mtime_ns and before.st_size == after.st_size)
+
+
+def content_identity(path, *, tree=None, tree_names=None, properties=None, pending=None,
+                     references=None, mount=None, dest=None):
     """Fingerprint a regular file or a complete tree, without following links."""
     before = path.lstat()
-    if stat.S_ISDIR(before.st_mode):
+    directory = stat.S_ISDIR(before.st_mode)
+    if references is not None and path in references.argfiles:
+        need(unchanged(references.argfiles[path], before), MATERIALS)
+    opaque = references is not None and references.opaque(dest, mount, directory)
+    if directory:
+        children = sorted(path.iterdir())
+        # Read a nested configtree before its siblings, including credentials
+        # in the same bind. A property can turn a sibling into material.
+        order = children
+        if tree is not None and path in tree.parents:
+            order = sorted(children, key=lambda p: p != tree and p not in tree.parents)
         result = digest({child.name: content_identity(child, tree=tree, tree_names=tree_names,
-                                                      properties=properties, pending=pending)
-                         for child in sorted(path.iterdir())})
+                                                      properties=properties, pending=pending,
+                                                      references=references, mount=mount,
+                                                      dest=dest / child.name if dest is not None else None)
+                         for child in order})
+        if opaque:
+            # rename(2) also changes the parent timestamps, even in a mixed
+            # directory. Check its identity and exact membership instead.
+            need(children == sorted(path.iterdir()), MATERIALS)
+    elif opaque:
+        need(stat.S_ISREG(before.st_mode), MATERIALS)
+        result = None
     else:
         need(stat.S_ISREG(before.st_mode), MATERIALS)
         flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
@@ -114,19 +228,25 @@ def content_identity(path, *, tree=None, tree_names=None, properties=None, pendi
                 result = hashlib.file_digest(stream, "sha256").hexdigest()
             else:
                 data = stream.read()
-                check_placeholders(data.decode("utf-8", "surrogateescape"), tree_names, properties, pending=pending)
+                value = data.decode("utf-8", "surrogateescape")
+                check_placeholders(value, tree_names, properties, pending=pending)
+                if references is not None:
+                    references.include(value)
                 result = hashlib.sha256(data).hexdigest()
     after = path.lstat()
-    need(os.path.samestat(before, after) and before.st_ctime_ns == after.st_ctime_ns
-         and before.st_mtime_ns == after.st_mtime_ns and before.st_size == after.st_size, MATERIALS)
-    return digest([before.st_mode, before.st_uid, before.st_gid, result])
+    need(stable_metadata(before) == stable_metadata(after), MATERIALS)
+    if opaque and directory:
+        need(os.path.samestat(before, after), MATERIALS)
+    elif not opaque:
+        need(unchanged(before, after), MATERIALS)
+    return digest([*stable_metadata(before), result])
 
 
 def configuration_frame(config, mounts, image):
     return checked_configuration(config, mounts, image)[0]
 
 
-def checked_configuration(config, mounts, image, *, pending=None):
+def checked_configuration(config, mounts, image, *, pending=None, references=None):
     """The same complete Docker inputs for review, calculation and the incoming gate."""
     env = config["Env"]
     names = set()
@@ -151,20 +271,30 @@ def checked_configuration(config, mounts, image, *, pending=None):
     effective = released_environment(env)
     frame = dict(Image=image, Env=effective, WorkingDir=config["WorkingDir"], User=config["User"],
                  Mounts=sorted(mounts, key=lambda mount: mount["Destination"]))
-    return frame, check_inputs(config, effective, mounts, pending=pending)
+    return frame, check_inputs(config, effective, mounts, pending=pending, references=references)
 
 
 def material_frame(config, mounts, image, harness_sha, *, root=None, pending=None):
-    frame, (tree, names, properties) = checked_configuration(config, mounts, image, pending=pending)
+    refs = MaterialReferences()
+    frame, (tree, names, properties) = checked_configuration(config, mounts, image, pending=pending, references=refs)
     contents = {}
-    for mount in frame["Mounts"]:
+
+    # Finish reading property values before deciding whether any other mount is opaque.
+    def supplies_tree(mount):
+        source = Path(mount["Source"])
+        return tree is not None and (source == tree or source in tree.parents)
+
+    for mount in sorted(frame["Mounts"], key=supplies_tree, reverse=True):
         dest = mount["Destination"]
         source = Path(mount["Source"])
-        contents[dest] = content_identity(source, tree=tree, tree_names=names, properties=properties, pending=pending)
+        target = PurePosixPath(dest)
+        scope = dict(references=refs, mount=target, dest=target)
+        contents[dest] = content_identity(source, tree=tree, tree_names=names, properties=properties, pending=pending,
+                                          **scope)
         if root is not None:
             # Docker inspect alone cannot detect an old inode retained by a bind.
-            live = root.joinpath(*PurePosixPath(dest).parts[1:])
-            need(content_identity(live) == contents[dest], MATERIALS)
+            live = root.joinpath(*target.parts[1:])
+            need(content_identity(live, **scope) == contents[dest], MATERIALS)
     return {"policy": INPUT_POLICY, "activeReferences": sorted(pending or ()),
             "dockerEnv": list(config["Env"]), "frame": frame,
             "entrypoint": config.get("Entrypoint"), "cmd": config.get("Cmd"),

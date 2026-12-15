@@ -186,8 +186,39 @@ configtree. Entrambi gli YAML definiscono `spring.application.name` e lo
 richiamano alla riga 17. D-080 lascia la sola password nel configtree.
 Per B la fixture crea il mirror via Engine mantenendo l'ordine dell'ENV
 dell'origine e confronta l'intera lista con la proiezione A2 prima di
-applicare le assegnazioni post-USR1. Rigenerare i pin del JAR e dei
-materiali per `ouf.discovery.placeholders.v3` dopo la qualifica hosted.
+applicare le assegnazioni post-USR1.
+
+#### Materiali e credenziali runtime (task 94)
+
+`ouf.discovery.materials.v4` mantiene i controlli sui placeholder di v3.
+La versione entra nello SHA-256 dei materiali. I campi di profilo, piano
+e ricevuta restano invariati. Rigenerare entrambi i pin dei materiali e
+la ricevuta di calcolo con lo stesso codice A2 usato al gate. Le ricevute
+v3 non sono riutilizzabili.
+
+In Semantic #88 (`2f3c3a81`), `DiscoveryService` costruisce il digest con
+frame, versione, policy, capacità, recovery e inventario dei provider.
+`SchemaGovProvider.gatewayIdentity` include il riferimento alla credenziale.
+La lettura per l'autenticazione avviene separatamente. L'identità di
+`OntopiaMirrorProvider` dipende invece dallo snapshot. Restano vincolati
+il percorso della credenziale nell'ENV e i byte dello snapshot referenziato.
+
+A2 usa i percorsi **nel container**. Per l'avvio Java diretto o tramite
+il gate revisionato controlla ENV effettivo, opzioni JVM, argfile decodificati
+e configtree prima di escludere byte. Rimangono materiali il configtree,
+gli argfile, i percorsi di configurazione referenziati e i loro discendenti,
+inclusi i trust store. Se il lancio è sconosciuto, ci sono import indiretti,
+riferimenti dinamici o possibili profili esterni nella directory di lavoro,
+A2 conserva i byte. Restano i precedenti dinieghi sui canali non ammessi.
+
+In una directory montata disgiunta da questi input, A2 vincola i nomi,
+il tipo, il mode, UID e GID senza aprire i file. Per un file montato
+singolarmente o in una directory mista serve anche un riferimento ENV
+esplicito di credenziale (`*_TOKEN_FILE`, `*_SECRET_FILE`, `*_CREDENTIAL_FILE`).
+Un uso come configurazione prevale sempre. La sostituzione atomica di una
+credenziale opaca può cambiare inode, dimensione e tempi senza invalidare
+la ricevuta. Anche la vista del processo deve conservare struttura e
+metadati stabili. Questo controllo non attesta validità o freschezza del token.
 
 L'equivalenza degli input tutela la disponibilità. L'integrità è garantita
 da [DiscoveryFrame.enter() di #88](https://github.com/GioNob/ouf-semantic-registry/blob/2f3c3a8187feb2ef8684a9899316082d991caef0/src/main/java/it/comune/trieste/ouf/semantic/application/DiscoveryFrame.java#L60-L73).
@@ -213,8 +244,8 @@ La discovery si ferma in sicurezza e non produce dati nel frame errato.
    versione del vincolo, Entrypoint, Cmd, liste ENV Docker ed effettiva
    complete in ordine, utente, directory di lavoro e tutti i
    record Mounts ordinati per destinazione, inclusi origine, tipo, modo
-   e RW. Per ogni sorgente l'impronta comprende modo, UID, GID e SHA-256
-   dei byte per i file, dei nomi e delle impronte dei figli per gli alberi.
+   e RW. Ogni sorgente vincola tipo, modo, UID, GID, nomi e impronte
+   dei figli. Per i materiali di configurazione include lo SHA-256 dei byte.
    `calculate` esegue sempre il codice #88. Approvare solo gli
    hash aggregati. Nessun valore privato nei rapporti. Il riferimento
    `52e4c639…` appartiene alla sola fixture.
@@ -253,7 +284,7 @@ La discovery si ferma in sicurezza e non produce dati nel frame errato.
    lati. Il ritorno usa il piano approvato dell'andata. Prima dello stop
    si ricontrollano i materiali uscenti. Al gate, sotto la scadenza di
    ingress, confrontare ID, immagine del lato, PID, ENV, utente, directory
-   di lavoro e tutti i mount con i rispettivi byte
+   di lavoro e tutti i mount, inclusi i byte dei materiali di configurazione,
    attraverso la radice del processo entrante, anche per un bind rimasto
    su un inode precedente. A2 ripete i controlli locali dei placeholder.
    Per le sorgenti Spring riusa la verifica del piano solo se coincidono

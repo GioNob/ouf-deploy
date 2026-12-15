@@ -1759,3 +1759,11 @@ si è fermato al confronto ENV. La CLI Docker 29.5.3 locale ha inviato
 ordini diversi a parità di chiavi. La fixture usa la CREATE Engine per B
 e verifica la lista completa contro A2. Restano da provare in CI la
 compilazione Java e le transizioni con i CID reali.
+
+## 15 dicembre 2026 · Task 94 · Rotazione delle credenziali e D-144
+
+Verificato nel sorgente #88 il confine tra riferimenti di configurazione
+e credenziali usate durante le richieste. A2 vincola la politica v4
+ai pin dei materiali. Le prove locali coprono sostituzione atomica,
+calcolo simulato, deriva dei materiali e confronto con la vista del
+processo entrante. Restano il nuovo pin del kit e la prova sul sito.
