@@ -72,6 +72,7 @@
       "gateway.sourceApi.internalHost": ["activate", "@host"],
       "gateway.rowModel.exchangeHost": ["activate", "@exchange"],
       "gateway.sourceApi.fetchScope": ["activate", "scope"],
+      "gateway.sourceApi.readTimeoutSeconds": ["activate", "positive"],
       "gateway.rateLimits.rowModel.count": ["activate", "positive"],
       "gateway.rateLimits.rowModel.timeWindowSeconds": ["activate", "positive"],
       "iam.workloadClients.mcpServer": ["activate", "@mcp"],

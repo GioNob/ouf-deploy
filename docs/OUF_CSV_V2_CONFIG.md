@@ -1,6 +1,6 @@
 # CSV v2 dinamico · Configurazione permanente
 
-Sprint 05, task 120-e, fotografia dei sorgenti locali del 15 dicembre 2026. **Solo offline.** La versione installata, i diritti THS, la PKI e i volumi del sito non sono stati rilevati. La fotografia dei nomi del sito precede la 46. L'elenco sotto distingue gli input di Deploy dalle operazioni dei moduli.
+Sprint 05, task 120-f, fotografia dei sorgenti locali del 15 dicembre 2026. **Solo offline.** La versione installata, i diritti THS, la PKI e i volumi del sito non sono stati rilevati. La fotografia dei nomi del sito precede la 46. L'elenco sotto distingue gli input di Deploy dalle operazioni dei moduli.
 
 ## Due ingressi
 
@@ -162,7 +162,7 @@ Configurare sul client MCP scope opzionali senza default aggiunti dal realm. MCP
 
 L'esportazione privata `rowControlRoutes` contiene `path`, uguale a `OUF_ONB_ROW_CONTROL_ROUTES_FILE`, e `document`, il JSON del file nel formato `{"routes": [...]}` di `wt-125o/contracts/row-control-routes.schema.json`. Solo `document` costituisce il contenuto del file RO. Il validatore offline verifica la dichiarazione senza aprire i percorsi indicati. Il file va predisposto separatamente con il binding RO approvato. L'installazione spenta mantiene assente la proprietà. Anche `ouf.onboarding.row-model.csv-environment` entra soltanto all'accensione.
 
-Per il tenant del profilo sono obbligatorie 14 voci `$CSV` univoche, 10 Onboarding e 4 Authorization. `rowControlOperations` associa le operazioni alla matrice. Si confrontano destinatario, URL, lookup, scope, client e bundle TLS separati (`owners.onboardingBundle` e `owners.authorizationBundle`). Il token per scope è figlio diretto della directory CSV del produttore. Le eventuali voci API indicano una fonte esplicita e usano la directory API del produttore. DISTINCT e DECISION restano riservate alle API.
+Per il tenant del profilo sono obbligatorie 14 voci `$CSV` univoche, 10 Onboarding e 4 Authorization. `rowControlOperations` associa le operazioni alla matrice. Si confrontano destinatario, URL, lookup, scope, client e bundle TLS separati (`owners.onboardingBundle` e `owners.authorizationBundle`). Il token per scope è figlio diretto della directory CSV del produttore. In tutto il profilo ogni percorso di token identifica un solo scope. Le chiavi private e i segreti dei client hanno file dedicati. Il token pubblico di Onboarding (`ouf.onboarding.object-store.token-file`, scope `ouf.internal.object-storage.read`) deve rimanere fuori da entrambe le directory CSV di Onboarding e Authorization, incluse le sottodirectory. Le eventuali voci API indicano una fonte esplicita e usano la directory API del produttore. DISTINCT e DECISION restano riservate alle API.
 
 PREFLIGHT richiede il pin del Gateway verso Ingestion, la capability del grant in `fetchScope` e `policyUntil` futura in UTC con suffisso Z. Le date e le identità dell'esempio sono sintetiche. La prova offline confronta le 14 combinazioni di produttore, destinatario e operazione con la matrice locale. Non richiede checkout esterni.
 
@@ -180,7 +180,9 @@ Il profilo usa il contratto M8 v2 di wt-104. Le chiavi di firma distinte, i bund
 
 ## Matrice delle proprietà
 
-Ogni riga corrisponde a una proprietà del profilo. Le fasi indicano come Deploy tratta il valore. I riferimenti sono relativi a MCP wt-105, Gateway wt-125g, Onboarding e Authorization wt-125o, Semantic wt-108, Ingestion wt-125i, UDP wt-125u o al repository indicato. I nomi brevi identificano i file del modulo. RUN e le location Flyway sono vincoli di rilascio. La verifica offline confronta nome, modulo e fase di ogni riga con il contratto. Sono inclusi i binding del percorso CSV e i prerequisiti condivisi che il profilo confronta. La configurazione generale di database, storage, OIDC e materiali M8 resta nei contratti di installazione dei moduli.
+Le righe con stato `prerequisito revoche IAM` servono solo se è previsto il canale di revoca IAM. Configurare insieme il client dedicato, lo scope e il pin del Gateway in Onboarding. Queste tre proprietà restano esterne al profilo CSV.
+
+Per le altre righe, le fasi indicano come Deploy tratta il valore. I riferimenti sono relativi a MCP wt-105, Gateway wt-125g, Onboarding e Authorization wt-125o, Semantic wt-108, Ingestion wt-125i, UDP wt-125u o al repository indicato. I nomi brevi identificano i file del modulo. RUN e le location Flyway sono vincoli di rilascio. La verifica offline confronta nome, modulo e fase di ogni proprietà del profilo con il contratto. Sono inclusi i binding del percorso CSV e i prerequisiti condivisi che il profilo confronta. La configurazione generale di database, storage, OIDC e materiali M8 resta nei contratti di installazione dei moduli.
 
 | Proprietà | Modulo | Produttore | Stato | File e righe |
 |---|---|---|---|---|
@@ -230,6 +232,7 @@ Ogni riga corrisponde a una proprietà del profilo. Le fasi indicano come Deploy
 | `gateway.sourceApi.internalHost` | gateway | Sito | activate | `tools/release_family_row_model.py:558,615-621,641` |
 | `gateway.rowModel.exchangeHost` | gateway | Sito | activate | `tools/release_family_row_model.py:558,615-621,641` |
 | `gateway.sourceApi.fetchScope` | gateway | Sito | activate | `tools/release_family_row_model.py:558,615-621,641` |
+| `gateway.sourceApi.readTimeoutSeconds` | gateway | Sito | activate | Secondi interi positivi, `release_family_source_api.py:104, release_family_row_model.py:442,547,626-629` |
 | `gateway.rateLimits.rowModel.count` | gateway | Sito | activate | `tools/release_family_row_model.py:558,615-621,641` |
 | `gateway.rateLimits.rowModel.timeWindowSeconds` | gateway | Sito | activate | `tools/release_family_row_model.py:558,615-621,641` |
 | `iam.workloadClients.mcpServer` | gateway | IAM | activate | `tools/release_family_row_model.py:421-433` |
@@ -300,6 +303,9 @@ Ogni riga corrisponde a una proprietà del profilo. Le fasi indicano come Deploy
 | `OUF_RUNTIME_PUBLICATIONS_TENANT_ID` | onboarding | IAM | inherit | `RuntimePublicationEnvelope.java:21` |
 | `ouf.onboarding.row-control.periodic-enabled` | onboarding | Sito | fixed | `RowIngestionDecision.java:49-50` |
 | `ouf.authorization.row-control.periodic-enabled` | onboarding | Sito | fixed | `RowIngestionDecision.java:49-50` |
+| `ouf.authorization.row-control.revocation-client` | onboarding | IAM | prerequisito revoche IAM | `RowAuthorityApi.java:30` |
+| `ouf.authorization.row-control.revocation-scope` | onboarding | IAM | prerequisito revoche IAM | `RowAuthorityApi.java:31` |
+| `ouf.authorization.row-control.revocation-gateway-sha256` | onboarding | PKI | prerequisito revoche IAM | `RowAuthorityApi.java:32` |
 | `ouf.authorization.analysis-mandate.enabled` | onboarding | M8 | switch | `AnalysisMandateApi.java:46` |
 | `ouf.authorization.analysis-mandate.installation` | onboarding | M8 / IAM | activate | `AnalysisMandateSettings.java:8-29, RowCsvPractice.java:44` |
 | `ouf.authorization.analysis-mandate.issuer` | onboarding | M8 / IAM | activate | `AnalysisMandateSettings.java:8-29, RowCsvPractice.java:44` |

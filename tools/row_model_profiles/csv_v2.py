@@ -10,7 +10,7 @@ from . import H, ROOT, load
 from .selection import TRIPLE, instant
 
 PROFILE = ROOT / "profiles/row-model/csv-v2.json"
-PIN = "sha256:482b15a42c6c096352787cf14d2efc6dac5044a687096d9bcbba4cd3fd7907ce"
+PIN = "sha256:08968941ce3d057d196b6859b23c74bef66245bf50aa10f2f5063712b88b744d"
 ROLES = ("mcp", "semantic", "onboarding", "authorization", "ingestion", "udp")
 O = "OUF_ONB_ROW_MODEL_"
 I = "ouf.ingestion.mapping-bundle."
@@ -235,6 +235,8 @@ def volumes(values, declared, matrix, credentials, scopes, refs):
             token_dir = path(props[I + "token-directory"])
             check(path(props[key]) == token_dir / matrix["publication"][4], key)
         elif module == "onboarding":
+            key = "ouf.onboarding.object-store.token-file"
+            check(disjoint(path(props[key]), used_csv), key)
             for route in ("catalog", "assess"):
                 key = O + route.upper() + "_TOKEN_FILE"
                 token = path(props[key])
@@ -291,6 +293,34 @@ def control_routes(export, profile, refs, now):
                             fetchScope=profile["grantCapabilities"]["content"], policyUntil=until)
         check(row == expected, name)
     check({key for source, key in seen if source == "$CSV"} == required, name)
+
+
+def credential_files(export, matrix):
+    """Compare validated file references only, without opening site material."""
+    channels = {}
+
+    def bind(filename, channel, name):
+        check(channels.setdefault(filename, channel) == channel, name)
+
+    # Includes the catalog and assessment files checked against their CSV roots.
+    for role, account in export["credentials"].items():
+        for token in account["tokens"]:
+            bind(token["file"], token["scope"], "credentials." + role + ".tokens")
+    props = export["properties"]
+    for module, key, route in (
+        ("ingestion", "ouf.ingestion.activation.token-file", "publication"),
+        ("udp", "OUF_UDP_EXECUTION_TOKEN_FILE", "publication"),
+        ("onboarding", "ouf.onboarding.object-store.token-file", "content-own"),
+    ):
+        bind(props[module][key], matrix[route][4], key)
+    for row in export["rowControlRoutes"]["document"]["routes"]:
+        bind(row["tokenFile"], row["scope"], "OUF_ONB_ROW_CONTROL_ROUTES_FILE")
+
+    # Private keys and client secrets have a dedicated purpose, not an OAuth scope.
+    for module, fields in props.items():
+        for key in sorted(fields):
+            if key.endswith(("_KEY_FILE", "_SECRET_FILE", ".key-file")):
+                bind(fields[key], (module, key), key)
 
 
 def changes(before, after):
@@ -352,11 +382,6 @@ def prepare(export, *, now=None, synthetic=False):
     for key, (_, rule) in modules["gateway"].items():
         if rule == "envName" and key != "gateway.delegationKeyEnv":
             check(gateway[key] != delegation, key)
-    semantic = export["properties"]["semantic"]
-    discovery = "OUF_SEMANTIC_DISCOVERY_DELEGATION_KEY_FILE"
-    check(semantic[discovery] != semantic["OUF_SEMANTIC_DELEGATION_KEY_FILE"], discovery)
-    proposal = "OUF_SEMANTIC_PROPOSAL_RECEIPT_KEY_FILE"
-    check(semantic[proposal] not in (semantic[discovery], semantic["OUF_SEMANTIC_DELEGATION_KEY_FILE"]), proposal)
     onboarding = export["properties"]["onboarding"]
     check(onboarding["server.ssl.bundle"] != onboarding["ouf.authorization.analysis-mandate.rights-ssl-bundle"],
           "server.ssl.bundle")
@@ -367,6 +392,7 @@ def prepare(export, *, now=None, synthetic=False):
                   for role in ("onboarding", "authorization", "ingestion", "udp")}
     volumes(export["properties"], export["directories"], matrix, export["credentials"], csv_scopes, refs)
     control_routes(export, profile, refs, now)
+    credential_files(export, matrix)
     return {"modules": result, "pending": profile["pending"]}
 
 

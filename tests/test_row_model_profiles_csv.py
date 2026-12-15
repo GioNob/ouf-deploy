@@ -185,6 +185,19 @@ class DynamicCSV(unittest.TestCase):
                 self.prepare()
             self.props[module][key] = value
 
+    def test_gateway_read_timeout(self):
+        key = "gateway.sourceApi.readTimeoutSeconds"
+        gateway = self.props["gateway"]
+        gateway.pop(key, None)
+        with self.subTest(value=None), self.assertRaisesRegex(csv.Mismatch, re.escape(key)):
+            self.prepare()
+        for value in ("0", "-1", "1.5", "2147483648"):
+            gateway[key] = value
+            with self.subTest(value=value), self.assertRaisesRegex(csv.Mismatch, re.escape(key)):
+                self.prepare()
+        gateway[key] = "1"
+        self.prepare()
+
     def test_gateway_key_names(self):
         gateway = self.props["gateway"]
         for key in ("analysisStartKeyEnv", "sourceApi.onboardingReceiptKeyEnv", "sourceRevisionOwnerKeyEnv",
@@ -201,9 +214,11 @@ class DynamicCSV(unittest.TestCase):
         doc = (csv.ROOT / "docs/OUF_CSV_V2_CONFIG.md").read_text(encoding="utf-8")
         rows = [line.split(" | ") for line in doc.split("## Matrice delle proprietà")[1].splitlines()
                 if line.startswith("| `")]
-        self.assertCountEqual([(row[1], row[0][3:-1], row[3]) for row in rows],
-                              [(m, k, stage) for m, fields in load(csv.PROFILE)["modules"].items()
-                               for k, (stage, _) in fields.items()])
+        expected = [(m, k, stage) for m, fields in load(csv.PROFILE)["modules"].items()
+                    for k, (stage, _) in fields.items()]
+        expected.extend(("onboarding", "ouf.authorization.row-control.revocation-" + suffix,
+                         "prerequisito revoche IAM") for suffix in ("client", "scope", "gateway-sha256"))
+        self.assertCountEqual([(row[1], row[0][3:-1], row[3]) for row in rows], expected)
 
     def test_closed_and_redacted(self):
         self.prepare()
@@ -612,6 +627,62 @@ class DynamicCSV(unittest.TestCase):
                        dict(lookupUrl=api["url"]), dict(url="http://bad"), dict(sourceId="")):
             rows[-1] = dict(api, **change)
             with self.assertRaisesRegex(csv.Mismatch, "ROUTES_FILE"):
+                self.prepare()
+
+    def test_public_token_outside_both_csv_directories(self):
+        key = "ouf.onboarding.object-store.token-file"
+        data = json.loads(re.sub(r"<([a-z0-9-]+)>", r"\1", json.dumps(self.data)))
+        _, install = self.compose(data)
+        for role in ("onboarding", "authorization"):
+            account = data["credentials"][role]
+            token = (data["properties"]["onboarding"][csv.O + "CATALOG_TOKEN_FILE"]
+                     if role == "onboarding" else account["tokens"][0]["file"])
+            for value in (token, account["csvDirectory"] + "/nested/public"):
+                data["before"]["onboarding"][key] = data["properties"]["onboarding"][key] = value
+                with self.subTest(role=role, value=value, phase="prepare"), self.assertRaisesRegex(
+                        csv.Mismatch, re.escape(key)):
+                    csv.prepare(data, now=self.now)
+                with self.subTest(role=role, value=value, phase="install"), self.assertRaisesRegex(
+                        csv.Mismatch, re.escape(key)):
+                    profile.csv_delivery(data, "install", install, now=self.now)
+
+    def test_control_token_scope_collision(self):
+        rows = self.data["rowControlRoutes"]["document"]["routes"]
+        token = "/run/api-onboarding/source-1/token"
+        for operation in ("CHECK", "PUBLISH"):
+            row = next(r for r in rows if r["operation"] == operation)
+            rows.append(dict(row, sourceId="source-1", tokenFile=token))
+        with self.assertRaisesRegex(csv.Mismatch, "ROUTES_FILE"):
+            self.prepare()
+        rows[-1]["tokenFile"] = token + "-publish"
+        self.prepare()
+        key = "ouf.onboarding.object-store.token-file"
+        self.props["onboarding"][key] = self.data["before"]["onboarding"][key] = token
+        with self.assertRaises(csv.Mismatch):
+            self.prepare()
+
+    def test_credential_files_by_channel(self):
+        for module, key, other in (
+            ("mcp", "MCP_ANALYSIS_BATCH_STATE_KEY_FILE", "MCP_OIDC_CLIENT_SECRET_FILE"),
+            ("semantic", "OUF_SEM_ROW_MODEL_CSV_KEY_FILE", "OUF_SEM_ROW_MODEL_CLIENT_SECRET_FILE"),
+            ("onboarding", "ouf.authorization.delegation.key-file", csv.O + "ASSESS_TOKEN_FILE"),
+            ("udp", "OUF_UDP_SEARCH_OWNER_KEY_FILE", "OUF_UDP_EXECUTION_TOKEN_FILE"),
+        ):
+            data = deepcopy(self.data)
+            props = data["properties"][module]
+            props[key] = props[other]
+            if key in data["before"][module]:
+                data["before"][module][key] = props[key]
+            with self.subTest(module=module), self.assertRaises(csv.Mismatch):
+                csv.prepare(data, synthetic=True, now=self.now)
+
+    def test_token_scopes_across_modules(self):
+        key = "ouf.onboarding.object-store.token-file"
+        for role in ("ingestion", "udp"):
+            token = next(t for t in self.data["credentials"][role]["tokens"]
+                         if t["scope"] == "ouf.onboarding.lot-candidate.read")
+            self.props["onboarding"][key] = self.data["before"]["onboarding"][key] = token["file"]
+            with self.subTest(role=role), self.assertRaisesRegex(csv.Mismatch, re.escape(key)):
                 self.prepare()
 
     def test_gateway_native_flags(self):

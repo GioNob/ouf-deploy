@@ -92,6 +92,7 @@
       "gateway.sourceApi.internalHost": "gateway.example.invalid",
       "gateway.rowModel.exchangeHost": "<exchange>",
       "gateway.sourceApi.fetchScope": "ouf.source.api.fetch",
+      "gateway.sourceApi.readTimeoutSeconds": "30",
       "gateway.rateLimits.rowModel.count": "20",
       "gateway.rateLimits.rowModel.timeWindowSeconds": "20",
       "iam.workloadClients.mcpServer": "fixture-mcp",
