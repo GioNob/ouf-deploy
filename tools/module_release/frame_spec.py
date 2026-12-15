@@ -236,20 +236,16 @@ def create_request(spec, image_facts, plan_sha256):
 
 
 def create_with_custody(spec, image_facts, plan_sha256):
-    request = create_request(spec, image_facts, plan_sha256)
-    return request, install_custody(spec)
+    """Capture bind custody after validating the complete CREATE request.
 
-
-def install_custody(spec):
-    section = install_section(spec["install"])
-    uid = int(section["user"].split(":")[0])
-    groups = set(map(int, section["groupAdd"] + section["user"].split(":")[1:]))
-    try:
-        custody = [bind_facts(row, section["bindRoots"], profile=spec, writable_uid=uid, writable_groups=groups)[1]
-                   for row in section["binds"]]
-    except OSError:
-        raise SpecHeld("BIND_CUSTODY_UNPROVEN") from None
-    return custody
+    At the signal gate the candidate already owns its addresses. Only
+    the bind observations can be repeated without treating its own
+    reservations as conflicts.
+    """
+    return (
+        create_request(spec, image_facts, plan_sha256),
+        install_custody(spec),
+    )
 
 
 _build_create = build_create
@@ -308,3 +304,15 @@ def directory_facts(row, profile):
     check(stat.S_ISDIR(facts["mode"]) and stat.S_IMODE(facts["mode"]) == int(row["permissions"], 8)
           and all(facts[k] == row[k] for k in ("uid", "gid")), "DIRECTORY_ACCESS_CHANGED")
     return facts
+
+
+def install_custody(spec):
+    section = install_section(spec["install"])
+    uid = int(section["user"].split(":")[0])
+    groups = set(map(int, section["groupAdd"] + section["user"].split(":")[1:]))
+    try:
+        custody = [bind_facts(row, section["bindRoots"], profile=spec, writable_uid=uid, writable_groups=groups)[1]
+                   for row in section["binds"]]
+    except OSError:
+        raise SpecHeld("BIND_CUSTODY_UNPROVEN") from None
+    return custody

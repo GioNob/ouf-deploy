@@ -26,11 +26,7 @@ def request(p, old, defaults):
         delta = validate_delta(p["configDelta"], p, p["module"], predecessor_mounts=old["Mounts"])
         require(not (p.get("candidate", {}).get("enableFlyway") and
                      any(row["name"] == "SPRING_FLYWAY_ENABLED" for row in delta.get("env", []))), "AMBIGUOUS_ENV")
-    elif op.directories(p):
-        retained = {"directories": op.directories(p)}
-        validate_delta(retained, p, p["module"], predecessor_mounts=old["Mounts"])
-        require(expected_after(old, retained) == old, "DIRECTORY_MOUNT_CHANGED")
-    after = projected(p, old)
+    after = checked_projection(p, old)
     if "persistentPathEnv" in p:
         op.check_persistent_paths(p, after)
     if "flyway" in p["migration"]:
@@ -363,17 +359,9 @@ def release_gate(check, p, rt, old, cid, restoring, root=None):
 
 
 def claim_signal(p, rt, checked, root, name, claim, *, restoring=False, cycle=None):
-    if op.directories(p):
-        op.verified_frame(p, rt, checked(), root, restoring)
-    op.record(cycle or root, name, claim)
-    if cycle is not None:
-        op.confirm(cycle, "restore-dispatch.json", claim)
-    if not restoring and p.get("configDelta", {}).get("binds"):
-        check_binds(p, rt, checked())
-    # Durable writes and file checks can outlive the previous census.
-    # Fail before entering the uncertain-delivery exception handler.
-    if op.directories(p):
-        op.verified_frame(p, rt, checked(), root, restoring)
+    verify_signal_directories(p, rt, checked, root, restoring)
+    record_signal(p, rt, checked, root, name, claim, restoring, cycle)
+    verify_signal_directories(p, rt, checked, root, restoring)
 
 
 def signal(rt, checked):
@@ -466,7 +454,8 @@ def restore_start(p, rt, old, root, *, allow_recycle=True):
     else:
         gate, _ = op.waiting_gate(p, rt, old, cid, restoring=True)
         require(gate == generation and rt.process(checked(), gated=True), "GATE_CHANGED")
-        claim_signal(p, rt, checked, root, "restore-signal.json", signal_claim, restoring=True, cycle=cycle)
+        claim_signal(p, rt, checked, root, "restore-signal.json", signal_claim,
+                     restoring=True, cycle=cycle)
         signal(rt, checked)
     for _ in range(p["readiness"]["attempts"]):
         status = op.ready_status(rt, checked(), p["readiness"])
@@ -993,3 +982,25 @@ def check_csv_projection(p, request, defaults):
         actual = env.get(key) if spring is None else spring_value(spring, key, reason)
         require(actual == expected, reason)
     return request
+
+
+def checked_projection(p, old):
+    if "configDelta" not in p and op.directories(p):
+        retained = {"directories": op.directories(p)}
+        validate_delta(retained, p, p["module"], predecessor_mounts=old["Mounts"])
+        require(expected_after(old, retained) == old, "DIRECTORY_MOUNT_CHANGED")
+    return projected(p, old)
+
+
+def verify_signal_directories(p, rt, checked, root, restoring):
+    # Journal writes and bind checks can outlive the previous census.
+    if op.directories(p):
+        op.verified_frame(p, rt, checked(), root, restoring)
+
+
+def record_signal(p, rt, checked, root, name, claim, restoring, cycle):
+    op.record(cycle or root, name, claim)
+    if cycle is not None:
+        op.confirm(cycle, "restore-dispatch.json", claim)
+    if not restoring and p.get("configDelta", {}).get("binds"):
+        check_binds(p, rt, checked())

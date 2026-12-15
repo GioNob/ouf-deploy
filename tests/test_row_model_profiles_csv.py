@@ -475,7 +475,7 @@ class DynamicCSV(unittest.TestCase):
         # only IO and credential material, including the listener socket.
         import tools
         from unittest.mock import patch, Mock
-        root = csv.ROOT.parent / "wt-106"
+        root = csv.ROOT.parent / "wt-125g"
         if not (root / "tools/analysis_batch_service.py").is_file():
             self.skipTest("Gateway checkout absent")
         import importlib.util

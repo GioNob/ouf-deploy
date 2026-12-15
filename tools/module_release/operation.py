@@ -39,14 +39,6 @@ def ready(rt, doc, contract):
     return bool(ready_status(rt, doc, contract))
 
 
-def create_projection(p, old, defaults):
-    if reviewed.enabled(p):
-        return reviewed.request(p, old, defaults)
-    req = request(old, p["ci"]["imageId"], provenance_labels(p),
-                  candidate=p.get("candidate"), image_defaults=defaults)
-    return reviewed.check_csv_projection(p, req, defaults)
-
-
 def observe(p, rt, previous_release=None):
     validate(p)
     require(p["migration"]["rollbackCompatible"], "MIGRATION_ROLLBACK_BLOCKED")
@@ -66,6 +58,7 @@ def observe(p, rt, previous_release=None):
             "CUSTODY_NAME_OCCUPIED")
     require(ready(rt, old, p["readiness"]), "PREDECESSOR_NOT_READY")
     coordinates = MCP_CI_COORDINATES if p["ci"].get("publisherFormat") == "acquisition-mcp" else CI_COORDINATES
+    # Bind the same effective request at plan and immediately before stop.
     create_request = create_projection(p, old, defaults)
     if "effectiveDatasource" in binding:
         prospective = {key: create_request.get(key) for key in ("Entrypoint", "Cmd", "Env")}
@@ -678,3 +671,11 @@ def verified_frame(p, rt, doc, root, predecessor=False, *, before_start=False):
         require(digest(plan) == root.name, "DIRECTORY_PLAN_CHANGED")
         verify_directories(p, rt, doc, plan=plan, predecessor=predecessor, before_start=before_start)
     return doc
+
+
+def create_projection(p, old, defaults):
+    if reviewed.enabled(p):
+        return reviewed.request(p, old, defaults)
+    req = request(old, p["ci"]["imageId"], provenance_labels(p),
+                  candidate=p.get("candidate"), image_defaults=defaults)
+    return reviewed.check_csv_projection(p, req, defaults)
