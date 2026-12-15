@@ -26,8 +26,17 @@
     "statusSource": "ouf_sem.discovery_drain_status",
     "calculator": "tools/semantic_discovery_digest/DiscoveryDigest.java",
     "digestEvidence": ["databaseConfigurationDigest", "localConfigurationDigest", "materialsSha256"],
-    "materialInputs": ["sideImage", "harnessSha256", "completeEnv", "postUsr1Env", "entrypoint", "cmd", "user", "workingDir", "allMountsAndRecursiveContents"],
+    "materialInputs": ["sideImage", "harnessSha256", "completeEnv", "postUsr1Env", "entrypoint", "cmd", "user", "workingDir", "allMounts", "recursiveNamesTypeModeUidGid", "configurationAndUnclassifiedBytes"],
+    "inputPolicy": "ouf.discovery.materials.v5",
+    "materialObservation": {
+      "initialConsecutiveMatches": 2,
+      "expectedDigestMatches": 1,
+      "withoutDeadline": {"maxPasses": 9, "pauseMs": 250, "maxWaitMs": 2000},
+      "gate": {"sharedIngressDeadline": true, "retryPauseMs": 25, "checkProcessRoot": true},
+      "finalValidation": "eachView"
+    },
     "placeholderPolicy": "ouf.discovery.placeholders.v3",
+    "materialChecks": "tests/test_semantic_discovery_drain_materials.py",
     "calculatorFrameCheck": "inspectBeforeStart",
     "drainedChecks": ["beforeStop", "beforeWorkerAdmissionSameGeneration"],
     "quietConfirmation": {

@@ -186,8 +186,115 @@ configtree. Entrambi gli YAML definiscono `spring.application.name` e lo
 richiamano alla riga 17. D-080 lascia la sola password nel configtree.
 Per B la fixture crea il mirror via Engine mantenendo l'ordine dell'ENV
 dell'origine e confronta l'intera lista con la proiezione A2 prima di
-applicare le assegnazioni post-USR1. Rigenerare i pin del JAR e dei
-materiali per `ouf.discovery.placeholders.v3` dopo la qualifica hosted.
+applicare le assegnazioni post-USR1.
+
+#### Materiali e credenziali runtime (task 94)
+
+`ouf.discovery.materials.v5` mantiene i controlli sui placeholder di v3.
+La versione entra nello SHA-256 dei materiali. I campi di profilo, piano
+e ricevuta restano invariati. Rigenerare entrambi i pin dei materiali e
+la ricevuta di calcolo con lo stesso codice A2 usato al gate. Le ricevute
+v3 e v4 non sono riutilizzabili.
+
+In Semantic #88 (`2f3c3a81`), `DiscoveryService` costruisce il digest con
+frame, versione, policy, capacità, recovery e inventario dei provider.
+`SchemaGovProvider.gatewayIdentity` include il riferimento alla credenziale.
+La lettura per l'autenticazione avviene separatamente. L'identità di
+`OntopiaMirrorProvider` dipende invece dallo snapshot. Restano vincolati
+il percorso della credenziale nell'ENV e i byte dello snapshot referenziato.
+
+**Raccolta.** A ogni passata A2 verifica il lancio Java diretto o tramite
+il gate revisionato, l'ENV effettivo, le opzioni JVM e gli argfile decodificati.
+Inventaria i mount senza seguire link. Legge tutte le proprietà del configtree
+prima di decidere quali file siano opachi. I byte usati per estrarre i
+riferimenti del configtree sono quelli vincolati dall'impronta.
+
+**Classificazione.** A2 proietta i percorsi del container sulle sorgenti
+host canoniche. Lo stesso file resta materiale in tutte le destinazioni,
+anche se una sorgente è contenuta in un'altra. Il configtree, gli argfile,
+i trust store e i discendenti dei percorsi di configurazione restano vincolati
+per byte. Per decisione del coordinatore (94-b) valgono le seguenti regole.
+
+- Un URL con schema diverso da `file`, anche con prefisso `jdbc:`, non è
+  un percorso del filesystem. Il valore resta vincolato nella configurazione.
+  I parametri dopo `?`, `&`, `;` o `#`, decodificati, possono però citare un
+  file locale (per esempio `sslrootcert`): seguono le regole dei percorsi.
+  Per `file:` A2 riconosce solo `file:/…` e `file:///…` con percorso assoluto
+  normalizzato e caratteri ASCII alfanumerici o `_./-`. Java può ignorare
+  il frammento o decodificare il percorso. Con frammento, query, autorità
+  (anche `localhost`), codifica percentuale o altra forma ambigua A2 vincola
+  tutti i byte. Lo stesso vale per forme annidate come `jar:file:…`, per
+  l'override `-Djava.security.properties==file:…` e per file di sicurezza
+  Java relativi, anche se il nome non contiene slash.
+- A2 esamina separatamente ogni directory di `PATH`. Un percorso assoluto
+  normalizzato esterno ai mount e agli alias del kernel riguarda l'immagine
+  qualificata e vincolata per digest. Se è antenato di una o più destinazioni,
+  tutti i file dei rispettivi mount restano materiali. I mount disgiunti
+  conservano la propria classificazione.
+- Per gli alias in `/proc` (incluso `/proc/self/root`), `/dev` e `/sys`,
+  i percorsi non normalizzati, dinamici o relativi ambigui A2 conserva
+  i byte. Restano i dinieghi sui canali non ammessi.
+
+In una directory montata disgiunta da questi input, A2 vincola i nomi,
+il tipo, il mode, UID e GID senza aprire i file. Per un file montato
+singolarmente o in una directory mista serve anche un riferimento ENV
+esplicito di credenziale (`*_TOKEN_FILE`, `*_SECRET_FILE`, `*_CREDENTIAL_FILE`).
+Un uso come configurazione prevale sempre. La sostituzione atomica di una
+credenziale opaca può cambiare inode, dimensione e tempi senza invalidare
+la ricevuta. Anche la vista del processo deve conservare struttura e
+metadati stabili. Questo controllo non attesta validità o freschezza del token.
+
+**Osservazione completa.** Il digest di ogni mount copre una mappa dei percorsi
+relativi e dei rispettivi metadati, con SHA-256 per i file materiali.
+Al gate A2 legge anche `/proc/<pid>/root` con la stessa classificazione e
+confronta ogni mount. Alla fine di ogni passata ricontrolla i file materiali
+e le directory di entrambe le viste, comprese le directory miste.
+Ogni materiale deve restare invariato dalla lettura alla sua validazione
+finale (`validate_view`). Una sostituzione in questo intervallo invalida
+la passata. Le validazioni sono sequenziali. Il gate attesta l'osservazione
+completa, senza garantire uno snapshot atomico fra mount. Una sostituzione
+dopo la validazione del singolo file, anche mentre A2 valida il mount
+successivo, equivale a una modifica successiva al gate. Solo root può
+scrivere questi materiali. Cambiare l'ordine o aggiungere una passata
+sposterebbe la stessa finestra.
+
+**Calcolo iniziale.** Senza `expected` servono due passate complete consecutive
+uguali distanziate di almeno 250 ms. Una sparizione fra elenco e lettura o
+una vista instabile interrompe la coppia. Nessun nome temporaneo è escluso.
+Un temporaneo presente a 0 ms e pubblicato a 200 ms permette la conferma
+a 500 ms. Se rimane invariato per due letture può entrare nell'impronta.
+
+**Conferma.** Con `expected` basta la prima osservazione completa e valida
+con SHA-256 uguale al pin. Una vista instabile o un digest diverso richiedono
+una nuova osservazione. Due digest diversi dal pin, anche uguali fra loro,
+non lo sostituiscono. Fuori dal gate il limite per entrambi i casi resta
+di nove passate con otto pause da 250 ms. La tabella riporta le sole attese
+programmate, esclusi I/O, calcolo e ritardi dello scheduler.
+
+| Chiamante | Calcoli dell'impronta | Attesa minima per conferma | Attesa massima |
+|---|---:|---:|---:|
+| `material_frame` o `materials` senza pin | 1 | 250 ms | 2 s |
+| `material_frame`, `materials` o `verify_materials` con pin, senza scadenza | 1 | 0 ms | 2 s |
+| Kit 46, `discovery_inputs` | 3 | 750 ms | 6 s |
+| Piano, `reviewed_calculations` | 4 (prima e dopo per lato) | 0 ms | 8 s |
+| `drain_before_stop` prima di `outgoing` | 1 | 0 ms | 2 s |
+| `verify_gate_release` con vista del processo | 1 | 0 ms | Entro il residuo della scadenza condivisa |
+
+Il piano esegue le osservazioni fuori dal timeout di 90 s di ciascun
+calcolatore Java. Il controllo uscente precede la finestra del drain.
+I 60 s di `pipeline.py` coprono l'acquisizione di `ingress.verified`.
+Dopo l'acquisizione vale la scadenza condivisa `semanticTickBudgetSeconds`,
+che comprende anche i controlli di ingress, database e coda, l'attivazione
+e il segnale. I profili versionati v25 e v27 concedono 700 ms, v26 concede
+2,5 s. `verify_gate_release` passa la stessa scadenza monotona alla conferma.
+A2 riprova ogni 25 ms solo se la pausa lascia tempo per un'altra lettura.
+Verifica la scadenza prima di ogni tentativo e dopo il confronto. Una lettura
+I/O già iniziata può terminare oltre il limite. Un risultato tardivo o
+la mancata conferma comportano `SEMANTIC_DISCOVERY_MATERIALS_DRIFT`.
+Restano i controlli di `Drain.guard` e `signal_once` prima di attivazione
+e USR1. Nella prova simulata v27 i primi controlli occupano 150 ms e il
+temporaneo resta visibile fino a 350 ms. La conferma avviene entro 400 ms
+dall'inizio della finestra, senza misure di I/O sul sito.
 
 L'equivalenza degli input tutela la disponibilità. L'integrità è garantita
 da [DiscoveryFrame.enter() di #88](https://github.com/GioNob/ouf-semantic-registry/blob/2f3c3a8187feb2ef8684a9899316082d991caef0/src/main/java/it/comune/trieste/ouf/semantic/application/DiscoveryFrame.java#L60-L73).
@@ -213,8 +320,8 @@ La discovery si ferma in sicurezza e non produce dati nel frame errato.
    versione del vincolo, Entrypoint, Cmd, liste ENV Docker ed effettiva
    complete in ordine, utente, directory di lavoro e tutti i
    record Mounts ordinati per destinazione, inclusi origine, tipo, modo
-   e RW. Per ogni sorgente l'impronta comprende modo, UID, GID e SHA-256
-   dei byte per i file, dei nomi e delle impronte dei figli per gli alberi.
+   e RW. Ogni sorgente vincola tipo, modo, UID, GID, nomi e impronte
+   dei figli. Per i materiali di configurazione include lo SHA-256 dei byte.
    `calculate` esegue sempre il codice #88. Approvare solo gli
    hash aggregati. Nessun valore privato nei rapporti. Il riferimento
    `52e4c639…` appartiene alla sola fixture.
@@ -253,7 +360,7 @@ La discovery si ferma in sicurezza e non produce dati nel frame errato.
    lati. Il ritorno usa il piano approvato dell'andata. Prima dello stop
    si ricontrollano i materiali uscenti. Al gate, sotto la scadenza di
    ingress, confrontare ID, immagine del lato, PID, ENV, utente, directory
-   di lavoro e tutti i mount con i rispettivi byte
+   di lavoro e tutti i mount, inclusi i byte dei materiali di configurazione,
    attraverso la radice del processo entrante, anche per un bind rimasto
    su un inode precedente. A2 ripete i controlli locali dei placeholder.
    Per le sorgenti Spring riusa la verifica del piano solo se coincidono

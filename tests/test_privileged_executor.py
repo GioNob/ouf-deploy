@@ -2079,9 +2079,13 @@ class RoundTrip(unittest.TestCase):
 
     def test_row_model_incoming_material_drift_prevents_activation(self):
         def exercise(f):
-            def verify(plan, side, doc, cid, *, pid=None):
+            gate_deadline = time.monotonic() + 10
+            pipeline.verified.side_effect = lambda *args: nullcontext(gate_deadline)
+
+            def verify(plan, side, doc, cid, *, pid=None, deadline=None):
                 if pid is not None:
                     self.assertEqual((side, cid), ("target", f.new))
+                    self.assertEqual(deadline, gate_deadline)
                     raise mandate.Held(pipeline.discovery.MATERIALS)
             pipeline.discovery.verify_materials.side_effect = verify
             with self.assertRaisesRegex(mandate.Held, "MATERIALS_DRIFT"):

@@ -1,6 +1,7 @@
 """D-141. A2 confirms an already quiet frame. Only Semantic reconciles unfinished work."""
 from enum import Enum, auto
 import hashlib
+from itertools import count
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -9,6 +10,7 @@ import shlex
 import stat
 import subprocess
 import time
+from urllib.parse import unquote
 
 from gated_creation_plan import ENTRY, RELEASED_ENTRY, released_environment
 from mandate import Held, digest, need
@@ -16,7 +18,7 @@ from module_release.contract import Held as EngineHeld
 from module_release.docker import Docker
 import semantic_database as database
 from semantic_t2_install_books import (STEP_A, channel_source, check_configtree, check_drain_observation, check_java_keys,
-                                       drain_profile, drained_file, evidence_digest, row_bytes, unique)
+                                       competing_property, drain_profile, drained_file, evidence_digest, row_bytes, unique)
 from store import read, save
 
 
@@ -31,9 +33,15 @@ BEGIN_FILES = {"discovery-begin.claim", "discovery-begin.receipt"}
 MATERIALS = "SEMANTIC_DISCOVERY_MATERIALS_DRIFT"
 CALCULATOR = "SEMANTIC_DISCOVERY_CALCULATION_HELD"
 HARNESS = "discovery-digest.jar"
-INPUT_POLICY = "ouf.discovery.placeholders.v3"
+INPUT_POLICY = "ouf.discovery.materials.v5"
 RESERVED = ("java.", "jdk.", "sun.", "user.", "os.", "file.", "line.", "path.", "loader.", "spring.boot.loader.")
 ENV_REFERENCE = re.compile(r"([A-Za-z_][A-Za-z0-9_.-]*)(?=[:}])")
+JAVA_OPTIONS = ("JDK_JAVA_OPTIONS", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS")
+KERNEL_ROOTS = {("proc",), ("dev",), ("sys",)}
+REMOTE_URL = re.compile(r"(?:jdbc:)?(?!file:)[a-z][a-z0-9+.-]*://[^\s/?#]+(?:[/?#]\S*)?", re.I)
+LOCAL_FILE_URL = re.compile(r"file:(?://)?(/[A-Za-z0-9_./-]*)", re.I | re.ASCII)
+JAVA_LOCATORS = {"java.security.properties", "java.security.policy", "java.security.auth.login.config",
+                 "java.util.logging.config.file", "java.security.krb5.conf"}
 
 
 def material_check(condition, _code):
@@ -64,7 +72,7 @@ def calculator_command(inputs_only):
             "-cp", "/app/application.jar", "org.springframework.boot.loader.launch.PropertiesLauncher"]
 
 
-def check_inputs(config, env, mounts, *, pending=None):
+def check_inputs(config, env, mounts, *, pending=None, references=None):
     entries = dict(entry.split("=", 1) for entry in env)
     # A dotted ENV key is never a configuration definition.
     names = {key for key in entries if "." not in key}
@@ -73,23 +81,33 @@ def check_inputs(config, env, mounts, *, pending=None):
         tree = channel_source(entries["SPRING_CONFIG_IMPORT"], True, mounts, material_check)
         check_configtree(tree, material_check, names=names)
     # Collect the entire -D namespace first, including definitions after a reference.
-    options = (config.get("Entrypoint") or []) + (config.get("Cmd") or []) + calculator_command(False)
+    entry = config.get("Entrypoint") or []
+    cmd = config.get("Cmd") or []
+    jvm = []
     properties = set()
     decoded = []
 
     def remember(key, value):
         properties.add(key)
         decoded.append(value)
+        if references is not None:
+            references.include(value, key)
 
-    for key in ("JDK_JAVA_OPTIONS", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS"):
+    for key in JAVA_OPTIONS:
         value = entries.get(key, "")
         try:
-            options.extend(shlex.split(value))
+            jvm.extend(shlex.split(value))
         except ValueError:
             raise Held(MATERIALS) from None
+    if references is not None:
+        references.launch(config, entries, cmd if entry == ENTRY else entry + cmd, jvm, mounts)
+    options = entry + cmd + jvm + calculator_command(False)
     for token in options:
         if token.startswith("@"):
             path = channel_source(token, False, mounts, material_check)
+            if references is not None:
+                # The subsequent byte commitment must cover this very parse.
+                references.argfiles.setdefault(path, path.lstat())
             check_java_keys(path, material_check, inspect_property=remember)
         elif token.startswith("-D"):
             properties.add(token[2:].partition("=")[0])
@@ -98,35 +116,218 @@ def check_inputs(config, env, mounts, *, pending=None):
     return tree, names, properties
 
 
-def content_identity(path, *, tree=None, tree_names=None, properties=None, pending=None):
-    """Fingerprint a regular file or a complete tree, without following links."""
-    before = path.lstat()
-    if stat.S_ISDIR(before.st_mode):
-        result = digest({child.name: content_identity(child, tree=tree, tree_names=tree_names,
-                                                      properties=properties, pending=pending)
-                         for child in sorted(path.iterdir())})
-    else:
-        need(stat.S_ISREG(before.st_mode), MATERIALS)
-        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-        with os.fdopen(os.open(path, flags), "rb") as stream:
-            need(os.path.samestat(before, os.fstat(stream.fileno())), MATERIALS)
-            if tree is None or tree not in path.parents:
-                result = hashlib.file_digest(stream, "sha256").hexdigest()
+def normalized_absolute(value):
+    # Check spelling before PurePosixPath can hide '.' or repeated slashes.
+    path = PurePosixPath(value)
+    return (path.root == "/" and ".." not in path.parts
+            and value in (str(path), str(path) + "/"))
+
+
+class MaterialReferences:
+    """Collect container locators only. No opacity decision during parsing."""
+
+    def __init__(self):
+        self.paths = set()
+        self.credentials = set()
+        self.argfiles = {}
+        self.closed = False
+
+    def include(self, value, key=""):
+        value = value.strip()
+        if "${" in value or "\\" in value:
+            self.closed = False
+        if REMOTE_URL.fullmatch(value):
+            # The resource is remote, but a driver parameter can name a local file.
+            for part in re.split("[?&;#]", value)[1:]:
+                name, sep, setting = part.partition("=")
+                self.include(unquote(setting if sep else name), name if sep else "")
+            return
+        if value.lower().startswith("file:"):
+            # Java can discard a fragment or decode the path before opening it.
+            # Accept only literal file:/ and file:/// paths, without authority.
+            literal = LOCAL_FILE_URL.fullmatch(value)
+            if not literal or not normalized_absolute(literal[1]):
+                self.closed = False
+                return
+            value = literal[1]
+        # A relative store can be an image symlink even without a slash.
+        if value and not value.startswith("/") and (key in JAVA_LOCATORS or key.lower().endswith(
+                ("truststore", "keystore", "_file", "_path", "_directory", ".file", ".path", ".directory"))):
+            self.closed = False
+        if "/" not in value:
+            return
+        if any(c in value for c in "%*?[]") or any(char.isspace() for char in value):
+            self.closed = False
+        # Include the literal too: separators are legal in a POSIX filename.
+        for part in [value, *re.split(r"[:,;=]", value)]:
+            if not normalized_absolute(part):
+                self.closed = False
+                return
+            self.paths.add(PurePosixPath(part))
+
+    def launch(self, config, entries, java, jvm, mounts):
+        self.closed = bool(java and java[0] == "java" and java[-2:-1] == ["-jar"])
+        cwd = PurePosixPath(config["WorkingDir"])
+        destinations = [PurePosixPath(m["Destination"]) for m in mounts]
+        if (not normalized_absolute(config["WorkingDir"]) or cwd.parts[1:2] in KERNEL_ROOTS or
+                any(dest.is_relative_to(cwd) or cwd.is_relative_to(dest)
+                    or not re.fullmatch(r"/[A-Za-z0-9_./-]+", str(dest)) for dest in destinations)):
+            self.closed = False
+        for key, value in entries.items():
+            if key == "SPRING_CONFIG_IMPORT":
+                self.include(value.removeprefix("configtree:"))
+            elif key == "PATH":
+                for directory in value.split(":"):
+                    if not normalized_absolute(directory):
+                        self.closed = False
+                    self.include(directory)
+            elif key in JAVA_OPTIONS:
+                continue
+            elif re.sub("[^A-Z0-9]", "", key.upper()).startswith(("SPRINGCONFIG", "SPRINGAPPLICATIONJSON")):
+                self.closed = False
+            elif key.endswith(("_TOKEN_FILE", "_SECRET_FILE", "_CREDENTIAL_FILE")):
+                if (re.fullmatch(r"/[A-Za-z0-9_./-]+", value) and normalized_absolute(value)
+                        and PurePosixPath(value).parts[1:2] not in KERNEL_ROOTS):
+                    self.credentials.add(PurePosixPath(value))
+                elif value:
+                    self.closed = False
             else:
-                data = stream.read()
-                check_placeholders(data.decode("utf-8", "surrogateescape"), tree_names, properties, pending=pending)
-                result = hashlib.sha256(data).hexdigest()
-    after = path.lstat()
-    need(os.path.samestat(before, after) and before.st_ctime_ns == after.st_ctime_ns
-         and before.st_mtime_ns == after.st_mtime_ns and before.st_size == after.st_size, MATERIALS)
-    return digest([before.st_mode, before.st_uid, before.st_gid, result])
+                self.include(value, key)
+        # Only the image launcher operand is exempt from path resolution.
+        # An identical string in a property is still a configuration locator.
+        if self.closed:
+            jar = PurePosixPath(java[-1])
+            if jar.parent != cwd or jar.suffix != ".jar" or not normalized_absolute(java[-1]):
+                self.include(java[-1])
+        for option in [*java[1:-2], *jvm]:
+            if option.startswith("@"):
+                self.include(option[1:])
+            elif option.startswith("-D"):
+                name, _, value = option[2:].partition("=")
+                if competing_property(name):
+                    self.closed = False
+                self.include(value, name)
+            elif not option.startswith("-XX:MaxRAMPercentage="):
+                self.closed = False
+
+
+def classify(refs, bindings, files):
+    """Pure: project all uses onto canonical host paths, including nested binds."""
+    if not refs.closed:
+        return frozenset()
+    required = set()
+    for path in refs.paths:
+        # A disjoint absolute path belongs to the qualified, digest-pinned
+        # image. Kernel aliases can still redirect into any mount.
+        if path.parts[1:2] in KERNEL_ROOTS:
+            return frozenset()
+        for dest, source in bindings.items():
+            if path.is_relative_to(dest):
+                required.add(source.joinpath(*path.relative_to(dest).parts))
+            elif dest.is_relative_to(path):
+                required.add(source)
+
+    opaque, bound = set(), set()
+    for dest, source in bindings.items():
+        mixed = any(p.is_relative_to(source) for p in required)
+        for relative, info in files[dest].items():
+            if not stat.S_ISREG(info.st_mode):
+                continue
+            path = source / relative
+            if dest.parts[1:2] in KERNEL_ROOTS or any(path.is_relative_to(p) for p in required):
+                bound.add(path)
+                continue
+            if (not mixed and path != source) or dest.joinpath(*relative.parts) in refs.credentials:
+                opaque.add(path)
+            else:
+                bound.add(path)
+    return frozenset(opaque - bound)
+
+
+def stable_metadata(info):
+    return info.st_mode, info.st_uid, info.st_gid
+
+
+def unchanged(before, after):
+    return (os.path.samestat(before, after) and before.st_ctime_ns == after.st_ctime_ns
+            and before.st_mtime_ns == after.st_mtime_ns and before.st_size == after.st_size)
+
+
+class UnstableRead(Exception):
+    """An incomplete observation cannot count towards a stable pair."""
+
+
+def inventory(base):
+    entries = {}
+
+    def visit(path):
+        info = path.lstat()
+        entries[path.relative_to(base)] = info
+        if stat.S_ISDIR(info.st_mode):
+            for child in sorted(path.iterdir()):
+                visit(child)
+        else:
+            need(stat.S_ISREG(info.st_mode), MATERIALS)
+
+    visit(base)
+    return entries
+
+
+def read_material(path, before, *, property_value=False):
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    with os.fdopen(os.open(path, flags), "rb") as stream:
+        need(os.path.samestat(before, os.fstat(stream.fileno())), MATERIALS)
+        if property_value:
+            return stream.read()
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def collect_tree(tree, names, properties, pending, refs, bindings, files):
+    """Read each property once and use exactly those bytes in the commitment."""
+    hashes = {}
+    if tree is None:
+        return hashes
+    for dest, source in bindings.items():
+        for relative, info in files[dest].items():
+            path = source / relative
+            if tree in path.parents and stat.S_ISREG(info.st_mode) and path not in hashes:
+                data = read_material(path, info, property_value=True)
+                value = data.decode("utf-8", "surrogateescape")
+                check_placeholders(value, names, properties, pending=pending)
+                refs.include(value, ".".join(path.relative_to(tree).parts))
+                hashes[path] = hashlib.sha256(data).hexdigest()
+    return hashes
+
+
+def content_identity(base, entries, source, opaque, hashes):
+    """Use the host classification for the corresponding process view too."""
+    result = {}
+    for relative, info in entries.items():
+        value = None
+        if stat.S_ISREG(info.st_mode) and source / relative not in opaque:
+            path = base / relative
+            value = hashes[path] if path in hashes else read_material(path, info)
+        result[relative.as_posix()] = [*stable_metadata(info), value]
+    return digest(result)
+
+
+def validate_view(base, entries, source, opaque):
+    # Recheck all materials after both views have been read, even the first
+    # child of a mixed directory on the last pass. Check parents last.
+    for relative, before in reversed(entries.items()):
+        after = (base / relative).lstat()
+        if stable_metadata(before) != stable_metadata(after):
+            raise UnstableRead
+        if stat.S_ISDIR(before.st_mode) or source / relative not in opaque:
+            if not unchanged(before, after):
+                raise UnstableRead
 
 
 def configuration_frame(config, mounts, image):
     return checked_configuration(config, mounts, image)[0]
 
 
-def checked_configuration(config, mounts, image, *, pending=None):
+def checked_configuration(config, mounts, image, *, pending=None, references=None):
     """The same complete Docker inputs for review, calculation and the incoming gate."""
     env = config["Env"]
     names = set()
@@ -151,28 +352,78 @@ def checked_configuration(config, mounts, image, *, pending=None):
     effective = released_environment(env)
     frame = dict(Image=image, Env=effective, WorkingDir=config["WorkingDir"], User=config["User"],
                  Mounts=sorted(mounts, key=lambda mount: mount["Destination"]))
-    return frame, check_inputs(config, effective, mounts, pending=pending)
+    return frame, check_inputs(config, effective, mounts, pending=pending, references=references)
 
 
-def material_frame(config, mounts, image, harness_sha, *, root=None, pending=None):
-    frame, (tree, names, properties) = checked_configuration(config, mounts, image, pending=pending)
+def material_observation(config, mounts, image, harness_sha, root, pending):
+    refs = MaterialReferences()
+    frame, channels = checked_configuration(config, mounts, image, pending=pending, references=refs)
+    bindings = {PurePosixPath(m["Destination"]): Path(m["Source"]) for m in frame["Mounts"]}
+    host = {dest: inventory(source) for dest, source in bindings.items()}
+    for path, before in refs.argfiles.items():
+        need(unchanged(before, path.lstat()), MATERIALS)
+    hashes = collect_tree(*channels, pending, refs, bindings, host)
+    opaque = classify(refs, bindings, host)
+
     contents = {}
-    for mount in frame["Mounts"]:
-        dest = mount["Destination"]
-        source = Path(mount["Source"])
-        contents[dest] = content_identity(source, tree=tree, tree_names=names, properties=properties, pending=pending)
+    views = []
+    for dest, source in bindings.items():
+        entries = host[dest]
         if root is not None:
-            # Docker inspect alone cannot detect an old inode retained by a bind.
-            live = root.joinpath(*PurePosixPath(dest).parts[1:])
-            need(content_identity(live) == contents[dest], MATERIALS)
+            live = root.joinpath(*dest.parts[1:])
+            actual = inventory(live)
+        contents[str(dest)] = content_identity(source, entries, source, opaque, hashes)
+        views.append((source, entries, source))
+        if root is not None:
+            # Never reuse host hashes for the process: a bind may retain an old inode.
+            if content_identity(live, actual, source, opaque, {}) != contents[str(dest)]:
+                raise UnstableRead
+            views.append((live, actual, source))
+    for view in views:
+        validate_view(*view, opaque)
     return {"policy": INPUT_POLICY, "activeReferences": sorted(pending or ()),
             "dockerEnv": list(config["Env"]), "frame": frame,
             "entrypoint": config.get("Entrypoint"), "cmd": config.get("Cmd"),
             "harnessSha256": harness_sha, "contents": contents}
 
 
-def materials(config, mounts, image, harness_sha, *, root=None):
-    return digest(material_frame(config, mounts, image, harness_sha, root=root, pending=set()))
+MATERIAL_PASSES = 9
+MATERIAL_PAUSE = 0.250
+GATE_RETRY_PAUSE = 0.025
+
+
+def material_frame(config, mounts, image, harness_sha, *, root=None, pending=None, expected=None, deadline=None):
+    """Establish a pin from a stable pair, or confirm an existing pin in one complete observation."""
+    previous = None
+    gated = expected is not None and deadline is not None
+    pause = GATE_RETRY_PAUSE if gated else MATERIAL_PAUSE
+    for attempt in count() if gated else range(MATERIAL_PASSES):
+        if attempt:
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= pause:
+                    break
+            time.sleep(pause)
+        need(deadline is None or time.monotonic() < deadline, MATERIALS)
+        current = None if pending is None else set(pending)
+        try:
+            frame = material_observation(config, mounts, image, harness_sha, root, current)
+        except (FileNotFoundError, UnstableRead):
+            previous = None
+            continue
+        matches = previous == frame if expected is None else digest(frame) == expected
+        if matches:
+            need(deadline is None or time.monotonic() < deadline, MATERIALS)
+            if pending is not None:
+                pending.update(current)
+            return frame
+        previous = frame
+    raise Held(MATERIALS)
+
+
+def materials(config, mounts, image, harness_sha, *, root=None, expected=None, deadline=None):
+    return digest(material_frame(config, mounts, image, harness_sha, root=root, pending=set(),
+                                 expected=expected, deadline=deadline))
 
 
 def readonly_mount(mount):
@@ -283,7 +534,8 @@ def reviewed_calculations(cfg, frame):
         for side, config in (("source", frame["template"]["Config"]), ("target", frame["request"])):
             runtime_image = model[side + "Image"]
             need(config["Image"] == runtime_image, MATERIALS)
-            inputs = material_frame(config, mounts, runtime_image, pin, pending=set())
+            inputs = material_frame(config, mounts, runtime_image, pin, pending=set(),
+                                    expected=profile[side + "MaterialsSha256"])
             required = inputs["activeReferences"]
             sha = digest(inputs)
             need(sha == profile[side + "MaterialsSha256"], MATERIALS)
@@ -298,7 +550,7 @@ def reviewed_calculations(cfg, frame):
                 calculate(cfg["socket"], runtime_image, harness, config, mounts, inputs_only=True, required=required)
             local = calculate(cfg["socket"], image, harness, config, mounts, required=required)
             need(local == profile[side + "Digest"], CALCULATOR)
-            need(sha == materials(config, mounts, runtime_image, pin)
+            need(sha == materials(config, mounts, runtime_image, pin, expected=sha)
                  and hashlib.sha256(row_bytes(harness, need, private=False)).hexdigest() == pin, MATERIALS)
             result[side] = {"localConfigurationDigest": local, "materialsSha256": sha}
     except (OSError, KeyError, TypeError, ValueError, RuntimeError):
@@ -306,7 +558,7 @@ def reviewed_calculations(cfg, frame):
     return result
 
 
-def verify_materials(plan, side, doc, cid, *, pid=None):
+def verify_materials(plan, side, doc, cid, *, pid=None, deadline=None):
     model = plan["rowModel"]
     profile = model["discoveryDrain"]
     try:
@@ -314,7 +566,8 @@ def verify_materials(plan, side, doc, cid, *, pid=None):
         if pid is not None:
             need(type(pid) is int and pid > 0 and doc["State"]["Pid"] == pid, MATERIALS)
         root = Path("/proc") / str(pid) / "root" if pid is not None else None
-        sha = materials(doc["Config"], doc["Mounts"], doc["Image"], profile["harnessSha256"], root=root)
+        sha = materials(doc["Config"], doc["Mounts"], doc["Image"], profile["harnessSha256"],
+                        root=root, expected=profile[side + "MaterialsSha256"], deadline=deadline)
         need(sha == profile[side + "MaterialsSha256"] == plan["discoveryCalculations"][side]["materialsSha256"],
              MATERIALS)
     except (OSError, KeyError, TypeError, ValueError, RuntimeError):
