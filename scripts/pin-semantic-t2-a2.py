@@ -216,6 +216,10 @@ def pins(repo, profile, artifacts, deploy, *, quota=False, adapter_window=False,
             first = json.loads(raw, object_pairs_hook=rules["unique"])
             if not repeat_row:
                 check(state is not None and state.is_absolute(), rules["HISTORY"])
+                if "imageChange" in site["rowModel"]:
+                    pair = site["rowModel"]["imageChange"]
+                    profile = dict(profile, nextSuccessorImage=rules["successor_spec"](profile["nextSuccessorImage"], pair, check),
+                                   semantic=dict(profile["semantic"], imageChange=pair))
                 rules["check_activation"](first, site, retire_return, profile["nextSuccessorImage"], state, check, safe)
                 inputs = retire_return["inputs"]
                 profile = {

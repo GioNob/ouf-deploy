@@ -1,5 +1,17 @@
 # Stato corrente OUF
 
+15 dicembre 2026 · Task 119-b. La [tabella di ripresa A2](OUF_SEMANTIC_T2_RELEASE_ANY_ORIGIN.md#ripresa-e-ritorno-della-coda-sql)
+descrive il prefisso SQL verificato e il ritorno alla 46. Dai prefissi
+intermedi senza qualifica si completa la coda prima di tornare, senza
+firmare B. D-080 usa l'inventario firmato e distingue config ID e
+manifesto runtime. Preparazione offline, D-146 resta il percorso corrente.
+
+15 dicembre 2026 · Task 119. L'[opzione B con cambio immagine](OUF_SEMANTIC_T2_RELEASE_ANY_ORIGIN.md#opzione-b-con-cambio-immagine)
+è predisposta solo offline. D-146 resta il percorso corrente. Mancano
+decisione umana, artefatto definitivo, approvazione della coda SQL e
+qualifica D-080 della coppia. Nessun ritiro del ritorno di A, firma di
+sito o intervento runtime.
+
 15 dicembre 2026 · Task 94-c. L'[impronta v5 di D-144](design/SEMANTIC_ROW_MODEL_SWITCHES.md#materiali-e-credenziali-runtime-task-94)
 conserva i byte della configurazione e verifica le credenziali opache
 tramite struttura e metadati stabili, anche sul CID entrante. Gli URL

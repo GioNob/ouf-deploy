@@ -194,6 +194,18 @@ class SemanticDatabase(unittest.TestCase):
         self.assertEqual(self.database.writes, 3)
         self.assertEqual(len(list(self.root.rglob("*.receipt"))), 2)
 
+    def test_frozen_prefix_cannot_advance_between_review_and_apply(self):
+        write = self.database.apply_one
+        def crash(*args, **kwargs):
+            write(*args, **kwargs)
+            raise InterruptedError
+        with patch.object(self.database, "apply_one", side_effect=crash), self.assertRaises(InterruptedError):
+            self.apply()
+        with self.assertRaisesRegex(mandate.Held, "PLAN_DRIFT"):
+            db.apply(self.root, "124", self.database, self.plan, self.rows, self.scripts, lambda: None, exact=True)
+        self.assertFalse(list(self.root.rglob("*.receipt")))
+        self.assertEqual(self.database.writes, 2)
+
     def test_reject_unclaimed_progress(self):
         self.database.apply_one(self.database.history(), self.rows[1], self.scripts["V13__new_data.sql"])
         with self.assertRaisesRegex(mandate.Held, "UNCLAIMED"):

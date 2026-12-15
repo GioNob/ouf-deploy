@@ -42,6 +42,96 @@ def predecessor_migrations(spec, drain, legacy, check):
     return [row for row in rows if row != pin] if legacy else rows
 
 
+def sql_rows(side):
+    return [dict(version=item["name"].split("__")[0][1:], script=item["name"],
+                 checksum=item["checksum"], success=True, type="SQL") for item in side["migrations"]]
+
+
+def ci_inventory(side):
+    # The publisher sorts resource names lexically. Flyway executes in numeric order.
+    return sorted((dict(name=item["name"], sha256=item["sha256"]) for item in side["migrations"]),
+                  key=lambda item: item["name"])
+
+
+def image_pair(pair, check):
+    check(type(pair) is dict and pair.keys() == {"source", "target"}, ROW_DRIFT)
+    for side in pair.values():
+        check(type(side) is dict and side.keys() == {
+            "ci", "testedCommit", "sourceBranch", "archiveSha256", "harnessSha256", "migrations"}
+            and all(evidence_digest(side[k]) for k in ("archiveSha256", "harnessSha256"))
+            and type(side["sourceBranch"]) is str and re.fullmatch(r"[a-zA-Z0-9_./-]+", side["sourceBranch"])
+            and type(side["migrations"]) is list and side["migrations"], ROW_DRIFT)
+        ci = side["ci"]
+        check(type(ci) is dict and ci.keys() == {
+            "repository", "workflow", "imageName", "manifestSchema", "imageId", "pullRequest",
+            "sourceCommit", "sourceTree", "zipSha256", "runId", "runAttempt", "artifactId"}
+            and all(type(ci[k]) is int and ci[k] > 0 for k in ("pullRequest", "runId", "runAttempt", "artifactId"))
+            and all(type(v) is str and re.fullmatch("[0-9a-f]{40}", v) and v != "0"*40
+                    for v in (ci["sourceCommit"], ci["sourceTree"], side["testedCommit"]))
+            and evidence_digest(ci["zipSha256"]) and type(ci["imageId"]) is str
+            and ci["imageId"].startswith("sha256:") and evidence_digest(ci["imageId"][7:]), ROW_DRIFT)
+        row_ci(ci, ci["pullRequest"], check)
+        previous = 0
+        for item in side["migrations"]:
+            check(type(item) is dict and item.keys() == {"name", "sha256", "checksum"}
+                  and evidence_digest(item["sha256"]) and type(item["name"]) is str
+                  and type(item["checksum"]) is int and -2**31 <= item["checksum"] < 2**31, ROW_DRIFT)
+            match = re.fullmatch(r"V([1-9][0-9]{0,8})__[A-Za-z0-9_-]+\.sql", item["name"])
+            check(match and int(match[1]) > previous, ROW_DRIFT)
+            previous = int(match[1])
+    source, target = pair["source"], pair["target"]
+    prefix, result = source["migrations"], target["migrations"]
+    check(len(result) > len(prefix) and result[:len(prefix)] == prefix
+          and all(source["ci"][key] != target["ci"][key] for key in
+                  ("imageId", "sourceCommit", "sourceTree", "runId", "artifactId", "zipSha256"))
+          and source["archiveSha256"] != target["archiveSha256"], ROW_DRIFT)
+
+
+def check_image_change(model, check):
+    pair = model["imageChange"]
+    image_pair(pair, check)
+    for key in ("source", "target"):
+        side = pair[key]
+        check(side["ci"]["imageId"] == model[key + "Image"]
+              and digest(side["ci"]) == model["sourceCiSha256" if key == "source" else "ciSha256"]
+              and side["archiveSha256"] == model["sourceArchiveSha256" if key == "source" else "archiveSha256"], ROW_DRIFT)
+    drain = model["discoveryDrain"]
+    last = pair["source"]["migrations"][-1]
+    check(last["checksum"] == drain["v33Checksum"] and last["sha256"] == drain["v33Sha256"]
+          and pair["source"]["harnessSha256"] == drain["harnessSha256"], ROW_DRIFT)
+    env = model["additions"]["env"]
+    required = ("TENANT", "ONBOARDING_CLIENT", "RELEASE_FILE", "CATALOG_FILE", "ATTEST_URI",
+                "INVALIDATE_URI", "TOKEN_ENDPOINT", "CLIENT_ID", "CLIENT_SECRET_FILE", "CSV_KEY_FILE")
+    names = {"OUF_SEM_ROW_MODEL_" + suffix for suffix in required}
+    check(names <= env.keys() and model["programs"]["binding"] not in names
+          and all(env[k].strip() for k in names)
+          and env["OUF_SEM_ROW_MODEL_CLIENT_ID"] != env["OUF_SEM_ROW_MODEL_ONBOARDING_CLIENT"], ROW_DRIFT)
+    from urllib.parse import urlsplit
+    endpoints = []
+    for key in ("ATTEST_URI", "INVALIDATE_URI", "TOKEN_ENDPOINT"):
+        uri = urlsplit(env["OUF_SEM_ROW_MODEL_" + key])
+        check(uri.scheme == "https" and uri.hostname and uri.username is None and not uri.query and not uri.fragment
+              and absolute_path(uri.path), ROW_DRIFT)
+        endpoints.append(uri)
+    attest, invalidate, token = endpoints
+    check((attest.hostname, attest.port) == (invalidate.hostname, invalidate.port)
+          and attest.path.endswith("/api/internal/v2/onboarding/row-model/attest")
+          and invalidate.path.endswith("/api/internal/v2/onboarding/row-model/catalog-changed")
+          and token not in (attest, invalidate), ROW_DRIFT)
+
+
+def check_image_side(image, side, check):
+    check(image["ci"] == side["ci"] and image.get("testedCommit") == side["testedCommit"]
+          and image.get("archiveSha256") == side["archiveSha256"]
+          and image["migrations"] == ci_inventory(side), ROW_DRIFT)
+
+
+def successor_spec(previous, pair, check):
+    check(previous["ci"] == pair["source"]["ci"]
+          and previous["predecessorMigrations"] == ci_inventory(pair["source"]), HISTORY)
+    return dict(previous, ci=pair["target"]["ci"])
+
+
 def unique(pairs):
     value = dict(pairs)
     if len(value) != len(pairs):
@@ -56,7 +146,10 @@ def triple(value):
 
 def row_profile(cfg, check, *, projection=False):
     semantic = cfg.get("semantic", {})
-    check(type(semantic) is dict and semantic.keys() <= {"reviewBatch", "rowModel", "ontopia", "additions", "discoveryDrain"}, "SEMANTIC_REVIEW_BATCH_PROFILE")
+    check(type(semantic) is dict and semantic.keys() <= {"reviewBatch", "rowModel", "ontopia", "additions", "discoveryDrain", "imageChange"}, "SEMANTIC_REVIEW_BATCH_PROFILE")
+    if "imageChange" in semantic:
+        check(triple(semantic.get("rowModel")) and semantic["rowModel"]["enabled"], ROW_DRIFT)
+        image_pair(semantic["imageChange"], check)
     if not projection:
         check(("discoveryDrain" in semantic) == ("rowModel" in semantic), ROW_DRIFT)
         if "discoveryDrain" in semantic:
@@ -126,7 +219,12 @@ def program_stamp(model, original_cid):
     """Commit the B delivery and site delta through the signed R3 Config.Env."""
     programs, additions = model["programs"], model["additions"]
     env = {k: v for k, v in additions["env"].items() if k != programs["binding"]}
-    return digest(dict(programs=programs, originalCid=original_cid, sourceSha256=model["sourceSha256"],
+    change = {}
+    if "imageChange" in model:
+        # targetMaterialsSha256 covers this ENV binding and is sealed later in the site.
+        drain = {k: v for k, v in model["discoveryDrain"].items() if k != "targetMaterialsSha256"}
+        change = dict(imageChange=model["imageChange"], discoveryDrain=drain)
+    return digest(dict(**change, programs=programs, originalCid=original_cid, sourceSha256=model["sourceSha256"],
                        after=model["after"], ontopia=model["ontopia"], env=env, mounts=additions["mounts"]))
 
 
@@ -149,8 +247,11 @@ def row_commitment(model, check, *, original_cid=None):
               and evidence_digest(model["additions"]["env"].get(programs["binding"]))
               and type(programs["sourceCommit"]) is str and re.fullmatch("[0-9a-f]{40}", programs["sourceCommit"])
               and programs["sourceCommit"] != "0"*40 and evidence_digest(programs["manifestSha256"]), HISTORY)
+    changing = "imageChange" in model
+    check(not changing or activate, ROW_DRIFT)
+    same = activate and not changing
     hashes = ROW_HASHES | {"qualificationSha256"}
-    check(model.keys() == hashes | ROW_IMAGES | ({"ontopia", "programs", "additions"} if activate else set()) | {
+    check(model.keys() == hashes | ROW_IMAGES | ({"imageChange"} if changing else set()) | ({"ontopia", "programs", "additions"} if activate else set()) | {
         "operation", "roles", "origin", "forward", "return", "before", "after", "present", "discoveryDrain"}
         and model["operation"] == "rowModel"
         and all(type(model[k]) is int and model[k] == n for k, n in
@@ -158,10 +259,12 @@ def row_commitment(model, check, *, original_cid=None):
         and triple(model["present"])
         and all(type(model[k]) is str and re.fullmatch("[0-9a-f]{64}", model[k]) for k in hashes)
         and all(type(model[k]) is str and re.fullmatch("sha256:[0-9a-f]{64}", model[k]) for k in ROW_IMAGES)
-        and (model["sourceImage"] == model["targetImage"]) == activate
-        and (model["sourceCiSha256"] == model["ciSha256"]) == activate
-        and (model["sourceArchiveSha256"] == model["archiveSha256"]) == activate
+        and (model["sourceImage"] == model["targetImage"]) == same
+        and (model["sourceCiSha256"] == model["ciSha256"]) == same
+        and (model["sourceArchiveSha256"] == model["archiveSha256"]) == same
         and model["sourceSha256"] != model["targetSha256"], ROW_DRIFT)
+    if changing:
+        check_image_change(model, check)
     if activate and original_cid is not None:
         check(model["additions"]["env"][programs["binding"]] == program_stamp(model, original_cid), HISTORY)
 
@@ -175,7 +278,11 @@ def row_ci(ci, pr, check):
 
 def row_candidate(model, spec, check):
     ci = spec["ci"]
-    row_ci(ci, None, check)
+    if "imageChange" in model:
+        pair = model["imageChange"]
+        check(ci == pair["target"]["ci"] and spec["predecessorMigrations"] == ci_inventory(pair["source"]), ROW_DRIFT)
+    else:
+        row_ci(ci, None, check)
     check(spec.get("migrationsField") == "flywayMigrations" and ci["imageId"] == model["targetImage"]
           and digest(ci) == model["ciSha256"], ROW_DRIFT)
 
@@ -183,6 +290,10 @@ def row_candidate(model, spec, check):
 def row_origin(model, image, spec, check):
     ci = image["ci"]
     activate = model["roles"] == STEP_B
+    if "imageChange" in model:
+        check_image_side(image, model["imageChange"]["source"], check)
+        row_candidate(model, spec, check)
+        return
     row_ci(ci, None if activate else 85, check)
     check(ci["imageId"] == model["sourceImage"] and digest(ci) == model["sourceCiSha256"]
           and image.get("archiveSha256") == model["sourceArchiveSha256"]
@@ -433,6 +544,10 @@ def qualification(raw, model, check, *, manifest=None, returning=False):
     if model["roles"] == STEP_B:
         shared = shared | {"ontopia", "programs", "additions"}
         reports.add("mirrorMaterialsSha256")
+        if "imageChange" in model:
+            shared.add("imageChange")
+            reports.remove("returnV33Sha256")
+            reports.update({"returnAdvancedSha256", "d080Sha256", "missingMaterialsSha256", "corruptMaterialsSha256"})
         if not returning:
             check(manifest and hashlib.sha256(manifest).hexdigest() == model["ontopia"]["manifestSha256"], ROW_DRIFT)
     check(hashlib.sha256(raw).hexdigest() == model["qualificationSha256"], ROW_DRIFT)
@@ -446,13 +561,18 @@ def qualification(raw, model, check, *, manifest=None, returning=False):
 def check_row_site(site, cfg, check, *, active=True):
     model = site.get("rowModel")
     row_commitment(model, check, original_cid=site.get("originalCid"))
-    row_candidate(model, cfg["nextSuccessorImage"], check)
-    predecessor_migrations(cfg["nextSuccessorImage"], model["discoveryDrain"], model["roles"] == STEP_A, check)
+    spec = cfg["nextSuccessorImage"]
+    if not active and "imageChange" in cfg["semantic"]:
+        spec = dict(spec, ci=cfg["semantic"]["imageChange"]["source"]["ci"])
+    row_candidate(model, spec, check)
+    if "imageChange" not in model:
+        predecessor_migrations(spec, model["discoveryDrain"], model["roles"] == STEP_A, check)
     extra = {"closedA"} if model["roles"] == STEP_B else set()
     check(site.keys() == extra | {"schema", "custody", "image", "rowModel", "baseAuthorization", "baseInputs",
                           "originalCid", "authorityProfile", "wrapper", "docker", "systemctl"}
           and site["schema"] == ROW_SITE and site["image"] == model["targetImage"]
           and (not active or (row_profile(cfg, check) == model["after"]
+                               and cfg["semantic"].get("imageChange") == model.get("imageChange")
                                and cfg["semantic"].get("discoveryDrain") == model["discoveryDrain"]
                                and cfg["semantic"].get("additions") == model.get("additions")
                                and cfg["semantic"].get("ontopia") == model.get("ontopia")))
@@ -555,6 +675,8 @@ def check_activation(first, site, evidence, spec, state, check, safe):
           and stage["cid"] == site["originalCid"] and stage["profile"]["image"] == model["sourceImage"]
           and stage["profile"]["configurationSha256"] == model["sourceSha256"], HISTORY)
     row_origin(model, plan["successorImage"], spec, check)
+    if "imageChange" in model:
+        check(plan["rowDatabase"]["rows"] == sql_rows(model["imageChange"]["source"]), HISTORY)
 
 
 def check_signed_origin(site, evidence, chain, check, safe, *, previous=None):
@@ -674,13 +796,20 @@ def validate_issuance(cfg, previous, state, check, safe, book_file, n, evidence,
         check(new_site["closedA"]["sha256"] == evidence["completedForwardSha256"]
               and old_site["rowModel"]["roles"] == STEP_A
               and head["supersedes"] == old_site["baseAuthorization"]["sha256"], HISTORY)
-        check(cfg["nextSuccessorImage"] == previous["nextSuccessorImage"]
+        expected = previous["nextSuccessorImage"]
+        if fresh and "imageChange" in new_site["rowModel"]:
+            expected = successor_spec(expected, new_site["rowModel"]["imageChange"], check)
+        check(cfg["nextSuccessorImage"] == expected
               and new_site["originalCid"] != old_site["originalCid"], HISTORY)
         if fresh:
             check_activation(old_site, new_site, evidence, cfg["nextSuccessorImage"], state, check, safe)
     if replacement is not None:
         if not fresh:
-            check(previous["nextSuccessorImage"] == cfg["nextSuccessorImage"], HISTORY)
+            expected = previous["nextSuccessorImage"]
+            if "imageChange" in cfg["semantic"] and str(n + 1) not in old_releases:
+                check(releases.get(str(n + 1), {}).get("rowRoles") == STEP_B, HISTORY)
+                expected = successor_spec(expected, cfg["semantic"]["imageChange"], check)
+            check(expected == cfg["nextSuccessorImage"], HISTORY)
         check(cfg.get("semantic", {}).get("reviewBatch") == previous.get("semantic", {}).get("reviewBatch"), HISTORY)
     if not fresh:
         return
@@ -842,6 +971,7 @@ def check_drain_chain(prior, model, check):
 def verify_activation_source(site, authorization_hash, document, check):
     """Both B roles use the pinned A run, even after completed-forward advances to B."""
     model, pin = site["rowModel"], site["closedA"]
+    row_commitment(model, check, original_cid=site["originalCid"])
     path = Path(pin["path"])
     check(model["roles"] == STEP_B and pin.keys() == {"path", "sha256"} and path.name == "closed-forward", HISTORY)
     plan, stage = verify_closed_forward(path.parent.parent, path.parent.name, pin["sha256"],
@@ -849,11 +979,15 @@ def verify_activation_source(site, authorization_hash, document, check):
     prior = plan["rowModel"]
     row_commitment(prior, check)
     check_drain_chain(prior, model, check)
+    if "imageChange" in model:
+        source = model["imageChange"]["source"]
+        check_image_side(plan["successorImage"], source, check)
+        check(plan["rowDatabase"]["rows"] == sql_rows(source), HISTORY)
     check(plan["head"] == prior["origin"] and prior["forward"] == model["origin"]
           and plan["old"] != site["originalCid"] == stage["cid"]
           and stage["profile"]["image"] == prior["targetImage"] == model["sourceImage"]
           and stage["profile"]["configurationSha256"] == model["sourceSha256"]
-          and prior["ciSha256"] == model["ciSha256"] and prior["archiveSha256"] == model["archiveSha256"]
+          and prior["ciSha256"] == model["sourceCiSha256"] and prior["archiveSha256"] == model["sourceArchiveSha256"]
           and prior["present"] == model["present"], HISTORY)
 
 
@@ -1205,6 +1339,9 @@ def review_profile_transition(spec, profile, previous, current, installation_loc
         spec[str(profile)]["semanticT2Retirement"]["rowRoles"] = books["rowRoles"]
     if books.get("rowRoles") == STEP_B:
         spec[str(profile)]["semanticT2Retirement"]["retiredPins"] = books["retiredPins"]
+        pair = json.loads(current)["semantic"].get("imageChange")
+        if pair:
+            spec[str(profile)]["semanticT2Retirement"]["imageChangeSha256"] = digest(pair)
     replacement = books.get("rowModelReplacement")
     if replacement:
         spec[str(profile)]["semanticT2Retirement"]["rowModelReplacement"] = replacement

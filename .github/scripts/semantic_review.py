@@ -13,7 +13,7 @@ QUEUE_FIELDS = ("ref", "state", "recoveryState", "attempts", "claimGeneration", 
 
 def cutover(summary, request, result, next_phase, previous):
     context = {key: result.get(key, previous.get(key)) for key in IMAGE if key in result or key in previous}
-    details = compensation_details(result) + probe_retry_details(result)
+    details = compensation_details(result) + probe_retry_details(result) + sql_queue_details(result, request)
     if result.get("returnAfterIssue") == "available":
         details.append(f"Ritorno al CID predecessore dopo la firma con emissione {result['returnSequence']}")
     details.extend(f"{label}: {result[key]}" for key, label in IMAGE.items() if key in result)
@@ -155,4 +155,15 @@ def probe_retry_details(result):
         details.append(f"Stop compensativo con zero richieste Docker · SHA-256 failure-stop.claim {stop['claimSha256']}")
     if result["status"].endswith("_COMPLETED"):
         details.append(f"Cutover completato · ricevuta {result['digest']}")
+    return details
+
+
+def sql_queue_details(result, request):
+    queue = result.get("sqlQueue")
+    if not queue:
+        return []
+    applied, total = queue["applied"], queue["total"]
+    details = [f"Coda SQL approvata · {applied} di {total} migrazioni applicate"]
+    if request["direction"] == "forward" and 0 < applied < total:
+        details.append("Per tornare ad A completare migrate, rifiutare sign e aprire un nuovo run return.")
     return details

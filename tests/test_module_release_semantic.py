@@ -93,6 +93,24 @@ class SemanticTransport(unittest.TestCase):
             engine.return_value.load.assert_called_once()
         self.assertEqual(result["newMigrations"], MIGRATIONS)
 
+    def test_image_change_transport_uses_candidate_branch(self):
+        from tools.semantic_row_transport import row_transport_profile
+        pins = dict(self.profile["ci"], runId=RUN, runAttempt=2, artifactId=ARTIFACT,
+                    zipSha256=self.zip.stem, imageId=self.target_id)
+        del pins["artifactPrefix"]
+        self.run["pull_requests"][0]["head"]["ref"] = "reviewed"
+        prefix = dict(name="V12__prefix.sql", sha256="3"*64, checksum=12)
+        self.make_zip(flywayMigrations=[dict(name=prefix["name"], sha256=prefix["sha256"]), *MIGRATIONS])
+        pins.update(zipSha256=self.zip.stem, imageId=self.target_id)
+        target = dict(ci=pins, sourceBranch="reviewed", testedCommit=TESTED, archiveSha256=sha(self.image),
+                      harnessSha256="7"*64, migrations=[prefix, dict(MIGRATIONS[0], checksum=13)])
+        source = dict(target, ci=dict(pins, pullRequest=12, runId=20, artifactId=30, sourceCommit="a"*40,
+                                    sourceTree="b"*40, zipSha256="9"*64, imageId="sha256:"+"4"*64),
+                      archiveSha256="8"*64, migrations=[prefix], sourceBranch="previous")
+        self.profile = row_transport_profile(json.dumps(dict(imageChange=dict(source=source, target=target))))
+        self.assertEqual(self.profile["ci"]["sourceBranch"], "reviewed")
+        self.assertEqual(self.deliver()["archiveSha256"], target["archiveSha256"])
+
     def test_row_model_task80_pins_transport_and_admission_before_load(self):
         from tools.semantic_row_transport import ROW_BRANCH, row_transport_profile
         self.run["head_branch"] = ROW_BRANCH
