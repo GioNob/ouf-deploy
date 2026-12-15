@@ -1,0 +1,633 @@
+"""C7. Pinned installer, simulated local owner and S3, optional native weed on loopback."""
+from copy import deepcopy
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from ipaddress import IPv4Address
+import json
+from pathlib import Path
+import secrets
+import shutil
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from unittest.mock import patch
+
+import test_site_pki as prior
+from site_profile_fixture import approved, sha, v2, v3
+
+with patch.object(sys, "path", [str(prior.ROOT), *sys.path]):
+    from tools.privileged_executor import site_seaweedfs as sw
+
+LOOP = str(IPv4Address(bytes((127, 0, 0, 1))))
+WEED = shutil.which("weed")
+OPENSSL = shutil.which("openssl")
+
+
+def storage(site):
+    site["hosts"]["core"]["roles"].append("seaweedfs")
+    site["hosts"]["core"]["paths"]["bindRoots"].append("/fixture/core/sessions")
+    site["release"]["versions"]["seaweedfs"] = "sha256:" + sha("fixture")
+    for role in ("master", "filer", "volume"):
+        site["storage"]["volumes"][role] = {
+            "hostId": "core", "path": "/fixture/core/data/" + role, "uid": 1001, "gid": 1002,
+            "mode": "0700", "backupRef": "ref:backup/" + role}
+    site["storage"]["s3"]["stage"] = dict(site["storage"]["s3"]["lake"], bucket="fixture-stage",
+                                         secretRef="ref:stage", backupRef="ref:backup/stage")
+    site["modules"]["gateway"]["binds"].append(
+        {"target": "/private/store", "secretRef": "ref:stage", "mode": "ro"})
+    return site
+
+
+def policy(site):
+    tenant, = site["tenants"]
+    return {"endpointId": "lake", "sessionRoot": "/fixture/core/sessions",
+            "caTargets": {"lake": "/private/ca.pem", "stage": "/private/store-ca.pem"},
+            "volumeIds": {r: r for r in ("master", "filer", "volume")},
+            "policies": {"lake": {"instanceId": "udp", "tenantId": tenant,
+                                  "deleteOnly": sw.probe_key("core", sha(site), "lake"),
+                                  "actions": ["GetObject", "ListBucket", "PutObject"]},
+                         "stage": {"instanceId": "gateway", "tenantId": tenant,
+                                   "deleteOnly": sw.probe_key("core", sha(site), "stage"),
+                                   "actions": ["GetObject", "PutObject"]}}}
+
+
+def compile_site(site):
+    prior.pki.desired(site, approved(site), "core")
+    return sw.desired(site, "core", policy(site))
+
+
+class Projection(unittest.TestCase):
+    def test_c7_topologies_and_iam(self):
+        for site in v3():
+            storage(site)
+            iam = deepcopy(site["iam"])
+            spec = compile_site(site)
+            self.assertEqual(iam, site["iam"])
+            self.assertEqual(spec, compile_site(dict(reversed(list(site.items())))))
+            self.assertEqual(spec["dependencies"]["udp"]["env"]["OUF_UDP_S3_CA_FILE"], "/private/ca.pem")
+            self.assertEqual(spec["endpoint"], site["endpoints"]["lake"])
+            self.assertEqual(spec["clients"]["stage"]["service"], "gateway")
+            self.assertEqual(spec["volumes"]["filer"]["backupRef"], "ref:backup/filer")
+            self.assertNotIn("s3Id", spec["dependencies"]["onboarding"])
+            self.assertEqual(spec["dependencies"]["udp"]["credentialsFile"], "/private/lake")
+            self.assertNotIn("mcp", spec["dependencies"])
+
+    def test_pet_onboarding_016_scope(self):
+        for change in ("leak", "disabled", "host", "tenant", "policy", "shared", "missing", "tls", "pin"):
+            site = storage(v2())
+            grant = policy(site)
+            mods = site["modules"]
+            if change == "leak":
+                mods["onboarding"]["binds"].append(mods["gateway"]["binds"].pop())
+            elif change == "disabled":
+                mods["gateway"]["enabled"] = False
+            elif change == "host":
+                site["storage"]["volumes"]["filer"]["hostId"] = "edge"
+            elif change == "tenant":
+                grant["policies"]["lake"]["tenantId"] = "foreign"
+            elif change == "policy":
+                grant["policies"]["stage"]["actions"].append("ListBucket")
+            elif change == "shared":
+                mods["udp"]["binds"].append({"volumeId": "filer", "mode": "ro", "target": "/more"})
+            elif change == "missing":
+                mods["udp"]["binds"].pop()
+            elif change == "tls":
+                site["endpoints"]["staging"]["caRef"] = "ref:foreign"
+            else:
+                site["release"]["versions"]["seaweedfs"] = "latest"
+            with self.subTest(change=change), self.assertRaises((ValueError, KeyError)):
+                sw.desired(site, "core", grant)
+
+    def test_virtual_host_requires_bucket_san(self):
+        site = storage(v2())
+        site["storage"]["s3"]["lake"]["pathStyle"] = False
+        with self.assertRaises(ValueError):
+            compile_site(site)
+        site["pki"]["certificates"]["lake"]["sans"].append("fixture." + site["endpoints"]["lake"]["tlsName"])
+        self.assertFalse(compile_site(site)["clients"]["lake"]["pathStyle"])
+
+    def test_control_binds_request_and_checks_receipt(self):
+        adapter = sw.Local.__new__(sw.Local)
+        adapter.spec = compile_site(storage(v2()))
+        adapter.socket = "fixture"
+        state = Owner().state
+        intent = {"plan": {"planSha256": sha("plan")}}
+
+        def fake(path, request):
+            self.assertEqual(request["ifStateSha256"], sha(state))
+            self.assertEqual(request["intentSha256"], sha(intent))
+            self.assertEqual(request["action"], ["start"])
+            return sw.canonical({"requestSha256": sha(request), "state": state})
+
+        with patch.object(sw.pki, "issuer", fake):
+            self.assertEqual(adapter.control(["start"], {}, intent, state), state)
+        wrong = sw.canonical({"requestSha256": sha("different"), "state": state})
+        with patch.object(sw.pki, "issuer", return_value=wrong), self.assertRaises(ValueError):
+            adapter.control(["inspect"], {})
+
+
+def credentials():
+    return {k: {"accessKeyId": secrets.token_hex(8), "secretAccessKey": secrets.token_hex(24),
+                "sessionToken": secrets.token_hex(20), "expiresAt": "2099-01-01T00:00:00Z"}
+            for k in ("lake", "stage")}
+
+
+class Owner:
+    """A synthetic custodian. Model CAS, per-bucket ownership and exclusive probe keys."""
+    def __init__(self):
+        self.inputs = {"fixture": sha("sessions")}
+        self.state = {"runtime": sw.ABSENT, "buckets": dict.fromkeys(("lake", "stage"), sw.ABSENT)}
+        self.objects = {("lake", "preserved"): (b"original", {})}
+        self.events = []
+        self.failure = None
+        self.api = self
+
+    def control(self, action, pins, intent=None, expected=None):
+        op = action[0]
+        if op == "inspect":
+            return deepcopy(self.state)
+        assert expected == self.state
+        self.events.append(action)
+        owner = sha(intent)
+        if op == "start":
+            self.state["runtime"] = {"status": "RUNNING", "version": self.spec["version"],
+                                     "configSha256": sha(self.spec), "id": sha("runtime"), "createdBy": owner}
+        else:
+            key = action[1]
+            if op == "create":
+                self.state["buckets"][key] = {"status": "OWNED", "id": sha(key), "createdBy": owner,
+                                              "claimSha256": sw.claim(self.spec, key), "policy": sw.ABSENT}
+            else:
+                assert op == "policy"
+                self.state["buckets"][key]["policy"] = {"grant": deepcopy(self.spec["clients"][key]["policy"]),
+                                                         "createdBy": owner}
+        if self.failure == op:
+            raise KeyboardInterrupt
+        return deepcopy(self.state)
+
+    def request(self, actor, target, method, key="", body=b"", extra=None):
+        address = (target, key)
+        if actor != target:
+            code = b"InvalidToken" if self.failure == "denied" else b"AccessDenied"
+            return 403, {}, b"<Error><Code>" + code + b"</Code></Error>"
+        if method == "HEAD":
+            return 200, {"x-amz-bucket-region": self.spec["clients"][target]["region"]}, b""
+        if method == "GET":
+            if address not in self.objects:
+                return 404, {}, b"<Error><Code>NoSuchKey</Code></Error>"
+            data, metadata = self.objects[address]
+            return 200, metadata, data
+        self.events.append([method.lower(), target])
+        if method == "PUT":
+            assert extra["if-none-match"] == "*" and address not in self.objects
+            meta = {k: v for k, v in extra.items() if k.startswith("x-amz-meta-")}
+            self.objects[address] = (body, dict(meta, etag='"' + sw.bootstrap.sha(body) + '"'))
+            if self.failure == "put":
+                raise OSError("SYNTHETIC_PRIVATE_INPUT")
+            if self.failure == "collision":
+                return 412, {}, b""
+            return 200, {}, b""
+        assert method == "DELETE" and extra["if-match"] == self.objects[address][1]["etag"]
+        del self.objects[address]
+        return 204, {}, b""
+
+
+class Governed(unittest.TestCase):
+    def setUp(self):
+        fixture = self.prior = prior.Governed()
+        self.addCleanup(fixture.doCleanups)
+        with patch.object(prior.prior, "v2", lambda **kw: storage(v2(**kw))):
+            fixture.setUp()
+        fixture.step("issue")
+        publication = fixture.step("install")
+        self.network = fixture.prior
+        self.f = fixture.f
+        self.journal = fixture.journal
+        self.mandate = self.network.install_mandate(
+            sw.OP, phase="apply", networksReceiptSha256=sha(fixture.network),
+            pkiReceiptSha256=sha(publication), **policy(self.network.site))
+        self.owner = Owner()
+        original = self.f.inst.exec
+
+        def execute(code, namespace):
+            original(code, namespace)
+            if namespace["__name__"] == "a2_site_seaweedfs":
+                def local(journal, spec, *args):
+                    self.owner.spec = spec
+                    return self.owner
+                namespace["Local"] = local
+
+        self.enterContext(patch.object(self.f.inst, "exec", execute))
+
+    def cli(self, plan=None, resume=None):
+        return self.network.cli(plan, sw.OP, resume=resume)
+
+    def approve(self, plan, job=None):
+        return self.f.approve(plan, contract=sw.REVIEW_CONTRACT, jobId=job or 50 + plan["attempt"])
+
+    def test_ready_and_no_writes(self):
+        before = self.f.snapshot()
+        plan = self.cli()
+        self.assertEqual(plan, self.cli())
+        self.assertEqual(before, self.f.snapshot())
+        self.assertNotIn("cid", plan)
+        with self.assertRaisesRegex(ValueError, sw.REVIEW):
+            self.cli(plan)
+        self.approve(plan, 42)
+        with self.assertRaisesRegex(ValueError, sw.REVIEW):
+            self.cli(plan)
+        self.approve(plan)
+        ready = self.cli(plan)
+        self.assertEqual(ready["status"], "READY")
+        self.assertEqual(ready["step"], "13")
+        self.assertEqual(len(ready["probes"]), 2)
+        self.assertEqual(ready["dependencies"]["onboarding"]["step"], "18")
+        self.assertEqual(ready["dependencies"]["udp"]["step"], "16")
+        for key in ("udp", "gateway"):
+            mounts = ready["dependencies"][key]["binds"]
+            self.assertEqual(len(mounts), 2)
+            self.assertTrue(all(m["mode"] == "ro" for m in mounts))
+        self.assertNotIn("binds", ready["dependencies"]["onboarding"])
+        self.assertNotIn("/sessions/", str(ready["dependencies"]["onboarding"]))
+        self.assertEqual(self.owner.events, plan["pending"])
+        self.assertEqual(self.owner.objects, {("lake", "preserved"): (b"original", {})})
+        snapshot = self.f.snapshot()
+        for arg in (None, plan):
+            again = self.cli(arg)
+            self.assertEqual(again["status"], "UNCHANGED")
+            self.assertEqual(again["previousReceiptSha256"], sha(ready))
+        self.assertEqual(snapshot, self.f.snapshot())
+        self.assertEqual(self.owner.events, plan["pending"])
+        sw.seal_path(self.f.inst.ROOT, 1).unlink()
+        with self.assertRaises(ValueError):
+            self.cli()
+
+    def test_c7_drift_under_lock(self):
+        plan = self.cli()
+        self.approve(plan)
+        self.owner.inputs["fixture"] = sha("changed")
+        with self.assertRaisesRegex(ValueError, sw.DRIFT):
+            self.cli(plan)
+        self.owner.inputs["fixture"] = sha("sessions")
+        self.network.machine.directories["/fixture/core/data/volume"]["ino"] += 8
+        with self.assertRaisesRegex(ValueError, sw.DRIFT):
+            self.cli(plan)
+        self.assertFalse(self.owner.events)
+        self.assertFalse(list(self.journal.glob("site-seaweedfs-*")))
+
+    def test_pet_onboarding_016_forbidden_mount(self):
+        source = policy(self.network.site)["sessionRoot"] + "/" + sha("ref:stage") + ".properties"
+        self.network.machine.live["containers"][0]["mounts"].append(
+            {"Type": "bind", "Source": source, "Destination": "/private/store", "RW": False})
+        with self.assertRaisesRegex(ValueError, sw.CUSTODY):
+            self.cli()
+        self.assertFalse(self.owner.events)
+
+    def test_explicit_collision_is_not_a_lost_reply(self):
+        plan = self.cli()
+        self.approve(plan)
+        self.owner.failure = "collision"
+        with self.assertRaisesRegex(ValueError, sw.RECONCILE):
+            self.cli(plan)
+        with self.assertRaisesRegex(ValueError, sw.RECONCILE):
+            self.cli(resume=plan["planSha256"])
+        self.assertEqual(self.owner.events[-1], ["put", "lake"])
+
+    def test_revocation_and_predecessors(self):
+        grant = json.loads(self.mandate.read_bytes())
+        for change in ({"decision": "REVOKED"}, {"networksReceiptSha256": sha("other")},
+                       {"pkiReceiptSha256": sha("other")}, {"sessionRoot": self.prior.bind_root}):
+            self.network.write(self.mandate.name, {**grant, **change})
+            with self.assertRaises(ValueError):
+                self.cli()
+        self.assertFalse(self.owner.events)
+
+    def test_foreign_bucket_policy_and_preexisting_object(self):
+        plan = self.cli()
+        self.approve(plan)
+        self.cli(plan)
+        count = len(self.owner.events)
+        row = self.owner.state["buckets"]["lake"]
+        original = deepcopy(row)
+        for key, value in (("claimSha256", sha("other")), ("policy", {"grant": {}, "createdBy": sha("x")})):
+            row[key] = value
+            with self.assertRaisesRegex(ValueError, sw.CONFLICT):
+                self.cli()
+            row.update(original)
+        pins = {k: v for k, v in plan.items() if k not in (
+            "contract", "status", "phase", "before", "pending", "verified", "factsSha256", "attempt", "planSha256")}
+        key, _, _ = sw.sample(pins, "lake")
+        self.owner.objects["lake", key] = (b"unrelated", {})
+        with self.assertRaisesRegex(ValueError, sw.CONFLICT):
+            self.cli()
+        self.assertEqual(len(self.owner.events), count)
+        self.assertEqual(self.owner.objects["lake", key][0], b"unrelated")
+
+    def resume(self, plan):
+        self.owner.failure = None
+        with self.assertRaisesRegex(ValueError, sw.RECONCILE):
+            self.cli()
+        original = plan["planSha256"]
+        retry = self.cli(resume=original)
+        with self.assertRaisesRegex(ValueError, sw.REVIEW):
+            self.cli(retry, original)
+        self.approve(retry)
+        result = self.cli(retry, original)
+        self.assertEqual(result["status"], "READY")
+        self.assertEqual(result["resume_plan"], original)
+        self.assertEqual(self.owner.events, plan["pending"])
+        return result
+
+    def test_lost_put_and_reconciliation(self):
+        plan = self.cli()
+        self.approve(plan)
+        self.owner.failure = "put"
+        with self.assertRaisesRegex(ValueError, sw.RECONCILE):
+            self.cli(plan)
+        raw = sw.path_for(self.journal, 1, "result").read_bytes()
+        self.assertNotIn(b"SYNTHETIC_PRIVATE_INPUT", raw)
+        self.assertEqual(json.loads(raw)["status"], "UNCERTAIN")
+        self.assertEqual(self.owner.events[-1], ["put", "lake"])
+        result = self.resume(plan)
+        self.assertEqual(result["previousReceiptSha256"], sha(json.loads(raw)))
+        self.assertEqual(len(self.owner.objects), 1)
+
+    def test_interruption_after_creation(self):
+        plan = self.cli()
+        self.approve(plan)
+        self.owner.failure = "create"
+        with self.assertRaises(KeyboardInterrupt):
+            self.cli(plan)
+        self.assertFalse(sw.path_for(self.journal, 1, "result").exists())
+        self.resume(plan)
+
+    def test_only_missing_bucket_and_policy(self):
+        self.cli()
+        spec = self.owner.spec
+        self.owner.state["runtime"] = {"status": "RUNNING", "version": spec["version"],
+                                       "configSha256": sha(spec), "id": sha("old"), "createdBy": sha("init")}
+        self.owner.state["buckets"]["lake"] = {
+            "status": "OWNED", "id": sha("lake"), "claimSha256": sw.claim(spec, "lake"),
+            "createdBy": sha("old"), "policy": {"createdBy": sha("grant"),
+                                                 "grant": spec["clients"]["lake"]["policy"]}}
+        plan = self.cli()
+        self.assertEqual(plan["pending"][:2], [["create", "stage"], ["policy", "stage"]])
+        self.approve(plan)
+        self.assertEqual(self.cli(plan)["status"], "READY")
+        self.assertNotIn(["create", "lake"], self.owner.events)
+        self.assertNotIn(["policy", "lake"], self.owner.events)
+
+    def test_wrong_denial_never_ready_or_delete(self):
+        plan = self.cli()
+        self.approve(plan)
+        self.owner.failure = "denied"
+        with self.assertRaisesRegex(ValueError, sw.RECONCILE):
+            self.cli(plan)
+        self.assertEqual(self.owner.events[-1], ["put", "lake"])
+        self.resume(plan)
+
+
+class FileApi(BaseHTTPRequestHandler):
+    """Loopback HTTPS double. Simulate only the two scoped sessions and object API."""
+    def log_message(self, *args):
+        pass
+
+    def reply(self, status, data=b"", headers=None):
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(data)))
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(data)
+
+    def serve(self):
+        env = self.server.fixture
+        _, bucket, *parts = self.path.split("/")
+        key = "/".join(parts)
+        data = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        fields = {k.lower(): v for k, v in self.headers.items()
+                  if k.lower() not in ("authorization", "accept-encoding", "content-length")}
+        target, = [k for k, v in env.spec["clients"].items() if v["bucket"] == bucket]
+        region = env.spec["clients"][target]["region"]
+        actors = [k for k, v in env.private.items()
+                  if fields.get("x-amz-security-token") == v["sessionToken"]
+                  and sw.sign(self.command, self.path, fields, v, region) == self.headers["authorization"]]
+        if len(actors) != 1 or fields["x-amz-content-sha256"] != sw.bootstrap.sha(data):
+            return self.reply(403, b"<Error><Code>InvalidToken</Code></Error>")
+        if actors != [target]:
+            return self.reply(403, b"<Error><Code>AccessDenied</Code></Error>")
+        if self.command == "HEAD":
+            return self.reply(200, headers={"x-amz-bucket-region": region})
+        path = env.volume / sha([target, key])
+        if self.command == "PUT":
+            if path.exists() or fields.get("if-none-match") != "*":
+                return self.reply(412)
+            meta = {k: v for k, v in fields.items() if k.startswith("x-amz-meta-")}
+            meta["etag"] = '"' + sw.bootstrap.sha(data) + '"'
+            with path.open("xb") as file:
+                file.write(sw.canonical(meta) + b"\n" + data)
+            return self.reply(200)
+        if not path.exists():
+            return self.reply(404, b"<Error><Code>NoSuchKey</Code></Error>")
+        header, data = path.read_bytes().split(b"\n", 1)
+        if self.command == "GET":
+            return self.reply(200, data, json.loads(header))
+        if self.headers.get("If-Match") != json.loads(header)["etag"]:
+            return self.reply(412)
+        path.unlink()
+        self.reply(204)
+
+    do_HEAD = do_GET = do_PUT = do_DELETE = serve
+
+
+@unittest.skipUnless(OPENSSL, "OpenSSL required for ephemeral loopback TLS")
+class Loopback(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.volume = self.tmp / "data"
+        self.volume.mkdir()
+        self.ca, self.key = self.tmp / "tls.pem", self.tmp / "tls.key"
+        self.issue(self.ca, self.key)
+        self.leaf = sw.bootstrap.sha(ssl.PEM_cert_to_DER_cert(self.ca.read_text()))
+        self.private = credentials()
+        self.spec = compile_site(storage(v2()))
+        self.spec["endpoint"].update(listenAddress=LOOP, internalOrigin="https://" + LOOP)
+        self.api = sw.S3(self.spec, self.ca, self.leaf, self.private)
+        self.pins = {"hostId": "fixture", "profileSha256": sha("fixture")}
+
+    def issue(self, ca, key):
+        prior.native(OPENSSL, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                     "-subj", "/CN=Temporary", "-keyout", key, "-out", ca,
+                     "-addext", "subjectAltName=IP:" + LOOP)
+
+    def start(self):
+        server = HTTPServer((LOOP, 0), FileApi)
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(self.ca, self.key)
+        server.socket = ctx.wrap_socket(server.socket, server_side=True)
+        server.fixture = self
+        self.spec["endpoint"]["listenPort"] = server.server_port
+        worker = threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True)
+        worker.start()
+
+        def stop():
+            server.shutdown()
+            worker.join()
+            server.server_close()
+        self.addCleanup(stop)
+        return stop
+
+    def test_pet_udp_014_simulated_api_restart(self):
+        stop = self.start()
+        self.assertEqual(self.api.request("lake", "lake", "HEAD")[1]["x-amz-bucket-region"], "fixture")
+        path, data, meta = sw.sample(self.pins, "lake")
+        preserved = self.volume / sha(["lake", "original"])
+        preserved.write_bytes(b"untouched")
+        state = {"control": {}, "objects": {"lake": sw.ABSENT}}
+        sw.mutate(self, ["put", "lake"], state, self.pins, {})
+        obj = sw.read_sample(self.api, self.pins, "lake")
+        self.assertEqual(obj["sha256"], sw.bootstrap.sha(data))
+        self.assertEqual(obj["metadataSha256"], sha(meta))
+        self.assertEqual(self.api.request("lake", "lake", "PUT", path, b"different",
+                                          {"if-none-match": "*"})[0], 412)
+        stop()
+        self.start()
+        probe = sw.verify_object(self.api, self.spec, self.pins, "lake", obj)
+        self.assertEqual(probe["denied"], ["stage"])
+        state["objects"]["lake"] = obj
+        sw.mutate(self, ["delete", "lake"], state, self.pins, {})
+        self.assertEqual(sw.read_sample(self.api, self.pins, "lake"), sw.ABSENT)
+        self.assertEqual(preserved.read_bytes(), b"untouched")
+
+    def test_wrong_ca_leaf_and_session(self):
+        self.start()
+        other = self.tmp / "untrusted.pem"
+        self.issue(other, self.tmp / "other.key")
+        self.api.ca = other
+        with self.assertRaises(ssl.SSLCertVerificationError):
+            sw.read_sample(self.api, self.pins, "lake")
+        self.api.ca, self.api.leaf = self.ca, sha("other")
+        with self.assertRaisesRegex(ValueError, sw.PROBE):
+            sw.read_sample(self.api, self.pins, "lake")
+        self.api.leaf = self.leaf
+        self.private["lake"]["expiresAt"] = "2001-01-01T00:00:00Z"
+        with self.assertRaisesRegex(ValueError, sw.CUSTODY):
+            sw.read_sample(self.api, self.pins, "lake")
+        self.assertFalse(list(self.volume.iterdir()))
+
+    def test_metadata_change_preserves_object_even_with_same_etag(self):
+        self.start()
+        state = {"control": {}, "objects": {"lake": sw.ABSENT}}
+        sw.mutate(self, ["put", "lake"], state, self.pins, {})
+        state["objects"]["lake"] = sw.read_sample(self.api, self.pins, "lake")
+        path, = self.volume.iterdir()
+        meta, data = path.read_bytes().split(b"\n", 1)
+        changed = json.loads(meta)
+        changed["x-amz-meta-ouf-probe"] = sha("other")
+        replacement = sw.canonical(changed) + b"\n" + data
+        path.write_bytes(replacement)
+        with self.assertRaisesRegex(ValueError, sw.CONFLICT):
+            sw.mutate(self, ["delete", "lake"], state, self.pins, {})
+        self.assertEqual(path.read_bytes(), replacement)
+
+    def test_sigv4_matches_independent_get_helper(self):
+        with patch.object(sys, "path", [str(prior.CODE), *sys.path]):
+            import s3get
+        session = self.private["lake"]
+        fields = {"host": "synthetic.invalid", "x-amz-date": "20260101T000000Z",
+                  "x-amz-content-sha256": sw.bootstrap.sha(b""),
+                  "x-amz-security-token": session["sessionToken"]}
+        actual = sw.sign("GET", "/fixture/check", fields, session, "fixture")
+        reference = s3get.authorization(session["accessKeyId"], session["secretAccessKey"], "fixture",
+                                        "/fixture/check", fields)
+        self.assertTrue(secrets.compare_digest(actual, reference))
+
+    def test_pet_onboarding_016_missing_credentials_and_separation(self):
+        with patch.object(sw.bootstrap, "private_dir"), patch.object(sw.pki, "metadata", return_value=[1, 2]):
+            with self.assertRaises(FileNotFoundError):
+                sw.sessions(self.spec, self.tmp)
+            for key, client in self.spec["clients"].items():
+                path = self.tmp / (sha(client["secretRef"]) + ".properties")
+                path.write_text("".join(f"{k}={v}\n" for k, v in self.private[key].items()), encoding="ascii")
+            facts, sessions = sw.sessions(self.spec, self.tmp)
+            self.assertEqual(sessions, self.private)
+            self.assertNotIn(self.private["lake"]["sessionToken"], str(facts))
+            path.write_text("".join(f"{k}={v}\n" for k, v in self.private["lake"].items()), encoding="ascii")
+            with self.assertRaisesRegex(ValueError, sw.CUSTODY):
+                sw.sessions(self.spec, self.tmp)
+
+    @unittest.skipUnless(WEED, "native SeaweedFS requires a local weed executable")
+    def test_pet_udp_014_native_weed_isolated(self):
+        # Static, temporary identities only for native compatibility. Exercise no external listener.
+        names = ("master", "volume", "filer", "s3", "tls")
+        ports = {}
+        for _ in range(256):
+            if len(ports) == len(names):
+                break
+            with socket.socket() as sock:
+                sock.bind((LOOP, 0))
+                port = sock.getsockname()[1]
+            if port < 55000 and all(abs(port - p) not in (0, 10000) for p in ports.values()):
+                ports[names[len(ports)]] = port
+        self.assertEqual(len(ports), len(names))
+        self.spec["endpoint"]["listenPort"] = ports["tls"]
+        self.private["admin"] = credentials()["lake"]
+        identities = []
+        for key, row in self.private.items():
+            actions = ["Admin", "Read", "Write", "List"] if key == "admin" else [
+                a + ":" + self.spec["clients"][key]["bucket"] for a in ("Read", "Write", "List")]
+            identities.append({"name": "fixture-" + key, "actions": actions,
+                               "credentials": [{"accessKey": row["accessKeyId"], "secretKey": row["secretAccessKey"]}]})
+        config = self.tmp / "s3.json"
+        config.write_bytes(sw.canonical({"identities": identities}))
+        (self.tmp / "filer.toml").write_text('[leveldb2]\nenabled = true\ndir = "./metadata"\n')
+        args = [WEED, "server", "-ip=" + LOOP, "-ip.bind=" + LOOP, "-dir=" + str(self.volume),
+                "-master.volumeSizeLimitMB=32", "-volume.max=10", "-filer", "-s3",
+                "-s3.cert.file=" + str(self.ca), "-s3.key.file=" + str(self.key), "-s3.config=" + str(config),
+                "-s3.port.iceberg=0", "-s3.port.lance=0", "-s3.port.https=" + str(ports["tls"])]
+        args.extend(f"-{k}.port={ports[k]}" for k in names[:-1])
+        sign = sw.sign
+
+        def static(method, path, headers, session, region):
+            headers.pop("x-amz-security-token")
+            return sign(method, path, headers, session, region)
+
+        self.enterContext(patch.object(sw, "sign", static))
+
+        def start():
+            proc = subprocess.Popen(args, cwd=self.tmp, stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+            def stop():
+                if proc.poll() is None:
+                    proc.terminate()
+                    proc.wait(timeout=15)
+
+            self.addCleanup(stop)
+            for _ in range(120):
+                self.assertIsNone(proc.poll())
+                try:
+                    status = self.api.request("admin", "lake", "HEAD")[0]
+                    if status in (200, 404):
+                        return stop
+                except (OSError, sw.http.client.HTTPException):
+                    pass
+                time.sleep(0.25)
+            self.fail("native listener did not become available")
+
+        stop = start()
+        for key in ("lake", "stage"):
+            self.assertEqual(self.api.request("admin", key, "PUT")[0], 200)
+        self.assertEqual(self.api.request("lake", "lake", "PUT", "original", b"original")[0], 200)
+        path, data, meta = sw.sample(self.pins, "lake")
+        self.assertEqual(self.api.request("lake", "lake", "PUT", path, data, {"if-none-match": "*", **meta})[0], 200)
+        obj = sw.read_sample(self.api, self.pins, "lake")
+        stop()
+        start()
+        sw.verify_object(self.api, self.spec, self.pins, "lake", obj)
+        self.assertEqual(self.api.request("lake", "lake", "GET", "original")[2], b"original")

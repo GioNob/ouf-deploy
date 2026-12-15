@@ -144,6 +144,93 @@ Prima del claim `USR1`, il cancello registra in `gate-run.json` il CID, `Started
 
 Anche alla ripresa da `park-intent.json`, il primo inspect interno a `park` verifica la generazione prima di decidere lo stop. Un cambio già visibile in quella lettura dà `HELD` prima di ogni effetto Docker. Resta una finestra tra l’inspect e il successivo comando per CID, perché l’API Engine esegue le due chiamate separatamente.
 
+## Storage SeaweedFS e staging mediato · passo 13
+
+Il [passo 13](../tools/privileged_executor/site_seaweedfs.py) usa
+`scripts/install-ouf-a2.py`, profilo iniziale installato, `--profile-kind promotion`,
+`--operation site-seaweedfs` e `--target-id` dell'host. Il processo root prende
+i lock di 09. Il runner non riceve un comando amministrativo. Per ogni piano
+conservare in privato input, digest e decisione. L'applicazione richiede
+`--plan-sha256` e una review `ouf.site-seaweedfs-review.v1` dedicata al job,
+al commit, all'host e al digest. Non riutilizzare i job dei predecessori.
+
+### Profilo e mandato
+
+1. Dichiarare il ruolo host `seaweedfs` e l'impronta esatta `sha256:…` nella
+   voce `release.versions.seaweedfs`. Il mandato privato di 09 con fase
+   `apply` lega seed, `networksReceiptSha256` di 10 e `pkiReceiptSha256`
+   della pubblicazione installata di 11. Al primo avvio, 11 pubblica i file
+   prima che il listener possa rispondere. Verificare storia, sigilli,
+   CA, certificato, chiave e generazione installata. La prova completa
+   `verify` di 11 resta necessaria per dichiarare READY il passo 11.
+2. `volumeIds` associa `master`, `filer` e `volume` a tre volumi persistenti
+   dedicati di 10, locali, con proprietario di servizio comune, modo 0700,
+   percorsi e `backupRef` del profilo. Nessun altro writer o bind di modulo.
+   `endpointId` individua il listener S3 interno HTTPS alla radice. Usare
+   regione comune e `pathStyle` di ciascuna voce `storage.s3`. In modalità
+   virtual host occorre anche il SAN esatto del bucket.
+3. Per ogni ID S3 del listener, `policies` dichiara `instanceId`, `tenantId`,
+   `actions` ordinate e `deleteOnly`. Associare un bucket a un solo client
+   e tenant. Per UDP usare `s3Id` e GetObject, ListBucket e PutObject.
+   Per lo staging identificare il Gateway dal bind esclusivo del riferimento
+   S3 e dalla rotta di Onboarding, con GetObject e PutObject. Limitare
+   DeleteObject alla sola chiave restituita da `probe_key`. Il profilo
+   supportato colloca servizio S3 e client diretti sullo stesso host.
+   MCP e Gateway possono risiedere su host diversi. Nessuna scrittura IAM.
+4. Il custode prepara una radice `sessionRoot` dedicata tra i bind root,
+   root 0700, separata da PKI e dati. Per ogni riferimento S3 depositare
+   `<SHA-256 C4 del secretRef>.properties` con UID e GID del client, 0400.
+   Formato locale proposto per l'integrazione con 16 e 20, quattro righe
+   ASCII `nome=valore` per `accessKeyId`, `secretAccessKey`, `sessionToken`
+   ed `expiresAt` UTC. Nessuna sessione condivisa. Proiettare il file solo
+   sul target ro già dichiarato. `caTargets` indica per ID S3 la destinazione
+   ro della CA del client di 11. Per i container già presenti verificare
+   i mount effettivi. Per quelli da creare provare i mount all'installazione.
+   Non montare radici, altre sessioni o chiavi del server.
+
+### Interfaccia di custodia e prove
+
+Il connettore richiesto sul socket Unix privato `a2-seaweedfs.sock` del
+journal, root 0600 con peer root, è un prerequisito da integrare.
+Il chiamante invia un documento C4 `ouf.site-seaweedfs-control.v1`
+con `pins`, `spec` e `action`. Per `[inspect]` richiede inventario esplicito.
+Per `[start]`, `[create, id]` e `[policy, id]` richiede anche il confronto
+atomico con `ifStateSha256`, il piano e l'intento approvati. Il custode
+deve verificare il binario locale, i volumi, l'esclusività della scrittura,
+la generazione, la proprietà e le policy effettive. Restituisce
+`requestSha256` e `state` con runtime e bucket secondo `control_state`.
+Ogni nuova risorsa riporta in `createdBy` il digest dell'intento. Solo
+`ABSENT` esplicito permette una creazione. Non sostituire una policy.
+Senza tale servizio l'operazione si arresta. Le prove locali simulano
+questo peer e non qualificano l'avvio del servizio sul banco.
+
+Per ogni effetto rileggere i vincoli sotto lock e registrare il marcatore
+prima della richiesta. Su S3 usare SigV4 e TLS con CA, nome e leaf verificati
+sulla stessa connessione. Per UDP verificare la regione con HeadBucket.
+Verificare l'assenza della chiave, PUT con `If-None-Match: *`, GET con
+confronto dei byte, SHA-256 e metadati, poi GET negato con `AccessDenied`
+a ogni altro client. Rileggere l'oggetto prima della DELETE condizionata
+all'ETag. Confermare l'assenza. Richiedere al provider la semantica delle
+precondizioni e l'esclusività sulle chiavi di prova prima della qualifica.
+
+La ricevuta privata C6 READY consegna in `dependencies` i parametri S3 di
+16, il binding del Gateway e per 18 solo rotta Gateway, percorso, CA
+e destinazione del token. Verificare separatamente il transito applicativo
+e la precedenza delle proprietà al passo 22. Un passaggio conforme rilegge
+le risorse e rinvia alla ricevuta senza ripetere il PUT.
+
+Su interruzione conservare journal, sigilli e oggetti. Per piano e
+applicazione di ripresa usare `--resume-plan-sha256` con il digest originale
+e nuova review sul piano residuo. Accettare solo la transizione prevista.
+Se un PUT ha perso la risposta, rileggere contenuto e metadati prima di
+proseguire. Identità ambigua, effetto mancante dopo il marcatore o risposta
+incompatibile richiedono riconciliazione del custode. Nessun retry cieco.
+
+La suite `test_site_seaweedfs.py` distingue il doppio HTTPS su loopback dal
+test facoltativo con binario locale `weed`, identità sintetiche statiche e
+volume temporaneo. Il riavvio sullo stesso volume non certifica il recupero
+congiunto. Vedere il [registro D-065](CONFIGURATION_REGISTER.md).
+
 ## MCP D-129
 
 Per MCP #143 usare la base osservata 029 e la coppia esatta `030_analysis_batch_usage.sql` e `031_analysis_table_draft.sql`. I due SHA-256 sono fissati nel contratto. Il profilo usa `mode: dedicated`, l'inventario contiguo e `targetSchemaSha256` dello schema qualificato. Il piano pubblica la coppia per la review di migrazione. Il workflow apre automaticamente la fase amministrativa di retention solo se l'esecutore pubblica una `retentionReview` valida. [Contratto](../tools/module_release/contract.py)
