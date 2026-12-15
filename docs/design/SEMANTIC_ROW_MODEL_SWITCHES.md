@@ -217,6 +217,8 @@ per byte. Per decisione del coordinatore (94-b) valgono le seguenti regole.
 
 - Un URL con schema diverso da `file`, anche con prefisso `jdbc:`, non è
   un percorso del filesystem. Il valore resta vincolato nella configurazione.
+  I parametri dopo `?`, `&`, `;` o `#`, decodificati, possono però citare un
+  file locale (per esempio `sslrootcert`): seguono le regole dei percorsi.
   Per `file:` A2 riconosce solo `file:/…` e `file:///…` con percorso assoluto
   normalizzato e caratteri ASCII alfanumerici o `_./-`. Java può ignorare
   il frammento o decodificare il percorso. Con frammento, query, autorità

@@ -10,6 +10,7 @@ import shlex
 import stat
 import subprocess
 import time
+from urllib.parse import unquote
 
 from gated_creation_plan import ENTRY, RELEASED_ENTRY, released_environment
 from mandate import Held, digest, need
@@ -136,6 +137,10 @@ class MaterialReferences:
         if "${" in value or "\\" in value:
             self.closed = False
         if REMOTE_URL.fullmatch(value):
+            # The resource is remote, but a driver parameter can name a local file.
+            for part in re.split("[?&;#]", value)[1:]:
+                name, sep, setting = part.partition("=")
+                self.include(unquote(setting if sep else name), name if sep else "")
             return
         if value.lower().startswith("file:"):
             # Java can discard a fragment or decode the path before opening it.

@@ -156,13 +156,28 @@ class DiscoveryMaterials(unittest.TestCase):
 
     def test_image_paths_and_remote_urls_do_not_bind_unrelated_mounts(self):
         for value in ("/image/link", "/work/link", "file:///image/store",
-                      "https://example.invalid/one/leaf?path=/one/leaf",
+                      "https://example.invalid/one/leaf?path=value",
                       "jdbc:postgresql://example.invalid:5432/one/leaf"):
             with self.subTest(value=value):
                 self.args.write_text("-Djavax.net.ssl.trustStore=" + value)
                 before = self.materials()
                 replace(self.token, self.token.read_bytes() + b"x")
                 self.assertEqual(before, self.materials())
+
+    def test_remote_url_parameters_can_name_a_local_material(self):
+        url = "jdbc:postgresql://db.invalid:5432/sample?sslmode=verify-full"
+        cases = ((url, False), (url + "&user=sample#part", False),
+                 (url + "&sslrootcert=/one/leaf", True), (url + "&sslrootcert=%2Fone%2Fleaf", True),
+                 ("jdbc:other://db.invalid/sample;trust=/one/leaf", True),
+                 ("https://example.invalid/a#/one/leaf", True),
+                 ("https://example.invalid/a?path=/one/leaf", True),
+                 (url + "&sslrootcert=/proc/self/root/one/leaf", True),
+                 (url + "&other=https://example.invalid/b?store=/one/leaf", True))
+        for value, bound in cases:
+            with self.subTest(value=value), patch.dict(self.config, Env=[*self.config["Env"], "DB_URL=" + value]):
+                before = self.materials()
+                replace(self.token, self.token.read_bytes() + b"x")
+                (self.assertNotEqual if bound else self.assertEqual)(before, self.materials())
 
     def test_search_path_ancestor_binds_only_its_mounts(self):
         mount = next(m for m in self.mounts if m["Destination"] == "/one")
