@@ -27,6 +27,29 @@ SERVIZI = {
     "ouf-ingestion": ["authorization.bundle.read", *LETTURE_DI_BASE],
     "ouf-udp": ["authorization.bundle.read", *LETTURE_DI_BASE],
 }
+# Permessi concessi ai servizi: solo quelli del sito, non gli scope qui sopra, che dicono che cosa un token può chiedere.
+# Un permesso mancante deve fermare la pratica: si registra fra i difetti e si aggiunge uno alla volta, con il motivo.
+LAVORI_UDP, PUBBLICATE = ("ingestion-intake", "UDP"), ("published-configuration", "ONBOARDING")
+CONCESSI = [  # (servizio, capability, tipo di risorsa e modulo del vincolo)
+    ("ouf-ingestion", "ouf.semantic.read", None),
+    ("ouf-ingestion", "ouf.onboarding.configuration.read", PUBBLICATE),
+    ("ouf-ingestion", "datalake.write", LAVORI_UDP),
+    ("ouf-ingestion", "udp.candidate.write", LAVORI_UDP),
+    ("ouf-ingestion", "ouf.object-storage.content.read", None),
+    ("ouf-ingestion", "ouf.ingestion.configuration.attest", None),
+    ("ouf-udp", "ouf.semantic.read", None),
+    ("ouf-udp", "ouf.onboarding.configuration.read", None),
+    ("ouf-onboarding", "ouf.object-storage.content.read", None),
+    ("ouf-semantic", "authorization.bundle.read", None),
+    ("ouf-mcp-server", "authorization.bundle.read", None),
+]
+# Permessi delle persone che sul sito mancano: si aggiungono con un ruolo, dal chatbot e dalla THS (`prova ruolo`).
+DEL_RUOLO = {"ouf.semantic.discovery.row-classes", "ouf.semantic.discovery.assess"}
+# Le registra Onboarding all'avvio e si concedono con proposta e conferma (`prova permessi`), come sul sito (difetto 77).
+STABILI = {"ouf.udp.lot.ingestion.head.read", "ouf.udp.lot-outcome.write", "ouf.semantic.row-model.read",
+           "ouf.onboarding.row-model.invalidate"}
+# Capability di servizio che il sito ha già registrate, ma che nessun catalogo dei moduli dichiara.
+TITOLARI = {"datalake.write": "udp", "udp.candidate.write": "udp"}
 # Separazione fra chi propone, chi rivede la semantica e chi amministra i permessi.
 AMMINISTRAZIONE = {"authorization.policy.admin"}
 REVISIONE = {"ouf.semantic.approve", "ouf.semantic.publish", "ouf.semantic.review"}
@@ -65,8 +88,14 @@ def capability(banco: Banco, risorse: list) -> list[dict]:
     for identita, scopes in _scope_rotte(risorse).items():
         for scope in scopes:
             if scope != TRASPORTO and scope not in {v["descriptor"]["requiredScope"] for v in voci.values()}:
-                voci[scope] = _voce(scope, "READ" if LETTURA.search(scope) else "COMMAND", scope, [identita], "gateway")
+                voci[scope] = _voce(scope, "READ" if LETTURA.search(scope) else "COMMAND", scope, [identita], TITOLARI.get(scope, "gateway"))
     return list(voci.values())
+
+
+def registrate(voci: list) -> list[dict]:
+    """Capability da registrare: quelle di servizio note solo dalle rotte restano fuori, così la mancanza si vede."""
+    return [v for v in voci if v["descriptor"]["capabilityId"] not in STABILI
+            and (v["ownerRef"] != "gateway" or "SERVICE" not in v["descriptor"]["allowedActors"])]
 
 
 def scope_gateway(banco: Banco, voci: list) -> dict[str, list[str]]:
@@ -124,7 +153,7 @@ def scope_csv(risorse: list, client: str) -> list[str]:
 
 
 def servizi(risorse: list, voci: list) -> dict[str, list[str]]:
-    """Capability concesse a ogni workload."""
+    """Capability di cui ogni workload può chiedere lo scope in IAM. I permessi sono in `CONCESSI`."""
     per_scope = {v["descriptor"]["requiredScope"]: v["descriptor"]["capabilityId"] for v in voci}
     return {client: sorted({*elenco, *({per_scope[s] for s in scope_privati(risorse, client)} - DELLE_REGOLE)})
             for client, elenco in SERVIZI.items()}
@@ -139,18 +168,20 @@ def scope_mcp(risorse: list, voci: list) -> list[str]:
                              r["body"]["labels"].get("ouf-csv-scope")] if s in umani})
 
 
-def bundle_iniziale(voci: list, di_servizio: dict, tenant: str, soggetti: dict, adesso: str, scadenza: str) -> dict:
+def bundle_iniziale(voci: list, tenant: str, soggetti: dict, adesso: str, scadenza: str) -> dict:
     """Primo bundle di permessi, pubblicato dall'amministratore attraverso l'API di Authorization."""
-    descrittori = [v["descriptor"] for v in voci]
+    descrittori = [v["descriptor"] for v in voci if v["descriptor"]["capabilityId"] not in DEL_RUOLO]
     concessioni = [(c["capabilityId"], soggetti[p], None) for p, ammette in PERSONE.items() for c in descrittori
                    if "HUMAN" in c["allowedActors"] and ammette(c["capabilityId"])]
-    concessioni += [(c, None, servizio) for servizio, elenco in di_servizio.items() for c in elenco]
     concesso = lambda c, s, p: {"capabilityId": c, "tenantId": tenant, "subjectId": s, "servicePrincipalId": p,
                                 "organizationId": None, "validFrom": adesso, "validUntil": scadenza}
     grants = [{"grantId": f"banco-{n:04d}", **concesso(*c)} for n, c in enumerate(concessioni, 1)]
     # I dati operativi del tenant (stato dei lavori, esecuzioni) richiedono il livello nominato nel permesso.
     grants += [{"grantId": f"banco-{n:04d}-operativo", **concesso(*c), "constraints": {
         "effect": "ALLOW", "allowedDetailLevels": ["TENANT_OPERATIONAL"]}} for n, c in enumerate(concessioni, 1) if c[1]]
+    grants += [{"grantId": f"banco-servizio-{n:02d}", **concesso(capability, None, servizio), **({} if vincolo is None else {
+        "constraints": {"effect": "ALLOW", "resourceType": vincolo[0], "resourceAttributes": {"module": vincolo[1]}}})}
+        for n, (servizio, capability, vincolo) in enumerate(CONCESSI, 1)]
     return {"bundleId": "permessi-banco", "version": 1, "publishedAt": adesso, "capabilities": descrittori, "grants": grants}
 
 

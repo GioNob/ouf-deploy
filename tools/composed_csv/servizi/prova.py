@@ -4,6 +4,8 @@ strumenti                     elenco degli strumenti MCP con il token di una per
 chiama NOME JSON              un solo strumento
 caricamento FILE              CSV -> caricamento dalla THS -> profilo, seguendo `next`
 regole                        attiva le due regole dei CSV, come amministratore sintetico
+ruolo                         aggiunge al titolare la scoperta tabellare con REPLACE_ROLES e conferma in THS
+permessi [capability…]        propone e conferma i permessi stabili dei servizi, come amministratore sintetico
 sessioni [MODELLO]            configurazione e sessioni per il driver del task 113
 negative                      dinieghi attesi all'ingresso
 """
@@ -18,7 +20,7 @@ import urllib.parse
 import uuid
 from pathlib import Path
 
-from persona import P, SESSIONI, Persona, conserva
+from persona import P, SESSIONI, Persona, carico, conserva
 
 META = "io.modelcontextprotocol/"
 VERSIONE = "2026-07-28"
@@ -130,9 +132,7 @@ def regole():
     La conferma è di un amministratore sintetico: prova il meccanismo, non la decisione di una persona vera.
     """
     admin = Persona("admin")
-    attiva = admin.apri(P["pubblica"] + "/api/trusted-human/v1/authorization/policies/active", None, {
-        "Authorization": "Bearer " + admin.token("authorization.policy.admin")})
-    concesse = [g["grantId"] for g in json.loads(attiva.read())["policy"]["grants"]]
+    concesse = [g["grantId"] for g in _concessioni(admin)]
     for nome, (capability, risorsa, stato) in REGOLE.items():
         if any(g.startswith(nome + ":") for g in concesse):
             print(f"regola {nome} già attiva")
@@ -150,6 +150,65 @@ def _regola(admin, nome, capability, risorsa, stato):
             "validUntil": forma(inizio + datetime.timedelta(days=90)), "constraints": {
                 "effect": "ALLOW", "resourceType": risorsa,
                 "resourceAttributes": {"sourceMode": "CSV", "sourceState": stato}}}})
+
+
+# Permessi stabili che le regole dei CSV non comprendono: tabella di docs/CSV_EXECUTION.md di Onboarding (difetto 77).
+# Le capability le registra Onboarding all'avvio: qui si prova la strada del sito, proposta dal chatbot e conferma in THS.
+STABILI = {"ouf.udp.lot.ingestion.head.read": ("ouf-ingestion", "ingestion-intake", {"module": "UDP"}),
+           "ouf.udp.lot-outcome.write": ("ouf-ingestion", "ingestion-intake", {"module": "UDP"}),
+           "ouf.semantic.row-model.read": ("ouf-onboarding", "semantic.row-model", {"module": "SEMANTIC"}),
+           "ouf.onboarding.row-model.invalidate": ("ouf-semantic", "source", {})}
+DOPO = "ouf.onboarding.row-model.invalidate"  # serve solo dal primo cambio di catalogo
+
+
+def permessi(*richiesti):
+    """Propone e conferma i permessi stabili indicati; senza argomenti quelli che servono al primo caricamento."""
+    admin = Persona("admin")
+    concessi = {(g["capabilityId"], g.get("servicePrincipalId")) for g in _concessioni(admin)}
+    inizio = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
+    forma = lambda quando: quando.strftime("%Y-%m-%dT%H:%M:%SZ")
+    for capability in richiesti or [c for c in STABILI if c != DOPO]:
+        servizio, risorsa, attributi = STABILI[capability]
+        if (capability, servizio) in concessi:
+            print(f"permesso {capability} già attivo")
+            continue
+        nome = f"stabile-{servizio}-{capability}"
+        proponi(admin, nome, {
+            "operation": "UPSERT", "grantId": nome, "reason": "Permesso stabile del percorso CSV nel banco", "grant": {
+                "grantId": nome, "capabilityId": capability, "tenantId": P["tenant"], "servicePrincipalId": servizio,
+                "validFrom": forma(inizio), "validUntil": forma(inizio + datetime.timedelta(days=90)), "constraints": {
+                    "effect": "ALLOW", "resourceType": risorsa, **({"resourceAttributes": attributi} if attributi else {})}}})
+
+
+DEL_RUOLO = ["ouf.semantic.discovery.row-classes", "ouf.semantic.discovery.assess"]
+
+
+def ruolo():
+    """Aggiunge al titolare un ruolo con le due capability della scoperta tabellare, come si farebbe sul sito."""
+    admin = Persona("admin")
+    bene, corpo = Mcp(admin).chiama("authorization.permissions.read", {"view": "ROLES"})
+    mostra("ruoli attuali", corpo, 1200)
+    attuale = corpo if bene and "roles" in corpo else None
+    if attuale is None:
+        raise SystemExit("catalogo dei ruoli non letto")
+    inizio = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
+    forma = lambda quando: quando.strftime("%Y-%m-%dT%H:%M:%SZ")
+    nome = "operatore-csv"
+    altri = lambda elenco: [v for v in attuale.get(elenco) or [] if v["roleId"] != nome]
+    proponi(admin, "ruolo " + nome, {
+        "operation": "REPLACE_ROLES", "reason": "Scoperta tabellare per chi carica un CSV, nel banco", "roleCatalogue": {
+            "issuer": attuale.get("issuer") or P["emittente"],
+            "roles": [*altri("roles"), {"roleId": nome, "displayName": "Operatore CSV", "permissions": [
+                {"capabilityId": c} for c in DEL_RUOLO]}],
+            "assignments": [*altri("assignments"), {
+                "assignmentId": nome + "-titolare", "roleId": nome, "subjectId": carico(Persona("titolare").token())["sub"],
+                "validFrom": forma(inizio), "validUntil": forma(inizio + datetime.timedelta(days=90))}]}})
+
+
+def _concessioni(admin):
+    attiva = admin.apri(P["pubblica"] + "/api/trusted-human/v1/authorization/policies/active", None, {
+        "Authorization": "Bearer " + admin.token("authorization.policy.admin")})
+    return json.loads(attiva.read())["policy"]["grants"]
 
 
 def proponi(admin, nome, argomenti):
@@ -209,4 +268,4 @@ if __name__ == "__main__":
         mostra("ok" if ammesso else "ERRORE", corpo, 6000)
         raise SystemExit(not ammesso)
     else:
-        {"caricamento": caricamento, "regole": regole, "sessioni": sessioni, "negative": negative}[comando](*resto)
+        {"caricamento": caricamento, "regole": regole, "permessi": permessi, "ruolo": ruolo, "sessioni": sessioni, "negative": negative}[comando](*resto)

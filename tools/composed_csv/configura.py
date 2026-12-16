@@ -466,8 +466,9 @@ def tutto(banco: Banco) -> None:
     documento = bundle(banco)
     voci = catalogo.capability(banco, documento["resources"])
     adesso = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
-    _json(banco.generati / "permessi.json", {"capability": voci, "bundle": catalogo.bundle_iniziale(
-        voci, catalogo.servizi(documento["resources"], voci), banco.parametri["tenant"], soggetti(banco), f"{adesso:%Y-%m-%dT%H:%M:%SZ}",
+    da_registrare = catalogo.registrate(voci)
+    _json(banco.generati / "permessi.json", {"capability": da_registrare, "bundle": catalogo.bundle_iniziale(
+        da_registrare, banco.parametri["tenant"], soggetti(banco), f"{adesso:%Y-%m-%dT%H:%M:%SZ}",
         f"{adesso + dt.timedelta(days=90):%Y-%m-%dT%H:%M:%SZ}")})
     _json(banco.generati / f"realm/{banco.parametri['realm']}-realm.json", iam.realm(banco, voci, documento["resources"]))
     gateway(banco, documento)

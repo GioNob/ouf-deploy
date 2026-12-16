@@ -53,8 +53,8 @@ def emittente():
     print("chiave pubblica dell'emittente scritta")
 
 
-# Concessioni compilate dalle due regole dei CSV: si cambiano solo con la conferma nella THS.
-_DELLE_REGOLE = ("csv-draft-v2:", "csv-execution-v2:")
+# Concessioni nate da una proposta confermata in THS: una riaccensione le conserva.
+_PROPOSTE = ("csv-draft-v2:", "csv-execution-v2:", "stabile-", "ouf-role:")
 
 
 def _sostanza(bundle):
@@ -63,7 +63,7 @@ def _sostanza(bundle):
     livelli = lambda g: tuple((g.get("constraints") or {}).get("allowedDetailLevels") or ())
     return descrittori, sorted((g["capabilityId"], g.get("subjectId") or "", g.get("servicePrincipalId") or "", livelli(g))
                                for g in bundle["grants"]
-                               if not g["grantId"].startswith(_DELLE_REGOLE))
+                               if not g["grantId"].startswith(_PROPOSTE))
 
 
 def permessi():
@@ -91,11 +91,15 @@ def permessi():
     atteso = documento["bundle"]
     if stato == 200:  # riaccensione: si pubblica una nuova versione solo se i permessi sono cambiati
         attivo = json.loads(testo)["policy"]
+        # Le proposte aggiungono al bundle anche la loro capability.
+        proprie = {c["capabilityId"] for c in atteso["capabilities"]}
+        usate = {g["capabilityId"] for g in attivo["grants"] if g["grantId"].startswith(_PROPOSTE)}
+        atteso["capabilities"] += [c for c in attivo["capabilities"] if c["capabilityId"] in usate - proprie]
         if _sostanza(attivo) == _sostanza(atteso):
             print("permessi già pubblicati, versione", attivo["version"])
             return
         atteso["version"] = attivo["version"] + 1
-        atteso["grants"] += [g for g in attivo["grants"] if g["grantId"].startswith(_DELLE_REGOLE)]
+        atteso["grants"] += [g for g in attivo["grants"] if g["grantId"].startswith(_PROPOSTE)]
     for voce in documento["capability"]:
         stato, testo = invia("/capabilities", voce)
         if stato not in (200, 201, 409):

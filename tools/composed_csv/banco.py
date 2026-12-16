@@ -120,6 +120,7 @@ def accendi(banco: Banco) -> None:
             _passo(banco, "/servizi/prepara.py", "permessi")
         if indice == 4 and compose(banco, "run", "--rm", "-T", "mcp-migrazione").returncode:
             raise SystemExit("migrazione di MCP fallita")
+    _passo(banco, "/servizi/prova.py", "permessi")
     _passo(banco, "/servizi/prova.py", "regole")
 
 
