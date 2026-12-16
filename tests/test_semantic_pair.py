@@ -22,9 +22,9 @@ class PairPreparation(unittest.TestCase):
         spec = d080.load(d080.PIN_DIR / "pair.json")
         a, b = (spec["imageChange"][role] for role in ("source", "target"))
         self.assertEqual(a["ci"]["sourceCommit"], d080.load(d080.PIN_DIR / "88b.json")["fixtureCommit"])
-        self.assertEqual(b["ci"]["sourceCommit"], "d63bf7453e9337edead1a4ee6a8dccf1f8c65a88")
-        self.assertEqual(b["ci"]["sourceTree"], "10cdc940b29f7f8c6e05e07291dded838d8fde84")
-        self.assertEqual((a["ci"]["pullRequest"], b["ci"]["pullRequest"]), (88, 92))
+        self.assertEqual(b["ci"]["sourceCommit"], "c93c70196b816454d2a63c8547a823fa7acd4e58")
+        self.assertEqual(b["ci"]["sourceTree"], "4b09b6d23c908cc8c8397496ba3471b63f5df493")
+        self.assertEqual((a["ci"]["pullRequest"], b["ci"]["pullRequest"]), (88, 93))
         self.assertEqual(a["migrations"], b["migrations"][:33])
         self.assertEqual(sha(json.dumps(b["migrations"], sort_keys=True, separators=(",", ":")).encode()),
                          "e5ca05039f55c32693ade2d034d44026bd639885b63447f9ae87b9aac357ab1c")

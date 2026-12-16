@@ -1,7 +1,7 @@
 {
   "baseBranches": {
     "source": "sprint-05/task-78-semantic-avvio-sicuro",
-    "target": "sprint-05/task-127-semantic-catalogo-vivo"
+    "target": "sprint-05/task-128-semantic-chiave-accesso"
   },
   "drain": {
     "discoveryRetryAfterSeconds": 4,
@@ -200,20 +200,20 @@
       "testedCommit": "a353b9a4e4820e6066a0a72c92c7c67539236be5"
     },
     "target": {
-      "archiveSha256": "fe34b1b493e7006e078a3ca3c58e8117164e0f3d11ce6ded58471c2148874623",
+      "archiveSha256": "c1ba126cf05505e6d15329dec6a7c03a98a8b77d9cc8a0f84454de3db1bc30cc",
       "ci": {
-        "artifactId": 16947073903,
-        "imageId": "sha256:f94d8a2d182bc435c2e10b4f7b76d9bcfc724f600842b0a4e1d8d321eaf51ae6",
+        "artifactId": 16960749188,
+        "imageId": "sha256:6b9d178d103390c3cfe07464498bacdf73e3cd69c7cb1491cd488fece94742ce",
         "imageName": "ouf-semantic-registry",
         "manifestSchema": "ouf.semantic-tested-image.v1",
-        "pullRequest": 92,
+        "pullRequest": 93,
         "repository": "GioNob/ouf-semantic-registry",
         "runAttempt": 1,
-        "runId": 49683408434,
-        "sourceCommit": "d63bf7453e9337edead1a4ee6a8dccf1f8c65a88",
-        "sourceTree": "10cdc940b29f7f8c6e05e07291dded838d8fde84",
+        "runId": 49712832949,
+        "sourceCommit": "c93c70196b816454d2a63c8547a823fa7acd4e58",
+        "sourceTree": "4b09b6d23c908cc8c8397496ba3471b63f5df493",
         "workflow": "module-ci.yml",
-        "zipSha256": "f5ac36e7949442feecf762c771425f62527547d7310619742492c888aa2c3fd9"
+        "zipSha256": "326b9aa9f417235490e5f5d81ba3801b3ec8feb41d68288ecbfe210d231cfe37"
       },
       "harnessSha256": "013df9ec1ae227e224334b3e73926c6a2ec0e9c6cf682e6102cfcbfafb14638d",
       "migrations": [
@@ -408,8 +408,8 @@
           "sha256": "00b708e9f5d479e7899bfb1e2d354e849447ce471703e742160784a7bfefd23f"
         }
       ],
-      "sourceBranch": "sprint-05/task-128-semantic-chiave-accesso",
-      "testedCommit": "aac9b320b158f9d878dc6cb0d55d46d09d6cf8d4"
+      "sourceBranch": "sprint-05/task-144-semantic-domini-ereditati",
+      "testedCommit": "29d416092eb9dd88cc3286ed41d37a9f9d2665a5"
     }
   }
 }
