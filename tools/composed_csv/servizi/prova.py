@@ -4,9 +4,11 @@ strumenti                     elenco degli strumenti MCP con il token di una per
 chiama NOME JSON              un solo strumento
 caricamento FILE              CSV -> caricamento dalla THS -> profilo, seguendo `next`
 regole                        attiva le due regole dei CSV, come amministratore sintetico
+proposte                      ruolo, permessi e regole nell'ordine previsto per un'installazione vera
 ruolo                         aggiunge al titolare la scoperta tabellare con REPLACE_ROLES e conferma in THS
 permessi [capability…]        propone e conferma i permessi stabili dei servizi, come amministratore sintetico
 sessioni [MODELLO]            configurazione e sessioni per il driver del task 113
+ritrova [TIPO]                sessione nuova del titolare: che cosa ritrova del suo caricamento senza identificativi
 negative                      dinieghi attesi all'ingresso
 """
 import datetime
@@ -158,16 +160,15 @@ STABILI = {"ouf.udp.lot.ingestion.head.read": ("ouf-ingestion", "ingestion-intak
            "ouf.udp.lot-outcome.write": ("ouf-ingestion", "ingestion-intake", {"module": "UDP"}),
            "ouf.semantic.row-model.read": ("ouf-onboarding", "semantic.row-model", {"module": "SEMANTIC"}),
            "ouf.onboarding.row-model.invalidate": ("ouf-semantic", "source", {})}
-DOPO = "ouf.onboarding.row-model.invalidate"  # serve solo dal primo cambio di catalogo
 
 
 def permessi(*richiesti):
-    """Propone e conferma i permessi stabili indicati; senza argomenti quelli che servono al primo caricamento."""
+    """Propone e conferma i permessi stabili indicati; senza argomenti, tutti."""
     admin = Persona("admin")
     concessi = {(g["capabilityId"], g.get("servicePrincipalId")) for g in _concessioni(admin)}
     inizio = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
     forma = lambda quando: quando.strftime("%Y-%m-%dT%H:%M:%SZ")
-    for capability in richiesti or [c for c in STABILI if c != DOPO]:
+    for capability in richiesti or STABILI:
         servizio, risorsa, attributi = STABILI[capability]
         if (capability, servizio) in concessi:
             print(f"permesso {capability} già attivo")
@@ -194,6 +195,10 @@ def ruolo():
     inizio = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
     forma = lambda quando: quando.strftime("%Y-%m-%dT%H:%M:%SZ")
     nome = "operatore-csv"
+    if any(r["roleId"] == nome for r in attuale["roles"]):
+        print(f"ruolo {nome} già attivo")
+        return
+    prima = _dirette(admin)
     altri = lambda elenco: [v for v in attuale.get(elenco) or [] if v["roleId"] != nome]
     proponi(admin, "ruolo " + nome, {
         "operation": "REPLACE_ROLES", "reason": "Scoperta tabellare per chi carica un CSV, nel banco", "roleCatalogue": {
@@ -203,6 +208,22 @@ def ruolo():
             "assignments": [*altri("assignments"), {
                 "assignmentId": nome + "-titolare", "roleId": nome, "subjectId": carico(Persona("titolare").token())["sub"],
                 "validFrom": forma(inizio), "validUntil": forma(inizio + datetime.timedelta(days=90))}]}})
+    dopo = _dirette(admin)
+    print(f"concessioni dirette: {len(prima)} prima, {len(dopo)} dopo, {'identiche' if prima == dopo else 'CAMBIATE'}")
+    if prima != dopo:
+        raise SystemExit(1)
+
+
+def _dirette(admin):
+    return sorted((g for g in _concessioni(admin) if not g["grantId"].startswith("ouf-role:")), key=lambda g: g["grantId"])
+
+
+def proposte():
+    """Le proposte che accendono il CSV, nell'ordine previsto per il sito."""
+    ruolo()
+    permessi("ouf.semantic.row-model.read")
+    regole()
+    permessi("ouf.udp.lot.ingestion.head.read", "ouf.udp.lot-outcome.write", "ouf.onboarding.row-model.invalidate")
 
 
 def _concessioni(admin):
@@ -226,6 +247,7 @@ def proponi(admin, nome, argomenti):
         raise SystemExit(f"scheda THS: HTTP {risposta.status} {testo[:400]}")
     vista = json.loads(testo)
     scheda = vista["card"]
+    conserva("scheda-" + re.sub("[^a-z0-9.-]+", "-", nome.lower()) + ".json", json.dumps(scheda, indent=1, ensure_ascii=False))
     for voce in (scheda.get("csvExecution") or scheda.get("csvDraft") or {}).get("after", []):
         print("  concede", voce["capabilityId"], "a", voce["servicePrincipalId"])
     risposta = admin.apri(base + "/confirm", json.dumps({"expectedHash": scheda["proposedHash"]}).encode(), {
@@ -249,6 +271,25 @@ def sessioni(modello="registro"):
     print("sessioni aperte: titolare (MCP e caricamento), revisione dalla THS")
 
 
+def ritrova(tipo=None):
+    """Accesso nuovo, nessun dato della pratica. TIPO è l'unica cosa che la persona deve già sapere."""
+    mcp = Mcp(Persona("titolare"))
+    presenti = {s["name"] for s in mcp.strumenti()}
+    prove = [("ouf.ingestion.history", {}), ("ouf.ingestion.status", {}), ("source.onboarding.notices.read", {})]
+    if tipo:
+        prove.append(("urban.object.search", {"type": tipo}))
+    esiti = []
+    for nome, argomenti in prove:
+        if nome not in presenti:
+            esiti.append({"strumento": nome, "offerto": False})
+        else:
+            ammesso, corpo = mcp.chiama(nome, argomenti)
+            esiti.append({"strumento": nome, "offerto": True, "argomenti": argomenti, "ok": ammesso, "risposta": corpo})
+        mostra(nome, esiti[-1], 3000)
+    quando = datetime.datetime.now(datetime.timezone.utc).strftime("%H%M%S")
+    conserva(f"ritrova-{quando}.json", json.dumps(esiti, ensure_ascii=False, indent=1))
+
+
 def negative():
     persona = Persona("titolare")
     buono = Mcp(persona)
@@ -268,4 +309,4 @@ if __name__ == "__main__":
         mostra("ok" if ammesso else "ERRORE", corpo, 6000)
         raise SystemExit(not ammesso)
     else:
-        {"caricamento": caricamento, "regole": regole, "permessi": permessi, "ruolo": ruolo, "sessioni": sessioni, "negative": negative}[comando](*resto)
+        {"caricamento": caricamento, "regole": regole, "permessi": permessi, "ruolo": ruolo, "proposte": proposte, "sessioni": sessioni, "ritrova": ritrova, "negative": negative}[comando](*resto)

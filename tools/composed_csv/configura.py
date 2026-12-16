@@ -210,7 +210,9 @@ def onboarding(banco: Banco, voci: list) -> None:
     tenant, udienza = banco.parametri["tenant"], banco.parametri["udienza"]
     scope_ths = sorted(s for s in catalogo.scope(voci, "HUMAN") if s != catalogo.TRASPORTO)
     comune = {
-        "server": {"forward-headers-strategy": "none", "servlet": {"session": {"cookie": {"secure": True}}}},
+        # Porta pubblica non standard: un rinvio assoluto uscirebbe come http:// e il browser di una persona si fermerebbe.
+        "server": {"forward-headers-strategy": "none", "tomcat": {"use-relative-redirects": True},
+                   "servlet": {"session": {"cookie": {"secure": True}}}},
         "spring": {
             "datasource": {"url": f"jdbc:postgresql://{banco.nome('pg-onboarding')}:5432/onboarding", "username": "onboarding",
                            "password": password(banco, "pg-onboarding")},

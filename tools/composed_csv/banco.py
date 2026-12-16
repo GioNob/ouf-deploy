@@ -24,6 +24,7 @@ import configura
 import materiale
 import mappe
 import sorgenti
+import umano
 from config import MODULI, QUI, Banco, esegui
 
 # Ogni gruppo parte quando il precedente è pronto.
@@ -94,7 +95,7 @@ def attendi(banco: Banco, servizi, secondi: int) -> None:
     raise SystemExit("servizi non pronti: " + json.dumps(stato, indent=1, ensure_ascii=False))
 
 
-def accendi(banco: Banco) -> None:
+def accendi(banco: Banco, proposte: bool = True) -> None:
     sorgenti.minio(banco)
     for modulo in MODULI:
         if modulo not in banco.immagini():
@@ -120,8 +121,8 @@ def accendi(banco: Banco) -> None:
             _passo(banco, "/servizi/prepara.py", "permessi")
         if indice == 4 and compose(banco, "run", "--rm", "-T", "mcp-migrazione").returncode:
             raise SystemExit("migrazione di MCP fallita")
-    _passo(banco, "/servizi/prova.py", "permessi")
-    _passo(banco, "/servizi/prova.py", "regole")
+    if proposte:
+        _passo(banco, "/servizi/prova.py", "proposte")
 
 
 def sostituisci(banco: Banco, moduli: list[str]) -> None:
@@ -143,6 +144,15 @@ def sostituisci(banco: Banco, moduli: list[str]) -> None:
 def _attendi_catalogo(banco: Banco) -> None:
     _passo(banco, "/servizi/catalogo.py", "attendi",
            json.loads((banco.generati / "semantic/rilascio.json").read_text())["catalogHash"])
+    # Cambiare modalità con un avviso ancora da consegnare a Onboarding blocca il catalogo (difetto 81).
+    for _ in range(60):
+        letto = compose(banco, "exec", "-T", "pg-semantic", "sh", "-c", 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -qAt',
+                        input="select state from ouf_sem.row_model_catalog_outbox where state not in ('BASELINE','ACKED')",
+                        capture_output=True)
+        if letto.returncode == 0 and not letto.stdout.strip():
+            return
+        time.sleep(2)
+    raise SystemExit("avviso di catalogo non consegnato a Onboarding: " + (letto.stdout or letto.stderr).strip())
 
 
 def catalogo(banco: Banco, stato: str) -> None:
@@ -404,7 +414,8 @@ def main() -> None:
     comando = comandi.add_parser("costruisci", help="copia i sorgenti e costruisce le immagini")
     comando.add_argument("moduli", nargs="*", default=list(MODULI), choices=[*MODULI, []])
     comando.add_argument("--rif", help="commit da usare al posto dell'albero di lavoro")
-    comandi.add_parser("accendi", help="genera materiale e configurazione e avvia tutto, fino ai permessi pubblicati")
+    comando = comandi.add_parser("accendi", help="genera materiale e configurazione e avvia tutto, fino ai permessi pubblicati")
+    comando.add_argument("--senza-proposte", action="store_true", help="solo i permessi di partenza, come prima delle conferme in THS")
     comando = comandi.add_parser("verifica", help="segue quattro CSV e riporta il primo blocco di ciascuno")
     comando.add_argument("--seme", type=int, default=None, help="dati sintetici; se manca, sempre nuovi")
     comando = comandi.add_parser("ciclo", help="costruisci, accendi e verifica in un solo comando")
@@ -427,6 +438,8 @@ def main() -> None:
     comandi.add_parser("salute", help="interroga ogni servizio")
     comando = comandi.add_parser("spegni", help="ferma i contenitori del banco")
     comando.add_argument("--tutto", action="store_true", help="elimina anche volumi, chiavi e configurazioni")
+    comando = comandi.add_parser("umano", help="apre chatbot e browser dedicati per una persona vera")
+    comando.add_argument("--cancella", action="store_true", help="elimina tutto: servizi, dati caricati, browser e chatbot dedicati")
     comando = comandi.add_parser("prova", help="esegue una prova dentro la rete del banco")
     comando.add_argument("argomenti", nargs=argparse.REMAINDER)
     comando = comandi.add_parser("giro", help="driver del task 113 su un CSV, con sessioni appena aperte")
@@ -452,7 +465,7 @@ def main() -> None:
             banco.moduli[modulo].update(rif=rif, intatto=True)
         raise SystemExit(catena.prova(banco, argomenti.csv130))
     elif argomenti.comando == "accendi":
-        accendi(banco)
+        accendi(banco, not argomenti.senza_proposte)
     elif argomenti.comando == "sostituisci":
         sostituisci(banco, argomenti.moduli)
     elif argomenti.comando == "catalogo":
@@ -469,6 +482,13 @@ def main() -> None:
         raise SystemExit(any(v != "pronto" for v in stato.values()))
     elif argomenti.comando == "spegni":
         spegni(banco, argomenti.tutto)
+    elif argomenti.comando == "umano" and argomenti.cancella:
+        umano.pulisci(banco)
+        spegni(banco, True)
+    elif argomenti.comando == "umano":
+        if any(v != "pronto" for v in sonda(banco, SONDE).values()):
+            raise SystemExit("il banco non è pronto: python banco.py salute")
+        raise SystemExit(umano.apri(banco))
     elif argomenti.comando == "esame":
         raise SystemExit(esame(banco, argomenti))
     elif argomenti.comando == "giro":
