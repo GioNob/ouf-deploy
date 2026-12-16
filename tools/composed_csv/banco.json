@@ -4,10 +4,10 @@
   "moduli": {
     "mcp": {"sorgente": "../../../wt-142", "rif": "83af598"},
     "gateway": {"sorgente": "../../../wt-145", "rif": "faf1ffb"},
-    "onboarding": {"sorgente": "../../../wt-128o", "rif": "781a365"},
+    "onboarding": {"sorgente": "../../../wt-128o", "rif": "f3d8ab1"},
     "semantic": {"sorgente": "../../../wt-144", "rif": "c93c701"},
     "ingestion": {"sorgente": "../../../wt-128i", "rif": "749a50a7"},
-    "udp": {"sorgente": "../../../wt-128u", "rif": "b4b7f6c"}
+    "udp": {"sorgente": "../../../wt-128u", "rif": "57ce87e"}
   },
   "opzioniCsv": true,
   "catalogoVivo": true,
