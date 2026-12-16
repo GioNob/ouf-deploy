@@ -89,8 +89,8 @@ def choices(domain, edge, layout):
                 plan["answer"] = "Uso il codice stabile al posto della coppia mutabile e riesamino tutti i collegamenti."
             else:
                 plan["answer"] = "La denominazione può cambiare. Mantengo il codice e riesamino la dipendenza segnalata."
-                field = {"A": "cap", "B": "nome", "C": "intitolazione"}[domain]
-                dep = {"A": "comune", "B": "codice_struttura", "C": "id_sede"}[domain]
+                field = {"A": "cap", "B": "nome", "C": "recapito"}[domain]
+                dep = {"A": "comune", "B": "codice_struttura", "C": "localita"}[domain]
                 plan.setdefault("fields", {})[field] = {"dependsOn": [dep], "reason": "Verificare il legame nel lotto."}
         if domain == "B":
             residual = plan["groups"][-1]
@@ -100,8 +100,12 @@ def choices(domain, edge, layout):
             names = {HEADERS[domain][i]: name for i, name in layout}
             plan["fields"] = {names[k]: v for k, v in plan["fields"].items()}
         # localKey vale solo se MCP non trova una proprietà pubblicata per la chiave.
-        yield {"event": "plan", "revision": revision, "csvPlan": plan,
-               "localKey": "Il codice serve solo a distinguere le righe, senza pubblicarlo."}
+        choice = {"event": "plan", "revision": revision, "csvPlan": plan,
+                  "localKey": "Il codice serve solo a distinguere le righe, senza pubblicarlo."}
+        if domain == "C":
+            # Altre parole per la colonna, usate solo se MCP offre una nuova ricerca.
+            choice["search"] = {"recapito": ["indirizzo completo"]}
+        yield choice
 
 
 def generate(root, seed, count=12):
@@ -145,7 +149,7 @@ def generate(root, seed, count=12):
             note = dict(section="IDENTITY", target="all",
                         comment="Usa il codice stabile del plesso e riesamina i collegamenti della vecchia chiave.")
         else:
-            field = {"A": "cap", "B": "nome", "C": "intitolazione"}[domain]
+            field = {"A": "cap", "B": "nome", "C": "recapito"}[domain]
             if edge:
                 field = dict(layout)[4]
             note = dict(section="FIELD", target=field, comment="Esplicita la dipendenza e confronta le identità.")

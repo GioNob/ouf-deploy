@@ -94,17 +94,20 @@ class StrictServer:
         self.calls, self.cards, self.commands = [], [], []
         self.attachment = attachment
         self.local_key = None  # colonna chiave senza proprietà pubblicata
+        self.governed = False  # accesso per colonna: ogni foglia nasce riservata
+        self.opened, self.verifying, self.shift = [], 1, 0
         self.tools = dict.fromkeys(("source.file.profile", "source.file.preview", "source.analysis.plan",
                                     "source.analysis.read", "source.analysis.decide", "source.file.upload.status",
                                     "source.onboarding.review.prepare", "source.onboarding.read",
                                     "urban.object.search", "ouf.wait"), {})
         self.tools["source.file.upload"] = {"properties": {"file": {}} if attachment else {}}
         self.projections = []
-        self.receipts = [uid(), uid()]
+        self.receipts = [uid(), uid(), uid()]
         self.lot = uid()
         self.publication = uid() + ":1:" + h("bundle")
         self.lifecycle = iter(["PUBLISHED", "INSTALLED", "RUNNING", "DELIVERED", "VISIBLE"])
         self.status = None
+        self.warnings = {}
         self.confirmed = False
         self.class_read = True
         reader = csv.reader(io.StringIO(raw.decode("utf-8-sig"), newline=""), delimiter=delimiter, strict=True)
@@ -183,6 +186,8 @@ class StrictServer:
         if tool == "urban.object.search":
             exact(args, "sourceId canonicalType publicationRef practiceRef limit")
             assert self.confirmed and args == self.selector
+            if self.governed and not self.opened:
+                return dict(code="CSV_GENERATION_NOT_VISIBLE", retryable=True, next=poll())
             return dict(publicationRef=self.publication, lotId=self.lot, sequenceNo=3,
                         visibleHash=h(["visible", self.outcome["outcomeHash"]]), count=self.outcome["represented"],
                         state="VISIBLE", next=step("DONE", reasonCode="READ_VERIFIED", outcome="SUCCEEDED"))
@@ -293,7 +298,7 @@ class StrictServer:
         return dict(**self.progress(), next=read_model())
 
     def progress(self):
-        version = self.prepare["expectedVersion"] + 1
+        version = self.prepare["expectedVersion"] + 1 + self.shift
         return dict(onboardingVersionId=self.practice, challengeId=self.challenge, sourceId=self.source,
                     state="IN_REVIEW", lockVersion=version, version=version, receiptRef=self.receipts[self.revision-1],
                     revision=self.revision, humanReviewPending=True, challengeStatus="CREATED", challengeExpired=False,
@@ -354,6 +359,8 @@ class StrictServer:
                                dependsOn=p["fields"].get(name, {}).get("dependsOn", [])))
             if "target" in p["fields"].get(name, {}):
                 leaves[-1].update(target=p["fields"][name]["target"], dataAccessLabel="RESTRICTED", reason="Solo uso locale.")
+            if self.governed:
+                leaves[-1].update(dataAccessLabel="RESTRICTED", accessReason="Riservata finché la persona non la apre.")
         plan = dict(roots=dict(dataset="http://www.w3.org/ns/dcat#Dataset", record=self.class_ref), grain=p["grain"],
                     groups=groups, leaves=leaves, nodes=[], valueMaps=[])
         if self.revision == 2:
@@ -362,14 +369,38 @@ class StrictServer:
                                   previousBasisHash=self.basis, fields=fields, recheck=recheck,
                                   source="THS", kind="ERROR", newCollisions=[],
                                   question=" ".join(n["comment"] for n in self.feedback), answer=p["answer"])
+        self.seal(plan)
+
+    def seal(self, plan):
         self.document = dict(analysisId=self.model, revision=self.revision, tenant=self.tenant,
                              contract="ouf.row-model.v2", source=self.src, plan=plan, catalog=self.catalog)
         self.basis = h(self.document)
         self.document["result"] = dict(status="PASS", rules=[dict(owner="SEMANTIC", status="PASS", code="CSV_MAPPING")],
                                        binding=dict(planHash=h(plan), profileHash=h(self.src), basisHash=self.basis))
 
+    def access(self, req):
+        """Revisione dell'accesso: stesso comando fino alla verifica, poi una nuova scheda."""
+        exact(req, "configurationHash expectedVersion commandKey openOrdinals")
+        if not self.opened:
+            assert self.governed and self.revision == 2 and not self.confirmed
+            assert req["configurationHash"] == h(self.document) and req["expectedVersion"] == 8
+            assert req["openOrdinals"] == sorted(set(req["openOrdinals"])) != []
+            self.command, self.opened = req, req["openOrdinals"]
+        assert req == self.command
+        if self.verifying:
+            self.verifying -= 1
+            return dict(state="VERIFYING", revision=3, version=9)
+        plan = json.loads(json.dumps(self.document["plan"]))
+        del plan["change"]
+        for i in self.opened:
+            assert plan["leaves"][i]["target"]["role"] != "LOCAL_KEY"
+            plan["leaves"][i].update(dataAccessLabel="OPEN", accessReason="Aperta dalla persona.")
+        self.revision, self.shift, self.challenge = 3, 2, uid()
+        self.seal(plan)
+        return dict(state="IN_REVIEW", revision=3, version=10, challengeId=self.challenge, configurationHash=h(self.document))
+
     def station(self, status, offset=0):
-        version = 3 if self.revision == 1 else 7
+        version = (3 if self.revision == 1 else 7) + self.shift
         data = dict(status=status, sourceId=self.source, modelId=self.model, practiceRef=self.practice,
                     batchId=BATCH, version=version, items=[], hasMore=False)
         station = "THS"
@@ -381,7 +412,7 @@ class StrictServer:
             data["version"] += 1
             nxt = wait("APPROVE_OR_REJECT", "/trusted-human/onboarding/?challenge=" + self.challenge)
         elif self.confirmed:
-            data["version"] = 9
+            data["version"] = 9 + self.shift
             station = "ATTESA_LOTTO"
             nxt = poll()
             if status == "VISIBLE":
@@ -421,15 +452,17 @@ class StrictServer:
         assert headers["Cookie"] == "review=" + TRAP
         base = "/trusted-human/onboarding/api/" + self.challenge
         if method == "POST":
+            if path == base + "/access":
+                return self.access(json.loads(body))
             if path == base + "/confirm":
                 request = json.loads(body)
                 exact(request, "configurationHash expectedVersion")
-                assert not self.confirmed and self.revision == 2
-                assert request == dict(configurationHash=h(self.document), expectedVersion=8)
+                assert not self.confirmed and self.revision == (3 if self.opened else 2)
+                assert request == dict(configurationHash=h(self.document), expectedVersion=8 + self.shift)
                 self.confirmed = True
                 self.execute()
                 reply = self.progress()
-                reply.update(state="APPROVED", lockVersion=9, version=9)
+                reply.update(state="APPROVED", lockVersion=9 + self.shift, version=9 + self.shift)
                 for k in ("challengeId", "humanReviewPending", "challengeStatus", "challengeExpired"):
                     del reply[k]
                 return reply
@@ -455,6 +488,8 @@ class StrictServer:
                     csvPractice=True, onboardingState="IN_REVIEW", lockVersion=version, status="CREATED",
                     configuration_hash=h(self.document), rowModel=self.document, progress=progress,
                     reviewSnapshot={"file": {"assetId": self.asset}})
+        if self.governed:
+            card.update(columnAccess=True, personalWarnings=self.warnings)
         if self.cards:
             card.update(previousPlan=self.cards[0]["rowModel"]["plan"], previousFeedback=self.notes)
         self.cards.append(card)
