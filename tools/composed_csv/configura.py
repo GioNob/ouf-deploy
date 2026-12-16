@@ -185,7 +185,7 @@ def _diritti_di_authorization(banco: Banco) -> dict:
             "introspection-uri": banco.emittente + "/protocol/openid-connect/token/introspect",
             "users-uri": banco.emittente.replace("/realms/", "/admin/realms/") + "/users",
             "client-id": "ouf-identita", "secret-file": f"{SEGRETI}/ouf-identita", "ssl-bundle": "authorization",
-            "tenant-attribute": "tenant_id", "actor-attribute": "ouf_actor_type", "scopes-attribute": "ouf_scopes",
+            "tenant-attribute": "tenant_id", "actor-attribute": "ouf_actor_type",
             "tenant-claim": "tenant_id", "timeout-ms": 2000, "max-bytes": 65536}}}
 
 

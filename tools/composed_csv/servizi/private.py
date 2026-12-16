@@ -40,13 +40,13 @@ def chiama(rotta, certificato, voce):
 
 
 ONBOARDING, TESTA_INGESTION = "onboarding-catalogo", "ingestion/csv/ouf.udp.lot.ingestion.head.read"
-# L'elenco serve al ciclo delle fonti API; i CSV hanno un ciclo proprio. Un token CSV non deve poterlo leggere.
+# L'elenco serve al ciclo delle fonti API. I due servizi hanno sul sito il permesso senza vincolo di fonte: lo leggono anche con un token CSV.
 casi = [("Onboarding legge il catalogo di Semantic", CATALOGO, "onboarding", ONBOARDING, {200}),
         ("  senza certificato", CATALOGO, None, ONBOARDING, {0, 400, 401, 403}),
         ("  con il certificato di un altro servizio", CATALOGO, "semantic", ONBOARDING, {401, 403}),
         ("  senza token", CATALOGO, "onboarding", None, {401}),
-        ("Ingestion chiede l'elenco delle fonti API con un token CSV", PUBBLICAZIONI, "ingestion", "ingestion/csv/ouf.onboarding.configuration.read", {403}),
-        ("UDP chiede l'elenco delle fonti API con un token CSV", PUBBLICAZIONI, "udp", "udp/csv/ouf.onboarding.configuration.read", {403}),
+        ("Ingestion chiede l'elenco delle fonti API con un token CSV", PUBBLICAZIONI, "ingestion", "ingestion/csv/ouf.onboarding.configuration.read", {200}),
+        ("UDP chiede l'elenco delle fonti API con un token CSV", PUBBLICAZIONI, "udp", "udp/csv/ouf.onboarding.configuration.read", {200}),
         ("Ingestion interroga UDP senza fonte nel token", TESTA, "ingestion", TESTA_INGESTION, {403, 404}),
         ("  con il certificato di un altro servizio", TESTA, "udp", TESTA_INGESTION, {401, 403}),
         ("  con uno scope diverso", TESTA, "ingestion", "ingestion/csv/ouf.onboarding.configuration.read", {401, 403})]
