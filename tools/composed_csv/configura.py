@@ -274,7 +274,8 @@ def semantic(banco: Banco) -> None:
     udienza, mcp = banco.parametri["udienza"], "ouf-mcp-server"
     interno = f"https://{banco.nome('interno')}:{P_PRIVATA}/api/internal/v2/onboarding/row-model/"
     manifesto = hashlib.sha256((banco.parametri["ontopia"] / "manifest.json").read_bytes()).hexdigest()
-    # Appena nata, l'installazione non ha termini pubblicati: li aggiunge `banco.py catalogo`.
+    # Appena nata, l'installazione non ha termini pubblicati: li aggiunge `banco.py catalogo`. Fino ad allora il catalogo
+    # vivo resta spento: con nessuna pubblicazione Semantic non si dichiara pronto, e non si potrebbe pubblicare la prima.
     scelto = banco.generati / "semantic/pubblicato.json"
     scelto = json.loads(scelto.read_text()) if scelto.exists() else {
         "epoch": 1, "publicationSetId": str(uuid.uuid5(uuid.NAMESPACE_URL, banco.emittente))}
@@ -303,7 +304,7 @@ def semantic(banco: Banco) -> None:
                 "review-batch": {"enabled": True},
                 "row-model": {
                     "enabled": True, "v2-enabled": True, "remote-enabled": True, "csv-local-key-enabled": banco.opzioni_csv,
-                    "live-catalog": banco.catalogo_vivo, "csv-key-file": f"{CHIAVI}/csv-semantic",
+                    "live-catalog": banco.catalogo_vivo and "stato" in scelto, "csv-key-file": f"{CHIAVI}/csv-semantic",
                     "remote": {"tenant": banco.parametri["tenant"], "onboarding-client": "ouf-onboarding",
                                "release-file": f"{GENERATI}/semantic/rilascio.json",
                                "catalog-file": f"{GENERATI}/semantic/catalogo.json",

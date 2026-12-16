@@ -134,7 +134,8 @@ def sostituisci(banco: Banco, moduli: list[str]) -> None:
             if compose(banco, "--progress", "quiet", "up", "-d", "--no-deps", "--force-recreate", *gruppo).returncode:
                 raise SystemExit("avvio non riuscito: " + ", ".join(gruppo))
             attendi(banco, gruppo, 300)
-    if "semantic" in moduli and (banco.generati / "semantic/pubblicato.json").exists():
+    pubblicato = banco.generati / "semantic/pubblicato.json"
+    if "semantic" in moduli and pubblicato.exists() and "stato" in json.loads(pubblicato.read_text()):
         _attendi_catalogo(banco)  # finché Onboarding non conferma il rilascio, MCP rimanda ogni pratica nuova
 
 
@@ -151,16 +152,16 @@ def catalogo(banco: Banco, stato: str) -> None:
     if scelto.exists():  # gli insiemi sono cumulativi: si riparte da un archivio vuoto
         compose(banco, "--progress", "quiet", "rm", "-sf", "semantic", "semantic-tls", "pg-semantic")
         esegui("docker", "volume", "rm", f"{banco.progetto}_pg-semantic")
-        scelto.unlink()
+        precedente.pop("stato", None)
+        scelto.write_text(json.dumps(precedente))  # senza stato il catalogo è da popolare; l'epoca non torna mai indietro
         compose(banco, "--progress", "quiet", "up", "-d", "--no-deps", "pg-semantic")
         sostituisci(banco, ["semantic"])
-    scelto.write_text(json.dumps(precedente))  # una pubblicazione interrotta lascia comunque traccia
     _passo(banco, "/servizi/catalogo.py", stato)
     insieme = json.loads((banco.dati / "sessioni/catalogo.json").read_text(encoding="utf-8"))["publicationSetId"]
     scelto.write_text(json.dumps({"stato": stato, "epoch": precedente["epoch"] + 1, "publicationSetId": insieme}))
     configura.tutto(banco)  # Semantic rilegge il rilascio da sé; MCP lo riceve nell'ambiente
     _attendi_catalogo(banco)
-    sostituisci(banco, ["mcp"])
+    sostituisci(banco, ["semantic", "mcp"] if banco.catalogo_vivo else ["mcp"])
 
 
 def spegni(banco: Banco, tutto: bool) -> None:
