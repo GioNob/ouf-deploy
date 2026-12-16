@@ -16,8 +16,8 @@ def fingerprint(data):
     return hashlib.sha256(base64.b64decode(b"".join(match[1].split()), validate=True)).hexdigest()
 
 
-def verify(ca, leaf):
-    ssl("CERT_CHAIN_VALIDITY", "verify", *NO_DEFAULT_CA, "-check_ss_sig",
+def verify(ca, leaf, expired=False):
+    ssl("CERT_CHAIN_VALIDITY", "verify", *NO_DEFAULT_CA, *(("-no_check_time",) if expired else ()), "-check_ss_sig",
         "-purpose", "sslserver", "-verify_hostname", site.HOST, "-CAfile", ca, leaf)
 
 

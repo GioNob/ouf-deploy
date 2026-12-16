@@ -8,6 +8,8 @@ from pathlib import Path
 from common import canonical, docker, inode, need, private_dir, regular
 
 HERE = Path(__file__).resolve().parent
+# Root custody of the module-release executor: installed profile and shared run lock.
+A2 = Path("/opt/ouf-a2")
 LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*", re.ASCII)
 DNS = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", re.ASCII)
 HEX = re.compile(r"[a-f0-9]{64}", re.ASCII)
@@ -62,10 +64,7 @@ def client(row, label):
                   cacerts=str(path(row["cacerts"])), store=matches(row["truststore"], LABEL),
                   application=matches(row["application"], LABEL), credentialFormat=layout,
                   credentialFiles=files, bucket=matches(row["bucket"], LABEL),
-                  knownSha256=matches(row["knownSha256"], HEX),
-                  keytoolSha256=matches(row["keytoolSha256"], HEX),
-                  cacertsSha256=matches(row["cacertsSha256"], HEX),
-                  trustedEntries=integer(row["trustedEntries"], 1, 1000))
+                  knownSha256=matches(row["knownSha256"], HEX))
     key = row["knownKey"]
     need(isinstance(key, str) and 0 < len(key.encode()) <= 1024
          and all(ord(ch) >= 32 for ch in key), "PROFILE_OBJECT_KEY")
@@ -73,6 +72,46 @@ def client(row, label):
     result["knownKey"] = key
     result["trust"] = result["destination"] + "/" + result["store"]
     return result
+
+
+def release_journal(row):
+    """The private directory where the release executor records this client's releases."""
+    try:
+        raw = (A2 / "profile.json").read_bytes()
+    except FileNotFoundError:
+        return None
+    secure_directory(A2)
+    module = json.loads(raw).get("modules", {}).get(row["label"], {})
+    return path(module["journal"]) if module.get("container") == row["name"] else None
+
+
+def open_release():
+    """Name a client whose release is under way, awaits a review or was interrupted."""
+    for row in CLIENTS:
+        if row["journal"] and (row["journal"] / (row["label"] + ".lock")).exists():
+            return row["label"]
+    return None
+
+
+def released_image(row, cid):
+    """Image approved for this exact container by the release that left it in service."""
+    journal = row["journal"]
+    if not journal.exists():
+        return None
+    secure_directory(journal)
+    for name in ("receipt.json", "return-receipt.json"):
+        for file in journal.glob("*/" + name):
+            receipt = json.loads(file.read_bytes())
+            installed = receipt.get("status") == "READY" and receipt.get("successorCid") == cid
+            if not installed and receipt.get("restoredCid") != cid:
+                continue
+            plan = json.loads((file.parent / "plan.json").read_bytes())
+            # The directory is named by the digest of the approved plan.
+            stamp = hashlib.sha256(json.dumps(plan, sort_keys=True, separators=(",", ":")).encode())
+            need(stamp.hexdigest() == file.parent.name == receipt.get("planSha256")
+                 and plan["module"] == row["label"], "RELEASE_RECEIPT_DRIFT_" + row["label"])
+            return plan["ci"]["imageId"] if installed else plan["oldImage"]
+    return None
 
 
 def configure(profile):
@@ -108,6 +147,8 @@ def configure(profile):
     SERVER["tlsDir"] = matches(data["server"]["tlsDir"], LABEL)
     need(set(data["clients"]) == {"onboarding", "udp"}, "PROFILE_CLIENT_ROLES")
     CLIENTS = [client(data["clients"][label], label) for label in ("onboarding", "udp")]
+    for row in CLIENTS:
+        row["journal"] = release_journal(row)
     need(len({row["name"] for row in (SERVER, *CLIENTS)}) == 3, "PROFILE_CONTAINER_NAMES")
     tls = SERVER["source"] / SERVER["tlsDir"]
     TARGETS = {name: (tls / name, SERVER["uid"]) for name in ("server.key", "server.pem", "ca.pem")}
@@ -130,6 +171,10 @@ def inspect(row, running=True, deadline=None):
                     row["name"], deadline=deadline)
     cid, image, user, pid, active, mounts, networks, env, actual = json.loads(result.stdout)
     uid = row["uid"]
+    if "cid" not in row and image != row["image"] and row.get("journal"):
+        # The profile names the image of its preparation. Later ones come from verified releases.
+        need(released_image(row, cid) == image, "CONTAINER_NOT_FROM_VERIFIED_RELEASE_" + label)
+        row["image"] = image
     need(HEX.fullmatch(cid) and cid == row.get("cid", cid)
          and (image, user, actual) == (row["image"], f"{uid}:{uid}", "/" + row["name"]),
          "CONTAINER_ID_IMAGE_OR_USER_" + label)
@@ -150,14 +195,10 @@ def inspect(row, running=True, deadline=None):
     return pid, networks.get(NETWORK) or {}, dict(v.split("=", 1) for v in env or [])
 
 
-def bind_containers(expected=None):
+def bind_containers(running=True):
     rows = (SERVER, *CLIENTS)
-    if expected is not None:
-        need(set(expected) == {row["label"] for row in rows}, "TRANSACTION_CONTAINER_ROLES")
-        for row in rows:
-            row["cid"] = matches(expected[row["label"]], HEX)
     for row in rows:
-        inspect(row, running=expected is None)
+        inspect(row, running=running)
     return {row["label"]: row["cid"] for row in rows}
 
 

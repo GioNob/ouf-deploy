@@ -6,23 +6,32 @@ import shutil
 import signal
 import stat
 import sys
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import NamedTemporaryFile, mkdtemp
+from time import monotonic, sleep
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import site_profile as site
 from change import change, restore
-from common import file, need, private_dir, reason, sync_dir
-from probes import served
+from common import Held, file, need, private_dir, reason, sync_dir
+from probes import on_disk, served
 from rotation import backups, metadata, preflight, prepare
 
 STATE = Path("/var/lib/ouf-seaweedfs-cert-renewal")
 CONFIG = Path("/etc/ouf/seaweedfs-cert-renewal/site.json")
 SCHEMA = "ouf.seaweedfs.cert-renewal.status.v1"
 WINDOW_NAME = re.compile(r"rotation-[a-z0-9_]{8}")
+# Shorter than the installation book's wait for a running cycle.
+RELEASE_WAIT = 240
+# systemd restarts the service early on this code (RestartForceExitStatus).
+RETRY_SOON = 3
+
+
+class Waiting(Held):
+    """A client release is under way: the next cycle renews."""
 
 
 def utc_now():
@@ -78,11 +87,48 @@ def locked(directory):
         os.close(fd)
 
 
+@contextmanager
+def releases_idle(hold, urgent):
+    """Wait for client releases, then exclude new ones for the block if hold is set.
+
+    The executor's flock vanishes with its owner, so an interrupted cycle never blocks a release.
+    A release left open keeps its journal lock: an urgent cycle only excludes a running executor.
+    """
+    if not (site.A2 / "lock").exists():
+        yield
+        return
+    import fcntl
+
+    deadline = monotonic() + RELEASE_WAIT
+    with (site.A2 / "lock").open("rb") as lock:
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                busy = "RELEASE_IN_PROGRESS"
+            else:
+                label = None if urgent else site.open_release()
+                if label is None:
+                    break
+                busy = "RELEASE_IN_PROGRESS_" + label
+                fcntl.flock(lock, fcntl.LOCK_UN)
+            if monotonic() >= deadline:
+                raise (Held if urgent else Waiting)(busy)
+            sleep(5)
+        if not hold:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+        yield
+
+
 def read_json(path):
     try:
         return json.loads(file(path).read_bytes())
     except FileNotFoundError:
         return None
+
+
+def expired(stamp):
+    return datetime.fromisoformat(stamp) <= utc_now()
 
 
 def due(observation, now, leaf_threshold, ca_threshold):
@@ -98,11 +144,24 @@ def update_result(result, status, detail, observation=None):
 def run_cycle(ctx, result, profile, pending, last_result, check):
     profile_hash = site.configure(profile)
     transaction = read_json(pending)
+    need(not check or transaction is None, "RETURN_PENDING")
+    hold = urgent = transaction is not None
+    stale = False
+    if transaction is None:
+        recorded = on_disk()
+        left = recorded[1] - utc_now()
+        stale = left <= timedelta()
+        hold, _ = due(recorded, utc_now(), site.LEAF_THRESHOLD, site.CA_THRESHOLD)
+        urgent = left <= timedelta(days=site.LEAF_THRESHOLD) / 2
+    # The installation book runs the check from inside the release executor.
+    with nullcontext() if check else releases_idle(hold, urgent):
+        return locked_cycle(ctx, result, profile_hash, transaction, pending, last_result, check, stale)
+
+
+def locked_cycle(ctx, result, profile_hash, transaction, pending, last_result, check, stale):
     if transaction is not None:
-        need(not check, "RETURN_PENDING")
         run_id = transaction["runId"]
-        need(WINDOW_NAME.fullmatch(run_id) and transaction["profileSha256"] == profile_hash,
-             "RETURN_PROFILE_OR_WINDOW_DRIFT")
+        need(WINDOW_NAME.fullmatch(run_id), "RETURN_WINDOW_DRIFT")
         result["runId"] = run_id
         window = site.WORK / run_id
         private_dir(window)
@@ -111,7 +170,8 @@ def run_cycle(ctx, result, profile, pending, last_result, check):
                 "RINNOVATO", "RITORNO"):
             result.update(last_result)
             return window
-        site.bind_containers(transaction["containers"])
+        # The files decide the return. A verified release may have replaced the clients meanwhile.
+        site.bind_containers(running=False)
         state = transaction["files"]
         failure = restore(ctx, window, state, window / "backup")
         need(failure is None, failure)
@@ -120,11 +180,11 @@ def run_cycle(ctx, result, profile, pending, last_result, check):
 
     containers = site.bind_containers()
     ctx.phase = "served certificate"
-    observation = served()
+    observation = on_disk() if stale else served()
     result["observedBefore"] = metadata(*observation)
     rotate, renew_ca = due(observation, utc_now(), site.LEAF_THRESHOLD, site.CA_THRESHOLD)
     if check or rotate:
-        state = preflight(ctx, observation)
+        state = preflight(ctx, observation, stale)
     if check or not rotate:
         update_result(result, "OK", None, result["observedBefore"])
         return None
@@ -132,7 +192,7 @@ def run_cycle(ctx, result, profile, pending, last_result, check):
     window = Path(mkdtemp(prefix="rotation-", dir=site.WORK))
     result["runId"] = window.name
     prepare(ctx, window, state, renew_ca)
-    site.bind_containers(containers)
+    site.bind_containers()
     ctx.phase = "backup"
     backup = backups(window, state)
     atomic_json(pending, dict(runId=window.name, profileSha256=profile_hash,
@@ -174,6 +234,8 @@ def main():
                 journal("start", check=args.check)
                 previous = read_json(status_file) if pending.exists() else None
                 window = run_cycle(ctx, result, args.config, pending, previous, args.check)
+            except Waiting as exc:
+                update_result(result, "ATTESA", reason(exc))
             except (Exception, KeyboardInterrupt) as exc:
                 update_result(result, "ERRORE", reason(exc))
             result.setdefault("completedAt", utc_now().isoformat())
@@ -187,7 +249,12 @@ def main():
                     except OSError:
                         ctx.event("private workspace retained", reason="WORKSPACE_CLEANUP_FAILED")
             journal("result", **result)
-        return 2 if result["status"] in ("RITORNO", "ERRORE") else 0
+            if result["status"] not in ("RITORNO", "ERRORE"):
+                return 0
+            # An open return or an expired predecessor leaves the storage without a usable
+            # certificate: do not wait for the daily timer.
+            returned = result.get("served") or {}
+            return RETRY_SOON if pending.exists() or returned and expired(returned["leafNotAfter"]) else 2
     except (Exception, KeyboardInterrupt) as exc:
         journal("result", schema=SCHEMA, status="ERRORE", phase=ctx.phase, reason=reason(exc),
                 completedAt=utc_now().isoformat())

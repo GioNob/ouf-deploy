@@ -96,6 +96,11 @@ def openssl_peer(pid, ip, ca, deadline):
     return fingerprint(peer_certificate(pid, ip, ca, deadline))
 
 
+def on_disk():
+    ca, leaf = (file(site.TARGETS[name][0]).read_bytes() for name in ("ca.pem", "server.pem"))
+    return fingerprint(leaf), dates(leaf)[1], dates(ca)[1]
+
+
 def served():
     ca, disk = (file(site.TARGETS[name][0]) for name in ("ca.pem", "server.pem"))
     issuer = ca.read_bytes()

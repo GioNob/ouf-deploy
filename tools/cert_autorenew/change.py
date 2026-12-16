@@ -1,6 +1,7 @@
 import json
 import re
 import signal
+from datetime import datetime, timezone
 from pathlib import Path
 from time import monotonic, sleep
 
@@ -153,7 +154,7 @@ def restart(ctx, keep_going_clients=False, listener=None):
     return failure
 
 
-def verify_backup(backup, state):
+def verify_backup(backup, state, expired):
     private_dir(backup)
     for name, (path, uid) in site.TARGETS.items():
         mode = target_mode(name)
@@ -163,12 +164,13 @@ def verify_backup(backup, state):
         need(live in (state["old"][name], state["new"].get(name)), "RETURN_TARGET_DRIFT_" + name)
     ca, leaf = backup / "ca.pem", backup / "server.pem"
     need(fingerprint(leaf.read_bytes()) == state["previous"]["leafSha256"], "BACKUP_LEAF_DRIFT")
-    verify(ca, leaf)
+    verify(ca, leaf, expired)
 
 
 def restore(ctx, window, state, backup):
     ctx.phase = "restore"
-    verify_backup(backup, state)
+    expired = datetime.fromisoformat(state["previous"]["leafNotAfter"]) <= datetime.now(timezone.utc)
+    verify_backup(backup, state, expired)
     restored = True
     for name in state["new"]:
         path, uid = site.TARGETS[name]
@@ -186,7 +188,10 @@ def restore(ctx, window, state, backup):
     if not restored:
         return "RESTORE_FILES_FAILED"
     leaf = state["previous"]["leafSha256"]
-    failure = restart(ctx, keep_going_clients=True, listener=(backup / "ca.pem", leaf))
+    failure = restart(ctx, keep_going_clients=True, listener=None if expired else (backup / "ca.pem", leaf))
+    if expired:
+        # The predecessor can no longer pass a probe. Close the return so that the next cycle renews.
+        return None
     if failure:
         return failure
     if not accept(ctx, backup / "ca.pem", leaf, opaque(state),

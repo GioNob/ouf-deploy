@@ -14,6 +14,7 @@ import s3get
 import site_profile as site
 from common import Held
 
+PREVIOUS = {"leafSha256": "old", "leafNotAfter": "2999-01-01T00:00:00+00:00"}
 APPLICATIONS = {"onboarding": "OnboardingApplication", "udp": "UdpApplication"}
 
 def setUpModule():
@@ -47,7 +48,7 @@ class RotationTest(unittest.TestCase):
 
     def restore(self, replace, commands):
         ctx = Mock()
-        state = {"old": {name: [1, 2] for name in site.TARGETS}, "new": dict(site.TARGETS), "previous": {"leafSha256": "old"}}
+        state = {"old": {name: [1, 2] for name in site.TARGETS}, "new": dict(site.TARGETS), "previous": PREVIOUS}
         with patch.object(change, "frame", return_value=[1, 2]), \
                 patch.object(change, "replace", replace), patch.object(change, "inspect"), \
                 patch.object(change, "verify_backup"), \
@@ -113,7 +114,7 @@ class RotationTest(unittest.TestCase):
                     window.mkdir()
                     (window / name).write_bytes(b"new")
                     state = {"old": {name: old}, "new": {name: file_frame(window / name)},
-                             "next": {"leafSha256": "new"}, "previous": {"leafSha256": "old"}}
+                             "next": {"leafSha256": "new"}, "previous": PREVIOUS}
                     backup = rotation.backups(window, state)
                     self.assertEqual(change.change(Mock(), window, state, backup), expected)
                     self.assertEqual(file_frame(backup / name), old)
@@ -262,7 +263,7 @@ class StartupTest(unittest.TestCase):
 
         old = {name: [1, 2] for name in site.TARGETS}
         state = {"old": old, "new": dict(old),
-                 "previous": {"leafSha256": "old"}, "next": {"leafSha256": "new"}}
+                 "previous": PREVIOUS, "next": {"leafSha256": "new"}}
         with patch.multiple(change, verify_backup=Mock(),
                             frame=Mock(return_value=[1, 2]), replace=Mock(), inspect=Mock(),
                             docker=docker, gate_armed=armed, wait_listener=Mock(return_value=True),

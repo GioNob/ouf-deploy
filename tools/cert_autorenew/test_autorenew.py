@@ -89,10 +89,11 @@ class RenewalTest(unittest.TestCase):
         self.site.configure.return_value = "profile"
         self.site.bind_containers.return_value = {"seaweedfs": "id"}
         self.site.LEAF_THRESHOLD, self.site.CA_THRESHOLD = 10, 60
-        self.site.WORK = self.work
+        self.site.WORK = self.site.A2 = self.work
         self.report = Mock()
         self.result = {}
-        self.enterContext(patch.multiple(main, site=self.site, utc_now=lambda: NOW))
+        self.enterContext(patch.multiple(main, site=self.site, utc_now=lambda: NOW,
+                                         on_disk=lambda: main.served.return_value))
 
     def run_cycle(self, check=False, previous=None):
         return main.run_cycle(self.report, self.result, Path("site.json"), self.pending,
@@ -142,7 +143,7 @@ class RenewalTest(unittest.TestCase):
             self.assertIs(main.prepare.call_args.args[-1], False)
         self.assertEqual((self.result["status"], self.result["served"]), ("ERRORE", None))
 
-    def test_pending_return_runs_before_served_lookup_and_uses_recorded_identity(self):
+    def test_pending_return_runs_before_served_lookup_and_verifies_current_containers(self):
         state = {"previous": main.metadata(*observation(10, 61))}
         tx = dict(runId="rotation-abcd1234", profileSha256="profile",
                   containers={"seaweedfs": "recorded"}, files=state)
@@ -152,7 +153,7 @@ class RenewalTest(unittest.TestCase):
             self.assertEqual(self.run_cycle(), window)
             main.served.assert_not_called()
             main.restore.assert_called_once_with(self.report, window, state, window / "backup")
-            self.site.bind_containers.assert_called_once_with(tx["containers"])
+            self.site.bind_containers.assert_called_once_with(running=False)
         self.assertEqual((self.result["status"], self.result["served"]), ("RITORNO", state["previous"]))
 
     def test_terminal_receipt_finishes_marker_cleanup_without_second_rotation(self):
