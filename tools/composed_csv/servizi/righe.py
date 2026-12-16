@@ -15,6 +15,7 @@ import csv
 import io
 import json
 import sys
+import unicodedata
 from collections import Counter
 from pathlib import Path
 
@@ -68,7 +69,10 @@ def archivio(righe, dati):
     testo = lambda v: v["localConcept"] if isinstance(v, dict) and "localConcept" in v else canonico(v)
     # Una proprietà in più rispetto al mapping resta nella riga e fa fallire il confronto.
     pubblicate = [{iri: testo(o.get(iri)) for iri in {*del_record, *o}} for o in oggetti]
-    attese = [{iri: canonico(r[campo]) for iri, campo in del_record.items()} for r in righe]
+    # Il lettore scelto dalla persona normalizza il testo: si attende lo stesso risultato, e solo per quelle colonne.
+    composte = {f["field"] for f in incluse if f.get("reader") == "TEXT_NFC_TRIM_V1"}
+    attese = [{iri: canonico(unicodedata.normalize("NFC", r[campo]) if campo in composte else r[campo])
+               for iri, campo in del_record.items()} for r in righe]
     tradotte = traduci(attese, pubblicate, locali)
     conta = lambda insieme: Counter(tuple(sorted(r.items())) for r in insieme)
     mancanti = conta(attese) - conta(tradotte) if tradotte is not None else None
@@ -76,7 +80,7 @@ def archivio(righe, dati):
     return {
         "righeAttese": len(righe), "oggetti": len(oggetti), "proprieta": del_record, "listeLocali": sorted(locali),
         "chiaveNonPubblicata": sorted(segrete), "colonneNonIncluse": sorted(set(righe[0]) - {f["field"] for f in incluse}),
-        "colonneDiAltriNodiNonConfrontate": altre,
+        "colonneDiAltriNodiNonConfrontate": altre, "colonneNormalizzate": sorted(composte),
         "righeNonTrovate": None if mancanti is None else mancanti.total(),
         "esito": "PASS" if mancanti is not None and not mancanti and len(oggetti) == len(righe) and del_record and not altre
                  and not segrete & set(del_record.values()) else "FAIL"}

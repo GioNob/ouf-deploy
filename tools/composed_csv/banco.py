@@ -253,6 +253,20 @@ def righe(banco: Banco, nome: str) -> int:
     return strumento(banco, "/servizi/righe.py", f"/sessioni/{nome}").returncode
 
 
+def termini(banco: Banco, testo: str) -> int:
+    """Insieme più vecchio di ogni revisione, letto dal database sintetico di Semantic. Vedi servizi/termini.py."""
+    letto = compose(banco, "exec", "-T", "pg-semantic", "sh", "-c", 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -qAt -v ON_ERROR_STOP=1',
+                    input="""set default_transaction_read_only=on;
+select json_object_agg(revision_id,publication_set_id) from (
+ select distinct on (m.revision_id) m.revision_id,m.publication_set_id from ouf_sem.semantic_publication_member m
+ join ouf_sem.semantic_publication_set s using(publication_set_id) where s.status='PUBLISHED' order by m.revision_id,s.created_at) p;
+""", capture_output=True)
+    if letto.returncode or not letto.stdout.strip():
+        raise SystemExit("insiemi non letti: " + letto.stderr.strip()[-300:])
+    (banco.dati / "sessioni" / "insiemi.json").write_text(letto.stdout, encoding="utf-8")
+    return strumento(banco, "/servizi/termini.py", testo).returncode
+
+
 def dati_sintetici(banco: Banco, seme: int, righe: int) -> Path:
     """CSV mai visti di domini diversi. A porta anche il BOM: il suo oracolo segue i nuovi byte."""
     dati = banco.dati / "verifiche" / f"dati-{seme}-{righe}"
@@ -412,11 +426,13 @@ def main() -> None:
         raise SystemExit(percorso(banco, argomenti))
     elif argomenti.argomenti[:1] == ["righe"] and len(argomenti.argomenti) == 2:
         raise SystemExit(righe(banco, argomenti.argomenti[1]))
+    elif argomenti.argomenti[:1] == ["termini"] and len(argomenti.argomenti) == 2:
+        raise SystemExit(termini(banco, argomenti.argomenti[1]))
     elif argomenti.argomenti == ["contratti"]:
         raise SystemExit(contratti(banco))
     elif argomenti.argomenti[:1] == ["mappe"]:
         raise SystemExit(mappe.prova(banco, (argomenti.argomenti[1:] or [None])[0], strumento))
-    elif argomenti.argomenti[:1] and argomenti.argomenti[0] in ("identita", "private", "estraneo", "cerca"):
+    elif argomenti.argomenti[:1] and argomenti.argomenti[0] in ("identita", "private", "estraneo", "cerca", "concessione"):
         nome, *resto = argomenti.argomenti
         raise SystemExit(strumento(banco, f"/servizi/{nome}.py", *resto).returncode)
     else:

@@ -143,14 +143,18 @@ def regole():
 def _regola(admin, nome, capability, risorsa, stato):
     inizio = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
     forma = lambda quando: quando.strftime("%Y-%m-%dT%H:%M:%SZ")
-    _, corpo = Mcp(admin).chiama("authorization.permissions.propose", {
-        "operation": "UPSERT", "grantId": nome, "reason": "Verifica del percorso CSV nel banco",
-        "commandKey": str(uuid.uuid4()), "grant": {
+    proponi(admin, nome, {
+        "operation": "UPSERT", "grantId": nome, "reason": "Verifica del percorso CSV nel banco", "grant": {
             "grantId": nome, "capabilityId": capability, "tenantId": P["tenant"],
             "servicePrincipalId": "ouf-onboarding", "validFrom": forma(inizio),
             "validUntil": forma(inizio + datetime.timedelta(days=90)), "constraints": {
                 "effect": "ALLOW", "resourceType": risorsa,
                 "resourceAttributes": {"sourceMode": "CSV", "sourceState": stato}}}})
+
+
+def proponi(admin, nome, argomenti):
+    """Proposta dal chatbot e conferma dalla THS, entrambe dell'amministratore sintetico: non è una decisione umana."""
+    _, corpo = Mcp(admin).chiama("authorization.permissions.propose", argomenti | {"commandKey": str(uuid.uuid4())})
     mostra("proposta di " + nome, corpo, 1200)
     trovata = re.search(r"[?]proposal=([0-9a-f-]{36})", json.dumps(corpo))
     if not trovata:
@@ -163,7 +167,7 @@ def _regola(admin, nome, capability, risorsa, stato):
         raise SystemExit(f"scheda THS: HTTP {risposta.status} {testo[:400]}")
     vista = json.loads(testo)
     scheda = vista["card"]
-    for voce in (scheda.get("csvExecution") or scheda["csvDraft"])["after"]:
+    for voce in (scheda.get("csvExecution") or scheda.get("csvDraft") or {}).get("after", []):
         print("  concede", voce["capabilityId"], "a", voce["servicePrincipalId"])
     risposta = admin.apri(base + "/confirm", json.dumps({"expectedHash": scheda["proposedHash"]}).encode(), {
         **cookie, vista["csrfHeader"]: vista["csrfToken"], "Origin": P["pubblica"], "Content-Type": "application/json",

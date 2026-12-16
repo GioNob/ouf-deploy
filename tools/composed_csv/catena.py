@@ -176,6 +176,9 @@ def prova(banco: Banco, csv130: Path | None = None) -> int:
         for caso in ("aperta", "locale"):
             for modulo in ("onboarding", "semantic") * 4 + ("onboarding",):
                 c.java(modulo, f"{modulo}.application.CatenaBuste", caso)
+        # Colonna a elenco chiuso, con un pin preparato dalla prova (difetto 56).
+        for modulo in ("onboarding", "semantic", "onboarding"):
+            c.java(modulo, f"{modulo}.application.CatenaElenchi")
         c.java("onboarding", "onboarding.application.CatenaCandidato")
         for modulo, pacchetto in (("onboarding", "onboarding.application"), ("ingestion", "ingestion"), ("udp", "udp")):
             c.java(modulo, f"{pacchetto}.CatenaCodici")
