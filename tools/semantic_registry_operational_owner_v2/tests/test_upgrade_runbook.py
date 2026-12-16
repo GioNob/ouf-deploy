@@ -26,11 +26,12 @@ def deliveries(text):
 class Runbook(unittest.TestCase):
     def test_pins_shape_and_second_state(self):
         text = RUNBOOK.read_text()
-        pins = dict(line.split('=', 1) for line in text.splitlines() if re.match(r'^(C|B|P)=', line))
+        pins = dict(line.split('=', 1) for line in text.splitlines() if re.match(r'^(C|B)=', line))
         self.assertRegex(pins['C'], r'\A[0-9a-f]{40}\Z')
-        for key in ('B', 'P'):
-            self.assertRegex(pins[key], r'\A[0-9a-f]{64}\Z')
+        self.assertRegex(pins['B'], r'\A[0-9a-f]{64}\Z')
         self.assertIn('run upgrade-prepare "$a2"', text)
+        self.assertIn('for action in preflight issue install start; do run "upgrade-$action" "$a2" "$a3"; done', text)
+        self.assertNotIn('read -', text)
         self.assertIn('get "$B" scripts/build-registry-operational-owner-v2-capsule.py', text)
         pinned = deliveries(text)
         expected = {'releases/semantic-registry-checkpoint-successor-20261023.py',
@@ -43,6 +44,7 @@ class Runbook(unittest.TestCase):
 
     def test_arguments_are_cleaned_and_validated_before_any_effect(self):
         for argv, expected in ((['prepare', '0'], b'uso: prepare'), (['issue', '/tmp/x', 'a' * 64], b'path della review'),
+                               (['apply', '/etc/ouf/deploy-snapshots/r/review.json'], b'ricevuti 0 caratteri'),
                                (['install', '/etc/ouf/deploy-snapshots/r/review.json', 'x\r'], b'ricevuti 1 caratteri'),
                                (['explode'], b'uso:')):
             result = subprocess.run(['bash', str(RUNBOOK), *argv], stdout=subprocess.PIPE, stderr=subprocess.PIPE,

@@ -48,7 +48,7 @@ def bound_input(path,maximum,expected,executable=False):
   while count<before.st_size:
    piece=os.read(leaf,min(65536,before.st_size-count));require(bool(piece),'COMPLETE_BOOTSTRAP_INPUT_REQUIRED');pieces.append(piece);count+=len(piece)
   raw=b''.join(pieces)
-  require(identity(before)==identity(os.fstat(leaf))==identity(os.stat(parts[-1],dir_fd=fd,follow_symlinks=False))and hashlib.sha256(raw).hexdigest()==expected,'BOOTSTRAP_INPUT_OR_HASH_CHANGED')
+  require(identity(before)==identity(os.fstat(leaf))==identity(os.stat(parts[-1],dir_fd=fd,follow_symlinks=False))and (expected is None or hashlib.sha256(raw).hexdigest()==expected),'BOOTSTRAP_INPUT_OR_HASH_CHANGED')
   for parent,name,child,pin in pins:require(pin==identity(os.fstat(child))[:5]==identity(os.stat(name,dir_fd=parent,follow_symlinks=False))[:5],'BOOTSTRAP_INPUT_ANCESTRY_CHANGED')
   return raw
  finally:
@@ -57,12 +57,12 @@ mode=None
 try:
  require(os.geteuid()==os.getegid()==0 and sys.flags.isolated and sys.flags.no_site and sys.dont_write_bytecode,'ISOLATED_ROOT_OPERATIONAL_CAPSULE_REQUIRED')
  require(hashlib.sha256(BOOTSTRAP.encode()).hexdigest()==DELIVERY['sourceManifest']['bootstrapHash'] and hashlib.sha256(encoded(DELIVERY)).hexdigest()==DELIVERY_HASH,'OPERATIONAL_DELIVERY_DECLARATION_CHANGED')
- require(len(sys.argv)>1 and sys.argv[1] in ('worker','deploy','prepare','issue','install','start','status','upgrade-prepare','upgrade-issue','upgrade-install','upgrade-start','upgrade-rollback'),'ONE_OPERATIONAL_MODE_REQUIRED')
+ require(len(sys.argv)>1 and sys.argv[1] in ('worker','deploy','prepare','issue','install','start','status','upgrade-prepare','upgrade-preflight','upgrade-issue','upgrade-install','upgrade-start','upgrade-rollback'),'ONE_OPERATIONAL_MODE_REQUIRED')
  mode=sys.argv[1]
  if mode!='worker':
   binding=DELIVERY['case']['inputs'];raw=bound_input(binding['path'],8388608,binding['sha256']);retained=json.loads(raw,object_pairs_hook=unique)
   require(encoded(retained)==raw,'CANONICAL_RETAINED_BOOTSTRAP_INPUT_REQUIRED')
-  python=retained['review']['authorityInputs']['executables']['python'];bound_input(python['path'],67108864,python['sha256'],executable=True)
+  python=retained['review']['authorityInputs']['executables']['python'];bound_input(python['path'],67108864,None,executable=True) # root custody; system updates are legitimate
   if os.path.realpath(sys.executable)!=python['path']:
    os.execve(python['path'],[python['path'],'-I','-B','-S',os.path.abspath(__file__),*sys.argv[1:]],{'PATH':'/usr/bin:/bin','LC_ALL':'C','OPENSSL_CONF':'/dev/null'})
  if mode!='worker':

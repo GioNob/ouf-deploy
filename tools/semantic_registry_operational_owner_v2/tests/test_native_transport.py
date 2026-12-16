@@ -56,7 +56,7 @@ class NativeOwner(unittest.TestCase):
             '-subj','/CN=iam.fixture.test','-addext','subjectAltName=DNS:iam.fixture.test',
             '-addext','basicConstraints=critical,CA:TRUE','-keyout',str(tls_key),'-out',str(self.ca))
         self.ca.chmod(0o600);tls_key.chmod(0o600)
-        self.calls=[];self.tokens={};self.reject=False;self.reply=None;self.sequence=0;fixture=self
+        self.calls=[];self.tokens={};self.reject=False;self.reply=None;self.accepted=None;self.sequence=0;fixture=self
         class Handler(BaseHTTPRequestHandler):
             def log_message(self,*_):pass
             def do_GET(self):self.reply(None)
@@ -64,8 +64,9 @@ class NativeOwner(unittest.TestCase):
             def reply(self,fields):
                 fixture.calls.append((self.path,fields))
                 p=fixture.profile
-                if fixture.reply and self.path.endswith('/token'):
-                    code,headers=fixture.reply;self.send_response(code)
+                wrong=fixture.accepted and fields and fields.get('client_secret')!=[fixture.accepted]
+                if (fixture.reply or wrong) and self.path.endswith('/token'):
+                    code,headers=fixture.reply or (401,{});self.send_response(code)
                     for name,value in headers.items():self.send_header(name,value)
                     self.send_header('Content-Length','0');self.end_headers();return
                 if self.path.endswith('/.well-known/openid-configuration'):
@@ -224,6 +225,42 @@ finally:ledger.close()
         self.assertNotEqual(first['tokenHash'],second['tokenHash'])
         self.assertNotEqual(first['attemptId'],second['attemptId'])
         self.assertEqual(sum(p.endswith('/token') for p,_ in self.calls),2)
+
+    def reinstall(self):
+        """Same installation, signed again after changing self.config."""
+        self.write(self.config_path,core.encoded(self.config));self.config_hash=self.binding(self.config_path)['sha256']
+        self.receipt['configurationHash']=self.config_hash;self.write(self.install/'installed.json',core.encoded(self.receipt))
+        self.sign_receipt()
+        self.write(self.ledger/'state.json',core.encoded(core.initial(self.config_hash,'e'*64,321,self.policy,'fixture-current-boot',self.clock()[1:])))
+
+    def test_system_update_of_python_or_openssl_never_stops_the_renewal(self):
+        program=self.write(self.root/'openssl',self.openssl.read_bytes(),0o755)
+        self.config['sources'][0]['sha256']='0'*64                    # Python as it was at installation
+        self.config['verification']['openssl']=dict(path=str(program),sha256='0'*64,version='3.0.1')
+        self.reinstall();owner,ledger=self.opened()
+        with owner.invocation(),ledger.invocation():
+            worker=self.worker(owner,ledger);worker.start();self.assertEqual(worker.step()['state'],'OPERATIONAL')
+            # Updated while running: this process ends, the next one goes on.
+            update=self.write(self.root/'openssl.new',program.read_bytes()+b'\0',0o755);os.replace(update,program)
+            with self.assertRaises(Exception) as caught:worker.step()
+            self.assertEqual(str(caught.exception),'AUTHENTICATION_EXECUTABLE_DRIFT')
+        ledger.close();owner,ledger=self.opened()
+        with owner.invocation(),ledger.invocation():
+            worker=self.worker(owner,ledger);worker.start();self.assertEqual(worker.step()['state'],'OPERATIONAL')
+        for change in(lambda:program.chmod(0o775),lambda:(program.chmod(0o755),os.chown(program,10001,0))):
+            change()
+            with self.assertRaisesRegex(core.Denied,'CUSTODIED_OPERATIONAL_INPUT_REQUIRED'):self.opened()
+
+    def test_rotated_credential_is_read_again_without_a_new_installation(self):
+        self.accepted='DISPOSABLE_FIXTURE_SECRET';owner,ledger=self.opened()
+        with owner.invocation(),ledger.invocation():
+            native=adapter.NativeAdapter(owner,ledger,self.clock);native.grant_and_admit(time.monotonic()+10)
+            self.accepted='ROTATED_FIXTURE_SECRET'
+            with self.assertRaisesRegex(core.Rejected,'IAM_REFUSED_HTTP_401'):native.grant_and_admit(time.monotonic()+10)
+            os.replace(self.write(self.root/'rotated',b'ROTATED_FIXTURE_SECRET',0o400),self.secret)
+            native.grant_and_admit(time.monotonic()+10)
+            self.secret.chmod(0o440)
+            with self.assertRaises(core.Denied):native.guard()
 
     def test_failed_online_admission_never_publishes_and_recovers_after_restart(self):
         self.reject=True;owner,ledger=self.opened()

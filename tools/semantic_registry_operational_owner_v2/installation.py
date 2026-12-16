@@ -227,7 +227,7 @@ class SignedInstallation:
             'FRESH_EXACT_FINITE_OPERATIONAL_INSTALLATION_MANDATE_REQUIRED')
         ctx=self.review['verification']['context']
         require(self.verifier.policy_binding==self.review['verification']['trustPolicy']
-                and self.verifier.openssl_binding==self.review['verification']['openssl'],
+                and self.verifier.openssl_binding['path']==self.review['verification']['openssl']['path'],
                 'REVIEWED_OPERATIONAL_INSTALLATION_VERIFIER_REQUIRED')
         for role,issuer in (('DEPLOYMENT_INTENT','intentIssuerRef'),('FINAL_DEPLOYMENT_APPROVAL','approvalIssuerRef')):
             require(self.verifier(self.raw,role,ctx[issuer],ctx['installationRef'],ctx['entityRef']) is True,
@@ -518,12 +518,11 @@ def source_custody(review):
                 'SEALED_EXECUTED_OPERATIONAL_INSTALLATION_SOURCE_REQUIRED')
     require(str(Path(sys.executable).resolve(strict=True))==review['executables']['python']['path'],
             'REVIEWED_OPERATIONAL_INSTALLATION_INTERPRETER_REQUIRED')
+    # Both refuse anything not owned by root or writable by others. Their hashes
+    # are not compared: a system update between two actions is legitimate.
     for value in review['executables'].values():
-        require(executable(value['path'])=={k:value[k] for k in('path','sha256')},
-                'OPERATIONAL_INSTALLATION_EXECUTABLE_CHANGED')
-    library=stdlib_binding()
-    require(digest(library)==review['stdlibHash'] and len(library['fileHashes'])==review['stdlibFileCount'],
-            'OPERATIONAL_INSTALLATION_STDLIB_CHANGED')
+        require(executable(value['path'])['path']==value['path'],'OPERATIONAL_INSTALLATION_EXECUTABLE_CHANGED')
+    stdlib_binding()
     protected_file(review['capsuleSource']['path'],2097152,expected=review['capsuleSource']['sha256'],modes=(0o400,0o600))
 
 
@@ -552,11 +551,10 @@ def rebuild_review(review):
 
 
 def load_installation_authority(review, review_path):
-    from tools.semantic_provider_deployment_authentication import DetachedAuthenticator
-    root=Path(review_path).parent;v=review['verification']
-    verifier=DetachedAuthenticator(v['trustPolicy'],str(root/'authority'),v['openssl'])
+    from .guard import protected_file,authenticator
+    root=Path(review_path).parent
+    verifier=authenticator(review['verification'],root/'authority')
     raw=(root/'authority'/'authority.json')
-    from .guard import protected_file
     authority_raw=protected_file(raw,131072,modes=(0o600,))
     receipt=read_object(root/'authority'/'issued.json')
     human={'path':str(root/'authority'/'human.json'),'sha256':receipt['humanHash']}

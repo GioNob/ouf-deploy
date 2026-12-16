@@ -10,6 +10,7 @@ import importlib
 import json
 import os
 from pathlib import Path
+import sys
 import time
 import unittest
 
@@ -256,6 +257,38 @@ class Upgrade(unittest.TestCase):
                 review, _, result = self.install(self.review(attempt=attempt))
                 self.assertEqual(result['retainedCumulativeAttempts'], 330)
                 upgrade.rollback_apply(review, core.digest(upgrade.rollback_plan(review)), runner=self.manager)
+
+    def test_approval_is_the_exact_hash_and_nothing_is_asked_on_a_terminal(self):
+        from unittest import mock
+        f = self.f
+        review = self.review()
+        root = f.root / 'review-upgrade'
+        root.mkdir(mode=0o700)
+        path = f.write(root / 'review.json', core.encoded(review))
+        delivery = {'sourceManifest': f.config['sourceManifest']}
+        key = f.binding(f.signing_key)
+        profile = {'keyBindings': {'installer': key, 'attestor': key},
+                   'keyRefs': {'installer': 'fixture-installer-key', 'attestor': 'fixture-attestor-key'}}
+        # Importable only inside the sealed capsule; it names the site's own files.
+        metadata = type(sys)('postboot_authority')
+        metadata.authority_metadata = lambda _: (profile, json.loads(f.trust.read_bytes()))
+        act = lambda action, sha: upgrade.operator(delivery, [action, str(path), sha], '/unused')
+        with mock.patch.dict(sys.modules, {'tools.semantic_registry_recovery_execution.postboot_authority': metadata}), \
+                mock.patch.object(installation, 'source_custody', lambda _: None), \
+                mock.patch.object(upgrade, 'unit_state', lambda *_: {'ActiveState': 'active'}):
+            with self.assertRaisesRegex(core.Denied, 'APPROVED_HASH_IS_NOT_THE_PREPARED_REVIEW'):
+                act('upgrade-issue', '0' * 64)
+            before = sorted(str(p) for p in f.root.rglob('*'))
+            self.assertEqual(act('upgrade-preflight', core.digest(review))['status'], 'UPGRADE_PREFLIGHT_PASSED')
+            self.assertEqual(sorted(str(p) for p in f.root.rglob('*')), before)
+            with mock.patch.object(upgrade.time, 'time', lambda: json.loads(f.trust.read_bytes())['keys'][0]['expiresAt'] - 600):
+                with self.assertRaisesRegex(core.Denied, 'SIGNING_MANDATE_EXPIRES_TOO_SOON'):
+                    act('upgrade-preflight', core.digest(review))
+            self.assertTrue(act('upgrade-issue', core.digest(review))['installationAuthorityIssued'])
+            authority = installation.load_installation_authority(review, str(path))
+            self.assertTrue(authority.check())
+            with self.assertRaisesRegex(core.Denied, 'UPGRADE_ATTEMPT_ALREADY_USED'):
+                act('upgrade-preflight', core.digest(review))
 
     def test_upgrade_of_an_already_upgraded_and_blocked_installation(self):
         first, _, _ = self.install()

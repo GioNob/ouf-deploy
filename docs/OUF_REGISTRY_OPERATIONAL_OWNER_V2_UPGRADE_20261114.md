@@ -24,7 +24,8 @@ La v1 tiene il **lock comune** dell'owner logico per tutta la vita del processo.
 | Azione | Effetti |
 |---|---|
 | `upgrade-prepare <attempt>` | sola lettura sulla v1; scrive la review privata (`semantic-registry-operational-upgrade-review-…/review.json`) |
-| `upgrade-issue <review> <sha>` | approvazione da TTY dell'hash esatto; firme `DEPLOYMENT_INTENT` e `FINAL_DEPLOYMENT_APPROVAL` dell'installer; finestra HUMAN di 900 s |
+| `upgrade-preflight <review> <sha>` | sola lettura: deriva, custodia, chiavi e loro scadenza, tentativo mai usato |
+| `upgrade-issue <review> <sha>` | l'hash passato come argomento è l'approvazione e deve essere quello della review preparata; ripete il preflight; firme `DEPLOYMENT_INTENT` e `FINAL_DEPLOYMENT_APPROVAL` dell'installer; finestra HUMAN di 900 s |
 | `upgrade-install <review> <sha>` | una volta per tentativo (claim): root v2, **stop v1**, contatore letto sotto i lock, ledger v2, ricevuta v2 firmata dall'attestor, CAS dei fence |
 | `upgrade-start <review> <sha>` | `disable --now` v1, `daemon-reload`, `enable --now` v2; attesa della prima pubblicazione |
 | `upgrade-rollback <review> <sha> [planSha]` | plan, poi apply: ripristino della v1 finché la v2 non ha pubblicato |
@@ -80,17 +81,21 @@ La v1 riparte con il suo ledger intatto. Un nuovo tentativo usa `attempt` + 1, c
 Il rinnovo si ferma dallo stop della v1 fino alla prima pubblicazione della v2, cioè per la durata di install più start. Il token già pubblicato resta valido fino alla sua scadenza.
 
 ## Runbook `ops/vps/registry-owner-upgrade.sh`
-1. Verifica `python3.13`.
-2. Scarica, a un commit fissato, il builder v2, il cui hash è fissato. Scarica anche la release di dipendenza, che il builder verifica per hash, e gli 11 sorgenti.
-3. Costruisce la capsula in modo deterministico e la accetta solo se il suo sha256 è `K`.
-4. Esegue l'azione richiesta.
+1. Scarica, a un commit fissato, il builder v2, il cui hash è fissato. Scarica anche la release di dipendenza, che il builder verifica per hash, e gli 11 sorgenti.
+2. Costruisce la capsula in modo deterministico e la accetta solo se il suo sha256 è `K`.
+3. Esegue l'azione richiesta.
 
 Gli argomenti vengono ripuliti dai CR e validati prima di qualsiasi effetto.
 
-Sequenza della cerimonia, entro metà dicembre 2026:
+Sequenza, con l'hash stampato da `prepare`:
 ```
-prepare 1 → issue <review> <sha> → install <review> <sha> → start <review> <sha>
+bash registry-owner-upgrade.sh prepare <attempt>
+bash registry-owner-upgrade.sh apply <review> <sha>
 ```
+`apply` esegue preflight, issue, install e start di seguito, senza domande: la finestra firmata dura 900 secondi. Se il preflight rifiuta, il tentativo non è consumato.
+
+## Scadenza delle chiavi di firma
+Issue, install e start leggono la finestra delle chiavi nella policy di fiducia originale, non nel registro dei mandati. Dopo la sua scadenza nessuna nuova installazione è possibile; il servizio già installato continua, perché la sua ricevuta vale se la chiave era valida ad `attestedAt`.
 
 ## Test
 `test_native_upgrade.py` usa un'installazione v1 sintetica ma reale (firme Ed25519, guard v1 e v2, ledger e fence reali) e simula solo `systemctl`. Copre:

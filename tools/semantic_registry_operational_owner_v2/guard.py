@@ -10,7 +10,9 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import stat
+import subprocess
 import sys
 from .core import require, encoded, digest
 from .store import identity, file_identity
@@ -57,6 +59,32 @@ def private_json(path, expected=None):
     return value
 
 
+def system_program(path):
+    """A program of the operating system as it is NOW: root's, writable by root only.
+
+    Its hash is an observation, never a pin. Whoever can replace it is already
+    root, and a normal security update must not stop the owner (D-155).
+    """
+    raw=protected_file(path,67108864,modes=(0o755,0o555))
+    return {'path':str(path),'sha256':hashlib.sha256(raw).hexdigest()}
+
+
+def authenticator(verification, signature_directory):
+    """The unchanged sealed verifier, bound to the OpenSSL observed now.
+
+    It still refuses a program that changes while in use: an update during the
+    life of the process ends it, and the next start observes the new program.
+    """
+    from tools.semantic_provider_deployment_authentication import DetachedAuthenticator
+    program=system_program(verification['openssl']['path'])
+    result=subprocess.run([program['path'],'version'],stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,timeout=5,env={'PATH':'/usr/bin:/bin','LC_ALL':'C','OPENSSL_CONF':'/dev/null'})
+    version=re.match(rb'OpenSSL ([0-9]+[.][0-9]+[.][0-9]+[a-z]?)\b',result.stdout)
+    require(result.returncode==0 and version is not None,'SYSTEM_OPENSSL_VERSION_UNPROVEN')
+    return DetachedAuthenticator(verification['trustPolicy'],str(signature_directory),
+                                 dict(program,version=version.group(1).decode('ascii')))
+
+
 class InstalledGuard:
     """The process manager pins configurationHash in its protected command line.
 
@@ -74,12 +102,11 @@ class InstalledGuard:
                 and c['schema']=='ouf.registry-operational-token-configuration.v1'
                 and c['priorControlledAttempts']==321, 'EXACT_INSTALLED_OPERATIONAL_CONFIGURATION_REQUIRED')
         self.fd=None;self.pid=None;self.prior=None
-        from tools.semantic_provider_deployment_authentication import DetachedAuthenticator
         v=c['verification']
         require(type(v) is dict and set(v)=={'trustPolicy','openssl','context','mandateLedgerRoot'}
                 and type(v['mandateLedgerRoot']) is str and v['mandateLedgerRoot'].startswith('/'),
                 'PUBLIC_INSTALLATION_VERIFICATION_PROFILE_REQUIRED')
-        self.verifier=DetachedAuthenticator(v['trustPolicy'],str(self.path.parent/'receipt-signatures'),v['openssl'])
+        self.verifier=authenticator(v,self.path.parent/'receipt-signatures')
         self.metadata_guard()
 
     def metadata_guard(self):
@@ -121,13 +148,17 @@ class InstalledGuard:
         for source in c['sources']:
             require(type(source) is dict and set(source)=={'path','sha256','maximumBytes'},'EXACT_OPERATIONAL_SOURCE_BINDING_REQUIRED')
             require(type(source['maximumBytes']) is int and 1<=source['maximumBytes']<=67108864,'BOUNDED_OPERATIONAL_SOURCE_REQUIRED')
-            protected_file(source['path'],source['maximumBytes'],expected=source['sha256'],modes=(0o400,0o600,0o644,0o755))
+            own=Path(c['destinations']['installationRoot']) in Path(source['path']).parents
+            # Our files are pinned; system programs only have to be root's.
+            if own:protected_file(source['path'],source['maximumBytes'],expected=source['sha256'],modes=(0o400,0o600,0o644,0o755))
+            else:protected_file(source['path'],source['maximumBytes'],modes=(0o755,0o555))
         owner=c['ownerInputs'];credential=Path(owner['credentialPath'])
         from tools.semantic_policy_token_owner.producer import protected_directory
         with protected_directory(credential.parent) as parent:
             info=os.stat(credential.name,dir_fd=parent,follow_symlinks=False)
-            observed=[info.st_dev,info.st_ino,info.st_uid,info.st_gid,info.st_mode,info.st_nlink,info.st_size,info.st_mtime_ns,info.st_ctime_ns]
-            require(observed==owner['credentialMetadata'] and info.st_uid==info.st_gid==0
+            # A rotated credential is another file in the same root-only place;
+            # it is read again at every attempt. Only its custody is required.
+            require(info.st_uid==info.st_gid==0 and info.st_nlink==1
                     and stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode)==0o400,
                     'EXISTING_SERVICE_CREDENTIAL_CUSTODY_CHANGED')
         binding=owner['binding']

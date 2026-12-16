@@ -47,6 +47,9 @@ Nessuno stato richiede una persona. La tabella è una sola, `TRANSITIONS` in `co
 - **Token precedente**: resta al suo posto fino alla scadenza. Un token sostituito da altri non si adotta: se ne pubblica uno nuovo.
 - **Orologio**: le attese seguono l'orologio monotòno. Un salto dell'ora civile porta a un rinnovo immediato.
 - **Custodia e revoca** (installazione, fence, mandati, credenziale, proprietà dei file): nessuna richiesta e nessuna scrittura. Il processo termina con codice 75 e systemd lo riavvia ogni 15 secondi, senza limite (`Restart=always`, `StartLimitIntervalSec=0`). Riparte quando la condizione è risolta o l'autorizzazione torna.
+- **Programmi di sistema** (Python, OpenSSL): devono essere di root e non scrivibili da altri. L'impronta non è più fissa: un aggiornamento di sicurezza non ferma il rinnovo. OpenSSL si osserva a ogni avvio; se cambia mentre il processo gira, il processo termina e riparte da solo. Capsula, configurazione, ricevuta e CA restano fissate per impronta.
+- **Rotazione della credenziale**: basta sostituire il file nella stessa directory, con root e modo 0400. È riletto a ogni tentativo.
+- **Nuovo indirizzo dell'IAM**: l'indirizzo è firmato nella configurazione e nel filtro di rete dell'unità, quindi richiede una nuova installazione. Nel frattempo lo stato è `TEMPORARY_WAIT`, motivo `IAM_UNREACHABLE`: da qui non si distingue da un IAM spento.
 - **Registro danneggiato o mancante**: messo da parte in `state-damaged.json` e ricostruito dall'installazione firmata; il contatore riparte da quello della ricevuta.
 - **Limite**: 120 richieste l'ora nelle nuove installazioni, per non trasformare un guasto lungo in una pausa.
 
