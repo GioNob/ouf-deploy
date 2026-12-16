@@ -85,32 +85,41 @@ def release_journal(row):
     return path(module["journal"]) if module.get("container") == row["name"] else None
 
 
-def open_release():
-    """Name a client whose release is under way, awaits a review or was interrupted."""
-    for row in CLIENTS:
-        if row["journal"] and (row["journal"] / (row["label"] + ".lock")).exists():
-            return row["label"]
-    return None
+def open_release(row):
+    """A release of this client is under way, awaits a review or was interrupted."""
+    return bool(row.get("journal")) and (row["journal"] / (row["label"] + ".lock")).exists()
 
 
-def released_image(row, cid):
-    """Image approved for this exact container by the release that left it in service."""
-    journal = row["journal"]
-    if not journal.exists():
-        return None
-    secure_directory(journal)
-    for name in ("receipt.json", "return-receipt.json"):
-        for file in journal.glob("*/" + name):
-            receipt = json.loads(file.read_bytes())
-            installed = receipt.get("status") == "READY" and receipt.get("successorCid") == cid
-            if not installed and receipt.get("restoredCid") != cid:
-                continue
-            plan = json.loads((file.parent / "plan.json").read_bytes())
-            # The directory is named by the digest of the approved plan.
-            stamp = hashlib.sha256(json.dumps(plan, sort_keys=True, separators=(",", ":")).encode())
-            need(stamp.hexdigest() == file.parent.name == receipt.get("planSha256")
-                 and plan["module"] == row["label"], "RELEASE_RECEIPT_DRIFT_" + row["label"])
-            return plan["ci"]["imageId"] if installed else plan["oldImage"]
+def release_plan(row, stamp):
+    """The approved plan, authenticated by the digest that names its directory."""
+    plan = json.loads((row["journal"] / matches(stamp, HEX) / "plan.json").read_bytes())
+    raw = json.dumps(plan, sort_keys=True, separators=(",", ":")).encode()
+    need(hashlib.sha256(raw).hexdigest() == stamp and plan["module"] == row["label"],
+         "RELEASE_RECEIPT_DRIFT_" + row["label"])
+    return plan
+
+
+def verified_image(row, cid):
+    """Image approved for this exact container, or None. The profile only covers the time before releases."""
+    journal, opened = row["journal"], open_release(row)
+    if journal.exists():
+        secure_directory(journal)
+        for name in ("receipt.json", "return-receipt.json"):
+            for file in journal.glob("*/" + name):
+                receipt = json.loads(file.read_bytes())
+                installed = receipt.get("status") == "READY" and receipt.get("successorCid") == cid
+                if installed or receipt.get("restoredCid") == cid:
+                    need(receipt.get("planSha256") == file.parent.name, "RELEASE_RECEIPT_DRIFT_" + row["label"])
+                    plan = release_plan(row, file.parent.name)
+                    return plan["ci"]["imageId"] if installed else plan["oldImage"]
+    if not opened:
+        return row["image"]
+    # An open release vouches for the predecessor it will retain, never for its candidate.
+    owner = journal / (row["label"] + ".lock") / "owner.json"
+    if owner.exists():
+        plan = release_plan(row, json.loads(owner.read_bytes())["planSha256"])
+        if plan["oldCid"] == cid:
+            return plan["oldImage"]
     return None
 
 
@@ -171,9 +180,8 @@ def inspect(row, running=True, deadline=None):
                     row["name"], deadline=deadline)
     cid, image, user, pid, active, mounts, networks, env, actual = json.loads(result.stdout)
     uid = row["uid"]
-    if "cid" not in row and image != row["image"] and row.get("journal"):
-        # The profile names the image of its preparation. Later ones come from verified releases.
-        need(released_image(row, cid) == image, "CONTAINER_NOT_FROM_VERIFIED_RELEASE_" + label)
+    if "cid" not in row and row.get("journal"):
+        need(verified_image(row, cid) == image, "CONTAINER_NOT_FROM_VERIFIED_RELEASE_" + label)
         row["image"] = image
     need(HEX.fullmatch(cid) and cid == row.get("cid", cid)
          and (image, user, actual) == (row["image"], f"{uid}:{uid}", "/" + row["name"]),
@@ -195,11 +203,9 @@ def inspect(row, running=True, deadline=None):
     return pid, networks.get(NETWORK) or {}, dict(v.split("=", 1) for v in env or [])
 
 
-def bind_containers(running=True):
-    rows = (SERVER, *CLIENTS)
-    for row in rows:
-        inspect(row, running=running)
-    return {row["label"]: row["cid"] for row in rows}
+def touched(state):
+    """Clients that this rotation may probe and, when their truststore changes, restart."""
+    return [row for row in CLIENTS if row["label"] in state["clients"]]
 
 
 def mounted(pid, destination, source):

@@ -87,7 +87,8 @@ class RenewalTest(unittest.TestCase):
         self.pending = self.work / "pending.json"
         self.site = Mock()
         self.site.configure.return_value = "profile"
-        self.site.bind_containers.return_value = {"seaweedfs": "id"}
+        self.site.SERVER = dict(label="seaweedfs", cid="id")
+        self.site.CLIENTS, self.site.touched.return_value = [], []
         self.site.LEAF_THRESHOLD, self.site.CA_THRESHOLD = 10, 60
         self.site.WORK = self.site.A2 = self.work
         self.report = Mock()
@@ -128,7 +129,7 @@ class RenewalTest(unittest.TestCase):
         state = {"previous": main.metadata(*selected), "next": {"leafSha256": "other"}}
         marker = Mock()
 
-        def mutate(_ctx, window, files, backup):
+        def mutate(_ctx, window, files, backup, _expired):
             self.assertEqual(files, state)
             self.assertEqual(backup, window / "backup")
             self.assertEqual(marker.call_args.args,
@@ -153,7 +154,7 @@ class RenewalTest(unittest.TestCase):
             self.assertEqual(self.run_cycle(), window)
             main.served.assert_not_called()
             main.restore.assert_called_once_with(self.report, window, state, window / "backup")
-            self.site.bind_containers.assert_called_once_with(running=False)
+            self.site.inspect.assert_called_once_with(self.site.SERVER, running=False)
         self.assertEqual((self.result["status"], self.result["served"]), ("RITORNO", state["previous"]))
 
     def test_terminal_receipt_finishes_marker_cleanup_without_second_rotation(self):
@@ -173,8 +174,8 @@ class RenewalTest(unittest.TestCase):
         leaf.write_bytes(b"file")
         date = Mock(side_effect=[(NOW, NOW + timedelta(days=4)), (NOW, NOW + timedelta(days=100))])
         with patch.multiple(site, create=True, TARGETS={"ca.pem": (ca, 1), "server.pem": (leaf, 1)},
-                            CLIENTS=[{}]), \
-                patch.multiple(probes, route=Mock(return_value=(123, "peer", {})),
+                            SERVER={}), \
+                patch.multiple(probes, inspect=Mock(return_value=(123, {"IPAddress": "192.0.2.1"}, {})),
                                peer_certificate=Mock(return_value=b"wire"), dates=date,
                                fingerprint=Mock(return_value="a" * 64)):
             self.assertEqual(probes.served(), observation(4, 100))

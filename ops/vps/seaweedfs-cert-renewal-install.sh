@@ -53,7 +53,6 @@ from main import CONFIG
 
 verify_probe(code)
 site.configure(CONFIG)
-site.inspect(site.CLIENTS[0])
 PY
 for target in "$dest" "${units[@]/#/$unit_dir/}"; do
     if [[ -L "$target" ]]; then

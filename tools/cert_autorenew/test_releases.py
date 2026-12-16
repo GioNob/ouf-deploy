@@ -2,6 +2,8 @@
 import hashlib
 import json
 import os
+import shutil
+import subprocess
 import unittest
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
@@ -10,8 +12,10 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import certs
 import change
 import main
+import probes
 import site_profile as site
 import stores
 from common import Held
@@ -43,7 +47,10 @@ def rolled_back(cid):
     return {"status": "ROLLED_BACK", "restoredCid": cid}
 
 
-class ReleasedIdentityTest(unittest.TestCase):
+OPENSSL = shutil.which("openssl")
+
+
+class SiteTest(unittest.TestCase):
     def setUp(self):
         work = TemporaryDirectory()
         self.addCleanup(work.cleanup)
@@ -61,35 +68,46 @@ class ReleasedIdentityTest(unittest.TestCase):
             secure_directory=Mock(), WORK=Path("/private/work"),
             TARGETS={"issuer.key": (Path("/private/issuer/key"), 0)}))
 
-    def deploy(self, name, cid, image):
-        self.live[name] = cid, image
+    def deploy(self, name, cid, image, running=True):
+        self.live[name] = cid, image, running
+
+    def bound(self):
+        site.inspect(site.CLIENTS[0])
+        return site.CLIENTS[0]["cid"]
+
+    def open_release(self, root):
+        lock = self.journal / "onboarding.lock"
+        lock.mkdir()
+        (lock / "owner.json").write_text(json.dumps({"planSha256": root.name}))
 
     def docker(self, _label, *args, **_):
-        cid, image = self.live[args[-1]]
+        cid, image, running = self.live[args[-1]]
         row = next(row for row in (site.SERVER, *site.CLIENTS) if row["name"] == args[-1])
         mount = dict(Destination=row["destination"], Type="bind", RW=False, Source=row["source"])
         return SimpleNamespace(stdout=json.dumps(
-            [cid, image, f"{row['uid']}:{row['uid']}", 10, True, [mount], {"stage": {}}, [],
+            [cid, image, f"{row['uid']}:{row['uid']}", 10 if running else 0, running, [mount], {"stage": {}}, [],
              "/" + row["name"]]).encode())
 
+
+class ReleasedIdentityTest(SiteTest):
     def test_new_release_is_accepted_without_touching_the_profile(self):
         release(self.journal, (OLD_CID, PINNED), (NEW_CID, RELEASED), ready(NEW_CID))
         release(self.journal, (NEW_CID, RELEASED), (NEXT_CID, NEXT), ready(NEXT_CID))
         self.deploy("onboarding", NEXT_CID, NEXT)
-        self.assertEqual(site.bind_containers()["onboarding"], NEXT_CID)
+        self.assertEqual(self.bound(), NEXT_CID)
         self.assertEqual(site.CLIENTS[0]["image"], NEXT)
-        self.assertEqual(site.bind_containers()["onboarding"], NEXT_CID)
+        self.assertEqual(self.bound(), NEXT_CID)
 
     def test_return_to_the_previous_release_is_accepted(self):
         release(self.journal, (NEW_CID, RELEASED), (NEXT_CID, NEXT), ready(NEXT_CID), rolled_back(NEW_CID))
         self.deploy("onboarding", NEW_CID, RELEASED)
-        self.assertEqual(site.bind_containers()["onboarding"], NEW_CID)
+        self.assertEqual(self.bound(), NEW_CID)
 
     def test_predecessor_restored_by_a_failed_release_is_accepted(self):
         release(self.journal, (NEW_CID, RELEASED), (NEXT_CID, NEXT),
                 {"status": "HELD", "rollback": "ROLLED_BACK", "restoredCid": NEW_CID})
         self.deploy("onboarding", NEW_CID, RELEASED)
-        self.assertEqual(site.bind_containers()["onboarding"], NEW_CID)
+        self.assertEqual(self.bound(), NEW_CID)
 
     def test_unverified_images_are_refused(self):
         root = release(self.journal, (OLD_CID, PINNED), (NEW_CID, RELEASED), ready(NEW_CID))
@@ -101,22 +119,22 @@ class ReleasedIdentityTest(unittest.TestCase):
                 site.CLIENTS[0].pop("cid", None)
                 self.deploy("onboarding", cid, image)
                 with self.assertRaisesRegex(Held, "CONTAINER_NOT_FROM_VERIFIED_RELEASE_onboarding"):
-                    site.bind_containers()
+                    self.bound()
         plan = json.loads((root / "plan.json").read_text())
         plan["ci"]["imageId"] = NEXT
         (root / "plan.json").write_text(json.dumps(plan))
         with self.assertRaisesRegex(Held, "RELEASE_RECEIPT_DRIFT_onboarding"):
-            site.bind_containers()
+            self.bound()
 
     def test_server_and_bound_containers_keep_their_identity(self):
         release(self.journal, (OLD_CID, PINNED), (NEW_CID, RELEASED), ready(NEW_CID))
-        site.bind_containers()
+        self.bound()
         self.deploy("onboarding", NEW_CID, RELEASED)
         with self.assertRaisesRegex(Held, "CONTAINER_ID_IMAGE_OR_USER_onboarding"):
-            site.bind_containers()
+            self.bound()
         self.deploy("storage", NEW_CID, RELEASED)
         with self.assertRaisesRegex(Held, "CONTAINER_ID_IMAGE_OR_USER_seaweedfs"):
-            site.bind_containers()
+            site.inspect(site.SERVER)
 
     def test_truststore_follows_the_anchors_of_the_released_image(self):
         row = dict(site.CLIENTS[0], image=RELEASED, keytool="/jre/keytool", cacerts="/jre/cacerts")
@@ -136,80 +154,171 @@ class ReleasedIdentityTest(unittest.TestCase):
             self.assertEqual(stores.build(work, row, work / "old.pem"), 4)
 
 
-class CycleTest(unittest.TestCase):
+class ClientStateTest(SiteTest):
+    """Every row of the state table, through a whole cycle with the real identity checks."""
+
     def setUp(self):
-        work = TemporaryDirectory()
-        self.addCleanup(work.cleanup)
-        self.work = Path(work.name).resolve()
-        self.pending = self.work / "pending.json"
-        self.site = Mock(LEAF_THRESHOLD=10, CA_THRESHOLD=60, WORK=self.work)
-        self.site.bind_containers.return_value = {}
-        self.idle = Mock(return_value=nullcontext())
+        super().setUp()
+        self.java = {OLD_CID, NEW_CID, "5" * 64}
+        self.failing = set()
         self.ctx, self.result = main.Report(), {}
-        self.enterContext(patch.multiple(main, site=self.site, utc_now=lambda: NOW,
-                                         releases_idle=self.idle, preflight=Mock(return_value={}),
-                                         prepare=Mock(), backups=Mock(), change=Mock(), restore=Mock(),
-                                         private_dir=Mock(), served=Mock(), atomic_json=Mock()))
+        self.pending = self.journal / "pending.json"
+        self.enterContext(patch.multiple(
+            site, create=True, A2=self.journal / "absent", WORK=self.journal, LEAF_THRESHOLD=10,
+            CA_THRESHOLD=60, configure=Mock(return_value="profile")))
+        self.enterContext(patch.object(probes, "java_pids", lambda row: [b"10"] if row["cid"] in self.java else []))
+        self.change = Mock(return_value=("CHANGED", None))
+        self.enterContext(patch.multiple(
+            main, utc_now=lambda: NOW, prepare=self.prepare, backups=Mock(), change=self.change,
+            preflight=self.preflight, restore=Mock(return_value=None), private_dir=Mock(), file=lambda path: path))
+
+    def preflight(self, _ctx, observed, clients, _expired):
+        labels = [row["label"] for row in clients if row["label"] not in self.failing]
+        return {"new": {}, "next": {"leafSha256": "next"}, "previous": main.metadata(*observed), "clients": labels}
+
+    def prepare(self, _ctx, _window, state, renew_ca):
+        state["new"] = {"server.pem": [1], **({"onboarding.p12": [1], "udp.p12": [1]} if renew_ca else {})}
 
     def cycle(self, leaf, ca=200, check=False):
         observed = "a" * 64, NOW + timedelta(days=leaf), NOW + timedelta(days=ca)
-        main.served.return_value = observed
-        with patch.object(main, "on_disk", return_value=observed):
-            return main.run_cycle(self.ctx, self.result, Path("site.json"), self.pending, None, check)
+        for row in site.CLIENTS:
+            row.pop("cid", None)
+        self.change.reset_mock()
+        self.pending.unlink(missing_ok=True)
+        with patch.multiple(main, on_disk=lambda: observed, served=lambda _expired: observed,
+                            atomic_json=lambda path, data, _mode: path.write_text(json.dumps(data))):
+            main.run_cycle(self.ctx, self.result, Path("site.json"), self.pending, None, check)
+        return self.change.call_args.args[2] if self.change.called else None
 
-    def test_release_lock_is_held_only_to_rotate_and_open_release_yields_until_urgent(self):
-        for leaf, hold, urgent in ((11, False, False), (10, True, False), (5, True, True)):
-            with self.subTest(leaf=leaf):
-                main.change.return_value = "CHANGED", None
-                main.preflight.return_value = {"next": {}}
-                self.cycle(leaf)
-                self.idle.assert_called_with(hold, urgent)
+    def gate(self, image=NEXT):
+        """A candidate waits at its gate for the approval of the migration."""
+        release(self.journal, (OLD_CID, PINNED), (NEW_CID, RELEASED), ready(NEW_CID))
+        self.open_release(release(self.journal, (NEW_CID, RELEASED), (NEXT_CID, image), None))
+        self.deploy("onboarding", NEXT_CID, image)
 
-    def test_installation_check_runs_inside_the_release_lock_without_waiting(self):
-        self.cycle(3, check=True)
-        self.idle.assert_not_called()
+    def suspended(self, image):
+        self.gate(image)
+        for days in (10, 5, 1, -1):
+            with self.subTest(days=days):
+                state = self.cycle(days, ca=30)
+                self.assertEqual((self.result["status"], self.result["caRenewed"]), ("RINNOVATO", False))
+                self.assertEqual((state["clients"], list(state["new"])), (["udp"], ["server.pem"]))
+                self.assertEqual(self.result["untouchedClients"], {"onboarding": "RELEASE_IN_PROGRESS_onboarding"})
+                self.assertNotIn("onboarding", json.loads(self.pending.read_text())["containers"])
+        with self.assertRaisesRegex(main.Waiting, "RELEASE_IN_PROGRESS_onboarding"):
+            self.cycle(11)
+
+    def test_suspended_client_is_left_alone_while_the_other_is_verified(self):
+        self.suspended(NEXT)
+
+    def test_unapproved_candidate_with_the_profile_image_is_suspended_too(self):
+        self.suspended(PINNED)
+
+    def test_stopped_or_unknown_client_is_reported_but_never_blocks_the_leaf(self):
+        for cid, image, running, code in (
+                (OLD_CID, PINNED, False, "CONTAINER_NOT_RUNNING_onboarding"),
+                (NEXT_CID, NEXT, True, "CONTAINER_NOT_FROM_VERIFIED_RELEASE_onboarding")):
+            with self.subTest(code=code):
+                self.deploy("onboarding", cid, image, running)
+                self.assertEqual(self.cycle(10)["clients"], ["udp"])
+                self.assertEqual(self.result["untouchedClients"], {"onboarding": code})
+                for ca in (200, 30):
+                    with self.assertRaisesRegex(Held, code) as caught:
+                        self.cycle(11, ca)
+                    self.assertNotIsInstance(caught.exception, main.Waiting)
+
+    def test_predecessor_of_an_open_release_is_probed_but_never_restarted(self):
+        self.open_release(release(self.journal, (OLD_CID, PINNED), (NEW_CID, RELEASED), None))
+        state = self.cycle(10, ca=30)
+        self.assertEqual((state["clients"], list(state["new"])), (["onboarding", "udp"], ["server.pem"]))
+        self.assertIsNone(self.cycle(11, ca=30))
+
+    def test_ca_renewal_needs_every_client_in_service(self):
+        self.assertIn("onboarding.p12", self.cycle(11, ca=30)["new"])
+        self.assertTrue(self.result["caRenewed"])
+        self.failing = {"onboarding"}
+        with self.assertRaisesRegex(Held, "PRE_CHANGE_PROBE_FAILED"):
+            self.cycle(11, ca=30)
+        state = self.cycle(10, ca=30)
+        self.assertEqual((state["clients"], list(state["new"])), (["udp"], ["server.pem"]))
+
+    def test_installation_check_requires_working_clients_and_never_waits_for_the_release_lock(self):
+        with patch.object(main, "releases_idle") as idle:
+            self.assertIsNone(self.cycle(3, check=True))
+            idle.assert_not_called()
         self.assertEqual(self.result["status"], "OK")
+        self.failing = {"udp"}
+        with self.assertRaisesRegex(Held, "PRE_CHANGE_PROBE_FAILED"):
+            self.cycle(3, check=True)
 
-    def test_expired_certificate_is_replaced_without_probing_it(self):
-        state = {"next": {}}
-        main.preflight.return_value = state
-        main.change.return_value = "CHANGED", None
-        self.cycle(-3)
-        main.served.assert_not_called()
-        self.assertTrue(main.preflight.call_args.args[-1])
-        self.assertEqual(self.result["status"], "RINNOVATO")
-
-    def test_interrupted_rotation_resumes_after_profile_and_containers_changed(self):
-        transaction = dict(runId="rotation-abcd1234", profileSha256="before", containers={"onboarding": OLD_CID},
-                           files={"previous": {"leafSha256": "old"}})
+    def recover(self, new, containers):
+        transaction = dict(runId="rotation-abcd1234", profileSha256="before", containers=containers,
+                           files={"new": new, "previous": {"leafSha256": "old"}, "clients": ["onboarding", "udp"]})
         self.pending.write_text(json.dumps(transaction))
-        main.restore.return_value = None
-        with patch.object(main, "file", lambda path: path):
-            window = main.run_cycle(self.ctx, self.result, Path("site.json"), self.pending, None, False)
-        self.assertEqual(window, self.work / "rotation-abcd1234")
-        self.idle.assert_called_once_with(True, True)
-        self.site.bind_containers.assert_called_once_with(running=False)
-        self.assertEqual(self.result["status"], "RITORNO")
+        for row in site.CLIENTS:
+            row.pop("cid", None)
+        main.restore.reset_mock()
+        window = main.run_cycle(self.ctx, self.result, Path("site.json"), self.pending, None, False)
+        self.assertEqual((window, self.result["status"]), (self.journal / "rotation-abcd1234", "RITORNO"))
+        return main.restore.call_args.args[2]["clients"]
+
+    def test_interrupted_rotation_touches_only_the_containers_that_it_recorded(self):
+        stores = {"onboarding.p12": [1], "udp.p12": [1]}
+        ours = {"seaweedfs": SERVER_CID, "onboarding": OLD_CID, "udp": "5" * 64}
+        self.java = {"5" * 64}  # onboarding is at the gate armed by the interrupted restart
+        self.assertEqual(self.recover(stores, ours), ["onboarding", "udp"])
+        self.assertEqual(self.recover({"server.pem": [1]}, ours), ["udp"])
+        self.deploy("storage", SERVER_CID, PINNED, running=False)
+        self.gate(PINNED)  # a later release put its candidate there: that gate is not ours
+        self.assertEqual(self.recover(stores, ours), ["udp"])
 
 
-class ExpiredPredecessorTest(unittest.TestCase):
-    def restore(self, days):
-        state = {"old": {"server.pem": [1]}, "new": {"server.pem": [2]},
+class ReturnTest(unittest.TestCase):
+    """What a return may restart, and which failures an expired predecessor excuses."""
+
+    def restore(self, days, new, startup=None, server=None, listening=True):
+        restarted = []
+
+        def restart(_ctx, row, evidence=None):
+            restarted.append(row["label"])
+            if evidence is None:
+                return server
+            if startup:
+                raise Held(startup)
+
+        state = {"old": {name: [1] for name in new}, "new": {name: [2] for name in new},
+                 "clients": ["onboarding", "udp"],
                  "previous": {"leafSha256": "old", "leafNotAfter": (NOW + timedelta(days=days)).isoformat()}}
+        rows = [dict(label=label) for label in ("seaweedfs", "onboarding", "udp")]
+        self.accept, self.listener = Mock(return_value=True), Mock(return_value=listening)
         with patch.multiple(change, verify_backup=Mock(), replace=Mock(), frame=Mock(return_value=[1]),
-                            target_mode=Mock(), restart=Mock(return_value="SEAWEEDFS_LISTENER_FAILED"),
-                            accept=Mock()), \
-                patch.object(site, "TARGETS", {"server.pem": (Path("live"), 1)}, create=True), \
-                patch.object(change, "datetime", Mock(now=lambda _tz: NOW, fromisoformat=datetime.fromisoformat)):
-            return change.restore(Mock(), Path("window"), state, Path("backup")), change.restart.call_args
+                            target_mode=Mock(), restart_container=restart, accept=self.accept,
+                            wait_listener=self.listener,
+                            datetime=Mock(now=lambda _tz: NOW, fromisoformat=datetime.fromisoformat)), \
+                patch.multiple(site, create=True, SERVER=rows[0], CLIENTS=rows[1:],
+                               TARGETS={name: (Path(name), 1) for name in new}):
+            return change.restore(Mock(), Path("window"), state, Path("backup")), restarted
 
-    def test_return_to_an_expired_certificate_frees_the_next_cycle(self):
-        failure, call = self.restore(-1)
-        self.assertIsNone(failure)
-        self.assertIsNone(call.kwargs["listener"])
-        failure, call = self.restore(1)
-        self.assertEqual(failure, "SEAWEEDFS_LISTENER_FAILED")
-        self.assertEqual(call.kwargs["listener"], (Path("backup/ca.pem"), "old"))
+    def test_leaf_return_restarts_only_the_storage(self):
+        self.assertEqual(self.restore(1, ["server.pem"]), (None, ["seaweedfs"]))
+        self.accept.assert_called_once()
+
+    def test_stopped_storage_keeps_the_return_open_even_after_expiry(self):
+        for days in (1, -1):
+            self.assertEqual(self.restore(days, ["server.pem"], server="DOCKER_RESTART_EXIT_1")[0],
+                             "SEAWEEDFS_RESTART_FAILED")
+            self.assertEqual(self.restore(days, ["server.pem"], listening=False)[0], "SEAWEEDFS_LISTENER_FAILED")
+            self.assertIs(self.listener.call_args.args[-1], days < 0)
+
+    def test_expiry_excuses_only_an_application_started_without_storage(self):
+        files = ["server.pem", "onboarding.p12", "udp.p12"]
+        for startup, days, closed in (("CLIENT_APPLICATION_STARTUP_DEADLINE", -1, True),
+                                      ("CLIENT_APPLICATION_STARTUP_DEADLINE", 1, False),
+                                      ("CLIENT_GATE_NOT_ARMED", -1, False)):
+            with self.subTest(startup=startup, days=days):
+                failure, restarted = self.restore(days, files, startup=startup)
+                self.assertEqual(failure is None, closed)
+                self.assertEqual(restarted, ["seaweedfs", "onboarding", "udp"])
 
 
 class ExitTest(unittest.TestCase):
@@ -254,12 +363,9 @@ class ReleaseLockTest(unittest.TestCase):
         self.addCleanup(work.cleanup)
         self.root = Path(work.name).resolve()
         (self.root / "lock").touch()
-        self.journal = self.root / "journal"
-        self.journal.mkdir()
         self.time = 0
         self.after = {}
-        self.enterContext(patch.multiple(site, create=True, A2=self.root,
-                                         CLIENTS=[dict(label="onboarding", journal=self.journal)]))
+        self.enterContext(patch.multiple(site, create=True, A2=self.root))
         self.enterContext(patch.multiple(main, sleep=self.sleep, monotonic=lambda: self.time))
 
     def sleep(self, seconds):
@@ -277,37 +383,50 @@ class ReleaseLockTest(unittest.TestCase):
     def test_running_release_is_awaited_then_excluded_while_rotating(self):
         running = self.executor()
         self.after[10] = running.close
-        with main.releases_idle(True, False):
+        with main.releases_idle(True):
             self.assertEqual(self.time, 10)
             with self.assertRaises(BlockingIOError):
                 self.executor()
         self.executor()
 
     def test_daily_reading_does_not_hold_the_release_lock(self):
-        with main.releases_idle(False, False):
+        with main.releases_idle(False):
             self.executor()
 
-    def test_open_release_defers_the_cycle_and_leaves_the_lock_free(self):
-        (self.journal / "onboarding.lock").mkdir()
-        with self.assertRaisesRegex(main.Waiting, "RELEASE_IN_PROGRESS_onboarding"):
-            with main.releases_idle(True, False):
+    def test_release_running_beyond_the_wait_defers_the_cycle(self):
+        self.executor()
+        with self.assertRaisesRegex(main.Waiting, "RELEASE_IN_PROGRESS"):
+            with main.releases_idle(True):
                 self.fail("entered")
         self.assertEqual(self.time, main.RELEASE_WAIT)
-        self.executor()
-
-    def test_urgent_renewal_ignores_a_stalled_release_but_never_a_running_one(self):
-        (self.journal / "onboarding.lock").mkdir()
-        with main.releases_idle(True, True):
-            self.assertEqual(self.time, 0)
-        self.executor()
-        with self.assertRaises(Held) as caught:
-            with main.releases_idle(True, True):
-                self.fail("entered")
-        self.assertNotIsInstance(caught.exception, main.Waiting)
 
     def test_installation_without_release_executor_needs_no_lock(self):
-        with patch.object(site, "A2", self.root / "absent"), main.releases_idle(True, False):
+        with patch.object(site, "A2", self.root / "absent"), main.releases_idle(True):
             pass
+
+
+@unittest.skipUnless(OPENSSL, "requires OpenSSL")
+class LeafLifetimeTest(unittest.TestCase):
+    def test_leaf_is_trusted_by_the_old_truststore_and_never_outlives_a_short_ca(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            targets = {name: (root / "ca" / name, 0) for name in ("ca.pem", "issuer.key")}
+
+            def openssl(_label, *args, data=b""):
+                return subprocess.run((OPENSSL, *args), input=data, capture_output=True, check=True, timeout=30,
+                                      env=dict(os.environ, LC_ALL="C"))
+
+            with patch.multiple(site, create=True, TARGETS=targets, HOST="storage", CA_NAME="Fixture CA",
+                                LEAF_DAYS=5, CA_DAYS=20), patch.object(certs, "ssl", openssl):
+                (root / "ca").mkdir()
+                certs.prepare_pair(root / "ca", True)
+                (root / "leaf").mkdir()
+                with patch.object(site, "LEAF_DAYS", 30):
+                    certs.prepare_pair(root / "leaf", False)
+                # The anchor that a suspended client already holds verifies the new leaf.
+                certs.verify(root / "ca/ca.pem", root / "leaf/server.pem")
+                before, after = certs.dates((root / "leaf/server.pem").read_bytes())
+                self.assertEqual((after - before).days, 19)
 
 
 @unittest.skipUnless(os.name == "posix", "requires POSIX paths")

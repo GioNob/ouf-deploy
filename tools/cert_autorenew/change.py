@@ -131,14 +131,18 @@ def restart_container(ctx, row, evidence=None):
     return error
 
 
-def restart(ctx, keep_going_clients=False, listener=None):
+def restart(ctx, state, listener, keep_going_clients=False, expired=False):
     failure = None
     if restart_container(ctx, site.SERVER):
         failure = "SEAWEEDFS_RESTART_FAILED"
-    elif listener is not None and not wait_listener(ctx, *listener):
+    elif not wait_listener(ctx, *listener, expired):
         failure = "SEAWEEDFS_LISTENER_FAILED"
     proceed = failure is None
-    for row in site.CLIENTS:
+    # Only a changed truststore needs a new JVM. Restarting arms the gate, so this is also the only
+    # gate that the rotation may open.
+    for row in site.touched(state):
+        if row["label"] + ".p12" not in state["new"]:
+            continue
         evidence = dict(gateOpened=False, javaStarted=False, startedLogLine=None)
         error = "CLIENT_RESTART_SKIPPED"
         if proceed:
@@ -148,7 +152,9 @@ def restart(ctx, keep_going_clients=False, listener=None):
                     failure = failure or "CLIENT_RESTART_FAILED"
             except Exception as exc:
                 error = reason(exc)
-                failure = "CLIENT_APPLICATION_NOT_RESTARTED_" + row["label"]
+                # The gate is open and the application may be waiting for a certificate still valid.
+                if not (expired and error == "CLIENT_APPLICATION_STARTUP_DEADLINE"):
+                    failure = "CLIENT_APPLICATION_NOT_RESTARTED_" + row["label"]
             proceed = error is None or keep_going_clients
         ctx.event("client startup", client=row["label"], reason=error, **evidence)
     return failure
@@ -188,20 +194,19 @@ def restore(ctx, window, state, backup):
     if not restored:
         return "RESTORE_FILES_FAILED"
     leaf = state["previous"]["leafSha256"]
-    failure = restart(ctx, keep_going_clients=True, listener=None if expired else (backup / "ca.pem", leaf))
-    if expired:
-        # The predecessor can no longer pass a probe. Close the return so that the next cycle renews.
-        return None
+    failure = restart(ctx, state, (backup / "ca.pem", leaf), keep_going_clients=True, expired=expired)
     if failure:
         return failure
-    if not accept(ctx, backup / "ca.pem", leaf, opaque(state),
-                  use_jvm=True, after_restart=True):
+    # An expired predecessor cannot pass a client probe: the next cycle replaces it.
+    if not expired and not accept(ctx, site.touched(state), backup / "ca.pem", leaf, opaque(state),
+                                  use_jvm=True, after_restart=True):
         return "RESTORE_PROBE_FAILED"
     return None
 
 
-def change(ctx, window, state, backup):
+def change(ctx, window, state, backup, expired=False):
     ctx.phase = "change"
+    detail = None
     try:
         for name, prepared in state["new"].items():
             path, uid = site.TARGETS[name]
@@ -211,11 +216,12 @@ def change(ctx, window, state, backup):
             ctx.event("install file", file=name)
         leaf = state["next"]["leafSha256"]
         ca = window / "ca.pem"
-        failure = restart(ctx, listener=(ca, leaf))
+        failure = restart(ctx, state, (ca, leaf), expired=expired)
         need(failure is None, failure)
-        need(accept(ctx, ca, leaf, opaque(state),
-                    use_jvm=True, after_restart=True),
-             "POST_CHANGE_PROBE_FAILED")
+        if not accept(ctx, site.touched(state), ca, leaf, opaque(state), use_jvm=True, after_restart=True):
+            # Going back to an expired certificate would help no client.
+            need(expired, "POST_CHANGE_PROBE_FAILED")
+            detail = "POST_CHANGE_PROBE_FAILED"
     except (Exception, KeyboardInterrupt) as exc:
         error = reason(exc)
         ctx.event("change failed", reason=error)
@@ -226,4 +232,4 @@ def change(ctx, window, state, backup):
         if failure is None:
             return "ROLLED_BACK", error
         return "ROLLBACK_FAILED", failure
-    return "CHANGED", None
+    return "CHANGED", detail
