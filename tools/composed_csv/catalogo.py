@@ -50,14 +50,15 @@ STABILI = {"ouf.udp.lot.ingestion.head.read", "ouf.udp.lot-outcome.write", "ouf.
            "ouf.onboarding.row-model.invalidate"}
 # Capability di servizio che il sito ha già registrate, ma che nessun catalogo dei moduli dichiara.
 TITOLARI = {"datalake.write": "udp", "udp.candidate.write": "udp"}
-# Separazione fra chi propone, chi rivede la semantica e chi amministra i permessi.
 AMMINISTRAZIONE = {"authorization.policy.admin"}
 REVISIONE = {"ouf.semantic.approve", "ouf.semantic.publish", "ouf.semantic.review"}
 PERSONE = {
-    # Chi conferma un CSV rilegge i termini pubblicati: serve la revisione, mai approvazione o pubblicazione (difetto 66).
-    "titolare": lambda c: c not in AMMINISTRAZIONE | REVISIONE - {"ouf.semantic.review"},
+    # Come sul sito, chi carica un CSV approva anche i termini che gli mancano.
+    "titolare": lambda c: c not in AMMINISTRAZIONE,
     "revisore": lambda c: c not in AMMINISTRAZIONE,
     "admin": lambda c: c.startswith("authorization."),
+    # Rivede i termini ma non li approva: la scheda glielo deve dire prima della conferma (difetto 94).
+    "proponente": lambda c: c not in AMMINISTRAZIONE | REVISIONE - {"ouf.semantic.review"},
     "lettore": lambda c: c in {"ouf.semantic.search", "ouf.semantic.consultation.read"},
 }
 # Ha la capability ma solo lo scope del manifesto di MCP: mostra che cosa succede senza quello del Gateway (difetto 60).

@@ -9,6 +9,7 @@ from materiale import leggi, password, soggetti
 
 RITORNO_CHATBOT = "http://127.0.0.1/ritorno"
 RUOLO_REVOCA = "ouf-revoca-mandati"
+SCOPE_REVOCA = "ouf.analysis.mandate.revoke"
 
 
 def _mappa(nome, tipo, **config):
@@ -90,8 +91,7 @@ def realm(banco: Banco, voci: list, risorse: list) -> dict:
     conti = {"ouf-identita": {"clientRoles": {"realm-management": ["view-users"]}}}
     tenant = banco.parametri["tenant"]
     di_persona = [*_comuni(banco), _attributo("tenant_id"),
-                  # Keycloak introspeziona un token solo per un client compreso nella sua udienza.
-                  _mappa("introspezione", "oidc-audience-mapper", **{"included.client.audience": "ouf-identita"}), _attributo("ouf_actor_type"),
+                  _attributo("ouf_actor_type"), _ruolo("externalRoleRefs", "oidc-usermodel-realm-role-mapper"),
                   _mappa("auth_time", "oidc-usersessionmodel-note-mapper",
                          **{"claim.name": "auth_time", "user.session.note": "AUTH_TIME", "jsonType.label": "long"})]
     accesso = {"standardFlowEnabled": True, "attributes": {"pkce.code.challenge.method": "S256"}}
@@ -117,7 +117,7 @@ def realm(banco: Banco, voci: list, risorse: list) -> dict:
                 attributes={**accesso["attributes"], "access.token.lifespan": "3600"}),
         _client(banco, "ouf-authorization-ths", di_persona,
                 redirectUris=[banco.pubblica + "/login/oauth2/code/ouf-ths"],
-                optionalClientScopes=[s for s in umani if s != "authorization.bootstrap"], **accesso)]
+                optionalClientScopes=[*(s for s in umani if s != "authorization.bootstrap"), SCOPE_REVOCA], **accesso)]
     # Sul sito Keycloak dà i ruoli predefiniti a ogni persona e a ogni account di servizio.
     predefinito = f"default-roles-{banco.parametri['realm']}"
     utenti = [{"id": soggetto, "username": nome, "enabled": True, "firstName": nome.capitalize(), "lastName": "Banco",
@@ -142,6 +142,10 @@ def realm(banco: Banco, voci: list, risorse: list) -> dict:
             {"name": s, "protocol": "openid-connect", "attributes": {
                 "include.in.token.scope": "true", "display.on.consent.screen": "false"}}
             for s in sorted({*umani, *servizi, *riservati, catalogo.RECUPERO})] + [
+            # Keycloak introspeziona un token solo per un client compreso nella sua udienza: la porta lo scope di revoca, chiesto apposta.
+            {"name": SCOPE_REVOCA, "protocol": "openid-connect", "protocolMappers": [
+                _mappa("udienza", "oidc-audience-mapper", **{"included.custom.audience": "ouf-identita"})],
+             "attributes": {"include.in.token.scope": "true", "display.on.consent.screen": "false"}}] + [
             {"name": s, "protocol": "openid-connect", "protocolMappers": mappe,
              "attributes": {"include.in.token.scope": "false", "display.on.consent.screen": "false"}}
             for s, mappe in PREDEFINITI.items()],

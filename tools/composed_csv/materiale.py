@@ -41,7 +41,7 @@ CHIAVI = ("delega", "titolare-onboarding", "titolare-proposte", "titolare-scoper
 PASSWORD = ("pg-mcp", "pg-onboarding", "pg-semantic", "pg-ingestion", "pg-udp", "pg-iam", "iam-admin", "truststore")
 CLIENT = ("ouf-mcp-server", "ouf-onboarding", "ouf-authorization", "ouf-semantic", "ouf-ingestion", "ouf-udp",
           "ouf-api-gateway", "ouf-chatbot", "ouf-authorization-ths", "ouf-identita")
-UTENTI = ("titolare", "revisore", "admin", "lettore")
+UTENTI = ("titolare", "revisore", "admin", "lettore", "proponente")
 
 
 def _pem(chiave) -> bytes:

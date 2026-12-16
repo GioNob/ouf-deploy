@@ -123,9 +123,9 @@ Dati, chiavi, copie e log stanno in `dati`, fuori dal repository.
 Keycloak riparte dal realm generato a ogni cambio. I client di servizio hanno gli stessi mapper, scope predefiniti e ruoli del sito, letti con lo strumento `iam` del laboratorio: il banco non aggiunge nulla ai loro token. Restano queste differenze sugli accessi:
 
 - gli scope di ouf sono tutti opzionali, come sul sito solo dopo lo spostamento dei predefiniti;
-- i token delle persone hanno anche `ouf-identita` nell'udienza, senza la quale Keycloak dichiara non attivo il token da verificare. Sul sito va ancora aggiunta;
+- lo scope `ouf.analysis.mandate.revoke`, il solo che porta `ouf-identita` nell'udienza, e il claim `externalRoleRefs` delle persone esistono già: sul sito li aggiunge lo strumento `iam`;
 - il token del chatbot dura un'ora, perché il driver non lo rinnova;
 - alcuni scope si ottengono solo con un ruolo, per provare che cosa succede a chi non lo ha;
 - il claim fisso `ouf_subject` di `ouf-mcp-server` esiste in entrambi, ma quello del banco ha un valore inventato.
 
-Le persone di prova hanno tutti i permessi umani. Il catalogo Semantic nasce senza pubblicazioni, si riempie con `catalogo` e usa lo snapshot OntoPiA indicato in `banco.json`.
+`titolare` ha tutti i permessi umani tranne l'amministrazione, quindi approva anche i termini che gli mancano. `proponente` può rivedere i termini ma non approvarli. Il catalogo Semantic nasce senza pubblicazioni, si riempie con `catalogo` e usa lo snapshot OntoPiA indicato in `banco.json`.

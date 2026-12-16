@@ -49,7 +49,8 @@ esito |= caso("legge stato e tenant", stato, 200, scheda["enabled"] is True and 
 stato, ruoli = chiama(persona + "/role-mappings/realm/composite", token=token)
 esito |= caso("legge i ruoli correnti", stato, 200, isinstance(ruoli, list))
 stato, vista = chiama(EMITTENTE + "/protocol/openid-connect/token/introspect", {"token": Persona("titolare").token()})
-esito |= caso("introspeziona il token della persona", stato, 200, vista["active"] is True)
+# Come sul sito: verificabile è solo il token chiesto con lo scope di revoca, che il chatbot non ha.
+esito |= caso("token senza scope di revoca non verificabile", stato, 200, vista["active"] is False)
 stato, vista = chiama(EMITTENTE + "/protocol/openid-connect/token/introspect", {"token": "non-valido"})
 esito |= caso("token falso risulta non attivo", stato, 200, vista["active"] is False)
 esito |= caso("non può disattivare la persona", chiama(persona, token=token, metodo="PUT", corpo={"enabled": False})[0], 403)

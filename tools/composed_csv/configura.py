@@ -179,7 +179,7 @@ def _diritti_di_authorization(banco: Banco) -> dict:
     """Profilo M8 v3: Authorization interroga l'IAM e legge dal kernel la sincronizzazione dell'orologio."""
     return {"mode": "LOCAL", "clock-skew-ms": 2000, "local": {
         "tenant": banco.parametri["tenant"], "plan-client": "ouf-chatbot", "audience": banco.parametri["udienza"],
-        "operator-role": iam.RUOLO_REVOCA, "revoke-scope": "authorization.policy.admin", "probe": "kernel",
+        "operator-role": iam.RUOLO_REVOCA, "revoke-scope": iam.SCOPE_REVOCA, "probe": "kernel",
         "freshness-ms": 10000, "keycloak": {
             "realm": banco.parametri["realm"], "token-uri": banco.emittente + "/protocol/openid-connect/token",
             "introspection-uri": banco.emittente + "/protocol/openid-connect/token/introspect",
