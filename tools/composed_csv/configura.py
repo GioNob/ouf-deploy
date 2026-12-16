@@ -394,6 +394,7 @@ def mcp(banco: Banco) -> None:
         "MCP_TABLE_REVIEW_ORIGIN": banco.pubblica,
         "OUF_ANALYSIS_FILE_UNIT_BATCH_ENABLED": "true", "OUF_ANALYSIS_ROW_MODEL_ENABLED": "true",
         "OUF_ANALYSIS_ROW_MODEL_V2_ENABLED": "true", "OUF_ANALYSIS_CSV_LOCAL_KEY_ENABLED": str(banco.opzioni_csv).lower(), "OUF_ANALYSIS_TABLE_CATALOG_HASH": catalogo_tabelle,
+        "OUF_ANALYSIS_CSV_MISSING_TERMS_ENABLED": str(banco.termini_mancanti).lower(),
         "MCP_ANALYSIS_BATCH_GATEWAY_ENDPOINT": f"https://{banco.nome('m8')}:{P_M8}",
         "MCP_ANALYSIS_BATCH_GATEWAY_CA_FILE": f"{TLS}/ca.pem", "MCP_ANALYSIS_BATCH_WORKLOAD_CERT_FILE": f"{TLS}/mcp.pem",
         "MCP_ANALYSIS_BATCH_WORKLOAD_KEY_FILE": f"{TLS}/mcp.key", "MCP_ANALYSIS_BATCH_STATE_LISTEN": f"0.0.0.0:{P_STATO}",

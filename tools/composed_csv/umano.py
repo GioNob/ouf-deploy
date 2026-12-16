@@ -1,7 +1,7 @@
 """Una persona vera prova il banco: chatbot e browser dedicati, separati da quelli di ogni giorno.
 
-Il banco non legge, non copia e non registra i file caricati. La conversazione non viene salvata da Claude Code; ciò che gli
-strumenti restituiscono al chatbot raggiunge però il fornitore del modello, come in ogni uso reale.
+Il banco non legge, non copia e non registra i file caricati. La conversazione non viene salvata da Claude Code. Il collegamento
+toglie dalle risposte i valori delle celle (servizi/oscura.py): al fornitore del modello arrivano titoli, tipi e conteggi.
 """
 from __future__ import annotations
 
@@ -19,6 +19,13 @@ from cryptography.hazmat.primitives import serialization
 
 from config import QUI, Banco
 
+ISTRUZIONI = """Rispondi in italiano.
+Lavori solo con gli strumenti ouf. Se non li vedi, di' che il collegamento al banco non è attivo e fermati: non chiedere file, percorsi o dati.
+In questa installazione i valori delle celle sono oscurati: ricevi titoli, tipi e conteggi. Dillo alla persona nel tuo primo messaggio. \
+Non chiederle di incollare valori o righe in chat e non citare esempi inventati. Se una scelta dipende dai valori, spiega quale e \
+chiedile il significato della colonna; i valori li controlla lei nel suo file.
+Se nessuna classe offerta descrive la riga, non scegliere la meno sbagliata: ripeti la ricerca con source.analysis.decide, \
+rowClassChoice ABSTAIN e reason con una breve descrizione della riga o il nome trovato con semantic.search."""
 BROWSER = ("Google/Chrome/Application/chrome.exe", "Microsoft/Edge/Application/msedge.exe")
 
 
@@ -57,7 +64,7 @@ def chatbot(banco: Banco) -> tuple[list[str], dict]:
         raise SystemExit("serve Claude Code")
     # Solo gli strumenti del banco: niente file, comandi, altre connessioni o istruzioni di questo computer.
     return [programma, "--strict-mcp-config", "--mcp-config", str(lavoro / "mcp.json"), "--tools", "", "--allowedTools", "mcp__ouf",
-            "--setting-sources", "", "--disable-slash-commands", "--no-chrome", "--append-system-prompt", "Rispondi in italiano."], {
+            "--setting-sources", "", "--disable-slash-commands", "--no-chrome", "--append-system-prompt", ISTRUZIONI], {
         **os.environ, "MCP_TIMEOUT": "60000", "MCP_TOOL_TIMEOUT": "120000", "MAX_MCP_OUTPUT_TOKENS": "100000",
         "CLAUDE_CODE_SKIP_PROMPT_HISTORY": "1", "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1", "CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1",
         "ENABLE_CLAUDEAI_MCP_SERVERS": "false"}

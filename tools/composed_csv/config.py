@@ -54,6 +54,11 @@ class Banco:
         return bool(self.parametri["catalogoVivo"])
 
     @property
+    def termini_mancanti(self) -> bool:
+        """Nuova ricerca della classe e proposta dei termini che mancano. In MCP è spento per difetto e vuole il catalogo vivo."""
+        return bool(self.parametri["terminiMancanti"])
+
+    @property
     def porte(self) -> dict:
         return self.parametri["porte"]
 

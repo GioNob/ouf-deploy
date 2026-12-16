@@ -1,13 +1,15 @@
 """Collega un chatbot vero, via stdio, all'ingresso MCP pubblico del banco.
 
-Fa la parte del connettore remoto: accesso OIDC del titolare sintetico, rinnovo del token, trasporto. Strumenti, istruzioni
-e risposte passano come sono. Non decide nulla e non scrive nulla: stdout è il canale, stderr dice solo nomi ed esiti.
+Fa la parte del connettore remoto: accesso OIDC del titolare sintetico, rinnovo del token, trasporto. Dalle risposte toglie
+i valori delle celle (oscura.py), quindi qui il chatbot vede meno che nel prodotto. Non decide nulla e non scrive nulla:
+stdout è il canale, stderr dice solo nomi ed esiti.
 """
 import json
 import sys
 import time
 
-from persona import Persona
+from oscura import SPIEGAZIONE, Oscuramento
+from persona import P, Persona
 from prova import Mcp
 
 RINNOVO = 40 * 60  # il token del chatbot nel banco dura un'ora
@@ -16,6 +18,7 @@ RINNOVO = 40 * 60  # il token del chatbot nel banco dura un'ora
 class Ponte:
     def __init__(self):
         self.mcp, self.aperto = None, 0.0
+        self.velo = Oscuramento(P["pubblica"])
 
     def rpc(self, metodo, **parametri):
         if self.mcp is None or time.monotonic() - self.aperto > RINNOVO:
@@ -32,15 +35,18 @@ class Ponte:
             return {"result": {
                 "protocolVersion": parametri.get("protocolVersion", "2025-06-18"), "capabilities": {"tools": {}},
                 "serverInfo": {"name": "ouf-banco", "version": "1"},
-                **({"instructions": scoperta["instructions"]} if scoperta.get("instructions") else {})}}
+                "instructions": " ".join(filter(None, (scoperta.get("instructions"), SPIEGAZIONE)))}}
         if metodo == "ping":
             return {"result": {}}
         if metodo == "tools/list":
             corpo = self.rpc(metodo, **({"cursor": parametri["cursor"]} if parametri.get("cursor") else {}))
         elif metodo == "tools/call":
-            corpo = self.rpc(metodo, name=parametri["name"], arguments=parametri.get("arguments") or {})
+            argomenti = parametri.get("arguments") or {}
+            self.velo.ascolta(argomenti)
+            corpo = self.rpc(metodo, name=parametri["name"], arguments=argomenti)
             esito = "errore" if "error" in corpo or corpo["result"].get("isError") else "ok"
             print(parametri["name"], esito, file=sys.stderr, flush=True)
+            return {"error": self.velo.errore(corpo["error"])} if "error" in corpo else {"result": self.velo.risposta(corpo["result"])}
         else:
             return {"error": {"code": -32601, "message": "metodo non disponibile"}}
         return {chiave: corpo[chiave] for chiave in ("result", "error") if chiave in corpo}

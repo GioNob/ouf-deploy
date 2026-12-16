@@ -1,0 +1,73 @@
+"""Il chatbot del banco non riceve valori delle celle, in qualunque punto della risposta si trovino."""
+import json
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parents[2] / "tools/composed_csv/servizi"))
+from oscura import AVVISO, SPIEGAZIONE, TOLTO, Oscuramento
+
+COLONNE = [{"ordinal": 0, "name": "note", "dataType": "STRING"}, {"ordinal": 1, "name": "località", "dataType": "STRING"}]
+SENTINELLE = ["QZK7001", "ŋ1ŧ", "8360011", "Žabnice"]
+
+
+class OscuraTest(unittest.TestCase):
+    def setUp(self):
+        self.velo = Oscuramento("https://api.banco.test:18443")
+        self.velo.corpo({"columns": COLONNE})
+
+    def passa(self, corpo, **altro):
+        return self.velo.risposta({"structuredContent": corpo, "content": [{"type": "text", "text": json.dumps(corpo)}], **altro})
+
+    def assente(self, corpo):
+        testo = json.dumps(self.passa(corpo), ensure_ascii=False)
+        for s in (*SENTINELLE, 8360011):
+            self.assertNotIn(str(s), testo)
+
+    def test_values_are_dropped_everywhere(self):
+        for v in (*SENTINELLE, 8360011):
+            for corpo in (
+                    {"columns": [{**COLONNE[0], "distinctValues": [v], "examples": [v], "sampleValues": [v], "min": v}]},
+                    {"observation": {"columns": [{**COLONNE[0], "distinctValues": [v]}]}},
+                    {"rows": [[v]]}, {"rows": [{"note": v}]}, {"items": [{"properties": {"x": v}, "label": {str(v): 1}}]},
+                    {"data": {"items": [{"field": v}, {"reason": f"valore {v} non valido"}]}},
+                    {"code": "X", "detail": v, "message": v, "errors": [{"value": v}]}, {"counts": {str(v): 3}},
+                    {"groups": [{"when": [{"field": "note", "in": [v]}]}]}, {"valueMaps": [{"entries": [{"code": v, "label": v}]}]},
+                    {"codelist": {"unmatched": [v]}}, {"path": [v, {"x": v}]} if v == "Žabnice" else {"path": {"x": v}}, {"tableDetail": {"text": json.dumps([v]), "format": "JSON_FRAGMENT"}},
+                    {"next": {"arguments": {"csvPlan": {"groups": [{"when": [{"in": [v]}]}]}}}}, {"keys": {"candidates": [[v]]}},
+                    {"items": [{"ordinal": 3, "name": v}]}, [v], v):
+                with self.subTest(corpo=corpo):
+                    self.assente(corpo)
+
+    def test_text_is_rebuilt_from_the_filtered_structure(self):
+        esito = self.velo.risposta({"structuredContent": {"code": "X"}, "content": [{"type": "text", "text": "QZK7001"}], "isError": True})
+        self.assertEqual(json.loads(esito["content"][0]["text"]), esito["structuredContent"])
+        self.assertTrue(esito["isError"])
+        self.assertNotIn("QZK7001", json.dumps(self.velo.risposta({"content": [{"type": "text", "text": "QZK7001"}]})))
+        self.assertNotIn("QZK7001", json.dumps(self.velo.errore({"code": -32602, "message": "QZK7001", "data": "QZK7001"})))
+
+    def test_structure_and_next_step_survive(self):
+        corpo = {"state": "READY_FOR_DECISION", "recordCount": 240, "columns": COLONNE, "next": {
+            "action": "CALL_TOOL", "tool": "source.analysis.decide", "userMessage": "Scegli.", "arguments": {
+                "analysisId": "a" * 64, "expectedRevision": 2, "rowClassChoice": {"action": "SELECT", "classRef": "https://w3id.org/italia/onto/CLV/Address"}}},
+            "pickerUrl": "https://api.banco.test:18443/trusted-human/managed-files/?handoff=x"}
+        self.assertEqual(self.passa(corpo)["structuredContent"], corpo)
+
+    def test_removal_is_declared(self):
+        esito = self.passa({"columns": [{**COLONNE[0], "distinctValues": ["a"], "ignoto": 1}]})["structuredContent"]
+        self.assertEqual(esito[AVVISO], SPIEGAZIONE)
+        self.assertEqual(esito["columns"][0]["distinctValues"], [TOLTO])
+        self.assertNotIn("ignoto", json.dumps(esito))
+
+    def test_only_the_chatbots_own_words_come_back(self):
+        piano = {"grain": "Una riga è un luogo", "fields": {"località": {"reason": "Serve"}}}
+        self.assertNotEqual(self.passa({"next": {"arguments": {"csvPlan": piano}}})["structuredContent"]["next"]["arguments"]["csvPlan"], piano)
+        self.velo.ascolta({"csvPlan": piano})
+        self.assertEqual(self.passa({"next": {"arguments": {"csvPlan": piano}}})["structuredContent"]["next"]["arguments"]["csvPlan"], piano)
+
+    def test_links_stay_on_the_bench(self):
+        self.assertEqual(self.passa({"pickerUrl": "https://altrove.test/trusted-human/"})["structuredContent"]["pickerUrl"], TOLTO)
+
+
+if __name__ == "__main__":
+    unittest.main()

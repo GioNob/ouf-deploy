@@ -53,9 +53,11 @@ Le altre concessioni nascono come in un'installazione vera, da proposte del chat
 
 ## Una persona vera al posto del driver
 
-`banco.py umano` apre un browser e un chatbot dedicati. Il browser ha un profilo suo: risolve da sé i nomi del banco e accetta solo le chiavi dei suoi due certificati, quindi Windows non cambia. Il chatbot è Claude Code con i soli strumenti del banco, senza file, comandi, memoria o istruzioni del computer. Lo collega `servizi/ponte.py`, che fa accesso, rinnovo del token e trasporto e lascia strumenti, istruzioni e risposte come sono. I significati li sceglie la persona e la conferma avviene in THS; i link vanno aperti nel browser dedicato.
+`banco.py umano` apre un browser e un chatbot dedicati. Il browser ha un profilo suo: risolve da sé i nomi del banco e accetta solo le chiavi dei suoi due certificati, quindi Windows non cambia. Il chatbot è Claude Code con i soli strumenti del banco, senza file, comandi, memoria o istruzioni del computer. Lo collega `servizi/ponte.py`, che fa accesso, rinnovo del token e trasporto e toglie dalle risposte i valori delle celle. I significati li sceglie la persona e la conferma avviene in THS; i link vanno aperti nel browser dedicato.
 
-Prima di usare file veri: gli strumenti restituiscono al chatbot anche valori delle celle (`source.file.preview`), che raggiungono il fornitore del modello. I file restano nei volumi del banco. `banco.py umano --cancella` elimina browser, chatbot dedicato e tutto il banco, dati compresi; prima vanno chiuse le due finestre.
+**Valori oscurati (`servizi/oscura.py`).** Al chatbot, e quindi al fornitore del modello, arrivano titoli, tipi, conteggi, stati, identificativi e passi successivi. Ogni altro campo è tolto e dichiarato, anche quando è nuovo: si decide dal posto nella risposta, mai dal titolo o dal contenuto. Il testo è ricostruito dalla stessa struttura, quindi mostra anche i codici di errore che MCP lascia nella sola parte strutturata. È una differenza dal prodotto, che i valori li restituisce. Non sono protetti: i titoli, che in un file senza intestazioni sono la prima riga di dati; ciò che la persona scrive in chat, nei titoli o nei rilievi in THS. Una mappa di valori o una condizione su un gruppo, se il chatbot deve conoscere i valori, qui non si può compilare: la persona può solo descriverne il significato.
+
+I file restano nei volumi del banco. `banco.py umano --cancella` elimina browser, chatbot dedicato e tutto il banco, dati compresi; prima vanno chiuse le due finestre.
 
 `prova ritrova [TIPO]` apre una sessione nuova del titolare e mostra che cosa ritrova del suo caricamento senza conoscere alcun identificativo.
 

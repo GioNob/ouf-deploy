@@ -11,6 +11,7 @@
   },
   "opzioniCsv": true,
   "catalogoVivo": true,
+  "terminiMancanti": true,
   "ontopia": "../../../wt-101/target/ontopia-696a5b5-v101-default",
   "driver": "../..",
   "porte": {"pubblica": 18443, "iam": 18446},
