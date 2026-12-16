@@ -83,9 +83,9 @@ def validate(req, policy):
     elif req.get("operation") == "module-install":
         from module_release.install_contract import valid_request
         need(valid_request(req, policy, common), "MODULE_INSTALL_REQUEST_SCOPE")
-    elif req.get("operation") in ("semantic-database-migration", "source-api-quota"):
+    elif req.get("operation") in DATABASE_REQUESTS:
         profile, code = DATABASE_REQUESTS[req["operation"]]
-        need(set(req) == common | {"operation"} and req["phase"] in ("plan", "apply") and profile in policy, code)
+        need(set(req) == planned_fields(req, common) and req["phase"] in ("plan", "apply") and profile in policy, code)
     elif req.get("operation") == "gateway-release":
         from gateway_policy import valid_request
         need("gateway" in policy and valid_request(req, common), "GATEWAY_REQUEST_SCOPE")
@@ -362,13 +362,13 @@ def authorize_protected_ref(req, policy, get, state):
 
 DATABASE_REQUESTS = {
     "semantic-database-migration": ("semanticDatabase", "SEMANTIC_DATABASE_REQUEST_SCOPE"),
-    "source-api-quota": ("sourceApiQuota", "SOURCE_API_QUOTA_REQUEST_SCOPE"),
+    "source-api-quota": ("sourceApiQuota", "SOURCE_API_QUOTA_REQUEST_SCOPE"), "gateway-policy-token": ("gateway", "GATEWAY_TOKEN_REQUEST_SCOPE"),
 }
 
 
 def protected_ref(req, policy, get, branch):
     return (branch["protected"] is True and branch["commit"]["sha"] == req["commit"]
-            and (req.get("operation") not in ("source-api-quota", "seaweedfs-cert-renewal")
+            and (req.get("operation") not in ("source-api-quota", "seaweedfs-cert-renewal", GATEWAY_TOKEN)
                  or get("")["default_branch"] == policy["branch"]))
 
 
@@ -377,7 +377,7 @@ def consume_direct_approval(req, directory, index, consume):
         from store import read
         plan = directory / "apisix-key.plan"
         need(plan.is_file() and digest(read(plan)) == req["digest"], "APPROVED_PLAN_DRIFT")
-    if req.get("operation") == "source-api-quota":
+    if req.get("operation") in ("source-api-quota", GATEWAY_TOKEN):
         from store import read
         need(index == 1, "EXACT_HUMAN_REVIEW_REQUIRED")
         plan = directory / "plan"
@@ -390,3 +390,14 @@ def requires_r3_window(req, policy):
 
 
 PROBE_RETRY = "retry-probe"
+
+
+GATEWAY_TOKEN = "gateway-policy-token"
+
+
+def planned_fields(req, common):
+    """The Gateway renewal also names its action: one workflow installs it and returns from it."""
+    if req["operation"] != GATEWAY_TOKEN:
+        return common | {"operation"}
+    need(req.get("action") in ("install", "return"), "GATEWAY_TOKEN_REQUEST_SCOPE")
+    return common | {"operation", "action"}

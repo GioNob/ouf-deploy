@@ -1,0 +1,24 @@
+name: Gateway policy token renewal tests
+on:
+  pull_request:
+    paths:
+      - 'tools/privileged_executor/gateway_policy_token.py'
+      - 'tools/privileged_executor/mandate.py'
+      - 'tools/privileged_executor/store.py'
+      - 'scripts/ouf-a2-executor'
+      - 'tests/test_gateway_policy_token.py'
+      - 'tests/fixtures/refresh_policy_token.source'
+      - '.github/workflows/gateway-policy-token.yml'
+      - '.github/workflows/gateway-policy-token-ci.yml'
+permissions:
+  contents: read
+jobs:
+  lifecycle:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Authority and the real systemd lifecycle on the disposable runner
+        run: sudo -n env OUF_GATEWAY_TOKEN_NATIVE=1 /usr/bin/python3 -I -B -m unittest discover -s tests -p test_gateway_policy_token.py -v
