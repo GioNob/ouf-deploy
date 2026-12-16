@@ -148,6 +148,28 @@ class AccessTests(unittest.TestCase):
         self.assertEqual(steps[0]["outcome"], "ERROR")
         self.assertEqual(len(sent), 1)
 
+    def test_postponed_proposal_is_not_a_refusal(self):
+        self.load("C")
+        sent = []
+        def wire(cfg, method, path, headers, body, timeout):
+            req = json.loads(body) if path == "/mcp" else {}
+            args = req.get("params", {}).get("arguments", {})
+            if args.get("rowAction") == "PROPOSE":
+                sent.append(args)
+                if len(sent) == 1:
+                    return dict(jsonrpc="2.0", id=req["id"], result=dict(structuredContent=dict(
+                        next=dict(poll(), reasonCode="TRANSIENT_OWNER_WAIT"))))
+            result = self.server(cfg, method, path, headers, body, timeout)
+            options = (result.get("result", {}).get("structuredContent", {}).get("next") or {}).get("alternatives", [])
+            if len(sent) == 1 and any(a["arguments"].get("rowAction") == "PROPOSE" for a in options):
+                options.append(alternative(call("analysis.decide", analysisId=BATCH, expectedRevision=17, commandKey=uid(),
+                                                batchId=self.server.review_id,
+                                                decisions=[dict(ordinal=0, action="REFORMULATE")])))
+            return result
+        steps = self.drive(wire)
+        self.assertEqual([s["outcome"] for s in steps], ["PASS"] * 5, [s["firstDivergence"] for s in steps])
+        self.assertEqual(sent[0]["csvPlan"], sent[1]["csvPlan"])
+
     def searching(self, intents, prepare=lambda: None):
         """MCP non può ancora eseguire la proposta: offre soltanto una nuova ricerca."""
         self.load("C")

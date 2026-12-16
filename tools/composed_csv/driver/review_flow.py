@@ -33,7 +33,7 @@ class Flow:
         self.revision = self.version = 0
         self.keys, self.cycles = {}, {}
         self.taken = self.again = self.searching = None
-        self.searched, self.asked, self.postponed = set(), None, False
+        self.searched, self.asked, self.postponed = set(), None, None  # ultimo comando rimandato da MCP
         self.started_upload = self.checking_first = False
         self.publication = Publication(self.report, oracle, outcome_file)
 
@@ -237,7 +237,7 @@ class Flow:
 
     def next_search(self, options, refused=True):
         # Una ricerca rimandata da MCP non è stata registrata: la bozza ha ancora la stessa revisione e si ripete.
-        if options and self.postponed and options[0]["expectedRevision"] == self.asked[0]:
+        if options and self.postponed == "search" and options[0]["expectedRevision"] == self.asked[0]:
             self.searched -= self.asked[1]
         before = set(self.searched)
         chosen = search_again(self.report, options, self.items, self.texts(), self.searched, refused)
@@ -280,13 +280,16 @@ class Flow:
         searches = [args for tool, args in calls if tool == DECIDE
                     and {d.get("action") for d in args.get("decisions", [])} == {"REFORMULATE"}]
         # Solo dopo una proposta rifiutata: prima della proposta, anche per la rettifica, la ricerca è facoltativa.
+        plans = [args for tool, args in calls if tool == DECIDE and args.get("rowAction") == "PROPOSE"]
+        if self.postponed == "plan" and self.reading and self.draft and self.items and not self.draft.get("nextCursor"):
+            # Proposta rimandata da MCP, non rifiutata: non è stata registrata e si ripresenta la stessa lettura.
+            self.revision, self.reading, self.again = self.revision - 1, None, self.taken
         if searches and self.reading and self.revision != int(bool(self.feedback)):
             return self.search(self.next_search(searches))
         choices = [args for tool, args in calls if tool == DECIDE and "rowClassChoice" in args]
         if choices:
             row = (self.draft or {}).get("rowClass", {})
             return DECIDE, row_class(self.gateway, self.decisions, choices, row, [i["name"] for i in self.items])
-        plans = [args for tool, args in calls if tool == DECIDE and args.get("rowAction") == "PROPOSE"]
         if self.draft and self.items and not self.draft.get("nextCursor"):
             if self.draft.get("proposalKey") and not plans and any(
                     tool == READ and a.get("view") == "TABLE_DRAFT" for tool, a in calls):
@@ -421,7 +424,8 @@ class Flow:
 
     def guard(self, tool, args, obs, step):
         if tool == DECIDE:
-            self.postponed = step.get("reasonCode") == "TRANSIENT_OWNER_WAIT" and args is not None and "decisions" in args
+            later = step.get("reasonCode") == "TRANSIENT_OWNER_WAIT" and args is not None
+            self.postponed = ("search" if "decisions" in args else "plan" if args.get("rowAction") == "PROPOSE" else None) if later else None
         if step.get("action") == "POLL" or tool == WAIT:
             return  # un'attesa chiesta da MCP può durare minuti: la limitano tempo e richieste del giro
         # I token, le chiavi e i codici diagnostici non rappresentano progressi.
