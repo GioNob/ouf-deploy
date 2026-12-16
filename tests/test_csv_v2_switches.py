@@ -99,18 +99,18 @@ class CsvSwitches(unittest.TestCase):
                     csv.prepare(bad)
 
     def test_effective_off_and_activation_gate(self):
-        # Semantic is delivered as owner rows. Exercise the shared guard directly
-        # without turning those rows into a new type of release.
+        data = export()
+        plan = csv.prepare(data)
+        delivery = profile.csv_delivery(data, "install", proposed(plan, "install"))
         for module, key in [*KEY.items(), *ACCESS.items()]:
-            if module == "gateway":
-                continue
+            if module in ("gateway", "semantic"):
+                continue  # Delivered as owner rows, not as A2 fragments.
             name = ACCESS_ENV if key == ACCESS["onboarding"] else csv.environment(key)
-            expected = {"BASELINE": "false"}
-            proof = dict(module=module, phase="install", export="sha256:" + "a" * 64, retained=[],
-                         delta=contract.digest(dict(env=[], directories=[])), expected=expected)
-            entry = dict(module=module, csvV2=proof)
+            entry = dict(delivery[module], module=module)
             off, on = name + "=false", name + "=true"
-            base = ["BASELINE=false"]
+            # The export omits the option, so only the guard on CREATE covers it.
+            self.assertNotIn(name, entry["csvV2"]["expected"])
+            base = [k + "=" + v for k, v in entry["csvV2"]["expected"].items() if v is not None]
             previous = {"Env": base + [off]}
             with self.subTest(module=module, name=name):
                 reviewed.check_csv_projection(entry, {"Env": base}, {})
@@ -119,17 +119,14 @@ class CsvSwitches(unittest.TestCase):
                                        ({"Env": base + ["SPRING_APPLICATION_JSON=" + json.dumps({key: True})]}, {})):
                     with self.assertRaisesRegex(contract.Held, "CSV_PROPERTY/" + name):
                         reviewed.check_csv_projection(entry, request, image)
-                expected[name] = "false"
                 if module == "mcp":
                     override = {"Env": base + [on, "SPRING_APPLICATION_JSON=" + json.dumps({key: False})]}
                 else:
                     override = dict(previous, Cmd=["java", "-jar", "app.jar", "--" + key + "=true"])
                 with self.assertRaisesRegex(contract.Held, "CSV_PROPERTY/" + name):
                     reviewed.check_csv_projection(entry, override, {})
-                proof["phase"] = "rollback"
-                expected[name] = "true"
-                with self.assertRaisesRegex(contract.Held, "CSV_PROPERTY/" + name):
-                    reviewed.check_csv_projection(entry, {"Env": base + [on]}, {})
-                proof["phase"] = "activate"
-                with self.assertRaisesRegex(contract.Held, "CSV_PROFILE"):
-                    reviewed.check_csv_projection(entry, previous, {})
+                # Neither the expectations nor the phase can be edited by hand.
+                for change in (dict(expected=dict(entry["csvV2"]["expected"], **{name: "true"})), dict(phase="activate")):
+                    forged = dict(entry, csvV2=dict(entry["csvV2"], **change))
+                    with self.assertRaisesRegex(contract.Held, "CSV_(PROFILE|DELTA_CHANGED)"):
+                        reviewed.check_csv_projection(forged, {"Env": base + [on]}, {})

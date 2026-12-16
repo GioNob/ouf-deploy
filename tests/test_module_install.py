@@ -181,9 +181,9 @@ class InstallTest(unittest.TestCase):
 
     def test_release_directories_cannot_bypass_install_gate(self):
         retained = [dict(target="/unproven", source="/srv/example")]
-        self.p["csvV2"] = dict(module=self.p["module"], phase="install", export="sha256:" + "a" * 64,
-                               delta=contract.digest({"env": [], "directories": retained}),
-                               expected={"DATA_DIR": "/data"}, retained=retained)
+        self.p["csvV2"] = dict(phase="install", retained=retained)
+        # The proof itself is covered elsewhere. Reach the gate with an unproven directory.
+        self.enterContext(patch.object(operation.reviewed, "check_csv_projection"))
         stamp = self.plan()
         result = self.apply(stamp)
         self.assertNotIn("signal:1", self.rt.events)
@@ -520,6 +520,24 @@ class InstallTest(unittest.TestCase):
         result = json.loads((self.root / req["run"] / "plan").read_bytes())
         self.assertEqual(result, {"status": "HELD", "reason": "CSV_PROFILE"})
         self.assertEqual(self.rt.events, [])
+
+    def test_module_install_never_creates_an_active_csv_module(self):
+        from tests.test_csv_v2_direct import direct_export, environment
+        from tests.test_csv_v2_options import proposed
+        from tools.row_model_profiles import csv_v2 as csv, profile
+
+        data = direct_export()
+        plan = csv.prepare(data)
+        for phase in ("activate", "direct"):
+            for fragment in (profile.csv_delivery(data, phase, proposed(plan, phase))["mcp"],
+                             profile.csv_retention(data, phase)["mcp"]):
+                entry = dict(self.p, **fragment, module="mcp")
+                body = {"Env": environment("mcp", data["properties"])}
+                with self.subTest(phase=phase, mode=fragment["csvV2"]["mode"]), \
+                        patch.object(frame_spec, "create_with_custody", return_value=(body, [])), \
+                        install.public_output.scope(entry), \
+                        self.assertRaisesRegex(contract.Held, "CSV_PREDECESSOR_REQUIRED"):
+                    install.approved_custody(entry, {}, {})
 
     def test_mandate_entrypoint_replay_review_and_pointer(self):
         import mandate

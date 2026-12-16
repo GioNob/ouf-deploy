@@ -622,7 +622,7 @@ _rollback = rollback
 
 def plan(profile: dict, runtime=None, *, previous_release=None) -> dict:
     try:
-        validate_profile_options(profile)
+        validate_plan_options(profile)
     except Held as exc:
         return {"status": "HELD", "reason": reason(exc), "rollback": "UNVERIFIED"}
     return _plan(profile, runtime, previous_release=previous_release)
@@ -678,4 +678,9 @@ def create_projection(p, old, defaults):
         return reviewed.request(p, old, defaults)
     req = request(old, p["ci"]["imageId"], provenance_labels(p),
                   candidate=p.get("candidate"), image_defaults=defaults)
-    return reviewed.check_csv_projection(p, req, defaults)
+    return reviewed.check_csv_projection(p, req, defaults, old=old)
+
+
+def validate_plan_options(profile):
+    validate_profile_options(profile)
+    reviewed.check_csv_admission(profile)

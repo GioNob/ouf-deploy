@@ -161,7 +161,12 @@ class InstallationOptions(unittest.TestCase):
             ("install", "82446a8ece0a45adf97a8aaa0868ca7870e62dff399e130139ee86b0c6710d38"),
             ("rollback", "6417828c2741b20b3cc6c03a881169fe9dabdea2459f717d66935878d1dabbb3"),
         ):
-            verify(profile.csv_delivery(data, phase, proposed(plan, phase)), pin)
+            delivery = profile.csv_delivery(data, phase, proposed(plan, phase))
+            for module in csv.A2_MODULES:
+                # Required by the executor since task 153. The compiled values stay identical.
+                self.assertEqual(delivery[module]["csvV2"].pop("mode"), "apply")
+                self.assertEqual(delivery[module]["csvV2"].pop("source"), data)
+            verify(delivery, pin)
         values, links = m8.resolve(*fixture())
         verify(m8.gateway(values, links["gateway"]),
                "d5ac393cae695d2b0130b46436b1050f5feeb84ad79b197cd180f5d11c5883a5")

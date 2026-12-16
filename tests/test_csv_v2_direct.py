@@ -1,5 +1,6 @@
 """Offline direct release, original preimage and LOCAL listener."""
 from copy import deepcopy
+from datetime import datetime, timezone
 import json
 from pathlib import Path
 import runpy
@@ -13,7 +14,7 @@ from tests.test_csv_v2_options import AUTH, export, local_export, local_m8, prop
 from tests.test_csv_v2_switches import select
 from tools.analysis_mandate_deploy import profile as m8
 from tools.analysis_mandate_deploy.activation_check import RUN_ENV
-from tools.module_release import config_delta, contract, reviewed
+from tools.module_release import config_delta, contract, operation, reviewed
 from tools.row_model_profiles import csv_v2 as csv, profile
 
 
@@ -49,6 +50,26 @@ def matching_listener(data):
     data["owners"].update(batch=values["gatewayUrl"], listen=values["mcpStateListen"],
                           stateLeaf=values["mcpStateGatewayCertSha256"])
     return config, env
+
+
+def environment(module, state):
+    return [csv.environment(k) + "=" + v for k, v in state[module].items()]
+
+
+def after_policy():
+    """Move only the clock of the compiler past policyUntil."""
+    return patch.object(csv, "datetime", **{"now.return_value": datetime(2100, 1, 1, tzinfo=timezone.utc)})
+
+
+def predecessor(module, fragment, env):
+    """Smallest observed frame and site policy accepted by create_projection."""
+    entry = dict(fragment, module=module, bindRoots=["/srv/example"], networks={},
+                 ci={"imageId": "sha256:" + "0"*64}, migration={},
+                 inbox="/opt/ouf-a2/inbox", journal="/opt/ouf-a2/journal", dockerSocket="/run/docker.sock",
+                 envAllowlist=list(fragment["csvV2"]["expected"]))
+    old = dict(Config=dict(Env=env, Cmd=[], Entrypoint=[]), NetworkSettings=dict(Networks={}),
+               Mounts=[], HostConfig={})
+    return entry, old
 
 
 def apply_delta(state, rows):
@@ -231,7 +252,7 @@ class DirectRelease(unittest.TestCase):
                                              for k, v in data["before"][module].items()])
             reviewed.check_csv_projection(entry, {"Env": restored}, {})
             entry["csvV2"]["phase"] = "direct"
-            with self.assertRaisesRegex(contract.Held, "CSV_PROFILE"):
+            with self.assertRaisesRegex(contract.Held, "CSV_DELTA_CHANGED"):
                 reviewed.check_csv_projection(entry, {"Env": restored}, {})
 
     def test_direct_cannot_be_relabelled_as_restore(self):
@@ -241,10 +262,10 @@ class DirectRelease(unittest.TestCase):
         delta = {"env": plan["modules"]["mcp"]["direct"], "directories": []}
         active = data["properties"]["mcp"]
         forged = dict(module="mcp", configDelta=delta,
-                      csvV2=dict(module="mcp", phase="restore", export=csv.H(data), expected=active,
+                      csvV2=dict(module="mcp", phase="restore", mode="apply", source=data, export=csv.H(data), expected=active,
                                  delta=contract.digest(delta), retained=[]))
         request = {"Env": [k + "=" + v for k, v in active.items()]}
-        with self.assertRaisesRegex(contract.Held, "CSV_INVERSE"):
+        with self.assertRaisesRegex(contract.Held, "CSV_(PROFILE|DELTA_CHANGED)"):
             reviewed.check_csv_projection(forged, request, {})
 
     def test_mcp_two_steps(self):
@@ -285,6 +306,128 @@ class DirectRelease(unittest.TestCase):
                 csv.prepare(dict(data, direct=invalid))
         with self.assertRaises(csv.Mismatch):
             csv.prepare(dict(data, mcpReplicas=inventory(DISABLED)))
+
+
+class ReviewedFindings(unittest.TestCase):
+    """Review of task 153: every fragment is rebuilt from the approved export."""
+
+    def setUp(self):
+        self.data = direct_export()
+        self.plan = csv.prepare(self.data)
+
+    def deliver(self, phase):
+        return profile.csv_delivery(self.data, phase, proposed(self.plan, phase))
+
+    def test_off_phase_cannot_omit_a_switch(self):
+        switches = {RUN_ENV.replace("RUN", "ROW_MODEL"), RUN_ENV.replace("RUN", "ROW_MODEL_V2")}
+        active = environment("mcp", self.data["properties"])
+        for phase in ("install", "rollback", "restore"):
+            entry = dict(deepcopy(self.deliver(phase)["mcp"]), module="mcp")
+            proof, delta = entry["csvV2"], entry["configDelta"]
+            delta["env"] = [r for r in delta["env"] if r["name"] not in switches]
+            for key in switches:
+                del proof["expected"][key]
+            proof["delta"] = contract.digest(delta)
+            state = active if phase != "install" else [
+                *environment("mcp", self.data["before"]), *(k + "=true" for k in sorted(switches))]
+            request = {"Env": config_delta.changed_env(state, delta["env"], state)}
+            self.assertTrue(switches <= {e.removesuffix("=true") for e in request["Env"]})
+            with self.subTest(phase=phase), self.assertRaisesRegex(contract.Held, "CSV_DELTA_CHANGED"):
+                reviewed.check_csv_projection(entry, request, {})
+            # Restoring only the delta does not hide the incomplete expectations.
+            entry["configDelta"] = self.deliver(phase)["mcp"]["configDelta"]
+            proof["delta"] = contract.digest(entry["configDelta"])
+            request = {"Env": active}
+            with self.subTest(phase=phase, part="expected"), self.assertRaisesRegex(contract.Held, "CSV_PROFILE"):
+                reviewed.check_csv_projection(entry, request, {})
+
+    def test_inverse_phases_are_not_interchangeable(self):
+        active = environment("mcp", self.data["properties"])
+        for phase, other in (("rollback", "restore"), ("restore", "rollback")):
+            entry = dict(self.deliver(phase)["mcp"], module="mcp")
+            request = {"Env": config_delta.changed_env(active, entry["configDelta"]["env"], active)}
+            reviewed.check_csv_projection(entry, request, {})
+            entry["csvV2"]["phase"] = other
+            with self.subTest(phase=phase), self.assertRaisesRegex(contract.Held, "CSV_DELTA_CHANGED"):
+                reviewed.check_csv_projection(entry, request, {})
+
+    def test_image_update_retains_the_active_configuration(self):
+        self.enterContext(after_policy())  # The configured policy may expire while the module is in service.
+        for phase in ("activate", "direct"):
+            delivery = profile.csv_retention(self.data, phase)
+            self.assertEqual(set(delivery), set(csv.A2_MODULES))
+            for module, fragment in delivery.items():
+                with self.subTest(phase=phase, module=module):
+                    self.assertNotIn("configDelta", fragment)
+                    active = environment(module, self.data["properties"])
+                    entry, old = predecessor(module, fragment, active)
+                    if module in self.data["directories"]:
+                        with self.assertRaisesRegex(contract.Held, "DIRECTORY_MOUNT_CHANGED"):
+                            operation.create_projection(entry, old, {})
+                        old = config_delta.expected_after(old, {"directories": self.data["directories"][module]})
+                    request = operation.create_projection(entry, old, {})
+                    self.assertEqual(request["Env"], active)
+                    # Retention proves an already active predecessor. It can never be an activation.
+                    for env in (environment(module, self.data["before"]), active[1:]):
+                        inactive = deepcopy(old)
+                        inactive["Config"]["Env"] = env
+                        with self.assertRaisesRegex(contract.Held, "CSV_PROPERTY/"):
+                            operation.create_projection(entry, inactive, {"Env": active})
+                    for mode in ("apply", "other"):
+                        relabelled = dict(entry, csvV2=dict(fragment["csvV2"], mode=mode))
+                        with self.assertRaisesRegex(contract.Held, "CSV_(PROFILE|DELTA_CHANGED)"):
+                            operation.create_projection(relabelled, old, {})
+                    with self.assertRaisesRegex(contract.Held, "CSV_PREDECESSOR_REQUIRED"):
+                        reviewed.check_csv_projection(entry, request, {})
+
+    def test_applied_delta_cannot_be_relabelled_as_retained(self):
+        for phase in ("activate", "direct"):
+            fragment = deepcopy(self.deliver(phase)["mcp"])
+            fragment["csvV2"]["mode"] = "retain"
+            entry, old = predecessor("mcp", fragment, environment("mcp", self.data["before"]))
+            with self.assertRaisesRegex(contract.Held, "CSV_DELTA_CHANGED"):
+                reviewed.check_csv_projection(entry, {"Env": old["Config"]["Env"]}, {}, old=old)
+
+    def test_policy_expiry_after_approval(self):
+        compiled = {phase: self.deliver(phase) for phase in ("activate", "direct")}
+        with after_policy():
+            for phase, delivery in compiled.items():
+                for module in csv.A2_MODULES:
+                    entry = dict(delivery[module], module=module)
+                    request = {"Env": environment(module, self.data["properties"])}
+                    reviewed.check_csv_projection(entry, request, {})
+                    with self.assertRaisesRegex(contract.Held, "CSV_ADMISSION"):
+                        reviewed.check_csv_admission(entry)
+            for phase in ("install", "activate", "direct"):
+                with self.assertRaisesRegex(csv.Mismatch, "OUF_ONB_ROW_CONTROL_ROUTES_FILE"):
+                    self.deliver(phase)
+            for phase in ("rollback", "restore"):
+                delivery = self.deliver(phase)
+                for module in csv.A2_MODULES:
+                    entry = dict(delivery[module], module=module)
+                    active = environment(module, self.data["properties"])
+                    request = {"Env": config_delta.changed_env(active, entry["configDelta"]["env"], active)}
+                    reviewed.check_csv_projection(entry, request, {})
+                    reviewed.check_csv_admission(entry)
+        for delivery in compiled.values():
+            reviewed.check_csv_admission(dict(delivery["mcp"], module="mcp"))
+
+    def test_expired_forward_profile_stops_at_plan(self):
+        entry = dict(self.deliver("direct")["mcp"], module="mcp")
+        with after_policy():
+            result = operation.plan(entry)  # No runtime. The check precedes every Docker read.
+        self.assertEqual((result["status"], result["reason"]), ("HELD", "CSV_ADMISSION"))
+
+    def test_source_is_private_in_every_phase(self):
+        deliveries = {phase: self.deliver(phase) for phase in csv.PHASES}
+        deliveries["retain"] = profile.csv_retention(self.data, "direct")
+        for phase, delivery in deliveries.items():
+            for module in csv.A2_MODULES:
+                with self.subTest(phase=phase, module=module):
+                    self.assertEqual(delivery[module]["csvV2"]["source"], self.data)
+                    # Even alone, the proof selects keyed fingerprints for all public bindings.
+                    self.assertTrue(contract.private_profile({"csvV2": {"source": self.data}}))
+                    self.assertTrue(contract.private_profile(dict(csvV2=delivery[module]["csvV2"])))
 
 
 class LocalListener(unittest.TestCase):

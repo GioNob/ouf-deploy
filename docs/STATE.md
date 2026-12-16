@@ -5,7 +5,10 @@
 riconciliazione OWNER al banco. Opzioni spente per impostazione predefinita.
 Verifica offline. Per il sito restano esportazione privata, inventario
 repliche per il diretto, confronto con M8 e verifica dei materiali, dei
-permessi e dei rilasci dei moduli. Nessuna modifica runtime o concessione THS.
+permessi e dei rilasci dei moduli. Dopo la review A2 ricompila ogni fase
+dall’esportazione privata, i ritorni non dipendono dalla scadenza e il solo
+cambio immagine usa un mantenimento esplicito. Nessuna modifica runtime o
+concessione THS.
 
 15 dicembre 2026 · Task 119-b. La [tabella di ripresa A2](OUF_SEMANTIC_T2_RELEASE_ANY_ORIGIN.md#ripresa-e-ritorno-della-coda-sql)
 descrive il prefisso SQL verificato e il ritorno alla 46. Dai prefissi

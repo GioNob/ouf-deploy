@@ -10,6 +10,7 @@ from .selection import TRIPLE, instant
 
 PROFILE = ROOT / "profiles/row-model/csv-v2.json"
 if __package__ == "row_model_profiles":
+    from module_release.contract import digest as release_digest
     from module_release.frame_spec import SpecHeld, directory_mount, disjoint, path
     if Path(__file__).with_name("local.py").is_file():  # Isolated A2 library
         from . import local
@@ -18,11 +19,14 @@ if __package__ == "row_model_profiles":
         from analysis_mandate_deploy import local
 else:
     from tools.analysis_mandate_deploy import local
+    from tools.module_release.contract import digest as release_digest
     from tools.module_release.frame_spec import SpecHeld, directory_mount, disjoint, path
 
 AUTH_PREFIX, MCP_PREFIX, RUN_ENV = local.AUTH_PREFIX, local.MCP_PREFIX, local.RUN_ENV
 PIN = "sha256:80673ddd8bd13b84220ae8602f52605e6bf3b5c6f823010640d8a0507b6b1306"
 FORWARD = ("activate", "direct")
+INVERSE = ("rollback", "restore")
+PHASES = ("install", *FORWARD, *INVERSE)
 A2_MODULES = ("onboarding", "ingestion", "udp", "mcp")
 ROLES = ("mcp", "semantic", "onboarding", "authorization", "ingestion", "udp")
 O = "OUF_ONB_ROW_MODEL_"
@@ -186,7 +190,8 @@ def validate_value(name, value, rule, refs, matrix, now, synthetic):
         elif rule == "triple":
             valid = value.split(",") == TRIPLE
         elif rule == "instant":
-            valid = "T" in value and instant(value) <= now
+            since = instant(value)
+            valid = "T" in value and (now is None or since <= now)
         elif rule == "url":
             valid = url(value, synthetic)
         elif rule == "host":
@@ -316,8 +321,9 @@ def control_routes(export, profile, refs, now):
         if operations[key] == "PREFLIGHT":
             until = row.get("policyUntil", "")
             try:
-                check(re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z", until)
-                      and instant(until) > now, name)
+                check(re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z", until), name)
+                expiry = instant(until)
+                check(now is None or expiry > now, name)
             except ValueError:
                 raise Mismatch(name) from None
             expected.update(gatewayCertificateSha256="sha256:" + refs["ingestionPeer"],
@@ -426,8 +432,11 @@ def mcp_plan(before, replicas):
     return {"phases": ["direct"]}
 
 
-def prepare(export, *, now=None, synthetic=False):
+def prepare(export, *, now=None, synthetic=False, admit=True):
     """Produce property deltas. Only pre_apply can admit a phase.
+
+    admit=False rebuilds the same plan without consulting the clock. Use it
+    only for an already approved export, an inverse or a retained state.
 
     With direct=true, mcpReplicas.expected lists the replica IDs and
     mcpReplicas.observed maps each ID to the RUN and batch ENV entries,
@@ -469,7 +478,7 @@ def prepare(export, *, now=None, synthetic=False):
     installation_options(export, modules, refs, use_local)
     result = {}
     plan = {"modules": result, "pending": profile["pending"]}
-    now = now or datetime.now(timezone.utc)
+    now = (now or datetime.now(timezone.utc)) if admit else None
     for module, bindings in modules.items():
         target = export["properties"][module]
         old = export["before"][module]
@@ -528,17 +537,22 @@ def prepare(export, *, now=None, synthetic=False):
     return plan
 
 
-def compare(export, phase, proposed, *, now=None):
-    """Recompute and compare all six proposals without granting execution."""
+def plan_phase(export, phase, *, now=None, admit):
+    """Return the plan only when all six modules can take this phase together."""
+    check(phase in PHASES, "phase")
     if phase in ("direct", "restore"):
         check(type(export) is dict and export.get("direct") is True, "phase")
-    else:
-        check(phase in ("install", "activate", "rollback"), "phase")
-    result = prepare(export, now=now)
+    result = prepare(export, now=now, admit=admit)
+    if any(phase not in phases for phases in result["modules"].values()):
+        raise Mismatch(result["mcpPlan"]["reason"])
+    return result
+
+
+def compare(export, phase, proposed, *, now=None):
+    """Recompute and compare all six proposals without granting execution."""
+    result = plan_phase(export, phase, now=now, admit=phase not in INVERSE)
     closed(proposed, result["modules"], "delta")
     for module, phases in result["modules"].items():
-        if phase not in phases:
-            raise Mismatch(result["mcpPlan"]["reason"])
         rows = proposed[module]
         check(type(rows) is list, "delta." + module)
         for index, expected in enumerate(phases[phase]):
@@ -557,8 +571,6 @@ def pre_apply(export, phase, proposed, *, now=None):
 def check_admission(plan, phase):
     if phase in FORWARD and plan["pending"]:
         raise Mismatch(next(iter(plan["pending"])))
-    if phase == "direct":
-        check(plan.get("mcpPlan", {}).get("phases") == ["direct"], "phase")
 
 
 def offline(args):
@@ -613,7 +625,7 @@ def projection(export, plans, module, phase):
     # and absent M8 settings. A2 compares this again against the real CREATE.
     projected = {environment(k): v for k, v in export["properties"][module].items()}
     if phase not in FORWARD:
-        inverse = "restore" if phase == "restore" else "rollback"
+        inverse = phase if phase in INVERSE else "rollback"
         for row in plans[module][inverse]:
             projected[environment(row["name"])] = row["after"]
     if module == "mcp":
@@ -623,3 +635,29 @@ def projection(export, plans, module, phase):
         for key in sorted(local.EXTERNAL | local.OPTIONAL):
             projected.setdefault(environment(AUTH_PREFIX + key), None)
     return delta, projected
+
+
+def fragment(export, plans, module, phase, *, retain=False):
+    """The only form of an A2 fragment. The executor rebuilds it and compares.
+
+    "apply" carries the delta of the phase. "retain" states that the result of
+    the phase is already in service and carries no delta, so that an image
+    update keeps the same values and directories. An empty delta is retained.
+    """
+    delta, expected = projection(export, plans, module, phase)
+    if retain:
+        delta["env"] = []
+    applied = bool(delta["env"])
+    proof = {"phase": phase, "export": H(export), "module": module, "expected": expected,
+             "delta": release_digest(delta), "retained": [] if applied else delta["directories"],
+             "mode": "apply" if applied else "retain", "source": deepcopy(export)}
+    return {"csvV2": proof, **({"configDelta": delta} if applied else {})}
+
+
+def rebuild(proof):
+    """Reproduce an approved fragment from its export alone, at any later time."""
+    phase, retain = proof["phase"], proof["mode"] == "retain"
+    plan = plan_phase(proof["source"], phase, admit=False)
+    if not retain:
+        check_admission(plan, phase)
+    return fragment(proof["source"], plan["modules"], proof["module"], phase, retain=retain)

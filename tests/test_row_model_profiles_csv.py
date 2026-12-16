@@ -411,7 +411,7 @@ class DynamicCSV(unittest.TestCase):
         data = json.loads(re.sub(r"<([a-z0-9-]+)>", r"\1", json.dumps(self.data)))
         entry, old = self.baseline("udp", data, self.compose(data)[0])
         entry["csvV2"]["phase"] = "activate"
-        with self.assertRaisesRegex(contract.Held, "CSV_PROFILE"):
+        with self.assertRaisesRegex(contract.Held, "CSV_DELTA_CHANGED"):
             operation.create_projection(entry, old, {})
 
     def test_spring_effective_create(self):
