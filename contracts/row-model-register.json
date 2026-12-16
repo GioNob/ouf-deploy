@@ -6,11 +6,11 @@
       "version": 2,
       "owner": "ouf-deploy",
       "class": "configurazione",
-      "archive": "profile.json e delta spento. Per nodo e replica, riferimenti di rete, URL e percorsi, tenant, realm, issuer, audience, sessione trusted e CSRF, limiti, opzioni ed exchange Gateway, matrice RowDraft e row-control, routes-file con sei scope e lookup, pin client/Gateway e decision-path I, workload U, storico e SPRING_FLYWAY_LOCATIONS.",
+      "archive": "profile.json e delta spento. Per nodo e replica, riferimenti di rete, URL e percorsi, tenant, realm, issuer, audience, sessione trusted e CSRF, limiti, opzioni ed exchange Gateway, matrice RowDraft e row-control, routes-file con sei scope e lookup, pin client/Gateway e decision-path I, workload U, storico e SPRING_FLYWAY_LOCATIONS. Per il rinnovo CSV conservare parametri del sito, configurazione derivata e modelli systemd compilati, senza segreti.",
       "secrets": false,
       "capture": "Custode A2. Acquisire H di profilo, matrice estratta, riferimenti client e TLS separati O/Authorization per destinatario e tokenFile per scope. Nessun materiale risolto.",
       "restore": "Ripristinare per nodo il delta spento e i percorsi approvati. Confrontare prima di ogni avvio le due location UDP, le rotte e i legami IAM. Nessun grant implicito.",
-      "test": "Confrontare matrice dei candidati, pin del profilo, manifest pubblico e nove assenze MCP."
+      "test": "Confrontare matrice dei candidati, pin del profilo, manifest pubblico e nove assenze MCP. Rigenerare la configurazione dei token CSV e confrontare percorsi host, GID e intervallo del timer."
     },
     {
       "id": "deploy.row-model.selection",
@@ -28,10 +28,10 @@
       "version": 2,
       "owner": "ouf-deploy",
       "class": "segreti",
-      "archive": "Chiavi CSV per generazione, chiave avvio APISIX, token-directory I, credenziali IAM, chiavi e certificati client O e Authorization separati per destinatario, token distinti per scope, truststore e profili privati dei driver.",
+      "archive": "Chiavi CSV per generazione, chiave avvio APISIX, token-directory I, credenziali IAM inclusi i segreti dei client CSV, chiavi e certificati client O e Authorization separati per destinatario, token distinti per scope, truststore e profili privati dei driver.",
       "secrets": true,
-      "capture": "Custode segreti. Conservare versioni cifrate e ACL separatamente, mai ENV risolto o materiale nei report.",
-      "restore": "Ripristinare bind RO e ACL separati. Riemettere token scaduti. Drenare prima di cambiare versione CSV su tutte le repliche e verificare la separazione dalla chiave di avvio.",
+      "capture": "Custode segreti. Conservare versioni cifrate e ACL separatamente, mai ENV risolto o materiale nei report. Escludere token CSV effimeri e temporanei dalla cattura.",
+      "restore": "Ripristinare bind RO e ACL separati. Riemettere token scaduti e tutti i token CSV. Eseguire verifica offline. Drenare prima di cambiare versione CSV su tutte le repliche e verificare la separazione dalla chiave di avvio.",
       "test": "Verificare file regolare, 32 byte CSV, cambio replica, rotazione e ritorno. Provare rifiuto del client non fidato."
     },
     {
