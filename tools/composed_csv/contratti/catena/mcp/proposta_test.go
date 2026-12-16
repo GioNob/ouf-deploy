@@ -2,10 +2,12 @@ package analysis
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"testing"
 	"time"
 
+	"github.com/GioNob/ouf-mcp-server/internal/manifest"
 	"github.com/google/uuid"
 )
 
@@ -33,6 +35,38 @@ func TestCatenaProposta(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		scriviProposta(t, name, d, rev)
+	}
+}
+
+// La chiave della fixture perde la proprietà pubblicata: MCP stesso costruisce la lettura con la chiave solo locale,
+// per una pratica con l'accesso per colonna, e poi la proposta.
+func TestCatenaPropostaLocale(t *testing.T) {
+	d, items, reading := csvFixture(t)
+	t.Setenv(manifest.CSVLocalKeySetting, "true")
+	d.Start.CSV.Pin.AccessPolicyRef = csvAccessPolicy
+	items[0].Disposition = TableDisposition{Kind: "OPEN", ReasonCode: "NO_FIT_CANDIDATE"}
+	items[0].Search.PublishedSearch = true
+	items[1].Disposition.Publication.SemanticID = "urn:fixture:prisma:titolo"
+	_, err := BuildCSV(d, items, reading, nil)
+	var chiave *CSVKeyPropertyError
+	if !errors.As(err, &chiave) {
+		t.Fatalf("attesa la domanda sulla chiave: %v", err)
+	}
+	chiave.alternatives(d, items, reading, nil)
+	if chiave.LocalPlan == nil {
+		t.Fatal("MCP non offre la chiave locale")
+	}
+	rev, err := BuildCSV(d, items, *chiave.LocalPlan, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scriviProposta(t, "locale", d, rev)
+}
+
+func scriviProposta(t *testing.T, name string, d TableDraft, rev CSVRevision) {
+	t.Helper()
+	{
 		rev.Started, rev.CommandKey = time.Now().UTC(), uuid.NewString()
 		args := rev.proposal(d.Start)
 		h, err := mutationHash("PROPOSE", args)

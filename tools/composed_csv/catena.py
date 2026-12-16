@@ -161,10 +161,17 @@ def prova(banco: Banco, csv130: Path | None = None) -> int:
     inizio, c = time.monotonic(), Catena(banco)
     if c.prepara():
         c.go("analysis", "TestCatenaProposta", "proposta_test.go")
+        c.java("semantic", "semantic.application.CatenaPin", "catalogo")
+        c.java("onboarding", "onboarding.application.CatenaPin")
+        c.java("semantic", "semantic.application.CatenaPin", "lettura")
+        c.go("analysis", "TestCatenaPin", "pin_test.go")
         c.java("onboarding", "onboarding.application.CatenaProposta", "proposta")
         c.java("semantic", "semantic.application.CatenaVerifica", "proposta")
         c.java("onboarding", "onboarding.application.CatenaProposta", "verifica")
         c.java("semantic", "semantic.application.CatenaVerifica", "termini")
+        c.go("analysis", "TestCatenaPropostaLocale", "proposta_test.go")
+        for modulo, classe in (("onboarding", "CatenaProposta"), ("semantic", "CatenaVerifica"), ("onboarding", "CatenaProposta")):
+            c.java(modulo, f"{modulo}.application.{classe}", "locale")
         c.java("onboarding", "onboarding.application.CatenaCandidato")
         for modulo, pacchetto in (("onboarding", "onboarding.application"), ("ingestion", "ingestion"), ("udp", "udp")):
             c.java(modulo, f"{pacchetto}.CatenaCodici")

@@ -93,6 +93,7 @@ class StrictServer:
         self.revision = self.posts = 0
         self.calls, self.cards, self.commands = [], [], []
         self.attachment = attachment
+        self.local_key = None  # colonna chiave senza proprietà pubblicata
         self.tools = dict.fromkeys(("source.file.profile", "source.file.preview", "source.analysis.plan",
                                     "source.analysis.read", "source.analysis.decide", "source.file.upload.status",
                                     "source.onboarding.review.prepare", "source.onboarding.read",
@@ -268,6 +269,17 @@ class StrictServer:
             exact(args, "analysisId commandKey expectedRevision rowAction csvPlan")
             assert args["expectedRevision"] == 17 and args["rowAction"] == "PROPOSE"
             assert args["commandKey"] == self.offered
+            plan = args["csvPlan"]
+            if self.local_key and not any("target" in f for f in plan["fields"].values()):
+                fields = {k: v for k, v in plan["fields"].items() if k != self.local_key}
+                fields[self.local_key] = dict(target=dict(node="record", role="LOCAL_KEY", direction="FORWARD"))
+                self.offered = uid()
+                option = alternative(call("analysis.decide", analysisId=BATCH, expectedRevision=17, rowAction="PROPOSE",
+                                          commandKey=self.offered, csvPlan=dict(plan, fields=fields)))
+                other = alternative(call("analysis.decide", analysisId=BATCH, expectedRevision=17, batchId=self.review_id,
+                                         commandKey=uid(), decisions=[dict(ordinal=0, action="REFORMULATE", intent="identificativo")]))
+                return dict(code="CSV_KEY_PROPERTY_REQUIRED", next=step("BLOCKED", reasonCode="CSV_KEY_PROPERTY_REQUIRED",
+                                                                        actor="AGENT", alternatives=[option, other]))
             self.commands.append(args["commandKey"])
             self.revision += 1
             self.build(args["csvPlan"])
@@ -309,6 +321,8 @@ class StrictServer:
             start = 3 if args.get("cursor") else 0
             for i in range(start, start + 3):
                 d = dict(kind="PUBLISHED", publicationRef=dict(semanticId=f"urn:fixture:f{i}"))
+                if self.header[i] == self.local_key:
+                    d = dict(kind="OPEN")
                 draft["items"].append(dict(ordinal=i, name=self.header[i], disposition=d))
             if start == 0:
                 draft["nextCursor"] = uid()
@@ -325,7 +339,7 @@ class StrictServer:
         exact(p, "grain reason fields " + ("groups" if "groups" in p else "key") +
               (" answer" if self.revision == 2 else ""))
         for spec in p["fields"].values():
-            assert spec.keys() <= {"reason", "dependsOn"}
+            assert spec.keys() <= {"reason", "dependsOn"} or spec.keys() == {"target"} and self.local_key
         for group in p.get("groups", []):
             exact(group, "id action reason when" + (" scope key classIri" if group["action"] == "INCLUDE" else ""))
             for condition in group["when"]:
@@ -338,6 +352,8 @@ class StrictServer:
             leaves.append(dict(field=name, action="INCLUDE", reason=p["fields"].get(name, {}).get("reason", "published"), verdict="FIT",
                                target=dict(role=role, propertyIri=f"urn:fixture:f{i}"),
                                dependsOn=p["fields"].get(name, {}).get("dependsOn", [])))
+            if "target" in p["fields"].get(name, {}):
+                leaves[-1].update(target=p["fields"][name]["target"], dataAccessLabel="RESTRICTED", reason="Solo uso locale.")
         plan = dict(roots=dict(dataset="http://www.w3.org/ns/dcat#Dataset", record=self.class_ref), grain=p["grain"],
                     groups=groups, leaves=leaves, nodes=[], valueMaps=[])
         if self.revision == 2:

@@ -99,7 +99,9 @@ def choices(domain, edge, layout):
         if edge:
             names = {HEADERS[domain][i]: name for i, name in layout}
             plan["fields"] = {names[k]: v for k, v in plan["fields"].items()}
-        yield {"event": "plan", "revision": revision, "csvPlan": plan}
+        # localKey vale solo se MCP non trova una proprietà pubblicata per la chiave.
+        yield {"event": "plan", "revision": revision, "csvPlan": plan,
+               "localKey": "Il codice serve solo a distinguere le righe, senza pubblicarlo."}
 
 
 def generate(root, seed, count=12):

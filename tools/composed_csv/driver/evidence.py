@@ -184,6 +184,10 @@ def inspect_card(card, raw, asset, unit, station, challenge, proposal, items, ow
             require(not disp.get("publicationRef"),
                     "esclusione inattesa")
             abstained += 1
+        elif "target" in spec:
+            require(leaf["action"] == "INCLUDE" and leaf["target"] == spec["target"] and spec["target"]["role"] == "LOCAL_KEY"
+                    and leaf["dataAccessLabel"] == "RESTRICTED" and any(field in key for key in keys),
+                    "chiave locale discordante o non riservata")
         else:
             require(leaf["action"] == "INCLUDE" and leaf["target"]["propertyIri"] == disp["publicationRef"]["semanticId"]
                     and (leaf["target"]["role"] == "IDENTITY") == any(field in key for key in keys),

@@ -68,6 +68,27 @@ def row_class(gateway, decisions, options, row, columns):
     return matches[0]
 
 
+def local_fields(plan):
+    return {name for name, spec in plan.get("fields", {}).items()
+            if spec.get("target", {}).get("role") == "LOCAL_KEY"}
+
+
+def local_key(report, options, reading, answer):
+    """MCP chiede se un codice senza proprietà pubblicata può distinguere le righe senza essere pubblicato."""
+    require(len(options) == 1, "chiave locale ambigua")
+    plan = options[0]["csvPlan"]
+    local = local_fields(plan)
+    keys = set(plan.get("key", [])).union(*(g.get("key", []) for g in plan.get("groups", [])))
+    require(local <= keys and not local_fields(reading)
+            and all(plan.get(k) == reading.get(k) for k in ("grain", "reason", "answer", "key", "groups"))
+            and {k: v for k, v in plan["fields"].items() if k not in local}
+            == {k: v for k, v in reading["fields"].items() if k not in local},
+            "la chiave locale cambia anche altre scelte")
+    report.exchange("key", "chatbot", "driver")
+    require(answer, "uso della chiave solo locale non accettato dalla persona")
+    return options[0]
+
+
 def selection(item):
     d = item["disposition"]
     pub = d.get("publicationRef", {})
@@ -80,8 +101,10 @@ def proposal(gateway, decisions, items, class_ref, revision, feedback, recheck):
     columns = {s["name"]: s for s in map(selection, items)}
     choice = decisions.choose(gateway, "plan", revision=revision, rowClass=class_ref,
                               columns=list(columns.values()), feedback=feedback, recheck=recheck)
+    local = choice.pop("localKey", "")
     require(choice.keys() == {"event", "revision", "csvPlan"} and choice["revision"] == revision,
             "revisione della decisione errata")
+    require(isinstance(local, str), "risposta sulla chiave locale non valida")
     plan = choice["csvPlan"]
     require(not plan.get("valueMaps") and all("codelist" not in spec and "valueMapRef" not in spec
             and spec.get("reader") != "VALUE_MAP_V2" for spec in plan.get("fields", {}).values()),
@@ -100,4 +123,4 @@ def proposal(gateway, decisions, items, class_ref, revision, feedback, recheck):
     for name, column in columns.items():
         if not column["term"]:
             fields.setdefault(name, {}).setdefault("reason", "Astensione. Manca una proprietà pubblicata verificata.")
-    return plan
+    return plan, local.strip()

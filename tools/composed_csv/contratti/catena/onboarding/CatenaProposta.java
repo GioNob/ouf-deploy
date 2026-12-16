@@ -13,6 +13,7 @@ public class CatenaProposta {
 
   public static void main(String[] a) throws Exception {
     if(a[0].equals("verifica")) { verifica(); return; }
+    if(a[0].equals("locale")) { locale(); return; }
     for(String caso:List.of("difetto","aperta")) {
       var v=parse(Files.readAllBytes(Path.of("/scambio/proposta-"+caso+".json")));
       var args=v.get("args");
@@ -27,6 +28,34 @@ public class CatenaProposta {
         Files.writeString(Path.of("/scambio/bozza-"+caso+".json"),canonical(out));
       });
     }
+  }
+
+  /** Proposta con chiave solo locale e accesso per colonna, poi la verifica di Semantic se c'è già. */
+  private static void locale() throws Exception {
+    var v=parse(Files.readAllBytes(Path.of("/scambio/proposta-locale.json")));
+    var args=v.get("args");
+    byte[] csv=CSV.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+    var verifica=Path.of("/scambio/verifica-locale.json");
+    if(!Files.exists(verifica)) {
+      prova("Onboarding calcola la stessa impronta della richiesta (chiave locale)",()->
+          vero(RowIntent.original("PROPOSE",args).digest().equals(v.get("hash").asText()),"impronte diverse"));
+      prova("Onboarding accetta la proposta con chiave locale scritta da MCP",()->{
+        var bozza=RowDraft.first(UUID.fromString(args.get("analysisId").asText()),v.get("pin"),v.get("source"),args.get("basis"),null,true);
+        var colonne=RowCsv.snapshot(bozza,csv);
+        RowCsv.keys(bozza,colonne,true);
+        var out=JSON.createObjectNode();
+        out.set("basis",bozza);
+        out.set("columns",colonne);
+        Files.writeString(Path.of("/scambio/bozza-locale.json"),canonical(out));
+      });
+      return;
+    }
+    var c=parse(Files.readAllBytes(verifica));
+    prova("Onboarding accetta la verifica di Semantic (chiave locale)",()->{
+      RowModel.validate(c.get("model"),c.get("manifest"),true);
+      vero(RowDraft.basis(c.get("model")).equals(v.at("/args/basis")),"la base è cambiata");
+    });
+    prova("Onboarding non chiede fra i termini la chiave locale",()->new RowCsvTerms(c.get("model"),v.get("pin"),true).request());
   }
 
   private static void verifica() throws Exception {

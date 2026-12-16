@@ -75,6 +75,24 @@ class DriverTests(unittest.TestCase):
                 for key in ("basisHash", "planHash", "command", "receipt", "challenge"):
                     self.assertNotEqual(steps[0]["fingerprints"][key], steps[1]["fingerprints"][key])
 
+    def test_local_key(self):
+        self.load("C")
+        self.server.local_key = "id_sede"
+        steps = self.drive()
+        self.assertEqual([s["outcome"] for s in steps], ["PASS"] * 5, [s["firstDivergence"] for s in steps])
+        leaf = next(x for x in self.server.cards[1]["rowModel"]["plan"]["leaves"] if x["field"] == "id_sede")
+        self.assertEqual(leaf["target"]["role"], "LOCAL_KEY")
+
+    def test_local_key_refused(self):
+        self.load("C")
+        self.server.local_key = "id_sede"
+        self.lines = b"\n".join(
+            json.dumps({k: v for k, v in parse(x).items() if k != "localKey"}).encode() for x in self.lines.splitlines()) + b"\n"
+        steps = self.drive()
+        self.assertEqual(steps[0]["outcome"], "ERROR")
+        self.assertEqual(steps[0]["firstDivergence"]["reason"], "uso della chiave solo locale non accettato dalla persona")
+        self.assertEqual(self.server.commands, [])
+
     def test_external_attachment(self):
         self.doc["upload"] = {"fileId": "file_fake", "downloadUrlFile": "url"}
         self.server = StrictServer(self.raw, attachment=True)

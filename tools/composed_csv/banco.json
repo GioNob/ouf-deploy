@@ -5,7 +5,7 @@
     "mcp": {"sorgente": "../../../wt-128m", "rif": "3ac1d22"},
     "gateway": {"sorgente": "../../../wt-128g", "rif": "3677ad1"},
     "onboarding": {"sorgente": "../../../wt-128o", "rif": "781a365"},
-    "semantic": {"sorgente": "../../../wt-128s", "rif": "33860eb"},
+    "semantic": {"sorgente": "../../../wt-128s", "rif": "d63bf74"},
     "ingestion": {"sorgente": "../../../wt-128i", "rif": "749a50a7"},
     "udp": {"sorgente": "../../../wt-128u", "rif": "1104aac"}
   },

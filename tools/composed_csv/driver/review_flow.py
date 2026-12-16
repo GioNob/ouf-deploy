@@ -6,7 +6,7 @@ import time
 from datetime import datetime
 
 from .common import Divergence, digest, fingerprint, require, sha, uuid
-from .decisions import proposal, row_class
+from .decisions import local_fields, local_key, proposal, row_class
 from .evidence import Report, challenge_expiry, check_feedback, compare, inspect_card, reasons, same_notes
 from .publication import Publication
 from .mcp import COMMANDS, DECIDE, PLAN, PREPARE, PREVIEW, PROFILE, READ, SEARCH, UPLOAD, WAIT, Gateway, https
@@ -230,8 +230,8 @@ class Flow:
         selected = self.draft["rowClass"]["classRef"]
         require(selected and (not self.chosen or selected == self.chosen), "classe discordante")
         self.revision += 1
-        self.reading = proposal(self.gateway, self.decisions, self.items, selected,
-                                self.revision, self.feedback, self.recheck)
+        self.reading, self.local_answer = proposal(self.gateway, self.decisions, self.items, selected,
+                                                   self.revision, self.feedback, self.recheck)
         matching = [args for args in plans if args.get("csvPlan", self.reading) == self.reading]
         require(len(matching) == 1, "proposta assente o ambigua")
         args = matching[0]
@@ -242,6 +242,11 @@ class Flow:
 
     def choose(self, options):
         calls = [(a["tool"], a["arguments"]) for a in options if a.get("tool") in self.gateway.tools]
+        local = [args for tool, args in calls if tool == DECIDE and local_fields(args.get("csvPlan") or {})]
+        if local and self.reading:
+            args = local_key(self.report, local, self.reading, self.local_answer)
+            self.reading, self.proposal_key = args["csvPlan"], args["commandKey"]
+            return DECIDE, args
         choices = [args for tool, args in calls if tool == DECIDE and "rowClassChoice" in args]
         if choices:
             row = (self.draft or {}).get("rowClass", {})

@@ -13,19 +13,17 @@ import java.util.*;
 public class CatenaVerifica {
   public static void main(String[] a) throws Exception {
     if(a[0].equals("termini")) { termini(); return; }
-    var bozza=Path.of("/scambio/bozza-aperta.json");
+    boolean locale=a[0].equals("locale");
+    String nota=locale?" (chiave locale)":"";
+    var bozza=Path.of(locale?"/scambio/bozza-locale.json":"/scambio/bozza-aperta.json");
     if(!Files.exists(bozza)) return;
-    var radice=Path.of("contracts/ouf.row-model.v2");
-    var manifest=read(Files.readAllBytes(radice.resolve("catalogo.json")));
-    var generazione=read(Files.readAllBytes(radice.resolve("esempi/bundle-attesa.json"))).get("generation").asText();
-    var pin=new RowModelCatalog.Catalog(manifest.get("version").asText(),
-        UUID.fromString(manifest.get("publicationSetId").asText()),hash(manifest));
-    var verifica=new RowModelAssessmentService(RowModelMirror.synthetic(manifest.get("turtle").asText(),generazione),pin.hash());
-    var rilascio=new RowModelCatalog.Release(null,new RowModelCatalog.View(pin,generazione),canonical(manifest).getBytes(UTF_8),verifica);
+    var rilascio=rilascio();
+    var manifest=read(rilascio.manifest());
+    var verifica=rilascio.evaluator();
     var v=read(Files.readAllBytes(bozza));
     var base=(ObjectNode)v.get("basis");
-    prova("Semantic accetta la forma della proposta",()->validate(base));
-    prova("Semantic verifica la proposta con esito PASS",()->{
+    prova("Semantic accetta la forma della proposta"+nota,()->{ if(locale) validate(base,true); else validate(base); });
+    prova("Semantic verifica la proposta con esito PASS"+nota,()->{
       var profilo=new RowModelProfile(base,Map.of());
       var u=base.at("/source/unitProfileRef");
       var fonte=new RowModelNegotiation.Source(base.at("/source/sourceId").asText(),UUID.fromString(u.get("profileId").asText()),
@@ -39,17 +37,28 @@ public class CatenaVerifica {
         e.getValue().forEach(c->valori.add(c.isNull()?null:c.asText()));
         colonne.put(e.getKey(),valori);
       }
-      var esito=verifica.assess(canonical(base).getBytes(UTF_8),canonical(manifest).getBytes(UTF_8),colonne,codici);
+      var esito=locale?RowModelCsv.assessLocal(base,rilascio,colonne,codici)
+          :verifica.assess(canonical(base).getBytes(UTF_8),canonical(manifest).getBytes(UTF_8),colonne,codici);
       var modello=base.deepCopy();
       modello.set("result",JSON.valueToTree(esito.result()));
-      validate(modello);
+      if(locale) validate(modello,true); else validate(modello);
       var out=JSON.createObjectNode();
       out.set("model",modello);
       out.set("manifest",manifest);
-      Files.writeString(Path.of("/scambio/verifica.json"),canonical(out));
+      Files.writeString(Path.of(locale?"/scambio/verifica-locale.json":"/scambio/verifica.json"),canonical(out));
       vero("PASS".equals(esito.result().status().toString()),esito.result().rules().stream()
           .filter(r->!"PASS".equals(r.status().toString())).toList().toString());
     });
+  }
+
+  static RowModelCatalog.Release rilascio() throws Exception {
+    var radice=Path.of("contracts/ouf.row-model.v2");
+    var manifest=read(Files.readAllBytes(radice.resolve("catalogo.json")));
+    var generazione=read(Files.readAllBytes(radice.resolve("esempi/bundle-attesa.json"))).get("generation").asText();
+    var pin=new RowModelCatalog.Catalog(manifest.get("version").asText(),
+        UUID.fromString(manifest.get("publicationSetId").asText()),hash(manifest));
+    var verifica=new RowModelAssessmentService(RowModelMirror.synthetic(manifest.get("turtle").asText(),generazione),pin.hash());
+    return new RowModelCatalog.Release(null,new RowModelCatalog.View(pin,generazione),canonical(manifest).getBytes(UTF_8),verifica);
   }
 
   /** Risponde con il tipo vero della risposta. La presenza nella pubblicazione, che sta nel database, qui è data per buona. */
