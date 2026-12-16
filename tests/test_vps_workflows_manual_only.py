@@ -72,7 +72,7 @@ class ManualVpsWorkflows(unittest.TestCase):
                      "ingestion-module-release", "vertical-mock-module-release",
                      "gateway-authority-module-release", "gateway-iam-adapter-module-release",
                      "gateway-source-api-module-release", "gateway-analysis-batch-module-release", "gateway-release",
-                     "semantic-a2-cutover", "semantic-database-migration", "source-api-quota"):
+                     "semantic-a2-cutover", "semantic-database-migration", "source-api-quota", "gateway-policy-token"):
             with self.subTest(workflow=name):
                 jobs = yaml.safe_load((WORKFLOWS / (name + ".yml")).read_bytes())["jobs"]
                 self.assertIn("ouf-vps-test", jobs["plan"]["runs-on"])
@@ -96,7 +96,8 @@ class ManualVpsWorkflows(unittest.TestCase):
     def test_gateway_source_api_release_and_transport_require_protected_default_branch(self):
         for name, job in (("gateway-source-api-module-release", "intent"),
                           ("gateway-analysis-batch-module-release", "intent"),
-                          ("java-module-artifact-transport", "transport"), ("source-api-quota", "intent")):
+                          ("java-module-artifact-transport", "transport"), ("source-api-quota", "intent"),
+                          ("gateway-policy-token", "intent")):
             with self.subTest(workflow=name):
                 workflow = yaml.safe_load((WORKFLOWS / (name + ".yml")).read_bytes())
                 self.assertEqual(workflow["jobs"][job]["if"],

@@ -157,6 +157,10 @@ D144_SOURCE_PATHS = frozenset({
     "tools/semantic_application_cutover/gated_creation_plan.py",
 })
 
+# Sprint 05 task 157 adds one closed operation to the mandate. Protect the lines of its main base.
+GATEWAY_TOKEN_SOURCE_REFERENCE = "c48ac3e95113e917a003cd1c97553595d999ef41"
+GATEWAY_TOKEN_SOURCE_PATHS = frozenset({"tools/privileged_executor/mandate.py"})
+
 
 def installer_plan(root, profile, fail_read=0):
     # Supply private, root-owned metadata for the temporary profile on unprivileged hosts.
@@ -771,6 +775,7 @@ class NoDeltaParity(unittest.TestCase):
         references.update(dict.fromkeys(INSTALLER_09_SOURCE_PATHS, INSTALLER_09_SOURCE_REFERENCE))
         references.update(dict.fromkeys(A2_JOINT_SOURCE_PATHS, A2_JOINT_SOURCE_REFERENCE))
         references.update(dict.fromkeys(D144_SOURCE_PATHS, D144_SOURCE_REFERENCE))
+        references.update(dict.fromkeys(GATEWAY_TOKEN_SOURCE_PATHS, GATEWAY_TOKEN_SOURCE_REFERENCE))
         paths.update(references)
         checks = {(path, references.get(path, T2_SOURCE_REFERENCE)) for path in paths}
         for path, reference in sorted(checks):
