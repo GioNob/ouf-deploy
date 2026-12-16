@@ -181,11 +181,14 @@ class R3Runbooks(unittest.TestCase):
 
     def test_semantic_t2_windows_a_and_b_match_reviewed_wrappers(self):
         # Rendered from task 88 (row-model ENV guard): the sealed delivery carries its books.
-        source = "e2d7cb0227889876437608f1f9d648b7c887f336"
-        manifest = "eee55979d141fd6e35808d0f01de55158022b0f37ae3a9c0162ea4ee94cc19c5"
-        template = blob(source, "ops/vps/r3-semantic-t2.sh.in").decode("ascii")
+        # 47 and 48 come from the later delivery of the #92/#88 pair (D-146).
+        first = ("e2d7cb0227889876437608f1f9d648b7c887f336",
+                 "eee55979d141fd6e35808d0f01de55158022b0f37ae3a9c0162ea4ee94cc19c5")
+        pair = ("d851c7ae18c46b723dec939d4bf82ff23035428d",
+                "9c54aec3c406da6968129d9df6bed36accd63f6b6620bc5bcd66282259646b34")
         pin = runpy.run_path(str(ROOT / "scripts/pin-semantic-t2-a2.py"))
-        for sequence in (46, 47, 48):
+        for sequence, (source, manifest) in ((46, first), (47, pair), (48, pair)):
+            template = blob(source, "ops/vps/r3-semantic-t2.sh.in").decode("ascii")
             for operation in ("issue", "upgrade"):
                 path = RUNBOOK_DIR / f"r3-{operation}-v{sequence}.sh"
                 with self.subTest(wrapper=path.name):

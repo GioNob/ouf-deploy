@@ -1010,18 +1010,21 @@ class AnyOrigin(unittest.TestCase):
     def test_sealed_a_delivery_and_wrappers_are_byte_identical(self):
         import hashlib
         import re
-        original = ROOT / "ops/vps/r3-issue-v46.sh"
-        revision = re.search(rb"^C=([0-9a-f]{40})$", original.read_bytes(), re.M)[1].decode()
-        books, delivery = self.pin["reviewed_delivery"](ROOT, revision, 45)
-        self.assertEqual(hashlib.sha256(delivery["SHA256SUMS"]).hexdigest(),
-                         "eee55979d141fd6e35808d0f01de55158022b0f37ae3a9c0162ea4ee94cc19c5")
-        for line in delivery["SHA256SUMS"].decode().splitlines():
-            pin, path = line.split("  ")
-            self.assertEqual(hashlib.sha256(delivery[path]).hexdigest(), pin)
-        for n in (46, 47):
-            for op in ("issue", "upgrade"):
-                name = f"r3-{op}-v{n}.sh"
-                self.assertEqual(books[name], (original.parent / name).read_bytes())
+        folder = ROOT / "ops/vps"
+        # 46 keeps its own sealed delivery. 47 and 48 belong to the later pair (D-146).
+        for origin, numbers, manifest in (
+                (45, (46,), "eee55979d141fd6e35808d0f01de55158022b0f37ae3a9c0162ea4ee94cc19c5"),
+                (46, (47, 48), "9c54aec3c406da6968129d9df6bed36accd63f6b6620bc5bcd66282259646b34")):
+            revision = re.search(rb"^C=([0-9a-f]{40})$", (folder / f"r3-issue-v{numbers[0]}.sh").read_bytes(), re.M)[1].decode()
+            books, delivery = self.pin["reviewed_delivery"](ROOT, revision, origin)
+            self.assertEqual(hashlib.sha256(delivery["SHA256SUMS"]).hexdigest(), manifest)
+            for line in delivery["SHA256SUMS"].decode().splitlines():
+                pin, path = line.split("  ")
+                self.assertEqual(hashlib.sha256(delivery[path]).hexdigest(), pin)
+            for n in numbers:
+                for op in ("issue", "upgrade"):
+                    name = f"r3-{op}-v{n}.sh"
+                    self.assertEqual(books[name], (folder / name).read_bytes())
 
     def test_delivery_seals_new_books_at_the_two_selected_sequences(self):
         generator = runpy.run_path(str(ROOT / 'scripts/gen_r3_runbook_delivery.py'))

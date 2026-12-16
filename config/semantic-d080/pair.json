@@ -1,415 +1,415 @@
 {
-  "fixture": "88b",
   "baseBranches": {
     "source": "sprint-05/task-78-semantic-avvio-sicuro",
     "target": "sprint-05/task-127-semantic-catalogo-vivo"
   },
   "drain": {
-    "recoveryBudgetSeconds": null,
-    "discoveryRetryAfterSeconds": null,
-    "retryAfterSeconds": null,
-    "maxSeconds": null,
-    "testTimeoutSeconds": null
+    "discoveryRetryAfterSeconds": 4,
+    "maxSeconds": 120,
+    "recoveryBudgetSeconds": 3600,
+    "retryAfterSeconds": 12,
+    "testTimeoutSeconds": 150
   },
+  "fixture": "88b",
   "imageChange": {
     "source": {
+      "archiveSha256": "1b59c9eb8f350941a3eb164ed6915400da67f62a18150c9dd51674a2d6540d39",
       "ci": {
-        "repository": "GioNob/ouf-semantic-registry",
-        "workflow": "module-ci.yml",
+        "artifactId": 16725008330,
+        "imageId": "sha256:83bdd27041efb3ce1a843b10fd934d456743ddf64301fec07b5d044d88420f0e",
         "imageName": "ouf-semantic-registry",
         "manifestSchema": "ouf.semantic-tested-image.v1",
         "pullRequest": 88,
+        "repository": "GioNob/ouf-semantic-registry",
+        "runAttempt": 1,
+        "runId": 49231339767,
         "sourceCommit": "2f3c3a8187feb2ef8684a9899316082d991caef0",
         "sourceTree": "e25216d6a51139253f816407758da625ad73bf6e",
-        "runId": null,
-        "runAttempt": null,
-        "artifactId": null,
-        "zipSha256": null,
-        "imageId": null
+        "workflow": "module-ci.yml",
+        "zipSha256": "f9d7207b7e4958fe91669dc0a3df8fd863228f843f8bf0d0078c3e2e078d1992"
       },
-      "sourceBranch": "sprint-05/task-80-idempotenza-discovery",
-      "testedCommit": null,
-      "archiveSha256": null,
-      "harnessSha256": null,
+      "harnessSha256": "013df9ec1ae227e224334b3e73926c6a2ec0e9c6cf682e6102cfcbfafb14638d",
       "migrations": [
         {
+          "checksum": -229176171,
           "name": "V1__semantic_registry.sql",
-          "sha256": "ef6e283fbb9e5f6c0843f565428b0a494a260fcff02a12eacc645d83b7025424",
-          "checksum": -229176171
+          "sha256": "ef6e283fbb9e5f6c0843f565428b0a494a260fcff02a12eacc645d83b7025424"
         },
         {
+          "checksum": -370046820,
           "name": "V2__governed_publication.sql",
-          "sha256": "3f860a682a1ce9e0e9c3688882ffacc13eadc26edb4fc78278e14eda24d3774b",
-          "checksum": -370046820
+          "sha256": "3f860a682a1ce9e0e9c3688882ffacc13eadc26edb4fc78278e14eda24d3774b"
         },
         {
+          "checksum": 1421470298,
           "name": "V3__discovery_jobs.sql",
-          "sha256": "2243febe37b6b8859c116a1a96dcc2edee943a5578cb1a3f672a3f45ee0f3e45",
-          "checksum": 1421470298
+          "sha256": "2243febe37b6b8859c116a1a96dcc2edee943a5578cb1a3f672a3f45ee0f3e45"
         },
         {
+          "checksum": -1092036175,
           "name": "V4__candidate_adoption.sql",
-          "sha256": "ebec889715f70df4cc41b08d362eea8b312b3ba8fa4feddf80ed5578c3a42f76",
-          "checksum": -1092036175
+          "sha256": "ebec889715f70df4cc41b08d362eea8b312b3ba8fa4feddf80ed5578c3a42f76"
         },
         {
+          "checksum": 1905797703,
           "name": "V5__validation_compatibility.sql",
-          "sha256": "6ec20c1b4fb90ec03fe9f01838f18cd2ece4fc0c6c693f0d0efed146e39a0ce1",
-          "checksum": 1905797703
+          "sha256": "6ec20c1b4fb90ec03fe9f01838f18cd2ece4fc0c6c693f0d0efed146e39a0ce1"
         },
         {
+          "checksum": 648864672,
           "name": "V6__interchange_change_governance.sql",
-          "sha256": "221fa34694beae28e4479e4e77fe81d04fb173ba7e1c7365484604ee4f1adb98",
-          "checksum": 648864672
+          "sha256": "221fa34694beae28e4479e4e77fe81d04fb173ba7e1c7365484604ee4f1adb98"
         },
         {
+          "checksum": 1546537302,
           "name": "V7__trusted_human_governance_audit.sql",
-          "sha256": "b72331f6dbcd2d7fd96244fcf153ec533fb1bb6fbb688a7fd83358420655b557",
-          "checksum": 1546537302
+          "sha256": "b72331f6dbcd2d7fd96244fcf153ec533fb1bb6fbb688a7fd83358420655b557"
         },
         {
+          "checksum": -319796023,
           "name": "V8__governed_deprecation_retirement.sql",
-          "sha256": "ed53a72fa6fdc38511c995e87e1988eb6e1c51ffa234eed56b18b0c82b8de03f",
-          "checksum": -319796023
+          "sha256": "ed53a72fa6fdc38511c995e87e1988eb6e1c51ffa234eed56b18b0c82b8de03f"
         },
         {
+          "checksum": 521654427,
           "name": "V9__authorization_actor_type_canonicalization.sql",
-          "sha256": "4171a24e14ec92dcb1bfd908ad53403e82214d5702482816a31ea3a87f114eec",
-          "checksum": 521654427
+          "sha256": "4171a24e14ec92dcb1bfd908ad53403e82214d5702482816a31ea3a87f114eec"
         },
         {
+          "checksum": 1273060826,
           "name": "V10__proposal_command_receipts.sql",
-          "sha256": "7ee3a19ad02cdc4ea5ccd58d8ab96268046bd114962c7d6cd5c8717c8c3b0820",
-          "checksum": 1273060826
+          "sha256": "7ee3a19ad02cdc4ea5ccd58d8ab96268046bd114962c7d6cd5c8717c8c3b0820"
         },
         {
+          "checksum": -1352811484,
           "name": "V11__discovery_request_idempotency.sql",
-          "sha256": "85708e1d37184177471f225806ca21c4088915f766197020f8fefe109407e911",
-          "checksum": -1352811484
+          "sha256": "85708e1d37184177471f225806ca21c4088915f766197020f8fefe109407e911"
         },
         {
+          "checksum": -969370259,
           "name": "V12__discovery_durable_recovery.sql",
-          "sha256": "04cf00b80724f4a47b8f920ca36384a176e40ea8efd3d84c4f404863bfd79d43",
-          "checksum": -969370259
+          "sha256": "04cf00b80724f4a47b8f920ca36384a176e40ea8efd3d84c4f404863bfd79d43"
         },
         {
+          "checksum": 2045447776,
           "name": "V13__governed_discovery_adoption.sql",
-          "sha256": "205a29986d20bc21f853bca946c15ce847269b496e63df86f71d4fa6f60d1a7b",
-          "checksum": 2045447776
+          "sha256": "205a29986d20bc21f853bca946c15ce847269b496e63df86f71d4fa6f60d1a7b"
         },
         {
+          "checksum": -1409042754,
           "name": "V14__discovery_candidate_resilience.sql",
-          "sha256": "7f7fd440f711c9aee63a64b075b6095c0f098393a36b3706b2b3b9d4ac4aaa63",
-          "checksum": -1409042754
+          "sha256": "7f7fd440f711c9aee63a64b075b6095c0f098393a36b3706b2b3b9d4ac4aaa63"
         },
         {
+          "checksum": -495714871,
           "name": "V15__discovery_version_probe_episode.sql",
-          "sha256": "38189180b9224b9deef2690ac43e3d6e9bd119b060576344840af53473ca2c7d",
-          "checksum": -495714871
+          "sha256": "38189180b9224b9deef2690ac43e3d6e9bd119b060576344840af53473ca2c7d"
         },
         {
+          "checksum": -1405701529,
           "name": "V16__semantic_repeatability.sql",
-          "sha256": "6d59f038624f9a90e5b8cd8058f4cac305eb1910567d2be29105b6af7f5dccd5",
-          "checksum": -1405701529
+          "sha256": "6d59f038624f9a90e5b8cd8058f4cac305eb1910567d2be29105b6af7f5dccd5"
         },
         {
+          "checksum": 1504335513,
           "name": "V17__ontology_provenance.sql",
-          "sha256": "7556c273ab1b85706cd7c9eb1e81d4993d2214389d79cd6f0ccfc5e794da2f27",
-          "checksum": 1504335513
+          "sha256": "7556c273ab1b85706cd7c9eb1e81d4993d2214389d79cd6f0ccfc5e794da2f27"
         },
         {
+          "checksum": 177870237,
           "name": "V18__discovery_candidate_fetch_denied.sql",
-          "sha256": "932e5942262903b398b7753603cd1119a23a9af3968729d0acc20321914ebf7f",
-          "checksum": 177870237
+          "sha256": "932e5942262903b398b7753603cd1119a23a9af3968729d0acc20321914ebf7f"
         },
         {
+          "checksum": 435307049,
           "name": "V19__adoption_description.sql",
-          "sha256": "737485e1fe088e1e481f3cb6c9971e752273cae065096ddfe0bd60882b78d0e4",
-          "checksum": 435307049
+          "sha256": "737485e1fe088e1e481f3cb6c9971e752273cae065096ddfe0bd60882b78d0e4"
         },
         {
+          "checksum": 1535548799,
           "name": "V20__structured_datatypes.sql",
-          "sha256": "5320333d469082082c836d3e0a8c1364d7610f2340c5c0d8fd254cb36ce26e9a",
-          "checksum": 1535548799
+          "sha256": "5320333d469082082c836d3e0a8c1364d7610f2340c5c0d8fd254cb36ce26e9a"
         },
         {
+          "checksum": 1004574960,
           "name": "V21__published_component_vocabulary.sql",
-          "sha256": "ba558419e488638f9fce45801c49721ecb4c4f4a1b21aadfeefa76d10808625a",
-          "checksum": 1004574960
+          "sha256": "ba558419e488638f9fce45801c49721ecb4c4f4a1b21aadfeefa76d10808625a"
         },
         {
+          "checksum": 577271750,
           "name": "V22__published_value_maps.sql",
-          "sha256": "8ccc311cd2c70037d7b16486c7f3f40dca1c1346a67709475f8fccfbb1d4bb16",
-          "checksum": 577271750
+          "sha256": "8ccc311cd2c70037d7b16486c7f3f40dca1c1346a67709475f8fccfbb1d4bb16"
         },
         {
+          "checksum": -1293345631,
           "name": "V23__published_batch_terms.sql",
-          "sha256": "3a685b5a86b9eec5becfe509c015d3364338a16a467675842ce7acb1a033905e",
-          "checksum": -1293345631
+          "sha256": "3a685b5a86b9eec5becfe509c015d3364338a16a467675842ce7acb1a033905e"
         },
         {
+          "checksum": -1861002516,
           "name": "V24__discovery_traffic.sql",
-          "sha256": "5814b05ec77b08d82c4d8447f46e06e30a22bb9ad95d121b526baa1738e19f4d",
-          "checksum": -1861002516
+          "sha256": "5814b05ec77b08d82c4d8447f46e06e30a22bb9ad95d121b526baa1738e19f4d"
         },
         {
+          "checksum": 2109184441,
           "name": "V25__discovery_candidate_pages.sql",
-          "sha256": "bc4c35ee6c2fdc707dfb864135b5e016b640f3694d257da3cd94c5d71ec1a747",
-          "checksum": 2109184441
+          "sha256": "bc4c35ee6c2fdc707dfb864135b5e016b640f3694d257da3cd94c5d71ec1a747"
         },
         {
+          "checksum": -1784831587,
           "name": "V26__semantic_review_batch.sql",
-          "sha256": "ccd72e5e0449489c2f8016be4d6b7c5e58899a46de412e765bfa8f1bc844bc82",
-          "checksum": -1784831587
+          "sha256": "ccd72e5e0449489c2f8016be4d6b7c5e58899a46de412e765bfa8f1bc844bc82"
         },
         {
+          "checksum": -1863774480,
           "name": "V27__discovery_provider_slots.sql",
-          "sha256": "4cc04159bb3ac2bcfd6bad7f2f47e31fb5cad73d98efe15e6c6bbf7bef501a02",
-          "checksum": -1863774480
+          "sha256": "4cc04159bb3ac2bcfd6bad7f2f47e31fb5cad73d98efe15e6c6bbf7bef501a02"
         },
         {
+          "checksum": -443867696,
           "name": "V28__governed_discovery_recovery.sql",
-          "sha256": "456889d12df55285cfff06fb2deefb27dc387957bae447adf6a0f2c5e99106fa",
-          "checksum": -443867696
+          "sha256": "456889d12df55285cfff06fb2deefb27dc387957bae447adf6a0f2c5e99106fa"
         },
         {
+          "checksum": 1553462461,
           "name": "V29__table_discovery_assessment.sql",
-          "sha256": "cc674b11276706d35729103b36350facb40d8759328a083d1f97348b569fc8b5",
-          "checksum": 1553462461
+          "sha256": "cc674b11276706d35729103b36350facb40d8759328a083d1f97348b569fc8b5"
         },
         {
+          "checksum": 1022094432,
           "name": "V30__row_model_catalog_outbox.sql",
-          "sha256": "111e9f867cef2c9d5119e0fffbbeee9427bf85c484a20d67b1cf850d1d20bdc1",
-          "checksum": 1022094432
+          "sha256": "111e9f867cef2c9d5119e0fffbbeee9427bf85c484a20d67b1cf850d1d20bdc1"
         },
         {
+          "checksum": 1208513414,
           "name": "V31__row_model_proofs_and_recovery.sql",
-          "sha256": "2e3ba4d6aa4b8cf61f35ee01d3905466fffa3510ec2b6afb3ca45088a9a03af5",
-          "checksum": 1208513414
+          "sha256": "2e3ba4d6aa4b8cf61f35ee01d3905466fffa3510ec2b6afb3ca45088a9a03af5"
         },
         {
+          "checksum": 784947495,
           "name": "V32__row_model_csv_checkpoint.sql",
-          "sha256": "901b5a411d86db1acc5479450a29b64e94378ee436b2f9f1e1e6a394c5585ea5",
-          "checksum": 784947495
+          "sha256": "901b5a411d86db1acc5479450a29b64e94378ee436b2f9f1e1e6a394c5585ea5"
         },
         {
+          "checksum": 168783017,
           "name": "V33__discovery_frame.sql",
-          "sha256": "081e00aa2d9056861c2a7f6b07b2674b5b39b44b92aa4a0fc0deae0e2e3b9599",
-          "checksum": 168783017
+          "sha256": "081e00aa2d9056861c2a7f6b07b2674b5b39b44b92aa4a0fc0deae0e2e3b9599"
         }
-      ]
+      ],
+      "sourceBranch": "sprint-05/task-80-idempotenza-discovery",
+      "testedCommit": "a353b9a4e4820e6066a0a72c92c7c67539236be5"
     },
     "target": {
+      "archiveSha256": "fe34b1b493e7006e078a3ca3c58e8117164e0f3d11ce6ded58471c2148874623",
       "ci": {
-        "repository": "GioNob/ouf-semantic-registry",
-        "workflow": "module-ci.yml",
+        "artifactId": 16947073903,
+        "imageId": "sha256:f94d8a2d182bc435c2e10b4f7b76d9bcfc724f600842b0a4e1d8d321eaf51ae6",
         "imageName": "ouf-semantic-registry",
         "manifestSchema": "ouf.semantic-tested-image.v1",
         "pullRequest": 92,
+        "repository": "GioNob/ouf-semantic-registry",
+        "runAttempt": 1,
+        "runId": 49683408434,
         "sourceCommit": "d63bf7453e9337edead1a4ee6a8dccf1f8c65a88",
         "sourceTree": "10cdc940b29f7f8c6e05e07291dded838d8fde84",
-        "runId": null,
-        "runAttempt": null,
-        "artifactId": null,
-        "zipSha256": null,
-        "imageId": null
+        "workflow": "module-ci.yml",
+        "zipSha256": "f5ac36e7949442feecf762c771425f62527547d7310619742492c888aa2c3fd9"
       },
-      "sourceBranch": "sprint-05/task-128-semantic-chiave-accesso",
-      "testedCommit": null,
-      "archiveSha256": null,
-      "harnessSha256": null,
+      "harnessSha256": "013df9ec1ae227e224334b3e73926c6a2ec0e9c6cf682e6102cfcbfafb14638d",
       "migrations": [
         {
+          "checksum": -229176171,
           "name": "V1__semantic_registry.sql",
-          "sha256": "ef6e283fbb9e5f6c0843f565428b0a494a260fcff02a12eacc645d83b7025424",
-          "checksum": -229176171
+          "sha256": "ef6e283fbb9e5f6c0843f565428b0a494a260fcff02a12eacc645d83b7025424"
         },
         {
+          "checksum": -370046820,
           "name": "V2__governed_publication.sql",
-          "sha256": "3f860a682a1ce9e0e9c3688882ffacc13eadc26edb4fc78278e14eda24d3774b",
-          "checksum": -370046820
+          "sha256": "3f860a682a1ce9e0e9c3688882ffacc13eadc26edb4fc78278e14eda24d3774b"
         },
         {
+          "checksum": 1421470298,
           "name": "V3__discovery_jobs.sql",
-          "sha256": "2243febe37b6b8859c116a1a96dcc2edee943a5578cb1a3f672a3f45ee0f3e45",
-          "checksum": 1421470298
+          "sha256": "2243febe37b6b8859c116a1a96dcc2edee943a5578cb1a3f672a3f45ee0f3e45"
         },
         {
+          "checksum": -1092036175,
           "name": "V4__candidate_adoption.sql",
-          "sha256": "ebec889715f70df4cc41b08d362eea8b312b3ba8fa4feddf80ed5578c3a42f76",
-          "checksum": -1092036175
+          "sha256": "ebec889715f70df4cc41b08d362eea8b312b3ba8fa4feddf80ed5578c3a42f76"
         },
         {
+          "checksum": 1905797703,
           "name": "V5__validation_compatibility.sql",
-          "sha256": "6ec20c1b4fb90ec03fe9f01838f18cd2ece4fc0c6c693f0d0efed146e39a0ce1",
-          "checksum": 1905797703
+          "sha256": "6ec20c1b4fb90ec03fe9f01838f18cd2ece4fc0c6c693f0d0efed146e39a0ce1"
         },
         {
+          "checksum": 648864672,
           "name": "V6__interchange_change_governance.sql",
-          "sha256": "221fa34694beae28e4479e4e77fe81d04fb173ba7e1c7365484604ee4f1adb98",
-          "checksum": 648864672
+          "sha256": "221fa34694beae28e4479e4e77fe81d04fb173ba7e1c7365484604ee4f1adb98"
         },
         {
+          "checksum": 1546537302,
           "name": "V7__trusted_human_governance_audit.sql",
-          "sha256": "b72331f6dbcd2d7fd96244fcf153ec533fb1bb6fbb688a7fd83358420655b557",
-          "checksum": 1546537302
+          "sha256": "b72331f6dbcd2d7fd96244fcf153ec533fb1bb6fbb688a7fd83358420655b557"
         },
         {
+          "checksum": -319796023,
           "name": "V8__governed_deprecation_retirement.sql",
-          "sha256": "ed53a72fa6fdc38511c995e87e1988eb6e1c51ffa234eed56b18b0c82b8de03f",
-          "checksum": -319796023
+          "sha256": "ed53a72fa6fdc38511c995e87e1988eb6e1c51ffa234eed56b18b0c82b8de03f"
         },
         {
+          "checksum": 521654427,
           "name": "V9__authorization_actor_type_canonicalization.sql",
-          "sha256": "4171a24e14ec92dcb1bfd908ad53403e82214d5702482816a31ea3a87f114eec",
-          "checksum": 521654427
+          "sha256": "4171a24e14ec92dcb1bfd908ad53403e82214d5702482816a31ea3a87f114eec"
         },
         {
+          "checksum": 1273060826,
           "name": "V10__proposal_command_receipts.sql",
-          "sha256": "7ee3a19ad02cdc4ea5ccd58d8ab96268046bd114962c7d6cd5c8717c8c3b0820",
-          "checksum": 1273060826
+          "sha256": "7ee3a19ad02cdc4ea5ccd58d8ab96268046bd114962c7d6cd5c8717c8c3b0820"
         },
         {
+          "checksum": -1352811484,
           "name": "V11__discovery_request_idempotency.sql",
-          "sha256": "85708e1d37184177471f225806ca21c4088915f766197020f8fefe109407e911",
-          "checksum": -1352811484
+          "sha256": "85708e1d37184177471f225806ca21c4088915f766197020f8fefe109407e911"
         },
         {
+          "checksum": -969370259,
           "name": "V12__discovery_durable_recovery.sql",
-          "sha256": "04cf00b80724f4a47b8f920ca36384a176e40ea8efd3d84c4f404863bfd79d43",
-          "checksum": -969370259
+          "sha256": "04cf00b80724f4a47b8f920ca36384a176e40ea8efd3d84c4f404863bfd79d43"
         },
         {
+          "checksum": 2045447776,
           "name": "V13__governed_discovery_adoption.sql",
-          "sha256": "205a29986d20bc21f853bca946c15ce847269b496e63df86f71d4fa6f60d1a7b",
-          "checksum": 2045447776
+          "sha256": "205a29986d20bc21f853bca946c15ce847269b496e63df86f71d4fa6f60d1a7b"
         },
         {
+          "checksum": -1409042754,
           "name": "V14__discovery_candidate_resilience.sql",
-          "sha256": "7f7fd440f711c9aee63a64b075b6095c0f098393a36b3706b2b3b9d4ac4aaa63",
-          "checksum": -1409042754
+          "sha256": "7f7fd440f711c9aee63a64b075b6095c0f098393a36b3706b2b3b9d4ac4aaa63"
         },
         {
+          "checksum": -495714871,
           "name": "V15__discovery_version_probe_episode.sql",
-          "sha256": "38189180b9224b9deef2690ac43e3d6e9bd119b060576344840af53473ca2c7d",
-          "checksum": -495714871
+          "sha256": "38189180b9224b9deef2690ac43e3d6e9bd119b060576344840af53473ca2c7d"
         },
         {
+          "checksum": -1405701529,
           "name": "V16__semantic_repeatability.sql",
-          "sha256": "6d59f038624f9a90e5b8cd8058f4cac305eb1910567d2be29105b6af7f5dccd5",
-          "checksum": -1405701529
+          "sha256": "6d59f038624f9a90e5b8cd8058f4cac305eb1910567d2be29105b6af7f5dccd5"
         },
         {
+          "checksum": 1504335513,
           "name": "V17__ontology_provenance.sql",
-          "sha256": "7556c273ab1b85706cd7c9eb1e81d4993d2214389d79cd6f0ccfc5e794da2f27",
-          "checksum": 1504335513
+          "sha256": "7556c273ab1b85706cd7c9eb1e81d4993d2214389d79cd6f0ccfc5e794da2f27"
         },
         {
+          "checksum": 177870237,
           "name": "V18__discovery_candidate_fetch_denied.sql",
-          "sha256": "932e5942262903b398b7753603cd1119a23a9af3968729d0acc20321914ebf7f",
-          "checksum": 177870237
+          "sha256": "932e5942262903b398b7753603cd1119a23a9af3968729d0acc20321914ebf7f"
         },
         {
+          "checksum": 435307049,
           "name": "V19__adoption_description.sql",
-          "sha256": "737485e1fe088e1e481f3cb6c9971e752273cae065096ddfe0bd60882b78d0e4",
-          "checksum": 435307049
+          "sha256": "737485e1fe088e1e481f3cb6c9971e752273cae065096ddfe0bd60882b78d0e4"
         },
         {
+          "checksum": 1535548799,
           "name": "V20__structured_datatypes.sql",
-          "sha256": "5320333d469082082c836d3e0a8c1364d7610f2340c5c0d8fd254cb36ce26e9a",
-          "checksum": 1535548799
+          "sha256": "5320333d469082082c836d3e0a8c1364d7610f2340c5c0d8fd254cb36ce26e9a"
         },
         {
+          "checksum": 1004574960,
           "name": "V21__published_component_vocabulary.sql",
-          "sha256": "ba558419e488638f9fce45801c49721ecb4c4f4a1b21aadfeefa76d10808625a",
-          "checksum": 1004574960
+          "sha256": "ba558419e488638f9fce45801c49721ecb4c4f4a1b21aadfeefa76d10808625a"
         },
         {
+          "checksum": 577271750,
           "name": "V22__published_value_maps.sql",
-          "sha256": "8ccc311cd2c70037d7b16486c7f3f40dca1c1346a67709475f8fccfbb1d4bb16",
-          "checksum": 577271750
+          "sha256": "8ccc311cd2c70037d7b16486c7f3f40dca1c1346a67709475f8fccfbb1d4bb16"
         },
         {
+          "checksum": -1293345631,
           "name": "V23__published_batch_terms.sql",
-          "sha256": "3a685b5a86b9eec5becfe509c015d3364338a16a467675842ce7acb1a033905e",
-          "checksum": -1293345631
+          "sha256": "3a685b5a86b9eec5becfe509c015d3364338a16a467675842ce7acb1a033905e"
         },
         {
+          "checksum": -1861002516,
           "name": "V24__discovery_traffic.sql",
-          "sha256": "5814b05ec77b08d82c4d8447f46e06e30a22bb9ad95d121b526baa1738e19f4d",
-          "checksum": -1861002516
+          "sha256": "5814b05ec77b08d82c4d8447f46e06e30a22bb9ad95d121b526baa1738e19f4d"
         },
         {
+          "checksum": 2109184441,
           "name": "V25__discovery_candidate_pages.sql",
-          "sha256": "bc4c35ee6c2fdc707dfb864135b5e016b640f3694d257da3cd94c5d71ec1a747",
-          "checksum": 2109184441
+          "sha256": "bc4c35ee6c2fdc707dfb864135b5e016b640f3694d257da3cd94c5d71ec1a747"
         },
         {
+          "checksum": -1784831587,
           "name": "V26__semantic_review_batch.sql",
-          "sha256": "ccd72e5e0449489c2f8016be4d6b7c5e58899a46de412e765bfa8f1bc844bc82",
-          "checksum": -1784831587
+          "sha256": "ccd72e5e0449489c2f8016be4d6b7c5e58899a46de412e765bfa8f1bc844bc82"
         },
         {
+          "checksum": -1863774480,
           "name": "V27__discovery_provider_slots.sql",
-          "sha256": "4cc04159bb3ac2bcfd6bad7f2f47e31fb5cad73d98efe15e6c6bbf7bef501a02",
-          "checksum": -1863774480
+          "sha256": "4cc04159bb3ac2bcfd6bad7f2f47e31fb5cad73d98efe15e6c6bbf7bef501a02"
         },
         {
+          "checksum": -443867696,
           "name": "V28__governed_discovery_recovery.sql",
-          "sha256": "456889d12df55285cfff06fb2deefb27dc387957bae447adf6a0f2c5e99106fa",
-          "checksum": -443867696
+          "sha256": "456889d12df55285cfff06fb2deefb27dc387957bae447adf6a0f2c5e99106fa"
         },
         {
+          "checksum": 1553462461,
           "name": "V29__table_discovery_assessment.sql",
-          "sha256": "cc674b11276706d35729103b36350facb40d8759328a083d1f97348b569fc8b5",
-          "checksum": 1553462461
+          "sha256": "cc674b11276706d35729103b36350facb40d8759328a083d1f97348b569fc8b5"
         },
         {
+          "checksum": 1022094432,
           "name": "V30__row_model_catalog_outbox.sql",
-          "sha256": "111e9f867cef2c9d5119e0fffbbeee9427bf85c484a20d67b1cf850d1d20bdc1",
-          "checksum": 1022094432
+          "sha256": "111e9f867cef2c9d5119e0fffbbeee9427bf85c484a20d67b1cf850d1d20bdc1"
         },
         {
+          "checksum": 1208513414,
           "name": "V31__row_model_proofs_and_recovery.sql",
-          "sha256": "2e3ba4d6aa4b8cf61f35ee01d3905466fffa3510ec2b6afb3ca45088a9a03af5",
-          "checksum": 1208513414
+          "sha256": "2e3ba4d6aa4b8cf61f35ee01d3905466fffa3510ec2b6afb3ca45088a9a03af5"
         },
         {
+          "checksum": 784947495,
           "name": "V32__row_model_csv_checkpoint.sql",
-          "sha256": "901b5a411d86db1acc5479450a29b64e94378ee436b2f9f1e1e6a394c5585ea5",
-          "checksum": 784947495
+          "sha256": "901b5a411d86db1acc5479450a29b64e94378ee436b2f9f1e1e6a394c5585ea5"
         },
         {
+          "checksum": 168783017,
           "name": "V33__discovery_frame.sql",
-          "sha256": "081e00aa2d9056861c2a7f6b07b2674b5b39b44b92aa4a0fc0deae0e2e3b9599",
-          "checksum": 168783017
+          "sha256": "081e00aa2d9056861c2a7f6b07b2674b5b39b44b92aa4a0fc0deae0e2e3b9599"
         },
         {
+          "checksum": -73977539,
           "name": "V34__dynamic_row_model.sql",
-          "sha256": "d9e89ea915770ab1605ec569be11e41de7fa162aa087ea0645b648b0204ffb38",
-          "checksum": -73977539
+          "sha256": "d9e89ea915770ab1605ec569be11e41de7fa162aa087ea0645b648b0204ffb38"
         },
         {
+          "checksum": 533508306,
           "name": "V35__csv_delivery.sql",
-          "sha256": "251355cf022e06abe2682d4b5ff59f06c6da84974058dcec0e321c63bdc284b8",
-          "checksum": 533508306
+          "sha256": "251355cf022e06abe2682d4b5ff59f06c6da84974058dcec0e321c63bdc284b8"
         },
         {
+          "checksum": -753129352,
           "name": "V36__csv_admission_and_catalog_load.sql",
-          "sha256": "fda8213815877de67fad628c2574a8fe2ea119b35f924d267e078c55c974fb32",
-          "checksum": -753129352
+          "sha256": "fda8213815877de67fad628c2574a8fe2ea119b35f924d267e078c55c974fb32"
         },
         {
+          "checksum": -1090276830,
           "name": "V37__live_catalog.sql",
-          "sha256": "4dbdcf2a2207871b58d59027c6026b09f2c99402d13e07483c2d67a07edf7a81",
-          "checksum": -1090276830
+          "sha256": "4dbdcf2a2207871b58d59027c6026b09f2c99402d13e07483c2d67a07edf7a81"
         },
         {
+          "checksum": 1219274845,
           "name": "V38__mirror_assertions.sql",
-          "sha256": "00b708e9f5d479e7899bfb1e2d354e849447ce471703e742160784a7bfefd23f",
-          "checksum": 1219274845
+          "sha256": "00b708e9f5d479e7899bfb1e2d354e849447ce471703e742160784a7bfefd23f"
         }
-      ]
+      ],
+      "sourceBranch": "sprint-05/task-128-semantic-chiave-accesso",
+      "testedCommit": "aac9b320b158f9d878dc6cb0d55d46d09d6cf8d4"
     }
   }
 }
