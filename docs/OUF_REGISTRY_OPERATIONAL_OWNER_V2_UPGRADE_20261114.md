@@ -2,6 +2,17 @@
 
 Riferimenti: D-029, D-031; `docs/OUF_REGISTRY_OPERATIONAL_OWNER_V2_20261114.md` (v2, task-30a).
 
+## Aggiornamenti successivi (sprint-05, task-155)
+Lo stesso percorso sostituisce anche una v2 con una v2 più recente. Nel resto del documento «v1» è l'installazione sostituita e «v2» quella nuova. Differenze rispetto al primo aggiornamento:
+- `prepare <attempt>` legge dal fence globale quale installazione sostituire: non c'è più un hash da copiare;
+- la ricevuta datata dell'installazione sostituita si verifica con il registro dei mandati;
+- gli indirizzi di uscita aggiuntivi si leggono dal drop-in o, se manca, dall'unità stessa, e restano identici;
+- **qualsiasi stato del registro sostituito è accettato**, anche `BLOCKED` o un tentativo interrotto: il processo è fermo, i lock sono presi e il tentativo è già contato;
+- la policy nuova ha attese 1–60 secondi e 120 richieste l'ora;
+- l'unità nuova si riavvia sempre, senza limite di avvii.
+
+`attempt` deve essere un numero non ancora usato sul sito (1–9). Il rollback riporta la versione sostituita così com'era: se era `BLOCKED`, resta `BLOCKED`.
+
 ## Cosa sostituisce
 Sul VPS gira la v1 `ouf-registry-token-7cb59501000058b5dc5030ad.service` (configurazione `0b72275f…`), che rinnova la credenziale IAM del registry. Due fence le danno l'esclusiva:
 - il **fence v1** (`<v1>/fence/fence.json`, `active: true`);
@@ -12,7 +23,7 @@ La v1 tiene il **lock comune** dell'owner logico per tutta la vita del processo.
 ## Azioni (`tools/semantic_registry_operational_owner_v2/upgrade.py`, capsula v2)
 | Azione | Effetti |
 |---|---|
-| `upgrade-prepare <v1Sha> <attempt>` | sola lettura sulla v1; scrive la review privata (`semantic-registry-operational-upgrade-review-…/review.json`) |
+| `upgrade-prepare <attempt>` | sola lettura sulla v1; scrive la review privata (`semantic-registry-operational-upgrade-review-…/review.json`) |
 | `upgrade-issue <review> <sha>` | approvazione da TTY dell'hash esatto; firme `DEPLOYMENT_INTENT` e `FINAL_DEPLOYMENT_APPROVAL` dell'installer; finestra HUMAN di 900 s |
 | `upgrade-install <review> <sha>` | una volta per tentativo (claim): root v2, **stop v1**, contatore letto sotto i lock, ledger v2, ricevuta v2 firmata dall'attestor, CAS dei fence |
 | `upgrade-start <review> <sha>` | `disable --now` v1, `daemon-reload`, `enable --now` v2; attesa della prima pubblicazione |
@@ -28,7 +39,7 @@ Tutti questi elementi sono verificati per hash e devono essere identici in ogni 
 - identità del lock comune.
 
 ### Configurazione v2
-Restano gli stessi `ownerInputs` (credenziale, IAM, output), `policy`, CA IAM, lock comune e eseguibili. Cambiano:
+Restano gli stessi `ownerInputs` (credenziale, IAM, output), CA IAM, lock comune e eseguibili. Cambiano:
 - root `…-v2-<attempt>-<logical>` (installazione e ledger);
 - capsula v2;
 - fence v2;
@@ -45,7 +56,7 @@ Gli altri valori:
 2. Root v2: sandbox, capsula, CA, configurazione, fence v2 inattivo, unità non abilitata.
 3. `systemctl stop` della v1 e attesa dello stato inactive. Serve perché la v1 tiene il lock comune.
 4. Sotto il lock comune e il lock del ledger v1:
-   - lettura e validazione del ledger v1: se c'è un tentativo in corso (`RESERVED`/`DISPATCHING`/`PUBLISHING`), STOP;
+   - lettura e validazione del ledger v1, in qualsiasi stato;
    - ledger v2 con `prior` = contatore cumulativo finale della v1;
    - `attestedAt` dentro la finestra HUMAN e ricevuta v2 firmata dall'attestor (`priorControlledAttempts` = contatore v1);
    - CAS del fence globale (valore v1 → valore v2), CAS del fence v1 (`active: false`), attivazione del fence v2.
@@ -86,7 +97,7 @@ prepare 1 → issue <review> <sha> → install <review> <sha> → start <review>
 - aggiornamento completo, con contatore conservato, v1 fermata dal suo fence e guard v2 attivo;
 - replay rifiutato;
 - deriva tra prepare e install senza effetti;
-- tentativo v1 in corso, con rollback che riavvia la v1;
+- tentativo v1 interrotto e v2 bloccata, che non fermano l'aggiornamento;
 - rollback dopo l'installazione e rifiuto dopo la pubblicazione;
 - secondo tentativo su root nuove;
 - scope legato alla review esatta.

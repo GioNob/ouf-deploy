@@ -1,10 +1,14 @@
-"""Governed v1 -> v2 upgrade of the same logical Registry credential owner (task-30b, D-031).
+"""Governed upgrade of the same logical Registry credential owner (task-30b, D-031; task-155, D-155).
 
-The live v1 installation is bound by hash and read only until the approved
-install. The install stops v1, reads its final counter under both locks,
-writes the v2 ledger, signs a dated v2 receipt (attestor), then switches the
-global and v1 fences by exact compare-and-swap and activates v2's fence.
-Start enables v2. Rollback restores v1 only while v2 has never published.
+The predecessor is the installation named by the global fence: the first one
+(v1 receipt) or an earlier attempt of this package (dated v2 receipt). In the
+names below "v1" is that predecessor and "v2" the installation replacing it.
+
+The predecessor is bound by hash and read only until the approved install. The
+install stops it, reads its final counter under both locks, writes the new
+ledger, signs a dated v2 receipt (attestor), then switches the global and the
+predecessor's fences by exact compare-and-swap and activates the new fence.
+Start enables the new unit. Rollback only while it has never published.
 No container, IAM permission or database change; no automatic replay.
 """
 import copy
@@ -24,7 +28,6 @@ UPGRADE_RESULT_SCHEMA = 'ouf.registry-operational-upgrade-result.v1'
 ROLLBACK_PLAN_SCHEMA = 'ouf.registry-operational-upgrade-rollback-plan.v1'
 V1_RECEIPT_SCHEMA = 'ouf.registry-operational-token-installation-receipt.v1'
 V2_RECEIPT_SCHEMA = 'ouf.registry-operational-token-installation-receipt.v2'
-IN_FLIGHT = frozenset(('RESERVED', 'DISPATCHING', 'PUBLISHING'))
 CONFIG_KEYS = ('schema', 'proposalHash', 'sourceManifest', 'sources', 'ownerInputs', 'policy', 'destinations',
                'priorControlledAttempts', 'predecessorInputsHash', 'fenceBinding', 'commonLockIdentity',
                'verification', 'tlsCa', 'serviceUnitPath', 'hostBootIdPath')
@@ -34,22 +37,29 @@ PROJECTION_DROPIN = '50-IPAddressAllow.conf'
 
 
 def projection_allowlist(unit_path, profile_peers, control_root=CONTROL_ROOT):
-    """The v1 unit's persistent IPAddressAllow projection (October repair), bound by hash.
+    """The predecessor's IPAddressAllow projection (October repair), bound by hash.
 
-    Returns {'path', 'sha256', 'extra'}: the extra single-host networks beyond the
-    profile peers, or None when v1 has no projection drop-in. The upgrade must
+    It is a persistent drop-in of the first installation, or lines of the unit
+    written by an earlier upgrade. Returns {'path', 'sha256', 'extra'}: the extra
+    single-host networks beyond the profile peers, or None. The upgrade must
     reproduce exactly these egress permissions, never widen them.
     """
     import ipaddress
     from .guard import protected_file
     path = Path(control_root) / (Path(unit_path).name + '.d') / PROJECTION_DROPIN
-    if not os.path.lexists(path):
-        return None
-    raw = protected_file(path, 4096, modes=(0o644, 0o600, 0o400))
-    lines = [line.strip() for line in raw.decode('ascii').splitlines() if line.strip() and not line.startswith('#')]
-    require(lines[:1] == ['[Service]'] and len(lines) >= 2, 'EXACT_V1_IP_PROJECTION_REQUIRED')
+    if os.path.lexists(path):
+        raw = protected_file(path, 4096, modes=(0o644, 0o600, 0o400))
+        lines = [line.strip() for line in raw.decode('ascii').splitlines() if line.strip() and not line.startswith('#')]
+        require(lines[:1] == ['[Service]'] and len(lines) >= 2, 'EXACT_V1_IP_PROJECTION_REQUIRED')
+        lines = lines[1:]
+    else:
+        path = Path(unit_path)
+        raw = protected_file(path, 65536, modes=(0o644, 0o600))
+        lines = [line for line in raw.decode('ascii').splitlines() if line.startswith('IPAddressAllow=')]
+        if not lines:
+            return None
     networks = []
-    for line in lines[1:]:
+    for line in lines:
         require(line.startswith('IPAddressAllow='), 'EXACT_V1_IP_PROJECTION_REQUIRED')
         for word in line.split('=', 1)[1].split():
             try:
@@ -60,7 +70,9 @@ def projection_allowlist(unit_path, profile_peers, control_root=CONTROL_ROOT):
             networks.append(str(network))
     peers = {str(ipaddress.ip_network(ip + '/' + str(ipaddress.ip_address(ip).max_prefixlen))) for ip in profile_peers}
     extra = sorted(set(networks) - peers)
-    require(set(networks) >= peers and 1 <= len(extra) <= 4, 'BOUNDED_V1_IP_PROJECTION_REQUIRED')
+    require(set(networks) >= peers and len(extra) <= 4, 'BOUNDED_V1_IP_PROJECTION_REQUIRED')
+    if not extra:
+        return None
     return {'path': str(path), 'sha256': hashlib.sha256(raw).hexdigest(), 'extra': extra}
 
 
@@ -96,8 +108,16 @@ def unit_state(review, unit, runner=subprocess.run):
 
 # --- predecessor binding --------------------------------------------------------
 
+def installed_now(global_fence_path):
+    """(configuration path, sha256) of the installation that the global fence names."""
+    from .installation import read_object, absolute
+    root = read_object(global_fence_path).get('installationRoot')
+    path = Path(absolute(root)) / 'configuration.json'
+    return str(path), digest(read_object(path))
+
+
 def predecessor(v1_configuration_path, v1_configuration_sha256, global_fence_path, control_root=CONTROL_ROOT):
-    """Bind the live v1 installation by hash. Read only."""
+    """Bind the live installation by hash. Read only."""
     from .installation import read_object
     from .guard import protected_file
     from .store import file_identity
@@ -106,12 +126,14 @@ def predecessor(v1_configuration_path, v1_configuration_sha256, global_fence_pat
     c1 = read_object(v1_configuration_path, expected=v1_configuration_sha256)
     require(tuple(sorted(c1)) == tuple(sorted(CONFIG_KEYS)) and c1['schema'] == 'ouf.registry-operational-token-configuration.v1'
             and c1['priorControlledAttempts'] == 321
-            and set(c1['verification']) == {'trustPolicy', 'openssl', 'context'}, 'EXACT_V1_CONFIGURATION_REQUIRED')
+            and set(c1['verification']) - {'mandateLedgerRoot'} == {'trustPolicy', 'openssl', 'context'},
+            'EXACT_V1_CONFIGURATION_REQUIRED')
+    dated = 'mandateLedgerRoot' in c1['verification']
     root = Path(c1['destinations']['installationRoot'])
     require(Path(v1_configuration_path) == root / 'configuration.json', 'V1_CONFIGURATION_IN_ITS_INSTALLATION_ROOT_REQUIRED')
     receipt_raw = protected_file(root / 'installed.json', 1048576, modes=(0o400, 0o600))
     receipt = json.loads(receipt_raw)
-    require(encoded(receipt) == receipt_raw and receipt.get('schema') == V1_RECEIPT_SCHEMA
+    require(encoded(receipt) == receipt_raw and receipt.get('schema') == (V2_RECEIPT_SCHEMA if dated else V1_RECEIPT_SCHEMA)
             and receipt.get('complete') is True and receipt.get('configurationHash') == v1_configuration_sha256
             and receipt.get('serviceUnitPath') == c1['serviceUnitPath'], 'COMPLETED_V1_INSTALLATION_REQUIRED')
     unit_raw = protected_file(c1['serviceUnitPath'], 65536, expected=receipt['serviceUnitHash'], modes=(0o600, 0o644))
@@ -120,8 +142,12 @@ def predecessor(v1_configuration_path, v1_configuration_sha256, global_fence_pat
     ctx = c1['verification']['context']
     verifier = DetachedAuthenticator(c1['verification']['trustPolicy'], str(root / 'receipt-signatures'),
                                      c1['verification']['openssl'])
-    require(verifier(receipt_raw, 'CREATION_ATTESTATION', ctx['attestorRef'], ctx['installationRef'], ctx['entityRef']) is True,
-            'CURRENT_V1_RECEIPT_SIGNATURE_REQUIRED')
+    if dated:
+        from .durable import verify_receipt
+        signed = verify_receipt(receipt_raw, receipt.get('attestedAt'), c1['verification'], root / 'receipt-signatures', verifier)
+    else:
+        signed = verifier(receipt_raw, 'CREATION_ATTESTATION', ctx['attestorRef'], ctx['installationRef'], ctx['entityRef'])
+    require(signed is True, 'CURRENT_V1_RECEIPT_SIGNATURE_REQUIRED')
     fence = c1['fenceBinding']
     require(type(fence['value']) is dict and fence['value'].get('active') is True
             and read_object(fence['path']) == fence['value'], 'ACTIVE_V1_FENCE_REQUIRED')
@@ -141,6 +167,7 @@ def predecessor(v1_configuration_path, v1_configuration_sha256, global_fence_pat
 def compose(pred, manifest, capsule_source, authority_inputs, *, attempt, unit_parent, mandate_ledger_root,
             authority_public):
     """Exact v2 configuration, unit and review for one upgrade attempt. No writes."""
+    from .core import recovering_policy
     from .installation import service_unit, absolute
     require(type(attempt) is int and 1 <= attempt <= 9, 'BOUNDED_UPGRADE_ATTEMPT_REQUIRED')
     c1 = pred['configuration']
@@ -153,7 +180,7 @@ def compose(pred, manifest, capsule_source, authority_inputs, *, attempt, unit_p
     destinations = {'installationRoot': root, 'ledgerRoot': parent + '/semantic-registry-operational-state-' + suffix,
                     'commonInvocationLock': c1['destinations']['commonInvocationLock']}
     proposal = {'schema': UPGRADE_PROPOSAL_SCHEMA, 'predecessorConfigurationHash': pred['configurationSha256'],
-                'sourceManifest': manifest, 'policy': c1['policy'], 'ownerInputs': c1['ownerInputs'],
+                'sourceManifest': manifest, 'policy': recovering_policy(c1['policy']), 'ownerInputs': c1['ownerInputs'],
                 'destinations': destinations, 'attempt': attempt}
     old_capsule = c1['destinations']['installationRoot'] + '/capsule.py'
     sources = [{'path': root + '/capsule.py', 'sha256': capsule_source['sha256'], 'maximumBytes': 2097152}]
@@ -166,7 +193,7 @@ def compose(pred, manifest, capsule_source, authority_inputs, *, attempt, unit_p
         'operationalFencePath': root + '/fence/fence.json', 'active': True}}
     verification = dict(copy.deepcopy(c1['verification']), mandateLedgerRoot=absolute(mandate_ledger_root))
     c2 = {'schema': c1['schema'], 'proposalHash': digest(proposal), 'sourceManifest': manifest, 'sources': sources,
-          'ownerInputs': copy.deepcopy(c1['ownerInputs']), 'policy': copy.deepcopy(c1['policy']),
+          'ownerInputs': copy.deepcopy(c1['ownerInputs']), 'policy': copy.deepcopy(proposal['policy']),
           'destinations': destinations, 'priorControlledAttempts': 321,
           'predecessorInputsHash': pred['configurationSha256'], 'fenceBinding': fence,
           'commonLockIdentity': list(c1['commonLockIdentity']), 'verification': verification,
@@ -259,7 +286,7 @@ def install(review, authority, attestor, runner=subprocess.run, sleep=time.sleep
     """One approved upgrade attempt; claims survive every failure (no replay)."""
     from .installation import (SignedInstallation, directory, new_file, read_object, key_isolation)
     from .guard import protected_file
-    from .core import initial, validate, RenewalPolicy
+    from .core import initial, migrate, validate, RenewalPolicy
     from .store import Store, file_identity
     from tools.semantic_provider_deployment_signing import ExistingEd25519Signer
     require(type(authority) is SignedInstallation and authority.review == review and type(attestor) is ExistingEd25519Signer
@@ -277,9 +304,7 @@ def install(review, authority, attestor, runner=subprocess.run, sleep=time.sleep
     require(root.parent == ledger.parent == Path(c1['destinations']['installationRoot']).parent, 'SIBLING_UPGRADE_ROOTS_REQUIRED')
     capsule = protected_file(review['capsuleSource']['path'], 2097152, expected=review['capsuleSource']['sha256'], modes=(0o400, 0o600))
     ca = protected_file(review['publicCaSource']['path'], 4194304, expected=review['publicCaSource']['sha256'], modes=(0o400, 0o600))
-    p = dict(c['policy'])
-    p['failure_delays'] = tuple(p['failure_delays'])
-    policy = RenewalPolicy(**p)
+    policy, old_policy = (RenewalPolicy(**dict(x['policy'], failure_delays=tuple(x['policy']['failure_delays']))) for x in (c, c1))
     claim = 'operational-upgrade-' + review['logicalOwnerScopeHash'] + '-' + str(review['attempt']) + '.claim.json'
     with directory(root.parent) as parent, directory(unit.parent) as unit_parent:
         new_file(parent, claim, encoded({'schema': 'ouf.registry-operational-upgrade-claim.v1', 'reviewHash': digest(review),
@@ -315,9 +340,10 @@ def install(review, authority, attestor, runner=subprocess.run, sleep=time.sleep
         try:
             with existing_lock(c['destinations']['commonInvocationLock']) as common, v1_store.invocation():
                 require(common == c['commonLockIdentity'], 'SAME_REVIEWED_COMMON_INVOCATION_LOCK_REQUIRED')
-                row = validate(v1_store.read(), policy)
+                # Any state is accepted, blocked or interrupted too: its owner is
+                # stopped, both locks are held and the attempt is already counted.
+                row = validate(migrate(v1_store.read()), old_policy)
                 require(row['installationHash'] == pred['configurationSha256'], 'V1_LEDGER_BINDING_REQUIRED')
-                require(row['state'] not in IN_FLIGHT, 'V1_ATTEMPT_IN_FLIGHT_RECONCILE_FIRST')
                 prior = row['cumulativeAttempts']
                 boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
                 state = initial(digest(c), c['predecessorInputsHash'], prior, policy, boot, (time.time(), time.monotonic()))
@@ -374,12 +400,12 @@ def start(review, authority, runner=subprocess.run, sleep=time.sleep, reader=Non
     read = reader or (lambda: _read(c['destinations']['ledgerRoot']))
     deadline = time.monotonic() + review['maximumInitialPublicationWaitSeconds']
     row = read()
-    while (row['state'] != 'ACTIVE' or row['publications'] < 1) and time.monotonic() < deadline:
+    while (row['state'] != 'OPERATIONAL' or row['publications'] < 1) and time.monotonic() < deadline:
         sleep(0.5)
         row = read()
     states = (unit_state(review, review['predecessor']['unit']['path'], runner), unit_state(review, c['serviceUnitPath'], runner))
     return {'schema': 'ouf.registry-operational-upgrade-observation.v1',
-            'status': 'V2_ACTIVE_PUBLISHED' if row['state'] == 'ACTIVE' and row['publications'] >= 1 else 'V2_NOT_YET_PUBLISHED',
+            'status': 'V2_ACTIVE_PUBLISHED' if row['state'] == 'OPERATIONAL' and row['publications'] >= 1 else 'V2_NOT_YET_PUBLISHED',
             'v1': states[0], 'v2': states[1], 'workerState': row['state'], 'publications': row['publications'],
             'controlledCumulativeGrantAttempts': row['cumulativeAttempts'], 'automaticReplayAllowed': False}
 
@@ -456,10 +482,10 @@ def issue(review, review_path):
     rebind(review)
     source_custody(review)
     profile, _ = authority_metadata(review['authorityInputs'])
-    prompt = ('\nAggiornamento del worker credenziali Registry da v1 a v2 (ricevuta datata, D-031). Revisione privata: '
+    prompt = ('\nAggiornamento del rinnovo della credenziale Registry. Revisione privata: '
               + str(review_path) + '\nSHA256: ' + digest(review)
-              + '\nConfigurazione v1 sostituita: ' + review['predecessor']['configurationSha256']
-              + "\nIl contatore cumulativo della v1 viene letto e conservato all'installazione; la v1 viene fermata dal suo fence."
+              + '\nConfigurazione sostituita: ' + review['predecessor']['configurationSha256']
+              + "\nIl contatore cumulativo viene letto e conservato all'installazione; la versione attuale viene fermata dal suo fence."
               + '\nNessuna modifica a permessi IAM, container, gateway o database. Finestra: 900 secondi.'
               + '\nPer approvare questa revisione esatta scrivi: APPROVO ' + digest(review) + '\n> ')
     fd = os.open('/dev/tty', os.O_RDWR | os.O_NOCTTY | os.O_NOFOLLOW)
@@ -527,8 +553,7 @@ def operator(delivery, argv, capsule_path):
     from tools.semantic_policy_token_owner.iam_owner_action import stdlib_binding
     require(bool(argv) and argv[0] in ACTIONS, 'ONE_EXACT_UPGRADE_ACTION_REQUIRED')
     if argv[0] == 'upgrade-prepare':
-        require(len(argv) == 3 and re.fullmatch('[a-f0-9]{64}', argv[1]) is not None
-                and re.fullmatch('[1-9]', argv[2]) is not None, 'EXACT_PREDECESSOR_HASH_AND_ATTEMPT_REQUIRED')
+        require(len(argv) == 2 and re.fullmatch('[1-9]', argv[1]) is not None, 'EXACT_UPGRADE_ATTEMPT_REQUIRED')
         binding = delivery['case']['inputs']
         inputs = read_object(binding['path'], expected=binding['sha256'])
         public = inputs['review']['authorityInputs']
@@ -538,29 +563,31 @@ def operator(delivery, argv, capsule_path):
         require(digest(stdlib_binding()) == public['stdlibHash'], 'SAME_UPGRADE_STDLIB_REQUIRED')
         logical = inputs['review']['scopes']['semanticRegistryPostbootOwner']['logicalOwnerScopeHash']
         parent = Path(binding['path']).parent.parent
-        v1_config = parent / ('semantic-registry-operational-' + logical) / 'configuration.json'
-        pred = predecessor(str(v1_config), argv[1], inputs['retainedFence']['path'])
+        config_path, config_sha = installed_now(inputs['retainedFence']['path'])
+        pred = predecessor(config_path, config_sha, inputs['retainedFence']['path'])
+        require(Path(config_path).parent.parent == parent
+                and pred['fence']['value']['logicalOwnerScopeHash'] == logical, 'SAME_LOGICAL_REGISTRY_OWNER_REQUIRED')
         capsule = protected_file(capsule_path, 2097152, modes=(0o400, 0o600))
         executables = {k: v for k, v in public['executables'].items() if k in ('python', 'openssl')}
         executables['systemctl'] = executable(str(Path('/usr/bin/systemctl').resolve(strict=True)))
         authority_inputs = {'executables': executables, 'authorityProfile': public['authorityProfile'],
                             'stdlibHash': public['stdlibHash'], 'stdlibFileCount': public['stdlibFileCount']}
         root = parent / ('semantic-registry-operational-upgrade-review-' + digest(
-            {'predecessor': argv[1], 'sourceManifestHash': digest(delivery['sourceManifest']), 'attempt': argv[2]}))
+            {'predecessor': config_sha, 'sourceManifestHash': digest(delivery['sourceManifest']), 'attempt': argv[1]}))
         with directory(parent) as files:
             os.mkdir(root.name, 0o700, dir_fd=files)
             os.fsync(files)
         with directory(root) as files:
             new_file(files, 'capsule.py', capsule, 0o400)
             review = compose(pred, delivery['sourceManifest'], {'path': str(root / 'capsule.py'),
-                             'sha256': hashlib.sha256(capsule).hexdigest()}, authority_inputs, attempt=int(argv[2]),
+                             'sha256': hashlib.sha256(capsule).hexdigest()}, authority_inputs, attempt=int(argv[1]),
                              unit_parent='/etc/systemd/system', mandate_ledger_root=MANDATE_LEDGER_ROOT,
                              authority_public=public)
             key_isolation(review['configuration'], [v['path'] for v in profile['keyBindings'].values()])
             new_file(files, 'review.json', encoded(review), 0o600)
         return {'schema': 'ouf.registry-operational-upgrade-prepared.v1', 'status': 'UPGRADE_REVIEW_PREPARED',
                 'privateReviewPath': str(root / 'review.json'), 'reviewHash': digest(review),
-                'predecessorConfigurationHash': argv[1], 'attempt': int(argv[2]), 'runtimeEffectsDispatched': 0}
+                'predecessorConfigurationHash': config_sha, 'attempt': int(argv[1]), 'runtimeEffectsDispatched': 0}
     require(len(argv) in (3, 4) and re.fullmatch('[a-f0-9]{64}', argv[2]) is not None, 'EXACT_PRIVATE_UPGRADE_REVIEW_REQUIRED')
     review = read_object(argv[1], expected=argv[2])
     require(review['configuration']['sourceManifest'] == delivery['sourceManifest'], 'SAME_SEALED_UPGRADE_DELIVERY_REQUIRED')

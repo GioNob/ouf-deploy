@@ -100,14 +100,22 @@ class Upgrade(unittest.TestCase):
         self.sign(raw, self.v1root / 'receipt-signatures', 'CREATION_ATTESTATION', 'fixture-attestor-key', f.ctx['attestorRef'])
         row = core.initial(self.c1_sha, 'e' * 64, 321, f.policy, 'fixture-boot', (time.time(), time.monotonic()))
         row.update(attempts=9, cumulativeAttempts=330)
-        self.write_row(row)
+        self.write_row(self.legacy(row, 'BLOCKED'))
         f.write(self.v1ledger / 'invocation.lock', b'')
         f.write(self.v1ledger / 'cas.lock', b'')
         self.capsule2 = f.write(f.root / 'capsule-v2.py', b'# v2 capsule fixture\n', 0o400)
         self.manager = FakeManager()
 
-    def write_row(self, row):
-        path = self.v1ledger / 'state.json'
+    def legacy(self, row, state):
+        """The same row as the version now in service writes it."""
+        row = {k: v for k, v in row.items() if k not in ('candidateHash', 'candidateExpiresWall')}
+        row.update(schema=core.LEGACY_SCHEMA, state=state, attemptId=core.attempt_id(row))
+        if state == 'BLOCKED':
+            row.update(nextWall=None, nextMono=None)
+        return row
+
+    def write_row(self, row, ledger=None):
+        path = (ledger or self.v1ledger) / 'state.json'
         if path.exists():
             path.unlink()
         self.f.write(path, core.encoded(row))
@@ -194,9 +202,9 @@ class Upgrade(unittest.TestCase):
     def test_rollback_plan_is_stable_while_v2_keeps_counting(self):
         review, _, _ = self.install()
         state = installation.read_object(Path(review['configuration']['destinations']['ledgerRoot']) / 'state.json')
-        first = upgrade.rollback_plan(review, reader=lambda: dict(state, state='RETRY_WAIT', attempts=3,
+        first = upgrade.rollback_plan(review, reader=lambda: dict(state, state='TEMPORARY_WAIT', attempts=3,
                                                                    cumulativeAttempts=state['cumulativeAttempts'] + 3))
-        second = upgrade.rollback_plan(review, reader=lambda: dict(state, state='RETRY_WAIT', attempts=4,
+        second = upgrade.rollback_plan(review, reader=lambda: dict(state, state='TEMPORARY_WAIT', attempts=4,
                                                                     cumulativeAttempts=state['cumulativeAttempts'] + 4))
         self.assertEqual(core.digest(first), core.digest(second))
 
@@ -223,7 +231,7 @@ class Upgrade(unittest.TestCase):
         with self.assertRaises((FileExistsError, core.Denied)):
             upgrade.install(review, authority, self.authority(review)[1], runner=self.manager, sleep=lambda _: None)
         observation = upgrade.start(review, authority, runner=self.manager, sleep=lambda _: None,
-                                    reader=lambda: dict(state, state='ACTIVE', publications=1))
+                                    reader=lambda: dict(state, state='OPERATIONAL', publications=1))
         self.assertEqual(observation['status'], 'V2_ACTIVE_PUBLISHED')
         self.assertEqual(self.manager.calls[-5:-2], [['disable', '--now', 'ouf-registry-token-' + LOGICAL[:24] + '.service'],
                                                      ['daemon-reload'], ['enable', '--now', Path(c2['serviceUnitPath']).name]])
@@ -240,20 +248,52 @@ class Upgrade(unittest.TestCase):
         self.assertFalse(Path(review['configuration']['destinations']['installationRoot']).exists())
         self.assertEqual(self.manager.calls, [])
 
-    def test_in_flight_v1_attempt_stops_and_rollback_restarts_v1(self):
+    def test_interrupted_predecessor_attempt_never_stops_the_upgrade(self):
         row = installation.read_object(self.v1ledger / 'state.json')
-        row.update(state='RESERVED', attemptId=core.digest({'installationHash': self.c1_sha, 'cumulativeAttempt': 330}))
-        self.write_row(row)
-        review = self.review()
-        authority, attestor = self.authority(review)
-        with self.assertRaises(core.Denied) as caught:
-            upgrade.install(review, authority, attestor, runner=self.manager, sleep=lambda _: None)
-        self.assertEqual(str(caught.exception), 'V1_ATTEMPT_IN_FLIGHT_RECONCILE_FIRST')
-        self.assertTrue(installation.read_object(self.v1root / 'fence/fence.json')['active'])
-        plan = upgrade.rollback_plan(review)
-        self.assertEqual([s['restore'] for s in plan['steps']], [False, False])
-        upgrade.rollback_apply(review, core.digest(plan), runner=self.manager)
-        self.assertEqual(self.manager.calls[-1], ['enable', '--now', 'ouf-registry-token-' + LOGICAL[:24] + '.service'])
+        for attempt, state in enumerate(('DISPATCHING', 'PUBLISHING'), 1):
+            with self.subTest(state=state):
+                self.write_row(self.legacy(row, state))
+                review, _, result = self.install(self.review(attempt=attempt))
+                self.assertEqual(result['retainedCumulativeAttempts'], 330)
+                upgrade.rollback_apply(review, core.digest(upgrade.rollback_plan(review)), runner=self.manager)
+
+    def test_upgrade_of_an_already_upgraded_and_blocked_installation(self):
+        first, _, _ = self.install()
+        c2 = first['configuration']
+        ledger = Path(c2['destinations']['ledgerRoot'])
+        row = installation.read_object(ledger / 'state.json')
+        row.update(attempts=5, cumulativeAttempts=335, publications=4)
+        self.write_row(self.legacy(row, 'BLOCKED'), ledger)
+        path, sha = upgrade.installed_now(str(self.global_fence))
+        self.assertEqual((path, sha), (c2['destinations']['installationRoot'] + '/configuration.json', core.digest(c2)))
+        self.c1_path, self.c1_sha = path, sha
+        second, _, result = self.install(self.review(attempt=2))
+        self.assertEqual(result['retainedCumulativeAttempts'], 335)
+        c3 = second['configuration']
+        # Same egress as before, carried by the unit itself and not by a drop-in.
+        allowed = [[line for line in x['serviceUnit']['body'].split('\n') if line.startswith('IPAddressAllow=')] for x in (first, second)]
+        self.assertEqual(allowed[0], allowed[1])
+        self.assertEqual(len(allowed[1]), 2)
+        self.assertEqual((c3['ownerInputs'], c3['commonLockIdentity']), (c2['ownerInputs'], c2['commonLockIdentity']))
+        self.assertEqual(c3['policy']['failure_delays'], [1, 2, 4, 8, 16, 32, 60])
+        self.assertIn('\nStartLimitIntervalSec=0\n', second['serviceUnit']['body'])
+        self.assertIn('\nRestart=always\n', second['serviceUnit']['body'])
+        self.assertNotIn('StartLimitBurst', second['serviceUnit']['body'])
+        owner = guard.InstalledGuard(c3['destinations']['installationRoot'] + '/configuration.json', core.digest(c3))
+        self.assertEqual(owner.prior, 335)
+        with self.assertRaises(core.Denied):
+            guard.InstalledGuard(path, sha)
+        # The new worker really publishes, starting from a blocked predecessor.
+        from tools.semantic_registry_operational_owner_v2 import adapter, store
+        policy = core.RenewalPolicy(**dict(c3['policy'], failure_delays=tuple(c3['policy']['failure_delays'])))
+        state = store.Store(c3['destinations']['ledgerRoot'])
+        self.addCleanup(state.close)
+        clock = lambda: (Path('/proc/sys/kernel/random/boot_id').read_text().strip(), time.time(), time.monotonic())
+        with owner.invocation(), state.invocation():
+            worker = core.Worker(state, adapter.NativeAdapter(owner, state, clock), policy, core.digest(c3), sha, 335, clock)
+            worker.start()
+            row = worker.step()
+        self.assertEqual((row['state'], row['cumulativeAttempts']), ('OPERATIONAL', 336))
 
     def test_rollback_after_install_restores_v1_and_refused_after_publication(self):
         review, _, _ = self.install()

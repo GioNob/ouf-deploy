@@ -72,7 +72,6 @@ class Installation(unittest.TestCase):
         while time.monotonic()<until:
             row=installation.read_object(path)
             if row['publications']>=number:return row
-            if row['state']=='BLOCKED':self.fail('Actual operational owner parked: '+row['reason'])
             time.sleep(0.5)
         logs=subprocess.run(['/usr/bin/journalctl','-u',Path(c['serviceUnitPath']).name,'--no-pager','-n','30'],capture_output=True,text=True,timeout=10)
         self.fail('Native manager publication deadline: '+logs.stdout)
@@ -105,6 +104,11 @@ class Installation(unittest.TestCase):
             time.sleep(0.5)
         self.assertEqual(state,'0')
         self.assertEqual(sum(p.endswith('/token') for p,_ in self.fixture.calls),2)
+        # Revoked for longer than the former start limit (3 starts in 300 s at
+        # 15 s each), then authorized again: renewal resumes with no command.
+        time.sleep(70);self.assertEqual(sum(p.endswith('/token') for p,_ in self.fixture.calls),2)
+        self.fixture.write(replacement,core.encoded(c['fenceBinding']['value']));os.replace(replacement,fence)
+        self.assertEqual(self.wait_publications(c,3,120)['publications'],3)
 
     def test_temporary_network_probe_actual_cgroup_root_allow_and_deny_without_worker_restart(self):
         spec=importlib.util.spec_from_file_location('actual_worker_network_probe',ROOT/'scripts/probe-registry-operational-network-20261024.py')

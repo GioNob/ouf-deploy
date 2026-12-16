@@ -56,7 +56,7 @@ class NativeOwner(unittest.TestCase):
             '-subj','/CN=iam.fixture.test','-addext','subjectAltName=DNS:iam.fixture.test',
             '-addext','basicConstraints=critical,CA:TRUE','-keyout',str(tls_key),'-out',str(self.ca))
         self.ca.chmod(0o600);tls_key.chmod(0o600)
-        self.calls=[];self.tokens={};self.reject=False;self.sequence=0;fixture=self
+        self.calls=[];self.tokens={};self.reject=False;self.reply=None;self.sequence=0;fixture=self
         class Handler(BaseHTTPRequestHandler):
             def log_message(self,*_):pass
             def do_GET(self):self.reply(None)
@@ -64,6 +64,10 @@ class NativeOwner(unittest.TestCase):
             def reply(self,fields):
                 fixture.calls.append((self.path,fields))
                 p=fixture.profile
+                if fixture.reply and self.path.endswith('/token'):
+                    code,headers=fixture.reply;self.send_response(code)
+                    for name,value in headers.items():self.send_header(name,value)
+                    self.send_header('Content-Length','0');self.end_headers();return
                 if self.path.endswith('/.well-known/openid-configuration'):
                     value={'issuer':p.issuer,'token_endpoint':p.token_endpoint,'introspection_endpoint':p.introspection_endpoint}
                 elif self.path.endswith('/introspect'):
@@ -173,16 +177,16 @@ class NativeOwner(unittest.TestCase):
         native=adapter.NativeAdapter(owner,ledger,self.clock)
         return core.Worker(ledger,native,self.policy,self.config_hash,'e'*64,321,self.clock)
 
-    def test_actual_tls_grant_introspection_publication_and_restart_readmission(self):
+    def test_actual_tls_grant_introspection_publication_and_restart(self):
         owner,ledger=self.opened()
         with owner.invocation(),ledger.invocation():
             worker=self.worker(owner,ledger);worker.start();row=worker.step()
-            self.assertEqual((row['state'],row['cumulativeAttempts'],row['publications']),('ACTIVE',322,1))
+            self.assertEqual((row['state'],row['cumulativeAttempts'],row['publications']),('OPERATIONAL',322,1))
             path=self.output/'token.jwt';s=path.stat()
             self.assertEqual((s.st_uid,s.st_gid,s.st_mode&0o777,s.st_nlink),(0,10001,0o440,1))
             self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(),row['tokenHash'])
         # A separate interpreter really reacquires both locks and reobserves
-        # current disk, installation signature, trust and online IAM admission.
+        # current disk, installation signature and trust. The IAM is not needed.
         child='''import importlib,json,sys,time
 from pathlib import Path
 root=Path(sys.argv[1]);sys.path[:0]=[str(root),str(root/'tools/semantic_cohort_admission/cohort-draft')]
@@ -195,7 +199,7 @@ ledger=store.Store(c['destinations']['ledgerRoot'])
 try:
  with owner.invocation(),ledger.invocation():
   native=adapter.NativeAdapter(owner,ledger,clock)
-  row=core.Worker(ledger,native,policy,sys.argv[3],c['predecessorInputsHash'],321,clock).start()
+  worker=core.Worker(ledger,native,policy,sys.argv[3],c['predecessorInputsHash'],321,clock);worker.start();row=worker.step()
   print(json.dumps({'reason':row['reason'],'cumulativeAttempts':row['cumulativeAttempts']}))
 finally:ledger.close()
 '''
@@ -203,10 +207,10 @@ finally:ledger.close()
                               capture_output=True,text=True,timeout=30)
         self.assertEqual(result.returncode,0,result.stderr)
         resumed=json.loads(result.stdout)
-        self.assertEqual(resumed['reason'],'CURRENT_PUBLICATION_READMITTED')
+        self.assertEqual(resumed['reason'],'CURRENT_PUBLICATION_VERIFIED')
         self.assertEqual(resumed['cumulativeAttempts'],322)
         self.assertEqual(sum(p.endswith('/token') for p,_ in self.calls),1)
-        self.assertEqual(sum(p.endswith('/introspect') for p,_ in self.calls),2)
+        self.assertEqual(sum(p.endswith('/introspect') for p,_ in self.calls),1)
 
     def test_second_actual_renewal_after_real_wait_keeps_cumulative_accounting(self):
         owner,ledger=self.opened()
@@ -216,22 +220,80 @@ finally:ledger.close()
             while time.monotonic()<until:threading.Event().wait(min(1,until-time.monotonic()))
             second=worker.step()
         self.assertEqual((first['cumulativeAttempts'],second['cumulativeAttempts']),(322,323))
-        self.assertEqual(second['publications'],2);self.assertEqual(second['state'],'ACTIVE')
+        self.assertEqual(second['publications'],2);self.assertEqual(second['state'],'OPERATIONAL')
         self.assertNotEqual(first['tokenHash'],second['tokenHash'])
         self.assertNotEqual(first['attemptId'],second['attemptId'])
         self.assertEqual(sum(p.endswith('/token') for p,_ in self.calls),2)
 
-    def test_failed_online_admission_after_actual_grant_never_publishes_or_replays(self):
+    def test_failed_online_admission_never_publishes_and_recovers_after_restart(self):
         self.reject=True;owner,ledger=self.opened()
         with owner.invocation(),ledger.invocation():
-            worker=self.worker(owner,ledger);worker.start()
-            with self.assertRaises(Exception):worker.step()
-            self.assertEqual(ledger.read()['state'],'BLOCKED')
-            self.assertEqual(ledger.read()['cumulativeAttempts'],322)
-        self.assertFalse((self.output/'token.jwt').exists())
+            worker=self.worker(owner,ledger);worker.start();row=worker.step()
+            self.assertEqual((row['state'],row['reason'],row['cumulativeAttempts']),('CONFIGURATION_INVALID','AUTHORITY_REVOKED',322))
+        self.assertFalse((self.output/'token.jwt').exists());self.reject=False
         owner2,ledger2=self.opened()
-        with owner2.invocation(),ledger2.invocation():self.assertEqual(self.worker(owner2,ledger2).start()['state'],'BLOCKED')
-        self.assertEqual(sum(p.endswith('/token') for p,_ in self.calls),1)
+        with owner2.invocation(),ledger2.invocation():
+            worker=self.worker(owner2,ledger2);worker.start();self.assertEqual(worker.step()['state'],'OPERATIONAL')
+
+    def test_actual_iam_replies_are_told_apart(self):
+        owner,ledger=self.opened()
+        with owner.invocation(),ledger.invocation():
+            native=adapter.NativeAdapter(owner,ledger,self.clock)
+            def ask():
+                try:native.grant_and_admit(time.monotonic()+10)
+                except (core.Rejected,core.Unavailable) as error:return type(error),error.reason,getattr(error,'retry_after',None)
+            for code in(400,401,403,404,302):
+                self.reply=(code,{});self.assertEqual(ask(),(core.Rejected,'IAM_REFUSED_HTTP_'+str(code),None))
+            for code,headers,wait in((429,{'Retry-After':'42'},42),(503,{'Retry-After':'Wed, 21 Oct 2026 07:28:00 GMT'},0),(500,{},0)):
+                self.reply=(code,headers);self.assertEqual(ask(),(core.Unavailable,'IAM_UNAVAILABLE_HTTP_'+str(code),wait))
+            self.reply=(200,{'Content-Type':'text/html'});self.assertEqual(ask()[1],'IAM_REPLY_IS_NOT_JSON')
+            self.reply=None;self.assertIsNone(ask())
+            trusted=native.transport.context;native.transport.context=ssl.create_default_context()
+            with self.assertRaisesRegex(core.Rejected,'IAM_CERTIFICATE_NOT_TRUSTED'),native.outcomes():
+                native.admission.prepare(time.monotonic()+10)
+            native.transport.context=trusted
+            self.server.server_close();self.assertEqual(ask()[:2],(core.Unavailable,'IAM_UNREACHABLE'))
+
+    KILLED="""import importlib,os,sys,time
+from pathlib import Path
+root=Path(sys.argv[1]);sys.path[:0]=[str(root),str(root/'tools/semantic_cohort_admission/cohort-draft')]
+from tools.semantic_registry_operational_owner_v2 import contract,core,guard,store,adapter
+for name in contract.SOURCE_NAMES:importlib.import_module(name)
+left=[int(sys.argv[4])]
+def counted(name):
+    actual=getattr(os,name)
+    def call(*args,**kwargs):
+        left[0]-=1
+        if left[0]==0:os.kill(os.getpid(),9)
+        return actual(*args,**kwargs)
+    setattr(os,name,call)
+for name in ('write','fsync','replace','unlink'):counted(name)
+owner=guard.InstalledGuard(sys.argv[2],sys.argv[3]);c=owner.configuration
+policy=core.RenewalPolicy(**dict(c['policy'],failure_delays=tuple(c['policy']['failure_delays'])))
+clock=lambda:('fixture-current-boot',time.time(),time.monotonic())
+ledger=store.Store(c['destinations']['ledgerRoot'])
+with owner.invocation(),ledger.invocation():
+    worker=core.Worker(ledger,adapter.NativeAdapter(owner,ledger,clock),policy,sys.argv[3],c['predecessorInputsHash'],321,clock)
+    worker.start();row=worker.step();print(row['state'])
+"""
+
+    def test_real_kill_at_every_disk_operation_then_restart_ends_with_a_whole_token(self):
+        pristine=(self.ledger/'state.json').read_bytes();path=self.output/'token.jwt';killed=0
+        def run(at):
+            return subprocess.run([sys.executable,'-I','-B','-S','-c',self.KILLED,str(ROOT),str(self.config_path),
+                                   self.config_hash,str(at)],capture_output=True,text=True,timeout=60)
+        while True:
+            self.write(self.ledger/'state.json',pristine);path.unlink(missing_ok=True)
+            first=run(killed+1)
+            if first.returncode==0:break
+            self.assertEqual(first.returncode,-9,first.stderr);killed+=1
+            with self.subTest(diskOperation=killed):
+                if path.exists():self.assertIn(path.read_text(),self.tokens)
+                again=run(0);self.assertEqual((again.returncode,again.stdout.strip()),(0,'OPERATIONAL'),again.stderr)
+                self.assertIn(path.read_text(),self.tokens)
+                self.assertEqual([p.name for p in self.output.iterdir()],['token.jwt'])
+                self.assertEqual(sorted(p.name for p in self.ledger.iterdir()),['cas.lock','invocation.lock','state.json'])
+        self.assertGreaterEqual(killed,15)
 
     def test_actual_signature_corruption_or_policy_replacement_denies_before_network(self):
         raw=self.signature_path.read_bytes();value=json.loads(raw);value['signature']='0'*128
@@ -253,13 +315,17 @@ finally:ledger.close()
             public_ca_bundle(self.profile,'f'*64,context)
         self.assertEqual(self.calls,[])
 
-    def test_fence_change_or_actual_token_replacement_denies_without_new_grant(self):
+    def test_replaced_token_is_reissued_and_fence_change_denies_without_new_grant(self):
         owner,ledger=self.opened()
         with owner.invocation(),ledger.invocation():
-            worker=self.worker(owner,ledger);worker.start();worker.step()
-            self.write(self.fence,core.encoded({'fixtureOwner':'replaced'}))
+            worker=self.worker(owner,ledger);worker.start();first=worker.step()
+            path=self.output/'token.jwt';path.chmod(0o600);path.write_bytes(b'FOREIGN');path.chmod(0o440)
+            second=worker.step();self.assertEqual(second['state'],'OPERATIONAL');self.assertNotEqual(first['tokenHash'],second['tokenHash'])
+            self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(),second['tokenHash'])
+            original=self.fence.read_bytes();self.write(self.fence,core.encoded({'fixtureOwner':'replaced'}))
             with self.assertRaisesRegex(core.Denied,'FENCE_CHANGED'):worker.step()
-        self.assertEqual(sum(p.endswith('/token') for p,_ in self.calls),1)
+            self.assertEqual(sum(p.endswith('/token') for p,_ in self.calls),2)
+            self.write(self.fence,original);self.assertEqual(worker.step()['state'],'OPERATIONAL')
 
 
 if __name__=='__main__':unittest.main()

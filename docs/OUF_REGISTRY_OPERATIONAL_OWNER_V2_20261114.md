@@ -30,6 +30,37 @@ Restano identici:
 
 Effetto: la scadenza dei mandati non ferma il worker, perché conta solo il mandato in vigore ad `attestedAt`. Una revoca, o un registro corrotto, lo fermano sempre.
 
+## Il rinnovo si riprende da solo (sprint-05, task-155, D-155)
+Nessuno stato richiede una persona. La tabella è una sola, `TRANSITIONS` in `core.py`:
+
+| Stato \ Evento | STARTED | CLOCK_CHANGED | DUE | LEASE_CURRENT | ATTEMPT_RESERVED | UNAVAILABLE | REJECTED |
+|---|---|---|---|---|---|---|---|
+| `VERIFY` (verifica) | VERIFY | VERIFY | VERIFY | OPERATIONAL | RECONCILE | TEMPORARY_WAIT | CONFIGURATION_INVALID |
+| `OPERATIONAL` (operativo) | VERIFY | VERIFY | VERIFY | OPERATIONAL | RECONCILE | TEMPORARY_WAIT | CONFIGURATION_INVALID |
+| `TEMPORARY_WAIT` (attesa temporanea) | TEMPORARY_WAIT | TEMPORARY_WAIT | VERIFY | OPERATIONAL | RECONCILE | TEMPORARY_WAIT | CONFIGURATION_INVALID |
+| `CONFIGURATION_INVALID` (configurazione non valida) | VERIFY | VERIFY | VERIFY | OPERATIONAL | RECONCILE | TEMPORARY_WAIT | CONFIGURATION_INVALID |
+| `RECONCILE` (riconciliazione) | RECONCILE | RECONCILE | VERIFY | OPERATIONAL | RECONCILE | TEMPORARY_WAIT | CONFIGURATION_INVALID |
+
+- **Guasto temporaneo** (rete, 408, 425, 429, 5xx, risposta non JSON, errore imprevisto): attese di 1, 2, 4, 8, 16, 32, 60 secondi, accorciate a caso fino a un quarto. `Retry-After` in secondi è rispettato fino a un'ora.
+- **Rifiuto dell'IAM** (altri 4xx, redirect, certificato non attendibile, token con attributi diversi da quelli approvati): nuova domanda ogni 5 minuti, oppure a metà del tempo residuo del token precedente (mai prima di 60 secondi), e subito dopo un riavvio.
+- **Interruzione**: il tentativo è registrato prima della richiesta e l'impronta del token ammesso prima della pubblicazione. Alla ripartenza decide il disco: se il token pubblicato è quello ammesso lo si adotta, altrimenti se ne chiede uno nuovo. I file temporanei di un processo ucciso si rimuovono tenendo entrambi i lock.
+- **Token precedente**: resta al suo posto fino alla scadenza. Un token sostituito da altri non si adotta: se ne pubblica uno nuovo.
+- **Orologio**: le attese seguono l'orologio monotòno. Un salto dell'ora civile porta a un rinnovo immediato.
+- **Custodia e revoca** (installazione, fence, mandati, credenziale, proprietà dei file): nessuna richiesta e nessuna scrittura. Il processo termina con codice 75 e systemd lo riavvia ogni 15 secondi, senza limite (`Restart=always`, `StartLimitIntervalSec=0`). Riparte quando la condizione è risolta o l'autorizzazione torna.
+- **Registro danneggiato o mancante**: messo da parte in `state-damaged.json` e ricostruito dall'installazione firmata; il contatore riparte da quello della ricevuta.
+- **Limite**: 120 richieste l'ora nelle nuove installazioni, per non trasformare un guasto lungo in una pausa.
+
+### Stato leggibile
+Una riga JSON sul journal a ogni cambiamento e almeno ogni 5 minuti, schema `ouf.registry-operational-token-status.v2`, senza impronte né segreti:
+- vita del processo: `processLive`;
+- capacità: `tokenUsable`, `tokenRemainingSeconds`;
+- andamento: `state`, `reason`, `nextAttemptInSeconds`, `consecutiveFailures` e contatori.
+
+Se la custodia non è provata la riga riporta solo `state` e `reason`; i campi del token sono `null`.
+
+### Registro su disco
+Schema `ouf.registry-operational-token-ledger.v2`: i campi precedenti più `candidateHash` e `candidateExpiresWall`. Le righe v1 si leggono e si convertono: `READY` e `RESERVED` → `VERIFY`, `ACTIVE` → `OPERATIONAL`, `RETRY_WAIT` → `TEMPORARY_WAIT`, `DISPATCHING` e `PUBLISHING` → `RECONCILE`, `BLOCKED` e `REVOKED` → `CONFIGURATION_INVALID`, che all'avvio porta a `VERIFY`.
+
 ## Installazione
 `install_files` scrive la ricevuta v2. Legge `attestedAt` **prima** della firma, dentro la finestra HUMAN dell'autorità d'installazione (`ATTESTATION_INSIDE_HUMAN_WINDOW_REQUIRED`), e quel valore fa parte dei byte firmati.
 

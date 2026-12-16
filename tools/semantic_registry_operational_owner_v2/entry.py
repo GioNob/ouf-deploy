@@ -1,8 +1,14 @@
 """Worker-only entry; cannot install, issue authority, initialize or reset state."""
 import argparse
 import re
-from .core import require, Denied, encoded
+from .core import require, encoded, public_status, TEMPORARY_WAIT, CONFIGURATION_INVALID
 from .service import run
+
+RETRY_BY_MANAGER=75  # EX_TEMPFAIL: the unit has Restart=always and no start limit
+# Local conditions that pass by themselves; every other refusal awaits a correction.
+PASSING=frozenset(('CONCURRENT_OPERATIONAL_OWNER','ANOTHER_LOGICAL_TOKEN_OWNER_IS_RUNNING','DETACHED_VERIFICATION_UNPROVEN',
+    'MANDATE_TEMPORARY_ENTRY_PRESENT','MANDATE_LEDGER_CHANGED_DURING_VERIFICATION',
+    'LOCAL_FAILURE_PRIVATE_DETAILS_REDACTED'))
 
 
 def main(argv=None):
@@ -21,16 +27,16 @@ def execute(argv=None):
         main(argv)
         return 0
     except (Exception,KeyboardInterrupt) as error:
-        # Never print an arbitrary transport error/traceback: those may contain
-        # endpoint names or confidential request values. Detailed state remains
-        # in the protected ledger; no success or no-effect claim is invented.
-        reason=str(error) if isinstance(error,Denied) else 'OPERATIONAL_OUTCOME_UNPROVEN_PRIVATE_DETAILS_REDACTED'
-        if re.fullmatch('[A-Z][A-Z0-9_]{0,127}',reason) is None:
-            reason='OPERATIONAL_OUTCOME_UNPROVEN_PRIVATE_DETAILS_REDACTED'
-        print(encoded({'schema':'ouf.registry-operational-token-exit.v1','status':'STOP_RECONCILE',
-            'reasonCode':reason,'outcomeRequiresReconciliation':True,'automaticReplayAllowed':False,
-            'releaseAcceptance':False}).decode(),flush=True)
-        return 2
+        # Never print an arbitrary error/traceback: it may contain endpoint
+        # names or confidential values. Only the fixed codes of this closure.
+        reason=str(error)
+        if re.fullmatch('[A-Z][A-Z0-9_]{0,127}',reason) is None:reason='LOCAL_FAILURE_PRIVATE_DETAILS_REDACTED'
+        value=public_status(None,0,live=False)
+        # The ledger was not proven readable, so nothing is said about the token.
+        value.update(state=TEMPORARY_WAIT if reason in PASSING else CONFIGURATION_INVALID,reason=reason,
+                     tokenUsable=None,tokenRemainingSeconds=None,automaticRestart=True)
+        print(encoded(value).decode(),flush=True)
+        return RETRY_BY_MANAGER
 
 
 if __name__=='__main__':raise SystemExit(execute())
