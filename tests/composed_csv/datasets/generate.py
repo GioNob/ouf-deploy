@@ -90,8 +90,15 @@ def choices(domain, edge, layout):
             else:
                 plan["answer"] = "La denominazione può cambiare. Mantengo il codice e riesamino la dipendenza segnalata."
                 field = {"A": "cap", "B": "nome", "C": "recapito"}[domain]
-                dep = {"A": "comune", "B": "codice_struttura", "C": "localita"}[domain]
-                plan.setdefault("fields", {})[field] = {"dependsOn": [dep], "reason": "Verificare il legame nel lotto."}
+                if domain == "C":
+                    # localita non ha una proprietà pubblicabile: una colonna inclusa non può dipendere da una esclusa.
+                    plan["answer"] = "Mantengo il codice. Tolgo gli spazi superflui dall'indirizzo, come richiesto."
+                    correction = {"reader": "TEXT_NFC_TRIM_V1",
+                                  "reason": "Togliere gli spazi ai bordi e uniformare i caratteri accentati."}
+                else:
+                    dep = {"A": "comune", "B": "codice_struttura"}[domain]
+                    correction = {"dependsOn": [dep], "reason": "Verificare il legame nel lotto."}
+                plan.setdefault("fields", {})[field] = correction
         if domain == "B":
             residual = plan["groups"][-1]
             residual["action"] = "EXCLUDE"
@@ -152,7 +159,9 @@ def generate(root, seed, count=12):
             field = {"A": "cap", "B": "nome", "C": "recapito"}[domain]
             if edge:
                 field = dict(layout)[4]
-            note = dict(section="FIELD", target=field, comment="Esplicita la dipendenza e confronta le identità.")
+            comment = ("Togli gli spazi superflui dall'indirizzo." if domain == "C"
+                       else "Esplicita la dipendenza e confronta le identità.")
+            note = dict(section="FIELD", target=field, comment=comment)
         (root / f"{stem}.human.json").write_bytes(json.dumps([note]).encode())
     for name, doc in (("manifest", manifest), ("expected", expected)):
         (root / f"{name}.json").write_bytes(json.dumps(doc, ensure_ascii=False, indent=2).encode())
