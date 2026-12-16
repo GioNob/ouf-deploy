@@ -42,7 +42,7 @@ python banco.py esame C --guasto                  # M8 risponde 503 durante la s
 python banco.py ciclo [moduli]        # costruisci, accendi e verifica insieme
 python banco.py sostituisci mcp       # riavvia i soli servizi di un modulo ricostruito
 python banco.py catalogo ontopia      # pubblica i termini del mirror OntoPiA e aggiorna il rilascio
-python banco.py catalogo sito         # riparte dai sette termini del sito: una classe e sei proprietà
+python banco.py catalogo sito         # sette termini del sito per adozione e cinque nativi completi
 python banco.py spegni           # conserva dati e chiavi
 python banco.py spegni --tutto   # elimina volumi, chiavi e configurazioni del banco
 ```
@@ -73,7 +73,7 @@ Dei moduli si compilano il programma e le sole classi di prova usate qui: una pr
 
 `verifica` genera quattro CSV con un seme nuovo (A, B, C e A con virgola e BOM) e segue soltanto `next`. Scrive un rapporto in `<dati>/verifiche` con le impronte delle immagini, il primo blocco e i rifiuti registrati dai due data plane, e lo confronta con il precedente. Termina con errore solo se non ha potuto provare. Non dichiara superato alcun percorso completo.
 
-`catalogo` serve perché la classe della riga si sceglie solo fra quelle pubblicate, e un'installazione nuova non ne ha. Usa le API governate: propone il titolare, approva il revisore, entrambi sintetici. Poi il banco aggiorna il file di rilascio. **È un'eccezione del banco, non una procedura**: finché il prodotto non ha un percorso proprio, i passi che dipendono dal catalogo non valgono come superati. `ontopia` pubblica tutto ciò che il contratto riesce a esprimere, qualunque sia il CSV. Ogni chiamata riparte da un archivio Semantic vuoto. Le misure finiscono in `<dati>/sessioni/catalogo.json`.
+`catalogo` serve perché la classe della riga si sceglie solo fra quelle pubblicate, e un'installazione nuova non ne ha. Usa le API governate: propone il titolare, approva il revisore, entrambi sintetici. Poi il banco aggiorna il file di rilascio. **È un'eccezione del banco, non una procedura**: finché il prodotto non ha un percorso proprio, i passi che dipendono dal catalogo non valgono come superati. `sito` è lo stato da usare prima di una persona vera: i sette termini del sito pubblicati per adozione, quindi con l'impronta della fonte, e cinque termini nativi completi. Il resto arriva durante la pratica, come termine mancante da approvare in THS. `ontopia` pubblica come termini nativi tutto ciò che il contratto riesce a esprimere, qualunque sia il CSV; circa 160 proprietà restano senza dominio o senza tipo, quindi non somiglia al sito. Ogni chiamata riparte da un archivio Semantic vuoto. Le misure finiscono in `<dati>/sessioni/catalogo.json`.
 
 `esame` genera CSV mai visti, con il BOM in A, e li porta con il driver dal caricamento alla visibilità. Il revisore sintetico chiede una rettifica e poi conferma. Al termine seguono due prove indipendenti dal driver: una seconda persona non deve leggere la pratica (`estraneo`) e ogni riga pubblicata deve corrispondere per intero a una riga del CSV (`righe`).
 
@@ -93,7 +93,7 @@ python banco.py prova concessione /sessioni/<giro>   # lettura riservata: negata
 python banco.py prova termini "indirizzo completo"   # un termine si apre anche da un insieme pubblicato precedente
 python banco.py prova attese             # da avviare accanto a `esame C`: provoca veri 503 di M8 e misura le attese di MCP
 python banco.py prova cerca <IRI della classe> "colonna=testo"   # quali proprietà trova un testo
-python banco.py prova adotta <classe> <IRI> "testo"   # adotta dalla scoperta, approva con un revisore sintetico e ritrova nel catalogo
+python banco.py prova adotta <classe|-> <IRI> "testo" [CLASS]   # adotta dalla scoperta, approva con un revisore sintetico e ritrova nel catalogo
 python banco.py giro dati.csv umano.json registro.jsonl
 ```
 

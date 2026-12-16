@@ -173,6 +173,8 @@ def catalogo(banco: Banco, stato: str) -> None:
     configura.tutto(banco)  # Semantic rilegge il rilascio da sé; MCP lo riceve nell'ambiente
     _attendi_catalogo(banco)
     sostituisci(banco, ["semantic", "mcp"] if banco.catalogo_vivo else ["mcp"])
+    if stato == "sito":
+        _passo(banco, "/servizi/adotta.py", "sito")
 
 
 def spegni(banco: Banco, tutto: bool) -> None:
@@ -431,7 +433,7 @@ def main() -> None:
     comando = comandi.add_parser("sostituisci", help="riavvia i servizi dei moduli appena ricostruiti, senza toccare il resto")
     comando.add_argument("moduli", nargs="+", choices=MODULI)
     comando = comandi.add_parser("catalogo", help="pubblica i termini OntoPiA con titolare e revisore sintetici")
-    comando.add_argument("stato", choices=["sito", "ontopia"], help="i sette termini del sito, oppure l'intero mirror")
+    comando.add_argument("stato", choices=["sito", "ontopia"], help="i sette termini del sito per adozione e pochi nativi, oppure l'intero mirror come termini nativi")
     comando = comandi.add_parser("contratti", help="fa parlare fra loro i moduli senza accendere il banco: da eseguire prima di costruisci")
     comando.add_argument("--rif", action="append", default=[], metavar="MODULO=COMMIT", help="versione da provare al posto di quella in banco.json")
     comando.add_argument("--csv130", type=Path, metavar="CARTELLA", help="prova anche gli esempi comuni csv-130, con le opzioni nuove accese")

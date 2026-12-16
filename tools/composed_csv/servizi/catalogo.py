@@ -1,6 +1,6 @@
 """Pubblica nel catalogo Semantic i termini del mirror OntoPiA, dalle sole API governate.
 
-catalogo.py sito       i sette termini pubblicati oggi sul sito: una classe e sei proprietà
+catalogo.py sito       pochi termini nativi e completi; i sette del sito li aggiunge adotta.py, con l'impronta della fonte
 catalogo.py ontopia    tutte le classi, proprietà e relazioni del mirror, qualunque sia il CSV
 
 ECCEZIONE DEL BANCO (difetto 31): propone il titolare e approva il revisore, entrambi SINTETICI: non è una decisione umana,
@@ -22,8 +22,7 @@ from persona import P, SESSIONI, Persona
 RDFS = "http://www.w3.org/2000/01/rdf-schema#"
 COSA = "http://www.w3.org/2002/07/owl#Thing"  # dominio delle proprietà generiche, per esempio nome e descrizione
 CLASSE_DEL_SITO = "https://w3id.org/italia/onto/POI/PointOfInterest"
-DEL_SITO = {CLASSE_DEL_SITO, *("https://w3id.org/italia/onto/" + t for t in (
-    "POI/POIID", "POI/POIofficialName", "CLV/fullAddress", "CLV/lat", "CLV/long", "CLV/hasIdentifier"))}
+NATIVI = {"https://w3id.org/italia/onto/CLV/" + t for t in ("Address", "City", "hasCity", "Geometry", "alt")}
 LOTTO = 100  # solo per le misure: il lotto vero di Semantic si apre soltanto dentro l'analisi di un file
 API = P["pubblica"] + "/api/semantic/v1"
 
@@ -33,26 +32,24 @@ def termini(stato):
     risorse = {}
     for voce in json.loads(Path("/ontopia/resources.json").read_text(encoding="utf-8")):
         # Il mirror elenca le proprietà a oggetto due volte: vale la forma più precisa.
-        # Nel catalogo minimo i codominii non sono pubblicati: lì resta la forma generica.
-        precisa = ("CLASS", "RELATIONSHIP") if stato == "ontopia" else ("CLASS", "PROPERTY")
-        if voce["type"] in precisa or voce["type"] == "PROPERTY" and voce["uri"] not in risorse:
+        if voce["type"] in ("CLASS", "RELATIONSHIP") or voce["type"] == "PROPERTY" and voce["uri"] not in risorse:
             risorse[voce["uri"]] = voce
-    classi = {iri for iri, v in risorse.items() if v["type"] == "CLASS"} if stato == "ontopia" else {CLASSE_DEL_SITO}
+    if stato == "sito":
+        risorse = {iri: risorse[iri] for iri in NATIVI}
+    classi = {iri for iri, v in risorse.items() if v["type"] == "CLASS"}
     for iri, voce in sorted(risorse.items(), key=lambda p: (p[1]["type"] != "CLASS", p[0])):
         def valori(nome):
             return re.findall("^" + re.escape(f"<{iri}> <{RDFS}{nome}> ") + r"<([^>]+)> \.$", voce["rdf"], re.M)
         domini, codominii = valori("domain"), valori("range")
-        if stato == "sito" and iri not in DEL_SITO:
-            continue
         definizione = {}
         if voce["type"] != "CLASS":
             noti = lambda elenco: [x for x in elenco if x in classi]
-            definizione = {"domainRefs": [x for x in domini if x in classi or x == COSA and stato == "ontopia"], "rangeRefs": noti(codominii)}
+            definizione = {"domainRefs": [x for x in domini if x in classi or x == COSA], "rangeRefs": noti(codominii)}
             tipi = [x for x in codominii if "XMLSchema#" in x or x == RDFS + "Literal"]
             if tipi and voce["type"] == "PROPERTY":
                 definizione = {"domainRefs": definizione["domainRefs"], "datatype": tipi[0]}
             definizione = {k: v for k, v in definizione.items() if v}
-            if stato == "ontopia" and (COSA in domini or voce["type"] == "RELATIONSHIP"
+            if (COSA in domini or voce["type"] == "RELATIONSHIP"
                                        and not {"domainRefs", "rangeRefs"} <= definizione.keys()):
                 # Proposto a mano non si valida (VAL-002, VAL-003), e la bozza occuperebbe il nome: la strada è l'adozione, adotta.py.
                 continue
