@@ -344,7 +344,8 @@ class StrictServer:
         exact(p, "grain reason fields " + ("groups" if "groups" in p else "key") +
               (" answer" if self.revision == 2 else ""))
         for spec in p["fields"].values():
-            assert spec.keys() <= {"reason", "dependsOn"} or spec.keys() == {"target"} and self.local_key
+            assert spec.keys() <= {"reason", "dependsOn", "reader"} or spec.keys() == {"target"} and self.local_key
+            assert spec.get("reader", "TEXT_NFC_TRIM_V1") == "TEXT_NFC_TRIM_V1"
         for group in p.get("groups", []):
             exact(group, "id action reason when" + (" scope key classIri" if group["action"] == "INCLUDE" else ""))
             for condition in group["when"]:
@@ -357,6 +358,8 @@ class StrictServer:
             leaves.append(dict(field=name, action="INCLUDE", reason=p["fields"].get(name, {}).get("reason", "published"), verdict="FIT",
                                target=dict(role=role, propertyIri=f"urn:fixture:f{i}"),
                                dependsOn=p["fields"].get(name, {}).get("dependsOn", [])))
+            if "reader" in p["fields"].get(name, {}):
+                leaves[-1]["reader"] = p["fields"][name]["reader"]
             if "target" in p["fields"].get(name, {}):
                 leaves[-1].update(target=p["fields"][name]["target"], dataAccessLabel="RESTRICTED", reason="Solo uso locale.")
             if self.governed:
