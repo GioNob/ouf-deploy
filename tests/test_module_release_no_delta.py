@@ -165,6 +165,9 @@ D146_SOURCE_PATHS = frozenset({
     "tools/privileged_executor/semantic.py",
 })
 
+TRANSPORT_BATCH_SOURCE_REFERENCE = "2523d92a32c487700d9fe3c6284372f4fb1b8eca"
+TRANSPORT_BATCH_SOURCE_PATHS = frozenset({"tools/module_release/transport.py"})
+
 
 def installer_plan(root, profile, fail_read=0):
     # Supply private, root-owned metadata for the temporary profile on unprivileged hosts.
@@ -780,6 +783,7 @@ class NoDeltaParity(unittest.TestCase):
         references.update(dict.fromkeys(A2_JOINT_SOURCE_PATHS, A2_JOINT_SOURCE_REFERENCE))
         references.update(dict.fromkeys(D144_SOURCE_PATHS, D144_SOURCE_REFERENCE))
         references.update(dict.fromkeys(D146_SOURCE_PATHS, D146_SOURCE_REFERENCE))
+        references.update(dict.fromkeys(TRANSPORT_BATCH_SOURCE_PATHS, TRANSPORT_BATCH_SOURCE_REFERENCE))
         paths.update(references)
         checks = {(path, references.get(path, T2_SOURCE_REFERENCE)) for path in paths}
         for path, reference in sorted(checks):
