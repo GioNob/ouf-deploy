@@ -1,5 +1,18 @@
 {
   "schema": "ouf.storage-functional-status.v1",
+  "csvV2DeployTask153": {
+    "dateLocal": "2026-12-16",
+    "document": "docs/OUF_CSV_V2_CONFIG.md",
+    "profile": "profiles/row-model/csv-v2.json",
+    "verification": "OFFLINE_ONLY",
+    "decisions": ["D-148", "D-149", "D-150", "D-151", "D-152"],
+    "pending": [],
+    "activation": "VALIDATED_SITE_PROFILE_REQUIRED",
+    "forwardPhases": ["activate", "direct"],
+    "siteChanged": false,
+    "automaticThsGrant": false,
+    "functionalE2EProven": false
+  },
   "csvV2DeployTask120": {
     "dateLocal": "2026-12-15",
     "document": "docs/OUF_CSV_V2_CONFIG.md",

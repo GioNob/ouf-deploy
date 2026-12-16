@@ -36,7 +36,7 @@ def request(p, old, defaults):
     removed = [r["name"] for r in p.get("configDelta", {}).get("env", []) if r["after"] is None]
     if removed:
         req["Env"] = [e for e in req["Env"] if e.partition("=")[0] not in removed] + removed
-    return check_csv_projection(p, req, defaults)
+    return check_csv_projection(p, req, defaults, old=old)
 
 
 def stamp_request(req, root):
@@ -916,7 +916,7 @@ def spring_target(key):
     }.get(key, key.lower().replace("_", "."))
 
 
-def spring_value(sources, key, reason):
+def spring_value(sources, key, reason, *, declared=()):
     # Relaxed binding is per path segment. Flattening away dots can make a
     # misspelled JSON property appear to prove an inherited setting.
     def dotted(name):
@@ -941,6 +941,10 @@ def spring_value(sources, key, reason):
                 matched = ("." in base and dotted(base) == segments
                            or source is sources[-1] and "_" in base and op.flyway.canonical_property(base) == env_name)
             if matched:
+                if subtree and any(dotted(base) == dotted(spring_target(k)) if "." in base
+                                   else op.flyway.canonical_property(base) == op.flyway.canonical_property(k)
+                                   for k in declared):
+                    continue  # Checked individually, including overrides and indexed values.
                 require(not index, reason)
                 values.append(value)
         if values:
@@ -956,10 +960,8 @@ def spring_value(sources, key, reason):
     return None
 
 
-# Omitted options still constrain CREATE. Keep these rules out of the
-# serialized projection so existing default proofs retain their exact bytes.
+# Options which the export omits still constrain CREATE.
 CSV_OFF = {
-    "semantic": {"OUF_SEMANTIC_ROWMODEL_CSVLOCALKEYENABLED": (None, "false")},
     "ingestion": {"OUF_INGESTION_MAPPINGBUNDLE_CSVLOCALKEYENABLED": (None, "false")},
     "udp": {"OUF_UDP_DEFERREDVISIBILITY_CSVLOCALKEYENABLED": (None, "false")},
     "onboarding": {
@@ -973,31 +975,70 @@ CSV_OFF = {
         "OUF_ANALYSIS_CSV_LOCAL_KEY_ENABLED": (None, "false"),
     },
 }
+CSV_ERRORS = (ValueError, KeyError, TypeError, AttributeError, IndexError, OSError, RecursionError)
 
 
-def check_csv_projection(p, request, defaults):
+def csv_compiler():
+    if __package__ == "module_release":
+        from row_model_profiles import csv_v2
+    else:
+        from tools.row_model_profiles import csv_v2
+    return csv_v2
+
+
+def check_csv_fragment(p):
+    """The fragment must equal the one compiled from its own private export.
+
+    This never reads the clock. A plan stays applicable after its approval and
+    an inverse stays available after the policy has expired.
+    """
+    csv = csv_compiler()
+    proof = p["csvV2"]
+    require(isinstance(proof, dict) and proof.get("module") == p["module"], "CSV_PROFILE")
+    try:
+        expected = csv.rebuild(proof)
+    except (*CSV_ERRORS, csv.SpecHeld):
+        require(False, "CSV_PROFILE")
+    # File binds are not part of the CSV export. They have their own digest
+    # and approval line. Everything else must match, including its absence.
+    delta = p.get("configDelta")
+    if isinstance(delta, dict):
+        delta = {key: value for key, value in delta.items() if key != "binds"}
+    require(delta == expected.get("configDelta"), "CSV_DELTA_CHANGED")
+    require(proof == expected["csvV2"], "CSV_PROFILE")
+    return proof
+
+
+def check_csv_admission(p):
+    """Planning a forward delta is the last point where its validity period counts."""
+    proof = p.get("csvV2") if isinstance(p, dict) else None  # The release reports a malformed profile.
+    if not isinstance(proof, dict) or proof.get("mode") != "apply":
+        return
+    csv = csv_compiler()
+    if proof.get("phase") in csv.INVERSE:
+        return
+    try:
+        csv.plan_phase(proof.get("source"), proof.get("phase"), admit=True)
+    except (*CSV_ERRORS, csv.SpecHeld):
+        require(False, "CSV_ADMISSION")
+
+
+def check_csv_projection(p, request, defaults, *, old=None):
     """Bind the offline comparison to plan and replan, including image defaults."""
-    proof = p.get("csvV2")
     if "csvV2" not in p:
         return request
-    require(isinstance(proof, dict) and set(proof) == {"phase", "export", "module", "delta", "expected", "retained"}
-            and matches("sha256:" + SHA, proof["export"]) and proof["module"] == p["module"]
-            and proof["phase"] in ("install", "activate", "rollback", "direct", "restore")
-            and isinstance(proof["expected"], dict) and proof["expected"]
-            and isinstance(proof["retained"], list) and not (proof["retained"] and "configDelta" in p),
-            "CSV_PROFILE")
-    # Convention 48 is defined but not approved. A hand-built A2 fragment
-    # must not bypass the offline pre_apply gate.
-    require(proof["phase"] not in ("activate", "direct"), "CSV_EXECUTION_APPROVAL_REQUIRED")
-    delta = p.get("configDelta", {})
-    if proof["phase"] == "restore":
-        # Inherited and already fixed values never change. The inverse can
-        # only remove additions or restore an explicitly disabled switch.
-        require(delta.get("env") and all(row["after"] in (None, "false") for row in delta["env"]),
-                "CSV_EXECUTION_APPROVAL_REQUIRED")
-    require(proof["delta"] == digest({"env": delta.get("env", []),
-                                      "directories": delta.get("directories", proof["retained"])}),
-            "CSV_DELTA_CHANGED")
+    proof = check_csv_fragment(p)
+    if proof["mode"] == "retain":
+        # A module-install has no predecessor. It can only prove a disabled state.
+        require(old is not None or proof["phase"] not in csv_compiler().FORWARD, "CSV_PREDECESSOR_REQUIRED")
+        if old is not None:
+            check_csv_effective(proof, old["Config"], {})
+    check_csv_effective(proof, request, defaults)
+    return request
+
+
+def check_csv_effective(proof, request, defaults):
+    """Compare the values seen by the process, not just the declared ENV."""
     config = {k: request.get(k) for k in ("Env", "Entrypoint", "Cmd")}
     frame.merge_image(config, defaults or {})
     env = {}
@@ -1008,28 +1049,24 @@ def check_csv_projection(p, request, defaults):
         seen.add(key)
         if sep:
             env[key] = value
-    module = p["module"]
+    module = proof["module"]
     spring = None if module == "mcp" else spring_sources(env, config)
     off = CSV_OFF.get(module, {})
     native_json = (application_properties(env["SPRING_APPLICATION_JSON"])
                    if spring is None and "SPRING_APPLICATION_JSON" in env else [])
-    allowed = off.copy()
-    for key, expected in proof["expected"].items():
-        require(matches("[A-Z_][A-Z0-9_]*", key), "CSV_ENV_NAME")
-        # An explicit switch in an install/rollback proof may only narrow the off rule.
-        if key in off:
-            require(expected in off[key], "CSV_PROPERTY/" + key)
-        allowed[key] = (expected,)
+    allowed = off | {key: (value,) for key, value in proof["expected"].items()}
+    declared = ()
+    if proof["expected"].get("OUF_AUTHORIZATION_ANALYSISMANDATE_MODE") == "LOCAL":
+        declared = [k for k in proof["expected"] if k.startswith("OUF_AUTHORIZATION_ANALYSISMANDATE_LOCAL_")]
     for key, values in allowed.items():
         reason = "CSV_PROPERTY/" + key
-        actual = [env.get(key) if spring is None else spring_value(spring, key, reason)]
+        actual = [env.get(key) if spring is None else spring_value(spring, key, reason, declared=declared)]
         if native_json and key in off:
             # Native MCP reads ENV directly. JSON cannot mask an active switch.
             override = spring_value([native_json], key, reason)
             if override is not None:
                 actual.append(override)
         require(all(value in values for value in actual), reason)
-    return request
 
 
 def checked_projection(p, old):

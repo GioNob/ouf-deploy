@@ -9,10 +9,8 @@ import time
 from . import activation_window, authority_absence as evidence
 from .authority_inventory import Denied, decode, digest, read, require, sha
 from .pki import private_path
+from .local import RUN_ENV
 from .profile import MCP_PREFIX, mcp
-
-
-RUN_ENV = "OUF_ANALYSIS_RUN_ENABLED"
 
 
 def authority_disabled(document):
