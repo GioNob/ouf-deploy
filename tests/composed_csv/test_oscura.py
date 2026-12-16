@@ -65,6 +65,14 @@ class OscuraTest(unittest.TestCase):
         self.velo.ascolta({"csvPlan": piano})
         self.assertEqual(self.passa({"next": {"arguments": {"csvPlan": piano}}})["structuredContent"]["next"]["arguments"]["csvPlan"], piano)
 
+    def test_fixed_reasons_can_be_sent_back_and_values_cannot(self):
+        fisso, valore = "La colonna serve a distinguere le righe.", "Valore di cella"
+        corpo = {"next": {"arguments": {"decisions": [{"ordinal": 1, "action": "REOPEN", "reason": r} for r in (fisso, valore)]}}}
+        motivi = [d["reason"] for d in self.passa(corpo)["structuredContent"]["next"]["arguments"]["decisions"]]
+        self.assertEqual(motivi, [fisso, TOLTO])
+        piano = {"groups": [{"when": {"field": "stato", "in": [valore]}}]}
+        self.assertNotIn(valore, json.dumps(self.passa({"next": {"arguments": {"csvPlan": piano}}})))
+
     def test_links_stay_on_the_bench(self):
         self.assertEqual(self.passa({"pickerUrl": "https://altrove.test/trusted-human/"})["structuredContent"]["pickerUrl"], TOLTO)
 

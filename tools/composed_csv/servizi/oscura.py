@@ -66,7 +66,10 @@ TITOLI = _elenco("name field column columns originalName dependsOn key candidate
 ECO = _elenco("reason grain answer intent intents searchedIntents term csvPlan")
 
 FRASI = {"Non ho trovato una proprietà adatta. I dati restano nel file.",
-         "La proprietà non è disponibile e la colonna non serve al modello."}
+         "La proprietà non è disponibile e la colonna non serve al modello.",
+         "Nessun termine pubblicato descrive la colonna.",
+         "La colonna serve a distinguere le righe.",
+         "Un’altra colonna ha la stessa proprietà. I dati restano nel file."}  # motivi fissi di MCP, da rinviare tali e quali
 CODICE = re.compile(r"[A-Za-z0-9_.:/;,|=()+\-· ]{1,400}\Z")
 IDENTIFICATIVO = re.compile(r"[A-Za-z0-9_.:@+/=\-]{1,4096}\Z")
 INDIRIZZO = re.compile(r"(?:https?://|urn:|[a-z][a-z0-9]*:)?[A-Za-z0-9_./#:%\-]{1,2048}\Z")
@@ -104,7 +107,7 @@ class Oscuramento:
 
     def _eco(self, valore):
         if isinstance(valore, dict):
-            if any(c not in self.detti and c not in self.titoli for c in valore):
+            if any(c not in self.detti and c not in self.titoli and c not in NOTI for c in valore):
                 return self._togli()
             return {c: self._eco(f) for c, f in valore.items()}
         if isinstance(valore, list):

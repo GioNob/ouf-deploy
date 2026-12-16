@@ -2,9 +2,9 @@
   "progetto": "ouf-banco-csv",
   "dati": "../../../_corsie/banco",
   "moduli": {
-    "mcp": {"sorgente": "../../../wt-127m", "rif": "ae99eb1"},
+    "mcp": {"sorgente": "../../../wt-127m", "rif": "694be95"},
     "gateway": {"sorgente": "../../../wt-152", "rif": "901550d"},
-    "onboarding": {"sorgente": "../../../wt-128o", "rif": "96f7b03"},
+    "onboarding": {"sorgente": "../../../wt-128o", "rif": "aab8a40"},
     "semantic": {"sorgente": "../../../wt-144", "rif": "f568354"},
     "ingestion": {"sorgente": "../../../wt-151", "rif": "26832a6"},
     "udp": {"sorgente": "../../../wt-128u", "rif": "57ce87e"}
