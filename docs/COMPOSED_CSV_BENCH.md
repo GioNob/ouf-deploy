@@ -73,7 +73,7 @@ python banco.py prova strumenti                # elenco MCP con il token di una 
 python banco.py prova chiama semantic.search '{"q":"scuola"}'
 python banco.py prova caricamento dati.csv     # richiesta MCP, caricamento dalla THS, profilo, `next`
 python banco.py prova estraneo <profileId> <versione>   # una seconda persona non legge la pratica altrui
-python banco.py prova righe <giro>             # righe conservate da UDP a confronto con il CSV, valori riservati usciti
+python banco.py prova righe <giro>             # righe conservate da UDP a confronto con il CSV, valori riservati usciti in risposte e registri
 python banco.py prova concessione /sessioni/<giro>   # lettura riservata: negata, concessa dalla THS, revocata
 python banco.py prova termini "indirizzo completo"   # un termine si apre anche da un insieme pubblicato precedente
 python banco.py prova cerca <IRI della classe> "colonna=testo"   # quali proprietà trova un testo

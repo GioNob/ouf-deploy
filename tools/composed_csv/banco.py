@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import argparse
 import codecs
+import csv
 import hashlib
+import io
 import json
 import re
 import secrets
@@ -12,6 +14,7 @@ import subprocess
 import sys
 import time
 import uuid
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -250,7 +253,35 @@ def righe(banco: Banco, nome: str) -> int:
         print("nessuna generazione visibile in UDP per questo giro", letto.stderr.strip()[-300:])
         return 1
     (cartella / "archivio.json").write_text(letto.stdout, encoding="utf-8")
-    return strumento(banco, "/servizi/righe.py", f"/sessioni/{nome}").returncode
+    esito = strumento(banco, "/servizi/righe.py", f"/sessioni/{nome}").returncode
+    return 1 if registri(banco, cartella) else esito
+
+
+def registri(banco: Banco, cartella: Path) -> int:
+    """Nessun valore del CSV nei registri dei servizi, dall'inizio del giro.
+
+    Si cercano solo i valori che identificano una riga: presenti una volta sola nella colonna e più lunghi di quattro caratteri.
+    Quelli ripetuti o brevi (un comune, SI e NO) comparirebbero per caso: la prova dice in quali colonne non può giudicare.
+    """
+    oracolo = json.loads((cartella / "dati.oracle.json").read_bytes())
+    testo = (cartella / "dati.csv").read_bytes().decode("utf-8-sig")
+    tutte = list(csv.DictReader(io.StringIO(testo, newline=""), delimiter=oracolo["delimiter"]))
+    colonne = {c: {v for v, n in Counter(r[c] for r in tutte).items() if n == 1 and len(v) > 4} for c in tutte[0]}
+    inizio = datetime.fromtimestamp((cartella / "dati.csv").stat().st_mtime, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    usciti, lette = {}, {}
+    for servizio in compose(banco, "ps", "--services", capture_output=True).stdout.split():
+        righe = compose(banco, "logs", "--no-log-prefix", "--since", inizio, servizio, capture_output=True).stdout
+        lette[servizio] = righe.count("\n")
+        for colonna, valori in colonne.items():
+            # Anche nella forma ASCII di JSON, dove gli accenti diventano \\uXXXX.
+            if n := sum(v in righe or json.dumps(v)[1:-1] in righe for v in valori):
+                usciti[f"{servizio}/{colonna}"] = n
+    muti = [s for s in ("mcp", "onboarding", "semantic", "ingestion", "udp", "gateway", "gateway-privato") if not lette.get(s)]
+    print(json.dumps({"registri": {
+        "dal": inizio, "righeLette": sum(lette.values()), "serviziSenzaRighe": muti, "valoriUsciti": usciti,
+        "colonneNonGiudicabili": sorted(c for c, v in colonne.items() if not v),
+        "esito": "FAIL" if usciti or muti else "PASS"}}, ensure_ascii=False, indent=1), flush=True)
+    return int(bool(usciti or muti))
 
 
 def termini(banco: Banco, testo: str) -> int:
