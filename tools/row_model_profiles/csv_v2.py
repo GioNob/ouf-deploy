@@ -1,19 +1,29 @@
 """Preflight of independent, normalized CSV v2 exports. No site I/O."""
 from copy import deepcopy
 from datetime import datetime, timezone
+from pathlib import Path
 import re
 from urllib.parse import urlsplit
-
-from tools.analysis_mandate_deploy import local
-from tools.analysis_mandate_deploy.activation_check import RUN_ENV
-from tools.analysis_mandate_deploy.profile import AUTH_PREFIX, MCP_PREFIX
-from tools.module_release.frame_spec import SpecHeld, directory_mount, disjoint, path
 
 from . import H, ROOT, load
 from .selection import TRIPLE, instant
 
 PROFILE = ROOT / "profiles/row-model/csv-v2.json"
-PIN = "sha256:08968941ce3d057d196b6859b23c74bef66245bf50aa10f2f5063712b88b744d"
+if __package__ == "row_model_profiles":
+    from module_release.frame_spec import SpecHeld, directory_mount, disjoint, path
+    if Path(__file__).with_name("local.py").is_file():  # Isolated A2 library
+        from . import local
+        PROFILE = Path(__file__).with_name("csv-v2.json")
+    else:  # Source checkout with tools/ on sys.path
+        from analysis_mandate_deploy import local
+else:
+    from tools.analysis_mandate_deploy import local
+    from tools.module_release.frame_spec import SpecHeld, directory_mount, disjoint, path
+
+AUTH_PREFIX, MCP_PREFIX, RUN_ENV = local.AUTH_PREFIX, local.MCP_PREFIX, local.RUN_ENV
+PIN = "sha256:80673ddd8bd13b84220ae8602f52605e6bf3b5c6f823010640d8a0507b6b1306"
+FORWARD = ("activate", "direct")
+A2_MODULES = ("onboarding", "ingestion", "udp", "mcp")
 ROLES = ("mcp", "semantic", "onboarding", "authorization", "ingestion", "udp")
 O = "OUF_ONB_ROW_MODEL_"
 I = "ouf.ingestion.mapping-bundle."
@@ -540,9 +550,15 @@ def compare(export, phase, proposed, *, now=None):
 def pre_apply(export, phase, proposed, *, now=None):
     """Validate all six candidate projections together, before handing any to an executor."""
     result = compare(export, phase, proposed, now=now)
-    if phase in ("activate", "direct") and result["pending"]:
-        raise Mismatch(next(iter(result["pending"])))
+    check_admission(result, phase)
     return deepcopy(proposed)
+
+
+def check_admission(plan, phase):
+    if phase in FORWARD and plan["pending"]:
+        raise Mismatch(next(iter(plan["pending"])))
+    if phase == "direct":
+        check(plan.get("mcpPlan", {}).get("phases") == ["direct"], "phase")
 
 
 def offline(args):
@@ -585,3 +601,25 @@ def environment(key):
     if key == "ouf.ingestion.activation.token-file":
         return "OUF_INGESTION_ACTIVATION_TOKEN_FILE"
     return key.replace("-", "").replace(".", "_").upper()
+
+
+def projection(export, plans, module, phase):
+    """Derive A2 inputs from the validated six-module plan."""
+    check(module in A2_MODULES, "module")
+    rows = [dict(row, name=environment(row["name"])) for row in plans[module][phase]]
+    directories = export["directories"].get(module, [])
+    delta = {"env": rows, "directories": directories}
+    # Freeze the entire projected ENV subset, including inherited switches
+    # and absent M8 settings. A2 compares this again against the real CREATE.
+    projected = {environment(k): v for k, v in export["properties"][module].items()}
+    if phase not in FORWARD:
+        inverse = "restore" if phase == "restore" else "rollback"
+        for row in plans[module][inverse]:
+            projected[environment(row["name"])] = row["after"]
+    if module == "mcp":
+        for key in PRIVATE:
+            projected.setdefault(key, None)
+    if module == "onboarding" and export.get("mandateMode") == "LOCAL":
+        for key in sorted(local.EXTERNAL | local.OPTIONAL):
+            projected.setdefault(environment(AUTH_PREFIX + key), None)
+    return delta, projected

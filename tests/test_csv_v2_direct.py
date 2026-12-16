@@ -1,9 +1,15 @@
 """Offline direct release, original preimage and LOCAL listener."""
 from copy import deepcopy
+import json
+from pathlib import Path
+import runpy
+import subprocess
+import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
-from tests.test_csv_v2_options import AUTH, local_export, local_m8, proposed
+from tests.test_csv_v2_options import AUTH, export, local_export, local_m8, proposed
 from tests.test_csv_v2_switches import select
 from tools.analysis_mandate_deploy import profile as m8
 from tools.analysis_mandate_deploy.activation_check import RUN_ENV
@@ -70,7 +76,7 @@ class DirectRelease(unittest.TestCase):
             self.assertEqual(apply_delta(active, phases["rollback"]), apply_delta(before, phases["install"]))
         self.assertEqual(data, original)
 
-    def test_collective_comparison_and_approval(self):
+    def test_collective_comparison(self):
         data = direct_export()
         plan = csv.prepare(data)
         for phase in ("direct", "restore"):
@@ -87,10 +93,131 @@ class DirectRelease(unittest.TestCase):
                     csv.pre_apply(data, phase, wrong)
                 self.assertEqual(str(failure.exception), rows[module][0]["name"])
         for phase in ("activate", "direct"):
-            with self.assertRaisesRegex(csv.Mismatch, "csv-execution-v2"):
-                profile.csv_delivery(data, phase, proposed(plan, phase))
+            self.assertEqual(csv.pre_apply(data, phase, proposed(plan, phase)), proposed(plan, phase))
+            missing = deepcopy(data)
+            del missing["owners"]["csvGatewayPeer"]
+            with self.assertRaisesRegex(csv.Mismatch, "owners.csvGatewayPeer"):
+                profile.csv_delivery(missing, phase, proposed(plan, phase))
         with self.assertRaisesRegex(csv.Mismatch, "phase"):
             csv.pre_apply(dict(data, direct=False), "direct", proposed(plan, "direct"))
+
+    def test_pending_still_blocks_only_forward_phases(self):
+        data = direct_export()
+        plan = csv.prepare(data)
+        active = {phase: profile.csv_delivery(data, phase, proposed(plan, phase))["mcp"]
+                  for phase in ("activate", "direct")}
+        env = [k + "=" + v for k, v in data["properties"]["mcp"].items()]
+        contract_data = dict(csv.load(csv.PROFILE), pending={"future": "review"})
+        with patch.object(csv, "load", side_effect=lambda _: deepcopy(contract_data)), \
+                patch.object(csv, "PIN", csv.H(contract_data)):
+            for phase in ("activate", "direct"):
+                with self.assertRaisesRegex(csv.Mismatch, "future"):
+                    profile.csv_delivery(data, phase, proposed(plan, phase))
+                with self.assertRaisesRegex(contract.Held, "CSV_PROFILE"):
+                    reviewed.check_csv_projection(dict(active[phase], module="mcp"), {"Env": env}, {})
+            for phase in ("install", "rollback", "restore"):
+                csv.pre_apply(data, phase, proposed(plan, phase))
+
+    def test_release_projection_round_trip(self):
+        data = direct_export()
+        plan = csv.prepare(data)
+        self.assertEqual(plan["pending"], {})
+        for path in (("install", "activate", "rollback"), ("direct", "restore")):
+            original = {m: {csv.environment(k): v for k, v in data["before"][m].items()}
+                        for m in ("mcp", "udp", "ingestion", "onboarding")}
+            state = deepcopy(original)
+            for phase in path:
+                delivery = profile.csv_delivery(data, phase, proposed(plan, phase))
+                for module in state:
+                    with self.subTest(module=module, phase=phase):
+                        entry = dict(delivery[module], module=module)
+                        state[module] = apply_delta(state[module], entry["configDelta"]["env"])
+                        request = {"Env": [k + "=" + v for k, v in state[module].items()]}
+                        self.assertEqual(entry["csvV2"]["export"], csv.H(data))
+                        reviewed.check_csv_projection(entry, request, {})
+                        if phase in ("activate", "direct"):
+                            self.assertEqual(state[module], {csv.environment(k): v
+                                             for k, v in data["properties"][module].items()})
+                if phase == "install":
+                    original = deepcopy(state)
+            self.assertEqual(state, original)
+
+    def test_active_proof_recomputed_from_export(self):
+        data = direct_export()
+        plan = csv.prepare(data)
+        for phase in ("activate", "direct"):
+            delivery = profile.csv_delivery(data, phase, proposed(plan, phase))
+            request = {"Env": [k + "=" + v for k, v in data["properties"]["mcp"].items()]}
+            for change in ("export", "phase", "delta", "expected", "source", "omitted", "extra"):
+                entry = dict(deepcopy(delivery["mcp"]), module="mcp")
+                proof = entry["csvV2"]
+                delta = entry["configDelta"]
+                if change == "export":
+                    proof["export"] = csv.H(dict(data, direct=False))
+                elif change == "phase":
+                    proof["phase"] = "direct" if phase == "activate" else "activate"
+                elif change == "delta":
+                    delta["env"][0]["before"] = "drift"
+                    proof["delta"] = contract.digest(delta)
+                elif change == "expected":
+                    del proof["expected"][RUN_ENV]
+                elif change == "source":
+                    del proof["source"]["properties"]["udp"][csv.SWITCH_GROUPS["localKey"]["udp"]]
+                    proof["export"] = csv.H(proof["source"])
+                elif change == "omitted":
+                    del proof["source"]
+                else:
+                    delta["aliases"] = {"other": ["other"]}
+                with self.subTest(phase=phase, change=change), self.assertRaises(contract.Held):
+                    reviewed.check_csv_projection(entry, request, {})
+
+    def test_default_activation_cannot_be_relabelled_as_off(self):
+        data = export()
+        delivery = profile.csv_delivery(data, "activate", proposed(csv.prepare(data), "activate"))
+        for module in csv.A2_MODULES:
+            entry = dict(delivery[module], module=module)
+            req = {"Env": [csv.environment(k) + "=" + v for k, v in data["properties"][module].items()]}
+            reviewed.check_csv_projection(entry, req, {})
+            for switches in csv.SWITCH_GROUPS.values():
+                if module in switches:
+                    key = csv.environment(switches[module])
+                    self.assertNotIn(key, entry["csvV2"]["expected"])
+                    with self.assertRaisesRegex(contract.Held, "CSV_PROPERTY/" + key):
+                        reviewed.check_csv_projection(entry, req, {"Env": [key + "=true"]})
+            del entry["csvV2"]["source"]
+            for phase in ("install", "rollback"):
+                entry["csvV2"]["phase"] = phase
+                with self.subTest(module=module, phase=phase), self.assertRaises(contract.Held):
+                    reviewed.check_csv_projection(entry, req, {})
+
+    def test_local_effective_and_undeclared_settings(self):
+        data = direct_export()
+        delivery = profile.csv_delivery(data, "direct", proposed(csv.prepare(data), "direct"))
+        entry = dict(delivery["onboarding"], module="onboarding")
+        env = [csv.environment(k) + "=" + v for k, v in data["properties"]["onboarding"].items()]
+        for key in ("local.tenant", "local.other", "rights-uri", "local.probe"):
+            override = "SPRING_APPLICATION_JSON=" + json.dumps({AUTH + key: "unexpected"})
+            with self.subTest(key=key), self.assertRaisesRegex(contract.Held, "CSV_PROPERTY/"):
+                reviewed.check_csv_projection(entry, {"Env": env + [override]}, {})
+
+    def test_isolated_executor_rechecks_the_private_fragment(self):
+        data = direct_export()
+        delivery = profile.csv_delivery(data, "direct", proposed(csv.prepare(data), "direct"))
+        entry = dict(delivery["onboarding"], module="onboarding")
+        request = {"Env": [csv.environment(k) + "=" + v for k, v in data["properties"]["onboarding"].items()]}
+        sources = runpy.run_path(str(csv.ROOT / "scripts/install-ouf-a2.py"))["library_sources"]
+        with tempfile.TemporaryDirectory() as tmp:
+            for dest, source in sources():
+                if dest.startswith(("module_release/", "row_model_profiles/")):
+                    path = Path(tmp) / dest
+                    path.parent.mkdir(exist_ok=True)
+                    path.write_bytes((csv.ROOT / source).read_bytes())
+            code = ("import sys,json; sys.path.insert(0,sys.argv[1]); "
+                    "from module_release.reviewed import check_csv_projection; "
+                    "check_csv_projection(*json.load(sys.stdin))")
+            for root in (tmp, csv.ROOT / "tools"):
+                subprocess.run([sys.executable, "-I", "-B", "-c", code, str(root)],
+                               input=json.dumps([entry, request, {}]), text=True, check=True)
 
     def test_return_projection_and_forged_forward(self):
         data = direct_export()
@@ -104,7 +231,7 @@ class DirectRelease(unittest.TestCase):
                                              for k, v in data["before"][module].items()])
             reviewed.check_csv_projection(entry, {"Env": restored}, {})
             entry["csvV2"]["phase"] = "direct"
-            with self.assertRaisesRegex(contract.Held, "CSV_EXECUTION_APPROVAL_REQUIRED"):
+            with self.assertRaisesRegex(contract.Held, "CSV_PROFILE"):
                 reviewed.check_csv_projection(entry, {"Env": restored}, {})
 
     def test_direct_cannot_be_relabelled_as_restore(self):
@@ -117,7 +244,7 @@ class DirectRelease(unittest.TestCase):
                       csvV2=dict(module="mcp", phase="restore", export=csv.H(data), expected=active,
                                  delta=contract.digest(delta), retained=[]))
         request = {"Env": [k + "=" + v for k, v in active.items()]}
-        with self.assertRaisesRegex(contract.Held, "CSV_EXECUTION_APPROVAL_REQUIRED"):
+        with self.assertRaisesRegex(contract.Held, "CSV_INVERSE"):
             reviewed.check_csv_projection(forged, request, {})
 
     def test_mcp_two_steps(self):
@@ -182,7 +309,7 @@ class LocalListener(unittest.TestCase):
         self.assertEqual(result["bundle"]["--csv-local-key"], "true")
         self.assertEqual(result["bundle"]["OUF_GATEWAY_INCLUDE_ROW_MODEL_V2"], "true")
         self.assertNotIn("rowModelEnabled", result["bundle"])
-        self.assertEqual(set(result["pending"]), {"lot-run", "csv-execution-v2"})
+        self.assertEqual(result["pending"], {})
         self.assertFalse(self.config["batchOptIn"])
         del self.rows["udp"]
         with self.assertRaisesRegex(csv.Mismatch, "delta.udp"):

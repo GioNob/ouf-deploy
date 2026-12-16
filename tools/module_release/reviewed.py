@@ -916,7 +916,7 @@ def spring_target(key):
     }.get(key, key.lower().replace("_", "."))
 
 
-def spring_value(sources, key, reason):
+def spring_value(sources, key, reason, *, declared=()):
     # Relaxed binding is per path segment. Flattening away dots can make a
     # misspelled JSON property appear to prove an inherited setting.
     def dotted(name):
@@ -941,6 +941,10 @@ def spring_value(sources, key, reason):
                 matched = ("." in base and dotted(base) == segments
                            or source is sources[-1] and "_" in base and op.flyway.canonical_property(base) == env_name)
             if matched:
+                if subtree and any(dotted(base) == dotted(spring_target(k)) if "." in base
+                                   else op.flyway.canonical_property(base) == op.flyway.canonical_property(k)
+                                   for k in declared):
+                    continue  # Checked individually, including overrides and indexed values.
                 require(not index, reason)
                 values.append(value)
         if values:
@@ -975,29 +979,61 @@ CSV_OFF = {
 }
 
 
+def check_csv_forward(proof, delta):
+    """An active fragment must reproduce the pinned compiler's projection."""
+    if __package__ == "module_release":
+        from row_model_profiles import csv_v2 as csv
+    else:
+        from tools.row_model_profiles import csv_v2 as csv
+
+    source = proof["source"]
+    try:
+        require(csv.H(source) == proof["export"], "CSV_EXPORT_CHANGED")
+        plan = csv.prepare(source)
+        csv.check_admission(plan, proof["phase"])
+        expected_delta, expected = csv.projection(source, plan["modules"], proof["module"], proof["phase"])
+    except (ValueError, KeyError, TypeError, OSError, csv.SpecHeld):
+        require(False, "CSV_PROFILE")
+    require(delta == expected_delta, "CSV_DELTA_CHANGED")
+    require(proof["expected"] == expected, "CSV_PROJECTION_CHANGED")
+
+
 def check_csv_projection(p, request, defaults):
     """Bind the offline comparison to plan and replan, including image defaults."""
     proof = p.get("csvV2")
     if "csvV2" not in p:
         return request
-    require(isinstance(proof, dict) and set(proof) == {"phase", "export", "module", "delta", "expected", "retained"}
+    require(isinstance(proof, dict), "CSV_PROFILE")
+    forward = proof.get("phase") in ("activate", "direct")
+    fields = {"phase", "export", "module", "delta", "expected", "retained"}
+    if forward:
+        fields.add("source")
+    require(set(proof) == fields
             and matches("sha256:" + SHA, proof["export"]) and proof["module"] == p["module"]
             and proof["phase"] in ("install", "activate", "rollback", "direct", "restore")
             and isinstance(proof["expected"], dict) and proof["expected"]
             and isinstance(proof["retained"], list) and not (proof["retained"] and "configDelta" in p),
             "CSV_PROFILE")
-    # Convention 48 is defined but not approved. A hand-built A2 fragment
-    # must not bypass the offline pre_apply gate.
-    require(proof["phase"] not in ("activate", "direct"), "CSV_EXECUTION_APPROVAL_REQUIRED")
     delta = p.get("configDelta", {})
-    if proof["phase"] == "restore":
-        # Inherited and already fixed values never change. The inverse can
-        # only remove additions or restore an explicitly disabled switch.
-        require(delta.get("env") and all(row["after"] in (None, "false") for row in delta["env"]),
-                "CSV_EXECUTION_APPROVAL_REQUIRED")
     require(proof["delta"] == digest({"env": delta.get("env", []),
                                       "directories": delta.get("directories", proof["retained"])}),
             "CSV_DELTA_CHANGED")
+    if forward:
+        check_csv_forward(proof, delta)
+    elif proof["phase"] == "install":
+        # Installation only adds disabled switches and the two fixed settings
+        # which may differ from "false". Existing values are never overwritten.
+        fixed = {("udp", "SPRING_FLYWAY_LOCATIONS", "classpath:db/migration,classpath:db/lot"),
+                 ("onboarding", "OUF_MANAGEDFILEPICKER_INTERNALNETWORK", "true")}
+        require(all(row["before"] is None and (row["after"] == "false" or
+                    (p["module"], row["name"], row["after"]) in fixed)
+                    for row in delta.get("env", [])), "CSV_INSTALL")
+    else:
+        # Both inverses only remove additions or restore disabled switches.
+        rows = delta.get("env", [])
+        if proof["phase"] == "restore":
+            require(rows, "CSV_RESTORE")
+        require(all(row["after"] in (None, "false") for row in rows), "CSV_INVERSE")
     config = {k: request.get(k) for k in ("Env", "Entrypoint", "Cmd")}
     frame.merge_image(config, defaults or {})
     env = {}
@@ -1014,15 +1050,18 @@ def check_csv_projection(p, request, defaults):
     native_json = (application_properties(env["SPRING_APPLICATION_JSON"])
                    if spring is None and "SPRING_APPLICATION_JSON" in env else [])
     allowed = off.copy()
+    declared = ()
+    if forward and proof["expected"].get("OUF_AUTHORIZATION_ANALYSISMANDATE_MODE") == "LOCAL":
+        declared = [k for k in proof["expected"] if k.startswith("OUF_AUTHORIZATION_ANALYSISMANDATE_LOCAL_")]
     for key, expected in proof["expected"].items():
         require(matches("[A-Z_][A-Z0-9_]*", key), "CSV_ENV_NAME")
         # An explicit switch in an install/rollback proof may only narrow the off rule.
-        if key in off:
+        if key in off and not forward:
             require(expected in off[key], "CSV_PROPERTY/" + key)
         allowed[key] = (expected,)
     for key, values in allowed.items():
         reason = "CSV_PROPERTY/" + key
-        actual = [env.get(key) if spring is None else spring_value(spring, key, reason)]
+        actual = [env.get(key) if spring is None else spring_value(spring, key, reason, declared=declared)]
         if native_json and key in off:
             # Native MCP reads ENV directly. JSON cannot mask an active switch.
             override = spring_value([native_json], key, reason)

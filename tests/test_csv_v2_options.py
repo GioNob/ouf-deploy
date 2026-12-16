@@ -156,7 +156,7 @@ class InstallationOptions(unittest.TestCase):
 
         data = export()
         plan = csv.prepare(data)
-        verify(plan, "26e7661e217cd079a15bbb5bd92992edafca5e59c704bab16d0b5da96d206e90")
+        verify(plan, "9ca2fb59e8518e367507b597c22d85d85f5f3670ad9246d495aff3c5c0f19e03")
         for phase, pin in (
             ("install", "82446a8ece0a45adf97a8aaa0868ca7870e62dff399e130139ee86b0c6710d38"),
             ("rollback", "6417828c2741b20b3cc6c03a881169fe9dabdea2459f717d66935878d1dabbb3"),
@@ -302,8 +302,7 @@ class InstallationOptions(unittest.TestCase):
                 bad[module] = [row for row in bad[module] if row["name"] != key]
                 with self.assertRaises(csv.Mismatch):
                     profile.csv_delivery(data, "install", bad)
-            with self.assertRaisesRegex(csv.Mismatch, "csv-execution-v2"):
-                csv.pre_apply(data, "activate", proposed(plan, "activate"))
+            csv.pre_apply(data, "activate", proposed(plan, "activate"))
             for invalid in ("true", 1, None, False):
                 with self.assertRaises(csv.Mismatch):
                     csv.prepare(dict(data, liveCatalog=invalid))

@@ -5,6 +5,9 @@ from urllib.parse import urlsplit
 from . import signing
 
 
+MCP_PREFIX = "MCP_ANALYSIS_BATCH_"
+AUTH_PREFIX = "ouf.authorization.analysis-mandate."
+RUN_ENV = "OUF_ANALYSIS_RUN_ENABLED"
 V3 = "ouf.analysis.batch.installation.v3"
 CLOCK = {"mode": "linux-adjtimex", "maxErrorMs": 1000}
 KC = "local.keycloak."

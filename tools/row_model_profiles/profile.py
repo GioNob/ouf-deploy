@@ -1,5 +1,6 @@
 """Check a private preparation in memory. Return no deployable grants."""
 
+from copy import deepcopy
 import hmac
 import os
 import re
@@ -343,25 +344,13 @@ def csv_delivery(export, phase, proposed, *, now=None):
     checked = csv_v2.pre_apply(export, phase, proposed, now=now)
     result = {"semantic": checked["semantic"], "gateway": csv_v2.gateway_delivery(checked["gateway"])}
     plans = csv_v2.prepare(export, now=now)["modules"]
-    for module in ("onboarding", "ingestion", "udp", "mcp"):
-        rows = [dict(row, name=csv_v2.environment(row["name"])) for row in checked[module]]
-        directories = export["directories"].get(module, [])
-        delta = {"env": rows, "directories": directories}
-        # Freeze the entire projected ENV subset, including inherited switches
-        # and absent M8 settings. A2 compares this again against the real CREATE.
-        projected = {csv_v2.environment(k): v for k, v in export["properties"][module].items()}
-        if phase not in ("activate", "direct"):
-            inverse = "restore" if phase == "restore" else "rollback"
-            for row in plans[module][inverse]:
-                projected[csv_v2.environment(row["name"])] = row["after"]
-        if module == "mcp":
-            for key in csv_v2.PRIVATE:
-                projected.setdefault(key, None)
-        if module == "onboarding" and export.get("mandateMode") == "LOCAL":
-            for key in sorted(csv_v2.local.EXTERNAL | csv_v2.local.OPTIONAL):
-                projected.setdefault(csv_v2.environment(csv_v2.AUTH_PREFIX + key), None)
+    for module in csv_v2.A2_MODULES:
+        delta, projected = csv_v2.projection(export, plans, module, phase)
+        rows, directories = delta["env"], delta["directories"]
         proof = {"phase": phase, "export": H(export), "module": module, "expected": projected,
                  "delta": release_digest(delta), "retained": [] if rows else directories}
+        if phase in csv_v2.FORWARD:
+            proof["source"] = deepcopy(export)
         # A repeat from the off baseline is a proof only. No configuration
         # release is requested. An image update must preserve the same mounts.
         result[module] = {"csvV2": proof}

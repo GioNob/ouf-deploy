@@ -26,18 +26,18 @@ MODELS = ("transition_journal", "gated_creation_plan", "gated_process_observatio
 QUOTA_DB_FIELDS = {"postgresCid": "postgresCid", "socket": "socket", "user": "adminUser", "database": "database", "schema": "ownerRole"}
 
 def library_sources():
-    for directory, modules in (("privileged_executor", LIB), ("semantic_application_cutover", MODELS),
-                               ("semantic_provider_r3", ("semantic_identity_v25",))):
-        for module in modules:
-            name = f"{module}.py"
-            yield name, f"tools/{directory}/{name}"
-    for name in ("discovery-queue.sql", "source-api-rate-quota.sql"):
-        yield name, f"tools/privileged_executor/{name}"
-    release_modules = ("__init__ contract docker flyway frame mcp_artifact operation postgres provenance recovery retention return_operation "
-                       "transport frame_spec install_contract install_operation persistent_paths profile_options config_delta reviewed public_output fingerprints")
-    for module in release_modules.split():
-        name = f"module_release/{module}.py"
-        yield name, f"tools/{name}"
+    release = ("__init__ contract docker flyway frame mcp_artifact operation postgres provenance recovery retention return_operation "
+               "transport frame_spec install_contract install_operation persistent_paths profile_options config_delta reviewed public_output fingerprints")
+    for source, prefix, modules in (("privileged_executor", "", LIB), ("semantic_application_cutover", "", MODELS),
+                                    ("semantic_provider_r3", "", ("semantic_identity_v25",)),
+                                    ("module_release", "module_release/", release.split()),
+                                    ("row_model_profiles", "row_model_profiles/", ("__init__", "selection", "csv_v2")),
+                                    ("analysis_mandate_deploy", "row_model_profiles/", ("local", "signing"))):
+        for unit in modules:
+            yield f"{prefix}{unit}.py", f"tools/{source}/{unit}.py"
+    yield "row_model_profiles/csv-v2.json", "profiles/row-model/csv-v2.json"
+    for script in ("discovery-queue.sql", "source-api-rate-quota.sql"):
+        yield script, f"tools/privileged_executor/{script}"
 
 
 def check(ok, code):
@@ -428,7 +428,7 @@ def install(files, spec, *, directories=None, readback=None, root_action=None):
             visudo("-f", str(staged[RULE]))
         profile = files[ROOT / "profile.json"][0]
         renewal = ROOT / "books" / "seaweedfs-cert-renewal"
-        for directory in directories or (ROOT, ROOT / "lib", ROOT / "lib/module_release", ROOT / "books",
+        for directory in directories or (ROOT, ROOT / "lib", ROOT / "lib/module_release", ROOT / "lib/row_model_profiles", ROOT / "books",
                                          renewal, renewal / json.loads(profile)["commit"], ROOT / "state", *journals(profile)):
             if root_action == "create" or (root_action is None and not directory.exists()):
                 directory.mkdir(mode=0o700)

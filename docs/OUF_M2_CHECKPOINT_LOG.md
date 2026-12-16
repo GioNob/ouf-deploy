@@ -1836,3 +1836,11 @@ intermedi passa per il completamento delle sole migrazioni mancanti.
 D-080 verifica il config ID pubblicato e il digest del manifesto runtime
 nello ZIP. Prove offline con code sintetiche di una, due e quattro
 migrazioni. Restano aperte decisione umana e qualifica della coppia reale.
+
+## 16 dicembre 2026 · Task 153 · Accensione CSV v2
+
+Dopo D-148…D-152 e la conferma OWNER comunicata dall’owner, il profilo
+[CSV v2](OUF_CSV_V2_CONFIG.md) ammette le due fasi di accensione su
+proposte complete. Verificati offline il confronto A2 con l’esportazione,
+le opzioni esplicite e i ritorni alla base installata e alla preimmagine
+diretta. Nessuna operazione di sito o concessione THS.

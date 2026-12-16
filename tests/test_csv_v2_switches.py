@@ -58,8 +58,7 @@ class CsvSwitches(unittest.TestCase):
                         bad["properties"][module][key] = value
                     with self.subTest(module=module, value=value), self.assertRaises(csv.Mismatch):
                         csv.prepare(bad)
-            with self.assertRaisesRegex(csv.Mismatch, "csv-execution-v2"):
-                profile.csv_delivery(data, "activate", proposed(plan, "activate"))
+            profile.csv_delivery(data, "activate", proposed(plan, "activate"))
             del data[name]
             with self.assertRaises(csv.Mismatch):
                 csv.prepare(data)
@@ -132,5 +131,5 @@ class CsvSwitches(unittest.TestCase):
                 with self.assertRaisesRegex(contract.Held, "CSV_PROPERTY/" + name):
                     reviewed.check_csv_projection(entry, {"Env": base + [on]}, {})
                 proof["phase"] = "activate"
-                with self.assertRaisesRegex(contract.Held, "CSV_EXECUTION_APPROVAL_REQUIRED"):
+                with self.assertRaisesRegex(contract.Held, "CSV_PROFILE"):
                     reviewed.check_csv_projection(entry, previous, {})

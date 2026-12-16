@@ -515,10 +515,10 @@ class InstallTest(unittest.TestCase):
         call, req = fixture.ReleaseTest.governed_dispatch(self)
         req.update(operation="module-install", schema="ouf.module-install.v1")
         req["digest"] = mandate.intent(req)
-        with self.assertRaisesRegex(mandate.Held, "^CSV_EXECUTION_APPROVAL_REQUIRED$"):
+        with self.assertRaisesRegex(mandate.Held, "^CSV_PROFILE$"):
             call(0, ".github/workflows/module-install.yml")
         result = json.loads((self.root / req["run"] / "plan").read_bytes())
-        self.assertEqual(result, {"status": "HELD", "reason": "CSV_EXECUTION_APPROVAL_REQUIRED"})
+        self.assertEqual(result, {"status": "HELD", "reason": "CSV_PROFILE"})
         self.assertEqual(self.rt.events, [])
 
     def test_mandate_entrypoint_replay_review_and_pointer(self):
