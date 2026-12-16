@@ -108,7 +108,16 @@ def check_drain_limits(drain, urgent):
 
 def change_profile(env):
     # This file lives only on a reviewed Deploy ref. Dispatch cannot supply paths or arbitrary pins.
-    spec = json.loads((PIN_DIR / "pair.json").read_bytes(), object_pairs_hook=unique)
+    def complete(pairs):
+        obj = unique(pairs)
+        require(None not in obj.values(), "D080_PAIR_INCOMPLETE")
+        return obj
+
+    spec = json.loads((PIN_DIR / "pair.json").read_bytes(), object_pairs_hook=complete)
+    return validate_change(spec, env)
+
+
+def validate_change(spec, env):
     require(spec.keys() == {"fixture", "imageChange", "baseBranches", "drain"}
             and FRAME_PROFILES.get(spec["fixture"]) == STEP_B
             and spec["baseBranches"].keys() == {"source", "target"}, "D080_PROFILE")
