@@ -132,7 +132,13 @@ class TransportTest(unittest.TestCase):
         import time
         real = time.monotonic()
         wait = threading.Event().wait  # Not the patched sleep.
-        self.enterContext(patch.object(st, "request", side_effect=lambda *_: wait(30)))
+
+        def slow(*_):
+            with contextlib.suppress(OSError):  # create_connection() then tries the next address.
+                wait(30)
+            wait(30)
+
+        self.enterContext(patch.object(st, "request", side_effect=slow))
         limit = st.deadline
         self.enterContext(patch.object(st, "deadline", lambda: limit(0.05)))
         with self.assertRaisesRegex(st.Failure, "tentativi_esauriti"):

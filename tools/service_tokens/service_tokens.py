@@ -147,7 +147,7 @@ def deadline(seconds=10):
         return
 
     def expired(*_):
-        raise TimeoutError
+        raise Transient  # Not an OSError: the socket library must not absorb it.
 
     previous = signal.signal(signal.SIGALRM, expired)
     signal.setitimer(signal.ITIMER_REAL, seconds)
