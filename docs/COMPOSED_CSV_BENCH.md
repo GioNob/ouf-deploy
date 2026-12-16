@@ -19,6 +19,8 @@ I comandi di Onboarding e Authorization verso Ingestion e UDP usano le quattordi
 
 M8 usa il profilo v3: Authorization legge persona e ruoli da Keycloak e la sincronizzazione dell'orologio dal kernel. Il client `ouf-identita` ha il solo ruolo `view-users`, legge persona, stato e ruoli e introspeziona i token. Non può modificare nulla.
 
+In `banco.json`, `opzioniCsv` accende chiave tecnica e accesso per colonna e `catalogoVivo` fa seguire a Semantic l'ultimo insieme pubblicato. Nei moduli sono spenti per difetto. Cambiare `catalogoVivo` richiede di fermare entrambe le istanze di Semantic: `sostituisci` lo fa da sé.
+
 ## Requisiti
 
 Docker con almeno 16 GB di memoria (il banco ne usa circa 10), Python 3.12 con `PyYAML`, `cryptography` e `jsonschema`, Git. Le porte 18443 e 18446 sono pubblicate solo su 127.0.0.1.
@@ -76,6 +78,7 @@ python banco.py prova estraneo <profileId> <versione>   # una seconda persona no
 python banco.py prova righe <giro>             # righe conservate da UDP a confronto con il CSV, valori riservati usciti in risposte e registri
 python banco.py prova concessione /sessioni/<giro>   # lettura riservata: negata, concessa dalla THS, revocata
 python banco.py prova termini "indirizzo completo"   # un termine si apre anche da un insieme pubblicato precedente
+python banco.py prova attese             # da avviare accanto a `esame C`: provoca veri 503 di M8 e misura le attese di MCP
 python banco.py prova cerca <IRI della classe> "colonna=testo"   # quali proprietà trova un testo
 python banco.py giro dati.csv umano.json registro.jsonl
 ```

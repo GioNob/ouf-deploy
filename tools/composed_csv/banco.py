@@ -18,6 +18,7 @@ from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
+import attese
 import catena
 import configura
 import materiale
@@ -127,10 +128,19 @@ def sostituisci(banco: Banco, moduli: list[str]) -> None:
     configura.tutto(banco)
     for modulo in moduli:
         servizi = SERVIZI_DEL_MODULO[modulo]
+        # Due istanze con opzioni diverse non convivono: la vecchia blocca il catalogo della nuova (difetto 63).
+        compose(banco, "--progress", "quiet", "stop", *(nome for gruppo in servizi for nome in gruppo))
         for gruppo in servizi:
             if compose(banco, "--progress", "quiet", "up", "-d", "--no-deps", "--force-recreate", *gruppo).returncode:
                 raise SystemExit("avvio non riuscito: " + ", ".join(gruppo))
             attendi(banco, gruppo, 300)
+    if "semantic" in moduli and (banco.generati / "semantic/pubblicato.json").exists():
+        _attendi_catalogo(banco)  # finché Onboarding non conferma il rilascio, MCP rimanda ogni pratica nuova
+
+
+def _attendi_catalogo(banco: Banco) -> None:
+    _passo(banco, "/servizi/catalogo.py", "attendi",
+           json.loads((banco.generati / "semantic/rilascio.json").read_text())["catalogHash"])
 
 
 def catalogo(banco: Banco, stato: str) -> None:
@@ -149,8 +159,7 @@ def catalogo(banco: Banco, stato: str) -> None:
     insieme = json.loads((banco.dati / "sessioni/catalogo.json").read_text(encoding="utf-8"))["publicationSetId"]
     scelto.write_text(json.dumps({"stato": stato, "epoch": precedente["epoch"] + 1, "publicationSetId": insieme}))
     configura.tutto(banco)  # Semantic rilegge il rilascio da sé; MCP lo riceve nell'ambiente
-    _passo(banco, "/servizi/catalogo.py", "attendi",
-           json.loads((banco.generati / "semantic/rilascio.json").read_text())["catalogHash"])
+    _attendi_catalogo(banco)
     sostituisci(banco, ["mcp"])
 
 
@@ -189,8 +198,7 @@ def _giro_con_guasto(banco: Banco, comando, registro: Path) -> int:
 
     Riproduce a comando l'attesa che l'orologio della macchina virtuale produce per caso (voci 23 e 53).
     """
-    rete, contenitore = f"{banco.progetto}_rete", f"{banco.progetto}-onboarding-tls-1"
-    nomi = ["onboarding-tls", banco.nome("onboarding"), banco.nome("authorization")]
+    via = attese.Via(banco)
     risposte = [r for r in registro.read_text(encoding="utf-8").splitlines() if r]
     processo = subprocess.Popen(
         ["docker", "compose", "--env-file", str(banco.generati / "compose.env"), "-f", str(QUI / "compose.yaml"),
@@ -202,7 +210,7 @@ def _giro_con_guasto(banco: Banco, comando, registro: Path) -> int:
         evento, guasto = json.loads(domanda)["event"], False
         if evento == "class" and prodotto is None:
             guasto, inizio = True, datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-            esegui("docker", "network", "disconnect", rete, contenitore)
+            via.togli()
         # La scelta rifiutata dal 503 non è stata registrata: alla stessa domanda il chatbot ripete la stessa risposta.
         ripete = evento == "class" and data is not None
         risposta = data if ripete else risposte.pop(0)
@@ -213,7 +221,7 @@ def _giro_con_guasto(banco: Banco, comando, registro: Path) -> int:
             scadenza = time.monotonic() + 20
             while not (prodotto := dinieghi(inizio) > 0) and time.monotonic() < scadenza:
                 time.sleep(0.2)
-            esegui("docker", "network", "connect", *(x for nome in nomi for x in ("--alias", nome)), rete, contenitore)
+            via.rimetti()
             print("M8 ha risposto 503 durante la scelta della classe:", "sì" if prodotto else "NO, prova non valida", flush=True)
     return processo.wait() | (not prodotto)
 
@@ -459,6 +467,8 @@ def main() -> None:
         raise SystemExit(righe(banco, argomenti.argomenti[1]))
     elif argomenti.argomenti[:1] == ["termini"] and len(argomenti.argomenti) == 2:
         raise SystemExit(termini(banco, argomenti.argomenti[1]))
+    elif argomenti.argomenti == ["attese"]:
+        raise SystemExit(attese.misura(banco))
     elif argomenti.argomenti == ["contratti"]:
         raise SystemExit(contratti(banco))
     elif argomenti.argomenti[:1] == ["mappe"]:

@@ -49,6 +49,11 @@ class Banco:
         return bool(self.parametri["opzioniCsv"])
 
     @property
+    def catalogo_vivo(self) -> bool:
+        """Semantic segue l'ultimo insieme pubblicato invece del solo rilascio su file. Nei moduli è spento per difetto."""
+        return bool(self.parametri["catalogoVivo"])
+
+    @property
     def porte(self) -> dict:
         return self.parametri["porte"]
 

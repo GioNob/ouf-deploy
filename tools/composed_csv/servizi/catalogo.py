@@ -20,6 +20,7 @@ from pathlib import Path
 from persona import P, SESSIONI, Persona
 
 RDFS = "http://www.w3.org/2000/01/rdf-schema#"
+COSA = "http://www.w3.org/2002/07/owl#Thing"  # dominio delle proprietà generiche, per esempio nome e descrizione
 CLASSE_DEL_SITO = "https://w3id.org/italia/onto/POI/PointOfInterest"
 DEL_SITO = {CLASSE_DEL_SITO, *("https://w3id.org/italia/onto/" + t for t in (
     "POI/POIID", "POI/POIofficialName", "CLV/fullAddress", "CLV/lat", "CLV/long", "CLV/hasIdentifier"))}
@@ -46,7 +47,7 @@ def termini(stato):
         definizione = {}
         if voce["type"] != "CLASS":
             noti = lambda elenco: [x for x in elenco if x in classi]
-            definizione = {"domainRefs": noti(domini), "rangeRefs": noti(codominii)}
+            definizione = {"domainRefs": [x for x in domini if x in classi or x == COSA and stato == "ontopia"], "rangeRefs": noti(codominii)}
             tipi = [x for x in codominii if "XMLSchema#" in x or x == RDFS + "Literal"]
             if tipi and voce["type"] == "PROPERTY":
                 definizione = {"domainRefs": definizione["domainRefs"], "datatype": tipi[0]}

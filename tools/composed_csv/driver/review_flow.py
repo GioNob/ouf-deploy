@@ -33,7 +33,7 @@ class Flow:
         self.revision = self.version = 0
         self.keys, self.cycles = {}, {}
         self.taken = self.again = self.searching = None
-        self.searched = set()
+        self.searched, self.asked, self.postponed = set(), None, False
         self.started_upload = self.checking_first = False
         self.publication = Publication(self.report, oracle, outcome_file)
 
@@ -235,6 +235,16 @@ class Flow:
     def texts(self):
         return self.taken.get("search", {})
 
+    def next_search(self, options, refused=True):
+        # Una ricerca rimandata da MCP non è stata registrata: la bozza ha ancora la stessa revisione e si ripete.
+        if options and self.postponed and options[0]["expectedRevision"] == self.asked[0]:
+            self.searched -= self.asked[1]
+        before = set(self.searched)
+        chosen = search_again(self.report, options, self.items, self.texts(), self.searched, refused)
+        if chosen:
+            self.asked = chosen["expectedRevision"], self.searched - before
+        return chosen
+
     def search(self, args):
         # La proposta non è stata registrata: dopo la ricerca si ripresenta la stessa lettura.
         self.searching = args
@@ -249,7 +259,7 @@ class Flow:
         self.reading, self.local_answer, self.taken = proposal(
             self.gateway, self.decisions, self.items, selected, self.revision, self.feedback, self.recheck, self.again)
         self.again = None
-        optional = search_again(self.report, searches, self.items, self.texts(), self.searched, refused=False)
+        optional = self.next_search(searches, refused=not plans)
         if optional:
             return self.search(optional)
         matching = [args for args in plans if args.get("csvPlan", self.reading) == self.reading]
@@ -269,8 +279,9 @@ class Flow:
             return DECIDE, args
         searches = [args for tool, args in calls if tool == DECIDE
                     and {d.get("action") for d in args.get("decisions", [])} == {"REFORMULATE"}]
-        if searches and self.reading:
-            return self.search(search_again(self.report, searches, self.items, self.texts(), self.searched))
+        # Solo dopo una proposta rifiutata: prima della proposta, anche per la rettifica, la ricerca è facoltativa.
+        if searches and self.reading and self.revision != int(bool(self.feedback)):
+            return self.search(self.next_search(searches))
         choices = [args for tool, args in calls if tool == DECIDE and "rowClassChoice" in args]
         if choices:
             row = (self.draft or {}).get("rowClass", {})
@@ -281,7 +292,8 @@ class Flow:
                     tool == READ and a.get("view") == "TABLE_DRAFT" for tool, a in calls):
                 plans.append(dict(analysisId=self.draft["analysisId"], commandKey=self.draft["proposalKey"],
                                   expectedRevision=self.draft["revision"], rowAction="PROPOSE"))
-            if plans:
+            # Senza nessuna proprietà pubblicabile MCP non offre la proposta, soltanto una nuova ricerca.
+            if plans or searches:
                 return self.propose(plans, searches)
         reads = [(tool, args) for tool, args in calls if tool not in COMMANDS]
         if len(reads) > 1:
@@ -399,7 +411,9 @@ class Flow:
             self.review(self.gateway.challenge(human["reviewUrl"]), deadline)
 
     def guard(self, tool, args, obs, step):
-        if step.get("action") == "POLL":
+        if tool == DECIDE:
+            self.postponed = step.get("reasonCode") == "TRANSIENT_OWNER_WAIT" and args is not None and "decisions" in args
+        if step.get("action") == "POLL" or tool == WAIT:
             return  # un'attesa chiesta da MCP può durare minuti: la limitano tempo e richieste del giro
         # I token, le chiavi e i codici diagnostici non rappresentano progressi.
         state = {k: obs[k] for k in ("phase", "revision", "counts", "station", "status", "state") if k in obs}
@@ -453,7 +467,8 @@ class Flow:
             if tool == WAIT:
                 self.bind(self.gateway.envelope)
             self.guard(tool, args, obs, step)
-            if tool == PREPARE and not error:
+            # Una preparazione rimandata da MCP non porta ricevuta: si attende e si ripete.
+            if tool == PREPARE and not error and step.get("reasonCode") != "TRANSIENT_OWNER_WAIT":
                 self.preparation(obs)
             self.observe(obs, step, self.gateway.read_args)
             if self.step["outcome"] == "BLOCKED":

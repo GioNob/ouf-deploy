@@ -3,8 +3,7 @@
 cerca.py <classe> <colonna=testo> [<colonna=testo> ...]
 Per ogni testo: il catalogo pubblicato (semantic.search, con la classe come dominio) e la scoperta nell'ontologia
 (semantic.discovery.request). Quest'ultima registra soltanto la richiesta di ricerca: nessuna scelta, adozione o pubblicazione.
-LIMITE: lo strumento pubblico di scoperta non accetta la classe della riga (Gateway), quindi l'ordine delle candidate
-può essere diverso da quello del lavoratore di MCP.
+La classe della riga passa anche alla scoperta (difetto 58): le candidate hanno lo stesso contesto del lavoratore di MCP.
 """
 import sys
 import time
@@ -46,7 +45,7 @@ for voce in testi:
     bene, corpo = leggi("semantic.search", {"q": testo, "type": "PROPERTY", "domain": classe, "limit": 5})
     print("   catalogo:", *(map(riga, elenco(corpo)) if bene else [str(corpo)[:300]]), sep="\n      ")
     bene, corpo = leggi("semantic.discovery.request", {
-        "requestedArtifactType": "PROPERTY", "intent": testo, "preferredLanguages": ["it"],
+        "requestedArtifactType": "PROPERTY", "intent": testo, "rowClass": classe, "preferredLanguages": ["it"],
         "idempotencyKey": "banco:" + str(uuid.uuid4())})
     richiesta = corpo.get("requestId")
     if not richiesta:

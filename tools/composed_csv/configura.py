@@ -258,7 +258,8 @@ def onboarding(banco: Banco, voci: list) -> None:
                     "workload-client": "ouf-onboarding", "workload-tenant": tenant,
                     "gateway-audience": udienza, "gateway-issuer": banco.emittente,
                     "issuer-public-key": f"{GENERATI}/emittente.pem",
-                    "catalog-token-file": f"{TOKEN}/onboarding-catalogo", "assess-token-directory": f"{TOKEN}/verifiche",
+                    "catalog-token-file": f"{TOKEN}/onboarding-catalogo",
+                    "assess-token-file": f"{TOKEN}/onboarding-verifica-csv", "assess-token-directory": f"{TOKEN}/verifiche",
                     "catalog-url": f"{interno}/api/internal/v1/semantic/row-model/catalog",
                     "assess-url": f"{interno}/api/internal/v1/semantic/row-model/assess",
                     "terms-url": f"{interno}/api/internal/v1/semantic/row-model/terms",
@@ -277,7 +278,8 @@ def semantic(banco: Banco) -> None:
     scelto = banco.generati / "semantic/pubblicato.json"
     scelto = json.loads(scelto.read_text()) if scelto.exists() else {
         "epoch": 1, "publicationSetId": str(uuid.uuid5(uuid.NAMESPACE_URL, banco.emittente))}
-    catalogo = {"publicationSetId": scelto["publicationSetId"], "valueMaps": [], "version": str(scelto["epoch"])}
+    # Il Gateway pretende `turtle` (difetto 65). Vuoto: la base del banco è il mirror, non un testo nel manifesto.
+    catalogo = {"publicationSetId": scelto["publicationSetId"], "turtle": "", "valueMaps": [], "version": str(scelto["epoch"])}
     canonico = json.dumps(catalogo, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
     _scrivi(banco.generati / "semantic/catalogo.json", canonico.decode())
     _json(banco.generati / "semantic/rilascio.json", {
@@ -301,7 +303,7 @@ def semantic(banco: Banco) -> None:
                 "review-batch": {"enabled": True},
                 "row-model": {
                     "enabled": True, "v2-enabled": True, "remote-enabled": True, "csv-local-key-enabled": banco.opzioni_csv,
-                    "csv-key-file": f"{CHIAVI}/csv-semantic",
+                    "live-catalog": banco.catalogo_vivo, "csv-key-file": f"{CHIAVI}/csv-semantic",
                     "remote": {"tenant": banco.parametri["tenant"], "onboarding-client": "ouf-onboarding",
                                "release-file": f"{GENERATI}/semantic/rilascio.json",
                                "catalog-file": f"{GENERATI}/semantic/catalogo.json",
@@ -339,7 +341,7 @@ def ingestion(banco: Banco) -> None:
         "gateway-read": {"enabled": True, "issuer": banco.emittente, "audience": banco.parametri["udienza"],
                          "workload": "ouf-mcp-server", "key-file": f"{CHIAVI}/titolare-ingestion"}}}}, {
         "activation": {"enabled": True, "gateway-url": f"https://{banco.nome('interno')}:{P_PRIVATA}", "tenant-id": tenant,
-                       "token-file": f"{TOKEN}/ingestion/csv/ouf.onboarding.configuration.read"},
+                       "token-file": f"{TOKEN}/ingestion/base"},
         "execution": {"enabled": True},
         "mapping-bundle": {
             "enabled": True, "controls-enabled": True, "csv-local-key-enabled": banco.opzioni_csv, "directory": "/stato/giornale", "authority-directory": "/stato/autorita",
@@ -362,7 +364,7 @@ def udp(banco: Banco) -> None:
         "search": {"tenant-id": banco.parametri["tenant"], "issuer": banco.emittente, "audience": banco.parametri["udienza"],
                    "workload": "ouf-mcp-server", "owner-key-file": f"{CHIAVI}/titolare-udp"}}}}, {
         "execution": {"enabled": True, "gateway-url": f"https://{banco.nome('interno')}:{P_PRIVATA}",
-                      "token-file": f"{TOKEN}/udp/csv/ouf.onboarding.configuration.read",
+                      "token-file": f"{TOKEN}/udp/base",
                       "csv-token-directory": f"{TOKEN}/udp/csv",
                       "gateway-certificate-sha256": "sha256:" + impronta(banco, "gateway-privato")},
         "mapping-reader": "ouf-udp", "onboarding-workload": "ouf-onboarding", "authorization-workload": "ouf-authorization",
@@ -415,15 +417,18 @@ def m8(banco: Banco) -> None:
 
 
 def credenziali(banco: Banco, risorse: list) -> None:
-    """Token di servizio letti da file: un file, un client, uno scope esatto."""
+    """Token di servizio letti da file: un file, un client, gli scope esatti."""
     _json(banco.generati / "credenziali.json", {
         "token": banco.emittente + "/protocol/openid-connect/token", "cartella": TOKEN, "segreti": SEGRETI, "voci": [
             {"file": "semantic-policy", "client": "ouf-semantic", "scope": "authorization.bundle.read"},
             {"file": "onboarding-oggetti", "client": "ouf-onboarding", "scope": "ouf.internal.object-storage.read"},
             {"file": "onboarding-semantic", "client": "ouf-onboarding", "scope": "ouf.semantic.read"},
             {"file": "onboarding-catalogo", "client": "ouf-onboarding", "scope": "ouf.semantic.row-model.read"},
+            {"file": "onboarding-verifica-csv", "client": "ouf-onboarding", "scope": "ouf.semantic.row-model.assess"},
             {"file": "ingestion/permessi", "client": "ouf-ingestion", "scope": "authorization.bundle.read"},
             {"file": "udp/permessi", "client": "ouf-udp", "scope": "authorization.bundle.read"},
+            # Letture senza etichetta del ramo CSV: un solo token con i due ambiti, come prevede `activation.token-file`.
+            *({"file": f"{c}/base", "client": f"ouf-{c}", "scope": " ".join(catalogo.LETTURE_DI_BASE)} for c in ("ingestion", "udp")),
             # Ramo CSV: un file per scope, con il nome dello scope, mai una fonte nel token. Un ramo API avrebbe
             # `<workload>/api`, con un token per fonte: il banco non ha fonti API e non lo crea.
             *({"file": f"{c.removeprefix('ouf-')}/csv/{s}", "client": c, "scope": s}

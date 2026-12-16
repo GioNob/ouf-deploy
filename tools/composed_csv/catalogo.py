@@ -15,20 +15,24 @@ from config import Banco
 AVVIO = [("authorization.policy.admin", "EXECUTE", "HUMAN"), ("authorization.bundle.read", "READ", "SERVICE")]
 TRASPORTO = "mcp.connect"
 RECUPERO = "mcp.attempt.recover"  # chiesto dalla manutenzione di MCP per la ripresa generica
+# Rotte R2B del Gateway riservate a Ingestion e UDP, con il loro token di base. La regola csv-execution-v2 non le copre:
+# è un requisito di chi installa (difetto 67), nella forma di r4a-udp-published-execution-grants.json di Onboarding.
+LETTURE_DI_BASE = ["ouf.onboarding.configuration.read", "ouf.semantic.read"]
 # Permessi dei workload fuori dalle rotte private; quelli delle rotte private si leggono dal Gateway (`scope_privati`).
 SERVIZI = {
     "ouf-mcp-server": ["authorization.bundle.read"],
     "ouf-semantic": ["authorization.bundle.read"],
     "ouf-onboarding": ["ouf.object-storage.content.read", "ouf.semantic.read"],
     "ouf-authorization": [],
-    "ouf-ingestion": ["authorization.bundle.read"],
-    "ouf-udp": ["authorization.bundle.read"],
+    "ouf-ingestion": ["authorization.bundle.read", *LETTURE_DI_BASE],
+    "ouf-udp": ["authorization.bundle.read", *LETTURE_DI_BASE],
 }
 # Separazione fra chi propone, chi rivede la semantica e chi amministra i permessi.
 AMMINISTRAZIONE = {"authorization.policy.admin"}
 REVISIONE = {"ouf.semantic.approve", "ouf.semantic.publish", "ouf.semantic.review"}
 PERSONE = {
-    "titolare": lambda c: c not in AMMINISTRAZIONE | REVISIONE,
+    # Chi conferma un CSV rilegge i termini pubblicati: serve la revisione, mai approvazione o pubblicazione (difetto 66).
+    "titolare": lambda c: c not in AMMINISTRAZIONE | REVISIONE - {"ouf.semantic.review"},
     "revisore": lambda c: c not in AMMINISTRAZIONE,
     "admin": lambda c: c.startswith("authorization."),
     "lettore": lambda c: c in {"ouf.semantic.search", "ouf.semantic.consultation.read"},
@@ -130,7 +134,9 @@ def scope_mcp(risorse: list, voci: list) -> list[str]:
     """Scope che le rotte private pretendono sul token di MCP, oltre alla delega della persona."""
     umani = set(scope(voci, "HUMAN"))
     return sorted({s for r in risorse if r["body"].get("labels", {}).get("ouf-mediation") == "row-model-v2"
-                   for s in (r["body"]["plugins"]["openid-connect"].get("required_scopes") or []) if s in umani})
+                   # Le rotte comuni ad API e CSV dichiarano lo scope del ramo CSV in un'etichetta.
+                   for s in [*(r["body"]["plugins"]["openid-connect"].get("required_scopes") or []),
+                             r["body"]["labels"].get("ouf-csv-scope")] if s in umani})
 
 
 def bundle_iniziale(voci: list, di_servizio: dict, tenant: str, soggetti: dict, adesso: str, scadenza: str) -> dict:
