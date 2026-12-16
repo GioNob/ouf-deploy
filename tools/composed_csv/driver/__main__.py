@@ -19,6 +19,8 @@ def main():
     parser.add_argument("report", type=Path)
     parser.add_argument("--oracle", type=Path, help="default <csv>.oracle.json")
     parser.add_argument("--outcome", type=Path, help="outcome del lotto per la verifica indipendente")
+    parser.add_argument("--open", type=int, default=0, metavar="N",
+                        help="colonne senza avvisi che la persona apre nella scheda di R2")
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--registry", type=Path)
     group.add_argument("--external", action="store_true")
@@ -35,7 +37,8 @@ def main():
             with (args.registry.open("rb") if args.registry else nullcontext(sys.stdin.buffer.raw)) as reader:
                 decisions = Decisions(reader, sys.stdout.buffer if args.external else None)
                 oracle = parse((args.oracle or args.csv.with_suffix(".oracle.json")).read_bytes())
-                steps = run(cfg, args.csv.name, raw, decisions, notes, oracle=oracle, outcome_file=args.outcome)
+                steps = run(cfg, args.csv.name, raw, decisions, notes, oracle=oracle, outcome_file=args.outcome,
+                            opening=args.open)
         except (OSError, ValueError, KeyError, TypeError, RecursionError, Divergence):
             report = Report()
             report.finish("ERROR", "input o configurazione non validi")

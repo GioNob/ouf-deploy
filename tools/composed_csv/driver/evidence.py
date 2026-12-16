@@ -199,6 +199,48 @@ def inspect_card(card, raw, asset, unit, station, challenge, proposal, items, ow
                 coverage=[len(header), len(header)], abstentions=abstained, ownerVersion=version)
 
 
+def openable(card, count):
+    """Le prime colonne che la persona può rendere pubbliche: con proprietà, senza avvisi e senza dipendenze."""
+    model = card["rowModel"]
+    leaves = {leaf["field"]: leaf for leaf in model["plan"]["leaves"]}
+    chosen = []
+    for i, field in enumerate(model["source"]["projection"]["header"]):
+        leaf = leaves[field]
+        target = leaf.get("target") or {}
+        if (leaf["action"] == "INCLUDE" and target.get("propertyIri") and target["role"] not in ("LOCAL_KEY", "RELATIONSHIP")
+                and not leaf["dependsOn"] and "constructor" not in leaf and field not in card["personalWarnings"]):
+            chosen.append(i)
+    require(len(chosen) >= count, "colonne apribili insufficienti")
+    return chosen[:count]
+
+
+def inspect_access(before, after, reply, ordinals):
+    """La nuova revisione cambia soltanto l'accesso delle colonne scelte e ha una propria verifica."""
+    old, new = before["rowModel"], after["rowModel"]
+    header = old["source"]["projection"]["header"]
+    opened = {header[i] for i in ordinals}
+    access = ("dataAccessLabel", "accessReason")
+    def rest(model):
+        plan = {k: v for k, v in model["plan"].items() if k not in ("leaves", "change")}
+        leaves = [{k: v for k, v in leaf.items() if k not in access} for leaf in model["plan"]["leaves"]]
+        return {k: v for k, v in model.items() if k not in ("plan", "result", "revision")}, plan, leaves
+    require(rest(old) == rest(new) and new["revision"] == old["revision"] + 1 == reply["revision"],
+            "l'apertura cambia anche altre scelte")
+    require(all(leaf["dataAccessLabel"] == ("OPEN" if leaf["field"] in opened else "RESTRICTED")
+                for leaf in new["plan"]["leaves"]), "colonne aperte diverse dalla scelta della persona")
+    result, progress = new["result"], after["progress"]
+    binding = dict(planHash=fingerprint(new["plan"]), profileHash=fingerprint(new["source"]),
+                   basisHash=fingerprint({k: v for k, v in new.items() if k != "result"}))
+    require(result["status"] == "PASS" and all(r["status"] == "PASS" for r in result["rules"])
+            and all(result["binding"][k] == v for k, v in binding.items())
+            and progress["basisHash"] == binding["basisHash"]
+            and progress["receiptRef"] != before["progress"]["receiptRef"], "apertura senza nuova verifica")
+    require(after["challenge_id"] == reply["challengeId"] != before["challenge_id"]
+            and after["status"] == "CREATED" and after["onboardingState"] == "IN_REVIEW"
+            and after["configuration_hash"] == reply["configurationHash"] != before["configuration_hash"]
+            and after["lockVersion"] == reply["version"] == progress["lockVersion"], "nuova scheda discordante")
+
+
 def same_notes(received, notes):
     # La serializzazione del record Java può esplicitare il null.
     def normalize(note):

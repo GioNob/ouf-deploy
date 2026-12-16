@@ -1,4 +1,5 @@
 """Verifiche dei passi 3–5. Nessuna chiamata a endpoint interni."""
+import json
 from collections import Counter
 
 from .common import digest, fingerprint, parse, require, sha, uuid
@@ -84,16 +85,45 @@ def outcome_reference(lot, outcome_hash):
                 visibleHash=fingerprint(["visible", outcome_hash]))
 
 
+HIDDEN = "CSV_GENERATION_NOT_VISIBLE"
+
+
 class Publication:
     def __init__(self, report, oracle, outcome_file):
         self.report, self.oracle, self.outcome_file = report, oracle, outcome_file
         self.approved = self.installed = False
         self.selector = None
-        self.executing = False
+        self.executing = self.visible = False
+        self.reserved = set()
+        self.readable = oracle and oracle["count"]
+
+    def access(self, card, raw):
+        """Con l'accesso per colonna conta solo la riga che ha almeno un valore aperto."""
+        if not card.get("columnAccess"):
+            return
+        plan = card["rowModel"]["plan"]
+        opened = {leaf["field"] for leaf in plan["leaves"] if leaf["dataAccessLabel"] == "OPEN"}
+        _, rows = csv_rows(raw, self.oracle["delimiter"])
+        rows = list(rows)
+        kept = [r for n, r in enumerate(rows, 1) if n not in set(self.oracle["excluded"])]
+        self.readable = sum(any(r[f].strip(WHITESPACE) for f in opened) for r in kept)
+        public = {r[f] for r in rows for f in opened}
+        # I valori brevi comparirebbero per caso dentro impronte e messaggi.
+        self.reserved = {v for r in rows for f, v in r.items() if f not in opened and len(v) > 4} - public
+        self.report.current["fingerprints"]["openColumns"] = fingerprint(sorted(opened))
+        self.report.current["observed"].append(dict(openColumns=len(opened), readableRows=self.readable))
+
+    def quiet(self, body):
+        """Dopo la conferma nessuna risposta al chatbot, nemmeno un errore, contiene valori riservati."""
+        if self.reserved:
+            text = json.dumps(body, ensure_ascii=False)
+            require(not any(json.dumps(v, ensure_ascii=False)[1:-1] in text for v in self.reserved),
+                    "valore riservato in una risposta al chatbot")
 
     def confirm(self, gateway, challenge, session, raw):
         card = session["card"]
         self.expected = oracle_check(raw, card["rowModel"]["plan"], self.oracle)
+        self.access(card, raw)
         self.model = card["rowModel"]
         self.report.passed("righe del piano")
         self.report.finish()
@@ -120,6 +150,7 @@ class Publication:
                     and not any(data.get(k) for k in ("grant", "publicationRef", "lotId", "ingestionRunId")),
                     "lotto senza approvazione THS")
             return
+        self.visible |= status == "VISIBLE"
         if status == "INSTALLED" and not self.installed:
             self.installed = True
             self.report.passed("installazione", 3)
@@ -158,16 +189,30 @@ class Publication:
         self.report.current["canonicalType"] = args["canonicalType"]
         self.report.finish()
         self.report.start(5)
-        self.report.current.update(expectedCount=self.oracle["count"], outcomeCompared=False)
+        self.report.current.update(expectedCount=self.readable or None, outcomeCompared=False)
         if self.pinned:
             self.report.passed("esecuzione ed esclusioni effettive")
+
+    def hidden(self, body):
+        """Tutto riservato: la pratica è VISIBLE, ma il titolare non riceve conteggio né valori. È l'esito atteso."""
+        require(self.readable == 0, "generazione non leggibile nonostante le colonne aperte")
+        require(self.visible and not {"count", "lotId", "visibleHash", "items", "objects"} & body.keys(),
+                "lettura negata senza generazione visibile o con dati")
+        self.report.current["observed"].append(dict(state=HIDDEN, count=None, expected=True))
+        self.report.passed("ricevuta UDP")
+        self.report.finish()
+        self.report.passed("visibilità", 4)
+        self.report.steps[3]["observed"].append("VISIBLE nella pratica")
+        if not self.installed:
+            self.report.steps[2]["observed"].append("Installazione comprovata dallo stato VISIBLE della pratica")
+            self.report.passed("installazione", 3)
 
     def receipt(self, body, step):
         receipt = {k: v for k, v in body.items() if k != "next"}
         require(step["action"] == "DONE" and step.get("outcome") == "SUCCEEDED"
                 and receipt["state"] == "VISIBLE" and receipt["publicationRef"] == self.selector["publicationRef"]
                 and type(receipt["sequenceNo"]) is int and receipt["sequenceNo"] > 0
-                and type(receipt["count"]) is int and receipt["count"] == self.oracle["count"] > 0,
+                and type(receipt["count"]) is int and receipt["count"] == self.readable > 0,
                 "lettura UDP non positiva, pubblicazione o conteggio discordante")
         current = self.report.current
         current["fingerprints"].update(publication=fingerprint(receipt["publicationRef"]),

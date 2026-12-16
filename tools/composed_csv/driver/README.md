@@ -184,3 +184,13 @@ La ricevuta aggregata da sola non espone l'outcome né le singole righe.
 Senza il file del banco `outcomeCompared` vale false. Le distribuzioni per campo
 non provano l'associazione dei valori nella singola riga. I CHECK, le ricevute
 private e le prove di riavvio restano di competenza del banco.
+
+## Accesso per colonna
+
+Con l'accesso per colonna ogni colonna nasce riservata. Senza `--open` l'esito atteso è `CSV_GENERATION_NOT_VISIBLE`: la pratica è `VISIBLE`, ma il chatbot non riceve né conteggio né valori. La verifica `generazione` resta «NON ESEGUITO», perché senza ricevuta non c'è nulla da confrontare.
+
+`--open N` apre nella scheda le prime N colonne senza avvisi, con il comando della persona. La nuova scheda deve cambiare solo l'accesso. Dopo la conferma, un valore riservato in una risposta al chatbot è un errore.
+
+## Nuova ricerca delle proprietà
+
+La decisione `plan` del registro può contenere i testi da cercare, per colonna e in ordine: `"search": {"recapito": ["indirizzo completo"]}`. Il driver li usa solo quando MCP offre `REFORMULATE` per quella colonna, mai due volte lo stesso, poi ripresenta la stessa lettura. Se MCP chiede un testo e il registro non lo ha, il giro si ferma e dice quale colonna.

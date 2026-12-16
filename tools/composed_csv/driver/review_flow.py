@@ -6,9 +6,9 @@ import time
 from datetime import datetime
 
 from .common import Divergence, digest, fingerprint, require, sha, uuid
-from .decisions import local_fields, local_key, proposal, row_class
-from .evidence import Report, challenge_expiry, check_feedback, compare, inspect_card, reasons, same_notes
-from .publication import Publication
+from .decisions import local_fields, local_key, proposal, row_class, search_again
+from .evidence import Report, challenge_expiry, check_feedback, compare, inspect_access, inspect_card, openable, reasons, same_notes
+from .publication import HIDDEN, Publication
 from .mcp import COMMANDS, DECIDE, PLAN, PREPARE, PREVIEW, PROFILE, READ, SEARCH, UPLOAD, WAIT, Gateway, https
 
 
@@ -19,7 +19,8 @@ def instant(date):
 
 
 class Flow:
-    def __init__(self, gateway, filename, raw, decisions, notes, oracle, outcome_file):
+    def __init__(self, gateway, filename, raw, decisions, notes, oracle, outcome_file, opening=0):
+        self.opening = opening
         self.gateway, self.report = gateway, gateway.report
         self.filename, self.raw, self.decisions, self.notes = filename, raw, decisions, notes
         self.refs = {"fileHash": digest(raw)}
@@ -30,7 +31,9 @@ class Flow:
         self.draft = self.reading = self.chosen = self.draft_revision = None
         self.items, self.fragments, self.feedback, self.recheck = [], [], [], []
         self.revision = self.version = 0
-        self.keys, self.cycles = set(), {}
+        self.keys, self.cycles = {}, {}
+        self.taken = self.again = self.searching = None
+        self.searched = set()
         self.started_upload = self.checking_first = False
         self.publication = Publication(self.report, oracle, outcome_file)
 
@@ -77,8 +80,9 @@ class Flow:
             self.started_upload = True
             return
         key = args.get("commandKey")
-        require(key and key not in self.keys, "commandKey mancante o già consumata")
-        self.keys.add(key)
+        # Un comando rimandato da MCP si ripete identico: stessa chiave e stessi argomenti, mai una scelta diversa.
+        require(key and self.keys.get(key) in (None, fingerprint(args)), "commandKey mancante o già consumata")
+        self.keys[key] = True
         if tool == PROFILE:
             require(not self.unit, "profilazione dopo il piano")
         if tool == PLAN:
@@ -100,6 +104,9 @@ class Flow:
             if "rowClassChoice" in args:
                 require(not self.revision and args["batchId"] == self.refs["review"], "scelta di altra bozza")
                 self.chosen = args["rowClassChoice"].get("classRef")
+            elif "decisions" in args:
+                require(self.searching and args == self.searching, "ricerca non richiesta al chatbot")
+                self.searching = None
             else:
                 require(self.reading and key == self.proposal_key and args.get("csvPlan") == self.reading
                         and args.get("rowAction") == "PROPOSE",
@@ -225,13 +232,26 @@ class Flow:
         self.prepared = body
         self.gateway.expiries[challenge] = challenge_expiry(body)
 
-    def propose(self, plans):
+    def texts(self):
+        return self.taken.get("search", {})
+
+    def search(self, args):
+        # La proposta non è stata registrata: dopo la ricerca si ripresenta la stessa lettura.
+        self.searching = args
+        self.revision, self.reading, self.again = self.revision - 1, None, self.taken
+        return DECIDE, args
+
+    def propose(self, plans, searches):
         require(self.revision == int(bool(self.feedback)), "manca la rilettura ROW_MODEL della rettifica")
         selected = self.draft["rowClass"]["classRef"]
         require(selected and (not self.chosen or selected == self.chosen), "classe discordante")
         self.revision += 1
-        self.reading, self.local_answer = proposal(self.gateway, self.decisions, self.items, selected,
-                                                   self.revision, self.feedback, self.recheck)
+        self.reading, self.local_answer, self.taken = proposal(
+            self.gateway, self.decisions, self.items, selected, self.revision, self.feedback, self.recheck, self.again)
+        self.again = None
+        optional = search_again(self.report, searches, self.items, self.texts(), self.searched, refused=False)
+        if optional:
+            return self.search(optional)
         matching = [args for args in plans if args.get("csvPlan", self.reading) == self.reading]
         require(len(matching) == 1, "proposta assente o ambigua")
         args = matching[0]
@@ -247,6 +267,10 @@ class Flow:
             args = local_key(self.report, local, self.reading, self.local_answer)
             self.reading, self.proposal_key = args["csvPlan"], args["commandKey"]
             return DECIDE, args
+        searches = [args for tool, args in calls if tool == DECIDE
+                    and {d.get("action") for d in args.get("decisions", [])} == {"REFORMULATE"}]
+        if searches and self.reading:
+            return self.search(search_again(self.report, searches, self.items, self.texts(), self.searched))
         choices = [args for tool, args in calls if tool == DECIDE and "rowClassChoice" in args]
         if choices:
             row = (self.draft or {}).get("rowClass", {})
@@ -258,7 +282,7 @@ class Flow:
                 plans.append(dict(analysisId=self.draft["analysisId"], commandKey=self.draft["proposalKey"],
                                   expectedRevision=self.draft["revision"], rowAction="PROPOSE"))
             if plans:
-                return self.propose(plans)
+                return self.propose(plans, searches)
         reads = [(tool, args) for tool, args in calls if tool not in COMMANDS]
         if len(reads) > 1:
             view = "ROW_MODEL" if self.first and not self.feedback else "TABLE_DRAFT"
@@ -296,6 +320,8 @@ class Flow:
                     "riesame MCP non conservato")
             self.report.passed("confronto R2")
             self.step["observed"].append("R2 confrontata in THS")
+            if self.opening:
+                challenge, session = self.open_columns(challenge, session)
             reply = self.publication.confirm(self.gateway, challenge, session, self.raw)
             self.bind(reply)
             self.version = reply["lockVersion"]
@@ -336,6 +362,25 @@ class Flow:
         self.draft = None
         self.draft_revision = None
 
+    def open_columns(self, challenge, session):
+        """La persona rende pubbliche alcune colonne nella scheda. La nuova verifica dà una nuova scheda da confermare."""
+        card = session["card"]
+        require(card["columnAccess"] is True and all(
+            leaf["dataAccessLabel"] == "RESTRICTED" for leaf in card["rowModel"]["plan"]["leaves"]),
+            "la scheda non parte con tutte le colonne riservate")
+        ordinals = openable(card, self.opening)
+        reply = self.gateway.access(challenge, session, ordinals)
+        require(reply["state"] == "IN_REVIEW", "apertura delle colonne non accettata")
+        fresh = self.gateway.card(uuid(reply["challengeId"]))
+        inspect_access(card, fresh["card"], reply, ordinals)
+        self.gateway.expiries[reply["challengeId"]] = challenge_expiry(fresh["card"]["progress"], fresh["card"])
+        self.revision, self.version = reply["revision"], reply["version"]
+        self.prepared = {k: fresh["card"]["progress"][k]
+                         for k in ("challengeId", "configurationHash", "profileHash", "receiptRef")}
+        self.bind(fresh["card"]["progress"])
+        self.step["observed"].append(dict(openedOrdinals=ordinals, revision=reply["revision"]))
+        return reply["challengeId"], fresh
+
     def human(self, human, deadline):
         self.report.record(human)
         self.bind(human)
@@ -354,6 +399,8 @@ class Flow:
             self.review(self.gateway.challenge(human["reviewUrl"]), deadline)
 
     def guard(self, tool, args, obs, step):
+        if step.get("action") == "POLL":
+            return  # un'attesa chiesta da MCP può durare minuti: la limitano tempo e richieste del giro
         # I token, le chiavi e i codici diagnostici non rappresentano progressi.
         state = {k: obs[k] for k in ("phase", "revision", "counts", "station", "status", "state") if k in obs}
         state.update(owner=self.version, modelState=obs.get("data", {}).get("status"), changes=bool(self.feedback),
@@ -401,6 +448,8 @@ class Flow:
         while True:
             self.before(tool, args)
             obs, step, error = self.gateway.call(tool, args)
+            if step.get("reasonCode") == "TRANSIENT_OWNER_WAIT" and step.get("tool") == WAIT and args.get("commandKey") in self.keys:
+                self.keys[args["commandKey"]] = fingerprint(args)
             if tool == WAIT:
                 self.bind(self.gateway.envelope)
             self.guard(tool, args, obs, step)
@@ -408,6 +457,11 @@ class Flow:
                 self.preparation(obs)
             self.observe(obs, step, self.gateway.read_args)
             if self.step["outcome"] == "BLOCKED":
+                return
+            if self.publication.approved:
+                self.publication.quiet(self.gateway.envelope)
+            if error and self.publication.readable == 0 and self.publication.selector and obs.get("code") == HIDDEN:
+                self.publication.hidden(obs)
                 return
             if step.get("action") == "DONE":
                 require(not error and self.publication.selector and tool in (SEARCH, WAIT),
@@ -417,14 +471,14 @@ class Flow:
             tool, args = self.follow(step)
 
 
-def run(cfg, filename, raw, decisions, notes, transport=https, *, oracle=None, outcome_file=None):
+def run(cfg, filename, raw, decisions, notes, transport=https, *, oracle=None, outcome_file=None, opening=0):
     report = Report()
     flow = None
     try:
         require(0 < len(raw) <= cfg["limits"]["csvBytes"], "dimensione CSV fuori limite")
         report.current["fingerprints"]["fileHash"] = digest(raw)
         gateway = Gateway(cfg, report, transport)
-        flow = Flow(gateway, filename, raw, decisions, notes, oracle, outcome_file)
+        flow = Flow(gateway, filename, raw, decisions, notes, oracle, outcome_file, opening)
         flow.run()
         require(time.monotonic() <= gateway.end, "tempo esaurito")
     except Divergence as error:

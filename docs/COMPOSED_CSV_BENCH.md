@@ -34,6 +34,8 @@ python banco.py accendi
 python banco.py salute
 python banco.py verifica [--seme N]   # quattro CSV, primo blocco di ciascuno
 python banco.py esame A B C [--seme N] [--righe 240]   # percorso intero con il driver
+python banco.py esame C --apri 2                  # la persona apre due colonne nella scheda prima di confermare
+python banco.py esame C --guasto                  # M8 risponde 503 durante la scelta della classe, poi riprende
 python banco.py ciclo [moduli]        # costruisci, accendi e verifica insieme
 python banco.py sostituisci mcp       # riavvia i soli servizi di un modulo ricostruito
 python banco.py catalogo ontopia      # pubblica i termini del mirror OntoPiA e aggiorna il rilascio
@@ -71,7 +73,8 @@ python banco.py prova strumenti                # elenco MCP con il token di una 
 python banco.py prova chiama semantic.search '{"q":"scuola"}'
 python banco.py prova caricamento dati.csv     # richiesta MCP, caricamento dalla THS, profilo, `next`
 python banco.py prova estraneo <profileId> <versione>   # una seconda persona non legge la pratica altrui
-python banco.py prova righe /sessioni/<giro> <IRI della classe>   # confronto riga per riga
+python banco.py prova righe <giro>             # righe conservate da UDP a confronto con il CSV, valori riservati usciti
+python banco.py prova cerca <IRI della classe> "colonna=testo"   # quali proprietà trova un testo
 python banco.py giro dati.csv umano.json registro.jsonl
 ```
 

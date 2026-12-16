@@ -12,6 +12,7 @@ import subprocess
 import sys
 import time
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 
 import catena
@@ -172,9 +173,46 @@ def giro(banco: Banco, argomenti) -> int:
         shutil.copy(origine, cartella / nome / copia)
     print("rapporto:", cartella / nome / "esito.json", flush=True)
     interno = f"/sessioni/{nome}/"
-    return compose(banco, "--progress", "quiet", "run", "--rm", "--no-deps", "-T", "driver", "-m", "tools.composed_csv.driver",
-                   "/sessioni/driver.json", interno + "dati.csv", interno + "umano.json", interno + "esito.json",
-                   "--registry", interno + "registro.jsonl").returncode
+    comando = ("run", "--rm", "--no-deps", "-T", "driver", "-m", "tools.composed_csv.driver",
+               "/sessioni/driver.json", interno + "dati.csv", interno + "umano.json", interno + "esito.json",
+               "--oracle", interno + "dati.oracle.json", "--open", str(argomenti.apri))
+    if argomenti.guasto:
+        return _giro_con_guasto(banco, comando, cartella / nome / "registro.jsonl")
+    return compose(banco, "--progress", "quiet", *comando, "--registry", interno + "registro.jsonl").returncode
+
+
+def _giro_con_guasto(banco: Banco, comando, registro: Path) -> int:
+    """Alla scelta della classe M8 perde Authorization e risponde davvero 503; appena l'ha fatto, la ritrova.
+
+    Riproduce a comando l'attesa che l'orologio della macchina virtuale produce per caso (voci 23 e 53).
+    """
+    rete, contenitore = f"{banco.progetto}_rete", f"{banco.progetto}-onboarding-tls-1"
+    nomi = ["onboarding-tls", banco.nome("onboarding"), banco.nome("authorization")]
+    risposte = [r for r in registro.read_text(encoding="utf-8").splitlines() if r]
+    processo = subprocess.Popen(
+        ["docker", "compose", "--env-file", str(banco.generati / "compose.env"), "-f", str(QUI / "compose.yaml"),
+         "--progress", "quiet", *comando, "--external"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8")
+    dinieghi = lambda da: sum('"outcome":"DENIED"' in r for r in compose(
+        banco, "logs", "--no-log-prefix", "--since", da, "m8", capture_output=True).stdout.splitlines())
+    prodotto = data = None
+    for domanda in processo.stdout:
+        evento, guasto = json.loads(domanda)["event"], False
+        if evento == "class" and prodotto is None:
+            guasto, inizio = True, datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            esegui("docker", "network", "disconnect", rete, contenitore)
+        # La scelta rifiutata dal 503 non è stata registrata: alla stessa domanda il chatbot ripete la stessa risposta.
+        ripete = evento == "class" and data is not None
+        risposta = data if ripete else risposte.pop(0)
+        data = risposta if evento == "class" else data
+        processo.stdin.write(risposta + "\n")
+        processo.stdin.flush()
+        if guasto:
+            scadenza = time.monotonic() + 20
+            while not (prodotto := dinieghi(inizio) > 0) and time.monotonic() < scadenza:
+                time.sleep(0.2)
+            esegui("docker", "network", "connect", *(x for nome in nomi for x in ("--alias", nome)), rete, contenitore)
+            print("M8 ha risposto 503 durante la scelta della classe:", "sì" if prodotto else "NO, prova non valida", flush=True)
+    return processo.wait() | (not prodotto)
 
 
 def percorso(banco: Banco, argomenti) -> int:
@@ -183,12 +221,36 @@ def percorso(banco: Banco, argomenti) -> int:
     ultima = max((banco.dati / "sessioni").glob(argomenti.csv.stem + "-*/esito.json"), key=lambda p: p.stat().st_mtime)
     passi = json.loads(ultima.read_text(encoding="utf-8"))["steps"]
     unita = next((p["unit"] for p in passi if "unit" in p), None)
-    classe = next((p["canonicalType"] for p in passi if "canonicalType" in p), None)
     if unita:
         esito |= strumento(banco, "/servizi/estraneo.py", unita["profileId"], str(unita["profileVersion"])).returncode
-    if classe:
-        esito |= strumento(banco, "/servizi/righe.py", f"/sessioni/{ultima.parent.name}", classe).returncode
+    if any("canonicalType" in p for p in passi):
+        esito |= righe(banco, ultima.parent.name)
     return esito
+
+
+ARCHIVIO = """
+begin read only;
+select json_build_object('mapping', p.bundle, 'oggetti', (
+  select json_agg(json_build_object('body', v.body)) from ouf_udp.lot_visible_object v where v.bundle_ref = p.bundle_ref))
+from ouf_udp.lot_profile p
+where 'sha256:' || encode(sha256(convert_to(to_json(p.bundle_ref)::text, 'UTF8')), 'hex') = :'impronta';
+"""
+
+
+def righe(banco: Banco, nome: str) -> int:
+    """Copia dal database sintetico di UDP la generazione visibile del giro, poi la confronta con il CSV. Vedi servizi/righe.py."""
+    cartella = banco.dati / "sessioni" / nome
+    passi = json.loads((cartella / "esito.json").read_text(encoding="utf-8"))["steps"]
+    impronta = next((p["fingerprints"]["publication"] for p in passi if "publication" in p["fingerprints"]), None)
+    if not impronta:
+        raise SystemExit("il giro non ha una pubblicazione")
+    letto = compose(banco, "exec", "-T", "pg-udp", "psql", "-U", "udp", "-d", "udp", "-qAt", "-v", "ON_ERROR_STOP=1",
+                    "-v", "impronta=" + impronta, input=ARCHIVIO, capture_output=True)
+    if letto.returncode or not letto.stdout.strip() or json.loads(letto.stdout)["oggetti"] is None:
+        print("nessuna generazione visibile in UDP per questo giro", letto.stderr.strip()[-300:])
+        return 1
+    (cartella / "archivio.json").write_text(letto.stdout, encoding="utf-8")
+    return strumento(banco, "/servizi/righe.py", f"/sessioni/{nome}").returncode
 
 
 def dati_sintetici(banco: Banco, seme: int, righe: int) -> Path:
@@ -211,7 +273,8 @@ def esame(banco: Banco, argomenti) -> int:
     esiti = {}
     for nome in argomenti.csv:
         esiti[nome] = percorso(banco, argparse.Namespace(csv=dati / f"{nome}.csv", umano=dati / f"{nome}.human.json",
-                                                     registro=dati / f"{nome}.jsonl", modello="registro"))
+                                                     registro=dati / f"{nome}.jsonl", modello="registro",
+                                                     apri=argomenti.apri, guasto=argomenti.guasto))
     print("esito per CSV (0 superato, 2 blocco semantico motivato):", esiti)
     return int(any(esiti.values()))
 
@@ -290,6 +353,8 @@ def main() -> None:
     comando.add_argument("csv", nargs="+", choices=["A", "B", "C"])
     comando.add_argument("--seme", type=int, default=secrets.randbelow(10**6))
     comando.add_argument("--righe", type=int, default=240)
+    comando.add_argument("--apri", type=int, default=0, metavar="N", help="colonne che la persona rende pubbliche nella scheda")
+    comando.add_argument("--guasto", action="store_true", help="M8 risponde 503 una volta durante la scelta della classe")
     comando = comandi.add_parser("sostituisci", help="riavvia i servizi dei moduli appena ricostruiti, senza toccare il resto")
     comando.add_argument("moduli", nargs="+", choices=MODULI)
     comando = comandi.add_parser("catalogo", help="pubblica i termini OntoPiA con titolare e revisore sintetici")
@@ -307,6 +372,8 @@ def main() -> None:
     comando.add_argument("umano", type=Path, help="rettifiche chieste dal revisore")
     comando.add_argument("registro", type=Path, help="letture del modello, una per riga")
     comando.add_argument("--modello", default="registro")
+    comando.add_argument("--apri", type=int, default=0)
+    comando.add_argument("--guasto", action="store_true")
     argomenti = analisi.parse_args()
     banco = Banco.carica(argomenti.config)
     if argomenti.comando == "costruisci":
@@ -343,11 +410,13 @@ def main() -> None:
         raise SystemExit(esame(banco, argomenti))
     elif argomenti.comando == "giro":
         raise SystemExit(percorso(banco, argomenti))
+    elif argomenti.argomenti[:1] == ["righe"] and len(argomenti.argomenti) == 2:
+        raise SystemExit(righe(banco, argomenti.argomenti[1]))
     elif argomenti.argomenti == ["contratti"]:
         raise SystemExit(contratti(banco))
     elif argomenti.argomenti[:1] == ["mappe"]:
         raise SystemExit(mappe.prova(banco, (argomenti.argomenti[1:] or [None])[0], strumento))
-    elif argomenti.argomenti[:1] and argomenti.argomenti[0] in ("identita", "private", "estraneo", "righe"):
+    elif argomenti.argomenti[:1] and argomenti.argomenti[0] in ("identita", "private", "estraneo", "cerca"):
         nome, *resto = argomenti.argomenti
         raise SystemExit(strumento(banco, f"/servizi/{nome}.py", *resto).returncode)
     else:

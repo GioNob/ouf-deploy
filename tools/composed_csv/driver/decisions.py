@@ -3,6 +3,7 @@ import json
 import queue
 import threading
 import time
+from copy import deepcopy
 
 from .common import fingerprint, parse, require
 
@@ -97,11 +98,52 @@ def selection(item):
                 alternatives=[a.get("termRef") for a in d.get("alternatives", [])])
 
 
-def proposal(gateway, decisions, items, class_ref, revision, feedback, recheck):
+def search_again(report, options, items, texts, searched, refused=True):
+    """Nuova ricerca delle colonne senza proprietà, mai due volte con lo stesso testo.
+
+    Il testo è quello del registro del chatbot per quella colonna, oppure quello che MCP propone già scritto.
+    Prima della proposta la ricerca è facoltativa: senza testi nel registro si prosegue.
+    """
+    names = {item["ordinal"]: item["name"] for item in items}
+    def fresh(ordinal, text):
+        return (ordinal, " ".join(text.split()).casefold()) not in searched
+    chosen, offered, missing = [], [], []
+    for args in options:
+        own = []
+        for d in args["decisions"]:
+            name = names[d["ordinal"]]
+            text = next((t for t in texts.get(name, []) if fresh(d["ordinal"], t)), None)
+            if text:
+                own.append(dict(d, intent=text))
+            elif not d.get("intent"):
+                missing.append(name)
+        if own:
+            chosen.append(dict(args, decisions=own))
+        elif all(d.get("intent") and fresh(d["ordinal"], d["intent"]) for d in args["decisions"]):
+            offered.append(args)
+    if not chosen and not refused:
+        return None
+    require(chosen or offered or not missing,
+            "manca nel registro un testo da cercare per la colonna " + ", ".join(dict.fromkeys(missing)))
+    ready = chosen or offered
+    require(len(ready) == 1, "nuova ricerca assente o ambigua")
+    searched.update((d["ordinal"], " ".join(d["intent"].split()).casefold()) for d in ready[0]["decisions"])
+    report.exchange("search", "chatbot", "driver")
+    report.current["observed"].append(dict(searchAgain=len(searched)))
+    return ready[0]
+
+
+def proposal(gateway, decisions, items, class_ref, revision, feedback, recheck, choice=None):
+    """Con choice si ripresenta la stessa lettura del chatbot, dopo una nuova ricerca delle proprietà."""
     columns = {s["name"]: s for s in map(selection, items)}
-    choice = decisions.choose(gateway, "plan", revision=revision, rowClass=class_ref,
-                              columns=list(columns.values()), feedback=feedback, recheck=recheck)
+    choice = deepcopy(choice) or decisions.choose(gateway, "plan", revision=revision, rowClass=class_ref,
+                                                  columns=list(columns.values()), feedback=feedback, recheck=recheck)
+    taken = deepcopy(choice)
     local = choice.pop("localKey", "")
+    texts = choice.pop("search", {})
+    require(texts.keys() <= columns.keys() and all(
+        isinstance(t, list) and t and all(isinstance(x, str) and x.strip() for x in t) for t in texts.values()),
+        "testi da cercare non validi")
     require(choice.keys() == {"event", "revision", "csvPlan"} and choice["revision"] == revision,
             "revisione della decisione errata")
     require(isinstance(local, str), "risposta sulla chiave locale non valida")
@@ -123,4 +165,4 @@ def proposal(gateway, decisions, items, class_ref, revision, feedback, recheck):
     for name, column in columns.items():
         if not column["term"]:
             fields.setdefault(name, {}).setdefault("reason", "Astensione. Manca una proprietà pubblicata verificata.")
-    return plan, local.strip()
+    return plan, local.strip(), taken

@@ -44,6 +44,9 @@ def https(cfg, method, path, headers, body, timeout):
     try:
         conn.request(method, path, body=body, headers=headers)
         response = conn.getresponse()
+        if path.endswith("/access") and response.status in (202, 503):
+            # Verifica della nuova revisione in corso: si ripete lo stesso comando, come fa la pagina THS.
+            return dict(state="VERIFYING", retryAfter=int(response.headers.get("Retry-After") or 0))
         require(response.status == 200 or (path != "/mcp" and response.status == 201),
                 f"Gateway HTTP {response.status}")
         limit = cfg["limits"]["responseBytes"]
@@ -230,6 +233,19 @@ class Gateway:
         return self.browser("review.changes", REVIEW + "api/" + challenge + "/changes", session,
                             dict(configurationHash=card["configuration_hash"],
                                  expectedVersion=card["lockVersion"], reviewFeedback=notes))
+
+    def access(self, challenge, session, ordinals):
+        """Apre le sole colonne indicate, poi attende la verifica ripetendo lo stesso comando."""
+        card = session["card"]
+        body = dict(configurationHash=card["configuration_hash"], expectedVersion=card["lockVersion"],
+                    commandKey=str(uuid4()), openOrdinals=ordinals)
+        while True:
+            reply = self.browser("review.access", REVIEW + "api/" + challenge + "/access", session, body)
+            if reply["state"] != "VERIFYING":
+                return reply
+            delay = max(5, reply.get("retryAfter", 0))
+            require(delay < self.end - time.monotonic(), "verifica dell'accesso non conclusa")
+            time.sleep(delay)
 
     def confirm(self, challenge, session):
         card = session["card"]

@@ -172,6 +172,10 @@ def prova(banco: Banco, csv130: Path | None = None) -> int:
         c.go("analysis", "TestCatenaPropostaLocale", "proposta_test.go")
         for modulo, classe in (("onboarding", "CatenaProposta"), ("semantic", "CatenaVerifica"), ("onboarding", "CatenaProposta")):
             c.java(modulo, f"{modulo}.application.{classe}", "locale")
+        # Buste della verifica: richiesta, due pagine di valori, attestazione, ricevuta e risposta finale.
+        for caso in ("aperta", "locale"):
+            for modulo in ("onboarding", "semantic") * 4 + ("onboarding",):
+                c.java(modulo, f"{modulo}.application.CatenaBuste", caso)
         c.java("onboarding", "onboarding.application.CatenaCandidato")
         for modulo, pacchetto in (("onboarding", "onboarding.application"), ("ingestion", "ingestion"), ("udp", "udp")):
             c.java(modulo, f"{pacchetto}.CatenaCodici")
