@@ -26,6 +26,10 @@ sources=(main.py change.py rotation.py common.py certs.py site_profile.py probes
 stage=$(mktemp -d "${dest%/*}/.$name.XXXXXXXX")
 staged_unit=
 cleanup() {
+    # Never leave the timer without its code if the replacement stops halfway.
+    if [[ ! -e "$dest" && -d "$stage/previous" ]]; then
+        mv -T -- "$stage/previous" "$dest"
+    fi
     if [[ -n "$staged_unit" ]]; then
         rm -f -- "$staged_unit"
     fi
@@ -49,43 +53,42 @@ from main import CONFIG
 
 verify_probe(code)
 site.configure(CONFIG)
-site.inspect(site.CLIENTS[0])
 PY
-for unit in "${units[@]}"; do
-    install -m 0600 "$release/$unit" "$stage/$unit"
-    if [[ -e "$unit_dir/$unit" || -L "$unit_dir/$unit" ]]; then
-        [[ ! -L "$unit_dir/$unit" ]] && cmp -s "$stage/$unit" "$unit_dir/$unit" || {
-            echo 'Installed unit differs from this release' >&2
-            exit 2
-        }
+for target in "$dest" "${units[@]/#/$unit_dir/}"; do
+    if [[ -L "$target" ]]; then
+        echo 'Installed path is a symbolic link' >&2
+        exit 2
     fi
 done
-if [[ -e "$dest" || -L "$dest" ]]; then
-    [[ -d "$dest" && ! -L "$dest" ]] && diff -qr "$stage/code" "$dest" >/dev/null || {
-        echo 'Installed code differs from this release' >&2
-        exit 2
-    }
-fi
 if [[ ! -e "$state" ]]; then
     mkdir -m 0755 "$state"
 fi
 
-# These checks only read the live TLS/S3 bindings and can run before publishing the units.
-/usr/bin/python3 -I -B -u "$stage/code/main.py" --check
-if [[ ! -e "$dest" ]]; then
-    mv -T -- "$stage/code" "$dest"
+# A running cycle holds this lock on the state directory. Let it finish.
+flock -w 300 "$state" true
+# These checks only read the live TLS/S3 bindings. An interrupted rotation has nothing to check
+# yet: the release being installed closes it on its first cycle.
+if [[ ! -e "$state/pending.json" ]]; then
+    /usr/bin/python3 -I -B -u "$stage/code/main.py" --check
 fi
+exec 9<"$state"
+flock -w 60 9
+if [[ -e "$dest" ]]; then
+    mv -T -- "$dest" "$stage/previous"
+fi
+mv -T -- "$stage/code" "$dest"
 for unit in "${units[@]}"; do
-    if [[ ! -e "$unit_dir/$unit" ]]; then
-        staged_unit=$(mktemp "$unit_dir/.$name.XXXXXXXX")
-        install -m 0644 "$stage/$unit" "$staged_unit"
-        mv -T -- "$staged_unit" "$unit_dir/$unit"
-        staged_unit=
-    fi
+    staged_unit=$(mktemp "$unit_dir/.$name.XXXXXXXX")
+    install -m 0644 "$release/$unit" "$staged_unit"
+    mv -T -- "$staged_unit" "$unit_dir/$unit"
+    staged_unit=
 done
+exec 9<&-
 systemd-analyze verify "$unit_dir/${units[0]}" "$unit_dir/${units[1]}"
 systemctl daemon-reload
-systemctl enable --now "$name.timer"
+systemctl enable "$name.timer"
+# Restarting applies an updated schedule and starts the first cycle.
+systemctl restart "$name.timer"
 systemctl is-enabled --quiet "$name.timer"
 systemctl is-active --quiet "$name.timer"
 printf 'SEAWEEDFS_CERT_RENEWAL_INSTALLED %s\n' "$commit"

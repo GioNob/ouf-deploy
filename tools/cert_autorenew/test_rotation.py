@@ -14,7 +14,9 @@ import s3get
 import site_profile as site
 from common import Held
 
+PREVIOUS = {"leafSha256": "old", "leafNotAfter": "2999-01-01T00:00:00+00:00"}
 APPLICATIONS = {"onboarding": "OnboardingApplication", "udp": "UdpApplication"}
+CA_RENEWAL = {"new": {"onboarding.p12": [], "udp.p12": []}, "clients": list(APPLICATIONS)}
 
 def setUpModule():
     clients = [dict(name=label, label=label, cid=str(i), application=application)
@@ -47,7 +49,8 @@ class RotationTest(unittest.TestCase):
 
     def restore(self, replace, commands):
         ctx = Mock()
-        state = {"old": {name: [1, 2] for name in site.TARGETS}, "new": dict(site.TARGETS), "previous": {"leafSha256": "old"}}
+        state = {"old": {name: [1, 2] for name in site.TARGETS}, "new": dict(site.TARGETS), "previous": PREVIOUS,
+                 "clients": list(APPLICATIONS)}
         with patch.object(change, "frame", return_value=[1, 2]), \
                 patch.object(change, "replace", replace), patch.object(change, "inspect"), \
                 patch.object(change, "verify_backup"), \
@@ -58,7 +61,7 @@ class RotationTest(unittest.TestCase):
                 patch.object(change, "wait_listener", return_value=True) as waited:
             result = change.restore(ctx, Path("window"), state, Path("backup"))
             if waited.called:
-                self.assertEqual(waited.call_args.args[1:], (Path("backup") / "ca.pem", "old"))
+                self.assertEqual(waited.call_args.args[1:], (Path("backup") / "ca.pem", "old", False))
             return result
 
     def test_restore_failure_attempts_remaining_files_without_restarting(self):
@@ -113,7 +116,8 @@ class RotationTest(unittest.TestCase):
                     window.mkdir()
                     (window / name).write_bytes(b"new")
                     state = {"old": {name: old}, "new": {name: file_frame(window / name)},
-                             "next": {"leafSha256": "new"}, "previous": {"leafSha256": "old"}}
+                             "next": {"leafSha256": "new"}, "previous": PREVIOUS,
+                             "clients": list(APPLICATIONS)}
                     backup = rotation.backups(window, state)
                     self.assertEqual(change.change(Mock(), window, state, backup), expected)
                     self.assertEqual(file_frame(backup / name), old)
@@ -135,7 +139,7 @@ class StartupTest(unittest.TestCase):
 
     def accept(self, get, tls, **kwargs):
         with patch.multiple(probes, get=get, tls=tls, sleep=self.sleep, monotonic=lambda: self.time):
-            return probes.accept(self.ctx, Path("ca.pem"), "old", set(), **kwargs)
+            return probes.accept(self.ctx, site.CLIENTS, Path("ca.pem"), "old", set(), **kwargs)
 
     def test_transient_failures_retry_only_pending_probes(self):
         for use_jvm in (False, True):
@@ -178,10 +182,10 @@ class StartupTest(unittest.TestCase):
                             openssl_peer=state.peer, sleep=self.sleep, monotonic=lambda: self.time), \
                 patch.multiple(change, inspect=Mock(), docker=state.docker, wait_application=Mock(),
                                startup_frame=Mock(return_value=(False, 1, "2026-12-06T12:21:00Z"))):
-            self.assertIsNone(change.restart(self.ctx, listener=(Path("ca"), "expected")))
+            self.assertIsNone(change.restart(self.ctx, CA_RENEWAL, (Path("ca"), "expected")))
         self.assertEqual(self.time, 114)
         self.assertEqual(state.mock_calls[0].args[-1], site.SERVER["cid"])
-        self.assertEqual(state.mock_calls[1], call.peer(123, "192.0.2.2", Path("ca"), 120))
+        self.assertEqual(state.mock_calls[1], call.peer(123, "192.0.2.2", Path("ca"), 120, False))
         self.assertEqual([entry.args[-1] for entry in state.mock_calls[40:]],
                          [row["cid"] for row in site.CLIENTS])
 
@@ -262,7 +266,7 @@ class StartupTest(unittest.TestCase):
 
         old = {name: [1, 2] for name in site.TARGETS}
         state = {"old": old, "new": dict(old),
-                 "previous": {"leafSha256": "old"}, "next": {"leafSha256": "new"}}
+                 "previous": PREVIOUS, "next": {"leafSha256": "new"}, "clients": list(APPLICATIONS)}
         with patch.multiple(change, verify_backup=Mock(),
                             frame=Mock(return_value=[1, 2]), replace=Mock(), inspect=Mock(),
                             docker=docker, gate_armed=armed, wait_listener=Mock(return_value=True),
@@ -365,7 +369,7 @@ class StartupTest(unittest.TestCase):
                 with patch.multiple(probes, inspect=Mock(return_value=(123, {"IPAddress": "192.0.2.2"}, {})),
                                     openssl_peer=peer, sleep=self.sleep, monotonic=lambda: self.time), \
                         patch.multiple(change, inspect=Mock(), docker=restart):
-                    self.assertEqual(change.restart(self.ctx, listener=(Path("ca"), "expected")),
+                    self.assertEqual(change.restart(self.ctx, CA_RENEWAL, (Path("ca"), "expected")),
                                      "SEAWEEDFS_LISTENER_FAILED")
                     restart.assert_called_once()
                 self.assertEqual(self.time, expected_time)

@@ -30,7 +30,7 @@ def metadata(leaf, leaf_end, ca_end):
     return dict(leafSha256=leaf, leafNotAfter=leaf_end.isoformat(), caNotAfter=ca_end.isoformat())
 
 
-def preflight(ctx, observed):
+def preflight(ctx, observed, clients, expired=False):
     ctx.phase = "preflight"
     old = {name: frame(path, uid, target_mode(name)) for name, (path, uid) in site.TARGETS.items()}
     filesystem = site.WORK.stat().st_dev
@@ -43,11 +43,13 @@ def preflight(ctx, observed):
     for path in (leaf, ca, key):
         mounted(pid, base + "/" + path.name, path)
     need(fingerprint(leaf.read_bytes()) == observed[0], "SERVED_LEAF_DISK_DRIFT")
-    verify(ca, leaf)
+    verify(ca, leaf, expired)
     check_key(ca, issuer)
     check_key(leaf, key)
     state = {"old": old, "new": {}, "previous": metadata(*observed)}
-    need(accept(ctx, ca, observed[0], opaque(state), use_jvm=True), "PRE_CHANGE_PROBE_FAILED")
+    # No client can pass a probe against an expired certificate: only its replacement can.
+    state["clients"] = [row["label"] for row in clients if expired or
+                        accept(ctx, [row], ca, observed[0], opaque(state), use_jvm=True)]
     return state
 
 

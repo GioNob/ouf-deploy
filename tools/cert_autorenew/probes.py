@@ -9,7 +9,7 @@ from time import monotonic, sleep
 
 from certs import NO_DEFAULT_CA, PEM, dates, fingerprint
 from common import binary, file, inode, need, reason, run
-from java_tls import java_peer
+from java_tls import java_peer, java_pids
 import site_profile as site
 from site_profile import inspect, mounted, route, server_ip
 
@@ -21,6 +21,29 @@ STARTUP_ERRORS = {
     "CONTAINER_NOT_RUNNING_seaweedfs", "CONTAINER_NOT_RUNNING_onboarding",
     "CONTAINER_NOT_RUNNING_udp",
 }
+
+# One row per client state. A leaf renewal keeps the CA: a client needs no restart and accepts the
+# new leaf on its next connection, so only clients in service are probed and no other is touched.
+# A CA renewal replaces the truststores and restarts the clients: it needs all of them in service,
+# with no release open.
+#               leaf renewal          CA renewal        outside a renewal
+# IN_SERVICE    probed, no restart    restarted         OK
+# SUSPENDED     untouched             postponed         ATTESA
+# STOPPED       untouched             postponed         ERRORE
+# UNKNOWN       untouched             postponed         ERRORE
+IN_SERVICE, SUSPENDED, STOPPED, UNKNOWN = "IN_SERVICE", "SUSPENDED", "STOPPED", "UNKNOWN"
+
+
+def client_state(row):
+    label, opened = row["label"], site.open_release(row)
+    try:
+        pid, _, _ = inspect(row, running=False)
+        if pid > 0 and java_pids(row):
+            return IN_SERVICE, None
+    except Exception as exc:
+        if not opened:
+            return UNKNOWN, reason(exc)
+    return (SUSPENDED, "RELEASE_IN_PROGRESS_" + label) if opened else (STOPPED, "CONTAINER_NOT_RUNNING_" + label)
 
 
 def credentials(row, pid, env, opaque):
@@ -79,11 +102,12 @@ def get(ctx, row, ca, leaf, opaque, deadline=None):
     return error
 
 
-def peer_certificate(pid, ip, ca, deadline=None):
+def peer_certificate(pid, ip, ca, deadline=None, expired=False):
     result = run("TLS_HANDSHAKE", *from_client(pid, "/usr/bin/openssl"), "s_client",
                  "-connect", f"{ip}:{site.PORT}", "-servername", site.HOST,
                  "-verify_hostname", site.HOST,
                  "-verify_return_error", "-showcerts", "-CAfile", ca, *NO_DEFAULT_CA,
+                 *(("-no_check_time",) if expired else ()),
                  timeout=12, check=False, deadline=deadline)
     if result.returncode:
         need(b"Connection refused" not in result.stderr, "TLS_CONNECTION_REFUSED")
@@ -92,27 +116,32 @@ def peer_certificate(pid, ip, ca, deadline=None):
     return result.stdout
 
 
-def openssl_peer(pid, ip, ca, deadline):
-    return fingerprint(peer_certificate(pid, ip, ca, deadline))
+def openssl_peer(pid, ip, ca, deadline, expired=False):
+    return fingerprint(peer_certificate(pid, ip, ca, deadline, expired))
 
 
-def served():
+def on_disk():
+    ca, leaf = (file(site.TARGETS[name][0]).read_bytes() for name in ("ca.pem", "server.pem"))
+    return fingerprint(leaf), dates(leaf)[1], dates(ca)[1]
+
+
+def served(expired=False):
     ca, disk = (file(site.TARGETS[name][0]) for name in ("ca.pem", "server.pem"))
     issuer = ca.read_bytes()
     need(len(PEM.findall(issuer)) == 1, "CA_CERTIFICATE_COUNT")
-    pid, ip, _ = route(site.CLIENTS[0])
-    presented = peer_certificate(pid, ip, ca)
+    pid, network, _ = inspect(site.SERVER)
+    presented = peer_certificate(pid, server_ip(network), ca, expired=expired)
     need(ca.read_bytes() == issuer, "CA_CERTIFICATE_DRIFT")
     leaf = fingerprint(presented)
     need(leaf == fingerprint(disk.read_bytes()), "SERVED_LEAF_DISK_DRIFT")
     return leaf, dates(presented)[1], dates(issuer)[1]
 
 
-def listener(ctx, ca, expected, deadline=None):
+def listener(ctx, ca, expected, expired, deadline=None):
     error = None
     try:
         pid, network, _ = inspect(site.SERVER, deadline=deadline)
-        actual = openssl_peer(pid, server_ip(network), ca, deadline)
+        actual = openssl_peer(pid, server_ip(network), ca, deadline, expired)
         need(actual == expected, "TLS_LEAF_FINGERPRINT")
     except Exception as exc:
         error = reason(exc)
@@ -163,16 +192,16 @@ def await_startup(ctx, target, pending):
         pending = retry
 
 
-def wait_listener(ctx, ca, leaf):
-    return await_startup(ctx, site.SERVER["label"], [(listener, (ca, leaf))])
+def wait_listener(ctx, ca, leaf, expired=False):
+    return await_startup(ctx, site.SERVER["label"], [(listener, (ca, leaf, expired))])
 
 
-def accept(ctx, ca, leaf, opaque, use_jvm=False, after_restart=False):
+def accept(ctx, rows, ca, leaf, opaque, use_jvm=False, after_restart=False):
     order = ((tls, use_jvm), (get, opaque)) if use_jvm else ((get, opaque), (tls, use_jvm))
     if not after_restart:
-        errors = [probe(ctx, row, ca, leaf, arg) for row in site.CLIENTS for probe, arg in order]
+        errors = [probe(ctx, row, ca, leaf, arg) for row in rows for probe, arg in order]
         return all(error is None for error in errors)
-    for row in site.CLIENTS:
+    for row in rows:
         checks = [(probe, (row, ca, leaf, arg)) for probe, arg in order]
         if not await_startup(ctx, row["label"], checks):
             return False

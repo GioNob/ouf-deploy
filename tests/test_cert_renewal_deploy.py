@@ -21,7 +21,7 @@ class CertificateDeploymentTest(unittest.TestCase):
     def test_book_verifies_delivered_bytecode_and_profile_before_preflight(self):
         book = (ROOT / "ops/vps/seaweedfs-cert-renewal-install.sh").read_text(encoding="utf-8")
         checks = ('TlsProbe.class; do', 'verify_probe(code)', 'site.configure(CONFIG)',
-                  'site.inspect(site.CLIENTS[0])', '"$stage/code/main.py" --check')
+                  '"$stage/code/main.py" --check')
         offsets = [book.index(check) for check in checks]
         self.assertEqual(offsets, sorted(offsets))
         for compiler_input in ("compile_probe", "javac", "TlsProbe.java"):

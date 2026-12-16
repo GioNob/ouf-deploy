@@ -16,8 +16,8 @@ def fingerprint(data):
     return hashlib.sha256(base64.b64decode(b"".join(match[1].split()), validate=True)).hexdigest()
 
 
-def verify(ca, leaf):
-    ssl("CERT_CHAIN_VALIDITY", "verify", *NO_DEFAULT_CA, "-check_ss_sig",
+def verify(ca, leaf, expired=False):
+    ssl("CERT_CHAIN_VALIDITY", "verify", *NO_DEFAULT_CA, *(("-no_check_time",) if expired else ()), "-check_ss_sig",
         "-purpose", "sslserver", "-verify_hostname", site.HOST, "-CAfile", ca, leaf)
 
 
@@ -43,6 +43,7 @@ def prepare_pair(window, renew_ca):
     issuer = site.TARGETS["issuer.key"][0]
     ca = window / "ca.pem"
     key = window / "server.key"
+    days = site.LEAF_DAYS
     leaf = window / "server.pem"
     csr = window / "server.csr"
     ext = window / "leaf.ext"
@@ -63,16 +64,19 @@ def prepare_pair(window, renew_ca):
         lifetime(ca, site.CA_DAYS)
     else:
         ca.write_bytes(site.TARGETS["ca.pem"][0].read_bytes())
+        # The CA can be close to its end when a client was not available for its replacement.
+        days = min(days, (dates(ca.read_bytes())[1] - datetime.now(timezone.utc)).days)
+        need(days > 0, "CA_EXPIRED")
     check_key(ca, issuer)
     ssl("KEY_GENERATION", "genpkey", "-algorithm", "RSA", "-pkeyopt",
         "rsa_keygen_bits:2048", "-out", key)
     ssl("CSR_CREATION", "req", "-new", "-key", key, "-passin", "pass:", "-sha256", "-out", csr,
         "-config", config, "-subj", f"/CN={site.HOST}")
     ssl("LEAF_SIGNING", "x509", "-req", "-in", csr, "-CA", ca, "-CAkey", issuer,
-        "-passin", "pass:", "-days", str(site.LEAF_DAYS), "-sha256", "-extfile", ext, "-out", leaf)
+        "-passin", "pass:", "-days", str(days), "-sha256", "-extfile", ext, "-out", leaf)
     check_key(leaf, key)
     verify(ca, leaf)
-    lifetime(leaf, site.LEAF_DAYS)
+    lifetime(leaf, days)
     need(dates(leaf.read_bytes())[1] <= dates(ca.read_bytes())[1], "LEAF_OUTLIVES_CA")
     fields = ssl("LEAF_EXTENSIONS", "x509", "-in", leaf, "-noout", "-ext",
                  "subjectAltName,extendedKeyUsage").stdout.decode("ascii")

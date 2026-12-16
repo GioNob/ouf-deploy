@@ -4,6 +4,8 @@ Description=Check the SeaweedFS stage certificates daily
 [Timer]
 OnCalendar=daily
 Persistent=true
+# A reboot can interrupt a rotation: resume it without waiting for the next day.
+OnBootSec=5min
 Unit=ouf-seaweedfs-cert-renewal.service
 
 [Install]
