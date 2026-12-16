@@ -38,11 +38,10 @@ IDENTITA = {
 CHIAVI = ("delega", "titolare-onboarding", "titolare-proposte", "titolare-scoperta", "titolare-lettura-semantic",
           "titolare-ingestion", "titolare-udp", "operativa-gateway", "operativa-ingestion", "avvio-analisi",
           "legame-analisi")
-PASSWORD = ("pg-mcp", "pg-onboarding", "pg-semantic", "pg-ingestion", "pg-udp", "pg-iam", "iam-admin", "truststore",
-            "utente-titolare", "utente-revisore", "utente-admin")
+PASSWORD = ("pg-mcp", "pg-onboarding", "pg-semantic", "pg-ingestion", "pg-udp", "pg-iam", "iam-admin", "truststore")
 CLIENT = ("ouf-mcp-server", "ouf-onboarding", "ouf-authorization", "ouf-semantic", "ouf-ingestion", "ouf-udp",
           "ouf-api-gateway", "ouf-chatbot", "ouf-authorization-ths", "ouf-identita")
-UTENTI = ("titolare", "revisore", "admin")
+UTENTI = ("titolare", "revisore", "admin", "lettore")
 
 
 def _pem(chiave) -> bytes:
@@ -92,9 +91,20 @@ def _pki(banco: Banco) -> None:
         serialization.BestAvailableEncryption(password(banco, "truststore").encode())))
 
 
+def _persone(banco: Banco) -> None:
+    """Crea soggetto e password delle sole persone che mancano: un banco già acceso conserva le sue."""
+    percorso = banco.materiale / "soggetti.json"
+    noti = json.loads(percorso.read_text()) if percorso.exists() else {}
+    for nome in UTENTI:
+        if nome not in noti:
+            noti[nome] = str(uuid.uuid4())
+            (banco.materiale / "password" / f"utente-{nome}").write_text(secrets.token_urlsafe(24))
+    percorso.write_text(json.dumps(noti))
+
+
 def prepara(banco: Banco) -> None:
     if (banco.materiale / "completo").exists():
-        return
+        return _persone(banco)
     for cartella in ("chiavi", "password", "client"):
         (banco.materiale / cartella).mkdir(parents=True, exist_ok=True)
     for nome in CHIAVI:
@@ -108,7 +118,7 @@ def prepara(banco: Banco) -> None:
         (banco.materiale / "client" / nome).write_text(secrets.token_urlsafe(32))
     for nome, lunghezza in (("s3-accesso", 10), ("s3-segreto", 24)):
         (banco.materiale / "chiavi" / nome).write_text(secrets.token_hex(lunghezza))
-    (banco.materiale / "soggetti.json").write_text(json.dumps({u: str(uuid.uuid4()) for u in UTENTI}))
+    _persone(banco)
     _pki(banco)
     (banco.materiale / "completo").touch()
 

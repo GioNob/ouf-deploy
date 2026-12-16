@@ -13,7 +13,7 @@ from prova import Mcp
 
 # La consultazione ordinaria, come risponde con v2 spento (SemanticReadService.resolve).
 CAMPI = {"semantic_id", "revision_id", "artifact_type", "semantic_version", "lifecycle_status", "label", "description", "definition",
-         "canonical_uri", "publication_set_id", "publication_checksum", "dependencies", "dependencies_partial"}
+         "canonical_uri", "publication_set_id", "publication_checksum", "dependencies", "dependencies_partial", "rdf_snapshot"}
 DELL_INSIEME = {"publication_set_id", "publication_checksum"}
 
 mcp = Mcp(Persona("titolare"))
@@ -31,10 +31,19 @@ for nome, insieme in (("corrente", corrente), ("precedente", precedente)):
     bene, corpo = mcp.chiama("semantic.get", {"semanticId": riga["semantic_id"], "revisionId": riga["revision_id"],
                                               "publicationSetId": insieme})
     mancanti = sorted(CAMPI - corpo.keys()) if bene else []
+    if bene and not (corpo.get("rdf_snapshot") or {}).get("statements"):
+        mancanti.append("rdf_snapshot.statements")
     falliti += not bene or bool(mancanti)
     aperti[nome] = {k: v for k, v in corpo.items() if k in CAMPI - DELL_INSIEME} if bene else None
     print("ok     " if bene and not mancanti else "FALLITO", riga["semantic_id"], "dall'insieme", nome,
           f"mancano {mancanti}" if bene and mancanti else "" if bene else str(corpo)[:300])
+# Difetto 60: lo strumento è nel manifesto, ma il Gateway pretende uno scope che il manifesto non dichiara.
+lettore = Mcp(Persona("lettore"))
+visibile = "semantic.get" in {s["name"] for s in lettore.strumenti()}
+bene, corpo = lettore.chiama("semantic.get", {"semanticId": riga["semantic_id"], "revisionId": riga["revision_id"],
+                                              "publicationSetId": corrente})
+print("nota   ", "persona con il solo scope del manifesto: strumento", "visibile," if visibile else "non visibile,",
+      "lettura riuscita" if bene else f"lettura negata {corpo.get('reasonCode') if isinstance(corpo, dict) else corpo}")
 if None not in aperti.values():
     uguali = aperti["corrente"] == aperti["precedente"]
     falliti += not uguali

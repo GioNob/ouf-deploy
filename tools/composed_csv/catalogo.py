@@ -8,6 +8,8 @@ from __future__ import annotations
 import json
 import re
 
+import yaml
+
 from config import Banco
 
 AVVIO = [("authorization.policy.admin", "EXECUTE", "HUMAN"), ("authorization.bundle.read", "READ", "SERVICE")]
@@ -29,7 +31,10 @@ PERSONE = {
     "titolare": lambda c: c not in AMMINISTRAZIONE | REVISIONE,
     "revisore": lambda c: c not in AMMINISTRAZIONE,
     "admin": lambda c: c.startswith("authorization."),
+    "lettore": lambda c: c in {"ouf.semantic.search", "ouf.semantic.consultation.read"},
 }
+# Ha la capability ma solo lo scope del manifesto di MCP: mostra che cosa succede senza quello del Gateway (difetto 60).
+SOLO_MANIFESTO = {"lettore"}
 # Verbi usati dai titolari quando la capability compare solo come scope di una rotta.
 LETTURA = re.compile(r"(\.read|\.search|\.status|\.review)$")
 
@@ -58,6 +63,19 @@ def capability(banco: Banco, risorse: list) -> list[dict]:
             if scope != TRASPORTO and scope not in {v["descriptor"]["requiredScope"] for v in voci.values()}:
                 voci[scope] = _voce(scope, "READ" if LETTURA.search(scope) else "COMMAND", scope, [identita], "gateway")
     return list(voci.values())
+
+
+def scope_gateway(banco: Banco, voci: list) -> dict[str, list[str]]:
+    """Scope che il Gateway dichiara per una capability umana e il manifesto di MCP no, con le persone che la possiedono."""
+    noti, esito = scope(voci, "HUMAN"), {}
+    umane = {v["descriptor"]["capabilityId"] for v in voci if "HUMAN" in v["descriptor"]["allowedActors"]}
+    for percorso in sorted((banco.sorgente("gateway") / "ouf-config/capabilities").glob("*.yaml")):
+        documento = yaml.safe_load(percorso.read_text(encoding="utf-8"))
+        identificatore, dichiarato = documento["metadata"]["id"], documento["spec"]["scope"]
+        if identificatore in umane and dichiarato not in noti:
+            esito.setdefault(dichiarato, set()).update(
+                p for p, ammette in PERSONE.items() if ammette(identificatore) and p not in SOLO_MANIFESTO)
+    return {s: sorted(persone) for s, persone in esito.items()}
 
 
 def _scope_rotte(risorse: list) -> dict:
