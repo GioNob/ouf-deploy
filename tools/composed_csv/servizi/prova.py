@@ -185,7 +185,7 @@ def sessioni(modello="registro"):
     conserva("driver.json", json.dumps({
         "gateway": P["pubblica"], "caFile": "ca.pem", "bearerFile": "mcp", "reviewCookieFile": "revisore",
         "upload": {"pickerCookieFile": "caricamento"}, "model": modello,
-        "limits": {"requests": 400, "seconds": 1800, "timeout": 65, "responseBytes": 8388608, "csvBytes": 10485760,
+        "limits": {"requests": 400, "seconds": 3400, "timeout": 65, "responseBytes": 8388608, "csvBytes": 10485760,
                    "lineBytes": 262144}}, indent=1))
     print("sessioni aperte: titolare (MCP e caricamento), revisione dalla THS")
 

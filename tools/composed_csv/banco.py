@@ -286,7 +286,8 @@ def registri(banco: Banco, cartella: Path) -> int:
             # Anche nella forma ASCII di JSON, dove gli accenti diventano \\uXXXX.
             if n := sum(v in righe or json.dumps(v)[1:-1] in righe for v in valori):
                 usciti[f"{servizio}/{colonna}"] = n
-    muti = [s for s in ("mcp", "onboarding", "semantic", "ingestion", "udp", "gateway", "gateway-privato") if not lette.get(s)]
+    muti = [s for s in ("mcp", "onboarding", "semantic", "ingestion", "udp", "gateway", "gateway-privato")
+            if not lette.get(s, 0) + lette.get(s + "-tls", 0)]  # una delle due istanze può non avere lavoro
     print(json.dumps({"registri": {
         "dal": inizio, "righeLette": sum(lette.values()), "serviziSenzaRighe": muti, "valoriUsciti": usciti,
         "colonneNonGiudicabili": sorted(c for c, v in colonne.items() if not v),

@@ -363,14 +363,15 @@ def udp(banco: Banco) -> None:
                  "raw-retention-class": "OPERATIONAL", "raw-access-label": "RESTRICTED",
                  "s3": {"bucket": "lago", "endpoint": f"http://{banco.nome('oggetti')}:9000", "path-style": True}},
         "search": {"tenant-id": banco.parametri["tenant"], "issuer": banco.emittente, "audience": banco.parametri["udienza"],
-                   "workload": "ouf-mcp-server", "owner-key-file": f"{CHIAVI}/titolare-udp"}}}}, {
+                   "workload": "ouf-mcp-server", "owner-key-file": f"{CHIAVI}/titolare-udp"},
+        # Uguali nelle due istanze: la ricerca del chatbot entra da quella HTTP e deve vedere i lotti.
         "execution": {"enabled": True, "gateway-url": f"https://{banco.nome('interno')}:{P_PRIVATA}",
                       "token-file": f"{TOKEN}/udp/base",
                       "csv-token-directory": f"{TOKEN}/udp/csv",
                       "gateway-certificate-sha256": "sha256:" + impronta(banco, "gateway-privato")},
         "mapping-reader": "ouf-udp", "onboarding-workload": "ouf-onboarding", "authorization-workload": "ouf-authorization",
         "ingestion-workload": "ouf-ingestion", "deferred-visibility": {"enabled": True, "csv-local-key-enabled": banco.opzioni_csv},
-        "materialization-recovery": {"enabled": True}})
+        "materialization-recovery": {"enabled": True}}}}, {})
 
 
 def mcp(banco: Banco) -> None:
