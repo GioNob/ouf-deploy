@@ -322,7 +322,7 @@ class StrictServer:
                     state="COMPLETE" if self.chosen else "READY_FOR_DECISION", observationVersion=h(draft), revision=17, phase=draft["phase"], analysisId=BATCH, next=nxt)
 
     def build(self, p):
-        exact(p, "grain dataset reason fields " + ("groups" if "groups" in p else "key") +
+        exact(p, "grain reason fields " + ("groups" if "groups" in p else "key") +
               (" answer" if self.revision == 2 else ""))
         for spec in p["fields"].values():
             assert spec.keys() <= {"reason", "dependsOn"}
@@ -338,7 +338,7 @@ class StrictServer:
             leaves.append(dict(field=name, action="INCLUDE", reason=p["fields"].get(name, {}).get("reason", "published"), verdict="FIT",
                                target=dict(role=role, propertyIri=f"urn:fixture:f{i}"),
                                dependsOn=p["fields"].get(name, {}).get("dependsOn", [])))
-        plan = dict(roots=dict(dataset=p["dataset"], record=self.class_ref), grain=p["grain"],
+        plan = dict(roots=dict(dataset="http://www.w3.org/ns/dcat#Dataset", record=self.class_ref), grain=p["grain"],
                     groups=groups, leaves=leaves, nodes=[], valueMaps=[])
         if self.revision == 2:
             fields, recheck = impact(self.header, self.notes, self.cards[0]["rowModel"]["plan"], plan)

@@ -12,6 +12,8 @@ from .common import digest, fingerprint, require, sha, uuid
 WHITESPACE = ("\t\n\v\f\r \x85\xa0\u1680\u2028\u2029\u202f\u205f\u3000"
               + "".join(map(chr, range(0x2000, 0x200b))))
 
+# Costante del contratto: la scrive MCP, il chatbot non la propone.
+DATASET_CLASS = "http://www.w3.org/ns/dcat#Dataset"
 
 CHECKS = (
     ("profilo e proposta", "verifica R1"),
@@ -163,7 +165,7 @@ def inspect_card(card, raw, asset, unit, station, challenge, proposal, items, ow
     require(rules and all(r["status"] == "PASS" for r in rules)
             and any(r.get("owner") == "SEMANTIC" for r in rules), "verifica Semantic non positiva")
     require([leaf["field"] for leaf in plan["leaves"]] == [i["name"] for i in items] == header
-            and plan["grain"] == proposal["grain"] and plan["roots"]["dataset"] == proposal["dataset"],
+            and plan["grain"] == proposal["grain"] and plan["roots"]["dataset"] == DATASET_CLASS,
             "copertura o interpretazione discordante")
     keys = [g["key"] for g in plan["groups"] if g["action"] == "INCLUDE"]
     if "key" in proposal:

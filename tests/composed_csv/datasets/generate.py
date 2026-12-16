@@ -67,8 +67,7 @@ def choices(domain, edge, layout):
     """Esempio sostituibile, senza identificatori di sessione o pubblicazione."""
     yield {"event": "class", "select": "only", "reason": f"La riga descrive un {GRAINS[domain]}."}
     for revision in (1, 2):
-        plan = {"dataset": "http://www.w3.org/ns/dcat#Dataset",
-                "grain": "Una riga identifica un " + GRAINS[domain],
+        plan = {"grain": "Una riga identifica un " + GRAINS[domain],
                 "reason": "Il codice distingue la sede nel lotto."}
         if domain == "A":
             compound = revision == 1 and not edge
