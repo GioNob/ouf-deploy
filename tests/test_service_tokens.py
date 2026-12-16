@@ -9,6 +9,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import MagicMock, patch
 from urllib.parse import parse_qs
@@ -22,8 +23,7 @@ NOW = 1_800_000_000
 
 def inputs():
     export = json.loads(EXAMPLE.read_bytes())
-    site = dict(tokenEndpoint="https://iam.invalid/token", issuer="fixture", audience="csv",
-                intervalSeconds=60, roles={})
+    site = dict(tokenEndpoint="https://iam.invalid/token", intervalSeconds=60, roles={})
     for role in export["credentials"]:
         site["roles"][role] = dict(gid=2001, secretFile="/private/" + role)
     return export, site
@@ -33,7 +33,7 @@ def jwt(client, requested, **changes):
     def part(obj):
         return base64.urlsafe_b64encode(json.dumps(obj).encode()).decode().rstrip("=")
 
-    data = dict(iss="fixture", aud=["csv"], exp=NOW + 120, scope=requested, azp=client)
+    data = dict(iss="https://<issuer>/realm", aud=["fixture-audience"], exp=NOW + 120, scope=requested, azp=client)
     data.update(changes)
     return part({"alg": "RS256"}) + "." + part(data) + ".Zml4dHVyZQ"
 
@@ -68,6 +68,8 @@ class ConfigTest(unittest.TestCase):
         config = json.loads(result.stdout)
         self.assertEqual(set(config["roles"]), set(export["credentials"]))
         for role, account in export["credentials"].items():
+            self.assertEqual({k: config[k] for k in ("issuer", "audience")},
+                             {k: export["identities"][role][k] for k in ("issuer", "audience")})
             item = config["roles"][role]
             self.assertEqual(item["scopes"], [t["scope"] for t in account["tokens"]])
             self.assertEqual(item["client"], account["client"])
@@ -76,7 +78,7 @@ class ConfigTest(unittest.TestCase):
             self.assertEqual(item["directory"], mount["source"])
 
     def test_refuse_mismatch(self):
-        for problem in ("gid", "file", "endpoint", "mount", "extra"):
+        for problem in ("gid", "file", "endpoint", "mount", "extra", "issuer", "identity"):
             export, site = inputs()
             if problem == "gid":
                 site["roles"]["udp"]["gid"] += 1
@@ -88,6 +90,10 @@ class ConfigTest(unittest.TestCase):
                 export["directories"]["udp"][0]["mode"] = "rw"
             if problem == "extra":
                 site["roles"]["udp"]["client_secret"] = "forbidden"
+            if problem == "issuer":
+                site["issuer"] = "https://altro.invalid"
+            if problem == "identity":
+                export["identities"]["udp"]["audience"] = "altra"
             with self.subTest(problem=problem), self.assertRaises(st.Failure):
                 st.configure(export, site)
 
@@ -121,8 +127,21 @@ class TransportTest(unittest.TestCase):
         self.assertEqual(self.https.call_count, 3)
         self.assertEqual(self.sleep.call_count, 2)
 
+    @unittest.skipUnless(hasattr(st.signal, "setitimer"), "requires POSIX timers")
+    def test_slow_response_cannot_hold_the_round(self):
+        import time
+        real = time.monotonic()
+        wait = threading.Event().wait  # Not the patched sleep.
+        self.enterContext(patch.object(st, "request", side_effect=lambda *_: wait(30)))
+        limit = st.deadline
+        self.enterContext(patch.object(st, "deadline", lambda: limit(0.05)))
+        with self.assertRaisesRegex(st.Failure, "tentativi_esauriti"):
+            self.obtain()
+        self.assertLess(time.monotonic() - real, 5)
+        self.assertEqual(st.signal.getitimer(st.signal.ITIMER_REAL)[0], 0)
+
     def test_permanent_failures_never_retried(self):
-        for status in (301, 302, 307, 308, 400, 401, 403):
+        for status in (301, 302, 307, 308, 400, 401, 403, 501, 505):
             self.https.reset_mock()
             with self.subTest(status=status), self.assertRaisesRegex(st.Failure, str(status)):
                 self.obtain(response(status))
@@ -191,7 +210,7 @@ class TransportTest(unittest.TestCase):
         self.assertEqual([call.args[1] for call in publish.call_args_list], [b, c])
 
     def test_client_id_and_duration(self):
-        data = {"client_id": "client", "iss": "fixture", "aud": "csv", "exp": NOW + 100,
+        data = {"client_id": "client", "iss": self.config["issuer"], "aud": self.config["audience"], "exp": NOW + 100,
                 "iat": NOW - 20, "scope": "read"}
         st.check_token(data, self.config, "client", "read", 100, False)
         data["iat"] += 1

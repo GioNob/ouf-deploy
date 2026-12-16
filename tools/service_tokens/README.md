@@ -4,14 +4,12 @@ Python 3.11+ con sola libreria standard. `configura` legge l'export CSV v2 **gi�
 
 ## Parametri del sito
 
-Sostituire tutti i segnaposto. Intervallo e GID sono interi JSON. Omettere `caFile` per usare le CA di sistema, altrimenti indicare il bundle PEM. Allineare issuer e audience alle identità verificate nell'export.
+Sostituire tutti i segnaposto. Intervallo e GID sono interi JSON. Omettere `caFile` per usare le CA di sistema, altrimenti indicare il bundle PEM. Issuer e audience vengono dalle identità verificate nell'export e non vanno indicati qui.
 
 ```json
 {
   "tokenEndpoint": "https://<host>/<percorso-token>",
   "caFile": "/<custodia>/<ca.pem>",
-  "issuer": "<issuer>",
-  "audience": "<audience>",
   "intervalSeconds": 60,
   "roles": {
     "onboarding":    {"secretFile": "/<custodia>/<segreto-o>", "gid": 2001},
@@ -33,7 +31,7 @@ python3 -I -B service_tokens.py verifica --config "$CONFIG"
 
 Usare un nuovo file privato per la generazione. Solo dopo l'esito zero, a rinnovo fermo, collocarlo nel percorso stabile `$CONFIG` di root. Eseguire i due comandi operativi come root. Il rinnovo blocca con `flock` la configurazione per tutto il giro e ogni directory durante l'aggiornamento. Rimuove solo temporanei regolari di root a link singolo col nome riservato `.ouf-csv-<32 cifre hex>.tmp`. Pubblica con `fsync`, sostituzione atomica e sincronizzazione della directory. Se quest'ultima fallisce, `pubblicato_durabilita_incerta` indica che la sostituzione è già avvenuta.
 
-IAM deve supportare `client_credentials` con `client_secret_basic` su HTTPS senza redirect. Limite di risposta 64 KiB, timeout socket 5 s, tre tentativi al massimo per guasti transitori, attese 1 e 2 s. Il JWT deve avere issuer e client esatti, audience attesa, scadenza valida, solo lo scope richiesto e nessun `source_id`. Anche `openid`, `profile` o `email` aggiuntivi causano il rifiuto. La firma resta al consumatore.
+IAM deve supportare `client_credentials` con `client_secret_basic` su HTTPS senza redirect. Limite di risposta 64 KiB, timeout socket 5 s, 10 s per l'intera richiesta, tre tentativi al massimo per guasti transitori (rete, 429, 500, 502, 503, 504), attese 1 e 2 s. Il JWT deve avere issuer e client esatti, audience attesa, scadenza valida, solo lo scope richiesto e nessun `source_id`. Anche `openid`, `profile` o `email` aggiuntivi causano il rifiuto. La firma resta al consumatore.
 
 `verifica` legge solo configurazione e token, senza rete o scritture. Una riga JSON per coppia indica presenza, secondi residui e corrispondenza dello scope. `null` indica un dato non determinabile. Entrambi i comandi operativi escono con errore se fallisce anche una sola coppia.
 

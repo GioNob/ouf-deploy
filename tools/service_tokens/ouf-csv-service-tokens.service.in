@@ -9,7 +9,8 @@ User=root
 ExecStart=@PYTHON3@ -I -B @PROGRAM@ rinnova --config @CONFIG@
 UMask=0077
 ProtectSystem=strict
-ReadWritePaths=@ONBOARDING_SOURCE@ @AUTHORIZATION_SOURCE@ @INGESTION_SOURCE@ @UDP_SOURCE@
+# The dash leaves a missing directory to the program, which still renews the other roles.
+ReadWritePaths=-@ONBOARDING_SOURCE@ -@AUTHORIZATION_SOURCE@ -@INGESTION_SOURCE@ -@UDP_SOURCE@
 NoNewPrivileges=yes
 CapabilityBoundingSet=CAP_CHOWN
 ProtectHome=yes

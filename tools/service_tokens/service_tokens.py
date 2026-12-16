@@ -10,6 +10,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import secrets
+import signal
 import socket
 import ssl
 import stat
@@ -82,7 +83,10 @@ def validate(config):
 
 def configure(export, site):
     require(set(site["roles"]) == set(export["credentials"]))
-    result = dict(site, roles={})
+    identities = [export["identities"][role] for role in site["roles"]]
+    for key in ("issuer", "audience"):
+        require(key not in site and len({i[key] for i in identities}) == 1)
+    result = dict(site, roles={}, issuer=identities[0]["issuer"], audience=identities[0]["audience"])
     for role, account in export["credentials"].items():
         params = site["roles"][role]
         require(set(params) == {"secretFile", "gid"})
@@ -135,6 +139,25 @@ class Transient(Exception):
     pass
 
 
+@contextlib.contextmanager
+def deadline(seconds=10):
+    """Bound the whole request. A socket timeout restarts at every received byte."""
+    if not hasattr(signal, "setitimer"):  # Offline tests on Windows only. runtime() requires Linux.
+        yield
+        return
+
+    def expired(*_):
+        raise TimeoutError
+
+    previous = signal.signal(signal.SIGALRM, expired)
+    signal.setitimer(signal.ITIMER_REAL, seconds)
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+
+
 def request(endpoint, context, client, secret, scope):
     url = urlsplit(endpoint)
     auth = quote_plus(client) + ":" + quote_plus(secret)
@@ -147,7 +170,7 @@ def request(endpoint, context, client, secret, scope):
         conn.request("POST", url.path or "/", body, headers)
         with conn.getresponse() as response:
             status = response.status
-            if status == 429 or 500 <= status <= 599:
+            if status in (429, 500, 502, 503, 504):
                 raise Transient
             require(status == 200, "http_" + str(status))
             raw = response.read(LIMIT + 1)
@@ -158,7 +181,8 @@ def request(endpoint, context, client, secret, scope):
 def obtain(endpoint, context, client, secret, scope):
     for delay in (1, 2, None):
         try:
-            return request(endpoint, context, client, secret, scope)
+            with deadline():
+                return request(endpoint, context, client, secret, scope)
         except ssl.SSLError:
             raise Failure("errore_tls") from None
         except (Transient, ConnectionError, TimeoutError, http.client.IncompleteRead):
