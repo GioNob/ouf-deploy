@@ -601,6 +601,76 @@ class DiscoveryMaterials(unittest.TestCase):
         with patch.object(drain, "check_java_keys", swap), self.assertRaisesRegex(drain.Held, drain.MATERIALS):
             self.materials()
 
+    def test_b_all_argfiles_and_tree_checked_before_first_read(self):
+        for path in ("/one/leaf", "/two/nested/binding"):
+            env = [*self.config["Env"], "OUF_SEM_ROW_MODEL_ENABLED=true",
+                   "OUF_SEM_ROW_MODEL_CSV_KEY_FILE=" + path, "JAVA_TOOL_OPTIONS=@/one/leaf"]
+            for observe in (self.materials, lambda: drain.configuration_frame(self.config, self.mounts, self.image)):
+                with (self.subTest(path=path, observe=observe), patch.dict(self.config, Env=env),
+                      patch.object(drain, "check_java_keys") as java, patch.object(drain, "read_material") as read):
+                    with self.assertRaisesRegex(drain.Held, drain.MATERIALS):
+                        observe()
+                    java.assert_not_called()
+                    read.assert_not_called()
+
+    def test_b_credential_on_source_bind_protected_before_source_calculation(self):
+        model = self.plan["rowModel"]
+        extra = dict(env={"OUF_SEM_ROW_MODEL_CLIENT_SECRET_FILE": "/three"}, mounts=[])
+        model.update(origin=60, roles=drain.STEP_B, additions=extra, sourceImage=self.image)
+        model["discoveryDrain"].update(sourceMaterialsSha256=self.before, sourceDigest="a"*64)
+        ci = dict(imageId=self.image, pullRequest=88, sourceCommit="2f3c3a8187feb2ef8684a9899316082d991caef0")
+        request = dict(self.config, HostConfig={}, Env=[*self.config["Env"], "OUF_SEM_ROW_MODEL_CLIENT_SECRET_FILE=/three"])
+        self.plan.update(template=dict(self.doc, HostConfig={}), request=request, successorImage=dict(ci=ci))
+        site = dict(socket="fixture", semanticT2Base=dict(releases={"60": dict(site=dict(path="site"))}))
+        with (patch.object(drain, "check_java_keys") as java, patch.object(drain, "read_material") as read,
+              patch.object(drain, "calculate") as calculate):
+            with self.assertRaisesRegex(drain.Held, drain.MATERIALS):
+                drain.reviewed_calculations(site, self.plan)
+            with patch.dict(extra, env={}), patch.dict(self.config, Env=[*self.config["Env"], "SITE_SECRET_FILE=/three"]):
+                with self.assertRaisesRegex(drain.Held, drain.MATERIALS):
+                    drain.verify_materials(self.plan, "source", self.doc, "cid")
+            java.assert_not_called()
+            read.assert_not_called()
+            calculate.assert_not_called()
+
+    def test_b_checks_distinct_mounts_and_opaque_key_before_create(self):
+        key = self.host / "new"
+        key.write_bytes(b"synthetic")
+        mount = dict(source=str(key), target="/extra/key", readOnly=True)
+        env = {"OUF_SEM_ROW_MODEL_CSV_KEY_FILE": mount["target"]}
+        cfg = dict(self.config, Env=[*self.config["Env"], "OUF_SEM_ROW_MODEL_CSV_KEY_FILE=/extra/key"])
+        extra = dict(env=env, mounts=[mount])
+        template = dict(self.doc, HostConfig={})
+        host, mounts = drain.row_mounts(template, extra, drain.need)
+        read = drain.read_material
+        def guarded(path, *args, **kwargs):
+            self.assertNotEqual(path, key)
+            return read(path, *args, **kwargs)
+        self.enterContext(patch.object(drain, "read_material", guarded))
+        inputs = drain.material_frame(cfg, mounts, self.image, self.pin, pending=set())
+        mount["sha256"] = inputs["contents"][mount["target"]]
+        model = self.plan["rowModel"]
+        model.update(origin=60, roles=drain.STEP_B, additions=extra, sourceImage=self.image)
+        model["discoveryDrain"].update(sourceMaterialsSha256=self.before, sourceDigest="a"*64,
+            targetMaterialsSha256=drain.digest(inputs), targetDigest="b"*64)
+        ci = dict(imageId=self.image, pullRequest=88, sourceCommit="2f3c3a8187feb2ef8684a9899316082d991caef0")
+        self.plan.update(template=template, request=dict(cfg, HostConfig=host), successorImage=dict(ci=ci))
+        site = dict(socket="fixture", semanticT2Base=dict(releases={"60": dict(site=dict(path="site"))}))
+        with patch.object(drain, "row_bytes", return_value=b"harness"), patch.object(
+                drain, "calculate", side_effect=["a"*64, "b"*64]) as java:
+            self.plan["discoveryCalculations"] = drain.reviewed_calculations(site, self.plan)
+            self.assertEqual([call.args[4] for call in java.call_args_list], [self.mounts, mounts])
+        replace(key, b"rotated")
+        drain.verify_target_materials(self.plan)
+        for ambiguous in ("OTHER=/extra/key", "CONFIG=file:relative"):
+            with patch.dict(cfg, Env=cfg["Env"] + [ambiguous]), self.assertRaises(drain.Held):
+                drain.material_frame(cfg, mounts, self.image, self.pin)
+        with patch.dict(mount, sha256="d"*64), self.assertRaises(drain.Held):
+            drain.verify_target_materials(self.plan)
+        key.unlink()
+        with self.assertRaises(drain.Held):
+            drain.verify_target_materials(self.plan)
+
     def test_rotation_during_reviewed_calculations_and_prior_policy_rejection(self):
         source = dict(self.config, Image="sha256:" + "2"*64)
         prior = drain.materials(source, self.mounts, source["Image"], self.pin)

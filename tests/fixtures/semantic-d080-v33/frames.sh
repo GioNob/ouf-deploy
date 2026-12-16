@@ -23,6 +23,21 @@ d080_diagnose() {
 trap 'd080_diagnose "$LINENO" "$BASH_COMMAND"' ERR
 step="$D080_PREDECESSOR_PR"
 urgent="${D080_URGENT:-false}"
+base_id="$new_id"
+base_sql="$tmp/new-sql"
+forward_b=48
+return_b=49
+changing=false
+if [[ "$step" == pair ]]; then
+  changing=true
+  step=88b
+  forward_b=47
+  return_b=48
+  base_sql="$tmp/base-sql"
+  mkdir "$base_sql"
+  base_id="$(python3 "$here/images.py" "$root/target/baseline" "$base_sql" candidate)"
+  [[ "$base_id" != "$new_id" && "$base_id" != "$old_id" ]]
+fi
 [[ "$step" == 88a || ( "$step" == 88b && "$urgent" == false ) ]]
 [[ "$D080_DRAIN_SECONDS" =~ ^[1-9][0-9]{0,8}$ ]]
 [[ "$D080_TEST_TIMEOUT_SECONDS" =~ ^[1-9][0-9]{0,8}$ ]]
@@ -44,8 +59,9 @@ stop_app() {
   stopped "$1"
 }
 control() {
-  local name="$1" worker="$2"
-  [[ "$(docker inspect --format '{{.Image}}' "$name")" == "$new_id" ]]
+  local name="$1" worker="$2" expected="$base_id"
+  if [[ "$name" == "$db-mirror" ]]; then expected="$new_id"; fi
+  [[ "$(docker inspect --format '{{.Image}}' "$name")" == "$expected" ]]
   docker inspect --format '{{json .Config.Env}}' "$name" |
     jq -e --arg expected "OUF_DISCOVERY_WORKER_ENABLED=$worker" \
       'map(select(startswith("OUF_DISCOVERY_WORKER_ENABLED="))) == [$expected]' >/dev/null
@@ -207,7 +223,7 @@ transition() {
   local role="$1" g="$2" out="$3" incoming="$4" seconds="$D080_DRAIN_SECONDS"
   local origin=candidate control_id first_sql second_sql calculation
   if [[ "$role" == 46 ]]; then origin="$seed"; fi
-  if [[ "$role" == 48 ]]; then origin=baseline; fi
+  if [[ "$role" == "$forward_b" ]]; then origin=baseline; fi
   local failed=false initial first second target source cid deadline job before events proof=ordinary after=null
   cid="$(docker inspect --format '{{.Id}}' "$out")"
   initial="$(read_frame ACTIVE false)"
@@ -224,7 +240,7 @@ transition() {
   [[ "$(db_identity)" == "$database" ]]
   if [[ "$role" != 46 ]]; then
     local previous_role=46
-    if [[ "$role" == 49 ]]; then previous_role=48; fi
+    if [[ "$role" == "$return_b" ]]; then previous_role="$forward_b"; fi
     [[ "$source" == "$(jq -r .target "$trace/$previous_role.json")" ]]
     pending_retry
   fi
@@ -265,6 +281,23 @@ transition() {
   quiet
   scenario freeze "$origin"
   stop_app "$out"
+  if [[ "$changing" == true && "$role" == "$forward_b" ]]; then
+    observe baseline "$db-off" "$new_history"
+    # migrate compiles its helper in place. Keep the measured B mounts immutable.
+    mkdir "$tmp/target-sql"
+    cp -R "$tmp/new-sql/sql" "$tmp/new-sql/lib" "$tmp/target-sql/"
+    migrate "$tmp/target-sql" "$new_id"
+    new_history="$(history)"
+    checkpoint migrate-target "" "$new_history"
+  elif [[ "$changing" == true && "$role" == "$return_b" ]]; then
+    case "$D080_MATERIALS" in
+      missing) mv "$switch_dir" "$tmp/unavailable" ;;
+      corrupt) printf '%s' broken > "$switch_dir/mirror/manifest.json"
+               [[ "$(sha256sum "$switch_dir/mirror/manifest.json" | cut -d' ' -f1)" != "$mirror_pin" ]] ;;
+      *) exit 1 ;;
+    esac
+    printf '%s\n' "$D080_MATERIALS" > "$trace/materials"
+  fi
   control "$incoming" false
   control_id="$(docker inspect --format '{{.Id}}' "$incoming")"
   [[ "$control_id" != "$cid" ]]
@@ -282,10 +315,10 @@ transition() {
     '.deadline == $deadline and $first.deadline == $deadline and
       $first.configurationDigest == $initial.configurationDigest' <<<"$second" >/dev/null
   target="$(jq -er .configurationDigest <<<"$second")"
-  if [[ "$role" == 47 ]]; then target=LEGACY; fi
-  if [[ "$role" == 46 || "$role" == 47 ]]; then
+  if [[ "$role" == 47 && "$step" == 88a ]]; then target=LEGACY; fi
+  if [[ "$role" == 46 || "$step" == 88a ]]; then
     [[ "$(jq -r .configurationDigest <<<"$second")" == "$(jq -r .configurationDigest <<<"$first")" ]]
-  elif [[ "$role" == 49 ]]; then
+  elif [[ "$role" == "$return_b" ]]; then
     [[ "$target" == "$(jq -r .target "$trace/46.json")" ]]
   else
     [[ "$target" != "$source" ]]
@@ -342,39 +375,32 @@ control_channels=(-e OUF_SEM_DB_URL=jdbc:postgresql://127.0.0.1:5432/semantic -e
   -e JDK_JAVA_OPTIONS=@/run/launch.args
   -v "$tmp/fixture/application.properties:/app/application.properties:ro")
 printf '%s\n' 'ouf.semantic.discovery-worker.frame-id=${SITE_FRAME:${OTHER_FRAME:}}' > "$tmp/application-prod.properties"
-create_app "$db-control" "$new_id" "${common[@]}" "${off[@]}" -e OUF_DISCOVERY_WORKER_ENABLED=false \
+create_app "$db-control" "$base_id" "${common[@]}" "${off[@]}" -e OUF_DISCOVERY_WORKER_ENABLED=false \
   -e SITE_FRAME=ci-88-off -e SPRING_PROFILES_ACTIVE=prod -v "$tmp/control.args:/run/launch.args:ro" \
   -v "$tmp/application-prod.properties:/app/application-prod.properties:ro"
-create_app "$db-poller" "$new_id" "${off_frame[@]}" "${worker[@]}"
+create_app "$db-poller" "$base_id" "${off_frame[@]}" "${worker[@]}"
 seed=baseline
 if [[ "$step" == 88b ]]; then
   seed=seed
   source "$here/row-model.sh"
-  create_app "$db-off" "$new_id" "${off_frame[@]}" "${worker[@]}"
-  # B projects the six switches from a real, stopped origin. Supply the
-  # remote callback bindings needed by the enabled model in the active profile.
-  cp "$tmp/control.args" "$tmp/mirror.args"
-  printf '%s\n' '-Douf.semantic.discovery-worker.frame-id=${SITE_FRAME:fallback}' >> "$tmp/mirror.args"
-  cat > "$tmp/application-mirror.properties" <<EOF
-ouf.semantic.row-model.remote.tenant=tenant-a
-ouf.semantic.row-model.remote.onboarding-client=onboarding-fixture
-ouf.semantic.row-model.remote.release-file=/switch/release
-ouf.semantic.row-model.remote.catalog-file=/switch/catalog
-ouf.semantic.row-model.remote.attest-uri=$callback/attest
-ouf.semantic.row-model.remote.invalidate-uri=$callback/catalog-changed
-ouf.semantic.row-model.remote.token-endpoint=$endpoint/token
-ouf.semantic.row-model.remote.client-id=semantic-ci
-ouf.semantic.row-model.remote.client-secret-file=/fixture/provider
-EOF
-  mirror_control=("${common[@]}" -e SITE_FRAME=ci-88-on -e SPRING_PROFILES_ACTIVE=mirror
-    -v "$tmp/mirror.args:/run/launch.args:ro"
-    -v "$tmp/application-mirror.properties:/app/application-mirror.properties:ro"
-    -e OUF_DISCOVERY_WORKER_ENABLED=false -v "$switch_dir:/switch:ro"
-    -e OUF_ONTOPIA_SNAPSHOT_DIRECTORY=/switch/mirror -e OUF_ONTOPIA_MANIFEST_SHA256="$mirror_pin")
-  create_app "$db-mirror-origin" "$new_id" "${mirror_control[@]}" "${off[@]}"
-  # digest.py creates the mirror via the Engine, preserving the origin's ENV order.
-  create_app "$candidate" "$new_id" "${common[@]}" -e OUF_DISCOVERY_WORKER_FRAME_ID=ci-88-on \
-    "${worker[@]}" "${row_args[@]}"
+  # Both origins have the same baseline channels. The JVM trusts the lab
+  # issuer before B, without reserving the optional B client argfile on A.
+  java_home="$(docker image inspect "$base_id" | jq -er '.[0].Config.Env[] | select(startswith("JAVA_HOME=")) | split("=")[1]')"
+  [[ "$java_home" == /* ]]
+  "$keytool" -importcert -noprompt -alias fixture -storetype JKS -storepass fixture-only \
+    -file "$tmp/private/tls.crt" -keystore "$tmp/jssecacerts" >/dev/null
+  printf '%s\n' '-Djavax.net.ssl.keyStore=/switch/sender.p12' \
+    '-Djavax.net.ssl.keyStorePassword=fixture-only' > "$switch_dir/client.args"
+  mkdir "$tmp/base-tree"
+  "$JAVA_HOME_21_X64/bin/java" "$here/FixtureTree.java" "$tmp/fixture/application.properties" "$tmp/base-tree"
+  cp "$tmp/tree/OUF_SEM_DB_PASSWORD" "$tmp/base-tree/"
+  control_channels=(-e OUF_SEM_DB_URL=jdbc:postgresql://127.0.0.1:5432/semantic -e OUF_SEM_DB_USER=semantic
+    -e SPRING_CONFIG_IMPORT=configtree:/run/tree/ -v "$tmp/base-tree:/run/tree:ro"
+    -v "$tmp/jssecacerts:$java_home/lib/security/jssecacerts:ro")
+  # create_app selects the control channels by name in the upstream fixture.
+  create_app "$db-mirror-origin" "$base_id" "${off_frame[@]}" "${worker[@]}"
+  docker rename "$db-mirror-origin" "$db-off"
+  create_app "$db-mirror-origin" "$base_id" "${off_frame[@]}" -e OUF_DISCOVERY_WORKER_ENABLED=false
 else
   create_app "$candidate" "$new_id" "${off_frame[@]}" "${worker[@]}"
 fi
@@ -402,9 +428,21 @@ digest_frame() {
   sudo -n env PYTHONPATH="$digest_path" \
     python3 -B "$here/digest.py" "$digest_endpoint" "$@"
 }
-digest_frame "$db-control" "$new_id" "$jar" "$old_id" > "$tmp/$db-control.digest"
+base_jar="$jar"
+if [[ "$changing" == true ]]; then
+  mkdir "$tmp/base-digest"
+  "$JAVA_HOME_21_X64/bin/javac" --release 21 -proc:none -parameters -g:none \
+    -cp "$base_sql/classes:$base_sql/lib/*" -d "$tmp/base-digest" "$D144_SOURCE"
+  base_jar="$tmp/source-discovery-digest.jar"
+  "$JAVA_HOME_21_X64/bin/jar" --create --no-manifest --date=2026-01-01T00:00:00Z \
+    --file "$base_jar" -C "$tmp/base-digest" .
+  chmod 0644 "$base_jar"
+  cp "$base_jar" "$D144_SOURCE_JAR"
+fi
+digest_frame "$db-control" "$base_id" "$base_jar" "$old_id" > "$tmp/$db-control.digest"
 if [[ "$step" == 88b ]]; then
-  digest_frame "$db-mirror" "$new_id" "$jar" "$db-mirror-origin" "$mirror_pin" > "$tmp/$db-mirror.digest"
+  digest_frame "$db-mirror" "$new_id" "$jar" "$db-mirror-origin" "$db-off" "$candidate" \
+    "$switch_dir" "$classes" "$endpoint" "$mirror_pin" > "$tmp/$db-mirror.digest"
 fi
 
 migrate "$tmp/old-sql" "$old_id"
@@ -416,16 +454,16 @@ stop_app "$previous"
 observe "$seed" "$previous" "$old_history"
 # Only the exhausted V28 pause remains. V33 bootstraps LEGACY for this case.
 [[ "$(sql "select count(*) from ouf_sem.discovery_request where state in ('PENDING','RUNNING')")" == 1 ]]
-migrate "$tmp/new-sql" "$new_id"
+migrate "$base_sql" "$base_id"
 new_history="$(history)"
 [[ "$new_history" == "$old_history"* && "$(tail -1 <<<"$new_history")" == 33:V33__discovery_frame.sql:*:true ]]
 checkpoint migrate-v33 "" "$new_history"
 control "$db-control" false
 transition 46 0 "$db-control" "$db-control"
 if [[ "$step" == 88b ]]; then
-  exercise "$db-off" "$new_id" baseline 33
-  transition 48 1 "$db-off" "$db-mirror"
-  observe baseline "$db-off" "$new_history"
+  exercise "$db-off" "$base_id" baseline 33
+  transition "$forward_b" 1 "$db-off" "$db-mirror"
+  if [[ "$changing" == false ]]; then observe baseline "$db-off" "$new_history"; fi
 fi
 exercise "$candidate" "$new_id" candidate 33
 retry_after_request="$(docker exec "$fixture" node -p "require('/state/retry-after.json').requestId")"
@@ -434,10 +472,15 @@ incident="$(exhausted_retry_after)"
 [[ -n "$incident" ]]
 if [[ "$step" == 88b ]]; then
   wait_for_one "select count(*) from ouf_sem.row_model_catalog_outbox where epoch=1 and state='BASELINE'"
-  docker exec "$candidate" java "${writer[@]}"
+  # The auxiliary writer expects the DB password in its process environment.
+  docker exec "$candidate" /bin/sh -ec '
+    OUF_SEM_DB_PASSWORD="$(cat /run/tree/OUF_SEM_DB_PASSWORD)"
+    export OUF_SEM_DB_PASSWORD
+    exec java "$@"
+  ' sh "${writer[@]}"
   publish_catalog 2
   wait_for_one "select count(*) from ouf_sem.row_model_catalog_outbox where epoch=2 and state='READY' and attempts>0"
-  transition 49 2 "$candidate" "$db-control"
+  transition "$return_b" 2 "$candidate" "$db-control"
   wait_for_one "select count(*) from ouf_sem.row_model_catalog_outbox where epoch=2 and state='READY' and next_at<=now()"
 else
   transition 47 1 "$candidate" "$db-control"
@@ -447,7 +490,9 @@ fi
 observe candidate "$candidate" "$new_history"
 snapshot_frame_jobs > "$trace/candidate.jobs.json"
 if [[ "$step" == 88b ]]; then
-  exercise "$db-off" "$new_id" return 33
+  # Leave the B material unavailable for the entire restart of the retained CID.
+  if [[ "$changing" == false ]]; then mv "$switch_dir" "$tmp/unavailable"; fi
+  exercise "$db-off" "$base_id" return 33
   sleep 11
   stop_app "$db-off"
   observe return "$db-off" "$new_history"

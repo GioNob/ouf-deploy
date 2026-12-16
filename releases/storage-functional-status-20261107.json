@@ -1,10 +1,62 @@
 {
   "schema": "ouf.storage-functional-status.v1",
+  "csvV2DeployTask153": {
+    "dateLocal": "2026-12-16",
+    "document": "docs/OUF_CSV_V2_CONFIG.md",
+    "profile": "profiles/row-model/csv-v2.json",
+    "verification": "OFFLINE_ONLY",
+    "decisions": ["D-148", "D-149", "D-150", "D-151", "D-152"],
+    "pending": [],
+    "activation": "VALIDATED_SITE_PROFILE_REQUIRED",
+    "forwardPhases": ["activate", "direct"],
+    "siteChanged": false,
+    "automaticThsGrant": false,
+    "functionalE2EProven": false
+  },
+  "semanticPairTask137": {
+    "dateLocal": "2026-12-16",
+    "status": "OFFLINE_SOURCE_INVENTORIES_ONLY",
+    "profile": "config/semantic-d080/pair.json",
+    "procedure": "docs/OUF_SEMANTIC_PAIR_47_48.md",
+    "source": {"pullRequest": 88, "sqlCount": 33},
+    "target": {"pullRequest": 92, "sqlCount": 38},
+    "verification": "SYNTHETIC_ZIPS_AND_JARS",
+    "qualification": "D080_PAIR_INCOMPLETE",
+    "applyAuthorized": false
+  },
+  "csvV2DeployTask120": {
+    "dateLocal": "2026-12-15",
+    "document": "docs/OUF_CSV_V2_CONFIG.md",
+    "profile": "profiles/row-model/csv-v2.json",
+    "verification": "OFFLINE_ONLY",
+    "activation": "HELD",
+    "revision": "120-c",
+    "routes": 86,
+    "controlRoutesCSV": 14,
+    "candidateCallers": ["ingestion", "udp"],
+    "runCallers": ["udp"],
+    "pending": ["csv-execution-v2", "ingestion.csvCredentials", "lot-run"],
+    "siteChanged": false,
+    "functionalE2EProven": false
+  },
   "dateLocal": "2026-11-09",
   "timezone": "Europe/Rome",
   "ownerDirection": "MAKE_SEAWEEDFS_WORK_THEN_REPEATABLE_E2E_INDUSTRIALIZE_LATER",
   "document": "docs/OUF_STORAGE_MINIPET.md",
   "status": "F1_PASS_WIDE_COMPONENTS_READY_DISCOVERY_ACTIVATION_PENDING",
+  "semanticT2ImageChangeOption": {
+    "dateLocal": "2026-12-15",
+    "status": "OFFLINE_ONLY",
+    "document": "docs/OUF_SEMANTIC_T2_RELEASE_ANY_ORIGIN.md#opzione-b-con-cambio-immagine",
+    "default": "D-146",
+    "sqlRecovery": {
+      "state": "verifiedApprovedPrefix",
+      "unqualifiedPrefixReturn": "completeForwardMigrateThenReturnBeforeSign",
+      "queueSource": "signedPublishedArtifactInventories"
+    },
+    "pairDispatchImageId": "publisherConfigId",
+    "pending": ["humanDecision", "finalImageAndApprovedSql", "pairedD080", "siteQualification"]
+  },
   "semanticT2RowEnvironment": {
     "dateLocal": "2026-12-14",
     "status": "OFFLINE_ONLY",

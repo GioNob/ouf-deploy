@@ -9,7 +9,7 @@ from . import flyway, postgres, reviewed, public_output
 from .contract import (CI_COORDINATES, INGESTION_STARTUP_FLAGS, MCP_CI_COORDINATES, Held, SHA, diagnostic,
                        digest, jar_name, matches, package, require, validate)
 from .docker import Docker
-from .persistent_paths import check_persistent_paths
+from .persistent_paths import check_persistent_paths, directories, verify_directories
 from .frame import (baseline, check_body, check_created_networks, check_live_networks, endpoint, epoch, merge_image,
                     provenance_labels, request, snapshot)
 
@@ -58,8 +58,8 @@ def observe(p, rt, previous_release=None):
             "CUSTODY_NAME_OCCUPIED")
     require(ready(rt, old, p["readiness"]), "PREDECESSOR_NOT_READY")
     coordinates = MCP_CI_COORDINATES if p["ci"].get("publisherFormat") == "acquisition-mcp" else CI_COORDINATES
-    create_request = reviewed.request(p, old, defaults) if reviewed.enabled(p) else request(
-        old, p["ci"]["imageId"], provenance_labels(p), candidate=p.get("candidate"), image_defaults=defaults)
+    # Bind the same effective request at plan and immediately before stop.
+    create_request = create_projection(p, old, defaults)
     if "effectiveDatasource" in binding:
         prospective = {key: create_request.get(key) for key in ("Entrypoint", "Cmd", "Env")}
         merge_image(prospective, defaults)
@@ -101,7 +101,7 @@ def observe(p, rt, previous_release=None):
         jar = PurePosixPath("/app", jar_name(p["gate"]["command"]))
         require(not any(jar.is_relative_to(m["Destination"]) for m in old["Mounts"]), "FLYWAY_JAR_SHADOWED")
         body["flywayBaseline"] = flyway.baseline(flyway.observe(rt, old, predecessor=True))
-    return reviewed.bind_plan(p, body, old) if reviewed.enabled(p) else (body, old)
+    return reviewed.bind_plan(p, body, old, rt) if reviewed.enabled(p) else (body, old)
 
 
 def plan(profile: dict, runtime=None, *, previous_release=None) -> dict:
@@ -289,7 +289,7 @@ def release(p, rt, old, cid, root, restoring=False, expected_generation=None, *,
     signal_file = reviewed.signal_file(p, root, restoring)
     signalled = (root / signal_file).exists()
     check = checked_generation if signalled else waiting_gate
-    generation, checked = reviewed.release_gate(check, p, rt, old, cid, restoring)
+    generation, checked = reviewed.release_gate(check, p, rt, old, cid, restoring, root)
     require(expected_generation is None or generation == expected_generation, "MIGRATION_GENERATION_CHANGED")
     dedicated = not restoring and p["migration"]["mode"] == "dedicated"
     if dedicated:
@@ -324,7 +324,7 @@ def release(p, rt, old, cid, root, restoring=False, expected_generation=None, *,
             else:
                 confirm(root, "flyway-plan.json", proof)
             require(rt.process(checked(), gated=True), "GATE_CHANGED")
-        reviewed.claim_signal(p, rt, checked, root, signal_file, signal_claim) if not restoring and "configDelta" in p else record(root, signal_file, signal_claim)
+        reviewed.claim_signal(p, rt, checked, root, signal_file, signal_claim, restoring=restoring)
         try:
             reviewed.signal(rt, checked) if reviewed.enabled(p) else rt.signal(cid)
         except Exception as exc:
@@ -346,7 +346,7 @@ def release(p, rt, old, cid, root, restoring=False, expected_generation=None, *,
                 verify_database(p, rt, old, root, migrated=not restoring)
             if restoring:
                 verify_flyway_return(p, rt, old, root)
-            return {"successorFrameSha256": snapshot(checked()), "readyHttp": status}
+            return {"successorFrameSha256": snapshot(verified_frame(p, rt, checked(), root, restoring)), "readyHttp": status}
         rt.pause()
     if spring and (signalled or "flyway" in p["migration"]):
         raise Held("FLYWAY_OUTCOME_UNCONFIRMED")
@@ -430,7 +430,7 @@ def verify_never_started(p, rt, old, doc, root):
 
 
 def start_candidate(p, rt, old, cid, root):
-    reviewed.before_start(p, root, cid) if reviewed.enabled(p) else confirm(root, "start-intent.json", {"cid": cid})
+    reviewed.before_start(p, root, cid, rt) if reviewed.enabled(p) else confirm(root, "start-intent.json", {"cid": cid})
     rt.start(cid)
     generation, _ = checked_generation(p, rt, old, cid)
     reviewed.started(rt, root, cid, generation) if reviewed.enabled(p) else record(root, "start-generation.json", {"cid": cid, "generation": generation})
@@ -438,7 +438,7 @@ def start_candidate(p, rt, old, cid, root):
 
 def finish_apply(p, rt, body, old, new, root, result, defer_migration):
     start = read(root, "start-generation.json")
-    require(start == reviewed.start_proof(new, rt.inspect(new), include_epoch=reviewed.enabled(p)), "START_GENERATION_CHANGED")
+    require(start == reviewed.start_proof(new, verified_frame(p, rt, rt.inspect(new), root), include_epoch=reviewed.enabled(p)), "START_GENERATION_CHANGED")
     review = defer_migration or "database" in p["migration"] or "flyway" in p["migration"]
     if review and p["migration"]["mode"] != "none":
         generation, checked = waiting_gate(p, rt, old, new)
@@ -474,8 +474,8 @@ def execute(p, rt, body, old, root, result, defer_migration):
         rt.load(archive, actual)
     require(snapshot(rt.inspect(old["Id"])) == body["oldFrameSha256"], "PRE_STOP_DRIFT")
     image = p["ci"]["imageId"]
-    req = reviewed.request(p, old, rt.image_defaults(image) if "candidate" in p else None) if reviewed.enabled(p) else request(old, image, provenance_labels(p), candidate=p.get("candidate"),
-                  image_defaults=rt.image_defaults(image) if "candidate" in p else None)
+    defaults = rt.image_defaults(image) if "candidate" in p or "csvV2" in p else None
+    req = create_projection(p, old, defaults)
     require(public_output.binding("request", req) == body["requestSha256"], "CREATE_REQUEST_CHANGED")
     networks = old["NetworkSettings"]["Networks"]
     if "database" in p["migration"]:
@@ -483,7 +483,7 @@ def execute(p, rt, body, old, root, result, defer_migration):
         require(digest(state) == body["databaseSha256"], "DATABASE_CHANGED")
         record(root, "database.private.json", state)
     verify_flyway_return(p, rt, old, root)
-    record(root, "stop-intent.json", {"cid": old["Id"]})
+    record(root, "stop-intent.json", {"cid": verified_frame(p, rt, old, root)["Id"]})
     try:
         park(rt, old["Id"], p["retainedName"], networks, verify=reviewed.predecessor_guard(old) if reviewed.enabled(p) else None)
         retained(p, rt, old)
@@ -622,7 +622,7 @@ _rollback = rollback
 
 def plan(profile: dict, runtime=None, *, previous_release=None) -> dict:
     try:
-        validate_profile_options(profile)
+        validate_plan_options(profile)
     except Held as exc:
         return {"status": "HELD", "reason": reason(exc), "rollback": "UNVERIFIED"}
     return _plan(profile, runtime, previous_release=previous_release)
@@ -663,3 +663,24 @@ def prior_snapshot(profile, doc, previous):
     with public_output.scope(dict(profile)):
         public_output.use_plan(previous)
         return snapshot(doc, recorded=True)
+
+
+def verified_frame(p, rt, doc, root, predecessor=False, *, before_start=False):
+    if directories(p):
+        plan = read(root, "plan.json")
+        require(digest(plan) == root.name, "DIRECTORY_PLAN_CHANGED")
+        verify_directories(p, rt, doc, plan=plan, predecessor=predecessor, before_start=before_start)
+    return doc
+
+
+def create_projection(p, old, defaults):
+    if reviewed.enabled(p):
+        return reviewed.request(p, old, defaults)
+    req = request(old, p["ci"]["imageId"], provenance_labels(p),
+                  candidate=p.get("candidate"), image_defaults=defaults)
+    return reviewed.check_csv_projection(p, req, defaults, old=old)
+
+
+def validate_plan_options(profile):
+    validate_profile_options(profile)
+    reviewed.check_csv_admission(profile)

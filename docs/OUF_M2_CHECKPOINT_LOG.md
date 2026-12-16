@@ -1794,3 +1794,70 @@ subito la prima osservazione completa che conferma il pin. La coppia a
 150 e 350 ms, la scadenza e una sostituzione prima della validazione
 del materiale. Gli URL `file:` ambigui mantengono tutti i byte vincolati.
 Il design precisa il limite della validazione sequenziale. Solo prove locali.
+
+## 15 dicembre 2026 · Task 120 · Configurazioni permanenti CSV
+
+Prove offline del [profilo dinamico](OUF_CSV_V2_CONFIG.md) e dei mount
+su container esistenti con un simulatore Docker. La coerenza dei sei
+moduli precede la consegna dei delta. Il ritorno conserva le directory.
+L'accensione attende il contratto delle rotte di controllo senza voci
+per fonte. Nessuna operazione di rete, R3 o prova funzionale sul sito.
+
+## 15 dicembre 2026 — Task 120-b
+
+Verificati offline installazione spenta, ripetizione e solo cambio immagine.
+La [matrice CSV v2](OUF_CSV_V2_CONFIG.md) include 86 rotte, canale privato MCP,
+picker, exchange e credenziali CSV per scope. Accensione sospesa sui contratti
+125, inclusa la conferma del candidato da UDP. Nessuna operazione di sito.
+
+## 15 dicembre 2026 — Task 120-c
+
+Dopo le regressioni di 120-b, provati con doppi locali i bind ricorsivi,
+la precedenza degli argomenti Java e i conflitti fino all'invio del segnale
+anche senza delta e al ritorno. Aggiornata la [convenzione 48](OUF_CSV_V2_CONFIG.md#convenzione-48)
+e verificato il documento 125o contro lo schema. Accensione ancora impedita.
+Nessuna prova sul sito.
+
+## 15 dicembre 2026 · Task 119 · Opzione per la 47
+
+Preparato il profilo esplicito con immagini, calcolatori e storie SQL
+distinte. Il ritorno riusa il CID della 46 e conserva la storia avanzata.
+La fixture D-080 prevede due prove isolate con materiali di B assenti o
+corrotti. Verifiche locali su codice e tracce sintetiche. Restano da
+decidere il percorso e la coda SQL definitiva e da eseguire la qualifica
+sugli artefatti originali. D-146 invariata, nessuna operazione di sito.
+
+## 15 dicembre 2026 · Task 119-b · Ripresa SQL e qualifica della coppia
+
+Riprodotti il blocco prima della firma, il rifiuto di versioni non
+contigue e lo scambio delle identità Docker. A2 vincola al piano il
+prefisso della coda e verifica claim e ricevute. Il ritorno dai prefissi
+intermedi passa per il completamento delle sole migrazioni mancanti.
+D-080 verifica il config ID pubblicato e il digest del manifesto runtime
+nello ZIP. Prove offline con code sintetiche di una, due e quattro
+migrazioni. Restano aperte decisione umana e qualifica della coppia reale.
+
+## 16 dicembre 2026 · Task 137 · Coppia Semantic 47/48
+
+Verificato sui blob Git il prefisso comune fino a V33 e calcolate le
+impronte di V34–38. Prove prima rosse, poi superate con ZIP e JAR
+sintetici e compilatore simulato. Il comando [documentato qui](OUF_SEMANTIC_PAIR_47_48.md)
+riusa il renderer A2 in una directory nuova. La bozza resta bloccata
+in attesa di CI, base PR e limiti della prova. Nessun cambio ai libri
+correnti o al sito. Qualifica reale e decisioni umane aperte.
+
+## 16 dicembre 2026 · Task 153 · Accensione CSV v2
+
+Dopo D-148…D-152 e la conferma OWNER comunicata dall’owner, il profilo
+[CSV v2](OUF_CSV_V2_CONFIG.md) ammette le due fasi di accensione su
+proposte complete. Verificati offline il confronto A2 con l’esportazione,
+le opzioni esplicite e i ritorni alla base installata e alla preimmagine
+diretta. Nessuna operazione di sito o concessione THS.
+
+## 16 dicembre 2026 · Task 153 · Correzioni dopo la review
+
+Riferimento alla voce precedente. Ogni frammento [CSV v2](OUF_CSV_V2_CONFIG.md)
+porta l’esportazione privata e A2 lo ricompila per intero. La scadenza della
+politica conta alla compilazione in avanti e al piano, non all’applicazione
+né ai ritorni. Il cambio di sola immagine dopo l’accensione usa il modo
+`retain`, che verifica il container in servizio. Prove offline.

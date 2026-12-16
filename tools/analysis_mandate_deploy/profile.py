@@ -11,12 +11,12 @@ import re
 import sys
 from urllib.parse import urlsplit
 
-from . import pki, signing
+from . import local, pki, signing
 
 
 CONTRACT = "ouf.deploy.analysis-mandate.references.v1"
-MCP_PREFIX = "MCP_ANALYSIS_BATCH_"
-AUTH_PREFIX = "ouf.authorization.analysis-mandate."
+MCP_PREFIX = local.MCP_PREFIX
+AUTH_PREFIX = local.AUTH_PREFIX
 STATE_PATH = "/internal/analysis-batch/v1/state"
 LINKS = ("gateway", "authorization")
 CHANNELS = ("authorization", "rights", "mcpState", "semantic")
@@ -115,7 +115,7 @@ def resolve(profile, environ):
     File bindings carry absolute container paths, and certificate pins
     carry SHA-256 digests.
     """
-    refs = signing.validate_references(profile, CONTRACT, NAMES)
+    refs = local.validate_references(profile, CONTRACT, NAMES)
     values = {}
     for key, ref in refs.items():
         if key in signing.SIGNING_ENV:
@@ -133,9 +133,9 @@ def resolve(profile, environ):
 
     for key in ("installationId", "issuer", "audience", "workload", "thsClient"):
         matches(values[key], r"[!-~]{1,512}", key)
-    for key in ("authorizationRightsSslBundle", "authorizationServerSslBundle"):
+    for key in values.keys() & {"authorizationRightsSslBundle", "authorizationServerSslBundle"}:
         matches(values[key], r"[a-z][a-z0-9-]{0,62}", key)
-    if values["authorizationRightsSslBundle"] == values["authorizationServerSslBundle"]:
+    if values.get("authorizationRightsSslBundle") == values["authorizationServerSslBundle"]:
         raise ValueError("Authorization client and server bundles must be distinct")
     pins = [value for key, value in values.items() if key.endswith("Sha256")]
     if len(set(pins)) != len(pins):
@@ -147,7 +147,7 @@ def resolve(profile, environ):
     signing.validate_signing_paths(values)
     for key in ("gatewayUrl", "authorizationUrl", "semanticUrl"):
         origin(values[key], key)
-    for key in ("rightsUrl", "authorizationRightsUrl"):
+    for key in local.validate_bindings(values):
         origin(values[key], key, "")
     origin(values["mcpStateUrl"], "mcpStateUrl", STATE_PATH)
     host, separator, port = values["mcpStateListen"].rpartition(":")
@@ -180,11 +180,11 @@ def resolve(profile, environ):
 
 def gateway(values, link):
     return {
-        "contract": "ouf.analysis.batch.installation.v2",
+        **local.gateway_contract(values),
         **{key: values[key] for key in ("installationId", "issuer", "audience", "workload", *signing.signing_fields(values))},
         **{channel: {field[0].lower() + field[1:]: values[channel + field]
                      for field in ("Url", "CaFile", "CertFile", "KeyFile")}
-           for channel in CHANNELS},
+           for channel in CHANNELS if not (channel == "rights" and local.selected(values))},
         "clockSkewMs": 2000, "timeoutSeconds": 5, "readinessSeconds": 10,
         "maxResultBytes": 264192, "dispatchCapacity": 4,
         "listen": {
@@ -206,13 +206,13 @@ def mcp(values, enabled):
 
 def authorization(values, link, enabled):
     bindings = {
-        "gateway-cert-sha256": "authorizationGatewayCertSha256",
-        "installation": "installationId", "issuer": "issuer", "mcp-workload": "workload",
-        "ths-client": "thsClient", "rights-uri": "authorizationRightsUrl",
-        "rights-ssl-bundle": "authorizationRightsSslBundle",
+        "gateway-cert-sha256": values["authorizationGatewayCertSha256"],
+        "installation": values["installationId"], "issuer": values["issuer"], "mcp-workload": values["workload"],
+        "ths-client": values["thsClient"],
+        **local.authorization_rights(values),
     }
     return {
-        **{AUTH_PREFIX + prop: values[key] for prop, key in bindings.items()},
+        **{AUTH_PREFIX + prop: value for prop, value in bindings.items()},
         AUTH_PREFIX + "enabled": enabled, AUTH_PREFIX + "clock-skew-ms": 2000,
         "server.address": str(link.destination), "server.port": link.port,
         "server.ssl.enabled": True, "server.ssl.client-auth": "need",

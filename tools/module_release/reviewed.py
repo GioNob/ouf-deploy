@@ -26,7 +26,7 @@ def request(p, old, defaults):
         delta = validate_delta(p["configDelta"], p, p["module"], predecessor_mounts=old["Mounts"])
         require(not (p.get("candidate", {}).get("enableFlyway") and
                      any(row["name"] == "SPRING_FLYWAY_ENABLED" for row in delta.get("env", []))), "AMBIGUOUS_ENV")
-    after = projected(p, old)
+    after = checked_projection(p, old)
     if "persistentPathEnv" in p:
         op.check_persistent_paths(p, after)
     if "flyway" in p["migration"]:
@@ -36,7 +36,7 @@ def request(p, old, defaults):
     removed = [r["name"] for r in p.get("configDelta", {}).get("env", []) if r["after"] is None]
     if removed:
         req["Env"] = [e for e in req["Env"] if e.partition("=")[0] not in removed] + removed
-    return req
+    return check_csv_projection(p, req, defaults, old=old)
 
 
 def stamp_request(req, root):
@@ -48,8 +48,8 @@ def review_lines(p):
     return approval_lines(p["configDelta"], p.get("showValues", ()))
 
 
-def bind_plan(p, body, old):
-    body["createPlanLabel"] = OWNER_LABEL
+def bind_plan(p, body, old, rt=None):
+    body.update(directory_plan(p, rt, old))
     if "configDelta" in p:
         body.update(configDeltaSha256=op.public_output.binding("configDelta", p["configDelta"]),
                     approvalLines=review_lines(p))
@@ -351,17 +351,17 @@ def check_binds(p, rt=None, doc=None):
             rt.verify_mounted_bind(doc, bind)
 
 
-def release_gate(check, p, rt, old, cid, restoring):
+def release_gate(check, p, rt, old, cid, restoring, root=None):
     generation, checked = check(p, rt, old, cid, restoring)
     if not restoring and p.get("configDelta", {}).get("binds"):
         check_binds(p, rt, checked())
-    return generation, checked
+    return checked_directories(p, rt, generation, checked, root, restoring)
 
 
-def claim_signal(p, rt, checked, root, name, claim):
-    op.record(root, name, claim)
-    if p["configDelta"].get("binds"):
-        check_binds(p, rt, checked())
+def claim_signal(p, rt, checked, root, name, claim, *, restoring=False, cycle=None):
+    verify_signal_directories(p, rt, checked, root, restoring)
+    record_signal(p, rt, checked, root, name, claim, restoring, cycle)
+    verify_signal_directories(p, rt, checked, root, restoring)
 
 
 def signal(rt, checked):
@@ -432,7 +432,7 @@ def restore_start(p, rt, old, root, *, allow_recycle=True):
         intent = {"cid": cid, "startedAt": before}
         if optional(cycle, "restore-start.json") != intent:  # Existing v1 intent has no finish timestamp.
             op.confirm(cycle, "restore-start.json", dict(intent, **stop_epoch(doc)))
-        rt.start(cid)
+        rt.start(op.verified_frame(p, rt, doc, root, True, before_start=True)["Id"])
     start = optional(cycle, "restore-start.json")
     if start is not None:
         require(start.get("cid") == cid and start.get("startedAt") == before, "RESTORE_GENERATION_CHANGED")
@@ -454,8 +454,8 @@ def restore_start(p, rt, old, root, *, allow_recycle=True):
     else:
         gate, _ = op.waiting_gate(p, rt, old, cid, restoring=True)
         require(gate == generation and rt.process(checked(), gated=True), "GATE_CHANGED")
-        op.record(cycle, "restore-signal.json", signal_claim)
-        op.confirm(cycle, "restore-dispatch.json", signal_claim)
+        claim_signal(p, rt, checked, root, "restore-signal.json", signal_claim,
+                     restoring=True, cycle=cycle)
         signal(rt, checked)
     for _ in range(p["readiness"]["attempts"]):
         status = op.ready_status(rt, checked(), p["readiness"])
@@ -480,7 +480,7 @@ def restored(p, rt, old, cid, root, plan):
     doc = rt.inspect(p["container"])
     require(doc["Id"] == old["Id"] and doc["State"]["Running"], "RESTORE_IDENTITY_CHANGED")
     _, checked = op.checked_generation(p, rt, old, old["Id"], restoring=True)
-    if doc["State"]["StartedAt"] == old["State"]["StartedAt"]:
+    if op.verified_frame(p, rt, doc, root, True)["State"]["StartedAt"] == old["State"]["StartedAt"]:
         require(frame.snapshot(doc) == plan["oldFrameSha256"], "OLD_SERVICE_CHANGED")
     else:
         cycle = root
@@ -669,8 +669,8 @@ def signal_file(p, root, restoring):
     return "restore-signal.json" if restoring else "release-signal.json"
 
 
-def before_start(p, root, cid):
-    check_binds(p)
+def before_start(p, root, cid, rt=None):
+    before_candidate(p, rt, root, cid)
     require(op.read(root, "create-proof.json")["cid"] == cid, "CREATE_ID_UNCONFIRMED")
     op.confirm(root, "start-intent.json", {"cid": cid})
 
@@ -702,7 +702,7 @@ def resume(p, rt, stamp):
                 receipt["planSha256"] == stamp and receipt.get("configDeltaSha256") == plan.get("configDeltaSha256")
                 and receipt["successorFrameSha256"] == frame.snapshot(rt.inspect(cid)), "RECOVERY_RECEIPT_CHANGED")
         op.retained(p, rt, old)
-        require(op.ready(rt, rt.inspect(cid), p["readiness"]), "TERMINAL_READINESS_CHANGED")
+        require(op.ready(rt, op.verified_frame(p, rt, rt.inspect(cid), root), p["readiness"]), "TERMINAL_READINESS_CHANGED")
         if "receiptSigning" in p and (root / "receipt.ed25519").exists():
             import module_receipt
             module_receipt.attest(p["receiptSigning"], root)
@@ -786,3 +786,306 @@ def publish_result(rt, root, result):
 
 from .public_output import release_output
 return_run = release_output(return_run)
+
+
+def directory_plan(p, rt, old):
+    fields = {"createPlanLabel": OWNER_LABEL}
+    if op.directories(p):
+        fields["directoryPins"] = op.verify_directories(p, rt, old, predecessor=True)
+    return fields
+
+
+def before_candidate(p, rt, root, cid):
+    check_binds(p)
+    if op.directories(p):
+        op.verified_frame(p, rt, rt.inspect(cid), root, before_start=True)
+
+
+def checked_directories(p, rt, generation, checked, root, restoring):
+    if op.directories(p):
+        op.verified_frame(p, rt, checked(), root, restoring)
+    return generation, checked
+
+
+def application_properties(raw):
+    """Flatten Spring's nested and dotted JSON without logging its contents."""
+    import json
+    denied = "CSV_APPLICATION_JSON"
+
+    def unique(pairs):
+        obj = dict(pairs)
+        require(len(obj) == len(pairs), denied)
+        return obj
+
+    def flatten(obj, prefix=""):
+        for key, value in obj.items():
+            name = prefix + key
+            if isinstance(value, dict):
+                yield from flatten(value, name + ".")
+            elif value is not None:  # JSON null does not mask a lower source.
+                if isinstance(value, list):
+                    value = ",".join(value) if all(type(v) is str for v in value) else None
+                elif not isinstance(value, str):
+                    value = json.dumps(value, allow_nan=False)
+                yield name, value
+
+    try:
+        obj = json.loads(raw, object_pairs_hook=unique)
+        require(isinstance(obj, dict), denied)
+        return list(flatten(obj))
+    except (ValueError, RecursionError):
+        require(False, denied)
+
+
+def spring_sources(env, config):
+    import shlex
+    # The known shell gate execs "$@" literally. Docker already split argv.
+    entry = config.get("Entrypoint") or []
+    command = [*([] if entry == frame.ENTRY else entry), *(config.get("Cmd") or ())]
+    keys = ("JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS")
+    options = {k: env.get(k, "") for k in keys}
+    op.flyway.jvm_options(options, command)
+    try:
+        tool, jdk, late = (shlex.split(options[k]) for k in keys)
+    except ValueError:
+        require(False, "CSV_JVM_OPTIONS")
+
+    # JDK_JAVA_OPTIONS precedes the launcher arguments. The VM variables
+    # supply system properties only. JAVA_OPTS has no consumer in this gate.
+    vm, application = [], []
+    if command:
+        require(command[0].rsplit("/", 1)[-1] == "java", "CSV_JAVA_COMMAND")
+        args = [*jdk, *command[1:]]
+        i = 0
+        while i < len(args):
+            arg = args[i]
+            if arg in ("-jar", "-m", "--module"):
+                i += 1
+                break
+            if not arg.startswith("-") or arg.startswith("--module="):
+                break
+            if arg in ("-cp", "-classpath", "--class-path", "-p", "--module-path",
+                       "--upgrade-module-path", "--add-modules", "--limit-modules",
+                       "--add-exports", "--add-opens", "--add-reads", "--patch-module"):
+                i += 1
+            else:
+                vm.append(arg)
+            i += 1
+        require(len(jdk) <= i < len(args), "CSV_JAVA_COMMAND")
+        application = args[i + 1:]
+
+    def properties(tokens, prefix):
+        for arg in tokens:
+            if arg.startswith(prefix):
+                key, _, value = arg[len(prefix):].partition("=")
+                yield key, value
+
+    cli = list(properties(application, "--"))
+    system = list(dict(properties([*tool, *vm, *late], "-D")).items())
+    # SpringApplicationJsonEnvironmentPostProcessor selects the first JSON
+    # source. Command-line properties still outrank the resulting JSON.
+    lower = [system, list(env.items())]
+    for source in [cli, *lower]:
+        raw = [v for k, v in source if k in ("spring.application.json", "SPRING_APPLICATION_JSON")]
+        if raw:
+            require(len(raw) == 1, "CSV_APPLICATION_JSON")
+            return [cli, application_properties(raw[0]), *lower]
+    return [cli, *lower]
+
+
+def spring_target(key):
+    # Explicit placeholders in application.yml and @Value properties whose
+    # environment spelling does not preserve the position of dots.
+    for prefix, target in (("OUF_ONB_ROW_MODEL_", "ouf.onboarding.row-model."),
+                           ("OUF_ONB_ROW_CONTROL_", "ouf.onboarding.row-control."),
+                           ("OUF_ING_IAM_", "ouf.ingestion.iam."),
+                           ("OUF_UDP_SEARCH_", "ouf.udp.search."),
+                           ("OUF_UDP_EXECUTION_", "ouf.udp.execution.")):
+        if key.startswith(prefix):
+            return target + key[len(prefix):].lower().replace("_", "-")
+    return {
+        "OUF_RUNTIME_PUBLICATIONS_TENANT_ID": "ouf.runtime-publications.tenant-id",
+        "OUF_ING_VERTICAL_ENABLED": "ouf.ingestion.vertical.enabled",
+        "OUF_INGESTION_ACTIVATION_TOKEN_FILE": "ouf.ingestion.activation.token-file",
+        "OUF_UDP_TENANT_ID": "ouf.udp.lake.tenant-id",
+        "OUF_UDP_DEFERRED_VISIBILITY_ENABLED": "ouf.udp.deferred-visibility.enabled",
+        "OUF_UDP_MATERIALIZATION_RECOVERY_ENABLED": "ouf.udp.materialization-recovery.enabled",
+        "OUF_UDP_ONBOARDING_WORKLOAD": "ouf.udp.onboarding-workload",
+        "OUF_UDP_AUTHORIZATION_WORKLOAD": "ouf.udp.authorization-workload",
+        "OUF_UDP_INGESTION_WORKLOAD": "ouf.udp.ingestion-workload",
+    }.get(key, key.lower().replace("_", "."))
+
+
+def spring_value(sources, key, reason, *, declared=()):
+    # Relaxed binding is per path segment. Flattening away dots can make a
+    # misspelled JSON property appear to prove an inherited setting.
+    def dotted(name):
+        return tuple(op.flyway.canonical_property(part) for part in name.split("."))
+
+    subtree = key.endswith("_*")
+    target = spring_target(key.removesuffix("_*"))
+    segments = dotted(target)
+    # Environment variables support both Boot and @Value spellings.
+    env_name = op.flyway.canonical_property(target)
+    for source in sources:
+        values = []
+        for name, value in source:
+            base, index, _ = name.partition("[")
+            if subtree:
+                # Match a whole property group, including future optional
+                # fields. Respect the boundary between LOCAL and LOCALITY.
+                prefix, sep, _ = (base.lower() + "_").partition("_" + segments[-1] + "_")
+                matched = ("." in base and dotted(base)[:len(segments)] == segments
+                           or sep and op.flyway.canonical_property(prefix) == "".join(segments[:-1]))
+            else:
+                matched = ("." in base and dotted(base) == segments
+                           or source is sources[-1] and "_" in base and op.flyway.canonical_property(base) == env_name)
+            if matched:
+                if subtree and any(dotted(base) == dotted(spring_target(k)) if "." in base
+                                   else op.flyway.canonical_property(base) == op.flyway.canonical_property(k)
+                                   for k in declared):
+                    continue  # Checked individually, including overrides and indexed values.
+                require(not index, reason)
+                values.append(value)
+        if values:
+            require(len(values) == 1 and values[0] is not None, reason)
+            return values[0]
+    # The YAML fallback resolves a literal placeholder, not a similarly
+    # spelled dotted property under a different prefix.
+    for source in sources:
+        values = [v for k, v in source if k == key]
+        if values:
+            require(len(values) == 1 and values[0] is not None, reason)
+            return values[0]
+    return None
+
+
+# Options which the export omits still constrain CREATE.
+CSV_OFF = {
+    "ingestion": {"OUF_INGESTION_MAPPINGBUNDLE_CSVLOCALKEYENABLED": (None, "false")},
+    "udp": {"OUF_UDP_DEFERREDVISIBILITY_CSVLOCALKEYENABLED": (None, "false")},
+    "onboarding": {
+        "OUF_ONBOARDING_ROWMODEL_CSVLOCALKEYENABLED": (None, "false"),
+        "OUF_ONB_ROW_MODEL_CSV_COLUMN_ACCESS_V1": (None, "false"),
+        "OUF_AUTHORIZATION_ANALYSISMANDATE_MODE": (None, "EXTERNAL"),
+        "OUF_AUTHORIZATION_ANALYSISMANDATE_LOCAL_*": (None,),
+    },
+    "mcp": {
+        "OUF_ANALYSIS_CSV_MISSING_TERMS_ENABLED": (None, "false"),
+        "OUF_ANALYSIS_CSV_LOCAL_KEY_ENABLED": (None, "false"),
+    },
+}
+CSV_ERRORS = (ValueError, KeyError, TypeError, AttributeError, IndexError, OSError, RecursionError)
+
+
+def csv_compiler():
+    if __package__ == "module_release":
+        from row_model_profiles import csv_v2
+    else:
+        from tools.row_model_profiles import csv_v2
+    return csv_v2
+
+
+def check_csv_fragment(p):
+    """The fragment must equal the one compiled from its own private export.
+
+    This never reads the clock. A plan stays applicable after its approval and
+    an inverse stays available after the policy has expired.
+    """
+    csv = csv_compiler()
+    proof = p["csvV2"]
+    require(isinstance(proof, dict) and proof.get("module") == p["module"], "CSV_PROFILE")
+    try:
+        expected = csv.rebuild(proof)
+    except (*CSV_ERRORS, csv.SpecHeld):
+        require(False, "CSV_PROFILE")
+    # File binds are not part of the CSV export. They have their own digest
+    # and approval line. Everything else must match, including its absence.
+    delta = p.get("configDelta")
+    if isinstance(delta, dict):
+        delta = {key: value for key, value in delta.items() if key != "binds"}
+    require(delta == expected.get("configDelta"), "CSV_DELTA_CHANGED")
+    require(proof == expected["csvV2"], "CSV_PROFILE")
+    return proof
+
+
+def check_csv_admission(p):
+    """Planning a forward delta is the last point where its validity period counts."""
+    proof = p.get("csvV2") if isinstance(p, dict) else None  # The release reports a malformed profile.
+    if not isinstance(proof, dict) or proof.get("mode") != "apply":
+        return
+    csv = csv_compiler()
+    if proof.get("phase") in csv.INVERSE:
+        return
+    try:
+        csv.plan_phase(proof.get("source"), proof.get("phase"), admit=True)
+    except (*CSV_ERRORS, csv.SpecHeld):
+        require(False, "CSV_ADMISSION")
+
+
+def check_csv_projection(p, request, defaults, *, old=None):
+    """Bind the offline comparison to plan and replan, including image defaults."""
+    if "csvV2" not in p:
+        return request
+    proof = check_csv_fragment(p)
+    if proof["mode"] == "retain":
+        # A module-install has no predecessor. It can only prove a disabled state.
+        require(old is not None or proof["phase"] not in csv_compiler().FORWARD, "CSV_PREDECESSOR_REQUIRED")
+        if old is not None:
+            check_csv_effective(proof, old["Config"], {})
+    check_csv_effective(proof, request, defaults)
+    return request
+
+
+def check_csv_effective(proof, request, defaults):
+    """Compare the values seen by the process, not just the declared ENV."""
+    config = {k: request.get(k) for k in ("Env", "Entrypoint", "Cmd")}
+    frame.merge_image(config, defaults or {})
+    env = {}
+    seen = set()
+    for entry in config.get("Env") or ():
+        key, sep, value = entry.partition("=")
+        require(key not in seen, "AMBIGUOUS_ENV")
+        seen.add(key)
+        if sep:
+            env[key] = value
+    module = proof["module"]
+    spring = None if module == "mcp" else spring_sources(env, config)
+    off = CSV_OFF.get(module, {})
+    native_json = (application_properties(env["SPRING_APPLICATION_JSON"])
+                   if spring is None and "SPRING_APPLICATION_JSON" in env else [])
+    allowed = off | {key: (value,) for key, value in proof["expected"].items()}
+    declared = ()
+    if proof["expected"].get("OUF_AUTHORIZATION_ANALYSISMANDATE_MODE") == "LOCAL":
+        declared = [k for k in proof["expected"] if k.startswith("OUF_AUTHORIZATION_ANALYSISMANDATE_LOCAL_")]
+    for key, values in allowed.items():
+        reason = "CSV_PROPERTY/" + key
+        actual = [env.get(key) if spring is None else spring_value(spring, key, reason, declared=declared)]
+        if native_json and key in off:
+            # Native MCP reads ENV directly. JSON cannot mask an active switch.
+            override = spring_value([native_json], key, reason)
+            if override is not None:
+                actual.append(override)
+        require(all(value in values for value in actual), reason)
+
+
+def checked_projection(p, old):
+    if "configDelta" not in p and op.directories(p):
+        retained = {"directories": op.directories(p)}
+        validate_delta(retained, p, p["module"], predecessor_mounts=old["Mounts"])
+        require(expected_after(old, retained) == old, "DIRECTORY_MOUNT_CHANGED")
+    return projected(p, old)
+
+
+def verify_signal_directories(p, rt, checked, root, restoring):
+    # Journal writes and bind checks can outlive the previous census.
+    if op.directories(p):
+        op.verified_frame(p, rt, checked(), root, restoring)
+
+
+def record_signal(p, rt, checked, root, name, claim, restoring, cycle):
+    op.record(cycle or root, name, claim)
+    if cycle is not None:
+        op.confirm(cycle, "restore-dispatch.json", claim)
+    if not restoring and p.get("configDelta", {}).get("binds"):
+        check_binds(p, rt, checked())

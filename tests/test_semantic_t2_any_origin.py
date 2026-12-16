@@ -648,7 +648,28 @@ class AnyOrigin(unittest.TestCase):
         second = dict(model, roles=STEP_B, discoveryDrain=dict(DRAIN_B), origin=46, forward=47, **{"return": 48}, sourceImage=peer["image"],
                       sourceSha256=peer["configurationSha256"], targetSha256=active["configurationSha256"],
                       sourceCiSha256=model["ciSha256"], sourceArchiveSha256=model["archiveSha256"],
-                      after=dict.fromkeys(off, True), ontopia=dict(snapshotDirectory="/fixture", manifestSha256="a"*64))
+                      after=dict.fromkeys(off, True), ontopia=dict(enabled=True, snapshotDirectory="/fixture", manifestSha256="a"*64),
+                      additions=dict(env={}, mounts=[]), programs=dict(sourceCommit="d"*40, manifestSha256="e"*64, binding="SITE_RELEASE_SHA256"))
+        from tools.privileged_executor.semantic_t2_install_books import program_stamp
+        second["additions"]["env"]["SITE_RELEASE_SHA256"] = program_stamp(second, "2"*64)
+        # D-146 wire format from the pre-change release. Also runs in shallow CI checkouts.
+        from tools.privileged_executor.semantic_t2_install_books import row_stamp, canonical
+        expected_binding = C.sha(C.canonical(dict(programs=second["programs"], originalCid="2"*64,
+            sourceSha256=peer["configurationSha256"], after=second["after"], ontopia=second["ontopia"],
+            env={}, mounts=[])))
+        self.assertEqual(second["additions"]["env"]["SITE_RELEASE_SHA256"], expected_binding)
+        for sequence, item, base, site_hash in ((46, model, C.document(origin["authorization"]), "8"*64),
+                                                (47, second, auth, "9"*64), (48, second, auth, "9"*64)):
+            with self.subTest(sequence=sequence):
+                expected = dict(siteSha256=site_hash, originSha256=C.sha(C.canonical(base)), rowModel=item)
+                if sequence != 46:
+                    expected["preparedManifestSha256"] = second["programs"]["manifestSha256"]
+                self.assertEqual(canonical(row_stamp(site_hash, base, item)), C.canonical(expected))
+        # Even a resealed target hash cannot omit the commitment from the live ENV.
+        frame = dict(Id="3"*64, Config=dict(Env=[], Image=peer["image"], Hostname="fixture"),
+                     Mounts=[], HostConfig={}, NetworkSettings={"Networks": {}}, Path="gate", Args=[])
+        with self.assertRaises(T2.A.OperationDenied):
+            T2.check_row_target(frame, dict(second, targetSha256=T2.S.semantic_configuration(frame)))
         result = dict(worker="on", readiness="UP", ingress="VERIFIED", probe="C_PROBE_PASSED")
         intent = dict(run="12", direction="forward", attempt="1", release="next", queue="empty", commit="a"*40)
         plan = dict(head=45, sequence=46, old="1"*64, rowModel=model,
@@ -735,6 +756,9 @@ class AnyOrigin(unittest.TestCase):
         with self.assertRaises(T2.A.OperationDenied):
             self.issue(self.selected(issued, retained), issued)  # v2 cannot substitute an image for B
         forward = self.issue(select(), issued)
+        for change in (dict(sourceCommit="f"*40), dict(manifestSha256="f"*64)):
+            with patch.dict(second["programs"], change), self.assertRaises(T2.A.OperationDenied):
+                self.issue(select(), issued)
         back = self.issue(select(forward), forward)
         for seq, previous, current in ((47, issued, forward), (48, forward, back)):
             payload = C.document(current["authorization"])
@@ -749,6 +773,38 @@ class AnyOrigin(unittest.TestCase):
         bad["files"]["semanticProfile"] = C.canonical(old)
         with self.assertRaises(T2.A.OperationDenied):
             self.issue(bad, forward)
+
+        # Sign a second, independent chain with explicit CI and SQL identities.
+        from tools.privileged_executor.semantic_t2_install_books import digest
+        source = dict(repository="GioNob/ouf-semantic-registry", workflow="module-ci.yml", pullRequest=99,
+                      runId=31, runAttempt=1, artifactId=22, zipSha256="1"*64, sourceCommit="c"*40,
+                      sourceTree="d"*40, imageName="ouf-semantic-registry", imageId=peer["image"],
+                      manifestSchema="ouf.semantic-tested-image.v1")
+        other = dict(source, imageId="sha256:"+"8"*64, pullRequest=107, runId=41, artifactId=52,
+                     sourceCommit="1"*40, sourceTree="2"*40, zipSha256="3"*64)
+        prefix = [dict(name="V33__fixture.sql", checksum=DRAIN["v33Checksum"], sha256=DRAIN["v33Sha256"])]
+        inputs_a = dict(ci=source, sourceBranch="previous", testedCommit="6"*40,
+                        archiveSha256="5"*64, harnessSha256=DRAIN["harnessSha256"], migrations=prefix)
+        inputs_b = dict(inputs_a, ci=other, sourceBranch="later", testedCommit="7"*40, archiveSha256="9"*64,
+                        migrations=prefix+[dict(name="V34__fixture.sql", checksum=123, sha256="d"*64)])
+        second.update(imageChange=dict(source=inputs_a, target=inputs_b), targetImage=other["imageId"],
+                      sourceCiSha256=digest(source), ciSha256=digest(other), archiveSha256="9"*64)
+        active["image"] = other["imageId"]
+        callback = "https://example.test/api/internal/v2/onboarding/row-model/"
+        env = second["additions"]["env"]
+        for suffix in ("CLIENT_ID", "TENANT", "ONBOARDING_CLIENT", "RELEASE_FILE", "CATALOG_FILE",
+                       "CLIENT_SECRET_FILE", "CSV_KEY_FILE"):
+            env["OUF_SEM_ROW_MODEL_" + suffix] = "/fixture/" + suffix
+        env.update(OUF_SEM_ROW_MODEL_ATTEST_URI=callback+"attest",
+                   OUF_SEM_ROW_MODEL_INVALIDATE_URI=callback+"catalog-changed",
+                   OUF_SEM_ROW_MODEL_TOKEN_ENDPOINT="https://issuer.test/token")
+        env["SITE_RELEASE_SHA256"] = program_stamp(second, "2"*64)
+        changed = self.issue(select(), issued)
+        restored = self.issue(select(changed), changed)
+        self.assertEqual(restored["documents"]["versions/48/"+T2.SOUTHBOUND], docs[T2.SOUTHBOUND])
+        self.assertEqual(C.document(restored["authorization"])["supersedes"], C.sha(changed["authorization"]))
+        with patch.dict(inputs_b["migrations"][-1], checksum=456), self.assertRaises(T2.A.OperationDenied):
+            self.issue(select(changed), changed)
 
     def test_non_peer_drift_and_unlinked_return_are_refused(self):
         _, (origin, files), _ = self.publications()
@@ -950,6 +1006,25 @@ class AnyOrigin(unittest.TestCase):
             self.assertEqual(wrappers, self.pin['release_roles'](254))
             with self.assertRaises(self.pin['Held']):
                 review(ROOT, 'a'*40, 255)
+
+    def test_sealed_a_delivery_and_wrappers_are_byte_identical(self):
+        import hashlib
+        import re
+        folder = ROOT / "ops/vps"
+        # 46 keeps its own sealed delivery. 47 and 48 belong to the later pair (D-146).
+        for origin, numbers, manifest in (
+                (45, (46,), "eee55979d141fd6e35808d0f01de55158022b0f37ae3a9c0162ea4ee94cc19c5"),
+                (46, (47, 48), "9c54aec3c406da6968129d9df6bed36accd63f6b6620bc5bcd66282259646b34")):
+            revision = re.search(rb"^C=([0-9a-f]{40})$", (folder / f"r3-issue-v{numbers[0]}.sh").read_bytes(), re.M)[1].decode()
+            books, delivery = self.pin["reviewed_delivery"](ROOT, revision, origin)
+            self.assertEqual(hashlib.sha256(delivery["SHA256SUMS"]).hexdigest(), manifest)
+            for line in delivery["SHA256SUMS"].decode().splitlines():
+                pin, path = line.split("  ")
+                self.assertEqual(hashlib.sha256(delivery[path]).hexdigest(), pin)
+            for n in numbers:
+                for op in ("issue", "upgrade"):
+                    name = f"r3-{op}-v{n}.sh"
+                    self.assertEqual(books[name], (folder / name).read_bytes())
 
     def test_delivery_seals_new_books_at_the_two_selected_sequences(self):
         generator = runpy.run_path(str(ROOT / 'scripts/gen_r3_runbook_delivery.py'))

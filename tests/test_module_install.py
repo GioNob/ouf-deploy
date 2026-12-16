@@ -179,6 +179,30 @@ class InstallTest(unittest.TestCase):
         self.assertEqual(self.apply(stamp)["status"], "READY")
         self.assertEqual(self.rt.events.count("create"), 1)
 
+    def test_release_directories_cannot_bypass_install_gate(self):
+        retained = [dict(target="/unproven", source="/srv/example")]
+        self.p["csvV2"] = dict(phase="install", retained=retained)
+        # The proof itself is covered elsewhere. Reach the gate with an unproven directory.
+        self.enterContext(patch.object(operation.reviewed, "check_csv_projection"))
+        stamp = self.plan()
+        result = self.apply(stamp)
+        self.assertNotIn("signal:1", self.rt.events)
+        self.assertEqual(result["status"], "HELD", result)
+
+    def test_directory_changed_while_waiting_at_gate(self):
+        stamp = self.plan()
+        process = self.rt.process
+
+        def drift(doc, gated):
+            frame_spec.bind_facts.return_value = ({}, {"ino": 43})
+            return process(doc, gated)
+
+        with patch.object(self.rt, "process", side_effect=drift):
+            result = self.apply(stamp)
+        self.assertIn("gate:1", self.rt.events)
+        self.assertNotIn("signal:1", self.rt.events)
+        self.assertEqual(result["status"], "HELD", result)
+
     def test_gate_resumes_once(self):
         stamp = self.interrupt("at-gate")
         self.assertEqual(self.apply(stamp)["status"], "READY")
@@ -477,6 +501,43 @@ class InstallTest(unittest.TestCase):
         fixture.artifact(self.p, self.root, testedTree="wrong")
         self.assertEqual(install.plan(self.p, self.rt)["reason"], "CI_PROVENANCE_CHANGED")
         self.assertEqual(self.rt.events, [])
+
+    def test_module_install_holds_csv_activation_before_plan(self):
+        import mandate
+        from module_release import frame_spec as installed_spec
+        self.enterContext(patch.object(installed_spec, "bind_facts", return_value=({}, {"ino": 42})))
+        key = "OUF_ONB_ROW_MODEL_V2_ENABLED"
+        self.p["module"] = "onboarding"
+        self.p["install"]["env"].append({"name": key, "value": "true"})
+        self.p["csvV2"] = dict(module="onboarding", phase="activate", export="sha256:" + "a" * 64,
+                               delta=contract.digest({"env": [], "directories": []}),
+                               expected={key: "true"}, retained=[])
+        call, req = fixture.ReleaseTest.governed_dispatch(self)
+        req.update(operation="module-install", schema="ouf.module-install.v1")
+        req["digest"] = mandate.intent(req)
+        with self.assertRaisesRegex(mandate.Held, "^CSV_PROFILE$"):
+            call(0, ".github/workflows/module-install.yml")
+        result = json.loads((self.root / req["run"] / "plan").read_bytes())
+        self.assertEqual(result, {"status": "HELD", "reason": "CSV_PROFILE"})
+        self.assertEqual(self.rt.events, [])
+
+    def test_module_install_never_creates_an_active_csv_module(self):
+        from tests.test_csv_v2_direct import direct_export, environment
+        from tests.test_csv_v2_options import proposed
+        from tools.row_model_profiles import csv_v2 as csv, profile
+
+        data = direct_export()
+        plan = csv.prepare(data)
+        for phase in ("activate", "direct"):
+            for fragment in (profile.csv_delivery(data, phase, proposed(plan, phase))["mcp"],
+                             profile.csv_retention(data, phase)["mcp"]):
+                entry = dict(self.p, **fragment, module="mcp")
+                body = {"Env": environment("mcp", data["properties"])}
+                with self.subTest(phase=phase, mode=fragment["csvV2"]["mode"]), \
+                        patch.object(frame_spec, "create_with_custody", return_value=(body, [])), \
+                        install.public_output.scope(entry), \
+                        self.assertRaisesRegex(contract.Held, "CSV_PREDECESSOR_REQUIRED"):
+                    install.approved_custody(entry, {}, {})
 
     def test_mandate_entrypoint_replay_review_and_pointer(self):
         import mandate

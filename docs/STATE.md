@@ -1,5 +1,33 @@
 # Stato corrente OUF
 
+16 dicembre 2026 · Task 153. [CSV v2](OUF_CSV_V2_CONFIG.md) ammette
+`activate` e `direct` su esportazione completa dopo D-148…D-152 e
+riconciliazione OWNER al banco. Opzioni spente per impostazione predefinita.
+Verifica offline. Per il sito restano esportazione privata, inventario
+repliche per il diretto, confronto con M8 e verifica dei materiali, dei
+permessi e dei rilasci dei moduli. Dopo la review A2 ricompila ogni fase
+dall’esportazione privata, i ritorni non dipendono dalla scadenza e il solo
+cambio immagine usa un mantenimento esplicito. Nessuna modifica runtime o
+concessione THS.
+
+16 dicembre 2026 · Task 137. [Semantic 47/48](OUF_SEMANTIC_PAIR_47_48.md)
+preparata offline da #88 e #92. Inventari sorgente V1–33 e V1–38,
+profilo D-080 bloccato dai campi mancanti. Acquisire gli artefatti CI,
+confermare la base di #92 e definire i limiti della prova prima di
+generare la coppia. Libri correnti invariati, nessuna accensione.
+
+15 dicembre 2026 · Task 119-b. La [tabella di ripresa A2](OUF_SEMANTIC_T2_RELEASE_ANY_ORIGIN.md#ripresa-e-ritorno-della-coda-sql)
+descrive il prefisso SQL verificato e il ritorno alla 46. Dai prefissi
+intermedi senza qualifica si completa la coda prima di tornare, senza
+firmare B. D-080 usa l'inventario firmato e distingue config ID e
+manifesto runtime. Preparazione offline, D-146 resta il percorso corrente.
+
+15 dicembre 2026 · Task 119. L'[opzione B con cambio immagine](OUF_SEMANTIC_T2_RELEASE_ANY_ORIGIN.md#opzione-b-con-cambio-immagine)
+è predisposta solo offline. D-146 resta il percorso corrente. Mancano
+decisione umana, artefatto definitivo, approvazione della coda SQL e
+qualifica D-080 della coppia. Nessun ritiro del ritorno di A, firma di
+sito o intervento runtime.
+
 15 dicembre 2026 · Task 94-c. L'[impronta v5 di D-144](design/SEMANTIC_ROW_MODEL_SWITCHES.md#materiali-e-credenziali-runtime-task-94)
 conserva i byte della configurazione e verifica le credenziali opache
 tramite struttura e metadati stabili, anche sul CID entrante. Gli URL

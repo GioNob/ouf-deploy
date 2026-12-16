@@ -189,6 +189,28 @@ class PinnedReleaseTest(unittest.TestCase):
             facts = d080.verify_package(ci, root, root, api.__getitem__)
             self.assertEqual(facts["imageId"], config)
             self.assertEqual(set(facts["verifiedImageIds"]), {config, facts["deployedManifestDigest"]})
+            paired = dict(ci, archiveSha256=facts["archiveSha256"], runtimeImageId=config,
+                          publisherImageId=facts["deployedManifestDigest"])
+            (root / "correct").mkdir()
+            correct = dict(paired, runtimeImageId=facts["deployedManifestDigest"], publisherImageId=config)
+            self.assertEqual(d080.verify_package(correct, root, root / "correct", api.__getitem__), facts)
+            (root / "swapped").mkdir()
+            with self.assertRaisesRegex(Held, "CONFIG_ID|MANIFEST"):
+                d080.verify_package(paired, root, root / "swapped", api.__getitem__)
+            (root / "wrong-input").mkdir()
+            with self.assertRaisesRegex(Held, "PUBLISHER_CONFIG_ID"):
+                d080.verify_package(dict(correct, publisherImageId="sha256:" + "9"*64), root,
+                                    root / "wrong-input", api.__getitem__)
+            # A ZIP declaring the OCI digest as the publisher's config must fail
+            # even if the caller also exchanges both pins.
+            reversed_ci = dict(paired)
+            artifact({"ci": reversed_ci}, root, qualifiedInCiOnly=True, targetApplyAuthorized=False,
+                     humanBudgetGranted=False, releaseAcceptance=False,
+                     flywayMigrations=[dict(name="V1__init.sql", sha256="d" * 64)])
+            del reversed_ci["imageId"]
+            (root / "swapped-zip").mkdir()
+            with self.assertRaisesRegex(Held, "PUBLISHER_CONFIG_ID_CHANGED"):
+                d080.verify_package(reversed_ci, root, root / "swapped-zip", api.__getitem__)
             api["/git/commits/" + TESTED]["parents"] = []
             (root / "second").mkdir()
             with self.assertRaisesRegex(Held, "TESTED_TREE_CHANGED"):
@@ -642,6 +664,9 @@ class FrameFixture(ReceiptFixture):
                        beginDecision=record["events"]["BEGIN"], urgentEvent=record["events"].get("URGENT"))
             calc = dict(cid=record["control"], image=self.images["candidate"], harnessSha256="7"*64,
                         materialsSha256="5"*64, localConfigurationDigest=record["second"]["configurationDigest"])
+            if record["target"] == on:
+                calc["projection"] = dict(profileSha256="a"*64, sourceCid="8"*64, targetCid="f"*64,
+                                          targetMaterialsSha256="b"*64)
             write(role, dict(record, firstSQL=sql, secondSQL=sql, calculation=calc))
 
     def corrupt(self, name, mutate, reason):
@@ -779,11 +804,120 @@ class MirrorReceiptTest(FrameFixture):
         self.corrupt("return.env", lambda v: v.update(OUF_SEM_REVIEW_BATCH_ENABLED="false"), "SWITCHES")
         self.corrupt("candidate.env", lambda v: v.update(OUF_ONTOPIA_MIRROR_ENABLED="false"), "SWITCHES")
         self.corrupt("49", lambda v: v.update(stopped="0"*64), "FRAME_STOP")
+        self.corrupt("48", lambda v: v["calculation"].pop("projection"), "LOCAL_DIGEST")
+        self.corrupt("48", lambda v: v["calculation"]["projection"].update(targetCid="9"*64), "PROJECTION")
         self.corrupt("48", lambda v: v["second"].update(configurationDigest="1"*64), "OBSERVATION")
         self.corrupt("return.jobs", lambda v: v["return"].update(v2=None), "FRAME_FINGERPRINT")
         self.corrupt("return.jobs", lambda v: v["return"].update(legacy="f"*64), "FRAME_FINGERPRINT")
         self.corrupt("return.jobs", lambda v: v["candidate"].update(rowHash="f"*64), "JOBS_CHANGED")
         self.corrupt("return.callbacks", lambda v: v.update(requests=4), "CALLBACK_ON_RETURN")
+
+
+class PairReceiptTest(FrameFixture):
+    frame = "88b"
+
+    def setUp(self):
+        super().setUp()
+        fixture = d080.profile(self.env)
+        evidence = d080.load(self.target / "candidate.json")
+        self.env.update(D080_PREDECESSOR_PR="pair", D080_CANDIDATE_COMMIT="f"*40,
+                        D080_CANDIDATE_RUN="14", D080_CANDIDATE_ARTIFACT="15",
+                        D080_CANDIDATE_ZIP_SHA256="d"*64, D080_CANDIDATE_IMAGE_ID="sha256:"+"f"*64)
+        self.scripts.extend(["V34__fixture.sql", "V35__fixture.sql"])
+        rows = [dict(name=name, checksum=-i, sha256="c"*64) for i, name in enumerate(self.scripts, 1)]
+        def side(facts, migrations, pin):
+            ci = {k: facts[k] for k in ("repository", "pullRequest", "runId", "runAttempt", "artifactId",
+                                         "sourceCommit", "sourceTree", "zipSha256")}
+            ci.update(imageId=facts["deployedManifestDigest"], workflow="module-ci.yml",
+                      manifestSchema=d080.SEMANTIC_SCHEMA, imageName="ouf-semantic-registry")
+            data = dict(ci=ci, migrations=migrations, sourceBranch=facts["sourceBranch"],
+                        archiveSha256=pin*64, harnessSha256=pin*64, testedCommit=facts["testedCommit"])
+            facts.update(archiveSha256=pin*64, runtimeImageId=ci["imageId"], migrations=d080.ci_inventory(data),
+                         manifestSchema=ci["manifestSchema"], imageName=ci["imageName"])
+            return data
+        source = side(evidence, rows[:-2], "7")
+        d080.dump(self.target / "baseline.json", evidence)
+        new = dict(evidence, sourceCommit="f"*40, testedCommit="1"*40, runHead="1"*40, sourceTree="2"*40,
+                   sourceBranch="candidate", baseBranch=evidence["sourceBranch"], pullRequest=105, artifactId=15,
+                   runId=14, zipSha256="d"*64, artifactName="semantic-registry-governed-image-14",
+                   imageId="sha256:"+"f"*64, deployedManifestDigest="sha256:"+"e"*64)
+        new["publisherImageId"] = new["imageId"]
+        new["verifiedImageIds"] = [new["imageId"], new["deployedManifestDigest"]]
+        target = side(new, rows, "8")
+        (self.target / "candidate.json").unlink()
+        d080.dump(self.target / "candidate.json", new)
+        self.spec = dict(fixture=self.frame, drain=fixture["drain"], imageChange=dict(source=source, target=target),
+                         baseBranches=dict(source=evidence["baseBranch"], target=new["baseBranch"]))
+        for name in ("81", "85", self.frame):
+            shutil.copy(d080.PIN_DIR / (name+".json"), self.root)
+        self.enterContext(patch.object(d080, "PIN_DIR", self.root))
+        d080.dump(self.root / "pair.json", self.spec)
+        for suffix in ("db", "population.json"):
+            shutil.copy(self.trace / ("baseline."+suffix), self.trace / ("migrate-target."+suffix))
+        for phase in ("migrate-target", "candidate", "return"):
+            (self.trace / (phase+".history")).write_text(self.history(len(rows)))
+        (self.trace / "candidate.app").write_text("f"*64 + " " + new["runtimeImageId"])
+        for old, role in (("48", "47"), ("49", "48")):
+            record = d080.load(self.trace / (old+".json"))
+            for k in ("firstSQL", "secondSQL"):
+                record[k]["beginDecision"] = "ci-"+role
+            record["events"] = dict(BEGIN="ci-"+role, ACTIVATE="ci-"+role)
+            if role == "47":
+                record["calculation"].update(image=new["runtimeImageId"], harnessSha256="8"*64)
+            (self.trace / (role+".json")).write_text(json.dumps(record))
+        (self.trace / "49.json").unlink()
+        (self.trace / "materials").write_text("missing")
+        shutil.copytree(self.trace, self.root / "second")
+        (self.root / "second").rename(self.trace / "corrupt")
+        (self.trace / "corrupt/materials").write_text("corrupt")
+        for path in (self.trace / "corrupt").glob("*.db"):
+            path.write_text("a"*64 + " 111 1234")
+
+    def test_pair_non_contiguous_signed_history(self):
+        path = self.root / "pair.json"
+        facts = self.target / "candidate.json"
+        for file in (path, facts):
+            file.write_text(file.read_text().replace("V35__", "V107__"))
+        candidate = d080.load(facts)
+        candidate["migrations"].sort(key=lambda row: row["name"])
+        facts.write_text(json.dumps(candidate))
+        for trace in (self.trace, self.trace / "corrupt"):
+            for phase in ("migrate-target", "candidate", "return"):
+                history = trace / (phase + ".history")
+                history.write_text(history.read_text().replace("35:V35__", "107:V107__"))
+        self.assertEqual(self.seal()["steps"][-1]["history"][-1]["version"], 107)
+        good = history.read_text().splitlines()
+        for bad in (good[:-1], good + good[-1:], good[:-2] + good[-2:][::-1],
+                    good[:-1] + [good[-1].replace("107:", "35:")]):
+            history.write_text("\n".join(bad))
+            with self.assertRaisesRegex(Held, "HISTORY"):
+                self.seal()
+
+    def test_pair_dispatch_requires_publisher_config_id(self):
+        with patch.dict(self.env, D080_CANDIDATE_IMAGE_ID="sha256:"+"e"*64), self.assertRaisesRegex(Held, "CONFIG_ID"):
+            self.seal()
+
+    def test_pair_two_real_images_and_both_material_failures(self):
+        result = self.seal()
+        self.assertEqual(list(result["transitions"]), ["46", "47", "48"])
+        self.assertEqual(result["images"]["predecessor"]["runtimeImageId"], self.images["candidate"])
+        self.assertEqual(result["corrupt"]["steps"][-1]["history"], result["steps"][-2]["history"])
+        self.corrupt("47", lambda obj: obj["calculation"].update(harnessSha256="7"*64), "D080_HARNESS")
+        self.corrupt("48", lambda obj: obj["calculation"].update(image=self.env["D080_CANDIDATE_IMAGE_ID"]), "LOCAL_DIGEST")
+        history = self.trace / "corrupt/return.history"
+        history.write_text(history.read_text().replace(":-35:", ":1:"))
+        with self.assertRaisesRegex(Held, "HISTORY_PIN"):
+            self.seal()
+
+    def test_pair_refuses_inventory_swap_and_unqualified_artifact(self):
+        with patch.dict(self.env, D080_CANDIDATE_ARTIFACT="17"), self.assertRaisesRegex(Held, "CANDIDATE_PIN"):
+            self.seal()
+        facts = d080.load(self.target / "candidate.json")
+        facts["migrations"] = d080.load(self.target / "baseline.json")["migrations"]
+        (self.target / "candidate.json").unlink()
+        d080.dump(self.target / "candidate.json", facts)
+        with self.assertRaisesRegex(Held, "RECEIPT_PIN"):
+            self.seal()
 
 
 class ReceiptTest(ReceiptFixture):

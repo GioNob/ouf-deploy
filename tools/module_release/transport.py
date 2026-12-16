@@ -83,7 +83,7 @@ def select(ci, run_id, artifact_id, api, *, artifact_prefix=None):
                            artifact_prefix=artifact_prefix)
 
 
-def transport(profile, run_id, artifact_id, inbox):
+def select_transport(profile, run_id, artifact_id):
     module = profile.get("module")
     spec = profile["ci"]
     if spec.get("manifestSchema") == VERTICAL_MOCK_SCHEMA:
@@ -96,28 +96,44 @@ def transport(profile, run_id, artifact_id, inbox):
         validate_ci(profile["ci"])
         require(all(ci[k] == profile["ci"][k] for k in ("runId", "runAttempt", "artifactId", "zipSha256")),
                 "TRANSPORT_PIN_CHANGED")
+    return ci, pinned
+
+
+def download(ci, directory):
+    path = Path(directory) / (ci["zipSha256"] + ".zip")
+    with path.open("xb") as out:
+        github(f"repos/{ci['repository']}/actions/artifacts/{ci['artifactId']}/zip", out)
+        out.flush()
+        os.fsync(out.fileno())
+    return path
+
+
+def verified_receipt(profile, ci, pinned, directory):
+    module = profile.get("module")
     prefix = "repos/" + ci["repository"]
-    require(inbox.is_absolute() and inbox.is_dir(), "TRANSPORT_INBOX_REQUIRED")
-    with tempfile.TemporaryDirectory(dir=inbox) as tmp:
-        path = Path(tmp) / (ci["zipSha256"] + ".zip")
-        with path.open("xb") as out:
-            github(f"{prefix}/actions/artifacts/{artifact_id}/zip", out)
-            out.flush()
-            os.fsync(out.fileno())
-        receipt = package({"ci": ci, "inbox": tmp}, transport=not pinned, migrations_field=profile.get("migrationsField"))
-        verify_tested_tree(ci, receipt, lambda path: github(prefix + path))
-        final = inbox / path.name
-        try:
-            os.link(path, final)
-        except FileExistsError:
-            with final.open("rb") as existing:
-                require(checksum(existing) == ci["zipSha256"], "EXISTING_TRANSPORT_CHANGED")
+    receipt = package({"ci": ci, "inbox": directory}, transport=not pinned, migrations_field=profile.get("migrationsField"))
+    verify_tested_tree(ci, receipt, lambda path: github(prefix + path))
     fields = ("repository", "sourceCommit", "sourceTree", "runId", "runAttempt", "artifactId", "zipSha256")
     if module in PUBLISHER_RECEIPT_MODULES or ci.get("publisherFormat") == "acquisition-mcp":
         fields += ("workflow", "pullRequest")
     if ci.get("publisherFormat") == "acquisition-mcp":
         fields += ("sourceBranch",)
     return {k: ci[k] for k in fields} | receipt
+
+
+def transport(profile, run_id, artifact_id, inbox):
+    ci, pinned = select_transport(profile, run_id, artifact_id)
+    require(inbox.is_absolute() and inbox.is_dir(), "TRANSPORT_INBOX_REQUIRED")
+    with tempfile.TemporaryDirectory(dir=inbox) as tmp:
+        path = download(ci, tmp)
+        receipt = verified_receipt(profile, ci, pinned, tmp)
+        final = inbox / path.name
+        try:
+            os.link(path, final)
+        except FileExistsError:
+            with final.open("rb") as existing:
+                require(checksum(existing) == ci["zipSha256"], "EXISTING_TRANSPORT_CHANGED")
+    return receipt
 
 
 def main(argv=None):

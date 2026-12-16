@@ -219,16 +219,16 @@ def applied_migrations(database, plan):
     return plan["rows"][:count]
 
 
-def apply(root, run, database, plan, rows, scripts, guard, *, effect_guard=None):
+def apply(root, run, database, plan, rows, scripts, guard, *, effect_guard=None, exact=False):
     current = proposal(database, rows, scripts)
-    need({**current, "applied": plan["applied"]} == plan and current["applied"] >= plan["applied"],
+    need(current == plan if exact else {**current, "applied": plan["applied"]} == plan and current["applied"] >= plan["applied"],
          "SEMANTIC_MIGRATION_PLAN_DRIFT")
     count = current["applied"]
-    journal = Journal(root / ("semantic-db-" + digest([database.db, plan["databaseOid"]])))
+    journal = Journal(journal_path(root, database, plan))
     for index, row in enumerate(rows):
         # Stable identity across dispatches, including a fresh plan after a lost receipt.
-        before = {"databaseOid": plan["databaseOid"], "history": plan["marker"] + rows[:index] or None}
-        effect = {"before": digest(before), "migration": row, "sha256": hashlib.sha256(scripts[row["script"]]).hexdigest()}
+        sha256 = hashlib.sha256(scripts[row["script"]]).hexdigest()
+        before, effect = sql_effect(plan, rows, index, sha256)
         name = "sql-" + digest(effect)
         claim, receipt = (journal.path / (name + suffix) for suffix in (".claim", ".receipt"))
         if index < count:
@@ -279,3 +279,39 @@ def observation_timeout(deadline):
     timeout = 12 if deadline is None else min(12, deadline - time.monotonic())
     need(timeout > 0, "INGRESS_WINDOW_EXPIRED")
     return timeout
+
+
+def journal_path(root, database, plan):
+    return root / ("semantic-db-" + digest([database.db, plan["databaseOid"]]))
+
+
+def sql_effect(plan, rows, index, sha256):
+    before = {"databaseOid": plan["databaseOid"], "history": plan["marker"] + rows[:index] or None}
+    return before, {"before": digest(before), "migration": rows[index], "sha256": sha256}
+
+
+def checked_prefix(root, database, frozen, rows, hashes, source_count, *, deadline=None):
+    """Observe the signed queue without creating a journal or repairing any evidence."""
+    facts = current_history(database, deadline)
+    marker, count = prefix(facts, rows, database.db["schema"])
+    need(facts["databaseOid"] == frozen["databaseOid"] and marker == frozen["marker"]
+         and source_count <= frozen["applied"] <= count
+         and frozen["rows"] == rows[:frozen["applied"]], "MIGRATION_RECOVERY_HISTORY_DRIFT")
+    directory = journal_path(root, database, frozen)
+    missing = []
+    for index, row in enumerate(rows):
+        _, effect = sql_effect(frozen, rows, index, hashes[row["script"]])
+        stamp = digest(effect)
+        claim = directory / ("sql-" + stamp + ".claim")
+        receipt = claim.with_suffix(".receipt")
+        if not claim.exists():
+            need((index < source_count or index >= count) and not receipt.exists(), "UNCLAIMED_MIGRATION")
+            continue
+        # A failed transaction can leave a claim for the first pending row only.
+        need(index <= count and read(claim) == effect, "MIGRATION_CLAIM_DRIFT")
+        expected = {"planSha256": stamp, "result": row}
+        if receipt.exists():
+            need(index < count and read(receipt) == expected, "MIGRATION_RECEIPT_DRIFT")
+        elif index < count:
+            missing.append((receipt, expected))
+    return dict(frozen, rows=rows[:count], applied=count), missing

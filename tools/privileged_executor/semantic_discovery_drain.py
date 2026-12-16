@@ -17,8 +17,9 @@ from mandate import Held, digest, need
 from module_release.contract import Held as EngineHeld
 from module_release.docker import Docker
 import semantic_database as database
-from semantic_t2_install_books import (STEP_A, channel_source, check_configtree, check_drain_observation, check_java_keys,
-                                       competing_property, drain_profile, drained_file, evidence_digest, row_bytes, unique)
+from semantic_t2_install_books import (STEP_A, STEP_B, channel_source, check_configtree, check_drain_observation,
+                                       check_credential_paths, check_java_keys, competing_property, credential_file, drain_profile, drained_file,
+                                       check_image_side, evidence_digest, image_pair, row_bytes, row_mounts, sql_rows, unique)
 from store import read, save
 
 
@@ -72,6 +73,33 @@ def calculator_command(inputs_only):
             "-cp", "/app/application.jar", "org.springframework.boot.loader.launch.PropertiesLauncher"]
 
 
+def credential_paths(entries, mounts):
+    """Map declarations without touching the files, including on the way back."""
+    for key, value in entries.items():
+        if not credential_file(key):
+            continue
+        path = PurePosixPath(value)
+        need(re.fullmatch(r"/[A-Za-z0-9_./-]+", value) and normalized_absolute(value)
+             and path.parts[1:2] not in KERNEL_ROOTS, MATERIALS)
+        sources = [Path(m["Source"]).joinpath(*path.relative_to(m["Destination"]).parts)
+                   for m in mounts if path.is_relative_to(m["Destination"]) and m["RW"] is False]
+        need(len(sources) == 1, MATERIALS)
+        yield sources[0]
+
+
+def source_credentials(model, config, mounts):
+    # A new reference can select a file on an existing bind, even via a
+    # different destination. Never require a B-only bind to exist on return.
+    if model.get("roles") != STEP_B:
+        return set()
+    extra = model["additions"]
+    entries = dict(entry.split("=", 1) for entry in config["Env"])
+    entries.update(extra["env"])
+    _, projected = row_mounts(dict(HostConfig={}, Mounts=mounts), extra, need)
+    return {path for path in credential_paths(entries, projected)
+            if any(path.is_relative_to(m["Source"]) for m in mounts)}
+
+
 def check_inputs(config, env, mounts, *, pending=None, references=None):
     entries = dict(entry.split("=", 1) for entry in env)
     # A dotted ENV key is never a configuration definition.
@@ -101,15 +129,20 @@ def check_inputs(config, env, mounts, *, pending=None, references=None):
             raise Held(MATERIALS) from None
     if references is not None:
         references.launch(config, entries, cmd if entry == ENTRY else entry + cmd, jvm, mounts)
+    protected = references.protected if references is not None else set()
+    if entries.get("OUF_SEM_ROW_MODEL_ENABLED") == "true" or any(
+            credential_file(k) and k.startswith(("OUF_SEM_ROW_MODEL_", "OUF_SEMANTIC_ROWMODEL_")) for k in entries):
+        protected.update(credential_paths(entries, mounts))
     options = entry + cmd + jvm + calculator_command(False)
+    argfiles = [channel_source(token, False, mounts, material_check) for token in options if token.startswith("@")]
+    check_credential_paths(protected, argfiles, tree, material_check)
+    for path in argfiles:
+        if references is not None:
+            # The subsequent byte commitment must cover this very parse.
+            references.argfiles.setdefault(path, path.lstat())
+        check_java_keys(path, material_check, inspect_property=remember)
     for token in options:
-        if token.startswith("@"):
-            path = channel_source(token, False, mounts, material_check)
-            if references is not None:
-                # The subsequent byte commitment must cover this very parse.
-                references.argfiles.setdefault(path, path.lstat())
-            check_java_keys(path, material_check, inspect_property=remember)
-        elif token.startswith("-D"):
+        if token.startswith("-D"):
             properties.add(token[2:].partition("=")[0])
     for value in [*env, *options, *names, *decoded]:
         check_placeholders(value, names, properties, pending=pending)
@@ -129,6 +162,7 @@ class MaterialReferences:
     def __init__(self):
         self.paths = set()
         self.credentials = set()
+        self.protected = set()
         self.argfiles = {}
         self.closed = False
 
@@ -185,7 +219,7 @@ class MaterialReferences:
                 continue
             elif re.sub("[^A-Z0-9]", "", key.upper()).startswith(("SPRINGCONFIG", "SPRINGAPPLICATIONJSON")):
                 self.closed = False
-            elif key.endswith(("_TOKEN_FILE", "_SECRET_FILE", "_CREDENTIAL_FILE")):
+            elif credential_file(key):
                 if (re.fullmatch(r"/[A-Za-z0-9_./-]+", value) and normalized_absolute(value)
                         and PurePosixPath(value).parts[1:2] not in KERNEL_ROOTS):
                     self.credentials.add(PurePosixPath(value))
@@ -355,8 +389,9 @@ def checked_configuration(config, mounts, image, *, pending=None, references=Non
     return frame, check_inputs(config, effective, mounts, pending=pending, references=references)
 
 
-def material_observation(config, mounts, image, harness_sha, root, pending):
+def material_observation(config, mounts, image, harness_sha, root, pending, protected=()):
     refs = MaterialReferences()
+    refs.protected.update(protected)
     frame, channels = checked_configuration(config, mounts, image, pending=pending, references=refs)
     bindings = {PurePosixPath(m["Destination"]): Path(m["Source"]) for m in frame["Mounts"]}
     host = {dest: inventory(source) for dest, source in bindings.items()}
@@ -364,6 +399,9 @@ def material_observation(config, mounts, image, harness_sha, root, pending):
         need(unchanged(before, path.lstat()), MATERIALS)
     hashes = collect_tree(*channels, pending, refs, bindings, host)
     opaque = classify(refs, bindings, host)
+    # v5 falls back to bytes on ambiguity. A credential declared by B
+    # must instead be rejected before attempting to open it.
+    need(refs.protected <= opaque, MATERIALS)
 
     contents = {}
     views = []
@@ -392,7 +430,8 @@ MATERIAL_PAUSE = 0.250
 GATE_RETRY_PAUSE = 0.025
 
 
-def material_frame(config, mounts, image, harness_sha, *, root=None, pending=None, expected=None, deadline=None):
+def material_frame(config, mounts, image, harness_sha, *, root=None, pending=None, expected=None, deadline=None,
+                   protected=()):
     """Establish a pin from a stable pair, or confirm an existing pin in one complete observation."""
     previous = None
     gated = expected is not None and deadline is not None
@@ -407,7 +446,7 @@ def material_frame(config, mounts, image, harness_sha, *, root=None, pending=Non
         need(deadline is None or time.monotonic() < deadline, MATERIALS)
         current = None if pending is None else set(pending)
         try:
-            frame = material_observation(config, mounts, image, harness_sha, root, current)
+            frame = material_observation(config, mounts, image, harness_sha, root, current, protected)
         except (FileNotFoundError, UnstableRead):
             previous = None
             continue
@@ -421,9 +460,9 @@ def material_frame(config, mounts, image, harness_sha, *, root=None, pending=Non
     raise Held(MATERIALS)
 
 
-def materials(config, mounts, image, harness_sha, *, root=None, expected=None, deadline=None):
+def materials(config, mounts, image, harness_sha, *, root=None, expected=None, deadline=None, protected=()):
     return digest(material_frame(config, mounts, image, harness_sha, root=root, pending=set(),
-                                 expected=expected, deadline=deadline))
+                                 expected=expected, deadline=deadline, protected=protected))
 
 
 def readonly_mount(mount):
@@ -518,24 +557,69 @@ def calculate(socket, image, harness, config, mounts, *, inputs_only=False, requ
     return lines[0][5:].decode("ascii")
 
 
+def target_mounts(plan):
+    origin = plan["template"]
+    additions = plan["rowModel"].get("additions")
+    if additions is None:
+        return origin["Mounts"]
+    host, mounts = row_mounts(origin, additions, need)
+    need(digest(host) == digest(plan["request"]["HostConfig"]), MATERIALS)
+    return mounts
+
+
+def check_added_materials(model, inputs):
+    for item in model.get("additions", {}).get("mounts", []):
+        need(inputs["contents"][item["target"]] == item["sha256"], MATERIALS)
+
+
+def harness_pin(model, side):
+    if "imageChange" in model:
+        return model["imageChange"][side]["harnessSha256"]
+    return model["discoveryDrain"]["harnessSha256"]
+
+
+def verify_target_materials(plan):
+    """Repeat the B pin on the reviewed request just before drain and CREATE."""
+    model = plan["rowModel"]
+    if model["roles"] != STEP_B:
+        return
+    profile = model["discoveryDrain"]
+    try:
+        inputs = material_frame(plan["request"], target_mounts(plan), model["targetImage"],
+                                harness_pin(model, "target"), pending=set(), expected=profile["targetMaterialsSha256"])
+        check_added_materials(model, inputs)
+    except (OSError, KeyError, TypeError, ValueError, RuntimeError):
+        raise Held(MATERIALS) from None
+
+
 def reviewed_calculations(cfg, frame):
     model = frame["rowModel"]
     profile = model["discoveryDrain"]
-    image = model["targetImage"]  # #88 also computes the local projection of #85
-    ci = frame["successorImage"]["ci"]
-    need(ci["pullRequest"] == 88 and ci["sourceCommit"] == "2f3c3a8187feb2ef8684a9899316082d991caef0"
-         and ci["imageId"] == image, CALCULATOR)
-    pin = profile["harnessSha256"]
+    pair = model.get("imageChange")
+    if pair is not None:
+        image_pair(pair, need)
+        for side, field in (("source", "predecessorImage"), ("target", "successorImage")):
+            check_image_side(frame[field], pair[side], need)
+            need(pair[side]["ci"]["imageId"] == model[side + "Image"], CALCULATOR)
+    else:
+        ci = frame["successorImage"]["ci"]
+        need(ci["pullRequest"] == 88 and ci["sourceCommit"] == "2f3c3a8187feb2ef8684a9899316082d991caef0"
+             and ci["imageId"] == model["targetImage"], CALCULATOR)
     site = cfg["semanticT2Base"]["releases"][str(model["origin"])]["site"]
-    harness = Path(site["path"]).with_name(HARNESS)
     result = {}
-    mounts = frame["template"]["Mounts"]
     try:
-        for side, config in (("source", frame["template"]["Config"]), ("target", frame["request"])):
+        for side, config, mounts in (("source", frame["template"]["Config"], frame["template"]["Mounts"]),
+                                     ("target", frame["request"], target_mounts(frame))):
             runtime_image = model[side + "Image"]
+            image = runtime_image if pair else model["targetImage"]
+            pin = harness_pin(model, side)
+            harness = Path(site["path"]).with_name(side + "-" + HARNESS if pair else HARNESS)
             need(config["Image"] == runtime_image, MATERIALS)
+            protected = source_credentials(model, config, mounts) if side == "source" else ()
             inputs = material_frame(config, mounts, runtime_image, pin, pending=set(),
-                                    expected=profile[side + "MaterialsSha256"])
+                                    expected=profile[side + "MaterialsSha256"], protected=protected)
+            if side == "target":
+                check_added_materials(model, inputs)
             required = inputs["activeReferences"]
             sha = digest(inputs)
             need(sha == profile[side + "MaterialsSha256"], MATERIALS)
@@ -550,7 +634,7 @@ def reviewed_calculations(cfg, frame):
                 calculate(cfg["socket"], runtime_image, harness, config, mounts, inputs_only=True, required=required)
             local = calculate(cfg["socket"], image, harness, config, mounts, required=required)
             need(local == profile[side + "Digest"], CALCULATOR)
-            need(sha == materials(config, mounts, runtime_image, pin, expected=sha)
+            need(sha == materials(config, mounts, runtime_image, pin, expected=sha, protected=protected)
                  and hashlib.sha256(row_bytes(harness, need, private=False)).hexdigest() == pin, MATERIALS)
             result[side] = {"localConfigurationDigest": local, "materialsSha256": sha}
     except (OSError, KeyError, TypeError, ValueError, RuntimeError):
@@ -566,8 +650,9 @@ def verify_materials(plan, side, doc, cid, *, pid=None, deadline=None):
         if pid is not None:
             need(type(pid) is int and pid > 0 and doc["State"]["Pid"] == pid, MATERIALS)
         root = Path("/proc") / str(pid) / "root" if pid is not None else None
-        sha = materials(doc["Config"], doc["Mounts"], doc["Image"], profile["harnessSha256"],
-                        root=root, expected=profile[side + "MaterialsSha256"], deadline=deadline)
+        protected = source_credentials(model, doc["Config"], doc["Mounts"]) if side == "source" else ()
+        sha = materials(doc["Config"], doc["Mounts"], doc["Image"], harness_pin(model, side),
+                        root=root, expected=profile[side + "MaterialsSha256"], deadline=deadline, protected=protected)
         need(sha == profile[side + "MaterialsSha256"] == plan["discoveryCalculations"][side]["materialsSha256"],
              MATERIALS)
     except (OSError, KeyError, TypeError, ValueError, RuntimeError):
@@ -613,8 +698,18 @@ class History:
         receipt = run / "discovery-begin.receipt"
         committed = {"planSha256": digest(claim), "result": {"generation": initial["generation"], "action": "BEGIN"}}
         previous = {**committed, "result": {"generation": initial["generation"], "state": "DRAINING"}}
+        expected = plan["rowDatabase"]
+        if ("imageChange" in self.model and direction == "forward" and expected != self.plan["rowDatabase"]):
+            # A gated resume or a return can inherit the same pre-migration fence.
+            pair = self.model["imageChange"]
+            need(expected["rows"] == sql_rows(pair["source"]) and expected["applied"] == len(expected["rows"]), HELD)
+            rows = sql_rows(pair["target"])
+            count = self.plan["rowDatabase"]["applied"]
+            need(type(count) is int and expected["applied"] <= count <= len(rows)
+                 and ("successorImage" in self.plan or count == len(rows)), HELD)
+            expected = dict(expected, rows=rows[:count], applied=count)
         need(plan["rowModel"] == self.model and plan["rowSiteSha256"] == self.site
-             and plan["old"] == self.plan["old"] and plan["rowDatabase"] == self.plan["rowDatabase"]
+             and plan["old"] == self.plan["old"] and expected == self.plan["rowDatabase"]
              and self.roles[direction] == self.role and initial["decision"] == digest(plan)
              and receipt.is_file() and (run / "discovery-begin.claim").is_file()
              and read(run / "discovery-begin.claim") == claim

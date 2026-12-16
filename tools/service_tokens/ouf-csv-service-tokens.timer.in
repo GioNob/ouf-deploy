@@ -1,0 +1,11 @@
+[Unit]
+Description=Rinnovo periodico dei token di servizio CSV v2
+
+[Timer]
+Unit=ouf-csv-service-tokens.service
+OnBootSec=@BOOT_SECONDS@s
+OnUnitActiveSec=@INTERVAL_SECONDS@s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target
