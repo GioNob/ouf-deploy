@@ -188,7 +188,8 @@ def giro(banco: Banco, argomenti) -> int:
     interno = f"/sessioni/{nome}/"
     comando = ("run", "--rm", "--no-deps", "-T", "driver", "-m", "tools.composed_csv.driver",
                "/sessioni/driver.json", interno + "dati.csv", interno + "umano.json", interno + "esito.json",
-               "--oracle", interno + "dati.oracle.json", "--open", str(argomenti.apri))
+               "--oracle", interno + "dati.oracle.json", "--open", str(argomenti.apri),
+               *(f"--declare={colonna}" for colonna in argomenti.dichiara))
     if argomenti.guasto:
         return _giro_con_guasto(banco, comando, cartella / nome / "registro.jsonl")
     return compose(banco, "--progress", "quiet", *comando, "--registry", interno + "registro.jsonl").returncode
@@ -328,7 +329,8 @@ def esame(banco: Banco, argomenti) -> int:
     for nome in argomenti.csv:
         esiti[nome] = percorso(banco, argparse.Namespace(csv=dati / f"{nome}.csv", umano=dati / f"{nome}.human.json",
                                                      registro=dati / f"{nome}.jsonl", modello="registro",
-                                                     apri=argomenti.apri, guasto=argomenti.guasto))
+                                                     apri=argomenti.apri, dichiara=argomenti.dichiara,
+                                                     guasto=argomenti.guasto))
     print("esito per CSV (0 superato, 2 blocco semantico motivato):", esiti)
     return int(any(esiti.values()))
 
@@ -408,6 +410,8 @@ def main() -> None:
     comando.add_argument("--seme", type=int, default=secrets.randbelow(10**6))
     comando.add_argument("--righe", type=int, default=240)
     comando.add_argument("--apri", type=int, default=0, metavar="N", help="colonne che la persona rende pubbliche nella scheda")
+    comando.add_argument("--dichiara", action="append", default=[], metavar="COLONNA",
+                         help="colonna con avviso che la persona sintetica dichiara senza dati personali")
     comando.add_argument("--guasto", action="store_true", help="M8 risponde 503 una volta durante la scelta della classe")
     comando = comandi.add_parser("sostituisci", help="riavvia i servizi dei moduli appena ricostruiti, senza toccare il resto")
     comando.add_argument("moduli", nargs="+", choices=MODULI)
@@ -427,6 +431,7 @@ def main() -> None:
     comando.add_argument("registro", type=Path, help="letture del modello, una per riga")
     comando.add_argument("--modello", default="registro")
     comando.add_argument("--apri", type=int, default=0)
+    comando.add_argument("--dichiara", action="append", default=[], metavar="COLONNA")
     comando.add_argument("--guasto", action="store_true")
     argomenti = analisi.parse_args()
     banco = Banco.carica(argomenti.config)

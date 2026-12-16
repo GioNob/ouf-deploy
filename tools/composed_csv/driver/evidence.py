@@ -199,8 +199,11 @@ def inspect_card(card, raw, asset, unit, station, challenge, proposal, items, ow
                 coverage=[len(header), len(header)], abstentions=abstained, ownerVersion=version)
 
 
-def openable(card, count):
-    """Le prime colonne che la persona può rendere pubbliche: con proprietà, senza avvisi e senza dipendenze."""
+def openable(card, count, declared=()):
+    """Le prime colonne che la persona può rendere pubbliche: con proprietà, senza dipendenze e senza avvisi.
+
+    Una colonna con avviso entra solo se `declared` la nomina: per quelle la persona dichiara che non ha dati personali.
+    """
     model = card["rowModel"]
     leaves = {leaf["field"]: leaf for leaf in model["plan"]["leaves"]}
     chosen = []
@@ -208,7 +211,7 @@ def openable(card, count):
         leaf = leaves[field]
         target = leaf.get("target") or {}
         if (leaf["action"] == "INCLUDE" and target.get("propertyIri") and target["role"] not in ("LOCAL_KEY", "RELATIONSHIP")
-                and not leaf["dependsOn"] and "constructor" not in leaf and field not in card["personalWarnings"]):
+                and not leaf["dependsOn"] and "constructor" not in leaf and (field not in card["personalWarnings"] or field in declared)):
             chosen.append(i)
     require(len(chosen) >= count, "colonne apribili insufficienti")
     return chosen[:count]

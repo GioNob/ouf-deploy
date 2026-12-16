@@ -47,6 +47,8 @@ def https(cfg, method, path, headers, body, timeout):
         if path.endswith("/access") and response.status in (202, 503):
             # Verifica della nuova revisione in corso: si ripete lo stesso comando, come fa la pagina THS.
             return dict(state="VERIFYING", retryAfter=int(response.headers.get("Retry-After") or 0))
+        if path.endswith("/access") and response.status == 422:
+            return dict(state="REFUSED", code=parse(response.read(cfg["limits"]["responseBytes"])).get("title"))
         require(response.status == 200 or (path != "/mcp" and response.status == 201),
                 f"Gateway HTTP {response.status}")
         limit = cfg["limits"]["responseBytes"]
@@ -196,11 +198,11 @@ class Gateway:
         expiry = self.expiries[challenge]
         require(expiry is not None and expiry > time.time(), "sfida THS scaduta o senza scadenza")
 
-    def browser(self, route, path, csrf=None, data=None, filename=None):
+    def browser(self, route, path, csrf=None, data=None, filename=None, extra=None):
         picker = path.startswith(PICKER)
         cookie = self.cfg["upload"]["pickerCookieFile"] if picker else self.cfg["reviewCookieFile"]
         self.report.exchange(route, "THS", "driver")
-        headers = {"Cookie": material(cookie), "Accept": "application/json", "Cache-Control": "no-store"}
+        headers = {"Cookie": material(cookie), "Accept": "application/json", "Cache-Control": "no-store", **(extra or {})}
         if csrf is not None:
             header = csrf["csrfHeader"]
             require(re.fullmatch("X-(X?CSRF)-TOKEN", header, re.I) and csrf["csrfToken"], "CSRF non valido")
@@ -234,13 +236,17 @@ class Gateway:
                             dict(configurationHash=card["configuration_hash"],
                                  expectedVersion=card["lockVersion"], reviewFeedback=notes))
 
-    def access(self, challenge, session, ordinals):
-        """Apre le sole colonne indicate, poi attende la verifica ripetendo lo stesso comando."""
+    def access(self, challenge, session, ordinals, checked=()):
+        """Apre le sole colonne indicate, poi attende la verifica ripetendo lo stesso comando.
+
+        `checked` è la dichiarazione «Ho verificato: non contiene dati personali» della scheda.
+        """
+        extra = {"X-OUF-CSV-Personal-Checked": ",".join(map(str, checked))} if checked else None
         card = session["card"]
         body = dict(configurationHash=card["configuration_hash"], expectedVersion=card["lockVersion"],
                     commandKey=str(uuid4()), openOrdinals=ordinals)
         while True:
-            reply = self.browser("review.access", REVIEW + "api/" + challenge + "/access", session, body)
+            reply = self.browser("review.access", REVIEW + "api/" + challenge + "/access", session, body, extra=extra)
             if reply["state"] != "VERIFYING":
                 return reply
             delay = max(5, reply.get("retryAfter", 0))

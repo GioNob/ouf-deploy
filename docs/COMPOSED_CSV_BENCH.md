@@ -37,6 +37,7 @@ python banco.py salute
 python banco.py verifica [--seme N]   # quattro CSV, primo blocco di ciascuno
 python banco.py esame A B C [--seme N] [--righe 240]   # percorso intero con il driver
 python banco.py esame C --apri 2                  # la persona apre due colonne nella scheda prima di confermare
+python banco.py esame C --apri 1 --dichiara recapito   # colonna con avviso: prima il rifiuto, poi la dichiarazione SINTETICA (non prova una decisione umana)
 python banco.py esame C --guasto                  # M8 risponde 503 durante la scelta della classe, poi riprende
 python banco.py ciclo [moduli]        # costruisci, accendi e verifica insieme
 python banco.py sostituisci mcp       # riavvia i soli servizi di un modulo ricostruito

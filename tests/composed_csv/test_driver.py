@@ -46,13 +46,13 @@ class DriverTests(unittest.TestCase):
         return {"picker": "picker=" + TRAP, "review": "review=" + TRAP, "bearer": TRAP,
                 "url": "https://attachment.invalid/" + TRAP}[path.name]
 
-    def drive(self, transport=None, external=False, opening=0):
+    def drive(self, transport=None, external=False, opening=0, declared=()):
         decisions = Decisions(io.BytesIO(self.lines), self.view if external else None)
         outcome = Mock()
         outcome.read_bytes.side_effect = lambda: json.dumps(self.server.outcome).encode()
         with patch("tools.composed_csv.driver.mcp.material", self.fake_material):
             steps = run(self.cfg(), "test.csv", self.raw, decisions, self.notes, transport or self.server,
-                        oracle=self.oracle, outcome_file=getattr(self, "proof", outcome), opening=opening)
+                        oracle=self.oracle, outcome_file=getattr(self, "proof", outcome), opening=opening, declared=declared)
         self.assertNotIn(TRAP, json.dumps(steps))
         self.assertNotIn(TRAP.encode(), self.view.getvalue())
         return steps

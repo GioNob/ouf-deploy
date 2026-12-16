@@ -65,6 +65,26 @@ class AccessTests(unittest.TestCase):
         self.assertEqual(steps[1]["firstDivergence"]["reason"], "colonne apribili insufficienti")
         self.assertEqual(self.server.opened, [])
 
+    def test_declared_column_is_refused_then_opened(self):
+        self.governed()
+        self.server.warnings = dict.fromkeys(self.server.header, "possibile dato personale")
+        with patch("tools.composed_csv.driver.mcp.time.sleep"):
+            steps = self.drive(self.errors, opening=1, declared=("recapito",))
+        self.assertEqual([s["firstDivergence"] for s in steps], [None] * 5)
+        ordinal = self.server.header.index("recapito")
+        self.assertEqual(self.server.opened, [ordinal])
+        seen = [o for o in steps[1]["observed"] if isinstance(o, dict) and "syntheticDeclaration" in o]
+        self.assertEqual([(o["refusedWithoutDeclaration"], o["syntheticDeclaration"]) for o in seen],
+                         [("CSV_PERSONAL_REVIEW_REQUIRED", [ordinal])])
+
+    def test_declaration_names_single_columns(self):
+        self.governed()
+        self.server.warnings = dict.fromkeys(self.server.header, "possibile dato personale")
+        with patch("tools.composed_csv.driver.mcp.time.sleep"):
+            steps = self.drive(self.errors, opening=2, declared=("recapito",))
+        self.assertEqual(steps[1]["firstDivergence"]["reason"], "colonne apribili insufficienti")
+        self.assertEqual(self.server.opened, [])
+
     def test_reserved_value_in_an_answer(self):
         self.governed()
         def wire(*args):

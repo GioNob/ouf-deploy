@@ -19,8 +19,8 @@ def instant(date):
 
 
 class Flow:
-    def __init__(self, gateway, filename, raw, decisions, notes, oracle, outcome_file, opening=0):
-        self.opening = opening
+    def __init__(self, gateway, filename, raw, decisions, notes, oracle, outcome_file, opening=0, declared=()):
+        self.opening, self.declared = opening, declared
         self.gateway, self.report = gateway, gateway.report
         self.filename, self.raw, self.decisions, self.notes = filename, raw, decisions, notes
         self.refs = {"fileHash": digest(raw)}
@@ -380,8 +380,17 @@ class Flow:
         require(card["columnAccess"] is True and all(
             leaf["dataAccessLabel"] == "RESTRICTED" for leaf in card["rowModel"]["plan"]["leaves"]),
             "la scheda non parte con tutte le colonne riservate")
-        ordinals = openable(card, self.opening)
-        reply = self.gateway.access(challenge, session, ordinals)
+        ordinals = openable(card, self.opening, self.declared)
+        header = card["rowModel"]["source"]["projection"]["header"]
+        checked = [i for i in ordinals if header[i] in card["personalWarnings"]]
+        if checked:
+            refused = self.gateway.access(challenge, session, ordinals)
+            require((refused["state"], refused.get("code")) == ("REFUSED", "CSV_PERSONAL_REVIEW_REQUIRED"),
+                    "colonna con avviso aperta senza dichiarazione")
+            self.step["observed"].append(dict(
+                refusedWithoutDeclaration=refused["code"], syntheticDeclaration=checked,
+                note="Dichiarazione sintetica su dati inventati: prova il meccanismo, non una decisione umana."))
+        reply = self.gateway.access(challenge, session, ordinals, checked)
         require(reply["state"] == "IN_REVIEW", "apertura delle colonne non accettata")
         fresh = self.gateway.card(uuid(reply["challengeId"]))
         inspect_access(card, fresh["card"], reply, ordinals)
@@ -486,14 +495,14 @@ class Flow:
             tool, args = self.follow(step)
 
 
-def run(cfg, filename, raw, decisions, notes, transport=https, *, oracle=None, outcome_file=None, opening=0):
+def run(cfg, filename, raw, decisions, notes, transport=https, *, oracle=None, outcome_file=None, opening=0, declared=()):
     report = Report()
     flow = None
     try:
         require(0 < len(raw) <= cfg["limits"]["csvBytes"], "dimensione CSV fuori limite")
         report.current["fingerprints"]["fileHash"] = digest(raw)
         gateway = Gateway(cfg, report, transport)
-        flow = Flow(gateway, filename, raw, decisions, notes, oracle, outcome_file, opening)
+        flow = Flow(gateway, filename, raw, decisions, notes, oracle, outcome_file, opening, declared)
         flow.run()
         require(time.monotonic() <= gateway.end, "tempo esaurito")
     except Divergence as error:

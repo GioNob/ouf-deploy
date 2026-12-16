@@ -381,9 +381,13 @@ class StrictServer:
         self.document["result"] = dict(status="PASS", rules=[dict(owner="SEMANTIC", status="PASS", code="CSV_MAPPING")],
                                        binding=dict(planHash=h(plan), profileHash=h(self.src), basisHash=self.basis))
 
-    def access(self, req):
+    def access(self, req, declaration):
         """Revisione dell'accesso: stesso comando fino alla verifica, poi una nuova scheda."""
         exact(req, "configurationHash expectedVersion commandKey openOrdinals")
+        checked = {int(i) for i in (declaration or "").split(",") if i}
+        assert checked <= set(req["openOrdinals"])
+        if any(self.header[i] in self.warnings and i not in checked for i in req["openOrdinals"]):
+            return dict(state="REFUSED", code="CSV_PERSONAL_REVIEW_REQUIRED")
         if not self.opened:
             assert self.governed and self.revision == 2 and not self.confirmed
             assert req["configurationHash"] == h(self.document) and req["expectedVersion"] == 8
@@ -456,7 +460,7 @@ class StrictServer:
         base = "/trusted-human/onboarding/api/" + self.challenge
         if method == "POST":
             if path == base + "/access":
-                return self.access(json.loads(body))
+                return self.access(json.loads(body), headers.get("X-OUF-CSV-Personal-Checked"))
             if path == base + "/confirm":
                 request = json.loads(body)
                 exact(request, "configurationHash expectedVersion")
