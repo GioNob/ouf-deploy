@@ -61,7 +61,7 @@ def bundle(banco: Banco) -> dict:
     programma = ("import pathlib,sys;sys.path.insert(0,'.');from tools.gateway_release_bundle import generate;"
                  "generate(pathlib.Path(sys.argv[1]),sys.argv[2],'.github/workflows/ci.yml','1',"
                  "include_analysis_batch_start=True,include_row_model=True,include_row_model_v2=True,"
-                 "include_row_model_exchange=True" + f",analysis_batch_contract={MANDATO_V3!r})")
+                 "include_row_model_exchange=True" + f",analysis_batch_contract={MANDATO_V3!r},csv_local_key={banco.opzioni_csv})")
     esegui(sys.executable, "-c", programma, uscita, (sorgente.parent / "gateway.base").read_text(), cwd=sorgente)
     return json.loads((uscita / "bundle.json").read_text(encoding="utf-8"))
 
@@ -250,7 +250,8 @@ def onboarding(banco: Banco, voci: list) -> None:
                     "csv-gateway-cert-sha256": impronta(banco, "gateway-privato"),
                     "periodic-gateway-sha256": "sha256:" + impronta(banco, "gateway-privato")},
                 "row-model": {
-                    "enabled": True, "v2-enabled": True, "csv-schema-version": "banco-1", "csv-policy-version": "banco-1",
+                    "enabled": True, "v2-enabled": True, "csv-column-access-v1": banco.opzioni_csv,
+                    "csv-local-key-enabled": banco.opzioni_csv, "csv-schema-version": "banco-1", "csv-policy-version": "banco-1",
                     "csv-environment": banco.parametri["installazione"],
                     "csv-eligible-from": "2026-01-01T00:00:00Z", "ingestion-readers": CONTRATTI_CSV, "udp-readers": CONTRATTI_CSV,
                     "ingestion-client": "ouf-ingestion", "udp-client": "ouf-udp", "semantic-client": "ouf-semantic",
@@ -299,7 +300,8 @@ def semantic(banco: Banco) -> None:
                     "provenance-base-url": "https://schema.gov.it"}},
                 "review-batch": {"enabled": True},
                 "row-model": {
-                    "enabled": True, "v2-enabled": True, "remote-enabled": True, "csv-key-file": f"{CHIAVI}/csv-semantic",
+                    "enabled": True, "v2-enabled": True, "remote-enabled": True, "csv-local-key-enabled": banco.opzioni_csv,
+                    "csv-key-file": f"{CHIAVI}/csv-semantic",
                     "remote": {"tenant": banco.parametri["tenant"], "onboarding-client": "ouf-onboarding",
                                "release-file": f"{GENERATI}/semantic/rilascio.json",
                                "catalog-file": f"{GENERATI}/semantic/catalogo.json",
@@ -340,7 +342,7 @@ def ingestion(banco: Banco) -> None:
                        "token-file": f"{TOKEN}/ingestion/csv/ouf.onboarding.configuration.read"},
         "execution": {"enabled": True},
         "mapping-bundle": {
-            "enabled": True, "controls-enabled": True, "directory": "/stato/giornale", "authority-directory": "/stato/autorita",
+            "enabled": True, "controls-enabled": True, "csv-local-key-enabled": banco.opzioni_csv, "directory": "/stato/giornale", "authority-directory": "/stato/autorita",
             "token-directory": f"{TOKEN}/ingestion/api", "csv-token-directory": f"{TOKEN}/ingestion/csv",
             "exchange-gateway-url": f"https://{banco.nome('scambio')}:{P_PRIVATA}", "client-certificate-sha256": sha("ingestion"),
             "gateway-certificate-sha256": sha("gateway-privato"), "ingestion-reader": "ouf-ingestion", "udp-reader": "ouf-udp",
@@ -364,7 +366,7 @@ def udp(banco: Banco) -> None:
                       "csv-token-directory": f"{TOKEN}/udp/csv",
                       "gateway-certificate-sha256": "sha256:" + impronta(banco, "gateway-privato")},
         "mapping-reader": "ouf-udp", "onboarding-workload": "ouf-onboarding", "authorization-workload": "ouf-authorization",
-        "ingestion-workload": "ouf-ingestion", "deferred-visibility": {"enabled": True},
+        "ingestion-workload": "ouf-ingestion", "deferred-visibility": {"enabled": True, "csv-local-key-enabled": banco.opzioni_csv},
         "materialization-recovery": {"enabled": True}})
 
 
@@ -385,7 +387,7 @@ def mcp(banco: Banco) -> None:
         "MCP_MANAGED_UPLOAD_ENABLED": "picker", "MCP_MANAGED_FILE_PICKER_URL": banco.pubblica + "/trusted-human/managed-files/",
         "MCP_TABLE_REVIEW_ORIGIN": banco.pubblica,
         "OUF_ANALYSIS_FILE_UNIT_BATCH_ENABLED": "true", "OUF_ANALYSIS_ROW_MODEL_ENABLED": "true",
-        "OUF_ANALYSIS_ROW_MODEL_V2_ENABLED": "true", "OUF_ANALYSIS_TABLE_CATALOG_HASH": catalogo_tabelle,
+        "OUF_ANALYSIS_ROW_MODEL_V2_ENABLED": "true", "OUF_ANALYSIS_CSV_LOCAL_KEY_ENABLED": str(banco.opzioni_csv).lower(), "OUF_ANALYSIS_TABLE_CATALOG_HASH": catalogo_tabelle,
         "MCP_ANALYSIS_BATCH_GATEWAY_ENDPOINT": f"https://{banco.nome('m8')}:{P_M8}",
         "MCP_ANALYSIS_BATCH_GATEWAY_CA_FILE": f"{TLS}/ca.pem", "MCP_ANALYSIS_BATCH_WORKLOAD_CERT_FILE": f"{TLS}/mcp.pem",
         "MCP_ANALYSIS_BATCH_WORKLOAD_KEY_FILE": f"{TLS}/mcp.key", "MCP_ANALYSIS_BATCH_STATE_LISTEN": f"0.0.0.0:{P_STATO}",

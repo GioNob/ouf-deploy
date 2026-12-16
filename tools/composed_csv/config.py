@@ -44,6 +44,11 @@ class Banco:
         return self.parametri["moduli"]
 
     @property
+    def opzioni_csv(self) -> bool:
+        """Chiave tecnica e accesso per colonna, spenti per difetto nei moduli. Si accendono insieme in tutti e sei."""
+        return bool(self.parametri["opzioniCsv"])
+
+    @property
     def porte(self) -> dict:
         return self.parametri["porte"]
 

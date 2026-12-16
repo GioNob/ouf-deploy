@@ -2,13 +2,14 @@
   "progetto": "ouf-banco-csv",
   "dati": "../../../_corsie/banco",
   "moduli": {
-    "mcp": {"sorgente": "../../../wt-128m", "rif": "bf9c442"},
+    "mcp": {"sorgente": "../../../wt-128m", "rif": "3ac1d22"},
     "gateway": {"sorgente": "../../../wt-128g", "rif": "3677ad1"},
     "onboarding": {"sorgente": "../../../wt-128o", "rif": "781a365"},
     "semantic": {"sorgente": "../../../wt-128s", "rif": "33860eb"},
     "ingestion": {"sorgente": "../../../wt-128i", "rif": "749a50a7"},
     "udp": {"sorgente": "../../../wt-128u", "rif": "1104aac"}
   },
+  "opzioniCsv": true,
   "ontopia": "../../../wt-101/target/ontopia-696a5b5-v101-default",
   "driver": "../..",
   "porte": {"pubblica": 18443, "iam": 18446},
