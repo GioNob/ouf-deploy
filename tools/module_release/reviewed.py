@@ -982,14 +982,19 @@ def check_csv_projection(p, request, defaults):
         return request
     require(isinstance(proof, dict) and set(proof) == {"phase", "export", "module", "delta", "expected", "retained"}
             and matches("sha256:" + SHA, proof["export"]) and proof["module"] == p["module"]
-            and proof["phase"] in ("install", "activate", "rollback")
+            and proof["phase"] in ("install", "activate", "rollback", "direct", "restore")
             and isinstance(proof["expected"], dict) and proof["expected"]
             and isinstance(proof["retained"], list) and not (proof["retained"] and "configDelta" in p),
             "CSV_PROFILE")
     # Convention 48 is defined but not approved. A hand-built A2 fragment
     # must not bypass the offline pre_apply gate.
-    require(proof["phase"] != "activate", "CSV_EXECUTION_APPROVAL_REQUIRED")
+    require(proof["phase"] not in ("activate", "direct"), "CSV_EXECUTION_APPROVAL_REQUIRED")
     delta = p.get("configDelta", {})
+    if proof["phase"] == "restore":
+        # Inherited and already fixed values never change. The inverse can
+        # only remove additions or restore an explicitly disabled switch.
+        require(delta.get("env") and all(row["after"] in (None, "false") for row in delta["env"]),
+                "CSV_EXECUTION_APPROVAL_REQUIRED")
     require(proof["delta"] == digest({"env": delta.get("env", []),
                                       "directories": delta.get("directories", proof["retained"])}),
             "CSV_DELTA_CHANGED")

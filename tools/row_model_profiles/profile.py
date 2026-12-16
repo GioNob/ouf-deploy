@@ -238,6 +238,103 @@ def packaged(bundle, channels):
                 and route["plugins"]["openid-connect"]["required_scopes"] == [row["scope"]], "EXCHANGE_ROUTE")
 
 
+def _check_signing_references(export, refs, listener):
+    from . import csv_v2 as csv
+
+    # M8 already separates its own files and reference names. Reserve the
+    # other delivered paths and environment names before adding signing roles.
+    reserved = {ref for key, ref in refs.items() if key not in mandate.signing.SIGNING_ENV}
+    rules = csv.load(csv.PROFILE)["modules"]
+    for module, fields in export["properties"].items():
+        # Disabled switches retained from the preimage remain in the environment.
+        names = fields.keys() | export["before"][module].keys()
+        reserved.update(key if module == "gateway" else csv.environment(key) for key in names
+                        if module != "gateway" or key.isupper())
+        # The contract tells paths from opaque values. LOCAL adds its own files by name.
+        reserved.update(value for key, value in fields.items()
+                        if (rules[module][key][1] in ("file", "dirRo", "rw") if key in rules[module]
+                            else key.endswith("-file")))
+    for mounts in export["directories"].values():
+        for mount in mounts:
+            reserved.update((mount["root"], mount["source"], mount["target"]))
+    for account in export["credentials"].values():
+        reserved.update((account["apiDirectory"], account["csvDirectory"]))
+        reserved.update(token["file"] for token in account["tokens"])
+    reserved.update(row["tokenFile"] for row in export["rowControlRoutes"]["document"]["routes"])
+
+    # A shared Env is one reference expressed by both compilers.
+    bundle = export["properties"]["gateway"]
+    shared = {"startKeyEnv": "gateway.analysisStartKeyEnv",
+              "semanticReadKeyEnv": "gateway.semanticReadOwnerKeyEnv",
+              "semanticDiscoveryKeyEnv": "gateway.semanticDiscoveryOwnerKeyEnv"}
+    for key, prop in shared.items():
+        if key in listener:
+            csv.check(listener[key] == bundle[prop], prop)
+    signing = [value for key, value in bundle.items() if key.endswith("KeyEnv")]
+    signing.extend(listener[key] for key in mandate.signing.signing_fields(listener) if key not in shared)
+    csv.check(len(set(signing)) == len(signing) and reserved.isdisjoint(signing), "gateway.signing")
+
+
+def csv_gateway_preview(export, phase, proposed, references, bindings, *, now=None):
+    """Prepare a single private LOCAL candidate. No grant or executable A2 fragment.
+
+    Pass all six direct or activate proposals and the two inputs to
+    mandate.resolve. Only listener goes into the M8 JSON. Bundle switches
+    stay textual and pending applies to the whole candidate.
+    """
+    from . import csv_v2 as csv
+
+    csv.check(phase in ("direct", "activate"), "phase")
+    plan = csv.compare(export, phase, proposed, now=now)
+    csv.check(export.get("mandateMode") == "LOCAL", "mandateMode")
+    try:
+        values, links = mandate.resolve(references, bindings)
+    except ValueError:
+        raise csv.Mismatch("gateway.references") from None
+    csv.check(mandate.local.selected(values), "mandateMode")
+    listener = mandate.gateway(values, links["gateway"])
+    bundle = export["properties"]["gateway"].copy()
+    for key in ("installationId", "issuer", "audience", "workload"):
+        csv.check(listener.get(key) == bundle.pop(key), key)
+    for key in ("mcpCertSha256", "humanRelayCertSha256"):
+        csv.check(listener["listen"].get(key) == bundle.pop("listen." + key), "listen." + key)
+
+    # Compare both sides of the start signature. File custody is checked by
+    # reference only. Neither compiler reads the signing material.
+    csv.check(bundle["--include-analysis-batch-start"] == "true", "--include-analysis-batch-start")
+    csv.check(listener.get("contract") == bundle.pop("contract") == bundle["--analysis-batch-contract"]
+              == mandate.local.V3 and "rights" not in listener, "contract")
+    signing = mandate.signing
+    csv.check({k: listener[k] for k in signing.signing_fields(listener)}
+              == {k: values[k] for k in signing.signing_fields(values)}, "gateway.signing")
+    _check_signing_references(export, references["references"], listener)
+
+    native = {row["name"]: row["after"] for row in csv.gateway_delivery(plan["modules"]["gateway"][phase])}
+    clock = listener.get("localClock")
+    skew = listener.get("clockSkewMs")
+    limit = native["localClock.maxErrorMs"]
+    csv.check(clock == {"mode": bundle.pop("localClock.mode"), "maxErrorMs": limit}
+              and type(clock["maxErrorMs"]) is int and type(skew) is int
+              and 100 <= skew <= 10000 and limit <= skew, "localClock")
+    del bundle["localClock.maxErrorMs"]
+    for key in sorted(csv.LISTENER):
+        del bundle[key]
+        listener[key] = native[key]
+
+    # Compare the intended active peers without changing the M8 opt-in.
+    for key, value in mandate.mcp(values, True).items():
+        csv.check(export["properties"]["mcp"][key] == value, key)
+    auth = export["properties"]["onboarding"]
+    target = mandate.authorization(values, links["authorization"], True)
+    for key, value in target.items():
+        if key in auth:
+            csv.check(auth[key] == (str(value).lower() if type(value) is bool else str(value)), key)
+    for key in mandate.local.OPTIONAL:
+        name = mandate.AUTH_PREFIX + key
+        csv.check((name in target) == (name in auth), name)
+    return {"bundle": bundle, "listener": listener, "pending": plan["pending"]}
+
+
 def csv_delivery(export, phase, proposed, *, now=None):
     """Compile the approved property delta into private A2 fragments and owner inputs."""
     from . import csv_v2
@@ -253,8 +350,9 @@ def csv_delivery(export, phase, proposed, *, now=None):
         # Freeze the entire projected ENV subset, including inherited switches
         # and absent M8 settings. A2 compares this again against the real CREATE.
         projected = {csv_v2.environment(k): v for k, v in export["properties"][module].items()}
-        if phase != "activate":
-            for row in plans[module]["rollback"]:
+        if phase not in ("activate", "direct"):
+            inverse = "restore" if phase == "restore" else "rollback"
+            for row in plans[module][inverse]:
                 projected[csv_v2.environment(row["name"])] = row["after"]
         if module == "mcp":
             for key in csv_v2.PRIVATE:

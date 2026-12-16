@@ -5,7 +5,8 @@ import re
 from urllib.parse import urlsplit
 
 from tools.analysis_mandate_deploy import local
-from tools.analysis_mandate_deploy.profile import AUTH_PREFIX
+from tools.analysis_mandate_deploy.activation_check import RUN_ENV
+from tools.analysis_mandate_deploy.profile import AUTH_PREFIX, MCP_PREFIX
 from tools.module_release.frame_spec import SpecHeld, directory_mount, disjoint, path
 
 from . import H, ROOT, load
@@ -390,14 +391,50 @@ def installation_options(export, modules, refs, use_local):
         bindings[AUTH_PREFIX + key] = ("activate", "validatedLocal")
 
 
+def mcp_plan(before, replicas):
+    """Only the RUN and batch entries of each replica's ENV belong in this export."""
+    def staged(reason):
+        return {"phases": ["install", "activate"], "reason": reason}
+
+    if replicas is None:
+        return staged("MCP_REPLICA_INPUT_EMPTY")
+    closed(replicas, ("expected", "observed"), "mcpReplicas")
+    expected, observed = replicas["expected"], replicas["observed"]
+    check(type(expected) is list and all(type(k) is str and k.strip() for k in expected)
+          and type(observed) is dict, "mcpReplicas")
+    if not expected or len(expected) != len(observed) or set(expected) != observed.keys():
+        return staged("MCP_REPLICA_COVERAGE")
+    if before.get(RUN_ENV) != "false":
+        return staged("MCP_RUN_NOT_DISABLED")
+    for entries in observed.values():
+        check(type(entries) is list and all(type(e) is str and (
+            e.partition("=")[0] == RUN_ENV or e.startswith(MCP_PREFIX)) for e in entries), "mcpReplicas")
+        if any(e.startswith(MCP_PREFIX) for e in entries):
+            return staged("MCP_BATCH_ENV_PRESENT")
+        if entries != [RUN_ENV + "=false"]:
+            return staged("MCP_RUN_NOT_DISABLED")
+    return {"phases": ["direct"]}
+
+
 def prepare(export, *, now=None, synthetic=False):
-    """Produce property deltas. Only pre_apply can admit a phase."""
+    """Produce property deltas. Only pre_apply can admit a phase.
+
+    With direct=true, mcpReplicas.expected lists the replica IDs and
+    mcpReplicas.observed maps each ID to the RUN and batch ENV entries,
+    retaining duplicates. Never supply the entire process environment.
+    Check mcpPlan before proposing direct or its exact inverse restore.
+    The ordinary rollback always ends at the installed, disabled baseline.
+    """
     profile = load(PROFILE)
     check(H(profile) == PIN, "profile")
     check(type(export) is dict, "export")
     keys = ("contract owners properties before directories routes delegatedScopes scopes "
             "identities credentials grantCapabilities rowControlRoutes").split()
-    closed(export, keys + [k for k in ("mandateMode", *SWITCH_GROUPS) if k in export], "export")
+    direct = export.get("direct", False)
+    check(type(direct) is bool, "direct")
+    if direct and "mcpReplicas" in export:
+        keys.append("mcpReplicas")
+    closed(export, keys + [k for k in ("direct", "mandateMode", *SWITCH_GROUPS) if k in export], "export")
     check(export.get("mandateMode", "EXTERNAL") in ("EXTERNAL", "LOCAL"), "mandateMode")
     for selector in SWITCH_GROUPS:
         check(type(export.get(selector, False)) is bool, selector)
@@ -421,6 +458,7 @@ def prepare(export, *, now=None, synthetic=False):
     closed(export["before"], modules, "before")
     installation_options(export, modules, refs, use_local)
     result = {}
+    plan = {"modules": result, "pending": profile["pending"]}
     now = now or datetime.now(timezone.utc)
     for module, bindings in modules.items():
         target = export["properties"][module]
@@ -455,6 +493,12 @@ def prepare(export, *, now=None, synthetic=False):
                 check(key not in old, key)
         result[module] = dict(install=changes(old, off), activate=changes(off, target),
                               rollback=changes(target, off))
+        if direct:
+            if module == "mcp":
+                plan["mcpPlan"] = mcp_plan(old, export.get("mcpReplicas"))
+                if "reason" in plan["mcpPlan"]:
+                    continue
+            result[module].update(direct=changes(old, target), restore=changes(target, old))
     gateway = export["properties"]["gateway"]
     delegation = gateway["gateway.delegationKeyEnv"]
     for key, (_, rule) in modules["gateway"].items():
@@ -471,21 +515,32 @@ def prepare(export, *, now=None, synthetic=False):
     volumes(export["properties"], export["directories"], matrix, export["credentials"], csv_scopes, refs)
     control_routes(export, profile, refs, now)
     credential_files(export, matrix, modules)
-    return {"modules": result, "pending": profile["pending"]}
+    return plan
 
 
-def pre_apply(export, phase, proposed, *, now=None):
-    """Validate all six candidate projections together, before handing any to an executor."""
-    check(phase in ("install", "activate", "rollback"), "phase")
+def compare(export, phase, proposed, *, now=None):
+    """Recompute and compare all six proposals without granting execution."""
+    if phase in ("direct", "restore"):
+        check(type(export) is dict and export.get("direct") is True, "phase")
+    else:
+        check(phase in ("install", "activate", "rollback"), "phase")
     result = prepare(export, now=now)
     closed(proposed, result["modules"], "delta")
     for module, phases in result["modules"].items():
+        if phase not in phases:
+            raise Mismatch(result["mcpPlan"]["reason"])
         rows = proposed[module]
         check(type(rows) is list, "delta." + module)
         for index, expected in enumerate(phases[phase]):
             check(index < len(rows) and rows[index] == expected, expected["name"])
         check(len(rows) == len(phases[phase]), "delta." + module)
-    if phase == "activate" and result["pending"]:
+    return result
+
+
+def pre_apply(export, phase, proposed, *, now=None):
+    """Validate all six candidate projections together, before handing any to an executor."""
+    result = compare(export, phase, proposed, now=now)
+    if phase in ("activate", "direct") and result["pending"]:
         raise Mismatch(next(iter(result["pending"])))
     return deepcopy(proposed)
 
@@ -495,6 +550,8 @@ def offline(args):
         data = load(args.path)
         if args.mode == "csv-example":
             result = prepare(data, synthetic=True)
+            if "reason" in result.get("mcpPlan", {}):
+                print("MCP / install + activate / " + result["mcpPlan"]["reason"])
             for name in result["pending"]:
                 print("DA CONFERMARE / " + name)
         else:
