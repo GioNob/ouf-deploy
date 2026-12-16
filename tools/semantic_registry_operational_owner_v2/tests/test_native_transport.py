@@ -180,6 +180,42 @@ class NativeOwner(unittest.TestCase):
         native=adapter.NativeAdapter(owner,ledger,self.clock)
         return core.Worker(ledger,native,self.policy,self.config_hash,'e'*64,321,self.clock)
 
+    def test_restart_on_other_devices_renews_and_real_custody_changes_stay_refused(self):
+        # What a reboot may do: same paths, new device and inode numbers. The
+        # installed configuration still carries the old ones and is not edited.
+        owner,ledger=self.opened();installed=self.config_path.read_bytes()
+        with owner.invocation(),ledger.invocation():
+            worker=self.worker(owner,ledger);worker.start();self.assertEqual(worker.step()['publications'],1)
+            # During the life of a process the directory stays the observed one.
+            before=self.output.stat()
+            subprocess.run(['mount','-t','tmpfs','-o','mode=0750,uid=0,gid=10001','tmpfs',str(self.output)],check=True)
+            self.addCleanup(subprocess.run,['umount',str(self.output)],check=False,stderr=subprocess.DEVNULL)
+            self.assertNotEqual(self.output.stat().st_dev,before.st_dev)
+            with self.assertRaisesRegex(core.Denied,'OPERATIONAL_TOKEN_OUTPUT_DIRECTORY_CHANGED'):worker.step()
+        self.common.rename(self.root/'old.lock');self.write(self.common,b'')
+        owner,ledger=self.opened()
+        with owner.invocation(),ledger.invocation():
+            worker=self.worker(owner,ledger);worker.start();row=worker.step()
+            self.assertEqual((row['state'],row['publications']),('OPERATIONAL',2))
+            self.assertTrue((self.output/'token.jwt').exists())
+        self.assertEqual(self.config_path.read_bytes(),installed)
+        def refused():
+            with self.assertRaises(Exception):guard.InstalledGuard(self.config_path,self.config_hash)
+        self.output.chmod(0o770);refused();self.output.chmod(0o750)
+        os.chown(self.output,0,0);refused();os.chown(self.output,10001,10001);refused();os.chown(self.output,0,10001)
+        guard.InstalledGuard(self.config_path,self.config_hash)
+        subprocess.run(['umount',str(self.output)],check=True)
+        real=self.root/'elsewhere';self.output.rename(real);self.output.symlink_to(real);refused()
+        self.output.unlink();self.output.write_bytes(b'');refused()
+        self.output.unlink();real.rename(self.output)
+        owner=guard.InstalledGuard(self.config_path,self.config_hash)
+        def lock_refused():
+            with self.assertRaises((core.Denied,OSError)):
+                with owner.invocation():pass
+        self.common.chmod(0o644);lock_refused();self.common.chmod(0o600)
+        os.chown(self.common,10001,0);lock_refused();os.chown(self.common,0,0)
+        self.common.unlink();self.common.symlink_to(self.root/'old.lock');lock_refused()
+
     def test_actual_tls_grant_introspection_publication_and_restart(self):
         owner,ledger=self.opened()
         with owner.invocation(),ledger.invocation():

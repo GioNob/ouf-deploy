@@ -85,6 +85,13 @@ def authenticator(verification, signature_directory):
                                  dict(program,version=version.group(1).decode('ascii')))
 
 
+def lock_custody(info):
+    """The common lock is recognized by its path and custody. Device, inode and
+    times may change across a reboot or a restore: they bind one process only."""
+    require(stat.S_ISREG(info.st_mode) and info.st_uid==info.st_gid==0 and info.st_nlink==1
+            and stat.S_IMODE(info.st_mode)==0o600,'CURRENT_LOGICAL_OWNER_COMMON_LOCK_REQUIRED')
+
+
 class InstalledGuard:
     """The process manager pins configurationHash in its protected command line.
 
@@ -101,7 +108,7 @@ class InstalledGuard:
                          'priorControlledAttempts','predecessorInputsHash','fenceBinding','commonLockIdentity','verification','tlsCa','serviceUnitPath','hostBootIdPath'}
                 and c['schema']=='ouf.registry-operational-token-configuration.v1'
                 and c['priorControlledAttempts']==321, 'EXACT_INSTALLED_OPERATIONAL_CONFIGURATION_REQUIRED')
-        self.fd=None;self.pid=None;self.prior=None
+        self.fd=None;self.pid=None;self.prior=None;self.output=None
         v=c['verification']
         require(type(v) is dict and set(v)=={'trustPolicy','openssl','context','mandateLedgerRoot'}
                 and type(v['mandateLedgerRoot']) is str and v['mandateLedgerRoot'].startswith('/'),
@@ -164,16 +171,23 @@ class InstalledGuard:
         binding=owner['binding']
         with protected_directory(binding['output_directory'],gid=binding['output_gid'],mode=0o750) as directory:
             s=os.fstat(directory)
-            require(owner['outputDirectoryIdentity']=={'device':s.st_dev,'inode':s.st_ino},'OPERATIONAL_TOKEN_OUTPUT_DIRECTORY_CHANGED')
+            # Path without links, owner, group and mode are checked just above.
+            # Device and inode are observed at start and held for this process:
+            # the installed numbers (outputDirectoryIdentity) are history, they
+            # are not stable across reboots.
+            observed=(s.st_dev,s.st_ino)
+            require(self.output in(None,observed),'OPERATIONAL_TOKEN_OUTPUT_DIRECTORY_CHANGED')
+            self.output=observed
 
     @contextmanager
     def invocation(self):
         require(self.fd is None,'NESTED_OPERATIONAL_COMMON_FENCE')
-        self.metadata_guard();path=self.configuration['destinations']['commonInvocationLock']
-        fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+        from .installation import directory
+        self.metadata_guard();path=Path(self.configuration['destinations']['commonInvocationLock'])
+        with directory(path.parent) as parent:
+            fd=os.open(path.name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=parent)
         try:
-            require(list(file_identity(os.fstat(fd)))==self.configuration['commonLockIdentity'],
-                    'CURRENT_LOGICAL_OWNER_COMMON_LOCK_REQUIRED')
+            lock_custody(os.fstat(fd))
             try:fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
             except BlockingIOError:require(False,'ANOTHER_LOGICAL_TOKEN_OWNER_IS_RUNNING')
             self.fd,self.pid=fd,os.getpid()

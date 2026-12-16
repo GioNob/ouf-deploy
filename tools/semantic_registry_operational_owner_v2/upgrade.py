@@ -128,8 +128,7 @@ def installed_now(global_fence_path):
 def predecessor(v1_configuration_path, v1_configuration_sha256, global_fence_path, control_root=CONTROL_ROOT):
     """Bind the live installation by hash. Read only."""
     from .installation import read_object
-    from .guard import protected_file, authenticator
-    from .store import file_identity
+    from .guard import protected_file, authenticator, lock_custody
     require(re.fullmatch('[a-f0-9]{64}', v1_configuration_sha256) is not None, 'EXACT_PREDECESSOR_CONFIGURATION_REQUIRED')
     c1 = read_object(v1_configuration_path, expected=v1_configuration_sha256)
     require(tuple(sorted(c1)) == tuple(sorted(CONFIG_KEYS)) and c1['schema'] == 'ouf.registry-operational-token-configuration.v1'
@@ -159,8 +158,7 @@ def predecessor(v1_configuration_path, v1_configuration_sha256, global_fence_pat
     require(type(fence['value']) is dict and fence['value'].get('active') is True
             and read_object(fence['path']) == fence['value'], 'ACTIVE_V1_FENCE_REQUIRED')
     require(read_object(global_fence_path) == fence['value'], 'GLOBAL_FENCE_NAMES_V1_REQUIRED')
-    require(list(file_identity(Path(c1['destinations']['commonInvocationLock']).lstat())) == c1['commonLockIdentity'],
-            'SAME_LOGICAL_OWNER_COMMON_LOCK_REQUIRED')
+    lock_custody(Path(c1['destinations']['commonInvocationLock']).lstat())
     projection = projection_allowlist(c1['serviceUnitPath'], c1['ownerInputs']['iamProfile']['peer_addresses'], control_root)
     return {'configuration': c1, 'configurationPath': str(v1_configuration_path), 'configurationSha256': v1_configuration_sha256,
             'ipProjection': projection, 'controlRoot': str(control_root),
@@ -395,8 +393,7 @@ def install(review, authority, attestor, runner=subprocess.run, sleep=time.sleep
         from .installation import existing_lock
         v1_store = Store(c1['destinations']['ledgerRoot'])
         try:
-            with existing_lock(c['destinations']['commonInvocationLock']) as common, v1_store.invocation():
-                require(common == c['commonLockIdentity'], 'SAME_REVIEWED_COMMON_INVOCATION_LOCK_REQUIRED')
+            with existing_lock(c['destinations']['commonInvocationLock']), v1_store.invocation():
                 # Any state is accepted, blocked or interrupted too: its owner is
                 # stopped, both locks are held and the attempt is already counted.
                 prior, _ = retained_counter(c1)

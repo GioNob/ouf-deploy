@@ -36,7 +36,7 @@ Tutti questi elementi sono verificati per hash e devono essere identici in ogni 
 - unità che fissa quella configurazione;
 - fence v1 attivo;
 - fence globale uguale al valore v1;
-- identità del lock comune.
+- custodia del lock comune (root, 0600, un solo nome).
 
 ### Configurazione v2
 Restano gli stessi `ownerInputs` (credenziale, IAM, output), CA IAM, lock comune e eseguibili. Cambiano:

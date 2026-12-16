@@ -56,12 +56,12 @@ get 86e70b8cc043c6b5b44b186601d098e71c46130039fe9d35d3c1529adfc09a79 \
 get 86e9abe1a31024ef39fbed3b10973fef15fef3ab663d796fa9c2a1821e79ca67 "$O/core.py"
 get ba60bec6b2ecca31b8a6078774d61f9da61bfdb1915b13ffed7a90c019eb7250 "$O/store.py"
 get ddd1a425decb0bf6ad2661831dc8160b0580c3d097f55e198cddcef0881cefb1 "$O/contract.py"
-get 150edd1e18c3485376e12c0c7df355c7c2e6a0c063e1c29e9c17d81783984455 "$O/guard.py"
+get b2d5bf5a2da687d04e3fa4ec09592c938f1aefe97a82b2292eedc25763a0dd2e "$O/guard.py"
 get 5507e3e67bf8b6248cd2875217176bc887703fe051d8d42d875743b514f32cb7 "$O/durable.py"
 get 7b14fdb76b834b800478e49c78b7925e879e37dceeb7ea5fbdb52556d7022990 "$O/adapter.py"
 get 9b4360b51aad4ad9518ca39985093862de97cfb211e1a43a4dcff73ecc0a02a1 "$O/service.py"
 get d8ea7d0fc3a7adf9709fc9d29d8260c32325e501a17087914ff815f67e4f2585 "$O/installation.py"
-get 6f796ad3ab9f27528384ed93b53ecb26fc982ba207e06569296a819b197c05d2 "$O/upgrade.py"
+get 26d57be16dada2c539bb84fa297bb3538f4262637c9fa4216337e329ee66c639 "$O/upgrade.py"
 get 99b0c647f7ca6182ce8287da095132c02084b8a527809d39a4a507a387377dc4 "$O/entry.py"
 
 # Deterministic payload; the capsule bootstrap re-verifies payload and sources.
