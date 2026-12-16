@@ -1,5 +1,16 @@
 {
   "schema": "ouf.storage-functional-status.v1",
+  "semanticPairTask137": {
+    "dateLocal": "2026-12-16",
+    "status": "OFFLINE_SOURCE_INVENTORIES_ONLY",
+    "profile": "config/semantic-d080/pair.json",
+    "procedure": "docs/OUF_SEMANTIC_PAIR_47_48.md",
+    "source": {"pullRequest": 88, "sqlCount": 33},
+    "target": {"pullRequest": 92, "sqlCount": 38},
+    "verification": "SYNTHETIC_ZIPS_AND_JARS",
+    "qualification": "D080_PAIR_INCOMPLETE",
+    "applyAuthorized": false
+  },
   "csvV2DeployTask120": {
     "dateLocal": "2026-12-15",
     "document": "docs/OUF_CSV_V2_CONFIG.md",

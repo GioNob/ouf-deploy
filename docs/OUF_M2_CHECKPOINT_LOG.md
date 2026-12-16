@@ -1836,3 +1836,12 @@ intermedi passa per il completamento delle sole migrazioni mancanti.
 D-080 verifica il config ID pubblicato e il digest del manifesto runtime
 nello ZIP. Prove offline con code sintetiche di una, due e quattro
 migrazioni. Restano aperte decisione umana e qualifica della coppia reale.
+
+## 16 dicembre 2026 · Task 137 · Coppia Semantic 47/48
+
+Verificato sui blob Git il prefisso comune fino a V33 e calcolate le
+impronte di V34–38. Prove prima rosse, poi superate con ZIP e JAR
+sintetici e compilatore simulato. Il comando [documentato qui](OUF_SEMANTIC_PAIR_47_48.md)
+riusa il renderer A2 in una directory nuova. La bozza resta bloccata
+in attesa di CI, base PR e limiti della prova. Nessun cambio ai libri
+correnti o al sito. Qualifica reale e decisioni umane aperte.
