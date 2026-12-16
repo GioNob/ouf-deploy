@@ -108,6 +108,22 @@ class Catena:
         if not foglie:
             self.annota("FAIL", f"MCP {prova}", dove)
 
+    def ricevute(self) -> None:
+        """Le ricevute di lettura: le firma il codice del Gateway, le legge Semantic. Durano 30 secondi."""
+        sorgenti.copia(self.banco, "gateway", "contratti/sorgenti")
+        esito = _docker("run", "--rm", "--memory", "1g", "-v", f"{self.radice / 'sorgenti' / 'gateway'}:/copia:ro",
+                        "-v", f"{PROVE / 'gateway'}:/prove:ro", "-v", f"{self.scambio}:/scambio",
+                        "-v", f"{self.nome}-pip:/root/.cache/pip", self.banco.parametri["immagini"]["python"], "sh", "-c",
+                        "cp -r /copia /src && cd /src && pip install -q --root-user-action=ignore -r requirements-dev.txt "
+                        "&& python -B /prove/ricevute.py")
+        dove = self.registra("ricevute", esito.stdout)
+        righe = re.findall(r"^(OK|FAIL) ([^|\n]+?)(?: \| (.*))?$", esito.stdout, re.M)
+        for stato, passo, dettaglio in righe:
+            self.annota(stato, passo, dettaglio[:600])
+        if esito.returncode or not righe:
+            self.annota("FAIL", "Gateway firma le ricevute di lettura", dove)
+        self.java("semantic", "semantic.api.CatenaRicevute")
+
     def copie(self, esempi: Path) -> None:
         """Schemi ed esempi comuni devono essere identici, byte per byte, in ogni modulo."""
         attese = json.loads((esempi / "impronte.json").read_text(encoding="utf-8"))
@@ -179,6 +195,10 @@ def prova(banco: Banco, csv130: Path | None = None) -> int:
         # Colonna a elenco chiuso, con un pin preparato dalla prova (difetto 56).
         for modulo in ("onboarding", "semantic", "onboarding"):
             c.java(modulo, f"{modulo}.application.CatenaElenchi")
+        # La scelta delle colonne nella THS: la applica Onboarding, la ricostruisce MCP.
+        c.java("onboarding", "onboarding.application.CatenaAccesso")
+        c.go("analysis", "TestCatenaAccesso", "accesso_test.go", "proposta_test.go")
+        c.ricevute()
         c.java("onboarding", "onboarding.application.CatenaCandidato")
         for modulo, pacchetto in (("onboarding", "onboarding.application"), ("ingestion", "ingestion"), ("udp", "udp")):
             c.java(modulo, f"{pacchetto}.CatenaCodici")
