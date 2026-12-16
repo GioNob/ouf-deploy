@@ -15,8 +15,8 @@ from . import local, pki, signing
 
 
 CONTRACT = "ouf.deploy.analysis-mandate.references.v1"
-MCP_PREFIX = "MCP_ANALYSIS_BATCH_"
-AUTH_PREFIX = "ouf.authorization.analysis-mandate."
+MCP_PREFIX = local.MCP_PREFIX
+AUTH_PREFIX = local.AUTH_PREFIX
 STATE_PATH = "/internal/analysis-batch/v1/state"
 LINKS = ("gateway", "authorization")
 CHANNELS = ("authorization", "rights", "mcpState", "semantic")

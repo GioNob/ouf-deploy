@@ -1,16 +1,20 @@
 # Stato corrente OUF
 
+16 dicembre 2026 · Task 153. [CSV v2](OUF_CSV_V2_CONFIG.md) ammette
+`activate` e `direct` su esportazione completa dopo D-148…D-152 e
+riconciliazione OWNER al banco. Opzioni spente per impostazione predefinita.
+Verifica offline. Per il sito restano esportazione privata, inventario
+repliche per il diretto, confronto con M8 e verifica dei materiali, dei
+permessi e dei rilasci dei moduli. Dopo la review A2 ricompila ogni fase
+dall’esportazione privata, i ritorni non dipendono dalla scadenza e il solo
+cambio immagine usa un mantenimento esplicito. Nessuna modifica runtime o
+concessione THS.
+
 16 dicembre 2026 · Task 137. [Semantic 47/48](OUF_SEMANTIC_PAIR_47_48.md)
 preparata offline da #88 e #92. Inventari sorgente V1–33 e V1–38,
 profilo D-080 bloccato dai campi mancanti. Acquisire gli artefatti CI,
 confermare la base di #92 e definire i limiti della prova prima di
 generare la coppia. Libri correnti invariati, nessuna accensione.
-
-15 dicembre 2026 · Task 120-c. [CSV v2 dinamico](OUF_CSV_V2_CONFIG.md) verificato offline.
-Ingestion e UDP confermano il candidato, solo UDP conferma il run. Validato il
-documento 125o con 14 rotte CSV. Accensione sospesa in attesa di approvazione
-di `csv-execution-v2` e delle verifiche di integrazione Ingestion e OWNER.
-Nessuna modifica sul sito.
 
 15 dicembre 2026 · Task 119-b. La [tabella di ripresa A2](OUF_SEMANTIC_T2_RELEASE_ANY_ORIGIN.md#ripresa-e-ritorno-della-coda-sql)
 descrive il prefisso SQL verificato e il ritorno alla 46. Dai prefissi

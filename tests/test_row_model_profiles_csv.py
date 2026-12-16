@@ -23,7 +23,7 @@ class DynamicCSV(unittest.TestCase):
 
     def test_inverse(self):
         plan = self.prepare()
-        self.assertEqual(set(plan["pending"]), {"csv-execution-v2", "lot-run"})
+        self.assertEqual(plan["pending"], {})
         for mod, phases in plan["modules"].items():
             old = self.data["before"][mod].copy()
             def apply(phase):
@@ -298,11 +298,7 @@ class DynamicCSV(unittest.TestCase):
         phases = csv.prepare(self.data, now=self.now)["modules"]
         for phase in ("install", "rollback", "activate"):
             proposed = {m: rows[phase] for m, rows in phases.items()}
-            if phase == "activate":
-                with self.assertRaisesRegex(csv.Mismatch, "csv-execution-v2"):
-                    csv.pre_apply(self.data, phase, proposed, now=self.now)
-            else:
-                self.assertEqual(csv.pre_apply(self.data, phase, proposed, now=self.now), proposed)
+            self.assertEqual(csv.pre_apply(self.data, phase, proposed, now=self.now), proposed)
             proposed["mcp"][0]["after"] = "tamper"
             with self.assertRaises(csv.Mismatch):
                 csv.pre_apply(self.data, phase, proposed, now=self.now)
@@ -332,7 +328,7 @@ class DynamicCSV(unittest.TestCase):
                 reviewed.check_csv_projection(entry, req, {})
 
     def test_activation_and_inverse_fit_release_grammar(self):
-        # Validate future fragments without bypassing the pre_apply gate.
+        # Check both directions against the release grammar.
         plans = self.prepare()["modules"]
         for module in ("ingestion", "onboarding", "udp", "mcp"):
             for phase in ("activate", "rollback"):
@@ -388,11 +384,34 @@ class DynamicCSV(unittest.TestCase):
                 with self.assertRaisesRegex(contract.Held, "CSV_PROPERTY/MCP_GATEWAY_PRIVATE_ENDPOINT"):
                     operation.create_projection(entry, old, {"Env": ["MCP_GATEWAY_PRIVATE_ENDPOINT=https://other"]})
 
-    def test_unapproved_activation_cannot_enter_create(self):
+    def test_complete_site_create(self):
+        from tests.test_csv_v2_direct import apply_delta, direct_export, proposed
+
+        data = direct_export()
+        plan = csv.prepare(data)
+        for phase in ("activate", "direct"):
+            delivery = profile.csv_delivery(data, phase, proposed(plan, phase))
+            for module in csv.A2_MODULES:
+                with self.subTest(phase=phase, module=module):
+                    entry, old = self.baseline(module, data, delivery)
+                    if phase == "activate":
+                        off = apply_delta(data["before"][module], plan["modules"][module]["install"])
+                        old["Config"]["Env"] = [csv.environment(k) + "=" + v for k, v in off.items()]
+                    old["Mounts"] = [
+                        dict(Type="bind", Destination=r["after"], Source=r["after"],
+                             RW=False, Mode="ro", Propagation="rprivate")
+                        for r in entry["configDelta"]["env"]
+                        if r["name"].endswith("_FILE") and r["after"].startswith("/materials/")
+                    ]
+                    request = operation.create_projection(entry, old, {})
+                    self.assertCountEqual(request["Env"], [csv.environment(k) + "=" + v
+                                                           for k, v in data["properties"][module].items()])
+
+    def test_relabelled_install_cannot_enter_create(self):
         data = json.loads(re.sub(r"<([a-z0-9-]+)>", r"\1", json.dumps(self.data)))
         entry, old = self.baseline("udp", data, self.compose(data)[0])
         entry["csvV2"]["phase"] = "activate"
-        with self.assertRaisesRegex(contract.Held, "CSV_EXECUTION_APPROVAL_REQUIRED"):
+        with self.assertRaisesRegex(contract.Held, "CSV_DELTA_CHANGED"):
             operation.create_projection(entry, old, {})
 
     def test_spring_effective_create(self):

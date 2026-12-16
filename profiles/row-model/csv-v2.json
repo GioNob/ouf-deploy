@@ -1,9 +1,6 @@
 {
   "contract": "ouf.deploy.csv.dynamic.v2",
-  "pending": {
-    "csv-execution-v2": "Convenzione 48 in attesa di approvazione umana. Nessuna concessione THS automatica.",
-    "lot-run": "125g/125o/125u: riconciliare il controllo OWNER e la conferma per operazione con i tre moduli."
-  },
+  "pending": {},
   "rowControlOperations": {
     "lot-preflight": "PREFLIGHT",
     "ingestion-mapping-compatibility": "CHECK",

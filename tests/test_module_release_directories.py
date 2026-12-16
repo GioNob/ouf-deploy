@@ -96,16 +96,24 @@ class DirectoryRelease(unittest.TestCase):
         self.assertEqual(self.rt.inspect(fx.NEW)["Mounts"], new["Mounts"])
         self.assertTrue(self.rt.inspect(fx.OLD)["State"]["Running"])
 
-    def retain_directories(self):
-        delta = self.p.pop("configDelta")
-        old = config_delta.expected_after(self.rt.docs[fx.OLD], delta)
+    def retain_directories(self, phase="install"):
+        from tests.test_csv_v2_direct import direct_export
+        from tools.row_model_profiles import profile
+
+        self.export = direct_export()
+        # Onboarding does not require the Flyway binding of the other two modules.
+        rows = self.export["directories"]["onboarding"]
+        self.facts = {row["source"]: dict(dev=1, ino=i, uid=row["uid"], gid=row["gid"],
+                                          mode=stat.S_IFDIR | int(row["permissions"], 8))
+                      for i, row in enumerate(rows)}
+        fragment = profile.csv_retention(self.export, phase)["onboarding"]
+        del self.p["configDelta"]
+        old = config_delta.expected_after(self.rt.docs[fx.OLD], {"directories": rows})
         for mount in old["Mounts"]:
             mount["Mode"] = "rw" if mount["RW"] else "ro"
         self.rt.docs[fx.OLD] = old
-        old["Config"]["Env"].append("OUF_CSV_FIXTURE=false")
-        self.p["csvV2"] = dict(module=self.p["module"], phase="install", export="sha256:" + "1"*64,
-                               expected={"OUF_CSV_FIXTURE": "false"}, retained=self.rows,
-                               delta=operation.digest(dict(delta, env=[])))
+        old["Config"]["Env"] += [k + "=" + v for k, v in fragment["csvV2"]["expected"].items() if v is not None]
+        self.p.update(fragment, module="onboarding")
         return old
 
     def test_image_only_retains_directory_proofs(self):
@@ -119,6 +127,24 @@ class DirectoryRelease(unittest.TestCase):
         self.assertEqual(result["status"], "READY", result)
         self.assertTrue(self.mounted.called)
         self.assertEqual(self.rt.inspect(fx.NEW)["Mounts"], old["Mounts"])
+
+    def test_active_csv_image_update_keeps_source_private(self):
+        old = self.retain_directories("direct")
+        data = self.export
+        plan = self.plan()
+        self.assertEqual(plan["status"], "PLANNED", plan)
+        result = operation.apply(self.p, plan["planSha256"], self.rt)
+        self.assertEqual(result["status"], "READY", result)
+        self.assertTrue(self.mounted.called)
+        self.assertEqual(self.rt.inspect(fx.NEW)["Config"]["Env"], old["Config"]["Env"])
+        public = json.dumps([plan, result])
+        journal = Path(self.p["journal"]) / plan["planSha256"]
+        private = {"baseline.private.json", "return-frame.json"}
+        public += "".join(f.read_text() for f in journal.iterdir() if f.is_file() and f.name not in private)
+        self.assertIn("fingerprintRun", plan["plan"])
+        for value in (self.p["csvV2"]["export"], operation.digest(data), data["owners"]["tenant"], data["owners"]["issuer"],
+                      data["owners"]["csvGatewayPeer"], "rowControlRoutes", "/srv/"):
+            self.assertNotIn(value, public)
 
     def late_writer(self):
         original = operation.reviewed.release_gate

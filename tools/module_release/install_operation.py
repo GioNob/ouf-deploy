@@ -535,6 +535,8 @@ def engine(profile):
 def plan(p, runtime=None, *, resume=None):
     try:
         validate_profile_options(p)
+        if resume is None:  # An approved plan stays applicable after the policy has expired.
+            operation.reviewed.check_csv_admission(p)
     except Held as exc:
         return {"status": "HELD", "reason": reason(exc)}
     with public_output.scope(p):
@@ -571,7 +573,7 @@ def public_pin(row, facts):
 def approved_custody(profile, facts, defaults):
     body, custody = frame_spec.create_with_custody(profile, facts, EMPTY_LABEL)
     public_output.begin(profile, {}, defaults)
-    operation.reviewed.check_csv_projection(profile, body, defaults)
+    check_csv_install(profile, body, defaults)
     return body, public_custody(profile, custody)
 
 
@@ -605,3 +607,10 @@ def claim_install_signal(p, rt, live, root, signal):
     record(root, "signal.json", signal)
     require(rt.process(live(), gated=True), "GATE_CHANGED")
     verify_signal_mounts(p, rt, live, root)
+
+
+def check_csv_install(profile, body, defaults):
+    operation.reviewed.check_csv_projection(profile, body, defaults)
+    # Activation needs an observed predecessor. Install first, then release it.
+    require("csvV2" not in profile or profile["csvV2"]["phase"] not in ("activate", "direct"),
+            "CSV_PREDECESSOR_REQUIRED")

@@ -1,5 +1,6 @@
 """Check a private preparation in memory. Return no deployable grants."""
 
+from copy import deepcopy
 import hmac
 import os
 import re
@@ -337,34 +338,21 @@ def csv_gateway_preview(export, phase, proposed, references, bindings, *, now=No
 
 def csv_delivery(export, phase, proposed, *, now=None):
     """Compile the approved property delta into private A2 fragments and owner inputs."""
-    from . import csv_v2
-    from tools.module_release.contract import digest as release_digest
+    from . import csv_v2 as csv
 
-    checked = csv_v2.pre_apply(export, phase, proposed, now=now)
-    result = {"semantic": checked["semantic"], "gateway": csv_v2.gateway_delivery(checked["gateway"])}
-    plans = csv_v2.prepare(export, now=now)["modules"]
-    for module in ("onboarding", "ingestion", "udp", "mcp"):
-        rows = [dict(row, name=csv_v2.environment(row["name"])) for row in checked[module]]
-        directories = export["directories"].get(module, [])
-        delta = {"env": rows, "directories": directories}
-        # Freeze the entire projected ENV subset, including inherited switches
-        # and absent M8 settings. A2 compares this again against the real CREATE.
-        projected = {csv_v2.environment(k): v for k, v in export["properties"][module].items()}
-        if phase not in ("activate", "direct"):
-            inverse = "restore" if phase == "restore" else "rollback"
-            for row in plans[module][inverse]:
-                projected[csv_v2.environment(row["name"])] = row["after"]
-        if module == "mcp":
-            for key in csv_v2.PRIVATE:
-                projected.setdefault(key, None)
-        if module == "onboarding" and export.get("mandateMode") == "LOCAL":
-            for key in sorted(csv_v2.local.EXTERNAL | csv_v2.local.OPTIONAL):
-                projected.setdefault(csv_v2.environment(csv_v2.AUTH_PREFIX + key), None)
-        proof = {"phase": phase, "export": H(export), "module": module, "expected": projected,
-                 "delta": release_digest(delta), "retained": [] if rows else directories}
-        # A repeat from the off baseline is a proof only. No configuration
-        # release is requested. An image update must preserve the same mounts.
-        result[module] = {"csvV2": proof}
-        if rows:
-            result[module]["configDelta"] = delta
-    return result
+    checked = csv.pre_apply(export, phase, proposed, now=now)
+    plans = csv.plan_phase(export, phase, admit=False)["modules"]
+    return {"semantic": checked["semantic"], "gateway": csv.gateway_delivery(checked["gateway"]),
+            **{module: csv.fragment(export, plans, module, phase) for module in csv.A2_MODULES}}
+
+
+def csv_retention(export, phase):
+    """A2 fragments for image-only updates of modules already left in this phase.
+
+    No delta is applied, so neither the clock nor a pending decision matters.
+    A2 refuses a predecessor which does not already have the effective values.
+    """
+    from . import csv_v2 as csv
+
+    plans = csv.plan_phase(export, phase, admit=False)["modules"]
+    return {module: csv.fragment(export, plans, module, phase, retain=True) for module in csv.A2_MODULES}

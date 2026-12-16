@@ -1845,3 +1845,19 @@ sintetici e compilatore simulato. Il comando [documentato qui](OUF_SEMANTIC_PAIR
 riusa il renderer A2 in una directory nuova. La bozza resta bloccata
 in attesa di CI, base PR e limiti della prova. Nessun cambio ai libri
 correnti o al sito. Qualifica reale e decisioni umane aperte.
+
+## 16 dicembre 2026 · Task 153 · Accensione CSV v2
+
+Dopo D-148…D-152 e la conferma OWNER comunicata dall’owner, il profilo
+[CSV v2](OUF_CSV_V2_CONFIG.md) ammette le due fasi di accensione su
+proposte complete. Verificati offline il confronto A2 con l’esportazione,
+le opzioni esplicite e i ritorni alla base installata e alla preimmagine
+diretta. Nessuna operazione di sito o concessione THS.
+
+## 16 dicembre 2026 · Task 153 · Correzioni dopo la review
+
+Riferimento alla voce precedente. Ogni frammento [CSV v2](OUF_CSV_V2_CONFIG.md)
+porta l’esportazione privata e A2 lo ricompila per intero. La scadenza della
+politica conta alla compilazione in avanti e al piano, non all’applicazione
+né ai ritorni. Il cambio di sola immagine dopo l’accensione usa il modo
+`retain`, che verifica il container in servizio. Prove offline.
