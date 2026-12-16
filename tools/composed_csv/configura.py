@@ -99,7 +99,7 @@ def profilo(banco: Banco, privato: bool) -> dict:
            for n in ("onboarding", "authorization", "semantic", "mcp", "ingestion", "udp")},
         "iam.workloadClients.mcpServer": "ouf-mcp-server", "iam.workloadClients.onboarding": "ouf-onboarding",
         "iam.workloadClients.sourceOnboarding": "ouf-onboarding", "iam.workloadClients.semantic": "ouf-semantic",
-        "iam.workloadClients.authorization": "ouf-authorization",
+        "iam.workloadClients.authorization": "ouf-authorization", "iam.thsClientId": "ouf-authorization-ths",
         "iam.workloadClients.ingestion": "ouf-ingestion", "iam.workloadClients.udp": "ouf-udp",
         **{f"services.bindings.{s}": banco.nome(n if privato else n + "-http") for s, n in SERVIZI_GATEWAY.items()},
         **{f"services.ports.{s}": P_TLS if privato else P_HTTP for s in SERVIZI_GATEWAY},

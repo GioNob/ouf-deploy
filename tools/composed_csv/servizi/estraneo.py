@@ -21,7 +21,7 @@ udienza = json.loads(Path("/generati/onboarding/application.yml").read_text())["
 contesto = ssl.create_default_context(cafile="/materiale/tls/ca.pem")
 contesto.load_cert_chain("/materiale/tls/mcp.pem", "/materiale/tls/mcp.key")
 token, _ = token_servizio(P["emittente"] + "/protocol/openid-connect/token", "ouf-mcp-server", PIN)
-esito = 0
+esito, chiusa = 0, False
 for nome, ammesso in (("titolare", True), ("revisore", False)):
     token_persona = Persona(nome).token()
     if ANTEPRIMA not in carico(token_persona)["scope"].split() or PIN in carico(token_persona)["scope"].split():
@@ -37,7 +37,12 @@ for nome, ammesso in (("titolare", True), ("revisore", False)):
         except urllib.error.HTTPError as errore:
             stato, testo = errore.code, errore.read(300).decode()
         # Dopo la conferma la pratica è chiusa: al titolare spetta 409, all'estraneo sempre il diniego.
+        # Dopo l'attivazione Onboarding rifiuta chiunque: senza il controllo positivo la prova non dice nulla.
+        chiusa |= ammesso and stato == 403
         corretto = stato in ((200, 409) if ammesso else (403, 404))
         esito |= not corretto
         print(f"{nome}, {lettura} -> {stato} {'ok' if corretto else 'INATTESO'}: {' '.join(testo.split())}")
+if chiusa:
+    print("NON PROVATO: la lettura è chiusa anche al titolare. Ripetere con la pratica ancora in bozza.")
+    esito = 4
 raise SystemExit(esito)

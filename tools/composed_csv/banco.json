@@ -3,10 +3,10 @@
   "dati": "../../../_corsie/banco",
   "moduli": {
     "mcp": {"sorgente": "../../../wt-142", "rif": "83af598"},
-    "gateway": {"sorgente": "../../../wt-145", "rif": "faf1ffb"},
-    "onboarding": {"sorgente": "../../../wt-128o", "rif": "5f48728"},
+    "gateway": {"sorgente": "../../../wt-152", "rif": "9fbb32a"},
+    "onboarding": {"sorgente": "../../../wt-128o", "rif": "5f002d9"},
     "semantic": {"sorgente": "../../../wt-144", "rif": "c93c701"},
-    "ingestion": {"sorgente": "../../../wt-128i", "rif": "749a50a7"},
+    "ingestion": {"sorgente": "../../../wt-151", "rif": "26832a6"},
     "udp": {"sorgente": "../../../wt-128u", "rif": "57ce87e"}
   },
   "opzioniCsv": true,

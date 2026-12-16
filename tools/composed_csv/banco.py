@@ -286,10 +286,12 @@ def registri(banco: Banco, cartella: Path) -> int:
             # Anche nella forma ASCII di JSON, dove gli accenti diventano \\uXXXX.
             if n := sum(v in righe or json.dumps(v)[1:-1] in righe for v in valori):
                 usciti[f"{servizio}/{colonna}"] = n
-    muti = [s for s in ("mcp", "onboarding", "semantic", "ingestion", "udp", "gateway", "gateway-privato")
-            if not lette.get(s, 0) + lette.get(s + "-tls", 0)]  # una delle due istanze può non avere lavoro
+    # Un servizio può non avere nulla da scrivere durante il giro: è illeggibile solo se il registro è vuoto fin dall'avvio.
+    zitti = [s for s in ("mcp", "onboarding", "semantic", "ingestion", "udp", "gateway", "gateway-privato")
+             if not lette.get(s, 0) + lette.get(s + "-tls", 0)]
+    muti = [s for s in zitti if not compose(banco, "logs", "--no-log-prefix", s, capture_output=True).stdout.strip()]
     print(json.dumps({"registri": {
-        "dal": inizio, "righeLette": sum(lette.values()), "serviziSenzaRighe": muti, "valoriUsciti": usciti,
+        "dal": inizio, "righeLette": sum(lette.values()), "serviziSenzaRighe": zitti, "registriIlleggibili": muti, "valoriUsciti": usciti,
         "colonneNonGiudicabili": sorted(c for c, v in colonne.items() if not v),
         "esito": "FAIL" if usciti or muti else "PASS"}}, ensure_ascii=False, indent=1), flush=True)
     return int(bool(usciti or muti))
@@ -480,7 +482,7 @@ def main() -> None:
         raise SystemExit(contratti(banco))
     elif argomenti.argomenti[:1] == ["mappe"]:
         raise SystemExit(mappe.prova(banco, (argomenti.argomenti[1:] or [None])[0], strumento))
-    elif argomenti.argomenti[:1] and argomenti.argomenti[0] in ("identita", "private", "estraneo", "cerca", "concessione"):
+    elif argomenti.argomenti[:1] and argomenti.argomenti[0] in ("identita", "private", "estraneo", "cerca", "adotta", "concessione"):
         nome, *resto = argomenti.argomenti
         raise SystemExit(strumento(banco, f"/servizi/{nome}.py", *resto).returncode)
     else:

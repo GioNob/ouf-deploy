@@ -52,6 +52,10 @@ def termini(stato):
             if tipi and voce["type"] == "PROPERTY":
                 definizione = {"domainRefs": definizione["domainRefs"], "datatype": tipi[0]}
             definizione = {k: v for k, v in definizione.items() if v}
+            if stato == "ontopia" and (COSA in domini or voce["type"] == "RELATIONSHIP"
+                                       and not {"domainRefs", "rangeRefs"} <= definizione.keys()):
+                # Proposto a mano non si valida (VAL-002, VAL-003), e la bozza occuperebbe il nome: la strada è l'adozione, adotta.py.
+                continue
         taglio = max(iri.rfind("/"), iri.rfind("#")) + 1
         yield {"semanticId": iri, "artifactType": voce["type"], "namespace": iri[:taglio], "localName": iri[taglio:],
                "ownerRef": "banco", "authorityRef": voce["ontology"] or iri[:taglio], "semanticVersion": "1.0.0",
