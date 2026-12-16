@@ -535,6 +535,8 @@ def engine(profile):
 def plan(p, runtime=None, *, resume=None):
     try:
         validate_profile_options(p)
+        if resume is None:  # An approved plan stays applicable after the policy has expired.
+            operation.reviewed.check_csv_admission(p)
     except Held as exc:
         return {"status": "HELD", "reason": reason(exc)}
     with public_output.scope(p):

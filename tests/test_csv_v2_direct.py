@@ -14,7 +14,7 @@ from tests.test_csv_v2_options import AUTH, export, local_export, local_m8, prop
 from tests.test_csv_v2_switches import select
 from tools.analysis_mandate_deploy import profile as m8
 from tools.analysis_mandate_deploy.activation_check import RUN_ENV
-from tools.module_release import config_delta, contract, operation, reviewed
+from tools.module_release import config_delta, contract, install_operation, operation, reviewed
 from tools.row_model_profiles import csv_v2 as csv, profile
 
 
@@ -417,6 +417,14 @@ class ReviewedFindings(unittest.TestCase):
         with after_policy():
             result = operation.plan(entry)  # No runtime. The check precedes every Docker read.
         self.assertEqual((result["status"], result["reason"]), ("HELD", "CSV_ADMISSION"))
+
+    def test_expired_install_profile_stops_at_first_plan_only(self):
+        entry = dict(self.deliver("install")["mcp"], module="mcp")
+        self.assertEqual(entry["csvV2"]["mode"], "apply")
+        with after_policy(), patch.object(install_operation, "_plan", return_value={"status": "REACHED"}) as inner:
+            self.assertEqual(install_operation.plan(entry), {"status": "HELD", "reason": "CSV_ADMISSION"})
+            inner.assert_not_called()
+            self.assertEqual(install_operation.plan(entry, resume="a" * 64), {"status": "REACHED"})
 
     def test_source_is_private_in_every_phase(self):
         deliveries = {phase: self.deliver(phase) for phase in csv.PHASES}
