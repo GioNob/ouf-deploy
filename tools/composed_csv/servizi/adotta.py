@@ -29,8 +29,10 @@ def chiama(nome, argomenti, ripeti=4):
         bene, corpo = mcp.chiama(nome, argomenti)
         if bene:
             return corpo
-        if resto > 1:  # MCP ammette un numero di chiamate al minuto
-            time.sleep(61 - time.time() % 60 if corpo.get("code") == "ADMISSION_WINDOW_BUDGET_EXHAUSTED" else 5)
+        if resto > 1:  # MCP ammette un numero di chiamate al minuto, e meno se sono uguali fra loro
+            codice = str(corpo.get("code"))
+            pieno = codice == "TOOL_SELECTION_STALL" or codice.endswith("_WINDOW_BUDGET_EXHAUSTED")
+            time.sleep(61 - time.time() % 60 if pieno else 5)
     raise SystemExit(f"FAIL {nome}: {json.dumps(corpo, ensure_ascii=False)[:600]}")
 
 
@@ -44,15 +46,16 @@ def trova(corpo, chiave, valore):
     return None
 
 
-def nel_catalogo(iri, testo, tipo):
-    corpo = chiama("semantic.search", {"q": testo, "type": tipo, "limit": 20})
+def nel_catalogo(iri, tipo):
+    """Cercato per indirizzo: con il solo testo un termine comune resta oltre i primi venti risultati."""
+    corpo = chiama("semantic.search", {"q": iri, "type": tipo, "limit": 20})
     return any(v.get("namespace", "") + v.get("local_name", "") == iri
                for k, e in corpo.items() if k != "next" and isinstance(e, list) for v in e if isinstance(v, dict))
 
 
 def adotta(classe, iri, testo, tipo="PROPERTY"):
     inizio = time.monotonic()
-    if nel_catalogo(iri, testo, tipo):
+    if nel_catalogo(iri, tipo):
         print("già nel catalogo:", iri, flush=True)
         return
     corpo = chiama("semantic.discovery.request", {
@@ -62,7 +65,7 @@ def adotta(classe, iri, testo, tipo="PROPERTY"):
     for _ in range(60):
         if corpo.get("state") in ("SUCCEEDED", "FAILED", "CANCELLED"):
             break
-        time.sleep(1)
+        time.sleep(5)
         corpo = chiama("semantic.discovery.status", {"requestId": richiesta})
     candidata = trova(chiama("semantic.discovery.candidates", {"requestId": richiesta}), "canonical_uri", iri)
     if not candidata:
@@ -85,10 +88,10 @@ def adotta(classe, iri, testo, tipo="PROPERTY"):
     if codice != 200:
         raise SystemExit(f"FAIL pubblicazione: {codice} {str(esito)[:600]}")
     limite = time.monotonic() + 120
-    while not nel_catalogo(iri, testo, tipo):
+    while not nel_catalogo(iri, tipo):
         if time.monotonic() > limite:
             raise SystemExit(f"FAIL {iri} pubblicato ma non trovato nel catalogo")
-        time.sleep(2)
+        time.sleep(10)
     print(f"PASS adottato e ritrovato in {time.monotonic() - inizio:.0f} s: {iri}", flush=True)
 
 
