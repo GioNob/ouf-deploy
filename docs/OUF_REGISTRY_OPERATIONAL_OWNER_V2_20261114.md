@@ -51,7 +51,7 @@ Nessuno stato richiede una persona. La tabella è una sola, `TRANSITIONS` in `co
 - **Rotazione della credenziale**: basta sostituire il file nella stessa directory, con root e modo 0400. È riletto a ogni tentativo.
 - **Nuovo indirizzo dell'IAM**: l'indirizzo è firmato nella configurazione e nel filtro di rete dell'unità, quindi richiede una nuova installazione. Nel frattempo lo stato è `TEMPORARY_WAIT`, motivo `IAM_UNREACHABLE`: da qui non si distingue da un IAM spento.
 - **Registro danneggiato o mancante**: messo da parte in `state-damaged.json` e ricostruito dall'installazione firmata; il contatore riparte da quello della ricevuta.
-- **Limite**: 120 richieste l'ora nelle nuove installazioni, per non trasformare un guasto lungo in una pausa.
+- **Limite**: 120 tentativi l'ora nelle nuove installazioni; ogni tentativo può fare fino a 3 richieste all'IAM (configurazione, token, verifica), quindi al massimo 360 richieste l'ora. Serve a non trasformare un guasto lungo in una pausa.
 
 ### Stato leggibile
 Una riga JSON sul journal a ogni cambiamento e almeno ogni 5 minuti, schema `ouf.registry-operational-token-status.v2`, senza impronte né segreti:

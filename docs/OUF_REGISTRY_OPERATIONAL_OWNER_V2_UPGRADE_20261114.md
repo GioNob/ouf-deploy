@@ -8,10 +8,10 @@ Lo stesso percorso sostituisce anche una v2 con una v2 più recente. Nel resto d
 - la ricevuta datata dell'installazione sostituita si verifica con il registro dei mandati;
 - gli indirizzi di uscita aggiuntivi si leggono dal drop-in o, se manca, dall'unità stessa, e restano identici;
 - **qualsiasi stato del registro sostituito è accettato**, anche `BLOCKED` o un tentativo interrotto: il processo è fermo, i lock sono presi e il tentativo è già contato;
-- la policy nuova ha attese 1–60 secondi e 120 richieste l'ora;
+- la policy nuova ha attese 1–60 secondi e 120 tentativi l'ora (ogni tentativo può fare fino a 3 richieste all'IAM);
 - l'unità nuova si riavvia sempre, senza limite di avvii.
 
-`attempt` deve essere un numero non ancora usato sul sito (1–9). Il rollback riporta la versione sostituita così com'era: se era `BLOCKED`, resta `BLOCKED`.
+`attempt` deve essere un numero non ancora usato sul sito (1–9).
 
 ## Cosa sostituisce
 Sul VPS gira la v1 `ouf-registry-token-7cb59501000058b5dc5030ad.service` (configurazione `0b72275f…`), che rinnova la credenziale IAM del registry. Due fence le danno l'esclusiva:
@@ -24,11 +24,10 @@ La v1 tiene il **lock comune** dell'owner logico per tutta la vita del processo.
 | Azione | Effetti |
 |---|---|
 | `upgrade-prepare <attempt>` | sola lettura sulla v1; scrive la review privata (`semantic-registry-operational-upgrade-review-…/review.json`) |
-| `upgrade-preflight <review> <sha>` | sola lettura: deriva, custodia, chiavi e loro scadenza, tentativo mai usato |
+| `upgrade-preflight <review> <sha>` | sola lettura: deriva, custodia, chiavi e loro scadenza, tentativo mai usato, registro della v1 letto davvero (contatore e capacità di rinnovare) |
 | `upgrade-issue <review> <sha>` | l'hash passato come argomento è l'approvazione e deve essere quello della review preparata; ripete il preflight; firme `DEPLOYMENT_INTENT` e `FINAL_DEPLOYMENT_APPROVAL` dell'installer; finestra HUMAN di 900 s |
-| `upgrade-install <review> <sha>` | una volta per tentativo (claim): root v2, **stop v1**, contatore letto sotto i lock, ledger v2, ricevuta v2 firmata dall'attestor, CAS dei fence |
-| `upgrade-start <review> <sha>` | `disable --now` v1, `daemon-reload`, `enable --now` v2; attesa della prima pubblicazione |
-| `upgrade-rollback <review> <sha> [planSha]` | plan, poi apply: ripristino della v1 finché la v2 non ha pubblicato |
+| `upgrade-install <review> <sha>` | consegna il tentativo a un'unità systemd temporanea e ne attende l'esito; rilanciata, riporta l'esito senza ripetere nulla |
+| `upgrade-transaction <review> <sha>` | la esegue solo l'unità temporanea: installazione, avvio della v2, prima pubblicazione, oppure ritorno alla v1 |
 
 ### Binding della v1 (prepare, e di nuovo a issue e install)
 Tutti questi elementi sono verificati per hash e devono essere identici in ogni fase. Qualsiasi deriva produce STOP prima di qualsiasi effetto.
@@ -52,12 +51,31 @@ Gli altri valori:
 - `proposalHash` = digest della proposta di aggiornamento (configurazione v1, manifest v2, destinazioni, tentativo);
 - `priorControlledAttempts` resta 321 come base storica.
 
+### Transazione
+`ouf-registry-token-upgrade-<attempt>-<logical24>.service` è scritta e abilitata **prima** della prima modifica ed è rimossa solo a esito raggiunto. Non dipende dalla sessione SSH. Se il processo muore o il server si riavvia, systemd la rilancia: trova il claim, non ripete l'installazione e decide guardando solo ciò che è su disco.
+
+| Situazione | Esito |
+|---|---|
+| la v2 ha pubblicato (anche se è stata uccisa prima di registrarlo) | `V2_ACTIVE_PUBLISHED`: v2 abilitata, v1 disabilitata |
+| la v2 non ha pubblicato | `PREDECESSOR_BACK_IN_SERVICE`: v2 fermata, fence ripristinati, v1 avviata; l'esito si scrive quando la v1 tiene il lock comune da 20 s |
+| la v1 non può servire (`BLOCKED`, registro danneggiato, non resta attiva) e la v2 è completa | `V2_KEPT_NOT_YET_PUBLISHED`: resta la v2, che riprova da sola |
+| la v1 non può servire e la v2 non è completa | `PREDECESSOR_RESTORED_AS_FOUND_UNABLE_TO_RENEW`: v1 com'era; serve un nuovo tentativo |
+| la v1 è sana ma non è ancora tornata | nessun esito: l'unità riprova finché torna |
+| nessun claim e approvazione rifiutata o scaduta | `REFUSED_NOTHING_CHANGED` |
+| esiste già un tentativo successivo | `SUPERSEDED_BY_A_LATER_ATTEMPT` |
+
+Se il server si spegne nell'istante tra la disabilitazione e la cancellazione dell'unità temporanea, ne resta il file, disabilitato e senza effetti: il servizio e l'esito sono già definitivi.
+
+Un'interruzione precedente al claim non ha ancora cambiato nulla: se l'approvazione è ancora valida, l'installazione parte. Due tentativi non agiscono mai insieme (lock per owner logico).
+
+L'esito è in `outcome.json`, accanto alla review. Il codice di uscita è 0 solo con `V2_ACTIVE_PUBLISHED`, 3 con gli altri esiti, 2 con un rifiuto o un'attesa interrotta; `runtimeEffectsMayBePartial` è vero solo se l'azione ha scritto qualcosa e l'esito non è ancora noto.
+
 ### Install, in ordine
 1. Claim `operational-upgrade-<logical>-<attempt>.claim.json`: nessun replay dello stesso tentativo.
 2. Root v2: sandbox, capsula, CA, configurazione, fence v2 inattivo, unità non abilitata.
 3. `systemctl stop` della v1 e attesa dello stato inactive. Serve perché la v1 tiene il lock comune.
 4. Sotto il lock comune e il lock del ledger v1:
-   - lettura e validazione del ledger v1, in qualsiasi stato;
+   - lettura e validazione del ledger v1, in qualsiasi stato; se il contenuto è vuoto, troncato o assente, il contatore riparte da quello firmato nella ricevuta della v1;
    - ledger v2 con `prior` = contatore cumulativo finale della v1;
    - `attestedAt` dentro la finestra HUMAN e ricevuta v2 firmata dall'attestor (`priorControlledAttempts` = contatore v1);
    - CAS del fence globale (valore v1 → valore v2), CAS del fence v1 (`active: false`), attivazione del fence v2.
@@ -67,18 +85,11 @@ Il ledger v1 non viene mai scritto.
 ### Contatore
 La configurazione v2 conserva la base 321. Il contatore vivo sta nella **ricevuta firmata**: il guard v2 lo legge da lì, deve essere ≥ 321 e stabile tra i cicli, e il worker lo confronta con il ledger v2.
 
-## Rollback
-Ammesso solo finché il ledger v2 ha `publications = 0`. Il plan indica quali fence ripristinare: ciascuno deve essere nello stato originale o in quello post-aggiornamento, altrimenti serve una riconciliazione manuale.
-
-L'apply:
-1. `disable --now` della v2;
-2. CAS inverso dei fence;
-3. `daemon-reload` ed `enable --now` della v1.
-
-La v1 riparte con il suo ledger intatto. Un nuovo tentativo usa `attempt` + 1, con root e unità nuove.
+## Ritorno alla v1
+Non c'è un comando di rollback: finché la v2 non ha pubblicato il ritorno è automatico, dopo la pubblicazione non è ammesso. Il ledger della v1 resta intatto; i tentativi fatti dalla v2 prima del ritorno non vi sono contati. Un nuovo tentativo usa `attempt` + 1, con root e unità nuove.
 
 ## Interruzione
-Il rinnovo si ferma dallo stop della v1 fino alla prima pubblicazione della v2, cioè per la durata di install più start. Il token già pubblicato resta valido fino alla sua scadenza.
+Il rinnovo si ferma dallo stop della v1 fino alla prima pubblicazione della v2, cioè per la durata della transazione, o fino al ritorno della v1. Il token già pubblicato resta valido fino alla sua scadenza.
 
 ## Runbook `ops/vps/registry-owner-upgrade.sh`
 1. Scarica, a un commit fissato, il builder v2, il cui hash è fissato. Scarica anche la release di dipendenza, che il builder verifica per hash, e gli 11 sorgenti.
@@ -92,10 +103,10 @@ Sequenza, con l'hash stampato da `prepare`:
 bash registry-owner-upgrade.sh prepare <attempt>
 bash registry-owner-upgrade.sh apply <review> <sha>
 ```
-`apply` esegue preflight, issue, install e start di seguito, senza domande: la finestra firmata dura 900 secondi. Se il preflight rifiuta, il tentativo non è consumato.
+`apply` esegue preflight, issue e install di seguito, senza domande: la finestra firmata dura 900 secondi. Se il preflight rifiuta, il tentativo non è consumato.
 
 ## Scadenza delle chiavi di firma
-Issue, install e start leggono la finestra delle chiavi nella policy di fiducia originale, non nel registro dei mandati. Dopo la sua scadenza nessuna nuova installazione è possibile; il servizio già installato continua, perché la sua ricevuta vale se la chiave era valida ad `attestedAt`.
+Issue e install leggono la finestra delle chiavi nella policy di fiducia originale, non nel registro dei mandati. Dopo la sua scadenza nessuna nuova installazione è possibile; il servizio già installato continua, perché la sua ricevuta vale se la chiave era valida ad `attestedAt`.
 
 ## Test
 `test_native_upgrade.py` usa un'installazione v1 sintetica ma reale (firme Ed25519, guard v1 e v2, ledger e fence reali) e simula solo `systemctl`. Copre:
@@ -103,6 +114,8 @@ Issue, install e start leggono la finestra delle chiavi nella policy di fiducia 
 - replay rifiutato;
 - deriva tra prepare e install senza effetti;
 - tentativo v1 interrotto e v2 bloccata, che non fermano l'aggiornamento;
-- rollback dopo l'installazione e rifiuto dopo la pubblicazione;
+- ritorno alla v1, v2 tenuta quando la v1 non può servire, registro della v1 danneggiato;
 - secondo tentativo su root nuove;
 - scope legato alla review esatta.
+
+`test_native_transaction.py` usa systemd, worker e capsule reali. Copre: aggiornamento completo, sessione persa, IAM irraggiungibile, ripresa dalla capsula sigillata, e l'uccisione della transazione prima di ogni singola modifica (a metà, per le scritture). In CI prova un punto su sei (`OUF_UPGRADE_EVERY`).

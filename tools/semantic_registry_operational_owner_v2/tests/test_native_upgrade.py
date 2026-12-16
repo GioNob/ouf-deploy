@@ -47,6 +47,7 @@ class Upgrade(unittest.TestCase):
         self.parent.mkdir(mode=0o700)
         self.units = f.root / 'units'
         self.units.mkdir(mode=0o755)
+        (self.units / 'multi-user.target.wants').mkdir(mode=0o755)
         journal = f.root / 'journal'
         journal.mkdir(mode=0o700)
         self.common = f.write(journal / 'invocation.lock', b'')
@@ -169,6 +170,17 @@ class Upgrade(unittest.TestCase):
         result = upgrade.install(review, authority, attestor, runner=self.manager, sleep=lambda _: None)
         return review, authority, result
 
+    def settle(self, review, serving=True):
+        from unittest import mock
+        with mock.patch.object(upgrade, 'in_service', lambda *_: serving):
+            return upgrade.settle(review, self.manager, lambda _: None)
+
+    def damage(self, raw):
+        path = self.v1ledger / 'state.json'
+        path.unlink(missing_ok=True)
+        if raw is not None:
+            self.f.write(path, raw)
+
     def v1_guard(self):
         from tools.semantic_registry_operational_owner import guard as v1_guard
         return v1_guard.InstalledGuard(self.c1_path, self.c1_sha)
@@ -200,15 +212,6 @@ class Upgrade(unittest.TestCase):
         with self.assertRaises(core.Denied):
             self.review()
 
-    def test_rollback_plan_is_stable_while_v2_keeps_counting(self):
-        review, _, _ = self.install()
-        state = installation.read_object(Path(review['configuration']['destinations']['ledgerRoot']) / 'state.json')
-        first = upgrade.rollback_plan(review, reader=lambda: dict(state, state='TEMPORARY_WAIT', attempts=3,
-                                                                   cumulativeAttempts=state['cumulativeAttempts'] + 3))
-        second = upgrade.rollback_plan(review, reader=lambda: dict(state, state='TEMPORARY_WAIT', attempts=4,
-                                                                    cumulativeAttempts=state['cumulativeAttempts'] + 4))
-        self.assertEqual(core.digest(first), core.digest(second))
-
     def test_complete_upgrade_keeps_counter_fences_v1_and_activates_v2(self):
         review, authority, result = self.install()
         self.assertEqual((result['status'], result['retainedCumulativeAttempts']), ('V2_INSTALLED_V1_FENCED_NOT_STARTED', 330))
@@ -231,11 +234,11 @@ class Upgrade(unittest.TestCase):
         self.assertEqual(installation.read_object(self.v1ledger / 'state.json')['cumulativeAttempts'], 330)
         with self.assertRaises((FileExistsError, core.Denied)):
             upgrade.install(review, authority, self.authority(review)[1], runner=self.manager, sleep=lambda _: None)
-        observation = upgrade.start(review, authority, runner=self.manager, sleep=lambda _: None,
-                                    reader=lambda: dict(state, state='OPERATIONAL', publications=1))
-        self.assertEqual(observation['status'], 'V2_ACTIVE_PUBLISHED')
-        self.assertEqual(self.manager.calls[-5:-2], [['disable', '--now', 'ouf-registry-token-' + LOGICAL[:24] + '.service'],
-                                                     ['daemon-reload'], ['enable', '--now', Path(c2['serviceUnitPath']).name]])
+        self.write_row(dict(state, attempts=1, cumulativeAttempts=331, publications=1), Path(c2['destinations']['ledgerRoot']))
+        self.assertEqual(self.settle(review), 'V2_ACTIVE_PUBLISHED')
+        self.assertEqual(self.manager.calls[-3:], [['daemon-reload'],
+                                                   ['disable', '--now', 'ouf-registry-token-' + LOGICAL[:24] + '.service'],
+                                                   ['enable', '--now', Path(c2['serviceUnitPath']).name]])
 
     def test_predecessor_drift_between_prepare_and_install_has_no_effect(self):
         review = self.review()
@@ -256,7 +259,7 @@ class Upgrade(unittest.TestCase):
                 self.write_row(self.legacy(row, state))
                 review, _, result = self.install(self.review(attempt=attempt))
                 self.assertEqual(result['retainedCumulativeAttempts'], 330)
-                upgrade.rollback_apply(review, core.digest(upgrade.rollback_plan(review)), runner=self.manager)
+                upgrade.switch(review, False)
 
     def test_approval_is_the_exact_hash_and_nothing_is_asked_on_a_terminal(self):
         from unittest import mock
@@ -279,12 +282,17 @@ class Upgrade(unittest.TestCase):
             with self.assertRaisesRegex(core.Denied, 'APPROVED_HASH_IS_NOT_THE_PREPARED_REVIEW'):
                 act('upgrade-issue', '0' * 64)
             before = sorted(str(p) for p in f.root.rglob('*'))
-            self.assertEqual(act('upgrade-preflight', core.digest(review))['status'], 'UPGRADE_PREFLIGHT_PASSED')
+            checked = act('upgrade-preflight', core.digest(review))
+            self.assertEqual((checked['status'], checked['predecessorCumulativeAttempts'], checked['predecessorAbleToRenew']),
+                             ('UPGRADE_PREFLIGHT_PASSED', 330, False))
             self.assertEqual(sorted(str(p) for p in f.root.rglob('*')), before)
             with mock.patch.object(upgrade.time, 'time', lambda: json.loads(f.trust.read_bytes())['keys'][0]['expiresAt'] - 600):
                 with self.assertRaisesRegex(core.Denied, 'SIGNING_MANDATE_EXPIRES_TOO_SOON'):
                     act('upgrade-preflight', core.digest(review))
+            self.assertFalse(upgrade.effects_begun)
             self.assertTrue(act('upgrade-issue', core.digest(review))['installationAuthorityIssued'])
+            self.assertTrue(upgrade.effects_begun)
+            self.addCleanup(setattr, upgrade, 'effects_begun', False)
             authority = installation.load_installation_authority(review, str(path))
             self.assertTrue(authority.check())
             with self.assertRaisesRegex(core.Denied, 'UPGRADE_ATTEMPT_ALREADY_USED'):
@@ -328,27 +336,58 @@ class Upgrade(unittest.TestCase):
             row = worker.step()
         self.assertEqual((row['state'], row['cumulativeAttempts']), ('OPERATIONAL', 336))
 
-    def test_rollback_after_install_restores_v1_and_refused_after_publication(self):
+    def test_unpublished_successor_gives_way_to_a_predecessor_that_can_serve(self):
+        self.write_row(self.legacy(installation.read_object(self.v1ledger / 'state.json'), 'READY'))
         review, _, _ = self.install()
-        plan = upgrade.rollback_plan(review)
-        self.assertEqual([s['restore'] for s in plan['steps']], [True, True])
-        with self.assertRaises(core.Denied):
-            upgrade.rollback_apply(review, '0' * 64, runner=self.manager)
-        upgrade.rollback_apply(review, core.digest(plan), runner=self.manager)
+        self.assertEqual(self.settle(review), 'PREDECESSOR_BACK_IN_SERVICE')
         self.assertEqual(installation.read_object(self.global_fence), self.c1['fenceBinding']['value'])
         self.assertIsNotNone(self.v1_guard())
-        state = installation.read_object(Path(review['configuration']['destinations']['ledgerRoot']) / 'state.json')
-        with self.assertRaises(core.Denied) as caught:
-            upgrade.rollback_plan(review, reader=lambda: dict(state, publications=1))
-        self.assertEqual(str(caught.exception), 'V2_ALREADY_PUBLISHED_ROLLBACK_REFUSED')
-
-    def test_second_attempt_after_rollback_uses_new_roots(self):
-        first, _, _ = self.install()
-        plan = upgrade.rollback_plan(first)
-        upgrade.rollback_apply(first, core.digest(plan), runner=self.manager)
+        with self.assertRaises(core.Denied):
+            guard.InstalledGuard(review['configuration']['destinations']['installationRoot'] + '/configuration.json',
+                                 core.digest(review['configuration']))
+        # Settling again changes nothing, and the next attempt uses new roots.
+        self.assertEqual(self.settle(review), 'PREDECESSOR_BACK_IN_SERVICE')
         second, _, result = self.install(self.review(attempt=2))
-        self.assertNotEqual(first['configuration']['destinations'], second['configuration']['destinations'])
+        self.assertNotEqual(review['configuration']['destinations'], second['configuration']['destinations'])
         self.assertEqual(result['retainedCumulativeAttempts'], 330)
+        self.assertEqual(self.settle(review), 'SUPERSEDED_BY_A_LATER_ATTEMPT')
+
+    def test_predecessor_that_cannot_serve_leaves_the_complete_successor_trying(self):
+        review, _, _ = self.install()  # the fixture's predecessor is BLOCKED
+        c2 = review['configuration']
+        self.assertEqual(self.settle(review), 'V2_KEPT_NOT_YET_PUBLISHED')
+        self.assertIsNotNone(guard.InstalledGuard(c2['destinations']['installationRoot'] + '/configuration.json', core.digest(c2)))
+        self.assertEqual(installation.read_object(self.global_fence), c2['fenceBinding']['value'])
+        # Nothing better exists when the successor was not completed either.
+        Path(c2['destinations']['installationRoot'], 'installation-result.json').unlink()
+        self.assertEqual(self.settle(review), 'PREDECESSOR_RESTORED_AS_FOUND_UNABLE_TO_RENEW')
+        # A healthy one that is slow to return is tried again, not given up.
+        self.write_row(self.legacy(installation.read_object(self.v1ledger / 'state.json'), 'READY'))
+        with self.assertRaisesRegex(core.Denied, 'PREDECESSOR_NOT_YET_BACK_IN_SERVICE'):
+            self.settle(review, serving=False)
+
+    def test_token_published_but_not_recorded_counts_as_published(self):
+        review, _, _ = self.install()
+        ledger = Path(review['configuration']['destinations']['ledgerRoot'])
+        row = installation.read_object(ledger / 'state.json')
+        self.assertFalse(upgrade.published(review))
+        token = self.f.write(self.f.output / 'token.jwt', b'DISPOSABLE', 0o440)
+        self.write_row(dict(row, candidateHash=hashlib.sha256(token.read_bytes()).hexdigest(), candidateExpiresWall=time.time() + 300), ledger)
+        self.assertTrue(upgrade.published(review))
+
+    def test_damaged_predecessor_ledger_is_really_read_and_never_stops_the_upgrade(self):
+        whole = (self.v1ledger / 'state.json').read_bytes()
+        self.assertEqual(upgrade.retained_counter(self.c1), (330, False))
+        for attempt, raw in enumerate((b'', whole[:50], b'{}', None), 1):
+            with self.subTest(raw=raw):
+                self.damage(raw)
+                self.assertEqual(upgrade.retained_counter(self.c1), (321, False))
+                review, _, result = self.install(self.review(attempt=attempt))
+                self.assertEqual(result['retainedCumulativeAttempts'], 321)
+                upgrade.switch(review, False)
+        (self.v1ledger / 'invocation.lock').unlink()
+        with self.assertRaisesRegex(core.Denied, 'PREDECESSOR_LEDGER_LOCK_MISSING'):
+            upgrade.retained_counter(self.c1)
 
     def test_scope_is_bound_to_the_exact_review(self):
         review = self.review()

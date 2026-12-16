@@ -33,6 +33,8 @@ from tools.semantic_provider_deployment_authentication import signing_bytes
 @unittest.skipUnless(os.environ.get('OUF_NATIVE_OPERATIONAL_OWNER')=='1',
                      'Requires explicit disposable root/TLS/CHOWN native scope')
 class NativeOwner(unittest.TestCase):
+    mandate_seconds=3600;attempts_per_hour=30
+
     def write(self,path,raw,mode=0o600):
         path.write_bytes(raw);path.chmod(mode);return path
 
@@ -102,7 +104,7 @@ class NativeOwner(unittest.TestCase):
         self.common=self.write(self.root/'common.lock',b'')
         self.unit=self.write(self.root/'fixture.service',b'SYNTHETIC_UNIT_NOT_MANAGER_QUALIFICATION\n',0o644)
         self.fence=self.write(self.root/'fence.json',core.encoded({'fixtureOwner':'operational'}))
-        self.policy=core.RenewalPolicy(60,240,15,30,3,10,(5,15,60))
+        self.policy=core.RenewalPolicy(60,240,15,self.attempts_per_hour,3,10,(5,15,60))
         context=ssl.create_default_context(cadata=self.ca.read_text('ascii'))
         transport=PinnedIamOpener(self.profile,lambda:(time.time(),time.monotonic()),context=context)
         binding=Binding(self.profile.token_endpoint,self.profile.client_id,'authorization.bundle.read',str(self.output),'token.jwt',10001)
@@ -121,10 +123,10 @@ class NativeOwner(unittest.TestCase):
             schema='ouf.semantic-deployment-trust-policy.v1',installationRef=self.ctx['installationRef'],
             entityRef=self.ctx['entityRef'],keys=[dict(keyRef='fixture-attestor-key',
                 issuerRef=self.ctx['attestorRef'],roles=['CREATION_ATTESTATION'],publicKey=self.public,
-                notBefore=int(time.time())-60,expiresAt=int(time.time())+3600,state='ACTIVE'),
+                notBefore=int(time.time())-60,expiresAt=int(time.time())+self.mandate_seconds,state='ACTIVE'),
                 dict(keyRef='fixture-installer-key',issuerRef=self.ctx['intentIssuerRef'],
                     roles=['DEPLOYMENT_INTENT','FINAL_DEPLOYMENT_APPROVAL'],publicKey=self.public,
-                    notBefore=int(time.time())-60,expiresAt=int(time.time())+3600,state='ACTIVE')])))
+                    notBefore=int(time.time())-60,expiresAt=int(time.time())+self.mandate_seconds,state='ACTIVE')])))
         manifest={'schema':'ouf.registry-operational-owner-sources.v1','sourceCommit':'a'*40,
                   'sourceHashes':{},'dependencyClosureHash':'b'*64,'bootstrapHash':'c'*64}
         for name in contract.SOURCE_NAMES:

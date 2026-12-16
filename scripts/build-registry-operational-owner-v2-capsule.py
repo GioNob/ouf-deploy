@@ -13,6 +13,8 @@ ROOT=Path(__file__).resolve().parents[1]
 NAMES=('core','store','contract','guard','durable','adapter','service','installation','upgrade','entry')
 MANDATES='tools.semantic_authority_mandates.mandates'
 DEPENDENCY_HASH='f7d5c566dc3bab63873970ed781682d65f18f10aa69b01b74c037c9e1780cb57'
+CASE_INPUTS={'path':'/etc/ouf/deploy-snapshots/semantic-registry-running-policy-inputs-47eb283d194f9a9b81f22852c278e1f9b24d0c72c63e60e968cf8ce67d876f89/inputs.json',
+             'sha256':'1ab900e9818543788df36f5bc7f101da99507dd01933bd10a8194137b5de42de'}
 DEPENDENCY_CLOSURE='e78fca8785b3424271e9edbb1900a78944f68d2bd512417f093360b772195200'
 
 
@@ -57,7 +59,7 @@ mode=None
 try:
  require(os.geteuid()==os.getegid()==0 and sys.flags.isolated and sys.flags.no_site and sys.dont_write_bytecode,'ISOLATED_ROOT_OPERATIONAL_CAPSULE_REQUIRED')
  require(hashlib.sha256(BOOTSTRAP.encode()).hexdigest()==DELIVERY['sourceManifest']['bootstrapHash'] and hashlib.sha256(encoded(DELIVERY)).hexdigest()==DELIVERY_HASH,'OPERATIONAL_DELIVERY_DECLARATION_CHANGED')
- require(len(sys.argv)>1 and sys.argv[1] in ('worker','deploy','prepare','issue','install','start','status','upgrade-prepare','upgrade-preflight','upgrade-issue','upgrade-install','upgrade-start','upgrade-rollback'),'ONE_OPERATIONAL_MODE_REQUIRED')
+ require(len(sys.argv)>1 and sys.argv[1] in ('worker','deploy','prepare','issue','install','start','status','upgrade-prepare','upgrade-preflight','upgrade-issue','upgrade-install','upgrade-transaction'),'ONE_OPERATIONAL_MODE_REQUIRED')
  mode=sys.argv[1]
  if mode!='worker':
   binding=DELIVERY['case']['inputs'];raw=bound_input(binding['path'],8388608,binding['sha256']);retained=json.loads(raw,object_pairs_hook=unique)
@@ -94,12 +96,15 @@ try:
  if mode=='worker':code=sys.modules[package+'.entry'].execute(sys.argv[2:])
  else:
   result=sys.modules[package+'.installation'].operator(DELIVERY,sys.argv[1:],os.path.abspath(__file__))
-  print(encoded(result).decode(),flush=True);code=0
+  print(encoded(result).decode(),flush=True)
+  # The temporary unit has settled: it must not be started again. Everyone else is told the truth.
+  code=0 if mode=='upgrade-transaction' or result.get('complete') is not False else 3
  signal.alarm(0);raise SystemExit(code)
 except (Exception,KeyboardInterrupt)as error:
  signal.alarm(0)
+ partial=mode in('deploy','issue','install','start') or bool(getattr(sys.modules.get('tools.semantic_registry_operational_owner_v2.upgrade'),'effects_begun',False))
  reason=str(error);reason=reason if re.fullmatch('[A-Z][A-Z0-9_]{0,127}',reason)else'OPERATIONAL_INSTALLATION_UNPROVEN_PRIVATE_DETAILS_REDACTED'
- print(encoded({'schema':'ouf.registry-operational-installation-operator-result.v1','status':'STOP_RECONCILE','complete':False,'reasonCode':reason,'runtimeEffectsMayBePartial':mode in('deploy','issue','install','start'),'contextsAndClaimsRetained':True,'automaticReplayAllowed':False,'budgetReset':False,'releaseAcceptance':False}).decode(),flush=True)
+ print(encoded({'schema':'ouf.registry-operational-installation-operator-result.v1','status':'STOP_RECONCILE','complete':False,'reasonCode':reason,'runtimeEffectsMayBePartial':partial,'contextsAndClaimsRetained':True,'automaticReplayAllowed':False,'budgetReset':False,'releaseAcceptance':False}).decode(),flush=True)
  raise SystemExit(2)
 '''
 
@@ -122,9 +127,7 @@ def build(source_commit):
     manifest={'schema':'ouf.registry-operational-owner-sources.v1','sourceCommit':source_commit,
         'sourceHashes':{k:sha(v.encode()) for k,v in sources.items()},
         'dependencyClosureHash':DEPENDENCY_CLOSURE,'bootstrapHash':sha(BOOTSTRAP.encode())}
-    case={'inputs':{'path':'/etc/ouf/deploy-snapshots/semantic-registry-running-policy-inputs-47eb283d194f9a9b81f22852c278e1f9b24d0c72c63e60e968cf8ce67d876f89/inputs.json',
-                   'sha256':'1ab900e9818543788df36f5bc7f101da99507dd01933bd10a8194137b5de42de'},
-          'predecessorDependencyCapsuleHash':DEPENDENCY_HASH}
+    case={'inputs':CASE_INPUTS,'predecessorDependencyCapsuleHash':DEPENDENCY_HASH}
     delivery={'schema':'ouf.registry-operational-owner-delivery.v1','sourceManifest':manifest,
               'case':case,'dependencyDeclaration':declaration,'payloadHash':sha(payload)}
     program=('#!/usr/bin/env python3\n"""Sealed Registry operational owner; no embedded credential or address."""\n'+

@@ -30,8 +30,9 @@ class Runbook(unittest.TestCase):
         self.assertRegex(pins['C'], r'\A[0-9a-f]{40}\Z')
         self.assertRegex(pins['B'], r'\A[0-9a-f]{64}\Z')
         self.assertIn('run upgrade-prepare "$a2"', text)
-        self.assertIn('for action in preflight issue install start; do run "upgrade-$action" "$a2" "$a3"; done', text)
+        self.assertIn('for action in preflight issue install; do run "upgrade-$action" "$a2" "$a3"; done', text)
         self.assertNotIn('read -', text)
+        self.assertNotIn('upgrade-start', text)
         self.assertIn('get "$B" scripts/build-registry-operational-owner-v2-capsule.py', text)
         pinned = deliveries(text)
         expected = {'releases/semantic-registry-checkpoint-successor-20261023.py',
