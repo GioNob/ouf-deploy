@@ -54,7 +54,7 @@ class Authority(unittest.TestCase):
 
     def test_only_the_approved_plan_changes_the_host(self):
         dispatch = runpy.run_path(str(ROOT / "scripts/ouf-a2-executor"))["dispatch"]
-        host = {"files": {}, "missing": ["/one"], "kept": {}, "others": []}
+        host = {"files": {}, "missing": ["/one"], "pending": False, "kept": {}, "others": []}
         with TemporaryDirectory() as work, patch.object(store, "sync_dir"), \
                 patch.object(store, "read", lambda path: json.loads(path.read_bytes())), \
                 patch.object(subject, "observe_install", side_effect=lambda: host), \
@@ -246,26 +246,52 @@ class Lifecycle(unittest.TestCase):
             type(self).mode = "defaults"
             self.renewed()
 
-        with self.subTest("a refusal between review and first renewal returns by itself"):
-            def refuse():
-                type(self).mode = "refuse"
-            with patch.object(subject, "trial", side_effect=lambda _: subject.claims(subject.RUNTIME / "token")), \
-                    self.assertRaisesRegex(mandate.Held, "INSTALL_FAILED_AND_RETURNED"):
-                self.execute("install", "2", refuse)
+        with self.subTest("a first renewal that fails while the previous one works returns by itself"):
+            with self.failing_once(), self.assertRaisesRegex(mandate.Held, "INSTALL_FAILED_AND_RETURNED"):
+                self.execute("install", "2")
             self.assertEqual(self.files(), original)
-            type(self).mode = "defaults"
             self.renewed()
 
-        with self.subTest("installation asks for one scope and keeps the rules of others"):
-            plan, result = self.execute("install", "3")
-            self.assertEqual((plan["status"], result["status"], result["files"]), ("INSTALL", "INSTALLED", 3))
+        with self.subTest("IAM stops between review and first renewal: nothing to do by hand"):
+            real = subject.trial
+
+            def stop(values):
+                try:
+                    return real(values)
+                finally:
+                    self.trials += 1
+                    if self.trials == 2:
+                        type(self).mode = "refuse"
+            self.trials = 0
+            with patch.object(subject, "trial", stop), self.assertRaisesRegex(mandate.Held, "RENEWAL_PENDING"):
+                self.execute("install", "3")
+            time.sleep(4)
+            self.assertEqual((self.token()[1], self.token("udp")[1]), (good["gateway"], good["udp"]))
+            type(self).mode = "defaults"
+            self.renewed()
+            self.renewed("udp")
+            self.clean()
+            self.assertEqual(self.files(), original)
+
+        with self.subTest("installation asks for one scope, names what changes and keeps the rules of others"):
+            plan, result = self.execute("install", "4")
+            self.assertEqual((plan["status"], result["status"]), ("INSTALL", "INSTALLED"))
+            self.assertEqual(set(plan["files"]), {str(path) for path in (*subject.DROP_INS, subject.CONFIG)})
+            self.assertEqual(plan["services"], [subject.UNIT, subject.SHARED + "udp"])
             self.assertIn("SendSIGKILL", plan["keptDirectives"])
             self.assertEqual(original, {k: v for k, v in self.files().items() if k in original})
             self.renewed()
             calls = len(self.seen)
             self.renewed()
             self.assertLessEqual(set(self.seen[calls:]), {("ouf-test-mcp", subject.SCOPE), ("ouf-test-udp", subject.SCOPE)})
-            self.assertEqual(self.execute_plan("4")["status"], "UNCHANGED")
+            self.assertEqual(self.execute_plan("5")["status"], "UNCHANGED")
+
+        with self.subTest("the shared program writes only in the directory of its instance"):
+            probe = subject.CONFIGS / "probe.conf"
+            probe.write_text((subject.CONFIGS / "udp.conf").read_text().replace("ouf-udp-auth", "ouf-elsewhere"))
+            self.assertNotEqual(self.systemctl("start", subject.SHARED + "probe.service"), 0)
+            self.assertFalse(Path("/run/ouf-elsewhere").exists())
+            probe.unlink()
 
         with self.subTest("once the defaults are moved the token has that scope only"):
             type(self).mode = "moved"
@@ -291,27 +317,142 @@ class Lifecycle(unittest.TestCase):
                 self.renewed(name)
 
             with self.subTest("restart: empty /run and a program killed while writing", service=name):
-                subprocess.run(["rm", "-rf", f"/run/ouf-{name}-auth"], check=True)
+                directory = Path(f"/run/ouf-{name}-auth")
+
+                def owner():
+                    info = directory.stat()
+                    return info.st_uid, info.st_gid, info.st_mode & 0o777
+                expected = (0, good[name][1], 0o750)
+                self.assertEqual(owner(), expected)
+                type(self).mode = "refuse"
+                time.sleep(1)
+                subprocess.run(["rm", "-rf", str(directory)], check=True)
+                # The directory is ready for its reader even before the IAM answers.
+                self.until(lambda: owner() == expected)
+                self.assertFalse((directory / "token").exists())
+                type(self).mode = "moved"
                 self.until(lambda: self.token(name)[1] == good[name])
-                (Path(f"/run/ouf-{name}-auth") / ".token-interrupted").write_text("h.par")
+                (directory / ".token-interrupted").write_text("h.par")
                 self.renewed(name)
-                self.assertEqual(self.token(name)[1], good[name])
+                self.assertEqual((self.token(name)[1], owner()), (good[name], expected))
 
-        with self.subTest("an installation interrupted halfway is completed by the next run"):
-            list(subject.DROP_INS)[1].unlink()
-            subject.systemctl("daemon-reload")
-            plan, result = self.execute("install", "5")
-            self.assertEqual((plan["files"], result["status"]), (1, "INSTALLED"))
+        shared, gateway = subject.DROP_INS
+        with self.subTest("a failed resumption never goes back to a renewal without the scope"):
+            gateway.unlink()
+            self.systemctl("daemon-reload")
+            with self.failing_once(), self.assertRaisesRegex(mandate.Held, "RENEWAL_PENDING"):
+                self.execute("install", "6")
+            self.assertTrue(gateway.exists() and shared.exists() and subject.CONFIG.exists())
+            self.renewed()
+            self.assertEqual(subject.claims(subject.RUNTIME / "token")["scope"], subject.SCOPE)
 
-        with self.subTest("the return is identical, even with the IAM off"):
+        with self.subTest("the return is refused when the previous renewal would lose the scope"):
+            before = self.files()
+            with self.assertRaisesRegex(mandate.Held, "RETURN_WOULD_LOSE_SCOPE"):
+                self.execute("return", "7")
             type(self).mode = "refuse"
-            plan, result = self.execute("return", "6")
-            self.assertEqual((plan["status"], result["status"], result["renewed"]), ("RETURN", "RETURNED", False))
-            self.assertEqual(self.files(), original)
+            with self.assertRaisesRegex(mandate.Held, "IAM_REFUSED_OR_UNAVAILABLE"):
+                self.execute("return", "8")
+            self.assertEqual(self.files(), before)
             type(self).mode = "defaults"
+
+        with self.subTest("a failed resumption keeps what already worked"):
+            shared.unlink()
+            self.systemctl("daemon-reload")
+            with self.failing_once(), self.assertRaisesRegex(mandate.Held, "RENEWAL_PENDING"):
+                self.execute("install", "9")
+            self.assertTrue(gateway.exists() and subject.CONFIG.exists())
+            self.assertEqual(self.execute("install", "10")[1]["status"], "INSTALLED")
+
+        with self.subTest("the return gives the Gateway back and leaves the shared correction"):
+            plan, result = self.execute("return", "11")
+            self.assertEqual((plan["status"], result["status"], result["renewed"]), ("RETURN", "RETURNED", True))
+            self.assertEqual((set(plan["files"]), plan["services"]), ({str(gateway), str(subject.CONFIG)}, [subject.UNIT]))
+            self.assertEqual({k: v for k, v in self.files().items() if k != str(shared)}, original)
             calls = len(self.seen)
             self.renewed()
             self.assertIn(("ouf-test-mcp", None), self.seen[calls:])
+
+        with self.subTest("files removed without a reload are work to do, not a dead end"):
+            for action in ("return", "install"):
+                self.execute("install", "12" + action)
+                gateway.unlink()
+                subject.CONFIG.unlink()
+                self.assertNotEqual(self.systemctl("start", subject.UNIT + ".service"), 0)
+                self.assertNotEqual(self.execute(action, "13" + action)[1]["status"], "UNCHANGED")
+                self.both_renew()
+
+        type(self).mode = "defaults"
+        for action in ("install", "return"):
+            finished = None
+            for stop in range(30):
+                with self.subTest("interrupted before an effect", action=action, effect=stop):
+                    self.clean()
+                    if action == "return":
+                        self.execute("install", "14")
+                    if not self.interrupted(action, stop):
+                        finished = stop
+                        break
+                    self.both_renew()
+                    self.systemctl("daemon-reload")  # what a restart of the host reads
+                    self.both_renew()
+                    self.execute(action, "15")
+                    self.assertEqual(self.execute(action, "16")[0]["status"], "UNCHANGED")
+                    self.assertEqual((gateway.exists(), subject.CONFIG.exists()), (action == "install",) * 2)
+                    self.both_renew()
+            self.assertGreater(finished or 0, 4)
+
+    @staticmethod
+    def systemctl(*args):
+        return subprocess.run(["systemctl", *args], capture_output=True).returncode
+
+    def clean(self):
+        for path in (*subject.DROP_INS, subject.CONFIG):
+            path.unlink(missing_ok=True)
+            if path != subject.CONFIG and path.parent.exists() and not any(path.parent.iterdir()):
+                path.parent.rmdir()
+        self.systemctl("daemon-reload")
+        self.both_renew()
+
+    def both_renew(self):
+        for name, unit in (("gateway", subject.UNIT), ("udp", subject.SHARED + "udp")):
+            self.systemctl("reset-failed", unit + ".service")
+            self.assertEqual(self.systemctl("start", unit + ".service"), 0, unit)
+            self.assertEqual(self.systemctl("is-active", unit + ".timer"), 0, unit)
+            self.assertIn(subject.SCOPE, subject.claims(Path(f"/run/ouf-{name}-auth/token"))["scope"].split())
+
+    @staticmethod
+    def failing_once():
+        """One momentary error of the first renewal, with the IAM answering again right after."""
+        real, calls = subject.renew, []
+
+        def renew(name):
+            calls.append(name)
+            if len(calls) == 1:
+                raise mandate.Held("MOMENTARY")
+            real(name)
+        return patch.object(subject, "renew", renew)
+
+    def interrupted(self, action, stop):
+        """Lose the process before effect number `stop` of the apply. False when the apply has fewer effects."""
+        armed, count, ours = [], [0], {*subject.DROP_INS, subject.CONFIG}
+
+        def guard(real, effect=lambda *args: True):
+            def call(*args, **kwargs):
+                if armed and effect(*args):
+                    if count[0] == stop:
+                        raise KeyboardInterrupt
+                    count[0] += 1
+                return real(*args, **kwargs)
+            return call
+        with patch.object(subject, "save_bytes", guard(subject.save_bytes)), \
+                patch.object(subject, "systemctl", guard(subject.systemctl, lambda verb, *_: verb in ("daemon-reload", "start"))), \
+                patch.object(Path, "unlink", guard(Path.unlink, lambda path, *_: path in ours)):
+            try:
+                self.execute(action, "17", lambda: armed.append(True))
+                return False
+            except KeyboardInterrupt:
+                return True
 
     def execute_plan(self, run):
         with TemporaryDirectory() as work:

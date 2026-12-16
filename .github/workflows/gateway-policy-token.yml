@@ -73,7 +73,15 @@ jobs:
                       "INSTALL", "RETURN", "UNCHANGED", "INSTALLED", "RETURNED"):
                   raise SystemExit("Risposta esecutore non valida")
               print(f"- Esito: {status}\n- Ambito chiesto dopo l'installazione: `{result['scope']}`", file=summary)
-              print(f"- File da cambiare o cambiati: {result['files']}", file=summary)
+              verb = "Togliere" if req["action"] == "return" else "Aggiungere"
+              for name in result["files"]:
+                  print(f"- {verb} il file `{name}`", file=summary)
+              if status != "UNCHANGED" and not result["files"]:
+                  print("- Nessun file da cambiare: systemd rilegge quelli già scritti", file=summary)
+              print(f"- Rinnovi che cambiano: {', '.join(f'`{n}`' for n in result['services']) or 'nessuno'}", file=summary)
+              if len(result["services"]) > 1:
+                  print("- **Non cambia solo il Gateway.** Anche gli altri rinnovi elencati (UDP, Onboarding) ricevono la"
+                        " correzione comune: dopo un rifiuto il loro token ancora valido resta leggibile.", file=summary)
               print(f"- Regole di altri conservate: {', '.join(result['keptDirectives']) or 'nessuna'}", file=summary)
               if result.get("renewed") is False:
                   print("- Ritorno fatto. Il primo rinnovo non è riuscito: il timer riprova da solo.", file=summary)

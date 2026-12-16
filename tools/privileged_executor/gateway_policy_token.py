@@ -1,9 +1,13 @@
 """Make the Gateway policy-token renewal ask for one scope, with the shared renewal program.
 
-The existing unit, timer and drop-ins stay. Three added files select the shared program, and
-removing them is the return. The second drop-in fixes every user of the shared program: systemd
-gives RuntimeDirectory back to root at each start, so one refused renewal made the previous,
-still valid, token unreadable to its service.
+The existing unit, timer and drop-ins stay. CONFIG and SELECT choose the shared program for the
+Gateway, and removing them is the return. KEEP corrects every user of the shared program and stays:
+systemd gives RuntimeDirectory back to root at each start, so one refused renewal made the
+previous, still valid, token unreadable to its service.
+
+Every step can be the last one. CONFIG is written before SELECT and removed only after systemd has
+forgotten SELECT, so the loaded and the written definition both renew at any point. A missing
+reload is work to do. The previous renewal comes back only if the IAM still gives it the scope.
 """
 import ast
 import base64
@@ -16,11 +20,13 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import time
 
 from mandate import Held, digest, intent, need
 from store import save, save_bytes
 
 P = "GATEWAY_TOKEN_"
+PREFIX = "OUF_POLICY_TOKEN_"
 UNIT = "ouf-gateway-policy-token"
 SHARED = "ouf-policy-token@"
 SCOPE = "authorization.bundle.read"
@@ -34,16 +40,16 @@ PROGRAMS = {OLD: "3a1532d372ef442a6a09989b57a917343e5bef8096567875537a632bfe0e48
 CONFIG = CONFIGS / "gateway.conf"
 DIRECTORY = """[Service]
 # With RuntimeDirectory, systemd takes the token away from its reader at every start.
-# The program creates its directory in /run, also after a restart of the host.
 RuntimeDirectory=
 ReadWritePaths=
-ReadWritePaths=/run
+ReadWritePaths=-/run/ouf-{0}-auth
+ExecStartPre=+/usr/bin/mkdir -p -m 0750 /run/ouf-{0}-auth
 """
-DROP_INS = {
-    UNITS / (SHARED + ".service.d") / "50-ouf-keep-token.conf": DIRECTORY,
-    UNITS / (UNIT + ".service.d") / "50-ouf-explicit-scope.conf": DIRECTORY
-    + f"EnvironmentFile={CONFIG}\nExecStart=\nExecStart=/usr/bin/python3 {NEW}\n",
-}
+KEEP = UNITS / (SHARED + ".service.d") / "50-ouf-keep-token.conf"
+SELECT = UNITS / (UNIT + ".service.d") / "50-ouf-explicit-scope.conf"
+DROP_INS = {KEEP: DIRECTORY.format("%i"),
+            SELECT: DIRECTORY.format("gateway")
+            + f"EnvironmentFile={CONFIG}\nExecStart=\nExecStart=/usr/bin/python3 {NEW}\n"}
 # What the Gateway and the policy owner read besides the scope: it must not change.
 IDENTITY = ("iss", "azp", "sub", "aud", "acr", "tenant_id", "ouf_actor_type")
 # Directives of other drop-ins that neither select the program nor touch its files.
@@ -66,7 +72,8 @@ def show(unit):
 def drop_ins(unit, facts):
     """Read the additions of others. Keep them, or stop when their meaning is not known."""
     found = {}
-    for path in map(Path, facts["DropInPaths"].split()):
+    written = {str(path) for path in (UNITS / (unit + ".service.d")).glob("*.conf")}
+    for path in map(Path, sorted({*facts["DropInPaths"].split(), *written})):
         if path in DROP_INS:
             continue
         raw = path.read_bytes()
@@ -87,7 +94,10 @@ def service(name):
     need(facts["LoadState"] == timer["LoadState"] == "loaded" and facts["User"] in ("", "root")
          and (timer["ActiveState"], timer["UnitFileState"]) in (("active", "enabled"), ("active", "enabled-runtime")),
          P + "UNIT_NOT_RENEWING")
-    need(facts["NeedDaemonReload"] == "no" or any(path.exists() for path in DROP_INS), P + "UNIT_RELOAD_PENDING")
+    # A pending reload is ours when one of our files is written and not loaded, or the opposite.
+    ours = SELECT if name == UNIT else KEEP
+    need(facts["NeedDaemonReload"] == "no" or ours.exists() != (str(ours) in facts["DropInPaths"].split()),
+         P + "UNIT_RELOAD_PENDING")
     return facts
 
 
@@ -148,26 +158,61 @@ def trial(values):
         shutil.rmtree(directory)
 
 
+def settings(text):
+    lines = (line.partition("=") for line in text.splitlines())
+    return {key: value.strip().strip("\"'") for key, _, value in lines if key.startswith(PREFIX)}
+
+
+def scopes(values):
+    return str(trial(values).get("scope", "")).split()
+
+
+def previous_scopes(values):
+    """What the retained program obtains: the same request without a scope."""
+    return scopes({key: value for key, value in values.items() if key != PREFIX + "REQUIRED_SCOPE"})
+
+
+def answers(request, values):
+    try:
+        return request(values)
+    except (Held, OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def instance_settings(name):
+    return settings((CONFIGS / (name.removeprefix(SHARED) + ".conf")).read_text())
+
+
+def configuration(others, current):
+    """Derive the shared program's settings from the host, without site values in the code."""
+    need(hashlib.sha256(OLD.read_bytes()).hexdigest() == PROGRAMS[OLD], P + "PROGRAM_DRIFT")
+    # Every installed instance uses the same IAM: the trial compares the issuer.
+    endpoints = {instance_settings(name).get(PREFIX + "ENDPOINT") for name in others}
+    need(len(endpoints) == 1 and None not in endpoints, P + "ENDPOINT_NOT_FOUND")
+    # A renewal of the retained unit leaves the directory to root for a moment.
+    for _ in range(50):
+        if gid := RUNTIME.stat().st_gid:
+            break
+        time.sleep(0.1)
+    client = current.get("azp")
+    need(isinstance(client, str) and re.fullmatch(r"[\w.-]{1,80}", client) and gid > 0, P + "IDENTITY_NOT_FOUND")
+    return {PREFIX + key: value for key, value in {
+        "CLIENT_ID": client, "SECRET_FILE": secret_path(OLD.read_bytes()), "ENDPOINT": endpoints.pop(),
+        "RUNTIME_DIR": str(RUNTIME), "RUNTIME_GID": str(gid), "REQUIRED_SCOPE": SCOPE}.items()}
+
+
 def observe_install():
-    for path, expected in PROGRAMS.items():
-        need(hashlib.sha256(path.read_bytes()).hexdigest() == expected, P + "PROGRAM_DRIFT")
+    need(hashlib.sha256(NEW.read_bytes()).hexdigest() == PROGRAMS[NEW], P + "PROGRAM_DRIFT")
     facts = service(UNIT)
     need(str(OLD) in facts["ExecStart"] or str(NEW) in facts["ExecStart"], P + "PROGRAM_NOT_SELECTED")
     others = shared_instances()
-    need(others, P + "ENDPOINT_NOT_FOUND")
-    kept = drop_ins(UNIT, facts)
+    kept, pending = drop_ins(UNIT, facts), [facts["NeedDaemonReload"]]
     for name in others:
-        kept.update(drop_ins(name, service(name)))
-    # Every installed instance uses the same IAM: the trial below compares the issuer.
-    endpoints = set(re.findall(r"^OUF_POLICY_TOKEN_ENDPOINT=(https://\S+)$", "\n".join(
-        (CONFIGS / (name.removeprefix(SHARED) + ".conf")).read_text() for name in others), re.M))
-    need(len(endpoints) == 1, P + "ENDPOINT_NOT_FOUND")
+        facts = service(name)
+        kept.update(drop_ins(name, facts))
+        pending.append(facts["NeedDaemonReload"])
     current = claims(RUNTIME / "token")
-    client, gid = current.get("azp"), RUNTIME.stat().st_gid
-    need(isinstance(client, str) and re.fullmatch(r"[\w.-]{1,80}", client) and gid > 0, P + "IDENTITY_NOT_FOUND")
-    values = {"OUF_POLICY_TOKEN_" + key: value for key, value in {
-        "CLIENT_ID": client, "SECRET_FILE": secret_path(OLD.read_bytes()), "ENDPOINT": endpoints.pop(),
-        "RUNTIME_DIR": str(RUNTIME), "RUNTIME_GID": str(gid), "REQUIRED_SCOPE": SCOPE}.items()}
+    values = configuration(others, current)
     offered = trial(values)
     need(all(offered.get(key) == current.get(key) for key in IDENTITY), P + "IDENTITY_CHANGED")
     need(SCOPE in str(offered.get("scope", "")).split(), P + "SCOPE_NOT_GRANTED")
@@ -175,42 +220,51 @@ def observe_install():
              **{str(path): text for path, text in DROP_INS.items()}}
     for name, text in files.items():
         need(not Path(name).exists() or Path(name).read_text() == text, P + "FILE_DRIFT")
-    missing = [name for name in files if not Path(name).exists()]
-    return {"files": files, "missing": missing, "kept": kept, "others": others}
+    return {"files": files, "missing": [name for name in files if not Path(name).exists()],
+            "pending": "yes" in pending, "kept": kept, "others": others}
 
 
 def observe_return():
-    present = [path for path in (*DROP_INS, CONFIG) if path.exists()]
-    need(all(path.read_text() == DROP_INS[path] for path in present if path != CONFIG), P + "FILE_DRIFT")
-    return {"present": [str(path) for path in present], "others": shared_instances()}
+    pending = service(UNIT)["NeedDaemonReload"] == "yes"
+    present = [str(path) for path in (SELECT, CONFIG) if path.exists()]
+    need(not SELECT.exists() or SELECT.read_text() == DROP_INS[SELECT], P + "FILE_DRIFT")
+    if present or pending:
+        values = settings(CONFIG.read_text()) if CONFIG.exists() else configuration(shared_instances(), claims(RUNTIME / "token"))
+        need(SCOPE in previous_scopes(values), P + "RETURN_WOULD_LOSE_SCOPE")
+    return {"present": present, "pending": pending}
 
 
 def renew(name):
     # The first start can join a renewal already running with the previous definition.
     for _ in range(2):
+        systemctl("reset-failed", name + ".service")  # Starts close to the timer's are not a failure loop.
         systemctl("start", name + ".service")
 
 
 def remove(paths):
-    """Return to the retained program. An unavailable IAM is left to the timer."""
-    for path in map(Path, paths):
-        path.unlink(missing_ok=True)
-        if path != CONFIG and path.parent.is_dir() and not any(path.parent.iterdir()):
-            path.parent.rmdir()
+    """Forget the drop-ins first. The loaded definition needs CONFIG until the reload."""
+    for path in (SELECT, KEEP):
+        if path in paths:
+            path.unlink(missing_ok=True)
+            if path.parent.is_dir() and not any(path.parent.iterdir()):
+                path.parent.rmdir()
     systemctl("daemon-reload")
+    if CONFIG in paths:
+        CONFIG.unlink(missing_ok=True)
     try:
         renew(UNIT)
         return True
     except (Held, subprocess.TimeoutExpired):
-        return False
+        return False  # The timer tries again.
 
 
 def install(host):
     try:
-        for name in host["missing"]:
+        for name, text in host["files"].items():
             path = Path(name)
-            path.parent.mkdir(mode=0o755, exist_ok=True)
-            save_bytes(path, host["files"][name].encode())
+            if name in host["missing"]:
+                path.parent.mkdir(mode=0o755, exist_ok=True)
+                save_bytes(path, text.encode())
             os.chmod(path, 0o644)
         systemctl("daemon-reload")
         for name in (UNIT, *host["others"]):
@@ -220,8 +274,17 @@ def install(host):
         need(str(NEW) in show(UNIT + ".service")["ExecStart"] and info.st_gid == RUNTIME.stat().st_gid > 0
              and SCOPE in claims(RUNTIME / "token")["scope"].split(), P + "RENEWAL_UNPROVEN")
     except Exception as error:
-        remove(host["files"])
-        raise Held(P + "INSTALL_FAILED_AND_RETURNED") from error
+        # Undo only what this run added, and only if the previous renewal works now.
+        # Otherwise the new files stay: they are complete, and the timers try again.
+        undo = []
+        if str(SELECT) in host["missing"] and SCOPE in (
+                answers(previous_scopes, settings(host["files"][str(CONFIG)])) or ()):
+            undo += [SELECT, CONFIG]
+        if str(KEEP) in host["missing"] and all(
+                answers(scopes, instance_settings(name)) is not None for name in host["others"]):
+            undo.append(KEEP)
+        remove(undo)
+        raise Held(P + ("INSTALL_FAILED_AND_RETURNED" if SELECT in undo else "RENEWAL_PENDING")) from error
 
 
 def execute(_cfg, root, req, review):
@@ -230,9 +293,12 @@ def execute(_cfg, root, req, review):
     save(directory / (phase + ".review"), {"request": req, "review": review})
     host = observe_install() if installing else observe_return()
     plan = {"intent": intent(req), "host": host}
-    work = host["missing"] if installing else host["present"]
+    files = host["missing"] if installing else host["present"]
+    work = files or host["pending"]
+    shared = installing and (str(KEEP) in files or host["pending"])
     result = {"status": ("INSTALL" if installing else "RETURN") if work else "UNCHANGED",
-              "digest": digest(plan), "scope": SCOPE, "files": len(work),
+              "digest": digest(plan), "scope": SCOPE, "files": files,
+              "services": [UNIT, *(host["others"] if shared else ())] if work else [],
               "keptDirectives": sorted({d for row in host.get("kept", {}).values() for d in row["directives"]})}
     if phase == "plan":
         save(directory / "plan", plan)
@@ -240,6 +306,6 @@ def execute(_cfg, root, req, review):
     need(digest(plan) == req["digest"], P + "PLAN_DRIFT")
     if work:
         result["status"] = "INSTALLED" if installing else "RETURNED"
-        result["renewed"] = install(host) is None if installing else remove(host["present"])
+        result["renewed"] = install(host) is None if installing else remove([SELECT, CONFIG])
     save(directory / "result", result)
     return result
