@@ -465,13 +465,20 @@ class ModuleRelease(_OrderedRelease):
     def execute_phase(self, review):
         # Never on a return or on the recovery of an interrupted release: the
         # predecessor may already be stopped and the module must be able to finish.
-        # Other profiles keep the same reads and the same diagnostics.
+        # Other profiles keep the same reads and the same diagnostics. The host
+        # lock serializes phases, not the gate interval: migrate checks again
+        # until the release signal exists, also when resumed by a recovery run.
         phase = self.req["phase"]
-        if phase in ("plan", "apply") and {"csvV2", "releaseAfter"}.intersection(self.profile):
+        if phase in ("plan", "apply", "migrate") and {"csvV2", "releaseAfter"}.intersection(self.profile):
             if phase == "plan":
                 starting = not (Path(self.profile["journal"]) / (self.req["module"] + ".lock")).exists()
-            else:
+            elif phase == "apply":
                 starting = "sourcePlan" not in read(self.path / "plan").get("plan", {})
+            else:
+                proposal = read(self.path / "plan")
+                source = proposal["plan"].get("sourcePlan", proposal["planSha256"])
+                need(hex64(source), "APPROVED_MIGRATION_DRIFT")
+                starting = not os.path.lexists(Path(self.profile["journal"]) / source / "release-signal.json")
             if starting:
                 check_release_order(self.profile, self.runtime, self.opened)
         return super().execute_phase(review)

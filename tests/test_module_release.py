@@ -400,6 +400,46 @@ class ReleaseTest(unittest.TestCase):
             call(1)
         self.assertEqual({event.partition(":")[0] for event in self.rt.events}, {"probe"})  # Read-only.
 
+    def test_release_order_holds_the_migration(self):
+        import mandate
+        doc, row = self.prerequisite()
+        self.p["releaseAfter"] = [row]
+        udp = self.udp_policy()
+        lock = Path(udp["journal"]) / "udp.lock"
+        call, req = self.governed_dispatch(udp=udp)
+        planned = call(0)
+        req.update(phase="apply", digest=planned["digest"])
+        gated = call(1)
+        self.assertEqual(gated["status"], "GATED")
+        # The host lock serializes phases, not the interval: the prerequisite can
+        # return, or reopen a release, while this module waits at its gate.
+        req.update(phase="migrate", digest=gated["digest"])
+        events = list(self.rt.events)
+        with patch.dict(doc, Image="sha256:" + "8"*64), self.assertRaisesRegex(mandate.Held, "RELEASE_ORDER/udp"):
+            call(2)
+        self.assertEqual(self.rt.events, events)
+        self.assertFalse((self.root / req["run"] / "migrate.review").exists())
+        # The approval is consumed: a recovery run resumes the gate and checks again
+        # before the release signal.
+        req.update(run="2", phase="plan")
+        req["digest"] = mandate.intent(req)
+        resumed = call(0)
+        self.assertEqual(resumed["sourcePlan"], planned["digest"])
+        req.update(phase="apply", digest=resumed["digest"])
+        self.assertEqual(call(1), gated)
+        req.update(phase="migrate", digest=gated["digest"])
+        lock.mkdir()
+        with self.assertRaisesRegex(mandate.Held, "RELEASE_ORDER/udp"):
+            call(2)
+        lock.rmdir()
+        self.assertFalse((self.root / planned["digest"] / "release-signal.json").exists())
+        req.update(run="3", phase="plan")
+        req["digest"] = mandate.intent(req)
+        req.update(phase="apply", digest=call(0)["digest"])
+        self.assertEqual(call(1), gated)
+        req.update(phase="migrate", digest=gated["digest"])
+        self.assertEqual(call(2), {"status": "READY", "digest": planned["digest"]})
+
     def test_release_order_never_blocks_the_return(self):
         import mandate
         doc, row = self.prerequisite()
