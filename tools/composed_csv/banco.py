@@ -488,7 +488,12 @@ def main() -> None:
         umano.pulisci(banco)
         spegni(banco, True)
     elif argomenti.comando == "umano":
-        if any(v != "pronto" for v in sonda(banco, SONDE).values()):
+        # m8 ritira la prontezza per qualche secondo ogni 30 (voce 107): una sola sonda non basta.
+        for _ in range(12):
+            if all(v == "pronto" for v in sonda(banco, SONDE).values()):
+                break
+            time.sleep(5)
+        else:
             raise SystemExit("il banco non è pronto: python banco.py salute")
         raise SystemExit(umano.apri(banco))
     elif argomenti.comando == "esame":
