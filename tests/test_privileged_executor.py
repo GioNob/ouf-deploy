@@ -2910,8 +2910,11 @@ class RoundTrip(unittest.TestCase):
             returned = store.read(f.root / "106/plan")
             self.assertEqual(returned["rowDatabase"]["rows"], advanced)
             self.assertEqual(returned["target"]["image"], f.model["sourceImage"])
-            self.assertEqual(f.db.apply_one.call_count, 2)
-        self.round_trip(signed=True, migrations=[], source_sequence=46, exercise=exercise, change=True)
+            self.assertEqual(f.db.apply_one.call_count, size)
+        for size in (2, 6):  # Six: V34 to V39, the tail approved for the CSV release.
+            with self.subTest(size=size):
+                self.round_trip(signed=True, migrations=[], source_sequence=46, exercise=exercise,
+                                change=True, tail_size=size)
 
     def test_d146_return_does_not_read_b_materials(self):
         def exercise(f):

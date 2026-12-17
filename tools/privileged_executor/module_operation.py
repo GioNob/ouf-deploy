@@ -407,3 +407,78 @@ class ModuleRelease(_ModuleRelease):
 
         return operation.reviewed.return_run(self.profile, stamp, self.runtime, publication=publish,
                                              approved_plan=plan, published_receipt=published_receipt)
+
+
+import os
+
+from module_release.contract import IMAGE, NAME, matches
+
+# A consumer sends or reads what only the new version of the owner accepts.
+RELEASE_AFTER = {"onboarding": "udp", "ingestion": "udp", "mcp": "semantic"}
+
+
+def check_release_order(profile, rt, opened):
+    """Hold a forward release until its reviewed prerequisite is really in service.
+
+    The profile names container and image. An explicit empty list states that the
+    prerequisite runs on another Docker host, which this executor cannot observe.
+    In service means also closed: a GATED candidate already has the new name and
+    image and is running, but its process has not started nor its schema migrated.
+    """
+    proof = profile.get("csvV2")
+    needed = RELEASE_AFTER.get(profile.get("module"))
+    required = needed and isinstance(proof, dict) and proof.get("phase") not in ("rollback", "restore")
+    if "releaseAfter" not in profile and not required:
+        return
+    rows = profile.get("releaseAfter")
+    need(isinstance(rows, list) and all(isinstance(row, dict) and row.keys() == {"module", "container", "imageId"}
+         and row["module"] in ("udp", "semantic") and matches(NAME, row["container"]) and matches(IMAGE, row["imageId"])
+         for row in rows), "RELEASE_ORDER_REQUIRED")
+    modules = [row["module"] for row in rows]
+    need(len(set(modules)) == len(modules) and (not rows or not required or needed in modules), "RELEASE_ORDER_REQUIRED")
+    for row in rows:
+        doc = rt.inspect(row["container"], missing=True)
+        need(doc and doc["State"]["Running"] is True and doc["Image"] == row["imageId"]
+             and not opened(row["module"]), "RELEASE_ORDER/" + row["module"])
+
+
+# Semantic keeps these pointers in the common state root while a forward or a
+# return is open, a forward stopped at its gate included; closing retires them.
+SEMANTIC_OPEN = ("forward", "forward-stage", "return", "return-stage")
+
+
+_OrderedRelease = ModuleRelease
+
+
+class ModuleRelease(_OrderedRelease):
+    def __init__(self, cfg, root, req):
+        super().__init__(cfg, root, req)
+        self.modules, self.state = cfg["modules"], root
+
+    def opened(self, module):
+        if module == "semantic":
+            return any(os.path.lexists(self.state / name) for name in SEMANTIC_OPEN)
+        # Without the UDP policy its release cannot be observed: hold.
+        need(isinstance(self.modules.get("udp"), dict), "RELEASE_ORDER/udp")
+        return os.path.lexists(Path(self.modules["udp"]["journal"]) / "udp.lock")
+
+    def execute_phase(self, review):
+        # Never on a return or on the recovery of an interrupted release: the
+        # predecessor may already be stopped and the module must be able to finish.
+        # Other profiles keep the same reads and the same diagnostics. The host
+        # lock serializes phases, not the gate interval: migrate checks again
+        # until the release signal exists, also when resumed by a recovery run.
+        phase = self.req["phase"]
+        if phase in ("plan", "apply", "migrate") and {"csvV2", "releaseAfter"}.intersection(self.profile):
+            if phase == "plan":
+                starting = not (Path(self.profile["journal"]) / (self.req["module"] + ".lock")).exists()
+            elif phase == "apply":
+                starting = "sourcePlan" not in read(self.path / "plan").get("plan", {})
+            else:
+                proposal = read(self.path / "plan")
+                source = proposal["plan"].get("sourcePlan", proposal["planSha256"])
+                need(hex64(source), "APPROVED_MIGRATION_DRIFT")
+                starting = not os.path.lexists(Path(self.profile["journal"]) / source / "release-signal.json")
+            if starting:
+                check_release_order(self.profile, self.runtime, self.opened)
+        return super().execute_phase(review)

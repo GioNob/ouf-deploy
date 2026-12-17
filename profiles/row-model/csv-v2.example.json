@@ -2836,5 +2836,16 @@
       "adopt": "ouf.semantic.discovery",
       "discovery-assess": "ouf.semantic.discovery"
     }
+  },
+  "udpReplicas": {
+    "expected": [
+      "udp-exchange",
+      "udp-search"
+    ],
+    "search": "udp-search",
+    "mappingReader": {
+      "udp-exchange": "fixture-udp",
+      "udp-search": "fixture-udp"
+    }
   }
 }

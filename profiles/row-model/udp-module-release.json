@@ -5,7 +5,8 @@
       "locations": "classpath:db/migration,classpath:db/lot",
       "expectedTail": [
         {
-          "version": "47"
+          "version": "47",
+          "checksum": 460863074
         },
         {
           "version": "48",
@@ -14,6 +15,26 @@
         {
           "version": "49",
           "checksum": 989364107
+        },
+        {
+          "version": "50",
+          "checksum": -1402417124
+        },
+        {
+          "version": "51",
+          "checksum": 989540607
+        },
+        {
+          "version": "52",
+          "checksum": 829282305
+        },
+        {
+          "version": "53",
+          "checksum": -951525311
+        },
+        {
+          "version": "54",
+          "checksum": -1641566276
         }
       ]
     }

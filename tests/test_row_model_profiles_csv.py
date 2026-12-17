@@ -6,6 +6,7 @@ import json
 import re
 import sys
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tools.row_model_profiles import H, load, csv_v2 as csv, selection, profile
@@ -259,6 +260,42 @@ class DynamicCSV(unittest.TestCase):
             with self.assertRaisesRegex(csv.Mismatch, re.escape(key)):
                 self.prepare()
             self.props[module][key] = old
+
+    def test_mapping_reader_on_every_udp_instance(self):
+        key = "ouf.udp.mapping-reader"
+        module = self.props["udp"]
+        old = module.pop(key)
+        with self.assertRaisesRegex(csv.Mismatch, re.escape("udp." + key)):
+            self.prepare()
+        module[key] = old
+        replicas = self.data["udpReplicas"]
+        self.assertIn(replicas["search"], replicas["expected"])
+        self.assertGreater(len(replicas["expected"]), 1)
+        self.prepare()
+        for name in replicas["expected"]:
+            for value in (None, "", "other"):
+                with self.subTest(name=name, value=value), patch.dict(replicas["mappingReader"], {name: value}), \
+                        self.assertRaisesRegex(csv.Mismatch, "^" + re.escape(key) + "$"):
+                    self.prepare()
+            reader = {k: v for k, v in replicas["mappingReader"].items() if k != name}
+            with patch.dict(replicas, mappingReader=reader), self.assertRaisesRegex(csv.Mismatch, "^udpReplicas$"):
+                self.prepare()
+        for changed in (dict(expected=[]), dict(expected=replicas["expected"] * 2), dict(search="undeclared"),
+                        dict(search=None), dict(mappingReader=None)):
+            with self.subTest(changed=changed), patch.dict(replicas, changed), \
+                    self.assertRaisesRegex(csv.Mismatch, "^udpReplicas$"):
+                self.prepare()
+
+    def test_udp_instances_are_required_to_switch_on_but_not_to_return(self):
+        from tests.test_csv_v2_direct import direct_export
+        data = direct_export()
+        del data["udpReplicas"]
+        for phase in csv.FORWARD:
+            with self.subTest(phase=phase), self.assertRaisesRegex(csv.Mismatch, "^udpReplicas$"):
+                csv.plan_phase(data, phase, admit=True)
+            csv.plan_phase(data, phase, admit=False)  # An already approved fragment stays reproducible.
+        for phase in ("install", *csv.INVERSE):
+            csv.plan_phase(data, phase, admit=phase == "install")
 
     def test_independent_routes_and_scopes(self):
         for side, routes in self.data["routes"].items():

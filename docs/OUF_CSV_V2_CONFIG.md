@@ -161,6 +161,75 @@ Al plan e al ricalcolo A2 ricompone ENV e comando con i default immagine. Per i 
 - Il picker riceve `internal-network` anche a riposo. Vale false per HTTPS e HTTP locale, true solo per il binding legacy HTTP su `ouf-apisix:9080`. Il percorso esatto resta quello di upload.
 - Ingestion usa `exchange-gateway-url` per `handoff-read` sul solo host exchange. Si conserva il gateway interno storico per le altre chiamate.
 
+## Versioni, ordine e ritorno del rilascio CSV
+
+Questa sezione è l'unico elenco di ciò che resta da fissare. Stato del 17 dicembre 2026, prima dei merge.
+
+### Ordine di installazione
+
+UDP precede Onboarding e Ingestion. Semantic precede MCP. Il Gateway può essere installato prima o dopo Onboarding e Ingestion, perché l'intestazione sullo stato del lotto è facoltativa.
+
+A2 impone le due precedenze quando il profilo contiene `csvV2` in una fase `install`, `activate` o `direct`, anche in modo `retain`. Il profilo privato di Onboarding e Ingestion dichiara UDP, quello di MCP dichiara Semantic:
+
+```json
+"releaseAfter": [
+  {"module": "udp", "container": "<nome del container>", "imageId": "sha256:<ci.imageId del rilascio UDP>"}
+]
+```
+
+Al plan e all'apply il container indicato deve essere in esecuzione con quell'immagine e il suo rilascio deve essere chiuso, altrimenti il rilascio si ferma con `RELEASE_ORDER/udp` o `RELEASE_ORDER/semantic`, prima di ogni effetto. Un candidato fermo al cancello (`GATED`) ha già nome e immagine nuovi ma non ha avviato il processo né migrato lo schema: per UDP A2 lo riconosce da `udp.lock` nel `journal` del profilo `udp` della propria policy, e senza quel profilo si ferma; per Semantic dai puntatori `forward`, `forward-stage`, `return` e `return-stage` nella radice di stato comune, presenti finché un avanzamento o un ritorno è aperto. Un prerequisito tornato indietro ha di nuovo l'immagine precedente e viene rifiutato. Il lock dell'host serializza le fasi, non l'intervallo al cancello: il controllo si ripete alla migrate, anche in ripresa, finché il segnale di rilascio (`release-signal.json`) non esiste. Se il campo manca o non nomina il modulo richiesto, l'esito è `RELEASE_ORDER_REQUIRED`. La lista vuota dichiara che il prerequisito si trova su un altro host Docker: A2 non lo può osservare e la verifica spetta a chi approva. Il controllo non si applica al ritorno né alla ripresa di un rilascio interrotto. Un profilo senza `csvV2` è controllato solo se contiene `releaseAfter`. Il ritorno segue l'ordine inverso e non è imposto da A2.
+
+### Lettore UDP su ogni istanza
+
+`ouf.udp.mapping-reader` deve valere il client UDP su tutte le istanze UDP. Un'istanza con un valore diverso o assente nasconde i CSV senza segnalare errori. L'esportazione elenca le istanze, quella che riceve la ricerca del chatbot e il valore proposto per ciascuna:
+
+```json
+"udpReplicas": {
+  "expected": ["udp-exchange", "udp-search"],
+  "search": "udp-search",
+  "mappingReader": {"udp-exchange": "<client UDP>", "udp-search": "<client UDP>"}
+}
+```
+
+`activate` e `direct` rifiutano l'esportazione senza `udpReplicas`. Sono dichiarazioni: prima dell'approvazione confrontare l'elenco con i container del sito e, dopo il riavvio, il valore effettivo di ognuno.
+
+### Migrazioni e ritorno
+
+| Modulo | Schema dopo il rilascio | Dove è fissato |
+|---|---|---|
+| UDP | `db/lot` V54 | [`expectedTail`](../profiles/row-model/udp-module-release.json), otto voci con checksum |
+| Onboarding | V78 | ricavato dal JAR verificato |
+| Ingestion | V34 | ricavato dal JAR verificato e mostrato nella review della migrazione |
+| Semantic | V39 | `config/semantic-d080/pair.json`, da rigenerare (nei rami task-137 e task-149) |
+
+Con Flyway 11.14.1 e PostgreSQL 17 l'inventario precedente di ciascun modulo è accettato sullo schema nuovo, senza migrazioni. Una riga storica alterata resta rifiutata. La prova riguarda la storia Flyway, non il funzionamento applicativo delle immagini precedenti.
+
+Per Semantic il ritorno confronta la storia con l'inventario completo della coppia firmata, quindi accetta V39 con l'immagine a V33. V39 sostituisce l'indice univoco `discovery_one_probe_per_version` con uno non univoco. Il resto della coda aggiunge oggetti e colonne.
+
+**Ripresa dopo il ritorno di Semantic (D-155).** Dopo un ritorno chiuso l'immagine è a V33 e la storia a V39. Il nuovo rilascio non allenta il prefisso: accetta le righe in più solo se nome e checksum di ogni riga della storia coincidono con l'inventario `target` del piano archiviato dell'andata tornata indietro (`last-closed`, `closed-transaction`, puntatore `forward`, con le impronte verificate), se la nuova immagine ha per quelle righe gli stessi nomi, checksum e SHA-256 e se per ognuna esiste il claim lasciato dall'andata, con la ricevuta coerente o ricostruibile come nella ripresa della coda. Altrimenti resta `FLYWAY_HISTORY_NOT_EXACT_PREFIX`. Il piano parte da quella storia: `sqlQueue` conta solo le righe mancanti, la proposta della nuova immagine non trova SQL pendenti, la ripresa al cancello e il ritorno successivo usano la stessa base.
+
+**Ancora da fare nei libri R3.** Il libro dell'andata A ammette solo un'origine chiusa da un'andata (`closed-forward`, puntatore `completed-forward` senza `restored`). Dopo il ritorno N+2 l'origine è una `closed-transaction` con `restoredImage` e il percorso oggi termina. Servono: in `verify_row_transition` l'ammissione di questa origine per `forward-A`; in `--retire-return` e `validate_completed_forward` la prova di ritiro di un'origine ripristinata; per B dopo questa A, in `check_activation` e nella verifica di `closedA`, la base `rowDatabase` già avanzata. `pair.json` e `tools.semantic_pair` non cambiano: la coppia contiene già nomi, checksum e SHA-256.
+
+### Da fissare dopo i merge
+
+Usare il run `pull_request` verde che ha pubblicato l'immagine e la testa approvata. Un merge che cambia l'albero richiede una nuova immagine e nuovi valori.
+
+| Modulo | Testa approvata | Da compilare |
+|---|---|---|
+| UDP | `2582f95` | campi `ci` del profilo privato, `oldImage` |
+| Onboarding | `99e499f` | campi `ci`, `oldImage`, `releaseAfter` con l'immagine UDP |
+| Ingestion | `d6a30ef` | campi `ci`, `oldImage`, `releaseAfter` con l'immagine UDP |
+| Semantic | `e9eec83` | lato `target` di `pair.json`, qualifica D-080, quattro libri R3, `nextSuccessorImage` |
+| MCP | `f2fe717` | campi `ci`, `oldImage`, `migrations` e `targetSchemaSha256`, `releaseAfter` con l'immagine Semantic |
+| Gateway | `e5cabc0` | `sourceCommit`, `runId`, `artifactId` e `zipSha256` del pacchetto nuovo |
+
+1. Compilare `ci` con `sourceCommit`, `sourceTree`, `pullRequest`, `runId`, `runAttempt`, `artifactId`, `zipSha256` e `imageId` dello stesso run.
+2. Controllare che l'ultima migrazione di ogni immagine sia quella della tabella precedente. Se cambia quella UDP, aggiornare `expectedTail` e la sua prova.
+3. `config/semantic-d080/pair.json` e `tools/semantic_pair.py` non sono in questo ramo: stanno nei rami `sprint-05/task-137-coppia-semantic` e `sprint-05/task-149-deploy-integrato`. Per Semantic portare `pair.json` a V39 partendo dalla coppia 47/48, che si ferma a V38. Nel lato `target` sostituire i dati CI e mettere `migrations: null`, poi eseguire `tools.semantic_pair`, che ricava l'elenco dal JAR. La voce nuova attesa è `V39__unattended_recovery.sql`, checksum `-1164679030`, SHA-256 `a0e48b585806605087a7cfa4ed0227f025e86edb70bb1f3adce8664f006692fe`. Ripetere D-080 e rigenerare i libri.
+4. Per il Gateway usare solo il pacchetto del run nuovo. Nessun file di questo repository fissa il digest del precedente.
+5. Aggiungere `releaseAfter` e `udpReplicas` dopo aver rilevato i container, reinstallare A2 dalla revisione finale e ricalcolare i piani.
+6. Dopo UDP e Onboarding aggiornare il profilo del rinnovo dei certificati, che fissa le loro immagini.
+
 ## Directory nei container esistenti
 
 Usare `configDelta.directories` accanto agli eventuali `binds` RO con SHA, che mantengono la grammatica dei file. Esempio completo delle sole directory Ingestion, ripreso dalla fixture.

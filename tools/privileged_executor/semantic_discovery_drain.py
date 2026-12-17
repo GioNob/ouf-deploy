@@ -702,7 +702,7 @@ class History:
         if ("imageChange" in self.model and direction == "forward" and expected != self.plan["rowDatabase"]):
             # A gated resume or a return can inherit the same pre-migration fence.
             pair = self.model["imageChange"]
-            need(expected["rows"] == sql_rows(pair["source"]) and expected["applied"] == len(expected["rows"]), HELD)
+            need(expected["rows"] == sql_rows(pair["target"])[:len(expected["rows"])] and expected["applied"] == len(expected["rows"]) >= len(pair["source"]["migrations"]), HELD)
             rows = sql_rows(pair["target"])
             count = self.plan["rowDatabase"]["applied"]
             need(type(count) is int and expected["applied"] <= count <= len(rows)

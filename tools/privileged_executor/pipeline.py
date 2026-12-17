@@ -3667,3 +3667,68 @@ def check_database_state(self, plan, signed, deadline, repair):
                 save(path, receipt)
     else:
         database.verify(database.Database(self.cfg), expected, deadline=deadline)
+
+
+# Resume after a closed Semantic return (D-155). The returned image keeps the
+# shorter inventory while the Flyway history keeps the forward SQL. A new release
+# accepts only those rows: name and checksum of each history row, and the SHA-256
+# of the new image, must match the archived plan of the returned forward; the
+# per-row claims and receipts it left are checked again by migration_prefix.
+def returned_rows(self, source):
+    path = self.root / "last-closed"
+    need(path.is_file(), "FLYWAY_HISTORY_NOT_EXACT_PREFIX")
+    last = read(path)
+    archive = read(self.root / last["run"] / "closed-transaction")
+    forward = archive["pointers"]["forward"]
+    plan = read(self.root / forward["run"] / "plan")
+    need(digest(archive) == last["archive"] and forward["plan"] == digest(plan)
+         and "imageChange" in plan.get("rowModel", {}), "FLYWAY_HISTORY_NOT_EXACT_PREFIX")
+    target = plan["rowModel"]["imageChange"]["target"]
+    rows = sql_rows(target)
+    need(rows[:len(source)] == source and len(rows) > len(source), "FLYWAY_HISTORY_NOT_EXACT_PREFIX")
+    return rows, {entry["name"]: entry["sha256"] for entry in target["migrations"]}
+
+
+def returned_database(self, model, old, migrations):
+    rows, _ = database.reviewed(old, migrations)
+    rows = reviewed_source_rows(self.cfg, rows)
+    archived, hashes = returned_rows(self, rows)
+    target = model["imageChange"]["target"]
+    db = database.Database(self.cfg)
+    facts = db.history()
+    marker, count = database.prefix(facts, archived, db.db["schema"])
+    need(len(rows) < count and archived[:count] == sql_rows(target)[:count]
+         and all(hashes[entry["name"]] == entry["sha256"] for entry in target["migrations"][len(rows):count]),
+         "FLYWAY_HISTORY_NOT_EXACT_PREFIX")
+    return {"databaseOid": facts["databaseOid"], "marker": marker, "rows": archived[:count], "applied": count}
+
+
+_exact_source_database = source_database
+
+
+def source_database(self, model, old, migrations):
+    try:
+        return _exact_source_database(self, model, old, migrations)
+    except Held as error:
+        if "imageChange" not in model or str(error) != "FLYWAY_HISTORY_NOT_EXACT_PREFIX":
+            raise
+    state = returned_database(self, model, old, migrations)
+    verify_row_database(self, dict(rowModel=model, rowDatabase=state))
+    return state
+
+
+_exact_recovered_database = recovered_database
+
+
+def recovered_database(self, original):
+    # A gated resume and the next return start from the baseline approved in the plan.
+    source = sql_rows(original["rowModel"]["imageChange"]["source"])
+    baseline = original["rowDatabase"]
+    if baseline["applied"] == len(source):
+        return _exact_recovered_database(self, original)
+    archived, _ = returned_rows(self, source)
+    need(self.pointer("forward")["plan"] == digest(original)
+         and len(source) < baseline["applied"] == len(baseline["rows"])
+         and baseline["rows"] == archived[:baseline["applied"]], ROW_DRIFT)
+    state, _ = migration_prefix(self, original)
+    return state

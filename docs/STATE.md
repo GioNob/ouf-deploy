@@ -1,5 +1,12 @@
 # Stato corrente OUF
 
+17 dicembre 2026 · Task 164. Il rilascio CSV conosce UDP fino a V54 e
+impone UDP prima di Onboarding e Ingestion, Semantic prima di MCP. Il
+lettore UDP è richiesto su ogni istanza. [Versioni, ordine, ritorno e
+valori da fissare dopo i merge](OUF_CSV_V2_CONFIG.md#versioni-ordine-e-ritorno-del-rilascio-csv).
+Prove offline e su PostgreSQL locale. La coppia Semantic a V39 resta da
+rigenerare. Nessun intervento sul sito.
+
 16 dicembre 2026 · Task 153. [CSV v2](OUF_CSV_V2_CONFIG.md) ammette
 `activate` e `direct` su esportazione completa dopo D-148…D-152 e
 riconciliazione OWNER al banco. Opzioni spente per impostazione predefinita.
@@ -111,7 +118,7 @@ approvazioni D-072.
 ## Sprint 05 · Task 76 · Flyway e row-model UDP
 
 Il [frammento UDP](../profiles/row-model/udp-module-release.json) vincola il candidato
-alle due directory del JAR e alla sequenza V47 → V48 → V49.
+alle due directory del JAR e alla sequenza V47 → V54 (task 164).
 Verificati offline il piano, il controllo dei checksum e il ritorno simulato.
 Le [regressioni della review](../tests/test_module_release_flyway.py) confermano
 il rifiuto degli alias JVM con virgolette interne e dei riferimenti a file di opzioni

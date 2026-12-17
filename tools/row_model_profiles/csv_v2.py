@@ -432,6 +432,22 @@ def mcp_plan(before, replicas):
     return {"phases": ["direct"]}
 
 
+def udp_replicas(replicas, reader):
+    """Every UDP instance must hide or show the same lots, the one answering the search included.
+
+    An instance without the reader, or with another one, hides the CSV data
+    without any error. Never name the instance in the refusal.
+    """
+    name = "udpReplicas"
+    closed(replicas, ("expected", "search", "mappingReader"), name)
+    expected, search, observed = (replicas[k] for k in ("expected", "search", "mappingReader"))
+    check(type(expected) is list and expected and all(type(k) is str and k.strip() for k in expected)
+          and len(set(expected)) == len(expected) and type(search) is str and search in expected
+          and type(observed) is dict and observed.keys() == set(expected), name)
+    for value in observed.values():
+        check(value == reader, "ouf.udp.mapping-reader")
+
+
 def prepare(export, *, now=None, synthetic=False, admit=True):
     """Produce property deltas. Only pre_apply can admit a phase.
 
@@ -443,6 +459,9 @@ def prepare(export, *, now=None, synthetic=False, admit=True):
     retaining duplicates. Never supply the entire process environment.
     Check mcpPlan before proposing direct or its exact inverse restore.
     The ordinary rollback always ends at the installed, disabled baseline.
+
+    udpReplicas.expected lists all UDP instances, search names the one which
+    answers the chatbot and mappingReader gives the value proposed for each.
     """
     profile = load(PROFILE)
     check(H(profile) == PIN, "profile")
@@ -453,7 +472,8 @@ def prepare(export, *, now=None, synthetic=False, admit=True):
     check(type(direct) is bool, "direct")
     if direct and "mcpReplicas" in export:
         keys.append("mcpReplicas")
-    closed(export, keys + [k for k in ("direct", "mandateMode", *SWITCH_GROUPS) if k in export], "export")
+    optional = ("direct", "mandateMode", "udpReplicas", *SWITCH_GROUPS)
+    closed(export, keys + [k for k in optional if k in export], "export")
     check(export.get("mandateMode", "EXTERNAL") in ("EXTERNAL", "LOCAL"), "mandateMode")
     for selector in SWITCH_GROUPS:
         check(type(export.get(selector, False)) is bool, selector)
@@ -476,6 +496,8 @@ def prepare(export, *, now=None, synthetic=False, admit=True):
     closed(export["properties"], modules, "properties")
     closed(export["before"], modules, "before")
     installation_options(export, modules, refs, use_local)
+    if "udpReplicas" in export:
+        udp_replicas(export["udpReplicas"], refs["udp"])
     result = {}
     plan = {"modules": result, "pending": profile["pending"]}
     now = (now or datetime.now(timezone.utc)) if admit else None
@@ -545,6 +567,8 @@ def plan_phase(export, phase, *, now=None, admit):
     result = prepare(export, now=now, admit=admit)
     if any(phase not in phases for phases in result["modules"].values()):
         raise Mismatch(result["mcpPlan"]["reason"])
+    # Approved fragments and inverses stay reproducible without this inventory.
+    check(not admit or phase not in FORWARD or "udpReplicas" in export, "udpReplicas")
     return result
 
 
