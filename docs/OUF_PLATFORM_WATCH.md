@@ -19,12 +19,40 @@ Il rilascio crea il nuovo container fermo al cancello. L'applicazione parte con 
 
 Il sorvegliante apre il cancello solo se il giornale dell'esecutore prova tutte queste condizioni:
 
-1. nessuna transazione aperta per il modulo. È conclusa anche quella fallita in cui l'esecutore ha già rimesso in servizio la versione precedente;
+1. nessuna transazione aperta per il modulo, secondo la tabella che segue;
 2. ricevuta finale valida. Per un rilascio riuscito è legata a piano e approvazioni, con la firma se è configurata;
 3. il container è **esattamente** quello nominato dalla ricevuta. Docker non cambia mai immagine e comando di un container, quindi il suo identificativo basta;
 4. l'esecutore non sta lavorando: il suo lock resta condiviso dall'ultima verifica al segnale.
 
 Se una condizione manca, il container non si tocca. Un container mai avviato appartiene sempre al rilascio.
+
+### Come può finire una transazione
+
+L'esecutore scrive `stop-intent.json` prima di fermare il predecessore e `return-intent.json` prima di un ritorno richiesto. Toglie il lock del modulo solo dopo la ricevuta. La funzione `outcome` di `watch.py` applica questa tabella alla directory di ogni transazione.
+
+| Lock del modulo | File e ricevuta | In servizio | Esito |
+| --- | --- | --- | --- |
+| presente | qualsiasi: in corso, in attesa di approvazione, interrotta, ritorno fallito | non si sa | **APERTA** |
+| assente | `receipt.json` READY, puntatore `.ready` aggiornato, firma se configurata. Vale anche se un ritorno è stato rifiutato prima di `return-intent.json` | successore | **CONCLUSA** |
+| assente | `receipt.json` READY, ma puntatore o firma mancanti | successore, non provato | **APERTA** |
+| assente | `receipt.json` HELD con `rollback: ROLLED_BACK`, predecessore `UP` (ritorno automatico o ripresa) | predecessore | **CONCLUSA** |
+| assente | `return-intent.json` e `return-receipt.json` ROLLED_BACK, predecessore `UP` | predecessore | **CONCLUSA** |
+| assente | `receipt.json` HELD senza `rollback`, e nessun file oltre a piano e rilevazioni iniziali: fallita prima dell'arresto | predecessore, mai toccato | **SENZA EFFETTO** |
+| assente | directory vuota: fallita prima di scrivere il piano | predecessore, mai toccato | **SENZA EFFETTO** |
+| assente | `receipt.json` HELD senza `rollback`, ma con `stop-intent.json` | non provato | **APERTA** |
+| assente | prima installazione (`module-install`) READY, oppure solo il suo piano | container installato | **SENZA EFFETTO**: non è una prova di rilascio |
+| assente | prima installazione incompleta, isolata o ritirata | non provato | **APERTA** |
+| assente | ogni altra combinazione | non provato | **APERTA** |
+
+Una transazione SENZA EFFETTO si ignora. Se il modulo non ne ha altre, nessun rilascio prova la versione in servizio: il sorvegliante avvisa e non la avvia.
+
+**Una transazione APERTA vecchia non blocca per sempre.** Ogni rilascio parte dal container in servizio. Se l'ultimo esito pubblicato ha messo in servizio X, una transazione successiva può partire solo da X. Quella aperta che è partita da un altro container è quindi più vecchia, e si ignora. Continua a bloccare se:
+
+- il lock è presente, oppure nessun rilascio è mai stato pubblicato;
+- è partita da X o ha creato X. Succede quando un ritorno riporta in servizio lo stesso container: il giornale non dice quale delle due è venuta prima;
+- è quella indicata dal puntatore, oppure non si sa di quale modulo sia o quale container abbia creato.
+
+Il successivo rilascio READY crea un container nuovo e quindi la supera.
 
 ## Comportamento
 
@@ -51,7 +79,7 @@ Il timer lancia un passaggio un minuto dopo il boot e poi 30 secondi dopo la fin
 - Servizio acceso che non risponde: il passaggio guarda processo e cancello, non la salute.
 - Docker che non parte: il sorvegliante avvisa, l'avvio resta a systemd.
 - Container mancante o con cancello senza ricevuta di rilascio (`gate` statico): avvisa soltanto.
-- Rilascio interrotto a metà: lo riprende l'esecutore.
+- Rilascio interrotto a metà, con il lock presente: lo riprende l'esecutore. Fino ad allora il modulo è scoperto.
 
 ## Installare
 

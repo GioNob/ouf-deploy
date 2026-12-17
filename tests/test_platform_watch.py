@@ -482,6 +482,241 @@ class ReleaseProofTests(unittest.TestCase):
         with self.assertRaisesRegex(Held, "RELEASE_TRANSACTION_OPEN"):
             self.prove(self.old)
 
+    def test_release_failed_before_the_stop_has_no_effect(self):
+        self.advance("plan", 0)
+        started = self.case.rt.docs[self.old]["State"]["StartedAt"]
+        with patch.object(self.case.rt, "load", side_effect=OSError), self.assertRaises(Exception):
+            self.advance("apply", 1)
+        receipt, = self.case.root.glob("*/receipt.json")
+        saved = json.loads(receipt.read_bytes())
+        self.assertEqual((saved["status"], "rollback" in saved), ("HELD", False))
+        self.assertFalse((receipt.parent / "stop-intent.json").exists())
+        self.assertEqual(self.case.rt.docs[self.old]["State"]["StartedAt"], started)
+        # Alone it proves nothing about the version in service, but it leaves nothing open.
+        with self.assertRaisesRegex(Held, "MODULE_RELEASE_HISTORY_UNPROVEN"):
+            self.prove(self.old)
+        self.later_release()
+        self.prove(self.new)
+        self.assertEqual(len(list(self.case.root.glob("*/receipt.json"))), 2)
+
+    def later_release(self):
+        import mandate
+        self.request.update(run="2", phase="plan")
+        self.request["digest"] = mandate.intent({k: v for k, v in self.request.items() if k != "digest"})
+        self.advance("plan", 0)
+        self.assertEqual(self.advance("apply", 1)["status"], "GATED")
+        self.assertEqual(self.advance("migrate", 2)["status"], "READY")
+
+    def test_release_that_claimed_the_stop_is_open_until_a_later_one_is_ready(self):
+        from module_release import operation
+        record = operation.record
+
+        def uncertain(root, name, data):
+            record(root, name, data)
+            if name == "stop-intent.json":
+                raise OSError()
+        self.advance("plan", 0)
+        with patch.object(operation, "record", uncertain), self.assertRaises(Exception):
+            self.advance("apply", 1)
+        self.assertFalse((self.case.root / (self.case.p["module"] + ".lock")).exists())
+        with self.assertRaisesRegex(Held, "RELEASE_TRANSACTION_OPEN"):
+            self.prove(self.old)
+        self.later_release()
+        self.prove(self.new)
+
+    def test_ready_release_whose_pointer_was_not_published(self):
+        self.advance("plan", 0)
+        self.advance("apply", 1)
+        import module_operation
+        save = module_operation.save
+
+        def interrupted(path, *args, **kwargs):
+            if path.name.endswith(".ready"):
+                raise Killed()
+            return save(path, *args, **kwargs)
+        with patch.object(module_operation, "save", interrupted), self.assertRaises(Killed):
+            self.advance("migrate", 2)
+        with self.assertRaisesRegex(Held, "RELEASE_TRANSACTION_OPEN"):
+            self.prove(self.new)
+
+
+class EndingTests(unittest.TestCase):
+    """Every way in which the real executor can fail or be killed, against the table of endings."""
+
+    def setUp(self):
+        self.enterContext(patch.object(watch, "custody"))
+        self.enterContext(patch.object(identity, "custody"))
+        self.enterContext(patch.object(identity, "ready_head"))
+
+    def release(self, kind):
+        import test_module_release_ready_return as producer
+        self.producer = producer
+        case = producer.fixture.ReleaseTest()
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        case.p["migration"] = {"mode": "none", "rollbackCompatible": True}
+        if kind == "reviewed":
+            case.p["readyReturn"] = True
+        if kind == "database":
+            producer.bind_database(case.p)
+        rt = producer.Engine(case.p, case.rt.blob)
+        plan = producer.op.plan(case.p, rt)
+        self.assertEqual(plan["status"], "PLANNED", plan)
+        return rt, plan["planSha256"]
+
+    @contextlib.contextmanager
+    def failing(self, rt, at, after, error):
+        """Fail before or after the numbered write of the journal or call to Docker. Yields the trace."""
+        from tools.module_release import return_operation
+        op, trace = self.producer.op, []
+
+        def wrap(owner, method):
+            original = getattr(owner, method)
+
+            def call(*args, **kwargs):
+                names = [a for a in args if isinstance(a, str) and len(a) < 60]
+                trace.append(" ".join([method, *names]))
+                hit = len(trace) - 1 == at
+                if hit and not after:
+                    raise error()
+                value = original(*args, **kwargs)
+                if hit:
+                    raise error()
+                return value
+            return patch.object(owner, method, call)
+        with contextlib.ExitStack() as stack:
+            record = wrap(op, "record")
+            stack.enter_context(record)
+            stack.enter_context(patch.object(return_operation, "record", op.record))
+            stack.enter_context(wrap(op, "sync_dir"))
+            for method in ("load", "stop", "disconnect", "rename", "create", "start", "connect", "signal", "probe"):
+                stack.enter_context(wrap(rt, method))
+            yield trace
+
+    def run_phase(self, rt, stamp, phase, at=None, after=False, error=OSError):
+        from tools.module_release import return_operation
+        with self.failing(rt, at, after, error) as trace:
+            try:
+                if phase == "apply":
+                    result = self.producer.op.apply(rt.p, stamp, rt)
+                else:
+                    result = return_operation.run(rt.p, stamp, rt)
+            except (Killed, OSError):  # Also a failure while releasing the lock.
+                result = {"status": "INTERRUPTED"}
+        return result, trace
+
+    def judge(self, rt, stamp, published):
+        """Compare the verdict with what really happened to the containers."""
+        p, old = rt.p, self.producer.fixture.OLD
+        journal = Path(p["journal"])
+        state = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        if published:
+            (state / ("module-" + p["module"] + ".ready")).write_bytes(canonical(dict(planSha256=stamp)))
+        serving = [cid for cid, doc in rt.docs.items() if doc["Name"] == "/" + p["container"]
+                   and doc["State"]["Running"] and cid not in rt.gates]
+        locked = (journal / (p["module"] + ".lock")).exists()
+        try:
+            cid, image, _ = watch.current(state, journal, p["module"])
+        except identity.OpenTransaction as held:
+            return "OPEN", locked, held.residue
+        except Held as held:
+            self.assertEqual(str(held), "MODULE_RELEASE_HISTORY_UNPROVEN")
+            self.assertEqual(serving, [old])
+            self.assertEqual(rt.docs[old]["State"]["StartedAt"], "first")
+            return "NONE", locked, None
+        self.assertEqual(serving, [cid])
+        self.assertEqual(rt.docs[cid]["Image"], image)
+        return ("RETURN" if cid == old else "FORWARD"), locked, None
+
+    def sweep(self, kind, phase):
+        seen = set()
+        at = 0
+        while True:
+            # Killed before a step is the same as killed after the previous one.
+            for after, error in ((False, OSError), (True, OSError), (True, Killed)):
+                rt, stamp = self.release(kind)
+                if phase == "return":
+                    self.assertEqual(self.run_phase(rt, stamp, "apply")[0]["status"], "READY")
+                result, trace = self.run_phase(rt, stamp, phase, at, after, error)
+                if at >= len(trace):
+                    return seen
+                with self.subTest(kind=kind, phase=phase, call=trace[at], after=after, error=error.__name__):
+                    published = phase == "return" or result["status"] == "READY"
+                    verdict, locked, residue = self.judge(rt, stamp, published)
+                    seen.add(verdict)
+                    if locked:
+                        self.assertEqual((verdict, residue), ("OPEN", "module-lock"))
+                    elif verdict == "OPEN":
+                        # Without a lock, only these endings stay unproven: a release completed but not
+                        # published, and a failure while writing the claim to stop the predecessor.
+                        claimed = (Path(rt.p["journal"]) / stamp / "stop-intent.json").exists()
+                        self.assertTrue(residue == "ready-pointer" or residue == "receipt.json" and claimed
+                                        and "rollback" not in result, (trace[at], residue))
+            at += 1
+
+    def test_release_interrupted_at_every_step(self):
+        self.assertEqual(self.sweep("plain", "apply"), {"NONE", "OPEN", "RETURN", "FORWARD"})
+
+    def test_reviewed_release_interrupted_at_every_step(self):
+        self.assertLessEqual({"OPEN", "RETURN", "FORWARD"}, self.sweep("reviewed", "apply"))
+
+    def test_return_interrupted_at_every_step(self):
+        seen = self.sweep("database", "return") | self.sweep("reviewed", "return")
+        self.assertEqual(seen, {"OPEN", "RETURN", "FORWARD"})
+
+    def test_return_refused_before_any_effect(self):
+        rt, stamp = self.release("database")
+        self.assertEqual(self.run_phase(rt, stamp, "apply")[0]["status"], "READY")
+        with patch.object(rt, "inspect", side_effect=OSError):
+            self.assertEqual(self.run_phase(rt, stamp, "return")[0]["status"], "HELD")
+        self.assertEqual(self.judge(rt, stamp, True), ("FORWARD", False, None))
+
+    def test_interrupted_release_restored_by_the_executor(self):
+        from tools.module_release import recovery
+        rt, stamp = self.release("plain")
+        with patch.object(rt, "stop", side_effect=Killed):
+            self.run_phase(rt, stamp, "apply")
+        self.assertEqual(self.judge(rt, stamp, False), ("OPEN", True, "module-lock"))
+        approved = recovery.proposal(rt.p, rt)
+        self.assertEqual(recovery.resume(rt.p, rt, approved)["rollback"], "ROLLED_BACK")
+        self.assertEqual(self.judge(rt, stamp, False), ("RETURN", False, None))
+
+    def test_directory_without_a_plan(self):
+        op = self.release("plain") and self.producer.op
+        for failing, files in (("sync_dir", set()), ("owner.json", {"receipt.json"})):
+            rt, stamp = self.release("plain")
+            directory = Path(rt.p["journal"]) / stamp
+            record, sync = op.record, op.sync_dir
+
+            def broken_record(root, name, data):
+                if name == failing:
+                    raise OSError()
+                record(root, name, data)
+
+            def broken_sync(path):
+                if failing == "sync_dir" and directory.exists():
+                    raise OSError()
+                sync(path)
+            with self.subTest(failing), patch.object(op, "record", broken_record), patch.object(op, "sync_dir", broken_sync):
+                self.assertEqual(op.apply(rt.p, stamp, rt)["status"], "HELD")
+                self.assertEqual({path.name for path in directory.iterdir()}, files)
+                self.assertEqual(self.judge(rt, stamp, False)[0], "NONE")
+
+    def test_first_install(self):
+        import test_module_install as producer
+        for cut, fault, expected in ((None, None, "NONE"), (None, "install-readiness", "OPEN"),
+                                     ("at-gate", None, "OPEN"), ("uncertain", None, "OPEN")):
+            case = producer.InstallTest()
+            self.addCleanup(case.doCleanups)
+            case.setUp()
+            case.rt.cut, case.rt.fault = cut, fault
+            stamp = case.plan()
+            with self.subTest(cut=cut, fault=fault):
+                with contextlib.suppress(producer.Interruption):
+                    case.apply(stamp)
+                directory = case.root / stamp
+                self.assertEqual(watch.outcome(directory, identity.read(directory / "plan.json"))[0], expected)
+
 
 class HistoryTests(unittest.TestCase):
     """Sequences of releases, with the outcomes that the executor writes."""
@@ -500,11 +735,15 @@ class HistoryTests(unittest.TestCase):
         plan = dict(module="m", operation="module-release", oldCid=old * 64, oldImage="image-" + old,
                     ci=dict(imageId="image-" + new), run=self.runs)
         source = identity.digest(plan)
-        directory = self.root / "journal" / source
-        directory.mkdir()
-        def put(name, value):
-            (directory / name).write_bytes(canonical(value))
+        self.directory = self.root / "journal" / source
+        self.directory.mkdir()
+        put = self.put
         put("plan.json", plan)
+        if outcome == "FAILED_BEFORE_STOP":
+            put("baseline.private.json", {})
+            put("receipt.json", dict(status="HELD", reason="OSError", planSha256=source))
+            return
+        put("stop-intent.json", dict(cid=old * 64))
         put("created.json", dict(cid=new * 64))
         if outcome in ("READY", "RETURNED", "UNPUBLISHED"):
             put("receipt.json", dict(status="READY", successorCid=new * 64, planSha256=source))
@@ -517,6 +756,24 @@ class HistoryTests(unittest.TestCase):
             put("return-intent.json", dict(cid=new * 64, planSha256=source))
             put("return-receipt.json", dict(status="ROLLED_BACK", restoredCid=old * 64, predecessorReadiness="UP",
                                             planSha256=source))
+
+    def put(self, name, value):
+        (self.directory / name).write_bytes(canonical(value))
+
+    def install(self, plan, files):
+        source = identity.digest(plan)
+        self.directory = self.root / "journal" / source
+        self.directory.mkdir()
+        self.put("plan.json", plan)
+        for name, value in files.items():
+            self.put(name, dict(value, planSha256=source) if name == "receipt.json" else value)
+
+    def replay(self, sequence):
+        for path in (self.root / "journal").iterdir():
+            shutil.rmtree(path)
+        (self.root / "state/module-m.ready").unlink(missing_ok=True)
+        for step in sequence:
+            self.release(*step)
 
     def current(self):
         cid, image, _ = watch.current(self.root / "state", self.root / "journal", "m")
@@ -536,11 +793,7 @@ class HistoryTests(unittest.TestCase):
             ([("a", "b", "READY"), ("b", "c", "INTERRUPTED_RETURN")], "b"),
         ]:
             with self.subTest(sequence):
-                for path in (self.root / "journal").iterdir():
-                    shutil.rmtree(path)
-                (self.root / "state/module-m.ready").unlink(missing_ok=True)
-                for step in sequence:
-                    self.release(*step)
+                self.replay(sequence)
                 self.assertEqual(self.current(), expected)
 
     def test_completed_but_unpublished_release_is_open(self):
@@ -549,9 +802,65 @@ class HistoryTests(unittest.TestCase):
         with self.assertRaisesRegex(Held, "RELEASE_TRANSACTION_OPEN"):
             self.current()
 
-    def test_one_open_transaction_excludes_the_module(self):
-        self.release("a", "b", "READY")
-        self.release("b", "c", "STARTED")
+    def test_open_transaction_yields_only_to_a_proven_later_one(self):
+        for sequence, expected in [
+            ([("a", "b", "STARTED")], None),
+            ([("a", "b", "READY"), ("b", "c", "STARTED")], None),
+            # The successor of a published release is new: nothing older can start from it.
+            ([("a", "b", "STARTED"), ("a", "c", "READY")], "c"),
+            ([("a", "b", "READY"), ("b", "c", "STARTED"), ("b", "d", "READY")], "d"),
+            # Back on the same container, the journal does not say which came first.
+            ([("a", "b", "STARTED"), ("a", "c", "READY"), ("c", "d", "AUTOMATIC")], "c"),
+            ([("a", "b", "STARTED"), ("a", "c", "RETURNED")], None),
+            ([("a", "b", "STARTED"), ("a", "c", "AUTOMATIC")], None),
+            # The container in service was created by the unfinished release.
+            ([("a", "b", "STARTED"), ("b", "c", "RETURNED")], None),
+            ([("a", "b", "FAILED_BEFORE_STOP"), ("a", "c", "READY")], "c"),
+            ([("a", "b", "READY"), ("b", "c", "FAILED_BEFORE_STOP")], "b"),
+            ([("a", "b", "READY"), ("b", "c", "RETURNED"), ("b", "d", "FAILED_BEFORE_STOP")], "b"),
+            ([("a", "b", "FAILED_BEFORE_STOP"), ("a", "c", "AUTOMATIC")], "a"),
+        ]:
+            with self.subTest(sequence):
+                self.replay(sequence)
+                if expected:
+                    self.assertEqual(self.current(), expected)
+                else:
+                    with self.assertRaisesRegex(Held, "RELEASE_TRANSACTION_OPEN"):
+                        self.current()
+
+    def test_failure_before_the_stop_is_recognized_only_as_the_executor_leaves_it(self):
+        base = [("a", "b", "READY"), ("b", "c", "FAILED_BEFORE_STOP")]
+        for name in ("stop-intent.json", "create-intent.json", "rollback-intent.json", "unknown.json"):
+            self.replay(base)
+            self.put(name, {})
+            with self.subTest(name), self.assertRaisesRegex(Held, "RELEASE_TRANSACTION_OPEN"):
+                self.current()
+        for change in (dict(rollback="HELD"), dict(status="OTHER"), None):
+            self.replay(base)
+            receipt = json.loads((self.directory / "receipt.json").read_bytes())
+            if change is None:
+                (self.directory / "receipt.json").unlink()
+            else:
+                self.put("receipt.json", {**receipt, **change})
+            with self.subTest(change), self.assertRaisesRegex(Held, "RELEASE_TRANSACTION_OPEN"):
+                self.current()
+        self.replay(base)
+        self.put("tmp1234", {})  # An unfinished write.
+        self.assertEqual(self.current(), "b")
+
+    def test_first_install_never_blocks_a_later_release(self):
+        for files, expected in [
+            ({"receipt.json": dict(status="READY")}, "b"),
+            ({"parked.json": {}, "park-intent.json": {}}, "b"),
+        ]:
+            self.replay([("a", "b", "READY")])
+            plan = dict(module="m", operation="module-install")
+            self.install(plan, dict(files, **{"install-intent.json": {}, "created.json": dict(cid="a" * 64)}))
+            self.assertEqual(self.current(), expected)
+        # After the return to the installed container, its own return counts.
+        self.replay([("a", "b", "RETURNED")])
+        self.install(plan, {"receipt.json": dict(status="READY"), "park-intent.json": {}, "parked.json": {},
+                            "created.json": dict(cid="a" * 64)})
         with self.assertRaisesRegex(Held, "RELEASE_TRANSACTION_OPEN"):
             self.current()
 

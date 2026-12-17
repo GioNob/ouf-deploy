@@ -18,6 +18,8 @@ on:
       - 'tools/module_release/**'
       - 'tools/privileged_executor/module_operation.py'
       - 'tests/test_module_release.py'
+      - 'tests/test_module_release_ready_return.py'
+      - 'tests/test_module_install.py'
 
 permissions:
   contents: read

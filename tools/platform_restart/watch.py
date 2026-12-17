@@ -103,15 +103,36 @@ class LocalDocker(Docker):
         custody(self.cfg["dockerSocket"], stat.S_ISSOCK)
 
 
-def finished(receipt, plan, returned):
-    """READY, or the predecessor running again after a requested or automatic return."""
-    if not returned and receipt.get("status") == "READY":
-        return "FORWARD"
-    if ((receipt.get("status") == "ROLLED_BACK" if returned else
-         receipt.get("status") == "HELD" and receipt.get("rollback") == "ROLLED_BACK")
+# What the executor writes before its claim to stop the predecessor (stop-intent.json).
+BEFORE_STOP = {"plan.json", "baseline.private.json", "return-frame.json", "database.private.json"}
+
+
+def outcome(directory, plan):
+    """How a transaction ended, once its module lock is gone: the table of docs/OUF_PLATFORM_WATCH.md.
+
+    FORWARD: the successor is in service. RETURN: the predecessor is. NONE: the containers were never
+    touched. Everything else is OPEN. The second value is the receipt that proves it.
+    """
+    # An unfinished write leaves its temporary name, and no effect ever follows it.
+    names = {path.name for path in directory.iterdir() if not path.name.startswith("tmp")}
+    returned = "return-intent.json" in names
+    terminal = directory / ("return-receipt.json" if returned else "receipt.json")
+    receipt = identity.read(terminal) if terminal.name in names else {}
+    status = receipt.get("status")
+    require(not receipt or receipt.get("planSha256") == directory.name, "MODULE_RECEIPT_DRIFT")
+    if plan and plan["operation"] == "module-install":
+        # It creates the first container, without a predecessor: never a proof, at most an obstacle.
+        clean = status == "READY" and not names & {"park-intent.json", "failure.json"}
+        return ("NONE" if clean or names == {"plan.json"} else "OPEN"), terminal
+    if not names or status == "HELD" and "rollback" not in receipt and names <= BEFORE_STOP | {"receipt.json"}:
+        return "NONE", terminal
+    if plan and not returned and status == "READY":
+        return "FORWARD", terminal
+    if (plan and (status == "ROLLED_BACK" if returned else
+                  status == "HELD" and receipt.get("rollback") == "ROLLED_BACK")
             and receipt.get("predecessorReadiness") == "UP" and receipt.get("restoredCid") == plan["oldCid"]):
-        return "RETURN"
-    return None
+        return "RETURN", terminal
+    return "OPEN", terminal
 
 
 def current(state, journal, module):
@@ -123,55 +144,65 @@ def current(state, journal, module):
     """
     if os.path.lexists(journal / (module + ".lock")):
         raise identity.OpenTransaction("module-lock")
-    forward, returns = {}, {}
+    found = {"FORWARD": {}, "RETURN": {}, "NONE": {}, "OPEN": {}}
     for directory in journal.iterdir():
         if not HEX.fullmatch(directory.name):
             continue
-        if not (directory / "plan.json").is_file():
-            raise identity.OpenTransaction("unpublished-plan")
-        plan = identity.read(directory / "plan.json")
-        if plan["module"] != module:
-            continue
-        require(identity.digest(plan) == directory.name and plan["operation"] == "module-release",
-                "MODULE_RECEIPT_DRIFT")
-        returned = os.path.lexists(directory / "return-intent.json")
-        terminal = directory / ("return-receipt.json" if returned else "receipt.json")
-        receipt = identity.read(terminal) if terminal.is_file() else {}
-        outcome = finished(receipt, plan, returned)
-        if outcome is None:
-            raise identity.OpenTransaction(terminal.name)
-        require(receipt["planSha256"] == directory.name, "MODULE_RECEIPT_DRIFT")
-        (forward if outcome == "FORWARD" else returns)[directory.name] = (plan, terminal, receipt)
-    require(forward or returns, "MODULE_RELEASE_HISTORY_UNPROVEN")
+        plan = identity.read(directory / "plan.json") if (directory / "plan.json").is_file() else None
+        if plan:
+            if plan["module"] != module:
+                continue
+            require(identity.digest(plan) == directory.name
+                    and plan["operation"] in ("module-release", "module-install"), "MODULE_RECEIPT_DRIFT")
+        kind, terminal = outcome(directory, plan)
+        if kind == "OPEN" and plan is None:
+            raise identity.OpenTransaction("unpublished-plan")  # Of an unknown module.
+        found[kind][directory.name] = (plan, terminal)
+    forward, returns, unfinished = found["FORWARD"], found["RETURN"], found["OPEN"]
     pointer = state / ("module-" + module + ".ready")
     if os.path.lexists(pointer):
         source = identity.read_head(pointer)["planSha256"]
+        if source in unfinished:
+            raise identity.OpenTransaction(unfinished[source][1].name)
         require(source in forward or source in returns, "MODULE_RELEASE_HEAD_DRIFT")
         if source in forward:
-            plan, terminal, receipt = forward[source]
+            plan, terminal = forward[source]
+            receipt = identity.read(terminal)
             identity.ready_head(state, module, source, plan, receipt)
             cid, image = receipt["successorCid"], plan["ci"]["imageId"]
         else:
-            plan, terminal, _ = returns[source]
+            plan, terminal = returns[source]
             cid, image = plan["oldCid"], plan["oldImage"]
         # Earlier releases can be returned too, one after the other.
-        created = {}
-        for plan, proof, _ in returns.values():
-            if (proof.parent / "created.json").is_file():
-                created[identity.read(proof.parent / "created.json")["cid"]] = (plan, proof)
+        created = {successor(proof): (plan, proof) for plan, proof in returns.values()}
         while cid in created:
             plan, terminal = created.pop(cid)
             cid, image = plan["oldCid"], plan["oldImage"]
     else:
         # No release has ever been published: every return leads to the same original container.
+        for _, proof in unfinished.values():
+            raise identity.OpenTransaction(proof.name)
         if forward:
             raise identity.OpenTransaction("ready-pointer")
-        require(len({plan["oldCid"] for plan, _, _ in returns.values()}) == 1, "MODULE_RETURN_ORDER_UNPROVEN")
-        plan, terminal, _ = next(iter(returns.values()))
+        require(returns, "MODULE_RELEASE_HISTORY_UNPROVEN")
+        require(len({plan["oldCid"] for plan, _ in returns.values()}) == 1, "MODULE_RETURN_ORDER_UNPROVEN")
+        plan, terminal = next(iter(returns.values()))
         cid, image = plan["oldCid"], plan["oldImage"]
-    if any(plan["oldCid"] == cid for plan, _, _ in forward.values()):
+    if any(plan["oldCid"] == cid for plan, _ in forward.values()):
         raise identity.OpenTransaction("ready-pointer")  # Completed, but not yet published.
+    # A release starts from the container in service. An unfinished one that started from another
+    # container is therefore older than this outcome, unless it created the container itself.
+    for plan, proof in unfinished.values():
+        made = successor(proof)
+        if cid in (plan.get("oldCid"), made) or made is None and plan["operation"] == "module-install":
+            raise identity.OpenTransaction(proof.name)
     return cid, image, terminal
+
+
+def successor(proof):
+    """The container created by a transaction, if any."""
+    path = proof.parent / "created.json"
+    return identity.read(path)["cid"] if path.is_file() else None
 
 
 def concluded(binding, name, cid, docker):
