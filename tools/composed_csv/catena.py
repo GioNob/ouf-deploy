@@ -29,7 +29,7 @@ OPZIONI = ("banco.opzioni",  # letta da Passo.opzioni: accende le stesse funzion
            "ouf.onboarding.row-model.csv-column-access-v1", "ouf.onboarding.row-model.csv-local-key-enabled",
            "ouf.semantic.row-model.csv-local-key-enabled", "ouf.ingestion.mapping-bundle.csv-local-key-enabled",
            "ouf.udp.deferred-visibility.csv-local-key-enabled")
-CASI = ("mcp", "semplice", "celle", "fine-riga", "emoji", "tipi", "nodo", "italiano")
+CASI = ("mcp", "semplice", "celle", "fine-riga", "emoji", "tipi", "nodo", "nodi", "italiano")
 
 
 def _docker(*argomenti, **opzioni):
@@ -200,6 +200,9 @@ def prova(banco: Banco, csv130: Path | None = None) -> int:
         c.go("analysis", "TestCatenaAccesso", "accesso_test.go", "proposta_test.go")
         c.ricevute()
         c.java("onboarding", "onboarding.application.CatenaCandidato")
+        c.java("onboarding", "onboarding.application.CatenaNodi", "bozza")
+        c.java("semantic", "semantic.application.CatenaVerifica", "nodi")
+        c.java("onboarding", "onboarding.application.CatenaNodi", "candidato")
         for modulo, pacchetto in (("onboarding", "onboarding.application"), ("ingestion", "ingestion"), ("udp", "udp")):
             c.java(modulo, f"{pacchetto}.CatenaCodici")
         c.java("ingestion", "ingestion.CatenaLotto", *CASI)
@@ -211,6 +214,7 @@ def prova(banco: Banco, csv130: Path | None = None) -> int:
         c.lettura("mcp")
         c.lettura("tipi")
         c.lettura("nodo")
+        c.lettura("nodi")
         c.lettura("italiano")
         c.go("kernel", "TestCatenaRicevuta", "ricevuta_test.go")
         if csv130:

@@ -13,9 +13,9 @@ import java.util.*;
 public class CatenaVerifica {
   public static void main(String[] a) throws Exception {
     if(a[0].equals("termini")) { termini(); return; }
-    boolean locale=a[0].equals("locale");
-    String nota=locale?" (chiave locale)":"";
-    var bozza=Path.of(locale?"/scambio/bozza-locale.json":"/scambio/bozza-aperta.json");
+    boolean locale=a[0].equals("locale"),nodi=a[0].equals("nodi");
+    String nota=locale?" (chiave locale)":nodi?" (due nodi senza chiave)":"";
+    var bozza=Path.of("/scambio/bozza-"+(locale||nodi?a[0]:"aperta")+".json");
     if(!Files.exists(bozza)) return;
     var rilascio=rilascio();
     var manifest=read(rilascio.manifest());
@@ -45,7 +45,7 @@ public class CatenaVerifica {
       var out=JSON.createObjectNode();
       out.set("model",modello);
       out.set("manifest",manifest);
-      Files.writeString(Path.of(locale?"/scambio/verifica-locale.json":"/scambio/verifica.json"),canonical(out));
+      Files.writeString(Path.of("/scambio/verifica"+(locale||nodi?"-"+a[0]:"")+".json"),canonical(out));
       vero("PASS".equals(esito.result().status().toString()),esito.result().rules().stream()
           .filter(r->!"PASS".equals(r.status().toString())).toList().toString());
     });

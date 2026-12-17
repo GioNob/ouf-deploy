@@ -159,7 +159,7 @@ public class CatenaCandidato {
     foglia.putArray("dependsOn").add(campi[2]);
   }
 
-  private static void scrivi(String caso,ObjectNode v,String csv) throws Exception {
+  static void scrivi(String caso,ObjectNode v,String csv) throws Exception {
     Files.writeString(Path.of("/scambio/caso-"+caso+".json"),canonical(v.put("csv",csv)));
   }
 }

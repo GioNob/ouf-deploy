@@ -49,6 +49,9 @@ public class CatenaLettura {
           "tono=urn:fixture:toni:rosso","voce=X","lon=13.8","unito=Riva / Ombra"),
       attesa("sigla=M03"));
 
+  /** Due nodi senza chiave: sulla riga resta solo la sua identità, il resto sta sugli oggetti collegati. */
+  private static final List<Map<String,String>> NODI=List.of(attesa("sigla=M01"),attesa("sigla=M02"),attesa("sigla=M03"));
+
   private static Map<String,String> attesa(String... valori) {
     var riga=new TreeMap<String,String>();
     for(String v:valori) riga.put("urn:fixture:prisma:"+v.substring(0,v.indexOf('=')),v.substring(v.indexOf('=')+1));
@@ -156,7 +159,7 @@ public class CatenaLettura {
     prova("ogni oggetto pubblicato da UDP corrisponde a una riga intera del CSV",()->{
       var attese=new ArrayList<Map<String,String>>();
       if(v.has("letture")) for(var riga:v.get("letture")) attese.add(JSON.convertValue(riga,new com.fasterxml.jackson.core.type.TypeReference<TreeMap<String,String>>(){}));
-      else if(!caso.equals("mcp")) attese.addAll(caso.equals("italiano")?ITALIANO:TIPI);
+      else if(!caso.equals("mcp")) attese.addAll(caso.equals("italiano")?ITALIANO:caso.equals("nodi")?NODI:TIPI);
       else for(var k:d.get("chiavi")) {
         var riga=new TreeMap<String,String>();
         for(var foglia:mapping.get("include")) {
@@ -177,12 +180,37 @@ public class CatenaLettura {
       }
       vero(attese.isEmpty(),"righe non pubblicate: "+attese);
     });
+    if(caso.equals("nodi")) collegati(lettura,str(mapping.get("roots"),"record"),str(scope,"bundleRef"),tenant,persona);
     var file=Path.of("/scambio/selettore.json");
     if(!caso.equals("mcp") || !Files.exists(file)) return;
     prova("UDP risponde alla lettura chiesta da MCP",()->{
       var selettore=decode(Files.readAllBytes(file));
       vero(Boolean.TRUE.equals(ReflectionTestUtils.invokeMethod(ServingApi.class,"csvSelector",selettore)),"forma rifiutata "+selettore);
       Files.writeString(Path.of("/scambio/ricevuta.json"),JSON.valueToTree(lettura.csvReceipt(selettore,persona)).toString());
+    });
+  }
+
+  /** Che cosa si raggiunge partendo dalla riga: nessun oggetto unito per valori uguali, e relazioni visibili solo con il loro permesso. */
+  private void collegati(LotServing lettura,String tipo,String pubblicazione,String tenant,ServingAuthorizationContext persona) {
+    var conRelazioni=new ServingAuthorizationContext("HUMAN","persona",tenant,
+        Set.of("urban.object.read","urban.object.search","urban.relationship.read"),Set.of("OPEN","RESTRICTED"),"decisione","richiesta");
+    var righe=lettura.search(tipo,null,100,pubblicazione,persona);
+    for(String classe:List.of("Punto","Ente")) prova("ogni riga ha il proprio "+classe+", anche con valori ripetuti",()->{
+      var trovati=lettura.search("urn:fixture:prisma:"+classe,null,100,pubblicazione,persona);
+      var corpi=new ArrayList<String>();
+      for(var o:trovati) corpi.add(String.valueOf(lettura.project(o,"urban.object.read",persona).get("properties")));
+      int attesi=classe.equals("Punto")?3:2;
+      vero(trovati.size()==attesi,"trovati "+trovati.size()+" "+corpi);
+    });
+    prova("con il permesso sulle relazioni, dalla riga si raggiungono i suoi oggetti collegati",()->{
+      for(var riga:righe) {
+        var pagina=lettura.relationships(riga,false,null,10,conRelazioni);
+        boolean senzaEnte=String.valueOf(lettura.project(riga,"urban.object.read",persona).get("properties")).contains("M03");
+        vero(pagina.items().size()==(senzaEnte?1:2),"relazioni visibili: "+pagina.items().size());
+      }
+    });
+    prova("con le sole colonne aperte il collegamento resta riservato (voce 102)",()->{
+      for(var riga:righe) vero(lettura.relationships(riga,false,null,10,persona).items().isEmpty(),"collegamento visibile");
     });
   }
 
