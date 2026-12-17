@@ -878,7 +878,7 @@ class ReleaseJournal:
             profile["receiptSigning"] = dict(publicKey=signer["publicKey"], privateKey=str(root / "fixture-key"))
         store_json(root / "profile.json", {"modules": {"example": profile}})
         plan = dict(module="example", operation="module-release", oldCid=old["Id"], oldImage=old["Image"],
-                    oldFrameSha256=identity.snapshot(old), ci=dict(imageId=create_request["Image"]),
+                    oldFrameSha256=identity.frame.snapshot(old), ci=dict(imageId=create_request["Image"]),
                     requestSha256=identity.digest(create_request))
         if candidate:
             plan["candidateReview"] = dict(predecessorCmdSha256=identity.digest(old["Config"]["Cmd"]),
@@ -901,7 +901,7 @@ class ReleaseJournal:
     def publish_ready(self, new):
         run = self.state / "1"
         terminal = dict(operation="module-release", readiness="UP", status="READY", planSha256=self.source,
-                        successorCid=new["Id"], predecessorCid=self.old["Id"], successorFrameSha256=identity.snapshot(new))
+                        successorCid=new["Id"], predecessorCid=self.old["Id"], successorFrameSha256=identity.frame.snapshot(new))
         store_json(self.tx / "receipt.json", terminal)
         store_json(run / "apply.result", terminal)
         store_json(self.state / "module-example.ready", dict(run=run.name, phase="apply", planSha256=self.source))

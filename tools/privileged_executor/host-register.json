@@ -607,9 +607,7 @@
           "paths"
         ],
         "unitPatterns": [
-          "ouf-platform-start.service",
-          "ouf-platform-watch.service",
-          "ouf-platform-watch.timer"
+          "ouf-platform-start.service", "ouf-platform-watch.service", "ouf-platform-watch.timer"
         ],
         "profileSchemas": [
           "platform-restart-profile-v1.schema.json"
