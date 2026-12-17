@@ -29,7 +29,7 @@ esac
 
 # Claude fills C and the input hashes after review and commit (D-001).
 # Every input is pinned; gzip output depends on zlib, so the capsule bytes are not.
-C=0000000000000000000000000000000000000000
+C=2676e98c9a0d6afd9699036f6fedf2ccc2d1b22f
 B=ee32ab6c56c04e378454ded1dec652320a632c5516dd9df92f9a7faa533a60ae
 [[ "$C" =~ ^[0-9a-f]{40}$ && "$C" != 0000000000000000000000000000000000000000 ]] \
   || { echo 'runbook non ancora fissato a un commit' >&2; exit 2; }
