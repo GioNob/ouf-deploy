@@ -1,16 +1,18 @@
 """Root-custodied single ledger, atomic CAS and a separate lifetime flock.
 
-No initialization, counters reset, source installation or native request API.
-The installer must provision state.json and both lock files exactly once.
+No source installation or native request API. The installer provisions
+state.json and both lock files; wrong ownership, mode or ancestry is refused.
+Damaged CONTENT is set aside by rebuild(), so it never stops the owner forever.
 """
 from contextlib import contextmanager
 import fcntl
 import json
 import os
+import re
 from pathlib import Path
 import stat
 import uuid
-from .core import require, encoded
+from .core import require, encoded, LedgerUnusable, LEDGER_SCHEMA, LEGACY_SCHEMA
 
 
 def identity(s): return (s.st_dev, s.st_ino, s.st_uid, s.st_gid, s.st_mode)
@@ -73,6 +75,9 @@ class Store:
         require(self.invocation_fd is None,'NESTED_OPERATIONAL_OWNER_INVOCATION')
         with self.lock('invocation.lock') as fd:
             self.invocation_fd=fd;self.invocation_pid=os.getpid()
+            # Only a killed owner leaves these, and no other owner is running now.
+            for name in os.listdir(self.fd):
+                if re.fullmatch('[.]state-[0-9a-f]{32}',name):os.unlink(name,dir_fd=self.fd)
             try:yield self
             finally:self.invocation_fd=None;self.invocation_pid=None
 
@@ -84,9 +89,11 @@ class Store:
                 'OPERATIONAL_INVOCATION_LOCK_CHANGED')
 
     def read(self):
-        self.check();fd=self.open_file('state.json',os.O_RDONLY)
+        self.check()
+        try:fd=self.open_file('state.json',os.O_RDONLY)
+        except FileNotFoundError:raise LedgerUnusable('OPERATIONAL_LEDGER_MISSING') from None
         try:
-            before=os.fstat(fd);require(0<before.st_size<=65536,'BOUNDED_OPERATIONAL_LEDGER_REQUIRED')
+            before=os.fstat(fd);require(0<before.st_size<=65536,'BOUNDED_OPERATIONAL_LEDGER_REQUIRED',LedgerUnusable)
             chunks=[];count=0
             while count<before.st_size:
                 part=os.read(fd,min(65536,before.st_size-count));require(bool(part),'COMPLETE_OPERATIONAL_LEDGER_REQUIRED')
@@ -95,8 +102,10 @@ class Store:
             require(file_identity(before)==file_identity(os.fstat(fd))
                     ==file_identity(os.stat('state.json',dir_fd=self.fd,follow_symlinks=False)),
                     'OPERATIONAL_LEDGER_CHANGED_DURING_READ')
-            value=json.loads(raw)
-            require(type(value) is dict and encoded(value)==raw,'CANONICAL_OPERATIONAL_LEDGER_REQUIRED')
+            try:
+                value=json.loads(raw);canonical=type(value) is dict and encoded(value)==raw
+            except (ValueError,RecursionError):canonical=False
+            require(canonical,'CANONICAL_OPERATIONAL_LEDGER_REQUIRED',LedgerUnusable)
             return value
         finally:os.close(fd)
 
@@ -106,19 +115,31 @@ class Store:
                 and following['version']==previous['version']+1
                 and following['cumulativeAttempts']>=previous['cumulativeAttempts']
                 and following['attempts']>=previous['attempts']
-                and all(following[k]==previous[k] for k in('schema','installationHash','policyHash','predecessorInputsHash','priorControlledAttempts')),
+                and following.get('schema')==LEDGER_SCHEMA and previous.get('schema') in(LEDGER_SCHEMA,LEGACY_SCHEMA)
+                and all(following[k]==previous[k] for k in('installationHash','policyHash','predecessorInputsHash','priorControlledAttempts')),
                 'OPERATIONAL_CAS_CANNOT_RESET_HISTORY')
-        raw=encoded(following);require(0<len(raw)<=65536,'BOUNDED_OPERATIONAL_LEDGER_WRITE_REQUIRED')
         with self.lock('cas.lock'):
             require(self.read()==previous,'OPERATIONAL_CAS_CONFLICT')
-            name='.state-'+uuid.uuid4().hex
-            fd=os.open(name,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600,dir_fd=self.fd)
-            try:
-                with os.fdopen(os.dup(fd),'wb') as stream:stream.write(raw);stream.flush();os.fsync(stream.fileno())
-                self.check();require(self.read()==previous,'OPERATIONAL_LEDGER_CHANGED_BEFORE_REPLACE')
-                os.replace(name,'state.json',src_dir_fd=self.fd,dst_dir_fd=self.fd);os.fsync(self.fd)
-                require(self.read()==following,'OPERATIONAL_CAS_READBACK_UNCONFIRMED')
-            finally:
-                os.close(fd)
-                try:os.unlink(name,dir_fd=self.fd)
-                except FileNotFoundError:pass
+            self.replace(following,lambda:require(self.read()==previous,'OPERATIONAL_LEDGER_CHANGED_BEFORE_REPLACE'))
+
+    def rebuild(self,value):
+        """Set damaged content aside (last copy kept as evidence) and start a new ledger."""
+        self.assert_invocation()
+        with self.lock('cas.lock'):
+            try:os.replace('state.json','state-damaged.json',src_dir_fd=self.fd,dst_dir_fd=self.fd)
+            except FileNotFoundError:pass
+            self.replace(value,lambda:None)
+
+    def replace(self,value,before):
+        raw=encoded(value);require(0<len(raw)<=65536,'BOUNDED_OPERATIONAL_LEDGER_WRITE_REQUIRED')
+        name='.state-'+uuid.uuid4().hex
+        fd=os.open(name,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600,dir_fd=self.fd)
+        try:
+            with os.fdopen(os.dup(fd),'wb') as stream:stream.write(raw);stream.flush();os.fsync(stream.fileno())
+            self.check();before()
+            os.replace(name,'state.json',src_dir_fd=self.fd,dst_dir_fd=self.fd);os.fsync(self.fd)
+            require(self.read()==value,'OPERATIONAL_CAS_READBACK_UNCONFIRMED')
+        finally:
+            os.close(fd)
+            try:os.unlink(name,dir_fd=self.fd)
+            except FileNotFoundError:pass

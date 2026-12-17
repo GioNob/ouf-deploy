@@ -10,7 +10,9 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import stat
+import subprocess
 import sys
 from .core import require, encoded, digest
 from .store import identity, file_identity
@@ -57,6 +59,39 @@ def private_json(path, expected=None):
     return value
 
 
+def system_program(path):
+    """A program of the operating system as it is NOW: root's, writable by root only.
+
+    Its hash is an observation, never a pin. Whoever can replace it is already
+    root, and a normal security update must not stop the owner (D-155).
+    """
+    raw=protected_file(path,67108864,modes=(0o755,0o555))
+    return {'path':str(path),'sha256':hashlib.sha256(raw).hexdigest()}
+
+
+def authenticator(verification, signature_directory):
+    """The unchanged sealed verifier, bound to the OpenSSL observed now.
+
+    It still refuses a program that changes while in use: an update during the
+    life of the process ends it, and the next start observes the new program.
+    """
+    from tools.semantic_provider_deployment_authentication import DetachedAuthenticator
+    program=system_program(verification['openssl']['path'])
+    result=subprocess.run([program['path'],'version'],stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,timeout=5,env={'PATH':'/usr/bin:/bin','LC_ALL':'C','OPENSSL_CONF':'/dev/null'})
+    version=re.match(rb'OpenSSL ([0-9]+[.][0-9]+[.][0-9]+[a-z]?)\b',result.stdout)
+    require(result.returncode==0 and version is not None,'SYSTEM_OPENSSL_VERSION_UNPROVEN')
+    return DetachedAuthenticator(verification['trustPolicy'],str(signature_directory),
+                                 dict(program,version=version.group(1).decode('ascii')))
+
+
+def lock_custody(info):
+    """The common lock is recognized by its path and custody. Device, inode and
+    times may change across a reboot or a restore: they bind one process only."""
+    require(stat.S_ISREG(info.st_mode) and info.st_uid==info.st_gid==0 and info.st_nlink==1
+            and stat.S_IMODE(info.st_mode)==0o600,'CURRENT_LOGICAL_OWNER_COMMON_LOCK_REQUIRED')
+
+
 class InstalledGuard:
     """The process manager pins configurationHash in its protected command line.
 
@@ -73,13 +108,12 @@ class InstalledGuard:
                          'priorControlledAttempts','predecessorInputsHash','fenceBinding','commonLockIdentity','verification','tlsCa','serviceUnitPath','hostBootIdPath'}
                 and c['schema']=='ouf.registry-operational-token-configuration.v1'
                 and c['priorControlledAttempts']==321, 'EXACT_INSTALLED_OPERATIONAL_CONFIGURATION_REQUIRED')
-        self.fd=None;self.pid=None;self.prior=None
-        from tools.semantic_provider_deployment_authentication import DetachedAuthenticator
+        self.fd=None;self.pid=None;self.prior=None;self.output=None
         v=c['verification']
         require(type(v) is dict and set(v)=={'trustPolicy','openssl','context','mandateLedgerRoot'}
                 and type(v['mandateLedgerRoot']) is str and v['mandateLedgerRoot'].startswith('/'),
                 'PUBLIC_INSTALLATION_VERIFICATION_PROFILE_REQUIRED')
-        self.verifier=DetachedAuthenticator(v['trustPolicy'],str(self.path.parent/'receipt-signatures'),v['openssl'])
+        self.verifier=authenticator(v,self.path.parent/'receipt-signatures')
         self.metadata_guard()
 
     def metadata_guard(self):
@@ -121,28 +155,39 @@ class InstalledGuard:
         for source in c['sources']:
             require(type(source) is dict and set(source)=={'path','sha256','maximumBytes'},'EXACT_OPERATIONAL_SOURCE_BINDING_REQUIRED')
             require(type(source['maximumBytes']) is int and 1<=source['maximumBytes']<=67108864,'BOUNDED_OPERATIONAL_SOURCE_REQUIRED')
-            protected_file(source['path'],source['maximumBytes'],expected=source['sha256'],modes=(0o400,0o600,0o644,0o755))
+            own=Path(c['destinations']['installationRoot']) in Path(source['path']).parents
+            # Our files are pinned; system programs only have to be root's.
+            if own:protected_file(source['path'],source['maximumBytes'],expected=source['sha256'],modes=(0o400,0o600,0o644,0o755))
+            else:protected_file(source['path'],source['maximumBytes'],modes=(0o755,0o555))
         owner=c['ownerInputs'];credential=Path(owner['credentialPath'])
         from tools.semantic_policy_token_owner.producer import protected_directory
         with protected_directory(credential.parent) as parent:
             info=os.stat(credential.name,dir_fd=parent,follow_symlinks=False)
-            observed=[info.st_dev,info.st_ino,info.st_uid,info.st_gid,info.st_mode,info.st_nlink,info.st_size,info.st_mtime_ns,info.st_ctime_ns]
-            require(observed==owner['credentialMetadata'] and info.st_uid==info.st_gid==0
+            # A rotated credential is another file in the same root-only place;
+            # it is read again at every attempt. Only its custody is required.
+            require(info.st_uid==info.st_gid==0 and info.st_nlink==1
                     and stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode)==0o400,
                     'EXISTING_SERVICE_CREDENTIAL_CUSTODY_CHANGED')
         binding=owner['binding']
         with protected_directory(binding['output_directory'],gid=binding['output_gid'],mode=0o750) as directory:
             s=os.fstat(directory)
-            require(owner['outputDirectoryIdentity']=={'device':s.st_dev,'inode':s.st_ino},'OPERATIONAL_TOKEN_OUTPUT_DIRECTORY_CHANGED')
+            # Path without links, owner, group and mode are checked just above.
+            # Device and inode are observed at start and held for this process:
+            # the installed numbers (outputDirectoryIdentity) are history, they
+            # are not stable across reboots.
+            observed=(s.st_dev,s.st_ino)
+            require(self.output in(None,observed),'OPERATIONAL_TOKEN_OUTPUT_DIRECTORY_CHANGED')
+            self.output=observed
 
     @contextmanager
     def invocation(self):
         require(self.fd is None,'NESTED_OPERATIONAL_COMMON_FENCE')
-        self.metadata_guard();path=self.configuration['destinations']['commonInvocationLock']
-        fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+        from .installation import directory
+        self.metadata_guard();path=Path(self.configuration['destinations']['commonInvocationLock'])
+        with directory(path.parent) as parent:
+            fd=os.open(path.name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=parent)
         try:
-            require(list(file_identity(os.fstat(fd)))==self.configuration['commonLockIdentity'],
-                    'CURRENT_LOGICAL_OWNER_COMMON_LOCK_REQUIRED')
+            lock_custody(os.fstat(fd))
             try:fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
             except BlockingIOError:require(False,'ANOTHER_LOGICAL_TOKEN_OWNER_IS_RUNNING')
             self.fd,self.pid=fd,os.getpid()

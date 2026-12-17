@@ -17,17 +17,18 @@ class Boundary(unittest.TestCase):
         output=io.StringIO()
         with patch.object(entry,'main',side_effect=OSError('DISPOSABLE_SECRET https://fixture.invalid')):
             with contextlib.redirect_stdout(output):result=entry.execute([])
-        self.assertEqual(result,2);self.assertNotIn('DISPOSABLE_SECRET',output.getvalue())
+        self.assertEqual(result,75);self.assertNotIn('DISPOSABLE_SECRET',output.getvalue())
         self.assertNotIn('fixture.invalid',output.getvalue())
-        self.assertEqual(json.loads(output.getvalue())['status'],'STOP_RECONCILE')
+        value=json.loads(output.getvalue())
+        self.assertEqual((value['state'],value['tokenUsable'],value['automaticRestart']),('TEMPORARY_WAIT',None,True))
 
-    def test_owned_reason_is_fixed_code_without_false_success_or_replay_claim(self):
+    def test_owned_reason_is_a_fixed_code_and_the_manager_tries_again(self):
         output=io.StringIO()
         with patch.object(entry,'main',side_effect=Denied('OPERATIONAL_OWNER_FENCE_CHANGED')):
-            with contextlib.redirect_stdout(output):self.assertEqual(entry.execute([]),2)
+            with contextlib.redirect_stdout(output):self.assertEqual(entry.execute([]),75)
         value=json.loads(output.getvalue())
-        self.assertEqual(value['reasonCode'],'OPERATIONAL_OWNER_FENCE_CHANGED')
-        self.assertTrue(value['outcomeRequiresReconciliation']);self.assertFalse(value['automaticReplayAllowed'])
+        self.assertEqual((value['state'],value['reason']),('CONFIGURATION_INVALID','OPERATIONAL_OWNER_FENCE_CHANGED'))
+        self.assertFalse(value['processLive'])
 
 
 if __name__=='__main__':unittest.main()

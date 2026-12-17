@@ -117,11 +117,11 @@ def service_unit(c, configuration_hash, python, capsule):
     readonly.update(('/etc/passwd','/etc/group','/etc/nsswitch.conf','/etc/ld.so.cache'))
     lines=['[Unit]','Description=OUF Registry existing IAM credential renewal',
         'After=network-online.target','Wants=network-online.target',
-        'StartLimitIntervalSec=300','StartLimitBurst=3','', '[Service]',
+        'StartLimitIntervalSec=0','', '[Service]',
         'Type=simple','RootDirectory='+install+'/sandbox','User=root','Group=root',
         'ExecStart=:'+unit_word(python)+' -I -B -S '+unit_word(capsule)+' worker --configuration '+install+
         '/configuration.json --configuration-sha256 '+configuration_hash,
-        'Restart=on-failure','RestartSec=15','TimeoutStopSec=35','KillMode=control-group',
+        'Restart=always','RestartSec=15','TimeoutStopSec=35','KillMode=control-group',
         'UMask=0077','NoNewPrivileges=yes','CapabilityBoundingSet=CAP_CHOWN',
         'ProtectSystem=strict','ProtectHome=yes','PrivateTmp=yes','PrivateDevices=yes',
         'ProtectKernelTunables=yes','ProtectKernelModules=yes','ProtectKernelLogs=yes',
@@ -227,7 +227,7 @@ class SignedInstallation:
             'FRESH_EXACT_FINITE_OPERATIONAL_INSTALLATION_MANDATE_REQUIRED')
         ctx=self.review['verification']['context']
         require(self.verifier.policy_binding==self.review['verification']['trustPolicy']
-                and self.verifier.openssl_binding==self.review['verification']['openssl'],
+                and self.verifier.openssl_binding['path']==self.review['verification']['openssl']['path'],
                 'REVIEWED_OPERATIONAL_INSTALLATION_VERIFIER_REQUIRED')
         for role,issuer in (('DEPLOYMENT_INTENT','intentIssuerRef'),('FINAL_DEPLOYMENT_APPROVAL','approvalIssuerRef')):
             require(self.verifier(self.raw,role,ctx[issuer],ctx['installationRef'],ctx['entityRef']) is True,
@@ -518,12 +518,11 @@ def source_custody(review):
                 'SEALED_EXECUTED_OPERATIONAL_INSTALLATION_SOURCE_REQUIRED')
     require(str(Path(sys.executable).resolve(strict=True))==review['executables']['python']['path'],
             'REVIEWED_OPERATIONAL_INSTALLATION_INTERPRETER_REQUIRED')
+    # Both refuse anything not owned by root or writable by others. Their hashes
+    # are not compared: a system update between two actions is legitimate.
     for value in review['executables'].values():
-        require(executable(value['path'])=={k:value[k] for k in('path','sha256')},
-                'OPERATIONAL_INSTALLATION_EXECUTABLE_CHANGED')
-    library=stdlib_binding()
-    require(digest(library)==review['stdlibHash'] and len(library['fileHashes'])==review['stdlibFileCount'],
-            'OPERATIONAL_INSTALLATION_STDLIB_CHANGED')
+        require(executable(value['path'])['path']==value['path'],'OPERATIONAL_INSTALLATION_EXECUTABLE_CHANGED')
+    stdlib_binding()
     protected_file(review['capsuleSource']['path'],2097152,expected=review['capsuleSource']['sha256'],modes=(0o400,0o600))
 
 
@@ -552,11 +551,10 @@ def rebuild_review(review):
 
 
 def load_installation_authority(review, review_path):
-    from tools.semantic_provider_deployment_authentication import DetachedAuthenticator
-    root=Path(review_path).parent;v=review['verification']
-    verifier=DetachedAuthenticator(v['trustPolicy'],str(root/'authority'),v['openssl'])
+    from .guard import protected_file,authenticator
+    root=Path(review_path).parent
+    verifier=authenticator(review['verification'],root/'authority')
     raw=(root/'authority'/'authority.json')
-    from .guard import protected_file
     authority_raw=protected_file(raw,131072,modes=(0o600,))
     receipt=read_object(root/'authority'/'issued.json')
     human={'path':str(root/'authority'/'human.json'),'sha256':receipt['humanHash']}
@@ -626,7 +624,7 @@ def issue_installation(review, review_path):
 def operator(delivery, argv, capsule_path):
     import sys
     from .guard import protected_file
-    from .core import RenewalPolicy
+    from .core import RenewalPolicy,RECOVERY_DELAYS
     from .store import file_identity
     from tools.semantic_registry_recovery_execution.postboot_authority import authority_metadata
     from tools.semantic_policy_token_owner.iam_governance_intake import executable
@@ -646,7 +644,7 @@ def operator(delivery, argv, capsule_path):
         for mode in('issue','install','start'):
             result=operator(delivery,[mode,path,sha],capsule_path)
             print(encoded(result).decode(),flush=True)
-        require(result['workerState']=='ACTIVE' and result['publications']>=1
+        require(result['workerState']=='OPERATIONAL' and result['publications']>=1
                 and result['managerActive'] and result['managerProcessRunning'],
                 'INITIAL_ACTUAL_OPERATIONAL_PUBLICATION_AND_PROCESS_REQUIRED')
         return dict(result,status='NORMAL_RENEWAL_RUNNING_ORIGINAL_APPLICATION_GET_UNPROVEN')
@@ -675,12 +673,12 @@ def operator(delivery, argv, capsule_path):
                 review=make_review(inputs,binding,delivery['sourceManifest'],{'path':str(root/'capsule.py'),'sha256':cap_sha},
                     {'path':str(root/'iam-ca.pem'),'sha256':hashlib.sha256(ca).hexdigest()},parent=parent,
                     unit_parent='/etc/systemd/system',common_identity=common_id,authority_inputs=programs,
-                    policy=RenewalPolicy(60,120,15,60,3,15,(5,15,60,300)))
+                    policy=RenewalPolicy(60,120,15,120,len(RECOVERY_DELAYS),15,RECOVERY_DELAYS))
                 key_isolation(review['configuration'],[value['path'] for value in profile['keyBindings'].values()])
                 source_custody(review);new_file(files,'review.json',encoded(review),0o600)
         return {'schema':REVIEW_SCHEMA,'status':'COMPLETE_NORMAL_RENEWAL_INSTALLATION_REVIEW_PREPARED',
             'complete':True,'privateReviewPath':str(root/'review.json'),'reviewHash':digest(review),
-            'priorControlledGrantAttempts':321,'maximumNewAttemptsPerHour':60,'oauthRequests':0,'engineGets':0,
+            'priorControlledGrantAttempts':321,'maximumNewAttemptsPerHour':120,'oauthRequests':0,'engineGets':0,
             'runtimeAuthorityIssued':False,'runtimeEffectsDispatched':0,'targetApplyAuthorized':False,'releaseAcceptance':False}
     require(len(argv)==3 and re.fullmatch('[a-f0-9]{64}',argv[2]),'EXACT_PRIVATE_OPERATIONAL_REVIEW_PATH_AND_HASH_REQUIRED')
     review=read_object(argv[1],expected=argv[2]);inputs=rebuild_review(review);source_custody(review)
@@ -726,7 +724,7 @@ def manage_installed(review, review_path, *, start):
     try:
         until=time.monotonic()+(review['maximumInitialPublicationWaitSeconds'] if start else 0)
         row=ledger.read()
-        while start and row['state'] not in('ACTIVE','BLOCKED','REVOKED') and time.monotonic()<until:
+        while start and row['state']!='OPERATIONAL' and time.monotonic()<until:
             time.sleep(0.5);row=ledger.read()
     finally:ledger.close()
     result=subprocess.run([program['path'],'show',unit,'--property=ActiveState,SubState,MainPID','--no-pager'],

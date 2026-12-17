@@ -1,70 +1,57 @@
-"""Foreground credential worker. A process manager owns restart/liveness only.
+"""Foreground credential worker.
 
-No container orchestration, Docker socket, endpoint discovery, startup signal,
-policy change, source activation or native recovery journal mutation.
+Whatever concerns the IAM is a state in the ledger and is waited for here, in a
+live process. Whatever concerns local custody (installation, fence, mandates,
+locks, files) ends the process: the manager starts it again after RestartSec,
+for as long as it takes, with a fresh view of the bound files. No container
+orchestration, Docker socket, endpoint discovery, policy change or activation.
 """
 import os
 from pathlib import Path
 import signal
-import socket
 import threading
 import time
-from .core import Worker, RenewalPolicy, require, encoded
+from .core import Worker, RenewalPolicy, require, encoded, public_status
 from .guard import InstalledGuard
 from .store import Store
 from .adapter import NativeAdapter
+
+STATUS_SECONDS=300
 
 
 def clocks(boot_id_path):
     return Path(boot_id_path).read_text().strip(),time.time(),time.monotonic()
 
 
-def notify(message):
-    # Only fixed process status is sent; no endpoint, credential or policy data.
-    target=os.environ.get('NOTIFY_SOCKET')
-    if not target:return
-    if target.startswith('@'):target='\0'+target[1:]
-    client=socket.socket(socket.AF_UNIX,socket.SOCK_DGRAM)
-    try:client.settimeout(1);client.connect(target);client.sendall(message.encode())
-    except OSError:pass
-    finally:client.close()
+class Reporter:
+    """One public line at every change, and at least every five minutes."""
+    def __init__(self,emit,monotonic=time.monotonic):
+        self.emit,self.monotonic,self.last,self.at=emit,monotonic,None,0
 
-
-def status(row):
-    return {'schema':'ouf.registry-operational-token-status.v1','state':row['state'],
-            'controlledCumulativeGrantAttempts':row['cumulativeAttempts'],
-            'newOperationalGrantAttempts':row['attempts'],'publications':row['publications'],
-            'processLive':True,'applicationReadinessProven':False,'runtimeAuthorityIssued':False}
+    def __call__(self,row,wall):
+        value=public_status(row,wall);key=(row['state'],row['reason'],row['version'],value['tokenUsable'])
+        if key==self.last and self.monotonic()-self.at<STATUS_SECONDS:return
+        self.emit(encoded(value).decode(),flush=True);self.last,self.at=key,self.monotonic()
 
 
 def run(configuration_path,configuration_hash,emit=print):
     require(os.geteuid()==os.getegid()==0,'ROOT_OPERATIONAL_OWNER_REQUIRED')
-    guard=InstalledGuard(configuration_path,configuration_hash)
-    c=guard.configuration;policy=dict(c['policy']);policy['failure_delays']=tuple(policy['failure_delays'])
-    clock=lambda:clocks(c['hostBootIdPath'])
-    policy=RenewalPolicy(**policy);store=Store(c['destinations']['ledgerRoot'])
-    stop=threading.Event();handlers={}
+    stop=threading.Event();handlers={};store=None
     for sig in(signal.SIGTERM,signal.SIGINT):handlers[sig]=signal.signal(sig,lambda *_:stop.set())
-    last=None
     try:
+        guard=InstalledGuard(configuration_path,configuration_hash)
+        c=guard.configuration;policy=dict(c['policy']);policy['failure_delays']=tuple(policy['failure_delays'])
+        clock=lambda:clocks(c['hostBootIdPath'])
+        policy=RenewalPolicy(**policy);store=Store(c['destinations']['ledgerRoot']);report=Reporter(emit)
         with guard.invocation(),store.invocation():
             adapter=NativeAdapter(guard,store,clock)
             worker=Worker(store,adapter,policy,configuration_hash,c['predecessorInputsHash'],guard.prior,clock)
-            worker.start();notify('READY=1\nSTATUS=Credential worker running; application health unproven')
+            worker.start()
             while not stop.is_set():
-                try:
-                    row=worker.step() if worker.started_here else worker.row()
-                    public=status(row)
-                    if public!=last:emit(encoded(public).decode(),flush=True);last=public
-                    notify('WATCHDOG=1\nSTATUS='+('Reconciliation required' if row['state'] in('BLOCKED','REVOKED') else 'Credential worker running'))
-                except Exception:
-                    # Unknown grant/publication outcome is already parked by
-                    # Worker. No new attempt can follow without reconciliation.
-                    notify('STOPPING=1\nSTATUS=Credential owner stopped; outcome retained')
-                    raise
-                stop.wait(5)
+                row=worker.step();report(row,time.time())
+                # Five seconds between custody checks; sooner only when an attempt is due.
+                stop.wait(min(5,max(0.2,row['nextMono']-time.monotonic())))
     finally:
-        # Stopping does not unlink a valid token or rewrite a cancelled native
-        # owner. A restart must obtain the same locks and readmit its own lease.
-        notify('STOPPING=1');store.close()
+        # Stopping never removes a valid token.
+        if store is not None:store.close()
         for sig,handler in handlers.items():signal.signal(sig,handler)
