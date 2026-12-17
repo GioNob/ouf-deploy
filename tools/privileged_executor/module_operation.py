@@ -409,17 +409,21 @@ class ModuleRelease(_ModuleRelease):
                                              approved_plan=plan, published_receipt=published_receipt)
 
 
+import os
+
 from module_release.contract import IMAGE, NAME, matches
 
 # A consumer sends or reads what only the new version of the owner accepts.
 RELEASE_AFTER = {"onboarding": "udp", "ingestion": "udp", "mcp": "semantic"}
 
 
-def check_release_order(profile, rt):
+def check_release_order(profile, rt, opened):
     """Hold a forward release until its reviewed prerequisite is really in service.
 
     The profile names container and image. An explicit empty list states that the
     prerequisite runs on another Docker host, which this executor cannot observe.
+    In service means also closed: a GATED candidate already has the new name and
+    image and is running, but its process has not started nor its schema migrated.
     """
     proof = profile.get("csvV2")
     needed = RELEASE_AFTER.get(profile.get("module"))
@@ -434,13 +438,30 @@ def check_release_order(profile, rt):
     need(len(set(modules)) == len(modules) and (not rows or not required or needed in modules), "RELEASE_ORDER_REQUIRED")
     for row in rows:
         doc = rt.inspect(row["container"], missing=True)
-        need(doc and doc["State"]["Running"] is True and doc["Image"] == row["imageId"], "RELEASE_ORDER/" + row["module"])
+        need(doc and doc["State"]["Running"] is True and doc["Image"] == row["imageId"]
+             and not opened(row["module"]), "RELEASE_ORDER/" + row["module"])
+
+
+# Semantic keeps these pointers in the common state root while a forward or a
+# return is open, a forward stopped at its gate included; closing retires them.
+SEMANTIC_OPEN = ("forward", "forward-stage", "return", "return-stage")
 
 
 _OrderedRelease = ModuleRelease
 
 
 class ModuleRelease(_OrderedRelease):
+    def __init__(self, cfg, root, req):
+        super().__init__(cfg, root, req)
+        self.modules, self.state = cfg["modules"], root
+
+    def opened(self, module):
+        if module == "semantic":
+            return any(os.path.lexists(self.state / name) for name in SEMANTIC_OPEN)
+        # Without the UDP policy its release cannot be observed: hold.
+        need(isinstance(self.modules.get("udp"), dict), "RELEASE_ORDER/udp")
+        return os.path.lexists(Path(self.modules["udp"]["journal"]) / "udp.lock")
+
     def execute_phase(self, review):
         # Never on a return or on the recovery of an interrupted release: the
         # predecessor may already be stopped and the module must be able to finish.
@@ -452,5 +473,5 @@ class ModuleRelease(_OrderedRelease):
             else:
                 starting = "sourcePlan" not in read(self.path / "plan").get("plan", {})
             if starting:
-                check_release_order(self.profile, self.runtime)
+                check_release_order(self.profile, self.runtime, self.opened)
         return super().execute_phase(review)

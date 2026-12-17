@@ -297,14 +297,14 @@ class ReleaseTest(unittest.TestCase):
         self.assertEqual(result, saved)
         return result
 
-    def governed_dispatch(self):
+    def governed_dispatch(self, **others):
         import mandate
         import module_operation
         import store
         dispatch = runpy.run_path(str(ROOT / "scripts/ouf-a2-executor"))["dispatch"]
         cfg = dict(repositoryId=10, environmentId=20, branch="protected", environment="test",
                    reviewerIds=[30], commit="a"*40, runner="fixture", runnerName="fixture-host",
-                   fingerprintKeyFile=self.p.get("fingerprintKeyFile"), modules={self.p["module"]: self.p})
+                   fingerprintKeyFile=self.p.get("fingerprintKeyFile"), modules={self.p["module"]: self.p, **others})
         req = dict(run="1", attempt="1", commit=cfg["commit"], operation="module-release",
                    module=self.p["module"], phase="plan")
         req["digest"] = mandate.intent(req)
@@ -371,11 +371,14 @@ class ReleaseTest(unittest.TestCase):
                                     State=dict(Running=True, Status="running"))
         return self.rt.docs["7"*64], dict(module=module, container=module + "-fixture", imageId=image)
 
+    def udp_policy(self):
+        return dict(journal=self.enterContext(tempfile.TemporaryDirectory()))
+
     def test_release_order_holds_before_any_effect(self):
         import mandate
         doc, row = self.prerequisite()
         self.p["releaseAfter"] = [row]
-        call, req = self.governed_dispatch()
+        call, req = self.governed_dispatch(udp=self.udp_policy())
 
         def restart(run):
             req["run"] = run
@@ -402,7 +405,7 @@ class ReleaseTest(unittest.TestCase):
         doc, row = self.prerequisite()
         self.p["releaseAfter"] = [row]
         self.p["migration"]["rollbackCompatible"] = True
-        call, req = self.governed_dispatch()
+        call, req = self.governed_dispatch(udp=self.udp_policy())
         planned = call(0)
         req.update(phase="apply", digest=planned["digest"])
         gated = call(1)
@@ -413,8 +416,57 @@ class ReleaseTest(unittest.TestCase):
         req["digest"] = mandate.intent(req)
         self.assertEqual(call(0)["sourcePlan"], planned["digest"])
 
+    def test_release_order_refuses_an_open_prerequisite_release(self):
+        import mandate
+        doc, row = self.prerequisite()
+        semantic = dict(row, module="semantic", container="semantic-fixture")
+        self.rt.docs["6"*64] = dict(doc, Id="6"*64, Name="/semantic-fixture")
+        self.p["releaseAfter"] = [row, semantic]
+        udp = self.udp_policy()
+        lock = Path(udp["journal"]) / "udp.lock"
+        call, req = self.governed_dispatch(udp=udp)
+
+        def restart(run):
+            req["run"] = run
+            req["digest"] = mandate.intent(req)
+
+        # GATED: new name and image, running, but the release is still open.
+        lock.mkdir()
+        with self.assertRaisesRegex(mandate.Held, "RELEASE_ORDER/udp"):
+            call(0)
+        lock.rmdir()
+        # A Semantic forward stopped at its gate, or a return in progress.
+        for pointer in ("forward", "forward-stage", "return", "return-stage"):
+            restart(str(int(req["run"]) + 1))
+            (self.root / pointer).write_text("{}")
+            with self.subTest(pointer=pointer), self.assertRaisesRegex(mandate.Held, "RELEASE_ORDER/semantic"):
+                call(0)
+            (self.root / pointer).unlink()
+        # Returned to the predecessor: the release is closed, the image is the old one.
+        restart(str(int(req["run"]) + 1))
+        (self.root / "last-closed").write_text("{}")
+        with patch.dict(self.rt.docs["6"*64], Image="sha256:" + "8"*64), \
+                self.assertRaisesRegex(mandate.Held, "RELEASE_ORDER/semantic"):
+            call(0)
+        self.assertEqual(self.rt.events, [])
+        # The UDP release is not observable without its policy: hold.
+        call, req = self.governed_dispatch()
+        restart("20")
+        with self.assertRaisesRegex(mandate.Held, "RELEASE_ORDER/udp"):
+            call(0)
+        call, req = self.governed_dispatch(udp=udp)
+        restart("21")
+        planned = call(0)
+        self.assertEqual(planned["status"], "PLANNED")
+        # Between the two approvals the prerequisite reopens a release.
+        req.update(phase="apply", digest=planned["digest"])
+        lock.mkdir()
+        with self.assertRaisesRegex(mandate.Held, "RELEASE_ORDER/udp"):
+            call(1)
+
     def test_csv_release_declares_its_order(self):
         import module_operation
+        opened = lambda module: False
         for module, required in (("onboarding", "udp"), ("ingestion", "udp"), ("mcp", "semantic")):
             self.rt.docs.pop("7"*64, None)
             _, row = self.prerequisite(required)
@@ -426,14 +478,17 @@ class ReleaseTest(unittest.TestCase):
                                       dict(releaseAfter=[row, row]), dict(releaseAfter=[dict(row, extra=1)]),
                                       dict(releaseAfter=[dict(row, imageId="latest")])):
                             with self.assertRaisesRegex(module_operation.Held, "RELEASE_ORDER_REQUIRED"):
-                                module_operation.check_release_order(dict(entry, **wrong), self.rt)
-                        module_operation.check_release_order(dict(entry, releaseAfter=[row]), self.rt)
+                                module_operation.check_release_order(dict(entry, **wrong), self.rt, opened)
+                        module_operation.check_release_order(dict(entry, releaseAfter=[row]), self.rt, opened)
+                        with self.assertRaisesRegex(module_operation.Held, "RELEASE_ORDER/" + required):
+                            module_operation.check_release_order(dict(entry, releaseAfter=[row]), self.rt,
+                                                                 lambda name: name == required)
                         # Declared on purpose: the prerequisite runs on another Docker host.
-                        module_operation.check_release_order(dict(entry, releaseAfter=[]), self.rt)
+                        module_operation.check_release_order(dict(entry, releaseAfter=[]), self.rt, opened)
             for phase in ("rollback", "restore"):
-                module_operation.check_release_order(dict(module=module, csvV2=dict(phase=phase)), self.rt)
-            module_operation.check_release_order(dict(module=module), self.rt)
-        module_operation.check_release_order(dict(module="udp", csvV2=dict(phase="direct")), self.rt)
+                module_operation.check_release_order(dict(module=module, csvV2=dict(phase=phase)), self.rt, opened)
+            module_operation.check_release_order(dict(module=module), self.rt, opened)
+        module_operation.check_release_order(dict(module="udp", csvV2=dict(phase="direct")), self.rt, opened)
 
     def test_executor_enforces_each_review_through_onboarding_readiness(self):
         import mandate
