@@ -32,6 +32,7 @@ NUMERI = _elenco("""
     completed offset nextOffset limit sizeBytes revision version expectedRevision expectedVersion profileVersion lockVersion
     remainingAttempts remaining attempts pollAfterSeconds retryAfterSeconds batches batchNumber missingTerms sequenceNo unitCount
     readyUnits rejectedUnits headerRow score observationVersion tableDiscoveryVersion keyPosition invalidCount candidateCount
+    rowVersion row_version expectedRowVersion validated_row_version
     completedCount authorizationGeneration evaluatedPolicyVersion plannedCalls maxColumns pageSize matched unmatched ambiguous targetOrdinals intentOrdinals""")
 ORDINALI = _elenco("ordinals openOrdinals targetOrdinals intentOrdinals")
 VALORI = _elenco("distinctValues examples sampleValues")
@@ -49,7 +50,8 @@ IDENTIFICATIVI = _elenco("""
     parentVersionId requestId candidateId assessRef assessmentBinding assessmentDigest unitRef singleReadyUnitRef tableReviewId
     proposalKey proposalId modelId basisHash evidenceDigest idempotencyKey lotId visibleHash runId correlationId
     reviewBatchId mandateRef grantId visibilityDigest configurationHash receiptRef replanOf evidenceRefs dependencies
-    observationVersion fileSha256 release bindingHash target_revision_id profileDigest""")
+    observationVersion fileSha256 release bindingHash target_revision_id profileDigest
+    validationRunId currentValidationRunId validation_run_id""")
 INDIRIZZI = _elenco("""
     classRef class triedClasses recommendedRef termRef semanticId semantic_id canonical_uri canonicalUri propertyIri namespace
     authority_ref authorityRef subjectRef targetRef targetClassIri rowClassRef valueMapRef codelistRef canonicalType local_name
