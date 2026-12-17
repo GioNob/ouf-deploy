@@ -6,16 +6,20 @@ on:
       - '.github/workflows/platform-restart.yml'
       - 'contracts/platform-restart-profile-v1.schema.json'
       - 'ops/vps/platform-restart*.sh'
-      - 'ops/vps/systemd/ouf-platform-start.service'
+      - 'ops/vps/systemd/ouf-platform-*'
       - 'docs/OUF_PLATFORM_REBOOT.md'
       - 'scripts/platform-restart.py'
+      - 'scripts/platform-watch.py'
       - 'scripts/reboot-receipt.py'
       - 'tests/test_platform_restart*.py'
+      - 'tests/test_platform_watch*.py'
       - 'tests/test_reboot_receipt.py'
       - 'tools/platform_restart/**'
       - 'tools/module_release/**'
       - 'tools/privileged_executor/module_operation.py'
       - 'tests/test_module_release.py'
+      - 'tests/test_module_release_ready_return.py'
+      - 'tests/test_module_install.py'
 
 permissions:
   contents: read
@@ -40,3 +44,18 @@ jobs:
         env:
           OUF_PLATFORM_RESTART_NATIVE: '1'
         run: python -m unittest discover -s tests -p 'test_platform_restart_native.py' -v
+
+  watch:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Recovery rules
+        run: python3 -m unittest discover -s tests -p 'test_platform_watch.py' -v
+      # This runner is disposable: the test restarts its Docker Engine.
+      - name: Recovery on a real systemd and Docker
+        run: |
+          docker pull --quiet python:3.13-slim
+          sudo env OUF_PLATFORM_WATCH_NATIVE=disposable-host /usr/bin/python3 -B tests/test_platform_watch_native.py

@@ -594,7 +594,7 @@
       "id": "capture.restart",
       "version": 1,
       "owner": "Custode piattaforma",
-      "archive": "Riavvio governato, profilo, ricevute, incidenti e unità",
+      "archive": "Riavvio governato e sorvegliante, profilo, ricevute, incidenti e unità",
       "class": "configurazione",
       "secrets": true,
       "capture": "Cifrare l'intero insieme con il servizio quiescente.",
@@ -607,7 +607,7 @@
           "paths"
         ],
         "unitPatterns": [
-          "ouf-platform-start.service"
+          "ouf-platform-start.service", "ouf-platform-watch.service", "ouf-platform-watch.timer"
         ],
         "profileSchemas": [
           "platform-restart-profile-v1.schema.json"
