@@ -412,11 +412,15 @@ class MigrationPlan(unittest.TestCase):
             binding.update(DELTA["migration"]["flyway"])
             candidate = rt.inspect(OLD)
             candidate["Config"]["Env"].append("SPRING_FLYWAY_LOCATIONS=" + LOCATIONS)
+            # Checksums of the SQL approved for the module release, not copied from the profile.
             rows[:] = [dict(rows[0], version=str(v), checksum=c) for v, c in
-                       ((47, 1), (48, 188485382), (49, 989364107))]
+                       ((46, 1), (47, 460863074), (48, 188485382), (49, 989364107), (50, -1402417124),
+                        (51, 989540607), (52, 829282305), (53, -951525311), (54, -1641566276))]
             history[:] = rows[:1]
             self.assertEqual(flyway.checkpoint(rt, candidate)["pending"], rows[1:])
-            for broken in (rows[:-1], rows[:1] + rows[2:], rows[:2] + [dict(rows[2], checksum=0)]):
+            altered = [rows[:i] + [dict(rows[i], checksum=0)] + rows[i+1:] for i in range(1, len(rows))]
+            later = dict(rows[0], version="55", checksum=1)
+            for broken in (rows[:-1], rows[:1] + rows[2:], rows + [later], *altered):
                 with patch.object(flyway, "inventory", return_value=broken), self.assertRaisesRegex(
                         Held, "FLYWAY_INVENTORY_CHANGED"):
                     flyway.checkpoint(rt, candidate)

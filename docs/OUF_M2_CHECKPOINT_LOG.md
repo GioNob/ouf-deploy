@@ -1852,3 +1852,9 @@ porta l’esportazione privata e A2 lo ricompila per intero. La scadenza della
 politica conta alla compilazione in avanti e al piano, non all’applicazione
 né ai ritorni. Il cambio di sola immagine dopo l’accensione usa il modo
 `retain`, che verifica il container in servizio. Prove offline.
+
+## 17 dicembre 2026 · Task 164 · Versioni e ordine del rilascio CSV
+
+UDP fissato fino a V54. A2 rifiuta un rilascio CSV fuori ordine e il
+piano rifiuta un lettore UDP diverso o assente su una qualunque istanza.
+[Elenco unico dei valori da fissare dopo i merge](OUF_CSV_V2_CONFIG.md#da-fissare-dopo-i-merge).

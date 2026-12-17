@@ -155,6 +155,7 @@ class InstallationOptions(unittest.TestCase):
             self.assertEqual(sha256((json.dumps(obj, indent=2) + "\n").encode()).hexdigest(), expected)
 
         data = export()
+        del data["udpReplicas"]  # Added by task 164. It changes the export hash, never the deltas.
         plan = csv.prepare(data)
         verify(plan, "9ca2fb59e8518e367507b597c22d85d85f5f3670ad9246d495aff3c5c0f19e03")
         for phase, pin in (

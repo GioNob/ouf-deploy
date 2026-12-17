@@ -365,6 +365,76 @@ class ReleaseTest(unittest.TestCase):
         req.update(phase="migrate", digest=gated["digest"])
         self.assertEqual(call(2), {"status": "READY", "digest": planned["digest"]})
 
+    def prerequisite(self, module="udp"):
+        image = "sha256:" + "7"*64
+        self.rt.docs["7"*64] = dict(Id="7"*64, Image=image, Name="/" + module + "-fixture",
+                                    State=dict(Running=True, Status="running"))
+        return self.rt.docs["7"*64], dict(module=module, container=module + "-fixture", imageId=image)
+
+    def test_release_order_holds_before_any_effect(self):
+        import mandate
+        doc, row = self.prerequisite()
+        self.p["releaseAfter"] = [row]
+        call, req = self.governed_dispatch()
+
+        def restart(run):
+            req["run"] = run
+            req["digest"] = mandate.intent(req)
+
+        for changed in (dict(Image="sha256:" + "8"*64), dict(State=dict(Running=False, Status="exited"))):
+            with self.subTest(changed=changed), patch.dict(doc, changed), \
+                    self.assertRaisesRegex(mandate.Held, "RELEASE_ORDER/udp"):
+                call(0)
+            restart(str(int(req["run"]) + 1))
+        with patch.dict(row, container="absent"), self.assertRaisesRegex(mandate.Held, "RELEASE_ORDER/udp"):
+            call(0)
+        self.assertEqual(self.rt.events, [])
+        restart("9")
+        planned = call(0)
+        # The prerequisite can return to its predecessor between the two approvals.
+        req.update(phase="apply", digest=planned["digest"])
+        with patch.dict(doc, Image="sha256:" + "8"*64), self.assertRaisesRegex(mandate.Held, "RELEASE_ORDER/udp"):
+            call(1)
+        self.assertEqual({event.partition(":")[0] for event in self.rt.events}, {"probe"})  # Read-only.
+
+    def test_release_order_never_blocks_the_return(self):
+        import mandate
+        doc, row = self.prerequisite()
+        self.p["releaseAfter"] = [row]
+        self.p["migration"]["rollbackCompatible"] = True
+        call, req = self.governed_dispatch()
+        planned = call(0)
+        req.update(phase="apply", digest=planned["digest"])
+        gated = call(1)
+        self.assertEqual(gated["status"], "GATED")
+        doc["Image"] = "sha256:" + "8"*64
+        # The predecessor is already stopped: a resumed release must be able to finish.
+        req.update(run="2", phase="plan")
+        req["digest"] = mandate.intent(req)
+        self.assertEqual(call(0)["sourcePlan"], planned["digest"])
+
+    def test_csv_release_declares_its_order(self):
+        import module_operation
+        for module, required in (("onboarding", "udp"), ("ingestion", "udp"), ("mcp", "semantic")):
+            self.rt.docs.pop("7"*64, None)
+            _, row = self.prerequisite(required)
+            for phase in ("install", "activate", "direct"):
+                for mode in ("apply", "retain"):
+                    entry = dict(module=module, csvV2=dict(phase=phase, mode=mode))
+                    with self.subTest(module=module, phase=phase, mode=mode):
+                        for wrong in ({}, dict(releaseAfter=None), dict(releaseAfter=[dict(row, module="gateway")]),
+                                      dict(releaseAfter=[row, row]), dict(releaseAfter=[dict(row, extra=1)]),
+                                      dict(releaseAfter=[dict(row, imageId="latest")])):
+                            with self.assertRaisesRegex(module_operation.Held, "RELEASE_ORDER_REQUIRED"):
+                                module_operation.check_release_order(dict(entry, **wrong), self.rt)
+                        module_operation.check_release_order(dict(entry, releaseAfter=[row]), self.rt)
+                        # Declared on purpose: the prerequisite runs on another Docker host.
+                        module_operation.check_release_order(dict(entry, releaseAfter=[]), self.rt)
+            for phase in ("rollback", "restore"):
+                module_operation.check_release_order(dict(module=module, csvV2=dict(phase=phase)), self.rt)
+            module_operation.check_release_order(dict(module=module), self.rt)
+        module_operation.check_release_order(dict(module="udp", csvV2=dict(phase="direct")), self.rt)
+
     def test_executor_enforces_each_review_through_onboarding_readiness(self):
         import mandate
         command = self.p["gate"]["command"] + ["--fixture.password=private-marker"]

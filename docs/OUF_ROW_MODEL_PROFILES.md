@@ -97,7 +97,7 @@ Integrare il [frammento module-release](../profiles/row-model/udp-module-release
 
 Il frammento usa `before` nullo per la prima aggiunta a un predecessore senza la variabile. Se il valore esatto è già presente, mantenere il binding e omettere l’operazione già soddisfatta, eliminando un eventuale `configDelta` vuoto. Il ritorno conserva l’ambiente originario. Verificare su ogni replica sia l’avvio sia il riavvio.
 
-Per questo salto mantenere `expectedTail` con V47, V48 (`188485382`) e V49 (`989364107`). Da una storia a V47 la review deve mostrare entrambe le pendenti in quest’ordine. V48 isolata, script mancanti e checksum divergenti bloccano il rilascio. La verifica della vista `ouf_udp.lot_control_ready` e la prova di ritorno sul database popolato restano separate.
+Mantenere `expectedTail` con le otto voci V47–V54 del frammento, tutte con checksum. La review mostra, nell’ordine, quelle ancora assenti dalla storia: otto da una storia a V46, cinque da V49. Una coda parziale, uno script aggiunto dopo V54 e un checksum divergente bloccano il rilascio prima del segnale. La verifica della vista `ouf_udp.lot_control_ready` e la prova di ritorno sul database popolato restano separate.
 
 ### Verifiche ai confini
 

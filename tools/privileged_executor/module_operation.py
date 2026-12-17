@@ -407,3 +407,50 @@ class ModuleRelease(_ModuleRelease):
 
         return operation.reviewed.return_run(self.profile, stamp, self.runtime, publication=publish,
                                              approved_plan=plan, published_receipt=published_receipt)
+
+
+from module_release.contract import IMAGE, NAME, matches
+
+# A consumer sends or reads what only the new version of the owner accepts.
+RELEASE_AFTER = {"onboarding": "udp", "ingestion": "udp", "mcp": "semantic"}
+
+
+def check_release_order(profile, rt):
+    """Hold a forward release until its reviewed prerequisite is really in service.
+
+    The profile names container and image. An explicit empty list states that the
+    prerequisite runs on another Docker host, which this executor cannot observe.
+    """
+    proof = profile.get("csvV2")
+    needed = RELEASE_AFTER.get(profile.get("module"))
+    required = needed and isinstance(proof, dict) and proof.get("phase") not in ("rollback", "restore")
+    if "releaseAfter" not in profile and not required:
+        return
+    rows = profile.get("releaseAfter")
+    need(isinstance(rows, list) and all(isinstance(row, dict) and row.keys() == {"module", "container", "imageId"}
+         and row["module"] in ("udp", "semantic") and matches(NAME, row["container"]) and matches(IMAGE, row["imageId"])
+         for row in rows), "RELEASE_ORDER_REQUIRED")
+    modules = [row["module"] for row in rows]
+    need(len(set(modules)) == len(modules) and (not rows or not required or needed in modules), "RELEASE_ORDER_REQUIRED")
+    for row in rows:
+        doc = rt.inspect(row["container"], missing=True)
+        need(doc and doc["State"]["Running"] is True and doc["Image"] == row["imageId"], "RELEASE_ORDER/" + row["module"])
+
+
+_OrderedRelease = ModuleRelease
+
+
+class ModuleRelease(_OrderedRelease):
+    def execute_phase(self, review):
+        # Never on a return or on the recovery of an interrupted release: the
+        # predecessor may already be stopped and the module must be able to finish.
+        # Other profiles keep the same reads and the same diagnostics.
+        phase = self.req["phase"]
+        if phase in ("plan", "apply") and {"csvV2", "releaseAfter"}.intersection(self.profile):
+            if phase == "plan":
+                starting = not (Path(self.profile["journal"]) / (self.req["module"] + ".lock")).exists()
+            else:
+                starting = "sourcePlan" not in read(self.path / "plan").get("plan", {})
+            if starting:
+                check_release_order(self.profile, self.runtime)
+        return super().execute_phase(review)
