@@ -2,6 +2,8 @@
 
 D-063 / R-039. L’operatore approva un plan per avviare o fermare i container già presenti. Al boot l’unità costruisce e verifica un nuovo plan di start. Il provider R3 conserva il proprio operatore di lifecycle. Prima dello stop della piattaforma, fermare R3 con quella procedura e attenderne l’arresto.
 
+Per la ripresa automatica di un servizio caduto vedere il [sorvegliante](OUF_PLATFORM_WATCH.md).
+
 ## Preparare il profilo privato
 
 Compilare i nomi esatti dall’inventario dell’installazione. Inserire i due nomi R3 in `governedElsewhere`. I nomi devono essere univoci tra tutti i livelli e le esclusioni. Il validatore rifiuta i nomi gestiti contenenti `retained`, `retired` o `before-`, anche con maiuscole. Il controller richiede di poter identificare anche i container esclusi.

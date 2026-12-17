@@ -1,0 +1,11 @@
+[Unit]
+Description=OUF platform recovery timer (D-155)
+
+[Timer]
+OnActiveSec=30
+OnBootSec=60
+OnUnitInactiveSec=30
+AccuracySec=5
+
+[Install]
+WantedBy=timers.target

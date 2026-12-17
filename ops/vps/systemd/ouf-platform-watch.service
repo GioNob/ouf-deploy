@@ -1,0 +1,30 @@
+[Unit]
+Description=OUF platform recovery pass (D-155)
+After=docker.service ouf-platform-start.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+UMask=0077
+TimeoutStartSec=@PASS_TIMEOUT@
+ExecStartPre=@CHECKSUM@ --check --status @DEST@/watch.sha256
+ExecStart=@PYTHON@ -I -B @DEST@/watch.pyz run --profile @DEST@/profile.json --profile-sha256 @PROFILE_SHA@ --receipts @RECEIPTS@
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=@RECEIPTS@ @INCIDENTS@
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_NETLINK
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=ouf-platform-watch
+SyslogLevelPrefix=yes
+# The pass runs twice a minute: keep the journal for the notices.
+LogLevelMax=notice
