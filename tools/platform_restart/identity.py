@@ -8,8 +8,10 @@ import stat
 import subprocess
 
 if __package__ == "platform_restart":  # Installed archive or staged operator entry point.
+    from module_release import contract, public_output
     from module_release.frame import provenance_labels, request, snapshot
 else:
+    from ..module_release import contract, public_output
     from ..module_release.frame import provenance_labels, request, snapshot
 from .profile import HEX, Held, canonical, custody, require, sha, unique, validate_command
 
@@ -243,7 +245,7 @@ def module_gate(identity, state, profile, transaction, name, live, docker, conte
         old = docker.release_frame(baseline["Id"])
         require(old["Id"] == baseline["Id"], "MODULE_BASELINE_DRIFT")
         baseline = {**old, **baseline}
-    require(baseline["Image"] == plan["oldImage"] and snapshot(baseline) == plan["oldFrameSha256"],
+    require(baseline["Image"] == plan["oldImage"] and snapshot(baseline, recorded=True) == plan["oldFrameSha256"],
             "MODULE_BASELINE_DRIFT")
     if returning:
         return baseline["Config"]["Entrypoint"], baseline["Config"]["Cmd"]
@@ -253,13 +255,13 @@ def module_gate(identity, state, profile, transaction, name, live, docker, conte
     candidate = profile["candidate"] if "candidateReview" in plan else None
     approved = request(baseline, image, provenance_labels({**profile, "ci": plan["ci"]}),
                        candidate=candidate, image_defaults=docker.image_defaults(image) if candidate else None)
-    require(digest(approved) == plan["requestSha256"]
+    require(public_output.binding("request", approved) == plan["requestSha256"]
             and read(path.parent / "create-intent.json") == {"requestSha256": plan["requestSha256"]}
             and read(path.parent / "created.json") == {"cid": cid}, "MODULE_CREATE_DRIFT")
     if "candidateReview" in plan:
         review = plan["candidateReview"]
-        require(review["predecessorCmdSha256"] == digest(baseline["Config"]["Cmd"])
-                and review["candidateCmdSha256"] == digest(approved["Cmd"]), "RELEASE_COMMAND_MISMATCH")
+        require(review["predecessorCmdSha256"] == public_output.binding("command", baseline["Config"]["Cmd"])
+                and review["candidateCmdSha256"] == public_output.binding("command", approved["Cmd"]), "RELEASE_COMMAND_MISMATCH")
     return approved["Entrypoint"], approved["Cmd"]
 
 
@@ -330,7 +332,10 @@ def resolve(gate, name, row, docker, context):
         if module:
             profile = policy["modules"][identity["module"]]
             require(profile["dockerSocket"] == docker.cfg["dockerSocket"], "MODULE_PROFILE_DRIFT")
-            entry, cmd = module_gate(identity, state, profile, transaction, name, live, docker, context)
+            # The plan says whether the producer bound private inputs with its keyed digest.
+            with public_output.scope(profile, key_path=policy.get("fingerprintKeyFile")):
+                public_output.use_plan(transaction[0])
+                entry, cmd = module_gate(identity, state, profile, transaction, name, live, docker, context)
         else:
             require(policy["socket"] == docker.cfg["dockerSocket"] and policy["originalProfile"]["containerName"] == name,
                     "SEMANTIC_PROFILE_DRIFT")
@@ -341,5 +346,7 @@ def resolve(gate, name, row, docker, context):
         validate_command(cmd)
         context.update(cid=row["cid"], imageId=live["Image"], commandSha256=digest(cmd))
         return dict(entrypoint=entry, command=cmd, imageId=live["Image"])
+    except contract.Held as error:
+        raise Held(str(error)) from None
     except (ValueError, TypeError, KeyError, AttributeError, OSError, subprocess.SubprocessError, RecursionError):
         raise Held("RELEASE_JOURNAL_UNVERIFIED") from None
