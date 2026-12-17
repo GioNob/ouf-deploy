@@ -11,7 +11,7 @@ Lo stesso percorso sostituisce anche una v2 con una v2 più recente. Nel resto d
 - la policy nuova ha attese 1–60 secondi e 120 tentativi l'ora (ogni tentativo può fare fino a 3 richieste all'IAM);
 - l'unità nuova si riavvia sempre, senza limite di avvii.
 
-`attempt` deve essere un numero non ancora usato sul sito (1–9).
+`attempt` deve essere un numero non ancora usato sul sito (1–9), maggiore di tutti quelli usati. Altrimenti il preflight rifiuta, senza effetti, e indica il numero giusto: `UPGRADE_ATTEMPT_ALREADY_USED_PREPARE_ATTEMPT_<n>`.
 
 ## Cosa sostituisce
 Sul VPS gira la v1 `ouf-registry-token-7cb59501000058b5dc5030ad.service` (configurazione `0b72275f…`), che rinnova la credenziale IAM del registry. Due fence le danno l'esclusiva:
@@ -59,10 +59,9 @@ Gli altri valori:
 | la v2 ha pubblicato (anche se è stata uccisa prima di registrarlo) | `V2_ACTIVE_PUBLISHED`: v2 abilitata, v1 disabilitata |
 | la v2 non ha pubblicato | `PREDECESSOR_BACK_IN_SERVICE`: v2 fermata, fence ripristinati, v1 avviata; l'esito si scrive quando la v1 tiene il lock comune da 20 s |
 | la v1 non può servire (`BLOCKED`, registro danneggiato, non resta attiva) e la v2 è completa | `V2_KEPT_NOT_YET_PUBLISHED`: resta la v2, che riprova da sola |
-| la v1 non può servire e la v2 non è completa | `PREDECESSOR_RESTORED_AS_FOUND_UNABLE_TO_RENEW`: v1 com'era; serve un nuovo tentativo |
-| la v1 è sana ma non è ancora tornata | nessun esito: l'unità riprova finché torna |
-| nessun claim e approvazione rifiutata o scaduta | `REFUSED_NOTHING_CHANGED` |
-| esiste già un tentativo successivo | `SUPERSEDED_BY_A_LATER_ATTEMPT` |
+| la v1 non è ancora tornata, o non può servire, e la v2 non è completa | nessun esito definitivo: l'unità riprova finché la v1 serve o un tentativo successivo la sostituisce |
+| nessun claim e approvazione rifiutata o scaduta | `REFUSED_NOTHING_CHANGED`: l'installazione indicata dal fence globale resta abilitata e attiva |
+| il fence globale indica un'installazione successiva | `SUPERSEDED_BY_A_LATER_ATTEMPT`: quella resta abilitata e attiva. Conta il fence, non il numero dei claim |
 
 Se il server si spegne nell'istante tra la disabilitazione e la cancellazione dell'unità temporanea, ne resta il file, disabilitato e senza effetti: il servizio e l'esito sono già definitivi.
 

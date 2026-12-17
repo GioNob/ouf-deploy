@@ -61,7 +61,7 @@ get 5507e3e67bf8b6248cd2875217176bc887703fe051d8d42d875743b514f32cb7 "$O/durable
 get 7b14fdb76b834b800478e49c78b7925e879e37dceeb7ea5fbdb52556d7022990 "$O/adapter.py"
 get 9b4360b51aad4ad9518ca39985093862de97cfb211e1a43a4dcff73ecc0a02a1 "$O/service.py"
 get d8ea7d0fc3a7adf9709fc9d29d8260c32325e501a17087914ff815f67e4f2585 "$O/installation.py"
-get 26d57be16dada2c539bb84fa297bb3538f4262637c9fa4216337e329ee66c639 "$O/upgrade.py"
+get a5133e952e95ba2909d96674fdd32d37d5b75be653f7dc7efe56ccecfb81239a "$O/upgrade.py"
 get 99b0c647f7ca6182ce8287da095132c02084b8a527809d39a4a507a387377dc4 "$O/entry.py"
 
 # Deterministic payload; the capsule bootstrap re-verifies payload and sources.

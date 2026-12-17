@@ -351,6 +351,7 @@ class Upgrade(unittest.TestCase):
         self.assertNotEqual(review['configuration']['destinations'], second['configuration']['destinations'])
         self.assertEqual(result['retainedCumulativeAttempts'], 330)
         self.assertEqual(self.settle(review), 'SUPERSEDED_BY_A_LATER_ATTEMPT')
+        self.assertEqual(self.manager.calls[-1], ['enable', '--now', Path(second['serviceUnit']['path']).name])
 
     def test_predecessor_that_cannot_serve_leaves_the_complete_successor_trying(self):
         review, _, _ = self.install()  # the fixture's predecessor is BLOCKED
@@ -360,11 +361,30 @@ class Upgrade(unittest.TestCase):
         self.assertEqual(installation.read_object(self.global_fence), c2['fenceBinding']['value'])
         # Nothing better exists when the successor was not completed either.
         Path(c2['destinations']['installationRoot'], 'installation-result.json').unlink()
-        self.assertEqual(self.settle(review), 'PREDECESSOR_RESTORED_AS_FOUND_UNABLE_TO_RENEW')
+        # and then there is no final outcome: the temporary unit keeps trying.
+        with self.assertRaisesRegex(core.Denied, 'PREDECESSOR_NOT_YET_BACK_IN_SERVICE'):
+            self.settle(review)
         # A healthy one that is slow to return is tried again, not given up.
         self.write_row(self.legacy(installation.read_object(self.v1ledger / 'state.json'), 'READY'))
         with self.assertRaisesRegex(core.Denied, 'PREDECESSOR_NOT_YET_BACK_IN_SERVICE'):
             self.settle(review, serving=False)
+
+    def test_stale_claim_of_an_equal_or_later_attempt_never_leaves_no_owner(self):
+        self.write_row(self.legacy(installation.read_object(self.v1ledger / 'state.json'), 'READY'))
+        review = self.review(attempt=2)
+        upgrade.unused_attempt(review)
+        claim = self.parent / upgrade.claim_name(dict(review, attempt=4))
+        self.f.write(claim, b'{}')
+        with self.assertRaisesRegex(core.Denied, 'UPGRADE_ATTEMPT_ALREADY_USED_PREPARE_ATTEMPT_5'):
+            upgrade.unused_attempt(review)
+        # Even past preflight, the claim's number decides nothing: the fence does.
+        self.install(review)
+        self.assertEqual(self.settle(review), 'PREDECESSOR_BACK_IN_SERVICE')
+        self.assertIn(['start', Path(self.c1['serviceUnitPath']).name], self.manager.calls)
+
+    def test_refused_attempt_also_leaves_the_named_owner_enabled(self):
+        self.assertEqual(self.settle(self.review()), 'REFUSED_NOTHING_CHANGED')
+        self.assertEqual(self.manager.calls[-1], ['enable', '--now', Path(self.c1['serviceUnitPath']).name])
 
     def test_token_published_but_not_recorded_counts_as_published(self):
         review, _, _ = self.install()

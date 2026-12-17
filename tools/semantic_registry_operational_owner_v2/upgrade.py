@@ -474,9 +474,35 @@ def persist_enablement(unit_path):
         os.fsync(links)
 
 
-def claimed(review, attempt=None):
+def claimed(review):
     parent = Path(review['configuration']['destinations']['installationRoot']).parent
-    return os.path.lexists(parent / claim_name(dict(review, attempt=attempt or review['attempt'])))
+    return os.path.lexists(parent / claim_name(review))
+
+
+def unused_attempt(review):
+    """Refuse a number already used, or lower than one used, and name the next free one."""
+    parent = Path(review['configuration']['destinations']['installationRoot']).parent
+    used = [number for number in range(1, 10) for action in ('', 'issue-')
+            if os.path.lexists(parent / claim_name(dict(review, attempt=number), action))]
+    last = max(used, default=0)
+    require(last < 9, 'NO_UPGRADE_ATTEMPT_NUMBER_LEFT')
+    require(review['attempt'] > last, 'UPGRADE_ATTEMPT_ALREADY_USED_PREPARE_ATTEMPT_' + str(last + 1))
+
+
+def keep_named_owner(review, runner):
+    """This attempt has nothing to settle: the installation that the global fence
+    names must be enabled and running, unless its own transaction is at work."""
+    from .installation import read_object
+    path, _ = installed_now(review['predecessor']['globalFence']['path'])
+    unit = Path(read_object(path)['serviceUnitPath'])
+    own, _ = transaction_unit(review, '/unused/review.json')
+    enabled = unit.parent / 'multi-user.target.wants'
+    others = [p for p in enabled.glob('ouf-registry-token-upgrade-*-' + review['logicalOwnerScopeHash'][:24] + '.service')
+              if p.name != own.name]
+    if not others:
+        systemctl(review, ['daemon-reload'], runner)
+        systemctl(review, ['enable', '--now', unit.name], runner)
+        persist_enablement(unit)
 
 
 def read_outcome(review, review_path):
@@ -572,8 +598,10 @@ def settle(review, runner, sleep=time.sleep):
     c, pred = review['configuration'], review['predecessor']
     v1, v2 = pred['unit']['path'], review['serviceUnit']['path']
     if not claimed(review):
+        keep_named_owner(review, runner)
         return 'REFUSED_NOTHING_CHANGED'
-    if any(claimed(review, attempt) for attempt in range(review['attempt'] + 1, 10)):
+    if read_object(pred['globalFence']['path']) not in (pred['globalFence']['value'], c['fenceBinding']['value']):
+        keep_named_owner(review, runner)
         return 'SUPERSEDED_BY_A_LATER_ATTEMPT'
     systemctl(review, ['daemon-reload'], runner)
     if not published(review):
@@ -600,8 +628,9 @@ def settle(review, runner, sleep=time.sleep):
     if complete:
         forward(review, runner)
         return 'V2_KEPT_NOT_YET_PUBLISHED'
-    require(not retained_counter(c1)[1], 'PREDECESSOR_NOT_YET_BACK_IN_SERVICE')
-    return 'PREDECESSOR_RESTORED_AS_FOUND_UNABLE_TO_RENEW'
+    # Nobody renews: never a final outcome. The unit tries again until the
+    # predecessor serves or a later attempt takes over.
+    require(False, 'PREDECESSOR_NOT_YET_BACK_IN_SERVICE')
 
 
 def first_publication(review, runner, sleep=time.sleep):
@@ -710,10 +739,10 @@ def preflight(review, review_path):
     profile, policy = authority_metadata(review['authorityInputs'])
     key_isolation(review['configuration'], [v['path'] for v in profile['keyBindings'].values()])
     c, root = review['configuration'], Path(review_path).parent
+    unused_attempt(review)
     ctx = review['verification']['context']
     installed = Path(c['destinations']['installationRoot'])
     used = (installed, c['destinations']['ledgerRoot'], c['serviceUnitPath'], root / 'authority',
-            installed.parent / claim_name(review), installed.parent / claim_name(review, 'issue-'),
             transaction_unit(review, review_path)[0], root / 'outcome.json')
     require(not any(os.path.lexists(path) for path in used), 'UPGRADE_ATTEMPT_ALREADY_USED')
     verifier = authenticator(review['verification'], root)
