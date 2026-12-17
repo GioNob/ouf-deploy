@@ -19,8 +19,8 @@ Il rilascio crea il nuovo container fermo al cancello. L'applicazione parte con 
 
 Il sorvegliante apre il cancello solo se il giornale dell'esecutore prova tutte queste condizioni:
 
-1. nessuna transazione aperta per il modulo, ritorni compresi;
-2. ricevuta finale valida, con la firma se è configurata, legata a piano e approvazioni;
+1. nessuna transazione aperta per il modulo. È conclusa anche quella fallita in cui l'esecutore ha già rimesso in servizio la versione precedente;
+2. ricevuta finale valida. Per un rilascio riuscito è legata a piano e approvazioni, con la firma se è configurata;
 3. il container è **esattamente** quello nominato dalla ricevuta. Docker non cambia mai immagine e comando di un container, quindi il suo identificativo basta;
 4. l'esecutore non sta lavorando: il suo lock resta condiviso dall'ultima verifica al segnale.
 
@@ -78,7 +78,7 @@ $W maintenance-on $P --minutes 60
 $W maintenance-off $P
 ```
 
-**Ritorno:** `$I disable --dest "$DEST"` ferma il timer, `remove` toglie anche i file. I container restano come sono. Per cambiare profilo o versione: `remove` e nuova installazione.
+**Ritorno:** `$I disable --dest "$DEST"` ferma il timer, attende la fine del passaggio in corso e spegne. `remove` toglie anche i file. I container restano come sono. Un aggiornamento di Python, Docker o OpenSSL non lo spegne: i programmi di sistema sono verificati per custodia di root, non per impronta. Per cambiare profilo o versione: `remove` e nuova installazione.
 
 Prima di interventi manuali su Docker o sui container, dichiarare la manutenzione. Il comando termina quando nessun passaggio è più in corso.
 

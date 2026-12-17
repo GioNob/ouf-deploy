@@ -5,7 +5,6 @@ the CI runner or a privileged container with its own Engine. An Engine that has 
 at the beginning is refused. Every object created here carries one exclusive label.
 """
 import contextlib
-import fcntl
 import http.client
 import json
 import os
@@ -237,6 +236,7 @@ class NativeWatch(unittest.TestCase):
 
     def settle(self):
         """Close the episodes, as fifteen minutes of regular service would do."""
+        import fcntl
         directory = os.open(self.base / "receipts", os.O_DIRECTORY)
         try:
             fcntl.flock(directory, fcntl.LOCK_EX)

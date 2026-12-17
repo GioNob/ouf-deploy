@@ -12,7 +12,8 @@ import uuid
 
 from . import identity
 from .controller import Controller, java_gate, persist
-from .profile import Held, canonical, custody, require, unique
+from .docker import Docker
+from .profile import HEX, Held, canonical, custody, require, sha, unique
 
 FIRST_DELAY = 30       # Retry delays double from here
 MAX_DELAY = 900        # up to here, without ever giving up.
@@ -95,6 +96,84 @@ def maintenance(directory, now, booted):
     return None
 
 
+class LocalDocker(Docker):
+    """Accept the updated binary of the system: a fixed digest would end every recovery."""
+    def verify(self):
+        custody(self.cfg["docker"]["path"])
+        custody(self.cfg["dockerSocket"], stat.S_ISSOCK)
+
+
+def finished(receipt, plan, returned):
+    """READY, or the predecessor running again after a requested or automatic return."""
+    if not returned and receipt.get("status") == "READY":
+        return "FORWARD"
+    if ((receipt.get("status") == "ROLLED_BACK" if returned else
+         receipt.get("status") == "HELD" and receipt.get("rollback") == "ROLLED_BACK")
+            and receipt.get("predecessorReadiness") == "UP" and receipt.get("restoredCid") == plan["oldCid"]):
+        return "RETURN"
+    return None
+
+
+def current(state, journal, module):
+    """The container left in service by the releases of a module, its image and the proof.
+
+    The executor keeps the module lock until a release is concluded. Approvals without a journal had
+    no effect on the containers, so only the transactions count. The READY pointer names the last one
+    that went forward. Each return then goes back to the predecessor of that transaction.
+    """
+    if os.path.lexists(journal / (module + ".lock")):
+        raise identity.OpenTransaction("module-lock")
+    forward, returns = {}, {}
+    for directory in journal.iterdir():
+        if not HEX.fullmatch(directory.name):
+            continue
+        if not (directory / "plan.json").is_file():
+            raise identity.OpenTransaction("unpublished-plan")
+        plan = identity.read(directory / "plan.json")
+        if plan["module"] != module:
+            continue
+        require(identity.digest(plan) == directory.name and plan["operation"] == "module-release",
+                "MODULE_RECEIPT_DRIFT")
+        returned = os.path.lexists(directory / "return-intent.json")
+        terminal = directory / ("return-receipt.json" if returned else "receipt.json")
+        receipt = identity.read(terminal) if terminal.is_file() else {}
+        outcome = finished(receipt, plan, returned)
+        if outcome is None:
+            raise identity.OpenTransaction(terminal.name)
+        require(receipt["planSha256"] == directory.name, "MODULE_RECEIPT_DRIFT")
+        (forward if outcome == "FORWARD" else returns)[directory.name] = (plan, terminal, receipt)
+    require(forward or returns, "MODULE_RELEASE_HISTORY_UNPROVEN")
+    pointer = state / ("module-" + module + ".ready")
+    if os.path.lexists(pointer):
+        source = identity.read_head(pointer)["planSha256"]
+        require(source in forward or source in returns, "MODULE_RELEASE_HEAD_DRIFT")
+        if source in forward:
+            plan, terminal, receipt = forward[source]
+            identity.ready_head(state, module, source, plan, receipt)
+            cid, image = receipt["successorCid"], plan["ci"]["imageId"]
+        else:
+            plan, terminal, _ = returns[source]
+            cid, image = plan["oldCid"], plan["oldImage"]
+        # Earlier releases can be returned too, one after the other.
+        created = {}
+        for plan, proof, _ in returns.values():
+            if (proof.parent / "created.json").is_file():
+                created[identity.read(proof.parent / "created.json")["cid"]] = (plan, proof)
+        while cid in created:
+            plan, terminal = created.pop(cid)
+            cid, image = plan["oldCid"], plan["oldImage"]
+    else:
+        # No release has ever been published: every return leads to the same original container.
+        if forward:
+            raise identity.OpenTransaction("ready-pointer")
+        require(len({plan["oldCid"] for plan, _, _ in returns.values()}) == 1, "MODULE_RETURN_ORDER_UNPROVEN")
+        plan, terminal, _ = next(iter(returns.values()))
+        cid, image = plan["oldCid"], plan["oldImage"]
+    if any(plan["oldCid"] == cid for plan, _, _ in forward.values()):
+        raise identity.OpenTransaction("ready-pointer")  # Completed, but not yet published.
+    return cid, image, terminal
+
+
 def concluded(binding, name, cid, docker):
     """Prove from the executor's journal that this container is the outcome of a concluded release.
 
@@ -106,29 +185,38 @@ def concluded(binding, name, cid, docker):
     state = root / "state"
     for directory in (state, journal):
         custody(directory, stat.S_ISDIR)
-    plan, terminal = identity.module_history(state, journal, module)
+    expected, image, terminal = current(state, journal, module)
     profile = identity.read(root / "profile.json")["modules"][module]
     require(Path(profile["journal"]) == journal and profile["container"] == name
             and profile["dockerSocket"] == docker.cfg["dockerSocket"], "MODULE_PROFILE_DRIFT")
     signer = binding.get("receiptSigning")
     require((signer or {}).get("publicKey") == profile.get("receiptSigning", {}).get("publicKey"),
             "SIGNATURE_BINDING_CHANGED")
-    returned = terminal.name == "return-receipt.json"
-    identity.verify_signature(signer, terminal, returned, {})
+    if signer:  # The key is fixed. OpenSSL follows the updates of the system, under root custody.
+        openssl = Path(signer["openssl"]["path"])
+        custody(openssl)
+        signer = dict(signer, openssl=dict(path=str(openssl), sha256=sha(openssl.read_bytes())))
     receipt = identity.read(terminal)
-    require(receipt["planSha256"] == terminal.parent.name, "MODULE_RECEIPT_DRIFT")
-    if returned:
-        require(receipt["restoredCid"] == plan["oldCid"] and receipt["predecessorReadiness"] == "UP",
-                "MODULE_RETURN_DRIFT")
-        expected, image = plan["oldCid"], plan["oldImage"]
-    else:
-        identity.ready_head(state, module, terminal.parent.name, plan, receipt)
-        expected, image = receipt["successorCid"], plan["ci"]["imageId"]
+    # The executor signs only READY and the requested returns.
+    identity.verify_signature(signer, terminal, receipt["status"] != "READY", {})
     require(cid == expected, "RELEASE_CID_MISMATCH")
     live = docker.release_launch(cid)
     require(live["Id"] == cid and live["Name"] == "/" + name, "RELEASE_CID_MISMATCH")
     require(live["Image"] == image, "RELEASE_IMAGE_MISMATCH")
     return dict(entrypoint=live["Config"]["Entrypoint"], command=live["Config"]["Cmd"], imageId=image)
+
+
+def sound(entry, now):
+    """Fields of an episode, whoever wrote the file."""
+    def number(value):
+        return type(value) in (int, float) and math.isfinite(value) and value >= 0
+    return (isinstance(entry, dict) and number(entry.get("since")) and entry["since"] <= now
+            and type(entry.get("failures")) is int and entry["failures"] >= 0 and isinstance(entry.get("reason"), str))
+
+
+def sound_member(entry, now):
+    return (sound(entry, now) and type(entry.get("nextAt")) in (int, float) and type(entry.get("down")) is bool
+            and "cid" in entry and isinstance(entry["cid"], (str, type(None))))
 
 
 class Watch(Controller):
@@ -323,6 +411,12 @@ class Watch(Controller):
                 or state.get("profileSha256") != self.profile_hash):
             state = dict(schema="ouf.platform-watch-state.v1", bootId=self.boot_id, profileSha256=self.profile_hash,
                          maintenance=None, engine=None, members={})
+        # Keep what is usable: a damaged entry must not cost the others their delays.
+        members = state.get("members")
+        state.update(maintenance=state.get("maintenance"),
+                     engine=state["engine"] if sound(state.get("engine"), now) else None,
+                     members={name: entry for name, entry in (members if isinstance(members, dict) else {}).items()
+                              if name in self.levels and sound_member(entry, now)})
         before = canonical(state)
         held = self.held()
         if held != state["maintenance"]:
@@ -335,7 +429,7 @@ class Watch(Controller):
                 rows = self.observed()
                 state["engine"] = None
             except Held as error:
-                state["engine"] = state["engine"] or dict(since=now, failures=0)
+                state["engine"] = state["engine"] or dict(since=now, failures=0, reason="")
                 state["engine"]["failures"] += 1
                 state["engine"]["reason"] = str(error)
                 self.report(None, state["engine"], now)

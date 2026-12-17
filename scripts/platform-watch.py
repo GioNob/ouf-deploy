@@ -10,9 +10,8 @@ import time
 if Path(__file__).is_file():
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 
-from platform_restart.docker import Docker
 from platform_restart.profile import Held, canonical, custody, load_profile, private_dir, require
-from platform_restart.watch import MAINTENANCE, Watch, declare
+from platform_restart.watch import MAINTENANCE, LocalDocker, Watch, declare
 
 
 def operation(args, directory):
@@ -34,7 +33,7 @@ def operation(args, directory):
     cfg = load_profile(Path(args.profile).read_bytes(), args.profile_sha256)
     require(cfg["receipts"] == args.receipts, "OUTPUT_BINDING_CHANGED")
     private_dir(cfg["incidents"])
-    watch = Watch(cfg, args.profile_sha256, Docker(cfg),
+    watch = Watch(cfg, args.profile_sha256, LocalDocker(cfg),
                   boot_id=Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
                   booted=time.time() - time.clock_gettime(time.CLOCK_BOOTTIME))
     if args.mode == "check":

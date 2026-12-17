@@ -1,5 +1,6 @@
 """Install the recovery timer disabled, next to the governed restart. Run from a reviewed checkout, as root."""
 import argparse
+from contextlib import contextmanager
 import io
 import json
 import os
@@ -7,6 +8,7 @@ from pathlib import Path
 import stat
 import subprocess
 import sys
+import time
 import zipfile
 
 SOURCE = Path(__file__).resolve().parents[2]
@@ -45,8 +47,10 @@ def contents(args, dest):
         private_dir(directory)
         require(not (dest.is_relative_to(directory) or Path(directory).is_relative_to(dest)
                      or units.is_relative_to(directory)), "OUTPUT_OVERLAPS_INSTALLATION")
-    require(filehash(cfg["docker"]["path"]) == cfg["docker"]["sha256"], "DOCKER_HASH_CHANGED")
-    python, checksum = (str(safe_path(str(Path(p).resolve()))) for p in (sys.executable, args.checksum))
+    # System programs are named by their stable path, without a digest: an update must not stop the recovery.
+    python, checksum = (str(safe_path(os.path.abspath(p))) for p in (sys.executable, args.checksum))
+    for program in (python, checksum, cfg["docker"]["path"]):
+        custody(Path(program).resolve())
     require(sys.version_info >= (3, 11), "PYTHON_311_REQUIRED")
     pyz = archive()
     members = sum(len(level["containers"]) for level in cfg["levels"])
@@ -55,14 +59,15 @@ def contents(args, dest):
     for key, value in dict(CHECKSUM=checksum, DEST=str(dest), PYTHON=python, PROFILE_SHA=args.profile_sha256,
                            RECEIPTS=cfg["receipts"], INCIDENTS=cfg["incidents"], PASS_TIMEOUT=str(budget)).items():
         service = service.replace(f"@{key}@", value)
-    sums = f"{sha(pyz)}  {dest / 'watch.pyz'}\n{filehash(python)}  {python}\n"
+    sums = f"{sha(pyz)}  {dest / 'watch.pyz'}\n"
     return {dest / "profile.json": profile, dest / "watch.pyz": pyz, dest / "watch.sha256": sums.encode(),
-            units / SERVICE: service.encode(), units / TIMER: (SOURCE / "ops/vps/systemd" / TIMER).read_bytes()}
+            units / SERVICE: service.encode(), units / TIMER: (SOURCE / "ops/vps/systemd" / TIMER).read_bytes()
+            }, dict(receipts=cfg["receipts"], passSeconds=budget)
 
 
 def configure(args, dest):
     require(all((args.profile, args.profile_sha256, args.unit_dir, args.checksum)), "INSTALL_ARGUMENT_REQUIRED")
-    files = contents(args, dest)
+    files, runtime = contents(args, dest)
     custody(dest.parent, stat.S_ISDIR)
     if dest.exists():
         private_dir(dest)
@@ -71,25 +76,45 @@ def configure(args, dest):
         require(not os.path.lexists(path) or filehash(path) == sha(raw), "INSTALL_TARGET_CHANGED")
     require(systemctl(args.systemctl, "is-enabled", TIMER, check=False) != "enabled", "TIMER_ALREADY_ENABLED")
     plan = dict(action="install-watch", files={str(path): sha(raw) for path, raw in files.items()},
-                enable=False, start=False)
+                **runtime, enable=False, start=False)
     digest = sha(canonical(plan))
     if args.mode == "plan":
         return dict(status="PLAN_READY", plan=plan, planSha256=digest)
     require(args.plan_sha256 == digest, "INSTALL_PLAN_CHANGED")
     dest.mkdir(mode=0o700, exist_ok=True)
     # First the list: an interrupted installation can be completed or removed.
-    publish(dest / "installation.json", canonical(plan["files"]), 0o600)
+    publish(dest / "installation.json", canonical(dict(runtime, files=plan["files"])), 0o600)
     for path, raw in files.items():
         publish(path, raw, 0o600 if path.parent == dest else 0o644)
     systemctl(args.systemctl, "daemon-reload")
     return dict(status="INSTALLED_DISABLED", planSha256=digest)
 
 
+@contextmanager
+def quiet(receipts, seconds):
+    """Hold the lock of the passes. Systemd ends a pass after the same number of seconds."""
+    import fcntl
+    directory = os.open(receipts, os.O_DIRECTORY)
+    try:
+        deadline = time.monotonic() + seconds
+        while True:
+            try:
+                fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                require(time.monotonic() < deadline, "TIMER_OFF_PASS_STILL_RUNNING")
+                time.sleep(0.2)
+        yield
+    finally:
+        os.close(directory)
+
+
 def administer(args, dest):
     private_dir(dest)
     manifest = dest / "installation.json"
     custody(manifest)
-    files = json.loads(manifest.read_bytes())
+    installed = json.loads(manifest.read_bytes())
+    files = installed["files"]
     if args.mode == "enable":
         for path, expected in files.items():
             require(filehash(path) == expected, "INSTALLED_FILE_CHANGED")
@@ -98,7 +123,9 @@ def administer(args, dest):
         return dict(status="ENABLED")
     # The return never depends on the installed bytes. Containers stay as they are.
     systemctl(args.systemctl, "disable", "--now", TIMER, check=False)
-    systemctl(args.systemctl, "stop", SERVICE, check=False)
+    # No new pass can begin. The one in progress may have started a container and not yet opened its gate.
+    with quiet(installed["receipts"], installed["passSeconds"]):
+        systemctl(args.systemctl, "stop", SERVICE, check=False)
     require(systemctl(args.systemctl, "is-active", TIMER, check=False) != "active"
             and systemctl(args.systemctl, "is-enabled", TIMER, check=False) != "enabled", "DISABLE_UNCONFIRMED")
     if args.mode == "disable":

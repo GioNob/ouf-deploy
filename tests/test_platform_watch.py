@@ -7,6 +7,7 @@ from pathlib import Path
 import shutil
 import sys
 import tempfile
+import threading
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -343,6 +344,29 @@ class WatchTests(unittest.TestCase):
         self.step()
         self.assertEqual(self.engine.trace, [("start", "db")])
 
+    def test_valid_json_with_a_wrong_shape_is_recovered(self):
+        good = dict(cid=self.engine.rows["db"]["cid"], since=START, failures=2, nextAt=START + 500, reason="NOT_STABLE",
+                    down=True)
+        shapes = [[], "x", None, {"db": None}, {"db": []}, {"db": {}}, {"db": dict(good, nextAt="later")},
+                  {"db": dict(good, failures=-1)}, {"db": dict(good, since=START * 9)}, {"db": dict(good, down=1)}]
+        self.engine.crash("db")
+        self.step()
+        base = self.state()
+        for changes in [dict(members=m) for m in shapes] + [dict(members={}, engine=v) for v in ([1], {}, dict(since="x"))]:
+            with self.subTest(changes):
+                (Path(self.cfg["receipts"]) / watch.STATE).write_bytes(canonical({**base, **changes}))
+                self.engine.trace.clear()
+                self.engine.crash("db")
+                self.step()
+                self.assertEqual(self.engine.trace, [("start", "db")])
+        # A damaged entry does not cost the others their delays.
+        (Path(self.cfg["receipts"]) / watch.STATE).write_bytes(canonical(
+            {**base, "members": {"app": [], "db": dict(good, since=self.now, nextAt=self.now + 500)}}))
+        self.engine.trace.clear()
+        self.engine.crash("db")
+        self.step()
+        self.assertEqual(self.engine.trace, [])
+
     def test_docker_unavailable_is_reported_once_and_resumes(self):
         self.engine.down = True
         for _ in range(30):
@@ -434,6 +458,131 @@ class ReleaseProofTests(unittest.TestCase):
         del self.case.rt.docs[self.old]
         self.prove(self.new)
 
+    def test_automatic_return_after_a_failed_migration(self):
+        self.advance("plan", 0)
+        self.assertEqual(self.advance("apply", 1)["status"], "GATED")
+        self.case.rt.fault = "readiness"
+        with self.assertRaisesRegex(Exception, "ROLLED_BACK"):
+            self.advance("migrate", 2)
+        receipt, = self.case.root.glob("*/receipt.json")
+        saved = json.loads(receipt.read_bytes())
+        self.assertEqual((saved["status"], saved["rollback"]), ("HELD", "ROLLED_BACK"))
+        proven = self.prove(self.old)
+        self.assertEqual(proven["imageId"], self.case.rt.docs[self.old]["Image"])
+        with self.assertRaisesRegex(Held, "RELEASE_CID_MISMATCH"):
+            self.prove(self.new)
+        # Without every element of the receipt, or with the lock, the outcome is not proven.
+        for change in (dict(predecessorReadiness="DOWN"), dict(restoredCid=self.new), dict(rollback="HELD")):
+            receipt.write_text(json.dumps({**saved, **change}))
+            with self.assertRaisesRegex(Held, "RELEASE_TRANSACTION_OPEN"):
+                self.prove(self.old)
+        receipt.write_text(json.dumps(saved))
+        lock = self.case.root / (self.case.p["module"] + ".lock")
+        lock.mkdir()
+        with self.assertRaisesRegex(Held, "RELEASE_TRANSACTION_OPEN"):
+            self.prove(self.old)
+
+
+class HistoryTests(unittest.TestCase):
+    """Sequences of releases, with the outcomes that the executor writes."""
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        for name in ("state", "journal"):
+            (self.root / name).mkdir()
+        self.enterContext(patch.object(watch, "custody"))
+        self.enterContext(patch.object(identity, "custody"))
+        self.enterContext(patch.object(identity, "ready_head"))
+        self.runs = 0
+
+    def release(self, old, new, outcome):
+        self.runs += 1
+        plan = dict(module="m", operation="module-release", oldCid=old * 64, oldImage="image-" + old,
+                    ci=dict(imageId="image-" + new), run=self.runs)
+        source = identity.digest(plan)
+        directory = self.root / "journal" / source
+        directory.mkdir()
+        def put(name, value):
+            (directory / name).write_bytes(canonical(value))
+        put("plan.json", plan)
+        put("created.json", dict(cid=new * 64))
+        if outcome in ("READY", "RETURNED", "UNPUBLISHED"):
+            put("receipt.json", dict(status="READY", successorCid=new * 64, planSha256=source))
+        if outcome == "AUTOMATIC":
+            put("receipt.json", dict(status="HELD", rollback="ROLLED_BACK", predecessorReadiness="UP",
+                                     restoredCid=old * 64, planSha256=source))
+        if outcome in ("READY", "RETURNED"):
+            (self.root / "state/module-m.ready").write_bytes(canonical(dict(planSha256=source)))
+        if outcome in ("RETURNED", "INTERRUPTED_RETURN"):
+            put("return-intent.json", dict(cid=new * 64, planSha256=source))
+            put("return-receipt.json", dict(status="ROLLED_BACK", restoredCid=old * 64, predecessorReadiness="UP",
+                                            planSha256=source))
+
+    def current(self):
+        cid, image, _ = watch.current(self.root / "state", self.root / "journal", "m")
+        self.assertEqual(image, "image-" + cid[0])
+        return cid[0]
+
+    def test_sequences(self):
+        for sequence, expected in [
+            ([("a", "b", "AUTOMATIC")], "a"),
+            ([("a", "b", "AUTOMATIC"), ("a", "c", "AUTOMATIC")], "a"),
+            ([("a", "b", "AUTOMATIC"), ("a", "c", "READY")], "c"),
+            ([("a", "b", "READY"), ("b", "c", "AUTOMATIC")], "b"),
+            ([("a", "b", "READY"), ("b", "c", "AUTOMATIC"), ("b", "d", "READY")], "d"),
+            ([("a", "b", "READY"), ("b", "c", "RETURNED")], "b"),
+            ([("a", "b", "RETURNED"), ("a", "c", "AUTOMATIC")], "a"),
+            ([("a", "b", "INTERRUPTED_RETURN")], "a"),
+            ([("a", "b", "READY"), ("b", "c", "INTERRUPTED_RETURN")], "b"),
+        ]:
+            with self.subTest(sequence):
+                for path in (self.root / "journal").iterdir():
+                    shutil.rmtree(path)
+                (self.root / "state/module-m.ready").unlink(missing_ok=True)
+                for step in sequence:
+                    self.release(*step)
+                self.assertEqual(self.current(), expected)
+
+    def test_completed_but_unpublished_release_is_open(self):
+        self.release("a", "b", "READY")
+        self.release("b", "c", "UNPUBLISHED")
+        with self.assertRaisesRegex(Held, "RELEASE_TRANSACTION_OPEN"):
+            self.current()
+
+    def test_one_open_transaction_excludes_the_module(self):
+        self.release("a", "b", "READY")
+        self.release("b", "c", "STARTED")
+        with self.assertRaisesRegex(Held, "RELEASE_TRANSACTION_OPEN"):
+            self.current()
+
+
+class UpdateTests(unittest.TestCase):
+    def test_updated_docker_is_accepted_under_root_custody(self):
+        docker = watch.LocalDocker(configuration())
+        with patch.object(watch, "custody") as custody:
+            docker.verify()
+        self.assertEqual([call.args[0] for call in custody.call_args_list], ["/example/docker", "/example/socket"])
+
+
+@unittest.skipUnless(sys.platform == "linux", "flock")
+class QuietTests(unittest.TestCase):
+    def test_waits_for_the_real_lock_within_the_limit(self):
+        import fcntl
+        with tempfile.TemporaryDirectory() as folder:
+            held = os.open(folder, os.O_DIRECTORY)
+            fcntl.flock(held, fcntl.LOCK_EX)
+            with self.assertRaisesRegex(watch_install.Held, "TIMER_OFF_PASS_STILL_RUNNING"):
+                with watch_install.quiet(folder, 0.5):
+                    self.fail("entered during a pass")
+            release = threading.Timer(0.5, os.close, (held,))
+            release.start()
+            with watch_install.quiet(folder, 10):
+                self.assertTrue(release.finished.is_set())
+                with self.assertRaises(BlockingIOError):
+                    other = os.open(folder, os.O_DIRECTORY)
+                    self.addCleanup(os.close, other)
+                    fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
 
 class InstallTests(unittest.TestCase):
     def setUp(self):
@@ -456,6 +605,7 @@ class InstallTests(unittest.TestCase):
         self.enterContext(patch.object(watch_install, "filehash", side_effect=digest))
         self.enterContext(patch("tools.platform_restart.install.filehash", side_effect=digest))
         self.enterContext(patch.object(watch_install, "publish", side_effect=lambda p, b, m: p.write_bytes(b)))
+        self.enterContext(patch.object(watch_install, "quiet", side_effect=lambda *a: contextlib.nullcontext(), create=True))
         self.enterContext(patch.object(watch_install, "systemctl", side_effect=self.manager))
 
     def manager(self, binary, action, *rest, check=True):
@@ -476,6 +626,9 @@ class InstallTests(unittest.TestCase):
         self.assertFalse(self.enabled)
         service = (self.units / watch_install.SERVICE).read_text()
         self.assertNotRegex(service, "@[A-Z_]+@")
+        # An update of the interpreter or of Docker must not turn off the recovery.
+        self.assertEqual([line.split()[1] for line in (self.dest / "watch.sha256").read_text().splitlines()],
+                         [str(self.dest / "watch.pyz")])
         self.args.mode = "enable"
         self.assertEqual(watch_install.administer(self.args, self.dest)["status"], "ENABLED")
         self.args.mode = "remove"
@@ -494,6 +647,23 @@ class InstallTests(unittest.TestCase):
         self.args.mode, self.args.plan_sha256 = "apply", "0" * 64
         with self.assertRaisesRegex(watch_install.Held, "INSTALL_TARGET_CHANGED"):
             watch_install.configure(self.args, self.dest)
+
+    def test_the_return_waits_for_the_pass_after_stopping_the_timer(self):
+        self.install()
+        order = []
+        @contextlib.contextmanager
+        def quiet(directory, seconds):
+            self.assertEqual(directory, configuration()["receipts"])
+            self.assertGreater(seconds, 0)
+            order.append([c[0] for c in self.calls])
+            yield
+            order.append([c[0] for c in self.calls])
+        self.calls.clear()
+        self.args.mode = "disable"
+        with patch.object(watch_install, "quiet", quiet):
+            watch_install.administer(self.args, self.dest)
+        self.assertEqual(order[0], ["disable"])
+        self.assertIn("stop", order[1])
 
     def test_approved_digest_is_required(self):
         self.args.mode, self.args.plan_sha256 = "apply", "0" * 64
