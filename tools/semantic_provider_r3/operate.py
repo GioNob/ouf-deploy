@@ -444,11 +444,18 @@ def preconditions(args, observation):
                                                         for v in rows.values()), "R3_STOP_NO_RUNNING_CANDIDATE")
 
 
+def stable_observation(observation):
+    """Keep the plan stable across supervisor lease renewals."""
+    supervisor = {key: value for key, value in observation["supervisor"].items()
+                  if key not in {"reason", "activationsLastHour"}}
+    return {**observation, "supervisor": supervisor}
+
+
 def proposal(args, observation):
     preconditions(args, observation)
     state = {"schema": SCHEMA, "action": args.action, "role": args.role,
              "installRoot": args.install_root, "outputDirectory": args.output_directory,
-             "timeoutSeconds": args.timeout_seconds, "observation": observation,
+             "timeoutSeconds": args.timeout_seconds, "observation": stable_observation(observation),
              "bindings": {k: getattr(args, k) for k in ("wrapper", "wrapper_sha256", "docker",
                  "docker_sha256", "docker_socket", "systemctl", "systemctl_sha256", "nft", "nft_sha256")},
              **COUNTERS}

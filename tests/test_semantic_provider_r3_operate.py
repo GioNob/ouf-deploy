@@ -382,6 +382,14 @@ class FailedRoleStop(unittest.TestCase):
                 self.observe(self.args)
             gate.assert_not_called()
 
+    def test_requires_live_supervisor_reason_for_residue_cleanup(self):
+        self.observe(self.args)
+        self.current["supervisor"]["reason"] = "LEASE_RENEWED"
+        with patch.object(O, "failed_role_gate") as gate:
+            with self.assertRaisesRegex(O.A.OperationDenied, "R3_FAILED_ROLE_CLEANUP_SCOPE"):
+                self.observe(self.args)
+            gate.assert_not_called()
+
     def test_requires_both_live_adapter_tables_before_stop(self):
         with patch.object(O, "failed_role_gate") as gate:
             for inet, bridge in ((False, True), (True, False), (False, False)):
@@ -751,6 +759,51 @@ class PortableTests(unittest.TestCase):
                         O.apply(args, plan, {})
                 docker.assert_not_called()
                 self.assertFalse(Path(args.output_directory).exists())
+
+    def test_stop_plan_accepts_supervisor_renewal(self):
+        before = observation(True)
+        renewed = copy.deepcopy(before)
+        renewed["supervisor"].update(reason="LEASE_RENEWED", activationsLastHour=2)
+        after = successful("stop", renewed)
+        with tempfile.TemporaryDirectory() as folder:
+            args = arguments("stop", str(Path(folder) / "result"))
+            plan = O.proposal(args, before)
+            self.assertEqual(O.proposal(args, renewed)["planSha256"], plan["planSha256"])
+            args.plan_sha256 = plan["planSha256"]
+            report = dict(O.COUNTERS)
+            with patch.object(O, "observe", side_effect=[renewed, after]), \
+                    patch.object(O, "preconditions", wraps=O.preconditions) as preconditions, \
+                    patch.object(O, "docker"), \
+                    patch.object(O.I, "native_switch", return_value=SimpleNamespace(sync=lambda _: None)), \
+                    patch.object(O.I, "write_once"):
+                O.apply(args, plan, report)
+            preconditions.assert_called_once_with(args, renewed)
+            self.assertEqual(renewed["supervisor"]["reason"], "LEASE_RENEWED")
+            self.assertEqual(report["status"], O.SUCCESS["stop"])
+            self.assertEqual(report["dockerStopRequests"], 2)
+
+    def test_stop_rejects_stable_supervisor_drift(self):
+        before = observation(True)
+        before["supervisor"]["semanticEpoch"] = "a" * 64
+        drift = {
+            "state": "WAITING",
+            "epochs": {"adapter": 2, "southbound": 1},
+            "authorizationSequence": 2,
+            "semanticEpoch": "b" * 64,
+        }
+        with tempfile.TemporaryDirectory() as folder:
+            args = arguments("stop", str(Path(folder) / "result"))
+            plan = O.proposal(args, before)
+            args.plan_sha256 = plan["planSha256"]
+            for key, value in drift.items():
+                with self.subTest(field=key):
+                    current = copy.deepcopy(before)
+                    current["supervisor"][key] = value
+                    with patch.object(O, "observe", return_value=current), patch.object(O, "docker") as docker:
+                        with self.assertRaisesRegex(O.A.OperationDenied, "R3_PLAN_DIGEST_CHANGED"):
+                            O.apply(args, plan, {})
+                    docker.assert_not_called()
+                    self.assertFalse(Path(args.output_directory).exists())
 
     def test_stop_targets_only_running_role(self):
         before = observation(True)
