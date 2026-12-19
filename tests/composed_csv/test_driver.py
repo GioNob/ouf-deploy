@@ -9,7 +9,8 @@ from datasets.generate import generate
 from fake_server import BASE, TRAP, StrictServer, step
 from tools.composed_csv.driver.__main__ import main
 from tools.composed_csv.driver.common import Divergence, canonical, config, parse
-from tools.composed_csv.driver.decisions import Decisions
+from tools.composed_csv.driver.decisions import Decisions, NoFitBlocked
+from tools.composed_csv.driver.mcp import DECIDE
 from tools.composed_csv.driver.evidence import Report
 from tools.composed_csv.driver.mcp import Gateway, https
 from tools.composed_csv.driver.review_flow import Flow, run
@@ -29,6 +30,37 @@ class DriverTests(unittest.TestCase):
                                     lineBytes=32768, csvBytes=10485760))
         self.view = io.BytesIO()
         self.load("A")
+
+    def test_no_fit_uses_only_offered_actions(self):
+        choice = parse(self.lines.splitlines()[2])
+        flow = Flow(Mock(tools={DECIDE}), "A.csv", self.raw, None, self.notes, self.oracle, None)
+        flow.items = [dict(ordinal=n, name=name, disposition=dict(kind="OPEN"))
+                      for n, name in enumerate(self.server.header)]
+        flow.taken, flow.reading, flow.revision = choice, choice["csvPlan"], 2
+        flow.searched = {(n, text.casefold()) for n, name in enumerate(self.server.header)
+                         for text in choice["search"].get(name, [])}
+
+        def option(key, **args):
+            return dict(tool=DECIDE, reasonCode="NO_FIT_CANDIDATE",
+                        arguments=dict(commandKey=key, expectedRevision=17, **args))
+
+        exclude = option("e", decisions=[dict(ordinal=n, action="EXCLUDE") for n in range(2, 6)])
+        link = option("l", rowAction="PROPOSE")
+        search = option("s", decisions=[dict(ordinal=n, action="REFORMULATE") for n in range(5)])
+        _, args = flow.choose([link, exclude, search])
+        self.assertEqual(args["decisions"], [dict(ordinal=5, action="EXCLUDE",
+                                                  reason=choice["noFit"]["ordine"]["reason"])])
+        self.assertEqual(args["commandKey"], "e")
+        with self.assertRaisesRegex(NoFitBlocked, "link.*comune"):
+            flow.choose([search])
+        _, args = flow.choose([search, link])
+        self.assertEqual(args["commandKey"], "l")
+        plan = args["csvPlan"]
+        self.assertEqual(len(plan["nodes"]), 1)
+        self.assertEqual({k for k, v in plan["fields"].items() if v.get("node") == plan["nodes"][0]["id"]},
+                         {"indirizzo", "comune", "cap"})
+        self.assertEqual(plan["key"], ["codice_plesso"])
+        self.assertNotIn("OPEN", json.dumps(plan))
 
     def load(self, stem):
         self.oracle = parse((self.files / (stem + ".oracle.json")).read_bytes())

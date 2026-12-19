@@ -7,6 +7,7 @@ from collections import Counter
 from datetime import datetime
 
 from .common import digest, fingerprint, require, sha, uuid
+from .decisions import NoFitBlocked
 
 # Unicode White_Space di CellWhitespace, senza i separatori U+001C–001F di str.strip().
 WHITESPACE = ("\t\n\v\f\r \x85\xa0\u1680\u2028\u2029\u202f\u205f\u3000"
@@ -189,6 +190,10 @@ def inspect_card(card, raw, asset, unit, station, challenge, proposal, items, ow
                     and leaf["dataAccessLabel"] == "RESTRICTED" and any(field in key for key in keys),
                     "chiave locale discordante o non riservata")
         else:
+            if spec.get("node") and spec["node"] not in ("record", "dataset"):
+                require(leaf["target"].get("node") == spec["node"], "oggetto collegato discordante")
+                if not disp.get("publicationRef"):
+                    raise NoFitBlocked(f"Proprietà collegata di {field} non verificabile nella bozza MCP")
             require(leaf["action"] == "INCLUDE" and leaf["target"]["propertyIri"] == disp["publicationRef"]["semanticId"]
                     and (leaf["target"]["role"] == "IDENTITY") == any(field in key for key in keys),
                     "proprietà o ruolo discordante")

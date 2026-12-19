@@ -154,6 +154,55 @@ def search_again(report, options, items, texts, searched, refused=True):
     return ready[0]
 
 
+class NoFitBlocked(Exception):
+    """La scelta della persona non è applicabile alle alternative di MCP."""
+
+
+def no_fit(options, items, reading, intents):
+    names = {item["ordinal"]: item["name"] for item in items}
+    pending = {}
+    exclusions, plans = [], []
+    for args in options:
+        if args.get("rowAction") == "PROPOSE" and "csvPlan" not in args:
+            plans.append(args)
+        batch = []
+        for change in args.get("decisions", []):
+            name = names.get(change["ordinal"])
+            if name is None:
+                raise NoFitBlocked("NO_FIT_CANDIDATE: posizione estranea alla bozza")
+            intent = intents.get(name, {})
+            pending[name] = intent.get("action")
+            if change["action"] == "EXCLUDE" and pending[name] == "exclude":
+                batch.append(dict(change, reason=intent["reason"]))
+        if batch:
+            exclusions.append(dict(args, decisions=batch))
+    # Una sola alternativa per turno. Dopo EXCLUDE si attende la nuova bozza.
+    if len(exclusions) == 1:
+        return exclusions[0]
+    if not pending and plans:
+        pending = {i["name"]: intents[i["name"]]["action"] for i in items
+                   if i["name"] in intents and i["disposition"].get("kind") == "OPEN"}
+    for name, action in pending.items():
+        if action == "exclude":
+            raise NoFitBlocked(f"NO_FIT_CANDIDATE: exclude assente o ambiguo per {name}")
+    links = [name for name, action in pending.items() if action == "link"]
+    if not links or len(plans) != 1:
+        wanted = "link" if links else "chiave locale o scelta del copione"
+        raise NoFitBlocked(f"NO_FIT_CANDIDATE: {wanted} non disponibile per {', '.join(links or pending) or 'la bozza'}")
+    plan = deepcopy(reading)
+    for name in links:
+        if name in plan.get("key", []):
+            raise NoFitBlocked(f"NO_FIT_CANDIDATE: link incompatibile con la chiave {name}")
+        node = intents[name]["node"]
+        field = plan["fields"].setdefault(name, {})
+        if field.get("node") or field.get("target"):
+            raise NoFitBlocked(f"NO_FIT_CANDIDATE: collegamento già tentato o destinazione fissata per {name}")
+        field.update(node=node["id"], reason=node["reason"])
+        if node not in plan.setdefault("nodes", []):
+            plan["nodes"].append(node)
+    return dict(plans[0], csvPlan=plan)
+
+
 def proposal(gateway, decisions, items, class_ref, revision, feedback, recheck, choice=None):
     """Con choice si ripresenta la stessa lettura del chatbot, dopo una nuova ricerca delle proprietà."""
     columns = {s["name"]: s for s in map(selection, items)}
@@ -161,6 +210,13 @@ def proposal(gateway, decisions, items, class_ref, revision, feedback, recheck, 
                                                   columns=list(columns.values()), feedback=feedback, recheck=recheck)
     taken = deepcopy(choice)
     local = choice.pop("localKey", "")
+    intents = choice.pop("noFit", {})
+    require(isinstance(intents, dict) and intents.keys() <= columns.keys() and all(
+        isinstance(i, dict) and (
+            i.get("action") == "exclude" and isinstance(i.get("reason"), str) and i["reason"].strip()
+            or i.get("action") == "link" and isinstance(i.get("node"), dict)
+            and i["node"].get("id") and i["node"].get("reason") and i["node"].get("path"))
+        for i in intents.values()), "intenti NO_FIT_CANDIDATE non validi")
     texts = choice.pop("search", {})
     require(texts.keys() <= columns.keys() and all(
         isinstance(t, list) and t and all(isinstance(x, str) and x.strip() for x in t) for t in texts.values()),

@@ -123,6 +123,16 @@ def choices(domain, edge, layout):
                 names = {HEADERS[domain][i]: name for i, name in layout}
                 search = {names.get(k, k): v for k, v in search.items()}
             choice["search"] = search
+            # Ipotesi del chatbot da verificare in MCP, senza decisioni di accesso.
+            address = dict(id="sede", parent="record", portion="", evidenceRefs=["file"],
+                           reason="Le colonne descrivono insieme l'indirizzo del plesso.",
+                           path=[dict(propertyIri="https://w3id.org/italia/onto/CLV/hasAddress",
+                                      classIri="https://w3id.org/italia/onto/CLV/Address",
+                                      direction="FORWARD", key=[], optionalKey=False)])
+            choice["noFit"] = {name: dict(action="link", node=address)
+                               for i, name in layout if i in (2, 3, 4)}
+            choice["noFit"]["ordine"] = dict(action="exclude", reason=(
+                "Nessuna proprietà verificata per l'ordine di scuola. Conservo il dato nel file."))
         yield choice
 
 

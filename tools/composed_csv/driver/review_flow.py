@@ -8,7 +8,7 @@ import traceback
 from datetime import datetime
 
 from .common import Divergence, digest, fingerprint, require, sha, uuid
-from .decisions import local_fields, local_key, proposal, row_class, search_again
+from .decisions import NoFitBlocked, local_fields, local_key, no_fit, proposal, row_class, search_again
 from .evidence import Report, challenge_expiry, check_feedback, compare, inspect_access, inspect_card, openable, reasons, same_notes
 from .publication import HIDDEN, Publication
 from .mcp import COMMANDS, DECIDE, PLAN, PREPARE, PREVIEW, PROFILE, READ, SEARCH, UPLOAD, WAIT, Gateway, https
@@ -284,7 +284,7 @@ class Flow:
             self.report.passed("profilo e proposta")
         return DECIDE, dict(args, csvPlan=self.reading)
 
-    def choose(self, options):
+    def choose(self, options, reason=None):
         calls = [(a["tool"], a["arguments"]) for a in options if a.get("tool") in self.gateway.tools]
         local = [args for tool, args in calls if tool == DECIDE and local_fields(args.get("csvPlan") or {})]
         if local and self.reading:
@@ -293,6 +293,26 @@ class Flow:
             return DECIDE, args
         searches = [args for tool, args in calls if tool == DECIDE
                     and {d.get("action") for d in args.get("decisions", [])} == {"REFORMULATE"}]
+        if reason == "NO_FIT_CANDIDATE" or any(a.get("reasonCode") == "NO_FIT_CANDIDATE" for a in options):
+            if not self.reading and self.again:
+                # MCP può chiedere la scelta successiva senza una nuova TABLE_DRAFT.
+                self.revision += 1
+                self.reading, self.again = self.again["csvPlan"], None
+            if not self.reading:
+                raise NoFitBlocked("NO_FIT_CANDIDATE: manca la proposta da correggere")
+            search = self.next_search(searches, refused=False)
+            if search:
+                return self.search(search)
+            args = no_fit([a for tool, a in calls if tool == DECIDE], self.items, self.reading,
+                          self.taken.get("noFit", {}))
+            if "decisions" in args:
+                self.report.exchange("exclude", "chatbot", "driver")
+                self.asked = args["expectedRevision"], set()
+                return self.search(args)
+            self.report.exchange("link", "chatbot", "driver")
+            self.reading, self.proposal_key = args["csvPlan"], args["commandKey"]
+            self.taken["csvPlan"] = self.reading
+            return DECIDE, args
         # Solo dopo una proposta rifiutata: prima della proposta, anche per la rettifica, la ricerca è facoltativa.
         plans = [args for tool, args in calls if tool == DECIDE and args.get("rowAction") == "PROPOSE"]
         if self.postponed == "plan" and self.reading and self.draft and self.items and not self.draft.get("nextCursor"):
@@ -471,9 +491,11 @@ class Flow:
                 human = humans[0]["human"]
                 dates.append(humans[0].get("deadline"))
                 options = [opt for opt in options if not opt.get("human")] or humans
-            tool, args = self.choose(options)
+            tool, args = self.choose(options, step.get("reasonCode"))
             step = next((opt for opt in options if opt.get("arguments") is args), step)
         else:
+            if step.get("reasonCode") == "NO_FIT_CANDIDATE" and not step.get("tool"):
+                raise NoFitBlocked("NO_FIT_CANDIDATE: nessuna alternativa offerta da MCP")
             tool, args = step.get("tool"), step.get("arguments")
         require(tool in self.gateway.tools and isinstance(args, dict), "next senza strumento pubblicato o argomenti")
         dates.extend([step.get("deadline"), (human or {}).get("expiresAt")])
@@ -536,6 +558,8 @@ def run(cfg, filename, raw, decisions, notes, transport=https, *, oracle=None, o
         flow = Flow(gateway, filename, raw, decisions, notes, oracle, outcome_file, opening, declared)
         flow.run()
         require(time.monotonic() <= gateway.end, "tempo esaurito")
+    except NoFitBlocked as error:
+        report.finish("BLOCKED", str(error))
     except Divergence as error:
         report.finish("ERROR", str(error))
     except (OSError, http.client.HTTPException):
@@ -545,7 +569,7 @@ def run(cfg, filename, raw, decisions, notes, transport=https, *, oracle=None, o
         # La traccia va solo su stderr: serve a capire se il difetto è del driver o del documento.
         traceback.print_exc(limit=6, file=sys.stderr)
         report.finish("ERROR", "documento non conforme")
-    if flow and flow.checking_first:
+    if flow and flow.checking_first and report.current["outcome"] != "BLOCKED":
         report.steps[0]["checks"]["verifica R1"] = "FAIL"
         report.steps[0].update(outcome="ERROR", firstDivergence=report.current["firstDivergence"],
                                receiptEvidence="ricevuta R1 non valida")
