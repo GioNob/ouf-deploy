@@ -51,11 +51,22 @@ class Decisions:
 
 def row_class(gateway, decisions, options, row, columns):
     refs = [a["rowClassChoice"]["classRef"] for a in options if a["rowClassChoice"].get("classRef")]
+    searched = getattr(decisions, "class_search", None)
+    if searched is not None and refs:
+        # Dopo la ricerca con la descrizione il chatbot sceglie fra le classi trovate,
+        # con la stessa descrizione e senza una nuova riga del copione: la raccomandata, altrimenti la prima.
+        decisions.class_search = None
+        selected = row.get("recommendedRef") if row.get("recommendedRef") in refs else refs[0]
+        return next(a for a in options if a["rowClassChoice"].get("classRef") == selected)
     choice = decisions.choose(gateway, "class", columns=columns, candidates=refs,
                               recommended=row.get("recommendedRef"))
     require(choice.keys() == {"event", "select", "reason"} and choice["reason"].strip(),
             "scelta della classe non valida")
     selected = choice["select"]
+    abstain = [a for a in options if a["rowClassChoice"].get("action") == "ABSTAIN"]
+    if selected == "only" and not refs and abstain:
+        # Nessuna classe offerta: come il chatbot, ripete la ricerca con la descrizione della persona.
+        selected = "abstain"
     if selected == "only":
         require(len(refs) == 1, "classe assente o ambigua")
         selected = refs[0]
@@ -66,6 +77,9 @@ def row_class(gateway, decisions, options, row, columns):
     else:
         matches = [a for a in options if selected and a["rowClassChoice"].get("classRef") == selected]
     require(len(matches) == 1, "classe assente o ambigua")
+    if selected == "abstain":
+        decisions.class_search = choice["reason"].strip()
+        return dict(matches[0], rowClassChoice=dict(matches[0]["rowClassChoice"], reason=choice["reason"].strip()))
     return matches[0]
 
 
