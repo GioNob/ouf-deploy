@@ -129,8 +129,9 @@ def choices(domain, edge, layout):
                            path=[dict(propertyIri="https://w3id.org/italia/onto/CLV/hasAddress",
                                       classIri="https://w3id.org/italia/onto/CLV/Address",
                                       direction="FORWARD", key=[], optionalKey=False)])
+            # Una colonna della chiave resta nella riga: si collegano solo le altre.
             choice["noFit"] = {name: dict(action="link", node=address)
-                               for i, name in layout if i in (2, 3, 4)}
+                               for i, name in layout if i in (2, 3, 4) and name not in plan.get("key", [])}
             choice["noFit"]["ordine"] = dict(action="exclude", reason=(
                 "Nessuna proprietà verificata per l'ordine di scuola. Conservo il dato nel file."))
         yield choice
