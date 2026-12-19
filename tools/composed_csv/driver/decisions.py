@@ -95,12 +95,16 @@ def local_fields(plan):
             if spec.get("target", {}).get("role") == "LOCAL_KEY"}
 
 
+def key_fields(plan):
+    return set(plan.get("key", [])).union(*(g.get("key", []) for g in plan.get("groups", [])))
+
+
 def local_key(report, options, reading, answer):
     """MCP chiede se un codice senza proprietà pubblicata può distinguere le righe senza essere pubblicato."""
     require(len(options) == 1, "chiave locale ambigua")
     plan = options[0]["csvPlan"]
     local = local_fields(plan)
-    keys = set(plan.get("key", [])).union(*(g.get("key", []) for g in plan.get("groups", [])))
+    keys = key_fields(plan)
     require(local <= keys and not local_fields(reading)
             and all(plan.get(k) == reading.get(k) for k in ("grain", "reason", "answer", "key", "groups"))
             and {k: v for k, v in plan["fields"].items() if k not in local}
@@ -159,6 +163,8 @@ class NoFitBlocked(Exception):
 
 
 def no_fit(options, items, reading, intents):
+    keys = key_fields(reading)
+    intents = {name: intent for name, intent in intents.items() if name not in keys}
     names = {item["ordinal"]: item["name"] for item in items}
     pending = {}
     exclusions, plans = [], []
@@ -191,8 +197,6 @@ def no_fit(options, items, reading, intents):
         raise NoFitBlocked(f"NO_FIT_CANDIDATE: {wanted} non disponibile per {', '.join(links or pending) or 'la bozza'}")
     plan = deepcopy(reading)
     for name in links:
-        if name in plan.get("key", []):
-            raise NoFitBlocked(f"NO_FIT_CANDIDATE: link incompatibile con la chiave {name}")
         node = intents[name]["node"]
         field = plan["fields"].setdefault(name, {})
         if field.get("node") or field.get("target"):

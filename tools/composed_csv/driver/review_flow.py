@@ -287,17 +287,18 @@ class Flow:
     def choose(self, options, reason=None):
         calls = [(a["tool"], a["arguments"]) for a in options if a.get("tool") in self.gateway.tools]
         local = [args for tool, args in calls if tool == DECIDE and local_fields(args.get("csvPlan") or {})]
+        searches = [args for tool, args in calls if tool == DECIDE
+                    and {d.get("action") for d in args.get("decisions", [])} == {"REFORMULATE"}]
+        missing = reason == "NO_FIT_CANDIDATE" or any(a.get("reasonCode") == "NO_FIT_CANDIDATE" for a in options)
+        if (local or missing) and not self.reading and self.again:
+            # MCP può chiedere la scelta successiva senza una nuova TABLE_DRAFT.
+            self.revision += 1
+            self.reading, self.again = self.again["csvPlan"], None
         if local and self.reading:
             args = local_key(self.report, local, self.reading, self.local_answer)
             self.reading, self.proposal_key = args["csvPlan"], args["commandKey"]
             return DECIDE, args
-        searches = [args for tool, args in calls if tool == DECIDE
-                    and {d.get("action") for d in args.get("decisions", [])} == {"REFORMULATE"}]
-        if reason == "NO_FIT_CANDIDATE" or any(a.get("reasonCode") == "NO_FIT_CANDIDATE" for a in options):
-            if not self.reading and self.again:
-                # MCP può chiedere la scelta successiva senza una nuova TABLE_DRAFT.
-                self.revision += 1
-                self.reading, self.again = self.again["csvPlan"], None
+        if missing:
             if not self.reading:
                 raise NoFitBlocked("NO_FIT_CANDIDATE: manca la proposta da correggere")
             search = self.next_search(searches, refused=False)

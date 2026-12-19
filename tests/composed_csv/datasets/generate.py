@@ -132,6 +132,8 @@ def choices(domain, edge, layout):
             # Una colonna della chiave resta nella riga: si collegano solo le altre.
             choice["noFit"] = {name: dict(action="link", node=address)
                                for i, name in layout if i in (2, 3, 4) and name not in plan.get("key", [])}
+            if compound:
+                choice["noFit"]["codice_plesso"] = dict(action="exclude", reason="Codice interno, non pubblicato")
             choice["noFit"]["ordine"] = dict(action="exclude", reason=(
                 "Nessuna proprietà verificata per l'ordine di scuola. Conservo il dato nel file."))
         yield choice

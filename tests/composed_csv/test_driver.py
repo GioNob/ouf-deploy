@@ -31,6 +31,26 @@ class DriverTests(unittest.TestCase):
         self.view = io.BytesIO()
         self.load("A")
 
+    def test_no_fit_then_local_compound_key(self):
+        choice = parse(self.lines.splitlines()[1])
+        flow = Flow(Mock(tools={DECIDE}), "A.csv", self.raw, None, self.notes, self.oracle, None)
+        flow.items = [dict(ordinal=n, name=name) for n, name in enumerate(self.server.header)]
+        flow.taken, flow.reading, flow.revision = choice, choice["csvPlan"], 1
+        flow.local_answer = choice["localKey"]
+        exclude = dict(tool=DECIDE, reasonCode="NO_FIT_CANDIDATE",
+                       arguments=dict(expectedRevision=17, decisions=[dict(ordinal=0, action="EXCLUDE")]))
+        search = dict(tool=DECIDE, arguments=dict(expectedRevision=17,
+                      decisions=[dict(ordinal=2, action="REFORMULATE")]))
+        flow.searched = {(2, text) for text in choice["search"]["comune"]}
+        _, args = flow.choose([search, exclude])
+        self.assertEqual(args["decisions"], [dict(ordinal=0, action="EXCLUDE", reason="Codice interno, non pubblicato")])
+        plan = choice["csvPlan"]
+        fields = dict(plan["fields"], comune=dict(target=dict(role="LOCAL_KEY", node="record", direction="FORWARD")))
+        local = dict(tool=DECIDE, arguments=dict(commandKey="k", rowAction="PROPOSE", csvPlan=dict(plan, fields=fields)))
+        self.assertEqual(flow.choose([search, local]), (DECIDE, local["arguments"]))
+        self.assertEqual(flow.revision, 1)
+        self.assertNotIn("codice_plesso", parse(self.lines.splitlines()[2])["noFit"])
+
     def test_no_fit_uses_only_offered_actions(self):
         choice = parse(self.lines.splitlines()[2])
         flow = Flow(Mock(tools={DECIDE}), "A.csv", self.raw, None, self.notes, self.oracle, None)
