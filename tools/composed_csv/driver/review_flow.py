@@ -2,7 +2,9 @@
 import csv
 import http.client
 import re
+import sys
 import time
+import traceback
 from datetime import datetime
 
 from .common import Divergence, digest, fingerprint, require, sha, uuid
@@ -145,7 +147,8 @@ class Flow:
         if self.terms:
             # La base dei termini dipende da lotto e fase, la revisione è quella della bozza.
             require(status == "CSV_TERMS" and not self.prepared, "stazione TERMS incoerente")
-            sha(obs["basisHash"])
+            if "basisHash" in obs or data is not None:
+                sha(obs["basisHash"])
         if data is not None:
             self.bind(data, plan_basis=not self.terms)
             identity = data["sourceId"], uuid(data["practiceRef"]), uuid(data["modelId"])
@@ -539,6 +542,8 @@ def run(cfg, filename, raw, decisions, notes, transport=https, *, oracle=None, o
         report.finish("ERROR", "trasporto o materiale di sessione indisponibile")
     except (csv.Error, re.error, ValueError, KeyError, TypeError, IndexError, AttributeError,
             StopIteration, RecursionError, OverflowError):
+        # La traccia va solo su stderr: serve a capire se il difetto è del driver o del documento.
+        traceback.print_exc(limit=6, file=sys.stderr)
         report.finish("ERROR", "documento non conforme")
     if flow and flow.checking_first:
         report.steps[0]["checks"]["verifica R1"] = "FAIL"

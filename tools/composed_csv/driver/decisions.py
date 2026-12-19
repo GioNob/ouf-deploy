@@ -58,6 +58,13 @@ def row_class(gateway, decisions, options, row, columns):
         # La descrizione resta valida finché MCP non applica la scelta (es. TRANSIENT_OWNER_WAIT e nuova lettura).
         selected = row.get("recommendedRef") if row.get("recommendedRef") in refs else refs[0]
         return next(a for a in options if a["rowClassChoice"].get("classRef") == selected)
+    abstain = [a for a in options if a["rowClassChoice"].get("action") == "ABSTAIN"]
+    if searched is not None and not refs and abstain:
+        # La ricerca con la descrizione non è ancora applicata (MCP l'ha rinviata): si ripete la stessa,
+        # al massimo tre volte, senza consumare una nuova riga del copione.
+        decisions.class_retries = getattr(decisions, "class_retries", 0) + 1
+        require(decisions.class_retries <= 3, "nessuna classe trovata con la descrizione della persona")
+        return dict(abstain[0], rowClassChoice=dict(abstain[0]["rowClassChoice"], reason=searched))
     choice = decisions.choose(gateway, "class", columns=columns, candidates=refs,
                               recommended=row.get("recommendedRef"))
     require(choice.keys() == {"event", "select", "reason"} and choice["reason"].strip(),
