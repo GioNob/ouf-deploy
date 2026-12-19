@@ -55,7 +55,7 @@ def row_class(gateway, decisions, options, row, columns):
     if searched is not None and refs:
         # Dopo la ricerca con la descrizione il chatbot sceglie fra le classi trovate,
         # con la stessa descrizione e senza una nuova riga del copione: la raccomandata, altrimenti la prima.
-        decisions.class_search = None
+        # La descrizione resta valida finché MCP non applica la scelta (es. TRANSIENT_OWNER_WAIT e nuova lettura).
         selected = row.get("recommendedRef") if row.get("recommendedRef") in refs else refs[0]
         return next(a for a in options if a["rowClassChoice"].get("classRef") == selected)
     choice = decisions.choose(gateway, "class", columns=columns, candidates=refs,

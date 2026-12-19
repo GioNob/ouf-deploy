@@ -109,9 +109,20 @@ def choices(domain, edge, layout):
         # localKey vale solo se MCP non trova una proprietà pubblicata per la chiave.
         choice = {"event": "plan", "revision": revision, "csvPlan": plan,
                   "localKey": "Il codice serve solo a distinguere le righe, senza pubblicarlo."}
+        # Altre parole per la colonna, usate solo se MCP offre una nuova ricerca.
         if domain == "C":
-            # Altre parole per la colonna, usate solo se MCP offre una nuova ricerca.
             choice["search"] = {"recapito": ["indirizzo completo"]}
+        elif domain == "A":
+            search = {"codice_plesso": ["codice meccanografico", "identificativo"],
+                      "comune": ["comune", "denominazione del comune"],
+                      "indirizzo": ["indirizzo", "indirizzo completo"],
+                      "cap": ["codice di avviamento postale", "CAP"],
+                      "ordine": ["ordine di scuola", "grado di istruzione"],
+                      "denominazione": ["denominazione", "nome"]}
+            if edge:
+                names = {HEADERS[domain][i]: name for i, name in layout}
+                search = {names.get(k, k): v for k, v in search.items()}
+            choice["search"] = search
         yield choice
 
 
