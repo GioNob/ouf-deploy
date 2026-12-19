@@ -31,6 +31,7 @@ class Flow:
         self.draft = self.reading = self.chosen = self.draft_revision = None
         self.items, self.fragments, self.feedback, self.recheck = [], [], [], []
         self.revision = self.version = 0
+        self.terms = False
         self.keys, self.cycles = {}, {}
         self.taken = self.again = self.searching = None
         self.searched, self.asked, self.postponed = set(), None, None  # ultimo comando rimandato da MCP
@@ -41,7 +42,7 @@ class Flow:
     def step(self):
         return self.report.current
 
-    def bind(self, obj):
+    def bind(self, obj, *, plan_basis=True):
         # Anche una proiezione parziale può smentire un'identità già acquisita.
         for key in ("assetId", "fileHash", "jobId", "profileId", "profileVersion", "unitRef",
                     "handoffId", "analysisId", "sourceId", "practiceRef", "modelId", "publicationRef",
@@ -55,7 +56,7 @@ class Flow:
             self.bind(obj["unitProfileRef"])
         if self.unit and "unitProfileRef" in obj:
             require(obj["unitProfileRef"] == self.unit, "unità diversa dal piano")
-        if self.revision and "basisHash" in obj:
+        if plan_basis and self.revision and "basisHash" in obj:
             require(self.bases.setdefault(self.revision, obj["basisHash"]) == obj["basisHash"],
                     "base cambiata sulla stessa revisione")
         if self.prepared:
@@ -70,7 +71,8 @@ class Flow:
         if projected is not args:
             self.bind(projected)
         if projected.get("view") == "ROW_MODEL":
-            require(projected.get("expectedRevision", self.revision) == self.revision, "altra revisione ROW_MODEL")
+            expected = self.draft_revision if self.terms else self.revision
+            require(projected.get("expectedRevision", expected) == expected, "altra revisione ROW_MODEL")
         if tool == SEARCH:
             self.publication.search(args, self.identity)
         if tool not in COMMANDS or self.gateway.resuming:
@@ -135,17 +137,24 @@ class Flow:
             self.items.append(item)
 
     def model(self, obs, args, step):
-        require(self.revision and type(obs["revision"]) is int and obs["revision"] == self.revision
+        expected = self.draft_revision if self.terms else self.revision
+        require(self.revision and type(obs["revision"]) is int and obs["revision"] == expected
                 and obs["analysisId"] == self.refs["analysisId"], "osservazione di altra revisione")
         data = obs.get("data")
         status = (data or obs).get("status")
+        if self.terms:
+            # La base dei termini dipende da lotto e fase, la revisione è quella della bozza.
+            require(status == "CSV_TERMS" and not self.prepared, "stazione TERMS incoerente")
+            sha(obs["basisHash"])
         if data is not None:
-            self.bind(data)
+            self.bind(data, plan_basis=not self.terms)
             identity = data["sourceId"], uuid(data["practiceRef"]), uuid(data["modelId"])
             require(self.identity in (None, identity) and data["batchId"] == obs["analysisId"]
                     and type(data["version"]) is int and data["version"] >= self.version,
                     "pratica, modello, batch o versione discordante")
             self.identity, self.version = identity, data["version"]
+            if self.terms:
+                return
             if self.revision == 2:
                 require(obs["basisHash"] != self.first["progress"]["basisHash"], "base R1 riutilizzata")
             offset = args.get("offset", 0)
@@ -192,7 +201,9 @@ class Flow:
             self.report.start(2)
 
     def observe(self, obs, step, args):
-        self.bind(obs)
+        if "station" in obs or "tableDraft" in obs or "revision" in obs:
+            self.terms = obs.get("station") == "TERMS"
+        self.bind(obs, plan_basis=not self.terms)
         self.bind(obs.get("origin", {}))
         if obs.get("unitSummary", {}).get("singleReadyUnitRef"):
             self.bind({"unitRef": obs["unitSummary"]["singleReadyUnitRef"]})
@@ -434,6 +445,10 @@ class Flow:
             return  # un'attesa chiesta da MCP può durare minuti: la limitano tempo e richieste del giro
         # I token, le chiavi e i codici diagnostici non rappresentano progressi.
         state = {k: obs[k] for k in ("phase", "revision", "counts", "station", "status", "state") if k in obs}
+        if obs.get("station") == "TERMS":
+            # Il numero di termini preparati è esposto solo nel messaggio di avanzamento.
+            state.update(basis=obs.get("basisHash"), verified=obs.get("data", {}).get("columnsVerified"),
+                         progress=step.get("userMessage"))
         state.update(owner=self.version, modelState=obs.get("data", {}).get("status"), changes=bool(self.feedback),
                      proposals=self.revision, human=bool(self.first), approved=self.publication.approved)
         page = {k: args[k] for k in ("view", "offset", "jobId", "unitRef") if k in args}
@@ -464,7 +479,12 @@ class Flow:
             require(tool not in COMMANDS, "continuazione THS con comando estraneo")
             self.bind(args)
             self.bind(args.get("resumeArguments", {}))
-            self.human(human, deadline)
+            if self.terms and human.get("decisionKind") == "APPROVE_EACH_ROW":
+                require(tool in (WAIT, READ), "continuazione termini inattesa")
+                self.bind(human)
+                self.report.record(human)
+            else:
+                self.human(human, deadline)
         elif "pollAfterSeconds" in step:
             delay = step.get("pollAfterSeconds", 0)
             require(0 <= delay < self.gateway.end - time.monotonic(), "tempo di attesa esaurito")

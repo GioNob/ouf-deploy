@@ -12,7 +12,7 @@ from tools.composed_csv.driver.common import Divergence, canonical, config, pars
 from tools.composed_csv.driver.decisions import Decisions
 from tools.composed_csv.driver.evidence import Report
 from tools.composed_csv.driver.mcp import Gateway, https
-from tools.composed_csv.driver.review_flow import run
+from tools.composed_csv.driver.review_flow import Flow, run
 
 
 class DriverTests(unittest.TestCase):
@@ -144,6 +144,39 @@ class DriverTests(unittest.TestCase):
         steps = self.drive()
         self.assertEqual(steps[0]["outcome"], "ERROR")
         self.assertEqual(self.server.posts, 0)
+
+    def test_terms_then_row_model(self):
+        from tools.composed_csv.driver.mcp import READ, WAIT
+        gateway = Mock(report=Report(), tools={READ, WAIT}, resuming=False, end=float("inf"))
+        flow = Flow(gateway, "A.csv", self.raw, None, self.notes, None, None)
+        flow.revision, flow.draft_revision = 1, 9
+        self.server.revision = 1
+        self.server.basis = "sha256:" + "c"*64
+        model = self.server.station("VERIFYING")
+        model["station"] = "ROW_MODEL"
+        flow.refs["analysisId"] = model["analysisId"]
+        args = dict(analysisId=model["analysisId"], view="ROW_MODEL")
+        read = dict(action="CALL_TOOL", tool=READ, arguments=args)
+        terms = dict(model, station="TERMS", revision=9, basisHash="sha256:" + "a"*64,
+                     data=dict(model["data"], status="CSV_TERMS"))
+        flow.observe(terms, read, {})
+        self.assertEqual(flow.follow(read), (READ, args))
+        wait = dict(resumeArguments=dict(args, expectedRevision=9))
+        poll = dict(action="POLL", tool=WAIT, arguments=wait, pollAfterSeconds=0)
+        flow.observe(dict(terms, basisHash="sha256:" + "b"*64), poll, args)
+        flow.before(*flow.follow(poll))
+        human = dict(human=dict(decisionKind="APPROVE_EACH_ROW"))
+        self.assertEqual(flow.follow(dict(alternatives=[human, poll])), (WAIT, wait))
+        gateway.card.assert_not_called()
+        self.assertFalse(flow.bases)
+        self.assertIsNone(flow.station)
+        with self.assertRaises(Divergence):
+            flow.observe(dict(terms, data=dict(terms["data"], version=0)), read, args)
+        flow.observe(model, read, args)
+        self.assertEqual(flow.bases, {1: model["basisHash"]})
+        self.assertIs(flow.station, model)
+        with self.assertRaises(Divergence):
+            flow.observe(dict(model, revision=9), read, args)
 
     def test_motivated_block_only(self):
         for codes in ([], [{"reasonCode": "RANGE_MISMATCH"}]):
