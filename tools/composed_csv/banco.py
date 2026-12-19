@@ -25,6 +25,7 @@ import materiale
 import mappe
 import sorgenti
 import umano
+import frame
 from config import MODULI, QUI, Banco, esegui
 
 # Ogni gruppo parte quando il precedente è pronto.
@@ -125,17 +126,24 @@ def accendi(banco: Banco, proposte: bool = True) -> None:
         _passo(banco, "/servizi/prova.py", "proposte")
 
 
-def sostituisci(banco: Banco, moduli: list[str]) -> None:
+def _riavvia(banco: Banco, modulo: str) -> None:
+    servizi = SERVIZI_DEL_MODULO[modulo]
+    if compose(banco, "--progress", "quiet", "stop", *(nome for gruppo in servizi for nome in gruppo)).returncode:
+        raise SystemExit("arresto non riuscito: " + modulo)
+    for gruppo in servizi:
+        if compose(banco, "--progress", "quiet", "up", "-d", "--no-deps", "--force-recreate", *gruppo).returncode:
+            raise SystemExit("avvio non riuscito: " + ", ".join(gruppo))
+        attendi(banco, gruppo, 300)
+
+
+def sostituisci(banco: Banco, moduli: list[str], timeout: int = 300) -> None:
     """Riavvia con immagine e configurazione nuove i soli servizi dei moduli indicati. Permessi e realm non cambiano."""
     configura.tutto(banco)
     for modulo in moduli:
-        servizi = SERVIZI_DEL_MODULO[modulo]
-        # Due istanze con opzioni diverse non convivono: la vecchia blocca il catalogo della nuova (difetto 63).
-        compose(banco, "--progress", "quiet", "stop", *(nome for gruppo in servizi for nome in gruppo))
-        for gruppo in servizi:
-            if compose(banco, "--progress", "quiet", "up", "-d", "--no-deps", "--force-recreate", *gruppo).returncode:
-                raise SystemExit("avvio non riuscito: " + ", ".join(gruppo))
-            attendi(banco, gruppo, 300)
+        if modulo == "semantic":
+            frame.cambia(banco, compose, timeout, lambda: _riavvia(banco, "semantic"))
+        else:
+            _riavvia(banco, modulo)
     pubblicato = banco.generati / "semantic/pubblicato.json"
     if "semantic" in moduli and pubblicato.exists() and "stato" in json.loads(pubblicato.read_text()):
         _attendi_catalogo(banco)  # finché Onboarding non conferma il rilascio, MCP rimanda ogni pratica nuova
@@ -166,7 +174,8 @@ def catalogo(banco: Banco, stato: str) -> None:
         precedente.pop("stato", None)
         scelto.write_text(json.dumps(precedente))  # senza stato il catalogo è da popolare; l'epoca non torna mai indietro
         compose(banco, "--progress", "quiet", "up", "-d", "--no-deps", "pg-semantic")
-        sostituisci(banco, ["semantic"])
+        configura.tutto(banco)
+        _riavvia(banco, "semantic")  # volume appena creato, V33 e frame ancora assenti
     _passo(banco, "/servizi/catalogo.py", stato)
     insieme = json.loads((banco.dati / "sessioni/catalogo.json").read_text(encoding="utf-8"))["publicationSetId"]
     scelto.write_text(json.dumps({"stato": stato, "epoch": precedente["epoch"] + 1, "publicationSetId": insieme}))
@@ -432,6 +441,9 @@ def main() -> None:
     comando.add_argument("--guasto", action="store_true", help="M8 risponde 503 una volta durante la scelta della classe")
     comando = comandi.add_parser("sostituisci", help="riavvia i servizi dei moduli appena ricostruiti, senza toccare il resto")
     comando.add_argument("moduli", nargs="+", choices=MODULI)
+    ripara = comandi.add_parser("frame-ripara", help="riallinea discovery a Semantic in esercizio solo su base quieta")
+    for azione in (comando, ripara):
+        azione.add_argument("--timeout-drain", type=int, default=300, help="secondi per lo svuotamento discovery")
     comando = comandi.add_parser("catalogo", help="pubblica i termini OntoPiA con titolare e revisore sintetici")
     comando.add_argument("stato", choices=["sito", "ontopia"], help="i sette termini del sito per adozione e pochi nativi, oppure l'intero mirror come termini nativi")
     comando = comandi.add_parser("contratti", help="fa parlare fra loro i moduli senza accendere il banco: da eseguire prima di costruisci")
@@ -469,7 +481,9 @@ def main() -> None:
     elif argomenti.comando == "accendi":
         accendi(banco, not argomenti.senza_proposte)
     elif argomenti.comando == "sostituisci":
-        sostituisci(banco, argomenti.moduli)
+        sostituisci(banco, argomenti.moduli, argomenti.timeout_drain)
+    elif argomenti.comando == "frame-ripara":
+        frame.cambia(banco, compose, argomenti.timeout_drain)
     elif argomenti.comando == "catalogo":
         catalogo(banco, argomenti.stato)
     elif argomenti.comando == "ciclo":
