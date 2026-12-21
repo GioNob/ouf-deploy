@@ -31,6 +31,39 @@ class DriverTests(unittest.TestCase):
         self.view = io.BytesIO()
         self.load("A")
 
+    def test_key_search_before_local_or_exhaustion(self):
+        for outcome in ("PROPOSE", "PROPOSE_LOCAL", "exhausted"):
+            with self.subTest(outcome=outcome):
+                choice = parse(self.lines.splitlines()[1])
+                flow = Flow(Mock(tools={DECIDE}), "A.csv", self.raw, None, self.notes, self.oracle, None)
+                flow.report.current = {"observed": []}
+                flow.items = [dict(ordinal=n, name=name) for n, name in enumerate(self.server.header)]
+                flow.taken, flow.revision, flow.local_answer = choice, 1, choice["localKey"]
+                plan = flow.reading = dict(choice["csvPlan"], fields={"ordine": {"reason": "Astensione"}})
+                base = dict(analysisId="a", batchId="b", expectedRevision=17)
+                other = dict(tool=DECIDE, arguments=dict(base, commandKey="c", rowClassChoice=dict(action="ABSTAIN")))
+                search = dict(tool=DECIDE, arguments=dict(base, commandKey="s",
+                              decisions=[dict(ordinal=5, action="REFORMULATE")]))
+                options = [other, search]
+                first, second = choice["search"]["ordine"]
+                choice["search"]["ordine"].insert(1, "  ORDINE  DI SCUOLA ")
+                _, args = flow.choose(options, "NO_FIT_CANDIDATE")
+                self.assertEqual(args["decisions"], [dict(ordinal=5, action="REFORMULATE", intent=first)])
+                if outcome == "exhausted":
+                    _, args = flow.choose(options, "NO_FIT_CANDIDATE")
+                    self.assertEqual(args["decisions"][0]["intent"], second)
+                    with self.assertRaisesRegex(NoFitBlocked, "testi di ricerca esauriti per ordine"):
+                        flow.choose(options, "NO_FIT_CANDIDATE")
+                    continue
+                local = dict(analysisId="a", expectedRevision=18, commandKey="k", rowAction=outcome)
+                if outcome == "PROPOSE":
+                    target = dict(node="record", role="LOCAL_KEY", direction="FORWARD")
+                    local["csvPlan"] = dict(plan, fields={"ordine": dict(target=target)})
+                options.append(dict(tool=DECIDE, arguments=local))
+                self.assertEqual(flow.choose(options, "CSV_KEY_PROPERTY_REQUIRED"),
+                                 (DECIDE, dict(local, csvPlan=local.get("csvPlan", plan))))
+                self.assertEqual(flow.revision, 1)
+
     def test_no_fit_then_local_compound_key(self):
         choice = parse(self.lines.splitlines()[1])
         flow = Flow(Mock(tools={DECIDE}), "A.csv", self.raw, None, self.notes, self.oracle, None)
@@ -158,6 +191,12 @@ class DriverTests(unittest.TestCase):
         self.assertEqual([s["outcome"] for s in steps], ["PASS"] * 5, [s["firstDivergence"] for s in steps])
         leaf = next(x for x in self.server.cards[1]["rowModel"]["plan"]["leaves"] if x["field"] == "id_sede")
         self.assertEqual(leaf["target"]["role"], "LOCAL_KEY")
+
+    def test_compact_local_key(self):
+        self.load("C")
+        self.server.local_key, self.server.compact_local = "id_sede", True
+        steps = self.drive()
+        self.assertEqual([s["outcome"] for s in steps], ["PASS"] * 5, [s["firstDivergence"] for s in steps])
 
     def test_local_key_refused(self):
         self.load("C")

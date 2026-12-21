@@ -131,7 +131,7 @@ def challenge_expiry(progress, card=None, previous=None):
     return min(dates, default=None)
 
 
-def inspect_card(card, raw, asset, unit, station, challenge, proposal, items, owner_version):
+def inspect_card(card, raw, asset, unit, station, challenge, proposal, items, owner_version, *, compact_local=False):
     data = station["data"]
     model, progress = card["rowModel"], card["progress"]
     version = card["lockVersion"]
@@ -174,6 +174,7 @@ def inspect_card(card, raw, asset, unit, station, challenge, proposal, items, ow
     else:
         require(plan["groups"] == proposal["groups"], "gruppi discordanti")
     abstained = 0
+    confirmed = 0
     for leaf, item in zip(plan["leaves"], items, strict=True):
         field = leaf["field"]
         spec = proposal["fields"].get(field, {})
@@ -181,7 +182,13 @@ def inspect_card(card, raw, asset, unit, station, challenge, proposal, items, ow
                 and all(leaf.get(k) == spec[k] for k in ("reader", "transformations") if k in spec),
                 "lettura del campo diversa dalla proposta")
         disp = item["disposition"]
-        if leaf["action"] == "EXCLUDE":
+        if (compact_local and any(field in key for key in keys)
+                and disp.get("kind") in ("OPEN", "CANDIDATE") and not disp.get("publicationRef")):
+            require(leaf["action"] == "INCLUDE" and leaf["dataAccessLabel"] == "RESTRICTED"
+                    and leaf["target"] == dict(node="record", role="LOCAL_KEY", direction="FORWARD"),
+                    "chiave locale discordante o non riservata")
+            confirmed += 1
+        elif leaf["action"] == "EXCLUDE":
             require(not disp.get("publicationRef"),
                     "esclusione inattesa")
             abstained += 1
@@ -197,6 +204,7 @@ def inspect_card(card, raw, asset, unit, station, challenge, proposal, items, ow
             require(leaf["action"] == "INCLUDE" and leaf["target"]["propertyIri"] == disp["publicationRef"]["semanticId"]
                     and (leaf["target"]["role"] == "IDENTITY") == any(field in key for key in keys),
                     "proprietà o ruolo discordante")
+    require(not compact_local or confirmed, "chiave locale assente")
     catalog = model["catalog"]
     return dict(**binding, fileHash=digest(raw), schemaHash=schema, unitSchemaHash=unit["schemaHash"], rulesHash=fingerprint(rules),
                 catalogHash=sha(catalog["hash"]), receipt=fingerprint(uuid(progress["receiptRef"])),

@@ -103,7 +103,13 @@ def key_fields(plan):
 def local_key(report, options, reading, answer):
     """MCP chiede se un codice senza proprietà pubblicata può distinguere le righe senza essere pubblicato."""
     require(len(options) == 1, "chiave locale ambigua")
-    plan = options[0]["csvPlan"]
+    option = options[0]
+    report.exchange("key", "chatbot", "driver")
+    require(answer, "uso della chiave solo locale non accettato dalla persona")
+    if option.get("rowAction") == "PROPOSE_LOCAL":
+        require("csvPlan" not in option and not local_fields(reading), "conferma locale discordante")
+        return dict(option, csvPlan=reading)
+    plan = option["csvPlan"]
     local = local_fields(plan)
     keys = key_fields(plan)
     require(local <= keys and not local_fields(reading)
@@ -111,9 +117,7 @@ def local_key(report, options, reading, answer):
             and {k: v for k, v in plan["fields"].items() if k not in local}
             == {k: v for k, v in reading["fields"].items() if k not in local},
             "la chiave locale cambia anche altre scelte")
-    report.exchange("key", "chatbot", "driver")
-    require(answer, "uso della chiave solo locale non accettato dalla persona")
-    return options[0]
+    return option
 
 
 def selection(item):
@@ -208,7 +212,7 @@ def linked_choice(options, items, reading, intents, attempted, roots):
 
 
 def no_fit(options, items, reading, intents):
-    # PROPOSE senza csvPlan non offre alcun percorso. Si usa solo EXCLUDE esplicito.
+    # Le ricerche consentite sono già state tentate dal chiamante.
     keys = key_fields(reading)
     names = {item["ordinal"]: item["name"] for item in items}
     exclusions = []
@@ -230,6 +234,10 @@ def no_fit(options, items, reading, intents):
         shape = [[sorted(a), [(c.get("action"), names.get(c.get("ordinal"))) for c in a.get("decisions", [])], {k: v for k, v in a.items() if isinstance(v, str) and k in ("rowAction", "action", "reasonCode")}] for a in options]
         print("NOFIT alternative:", json.dumps(shape, ensure_ascii=False), "intenti:", sorted(intents),
               "chiave:", sorted(keys), file=sys.stderr)
+        changes = [d for a in options for d in a.get("decisions", [])]
+        if changes and all(d["action"] == "REFORMULATE" and names.get(d["ordinal"]) in keys for d in changes):
+            exhausted = dict.fromkeys(names[d["ordinal"]] for d in changes)
+            raise NoFitBlocked("NO_FIT_CANDIDATE: testi di ricerca esauriti per " + ", ".join(exhausted))
         raise NoFitBlocked("NO_FIT_CANDIDATE: esclusione assente o ambigua")
     return exclusions[0]
 

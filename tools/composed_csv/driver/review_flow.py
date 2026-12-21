@@ -27,6 +27,7 @@ class Flow:
         self.filename, self.raw, self.decisions, self.notes = filename, raw, decisions, notes
         self.refs = {"fileHash": digest(raw)}
         self.proposal_key = None
+        self.proposal_action = "PROPOSE"
         self.bases = {}
         self.unit = self.identity = self.station = self.catalog = None
         self.first = self.prepared = self.handoff = None
@@ -115,7 +116,7 @@ class Flow:
                 self.searching = None
             else:
                 require(self.reading and key == self.proposal_key and args.get("csvPlan") == self.reading
-                        and args.get("rowAction") == "PROPOSE",
+                        and args.get("rowAction") == self.proposal_action,
                         "decisione non richiesta al chatbot")
                 self.step["fingerprints"]["command"] = fingerprint(key)
 
@@ -261,10 +262,14 @@ class Flow:
             self.asked = chosen["expectedRevision"], self.searched - before
         return chosen
 
-    def search(self, args):
+    def defer_proposal(self):
         # La proposta non è stata registrata: dopo la ricerca si ripresenta la stessa lettura.
-        self.searching = args
+        self.previous_reading = self.reading
         self.revision, self.reading, self.again = self.revision - 1, None, self.taken
+
+    def search(self, args):
+        self.searching = args
+        self.defer_proposal()
         return DECIDE, args
 
     def propose(self, plans, searches):
@@ -282,14 +287,17 @@ class Flow:
         require(len(matching) == 1, "proposta assente o ambigua")
         args = matching[0]
         self.proposal_key = self.draft.get("proposalKey", args["commandKey"])
+        self.proposal_action = "PROPOSE"
         if self.revision == 1:
             self.report.passed("profilo e proposta")
         return DECIDE, dict(args, csvPlan=self.reading)
 
     def choose(self, options, reason=None):
         calls = [(a["tool"], a["arguments"]) for a in options if a.get("tool") in self.gateway.tools]
-        local = [args for tool, args in calls if tool == DECIDE and local_fields(args.get("csvPlan") or {})]
-        searches = [args for tool, args in calls if tool == DECIDE
+        local = [args for tool, args in calls if tool == DECIDE and "rowClassChoice" not in args and (
+            args.get("rowAction") == "PROPOSE_LOCAL" or
+            args.get("rowAction") == "PROPOSE" and local_fields(args.get("csvPlan") or {}))]
+        searches = [args for tool, args in calls if tool == DECIDE and "rowClassChoice" not in args
                     and {d.get("action") for d in args.get("decisions", [])} == {"REFORMULATE"}]
         missing = reason == "NO_FIT_CANDIDATE" or any(a.get("reasonCode") == "NO_FIT_CANDIDATE" for a in options)
         linked = reason == "CSV_LINKED_PROPERTY_CHOICE" or any(
@@ -297,10 +305,11 @@ class Flow:
         if (local or missing or linked) and not self.reading and self.again:
             # MCP può chiedere la scelta successiva senza una nuova TABLE_DRAFT.
             self.revision += 1
-            self.reading, self.again = self.again["csvPlan"], None
+            self.reading, self.again = self.previous_reading, None
         if local and self.reading:
             args = local_key(self.report, local, self.reading, self.local_answer)
             self.reading, self.proposal_key = args["csvPlan"], args["commandKey"]
+            self.proposal_action = args["rowAction"]
             return DECIDE, args
         if missing or linked:
             if not self.reading:
@@ -344,7 +353,7 @@ class Flow:
         plans = [args for tool, args in calls if tool == DECIDE and args.get("rowAction") == "PROPOSE"]
         if self.postponed == "plan" and self.reading and self.draft and self.items and not self.draft.get("nextCursor"):
             # Proposta rimandata da MCP, non rifiutata: non è stata registrata e si ripresenta la stessa lettura.
-            self.revision, self.reading, self.again = self.revision - 1, None, self.taken
+            self.defer_proposal()
         if searches and self.reading and self.revision != int(bool(self.feedback)):
             return self.search(self.next_search(searches))
         choices = [args for tool, args in calls if tool == DECIDE and "rowClassChoice" in args]
@@ -386,7 +395,7 @@ class Flow:
         self.bind(card["reviewSnapshot"]["file"])
         self.report.record(*card["rowModel"]["result"].get("rules", []))
         details = inspect_card(card, self.raw, self.refs["assetId"], self.unit, self.station, challenge,
-                               self.reading, self.items, self.version)
+                               self.reading, self.items, self.version, compact_local=self.proposal_action == "PROPOSE_LOCAL")
         require(details["catalogHash"] == self.catalog
                 and card["rowModel"]["plan"]["roots"]["record"] == self.draft["rowClass"]["classRef"],
                 "revisione, catalogo o classe discordante dalla preparazione")
@@ -490,7 +499,7 @@ class Flow:
     def guard(self, tool, args, obs, step):
         if tool == DECIDE:
             later = step.get("reasonCode") == "TRANSIENT_OWNER_WAIT" and args is not None
-            self.postponed = ("search" if "decisions" in args else "plan" if args.get("rowAction") == "PROPOSE" else None) if later else None
+            self.postponed = ("search" if "decisions" in args else "plan" if args.get("rowAction") in ("PROPOSE", "PROPOSE_LOCAL") else None) if later else None
         if step.get("action") == "POLL" or tool == WAIT:
             return  # un'attesa chiesta da MCP può durare minuti: la limitano tempo e richieste del giro
         # I token, le chiavi e i codici diagnostici non rappresentano progressi.

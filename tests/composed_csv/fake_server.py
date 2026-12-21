@@ -94,6 +94,8 @@ class StrictServer:
         self.calls, self.cards, self.commands = [], [], []
         self.attachment = attachment
         self.local_key = None  # colonna chiave senza proprietà pubblicata
+        self.compact_local = False
+        self.pending_local = None
         self.governed = False  # accesso per colonna: ogni foglia nasce riservata
         self.opened, self.verifying, self.shift = [], 1, 0
         self.tools = dict.fromkeys(("source.file.profile", "source.file.preview", "source.analysis.plan",
@@ -272,22 +274,31 @@ class StrictServer:
                             decisions=[dict(ordinal=0, action="ADOPT", status="RECORDED")],
                             next=call("analysis.read", analysisId=BATCH, view="TABLE_DRAFT"))
             exact(args, "analysisId commandKey expectedRevision rowAction csvPlan")
-            assert args["expectedRevision"] == 17 and args["rowAction"] == "PROPOSE"
+            assert args["expectedRevision"] == 17
             assert args["commandKey"] == self.offered
             plan = args["csvPlan"]
+            if self.pending_local:
+                previous, completed = self.pending_local
+                assert args["rowAction"] == "PROPOSE_LOCAL" and plan == previous
+                plan, self.pending_local = completed, None
+            else:
+                assert args["rowAction"] == "PROPOSE"
             if self.local_key and not any("target" in f for f in plan["fields"].values()):
                 fields = {k: v for k, v in plan["fields"].items() if k != self.local_key}
                 fields[self.local_key] = dict(target=dict(node="record", role="LOCAL_KEY", direction="FORWARD"))
                 self.offered = uid()
                 option = alternative(call("analysis.decide", analysisId=BATCH, expectedRevision=17, rowAction="PROPOSE",
                                           commandKey=self.offered, csvPlan=dict(plan, fields=fields)))
+                if self.compact_local:
+                    self.pending_local = plan, option["arguments"].pop("csvPlan")
+                    option["arguments"]["rowAction"] = "PROPOSE_LOCAL"
                 other = alternative(call("analysis.decide", analysisId=BATCH, expectedRevision=17, batchId=self.review_id,
                                          commandKey=uid(), decisions=[dict(ordinal=0, action="REFORMULATE", intent="identificativo")]))
                 return dict(code="CSV_KEY_PROPERTY_REQUIRED", next=step("BLOCKED", reasonCode="CSV_KEY_PROPERTY_REQUIRED",
                                                                         actor="AGENT", alternatives=[option, other]))
             self.commands.append(args["commandKey"])
             self.revision += 1
-            self.build(args["csvPlan"])
+            self.build(plan)
             self.status = "PREPARED"
             return self.station("VERIFYING")
         assert tool == "source.onboarding.review.prepare"
