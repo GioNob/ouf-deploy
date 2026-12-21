@@ -135,6 +135,9 @@ def local_key(report, options, reading, answer):
     gone = {d for spec in reading.get("fields", {}).values() for d in spec.get("dependsOn", [])
             if d not in plan.get("fields", {}) and d not in reading.get("fields", {}) and d not in keys}
     reading, compared = without_excluded(reading, gone), without_excluded(plan, gone)
+    import json as _j, sys as _s
+    print("LOCALKEY lettura:", _j.dumps(reading, ensure_ascii=False), file=_s.stderr)
+    print("LOCALKEY offerta:", _j.dumps(plan, ensure_ascii=False), file=_s.stderr)
     require(local <= keys and not local_fields(reading)
             and all(plan.get(k) == reading.get(k) for k in ("grain", "reason", "answer", "key", "groups"))
             and {k: v for k, v in compared["fields"].items() if k not in local}
