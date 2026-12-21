@@ -6,7 +6,18 @@ import threading
 import time
 from copy import deepcopy
 
-from .common import fingerprint, parse, require
+from .common import digest, fingerprint, parse, require
+
+
+def plan_offer_matches(offer, reading):
+    if offer == reading:
+        return True
+    # csv_cited.go: Digest(previewObject(raw)), con escaping HTML di encoding/json.
+    raw = json.dumps(reading, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    for char in "&<>\u2028\u2029":
+        raw = raw.replace(char, f"\\u{ord(char):04x}")
+    return offer == dict(grain="Piano conservato. Invia questo riferimento senza modificarlo.",
+                         key=["csvPlan"], reason=digest(raw.encode()))
 
 
 def bounded_read(stream, size, remaining):

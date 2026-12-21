@@ -118,6 +118,35 @@ class DriverTests(unittest.TestCase):
         self.assertEqual(flow.revision, 1)
         self.assertNotIn("codice_plesso", parse(self.lines.splitlines()[2])["noFit"])
 
+    def test_unverifiable_search_resumes_saved_plan(self):
+        from tools.composed_csv.driver.common import fingerprint
+        flow = Flow(Mock(tools={DECIDE}), "A.csv", self.raw, None, self.notes, self.oracle, None)
+        flow.items = [dict(ordinal=n, name=name, disposition=dict(kind="OPEN"))
+                      for n, name in enumerate(self.server.header)]
+        flow.draft = dict(rowClass=dict(classRef="school"), revision=69)
+        flow.report.current = {"observed": []}
+        flow.items[1]["disposition"] = dict(kind="PUBLISHED", publicationRef=dict(semanticId="name"))
+        flow.again = parse(self.lines.splitlines()[1])
+        _, proposed = flow.propose([dict(commandKey="p")], [])
+        del proposed["csvPlan"]["fields"]["indirizzo"]["dependsOn"]
+        flow.choose([dict(tool=DECIDE, arguments=dict(commandKey="k", rowAction="PROPOSE_LOCAL"))])
+        target = dict(node="record", role="LOCAL_KEY", direction="FORWARD")
+        reading = dict(proposed["csvPlan"], fields=dict(proposed["csvPlan"]["fields"], ordine=dict(target=target)))
+        search = dict(tool=DECIDE, arguments=dict(expectedRevision=69,
+                      decisions=[dict(ordinal=1, action="REFORMULATE")]))
+        self.assertEqual(flow.choose([search], "CSV_TERM_UNVERIFIABLE")[1]["expectedRevision"], 69)
+        flow.draft.update(revision=70, proposalKey="next")
+        ref = dict(grain="Piano conservato. Invia questo riferimento senza modificarlo.",
+                   key=["csvPlan"], reason=fingerprint(reading))
+        resume = dict(tool=DECIDE, arguments=dict(rowAction="PROPOSE", expectedRevision=70,
+                      commandKey="next", csvPlan=ref))
+        other = dict(tool=DECIDE, arguments=dict(resume["arguments"], csvPlan=dict(ref, reason=fingerprint({}))))
+        with self.assertRaises(Divergence):
+            flow.choose([other], "CSV_PLAN_REQUIRED")
+        self.assertEqual(flow.choose([other, resume], "CSV_PLAN_REQUIRED"), (DECIDE, resume["arguments"]))
+        self.assertEqual(flow.reading, reading)
+        self.assertEqual(flow.revision, 1)
+
     def test_exam_a_local_key_after_exclusions(self):
         choice = parse(self.lines.splitlines()[1])
         flow = Flow(Mock(tools={DECIDE}), "A.csv", self.raw, None, self.notes, self.oracle, None)

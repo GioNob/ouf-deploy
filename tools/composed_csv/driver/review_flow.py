@@ -7,7 +7,8 @@ import time
 import traceback
 
 from .common import Divergence, digest, fingerprint, require, sha, uuid
-from .decisions import NoFitBlocked, linked_choice, local_fields, local_key, no_fit, proposal, row_class, search_again, after_exclusions
+from .decisions import (NoFitBlocked, after_exclusions, key_fields, linked_choice, local_fields, local_key,
+                        no_fit, plan_offer_matches, proposal, row_class, search_again)
 from .evidence import Report, challenge_expiry, check_feedback, compare, inspect_access, inspect_card, openable, reasons, same_notes
 from .publication import HIDDEN, Publication
 from .mcp import COMMANDS, DECIDE, PLAN, PREPARE, PREVIEW, PROFILE, READ, SEARCH, UPLOAD, WAIT, Gateway, https, instant
@@ -21,6 +22,7 @@ class Flow:
         self.refs = {"fileHash": digest(raw)}
         self.proposal_key = None
         self.proposal_action = "PROPOSE"
+        self.compact_reading = None
         self.bases = {}
         self.unit = self.identity = self.station = self.catalog = None
         self.first = self.prepared = self.handoff = None
@@ -141,7 +143,7 @@ class Flow:
                 require(self.searching and args == self.searching, "ricerca non richiesta al chatbot")
                 self.searching = None
             else:
-                require(self.reading and key == self.proposal_key and args.get("csvPlan") == self.reading
+                require(self.reading and key == self.proposal_key and plan_offer_matches(args.get("csvPlan"), self.reading)
                         and args.get("rowAction") == self.proposal_action,
                         "decisione non richiesta al chatbot")
                 self.step["fingerprints"]["command"] = fingerprint(key)
@@ -305,6 +307,7 @@ class Flow:
     def defer_proposal(self):
         # La proposta non è stata registrata: dopo la ricerca si ripresenta la stessa lettura.
         self.previous_reading = self.reading
+        self.previous_class = (self.draft or {}).get("rowClass", {}).get("classRef", self.chosen)
         self.revision, self.reading, self.again = self.revision - 1, None, self.taken
 
     def search(self, args):
@@ -334,6 +337,23 @@ class Flow:
 
     def choose(self, options, reason=None, action=None):
         calls = [(a["tool"], a["arguments"]) for a in options if a.get("tool") in self.gateway.tools]
+        # Una ricerca TERMS può restituire la lettura già concordata, anche
+        # citata. Rigenerarla dai candidati perderebbe esclusioni e chiavi locali.
+        if reason == "CSV_PLAN_REQUIRED" and self.again and self.draft and not self.draft.get("nextCursor"):
+            offers = [a for tool, a in calls if tool == DECIDE and a.get("rowAction") == "PROPOSE"
+                      and "csvPlan" in a]
+            if offers:
+                require(self.draft["rowClass"]["classRef"] == self.previous_class, "classe discordante")
+                saved = self.compact_reading if self.proposal_action == "PROPOSE_LOCAL" else self.previous_reading
+                require(saved, "chiave locale non ricostruibile")
+                matches = [a for a in offers if a["expectedRevision"] == self.draft["revision"]
+                           and a["commandKey"] == self.draft.get("proposalKey", a["commandKey"])
+                           and plan_offer_matches(a["csvPlan"], saved)]
+                require(len(matches) == 1, "ripresa del piano assente o ambigua")
+                self.revision += 1
+                self.reading, self.again = saved, None
+                self.proposal_key, self.proposal_action = matches[0]["commandKey"], "PROPOSE"
+                return DECIDE, matches[0]
         local = [args for tool, args in calls if tool == DECIDE and "rowClassChoice" not in args and (
             args.get("rowAction") == "PROPOSE_LOCAL" or
             args.get("rowAction") == "PROPOSE" and local_fields(args.get("csvPlan") or {}))]
@@ -350,6 +370,16 @@ class Flow:
             args = local_key(self.report, local, self.reading, self.local_answer)
             self.reading, self.proposal_key = args["csvPlan"], args["commandKey"]
             self.proposal_action = args["rowAction"]
+            if self.proposal_action == "PROPOSE_LOCAL":
+                # withLocalKeys usa la bozza della conferma, prima della ricerca.
+                fields = self.reading["fields"].copy()
+                keys = key_fields(self.reading)
+                for item in self.items:
+                    name = item["name"]
+                    if (name in keys and "target" not in fields.get(name, {})
+                            and item.get("disposition", {}).get("kind") in ("OPEN", "CANDIDATE")):
+                        fields[name] = dict(target=dict(node="record", role="LOCAL_KEY", direction="FORWARD"))
+                self.compact_reading = dict(self.reading, fields=fields) if fields != self.reading["fields"] else None
             return DECIDE, args
         if missing or linked:
             if not self.reading:
