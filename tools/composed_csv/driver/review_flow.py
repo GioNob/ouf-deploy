@@ -27,6 +27,8 @@ class Flow:
         self.draft = self.reading = self.chosen = self.draft_revision = None
         self.items, self.fragments, self.feedback, self.recheck = [], [], [], []
         self.revision = self.version = 0
+        self.model_revision = None
+        self.pending_read = None
         self.terms = False
         self.link_attempts, self.link_roots = set(), {}
         self.link_pages, self.link_offset = [], 0
@@ -55,11 +57,42 @@ class Flow:
         if self.unit and "unitProfileRef" in obj:
             require(obj["unitProfileRef"] == self.unit, "unità diversa dal piano")
         if plan_basis and self.revision and "basisHash" in obj:
-            require(self.bases.setdefault(self.revision, obj["basisHash"]) == obj["basisHash"],
+            basis_revision = self.model_revision or self.revision
+            require(self.bases.setdefault(basis_revision, obj["basisHash"]) == obj["basisHash"],
                     "base cambiata sulla stessa revisione")
         if self.prepared:
             for k in ("challengeId", "configurationHash", "profileHash", "receiptRef"):
                 require(k not in obj or obj[k] == self.prepared[k], "ricevuta o sfida discordante")
+
+    def track_revision(self, obj, *, draft, request=None, projected_page=False):
+        """Il next selezionato fissa la lettura. Senza vincolo vale la risposta MCP."""
+        outgoing = request is None
+        args = obj if outgoing else request
+        signed_read = not outgoing and self.pending_read == request
+        if not outgoing:
+            self.pending_read = None
+        field = "expectedRevision" if outgoing else "revision"
+        previous = self.draft_revision if draft else self.model_revision
+        paging = bool(args.get("cursor") or args.get("offset"))
+        if not outgoing and "tableDraft" in obj and not self.draft and previous is not None:
+            # La prima pagina completa la proiezione della fase già ricevuta.
+            paging = paging or not projected_page
+        if outgoing and field not in obj:
+            return
+        value = obj[field]
+        require(obj.get("analysisId") == self.refs.get("analysisId") and obj.get("analysisId")
+                and type(value) is int and (previous is None or value >= previous)
+                and (not paging or value == previous), "osservazione di altra revisione")
+        # expectedRevision su DECIDE è la precondizione del comando, non il suo risultato.
+        if not outgoing and args.get("view") in ("TABLE_DRAFT", "ROW_MODEL"):
+            require(args.get("analysisId") == obj["analysisId"], "lettura di altra analisi")
+            require(args.get("expectedRevision", value) == value, "lettura di altra revisione")
+        if draft:
+            self.draft_revision = value
+        else:
+            require(self.revision and (outgoing or (signed_read and args.get("view") == "ROW_MODEL")
+                    or value in (previous, self.revision)), "altra revisione ROW_MODEL")
+            self.model_revision = value
 
     def before(self, tool, args):
         if tool in (PROFILE, PLAN):
@@ -68,9 +101,10 @@ class Flow:
         projected = args.get("resumeArguments", args)
         if projected is not args:
             self.bind(projected)
-        if projected.get("view") == "ROW_MODEL":
-            expected = self.draft_revision if self.terms else self.revision
-            require(projected.get("expectedRevision", expected) == expected, "altra revisione ROW_MODEL")
+        view = projected.get("view")
+        if tool == DECIDE or view in ("TABLE_DRAFT", "ROW_MODEL"):
+            self.track_revision(projected, draft=tool == DECIDE or view == "TABLE_DRAFT" or self.terms)
+        self.pending_read = projected if view in ("TABLE_DRAFT", "ROW_MODEL") else None
         if tool == SEARCH:
             self.publication.search(args, self.identity)
         if tool not in COMMANDS or self.gateway.resuming:
@@ -93,14 +127,13 @@ class Flow:
             require(self.unit["schemaHash"] == self.refs.get("unitSchema", self.unit["schemaHash"]),
                     "schema unità cambiato")
         if tool == PREPARE:
-            require(self.station and self.station["revision"] == self.revision
+            require(self.station and self.station["revision"] == self.model_revision
                     and args["analysisId"] == self.refs["analysisId"] and args["unitProfileRef"] == self.unit
                     and (args["sourceId"], args["onboardingVersionId"]) == self.identity[:2]
                     and args["expectedVersion"] == self.version and not self.publication.approved,
                     "preparazione THS di altra pratica o versione")
         if tool == DECIDE:
-            require(args["analysisId"] == self.refs["analysisId"] and args["expectedRevision"] == self.draft_revision,
-                    "decisione di altra revisione")
+            require("expectedRevision" in args, "decisione senza revisione")
             if "rowClassChoice" in args:
                 require(not self.revision and args["batchId"] == self.refs["review"], "scelta di altra bozza")
                 self.chosen = args["rowClassChoice"].get("classRef")
@@ -135,14 +168,11 @@ class Flow:
             self.items.append(item)
 
     def model(self, obs, args, step):
-        expected = self.draft_revision if self.terms else self.revision
-        require(self.revision and type(obs["revision"]) is int and obs["revision"] == expected
-                and obs["analysisId"] == self.refs["analysisId"], "osservazione di altra revisione")
         data = obs.get("data")
         status = (data or obs).get("status")
         if self.terms:
             # La base dei termini dipende da lotto e fase, la revisione è quella della bozza.
-            require(status == "CSV_TERMS" and not self.prepared, "stazione TERMS incoerente")
+            require(self.revision and status == "CSV_TERMS" and not self.prepared, "stazione TERMS incoerente")
             if "basisHash" in obs or data is not None:
                 sha(obs["basisHash"])
         if data is not None:
@@ -190,7 +220,7 @@ class Flow:
         self.report.passed("rettifica e riesame")
 
     def verdict(self):
-        require(self.station and self.station["revision"] == self.revision, "base della revisione assente")
+        require(self.station and self.station["revision"] == self.model_revision, "base della revisione assente")
         self.step["fingerprints"].update(basisHash=sha(self.station["basisHash"]), model=fingerprint(self.identity[2]),
                                          fileHash=self.refs["fileHash"], catalogHash=self.catalog,
                                          asset=fingerprint(self.refs["assetId"]), unit=fingerprint(self.unit),
@@ -206,12 +236,15 @@ class Flow:
                 and (obs.get("data") or obs).get("status") == "HELD"
                 and step.get("action") == "BLOCKED"):
             self.bind(obs, plan_basis=False)
-            require(obs["analysisId"] == self.refs["analysisId"] and type(obs["revision"]) is int
-                    and obs["revision"] == self.draft_revision, "osservazione di altra revisione")
+            self.track_revision(obs, draft=True, request=args)
             raise Divergence("termini sospesi da MCP: " + reasons([step])[0])
         if "station" in obs or "tableDraft" in obs or "revision" in obs:
             self.terms = obs.get("station") == "TERMS"
-        self.bind(obs, plan_basis=not self.terms)
+        draft = "tableDraft" in obs or ("phase" in obs and "revision" in obs and "station" not in obs)
+        model = not draft and ("station" in obs or ("revision" in obs and "analysisId" in obs and self.revision))
+        if model:
+            self.track_revision(obs, draft=self.terms, request=args)
+        self.bind(obs, plan_basis=not (draft or self.terms))
         self.bind(obs.get("origin", {}))
         if obs.get("unitSummary", {}).get("singleReadyUnitRef"):
             self.bind({"unitRef": obs["unitSummary"]["singleReadyUnitRef"]})
@@ -222,30 +255,20 @@ class Flow:
             self.gateway.expiries[key] = challenge_expiry(obs, previous=self.gateway.expiries[key])
         if "unitRef" in obs and "schemaHash" in obs:
             require(self.refs.setdefault("unitSchema", obs["schemaHash"]) == obs["schemaHash"], "schema unità cambiato")
-        if "tableDraft" in obs or ("phase" in obs and "revision" in obs and "station" not in obs):
-            revision = obs["revision"]
-            require(type(revision) is int and (self.draft_revision is None or revision >= self.draft_revision),
-                    "rilettura di altra revisione")
+        if draft:
             target = step.get("arguments", {})
             fresh = (waiting and step.get("action") == "CALL_TOOL" and step.get("tool") == READ
                      and target.get("view") == "TABLE_DRAFT" and not target.get("cursor"))
             if fresh:
                 # La proiezione dell'attesa può già contenere la nuova prima pagina.
-                require(target.get("analysisId") == obs.get("analysisId") == self.refs["analysisId"]
-                        and target.get("expectedRevision", revision) == revision,
-                        "next di altra analisi o revisione")
+                self.bind(target)
                 args = target
-            if args.get("cursor") or (not fresh and self.draft_revision is not None
-                                      and "tableDraft" in obs and not self.draft):
-                require(revision == self.draft_revision, "rilettura di altra revisione")
-            elif self.draft_revision is not None and revision > self.draft_revision:
-                require(obs.get("analysisId") == self.refs["analysisId"], "analisi della bozza assente")
-            self.draft_revision = revision
+            self.track_revision(obs, draft=True, request=args, projected_page=fresh)
             if "tableDraft" in obs:
                 self.page(obs, args)
             else:
                 self.draft = None
-        elif "station" in obs or ("revision" in obs and "analysisId" in obs and self.revision):
+        elif model:
             self.model(obs, args, step)
         elif "revision" in obs:
             require(obs["revision"] == self.revision, "pratica di altra revisione")
@@ -257,7 +280,7 @@ class Flow:
         challenge = uuid(body["challengeId"])
         require(body["lockVersion"] == self.version + 1
                 and (body["sourceId"], body["onboardingVersionId"]) == self.identity[:2]
-                and body["basisHash"] == self.station["basisHash"] and body["revision"] == self.revision
+                and body["basisHash"] == self.station["basisHash"] and body["revision"] == self.model_revision
                 and challenge not in self.gateway.expiries, "ricevuta review.prepare negativa o incoerente")
         if self.prepared:
             require(all(body[k] == self.prepared[k] for k in ("receiptRef", "configurationHash", "profileHash")),
@@ -478,7 +501,6 @@ class Flow:
 
         self.prepared = None
         self.draft = None
-        self.draft_revision = None
 
     def open_columns(self, challenge, session):
         """La persona rende pubbliche alcune colonne nella scheda. La nuova verifica dà una nuova scheda da confermare."""
@@ -501,7 +523,9 @@ class Flow:
         fresh = self.gateway.card(uuid(reply["challengeId"]))
         inspect_access(card, fresh["card"], reply, ordinals)
         self.gateway.expiries[reply["challengeId"]] = challenge_expiry(fresh["card"]["progress"], fresh["card"])
-        self.revision, self.version = reply["revision"], reply["version"]
+        # inspect_access ha verificato la revisione successiva nella scheda THS.
+        self.model_revision = self.revision = reply["revision"]
+        self.version = reply["version"]
         self.prepared = {k: fresh["card"]["progress"][k]
                          for k in ("challengeId", "configurationHash", "profileHash", "receiptRef")}
         self.bind(fresh["card"]["progress"])

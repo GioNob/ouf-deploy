@@ -383,14 +383,15 @@ class DriverTests(unittest.TestCase):
         gateway = Gateway(dict(self.doc, reviewCookieFile=cookie), Report())
         gateway.tools = {WAIT, READ}
         flow = Flow(gateway, "A.csv", self.raw, None, self.notes, None, None)
-        flow.observe(dict(analysisId="a", phase="TABLE_DRAFT", revision=70),
+        flow.observe(dict(analysisId="a", phase="TABLE_DRAFT", revision=66),
                      dict(action="BLOCKED", reasonCode="NO_FIT_CANDIDATE"), {})
         flow.revision = 1
         challenge, rev1, rev2 = [f"00000000-0000-4000-8000-00000000000{i}" for i in range(3)]
         end = "2099-01-01T00:00:00Z"
         args = dict(waitRef="opaque")
         step = dict(action="WAIT_FOR_HUMAN", reasonCode="CSV_TERMS_WAIT", tool=WAIT, arguments=args)
-        flow.observe(dict(analysisId="a", station="TERMS", revision=70, status="CSV_TERMS"), step, {})
+        terms = dict(analysisId="a", station="TERMS", revision=66, status="CSV_TERMS")
+        flow.observe(terms, step, {})
         with self.assertRaisesRegex(Divergence, "azione assente dal copione"):
             flow.follow(step)
         step["human"] = dict(decisionKind="APPROVE_EACH_ROW", expiresAt=end,
@@ -411,6 +412,23 @@ class DriverTests(unittest.TestCase):
             dict(position=2, revisionId=rev2, decision="APPROVED")]))
         with self.assertRaisesRegex(Divergence, "già gestita"):
             flow.follow(step)
+
+        read = dict(analysisId="a", view="ROW_MODEL")
+        nxt = dict(action="CALL_TOOL", reasonCode="ANALYSIS_NEXT_PAGE", tool=READ, arguments=read)
+        flow.observe(terms, nxt, {}, waiting=True)
+        flow.before(*flow.follow(nxt))
+        advanced = dict(terms, revision=67)
+        flow.observe(advanced, nxt, read)
+        self.assertEqual((flow.draft_revision, flow.revision), (67, 1))
+        for change in (dict(analysisId="b"), dict(revision=66)):
+            with self.assertRaises(Divergence):
+                flow.observe(advanced | change, nxt, read)
+        with self.assertRaises(Divergence):
+            flow.observe(dict(advanced, revision=68), nxt, dict(read, offset=1))
+        flow.before(READ, dict(read, expectedRevision=68))
+        self.assertEqual(flow.draft_revision, 68)
+        with self.assertRaises(Divergence):
+            flow.before(READ, dict(read, expectedRevision=67))
 
     def test_motivated_block_only(self):
         for codes in ([], [{"reasonCode": "RANGE_MISMATCH"}]):
