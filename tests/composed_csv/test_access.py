@@ -148,6 +148,29 @@ class AccessTests(unittest.TestCase):
         self.assertEqual(steps[0]["outcome"], "ERROR")
         self.assertEqual(len(sent), 1)
 
+    def test_expired_proposal_follows_new_draft(self):
+        self.load("C")
+        sent, pages = [], []
+
+        def wire(cfg, method, path, headers, body, timeout):
+            req = json.loads(body) if path == "/mcp" else {}
+            args = req.get("params", {}).get("arguments", {})
+            if args.get("rowAction") == "PROPOSE":
+                sent.append(args)
+                if len(sent) == 1:
+                    nxt = dict(call("analysis.read", analysisId=BATCH, view="TABLE_DRAFT"),
+                               reasonCode="ANALYSIS_CURSOR_EXPIRED")
+                    return dict(jsonrpc="2.0", id=req["id"], result=dict(structuredContent=dict(next=nxt)))
+            elif len(sent) == 1:
+                pages.append((args.get("view"), "cursor" in args))
+            return self.server(cfg, method, path, headers, body, timeout)
+
+        steps = self.drive(wire)
+        self.assertEqual([s["outcome"] for s in steps], ["PASS"] * 5, [s["firstDivergence"] for s in steps])
+        self.assertEqual(pages, [("TABLE_DRAFT", False), ("TABLE_DRAFT", True)])
+        self.assertNotEqual(sent[0]["commandKey"], sent[1]["commandKey"])
+        self.assertEqual(sent[0]["csvPlan"], sent[1]["csvPlan"])
+
     def test_postponed_proposal_is_not_a_refusal(self):
         self.load("C")
         sent = []

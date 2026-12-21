@@ -620,8 +620,15 @@ class Flow:
 
     def guard(self, tool, args, obs, step):
         if tool == DECIDE:
-            later = step.get("reasonCode") == "TRANSIENT_OWNER_WAIT" and args is not None
+            expired = (step.get("reasonCode") == "ANALYSIS_CURSOR_EXPIRED"
+                       and step.get("action") == "CALL_TOOL" and step.get("tool") == READ
+                       and step.get("arguments", {}).get("view") == "TABLE_DRAFT")
+            later = (step.get("reasonCode") == "TRANSIENT_OWNER_WAIT" or expired) and args is not None
             self.postponed = ("search" if "decisions" in args else "plan" if args.get("rowAction") in ("PROPOSE", "PROPOSE_LOCAL") else None) if later else None
+            if expired and self.postponed == "plan" and self.reading:
+                # La nuova bozza può offrire direttamente il piano concordato.
+                self.defer_proposal()
+                self.postponed = None
         if step.get("action") == "POLL" or tool == WAIT:
             return  # un'attesa chiesta da MCP può durare minuti: la limitano tempo e richieste del giro
         # I token, le chiavi e i codici diagnostici non rappresentano progressi.
