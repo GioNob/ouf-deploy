@@ -8,7 +8,7 @@ import traceback
 from datetime import datetime
 
 from .common import Divergence, digest, fingerprint, require, sha, uuid
-from .decisions import NoFitBlocked, linked_choice, local_fields, local_key, no_fit, proposal, row_class, search_again, without_excluded
+from .decisions import NoFitBlocked, linked_choice, local_fields, local_key, no_fit, proposal, row_class, search_again, after_exclusions
 from .evidence import Report, challenge_expiry, check_feedback, compare, inspect_access, inspect_card, openable, reasons, same_notes
 from .publication import HIDDEN, Publication
 from .mcp import COMMANDS, DECIDE, PLAN, PREPARE, PREVIEW, PROFILE, READ, SEARCH, UPLOAD, WAIT, Gateway, https
@@ -347,7 +347,7 @@ class Flow:
                     return self.search(search)
             args = no_fit([a["arguments"] for a in offered], self.items, self.reading, intents)
             names = {item["ordinal"]: item["name"] for item in self.items}
-            self.reading = without_excluded(self.reading, {names[c["ordinal"]] for c in args["decisions"]})
+            self.reading = after_exclusions(self.reading, {names[c["ordinal"]] for c in args["decisions"]})
             self.report.exchange("exclude", "chatbot", "driver")
             self.asked = args["expectedRevision"], set()
             return self.search(args)

@@ -96,22 +96,19 @@ def local_fields(plan):
             if spec.get("target", {}).get("role") == "LOCAL_KEY"}
 
 
-def without_excluded(plan, excluded):
-    """Il piano dopo un'esclusione: nessun campo dipende più da una colonna esclusa."""
-    if not plan or not excluded:
-        return plan
-    fields = {}
-    for name, spec in plan.get("fields", {}).items():
-        if name in excluded:
+def after_exclusions(plan, excluded):
+    # csv_linked.go:91-109 (detached): EXCLUDE riguarda la disposizione.
+    # Sul record resta il motivo originale, anche per un'astensione. Solo il
+    # campo escluso perde dependsOn, non chi lo cita. I target restano intatti.
+    fields = plan["fields"].copy()
+    for name in excluded & fields.keys():
+        spec = fields[name]
+        if "target" in spec:
             continue
-        spec = dict(spec)
-        if "dependsOn" in spec:
-            kept = [d for d in spec["dependsOn"] if d not in excluded]
-            if kept:
-                spec["dependsOn"] = kept
-            else:
-                del spec["dependsOn"]
-        fields[name] = spec
+        if spec.get("node") not in (None, "", "record"):
+            del fields[name]
+        elif spec.get("dependsOn"):
+            fields[name] = {k: v for k, v in spec.items() if k != "dependsOn"}
     return dict(plan, fields=fields)
 
 
@@ -130,18 +127,17 @@ def local_key(report, options, reading, answer):
         return dict(option, csvPlan=reading)
     plan = option["csvPlan"]
     local = local_fields(plan)
-    keys = key_fields(plan)
-    # MCP può solo togliere le dipendenze da colonne uscite dal piano (escluse): il resto deve coincidere.
-    gone = {d for spec in reading.get("fields", {}).values() for d in spec.get("dependsOn", [])
-            if d not in plan.get("fields", {}) and d not in reading.get("fields", {}) and d not in keys}
-    reading, compared = without_excluded(reading, gone), without_excluded(plan, gone)
-    import json as _j, sys as _s
-    print("LOCALKEY lettura:", _j.dumps(reading, ensure_ascii=False), file=_s.stderr)
-    print("LOCALKEY offerta:", _j.dumps(plan, ensure_ascii=False), file=_s.stderr)
-    require(local <= keys and not local_fields(reading)
-            and all(plan.get(k) == reading.get(k) for k in ("grain", "reason", "answer", "key", "groups"))
-            and {k: v for k, v in compared["fields"].items() if k not in local}
-            == {k: v for k, v in reading["fields"].items() if k not in local},
+    # csv_local_key.go:58-85 (withLocalKeys) sostituisce per intero solo
+    # componenti della chiave, senza cambiare il resto della lettura TERMS.
+    keys = set(reading.get("key", []))
+    for group in reading.get("groups", []):
+        if group["action"] == "INCLUDE":
+            keys.update(group["key"])
+    fields = reading["fields"].copy()
+    for name in local:
+        fields[name] = dict(target=dict(node="record", role="LOCAL_KEY", direction="FORWARD"))
+    require(local and local <= keys and not any("target" in reading["fields"].get(k, {}) for k in local)
+            and not local_fields(reading) and plan == dict(reading, fields=fields),
             "la chiave locale cambia anche altre scelte")
     return option
 

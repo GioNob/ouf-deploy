@@ -87,6 +87,39 @@ class DriverTests(unittest.TestCase):
         self.assertEqual(flow.revision, 1)
         self.assertNotIn("codice_plesso", parse(self.lines.splitlines()[2])["noFit"])
 
+    def test_exam_a_local_key_after_exclusions(self):
+        choice = parse(self.lines.splitlines()[1])
+        flow = Flow(Mock(tools={DECIDE}), "A.csv", self.raw, None, self.notes, self.oracle, None)
+        flow.items = [dict(ordinal=n, name=name, disposition=dict(kind="OPEN"))
+                      for n, name in enumerate(self.server.header)]
+        flow.draft = dict(rowClass=dict(classRef="school"))
+        flow.again = choice
+        _, proposed = flow.propose([dict(commandKey="p")], [])
+        plan = proposed["csvPlan"]
+        for revision, ordinals in enumerate(([0], [2, 3, 4]), 17):
+            exclude = dict(tool=DECIDE, reasonCode="NO_FIT_CANDIDATE",
+                           arguments=dict(expectedRevision=revision, decisions=[
+                               dict(ordinal=n, action="EXCLUDE") for n in ordinals]))
+            _, args = flow.choose([exclude])
+            self.assertEqual([d["ordinal"] for d in args["decisions"]], ordinals)
+        street = plan["fields"]["indirizzo"]
+        self.assertEqual(street["dependsOn"], ["comune"])
+        target = dict(node="record", role="LOCAL_KEY", direction="FORWARD")
+        fields = dict(plan["fields"], indirizzo=dict(reason=street["reason"]), ordine=dict(target=target))
+        offer = dict(plan, fields=fields)
+        local = dict(tool=DECIDE, arguments=dict(commandKey="k", rowAction="PROPOSE", csvPlan=offer))
+        self.assertEqual(flow.choose([local]), (DECIDE, local["arguments"]))
+        self.assertEqual(flow.revision, 1)
+        from tools.composed_csv.driver.decisions import local_key
+        for changed in (dict(offer, fields=dict(fields, cap=dict(reason="altro"))),
+                        dict(offer, fields=dict(fields, indirizzo=street)),
+                        dict(offer, fields=dict(fields, ordine=dict(target=dict(target, node="other")))),
+                        dict(offer, fields={k: v for k, v in fields.items() if k != "comune"}),
+                        dict(offer, nodes=[dict(id="other")])):
+            with self.assertRaises(Divergence):
+                local_key(flow.report, [dict(local["arguments"], csvPlan=changed)],
+                          flow.previous_reading, flow.local_answer)
+
     def test_no_fit_uses_only_offered_actions(self):
         choice = parse(self.lines.splitlines()[2])
         flow = Flow(Mock(tools={DECIDE}), "A.csv", self.raw, None, self.notes, self.oracle, None)
@@ -464,34 +497,10 @@ class DriverTests(unittest.TestCase):
             self.assertEqual(https(self.cfg(), "POST", "/mcp", {}, b"", 2), {"id": "a", "result": {}})
 
 
-def test_esclusione_toglie_le_dipendenze_dalle_colonne_escluse():
-    from tools.composed_csv.driver.decisions import without_excluded
-    plan = {"key": ["a"], "fields": {"indirizzo": {"dependsOn": ["comune"], "reason": "r"},
-                                     "x": {"dependsOn": ["comune", "y"]}, "comune": {"reason": "c"}}}
-    out = without_excluded(plan, {"comune"})
-    assert out["fields"] == {"indirizzo": {"reason": "r"}, "x": {"dependsOn": ["y"]}}
-    assert plan["fields"]["indirizzo"]["dependsOn"] == ["comune"]
-    assert without_excluded(plan, set()) is plan
-
-
-def test_chiave_locale_accetta_solo_la_rimozione_di_dipendenze_uscite_dal_piano():
-    from tools.composed_csv.driver.decisions import local_key
-    report = Mock()
-    reading = {"grain": "g", "reason": "r", "key": ["d", "o"],
-               "fields": {"indirizzo": {"dependsOn": ["comune"], "reason": "v"}}}
-    offered = dict(reading, fields={"indirizzo": {"reason": "v"},
-                                    "o": {"target": {"node": "record", "role": "LOCAL_KEY", "direction": "FORWARD"}}})
-    out = local_key(report, [{"rowAction": "PROPOSE", "csvPlan": offered}], reading, "sì")
-    assert out["csvPlan"]["fields"]["o"]["target"]["role"] == "LOCAL_KEY"
-    changed = dict(offered, fields=dict(offered["fields"], indirizzo={"reason": "altro"}))
-    with self_raises():
-        local_key(report, [{"rowAction": "PROPOSE", "csvPlan": changed}], reading, "sì")
-
-
-class self_raises:
-    def __enter__(self):
-        return self
-
-    def __exit__(self, kind, value, tb):
-        assert kind is Divergence, kind
-        return True
+def test_esclusione_stacca_solo_il_campo_escluso():
+    from tools.composed_csv.driver.decisions import after_exclusions
+    plan = {"fields": {"via": {"dependsOn": ["comune"], "reason": "r"},
+                       "comune": {"dependsOn": ["provincia"], "reason": "c"}}}
+    out = after_exclusions(plan, {"comune"})
+    assert out["fields"] == {"via": plan["fields"]["via"], "comune": {"reason": "c"}}
+    assert plan["fields"]["comune"]["dependsOn"] == ["provincia"]
