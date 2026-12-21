@@ -13,8 +13,8 @@ compilazione, configurazione Actions o avvio manuale.
 `ONTOPIA_RUNNER_LABEL` (`ouf-vps-test`) e `ONTOPIA_UNIT`
 (`ouf-ontopia-weekly.service`). Il job hosted legge il profilo al SHA del
 run. Il runner del sito non esegue checkout e non riceve credenziali A2.
-Il workflow del martedì alle 03:17 UTC e il dispatch facoltativo applicano
-la stessa verifica di scadenza del timer. Il dispatch non forza il controllo.
+Solo il timer del sito pianifica i controlli. Il workflow accetta esclusivamente
+`workflow_dispatch` per verificare manualmente la scadenza senza forzarla.
 
 ## Cadenza e prenotazione
 

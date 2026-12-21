@@ -119,34 +119,6 @@ def unique_keys(pairs):
     return dict(pairs)
 
 
-SYSTEMD = Path("/etc/systemd/system")
-WATCH = "ouf-ontopia-recovery.timer"
-
-
-def weekly_files(cfg, files, blob):
-    settings = json.loads(blob("profiles/ontopia-weekly.json"), object_pairs_hook=unique_keys)
-    unit = settings["ONTOPIA_UNIT"]
-    check(re.fullmatch(r"ouf-ontopia-weekly(?:-[a-z0-9-]+)?\.service", unit)
-          and re.fullmatch(r"[a-zA-Z0-9_-]+", settings["ONTOPIA_RUNNER_LABEL"]), "ONTOPIA_PROFILE")
-    settings["scheduleFile"] = str(ROOT / "state/ontopia/schedule.json")
-    settings["ontopiaCommands"] = {
-        op: ["/usr/bin/python3", "-I", "-B", str(ROOT / "lib/ontopia_site.py"), op]
-        for op in ("usage", "calculate", "probe", "stop", "stage", "start", "schedule", "ack")}
-    files[ROOT / "lib/ontopia-weekly.json"] = (json.dumps(settings).encode(), 0o600)
-    rule, mode = files[RULE]
-    files[RULE] = (rule + f'{cfg["runner"]} ALL=(root) NOPASSWD: NOSETENV: /usr/bin/systemctl start {unit}\n'.encode(), mode)
-    for name, target in (("ouf-ontopia-weekly.service", unit),
-                         ("ouf-ontopia-recovery.service", "ouf-ontopia-recovery.service"), (WATCH, WATCH)):
-        files[SYSTEMD / target] = (blob("ops/systemd/" + name), 0o644)
-
-
-def activate_weekly(files):
-    if SYSTEMD / WATCH in files:
-        (ROOT / "state/ontopia").mkdir(mode=0o700, exist_ok=True)
-        for args in (("daemon-reload",), ("enable", "--now", WATCH), ("is-active", "--quiet", WATCH)):
-            subprocess.run(["/usr/bin/systemctl", *args], check=True, timeout=60)
-
-
 def inspect(profile, *, initial=False):
     safe(profile)
     check(profile.is_file() and not profile.stat().st_mode & 0o077, "PRIVATE_PROFILE_REQUIRED")
@@ -284,8 +256,6 @@ def inspect(profile, *, initial=False):
         files[book] = (raw_book, 0o600)
     files[ROOT / "profile.json"] = (json.dumps(cfg, sort_keys=True, separators=(",", ":")).encode(), 0o600)
     files.update({ROOT / "lib" / target: (blob(source), 0o600) for target, source in library_sources()})
-    if "ontopia" in cfg.get("semantic", {}):
-        weekly_files(cfg, files, blob)
     renewal = ROOT / "books" / "seaweedfs-cert-renewal" / cfg["commit"]
     for directory, names in (
             ("ops/vps", ("seaweedfs-cert-renewal-install.sh",)),
@@ -352,8 +322,8 @@ def inspect(profile, *, initial=False):
         check(all(f"{cfg['retainedName']}-v{head}" not in (cfg["failedName"], cfg["originalProfile"]["containerName"])
                   for head in (28, *range(29, last - 1))),
               "INSTALLATION_IDENTITIES")
-    # Older installers delivered these same lib/books paths without an inventory.
-    # Adopt only the reviewed paths on the first upgrade, never scan the tree.
+    if "ontopia" in cfg.get("semantic", {}):
+        helper.weekly_files(cfg, files, blob, ROOT, RULE, check, unique_keys)
     owned = sorted(p.relative_to(ROOT).as_posix() for p in files
                    if p.is_relative_to(ROOT / "lib") or p.is_relative_to(ROOT / "books"))
     files[ROOT / "managed-files.json"] = (json.dumps(owned).encode(), 0o600)
@@ -567,10 +537,9 @@ def main(argv=None) -> None:
               and not (existing(current) and json.loads(current.read_bytes()).get("contract") == "ouf.a2-initial.v1"),
               "PROMOTION_REQUIRED")
         install(files, spec)
-        activate_weekly(files)
-    print("OUF_A2_INSTALLED")
-
-
+        if ROOT / "lib/ontopia-weekly.json" in files:
+            sys.modules["semantic_t2_install_books"].activate_weekly(files, ROOT)
+    print("OUF_A2_INSTALLED", flush=True)
 if __name__ == "__main__":
     try:
         main()

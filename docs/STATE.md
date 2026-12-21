@@ -1,5 +1,9 @@
 # Stato corrente OUF
 
+21 dicembre 2026 - Task 175, CI 1. Solo il timer del sito pianifica OntoPiA.
+Dispatch manuale facoltativo, profilo e unità registrati, parità A2 verificata
+in locale. Restano le prove sul sito indicate sotto.
+
 21 dicembre 2026 - Task 175, giro 4. Il timer orario usa la cadenza
 configurata o la richiesta immediata. A2 consegna gli otto
 [comandi OntoPiA](ONTOPIA_SETTIMANALE.md). Prove locali di ripresa e di

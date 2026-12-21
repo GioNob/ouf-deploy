@@ -1097,3 +1097,32 @@ def verify_row_books(previous, cfg, blob, render, check):
     if str(origin + 1) in releases:
         activation_pins(origin + 1, books, releases[str(origin + 1)], cfg["runbooks"], blob,
                         lambda source: render(source, origin + 1), check)
+
+
+SYSTEMD = Path("/etc/systemd/system")
+WATCH = "ouf-ontopia-recovery.timer"
+
+
+def weekly_files(cfg, files, blob, root, rule_path, check, unique_keys):
+    settings = json.loads(blob("profiles/ontopia-weekly.json"), object_pairs_hook=unique_keys)
+    unit = settings["ONTOPIA_UNIT"]
+    check(re.fullmatch(r"ouf-ontopia-weekly(?:-[a-z0-9-]+)?\.service", unit)
+          and re.fullmatch(r"[a-zA-Z0-9_-]+", settings["ONTOPIA_RUNNER_LABEL"]), "ONTOPIA_PROFILE")
+    settings["scheduleFile"] = str(root / "state/ontopia/schedule.json")
+    settings["ontopiaCommands"] = {
+        op: ["/usr/bin/python3", "-I", "-B", str(root / "lib/ontopia_site.py"), op]
+        for op in ("usage", "calculate", "probe", "stop", "stage", "start", "schedule", "ack")}
+    files[root / "lib/ontopia-weekly.json"] = (json.dumps(settings).encode(), 0o600)
+    rule, mode = files[rule_path]
+    files[rule_path] = (rule + f'{cfg["runner"]} ALL=(root) NOPASSWD: NOSETENV: /usr/bin/systemctl start {unit}\n'.encode(), mode)
+    for name, target in (("ouf-ontopia-weekly.service", unit),
+                         ("ouf-ontopia-recovery.service", "ouf-ontopia-recovery.service"), (WATCH, WATCH)):
+        files[SYSTEMD / target] = (blob("ops/systemd/" + name), 0o644)
+
+
+def activate_weekly(files, root):
+    import subprocess
+    if SYSTEMD / WATCH in files:
+        (root / "state/ontopia").mkdir(mode=0o700, exist_ok=True)
+        for args in (("daemon-reload",), ("enable", "--now", WATCH), ("is-active", "--quiet", WATCH)):
+            subprocess.run(["/usr/bin/systemctl", *args], check=True, timeout=60)

@@ -1820,3 +1820,7 @@ gate e profilo. Restano da provare SQL, configtree firmato e ciclo sul VPS.
 [OntoPiA](ONTOPIA_SETTIMANALE.md) verifica ogni ora intervallo e richiesta
 immediata. Prove locali di scadenza, limiti, fallback e conferma idempotente.
 Restano al piano D-163 capability amministrativa, persistenza definitiva e THS.
+
+21 dicembre 2026 - Task 175, CI 1. OntoPiA con solo dispatch manuale e timer
+locale. Registro A2 e capture.units aggiornati. In locale 15 unittest inclusa
+la parità con bb24fdba e 35 prove pytest superati. Nessun deploy.

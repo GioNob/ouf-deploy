@@ -360,6 +360,13 @@ def test_rejects_missing_snapshot_and_runtime_drift(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="semantic_drift"):
         w.verify(cfg, folder, pin)
 
+def test_manual_dispatch():
+    root = Path(__file__).resolve().parents[1]
+    workflow = (root / ".github/workflows/ontopia-weekly.yml").read_text()
+    assert workflow.split("on:\n", 1)[1].split("\n\n", 1)[0].strip() == "workflow_dispatch:"
+    assert 'systemctl start "$UNIT"' in workflow
+
+
 def test_release_delivers_profile_units_and_timer(tmp_path, monkeypatch):
     import importlib.util
     root = Path(__file__).resolve().parents[1]
@@ -369,7 +376,9 @@ def test_release_delivers_profile_units_and_timer(tmp_path, monkeypatch):
     inst.ROOT = tmp_path
     files = {inst.RULE: (b"", 0o440)}
     assert ("ontopia_weekly.py", "tools/privileged_executor/ontopia_weekly.py") in inst.library_sources()
-    inst.weekly_files({"runner": "runner"}, files, lambda name: (root / name).read_bytes())
+    import semantic_t2_install_books as books
+    books.weekly_files({"runner": "runner"}, files, lambda name: (root / name).read_bytes(),
+                       inst.ROOT, inst.RULE, inst.check, inst.unique_keys)
     settings = json.loads(files[tmp_path / "lib/ontopia-weekly.json"][0])
     unit = settings["ONTOPIA_UNIT"]
     assert ("ontopia_site.py", "tools/privileged_executor/ontopia_site.py") in inst.library_sources()
@@ -379,10 +388,10 @@ def test_release_delivers_profile_units_and_timer(tmp_path, monkeypatch):
     assert settings["ONTOPIA_RUNNER_LABEL"] == "ouf-vps-test"
     assert files[inst.RULE][0].splitlines() == [
         f"runner ALL=(root) NOPASSWD: NOSETENV: /usr/bin/systemctl start {unit}".encode()]
-    assert b"ontopia_weekly.py /opt/ouf-a2/profile.json" in files[inst.SYSTEMD / unit][0]
-    assert b"--timer" in files[inst.SYSTEMD / "ouf-ontopia-recovery.service"][0]
-    assert b"OnCalendar=hourly" in files[inst.SYSTEMD / inst.WATCH][0]
-    assert b"Persistent=true" in files[inst.SYSTEMD / inst.WATCH][0]
+    assert b"ontopia_weekly.py /opt/ouf-a2/profile.json" in files[books.SYSTEMD / unit][0]
+    assert b"--timer" in files[books.SYSTEMD / "ouf-ontopia-recovery.service"][0]
+    assert b"OnCalendar=hourly" in files[books.SYSTEMD / books.WATCH][0]
+    assert b"Persistent=true" in files[books.SYSTEMD / books.WATCH][0]
     calls = []
     monkeypatch.setattr(inst.subprocess, "run", lambda argv, **kw: calls.append(argv[1:]))
     (tmp_path / "state").mkdir()
@@ -392,9 +401,9 @@ def test_release_delivers_profile_units_and_timer(tmp_path, monkeypatch):
         staged = path.with_suffix(".stage")
         staged.write_bytes(data)
         return staged
-    inst.activate_weekly(files)
+    books.activate_weekly(files, inst.ROOT)
     assert settings["scheduleFile"] == str(tmp_path / "state/ontopia/schedule.json")
-    assert calls == [["daemon-reload"], ["enable", "--now", inst.WATCH], ["is-active", "--quiet", inst.WATCH]]
+    assert calls == [["daemon-reload"], ["enable", "--now", books.WATCH], ["is-active", "--quiet", books.WATCH]]
     (tmp_path / "lib").mkdir()
     (tmp_path / "lib/ontopia-weekly.json").write_bytes(files[tmp_path / "lib/ontopia-weekly.json"][0])
     binding = dict(snapshotDirectory="/snapshots/old", manifestSha256="a"*64)

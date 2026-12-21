@@ -7,6 +7,8 @@
     "installationProfile": "profiles/ontopia-weekly.json",
     "installer": "scripts/install-ouf-a2.py",
     "timerCalendar": "hourly",
+    "workflowTrigger": "workflow_dispatch",
+    "scheduler": "systemd",
     "scheduleCommands": ["schedule", "ack"],
     "deadlineTimer": "ouf-ontopia-recovery.timer",
     "siteAdapters": "tools/privileged_executor/ontopia_site.py",
