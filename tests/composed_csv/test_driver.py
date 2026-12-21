@@ -10,7 +10,7 @@ from fake_server import BASE, TRAP, StrictServer, step
 from tools.composed_csv.driver.__main__ import main
 from tools.composed_csv.driver.common import Divergence, canonical, config, parse
 from tools.composed_csv.driver.decisions import Decisions, NoFitBlocked
-from tools.composed_csv.driver.mcp import DECIDE
+from tools.composed_csv.driver.mcp import DECIDE, READ
 from tools.composed_csv.driver.evidence import Report
 from tools.composed_csv.driver.mcp import Gateway, https
 from tools.composed_csv.driver.review_flow import Flow, run
@@ -71,19 +71,40 @@ class DriverTests(unittest.TestCase):
         link = option("l", rowAction="PROPOSE")
         search = option("s", decisions=[dict(ordinal=n, action="REFORMULATE") for n in range(5)])
         _, args = flow.choose([link, exclude, search])
-        self.assertEqual(args["decisions"], [dict(ordinal=5, action="EXCLUDE",
-                                                  reason=choice["noFit"]["ordine"]["reason"])])
+        self.assertEqual(args["decisions"], [
+            dict(ordinal=n, action="EXCLUDE", reason=choice["noFit"][self.server.header[n]]["reason"])
+            for n in range(2, 6)])
         self.assertEqual(args["commandKey"], "e")
-        with self.assertRaisesRegex(NoFitBlocked, "link.*comune"):
-            flow.choose([search])
-        _, args = flow.choose([search, link])
-        self.assertEqual(args["commandKey"], "l")
-        plan = args["csvPlan"]
-        self.assertEqual(len(plan["nodes"]), 1)
-        self.assertEqual({k for k, v in plan["fields"].items() if v.get("node") == plan["nodes"][0]["id"]},
-                         {"indirizzo", "comune", "cap"})
-        self.assertEqual(plan["key"], ["codice_plesso"])
-        self.assertNotIn("OPEN", json.dumps(plan))
+        self.assertNotIn("nodes", choice["csvPlan"])
+        with self.assertRaisesRegex(NoFitBlocked, "esclusione"):
+            flow.choose([search, link])
+
+    def test_linked_catalog_then_refusal(self):
+        choice = parse(self.lines.splitlines()[2])
+        flow = Flow(Mock(tools={DECIDE}), "A.csv", self.raw, None, self.notes, self.oracle, None)
+        flow.items = [dict(ordinal=n, name=name) for n, name in enumerate(self.server.header)]
+        flow.taken, flow.reading, flow.revision = choice, choice["csvPlan"], 2
+
+        def adopt(n, label, key):
+            return dict(tool=DECIDE, reasonCode="CSV_LINKED_PROPERTY_CHOICE", userMessage=label,
+                        arguments=dict(commandKey=key, expectedRevision=17, decisions=[
+                            dict(ordinal=n, action="ADOPT", assessRef="fit", reason=key + "-selection")]))
+
+        street = adopt(3, "Ha sede → Via", "street")
+        self.assertIs(flow.choose([adopt(3, "Contatto → Via", "other"), street])[1], street["arguments"])
+        town = adopt(2, "Lo stesso oggetto descritto da «indirizzo». Ha sede → Località → Nome", "town")
+        separate = adopt(2, "Un oggetto diverso. Ha sede → Località → Nome", "separate")
+        flow.gateway.tools = {DECIDE, READ}
+        page = dict(tool=READ, arguments=dict(view="ROW_MODEL", offset=3, expectedRevision=17))
+        self.assertEqual(flow.choose([separate, page]), (READ, page["arguments"]))
+        self.assertIs(flow.choose([town])[1], town["arguments"])
+        self.assertEqual(flow.revision, 2)
+        exclude = dict(tool=DECIDE, reasonCode="NO_FIT_CANDIDATE",
+                       arguments=dict(expectedRevision=17, decisions=[dict(ordinal=2, action="EXCLUDE")]))
+        _, args = flow.choose([exclude, town])
+        self.assertEqual(args["decisions"], [dict(ordinal=2, action="EXCLUDE",
+                                                  reason=choice["noFit"]["comune"]["reason"])])
+        self.assertEqual(flow.link_attempts, {"comune", "indirizzo"})
 
     def load(self, stem):
         self.oracle = parse((self.files / (stem + ".oracle.json")).read_bytes())

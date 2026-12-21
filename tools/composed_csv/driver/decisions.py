@@ -1,6 +1,7 @@
 """Scelte del chatbot. Il revisore ha un canale separato e non delegabile."""
 import json
 import queue
+import re
 import threading
 import time
 from copy import deepcopy
@@ -162,49 +163,70 @@ class NoFitBlocked(Exception):
     """La scelta della persona non è applicabile alle alternative di MCP."""
 
 
-def no_fit(options, items, reading, intents):
-    keys = key_fields(reading)
-    intents = {name: intent for name, intent in intents.items() if name not in keys}
+def linked_choice(options, items, reading, intents, attempted, roots):
+    """Il catalogo espone il percorso in userMessage. La selezione in reason resta opaca."""
     names = {item["ordinal"]: item["name"] for item in items}
-    pending = {}
-    exclusions, plans = [], []
+    keys = key_fields(reading)
+    candidates = []
+    for option in options:
+        args = option["arguments"]
+        changes = args.get("decisions", [])
+        if len(changes) != 1 or changes[0].get("action") != "ADOPT" or not changes[0].get("assessRef"):
+            continue
+        name = names.get(changes[0]["ordinal"])
+        intent = intents.get(name, {})
+        if name in attempted or name in keys or intent.get("action") != "link":
+            continue
+        group = intent["description"]
+        label = option.get("userMessage", "")
+        same = label.startswith("Lo stesso oggetto descritto da «")
+        if same:
+            sibling, _, label = label.partition("». ")
+            if intents.get(sibling.split("«", 1)[1], {}).get("description") != group:
+                continue
+        elif label.startswith("Un oggetto diverso. "):
+            label = label.removeprefix("Un oggetto diverso. ")
+            if group in roots:
+                continue
+        parts = label.casefold().split(" → ")
+        root = parts[0] if len(parts) > 1 else ""
+        if root and roots.get(group) and roots[group] != root:
+            continue
+        words = set(re.findall(r"\w{4,}", group.casefold()))
+        overlap = len(words.intersection(re.findall(r"\w+", root)))
+        score = (same, bool(root and roots.get(group) == root), overlap, name.casefold() in parts[-1])
+        candidates.append((score, name, group, root, args))
+    if not candidates:
+        return None
+    score, name, group, root, args = max(candidates, key=lambda c: c[0])
+    if sum(c[0] == score for c in candidates) != 1:
+        return None
+    attempted.add(name)
+    if root:
+        roots[group] = root
+    return args
+
+
+def no_fit(options, items, reading, intents):
+    # PROPOSE senza csvPlan non offre alcun percorso. Si usa solo EXCLUDE esplicito.
+    keys = key_fields(reading)
+    names = {item["ordinal"]: item["name"] for item in items}
+    exclusions = []
     for args in options:
-        if args.get("rowAction") == "PROPOSE" and "csvPlan" not in args:
-            plans.append(args)
         batch = []
         for change in args.get("decisions", []):
+            if change["action"] != "EXCLUDE":
+                continue
             name = names.get(change["ordinal"])
             if name is None:
                 raise NoFitBlocked("NO_FIT_CANDIDATE: posizione estranea alla bozza")
-            intent = intents.get(name, {})
-            pending[name] = intent.get("action")
-            if change["action"] == "EXCLUDE" and pending[name] == "exclude":
-                batch.append(dict(change, reason=intent["reason"]))
+            if name not in keys and name in intents:
+                batch.append(dict(change, reason=intents[name]["reason"]))
         if batch:
             exclusions.append(dict(args, decisions=batch))
-    # Una sola alternativa per turno. Dopo EXCLUDE si attende la nuova bozza.
-    if len(exclusions) == 1:
-        return exclusions[0]
-    if not pending and plans:
-        pending = {i["name"]: intents[i["name"]]["action"] for i in items
-                   if i["name"] in intents and i["disposition"].get("kind") == "OPEN"}
-    for name, action in pending.items():
-        if action == "exclude":
-            raise NoFitBlocked(f"NO_FIT_CANDIDATE: exclude assente o ambiguo per {name}")
-    links = [name for name, action in pending.items() if action == "link"]
-    if not links or len(plans) != 1:
-        wanted = "link" if links else "chiave locale o scelta del copione"
-        raise NoFitBlocked(f"NO_FIT_CANDIDATE: {wanted} non disponibile per {', '.join(links or pending) or 'la bozza'}")
-    plan = deepcopy(reading)
-    for name in links:
-        node = intents[name]["node"]
-        field = plan["fields"].setdefault(name, {})
-        if field.get("node") or field.get("target"):
-            raise NoFitBlocked(f"NO_FIT_CANDIDATE: collegamento già tentato o destinazione fissata per {name}")
-        field.update(node=node["id"], reason=node["reason"])
-        if node not in plan.setdefault("nodes", []):
-            plan["nodes"].append(node)
-    return dict(plans[0], csvPlan=plan)
+    if len(exclusions) != 1:
+        raise NoFitBlocked("NO_FIT_CANDIDATE: esclusione assente o ambigua")
+    return exclusions[0]
 
 
 def proposal(gateway, decisions, items, class_ref, revision, feedback, recheck, choice=None):
@@ -216,10 +238,10 @@ def proposal(gateway, decisions, items, class_ref, revision, feedback, recheck, 
     local = choice.pop("localKey", "")
     intents = choice.pop("noFit", {})
     require(isinstance(intents, dict) and intents.keys() <= columns.keys() and all(
-        isinstance(i, dict) and (
-            i.get("action") == "exclude" and isinstance(i.get("reason"), str) and i["reason"].strip()
-            or i.get("action") == "link" and isinstance(i.get("node"), dict)
-            and i["node"].get("id") and i["node"].get("reason") and i["node"].get("path"))
+        isinstance(i, dict) and isinstance(i.get("reason"), str) and i["reason"].strip() and (
+            i.get("action") == "exclude" and i.keys() == {"action", "reason"}
+            or i.get("action") == "link" and i.keys() == {"action", "description", "reason"}
+            and isinstance(i["description"], str) and i["description"].strip())
         for i in intents.values()), "intenti NO_FIT_CANDIDATE non validi")
     texts = choice.pop("search", {})
     require(texts.keys() <= columns.keys() and all(

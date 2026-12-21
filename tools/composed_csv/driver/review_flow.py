@@ -8,7 +8,7 @@ import traceback
 from datetime import datetime
 
 from .common import Divergence, digest, fingerprint, require, sha, uuid
-from .decisions import NoFitBlocked, local_fields, local_key, no_fit, proposal, row_class, search_again
+from .decisions import NoFitBlocked, linked_choice, local_fields, local_key, no_fit, proposal, row_class, search_again
 from .evidence import Report, challenge_expiry, check_feedback, compare, inspect_access, inspect_card, openable, reasons, same_notes
 from .publication import HIDDEN, Publication
 from .mcp import COMMANDS, DECIDE, PLAN, PREPARE, PREVIEW, PROFILE, READ, SEARCH, UPLOAD, WAIT, Gateway, https
@@ -34,6 +34,8 @@ class Flow:
         self.items, self.fragments, self.feedback, self.recheck = [], [], [], []
         self.revision = self.version = 0
         self.terms = False
+        self.link_attempts, self.link_roots = set(), {}
+        self.link_pages, self.link_offset = [], 0
         self.keys, self.cycles = {}, {}
         self.taken = self.again = self.searching = None
         self.searched, self.asked, self.postponed = set(), None, None  # ultimo comando rimandato da MCP
@@ -290,7 +292,9 @@ class Flow:
         searches = [args for tool, args in calls if tool == DECIDE
                     and {d.get("action") for d in args.get("decisions", [])} == {"REFORMULATE"}]
         missing = reason == "NO_FIT_CANDIDATE" or any(a.get("reasonCode") == "NO_FIT_CANDIDATE" for a in options)
-        if (local or missing) and not self.reading and self.again:
+        linked = reason == "CSV_LINKED_PROPERTY_CHOICE" or any(
+            a.get("reasonCode") == "CSV_LINKED_PROPERTY_CHOICE" for a in options)
+        if (local or missing or linked) and not self.reading and self.again:
             # MCP può chiedere la scelta successiva senza una nuova TABLE_DRAFT.
             self.revision += 1
             self.reading, self.again = self.again["csvPlan"], None
@@ -298,22 +302,44 @@ class Flow:
             args = local_key(self.report, local, self.reading, self.local_answer)
             self.reading, self.proposal_key = args["csvPlan"], args["commandKey"]
             return DECIDE, args
-        if missing:
+        if missing or linked:
             if not self.reading:
                 raise NoFitBlocked("NO_FIT_CANDIDATE: manca la proposta da correggere")
-            search = self.next_search(searches, refused=False)
-            if search:
-                return self.search(search)
-            args = no_fit([a for tool, a in calls if tool == DECIDE], self.items, self.reading,
-                          self.taken.get("noFit", {}))
-            if "decisions" in args:
-                self.report.exchange("exclude", "chatbot", "driver")
+            intents = self.taken.get("noFit", {})
+            offered = [a for a in options if a.get("tool") == DECIDE and DECIDE in self.gateway.tools]
+            if linked:
+                pages = [args for tool, args in calls if tool == READ and args.get("view") == "ROW_MODEL"]
+                if pages:
+                    require(len(pages) == 1 and pages[0]["offset"] > self.link_offset,
+                            "pagina dei collegamenti non progressiva")
+                    self.link_offset = pages[0]["offset"]
+                    self.link_pages.extend(offered)
+                    return READ, pages[0]
+                offered = self.link_pages + offered
+                if self.link_pages:
+                    require(len({(a["arguments"]["expectedRevision"], d["ordinal"])
+                                 for a in offered for d in a["arguments"]["decisions"]}) == 1,
+                            "colonna o revisione cambiata fra pagine dei collegamenti")
+            self.link_pages, self.link_offset = [], 0
+            args = linked_choice(offered, self.items, self.reading, intents, self.link_attempts, self.link_roots)
+            if args:
+                self.report.exchange("link", "chatbot", "driver")
                 self.asked = args["expectedRevision"], set()
+                # Una selezione di catalogo continua TERMS sulla stessa proposta.
+                if args["decisions"][0].get("reason"):
+                    self.searching = args
+                    return DECIDE, args
                 return self.search(args)
-            self.report.exchange("link", "chatbot", "driver")
-            self.reading, self.proposal_key = args["csvPlan"], args["commandKey"]
-            self.taken["csvPlan"] = self.reading
-            return DECIDE, args
+            changes = [d for a in offered for d in a["arguments"].get("decisions", [])]
+            # Una chiave senza EXCLUDE può ancora avere una ricerca disponibile.
+            if missing and searches and all(d["action"] == "REFORMULATE" for d in changes):
+                search = self.next_search(searches, refused=False)
+                if search:
+                    return self.search(search)
+            args = no_fit([a["arguments"] for a in offered], self.items, self.reading, intents)
+            self.report.exchange("exclude", "chatbot", "driver")
+            self.asked = args["expectedRevision"], set()
+            return self.search(args)
         # Solo dopo una proposta rifiutata: prima della proposta, anche per la rettifica, la ricerca è facoltativa.
         plans = [args for tool, args in calls if tool == DECIDE and args.get("rowAction") == "PROPOSE"]
         if self.postponed == "plan" and self.reading and self.draft and self.items and not self.draft.get("nextCursor"):

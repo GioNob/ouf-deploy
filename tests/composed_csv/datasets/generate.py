@@ -123,14 +123,10 @@ def choices(domain, edge, layout):
                 names = {HEADERS[domain][i]: name for i, name in layout}
                 search = {names.get(k, k): v for k, v in search.items()}
             choice["search"] = search
-            # Ipotesi del chatbot da verificare in MCP, senza decisioni di accesso.
-            address = dict(id="sede", parent="record", portion="", evidenceRefs=["file"],
-                           reason="Le colonne descrivono insieme l'indirizzo del plesso.",
-                           path=[dict(propertyIri="https://w3id.org/italia/onto/CLV/hasAddress",
-                                      classIri="https://w3id.org/italia/onto/CLV/Address",
-                                      direction="FORWARD", key=[], optionalKey=False)])
-            # Una colonna della chiave resta nella riga: si collegano solo le altre.
-            choice["noFit"] = {name: dict(action="link", node=address)
+            # MCP decide quali percorsi sono verificabili per lo stesso oggetto.
+            address = dict(action="link", description="sede indirizzo del plesso",
+                           reason="Collegamento alla sede non verificato. Conservo il dato nel file.")
+            choice["noFit"] = {name: address
                                for i, name in layout if i in (2, 3, 4) and name not in plan.get("key", [])}
             if compound:
                 choice["noFit"]["codice_plesso"] = dict(action="exclude", reason="Codice interno, non pubblicato")
