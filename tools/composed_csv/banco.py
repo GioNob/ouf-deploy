@@ -20,11 +20,8 @@ from pathlib import Path
 
 import attese
 import catena
-import configura
-import materiale
-import mappe
+import mirror
 import sorgenti
-import umano
 import frame
 from config import MODULI, QUI, Banco, esegui
 
@@ -97,6 +94,9 @@ def attendi(banco: Banco, servizi, secondi: int) -> None:
 
 
 def accendi(banco: Banco, proposte: bool = True) -> None:
+    import configura
+    import materiale
+
     sorgenti.minio(banco)
     for modulo in MODULI:
         if modulo not in banco.immagini():
@@ -138,6 +138,8 @@ def _riavvia(banco: Banco, modulo: str) -> None:
 
 def sostituisci(banco: Banco, moduli: list[str], timeout: int = 300) -> None:
     """Riavvia con immagine e configurazione nuove i soli servizi dei moduli indicati. Permessi e realm non cambiano."""
+    import configura
+
     configura.tutto(banco)
     for modulo in moduli:
         if modulo == "semantic":
@@ -165,6 +167,8 @@ def _attendi_catalogo(banco: Banco) -> None:
 
 def catalogo(banco: Banco, stato: str) -> None:
     """Porta il catalogo Semantic a uno stato noto. Eccezione del banco: vedi servizi/catalogo.py."""
+    import configura
+
     scelto = banco.generati / "semantic/pubblicato.json"
     precedente = json.loads(scelto.read_text()) if scelto.exists() else {
         "epoch": 1, "publicationSetId": str(uuid.uuid4())}
@@ -188,6 +192,8 @@ def catalogo(banco: Banco, stato: str) -> None:
 
 def spegni(banco: Banco, tutto: bool) -> None:
     """Ferma i soli contenitori del progetto; con --tutto elimina anche volumi, chiavi e configurazioni."""
+    import configura
+
     if not (banco.materiale / "completo").exists():
         raise SystemExit("niente da spegnere: il banco non è mai stato acceso")
     configura.compose(banco)  # il file compose può essere cambiato dall'ultima accensione
@@ -422,6 +428,7 @@ def main() -> None:
     analisi = argparse.ArgumentParser(description=__doc__)
     analisi.add_argument("--config", type=Path, default=QUI / "banco.json")
     comandi = analisi.add_subparsers(dest="comando", required=True)
+    mirror.opzioni(comandi.add_parser("mirror", help="genera e verifica il mirror OntoPiA da Semantic"))
     comando = comandi.add_parser("costruisci", help="copia i sorgenti e costruisce le immagini")
     comando.add_argument("moduli", nargs="*", default=list(MODULI), choices=[*MODULI, []])
     comando.add_argument("--rif", help="commit da usare al posto dell'albero di lavoro")
@@ -466,7 +473,12 @@ def main() -> None:
     comando.add_argument("--guasto", action="store_true")
     argomenti = analisi.parse_args()
     banco = Banco.carica(argomenti.config)
-    if argomenti.comando == "costruisci":
+    if argomenti.comando == "umano":
+        import umano
+
+    if argomenti.comando == "mirror":
+        print(mirror.genera(banco, argomenti))
+    elif argomenti.comando == "costruisci":
         for modulo in argomenti.moduli or MODULI:
             if argomenti.rif:
                 banco.moduli[modulo]["rif"] = argomenti.rif
@@ -523,6 +535,8 @@ def main() -> None:
     elif argomenti.argomenti == ["contratti"]:
         raise SystemExit(contratti(banco))
     elif argomenti.argomenti[:1] == ["mappe"]:
+        import mappe
+
         raise SystemExit(mappe.prova(banco, (argomenti.argomenti[1:] or [None])[0], strumento))
     elif argomenti.argomenti[:1] and argomenti.argomenti[0] in ("identita", "private", "estraneo", "cerca", "adotta", "concessione"):
         nome, *resto = argomenti.argomenti
