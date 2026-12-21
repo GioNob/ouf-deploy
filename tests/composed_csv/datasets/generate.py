@@ -18,6 +18,14 @@ PERMUTED = [(3, "localita"), (5, "ingresso_libero"), (0, "id_sede"),
 GRAINS = {"A": "plesso scolastico", "B": "struttura ricettiva", "C": "luogo culturale"}
 
 
+# Nomi locali del mirror OntoPiA pubblicato da catalogo.py.
+ROW_CLASSES = {
+    "A": ["PuntoDiErogazioneDelServizio"],  # School, etichetta italiana Plesso
+    "B": ["Accommodation"],
+    "C": ["PointOfInterest"],
+}
+
+
 def records(domain, n):
     for i in range(n):
         town = ("Trieste", "Muggia")[i % 2]
@@ -65,7 +73,8 @@ def oracle(domain, rows, layout, edge):
 
 def choices(domain, edge, layout):
     """Esempio sostituibile, senza identificatori di sessione o pubblicazione."""
-    yield {"event": "class", "select": "only", "reason": f"La riga descrive un {GRAINS[domain]}."}
+    yield {"event": "class", "intent": GRAINS[domain], "acceptable": ROW_CLASSES[domain],
+           "reason": f"Oggetto della riga: {GRAINS[domain]}."}
     for revision in (1, 2):
         plan = {"grain": "Una riga identifica un " + GRAINS[domain],
                 "reason": "Il codice distingue la sede nel lotto."}

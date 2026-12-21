@@ -53,25 +53,45 @@ class Decisions:
 def row_class(gateway, decisions, options, row, columns):
     refs = [a["rowClassChoice"]["classRef"] for a in options if a["rowClassChoice"].get("classRef")]
     searched = getattr(decisions, "class_search", None)
-    if searched is not None and refs:
+    intent = getattr(decisions, "class_intent", None)
+    if searched is not None and refs and intent is None:
         # Dopo la ricerca con la descrizione il chatbot sceglie fra le classi trovate,
         # con la stessa descrizione e senza una nuova riga del copione: la raccomandata, altrimenti la prima.
         # La descrizione resta valida finché MCP non applica la scelta (es. TRANSIENT_OWNER_WAIT e nuova lettura).
         selected = row.get("recommendedRef") if row.get("recommendedRef") in refs else refs[0]
         return next(a for a in options if a["rowClassChoice"].get("classRef") == selected)
     abstain = [a for a in options if a["rowClassChoice"].get("action") == "ABSTAIN"]
-    if searched is not None and not refs and abstain:
-        # La ricerca con la descrizione non è ancora applicata (MCP l'ha rinviata): si ripete la stessa,
-        # al massimo tre volte, senza consumare una nuova riga del copione.
+    if searched is not None and abstain:
+        # Anche un rinvio di MCP riusa il motivo, senza consumare un altro evento.
         decisions.class_retries = getattr(decisions, "class_retries", 0) + 1
-        require(decisions.class_retries <= 3, "nessuna classe trovata con la descrizione della persona")
-        return dict(abstain[0], rowClassChoice=dict(abstain[0]["rowClassChoice"], reason=searched))
-    choice = decisions.choose(gateway, "class", columns=columns, candidates=refs,
-                              recommended=row.get("recommendedRef"))
-    require(choice.keys() == {"event", "select", "reason"} and choice["reason"].strip(),
-            "scelta della classe non valida")
-    selected = choice["select"]
-    abstain = [a for a in options if a["rowClassChoice"].get("action") == "ABSTAIN"]
+        if intent is None:
+            require(decisions.class_retries <= 3, "nessuna classe trovata con la descrizione della persona")
+            return dict(abstain[0], rowClassChoice=dict(abstain[0]["rowClassChoice"], reason=searched))
+    choice = intent or decisions.choose(gateway, "class", columns=columns, candidates=refs,
+                                        recommended=row.get("recommendedRef"))
+    if "acceptable" in choice:
+        names = choice["acceptable"]
+        require(choice.keys() == {"event", "intent", "acceptable", "reason"}
+                and choice["intent"].strip() and choice["reason"].strip()
+                and isinstance(names, list) and all(isinstance(n, str) and n.strip() for n in names),
+                "intento della classe non valido")
+        matches = [a for a in options if (ref := a["rowClassChoice"].get("classRef"))
+                   and re.split(r"[/#:]", ref)[-1] in names]
+        if len(matches) > 1:
+            raise NoFitBlocked("più classi accettabili per la riga")
+        if matches:
+            return matches[0]
+        if not abstain:
+            raise NoFitBlocked("nessuna classe accettabile e astensione non offerta")
+        require(len(abstain) == 1, "astensione ambigua")
+        if getattr(decisions, "class_retries", 0) > 3:
+            raise NoFitBlocked("nessuna classe accettabile dopo la ricerca con la descrizione")
+        decisions.class_intent = choice
+        selected = "abstain"
+    else:
+        require(choice.keys() == {"event", "select", "reason"} and choice["reason"].strip(),
+                "scelta della classe non valida")
+        selected = choice["select"]
     if selected == "only" and not refs and abstain:
         # Nessuna classe offerta: come il chatbot, ripete la ricerca con la descrizione della persona.
         selected = "abstain"
@@ -84,7 +104,7 @@ def row_class(gateway, decisions, options, row, columns):
     elif selected == "recommended":
         selected = row.get("recommendedRef")
     if selected == "abstain":
-        matches = [a for a in options if a["rowClassChoice"].get("action") == "ABSTAIN"]
+        matches = abstain
     else:
         matches = [a for a in options if selected and a["rowClassChoice"].get("classRef") == selected]
     require(len(matches) == 1, "classe assente o ambigua")

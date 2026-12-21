@@ -296,7 +296,7 @@ class DriverTests(unittest.TestCase):
     def test_only_rejects_multiple_class_offers(self):
         from tools.composed_csv.driver.decisions import row_class
         for second, count in (("A", 1), ("B", 2)):
-            decisions = Decisions(io.BytesIO(self.lines))
+            decisions = Decisions(io.BytesIO(b'{"event":"class","select":"only","reason":"Unica"}'))
             gateway = Mock(report=Report(), limits=self.doc["limits"])
             options = [dict(rowClassChoice=dict(action="SELECT", classRef=c)) for c in ("A", second)]
             options.append(dict(rowClassChoice=dict(action="ABSTAIN")))
@@ -385,7 +385,7 @@ class DriverTests(unittest.TestCase):
             self.assertEqual(steps[0]["firstDivergence"]["producer"], "chatbot")
             self.assertFalse(self.server.commands)
 
-    def test_ambiguous(self):
+    def offer_other_class(self):
         original = self.server.page
 
         def page(args):
@@ -397,7 +397,29 @@ class DriverTests(unittest.TestCase):
                 result["next"]["alternatives"].append(other)
             return result
         self.server.page = page
-        self.assertEqual(self.drive()[0]["outcome"], "ERROR")
+
+    def test_unique_acceptable_class(self):
+        self.offer_other_class()
+        self.assertEqual(self.drive()[0]["outcome"], "PASS")
+        self.assertTrue(self.server.chosen)
+
+    def test_class_abstain_then_match(self):
+        from tools.composed_csv.driver.decisions import row_class
+        decisions = Decisions(io.BytesIO(self.lines))
+        gateway = Mock(report=Report(), limits=self.doc["limits"])
+        options = [dict(rowClassChoice=dict(action="SELECT", classRef=c)) for c in ("Address", "Identifier")]
+        options.append(dict(rowClassChoice=dict(action="ABSTAIN")))
+        answer = row_class(gateway, decisions, options, {}, [])
+        self.assertEqual(answer["rowClassChoice"], dict(action="ABSTAIN", reason=parse(self.lines.splitlines()[0])["reason"]))
+        options.append(dict(rowClassChoice=dict(action="SELECT", classRef="https://example.org/#PuntoDiErogazioneDelServizio")))
+        self.assertIs(row_class(gateway, decisions, options, dict(recommendedRef="Address"), []), options[-1])
+
+    def test_multiple_acceptable_classes(self):
+        lines = list(map(parse, self.lines.splitlines()))
+        lines[0]["acceptable"].append("other")
+        self.lines = b"".join(json.dumps(c).encode() + b"\n" for c in lines)
+        self.offer_other_class()
+        self.assertEqual(self.drive()[0]["outcome"], "BLOCKED")
         self.assertFalse(self.server.chosen)
 
     def test_divergence_r2(self):

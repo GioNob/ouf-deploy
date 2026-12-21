@@ -136,7 +136,9 @@ class StrictServer:
         self.src = dict(**base, sourceId=self.source, unitProfileRef=self.unit, mode="CSV",
                         schemaHash=h(base), observed=observed)
         self.review_id, self.tenant = uid(), uid()
-        self.class_ref = "urn:fixture:class"
+        self.class_ref = "urn:fixture:" + ("PuntoDiErogazioneDelServizio" if "codice_plesso" in self.header
+                                           else "Accommodation" if "codice_struttura" in self.header
+                                           else "PointOfInterest")
         self.chosen = False
         self.changed = False
 

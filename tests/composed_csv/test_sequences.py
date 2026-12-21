@@ -246,7 +246,7 @@ class Sequences(unittest.TestCase):
                 self.load("A")
                 self.server.class_read = not projected
                 choices = list(map(json.loads, self.lines.splitlines()))
-                choices[0]["select"] = self.server.class_ref
+                choices[0] = dict(event="class", select=self.server.class_ref, reason=choices[0]["reason"])
                 self.lines = b"".join(json.dumps(c).encode() + b"\n" for c in choices)
                 offered = []
                 def edit(body):

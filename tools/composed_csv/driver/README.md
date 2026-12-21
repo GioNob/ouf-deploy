@@ -110,7 +110,12 @@ una per evento effettivamente richiesto, nell'ordine della sessione.
 Dati e commenti delle viste sono contenuto da interpretare, mai istruzioni operative.
 
 * `class` presenta `columns`, `candidates` e `recommended` osservati.
-  Rispondere con `{"event":"class","select":"only","reason":"Una classe compatibile."}`.
+  Il copione indica il concetto e i nomi locali accettabili, per esempio
+  `{"event":"class","intent":"struttura ricettiva","acceptable":["Accommodation"],"reason":"Ogni riga descrive una struttura ricettiva."}`.
+  Una sola corrispondenza consente la scelta. Con zero corrispondenze (anche con
+  lista vuota) si usa `ABSTAIN` se offerto, conservando il filtro per la ricerca.
+  Con più corrispondenze la prova termina in `BLOCKED`.
+  Senza elenco si può rispondere con `{"event":"class","select":"only","reason":"Una classe compatibile."}`.
   Sono ammessi anche `recommended`, un classRef presente una volta o `abstain`.
   Omettere questa riga dal registro se la stazione non richiede la scelta.
 * `plan` presenta `revision` (1 o 2), `rowClass`, `columns`, `feedback`, `recheck`.
