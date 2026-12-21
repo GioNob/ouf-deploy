@@ -75,7 +75,7 @@ public class CatenaPin {
   private static Object testa(com.fasterxml.jackson.databind.JsonNode pin,ObjectNode fonte,ObjectNode congelato,boolean acceso) throws Exception {
     var nuovo=Class.forName(RowCsvPractice.class.getName()+"$Head").getDeclaredConstructors()[0];
     nuovo.setAccessible(true);
-    return nuovo.newInstance(UUID.fromString(pin.get("practiceRef").asText()),pin.get("tenant").asText(),EMITTENTE,PERSONA,
+    return testaCsv(nuovo,UUID.fromString(pin.get("practiceRef").asText()),pin.get("tenant").asText(),EMITTENTE,PERSONA,
         UUID.fromString(pin.get("assetId").asText()),"object://managed-files/prova",fonte,congelato,1,RowCsvPractice.Phase.DRAFT,0,
         null,null,null,null,null,null,null,null,null,null,false,null,acceso,null);
   }

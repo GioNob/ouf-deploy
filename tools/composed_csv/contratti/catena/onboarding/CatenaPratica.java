@@ -108,8 +108,8 @@ public class CatenaPratica {
         args.get("basis"),null,ricevuta?id(2):null,ricevuta?dati.verifica.get("model"):null,scheda==null?null:id(3),null,
         scheda,scadenza,scadenza!=null && scadenza.isBefore(Instant.now()),correzione));
     // Le versioni con l'accesso per colonna aggiungono in coda l'idoneità e gli avvisi: qui la pratica è di quelle senza.
-    if(nuovo.getParameterCount()==valori.size()+2) valori.addAll(Arrays.asList(false,null));
-    testa=nuovo.newInstance(valori.toArray());
+    if(nuovo.getParameterCount()>=valori.size()+2) valori.addAll(Arrays.asList(false,null));
+    testa=testaCsv(nuovo,valori.toArray());
   }
 
   private static UUID id(int n) { return UUID.nameUUIDFromBytes(("banco"+n).getBytes()); }

@@ -117,7 +117,7 @@ public class CatenaBuste {
     var nuovo=Class.forName(RowCsvPractice.class.getName()+"$Head").getDeclaredConstructors()[0];
     nuovo.setAccessible(true);
     boolean fatta=ricevuta.containsKey("id");
-    return nuovo.newInstance(id(pin,"practiceRef"),pin.get("tenant").asText(),EMITTENTE,PERSONA,id(pin,"assetId"),
+    return testaCsv(nuovo,id(pin,"practiceRef"),pin.get("tenant").asText(),EMITTENTE,PERSONA,id(pin,"assetId"),
         "object://managed-files/prova",base.get("source"),pin,fatta?VERSIONE+1:VERSIONE,
         fatta?RowCsvPractice.Phase.PASS:RowCsvPractice.Phase.VERIFYING,1,"a".repeat(64),id(base,"analysisId"),base,impronta,
         ricevuta.get("id"),fatta?parse(ricevuta.get("model").toString().getBytes(UTF_8)):null,null,null,null,null,false,null,true,null);

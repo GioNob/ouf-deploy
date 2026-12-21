@@ -5,6 +5,13 @@ import java.util.concurrent.Callable;
 
 /** Un passo di una prova di contratto: scrive una riga OK o FAIL e prosegue, così un giro mostra tutti i blocchi. */
 public final class Passo {
+  public static Object testaCsv(java.lang.reflect.Constructor<?> nuovo,Object... valori) throws Exception {
+    // D-166 aggiunge termWait, assente nelle pratiche sintetiche.
+    var campi=nuovo.getDeclaringClass().getRecordComponents();
+    if(campi.length==valori.length+1 && campi[valori.length].getName().equals("termWait"))
+      valori=Arrays.copyOf(valori,campi.length);
+    return nuovo.newInstance(valori);
+  }
   private Passo() {}
 
   public static <T> T prova(String nome,Callable<T> azione) {

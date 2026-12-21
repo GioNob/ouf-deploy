@@ -114,7 +114,8 @@ class Catena:
         esito = _docker("run", "--rm", "--memory", "1g", "-v", f"{self.radice / 'sorgenti' / 'gateway'}:/copia:ro",
                         "-v", f"{PROVE / 'gateway'}:/prove:ro", "-v", f"{self.scambio}:/scambio",
                         "-v", f"{self.nome}-pip:/root/.cache/pip", self.banco.parametri["immagini"]["python"], "sh", "-c",
-                        "cp -r /copia /src && cd /src && pip install -q --root-user-action=ignore -r requirements-dev.txt "
+                        "cp -r /copia /src && cd /src && grep -E '^(pytest|jsonschema|PyYAML|lupa)==' requirements-dev.txt > /tmp/lettura.txt "
+                        "&& pip install -q --root-user-action=ignore -r /tmp/lettura.txt "
                         "&& python -B /prove/ricevute.py")
         dove = self.registra("ricevute", esito.stdout)
         righe = re.findall(r"^(OK|FAIL) ([^|\n]+?)(?: \| (.*))?$", esito.stdout, re.M)

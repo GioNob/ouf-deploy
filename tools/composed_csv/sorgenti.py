@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import io
 import shutil
+import ssl
 import subprocess
 import tarfile
 import urllib.request
@@ -115,8 +116,15 @@ def minio(banco: Banco) -> None:
         cartella = banco.dati / "minio"
         cartella.mkdir(exist_ok=True)
         print("minio: scaricamento e verifica", flush=True)
-        with urllib.request.urlopen(origine["url"], timeout=300) as risposta:
-            contenuto = risposta.read()
+        for tentativo in range(2):
+            try:
+                with urllib.request.urlopen(origine["url"], timeout=300) as risposta:
+                    contenuto = risposta.read()
+                break
+            except ssl.SSLError as errore:
+                if tentativo or errore.reason != "DECRYPTION_FAILED_OR_BAD_RECORD_MAC":
+                    raise SystemExit(f"minio: download TLS fallito: {errore}") from errore
+                print("minio: errore TLS durante la lettura, riprovo da zero", flush=True)
         if hashlib.sha256(contenuto).hexdigest() != origine["sha256"]:
             raise SystemExit("minio: impronta del binario diversa da quella attesa")
         (cartella / "minio").write_bytes(contenuto)

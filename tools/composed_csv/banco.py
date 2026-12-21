@@ -97,10 +97,10 @@ def attendi(banco: Banco, servizi, secondi: int) -> None:
 
 
 def accendi(banco: Banco, proposte: bool = True) -> None:
-    sorgenti.minio(banco)
     for modulo in MODULI:
         if modulo not in banco.immagini():
             raise SystemExit(f"manca l'immagine di {modulo}: eseguire prima `costruisci`")
+    sorgenti.minio(banco)
     materiale.prepara(banco)
     realm = banco.generati / f"realm/{banco.parametri['realm']}-realm.json"
     precedente = realm.read_bytes() if realm.exists() else None
@@ -397,7 +397,7 @@ def contratti(banco: Banco) -> int:
     return subprocess.run([
         "docker", "run", "--rm", "--memory", "2g", "-v", f"{banco.dati / 'sorgenti' / 'mcp'}:/copia:ro",
         "-v", f"{QUI / 'contratti'}:/prove:ro", "-v", f"{banco.dati / 'sessioni' / 'contratti'}:/risposte:ro",
-        "-v", "ouf-banco-csv-go:/go/pkg", "-e", "GOCACHE=/go/pkg/compilati", "golang:1.27.5-alpine", "sh", "-c",
+        "-v", f"{banco.progetto}-go:/go/pkg", "-e", "GOCACHE=/go/pkg/compilati", "golang:1.27.5-alpine", "sh", "-c",
         "cp -r /copia /src && cp /prove/banco_test.go /src/internal/analysis/ && cd /src && "
         "go test -count=1 -run TestBanco -v ./internal/analysis"]).returncode
 
@@ -453,14 +453,14 @@ def main() -> None:
     analisi.add_argument("--config", type=Path, default=QUI / "banco.json")
     comandi = analisi.add_subparsers(dest="comando", required=True)
     comando = comandi.add_parser("costruisci", help="copia i sorgenti e costruisce le immagini")
-    comando.add_argument("moduli", nargs="*", default=list(MODULI), choices=[*MODULI, []])
+    comando.add_argument("moduli", nargs="*", choices=[*MODULI, []])
     comando.add_argument("--rif", help="commit da usare al posto dell'albero di lavoro")
     comando = comandi.add_parser("accendi", help="genera materiale e configurazione e avvia tutto, fino ai permessi pubblicati")
     comando.add_argument("--senza-proposte", action="store_true", help="solo i permessi di partenza, come prima delle conferme in THS")
     comando = comandi.add_parser("verifica", help="segue quattro CSV e riporta il primo blocco di ciascuno")
     comando.add_argument("--seme", type=int, default=None, help="dati sintetici; se manca, sempre nuovi")
     comando = comandi.add_parser("ciclo", help="costruisci, accendi e verifica in un solo comando")
-    comando.add_argument("moduli", nargs="*", default=list(MODULI), choices=[*MODULI, []])
+    comando.add_argument("moduli", nargs="*", choices=[*MODULI, []])
     comando = comandi.add_parser("esame", help="percorso intero con il driver, da CSV mai visti a VISIBLE")
     comando.add_argument("csv", nargs="+", choices=["A", "B", "C"])
     comando.add_argument("--seme", type=int, default=secrets.randbelow(10**6))

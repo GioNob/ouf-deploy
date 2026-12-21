@@ -339,14 +339,25 @@ def salva(cartella, nome, dati):
 def esegui(b, api):
     if not b.parametri.get("riprese") or b.progetto!="ouf-banco-d166":
         raise SystemExit("riprese richiede il profilo isolato d166/banco.json")
-    cartella = b.dati/"riprese"/uuid4().hex
-    cartella.mkdir(parents=True)
-    print("Rapporti",cartella,flush=True)
     provenienza = {p.name:p.read_text().strip() for p in (b.dati/"sorgenti").glob("*")
                    if p.suffix in (".base",".sha256") and p.is_file()}
     for p in (b.generati/"bundle/bundle.sha256",b.dati/"sorgenti/gateway.d166.json"):
         if p.is_file():
             provenienza[p.name] = json.loads(p.read_bytes()) if p.suffix==".json" else p.read_text().strip()
+    if not (provenienza.get("bundle.sha256") and provenienza.get("gateway.d166.json")
+            and all(provenienza.get(m+".base","").startswith(spec["rif"]) and provenienza.get(m+".sha256")
+                    for m,spec in b.moduli.items())):
+        raise SystemExit("D-166 non pronto: impronte o riferimenti mancanti o diversi. Eseguire costruisci e accendi.")
+    try:
+        stato = api.sonda(b, api.SONDE)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        raise SystemExit(f"D-166 non pronto: sonde non eseguibili ({exc}). Verificare accendi.") from exc
+    guasti = [s for s in api.SONDE if stato.get(s) != "pronto"]
+    if guasti:
+        raise SystemExit("D-166 non pronto: verificare accendi e salute per " + ", ".join(guasti))
+    cartella = b.dati/"riprese"/uuid4().hex
+    cartella.mkdir(parents=True)
+    print("Rapporti",cartella,flush=True)
     salva(cartella,"sorgenti",provenienza)
     esiti = {}
     for nome,(metodo,*args) in SCENARI.items():
@@ -355,12 +366,6 @@ def esegui(b, api):
         d.update(scenario=nome,inizio=ora(),esito="IN_CORSO")
         salva(cartella,nome,d)
         try:
-            if nome=="0-sano":
-                verifica(provenienza.get("bundle.sha256") and provenienza.get("gateway.d166.json")
-                    and all(provenienza.get(m+".base","").startswith(spec["rif"]) and provenienza.get(m+".sha256")
-                            for m,spec in b.moduli.items()),"impronte o riferimenti mancanti")
-            if esiti.get("0-sano")=="FAIL":
-                raise ValueError("riferimento sano non superato")
             if nome=="5-consenso":
                 rinnovo = json.loads((cartella/"4-lotto.json").read_bytes())
                 d["consensoNullo"] = rinnovo.get("consensoNullo") and rinnovo["esito"]=="PASS"
@@ -382,4 +387,6 @@ def esegui(b, api):
             salva(cartella,nome,d)
             salva(cartella,"riepilogo",esiti)
             print(nome,d["esito"],flush=True)
+        if nome=="0-sano" and d["esito"]!="PASS":
+            raise SystemExit("D-166: riferimento 0-sano fallito, riprese interrotte. Vedi " + str(cartella/"0-sano.json"))
     return int(any(v!="PASS" for v in esiti.values()))
