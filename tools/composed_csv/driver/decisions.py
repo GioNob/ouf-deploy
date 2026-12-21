@@ -225,6 +225,11 @@ def no_fit(options, items, reading, intents):
         if batch:
             exclusions.append(dict(args, decisions=batch))
     if len(exclusions) != 1:
+        # Solo su stderr: forma delle alternative offerte, per capire il blocco senza tentativi.
+        import json, sys
+        shape = [[sorted(a), [(c.get("action"), names.get(c.get("ordinal"))) for c in a.get("decisions", [])], {k: v for k, v in a.items() if isinstance(v, str) and k in ("rowAction", "action", "reasonCode")}] for a in options]
+        print("NOFIT alternative:", json.dumps(shape, ensure_ascii=False), "intenti:", sorted(intents),
+              "chiave:", sorted(keys), file=sys.stderr)
         raise NoFitBlocked("NO_FIT_CANDIDATE: esclusione assente o ambigua")
     return exclusions[0]
 
