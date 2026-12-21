@@ -8,10 +8,14 @@ from __future__ import annotations
 
 import hashlib
 import io
+import os
+import re
 import shutil
 import ssl
 import subprocess
 import tarfile
+import tempfile
+import time
 import urllib.request
 from pathlib import Path
 
@@ -83,6 +87,81 @@ def copia(banco: Banco, modulo: str, cartella: str = "sorgenti") -> str:
     return impronta.hexdigest()[:16]
 
 
+# Stadio e percorso letti dal COPY dell'immagine finale nei due banchi.
+JAR = {
+    "onboarding": ("onboarding-jar", "source-onboarding-*.jar", "application.jar"),
+    "semantic": ("packaged-app", "semantic-registry-*.jar", "application.jar"),
+    "ingestion": ("application-package", "ingestion-runtime-*.jar", "ingestion-runtime-*.jar"),
+    "udp": ("build", "udp-object-resolution-*.jar", "build/target/udp-object-resolution-*.jar"),
+}
+
+
+def _trasferimento(output: bytes) -> bool:
+    errori = b"\n".join(r.lower() for r in output.splitlines() if b"[WARNING]" not in r and b"[INFO]" not in r)
+    if re.search(rb"compilation (error|failure)|there are test failures|pkix|status code: (400|401|403|404)", errori):
+        return False
+    return bool(re.search(rb"could not transfer artifact|failed to transfer|transfer failed for|bad_record_mac", errori))
+
+
+def _maven(opzioni, cartella, goal, uscita):
+    ambiente = os.environ.copy()
+    if jdk := opzioni.get("jdk"):
+        ambiente["JAVA_HOME"] = jdk
+        ambiente["PATH"] = str(Path(jdk) / "bin") + os.pathsep + ambiente.get("PATH", "")
+    mvn = opzioni.get("mvn", "mvn")
+    comando = [shutil.which(mvn) or mvn, "-B", "-ntp"]
+    tentativi = opzioni.get("tentativi", 20)
+    if type(tentativi) is not int or tentativi < 1:
+        raise SystemExit("maven.tentativi deve essere un intero positivo")
+    for indice in range(tentativi):
+        # -U forza la ripresa anche per i trasferimenti falliti memorizzati da Maven.
+        args = comando + (["-U"] if indice else []) + goal
+        uscita.write(f"\n{cartella.name} Maven {indice + 1}/{tentativi} {' '.join(goal)}\n".encode())
+        uscita.flush()
+        try:
+            esito = subprocess.run(args, cwd=cartella, env=ambiente, stdout=subprocess.PIPE,
+                                   stderr=subprocess.STDOUT)
+        except OSError as errore:
+            raise SystemExit(f"Avvio Maven fallito ({mvn}): {errore}") from errore
+        uscita.write(esito.stdout)
+        uscita.flush()
+        if not esito.returncode:
+            return
+        if indice + 1 == tentativi or not _trasferimento(esito.stdout):
+            raise SystemExit(f"Maven fallito in {cartella.name}, vedi {uscita.name}")
+        print(f"{cartella.name}: trasferimento fallito, nuovo tentativo {indice + 2}/{tentativi}", flush=True)
+        time.sleep(min(2 * (indice + 1), 30))
+
+
+def _contesto_jar(banco, modulo, sorgente, contesto, uscita):
+    if modulo not in JAR:
+        return []
+    stadio, modello, percorso = JAR[modulo]
+    dockerfile = (sorgente / IMMAGINI[modulo]).read_text(encoding="utf-8")
+    if f"COPY --from={stadio} /{percorso} " not in dockerfile:
+        return []
+    opzioni = banco.parametri.get("maven", {})
+    sdk = sorgente / ("authorization-sdk" if modulo == "onboarding" else "vendor/authorization-sdk")
+    # Conserva la verifica sha256sum del Dockerfile prima di installare l'SDK.
+    for riga in (sdk / "SOURCE_SHA256SUMS").read_text(encoding="utf-8").splitlines():
+        attesa, nome = riga.split(maxsplit=1)
+        if hashlib.sha256((sdk / nome).read_bytes()).hexdigest() != attesa:
+            raise SystemExit(f"{modulo}: impronta SDK diversa per {nome}")
+    _maven(opzioni, sdk, ["clean", "install"], uscita)
+    if modulo == "udp":
+        _maven(opzioni, sorgente, ["-Dtest=UdpIamSecurityConfigurationTest", "test"], uscita)
+    _maven(opzioni, sorgente, ["-DskipTests", "package"], uscita)
+    jars = list((sorgente / "target").glob(modello))
+    if len(jars) != 1:
+        raise SystemExit(f"{modulo}: atteso un solo target/{modello}, trovati {len(jars)}")
+    destinazione = contesto / percorso
+    if "*" in percorso:
+        destinazione = destinazione.with_name(jars[0].name)
+    destinazione.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(jars[0], destinazione)
+    return ["--build-context", f"{stadio}={contesto}"]
+
+
 def costruisci(banco: Banco, moduli: list[str]) -> None:
     for modulo in moduli:
         impronta = copia(banco, modulo)
@@ -96,9 +175,10 @@ def costruisci(banco: Banco, moduli: list[str]) -> None:
             registro = banco.dati / "log" / f"build-{modulo}.log"
             registro.parent.mkdir(parents=True, exist_ok=True)
             sorgente = banco.dati / "sorgenti" / modulo
-            with registro.open("wb") as uscita:
+            with registro.open("wb") as uscita, tempfile.TemporaryDirectory(dir=banco.dati) as contesto:
+                extra = _contesto_jar(banco, modulo, sorgente, Path(contesto), uscita)
                 esito = subprocess.run(
-                    ["docker", "build", "--progress=plain", "-t", immagine,
+                    ["docker", "build", "--progress=plain", *extra, "-t", immagine,
                      "-f", str(sorgente / IMMAGINI[modulo]),
                      "--build-arg", "REVISION=" + (sorgente.parent / f"{modulo}.base").read_text(),
                      str(sorgente)], stdout=uscita, stderr=subprocess.STDOUT)
