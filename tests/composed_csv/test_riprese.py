@@ -70,14 +70,32 @@ class Riprese(unittest.TestCase):
         import riprese
         import tempfile
         with tempfile.TemporaryDirectory() as d:
-            b = Banco(dict(riprese=True,progetto="ouf-banco-d166"),Path(d))
-            with patch.object(riprese.Prova,"esame",return_value=None):
-                self.assertEqual(riprese.esegui(b,None),1)
-            rapporto, = (Path(d)/"riprese").iterdir()
-            for nome in riprese.SCENARI:
-                doc = json.loads((rapporto/(nome+".json")).read_bytes())
-                self.assertEqual(doc["esito"],"FAIL")
-                self.assertTrue(doc["mancanti"])
+            from unittest.mock import Mock
+            b = Banco(dict(riprese=True, progetto="ouf-banco-d166", moduli={}), Path(d))
+            api = Mock(SONDE=["gateway"])
+            with self.assertRaisesRegex(SystemExit, "D-166 non pronto: impronte"):
+                riprese.esegui(b, api)
+            api.sonda.assert_not_called()
+
+            bundle = b.generati / "bundle"
+            bundle.mkdir(parents=True)
+            (bundle / "bundle.sha256").write_text("a" * 64)
+            (b.dati / "sorgenti").mkdir()
+            (b.dati / "sorgenti/gateway.d166.json").write_text('{"test": true}')
+            api.sonda.return_value = {"gateway": "guasto"}
+            with self.assertRaisesRegex(SystemExit, "D-166 non pronto: .*salute per gateway"):
+                riprese.esegui(b, api)
+            self.assertFalse((b.dati / "riprese").exists())
+
+            api.sonda.return_value = {"gateway": "pronto"}
+            with patch.object(riprese.Prova, "esame", return_value=None):
+                with self.assertRaisesRegex(SystemExit, "riferimento 0-sano fallito, riprese interrotte"):
+                    riprese.esegui(b, api)
+            rapporto, = (b.dati / "riprese").iterdir()
+            doc = json.loads((rapporto / "0-sano.json").read_bytes())
+            self.assertEqual(doc["esito"], "FAIL")
+            self.assertTrue(doc["mancanti"])
+            self.assertEqual(json.loads((rapporto / "riepilogo.json").read_bytes()), {"0-sano": "FAIL"})
 
     def test_promote_legato_a_outcome(self):
         from osservazioni import verifica_prove
