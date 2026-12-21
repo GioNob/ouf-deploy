@@ -4,6 +4,7 @@ import json
 import re
 import ssl
 import time
+from datetime import datetime
 from urllib.parse import quote, urlsplit
 from uuid import uuid4
 
@@ -14,6 +15,7 @@ PROTOCOL = "2026-07-28"
 PREFIX = "io.modelcontextprotocol/"
 PICKER = "/trusted-human/managed-files/"
 REVIEW = "/trusted-human/onboarding/"
+SEMANTIC = "/trusted-human/semantic/"
 UPLOAD = "source.file.upload"
 PROFILE = "source.file.profile"
 PREVIEW = "source.file.preview"
@@ -25,6 +27,12 @@ SEARCH = "urban.object.search"
 WAIT = "ouf.wait"
 COMMANDS = {UPLOAD, PROFILE, PLAN, DECIDE, PREPARE}
 TOOLS = COMMANDS | {UPLOAD + ".status", PREVIEW, READ, "source.onboarding.read", SEARCH, WAIT}
+
+
+def instant(date):
+    when = datetime.fromisoformat(date)
+    require(when.tzinfo, "scadenza senza fuso")
+    return when.timestamp()
 
 
 def material(path):
@@ -227,6 +235,30 @@ class Gateway:
 
     def card(self, challenge):
         return self.browser("review.card", REVIEW + "api/" + challenge)
+
+    def approve_terms(self, link, deadline):
+        prefix = self.cfg["gateway"] + SEMANTIC + "?challenge="
+        require(link.startswith(prefix), "link termini estraneo al Gateway")
+        challenge = uuid(link[len(prefix):])
+        require(challenge not in self.expiries, "sfida termini già gestita")
+        path = SEMANTIC + "api/" + challenge
+        session = self.browser("terms.card", path)
+        card = session["card"]
+        rows = card.get("items")
+        require(card.get("challenge_id") == challenge and card.get("kind") == "REVIEW_BATCH"
+                and card.get("status") == "OPEN" and isinstance(rows, list) and rows
+                and len(rows) == card.get("itemCount") and card.get("target_content_hash"),
+                "scheda termini discordante o incompleta")
+        items = [dict(position=row["position"], revisionId=uuid(row["revision_id"]), decision="APPROVED")
+                 for row in rows]
+        positions = {item["position"] for item in items}
+        require(len(positions) == len(items) == len({item["revisionId"] for item in items})
+                and all(positions.issuperset(row.get("dependsOnPositions", [])) for row in rows),
+                "righe termini ambigue o dipendenze mancanti")
+        self.expiries[challenge] = min(deadline, instant(card["expires_at"]))
+        receipt = self.browser("terms.decision", path + "/decision", session,
+                               dict(expectedContentHash=card["target_content_hash"], items=items))
+        require(receipt.get("counts", {}).get("published") == len(items), "pubblicazione termini incompleta")
 
     def changes(self, challenge, session, notes):
         card = session["card"]

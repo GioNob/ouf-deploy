@@ -5,19 +5,12 @@ import re
 import sys
 import time
 import traceback
-from datetime import datetime
 
 from .common import Divergence, digest, fingerprint, require, sha, uuid
 from .decisions import NoFitBlocked, linked_choice, local_fields, local_key, no_fit, proposal, row_class, search_again, after_exclusions
 from .evidence import Report, challenge_expiry, check_feedback, compare, inspect_access, inspect_card, openable, reasons, same_notes
 from .publication import HIDDEN, Publication
-from .mcp import COMMANDS, DECIDE, PLAN, PREPARE, PREVIEW, PROFILE, READ, SEARCH, UPLOAD, WAIT, Gateway, https
-
-
-def instant(date):
-    when = datetime.fromisoformat(date)
-    require(when.tzinfo, "scadenza senza fuso")
-    return when.timestamp()
+from .mcp import COMMANDS, DECIDE, PLAN, PREPARE, PREVIEW, PROFILE, READ, SEARCH, UPLOAD, WAIT, Gateway, https, instant
 
 
 class Flow:
@@ -555,11 +548,14 @@ class Flow:
     def follow(self, step):
         options = step.get("alternatives", [])
         human = step.get("human")
+        if step.get("action") == "WAIT_FOR_HUMAN":
+            require(human or any(opt.get("human") for opt in options),
+                    f"WAIT_FOR_HUMAN {step.get('reasonCode')}: azione assente dal copione")
         dates = [step.get("deadline")]
         if options:
             humans = [opt for opt in options if opt.get("human")]
             if humans:
-                require(len(humans) == 1, "sfida THS ambigua")
+                require(not human and len(humans) == 1, "sfida THS ambigua")
                 human = humans[0]["human"]
                 dates.append(humans[0].get("deadline"))
                 options = [opt for opt in options if not opt.get("human")] or humans
@@ -573,13 +569,18 @@ class Flow:
         dates.extend([step.get("deadline"), (human or {}).get("expiresAt")])
         deadline = min((instant(t) for t in dates if t), default=None)
         if human:
+            require(human.get("decisionKind") in ("CHOOSE_FILE", "APPROVE_OR_REJECT", "APPROVE_EACH_ROW")
+                    and human.get("reviewUrl"), "WAIT_FOR_HUMAN: azione non prevista dal copione o link THS assente")
             require(tool not in COMMANDS, "continuazione THS con comando estraneo")
             self.bind(args)
             self.bind(args.get("resumeArguments", {}))
             if self.terms and human.get("decisionKind") == "APPROVE_EACH_ROW":
                 require(tool in (WAIT, READ), "continuazione termini inattesa")
+                require(deadline and deadline > time.time(), "scadenza termini assente o superata")
+                self.before(tool, args)
                 self.bind(human)
                 self.report.record(human)
+                self.gateway.approve_terms(human["reviewUrl"], deadline)
             else:
                 self.human(human, deadline)
         elif "pollAfterSeconds" in step:

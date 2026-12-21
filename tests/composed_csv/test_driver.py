@@ -355,7 +355,8 @@ class DriverTests(unittest.TestCase):
         flow.observe(dict(terms, basisHash="sha256:" + "b"*64), poll, args)
         flow.before(*flow.follow(poll))
         human = dict(human=dict(decisionKind="APPROVE_EACH_ROW"))
-        self.assertEqual(flow.follow(dict(alternatives=[human, poll])), (WAIT, wait))
+        with self.assertRaisesRegex(Divergence, "link THS assente"):
+            flow.follow(dict(alternatives=[human, poll]))
         gateway.card.assert_not_called()
         self.assertFalse(flow.bases)
         self.assertIsNone(flow.station)
@@ -374,6 +375,42 @@ class DriverTests(unittest.TestCase):
         self.assertIs(flow.station, model)
         with self.assertRaises(Divergence):
             flow.observe(dict(model, revision=9), read, args)
+
+    def test_no_fit_then_csv_terms_wait(self):
+        from tools.composed_csv.driver.mcp import WAIT, SEMANTIC
+        cookie = self.root / "review"
+        cookie.write_text("reviewer=test")
+        gateway = Gateway(dict(self.doc, reviewCookieFile=cookie), Report())
+        gateway.tools = {WAIT, READ}
+        flow = Flow(gateway, "A.csv", self.raw, None, self.notes, None, None)
+        flow.observe(dict(analysisId="a", phase="TABLE_DRAFT", revision=70),
+                     dict(action="BLOCKED", reasonCode="NO_FIT_CANDIDATE"), {})
+        flow.revision = 1
+        challenge, rev1, rev2 = [f"00000000-0000-4000-8000-00000000000{i}" for i in range(3)]
+        end = "2099-01-01T00:00:00Z"
+        args = dict(waitRef="opaque")
+        step = dict(action="WAIT_FOR_HUMAN", reasonCode="CSV_TERMS_WAIT", tool=WAIT, arguments=args)
+        flow.observe(dict(analysisId="a", station="TERMS", revision=70, status="CSV_TERMS"), step, {})
+        with self.assertRaisesRegex(Divergence, "azione assente dal copione"):
+            flow.follow(step)
+        step["human"] = dict(decisionKind="APPROVE_EACH_ROW", expiresAt=end,
+                             reviewUrl=BASE + SEMANTIC + "?challenge=" + challenge)
+        card = dict(challenge_id=challenge, kind="REVIEW_BATCH", status="OPEN", expires_at=end,
+                    target_content_hash="a"*64, itemCount=2, items=[
+                        dict(position=1, revision_id=rev1), dict(position=2, revision_id=rev2, dependsOnPositions=[1])])
+        gateway.request = Mock(side_effect=[dict(card=card, csrfHeader="X-CSRF-TOKEN", csrfToken="token"),
+                                            dict(counts=dict(published=2))])
+        self.assertEqual(flow.follow(step), (WAIT, args))
+        get, post = [c.args for c in gateway.request.call_args_list]
+        self.assertEqual(get[:2], ("GET", SEMANTIC + "api/" + challenge))
+        self.assertEqual(post[:2], ("POST", get[1] + "/decision"))
+        self.assertEqual(post[2]["Cookie"], "reviewer=test")
+        self.assertEqual(post[2]["X-CSRF-TOKEN"], "token")
+        self.assertEqual(json.loads(post[3]), dict(expectedContentHash="a"*64, items=[
+            dict(position=1, revisionId=rev1, decision="APPROVED"),
+            dict(position=2, revisionId=rev2, decision="APPROVED")]))
+        with self.assertRaisesRegex(Divergence, "già gestita"):
+            flow.follow(step)
 
     def test_motivated_block_only(self):
         for codes in ([], [{"reasonCode": "RANGE_MISMATCH"}]):
