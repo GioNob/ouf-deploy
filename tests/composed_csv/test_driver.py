@@ -462,3 +462,13 @@ class DriverTests(unittest.TestCase):
             response.headers.get_content_type.return_value = "text/event-stream"
             response.readline.side_effect = [b":alive\n", b"\n", b'data: {"id":"a",\n', b'data: "result":{}}\n', b"\n"]
             self.assertEqual(https(self.cfg(), "POST", "/mcp", {}, b"", 2), {"id": "a", "result": {}})
+
+
+def test_esclusione_toglie_le_dipendenze_dalle_colonne_escluse():
+    from tools.composed_csv.driver.decisions import without_excluded
+    plan = {"key": ["a"], "fields": {"indirizzo": {"dependsOn": ["comune"], "reason": "r"},
+                                     "x": {"dependsOn": ["comune", "y"]}, "comune": {"reason": "c"}}}
+    out = without_excluded(plan, {"comune"})
+    assert out["fields"] == {"indirizzo": {"reason": "r"}, "x": {"dependsOn": ["y"]}}
+    assert plan["fields"]["indirizzo"]["dependsOn"] == ["comune"]
+    assert without_excluded(plan, set()) is plan

@@ -96,6 +96,25 @@ def local_fields(plan):
             if spec.get("target", {}).get("role") == "LOCAL_KEY"}
 
 
+def without_excluded(plan, excluded):
+    """Il piano dopo un'esclusione: nessun campo dipende più da una colonna esclusa."""
+    if not plan or not excluded:
+        return plan
+    fields = {}
+    for name, spec in plan.get("fields", {}).items():
+        if name in excluded:
+            continue
+        spec = dict(spec)
+        if "dependsOn" in spec:
+            kept = [d for d in spec["dependsOn"] if d not in excluded]
+            if kept:
+                spec["dependsOn"] = kept
+            else:
+                del spec["dependsOn"]
+        fields[name] = spec
+    return dict(plan, fields=fields)
+
+
 def key_fields(plan):
     return set(plan.get("key", [])).union(*(g.get("key", []) for g in plan.get("groups", [])))
 
