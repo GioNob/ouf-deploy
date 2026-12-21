@@ -1794,3 +1794,11 @@ subito la prima osservazione completa che conferma il pin. La coppia a
 150 e 350 ms, la scadenza e una sostituzione prima della validazione
 del materiale. Gli URL `file:` ambigui mantengono tutti i byte vincolati.
 Il design precisa il limite della validazione sequenziale. Solo prove locali.
+
+## 21 dicembre 2026 · Task 175
+
+Predisposti workflow D-162, verifica con le classi di Semantic, confronto
+dei termini, ricevuta per il riesame THS e ritorno automatico con journal.
+Le prove locali simulano sito, database e Java. Restano da qualificare V33
+e integrazione del [profilo di installazione](ONTOPIA_SETTIMANALE.md).
+Nessun effetto sul VPS o sulle prove E2E.

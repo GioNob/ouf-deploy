@@ -1,5 +1,11 @@
 {
   "schema": "ouf.storage-functional-status.v1",
+  "ontopiaWeekly20261221": {
+    "decision": "D-162",
+    "scope": "LOCAL_TESTS_ONLY",
+    "document": "docs/ONTOPIA_SETTIMANALE.md",
+    "siteVerified": false
+  },
   "dateLocal": "2026-11-09",
   "timezone": "Europe/Rome",
   "ownerDirection": "MAKE_SEAWEEDFS_WORK_THEN_REPEATABLE_E2E_INDUSTRIALIZE_LATER",

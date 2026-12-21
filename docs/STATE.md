@@ -1,5 +1,10 @@
 # Stato corrente OUF
 
+21 dicembre 2026 · Task 175. [Aggiornamento OntoPiA](ONTOPIA_SETTIMANALE.md)
+predisposto nel repository. Prove locali con adattatori simulati. Verificare
+in lettura sul sito il contratto V33, i comandi del profilo, il recupero
+e la consegna THS. Nessuna installazione o attivazione attestata.
+
 15 dicembre 2026 · Task 94-c. L'[impronta v5 di D-144](design/SEMANTIC_ROW_MODEL_SWITCHES.md#materiali-e-credenziali-runtime-task-94)
 conserva i byte della configurazione e verifica le credenziali opache
 tramite struttura e metadati stabili, anche sul CID entrante. Gli URL
