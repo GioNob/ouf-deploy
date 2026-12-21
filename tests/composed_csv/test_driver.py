@@ -293,6 +293,16 @@ class DriverTests(unittest.TestCase):
         self.assertEqual(steps[0]["outcome"], "ERROR")
         self.assertEqual(self.server.posts, 0)
 
+    def test_only_rejects_multiple_class_offers(self):
+        from tools.composed_csv.driver.decisions import row_class
+        for second, count in (("A", 1), ("B", 2)):
+            decisions = Decisions(io.BytesIO(self.lines))
+            gateway = Mock(report=Report(), limits=self.doc["limits"])
+            options = [dict(rowClassChoice=dict(action="SELECT", classRef=c)) for c in ("A", second)]
+            options.append(dict(rowClassChoice=dict(action="ABSTAIN")))
+            with self.assertRaisesRegex(Divergence, f"2 offerte, {count} distinte"):
+                row_class(gateway, decisions, options, dict(recommendedRef="A"), [])
+
     def test_terms_then_row_model(self):
         from tools.composed_csv.driver.mcp import READ, WAIT
         gateway = Mock(report=Report(), tools={READ, WAIT}, resuming=False, end=float("inf"))
@@ -316,6 +326,14 @@ class DriverTests(unittest.TestCase):
         human = dict(human=dict(decisionKind="APPROVE_EACH_ROW"))
         self.assertEqual(flow.follow(dict(alternatives=[human, poll])), (WAIT, wait))
         gateway.card.assert_not_called()
+        self.assertFalse(flow.bases)
+        self.assertIsNone(flow.station)
+        held = dict(analysisId=model["analysisId"], revision=9, station="BLOCKED", status="HELD")
+        stop = dict(action="BLOCKED", reasonCode="ANALYSIS_PROFILE_CHANGED")
+        with self.assertRaisesRegex(Divergence, "altra revisione"):
+            flow.observe(dict(held, revision=1), stop, args)
+        with self.assertRaisesRegex(Divergence, "termini sospesi da MCP: ANALYSIS_PROFILE_CHANGED"):
+            flow.observe(held, stop, args)
         self.assertFalse(flow.bases)
         self.assertIsNone(flow.station)
         with self.assertRaises(Divergence):

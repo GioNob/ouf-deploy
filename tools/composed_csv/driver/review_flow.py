@@ -207,6 +207,15 @@ class Flow:
             self.report.start(2)
 
     def observe(self, obs, step, args):
+        # CSVNext espone la sospensione dei termini come BLOCKED. La revisione
+        # resta quella della bozza e la base del lotto non appartiene a R1/R2.
+        if (self.terms and obs.get("station") == "BLOCKED"
+                and (obs.get("data") or obs).get("status") == "HELD"
+                and step.get("action") == "BLOCKED"):
+            self.bind(obs, plan_basis=False)
+            require(obs["analysisId"] == self.refs["analysisId"] and type(obs["revision"]) is int
+                    and obs["revision"] == self.draft_revision, "osservazione di altra revisione")
+            raise Divergence("termini sospesi da MCP: " + reasons([step])[0])
         if "station" in obs or "tableDraft" in obs or "revision" in obs:
             self.terms = obs.get("station") == "TERMS"
         self.bind(obs, plan_basis=not self.terms)

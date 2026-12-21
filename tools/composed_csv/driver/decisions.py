@@ -76,7 +76,7 @@ def row_class(gateway, decisions, options, row, columns):
         # Nessuna classe offerta: come il chatbot, ripete la ricerca con la descrizione della persona.
         selected = "abstain"
     if selected == "only":
-        require(len(refs) == 1, "classe assente o ambigua")
+        require(len(refs) == 1, f"classe assente o ambigua ({len(refs)} offerte, {len(set(refs))} distinte)")
         selected = refs[0]
     elif selected == "recommended":
         selected = row.get("recommendedRef")
