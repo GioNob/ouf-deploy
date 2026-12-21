@@ -31,6 +31,25 @@ class DriverTests(unittest.TestCase):
         self.view = io.BytesIO()
         self.load("A")
 
+    def test_deferred_wait_advances_only_same_analysis_draft(self):
+        flow = Flow(Mock(), "A.csv", self.raw, None, self.notes, self.oracle, None)
+        flow.observe(dict(analysisId="a", phase="ROW_CLASSES", revision=17), dict(action="POLL"), {})
+        flow.observe({}, dict(action="POLL", reasonCode="TRANSIENT_OWNER_WAIT"), {}, waiting=True)
+        self.assertEqual(flow.draft_revision, 17)
+        args = dict(analysisId="a", view="TABLE_DRAFT")
+        step = dict(action="CALL_TOOL", tool=READ, arguments=args, reasonCode="ANALYSIS_NEXT_PAGE")
+        draft = dict(analysisId="a", revision=20, tableReviewId="r", profileRef=flow.unit, catalogHash="a"*64)
+        obs = dict(analysisId="a", phase="CLASS_CHOICE", revision=20, tableDraft=draft)
+        with self.assertRaises(Divergence):
+            flow.observe(obs, dict(step, arguments=dict(args, analysisId="b")), {}, waiting=True)
+        flow.observe(obs, step, {}, waiting=True)
+        self.assertEqual((flow.draft_revision, flow.revision), (20, 0))
+        for change in (dict(analysisId="b"), dict(revision=19)):
+            with self.assertRaises(Divergence):
+                flow.observe(dict(analysisId="a", phase="DRAFT", revision=21) | change, {}, args)
+        with self.assertRaises(Divergence):
+            flow.observe(dict(obs, revision=21, tableDraft=dict(draft, revision=21)), {}, dict(args, cursor="c"))
+
     def test_class_poll_stops_on_manual_wait_block(self):
         flow = Flow(Mock(tools={DECIDE, "ouf.wait"}), "A.csv", self.raw, None, self.notes, self.oracle, None)
         poll = dict(action="POLL", reasonCode="ANALYSIS_RUNNING", tool="ouf.wait", arguments={"ref": "private"})

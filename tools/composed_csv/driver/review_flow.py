@@ -206,7 +206,7 @@ class Flow:
             self.report.finish()
             self.report.start(2)
 
-    def observe(self, obs, step, args):
+    def observe(self, obs, step, args, *, waiting=False):
         # CSVNext espone la sospensione dei termini come BLOCKED. La revisione
         # resta quella della bozza e la base del lotto non appartiene a R1/R2.
         if (self.terms and obs.get("station") == "BLOCKED"
@@ -230,9 +230,24 @@ class Flow:
         if "unitRef" in obs and "schemaHash" in obs:
             require(self.refs.setdefault("unitSchema", obs["schemaHash"]) == obs["schemaHash"], "schema unità cambiato")
         if "tableDraft" in obs or ("phase" in obs and "revision" in obs and "station" not in obs):
-            if args.get("cursor") or (self.draft_revision is not None and "tableDraft" in obs and not self.draft):
-                require(obs["revision"] == self.draft_revision, "rilettura di altra revisione")
-            self.draft_revision = obs["revision"]
+            revision = obs["revision"]
+            require(type(revision) is int and (self.draft_revision is None or revision >= self.draft_revision),
+                    "rilettura di altra revisione")
+            target = step.get("arguments", {})
+            fresh = (waiting and step.get("action") == "CALL_TOOL" and step.get("tool") == READ
+                     and target.get("view") == "TABLE_DRAFT" and not target.get("cursor"))
+            if fresh:
+                # La proiezione dell'attesa può già contenere la nuova prima pagina.
+                require(target.get("analysisId") == obs.get("analysisId") == self.refs["analysisId"]
+                        and target.get("expectedRevision", revision) == revision,
+                        "next di altra analisi o revisione")
+                args = target
+            if args.get("cursor") or (not fresh and self.draft_revision is not None
+                                      and "tableDraft" in obs and not self.draft):
+                require(revision == self.draft_revision, "rilettura di altra revisione")
+            elif self.draft_revision is not None and revision > self.draft_revision:
+                require(obs.get("analysisId") == self.refs["analysisId"], "analisi della bozza assente")
+            self.draft_revision = revision
             if "tableDraft" in obs:
                 self.page(obs, args)
             else:
@@ -589,7 +604,7 @@ class Flow:
             # Una preparazione rimandata da MCP non porta ricevuta: si attende e si ripete.
             if tool == PREPARE and not error and step.get("reasonCode") != "TRANSIENT_OWNER_WAIT":
                 self.preparation(obs)
-            self.observe(obs, step, self.gateway.read_args)
+            self.observe(obs, step, self.gateway.read_args, waiting=tool == WAIT)
             if self.step["outcome"] == "BLOCKED":
                 return
             if self.publication.approved:
