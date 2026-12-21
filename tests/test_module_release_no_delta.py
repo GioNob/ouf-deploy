@@ -775,6 +775,7 @@ class NoDeltaParity(unittest.TestCase):
         # D-163A exact working-tree seals, normalized to repository LF.
         import hashlib
         for path, expected in {
+            "tools/privileged_executor/host-register.json": "8b91c88bfe7efc470649ee1b449e07f9fff020af13570a773a59521126d1e506",
             "tools/privileged_executor/mandate.py": "1f980435e30e08d2d959bc9c4283200b24f9fad7c260dfcace4ad7ad5ffbd081",
             "scripts/install-ouf-a2.py": "7a97be3046d3672be368671dc1aac20962b31514dee61e8e8111e8c8d97ffa3f",
             "tools/site_profile/projections.py": "d4dbe1da1cf6a4d074086ec80aa09c3ac238b1d79b80407f7afb26f81ac42a14",

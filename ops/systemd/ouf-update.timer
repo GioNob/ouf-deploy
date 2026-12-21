@@ -1,8 +1,8 @@
 [Unit]
-Description=OUF hourly update tick
+Description=OUF five-minute update tick
 
 [Timer]
-OnCalendar=hourly
+OnCalendar=*-*-* *:00/5:00
 Persistent=true
 
 [Install]

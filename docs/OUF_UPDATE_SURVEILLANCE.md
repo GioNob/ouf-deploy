@@ -9,7 +9,9 @@ recupero completa, inclusa la perdita del CID alla CREATE.
 ## Attivazione progressiva
 
 1. Il prossimo install completo A2 consegna i due moduli e le unità sotto la root privata.
-   Con `updates.json` predisposto nella root A2 collega le unità e abilita il timer orario.
+   Con `updates.json` predisposto nella root A2 collega le unità e abilita il timer ogni cinque minuti.
+   I workflow update-dispatch e update-surveillance accettano solo workflow_dispatch.
+   Il timer riconcilia le ricevute e richiede la scansione solo quando dovuta.
    Il file e i file dei token devono appartenere a root e restare privati. Il servizio usa
    gli stessi lock di installazione ed esecuzione di A2. Nessun nuovo sudoers.
 2. Configurare il runner dedicato con `UPDATE_RUNNER` e `UPDATE_PROFILE` (file privato),

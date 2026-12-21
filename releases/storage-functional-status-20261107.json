@@ -2,6 +2,8 @@
   "schema": "ouf.storage-functional-status.v1",
   "updateSurveillance": {
     "task": 179,
+    "workflowTrigger": "workflow_dispatch",
+    "siteTimerMinutes": 5,
     "status": "LOCAL_ONLY_DISABLED",
     "document": "docs/OUF_UPDATE_SURVEILLANCE.md",
     "storageRuntimeChanged": false

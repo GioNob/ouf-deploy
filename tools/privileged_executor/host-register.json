@@ -502,7 +502,7 @@
     },
     {
       "id": "capture.units",
-      "version": 1,
+      "version": 2,
       "owner": "Custode piattaforma",
       "archive": "Unità, timer OUF e drop-in",
       "class": "configurazione",
@@ -520,7 +520,9 @@
           "ouf-authority-mandate-renewal.service",
           "ouf-authority-mandate-renewal.timer",
           "ouf-seaweedfs-cert-renewal.service",
-          "ouf-seaweedfs-cert-renewal.timer"
+          "ouf-seaweedfs-cert-renewal.timer",
+          "ouf-update.service",
+          "ouf-update.timer"
         ],
         "installRoots": [
           "/etc/systemd/system",

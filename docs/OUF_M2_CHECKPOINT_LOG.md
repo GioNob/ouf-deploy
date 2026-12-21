@@ -1799,3 +1799,7 @@ Il design precisa il limite della validazione sequenziale. Solo prove locali.
 
 Contratto v1, sorveglianza e consegna THS in locale. Prove simulate di ripresa MCP.
 Nessun accesso al sito, modifica storage, dispatch o prova E2E.
+
+## 21 dicembre 2026 - Task 179, CI #370
+
+Registrati servizio e timer update. Entrambi i workflow manuali ripristinano il checkout completo. Timer ogni cinque minuti. 14 unittest e 23 prove pytest superate, due escluse per fcntl. Nessuna modifica runtime.

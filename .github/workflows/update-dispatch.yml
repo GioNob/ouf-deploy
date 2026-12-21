@@ -1,8 +1,6 @@
 name: Update dispatch
 on:
   workflow_dispatch:
-  schedule:
-    - cron: '*/5 * * * *'
 permissions:
   contents: read
   actions: write
@@ -21,6 +19,14 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
+      - name: Restore full checkout
+        shell: bash
+        run: |
+          if ! git sparse-checkout disable ||
+             [[ ! -f tools/update_surveillance/__main__.py ]]; then
+            echo 'HELD RUNNER_SPARSE_CHECKOUT' >&2
+            exit 2
+          fi
       - run: python3 -B -m tools.update_surveillance dispatch
         env:
           UPDATE_PROFILE: ${{ vars.UPDATE_PROFILE }}
