@@ -1,5 +1,4 @@
 """D-162. Installed service entry point. No runner-supplied paths or revisions."""
-from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import os
@@ -225,6 +224,11 @@ class Site:
         self.pending = self.state / "pending.json"
         self.phase = "lock"
 
+    def initialize_profile(self):
+        if not self.profile.exists():
+            require(not self.pending.exists(), "profile_missing")
+            atomic(self.profile, encode({"ontopia": self.cfg["initialBinding"]}))
+
     def preflight(self):
         for operation in ("usage", "calculate", "probe", "stop", "stage", "start"):
             argv = self.cfg["commands"].get(operation)
@@ -242,7 +246,8 @@ class Site:
         if "lockFd" in self.cfg:
             fd = self.cfg["lockFd"]
             try:
-                return parse(run([*argv, str(fd)], self.cfg["buildSeconds"], encode(payload), pass_fds=(fd,)))
+                limit = "operationSeconds" if operation in ("schedule", "ack") else "buildSeconds"
+                return parse(run([*argv, str(fd)], self.cfg[limit], encode(payload), pass_fds=(fd,)))
             except subprocess.TimeoutExpired:
                 if operation in ("stop", "stage", "start") and self.pending.exists():
                     # A surviving book shares this open file description. Leave
@@ -369,7 +374,7 @@ END $quiet$;
         os.replace(self.pending, self.state / (txn["id"] + "." + outcome))
         sync_dir(self.state)
 
-    def update(self):
+    def update(self, token=None):
         self.phase = "detect"
         raw = self.profile.read_bytes()
         profile = parse(raw)
@@ -390,7 +395,7 @@ END $quiet$;
         self.phase = "impact"
         report = impact(terms(directory), terms(local_snapshot(self.cfg, new)),
                         retry(lambda: self.call("usage")))
-        token = uuid.uuid4().hex
+        token = token or uuid.uuid4().hex
         atomic(self.state / (token + ".impact.json"), encode(dict(report, before=installed, after=commit,
                                                                  old=old["manifestSha256"], new=new["manifestSha256"])))
         self.phase = "plan"
@@ -421,28 +426,85 @@ END $quiet$;
         return "installed"
 
 
-def deadline(state, now):
-    """Report each elapsed Tuesday window once, independently of Actions."""
-    cursor = state / "checked.json"
+DEFAULT_INTERVAL = 604800
+
+
+def valid_request(value):
+    return isinstance(value, str) and bool(re.fullmatch(
+        r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", value, re.I))
+
+
+def planning(site):
+    try:
+        row = site.call("schedule")
+        seconds, request = row["intervalSeconds"], row["requestId"]
+        require(type(seconds) is int and (request is None or valid_request(request)))
+    except Exception:
+        seconds, request = DEFAULT_INTERVAL, None
+    interval = min(7776000, max(86400, seconds))
+    plan = dict(reason="immediate" if request else "scheduled",
+                requestId=request, intervalSeconds=interval)
+    if interval != seconds:
+        plan["requestedIntervalSeconds"] = seconds
+    return plan
+
+
+def acknowledge(site, proof):
+    if proof["requestId"]:
+        try:
+            site.call("ack", {k: proof[k] for k in ("requestId", "outcome", "finishedAt")})
+        except Exception:
+            print("ONTOPIA_INCIDENT ack pending", flush=True)
+
+
+def check(site):
+    state = site.state
+    current = state / "checking.json"
     success = state / "success.json"
-    last = parse(cursor.read_bytes()) if cursor.exists() else int(now.timestamp())
-    ok = parse(success.read_bytes()) if success.exists() else 0
-    due = (now - timedelta(days=(now.weekday() - 1) % 7)).replace(
-        hour=3, minute=17, second=0, microsecond=0)
-    if now < due + timedelta(hours=1):
-        due -= timedelta(days=7)
-    if not cursor.exists():
-        atomic(cursor, encode(last))
-        return
-    slot = due
-    while (slot - timedelta(weeks=1)).timestamp() > last:
-        slot -= timedelta(weeks=1)
-    while last < slot.timestamp() <= due.timestamp():
-        last = int(slot.timestamp())
-        if not last <= ok < last + 3600:
-            print("ONTOPIA_INCIDENT missed_week " + slot.isoformat(), flush=True)
-        atomic(cursor, encode(last))
-        slot += timedelta(weeks=1)
+    if site.pending.exists():
+        site.phase = "recover"
+        retry(site.recover)
+        if not current.exists():  # Transaction from an earlier release.
+            return "recovered"
+    if current.exists():
+        proof = parse(current.read_bytes())
+        installed = (state / (proof["id"] + ".installed")).exists()
+        outcome = proof.get("outcome", "installed" if installed else "recovered")
+    else:
+        plan = planning(site)
+        request = plan["requestId"]
+        if request:
+            previous = state / (request + ".check.json")
+            if previous.exists():
+                acknowledge(site, parse(previous.read_bytes()))
+                return "idle"
+        elif success.exists() and time.time() < parse(success.read_bytes()) + plan["intervalSeconds"]:
+            return "idle"
+        proof = dict(plan, id=request or uuid.uuid4().hex, startedAt=int(time.time()))
+        atomic(current, encode(proof))
+        try:
+            from ontopia_site import snapshot_mount
+            site.initialize_profile()
+            snapshot_mount(site.cfg)
+            outcome = site.update(proof["id"])
+        except Exception as error:
+            incident(site, error)
+            if site.pending.exists():
+                raise SystemExit(75) from None
+            outcome = "skipped"
+    proof.update(outcome=outcome, finishedAt=proof.get("finishedAt", int(time.time())))
+    atomic(current, encode(proof))
+    if outcome in ("installed", "unchanged"):
+        atomic(success, encode(proof["finishedAt"]))
+    os.replace(current, state / (proof["id"] + ".check.json"))
+    sync_dir(state)
+    acknowledge(site, proof)
+    return outcome
+
+
+def incident(site, error):
+    reason = str(error) if type(error) is ValueError and re.fullmatch("[a-z_]+", str(error)) else type(error).__name__
+    print("ONTOPIA_INCIDENT " + site.phase + " " + reason, flush=True)
 
 
 def installed_config(root, policy, state):
@@ -451,10 +513,8 @@ def installed_config(root, policy, state):
     binding = semantic["ontopia"]
     mirror_binding(binding, require)
     profile = state / "active.json"
-    if not profile.exists():
-        require(not (state / "pending.json").exists(), "profile_missing")
-        atomic(profile, encode({"ontopia": binding}))
-    return dict(cfg, profile=str(profile), stateDirectory=str(state),
+    require(profile.exists() or not (state / "pending.json").exists(), "profile_missing")
+    return dict(cfg, initialBinding=binding, profile=str(profile), stateDirectory=str(state),
                 snapshotRoot=str(Path(binding["snapshotDirectory"]).parent),
                 containerName=policy["originalProfile"]["containerName"],
                 maxSeconds=semantic["discoveryDrain"]["maxSeconds"],
@@ -462,38 +522,24 @@ def installed_config(root, policy, state):
                 commands=cfg.get("ontopiaCommands", {}))
 
 
-def main(config, recovery_only=False):
+def main(config, timer=False):
     import fcntl
     root = Path(config).parent
     with (root / "lock").open("rb") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            if recovery_only:
+            if timer:
                 return "busy"
             retry(lambda: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB))
         state = root / "state/ontopia"
         state.mkdir(mode=0o700, exist_ok=True)
-        now = datetime.now(timezone.utc)
-        deadline(state, now)
-        if recovery_only and not (state / "pending.json").exists():
-            return "idle"
         site = Site(installed_config(root, parse(Path(config).read_bytes()), state))
         site.cfg["lockFd"] = lock.fileno()
         try:
-            if site.pending.exists():
-                site.phase = "recover"
-                retry(site.recover)
-                return "recovered"
-            from ontopia_site import snapshot_mount
-            snapshot_mount(site.cfg)
-            outcome = site.update()
-            if outcome in ("installed", "unchanged"):
-                atomic(state / "success.json", encode(int(now.timestamp())))
-            return outcome
+            return check(site)
         except Exception as error:
-            reason = str(error) if type(error) is ValueError and re.fullmatch("[a-z_]+", str(error)) else type(error).__name__
-            print("ONTOPIA_INCIDENT " + site.phase + " " + reason, flush=True)
+            incident(site, error)
             if site.pending.exists():
                 raise SystemExit(75) from None
             return "skipped"
@@ -501,8 +547,9 @@ def main(config, recovery_only=False):
 
 if __name__ == "__main__":
     try:
-        outcome = main(sys.argv[1], sys.argv[2:] == ["--recover"])
-        print(outcome)
+        outcome = main(sys.argv[1], sys.argv[2:] == ["--timer"])
+        if outcome not in ("busy", "idle"):
+            print(outcome)
         if outcome in ("skipped", "recovered"):
             sys.exit(10)
     except Exception as error:

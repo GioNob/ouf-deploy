@@ -1,5 +1,5 @@
 [Unit]
-Description=OUF OntoPiA weekly
+Description=OUF OntoPiA scheduled check
 After=docker.service
 
 [Service]

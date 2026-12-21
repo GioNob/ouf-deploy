@@ -297,8 +297,32 @@ class Cohort(pipeline.Cutover):
         return dict(started=True)
 
 
+def schedule(path, ack=None):
+    """Read or close one reservation under the inherited A2 lock."""
+    require(not path.is_symlink(), "schedule_link")
+    try:
+        row = w.parse(path.read_bytes())
+    except FileNotFoundError:
+        row = {}
+    current = dict(intervalSeconds=row.get("intervalSeconds", w.DEFAULT_INTERVAL),
+                   requestId=row.get("requestId"))
+    if ack is None:
+        return current
+    require(set(ack) == {"requestId", "outcome", "finishedAt"}
+            and w.valid_request(ack["requestId"])
+            and ack["outcome"] in ("unchanged", "installed", "skipped", "recovered")
+            and type(ack["finishedAt"]) is int, "invalid_ack")
+    if current["requestId"] == ack["requestId"]:
+        w.atomic(path, w.encode(dict(row, requestId=None, lastAck=ack)))
+    else:
+        require(row.get("lastAck") == ack, "request_mismatch")
+    return {"acknowledged": True}
+
+
 def execute(policy, site, op, payload):
-    require((op == "calculate") == (payload is not None))
+    require((op in ("calculate", "ack")) == (payload is not None))
+    if op in ("schedule", "ack"):
+        return schedule(Path(site.cfg["scheduleFile"]), payload)
     if op == "usage":
         result = site.psql(USAGE)
         w.impact({}, {}, result)

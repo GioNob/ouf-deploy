@@ -11,7 +11,6 @@ import stat
 import subprocess
 import sys
 import tempfile
-import time
 import types
 from uuid import uuid4
 
@@ -129,9 +128,10 @@ def weekly_files(cfg, files, blob):
     unit = settings["ONTOPIA_UNIT"]
     check(re.fullmatch(r"ouf-ontopia-weekly(?:-[a-z0-9-]+)?\.service", unit)
           and re.fullmatch(r"[a-zA-Z0-9_-]+", settings["ONTOPIA_RUNNER_LABEL"]), "ONTOPIA_PROFILE")
+    settings["scheduleFile"] = str(ROOT / "state/ontopia/schedule.json")
     settings["ontopiaCommands"] = {
         op: ["/usr/bin/python3", "-I", "-B", str(ROOT / "lib/ontopia_site.py"), op]
-        for op in ("usage", "calculate", "probe", "stop", "stage", "start")}
+        for op in ("usage", "calculate", "probe", "stop", "stage", "start", "schedule", "ack")}
     files[ROOT / "lib/ontopia-weekly.json"] = (json.dumps(settings).encode(), 0o600)
     rule, mode = files[RULE]
     files[RULE] = (rule + f'{cfg["runner"]} ALL=(root) NOPASSWD: NOSETENV: /usr/bin/systemctl start {unit}\n'.encode(), mode)
@@ -142,14 +142,7 @@ def weekly_files(cfg, files, blob):
 
 def activate_weekly(files):
     if SYSTEMD / WATCH in files:
-        # Seed the observation period even if the first timer tick is delayed by a reboot.
-        state = ROOT / "state/ontopia"
-        state.mkdir(mode=0o700, exist_ok=True)
-        cursor = state / "checked.json"
-        if not cursor.exists():
-            with ExitStack() as cleanup:
-                os.replace(stage(cursor, str(int(time.time())).encode(), 0o600, cleanup), cursor)
-                sync_dir(state)
+        (ROOT / "state/ontopia").mkdir(mode=0o700, exist_ok=True)
         for args in (("daemon-reload",), ("enable", "--now", WATCH), ("is-active", "--quiet", WATCH)):
             subprocess.run(["/usr/bin/systemctl", *args], check=True, timeout=60)
 

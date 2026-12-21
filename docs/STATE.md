@@ -1,6 +1,7 @@
 # Stato corrente OUF
 
-21 dicembre 2026 - Task 175, giro 3. Il rilascio A2 consegna i sei
+21 dicembre 2026 - Task 175, giro 4. Il timer orario usa la cadenza
+configurata o la richiesta immediata. A2 consegna gli otto
 [comandi OntoPiA](ONTOPIA_SETTIMANALE.md). Prove locali di ripresa e di
 installazione simulata. Da verificare sul sito la release B con configtree,
 il cambio reale V33/R3, la lettura V41 e la consegna THS. Per un ambiente

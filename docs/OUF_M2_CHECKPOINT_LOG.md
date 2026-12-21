@@ -1814,3 +1814,9 @@ systemd simulati. Il cambio effettivo dipende dagli adattatori del sito.
 A2 consegna i sei comandi [OntoPiA](ONTOPIA_SETTIMANALE.md) con il timer.
 Verificati localmente il passaggio del lock e la ripresa simulata di coorte,
 gate e profilo. Restano da provare SQL, configtree firmato e ciclo sul VPS.
+
+## 21 dicembre 2026 - Task 175, giro 4
+
+[OntoPiA](ONTOPIA_SETTIMANALE.md) verifica ogni ora intervallo e richiesta
+immediata. Prove locali di scadenza, limiti, fallback e conferma idempotente.
+Restano al piano D-163 capability amministrativa, persistenza definitiva e THS.

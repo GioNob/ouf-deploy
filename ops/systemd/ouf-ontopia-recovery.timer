@@ -1,9 +1,8 @@
 [Unit]
-Description=OUF OntoPiA recovery and missed deadline check
+Description=OUF OntoPiA hourly check and recovery
 
 [Timer]
-OnBootSec=30s
-OnCalendar=*-*-* *:*:00 UTC
+OnCalendar=hourly
 AccuracySec=5s
 Persistent=true
 

@@ -1,10 +1,10 @@
-# OntoPiA settimanale · D-162 · R-111
+# OntoPiA a cadenza configurabile e controllo immediato · D-162 · R-111
 
 ## Attivazione con il rilascio ordinario
 
 Il merge sul ramo predefinito protetto pubblica il workflow. Sui siti con
 `semantic.ontopia` il rilascio A2 di ouf-deploy include esecutore, profilo,
-due servizi, timer e regola sudoers per il solo avvio del servizio settimanale.
+due servizi, timer e regola sudoers per il solo avvio del servizio di controllo.
 L'installer legge i blob dello stesso commit revisionato, verifica il
 manifesto, ricarica systemd, abilita e controlla il timer. Non sono previsti
 compilazione, configurazione Actions o avvio manuale.
@@ -13,7 +13,25 @@ compilazione, configurazione Actions o avvio manuale.
 `ONTOPIA_RUNNER_LABEL` (`ouf-vps-test`) e `ONTOPIA_UNIT`
 (`ouf-ontopia-weekly.service`). Il job hosted legge il profilo al SHA del
 run. Il runner del sito non esegue checkout e non riceve credenziali A2.
-La cadenza è martedì alle 03:17 UTC. Il dispatch resta facoltativo.
+Il workflow del martedì alle 03:17 UTC e il dispatch facoltativo applicano
+la stessa verifica di scadenza del timer. Il dispatch non forza il controllo.
+
+## Cadenza e prenotazione
+
+Il timer del sito usa `OnCalendar=hourly` e `Persistent=true`. Sotto lock
+A2 riprende prima eventuali operazioni interrotte. A ogni giro ordinario
+legge `schedule`. Una richiesta in attesa ha precedenza sulla scadenza.
+Senza richiesta, parte al primo giro senza successi precedenti oppure
+quando è trascorso l'intervallo dall'ultimo successo. Prima della scadenza
+esce in silenzio senza scritture, accessi a Docker o a GitHub.
+Un lock occupato rinvia il controllo al giro successivo.
+
+Il profilo generato da A2 indica in `scheduleFile` il percorso privato
+`/opt/ouf-a2/state/ontopia/schedule.json`. File assente, comando mancante,
+errore o risposta non valida danno 604800 secondi e nessuna richiesta.
+Il timer limita gli interi a 86400–7776000 secondi e conserva nella prova
+anche `requestedIntervalSeconds` quando applica un limite. La gestione
+definitiva tramite capability amministrativa e THS rientra in D-163.
 
 Il servizio usa il lock A2 e ricava container, socket, database, limite
 di svuotamento e binding iniziale dal profilo privato A2. Lo stato locale
@@ -24,18 +42,20 @@ del padre. L'OID del database viene vincolato al journal.
 
 ### Comandi consegnati da A2
 
-L'installer genera i sei argv in `lib/ontopia-weekly.json` e consegna
+L'installer genera gli otto argv in `lib/ontopia-weekly.json` e consegna
 [`ontopia_site.py`](../tools/privileged_executor/ontopia_site.py) nella stessa
 chiusura dei moduli A2. Il servizio passa il descrittore del lock al figlio,
 che verifica l'inode e mantiene il flock. Nessun comando è richiesto al sito.
 Il controllo `site_adapter` resta prima del drain per una consegna incompleta.
 Ogni comando è un vettore argv
-senza shell. Legge JSON da stdin (`null` salvo calculate), restituisce solo
+senza shell. Legge JSON da stdin (`null` salvo calculate e ack), restituisce solo
 JSON su stdout, fallisce con exit diverso da zero. Stop, stage e start
 devono essere idempotenti, serializzati e riconciliare anche timeout ambigui.
 
 | Comando | Risultato e verifica |
 |---|---|
+| schedule | Restituisce per esempio `{"intervalSeconds":604800,"requestId":null}`. Con una prenotazione restituisce il suo UUID. |
+| ack | Riceve `requestId`, `outcome` e `finishedAt` (secondi Unix). Azzera solo la richiesta corrispondente e salva `lastAck` con rename atomico. Una replica identica riesce senza scrivere. |
 | usage | `{"complete":true,"publications":[],"rules":[]}` da una lettura coerente. Ogni elemento ha `id`, `release` e `uris` (lista di URI di classe, proprietà, range, vocabolario o concetto). Solo riferimenti, nessun valore sorgente. |
 | calculate | Riceve il binding candidato e calcola `configurationDigest` con il calcolatore locale della release e i materiali effettivi. |
 | probe | Lettura del processo vivo e ricerca effettiva sul mirror. Restituisce `discovery:true`, `manifestSha256` adottato e `configurationDigest`. La sola riserva nazionale non soddisfa la prova. |
@@ -103,7 +123,7 @@ D-141 usa status, command e same_drain di semantic_discovery_drain con
 psql in modalità ON_ERROR_STOP. Prima attende fino a maxSeconds che
 Semantic termini il lavoro corrente. BEGIN congela i produttori e conferma
 DRAINED sotto lock solo se la quiete V33 è completa. Se c'è lavoro pendente
-la transazione torna indietro e l'aggiornamento salta la settimana.
+la transazione torna indietro e l'aggiornamento viene rinviato.
 Dopo l'arresto e il rename atomico si ricontrollano generazione, decisione,
 scadenza e digest prima dell'attivazione. La verifica finale confronta
 ACTIVE, generazione, digest di configurazione e pin del mirror.
@@ -119,13 +139,14 @@ Il journal di sistema registra `ONTOPIA_INCIDENT` con fase e motivo.
 Codice 10 per scadenza saltata o ritorno concluso, 75 per recupero pendente.
 Il job hosted controlla la coda dopo 30, 90 e 180 secondi e segnala
 l'indisponibilità. Dopo la finestra il job tardivo non avvia il servizio.
-Il timer persistente di recupero controlla ogni minuto anche le scadenze
-senza run GitHub. Alle 04:17 UTC del martedì registra nel journal
-`ONTOPIA_INCIDENT missed_week` per ogni finestra trascorsa senza successo
-dal rilascio, anche al rientro dopo un fermo. L'ora di tolleranza copre
-la coda e il timeout di 45 minuti. Solo `installed` e `unchanged` aggiornano
-`success.json` con l'inizio dell'esecuzione. Il cursore `checked.json`
-evita di ripetere la segnalazione a ogni controllo.
+Ogni controllo crea `checking.json`, poi `<id>.check.json`, anche a copia
+invariata o in caso di errore. La prova riporta `reason` (`scheduled` o
+`immediate`), `requestId`, `intervalSeconds`, inizio, fine ed esito. Lo stesso
+id collega impatto e journal. Solo `installed` e `unchanged` aggiornano
+`success.json` con l'ora di fine, anche per un controllo immediato.
+La cadenza configurata resta invariata. In caso di errore con scadenza
+già trascorsa si riprova al prossimo giro. Se manca la conferma di
+`ack`, il timer riusa la prova per lo stesso UUID senza ripetere il controllo.
 
 ## Copertura delle prove
 

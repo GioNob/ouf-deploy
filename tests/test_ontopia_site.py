@@ -221,3 +221,17 @@ def test_adapter_timeout_leaves_pending_for_new_lock_owner(tmp_path, monkeypatch
     with pytest.raises(SystemExit) as exc:
         site.call("stage")
     assert exc.value.code == 75 and site.pending.read_bytes() == b"pending"
+
+
+def test_ack_idempotent_and_conditional(tmp_path, monkeypatch):
+    path = tmp_path / "schedule.json"
+    request = str(a.w.uuid.uuid4())
+    row = dict(intervalSeconds=90000, requestId=request, revision=2)
+    a.w.atomic(path, a.w.encode(row))
+    ack = dict(requestId=request, outcome="installed", finishedAt=100)
+    assert a.schedule(path, ack) == {"acknowledged": True}
+    assert a.w.parse(path.read_bytes()) == dict(row, requestId=None, lastAck=ack)
+    monkeypatch.setattr(a.w, "atomic", lambda *args: pytest.fail("duplicate write"))
+    assert a.schedule(path, ack) == {"acknowledged": True}
+    with pytest.raises(ValueError, match="request_mismatch"):
+        a.schedule(path, dict(ack, requestId=str(a.w.uuid.uuid4())))

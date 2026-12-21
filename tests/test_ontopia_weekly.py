@@ -261,17 +261,91 @@ def test_interrupted_return_after_failed_stage(site):
     site.recover()
     assert site.row["generation"] == 8 and not site.pending.exists()
 
-def test_site_observes_missing_week_without_run(tmp_path, capsys):
-    due = w.datetime(2026, 12, 22, 3, 17, tzinfo=w.timezone.utc)
-    w.deadline(tmp_path, due - w.timedelta(days=1))
-    w.deadline(tmp_path, due + w.timedelta(minutes=59))
+@pytest.fixture
+def timer(tmp_path, monkeypatch):
+    import ontopia_site as adapter
+    runner = w.Site(dict(stateDirectory=str(tmp_path), profile=str(tmp_path / "active.json"),
+                         commands={}, initialBinding={}, scheduleFile=str(tmp_path / "custom.json")))
+    monkeypatch.setattr(w.time, "time", lambda: 20000000)
+    monkeypatch.setattr(adapter, "snapshot_mount", lambda cfg: None)
+    monkeypatch.setattr(runner, "update", lambda token: "unchanged")
+    monkeypatch.setattr(runner, "call", lambda op, payload=None: adapter.execute({}, runner, op, payload))
+    return runner
+
+
+def test_interval(timer, tmp_path, capsys):
+    w.atomic(tmp_path / "custom.json", w.encode(dict(intervalSeconds=123456)))
+    success = tmp_path / "success.json"
+    w.atomic(success, w.encode(20000000 - 123455))
+    before = {p: p.read_bytes() for p in tmp_path.iterdir()}
+    assert w.check(timer) == "idle"
     assert not capsys.readouterr().out
-    w.deadline(tmp_path, due + w.timedelta(hours=1))
-    w.deadline(tmp_path, due + w.timedelta(hours=2))
-    assert capsys.readouterr().out.count("ONTOPIA_INCIDENT missed_week") == 1
-    w.atomic(tmp_path / "success.json", w.encode(int(due.timestamp()) + 604801))
-    w.deadline(tmp_path, due + w.timedelta(days=8))
-    assert not capsys.readouterr().out
+    assert before == {p: p.read_bytes() for p in tmp_path.iterdir()}
+    w.atomic(success, w.encode(20000000 - 123456))
+    assert w.check(timer) == "unchanged"
+    assert w.parse(success.read_bytes()) == 20000000
+    proof = w.parse(next(tmp_path.glob("*.check.json")).read_bytes())
+    assert proof["reason"] == "scheduled" and proof["requestId"] is None
+    assert proof["intervalSeconds"] == 123456
+
+
+@pytest.mark.parametrize("seconds,expected", [(0, 86400), (7776001, 7776000)])
+def test_immediate_and_limits(timer, tmp_path, seconds, expected):
+    request = str(w.uuid.uuid4())
+    w.atomic(tmp_path / "success.json", w.encode(19999999))
+    path = tmp_path / "custom.json"
+    w.atomic(path, w.encode(dict(intervalSeconds=seconds, requestId=request)))
+    assert w.check(timer) == "unchanged"
+    proof = w.parse((tmp_path / (request + ".check.json")).read_bytes())
+    assert proof["reason"] == "immediate" and proof["requestId"] == request
+    assert proof["requestedIntervalSeconds"] == seconds and proof["intervalSeconds"] == expected
+    assert timer.call("schedule") == dict(intervalSeconds=seconds, requestId=None)
+    assert w.check(timer) == "idle"
+
+
+@pytest.mark.parametrize("mode", ["missing", "error", "invalid", "absent_file"])
+def test_default_schedule(timer, mode):
+    if mode == "missing":
+        timer.call = w.Site.call.__get__(timer)
+    elif mode == "error":
+        def unavailable(op):
+            raise subprocess.TimeoutExpired(op, 1)
+        timer.call = unavailable
+    elif mode == "invalid":
+        timer.call = lambda op: dict(intervalSeconds=86400, requestId="bad")
+    assert w.planning(timer) == dict(intervalSeconds=604800, requestId=None, reason="scheduled")
+
+
+def test_recover_immediate_before_new_check(timer, tmp_path):
+    request = str(w.uuid.uuid4())
+    w.atomic(tmp_path / "custom.json", w.encode(dict(requestId=request)))
+    w.atomic(tmp_path / "checking.json", w.encode(dict(w.planning(timer), id=request)))
+    w.atomic(timer.pending, b"{}")
+    timer.recover = lambda: timer.pending.rename(tmp_path / (request + ".returned"))
+    assert w.check(timer) == "recovered"
+    assert timer.call("schedule")["requestId"] is None
+    assert not (tmp_path / "success.json").exists()
+    assert w.parse((tmp_path / (request + ".check.json")).read_bytes())["outcome"] == "recovered"
+
+
+def test_failed_check_and_lost_ack(timer, tmp_path):
+    request = str(w.uuid.uuid4())
+    w.atomic(tmp_path / "custom.json", w.encode(dict(requestId=request)))
+    call = timer.call
+    def unavailable(op, payload=None):
+        if op == "ack":
+            raise OSError()
+        return call(op, payload)
+    def failed(token):
+        raise ValueError("unavailable")
+    timer.call = unavailable
+    timer.update = failed
+    assert w.check(timer) == "skipped"
+    assert not (tmp_path / "success.json").exists()
+    timer.call = call
+    timer.update = lambda token: pytest.fail("duplicate check")
+    assert w.check(timer) == "idle"
+    assert w.parse((tmp_path / "custom.json").read_bytes())["lastAck"]["outcome"] == "skipped"
 
 
 def test_rejects_missing_snapshot_and_runtime_drift(tmp_path, monkeypatch):
@@ -301,12 +375,13 @@ def test_release_delivers_profile_units_and_timer(tmp_path, monkeypatch):
     assert ("ontopia_site.py", "tools/privileged_executor/ontopia_site.py") in inst.library_sources()
     assert settings["ontopiaCommands"] == {
         op: ["/usr/bin/python3", "-I", "-B", str(tmp_path / "lib/ontopia_site.py"), op]
-        for op in ("usage", "calculate", "probe", "stop", "stage", "start")}
+        for op in ("usage", "calculate", "probe", "stop", "stage", "start", "schedule", "ack")}
     assert settings["ONTOPIA_RUNNER_LABEL"] == "ouf-vps-test"
     assert files[inst.RULE][0].splitlines() == [
         f"runner ALL=(root) NOPASSWD: NOSETENV: /usr/bin/systemctl start {unit}".encode()]
     assert b"ontopia_weekly.py /opt/ouf-a2/profile.json" in files[inst.SYSTEMD / unit][0]
-    assert b"--recover" in files[inst.SYSTEMD / "ouf-ontopia-recovery.service"][0]
+    assert b"--timer" in files[inst.SYSTEMD / "ouf-ontopia-recovery.service"][0]
+    assert b"OnCalendar=hourly" in files[inst.SYSTEMD / inst.WATCH][0]
     assert b"Persistent=true" in files[inst.SYSTEMD / inst.WATCH][0]
     calls = []
     monkeypatch.setattr(inst.subprocess, "run", lambda argv, **kw: calls.append(argv[1:]))
@@ -318,7 +393,7 @@ def test_release_delivers_profile_units_and_timer(tmp_path, monkeypatch):
         staged.write_bytes(data)
         return staged
     inst.activate_weekly(files)
-    assert (tmp_path / "state/ontopia/checked.json").is_file()
+    assert settings["scheduleFile"] == str(tmp_path / "state/ontopia/schedule.json")
     assert calls == [["daemon-reload"], ["enable", "--now", inst.WATCH], ["is-active", "--quiet", inst.WATCH]]
     (tmp_path / "lib").mkdir()
     (tmp_path / "lib/ontopia-weekly.json").write_bytes(files[tmp_path / "lib/ontopia-weekly.json"][0])
@@ -326,7 +401,7 @@ def test_release_delivers_profile_units_and_timer(tmp_path, monkeypatch):
     policy = dict(semantic=dict(ontopia=binding, discoveryDrain=dict(maxSeconds=30)),
                   originalProfile=dict(containerName="semantic"), socket="/docker.sock", semanticDatabase={})
     cfg = w.installed_config(tmp_path, policy, tmp_path)
-    assert json.loads(Path(cfg["profile"]).read_bytes()) == {"ontopia": binding}
+    assert cfg["initialBinding"] == binding and not Path(cfg["profile"]).exists()
     assert cfg["containerName"] == "semantic"
     assert cfg["commands"] == settings["ontopiaCommands"]
     site = w.Site(dict(cfg, lockFd=19))
@@ -340,6 +415,8 @@ def test_release_delivers_profile_units_and_timer(tmp_path, monkeypatch):
     # Exercise the installed argv with the local interpreter on Windows.
     for argv in site.cfg["commands"].values():
         argv[0] = sys.executable
+    site.initialize_profile()
+    assert w.parse(site.profile.read_bytes()) == {"ontopia": binding}
     site.preflight()
     assert site.call("usage") == {}
     monkeypatch.setattr(w, "Path", Path)
