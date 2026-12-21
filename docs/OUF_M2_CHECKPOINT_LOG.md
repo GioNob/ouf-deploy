@@ -1824,3 +1824,8 @@ Restano al piano D-163 capability amministrativa, persistenza definitiva e THS.
 21 dicembre 2026 - Task 175, CI 1. OntoPiA con solo dispatch manuale e timer
 locale. Registro A2 e capture.units aggiornati. In locale 15 unittest inclusa
 la parità con bb24fdba e 35 prove pytest superati. Nessun deploy.
+
+21 dicembre 2026 - Task 175, review. Ripresa da journal, migrazione al
+primo avvio A2, GET dei provider e coda THS locale. Prove di interruzione
+e recupero in pytest. Accesso autenticato sul sito e consumo D-163 da
+verificare. Nessuna modifica del VPS.

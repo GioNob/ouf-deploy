@@ -99,6 +99,7 @@ def cohort(tmp_path, monkeypatch):
         return {"pid": 123}
     c.process = process
     c.engine = SimpleNamespace(inspect=lambda cid: c.doc)
+    c.providers = lambda: [{"providerId": "ONTOPIA_MIRROR", "enabled": True}]
     c.ready = lambda *args: process("APPLICATION_RUNNING")
     c.check_verified = lambda *args: True
     def journal(path, **kw):
@@ -130,7 +131,7 @@ def test_lost_replies_resume_each_effect_once(cohort, monkeypatch):
         c.kind = "APPLICATION_RUNNING"
         lost("start")
     c.engine.call, c.engine.start_gate = stop, gate
-    monkeypatch.setattr(a, "publish_tree", lambda *args: None)
+    monkeypatch.setattr(a, "publish_tree", lambda *args, **kw: None)
     monkeypatch.setattr(a.semantic, "signal_once", signal)
     for op in ("stop", "stage", "start"):
         if op == "start":
@@ -157,7 +158,7 @@ def test_probe_requires_live_mirror_and_active(cohort, monkeypatch):
     c.frame.update(state="ACTIVE", databaseConfigurationDigest="t")
     c.site.cfg = {}
     del c.verify
-    monkeypatch.setattr(a, "check_tree", lambda *args: None)
+    monkeypatch.setattr(a, "check_tree", lambda *args, **kw: None)
     monkeypatch.setattr(a, "measure", lambda *args: "t")
     calls = []
     monkeypatch.setattr(a.w, "verify", lambda cfg, path, pin: calls.append((path, pin)))
@@ -194,6 +195,7 @@ def test_lost_book_receipts_reconciled_from_cohort(cohort, monkeypatch):
     assert c.transition("stop")["workersStopped"]
     c.frame.update(state="ACTIVE", generation=4, databaseConfigurationDigest="t")
     c.kind = "GATE_WAITING"
+    c.doc["State"].update(Status="running", Running=True, Pid=123)
     orig = a.read
     def read(path):
         if path == "status":
@@ -235,3 +237,94 @@ def test_ack_idempotent_and_conditional(tmp_path, monkeypatch):
     assert a.schedule(path, ack) == {"acknowledged": True}
     with pytest.raises(ValueError, match="request_mismatch"):
         a.schedule(path, dict(ack, requestId=str(a.w.uuid.uuid4())))
+
+def test_literal_binding(tmp_path):
+    env = ["SPRING_CONFIG_IMPORT=configtree:/cfg/"]
+    env.extend(k+"="+v for k,v in zip(books.MIRROR_KEYS, ("true", *a.values(OLD))))
+    doc = dict(Config=dict(Env=env), Mounts=[dict(Type="bind", RW=False, Source=str(tmp_path), Destination="/cfg")])
+    assert a.tree_for(doc, OLD) == tmp_path
+    assert a.literal(doc, OLD)
+
+
+def test_live_provider_required(cohort):
+    cohort.frame.update(state="ACTIVE", databaseConfigurationDigest="t")
+    for rows in ([], [dict(providerId="ONTOPIA_MIRROR", enabled=False)]):
+        cohort.providers = lambda: rows
+        with pytest.raises(ValueError, match="discovery"):
+            cohort.probe()
+
+
+def test_stop_claim_before_effect(cohort, monkeypatch):
+    c = cohort
+    path = c.site.state / "txn-3-stop"
+    path.mkdir()
+    (path / "stop.claim").write_text("{}")
+    active = [True]
+    def closed(sup):
+        if active[0]:
+            raise a.pipeline.Held("active")
+    c.closed = closed
+    monkeypatch.setattr(a, "Journal", lambda p, **kw: SimpleNamespace(
+        effect=lambda op, plan, fn: pytest.fail("claimed") if (p/(op+".claim")).exists() else fn()))
+    monkeypatch.setattr(a.runbooks, "Books", lambda *args, **kw: SimpleNamespace(
+        call=lambda *args: dict(observation=dict(lease=dict(state="LEASE_READY")))))
+    monkeypatch.setattr(a.runbooks, "stop", lambda *args: active.clear() or active.append(False))
+    c.engine.call = lambda *args: c.doc["State"].update(Status="exited", Pid=0, Running=False)
+    assert c.transition("stop")["workersStopped"]
+    assert (path/"stop.claim").exists()
+
+
+def test_signal_claim_retires_gate(cohort, monkeypatch):
+    c = cohort
+    c.binding = OLD
+    c.frame.update(state="ACTIVE", generation=5, databaseConfigurationDigest="s")
+    c.verify = lambda: dict(configurationDigest="s")
+    c.kind = "GATE_WAITING"
+    c.path = c.site.state / "txn-5-start"
+    c.path.mkdir()
+    (c.path/"signal.claim").write_text("{}")
+    gate = c.site.state / "txn-4-stage"
+    gate.mkdir()
+    a.save(gate/OLD["manifestSha256"], {"pid":123})
+    monkeypatch.setattr(a.semantic, "signal_once", lambda *args: pytest.fail("duplicate"))
+    assert c.start() == {"retireGate": True}
+
+
+def test_live_request(cohort, monkeypatch):
+    import vertical_mock_admin
+    c = cohort
+    del c.providers
+    c.site.cfg = {"discoveryTokenFile":"fixture"}
+    c.profile["ipv4"] = "127.0.0.1"
+    c.cfg["readinessPort"] = 8080
+    c.frame.update(state="ACTIVE", databaseConfigurationDigest="t")
+    monkeypatch.setattr(vertical_mock_admin, "read_token", lambda cfg: "fixture")
+    provider = dict(providerId="ONTOPIA_MIRROR", enabled=True, manifestSha256="a"*64)
+    requests = []
+    response = SimpleNamespace(status=200, read=lambda limit: a.w.encode(dict(providers=[provider])))
+    conn = SimpleNamespace(request=lambda method, path, headers: requests.append((method,path)),
+                           getresponse=lambda: response, close=lambda: None)
+    monkeypatch.setattr(a.http.client, "HTTPConnection", lambda *args, **kw: conn)
+    with pytest.raises(ValueError, match="discovery"):
+        c.probe()
+    provider["manifestSha256"] = NEW["manifestSha256"]
+    assert c.probe()["discovery"]
+    response.status = 503
+    with pytest.raises(ValueError, match="discovery"):
+        c.probe()
+    assert requests == [("GET", "/api/semantic/v1/discovery-requests/providers")]*3
+
+
+def test_restarted_gate_is_never_signalled(cohort, monkeypatch):
+    c = cohort
+    c.binding = OLD
+    c.frame.update(state="ACTIVE", generation=5, databaseConfigurationDigest="s")
+    c.verify = lambda: dict(configurationDigest="s")
+    c.kind = "GATE_WAITING"
+    c.path = c.site.state / "txn-5-start"
+    c.path.mkdir()
+    gate = c.site.state / "txn-4-stage"
+    gate.mkdir()
+    a.save(gate/OLD["manifestSha256"], {"pid":122})
+    monkeypatch.setattr(a.semantic, "signal_once", lambda *args: pytest.fail("stale gate"))
+    assert c.start() == {"retireGate": True}

@@ -1,4 +1,5 @@
 """Private A2 subprocess. All operations inherit the weekly service's flock."""
+import http.client
 import os
 from pathlib import Path
 import sys
@@ -79,9 +80,18 @@ def snapshot_mount(cfg, doc=None):
     cfg.update(containerRoot=str(root), snapshotRoot=str(local))
 
 
+DIRECT = tuple("ouf.semantic.providers.ontopia-mirror." + suffix
+               for suffix in ("snapshot-directory", "manifest-sha256"))
+
+
+def literal(doc, initial):
+    env = dict(item.split("=", 1) for item in doc["Config"]["Env"])
+    return tuple(env[k] for k in MIRROR_KEYS) == ("true", *values(initial))
+
+
 def tree_for(doc, initial):
     env = dict(item.split("=", 1) for item in doc["Config"]["Env"])
-    require(tuple(env[k] for k in MIRROR_KEYS) == ("true", *weekly_values(initial)), "weekly_profile")
+    require(literal(doc, initial) or tuple(env[k] for k in MIRROR_KEYS) == ("true", *weekly_values(initial)), "weekly_profile")
     return channel_source(env["SPRING_CONFIG_IMPORT"], True, doc["Mounts"], require)
 
 
@@ -89,9 +99,9 @@ def values(binding):
     return binding["snapshotDirectory"], binding["manifestSha256"]
 
 
-def check_tree(tree, binding, initial, *, previous=None):
+def check_tree(tree, binding, initial, *, previous=None, keys=WEEKLY_FILES):
     # During recovery either leaf can already have been replaced.
-    for i, key in enumerate(WEEKLY_FILES):
+    for i, key in enumerate(keys):
         path = tree / key
         actual = (row_bytes(path, require, private=False).decode() if path.exists()
                   else values(initial)[i])
@@ -99,16 +109,16 @@ def check_tree(tree, binding, initial, *, previous=None):
                 previous and actual == values(previous)[i]), "weekly_tree")
 
 
-def publish_tree(tree, binding, initial, previous):
-    check_tree(tree, binding, initial, previous=previous)
-    for name, value in zip(WEEKLY_FILES, values(binding)):
+def publish_tree(tree, binding, initial, previous, *, keys=WEEKLY_FILES, undo=False):
+    check_tree(tree, binding, initial, previous=previous, keys=keys)
+    for name, value in zip(keys, values(binding)):
         path = tree / name
-        if binding == initial:
+        if undo or (keys == WEEKLY_FILES and binding == initial):
             path.unlink(missing_ok=True)
         else:
             w.atomic(path, value.encode(), mode=0o444)
     w.sync_dir(tree)
-    check_tree(tree, binding, initial)
+    check_tree(tree, binding, initial, keys=keys)
 
 
 def measure(policy, version, doc, candidate=None):
@@ -120,6 +130,11 @@ def measure(policy, version, doc, candidate=None):
     if candidate:
         # Project the two resolved values without touching the live configtree.
         changes = dict(zip(MIRROR_KEYS[1:], values(candidate)))
+        if "ontopia" in policy["semantic"] and literal(doc, policy["semantic"]["ontopia"]):
+            # Spring environment outranks the installed canonical configtree leaves.
+            overrides = [key.upper().replace(".", "_").replace("-", "") + "=" + value
+                         for key, value in zip(DIRECT, values(candidate))]
+            config = dict(config, Env=[*config["Env"], *overrides])
         config = dict(config, Env=[k + "=" + changes[k] if k in changes else item
                                    for item in config["Env"] for k in [item.partition("=")[0]]])
     def checked():
@@ -151,11 +166,14 @@ class Cohort(pipeline.Cutover):
         snapshot_mount(site.cfg, self.doc)
         self.initial = policy["semantic"]["ontopia"]
         self.tree = tree_for(self.doc, self.initial)
+        self.keys = DIRECT if literal(self.doc, self.initial) else WEEKLY_FILES
         local = Path(site.cfg["snapshotRoot"])
         require(not local.is_relative_to(self.tree), "snapshot_configtree")
         self.binding = w.parse(site.profile.read_bytes())["ontopia"]
         mirror_binding(self.binding, require)
         self.txn = w.parse(site.pending.read_bytes()) if site.pending.exists() else None
+        if self.txn and self.txn.get("state") == "detected":
+            self.txn = None  # Only read-only operations until the plan is durable.
         if self.txn:
             site.oid = self.txn["databaseOid"]
         self.frame = site.frame()
@@ -168,15 +186,31 @@ class Cohort(pipeline.Cutover):
     def process(self, kind):
         return self.engine.process(self.cid, self.profile, kind)
 
+    def providers(self):
+        from vertical_mock_admin import read_token
+        token = read_token({"admin": {"tokenFile": self.site.cfg["discoveryTokenFile"]}})
+        conn = http.client.HTTPConnection(self.profile["ipv4"], self.cfg["readinessPort"], timeout=5)
+        try:
+            conn.request("GET", "/api/semantic/v1/discovery-requests/providers",
+                         headers={"Authorization": "Bearer " + token, "Accept": "application/json"})
+            response = conn.getresponse()
+            raw = response.read(65537)
+            require(response.status == 200 and len(raw) <= 65536, "discovery")
+            return w.parse(raw)["providers"]
+        finally:
+            conn.close()
+
+    keys = WEEKLY_FILES
+
     def verify(self):
-        check_tree(self.tree, self.binding, self.initial)
+        check_tree(self.tree, self.binding, self.initial, keys=self.keys)
         directory = w.local_snapshot(self.site.cfg, self.binding)
         w.verify(self.site.cfg, directory, self.binding["manifestSha256"])
         doc = self.engine.inspect(self.cid)
         require(doc["State"]["Running"])
         result = measure(self.cfg, self.version, doc)
         self.guard()
-        check_tree(self.tree, self.binding, self.initial)
+        check_tree(self.tree, self.binding, self.initial, keys=self.keys)
         return dict(configurationDigest=result, manifestSha256=self.binding["manifestSha256"])
 
     def probe(self):
@@ -186,12 +220,19 @@ class Cohort(pipeline.Cutover):
         require(result["configurationDigest"] == self.frame["databaseConfigurationDigest"])
         self.ready(self.cid, self.profile, generation)
         self.check_verified(self.sup, self.profile, self.cid, self.version)
+        mirrors = [r for r in self.providers() if r["providerId"] == "ONTOPIA_MIRROR"]
+        require(len(mirrors) == 1 and mirrors[0]["enabled"] is True and
+                ("manifestSha256" not in mirrors[0] or
+                 mirrors[0]["manifestSha256"] == result["manifestSha256"]),
+                "discovery")
+        self.guard()
+        require(generation == self.process("APPLICATION_RUNNING"), "process_drift")
         return dict(result, discovery=True)
 
     def calculate(self, candidate):
         mirror_binding(candidate, require)
         require(not self.txn and self.frame["state"] == "ACTIVE")
-        check_tree(self.tree, self.binding, self.initial)
+        check_tree(self.tree, self.binding, self.initial, keys=self.keys)
         w.manifest(w.local_snapshot(self.site.cfg, candidate), candidate["manifestSha256"])
         generation = self.process("APPLICATION_RUNNING")
         target = measure(self.cfg, self.version, self.doc, candidate)
@@ -203,10 +244,16 @@ class Cohort(pipeline.Cutover):
         t, f = self.txn, self.frame
         n = f["generation"] - t["generation"]
         active = op == "start"
-        require(f["state"] == ("ACTIVE" if active else "DRAINED") and n - int(active) in (0, 1))
+        retirement = t.get("retire", {})
+        retiring = retirement.get("generation") == f["generation"] - int(active)
+        require(f["state"] == ("ACTIVE" if active else "DRAINED")
+                and (retiring or n - int(active) in (0, 1)))
         if active:
             require((self.binding == t["old"] and f["databaseConfigurationDigest"] == t["source"])
                     or (n == 1 and self.binding == t["new"] and f["databaseConfigurationDigest"] == t["target"]))
+        elif retiring:
+            require(f["beginDecision"] == retirement["decision"] and self.binding == t["old"]
+                    and f["databaseConfigurationDigest"] == t["source"])
         else:
             require(f["beginDecision"] == t["returnDecision" if n else "decision"]
                     and f["databaseConfigurationDigest"] == t["target" if n else "source"])
@@ -225,16 +272,24 @@ class Cohort(pipeline.Cutover):
         self.books = runbooks.Books(self.cfg, self.path, guard=self.guard)
         return getattr(self, op)()
 
+    def fresh_book(self, op):
+        # Only after observing that the desired lease state has not been reached.
+        if (self.path / (op + ".claim")).exists():
+            attempt = self.path / w.uuid.uuid4().hex
+            self.log = Journal(attempt, guard=self.guard)
+            self.books = runbooks.Books(self.cfg, attempt, guard=self.guard)
+
     def stop(self):
         try:
             self.closed(self.sup)
         except pipeline.Held:
+            self.fresh_book("stop")
             proposal = self.books.call("stop", self.version)
             def apply():
                 if proposal["observation"]["lease"]["state"] == "QUIESCED":
                     return runbooks.stop_quiesced(self.books, self.version, proposal)
                 return runbooks.stop(self.books, self.version, proposal,
-                                     lambda i, p: save(self.path / f"retry-{i}", p))
+                                     lambda i, p: save(self.log.path / f"retry-{i}", p))
             self.log.effect("stop", proposal, apply)
             self.closed(self.sup)
         row = self.engine.inspect(self.cid)
@@ -255,11 +310,15 @@ class Cohort(pipeline.Cutover):
         if not self.doc["State"]["Running"]:
             require(self.doc["State"]["Pid"] == 0 and self.doc["State"]["Status"] == "exited")
             other = self.txn["old"] if self.binding == self.txn["new"] else self.txn["new"]
-            publish_tree(self.tree, self.binding, self.initial, other)
+            publish_tree(self.tree, self.binding, self.initial, other, keys=self.keys,
+                         undo=self.txn.get("migration") and self.txn["state"] == "returning")
             config = dict(self.doc["Config"], HostConfig=self.doc["HostConfig"])
             config.pop("MacAddress", None)
             self.engine.start_gate(self.cid, self.name, config, self.doc["Image"])
         generation = pipeline.until(lambda: self.process("GATE_WAITING"), 15, "gate")
+        if self.txn.get("migration"):
+            present = self.txn["state"] != "returning"
+            require(all((self.tree / key).exists() == present for key in DIRECT), "binding_missing")
         result = self.verify()
         self.closed(self.sup)
         require(generation == self.process("GATE_WAITING"))
@@ -273,12 +332,18 @@ class Cohort(pipeline.Cutover):
         return dict(result, workersStopped=True)
 
     def start(self):
+        state = self.engine.inspect(self.cid)["State"]
+        if not state["Running"]:
+            require(state["Status"] == "exited" and state["Pid"] == 0, "process_drift")
+            return {"retireGate": True}
         require(self.verify()["configurationDigest"] == self.frame["databaseConfigurationDigest"])
         gate = self.site.state / (self.txn["id"] + "-" + str(self.frame["generation"] - 1) + "-stage")
         staged = read(gate / self.binding["manifestSha256"])
         if read(self.sup["statusPath"])["state"] != "ACTIVE":
             self.closed(self.sup)
-            require(self.process("GATE_WAITING") == staged, "gate_drift")
+            if self.process("GATE_WAITING") != staged:
+                return {"retireGate": True}
+            self.fresh_book("start")
             proposal = self.books.call("start", self.version)
             require(proposal["observation"]["authorization"]["sequence"] == self.version)
             self.apply_book("start", self.version, proposal, drain.digest(self.frame))
@@ -287,11 +352,15 @@ class Cohort(pipeline.Cutover):
             generation = self.process("APPLICATION_RUNNING")
         except pipeline.Held:
             generation = self.process("GATE_WAITING")
-            require(generation == staged, "gate_drift")
+            if generation != staged:
+                return {"retireGate": True}
             self.guard()
+            if (self.path / "signal.claim").exists() or any(self.path.glob("*/signal.claim")):
+                return {"retireGate": True}
             with pipeline.verified(self.sup, self.profile, self.cid, self.version) as deadline:
                 semantic.signal_once(self.engine, self.log, self.cid, self.profile, generation, deadline)
-        require(generation == staged, "gate_drift")
+        if generation != staged:
+            return {"retireGate": True}
         pipeline.until(lambda: self.ready(self.cid, self.profile, generation), 120, "readiness")
         self.guard()
         return dict(started=True)

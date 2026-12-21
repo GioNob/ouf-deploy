@@ -403,7 +403,8 @@ def test_release_delivers_profile_units_and_timer(tmp_path, monkeypatch):
         return staged
     books.activate_weekly(files, inst.ROOT)
     assert settings["scheduleFile"] == str(tmp_path / "state/ontopia/schedule.json")
-    assert calls == [["daemon-reload"], ["enable", "--now", books.WATCH], ["is-active", "--quiet", books.WATCH]]
+    assert calls == [["daemon-reload"], ["enable", "--now", books.WATCH], ["is-active", "--quiet", books.WATCH],
+                     ["start", "--no-block", "ouf-ontopia-recovery.service"]]
     (tmp_path / "lib").mkdir()
     (tmp_path / "lib/ontopia-weekly.json").write_bytes(files[tmp_path / "lib/ontopia-weekly.json"][0])
     binding = dict(snapshotDirectory="/snapshots/old", manifestSha256="a"*64)
@@ -432,3 +433,136 @@ def test_release_delivers_profile_units_and_timer(tmp_path, monkeypatch):
     Path(cfg["profile"]).write_bytes(b"updated")
     w.installed_config(tmp_path, policy, tmp_path)
     assert Path(cfg["profile"]).read_bytes() == b"updated"
+
+@pytest.mark.parametrize("phase", "detected prepared drained stopped installed started verified confirmed returning restored".split())
+def test_interrupt_each_state(site, monkeypatch, phase):
+    write = w.atomic
+    def interrupt(path, data, **kw):
+        write(path, data, **kw)
+        if path == site.pending and w.parse(data).get("state") == phase:
+            raise SystemExit()
+    monkeypatch.setattr(w, "atomic", interrupt)
+    call = site.call
+    def fail(op, payload=None):
+        if op == "stage" and w.parse(site.profile.read_bytes())["ontopia"] == site.new:
+            raise OSError()
+        return call(op, payload)
+    if phase in ("returning", "restored"):
+        site.call = fail
+    with pytest.raises(SystemExit):
+        site.update()
+    monkeypatch.setattr(w, "atomic", write)
+    site.call = call
+    site.recover()
+    assert not site.pending.exists() and site.row["state"] == "ACTIVE"
+    assert w.parse(site.profile.read_bytes())["ontopia"] == (site.new if phase in ("verified","confirmed") else site.old)
+
+
+def test_queue_per_term(site, monkeypatch):
+    row = dict(source="rules", id="r", release="old", uris=["urn:a"])
+    monkeypatch.setattr(w, "impact", lambda *args: dict(changes=[dict(uri="urn:a", change="removed")],
+        thsReview=[row,dict(row,id="s")]))
+    site.update("test")
+    item, = site.state.glob("ths/*.json")
+    assert w.parse(item.read_bytes())["references"] == [dict(row,id=i,uris=["urn:a"]) for i in ("r","s")]
+    assert w.parse(item.read_bytes())["status"] == "pending"
+
+
+def test_bootstrap_once(site, monkeypatch):
+    import ontopia_site as a
+    from types import SimpleNamespace
+    site.cfg.update(initialBinding=site.old, socket="sock", containerName="sem")
+    doc = dict(Id="cid", Config=dict(Env=[k+"="+v for k,v in zip(a.MIRROR_KEYS, ("true", *a.values(site.old)))]))
+    monkeypatch.setattr(a.semantic, "Engine", lambda _: SimpleNamespace(inspect=lambda name: doc))
+    monkeypatch.setattr(a, "snapshot_mount", lambda *args: None)
+    monkeypatch.setattr(a, "tree_for", lambda *args: site.state)
+    monkeypatch.setattr(a, "row_bytes", lambda p,*args,**kw: p.read_bytes())
+    monkeypatch.setattr(a.os, "fchmod", lambda *args: None, raising=False)
+    call = site.call
+    def stage(op, payload=None):
+        if op == "stage":
+            a.publish_tree(site.state, site.old, site.old, site.old, keys=a.DIRECT)
+        return call(op, payload)
+    site.call = stage
+    site.bootstrap()
+    site.bootstrap()
+    assert site.events == ["probe","DRAINED","stop","stage","ACTIVE","start","probe"]
+    assert site.row["generation"] == 8
+
+
+def test_recovery_replaces_consumed_gate(site):
+    call = site.call
+    def fail(op, payload=None):
+        if op == "stage" and w.parse(site.profile.read_bytes())["ontopia"] == site.new:
+            raise OSError()
+        if op == "start" and site.row["generation"] == 8:
+            return dict(retireGate=True)
+        return call(op, payload)
+    site.call = fail
+    with pytest.raises(OSError):
+        site.update()
+    assert site.row["generation"] == 9 and not site.pending.exists()
+
+
+def test_bootstrap_crash_while_undoing(site):
+    raw = site.profile.read_bytes()
+    call, activate = site.call, site.activate
+    def failure(op, payload=None):
+        if op == "probe":
+            raise OSError()
+        return call(op, payload)
+    def interrupt(proof, digest, decision):
+        if proof["generation"] == 8:
+            raise SystemExit()
+        activate(proof, digest, decision)
+    site.call, site.activate = failure, interrupt
+    with pytest.raises(SystemExit):
+        site.install("migration", raw, raw, site.old, site.old, site.frame(), "1"*64, "1"*64, True)
+    site.call, site.activate = call, activate
+    site.recover()
+    assert site.row["generation"] == 9
+    assert (site.state/"migration.returned").exists()
+
+
+def test_partial_queue_recovery(site, monkeypatch):
+    uris = ["urn:a", "urn:b"]
+    refs = [dict(source="rules", id="r", release="old", uris=uris)]
+    changes = [dict(uri=u, change="changed") for u in uris]
+    monkeypatch.setattr(w, "impact", lambda *args: dict(changes=changes, thsReview=refs))
+    write = w.atomic
+    def interrupt(path, data, **kw):
+        write(path, data, **kw)
+        if path.parent.name == "ths":
+            raise SystemExit()
+    monkeypatch.setattr(w, "atomic", interrupt)
+    with pytest.raises(SystemExit):
+        site.update()
+    first, = site.state.glob("ths/*.json")
+    before = first.stat().st_mtime_ns
+    monkeypatch.setattr(w, "atomic", write)
+    site.recover()
+    assert first.stat().st_mtime_ns == before
+    assert sorted(w.parse(p.read_bytes())["uri"] for p in site.state.glob("ths/*.json")) == uris
+    assert site.events.count("stop") == 1
+
+
+def test_verified_rechecks_after_interruption(site, monkeypatch):
+    write = w.atomic
+    def interrupt(path, data, **kw):
+        write(path, data, **kw)
+        if path == site.pending and w.parse(data)["state"] == "verified":
+            raise SystemExit()
+    monkeypatch.setattr(w, "atomic", interrupt)
+    with pytest.raises(SystemExit):
+        site.update()
+    monkeypatch.setattr(w, "atomic", write)
+    call = site.call
+    def unavailable(op, payload=None):
+        if op == "probe" and site.row["generation"] == 8:
+            raise OSError()
+        return call(op, payload)
+    site.call = unavailable
+    site.recover()
+    assert site.row["generation"] == 9
+    assert w.parse(site.profile.read_bytes())["ontopia"] == site.old
+    assert not list(site.state.glob("*.installed"))

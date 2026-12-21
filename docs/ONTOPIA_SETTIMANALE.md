@@ -69,12 +69,33 @@ R3 firma anche l'ambiente Docker. Per una nuova attivazione B con
 `SPRING_CONFIG_IMPORT=configtree:/.../`, `row_environment` emette riferimenti
 Spring alle due chiavi riservate `oufweeklydirectory` e `oufweeklypin`,
 con i valori iniziali del profilo come default. La proiezione è soggetta
-ai normali hash di qualifica e alla firma della release. Un CID già firmato
-con i due valori letterali richiede una nuova attivazione qualificata.
-Il timer non può riscrivere quella firma. Il solo aggiornamento dei file
-A2 su quel CID si ferma prima di BEGIN. Serve un configtree dedicato alle
-proprietà di Semantic, scrivibile da root sul nodo e in sola lettura per
-Semantic, separato dalle copie del mirror.
+ai normali hash di qualifica e alla firma della release. Dopo aver abilitato il timer, A2 accoda il servizio di
+recupero senza attendere il rilascio del lock. Il primo giro, prima della
+cadenza e senza dipendere da GitHub, verifica il processo e il frame.
+Se il CID usa i valori letterali esatti della firma, il servizio installa
+nel configtree le due proprietà Spring
+`ouf.semantic.providers.ontopia-mirror.snapshot-directory` e
+`ouf.semantic.providers.ontopia-mirror.manifest-sha256`. Queste prevalgono
+sui default di application.yml che leggono le variabili letterali.
+CID, ambiente firmato, copia e digest iniziale restano invariati.
+Si usa lo stesso ciclo D-141, con una nuova generazione. Il ritorno
+rimuove le due proprietà. Dopo il controllo del gate e la prova applicativa
+`binding.json` chiude la prima attivazione. Se manca dopo un arresto,
+si rileggono entrambe le proprietà e si verifica il processo prima di
+registrare il completamento. Serve il configtree importato in sola lettura
+da Semantic e scrivibile da root sul nodo, separato dalle copie del mirror.
+
+Il GET `/api/semantic/v1/discovery-requests/providers` usa lo stesso
+IP e porta della readiness A2 e il lettore di token privati dell'esecutore.
+Il binding locale previsto è `/opt/ouf-a2/semantic-discovery.token`, bearer
+root-only con grant `ouf.semantic.discovery`. A2 non emette credenziali.
+In assenza della credenziale la verifica iniziale fallisce prima di BEGIN.
+La risposta deve essere HTTP 200 con un solo ONTOPIA_MIRROR abilitato.
+L'API attuale non restituisce il pin. Si confrontano il manifesto,
+i materiali del processo, il digest del calcolatore e quello ACTIVE,
+ricontrollando la generazione del processo dopo il GET. Un eventuale
+manifestSha256 nella risposta deve coincidere. Restano da qualificare
+sul sito la credenziale, il trasporto e la precedenza Spring.
 
 Il piano calcola D-144 con i due valori candidati nell'ambiente del solo
 calcolatore isolato. Si usa il jar della release T2 selezionata dalla testa
@@ -114,10 +135,37 @@ risposta incoerente interrompono il cambio.
 
 La prova privata `<id>.impact.json` confronta URI e tipo, ignora i soli
 campi di provenienza del file e include nel vocabolario le modifiche ai
-concetti. Il consumatore THS del sito legge `thsReview` solo alla comparsa
-di `<id>.installed`, deduplicando per id. Nessuna riscrittura di pubblicazioni,
-regole, deleghe o valori irrisolti. I file `.returned` identificano i tentativi
-annullati. Proteggere anche le copie integrali `.old` e `.new` del profilo.
+concetti. Le pubblicazioni restano legate alla release adottata.
+
+### Journal e recupero
+
+`pending.json` conserva identificativo, stato e piano prima degli effetti.
+La tabella TRANSITIONS in ontopia_weekly.py ammette il percorso
+detected → prepared → drained → stopped → installed → started → verified →
+confirmed. Fino a verified incluso si può passare a returning → restored.
+Prima del drain si controlla il profilo. Dopo BEGIN si rileggono stato,
+generazione, decisione e digest. A coorte chiusa si osservano CID e PID.
+Un piano R3 fresco può avere un nuovo journal solo dopo aver osservato
+che manca l'effetto. I claim precedenti restano conservati. Con un claim
+di segnale e processo già applicativo si verifica la readiness. Con gate
+ancora in attesa si registra una decisione di ritiro, si svuota di nuovo
+e si prepara un altro PID. Un gate consumato non riceve un secondo segnale.
+Alla ripresa da verified si ripete la prova applicativa prima della conferma.
+Gli esiti sono `<id>.returned` e `<id>.installed`. Proteggere anche
+le copie integrali `.old` e `.new` del profilo.
+
+### Coda locale THS per D-163
+
+Solo dopo confirmed il produttore crea `state/ontopia/ths/<key>.json`.
+La chiave è SHA-256 del JSON compatto ASCII di [installation, uri].
+Ogni voce contiene key, installation (id del controllo), uri, previous
+e manifest (pin SHA-256), changes (tipo, URI e variazione), references
+(elenco di source, id, release, uris limitato al termine) e status
+`pending`. Il produttore conserva le voci esistenti e completa quelle
+mancanti dopo un arresto. Il consumatore D-163 dovrà deduplicare per key,
+conservare la ricevuta di presa in carico prima di cambiare stato e
+mantenere la chiave durante il recupero. Nessuna voce è marcata consegnata
+dal produttore. Nessuna modifica delle regole o delle pubblicazioni.
 
 D-141 usa status, command e same_drain di semantic_discovery_drain con
 psql in modalità ON_ERROR_STOP. Prima attende fino a maxSeconds che

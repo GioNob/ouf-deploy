@@ -1124,5 +1124,6 @@ def activate_weekly(files, root):
     import subprocess
     if SYSTEMD / WATCH in files:
         (root / "state/ontopia").mkdir(mode=0o700, exist_ok=True)
-        for args in (("daemon-reload",), ("enable", "--now", WATCH), ("is-active", "--quiet", WATCH)):
+        for args in (("daemon-reload",), ("enable", "--now", WATCH), ("is-active", "--quiet", WATCH),
+                     ("start", "--no-block", "ouf-ontopia-recovery.service")):
             subprocess.run(["/usr/bin/systemctl", *args], check=True, timeout=60)

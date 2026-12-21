@@ -213,6 +213,20 @@ def impact(before, after, usage):
     return dict(changes=changes, thsReview=review)
 
 
+TRANSITIONS = {
+    "detected": {"prepared", "returning"},
+    "prepared": {"drained", "returning"},
+    "drained": {"stopped", "returning"},
+    "stopped": {"installed", "returning"},
+    "installed": {"started", "returning"},
+    "started": {"verified", "returning"},
+    "verified": {"confirmed", "returning"},
+    "confirmed": set(),
+    "returning": {"restored"},
+    "restored": set(),
+}
+
+
 class Site:
     def __init__(self, cfg):
         import semantic_discovery_drain
@@ -328,11 +342,43 @@ END $quiet$;
                 and result["configurationDigest"] == digest, "discovery")
         self.active(generation, digest)
 
+    def move(self, txn, state):
+        require(state in TRANSITIONS[txn["state"]], "transition")
+        txn["state"] = state
+        atomic(self.pending, encode(txn))
+
+    def confirm(self, txn):
+        if txn["state"] == "verified":
+            self.move(txn, "confirmed")
+        # Confirmation is durable before any queue row becomes visible.
+        if not txn.get("migration"):
+            report = parse((self.state / (txn["id"] + ".impact.json")).read_bytes())
+            terms = {}
+            for ref in report["thsReview"]:
+                for uri in ref["uris"]:
+                    terms.setdefault(uri, []).append(dict(ref, uris=[uri]))
+            queue = self.state / "ths"
+            queue.mkdir(mode=0o700, exist_ok=True)
+            sync_dir(self.state)
+            changes = {}
+            for change in report["changes"]:
+                changes.setdefault(change["uri"], []).append(change)
+            for uri, refs in terms.items():
+                key = sha(encode([txn["id"], uri]))
+                path = queue / (key + ".json")
+                if not path.exists():
+                    atomic(path, encode(dict(key=key, installation=txn["id"], uri=uri,
+                        previous=report["old"], manifest=report["new"],
+                        references=refs, changes=changes[uri], status="pending")))
+        self.finish(txn, "installed")
+
     def replace(self, txn, proof, reverse):
         self.phase = "stop"
         binding = txn["old" if reverse else "new"]
         digest = txn["source" if reverse else "target"]
         require(self.call("stop") == {"workersStopped": True}, "stop")
+        if not reverse:
+            self.move(txn, "stopped")
         current = self.profile.read_bytes()
         require(sha(current) in (txn["original"], txn["candidate"]), "profile_drift")
         raw = (self.state / (txn["id"] + (".old" if reverse else ".new"))).read_bytes()
@@ -341,38 +387,105 @@ END $quiet$;
         atomic(self.profile, raw)
         require(self.call("stage") == dict(workersStopped=True, configurationDigest=digest,
                                            manifestSha256=binding["manifestSha256"]), "stage")
+        if not reverse:
+            self.move(txn, "installed")
+        elif txn.get("migration"):
+            txn["undoStaged"] = True
+            atomic(self.pending, encode(txn))
         self.phase = "activate"
-        self.activate(proof, digest, sha(encode([txn["id"], reverse, "activate"])))
+        self.activate(proof, digest, sha(encode([txn["id"], reverse, proof["generation"], "activate"])))
         self.phase = "start"
         require(self.call("start") == {"started": True}, "start")
+        if not reverse:
+            self.move(txn, "started")
         self.phase = "probe"
         retry(lambda: self.probe(binding, proof["generation"] + 1, digest))
 
     def recover(self):
         txn = parse(self.pending.read_bytes())
         self.oid = txn.get("databaseOid", self.oid)
+        state = txn.setdefault("state", "prepared")
+        if state == "confirmed":
+            return self.confirm(txn)
+        if state == "verified":
+            require(sha(self.profile.read_bytes()) == txn["candidate"], "profile_drift")
+            try:
+                retry(lambda: self.probe(txn["new"], txn["generation"] + 1, txn["target"]))
+            except (OSError, subprocess.SubprocessError, ValueError) as error:
+                self.phase = "probe"
+                incident(self, error)
+            else:
+                return self.confirm(txn)
+        if state == "restored":
+            return self.finish(txn, "returned")
+        if state != "returning":
+            self.move(txn, "returning")
+        if "generation" not in txn:
+            # Detection and offline preparation cannot touch the live cohort.
+            require(sha(self.profile.read_bytes()) == txn["original"], "profile_drift")
+            self.move(txn, "restored")
+            return self.finish(txn, "returned")
         row = self.frame()
         n = row["generation"] - txn["generation"]
-        digest = row["databaseConfigurationDigest"]
-        # A failed stage can also reactivate the source directly at g+1.
-        original = digest == txn["source"]
-        require((original and n in (0, 1, 2)) or
-                (n == 1 and digest == txn["target"]), "unrelated_frame")
-        ref = txn["returnDecision" if n == 1 else "decision"]
-        if row["state"] == "ACTIVE" and original:
+        original = row["databaseConfigurationDigest"] == txn["source"]
+        retirement = txn.get("retire", {})
+        retiring = retirement.get("generation") == row["generation"]
+        require((original and (n in (0, 1, 2) or retiring or
+                 retirement.get("generation") == row["generation"] - 1)) or
+                (n == 1 and row["databaseConfigurationDigest"] == txn["target"]), "unrelated_frame")
+        # The bootstrap has the same digest on both sides. A failed
+        # post-activation check must remove the two leaves under a new drain.
+        undo = txn.get("migration") and n == 1 and (row["state"] == "DRAINED" or not txn.get("undoStaged"))
+        if row["state"] == "ACTIVE" and original and not retiring and not undo:
             require(sha(self.profile.read_bytes()) == txn["original"])
             if n:
-                require(self.call("start") == {"started": True})
-                self.probe(txn["old"], row["generation"], txn["source"])
-        else:
-            require(n == 0 or not original)
+                result = self.call("start")
+                if result == {"retireGate": True}:
+                    retirement = txn["retire"] = dict(generation=row["generation"],
+                        decision=sha(encode([txn["id"], "retire", row["generation"]])))
+                    atomic(self.pending, encode(txn))
+                    retiring = True
+                else:
+                    require(result == {"started": True})
+                    self.probe(txn["old"], row["generation"], txn["source"])
+        if retiring or undo or row["state"] != "ACTIVE" or not original:
+            require(retiring or undo or n == 0 or not original)
+            ref = retirement["decision"] if retiring else txn["returnDecision" if n else "decision"]
             proof = self.freeze(row, ref) if row["state"] == "ACTIVE" else self.frozen(row, ref)
             self.replace(txn, proof, True)
+        self.move(txn, "restored")
         self.finish(txn, "returned")
 
     def finish(self, txn, outcome):
         os.replace(self.pending, self.state / (txn["id"] + "." + outcome))
         sync_dir(self.state)
+
+    def bootstrap(self):
+        from ontopia_site import DIRECT, literal, snapshot_mount, tree_for, semantic, check_tree
+        marker = self.state / "binding.json"
+        if marker.exists():
+            return
+        self.initialize_profile()
+        self.phase = "binding"
+        doc = semantic.Engine(self.cfg["socket"]).inspect(self.cfg["containerName"])
+        snapshot_mount(self.cfg, doc)
+        initial = self.cfg["initialBinding"]
+        tree = tree_for(doc, initial)
+        raw = self.profile.read_bytes()
+        binding = parse(raw)["ontopia"]
+        row = self.frame()
+        digest = row["databaseConfigurationDigest"]
+        self.preflight()
+        self.probe(binding, row["generation"], digest)
+        if literal(doc, initial):
+            check_tree(tree, binding, initial, keys=DIRECT)
+            if not all((tree / key).exists() for key in DIRECT):
+                require(binding == initial and not any((tree / key).exists() for key in DIRECT),
+                        "partial_binding")
+                self.install(uuid.uuid4().hex, raw, raw, binding, binding, row, digest, digest, True)
+                check_tree(tree, binding, initial, keys=DIRECT)
+                require(all((tree / key).exists() for key in DIRECT), "binding_missing")
+        atomic(marker, encode(dict(cid=doc["Id"], binding=binding)))
 
     def update(self, token=None):
         self.phase = "detect"
@@ -385,6 +498,16 @@ END $quiet$;
         commit = retry(lambda: latest(self.cfg["repository"]))
         if installed == commit:
             return "unchanged"
+        token = token or uuid.uuid4().hex
+        atomic(self.pending, encode(dict(state="detected", id=token, commit=commit, original=sha(raw))))
+        try:
+            return self.prepare_update(token, raw, old, directory, installed, commit)
+        except Exception:
+            if self.pending.exists() and parse(self.pending.read_bytes())["state"] == "detected":
+                self.recover()
+            raise
+
+    def prepare_update(self, token, raw, old, directory, installed, commit):
         self.phase = "preflight"
         self.preflight()
         self.phase = "verify_source"
@@ -395,28 +518,35 @@ END $quiet$;
         self.phase = "impact"
         report = impact(terms(directory), terms(local_snapshot(self.cfg, new)),
                         retry(lambda: self.call("usage")))
-        token = token or uuid.uuid4().hex
         atomic(self.state / (token + ".impact.json"), encode(dict(report, before=installed, after=commit,
                                                                  old=old["manifestSha256"], new=new["manifestSha256"])))
         self.phase = "plan"
-        candidate = encode(dict(profile, ontopia=new))
+        candidate = encode(dict(parse(raw), ontopia=new))
         target = retry(lambda: self.call("calculate", new))["configurationDigest"]
         row = retry(self.frame)
         source = row["databaseConfigurationDigest"]
         require(row["state"] == "ACTIVE" and evidence_digest(target) and source != target, "plan")
         retry(lambda: self.probe(old, row["generation"], source))
-        txn = dict(id=token, databaseOid=self.oid, old=old, new=new, source=source, target=target, generation=row["generation"],
+        return self.install(token, raw, candidate, old, new, row, source, target)
+
+    def install(self, token, raw, candidate, old, new, row, source, target, migration=False):
+        txn = dict(state="detected", migration=migration, id=token, databaseOid=self.oid,
+                   old=old, new=new, source=source, target=target, generation=row["generation"],
                    original=sha(raw), candidate=sha(candidate), decision=sha(encode([token, "begin"])),
                    returnDecision=sha(encode([token, "return"])))
+        if migration:
+            atomic(self.pending, encode(txn))
         atomic(self.state / (token + ".old"), raw)
         atomic(self.state / (token + ".new"), candidate)
         require(self.profile.read_bytes() == raw, "profile_drift")
-        atomic(self.pending, encode(txn))
+        self.move(txn, "prepared")
         try:
             self.phase = "drain"
             proof = self.freeze(row, txn["decision"])
+            self.move(txn, "drained")
             self.replace(txn, proof, False)
-            self.finish(txn, "installed")
+            self.move(txn, "verified")
+            self.confirm(txn)
         except Exception:
             failed = self.phase
             if self.pending.exists():
@@ -466,6 +596,8 @@ def check(site):
         retry(site.recover)
         if not current.exists():  # Transaction from an earlier release.
             return "recovered"
+    if "discoveryTokenFile" in site.cfg:
+        site.bootstrap()
     if current.exists():
         proof = parse(current.read_bytes())
         installed = (state / (proof["id"] + ".installed")).exists()
@@ -515,6 +647,7 @@ def installed_config(root, policy, state):
     profile = state / "active.json"
     require(profile.exists() or not (state / "pending.json").exists(), "profile_missing")
     return dict(cfg, initialBinding=binding, profile=str(profile), stateDirectory=str(state),
+                discoveryTokenFile=str(root / "semantic-discovery.token"),
                 snapshotRoot=str(Path(binding["snapshotDirectory"]).parent),
                 containerName=policy["originalProfile"]["containerName"],
                 maxSeconds=semantic["discoveryDrain"]["maxSeconds"],

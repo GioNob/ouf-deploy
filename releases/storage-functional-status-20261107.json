@@ -13,7 +13,12 @@
     "deadlineTimer": "ouf-ontopia-recovery.timer",
     "siteAdapters": "tools/privileged_executor/ontopia_site.py",
     "siteAdaptersTests": "tests/test_ontopia_site.py",
-    "requiresSignedConfigtreeBinding": true,
+    "requiresConfigtreeMount": true,
+    "literalBindingMigration": "A2_FIRST_CHECK",
+    "journal": "state/ontopia/pending.json",
+    "thsQueue": "state/ontopia/ths",
+    "thsConsumer": "PENDING_D163",
+    "discoveryAccessVerified": false,
     "siteAdaptersVerified": false,
     "siteVerified": false
   },
