@@ -1808,3 +1808,9 @@ Nessun effetto sul VPS o sulle prove E2E.
 Rimosso il ponte Java. Il rilascio A2 integra profilo, servizi e timer
 per il recupero e le scadenze senza run. Verifica locale con Docker e
 systemd simulati. Il cambio effettivo dipende dagli adattatori del sito.
+
+## 21 dicembre 2026 - Task 175, giro 3
+
+A2 consegna i sei comandi [OntoPiA](ONTOPIA_SETTIMANALE.md) con il timer.
+Verificati localmente il passaggio del lock e la ripresa simulata di coorte,
+gate e profilo. Restano da provare SQL, configtree firmato e ciclo sul VPS.

@@ -278,6 +278,15 @@ def check_row_channel(key, value, mounts, check):
     check(False, ROW_DRIFT)
 
 
+# Stable R3 entry. The initial values remain the defaults until the first switch.
+WEEKLY_FILES = ("oufweeklydirectory", "oufweeklypin")
+
+
+def weekly_values(mirror):
+    return tuple("${" + name + ":" + mirror[key] + "}" for name, key in
+                 zip(WEEKLY_FILES, ("snapshotDirectory", "manifestSha256")))
+
+
 def row_environment(env, check, *, origin=None, mirror=None):
     """Only callers that verified the signed frame may provide origin. Image defaults never do."""
     if origin is not None:
@@ -286,7 +295,14 @@ def row_environment(env, check, *, origin=None, mirror=None):
     if mirror is not None:
         mirror_binding(mirror, check)
         changes = dict.fromkeys(ROW_KEYS, "true")
-        changes.update(zip(MIRROR_KEYS, ("true", mirror["snapshotDirectory"], mirror["manifestSha256"])))
+        values = mirror["snapshotDirectory"], mirror["manifestSha256"]
+        if origin and any(v.startswith("SPRING_CONFIG_IMPORT=") for v in env):
+            tree = channel_source(next(v.split("=", 1)[1] for v in env if v.startswith("SPRING_CONFIG_IMPORT=")),
+                                  True, origin["Mounts"], check)
+            check(not any((tree / key).exists() for key in WEEKLY_FILES)
+                  and not any(v.partition("=")[0].lower() in WEEKLY_FILES for v in env), ROW_DRIFT)
+            values = weekly_values(mirror)
+        changes.update(zip(MIRROR_KEYS, ("true", *values)))
     result = list(env)
     seen = set()
     for pos, entry in enumerate(env):

@@ -22,7 +22,7 @@ REPO = Path(__file__).resolve().parents[1]
 LIB = ("mandate", "store", "queue_inventory", "runbooks", "semantic", "ingress", "pipeline", "module_operation", "successor_image")
 LIB += ("gateway_policy", "gateway_bundle", "gateway_admin", "gateway_operation", "semantic_database", "module_receipt")
 LIB += ("semantic_dns_policy", "vertical_mock_admin", "source_api_quota", "r3_namespace_recovery")
-LIB += ("apisix_runtime_key", "semantic_t2_install_books", "semantic_discovery_drain", "ontopia_weekly")
+LIB += ("apisix_runtime_key", "semantic_t2_install_books", "semantic_discovery_drain", "ontopia_weekly", "ontopia_site")
 MODELS = ("transition_journal", "gated_creation_plan", "gated_process_observation")
 QUOTA_DB_FIELDS = {"postgresCid": "postgresCid", "socket": "socket", "user": "adminUser", "database": "database", "schema": "ownerRole"}
 
@@ -129,6 +129,9 @@ def weekly_files(cfg, files, blob):
     unit = settings["ONTOPIA_UNIT"]
     check(re.fullmatch(r"ouf-ontopia-weekly(?:-[a-z0-9-]+)?\.service", unit)
           and re.fullmatch(r"[a-zA-Z0-9_-]+", settings["ONTOPIA_RUNNER_LABEL"]), "ONTOPIA_PROFILE")
+    settings["ontopiaCommands"] = {
+        op: ["/usr/bin/python3", "-I", "-B", str(ROOT / "lib/ontopia_site.py"), op]
+        for op in ("usage", "calculate", "probe", "stop", "stage", "start")}
     files[ROOT / "lib/ontopia-weekly.json"] = (json.dumps(settings).encode(), 0o600)
     rule, mode = files[RULE]
     files[RULE] = (rule + f'{cfg["runner"]} ALL=(root) NOPASSWD: NOSETENV: /usr/bin/systemctl start {unit}\n'.encode(), mode)
@@ -289,12 +292,6 @@ def inspect(profile, *, initial=False):
     files[ROOT / "profile.json"] = (json.dumps(cfg, sort_keys=True, separators=(",", ":")).encode(), 0o600)
     files.update({ROOT / "lib" / target: (blob(source), 0o600) for target, source in library_sources()})
     if "ontopia" in cfg.get("semantic", {}):
-        commands = cfg.get("ontopiaCommands", {})
-        check(type(commands) is dict and (not commands or set(commands) == {
-            "usage", "calculate", "probe", "stop", "stage", "start"}), "ONTOPIA_COMMANDS")
-        for argv in commands.values():
-            check(type(argv) is list and argv and all(type(arg) is str for arg in argv), "ONTOPIA_COMMAND")
-            safe(Path(argv[0]))
         weekly_files(cfg, files, blob)
     renewal = ROOT / "books" / "seaweedfs-cert-renewal" / cfg["commit"]
     for directory, names in (

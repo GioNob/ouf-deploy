@@ -36,10 +36,12 @@ def encode(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
 
 
-def atomic(path, data):
+def atomic(path, data, *, mode=None):
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
         tmp.write(data)
         tmp.flush()
+        if mode is not None:
+            os.fchmod(tmp.fileno(), mode)
         os.fsync(tmp.fileno())
     os.replace(tmp.name, path)
     sync_dir(path.parent)
@@ -64,11 +66,11 @@ def retry(action):
             time.sleep(3)
 
 
-def run(argv, timeout, data=b""):
+def run(argv, timeout, data=b"", **options):
     env = dict(os.environ, GIT_TERMINAL_PROMPT="0", GIT_CONFIG_NOSYSTEM="1",
                GIT_CONFIG_GLOBAL=os.devnull, GIT_ALLOW_PROTOCOL="https")
     return subprocess.run(argv, input=data, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                          timeout=timeout, check=True, env=env).stdout
+                          timeout=timeout, check=True, env=env, **options).stdout
 
 
 def latest(url):
@@ -126,6 +128,14 @@ def verify(cfg, directory, pin):
     return doc["commit"]
 
 
+def local_snapshot(cfg, binding):
+    directory = Path(binding["snapshotDirectory"])
+    if "containerRoot" in cfg:
+        require(str(directory.parent) == cfg["containerRoot"], "snapshot_root")
+        return Path(cfg["snapshotRoot"]) / directory.name
+    return directory
+
+
 def prepare(cfg, commit):
     root = Path(cfg["snapshotRoot"])
     target = root / (commit + "-" + uuid.uuid4().hex)
@@ -159,7 +169,7 @@ def prepare(cfg, commit):
         target.chmod(0o550)
     sync_dir(target)
     sync_dir(root)
-    return {"snapshotDirectory": str(target), "manifestSha256": pin}
+    return {"snapshotDirectory": str(Path(cfg.get("containerRoot", root)) / target.name), "manifestSha256": pin}
 
 
 def terms(directory):
@@ -220,6 +230,8 @@ class Site:
             argv = self.cfg["commands"].get(operation)
             require(isinstance(argv, list) and argv and all(isinstance(s, str) for s in argv)
                     and Path(argv[0]).is_absolute() and os.access(argv[0], os.X_OK), "site_adapter")
+            if "lockFd" in self.cfg:
+                require(len(argv) == 5 and Path(argv[3]).is_file() and argv[4] == operation, "site_adapter")
         require(not self.profile.is_symlink() and self.profile.stat().st_nlink == 1, "profile_link")
         require(all(type(self.cfg[k]) is int and self.cfg[k] > 0 for k in
                     ("buildSeconds", "operationSeconds", "downloadSeconds", "maxSeconds")), "timeouts")
@@ -227,6 +239,17 @@ class Site:
     def call(self, operation, payload=None):
         argv = self.cfg["commands"].get(operation)
         require(isinstance(argv, list) and Path(argv[0]).is_absolute())
+        if "lockFd" in self.cfg:
+            fd = self.cfg["lockFd"]
+            try:
+                return parse(run([*argv, str(fd)], self.cfg["buildSeconds"], encode(payload), pass_fds=(fd,)))
+            except subprocess.TimeoutExpired:
+                if operation in ("stop", "stage", "start") and self.pending.exists():
+                    # A surviving book shares this open file description. Leave
+                    # recovery to a fresh owner after all holders have exited.
+                    print("ONTOPIA_INCIDENT " + operation + " timeout_pending", flush=True)
+                    raise SystemExit(75) from None
+                raise
         return parse(run(argv, self.cfg["operationSeconds"], encode(payload)))
 
     def sql(self, sql):
@@ -352,7 +375,7 @@ END $quiet$;
         profile = parse(raw)
         old = profile["ontopia"]
         mirror_binding(old, require)
-        directory = Path(old["snapshotDirectory"])
+        directory = local_snapshot(self.cfg, old)
         installed = manifest(directory, old["manifestSha256"])["commit"]
         commit = retry(lambda: latest(self.cfg["repository"]))
         if installed == commit:
@@ -365,7 +388,7 @@ END $quiet$;
         new = prepare(self.cfg, commit)
         mirror_binding(new, require)
         self.phase = "impact"
-        report = impact(terms(directory), terms(Path(new["snapshotDirectory"])),
+        report = impact(terms(directory), terms(local_snapshot(self.cfg, new)),
                         retry(lambda: self.call("usage")))
         token = uuid.uuid4().hex
         atomic(self.state / (token + ".impact.json"), encode(dict(report, before=installed, after=commit,
@@ -436,7 +459,7 @@ def installed_config(root, policy, state):
                 containerName=policy["originalProfile"]["containerName"],
                 maxSeconds=semantic["discoveryDrain"]["maxSeconds"],
                 socket=policy["socket"], semanticDatabase=policy["semanticDatabase"],
-                commands=policy.get("ontopiaCommands", {}))
+                commands=cfg.get("ontopiaCommands", {}))
 
 
 def main(config, recovery_only=False):
@@ -456,11 +479,14 @@ def main(config, recovery_only=False):
         if recovery_only and not (state / "pending.json").exists():
             return "idle"
         site = Site(installed_config(root, parse(Path(config).read_bytes()), state))
+        site.cfg["lockFd"] = lock.fileno()
         try:
             if site.pending.exists():
                 site.phase = "recover"
                 retry(site.recover)
                 return "recovered"
+            from ontopia_site import snapshot_mount
+            snapshot_mount(site.cfg)
             outcome = site.update()
             if outcome in ("installed", "unchanged"):
                 atomic(state / "success.json", encode(int(now.timestamp())))

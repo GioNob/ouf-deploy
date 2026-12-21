@@ -7,6 +7,9 @@
     "installationProfile": "profiles/ontopia-weekly.json",
     "installer": "scripts/install-ouf-a2.py",
     "deadlineTimer": "ouf-ontopia-recovery.timer",
+    "siteAdapters": "tools/privileged_executor/ontopia_site.py",
+    "siteAdaptersTests": "tests/test_ontopia_site.py",
+    "requiresSignedConfigtreeBinding": true,
     "siteAdaptersVerified": false,
     "siteVerified": false
   },

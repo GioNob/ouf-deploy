@@ -1,0 +1,329 @@
+"""Private A2 subprocess. All operations inherit the weekly service's flock."""
+import os
+from pathlib import Path
+import sys
+
+HERE = Path(__file__).resolve().parent
+sys.path[:0] = [str(HERE), str(HERE.parent / "semantic_provider_r3")]
+import ontopia_weekly as w
+import pipeline
+import runbooks
+import semantic
+import semantic_discovery_drain as drain
+from semantic_t2_install_books import (MIRROR_KEYS, WEEKLY_FILES, channel_source,
+                                       mirror_binding, row_bytes, weekly_values)
+from store import Journal, read, save
+from ontopia_weekly import require
+
+
+# One MVCC snapshot. Only the reference columns of the published revisions and
+# the D-158 candidate are projected. Never expand a map of source values.
+USAGE = """
+BEGIN READ ONLY;
+WITH published AS (
+ SELECT m.semantic_id AS id, m.publication_set_id AS release, m.revision_id,
+        r.definition_json AS definition
+ FROM ouf_sem.semantic_publication_set s
+ JOIN ouf_sem.semantic_publication_member m USING (publication_set_id)
+ JOIN ouf_sem.artifact_revision r USING (revision_id)
+ WHERE s.status='PUBLISHED'
+), publications AS (
+ SELECT id, release, ARRAY(
+   SELECT DISTINCT uri FROM (
+     SELECT p.id AS uri
+     UNION ALL SELECT o.canonical_uri FROM ouf_sem.revision_adoption a
+       JOIN ouf_sem.immutable_semantic_snapshot s USING (snapshot_id)
+       JOIN ouf_sem.external_semantic_origin o USING (origin_id)
+       WHERE a.revision_id=p.revision_id
+     UNION ALL SELECT target_semantic_id FROM ouf_sem.semantic_dependency WHERE source_revision_id=p.revision_id
+     UNION ALL SELECT regexp_replace(p.definition->>'targetVocabulary', '@[0-9a-fA-F-]{36}$', '')
+     UNION ALL SELECT v #>> '{}' FROM jsonb_path_query(p.definition,
+       'strict $.** ? (@.type() == "object").keyvalue() ? (@.key == "classIri" ||
+        @.key == "propertyIri" || @.key == "rangeIri" || @.key == "schemeIri" ||
+        @.key == "conceptIri" || @.key == "concept" || @.key == "vocabularyRef" ||
+        @.key == "canonicalUri").value') v
+     UNION ALL SELECT jsonb_array_elements_text(p.definition->'domainRefs')
+     UNION ALL SELECT jsonb_array_elements_text(p.definition->'rangeRefs')
+   ) refs WHERE uri ~ '^[A-Za-z][A-Za-z0-9+.-]*:[^[:space:]]+$' ORDER BY uri
+ ) AS uris FROM published p
+), candidates AS (
+ SELECT tenant_id, index_ref, candidate->'rule' AS rule
+ FROM ouf_sem.codelist_receipt WHERE candidate IS NOT NULL AND candidate <> 'null'::jsonb
+), rules AS (
+ SELECT DISTINCT rule->>'ruleId' AS id, rule->>'publicationSetId' AS release,
+   ARRAY(SELECT DISTINCT uri FROM (
+      SELECT unnest(ARRAY[rule->>'propertyIri',rule->>'rangeIri',rule->>'branchIri',
+                          rule#>>'{vocabulary,schemeIri}']) AS uri
+      UNION ALL SELECT concept->>'iri' FROM ouf_sem.codelist_page page
+      CROSS JOIN LATERAL jsonb_array_elements(page.content->'concepts') concept
+      WHERE page.tenant_id=c.tenant_id AND page.index_ref=c.index_ref
+   ) refs ORDER BY uri) AS uris
+ FROM candidates c
+)
+SELECT json_build_object('complete',true,
+ 'publications',coalesce((SELECT json_agg(p ORDER BY id,release) FROM publications p),'[]'),
+ 'rules',coalesce((SELECT json_agg(r ORDER BY id,release) FROM rules r),'[]'));
+COMMIT;
+"""
+
+
+def snapshot_mount(cfg, doc=None):
+    if doc is None:
+        doc = semantic.Engine(cfg["socket"]).inspect(cfg["containerName"])
+    root = Path(cfg.get("containerRoot", cfg["snapshotRoot"]))
+    mount, = [m for m in doc["Mounts"] if root.is_relative_to(m["Destination"])]
+    require(mount["Type"] == "bind" and mount["RW"] is False
+            and not any(root in Path(m["Destination"]).parents for m in doc["Mounts"]), "snapshot_mount")
+    local = Path(mount["Source"]) / root.relative_to(mount["Destination"])
+    require(local.is_absolute() and local.resolve(strict=True) == local and local.is_dir(), "snapshot_mount")
+    cfg.update(containerRoot=str(root), snapshotRoot=str(local))
+
+
+def tree_for(doc, initial):
+    env = dict(item.split("=", 1) for item in doc["Config"]["Env"])
+    require(tuple(env[k] for k in MIRROR_KEYS) == ("true", *weekly_values(initial)), "weekly_profile")
+    return channel_source(env["SPRING_CONFIG_IMPORT"], True, doc["Mounts"], require)
+
+
+def values(binding):
+    return binding["snapshotDirectory"], binding["manifestSha256"]
+
+
+def check_tree(tree, binding, initial, *, previous=None):
+    # During recovery either leaf can already have been replaced.
+    for i, key in enumerate(WEEKLY_FILES):
+        path = tree / key
+        actual = (row_bytes(path, require, private=False).decode() if path.exists()
+                  else values(initial)[i])
+        require(not path.is_symlink() and (actual == values(binding)[i] or
+                previous and actual == values(previous)[i]), "weekly_tree")
+
+
+def publish_tree(tree, binding, initial, previous):
+    check_tree(tree, binding, initial, previous=previous)
+    for name, value in zip(WEEKLY_FILES, values(binding)):
+        path = tree / name
+        if binding == initial:
+            path.unlink(missing_ok=True)
+        else:
+            w.atomic(path, value.encode(), mode=0o444)
+    w.sync_dir(tree)
+    check_tree(tree, binding, initial)
+
+
+def measure(policy, version, doc, candidate=None):
+    release = runbooks.semantic_t2_release(policy, version)
+    harness = Path(release["site"]["path"]).with_name(drain.HARNESS)
+    pin = policy["semantic"]["discoveryDrain"]["harnessSha256"]
+    config, mounts, image = doc["Config"], doc["Mounts"], doc["Image"]
+    require(config["Image"] == image and config["Entrypoint"] == semantic.ENTRY)
+    if candidate:
+        # Project the two resolved values without touching the live configtree.
+        changes = dict(zip(MIRROR_KEYS[1:], values(candidate)))
+        config = dict(config, Env=[k + "=" + changes[k] if k in changes else item
+                                   for item in config["Env"] for k in [item.partition("=")[0]]])
+    def checked():
+        require(w.sha(row_bytes(harness, require, private=False)) == pin, "harness")
+    checked()
+    frame = drain.material_frame(config, mounts, image, pin, pending=set())
+    stamp = drain.digest(frame)
+    result = drain.calculate(policy["socket"], image, harness, config, mounts, required=frame["activeReferences"])
+    checked()
+    root = None if candidate else Path("/proc") / str(doc["State"]["Pid"]) / "root"
+    require(drain.materials(config, mounts, image, pin, root=root, expected=stamp) == stamp, "material_drift")
+    return result
+
+
+class Cohort(pipeline.Cutover):
+    """Reuse the installed head and the same gated CID. Never issue a new claim for a lost reply."""
+    def __init__(self, policy, site):
+        self.cfg, self.site = policy, site
+        self.version = self.current_version()
+        self.sup = self.supervisor(self.version)
+        self.profile = self.sup["semanticIngress"]["profile"]
+        self.name = site.cfg["containerName"]
+        require(self.profile["containerName"] == self.name)
+        self.engine = semantic.Engine(policy["socket"], guard=self.guard)
+        self.doc = self.engine.inspect(self.name)
+        self.cid = self.doc["Id"]
+        require(self.doc["Name"] == "/" + self.name and self.doc["Image"] == self.profile["image"]
+                and self.doc["Config"]["Entrypoint"] == semantic.ENTRY)
+        snapshot_mount(site.cfg, self.doc)
+        self.initial = policy["semantic"]["ontopia"]
+        self.tree = tree_for(self.doc, self.initial)
+        local = Path(site.cfg["snapshotRoot"])
+        require(not local.is_relative_to(self.tree), "snapshot_configtree")
+        self.binding = w.parse(site.profile.read_bytes())["ontopia"]
+        mirror_binding(self.binding, require)
+        self.txn = w.parse(site.pending.read_bytes()) if site.pending.exists() else None
+        if self.txn:
+            site.oid = self.txn["databaseOid"]
+        self.frame = site.frame()
+
+    def guard(self):
+        require(self.current_version() == self.version and self.site.frame() == self.frame
+                and self.engine.inspect(self.name)["Id"] == self.cid, "site_drift")
+        return self.site.cfg["buildSeconds"] // 2
+
+    def process(self, kind):
+        return self.engine.process(self.cid, self.profile, kind)
+
+    def verify(self):
+        check_tree(self.tree, self.binding, self.initial)
+        directory = w.local_snapshot(self.site.cfg, self.binding)
+        w.verify(self.site.cfg, directory, self.binding["manifestSha256"])
+        doc = self.engine.inspect(self.cid)
+        require(doc["State"]["Running"])
+        result = measure(self.cfg, self.version, doc)
+        self.guard()
+        check_tree(self.tree, self.binding, self.initial)
+        return dict(configurationDigest=result, manifestSha256=self.binding["manifestSha256"])
+
+    def probe(self):
+        require(self.frame["state"] == "ACTIVE")
+        generation = self.process("APPLICATION_RUNNING")
+        result = self.verify()
+        require(result["configurationDigest"] == self.frame["databaseConfigurationDigest"])
+        self.ready(self.cid, self.profile, generation)
+        self.check_verified(self.sup, self.profile, self.cid, self.version)
+        return dict(result, discovery=True)
+
+    def calculate(self, candidate):
+        mirror_binding(candidate, require)
+        require(not self.txn and self.frame["state"] == "ACTIVE")
+        check_tree(self.tree, self.binding, self.initial)
+        w.manifest(w.local_snapshot(self.site.cfg, candidate), candidate["manifestSha256"])
+        generation = self.process("APPLICATION_RUNNING")
+        target = measure(self.cfg, self.version, self.doc, candidate)
+        self.guard()
+        require(generation == self.process("APPLICATION_RUNNING"))
+        return dict(configurationDigest=target)
+
+    def transition(self, op):
+        t, f = self.txn, self.frame
+        n = f["generation"] - t["generation"]
+        active = op == "start"
+        require(f["state"] == ("ACTIVE" if active else "DRAINED") and n - int(active) in (0, 1))
+        if active:
+            require((self.binding == t["old"] and f["databaseConfigurationDigest"] == t["source"])
+                    or (n == 1 and self.binding == t["new"] and f["databaseConfigurationDigest"] == t["target"]))
+        else:
+            require(f["beginDecision"] == t["returnDecision" if n else "decision"]
+                    and f["databaseConfigurationDigest"] == t["target" if n else "source"])
+        require(self.binding in (t["old"], t["new"]))
+        self.guard()
+        identity = self.site.state / (t["id"] + ".cohort")
+        scope = dict(cid=self.cid, version=self.version, profile=self.profile,
+                     mounts=drain.digest(self.doc["Mounts"]))
+        if not identity.exists():
+            require(op == "stop" and n == 0)
+            self.process("APPLICATION_RUNNING")
+            save(identity, scope)
+        require(read(identity) == scope, "cohort_drift")
+        self.path = self.site.state / (t["id"] + "-" + str(f["generation"]) + "-" + op)
+        self.log = Journal(self.path, guard=self.guard)
+        self.books = runbooks.Books(self.cfg, self.path, guard=self.guard)
+        return getattr(self, op)()
+
+    def stop(self):
+        try:
+            self.closed(self.sup)
+        except pipeline.Held:
+            proposal = self.books.call("stop", self.version)
+            def apply():
+                if proposal["observation"]["lease"]["state"] == "QUIESCED":
+                    return runbooks.stop_quiesced(self.books, self.version, proposal)
+                return runbooks.stop(self.books, self.version, proposal,
+                                     lambda i, p: save(self.path / f"retry-{i}", p))
+            self.log.effect("stop", proposal, apply)
+            self.closed(self.sup)
+        row = self.engine.inspect(self.cid)
+        if row["State"]["Running"]:
+            try:
+                self.process("APPLICATION_RUNNING")
+            except pipeline.Held:
+                self.process("GATE_WAITING")
+            self.engine.call("POST", f"containers/{self.cid}/stop?t=30")
+        state = self.engine.inspect(self.cid)["State"]
+        require(state["Status"] == "exited" and not state["Running"] and state["Pid"] == 0)
+        self.closed(self.sup)
+        self.guard()
+        return dict(workersStopped=True)
+
+    def stage(self):
+        self.closed(self.sup)
+        if not self.doc["State"]["Running"]:
+            require(self.doc["State"]["Pid"] == 0 and self.doc["State"]["Status"] == "exited")
+            other = self.txn["old"] if self.binding == self.txn["new"] else self.txn["new"]
+            publish_tree(self.tree, self.binding, self.initial, other)
+            config = dict(self.doc["Config"], HostConfig=self.doc["HostConfig"])
+            config.pop("MacAddress", None)
+            self.engine.start_gate(self.cid, self.name, config, self.doc["Image"])
+        generation = pipeline.until(lambda: self.process("GATE_WAITING"), 15, "gate")
+        result = self.verify()
+        self.closed(self.sup)
+        require(generation == self.process("GATE_WAITING"))
+        gate = self.path / result["manifestSha256"]
+        # A return can itself be interrupted before ACTIVE. The next stop
+        # retires that PID and the same drain can acquire a fresh gate.
+        record = self.path / drain.digest(generation)
+        if not record.exists():
+            save(record, generation)
+        save(gate, generation, replace=True)
+        return dict(result, workersStopped=True)
+
+    def start(self):
+        require(self.verify()["configurationDigest"] == self.frame["databaseConfigurationDigest"])
+        gate = self.site.state / (self.txn["id"] + "-" + str(self.frame["generation"] - 1) + "-stage")
+        staged = read(gate / self.binding["manifestSha256"])
+        if read(self.sup["statusPath"])["state"] != "ACTIVE":
+            self.closed(self.sup)
+            require(self.process("GATE_WAITING") == staged, "gate_drift")
+            proposal = self.books.call("start", self.version)
+            require(proposal["observation"]["authorization"]["sequence"] == self.version)
+            self.apply_book("start", self.version, proposal, drain.digest(self.frame))
+        pipeline.until(lambda: self.check_verified(self.sup, self.profile, self.cid, self.version), 60, "ingress")
+        try:
+            generation = self.process("APPLICATION_RUNNING")
+        except pipeline.Held:
+            generation = self.process("GATE_WAITING")
+            require(generation == staged, "gate_drift")
+            self.guard()
+            with pipeline.verified(self.sup, self.profile, self.cid, self.version) as deadline:
+                semantic.signal_once(self.engine, self.log, self.cid, self.profile, generation, deadline)
+        require(generation == staged, "gate_drift")
+        pipeline.until(lambda: self.ready(self.cid, self.profile, generation), 120, "readiness")
+        self.guard()
+        return dict(started=True)
+
+
+def execute(policy, site, op, payload):
+    require((op == "calculate") == (payload is not None))
+    if op == "usage":
+        result = site.psql(USAGE)
+        w.impact({}, {}, result)
+        for rule in result["rules"]:
+            require(all(w.urlsplit(uri).scheme for uri in rule["uris"]), "rule_uri")
+        return result
+    cohort = Cohort(policy, site)
+    if op == "calculate":
+        return cohort.calculate(payload)
+    if op == "probe":
+        return cohort.probe()
+    require(op in ("stop", "stage", "start") and cohort.txn)
+    return cohort.transition(op)
+
+
+def main(op, fd):
+    import fcntl
+    root = HERE.parent
+    require(os.path.samestat(os.fstat(fd), (root / "lock").stat()), "lock")
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    policy = w.parse((root / "profile.json").read_bytes())
+    site = w.Site(w.installed_config(root, policy, root / "state/ontopia"))
+    result = execute(policy, site, op, w.parse(sys.stdin.buffer.read()))
+    sys.stdout.buffer.write(w.encode(result))
+
+
+if __name__ == "__main__":
+    main(sys.argv[1], int(sys.argv[2]))

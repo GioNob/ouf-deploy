@@ -298,6 +298,10 @@ def test_release_delivers_profile_units_and_timer(tmp_path, monkeypatch):
     inst.weekly_files({"runner": "runner"}, files, lambda name: (root / name).read_bytes())
     settings = json.loads(files[tmp_path / "lib/ontopia-weekly.json"][0])
     unit = settings["ONTOPIA_UNIT"]
+    assert ("ontopia_site.py", "tools/privileged_executor/ontopia_site.py") in inst.library_sources()
+    assert settings["ontopiaCommands"] == {
+        op: ["/usr/bin/python3", "-I", "-B", str(tmp_path / "lib/ontopia_site.py"), op]
+        for op in ("usage", "calculate", "probe", "stop", "stage", "start")}
     assert settings["ONTOPIA_RUNNER_LABEL"] == "ouf-vps-test"
     assert files[inst.RULE][0].splitlines() == [
         f"runner ALL=(root) NOPASSWD: NOSETENV: /usr/bin/systemctl start {unit}".encode()]
@@ -324,6 +328,21 @@ def test_release_delivers_profile_units_and_timer(tmp_path, monkeypatch):
     cfg = w.installed_config(tmp_path, policy, tmp_path)
     assert json.loads(Path(cfg["profile"]).read_bytes()) == {"ontopia": binding}
     assert cfg["containerName"] == "semantic"
+    assert cfg["commands"] == settings["ontopiaCommands"]
+    site = w.Site(dict(cfg, lockFd=19))
+    def invoke(argv, timeout, data, **kwargs):
+        assert argv == [*site.cfg["commands"]["usage"], "19"]
+        assert kwargs == {"pass_fds": (19,)} and data == b"null"
+        return b"{}"
+    monkeypatch.setattr(w, "run", invoke)
+    adapter = tmp_path / "lib/ontopia_site.py"
+    adapter.write_bytes((root / "tools/privileged_executor/ontopia_site.py").read_bytes())
+    # Exercise the installed argv with the local interpreter on Windows.
+    for argv in site.cfg["commands"].values():
+        argv[0] = sys.executable
+    site.preflight()
+    assert site.call("usage") == {}
+    monkeypatch.setattr(w, "Path", Path)
     Path(cfg["profile"]).write_bytes(b"updated")
     w.installed_config(tmp_path, policy, tmp_path)
     assert Path(cfg["profile"]).read_bytes() == b"updated"

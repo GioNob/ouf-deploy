@@ -18,16 +18,17 @@ La cadenza è martedì alle 03:17 UTC. Il dispatch resta facoltativo.
 Il servizio usa il lock A2 e ricava container, socket, database, limite
 di svuotamento e binding iniziale dal profilo privato A2. Lo stato locale
 in `/opt/ouf-a2/state/ontopia` conserva il binding attivo in `active.json`
-tra rilasci. Il cambio aggiorna solo directory e pin in questo file.
-Le versioni sono sorelle della copia iniziale. I book e i claim restano
-immutati. L'OID letto dal database Semantic viene vincolato al journal.
+tra rilasci. Il nome della directory è quello visto da Semantic. Il servizio
+risolve la directory sorella sul nodo tramite il bind in sola lettura
+del padre. L'OID del database viene vincolato al journal.
 
-### Contratto degli adattatori locali
+### Comandi consegnati da A2
 
-Il cambio richiede i sei comandi del sito in `ontopiaCommands` nel profilo
-A2. Questo repository non contiene una loro implementazione completa.
-Se mancano e HEAD cambia, il controllo preliminare registra
-`ONTOPIA_INCIDENT preflight site_adapter` prima dello svuotamento.
+L'installer genera i sei argv in `lib/ontopia-weekly.json` e consegna
+[`ontopia_site.py`](../tools/privileged_executor/ontopia_site.py) nella stessa
+chiusura dei moduli A2. Il servizio passa il descrittore del lock al figlio,
+che verifica l'inode e mantiene il flock. Nessun comando è richiesto al sito.
+Il controllo `site_adapter` resta prima del drain per una consegna incompleta.
 Ogni comando è un vettore argv
 senza shell. Legge JSON da stdin (`null` salvo calculate), restituisce solo
 JSON su stdout, fallisce con exit diverso da zero. Stop, stage e start
@@ -41,6 +42,39 @@ devono essere idempotenti, serializzati e riconciliare anche timeout ambigui.
 | stop | Arresto governato della coorte con verifica `{"workersStopped":true}`. |
 | stage | Prepara la coorte dietro il gate sul profilo corrente. Misura nuovamente `configurationDigest` e `manifestSha256` e attesta `workersStopped:true`. |
 | start | Rilascia il gate dopo ACTIVE e risponde `{"started":true}`. |
+
+### Vincolo della firma R3
+
+R3 firma anche l'ambiente Docker. Per una nuova attivazione B con
+`SPRING_CONFIG_IMPORT=configtree:/.../`, `row_environment` emette riferimenti
+Spring alle due chiavi riservate `oufweeklydirectory` e `oufweeklypin`,
+con i valori iniziali del profilo come default. La proiezione è soggetta
+ai normali hash di qualifica e alla firma della release. Un CID già firmato
+con i due valori letterali richiede una nuova attivazione qualificata.
+Il timer non può riscrivere quella firma. Il solo aggiornamento dei file
+A2 su quel CID si ferma prima di BEGIN. Serve un configtree dedicato alle
+proprietà di Semantic, scrivibile da root sul nodo e in sola lettura per
+Semantic, separato dalle copie del mirror.
+
+Il piano calcola D-144 con i due valori candidati nell'ambiente del solo
+calcolatore isolato. Si usa il jar della release T2 selezionata dalla testa
+R3, verificato con `harnessSha256`. Dopo lo stop R3 e di Semantic si
+pubblicano le due chiavi con rename separati. Il journal consente il
+ritorno anche tra i due rename. Tornando alla versione iniziale si
+rimuovono solo le due chiavi gestite dopo averne controllato i contenuti.
+Lo stesso CID riparte dietro il gate. Stage misura i materiali anche
+tramite la radice del processo e controlla la ricerca sul mirror. Solo
+dopo ACTIVE, avvio R3 e verifica dell'ingresso si invia SIGUSR1 alla
+generazione osservata. Un timeout del figlio lascia il journal al timer
+con codice 75. Il recupero rilegge coorte, processo e frame senza
+riemettere claim consumati.
+
+La lettura SQL usa una sola snapshot in transazione READ ONLY. Segue
+le revisioni PUBLISHED, le dipendenze e le origini di adozione per revisione.
+Per D-158 legge `candidate.rule` nelle ricevute V41 e gli IRI dei concetti
+nelle pagine dello stesso tenant e indice. Le proposte restano distinte
+dalle pubblicazioni. Il report conserva solo gli identificatori, il
+publication set e gli URI coinvolti.
 
 ## Sequenza, prove e incidenti
 
@@ -95,10 +129,10 @@ evita di ripetere la segnalazione a ogni controllo.
 
 ## Copertura delle prove
 
-Le prove locali simulano Docker, systemd, database e adattatori. Restano
+Le prove locali eseguono gli adattatori con Docker, systemd, R3 e database simulati. Restano
 da verificare sul sito la compatibilità del binario Git con la JRE,
 i mount, V33, il cambio della coorte e la consegna THS.
 
 ```sh
-python -m pytest -q tests/test_ontopia_weekly.py tests/test_semantic_discovery_drain_materials.py
+python -m pytest -q tests/test_ontopia_weekly.py tests/test_ontopia_site.py tests/test_semantic_discovery_drain_materials.py
 ```

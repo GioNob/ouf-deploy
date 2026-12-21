@@ -1,9 +1,10 @@
 # Stato corrente OUF
 
-21 dicembre 2026 - Task 175, giro 2. [OntoPiA](ONTOPIA_SETTIMANALE.md)
-entra nel rilascio A2 con verifica dal jar Semantic e sorveglianza locale
-delle scadenze. Restano da qualificare gli adattatori della coorte e THS.
-Solo prove locali, nessun rilascio sul sito attestato.
+21 dicembre 2026 - Task 175, giro 3. Il rilascio A2 consegna i sei
+[comandi OntoPiA](ONTOPIA_SETTIMANALE.md). Prove locali di ripresa e di
+installazione simulata. Da verificare sul sito la release B con configtree,
+il cambio reale V33/R3, la lettura V41 e la consegna THS. Per un ambiente
+Docker già firmato con pin letterale occorre una nuova attivazione B.
 
 15 dicembre 2026 · Task 94-c. L'[impronta v5 di D-144](design/SEMANTIC_ROW_MODEL_SWITCHES.md#materiali-e-credenziali-runtime-task-94)
 conserva i byte della configurazione e verifica le credenziali opache
