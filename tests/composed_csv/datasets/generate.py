@@ -51,7 +51,7 @@ def oracle(domain, rows, layout, edge):
     expected = dict(grain=GRAINS[domain], logical={name: fields[i] for i, name in layout},
                     keys=[key, key], records=[dict(zip(fields, row)) for row in rows])
     if domain == "A":
-        expected.update(keys=[key if edge else ["denominazione", "comune"], key],
+        expected.update(keys=[key if edge else ["denominazione", "ordine"], key],
                         types={"cap": "string"}, dependencies={"indirizzo": ["comune"]})
     elif domain == "B":
         expected.update(types={"posti_letto": "integer", "data_apertura": "date"},
@@ -71,9 +71,9 @@ def choices(domain, edge, layout):
                 "reason": "Il codice distingue la sede nel lotto."}
         if domain == "A":
             compound = revision == 1 and not edge
-            plan["key"] = ["denominazione", "comune"] if compound else ["codice_plesso"]
+            plan["key"] = ["denominazione", "ordine"] if compound else ["codice_plesso"]
             if compound:
-                plan["reason"] = "La denominazione si ripete in comuni diversi. La coppia distingue le sedi nel lotto."
+                plan["reason"] = "La denominazione si ripete per ordini di scuola diversi. La coppia distingue le sedi nel lotto."
             plan["fields"] = {"indirizzo": {"dependsOn": ["comune"], "reason": "La via è locale al comune."}}
         elif domain == "B":
             plan["groups"] = [
@@ -134,8 +134,10 @@ def choices(domain, edge, layout):
                                for i, name in layout if i in (2, 3, 4) and name not in plan.get("key", [])}
             if compound:
                 choice["noFit"]["codice_plesso"] = dict(action="exclude", reason="Codice interno, non pubblicato")
-            choice["noFit"]["ordine"] = dict(action="exclude", reason=(
-                "Nessuna proprietà verificata per l'ordine di scuola. Conservo il dato nel file."))
+                choice["localKey"] = "Uso l'ordine di scuola con la denominazione per distinguere i plessi, senza pubblicare l'ordine."
+            else:
+                choice["noFit"]["ordine"] = dict(action="exclude", reason=(
+                    "Nessuna proprietà verificata per l'ordine di scuola. Conservo il dato nel file."))
         yield choice
 
 

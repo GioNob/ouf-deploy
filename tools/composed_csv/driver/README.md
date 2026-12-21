@@ -17,7 +17,7 @@ Scegliere seed e directory nuova dopo il congelamento dei programmi. La suite gi
 senza socket e usa un doppio in memoria che verifica anche buste, header, argomenti
 e separazione dei ruoli. Usa dati sintetici e sessioni simulate.
 
-* A identifica i plessi per denominazione e comune in R1, poi per codice in R2.
+* A identifica i plessi per denominazione e ordine di scuola in R1, poi per codice in R2.
 * B include due gruppi per tipo ed esclude il residuo. B-lotto-bom contiene
   240 righe, BOM e una colonna con un nome derivato dal seed. Il risultato atteso
   per un lettore con visibilità completa è di 160 oggetti e 80 righe escluse.

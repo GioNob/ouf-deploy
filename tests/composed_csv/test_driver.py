@@ -40,12 +40,15 @@ class DriverTests(unittest.TestCase):
         exclude = dict(tool=DECIDE, reasonCode="NO_FIT_CANDIDATE",
                        arguments=dict(expectedRevision=17, decisions=[dict(ordinal=0, action="EXCLUDE")]))
         search = dict(tool=DECIDE, arguments=dict(expectedRevision=17,
-                      decisions=[dict(ordinal=2, action="REFORMULATE")]))
-        flow.searched = {(2, text) for text in choice["search"]["comune"]}
+                      decisions=[dict(ordinal=5, action="REFORMULATE")]))
+        flow.searched = {(5, text) for text in choice["search"]["ordine"]}
         _, args = flow.choose([search, exclude])
         self.assertEqual(args["decisions"], [dict(ordinal=0, action="EXCLUDE", reason="Codice interno, non pubblicato")])
         plan = choice["csvPlan"]
-        fields = dict(plan["fields"], comune=dict(target=dict(role="LOCAL_KEY", node="record", direction="FORWARD")))
+        self.assertEqual(plan["key"], ["denominazione", "ordine"])
+        self.assertNotIn("ordine", choice["noFit"])
+        self.assertEqual(choice["noFit"]["comune"]["action"], "link")
+        fields = dict(plan["fields"], ordine=dict(target=dict(role="LOCAL_KEY", node="record", direction="FORWARD")))
         local = dict(tool=DECIDE, arguments=dict(commandKey="k", rowAction="PROPOSE", csvPlan=dict(plan, fields=fields)))
         self.assertEqual(flow.choose([search, local]), (DECIDE, local["arguments"]))
         self.assertEqual(flow.revision, 1)
