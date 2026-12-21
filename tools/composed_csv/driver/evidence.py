@@ -69,7 +69,7 @@ class Report:
             self.term_refs[item["ordinal"]] = (
                 (disposition.get("publicationRef") or {}).get("semanticId"),
                 {a.get("assessRef"): a.get("termRef") for a in disposition.get("alternatives") or []})
-        if step.get("reasonCode") in ("CSV_TERM_UNVERIFIABLE", "CSV_TERMS_REJECTED",
+        if step.get("reasonCode") in ("CSV_TERM_UNVERIFIABLE", "CSV_TERMS_REJECTED", "CSV_RECORD_PROPERTY_REQUIRED",
                                       "CSV_LINKED_PROPERTY_CHOICE", "NO_FIT_CANDIDATE"):
             entry["termAlternatives"] = []
             for opt in step.get("alternatives", []):

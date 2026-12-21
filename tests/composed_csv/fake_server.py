@@ -356,8 +356,12 @@ class StrictServer:
     def build(self, p):
         exact(p, "grain reason fields " + ("groups" if "groups" in p else "key") +
               (" answer" if self.revision == 2 else ""))
-        for spec in p["fields"].values():
-            assert spec.keys() <= {"reason", "dependsOn", "reader"} or spec.keys() == {"target"} and self.local_key
+        for name, spec in p["fields"].items():
+            if "target" in spec:
+                assert name in p["key"] and spec == dict(target=dict(node="record", role="LOCAL_KEY", direction="FORWARD"))
+                assert not self.local_key or self.local_key == name
+            else:
+                assert spec.keys() <= {"reason", "dependsOn", "reader"}
             assert spec.get("reader", "TEXT_NFC_TRIM_V1") == "TEXT_NFC_TRIM_V1"
         for group in p.get("groups", []):
             exact(group, "id action reason when" + (" scope key classIri" if group["action"] == "INCLUDE" else ""))

@@ -190,7 +190,7 @@ def selection(item):
                 alternatives=[a.get("termRef") for a in d.get("alternatives", [])])
 
 
-def search_again(report, options, items, texts, searched, refused=True):
+def search_again(report, options, items, texts, searched, refused=True, local=(), reason=None):
     """Nuova ricerca delle colonne senza proprietà, mai due volte con lo stesso testo.
 
     Il testo è quello del registro del chatbot per quella colonna, oppure quello che MCP propone già scritto.
@@ -199,25 +199,37 @@ def search_again(report, options, items, texts, searched, refused=True):
     names = {item["ordinal"]: item["name"] for item in items}
     def fresh(ordinal, text):
         return (ordinal, " ".join(text.split()).casefold()) not in searched
-    chosen, offered, missing = [], [], []
+    chosen, offered, missing, exhausted = [], [], [], []
     for args in options:
-        own = []
+        own, suggested = [], []
         for d in args["decisions"]:
             name = names[d["ordinal"]]
+            if name in local:
+                continue
             text = next((t for t in texts.get(name, []) if fresh(d["ordinal"], t)), None)
             if text:
                 own.append(dict(d, intent=text))
+            elif d.get("intent") and fresh(d["ordinal"], d["intent"]):
+                suggested.append(d)
+            elif texts.get(name):
+                exhausted.append(name)
             elif not d.get("intent"):
                 missing.append(name)
         if own:
             chosen.append(dict(args, decisions=own))
-        elif all(d.get("intent") and fresh(d["ordinal"], d["intent"]) for d in args["decisions"]):
-            offered.append(args)
+        elif suggested:
+            offered.append(dict(args, decisions=suggested))
     if not chosen and not refused:
         return None
-    require(chosen or offered or not missing,
-            "manca nel registro un testo da cercare per la colonna " + ", ".join(dict.fromkeys(missing)))
     ready = chosen or offered
+    if not ready:
+        require(not missing, "manca nel registro un testo da cercare per la colonna " +
+                ", ".join(dict.fromkeys(missing)))
+        if exhausted:
+            raise NoFitBlocked((reason or "REFORMULATE") + ": testi esauriti per " +
+                               ", ".join(dict.fromkeys(exhausted)))
+        if options and all(names[d["ordinal"]] in local for a in options for d in a["decisions"]):
+            raise NoFitBlocked((reason or "REFORMULATE") + ": ricerca offerta solo per chiavi locali")
     require(len(ready) == 1, "nuova ricerca assente o ambigua")
     searched.update((d["ordinal"], " ".join(d["intent"].split()).casefold()) for d in ready[0]["decisions"])
     report.exchange("search", "chatbot", "driver")
@@ -344,6 +356,6 @@ def proposal(gateway, decisions, items, class_ref, revision, feedback, recheck, 
     fields = plan.setdefault("fields", {})
     require(fields.keys() <= columns.keys(), "campo estraneo al CSV")
     for name, column in columns.items():
-        if not column["term"]:
+        if not column["term"] and "target" not in fields.get(name, {}):
             fields.setdefault(name, {}).setdefault("reason", "Astensione. Manca una proprietà pubblicata verificata.")
     return plan, local.strip(), taken

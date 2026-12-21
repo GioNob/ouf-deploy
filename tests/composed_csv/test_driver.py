@@ -97,6 +97,7 @@ class DriverTests(unittest.TestCase):
 
     def test_no_fit_then_local_compound_key(self):
         choice = parse(self.lines.splitlines()[1])
+        del choice["csvPlan"]["fields"]["ordine"]  # Registro precedente alla scelta locale esplicita.
         flow = Flow(Mock(tools={DECIDE}), "A.csv", self.raw, None, self.notes, self.oracle, None)
         flow.items = [dict(ordinal=n, name=name) for n, name in enumerate(self.server.header)]
         flow.taken, flow.reading, flow.revision = choice, choice["csvPlan"], 1
@@ -175,6 +176,7 @@ class DriverTests(unittest.TestCase):
         flow.report.current = {"observed": []}
         flow.items[1]["disposition"] = dict(kind="PUBLISHED", publicationRef=dict(semanticId="name"))
         flow.again = parse(self.lines.splitlines()[1])
+        del flow.again["csvPlan"]["fields"]["ordine"]  # Simula la conferma compatta PROPOSE_LOCAL.
         _, proposed = flow.propose([dict(commandKey="p")], [])
         del proposed["csvPlan"]["fields"]["indirizzo"]["dependsOn"]
         flow.choose([dict(tool=DECIDE, arguments=dict(commandKey="k", rowAction="PROPOSE_LOCAL"))])
@@ -195,8 +197,27 @@ class DriverTests(unittest.TestCase):
         self.assertEqual(flow.reading, reading)
         self.assertEqual(flow.revision, 1)
 
+    def test_local_key_skipped_and_record_search_exhausted(self):
+        choice = parse(self.lines.splitlines()[1])
+        flow = Flow(Mock(tools={DECIDE}), "A.csv", self.raw, None, self.notes, self.oracle, None)
+        flow.report.current = {"observed": []}
+        flow.items = [dict(ordinal=n, name=name, disposition=dict(kind="OPEN"))
+                      for n, name in enumerate(self.server.header)]
+        flow.draft = dict(rowClass=dict(classRef="school"))
+        flow.again = choice
+        search = dict(expectedRevision=94, decisions=[dict(ordinal=n, action="REFORMULATE") for n in (1, 5)])
+        for text in choice["search"]["denominazione"]:
+            _, args = flow.propose([dict(commandKey="p")], [search])
+            self.assertEqual(args["decisions"], [dict(ordinal=1, action="REFORMULATE", intent=text)])
+        with self.assertRaisesRegex(NoFitBlocked, "CSV_RECORD_PROPERTY_REQUIRED: testi esauriti per denominazione$"):
+            flow.choose([dict(tool=DECIDE, arguments=search)], "CSV_RECORD_PROPERTY_REQUIRED")
+        self.assertEqual(flow.reading["fields"]["ordine"],
+                         dict(target=dict(node="record", role="LOCAL_KEY", direction="FORWARD")))
+        self.assertNotIn("ordine", parse(self.lines.splitlines()[2])["csvPlan"]["fields"])
+
     def test_exam_a_local_key_after_exclusions(self):
         choice = parse(self.lines.splitlines()[1])
+        del choice["csvPlan"]["fields"]["ordine"]  # MCP propone la chiave dopo le esclusioni.
         flow = Flow(Mock(tools={DECIDE}), "A.csv", self.raw, None, self.notes, self.oracle, None)
         flow.items = [dict(ordinal=n, name=name, disposition=dict(kind="OPEN"))
                       for n, name in enumerate(self.server.header)]

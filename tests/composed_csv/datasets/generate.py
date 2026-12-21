@@ -148,6 +148,7 @@ def choices(domain, edge, layout):
             choice["noFit"] = {name: address
                                for i, name in layout if i in (2, 3, 4) and name not in plan.get("key", [])}
             if compound:
+                plan["fields"]["ordine"] = dict(target=dict(node="record", role="LOCAL_KEY", direction="FORWARD"))
                 choice["noFit"]["codice_plesso"] = dict(action="exclude", reason="Codice interno, non pubblicato")
                 choice["localKey"] = "Uso l'ordine di scuola con la denominazione per distinguere i plessi, senza pubblicare l'ordine."
             else:

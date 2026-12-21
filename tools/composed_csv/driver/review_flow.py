@@ -294,12 +294,13 @@ class Flow:
     def texts(self):
         return self.taken.get("search", {})
 
-    def next_search(self, options, refused=True):
+    def next_search(self, options, refused=True, reason=None):
         # Una ricerca rimandata da MCP non è stata registrata: la bozza ha ancora la stessa revisione e si ripete.
         if options and self.postponed == "search" and options[0]["expectedRevision"] == self.asked[0]:
             self.searched -= self.asked[1]
         before = set(self.searched)
-        chosen = search_again(self.report, options, self.items, self.texts(), self.searched, refused)
+        chosen = search_again(self.report, options, self.items, self.texts(), self.searched, refused,
+                              local_fields(self.reading or {}), reason)
         if chosen:
             self.asked = chosen["expectedRevision"], self.searched - before
         return chosen
@@ -315,7 +316,7 @@ class Flow:
         self.defer_proposal()
         return DECIDE, args
 
-    def propose(self, plans, searches):
+    def propose(self, plans, searches, reason=None):
         require(self.revision == int(bool(self.feedback)), "manca la rilettura ROW_MODEL della rettifica")
         selected = self.draft["rowClass"]["classRef"]
         require(selected and (not self.chosen or selected == self.chosen), "classe discordante")
@@ -323,7 +324,7 @@ class Flow:
         self.reading, self.local_answer, self.taken = proposal(
             self.gateway, self.decisions, self.items, selected, self.revision, self.feedback, self.recheck, self.again)
         self.again = None
-        optional = self.next_search(searches, refused=not plans)
+        optional = self.next_search(searches, refused=not plans, reason=reason)
         if optional:
             return self.search(optional)
         matching = [args for args in plans if args.get("csvPlan", self.reading) == self.reading]
@@ -342,6 +343,8 @@ class Flow:
         if not self.reading or len(names) != 1 or len(ordinals) != 1 or len(changes) != len(offers):
             raise NoFitBlocked("CSV_TERM_UNVERIFIABLE: proposta assente o colonna ambigua")
         name = names[0]
+        if name in local_fields(self.reading):
+            raise NoFitBlocked(f"CSV_TERM_UNVERIFIABLE: {name} è una chiave locale")
         def alternatives(action):
             return [a for a in offers if a["decisions"][0]["action"] == action]
 
@@ -463,7 +466,7 @@ class Flow:
             # Proposta rimandata da MCP, non rifiutata: non è stata registrata e si ripresenta la stessa lettura.
             self.defer_proposal()
         if searches and self.reading and self.revision != int(bool(self.feedback)):
-            return self.search(self.next_search(searches))
+            return self.search(self.next_search(searches, reason=reason))
         choices = [args for tool, args in calls if tool == DECIDE and "rowClassChoice" in args]
         # Nella bozza MCP offre anche «cerca un'altra classe» (ABSTAIN): non è una scelta da fare se la classe c'è già.
         if (self.draft or {}).get("phase") not in (None, "CLASS_CHOICE") and all(
@@ -479,7 +482,7 @@ class Flow:
                                   expectedRevision=self.draft["revision"], rowAction="PROPOSE"))
             # Senza nessuna proprietà pubblicabile MCP non offre la proposta, soltanto una nuova ricerca.
             if plans or searches:
-                return self.propose(plans, searches)
+                return self.propose(plans, searches, reason)
         reads = [(tool, args) for tool, args in calls if tool not in COMMANDS]
         if len(reads) > 1:
             view = "ROW_MODEL" if self.first and not self.feedback else "TABLE_DRAFT"
