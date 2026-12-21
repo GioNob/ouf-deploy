@@ -117,9 +117,11 @@ class Flow:
             self.started_upload = True
             return
         key = args.get("commandKey")
-        # Un comando rimandato da MCP si ripete identico: stessa chiave e stessi argomenti, mai una scelta diversa.
-        require(key and self.keys.get(key) in (None, fingerprint(args)), "commandKey mancante o già consumata")
-        self.keys[key] = True
+        require(key, "commandKey mancante")
+        # MCP può riproporre PROPOSE con la stessa chiave dopo la rilettura.
+        if not (tool == DECIDE and args.get("rowAction") == "PROPOSE"):
+            require(self.keys.get(key) in (None, fingerprint(args)), "commandKey già consumata")
+            self.keys[key] = True
         if tool == PROFILE:
             require(not self.unit, "profilazione dopo il piano")
         if tool == PLAN:
@@ -673,8 +675,6 @@ class Flow:
             tool, args = step.get("tool"), step.get("arguments")
         require(tool in self.gateway.tools and isinstance(args, dict), "next senza strumento pubblicato o argomenti")
         if self.expired_plan and tool == DECIDE and args.get("rowAction") == "PROPOSE":
-            require(args.get("commandKey") and args["commandKey"] not in self.keys,
-                    "MCP PROPOSE dopo la rilettura: commandKey mancante o già consumata")
             self.expired_plan = False
         dates.extend([step.get("deadline"), (human or {}).get("expiresAt")])
         deadline = min((instant(t) for t in dates if t), default=None)

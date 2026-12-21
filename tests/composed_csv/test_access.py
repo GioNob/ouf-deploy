@@ -149,7 +149,7 @@ class AccessTests(unittest.TestCase):
         self.assertEqual(len(sent), 1)
 
     def test_expired_proposal_follows_new_draft(self):
-        for mode in ("fresh", "used", "missing"):
+        for mode in ("fresh", "same", "missing"):
             with self.subTest(mode=mode):
                 self.expired_proposal(mode)
 
@@ -173,20 +173,26 @@ class AccessTests(unittest.TestCase):
             nxt = content.get("next", {})
             if len(sent) == 1 and nxt.get("reasonCode") == "CSV_PLAN_REQUIRED":
                 content["tableDraft"]["proposalKey"] = sent[0]["commandKey"]
+                if mode == "same":
+                    self.server.offered = sent[0]["commandKey"]
+                offer = call("analysis.decide", analysisId=BATCH, expectedRevision=17,
+                             rowAction="PROPOSE", csvPlan=sent[0]["csvPlan"])
                 if mode != "missing":
-                    key = self.server.offered if mode == "fresh" else sent[0]["commandKey"]
-                    nxt["alternatives"].append(alternative(call("analysis.decide", analysisId=BATCH,
-                        expectedRevision=17, rowAction="PROPOSE", commandKey=key, csvPlan=sent[0]["csvPlan"])))
+                    offer["arguments"]["commandKey"] = self.server.offered
+                nxt["alternatives"].append(alternative(offer))
             return result
 
         steps = self.drive(wire)
-        if mode != "fresh":
+        if mode == "missing":
             self.assertIn("commandKey", steps[0]["firstDivergence"]["reason"])
             self.assertEqual(len(sent), 1)
             return
         self.assertEqual([s["outcome"] for s in steps], ["PASS"] * 5, [s["firstDivergence"] for s in steps])
         self.assertEqual(pages, [("TABLE_DRAFT", False), ("TABLE_DRAFT", True)])
-        self.assertNotEqual(sent[0]["commandKey"], sent[1]["commandKey"])
+        if mode == "same":
+            self.assertEqual(sent[0], sent[1])
+        else:
+            self.assertNotEqual(sent[0]["commandKey"], sent[1]["commandKey"])
         self.assertEqual(sent[0]["csvPlan"], sent[1]["csvPlan"])
 
     def test_postponed_proposal_is_not_a_refusal(self):
