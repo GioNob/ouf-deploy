@@ -4,6 +4,10 @@
     "decision": "D-162",
     "scope": "LOCAL_TESTS_ONLY",
     "document": "docs/ONTOPIA_SETTIMANALE.md",
+    "installationProfile": "profiles/ontopia-weekly.json",
+    "installer": "scripts/install-ouf-a2.py",
+    "deadlineTimer": "ouf-ontopia-recovery.timer",
+    "siteAdaptersVerified": false,
     "siteVerified": false
   },
   "dateLocal": "2026-11-09",

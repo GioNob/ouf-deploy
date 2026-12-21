@@ -1802,3 +1802,9 @@ dei termini, ricevuta per il riesame THS e ritorno automatico con journal.
 Le prove locali simulano sito, database e Java. Restano da qualificare V33
 e integrazione del [profilo di installazione](ONTOPIA_SETTIMANALE.md).
 Nessun effetto sul VPS o sulle prove E2E.
+
+## 21 dicembre 2026 - Task 175, giro 2
+
+Rimosso il ponte Java. Il rilascio A2 integra profilo, servizi e timer
+per il recupero e le scadenze senza run. Verifica locale con Docker e
+systemd simulati. Il cambio effettivo dipende dagli adattatori del sito.

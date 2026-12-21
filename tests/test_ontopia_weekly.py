@@ -23,14 +23,24 @@ def snapshot(directory, letter):
     return dict(snapshotDirectory=directory.as_posix(), manifestSha256=w.sha(raw))
 
 
+IDENTITY = b"true " + b"a"*64 + b" sha256:" + b"f"*64
+RESULT = b'[{"providerId":"ONTOPIA_MIRROR","artifactType":"CLASS","candidates":[]}]'
+
+
 def test_pin_and_java_verification(tmp_path, monkeypatch):
     folder = tmp_path / "snapshot"
     pin = snapshot(folder, "a")["manifestSha256"]
-    cfg = dict(classpath="classes", buildSeconds=10)
+    cfg = dict(socket="/docker.sock", containerName="semantic", buildSeconds=10)
 
     def verify(argv, timeout):
-        assert argv[3] == w.PACKAGE + "OntopiaWeeklyCheck"
-        return f"verified={'a'*40}:{pin}\n".encode()
+        if "inspect" in argv:
+            return IDENTITY
+        assert {"--network=none", "--cap-drop=ALL", "--read-only", "--pull=never",
+                "sha256:" + "f"*64, "/app/application.jar", "-Dontopia.manifestSha256=" + pin,
+                "-Dloader.main=" + w.PACKAGE + "OntopiaMirrorSearch",
+                "org.springframework.boot.loader.launch.PropertiesLauncher",
+                f"type=bind,src={folder},dst=/snapshot,readonly"} <= set(argv)
+        return RESULT
 
     monkeypatch.setattr(w, "run", verify)
     assert w.verify(cfg, folder, pin) == "a"*40
@@ -50,13 +60,19 @@ def test_build_pinned_checkout(tmp_path, monkeypatch):
             return b""
         if "rev-parse" in argv:
             return commit.encode()
-        if argv[3].endswith("Builder"):
-            pin = snapshot(argv[-1], "b")["manifestSha256"]
+        if "inspect" in argv:
+            return IDENTITY
+        if "-Dloader.main=" + w.PACKAGE + "OntopiaSnapshotBuilder" in argv:
+            mount, = [v for v in argv if v.endswith(",dst=/output")]
+            path = Path(mount.split("src=")[1].split(",dst=")[0])
+            pin = snapshot(path / "snapshot", "b")["manifestSha256"]
             return f"manifestSha256={pin}\n".encode()
-        return f"verified={commit}:{argv[-1]}\n".encode()
+        return RESULT
 
+    if hasattr(w.os, "chown"):
+        monkeypatch.setattr(w.os, "chown", lambda *args: None)
     monkeypatch.setattr(w, "run", run)
-    cfg = dict(repository="remote", snapshotRoot=tmp_path, downloadSeconds=10, buildSeconds=10, classpath="cp")
+    cfg = dict(repository="remote", snapshotRoot=tmp_path, downloadSeconds=10, buildSeconds=10, socket="/docker.sock", containerName="semantic")
     assert w.prepare(cfg, commit) != w.prepare(cfg, commit)
 
 
@@ -244,3 +260,70 @@ def test_interrupted_return_after_failed_stage(site):
     site.call = call
     site.recover()
     assert site.row["generation"] == 8 and not site.pending.exists()
+
+def test_site_observes_missing_week_without_run(tmp_path, capsys):
+    due = w.datetime(2026, 12, 22, 3, 17, tzinfo=w.timezone.utc)
+    w.deadline(tmp_path, due - w.timedelta(days=1))
+    w.deadline(tmp_path, due + w.timedelta(minutes=59))
+    assert not capsys.readouterr().out
+    w.deadline(tmp_path, due + w.timedelta(hours=1))
+    w.deadline(tmp_path, due + w.timedelta(hours=2))
+    assert capsys.readouterr().out.count("ONTOPIA_INCIDENT missed_week") == 1
+    w.atomic(tmp_path / "success.json", w.encode(int(due.timestamp()) + 604801))
+    w.deadline(tmp_path, due + w.timedelta(days=8))
+    assert not capsys.readouterr().out
+
+
+def test_rejects_missing_snapshot_and_runtime_drift(tmp_path, monkeypatch):
+    folder = tmp_path / "snapshot"
+    pin = snapshot(folder, "a")["manifestSha256"]
+    cfg = dict(socket="/docker.sock", containerName="semantic", buildSeconds=10)
+    bad = RESULT.replace(b'[]', b'[], "diagnostics":{"code":"ONTOPIA_SNAPSHOT_UNAVAILABLE"}')
+    calls = iter([IDENTITY, bad, IDENTITY, IDENTITY, RESULT, IDENTITY.replace(b"a"*64, b"c"*64)])
+    monkeypatch.setattr(w, "run", lambda *args: next(calls))
+    with pytest.raises(ValueError, match="snapshot"):
+        w.verify(cfg, folder, pin)
+    with pytest.raises(ValueError, match="semantic_drift"):
+        w.verify(cfg, folder, pin)
+
+def test_release_delivers_profile_units_and_timer(tmp_path, monkeypatch):
+    import importlib.util
+    root = Path(__file__).resolve().parents[1]
+    spec = importlib.util.spec_from_file_location("installer", root / "scripts/install-ouf-a2.py")
+    inst = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(inst)
+    inst.ROOT = tmp_path
+    files = {inst.RULE: (b"", 0o440)}
+    assert ("ontopia_weekly.py", "tools/privileged_executor/ontopia_weekly.py") in inst.library_sources()
+    inst.weekly_files({"runner": "runner"}, files, lambda name: (root / name).read_bytes())
+    settings = json.loads(files[tmp_path / "lib/ontopia-weekly.json"][0])
+    unit = settings["ONTOPIA_UNIT"]
+    assert settings["ONTOPIA_RUNNER_LABEL"] == "ouf-vps-test"
+    assert files[inst.RULE][0].splitlines() == [
+        f"runner ALL=(root) NOPASSWD: NOSETENV: /usr/bin/systemctl start {unit}".encode()]
+    assert b"ontopia_weekly.py /opt/ouf-a2/profile.json" in files[inst.SYSTEMD / unit][0]
+    assert b"--recover" in files[inst.SYSTEMD / "ouf-ontopia-recovery.service"][0]
+    assert b"Persistent=true" in files[inst.SYSTEMD / inst.WATCH][0]
+    calls = []
+    monkeypatch.setattr(inst.subprocess, "run", lambda argv, **kw: calls.append(argv[1:]))
+    (tmp_path / "state").mkdir()
+    monkeypatch.setattr(inst, "sync_dir", lambda *_: None)
+    monkeypatch.setattr(inst, "stage", lambda path, data, mode, stack: write_stage(path, data))
+    def write_stage(path, data):
+        staged = path.with_suffix(".stage")
+        staged.write_bytes(data)
+        return staged
+    inst.activate_weekly(files)
+    assert (tmp_path / "state/ontopia/checked.json").is_file()
+    assert calls == [["daemon-reload"], ["enable", "--now", inst.WATCH], ["is-active", "--quiet", inst.WATCH]]
+    (tmp_path / "lib").mkdir()
+    (tmp_path / "lib/ontopia-weekly.json").write_bytes(files[tmp_path / "lib/ontopia-weekly.json"][0])
+    binding = dict(snapshotDirectory="/snapshots/old", manifestSha256="a"*64)
+    policy = dict(semantic=dict(ontopia=binding, discoveryDrain=dict(maxSeconds=30)),
+                  originalProfile=dict(containerName="semantic"), socket="/docker.sock", semanticDatabase={})
+    cfg = w.installed_config(tmp_path, policy, tmp_path)
+    assert json.loads(Path(cfg["profile"]).read_bytes()) == {"ontopia": binding}
+    assert cfg["containerName"] == "semantic"
+    Path(cfg["profile"]).write_bytes(b"updated")
+    w.installed_config(tmp_path, policy, tmp_path)
+    assert Path(cfg["profile"]).read_bytes() == b"updated"

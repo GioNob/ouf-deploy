@@ -1,4 +1,5 @@
 """D-162. Installed service entry point. No runner-supplied paths or revisions."""
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import os
@@ -86,11 +87,40 @@ def manifest(directory, pin):
     return doc
 
 
+def runtime(cfg):
+    docker = ["/usr/bin/docker", "--host", "unix://" + cfg["socket"]]
+    identity = run(docker + ["container", "inspect", "--format",
+                             "{{.State.Running}} {{.Id}} {{.Image}}", cfg["containerName"]], 15).decode().strip()
+    require(re.fullmatch(r"true [0-9a-f]{64} sha256:[0-9a-f]{64}", identity), "semantic_identity")
+    return docker, identity
+
+
+def launch(cfg, main, mounts, args, properties=()):
+    docker, identity = runtime(cfg)
+    require(cfg.setdefault("runtimeIdentity", identity) == identity, "semantic_drift")
+    command = docker + ["run", "--rm", "--pull=never", "--network=none", "--read-only",
+                        "--cap-drop=ALL", "--security-opt=no-new-privileges", "--user=10001:10001",
+                        "--tmpfs", "/tmp:rw,noexec,nosuid,nodev"]
+    for source, target in mounts:
+        require("," not in str(source) and not source.is_symlink(), "mount")
+        if target == "/snapshot,readonly" and os.name == "posix":
+            command.extend(["--group-add", str(source.stat().st_gid)])
+        command.extend(["--mount", f"type=bind,src={source},dst={target}"])
+    result = run(command + ["--entrypoint", "java", identity.split()[-1], *properties,
+                            "-Dloader.main=" + PACKAGE + main, "-cp", "/app/application.jar",
+                            "org.springframework.boot.loader.launch.PropertiesLauncher", *args],
+                 cfg["buildSeconds"])
+    require(runtime(cfg)[1] == identity, "semantic_drift")
+    return result
+
+
 def verify(cfg, directory, pin):
     doc = manifest(directory, pin)
-    result = run(["java", "-cp", cfg["classpath"], PACKAGE + "OntopiaWeeklyCheck",
-                  directory, pin], cfg["buildSeconds"])
-    require(("verified=" + doc["commit"] + ":" + pin) in result.decode().splitlines(), "snapshot")
+    result = parse(launch(cfg, "OntopiaMirrorSearch", [(directory, "/snapshot,readonly")],
+                          ["/snapshot", "CLASS", "comune"], ["-Dontopia.manifestSha256=" + pin]))
+    require(isinstance(result, list) and len(result) == 1 and result[0]["providerId"] == "ONTOPIA_MIRROR"
+            and result[0]["artifactType"] == "CLASS" and isinstance(result[0]["candidates"], list)
+            and b"ONTOPIA_SNAPSHOT_UNAVAILABLE" not in encode(result), "snapshot")
     with (directory / "resources.json").open("rb") as stream:
         require(hashlib.file_digest(stream, "sha256").hexdigest() == doc["artifactSha256"], "artifact")
     return doc["commit"]
@@ -99,7 +129,7 @@ def verify(cfg, directory, pin):
 def prepare(cfg, commit):
     root = Path(cfg["snapshotRoot"])
     target = root / (commit + "-" + uuid.uuid4().hex)
-    with tempfile.TemporaryDirectory() as work:
+    with tempfile.TemporaryDirectory(dir=root) as work:
         def download():
             checkout = Path(work) / uuid.uuid4().hex
             run(["git", "clone", "--no-tags", "--depth=1", "--", cfg["repository"], checkout],
@@ -108,8 +138,15 @@ def prepare(cfg, commit):
                     "head_moved")
             return checkout
         checkout = retry(download)
-        out = run(["java", "-cp", cfg["classpath"], PACKAGE + "OntopiaSnapshotBuilder",
-                   checkout, target], cfg["buildSeconds"])
+        # The JRE image lacks Git. Expose only its executable and the read-only checkout.
+        output = Path(work) / "output"
+        output.mkdir()
+        if os.name == "posix":
+            os.chown(output, 10001, 10001)
+        out = launch(cfg, "OntopiaSnapshotBuilder",
+                     [(checkout, "/checkout,readonly"), (Path("/usr/bin/git"), "/usr/bin/git,readonly"),
+                      (output, "/output")], ["/checkout", "/output/snapshot"])
+        (output / "snapshot").rename(target)
     pin = sha((target / "manifest.json").read_bytes())
     require("manifestSha256=" + pin in out.decode().splitlines(), "builder_pin")
     require(verify(cfg, target, pin) == commit, "wrong_commit")
@@ -172,7 +209,7 @@ class Site:
         import semantic_discovery_drain
         self.drain = semantic_discovery_drain
         self.cfg = cfg
-        self.oid = cfg["databaseOid"]
+        self.oid = cfg.get("databaseOid")
         self.profile = Path(cfg["profile"])
         self.state = Path(cfg["stateDirectory"])
         self.pending = self.state / "pending.json"
@@ -180,7 +217,7 @@ class Site:
 
     def preflight(self):
         for operation in ("usage", "calculate", "probe", "stop", "stage", "start"):
-            argv = self.cfg["commands"][operation]
+            argv = self.cfg["commands"].get(operation)
             require(isinstance(argv, list) and argv and all(isinstance(s, str) for s in argv)
                     and Path(argv[0]).is_absolute() and os.access(argv[0], os.X_OK), "site_adapter")
         require(not self.profile.is_symlink() and self.profile.stat().st_nlink == 1, "profile_link")
@@ -188,12 +225,12 @@ class Site:
                     ("buildSeconds", "operationSeconds", "downloadSeconds", "maxSeconds")), "timeouts")
 
     def call(self, operation, payload=None):
-        argv = self.cfg["commands"][operation]
+        argv = self.cfg["commands"].get(operation)
         require(isinstance(argv, list) and Path(argv[0]).is_absolute())
         return parse(run(argv, self.cfg["operationSeconds"], encode(payload)))
 
     def sql(self, sql):
-        return run(["psql", "-XqAtw", "-v", "ON_ERROR_STOP=1"], self.cfg["operationSeconds"], sql.encode())
+        return run(self.drain.database.Database(self.cfg).args, self.cfg["operationSeconds"], sql.encode())
 
     def psql(self, sql, **options):
         return parse(self.sql(sql))
@@ -214,6 +251,8 @@ END $quiet$;
         self.sql(sql + "COMMIT;\n")
 
     def frame(self):
+        if self.oid is None:
+            self.oid = self.psql("SELECT to_json(oid::text) FROM pg_database WHERE datname=current_database();")
         row = self.drain.status(self, self.oid, None)
         require(row and row["urgent"] is False and evidence_digest(row["databaseConfigurationDigest"]),
                 "frame_drift")
@@ -283,6 +322,7 @@ END $quiet$;
 
     def recover(self):
         txn = parse(self.pending.read_bytes())
+        self.oid = txn.get("databaseOid", self.oid)
         row = self.frame()
         n = row["generation"] - txn["generation"]
         digest = row["databaseConfigurationDigest"]
@@ -337,7 +377,7 @@ END $quiet$;
         source = row["databaseConfigurationDigest"]
         require(row["state"] == "ACTIVE" and evidence_digest(target) and source != target, "plan")
         retry(lambda: self.probe(old, row["generation"], source))
-        txn = dict(id=token, old=old, new=new, source=source, target=target, generation=row["generation"],
+        txn = dict(id=token, databaseOid=self.oid, old=old, new=new, source=source, target=target, generation=row["generation"],
                    original=sha(raw), candidate=sha(candidate), decision=sha(encode([token, "begin"])),
                    returnDecision=sha(encode([token, "return"])))
         atomic(self.state / (token + ".old"), raw)
@@ -358,20 +398,73 @@ END $quiet$;
         return "installed"
 
 
+def deadline(state, now):
+    """Report each elapsed Tuesday window once, independently of Actions."""
+    cursor = state / "checked.json"
+    success = state / "success.json"
+    last = parse(cursor.read_bytes()) if cursor.exists() else int(now.timestamp())
+    ok = parse(success.read_bytes()) if success.exists() else 0
+    due = (now - timedelta(days=(now.weekday() - 1) % 7)).replace(
+        hour=3, minute=17, second=0, microsecond=0)
+    if now < due + timedelta(hours=1):
+        due -= timedelta(days=7)
+    if not cursor.exists():
+        atomic(cursor, encode(last))
+        return
+    slot = due
+    while (slot - timedelta(weeks=1)).timestamp() > last:
+        slot -= timedelta(weeks=1)
+    while last < slot.timestamp() <= due.timestamp():
+        last = int(slot.timestamp())
+        if not last <= ok < last + 3600:
+            print("ONTOPIA_INCIDENT missed_week " + slot.isoformat(), flush=True)
+        atomic(cursor, encode(last))
+        slot += timedelta(weeks=1)
+
+
+def installed_config(root, policy, state):
+    cfg = parse((root / "lib/ontopia-weekly.json").read_bytes())
+    semantic = policy["semantic"]
+    binding = semantic["ontopia"]
+    mirror_binding(binding, require)
+    profile = state / "active.json"
+    if not profile.exists():
+        require(not (state / "pending.json").exists(), "profile_missing")
+        atomic(profile, encode({"ontopia": binding}))
+    return dict(cfg, profile=str(profile), stateDirectory=str(state),
+                snapshotRoot=str(Path(binding["snapshotDirectory"]).parent),
+                containerName=policy["originalProfile"]["containerName"],
+                maxSeconds=semantic["discoveryDrain"]["maxSeconds"],
+                socket=policy["socket"], semanticDatabase=policy["semanticDatabase"],
+                commands=policy.get("ontopiaCommands", {}))
+
+
 def main(config, recovery_only=False):
     import fcntl
-    cfg = parse(Path(config).read_bytes())
-    site = Site(cfg)
-    with open(cfg["lock"], "rb") as lock:
+    root = Path(config).parent
+    with (root / "lock").open("rb") as lock:
         try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if recovery_only:
+                return "busy"
             retry(lambda: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB))
+        state = root / "state/ontopia"
+        state.mkdir(mode=0o700, exist_ok=True)
+        now = datetime.now(timezone.utc)
+        deadline(state, now)
+        if recovery_only and not (state / "pending.json").exists():
+            return "idle"
+        site = Site(installed_config(root, parse(Path(config).read_bytes()), state))
+        try:
             if site.pending.exists():
                 site.phase = "recover"
                 retry(site.recover)
                 return "recovered"
-            if recovery_only:
-                return "idle"
-            return site.update()
+            outcome = site.update()
+            if outcome in ("installed", "unchanged"):
+                atomic(state / "success.json", encode(int(now.timestamp())))
+            return outcome
         except Exception as error:
             reason = str(error) if type(error) is ValueError and re.fullmatch("[a-z_]+", str(error)) else type(error).__name__
             print("ONTOPIA_INCIDENT " + site.phase + " " + reason, flush=True)

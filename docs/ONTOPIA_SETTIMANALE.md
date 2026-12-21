@@ -1,103 +1,34 @@
 # OntoPiA settimanale · D-162 · R-111
 
-## Attivazione sul sito
+## Attivazione con il rilascio ordinario
 
-Il workflow parte il martedì alle 03:17 UTC e accetta anche il lancio
-manuale dal ramo predefinito protetto. L'unica approvazione prevista da
-D-162 è il merge. Il runner avvia esclusivamente l'unità installata.
-Non scarica il codice della branch con privilegi e non riceve il profilo.
+Il merge sul ramo predefinito protetto pubblica il workflow. Sui siti con
+`semantic.ontopia` il rilascio A2 di ouf-deploy include esecutore, profilo,
+due servizi, timer e regola sudoers per il solo avvio del servizio settimanale.
+L'installer legge i blob dello stesso commit revisionato, verifica il
+manifesto, ricarica systemd, abilita e controlla il timer. Non sono previsti
+compilazione, configurazione Actions o avvio manuale.
 
-1. Installare la revisione revisionata di `tools` in sola lettura, con
-   Python ≥ 3.11, Git, psql e il JDK della release Semantic. Compilare il
-   ponte contro le classi **della stessa release**, comprese le dipendenze
-   Jackson e Jena. Usare classi e librerie estratte, fuori dal checkout dati.
+[Il profilo di installazione](../profiles/ontopia-weekly.json) definisce
+`ONTOPIA_RUNNER_LABEL` (`ouf-vps-test`) e `ONTOPIA_UNIT`
+(`ouf-ontopia-weekly.service`). Il job hosted legge il profilo al SHA del
+run. Il runner del sito non esegue checkout e non riceve credenziali A2.
+La cadenza è martedì alle 03:17 UTC. Il dispatch resta facoltativo.
 
-   ```sh
-   javac -cp "$SEMANTIC_CP" -d "$BRIDGE" "$TOOLS/privileged_executor/OntopiaWeeklyCheck.java"
-   ```
-
-2. Configurare il profilo locale sotto descritto e l'unità oneshot.
-   Parametrizzare i segnaposto tra parentesi angolari in fase di installazione.
-   L'identità di servizio dedicata dispone soltanto delle operazioni descritte.
-   Credenziali e TLS provengono dal servizio locale già qualificato.
-   Usare il gruppo di sola lettura del mirror e directory snapshot con
-   ereditarietà del gruppo. Tenere stato e profilo privati sul filesystem locale.
-
-   ```ini
-   [Service]
-   Type=oneshot
-   User=<identità>
-   Group=<gruppo>
-   EnvironmentFile=<ambiente-libpq-e-runtime>
-   UMask=0077
-   PrivateTmp=true
-   TimeoutStartSec=<limite-operazione>
-   ExecStart=<python> -I -B <tools>/privileged_executor/ontopia_weekly.py <config>
-   ```
-
-3. Installare anche una seconda unità identica con `--recover` in coda a
-   ExecStart, `SuccessExitStatus=10` e `ConditionPathExists=<stateDirectory>/pending.json`
-   nella sezione Unit. Abilitare al boot il relativo timer. La condizione
-   impedisce aggiornamenti extra e il lock esclude operazioni concorrenti.
-
-   ```ini
-   [Timer]
-   OnBootSec=30s
-   OnCalendar=*-*-* *:*:00
-   AccuracySec=5s
-   Unit=<unità-recupero>
-   [Install]
-   WantedBy=timers.target
-   ```
-
-4. Dal profilo di installazione valorizzare le variabili Actions
-   `ONTOPIA_RUNNER_LABEL` e `ONTOPIA_UNIT` (nome completo della prima unità).
-   Sudoers autorizza solo `/usr/bin/systemctl start <unità>` esatto.
-   Mantenere il lock locale comune agli altri cambi di frame e il gruppo
-   Actions delle operazioni privilegiate. Nessun input libero al dispatch.
-
-## Configurazione privata
-
-Esempio da parametrizzare. I tempi sono secondi. I percorsi sono assoluti.
-Il classpath contiene il ponte e SEMANTIC_CP separati dal separatore di sistema.
-
-```json
-{
-  "repository": "<URL Git HTTPS pubblico senza credenziali>",
-  "classpath": "<classpath installato>",
-  "profile": "<profilo JSON attivo>",
-  "snapshotRoot": "<directory versioni>",
-  "stateDirectory": "<directory journal>",
-  "lock": "<file lock esistente>",
-  "databaseOid": "<OID decimale>",
-  "maxSeconds": 60,
-  "operationSeconds": 45,
-  "downloadSeconds": 120,
-  "buildSeconds": 600,
-  "commands": {
-    "usage": ["<esportatore>"],
-    "calculate": ["<calcolatore>"],
-    "probe": ["<sonda>"],
-    "stop": ["<arresto>"],
-    "stage": ["<preparazione>"],
-    "start": ["<avvio>"]
-  }
-}
-```
-
-Il file attivo deve essere un JSON modificabile dal servizio, privato 0600,
-senza link, con chiave `ontopia` conforme a `mirror_binding`. Il percorso
-deve essere visibile anche da Semantic. Il cambio sostituisce solo
-`ontopia.snapshotDirectory` e `ontopia.manifestSha256`. L'avviatore li
-proietta in `OUF_ONTOPIA_SNAPSHOT_DIRECTORY` e `OUF_ONTOPIA_MANIFEST_SHA256`,
-con `OUF_ONTOPIA_MIRROR_ENABLED=true` e policy `MIRROR_THEN_NATIONAL`
-invariata. Non puntare a book firmati o claim A2 consumati.
+Il servizio usa il lock A2 e ricava container, socket, database, limite
+di svuotamento e binding iniziale dal profilo privato A2. Lo stato locale
+in `/opt/ouf-a2/state/ontopia` conserva il binding attivo in `active.json`
+tra rilasci. Il cambio aggiorna solo directory e pin in questo file.
+Le versioni sono sorelle della copia iniziale. I book e i claim restano
+immutati. L'OID letto dal database Semantic viene vincolato al journal.
 
 ### Contratto degli adattatori locali
 
-Gli eseguibili sono dipendenze del sito da associare e qualificare. Questo
-repository non espone un'interfaccia universale per il riavvio di Semantic,
-l'inventario delle pubblicazioni o la THS. Ogni comando è un vettore argv
+Il cambio richiede i sei comandi del sito in `ontopiaCommands` nel profilo
+A2. Questo repository non contiene una loro implementazione completa.
+Se mancano e HEAD cambia, il controllo preliminare registra
+`ONTOPIA_INCIDENT preflight site_adapter` prima dello svuotamento.
+Ogni comando è un vettore argv
 senza shell. Legge JSON da stdin (`null` salvo calculate), restituisce solo
 JSON su stdout, fallisce con exit diverso da zero. Stop, stage e start
 devono essere idempotenti, serializzati e riconciliare anche timeout ambigui.
@@ -117,9 +48,15 @@ Si confronta HEAD con il commit del manifesto fissato. A parità finisce
 senza clonare. Il clone superficiale deve confermare lo stesso commit.
 `OntopiaSnapshotBuilder` verifica i blob Turtle e produce resources.json e
 manifest.json v1 in una directory nuova. Si confrontano SHA-256 dei byte
-grezzi e pin del builder. Il ponte esegue `OntopiaSnapshot.read` e costruisce
-`OntopiaIndex` per entrambe le versioni, inclusi i controlli sui conteggi e
-sui legami dei concetti di vertice.
+grezzi e pin del builder. Il servizio legge ID e immagine del container Semantic
+in esecuzione e li ricontrolla dopo ogni comando. Il builder e
+`OntopiaMirrorSearch` usano `/app/application.jar` con `PropertiesLauncher`
+e `loader.main` in container effimeri senza rete, con filesystem in sola
+lettura e senza capability. Il builder vede Git del sito e checkout in
+sola lettura e scrive in una directory temporanea dedicata. La ricerca
+`CLASS comune` passa il pin al provider per entrambe le versioni. Il provider
+legge la copia e costruisce l'indice. Copia indisponibile, rifiuto o
+risposta incoerente interrompono il cambio.
 
 La prova privata `<id>.impact.json` confronta URI e tipo, ignora i soli
 campi di provenienza del file e include nel vocabolario le modifiche ai
@@ -148,17 +85,19 @@ Il journal di sistema registra `ONTOPIA_INCIDENT` con fase e motivo.
 Codice 10 per scadenza saltata o ritorno concluso, 75 per recupero pendente.
 Il job hosted controlla la coda dopo 30, 90 e 180 secondi e segnala
 l'indisponibilità. Dopo la finestra il job tardivo non avvia il servizio.
-Se GitHub Actions non genera affatto il run, nessun workflow può registrare
-l'incidente durante il disservizio. Serve osservazione esterna dello scheduler.
+Il timer persistente di recupero controlla ogni minuto anche le scadenze
+senza run GitHub. Alle 04:17 UTC del martedì registra nel journal
+`ONTOPIA_INCIDENT missed_week` per ogni finestra trascorsa senza successo
+dal rilascio, anche al rientro dopo un fermo. L'ora di tolleranza copre
+la coda e il timeout di 45 minuti. Solo `installed` e `unchanged` aggiornano
+`success.json` con l'inizio dell'esecuzione. Il cursore `checked.json`
+evita di ripetere la segnalazione a ogni controllo.
 
-## Verifiche residue in sola lettura
+## Copertura delle prove
 
-Controllare versione e firme delle funzioni V33, OID, lock comune, profilo,
-mount, diritti, classpath, unità e timer, configurazione dei sei adattatori,
-consumatore THS e disponibilità del runner. Confrontare pin attivo, stato
-del frame e risposta del mirror. Il checkout Semantic consultato arriva a
-V32. Le prove locali simulano Java, psql, rete e sito. Non dimostrano un
-cambio reale o il recupero sotto carico.
+Le prove locali simulano Docker, systemd, database e adattatori. Restano
+da verificare sul sito la compatibilità del binario Git con la JRE,
+i mount, V33, il cambio della coorte e la consegna THS.
 
 ```sh
 python -m pytest -q tests/test_ontopia_weekly.py tests/test_semantic_discovery_drain_materials.py
