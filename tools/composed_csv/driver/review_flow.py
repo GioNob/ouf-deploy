@@ -21,6 +21,7 @@ class Flow:
         self.filename, self.raw, self.decisions, self.notes = filename, raw, decisions, notes
         self.refs = {"fileHash": digest(raw)}
         self.proposal_key = None
+        self.expired_plan = False
         self.proposal_action = "PROPOSE"
         self.compact_reading = None
         self.bases = {}
@@ -330,7 +331,7 @@ class Flow:
         matching = [args for args in plans if args.get("csvPlan", self.reading) == self.reading]
         require(len(matching) == 1, "proposta assente o ambigua")
         args = matching[0]
-        self.proposal_key = self.draft.get("proposalKey", args["commandKey"])
+        self.proposal_key = args.get("commandKey")
         self.proposal_action = "PROPOSE"
         if self.revision == 1:
             self.report.passed("profilo e proposta")
@@ -381,12 +382,11 @@ class Flow:
                 saved = self.compact_reading if self.proposal_action == "PROPOSE_LOCAL" else self.previous_reading
                 require(saved, "chiave locale non ricostruibile")
                 matches = [a for a in offers if a["expectedRevision"] == self.draft["revision"]
-                           and a["commandKey"] == self.draft.get("proposalKey", a["commandKey"])
                            and plan_offer_matches(a["csvPlan"], saved)]
                 require(len(matches) == 1, "ripresa del piano assente o ambigua")
                 self.revision += 1
                 self.reading, self.again = saved, None
-                self.proposal_key, self.proposal_action = matches[0]["commandKey"], "PROPOSE"
+                self.proposal_key, self.proposal_action = matches[0].get("commandKey"), "PROPOSE"
                 return DECIDE, matches[0]
         local = [args for tool, args in calls if tool == DECIDE and "rowClassChoice" not in args and (
             args.get("rowAction") == "PROPOSE_LOCAL" or
@@ -626,6 +626,7 @@ class Flow:
             later = (step.get("reasonCode") == "TRANSIENT_OWNER_WAIT" or expired) and args is not None
             self.postponed = ("search" if "decisions" in args else "plan" if args.get("rowAction") in ("PROPOSE", "PROPOSE_LOCAL") else None) if later else None
             if expired and self.postponed == "plan" and self.reading:
+                self.expired_plan = True
                 # La nuova bozza può offrire direttamente il piano concordato.
                 self.defer_proposal()
                 self.postponed = None
@@ -652,6 +653,11 @@ class Flow:
             require(human or any(opt.get("human") for opt in options),
                     f"WAIT_FOR_HUMAN {step.get('reasonCode')}: azione assente dal copione")
         dates = [step.get("deadline")]
+        if self.expired_plan and step.get("reasonCode") == "CSV_PLAN_REQUIRED":
+            if step.get("tool") == DECIDE:
+                options = [step]
+            require(any(opt.get("tool") == DECIDE and opt.get("arguments", {}).get("rowAction") == "PROPOSE"
+                        for opt in options), "MCP CSV_PLAN_REQUIRED: next senza PROPOSE e commandKey dopo la rilettura")
         if options:
             humans = [opt for opt in options if opt.get("human")]
             if humans:
@@ -666,6 +672,10 @@ class Flow:
                 raise NoFitBlocked(step["reasonCode"] + ": nessuna alternativa offerta da MCP")
             tool, args = step.get("tool"), step.get("arguments")
         require(tool in self.gateway.tools and isinstance(args, dict), "next senza strumento pubblicato o argomenti")
+        if self.expired_plan and tool == DECIDE and args.get("rowAction") == "PROPOSE":
+            require(args.get("commandKey") and args["commandKey"] not in self.keys,
+                    "MCP PROPOSE dopo la rilettura: commandKey mancante o già consumata")
+            self.expired_plan = False
         dates.extend([step.get("deadline"), (human or {}).get("expiresAt")])
         deadline = min((instant(t) for t in dates if t), default=None)
         if human:

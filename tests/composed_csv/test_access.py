@@ -149,6 +149,11 @@ class AccessTests(unittest.TestCase):
         self.assertEqual(len(sent), 1)
 
     def test_expired_proposal_follows_new_draft(self):
+        for mode in ("fresh", "used", "missing"):
+            with self.subTest(mode=mode):
+                self.expired_proposal(mode)
+
+    def expired_proposal(self, mode):
         self.load("C")
         sent, pages = [], []
 
@@ -163,9 +168,22 @@ class AccessTests(unittest.TestCase):
                     return dict(jsonrpc="2.0", id=req["id"], result=dict(structuredContent=dict(next=nxt)))
             elif len(sent) == 1:
                 pages.append((args.get("view"), "cursor" in args))
-            return self.server(cfg, method, path, headers, body, timeout)
+            result = self.server(cfg, method, path, headers, body, timeout)
+            content = result.get("result", {}).get("structuredContent", {})
+            nxt = content.get("next", {})
+            if len(sent) == 1 and nxt.get("reasonCode") == "CSV_PLAN_REQUIRED":
+                content["tableDraft"]["proposalKey"] = sent[0]["commandKey"]
+                if mode != "missing":
+                    key = self.server.offered if mode == "fresh" else sent[0]["commandKey"]
+                    nxt["alternatives"].append(alternative(call("analysis.decide", analysisId=BATCH,
+                        expectedRevision=17, rowAction="PROPOSE", commandKey=key, csvPlan=sent[0]["csvPlan"])))
+            return result
 
         steps = self.drive(wire)
+        if mode != "fresh":
+            self.assertIn("commandKey", steps[0]["firstDivergence"]["reason"])
+            self.assertEqual(len(sent), 1)
+            return
         self.assertEqual([s["outcome"] for s in steps], ["PASS"] * 5, [s["firstDivergence"] for s in steps])
         self.assertEqual(pages, [("TABLE_DRAFT", False), ("TABLE_DRAFT", True)])
         self.assertNotEqual(sent[0]["commandKey"], sent[1]["commandKey"])
