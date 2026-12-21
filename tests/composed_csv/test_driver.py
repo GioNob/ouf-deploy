@@ -472,3 +472,26 @@ def test_esclusione_toglie_le_dipendenze_dalle_colonne_escluse():
     assert out["fields"] == {"indirizzo": {"reason": "r"}, "x": {"dependsOn": ["y"]}}
     assert plan["fields"]["indirizzo"]["dependsOn"] == ["comune"]
     assert without_excluded(plan, set()) is plan
+
+
+def test_chiave_locale_accetta_solo_la_rimozione_di_dipendenze_uscite_dal_piano():
+    from tools.composed_csv.driver.decisions import local_key
+    report = Mock()
+    reading = {"grain": "g", "reason": "r", "key": ["d", "o"],
+               "fields": {"indirizzo": {"dependsOn": ["comune"], "reason": "v"}}}
+    offered = dict(reading, fields={"indirizzo": {"reason": "v"},
+                                    "o": {"target": {"node": "record", "role": "LOCAL_KEY", "direction": "FORWARD"}}})
+    out = local_key(report, [{"rowAction": "PROPOSE", "csvPlan": offered}], reading, "sì")
+    assert out["csvPlan"]["fields"]["o"]["target"]["role"] == "LOCAL_KEY"
+    changed = dict(offered, fields=dict(offered["fields"], indirizzo={"reason": "altro"}))
+    with self_raises():
+        local_key(report, [{"rowAction": "PROPOSE", "csvPlan": changed}], reading, "sì")
+
+
+class self_raises:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, kind, value, tb):
+        assert kind is Divergence, kind
+        return True

@@ -131,9 +131,13 @@ def local_key(report, options, reading, answer):
     plan = option["csvPlan"]
     local = local_fields(plan)
     keys = key_fields(plan)
+    # MCP può solo togliere le dipendenze da colonne uscite dal piano (escluse): il resto deve coincidere.
+    gone = {d for spec in reading.get("fields", {}).values() for d in spec.get("dependsOn", [])
+            if d not in plan.get("fields", {}) and d not in reading.get("fields", {}) and d not in keys}
+    reading, compared = without_excluded(reading, gone), without_excluded(plan, gone)
     require(local <= keys and not local_fields(reading)
             and all(plan.get(k) == reading.get(k) for k in ("grain", "reason", "answer", "key", "groups"))
-            and {k: v for k, v in plan["fields"].items() if k not in local}
+            and {k: v for k, v in compared["fields"].items() if k not in local}
             == {k: v for k, v in reading["fields"].items() if k not in local},
             "la chiave locale cambia anche altre scelte")
     return option
