@@ -118,6 +118,54 @@ class DriverTests(unittest.TestCase):
         self.assertEqual(flow.revision, 1)
         self.assertNotIn("codice_plesso", parse(self.lines.splitlines()[2])["noFit"])
 
+    def test_every_layout_has_meanings_and_queries(self):
+        for stem, oracle in parse((self.files / "expected.json").read_bytes()).items():
+            for line in (self.files / (stem + ".jsonl")).read_bytes().splitlines()[1:]:
+                plan = parse(line)
+                for name in oracle["logical"]:
+                    self.assertTrue(plan["meaning"][name])
+                    self.assertIn(plan["meaning"][name], plan["search"][name])
+
+    def test_term_priority_and_consent(self):
+        flow = Flow(Mock(tools={DECIDE}, report=Report()), "A.csv", self.raw, None, self.notes, self.oracle, None)
+        flow.items = [dict(ordinal=1, name="campo")]
+        flow.reading = dict(key=["id"], fields={})
+        flow.revision = 1
+        flow.taken = dict(search={"campo": ["descrizione"]})
+        def option(action, **kw):
+            return dict(tool=DECIDE, arguments=dict(expectedRevision=81,
+                        decisions=[dict(ordinal=1, action=action, **kw)]))
+        exclude = option("EXCLUDE")
+        search = option("REFORMULATE")
+        adopt = option("ADOPT", assessRef="fit")
+        code = "CSV_TERM_UNVERIFIABLE"
+        self.assertEqual(flow.choose([exclude, search, adopt], code)[1], adopt["arguments"])
+        self.assertEqual(flow.choose([exclude, search], code)[1]["decisions"][0]["intent"], "descrizione")
+        with self.assertRaisesRegex(NoFitBlocked, "testi esauriti"):
+            flow.choose([exclude, search], code)
+        flow.taken["noFit"] = {"campo": dict(action="exclude", reason="facoltativo")}
+        flow.reading["key"] = ["campo"]
+        with self.assertRaises(NoFitBlocked):
+            flow.choose([exclude], code)
+        flow.reading["key"] = ["id"]
+        self.assertEqual(flow.choose([exclude], code)[1]["decisions"][0]["reason"], "facoltativo")
+
+    def test_term_journal_across_pages(self):
+        report = Report()
+        report.exchange(READ, "MCP", "driver", "rpc1")
+        item = dict(ordinal=1, name=TRAP, disposition=dict(publicationRef=dict(semanticId="urn:old"),
+                    alternatives=[dict(assessRef="fit", termRef="urn:new")]))
+        report.mcp_response({}, dict(tableDraft=dict(items=[item])), {})
+        report.exchange(READ, "MCP", "driver", "rpc2")
+        option = dict(tool=DECIDE, userMessage=TRAP, arguments=dict(decisions=[
+            dict(action="ADOPT", ordinal=1, assessRef="fit", reason=TRAP)]))
+        report.mcp_response(dict(cursor="next"), dict(tableDraft=dict(items=[])),
+                            dict(reasonCode="CSV_TERM_UNVERIFIABLE", alternatives=[option]))
+        entry = report.current["exchanges"][-1]
+        self.assertEqual(entry["termAlternatives"], [dict(ordinal=1, action="ADOPT", assessRef="fit",
+                                                         termUri="urn:old", alternativeUri="urn:new")])
+        self.assertNotIn(TRAP, json.dumps(entry))
+
     def test_unverifiable_search_resumes_saved_plan(self):
         from tools.composed_csv.driver.common import fingerprint
         flow = Flow(Mock(tools={DECIDE}), "A.csv", self.raw, None, self.notes, self.oracle, None)

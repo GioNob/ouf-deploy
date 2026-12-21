@@ -207,18 +207,18 @@ class AccessTests(unittest.TestCase):
         self.assertEqual(asked, ["uno", "due"])
 
     def test_missing_text_names_the_column(self):
-        steps, asked = self.searching([None])
+        steps, asked = self.searching([None], self.registry)
         self.assertEqual(steps[0]["firstDivergence"]["reason"],
                          "manca nel registro un testo da cercare per la colonna " + self.server.header[0])
         self.assertEqual(asked, [])
 
     def test_offered_search_then_same_reading(self):
-        steps, asked = self.searching(["identificativo", "codice identificativo"])
+        steps, asked = self.searching(["identificativo", "codice identificativo"], self.registry)
         self.assertEqual([s["outcome"] for s in steps], ["PASS"] * 5, [s["firstDivergence"] for s in steps])
         self.assertEqual(asked, ["identificativo", "codice identificativo"])
 
     def test_same_search_is_not_repeated(self):
-        steps, asked = self.searching(["identificativo", "identificativo"])
+        steps, asked = self.searching(["identificativo", "identificativo"], self.registry)
         self.assertEqual(steps[0]["outcome"], "ERROR")
         self.assertEqual(asked, ["identificativo"])
 

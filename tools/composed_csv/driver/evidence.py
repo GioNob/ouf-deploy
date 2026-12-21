@@ -35,6 +35,7 @@ class Report:
                           "Pubblicazione", "Esecuzione", "Lettura UDP"), 1)]
         for step, names in zip(self.steps, CHECKS, strict=True):
             step["checks"] = dict.fromkeys(names, "NON ESEGUITO")
+        self.term_refs = {}
         self.start(1)
 
     def start(self, number):
@@ -60,6 +61,32 @@ class Report:
                 entry[key] = source[key]
         if args.get("view") in ("TABLE_DRAFT", "ROW_MODEL", "STATUS"):
             entry.update(view=args["view"], cursor=bool(args.get("cursor")))
+        draft = obs.get("tableDraft") or {}
+        if draft and not args.get("cursor"):
+            self.term_refs.clear()
+        for item in draft.get("items") or []:
+            disposition = item.get("disposition") or {}
+            self.term_refs[item["ordinal"]] = (
+                (disposition.get("publicationRef") or {}).get("semanticId"),
+                {a.get("assessRef"): a.get("termRef") for a in disposition.get("alternatives") or []})
+        if step.get("reasonCode") in ("CSV_TERM_UNVERIFIABLE", "CSV_TERMS_REJECTED",
+                                      "CSV_LINKED_PROPERTY_CHOICE", "NO_FIT_CANDIDATE"):
+            entry["termAlternatives"] = []
+            for opt in step.get("alternatives", []):
+                if opt.get("tool") != "source.analysis.decide":
+                    continue
+                for d in opt["arguments"].get("decisions", []):
+                    if type(d.get("ordinal")) is not int or d.get("action") not in ("ADOPT", "REFORMULATE", "EXCLUDE"):
+                        continue
+                    alt = dict(ordinal=d["ordinal"], action=d["action"])
+                    uri, refs = self.term_refs.get(d["ordinal"], (None, {}))
+                    ref = d.get("assessRef")
+                    if isinstance(ref, str) and re.fullmatch(r"[a-zA-Z0-9_.:-]+", ref):
+                        alt["assessRef"] = ref
+                    for key, value in (("termUri", uri), ("alternativeUri", refs.get(ref) if ref else None)):
+                        if isinstance(value, str) and re.fullmatch(r"[a-zA-Z][a-zA-Z0-9+.-]*:\S+", value):
+                            alt[key] = value
+                    entry["termAlternatives"].append(alt)
         choice = args.get("rowClassChoice") or {}
         if choice.get("action") in ("SELECT", "ABSTAIN"):
             entry["classAction"] = choice["action"]

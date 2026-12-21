@@ -318,6 +318,9 @@ def proposal(gateway, decisions, items, class_ref, revision, feedback, recheck, 
             or i.get("action") == "link" and i.keys() == {"action", "description", "reason"}
             and isinstance(i["description"], str) and i["description"].strip())
         for i in intents.values()), "intenti NO_FIT_CANDIDATE non validi")
+    meanings = choice.pop("meaning", {})
+    require(isinstance(meanings, dict) and meanings.keys() <= columns.keys() and all(
+        isinstance(m, str) and m.strip() for m in meanings.values()), "significati non validi")
     texts = choice.pop("search", {})
     require(texts.keys() <= columns.keys() and all(
         isinstance(t, list) and t and all(isinstance(x, str) and x.strip() for x in t) for t in texts.values()),

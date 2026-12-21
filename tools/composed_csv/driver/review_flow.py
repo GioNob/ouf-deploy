@@ -335,6 +335,37 @@ class Flow:
             self.report.passed("profilo e proposta")
         return DECIDE, dict(args, csvPlan=self.reading)
 
+    def unverifiable(self, offers):
+        changes = [d for a in offers for d in a["decisions"]]
+        ordinals = {d["ordinal"] for d in changes}
+        names = [i["name"] for i in self.items if i["ordinal"] in ordinals]
+        if not self.reading or len(names) != 1 or len(ordinals) != 1 or len(changes) != len(offers):
+            raise NoFitBlocked("CSV_TERM_UNVERIFIABLE: proposta assente o colonna ambigua")
+        name = names[0]
+        def alternatives(action):
+            return [a for a in offers if a["decisions"][0]["action"] == action]
+
+        adopt = [a for a in alternatives("ADOPT") if a["decisions"][0].get("assessRef")]
+        if len(adopt) == 1 and (name in self.taken.get("meaning", {}) or self.texts().get(name)):
+            args = adopt[0]
+            self.report.exchange("adopt", "chatbot", "driver")
+        else:
+            search = self.next_search(alternatives("REFORMULATE"), refused=False)
+            if search:
+                return self.search(search)
+            intent = self.taken.get("noFit", {}).get(name, {})
+            exclude = alternatives("EXCLUDE")
+            if len(exclude) != 1 or name in key_fields(self.reading) or intent.get("action") != "exclude":
+                why = "testi esauriti" if self.texts().get(name) else "testi assenti"
+                if not alternatives("REFORMULATE"):
+                    why = "ricerca non offerta"
+                raise NoFitBlocked(f"CSV_TERM_UNVERIFIABLE: {name}, {why}, nessuna alternativa autorizzata")
+            args = no_fit(exclude, self.items, self.reading, {name: intent})
+            self.reading = after_exclusions(self.reading, {name})
+            self.report.exchange("exclude", "chatbot", "driver")
+        self.asked = args["expectedRevision"], set()
+        return self.search(args)
+
     def choose(self, options, reason=None, action=None):
         calls = [(a["tool"], a["arguments"]) for a in options if a.get("tool") in self.gateway.tools]
         # Una ricerca TERMS può restituire la lettura già concordata, anche
@@ -362,10 +393,15 @@ class Flow:
         missing = reason == "NO_FIT_CANDIDATE" or any(a.get("reasonCode") == "NO_FIT_CANDIDATE" for a in options)
         linked = reason == "CSV_LINKED_PROPERTY_CHOICE" or any(
             a.get("reasonCode") == "CSV_LINKED_PROPERTY_CHOICE" for a in options)
-        if (local or missing or linked) and not self.reading and self.again:
+        term = reason == "CSV_TERM_UNVERIFIABLE" or any(
+            a.get("reasonCode") == "CSV_TERM_UNVERIFIABLE" for a in options)
+        offers = [a for tool, a in calls if tool == DECIDE and a.get("decisions")] if term else []
+        if (offers or local or missing or linked) and not self.reading and self.again:
             # MCP può chiedere la scelta successiva senza una nuova TABLE_DRAFT.
             self.revision += 1
             self.reading, self.again = self.previous_reading, None
+        if offers:
+            return self.unverifiable(offers)
         if local and self.reading:
             args = local_key(self.report, local, self.reading, self.local_answer)
             self.reading, self.proposal_key = args["csvPlan"], args["commandKey"]
@@ -616,8 +652,8 @@ class Flow:
             tool, args = self.choose(options, step.get("reasonCode"), step.get("action"))
             step = next((opt for opt in options if opt.get("arguments") is args), step)
         else:
-            if step.get("reasonCode") == "NO_FIT_CANDIDATE" and not step.get("tool"):
-                raise NoFitBlocked("NO_FIT_CANDIDATE: nessuna alternativa offerta da MCP")
+            if step.get("reasonCode") in ("NO_FIT_CANDIDATE", "CSV_TERM_UNVERIFIABLE") and not step.get("tool"):
+                raise NoFitBlocked(step["reasonCode"] + ": nessuna alternativa offerta da MCP")
             tool, args = step.get("tool"), step.get("arguments")
         require(tool in self.gateway.tools and isinstance(args, dict), "next senza strumento pubblicato o argomenti")
         dates.extend([step.get("deadline"), (human or {}).get("expiresAt")])

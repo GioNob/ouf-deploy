@@ -52,11 +52,27 @@ def encode(rows, layout, delimiter, edge, bom):
     return stream.getvalue().encode("utf-8-sig" if bom else "utf-8")
 
 
+# Vocabolario dei campi logici, indipendente dalle intestazioni fisiche.
+MEANINGS = {"ordine": "grado di istruzione", "cap": "codice di avviamento postale"}
+SYNONYMS = {
+    "codice_plesso": ("codice meccanografico", "identificativo"),
+    "comune": ("comune", "denominazione del comune"),
+    "indirizzo": ("indirizzo", "indirizzo completo"),
+    "cap": ("codice di avviamento postale", "CAP"),
+    "ordine": ("ordine di scuola",),
+    "denominazione": ("denominazione", "nome"),
+}
+
+
+def logical_fields(domain, layout):
+    return {name: HEADERS[domain][i] for i, name in layout}
+
+
 def oracle(domain, rows, layout, edge):
     # Derivato dai fatti tipizzati prima di serializzare. Nessuna lettura del CSV prodotto.
     fields = HEADERS[domain]
     key = [fields[0]]
-    expected = dict(grain=GRAINS[domain], logical={name: fields[i] for i, name in layout},
+    expected = dict(grain=GRAINS[domain], logical=logical_fields(domain, layout),
                     keys=[key, key], records=[dict(zip(fields, row)) for row in rows])
     if domain == "A":
         expected.update(keys=[key if edge else ["denominazione", "ordine"], key],
@@ -118,20 +134,14 @@ def choices(domain, edge, layout):
         # localKey vale solo se MCP non trova una proprietà pubblicata per la chiave.
         choice = {"event": "plan", "revision": revision, "csvPlan": plan,
                   "localKey": "Il codice serve solo a distinguere le righe, senza pubblicarlo."}
-        # Altre parole per la colonna, usate solo se MCP offre una nuova ricerca.
-        if domain == "C":
-            choice["search"] = {"recapito": ["indirizzo completo"]}
-        elif domain == "A":
-            search = {"codice_plesso": ["codice meccanografico", "identificativo"],
-                      "comune": ["comune", "denominazione del comune"],
-                      "indirizzo": ["indirizzo", "indirizzo completo"],
-                      "cap": ["codice di avviamento postale", "CAP"],
-                      "ordine": ["ordine di scuola", "grado di istruzione"],
-                      "denominazione": ["denominazione", "nome"]}
-            if edge:
-                names = {HEADERS[domain][i]: name for i, name in layout}
-                search = {names.get(k, k): v for k, v in search.items()}
-            choice["search"] = search
+        logical = logical_fields(domain, layout)
+        choice["meaning"] = {name: MEANINGS.get(field, f"{field.replace('_', ' ')} ({GRAINS[domain]})")
+                             for name, field in logical.items()}
+        choice["search"] = {
+            name: list(dict.fromkeys([*SYNONYMS.get(field, (field.replace("_", " "),)),
+                                      choice["meaning"][name]]))
+            for name, field in logical.items()}
+        if domain == "A":
             # MCP decide quali percorsi sono verificabili per lo stesso oggetto.
             address = dict(action="link", description="sede indirizzo del plesso",
                            reason="Collegamento alla sede non verificato. Conservo il dato nel file.")
