@@ -92,11 +92,11 @@ def a_gruppi(chi, elenco, lavoro):
             yield from squadra.map(lavoro, elenco[i:i + 200])
 
 
-def pubblica(stato):
+def pubblica(stato, voci=None):
     chi = Responsabile("titolare", "ouf.semantic.propose", "ouf.semantic.review.prepare", "ouf.semantic.approval.request")
     revisore = Responsabile("revisore", "ouf.semantic.approve", "ouf.semantic.publish")
     misure, inizio = {"stato": stato, "lotti": []}, time.monotonic()
-    elenco, scartati, bozze, pronte = list(termini(stato)), {}, [], []
+    elenco, scartati, bozze, pronte = list(termini(stato) if voci is None else voci), {}, [], []
 
     def scarta(motivo, iri):
         scartati.setdefault(motivo, []).append(iri)
@@ -143,6 +143,10 @@ def pubblica(stato):
     misure.update(publicationSetId=insieme, secondiTotali=round(time.monotonic() - inizio, 1),
                   pubblicati=riusciti,
                   scartati={k: {"quanti": len(v), "esempi": v[:3]} for k, v in sorted(scartati.items())})
+    if voci is not None:
+        if riusciti != len(voci):
+            raise SystemExit("pubblicazione incompleta")
+        return insieme
     (SESSIONI / "catalogo.json").write_text(json.dumps(misure, indent=1, ensure_ascii=False), encoding="utf-8")
     print(json.dumps(misure, ensure_ascii=False)[:3000])
     if not insieme:

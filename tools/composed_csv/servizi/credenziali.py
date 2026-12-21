@@ -17,7 +17,12 @@ cartella = Path(profilo["cartella"])
 for nome in ("verifiche", "ingestion/api"):
     (cartella / nome).mkdir(parents=True, exist_ok=True)
 scadenze = {}
+offset = time.time() - time.monotonic()
 while True:
+    attuale = time.time() - time.monotonic()
+    if abs(attuale-offset) > 60:
+        scadenze.clear()
+        offset = attuale
     for voce in profilo["voci"]:
         if time.monotonic() < scadenze.get(voce["file"], 0):
             continue

@@ -285,5 +285,13 @@ class Gateway:
 
     def confirm(self, challenge, session):
         card = session["card"]
+        from datetime import datetime, timedelta, timezone
+        from os import environ
+        extra = {}
+        if "D166_CONSENSO" in environ:
+            modo = environ["D166_CONSENSO"]
+            require(modo in ("null", "breve"), "durata consenso non valida")
+            extra["consentExpiresAt"] = None if modo == "null" else (
+                datetime.now(timezone.utc) + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
         return self.browser("review.confirm", REVIEW + "api/" + challenge + "/confirm", session,
-                            dict(configurationHash=card["configuration_hash"], expectedVersion=card["lockVersion"]))
+                            dict(configurationHash=card["configuration_hash"], expectedVersion=card["lockVersion"], **extra))

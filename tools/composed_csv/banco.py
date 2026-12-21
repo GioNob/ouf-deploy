@@ -18,6 +18,7 @@ from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
+import guasti
 import attese
 import catena
 import configura
@@ -57,8 +58,7 @@ SONDE = {
 
 
 def compose(banco: Banco, *argomenti: str, **opzioni):
-    return subprocess.run(["docker", "compose", "--env-file", str(banco.generati / "compose.env"), "-f",
-                           str(QUI / "compose.yaml"), *argomenti], text=True, encoding="utf-8", **opzioni)
+    return subprocess.run(["docker", "compose", "--env-file", str(banco.generati / "compose.env"), *guasti.file_compose(banco), *argomenti], text=True, encoding="utf-8", **opzioni)
 
 
 def strumento(banco: Banco, *argomenti: str, **opzioni):
@@ -105,6 +105,8 @@ def accendi(banco: Banco, proposte: bool = True) -> None:
     realm = banco.generati / f"realm/{banco.parametri['realm']}-realm.json"
     precedente = realm.read_bytes() if realm.exists() else None
     configura.tutto(banco)
+    if banco.parametri.get('riprese'):
+        guasti.prepara(banco)
     if precedente not in (None, realm.read_bytes()):  # realm cambiato: si importa in un archivio nuovo
         compose(banco, "--progress", "quiet", "rm", "-sf", "iam", "keycloak", "pg-iam")
     if compose(banco, "--progress", "quiet", "run", "--rm", "custodia").returncode:
@@ -115,6 +117,8 @@ def accendi(banco: Banco, proposte: bool = True) -> None:
         if compose(banco, "--progress", "quiet", "up", "-d", *opzioni, *gruppo).returncode:
             raise SystemExit("avvio non riuscito: " + ", ".join(gruppo))
         attendi(banco, gruppo, 300)
+        if indice == 0 and banco.parametri.get("riprese"):
+            compose(banco, "up", "-d", "--no-deps", "fornitore", check=True)
         if indice == 0:
             _passo(banco, "/servizi/prepara.py", "oggetti")
             _passo(banco, "/servizi/prepara.py", "emittente")
@@ -124,6 +128,10 @@ def accendi(banco: Banco, proposte: bool = True) -> None:
             raise SystemExit("migrazione di MCP fallita")
     if proposte:
         _passo(banco, "/servizi/prova.py", "proposte")
+        scelto = banco.generati / "semantic/pubblicato.json"
+        if banco.parametri.get("riprese") and not scelto.exists():
+            # Solo installazione iniziale. La prova a caldo non passa dal cambio di frame.
+            _primo_insieme(banco, "sito", scelto, {"epoch": 1})
 
 
 def _riavvia(banco: Banco, modulo: str) -> None:
@@ -176,6 +184,10 @@ def catalogo(banco: Banco, stato: str) -> None:
         compose(banco, "--progress", "quiet", "up", "-d", "--no-deps", "pg-semantic")
         configura.tutto(banco)
         _riavvia(banco, "semantic")  # volume appena creato, V33 e frame ancora assenti
+    _primo_insieme(banco, stato, scelto, precedente)
+
+
+def _primo_insieme(banco, stato, scelto, precedente):
     _passo(banco, "/servizi/catalogo.py", stato)
     insieme = json.loads((banco.dati / "sessioni/catalogo.json").read_text(encoding="utf-8"))["publicationSetId"]
     scelto.write_text(json.dumps({"stato": stato, "epoch": precedente["epoch"] + 1, "publicationSetId": insieme}))
@@ -198,7 +210,7 @@ def spegni(banco: Banco, tutto: bool) -> None:
             shutil.rmtree(cartella, ignore_errors=True)
 
 
-def giro(banco: Banco, argomenti) -> int:
+def prepara_giro(banco: Banco, argomenti):
     cartella = banco.dati / "sessioni"
     _passo(banco, "/servizi/prova.py", "sessioni", argomenti.modello)
     nome = f"{argomenti.csv.stem}-{time.strftime('%H%M%S')}"
@@ -208,12 +220,18 @@ def giro(banco: Banco, argomenti) -> int:
         shutil.copy(origine, cartella / nome / copia)
     print("rapporto:", cartella / nome / "esito.json", flush=True)
     interno = f"/sessioni/{nome}/"
-    comando = ("run", "--rm", "--no-deps", "-T", "driver", "-m", "tools.composed_csv.driver",
+    consenso = ["-e", "D166_CONSENSO="+banco.parametri.get("consenso", "null")] if banco.parametri.get("riprese") else []
+    comando = ("run", "--rm", "--no-deps", "-T", *consenso, "driver", "-m", "tools.composed_csv.driver",
                "/sessioni/driver.json", interno + "dati.csv", interno + "umano.json", interno + "esito.json",
                "--oracle", interno + "dati.oracle.json", "--open", str(argomenti.apri),
                *(f"--declare={colonna}" for colonna in argomenti.dichiara))
+    return comando, interno, cartella / nome
+
+
+def giro(banco: Banco, argomenti) -> int:
+    comando, interno, sessione = prepara_giro(banco, argomenti)
     if argomenti.guasto:
-        return _giro_con_guasto(banco, comando, cartella / nome / "registro.jsonl")
+        return _giro_con_guasto(banco, comando, sessione / "registro.jsonl")
     return compose(banco, "--progress", "quiet", *comando, "--registry", interno + "registro.jsonl").returncode
 
 
@@ -225,8 +243,20 @@ def _giro_con_guasto(banco: Banco, comando, registro: Path) -> int:
     via = attese.Via(banco)
     risposte = [r for r in registro.read_text(encoding="utf-8").splitlines() if r]
     processo = subprocess.Popen(
-        ["docker", "compose", "--env-file", str(banco.generati / "compose.env"), "-f", str(QUI / "compose.yaml"),
+        ["docker", "compose", "--env-file", str(banco.generati / "compose.env"), *guasti.file_compose(banco),
          "--progress", "quiet", *comando, "--external"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8")
+    try:
+        return _dialogo(banco, processo, via, risposte)
+    finally:
+        try:
+            via.rimetti()
+        finally:
+            if processo.poll() is None:
+                processo.kill()
+                processo.wait()
+
+
+def _dialogo(banco, processo, via, risposte):
     dinieghi = lambda da: sum('"outcome":"DENIED"' in r for r in compose(
         banco, "logs", "--no-log-prefix", "--since", da, "m8", capture_output=True).stdout.splitlines())
     prodotto = data = None
@@ -464,7 +494,13 @@ def main() -> None:
     comando.add_argument("--apri", type=int, default=0)
     comando.add_argument("--dichiara", action="append", default=[], metavar="COLONNA")
     comando.add_argument("--guasto", action="store_true")
+    comandi.add_parser("riprese", help="prove D-166 sul banco isolato gia acceso")
     argomenti = analisi.parse_args()
+    if argomenti.comando == "riprese":
+        import riprese
+        if argomenti.config == QUI / "banco.json":
+            argomenti.config = QUI / "d166/banco.json"
+        raise SystemExit(riprese.esegui(Banco.carica(argomenti.config), sys.modules[__name__]))
     banco = Banco.carica(argomenti.config)
     if argomenti.comando == "costruisci":
         for modulo in argomenti.moduli or MODULI:

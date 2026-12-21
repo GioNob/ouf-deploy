@@ -63,7 +63,12 @@ def bundle(banco: Banco) -> dict:
                  "include_analysis_batch_start=True,include_row_model=True,include_row_model_v2=True,"
                  "include_row_model_exchange=True" + f",analysis_batch_contract={MANDATO_V3!r},csv_local_key={banco.opzioni_csv})")
     esegui(sys.executable, "-c", programma, uscita, (sorgente.parent / "gateway.base").read_text(), cwd=sorgente)
-    return json.loads((uscita / "bundle.json").read_text(encoding="utf-8"))
+    testo = (uscita / "bundle.json").read_text(encoding="utf-8")
+    if banco.parametri.get("riprese"):
+        if not all(s in testo for s in ("ouf.lot-recheck.v1", "attestationRef", "publicationHash", "candidateHash")):
+            raise ValueError("contratto recheck assente dal bundle Gateway")
+        (uscita / "bundle.sha256").write_text(hashlib.sha256((uscita / "bundle.json").read_bytes()).hexdigest())
+    return json.loads(testo)
 
 
 def _pubblico_mcp(banco: Banco) -> dict:
@@ -152,6 +157,11 @@ def gateway(banco: Banco, documento: dict) -> None:
             "nginx_config": {"worker_processes": 4, "error_log_level": "warn", "envs": ["OIDC_SECRET", *CHIAVI_GATEWAY]}}
         if privato:
             configurazione["nginx_config"]["http_server_location_configuration_snippet"] = "\n".join(tls_monte)
+        if privato and banco.parametri.get("riprese"):
+            configurazione["apisix"]["extra_lua_path"] = "/tempo/?.lua"
+            plugin.append("riprese")
+            for rotta in rotte:
+                rotta["plugins"]["riprese"] = {}
         certificato = {"id": nome, "cert": leggi(banco, "tls", nome + ".pem"), "key": leggi(banco, "tls", nome + ".key"),
                        "snis": [banco.nome(n) for n in (("interno", "scambio") if privato else ("api",))]}
         if privato:
@@ -226,6 +236,10 @@ def onboarding(banco: Banco, voci: list) -> None:
         "ouf": {
             "iam": _iam(banco), "runtime-publications": {"tenant-id": tenant},
             "authorization": {
+                **({"row-control": {
+                    "revocation-client": "ouf-identita", "revocation-scope": "ouf.authorization.row-revocations.write",
+                    "revocation-gateway-sha256": "sha256:" + impronta(banco, "revoche")}}
+                    if banco.parametri.get("riprese") else {}),
                 "owner-refresh-ms": 5000,
                 "bootstrap": {"admin-issuer": banco.emittente, "admin-tenant": tenant,
                               "superadmin-subject": soggetti(banco)["admin"], "superadmin-role": ""},
@@ -313,6 +327,11 @@ def semantic(banco: Banco) -> None:
                                "attest-uri": interno + "attest", "invalidate-uri": interno + "catalog-changed",
                                "token-endpoint": banco.emittente + "/protocol/openid-connect/token",
                                "client-id": "ouf-semantic", "client-secret-file": f"{SEGRETI}/ouf-semantic"}}}}}
+    if banco.parametri.get("riprese"):
+        comune["ouf"]["semantic"]["discovery-recovery"] = {"max-attempts": 1}
+        comune["ouf"]["semantic"]["providers"].update({
+            "source-policy": "NATIONAL_THEN_MIRROR",
+            "schema-gov": {"enabled": True, "gateway-base-url": f"https://{banco.nome('fornitore')}:8443"}})
     _json(banco.generati / "semantic/application.yml", comune)
     # v2 pretende che Semantic stesso verifichi il certificato: un proxy davanti verrebbe respinto.
     _json(banco.generati / "semantic-tls/application.yml", {**comune, "server": {
@@ -443,6 +462,8 @@ def credenziali(banco: Banco, risorse: list) -> None:
 def strumenti(banco: Banco) -> None:
     """Parametri dei programmi che agiscono come persona o preparano l'infrastruttura."""
     _json(banco.generati / "strumenti.json", {
+        **({"revoche": f"https://{banco.nome('onboarding')}:{P_TLS}/api/internal/v1/authorization/row-revocations"}
+           if banco.parametri.get("riprese") else {}),
         "pubblica": banco.pubblica, "privata": f"https://{banco.nome('interno')}:{P_PRIVATA}",
         "emittente": banco.emittente, "tenant": banco.parametri["tenant"],
         "chatbot": {"client": "ouf-chatbot", "ritorno": iam.RITORNO_CHATBOT},

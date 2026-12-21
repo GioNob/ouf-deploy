@@ -88,6 +88,7 @@ def realm(banco: Banco, voci: list, risorse: list) -> dict:
     # Scope legati a un ruolo: Keycloak li mette nel token solo di chi ha il ruolo, servizi compresi.
     riservati = catalogo.scope_gateway(banco, voci)
     ruolo = lambda s: "scope:" + s
+    revoca_csv = ["ouf.authorization.row-revocations.write"] if banco.parametri.get("riprese") else []
     conti = {"ouf-identita": {"clientRoles": {"realm-management": ["view-users"]}}}
     tenant = banco.parametri["tenant"]
     di_persona = [*_comuni(banco), _attributo("tenant_id"),
@@ -108,7 +109,7 @@ def realm(banco: Banco, voci: list, risorse: list) -> dict:
         client.append(_servizio(banco, nome, optionalClientScopes=sorted(facoltativi)))
     client += [
         # Profilo M8 v3: Authorization rilegge persona e ruoli e introspeziona il token. Nessuno scope di ouf.
-        _servizio(banco, "ouf-identita"),
+        _servizio(banco, "ouf-identita", **({"optionalClientScopes": revoca_csv} if revoca_csv else {})),
         _client(banco, banco.parametri["udienza"], []),
         _client(banco, "ouf-chatbot", di_persona, redirectUris=[RITORNO_CHATBOT],
                 # Un giro intero del driver usa un solo token: il rinnovo spetta al connettore, che qui non c'è.
@@ -141,7 +142,7 @@ def realm(banco: Banco, voci: list, risorse: list) -> dict:
         "clientScopes": [
             {"name": s, "protocol": "openid-connect", "attributes": {
                 "include.in.token.scope": "true", "display.on.consent.screen": "false"}}
-            for s in sorted({*umani, *servizi, *riservati, catalogo.RECUPERO})] + [
+            for s in sorted({*umani, *servizi, *riservati, *revoca_csv, catalogo.RECUPERO})] + [
             # Keycloak introspeziona un token solo per un client compreso nella sua udienza: la porta lo scope di revoca, chiesto apposta.
             {"name": SCOPE_REVOCA, "protocol": "openid-connect", "protocolMappers": [
                 _mappa("udienza", "oidc-audience-mapper", **{"included.custom.audience": "ouf-identita"})],

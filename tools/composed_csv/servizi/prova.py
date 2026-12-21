@@ -162,6 +162,19 @@ STABILI = {"ouf.udp.lot.ingestion.head.read": ("ouf-ingestion", "ingestion-intak
            "ouf.onboarding.row-model.invalidate": ("ouf-semantic", "source", {})}
 
 
+def revoca(capability):
+    admin = Persona("admin")
+    servizio = STABILI[capability][0]
+    nome = f"stabile-{servizio}-{capability}"
+    candidati = [g["grantId"] for g in _concessioni(admin)
+                 if g["capabilityId"] == capability and g.get("servicePrincipalId") == servizio]
+    if candidati != [nome]:
+        raise SystemExit("concessione stabile non univoca")
+    proponi(admin, nome, {"operation": "REVOKE", "grantId": nome, "reason": "Ripresa CSV D-166"})
+    if any(g["grantId"] == nome for g in _concessioni(admin)):
+        raise SystemExit("revoca non pubblicata")
+
+
 def permessi(*richiesti):
     """Propone e conferma i permessi stabili indicati; senza argomenti, tutti."""
     admin = Persona("admin")
@@ -309,4 +322,4 @@ if __name__ == "__main__":
         mostra("ok" if ammesso else "ERRORE", corpo, 6000)
         raise SystemExit(not ammesso)
     else:
-        {"caricamento": caricamento, "regole": regole, "permessi": permessi, "ruolo": ruolo, "proposte": proposte, "sessioni": sessioni, "ritrova": ritrova, "negative": negative}[comando](*resto)
+        {"caricamento": caricamento, "regole": regole, "permessi": permessi, "revoca": revoca, "ruolo": ruolo, "proposte": proposte, "sessioni": sessioni, "ritrova": ritrova, "negative": negative}[comando](*resto)

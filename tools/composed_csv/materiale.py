@@ -72,7 +72,8 @@ def _pki(banco: Banco) -> None:
         (x509.KeyUsage(False, False, False, False, False, True, True, False, False), True),
         (x509.SubjectKeyIdentifier.from_public_key(chiave_ca.public_key()), False)])
     (cartella / "ca.pem").write_bytes(ca.public_bytes(serialization.Encoding.PEM))
-    for identita, nomi in IDENTITA.items():
+    identita_test = {"revoche": ["revoche"], "fornitore": ["fornitore"]} if banco.parametri.get("riprese") else {}
+    for identita, nomi in (IDENTITA | identita_test).items():
         chiave = rsa.generate_private_key(65537, 2048)
         foglia = _certificato(_nome(identita), ca.subject, chiave.public_key(), chiave_ca, 60, [
             (x509.BasicConstraints(ca=False, path_length=None), True),

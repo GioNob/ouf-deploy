@@ -61,6 +61,11 @@ def copia(banco: Banco, modulo: str, cartella: str = "sorgenti") -> str:
         impronta.update(archivio)
         with tarfile.open(fileobj=io.BytesIO(archivio)) as tar:
             tar.extractall(destinazione, filter="data")
+    if patch := banco.moduli[modulo].get("applica"):
+        from contratti.gateway166 import componi
+        registro = componi(_git, origine, destinazione, rif, patch)
+        impronta.update(registro)
+        (destinazione.parent / "gateway.d166.json").write_bytes(registro)
     # Le correzioni valgono per la versione di banco.json: una versione scelta con --rif si prova com'è.
     correzioni = [] if banco.moduli[modulo].get("intatto") else sorted((banco.dati / "correzioni" / modulo).glob("*.patch"))
     for correzione in correzioni:
@@ -72,6 +77,8 @@ def copia(banco: Banco, modulo: str, cartella: str = "sorgenti") -> str:
         print(f"{modulo}: corretto nella copia con {correzione.name}", flush=True)
     base = impronta.hexdigest()[:40] if rif == "copia" else _git(origine, "rev-parse", "HEAD" if rif == "lavoro" else rif).decode().strip()
     (destinazione.parent / f"{modulo}.base").write_text(base)
+    if banco.parametri.get("riprese"):
+        (destinazione.parent / f"{modulo}.sha256").write_text(impronta.hexdigest())
     return impronta.hexdigest()[:16]
 
 

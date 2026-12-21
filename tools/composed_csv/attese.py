@@ -24,10 +24,22 @@ FASI = (("due rinvii di fila", 0, ((4.5, 6.1), (14.5, 18.1))),
 class Via:
     """Collegamento di Authorization verso Onboarding: toglierlo produce un vero 503 di M8."""
 
-    def __init__(self, banco):
+    def __init__(self, banco, servizio='onboarding'):
         self.rete, self.contenitore = f"{banco.progetto}_rete", f"{banco.progetto}-onboarding-tls-1"
         self.nomi = ["onboarding-tls", banco.nome("onboarding"), banco.nome("authorization")]
+        if servizio != "onboarding":
+            if servizio not in ("semantic", "udp", "ingestion"):
+                raise ValueError(servizio)
+            self.contenitore = f"{banco.progetto}-{servizio}-tls-1"
+            self.nomi = [servizio + "-tls", banco.nome(servizio)]
         self.aperta = True
+
+    def __enter__(self):
+        self.togli()
+        return self
+
+    def __exit__(self, *exc):
+        self.rimetti()
 
     def togli(self):
         subprocess.run(["docker", "network", "disconnect", self.rete, self.contenitore], check=True)
