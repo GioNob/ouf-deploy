@@ -195,16 +195,27 @@ def minio(banco: Banco) -> None:
     if subprocess.run(["docker", "image", "inspect", immagine], capture_output=True).returncode:
         cartella = banco.dati / "minio"
         cartella.mkdir(exist_ok=True)
-        print("minio: scaricamento e verifica", flush=True)
-        for tentativo in range(2):
-            try:
-                with urllib.request.urlopen(origine["url"], timeout=300) as risposta:
-                    contenuto = risposta.read()
-                break
-            except ssl.SSLError as errore:
-                if tentativo or errore.reason != "DECRYPTION_FAILED_OR_BAD_RECORD_MAC":
-                    raise SystemExit(f"minio: download TLS fallito: {errore}") from errore
-                print("minio: errore TLS durante la lettura, riprovo da zero", flush=True)
+        locale = cartella / "minio"
+        contenuto = locale.read_bytes() if locale.is_file() else b""
+        if hashlib.sha256(contenuto).hexdigest() == origine["sha256"]:
+            print("minio: binario già presente e verificato", flush=True)
+        else:
+            print("minio: scaricamento e verifica", flush=True)
+            tentativi = int(origine.get("tentativi", 8))
+            for tentativo in range(tentativi):
+                try:
+                    with urllib.request.urlopen(origine["url"], timeout=300) as risposta:
+                        contenuto = risposta.read()
+                    if hashlib.sha256(contenuto).hexdigest() == origine["sha256"]:
+                        break
+                    print("minio: impronta diversa, riprovo da zero", flush=True)
+                except ssl.SSLError as errore:
+                    if errore.reason != "DECRYPTION_FAILED_OR_BAD_RECORD_MAC":
+                        raise SystemExit(f"minio: download TLS fallito: {errore}") from errore
+                    print("minio: errore TLS durante la lettura, riprovo da zero", flush=True)
+                if tentativo + 1 == tentativi:
+                    raise SystemExit("minio: download fallito dopo tutti i tentativi")
+                time.sleep(min(60, 5 * (tentativo + 1)))
         if hashlib.sha256(contenuto).hexdigest() != origine["sha256"]:
             raise SystemExit("minio: impronta del binario diversa da quella attesa")
         (cartella / "minio").write_bytes(contenuto)
