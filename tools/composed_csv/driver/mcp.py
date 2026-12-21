@@ -142,10 +142,7 @@ class Gateway:
 
     def call(self, name, args):
         require(name in self.tools, "strumento assente o fuori perimetro")
-        if name != WAIT:
-            self.read_args = args
-        elif "resumeArguments" in args:
-            self.read_args = args["resumeArguments"]
+        self.read_args = args.get("resumeArguments", {}) if name == WAIT else args
         result = self.rpc("tools/call", name=name, arguments=args)
         body = result.get("structuredContent")
         if body is None:
@@ -153,6 +150,7 @@ class Gateway:
         step = body.get("next")
         require(isinstance(step, dict), "next mancante")
         obs = (body.get("observation") or {}) if name == WAIT else body
+        self.report.mcp_response(self.read_args, obs, step)
         self.report.record(body, obs, obs.get("data", {}), step)
         self.envelope = body
         error = result.get("isError", False)

@@ -113,7 +113,7 @@ class AccessTests(unittest.TestCase):
     def postponed(self, change):
         self.load("C")
         refused = []
-        self.lines = self.lines.splitlines()[0] + b"\n" + self.lines
+        # La stessa scelta rinviata non richiede una seconda decisione nel copione.
         def wire(cfg, method, path, headers, body, timeout):
             req = json.loads(body) if path == "/mcp" else {}
             params = req.get("params", {})

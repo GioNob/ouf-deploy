@@ -61,12 +61,11 @@ def row_class(gateway, decisions, options, row, columns):
         selected = row.get("recommendedRef") if row.get("recommendedRef") in refs else refs[0]
         return next(a for a in options if a["rowClassChoice"].get("classRef") == selected)
     abstain = [a for a in options if a["rowClassChoice"].get("action") == "ABSTAIN"]
-    if searched is not None and abstain:
+    if searched is not None and abstain and intent is None:
         # Anche un rinvio di MCP riusa il motivo, senza consumare un altro evento.
         decisions.class_retries = getattr(decisions, "class_retries", 0) + 1
-        if intent is None:
-            require(decisions.class_retries <= 3, "nessuna classe trovata con la descrizione della persona")
-            return dict(abstain[0], rowClassChoice=dict(abstain[0]["rowClassChoice"], reason=searched))
+        require(decisions.class_retries <= 3, "nessuna classe trovata con la descrizione della persona")
+        return dict(abstain[0], rowClassChoice=dict(abstain[0]["rowClassChoice"], reason=searched))
     choice = intent or decisions.choose(gateway, "class", columns=columns, candidates=refs,
                                         recommended=row.get("recommendedRef"))
     if "acceptable" in choice:
@@ -79,15 +78,22 @@ def row_class(gateway, decisions, options, row, columns):
                    and re.split(r"[/#:]", ref)[-1] in names]
         if len(matches) > 1:
             raise NoFitBlocked("più classi accettabili per la riga")
+        decisions.class_intent = choice
         if matches:
             return matches[0]
         if not abstain:
             raise NoFitBlocked("nessuna classe accettabile e astensione non offerta")
         require(len(abstain) == 1, "astensione ambigua")
-        if getattr(decisions, "class_retries", 0) > 3:
+        # Un rinvio sulla stessa revisione non è un nuovo esito della ricerca.
+        revision = abstain[0]["expectedRevision"]
+        if revision != getattr(decisions, "class_revision", None):
+            decisions.class_retries = getattr(decisions, "class_retries", 0) + 1
+            decisions.class_revision = revision
+        if decisions.class_retries > 4:
             raise NoFitBlocked("nessuna classe accettabile dopo la ricerca con la descrizione")
-        decisions.class_intent = choice
-        selected = "abstain"
+        # MCP usa reason come query letterale. La motivazione del copione può
+        # contenere testo ulteriore che non fa parte del nome cercato.
+        return dict(abstain[0], rowClassChoice=dict(abstain[0]["rowClassChoice"], reason=choice["intent"].strip()))
     else:
         require(choice.keys() == {"event", "select", "reason"} and choice["reason"].strip(),
                 "scelta della classe non valida")

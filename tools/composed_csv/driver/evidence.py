@@ -46,7 +46,37 @@ class Report:
         entry = dict(operation=name, producer=producer, consumer=consumer)
         if rpc_id:
             entry["rpcId"] = rpc_id
+            entry.update(action=None, reasonCode=None, revision=None)
         self.current["exchanges"].append(entry)
+
+    def mcp_response(self, args, obs, step):
+        entry = self.current["exchanges"][-1]
+        for key in ("action", "reasonCode"):
+            value = step.get(key)
+            if isinstance(value, str) and re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]{0,95}", value):
+                entry[key] = value
+        for key, source in (("revision", obs), ("expectedRevision", args)):
+            if type(source.get(key)) is int:
+                entry[key] = source[key]
+        if args.get("view") in ("TABLE_DRAFT", "ROW_MODEL", "STATUS"):
+            entry.update(view=args["view"], cursor=bool(args.get("cursor")))
+        choice = args.get("rowClassChoice") or {}
+        if choice.get("action") in ("SELECT", "ABSTAIN"):
+            entry["classAction"] = choice["action"]
+        # Solo le SELECT di next sono offerte. La bozza può elencare altre
+        # classi. Non copiare userMessage, reason, evidenze o definizioni.
+        choices = [(opt.get("arguments") or {}).get("rowClassChoice")
+                   for opt in step.get("alternatives", []) if opt.get("tool") == "source.analysis.decide"]
+        if any(choices) or step.get("reasonCode") == "TABLE_ROW_CLASS_REQUIRED":
+            row = (obs.get("tableDraft") or {}).get("rowClass") or {}
+            candidates = [row.get("preferred"), *(row.get("alternatives") or [])]
+            labels = {c["classRef"]: c["label"] for c in candidates if c and "classRef" in c
+                      and isinstance(c.get("label"), str)}
+            entry["classes"] = []
+            for option in choices:
+                ref = (option or {}).get("classRef")
+                if isinstance(ref, str) and re.fullmatch(r"[a-zA-Z][a-zA-Z0-9+.-]*:\S+", ref):
+                    entry["classes"].append(dict(iri=ref, label=labels.get(ref) or re.split(r"[/#:]", ref)[-1]))
 
     def record(self, *objects):
         # Solo etichette tecniche. Testi liberi, link, token e valori CSV non vanno nel rapporto.

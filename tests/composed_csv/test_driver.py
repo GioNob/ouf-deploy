@@ -439,9 +439,9 @@ class DriverTests(unittest.TestCase):
         decisions = Decisions(io.BytesIO(self.lines))
         gateway = Mock(report=Report(), limits=self.doc["limits"])
         options = [dict(rowClassChoice=dict(action="SELECT", classRef=c)) for c in ("Address", "Identifier")]
-        options.append(dict(rowClassChoice=dict(action="ABSTAIN")))
+        options.append(dict(expectedRevision=17, rowClassChoice=dict(action="ABSTAIN")))
         answer = row_class(gateway, decisions, options, {}, [])
-        self.assertEqual(answer["rowClassChoice"], dict(action="ABSTAIN", reason=parse(self.lines.splitlines()[0])["reason"]))
+        self.assertEqual(answer["rowClassChoice"], dict(action="ABSTAIN", reason=parse(self.lines.splitlines()[0])["intent"]))
         options.append(dict(rowClassChoice=dict(action="SELECT", classRef="https://example.org/#PuntoDiErogazioneDelServizio")))
         self.assertIs(row_class(gateway, decisions, options, dict(recommendedRef="Address"), []), options[-1])
 
@@ -452,6 +452,41 @@ class DriverTests(unittest.TestCase):
         self.offer_other_class()
         self.assertEqual(self.drive()[0]["outcome"], "BLOCKED")
         self.assertFalse(self.server.chosen)
+
+    def test_class_next_after_direct_or_transient_wait(self):
+        for deferred in (False, True):
+            with self.subTest(deferred=deferred):
+                decisions = Decisions(io.BytesIO(self.lines))
+                gateway = Mock(tools={READ, DECIDE, "ouf.wait"}, report=Report(), limits=self.doc["limits"])
+                flow = Flow(gateway, "A.csv", self.raw, decisions, self.notes, self.oracle, None)
+                flow.observe(dict(analysisId="a", phase="ROW_CLASSES", revision=17), {}, {})
+                if deferred:
+                    poll = dict(action="POLL", tool="ouf.wait", arguments={"ref": "private"},
+                                reasonCode="TRANSIENT_OWNER_WAIT")
+                    flow.observe({}, poll, {}, waiting=True)
+                    self.assertEqual(flow.follow(poll), ("ouf.wait", poll["arguments"]))
+                read = dict(analysisId="a", view="TABLE_DRAFT")
+                nxt = dict(action="CALL_TOOL", tool=READ, arguments=read)
+                draft = dict(analysisId="a", phase="CLASS_CHOICE", revision=20, tableReviewId="r",
+                             profileRef=None, catalogHash="a"*64, rowClass={})
+                obs = dict(analysisId="a", phase="CLASS_CHOICE", revision=20)
+                flow.observe(dict(obs, tableDraft=draft) if deferred else obs, nxt, {}, waiting=True)
+                self.assertEqual(flow.follow(nxt), (READ, read))
+                flow.observe(dict(obs, tableDraft=draft), {}, read)
+                base = dict(analysisId="a", batchId="r", expectedRevision=20, commandKey="k")
+                abstain = dict(base, rowClassChoice=dict(action="ABSTAIN"))
+                options = [dict(tool=DECIDE, arguments=abstain)]
+                step = dict(action="BLOCKED", reasonCode="TABLE_ROW_CLASS_REQUIRED", alternatives=options)
+                for _ in range(5):
+                    tool, args = flow.follow(step)
+                    self.assertEqual(tool, DECIDE)
+                    self.assertEqual(args, dict(base, rowClassChoice=dict(action="ABSTAIN",
+                                         reason=parse(self.lines.splitlines()[0])["intent"])))
+                selected = dict(base, commandKey="new", rowClassChoice=dict(action="SELECT",
+                                classRef="urn:test:" + decisions.class_intent["acceptable"][0]))
+                options.append(dict(tool=DECIDE, arguments=selected))
+                self.assertEqual(flow.follow(step), (DECIDE, selected))
+                self.assertEqual((flow.draft_revision, flow.revision), (20, 0))
 
     def test_divergence_r2(self):
         for field in ("previousPlan", "previousFeedback", "receiptRef", "generation", "basisHash"):
@@ -500,6 +535,14 @@ class DriverTests(unittest.TestCase):
             with self.assertRaises(FileExistsError):
                 main()
         body = path.read_bytes()
+        journal = path.with_suffix(".mcp.jsonl").read_bytes()
+        self.assertNotIn(TRAP.encode(), journal)
+        calls = list(map(parse, journal.splitlines()))
+        self.assertEqual(len(calls), sum("rpcId" in e for s in parse(body)["steps"] for e in s["exchanges"]))
+        offered = next(e for e in calls if e["reasonCode"] == "TABLE_ROW_CLASS_REQUIRED")
+        self.assertEqual((offered["operation"], offered["action"], offered["revision"]), (READ, "BLOCKED", 17))
+        self.assertEqual(offered["classes"], [dict(iri=self.server.class_ref,
+                                                 label=self.server.class_ref.split(":")[-1])])
         self.assertNotIn(TRAP.encode(), body)
         self.assertEqual(parse(body)["steps"][1]["outcome"], "PASS")
         self.assertEqual(parse(body)["steps"][4]["outcome"], "NON ESEGUITO IN PARTE")

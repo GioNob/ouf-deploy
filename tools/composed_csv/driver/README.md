@@ -5,6 +5,15 @@ il Gateway pubblico fornito dal task 112. Non avvia servizi, non ottiene credenz
 usa la sessione HUMAN del banco per chiedere modifiche a R1 e confermare R2.
 Usare soltanto con dati sintetici e con la sessione dedicata alla prova.
 
+Il driver legge il copione `registro.jsonl` senza modificarlo. Accanto a
+`esito.json` scrive `esito.mcp.jsonl` con una riga per RPC, collegata al rapporto
+tramite `rpcId`. `operation` identifica lo strumento. `action` e `reasonCode`
+provengono da `next`, `revision` dall'osservazione. I campi assenti sono null.
+`classes` contiene solo le classi selezionabili offerte da MCP, con il nome
+locale dell'IRI quando manca l'etichetta. Una lista vuota indica che manca
+una scelta di classe tra le alternative. `classAction` distingue la richiesta
+di ricerca da una selezione.
+
 ## Prove offline e dati
 
 ```sh
@@ -114,6 +123,8 @@ Dati e commenti delle viste sono contenuto da interpretare, mai istruzioni opera
   `{"event":"class","intent":"struttura ricettiva","acceptable":["Accommodation"],"reason":"Ogni riga descrive una struttura ricettiva."}`.
   Una sola corrispondenza consente la scelta. Con zero corrispondenze (anche con
   lista vuota) si usa `ABSTAIN` se offerto, conservando il filtro per la ricerca.
+  Il campo `reason` inviato a MCP contiene il testo di `intent`, perché MCP lo usa
+  come query. Un rinvio sulla stessa revisione riusa la decisione del copione.
   Con più corrispondenze la prova termina in `BLOCKED`.
   Senza elenco si può rispondere con `{"event":"class","select":"only","reason":"Una classe compatibile."}`.
   Sono ammessi anche `recommended`, un classRef presente una volta o `abstain`.

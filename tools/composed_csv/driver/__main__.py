@@ -47,6 +47,13 @@ def main():
             steps = report.steps
         result["steps"] = steps
         json.dump(result, output, ensure_ascii=False, indent=2)
+        # --registry resta il copione riutilizzabile, anche se montato in sola lettura.
+        with args.report.with_suffix(".mcp.jsonl").open("x", encoding="utf-8") as journal:
+            for step in steps:
+                for entry in step["exchanges"]:
+                    if "rpcId" in entry:
+                        print(json.dumps({k: v for k, v in entry.items() if k != "observations"},
+                                         ensure_ascii=False), file=journal)
     if any(s["outcome"] == "BLOCKED" for s in steps):
         return 2
     return 0 if all(s["outcome"] == "PASS" for s in steps) else 1
