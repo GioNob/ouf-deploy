@@ -179,6 +179,9 @@ public class CatenaBuste {
     var vera=mock(JdbcClient.MappedQuerySpec.class);
     when(vera.single()).thenReturn(true);
     when(s.query(Boolean.class)).thenReturn(vera);
+    var epoca=mock(JdbcClient.MappedQuerySpec.class);
+    when(epoca.single()).thenReturn(1L);
+    when(s.query(Long.class)).thenReturn(epoca);
     return s;
   }
 }

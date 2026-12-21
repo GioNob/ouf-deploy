@@ -86,7 +86,10 @@ public class CatenaPratica {
     when(righe.listOfRows()).thenAnswer(c->List.of(esecuzione));
     when(s.query()).thenReturn(righe);
     var una=mock(JdbcClient.MappedQuerySpec.class);
-    when(una.optional()).thenAnswer(c->Optional.of(testa));
+    // La query di chiusura restituisce una riga senza causa di chiusura.
+    if(sql.equals(RowCsvExecution.CLOSURE.formatted(":p")))
+      when(una.optional()).thenReturn(Optional.of(Optional.empty()));
+    else when(una.optional()).thenAnswer(c->Optional.of(testa));
     when(s.query(any(RowMapper.class))).thenReturn(una);
     var testo=mock(JdbcClient.MappedQuerySpec.class);
     when(testo.optional()).thenAnswer(c->Optional.ofNullable(note));
