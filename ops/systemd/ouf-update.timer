@@ -1,0 +1,9 @@
+[Unit]
+Description=OUF hourly update tick
+
+[Timer]
+OnCalendar=hourly
+Persistent=true
+
+[Install]
+WantedBy=timers.target

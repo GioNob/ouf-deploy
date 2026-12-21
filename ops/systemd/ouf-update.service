@@ -1,0 +1,12 @@
+[Unit]
+Description=OUF update reconciliation and surveillance tick
+ConditionPathExists=/opt/ouf-a2/updates.json
+After=network-online.target docker.service
+
+[Service]
+Type=oneshot
+UMask=0077
+ExecStart=/usr/bin/python3 -I -B /opt/ouf-a2/lib/update_tick.py
+NoNewPrivileges=yes
+PrivateTmp=yes
+TimeoutStartSec=30min

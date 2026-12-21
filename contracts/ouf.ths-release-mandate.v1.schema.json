@@ -1,0 +1,89 @@
+{
+  "title": "ouf.ths-release-mandate.v1",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "tenantId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096
+    },
+    "installationRef": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096
+    },
+    "componentRef": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096
+    },
+    "decisionRef": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096
+    },
+    "proposalHash": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "deployCommit": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{40}$"
+    },
+    "workflowRef": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096
+    },
+    "currentImageId": {
+      "type": "string",
+      "pattern": "^sha256:[a-f0-9]{64}$"
+    },
+    "targetImageId": {
+      "type": "string",
+      "pattern": "^sha256:[a-f0-9]{64}$"
+    },
+    "releaseRunRef": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096
+    },
+    "releasePlanHash": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "contract": {
+      "const": "ouf.ths-release-mandate.v1"
+    },
+    "phases": {
+      "const": [
+        "apply"
+      ]
+    },
+    "revoked": {
+      "const": false
+    },
+    "expiresAt": {
+      "type": "string",
+      "format": "date-time"
+    }
+  },
+  "required": [
+    "tenantId",
+    "installationRef",
+    "componentRef",
+    "decisionRef",
+    "proposalHash",
+    "deployCommit",
+    "workflowRef",
+    "currentImageId",
+    "targetImageId",
+    "releaseRunRef",
+    "releasePlanHash",
+    "contract",
+    "phases",
+    "revoked",
+    "expiresAt"
+  ]
+}

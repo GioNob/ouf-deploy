@@ -1,5 +1,9 @@
 # Stato corrente OUF
 
+21 dicembre 2026 - Task 179, [D-163 A](OUF_UPDATE_SURVEILLANCE.md). Codice locale,
+interruttori spenti. Prima classe prevista MCP senza migrazioni. Attesi endpoint
+owner e prove integrate di recupero. Nessun rilascio o cambio dello stato storage.
+
 15 dicembre 2026 · Task 94-c. L'[impronta v5 di D-144](design/SEMANTIC_ROW_MODEL_SWITCHES.md#materiali-e-credenziali-runtime-task-94)
 conserva i byte della configurazione e verifica le credenziali opache
 tramite struttura e metadati stabili, anche sul CID entrante. Gli URL

@@ -26,6 +26,11 @@ MODELS = ("transition_journal", "gated_creation_plan", "gated_process_observatio
 QUOTA_DB_FIELDS = {"postgresCid": "postgresCid", "socket": "socket", "user": "adminUser", "database": "database", "schema": "ownerRole"}
 
 def library_sources():
+    yield "update_core.py", "tools/update_surveillance/core.py"
+    yield "update_tick.py", "tools/update_surveillance/tick.py"
+    for suffix in ("timer", "service"):
+        unit = "ouf-update." + suffix
+        yield unit, "ops/systemd/" + unit
     for directory, modules in (("privileged_executor", LIB), ("semantic_application_cutover", MODELS),
                                ("semantic_provider_r3", ("semantic_identity_v25",))):
         for module in modules:
@@ -537,6 +542,12 @@ def main(argv=None) -> None:
               and not (existing(current) and json.loads(current.read_bytes()).get("contract") == "ouf.a2-initial.v1"),
               "PROMOTION_REQUIRED")
         install(files, spec)
+        if (ROOT / "updates.json").exists():
+            safe(ROOT / "updates.json")
+            unit = ROOT / "lib" / "ouf-update"
+            subprocess.run(["systemctl", "link", str(unit.with_suffix(".service"))], check=True)
+            subprocess.run(["systemctl", "daemon-reload"], check=True)
+            subprocess.run(["systemctl", "enable", "--now", str(unit.with_suffix(".timer"))], check=True)
     print("OUF_A2_INSTALLED")
 
 
