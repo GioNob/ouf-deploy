@@ -31,6 +31,18 @@ class DriverTests(unittest.TestCase):
         self.view = io.BytesIO()
         self.load("A")
 
+    def test_class_poll_stops_on_manual_wait_block(self):
+        flow = Flow(Mock(tools={DECIDE, "ouf.wait"}), "A.csv", self.raw, None, self.notes, self.oracle, None)
+        poll = dict(action="POLL", reasonCode="ANALYSIS_RUNNING", tool="ouf.wait", arguments={"ref": "private"})
+        self.assertEqual(flow.follow(poll), ("ouf.wait", poll["arguments"]))
+        manual = dict(action="WAIT_FOR_HUMAN", reasonCode="WAIT_RESOURCE_CHANGED", userMessage="private")
+        with patch("sys.stderr", new_callable=io.StringIO) as stderr:
+            with self.assertRaisesRegex(Divergence, "MCP BLOCKED WAIT_RESOURCE_CHANGED"):
+                flow.follow(dict(action="BLOCKED", reasonCode="WAIT_RESOURCE_CHANGED",
+                                 actor="OPERATOR", alternatives=[manual]))
+        self.assertIn("WAIT_FOR_HUMAN", stderr.getvalue())
+        self.assertNotIn("private", stderr.getvalue())
+
     def test_key_search_before_local_or_exhaustion(self):
         for outcome in ("PROPOSE", "PROPOSE_LOCAL", "exhausted"):
             with self.subTest(outcome=outcome):

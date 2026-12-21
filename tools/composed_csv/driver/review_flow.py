@@ -301,7 +301,7 @@ class Flow:
             self.report.passed("profilo e proposta")
         return DECIDE, dict(args, csvPlan=self.reading)
 
-    def choose(self, options, reason=None):
+    def choose(self, options, reason=None, action=None):
         calls = [(a["tool"], a["arguments"]) for a in options if a.get("tool") in self.gateway.tools]
         local = [args for tool, args in calls if tool == DECIDE and "rowClassChoice" not in args and (
             args.get("rowAction") == "PROPOSE_LOCAL" or
@@ -388,7 +388,17 @@ class Flow:
             view = "ROW_MODEL" if self.first and not self.feedback else "TABLE_DRAFT"
             reads = [(t, a) for t, a in reads if (t == READ and a.get("view") == view)
                      or (t == PREVIEW and a.get("unitRef") == self.refs.get("unitRef"))]
-        require(len(reads) == 1, "alternativa next assente o ambigua")
+        if len(reads) != 1:
+            shape = []
+            for opt in options:
+                args = opt.get("arguments") or {}
+                shape.append(dict(tool=opt.get("tool"), keys=sorted(args), action=opt.get("action"),
+                                  rowAction=args.get("rowAction"), argumentAction=args.get("action")))
+            print("next action=", action, "reasonCode=", reason, "alternatives=", shape, file=sys.stderr)
+            if action == "BLOCKED" and not calls and all(
+                    opt.get("action") == "WAIT_FOR_HUMAN" and not opt.get("tool") for opt in options):
+                raise Divergence(f"MCP BLOCKED {reason}: intervento manuale richiesto")
+            raise Divergence("alternativa next assente o ambigua")
         return reads[0]
 
     def review(self, challenge, deadline):
@@ -538,7 +548,7 @@ class Flow:
                 human = humans[0]["human"]
                 dates.append(humans[0].get("deadline"))
                 options = [opt for opt in options if not opt.get("human")] or humans
-            tool, args = self.choose(options, step.get("reasonCode"))
+            tool, args = self.choose(options, step.get("reasonCode"), step.get("action"))
             step = next((opt for opt in options if opt.get("arguments") is args), step)
         else:
             if step.get("reasonCode") == "NO_FIT_CANDIDATE" and not step.get("tool"):
