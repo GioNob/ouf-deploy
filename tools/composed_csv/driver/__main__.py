@@ -17,6 +17,7 @@ def main():
     parser.add_argument("csv", type=Path)
     parser.add_argument("feedback", type=Path)
     parser.add_argument("report", type=Path)
+    parser.add_argument("--session-log", type=Path, help="registro della copia di sessione del banco")
     parser.add_argument("--oracle", type=Path, help="default <csv>.oracle.json")
     parser.add_argument("--outcome", type=Path, help="outcome del lotto per la verifica indipendente")
     parser.add_argument("--open", type=int, default=0, metavar="N",
@@ -47,7 +48,15 @@ def main():
             steps = report.steps
         result["steps"] = steps
         json.dump(result, output, ensure_ascii=False, indent=2)
-        # --registry resta il copione riutilizzabile, anche se montato in sola lettura.
+        # Solo la copia di sessione, a lettura del copione conclusa.
+        for step in steps:
+            if args.session_log and "columnMismatch" in step:
+                with args.session_log.open("a+b") as log:
+                    if log.tell():
+                        log.seek(-1, 2)
+                        if log.read(1) != b"\n":
+                            log.write(b"\n")
+                    log.write(json.dumps(step["columnMismatch"], ensure_ascii=False).encode() + b"\n")
         with args.report.with_suffix(".mcp.jsonl").open("x", encoding="utf-8") as journal:
             for step in steps:
                 for entry in step["exchanges"]:

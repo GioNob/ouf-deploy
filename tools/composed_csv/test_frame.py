@@ -4,6 +4,7 @@ from unittest.mock import Mock
 import pytest
 
 import banco
+import configura
 import frame
 
 
@@ -24,7 +25,7 @@ def prova(monkeypatch):
         return SimpleNamespace(returncode=0)
 
     monkeypatch.setattr(banco, "compose", compose)
-    monkeypatch.setattr(banco.configura, "tutto", Mock())
+    monkeypatch.setattr(configura, "tutto", Mock())
     monkeypatch.setattr(banco, "attendi", lambda _, gruppo, t: eventi.append("pronto " + gruppo[0]))
     monkeypatch.setattr(frame, "digest", lambda *_: eventi.append("digest") or TARGET)
     monkeypatch.setattr(frame.time, "sleep", Mock())

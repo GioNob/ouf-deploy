@@ -1,0 +1,37 @@
+{
+  "A-092044": {
+    "plans": [{"revision": 1, "key": ["denominazione", "ordine"]}, {"revision": 2, "key": ["codice_plesso"]}],
+    "exchanges": [
+      {"operation": "source.analysis.read", "action": "WAIT_FOR_HUMAN", "reasonCode": "CSV_REVIEW_WAIT", "revision": 1, "view": "ROW_MODEL", "cursor": false, "station": "THS", "status": "IN_REVIEW"},
+      {"operation": "ouf.wait", "action": "CALL_TOOL", "reasonCode": "ANALYSIS_NEXT_PAGE", "revision": 1, "status": "CHANGES_REQUESTED", "station": "PROPOSE"},
+      {"operation": "source.analysis.read", "action": "CALL_TOOL", "reasonCode": "ANALYSIS_NEXT_PAGE", "revision": 1, "expectedRevision": 1, "view": "ROW_MODEL", "cursor": false, "station": "PROPOSE", "status": "CHANGES_REQUESTED"},
+      {"operation": "source.analysis.read", "action": "CALL_TOOL", "reasonCode": "ANALYSIS_NEXT_PAGE", "revision": 70, "view": "TABLE_DRAFT", "cursor": false, "phase": "DRAFT"}
+    ]
+  },
+  "A-092947": {
+    "plans": [{"revision": 1, "key": ["denominazione", "ordine"]}, {"revision": 2, "key": ["codice_plesso"]}],
+    "exchanges": [
+      {"operation": "source.analysis.read", "action": "WAIT_FOR_HUMAN", "reasonCode": "CSV_REVIEW_WAIT", "revision": 1, "view": "ROW_MODEL", "cursor": false, "station": "THS", "status": "IN_REVIEW"},
+      {"operation": "ouf.wait", "action": "CALL_TOOL", "reasonCode": "ANALYSIS_NEXT_PAGE", "revision": 1, "status": "CHANGES_REQUESTED", "station": "PROPOSE"},
+      {"operation": "source.analysis.read", "action": "CALL_TOOL", "reasonCode": "ANALYSIS_NEXT_PAGE", "revision": 1, "expectedRevision": 1, "view": "ROW_MODEL", "cursor": false, "station": "PROPOSE", "status": "CHANGES_REQUESTED"},
+      {"operation": "source.analysis.read", "action": "CALL_TOOL", "reasonCode": "ANALYSIS_NEXT_PAGE", "revision": 74, "view": "TABLE_DRAFT", "cursor": false, "phase": "DRAFT"},
+      {"operation": "source.analysis.read", "action": "CALL_TOOL", "reasonCode": "ANALYSIS_NEXT_PAGE", "revision": 74, "view": "TABLE_DRAFT", "cursor": true, "phase": "DRAFT"},
+      {"operation": "source.analysis.read", "action": "BLOCKED", "reasonCode": "CSV_PLAN_REQUIRED", "revision": 74, "view": "TABLE_DRAFT", "cursor": true, "phase": "DRAFT"},
+      {"operation": "source.analysis.decide", "action": "POLL", "reasonCode": "ANALYSIS_RUNNING", "revision": 75, "expectedRevision": 74, "phase": "DISCOVERY"},
+      {"operation": "ouf.wait", "action": "CALL_TOOL", "reasonCode": "ANALYSIS_NEXT_PAGE", "revision": 1, "phase": null}
+    ]
+  },
+  "A-094153": {
+    "plans": [{"revision": 1, "key": ["denominazione", "ordine"]}, {"revision": 2, "key": ["codice_plesso"]}],
+    "exchanges": [
+      {"operation": "source.analysis.read", "action": "WAIT_FOR_HUMAN", "reasonCode": "CSV_REVIEW_WAIT", "revision": 1, "view": "ROW_MODEL", "cursor": false, "station": "THS", "status": "IN_REVIEW"},
+      {"operation": "ouf.wait", "action": "CALL_TOOL", "reasonCode": "ANALYSIS_NEXT_PAGE", "revision": 1, "status": "CHANGES_REQUESTED", "station": "PROPOSE"},
+      {"operation": "source.analysis.read", "action": "CALL_TOOL", "reasonCode": "ANALYSIS_NEXT_PAGE", "revision": 1, "expectedRevision": 1, "view": "ROW_MODEL", "cursor": false, "station": "PROPOSE", "status": "CHANGES_REQUESTED"},
+      {"operation": "source.analysis.read", "action": "CALL_TOOL", "reasonCode": "ANALYSIS_NEXT_PAGE", "revision": 72, "view": "TABLE_DRAFT", "cursor": false, "phase": "DRAFT"},
+      {"operation": "source.analysis.read", "action": "CALL_TOOL", "reasonCode": "ANALYSIS_NEXT_PAGE", "revision": 72, "view": "TABLE_DRAFT", "cursor": true, "phase": "DRAFT"},
+      {"operation": "source.analysis.read", "action": "BLOCKED", "reasonCode": "CSV_PLAN_REQUIRED", "revision": 72, "view": "TABLE_DRAFT", "cursor": true, "phase": "DRAFT"},
+      {"operation": "source.analysis.decide", "action": "POLL", "reasonCode": "ANALYSIS_RUNNING", "revision": 73, "expectedRevision": 72, "phase": "DISCOVERY"},
+      {"operation": "ouf.wait", "action": "CALL_TOOL", "reasonCode": "ANALYSIS_NEXT_PAGE", "revision": 1, "phase": null}
+    ]
+  }
+}

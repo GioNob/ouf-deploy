@@ -10,7 +10,7 @@ from fake_server import BASE, TRAP, StrictServer, step
 from tools.composed_csv.driver.__main__ import main
 from tools.composed_csv.driver.common import Divergence, canonical, config, parse
 from tools.composed_csv.driver.decisions import Decisions, NoFitBlocked
-from tools.composed_csv.driver.mcp import DECIDE, READ
+from tools.composed_csv.driver.mcp import DECIDE, READ, WAIT, PLAN
 from tools.composed_csv.driver.evidence import Report
 from tools.composed_csv.driver.mcp import Gateway, https
 from tools.composed_csv.driver.review_flow import Flow, run
@@ -33,22 +33,122 @@ class DriverTests(unittest.TestCase):
 
     def test_deferred_wait_advances_only_same_analysis_draft(self):
         flow = Flow(Mock(), "A.csv", self.raw, None, self.notes, self.oracle, None)
-        flow.observe(dict(analysisId="a", phase="ROW_CLASSES", revision=17), dict(action="POLL"), {})
-        flow.observe({}, dict(action="POLL", reasonCode="TRANSIENT_OWNER_WAIT"), {}, waiting=True)
+        flow.observe(dict(analysisId="a", phase="ROW_CLASSES", revision=17), dict(action="POLL"), {}, tool=PLAN)
+        flow.observe({}, dict(action="POLL", reasonCode="TRANSIENT_OWNER_WAIT"), {}, tool=WAIT)
         self.assertEqual(flow.draft_revision, 17)
         args = dict(analysisId="a", view="TABLE_DRAFT")
         step = dict(action="CALL_TOOL", tool=READ, arguments=args, reasonCode="ANALYSIS_NEXT_PAGE")
         draft = dict(analysisId="a", revision=20, tableReviewId="r", profileRef=flow.unit, catalogHash="a"*64)
         obs = dict(analysisId="a", phase="CLASS_CHOICE", revision=20, tableDraft=draft)
         with self.assertRaises(Divergence):
-            flow.observe(obs, dict(step, arguments=dict(args, analysisId="b")), {}, waiting=True)
-        flow.observe(obs, step, {}, waiting=True)
+            flow.observe(obs, dict(step, arguments=dict(args, analysisId="b")), {}, tool=WAIT)
+        flow.observe(obs, step, {}, tool=WAIT)
         self.assertEqual((flow.draft_revision, flow.revision), (20, 0))
         for change in (dict(analysisId="b"), dict(revision=19)):
             with self.assertRaises(Divergence):
                 flow.observe(dict(analysisId="a", phase="DRAFT", revision=21) | change, {}, args)
         with self.assertRaises(Divergence):
             flow.observe(dict(obs, revision=21, tableDraft=dict(draft, revision=21)), {}, dict(args, cursor="c"))
+
+    def test_a_092044_corrected_model_returns_to_independent_draft(self):
+        flow = Flow(Mock(), "A.csv", self.raw, None, self.notes, self.oracle, None)
+        flow.refs["analysisId"] = "a"
+        flow.revision = flow.model_revision = 1
+        flow.draft_revision = 69
+        model = dict(analysisId="a", view="ROW_MODEL", expectedRevision=1)
+        read = dict(analysisId="a", view="TABLE_DRAFT")
+        step = dict(action="CALL_TOOL", tool=READ, arguments=read, reasonCode="ANALYSIS_NEXT_PAGE")
+        flow.before(READ, model)
+        flow.observe(dict(analysisId="a", station="PROPOSE", revision=1), step, model)
+        flow.before(READ, read)
+        draft = dict(tableReviewId="r", profileRef=None, catalogHash="a"*64, revision=70)
+        obs = dict(analysisId="a", revision=70, tableDraft=draft)
+        flow.observe(obs, step, read)
+        self.assertEqual((flow.model_revision, flow.draft_revision), (1, 70))
+        for revision, args in [(69, read), (71, dict(read, cursor="c"))]:
+            with self.assertRaisesRegex(Divergence, "osservazione di altra revisione"):
+                flow.observe(dict(obs, revision=revision, tableDraft=dict(draft, revision=revision)), step, args)
+        flow.observe(dict(analysisId="a", phase="TABLE_DRAFT", revision=71), step, {}, tool=DECIDE)
+        with self.assertRaisesRegex(Divergence, "osservazione di altra revisione"):
+            flow.observe(dict(obs, revision=72, tableDraft=dict(draft, revision=72)), step, read)
+
+    def test_a_092947_poll_then_wait_returns_to_model(self):
+        flow = Flow(Mock(), "A.csv", self.raw, None, self.notes, self.oracle, None)
+        flow.revision = 2
+        flow.model_revision = 1
+        flow.draft_revision = 74
+        decide = dict(analysisId="a", expectedRevision=74, rowAction="PROPOSE", commandKey="k")
+        flow.before(DECIDE, decide)
+        poll = dict(action="POLL", reasonCode="ANALYSIS_RUNNING", tool="ouf.wait")
+        flow.observe(dict(analysisId="a", phase="RUNNING", revision=75), poll, decide, tool=DECIDE)
+        read = dict(analysisId="a", view="ROW_MODEL", expectedRevision=1)
+        nxt = dict(action="CALL_TOOL", tool=READ, reasonCode="ANALYSIS_NEXT_PAGE", arguments=read)
+        flow.before("ouf.wait", {})
+        flow.observe(dict(analysisId="a", station="VERIFY", revision=1), nxt, {}, tool=WAIT)
+        self.assertEqual((flow.draft_revision, flow.model_revision), (75, 1))
+        with self.assertRaises(Divergence):
+            flow.before(DECIDE, decide)
+        with self.assertRaises(Divergence):
+            flow.before(READ, dict(read, expectedRevision=0))
+
+    def test_banco_a_revision_replays(self):
+        # Estratti da esito.mcp.jsonl e registro.jsonl. Stazione e fase da
+        # esito.json per rpcId. Ultimo next ricostruito da csv.go:130.
+        cases = json.loads(Path(__file__).with_name("banco_a_revisions.json").read_bytes())
+        for name, end in (("A-092044", 70), ("A-092947", 75), ("A-094153", 73)):
+            with self.subTest(session=name):
+                case = cases[name]
+                first, correction = case["plans"]
+                flow = Flow(Mock(resuming=False), "A.csv", self.raw, None, self.notes, None, None)
+                flow.revision = first["revision"]
+                rows = case["exchanges"]
+                for i, row in enumerate(rows):
+                    tool = row["operation"]
+                    args = dict(analysisId="a") if tool != WAIT else {}
+                    args.update({k: row[k] for k in ("view", "expectedRevision", "cursor") if k in row})
+                    if tool == DECIDE:
+                        self.assertNotEqual(first["key"], correction["key"])
+                        flow.revision = correction["revision"]
+                        args.update(commandKey="search", decisions=[dict(action="REFORMULATE")])
+                        flow.searching = args.copy()
+                    flow.before(tool, args)
+                    obs = dict(analysisId="a", **{k: row[k] for k in ("revision", "phase", "station", "status")
+                                                  if k in row})
+                    if args.get("view") == "TABLE_DRAFT":
+                        obs["tableDraft"] = dict(tableReviewId="r", profileRef=None, catalogHash="a"*64,
+                                                 rowClass={}, revision=row["revision"])
+                    step = dict(action=row["action"], reasonCode=row["reasonCode"])
+                    if row["action"] == "CALL_TOOL":
+                        following = rows[i+1] if i+1 < len(rows) else {"view": "TABLE_DRAFT"}
+                        step.update(tool=READ, arguments=dict(analysisId="a", view=following["view"]))
+                    flow.observe(obs, step, args, tool=tool)
+                self.assertEqual((flow.model_revision, flow.draft_revision), (1, end))
+                if tool == WAIT:
+                    # La pagina successiva deve ancora rispettare la revisione della bozza.
+                    with self.assertRaisesRegex(Divergence, "altra revisione"):
+                        flow.observe(dict(analysisId="a", revision=end-1), {}, step["arguments"])
+
+    def test_wait_scope_is_independent_of_next_view(self):
+        flow = Flow(Mock(), "A.csv", self.raw, None, self.notes, None, None)
+        flow.model_revision, flow.draft_revision = 1, 73
+        step = dict(action="CALL_TOOL", tool=READ, arguments=dict(analysisId="a", view="TABLE_DRAFT"))
+        obs = dict(analysisId="a", revisionScope="ROW_MODEL", revision=2)
+        flow.observe(obs, step, {}, tool=WAIT)
+        self.assertEqual((flow.model_revision, flow.draft_revision), (2, 73))
+        with self.assertRaises(Divergence):
+            flow.observe(dict(obs, revision=1), step, {}, tool=WAIT)
+        with self.assertRaises(Divergence):
+            flow.observe(dict(analysisId="a", revision=1), dict(action="POLL"), {}, tool=WAIT)
+
+    def test_analysis_poll_advances_independently_of_pages(self):
+        flow = Flow(Mock(), "A.csv", self.raw, None, self.notes, self.oracle, None)
+        args = dict(analysisId="a", view="STATUS", expectedRevision=80)
+        flow.before(READ, args)
+        flow.observe(dict(analysisId="a", revision=81), dict(action="POLL"), args)
+        flow.before(READ, dict(args, view="TABLE_DRAFT", expectedRevision=3))
+        self.assertEqual((flow.analysis_revision, flow.draft_revision), (81, 3))
+        with self.assertRaises(Divergence):
+            flow.before(READ, args)
 
     def test_class_poll_stops_on_manual_wait_block(self):
         flow = Flow(Mock(tools={DECIDE, "ouf.wait"}), "A.csv", self.raw, None, self.notes, self.oracle, None)
@@ -328,6 +428,64 @@ class DriverTests(unittest.TestCase):
         self.assertNotIn(TRAP.encode(), self.view.getvalue())
         return steps
 
+    def test_review_candidate_after_terms(self):
+        review = Flow.review
+        for revision, iri, valid in ((1, "urn:fixture:f0", True), (2, "urn:fixture:f0", False),
+                                     (1, "urn:other", False)):
+            with self.subTest(revision=revision, iri=iri):
+                self.load("A")
+
+                def retained_page(flow, challenge, deadline):
+                    if flow.revision == 1:
+                        flow.terms_revision = revision
+                        flow.items[0]["disposition"] = dict(kind="CANDIDATE", preferred=dict(termRef=iri))
+                    return review(flow, challenge, deadline)
+
+                with patch.object(Flow, "review", retained_page):
+                    first = self.drive()[0]
+                if valid:
+                    self.assertEqual(first["outcome"], "PASS", first["firstDivergence"])
+                else:
+                    self.assertEqual(first["firstDivergence"]["reason"], "proprietà o ruolo discordante")
+
+    def test_terms_without_human_and_session_log(self):
+        verdict = Flow.verdict
+        for case in ("match", "propertyIri", "role"):
+            iri = "urn:wrong" if case == "propertyIri" else "urn:fixture:f0"
+            self.load("A")
+            self.cfg()
+            log = self.root / "registro.jsonl"
+            log.write_bytes(self.lines)
+            def automatic(flow):
+                if flow.revision == 1:
+                    flow.terms = True
+                    flow.model(dict(status="CSV_TERMS"), {}, {})
+                    flow.terms = False
+                    if case == "role":
+                        flow.reading["fields"].setdefault(flow.items[0]["name"], {})["nativeList"] = [TRAP]
+                    flow.items[0]["disposition"] = dict(kind="CANDIDATE", preferred=dict(
+                        termRef=iri, path=["hasAddress", "hasCity", iri], sample=TRAP))
+                verdict(flow)
+            path = self.root / (case + ".json")
+            argv = ["driver", str(self.root / "cfg.json"), str(self.files / "A.csv"),
+                    str(self.files / "A.human.json"), str(path), "--registry", str(log), "--session-log", str(log)]
+            with patch("sys.argv", argv), patch.object(Flow, "verdict", automatic), patch(
+                    "tools.composed_csv.driver.mcp.material", self.fake_material), patch(
+                    "tools.composed_csv.driver.__main__.run", side_effect=lambda *a, **k: run(*a, transport=self.server, **k)):
+                main()
+            if case == "match":
+                self.assertEqual(parse(path.read_bytes())["steps"][0]["outcome"], "PASS")
+                self.assertEqual(log.read_bytes(), self.lines)
+            else:
+                extra = log.read_bytes()[len(self.lines):]
+                self.assertNotIn(TRAP.encode(), extra)
+                columns = parse(extra)["columns"]
+                self.assertTrue(parse(extra)["termsObserved"])
+                self.assertEqual(columns[0]["differences"], [case])
+                self.assertEqual(len(columns), len(self.server.header))
+                self.assertEqual(columns[0]["expected"]["propertyIri"], iri)
+                self.assertEqual(columns[0]["received"]["propertyIri"], "urn:fixture:f0")
+
     def test_roundtrip(self):
         for case in ("A", "B", "C", "B-lotto-bom", "A-semi", "A-comma", "A-semi-bom", "A-comma-bom"):
             with self.subTest(case=case):
@@ -432,6 +590,29 @@ class DriverTests(unittest.TestCase):
             with self.assertRaisesRegex(Divergence, f"2 offerte, {count} distinte"):
                 row_class(gateway, decisions, options, dict(recommendedRef="A"), [])
 
+    def test_a_100000_terms_after_ths(self):
+        flow = Flow(Mock(report=Report()), "A.csv", self.raw, None, self.notes, None, None)
+        self.server.revision = flow.revision = 1
+        self.server.basis = "sha256:" + "c"*64
+        model = self.server.station("VERIFYING")
+        flow.observe(model, {}, {})
+        flow.first = {"progress": {"basisHash": model["basisHash"]}}
+        flow.feedback, flow.version = self.notes, 5
+        flow.revision, flow.draft_revision = 2, 83
+        terms = dict(model, station="TERMS", revision=83, revisionScope="ROW_MODEL",
+                     basisHash="sha256:" + "a"*64, data=dict(model["data"], status="CSV_TERMS"))
+        read = dict(action="CALL_TOOL", reasonCode="ANALYSIS_CONTINUE", tool=READ,
+                    arguments=dict(analysisId=model["analysisId"], view="ROW_MODEL"))
+        flow.observe(terms, read, dict(expectedRevision=83), tool=DECIDE)
+        self.assertEqual(flow.version, 5)
+        for key in ("practiceRef", "modelId", "batchId", "version"):
+            bad = 1 if key == "version" else "88888888-8888-4888-8888-888888888888"
+            with self.subTest(key=key), self.assertRaises(Divergence):
+                flow.model(dict(terms, data=dict(terms["data"], **{key: bad})), {}, {})
+        flow.terms = False
+        with self.assertRaisesRegex(Divergence, "versione discordante"):
+            flow.model(model, {}, {})
+
     def test_terms_then_row_model(self):
         from tools.composed_csv.driver.mcp import READ, WAIT
         gateway = Mock(report=Report(), tools={READ, WAIT}, resuming=False, end=float("inf"))
@@ -460,6 +641,9 @@ class DriverTests(unittest.TestCase):
         self.assertIsNone(flow.station)
         held = dict(analysisId=model["analysisId"], revision=9, station="BLOCKED", status="HELD")
         stop = dict(action="BLOCKED", reasonCode="ANALYSIS_PROFILE_CHANGED")
+        with self.assertRaisesRegex(Divergence, "HELD senza risorsa"):
+            flow.observe(held, stop, args)
+        held["data"] = dict(status="HELD", missingTerms=1)
         with self.assertRaisesRegex(Divergence, "altra revisione"):
             flow.observe(dict(held, revision=1), stop, args)
         with self.assertRaisesRegex(Divergence, "termini sospesi da MCP: ANALYSIS_PROFILE_CHANGED"):
@@ -471,8 +655,9 @@ class DriverTests(unittest.TestCase):
         flow.observe(model, read, args)
         self.assertEqual(flow.bases, {1: model["basisHash"]})
         self.assertIs(flow.station, model)
+        flow.observe(dict(model, revision=9), read, args)
         with self.assertRaises(Divergence):
-            flow.observe(dict(model, revision=9), read, args)
+            flow.observe(model, read, args)
 
     def test_no_fit_then_csv_terms_wait(self):
         from tools.composed_csv.driver.mcp import WAIT, SEMANTIC
@@ -482,7 +667,7 @@ class DriverTests(unittest.TestCase):
         gateway.tools = {WAIT, READ}
         flow = Flow(gateway, "A.csv", self.raw, None, self.notes, None, None)
         flow.observe(dict(analysisId="a", phase="TABLE_DRAFT", revision=66),
-                     dict(action="BLOCKED", reasonCode="NO_FIT_CANDIDATE"), {})
+                     dict(action="BLOCKED", reasonCode="NO_FIT_CANDIDATE"), {}, tool=DECIDE)
         flow.revision = 1
         challenge, rev1, rev2 = [f"00000000-0000-4000-8000-00000000000{i}" for i in range(3)]
         end = "2099-01-01T00:00:00Z"
@@ -513,7 +698,7 @@ class DriverTests(unittest.TestCase):
 
         read = dict(analysisId="a", view="ROW_MODEL")
         nxt = dict(action="CALL_TOOL", reasonCode="ANALYSIS_NEXT_PAGE", tool=READ, arguments=read)
-        flow.observe(terms, nxt, {}, waiting=True)
+        flow.observe(terms, nxt, {}, tool=WAIT)
         flow.before(*flow.follow(nxt))
         advanced = dict(terms, revision=67)
         flow.observe(advanced, nxt, read)
@@ -523,10 +708,14 @@ class DriverTests(unittest.TestCase):
                 flow.observe(advanced | change, nxt, read)
         with self.assertRaises(Divergence):
             flow.observe(dict(advanced, revision=68), nxt, dict(read, offset=1))
-        flow.before(READ, dict(read, expectedRevision=68))
+        page = dict(read, expectedRevision=68, offset=1)
+        flow.observe(dict(advanced, revision=68), dict(nxt, arguments=page), read)
+        flow.before(READ, page)
         self.assertEqual(flow.draft_revision, 68)
         with self.assertRaises(Divergence):
-            flow.before(READ, dict(read, expectedRevision=67))
+            flow.observe(advanced, nxt, page)
+        flow.before(READ, dict(read, expectedRevision=1))
+        self.assertEqual(flow.model_revision, 1)
 
     def test_motivated_block_only(self):
         for codes in ([], [{"reasonCode": "RANGE_MISMATCH"}]):
@@ -612,18 +801,18 @@ class DriverTests(unittest.TestCase):
                 decisions = Decisions(io.BytesIO(self.lines))
                 gateway = Mock(tools={READ, DECIDE, "ouf.wait"}, report=Report(), limits=self.doc["limits"])
                 flow = Flow(gateway, "A.csv", self.raw, decisions, self.notes, self.oracle, None)
-                flow.observe(dict(analysisId="a", phase="ROW_CLASSES", revision=17), {}, {})
+                flow.observe(dict(analysisId="a", phase="ROW_CLASSES", revision=17), {}, {}, tool=PLAN)
                 if deferred:
                     poll = dict(action="POLL", tool="ouf.wait", arguments={"ref": "private"},
                                 reasonCode="TRANSIENT_OWNER_WAIT")
-                    flow.observe({}, poll, {}, waiting=True)
+                    flow.observe({}, poll, {}, tool=WAIT)
                     self.assertEqual(flow.follow(poll), ("ouf.wait", poll["arguments"]))
                 read = dict(analysisId="a", view="TABLE_DRAFT")
                 nxt = dict(action="CALL_TOOL", tool=READ, arguments=read)
                 draft = dict(analysisId="a", phase="CLASS_CHOICE", revision=20, tableReviewId="r",
                              profileRef=None, catalogHash="a"*64, rowClass={})
                 obs = dict(analysisId="a", phase="CLASS_CHOICE", revision=20)
-                flow.observe(dict(obs, tableDraft=draft) if deferred else obs, nxt, {}, waiting=True)
+                flow.observe(dict(obs, tableDraft=draft) if deferred else obs, nxt, {}, tool=WAIT)
                 self.assertEqual(flow.follow(nxt), (READ, read))
                 flow.observe(dict(obs, tableDraft=draft), {}, read)
                 base = dict(analysisId="a", batchId="r", expectedRevision=20, commandKey="k")

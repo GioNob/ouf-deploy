@@ -373,7 +373,7 @@ class StrictServer:
         for i, name in enumerate(self.header):
             role = "IDENTITY" if name in groups[0]["key"] else "PROPERTY"
             leaves.append(dict(field=name, action="INCLUDE", reason=p["fields"].get(name, {}).get("reason", "published"), verdict="FIT",
-                               target=dict(role=role, propertyIri=f"urn:fixture:f{i}"),
+                               target=dict(node="record", role=role, propertyIri=f"urn:fixture:f{i}"),
                                dependsOn=p["fields"].get(name, {}).get("dependsOn", [])))
             if "reader" in p["fields"].get(name, {}):
                 leaves[-1]["reader"] = p["fields"][name]["reader"]
