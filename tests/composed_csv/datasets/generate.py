@@ -53,7 +53,22 @@ def encode(rows, layout, delimiter, edge, bom):
 
 
 # Vocabolario dei campi logici, indipendente dalle intestazioni fisiche.
-MEANINGS = {"ordine": "grado di istruzione", "cap": "codice di avviamento postale"}
+MEANINGS = {
+    "codice_plesso": "codice meccanografico del plesso",
+    "denominazione": "denominazione",
+    "comune": "denominazione del comune",
+    "indirizzo": "indirizzo completo",
+    "ordine": "grado di istruzione",
+    "cap": "codice di avviamento postale",
+    "codice_struttura": "codice della struttura ricettiva",
+    "nome": "nome della struttura ricettiva",
+    "tipologia": "tipologia di struttura ricettiva",
+    "posti_letto": "numero di posti letto",
+    "data_apertura": "data di apertura",
+    "codice_luogo": "codice del luogo culturale",
+    "categoria": "categoria del luogo culturale",
+    "accesso_gratuito": "accesso gratuito",
+}
 SYNONYMS = {
     "codice_plesso": ("codice meccanografico", "identificativo"),
     "comune": ("comune", "denominazione del comune"),
@@ -135,8 +150,7 @@ def choices(domain, edge, layout):
         choice = {"event": "plan", "revision": revision, "csvPlan": plan,
                   "localKey": "Il codice serve solo a distinguere le righe, senza pubblicarlo."}
         logical = logical_fields(domain, layout)
-        choice["meaning"] = {name: MEANINGS.get(field, f"{field.replace('_', ' ')} ({GRAINS[domain]})")
-                             for name, field in logical.items()}
+        choice["meaning"] = {name: MEANINGS[field] for name, field in logical.items()}
         choice["search"] = {
             name: list(dict.fromkeys([*SYNONYMS.get(field, (field.replace("_", " "),)),
                                       choice["meaning"][name]]))

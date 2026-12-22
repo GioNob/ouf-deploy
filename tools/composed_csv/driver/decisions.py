@@ -209,6 +209,68 @@ def selection(item):
                 alternatives=[a.get("termRef") for a in d.get("alternatives", [])])
 
 
+def meaning_text(value):
+    if isinstance(value, dict):
+        value = value.get("it") or value.get("text")
+    return " ".join(value.split()) if isinstance(value, str) else ""
+
+
+def matches_meaning(expected, term):
+    # Confronto di frasi intere. Le query di ricerca possono essere più generiche.
+    def words(value):
+        return re.findall(r"[^\W_]+", meaning_text(value).casefold())
+
+    wanted = words(expected)
+    return bool(wanted and not term.get("truncated") and
+                any(words(term.get(k)) == wanted for k in ("label", "definition")))
+
+
+def meaning_batch(draft, offers, choice, searched):
+    templates = {}
+    for args in offers:
+        require(args["analysisId"] == draft["analysisId"] and args["batchId"] == draft["tableReviewId"]
+                and args["expectedRevision"] == draft["revision"] and args["commandKey"],
+                "offerta di significato di altra bozza")
+        for change in args["decisions"]:
+            key = change["ordinal"], change["action"]
+            require(key not in templates, "offerta di significato ambigua")
+            templates[key] = args
+
+    changes = []
+    for item in draft["items"]:
+        disp = item["disposition"]
+        if disp.get("reasonCode") != "CSV_MEANING_REQUIRED":
+            continue
+        i, name = item["ordinal"], item["name"]
+        expected = choice.get("meaning", {}).get(name)
+        require(isinstance(expected, str) and expected.strip(), f"significato assente per {name}")
+        searched.update((i, " ".join(text.split()).casefold()) for text in item.get("searchedIntents", []))
+        matches = [o for o in disp.get("meaningOptions", []) if matches_meaning(expected, o)]
+        reason = f"Per {name} il registro indica «{expected}»."
+        if len(matches) == 1 and (i, "ADOPT") in templates:
+            term = matches[0]
+            require(term.get("termRef") and term.get("assessRef"), "riferimento del termine assente")
+            change = dict(ordinal=i, action="ADOPT", assessRef=term["assessRef"], reason=reason)
+        else:
+            reason = "Nessuna corrispondenza univoca. " + reason
+            texts = choice.get("search", {}).get(name, [])
+            require(isinstance(texts, list) and all(isinstance(t, str) and t.strip() for t in texts),
+                    f"intenzioni di ricerca non valide per {name}")
+            intent = next((t for t in texts if (i, " ".join(t.split()).casefold()) not in searched), None)
+            if intent and (i, "REFORMULATE") in templates:
+                change = dict(ordinal=i, action="REFORMULATE", intent=intent, reason=reason)
+                searched.add((i, " ".join(intent.split()).casefold()))
+            else:
+                change = dict(ordinal=i, action="EXCLUDE", reason=reason)
+        require((i, change["action"]) in templates, f"decisione non offerta per {name}")
+        changes.append(change)
+        if len(changes) == 8:
+            break
+    require(changes, "pagina di significati vuota")
+    first = changes[0]
+    return dict(templates[first["ordinal"], first["action"]], decisions=changes)
+
+
 def search_again(report, options, items, texts, searched, refused=True, local=(), reason=None):
     """Nuova ricerca delle colonne senza proprietà, mai due volte con lo stesso testo.
 

@@ -5,6 +5,21 @@ il Gateway pubblico fornito dal task 112. Non avvia servizi, non ottiene credenz
 usa la sessione HUMAN del banco per chiedere modifiche a R1 e confermare R2.
 Usare soltanto con dati sintetici e con la sessione dedicata alla prova.
 
+Il campo `meaning` dell'evento `plan` associa ogni intestazione fisica a una
+frase. Per `CSV_MEANING_REQUIRED` il driver legge il piano una sola volta e
+risponde per pagine di massimo otto colonne. Adotta solo una corrispondenza
+univoca con l'etichetta o la definizione completa, ignorando maiuscole e
+punteggiatura. Altrimenti prova il prossimo testo di `search` ancora disponibile
+e infine motiva l'esclusione. Le query di ricerca non autorizzano l'adozione.
+
+Per R1 e R2 il rapporto `meaning` elenca le colonne verificate e quelle
+senza descrizione. Il controllo usa la proprietà effettiva nella scheda THS
+e le descrizioni della bozza, incluse le offerte precedenti dello stesso
+termine per la stessa colonna. Un significato discordante ferma l'esame.
+Se MCP non ha richiesto la scelta e mancano descrizioni, il controllo
+incompleto risulta `NON ESEGUITO`. Dopo una richiesta esplicita, anche la
+mancanza di evidenza per una proprietà inclusa ferma l'esame.
+
 Il driver legge il copione `registro.jsonl` senza modificarlo. Accanto a
 `esito.json` scrive `esito.mcp.jsonl` con una riga per RPC, collegata al rapporto
 tramite `rpcId`. `operation` identifica lo strumento. `action` e `reasonCode`

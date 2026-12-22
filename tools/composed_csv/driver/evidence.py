@@ -8,7 +8,47 @@ from collections import Counter
 from datetime import datetime
 
 from .common import digest, fingerprint, require, sha, uuid
-from .decisions import NoFitBlocked
+from .decisions import NoFitBlocked, matches_meaning, meaning_text
+
+
+def check_meanings(plan, items, expected, offers, report, required):
+    """Ricostruisce il termine effettivo dalla proprietà THS, senza fidarsi del FIT."""
+    verified, missing = [], []
+    report["meaning"] = result = dict(status="NON ESEGUITO", verified=verified, unavailable=missing)
+    for leaf, item in zip(plan["leaves"], items, strict=True):
+        target = leaf.get("target") or {}
+        iri = target.get("propertyIri")
+        if leaf["action"] != "INCLUDE" or not iri:
+            continue
+        name = leaf["field"]
+        disp = item["disposition"]
+        preferred = disp.get("preferred") or {}
+        sources = [target, leaf, disp.get("publicationRef") or {}, disp]
+        if preferred.get("termRef", iri) == iri:
+            sources.append(preferred)
+        sources.append(offers.get((name, iri), {}))
+        term = {}
+        for key in ("label", "definition"):
+            for source in sources:
+                text = meaning_text(source.get(key) or source.get("property" + key.title()))
+                if text and not source.get("truncated"):
+                    term[key] = text
+                    break
+        if not term:
+            missing.append(name)
+            continue
+        wanted = expected.get(name)
+        if not matches_meaning(wanted, term):
+            result["status"] = "FAIL"
+            label = term.get("label") or "etichetta non disponibile"
+            require(False, f"{name} — termine «{label}», significato atteso «{wanted or 'non dichiarato'}»")
+        verified.append(name)
+    if required and missing:
+        result["status"] = "FAIL"
+        require(False, "Significato non verificabile per " + ", ".join(
+            f"{name} (etichetta non disponibile, atteso «{expected.get(name)}»)" for name in missing))
+    if verified and not missing:
+        result["status"] = "PASS"
 
 # Unicode White_Space di CellWhitespace, senza i separatori U+001C–001F di str.strip().
 WHITESPACE = ("\t\n\v\f\r \x85\xa0\u1680\u2028\u2029\u202f\u205f\u3000"

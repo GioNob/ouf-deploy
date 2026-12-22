@@ -9,8 +9,9 @@ from enum import Enum
 
 from .common import Divergence, digest, fingerprint, require, sha, uuid
 from .decisions import (NoFitBlocked, after_exclusions, key_fields, linked_choice, local_fields, local_key,
-                        no_fit, plan_offer_matches, proposal, row_class, search_again)
-from .evidence import Report, challenge_expiry, check_feedback, compare, inspect_access, inspect_card, openable, reasons, same_notes
+                        meaning_batch, no_fit, plan_offer_matches, proposal, row_class, search_again)
+from .evidence import (Report, challenge_expiry, check_feedback, check_meanings, compare, inspect_access,
+                       inspect_card, openable, reasons, same_notes)
 from .publication import HIDDEN, Publication
 from .mcp import COMMANDS, DECIDE, PLAN, PREPARE, PREVIEW, PROFILE, READ, SEARCH, UPLOAD, WAIT, Gateway, https, instant
 
@@ -48,6 +49,9 @@ class Flow:
         self.link_pages, self.link_offset = [], 0
         self.keys, self.cycles = {}, {}
         self.taken = self.again = self.searching = None
+        self.pending_plan = None
+        self.meaning_terms = {}
+        self.meaning_required = False
         self.searched, self.asked, self.postponed = set(), None, None  # ultimo comando rimandato da MCP
         self.started_upload = self.checking_first = False
         self.publication = Publication(self.report, oracle, outcome_file)
@@ -212,6 +216,8 @@ class Flow:
         for item in draft.get("items") or []:
             self.report.record(item.get("disposition", {}))
             self.items.append(item)
+            for term in item["disposition"].get("meaningOptions", []):
+                self.meaning_terms[item["name"], term["termRef"]] = term
 
     def model(self, obs, args, step):
         data = obs.get("data")
@@ -406,8 +412,9 @@ class Flow:
         require(selected and (not self.chosen or selected == self.chosen), "classe discordante")
         self.revision += 1
         self.reading, self.local_answer, self.taken = proposal(
-            self.gateway, self.decisions, self.items, selected, self.revision, self.feedback, self.recheck, self.again)
-        self.again = None
+            self.gateway, self.decisions, self.items, selected, self.revision, self.feedback, self.recheck,
+            self.again or self.pending_plan)
+        self.again = self.pending_plan = None
         optional = self.next_search(searches, refused=not plans, reason=reason)
         if optional:
             return self.search(optional)
@@ -455,6 +462,26 @@ class Flow:
 
     def choose(self, options, reason=None, action=None):
         calls = [(a["tool"], a["arguments"]) for a in options if a.get("tool") in self.gateway.tools]
+        if reason == "CSV_MEANING_REQUIRED":
+            require(action == "BLOCKED" and self.draft, "scelta di significato senza bozza")
+            self.meaning_required = True
+            if self.reading and self.revision > int(bool(self.feedback)):
+                self.defer_proposal()
+            if not self.again and not self.pending_plan:
+                # La richiesta può precedere la prima pagina completa della proposta.
+                self.pending_plan = self.decisions.choose(
+                    self.gateway, "plan", revision=self.revision + 1, rowClass=self.draft["rowClass"]["classRef"],
+                    columns=[dict(name=i["name"], meaningOptions=i["disposition"].get("meaningOptions", []))
+                             for i in self.draft["items"]], feedback=self.feedback, recheck=self.recheck)
+            choice = self.again or self.pending_plan
+            require(choice["revision"] == self.revision + 1, "revisione della decisione errata")
+            if self.postponed == "search" and self.asked and self.draft["revision"] == self.asked[0]:
+                self.searched -= self.asked[1]
+            before = self.searched.copy()
+            self.searching = meaning_batch(self.draft, [a for t, a in calls if t == DECIDE], choice, self.searched)
+            self.asked = self.draft["revision"], self.searched - before
+            self.report.exchange("meaning", "chatbot", "driver")
+            return DECIDE, self.searching
         # Una ricerca TERMS può restituire la lettura già concordata, anche
         # citata. Rigenerarla dai candidati perderebbe esclusioni e chiavi locali.
         if reason == "CSV_PLAN_REQUIRED" and self.again and self.draft and not self.draft.get("nextCursor"):
@@ -607,8 +634,10 @@ class Flow:
         require(details["catalogHash"] == self.catalog
                 and card["rowModel"]["plan"]["roots"]["record"] == self.draft["rowClass"]["classRef"],
                 "revisione, catalogo o classe discordante dalla preparazione")
-        self.checking_first = False
         target = self.report.steps[self.revision - 1]
+        check_meanings(card["rowModel"]["plan"], self.items, self.taken.get("meaning", {}),
+                       self.meaning_terms, target, self.meaning_required)
+        self.checking_first = False
         target["receiptEvidence"] = "ricevuta Onboarding riletta in THS"
         target["fingerprints"].update(details)
         if self.first:
@@ -738,6 +767,8 @@ class Flow:
 
     def follow(self, step):
         options = step.get("alternatives", [])
+        if step.get("reasonCode") == "CSV_MEANING_REQUIRED":
+            require(step.get("actor") == "AGENT" and options, "scelta di significato non offerta al chatbot")
         human = step.get("human")
         if step.get("action") == "WAIT_FOR_HUMAN":
             require(human or any(opt.get("human") for opt in options),
